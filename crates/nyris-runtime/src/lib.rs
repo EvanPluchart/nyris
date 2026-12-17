@@ -1,5 +1,6 @@
-//! Chemins, dossier privé et jeton local du démon Nyris.
+//! Chemins, dossier privé, jeton local et client du démon Nyris.
 
+pub mod client;
 mod paths;
 pub mod token;
 #[cfg(windows)]

@@ -1,0 +1,108 @@
+//! Client partagé : chaque test démarre de vrais démons (binaire
+//! `nyris-daemon`) sous un dossier temporaire et les arrête à la fin.
+//! `nyris-pty-host` doit être construit à côté (`cargo test --workspace`).
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use nyris_protocol::v1::ClientKind;
+use nyris_runtime::Paths;
+use nyris_runtime::client::{ClientError, connect, ensure_daemon_with};
+
+fn daemon_bin() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_nyris-daemon"))
+}
+
+/// Dossier temporaire du test. À la destruction, arrête le démon qui y
+/// tournerait encore (test en échec) avant d'effacer le dossier : un démon
+/// détaché survit à la panique du test.
+struct Home {
+    paths: Paths,
+    _dir: tempfile::TempDir,
+}
+
+impl Home {
+    fn new() -> Home {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().to_path_buf()).unwrap();
+        Home { paths, _dir: dir }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let paths = self.paths.clone();
+        // Fil à part : on ne peut pas bloquer sur un runtime depuis un autre.
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    if let Ok(conn) = connect(&paths, ClientKind::Cli).await {
+                        let _ = conn.shutdown().await;
+                    }
+                });
+        })
+        .join();
+    }
+}
+
+#[tokio::test]
+async fn connect_without_daemon_is_not_running() {
+    let home = Home::new();
+    let got = connect(&home.paths, ClientKind::Cli).await;
+    assert!(matches!(got, Err(ClientError::NotRunning)), "{got:?}");
+}
+
+#[tokio::test]
+async fn ensure_starts_daemon_then_status() {
+    let home = Home::new();
+    let mut conn = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
+        .await
+        .unwrap();
+    assert_eq!(conn.hello_ack().protocol_version, 1);
+    let status = conn.status().await.unwrap();
+    assert_ne!(status.pid, std::process::id());
+    assert!(status.pty_host_alive);
+    // Ids croissants : une seconde requête sur la même connexion.
+    assert_eq!(conn.status().await.unwrap().pid, status.pid);
+    conn.shutdown().await.unwrap();
+
+    let after = connect(&home.paths, ClientKind::Cli).await;
+    assert!(matches!(after, Err(ClientError::NotRunning)), "{after:?}");
+}
+
+#[tokio::test]
+async fn missing_binary_is_clear_error() {
+    let home = Home::new();
+    let missing = Path::new("/nonexistent/nyris-daemon");
+    let started = Instant::now();
+    let got = ensure_daemon_with(&home.paths, ClientKind::Cli, missing).await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    match got {
+        Err(ClientError::DaemonBinaryMissing(p)) => {
+            assert_eq!(p, missing);
+            let message = ClientError::DaemonBinaryMissing(p).to_string();
+            assert!(message.contains("/nonexistent/nyris-daemon"), "{message}");
+        }
+        other => panic!("DaemonBinaryMissing attendu : {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn concurrent_ensure_single_daemon() {
+    let home = Home::new();
+    let paths = &home.paths;
+    let ensure = || ensure_daemon_with(paths, ClientKind::Cli, daemon_bin());
+    let (a, b, c, d) = tokio::join!(ensure(), ensure(), ensure(), ensure());
+    let mut conns = [a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap()];
+    let mut pids = Vec::new();
+    for conn in &mut conns {
+        pids.push(conn.status().await.unwrap().pid);
+    }
+    assert!(pids.iter().all(|&pid| pid == pids[0]), "{pids:?}");
+
+    let [first, ..] = conns;
+    first.shutdown().await.unwrap();
+}

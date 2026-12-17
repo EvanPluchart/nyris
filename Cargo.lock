@@ -500,6 +500,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror",
+ "tokio",
  "windows-sys",
 ]
 
