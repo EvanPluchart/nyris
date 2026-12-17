@@ -14,9 +14,11 @@ protox = "0.10"
 thiserror = "2"
 tokio = "1.54"
 nyris-protocol = { path = "crates/nyris-protocol" }
+nyris-runtime = { path = "crates/nyris-runtime" }
 directories = "6"
 getrandom = { version = "0.4", features = ["std"] }
 sha2 = "0.11"
 subtle = "2.6"
 libc = "0.2"
 tempfile = "3"
+windows-sys = "0.61"
