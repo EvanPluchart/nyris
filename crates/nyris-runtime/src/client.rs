@@ -31,8 +31,12 @@ pub enum ClientError {
     DaemonBinaryMissing(PathBuf),
     #[error("connexion refusée par le démon : {0:?}")]
     Rejected(v1::RejectReason),
-    #[error("le démon lancé ne répond pas après {} s", START_TIMEOUT.as_secs())]
-    StartTimeout,
+    #[error(
+        "le démon lancé ne répond pas après {} s (voir {})",
+        START_TIMEOUT.as_secs(),
+        .logs_dir.join("daemon.log.*").display()
+    )]
+    StartTimeout { logs_dir: PathBuf },
     #[error("réponse inattendue du démon : {0}")]
     Protocol(String),
     #[error("erreur d'entrée/sortie : {0}")]
@@ -161,7 +165,9 @@ pub async fn ensure_daemon_with(
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(ClientError::StartTimeout);
+            return Err(ClientError::StartTimeout {
+                logs_dir: paths.logs_dir.clone(),
+            });
         }
         match connect_within(paths, kind, left.min(HANDSHAKE_TIMEOUT)).await {
             // Premier essai tombé sur un démon en train de s'arrêter : il est
@@ -173,7 +179,9 @@ pub async fn ensure_daemon_with(
             Err(e) if not_ready(&e) => sleep(RETRY_EVERY).await,
             // Le délai de la poignée de main est borné par `left` : il a expiré.
             Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::TimedOut => {
-                return Err(ClientError::StartTimeout);
+                return Err(ClientError::StartTimeout {
+                    logs_dir: paths.logs_dir.clone(),
+                });
             }
             done => return done,
         }
@@ -307,7 +315,7 @@ async fn open(endpoint: &Endpoint) -> Result<Stream, ClientError> {
 }
 
 /// Lance le démon détaché de ce processus (nouvelle session ou nouveau
-/// groupe), sans entrée ni sortie, sur le dossier de `paths`.
+/// groupe), sans entrée ni sortie, dans le dossier de données de `paths`.
 fn spawn_detached(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
     let missing = || ClientError::DaemonBinaryMissing(daemon_bin.to_path_buf());
     if !daemon_bin.is_file() {
@@ -316,6 +324,8 @@ fn spawn_detached(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
     let mut command = Command::new(daemon_bin);
     command
         .env("NYRIS_HOME", &paths.data_dir)
+        // Ne retient pas le dossier courant du client (démontage, suppression).
+        .current_dir(&paths.data_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -336,8 +346,30 @@ fn spawn_detached(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::{
+            HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
         use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        // std appelle CreateProcessW avec bInheritHandles = TRUE : tout handle
+        // héritable d'ici suit le démon, nos propres stdout/stderr compris.
+        // Tube de `nyris status | jq` ou d'assert_cmd : son lecteur attendrait
+        // l'EOF toute la vie du démon. On les rend non héritables, pour de bon :
+        // un `Stdio::inherit` ultérieur les duplique en handles héritables.
+        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: GetStdHandle n'a pas de précondition ; SetHandleInformation
+            // ne reçoit qu'un handle valide de ce processus, et son échec est sans
+            // conséquence.
+            unsafe {
+                let handle = GetStdHandle(id);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
     }
     let mut child = command.spawn().map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => missing(),
