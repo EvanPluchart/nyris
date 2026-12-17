@@ -1,4 +1,6 @@
-use nyris_daemon::endpoint::{Liveness, PublishError, probe, publish};
+#[cfg(unix)]
+use nyris_daemon::endpoint::{Liveness, probe};
+use nyris_daemon::endpoint::{PublishError, publish};
 use nyris_runtime::Endpoint;
 
 /// Point d'accès propre au test ; sous Unix, le dossier temporaire doit vivre
@@ -38,7 +40,6 @@ async fn publish_on_empty_dir_succeeds() {
     assert_eq!(probe(&endpoint).await, Liveness::Connected);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn second_publish_is_already_running() {
     let (_dir, endpoint) = test_endpoint();
@@ -48,7 +49,54 @@ async fn second_publish_is_already_running() {
         matches!(second, Err(PublishError::AlreadyRunning)),
         "{second:?}"
     );
+    // Windows : la sonde du second `publish` a pris l'unique instance du tube.
+    #[cfg(unix)]
     assert_eq!(probe(&endpoint).await, Liveness::Connected);
+}
+
+/// Un démon vivant n'est jamais remplacé, même s'il ne répond pas : carnet
+/// d'attente plein, sa sonde peut dire `Refused` (macOS) ; le verrou décide.
+#[cfg(unix)]
+#[tokio::test]
+async fn live_daemon_not_replaced_even_if_unresponsive() {
+    let (_dir, endpoint) = test_endpoint();
+    let _first = publish(&endpoint).await.unwrap();
+    // Remplit le carnet d'attente : personne n'appelle `accept`.
+    let mut pending = Vec::new();
+    for _ in 0..1024 {
+        let connect = tokio::net::UnixStream::connect(canonical(&endpoint));
+        match tokio::time::timeout(std::time::Duration::from_millis(100), connect).await {
+            Ok(Ok(stream)) => pending.push(stream),
+            _ => break,
+        }
+    }
+    let start = std::time::Instant::now();
+    let second = publish(&endpoint).await;
+    assert!(
+        matches!(second, Err(PublishError::AlreadyRunning)),
+        "{second:?}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_millis(100));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn accepted_connection_roundtrip() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (_dir, endpoint) = test_endpoint();
+    let mut listener = publish(&endpoint).await.unwrap();
+    let mut client = tokio::net::UnixStream::connect(canonical(&endpoint))
+        .await
+        .unwrap();
+    let mut server = listener.accept().await.unwrap();
+    let mut byte = [0u8; 1];
+    client.write_all(b"a").await.unwrap();
+    server.read_exact(&mut byte).await.unwrap();
+    assert_eq!(&byte, b"a");
+    server.write_all(b"b").await.unwrap();
+    client.read_exact(&mut byte).await.unwrap();
+    assert_eq!(&byte, b"b");
 }
 
 #[cfg(unix)]
@@ -61,6 +109,9 @@ async fn stale_socket_is_replaced() {
     assert_eq!(probe(&endpoint).await, Liveness::Connected);
 }
 
+// Unix seulement : sous Windows, sans boucle d'acceptation, les sondes des
+// perdants se disputent l'unique instance du tube (ERROR_PIPE_BUSY).
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn concurrent_publish_one_winner() {
     let (_dir, endpoint) = test_endpoint();

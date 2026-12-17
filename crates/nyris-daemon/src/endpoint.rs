@@ -1,8 +1,14 @@
 //! Publication du point d'accès du démon : un seul démon le détient, et
 //! l'entrée d'un démon mort n'est remplacée qu'après preuve de sa mort.
 //!
+//! Unix : la preuve de mort est le verrou `daemon-v{N}.lock`, tenu par le
+//! démon toute sa vie et rendu par le noyau à sa mort (`kill -9` compris). Un
+//! socket qui refuse les connexions ne prouve rien : un démon vivant au
+//! carnet d'attente plein répond aussi `ECONNREFUSED` sous macOS.
+//!
 //! Le socket canonique n'est jamais supprimé, ni à l'arrêt ni dans un `Drop` :
-//! seul le publieur suivant le remplace (`link` exclusif, puis `rename`).
+//! seul le publieur suivant, verrou en main, le remplace (`link` exclusif,
+//! sinon `rename`).
 
 use std::io;
 
@@ -18,7 +24,8 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500)
 pub enum Liveness {
     /// Quelqu'un écoute.
     Connected,
-    /// L'entrée existe mais personne n'écoute : le démon est mort.
+    /// Connexion refusée : personne n'écoute, ou carnet d'attente plein
+    /// (macOS). Pas une preuve de mort.
     Refused,
     /// Aucune entrée.
     Missing,
@@ -44,7 +51,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 #[derive(Debug)]
 pub enum Listener {
     #[cfg(unix)]
-    Unix(tokio::net::UnixListener),
+    Unix {
+        listener: tokio::net::UnixListener,
+        /// Verrou de vie du démon, rendu avec le `Listener`.
+        _lock: std::fs::File,
+    },
     #[cfg(windows)]
     Pipe {
         name: String,
@@ -62,15 +73,23 @@ impl Listener {
     pub async fn accept(&mut self) -> io::Result<Box<dyn Stream>> {
         match self {
             #[cfg(unix)]
-            Listener::Unix(listener) => Ok(Box::new(listener.accept().await?.0)),
+            Listener::Unix { listener, .. } => Ok(Box::new(listener.accept().await?.0)),
             #[cfg(windows)]
-            Listener::Pipe { name, server } => {
-                server.connect().await?;
+            Listener::Pipe { name, server } => loop {
+                let connected = server.connect().await;
                 // Instance suivante avant de rendre celle-ci : le tube ne
                 // disparaît jamais, personne ne peut le recréer entre-temps.
+                // Si la création échoue, l'instance courante reste en place :
+                // déjà connectée, le prochain `connect` la rend aussitôt
+                // (ERROR_PIPE_CONNECTED vaut succès) ; morte, il la remplace.
                 let next = pipe::create(name, false)?;
-                Ok(Box::new(std::mem::replace(server, next)))
-            }
+                let current = std::mem::replace(server, next);
+                match connected {
+                    Ok(()) => return Ok(Box::new(current)),
+                    // Instance inutilisable : jetée, on attend sur la neuve.
+                    Err(_) => continue,
+                }
+            },
         }
     }
 }
@@ -117,110 +136,65 @@ async fn probe_path(path: &std::path::Path) -> Liveness {
 
 #[cfg(unix)]
 mod unix {
-    use std::fs::{self, File, OpenOptions, TryLockError};
+    use std::fs::{self, OpenOptions, TryLockError};
     use std::io;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
-    use std::time::Duration;
 
-    use tokio::time::{Instant, sleep};
-
-    use super::{Listener, Liveness, PublishError, probe_path};
-
-    /// Tentatives quand l'entrée disparaît sous nos pieds.
-    const MAX_ATTEMPTS: usize = 3;
-    /// Attente maximale du verrou de remplacement : son détenteur ne fait
-    /// qu'une sonde (500 ms au plus) et un `rename`.
-    const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
-    const LOCK_RETRY: Duration = Duration::from_millis(10);
+    use super::{Listener, PublishError};
 
     pub(super) async fn publish(dir: &Path, name: &str) -> Result<Listener, PublishError> {
         let canonical = dir.join(name);
-        // 48 bits : `.p` + 12 hex = 14 octets, la longueur de `daemon-v1.sock`,
-        // pour que le nom privé tienne dans `sun_path` dès que le canonique y tient.
-        let random = getrandom::u64().map_err(io::Error::from)? & 0xffff_ffff_ffff;
-        let private = dir.join(format!(".p{random:012x}"));
-        // `bind` écoute déjà : un concurrent qui sonde après le lien voit `Connected`.
-        let listener = UnixListener::bind(&private)?;
-        let placed = place(&private, &canonical).await;
-        // Après un `link`, le nom privé est en trop ; après un `rename`, il
-        // n'existe plus ; en cas d'échec, il ne doit pas traîner.
-        let _ = fs::remove_file(&private);
-        placed?;
-        listener.set_nonblocking(true)?;
-        Ok(Listener::Unix(tokio::net::UnixListener::from_std(
-            listener,
-        )?))
-    }
-
-    /// Place le socket `private` sous le nom `canonical`.
-    async fn place(private: &Path, canonical: &Path) -> Result<(), PublishError> {
-        let own = fs::symlink_metadata(private)?.ino();
-        for _ in 0..MAX_ATTEMPTS {
-            // Entrée libre : le lien exclusif suffit, sans verrou.
-            match fs::hard_link(private, canonical) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-            // Entrée occupée : un seul publieur à la fois la remplace, après
-            // preuve de mort. Le verrou est rendu en sortant de l'itération.
-            let _lock = lock(&canonical.with_extension("lock")).await?;
-            let Some(before) = inode(canonical)? else {
-                continue;
-            };
-            match probe_path(canonical).await {
-                Liveness::Refused => {}
-                Liveness::Missing => continue,
-                Liveness::Connected => return Err(PublishError::AlreadyRunning),
-                Liveness::Unknown => return Err(PublishError::Undecidable),
-            }
-            // Sous le verrou, seul un `link` peut encore changer l'entrée, et
-            // seulement si elle a disparu.
-            if inode(canonical)? != Some(before) {
-                continue;
-            }
-            fs::rename(private, canonical)?;
-            return if inode(canonical)? == Some(own) {
-                Ok(())
-            } else {
-                Err(PublishError::AlreadyRunning)
-            };
-        }
-        Err(PublishError::Undecidable)
-    }
-
-    /// Verrou exclusif sur `path` (créé en 0600, jamais supprimé), sans
-    /// bloquer le runtime ; `Undecidable` passé [`LOCK_TIMEOUT`].
-    async fn lock(path: &Path) -> Result<File, PublishError> {
-        let file = OpenOptions::new()
+        // Verrou de vie : libre, il prouve que l'ancien démon est mort.
+        let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(path)?;
-        let deadline = Instant::now() + LOCK_TIMEOUT;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(file),
-                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    sleep(LOCK_RETRY).await;
-                }
-                Err(TryLockError::WouldBlock) => return Err(PublishError::Undecidable),
-                Err(TryLockError::Error(e)) => return Err(e.into()),
-            }
+            .open(canonical.with_extension("lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(PublishError::AlreadyRunning),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
         }
+        // 48 bits : `.p` + 12 hex = 14 octets, la longueur de `daemon-v1.sock`,
+        // pour que le nom privé tienne dans `sun_path` dès que le canonique y tient.
+        let random = getrandom::u64().map_err(io::Error::from)? & 0xffff_ffff_ffff;
+        let private = dir.join(format!(".p{random:012x}"));
+        let listener = UnixListener::bind(&private)?;
+        let placed = place(listener, &private, &canonical);
+        // Après un `link`, le nom privé est en trop ; après un `rename`, il
+        // n'existe plus ; en cas d'échec, il ne doit pas traîner.
+        let _ = fs::remove_file(&private);
+        Ok(Listener::Unix {
+            listener: placed?,
+            _lock: lock,
+        })
     }
 
-    /// Inode de l'entrée elle-même (sans suivre de lien), `None` si absente.
-    fn inode(path: &Path) -> io::Result<Option<u64>> {
-        match fs::symlink_metadata(path) {
-            Ok(meta) => Ok(Some(meta.ino())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+    /// Place le socket `private` sous le nom `canonical`, verrou tenu.
+    fn place(
+        listener: UnixListener,
+        private: &Path,
+        canonical: &Path,
+    ) -> Result<tokio::net::UnixListener, PublishError> {
+        // Prêt à servir avant d'être visible : rien à défaire après la pose.
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::UnixListener::from_std(listener)?;
+        let own = fs::symlink_metadata(private)?.ino();
+        match fs::hard_link(private, canonical) {
+            Ok(()) => {}
+            // Entrée d'un démon mort (le verrou le prouve) : on la remplace.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::rename(private, canonical)?,
+            Err(e) => return Err(e.into()),
         }
+        // Verrou tenu, seul un acteur hors protocole a pu toucher l'entrée.
+        if fs::symlink_metadata(canonical)?.ino() != own {
+            return Err(PublishError::Undecidable);
+        }
+        Ok(listener)
     }
 }
 
