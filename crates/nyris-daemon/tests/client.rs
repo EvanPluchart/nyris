@@ -106,3 +106,30 @@ async fn concurrent_ensure_single_daemon() {
     let [first, ..] = conns;
     first.shutdown().await.unwrap();
 }
+
+/// Un démon qui s'arrête : le premier essai entre dans la file d'attente du
+/// socket puis voit l'EOF ; les suivants sont refusés. `ensure` doit alors
+/// lancer un démon, pas attendre jusqu'au délai.
+#[cfg(unix)]
+#[tokio::test]
+async fn ensure_starts_daemon_after_attempt_on_stopping_one() {
+    let home = Home::new();
+    let nyris_runtime::Endpoint::UnixSocket { dir, name } = home.paths.endpoint().unwrap() else {
+        unreachable!()
+    };
+    // Faux démon finissant : jeton présent, socket qui accepte une fois puis disparaît.
+    nyris_runtime::token::create(&home.paths.token_path()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(dir.join(name)).unwrap();
+    let stopping = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        drop(listener);
+        drop(stream);
+    });
+
+    let mut conn = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
+        .await
+        .unwrap();
+    stopping.join().unwrap();
+    assert_ne!(conn.status().await.unwrap().pid, std::process::id());
+    conn.shutdown().await.unwrap();
+}

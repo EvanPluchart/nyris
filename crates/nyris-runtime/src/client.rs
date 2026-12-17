@@ -146,8 +146,12 @@ pub async fn ensure_daemon_with(
     kind: v1::ClientKind,
     daemon_bin: &Path,
 ) -> Result<Connection, ClientError> {
+    let mut spawned = false;
     match connect(paths, kind).await {
-        Err(ClientError::NotRunning) => spawn_detached(paths, daemon_bin)?,
+        Err(ClientError::NotRunning) => {
+            spawn_detached(paths, daemon_bin)?;
+            spawned = true;
+        }
         Err(e) if not_ready(&e) => {}
         done => return done,
     }
@@ -160,7 +164,17 @@ pub async fn ensure_daemon_with(
             return Err(ClientError::StartTimeout);
         }
         match connect_within(paths, kind, left.min(HANDSHAKE_TIMEOUT)).await {
+            // Premier essai tombé sur un démon en train de s'arrêter : il est
+            // parti depuis, on lance le nôtre (une fois par appel).
+            Err(ClientError::NotRunning) if !spawned => {
+                spawn_detached(paths, daemon_bin)?;
+                spawned = true;
+            }
             Err(e) if not_ready(&e) => sleep(RETRY_EVERY).await,
+            // Le délai de la poignée de main est borné par `left` : il a expiré.
+            Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::TimedOut => {
+                return Err(ClientError::StartTimeout);
+            }
             done => return done,
         }
     }
