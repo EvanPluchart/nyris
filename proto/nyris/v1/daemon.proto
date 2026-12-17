@@ -1,0 +1,72 @@
+syntax = "proto3";
+package nyris.v1;
+
+message Envelope {
+  oneof kind {
+    Hello hello = 1;
+    HelloAck hello_ack = 2;
+    HelloRejected hello_rejected = 3;
+    Request request = 4;
+    Response response = 5;
+    Event event = 6;
+    StreamData stream_data = 7;
+  }
+}
+
+enum ClientKind { CLIENT_KIND_UNSPECIFIED = 0; CLIENT_KIND_DESKTOP = 1; CLIENT_KIND_CLI = 2; CLIENT_KIND_MOBILE = 3; }
+
+message Hello {
+  uint32 protocol_version = 1;
+  ClientKind client_kind = 2;
+  string client_version = 3;
+  repeated string capabilities = 4;
+  oneof auth {
+    bytes local_token = 5;
+    DeviceProof device_proof = 6; // réservé J11, refusé en J0
+  }
+}
+message DeviceProof { string device_id = 1; bytes signature = 2; }
+
+message HelloAck {
+  uint32 protocol_version = 1;
+  string daemon_version = 2;
+  string host_id = 3;
+  repeated string capabilities = 4;
+}
+enum RejectReason { REJECT_REASON_UNSPECIFIED = 0; REJECT_REASON_BAD_TOKEN = 1; REJECT_REASON_UNSUPPORTED_VERSION = 2; REJECT_REASON_UNSUPPORTED_AUTH = 3; }
+message HelloRejected { RejectReason reason = 1; uint32 daemon_protocol_version = 2; }
+
+message Request { uint64 id = 1; oneof method { GetStatus get_status = 2; Shutdown shutdown = 3; } }
+message GetStatus {}
+message Shutdown {}
+
+message Response {
+  uint64 id = 1;
+  oneof result { Status status = 2; Empty ok = 3; Error error = 4; }
+}
+message Empty {}
+message Error { string code = 1; string message = 2; }
+
+message Status {
+  string daemon_version = 1;
+  uint32 protocol_version = 2;
+  uint32 pid = 3;
+  string host_id = 4;
+  int64 started_at_ms = 5;
+  bool pty_host_alive = 6;
+}
+
+message Event { oneof kind { ShuttingDown shutting_down = 1; } }
+message ShuttingDown {}
+
+message StreamData { uint64 stream_id = 1; uint64 seq = 2; bytes data = 3; }
+
+enum DeviceScope { DEVICE_SCOPE_UNSPECIFIED = 0; DEVICE_SCOPE_READ = 1; DEVICE_SCOPE_CONTROL = 2; DEVICE_SCOPE_ADMIN = 3; }
+message Device {
+  string id = 1;
+  string name = 2;
+  bytes public_key = 3;       // Ed25519
+  repeated DeviceScope scopes = 4;
+  int64 created_at_ms = 5;
+  optional int64 revoked_at_ms = 6;
+}

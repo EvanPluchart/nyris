@@ -1,0 +1,16 @@
+//! Protocole Nyris : schéma protobuf versionné et tramage des messages.
+
+mod frame;
+
+pub use frame::{FrameError, read_frame, write_frame};
+
+/// Messages générés depuis `proto/nyris/v1/` (package `nyris.v1`).
+pub mod v1 {
+    include!(concat!(env!("OUT_DIR"), "/nyris.v1.rs"));
+}
+
+/// Version du protocole annoncée dans `Hello` / `HelloAck`.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Taille maximale d'une trame (corps protobuf, préfixe exclu), en octets.
+pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
