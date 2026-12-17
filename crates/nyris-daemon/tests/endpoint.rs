@@ -85,6 +85,31 @@ async fn concurrent_publish_one_winner() {
     assert_eq!(probe(&endpoint).await, Liveness::Connected);
 }
 
+/// Huit publieurs face au même socket orphelin : un seul le remplace.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn concurrent_publish_over_stale_one_winner() {
+    let (_dir, endpoint) = test_endpoint();
+    drop(std::os::unix::net::UnixListener::bind(canonical(&endpoint)).unwrap());
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let endpoint = endpoint.clone();
+            tokio::spawn(async move { publish(&endpoint).await })
+        })
+        .collect();
+    let mut results = Vec::new();
+    for task in tasks {
+        results.push(task.await.unwrap());
+    }
+    let winners = results.iter().filter(|r| r.is_ok()).count();
+    let running = results
+        .iter()
+        .filter(|r| matches!(r, Err(PublishError::AlreadyRunning)))
+        .count();
+    assert_eq!((winners, running), (1, 7), "{results:?}");
+    assert_eq!(probe(&endpoint).await, Liveness::Connected);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn dropping_listener_keeps_socket_file() {
@@ -101,9 +126,11 @@ async fn no_private_name_left_behind() {
     let (dir, endpoint) = test_endpoint();
     let _first = publish(&endpoint).await.unwrap();
     let _ = publish(&endpoint).await;
-    let names: Vec<_> = std::fs::read_dir(dir.path())
+    let mut names: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(names, ["daemon-v1.sock"]);
+    names.sort();
+    // Le verrou de remplacement reste, comme le socket canonique.
+    assert_eq!(names, ["daemon-v1.lock", "daemon-v1.sock"]);
 }

@@ -117,21 +117,30 @@ async fn probe_path(path: &std::path::Path) -> Liveness {
 
 #[cfg(unix)]
 mod unix {
-    use std::fs;
+    use std::fs::{self, File, OpenOptions, TryLockError};
     use std::io;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
+    use std::time::Duration;
+
+    use tokio::time::{Instant, sleep};
 
     use super::{Listener, Liveness, PublishError, probe_path};
 
-    /// Tentatives de remplacement quand l'entrée change sous nos pieds.
+    /// Tentatives quand l'entrée disparaît sous nos pieds.
     const MAX_ATTEMPTS: usize = 3;
+    /// Attente maximale du verrou de remplacement : son détenteur ne fait
+    /// qu'une sonde (500 ms au plus) et un `rename`.
+    const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+    const LOCK_RETRY: Duration = Duration::from_millis(10);
 
     pub(super) async fn publish(dir: &Path, name: &str) -> Result<Listener, PublishError> {
         let canonical = dir.join(name);
-        let random = getrandom::u64().map_err(io::Error::from)?;
-        let private = dir.join(format!(".p{random:016x}"));
+        // 48 bits : `.p` + 12 hex = 14 octets, la longueur de `daemon-v1.sock`,
+        // pour que le nom privé tienne dans `sun_path` dès que le canonique y tient.
+        let random = getrandom::u64().map_err(io::Error::from)? & 0xffff_ffff_ffff;
+        let private = dir.join(format!(".p{random:012x}"));
         // `bind` écoute déjà : un concurrent qui sonde après le lien voit `Connected`.
         let listener = UnixListener::bind(&private)?;
         let placed = place(&private, &canonical).await;
@@ -149,23 +158,30 @@ mod unix {
     async fn place(private: &Path, canonical: &Path) -> Result<(), PublishError> {
         let own = fs::symlink_metadata(private)?.ino();
         for _ in 0..MAX_ATTEMPTS {
+            // Entrée libre : le lien exclusif suffit, sans verrou.
             match fs::hard_link(private, canonical) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
             }
-            // Entrée occupée : ne la remplacer qu'après preuve de mort.
+            // Entrée occupée : un seul publieur à la fois la remplace, après
+            // preuve de mort. Le verrou est rendu en sortant de l'itération.
+            let _lock = lock(&canonical.with_extension("lock")).await?;
             let Some(before) = inode(canonical)? else {
                 continue;
             };
-            if !is_dead(canonical).await? || inode(canonical)? != Some(before) {
-                continue;
+            match probe_path(canonical).await {
+                Liveness::Refused => {}
+                Liveness::Missing => continue,
+                Liveness::Connected => return Err(PublishError::AlreadyRunning),
+                Liveness::Unknown => return Err(PublishError::Undecidable),
             }
-            if !is_dead(canonical).await? {
+            // Sous le verrou, seul un `link` peut encore changer l'entrée, et
+            // seulement si elle a disparu.
+            if inode(canonical)? != Some(before) {
                 continue;
             }
             fs::rename(private, canonical)?;
-            // Un concurrent a pu renommer le sien par-dessus le nôtre.
             return if inode(canonical)? == Some(own) {
                 Ok(())
             } else {
@@ -175,13 +191,26 @@ mod unix {
         Err(PublishError::Undecidable)
     }
 
-    /// `true` si l'entrée est morte, `false` si elle a disparu (à retenter).
-    async fn is_dead(canonical: &Path) -> Result<bool, PublishError> {
-        match probe_path(canonical).await {
-            Liveness::Refused => Ok(true),
-            Liveness::Missing => Ok(false),
-            Liveness::Connected => Err(PublishError::AlreadyRunning),
-            Liveness::Unknown => Err(PublishError::Undecidable),
+    /// Verrou exclusif sur `path` (créé en 0600, jamais supprimé), sans
+    /// bloquer le runtime ; `Undecidable` passé [`LOCK_TIMEOUT`].
+    async fn lock(path: &Path) -> Result<File, PublishError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    sleep(LOCK_RETRY).await;
+                }
+                Err(TryLockError::WouldBlock) => return Err(PublishError::Undecidable),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
         }
     }
 
@@ -201,16 +230,13 @@ mod pipe {
     use std::io;
     use std::ptr;
 
+    use nyris_runtime::win_pipe;
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, LocalFree};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
     use super::{Listener, Liveness, PublishError, liveness};
 
@@ -220,22 +246,32 @@ mod pipe {
                 name: name.to_owned(),
                 server,
             }),
-            // `first_pipe_instance` : le tube existe déjà.
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-                Err(PublishError::AlreadyRunning)
-            }
+            // `first_pipe_instance` : le tube existe déjà. Seul un serveur de
+            // l'utilisateur courant prouve que notre démon tourne ; un tube
+            // posé par un autre utilisateur n'est pas un démon vivant.
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => match probe(name) {
+                Liveness::Connected => Err(PublishError::AlreadyRunning),
+                _ => Err(PublishError::Undecidable),
+            },
             Err(e) => Err(e.into()),
         }
     }
 
+    /// `Connected` seulement si le serveur du tube appartient à l'utilisateur courant.
     pub(super) fn probe(name: &str) -> Liveness {
-        liveness(ClientOptions::new().open(name).map(drop))
+        match ClientOptions::new().open(name) {
+            Ok(client) => match win_pipe::pipe_server_is_current_user(&client) {
+                Ok(true) => Liveness::Connected,
+                _ => Liveness::Unknown,
+            },
+            Err(e) => liveness(Err(e)),
+        }
     }
 
     /// Instance du tube accessible au seul utilisateur courant, fermée aux
     /// clients distants.
     pub(super) fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
-        let sddl: Vec<u16> = format!("D:P(A;;GA;;;{})\0", current_user_sid()?)
+        let sddl: Vec<u16> = format!("D:P(A;;GA;;;{})\0", win_pipe::current_user_sid()?)
             .encode_utf16()
             .collect();
         let mut descriptor = ptr::null_mut();
@@ -267,48 +303,5 @@ mod pipe {
         // SAFETY: bloc alloué par ConvertStringSecurityDescriptorToSecurityDescriptorW.
         unsafe { LocalFree(descriptor) };
         server
-    }
-
-    /// SID de l'utilisateur du processus, sous forme `S-1-5-...`.
-    fn current_user_sid() -> io::Result<String> {
-        let mut token: HANDLE = ptr::null_mut();
-        // SAFETY: pseudo-handle du processus courant ; `token` reçoit un handle fermé plus bas.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let sid = token_user_sid(token);
-        // SAFETY: handle ouvert ci-dessus.
-        unsafe { CloseHandle(token) };
-        sid
-    }
-
-    fn token_user_sid(token: HANDLE) -> io::Result<String> {
-        let mut len = 0u32;
-        // SAFETY: appel de dimensionnement, sans tampon ; échoue en donnant `len`.
-        unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut len) };
-        // Tampon de u64 : TOKEN_USER contient des pointeurs, alignés sur 8.
-        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-        // SAFETY: `buf` mesure au moins `len` octets.
-        let ok = unsafe {
-            GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len)
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: le système a écrit un TOKEN_USER en tête de `buf`, aligné.
-        let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
-        let mut wide = ptr::null_mut();
-        // SAFETY: SID valide tant que `buf` vit ; `wide` est libéré plus bas.
-        if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut wide) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `wide` est une chaîne UTF-16 terminée par NUL.
-        let sid = unsafe {
-            let len = (0..).take_while(|&i| *wide.add(i) != 0).count();
-            String::from_utf16_lossy(std::slice::from_raw_parts(wide, len))
-        };
-        // SAFETY: bloc alloué par ConvertSidToStringSidW.
-        unsafe { LocalFree(wide.cast()) };
-        Ok(sid)
     }
 }
