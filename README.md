@@ -40,7 +40,7 @@ Support/dev.nyris.Nyris`, Linux : `~/.local/share/nyris`, Windows :
 remplace, par exemple pour un essai jetable :
 
 ```sh
-NYRIS_HOME=/tmp/nyris-essai ./target/debug/nyris status
+NYRIS_HOME=$(mktemp -d) ./target/debug/nyris status
 ```
 
 ## Licence
