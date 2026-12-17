@@ -193,3 +193,25 @@ async fn foreign_pipe_is_undecidable() {
     let got = publish(&endpoint, &lock).await;
     assert!(matches!(got, Err(PublishError::Undecidable)), "{got:?}");
 }
+
+/// Le verrou vit hors du dossier du socket : un nettoyeur de /tmp qui efface
+/// le socket ne laisse pas un second démon gagner.
+#[cfg(unix)]
+#[tokio::test]
+async fn lock_elsewhere_survives_socket_cleanup() {
+    let (dir, endpoint, _) = test_endpoint();
+    let lock_dir = tempfile::tempdir().unwrap();
+    let lock = lock_dir.path().join("daemon-v1.lock");
+    let _first = publish(&endpoint, &lock).await.unwrap();
+    // Le nettoyeur vide tout le dossier du socket.
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let second = publish(&endpoint, &lock).await;
+    assert!(
+        matches!(second, Err(PublishError::AlreadyRunning)),
+        "{second:?}"
+    );
+    // Refusé avant de toucher au point d'accès.
+    assert!(!canonical(&endpoint).exists());
+}
