@@ -87,7 +87,7 @@ impl Listener {
                 match connected {
                     Ok(()) => return Ok(Box::new(current)),
                     // Instance inutilisable : jetée, on attend sur la neuve.
-                    Err(_) => continue,
+                    Err(e) => tracing::warn!(error = %e, "connexion au tube échouée"),
                 }
             },
         }

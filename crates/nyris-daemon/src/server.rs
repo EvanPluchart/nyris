@@ -1,0 +1,313 @@
+//! Vie du démon : publication, poignée de main authentifiée, requêtes, arrêt
+//! ordonné.
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use nyris_protocol::v1::{
+    self, Envelope, RejectReason, envelope::Kind, hello::Auth, request::Method, response,
+};
+use nyris_protocol::{FrameError, PROTOCOL_VERSION, read_frame, write_frame};
+use nyris_runtime::{Paths, PathsError, token};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+use crate::db;
+use crate::endpoint::{self, PublishError, Stream};
+use crate::pty_host::PtyHost;
+
+const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Délai de la poignée de main complète.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Délai d'écriture pendant l'arrêt : un client qui ne lit plus ne le retient pas.
+const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Délai laissé aux connexions pour se fermer avant d'être interrompues.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    #[error("daemon déjà lancé")]
+    AlreadyRunning,
+    #[error(transparent)]
+    Paths(#[from] PathsError),
+    #[error("publication du point d'accès : {0}")]
+    Publish(PublishError),
+    #[error("jeton local {} : {source}", path.display())]
+    Token { path: PathBuf, source: io::Error },
+    #[error("base {} : {source}", path.display())]
+    Db {
+        path: PathBuf,
+        source: rusqlite::Error,
+    },
+    #[error("lancement du pty-host {} : {source}", path.display())]
+    PtyHost { path: PathBuf, source: io::Error },
+}
+
+/// Étapes de l'arrêt, vues par les connexions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Running,
+    /// `ShuttingDown` à envoyer aux clients.
+    ShuttingDown,
+    /// Écoute fermée, verrou rendu : les connexions peuvent se fermer.
+    Closed,
+}
+
+/// Demande d'arrêt. `run` répond, une fois l'écoute arrêtée, par l'émetteur à
+/// déclencher quand le `Ok` est parti.
+type ShutdownRequest = oneshot::Sender<oneshot::Sender<()>>;
+
+struct State {
+    token: [u8; 32],
+    host_id: String,
+    started_at_ms: i64,
+    pty_host: Mutex<PtyHost>,
+    shutdown: mpsc::Sender<ShutdownRequest>,
+}
+
+/// Publie le point d'accès, sert les clients jusqu'à un `Shutdown`, puis
+/// s'arrête dans l'ordre (R6). Le socket n'est jamais supprimé.
+pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError> {
+    let endpoint = paths.endpoint()?;
+    let mut listener = match endpoint::publish(&endpoint).await {
+        Ok(listener) => listener,
+        Err(PublishError::AlreadyRunning) => return Err(DaemonError::AlreadyRunning),
+        Err(e) => return Err(DaemonError::Publish(e)),
+    };
+    // Seul le gagnant de la publication remplace le jeton.
+    let path = paths.token_path();
+    let token = token::create(&path).map_err(|source| DaemonError::Token { path, source })?;
+    let db = db::open(&paths.db_path).map_err(|source| DaemonError::Db {
+        path: paths.db_path.clone(),
+        source,
+    })?;
+    let pty_host = PtyHost::spawn(&pty_host_bin).map_err(|source| DaemonError::PtyHost {
+        path: pty_host_bin,
+        source,
+    })?;
+    let started_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let (shutdown, mut shutdown_requests) = mpsc::channel(1);
+    let state = Arc::new(State {
+        token,
+        host_id: db.host_id(),
+        started_at_ms,
+        pty_host: Mutex::new(pty_host),
+        shutdown,
+    });
+    let (phase, phase_rx) = watch::channel(Phase::Running);
+    tracing::info!(pid = std::process::id(), ?endpoint, "démon prêt");
+
+    let mut connections = JoinSet::new();
+    let request = loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(stream) => {
+                    connections.spawn(connection(stream, state.clone(), phase_rx.clone()));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "accept a échoué");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+            Some(request) = shutdown_requests.recv() => break request,
+            Some(done) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(e) = done {
+                    tracing::error!(error = %e, "tâche de connexion interrompue");
+                }
+            }
+        }
+    };
+
+    // 1. Plus d'`accept`. Les demandes d'arrêt suivantes échouent aussitôt.
+    drop(shutdown_requests);
+    tracing::info!("arrêt demandé");
+    // 2. `Ok` au demandeur.
+    let (sent, ok_sent) = oneshot::channel();
+    if request.send(sent).is_ok() {
+        let _ = ok_sent.await;
+    }
+    // 3. `ShuttingDown` aux autres connexions.
+    phase.send_replace(Phase::ShuttingDown);
+    // 4. pty-host.
+    state.pty_host.lock().await.stop().await;
+    // 5. Base.
+    drop(db);
+    // 6. Écoute fermée et verrou de vie rendu ; le socket reste en place.
+    drop(listener);
+    // 7. Connexions restantes.
+    phase.send_replace(Phase::Closed);
+    let drained = timeout(CLOSE_TIMEOUT, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        connections.shutdown().await;
+    }
+    tracing::info!("démon arrêté");
+    Ok(())
+}
+
+/// Une connexion : poignée de main, puis requêtes. Une erreur de trame ne
+/// ferme que cette connexion.
+async fn connection(
+    mut stream: Box<dyn Stream>,
+    state: Arc<State>,
+    mut phase: watch::Receiver<Phase>,
+) {
+    let accepted = tokio::select! {
+        // R14 : le délai couvre toute la poignée de main ; s'il expire, la
+        // connexion est fermée, la lecture abandonnée ne reprend jamais.
+        handshake = timeout(HELLO_TIMEOUT, handshake(&mut stream, &state)) => match handshake {
+            Ok(Ok(accepted)) => accepted,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "poignée de main : trame invalide");
+                false
+            }
+            Err(_) => {
+                tracing::debug!("pas de Hello dans le délai");
+                false
+            }
+        },
+        () = closed(&mut phase) => false,
+    };
+    if accepted {
+        serve(&mut stream, &state, &mut phase).await;
+    }
+}
+
+/// `Ok(true)` si le client est accepté ; sinon la connexion se ferme.
+async fn handshake(stream: &mut Box<dyn Stream>, state: &State) -> Result<bool, FrameError> {
+    let hello = match read_frame::<_, Envelope>(stream).await? {
+        Some(Envelope {
+            kind: Some(Kind::Hello(hello)),
+        }) => hello,
+        // EOF immédiat : une sonde (sous Windows, elle prend une instance du tube).
+        None => return Ok(false),
+        Some(_) => {
+            tracing::debug!("première trame autre que Hello");
+            return Ok(false);
+        }
+    };
+    let rejected = if hello.protocol_version != PROTOCOL_VERSION {
+        Some(RejectReason::UnsupportedVersion)
+    } else {
+        match &hello.auth {
+            Some(Auth::LocalToken(got)) if token::matches(&state.token, got) => None,
+            Some(Auth::DeviceProof(_)) => Some(RejectReason::UnsupportedAuth),
+            _ => Some(RejectReason::BadToken),
+        }
+    };
+    let reply = match rejected {
+        None => Kind::HelloAck(v1::HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            daemon_version: DAEMON_VERSION.into(),
+            host_id: state.host_id.clone(),
+            capabilities: vec![],
+        }),
+        Some(reason) => {
+            tracing::info!(?reason, version = hello.protocol_version, "client refusé");
+            Kind::HelloRejected(v1::HelloRejected {
+                reason: reason as i32,
+                daemon_protocol_version: PROTOCOL_VERSION,
+            })
+        }
+    };
+    write_frame(stream, &Envelope { kind: Some(reply) }).await?;
+    Ok(rejected.is_none())
+}
+
+/// Requêtes d'un client accepté, jusqu'à son départ ou l'arrêt du démon.
+async fn serve(stream: &mut Box<dyn Stream>, state: &State, phase: &mut watch::Receiver<Phase>) {
+    let notify = loop {
+        let frame = tokio::select! {
+            biased;
+            // R14 : la lecture en cours est abandonnée, on ne relit plus.
+            _ = phase.wait_for(|p| *p != Phase::Running) => break true,
+            frame = read_frame::<_, Envelope>(stream) => frame,
+        };
+        let request = match frame {
+            Ok(Some(Envelope {
+                kind: Some(Kind::Request(request)),
+            })) => request,
+            Ok(None) => return,
+            Ok(Some(_)) => {
+                tracing::warn!("trame inattendue, connexion fermée");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "trame invalide, connexion fermée");
+                return;
+            }
+        };
+        let result = match request.method {
+            Some(Method::GetStatus(_)) => response::Result::Status(status(state).await),
+            Some(Method::Shutdown(_)) => {
+                shutdown(stream, state, request.id).await;
+                break false;
+            }
+            None => response::Result::Error(v1::Error {
+                code: "unknown_method".into(),
+                message: "méthode inconnue".into(),
+            }),
+        };
+        if let Err(e) = write_frame(stream, &response(request.id, result)).await {
+            tracing::debug!(error = %e, "réponse non remise, connexion fermée");
+            return;
+        }
+    };
+    if notify {
+        let event = Envelope {
+            kind: Some(Kind::Event(v1::Event {
+                kind: Some(v1::event::Kind::ShuttingDown(v1::ShuttingDown {})),
+            })),
+        };
+        let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, write_frame(stream, &event)).await;
+    }
+    // EOF seulement une fois l'écoute fermée et le verrou rendu (R6).
+    closed(phase).await;
+}
+
+/// Demande l'arrêt à `run` et répond `Ok` une fois l'écoute arrêtée. Si un
+/// arrêt est déjà en cours, répond `Ok` aussitôt.
+async fn shutdown(stream: &mut Box<dyn Stream>, state: &State, id: u64) {
+    let (request, accepted) = oneshot::channel();
+    let sent = match state.shutdown.send(request).await {
+        Ok(()) => accepted.await.ok(),
+        Err(_) => None,
+    };
+    let ok = response(id, response::Result::Ok(v1::Empty {}));
+    let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, write_frame(stream, &ok)).await;
+    if let Some(sent) = sent {
+        let _ = sent.send(());
+    }
+}
+
+async fn status(state: &State) -> v1::Status {
+    v1::Status {
+        daemon_version: DAEMON_VERSION.into(),
+        protocol_version: PROTOCOL_VERSION,
+        pid: std::process::id(),
+        host_id: state.host_id.clone(),
+        started_at_ms: state.started_at_ms,
+        pty_host_alive: state.pty_host.lock().await.alive().await,
+    }
+}
+
+fn response(id: u64, result: response::Result) -> Envelope {
+    Envelope {
+        kind: Some(Kind::Response(v1::Response {
+            id,
+            result: Some(result),
+        })),
+    }
+}
+
+/// Attend la phase `Closed` (ou la fin de `run`).
+async fn closed(phase: &mut watch::Receiver<Phase>) {
+    let _ = phase.wait_for(|p| *p == Phase::Closed).await;
+}
