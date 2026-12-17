@@ -36,13 +36,13 @@ Le protocole et l'authentification sont pensés pour le mobile dès maintenant :
 
 ### Nouveau (hors Orca et T3Code)
 
-- [ ] Workspace Cargo : `nyris-app` (GPUI), `nyris-daemon`, `nyris-cli`, `nyris-protocol`
+- [x] Workspace Cargo : `nyris-app` (GPUI), `nyris-daemon`, `nyris-cli`, `nyris-protocol`
 - [ ] L'app GPUI s'ouvre sur macOS, Linux et Windows et se connecte au démon, qu'elle lance s'il ne tourne pas
-- [ ] Protocole versionné (`nyris-protocol`) : requêtes, événements, flux binaires (terminal), négociation de version
-- [ ] Transport abstrait : socket local (Unix / named pipe) d'abord, WebSocket chiffré ensuite pour le relay, même protocole au-dessus
+- [x] Protocole versionné (`nyris-protocol`) : requêtes, événements, flux binaires (terminal), négociation de version
+- [x] Transport abstrait : socket local (Unix / named pipe) d'abord, WebSocket chiffré ensuite pour le relay, même protocole au-dessus
 - [ ] Authentification dès le départ : jeton local, appareils appairés avec une clé par appareil, révocables (même si seul le desktop s'en sert au début)
-- [ ] Schéma du protocole exportable pour générer les clients Kotlin et Swift
-- [ ] Aucun état durable dans l'UI : tout vit dans le démon (SQLite) ; l'app GPUI est un client comme le mobile
+- [x] Schéma du protocole exportable pour générer les clients Kotlin et Swift
+- [x] Aucun état durable dans l'UI : tout vit dans le démon (SQLite) ; l'app GPUI est un client comme le mobile
 - [ ] CI GitHub Actions : build et tests sur les 3 OS, binaires téléchargeables
 - [ ] Logs et rapports de crash locaux (démon et app)
 
