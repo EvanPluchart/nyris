@@ -328,6 +328,9 @@ async fn shutdown_stops_daemon_and_keeps_socket_file() {
             "le socket ne doit jamais être supprimé"
         );
     }
-    // Le verrou de vie est rendu : un nouveau démon peut publier.
+    // Le verrou de vie est rendu : un nouveau démon peut publier. Sous
+    // Windows, seulement une fois les clients partis (une instance du tube
+    // vit tant qu'un client la tient).
+    drop((s, other));
     nyris_daemon::endpoint::publish(&endpoint).await.unwrap();
 }
