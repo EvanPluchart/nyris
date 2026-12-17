@@ -61,9 +61,9 @@ async fn second_publish_is_already_running() {
 async fn live_daemon_not_replaced_even_if_unresponsive() {
     let (_dir, endpoint) = test_endpoint();
     let _first = publish(&endpoint).await.unwrap();
-    // Remplit le carnet d'attente : personne n'appelle `accept`.
+    // Remplit le carnet d'attente (~128 sous macOS) : personne n'appelle `accept`.
     let mut pending = Vec::new();
-    for _ in 0..1024 {
+    for _ in 0..256 {
         let connect = tokio::net::UnixStream::connect(canonical(&endpoint));
         match tokio::time::timeout(std::time::Duration::from_millis(100), connect).await {
             Ok(Ok(stream)) => pending.push(stream),
