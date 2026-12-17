@@ -1,18 +1,29 @@
 //! Publication du point d'accès du démon : un seul démon le détient, et
 //! l'entrée d'un démon mort n'est remplacée qu'après preuve de sa mort.
 //!
-//! Unix : la preuve de mort est le verrou `daemon-v{N}.lock`, tenu par le
-//! démon toute sa vie et rendu par le noyau à sa mort (`kill -9` compris). Un
-//! socket qui refuse les connexions ne prouve rien : un démon vivant au
-//! carnet d'attente plein répond aussi `ECONNREFUSED` sous macOS.
+//! Sur toutes les plateformes, la preuve de mort est le verrou
+//! `runtime_dir/daemon-v{N}.lock` ([`Paths::lock_path`]), pris avant de toucher
+//! au point d'accès, tenu par le démon toute sa vie et rendu par le système à
+//! sa mort (`kill -9` compris). Il vit dans `runtime_dir`, jamais à côté d'un
+//! socket replié sous `/tmp` qu'un nettoyeur pourrait vider. Le fichier n'est
+//! jamais supprimé (Unix : 0600). Un socket qui refuse les connexions ne prouve
+//! rien : un démon vivant au carnet d'attente plein répond aussi
+//! `ECONNREFUSED` sous macOS.
 //!
-//! Le socket canonique n'est jamais supprimé, ni à l'arrêt ni dans un `Drop` :
+//! Windows : verrou en main, un tube déjà présent appartient à un étranger ou
+//! à des clients du démon précédent ; on ne publie pas (`Undecidable`).
+//!
+//! Unix : le socket canonique n'est jamais supprimé, ni à l'arrêt ni dans un `Drop` :
 //! seul le publieur suivant, verrou en main, le remplace (`link` exclusif,
 //! sinon `rename`).
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
+use std::path::Path;
 
 use nyris_runtime::Endpoint;
+#[cfg(doc)]
+use nyris_runtime::Paths;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Délai de connexion d'une sonde (Unix ; l'ouverture d'un tube est immédiate).
@@ -54,12 +65,14 @@ pub enum Listener {
     Unix {
         listener: tokio::net::UnixListener,
         /// Verrou de vie du démon, rendu avec le `Listener`.
-        _lock: std::fs::File,
+        _lock: File,
     },
     #[cfg(windows)]
     Pipe {
         name: String,
         server: tokio::net::windows::named_pipe::NamedPipeServer,
+        /// Verrou de vie du démon, rendu avec le `Listener`.
+        _lock: File,
     },
 }
 
@@ -75,7 +88,7 @@ impl Listener {
             #[cfg(unix)]
             Listener::Unix { listener, .. } => Ok(Box::new(listener.accept().await?.0)),
             #[cfg(windows)]
-            Listener::Pipe { name, server } => loop {
+            Listener::Pipe { name, server, .. } => loop {
                 let connected = server.connect().await;
                 // Instance suivante avant de rendre celle-ci : le tube ne
                 // disparaît jamais, personne ne peut le recréer entre-temps.
@@ -114,15 +127,31 @@ fn liveness(connected: io::Result<()>) -> Liveness {
     }
 }
 
-/// Publie le point d'accès, ou échoue si un démon le détient déjà ou si l'on
-/// ne peut pas prouver que le précédent est mort.
-pub async fn publish(endpoint: &Endpoint) -> Result<Listener, PublishError> {
+/// Prend le verrou de vie `lock_path`, puis publie le point d'accès. Échoue
+/// si un démon tient déjà le verrou, ou si l'on ne peut pas prouver que le
+/// précédent est mort.
+pub async fn publish(endpoint: &Endpoint, lock_path: &Path) -> Result<Listener, PublishError> {
+    let lock = lock(lock_path)?;
     match endpoint {
         #[cfg(unix)]
-        Endpoint::UnixSocket { dir, name } => unix::publish(dir, name).await,
+        Endpoint::UnixSocket { dir, name } => unix::publish(dir, name, lock).await,
         #[cfg(windows)]
-        Endpoint::NamedPipe(name) => pipe::publish(name),
+        Endpoint::NamedPipe(name) => pipe::publish(name, lock),
         _ => Err(io::Error::from(io::ErrorKind::Unsupported).into()),
+    }
+}
+
+/// Verrou de vie : libre, il prouve que l'ancien démon est mort.
+fn lock(path: &Path) -> Result<File, PublishError> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let lock = options.open(path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(PublishError::AlreadyRunning),
+        Err(TryLockError::Error(e)) => Err(e.into()),
     }
 }
 
@@ -136,29 +165,21 @@ async fn probe_path(path: &std::path::Path) -> Liveness {
 
 #[cfg(unix)]
 mod unix {
-    use std::fs::{self, OpenOptions, TryLockError};
+    use std::fs::{self, File};
     use std::io;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::UnixListener;
     use std::path::Path;
 
     use super::{Listener, PublishError};
 
-    pub(super) async fn publish(dir: &Path, name: &str) -> Result<Listener, PublishError> {
+    /// `lock` : verrou de vie déjà tenu.
+    pub(super) async fn publish(
+        dir: &Path,
+        name: &str,
+        lock: File,
+    ) -> Result<Listener, PublishError> {
         let canonical = dir.join(name);
-        // Verrou de vie : libre, il prouve que l'ancien démon est mort.
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(canonical.with_extension("lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(PublishError::AlreadyRunning),
-            Err(TryLockError::Error(e)) => return Err(e.into()),
-        }
         // 48 bits : `.p` + 12 hex = 14 octets, la longueur de `daemon-v1.sock`,
         // pour que le nom privé tienne dans `sun_path` dès que le canonique y tient.
         let random = getrandom::u64().map_err(io::Error::from)? & 0xffff_ffff_ffff;
@@ -201,6 +222,7 @@ mod unix {
 /// Tube nommé Windows réservé à l'utilisateur courant.
 #[cfg(windows)]
 mod pipe {
+    use std::fs::File;
     use std::io;
     use std::ptr;
 
@@ -214,19 +236,20 @@ mod pipe {
 
     use super::{Listener, Liveness, PublishError, liveness};
 
-    pub(super) fn publish(name: &str) -> Result<Listener, PublishError> {
+    /// `lock` : verrou de vie déjà tenu.
+    pub(super) fn publish(name: &str, lock: File) -> Result<Listener, PublishError> {
         match create(name, true) {
             Ok(server) => Ok(Listener::Pipe {
                 name: name.to_owned(),
                 server,
+                _lock: lock,
             }),
-            // `first_pipe_instance` : le tube existe déjà. Seul un serveur de
-            // l'utilisateur courant prouve que notre démon tourne ; un tube
-            // posé par un autre utilisateur n'est pas un démon vivant.
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => match probe(name) {
-                Liveness::Connected => Err(PublishError::AlreadyRunning),
-                _ => Err(PublishError::Undecidable),
-            },
+            // `first_pipe_instance` : le tube existe déjà. Verrou en main, ce
+            // n'est pas notre démon : un étranger, ou une instance que des
+            // clients du démon précédent tiennent encore.
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                Err(PublishError::Undecidable)
+            }
             Err(e) => Err(e.into()),
         }
     }

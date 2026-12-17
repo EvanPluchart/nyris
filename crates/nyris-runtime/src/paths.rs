@@ -52,7 +52,7 @@ pub enum Endpoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     pub data_dir: PathBuf,
-    /// Dossier privé du démon (socket, jeton).
+    /// Dossier privé du démon (socket, jeton, verrou de vie).
     pub runtime_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub db_path: PathBuf,
@@ -92,6 +92,13 @@ impl Paths {
     pub fn token_path(&self) -> PathBuf {
         self.runtime_dir
             .join(format!("daemon-v{PROTOCOL_VERSION}.token"))
+    }
+
+    /// Verrou de vie du démon, sur toutes les plateformes :
+    /// `runtime_dir/daemon-v{N}.lock`.
+    pub fn lock_path(&self) -> PathBuf {
+        self.runtime_dir
+            .join(format!("daemon-v{PROTOCOL_VERSION}.lock"))
     }
 
     /// Point d'accès du démon. Sous Unix, `runtime_dir/daemon-v{N}.sock` si le

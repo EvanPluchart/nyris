@@ -277,7 +277,9 @@ async fn garbage_frame_does_not_kill_daemon() {
     bad.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
     bad.flush().await.unwrap();
     // Le démon ferme cette connexion-là…
-    let got = timeout(Duration::from_secs(5), read_frame::<_, Envelope>(&mut bad)).await;
+    // 1 s : bien avant le délai de poignée de main (5 s), c'est la trame
+    // trop grande qui la ferme.
+    let got = timeout(Duration::from_secs(1), read_frame::<_, Envelope>(&mut bad)).await;
     assert!(matches!(got, Ok(Ok(None) | Err(_))), "{got:?}");
 
     // …et sert toujours les autres.
@@ -332,5 +334,7 @@ async fn shutdown_stops_daemon_and_keeps_socket_file() {
     // Windows, seulement une fois les clients partis (une instance du tube
     // vit tant qu'un client la tient).
     drop((s, other));
-    nyris_daemon::endpoint::publish(&endpoint).await.unwrap();
+    nyris_daemon::endpoint::publish(&endpoint, &d.paths.lock_path())
+        .await
+        .unwrap();
 }

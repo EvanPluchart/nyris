@@ -36,13 +36,18 @@ pub struct PtyHost {
 
 impl PtyHost {
     pub fn spawn(bin: &Path) -> io::Result<PtyHost> {
-        let mut child = Command::new(bin)
+        let mut command = Command::new(bin);
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             // Filet de sécurité si le démon s'arrête sans passer par `stop`.
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        // Démon détaché, sans console : sans ce drapeau, Windows en ouvrirait
+        // une fenêtre pour le pty-host.
+        #[cfg(windows)]
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        let mut child = command.spawn()?;
         let pipes = child.stdin.take().zip(child.stdout.take());
         Ok(PtyHost { child, pipes })
     }
@@ -66,6 +71,8 @@ impl PtyHost {
             Ok(Ok(Some(PtyHostFrame { kind: Some(Kind::Pong(Pong { nonce: got })) }))) if got == nonce
         );
         if !alive {
+            // ponytail: un seul ping lent (> 1 s) condamne le pty-host pour la
+            // vie du démon ; J2 doit ajouter tolérance et relance.
             tracing::warn!(?answer, "le pty-host ne répond plus");
             self.pipes = None;
         }

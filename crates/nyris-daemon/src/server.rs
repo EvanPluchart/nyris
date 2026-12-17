@@ -72,7 +72,7 @@ struct State {
 /// s'arrête dans l'ordre (R6). Le socket n'est jamais supprimé.
 pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError> {
     let endpoint = paths.endpoint()?;
-    let mut listener = match endpoint::publish(&endpoint).await {
+    let mut listener = match endpoint::publish(&endpoint, &paths.lock_path()).await {
         Ok(listener) => listener,
         Err(PublishError::AlreadyRunning) => return Err(DaemonError::AlreadyRunning),
         Err(e) => return Err(DaemonError::Publish(e)),
