@@ -54,6 +54,17 @@ impl From<FrameError> for ClientError {
     }
 }
 
+/// Pourquoi une connexion s'est fermée, selon [`Connection::closed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosedReason {
+    /// Le démon a annoncé son arrêt (événement `ShuttingDown`).
+    ShuttingDown,
+    /// Fin de flux sans annonce : démon tué, ou arrêté en pleine trame.
+    Eof,
+    /// Erreur d'E/S ou de décodage, avec son message.
+    Error(String),
+}
+
 /// Connexion authentifiée au démon.
 #[derive(Debug)]
 pub struct Connection {
@@ -89,6 +100,25 @@ impl Connection {
         });
         eof.await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    }
+
+    /// Attend que la connexion se ferme, en ignorant les autres trames.
+    /// Annulable (drop du futur) entre deux trames ; l'annuler en pleine
+    /// trame désynchronise le flux, la connexion ne doit alors plus servir.
+    pub async fn closed(&mut self) -> ClosedReason {
+        loop {
+            match read_frame::<_, Envelope>(&mut self.stream).await {
+                Ok(Some(Envelope {
+                    kind:
+                        Some(Kind::Event(v1::Event {
+                            kind: Some(v1::event::Kind::ShuttingDown(_)),
+                        })),
+                })) => return ClosedReason::ShuttingDown,
+                Ok(Some(_)) => {}
+                Ok(None) | Err(FrameError::Truncated) => return ClosedReason::Eof,
+                Err(e) => return ClosedReason::Error(e.to_string()),
+            }
+        }
     }
 
     /// Envoie une requête et renvoie le résultat de sa réponse ; les
@@ -188,10 +218,12 @@ pub async fn ensure_daemon_with(
     }
 }
 
-/// `NYRIS_DAEMON_BIN`, sinon `nyris-daemon` à côté de l'exécutable courant.
+/// `NYRIS_DAEMON_BIN` (rendu absolu : le démon est lancé depuis un autre
+/// dossier), sinon `nyris-daemon` à côté de l'exécutable courant.
 pub fn daemon_binary() -> PathBuf {
     if let Some(bin) = std::env::var_os("NYRIS_DAEMON_BIN").filter(|v| !v.is_empty()) {
-        return PathBuf::from(bin);
+        let bin = PathBuf::from(bin);
+        return std::path::absolute(&bin).unwrap_or(bin);
     }
     let name = format!("nyris-daemon{}", std::env::consts::EXE_SUFFIX);
     match std::env::current_exe() {

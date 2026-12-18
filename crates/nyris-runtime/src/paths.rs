@@ -88,6 +88,21 @@ impl Paths {
         Ok(paths)
     }
 
+    /// Réglages de l'utilisateur : `data_dir/settings.json`.
+    pub fn settings_path(&self) -> PathBuf {
+        self.data_dir.join("settings.json")
+    }
+
+    /// Raccourcis de l'utilisateur : `data_dir/keybindings.json`.
+    pub fn keybindings_path(&self) -> PathBuf {
+        self.data_dir.join("keybindings.json")
+    }
+
+    /// Thèmes de l'utilisateur : `data_dir/themes`.
+    pub fn themes_dir(&self) -> PathBuf {
+        self.data_dir.join("themes")
+    }
+
     /// Chemin du jeton local : `runtime_dir/daemon-v{N}.token`.
     pub fn token_path(&self) -> PathBuf {
         self.runtime_dir
