@@ -161,6 +161,9 @@ fn start_watching(path: PathBuf, cx: &mut App) -> notify::Result<()> {
             while rx.try_recv().is_ok() {}
             cx.update(|cx| {
                 let errors = load_keymap(&path, cx);
+                // macOS fige les raccourcis des menus à leur pose : sans cela, un raccourci
+                // changé ou désactivé (`null`) resterait celui du menu.
+                crate::menus::set_menus(cx);
                 // La fenêtre principale est la première ouverte ; avant elle, l'erreur est loguée.
                 if let Some(window) = cx.windows().first().copied() {
                     show_errors(&errors, window, cx);
@@ -190,9 +193,15 @@ mod tests {
 
     use super::*;
     use crate::keymap::{KeymapBase, install_defaults};
+    use crate::menus::AppSettings;
+    use crate::settings::Settings;
 
     fn setup(cx: &mut App) {
         gpui_kit::init(cx);
+        cx.set_global(AppSettings {
+            settings: Settings::default(),
+            path: None,
+        });
         install_defaults(cx);
     }
 
@@ -438,6 +447,12 @@ mod tests {
             first(cx).as_deref() == Some("nyris::Quit")
         })
         .await;
+        // macOS fige le raccourci affiché (et actif) d'un menu quand on le pose : il faut le refaire.
+        let menus = cx.update(|cx| cx.get_menus()).unwrap();
+        assert!(
+            !menus.is_empty(),
+            "menus non reconstruits après rechargement"
+        );
 
         // Un éditeur remplace le fichier par renommage : le dossier est surveillé, pas le fichier.
         let next = br#"[{ "bindings": { "secondary-j": "nyris::ThemeDark" } }]"#;

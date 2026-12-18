@@ -33,7 +33,9 @@ pub fn init(cx: &mut App) {
     set_menus(cx);
 }
 
-fn set_menus(cx: &mut App) {
+/// (Re)pose la barre de menus. macOS y fige le raccourci affiché, et actif, de chaque entrée au
+/// moment de la pose : à refaire après tout changement du keymap (rechargement de `keybindings.json`).
+pub(crate) fn set_menus(cx: &mut App) {
     let choice = cx.global::<AppSettings>().settings.theme;
     cx.set_menus([
         Menu::new("Nyris").items([MenuItem::action("Quitter", Quit)]),
