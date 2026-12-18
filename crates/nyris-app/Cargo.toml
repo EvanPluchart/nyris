@@ -11,7 +11,13 @@ gpui_platform.workspace = true
 gpui_util.workspace = true
 nyris-protocol.workspace = true
 nyris-runtime.workspace = true
+nyris-ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

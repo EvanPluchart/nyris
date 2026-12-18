@@ -1,6 +1,8 @@
 //! `nyris-app` : fenêtre de bureau de Nyris, connectée au démon.
 
 mod gpui_tokio;
+#[allow(dead_code)] // câblé en Task 5
+mod settings;
 mod status_view;
 
 use std::process::ExitCode;
