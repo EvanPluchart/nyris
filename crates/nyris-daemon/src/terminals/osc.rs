@@ -170,13 +170,21 @@ fn hostname() -> String {
 mod tests {
     use super::*;
 
-    const STREAM: &[u8] = b"avant\x1b]7;file://localhost/tmp/sous%20dossier%20%C3%A9\x07\
+    /// Chemin `/C:/…` : absolu sous Unix, et lecteur sous Windows (où `/tmp` serait refusé).
+    const STREAM: &[u8] = b"avant\x1b]7;file://localhost/C:/tmp/sous%20dossier%20%C3%A9\x07\
         \x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x1b\\sortie\x1b]133;D;42\x07\
         \x1b]0;titre\x07\x1b]133;D\x07\x1b[31mrouge";
 
     fn expected() -> Vec<Mark> {
         vec![
-            Mark::Cwd("/tmp/sous dossier é".into()),
+            Mark::Cwd(
+                if cfg!(windows) {
+                    "C:/tmp/sous dossier é"
+                } else {
+                    "/C:/tmp/sous dossier é"
+                }
+                .into(),
+            ),
             Mark::Command(CommandPhase::Prompt, None),
             Mark::Command(CommandPhase::Input, None),
             Mark::Command(CommandPhase::Running, None),
