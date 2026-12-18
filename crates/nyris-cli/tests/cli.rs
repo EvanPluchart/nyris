@@ -35,20 +35,6 @@ impl Home {
             .env("NYRIS_PTY_HOST_IDLE_MS", "300");
         cmd
     }
-
-    /// Sortie de `nyris <args>` une fois `ready` vraie (le démon s'attache au
-    /// pty-host en arrière-plan), 5 s au plus.
-    fn stdout_when(&self, args: &[&str], ready: impl Fn(&str) -> bool) -> String {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let out = self.nyris().args(args).assert().success();
-            let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
-            if ready(&stdout) || std::time::Instant::now() >= deadline {
-                return stdout;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
 }
 
 impl Drop for Home {
@@ -60,10 +46,9 @@ impl Drop for Home {
 #[test]
 fn status_json_has_fields() {
     let home = Home::new();
-    let stdout = home.stdout_when(&["status", "--json"], |s| {
-        s.contains("\"pty_host_alive\":true")
-    });
-    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    // Premier appel : il lance le démon, qui lance le pty-host.
+    let out = home.nyris().args(["status", "--json"]).assert().success();
+    let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
     let object = json.as_object().unwrap();
     let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
     keys.sort_unstable();
@@ -89,7 +74,9 @@ fn status_json_has_fields() {
 #[test]
 fn status_text_is_human() {
     let home = Home::new();
-    let stdout = home.stdout_when(&["status"], |s| s.contains("terminaux : prêt"));
+    // Premier appel : il lance le démon, qui lance le pty-host.
+    let out = home.nyris().arg("status").assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("démon"), "{stdout}");
     assert!(stdout.contains("protocole 1"), "{stdout}");
     assert!(stdout.contains("pid"), "{stdout}");

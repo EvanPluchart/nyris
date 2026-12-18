@@ -4,7 +4,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nyris_protocol::v1::{
@@ -68,7 +68,7 @@ struct State {
     host_id: String,
     started_at_ms: i64,
     /// Connexion au pty-host établie, tenue par `pty_host::supervise`.
-    pty_host_alive: Arc<AtomicBool>,
+    pty_host_alive: watch::Receiver<bool>,
     shutdown: mpsc::Sender<ShutdownRequest>,
     /// Identifiant de la prochaine connexion acceptée.
     next_conn_id: AtomicU64,
@@ -96,12 +96,8 @@ pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError>
         source,
     })?;
     // En arrière-plan : ni le démarrage ni `GetStatus` n'attendent le pty-host.
-    let pty_host_alive = Arc::new(AtomicBool::new(false));
-    let supervisor = tokio::spawn(pty_host::supervise(
-        paths.clone(),
-        pty_host_bin,
-        pty_host_alive.clone(),
-    ));
+    let (alive, pty_host_alive) = watch::channel(false);
+    let supervisor = tokio::spawn(pty_host::supervise(paths.clone(), pty_host_bin, alive));
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
@@ -150,6 +146,7 @@ pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError>
     phase.send_replace(Phase::ShuttingDown);
     // 4. Connexion au pty-host fermée ; lui et ses PTY continuent.
     supervisor.abort();
+    let _ = supervisor.await;
     // 5. Base.
     drop(db);
     // 6. Écoute fermée et verrou de vie rendu ; le socket reste en place.
@@ -253,6 +250,10 @@ async fn serve(stream: Box<dyn Stream>, state: Arc<State>, mut phase: watch::Rec
         tx,
         id: state.next_conn_id.fetch_add(1, Ordering::Relaxed),
     };
+    tokio::spawn(push_pty_host_state(
+        conn.clone(),
+        state.pty_host_alive.clone(),
+    ));
     let (read_done, read_done_rx) = oneshot::channel::<()>();
     let read = async move {
         // Lâchées à la sortie : les requêtes en cours sont interrompues.
@@ -311,6 +312,28 @@ async fn serve(stream: Box<dyn Stream>, state: Arc<State>, mut phase: watch::Rec
         drop(read_done);
     };
     tokio::join!(read, write_loop(writer, rx, read_done_rx));
+}
+
+/// Pousse `PtyHostState` au client : l'état courant juste après `HelloAck`,
+/// puis chaque changement, jusqu'à la fermeture de la connexion.
+async fn push_pty_host_state(conn: ConnHandle, mut alive: watch::Receiver<bool>) {
+    loop {
+        let state = v1::PtyHostState {
+            alive: *alive.borrow_and_update(),
+        };
+        let event = Envelope {
+            kind: Some(Kind::Event(v1::Event {
+                kind: Some(v1::event::Kind::PtyHostState(state)),
+            })),
+        };
+        if conn.tx.send(event).await.is_err() {
+            return;
+        }
+        tokio::select! {
+            changed = alive.changed() => if changed.is_err() { return },
+            () = conn.tx.closed() => return,
+        }
+    }
 }
 
 /// Écrit les trames de la connexion. Une fois la lectrice partie, envoie ce
@@ -382,7 +405,7 @@ fn status(state: &State) -> v1::Status {
         pid: std::process::id(),
         host_id: state.host_id.clone(),
         started_at_ms: state.started_at_ms,
-        pty_host_alive: state.pty_host_alive.load(Ordering::Relaxed),
+        pty_host_alive: *state.pty_host_alive.borrow(),
     }
 }
 

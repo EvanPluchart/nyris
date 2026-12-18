@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use nyris_protocol::v1::ClientKind;
+use nyris_protocol::v1::{self, ClientKind};
 use nyris_runtime::Paths;
 use nyris_runtime::client::{ClientError, connect, ensure_daemon};
 use tokio::time::timeout;
@@ -15,6 +15,8 @@ use tokio::time::timeout;
 /// s'il expire. `Shutdown` attend en plus la fermeture de la connexion (5 s).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Attente de l'attachement du pty-host par un démon tout juste lancé.
+const PTY_HOST_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
 #[command(
@@ -71,7 +73,24 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 
 async fn status(paths: &Paths, json: bool) -> Result<(), Box<dyn Error>> {
     let conn = ensure_daemon(paths, ClientKind::Cli).await?;
-    let status = within(REQUEST_TIMEOUT, conn.status()).await?;
+    // Abonné avant `status()` : aucun changement d'état du pty-host n'échappe.
+    let mut events = conn.events();
+    let mut status = within(REQUEST_TIMEOUT, conn.status()).await?;
+    if !status.pty_host_alive {
+        // Le démon s'attache au pty-host en arrière-plan et l'annonce.
+        let attached = timeout(PTY_HOST_WAIT, async {
+            loop {
+                match events.recv().await {
+                    Ok(v1::Event {
+                        kind: Some(v1::event::Kind::PtyHostState(state)),
+                    }) if state.alive => return true,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+                    _ => {}
+                }
+            }
+        });
+        status.pty_host_alive = attached.await.unwrap_or(false);
+    }
     let client_version = env!("CARGO_PKG_VERSION");
     if json {
         println!(

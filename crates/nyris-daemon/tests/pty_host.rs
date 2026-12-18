@@ -335,6 +335,38 @@ async fn status_reports_pty_host_alive() {
     wait_alive(&conn, false).await;
 }
 
+/// Un client connecté avant que le démon ne s'attache au pty-host apprend
+/// l'attachement par un événement, sans relire `Status`.
+#[tokio::test]
+async fn client_connected_before_attach_gets_pty_host_state() {
+    let (_dir, paths) = home();
+    let (mut listener, token) = fake_host(&paths).await;
+    let _daemon = start_in_process(&paths);
+    let conn = daemon_conn(&paths).await;
+    let mut events = conn.events();
+    assert!(!conn.status().await.unwrap().pty_host_alive);
+
+    let mut s = accept_daemon(&mut listener, &token).await;
+    send(&mut s, base_hello()).await;
+    let _serve = tokio::spawn(async move {
+        while let Ok(Some(PtyHostFrame { kind })) = read_frame(&mut s).await {
+            if let Some(Kind::Request(HostRequest {
+                id,
+                method: Some(Method::List(_)),
+            })) = kind
+            {
+                send(&mut s, listed(id, vec![])).await;
+            }
+        }
+    });
+    let attached = v1::event::Kind::PtyHostState(v1::PtyHostState { alive: true });
+    timeout(Duration::from_secs(5), async {
+        while events.recv().await.unwrap().kind.as_ref() != Some(&attached) {}
+    })
+    .await
+    .expect("PtyHostState { alive: true } attendu");
+}
+
 #[tokio::test]
 async fn daemon_uses_only_announced_capabilities() {
     let (_dir, paths) = home();

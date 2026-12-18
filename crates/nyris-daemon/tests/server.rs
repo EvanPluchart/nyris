@@ -90,15 +90,25 @@ impl Daemon {
         }
     }
 
-    /// Connexion authentifiée et son `HelloAck`.
+    /// Connexion authentifiée et son `HelloAck`, suivi de l'état du pty-host
+    /// (indisponible : pas de binaire).
     async fn authed(&self) -> (Box<dyn Stream>, v1::HelloAck) {
         let mut s = self.connect().await;
         let auth = Auth::LocalToken(self.token.to_vec());
         send(&mut s, hello(PROTOCOL_VERSION, Some(auth))).await;
-        match recv(&mut s).await.and_then(|e| e.kind) {
-            Some(Kind::HelloAck(ack)) => (s, ack),
+        let ack = match recv(&mut s).await.and_then(|e| e.kind) {
+            Some(Kind::HelloAck(ack)) => ack,
             other => panic!("HelloAck attendu : {other:?}"),
-        }
+        };
+        let pty_host = v1::event::Kind::PtyHostState(v1::PtyHostState { alive: false });
+        assert_eq!(
+            recv(&mut s).await.and_then(|e| e.kind),
+            Some(Kind::Event(v1::Event {
+                kind: Some(pty_host)
+            })),
+            "PtyHostState attendu juste après HelloAck"
+        );
+        (s, ack)
     }
 
     /// Envoie `auth` dans un `Hello` et renvoie le refus, suivi d'un EOF.

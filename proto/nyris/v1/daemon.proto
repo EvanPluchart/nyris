@@ -59,8 +59,11 @@ message Status {
   bool pty_host_alive = 6;
 }
 
-message Event { oneof kind { ShuttingDown shutting_down = 1; } }
+message Event { oneof kind { ShuttingDown shutting_down = 1; PtyHostState pty_host_state = 2; } }
 message ShuttingDown {}
+// Lien du démon au pty-host : envoyé juste après `HelloAck`, puis à chaque
+// changement (le démon s'y attache en arrière-plan).
+message PtyHostState { bool alive = 1; }
 
 message StreamData { uint64 stream_id = 1; uint64 seq = 2; bytes data = 3; }
 

@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use nyris_protocol::{FrameError, PTY_HOST_MAJOR, read_frame, write_frame};
 use nyris_runtime::client::{self, ClientError};
 use nyris_runtime::{Endpoint, Paths, token};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -256,7 +256,7 @@ impl PtyHostClient {
         }
     }
 
-    /// Annulable : la réponse d'un appelant parti est jetée à l'arrivée.
+    /// Annulable : l'attente d'un appelant parti est retirée avec lui.
     async fn request(&self, method: Method) -> io::Result<host_response::Result> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = oneshot::channel();
@@ -267,6 +267,12 @@ impl PtyHostClient {
             }
             routes.pending.insert(id, tx);
         }
+        // Retire l'attente à la sortie, appelant annulé compris ; après la
+        // réponse, la lectrice l'a déjà retirée.
+        let _pending = Pending {
+            routes: &self.routes,
+            id,
+        };
         let request = HostRequest {
             id,
             method: Some(method),
@@ -277,7 +283,6 @@ impl PtyHostClient {
             .await
             .is_err()
         {
-            lock(&self.routes).pending.remove(&id);
             return Err(lost());
         }
         match rx.await {
@@ -360,6 +365,17 @@ fn unexpected(result: host_response::Result) -> io::Error {
     )
 }
 
+struct Pending<'a> {
+    routes: &'a Mutex<Routes>,
+    id: u64,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        lock(self.routes).pending.remove(&self.id);
+    }
+}
+
 fn lock(routes: &Mutex<Routes>) -> MutexGuard<'_, Routes> {
     // Aucune section critique ne panique ; un poison ne laisse rien d'incohérent.
     routes.lock().unwrap_or_else(|e| e.into_inner())
@@ -430,7 +446,7 @@ where
 /// lancement), événements, puis reconnexion en arrière-plan après une perte
 /// ou une attente trop longue. `alive` suit la connexion. Annuler la tâche
 /// ferme la connexion, jamais le pty-host.
-pub async fn supervise(paths: Paths, bin: PathBuf, alive: Arc<AtomicBool>) {
+pub async fn supervise(paths: Paths, bin: PathBuf, alive: watch::Sender<bool>) {
     // Fin connue du flux de chaque PTY vu vivant.
     let mut ends = HashMap::new();
     let mut pause = RECONNECT_EVERY;
@@ -438,9 +454,9 @@ pub async fn supervise(paths: Paths, bin: PathBuf, alive: Arc<AtomicBool>) {
         match PtyHostClient::connect_or_launch(&paths, &bin).await {
             Ok(client) => {
                 tracing::info!(capabilities = ?client.capabilities(), "pty-host attaché");
-                alive.store(true, Ordering::Relaxed);
+                alive.send_replace(true);
                 follow(&client, &mut ends).await;
-                alive.store(false, Ordering::Relaxed);
+                alive.send_replace(false);
                 tracing::warn!("connexion au pty-host perdue");
                 pause = RECONNECT_EVERY;
             }
