@@ -1298,6 +1298,36 @@ mod tests {
         until("journal vidé", || journal() == 0).await;
     }
 
+    /// Un premier repère part aussitôt (moins de 100 ms), puis le thread du terminal se repose : aucune
+    /// échéance ne reste dans le passé à le faire tourner.
+    #[tokio::test]
+    async fn first_mark_is_published_promptly_then_idle() {
+        let (terminals, _host) = bare();
+        let mut events = terminals.events();
+        let term = add(&terminals, "m");
+        accept_bytes(&term, 0, b"\x1b]133;A\x07".to_vec());
+        let event = timeout(Duration::from_millis(100), events.recv())
+            .await
+            .expect("repère pas publié en 100 ms")
+            .unwrap();
+        assert!(
+            matches!(&event.kind, Some(event::Kind::TerminalCommand(c))
+                if c.phase() == v1::CommandPhase::Prompt),
+            "{event:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+        let before = term.meta().loops;
+        sleep(Duration::from_millis(500)).await;
+        let loops = term.meta().loops;
+        assert!(
+            loops - before <= 3,
+            "{} tours de boucle au repos en 500 ms",
+            loops - before
+        );
+        // Depuis le lancement : quelques tours (octets, lecture, échéance), jamais une rafale.
+        assert!(loops <= 10, "{loops} tours de boucle en tout");
+    }
+
     /// Un programme qui écrit 100 000 OSC 7 en boucle : le dossier suit aussitôt en mémoire, mais seuls
     /// quelques événements et écritures en base partent, et une sortie publiée pendant ce temps arrive.
     #[tokio::test]

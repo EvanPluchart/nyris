@@ -74,6 +74,9 @@ pub(super) struct Meta {
     pub cwd_reported: bool,
     /// Premier repère OSC 133 A vu : le shell a affiché son invite.
     pub shell_ready: bool,
+    /// Tours de la boucle du thread (un thread au repos n'en fait plus).
+    #[cfg(test)]
+    pub loops: u64,
     pub title: Option<String>,
     /// `Some(code)` une fois sorti ; `code` `None` : inconnu.
     pub exit: Option<Option<i32>>,
@@ -226,6 +229,8 @@ impl Terminal {
             cwd,
             cwd_reported: false,
             shell_ready: false,
+            #[cfg(test)]
+            loops: 0,
             title: title.clone(),
             exit: None,
             cols,
@@ -470,19 +475,16 @@ struct Marks {
 }
 
 impl Marks {
-    fn publish_due(&self) -> Option<Instant> {
+    /// Échéance de la prochaine publication ; `now`, l'horloge de l'appelant, si rien n'est encore
+    /// parti (jamais une seconde lecture de l'horloge, qui serait toujours en avance sur la sienne).
+    fn publish_due(&self, now: Instant) -> Option<Instant> {
         let pending = self.cwd.is_some() || !self.commands.is_empty();
-        pending.then(|| {
-            self.published
-                .map_or_else(Instant::now, |at| at + MARKS_EVERY)
-        })
+        pending.then(|| self.published.map_or(now, |at| at + MARKS_EVERY))
     }
 
-    fn save_due(&self) -> Option<Instant> {
-        self.unsaved.then(|| {
-            self.saved
-                .map_or_else(Instant::now, |at| at + CWD_SAVE_EVERY)
-        })
+    fn save_due(&self, now: Instant) -> Option<Instant> {
+        self.unsaved
+            .then(|| self.saved.map_or(now, |at| at + CWD_SAVE_EVERY))
     }
 }
 
@@ -492,6 +494,10 @@ impl Session {
             self.checkpoint();
         }
         while let Some(rx) = self.cmds.as_ref() {
+            #[cfg(test)]
+            {
+                self.meta.lock().unwrap_or_else(|e| e.into_inner()).loops += 1;
+            }
             let cmd = match self.deadline() {
                 Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                     Ok(cmd) => Some(cmd),
@@ -639,7 +645,7 @@ impl Session {
     /// Publie les repères en attente si leur échéance est passée, et écrit le dossier en base de même.
     fn publish_marks(&mut self) {
         let now = Instant::now();
-        if self.marks.publish_due().is_some_and(|at| now >= at) {
+        if self.marks.publish_due(now).is_some_and(|at| now >= at) {
             self.marks.published = Some(now);
             if let Some(cwd) = self.marks.cwd.take() {
                 let cwd = v1::TerminalCwd {
@@ -664,15 +670,16 @@ impl Session {
 
     /// Écrit le dossier courant en base s'il a changé : à son échéance, ou tout de suite (`now`).
     fn save_cwd(&mut self, now: bool) {
+        let clock = Instant::now();
         let due = self
             .marks
-            .save_due()
-            .is_some_and(|at| now || Instant::now() >= at);
+            .save_due(clock)
+            .is_some_and(|at| now || clock >= at);
         if !due {
             return;
         }
         self.marks.unsaved = false;
-        self.marks.saved = Some(Instant::now());
+        self.marks.saved = Some(clock);
         let Some(db) = &self.db else { return };
         let cwd = self
             .meta
@@ -758,6 +765,7 @@ impl Session {
     /// Prochaine échéance du thread : fin d'une mise à jour synchronisée, `fsync` groupé, point de
     /// reprise (60 s d'activité, ou nouvel essai).
     fn deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
         let store = self.store.as_ref();
         let checkpoint = store.and_then(|s| {
             if s.broken {
@@ -773,8 +781,8 @@ impl Session {
             self.emu.sync_deadline(),
             store.and_then(|s| s.journal.sync_due()),
             checkpoint,
-            self.marks.publish_due(),
-            self.marks.save_due(),
+            self.marks.publish_due(now),
+            self.marks.save_due(now),
         ]
         .into_iter()
         .flatten()
