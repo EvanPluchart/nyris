@@ -761,6 +761,52 @@ mod unix {
         conn.terminal_kill(&id).await.unwrap();
     }
 
+    /// Demandeur parti pendant le `Spawn` (Ctrl-C sur `nyris term new` ; pty-host suspendu par
+    /// SIGSTOP pour l'y prendre) : la création va quand même au bout, le terminal vit avec son pid.
+    /// Jamais un terminal à moitié créé (pid 0), relancé ensuite comme un shell que personne n'a
+    /// demandé.
+    #[tokio::test]
+    async fn create_survives_dropped_request() {
+        let home = Home::new().await;
+        let lister = home.desktop().await;
+        let deadline = Instant::now() + WAIT;
+        while !lister.status().await.unwrap().pty_host_alive {
+            assert!(Instant::now() < deadline, "pty-host jamais attaché");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let requester = home.desktop().await;
+        let host = home._host.0.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(host, libc::SIGSTOP) }, 0);
+        let resume = Resume(host);
+        let request = tokio::spawn(async move { requester.terminal_create(shell()).await });
+        let id = loop {
+            let listed = lister.terminal_list().await.unwrap();
+            if let Some(t) = listed.first() {
+                assert_eq!(t.pid, 0, "{t:?}");
+                break t.terminal_id.clone();
+            }
+            assert!(Instant::now() < deadline, "terminal jamais inscrit");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        // Connexion du demandeur fermée en pleine création : le démon interrompt sa requête.
+        request.abort();
+        let _ = request.await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(resume);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let listed = lister.terminal_list().await.unwrap();
+            let t = listed.iter().find(|t| t.terminal_id == id).unwrap();
+            if t.pid != 0 {
+                assert!(!t.exited, "{t:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "terminal à moitié créé : {t:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        lister.terminal_kill(&id).await.unwrap();
+    }
+
     /// Relance le pty-host suspendu (`SIGSTOP`) à la sortie du test, même s'il échoue avant.
     struct Resume(libc::pid_t);
 

@@ -731,7 +731,10 @@ impl Terminals {
         }
     }
 
-    pub(crate) async fn create(&self, req: v1::TerminalCreate) -> Result<String, v1::Error> {
+    pub(crate) async fn create(
+        self: &Arc<Self>,
+        req: v1::TerminalCreate,
+    ) -> Result<String, v1::Error> {
         // Attentes d'abord : rien n'est encore créé si le demandeur part pendant l'une d'elles.
         let (argv, env) = self.command(req.argv, req.env).await;
         let client = self.wait_host().await?;
@@ -780,16 +783,22 @@ impl Terminals {
             cols: cols.into(),
             rows: rows.into(),
         };
-        match client.spawn(spawn).await {
-            Ok(pid) => {
-                term.meta().pid = pid;
-                Ok(id)
+        // Inscrit en base et dans la carte : la suite va au bout même si le demandeur part (Ctrl-C sur
+        // `nyris term new`), jamais un terminal à moitié créé.
+        let terminals = self.clone();
+        let spawned = tokio::spawn(async move {
+            match client.spawn(spawn).await {
+                Ok(pid) => {
+                    term.meta().pid = pid;
+                    Ok(id)
+                }
+                Err(e) => {
+                    terminals.forget(&id);
+                    Err(error("spawn_failed", e.to_string()))
+                }
             }
-            Err(e) => {
-                self.forget(&id);
-                Err(error("spawn_failed", e.to_string()))
-            }
-        }
+        });
+        spawned.await.map_err(|e| error("io", e.to_string()))?
     }
 
     /// Terminaux connus. Le dossier courant de ceux sans OSC 7 (intégration absente ou désactivée) est
