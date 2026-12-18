@@ -1,0 +1,162 @@
+<h2>Quelle direction pour Nyris ?</h2>
+<p class="subtitle">Même écran, trois ambiances : projets à gauche, onglets, un terminal avec Claude relancé après un redémarrage. Clique celle qui te parle (ou plusieurs), puis dis-moi ce qui te plaît ou t'agace dans chacune.</p>
+
+<style>
+  .nx { font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; font-size: 11px; display:flex; height: 330px; overflow:hidden; text-align:left; }
+  .nx .mono { font-family: "JetBrains Mono", "SF Mono", Menlo, monospace; }
+  .nx .side { display:flex; flex-direction:column; gap:2px; }
+  .nx .row { display:flex; align-items:center; gap:6px; white-space:nowrap; overflow:hidden; }
+  .nx .dot { width:7px; height:7px; border-radius:50%; flex:none; }
+  .nx .main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  .nx .tabs { display:flex; align-items:stretch; }
+  .nx .term { flex:1; padding:10px 12px; line-height:1.55; white-space:pre; overflow:hidden; }
+  .nx .kbd { font-family: inherit; padding:0 4px; border-radius:3px; }
+
+  /* A — Atelier : dense, graphite, accent ambre */
+  .a { background:#0e0f11; color:#d6d8dc; }
+  .a .side { width:176px; background:#121316; border-right:1px solid #22252a; padding:8px 6px; }
+  .a .h { color:#6c717a; font-size:9.5px; letter-spacing:.06em; text-transform:uppercase; padding:6px 6px 3px; }
+  .a .row { padding:3px 6px; border-radius:4px; color:#b9bcc2; }
+  .a .row.on { background:#1d1f23; color:#f0f1f3; }
+  .a .row .n { margin-left:auto; color:#5d626a; }
+  .a .tabs { background:#121316; border-bottom:1px solid #22252a; height:28px; }
+  .a .tab { padding:0 12px; display:flex; align-items:center; gap:6px; color:#8a8f97; border-right:1px solid #1c1e22; }
+  .a .tab.on { color:#f0f1f3; background:#0e0f11; box-shadow: inset 0 2px 0 #e0a458; }
+  .a .term { color:#c9ccd1; }
+  .a .acc { color:#e0a458; } .a .mut { color:#6c717a; } .a .ok { color:#8cc59a; }
+  .a .badge { background:#2a2116; color:#e0a458; border:1px solid #4a3a22; border-radius:3px; padding:0 5px; font-size:10px; }
+  .a .status { height:22px; border-top:1px solid #22252a; background:#121316; display:flex; align-items:center; gap:14px; padding:0 10px; color:#6c717a; font-size:10px; }
+
+  /* B — Calme : chaud, aéré, panneaux arrondis, accent sauge */
+  .b { background:#191817; color:#e6e1da; padding:8px; gap:8px; }
+  .b .side { width:190px; background:#211f1d; border-radius:10px; padding:10px 8px; gap:4px; }
+  .b .h { color:#8f877c; font-size:10px; padding:4px 6px; }
+  .b .card { background:#2a2724; border-radius:8px; padding:7px 8px; display:flex; flex-direction:column; gap:3px; }
+  .b .card.on { background:#33302b; box-shadow: inset 0 0 0 1px #7fb4a3; }
+  .b .card .t { color:#f1ece5; font-weight:600; }
+  .b .card .s { color:#a39a8e; font-size:10px; }
+  .b .main { background:#211f1d; border-radius:10px; overflow:hidden; }
+  .b .tabs { height:34px; padding:5px 6px; gap:4px; }
+  .b .tab { padding:0 12px; display:flex; align-items:center; gap:6px; color:#a39a8e; border-radius:7px; }
+  .b .tab.on { background:#2f2c28; color:#f1ece5; }
+  .b .term { color:#ddd6cc; padding:12px 16px; }
+  .b .acc { color:#7fb4a3; } .b .mut { color:#8f877c; } .b .ok { color:#9fc79a; }
+  .b .badge { background:#2c3a35; color:#a9d6c6; border-radius:999px; padding:1px 8px; font-size:10px; }
+
+  /* C — Console : terminal d'abord, chrome minimal, accent indigo */
+  .c { background:#0a0c10; color:#cdd3de; flex-direction:column; }
+  .c .top { height:26px; display:flex; align-items:center; gap:14px; padding:0 12px; border-bottom:1px solid #161a22; color:#5f6877; }
+  .c .top .on { color:#e4e8f0; }
+  .c .top .proj { color:#8aa4ff; font-weight:600; }
+  .c .body { flex:1; display:flex; min-height:0; }
+  .c .term { color:#cdd3de; padding:12px 14px; }
+  .c .split { width:1px; background:#161a22; }
+  .c .acc { color:#8aa4ff; } .c .mut { color:#5f6877; } .c .ok { color:#7fd1b9; }
+  .c .badge { color:#8aa4ff; border:1px solid #2a3554; border-radius:3px; padding:0 5px; font-size:10px; }
+  .c .status { height:24px; border-top:1px solid #161a22; display:flex; align-items:center; gap:16px; padding:0 12px; font-size:10px; color:#5f6877; }
+  .c .kbd { background:#161a22; color:#9aa5b8; }
+</style>
+
+<div class="cards">
+
+  <div class="card" data-choice="atelier" onclick="toggleSelect(this)">
+    <div class="card-image">
+      <div class="nx a">
+        <div class="side">
+          <div class="h">Projets</div>
+          <div class="row on"><span class="dot" style="background:#e0a458"></span>nyris<span class="n">3</span></div>
+          <div class="row" style="padding-left:20px"><span class="dot" style="background:#e0a458"></span>j1-design</div>
+          <div class="row" style="padding-left:20px"><span class="dot" style="background:#8cc59a"></span>main</div>
+          <div class="row"><span class="dot" style="background:#5d626a"></span>atlas-api<span class="n">1</span></div>
+          <div class="row"><span class="dot" style="background:#d9695f"></span>site-vitrine<span class="n">2</span></div>
+          <div class="h" style="margin-top:8px">Agents</div>
+          <div class="row"><span class="dot" style="background:#e0a458"></span>claude · j1-design</div>
+          <div class="row"><span class="dot" style="background:#d9695f"></span>codex · attend ta réponse</div>
+          <div class="row"><span class="dot" style="background:#8cc59a"></span>omp · terminé</div>
+        </div>
+        <div class="main">
+          <div class="tabs">
+            <div class="tab on mono">claude</div><div class="tab mono">zsh</div><div class="tab mono">diff</div>
+          </div>
+          <div class="term mono"><span class="badge">relancé · claude --resume 7f3a</span>  <span class="mut">il y a 2 min</span>
+
+<span class="acc">●</span> Je reprends : tokens de couleur du thème sombre.
+  <span class="mut">Read</span> crates/nyris-app/src/theme.rs
+  <span class="mut">Edit</span> crates/nyris-app/src/theme.rs  <span class="ok">+42 −8</span>
+
+<span class="acc">●</span> 12 tokens définis, contrastes AA vérifiés.
+  Prochaine étape : appliquer à la sidebar.
+
+<span class="mut">&gt;</span> _</div>
+          <div class="status mono"><span class="acc">● 1 agent travaille</span><span>1 attend</span><span style="margin-left:auto">⌘K palette</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>A — Atelier</h3>
+      <p>Dense comme un IDE (Zed, Ghostty). Graphite presque noir, un seul accent ambre, beaucoup d'infos à l'écran. Les agents ont leur section dans la barre de gauche.</p>
+    </div>
+  </div>
+
+  <div class="card" data-choice="calme" onclick="toggleSelect(this)">
+    <div class="card-image">
+      <div class="nx b">
+        <div class="side">
+          <div class="h">Projets</div>
+          <div class="card on"><span class="t">nyris</span><span class="s"><span class="acc">●</span> claude travaille · j1-design</span></div>
+          <div class="card"><span class="t">atlas-api</span><span class="s">au repos</span></div>
+          <div class="card"><span class="t">site-vitrine</span><span class="s" style="color:#e39b8b">● codex attend ta réponse</span></div>
+          <div class="card"><span class="t">notes</span><span class="s"><span class="ok">●</span> omp a terminé</span></div>
+        </div>
+        <div class="main">
+          <div class="tabs">
+            <div class="tab on">Claude</div><div class="tab">Terminal</div><div class="tab">Diff</div>
+          </div>
+          <div class="term mono"><span class="badge">Session reprise après redémarrage</span>
+
+<span class="acc">●</span> Je reprends : tokens de couleur du thème sombre.
+  <span class="mut">Read</span>  crates/nyris-app/src/theme.rs
+  <span class="mut">Edit</span>  crates/nyris-app/src/theme.rs  <span class="ok">+42 −8</span>
+
+<span class="acc">●</span> 12 tokens définis, contrastes AA vérifiés.
+
+<span class="mut">›</span> _</div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>B — Calme</h3>
+      <p>Plus aéré (Linear, Arc). Gris chaud, panneaux arrondis, accent sauge. Chaque projet est une carte qui dit en une ligne ce que fait son agent. Moins d'infos, plus lisible.</p>
+    </div>
+  </div>
+
+  <div class="card" data-choice="console" onclick="toggleSelect(this)">
+    <div class="card-image">
+      <div class="nx c">
+        <div class="top mono"><span class="proj">nyris</span><span>/</span><span class="on">j1-design</span><span style="margin-left:12px" class="on">1 claude</span><span>2 zsh</span><span>3 diff</span><span style="margin-left:auto"><span class="kbd">⌘P</span> projets</span></div>
+        <div class="body">
+          <div class="term mono" style="flex:1.4"><span class="badge">↻ relancé 7f3a</span>
+
+<span class="acc">●</span> Je reprends : tokens de couleur du thème sombre.
+  <span class="mut">Read</span>  crates/nyris-app/src/theme.rs
+  <span class="mut">Edit</span>  crates/nyris-app/src/theme.rs  <span class="ok">+42 −8</span>
+
+<span class="acc">●</span> 12 tokens définis, contrastes AA vérifiés.
+
+<span class="mut">&gt;</span> _</div>
+          <div class="split"></div>
+          <div class="term mono" style="flex:1"><span class="mut">~/projects/perso/nyris-j1</span>
+<span class="acc">$</span> cargo test --workspace
+<span class="ok">test result: ok. 51 passed</span>
+<span class="acc">$</span> _</div>
+        </div>
+        <div class="status mono"><span class="acc">● nyris claude</span><span style="color:#e39b8b">● vitrine codex attend</span><span class="ok">● notes omp fini</span><span style="margin-left:auto"><span class="kbd">⌘K</span></span></div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>C — Console</h3>
+      <p>Le terminal prend tout l'écran (tmux, Warp minimal). Pas de barre latérale fixe : projets au clavier (⌘P), agents de tous les projets en bas. Accent indigo, tout se pilote au clavier.</p>
+    </div>
+  </div>
+
+</div>

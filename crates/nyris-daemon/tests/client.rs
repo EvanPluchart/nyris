@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use nyris_protocol::v1::ClientKind;
 use nyris_runtime::Paths;
-use nyris_runtime::client::{ClientError, connect, ensure_daemon_with};
+use nyris_runtime::client::{ClientError, ClosedReason, connect, ensure_daemon_with};
+use tokio::time::timeout;
 
 fn daemon_bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_nyris-daemon"))
@@ -132,4 +133,37 @@ async fn ensure_starts_daemon_after_attempt_on_stopping_one() {
     stopping.join().unwrap();
     assert_ne!(conn.status().await.unwrap().pid, std::process::id());
     conn.shutdown().await.unwrap();
+}
+
+/// Un autre client demande l'arrêt : le démon prévient les connexions restantes.
+#[tokio::test]
+async fn closed_reports_shutting_down() {
+    let home = Home::new();
+    let mut a = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
+        .await
+        .unwrap();
+    a.status().await.unwrap();
+    let b = connect(&home.paths, ClientKind::Cli).await.unwrap();
+    b.shutdown().await.unwrap();
+
+    let reason = timeout(Duration::from_secs(5), a.closed()).await.unwrap();
+
+    assert_eq!(reason, ClosedReason::ShuttingDown);
+}
+
+/// Démon tué sans arrêt propre : pas d'événement, la connexion se ferme.
+#[cfg(unix)]
+#[tokio::test]
+async fn closed_reports_eof_when_daemon_killed() {
+    let home = Home::new();
+    let mut a = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
+        .await
+        .unwrap();
+    let pid = a.status().await.unwrap().pid;
+    // SAFETY: `pid` est celui du démon que ce test vient de lancer.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+
+    let reason = timeout(Duration::from_secs(5), a.closed()).await.unwrap();
+
+    assert_eq!(reason, ClosedReason::Eof);
 }

@@ -6,12 +6,25 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# `async-channel` et `notify` : déjà dans l'arbre via gpui-kit (même version), pour la
+# surveillance de keybindings.json.
+async-channel = "2"
 gpui.workspace = true
+gpui-kit.workspace = true
 gpui_platform.workspace = true
 gpui_util.workspace = true
+notify = "9"
 nyris-protocol.workspace = true
 nyris-runtime.workspace = true
+nyris-ui.workspace = true
+serde.workspace = true
+# `preserve_order` : la réécriture de keybindings.json garde l'ordre des clés de l'utilisateur.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

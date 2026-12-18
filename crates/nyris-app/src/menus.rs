@@ -1,0 +1,225 @@
+//! Barre de menus, actions globales (valables dans toutes les fenêtres), réglages en mémoire.
+
+use std::path::{Path, PathBuf};
+
+use gpui::{AnyWindowHandle, App, Global, Menu, MenuItem};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{Root, WindowExt as _};
+use nyris_ui::ThemeChoice;
+
+use crate::commands::{
+    CloseWindow, OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit, ThemeDark, ThemeLight,
+    ThemeSystem,
+};
+use crate::settings::{self, Loaded, Settings};
+use crate::settings_window::{Section, open_keymap_file, open_settings};
+
+/// Réglages en mémoire. `path` vaut `None` quand le fichier était invalide : on ne l'écrase pas.
+pub struct AppSettings {
+    pub settings: Settings,
+    pub path: Option<PathBuf>,
+}
+
+impl Global for AppSettings {}
+
+/// La fenêtre principale : la fermer quitte l'app ; les toasts s'y replient.
+pub struct MainWindow(pub AnyWindowHandle);
+
+impl Global for MainWindow {}
+
+/// Actions globales, puis menus (qui lisent les raccourcis déjà liés par `keymap::install_defaults`).
+pub fn init(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    // Différé : l'action arrive pendant la mise à jour de la fenêtre (frappe, palette), qui ne
+    // peut pas être reprise avant la fin de celle-ci.
+    cx.on_action(|_: &CloseWindow, cx| {
+        cx.defer(|cx| {
+            if let Some(window) = cx.active_window() {
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+            }
+        })
+    });
+    cx.on_action(|_: &OpenSettings, cx| open_settings(Section::Appearance, cx));
+    cx.on_action(|_: &OpenKeybindings, cx| open_settings(Section::Keybindings, cx));
+    cx.on_action(|_: &OpenKeybindingsFile, cx| open_keymap_file(cx));
+    cx.on_action(|_: &ThemeSystem, cx| choose_theme(ThemeChoice::System, cx));
+    cx.on_action(|_: &ThemeLight, cx| choose_theme(ThemeChoice::Light, cx));
+    cx.on_action(|_: &ThemeDark, cx| choose_theme(ThemeChoice::Dark, cx));
+
+    set_menus(cx);
+}
+
+/// (Re)pose la barre de menus. macOS y fige le raccourci affiché, et actif, de chaque entrée au
+/// moment de la pose : à refaire après tout changement du keymap (rechargement de `keybindings.json`).
+pub(crate) fn set_menus(cx: &mut App) {
+    let choice = cx.global::<AppSettings>().settings.theme;
+    cx.set_menus([
+        Menu::new("Nyris").items([
+            MenuItem::action("Réglages…", OpenSettings),
+            MenuItem::action("Raccourcis clavier…", OpenKeybindings),
+            MenuItem::separator(),
+            MenuItem::action("Quitter", Quit),
+        ]),
+        Menu::new("Fichier").items([MenuItem::action("Fermer la fenêtre", CloseWindow)]),
+        Menu::new("Affichage").items([MenuItem::submenu(Menu::new("Thème").items([
+            MenuItem::action("Système", ThemeSystem).checked(choice == ThemeChoice::System),
+            MenuItem::action("Clair", ThemeLight).checked(choice == ThemeChoice::Light),
+            MenuItem::action("Sombre", ThemeDark).checked(choice == ThemeChoice::Dark),
+        ]))]),
+    ]);
+}
+
+/// `window` a-t-elle une `Root` ? Sans elle, un toast y panique.
+pub(crate) fn has_root(window: AnyWindowHandle, cx: &mut App) -> bool {
+    window
+        .update(cx, |root, _, _| root.downcast::<Root>().is_ok())
+        .unwrap_or(false)
+}
+
+/// Fenêtre d'un toast : l'active, sinon la principale, sinon la première, parmi celles qui ont
+/// une `Root`. `None` si aucune.
+pub fn toast_window(cx: &mut App) -> Option<AnyWindowHandle> {
+    let main = cx.try_global::<MainWindow>().map(|main| main.0);
+    cx.active_window()
+        .into_iter()
+        .chain(main)
+        .chain(cx.windows())
+        .find(|window| has_root(*window, cx))
+}
+
+/// Affiche `note` dans [`toast_window`]. Différé : l'appelant est souvent une action, pendant la
+/// mise à jour de cette fenêtre même, où le toast se perdrait sans bruit.
+pub fn show_toast(note: Notification, cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Some(window) = toast_window(cx) {
+            window
+                .update(cx, |_, window, cx| window.push_notification(note, cx))
+                .ok();
+        }
+    });
+}
+
+pub(crate) fn choose_theme(choice: ThemeChoice, cx: &mut App) {
+    nyris_ui::set_theme_choice(choice, None, cx);
+    let state = cx.global_mut::<AppSettings>();
+    state.settings.theme = choice;
+    let failed = state
+        .path
+        .clone()
+        .and_then(|path| save_theme(choice, &path).err());
+    set_menus(cx);
+    if let Some(message) = failed {
+        tracing::error!("{message}");
+        show_toast(
+            Notification::error(message).title("Thème non enregistré"),
+            cx,
+        );
+    }
+}
+
+/// Relit `settings.json` juste avant d'écrire et n'y change que le thème : une clé ajoutée à la
+/// main pendant que l'app tourne est gardée. Fichier devenu invalide : rien n'est écrit.
+fn save_theme(choice: ThemeChoice, path: &Path) -> Result<(), String> {
+    let mut fresh = match settings::load(path) {
+        Loaded::Missing => Settings::default(),
+        Loaded::Ok(fresh) => fresh,
+        Loaded::Invalid(reason) => {
+            return Err(format!(
+                "{} est invalide ({reason}) : corrige-le, il n'a pas été modifié.",
+                path.display()
+            ));
+        }
+    };
+    fresh.theme = choice;
+    settings::save(&fresh, path).map_err(|e| format!("enregistrement de {} : {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AppContext as _, EmptyView, TestAppContext};
+
+    fn init_with(cx: &mut TestAppContext, dir: &std::path::Path, path: Option<PathBuf>) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            nyris_ui::init(cx, ThemeChoice::System, &dir.join("themes"));
+            cx.set_global(AppSettings {
+                settings: Settings::default(),
+                path,
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    /// Fichier invalide au lancement (`path: None`) : changer de thème ne l'écrase pas.
+    #[gpui::test]
+    fn theme_change_keeps_invalid_file(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, r#"{"theme":"#).unwrap();
+        init_with(cx, dir.path(), None);
+        cx.update(|cx| choose_theme(ThemeChoice::Dark, cx));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"theme":"#);
+    }
+
+    /// Fichier rendu invalide à la main pendant que l'app tourne : on ne l'écrase pas.
+    #[gpui::test]
+    fn theme_change_refuses_file_made_invalid(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, r#"{"theme":"light"}"#).unwrap();
+        init_with(cx, dir.path(), Some(file.clone()));
+        std::fs::write(&file, r#"{"theme":"light","#).unwrap();
+        cx.update(|cx| choose_theme(ThemeChoice::Dark, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"theme":"light","#
+        );
+    }
+
+    /// Une clé ajoutée à la main pendant que l'app tourne survit au changement de thème.
+    #[gpui::test]
+    fn theme_change_keeps_keys_edited_meanwhile(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, r#"{"theme":"light"}"#).unwrap();
+        init_with(cx, dir.path(), Some(file.clone()));
+        std::fs::write(&file, r#"{"theme":"light","editeur":{"taille":14}}"#).unwrap();
+        cx.update(|cx| choose_theme(ThemeChoice::Dark, cx));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["editeur"]["taille"], 14);
+        assert_eq!(saved["theme"], "dark");
+    }
+
+    /// Sans `Root` un toast panique : ni l'active, ni la principale, ni la première ne comptent
+    /// si elles n'en ont pas ; aucune fenêtre ne convient, pas de toast.
+    #[gpui::test]
+    fn toast_window_skips_windows_without_root(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let plain = cx.add_window(|_, _| EmptyView);
+        cx.update(|cx| cx.set_global(MainWindow(plain.into())));
+        assert_eq!(cx.update(toast_window), None);
+
+        let rooted = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        plain
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        assert_eq!(cx.update(toast_window), Some(rooted.into()));
+    }
+
+    #[gpui::test]
+    fn theme_change_is_saved(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        init_with(cx, dir.path(), Some(file.clone()));
+        cx.update(|cx| choose_theme(ThemeChoice::Dark, cx));
+        let crate::settings::Loaded::Ok(saved) = settings::load(&file) else {
+            panic!("réglages enregistrés attendus");
+        };
+        assert_eq!(saved.theme, ThemeChoice::Dark);
+    }
+}

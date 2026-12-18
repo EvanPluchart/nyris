@@ -15,6 +15,7 @@ thiserror = "2"
 tokio = "1.54"
 nyris-protocol = { path = "crates/nyris-protocol" }
 nyris-runtime = { path = "crates/nyris-runtime" }
+nyris-ui = { path = "crates/nyris-ui" }
 directories = "6"
 getrandom = { version = "0.4", features = ["std"] }
 sha2 = "0.11"
@@ -28,6 +29,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = "0.3"
 clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 assert_cmd = "2"
 anyhow = "1"
@@ -36,3 +38,6 @@ gpui = "=0.3.0"
 # de Xcode (composant à télécharger à part depuis Xcode 26).
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 gpui_util = "=0.3.0"
+# Façade : composants, thèmes et icônes. Features par défaut ; jamais `gpui-fast`
+# (autre backend, types différents du `gpui` épinglé ci-dessus).
+gpui-kit = "1.0.0"

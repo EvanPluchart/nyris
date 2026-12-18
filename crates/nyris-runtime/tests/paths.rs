@@ -114,6 +114,23 @@ fn from_home_lays_out_the_data_dir() {
     assert_eq!(paths.db_path, tmp.path().join("nyris.db"));
 }
 
+#[test]
+fn user_file_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    let paths = Paths::from_home(tmp.path().to_path_buf()).unwrap();
+
+    assert_eq!(paths.settings_path(), tmp.path().join("settings.json"));
+    assert_eq!(
+        paths.keybindings_path(),
+        tmp.path().join("keybindings.json")
+    );
+    assert_eq!(paths.themes_dir(), tmp.path().join("themes"));
+    assert!(paths.settings_path().is_absolute());
+    assert!(paths.keybindings_path().is_absolute());
+    assert!(paths.themes_dir().is_absolute());
+}
+
 #[cfg(windows)]
 #[test]
 fn endpoint_is_a_named_pipe_with_hash12() {

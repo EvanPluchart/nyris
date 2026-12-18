@@ -1,25 +1,26 @@
 //! `nyris-app` : fenêtre de bureau de Nyris, connectée au démon.
 
+mod commands;
+mod daemon_state;
 mod gpui_tokio;
-mod status_view;
+mod keymap;
+mod menus;
+mod palette;
+mod regions;
+mod settings;
+mod settings_window;
+mod shell;
 
 use std::process::ExitCode;
-use std::time::Duration;
 
-use gpui::{
-    App, Bounds, Context, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, rgb, size,
-};
-use nyris_protocol::v1;
+use gpui::{App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui_kit::component::TitleBar;
 use nyris_runtime::Paths;
-use nyris_runtime::client::ensure_daemon;
-use status_view::{ConnectionState, status_lines};
-use tokio::time::timeout;
+use nyris_ui::NyrisAssets;
 
-use crate::gpui_tokio::Tokio;
-
-/// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+use crate::menus::{AppSettings, MainWindow};
+use crate::settings::{Loaded, Settings};
+use crate::shell::Shell;
 
 fn main() -> ExitCode {
     let paths = match Paths::resolve() {
@@ -41,117 +42,87 @@ fn main() -> ExitCode {
         .with_ansi(false)
         .init();
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        gpui_tokio::init(cx);
-        // Fermer la fenêtre quitte l'app ; le démon, détaché, continue.
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
+    let settings_path = paths.settings_path();
+    let keybindings_path = paths.keybindings_path();
+    let app_settings = match settings::load(&settings_path) {
+        Loaded::Missing => AppSettings {
+            settings: Settings::default(),
+            path: Some(settings_path),
+        },
+        Loaded::Ok(settings) => AppSettings {
+            settings,
+            path: Some(settings_path),
+        },
+        Loaded::Invalid(reason) => {
+            tracing::warn!(
+                "{} ignoré ({reason}) : réglages par défaut, fichier laissé intact",
+                settings_path.display()
+            );
+            AppSettings {
+                settings: Settings::default(),
+                path: None,
             }
-        })
-        .detach();
-        let bounds = Bounds::centered(None, size(px(720.), px(480.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Nyris".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        cx.open_window(options, |_, cx| cx.new(|cx| StatusView::new(paths, cx)))
-            .detach_and_log_err(cx);
-        cx.activate(true);
-    });
-    ExitCode::SUCCESS
-}
+        }
+    };
 
-struct StatusView {
-    paths: Paths,
-    state: ConnectionState,
-    /// Connexion en cours ; la remplacer annule la précédente.
-    connecting: Task<()>,
-}
+    gpui_platform::application()
+        .with_assets(NyrisAssets)
+        .run(move |cx: &mut App| {
+            gpui_tokio::init(cx);
+            // Thème appliqué avant la fenêtre : pas de première image dans le mauvais mode.
+            nyris_ui::init(cx, app_settings.settings.theme, &paths.themes_dir());
+            cx.set_global(app_settings);
+            // Raccourcis avant les menus : macOS y affiche ceux déjà liés.
+            keymap::install_defaults(cx);
+            cx.set_global(keymap::KeymapPath(keybindings_path.clone()));
+            let watching = keymap::watch_keymap(keybindings_path.clone(), cx);
+            // Les erreurs du fichier (et l'avertissement de surveillance coupée) attendent la
+            // fenêtre pour s'afficher en toast.
+            let keymap_errors = keymap::load_keymap(&keybindings_path, cx);
+            menus::init(cx);
+            // Fermer la fenêtre principale quitte l'app (et ferme Réglages) ; fermer Réglages, non.
+            // Le démon, détaché, continue.
+            cx.on_window_closed(|cx, closed| {
+                let main_closed = cx
+                    .try_global::<MainWindow>()
+                    .is_some_and(|main| main.0.window_id() == closed);
+                if main_closed || cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
 
-impl StatusView {
-    fn new(paths: Paths, cx: &mut Context<Self>) -> Self {
-        let mut view = Self {
-            paths,
-            state: ConnectionState::Connecting,
-            connecting: Task::ready(()),
-        };
-        view.connect(cx);
-        view
-    }
-
-    /// Démarre le démon au besoin et lit son état, sur le runtime tokio.
-    fn connect(&mut self, cx: &mut Context<Self>) {
-        self.state = ConnectionState::Connecting;
-        cx.notify();
-        let paths = self.paths.clone();
-        let request = Tokio::spawn(cx, async move {
-            let mut conn = ensure_daemon(&paths, v1::ClientKind::Desktop)
-                .await
-                .map_err(|e| e.to_string())?;
-            match timeout(REQUEST_TIMEOUT, conn.status()).await {
-                Ok(status) => status.map_err(|e| e.to_string()),
-                Err(_) => Err(format!(
-                    "le démon ne répond pas après {} s",
-                    REQUEST_TIMEOUT.as_secs()
-                )),
-            }
-        });
-        self.connecting = cx.spawn(async move |this, cx| {
-            let state = match request.await {
-                Ok(Ok(status)) => {
-                    tracing::info!(pid = status.pid, "connecté au démon");
-                    ConnectionState::Connected(status)
-                }
-                Ok(Err(e)) => {
-                    tracing::error!("connexion au démon : {e}");
-                    ConnectionState::Failed(e)
-                }
-                Err(e) => {
-                    tracing::error!("tâche de connexion : {e}");
-                    ConnectionState::Failed(e.to_string())
-                }
+            let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(640.), px(400.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Nyris".into()),
+                    ..TitleBar::title_bar_options()
+                }),
+                ..TitleBar::window_options()
             };
-            this.update(cx, |view, cx| {
-                view.state = state;
-                cx.notify();
+            let window = gpui_kit::open_window(options, cx, move |window, cx| {
+                nyris_ui::follow_system_appearance(window, cx);
+                cx.set_global(MainWindow(window.window_handle()));
+                cx.new(|cx| Shell::new(paths, window, cx))
+            });
+            cx.spawn(async move |cx| match window.await {
+                Ok((window, _)) => cx.update(|cx| {
+                    if !keymap_errors.is_empty() {
+                        keymap::show_errors(&keymap_errors, window, cx);
+                    }
+                    if !watching {
+                        keymap::show_watch_off(window, cx);
+                    }
+                }),
+                Err(e) => {
+                    tracing::error!("ouverture de la fenêtre : {e:#}");
+                    cx.update(|cx| cx.quit());
+                }
             })
-            .ok();
+            .detach();
+            cx.activate(true);
         });
-    }
-}
-
-impl Render for StatusView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let failed = matches!(self.state, ConnectionState::Failed(_));
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .justify_center()
-            .items_center()
-            .bg(rgb(0x1e1e1e))
-            .text_color(rgb(0xe6e6e6))
-            .children(status_lines(env!("CARGO_PKG_VERSION"), &self.state))
-            .when(failed, |this| {
-                this.child(
-                    div()
-                        .id("retry")
-                        .mt_2()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(0x3a3a3a))
-                        .hover(|style| style.bg(rgb(0x4a4a4a)))
-                        .cursor_pointer()
-                        .child("Réessayer")
-                        .on_click(cx.listener(|view, _, _, cx| view.connect(cx))),
-                )
-            })
-    }
+    ExitCode::SUCCESS
 }
