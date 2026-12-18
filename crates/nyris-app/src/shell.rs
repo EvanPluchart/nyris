@@ -251,7 +251,7 @@ fn region(handle: &FocusHandle, label: &'static str, cx: &Context<Shell>) -> Sta
         .flex()
         .flex_col()
         .border_2()
-        .border_color(gpui::transparent_black())
+        .border_color(cx.theme().transparent)
         .focus_visible(move |style| style.border_color(ring))
 }
 

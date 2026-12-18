@@ -4,10 +4,11 @@
 
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, IntoElement, KeyBinding, Keystroke,
-    OperatingSystem, Pixels, Render, Role, Subscription, Window, div, prelude::*, px, size,
+    OperatingSystem, Pixels, Render, Role, Subscription, Task, Window, div, prelude::*, px, size,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -30,6 +31,8 @@ const ROW_H: Pixels = px(36.);
 const CAPTURE_H: Pixels = px(72.);
 /// Une ligne de conflit.
 const CONFLICT_H: Pixels = px(20.);
+/// Attente d'une seconde frappe, comme gpui pour un chord ; ensuite la frappe seule est finie.
+const CHORD_WAIT: Duration = Duration::from_secs(1);
 
 /// Une commande et l'un de ses raccourcis effectifs, ou aucun.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,8 +63,11 @@ struct Capture {
     /// La ligne modifiée, copiée : un rechargement peut renuméroter les lignes pendant la capture.
     row: Row,
     keystrokes: Vec<Keystroke>,
-    /// Interception en cours ; `None` une fois la frappe finie (deux frappes, ou Échap).
+    /// Interception en cours ; `None` une fois la frappe finie (deux frappes, ou une seule
+    /// suivie de [`CHORD_WAIT`] sans rien).
     intercept: Option<Subscription>,
+    /// Attente de la seconde frappe.
+    chord_wait: Task<()>,
 }
 
 pub struct KeybindingsEditor {
@@ -104,7 +110,7 @@ impl KeybindingsEditor {
     }
 
     /// « Modifier » : toutes les frappes de cette fenêtre sont capturées (⌘Q et Entrée comprises)
-    /// et ne déclenchent rien, jusqu'à deux frappes ou Échap.
+    /// et ne déclenchent rien, jusqu'à deux frappes, une seule suivie d'une pause, ou Échap.
     fn start_capture(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
         let editor = cx.weak_entity();
         let window_id = window.window_handle().window_id();
@@ -123,6 +129,7 @@ impl KeybindingsEditor {
             row,
             keystrokes: Vec::new(),
             intercept: Some(intercept),
+            chord_wait: Task::ready(()),
         });
         self.error = None;
         cx.notify();
@@ -136,20 +143,33 @@ impl KeybindingsEditor {
         if keystroke.is_modifier_key() && !keystroke.modifiers.modified() {
             return;
         }
+        // Échap annule la capture et n'est jamais lié.
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
-            // Échap n'est jamais lié : rien de tapé, on abandonne ; sinon la frappe est finie.
-            if capture.keystrokes.is_empty() {
-                self.capture = None;
-            } else {
-                self.stop_recording(window, cx);
-            }
+            self.capture = None;
             cx.notify();
             return;
         }
         capture.keystrokes.push(keystroke);
-        // Deux frappes au plus : la capture s'arrête seule et rend le clavier (Tab, Entrée).
+        // La capture s'arrête seule, et rend le clavier (Tab, Entrée) pour atteindre « Valider » :
+        // après deux frappes, ou après une seule et une pause.
         if capture.keystrokes.len() == 2 {
             self.stop_recording(window, cx);
+        } else {
+            capture.chord_wait = cx.spawn_in(window, async move |editor, cx| {
+                cx.background_executor().timer(CHORD_WAIT).await;
+                editor
+                    .update_in(cx, |editor, window, cx| {
+                        let single = editor
+                            .capture
+                            .as_ref()
+                            .is_some_and(|c| c.intercept.is_some() && c.keystrokes.len() == 1);
+                        if single {
+                            editor.stop_recording(window, cx);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            });
         }
         cx.notify();
     }
@@ -398,10 +418,7 @@ impl KeybindingsEditor {
         let recording = capture.intercept.is_some();
         let status = match (recording, typed.len()) {
             (true, 0) => "En attente d'une frappe… (Échap pour annuler)".to_owned(),
-            (true, _) => format!(
-                "« {} », puis une seconde frappe, Échap ou Valider",
-                typed.join(" ")
-            ),
+            (true, _) => format!("« {} », en attente d'une seconde frappe…", typed.join(" ")),
             (false, _) => format!("Nouveau raccourci : « {} »", typed.join(" ")),
         };
         let has_conflicts = !conflicts.is_empty();
@@ -832,6 +849,13 @@ mod tests {
         frame(cx);
     }
 
+    /// Une seule frappe, puis la pause qui la termine.
+    fn capture_one(h: &Harness, cx: &mut VisualTestContext, row: Row, key: &str) {
+        capture(h, cx, row, key);
+        cx.executor().advance_clock(CHORD_WAIT);
+        frame(cx);
+    }
+
     fn captured(h: &Harness, cx: &mut VisualTestContext) -> Option<Vec<String>> {
         cx.update(|_, cx| {
             let os = cx.platform_info().os;
@@ -843,8 +867,38 @@ mod tests {
         })
     }
 
-    /// En capture, ⌘Q et Entrée sont des frappes comme les autres : rien ne quitte ni ne valide.
-    /// Échap n'est jamais capturé ; sans frappe, il abandonne.
+    fn recording(h: &Harness, cx: &mut VisualTestContext) -> bool {
+        cx.update(|_, cx| {
+            h.editor
+                .read(cx)
+                .capture
+                .as_ref()
+                .is_some_and(|c| c.intercept.is_some())
+        })
+    }
+
+    /// Frappes littérales (`secondary-l`) écrites comme gpui sur l'OS courant (`cmd-l`, `ctrl-l`).
+    fn keys(cx: &mut VisualTestContext, literal: &str) -> String {
+        cx.update(|_, cx| {
+            let os = cx.platform_info().os;
+            literal
+                .split_whitespace()
+                .map(|k| Keystroke::parse_with_os(k, os).unwrap().unparse(os))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    }
+
+    fn quit_key() -> &'static str {
+        match Os::current() {
+            Os::MacOs => "cmd-q",
+            Os::Linux => "ctrl-q",
+            Os::Windows => "alt-f4",
+        }
+    }
+
+    /// En capture, la touche Quitter et Entrée sont des frappes comme les autres : rien ne quitte
+    /// ni ne valide. Échap annule la capture et n'est jamais capturé.
     #[gpui::test]
     fn capture_swallows_quit(cx: &mut TestAppContext) {
         let (h, _, cx) = setup(cx, None, false);
@@ -853,23 +907,61 @@ mod tests {
         cx.update(|_, cx| {
             cx.on_action(move |_: &Quit, _| counter.set(counter.get() + 1));
         });
-        // Hors capture, ⌘Q quitte (ici : compte).
-        cx.simulate_keystrokes("cmd-q");
+        // Hors capture, la touche quitte (ici : compte).
+        cx.simulate_keystrokes(quit_key());
         frame(cx);
         assert_eq!(quits.get(), 1);
 
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
-        capture(&h, cx, settings.clone(), "cmd-q enter");
+        capture(&h, cx, settings.clone(), &format!("{} enter", quit_key()));
         assert_eq!(quits.get(), 1, "Quit dispatché pendant la capture");
-        assert_eq!(captured(&h, cx), Some(vec!["cmd-q".into(), "enter".into()]));
-        // Deux frappes : la capture s'arrête, le clavier revient (⌘Q quitte de nouveau).
-        cx.simulate_keystrokes("cmd-q");
+        let expected = keys(cx, &format!("{} enter", quit_key()));
+        assert_eq!(captured(&h, cx).map(|k| k.join(" ")), Some(expected));
+        // Deux frappes : la capture s'arrête, le clavier revient (la touche quitte de nouveau).
+        assert!(!recording(&h, cx));
+        cx.simulate_keystrokes(quit_key());
         frame(cx);
         assert_eq!(quits.get(), 2);
 
-        capture(&h, cx, settings, "escape");
-        assert_eq!(captured(&h, cx), None, "Échap sans frappe abandonne");
+        // Échap annule, avec ou sans frappe déjà tapée.
+        capture(&h, cx, settings.clone(), "escape");
+        assert_eq!(captured(&h, cx), None, "Échap sans frappe");
+        capture(&h, cx, settings, "secondary-l escape");
+        assert_eq!(captured(&h, cx), None, "Échap après une frappe");
         assert_eq!(quits.get(), 2);
+    }
+
+    /// Une frappe seule se termine après une pause : la capture rend le clavier et met le focus
+    /// sur « Valider » (Tab et Entrée redeviennent utilisables sans souris).
+    #[gpui::test]
+    fn single_keystroke_ends_after_a_pause(cx: &mut TestAppContext) {
+        let (h, _, cx) = setup(cx, None, false);
+        let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
+        capture(&h, cx, settings, "secondary-l");
+        assert!(recording(&h, cx));
+        cx.executor().advance_clock(CHORD_WAIT);
+        frame(cx);
+        assert!(!recording(&h, cx));
+        assert_eq!(captured(&h, cx), Some(vec![keys(cx, "secondary-l")]));
+        cx.update(|window, cx| {
+            assert!(h.editor.read(cx).validate_focus.is_focused(window));
+        });
+    }
+
+    /// Le focus dans la recherche (cas réel : la section l'y met) : la frappe capturée n'y
+    /// entre pas.
+    #[gpui::test]
+    fn capture_keeps_keys_out_of_the_search_field(cx: &mut TestAppContext) {
+        let (h, _, cx) = setup(cx, None, false);
+        cx.update(|window, cx| h.editor.update(cx, |e, cx| e.focus_search(window, cx)));
+        frame(cx);
+        let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
+        capture(&h, cx, settings, "a");
+        assert_eq!(captured(&h, cx), Some(vec!["a".into()]));
+        cx.update(|_, cx| {
+            let search = h.editor.read(cx).search.read(cx).value();
+            assert_eq!(search, "", "frappe arrivée dans la recherche");
+        });
     }
 
     fn read(path: &Path) -> Value {
@@ -912,29 +1004,33 @@ mod tests {
         let hand =
             r#"[{"context":"Workspace","bindings":{"cmd-j":"nyris::ThemeDark"},"note":"gardée"}]"#;
         let (h, path, cx) = setup(cx, Some(hand), true);
-        assert_eq!(settings_keys(cx), ["cmd-,"]);
+        let (old, new) = (keys(cx, "secondary-,"), keys(cx, "secondary-l"));
+        assert_eq!(settings_keys(cx), std::slice::from_ref(&old));
 
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
-        capture(&h, cx, settings, "cmd-l escape");
-        assert_eq!(captured(&h, cx), Some(vec!["cmd-l".into()]));
+        capture_one(&h, cx, settings, "secondary-l");
+        assert_eq!(captured(&h, cx), Some(vec![new.clone()]));
         cx.update(|_, cx| h.editor.update(cx, |e, cx| e.validate(cx)));
         assert_eq!(captured(&h, cx), None);
         let doc = read(&path);
         assert_eq!(doc[0]["note"], "gardée");
         assert_eq!(doc[0]["bindings"]["cmd-j"], "nyris::ThemeDark");
-        assert_eq!(doc[1]["bindings"]["cmd-l"], "nyris::OpenSettings");
-        assert_eq!(doc[1]["bindings"]["cmd-,"], Value::Null);
+        assert_eq!(doc[1]["bindings"][&new], "nyris::OpenSettings");
+        assert_eq!(doc[1]["bindings"][&old], Value::Null);
 
-        wait_for(cx, "rechargement", |cx| settings_keys(cx) == ["cmd-l"]).await;
+        wait_for(cx, "rechargement", |cx| settings_keys(cx) == [new.clone()]).await;
         frame(cx);
 
         let user = row(cx, "nyris::OpenSettings", Some(Source::User));
-        assert_eq!(user.keys, ["cmd-l"]);
+        assert_eq!(user.keys, std::slice::from_ref(&new));
         cx.update(|_, cx| h.editor.update(cx, |e, cx| e.reset(user, cx)));
         let doc = read(&path);
         assert_eq!(doc[1]["bindings"], serde_json::json!({}));
         assert_eq!(doc[0]["note"], "gardée");
-        wait_for(cx, "retour au défaut", |cx| settings_keys(cx) == ["cmd-,"]).await;
+        wait_for(cx, "retour au défaut", |cx| {
+            settings_keys(cx) == [old.clone()]
+        })
+        .await;
     }
 
     /// Fichier invalide : rien n'est écrit (octet pour octet), le message s'affiche, la capture
@@ -944,7 +1040,7 @@ mod tests {
         let broken = "[{ \"bindings\": ";
         let (h, path, cx) = setup(cx, Some(broken), false);
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
-        capture(&h, cx, settings, "cmd-l escape");
+        capture_one(&h, cx, settings, "secondary-l");
         cx.update(|_, cx| h.editor.update(cx, |e, cx| e.validate(cx)));
         assert_eq!(std::fs::read(&path).unwrap(), broken.as_bytes());
         cx.update(|_, cx| {
@@ -960,7 +1056,7 @@ mod tests {
     fn conflicts_are_listed_while_capturing(cx: &mut TestAppContext) {
         let (h, _, cx) = setup(cx, None, false);
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
-        capture(&h, cx, settings, "cmd-k escape");
+        capture_one(&h, cx, settings, "secondary-k");
         cx.update(|_, cx| {
             let all = rows(cx);
             let found = h.editor.read(cx).capture_conflicts(&all, cx);
