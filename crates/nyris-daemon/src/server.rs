@@ -4,7 +4,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nyris_protocol::v1::{
@@ -12,13 +12,13 @@ use nyris_protocol::v1::{
 };
 use nyris_protocol::{FrameError, PROTOCOL_VERSION, read_frame, write_frame};
 use nyris_runtime::{Paths, PathsError, token};
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::db;
 use crate::endpoint::{self, PublishError, Stream};
-use crate::pty_host::PtyHost;
+use crate::pty_host;
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Délai de la poignée de main complète.
@@ -47,8 +47,6 @@ pub enum DaemonError {
         path: PathBuf,
         source: rusqlite::Error,
     },
-    #[error("lancement du pty-host {} : {source}", path.display())]
-    PtyHost { path: PathBuf, source: io::Error },
 }
 
 /// Étapes de l'arrêt, vues par les connexions.
@@ -69,32 +67,41 @@ struct State {
     token: [u8; 32],
     host_id: String,
     started_at_ms: i64,
-    pty_host: Mutex<PtyHost>,
+    /// Connexion au pty-host établie, tenue par `pty_host::supervise`.
+    pty_host_alive: Arc<AtomicBool>,
     shutdown: mpsc::Sender<ShutdownRequest>,
     /// Identifiant de la prochaine connexion acceptée.
     next_conn_id: AtomicU64,
 }
 
 /// Publie le point d'accès, sert les clients jusqu'à un `Shutdown`, puis
-/// s'arrête dans l'ordre (R6). Le socket n'est jamais supprimé.
+/// s'arrête dans l'ordre (R6). Le socket n'est jamais supprimé, et le
+/// pty-host n'est jamais arrêté : le démon suivant s'y rattache.
 pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError> {
     let endpoint = paths.endpoint()?;
-    let mut listener = match endpoint::publish(&endpoint, &paths.lock_path()).await {
-        Ok(listener) => listener,
+    let lock = match endpoint::lock(&paths.lock_path()) {
+        Ok(lock) => lock,
         Err(PublishError::AlreadyRunning) => return Err(DaemonError::AlreadyRunning),
         Err(e) => return Err(DaemonError::Publish(e)),
     };
-    // Seul le gagnant de la publication remplace le jeton.
+    // Verrou en main, jeton avant socket : seul ce démon remplace le jeton, et
+    // un client qui se connecte dès la publication ne lit jamais l'ancien.
     let path = paths.token_path();
     let token = token::create(&path).map_err(|source| DaemonError::Token { path, source })?;
+    let mut listener = endpoint::publish_locked(&endpoint, lock)
+        .await
+        .map_err(DaemonError::Publish)?;
     let db = db::open(&paths.db_path).map_err(|source| DaemonError::Db {
         path: paths.db_path.clone(),
         source,
     })?;
-    let pty_host = PtyHost::spawn(&pty_host_bin).map_err(|source| DaemonError::PtyHost {
-        path: pty_host_bin,
-        source,
-    })?;
+    // En arrière-plan : ni le démarrage ni `GetStatus` n'attendent le pty-host.
+    let pty_host_alive = Arc::new(AtomicBool::new(false));
+    let supervisor = tokio::spawn(pty_host::supervise(
+        paths.clone(),
+        pty_host_bin,
+        pty_host_alive.clone(),
+    ));
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
@@ -103,7 +110,7 @@ pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError>
         token,
         host_id: db.host_id(),
         started_at_ms,
-        pty_host: Mutex::new(pty_host),
+        pty_host_alive,
         shutdown,
         next_conn_id: AtomicU64::new(1),
     });
@@ -141,8 +148,8 @@ pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError>
     }
     // 3. `ShuttingDown` aux autres connexions.
     phase.send_replace(Phase::ShuttingDown);
-    // 4. pty-host.
-    state.pty_host.lock().await.stop().await;
+    // 4. Connexion au pty-host fermée ; lui et ses PTY continuent.
+    supervisor.abort();
     // 5. Base.
     drop(db);
     // 6. Écoute fermée et verrou de vie rendu ; le socket reste en place.
@@ -342,7 +349,7 @@ async fn write_loop<W>(
 /// Une requête, traitée dans sa propre tâche.
 async fn handle(request: v1::Request, state: Arc<State>, permit: mpsc::OwnedPermit<Envelope>) {
     let result = match request.method {
-        Some(Method::GetStatus(_)) => response::Result::Status(status(&state).await),
+        Some(Method::GetStatus(_)) => response::Result::Status(status(&state)),
         // Traité par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_)) | None => response::Result::Error(v1::Error {
             code: "unknown_method".into(),
@@ -368,14 +375,14 @@ async fn shutdown(conn: &ConnHandle, state: &State, id: u64) {
     }
 }
 
-async fn status(state: &State) -> v1::Status {
+fn status(state: &State) -> v1::Status {
     v1::Status {
         daemon_version: DAEMON_VERSION.into(),
         protocol_version: PROTOCOL_VERSION,
         pid: std::process::id(),
         host_id: state.host_id.clone(),
         started_at_ms: state.started_at_ms,
-        pty_host_alive: state.pty_host.lock().await.alive().await,
+        pty_host_alive: state.pty_host_alive.load(Ordering::Relaxed),
     }
 }
 

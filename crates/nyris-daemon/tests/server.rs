@@ -1,7 +1,8 @@
 //! Chaque test lance son propre démon (`run` dans une tâche tokio) sous un
 //! dossier temporaire, et l'arrête (`Shutdown`) ou l'interrompt à la fin.
+//! Sans binaire de pty-host : le lien au pty-host est testé dans `pty_host.rs`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use nyris_daemon::endpoint::{Liveness, Stream, probe};
@@ -13,9 +14,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+/// Absent : aucun pty-host lancé, donc aucun à arrêter après le test.
 fn pty_host_bin() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_nyris-daemon"))
-        .with_file_name(format!("nyris-pty-host{}", std::env::consts::EXE_SUFFIX))
+    PathBuf::from("/nonexistent/nyris-pty-host")
 }
 
 struct Daemon {
@@ -186,7 +187,8 @@ async fn good_token_gets_status() {
     assert_eq!(status.pid, std::process::id());
     assert_eq!(status.host_id, ack.host_id);
     assert!(status.started_at_ms > 0);
-    assert!(status.pty_host_alive);
+    // Pty-host introuvable : le démon sert quand même.
+    assert!(!status.pty_host_alive);
 
     // Requête sans méthode connue : erreur, la connexion reste ouverte.
     send(

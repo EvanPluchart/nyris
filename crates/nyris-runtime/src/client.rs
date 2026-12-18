@@ -14,10 +14,11 @@ use tokio::time::{Instant, sleep, timeout};
 use crate::mux::Mux;
 use crate::{Endpoint, Paths, token};
 
+/// Connexion locale ouverte par [`open`].
 #[cfg(unix)]
-type Stream = tokio::net::UnixStream;
+pub type LocalStream = tokio::net::UnixStream;
 #[cfg(windows)]
-type Stream = tokio::net::windows::named_pipe::NamedPipeClient;
+pub type LocalStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 /// Durée maximale d'une poignée de main, et de l'attente de l'EOF après `Shutdown`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -144,7 +145,7 @@ pub async fn ensure_daemon_with(
     let mut spawned = false;
     match connect(paths, kind).await {
         Err(ClientError::NotRunning) => {
-            spawn_detached(paths, daemon_bin)?;
+            spawn_daemon(paths, daemon_bin)?;
             spawned = true;
         }
         Err(e) if not_ready(&e) => {}
@@ -164,7 +165,7 @@ pub async fn ensure_daemon_with(
             // Premier essai tombé sur un démon en train de s'arrêter : il est
             // parti depuis, on lance le nôtre (une fois par appel).
             Err(ClientError::NotRunning) if !spawned => {
-                spawn_detached(paths, daemon_bin)?;
+                spawn_daemon(paths, daemon_bin)?;
                 spawned = true;
             }
             Err(e) if not_ready(&e) => sleep(RETRY_EVERY).await,
@@ -266,8 +267,10 @@ async fn handshake(
     }
 }
 
-/// Ouvre le point d'accès ; absent ou refusé → `NotRunning`.
-async fn open(endpoint: &Endpoint) -> Result<Stream, ClientError> {
+/// Ouvre le point d'accès (démon ou pty-host) ; absent ou refusé →
+/// `NotRunning`. Sous Windows, refuse un tube dont le serveur n'est pas
+/// l'utilisateur courant.
+pub async fn open(endpoint: &Endpoint) -> Result<LocalStream, ClientError> {
     let opened = match endpoint {
         #[cfg(unix)]
         Endpoint::UnixSocket { dir, name } => tokio::net::UnixStream::connect(dir.join(name)).await,
@@ -299,24 +302,33 @@ async fn open(endpoint: &Endpoint) -> Result<Stream, ClientError> {
     if !crate::win_pipe::pipe_server_is_current_user(&stream)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "le tube du démon appartient à un autre utilisateur",
+            "le tube appartient à un autre utilisateur",
         )
         .into());
     }
     Ok(stream)
 }
 
-/// Lance le démon détaché de ce processus (nouvelle session ou nouveau
-/// groupe), sans entrée ni sortie, dans le dossier de données de `paths`.
-fn spawn_detached(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
-    let missing = || ClientError::DaemonBinaryMissing(daemon_bin.to_path_buf());
-    if !daemon_bin.is_file() {
-        return Err(missing());
+/// Lance le démon ; binaire absent → `DaemonBinaryMissing`.
+fn spawn_daemon(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
+    spawn_detached(paths, daemon_bin).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => ClientError::DaemonBinaryMissing(daemon_bin.to_path_buf()),
+        _ => e.into(),
+    })
+}
+
+/// Lance `bin` (démon ou pty-host) détaché de ce processus (nouvelle session,
+/// ou `DETACHED_PROCESS` sous Windows), sans entrée ni sortie, dans le dossier
+/// de données de `paths` et avec `NYRIS_HOME` ; le reste de l'environnement
+/// est hérité. Binaire absent : `NotFound`.
+pub fn spawn_detached(paths: &Paths, bin: &Path) -> io::Result<()> {
+    if !bin.is_file() {
+        return Err(io::ErrorKind::NotFound.into());
     }
-    let mut command = Command::new(daemon_bin);
+    let mut command = Command::new(bin);
     command
         .env("NYRIS_HOME", &paths.data_dir)
-        // Ne retient pas le dossier courant du client (démontage, suppression).
+        // Ne retient pas le dossier courant du lanceur (démontage, suppression).
         .current_dir(&paths.data_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -347,9 +359,9 @@ fn spawn_detached(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
         use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
         // std appelle CreateProcessW avec bInheritHandles = TRUE : tout handle
-        // héritable d'ici suit le démon, nos propres stdout/stderr compris.
+        // héritable d'ici suit le processus lancé, nos stdout/stderr compris.
         // Tube de `nyris status | jq` ou d'assert_cmd : son lecteur attendrait
-        // l'EOF toute la vie du démon. On les rend non héritables, pour de bon :
+        // l'EOF toute sa vie. On les rend non héritables, pour de bon :
         // un `Stdio::inherit` ultérieur les duplique en handles héritables.
         for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
             // SAFETY: GetStdHandle n'a pas de précondition ; SetHandleInformation
@@ -363,11 +375,8 @@ fn spawn_detached(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
             }
         }
     }
-    let mut child = command.spawn().map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => missing(),
-        _ => e.into(),
-    })?;
-    // Récolte le démon à sa sortie (sinon zombie sous Unix tant que ce
+    let mut child = command.spawn()?;
+    // Récolte le processus à sa sortie (sinon zombie sous Unix tant que ce
     // processus vit) ; le fil dort jusque-là.
     std::thread::spawn(move || {
         let _ = child.wait();

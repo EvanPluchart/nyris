@@ -2,10 +2,8 @@
 //! son propre socket (`pty-host-v1`, dans le dossier privé de `NYRIS_HOME`) et
 //! survit au démon. Il garde les octets de chaque PTY jusqu'à l'accusé du
 //! client et se retire seul après 60 s sans PTY ni client
-//! (`NYRIS_PTY_HOST_IDLE_MS` pour un autre délai).
-//!
-//! `--stdio` : chemin J0, réponses aux `Ping` sur stdin/stdout jusqu'à l'EOF,
-//! gardé tant que le démon lance le pty-host en enfant (J2a, tâche 5).
+//! (`NYRIS_PTY_HOST_IDLE_MS` pour un autre délai). Le démon le lance détaché
+//! s'il est absent et ne l'arrête jamais.
 
 mod retention;
 mod server;
@@ -18,8 +16,6 @@ mod windows_conpty;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use nyris_protocol::v1::{Pong, PtyHostFrame, pty_host_frame::Kind};
-use nyris_protocol::{read_frame, write_frame};
 use nyris_runtime::Paths;
 
 const IDLE_EXIT: Duration = Duration::from_secs(60);
@@ -35,10 +31,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if std::env::args().any(|a| a == "--stdio") {
-        runtime.block_on(stdio());
-        return ExitCode::SUCCESS;
-    }
     let idle = std::env::var("NYRIS_PTY_HOST_IDLE_MS")
         .ok()
         .and_then(|ms| ms.parse().ok())
@@ -55,21 +47,6 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("nyris-pty-host : {e}");
             ExitCode::FAILURE
-        }
-    }
-}
-
-async fn stdio() {
-    let mut stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    while let Ok(Some(frame)) = read_frame::<_, PtyHostFrame>(&mut stdin).await {
-        if let Some(Kind::Ping(ping)) = frame.kind {
-            let pong = PtyHostFrame {
-                kind: Some(Kind::Pong(Pong { nonce: ping.nonce })),
-            };
-            if write_frame(&mut stdout, &pong).await.is_err() {
-                break;
-            }
         }
     }
 }

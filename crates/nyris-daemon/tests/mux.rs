@@ -2,6 +2,8 @@
 //! même connexion. Les tests de routage parlent à un faux démon scripté (point
 //! d'accès publié par `endpoint::publish`), les autres à de vrais démons.
 
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,17 +22,24 @@ fn daemon_bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_nyris-daemon"))
 }
 
-/// Dossier temporaire d'un vrai démon, arrêté à la destruction (voir `client.rs`).
+/// Dossier temporaire d'un vrai démon et de son pty-host, arrêtés à la
+/// destruction (voir `client.rs`).
 struct Home {
     paths: Paths,
+    _host: common::Proc,
     _dir: tempfile::TempDir,
 }
 
 impl Home {
-    fn new() -> Home {
+    async fn new() -> Home {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::from_home(dir.path().to_path_buf()).unwrap();
-        Home { paths, _dir: dir }
+        let host = common::launch_host(&paths).await;
+        Home {
+            paths,
+            _host: host,
+            _dir: dir,
+        }
     }
 
     async fn daemon(&self) -> Connection {
@@ -179,7 +188,7 @@ async fn concurrent_requests_resolve_by_id() {
 /// Le vrai démon sert dix `status()` concurrents sur une seule connexion.
 #[tokio::test]
 async fn concurrent_status_on_real_daemon() {
-    let home = Home::new();
+    let home = Home::new().await;
     let conn = Arc::new(home.daemon().await);
     let mut calls = JoinSet::new();
     for _ in 0..10 {
@@ -288,7 +297,7 @@ async fn full_subscriber_does_not_block_responses() {
 /// `closed()` attend.
 #[tokio::test]
 async fn closed_reports_shutting_down() {
-    let home = Home::new();
+    let home = Home::new().await;
     let a = Arc::new(home.daemon().await);
     let watcher = {
         let a = a.clone();
@@ -308,7 +317,7 @@ async fn closed_reports_shutting_down() {
 
 #[tokio::test]
 async fn hello_ack_announces_mux_v1() {
-    let home = Home::new();
+    let home = Home::new().await;
     let conn = home.daemon().await;
     assert!(
         conn.hello_ack().capabilities.iter().any(|c| c == "mux.v1"),

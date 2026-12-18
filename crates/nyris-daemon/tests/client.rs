@@ -2,6 +2,8 @@
 //! `nyris-daemon`) sous un dossier temporaire et les arrête à la fin.
 //! `nyris-pty-host` doit être construit à côté (`cargo test --workspace`).
 
+mod common;
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -14,19 +16,27 @@ fn daemon_bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_nyris-daemon"))
 }
 
-/// Dossier temporaire du test. À la destruction, arrête le démon qui y
-/// tournerait encore (test en échec) avant d'effacer le dossier : un démon
-/// détaché survit à la panique du test.
+/// Dossier temporaire du test, avec un pty-host lancé par le test : les
+/// démons s'y attachent au lieu d'en lancer un qui survivrait 60 s. À la
+/// destruction, arrête le démon qui y tournerait encore (test en échec), puis
+/// le pty-host par son PID, avant d'effacer le dossier : un démon détaché
+/// survit à la panique du test.
 struct Home {
     paths: Paths,
+    _host: common::Proc,
     _dir: tempfile::TempDir,
 }
 
 impl Home {
-    fn new() -> Home {
+    async fn new() -> Home {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::from_home(dir.path().to_path_buf()).unwrap();
-        Home { paths, _dir: dir }
+        let host = common::launch_host(&paths).await;
+        Home {
+            paths,
+            _host: host,
+            _dir: dir,
+        }
     }
 }
 
@@ -51,21 +61,26 @@ impl Drop for Home {
 
 #[tokio::test]
 async fn connect_without_daemon_is_not_running() {
-    let home = Home::new();
+    let home = Home::new().await;
     let got = connect(&home.paths, ClientKind::Cli).await;
     assert!(matches!(got, Err(ClientError::NotRunning)), "{got:?}");
 }
 
 #[tokio::test]
 async fn ensure_starts_daemon_then_status() {
-    let home = Home::new();
+    let home = Home::new().await;
     let conn = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
         .await
         .unwrap();
     assert_eq!(conn.hello_ack().protocol_version, 1);
     let status = conn.status().await.unwrap();
     assert_ne!(status.pid, std::process::id());
-    assert!(status.pty_host_alive);
+    // Le démon s'attache au pty-host en arrière-plan.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !conn.status().await.unwrap().pty_host_alive {
+        assert!(Instant::now() < deadline, "pty-host pas attaché en 5 s");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     // Ids croissants : une seconde requête sur la même connexion.
     assert_eq!(conn.status().await.unwrap().pid, status.pid);
     conn.shutdown().await.unwrap();
@@ -76,7 +91,7 @@ async fn ensure_starts_daemon_then_status() {
 
 #[tokio::test]
 async fn missing_binary_is_clear_error() {
-    let home = Home::new();
+    let home = Home::new().await;
     let missing = Path::new("/nonexistent/nyris-daemon");
     let started = Instant::now();
     let got = ensure_daemon_with(&home.paths, ClientKind::Cli, missing).await;
@@ -93,7 +108,7 @@ async fn missing_binary_is_clear_error() {
 
 #[tokio::test]
 async fn concurrent_ensure_single_daemon() {
-    let home = Home::new();
+    let home = Home::new().await;
     let paths = &home.paths;
     let ensure = || ensure_daemon_with(paths, ClientKind::Cli, daemon_bin());
     let (a, b, c, d) = tokio::join!(ensure(), ensure(), ensure(), ensure());
@@ -114,7 +129,7 @@ async fn concurrent_ensure_single_daemon() {
 #[cfg(unix)]
 #[tokio::test]
 async fn ensure_starts_daemon_after_attempt_on_stopping_one() {
-    let home = Home::new();
+    let home = Home::new().await;
     let nyris_runtime::Endpoint::UnixSocket { dir, name } = home.paths.endpoint().unwrap() else {
         unreachable!()
     };
@@ -138,7 +153,7 @@ async fn ensure_starts_daemon_after_attempt_on_stopping_one() {
 /// Un autre client demande l'arrêt : le démon prévient les connexions restantes.
 #[tokio::test]
 async fn closed_reports_shutting_down() {
-    let home = Home::new();
+    let home = Home::new().await;
     let a = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
         .await
         .unwrap();
@@ -155,7 +170,7 @@ async fn closed_reports_shutting_down() {
 #[cfg(unix)]
 #[tokio::test]
 async fn closed_reports_eof_when_daemon_killed() {
-    let home = Home::new();
+    let home = Home::new().await;
     let a = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
         .await
         .unwrap();
