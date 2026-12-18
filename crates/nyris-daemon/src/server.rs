@@ -278,7 +278,18 @@ async fn serve(stream: Box<dyn Stream>, state: Arc<State>, mut phase: watch::Rec
                 closed(&mut phase).await;
                 break false;
             }
-            requests.spawn(handle(request, state.clone(), conn.clone()));
+            // Place de la réponse prise avant de lancer la requête : au plus
+            // `OUTBOX` requêtes en vol, et un client qui ne lit plus cesse
+            // d'être lu (contre-pression). Écrivain parti : fin de la lecture.
+            let permit = tokio::select! {
+                biased;
+                _ = phase.wait_for(|p| *p != Phase::Running) => break true,
+                permit = conn.tx.clone().reserve_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => break false,
+                },
+            };
+            requests.spawn(handle(request, state.clone(), permit));
         };
         if notify {
             let event = Envelope {
@@ -329,7 +340,7 @@ async fn write_loop<W>(
 }
 
 /// Une requête, traitée dans sa propre tâche.
-async fn handle(request: v1::Request, state: Arc<State>, conn: ConnHandle) {
+async fn handle(request: v1::Request, state: Arc<State>, permit: mpsc::OwnedPermit<Envelope>) {
     let result = match request.method {
         Some(Method::GetStatus(_)) => response::Result::Status(status(&state).await),
         // Traité par `serve` avant d'arriver ici.
@@ -338,8 +349,7 @@ async fn handle(request: v1::Request, state: Arc<State>, conn: ConnHandle) {
             message: "méthode inconnue".into(),
         }),
     };
-    // Envoi refusé : la connexion se ferme, la réponse n'a plus de destinataire.
-    let _ = conn.tx.send(response(request.id, result)).await;
+    permit.send(response(request.id, result));
 }
 
 /// Demande l'arrêt à `run` et répond `Ok` une fois l'écoute arrêtée. Si un

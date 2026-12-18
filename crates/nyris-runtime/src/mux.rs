@@ -23,7 +23,7 @@ use crate::client::{ClientError, ClosedReason};
 const OUTBOX: usize = 64;
 /// Événements gardés pour un abonné lent avant `Lagged`.
 const EVENTS: usize = 64;
-/// Trames gardées par flux. Plein, il retient la lectrice (contre-pression).
+/// Trames gardées par flux ; au-delà, le flux est fermé (voir `subscribe`).
 const STREAM_BUFFER: usize = 64;
 
 /// Destinataires des trames entrantes. `open` passe à faux quand la lectrice
@@ -125,6 +125,11 @@ impl Mux {
 
     /// Les trames d'un flux sans abonné sont jetées : s'abonner avant qu'elles
     /// n'arrivent. Un nouvel abonnement au même flux remplace le précédent.
+    ///
+    /// La lectrice n'attend jamais un abonné : s'il laisse `STREAM_BUFFER`
+    /// trames en attente, son flux est fermé (`recv` rend `None` une fois la
+    /// file vidée) et les suivantes sont jetées. L'abonné se réattache alors
+    /// pour repartir d'un instantané neuf.
     pub(crate) fn subscribe(&self, stream_id: u64) -> mpsc::Receiver<v1::StreamData> {
         let (tx, rx) = mpsc::channel(STREAM_BUFFER);
         let mut routes = lock(&self.routes);
@@ -186,10 +191,9 @@ async fn read_loop<R>(
                 let Some(tx) = lock(&routes).streams.get(&id).cloned() else {
                     continue;
                 };
-                // ponytail: un abonné plein retient toute la connexion (réponses
-                // comprises) ; un tampon par flux si un consommateur doit pouvoir
-                // attendre une réponse avant de vider son flux.
-                if tx.send(data).await.is_err() {
+                // La lectrice n'attend jamais : abonné plein ou parti, son flux
+                // est fermé (`recv` rend `None` une fois vidé).
+                if tx.try_send(data).is_err() {
                     let mut routes = lock(&routes);
                     if routes.streams.get(&id).is_some_and(|s| s.same_channel(&tx)) {
                         routes.streams.remove(&id);

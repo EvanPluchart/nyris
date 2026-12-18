@@ -99,7 +99,9 @@ impl Connection {
     }
 
     /// Trames du flux `stream_id` reçues à partir de cet appel ; celles d'un
-    /// flux sans abonné sont jetées.
+    /// flux sans abonné sont jetées. Un abonné qui laisse 64 trames en attente
+    /// voit son flux fermé (`recv` rend `None`) : il se réattache pour repartir
+    /// d'un instantané neuf. La connexion, elle, n'attend jamais un abonné.
     pub fn subscribe(&self, stream_id: u64) -> mpsc::Receiver<v1::StreamData> {
         self.mux.subscribe(stream_id)
     }

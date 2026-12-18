@@ -252,6 +252,38 @@ async fn stream_data_routed_by_stream_id() {
     assert!(one.try_recv().is_err() && two.try_recv().is_err());
 }
 
+/// Un abonné qui ne lit pas ne retient ni les réponses ni les autres flux :
+/// son flux est fermé une fois sa file pleine.
+#[tokio::test]
+async fn full_subscriber_does_not_block_responses() {
+    let mut fake = Fake::new().await;
+    let (conn, mut server) = fake.pair().await;
+    let mut stalled = conn.subscribe(1);
+    let mut live = conn.subscribe(2);
+    let script = async {
+        let id = request_id(&mut server).await;
+        for seq in 0..100 {
+            send(&mut server, Kind::StreamData(stream_data(1, seq, b"x"))).await;
+        }
+        send(&mut server, Kind::StreamData(stream_data(2, 0, b"y"))).await;
+        send(&mut server, status_response(id, 9)).await;
+    };
+    let ((), status) = timeout(WAIT, async { tokio::join!(script, conn.status()) })
+        .await
+        .unwrap();
+    assert_eq!(status.unwrap().pid, 9);
+    assert_eq!(live.recv().await, Some(stream_data(2, 0, b"y")));
+    let mut drained = 0;
+    while let Some(data) = timeout(WAIT, stalled.recv()).await.unwrap() {
+        assert_eq!(data.seq, drained);
+        drained += 1;
+    }
+    assert!(
+        (1..100).contains(&drained),
+        "{drained} trames avant la fermeture"
+    );
+}
+
 /// Test J0 conservé, sur une connexion qui sert des requêtes pendant que
 /// `closed()` attend.
 #[tokio::test]
