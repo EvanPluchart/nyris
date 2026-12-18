@@ -453,7 +453,7 @@ fn snapshot_size_budget() {
     let (cols, rows, hist) = (120, 40, 5000);
     let mut emu = Emulator::new(cols, rows, hist);
     for i in 0..(hist + rows as usize) {
-        emu.feed(format!("{PROMPT}{:<22}\r\n", format!("line {i}")).as_bytes());
+        emu.feed(format!("{PROMPT}{:.<22}\r\n", format!("line {i}")).as_bytes());
     }
     assert_eq!(emu.term().grid().history_size(), hist);
 
