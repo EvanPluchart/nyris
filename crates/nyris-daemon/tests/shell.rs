@@ -25,7 +25,7 @@ const ZSHRC: &str = "echo bruit-zshrc\nexport NYRIS_TEST_RC=zshrc\nPS1='%# '\nny
 const ZSHENV: &str = "export NYRIS_TEST_ENV=zshenv\n";
 const ZPROFILE: &str = "export NYRIS_TEST_PROFILE=zprofile\n";
 const BASHRC: &str = "echo bruit-bashrc\nexport NYRIS_TEST_RC=bashrc\nPS1='$ '\nnyris_commande_absente 2>/dev/null\nreturn 1\n";
-const BASH_PROFILE: &str = "export NYRIS_TEST_PROFILE=profile\ntrap 'echo piege >> \"$HOME/sortie.txt\"' EXIT\n. \"$HOME/.bashrc\"\n";
+const BASH_PROFILE: &str = "export NYRIS_TEST_PROFILE=profile\ntrap 'echo piege $? >> \"$HOME/sortie.txt\"' EXIT\n. \"$HOME/.bashrc\"\n";
 const BASH_LOGOUT: &str = "echo logout >> \"$HOME/sortie.txt\"\n";
 
 /// Ce que le test écrit depuis le shell : les variables posées par les fichiers de l'utilisateur,
@@ -66,28 +66,26 @@ impl Home {
         settings: Option<&str>,
         login_env: bool,
     ) -> Home {
-        Home::launch_in(
-            tempfile::tempdir().unwrap(),
-            shell,
-            files,
-            settings,
-            login_env,
-        )
-        .await
+        let dir = tempfile::tempdir().unwrap();
+        Home::launch_in(dir, shell, files, settings, login_env, &[]).await
     }
 
+    /// `files` relatifs au `HOME` (sous-dossiers créés) ; `extra` : environnement du démon en plus.
     async fn launch_in(
         dir: tempfile::TempDir,
         shell: &Path,
         files: &[(&str, &str)],
         settings: Option<&str>,
         login_env: bool,
+        extra: &[(&str, &Path)],
     ) -> Home {
         let paths = Paths::from_home(dir.path().join("data")).unwrap();
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         for (name, content) in files {
-            std::fs::write(home.join(name), content).unwrap();
+            let path = home.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
         }
         if let Some(settings) = settings {
             std::fs::write(paths.settings_path(), settings).unwrap();
@@ -109,6 +107,7 @@ impl Home {
             // Propre au démon (venv, conda, `TMUX`… du premier client) : jamais transmis aux
             // terminaux une fois l'environnement de connexion résolu.
             .env("NYRIS_TEST_LEAK", "1")
+            .envs(extra.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -309,8 +308,9 @@ async fn bash_integration_emits_osc133_and_cwd() {
         home.home.display()
     );
     assert_eq!(home.report().await, expected);
-    // En sortant, `~/.bash_logout` comme un vrai bash de connexion, puis le piège EXIT de son profil.
-    conn.terminal_input(&id, b"exit\n").await.unwrap();
+    // En sortant, `~/.bash_logout` comme un vrai bash de connexion, puis le piège EXIT de son profil,
+    // qui voit le vrai code de sortie.
+    conn.terminal_input(&id, b"exit 3\n").await.unwrap();
     let path = home.home.join("sortie.txt");
     let deadline = Instant::now() + WAIT;
     while std::fs::read_to_string(&path).map_or(true, |t| t.lines().count() < 2) {
@@ -320,7 +320,7 @@ async fn bash_integration_emits_osc133_and_cwd() {
         );
         sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "logout\npiege\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "logout\npiege 3\n");
 }
 
 /// Les fichiers de l'utilisateur sont tous lus (`.zshenv`, `.zprofile`, `.zshrc`, malgré son erreur),
@@ -343,7 +343,7 @@ async fn user_rc_still_loaded() {
         (".zshenv", ZSHENV),
         (".zprofile", zprofile.as_str()),
     ];
-    let home = Home::launch_in(dir, &zsh, &files, None, false).await;
+    let home = Home::launch_in(dir, &zsh, &files, None, false, &[]).await;
     let conn = home.conn().await;
     let id = home.terminal(&conn, &home.home).await;
     conn.terminal_input(&id, REPORT.as_bytes()).await.unwrap();
@@ -443,4 +443,54 @@ async fn inspect_reports_cwd_after_cd() {
             "repère sans intégration : {event:?}"
         );
     }
+}
+
+/// `ZDOTDIR` de l'utilisateur dans l'environnement du démon : le shell de connexion résolu lit ses
+/// fichiers là (pas ceux de `$HOME`), et un terminal zsh retrouve ce `ZDOTDIR`.
+#[tokio::test]
+async fn login_env_keeps_user_zdotdir() {
+    let Some(zsh) = find_shell("zsh") else {
+        eprintln!("zsh absent du PATH : test ignoré");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("home/config-zsh");
+    let files = [
+        (".zprofile", "export NYRIS_TEST_PROFILE=home\n"),
+        ("config-zsh/.zprofile", "export NYRIS_TEST_PROFILE=cfg\n"),
+        ("config-zsh/.zshrc", "export NYRIS_TEST_RC=cfgrc\n"),
+    ];
+    let extra = [("ZDOTDIR", config.as_path())];
+    let home = Home::launch_in(dir, &zsh, &files, None, true, &extra).await;
+    let conn = home.conn().await;
+    let script = "printf '%s/%s/%s\\n' \"${NYRIS_TEST_PROFILE-}\" \"${NYRIS_TEST_RC-}\" \"${ZDOTDIR-}\" > \"$HOME/rapport.txt\"";
+    let deadline = Instant::now() + WAIT;
+    let report = loop {
+        let _ = std::fs::remove_file(home.home.join("rapport.txt"));
+        let create = v1::TerminalCreate {
+            argv: vec!["sh".into(), "-c".into(), script.into()],
+            cwd: home.home.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        conn.terminal_create(create).await.unwrap();
+        let report = home.report().await;
+        // Avant la résolution : l'environnement du démon, sans `NYRIS_TEST_PROFILE`.
+        if !report.starts_with('/') {
+            break report;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "environnement de connexion jamais vu : {report}"
+        );
+        sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(report, format!("cfg/cfgrc/{}", config.display()));
+
+    // Terminal zsh intégré : ses fichiers, puis son `ZDOTDIR` rendu.
+    let _ = std::fs::remove_file(home.home.join("rapport.txt"));
+    let id = home.terminal(&conn, &home.home).await;
+    conn.terminal_input(&id, REPORT.as_bytes()).await.unwrap();
+    let report = home.report().await;
+    let expected = format!("/cfg/cfgrc/{}/unset|", config.display());
+    assert!(report.starts_with(&expected), "{report}");
 }

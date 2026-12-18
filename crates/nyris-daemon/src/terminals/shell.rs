@@ -262,6 +262,21 @@ mod tests {
         assert_eq!(names, 3, "aucun fichier temporaire laissé");
     }
 
+    /// fish : notre dossier passe devant `XDG_DATA_DIRS` venu de l'environnement (de connexion
+    /// compris), sans le remplacer.
+    #[test]
+    fn fish_data_dirs_are_prefixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let integration = Integration::install(dir.path()).unwrap();
+        let mut env = vec!["XDG_DATA_DIRS=/a:/b".to_owned()];
+        integration.apply(vec!["/usr/bin/fish".into()], &mut env);
+        let ours = integration.path("fish");
+        assert_eq!(
+            lookup(&env, "XDG_DATA_DIRS"),
+            Some(format!("{ours}:/a:/b").as_str())
+        );
+    }
+
     #[test]
     fn integration_setting_defaults_to_true() {
         let dir = tempfile::tempdir().unwrap();

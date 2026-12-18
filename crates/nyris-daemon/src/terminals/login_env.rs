@@ -26,6 +26,17 @@ const PASSED: &[&str] = &[
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "DBUS_SESSION_BUS_ADDRESS",
+    "XAUTHORITY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "XDG_CONFIG_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_HOME",
+    "XDG_DATA_DIRS",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    // Où zsh lit les fichiers de l'utilisateur (et que l'intégration lui rend).
+    "ZDOTDIR",
     "NYRIS_HOME",
 ];
 #[cfg(unix)]
