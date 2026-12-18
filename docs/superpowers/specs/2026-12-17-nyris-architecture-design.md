@@ -280,6 +280,15 @@ Les adaptateurs ACP sont des paquets npm lancés à l'exécution. Nyris utilise 
 présent, sinon télécharge un Node géré dans son dossier de données au premier usage (comme Orca). *Mon choix* :
 case ajoutée au backlog J7.
 
+## 19 bis. Reprise du travail (décision du 2026-12-18)
+
+Le propriétaire veut retrouver son travail où il l'a laissé, sessions d'agents comprises, comme dans Orca. C'est le ressenti premier de Nyris.
+
+- Fermeture ou mise à jour de l'app : rien ne s'arrête, le démon garde terminaux et agents vivants ; l'app se reconnecte et réaffiche tout.
+- Redémarrage de la machine ou du démon : projets, onglets, splits et historique des terminaux sont restaurés, puis **chaque agent est relancé automatiquement** sur sa session (commande de reprise propre à chaque CLI), sans clic. Les identifiants de session sont captés par les hooks (§14) pendant que l'agent tourne.
+- L'app s'ouvre directement sur le dernier état : pas d'écran d'accueil.
+- La reprise est une condition d'acceptation de J2 (terminaux), J4 (disposition) et J6 (agents), pas un jalon séparé.
+
 ## 20. Laissé au constructeur
 
 - Découpage interne des modules du démon, noms exacts des messages protobuf, format du fichier de logs.

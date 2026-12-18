@@ -80,6 +80,8 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 
 ## J2 — Terminal
 
+**Condition de reprise** : fermer, mettre à jour ou relancer l'app ne coupe aucun terminal ; en rouvrant, chaque terminal est là, sortie comprise.
+
 ### Orca : terminaux
 
 - [ ] xterm-class terminal with GPU acceleration, ligatures, fonts, weight, line height, padding, cursor style/blink — orca:src/renderer/src/components/terminal-pane
@@ -151,6 +153,8 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 
 ## J4 — Onglets, splits et fenêtres
 
+**Condition de reprise** : après un redémarrage de la machine ou du démon, projets, onglets, splits, onglet actif et historique des terminaux sont restaurés.
+
 ### Orca : onglets, panneaux, navigation, fenêtres
 
 - [ ] Tab bar per worktree (terminal, chat, editor, diff, browser, PR, plugin tabs), pinned tabs, tab hover card, auto-generated tab titles — orca:src/renderer/src/components/tab-bar
@@ -221,6 +225,8 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] PR sharing across environments and saved PR views per device — t3:apps/web/src/components/SavedViewsMenu.tsx [maybe-in-orca]
 
 ## J6 — Agents (Claude, Codex…) et limites d'usage
+
+**Condition de reprise** : après un redémarrage, chaque agent est relancé automatiquement sur sa session (`claude --resume <id>`, `codex resume <id>`, oh-my-pi…), comme Orca ; l'identifiant est capté par les hooks pendant que l'agent tourne. L'interface distingue un agent relancé d'un agent qui n'a jamais été interrompu.
 
 ### Orca : fournisseurs d’agents et lancement
 
