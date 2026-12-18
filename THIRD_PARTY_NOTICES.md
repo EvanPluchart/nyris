@@ -30,3 +30,28 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
 - Copyright (c) 2026 Lucide Icons and Contributors
 - Licence : ISC. Les icônes dérivées du projet Feather (Cole Bemis) sont sous MIT.
   Texte complet des deux dans `LICENSES/Lucide-ISC-MIT.txt`
+
+## Polices Geist et JetBrains Mono
+
+Fichiers TTF statiques copiés tels quels dans `crates/nyris-ui/fonts/` et embarqués dans le
+binaire (`include_bytes!`). Licence : SIL Open Font License 1.1, texte complet et mentions de
+copyright dans `LICENSES/OFL-1.1.txt`. Polices non modifiées et non renommées.
+
+### Geist (Vercel)
+
+- Origine : <https://github.com/vercel/geist-font>, release `v1.10.0`
+  (`geist-font-v1.10.0.zip`, dossier `Geist/ttf/`)
+- Copyright 2026 The Geist Project Authors (https://github.com/vercel/geist-font)
+- Fichiers (SHA-256) :
+  - `Geist-Regular.ttf` : `bcfc822b25d278866568521de92385dc99b40bd2c3e99db954683d54bf600e70`
+  - `Geist-Medium.ttf` : `a611cc6c46d5d4276a0a48eaa74515770ef05370ed532110a3e555e1840fdc05`
+  - `Geist-SemiBold.ttf` : `a79334bea16e53922ead1025dc56417df7a01870f07727189f85c57a7ecd8fd1`
+
+### JetBrains Mono (JetBrains)
+
+- Origine : <https://github.com/JetBrains/JetBrainsMono>, release `v2.304`
+  (`JetBrainsMono-2.304.zip`, dossier `fonts/ttf/`)
+- Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+- Fichiers (SHA-256) :
+  - `JetBrainsMono-Regular.ttf` : `a0bf60ef0f83c5ed4d7a75d45838548b1f6873372dfac88f71804491898d138f`
+  - `JetBrainsMono-Medium.ttf` : `31c92d01a8a08528b718a43addf0ad3df0af2ca4b7b3290a452f70f358e14d3d`
