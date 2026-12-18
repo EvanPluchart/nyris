@@ -1,6 +1,11 @@
 //! Raccourcis clavier : défauts par OS, puis (plus tard) fichier utilisateur.
 
+// Utilisés par l'éditeur de raccourcis (tâche 6).
+#[allow(dead_code)]
+pub mod conflicts;
 mod defaults;
+#[allow(dead_code)]
+pub mod edit;
 // Utilisé par le rechargement de `keybindings.json` (tâche 3).
 #[allow(dead_code)]
 pub mod file;

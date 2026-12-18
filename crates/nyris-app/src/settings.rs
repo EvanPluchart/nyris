@@ -46,12 +46,17 @@ pub fn load(path: &Path) -> Loaded {
 pub fn save(settings: &Settings, path: &Path) -> io::Result<()> {
     let mut object = settings.rest.clone();
     object.insert("theme".into(), serde_json::to_value(settings.theme)?);
-    let json = serde_json::to_string_pretty(&object)?;
+    write_atomic(path, serde_json::to_string_pretty(&object)?.as_bytes())
+}
 
+/// Écriture atomique de `bytes` dans `path` (dossier créé au besoin) : fichier temporaire voisin,
+/// `sync`, puis `rename` ; le temporaire est supprimé si l'écriture échoue.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".settings.{}.tmp", std::process::id()));
-    let written = write_synced(&tmp, json.as_bytes()).and_then(|()| std::fs::rename(&tmp, path));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let written = write_synced(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

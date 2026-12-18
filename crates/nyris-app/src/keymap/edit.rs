@@ -1,0 +1,364 @@
+//! Réécriture de `keybindings.json` sans perte : on modifie le document JSON tel qu'il a été lu
+//! (entrées invalides, clés inconnues et ordre des clés compris), jamais une version reconstruite
+//! depuis les raccourcis compris.
+
+use std::io;
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+
+use super::Os;
+use super::conflicts::normalize_keys;
+use crate::settings::write_atomic;
+
+#[derive(Debug)]
+pub enum EditError {
+    /// JSON invalide ou structure inattendue : on n'enregistre rien.
+    Invalid(String),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EditError::Invalid(message) => f.write_str(message),
+            EditError::Io(e) => write!(f, "lecture impossible : {e}"),
+        }
+    }
+}
+
+impl std::error::Error for EditError {}
+
+/// Le document de `path` ; fichier absent (ou vide) = `[]`.
+pub fn read_doc(path: &Path) -> Result<Value, EditError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!([])),
+        Err(e) => return Err(EditError::Io(e)),
+    };
+    if text.trim().is_empty() {
+        return Ok(json!([]));
+    }
+    // L'erreur de serde_json donne déjà la ligne et la colonne.
+    serde_json::from_str(&text).map_err(|e| EditError::Invalid(format!("JSON invalide : {e}")))
+}
+
+fn entries(doc: &mut Value) -> Result<&mut Vec<Value>, EditError> {
+    doc.as_array_mut()
+        .ok_or_else(|| EditError::Invalid("la racine doit être un tableau d'entrées".into()))
+}
+
+/// Les `bindings` d'une entrée du contexte voulu (absent = absent). Une entrée qui n'est pas
+/// un objet, au `context` qui n'est pas une chaîne ou sans `bindings` objet est invalide :
+/// ignorée ici, donc jamais modifiée.
+fn context_bindings<'a>(
+    entry: &'a mut Value,
+    context: Option<&str>,
+) -> Option<&'a mut Map<String, Value>> {
+    let entry = entry.as_object_mut()?;
+    let entry_context = match entry.get("context") {
+        None => None,
+        Some(Value::String(context)) => Some(context.as_str()),
+        Some(_) => return None,
+    };
+    if entry_context != context {
+        return None;
+    }
+    entry.get_mut("bindings")?.as_object_mut()
+}
+
+fn wanted_keys(keys: &str) -> Result<Vec<String>, EditError> {
+    let wanted = normalize_keys(keys, Os::current());
+    if wanted.is_empty() {
+        return Err(EditError::Invalid("aucune frappe".into()));
+    }
+    Ok(wanted)
+}
+
+/// Donne l'action `action` (`None` = `null`, désactive) à `keys` pour `context`.
+pub fn set_binding(
+    doc: &mut Value,
+    context: Option<&str>,
+    keys: &str,
+    action: Option<&str>,
+) -> Result<(), EditError> {
+    let entries = entries(doc)?;
+    let wanted = wanted_keys(keys)?;
+    let value = action.map_or(Value::Null, |action| Value::String(action.to_owned()));
+
+    // Le dernier doublon gagne dans GPUI : on les met tous à jour, avec l'écriture de l'utilisateur.
+    let mut found = false;
+    for entry in entries.iter_mut() {
+        let Some(bindings) = context_bindings(entry, context) else {
+            continue;
+        };
+        for (key, slot) in bindings.iter_mut() {
+            if normalize_keys(key, Os::current()) == wanted {
+                *slot = value.clone();
+                found = true;
+            }
+        }
+    }
+    if found {
+        return Ok(());
+    }
+
+    for entry in entries.iter_mut() {
+        if let Some(bindings) = context_bindings(entry, context) {
+            bindings.insert(keys.to_owned(), value);
+            return Ok(());
+        }
+    }
+    let mut entry = Map::new();
+    if let Some(context) = context {
+        entry.insert("context".into(), context.into());
+    }
+    entry.insert("bindings".into(), json!({ keys: value }));
+    entries.push(entry.into());
+    Ok(())
+}
+
+/// Retire `keys` de `context` ; `false` si elles n'y étaient pas.
+pub fn remove_binding(
+    doc: &mut Value,
+    context: Option<&str>,
+    keys: &str,
+) -> Result<bool, EditError> {
+    let entries = entries(doc)?;
+    let wanted = wanted_keys(keys)?;
+
+    // Une entrée vidée reste : on ne supprime que la clé demandée.
+    let mut removed = false;
+    for entry in entries.iter_mut() {
+        if let Some(bindings) = context_bindings(entry, context) {
+            let before = bindings.len();
+            bindings.retain(|key, _| normalize_keys(key, Os::current()) != wanted);
+            removed |= bindings.len() != before;
+        }
+    }
+    Ok(removed)
+}
+
+/// Écriture atomique (fichier temporaire voisin puis `rename`).
+pub fn write_keymap(path: &Path, doc: &Value) -> io::Result<()> {
+    let mut json = serde_json::to_string_pretty(doc)?;
+    json.push('\n');
+    write_atomic(path, json.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Un fichier écrit à la main : entrée invalide, clé inconnue, autre contexte, paramètres.
+    fn hand_written() -> Value {
+        json!([
+            "pas une entrée",
+            {
+                "context": "Workspace",
+                "bindings": { "cmd-j": "nyris::OpenSettings", "cmd-k": ["nyris::OpenPalette", {"x": 1}] },
+                "note": "gardée"
+            },
+            { "context": "Editor", "bindings": { "cmd-k": null } },
+            { "context": 12, "bindings": { "cmd-k": "nyris::Quit" } },
+            { "bindings": { "f6": "nyris::FocusNextRegion" }, "inconnue": [1, 2] }
+        ])
+    }
+
+    #[test]
+    fn set_preserves_everything_else() {
+        let mut doc = hand_written();
+        set_binding(
+            &mut doc,
+            Some("Workspace"),
+            "cmd-k",
+            Some("nyris::OpenSettings"),
+        )
+        .unwrap();
+
+        let mut expected = hand_written();
+        expected[1]["bindings"]["cmd-k"] = json!("nyris::OpenSettings");
+        assert_eq!(doc, expected);
+    }
+
+    #[test]
+    fn set_null_disables() {
+        let mut doc = hand_written();
+        set_binding(&mut doc, None, "f6", None).unwrap();
+        assert_eq!(doc[4]["bindings"]["f6"], Value::Null);
+        assert_eq!(doc[4]["inconnue"], json!([1, 2]));
+    }
+
+    #[test]
+    fn set_adds_key_to_the_first_entry_of_the_context() {
+        let mut doc = hand_written();
+        set_binding(&mut doc, Some("Editor"), "cmd-l", Some("nyris::Quit")).unwrap();
+        assert_eq!(
+            doc[2]["bindings"],
+            json!({ "cmd-k": null, "cmd-l": "nyris::Quit" })
+        );
+        assert_eq!(doc.as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn set_adds_entry_for_new_context() {
+        let mut doc = hand_written();
+        set_binding(&mut doc, Some("Palette"), "enter", Some("nyris::Quit")).unwrap();
+
+        let mut expected = hand_written();
+        expected
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "context": "Palette", "bindings": { "enter": "nyris::Quit" } }));
+        assert_eq!(doc, expected);
+    }
+
+    #[test]
+    fn set_global_on_empty_document() {
+        let mut doc = json!([]);
+        set_binding(&mut doc, None, "cmd-k", Some("nyris::OpenPalette")).unwrap();
+        assert_eq!(
+            doc.to_string(),
+            r#"[{"bindings":{"cmd-k":"nyris::OpenPalette"}}]"#
+        );
+    }
+
+    #[test]
+    fn set_matches_the_same_keys_spelled_differently() {
+        let mut doc = json!([{ "bindings": { "shift-cmd-p": "a::One" } }]);
+        set_binding(&mut doc, None, "cmd-shift-p", Some("a::Two")).unwrap();
+        assert_eq!(doc, json!([{ "bindings": { "shift-cmd-p": "a::Two" } }]));
+    }
+
+    #[test]
+    fn set_updates_every_duplicate_of_the_context() {
+        // Le dernier gagne dans GPUI : modifier seulement le premier n'aurait aucun effet.
+        let mut doc = json!([
+            { "bindings": { "cmd-k": "a::One" } },
+            { "bindings": { "cmd-k": "a::Two" } }
+        ]);
+        set_binding(&mut doc, None, "cmd-k", Some("a::Three")).unwrap();
+        assert_eq!(
+            doc,
+            json!([{ "bindings": { "cmd-k": "a::Three" } }, { "bindings": { "cmd-k": "a::Three" } }])
+        );
+    }
+
+    #[test]
+    fn set_on_a_non_array_is_refused() {
+        let mut doc = json!({ "bindings": {} });
+        assert!(matches!(
+            set_binding(&mut doc, None, "cmd-k", None),
+            Err(EditError::Invalid(_))
+        ));
+        assert_eq!(doc, json!({ "bindings": {} }));
+    }
+
+    #[test]
+    fn rewrite_keeps_the_key_order_of_untouched_entries() {
+        let text = r#"[{"context":"Z","bindings":{"z":"a::Z","a":"a::A","m":"a::M"},"note":1},{"bindings":{"b":"a::B","a":"a::A"}}]"#;
+        let mut doc: Value = serde_json::from_str(text).unwrap();
+        set_binding(&mut doc, Some("Z"), "a", Some("a::New")).unwrap();
+        assert_eq!(
+            doc.to_string(),
+            text.replacen(r#""a":"a::A""#, r#""a":"a::New""#, 1)
+        );
+    }
+
+    #[test]
+    fn remove_returns_false_when_absent() {
+        let mut doc = hand_written();
+        assert!(!remove_binding(&mut doc, Some("Workspace"), "cmd-q").unwrap());
+        assert!(!remove_binding(&mut doc, Some("Autre"), "cmd-k").unwrap());
+        assert_eq!(doc, hand_written());
+    }
+
+    #[test]
+    fn remove_keeps_the_order_and_the_rest() {
+        let text = r#"[{"context":"X","bindings":{"c":"a::C","a":"a::A","b":"a::B"}}]"#;
+        let mut doc: Value = serde_json::from_str(text).unwrap();
+        assert!(remove_binding(&mut doc, Some("X"), "a").unwrap());
+        assert_eq!(
+            doc.to_string(),
+            r#"[{"context":"X","bindings":{"c":"a::C","b":"a::B"}}]"#
+        );
+    }
+
+    #[test]
+    fn remove_only_touches_the_matching_context() {
+        let mut doc = hand_written();
+        assert!(remove_binding(&mut doc, Some("Editor"), "cmd-k").unwrap());
+        let mut expected = hand_written();
+        expected[2]["bindings"] = json!({});
+        assert_eq!(doc, expected);
+    }
+
+    #[test]
+    fn read_doc_missing_is_an_empty_array() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_doc(&dir.path().join("keybindings.json")).unwrap(),
+            json!([])
+        );
+    }
+
+    #[test]
+    fn read_doc_blank_is_an_empty_array() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        std::fs::write(&path, " \n").unwrap();
+        assert_eq!(read_doc(&path).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn read_doc_invalid_reports_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        std::fs::write(&path, "[\n  { \"bindings\": ,}\n]").unwrap();
+        let Err(EditError::Invalid(message)) = read_doc(&path) else {
+            panic!("JSON invalide attendu");
+        };
+        assert!(message.starts_with("JSON invalide"), "{message}");
+        assert!(message.contains("line 2 column"), "{message}");
+    }
+
+    #[test]
+    fn write_then_read_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config").join("keybindings.json");
+        write_keymap(&path, &hand_written()).unwrap();
+        assert_eq!(read_doc(&path).unwrap(), hand_written());
+        assert!(std::fs::read_to_string(&path).unwrap().ends_with('\n'));
+    }
+
+    #[test]
+    fn write_is_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        std::fs::write(&path, "[]").unwrap();
+        write_keymap(&path, &hand_written()).unwrap();
+
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["keybindings.json"], "fichier temporaire resté");
+    }
+
+    #[test]
+    fn failed_write_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // Le `rename` d'un fichier sur un dossier échoue : il faut ranger le temporaire.
+        let path = dir.path().join("keybindings.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_keymap(&path, &json!([])).is_err());
+
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["keybindings.json"]);
+    }
+}
