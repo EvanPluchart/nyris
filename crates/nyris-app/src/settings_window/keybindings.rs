@@ -1,6 +1,7 @@
 //! Section « Raccourcis » : chaque commande du registre avec ses raccourcis effectifs, recherche,
-//! capture d'un nouveau raccourci. L'éditeur n'applique rien lui-même : il réécrit
-//! `keybindings.json` et le rechargement à chaud fait le reste (une seule voie d'application).
+//! capture d'un nouveau raccourci. L'éditeur réécrit `keybindings.json` puis le recharge par la
+//! fonction du rechargement à chaud (`reload_and_report`) : une seule voie d'application, sans
+//! dépendre du watcher.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -25,7 +26,7 @@ use crate::keymap::conflicts::{BindingRef, Source, conflicts, normalize_keys};
 use crate::keymap::edit::{
     EditError, disable_binding, read_doc, remove_binding, set_binding, write_keymap,
 };
-use crate::keymap::{KeymapBase, KeymapPath, Os, key_label};
+use crate::keymap::{KeymapBase, KeymapPath, Os, key_label, reload_and_report};
 use crate::palette::fuzzy::score;
 
 const ROW_H: Pixels = px(36.);
@@ -301,8 +302,13 @@ impl KeybindingsEditor {
     }
 
     /// Relit `keybindings.json`, applique `change` et réécrit (atomique). Fichier invalide ou
-    /// illisible : rien n'est écrit, l'erreur s'affiche. `true` si c'est enregistré.
-    fn edit(&mut self, cx: &App, change: impl FnOnce(&mut Value) -> Result<(), EditError>) -> bool {
+    /// illisible : rien n'est écrit, l'erreur s'affiche. `true` si c'est enregistré, et alors le
+    /// nouveau texte est appliqué tout de suite : l'éditeur ne dépend pas du rechargement à chaud.
+    fn edit(
+        &mut self,
+        cx: &mut App,
+        change: impl FnOnce(&mut Value) -> Result<(), EditError>,
+    ) -> bool {
         let Some(path) = cx.try_global::<KeymapPath>().map(|p| p.0.clone()) else {
             return false;
         };
@@ -320,6 +326,12 @@ impl KeybindingsEditor {
                 Some(format!("keybindings.json n'a pas pu être enregistré : {e}"))
             }
         };
+        if self.error.is_none() {
+            // Différé : on est dans la mise à jour de la fenêtre Réglages, et le rechargement peut
+            // toucher à toutes les fenêtres (menus, toasts). Le texte déjà appliqué rend
+            // l'événement du watcher qui suit sans effet.
+            cx.defer(move |cx| reload_and_report(&path, cx));
+        }
         self.error.is_none()
     }
 
@@ -1104,6 +1116,25 @@ mod tests {
             settings_keys(cx) == [old.clone()]
         })
         .await;
+    }
+
+    /// Sans watcher (surveillance impossible), « Valider » applique quand même, tout de suite :
+    /// l'éditeur ne dépend pas du rechargement à chaud.
+    #[gpui::test]
+    fn validate_applies_without_a_watcher(cx: &mut TestAppContext) {
+        let (h, _, cx) = setup(cx, None, false);
+        let (old, new) = (keys(cx, "secondary-,"), keys(cx, "secondary-l"));
+        assert_eq!(settings_keys(cx), std::slice::from_ref(&old));
+
+        let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
+        capture_one(&h, cx, settings, "secondary-l");
+        validate(&h, cx);
+        assert_eq!(settings_keys(cx), [new.clone()]);
+
+        let user = row(cx, "nyris::OpenSettings", Some(Source::User));
+        cx.update(|_, cx| h.editor.update(cx, |e, cx| e.reset(user, cx)));
+        frame(cx);
+        assert_eq!(settings_keys(cx), [old]);
     }
 
     fn search_focused(h: &Harness, cx: &mut VisualTestContext) -> bool {

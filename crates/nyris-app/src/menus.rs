@@ -71,22 +71,22 @@ pub(crate) fn set_menus(cx: &mut App) {
     ]);
 }
 
-/// Fenêtre d'un toast : l'active si elle a une `Root` (sans elle, un toast panique), sinon la
-/// principale, sinon la première.
+/// `window` a-t-elle une `Root` ? Sans elle, un toast y panique.
+pub(crate) fn has_root(window: AnyWindowHandle, cx: &mut App) -> bool {
+    window
+        .update(cx, |root, _, _| root.downcast::<Root>().is_ok())
+        .unwrap_or(false)
+}
+
+/// Fenêtre d'un toast : l'active, sinon la principale, sinon la première, parmi celles qui ont
+/// une `Root`. `None` si aucune.
 pub fn toast_window(cx: &mut App) -> Option<AnyWindowHandle> {
-    let has_root = |window: AnyWindowHandle, cx: &mut App| {
-        window
-            .update(cx, |root, _, _| root.downcast::<Root>().is_ok())
-            .unwrap_or(false)
-    };
-    if let Some(active) = cx.active_window()
-        && has_root(active, cx)
-    {
-        return Some(active);
-    }
-    cx.try_global::<MainWindow>()
-        .map(|main| main.0)
-        .or_else(|| cx.windows().first().copied())
+    let main = cx.try_global::<MainWindow>().map(|main| main.0);
+    cx.active_window()
+        .into_iter()
+        .chain(main)
+        .chain(cx.windows())
+        .find(|window| has_root(*window, cx))
 }
 
 /// Affiche `note` dans [`toast_window`]. Différé : l'appelant est souvent une action, pendant la
@@ -139,7 +139,7 @@ fn save_theme(choice: ThemeChoice, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{AppContext as _, EmptyView, TestAppContext};
 
     fn init_with(cx: &mut TestAppContext, dir: &std::path::Path, path: Option<PathBuf>) {
         cx.executor().allow_parking();
@@ -193,6 +193,22 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(saved["editeur"]["taille"], 14);
         assert_eq!(saved["theme"], "dark");
+    }
+
+    /// Sans `Root` un toast panique : ni l'active, ni la principale, ni la première ne comptent
+    /// si elles n'en ont pas ; aucune fenêtre ne convient, pas de toast.
+    #[gpui::test]
+    fn toast_window_skips_windows_without_root(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let plain = cx.add_window(|_, _| EmptyView);
+        cx.update(|cx| cx.set_global(MainWindow(plain.into())));
+        assert_eq!(cx.update(toast_window), None);
+
+        let rooted = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        plain
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        assert_eq!(cx.update(toast_window), Some(rooted.into()));
     }
 
     #[gpui::test]

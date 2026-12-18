@@ -140,7 +140,10 @@ impl Shell {
                     tracing::info!("démon arrêté ({reason:?})");
                     after_close(reason)
                 }
-                Err(e) => DaemonState::Failed(e.to_string()),
+                Err(e) => {
+                    tracing::error!("tâche de surveillance de la connexion : {e}");
+                    DaemonState::Failed(e.to_string())
+                }
             };
             set_state(&this, cx, state);
         });

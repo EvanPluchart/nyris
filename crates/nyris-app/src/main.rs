@@ -75,8 +75,9 @@ fn main() -> ExitCode {
             // Raccourcis avant les menus : macOS y affiche ceux déjà liés.
             keymap::install_defaults(cx);
             cx.set_global(keymap::KeymapPath(keybindings_path.clone()));
-            keymap::watch_keymap(keybindings_path.clone(), cx);
-            // Les erreurs du fichier attendent la fenêtre pour s'afficher en toast.
+            let watching = keymap::watch_keymap(keybindings_path.clone(), cx);
+            // Les erreurs du fichier (et l'avertissement de surveillance coupée) attendent la
+            // fenêtre pour s'afficher en toast.
             let keymap_errors = keymap::load_keymap(&keybindings_path, cx);
             menus::init(cx);
             // Fermer la fenêtre principale quitte l'app (et ferme Réglages) ; fermer Réglages, non.
@@ -107,10 +108,14 @@ fn main() -> ExitCode {
                 cx.new(|cx| Shell::new(paths, window, cx))
             });
             cx.spawn(async move |cx| match window.await {
-                Ok((window, _)) if !keymap_errors.is_empty() => {
-                    cx.update(|cx| keymap::show_errors(&keymap_errors, window, cx));
-                }
-                Ok(_) => {}
+                Ok((window, _)) => cx.update(|cx| {
+                    if !keymap_errors.is_empty() {
+                        keymap::show_errors(&keymap_errors, window, cx);
+                    }
+                    if !watching {
+                        keymap::show_watch_off(window, cx);
+                    }
+                }),
                 Err(e) => {
                     tracing::error!("ouverture de la fenêtre : {e:#}");
                     cx.update(|cx| cx.quit());

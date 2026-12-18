@@ -162,10 +162,36 @@ fn describe(error: &KeymapError) -> String {
 /// Surveille le **dossier** de `path` (un éditeur remplace le fichier par renommage : un watcher
 /// posé sur le fichier perdrait l'inode) et recharge, anti-rebond de [`DEBOUNCE`], sur le thread
 /// UI. Les erreurs vont en toast (voir `menus::toast_window`). Ne charge pas le fichier lui-même :
-/// voir [`load_keymap`]. Si la surveillance échoue, le fichier reste lu au démarrage seulement.
-pub fn watch_keymap(path: PathBuf, cx: &mut App) {
-    if let Err(e) = start_watching(path, cx) {
-        tracing::error!("rechargement à chaud de keybindings.json désactivé : {e}");
+/// voir [`load_keymap`]. Si la surveillance échoue, le fichier n'est relu qu'au démarrage et après
+/// chaque enregistrement de l'éditeur de raccourcis (`reload_and_report`).
+///
+/// Rend `false` si la surveillance n'a pas pu démarrer : l'appelant prévient alors l'utilisateur
+/// avec [`show_watch_off`] une fois sa fenêtre ouverte.
+pub fn watch_keymap(path: PathBuf, cx: &mut App) -> bool {
+    match start_watching(path, cx) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!("rechargement à chaud de keybindings.json désactivé : {e}");
+            false
+        }
+    }
+}
+
+/// Toast d'avertissement quand la surveillance de `keybindings.json` est coupée.
+const WATCH_OFF: &str = "Rechargement automatique de keybindings.json indisponible : les modifications faites hors de Nyris demandent un redémarrage.";
+
+/// Identifie le toast de [`WATCH_OFF`] (distinct de celui des erreurs de raccourcis).
+struct WatchOffToast;
+
+/// Prévient, dans `window`, que le rechargement automatique est coupé. Sans fermeture automatique :
+/// c'est une information unique, à lire.
+pub fn show_watch_off(window: AnyWindowHandle, cx: &mut App) {
+    let toast = Notification::warning(WATCH_OFF)
+        .autohide(false)
+        .id::<WatchOffToast>();
+    let shown = window.update(cx, |_, window, cx| window.push_notification(toast, cx));
+    if let Err(e) = shown {
+        tracing::warn!("avertissement de surveillance non affiché : {e}");
     }
 }
 
@@ -206,30 +232,39 @@ fn start_watching(path: PathBuf, cx: &mut App) -> notify::Result<()> {
             cx.background_executor().timer(DEBOUNCE).await;
             // Rafale : un seul rechargement pour tous les événements arrivés pendant l'attente.
             while rx.try_recv().is_ok() {}
-            cx.update(|cx| {
-                // Texte inchangé (métadonnées touchées seulement) : rien à refaire.
-                let Some(errors) = reload(&path, cx) else {
-                    return;
-                };
-                // macOS fige les raccourcis des menus à leur pose : sans cela, un raccourci
-                // changé ou désactivé (`null`) resterait celui du menu.
-                crate::menus::set_menus(cx);
-                // Toast dans la fenêtre active (on enregistre peut-être depuis les réglages),
-                // retiré des autres : un seul à la fois, et aucun périmé une fois le fichier réparé.
-                let target = crate::menus::toast_window(cx);
-                for window in cx.windows() {
-                    let shown = if Some(window) == target {
-                        &errors[..]
-                    } else {
-                        &[]
-                    };
-                    show_errors(shown, window, cx);
-                }
-            });
+            cx.update(|cx| reload_and_report(&path, cx));
         }
     })
     .detach();
     Ok(())
+}
+
+/// Relit `path` ; si le texte a changé, l'applique, refait les menus et montre les erreurs en
+/// toast. Appelé par le watcher, et par l'éditeur de raccourcis juste après son écriture (sans
+/// dépendre du watcher) : le texte déjà appliqué rend l'événement du watcher qui suit sans effet.
+pub(crate) fn reload_and_report(path: &Path, cx: &mut App) {
+    // Texte inchangé (métadonnées touchées seulement) : rien à refaire.
+    let Some(errors) = reload(path, cx) else {
+        return;
+    };
+    // macOS fige les raccourcis des menus à leur pose : sans cela, un raccourci
+    // changé ou désactivé (`null`) resterait celui du menu.
+    crate::menus::set_menus(cx);
+    // Toast dans la fenêtre active (on enregistre peut-être depuis les réglages),
+    // retiré des autres : un seul à la fois, et aucun périmé une fois le fichier réparé.
+    let target = crate::menus::toast_window(cx);
+    for window in cx.windows() {
+        // Sans `Root`, retirer ou poser un toast panique.
+        if !crate::menus::has_root(window, cx) {
+            continue;
+        }
+        let shown = if Some(window) == target {
+            &errors[..]
+        } else {
+            &[]
+        };
+        show_errors(shown, window, cx);
+    }
 }
 
 /// L'événement touche-t-il `name` ? Un rescan (événements perdus) ou un événement sans chemin
@@ -729,6 +764,53 @@ mod tests {
 
         std::fs::write(&path, "[]").unwrap();
         wait_for(cx, "toast retiré", |cx| counts(cx) == [0, 0]).await;
+    }
+
+    /// Une fenêtre sans `Root` (un toast y paniquerait) est laissée de côté, même active : le
+    /// toast va dans la fenêtre qui en a une, et rien ne plante.
+    #[gpui::test]
+    fn reload_and_report_skips_windows_without_root(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        cx.update(setup);
+        let main = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        let plain = cx.add_window(|_, _| EmptyView);
+        cx.update(|cx| cx.set_global(crate::menus::MainWindow(plain.into())));
+        plain
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+
+        std::fs::write(
+            &path,
+            r#"[{ "bindings": { "secondary-j": "nyris::Inexistant" } }]"#,
+        )
+        .unwrap();
+        cx.update(|cx| reload_and_report(&path, cx));
+        let toasts = main
+            .update(cx, |_, window, cx| window.notifications(cx).len())
+            .unwrap();
+        assert_eq!(toasts, 1);
+    }
+
+    /// Surveillance impossible (ici : le « dossier » est un fichier) : `watch_keymap` le dit, et
+    /// le toast prévient une fois que le rechargement automatique est coupé.
+    #[gpui::test]
+    fn failed_watch_is_reported_with_a_toast(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("fichier");
+        std::fs::write(&blocker, "").unwrap();
+        cx.update(setup);
+        let ok = dir.path().join("keybindings.json");
+        assert!(cx.update(|cx| watch_keymap(ok, cx)));
+        assert!(!cx.update(|cx| watch_keymap(blocker.join("keybindings.json"), cx)));
+
+        let window = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        cx.update(|cx| show_watch_off(window.into(), cx));
+        let toasts = window
+            .update(cx, |_, window, cx| window.notifications(cx).len())
+            .unwrap();
+        assert_eq!(toasts, 1);
+        assert!(WATCH_OFF.starts_with("Rechargement automatique de keybindings.json indisponible"));
     }
 
     #[gpui::test]
