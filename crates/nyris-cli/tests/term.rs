@@ -268,7 +268,8 @@ fn cli_new_send_read() {
     home.send(&id, "echo hi");
     home.until(&id, "hi", |l| has(l, "hi"));
     home.ready(&id);
-    // `--lines` : les dernières lignes non vides de l'écran, ici l'invite suivante.
+    // `--lines` : les dernières lignes de l'écran, lignes vides du bas retirées (celles du milieu
+    // gardées), ici la sortie et l'invite suivante.
     let last = home.term(&["read", &id, "--lines", "2"]);
     let last: Vec<&str> = last.lines().collect();
     assert_eq!(last.len(), 2, "{last:?}");

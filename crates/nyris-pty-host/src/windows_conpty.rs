@@ -239,7 +239,6 @@ mod win32 {
         }
     }
 
-    /// Attend la fin du processus ; rend son code de sortie.
     /// Attend la fin du processus ; rend son code de sortie. Une erreur
     /// d'attente ne rend jamais `STILL_ACTIVE` (259) pour un code.
     pub fn wait(process: &OwnedHandle) -> io::Result<u32> {

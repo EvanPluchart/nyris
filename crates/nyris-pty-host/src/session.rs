@@ -604,7 +604,9 @@ mod windows {
             // pseudo-console reste ouvert, l'enfant peut être vivant ; `Exit`
             // ne viendra qu'avec un EOF de conhost, code 1.
             let code = wait(&self.pty.process)
-                .inspect_err(|e| eprintln!("nyris-pty-host : attente de {} : {e}", self.id))
+                .inspect_err(
+                    |e| tracing::error!(pty_id = self.id, error = %e, "attente de l'enfant"),
+                )
                 .ok()?;
             self.state().reaped = true;
             let master = self.pty.master().take();

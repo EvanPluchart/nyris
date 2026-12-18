@@ -92,7 +92,8 @@ enum TermCommand {
         /// Seulement les N dernières lignes (lignes vides du bas retirées, celles du milieu gardées)
         #[arg(long, value_name = "N")]
         lines: Option<usize>,
-        /// L'historique d'abord, puis l'écran
+        /// L'historique d'abord, puis l'écran. Sans elle, la première ligne affichée peut n'être que
+        /// la fin d'une ligne repliée commencée dans l'historique
         #[arg(long)]
         scrollback: bool,
     },
