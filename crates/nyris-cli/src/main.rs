@@ -319,14 +319,14 @@ fn list_line(t: &v1::TerminalInfo) -> String {
     )
 }
 
-/// `text` aux caractères de contrôle échappés (`\u{1b}`, `\n`, `\t`…), et `\` en `\\` pour rester
-/// sans ambiguïté : une chaîne venue d'un terminal (dossier par OSC 7 ou inspection, texte de
-/// l'écran) ne pilote pas le terminal de l'utilisateur et ne forge pas de ligne dans une sortie
-/// qu'un agent analyse.
+/// `text` aux caractères de contrôle échappés (`\u{1b}`, `\n`, `\t`…) : une chaîne venue d'un terminal
+/// (dossier par OSC 7 ou inspection, texte de l'écran) ne pilote pas le terminal de l'utilisateur et
+/// ne forge pas de ligne dans une sortie qu'un agent analyse.
+// ponytail: `\` tel quel (chemins Windows lisibles) ; un nom contenant `\u{1b}` se lit comme un ESC échappé.
 fn printable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() || c == '\\' {
+        if c.is_control() {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -561,7 +561,7 @@ mod tests {
         };
         let line = list_line(&t);
         assert_eq!(line, "id\tvivant\t/tmp/\\u{1b}]0;x\\u{7}\\n\\tfake");
-        assert_eq!(printable(r"C:\x\n"), r"C:\\x\\n");
+        assert_eq!(printable(r"C:\Users\x"), r"C:\Users\x");
         assert!(
             !line.chars().any(|c| c.is_control() && c != '\t'),
             "{line:?}"
