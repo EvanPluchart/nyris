@@ -494,7 +494,8 @@ impl Terminals {
         };
         term.send(Cmd::Reborn(restore::separator()));
         let cwd = term.meta().cwd.clone();
-        let cwd = if std::path::Path::new(&cwd).is_dir() {
+        // Venu de la base (OSC 7 d'une session précédente) : vérifié avant tout accès au disque.
+        let cwd = if osc::valid_cwd(&cwd) && std::path::Path::new(&cwd).is_dir() {
             cwd
         } else {
             home_dir()
@@ -1295,6 +1296,71 @@ mod tests {
                 .len()
         };
         until("journal vidé", || journal() == 0).await;
+    }
+
+    /// Un programme qui écrit 100 000 OSC 7 en boucle : le dossier suit aussitôt en mémoire, mais seuls
+    /// quelques événements et écritures en base partent, et une sortie publiée pendant ce temps arrive.
+    #[tokio::test]
+    async fn osc_flood_is_coalesced() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, _dir) = persisted(home.path());
+        let id = uuid::Uuid::now_v7().to_string();
+        lock(&db).terminal_insert(&id, "", false).unwrap();
+        let mut events = terminals.events();
+        let term = add(&terminals, &id);
+        let writes = || session::CWD_WRITES.load(Ordering::SeqCst);
+        let writes_before = writes();
+        let start = std::time::Instant::now();
+        let (mut data, mut offset) = (Vec::new(), 0u64);
+        for i in 0..100_000 {
+            let mark = format!("\x1b]7;file://localhost/C:/flood{}\x07", i % 2);
+            data.extend_from_slice(mark.as_bytes());
+            if data.len() >= 65536 || i == 99_999 {
+                let chunk = std::mem::take(&mut data);
+                let len = chunk.len() as u64;
+                accept_bytes(&term, offset, chunk);
+                offset += len;
+            }
+            if i == 50_000 {
+                terminals.exited(&term, Some(0));
+            }
+        }
+        until("octets traités", || term.pending() == 0).await;
+        let elapsed = start.elapsed();
+        let want = if cfg!(windows) {
+            "C:/flood1"
+        } else {
+            "/C:/flood1"
+        };
+        assert_eq!(term.meta().cwd, want);
+        // Dernier état publié puis écrit en base à leur échéance.
+        until("base à jour", || {
+            lock(&db).terminals().unwrap()[0].cwd == want
+        })
+        .await;
+        let (mut cwds, mut exited) = (0, false);
+        loop {
+            match events.try_recv() {
+                Ok(v1::Event {
+                    kind: Some(event::Kind::TerminalCwd(_)),
+                }) => cwds += 1,
+                Ok(v1::Event {
+                    kind: Some(event::Kind::TerminalExited(_)),
+                }) => exited = true,
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert!(exited, "sortie perdue");
+        let budget = elapsed.as_millis() as usize / 50 + 3;
+        assert!(
+            cwds <= budget && cwds < 100,
+            "{cwds} événements en {elapsed:?}"
+        );
+        let written = writes() - writes_before;
+        let budget = elapsed.as_secs() as usize + 3;
+        assert!(written <= budget, "{written} écritures en {elapsed:?}");
     }
 
     /// Oublier un terminal dont le thread est déjà arrêté (panne) supprime quand même son dossier.

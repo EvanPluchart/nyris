@@ -89,11 +89,16 @@ impl Scanner {
     }
 }
 
-/// Chemin de `file://hôte/chemin`, décodé (les shells encodent les octets hors ASCII sûr). L'hôte
-/// n'est pas vérifié. Sous Windows, `/C:/x` devient `C:/x`.
+/// Chemin de `file://hôte/chemin`, décodé (les shells encodent les octets hors ASCII sûr). N'importe
+/// quel programme peut écrire un OSC 7 : l'hôte doit être cette machine (vide, `localhost` ou son nom)
+/// et le chemin passer [`valid_cwd`]. Sous Windows, `/C:/x` devient `C:/x`.
 fn file_url_path(url: &[u8]) -> Option<String> {
     let rest = url.strip_prefix(b"file://")?;
-    let path = &rest[rest.iter().position(|&b| b == b'/')?..];
+    let slash = rest.iter().position(|&b| b == b'/')?;
+    if !local_host(std::str::from_utf8(&rest[..slash]).ok()?) {
+        return None;
+    }
+    let path = &rest[slash..];
     let mut bytes = Vec::with_capacity(path.len());
     let mut i = 0;
     while i < path.len() {
@@ -111,11 +116,54 @@ fn file_url_path(url: &[u8]) -> Option<String> {
             }
         }
     }
-    let path = String::from_utf8(bytes).ok()?;
+    let mut path = String::from_utf8(bytes).ok()?;
     if cfg!(windows) && path.as_bytes().get(2) == Some(&b':') {
-        return Some(path[1..].to_owned());
+        path.remove(0);
     }
-    Some(path)
+    valid_cwd(&path).then_some(path)
+}
+
+/// Dossier courant acceptable venant du flux d'un terminal (OSC 7) ou de la base : aucun caractère de
+/// contrôle ; chemin absolu (`/…` sous Unix) ; sous Windows, lecteur et chemin absolu (`X:\…`,
+/// `X:/…`) seulement : jamais un chemin réseau (`\\serveur\partage`, `//serveur`) ni de périphérique
+/// (`\\?\`, `\\.\`), qu'un `is_dir()` ou un lancement irait ouvrir (fuite NTLM).
+pub(super) fn valid_cwd(path: &str) -> bool {
+    if path.chars().any(char::is_control) {
+        return false;
+    }
+    if cfg!(windows) {
+        let b = path.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+    } else {
+        path.starts_with('/')
+    }
+}
+
+/// `host` désigne cette machine : vide, `localhost`, ou son nom (complet ou court), sans casse.
+fn local_host(host: &str) -> bool {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let name = NAME.get_or_init(hostname);
+    let short = name.split('.').next().unwrap_or_default();
+    !name.is_empty() && (host.eq_ignore_ascii_case(name) || host.eq_ignore_ascii_case(short))
+}
+
+#[cfg(unix)]
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `gethostname` écrit au plus `buf.len()` octets dans `buf`.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return String::new();
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
+#[cfg(windows)]
+fn hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -152,19 +200,86 @@ mod tests {
         assert_eq!(marks, expected());
     }
 
-    /// Une séquence trop longue est ignorée, sans empêcher la suivante ; un hôte quelconque est accepté
-    /// et un chemin Windows perd sa barre initiale.
+    /// Une séquence trop longue est ignorée, sans empêcher la suivante ; un chemin Windows perd sa
+    /// barre initiale.
     #[test]
     fn oversized_and_windows_paths() {
         let mut scanner = Scanner::default();
-        let mut data = b"\x1b]7;file://h/".to_vec();
+        let mut data = b"\x1b]7;file://localhost/".to_vec();
         data.extend(std::iter::repeat_n(b'a', MAX_OSC * 2));
-        data.extend_from_slice(b"\x07\x1b]7;file://machine/C:/Users/x%20y\x07");
+        data.extend_from_slice(b"\x07\x1b]7;file://localhost/C:/Users/x%20y\x07");
         let want = if cfg!(windows) {
             "C:/Users/x y"
         } else {
             "/C:/Users/x y"
         };
         assert_eq!(scanner.scan(&data), [Mark::Cwd(want.into())]);
+    }
+
+    fn cwd(url: &str) -> Option<String> {
+        file_url_path(url.as_bytes())
+    }
+
+    /// OSC 7 venu de n'importe quel programme : hôte étranger, caractères de contrôle (NUL compris,
+    /// décodés ou non), chemin absent ou relatif, chemins réseau et de périphérique sous Windows : refusés.
+    #[test]
+    fn untrusted_osc7_paths_are_rejected() {
+        for url in [
+            "file://serveur.example/tmp/x",
+            "file://localhost/tmp/a%0Ab",
+            "file://localhost/tmp/a%00b",
+            "file://localhost/tmp/%1B]0;titre",
+            "file://localhost/tmp/a\tb",
+            "file://localhost",
+            "http://localhost/tmp",
+        ] {
+            assert_eq!(cwd(url), None, "{url}");
+        }
+        assert!(!valid_cwd("tmp/relatif"));
+        assert!(!valid_cwd(""));
+        #[cfg(windows)]
+        {
+            for url in [
+                "file:////serveur/partage",
+                "file://localhost//serveur/partage",
+                "file://localhost/%5C%5Cserveur%5Cpartage",
+                "file://localhost/%5C%5C%3F%5CC:%5Cx",
+                "file://localhost/%5C%5C.%5Cpipe%5Cx",
+                "file:///tmp/x",
+            ] {
+                assert_eq!(cwd(url), None, "{url}");
+            }
+            for path in [
+                "//serveur/partage",
+                r"\\serveur\partage",
+                r"/\serveur",
+                r"\/serveur",
+                r"\\?\C:\x",
+                r"\\.\pipe\x",
+                "C:relatif",
+            ] {
+                assert!(!valid_cwd(path), "{path}");
+            }
+        }
+    }
+
+    /// Accepté : hôte vide, `localhost` ou le nom de la machine ; chemin absolu de la plateforme.
+    #[test]
+    fn local_osc7_paths_are_accepted() {
+        let name = hostname();
+        if cfg!(windows) {
+            assert_eq!(
+                cwd("file:///C:/Users/x%20y").as_deref(),
+                Some("C:/Users/x y")
+            );
+            assert!(valid_cwd(r"D:\projets"));
+        } else {
+            assert_eq!(cwd("file:///tmp/a%20b").as_deref(), Some("/tmp/a b"));
+            assert_eq!(cwd("file://LOCALHOST/tmp").as_deref(), Some("/tmp"));
+        }
+        if !name.is_empty() {
+            let path = if cfg!(windows) { "/C:/x" } else { "/x" };
+            assert!(cwd(&format!("file://{name}{path}")).is_some(), "{name}");
+        }
     }
 }

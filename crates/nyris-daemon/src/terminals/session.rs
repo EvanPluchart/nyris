@@ -47,6 +47,14 @@ const CHECKPOINT_EVERY: Duration = Duration::from_millis(300);
 const FORCE_BYTES: u64 = 2 * CHECKPOINT_BYTES;
 /// Nouvel essai après un point de reprise en échec (disque plein…).
 const RETRY: Duration = Duration::from_secs(1);
+/// Repères de l'intégration au shell : au plus un lot d'événements par terminal à ce rythme…
+const MARKS_EVERY: Duration = Duration::from_millis(50);
+/// … et au plus une écriture du dossier courant en base (plus au point de reprise et à la sortie).
+const CWD_SAVE_EVERY: Duration = Duration::from_secs(1);
+
+/// Écritures du dossier courant en base par les threads des terminaux.
+#[cfg(test)]
+pub(super) static CWD_WRITES: AtomicUsize = AtomicUsize::new(0);
 
 /// Opération sur le PTY, faite dans l'ordre par la tâche d'écriture du terminal.
 pub(super) enum Op {
@@ -264,7 +272,7 @@ impl Terminal {
             title,
             scrolled: 0,
             epoch: 0,
-            osc: osc::Scanner::default(),
+            marks: Marks::default(),
         };
         std::thread::Builder::new()
             .name(format!("terminal-{id}"))
@@ -442,8 +450,40 @@ struct Session {
     title: Option<String>,
     scrolled: u64,
     epoch: u64,
-    /// Repères de l'intégration au shell dans les octets du PTY.
-    osc: osc::Scanner,
+    marks: Marks,
+}
+
+/// Repères de l'intégration au shell lus dans les octets du PTY. N'importe quel programme peut en écrire,
+/// en boucle : seul le dernier état part, au plus toutes les `MARKS_EVERY` (événements) et
+/// `CWD_SAVE_EVERY` (base) ; les métadonnées, elles, suivent aussitôt.
+#[derive(Default)]
+struct Marks {
+    scanner: osc::Scanner,
+    /// Dossier à publier.
+    cwd: Option<String>,
+    /// Dernier repère de chaque phase à publier, dans l'ordre de leur dernière arrivée.
+    commands: Vec<(v1::CommandPhase, Option<i32>)>,
+    published: Option<Instant>,
+    /// `Meta.cwd` pas encore écrit en base.
+    unsaved: bool,
+    saved: Option<Instant>,
+}
+
+impl Marks {
+    fn publish_due(&self) -> Option<Instant> {
+        let pending = self.cwd.is_some() || !self.commands.is_empty();
+        pending.then(|| {
+            self.published
+                .map_or_else(Instant::now, |at| at + MARKS_EVERY)
+        })
+    }
+
+    fn save_due(&self) -> Option<Instant> {
+        self.unsaved.then(|| {
+            self.saved
+                .map_or_else(Instant::now, |at| at + CWD_SAVE_EVERY)
+        })
+    }
 }
 
 impl Session {
@@ -466,12 +506,11 @@ impl Session {
             match cmd {
                 Some(Cmd::Data(data, end)) => {
                     self.journal(|j| j.data(end - data.len() as u64, &data));
-                    for mark in self.osc.scan(&data) {
-                        self.mark(mark);
-                    }
+                    self.marks(&data);
                     self.feed(&data, end);
                 }
                 Some(Cmd::Exited) => {
+                    self.save_cwd(true);
                     self.exited = true;
                     self.publish_ack();
                 }
@@ -568,23 +607,48 @@ impl Session {
         }
     }
 
-    /// Repère de l'intégration au shell : publié, avant que l'émulateur ne traite ses octets.
-    fn mark(&mut self, mark: osc::Mark) {
-        match mark {
-            osc::Mark::Cwd(cwd) => {
-                self.meta
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .cwd_reported = true;
-                note_cwd(&self.meta, &self.id, cwd, self.db.as_deref(), &self.events);
-            }
-            osc::Mark::Command(phase, exit_code) => {
-                if phase == v1::CommandPhase::Prompt {
-                    self.meta
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .shell_ready = true;
+    /// Repères de `data` : métadonnées à jour aussitôt, publication et base au plus à leur rythme.
+    fn marks(&mut self, data: &[u8]) {
+        let marks = self.marks.scanner.scan(data);
+        if marks.is_empty() {
+            return;
+        }
+        {
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            for mark in marks {
+                match mark {
+                    osc::Mark::Cwd(cwd) => {
+                        meta.cwd_reported = true;
+                        if meta.cwd != cwd {
+                            meta.cwd.clone_from(&cwd);
+                            self.marks.cwd = Some(cwd);
+                            self.marks.unsaved = true;
+                        }
+                    }
+                    osc::Mark::Command(phase, exit_code) => {
+                        meta.shell_ready |= phase == v1::CommandPhase::Prompt;
+                        self.marks.commands.retain(|(p, _)| *p != phase);
+                        self.marks.commands.push((phase, exit_code));
+                    }
                 }
+            }
+        }
+        self.publish_marks();
+    }
+
+    /// Publie les repères en attente si leur échéance est passée, et écrit le dossier en base de même.
+    fn publish_marks(&mut self) {
+        let now = Instant::now();
+        if self.marks.publish_due().is_some_and(|at| now >= at) {
+            self.marks.published = Some(now);
+            if let Some(cwd) = self.marks.cwd.take() {
+                let cwd = v1::TerminalCwd {
+                    terminal_id: self.id.clone(),
+                    cwd,
+                };
+                let _ = self.events.send(event(event::Kind::TerminalCwd(cwd)));
+            }
+            for (phase, exit_code) in std::mem::take(&mut self.marks.commands) {
                 let command = v1::TerminalCommand {
                     terminal_id: self.id.clone(),
                     phase: phase.into(),
@@ -595,6 +659,35 @@ impl Session {
                     .send(event(event::Kind::TerminalCommand(command)));
             }
         }
+        self.save_cwd(false);
+    }
+
+    /// Écrit le dossier courant en base s'il a changé : à son échéance, ou tout de suite (`now`).
+    fn save_cwd(&mut self, now: bool) {
+        let due = self
+            .marks
+            .save_due()
+            .is_some_and(|at| now || Instant::now() >= at);
+        if !due {
+            return;
+        }
+        self.marks.unsaved = false;
+        self.marks.saved = Some(Instant::now());
+        let Some(db) = &self.db else { return };
+        let cwd = self
+            .meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cwd
+            .clone();
+        #[cfg(test)]
+        CWD_WRITES.fetch_add(1, Ordering::Relaxed);
+        let db = db.lock().unwrap_or_else(|e| e.into_inner());
+        logged(
+            "dossier courant",
+            &self.id,
+            db.terminal_set_cwd(&self.id, &cwd),
+        );
     }
 
     /// Accusé au pty-host : seulement ce qui est à la fois journalisé et traité ; `exit_seen` une fois
@@ -680,6 +773,8 @@ impl Session {
             self.emu.sync_deadline(),
             store.and_then(|s| s.journal.sync_due()),
             checkpoint,
+            self.marks.publish_due(),
+            self.marks.save_due(),
         ]
         .into_iter()
         .flatten()
@@ -692,6 +787,7 @@ impl Session {
         if self.emu.sync_deadline().is_some_and(|at| now >= at) {
             self.transition(Mark::FlushSync);
         }
+        self.publish_marks();
         let Some(store) = &mut self.store else { return };
         if store.journal.sync_due().is_some_and(|at| now >= at)
             && let Err(e) = store.journal.sync()
@@ -731,6 +827,7 @@ impl Session {
 
     /// Écrit un point de reprise à `processed` (à un point sûr), puis vide le journal.
     fn checkpoint(&mut self) {
+        self.save_cwd(true);
         let Some(store) = &mut self.store else { return };
         let snapshot = self.emu.snapshot().encode();
         let next_seq = store.journal.next_seq();
