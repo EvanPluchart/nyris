@@ -1,0 +1,227 @@
+//! Flux d'un client attaché : l'instantané en morceaux, puis au plus une image toutes les 8 ms,
+//! calculée à partir des empreintes des lignes déjà envoyées à ce client.
+//!
+//! Une tâche par client, qui n'attend que sa propre file : un client lent reçoit des images
+//! fusionnées (l'état le plus récent quand une place se libère), jamais une file sans fin.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use nyris_protocol::v1::{self, Envelope, envelope, terminal_stream_item::Kind};
+use nyris_term::Cursor;
+use prost::Message;
+use tokio::time::{Instant, sleep_until};
+
+use super::session::{Terminal, View};
+use crate::server::ConnHandle;
+
+/// Intervalle minimal entre deux images vers un même client.
+const FRAME_EVERY: Duration = Duration::from_millis(8);
+
+fn stream_data(stream_id: u64, seq: u64, kind: Kind) -> Envelope {
+    let item = v1::TerminalStreamItem { kind: Some(kind) };
+    Envelope {
+        kind: Some(envelope::Kind::StreamData(v1::StreamData {
+            stream_id,
+            seq,
+            data: item.encode_to_vec(),
+        })),
+    }
+}
+
+/// Sert le flux `stream_id` jusqu'au départ du client ou à la fermeture du terminal. `base` : la vue
+/// prise au même instant que l'instantané `chunks`.
+pub(super) async fn push(
+    term: Arc<Terminal>,
+    conn: ConnHandle,
+    stream_id: u64,
+    chunks: Vec<Vec<u8>>,
+    base: Arc<View>,
+) {
+    // Vu comme « changé » dès le départ : rien de ce qui suit l'instantané n'est manqué.
+    let mut generation = term.generation();
+    let total = chunks.len() as u32;
+    let mut seq = 0;
+    for (index, data) in chunks.into_iter().enumerate() {
+        let chunk = Kind::Chunk(v1::SnapshotChunk {
+            index: index as u32,
+            total,
+            data,
+        });
+        if conn
+            .tx
+            .send(stream_data(stream_id, seq, chunk))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        seq += 1;
+    }
+    let mut sent = Sent::new(&base);
+    let mut last: Option<Instant> = None;
+    loop {
+        tokio::select! {
+            changed = generation.changed() => if changed.is_err() { return },
+            () = conn.tx.closed() => return,
+        }
+        if let Some(last) = last {
+            sleep_until(last + FRAME_EVERY).await;
+        }
+        // Une place dans la file de ce client, puis l'état le plus récent : ce qui a changé pendant
+        // l'attente part dans la même image.
+        let Ok(permit) = conn.tx.reserve().await else {
+            return;
+        };
+        let Some(view) = term.view().await else {
+            return;
+        };
+        let Some(frame) = sent.frame(&view, seq) else {
+            continue;
+        };
+        permit.send(stream_data(stream_id, seq, Kind::Frame(frame)));
+        seq += 1;
+        last = Some(Instant::now());
+    }
+}
+
+/// Ce que le client affiche, d'après ce qu'on lui a envoyé.
+struct Sent {
+    cols: u16,
+    lines: u16,
+    /// Empreinte de chaque ligne visible ; `None` : inconnue du client, à envoyer.
+    hashes: Vec<Option<u64>>,
+    cursor: Cursor,
+    modes: u32,
+    style: (u8, bool),
+    title: Option<String>,
+    scrolled: u64,
+    epoch: u64,
+}
+
+impl Sent {
+    fn new(view: &View) -> Sent {
+        Sent {
+            cols: view.cols,
+            lines: view.lines,
+            hashes: view.hashes.iter().copied().map(Some).collect(),
+            cursor: view.cursor,
+            modes: view.modes,
+            style: view.style,
+            title: view.title.clone(),
+            scrolled: view.scrolled,
+            epoch: view.epoch,
+        }
+    }
+
+    /// Image qui amène le client de ce qu'il affiche à `view` ; `None` si rien n'a changé. Le
+    /// client applique les mêmes règles (voir `Frame` dans `terminal.proto`).
+    fn frame(&mut self, view: &View, seq: u64) -> Option<v1::Frame> {
+        let reset = view.epoch != self.epoch;
+        let resized = (view.cols, view.lines) != (self.cols, self.lines);
+        let scrolled = if reset {
+            0
+        } else {
+            view.scrolled - self.scrolled
+        };
+        if reset || resized {
+            self.hashes = vec![None; view.lines.into()];
+        } else {
+            let n =
+                usize::try_from(scrolled).map_or(self.hashes.len(), |n| n.min(self.hashes.len()));
+            self.hashes.drain(..n);
+            self.hashes.resize(view.lines.into(), None);
+        }
+        let rows: Vec<v1::FrameRow> = view
+            .hashes
+            .iter()
+            .zip(&view.rows)
+            .enumerate()
+            .filter(|&(i, (&hash, _))| self.hashes[i] != Some(hash))
+            .map(|(i, (_, row))| v1::FrameRow {
+                index: i as u32,
+                row: Some(row.clone()),
+            })
+            .collect();
+        let title = (view.title != self.title).then(|| view.title.clone().unwrap_or_default());
+        let unchanged = rows.is_empty()
+            && scrolled == 0
+            && !reset
+            && !resized
+            && title.is_none()
+            && view.cursor == self.cursor
+            && view.modes == self.modes
+            && view.style == self.style;
+        *self = Sent::new(view);
+        (!unchanged).then(|| v1::Frame {
+            seq,
+            rows,
+            scrolled_into_history: u32::try_from(scrolled).unwrap_or(u32::MAX),
+            cursor: Some(view.cursor),
+            modes: view.modes,
+            title,
+            cols: view.cols.into(),
+            lines: view.lines.into(),
+            history_reset: reset,
+            cursor_shape: view.style.0.into(),
+            cursor_blinking: view.style.1,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(text: &str) -> v1::Row {
+        v1::Row {
+            runs: vec![v1::StyleRun {
+                text: text.into(),
+                ..Default::default()
+            }],
+            wrapped: false,
+        }
+    }
+
+    fn view(lines: &[&str], scrolled: u64, epoch: u64) -> View {
+        let rows: Vec<v1::Row> = lines.iter().map(|l| row(l)).collect();
+        View {
+            cols: 80,
+            lines: lines.len() as u16,
+            hashes: lines
+                .iter()
+                .map(|l| l.len() as u64 * 31 + l.bytes().map(u64::from).sum::<u64>())
+                .collect(),
+            rows,
+            cursor: Cursor::default(),
+            modes: 0,
+            style: (0, false),
+            title: None,
+            scrolled,
+            epoch,
+        }
+    }
+
+    fn indexes(frame: &v1::Frame) -> Vec<u32> {
+        frame.rows.iter().map(|r| r.index).collect()
+    }
+
+    #[test]
+    fn frames_send_only_what_the_client_lacks() {
+        let mut sent = Sent::new(&view(&["a", "b", "c"], 0, 0));
+        assert_eq!(sent.frame(&view(&["a", "b", "c"], 0, 0), 1), None);
+        // Une ligne change.
+        let f = sent.frame(&view(&["a", "x", "c"], 0, 0), 1).unwrap();
+        assert_eq!((indexes(&f), f.scrolled_into_history), (vec![1], 0));
+        // Défilement d'une ligne : le client remonte les siennes, seule la nouvelle part.
+        let f = sent.frame(&view(&["x", "c", "d"], 1, 0), 2).unwrap();
+        assert_eq!((indexes(&f), f.scrolled_into_history), (vec![2], 1));
+        // Défilement plus grand que l'écran.
+        let f = sent.frame(&view(&["e", "f", "g"], 9, 0), 3).unwrap();
+        assert_eq!(indexes(&f), [0, 1, 2]);
+        // Historique remplacé : tout part, sans défilement.
+        let f = sent.frame(&view(&["e", "f", "g"], 0, 1), 4).unwrap();
+        assert_eq!((indexes(&f), f.history_reset), (vec![0, 1, 2], true));
+        assert_eq!(f.scrolled_into_history, 0);
+    }
+}

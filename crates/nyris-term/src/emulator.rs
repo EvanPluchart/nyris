@@ -10,7 +10,10 @@ use alacritty_terminal::index::Line;
 use alacritty_terminal::term::{Config, MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermMode};
 use alacritty_terminal::vte::ansi::{NamedColor, Processor, Rgb};
 
-use crate::snapshot::{self, MAX_DIM, Row, Snapshot};
+use crate::snapshot::{self, Cursor, MAX_DIM, Row, Snapshot};
+
+/// Historique par défaut, en lignes (alacritty en garde 10 000).
+pub const DEFAULT_SCROLLBACK: usize = 5000;
 
 /// Couleurs annoncées aux applications qui interrogent le terminal (OSC 10/11) : celles du client pilote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +47,10 @@ impl EventListener for Events {
     fn send_event(&self, event: Event) {
         if matches!(
             event,
-            Event::PtyWrite(_) | Event::ColorRequest(..) | Event::TextAreaSizeRequest(_)
+            Event::PtyWrite(_)
+                | Event::ColorRequest(..)
+                | Event::TextAreaSizeRequest(_)
+                | Event::Bell
         ) {
             self.0.lock().unwrap_or_else(|e| e.into_inner()).push(event);
         }
@@ -85,6 +91,7 @@ pub struct Emulator {
     replies: Vec<u8>,
     palette: ReplyPalette,
     cell: (u16, u16),
+    bell: bool,
 }
 
 const _: () = {
@@ -106,6 +113,7 @@ impl Emulator {
             replies: Vec::new(),
             palette: ReplyPalette::default(),
             cell: (8, 17),
+            bell: false,
         }
     }
 
@@ -162,6 +170,36 @@ impl Emulator {
             .collect()
     }
 
+    /// Vrai si une sonnerie (BEL) a retenti depuis le dernier appel.
+    pub fn take_bell(&mut self) -> bool {
+        mem::take(&mut self.bell)
+    }
+
+    /// `(colonnes, lignes)`.
+    pub fn size(&self) -> (u16, u16) {
+        (self.term.columns() as u16, self.term.screen_lines() as u16)
+    }
+
+    /// Curseur de l'écran actif.
+    pub fn cursor(&self) -> Cursor {
+        snapshot::cursor_of(&self.term.grid().cursor)
+    }
+
+    /// `TermMode` d'alacritty.
+    pub fn modes(&self) -> u32 {
+        self.term.mode().bits()
+    }
+
+    /// Forme (0 bloc, 1 souligné, 2 barre, 3 bloc creux, 4 caché) et clignotement du curseur.
+    pub fn cursor_style(&self) -> (u8, bool) {
+        snapshot::cursor_style(&self.term)
+    }
+
+    /// Lignes d'historique de l'écran actif.
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
     pub fn title(&self) -> Option<&str> {
         self.term.title()
     }
@@ -205,6 +243,7 @@ impl Emulator {
                     };
                     self.replies.extend_from_slice(format(size).as_bytes());
                 }
+                Event::Bell => self.bell = true,
                 _ => {}
             }
         }

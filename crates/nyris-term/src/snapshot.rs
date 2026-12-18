@@ -169,6 +169,13 @@ impl Snapshot {
     }
 }
 
+/// Forme (index de `Snapshot::cursor_shape`) et clignotement du curseur.
+pub(crate) fn cursor_style<T>(term: &Term<T>) -> (u8, bool) {
+    let style = term.cursor_style();
+    let shape = SHAPES.iter().position(|&s| s == style.shape).unwrap_or(0);
+    (shape as u8, style.blinking)
+}
+
 pub(crate) fn capture<T>(term: &Term<T>) -> Snapshot {
     let alt = term.mode().contains(TermMode::ALT_SCREEN);
     let (primary, alt_grid) = if alt {
@@ -439,7 +446,7 @@ const SHAPES: [CursorShape; 5] = [
     CursorShape::Hidden,
 ];
 
-fn cursor_of(c: &TermCursor<Cell>) -> Cursor {
+pub(crate) fn cursor_of(c: &TermCursor<Cell>) -> Cursor {
     let t = &c.template;
     Cursor {
         line: c.point.line.0 as u32,

@@ -5,5 +5,5 @@
 mod emulator;
 mod snapshot;
 
-pub use emulator::{Emulator, ReplyPalette};
+pub use emulator::{DEFAULT_SCROLLBACK, Emulator, ReplyPalette};
 pub use snapshot::{Cursor, Grid, Row, Snapshot, SnapshotError, StyleRun};

@@ -82,3 +82,99 @@ message TerminalSnapshot {
   // Pile des titres (CSI 22 t), du bas vers le haut.
   repeated TitleEntry title_stack = 13;
 }
+
+// ---------------------------------------------------------------------------
+// Terminaux du démon : requêtes, réponses, événements et flux (`StreamData.data`).
+
+// `argv` vide : shell par défaut. `env` (« clé=valeur ») s'ajoute à l'environnement du démon.
+message TerminalCreate {
+  string cwd = 1;
+  repeated string argv = 2;
+  repeated string env = 3;
+  uint32 cols = 4;
+  uint32 rows = 5;
+  // Hors disposition (agents) : visible par `TerminalList` seulement.
+  bool background = 6;
+}
+message TerminalCreated { string terminal_id = 1; }
+
+message TerminalList {}
+message TerminalInfo {
+  string terminal_id = 1;
+  string cwd = 2;
+  optional string title = 3;
+  uint32 pid = 4;
+  bool exited = 5;
+  // Absent : inconnu (PTY disparu), ou terminal vivant.
+  optional int32 exit_code = 6;
+  bool background = 7;
+}
+message Terminals { repeated TerminalInfo items = 1; }
+
+// `stream_id` choisi par le client, qui s'y abonne avant d'envoyer la requête ; refusé s'il est déjà
+// pris sur la connexion. `cols`/`rows` : taille de la vue du client, appliquée quand il devient pilote
+// (0 : jamais, cas de la CLI). Le flux porte des `TerminalStreamItem` : les morceaux de l'instantané,
+// puis des images.
+message TerminalAttach {
+  string terminal_id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+  uint64 stream_id = 4;
+}
+message TerminalAttached { uint64 stream_id = 1; }
+
+// Fait du client le pilote du terminal (sauf la CLI).
+message TerminalInput { string terminal_id = 1; bytes data = 2; }
+// Fait du client le pilote : sa taille devient celle du terminal (sauf la CLI).
+message TerminalResize { string terminal_id = 1; uint32 cols = 2; uint32 rows = 3; }
+// Lignes d'historique de l'écran actif, index 0 = juste au-dessus de l'écran ; `count` borné à 500.
+message TerminalScrollback { string terminal_id = 1; uint32 start = 2; uint32 count = 3; }
+message Rows { repeated Row rows = 1; }
+// Vivant : SIGHUP. Déjà sorti : le terminal est oublié.
+message TerminalKill { string terminal_id = 1; }
+// Rendu du client, pour les réponses OSC 10/11 (0xRRGGBB) et `CSI 14t` des terminaux qu'il pilote.
+message TerminalSetClientInfo {
+  uint32 foreground = 1;
+  uint32 background = 2;
+  uint32 cell_width = 3;
+  uint32 cell_height = 4;
+}
+
+message TerminalExited {
+  string terminal_id = 1;
+  // Absent : code inconnu.
+  optional int32 code = 2;
+}
+message TerminalTitle { string terminal_id = 1; optional string title = 2; }
+message TerminalBell { string terminal_id = 1; }
+
+// Élément du flux d'un terminal attaché. `StreamData.seq` se suit sans trou : morceaux, puis images.
+message TerminalStreamItem {
+  oneof kind {
+    SnapshotChunk chunk = 1;
+    Frame frame = 2;
+  }
+}
+// Les `data` recollés dans l'ordre forment un `TerminalSnapshot` encodé.
+message SnapshotChunk { uint32 index = 1; uint32 total = 2; bytes data = 3; }
+
+message FrameRow { uint32 index = 1; Row row = 2; }
+// Image : ce qui a changé depuis la précédente (ou l'instantané), pour l'écran actif. Le client
+// applique, dans l'ordre : la taille (`cols` × `lines`) ; si `history_reset`, il vide son cache
+// d'historique ; sinon il remonte ses lignes visibles de `scrolled_into_history` (celles du haut
+// passent dans l'historique, lignes vides en bas) ; puis il remplace les lignes de `rows`.
+message Frame {
+  uint64 seq = 1;
+  repeated FrameRow rows = 2;
+  uint32 scrolled_into_history = 3;
+  TerminalCursor cursor = 4;
+  uint32 modes = 5;
+  // Présent quand le titre a changé (vide : plus de titre).
+  optional string title = 6;
+  uint32 cols = 7;
+  uint32 lines = 8;
+  // Historique remplacé (effacé, redimensionné, ou compte perdu) : toutes les lignes visibles suivent.
+  bool history_reset = 9;
+  uint32 cursor_shape = 10;
+  bool cursor_blinking = 11;
+}

@@ -8,17 +8,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nyris_protocol::v1::{
-    self, Envelope, RejectReason, envelope::Kind, hello::Auth, request::Method, response,
+    self, ClientKind, Envelope, RejectReason, envelope::Kind, hello::Auth, request::Method,
+    response,
 };
 use nyris_protocol::{FrameError, PROTOCOL_VERSION, read_frame, write_frame};
 use nyris_runtime::{Paths, PathsError, token};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::db;
 use crate::endpoint::{self, PublishError, Stream};
-use crate::pty_host;
+use crate::terminals::{self, Terminals};
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Délai de la poignée de main complète.
@@ -67,8 +68,9 @@ struct State {
     token: [u8; 32],
     host_id: String,
     started_at_ms: i64,
-    /// Connexion au pty-host établie, tenue par `pty_host::supervise`.
+    /// Connexion au pty-host établie, tenue par les terminaux.
     pty_host_alive: watch::Receiver<bool>,
+    terminals: Arc<Terminals>,
     shutdown: mpsc::Sender<ShutdownRequest>,
     /// Identifiant de la prochaine connexion acceptée.
     next_conn_id: AtomicU64,
@@ -97,7 +99,7 @@ pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError>
     })?;
     // En arrière-plan : ni le démarrage ni `GetStatus` n'attendent le pty-host.
     let (alive, pty_host_alive) = watch::channel(false);
-    let supervisor = tokio::spawn(pty_host::supervise(paths.clone(), pty_host_bin, alive));
+    let (terminals, supervisor) = terminals::start(paths.clone(), pty_host_bin, alive);
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
@@ -107,6 +109,7 @@ pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError>
         host_id: db.host_id(),
         started_at_ms,
         pty_host_alive,
+        terminals,
         shutdown,
         next_conn_id: AtomicU64::new(1),
     });
@@ -178,31 +181,34 @@ async fn connection(
             Ok(Ok(accepted)) => accepted,
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "poignée de main : trame invalide");
-                false
+                None
             }
             Err(_) => {
                 tracing::debug!("pas de Hello dans le délai");
-                false
+                None
             }
         },
-        () = closed(&mut phase) => false,
+        () = closed(&mut phase) => None,
     };
-    if accepted {
-        serve(stream, state, phase).await;
+    if let Some(kind) = accepted {
+        serve(stream, state, phase, kind).await;
     }
 }
 
-/// `Ok(true)` si le client est accepté ; sinon la connexion se ferme.
-async fn handshake(stream: &mut Box<dyn Stream>, state: &State) -> Result<bool, FrameError> {
+/// Genre du client s'il est accepté ; sinon la connexion se ferme.
+async fn handshake(
+    stream: &mut Box<dyn Stream>,
+    state: &State,
+) -> Result<Option<ClientKind>, FrameError> {
     let hello = match read_frame::<_, Envelope>(stream).await? {
         Some(Envelope {
             kind: Some(Kind::Hello(hello)),
         }) => hello,
         // EOF immédiat : une sonde (sous Windows, elle prend une instance du tube).
-        None => return Ok(false),
+        None => return Ok(None),
         Some(_) => {
             tracing::debug!("première trame autre que Hello");
-            return Ok(false);
+            return Ok(None);
         }
     };
     let rejected = if hello.protocol_version != PROTOCOL_VERSION {
@@ -230,30 +236,42 @@ async fn handshake(stream: &mut Box<dyn Stream>, state: &State) -> Result<bool, 
         }
     };
     write_frame(stream, &Envelope { kind: Some(reply) }).await?;
-    Ok(rejected.is_none())
+    Ok(rejected
+        .is_none()
+        .then(|| ClientKind::try_from(hello.client_kind).unwrap_or(ClientKind::Unspecified)))
 }
 
 /// Accès d'une connexion pour lui pousser réponses, événements et flux : tout
 /// passe par la tâche écrivain, dans l'ordre d'envoi.
 #[derive(Clone)]
 pub(crate) struct ConnHandle {
-    tx: mpsc::Sender<Envelope>,
-    id: u64,
+    pub(crate) tx: mpsc::Sender<Envelope>,
+    pub(crate) id: u64,
+    pub(crate) kind: ClientKind,
 }
 
 /// Un client accepté : une lectrice (ici), une tâche par requête, un écrivain
 /// alimenté par un canal unique. Jusqu'au départ du client ou l'arrêt du démon.
-async fn serve(stream: Box<dyn Stream>, state: Arc<State>, mut phase: watch::Receiver<Phase>) {
+async fn serve(
+    stream: Box<dyn Stream>,
+    state: Arc<State>,
+    mut phase: watch::Receiver<Phase>,
+    kind: ClientKind,
+) {
     let (mut reader, writer) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel(OUTBOX);
     let conn = ConnHandle {
         tx,
         id: state.next_conn_id.fetch_add(1, Ordering::Relaxed),
+        kind,
     };
     tokio::spawn(push_pty_host_state(
         conn.clone(),
         state.pty_host_alive.clone(),
     ));
+    tokio::spawn(push_events(conn.clone(), state.terminals.events()));
+    let conn_id = conn.id;
+    let terminals = state.terminals.clone();
     let (read_done, read_done_rx) = oneshot::channel::<()>();
     let read = async move {
         // Lâchées à la sortie : les requêtes en cours sont interrompues.
@@ -297,7 +315,18 @@ async fn serve(stream: Box<dyn Stream>, state: Arc<State>, mut phase: watch::Rec
                     Err(_) => break false,
                 },
             };
-            requests.spawn(handle(request, state.clone(), permit));
+            // Frappe et taille partent dans l'ordre des requêtes de la connexion.
+            match request.method {
+                Some(Method::TerminalInput(input)) => {
+                    state.terminals.input(&conn, request.id, input, permit);
+                }
+                Some(Method::TerminalResize(resize)) => {
+                    state.terminals.resize(&conn, request.id, resize, permit);
+                }
+                _ => {
+                    requests.spawn(handle(request, state.clone(), conn.clone(), permit));
+                }
+            }
         };
         if notify {
             let event = Envelope {
@@ -312,6 +341,32 @@ async fn serve(stream: Box<dyn Stream>, state: Arc<State>, mut phase: watch::Rec
         drop(read_done);
     };
     tokio::join!(read, write_loop(writer, rx, read_done_rx));
+    terminals.disconnected(conn_id);
+}
+
+/// Relaie au client les événements des terminaux, jusqu'à la fermeture de la connexion. N'attend
+/// que la file de cette connexion ; un client trop lent perd des événements (`Lagged`).
+async fn push_events(conn: ConnHandle, mut events: broadcast::Receiver<v1::Event>) {
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => event,
+            () = conn.tx.closed() => return,
+        };
+        let event = match event {
+            Ok(event) => event,
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!(conn = conn.id, n, "événements de terminal perdus");
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let envelope = Envelope {
+            kind: Some(Kind::Event(event)),
+        };
+        if conn.tx.send(envelope).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Pousse `PtyHostState` au client : l'état courant juste après `HelloAck`,
@@ -370,14 +425,48 @@ async fn write_loop<W>(
 }
 
 /// Une requête, traitée dans sa propre tâche.
-async fn handle(request: v1::Request, state: Arc<State>, permit: mpsc::OwnedPermit<Envelope>) {
+async fn handle(
+    request: v1::Request,
+    state: Arc<State>,
+    conn: ConnHandle,
+    permit: mpsc::OwnedPermit<Envelope>,
+) {
+    use response::Result::{Error, Ok as Done};
+    let terminals = &state.terminals;
+    let ok = |r: Result<(), v1::Error>| r.map_or_else(Error, |()| Done(v1::Empty {}));
     let result = match request.method {
         Some(Method::GetStatus(_)) => response::Result::Status(status(&state)),
-        // Traité par `serve` avant d'arriver ici.
-        Some(Method::Shutdown(_)) | None => response::Result::Error(v1::Error {
-            code: "unknown_method".into(),
-            message: "méthode inconnue".into(),
+        Some(Method::TerminalCreate(create)) => terminals
+            .create(create)
+            .await
+            .map_or_else(Error, |terminal_id| {
+                response::Result::TerminalCreated(v1::TerminalCreated { terminal_id })
+            }),
+        Some(Method::TerminalList(_)) => response::Result::Terminals(v1::Terminals {
+            items: terminals.list(),
         }),
+        Some(Method::TerminalAttach(attach)) => terminals
+            .attach(&conn, attach)
+            .await
+            .map_or_else(Error, |stream_id| {
+                response::Result::TerminalAttached(v1::TerminalAttached { stream_id })
+            }),
+        Some(Method::TerminalScrollback(scrollback)) => terminals
+            .scrollback(scrollback)
+            .await
+            .map_or_else(Error, |rows| response::Result::Rows(v1::Rows { rows })),
+        Some(Method::TerminalKill(kill)) => ok(terminals.kill(kill).await),
+        Some(Method::TerminalSetClientInfo(info)) => {
+            terminals.set_client_info(&conn, info);
+            Done(v1::Empty {})
+        }
+        // Traités par `serve` avant d'arriver ici.
+        Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
+            response::Result::Error(v1::Error {
+                code: "unknown_method".into(),
+                message: "méthode inconnue".into(),
+            })
+        }
     };
     permit.send(response(request.id, result));
 }
@@ -409,7 +498,7 @@ fn status(state: &State) -> v1::Status {
     }
 }
 
-fn response(id: u64, result: response::Result) -> Envelope {
+pub(crate) fn response(id: u64, result: response::Result) -> Envelope {
     Envelope {
         kind: Some(Kind::Response(v1::Response {
             id,

@@ -506,6 +506,26 @@ fn rows_api() {
 }
 
 #[test]
+fn frame_accessors() {
+    let mut emu = Emulator::new(COLS, ROWS, nyris_term::DEFAULT_SCROLLBACK);
+    assert_eq!(nyris_term::DEFAULT_SCROLLBACK, 5000);
+    assert_eq!(emu.size(), (COLS, ROWS));
+    emu.feed(b"ab[3;5H[6 q[?1h");
+    assert!(emu.take_bell());
+    assert!(!emu.take_bell());
+    let cursor = emu.cursor();
+    assert_eq!((cursor.line, cursor.col), (2, 4));
+    // Barre (2), sans clignotement ; mode curseur application (APP_CURSOR = 1 << 1).
+    assert_eq!(emu.cursor_style(), (2, false));
+    assert_ne!(emu.modes() & 1 << 1, 0);
+    assert_eq!(emu.history_size(), 0);
+    for i in 0..30 {
+        emu.feed(format!("{i}\r\n").as_bytes());
+    }
+    assert_eq!(emu.history_size(), 30 + 3 - ROWS as usize);
+}
+
+#[test]
 fn decode_rejects_only_garbage_and_clamps_the_rest() {
     let invalid = |s: &Snapshot| {
         matches!(

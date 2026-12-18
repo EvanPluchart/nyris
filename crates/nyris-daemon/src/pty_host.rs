@@ -8,7 +8,7 @@
 //! l'écrivain, jamais dans un `select!` ; annuler un appelant ne coupe aucune
 //! trame.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +23,7 @@ use nyris_protocol::{FrameError, PTY_HOST_MAJOR, read_frame, write_frame};
 use nyris_runtime::client::{self, ClientError};
 use nyris_runtime::{Endpoint, Paths, token};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -32,14 +32,11 @@ const BASE: &str = "pty.base.v1";
 /// Délai total de [`PtyHostClient::connect_or_launch`].
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// Attente du `HostHello` de l'hôte. Au-delà, un autre client tient la place
-/// unique : on abandonne, [`supervise`] réessaie plus tard.
+/// unique : on abandonne, le démon réessaie plus tard.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 /// Relance au plus à ce rythme (hôte qui meurt au démarrage).
 const RELAUNCH_EVERY: Duration = Duration::from_secs(1);
-/// Pause de [`supervise`] entre deux connexions, doublée à chaque échec.
-const RECONNECT_EVERY: Duration = Duration::from_millis(500);
-const RECONNECT_MAX: Duration = Duration::from_secs(10);
 /// Trames en attente d'écriture.
 const OUTBOX: usize = 64;
 /// Événements en attente ; au-delà, la lecture est suspendue (l'hôte garde
@@ -439,137 +436,5 @@ where
         if write_frame(&mut w, &frame).await.is_err() {
             return;
         }
-    }
-}
-
-/// Tient la connexion au pty-host toute la vie du démon : connexion (ou
-/// lancement), événements, puis reconnexion en arrière-plan après une perte
-/// ou une attente trop longue. `alive` suit la connexion. Annuler la tâche
-/// ferme la connexion, jamais le pty-host.
-pub async fn supervise(paths: Paths, bin: PathBuf, alive: watch::Sender<bool>) {
-    // Fin connue du flux de chaque PTY vu vivant.
-    let mut ends = HashMap::new();
-    let mut pause = RECONNECT_EVERY;
-    loop {
-        match PtyHostClient::connect_or_launch(&paths, &bin).await {
-            Ok(client) => {
-                tracing::info!(capabilities = ?client.capabilities(), "pty-host attaché");
-                alive.send_replace(true);
-                follow(&client, &mut ends).await;
-                alive.send_replace(false);
-                tracing::warn!("connexion au pty-host perdue");
-                pause = RECONNECT_EVERY;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "pty-host injoignable");
-                // Binaire absent, hôte qui ne démarre pas : pas de boucle serrée.
-                pause = (pause * 2).min(RECONNECT_MAX);
-            }
-        }
-        sleep(pause).await;
-    }
-}
-
-/// Suit une connexion jusqu'à sa perte. Gestion minimale tant que les
-/// sessions de terminal n'existent pas : chaque octet et chaque sortie sont
-/// accusés et tracés.
-async fn follow(client: &PtyHostClient, ends: &mut HashMap<String, u64>) {
-    let mut events = client.events();
-    let list = client.list();
-    tokio::pin!(list);
-    let mut listed = false;
-    loop {
-        tokio::select! {
-            // `List` d'abord : la requête part dès le premier tour, même sous
-            // un flot d'événements.
-            biased;
-            ptys = &mut list, if !listed => {
-                listed = true;
-                let Ok(ptys) = ptys else { return };
-                // Les événements rejoués avant cette réponse sont déjà en
-                // file (la lectrice les y a mis avant de la lire) : ils
-                // passent avant elle.
-                for _ in 0..events.len() {
-                    match events.try_recv() {
-                        Ok(PtyEvent::Lost) | Err(_) => return,
-                        Ok(event) => handle(client, ends, event).await,
-                    }
-                }
-                for pty_id in vanished(ends, &ptys) {
-                    let exit = PtyEvent::Exit { pty_id, code: None, signal: None };
-                    handle(client, ends, exit).await;
-                }
-                for pty in ptys {
-                    if pty.exited {
-                        // Sorti, connu ou non : son `Exit` rejoué a précédé
-                        // cette réponse. Sans cet accusé, l'hôte le garde et
-                        // ne se retire jamais.
-                        let _ = client.ack(&pty.pty_id, pty.next_offset, true).await;
-                    } else {
-                        let end = ends.entry(pty.pty_id).or_default();
-                        *end = (*end).max(pty.next_offset);
-                    }
-                }
-            }
-            event = events.recv() => match event {
-                Some(PtyEvent::Lost) | None => return,
-                Some(event) => handle(client, ends, event).await,
-            },
-        }
-    }
-}
-
-async fn handle(client: &PtyHostClient, ends: &mut HashMap<String, u64>, event: PtyEvent) {
-    match event {
-        PtyEvent::Data {
-            pty_id,
-            offset,
-            data,
-        } => {
-            // ponytail: octets jetés jusqu'aux sessions de terminal (tâche 6),
-            // qui accuseront après écriture au journal.
-            let end = offset + data.len() as u64;
-            tracing::trace!(pty_id, offset, len = data.len(), "octets du PTY");
-            let _ = client.ack(&pty_id, end, false).await;
-            let known = ends.entry(pty_id).or_default();
-            *known = (*known).max(end);
-        }
-        PtyEvent::Exit {
-            pty_id,
-            code,
-            signal,
-        } => {
-            tracing::info!(pty_id, ?code, ?signal, "PTY sorti");
-            // Fin inconnue (aucun octet vu) : l'accusé part avec la réponse à `List`.
-            if let Some(end) = ends.remove(&pty_id) {
-                let _ = client.ack(&pty_id, end, true).await;
-            }
-        }
-        PtyEvent::Lost => {}
-    }
-}
-
-/// PTY déjà vus, absents de `List` : sortis, code inconnu.
-fn vanished(ends: &HashMap<String, u64>, listed: &[v1::PtyInfo]) -> Vec<String> {
-    let listed: HashSet<&str> = listed.iter().map(|p| p.pty_id.as_str()).collect();
-    ends.keys()
-        .filter(|id| !listed.contains(id.as_str()))
-        .cloned()
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vanished_lists_known_ptys_missing_from_list() {
-        let ends = HashMap::from([("a".to_string(), 3), ("b".to_string(), 0)]);
-        let listed = [v1::PtyInfo {
-            pty_id: "a".into(),
-            ..Default::default()
-        }];
-        assert_eq!(vanished(&ends, &listed), ["b"]);
-        assert!(vanished(&HashMap::new(), &listed).is_empty());
     }
 }

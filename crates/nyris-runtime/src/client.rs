@@ -4,10 +4,13 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use nyris_protocol::v1::{self, Envelope, envelope::Kind, hello::Auth, request::Method};
+use nyris_protocol::v1::{response::Result as Reply, terminal_stream_item};
 use nyris_protocol::{FrameError, PROTOCOL_VERSION, read_frame, write_frame};
+use prost::Message;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -74,6 +77,8 @@ pub enum ClosedReason {
 pub struct Connection {
     ack: v1::HelloAck,
     mux: Mux,
+    /// Prochain `stream_id` choisi par ce client (`terminal_attach`).
+    next_stream: AtomicU64,
 }
 
 impl Connection {
@@ -107,6 +112,117 @@ impl Connection {
         self.mux.subscribe(stream_id)
     }
 
+    /// Crée un terminal ; rend son identifiant.
+    pub async fn terminal_create(&self, create: v1::TerminalCreate) -> Result<String, ClientError> {
+        match self.request(Method::TerminalCreate(create)).await? {
+            Reply::TerminalCreated(created) => Ok(created.terminal_id),
+            other => Err(unexpected("TerminalCreated", other)),
+        }
+    }
+
+    pub async fn terminal_list(&self) -> Result<Vec<v1::TerminalInfo>, ClientError> {
+        match self
+            .request(Method::TerminalList(v1::TerminalList {}))
+            .await?
+        {
+            Reply::Terminals(terminals) => Ok(terminals.items),
+            other => Err(unexpected("Terminals", other)),
+        }
+    }
+
+    /// S'attache au terminal : l'instantané, puis les images. `cols`/`rows` : taille de la vue,
+    /// appliquée quand ce client devient pilote (0 : jamais).
+    pub async fn terminal_attach(
+        &self,
+        terminal_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalStream, ClientError> {
+        // Abonné avant la requête : aucune trame du flux n'arrive sans destinataire.
+        let stream_id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
+        let rx = self.subscribe(stream_id);
+        let attach = v1::TerminalAttach {
+            terminal_id: terminal_id.into(),
+            cols: cols.into(),
+            rows: rows.into(),
+            stream_id,
+        };
+        match self.request(Method::TerminalAttach(attach)).await? {
+            Reply::TerminalAttached(_) => Ok(TerminalStream {
+                stream_id,
+                rx,
+                chunks: Vec::new(),
+                next_seq: 0,
+            }),
+            other => Err(unexpected("TerminalAttached", other)),
+        }
+    }
+
+    /// Octets tapés ; ce client devient pilote (sauf la CLI).
+    pub async fn terminal_input(&self, terminal_id: &str, data: &[u8]) -> Result<(), ClientError> {
+        let input = v1::TerminalInput {
+            terminal_id: terminal_id.into(),
+            data: data.to_vec(),
+        };
+        self.ok(Method::TerminalInput(input)).await
+    }
+
+    /// Ce client devient pilote et donne sa taille au terminal (sans effet pour la CLI).
+    pub async fn terminal_resize(
+        &self,
+        terminal_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), ClientError> {
+        let resize = v1::TerminalResize {
+            terminal_id: terminal_id.into(),
+            cols: cols.into(),
+            rows: rows.into(),
+        };
+        self.ok(Method::TerminalResize(resize)).await
+    }
+
+    /// Lignes d'historique `start..start + count` (0 = juste au-dessus de l'écran), 500 au plus.
+    pub async fn terminal_scrollback(
+        &self,
+        terminal_id: &str,
+        start: u32,
+        count: u32,
+    ) -> Result<Vec<v1::Row>, ClientError> {
+        let scrollback = v1::TerminalScrollback {
+            terminal_id: terminal_id.into(),
+            start,
+            count,
+        };
+        match self.request(Method::TerminalScrollback(scrollback)).await? {
+            Reply::Rows(rows) => Ok(rows.rows),
+            other => Err(unexpected("Rows", other)),
+        }
+    }
+
+    /// Vivant : SIGHUP ; déjà sorti : le terminal est oublié.
+    pub async fn terminal_kill(&self, terminal_id: &str) -> Result<(), ClientError> {
+        let kill = v1::TerminalKill {
+            terminal_id: terminal_id.into(),
+        };
+        self.ok(Method::TerminalKill(kill)).await
+    }
+
+    /// Palette et taille de cellule de ce client, pour les terminaux qu'il pilote.
+    pub async fn terminal_set_client_info(
+        &self,
+        info: v1::TerminalSetClientInfo,
+    ) -> Result<(), ClientError> {
+        self.ok(Method::TerminalSetClientInfo(info)).await
+    }
+
+    async fn ok(&self, method: Method) -> Result<(), ClientError> {
+        match self.request(method).await? {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
+        }
+    }
+
     /// Demande l'arrêt et attend que le démon ferme la connexion : il le fait
     /// après avoir libéré son verrou, un démon suivant peut alors démarrer.
     pub async fn shutdown(mut self) -> Result<(), ClientError> {
@@ -123,6 +239,67 @@ impl Connection {
     /// démon. Annulable à tout moment, la connexion continue de servir.
     pub async fn closed(&self) -> ClosedReason {
         self.mux.closed().await
+    }
+}
+
+fn unexpected(want: &str, got: Reply) -> ClientError {
+    ClientError::Protocol(format!("{want} attendu : {got:?}"))
+}
+
+/// Ce que montre un terminal attaché.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TerminalUpdate {
+    /// État complet, en premier (morceaux recollés).
+    Snapshot(Box<v1::TerminalSnapshot>),
+    /// Changements depuis l'élément précédent (voir `Frame` dans `terminal.proto`).
+    Frame(v1::Frame),
+}
+
+/// Flux d'un terminal attaché ([`Connection::terminal_attach`]).
+#[derive(Debug)]
+pub struct TerminalStream {
+    stream_id: u64,
+    rx: mpsc::Receiver<v1::StreamData>,
+    chunks: Vec<u8>,
+    next_seq: u64,
+}
+
+impl TerminalStream {
+    pub fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    /// Élément suivant. `None` : flux fini (connexion perdue, abonné trop lent, trou de séquence,
+    /// donnée illisible) ; se réattacher pour repartir d'un instantané neuf.
+    pub async fn next(&mut self) -> Option<TerminalUpdate> {
+        loop {
+            let data = self.rx.recv().await?;
+            let item = (data.seq == self.next_seq)
+                .then(|| v1::TerminalStreamItem::decode(data.data.as_slice()).ok())
+                .flatten()
+                .and_then(|item| item.kind);
+            let Some(item) = item else {
+                self.rx.close();
+                return None;
+            };
+            self.next_seq += 1;
+            match item {
+                terminal_stream_item::Kind::Chunk(chunk) => {
+                    self.chunks.extend_from_slice(&chunk.data);
+                    if chunk.index + 1 >= chunk.total {
+                        let bytes = std::mem::take(&mut self.chunks);
+                        let Ok(snapshot) = v1::TerminalSnapshot::decode(bytes.as_slice()) else {
+                            self.rx.close();
+                            return None;
+                        };
+                        return Some(TerminalUpdate::Snapshot(Box::new(snapshot)));
+                    }
+                }
+                terminal_stream_item::Kind::Frame(frame) => {
+                    return Some(TerminalUpdate::Frame(frame));
+                }
+            }
+        }
     }
 }
 
@@ -254,6 +431,7 @@ async fn handshake(
         }) => Ok(Connection {
             ack,
             mux: Mux::start(stream),
+            next_stream: AtomicU64::new(0),
         }),
         Some(Envelope {
             kind: Some(Kind::HelloRejected(r)),

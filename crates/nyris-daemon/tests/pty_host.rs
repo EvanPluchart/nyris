@@ -480,3 +480,137 @@ async fn connect_retries_after_bad_token_and_early_eof() {
     assert_eq!(client.capabilities(), ["pty.base.v1"]);
     let _held = script.await.unwrap();
 }
+
+/// Ordre de `Exit` et de la réponse à `List` après une reconnexion.
+#[derive(Clone, Copy, Debug)]
+enum Replay {
+    /// `Exit(X, 3)` juste avant la réponse, qui omet X : en file quand elle arrive.
+    ExitThenListWithoutX,
+    /// `Exit(X, 3)` juste avant la réponse, qui montre X sorti avec 3.
+    ExitThenListExited,
+    /// Réponse qui montre X vivant, puis `Exit(X, 3)`.
+    ListAliveThenExit,
+}
+
+/// Le démon crée X par le faux pty-host, qui coupe puis rejoue sa sortie autour de la réponse à
+/// `List` : un seul `TerminalExited { X, 3 }`, jamais de code inconnu par-dessus.
+async fn exit_code_survives_reconnect(replay: Replay) {
+    let (_dir, paths) = home();
+    let (mut listener, token) = fake_host(&paths).await;
+    let _daemon = start_in_process(&paths);
+    let conn = daemon_conn(&paths).await;
+    let mut events = conn.events();
+
+    // Première connexion : `List` vide, puis la création de X.
+    let mut s = accept_daemon(&mut listener, &token).await;
+    send(&mut s, base_hello()).await;
+    let host = tokio::spawn(async move {
+        let mut pty_id = None;
+        while pty_id.is_none() {
+            match next(&mut s, Duration::from_secs(10)).await {
+                Some(Kind::Request(HostRequest { id, method })) => match method {
+                    Some(Method::List(_)) => send(&mut s, listed(id, vec![])).await,
+                    Some(Method::Spawn(spawn)) => {
+                        let ok = host_response::Result::Spawned(v1::SpawnOk { pid: 42 });
+                        let response = HostResponse {
+                            id,
+                            result: Some(ok),
+                        };
+                        send(&mut s, Kind::Response(response)).await;
+                        pty_id = Some(spawn.pty_id);
+                    }
+                    other => panic!("requête inattendue : {other:?}"),
+                },
+                Some(Kind::Ack(_)) => {}
+                other => panic!("trame inattendue : {other:?}"),
+            }
+        }
+        pty_id.unwrap()
+    });
+    let x = conn
+        .terminal_create(v1::TerminalCreate {
+            argv: vec!["sh".into()],
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(host.await.unwrap(), x);
+    // Coupure : le démon se reconnecte.
+
+    let mut s = accept_daemon(&mut listener, &token).await;
+    send(&mut s, base_hello()).await;
+    let list_id = loop {
+        match next(&mut s, Duration::from_secs(5)).await {
+            Some(Kind::Request(HostRequest {
+                id,
+                method: Some(Method::List(_)),
+            })) => break id,
+            Some(Kind::Ack(_)) => {}
+            other => panic!("List attendu : {other:?}"),
+        }
+    };
+    let exit = Kind::Exit(v1::Exit {
+        pty_id: x.clone(),
+        code: 3,
+        signal: 0,
+    });
+    let info = |exited| v1::PtyInfo {
+        pty_id: x.clone(),
+        pid: 42,
+        cols: 80,
+        rows: 24,
+        exited,
+        exit_code: if exited { 3 } else { 0 },
+        ..Default::default()
+    };
+    match replay {
+        Replay::ExitThenListWithoutX => {
+            send(&mut s, exit).await;
+            send(&mut s, listed(list_id, vec![])).await;
+        }
+        Replay::ExitThenListExited => {
+            send(&mut s, exit).await;
+            send(&mut s, listed(list_id, vec![info(true)])).await;
+        }
+        Replay::ListAliveThenExit => {
+            send(&mut s, listed(list_id, vec![info(false)])).await;
+            send(&mut s, exit).await;
+        }
+    }
+    let _host =
+        tokio::spawn(async move { while next(&mut s, Duration::from_secs(30)).await.is_some() {} });
+
+    let mut codes = Vec::new();
+    let _ = timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(v1::event::Kind::TerminalExited(e)) = events.recv().await.unwrap().kind {
+                codes.push((e.terminal_id, e.code));
+            }
+        }
+    })
+    .await;
+    assert_eq!(codes, [(x.clone(), Some(3))], "{replay:?}");
+    let listed = conn.terminal_list().await.unwrap();
+    let info = listed.iter().find(|t| t.terminal_id == x).unwrap();
+    assert!(
+        info.exited && info.exit_code == Some(3),
+        "{replay:?} : {info:?}"
+    );
+}
+
+#[tokio::test]
+async fn queued_exit_before_list_without_pty_keeps_code() {
+    exit_code_survives_reconnect(Replay::ExitThenListWithoutX).await;
+}
+
+#[tokio::test]
+async fn queued_exit_before_list_exited_reports_once() {
+    exit_code_survives_reconnect(Replay::ExitThenListExited).await;
+}
+
+#[tokio::test]
+async fn exit_after_list_keeps_code() {
+    exit_code_survives_reconnect(Replay::ListAliveThenExit).await;
+}
