@@ -28,6 +28,8 @@ const MAX_LISTED: usize = 3;
 /// `KeymapBase` doit exister (`install_defaults`) : `clear_key_bindings` vide aussi les raccourcis
 /// internes des composants, que seule cette copie permet de remettre.
 pub fn apply_user_keymap(text: Option<&str>, cx: &mut App) -> Vec<KeymapError> {
+    // BOM d'abord : un BOM seul est un fichier vide, comme pour `edit::read_doc`.
+    let text = text.map(|text| text.strip_prefix('\u{feff}').unwrap_or(text));
     let (user, errors) = match text.filter(|text| !text.trim().is_empty()) {
         None => (Vec::new(), Vec::new()),
         Some(text) => {
@@ -476,6 +478,19 @@ mod tests {
             assert_eq!(apply_user_keymap(Some(QUIT_ON_K), cx), []);
             assert_eq!(apply_user_keymap(Some(" \n\t"), cx), []);
             assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
+        });
+    }
+
+    /// Un BOM seul (ou suivi de blancs) est un fichier vide, comme dans l'éditeur (`read_doc`).
+    #[gpui::test]
+    fn bom_only_file_means_defaults_and_no_error(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            setup(cx);
+            for blank in ["\u{feff}", "\u{feff} \n"] {
+                assert_eq!(apply_user_keymap(Some(QUIT_ON_K), cx), []);
+                assert_eq!(apply_user_keymap(Some(blank), cx), [], "{blank:?}");
+                assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
+            }
         });
     }
 
