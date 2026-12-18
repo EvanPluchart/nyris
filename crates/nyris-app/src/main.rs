@@ -1,7 +1,9 @@
 //! `nyris-app` : fenêtre de bureau de Nyris, connectée au démon.
 
+mod commands;
 mod daemon_state;
 mod gpui_tokio;
+mod keymap;
 mod menus;
 mod settings;
 mod shell;
@@ -66,6 +68,8 @@ fn main() -> ExitCode {
             // Thème appliqué avant la fenêtre : pas de première image dans le mauvais mode.
             nyris_ui::init(cx, app_settings.settings.theme, &paths.themes_dir());
             cx.set_global(app_settings);
+            // Raccourcis avant les menus : macOS y affiche ceux déjà liés.
+            keymap::install_defaults(cx);
             menus::init(cx);
             // Fermer la fenêtre quitte l'app ; le démon, détaché, continue.
             cx.on_window_closed(|cx, _| {

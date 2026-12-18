@@ -1,0 +1,70 @@
+//! Raccourcis clavier : défauts par OS, puis (plus tard) fichier utilisateur.
+
+mod defaults;
+
+use std::rc::Rc;
+
+use gpui::{App, Global, KeyBinding, KeyBindingContextPredicate};
+
+pub use defaults::{Os, default_bindings};
+
+/// Copie de tous les bindings (gpui-kit + défauts Nyris) : `clear_key_bindings` vide tout, y
+/// compris les raccourcis internes des composants, il faut donc les remettre à chaque rechargement.
+// Lu par le rechargement de `keybindings.json` (tâche 3).
+#[allow(dead_code)]
+pub struct KeymapBase(Vec<KeyBinding>);
+
+impl Global for KeymapBase {}
+
+/// Lie les raccourcis par défaut de l'OS courant, puis prend la copie de base.
+/// À appeler après `nyris_ui::init` (donc `gpui_kit::init`), avant `set_menus`.
+pub fn install_defaults(cx: &mut App) {
+    // `KeyBinding::new` veut un type d'action concret ; `load` prend un `Box<dyn Action>`.
+    // Les frappes et contextes sont des littéraux du code : `expect` ne peut échouer que sur
+    // une faute de frappe de notre part, que les tests de `defaults` attrapent.
+    let bindings: Vec<KeyBinding> = default_bindings(Os::current())
+        .into_iter()
+        .map(|(keys, action, context)| {
+            let context = context.map(|c| {
+                Rc::new(KeyBindingContextPredicate::parse(c).expect("contexte par défaut valide"))
+            });
+            KeyBinding::load(keys, action, context, false, None, cx)
+                .expect("raccourci par défaut valide")
+        })
+        .collect();
+    cx.bind_keys(bindings);
+    let base = cx.key_bindings().borrow().bindings().cloned().collect();
+    cx.set_global(KeymapBase(base));
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::commands::OpenPalette;
+
+    #[gpui::test]
+    fn defaults_install_without_panic(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            install_defaults(cx);
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            assert!(
+                keymap.bindings_for_action(&OpenPalette).next().is_some(),
+                "OpenPalette non liée"
+            );
+            // Les raccourcis internes de gpui-kit sont toujours là et dans la copie de base.
+            let base = cx.global::<KeymapBase>();
+            assert!(base.0.len() > default_bindings(Os::current()).len());
+            assert!(base.0.len() == keymap.bindings().len());
+            assert!(
+                keymap
+                    .bindings()
+                    .any(|b| b.action().name().starts_with("input::")),
+                "aucun binding input:: de gpui-kit"
+            );
+        });
+    }
+}

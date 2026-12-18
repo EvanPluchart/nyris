@@ -1,24 +1,12 @@
-//! Actions de l'app, raccourcis par défaut et barre de menus.
+//! Barre de menus et réglages en mémoire.
 
 use std::path::PathBuf;
 
-use gpui::{App, Global, KeyBinding, Menu, MenuItem, actions};
+use gpui::{App, Global, Menu, MenuItem};
 use nyris_ui::ThemeChoice;
 
+use crate::commands::{CloseWindow, Quit, ThemeDark, ThemeLight, ThemeSystem};
 use crate::settings::{self, Settings};
-
-// J1b les reprendra dans son registre de commandes.
-actions!(
-    nyris,
-    [
-        Quit,
-        CloseWindow,
-        RetryDaemon,
-        ThemeSystem,
-        ThemeLight,
-        ThemeDark
-    ]
-);
 
 /// Réglages en mémoire. `path` vaut `None` quand le fichier était invalide : on ne l'écrase pas.
 pub struct AppSettings {
@@ -28,7 +16,7 @@ pub struct AppSettings {
 
 impl Global for AppSettings {}
 
-/// Actions globales, raccourcis par défaut, puis menus (qui lisent les raccourcis liés).
+/// Actions globales, puis menus (qui lisent les raccourcis déjà liés par `keymap::install_defaults`).
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &CloseWindow, cx| {
@@ -42,23 +30,6 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ThemeLight, cx| choose_theme(ThemeChoice::Light, cx));
     cx.on_action(|_: &ThemeDark, cx| choose_theme(ThemeChoice::Dark, cx));
 
-    // `KeyBinding::new` ne comprend pas `secondary-` : une chaîne littérale par OS.
-    let quit = if cfg!(target_os = "macos") {
-        "cmd-q"
-    } else if cfg!(target_os = "windows") {
-        "alt-f4"
-    } else {
-        "ctrl-q"
-    };
-    let close = if cfg!(target_os = "macos") {
-        "cmd-w"
-    } else {
-        "ctrl-w"
-    };
-    cx.bind_keys([
-        KeyBinding::new(quit, Quit, None),
-        KeyBinding::new(close, CloseWindow, None),
-    ]);
     set_menus(cx);
 }
 

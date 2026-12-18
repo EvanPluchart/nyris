@@ -16,9 +16,9 @@ use nyris_runtime::Paths;
 use nyris_runtime::client::ensure_daemon;
 use tokio::time::timeout;
 
+use crate::commands::RetryDaemon;
 use crate::daemon_state::{DaemonState, after_close, status_label};
 use crate::gpui_tokio::Tokio;
-use crate::menus::RetryDaemon;
 
 /// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
