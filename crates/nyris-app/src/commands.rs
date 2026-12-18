@@ -22,8 +22,6 @@ actions!(
 );
 
 /// Une action et ses libellés, source de vérité de la palette et de l'éditeur de raccourcis.
-// Lu à partir de la palette (tâche 4) et de l'éditeur de raccourcis (tâche 5).
-#[allow(dead_code)]
 pub struct CommandInfo {
     pub action: Box<dyn Action>,
     pub label: &'static str,
@@ -31,7 +29,6 @@ pub struct CommandInfo {
     pub keywords: &'static [&'static str],
 }
 
-#[allow(dead_code)]
 pub fn commands() -> Vec<CommandInfo> {
     fn command<A: Action>(
         action: A,

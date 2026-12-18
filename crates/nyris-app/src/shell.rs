@@ -16,9 +16,10 @@ use nyris_runtime::Paths;
 use nyris_runtime::client::ensure_daemon;
 use tokio::time::timeout;
 
-use crate::commands::RetryDaemon;
+use crate::commands::{OpenPalette, RetryDaemon};
 use crate::daemon_state::{DaemonState, after_close, status_label};
 use crate::gpui_tokio::Tokio;
+use crate::palette::open_palette;
 
 /// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,6 +44,13 @@ impl Shell {
         };
         shell.connect(cx);
         shell
+    }
+
+    /// « Réessayer » (bouton ou action) : le bouton quitte l'arbre une fois cliqué, et le focus
+    /// avec lui ; on le rend à la coquille pour que ses actions (palette…) restent accessibles.
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.connect(cx);
     }
 
     /// Démarre le démon au besoin, lit son état, puis garde la connexion jusqu'à sa fermeture.
@@ -126,7 +134,7 @@ impl Shell {
                         .ghost()
                         .xsmall()
                         .flex_shrink_0()
-                        .on_click(cx.listener(|shell, _, _, cx| shell.connect(cx))),
+                        .on_click(cx.listener(|shell, _, window, cx| shell.retry(window, cx))),
                 )
             })
     }
@@ -144,8 +152,10 @@ impl Render for Shell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
+            .key_context("Workspace")
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|shell, _: &RetryDaemon, _, cx| shell.connect(cx)))
+            .on_action(cx.listener(|shell, _: &RetryDaemon, window, cx| shell.retry(window, cx)))
+            .on_action(cx.listener(|_, _: &OpenPalette, window, cx| open_palette(window, cx)))
             .child(title_bar(cx))
             .child(
                 h_flex()
