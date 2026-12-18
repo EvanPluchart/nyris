@@ -92,28 +92,6 @@ impl Persist {
     }
 }
 
-/// Premier code de sortie de `term` : noté en base, puis publié.
-fn exited(
-    db: Option<&Mutex<Db>>,
-    events: &broadcast::Sender<v1::Event>,
-    term: &Terminal,
-    code: Option<i32>,
-) {
-    if term.mark_exited(code) {
-        // En base avant l'accusé `exit_seen` (le thread l'envoie ensuite) : un démon relancé ne
-        // relancera jamais un terminal sorti.
-        if let Some(db) = db {
-            logged("sortie", &term.id, lock(db).terminal_exited(&term.id, code));
-        }
-        let exited = v1::TerminalExited {
-            terminal_id: term.id.clone(),
-            code,
-        };
-        let kind = event::Kind::TerminalExited(exited);
-        let _ = events.send(v1::Event { kind: Some(kind) });
-    }
-}
-
 /// Une écriture en base qui échoue est tracée : le terminal continue, sa persistance est dégradée.
 fn logged(what: &str, id: &str, result: rusqlite::Result<()>) {
     if let Err(e) = result {
@@ -357,11 +335,6 @@ impl Terminals {
         shell::command(argv, env, login_env, integration)
     }
 
-    fn exited(&self, term: &Terminal, code: Option<i32>) {
-        let db = self.persist.as_ref().map(|p| &*p.db);
-        exited(db, &self.out.events, term, code);
-    }
-
     /// Persistance neuve du terminal `id` (dossier créé) ; `None` sans persistance possible.
     fn new_store(&self, id: &str) -> Option<Store> {
         let dir = self.persist.as_ref()?.dir_of(id)?;
@@ -530,8 +503,6 @@ impl Terminals {
             cols: cols.into(),
             rows: rows.into(),
         };
-        let events = self.out.events.clone();
-        let db = self.persist.as_ref().map(|p| p.db.clone());
         tokio::spawn(async move {
             match client.spawn(spawn).await {
                 Ok(pid) => {
@@ -540,7 +511,7 @@ impl Terminals {
                 }
                 Err(e) => {
                     tracing::warn!(pty_id = term.id, error = %e, "shell non relancé");
-                    exited(db.as_deref(), &events, &term, None);
+                    term.send(Cmd::Exited(None));
                 }
             }
         });
@@ -601,8 +572,8 @@ impl Terminals {
                 .iter()
                 .any(|e| matches!(e, PtyEvent::Exit { pty_id, .. } if pty_id == id))
         };
-        // Vivants pour nous, absents de la liste : sortis, code inconnu. Sauf si leur vraie sortie
-        // attend en file.
+        // Vivants pour nous, absents de la liste : sortis, code inconnu (rien d'eux en file). Sauf si
+        // leur vraie sortie attend en file.
         let vanished: Vec<Arc<Terminal>> = self
             .map()
             .values()
@@ -611,7 +582,7 @@ impl Terminals {
             .cloned()
             .collect();
         for term in vanished {
-            self.exited(&term, None);
+            term.send(Cmd::Exited(None));
         }
         // Restaurés au démarrage : PTY absent, la machine a redémarré.
         let reborn: Vec<Arc<Terminal>> = self
@@ -625,11 +596,12 @@ impl Terminals {
         }
         for pty in ptys {
             if pty.exited {
-                if let Some(term) = self.get(&pty.pty_id) {
-                    self.exited(&term, Some(pty.exit_code));
+                // Connu : son `Exit` est déjà en file (l'hôte l'envoie avant de répondre à `List`),
+                // derrière ses dernières données ; son terminal l'accusera une fois tout journalisé.
+                // Inconnu : sans cet accusé, l'hôte le garde et ne se retire jamais.
+                if self.get(&pty.pty_id).is_none() {
+                    let _ = client.ack(&pty.pty_id, pty.next_offset, true).await;
                 }
-                // Sorti, connu ou non : sans cet accusé, l'hôte le garde et ne se retire jamais.
-                let _ = client.ack(&pty.pty_id, pty.next_offset, true).await;
                 continue;
             }
             let size = size(pty.cols, pty.rows);
@@ -673,14 +645,14 @@ impl Terminals {
                 signal,
             } => {
                 tracing::info!(pty_id, ?code, ?signal, "PTY sorti");
-                // Inconnu : son accusé part avec la réponse à `List`.
-                if let Some(term) = self.get(&pty_id) {
-                    self.exited(&term, code);
-                    // Accusé par l'émulateur une fois ses octets traités ; à sa place s'il est en panne.
-                    if !term.send(Cmd::Exited) {
-                        let end = term.meta().accepted;
-                        let _ = client.ack(&pty_id, end, true).await;
-                    }
+                // Inconnu : son accusé part avec la réponse à `List`. Connu : son terminal note la
+                // sortie et l'accuse une fois ses octets traités ; à sa place s'il est en panne (sortie
+                // déjà notée).
+                if let Some(term) = self.get(&pty_id)
+                    && !term.send(Cmd::Exited(code))
+                {
+                    let end = term.meta().accepted;
+                    let _ = client.ack(&pty_id, end, true).await;
                 }
             }
             PtyEvent::Lost => return false,
@@ -1364,7 +1336,7 @@ mod tests {
                 *offset += len;
             }
             if round == 5 {
-                terminals.exited(&terms[3], Some(7));
+                terms[3].send(Cmd::Exited(Some(7)));
             }
             round += 1;
             sleep(Duration::from_millis(10)).await;
@@ -1438,7 +1410,7 @@ mod tests {
                 offset += len;
             }
             if i == 50_000 {
-                terminals.exited(&term, Some(0));
+                term.send(Cmd::Exited(Some(0)));
             }
         }
         until("octets traités", || term.pending() == 0).await;
@@ -1477,6 +1449,30 @@ mod tests {
         let written = writes() - writes_before;
         let budget = elapsed.as_secs() as usize + 3;
         assert!(written <= budget, "{written} écritures en {elapsed:?}");
+    }
+
+    /// `Exit` lu derrière un flot d'octets : `TerminalExited` (et la sortie en base) ne part qu'une fois
+    /// tous les octets d'avant traités.
+    #[tokio::test]
+    async fn exit_waits_for_queued_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, _dir) = persisted(home.path());
+        let id = uuid::Uuid::now_v7().to_string();
+        lock(&db).terminal_insert(&id, "", false).unwrap();
+        let mut events = terminals.events();
+        let term = add(&terminals, &id);
+        for i in 0..128 {
+            accept_bytes(&term, i * 65536, vec![b'x'; 65536]);
+        }
+        assert!(term.send(Cmd::Exited(Some(0))));
+        loop {
+            let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
+            if let Some(event::Kind::TerminalExited(_)) = event.kind {
+                break;
+            }
+        }
+        assert_eq!(term.pending(), 0, "sortie publiée avant les octets en file");
+        assert!(lock(&db).terminals().unwrap()[0].exited);
     }
 
     /// Oublier un terminal dont le thread est déjà arrêté (panne) supprime quand même son dossier.

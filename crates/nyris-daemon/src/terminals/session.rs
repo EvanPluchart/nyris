@@ -99,8 +99,9 @@ pub(super) struct Meta {
 pub(super) enum Cmd {
     /// Octets du PTY et offset de leur fin.
     Data(Vec<u8>, u64),
-    /// `Exit` lu après toutes les données : l'accuser avec la fin du flux.
-    Exited,
+    /// `Exit` du PTY (code `None` : inconnu), derrière ses dernières données : noté en base, publié,
+    /// puis accusé avec la fin du flux, une fois tout ce qui le précède traité et journalisé.
+    Exited(Option<i32>),
     /// PTY disparu (redémarrage de la machine) : séparateur après l'historique, puis un flux neuf qui
     /// repart de l'offset 0 (point de reprise à 0, journal vidé), pour le shell relancé.
     Reborn(String),
@@ -354,15 +355,6 @@ impl Terminal {
         self.generation.clone()
     }
 
-    /// Premier code de sortie gardé ; `true` s'il est nouveau.
-    pub fn mark_exited(&self, code: Option<i32>) -> bool {
-        let mut meta = self.meta();
-        meta.exit.is_none() && {
-            meta.exit = Some(code);
-            true
-        }
-    }
-
     async fn ask<T>(&self, read: impl FnOnce(oneshot::Sender<T>) -> Read) -> Option<T> {
         let (tx, rx) = oneshot::channel();
         self.reads
@@ -519,8 +511,9 @@ impl Session {
                     self.marks(&data);
                     self.feed(&data, end);
                 }
-                Some(Cmd::Exited) => {
+                Some(Cmd::Exited(code)) => {
                     self.save_cwd(true);
+                    self.note_exit(code);
                     self.exited = true;
                     self.publish_ack();
                 }
@@ -699,6 +692,27 @@ impl Session {
             &self.id,
             db.terminal_set_cwd(&self.id, &cwd),
         );
+    }
+
+    /// Premier code de sortie : noté (métadonnées, puis base : un démon relancé ne relancera jamais un
+    /// terminal sorti), puis publié.
+    fn note_exit(&self, code: Option<i32>) {
+        {
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            if meta.exit.is_some() {
+                return;
+            }
+            meta.exit = Some(code);
+        }
+        if let Some(db) = &self.db {
+            let db = db.lock().unwrap_or_else(|e| e.into_inner());
+            logged("sortie", &self.id, db.terminal_exited(&self.id, code));
+        }
+        let exited = v1::TerminalExited {
+            terminal_id: self.id.clone(),
+            code,
+        };
+        let _ = self.events.send(event(event::Kind::TerminalExited(exited)));
     }
 
     /// Accusé au pty-host : seulement ce qui est à la fois journalisé et traité ; `exit_seen` une fois
@@ -942,27 +956,8 @@ impl Drop for Session {
             return;
         }
         tracing::error!(pty_id = self.id, "émulateur en panne : terminal fermé");
-        let first = {
-            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-            meta.exit.is_none() && {
-                meta.exit = Some(None);
-                true
-            }
-        };
-        if first {
-            // En base : le terminal en panne n'est pas restauré (et rejoué) au démarrage suivant.
-            if let Some(db) = &self.db {
-                let db = db.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(e) = db.terminal_exited(&self.id, None) {
-                    tracing::error!(pty_id = self.id, error = %e, "base : sortie");
-                }
-            }
-            let exited = v1::TerminalExited {
-                terminal_id: self.id.clone(),
-                code: None,
-            };
-            let _ = self.events.send(event(event::Kind::TerminalExited(exited)));
-        }
+        // En base : le terminal en panne n'est pas restauré (et rejoué) au démarrage suivant.
+        self.note_exit(None);
         let _ = self.ops.try_send(Op::Kill);
     }
 }
