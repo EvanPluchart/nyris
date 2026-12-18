@@ -57,7 +57,8 @@ fn context_bindings<'a>(
 ) -> Option<&'a mut Map<String, Value>> {
     let entry = entry.as_object_mut()?;
     let entry_context = match entry.get("context") {
-        None => None,
+        // `"context": null` vaut « global » pour le chargeur (`file::parse`) : même règle ici.
+        None | Some(Value::Null) => None,
         Some(Value::String(context)) => Some(context.as_str()),
         Some(_) => return None,
     };
@@ -76,6 +77,9 @@ fn wanted_keys(keys: &str) -> Result<Vec<String>, EditError> {
 }
 
 /// Donne l'action `action` (`None` = `null`, désactive) à `keys` pour `context`.
+///
+/// Une clé déjà présente garde son écriture ; une nouvelle clé est écrite telle que passée : l'appelant
+/// doit fournir des frappes gpui valides (la tâche 6 les vérifie avec `Keystroke::parse_with_os`).
 pub fn set_binding(
     doc: &mut Value,
     context: Option<&str>,
@@ -244,6 +248,50 @@ mod tests {
             doc,
             json!([{ "bindings": { "cmd-k": "a::Three" } }, { "bindings": { "cmd-k": "a::Three" } }])
         );
+    }
+
+    #[test]
+    fn set_writes_a_chord_as_given() {
+        let mut doc = json!([]);
+        set_binding(&mut doc, Some("Workspace"), "cmd-k cmd-t", Some("a::One")).unwrap();
+        // Retrouvé malgré une autre écriture des modificateurs et des espaces en trop.
+        set_binding(&mut doc, Some("Workspace"), "cmd-k  Cmd-t", Some("a::Two")).unwrap();
+        // Une frappe seule n'est pas le chord : clé distincte.
+        set_binding(&mut doc, Some("Workspace"), "cmd-k", Some("a::Three")).unwrap();
+        assert_eq!(
+            doc,
+            json!([{
+                "context": "Workspace",
+                "bindings": { "cmd-k cmd-t": "a::Two", "cmd-k": "a::Three" }
+            }])
+        );
+    }
+
+    #[test]
+    fn null_context_is_global() {
+        // Le chargeur lit `"context": null` comme global : l'éditeur aussi.
+        let mut doc = json!([
+            { "bindings": { "f6": "a::One" } },
+            { "context": null, "bindings": { "f6": "a::Two", "cmd-k": "a::Three" } }
+        ]);
+        // Les deux entrées globales sont mises à jour : celle du null-context gagnait, sinon.
+        set_binding(&mut doc, None, "f6", Some("a::New")).unwrap();
+        assert_eq!(
+            doc,
+            json!([
+                { "bindings": { "f6": "a::New" } },
+                { "context": null, "bindings": { "f6": "a::New", "cmd-k": "a::Three" } }
+            ])
+        );
+        // Une clé absente est ajoutée à la première entrée globale, pas à une entrée à contexte.
+        set_binding(&mut doc, None, "cmd-j", Some("a::J")).unwrap();
+        assert_eq!(doc[0]["bindings"]["cmd-j"], "a::J");
+        assert_eq!(doc.as_array().unwrap().len(), 2);
+        // `remove` voit aussi l'entrée null-context.
+        assert!(remove_binding(&mut doc, None, "cmd-k").unwrap());
+        assert_eq!(doc[1]["bindings"], json!({ "f6": "a::New" }));
+        // Et un contexte nommé ne la touche pas.
+        assert!(!remove_binding(&mut doc, Some("Workspace"), "f6").unwrap());
     }
 
     #[test]
