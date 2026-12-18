@@ -29,15 +29,15 @@ mod shell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nyris_protocol::v1::{self, ClientKind, Envelope, event, response};
 use nyris_runtime::Paths;
 use nyris_term::{DEFAULT_SCROLLBACK, Emulator, ReplyPalette};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, timeout_at};
 
 use crate::db::Db;
 use crate::pty_host::{PtyEvent, PtyHostClient};
@@ -72,6 +72,14 @@ type Host = Option<Arc<PtyHostClient>>;
 type Streams = Arc<Mutex<HashMap<(u64, u64), Option<AbortHandle>>>>;
 /// Rendu d'un client : palette et taille de cellule en pixels.
 type ClientInfo = (ReplyPalette, (u16, u16));
+
+/// Environnement du shell de connexion, résolu une fois au démarrage du démon.
+enum LoginEnv {
+    Pending,
+    Resolved(Arc<Vec<(String, String)>>),
+    /// Délai dépassé, shell en échec, `NYRIS_LOGIN_ENV=0` ou Windows : repli sur celui du démon.
+    Failed,
+}
 
 /// Où vivent les terminaux connus : la base et `terminals_dir()`.
 struct Persist {
@@ -112,8 +120,10 @@ pub(crate) struct Terminals {
     integration: Option<shell::Integration>,
     /// `settings.json`, relu à chaque terminal : le réglage vaut dès le terminal suivant.
     settings: PathBuf,
-    /// Environnement du shell de connexion, une fois résolu ; avant, celui du démon.
-    login_env: OnceLock<Vec<(String, String)>>,
+    /// Environnement du shell de connexion, attendu par chaque terminal jusqu'à `login_deadline`.
+    login_env: watch::Receiver<LoginEnv>,
+    /// `LOGIN_ENV_TIMEOUT` après le démarrage du démon.
+    login_deadline: tokio::time::Instant,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -198,6 +208,27 @@ pub(crate) fn start(
     let (host_tx, host) = watch::channel(None);
     let (events, _) = broadcast::channel(EVENTS);
     let (reap, mut reaped) = mpsc::unbounded_channel();
+    let (login_tx, login) = watch::channel(LoginEnv::Pending);
+    // `NYRIS_LOGIN_ENV=0` (tests, `.cargo/config.toml`) : pas de shell de connexion lancé.
+    if std::env::var_os("NYRIS_LOGIN_ENV").is_some_and(|v| v == "0") {
+        login_tx.send_replace(LoginEnv::Failed);
+    } else {
+        tokio::spawn(async move {
+            let shell = shell::default_shell();
+            let resolved = login_env::resolve_login_env(&shell, LOGIN_ENV_TIMEOUT).await;
+            login_tx.send_replace(match resolved {
+                Some(env) => {
+                    tracing::info!(
+                        shell = shell[0],
+                        vars = env.len(),
+                        "environnement de connexion résolu"
+                    );
+                    LoginEnv::Resolved(Arc::new(env))
+                }
+                None => LoginEnv::Failed,
+            });
+        });
+    }
     let dir = paths.terminals_dir();
     if let Err(e) = crate::private::dir(&dir) {
         tracing::error!(dir = %dir.display(), error = %e, "dossier des terminaux");
@@ -223,23 +254,9 @@ pub(crate) fn start(
             )
             .ok(),
         settings: paths.settings_path(),
-        login_env: OnceLock::new(),
+        login_env: login,
+        login_deadline: tokio::time::Instant::now() + LOGIN_ENV_TIMEOUT,
     });
-    // `NYRIS_LOGIN_ENV=0` (tests, `.cargo/config.toml`) : pas de shell de connexion lancé.
-    if std::env::var_os("NYRIS_LOGIN_ENV").is_none_or(|v| v != "0") {
-        let terminals = terminals.clone();
-        tokio::spawn(async move {
-            let shell = shell::default_shell();
-            if let Some(env) = login_env::resolve_login_env(&shell, LOGIN_ENV_TIMEOUT).await {
-                tracing::info!(
-                    shell = shell[0],
-                    vars = env.len(),
-                    "environnement de connexion résolu"
-                );
-                let _ = terminals.login_env.set(env);
-            }
-        });
-    }
     // Terminaux tués à la demande, oubliés une fois leur sortie accusée (`session::acks`).
     let weak = Arc::downgrade(&terminals);
     tokio::spawn(async move {
@@ -337,14 +354,31 @@ impl Terminals {
     }
 
     /// Commande et environnement d'un terminal (`argv` vide : shell par défaut, avec l'intégration si
-    /// le réglage la permet).
-    fn command(&self, argv: Vec<String>, env: Vec<String>) -> (Vec<String>, Vec<String>) {
+    /// le réglage la permet), une fois l'environnement de connexion résolu ou en échec : attendu au
+    /// plus jusqu'à `LOGIN_ENV_TIMEOUT` après le démarrage du démon, celui du démon à défaut.
+    fn command(
+        &self,
+        argv: Vec<String>,
+        env: Vec<String>,
+    ) -> impl Future<Output = (Vec<String>, Vec<String>)> + Send + 'static {
         let integration = self
             .integration
-            .as_ref()
+            .clone()
             .filter(|_| argv.is_empty() && shell::integration_enabled(&self.settings));
-        let login_env = self.login_env.get().map(Vec::as_slice);
-        shell::command(argv, env, login_env, integration)
+        let mut login = self.login_env.clone();
+        let deadline = self.login_deadline;
+        async move {
+            let settled = |e: &LoginEnv| !matches!(e, LoginEnv::Pending);
+            let login_env = match timeout_at(deadline, login.wait_for(settled)).await {
+                Ok(Ok(env)) => match &*env {
+                    LoginEnv::Resolved(env) => Some(env.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let login_env = login_env.as_deref().map(Vec::as_slice);
+            shell::command(argv, env, login_env, integration.as_ref())
+        }
     }
 
     /// Persistance neuve du terminal `id` (dossier créé) ; `None` sans persistance possible.
@@ -484,21 +518,19 @@ impl Terminals {
     }
 
     /// PTY disparu avec la machine : séparateur, puis un shell neuf dans le même dossier, sous le même
-    /// identifiant (tâche à part : `follow` n'attend jamais une réponse du pty-host).
+    /// identifiant (tâche à part : `follow` n'attend ni une réponse du pty-host, ni l'environnement de
+    /// connexion).
     fn reborn(&self, term: Arc<Terminal>) {
-        let Some(client) = self.host.borrow().clone() else {
-            return;
-        };
-        let (cols, rows) = {
+        {
             let mut meta = term.meta();
             // Le flux du nouveau PTY repart de 0 ; `Reborn` part avant ses octets.
             meta.accepted = 0;
             // Shell neuf : ni invite ni OSC 7 encore.
             meta.shell_ready = false;
             meta.cwd_reported = false;
-            (meta.cols, meta.rows)
-        };
-        term.send(Cmd::Reborn(restore::separator()));
+        }
+        let (reset_tx, reset) = oneshot::channel();
+        term.send(Cmd::Reborn(restore::separator(), reset_tx));
         let cwd = term.meta().cwd.clone();
         // Venu de la base (OSC 7 d'une session précédente) : vérifié avant tout accès au disque.
         let cwd = if osc::valid_cwd(&cwd) && std::path::Path::new(&cwd).is_dir() {
@@ -506,17 +538,36 @@ impl Terminals {
         } else {
             home_dir()
         };
-        let (argv, env) = self.command(Vec::new(), Vec::new());
-        let spawn = v1::Spawn {
-            pty_id: term.id.clone(),
-            argv,
-            cwd,
-            env,
-            cols: cols.into(),
-            rows: rows.into(),
-        };
+        let command = self.command(Vec::new(), Vec::new());
+        let host = self.host.clone();
         tokio::spawn(async move {
-            match client.spawn(spawn).await {
+            // Le nouveau PTY porte le même identifiant : avant lui, l'accusé de l'ancien flux est remis
+            // à zéro, et celui qui était peut-être en route est parti. Thread arrêté : terminal fermé.
+            if reset.await.is_err() {
+                return;
+            }
+            drop(term.acks_turn.lock().await);
+            let (argv, env) = command.await;
+            // Taille du moment : un pilote a pu redimensionner pendant l'attente.
+            let (cols, rows) = {
+                let meta = term.meta();
+                (meta.cols, meta.rows)
+            };
+            let spawn = v1::Spawn {
+                pty_id: term.id.clone(),
+                argv,
+                cwd,
+                env,
+                cols: cols.into(),
+                rows: rows.into(),
+            };
+            // Connexion du moment, après l'attente.
+            let client = host.borrow().clone();
+            let spawned = match client {
+                Some(client) => client.spawn(spawn).await,
+                None => Err(io::Error::other("pty-host injoignable")),
+            };
+            match spawned {
                 Ok(pid) => {
                     tracing::info!(pty_id = term.id, pid, "shell relancé après redémarrage");
                     term.meta().pid = pid;
@@ -681,6 +732,8 @@ impl Terminals {
     }
 
     pub(crate) async fn create(&self, req: v1::TerminalCreate) -> Result<String, v1::Error> {
+        // Attentes d'abord : rien n'est encore créé si le demandeur part pendant l'une d'elles.
+        let (argv, env) = self.command(req.argv, req.env).await;
         let client = self.wait_host().await?;
         let id = uuid::Uuid::now_v7().to_string();
         let (cols, rows) = size(
@@ -697,7 +750,6 @@ impl Terminals {
                 .terminal_insert(&id, &cwd, req.background)
                 .map_err(|e| error("db", e.to_string()))?;
         }
-        let (argv, env) = self.command(req.argv, req.env);
         let emu = Emulator::new(cols, rows, DEFAULT_SCROLLBACK);
         let store = self.new_store(&id);
         let started = Terminal::start(
@@ -1039,7 +1091,8 @@ mod tests {
             streams: Arc::default(),
             integration: None,
             settings: PathBuf::new(),
-            login_env: OnceLock::new(),
+            login_env: watch::channel(LoginEnv::Failed).1,
+            login_deadline: tokio::time::Instant::now(),
         };
         (terminals, host_tx)
     }

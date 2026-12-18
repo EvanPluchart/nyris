@@ -127,6 +127,7 @@ fn lookup<'a>(env: &'a [String], key: &str) -> Option<&'a str> {
 }
 
 /// Scripts d'intégration écrits sur le disque.
+#[derive(Clone)]
 pub(crate) struct Integration {
     root: PathBuf,
 }

@@ -401,42 +401,35 @@ async fn user_rc_still_loaded() {
     assert_eq!(home.report().await, expected);
 }
 
-/// L'environnement du shell de connexion (ici posé par `.zprofile`) arrive à tous les terminaux, même
-/// à un `sh -c` qui ne lit aucun fichier, une fois résolu en arrière-plan ; le bruit des fichiers de
-/// l'utilisateur n'y entre pas, ni l'environnement propre au démon (`NYRIS_TEST_LEAK`).
+/// L'environnement du shell de connexion (ici posé par `.zprofile`, lent à le donner) arrive à tous
+/// les terminaux, même à un `sh -c` qui ne lit aucun fichier, et dès le premier, créé juste après le
+/// démarrage du démon : la création l'attend. Le bruit des fichiers de l'utilisateur n'y entre pas, ni
+/// l'environnement propre au démon (`NYRIS_TEST_LEAK`).
 #[tokio::test]
 async fn login_env_reaches_terminals() {
     let Some(zsh) = find_shell("zsh") else {
         eprintln!("zsh absent du PATH : test ignoré");
         return;
     };
-    let files = [(".zshrc", ZSHRC), (".zprofile", ZPROFILE)];
+    let zprofile = format!("sleep 1\n{ZPROFILE}");
+    let files = [(".zshrc", ZSHRC), (".zprofile", zprofile.as_str())];
     let home = Home::launch(&zsh, &files, None, true).await;
     let conn = home.conn().await;
     let script = "printf '%s/%s/%s\\n' \"${NYRIS_TEST_PROFILE-}\" \"${NYRIS_TEST_LEAK-absent}\" \"${PWD-}\" > \"$HOME/rapport.txt\"";
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let _ = std::fs::remove_file(home.home.join("rapport.txt"));
-        let create = v1::TerminalCreate {
-            argv: vec!["sh".into(), "-c".into(), script.into()],
-            cwd: home.home.to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        conn.terminal_create(create).await.unwrap();
-        let report = home.report().await;
-        if let Some(rest) = report.strip_prefix("zprofile/") {
-            let (leak, pwd) = rest.split_once('/').unwrap();
-            assert_eq!(leak, "absent", "environnement du démon transmis : {report}");
-            // `PWD` du shell résolu jamais repris : celui du terminal.
-            assert!(same_dir(pwd, &home.home), "{report}");
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "environnement de connexion jamais vu : {report}"
-        );
-        sleep(Duration::from_millis(500)).await;
-    }
+    let create = v1::TerminalCreate {
+        argv: vec!["sh".into(), "-c".into(), script.into()],
+        cwd: home.home.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    conn.terminal_create(create).await.unwrap();
+    let report = home.report().await;
+    let rest = report
+        .strip_prefix("zprofile/")
+        .unwrap_or_else(|| panic!("environnement de connexion absent : {report}"));
+    let (leak, pwd) = rest.split_once('/').unwrap();
+    assert_eq!(leak, "absent", "environnement du démon transmis : {report}");
+    // `PWD` du shell résolu jamais repris : celui du terminal.
+    assert!(same_dir(pwd, &home.home), "{report}");
 }
 
 /// Intégration désactivée dans les réglages : aucun repère, et le dossier courant vient de
@@ -491,26 +484,13 @@ async fn login_env_keeps_user_zdotdir() {
     let home = Home::launch_in(dir, &zsh, &files, None, true, &extra).await;
     let conn = home.conn().await;
     let script = "printf '%s/%s/%s\\n' \"${NYRIS_TEST_PROFILE-}\" \"${NYRIS_TEST_RC-}\" \"${ZDOTDIR-}\" > \"$HOME/rapport.txt\"";
-    let deadline = Instant::now() + WAIT;
-    let report = loop {
-        let _ = std::fs::remove_file(home.home.join("rapport.txt"));
-        let create = v1::TerminalCreate {
-            argv: vec!["sh".into(), "-c".into(), script.into()],
-            cwd: home.home.to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        conn.terminal_create(create).await.unwrap();
-        let report = home.report().await;
-        // Avant la résolution : l'environnement du démon, sans `NYRIS_TEST_PROFILE`.
-        if !report.starts_with('/') {
-            break report;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "environnement de connexion jamais vu : {report}"
-        );
-        sleep(Duration::from_millis(500)).await;
+    let create = v1::TerminalCreate {
+        argv: vec!["sh".into(), "-c".into(), script.into()],
+        cwd: home.home.to_string_lossy().into_owned(),
+        ..Default::default()
     };
+    conn.terminal_create(create).await.unwrap();
+    let report = home.report().await;
     assert_eq!(report, format!("cfg/cfgrc/{}", config.display()));
 
     // Terminal zsh intégré : ses fichiers, puis son `ZDOTDIR` rendu.

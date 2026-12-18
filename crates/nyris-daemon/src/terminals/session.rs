@@ -105,8 +105,9 @@ pub(super) enum Cmd {
     /// puis accusé avec la fin du flux, une fois tout ce qui le précède traité et journalisé.
     Exited(Option<i32>),
     /// PTY disparu (redémarrage de la machine) : séparateur après l'historique, puis un flux neuf qui
-    /// repart de l'offset 0 (point de reprise à 0, journal vidé), pour le shell relancé.
-    Reborn(String),
+    /// repart de l'offset 0 (point de reprise à 0, journal vidé), pour le shell relancé. Le second
+    /// champ répond une fois l'accusé remis à zéro : plus aucun accusé de l'ancien flux n'est publié.
+    Reborn(String, oneshot::Sender<()>),
     Resize(u16, u16),
     Palette(ReplyPalette, (u16, u16)),
     /// Lectures en attente (`Read`).
@@ -161,6 +162,9 @@ pub(super) struct Terminal {
     ops: mpsc::Sender<Op>,
     /// Octets de frappe dans cette file.
     input: Arc<AtomicUsize>,
+    /// Tenu par la tâche d'accusés de la lecture d'un accusé à son envoi : le prendre attend qu'un
+    /// accusé déjà lu soit parti.
+    pub acks_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Ce qu'un terminal publie, et la connexion au pty-host du moment.
@@ -256,6 +260,7 @@ impl Terminal {
         let input = Arc::new(AtomicUsize::new(0));
         let (ops, ops_rx) = mpsc::channel(OPS);
         let (acks_tx, acks_rx) = watch::channel((accepted, false));
+        let acks_turn = Arc::new(tokio::sync::Mutex::new(()));
         tokio::spawn(write_ops(
             id.clone(),
             ops_rx,
@@ -269,6 +274,7 @@ impl Terminal {
             out.host.clone(),
             meta.clone(),
             out.reap,
+            acks_turn.clone(),
         ));
         let session = Session {
             id: id.clone(),
@@ -308,6 +314,7 @@ impl Terminal {
             generation,
             ops,
             input,
+            acks_turn,
         }))
     }
 
@@ -528,7 +535,10 @@ impl Session {
                     self.exited = true;
                     self.publish_ack();
                 }
-                Some(Cmd::Reborn(separator)) => self.reborn(&separator),
+                Some(Cmd::Reborn(separator, reset)) => {
+                    self.reborn(&separator);
+                    let _ = reset.send(());
+                }
                 Some(Cmd::Resize(cols, rows)) => {
                     self.emu.resize(cols, rows);
                     let size = self.emu.size();
@@ -1019,12 +1029,14 @@ async fn acks(
     mut host: watch::Receiver<Host>,
     meta: Arc<Mutex<Meta>>,
     reap: mpsc::UnboundedSender<String>,
+    turn: Arc<tokio::sync::Mutex<()>>,
 ) {
     loop {
         tokio::select! {
             changed = acks.changed() => if changed.is_err() { return },
             changed = host.changed() => if changed.is_err() { return },
         }
+        let _turn = turn.lock().await;
         // Déjà min(journalisé, traité) : calculé par le thread de l'émulateur (`publish_ack`).
         let (offset, exit_seen) = *acks.borrow_and_update();
         let client = host.borrow_and_update().clone();
@@ -1032,7 +1044,10 @@ async fn acks(
         if client.ack(&pty_id, offset, exit_seen).await.is_err() || !exit_seen {
             continue;
         }
-        let killed = meta.lock().unwrap_or_else(|e| e.into_inner()).kill_requested;
+        let killed = meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kill_requested;
         if killed {
             let _ = reap.send(pty_id.clone());
         }

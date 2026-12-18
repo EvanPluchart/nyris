@@ -61,9 +61,15 @@ impl Home {
 
     /// Lance le démon (le précédent doit être mort) et attend qu'il réponde.
     async fn launch_daemon(&mut self) {
+        self.launch_daemon_with(&[]).await;
+    }
+
+    /// Comme [`Home::launch_daemon`], `env` en plus dans son environnement.
+    async fn launch_daemon_with(&mut self, env: &[(&str, &str)]) {
         // Shell relancé après un redémarrage : `sh -l`, sans la configuration de l'utilisateur (son
         // `HOME` est le dossier du test).
         let child = Command::new(common::daemon_bin())
+            .envs(env.iter().copied())
             .env("NYRIS_HOME", &self.paths.data_dir)
             .env("SHELL", "/bin/sh")
             .env("HOME", &self.paths.data_dir)
@@ -429,6 +435,39 @@ async fn simulated_reboot_restores_with_separator() {
     .await;
     let listed = conn.terminal_list().await.unwrap();
     assert_eq!(listed.len(), 1, "{listed:?}");
+}
+
+/// Redémarrage simulé : le shell relancé, aussitôt la réponse à `List` reçue, attend l'environnement de
+/// connexion (ici lent : `.profile` dort 1 s) et le reçoit, jamais celui du démon (`NYRIS_TEST_LEAK`).
+#[cfg(unix)]
+#[tokio::test]
+async fn reborn_shell_gets_login_env() {
+    let login = [("NYRIS_LOGIN_ENV", "1"), ("NYRIS_TEST_LEAK", "1")];
+    let mut home = Home::new();
+    std::fs::create_dir_all(&home.paths.data_dir).unwrap();
+    std::fs::write(home.paths.data_dir.join(".profile"), "sleep 1\n").unwrap();
+    home.launch_host().await;
+    home.launch_daemon_with(&login).await;
+    let conn = home.conn().await;
+    let cwd = home.workdir("connexion");
+    let id = conn.terminal_create(create(shell(), &cwd)).await.unwrap();
+    ready(&conn, &id).await;
+    home.kill_all();
+
+    home.launch_host().await;
+    home.launch_daemon_with(&login).await;
+    let conn = home.conn().await;
+    until_alive(&conn, &id).await;
+    ready(&conn, &id).await;
+    conn.terminal_input(&id, &line("echo fuite=${NYRIS_TEST_LEAK-absente}"))
+        .await
+        .unwrap();
+    let screen = until(&conn, &id, "rapport", |l| {
+        has(l, "fuite=absente") || has(l, "fuite=1")
+    })
+    .await;
+    let screen = lines(&screen);
+    assert!(has(&screen, "fuite=absente"), "{screen:#?}");
 }
 
 /// Un terminal sorti n'est pas restauré : sa ligne et son dossier disparaissent au démarrage suivant ;
