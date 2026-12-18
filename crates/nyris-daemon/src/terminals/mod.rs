@@ -810,7 +810,8 @@ impl Terminals {
             .collect();
         for term in terms {
             match client.inspect(&term.id).await {
-                Ok(found) if !found.cwd.is_empty() => term.set_cwd(found.cwd, &self.out),
+                // Même contrôle que l'OSC 7 : un nom de dossier peut porter des caractères de contrôle.
+                Ok(found) if osc::valid_cwd(&found.cwd) => term.set_cwd(found.cwd, &self.out),
                 Ok(_) => {}
                 Err(e) => tracing::debug!(pty_id = term.id, error = %e, "inspection"),
             }

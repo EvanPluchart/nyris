@@ -107,7 +107,7 @@ async fn main() -> ExitCode {
     match run(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("nyris : {e}");
+            eprintln!("nyris : {}", printable(&e.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -253,15 +253,8 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
                 println!("{}", Value::from(items));
                 return Ok(());
             }
-            // Une ligne par terminal : identifiant, état, dossier, séparés par des tabulations.
             for t in &items {
-                let state = match (t.exited, t.exit_code) {
-                    (false, _) => "vivant".to_owned(),
-                    (true, Some(code)) => format!("sorti ({code})"),
-                    (true, None) => "sorti".to_owned(),
-                };
-                let background = if t.background { ", arrière-plan" } else { "" };
-                println!("{}\t{state}{background}\t{}", t.terminal_id, t.cwd);
+                println!("{}", list_line(t));
             }
         }
         TermCommand::Send { id, text, enter } => {
@@ -296,6 +289,36 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
         TermCommand::Kill { id } => within(REQUEST_TIMEOUT, conn.terminal_kill(&id)).await?,
     }
     Ok(())
+}
+
+/// Ligne de `term list` : identifiant, état, dossier, séparés par des tabulations.
+fn list_line(t: &v1::TerminalInfo) -> String {
+    let state = match (t.exited, t.exit_code) {
+        (false, _) => "vivant".to_owned(),
+        (true, Some(code)) => format!("sorti ({code})"),
+        (true, None) => "sorti".to_owned(),
+    };
+    let background = if t.background { ", arrière-plan" } else { "" };
+    format!(
+        "{}\t{state}{background}\t{}",
+        printable(&t.terminal_id),
+        printable(&t.cwd)
+    )
+}
+
+/// `text` aux caractères de contrôle échappés (`\u{1b}`, `\n`, `\t`…) : une chaîne venue d'un terminal
+/// (dossier par OSC 7 ou inspection, texte de l'écran) ne pilote pas le terminal de l'utilisateur et
+/// ne forge pas de ligne dans une sortie qu'un agent analyse.
+fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Disposition enregistrée ; `None` si vide. Illisible : erreur, pour ne jamais l'écraser.
@@ -385,8 +408,8 @@ fn row_text(row: &v1::Row) -> String {
             }
         }
     }
-    text.truncate(text.trim_end().len());
-    text
+    // Les cellules ne gardent pas les C0 (exécutés par l'émulateur), mais un C1 en UTF-8 s'affiche.
+    printable(text.trim_end())
 }
 
 /// Attend `request` au plus `limit` ; au-delà, elle est abandonnée avec sa connexion.
@@ -438,6 +461,22 @@ mod tests {
     }
 
     #[test]
+    fn list_line_escapes_controls() {
+        let t = v1::TerminalInfo {
+            terminal_id: "id".into(),
+            cwd: "/tmp/\x1b]0;x\x07\n\tfake".into(),
+            ..Default::default()
+        };
+        let line = list_line(&t);
+        assert_eq!(line, "id\tvivant\t/tmp/\\u{1b}]0;x\\u{7}\\n\\tfake");
+        assert!(
+            !line.chars().any(|c| c.is_control() && c != '\t'),
+            "{line:?}"
+        );
+        assert_eq!(line.matches('\t').count(), 2);
+    }
+
+    #[test]
     fn row_text_drops_wide_spacers() {
         let run = |text: &str, widths: &[u8]| v1::StyleRun {
             text: text.into(),
@@ -452,5 +491,10 @@ mod tests {
             wrapped: false,
         };
         assert_eq!(row_text(&row), "日本 e\u{301}ok");
+        let c1 = v1::Row {
+            runs: vec![run("a\u{9b}31mb", &[])],
+            wrapped: false,
+        };
+        assert_eq!(row_text(&c1), "a\\u{9b}31mb");
     }
 }
