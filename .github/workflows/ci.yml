@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, exe: "" }
+          - { os: ubuntu-24.04, exe: "" }
+          - { os: windows-latest, exe: ".exe" }
+    steps:
+      - uses: actions/checkout@v7
+
+      # Même version que `rust-toolchain.toml`.
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Dépendances système (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
+
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Build release
+        run: cargo build --workspace --release
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nyris-${{ runner.os }}
+          path: |
+            target/release/nyris${{ matrix.exe }}
+            target/release/nyris-daemon${{ matrix.exe }}
+            target/release/nyris-pty-host${{ matrix.exe }}
+            target/release/nyris-app${{ matrix.exe }}
+          if-no-files-found: error
