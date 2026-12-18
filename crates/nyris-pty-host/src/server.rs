@@ -38,7 +38,7 @@ pub enum HostError {
     #[error(transparent)]
     Paths(#[from] PathsError),
     #[error("publication du point d'accès : {0}")]
-    Publish(PublishError),
+    Publish(#[from] PublishError),
     #[error("jeton du pty-host : {0}")]
     Token(io::Error),
 }
@@ -61,7 +61,7 @@ impl Host {
             .ok_or_else(|| err("not_found", format!("PTY {id} inconnu")))
     }
 
-    /// Oublie les PTY sortis, sortie annoncée et tout accusé.
+    /// Oublie les PTY dont le client a accusé `Exit` et tous les octets.
     fn reap(&self) {
         self.sessions().retain(|_, s| !s.done());
     }
@@ -71,13 +71,20 @@ impl Host {
 /// n'est jamais supprimé ; le verrou de vie est rendu en sortant.
 pub async fn run(paths: Paths, idle: Duration) -> Result<(), HostError> {
     let endpoint = paths.pty_host_endpoint()?;
-    let mut listener = match endpoint::publish(&endpoint, &paths.pty_host_lock_path()).await {
-        Ok(listener) => listener,
-        Err(PublishError::AlreadyRunning) => return Err(HostError::AlreadyRunning),
-        Err(e) => return Err(HostError::Publish(e)),
+    let published = async {
+        let lock = endpoint::lock(&paths.pty_host_lock_path())?;
+        // Verrou en main, jeton avant socket : un client qui se connecte dès la
+        // publication ne lit jamais le jeton de l'hôte précédent.
+        let token = token::create(&paths.pty_host_token_path()).map_err(HostError::Token)?;
+        Ok((endpoint::publish_locked(&endpoint, lock).await?, token))
     };
-    // Seul le gagnant de la publication remplace le jeton.
-    let token = token::create(&paths.pty_host_token_path()).map_err(HostError::Token)?;
+    let (mut listener, token) = match published.await {
+        Ok(published) => published,
+        Err(HostError::Publish(PublishError::AlreadyRunning)) => {
+            return Err(HostError::AlreadyRunning);
+        }
+        Err(e) => return Err(e),
+    };
     let host = Arc::new(Host::default());
     let slot = Arc::new(Semaphore::new(1));
     let mut idle_since = Some(Instant::now());
@@ -164,7 +171,6 @@ async fn connection(
     for session in sessions {
         session.attach(&tx);
     }
-    host.reap();
     let writer = tokio::spawn(write_loop(writer, rx));
 
     while let Ok(Some(PtyHostFrame { kind })) = read_frame(&mut reader).await {
@@ -186,7 +192,7 @@ async fn connection(
             }
             Some(Kind::Ack(ack)) => {
                 if let Ok(session) = host.get(&ack.pty_id) {
-                    session.ack(ack.offset);
+                    session.ack(ack.offset, ack.exit_seen);
                     host.reap();
                 }
             }
@@ -203,7 +209,7 @@ async fn connection(
 
 /// Traite une requête ; `Ok(None)` si la réponse est déjà partie.
 fn handle(
-    host: &Arc<Host>,
+    host: &Host,
     id: u64,
     method: Method,
     tx: &Outbox,
@@ -214,8 +220,7 @@ fn handle(
             if host.sessions().contains_key(&spawn.pty_id) {
                 return Err(err("exists", format!("PTY {} déjà présent", spawn.pty_id)));
             }
-            let reaper = host.clone();
-            let session = session::spawn(&spawn, Box::new(move || reaper.reap()))?;
+            let session = session::spawn(&spawn)?;
             let pid = session.info().pid;
             host.sessions().insert(spawn.pty_id, session.clone());
             // `SpawnOk` avant le premier `Data`.
@@ -224,7 +229,6 @@ fn handle(
                 host_response::Result::Spawned(v1::SpawnOk { pid }),
             ));
             session.attach(tx);
-            host.reap();
             Ok(None)
         }
         Method::Write(write) => host.get(&write.pty_id)?.write(write.data).map(|()| done()),

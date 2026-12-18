@@ -45,8 +45,8 @@ struct State {
     client: Option<Outbox>,
     /// `(code, signal)` une fois l'enfant récolté et la sortie lue jusqu'au bout.
     exit: Option<(i32, i32)>,
-    /// `Exit` confié au client courant.
-    exit_sent: bool,
+    /// Le client a accusé `Exit` et tous les octets : le PTY peut être oublié.
+    exit_seen: bool,
     /// Enfant récolté par `waitpid` : son PID peut être réattribué.
     #[cfg_attr(not(unix), allow(dead_code))]
     reaped: bool,
@@ -67,20 +67,26 @@ impl Session {
             let _ = client.send(self.data(offset, data));
         }
         if let Some(exit) = state.exit {
-            state.exit_sent = client.send(self.exit_frame(exit)).is_ok();
+            let _ = client.send(self.exit_frame(exit));
         }
         state.client = Some(client.clone());
     }
 
-    pub fn ack(&self, offset: u64) {
-        self.state().retention.ack(offset);
+    /// `exit_seen` ne compte qu'une fois l'enfant sorti et pour la fin exacte
+    /// du flux : plus aucun octet ne viendra.
+    pub fn ack(&self, offset: u64, exit_seen: bool) {
+        let mut state = self.state();
+        if exit_seen && state.exit.is_some() && offset == state.retention.next() {
+            state.exit_seen = true;
+        }
+        state.retention.ack(offset);
+        drop(state);
         self.resume.notify_all();
     }
 
-    /// Sorti, sortie annoncée et tout accusé : le PTY peut être oublié.
+    /// `Exit` et tous les octets accusés par le client : le PTY peut être oublié.
     pub fn done(&self) -> bool {
-        let state = self.state();
-        state.exit_sent && state.retention.acked() == state.retention.next()
+        self.state().exit_seen
     }
 
     pub fn info(&self) -> v1::PtyInfo {
@@ -165,21 +171,20 @@ mod unix {
     }
 
     /// Lance `spawn.argv` dans un PTY neuf ; la lectrice et l'écrivain
-    /// tournent sur leurs threads. `on_exit` est appelé après la sortie.
-    pub fn spawn(
-        spawn: &v1::Spawn,
-        on_exit: Box<dyn FnOnce() + Send>,
-    ) -> Result<Arc<Session>, v1::Err> {
+    /// tournent sur leurs threads.
+    pub fn spawn(spawn: &v1::Spawn) -> Result<Arc<Session>, v1::Err> {
         let (cols, rows) = dims(spawn.cols, spawn.rows)?;
         let Some((file, args)) = spawn.argv.split_first() else {
             return Err(err("bad_request", "argv vide"));
         };
-        let env: Vec<(String, String)> = spawn
+        let env = spawn
             .env
             .iter()
-            .filter_map(|kv| kv.split_once('='))
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) => Ok((k.to_owned(), v.to_owned())),
+                None => Err(err("bad_request", format!("env sans « = » : {kv:?}"))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let spawned = spawn_unix_pty(UnixPtySpawnConfig {
             file,
             args,
@@ -201,7 +206,7 @@ mod unix {
                 retention: Retention::default(),
                 client: None,
                 exit: None,
-                exit_sent: false,
+                exit_seen: false,
                 reaped: false,
             }),
             resume: Condvar::new(),
@@ -223,7 +228,6 @@ mod unix {
                     .spawn(move || {
                         let exit = read_loop(&session, reader, child);
                         session.exited(exit);
-                        on_exit();
                     })
             });
         // ponytail: sans thread, le maître lâché avec `session` envoie SIGHUP à
@@ -297,7 +301,7 @@ mod unix {
             state.exit = Some(exit);
             state.reaped = true;
             if let Some(client) = &state.client {
-                state.exit_sent = client.send(self.exit_frame(exit)).is_ok();
+                let _ = client.send(self.exit_frame(exit));
             }
         }
     }
@@ -402,10 +406,7 @@ pub use unix::spawn;
 pub enum Pty {}
 
 #[cfg(not(unix))]
-pub fn spawn(
-    _spawn: &v1::Spawn,
-    _on_exit: Box<dyn FnOnce() + Send>,
-) -> Result<std::sync::Arc<Session>, v1::Err> {
+pub fn spawn(_spawn: &v1::Spawn) -> Result<std::sync::Arc<Session>, v1::Err> {
     Err(err(
         "unsupported",
         "PTY non pris en charge sur cette plateforme",

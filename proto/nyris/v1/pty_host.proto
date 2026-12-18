@@ -58,7 +58,9 @@ message Resize { string pty_id = 1; uint32 cols = 2; uint32 rows = 3; }
 message Kill { string pty_id = 1; int32 signal = 2; }
 message List {}
 // Le client a gardé les octets jusqu'à `offset` (exclu) : l'hôte les oublie.
-message Ack { string pty_id = 1; uint64 offset = 2; }
+// `exit_seen` avec `offset` = fin du flux : le client a lu `Exit`, l'hôte oublie
+// le PTY. Jusque-là, `Exit` est rejoué à chaque attachement et `List` le montre.
+message Ack { string pty_id = 1; uint64 offset = 2; bool exit_seen = 3; }
 
 message HostResponse {
   uint64 id = 1;

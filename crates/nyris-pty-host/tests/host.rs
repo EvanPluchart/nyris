@@ -222,8 +222,28 @@ impl Client {
         self.send(Kind::Ack(Ack {
             pty_id: pty_id.into(),
             offset,
+            exit_seen: false,
         }))
         .await;
+    }
+
+    /// Accuse `Exit` et les octets jusqu'à `offset` (fin du flux).
+    async fn ack_exit(&mut self, pty_id: &str, offset: u64) {
+        self.send(Kind::Ack(Ack {
+            pty_id: pty_id.into(),
+            offset,
+            exit_seen: true,
+        }))
+        .await;
+    }
+
+    /// Attend que `pty_id` disparaisse de `List`.
+    async fn until_forgotten(&mut self, pty_id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.list().await.iter().any(|p| p.pty_id == pty_id) {
+            assert!(Instant::now() < deadline, "PTY jamais retiré");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn event(&mut self) -> Kind {
@@ -361,27 +381,52 @@ async fn ack_releases_bytes() {
     assert_eq!(info.acked_offset, seen.len() as u64);
 
     second.write("a", b"\n").await;
-    let (_, exit) = second.until_exit("a", seen.len() as u64, true).await;
+    let (rest, exit) = second.until_exit("a", seen.len() as u64, true).await;
     assert_eq!(exit.code, 0);
-    // Sortie annoncée et tout accusé : le PTY disparaît.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !second.list().await.is_empty() {
-        assert!(Instant::now() < deadline, "PTY jamais retiré");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    // `Exit` et tout accusés : le PTY disparaît.
+    second.ack_exit("a", (seen.len() + rest.len()) as u64).await;
+    second.until_forgotten("a").await;
+}
+
+#[tokio::test]
+async fn exit_replayed_until_acknowledged() {
+    let host = Host::start(None);
+    let mut first = host.connect().await;
+    first.spawn("a", &["sh", "-c", "printf bye; exit 3"]).await;
+    // Octets accusés, `Exit` reçu mais pas accusé : le client meurt.
+    let (out, exit) = first.until_exit("a", 0, true).await;
+    assert_eq!(exit.code, 3);
+    let end = out.len() as u64;
+    drop(first);
+
+    let mut second = host.connect().await;
+    match second.event().await {
+        Kind::Exit(exit) => assert_eq!((exit.pty_id.as_str(), exit.code), ("a", 3)),
+        other => panic!("Exit rejoué attendu : {other:?}"),
     }
+    let info = second.info("a").await;
+    assert!(info.exited);
+    assert_eq!(info.exit_code, 3);
+    assert_eq!((info.acked_offset, info.next_offset), (end, end));
+
+    // Un accusé d'`Exit` qui n'atteint pas la fin du flux ne compte pas.
+    second.ack_exit("a", end.saturating_sub(1)).await;
+    assert!(second.info("a").await.exited, "accusé partiel ignoré");
+    second.ack_exit("a", end).await;
+    second.until_forgotten("a").await;
 }
 
 #[tokio::test]
 async fn cap_pauses_reading() {
     let host = Host::start(None);
     let mut first = host.connect().await;
-    first
+    let pid = first
         .spawn(
             "a",
             &[
                 "sh",
                 "-c",
-                "dd if=/dev/zero bs=1048576 count=12 2>/dev/null",
+                "exec dd if=/dev/zero bs=1048576 count=12 2>/dev/null",
             ],
         )
         .await;
@@ -404,7 +449,22 @@ async fn cap_pauses_reading() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let later = second.info("a").await;
     assert_eq!(later.next_offset, info.next_offset, "lecture non suspendue");
-    assert!(!later.exited, "dd doit attendre, bloqué");
+    // `dd` vit, bloqué en écriture (ni sorti ni zombie).
+    // SAFETY: `kill(pid, 0)` ne fait que tester l'existence du processus.
+    assert_eq!(
+        unsafe { libc::kill(pid as libc::pid_t, 0) },
+        0,
+        "dd disparu"
+    );
+    let stat = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&stat.stdout);
+    assert!(
+        !stat.trim().is_empty() && !stat.trim().starts_with('Z'),
+        "{stat:?}"
+    );
 
     // Les accusés relancent la lecture ; rien n'a été écrasé.
     let (out, exit) = second.until_exit("a", 0, true).await;
@@ -529,6 +589,26 @@ async fn unknown_request_is_refused_and_connection_stays() {
             id: 42,
             result: Some(host_response::Result::Err(err)),
         })) => assert_eq!(err.code, "unsupported"),
+        other => panic!("refus attendu : {other:?}"),
+    }
+    assert!(client.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn env_entry_without_equals_is_bad_request() {
+    let host = Host::start(None);
+    let mut client = host.connect().await;
+    let spawn = Spawn {
+        pty_id: "a".into(),
+        argv: vec!["true".into()],
+        cwd: String::new(),
+        env: vec!["PATH=/usr/bin:/bin".into(), "NOEQUALS".into()],
+        cols: 80,
+        rows: 24,
+    };
+
+    match client.request(Method::Spawn(spawn)).await {
+        host_response::Result::Err(err) => assert_eq!(err.code, "bad_request"),
         other => panic!("refus attendu : {other:?}"),
     }
     assert!(client.list().await.is_empty());

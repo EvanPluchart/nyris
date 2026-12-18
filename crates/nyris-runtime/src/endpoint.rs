@@ -133,7 +133,12 @@ fn liveness(connected: io::Result<()>) -> Liveness {
 /// si un autre processus tient déjà le verrou, ou si l'on ne peut pas prouver
 /// que le précédent est mort.
 pub async fn publish(endpoint: &Endpoint, lock_path: &Path) -> Result<Listener, PublishError> {
-    let lock = lock(lock_path)?;
+    publish_locked(endpoint, lock(lock_path)?).await
+}
+
+/// Publie le point d'accès, verrou de vie `lock` déjà pris par [`lock`] :
+/// le publieur peut préparer ce qui doit exister avant le socket (un jeton).
+pub async fn publish_locked(endpoint: &Endpoint, lock: File) -> Result<Listener, PublishError> {
     match endpoint {
         #[cfg(unix)]
         Endpoint::UnixSocket { dir, name } => unix::publish(dir, name, lock).await,
@@ -143,8 +148,9 @@ pub async fn publish(endpoint: &Endpoint, lock_path: &Path) -> Result<Listener, 
     }
 }
 
-/// Verrou de vie : libre, il prouve que l'ancien détenteur est mort.
-fn lock(path: &Path) -> Result<File, PublishError> {
+/// Prend le verrou de vie `path` : libre, il prouve que l'ancien détenteur
+/// est mort. `AlreadyRunning` s'il est tenu.
+pub fn lock(path: &Path) -> Result<File, PublishError> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
