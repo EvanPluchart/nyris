@@ -12,6 +12,19 @@ Zlib, Unicode-3.0, BSL-1.0 (`xxhash-rust`, tirée par `notify`, texte dans
 toléré pour des crates non modifiées (`option-ext`, `dwrote`, `cbindgen`, par
 exemple). Aucune dépendance GPL, LGPL ou AGPL.
 
+## `alacritty_terminal` (vendu et modifié) et `vte`
+
+- Dossier : `third_party/alacritty_terminal/`, copie de la crate `alacritty_terminal` 0.26.0 publiée sur
+  crates.io (dépôt <https://github.com/alacritty/alacritty>, commit
+  `94e7c8874e526b1e67b349d9ba30ddf81669119e`), branchée par `[patch.crates-io]`
+- Copyright Christian Duerr, Joe Wilm et les contributeurs d'Alacritty
+- Licence : Apache-2.0, texte complet dans `third_party/alacritty_terminal/LICENSE-APACHE` et
+  `LICENSES/Apache-2.0.txt`
+- Modifications : 9 lignes d'accesseurs publics ajoutées dans `src/term/mod.rs`, listées dans
+  `third_party/alacritty_terminal/PATCHES.md` ; dossier `tests/` retiré.
+- `vte` 0.15.0 (analyseur de séquences, dépendance d'`alacritty_terminal`, non copiée) : MIT ou
+  Apache-2.0, dépôt <https://github.com/alacritty/vte>.
+
 ## `gpui_tokio` (Zed Industries)
 
 - Fichier : `crates/nyris-app/src/gpui_tokio.rs`

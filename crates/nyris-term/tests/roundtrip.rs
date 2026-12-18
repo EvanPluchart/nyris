@@ -1,0 +1,535 @@
+//! Instantané → protobuf → restauration, comparé cellule par cellule au `Term` d'origine.
+//!
+//! Le corpus est généré ici, en segments complets (séquence d'échappement ou texte) : les coupes tombent
+//! entre deux segments, car l'état de l'analyseur `vte` (séquence entamée) n'est pas dans le `Term`.
+
+use std::time::Instant;
+
+use alacritty_terminal::grid::{Dimensions, Grid};
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Cell;
+use nyris_term::{Emulator, ReplyPalette, Snapshot, SnapshotError};
+
+const COLS: u16 = 80;
+const ROWS: u16 = 24;
+const HIST: usize = 1000;
+
+const PROMPT: &str = "\x1b[1;32muser@host\x1b[0m:\x1b[34m~/proj\x1b[0m$ ";
+
+/// Invite et sortie colorée (256 couleurs, couleur vraie, soulignement coloré), `é`, `日本`, emoji, accent
+/// combinant, caractère large à cheval sur le bord droit, effacement avec fond, requêtes DA et DSR ;
+/// bien plus de lignes que l'écran.
+fn shell(lines: usize) -> Vec<String> {
+    let mut s = vec!["\x1b]0;zsh\x07".to_string()];
+    for i in 0..lines {
+        s.push(PROMPT.into());
+        s.push(format!("ls -la {i}"));
+        s.push("\r\n".into());
+        s.push("\x1b[38;5;208mcafé\x1b[0m 日本 🎉 e\u{301} ".into());
+        s.push("\x1b[48;2;10;20;30mtruecolor\x1b[0m ".into());
+        s.push("\x1b[4:3m\x1b[58;2;255;0;0mundercurl\x1b[59m\x1b[24m".into());
+        s.push(format!(" line {i}\r\n"));
+        if i % 7 == 0 {
+            s.push("x".repeat(COLS as usize - 1));
+            s.push("日本 wrapped tail\r\n".into());
+            s.push("\x1b[41m".into());
+            s.push("\x1b[K".into());
+            s.push("\x1b[0m\r\n".into());
+        }
+        if i % 11 == 0 {
+            s.push("\x1b[c".into());
+            s.push("\x1b[6n".into());
+        }
+    }
+    s.push("\x1b7".into()); // DECSC dans le primaire
+    s.push(PROMPT.into());
+    s.push("vim notes.md".into());
+    s
+}
+
+/// Écran alternatif à la vim : titre poussé, modes, région, tabulations, G1 en tracé de lignes, DECSC.
+fn alt_enter() -> Vec<String> {
+    [
+        "\x1b[?1049h",
+        "\x1b[22;0;0t",
+        "\x1b]0;vim notes.md\x07",
+        "\x1b[?1h",
+        "\x1b=",
+        "\x1b[?2004h",
+        "\x1b[?1006h",
+        "\x1b[?1002h",
+        "\x1b[2 q",
+        "\x1b[H",
+        "\x1b[2J",
+        "\x1b[1;1H",
+        "\x1b[44;37m NORMAL  notes.md ",
+        "\x1b[K",
+        "\x1b[0m",
+        "\x1b[3;3H",
+        "\x1b[1;31mbold red\x1b[0m ",
+        "\x1b[7;3H",
+        "日本 é\u{301}",
+        "\x1b[2;20r",
+        "\x1b[3g",
+        "\x1b[1;5H",
+        "\x1bH",
+        "\x1b[1;13H",
+        "\x1bH",
+        "\x1b)0",
+        "\x0e",
+        "\x1b[5;10H",
+        "\x1b[33;41m",
+        "lqqk",
+        "\x1b7",
+        "\x1b[12;8H",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn alt_draw() -> Vec<String> {
+    let mut s: Vec<String> = ["xqqx", "\x0f", " after-SI", "\x1b[13;1H", "a\tb\tc\td"]
+        .map(String::from)
+        .to_vec();
+    for r in 2..20 {
+        s.push(format!("\x1b[{r};1H"));
+        s.push(format!("\x1b[34m~\x1b[0m line {r}"));
+    }
+    s.extend(
+        [
+            "\x1b[20;1H",
+            "\n",
+            "\n",
+            "\n",
+            "scrolled-in-region",
+            "\x1b8",
+            "R",
+            "\x1b[23;0;0t",
+        ]
+        .map(String::from),
+    );
+    s
+}
+
+fn alt_exit() -> Vec<String> {
+    let mut s: Vec<String> = [
+        "\x1b[r",
+        "\x1b[?1002l",
+        "\x1b[?1006l",
+        "\x1b[?2004l",
+        "\x1b[?1l",
+        "\x1b>",
+        "\x1b[?1049l",
+        "\x1b8",
+        "\r\n",
+    ]
+    .map(String::from)
+    .to_vec();
+    for i in 0..30 {
+        s.push(format!("\x1b[35mback in shell {i}\x1b[0m é日\r\n"));
+    }
+    s
+}
+
+/// Tabulations posées, région `5;20`, SO/SI, titres empilés (dont un poussé avant tout titre), modes divers.
+fn tabs_region_charset_titles() -> Vec<String> {
+    let mut s: Vec<String> = [
+        "\x1b[22t", // pousse « pas de titre »
+        "\x1b]0;one\x07",
+        "\x1b[22;0t",
+        "\x1b]2;two\x07",
+        "\x1b[3g",
+        "\x1b[1;5H",
+        "\x1bH",
+        "\x1b[1;13H",
+        "\x1bH",
+        "\x1b[1;30H",
+        "\x1bH",
+        "\x1b[2;1H",
+        "a\tb\tc\td\r\n",
+        "\x1b[5;20r",
+        "\x1b[20;1H",
+    ]
+    .map(String::from)
+    .to_vec();
+    for i in 0..8 {
+        s.push(format!("in region {i}\n"));
+    }
+    s.extend(
+        [
+            "\x1b)0",
+            "\x0e",
+            "lqqk",
+            "\x0f",
+            " ascii ",
+            "\x1b(0",
+            "tqu",
+            "\x1b(B",
+            "\x0e",
+            "\x1b[5 q",
+            "\x1b[?2004h",
+            "\x1b[?1000h",
+            "\x1b[?1006h",
+            "\x1b=",
+            "\x1b[4h",
+            "ins",
+            "\x1b[4l",
+            "\x1b[23t",
+            "\x0f",
+            "\x1b[r",
+            "\x1b[?25l",
+        ]
+        .map(String::from),
+    );
+    for i in 0..40 {
+        s.push(format!("\x1b[3{}mafter {i}\x1b[0m\ttab\r\n", i % 8));
+    }
+    s
+}
+
+fn corpus() -> Vec<(&'static str, Vec<String>)> {
+    let mut alt = shell(12);
+    alt.extend(alt_enter());
+    alt.extend(alt_draw());
+    alt.extend(alt_exit());
+    vec![
+        ("shell", shell(60)),
+        ("alt", alt),
+        ("tabs_region_charset_titles", tabs_region_charset_titles()),
+    ]
+}
+
+fn feed(emu: &mut Emulator, segments: &[String]) {
+    for seg in segments {
+        emu.feed(seg.as_bytes());
+    }
+}
+
+fn through_bytes(snapshot: &Snapshot) -> Snapshot {
+    let decoded = Snapshot::decode(&snapshot.encode()).expect("décodage");
+    assert_eq!(&decoded, snapshot, "protobuf aller-retour");
+    decoded
+}
+
+/// Égalité de cellule : caractère, couleurs, drapeaux (largeur comprise), accents, couleur de soulignement.
+fn same_cell(a: &Cell, b: &Cell) -> bool {
+    let zw = |c: &Cell| c.zerowidth().unwrap_or(&[]).to_vec();
+    (a.c, a.fg, a.bg, a.flags, zw(a), a.underline_color())
+        == (b.c, b.fg, b.bg, b.flags, zw(b), b.underline_color())
+}
+
+fn diff_grid(name: &str, a: &Grid<Cell>, b: &Grid<Cell>, out: &mut Vec<String>) {
+    if a.history_size() != b.history_size() {
+        out.push(format!(
+            "{name}: historique {} contre {}",
+            a.history_size(),
+            b.history_size()
+        ));
+        return;
+    }
+    if (a.columns(), a.screen_lines()) != (b.columns(), b.screen_lines()) {
+        out.push(format!("{name}: dimensions"));
+        return;
+    }
+    let mut n = 0;
+    for l in -(a.history_size() as i32)..a.screen_lines() as i32 {
+        for c in 0..a.columns() {
+            let (x, y) = (&a[Line(l)][Column(c)], &b[Line(l)][Column(c)]);
+            if !same_cell(x, y) {
+                if n < 3 {
+                    out.push(format!("{name} ({l},{c}): {x:?} contre {y:?}"));
+                }
+                n += 1;
+            }
+        }
+    }
+    if n > 0 {
+        out.push(format!("{name}: {n} cellules différentes"));
+    }
+    if a.cursor != b.cursor {
+        out.push(format!(
+            "{name}: curseur {:?} contre {:?}",
+            a.cursor, b.cursor
+        ));
+    }
+    if a.saved_cursor != b.saved_cursor {
+        out.push(format!(
+            "{name}: curseur sauvegardé {:?} contre {:?}",
+            a.saved_cursor, b.saved_cursor
+        ));
+    }
+}
+
+/// Oracle : le `Term` lui-même, lu par les accesseurs du correctif (les deux grilles et l'état privé).
+fn diff(a: &Emulator, b: &Emulator) -> Vec<String> {
+    let (x, y) = (a.term(), b.term());
+    let mut o = vec![];
+    diff_grid("active", x.grid(), y.grid(), &mut o);
+    diff_grid("inactive", x.inactive_grid(), y.inactive_grid(), &mut o);
+    if x.mode() != y.mode() {
+        o.push(format!("modes {:?} contre {:?}", x.mode(), y.mode()));
+    }
+    if x.cursor_style() != y.cursor_style() {
+        o.push(format!(
+            "forme du curseur {:?} contre {:?}",
+            x.cursor_style(),
+            y.cursor_style()
+        ));
+    }
+    if x.tab_stops() != y.tab_stops() {
+        o.push("tabulations".into());
+    }
+    if x.scroll_region() != y.scroll_region() {
+        o.push(format!(
+            "région {:?} contre {:?}",
+            x.scroll_region(),
+            y.scroll_region()
+        ));
+    }
+    if x.active_charset() != y.active_charset() {
+        o.push(format!(
+            "jeu actif {:?} contre {:?}",
+            x.active_charset(),
+            y.active_charset()
+        ));
+    }
+    if x.title() != y.title() || x.title_stack() != y.title_stack() {
+        o.push(format!(
+            "titres {:?} {:?} contre {:?} {:?}",
+            x.title(),
+            x.title_stack(),
+            y.title(),
+            y.title_stack()
+        ));
+    }
+    o
+}
+
+fn assert_same(a: &Emulator, b: &Emulator, ctx: &str) {
+    let d = diff(a, b);
+    assert!(d.is_empty(), "{ctx}:\n  {}", d.join("\n  "));
+}
+
+/// Coupe, instantané, protobuf, restauration, puis la suite du flux sur l'original et la copie.
+fn check_cut(segments: &[String], cut: usize, ctx: &str) {
+    let mut orig = Emulator::new(COLS, ROWS, HIST);
+    feed(&mut orig, &segments[..cut]);
+    let mut copy = Emulator::restore(&through_bytes(&orig.snapshot()), HIST);
+    assert_same(&orig, &copy, &format!("{ctx}, juste après la restauration"));
+    orig.take_replies();
+    for seg in &segments[cut..] {
+        orig.feed(seg.as_bytes());
+        copy.feed(seg.as_bytes());
+        assert_eq!(
+            orig.take_replies(),
+            copy.take_replies(),
+            "{ctx}: réponses sur {seg:?}"
+        );
+    }
+    assert_same(&orig, &copy, &format!("{ctx}, fin du flux"));
+}
+
+#[test]
+fn roundtrip_at_every_cut() {
+    for (name, segments) in corpus() {
+        let n = segments.len();
+        let step = (n / 40).max(1);
+        let mut cuts: Vec<usize> = (0..=n).step_by(step).chain([n]).collect();
+        // Toutes les coupes en plein écran alternatif.
+        let mut emu = Emulator::new(COLS, ROWS, HIST);
+        for (i, seg) in segments.iter().enumerate() {
+            emu.feed(seg.as_bytes());
+            if emu.alt_screen() {
+                cuts.push(i + 1);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        if name == "alt" {
+            assert!(cuts.len() > 60, "coupes en alt : {}", cuts.len());
+        }
+        for cut in cuts {
+            check_cut(
+                &segments,
+                cut,
+                &format!("{name} coupé au segment {cut}/{n}"),
+            );
+        }
+    }
+}
+
+/// Un redimensionnement en écran alternatif déplace le curseur du primaire sans son curseur sauvegardé :
+/// les deux doivent revenir à l'identique.
+#[test]
+fn roundtrip_after_resize_in_alt() {
+    let mut pre = shell(30);
+    pre.push(" --long-argument".repeat(3)); // curseur en colonne 78 : repassé à la ligne en 70 colonnes
+    pre.extend(alt_enter());
+    for (cols, rows) in [(70, 20), (100, 30)] {
+        let mut orig = Emulator::new(COLS, ROWS, HIST);
+        feed(&mut orig, &pre);
+        orig.resize(cols, rows);
+        if cols == 70 {
+            let primary = orig.term().inactive_grid();
+            assert_ne!(
+                primary.cursor, primary.saved_cursor,
+                "le cas visé doit se produire"
+            );
+        }
+        let mut copy = Emulator::restore(&through_bytes(&orig.snapshot()), HIST);
+        assert_same(&orig, &copy, "après la restauration");
+        let rest: Vec<String> = alt_draw().into_iter().chain(alt_exit()).collect();
+        feed(&mut orig, &rest);
+        feed(&mut copy, &rest);
+        assert_same(
+            &orig,
+            &copy,
+            &format!("{cols}x{rows}, après la sortie de l'alt"),
+        );
+    }
+}
+
+#[test]
+fn restore_sends_no_replies() {
+    let mut orig = Emulator::new(COLS, ROWS, HIST);
+    orig.feed(b"\x1b[c\x1b[>c\x1b[5n\x1b[6n\x1b]10;?\x07\x1b]11;?\x07\x1b[14t\x1b[18t");
+    assert!(!orig.take_replies().is_empty());
+    let mut copy = Emulator::restore(&orig.snapshot(), HIST);
+    assert_eq!(copy.take_replies(), b"");
+}
+
+#[test]
+fn replies_to_da_and_dsr() {
+    let mut emu = Emulator::new(COLS, ROWS, HIST);
+    emu.feed(b"\x1b[c");
+    assert_eq!(emu.take_replies(), b"\x1b[?6c");
+    emu.feed(b"\x1b[5n");
+    assert_eq!(emu.take_replies(), b"\x1b[0n");
+    emu.feed(b"\x1b[3;7H\x1b[6n");
+    assert_eq!(emu.take_replies(), b"\x1b[3;7R");
+    // Ordre conservé : une requête de couleur suivie de DA (sentinelle des applications).
+    emu.feed(b"\x1b]11;?\x07\x1b[c");
+    assert_eq!(
+        emu.take_replies(),
+        b"\x1b]11;rgb:2828/2c2c/3434\x07\x1b[?6c"
+    );
+    assert_eq!(emu.take_replies(), b"");
+}
+
+#[test]
+fn osc11_uses_reply_palette() {
+    let mut emu = Emulator::new(COLS, ROWS, HIST);
+    // One Dark et cellule de 8×17 px tant qu'aucun client n'est attaché.
+    emu.feed(b"\x1b]10;?\x07\x1b]11;?\x1b\\");
+    assert_eq!(
+        emu.take_replies(),
+        b"\x1b]10;rgb:abab/b2b2/bfbf\x07\x1b]11;rgb:2828/2c2c/3434\x1b\\"
+    );
+    emu.feed(b"\x1b[14t");
+    assert_eq!(emu.take_replies(), b"\x1b[4;408;640t");
+
+    emu.set_reply_palette(ReplyPalette {
+        foreground: [0, 0, 0],
+        background: [0xff, 0xfe, 0xfd],
+    });
+    emu.set_cell_size(10, 20);
+    emu.feed(b"\x1b]11;?\x07\x1b]10;?\x07\x1b[14t");
+    assert_eq!(
+        emu.take_replies(),
+        b"\x1b]11;rgb:ffff/fefe/fdfd\x07\x1b]10;rgb:0000/0000/0000\x07\x1b[4;480;800t"
+    );
+
+    // Une couleur posée par l'application l'emporte sur la palette.
+    emu.feed(b"\x1b]11;rgb:12/34/56\x07\x1b]11;?\x07");
+    assert_eq!(emu.take_replies(), b"\x1b]11;rgb:1212/3434/5656\x07");
+}
+
+#[test]
+fn snapshot_size_budget() {
+    let (cols, rows, hist) = (120, 40, 5000);
+    let mut emu = Emulator::new(cols, rows, hist);
+    for i in 0..(hist + rows as usize) {
+        emu.feed(format!("{PROMPT}{:<20}\r\n", format!("line {i}")).as_bytes());
+    }
+    assert_eq!(emu.term().grid().history_size(), hist);
+
+    let t = Instant::now();
+    let snapshot = emu.snapshot();
+    let t_snapshot = t.elapsed();
+    let t = Instant::now();
+    let bytes = snapshot.encode();
+    let t_encode = t.elapsed();
+    let t = Instant::now();
+    let decoded = Snapshot::decode(&bytes).unwrap();
+    let t_decode = t.elapsed();
+    let t = Instant::now();
+    let copy = Emulator::restore(&decoded, hist);
+    let t_restore = t.elapsed();
+    eprintln!(
+        "instantané 120x40 + {hist} lignes : {} octets ; snapshot {t_snapshot:?}, encode {t_encode:?}, \
+         decode {t_decode:?}, restore {t_restore:?}",
+        bytes.len()
+    );
+    assert!(bytes.len() < 1024 * 1024, "{} octets", bytes.len());
+    assert_same(&emu, &copy, "120x40");
+
+    let chunks = snapshot.chunks(64 * 1024);
+    assert!(chunks.iter().all(|c| c.len() <= 64 * 1024));
+    assert_eq!(chunks.concat(), bytes);
+}
+
+#[test]
+fn rows_api() {
+    let mut emu = Emulator::new(COLS, ROWS, HIST);
+    emu.feed(b"\x1b]2;hello\x07\x1b[31mred\x1b[0m plain\r\n");
+    for i in 0..30 {
+        emu.feed(format!("row {i}\r\n").as_bytes());
+    }
+    assert_eq!(emu.title(), Some("hello"));
+    assert!(!emu.alt_screen());
+    let visible = emu.visible_rows();
+    assert_eq!(visible.len(), ROWS as usize);
+    let text = |row: &nyris_term::Row| row.runs.iter().map(|r| r.text.as_str()).collect::<String>();
+    assert_eq!(text(&visible[ROWS as usize - 2]), "row 29");
+    // Historique : index 0 = la ligne juste au-dessus de l'écran.
+    let history = emu.scrollback_rows(0..100);
+    assert_eq!(history.len(), 31 + 1 - ROWS as usize);
+    assert_eq!(text(&history[0]), "row 6");
+    let first = history.last().unwrap();
+    assert_eq!(first.runs[0].text, "red");
+    assert_eq!(first.runs[1].text, " plain");
+    assert!(emu.scrollback_rows(500..600).is_empty());
+}
+
+#[test]
+fn decode_rejects_invalid() {
+    assert!(matches!(
+        Snapshot::decode(b"\xff\xff\xff"),
+        Err(SnapshotError::Decode(_))
+    ));
+    let good = Emulator::new(COLS, ROWS, HIST).snapshot();
+    let mut bad = good.clone();
+    bad.cols = 0;
+    assert!(matches!(
+        Snapshot::decode(&bad.encode()),
+        Err(SnapshotError::Invalid(_))
+    ));
+    let mut bad = good.clone();
+    bad.primary.cursor.line = ROWS as u32;
+    assert!(matches!(
+        Snapshot::decode(&bad.encode()),
+        Err(SnapshotError::Invalid(_))
+    ));
+    let mut bad = good.clone();
+    bad.tabs.push(COLS);
+    assert!(matches!(
+        Snapshot::decode(&bad.encode()),
+        Err(SnapshotError::Invalid(_))
+    ));
+    let mut bad = good;
+    bad.scroll_region = (10, 5);
+    assert!(matches!(
+        Snapshot::decode(&bad.encode()),
+        Err(SnapshotError::Invalid(_))
+    ));
+}

@@ -1,0 +1,83 @@
+syntax = "proto3";
+package nyris.v1;
+
+// État d'un terminal émulé par le démon (crate `nyris-term`). `Row` et `StyleRun` servent aussi aux images
+// (`Frame`) envoyées aux clients.
+//
+// Couleurs : `uint32` empaqueté, octet de poids fort = genre :
+//   0x00000000 | n : couleur nommée alacritty (0–15 ANSI, 256 premier plan, 257 fond, 258 curseur,
+//                    259–266 atténuées, 267 premier plan vif, 268 premier plan atténué) ;
+//   0x01000000 | i : couleur indexée 0–255 ;
+//   0x02RRGGBB     : couleur vraie.
+
+// Suite de cellules de même style.
+message StyleRun {
+  // Pour chaque cellule : son caractère, suivi de ses caractères de largeur nulle (accents combinants).
+  // Les cellules d'espacement des caractères larges sont présentes (en général une espace).
+  string text = 1;
+  uint32 fg = 2;
+  uint32 bg = 3;
+  // Drapeaux de cellule alacritty, sans WRAPLINE ni les bits de largeur (portés par `widths`).
+  uint32 flags = 4;
+  // Vide : une cellule par caractère de `text`, toutes de largeur simple. Sinon un octet par cellule :
+  // bits 0–1 = 0 simple, 1 caractère large, 2 espacement après un caractère large, 3 espacement en fin de
+  // ligne avant un caractère large renvoyé à la ligne ; bits 2–7 = nombre de caractères de largeur nulle.
+  bytes widths = 5;
+  // Couleur du soulignement (SGR 58), absente = celle du texte.
+  optional uint32 underline = 6;
+}
+
+// Ligne de la grille, cellules vides de fin omises.
+message Row {
+  repeated StyleRun runs = 1;
+  // La ligne continue sur la suivante (retour à la ligne automatique).
+  bool wrapped = 2;
+}
+
+message TerminalCursor {
+  uint32 line = 1;
+  uint32 col = 2;
+  // Stylo : style des prochains caractères écrits.
+  uint32 fg = 3;
+  uint32 bg = 4;
+  uint32 flags = 5;
+  optional uint32 underline = 6;
+  // Bit i : le jeu Gi est le jeu de tracé de lignes DEC (sinon ASCII).
+  uint32 charsets = 7;
+  // Le prochain caractère passe d'abord à la ligne (curseur sur la dernière colonne).
+  bool wrap_pending = 8;
+}
+
+message TerminalGrid {
+  // Lignes visibles, de haut en bas.
+  repeated Row rows = 1;
+  // Historique, de la plus récente (juste au-dessus de l'écran) à la plus ancienne.
+  repeated Row scrollback = 2;
+  TerminalCursor cursor = 3;
+  TerminalCursor saved_cursor = 4;
+}
+
+message TitleEntry { optional string title = 1; }
+
+message TerminalSnapshot {
+  uint32 cols = 1;
+  uint32 rows = 2;
+  TerminalGrid primary = 3;
+  // Écran alternatif, toujours présent : actif si `modes` contient ALT_SCREEN (1 << 12).
+  TerminalGrid alt = 4;
+  // `TermMode` d'alacritty.
+  uint32 modes = 5;
+  // Région de défilement : lignes [scroll_top, scroll_bottom).
+  uint32 scroll_top = 6;
+  uint32 scroll_bottom = 7;
+  // Colonnes des taquets de tabulation.
+  repeated uint32 tabs = 8;
+  // Jeu actif (SO/SI) : 0–3 pour G0–G3.
+  uint32 charset = 9;
+  // 0 bloc, 1 souligné, 2 barre, 3 bloc creux, 4 caché.
+  uint32 cursor_shape = 10;
+  bool cursor_blinking = 11;
+  optional string title = 12;
+  // Pile des titres (CSI 22 t), du bas vers le haut.
+  repeated TitleEntry title_stack = 13;
+}

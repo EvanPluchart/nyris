@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Copie vendue (correctif d'accesseurs) : dépendance, pas membre du workspace.
+exclude = ["third_party/alacritty_terminal"]
 
 [workspace.package]
 version = "0.0.1"
@@ -16,6 +18,8 @@ tokio = "1.54"
 nyris-protocol = { path = "crates/nyris-protocol" }
 nyris-runtime = { path = "crates/nyris-runtime" }
 nyris-ui = { path = "crates/nyris-ui" }
+# Version épinglée : la copie de `third_party/` (via `[patch.crates-io]`) doit lui correspondre.
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 directories = "6"
 getrandom = { version = "0.4", features = ["std"] }
 sha2 = "0.11"
@@ -41,3 +45,7 @@ gpui_util = "=0.3.0"
 # Façade : composants, thèmes et icônes. Features par défaut ; jamais `gpui-fast`
 # (autre backend, types différents du `gpui` épinglé ci-dessus).
 gpui-kit = "1.0.0"
+
+# Accesseurs ajoutés à alacritty_terminal pour l'instantané fidèle (voir third_party/alacritty_terminal/PATCHES.md).
+[patch.crates-io]
+alacritty_terminal = { path = "third_party/alacritty_terminal" }
