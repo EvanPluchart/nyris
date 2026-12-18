@@ -37,13 +37,19 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
 
 ## Orca (`orca-terminal-host`, Lovecast Inc.)
 
-- Fichier repris : `crates/nyris-pty-host/src/unix_pty.rs`, depuis
-  `native/orca-terminal-host/src/unix_pty.rs` du dépôt Orca, commit `aa011193`
+- Fichiers repris, depuis le dépôt Orca, commit `aa011193` :
+  - `crates/nyris-pty-host/src/unix_pty.rs`, depuis `native/orca-terminal-host/src/unix_pty.rs` ;
+  - `crates/nyris-pty-host/src/windows_conpty.rs`, depuis
+    `native/orca-terminal-host/src/windows_conpty.rs`.
 - Copyright (c) 2026 Lovecast Inc.
 - Licence : MIT, texte complet dans `LICENSES/Orca-MIT.txt`
-- Modifications : commentaires traduits, inspection des processus, tube de réveil et nom de
-  terminal explicite retirés, `UnixPtyChild::try_wait` ajouté, blocs `unsafe` explicites dans
-  les `unsafe fn` (édition 2024).
+- Modifications de `unix_pty.rs` : commentaires traduits, inspection des processus, tube de
+  réveil et nom de terminal explicite retirés, `UnixPtyChild::try_wait` ajouté, blocs `unsafe`
+  explicites dans les `unsafe fn` (édition 2024).
+- Modifications de `windows_conpty.rs` : partie de base seulement (création, E/S, redimensionnement,
+  sortie) ; `conpty.dll` embarquée et repli, job objects, recherche `PATHEXT`, fichiers
+  `.cmd`/`.bat` et détection msys retirés ; `windows-sys` et `OwnedHandle` de std au lieu de
+  déclarations FFI à la main ; commentaires traduits.
 - Idées seulement, sans code copié : `native/orca-terminal-host/src/pty_session.rs` (écritures
   bornées à 16 MiB sur un thread dédié, lecture suspendue sous contre-pression), dans
   `crates/nyris-pty-host/src/session.rs`.

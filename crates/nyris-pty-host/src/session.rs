@@ -1,12 +1,12 @@
 //! Un PTY du pty-host : octets gardés jusqu'à l'accusé, lecture suspendue au
 //! plafond de [`CAP`](crate::retention::CAP), écritures bornées sur un thread
-//! dédié. Unix seulement pour l'instant ; ailleurs, `spawn` répond
-//! `unsupported`.
+//! dédié. Unix : `unix_pty` ; Windows : ConPTY (`windows_conpty`).
 //!
 //! Idées (sans code copié) de `pty_session.rs` d'Orca, Copyright (c) 2026
 //! Lovecast Inc., MIT : écritures bornées à 16 MiB sur un thread, lecture
 //! suspendue sous contre-pression (voir `THIRD_PARTY_NOTICES.md`).
 
+use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 use nyris_protocol::v1::{self, PtyHostFrame, pty_host_frame::Kind};
@@ -47,8 +47,8 @@ struct State {
     exit: Option<(i32, i32)>,
     /// Le client a accusé `Exit` et tous les octets : le PTY peut être oublié.
     exit_seen: bool,
-    /// Enfant récolté par `waitpid` : son PID peut être réattribué.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// Enfant récolté (`waitpid`, ou fin vue par le thread d'attente sous
+    /// Windows) : `Kill` n'a plus d'effet.
     reaped: bool,
 }
 
@@ -129,6 +129,71 @@ fn exit_code((code, signal): (i32, i32)) -> i32 {
     if signal > 0 { 128 + signal } else { code }
 }
 
+/// Écritures en attente au-delà desquelles `Write` est refusé.
+const MAX_PENDING_WRITE: usize = 16 * 1024 * 1024;
+
+fn dims(cols: u32, rows: u32) -> Result<(u16, u16), v1::Err> {
+    match (u16::try_from(cols), u16::try_from(rows)) {
+        (Ok(cols), Ok(rows)) => Ok((cols, rows)),
+        _ => Err(err(
+            "bad_request",
+            format!("taille {cols}x{rows} hors bornes"),
+        )),
+    }
+}
+
+/// `KEY=VALUE` ; une entrée sans `=` est refusée.
+fn parse_env(env: &[String]) -> Result<Vec<(String, String)>, v1::Err> {
+    env.iter()
+        .map(|kv| match kv.split_once('=') {
+            Some((k, v)) => Ok((k.to_owned(), v.to_owned())),
+            None => Err(err("bad_request", format!("env sans « = » : {kv:?}"))),
+        })
+        .collect()
+}
+
+impl Session {
+    pub fn write(&self, data: Vec<u8>) -> Result<(), v1::Err> {
+        let len = data.len();
+        let queued = &self.pty.queued;
+        if queued.load(Ordering::Acquire) + len > MAX_PENDING_WRITE {
+            return Err(err("write_buffer_full", "16 MiB en attente d'écriture"));
+        }
+        queued.fetch_add(len, Ordering::AcqRel);
+        self.pty.input.send(data).map_err(|_| {
+            queued.fetch_sub(len, Ordering::AcqRel);
+            err("input_closed", "entrée du PTY fermée")
+        })
+    }
+
+    /// Attend de la place sous le plafond ; rend la place libre.
+    fn wait_room(&self) -> usize {
+        let mut state = self.state();
+        while state.retention.room() == 0 {
+            state = self.resume.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.retention.room()
+    }
+
+    fn push(&self, data: &[u8]) {
+        let mut state = self.state();
+        let offset = state.retention.next();
+        state.retention.push(data);
+        if let Some(client) = &state.client {
+            let _ = client.send(self.data(offset, data.to_vec()));
+        }
+    }
+
+    fn exited(&self, exit: (i32, i32)) {
+        let mut state = self.state();
+        state.exit = Some(exit);
+        state.reaped = true;
+        if let Some(client) = &state.client {
+            let _ = client.send(self.exit_frame(exit));
+        }
+    }
+}
+
 #[cfg(unix)]
 pub use unix::Pty;
 
@@ -142,22 +207,10 @@ mod unix {
 
     use nyris_protocol::v1;
 
-    use super::{CHUNK, Session, State, err};
+    use super::{CHUNK, Session, State, dims, err, parse_env};
     use crate::retention::Retention;
     use crate::unix_pty::{UnixPtyChild, UnixPtyMaster, UnixPtySpawnConfig, spawn_unix_pty};
 
-    fn dims(cols: u32, rows: u32) -> Result<(u16, u16), v1::Err> {
-        match (u16::try_from(cols), u16::try_from(rows)) {
-            (Ok(cols), Ok(rows)) => Ok((cols, rows)),
-            _ => Err(err(
-                "bad_request",
-                format!("taille {cols}x{rows} hors bornes"),
-            )),
-        }
-    }
-
-    /// Écritures en attente au-delà desquelles `Write` est refusé.
-    const MAX_PENDING_WRITE: usize = 16 * 1024 * 1024;
     /// Enfant vivant : on vérifie sa sortie à ce rythme si le PTY reste ouvert
     /// (un processus d'arrière-plan peut garder l'esclave).
     const CHILD_CHECK_MS: i32 = 1000;
@@ -166,8 +219,8 @@ mod unix {
 
     pub struct Pty {
         master: UnixPtyMaster,
-        input: mpsc::Sender<Vec<u8>>,
-        queued: Arc<AtomicUsize>,
+        pub(super) input: mpsc::Sender<Vec<u8>>,
+        pub(super) queued: Arc<AtomicUsize>,
     }
 
     /// Lance `spawn.argv` dans un PTY neuf ; la lectrice et l'écrivain
@@ -177,14 +230,7 @@ mod unix {
         let Some((file, args)) = spawn.argv.split_first() else {
             return Err(err("bad_request", "argv vide"));
         };
-        let env = spawn
-            .env
-            .iter()
-            .map(|kv| match kv.split_once('=') {
-                Some((k, v)) => Ok((k.to_owned(), v.to_owned())),
-                None => Err(err("bad_request", format!("env sans « = » : {kv:?}"))),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let env = parse_env(&spawn.env)?;
         let spawned = spawn_unix_pty(UnixPtySpawnConfig {
             file,
             args,
@@ -237,19 +283,6 @@ mod unix {
     }
 
     impl Session {
-        pub fn write(&self, data: Vec<u8>) -> Result<(), v1::Err> {
-            let len = data.len();
-            let queued = &self.pty.queued;
-            if queued.load(Ordering::Acquire) + len > MAX_PENDING_WRITE {
-                return Err(err("write_buffer_full", "16 MiB en attente d'écriture"));
-            }
-            queued.fetch_add(len, Ordering::AcqRel);
-            self.pty.input.send(data).map_err(|_| {
-                queued.fetch_sub(len, Ordering::AcqRel);
-                err("input_closed", "entrée du PTY fermée")
-            })
-        }
-
         pub fn resize(&self, cols: u32, rows: u32) -> Result<(), v1::Err> {
             let (cols, rows) = dims(cols, rows)?;
             self.pty
@@ -276,33 +309,6 @@ mod unix {
                 return Err(err("io", io::Error::last_os_error().to_string()));
             }
             Ok(())
-        }
-
-        /// Attend de la place sous le plafond ; rend la place libre.
-        fn wait_room(&self) -> usize {
-            let mut state = self.state();
-            while state.retention.room() == 0 {
-                state = self.resume.wait(state).unwrap_or_else(|e| e.into_inner());
-            }
-            state.retention.room()
-        }
-
-        fn push(&self, data: &[u8]) {
-            let mut state = self.state();
-            let offset = state.retention.next();
-            state.retention.push(data);
-            if let Some(client) = &state.client {
-                let _ = client.send(self.data(offset, data.to_vec()));
-            }
-        }
-
-        fn exited(&self, exit: (i32, i32)) {
-            let mut state = self.state();
-            state.exit = Some(exit);
-            state.reaped = true;
-            if let Some(client) = &state.client {
-                let _ = client.send(self.exit_frame(exit));
-            }
         }
     }
 
@@ -401,29 +407,180 @@ mod unix {
 #[cfg(unix)]
 pub use unix::spawn;
 
-/// Pas encore de PTY hors Unix (ConPTY : J2a, tâche 4).
-#[cfg(not(unix))]
-pub enum Pty {}
+#[cfg(windows)]
+pub use windows::{Pty, spawn};
 
-#[cfg(not(unix))]
-pub fn spawn(_spawn: &v1::Spawn) -> Result<std::sync::Arc<Session>, v1::Err> {
-    Err(err(
-        "unsupported",
-        "PTY non pris en charge sur cette plateforme",
-    ))
-}
+/// ConPTY : une lectrice (sortie jusqu'à EOF), un thread d'attente (fin de
+/// l'enfant, puis `ClosePseudoConsole`) et un écrivain. Le pseudo-console de
+/// `kernel32` garde la sortie ouverte après la fin de l'enfant : c'est sa
+/// fermeture par le thread d'attente qui amène l'EOF de la lectrice.
+#[cfg(windows)]
+mod windows {
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::windows::io::OwnedHandle;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 
-#[cfg(not(unix))]
-impl Session {
-    pub fn write(&self, _data: Vec<u8>) -> Result<(), v1::Err> {
-        match self.pty {}
+    use nyris_protocol::v1;
+
+    use super::{CHUNK, Session, State, dims, err, parse_env};
+    use crate::retention::Retention;
+    use crate::windows_conpty::{
+        ConPtyMaster, ConPtySpawnConfig, env_pairs, spawn_conpty, terminate, wait,
+    };
+
+    /// Code de sortie d'un enfant terminé par `Kill` (Windows n'a pas de signaux).
+    const KILLED_EXIT_CODE: u32 = 1;
+
+    pub struct Pty {
+        /// `None` une fois le pseudo-console fermé par le thread d'attente.
+        master: Mutex<Option<ConPtyMaster>>,
+        process: OwnedHandle,
+        pub(super) input: mpsc::Sender<Vec<u8>>,
+        pub(super) queued: Arc<AtomicUsize>,
     }
 
-    pub fn resize(&self, _cols: u32, _rows: u32) -> Result<(), v1::Err> {
-        match self.pty {}
+    impl Pty {
+        fn master(&self) -> MutexGuard<'_, Option<ConPtyMaster>> {
+            self.master.lock().unwrap_or_else(|e| e.into_inner())
+        }
     }
 
-    pub fn kill(&self, _signal: i32) -> Result<(), v1::Err> {
-        match self.pty {}
+    /// Lance `spawn.argv` dans un pseudo-console neuf ; lectrice, écrivain et
+    /// attente tournent sur leurs threads.
+    pub fn spawn(spawn: &v1::Spawn) -> Result<Arc<Session>, v1::Err> {
+        let (cols, rows) = dims(spawn.cols, spawn.rows)?;
+        let Some((file, args)) = spawn.argv.split_first() else {
+            return Err(err("bad_request", "argv vide"));
+        };
+        let env = parse_env(&spawn.env)?;
+        let env = env_pairs((!spawn.env.is_empty()).then_some(env.as_slice()));
+        let spawned = spawn_conpty(ConPtySpawnConfig {
+            file,
+            args,
+            cwd: Some(spawn.cwd.as_str()),
+            env: &env,
+            cols,
+            rows,
+        })
+        .map_err(|e| err("spawn_failed", format!("'{file}' : {e}")))?;
+
+        let (input, rx) = mpsc::channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let session = Arc::new(Session {
+            id: spawn.pty_id.clone(),
+            pid: spawned.pid,
+            state: Mutex::new(State {
+                cols,
+                rows,
+                retention: Retention::default(),
+                client: None,
+                exit: None,
+                exit_seen: false,
+                reaped: false,
+            }),
+            resume: Condvar::new(),
+            pty: Pty {
+                master: Mutex::new(Some(spawned.master)),
+                process: spawned.process,
+                input,
+                queued: queued.clone(),
+            },
+        });
+        let (writer, reader) = (spawned.writer, spawned.reader);
+        let id = &spawn.pty_id;
+        // L'attente démarre avant la lectrice : si l'enfant finit tout de
+        // suite, `ClosePseudoConsole` attend que la lectrice draine (ou que le
+        // tube de sortie soit fermé, si elle ne démarre pas).
+        let started = std::thread::Builder::new()
+            .name(format!("pty-w-{id}"))
+            .spawn(move || write_loop(writer, rx, queued))
+            .and_then(|_| {
+                let session = session.clone();
+                std::thread::Builder::new()
+                    .name(format!("pty-x-{id}"))
+                    .spawn(move || session.wait_child())
+            })
+            .and_then(|waiter| {
+                let session = session.clone();
+                std::thread::Builder::new()
+                    .name(format!("pty-r-{id}"))
+                    .spawn(move || {
+                        read_loop(&session, reader);
+                        // L'EOF suit la fermeture du pseudo-console, donc la fin de l'enfant.
+                        let code = waiter.join().unwrap_or(KILLED_EXIT_CODE);
+                        session.exited((code as i32, 0));
+                    })
+            });
+        // Sur un échec, `reader` est déjà lâché avec sa fermeture : le
+        // `ClosePseudoConsole` de `session` ne peut pas attendre.
+        // ponytail: l'enfant est terminé, sans `Exit` (aucun client ne l'a vu).
+        if let Err(e) = started {
+            let _ = terminate(&session.pty.process, KILLED_EXIT_CODE);
+            return Err(err("spawn_failed", format!("thread : {e}")));
+        }
+        Ok(session)
+    }
+
+    impl Session {
+        pub fn resize(&self, cols: u32, rows: u32) -> Result<(), v1::Err> {
+            let (cols, rows) = dims(cols, rows)?;
+            // Pseudo-console déjà fermé (enfant sorti) : rien à faire.
+            if let Some(master) = &*self.pty.master() {
+                master
+                    .resize(cols, rows)
+                    .map_err(|e| err("io", e.to_string()))?;
+            }
+            let mut state = self.state();
+            (state.cols, state.rows) = (cols, rows);
+            Ok(())
+        }
+
+        /// Termine l'enfant (code 1) quel que soit `signal`.
+        pub fn kill(&self, _signal: i32) -> Result<(), v1::Err> {
+            if self.state().reaped {
+                return Ok(());
+            }
+            terminate(&self.pty.process, KILLED_EXIT_CODE).map_err(|e| err("io", e.to_string()))
+        }
+
+        /// Attend la fin de l'enfant, puis ferme le pseudo-console (hors
+        /// verrou : la fermeture attend que la lectrice draine la sortie, ce
+        /// qui peut durer tant que le plafond n'est pas accusé).
+        fn wait_child(&self) -> u32 {
+            let code = wait(&self.pty.process);
+            self.state().reaped = true;
+            let master = self.pty.master().take();
+            drop(master);
+            code
+        }
+    }
+
+    /// Lit la sortie jusqu'à sa fin, en s'arrêtant au plafond.
+    fn read_loop(session: &Session, mut reader: File) {
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            let room = session.wait_room();
+            match reader.read(&mut buf[..room.min(CHUNK)]) {
+                // EOF, ou ERROR_BROKEN_PIPE une fois le pseudo-console fermé.
+                Ok(0) => break,
+                Ok(n) => session.push(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Écrit chaque morceau en entier ; s'arrête quand la session est lâchée
+    /// ou que l'entrée du pseudo-console se ferme.
+    fn write_loop(mut writer: File, rx: mpsc::Receiver<Vec<u8>>, queued: Arc<AtomicUsize>) {
+        for chunk in rx {
+            let written = writer.write_all(&chunk);
+            queued.fetch_sub(chunk.len(), Ordering::AcqRel);
+            if written.is_err() {
+                return;
+            }
+        }
     }
 }

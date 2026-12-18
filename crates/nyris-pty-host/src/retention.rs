@@ -1,8 +1,5 @@
 //! Octets d'un PTY gardés jusqu'à l'accusé du client.
 
-// Hors Unix, rien ne lit encore de PTY (ConPTY : J2a, tâche 4).
-#![cfg_attr(not(unix), allow(dead_code))]
-
 use std::collections::VecDeque;
 
 /// Au-delà, le pty-host cesse de lire le PTY (jamais d'écrasement).

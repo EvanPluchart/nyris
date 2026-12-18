@@ -12,6 +12,8 @@ mod server;
 mod session;
 #[cfg(unix)]
 mod unix_pty;
+#[cfg(any(windows, test))]
+mod windows_conpty;
 
 use std::process::ExitCode;
 use std::time::Duration;
