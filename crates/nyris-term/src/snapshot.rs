@@ -330,8 +330,9 @@ const WIDTH_KINDS: [Flags; 4] = [
     Flags::WIDE_CHAR_SPACER,
     Flags::LEADING_WIDE_CHAR_SPACER,
 ];
-/// Au-delà, les caractères de largeur nulle d'une cellule sont perdus (6 bits dans `widths`).
-const MAX_ZEROWIDTH: usize = 63;
+/// Au-delà, les caractères de largeur nulle d'une cellule sont perdus : borne la taille d'une ligne
+/// encodée (instantanés, images, historique). `widths` en porterait 63.
+const MAX_ZEROWIDTH: usize = 15;
 
 /// Encode une ligne en suites de styles ; les cellules vides de fin sont omises.
 pub(crate) fn encode_row(row: &TermRow<Cell>) -> Row {

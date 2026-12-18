@@ -13,7 +13,8 @@ use nyris_term::{Cursor, DEFAULT_SCROLLBACK, Emulator, ReplyPalette, Row};
 use prost::Message;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
-use super::{OpKind, PtyOp};
+use super::{Done, Host, MESSAGE_BUDGET, pty_host_error, unavailable};
+use crate::server::response;
 
 /// Morceaux de l'instantané envoyé à l'attachement.
 const CHUNK: usize = 64 * 1024;
@@ -21,6 +22,23 @@ const CHUNK: usize = 64 * 1024;
 /// `LOW` (contre-pression de session, comme Orca).
 pub(super) const HIGH: usize = 256 * 1024;
 const LOW: usize = 128 * 1024;
+/// Réponses de l'émulateur pas encore écrites dans le PTY. Au-delà, les nouvelles sont jetées
+/// (comme xterm) : une application qui interroge sans lire son entrée ne fait pas grossir le démon.
+const MAX_REPLIES: usize = 64 * 1024;
+
+/// Opération sur le PTY, faite dans l'ordre par la tâche d'écriture du terminal ; `done` : réponse
+/// au client.
+pub(super) enum OpKind {
+    Write(Vec<u8>),
+    /// Réponse de l'émulateur, comptée dans `MAX_REPLIES`.
+    Reply(Vec<u8>),
+    Resize((u16, u16)),
+}
+
+struct Op {
+    kind: OpKind,
+    done: Option<Done>,
+}
 
 pub(super) struct Meta {
     pub pid: u32,
@@ -74,13 +92,15 @@ pub(super) struct Terminal {
     pending: Arc<AtomicUsize>,
     drained: Arc<Notify>,
     generation: watch::Receiver<u64>,
+    /// File d'écriture propre au terminal : un PTY qui ne lit plus ne retarde pas les autres.
+    ops: mpsc::UnboundedSender<Op>,
 }
 
-/// Ce que le thread d'un terminal publie.
+/// Ce qu'un terminal publie, et la connexion au pty-host du moment.
 #[derive(Clone)]
 pub(super) struct Outputs {
     pub events: broadcast::Sender<v1::Event>,
-    pub ops: mpsc::UnboundedSender<PtyOp>,
+    pub host: watch::Receiver<Host>,
 }
 
 impl Terminal {
@@ -107,6 +127,14 @@ impl Terminal {
         }));
         let pending = Arc::new(AtomicUsize::new(0));
         let drained = Arc::new(Notify::new());
+        let replies = Arc::new(AtomicUsize::new(0));
+        let (ops, ops_rx) = mpsc::unbounded_channel();
+        tokio::spawn(write_ops(
+            id.clone(),
+            ops_rx,
+            out.host.clone(),
+            replies.clone(),
+        ));
         let session = Session {
             id: id.clone(),
             emu: Emulator::new(cols, rows, DEFAULT_SCROLLBACK),
@@ -114,7 +142,10 @@ impl Terminal {
             pending: pending.clone(),
             drained: drained.clone(),
             generation: generation_tx,
-            out,
+            events: out.events,
+            ops: ops.clone(),
+            replies,
+            replies_dropped: false,
             view: None,
             title: None,
             scrolled: 0,
@@ -132,7 +163,14 @@ impl Terminal {
             pending,
             drained,
             generation,
+            ops,
         }))
+    }
+
+    /// Frappe (bornée par les requêtes en vol du client) ou redimensionnement.
+    pub fn op(&self, kind: OpKind, done: Option<Done>) {
+        // La tâche d'écriture vit tant que `self` garde un émetteur.
+        let _ = self.ops.send(Op { kind, done });
     }
 
     pub fn meta(&self) -> MutexGuard<'_, Meta> {
@@ -215,7 +253,11 @@ struct Session {
     pending: Arc<AtomicUsize>,
     drained: Arc<Notify>,
     generation: watch::Sender<u64>,
-    out: Outputs,
+    events: broadcast::Sender<v1::Event>,
+    ops: mpsc::UnboundedSender<Op>,
+    /// Octets de réponse en file d'écriture.
+    replies: Arc<AtomicUsize>,
+    replies_dropped: bool,
     /// Vue de l'écran courant, calculée à la première demande.
     view: Option<Arc<View>>,
     title: Option<String>,
@@ -245,7 +287,19 @@ impl Session {
                     let _ = reply.send(self.view());
                 }
                 Cmd::Scrollback(range, reply) => {
-                    let _ = reply.send(self.emu.scrollback_rows(range));
+                    // Borné en octets : le client redemande la suite.
+                    let mut budget = MESSAGE_BUDGET;
+                    let rows = self.emu.scrollback_rows(range);
+                    let rows = rows
+                        .into_iter()
+                        .take_while(|row| {
+                            budget
+                                .checked_sub(row.encoded_len())
+                                .map(|left| budget = left)
+                                .is_some()
+                        })
+                        .collect();
+                    let _ = reply.send(rows);
                 }
                 Cmd::Close => break,
             }
@@ -271,17 +325,26 @@ impl Session {
 
         let replies = self.emu.take_replies();
         if !replies.is_empty() {
-            let _ = self.out.ops.send(PtyOp {
-                pty_id: self.id.clone(),
-                kind: OpKind::Write(replies),
-                done: None,
-            });
+            if self.replies.load(Ordering::Acquire) + replies.len() <= MAX_REPLIES {
+                self.replies.fetch_add(replies.len(), Ordering::AcqRel);
+                let reply = Op {
+                    kind: OpKind::Reply(replies),
+                    done: None,
+                };
+                let _ = self.ops.send(reply);
+            } else if !self.replies_dropped {
+                self.replies_dropped = true;
+                tracing::warn!(
+                    pty_id = self.id,
+                    "réponses du terminal jetées : le PTY ne les lit pas"
+                );
+            }
         }
         if self.emu.take_bell() {
             let bell = v1::TerminalBell {
                 terminal_id: self.id.clone(),
             };
-            let _ = self.out.events.send(event(event::Kind::TerminalBell(bell)));
+            let _ = self.events.send(event(event::Kind::TerminalBell(bell)));
         }
         if self.emu.title() != self.title.as_deref() {
             self.title = self.emu.title().map(str::to_owned);
@@ -290,10 +353,7 @@ impl Session {
                 terminal_id: self.id.clone(),
                 title: self.title.clone(),
             };
-            let _ = self
-                .out
-                .events
-                .send(event(event::Kind::TerminalTitle(title)));
+            let _ = self.events.send(event(event::Kind::TerminalTitle(title)));
         }
 
         let left = self.pending.fetch_sub(data.len(), Ordering::AcqRel) - data.len();
@@ -328,5 +388,44 @@ impl Session {
         });
         self.view = Some(view.clone());
         view
+    }
+}
+
+/// Écrit dans le PTY, dans l'ordre, les opérations d'un terminal, sur la connexion du moment.
+/// N'attend que les réponses du pty-host : jamais la tâche qui vide ses événements.
+async fn write_ops(
+    pty_id: String,
+    mut ops: mpsc::UnboundedReceiver<Op>,
+    host: watch::Receiver<Host>,
+    replies: Arc<AtomicUsize>,
+) {
+    while let Some(Op { kind, done }) = ops.recv().await {
+        let client = host.borrow().clone();
+        let reply_len = match &kind {
+            OpKind::Reply(data) => data.len(),
+            _ => 0,
+        };
+        let result = match (client, kind) {
+            (None, _) => Err(unavailable()),
+            (Some(c), OpKind::Write(data) | OpKind::Reply(data)) => {
+                c.write(&pty_id, data).await.map_err(pty_host_error)
+            }
+            (Some(c), OpKind::Resize((cols, rows))) => c
+                .resize(&pty_id, cols.into(), rows.into())
+                .await
+                .map_err(pty_host_error),
+        };
+        replies.fetch_sub(reply_len, Ordering::AcqRel);
+        match (done, result) {
+            (Some((id, permit)), result) => {
+                let result = match result {
+                    Ok(()) => v1::response::Result::Ok(v1::Empty {}),
+                    Err(e) => v1::response::Result::Error(e),
+                };
+                permit.send(response(id, result));
+            }
+            (None, Err(e)) => tracing::debug!(pty_id, error = e.message, "écriture perdue"),
+            (None, Ok(())) => {}
+        }
     }
 }

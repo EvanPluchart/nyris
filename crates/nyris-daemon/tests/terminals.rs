@@ -521,6 +521,100 @@ mod unix {
         assert!(conn.request(Method::TerminalAttach(again)).await.is_err());
     }
 
+    fn rss(pid: u32) -> u64 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    }
+
+    /// Un programme inonde le terminal de requêtes sans jamais lire son entrée : les réponses en
+    /// attente restent bornées, et un autre terminal accepte toujours la frappe.
+    #[tokio::test]
+    async fn query_flood_with_unread_stdin_is_bounded() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let pid = conn.status().await.unwrap().pid;
+        let flood = r#"stty -echo; q=$(printf '\033[c%.0s' $(seq 1 500)); while :; do printf '%s' "$q"; done"#;
+        let flooder = conn
+            .terminal_create(create(&["sh", "-c", flood], 80, 24))
+            .await
+            .unwrap();
+        let other = conn.terminal_create(shell()).await.unwrap();
+        let mut view = View::attach(&conn, &other, 80, 24).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let at_1s = rss(pid);
+        for n in 0..3 {
+            let t = Instant::now();
+            let text = line(&format!("echo autre-$(({n}+1))"));
+            timeout(Duration::from_secs(2), conn.terminal_input(&other, &text))
+                .await
+                .expect("frappe bloquée derrière l'autre terminal")
+                .unwrap();
+            view.until_line(&format!("autre-{}", n + 1)).await;
+            assert!(
+                t.elapsed() < Duration::from_secs(2),
+                "frappe : {:?}",
+                t.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let at_3s = rss(pid);
+        eprintln!("requêtes : RSS {at_1s} Kio à 1 s, {at_3s} Kio à 3 s");
+        assert!(at_3s < 256 * 1024, "RSS {at_3s} Kio");
+        assert!(at_3s < at_1s + 64 * 1024, "RSS {at_1s} → {at_3s} Kio");
+        conn.terminal_kill(&flooder).await.unwrap();
+    }
+
+    /// Lignes pleines d'accents combinants : la réponse d'historique reste sous 4 Mio (le client
+    /// redemande la suite) et la connexion survit.
+    #[tokio::test]
+    async fn scrollback_of_combining_heavy_rows_stays_under_budget() {
+        use prost::Message;
+
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let mut events = conn.events();
+        // 999 cellules de `e` suivi de 30 accents aigus (U+0301), 360 lignes, puis sortie.
+        let cell = format!("e{}", "\\314\\201".repeat(30));
+        let script = format!(
+            "l=$(printf '{cell}%.0s' $(seq 1 999)); i=0; \
+             while [ $i -lt 360 ]; do echo \"$l\"; i=$((i+1)); done; exit 5"
+        );
+        let id = conn
+            .terminal_create(create(&["sh", "-c", &script], 1000, 50))
+            .await
+            .unwrap();
+        assert_eq!(wait_exit(&mut events, &id).await, Some(5));
+        let rows = timeout(WAIT, conn.terminal_scrollback(&id, 0, 500))
+            .await
+            .expect("réponse d'historique : connexion coupée ?")
+            .unwrap();
+        let size: usize = rows.iter().map(|r| r.encoded_len()).sum();
+        assert!(size <= 4 * 1024 * 1024, "{size} octets");
+        assert!((50..300).contains(&rows.len()), "{} lignes", rows.len());
+        // 15 accents au plus par cellule.
+        let text = row_text(&rows[0]);
+        let cells: Vec<usize> = text
+            .trim_end()
+            .split('e')
+            .skip(1)
+            .map(|accents| accents.chars().count())
+            .collect();
+        assert!(
+            cells.len() > 900 && cells.iter().all(|&n| n == 15),
+            "{cells:?}"
+        );
+        // La suite, à la demande.
+        let rest = conn
+            .terminal_scrollback(&id, rows.len() as u32, 500)
+            .await
+            .unwrap();
+        assert!(!rest.is_empty());
+        conn.status().await.unwrap();
+    }
+
     /// Sans client attaché, l'émulateur du démon répond à `CSI c` (DA) dans le PTY.
     #[tokio::test]
     async fn replies_reach_pty() {

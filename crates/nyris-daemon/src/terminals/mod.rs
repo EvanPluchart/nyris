@@ -5,7 +5,8 @@
 //! - `supervise` tient la connexion (reconnexion comprise) ; sa lectrice (`follow`) vide sans
 //!   relâche `PtyHostClient::events()` et n'attend jamais une requête au pty-host : la file des
 //!   événements partage la lectrice avec les réponses, l'attendre là serait un interblocage ;
-//! - `write_ops` envoie dans l'ordre les écritures (frappe des clients, réponses des émulateurs) et
+//! - une tâche d'écriture par terminal envoie dans l'ordre les écritures (frappe des clients, réponses de
+//!   l'émulateur, bornées) et
 //!   les redimensionnements ;
 //! - les autres requêtes (`Spawn`, `Kill`) partent des tâches de requête du serveur.
 
@@ -27,7 +28,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::pty_host::{PtyEvent, PtyHostClient};
 use crate::server::{ConnHandle, response};
-use session::{Cmd, HIGH, Outputs, Terminal};
+use session::{Cmd, HIGH, OpKind, Outputs, Terminal};
 
 /// Pause de `supervise` entre deux connexions, doublée à chaque échec.
 const RECONNECT_EVERY: Duration = Duration::from_millis(500);
@@ -41,22 +42,14 @@ const ADOPTED_SIZE: (u16, u16) = (80, 24);
 /// Lignes d'historique par `TerminalScrollback`.
 const MAX_SCROLLBACK_ROWS: usize = 500;
 
+/// Taille maximale d'une réponse d'historique ou d'une image, bien sous `MAX_FRAME_LEN` : au-delà, les
+/// lignes partent dans la réponse suivante (historique) ou dans une image de plus.
+const MESSAGE_BUDGET: usize = 4 * 1024 * 1024;
+
 type Host = Option<Arc<PtyHostClient>>;
 type Done = (u64, mpsc::OwnedPermit<Envelope>);
 /// Rendu d'un client : palette et taille de cellule en pixels.
 type ClientInfo = (ReplyPalette, (u16, u16));
-
-/// Opération sur un PTY, envoyée dans l'ordre par `write_ops` ; `done` : réponse au client.
-pub(crate) struct PtyOp {
-    pty_id: String,
-    kind: OpKind,
-    done: Option<Done>,
-}
-
-enum OpKind {
-    Write(Vec<u8>),
-    Resize((u16, u16)),
-}
 
 pub(crate) struct Terminals {
     map: Mutex<HashMap<String, Arc<Terminal>>>,
@@ -143,16 +136,17 @@ pub(crate) fn start(
     alive: watch::Sender<bool>,
 ) -> (Arc<Terminals>, JoinHandle<()>) {
     let (host_tx, host) = watch::channel(None);
-    let (ops, ops_rx) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(EVENTS);
     let terminals = Arc::new(Terminals {
         map: Mutex::new(HashMap::new()),
         host: host.clone(),
-        out: Outputs { events, ops },
+        out: Outputs {
+            events,
+            host: host.clone(),
+        },
         clients: Mutex::new(HashMap::new()),
         streams: Arc::new(Mutex::new(HashSet::new())),
     });
-    tokio::spawn(write_ops(ops_rx, host));
     let supervisor = tokio::spawn(supervise(paths, bin, alive, host_tx, terminals.clone()));
     (terminals, supervisor)
 }
@@ -207,36 +201,6 @@ async fn supervise(
     }
 }
 
-/// Écritures et redimensionnements, dans l'ordre d'arrivée, sur la connexion du moment.
-async fn write_ops(mut ops: mpsc::UnboundedReceiver<PtyOp>, host: watch::Receiver<Host>) {
-    while let Some(op) = ops.recv().await {
-        let client = host.borrow().clone();
-        let result = match (client, op.kind) {
-            (None, _) => Err(unavailable()),
-            (Some(c), OpKind::Write(data)) => {
-                c.write(&op.pty_id, data).await.map_err(pty_host_error)
-            }
-            (Some(c), OpKind::Resize((cols, rows))) => c
-                .resize(&op.pty_id, cols.into(), rows.into())
-                .await
-                .map_err(pty_host_error),
-        };
-        match (op.done, result) {
-            (Some((id, permit)), result) => {
-                let result = match result {
-                    Ok(()) => response::Result::Ok(v1::Empty {}),
-                    Err(e) => response::Result::Error(e),
-                };
-                permit.send(response(id, result));
-            }
-            (None, Err(e)) => {
-                tracing::debug!(pty_id = op.pty_id, error = e.message, "écriture perdue")
-            }
-            (None, Ok(())) => {}
-        }
-    }
-}
-
 impl Terminals {
     fn map(&self) -> MutexGuard<'_, HashMap<String, Arc<Terminal>>> {
         lock(&self.map)
@@ -244,16 +208,6 @@ impl Terminals {
 
     fn get(&self, id: &str) -> Option<Arc<Terminal>> {
         self.map().get(id).cloned()
-    }
-
-    fn op(&self, pty_id: &str, kind: OpKind, done: Option<Done>) {
-        let op = PtyOp {
-            pty_id: pty_id.into(),
-            kind,
-            done,
-        };
-        // `write_ops` vit tant que `self` (qui garde un émetteur) vit.
-        let _ = self.out.ops.send(op);
     }
 
     pub(crate) fn events(&self) -> broadcast::Receiver<v1::Event> {
@@ -614,9 +568,9 @@ impl Terminals {
             return;
         };
         if let Some(size) = self.take_pilot(conn, &term, None) {
-            self.op(&term.id, OpKind::Resize(size), None);
+            term.op(OpKind::Resize(size), None);
         }
-        self.op(&term.id, OpKind::Write(req.data), Some((id, permit)));
+        term.op(OpKind::Write(req.data), Some((id, permit)));
     }
 
     /// Comme [`Terminals::input`].
@@ -635,7 +589,7 @@ impl Terminals {
             return;
         };
         match self.take_pilot(conn, &term, Some(size(req.cols, req.rows))) {
-            Some(size) => self.op(&term.id, OpKind::Resize(size), Some((id, permit))),
+            Some(size) => term.op(OpKind::Resize(size), Some((id, permit))),
             None => {
                 permit.send(response(id, response::Result::Ok(v1::Empty {})));
             }

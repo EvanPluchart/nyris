@@ -11,8 +11,9 @@ use nyris_protocol::v1::{
     self, ClientKind, Envelope, RejectReason, envelope::Kind, hello::Auth, request::Method,
     response,
 };
-use nyris_protocol::{FrameError, PROTOCOL_VERSION, read_frame, write_frame};
+use nyris_protocol::{FrameError, MAX_FRAME_LEN, PROTOCOL_VERSION, read_frame, write_frame};
 use nyris_runtime::{Paths, PathsError, token};
+use prost::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -407,6 +408,9 @@ async fn write_loop<W>(
             envelope = rx.recv() => envelope,
         };
         let Some(envelope) = envelope else { return };
+        let Some(envelope) = fit(envelope) else {
+            continue;
+        };
         if let Err(e) = write_frame(&mut w, &envelope).await {
             tracing::debug!(error = %e, "trame non remise, connexion fermée");
             return;
@@ -416,12 +420,37 @@ async fn write_loop<W>(
     rx.close();
     let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, async {
         while let Some(envelope) = rx.recv().await {
+            let Some(envelope) = fit(envelope) else {
+                continue;
+            };
             if write_frame(&mut w, &envelope).await.is_err() {
                 return;
             }
         }
     })
     .await;
+}
+
+/// Une trame trop grosse ne coupe jamais la connexion : une réponse devient une erreur, le reste
+/// est jeté (un flux voit alors un trou de séquence, et son client se réattache).
+fn fit(envelope: Envelope) -> Option<Envelope> {
+    if envelope.encoded_len() <= MAX_FRAME_LEN {
+        return Some(envelope);
+    }
+    tracing::warn!(
+        len = envelope.encoded_len(),
+        "trame trop grosse, non envoyée"
+    );
+    match envelope.kind {
+        Some(Kind::Response(r)) => Some(response(
+            r.id,
+            response::Result::Error(v1::Error {
+                code: "too_large".into(),
+                message: "réponse trop grosse".into(),
+            }),
+        )),
+        _ => None,
+    }
 }
 
 /// Une requête, traitée dans sa propre tâche.
@@ -510,4 +539,41 @@ pub(crate) fn response(id: u64, result: response::Result) -> Envelope {
 /// Attend la phase `Closed` (ou la fin de `run`).
 async fn closed(phase: &mut watch::Receiver<Phase>) {
     let _ = phase.wait_for(|p| *p == Phase::Closed).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_envelopes_never_reach_the_socket() {
+        let huge = vec![0u8; MAX_FRAME_LEN + 1];
+        let rows = v1::Rows {
+            rows: vec![v1::Row {
+                runs: vec![v1::StyleRun {
+                    widths: huge.clone(),
+                    ..Default::default()
+                }],
+                wrapped: false,
+            }],
+        };
+        let too_big = response(7, response::Result::Rows(rows));
+        match fit(too_big).and_then(|e| e.kind) {
+            Some(Kind::Response(v1::Response {
+                id: 7,
+                result: Some(response::Result::Error(e)),
+            })) => assert_eq!(e.code, "too_large"),
+            other => panic!("erreur attendue : {other:?}"),
+        }
+        let stream = Envelope {
+            kind: Some(Kind::StreamData(v1::StreamData {
+                stream_id: 1,
+                seq: 0,
+                data: huge,
+            })),
+        };
+        assert!(fit(stream).is_none());
+        let small = response(1, response::Result::Ok(v1::Empty {}));
+        assert_eq!(fit(small.clone()), Some(small));
+    }
 }

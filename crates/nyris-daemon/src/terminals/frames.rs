@@ -12,6 +12,7 @@ use nyris_term::Cursor;
 use prost::Message;
 use tokio::time::{Instant, sleep_until};
 
+use super::MESSAGE_BUDGET;
 use super::session::{Terminal, View};
 use crate::server::ConnHandle;
 
@@ -79,10 +80,51 @@ pub(super) async fn push(
         let Some(frame) = sent.frame(&view, seq) else {
             continue;
         };
-        permit.send(stream_data(stream_id, seq, Kind::Frame(frame)));
-        seq += 1;
+        let mut permit = Some(permit);
+        for mut part in split(frame) {
+            let permit = match permit.take() {
+                Some(permit) => permit,
+                None => match conn.tx.reserve().await {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+            };
+            part.seq = seq;
+            permit.send(stream_data(stream_id, seq, Kind::Frame(part)));
+            seq += 1;
+        }
         last = Some(Instant::now());
     }
+}
+
+/// Découpe une image de plus de `MESSAGE_BUDGET` octets : la première garde tout l'en-tête, les
+/// suivantes ne portent que des lignes (ni défilement, ni remise à zéro, ni titre).
+fn split(mut frame: v1::Frame) -> Vec<v1::Frame> {
+    if frame.encoded_len() <= MESSAGE_BUDGET {
+        return vec![frame];
+    }
+    let rows = std::mem::take(&mut frame.rows);
+    let next = v1::Frame {
+        scrolled_into_history: 0,
+        history_reset: false,
+        title: None,
+        ..frame.clone()
+    };
+    let mut parts = Vec::new();
+    let mut part = frame;
+    let mut size = part.encoded_len();
+    for row in rows {
+        // Étiquette et longueur du champ répété : 6 octets au plus.
+        let len = row.encoded_len() + 6;
+        if size + len > MESSAGE_BUDGET && !part.rows.is_empty() {
+            parts.push(std::mem::replace(&mut part, next.clone()));
+            size = part.encoded_len();
+        }
+        size += len;
+        part.rows.push(row);
+    }
+    parts.push(part);
+    parts
 }
 
 /// Ce que le client affiche, d'après ce qu'on lui a envoyé.
@@ -204,6 +246,35 @@ mod tests {
 
     fn indexes(frame: &v1::Frame) -> Vec<u32> {
         frame.rows.iter().map(|r| r.index).collect()
+    }
+
+    #[test]
+    fn oversized_frames_are_split_under_budget() {
+        let big = "e\u{301}".repeat(60_000);
+        let frame = v1::Frame {
+            seq: 0,
+            rows: (0..100)
+                .map(|i| v1::FrameRow {
+                    index: i,
+                    row: Some(row(&big)),
+                })
+                .collect(),
+            scrolled_into_history: 3,
+            history_reset: true,
+            title: Some("t".into()),
+            lines: 100,
+            ..Default::default()
+        };
+        assert!(frame.encoded_len() > 3 * MESSAGE_BUDGET);
+        let parts = split(frame);
+        assert!(parts.len() >= 4, "{} parties", parts.len());
+        assert!(parts.iter().all(|p| p.encoded_len() <= MESSAGE_BUDGET));
+        let indexes: Vec<u32> = parts.iter().flat_map(indexes).collect();
+        assert_eq!(indexes, (0..100).collect::<Vec<_>>());
+        assert!(parts[0].history_reset && parts[0].scrolled_into_history == 3);
+        assert!(parts[1..].iter().all(|p| {
+            !p.history_reset && p.scrolled_into_history == 0 && p.title.is_none() && p.lines == 100
+        }));
     }
 
     #[test]
