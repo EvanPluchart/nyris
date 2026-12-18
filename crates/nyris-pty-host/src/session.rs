@@ -427,7 +427,8 @@ mod windows {
     use super::{CHUNK, Session, State, dims, err, parse_env};
     use crate::retention::Retention;
     use crate::windows_conpty::{
-        ConPtyMaster, ConPtySpawnConfig, env_pairs, spawn_conpty, terminate, wait,
+        ConPtyMaster, ConPtySpawnConfig, env_lookup, env_pairs, is_windows_batch_file,
+        resolve_executable, spawn_conpty, terminate, wait,
     };
 
     /// Code de sortie d'un enfant terminé par `Kill` (Windows n'a pas de signaux).
@@ -456,7 +457,30 @@ mod windows {
         };
         let env = parse_env(&spawn.env)?;
         let env = env_pairs((!spawn.env.is_empty()).then_some(env.as_slice()));
+        // `PATH` et `PATHEXT` de l'enfant, sinon ceux de l'hôte.
+        let var = |key| {
+            env_lookup(&env, key)
+                .map(String::from)
+                .or_else(|| std::env::var(key).ok())
+        };
+        let Some(application) =
+            resolve_executable(file, var("PATH").as_deref(), var("PATHEXT").as_deref())
+        else {
+            return Err(err("not_found", format!("'{file}' introuvable dans PATH")));
+        };
+        // `CreateProcessW` ne lance pas un script en `lpApplicationName` ;
+        // `%ComSpec% /c` et sa citation sûre : J2c.
+        if is_windows_batch_file(&application) {
+            return Err(err(
+                "unsupported",
+                format!(
+                    "script .cmd/.bat non pris en charge : {}",
+                    application.display()
+                ),
+            ));
+        }
         let spawned = spawn_conpty(ConPtySpawnConfig {
+            application: &application,
             file,
             args,
             cwd: Some(spawn.cwd.as_str()),

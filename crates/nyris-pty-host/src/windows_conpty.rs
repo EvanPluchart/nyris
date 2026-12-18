@@ -4,12 +4,83 @@
 //! Repris d'Orca, `native/orca-terminal-host/src/windows_conpty.rs` (commit
 //! aa011193), Copyright (c) 2026 Lovecast Inc., licence MIT (voir
 //! `THIRD_PARTY_NOTICES.md` et `LICENSES/Orca-MIT.txt`). Retiré pour J2c :
-//! `conpty.dll` embarquée et repli, job objects, recherche `PATHEXT`, fichiers
-//! `.cmd`/`.bat`, détection msys. Adapté : `windows-sys` au lieu de
-//! déclarations FFI à la main, `OwnedHandle` de std.
+//! `conpty.dll` embarquée et repli, job objects, fichiers `.cmd`/`.bat`
+//! (refusés), détection msys. Adapté : `windows-sys` au lieu de déclarations
+//! FFI à la main, `OwnedHandle` de std ; résolution de l'exécutable durcie
+//! (jamais le dossier courant ni une entrée relative de `PATH`, chemin absolu
+//! passé en `lpApplicationName`).
 
 // Les fonctions pures sont testées sur toutes les plateformes.
 #![cfg_attr(not(windows), allow(dead_code))]
+
+use std::path::{Path, PathBuf};
+
+/// Extensions de `PATHEXT` bien formées, sinon `.COM;.EXE;.BAT;.CMD`.
+pub fn sanitize_pathext_entries(pathext: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = pathext
+        .unwrap_or_default()
+        .split(';')
+        .map(str::trim)
+        .filter(|e| e.len() >= 2 && e.starts_with('.'))
+        .map(String::from)
+        .collect();
+    if out.is_empty() {
+        out = [".COM", ".EXE", ".BAT", ".CMD"].map(String::from).to_vec();
+    }
+    out
+}
+
+/// Script `.cmd`/`.bat` (Win32 ignore les espaces et points finaux).
+pub fn is_windows_batch_file(path: &Path) -> bool {
+    let name = path.to_string_lossy();
+    let name = name
+        .trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '.')
+        .to_ascii_lowercase();
+    name.ends_with(".cmd") || name.ends_with(".bat")
+}
+
+/// Dernière valeur de `key` (sans casse) dans `env`.
+pub fn env_lookup<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env.iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Chemin absolu de `file` : tel quel s'il est absolu, sinon cherché dans
+/// les entrées **absolues** de `path`. Jamais le dossier courant, ni une
+/// entrée vide ou relative, ni un nom relatif à séparateur (`.\x`, `bin/x`) :
+/// un `cmd.exe` posé dans un dépôt cloné ne doit pas être lancé. Sans
+/// extension, essaie celles de `pathext`.
+pub fn resolve_executable(
+    file: &str,
+    path: Option<&str>,
+    pathext: Option<&str>,
+) -> Option<PathBuf> {
+    let exts = sanitize_pathext_entries(pathext);
+    let find = |base: &Path| -> Option<PathBuf> {
+        if base.extension().is_some() && base.is_file() {
+            return Some(base.to_path_buf());
+        }
+        exts.iter()
+            .map(|ext| {
+                let mut with_ext = base.as_os_str().to_os_string();
+                with_ext.push(ext);
+                PathBuf::from(with_ext)
+            })
+            .find(|p| p.is_file())
+    };
+    let candidate = Path::new(file);
+    if candidate.is_absolute() {
+        return find(candidate);
+    }
+    if file.is_empty() || file.contains(['/', '\\']) || candidate.components().count() != 1 {
+        return None;
+    }
+    std::env::split_paths(path?)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| find(&dir.join(file)))
+}
 
 /// Cite un argument selon les règles de `CommandLineToArgvW` / CRT MS.
 pub fn quote_windows_arg(arg: &str) -> String {
@@ -112,7 +183,9 @@ mod win32 {
     use std::ffi::c_void;
     use std::fs::File;
     use std::io;
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{HANDLE, S_OK, WAIT_OBJECT_0};
@@ -265,6 +338,9 @@ mod win32 {
     }
 
     pub struct ConPtySpawnConfig<'a> {
+        /// Exécutable résolu (absolu), passé en `lpApplicationName`.
+        pub application: &'a Path,
+        /// `argv[0]` tel que donné, pour la ligne de commande.
         pub file: &'a str,
         pub args: &'a [String],
         pub cwd: Option<&'a str>,
@@ -317,6 +393,12 @@ mod win32 {
         drop((pty_in_read, pty_out_write));
 
         let attrs = AttrList::pseudoconsole(hpc)?;
+        let application: Vec<u16> = cfg
+            .application
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let mut cmd_line = wide(&build_windows_command_line(cfg.file, cfg.args));
         let cwd = cfg.cwd.filter(|c| !c.is_empty()).map(wide);
         let env = build_windows_env_block(cfg.env);
@@ -334,10 +416,11 @@ mod win32 {
         // SAFETY: un gestionnaire nul ne touche qu'à ce drapeau du processus.
         unsafe { SetConsoleCtrlHandler(None, 0) };
         // SAFETY: tous les pointeurs restent valides pendant l'appel ;
-        // `cmd_line` est modifiable et terminée par NUL, `env` aussi (double NUL).
+        // `application` est terminée par NUL ; `cmd_line` est modifiable et
+        // terminée par NUL, `env` aussi (double NUL).
         let created = unsafe {
             CreateProcessW(
-                ptr::null(),
+                application.as_ptr(),
                 cmd_line.as_mut_ptr(),
                 ptr::null(),
                 ptr::null(),
@@ -405,6 +488,77 @@ mod tests {
         ]);
         let decoded = String::from_utf16(&block).unwrap();
         assert_eq!(decoded, "alpha=1\0PATH=C:\\b\0TERM=xterm\0\0");
+    }
+
+    #[test]
+    fn pathext_and_batch_detection() {
+        assert_eq!(
+            sanitize_pathext_entries(Some(".COM;;.EXE; ;.;BAT;.CMD;")),
+            vec![".COM", ".EXE", ".CMD"]
+        );
+        assert_eq!(sanitize_pathext_entries(None).len(), 4);
+        assert!(is_windows_batch_file(Path::new(r"C:\Tools\npm.CMD")));
+        assert!(is_windows_batch_file(Path::new(r"C:\Tools\run.bat. ")));
+        assert!(!is_windows_batch_file(Path::new(r"C:\Tools\node.exe")));
+    }
+
+    /// Un leurre dans le dossier courant (celui du test) n'est jamais trouvé,
+    /// même avec `.`, une entrée vide ou un nom relatif ; le vrai l'est dans
+    /// une entrée absolue de `PATH`.
+    #[test]
+    fn resolver_never_searches_the_current_directory() {
+        let decoy = tempfile::Builder::new()
+            .prefix("nyris-decoy-")
+            .suffix(".exe")
+            .tempfile_in(".")
+            .unwrap();
+        let name = decoy
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let stem = name.strip_suffix(".exe").unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap().into_string().unwrap();
+        let ext = Some(".exe");
+
+        let cwd_only = path(&[Path::new("."), Path::new(""), elsewhere.path()]);
+        assert_eq!(resolve_executable(stem, Some(&cwd_only), ext), None);
+        assert_eq!(resolve_executable(&name, Some(&cwd_only), ext), None);
+        assert_eq!(
+            resolve_executable(&format!("./{name}"), Some(&cwd_only), ext),
+            None
+        );
+        assert_eq!(resolve_executable(stem, None, ext), None);
+
+        let real = bin.path().join(&name);
+        std::fs::write(&real, b"").unwrap();
+        let with_bin = path(&[Path::new("."), elsewhere.path(), bin.path()]);
+        assert_eq!(
+            resolve_executable(stem, Some(&with_bin), ext),
+            Some(real.clone())
+        );
+        assert_eq!(
+            resolve_executable(&name, Some(&with_bin), ext),
+            Some(real.clone())
+        );
+
+        // Absolu : tel quel s'il existe, extension ajoutée s'il n'en a pas.
+        let abs = real.to_str().unwrap();
+        assert_eq!(resolve_executable(abs, None, ext), Some(real.clone()));
+        let abs_stem = bin.path().join(stem);
+        assert_eq!(
+            resolve_executable(abs_stem.to_str().unwrap(), None, ext),
+            Some(real)
+        );
+        let missing = bin.path().join("absent.exe");
+        assert_eq!(
+            resolve_executable(missing.to_str().unwrap(), None, ext),
+            None
+        );
     }
 
     #[test]

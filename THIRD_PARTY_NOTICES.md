@@ -47,9 +47,10 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   réveil et nom de terminal explicite retirés, `UnixPtyChild::try_wait` ajouté, blocs `unsafe`
   explicites dans les `unsafe fn` (édition 2024).
 - Modifications de `windows_conpty.rs` : partie de base seulement (création, E/S, redimensionnement,
-  sortie) ; `conpty.dll` embarquée et repli, job objects, recherche `PATHEXT`, fichiers
-  `.cmd`/`.bat` et détection msys retirés ; `windows-sys` et `OwnedHandle` de std au lieu de
-  déclarations FFI à la main ; commentaires traduits.
+  sortie) ; `conpty.dll` embarquée et repli, job objects, lancement des `.cmd`/`.bat` et
+  détection msys retirés ; résolution de l'exécutable durcie (jamais le dossier courant ni une
+  entrée relative de `PATH`, chemin absolu en `lpApplicationName`) ; `windows-sys` et
+  `OwnedHandle` de std au lieu de déclarations FFI à la main ; commentaires traduits.
 - Idées seulement, sans code copié : `native/orca-terminal-host/src/pty_session.rs` (écritures
   bornées à 16 MiB sur un thread dédié, lecture suspendue sous contre-pression), dans
   `crates/nyris-pty-host/src/session.rs`.

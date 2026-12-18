@@ -79,7 +79,7 @@ impl Host {
             paths,
             home,
         };
-        // Le jeton est posé après la publication du socket.
+        // Le jeton est posé avant la publication du socket : `raw` réessaie.
         let deadline = Instant::now() + Duration::from_secs(3);
         while token::read(&host.paths.pty_host_token_path()).is_err() {
             assert!(
@@ -103,11 +103,16 @@ impl Host {
     async fn raw(&self) -> Client {
         let stream: Box<dyn Stream> = match self.paths.pty_host_endpoint().unwrap() {
             #[cfg(unix)]
-            Endpoint::UnixSocket { dir, name } => Box::new(
-                tokio::net::UnixStream::connect(dir.join(name))
-                    .await
-                    .unwrap(),
-            ),
+            Endpoint::UnixSocket { dir, name } => {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match tokio::net::UnixStream::connect(dir.join(&name)).await {
+                        Ok(stream) => break Box::new(stream),
+                        Err(e) if Instant::now() > deadline => panic!("{e}"),
+                        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
+                }
+            }
             #[cfg(windows)]
             Endpoint::NamedPipe(name) => {
                 // Toutes les instances peuvent être prises un court instant.
