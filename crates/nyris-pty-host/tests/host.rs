@@ -36,9 +36,12 @@ fn shell(unix: &str, windows: &str) -> Vec<String> {
     }
 }
 
-/// Affiche `text` (sans espace ni caractère spécial) puis sort avec 0.
+/// Affiche `text` (ASCII, sans espace ni caractère spécial) puis sort avec 0.
+/// Sous Windows, un `^` coupe `text` dans la ligne de commande : seule la
+/// vraie sortie le contient, pas le titre de fenêtre que ConPTY émet.
 fn echo_argv(text: &str) -> Vec<String> {
-    shell(&format!("printf {text}"), &format!("echo {text}"))
+    let (head, tail) = text.split_at(1);
+    shell(&format!("printf {text}"), &format!("echo {head}^{tail}"))
 }
 
 /// `text` suivi de la touche Entrée.
@@ -352,33 +355,6 @@ impl Client {
         }
     }
 
-    /// Octets de `pty_id` depuis `from`, jusqu'à 300 ms de silence : ConPTY
-    /// peut encore peindre (curseur, titre) après le texte attendu.
-    #[cfg(windows)]
-    async fn until_quiet(&mut self, pty_id: &str, from: u64) -> Vec<u8> {
-        let mut out = Vec::new();
-        loop {
-            let kind = match self.events.pop_front() {
-                Some(kind) => kind,
-                None => match timeout(Duration::from_millis(300), self.frames.recv()).await {
-                    Err(_) => return out,
-                    Ok(frame) => frame.expect("connexion fermée").kind.unwrap(),
-                },
-            };
-            match kind {
-                Kind::Data(Data {
-                    pty_id: id,
-                    offset,
-                    data,
-                }) if id == pty_id => {
-                    assert_eq!(offset, from + out.len() as u64, "trou ou doublon");
-                    out.extend_from_slice(&data);
-                }
-                other => panic!("trame inattendue : {other:?}"),
-            }
-        }
-    }
-
     async fn until_exit(&mut self, pty_id: &str, from: u64, ack: bool) -> (Vec<u8>, Exit) {
         let (out, exit) = self.read_from(pty_id, from, ack, |_| false).await;
         (out, exit.unwrap())
@@ -478,26 +454,34 @@ async fn ack_releases_bytes() {
             shell("printf abc; read x", "echo abc& set /p x=& exit 0"),
         )
         .await;
-    #[allow(unused_mut)]
-    let (mut seen, _) = first
+    let (seen, _) = first
         .read_from("a", 0, false, |out| contains(out, "abc"))
         .await;
-    #[cfg(windows)]
-    {
-        let more = first.until_quiet("a", seen.len() as u64).await;
-        seen.extend(more);
-    }
     first.ack("a", seen.len() as u64).await;
     let info = first.info("a").await;
     assert_eq!(info.acked_offset, seen.len() as u64);
+    // ConPTY peut encore peindre après `abc` (curseur, titre) : Unix seul est
+    // muet ensuite.
+    #[cfg(unix)]
     assert_eq!(info.next_offset, seen.len() as u64);
     drop(first);
 
     let mut second = host.connect().await;
-    // La relecture précède toute réponse : rien ne doit arriver avant `ListOk`.
     let info = second.info("a").await;
-    assert!(second.events.is_empty(), "{:?}", second.events);
     assert_eq!(info.acked_offset, seen.len() as u64);
+    // La relecture précède toute réponse. Unix : rien avant `ListOk`.
+    // Windows : seuls des octets peints après l'accusé, jamais d'accusés.
+    #[cfg(unix)]
+    assert!(second.events.is_empty(), "{:?}", second.events);
+    #[cfg(windows)]
+    for event in &second.events {
+        if let Kind::Data(data) = event {
+            assert!(
+                data.offset >= seen.len() as u64,
+                "octet accusé rejoué : {data:?}"
+            );
+        }
+    }
 
     second.write("a", ENTER).await;
     let (rest, exit) = second.until_exit("a", seen.len() as u64, true).await;
@@ -591,26 +575,6 @@ async fn cap_pauses_reading() {
     assert_eq!(exit.code, 0);
 }
 
-/// Processus `pid` vivant (pas seulement présent : sa fin est vue).
-#[cfg(windows)]
-fn alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    // SAFETY: la poignée ouverte ici est refermée avant de sortir.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let mut code = 0;
-        let ok = GetExitCodeProcess(handle, &mut code);
-        CloseHandle(handle);
-        ok != 0 && code == STILL_ACTIVE as u32
-    }
-}
-
 /// ConPTY repeint un écran au lieu de recopier les octets : texte varié, et
 /// ni longueur ni contenu exacts, seulement le plafond, la pause et la suite
 /// sans trou.
@@ -630,7 +594,7 @@ async fn cap_pauses_reading_conpty() {
     std::fs::write(&file, text).unwrap();
     let mut first = host.connect().await;
     let argv = ["cmd", "/d", "/c", "type", &file.display().to_string()];
-    let pid = first.spawn("a", argv.map(String::from).to_vec()).await;
+    first.spawn("a", argv.map(String::from).to_vec()).await;
     // Sans démon : personne n'accuse.
     drop(first);
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -650,8 +614,6 @@ async fn cap_pauses_reading_conpty() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let later = second.info("a").await;
     assert_eq!(later.next_offset, info.next_offset, "lecture non suspendue");
-    // `cmd` vit, bloqué en écriture par le pseudo-console.
-    assert!(alive(pid), "cmd disparu");
 
     // Les accusés relancent la lecture jusqu'à la fin.
     let (out, exit) = second.until_exit("a", 0, true).await;

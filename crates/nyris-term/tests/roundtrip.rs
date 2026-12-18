@@ -722,3 +722,48 @@ fn random_bytes_always_roundtrip() {
         assert_same(&emu, &copy, &format!("cas {case}"));
     }
 }
+
+/// Titres hostiles : 10 000 empilements de titres de 100 Kio. La mémoire des titres reste bornée
+/// (64 entrées d'au plus 1 Kio, titre vivant compris), et l'instantané fait l'aller-retour.
+#[test]
+fn title_memory_is_bounded() {
+    let mut emu = Emulator::new(COLS, ROWS, HIST);
+    let big = "t".repeat(100 * 1024);
+    for i in 0..10_000 {
+        // Un titre neuf de 100 Kio tous les 100 empilements : 10 Mo à analyser au lieu de 1 Go.
+        if i % 100 == 0 {
+            emu.feed(format!("\x1b]2;{i}{big}\x07").as_bytes());
+        }
+        emu.feed(b"\x1b[22t");
+    }
+    let term = emu.term();
+    let stack = term.title_stack();
+    let stacked: usize = stack.iter().flatten().map(String::len).sum();
+    assert!(stack.len() <= 64, "{}", stack.len());
+    assert!(stacked <= 64 * 1024, "{stacked}");
+    assert!(term.title().is_some_and(|t| t.len() <= 1024));
+
+    let copy = Emulator::restore(&through_bytes(&emu.snapshot()), HIST);
+    assert_same(&emu, &copy, "titres bornés");
+
+    // Un instantané forgé (pile et titres démesurés) est borné au décodage.
+    let mut forged = emu.snapshot();
+    forged.title = Some(big.clone());
+    forged.title_stack = (0..200).map(|i| Some(format!("{i}{big}"))).collect();
+    let decoded = Snapshot::decode(&forged.encode()).expect("décodage");
+    assert_eq!(decoded.title_stack.len(), 64);
+    assert!(
+        decoded.title_stack[63]
+            .as_deref()
+            .unwrap()
+            .starts_with("199")
+    );
+    assert!(decoded.title.as_deref().is_some_and(|t| t.len() <= 1024));
+    assert!(
+        decoded
+            .title_stack
+            .iter()
+            .flatten()
+            .all(|t| t.len() <= 1024)
+    );
+}

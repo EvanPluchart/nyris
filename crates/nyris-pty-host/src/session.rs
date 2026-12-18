@@ -533,7 +533,7 @@ mod windows {
                     .spawn(move || {
                         read_loop(&session, reader);
                         // L'EOF suit la fermeture du pseudo-console, donc la fin de l'enfant.
-                        let code = waiter.join().unwrap_or(KILLED_EXIT_CODE);
+                        let code = waiter.join().ok().flatten().unwrap_or(KILLED_EXIT_CODE);
                         session.exited((code as i32, 0));
                     })
             });
@@ -551,6 +551,11 @@ mod windows {
         pub fn resize(&self, cols: u32, rows: u32) -> Result<(), v1::Err> {
             let (cols, rows) = dims(cols, rows)?;
             // Pseudo-console déjà fermé (enfant sorti) : rien à faire.
+            // ponytail: si la lectrice est suspendue au plafond, conhost est
+            // bloqué sur le tube de sortie ; `ResizePseudoConsole` pourrait
+            // alors attendre (cas rare, non observé), et avec lui le thread
+            // du serveur qui reçoit les accusés. Passer l'appel sur un thread
+            // à part si cela se produit.
             if let Some(master) = &*self.pty.master() {
                 master
                     .resize(cols, rows)
@@ -572,12 +577,17 @@ mod windows {
         /// Attend la fin de l'enfant, puis ferme le pseudo-console (hors
         /// verrou : la fermeture attend que la lectrice draine la sortie, ce
         /// qui peut durer tant que le plafond n'est pas accusé).
-        fn wait_child(&self) -> u32 {
-            let code = wait(&self.pty.process);
+        fn wait_child(&self) -> Option<u32> {
+            // ponytail: attente impossible (poignée invalide, jamais vu) : le
+            // pseudo-console reste ouvert, l'enfant peut être vivant ; `Exit`
+            // ne viendra qu'avec un EOF de conhost, code 1.
+            let code = wait(&self.pty.process)
+                .inspect_err(|e| eprintln!("nyris-pty-host : attente de {} : {e}", self.id))
+                .ok()?;
             self.state().reaped = true;
             let master = self.pty.master().take();
             drop(master);
-            code
+            Some(code)
         }
     }
 

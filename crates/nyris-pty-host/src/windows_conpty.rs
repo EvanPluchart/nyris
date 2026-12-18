@@ -240,15 +240,20 @@ mod win32 {
     }
 
     /// Attend la fin du processus ; rend son code de sortie.
-    pub fn wait(process: &OwnedHandle) -> u32 {
+    /// Attend la fin du processus ; rend son code de sortie. Une erreur
+    /// d'attente ne rend jamais `STILL_ACTIVE` (259) pour un code.
+    pub fn wait(process: &OwnedHandle) -> io::Result<u32> {
         let handle = process.as_raw_handle() as HANDLE;
-        let mut code = 1;
+        let mut code = 0;
         // SAFETY: `handle` est un processus ouvert, tenu par `process`.
         unsafe {
-            WaitForSingleObject(handle, INFINITE);
-            GetExitCodeProcess(handle, &mut code);
+            if WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0
+                || GetExitCodeProcess(handle, &mut code) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
-        code
+        Ok(code)
     }
 
     /// Termine le processus avec `code` ; sans effet s'il a déjà fini.
@@ -257,10 +262,11 @@ mod win32 {
         // SAFETY: `handle` est un processus ouvert, tenu par `process` : son
         // PID ne peut pas être réattribué tant qu'il est ouvert.
         unsafe {
-            if TerminateProcess(handle, code) == 0
-                && WaitForSingleObject(handle, 0) != WAIT_OBJECT_0
-            {
-                return Err(io::Error::last_os_error());
+            if TerminateProcess(handle, code) == 0 {
+                let error = io::Error::last_os_error();
+                if WaitForSingleObject(handle, 0) != WAIT_OBJECT_0 {
+                    return Err(error);
+                }
             }
         }
         Ok(())

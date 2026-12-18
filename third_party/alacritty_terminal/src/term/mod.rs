@@ -39,13 +39,14 @@ pub const MIN_COLUMNS: usize = 2;
 pub const MIN_SCREEN_LINES: usize = 1;
 
 /// Max size of the window title stack.
-const TITLE_STACK_MAX_DEPTH: usize = 4096;
+const TITLE_STACK_MAX_DEPTH: usize = 64; // nyris-patch: 4096 upstream
+const MAX_TITLE: usize = 1024; // nyris-patch: bounded title, in bytes
 
 /// Default semantic escape characters.
 pub const SEMANTIC_ESCAPE_CHARS: &str = ",│`|:\"' ()[]{}<>\t";
 
 /// Max size of the keyboard modes.
-const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = TITLE_STACK_MAX_DEPTH;
+const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = 4096; // nyris-patch: was TITLE_STACK_MAX_DEPTH
 
 /// Default tab interval, corresponding to terminfo `it` value.
 const INITIAL_TABSTOPS: usize = 8;
@@ -2229,6 +2230,7 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn set_title(&mut self, title: Option<String>) {
+        let title = title.map(|mut t| { let mut end = t.len().min(MAX_TITLE); while !t.is_char_boundary(end) { end -= 1; } t.truncate(end); t }); // nyris-patch
         trace!("Setting title to '{title:?}'");
 
         self.title.clone_from(&title);
@@ -3277,10 +3279,10 @@ mod tests {
         assert!(term.title_stack.is_empty());
 
         // Title stack doesn't grow infinitely.
-        for _ in 0..4097 {
+        for _ in 0..65 { // nyris-patch: 4097 upstream
             term.push_title();
         }
-        assert_eq!(term.title_stack.len(), 4096);
+        assert_eq!(term.title_stack.len(), 64); // nyris-patch: 4096 upstream
 
         // Title and title stack reset when terminal state is reset.
         term.push_title();

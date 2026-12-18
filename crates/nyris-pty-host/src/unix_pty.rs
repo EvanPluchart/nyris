@@ -227,10 +227,11 @@ fn build_exec_candidates(
         .unwrap_or("/usr/bin:/bin");
 
     let mut out = Vec::new();
-    for dir in path_val.split(':') {
-        let candidate = if dir.is_empty() {
-            format!("./{file}")
-        } else if dir.ends_with('/') {
+    // Entrées absolues seulement : une entrée vide ou relative se résoudrait
+    // dans le dossier courant (le projet de l'utilisateur), où un exécutable
+    // planté dans un dépôt cloné serait lancé.
+    for dir in path_val.split(':').filter(|dir| dir.starts_with('/')) {
+        let candidate = if dir.ends_with('/') {
             format!("{dir}{file}")
         } else {
             format!("{dir}/{file}")
@@ -701,5 +702,37 @@ mod tests {
         });
         let err = res.err().expect("échec attendu");
         assert!(err.contains("execve"), "{err}");
+    }
+
+    /// Un leurre exécutable dans le dossier de l'enfant (`./x`) et dans
+    /// `rel/x` n'est jamais lancé par une entrée vide ou relative de `PATH`.
+    #[test]
+    fn path_never_resolves_against_the_current_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("rel")).unwrap();
+        for decoy in [dir.path().join("decoy"), dir.path().join("rel/decoy")] {
+            std::fs::write(&decoy, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = |v: &str| [("PATH".to_string(), v.to_string())];
+        let only_relative = build_exec_candidates("decoy", &path(":rel")).expect_err("vide");
+        assert!(only_relative.contains("aucun candidat"), "{only_relative}");
+        let env = path(":/nonexistent:rel");
+        assert_eq!(
+            build_exec_candidates("decoy", &env).unwrap(),
+            [CString::new("/nonexistent/decoy").unwrap()]
+        );
+
+        let res = spawn_unix_pty(UnixPtySpawnConfig {
+            file: "decoy",
+            args: &[],
+            cwd: dir.path().to_str(),
+            env: Some(&env),
+            cols: 80,
+            rows: 24,
+        });
+        assert!(res.is_err(), "leurre lancé");
     }
 }

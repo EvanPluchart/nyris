@@ -63,8 +63,11 @@ pub enum SnapshotError {
 /// Plafond des dimensions de l'émulateur (et du décodage : un point de reprise lu sur disque n'est pas
 /// sûr) ; au-delà, un client hostile ferait allouer des milliards de cellules.
 pub(crate) const MAX_DIM: u16 = 1000;
-/// Titres tronqués à l'instantané : vte ne borne pas un OSC, et la pile en garde 4096.
+/// Titres tronqués à l'instantané et au décodage : vte ne borne pas un OSC. Le `Term` vendu borne
+/// aussi le titre vivant à 1 Kio (`third_party/alacritty_terminal/PATCHES.md`).
 const MAX_TITLE: usize = 1024;
+/// Profondeur de la pile des titres, la même que celle du `Term` vendu.
+const MAX_TITLE_STACK: usize = 64;
 
 impl Snapshot {
     pub fn encode(&self) -> Vec<u8> {
@@ -148,8 +151,12 @@ impl Snapshot {
             charset: p.charset.min(3) as u8,
             cursor_shape: p.cursor_shape.min(4) as u8,
             cursor_blinking: p.cursor_blinking,
-            title: p.title,
-            title_stack: p.title_stack.into_iter().map(|t| t.title).collect(),
+            title: p.title.as_deref().map(truncate),
+            // Les entrées les plus récentes, comme la pile du `Term`.
+            title_stack: p.title_stack[p.title_stack.len().saturating_sub(MAX_TITLE_STACK)..]
+                .iter()
+                .map(|t| t.title.as_deref().map(truncate))
+                .collect(),
         })
     }
 

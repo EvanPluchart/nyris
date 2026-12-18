@@ -7,7 +7,7 @@ dans le `Cargo.toml` racine. Licence Apache-2.0 (`LICENSE-APACHE`).
 Retraits (fichiers inutiles à la compilation comme dépendance) : `tests/` (46 Mo de références),
 `Cargo.lock`, `.cargo-ok`.
 
-Seul ajout : 9 lignes d'accesseurs publics dans `src/term/mod.rs`, juste avant `swap_alt`, aucune ligne
+Premier ajout : 9 lignes d'accesseurs publics dans `src/term/mod.rs`, juste avant `swap_alt`, aucune ligne
 existante modifiée. Ils servent à l'instantané fidèle de `crates/nyris-term` : lire l'état privé du `Term`
 (grille inactive, tabulations, région, jeu actif, titres) et écrire la grille inactive à la restauration
 (passer par `swap_alt` écraserait le curseur sauvegardé du primaire).
@@ -23,6 +23,26 @@ existante modifiée. Ils servent à l'instantané fidèle de `crates/nyris-term`
     pub fn title_stack(&self) -> &[Option<String>] { &self.title_stack }
     // nyris-patch (end)
 ```
+
+Bornes des titres (revue de sécurité, J2a tâche 4) : un flux hostile ne peut plus faire grossir la mémoire
+par le titre (OSC 0/2) ni par sa pile (`CSI 22 t`). Lignes modifiées ou ajoutées, toutes marquées
+`nyris-patch` sur la ligne même :
+
+```rust
+const TITLE_STACK_MAX_DEPTH: usize = 64; // nyris-patch: 4096 upstream
+const MAX_TITLE: usize = 1024; // nyris-patch: bounded title, in bytes
+const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = 4096; // nyris-patch: was TITLE_STACK_MAX_DEPTH
+        let title = title.map(|mut t| { let mut end = t.len().min(MAX_TITLE); while !t.is_char_boundary(end) { end -= 1; } t.truncate(end); t }); // nyris-patch
+        for _ in 0..65 { // nyris-patch: 4097 upstream
+        assert_eq!(term.title_stack.len(), 64); // nyris-patch: 4096 upstream
+```
+
+- La pile passe de 4096 à 64 entrées ; la pile des modes clavier garde 4096 (elle reprenait la même
+  constante).
+- `set_title` tronque le titre à 1024 octets sur une frontière de caractère avant de le garder et de
+  l'annoncer (`Event::Title`) : `push_title` ne clone donc jamais plus de 1 Kio.
+- Les deux dernières lignes adaptent le test unitaire amont de la pile (non exécuté par le
+  workspace).
 
 Montée de version : recopier la nouvelle version publiée, réappliquer ces lignes (`grep nyris-patch`),
 changer l'épinglage `=0.26.0` du `Cargo.toml` racine, puis `cargo test -p nyris-term`.
