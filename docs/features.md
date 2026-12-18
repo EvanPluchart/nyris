@@ -52,33 +52,37 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 
 ### Nouveau (hors Orca et T3Code)
 
-- [ ] État de connexion en direct dans la fenêtre (passer en « démon arrêté » sur ShuttingDown/EOF, bouton Réessayer) — revue finale J0
-- [ ] Direction artistique : références, ambiance, maquettes des écrans principaux avant de les coder
-- [ ] Logo Nyris : marque, icône d'app pour les 3 OS, versions monochromes, favicon
-- [ ] Design tokens : couleurs, typo, espacements, rayons, ombres, durées d'animation
-- [ ] Thème sombre et thème clair soignés, suivi du thème système, contrastes WCAG AA
-- [ ] Composants sur `gpui-kit` (Apache-2.0, 75+ composants, dock layout) habillés avec nos tokens ; composants maison seulement là où il manque quelque chose
-- [ ] Jeu d'icônes cohérent, licence compatible MIT
-- [ ] Moteur de raccourcis : actions nommées, keymap par défaut par OS, `keybindings.json` avec contextes (`when`), rechargement à chaud
-- [ ] Éditeur de raccourcis dans les réglages : recherche, détection des conflits, capture d'une touche
-- [ ] Palette de commandes : toutes les actions, avec leur raccourci
-- [ ] Ergonomie : tout faisable au clavier, focus visible, états vide / chargement / erreur prévus pour chaque écran
+- [x] État de connexion en direct dans la fenêtre (passer en « démon arrêté » sur ShuttingDown/EOF, bouton Réessayer) — revue finale J0
+- [x] Direction artistique : références, ambiance, maquettes des écrans principaux avant de les coder
+- [x] Logo Nyris : marque, icône d'app pour les 3 OS, versions monochromes, favicon
+- [x] Design tokens : couleurs, typo, espacements, rayons, ombres, durées d'animation
+- [x] Thème sombre et thème clair soignés, suivi du thème système, contrastes WCAG AA
+- [x] Composants sur `gpui-kit` (Apache-2.0, 75+ composants, dock layout) habillés avec nos tokens ; composants maison seulement là où il manque quelque chose
+- [x] Jeu d'icônes cohérent, licence compatible MIT
+- [x] Moteur de raccourcis : actions nommées, keymap par défaut par OS, `keybindings.json` avec contextes (`when`), rechargement à chaud
+- [x] Éditeur de raccourcis dans les réglages : recherche, détection des conflits, capture d'une touche
+- [x] Palette de commandes : toutes les actions, avec leur raccourci
+- [x] Ergonomie : tout faisable au clavier, focus visible, états vide / chargement / erreur prévus pour chaque écran — posé en J1 (F6, focus visible, états vide/erreur de la coquille) ; à tenir écran par écran
 
 ### Orca : réglages liés
 
-- [ ] Importer les raccourcis et réglages d'Orca
+- [~] Importer les raccourcis et réglages d'Orca — déplacé en J14 (spec J1 §8)
 
-- [ ] Theme, accent, density, UI font, app icon (Classic/Watercolor/Blue), left sidebar tint — orca:src/renderer/src/components/settings
-- [ ] Fully remappable keybindings (keybinding file) — orca:src/main/keybindings
+- [~] Theme, accent, density, UI font, app icon (Classic/Watercolor/Blue), left sidebar tint — orca:src/renderer/src/components/settings — en J1 : thème Système/Clair/Sombre et thèmes utilisateur ; le reste déplacé en J14 (spec J1 §8)
+- [x] Fully remappable keybindings (keybinding file) — orca:src/main/keybindings
 
 ### T3Code : personnalisation et accessibilité
 
-- [ ] Theme engine: custom palettes, custom CSS, background image, VS Code themes imported from OpenVSX, "ask an agent to make a theme", publish a theme — t3:apps/web/src/openVsxThemes.ts
-- [ ] Custom frontends: point the desktop app at a worktree's dev UI or your own fork build and hot-reload agent UI edits live — t3:docs/user/custom-frontends.md
-- [ ] Full keyboard workspace navigation (F6 cycles regions, sidebar and settings by keyboard) — t3:docs/user/keyboard-focus.md
-- [ ] `keybindings.json` with VS Code-style `when` conditions — t3:apps/server/src/keybindings.ts [maybe-in-orca]
+- [~] Theme engine: custom palettes, custom CSS, background image, VS Code themes imported from OpenVSX, "ask an agent to make a theme", publish a theme — t3:apps/web/src/openVsxThemes.ts — en J1 : thèmes utilisateur JSON rechargés à chaud ; OpenVSX → J2, thème par agent → J8, publication et image de fond → J14 (spec J1 §8)
+- [~] Custom frontends: point the desktop app at a worktree's dev UI or your own fork build and hot-reload agent UI edits live — t3:docs/user/custom-frontends.md — sans objet pour une app native (spec J1 §8)
+- [x] Full keyboard workspace navigation (F6 cycles regions, sidebar and settings by keyboard) — t3:docs/user/keyboard-focus.md
+- [x] `keybindings.json` with VS Code-style `when` conditions — t3:apps/server/src/keybindings.ts [maybe-in-orca]
 
 ## J2 — Terminal
+
+### Reporté de J1 (spec J1 §8)
+
+- [ ] Thèmes VS Code importés d'OpenVSX (palette du terminal et coloration)
 
 **Condition de reprise** : fermer, mettre à jour ou relancer l'app ne coupe aucun terminal ; en rouvrant, chaque terminal est là, sortie comprise.
 
@@ -393,6 +397,10 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Capability-driven UI: each provider declares fork/rollback/steer/plan support, and controls hide instead of failing at runtime — t3:docs/internals/03_providers.md [maybe-in-orca]
 
 ## J8 — Skills, MCP, plugins et CLI `nyris`
+
+### Reporté de J1 (spec J1 §8)
+
+- [ ] « Demander à un agent de faire un thème »
 
 ### Orca : skills, MCP, plugins
 
@@ -721,6 +729,12 @@ Remote control of a desktop/server Orca; the desktop owns every agent. Routes in
 - [ ] Every user capability is a service method reachable by MCP tools and scheduled tasks (agents can drive the whole app) — t3:AGENTS.md [maybe-in-orca]
 
 ## J14 — Réglages, mises à jour et sortie
+
+### Reporté de J1 (spec J1 §8)
+
+- [ ] Import des raccourcis et réglages d'Orca (avec la migration depuis Conductor)
+- [ ] Accent, densité, police d'UI, variantes d'icône d'app, teinte de la barre de gauche
+- [ ] Publier un thème ; image de fond
 
 ### Nouveau (hors Orca et T3Code)
 
