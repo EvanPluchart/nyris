@@ -36,11 +36,13 @@ pub fn read_doc(path: &Path) -> Result<Value, EditError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!([])),
         Err(e) => return Err(EditError::Io(e)),
     };
+    // Comme `file::parse` : certains éditeurs écrivent un BOM UTF-8, que `serde_json` refuse.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     if text.trim().is_empty() {
         return Ok(json!([]));
     }
     // L'erreur de serde_json donne déjà la ligne et la colonne.
-    serde_json::from_str(&text).map_err(|e| EditError::Invalid(format!("JSON invalide : {e}")))
+    serde_json::from_str(text).map_err(|e| EditError::Invalid(format!("JSON invalide : {e}")))
 }
 
 fn entries(doc: &mut Value) -> Result<&mut Vec<Value>, EditError> {
@@ -357,6 +359,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keybindings.json");
         std::fs::write(&path, " \n").unwrap();
+        assert_eq!(read_doc(&path).unwrap(), json!([]));
+    }
+
+    /// Un BOM UTF-8 (certains éditeurs en écrivent un) ne rend pas le fichier invalide : le
+    /// chargeur (`file::parse`) l'accepte, l'éditeur aussi.
+    #[test]
+    fn read_doc_strips_a_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        std::fs::write(&path, format!("\u{feff}{}", hand_written())).unwrap();
+        assert_eq!(read_doc(&path).unwrap(), hand_written());
+        std::fs::write(&path, "\u{feff}").unwrap();
         assert_eq!(read_doc(&path).unwrap(), json!([]));
     }
 
