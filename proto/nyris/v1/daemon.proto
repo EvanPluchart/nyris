@@ -54,6 +54,7 @@ message Request {
     TerminalScrollback terminal_scrollback = 9;
     TerminalKill terminal_kill = 10;
     TerminalSetClientInfo terminal_set_client_info = 11;
+    TerminalDetach terminal_detach = 12;
   }
 }
 message GetStatus {}

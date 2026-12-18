@@ -14,7 +14,7 @@ use prost::Message;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::mux::Mux;
+use crate::mux::{Detacher, Mux};
 use crate::{Endpoint, Paths, token};
 
 /// Connexion locale ouverte par [`open`].
@@ -140,7 +140,14 @@ impl Connection {
     ) -> Result<TerminalStream, ClientError> {
         // Abonné avant la requête : aucune trame du flux n'arrive sans destinataire.
         let stream_id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
-        let rx = self.subscribe(stream_id);
+        // Lâché sur un échec : le flux est retiré des deux côtés.
+        let stream = TerminalStream {
+            stream_id,
+            rx: self.subscribe(stream_id),
+            chunks: Vec::new(),
+            next_seq: 0,
+            detacher: self.mux.detacher(),
+        };
         let attach = v1::TerminalAttach {
             terminal_id: terminal_id.into(),
             cols: cols.into(),
@@ -148,12 +155,7 @@ impl Connection {
             stream_id,
         };
         match self.request(Method::TerminalAttach(attach)).await? {
-            Reply::TerminalAttached(_) => Ok(TerminalStream {
-                stream_id,
-                rx,
-                chunks: Vec::new(),
-                next_seq: 0,
-            }),
+            Reply::TerminalAttached(_) => Ok(stream),
             other => Err(unexpected("TerminalAttached", other)),
         }
     }
@@ -262,6 +264,14 @@ pub struct TerminalStream {
     rx: mpsc::Receiver<v1::StreamData>,
     chunks: Vec<u8>,
     next_seq: u64,
+    detacher: Detacher,
+}
+
+/// Lâcher le flux l'arrête aussi côté démon.
+impl Drop for TerminalStream {
+    fn drop(&mut self) {
+        self.detacher.detach(self.stream_id);
+    }
 }
 
 impl TerminalStream {
@@ -269,8 +279,8 @@ impl TerminalStream {
         self.stream_id
     }
 
-    /// Élément suivant. `None` : flux fini (connexion perdue, abonné trop lent, trou de séquence,
-    /// donnée illisible) ; se réattacher pour repartir d'un instantané neuf.
+    /// Élément suivant. `None` : flux fini (terminal oublié, connexion perdue, abonné trop lent,
+    /// trou de séquence, donnée illisible) ; se réattacher pour repartir d'un instantané neuf.
     pub async fn next(&mut self) -> Option<TerminalUpdate> {
         loop {
             let data = self.rx.recv().await?;
@@ -297,6 +307,10 @@ impl TerminalStream {
                 }
                 terminal_stream_item::Kind::Frame(frame) => {
                     return Some(TerminalUpdate::Frame(frame));
+                }
+                terminal_stream_item::Kind::End(_) => {
+                    self.rx.close();
+                    return None;
                 }
             }
         }

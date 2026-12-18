@@ -489,6 +489,10 @@ async fn handle(
             terminals.set_client_info(&conn, info);
             Done(v1::Empty {})
         }
+        Some(Method::TerminalDetach(detach)) => {
+            terminals.detach(&conn, detach);
+            Done(v1::Empty {})
+        }
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {

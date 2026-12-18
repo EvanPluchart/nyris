@@ -115,7 +115,7 @@ message Terminals { repeated TerminalInfo items = 1; }
 // `stream_id` choisi par le client, qui s'y abonne avant d'envoyer la requête ; refusé s'il est déjà
 // pris sur la connexion. `cols`/`rows` : taille de la vue du client, appliquée quand il devient pilote
 // (0 : jamais, cas de la CLI). Le flux porte des `TerminalStreamItem` : les morceaux de l'instantané,
-// puis des images.
+// puis des images, puis `end` quand le terminal est oublié.
 message TerminalAttach {
   string terminal_id = 1;
   uint32 cols = 2;
@@ -123,10 +123,15 @@ message TerminalAttach {
   uint64 stream_id = 4;
 }
 message TerminalAttached { uint64 stream_id = 1; }
+// Arrête le flux `stream_id` de la connexion ; sans effet s'il n'existe plus. Le client l'envoie sans
+// attendre la réponse (`Request.id` 0 possible).
+message TerminalDetach { uint64 stream_id = 1; }
 
-// Fait du client le pilote du terminal (sauf la CLI).
+// Fait du client le pilote du terminal (sauf la CLI). `Ok` dès que les octets sont en file d'écriture
+// du terminal (dans l'ordre) ; erreur `busy` si cette file est pleine.
 message TerminalInput { string terminal_id = 1; bytes data = 2; }
-// Fait du client le pilote : sa taille devient celle du terminal (sauf la CLI).
+// Fait du client le pilote : sa taille devient celle du terminal (sauf la CLI). Réponse comme
+// `TerminalInput`.
 message TerminalResize { string terminal_id = 1; uint32 cols = 2; uint32 rows = 3; }
 // Lignes d'historique de l'écran actif, index 0 = juste au-dessus de l'écran ; `count` borné à 500, et la
 // réponse à 4 Mio (moins de lignes que demandé : redemander la suite).
@@ -155,8 +160,11 @@ message TerminalStreamItem {
   oneof kind {
     SnapshotChunk chunk = 1;
     Frame frame = 2;
+    // Dernier élément : le terminal est oublié (tué après sa sortie).
+    StreamEnd end = 3;
   }
 }
+message StreamEnd {}
 // Les `data` recollés dans l'ordre forment un `TerminalSnapshot` encodé.
 message SnapshotChunk { uint32 index = 1; uint32 total = 2; bytes data = 3; }
 
@@ -170,6 +178,8 @@ message FrameRow { uint32 index = 1; Row row = 2; }
 message Frame {
   uint64 seq = 1;
   repeated FrameRow rows = 2;
+  // L'historique a grandi de n lignes (au plus `lines`, sinon `history_reset`) ; leur contenu se
+  // demande par `TerminalScrollback`.
   uint32 scrolled_into_history = 3;
   TerminalCursor cursor = 4;
   uint32 modes = 5;

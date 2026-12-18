@@ -4,10 +4,11 @@
 //! Tâches autour du pty-host :
 //! - `supervise` tient la connexion (reconnexion comprise) ; sa lectrice (`follow`) vide sans
 //!   relâche `PtyHostClient::events()` et n'attend jamais une requête au pty-host : la file des
-//!   événements partage la lectrice avec les réponses, l'attendre là serait un interblocage ;
-//! - une tâche d'écriture par terminal envoie dans l'ordre les écritures (frappe des clients, réponses de
-//!   l'émulateur, bornées) et
-//!   les redimensionnements ;
+//!   événements partage la lectrice avec les réponses, l'attendre là serait un interblocage. Elle
+//!   confie les octets à chaque terminal sans jamais l'attendre ;
+//! - par terminal, une tâche d'écriture envoie dans l'ordre les écritures (frappe des clients,
+//!   réponses de l'émulateur, bornées) et les redimensionnements, et une tâche d'accusés accuse ce
+//!   que son émulateur a traité : un terminal en retard ne met en pause que son PTY ;
 //! - les autres requêtes (`Spawn`, `Kill`) partent des tâches de requête du serveur.
 
 mod frames;
@@ -23,12 +24,12 @@ use nyris_protocol::v1::{self, ClientKind, Envelope, event, response};
 use nyris_runtime::Paths;
 use nyris_term::ReplyPalette;
 use tokio::sync::{broadcast, mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{sleep, timeout};
 
 use crate::pty_host::{PtyEvent, PtyHostClient};
 use crate::server::{ConnHandle, response};
-use session::{Cmd, HIGH, OpKind, Outputs, Terminal};
+use session::{Cmd, Op, Outputs, Terminal};
 
 /// Pause de `supervise` entre deux connexions, doublée à chaque échec.
 const RECONNECT_EVERY: Duration = Duration::from_millis(500);
@@ -47,7 +48,8 @@ const MAX_SCROLLBACK_ROWS: usize = 500;
 const MESSAGE_BUDGET: usize = 4 * 1024 * 1024;
 
 type Host = Option<Arc<PtyHostClient>>;
-type Done = (u64, mpsc::OwnedPermit<Envelope>);
+/// Flux ouverts, par `(connexion, stream_id)` : la tâche qui les sert (`None` pendant l'attachement).
+type Streams = Arc<Mutex<HashMap<(u64, u64), Option<AbortHandle>>>>;
 /// Rendu d'un client : palette et taille de cellule en pixels.
 type ClientInfo = (ReplyPalette, (u16, u16));
 
@@ -57,8 +59,7 @@ pub(crate) struct Terminals {
     out: Outputs,
     /// Palette et cellule de chaque connexion (`TerminalSetClientInfo`).
     clients: Mutex<HashMap<u64, ClientInfo>>,
-    /// Flux ouverts `(connexion, stream_id)`.
-    streams: Arc<Mutex<HashSet<(u64, u64)>>>,
+    streams: Streams,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -83,6 +84,43 @@ fn unavailable() -> v1::Error {
 
 fn pty_host_error(e: io::Error) -> v1::Error {
     error("pty_host", e.to_string())
+}
+
+/// Seul point où le démon accepte des octets d'un PTY : dédoublonnés (rejeu après reconnexion), puis
+/// confiés à l'émulateur, sans l'attendre. Ils sont accusés une fois traités (`session::acks`) ; la
+/// tâche 7 accusera ce qui est à la fois traité et écrit au journal.
+fn accept_bytes(term: &Terminal, offset: u64, data: Vec<u8>) {
+    let end = offset + data.len() as u64;
+    let skip = {
+        let mut meta = term.meta();
+        if end <= meta.accepted {
+            return;
+        }
+        if offset > meta.accepted {
+            tracing::warn!(
+                pty_id = term.id,
+                from = meta.accepted,
+                to = offset,
+                "octets manquants"
+            );
+        }
+        let skip = meta.accepted.saturating_sub(offset) as usize;
+        meta.accepted = end;
+        skip
+    };
+    let data = if skip == 0 {
+        data
+    } else {
+        data[skip..].to_vec()
+    };
+    term.feed(data, end);
+}
+
+fn done(result: Result<(), v1::Error>) -> response::Result {
+    match result {
+        Ok(()) => response::Result::Ok(v1::Empty {}),
+        Err(e) => response::Result::Error(e),
+    }
 }
 
 /// Bornes de l'émulateur (`nyris-term`) : la taille gardée ici est toujours la sienne.
@@ -145,7 +183,7 @@ pub(crate) fn start(
             host: host.clone(),
         },
         clients: Mutex::new(HashMap::new()),
-        streams: Arc::new(Mutex::new(HashSet::new())),
+        streams: Arc::default(),
     });
     let supervisor = tokio::spawn(supervise(paths, bin, alive, host_tx, terminals.clone()));
     (terminals, supervisor)
@@ -358,7 +396,7 @@ impl Terminals {
                         None => return true,
                     },
                 };
-                self.accept_bytes(client, &term, offset, data).await;
+                accept_bytes(&term, offset, data);
             }
             PtyEvent::Exit {
                 pty_id,
@@ -369,53 +407,16 @@ impl Terminals {
                 // Inconnu : son accusé part avec la réponse à `List`.
                 if let Some(term) = self.get(&pty_id) {
                     self.exited(&term, code);
-                    let end = term.meta().accepted;
-                    let _ = client.ack(&pty_id, end, true).await;
+                    // Accusé par l'émulateur une fois ses octets traités ; à sa place s'il est en panne.
+                    if !term.send(Cmd::Exited) {
+                        let end = term.meta().accepted;
+                        let _ = client.ack(&pty_id, end, true).await;
+                    }
                 }
             }
             PtyEvent::Lost => return false,
         }
         true
-    }
-
-    /// Seul point où le démon accepte des octets d'un PTY : dédoublonnés (rejeu après reconnexion),
-    /// confiés à l'émulateur, puis accusés. La tâche 7 le remplace : journal écrit, puis accusé.
-    async fn accept_bytes(
-        &self,
-        client: &PtyHostClient,
-        term: &Terminal,
-        offset: u64,
-        data: Vec<u8>,
-    ) {
-        let end = offset + data.len() as u64;
-        let skip = {
-            let mut meta = term.meta();
-            if end <= meta.accepted {
-                return;
-            }
-            if offset > meta.accepted {
-                tracing::warn!(
-                    pty_id = term.id,
-                    from = meta.accepted,
-                    to = offset,
-                    "octets manquants"
-                );
-            }
-            let skip = meta.accepted.saturating_sub(offset) as usize;
-            meta.accepted = end;
-            skip
-        };
-        term.feed(if skip == 0 {
-            data
-        } else {
-            data[skip..].to_vec()
-        });
-        let _ = client.ack(&term.id, end, false).await;
-        // ponytail: la pause tient toute la connexion au pty-host (le protocole de base n'a pas de
-        // pause par PTY) : un terminal en retard suspend les autres jusqu'à passer sous 128 KiB.
-        if term.pending() > HIGH {
-            term.drained().await;
-        }
     }
 
     async fn wait_host(&self) -> Result<Arc<PtyHostClient>, v1::Error> {
@@ -501,11 +502,15 @@ impl Terminals {
             .get(&req.terminal_id)
             .ok_or_else(|| not_found(&req.terminal_id))?;
         let key = (conn.id, req.stream_id);
-        if !lock(&self.streams).insert(key) {
-            return Err(error(
-                "stream_in_use",
-                format!("flux {} déjà ouvert", req.stream_id),
-            ));
+        {
+            let mut streams = lock(&self.streams);
+            if streams.contains_key(&key) {
+                return Err(error(
+                    "stream_in_use",
+                    format!("flux {} déjà ouvert", req.stream_id),
+                ));
+            }
+            streams.insert(key, None);
         }
         if req.cols > 0 && req.rows > 0 {
             term.meta().views.insert(conn.id, size(req.cols, req.rows));
@@ -514,13 +519,33 @@ impl Terminals {
             lock(&self.streams).remove(&key);
             return Err(not_found(&req.terminal_id));
         };
-        let streams = self.streams.clone();
+        let mut streams = lock(&self.streams);
+        // Détaché ou connexion fermée pendant l'attente.
+        let Some(slot) = streams.get_mut(&key) else {
+            return Err(error("detached", "flux arrêté pendant l'attachement"));
+        };
+        let all = self.streams.clone();
         let conn = conn.clone();
-        tokio::spawn(async move {
+        // Verrou tenu : la tâche ne peut pas finir avant d'être inscrite.
+        let task = tokio::spawn(async move {
             frames::push(term, conn, key.1, chunks, base).await;
-            lock(&streams).remove(&key);
+            let mut streams = lock(&all);
+            if streams
+                .get(&key)
+                .is_some_and(|t| t.as_ref().is_some_and(|t| t.id() == tokio::task::id()))
+            {
+                streams.remove(&key);
+            }
         });
+        *slot = Some(task.abort_handle());
         Ok(key.1)
+    }
+
+    /// Arrête un flux de `conn` ; sans effet s'il n'existe plus.
+    pub(crate) fn detach(&self, conn: &ConnHandle, req: v1::TerminalDetach) {
+        if let Some(Some(task)) = lock(&self.streams).remove(&(conn.id, req.stream_id)) {
+            task.abort();
+        }
     }
 
     /// `conn` devient pilote de `term` (jamais la CLI) ; rend la taille à donner au PTY si elle change.
@@ -552,7 +577,8 @@ impl Terminals {
         Some(want)
     }
 
-    /// Frappe d'un client, dans l'ordre de ses requêtes : appelée par la lectrice de la connexion.
+    /// Frappe d'un client, dans l'ordre de ses requêtes : appelée par la lectrice de la connexion,
+    /// répond dès que les octets sont en file d'écriture du terminal.
     pub(crate) fn input(
         &self,
         conn: &ConnHandle,
@@ -560,17 +586,8 @@ impl Terminals {
         req: v1::TerminalInput,
         permit: mpsc::OwnedPermit<Envelope>,
     ) {
-        let Some(term) = self.get(&req.terminal_id) else {
-            permit.send(response(
-                id,
-                response::Result::Error(not_found(&req.terminal_id)),
-            ));
-            return;
-        };
-        if let Some(size) = self.take_pilot(conn, &term, None) {
-            term.op(OpKind::Resize(size), None);
-        }
-        term.op(OpKind::Write(req.data), Some((id, permit)));
+        let result = self.queue(conn, &req.terminal_id, None, Some(Op::Write(req.data)));
+        permit.send(response(id, done(result)));
     }
 
     /// Comme [`Terminals::input`].
@@ -581,19 +598,28 @@ impl Terminals {
         req: v1::TerminalResize,
         permit: mpsc::OwnedPermit<Envelope>,
     ) {
-        let Some(term) = self.get(&req.terminal_id) else {
-            permit.send(response(
-                id,
-                response::Result::Error(not_found(&req.terminal_id)),
-            ));
-            return;
-        };
-        match self.take_pilot(conn, &term, Some(size(req.cols, req.rows))) {
-            Some(size) => term.op(OpKind::Resize(size), Some((id, permit))),
-            None => {
-                permit.send(response(id, response::Result::Ok(v1::Empty {})));
-            }
+        let view = size(req.cols, req.rows);
+        let result = self.queue(conn, &req.terminal_id, Some(view), None);
+        permit.send(response(id, done(result)));
+    }
+
+    /// `conn` prend la main (taille de sa vue `view` si donnée) puis `op` part, dans l'ordre, après
+    /// l'éventuel redimensionnement.
+    fn queue(
+        &self,
+        conn: &ConnHandle,
+        id: &str,
+        view: Option<(u16, u16)>,
+        op: Option<Op>,
+    ) -> Result<(), v1::Error> {
+        let term = self.get(id).ok_or_else(|| not_found(id))?;
+        // Places prises avant tout changement : une file pleine ne laisse rien à moitié fait.
+        let permits = term.reserve(2)?;
+        let resize = self.take_pilot(conn, &term, view).map(Op::Resize);
+        for (permit, op) in permits.zip(resize.into_iter().chain(op)) {
+            permit.send(op);
         }
+        Ok(())
     }
 
     pub(crate) async fn scrollback(
@@ -642,7 +668,14 @@ impl Terminals {
     /// La connexion `conn` est fermée : plus pilote, plus de vue, plus de flux.
     pub(crate) fn disconnected(&self, conn: u64) {
         lock(&self.clients).remove(&conn);
-        lock(&self.streams).retain(|&(c, _)| c != conn);
+        lock(&self.streams).retain(|&(c, _), task| {
+            if c == conn
+                && let Some(task) = task
+            {
+                task.abort();
+            }
+            c != conn
+        });
         for term in self.map().values() {
             let mut meta = term.meta();
             meta.views.remove(&conn);
@@ -650,5 +683,126 @@ impl Terminals {
                 meta.pilot = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use nyris_protocol::v1::{envelope, terminal_stream_item};
+    use prost::Message;
+
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// Terminaux sans pty-host (`supervise` non lancé) ; garder l'émetteur rendu.
+    fn bare() -> (Terminals, watch::Sender<Host>) {
+        let (host_tx, host) = watch::channel(None);
+        let (events, _) = broadcast::channel(EVENTS);
+        let terminals = Terminals {
+            map: Mutex::default(),
+            host: host.clone(),
+            out: Outputs { events, host },
+            clients: Mutex::default(),
+            streams: Arc::default(),
+        };
+        (terminals, host_tx)
+    }
+
+    fn add(terminals: &Terminals, id: &str) -> Arc<Terminal> {
+        let out = terminals.out.clone();
+        let term = Terminal::start(id.into(), String::new(), false, (80, 24), 0, out).unwrap();
+        terminals.map().insert(id.into(), term.clone());
+        term
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        timeout(WAIT, async {
+            while !done() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what} : pas vu en {WAIT:?}"));
+    }
+
+    /// Un émulateur qui panique ferme son terminal (sortie au code inconnu) ; les autres continuent.
+    #[tokio::test]
+    async fn panicked_emulator_closes_only_its_terminal() {
+        let (terminals, _host) = bare();
+        let mut events = terminals.events();
+        let a = add(&terminals, "a");
+        let b = add(&terminals, "b");
+        assert!(a.send(Cmd::Panic));
+        let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
+        let Some(event::Kind::TerminalExited(exited)) = event.kind else {
+            panic!("{event:?}");
+        };
+        assert_eq!((exited.terminal_id.as_str(), exited.code), ("a", None));
+        assert_eq!(a.meta().exit, Some(None));
+        // Ses octets ne sont plus comptés en attente : rien ne les attendra.
+        until("thread de A arrêté", || !a.send(Cmd::Resize(80, 24))).await;
+        accept_bytes(&a, 0, vec![b'x'; 1024 * 1024]);
+        assert_eq!(a.pending(), 0);
+        assert!(a.attach().await.is_none());
+
+        let mut generation = b.generation();
+        accept_bytes(&b, 0, b"vivant".to_vec());
+        timeout(WAIT, generation.changed()).await.unwrap().unwrap();
+        let view = b.view().await.unwrap();
+        let text: String = view.rows[0].runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(text.trim_end(), "vivant");
+        assert!(events.try_recv().is_err(), "une seule sortie publiée");
+    }
+
+    /// Se réattacher dix fois (`TerminalDetach` entre deux) laisse une seule tâche de flux ; oublier
+    /// le terminal finit ce flux par `end`.
+    #[tokio::test]
+    async fn reattach_leaves_one_push_task() {
+        let live = || frames::tests::LIVE.load(Ordering::SeqCst);
+        let (terminals, _host) = bare();
+        add(&terminals, "t");
+        let (tx, mut rx) = mpsc::channel(64);
+        let conn = ConnHandle {
+            tx,
+            id: 1,
+            kind: ClientKind::Desktop,
+        };
+        for stream_id in 1..=10 {
+            if stream_id > 1 {
+                let previous = v1::TerminalDetach {
+                    stream_id: stream_id - 1,
+                };
+                terminals.detach(&conn, previous);
+            }
+            let attach = v1::TerminalAttach {
+                terminal_id: "t".into(),
+                cols: 80,
+                rows: 24,
+                stream_id,
+            };
+            assert_eq!(terminals.attach(&conn, attach).await.unwrap(), stream_id);
+        }
+        until("une seule tâche de flux", || live() == 1).await;
+        assert_eq!(lock(&terminals.streams).len(), 1);
+
+        terminals.forget("t");
+        until("plus de tâche de flux", || live() == 0).await;
+        assert!(lock(&terminals.streams).is_empty());
+        let mut last = None;
+        while let Ok(envelope) = rx.try_recv() {
+            if let Some(envelope::Kind::StreamData(data)) = envelope.kind {
+                last = Some(data);
+            }
+        }
+        let last = last.unwrap();
+        let item = v1::TerminalStreamItem::decode(last.data.as_slice()).unwrap();
+        assert_eq!(last.stream_id, 10);
+        assert!(matches!(
+            item.kind,
+            Some(terminal_stream_item::Kind::End(_))
+        ));
     }
 }

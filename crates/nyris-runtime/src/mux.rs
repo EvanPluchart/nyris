@@ -74,6 +74,10 @@ impl Mux {
             routes.clone(),
             events.clone(),
             closed_tx,
+            Detacher {
+                outbox: outbox.clone(),
+                routes: routes.clone(),
+            },
         ));
         let writer = tokio::spawn(write_loop(write_half, rx));
         Mux {
@@ -140,6 +144,13 @@ impl Mux {
         rx
     }
 
+    pub(crate) fn detacher(&self) -> Detacher {
+        Detacher {
+            outbox: self.outbox.clone(),
+            routes: self.routes.clone(),
+        }
+    }
+
     pub(crate) async fn closed(&self) -> ClosedReason {
         let mut closed = self.closed.clone();
         match closed.wait_for(Option::is_some).await {
@@ -154,6 +165,33 @@ impl Mux {
     }
 }
 
+/// Arrête un flux sans attendre : plus de destinataire ici, et `TerminalDetach` au démon (`id` 0,
+/// réponse jetée à l'arrivée).
+#[derive(Debug)]
+pub(crate) struct Detacher {
+    outbox: mpsc::Sender<Envelope>,
+    routes: Arc<Mutex<Routes>>,
+}
+
+impl Detacher {
+    pub(crate) fn detach(&self, stream_id: u64) {
+        lock(&self.routes).streams.remove(&stream_id);
+        let detach = Envelope {
+            kind: Some(Kind::Request(v1::Request {
+                id: 0,
+                method: Some(Method::TerminalDetach(v1::TerminalDetach { stream_id })),
+            })),
+        };
+        // File pleine : envoyé dès qu'une place se libère, si un exécuteur tourne ici.
+        if let Err(mpsc::error::TrySendError::Full(detach)) = self.outbox.try_send(detach)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let outbox = self.outbox.clone();
+            runtime.spawn(async move { outbox.send(detach).await });
+        }
+    }
+}
+
 fn lock(routes: &Mutex<Routes>) -> MutexGuard<'_, Routes> {
     // Aucune section critique ne panique ; un poison ne laisse rien d'incohérent.
     routes.lock().unwrap_or_else(|e| e.into_inner())
@@ -164,6 +202,7 @@ async fn read_loop<R>(
     routes: Arc<Mutex<Routes>>,
     events: broadcast::Sender<v1::Event>,
     closed: watch::Sender<Option<ClosedReason>>,
+    detacher: Detacher,
 ) where
     R: AsyncRead + Unpin,
 {
@@ -192,11 +231,14 @@ async fn read_loop<R>(
                     continue;
                 };
                 // La lectrice n'attend jamais : abonné plein ou parti, son flux
-                // est fermé (`recv` rend `None` une fois vidé).
+                // est fermé (`recv` rend `None` une fois vidé) et le démon cesse de l'envoyer.
                 if tx.try_send(data).is_err() {
-                    let mut routes = lock(&routes);
-                    if routes.streams.get(&id).is_some_and(|s| s.same_channel(&tx)) {
-                        routes.streams.remove(&id);
+                    let current = lock(&routes)
+                        .streams
+                        .get(&id)
+                        .is_some_and(|s| s.same_channel(&tx));
+                    if current {
+                        detacher.detach(id);
                     }
                 }
             }

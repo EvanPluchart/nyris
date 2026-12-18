@@ -30,8 +30,9 @@ fn stream_data(stream_id: u64, seq: u64, kind: Kind) -> Envelope {
     }
 }
 
-/// Sert le flux `stream_id` jusqu'au départ du client ou à la fermeture du terminal. `base` : la vue
-/// prise au même instant que l'instantané `chunks`.
+/// Sert le flux `stream_id` jusqu'au départ du client, à son `TerminalDetach` (tâche interrompue) ou
+/// à la fermeture du terminal (`end` envoyé). `base` : la vue prise au même instant que l'instantané
+/// `chunks`.
 pub(super) async fn push(
     term: Arc<Terminal>,
     conn: ConnHandle,
@@ -39,6 +40,8 @@ pub(super) async fn push(
     chunks: Vec<Vec<u8>>,
     base: Arc<View>,
 ) {
+    #[cfg(test)]
+    let _live = tests::Live::new();
     // Vu comme « changé » dès le départ : rien de ce qui suit l'instantané n'est manqué.
     let mut generation = term.generation();
     let total = chunks.len() as u32;
@@ -63,7 +66,7 @@ pub(super) async fn push(
     let mut last: Option<Instant> = None;
     loop {
         tokio::select! {
-            changed = generation.changed() => if changed.is_err() { return },
+            changed = generation.changed() => if changed.is_err() { break },
             () = conn.tx.closed() => return,
         }
         if let Some(last) = last {
@@ -75,7 +78,8 @@ pub(super) async fn push(
             return;
         };
         let Some(view) = term.view().await else {
-            return;
+            drop(permit);
+            break;
         };
         let Some(frame) = sent.frame(&view, seq) else {
             continue;
@@ -94,6 +98,10 @@ pub(super) async fn push(
             seq += 1;
         }
         last = Some(Instant::now());
+    }
+    // Terminal fermé : le client cesse d'attendre.
+    if let Ok(permit) = conn.tx.reserve().await {
+        permit.send(stream_data(stream_id, seq, Kind::End(v1::StreamEnd {})));
     }
 }
 
@@ -159,13 +167,12 @@ impl Sent {
     /// Image qui amène le client de ce qu'il affiche à `view` ; `None` si rien n'a changé. Le
     /// client applique les mêmes règles (voir `Frame` dans `terminal.proto`).
     fn frame(&mut self, view: &View, seq: u64) -> Option<v1::Frame> {
-        let reset = view.epoch != self.epoch;
+        let scrolled = view.scrolled.saturating_sub(self.scrolled);
+        // Plus de lignes passées dans l'historique que le client n'en a à l'écran : il ne peut pas
+        // les y remonter, son historique est à reprendre.
+        let reset = view.epoch != self.epoch || scrolled > u64::from(self.lines);
         let resized = (view.cols, view.lines) != (self.cols, self.lines);
-        let scrolled = if reset {
-            0
-        } else {
-            view.scrolled - self.scrolled
-        };
+        let scrolled = if reset { 0 } else { scrolled };
         if reset || resized {
             self.hashes = vec![None; view.lines.into()];
         } else {
@@ -212,8 +219,28 @@ impl Sent {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    /// Tâches `push` en cours.
+    pub(in crate::terminals) static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct Live;
+
+    impl Live {
+        pub(super) fn new() -> Live {
+            LIVE.fetch_add(1, Ordering::SeqCst);
+            Live
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 
     fn row(text: &str) -> v1::Row {
         v1::Row {
@@ -287,9 +314,10 @@ mod tests {
         // Défilement d'une ligne : le client remonte les siennes, seule la nouvelle part.
         let f = sent.frame(&view(&["x", "c", "d"], 1, 0), 2).unwrap();
         assert_eq!((indexes(&f), f.scrolled_into_history), (vec![2], 1));
-        // Défilement plus grand que l'écran.
+        // Défilement plus grand que l'écran : historique à reprendre.
         let f = sent.frame(&view(&["e", "f", "g"], 9, 0), 3).unwrap();
         assert_eq!(indexes(&f), [0, 1, 2]);
+        assert!(f.history_reset && f.scrolled_into_history == 0);
         // Historique remplacé : tout part, sans défilement.
         let f = sent.frame(&view(&["e", "f", "g"], 0, 1), 4).unwrap();
         assert_eq!((indexes(&f), f.history_reset), (vec![0, 1, 2], true));

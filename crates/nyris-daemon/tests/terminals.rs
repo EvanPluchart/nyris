@@ -153,6 +153,12 @@ impl Screen {
     fn has_line(&self, text: &str) -> bool {
         self.rows.iter().any(|r| r.trim_end() == text)
     }
+
+    /// Une ligne de l'écran contient `text` (l'invite peut la précéder).
+    #[cfg(unix)]
+    fn contains(&self, text: &str) -> bool {
+        self.rows.iter().any(|r| r.contains(text))
+    }
 }
 
 /// Client attaché : son flux et son écran.
@@ -189,7 +195,19 @@ impl View {
         self.until(text, |s| s.has_line(text)).await;
     }
 
+    /// Le flux finit (`None`) avant `WAIT`, images éventuelles comprises.
+    async fn ended(&mut self) {
+        timeout(WAIT, async {
+            while let Some(update) = self.stream.next().await {
+                self.screen.apply(update);
+            }
+        })
+        .await
+        .expect("flux toujours ouvert");
+    }
+
     /// Applique les images reçues pendant `quiet` sans nouvelle.
+    #[cfg(unix)]
     async fn settle(&mut self, quiet: Duration) {
         while let Ok(update) = timeout(quiet, self.stream.next()).await {
             self.screen.apply(update.expect("flux fermé"));
@@ -247,6 +265,36 @@ async fn exit_event_and_code() {
     assert!(listed.iter().all(|t| t.terminal_id != id), "{listed:?}");
 }
 
+#[tokio::test]
+async fn input_to_unknown_terminal_is_not_found() {
+    let home = Home::new().await;
+    let conn = home.desktop().await;
+    let err = conn.terminal_input("inconnu", b"x").await.unwrap_err();
+    assert!(err.to_string().contains("not_found"), "{err}");
+}
+
+/// Un terminal sorti reste visible (dernier écran) ; l'oublier finit les flux attachés.
+#[tokio::test]
+async fn attach_to_exited_then_forget_ends_stream() {
+    let home = Home::new().await;
+    let conn = home.desktop().await;
+    let mut events = conn.events();
+    let argv: &[&str] = if cfg!(windows) {
+        &["cmd", "/d", "/c", "echo dernier& exit 3"]
+    } else {
+        &["sh", "-c", "echo dernier; exit 3"]
+    };
+    let id = conn.terminal_create(create(argv, 80, 24)).await.unwrap();
+    assert_eq!(wait_exit(&mut events, &id).await, Some(3));
+    let mut view = View::attach(&conn, &id, 80, 24).await;
+    // Dernière sortie de ConPTY à la fin du processus : pas vérifiée ici sous Windows.
+    if cfg!(unix) {
+        assert!(view.screen.has_line("dernier"), "{:#?}", view.screen);
+    }
+    conn.terminal_kill(&id).await.unwrap();
+    view.ended().await;
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -275,6 +323,42 @@ mod unix {
         assert!(va.screen.has_line("60") && va.screen.has_line("rouge"));
         let fresh = View::attach(&b, &id, 80, 24).await;
         assert_eq!(fresh.screen, va.screen);
+
+        // Écran alternatif et zone de défilement (DECSTBM) : seules les lignes 3 à 8 défilent.
+        a.terminal_input(
+            &id,
+            &line(
+                "printf '\\033[?1049h\\033[H\\033[2Jhaut\\033[3;8r\\033[3;1H'; seq 1 20; \
+                 printf '\\033[r\\033[20;1H'; echo alt-$((1+1))",
+            ),
+        )
+        .await
+        .unwrap();
+        va.until_line("alt-2").await;
+        vb.until_line("alt-2").await;
+        va.settle(Duration::from_millis(300)).await;
+        vb.settle(Duration::from_millis(300)).await;
+        assert_eq!(va.screen, vb.screen);
+        assert!(va.screen.modes & ALT_SCREEN != 0);
+        // La zone (6 lignes) garde 16 à 20 puis la ligne vide du dernier saut ; « haut » reste.
+        assert_eq!(va.screen.rows[0].trim_end(), "haut");
+        let zone: Vec<&str> = va.screen.rows[2..8].iter().map(|r| r.trim_end()).collect();
+        assert_eq!(zone, ["16", "17", "18", "19", "20", ""]);
+        assert_eq!(va.screen.rows[19].trim_end(), "alt-2");
+        let fresh = View::attach(&b, &id, 80, 24).await;
+        assert_eq!(fresh.screen, va.screen);
+
+        a.terminal_input(&id, &line("printf '\\033[?1049l'; echo out-$((1+1))"))
+            .await
+            .unwrap();
+        va.until_line("out-2").await;
+        vb.until_line("out-2").await;
+        va.settle(Duration::from_millis(300)).await;
+        vb.settle(Duration::from_millis(300)).await;
+        assert_eq!(va.screen, vb.screen);
+        assert!(va.screen.modes & ALT_SCREEN == 0 && va.screen.has_line("60"));
+        let fresh = View::attach(&b, &id, 80, 24).await;
+        assert_eq!(fresh.screen, va.screen);
     }
 
     #[tokio::test]
@@ -288,28 +372,30 @@ mod unix {
         // B s'attache avec une autre taille : il n'est pas pilote, rien ne change.
         let mut vb = View::attach(&b, &id, 100, 30).await;
         assert_eq!((vb.screen.cols, vb.screen.rows.len()), (80, 24));
-        a.terminal_input(&id, &line("stty size")).await.unwrap();
-        va.until_line("24 80").await;
+        // Marqueur : la ligne tapée (`SZ:$(stty size)`) ne peut pas passer pour la réponse.
+        let size = || line("echo SZ:$(stty size)");
+        a.terminal_input(&id, &size()).await.unwrap();
+        va.until("SZ:24 80", |s| s.contains("SZ:24 80")).await;
         // B tape : il devient pilote, sa taille s'applique.
-        b.terminal_input(&id, &line("stty size")).await.unwrap();
-        vb.until_line("30 100").await;
+        b.terminal_input(&id, &size()).await.unwrap();
+        vb.until("SZ:30 100", |s| s.contains("SZ:30 100")).await;
         va.until("taille de B", |s| (s.cols, s.rows.len()) == (100, 30))
             .await;
         // La CLI ne redimensionne jamais, même en tapant ou en le demandant.
         let mut vc = View::attach(&cli, &id, 120, 40).await;
         cli.terminal_resize(&id, 120, 40).await.unwrap();
-        cli.terminal_input(&id, &line("clear; stty size"))
+        cli.terminal_input(&id, &line("clear; echo SZ:$(stty size)"))
             .await
             .unwrap();
-        vc.until(r#""30 100" après clear"#, |s| {
-            s.has_line("30 100") && !s.has_line("24 80")
+        vc.until("SZ:30 100 après clear", |s| {
+            s.contains("SZ:30 100") && !s.contains("SZ:24 80")
         })
         .await;
         assert_eq!((vc.screen.cols, vc.screen.rows.len()), (100, 30));
         // A reprend la main par un redimensionnement.
         a.terminal_resize(&id, 90, 20).await.unwrap();
-        a.terminal_input(&id, &line("stty size")).await.unwrap();
-        va.until_line("20 90").await;
+        a.terminal_input(&id, &size()).await.unwrap();
+        va.until("SZ:20 90", |s| s.contains("SZ:20 90")).await;
     }
 
     #[tokio::test]
@@ -363,7 +449,7 @@ mod unix {
                         frames += 1;
                         view.screen.apply(TerminalUpdate::Frame(f));
                         if view.screen.has_line("fin-2") {
-                            return (frames, start.elapsed());
+                            return (frames, start.elapsed(), view);
                         }
                     }
                     other => panic!("flux interrompu : {other:?}"),
@@ -402,7 +488,7 @@ mod unix {
         conn.terminal_input(&id, &line("echo fin-$((1+1))"))
             .await
             .unwrap();
-        let (frames, streamed) = timeout(WAIT, reader)
+        let (frames, streamed, mut view) = timeout(WAIT, reader)
             .await
             .expect("fin du flot pas vue")
             .unwrap();
@@ -419,6 +505,54 @@ mod unix {
             frames as u128 <= streamed.as_millis() / 8 + 2,
             "{frames} images en {streamed:?}"
         );
+        // Après le flot, l'écran tenu par les images est celui d'un nouvel instantané.
+        view.settle(Duration::from_millis(300)).await;
+        let fresh = View::attach(&conn, &id, 80, 24).await;
+        assert_eq!(fresh.screen, view.screen);
+    }
+
+    /// `yes` dans un terminal : l'aller-retour d'une frappe dans un autre reste sous 300 ms.
+    #[tokio::test]
+    async fn output_flood_does_not_stall_other_terminal() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let flooder = conn.terminal_create(shell()).await.unwrap();
+        let other = conn.terminal_create(shell()).await.unwrap();
+        let mut view = View::attach(&conn, &other, 80, 24).await;
+        conn.terminal_input(&flooder, &line("yes")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut worst = Duration::ZERO;
+        for n in 0..5 {
+            let t = Instant::now();
+            let text = line(&format!("echo rt-$(({n}+1))"));
+            timeout(Duration::from_secs(2), conn.terminal_input(&other, &text))
+                .await
+                .expect("frappe bloquée derrière l'autre terminal")
+                .unwrap();
+            view.until_line(&format!("rt-{}", n + 1)).await;
+            worst = worst.max(t.elapsed());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        eprintln!("aller-retour pendant le flot : {worst:?} au pire");
+        assert!(
+            worst < Duration::from_millis(300),
+            "aller-retour : {worst:?}"
+        );
+        conn.terminal_kill(&flooder).await.unwrap();
+    }
+
+    /// `kill` d'un terminal vivant : SIGHUP, sortie ; puis l'oublier finit le flux attaché.
+    #[tokio::test]
+    async fn kill_ends_attached_streams() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let mut events = conn.events();
+        let id = conn.terminal_create(shell()).await.unwrap();
+        let mut view = View::attach(&conn, &id, 80, 24).await;
+        conn.terminal_kill(&id).await.unwrap();
+        wait_exit(&mut events, &id).await;
+        conn.terminal_kill(&id).await.unwrap();
+        view.ended().await;
     }
 
     /// Un client se coupe en plein flux : l'autre continue jusqu'au bout.

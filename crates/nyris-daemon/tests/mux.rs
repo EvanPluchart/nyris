@@ -293,6 +293,61 @@ async fn full_subscriber_does_not_block_responses() {
     );
 }
 
+/// Répond à la prochaine `TerminalAttach` ; rend son `stream_id`.
+async fn answer_attach(server: &mut Box<dyn Stream>) -> u64 {
+    let Kind::Request(request) = recv(server).await else {
+        panic!("Request attendue");
+    };
+    let Some(Method::TerminalAttach(attach)) = request.method else {
+        panic!("TerminalAttach attendue : {request:?}");
+    };
+    let attached = v1::TerminalAttached {
+        stream_id: attach.stream_id,
+    };
+    let response = v1::Response {
+        id: request.id,
+        result: Some(response::Result::TerminalAttached(attached)),
+    };
+    send(server, Kind::Response(response)).await;
+    attach.stream_id
+}
+
+async fn expect_detach(server: &mut Box<dyn Stream>, stream_id: u64) {
+    match recv(server).await {
+        Kind::Request(r) => assert_eq!(
+            r.method,
+            Some(Method::TerminalDetach(v1::TerminalDetach { stream_id }))
+        ),
+        other => panic!("TerminalDetach attendue : {other:?}"),
+    }
+}
+
+/// Un flux de terminal lâché, ou fermé faute d'être lu, est arrêté côté démon (`TerminalDetach`).
+#[tokio::test]
+async fn dropped_or_stalled_terminal_stream_detaches() {
+    let mut fake = Fake::new().await;
+    let (conn, mut server) = fake.pair().await;
+    let (dropped, stream) = tokio::join!(
+        answer_attach(&mut server),
+        conn.terminal_attach("t", 80, 24)
+    );
+    drop(stream.unwrap());
+    expect_detach(&mut server, dropped).await;
+
+    let (stalled, _stream) = tokio::join!(
+        answer_attach(&mut server),
+        conn.terminal_attach("t", 80, 24)
+    );
+    for seq in 0..100 {
+        send(
+            &mut server,
+            Kind::StreamData(stream_data(stalled, seq, b"x")),
+        )
+        .await;
+    }
+    expect_detach(&mut server, stalled).await;
+}
+
 /// Test J0 conservé, sur une connexion qui sert des requêtes pendant que
 /// `closed()` attend.
 #[tokio::test]
