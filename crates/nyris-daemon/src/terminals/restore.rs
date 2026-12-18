@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nyris_term::{DEFAULT_SCROLLBACK, Emulator};
 
-use super::journal::{self, Record};
+use super::journal::{self, Mark, Record};
 use super::{ADOPTED_SIZE, checkpoint};
 
 pub(super) struct Restored {
@@ -47,8 +47,19 @@ pub(super) fn guarded<T: Send + 'static>(
     rx.recv_timeout(RESTORE_TIMEOUT).ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Fait échouer `quarantine` (renommage refusé) sur ce thread : test.
+    pub(super) static QUARANTINE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Met `dir` de côté sous `<id>.quarantine-<ms>` (jamais supprimé) ; rend le nouveau chemin.
 pub(super) fn quarantine(dir: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    if QUARANTINE_FAILS.get() {
+        tracing::error!(dir = %dir.display(), "quarantaine impossible (test)");
+        return None;
+    }
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
@@ -69,7 +80,7 @@ pub(super) fn quarantine(dir: &Path) -> Option<PathBuf> {
 pub(super) fn fallback(from: Option<PathBuf>) -> Restored {
     let checkpoint = from.and_then(|from| {
         guarded(move || {
-            let c = checkpoint::read(&from)?;
+            let c = checkpoint::read(&from).ok()??;
             Some((Emulator::restore(&c.snapshot, DEFAULT_SCROLLBACK), c.offset))
         })
         .flatten()
@@ -92,9 +103,15 @@ pub(super) fn fallback(from: Option<PathBuf>) -> Restored {
 
 /// Point de reprise de `dir` (sinon un émulateur vide), puis les trames du journal qui le suivent, dans
 /// l'ordre de `seq`. Un trou de `seq` ou un recouvrement d'offsets arrête la relecture : l'écran est celui
-/// du point de reprise et des trames d'avant. Ne répond à rien (les réponses sont jetées).
-pub(super) fn load(dir: &Path) -> Restored {
-    let (mut emu, mut end, mut seq) = match checkpoint::read(dir) {
+/// du point de reprise et des trames d'avant. Ne répond à rien (les réponses sont jetées). `None` : point
+/// de reprise illisible, le dossier va en quarantaine.
+pub(super) fn load(dir: &Path) -> Option<Restored> {
+    let checkpoint = checkpoint::read(dir)
+        .inspect_err(
+            |e| tracing::error!(dir = %dir.display(), error = %e, "point de reprise illisible"),
+        )
+        .ok()?;
+    let (mut emu, mut end, mut seq) = match checkpoint {
         Some(c) => (
             Emulator::restore(&c.snapshot, DEFAULT_SCROLLBACK),
             c.offset,
@@ -131,6 +148,7 @@ pub(super) fn load(dir: &Path) -> Restored {
                 end = offset + data.len() as u64;
             }
             Record::Resize(cols, rows) => emu.resize(cols, rows),
+            Record::Mark(mark) => apply_mark(&mut emu, mark),
         }
         seq += 1;
         journal_len = frame.end;
@@ -145,11 +163,19 @@ pub(super) fn load(dir: &Path) -> Restored {
     }
     emu.take_replies();
     emu.take_bell();
-    Restored {
+    Some(Restored {
         emu,
         end,
         next_seq: seq,
         journal_len: journal_len as u64,
+    })
+}
+
+/// Applique une transition journalisée, en direct comme en relecture.
+pub(super) fn apply_mark(emu: &mut Emulator, mark: Mark) {
+    match mark {
+        Mark::FlushSync => emu.flush_sync(),
+        Mark::ForceSafePoint => emu.force_safe_point(),
     }
 }
 

@@ -54,9 +54,10 @@ où ouvrir les liens (J12 ; en J2 les liens s'ouvrent dans le navigateur systèm
 - `alacritty_terminal = "0.26.0"` (Apache-2.0) et sa dépendance `vte` ; code PTY repris d'Orca (MIT,
   `native/orca-terminal-host`) ; tout est mentionné dans `THIRD_PARTY_NOTICES.md` avec copyright.
 - **Correctif vendu d'`alacritty_terminal`** (décision, prouvé par le spike) : copie locale sous
-  `third_party/alacritty_terminal/` branchée par `[patch.crates-io]`, qui n'ajoute que des accesseurs publics en
-  lecture et écriture (environ 9 lignes) pour `inactive_grid`, `tabs`, `scroll_region`, `active_charset`,
-  `title_stack` et les piles du protocole clavier kitty. Licence Apache-2.0 conservée, fichier `PATCHES.md` qui liste
+  `third_party/alacritty_terminal/` branchée par `[patch.crates-io]`, qui ajoute des accesseurs publics en lecture
+  et écriture (environ 9 lignes) pour `inactive_grid`, `tabs`, `scroll_region`, `active_charset`, `title_stack` et
+  les piles du protocole clavier kitty, et des correctifs minimes documentés ligne à ligne dans `PATCHES.md` (bornes
+  des titres, `Row::grow`), plus `vte` vendu (`third_party/vte/`) pour l'état sûr du parseur. Licence Apache-2.0 conservée, fichier `PATCHES.md` qui liste
   chaque ligne changée. Sans ce correctif, une restauration après relance du démon perd tabulations, région de
   défilement, charset et piles de titre.
 - Trames ≤ 16 MiB (protocole J0) : instantanés découpés en morceaux.
@@ -124,12 +125,14 @@ coûte peu (instantané 6–10 ms, restauration 6–22 ms sous charge).
 ### 5.4 Persistance
 
 - **Journal** par terminal : octets bruts en ajout seul, trames préfixées et numérotées (modèle OCKL d'Orca, mais en
-  octets et non en chaînes), queue déchirée tolérée, trou de séquence = journal ignoré au profit du point de reprise.
+  octets et non en chaînes), queue déchirée tolérée, trou de séquence = on rejoue le préfixe contigu du journal (jamais d'octet en double), puis l'hôte renvoie le
+  reste non accusé.
 - **Point de reprise** : instantané binaire écrit par `rename` atomique toutes les 5 MiB de journal ou 60 s
   d'activité ; le journal repart de zéro après chaque point de reprise. Plafond disque par terminal.
 - **Redémarrage de la machine** : au démarrage, pour chaque terminal connu dont le PTY n'existe plus : restaurer
   point de reprise + journal, ajouter un séparateur « Session précédente — <date> », relancer un shell dans le même
   dossier. La disposition (splits, focus) est enregistrée en SQLite par le démon.
+- La colonne `argv` est retirée en J2a ; J6 l'ajoutera par une migration additive pour relancer les agents.
 - **Relance des agents** (Claude, omp, codex sur leur session) : J6 ; J2 garde la place (le terminal sait quelle
   commande l'a lancé).
 

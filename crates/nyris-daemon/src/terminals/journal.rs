@@ -6,7 +6,9 @@
 //!   suivant) ; un trou arrête la relecture ;
 //! - `offset` : position dans le flux du PTY du premier octet de `data` ;
 //! - `len` avec le bit de poids fort : redimensionnement de l'émulateur, `data` = `[u16 cols][u16 rows]`
-//!   et `offset` = fin du flux à cet instant. Rejouer les octets à la bonne taille rend l'écran exact.
+//!   et `offset` = fin du flux à cet instant. Rejouer les octets à la bonne taille rend l'écran exact ;
+//! - `len` avec le bit 30 : transition de l'émulateur décidée par l'horloge, pas par les octets, `data` =
+//!   `[u8 sorte]` (`Mark`) et `offset` = fin du flux à cet instant. Rejouée au même endroit.
 //!
 //! Une trame incomplète en fin de fichier (queue déchirée par un arrêt brutal) est ignorée, puis coupée
 //! avant le prochain ajout.
@@ -19,6 +21,7 @@ use std::time::{Duration, Instant};
 pub(super) const FILE: &str = "journal.bin";
 const HEADER: usize = 4 + 8 + 8;
 const RESIZE: u32 = 1 << 31;
+const MARK: u32 = 1 << 30;
 /// Au-delà, une trame est illisible : le démon n'en écrit jamais d'aussi grosse (morceaux de 64 Kio).
 const MAX_DATA: usize = 16 << 20;
 /// `fsync` groupé (contrainte globale) : au plus un par seconde.
@@ -28,6 +31,16 @@ const SYNC_EVERY: Duration = Duration::from_secs(1);
 pub(super) enum Record<'a> {
     Data { offset: u64, data: &'a [u8] },
     Resize(u16, u16),
+    Mark(Mark),
+}
+
+/// Transitions de l'émulateur appliquées en direct par une échéance : sans elles, la relecture diverge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Mark {
+    /// `Emulator::flush_sync` : mise à jour synchronisée vidée après 1 s.
+    FlushSync = 1,
+    /// `Emulator::force_safe_point` : séquence sans fin abandonnée.
+    ForceSafePoint = 2,
 }
 
 #[derive(Debug, PartialEq)]
@@ -46,19 +59,21 @@ pub(super) fn parse(bytes: &[u8]) -> Vec<Frame<'_>> {
         let len = u32::from_le_bytes(header[..4].try_into().expect("4 octets"));
         let seq = u64::from_le_bytes(header[4..12].try_into().expect("8 octets"));
         let offset = u64::from_le_bytes(header[12..].try_into().expect("8 octets"));
-        let size = (len & !RESIZE) as usize;
+        let size = (len & !(RESIZE | MARK)) as usize;
         if size > MAX_DATA {
             break;
         }
         let Some(data) = bytes.get(at + HEADER..at + HEADER + size) else {
             break;
         };
-        let record = if len & RESIZE == 0 {
-            Record::Data { offset, data }
-        } else if let [c0, c1, r0, r1] = *data {
-            Record::Resize(u16::from_le_bytes([c0, c1]), u16::from_le_bytes([r0, r1]))
-        } else {
-            break;
+        let record = match (len & (RESIZE | MARK), data) {
+            (0, _) => Record::Data { offset, data },
+            (RESIZE, &[c0, c1, r0, r1]) => {
+                Record::Resize(u16::from_le_bytes([c0, c1]), u16::from_le_bytes([r0, r1]))
+            }
+            (MARK, [1]) => Record::Mark(Mark::FlushSync),
+            (MARK, [2]) => Record::Mark(Mark::ForceSafePoint),
+            _ => break,
         };
         at += HEADER + size;
         frames.push(Frame {
@@ -119,6 +134,11 @@ impl Journal {
         self.append(RESIZE | 4, offset, &data)
     }
 
+    /// Note une transition `mark` de l'émulateur à `offset` (fin du flux).
+    pub fn mark(&mut self, offset: u64, mark: Mark) -> io::Result<()> {
+        self.append(MARK | 1, offset, &[mark as u8])
+    }
+
     fn append(&mut self, len: u32, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut frame = Vec::with_capacity(HEADER + data.len());
         frame.extend_from_slice(&len.to_le_bytes());
@@ -166,6 +186,8 @@ mod tests {
         journal.data(100, b"abc").unwrap();
         journal.resize(103, (120, 40)).unwrap();
         journal.data(103, b"").unwrap();
+        journal.mark(103, Mark::FlushSync).unwrap();
+        journal.mark(103, Mark::ForceSafePoint).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         let whole = bytes.len();
         assert_eq!(whole as u64, journal.len());
@@ -192,17 +214,19 @@ mod tests {
                         data: b""
                     }
                 ),
+                (10, &Record::Mark(Mark::FlushSync)),
+                (11, &Record::Mark(Mark::ForceSafePoint)),
             ]
         );
         assert_eq!(frames.last().unwrap().end, whole);
 
         // Rouvert à la fin lisible : la queue est coupée et les ajouts suivent.
-        let mut journal = Journal::open(&path, whole as u64, 10).unwrap();
+        let mut journal = Journal::open(&path, whole as u64, 12).unwrap();
         journal.data(103, b"d").unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let frames = parse(&bytes);
-        assert_eq!(frames.len(), 4);
-        assert_eq!(frames[3].seq, 10);
-        assert_eq!(frames[3].end, bytes.len());
+        assert_eq!(frames.len(), 6);
+        assert_eq!(frames[5].seq, 12);
+        assert_eq!(frames[5].end, bytes.len());
     }
 }

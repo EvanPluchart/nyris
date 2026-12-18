@@ -9,7 +9,7 @@
 //! Écrit dans `checkpoint.bin.tmp`, `fsync`, puis `rename` : un `.tmp` à moitié écrit n'est jamais lu, le
 //! point de reprise précédent reste. Un seul point de reprise par terminal, remplacé à chaque fois.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -40,35 +40,31 @@ pub(super) fn write(dir: &Path, snapshot: &[u8], offset: u64, next_seq: u64) -> 
     fs::rename(&tmp, dir.join(FILE))?;
     // Le `rename` lui-même survit à une coupure.
     #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
+    fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
-/// Point de reprise de `dir` ; `None` s'il manque ou s'il est illisible.
-pub(super) fn read(dir: &Path) -> Option<Checkpoint> {
+/// Point de reprise de `dir` ; `Ok(None)` s'il manque, une erreur s'il est illisible (jamais pris pour
+/// un absent : le journal qui le suit serait relu depuis zéro, puis coupé).
+pub(super) fn read(dir: &Path) -> io::Result<Option<Checkpoint>> {
     let bytes = match fs::read(dir.join(FILE)) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            tracing::warn!(dir = %dir.display(), error = %e, "point de reprise illisible");
-            return None;
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
     let (Some(offset), Some(next_seq), Some(snapshot)) =
         (bytes.get(..8), bytes.get(8..16), bytes.get(16..))
     else {
-        tracing::warn!(dir = %dir.display(), "point de reprise tronqué");
-        return None;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "point de reprise tronqué",
+        ));
     };
-    match Snapshot::decode(snapshot) {
-        Ok(snapshot) => Some(Checkpoint {
-            snapshot,
-            offset: u64::from_le_bytes(offset.try_into().expect("8 octets")),
-            next_seq: u64::from_le_bytes(next_seq.try_into().expect("8 octets")),
-        }),
-        Err(e) => {
-            tracing::warn!(dir = %dir.display(), error = %e, "point de reprise illisible");
-            None
-        }
-    }
+    let snapshot =
+        Snapshot::decode(snapshot).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(Checkpoint {
+        snapshot,
+        offset: u64::from_le_bytes(offset.try_into().expect("8 octets")),
+        next_seq: u64::from_le_bytes(next_seq.try_into().expect("8 octets")),
+    }))
 }

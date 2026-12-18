@@ -401,22 +401,32 @@ impl Terminals {
             // terminal, mis en quarantaine (jamais supprimé) et repris sur son point de reprise seul.
             let load = {
                 let dir = dir.clone();
-                restore::guarded(move || restore::load(&dir))
+                restore::guarded(move || restore::load(&dir)).flatten()
             };
             let (restored, store) = match load {
                 Some(restored) => {
                     let store = Store::open(dir, restored.journal_len, restored.next_seq);
                     (restored, store)
                 }
-                None => {
-                    tracing::error!(
-                        pty_id = row.id,
-                        "relecture en échec : dossier mis en quarantaine"
-                    );
-                    let quarantined = restore::quarantine(&dir);
-                    let restored = restore::fallback(quarantined);
-                    (restored, Store::create(dir))
-                }
+                None => match restore::quarantine(&dir) {
+                    Some(quarantined) => {
+                        tracing::error!(
+                            pty_id = row.id,
+                            "relecture en échec : dossier en quarantaine"
+                        );
+                        (restore::fallback(Some(quarantined)), Store::create(dir))
+                    }
+                    // Dossier non déplacé : laissé intact (rien n'y est écrit), sans persistance pour
+                    // cette session ; le prochain démarrage réessaiera.
+                    None => {
+                        tracing::error!(
+                            pty_id = row.id,
+                            "relecture en échec, quarantaine impossible : terminal sans persistance"
+                        );
+                        let restored = restore::fallback(Some(dir));
+                        (restored, Err(io::Error::other("dossier laissé intact")))
+                    }
+                },
             };
             let store = store
                 .inspect_err(|e| tracing::error!(pty_id = row.id, error = %e, "persistance"))
@@ -435,13 +445,22 @@ impl Terminals {
         }
     }
 
-    /// Oublie le terminal : sa ligne en base, puis son dossier (par son thread, fichiers fermés).
+    /// Oublie le terminal : sa ligne en base, puis son dossier, par son thread (fichiers fermés) ou ici
+    /// s'il est déjà arrêté (panne : fichiers fermés en sortant).
     fn forget(&self, id: &str) {
         if let Some(term) = self.map().remove(id) {
-            if let Some(p) = &self.persist {
-                logged("oubli", id, p.db().terminal_delete(id));
+            let Some(p) = &self.persist else {
+                term.send(Cmd::Close);
+                return;
+            };
+            logged("oubli", id, p.db().terminal_delete(id));
+            if !term.send(Cmd::Close)
+                && let Some(dir) = p.dir_of(id)
+                && let Err(e) = std::fs::remove_dir_all(&dir)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                tracing::warn!(pty_id = id, error = %e, "dossier du terminal non supprimé");
             }
-            term.send(Cmd::Close);
         }
     }
 
@@ -1061,58 +1080,84 @@ mod tests {
         assert!(at >= 10 << 20, "point de reprise à {at}");
     }
 
-    /// Un journal dont la relecture panique ne coûte que son terminal : le démon démarre, l'autre
-    /// terminal est restauré, le dossier fautif est mis en quarantaine (intact), et le terminal repart
-    /// de son point de reprise avec une ligne qui le dit.
+    /// Terminaux persistés dans un dossier temporaire, sans pty-host.
+    fn persisted(home: &std::path::Path) -> (Terminals, Arc<Mutex<Db>>, PathBuf) {
+        let db = Arc::new(Mutex::new(crate::db::open(&home.join("nyris.db")).unwrap()));
+        let dir = home.join("terminals");
+        let (mut terminals, _host) = bare();
+        terminals.persist = Some(Persist {
+            db: db.clone(),
+            dir: dir.clone(),
+        });
+        terminals.out.db = Some(db.clone());
+        (terminals, db, dir)
+    }
+
+    /// Un terminal connu en base : point de reprise « avant-<id> » à l'offset 100, puis `data` au journal.
+    fn seed(db: &Mutex<Db>, dir: &std::path::Path, data: &[u8]) -> String {
+        let id = uuid::Uuid::now_v7().to_string();
+        lock(db).terminal_insert(&id, "", false).unwrap();
+        let at = dir.join(&id);
+        crate::private::dir(&at).unwrap();
+        let mut emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        emu.feed(format!("avant-{id} ").as_bytes());
+        checkpoint::write(&at, &emu.snapshot().encode(), 100, 0).unwrap();
+        let path = at.join(journal::FILE);
+        let mut journal = journal::Journal::open(&path, 0, 0).unwrap();
+        journal.data(100, data).unwrap();
+        id
+    }
+
+    async fn screen(terminals: &Terminals, id: &str) -> String {
+        let term = terminals.map().get(id).cloned().unwrap();
+        let view = term.view().await.unwrap();
+        let rows: Vec<String> = view
+            .rows
+            .iter()
+            .map(|r| r.runs.iter().map(|r| r.text.as_str()).collect())
+            .collect();
+        rows.join("\n")
+    }
+
+    /// Contenu de chaque fichier de `dir`, par nom.
+    fn files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Un journal dont la relecture panique, ou un point de reprise illisible, ne coûte que son
+    /// terminal : le démon démarre, l'autre terminal est restauré, le dossier fautif est mis en
+    /// quarantaine (intact), et le terminal repart de son point de reprise s'il se lit, avec une ligne
+    /// qui le dit.
     #[tokio::test]
     async fn poisoned_journal_is_quarantined() {
         let home = tempfile::tempdir().unwrap();
-        let db = Arc::new(Mutex::new(
-            crate::db::open(&home.path().join("nyris.db")).unwrap(),
-        ));
-        let dir = home.path().join("terminals");
-        let (sain, poison) = (
-            uuid::Uuid::now_v7().to_string(),
-            uuid::Uuid::now_v7().to_string(),
-        );
-        for (id, data) in [(&sain, b"sain".as_slice()), (&poison, restore::POISON)] {
-            lock(&db).terminal_insert(id, "", false).unwrap();
-            let at = dir.join(id);
-            crate::private::dir(&at).unwrap();
-            let mut emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
-            emu.feed(format!("avant-{id} ").as_bytes());
-            checkpoint::write(&at, &emu.snapshot().encode(), 100, 0).unwrap();
-            let path = at.join(journal::FILE);
-            journal::Journal::open(&path, 0, 0)
-                .unwrap()
-                .data(100, data)
-                .unwrap();
-        }
-        let (mut terminals, _host) = bare();
-        terminals.persist = Some(Persist {
-            db,
-            dir: dir.clone(),
-        });
+        let (terminals, db, dir) = persisted(home.path());
+        let sain = seed(&db, &dir, b"sain");
+        let poison = seed(&db, &dir, restore::POISON);
+        let illisible = seed(&db, &dir, b"jamais relu");
+        let mut garbage = vec![0; 16];
+        garbage.extend_from_slice(&[0xff; 64]);
+        std::fs::write(dir.join(&illisible).join(checkpoint::FILE), &garbage).unwrap();
+        let before = files(&dir.join(&illisible));
         terminals.restore_all();
 
-        let screen = |id: &str| {
-            let term = terminals.map().get(id).cloned().unwrap();
-            async move {
-                let view = term.view().await.unwrap();
-                let text: Vec<String> = view
-                    .rows
-                    .iter()
-                    .map(|r| r.runs.iter().map(|r| r.text.as_str()).collect())
-                    .collect();
-                text.join("\n")
-            }
-        };
-        let sain_screen = screen(&sain).await;
+        let sain_screen = screen(&terminals, &sain).await;
         assert!(
             sain_screen.contains(&format!("avant-{sain} sain")),
             "{sain_screen}"
         );
-        let poison_screen = screen(&poison).await;
+        let poison_screen = screen(&terminals, &poison).await;
         assert!(
             poison_screen.contains(&format!("avant-{poison}")),
             "{poison_screen}"
@@ -1121,22 +1166,94 @@ mod tests {
             poison_screen.contains("Historique illisible"),
             "{poison_screen}"
         );
-        let quarantined: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(&format!("{poison}.quarantine-")))
-            .collect();
-        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
-        let kept = std::fs::read(dir.join(&quarantined[0]).join(journal::FILE)).unwrap();
-        assert!(kept.ends_with(restore::POISON));
-        // Dossier neuf : le prochain démarrage ne relit plus le poison.
-        assert!(dir.join(&poison).join(checkpoint::FILE).exists());
-        assert_eq!(
-            std::fs::metadata(dir.join(&poison).join(journal::FILE))
-                .unwrap()
-                .len(),
-            0
+        let illisible_screen = screen(&terminals, &illisible).await;
+        assert!(
+            illisible_screen.contains("Historique illisible"),
+            "{illisible_screen}"
         );
+        assert!(
+            !illisible_screen.contains("jamais relu"),
+            "{illisible_screen}"
+        );
+
+        let quarantined = |id: &str| -> PathBuf {
+            let found: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(&format!("{id}.quarantine-")))
+                .collect();
+            assert_eq!(found.len(), 1, "{found:?}");
+            dir.join(&found[0])
+        };
+        let kept = std::fs::read(quarantined(&poison).join(journal::FILE)).unwrap();
+        assert!(kept.ends_with(restore::POISON));
+        assert_eq!(files(&quarantined(&illisible)), before);
+        // Dossiers neufs : le prochain démarrage ne relit plus le poison.
+        for id in [&poison, &illisible] {
+            assert!(dir.join(id).join(checkpoint::FILE).exists());
+            let journal = std::fs::metadata(dir.join(id).join(journal::FILE)).unwrap();
+            assert_eq!(journal.len(), 0);
+        }
+    }
+
+    /// Quarantaine impossible (renommage refusé) : le dossier fautif reste intact, octet pour octet, et
+    /// le terminal tourne sans persistance.
+    #[tokio::test]
+    async fn failed_quarantine_leaves_files_untouched() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let poison = seed(&db, &dir, restore::POISON);
+        let before = files(&dir.join(&poison));
+        restore::QUARANTINE_FAILS.set(true);
+        terminals.restore_all();
+        restore::QUARANTINE_FAILS.set(false);
+        let screen = screen(&terminals, &poison).await;
+        assert!(screen.contains("Historique illisible"), "{screen}");
+        let term = terminals.map().get(&poison).cloned().unwrap();
+        accept_bytes(&term, 100, b"apres".to_vec());
+        until("octets traités", || term.pending() == 0).await;
+        assert_eq!(files(&dir.join(&poison)), before);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// Point de reprise après 60 s d'activité (300 ms en test), sans attendre 5 Mio de journal.
+    #[tokio::test]
+    async fn idle_activity_is_checkpointed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (terminals, _host) = bare();
+        let store = Store::create(dir.path().join("t")).unwrap();
+        let emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        let out = terminals.out.clone();
+        let term =
+            Terminal::start("t".into(), String::new(), false, emu, 0, Some(store), out).unwrap();
+        let offset = || {
+            let checkpoint = std::fs::read(dir.path().join("t").join(checkpoint::FILE)).unwrap();
+            u64::from_le_bytes(checkpoint[..8].try_into().unwrap())
+        };
+        until("point de reprise initial", || {
+            dir.path().join("t").join(checkpoint::FILE).exists()
+        })
+        .await;
+        accept_bytes(&term, 0, b"abc".to_vec());
+        until("point de reprise à 3", || offset() == 3).await;
+        let journal = std::fs::metadata(dir.path().join("t").join(journal::FILE)).unwrap();
+        assert_eq!(journal.len(), 0);
+    }
+
+    /// Oublier un terminal dont le thread est déjà arrêté (panne) supprime quand même son dossier.
+    #[tokio::test]
+    async fn forget_after_panic_removes_the_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let id = seed(&db, &dir, b"x");
+        terminals.restore_all();
+        let term = terminals.map().get(&id).cloned().unwrap();
+        assert!(term.send(Cmd::Panic));
+        until("thread arrêté", || !term.send(Cmd::Wake)).await;
+        assert!(dir.join(&id).exists());
+        terminals.forget(&id);
+        assert!(!dir.join(&id).exists());
+        assert!(dir.exists());
     }
 
     /// Se réattacher dix fois (`TerminalDetach` entre deux) laisse une seule tâche de flux ; oublier

@@ -17,7 +17,7 @@ use nyris_term::{Cursor, DEFAULT_SCROLLBACK, Emulator, ReplyPalette, Row};
 use prost::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use super::journal::Journal;
+use super::journal::{Journal, Mark};
 use super::{Host, MESSAGE_BUDGET, checkpoint, error, pty_host_error, unavailable};
 
 /// Morceaux de l'instantané envoyé à l'attachement.
@@ -37,7 +37,10 @@ const MAX_INPUT: usize = 1024 * 1024;
 /// Point de reprise dès que le journal atteint cette taille (contrainte globale)…
 const CHECKPOINT_BYTES: u64 = 5 * 1024 * 1024;
 /// … ou après cette durée d'activité.
+#[cfg(not(test))]
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const CHECKPOINT_EVERY: Duration = Duration::from_millis(300);
 /// Toujours pas de point sûr à cette taille (séquence sans fin, flux hostile) : il est forcé, pour que
 /// le journal reste borné sur le disque.
 const FORCE_BYTES: u64 = 2 * CHECKPOINT_BYTES;
@@ -494,6 +497,14 @@ impl Session {
         }
     }
 
+    /// Transition décidée par une échéance, pas par les octets : journalisée pour que la relecture la
+    /// rejoue au même endroit.
+    fn transition(&mut self, mark: Mark) {
+        let end = self.processed;
+        self.journal(|j| j.mark(end, mark));
+        self.apply(|emu| super::restore::apply_mark(emu, mark));
+    }
+
     fn feed(&mut self, data: &[u8], end: u64) {
         if self.store.as_ref().is_none_or(|s| !s.broken) {
             self.journaled = end;
@@ -604,7 +615,7 @@ impl Session {
     fn housekeeping(&mut self) {
         let now = Instant::now();
         if self.emu.sync_deadline().is_some_and(|at| now >= at) {
-            self.apply(Emulator::flush_sync);
+            self.transition(Mark::FlushSync);
         }
         let Some(store) = &mut self.store else { return };
         if store.journal.sync_due().is_some_and(|at| now >= at)
@@ -619,15 +630,24 @@ impl Session {
             return;
         }
         let broken = store.broken;
-        if !self.emu.at_safe_point() && (broken || store.journal.len() >= FORCE_BYTES) {
+        let forced = !self.emu.at_safe_point() && (broken || store.journal.len() >= FORCE_BYTES);
+        if forced {
             tracing::warn!(
                 pty_id = self.id,
                 "pas de point sûr : séquence en cours abandonnée"
             );
-            self.apply(Emulator::force_safe_point);
+            self.transition(Mark::ForceSafePoint);
         }
         if self.emu.at_safe_point() {
             self.checkpoint();
+            // Pas de point de reprise derrière une séquence abandonnée : plus rien au journal tant qu'il
+            // manque (le PTY attend, rien n'est perdu).
+            if forced
+                && let Some(store) = &mut self.store
+                && store.retry_at.is_some()
+            {
+                store.broken = true;
+            }
         } else if broken && let Some(store) = &mut self.store {
             // Pas de boucle serrée sur l'échéance (`deadline`) : nouvel essai plus tard.
             store.retry_at = Some(now + RETRY);

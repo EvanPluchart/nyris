@@ -27,7 +27,8 @@ code PTY repris d'Orca (MIT).
 
 - Jamais de code des crates `terminal` / `terminal_view` de Zed (GPL-3.0). Code d'Orca permis (MIT) avec mention.
 - `alacritty_terminal = "=0.26.0"` ; correctif vendu sous `third_party/alacritty_terminal/` via `[patch.crates-io]`,
-  accesseurs publics seulement, chaque ligne listée dans `third_party/alacritty_terminal/PATCHES.md`.
+  accesseurs publics et correctifs minimes documentés ligne à ligne dans `PATCHES.md` (bornes des titres,
+  `Row::grow`), plus `vte` vendu (`third_party/vte/`) pour l'état sûr du parseur.
 - `THIRD_PARTY_NOTICES.md` mentionne `alacritty_terminal`, `vte`, et chaque fichier repris d'Orca.
 - Aucun octet de sortie perdu : le pty-host garde les octets d'un PTY jusqu'à l'accusé du démon ; au-delà de
   **8 MiB** non accusés par PTY, il **cesse de lire** ce PTY (jamais d'écrasement).

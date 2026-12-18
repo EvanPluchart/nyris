@@ -316,7 +316,7 @@ async fn torn_journal_tail_tolerated() {
 /// Trou de `seq` dans le journal : la relecture s'arrête au trou (point de reprise et trames contiguës
 /// d'avant) ; les trames d'avant le point de reprise sont ignorées.
 #[tokio::test]
-async fn sequence_gap_falls_back_to_checkpoint() {
+async fn sequence_gap_replays_contiguous_prefix() {
     let mut home = Home::new();
     let cwd = home.workdir("gap");
     let mut journal = frame(3, 90, b"PERIME\r\n");
@@ -579,6 +579,37 @@ mod unix {
         let offset = u64::from_le_bytes(checkpoint[..8].try_into().unwrap());
         assert!(offset > 0, "point de reprise à {offset}");
         assert!(std::fs::metadata(dir.join("journal.bin")).unwrap().len() > 0);
+
+        home.kill_daemon();
+        home.launch_daemon().await;
+        let conn = home.conn().await;
+        until_alive(&conn, &id).await;
+        let after = snapshot(&conn, &id).await;
+        assert_eq!(after, before, "instantané après kill -9");
+    }
+
+    /// Une mise à jour synchronisée jamais fermée est vidée par l'horloge (1 s), pas par les octets : la
+    /// transition est journalisée, la relecture la rejoue au même endroit, avant le redimensionnement et
+    /// la suite. L'instantané après `kill -9` est celui d'avant, cellule par cellule.
+    #[tokio::test]
+    async fn flushed_sync_update_restores_exact_screen() {
+        let mut home = Home::start().await;
+        let conn = home.conn().await;
+        let cwd = home.workdir("sync");
+        let script = "stty -echo; printf '\\033[?2026hAVANT-SYNC'; read x; printf ' APRES-B'; \
+                      exec sleep 600";
+        let id = conn
+            .terminal_create(create(&["sh", "-c", script], &cwd))
+            .await
+            .unwrap();
+        until(&conn, &id, "vidage de la mise à jour", |l| {
+            has(l, "AVANT-SYNC")
+        })
+        .await;
+        conn.terminal_resize(&id, 60, 20).await.unwrap();
+        conn.terminal_input(&id, b"\n").await.unwrap();
+        let before = until(&conn, &id, "suite", |l| has(l, "AVANT-SYNC APRES-B")).await;
+        assert_eq!((before.cols, before.rows), (60, 20));
 
         home.kill_daemon();
         home.launch_daemon().await;
