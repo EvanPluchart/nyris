@@ -31,6 +31,9 @@ message HelloAck {
   uint32 protocol_version = 1;
   string daemon_version = 2;
   string host_id = 3;
+  // "mux.v1" : connexion multiplexée. Plusieurs requêtes en vol (réponses
+  // routées par `Response.id`, dans n'importe quel ordre), `Event` et
+  // `StreamData` intercalés à tout moment entre les réponses.
   repeated string capabilities = 4;
 }
 enum RejectReason { REJECT_REASON_UNSPECIFIED = 0; REJECT_REASON_BAD_TOKEN = 1; REJECT_REASON_UNSUPPORTED_VERSION = 2; REJECT_REASON_UNSUPPORTED_AUTH = 3; }

@@ -4,6 +4,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nyris_protocol::v1::{
@@ -26,6 +27,10 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Délai laissé aux connexions pour se fermer avant d'être interrompues.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Trames en attente d'écriture, par connexion.
+const OUTBOX: usize = 64;
+/// Capacités annoncées dans `HelloAck`.
+const CAPABILITIES: &[&str] = &["mux.v1"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -66,6 +71,8 @@ struct State {
     started_at_ms: i64,
     pty_host: Mutex<PtyHost>,
     shutdown: mpsc::Sender<ShutdownRequest>,
+    /// Identifiant de la prochaine connexion acceptée.
+    next_conn_id: AtomicU64,
 }
 
 /// Publie le point d'accès, sert les clients jusqu'à un `Shutdown`, puis
@@ -98,6 +105,7 @@ pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError>
         started_at_ms,
         pty_host: Mutex::new(pty_host),
         shutdown,
+        next_conn_id: AtomicU64::new(1),
     });
     let (phase, phase_rx) = watch::channel(Phase::Running);
     tracing::info!(pid = std::process::id(), ?endpoint, "démon prêt");
@@ -176,7 +184,7 @@ async fn connection(
         () = closed(&mut phase) => false,
     };
     if accepted {
-        serve(&mut stream, &state, &mut phase).await;
+        serve(stream, state, phase).await;
     }
 }
 
@@ -207,7 +215,7 @@ async fn handshake(stream: &mut Box<dyn Stream>, state: &State) -> Result<bool, 
             protocol_version: PROTOCOL_VERSION,
             daemon_version: DAEMON_VERSION.into(),
             host_id: state.host_id.clone(),
-            capabilities: vec![],
+            capabilities: CAPABILITIES.iter().map(|&c| c.into()).collect(),
         }),
         Some(reason) => {
             tracing::info!(?reason, version = hello.protocol_version, "client refusé");
@@ -221,67 +229,130 @@ async fn handshake(stream: &mut Box<dyn Stream>, state: &State) -> Result<bool, 
     Ok(rejected.is_none())
 }
 
-/// Requêtes d'un client accepté, jusqu'à son départ ou l'arrêt du démon.
-async fn serve(stream: &mut Box<dyn Stream>, state: &State, phase: &mut watch::Receiver<Phase>) {
-    let notify = loop {
-        let frame = tokio::select! {
-            biased;
-            // R14 : la lecture en cours est abandonnée, on ne relit plus.
-            _ = phase.wait_for(|p| *p != Phase::Running) => break true,
-            frame = read_frame::<_, Envelope>(stream) => frame,
-        };
-        let request = match frame {
-            Ok(Some(Envelope {
-                kind: Some(Kind::Request(request)),
-            })) => request,
-            Ok(None) => return,
-            Ok(Some(_)) => {
-                tracing::warn!("trame inattendue, connexion fermée");
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "trame invalide, connexion fermée");
-                return;
-            }
-        };
-        let result = match request.method {
-            Some(Method::GetStatus(_)) => response::Result::Status(status(state).await),
-            Some(Method::Shutdown(_)) => {
-                shutdown(stream, state, request.id).await;
+/// Accès d'une connexion pour lui pousser réponses, événements et flux : tout
+/// passe par la tâche écrivain, dans l'ordre d'envoi.
+#[derive(Clone)]
+pub(crate) struct ConnHandle {
+    tx: mpsc::Sender<Envelope>,
+    id: u64,
+}
+
+/// Un client accepté : une lectrice (ici), une tâche par requête, un écrivain
+/// alimenté par un canal unique. Jusqu'au départ du client ou l'arrêt du démon.
+async fn serve(stream: Box<dyn Stream>, state: Arc<State>, mut phase: watch::Receiver<Phase>) {
+    let (mut reader, writer) = tokio::io::split(stream);
+    let (tx, rx) = mpsc::channel(OUTBOX);
+    let conn = ConnHandle {
+        tx,
+        id: state.next_conn_id.fetch_add(1, Ordering::Relaxed),
+    };
+    let (read_done, read_done_rx) = oneshot::channel::<()>();
+    let read = async move {
+        // Lâchées à la sortie : les requêtes en cours sont interrompues.
+        let mut requests = JoinSet::new();
+        let notify = loop {
+            let frame = tokio::select! {
+                biased;
+                // R14 : la lecture en cours est abandonnée, on ne relit plus.
+                _ = phase.wait_for(|p| *p != Phase::Running) => break true,
+                frame = read_frame::<_, Envelope>(&mut reader) => frame,
+            };
+            while requests.try_join_next().is_some() {}
+            let request = match frame {
+                Ok(Some(Envelope {
+                    kind: Some(Kind::Request(request)),
+                })) => request,
+                Ok(None) => break false,
+                Ok(Some(_)) => {
+                    tracing::warn!(conn = conn.id, "trame inattendue, connexion fermée");
+                    break false;
+                }
+                Err(e) => {
+                    tracing::warn!(conn = conn.id, error = %e, "trame invalide, connexion fermée");
+                    break false;
+                }
+            };
+            if let Some(Method::Shutdown(_)) = request.method {
+                // Ni `ShuttingDown` ni autre requête pour le demandeur : `Ok`, puis EOF.
+                shutdown(&conn, &state, request.id).await;
+                closed(&mut phase).await;
                 break false;
             }
-            None => response::Result::Error(v1::Error {
-                code: "unknown_method".into(),
-                message: "méthode inconnue".into(),
-            }),
+            requests.spawn(handle(request, state.clone(), conn.clone()));
         };
-        if let Err(e) = write_frame(stream, &response(request.id, result)).await {
-            tracing::debug!(error = %e, "réponse non remise, connexion fermée");
+        if notify {
+            let event = Envelope {
+                kind: Some(Kind::Event(v1::Event {
+                    kind: Some(v1::event::Kind::ShuttingDown(v1::ShuttingDown {})),
+                })),
+            };
+            let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, conn.tx.send(event)).await;
+            // EOF seulement une fois l'écoute fermée et le verrou rendu (R6).
+            closed(&mut phase).await;
+        }
+        drop(read_done);
+    };
+    tokio::join!(read, write_loop(writer, rx, read_done_rx));
+}
+
+/// Écrit les trames de la connexion. Une fois la lectrice partie, envoie ce
+/// qui reste en file (en `SHUTDOWN_WRITE_TIMEOUT` au plus) puis ferme.
+async fn write_loop<W>(
+    mut w: W,
+    mut rx: mpsc::Receiver<Envelope>,
+    mut read_done: oneshot::Receiver<()>,
+) where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        // L'écriture se fait hors du `select!` : jamais abandonnée en pleine trame.
+        let envelope = tokio::select! {
+            _ = &mut read_done => break,
+            envelope = rx.recv() => envelope,
+        };
+        let Some(envelope) = envelope else { return };
+        if let Err(e) = write_frame(&mut w, &envelope).await {
+            tracing::debug!(error = %e, "trame non remise, connexion fermée");
             return;
         }
-    };
-    if notify {
-        let event = Envelope {
-            kind: Some(Kind::Event(v1::Event {
-                kind: Some(v1::event::Kind::ShuttingDown(v1::ShuttingDown {})),
-            })),
-        };
-        let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, write_frame(stream, &event)).await;
     }
-    // EOF seulement une fois l'écoute fermée et le verrou rendu (R6).
-    closed(phase).await;
+    // Plus d'envoi accepté : les détenteurs d'un `ConnHandle` le voient fermé.
+    rx.close();
+    let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, async {
+        while let Some(envelope) = rx.recv().await {
+            if write_frame(&mut w, &envelope).await.is_err() {
+                return;
+            }
+        }
+    })
+    .await;
+}
+
+/// Une requête, traitée dans sa propre tâche.
+async fn handle(request: v1::Request, state: Arc<State>, conn: ConnHandle) {
+    let result = match request.method {
+        Some(Method::GetStatus(_)) => response::Result::Status(status(&state).await),
+        // Traité par `serve` avant d'arriver ici.
+        Some(Method::Shutdown(_)) | None => response::Result::Error(v1::Error {
+            code: "unknown_method".into(),
+            message: "méthode inconnue".into(),
+        }),
+    };
+    // Envoi refusé : la connexion se ferme, la réponse n'a plus de destinataire.
+    let _ = conn.tx.send(response(request.id, result)).await;
 }
 
 /// Demande l'arrêt à `run` et répond `Ok` une fois l'écoute arrêtée. Si un
 /// arrêt est déjà en cours, répond `Ok` aussitôt.
-async fn shutdown(stream: &mut Box<dyn Stream>, state: &State, id: u64) {
+async fn shutdown(conn: &ConnHandle, state: &State, id: u64) {
     let (request, accepted) = oneshot::channel();
     let sent = match state.shutdown.send(request).await {
         Ok(()) => accepted.await.ok(),
         Err(_) => None,
     };
     let ok = response(id, response::Result::Ok(v1::Empty {}));
-    let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, write_frame(stream, &ok)).await;
+    // `Ok` en file : l'écrivain le remet avant l'EOF, qui attend la phase `Closed`.
+    let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, conn.tx.send(ok)).await;
     if let Some(sent) = sent {
         let _ = sent.send(());
     }

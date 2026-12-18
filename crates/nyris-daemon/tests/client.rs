@@ -59,7 +59,7 @@ async fn connect_without_daemon_is_not_running() {
 #[tokio::test]
 async fn ensure_starts_daemon_then_status() {
     let home = Home::new();
-    let mut conn = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
+    let conn = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
         .await
         .unwrap();
     assert_eq!(conn.hello_ack().protocol_version, 1);
@@ -97,9 +97,9 @@ async fn concurrent_ensure_single_daemon() {
     let paths = &home.paths;
     let ensure = || ensure_daemon_with(paths, ClientKind::Cli, daemon_bin());
     let (a, b, c, d) = tokio::join!(ensure(), ensure(), ensure(), ensure());
-    let mut conns = [a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap()];
+    let conns = [a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap()];
     let mut pids = Vec::new();
-    for conn in &mut conns {
+    for conn in &conns {
         pids.push(conn.status().await.unwrap().pid);
     }
     assert!(pids.iter().all(|&pid| pid == pids[0]), "{pids:?}");
@@ -127,7 +127,7 @@ async fn ensure_starts_daemon_after_attempt_on_stopping_one() {
         drop(stream);
     });
 
-    let mut conn = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
+    let conn = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
         .await
         .unwrap();
     stopping.join().unwrap();
@@ -139,7 +139,7 @@ async fn ensure_starts_daemon_after_attempt_on_stopping_one() {
 #[tokio::test]
 async fn closed_reports_shutting_down() {
     let home = Home::new();
-    let mut a = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
+    let a = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
         .await
         .unwrap();
     a.status().await.unwrap();
@@ -156,7 +156,7 @@ async fn closed_reports_shutting_down() {
 #[tokio::test]
 async fn closed_reports_eof_when_daemon_killed() {
     let home = Home::new();
-    let mut a = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
+    let a = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
         .await
         .unwrap();
     let pid = a.status().await.unwrap().pid;

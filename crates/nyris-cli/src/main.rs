@@ -70,7 +70,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 }
 
 async fn status(paths: &Paths, json: bool) -> Result<(), Box<dyn Error>> {
-    let mut conn = ensure_daemon(paths, ClientKind::Cli).await?;
+    let conn = ensure_daemon(paths, ClientKind::Cli).await?;
     let status = within(REQUEST_TIMEOUT, conn.status()).await?;
     let client_version = env!("CARGO_PKG_VERSION");
     if json {

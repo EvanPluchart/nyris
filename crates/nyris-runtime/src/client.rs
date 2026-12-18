@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use nyris_protocol::v1::{self, Envelope, envelope::Kind, hello::Auth, request::Method};
 use nyris_protocol::{FrameError, PROTOCOL_VERSION, read_frame, write_frame};
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, sleep, timeout};
 
+use crate::mux::Mux;
 use crate::{Endpoint, Paths, token};
 
 #[cfg(unix)]
@@ -65,12 +67,12 @@ pub enum ClosedReason {
     Error(String),
 }
 
-/// Connexion authentifiée au démon.
+/// Connexion authentifiée et multiplexée au démon : requêtes concurrentes,
+/// événements et flux partagent la connexion (capacité `mux.v1`).
 #[derive(Debug)]
 pub struct Connection {
-    stream: Stream,
     ack: v1::HelloAck,
-    next_id: u64,
+    mux: Mux,
 }
 
 impl Connection {
@@ -78,89 +80,46 @@ impl Connection {
         &self.ack
     }
 
-    pub async fn status(&mut self) -> Result<v1::Status, ClientError> {
-        match self.call(Method::GetStatus(v1::GetStatus {})).await? {
+    pub async fn status(&self) -> Result<v1::Status, ClientError> {
+        match self.request(Method::GetStatus(v1::GetStatus {})).await? {
             v1::response::Result::Status(status) => Ok(status),
             other => Err(ClientError::Protocol(format!("Status attendu : {other:?}"))),
         }
     }
 
+    /// Envoie une requête et attend sa réponse ; plusieurs appels peuvent être
+    /// en vol à la fois. Annulable à tout moment.
+    pub async fn request(&self, method: Method) -> Result<v1::response::Result, ClientError> {
+        self.mux.request(method).await
+    }
+
+    /// Événements reçus à partir de cet appel.
+    pub fn events(&self) -> broadcast::Receiver<v1::Event> {
+        self.mux.events()
+    }
+
+    /// Trames du flux `stream_id` reçues à partir de cet appel ; celles d'un
+    /// flux sans abonné sont jetées.
+    pub fn subscribe(&self, stream_id: u64) -> mpsc::Receiver<v1::StreamData> {
+        self.mux.subscribe(stream_id)
+    }
+
     /// Demande l'arrêt et attend que le démon ferme la connexion : il le fait
     /// après avoir libéré son verrou, un démon suivant peut alors démarrer.
     pub async fn shutdown(mut self) -> Result<(), ClientError> {
-        match self.call(Method::Shutdown(v1::Shutdown {})).await? {
+        match self.request(Method::Shutdown(v1::Shutdown {})).await? {
             v1::response::Result::Ok(_) => {}
             other => return Err(ClientError::Protocol(format!("Ok attendu : {other:?}"))),
         }
-        // R14 : si le délai expire, la connexion est abandonnée aussitôt.
-        let stream = &mut self.stream;
-        let eof = timeout(HANDSHAKE_TIMEOUT, async {
-            while read_frame::<_, Envelope>(stream).await?.is_some() {}
-            Ok::<_, ClientError>(())
-        });
-        eof.await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        timeout(HANDSHAKE_TIMEOUT, self.mux.finished())
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut).into())
     }
 
-    /// Attend que la connexion se ferme, en ignorant les autres trames.
-    /// Annulable (drop du futur) entre deux trames ; l'annuler en pleine
-    /// trame désynchronise le flux, la connexion ne doit alors plus servir.
-    pub async fn closed(&mut self) -> ClosedReason {
-        loop {
-            match read_frame::<_, Envelope>(&mut self.stream).await {
-                Ok(Some(Envelope {
-                    kind:
-                        Some(Kind::Event(v1::Event {
-                            kind: Some(v1::event::Kind::ShuttingDown(_)),
-                        })),
-                })) => return ClosedReason::ShuttingDown,
-                Ok(Some(_)) => {}
-                Ok(None) | Err(FrameError::Truncated) => return ClosedReason::Eof,
-                Err(e) => return ClosedReason::Error(e.to_string()),
-            }
-        }
-    }
-
-    /// Envoie une requête et renvoie le résultat de sa réponse ; les
-    /// événements reçus entre-temps sont ignorés.
-    async fn call(&mut self, method: Method) -> Result<v1::response::Result, ClientError> {
-        self.next_id += 1;
-        let id = self.next_id;
-        let request = Kind::Request(v1::Request {
-            id,
-            method: Some(method),
-        });
-        write_frame(
-            &mut self.stream,
-            &Envelope {
-                kind: Some(request),
-            },
-        )
-        .await?;
-        loop {
-            match read_frame::<_, Envelope>(&mut self.stream).await? {
-                None => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
-                Some(Envelope {
-                    kind: Some(Kind::Event(_)),
-                }) => {}
-                Some(Envelope {
-                    kind: Some(Kind::Response(response)),
-                }) if response.id == id => {
-                    return match response.result {
-                        Some(v1::response::Result::Error(e)) => {
-                            Err(ClientError::Protocol(format!("{} : {}", e.code, e.message)))
-                        }
-                        Some(result) => Ok(result),
-                        None => Err(ClientError::Protocol("réponse vide".into())),
-                    };
-                }
-                Some(other) => {
-                    return Err(ClientError::Protocol(format!(
-                        "réponse {id} attendue : {other:?}"
-                    )));
-                }
-            }
-        }
+    /// Attend que la connexion se ferme ; `ShuttingDown` dès l'annonce du
+    /// démon. Annulable à tout moment, la connexion continue de servir.
+    pub async fn closed(&self) -> ClosedReason {
+        self.mux.closed().await
     }
 }
 
@@ -290,9 +249,8 @@ async fn handshake(
         Some(Envelope {
             kind: Some(Kind::HelloAck(ack)),
         }) => Ok(Connection {
-            stream,
             ack,
-            next_id: 0,
+            mux: Mux::start(stream),
         }),
         Some(Envelope {
             kind: Some(Kind::HelloRejected(r)),

@@ -131,7 +131,7 @@ impl Shell {
         cx.notify();
         let paths = self.paths.clone();
         let open = Tokio::spawn(cx, async move {
-            let mut conn = ensure_daemon(&paths, v1::ClientKind::Desktop)
+            let conn = ensure_daemon(&paths, v1::ClientKind::Desktop)
                 .await
                 .map_err(|e| e.to_string())?;
             match timeout(REQUEST_TIMEOUT, conn.status()).await {
@@ -143,7 +143,7 @@ impl Shell {
             }
         });
         self.connecting = cx.spawn(async move |this, cx| {
-            let mut conn = match open.await {
+            let conn = match open.await {
                 Ok(Ok((status, conn))) => {
                     tracing::info!(pid = status.pid, "connecté au démon");
                     set_state(&this, cx, DaemonState::Connected(status));
