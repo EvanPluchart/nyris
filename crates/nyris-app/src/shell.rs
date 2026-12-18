@@ -533,10 +533,7 @@ mod tests {
     /// `keybindings.json` relie la palette à une autre frappe : c'est elle qu'on annonce.
     #[gpui::test]
     fn hints_follow_a_user_rebinding(cx: &mut TestAppContext) {
-        let (shell, cx) = setup(
-            cx,
-            r#"[{"bindings":{"cmd-j":"nyris::OpenPalette","secondary-,":"nyris::OpenKeybindings"}}]"#,
-        );
+        let (shell, cx) = setup(cx, r#"[{"bindings":{"cmd-j":"nyris::OpenPalette"}}]"#);
         assert_eq!(hints(&shell, cx).palette, Some(shown("cmd-j", cx)));
         // Rebranchement à chaud : la vue suit sans rien d'autre qu'une image de plus.
         cx.update(|_, cx| {
