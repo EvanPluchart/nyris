@@ -464,16 +464,21 @@ async fn follow(client: &PtyHostClient, ends: &mut HashMap<String, u64>) {
     let mut listed = false;
     loop {
         tokio::select! {
-            // Les événements d'abord : ceux rejoués avant la réponse à `List`
-            // sont déjà en file quand elle arrive, et passent avant elle.
+            // `List` d'abord : la requête part dès le premier tour, même sous
+            // un flot d'événements.
             biased;
-            event = events.recv() => match event {
-                Some(PtyEvent::Lost) | None => return,
-                Some(event) => handle(client, ends, event).await,
-            },
             ptys = &mut list, if !listed => {
                 listed = true;
                 let Ok(ptys) = ptys else { return };
+                // Les événements rejoués avant cette réponse sont déjà en
+                // file (la lectrice les y a mis avant de la lire) : ils
+                // passent avant elle.
+                for _ in 0..events.len() {
+                    match events.try_recv() {
+                        Ok(PtyEvent::Lost) | Err(_) => return,
+                        Ok(event) => handle(client, ends, event).await,
+                    }
+                }
                 for pty_id in vanished(ends, &ptys) {
                     let exit = PtyEvent::Exit { pty_id, code: None, signal: None };
                     handle(client, ends, exit).await;
@@ -490,6 +495,10 @@ async fn follow(client: &PtyHostClient, ends: &mut HashMap<String, u64>) {
                     }
                 }
             }
+            event = events.recv() => match event {
+                Some(PtyEvent::Lost) | None => return,
+                Some(event) => handle(client, ends, event).await,
+            },
         }
     }
 }

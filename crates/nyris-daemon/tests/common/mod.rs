@@ -8,9 +8,14 @@ use std::time::{Duration, Instant};
 use nyris_daemon::endpoint::{Liveness, probe};
 use nyris_runtime::{Paths, token};
 
-/// Délai de retrait injecté au pty-host : il sort 300 ms après le départ du
-/// dernier démon s'il n'a plus de PTY, au lieu de 60 s.
+/// Délai de retrait injecté au pty-host qu'un démon lance : il sort 300 ms
+/// après le départ du démon s'il n'a plus de PTY, au lieu de 60 s.
 pub const HOST_IDLE_MS: &str = "300";
+/// Délai de retrait du pty-host lancé par le test : assez long pour qu'il ne
+/// sorte pas avant que le démon s'y attache (le démon en relancerait un qui
+/// hériterait de l'environnement du test, sans délai court). Le test le tue
+/// par son PID.
+const LAUNCHED_IDLE_MS: &str = "30000";
 
 pub fn daemon_bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_nyris-daemon"))
@@ -44,12 +49,11 @@ impl Proc {
     }
 }
 
-/// Lance le pty-host de `paths` (délai de retrait court) et attend qu'il
-/// écoute avec son jeton publié.
+/// Lance le pty-host de `paths` et attend qu'il écoute avec son jeton publié.
 pub async fn launch_host(paths: &Paths) -> Proc {
     let child = Command::new(host_bin())
         .env("NYRIS_HOME", &paths.data_dir)
-        .env("NYRIS_PTY_HOST_IDLE_MS", HOST_IDLE_MS)
+        .env("NYRIS_PTY_HOST_IDLE_MS", LAUNCHED_IDLE_MS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -7,10 +7,11 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nyris_daemon::endpoint::{self, Listener, Stream};
+use nyris_daemon::pty_host::PtyHostClient;
 use nyris_daemon::{DaemonError, run};
 use nyris_protocol::v1::{
     self, ClientKind, HostHello, HostRequest, HostResponse, PtyHostFrame, host_request::Method,
@@ -266,7 +267,8 @@ async fn fake_host(paths: &Paths) -> (Listener, [u8; 32]) {
     (listener, token)
 }
 
-/// Accepte le démon et lit son `HostHello` (bon jeton, bonne version).
+/// Accepte le démon (ou un `PtyHostClient`) et lit son `HostHello` (bon
+/// jeton, bonne version).
 async fn accept_daemon(listener: &mut Listener, token: &[u8; 32]) -> Box<dyn Stream> {
     let mut s = timeout(Duration::from_secs(8), listener.accept())
         .await
@@ -413,4 +415,36 @@ async fn daemon_uses_only_announced_capabilities() {
             None => panic!("accusés attendus {want:?}, reçus {acks:?}"),
         }
     }
+}
+
+/// Juste après un lancement : jeton de l'hôte précédent (`bad_token`), puis
+/// hôte retiré avant de répondre (EOF) ; la même tentative de connexion
+/// réessaie et aboutit.
+#[tokio::test]
+async fn connect_retries_after_bad_token_and_early_eof() {
+    let (_dir, paths) = home();
+    let (mut listener, token) = fake_host(&paths).await;
+    let script = tokio::spawn(async move {
+        let mut s = accept_daemon(&mut listener, &token).await;
+        let refused = v1::Err {
+            code: "bad_token".into(),
+            message: String::new(),
+        };
+        let refused = HostResponse {
+            id: 0,
+            result: Some(host_response::Result::Err(refused)),
+        };
+        send(&mut s, Kind::Response(refused)).await;
+        drop(s);
+        drop(accept_daemon(&mut listener, &token).await);
+        let mut s = accept_daemon(&mut listener, &token).await;
+        send(&mut s, base_hello()).await;
+        s
+    });
+    let missing = Path::new("/nonexistent/nyris-pty-host");
+    let client = PtyHostClient::connect_or_launch(&paths, missing)
+        .await
+        .unwrap();
+    assert_eq!(client.capabilities(), ["pty.base.v1"]);
+    let _held = script.await.unwrap();
 }
