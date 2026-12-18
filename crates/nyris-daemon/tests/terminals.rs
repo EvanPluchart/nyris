@@ -215,6 +215,21 @@ impl View {
     }
 }
 
+/// Attend l'invite du shell `id` (dernière ligne non vide finissant par `$`, `#`, `%` ou `>`) : une
+/// frappe envoyée avant serait renvoyée en écho avant elle, et sa sortie partagerait la ligne de
+/// l'invite (`$ hello`). Attachement sans taille : ne compte pas comme une vue.
+async fn ready(conn: &Connection, id: &str) {
+    let mut view = View::attach(conn, id, 0, 0).await;
+    view.until("invite", |s| {
+        s.rows
+            .iter()
+            .map(|r| r.trim_end())
+            .rfind(|r| !r.is_empty())
+            .is_some_and(|r| r.ends_with(['$', '#', '%', '>']))
+    })
+    .await;
+}
+
 async fn wait_exit(events: &mut broadcast::Receiver<v1::Event>, id: &str) -> Option<i32> {
     timeout(WAIT, async {
         loop {
@@ -234,6 +249,7 @@ async fn create_attach_echo() {
     let home = Home::new().await;
     let conn = home.desktop().await;
     let id = conn.terminal_create(shell()).await.unwrap();
+    ready(&conn, &id).await;
     let mut view = View::attach(&conn, &id, 80, 24).await;
     conn.terminal_input(&id, &line("echo hello")).await.unwrap();
     view.until_line("hello").await;
@@ -307,6 +323,7 @@ mod unix {
         let a = home.desktop().await;
         let b = home.desktop().await;
         let id = a.terminal_create(shell()).await.unwrap();
+        ready(&a, &id).await;
         let mut va = View::attach(&a, &id, 80, 24).await;
         let mut vb = View::attach(&b, &id, 80, 24).await;
         a.terminal_input(
@@ -368,6 +385,7 @@ mod unix {
         let b = home.desktop().await;
         let cli = home.client(ClientKind::Cli).await;
         let id = a.terminal_create(shell()).await.unwrap();
+        ready(&a, &id).await;
         let mut va = View::attach(&a, &id, 80, 24).await;
         // B s'attache avec une autre taille : il n'est pas pilote, rien ne change.
         let mut vb = View::attach(&b, &id, 100, 30).await;
@@ -403,6 +421,7 @@ mod unix {
         let home = Home::new().await;
         let conn = home.desktop().await;
         let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
         let mut view = View::attach(&conn, &id, 80, 24).await;
         conn.terminal_input(&id, &line("seq 1 300; echo fin-$((1+1))"))
             .await
@@ -434,6 +453,7 @@ mod unix {
         let conn = home.desktop().await;
         let pid = conn.status().await.unwrap().pid;
         let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
         let mut view = View::attach(&conn, &id, 80, 24).await;
         let reader = tokio::spawn(async move {
             let start = Instant::now();
@@ -524,7 +544,9 @@ mod unix {
         let home = Home::new().await;
         let conn = home.desktop().await;
         let flooder = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &flooder).await;
         let other = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &other).await;
         let mut view = View::attach(&conn, &other, 80, 24).await;
         conn.terminal_input(&flooder, &line("yes")).await.unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -555,6 +577,7 @@ mod unix {
         let conn = home.desktop().await;
         let mut events = conn.events();
         let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
         let mut view = View::attach(&conn, &id, 80, 24).await;
         conn.terminal_kill(&id).await.unwrap();
         wait_exit(&mut events, &id).await;
@@ -569,6 +592,7 @@ mod unix {
         let a = home.desktop().await;
         let b = home.desktop().await;
         let id = a.terminal_create(shell()).await.unwrap();
+        ready(&a, &id).await;
         let mut va = View::attach(&a, &id, 80, 24).await;
         let mut vb = View::attach(&b, &id, 80, 24).await;
         b.terminal_input(&id, &line("seq 1 200000; echo fin-$((1+1))"))
@@ -594,6 +618,7 @@ mod unix {
         let home = Home::new().await;
         let conn = home.desktop().await;
         let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
         let mut view = View::attach(&conn, &id, 80, 24).await;
         let wide = "日本語の文字".repeat(6);
         conn.terminal_input(
@@ -683,6 +708,7 @@ mod unix {
             .await
             .unwrap();
         let other = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &other).await;
         let mut view = View::attach(&conn, &other, 80, 24).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         let at_1s = rss(pid);
@@ -715,6 +741,7 @@ mod unix {
         let home = Home::new().await;
         let conn = home.desktop().await;
         let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
         let host = home._host.0.id() as libc::pid_t;
         assert_eq!(unsafe { libc::kill(host, libc::SIGSTOP) }, 0);
         let resume = Resume(host);
@@ -748,6 +775,7 @@ mod unix {
         let home = Home::new().await;
         let conn = home.desktop().await;
         let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
         let resume = Resume(home._host.0.id() as libc::pid_t);
         assert_eq!(unsafe { libc::kill(resume.0, libc::SIGSTOP) }, 0);
         // Une frappe seule passe toujours, même au-delà de la borne.

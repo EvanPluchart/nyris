@@ -183,6 +183,18 @@ async fn until(
     }
 }
 
+/// Attend l'invite du shell `id` (dernière ligne non vide finissant par `$`, `#`, `%` ou `>`) : une
+/// frappe envoyée avant serait renvoyée en écho avant elle, et sa sortie partagerait la ligne de
+/// l'invite (`$ avant`).
+async fn ready(conn: &Connection, id: &str) {
+    until(conn, id, "invite", |l| {
+        l.iter()
+            .rfind(|l| !l.is_empty())
+            .is_some_and(|l| l.ends_with(['$', '#', '%', '>']))
+    })
+    .await;
+}
+
 fn has(lines: &[String], text: &str) -> bool {
     lines.iter().any(|l| l == text)
 }
@@ -277,6 +289,7 @@ async fn torn_journal_tail_tolerated() {
     let conn = home.conn().await;
     let cwd = home.workdir("torn");
     let id = conn.terminal_create(create(shell(), &cwd)).await.unwrap();
+    ready(&conn, &id).await;
     // La ligne tapée (invite comprise) n'est jamais exactement `avant` : seule la sortie compte.
     conn.terminal_input(&id, &line("echo avant")).await.unwrap();
     until(&conn, &id, "avant", |l| has(l, "avant")).await;
@@ -371,6 +384,7 @@ async fn simulated_reboot_restores_with_separator() {
     let conn = home.conn().await;
     let cwd = home.workdir("projet-nyris");
     let id = conn.terminal_create(create(shell(), &cwd)).await.unwrap();
+    ready(&conn, &id).await;
     conn.terminal_input(&id, &line("echo historique"))
         .await
         .unwrap();
@@ -400,7 +414,8 @@ async fn simulated_reboot_restores_with_separator() {
         .position(|l| l.starts_with(SEPARATOR))
         .unwrap();
     assert!(history < separator, "{screen:#?}");
-    // Shell relancé sous Windows : PowerShell.
+    // Invite du shell relancé, après le séparateur. Sous Windows : PowerShell.
+    ready(&conn, &id).await;
     let pwd = if cfg!(windows) {
         "(Get-Location).Path"
     } else {
