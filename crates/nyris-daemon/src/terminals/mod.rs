@@ -20,13 +20,16 @@
 mod checkpoint;
 mod frames;
 mod journal;
+mod login_env;
+mod osc;
 mod restore;
 mod session;
+mod shell;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use nyris_protocol::v1::{self, ClientKind, Envelope, event, response};
@@ -50,6 +53,10 @@ const HOST_WAIT: Duration = Duration::from_secs(5);
 const EVENTS: usize = 256;
 /// Taille d'un PTY découvert par ses octets avant la réponse à `List`.
 const ADOPTED_SIZE: (u16, u16) = (80, 24);
+/// Délai de la résolution de l'environnement de connexion (contrainte globale).
+const LOGIN_ENV_TIMEOUT: Duration = Duration::from_secs(5);
+/// Inspection des dossiers courants par `TerminalList`, tous terminaux confondus.
+const INSPECT_WAIT: Duration = Duration::from_secs(1);
 /// Lignes d'historique par `TerminalScrollback`.
 const MAX_SCROLLBACK_ROWS: usize = 500;
 
@@ -120,6 +127,12 @@ pub(crate) struct Terminals {
     /// Palette et cellule de chaque connexion (`TerminalSetClientInfo`).
     clients: Mutex<HashMap<u64, ClientInfo>>,
     streams: Streams,
+    /// Scripts de l'intégration au shell ; absents s'ils n'ont pas pu être écrits.
+    integration: Option<shell::Integration>,
+    /// `settings.json`, relu à chaque terminal : le réglage vaut dès le terminal suivant.
+    settings: PathBuf,
+    /// Environnement du shell de connexion, une fois résolu ; avant, celui du démon.
+    login_env: OnceLock<Vec<(String, String)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -188,39 +201,6 @@ fn size(cols: u32, rows: u32) -> (u16, u16) {
     (cols.clamp(2, 1000) as u16, rows.clamp(1, 1000) as u16)
 }
 
-/// Commande et environnement d'un nouveau terminal.
-// ponytail: shell et environnement du démon ; la tâche 8 résout l'environnement de connexion et
-// l'intégration au shell.
-fn shell_command(argv: Vec<String>, env: Vec<String>) -> (Vec<String>, Vec<String>) {
-    let argv = if argv.is_empty() {
-        let shell = if cfg!(windows) {
-            "cmd.exe".to_owned()
-        } else {
-            std::env::var("SHELL")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "/bin/sh".to_owned())
-        };
-        vec![shell]
-    } else {
-        argv
-    };
-    // Un `env` non vide remplace celui du pty-host : on part de celui du démon.
-    let env = std::env::vars_os()
-        .filter_map(|(k, v)| Some(format!("{}={}", k.to_str()?, v.to_str()?)))
-        .chain(env)
-        .chain(
-            [
-                "TERM=xterm-256color",
-                "COLORTERM=truecolor",
-                "TERM_PROGRAM=Nyris",
-            ]
-            .map(String::from),
-        )
-        .collect();
-    (argv, env)
-}
-
 fn home_dir() -> String {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var(var).unwrap_or_default()
@@ -254,7 +234,29 @@ pub(crate) fn start(
         },
         clients: Mutex::new(HashMap::new()),
         streams: Arc::default(),
+        integration: shell::Integration::install(&paths.data_dir.join("shell-integration"))
+            .inspect_err(
+                |e| tracing::error!(error = %e, "intégration au shell : scripts non écrits"),
+            )
+            .ok(),
+        settings: paths.settings_path(),
+        login_env: OnceLock::new(),
     });
+    // `NYRIS_LOGIN_ENV=0` (tests, `.cargo/config.toml`) : pas de shell de connexion lancé.
+    if std::env::var_os("NYRIS_LOGIN_ENV").is_none_or(|v| v != "0") {
+        let terminals = terminals.clone();
+        tokio::spawn(async move {
+            let shell = shell::default_shell();
+            if let Some(env) = login_env::resolve_login_env(&shell, LOGIN_ENV_TIMEOUT).await {
+                tracing::info!(
+                    shell = shell[0],
+                    vars = env.len(),
+                    "environnement de connexion résolu"
+                );
+                let _ = terminals.login_env.set(env);
+            }
+        });
+    }
     terminals.restore_all();
     let supervisor = tokio::spawn(supervise(paths, bin, alive, host_tx, terminals.clone()));
     (terminals, supervisor)
@@ -321,6 +323,17 @@ impl Terminals {
 
     pub(crate) fn events(&self) -> broadcast::Receiver<v1::Event> {
         self.out.events.subscribe()
+    }
+
+    /// Commande et environnement d'un terminal (`argv` vide : shell par défaut, avec l'intégration si
+    /// le réglage la permet).
+    fn command(&self, argv: Vec<String>, env: Vec<String>) -> (Vec<String>, Vec<String>) {
+        let integration = self
+            .integration
+            .as_ref()
+            .filter(|_| argv.is_empty() && shell::integration_enabled(&self.settings));
+        let login_env = self.login_env.get().map(Vec::as_slice);
+        shell::command(argv, env, login_env, integration)
     }
 
     fn exited(&self, term: &Terminal, code: Option<i32>) {
@@ -474,15 +487,19 @@ impl Terminals {
             let mut meta = term.meta();
             // Le flux du nouveau PTY repart de 0 ; `Reborn` part avant ses octets.
             meta.accepted = 0;
+            // Shell neuf : ni invite ni OSC 7 encore.
+            meta.shell_ready = false;
+            meta.cwd_reported = false;
             (meta.cols, meta.rows)
         };
         term.send(Cmd::Reborn(restore::separator()));
-        let cwd = if std::path::Path::new(&term.cwd).is_dir() {
-            term.cwd.clone()
+        let cwd = term.meta().cwd.clone();
+        let cwd = if std::path::Path::new(&cwd).is_dir() {
+            cwd
         } else {
             home_dir()
         };
-        let (argv, env) = shell_command(Vec::new(), Vec::new());
+        let (argv, env) = self.command(Vec::new(), Vec::new());
         let spawn = v1::Spawn {
             pty_id: term.id.clone(),
             argv,
@@ -674,7 +691,7 @@ impl Terminals {
                 .terminal_insert(&id, &cwd, req.background)
                 .map_err(|e| error("db", e.to_string()))?;
         }
-        let (argv, env) = shell_command(req.argv, req.env);
+        let (argv, env) = self.command(req.argv, req.env);
         let emu = Emulator::new(cols, rows, DEFAULT_SCROLLBACK);
         let store = self.new_store(&id);
         let started = Terminal::start(
@@ -717,7 +734,10 @@ impl Terminals {
         }
     }
 
-    pub(crate) fn list(&self) -> Vec<v1::TerminalInfo> {
+    /// Terminaux connus. Le dossier courant de ceux sans OSC 7 (intégration absente ou désactivée) est
+    /// d'abord relu par l'inspection du pty-host, s'il l'annonce.
+    pub(crate) async fn list(&self) -> Vec<v1::TerminalInfo> {
+        let _ = timeout(INSPECT_WAIT, self.inspect_cwds()).await;
         let mut items: Vec<v1::TerminalInfo> = self
             .map()
             .values()
@@ -725,18 +745,47 @@ impl Terminals {
                 let meta = t.meta();
                 v1::TerminalInfo {
                     terminal_id: t.id.clone(),
-                    cwd: t.cwd.clone(),
+                    cwd: meta.cwd.clone(),
                     title: meta.title.clone(),
                     pid: meta.pid,
                     exited: meta.exit.is_some(),
                     exit_code: meta.exit.flatten(),
                     background: t.background,
+                    shell_ready: meta.shell_ready,
                 }
             })
             .collect();
         // UUIDv7 : ordre de création.
         items.sort_by(|a, b| a.terminal_id.cmp(&b.terminal_id));
         items
+    }
+
+    /// Dossier courant des terminaux vivants sans OSC 7, d'après le processus au premier plan.
+    // ponytail: relu à chaque `TerminalList`, un terminal après l'autre ; pas de suivi continu sans
+    // intégration (un shell relancé après un redémarrage part du dernier dossier relu).
+    async fn inspect_cwds(&self) {
+        let Some(client) = self.host.borrow().clone() else {
+            return;
+        };
+        if !client.supports(crate::pty_host::INSPECT) {
+            return;
+        }
+        let terms: Vec<Arc<Terminal>> = self
+            .map()
+            .values()
+            .filter(|t| {
+                let meta = t.meta();
+                meta.pid != 0 && meta.exit.is_none() && !meta.cwd_reported
+            })
+            .cloned()
+            .collect();
+        for term in terms {
+            match client.inspect(&term.id).await {
+                Ok(found) if !found.cwd.is_empty() => term.set_cwd(found.cwd, &self.out),
+                Ok(_) => {}
+                Err(e) => tracing::debug!(pty_id = term.id, error = %e, "inspection"),
+            }
+        }
     }
 
     pub(crate) async fn attach(
@@ -962,6 +1011,9 @@ mod tests {
             },
             clients: Mutex::default(),
             streams: Arc::default(),
+            integration: None,
+            settings: PathBuf::new(),
+            login_env: OnceLock::new(),
         };
         (terminals, host_tx)
     }
@@ -1236,8 +1288,13 @@ mod tests {
         .await;
         accept_bytes(&term, 0, b"abc".to_vec());
         until("point de reprise à 3", || offset() == 3).await;
-        let journal = std::fs::metadata(dir.path().join("t").join(journal::FILE)).unwrap();
-        assert_eq!(journal.len(), 0);
+        // Le journal est vidé juste après le renommage du point de reprise : attendu, pas lu aussitôt.
+        let journal = || {
+            std::fs::metadata(dir.path().join("t").join(journal::FILE))
+                .unwrap()
+                .len()
+        };
+        until("journal vidé", || journal() == 0).await;
     }
 
     /// Oublier un terminal dont le thread est déjà arrêté (panne) supprime quand même son dossier.

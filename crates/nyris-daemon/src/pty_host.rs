@@ -27,8 +27,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
-/// Seule capacité dont ce démon se sert.
+/// Base du protocole, toujours annoncée.
 const BASE: &str = "pty.base.v1";
+/// `Inspect` : processus au premier plan d'un PTY et son dossier courant.
+pub const INSPECT: &str = "pty.inspect.v1";
 /// Délai total de [`PtyHostClient::connect_or_launch`].
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// Attente du `HostHello` de l'hôte. Au-delà, un autre client tient la place
@@ -181,6 +183,22 @@ impl PtyHostClient {
     /// Capacités annoncées par l'hôte ; `pty.base.v1` en fait toujours partie.
     pub fn capabilities(&self) -> &[String] {
         &self.capabilities
+    }
+
+    /// L'hôte annonce `capability` : seules ses requêtes peuvent lui être envoyées.
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
+
+    /// Processus au premier plan du PTY et son dossier courant (`pty.inspect.v1`).
+    pub async fn inspect(&self, pty_id: &str) -> io::Result<v1::InspectOk> {
+        let inspect = v1::Inspect {
+            pty_id: pty_id.into(),
+        };
+        match self.request(Method::Inspect(inspect)).await? {
+            host_response::Result::Inspected(found) => Ok(found),
+            other => Err(unexpected(other)),
+        }
     }
 
     /// Événements de la connexion, à vider sans relâche : tant que la file est

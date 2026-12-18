@@ -294,6 +294,28 @@ mod unix {
             Ok(())
         }
 
+        /// Processus au premier plan (à défaut l'enfant) et son dossier courant ;
+        /// `cwd` vide s'il est inconnu. Rien une fois l'enfant récolté : les
+        /// numéros ont pu être réattribués.
+        pub fn inspect(&self) -> v1::InspectOk {
+            use crate::process_inspect::{foreground_pgrp, process_cwd};
+            let state = self.state();
+            if state.reaped {
+                return v1::InspectOk::default();
+            }
+            let child = self.pid as i32;
+            let pid = foreground_pgrp(self.pty.master.raw_fd()).unwrap_or(child);
+            // Chef du groupe sorti (tube dont le premier processus a fini) : le shell.
+            let (pid, cwd) = match process_cwd(pid) {
+                Some(cwd) => (pid, cwd),
+                None => (child, process_cwd(child).unwrap_or_default()),
+            };
+            v1::InspectOk {
+                pid: pid as u32,
+                cwd,
+            }
+        }
+
         /// `signal` 0 : SIGHUP. Sans effet une fois l'enfant récolté (son
         /// PID a pu être réattribué).
         pub fn kill(&self, signal: i32) -> Result<(), v1::Err> {

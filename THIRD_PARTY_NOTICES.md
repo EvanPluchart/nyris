@@ -60,6 +60,23 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
 - Idées seulement, sans code copié : `native/orca-terminal-host/src/pty_session.rs` (écritures
   bornées à 16 MiB sur un thread dédié, lecture suspendue sous contre-pression), dans
   `crates/nyris-pty-host/src/session.rs`.
+- `crates/nyris-pty-host/src/process_inspect.rs`, depuis `native/orca-terminal-host/src/process_inspect.rs` :
+  `foreground_pgrp` gardé ; noms de processus, enfants, identité de démarrage et job objects Windows
+  retirés ; `process_cwd` ajouté (`proc_pidinfo(PROC_PIDVNODEPATHINFO)` sous macOS, `/proc/<pid>/cwd`
+  sous Linux, d'après `src/main/providers/working-directory/process-cwd.ts`).
+- Scripts d'intégration au shell, sous `crates/nyris-daemon/shell-integration/`, d'après
+  `src/main/pty/shell-startup/` et `src/main/providers/local-pty/` d'Orca (même commit) :
+  - `zsh/.zshenv`, `zsh/.zprofile`, `zsh/.zshrc` : `ZDOTDIR` chaîné et repères OSC 133, d'après
+    `zsh-startup-wrapper-builder.ts` et `shell-templates.ts` ; rapport OSC 7 (encodage du chemin)
+    repris de `shell-cwd-report.ts`. Les fichiers de l'utilisateur sont chargés depuis chacun des
+    nôtres au lieu d'un `precmd` différé ;
+  - `bash/rcfile.bash` : `--rcfile` qui rejoue les fichiers de connexion, d'après
+    `local-pty-shell-ready-bash-rcfile.ts` ; rapport OSC 7 repris de `shell-cwd-report.ts`. Retirés :
+    garde des `exec`, composition du piège DEBUG de l'utilisateur, commande de démarrage, WSL ;
+  - `fish/nyris.fish` : snippet `vendor_conf.d` qui rend `XDG_DATA_DIRS`, repris de
+    `fish-xdg-data-dirs-handoff.ts` et `fish-cwd-report.ts`, avec les repères OSC 133 ajoutés.
+  - `pwsh/nyris.ps1` est écrit pour Nyris (sans code d'Orca).
+- Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)
 

@@ -24,7 +24,11 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::session::{self, Outbox, Session, err};
 
-/// Capacités annoncées dans le `HostHello` de l'hôte.
+/// Capacités annoncées dans le `HostHello` de l'hôte. Pas d'inspection sous
+/// Windows : la capacité n'y est pas annoncée.
+#[cfg(unix)]
+const CAPABILITIES: &[&str] = &["pty.base.v1", "pty.inspect.v1"];
+#[cfg(not(unix))]
 const CAPABILITIES: &[&str] = &["pty.base.v1"];
 /// Délai du `HostHello` d'un client.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -237,6 +241,12 @@ fn handle(
             .resize(resize.cols, resize.rows)
             .map(|()| done()),
         Method::Kill(kill) => host.get(&kill.pty_id)?.kill(kill.signal).map(|()| done()),
+        #[cfg(unix)]
+        Method::Inspect(inspect) => Ok(Some(host_response::Result::Inspected(
+            host.get(&inspect.pty_id)?.inspect(),
+        ))),
+        #[cfg(not(unix))]
+        Method::Inspect(_) => Err(err("unsupported", "pty.inspect.v1 non annoncée")),
         Method::List(v1::List {}) => {
             let ptys = host.sessions().values().map(|s| s.info()).collect();
             Ok(Some(host_response::Result::Listed(v1::ListOk { ptys })))

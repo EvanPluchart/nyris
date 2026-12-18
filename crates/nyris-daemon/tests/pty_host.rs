@@ -440,7 +440,10 @@ async fn daemon_uses_only_announced_capabilities() {
                 Some(Method::Spawn(_) | Method::Write(_) | Method::Resize(_) | Method::Kill(_)) => {
                     panic!("requête inattendue sans terminal : {method:?}")
                 }
-                None => panic!("requête hors de pty.base.v1"),
+                // `pty.inspect.v1` non annoncée par cet hôte : jamais demandée.
+                Some(Method::Inspect(_)) | None => {
+                    panic!("requête hors de pty.base.v1 : {method:?}")
+                }
             },
             Some(Kind::Ack(ack)) => acks.push(ack),
             Some(other) => panic!("trame hors de pty.base.v1 : {other:?}"),

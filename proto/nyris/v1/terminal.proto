@@ -109,6 +109,8 @@ message TerminalInfo {
   // Absent : inconnu (PTY disparu), ou terminal vivant.
   optional int32 exit_code = 6;
   bool background = 7;
+  // Le shell a affiché sa première invite (premier repère OSC 133 A de l'intégration au shell).
+  bool shell_ready = 8;
 }
 message Terminals { repeated TerminalInfo items = 1; }
 
@@ -154,6 +156,26 @@ message TerminalExited {
 }
 message TerminalTitle { string terminal_id = 1; optional string title = 2; }
 message TerminalBell { string terminal_id = 1; }
+// Dossier courant du shell : OSC 7 de l'intégration au shell, ou inspection du processus au premier
+// plan (sans intégration). Publié quand il change.
+message TerminalCwd { string terminal_id = 1; string cwd = 2; }
+// Repères OSC 133 de l'intégration au shell.
+enum CommandPhase {
+  COMMAND_PHASE_UNSPECIFIED = 0;
+  // A : début de l'invite.
+  COMMAND_PHASE_PROMPT = 1;
+  // B : fin de l'invite, début de la saisie.
+  COMMAND_PHASE_INPUT = 2;
+  // C : la commande démarre.
+  COMMAND_PHASE_RUNNING = 3;
+  // D : la commande est finie (`exit_code` si le shell l'a donné).
+  COMMAND_PHASE_FINISHED = 4;
+}
+message TerminalCommand {
+  string terminal_id = 1;
+  CommandPhase phase = 2;
+  optional int32 exit_code = 3;
+}
 
 // Élément du flux d'un terminal attaché. `StreamData.seq` se suit sans trou : morceaux, puis images.
 message TerminalStreamItem {

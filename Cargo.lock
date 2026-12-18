@@ -4936,6 +4936,7 @@ dependencies = [
  "nyris-term",
  "prost",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

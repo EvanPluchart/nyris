@@ -100,6 +100,8 @@ message Event {
     TerminalExited terminal_exited = 3;
     TerminalTitle terminal_title = 4;
     TerminalBell terminal_bell = 5;
+    TerminalCwd terminal_cwd = 6;
+    TerminalCommand terminal_command = 7;
   }
 }
 message ShuttingDown {}

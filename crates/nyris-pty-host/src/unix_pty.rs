@@ -4,8 +4,9 @@
 //!
 //! Repris d'Orca, `native/orca-terminal-host/src/unix_pty.rs` (commit aa011193),
 //! Copyright (c) 2026 Lovecast Inc., licence MIT (voir `THIRD_PARTY_NOTICES.md`
-//! et `LICENSES/Orca-MIT.txt`). Retiré : inspection des processus (`pts_name`),
-//! tube de réveil, nom de terminal explicite. Ajouté : `UnixPtyChild::try_wait`.
+//! et `LICENSES/Orca-MIT.txt`). Retiré : `pts_name`, tube de réveil, nom de
+//! terminal explicite. Ajouté : `UnixPtyChild::try_wait`,
+//! `UnixPtyMaster::raw_fd` (inspection, voir `process_inspect`).
 
 use std::ffi::CString;
 use std::fs::File;
@@ -32,6 +33,11 @@ pub struct UnixPtyMaster {
 }
 
 impl UnixPtyMaster {
+    /// Descripteur du maître, valide tant que `self` vit.
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         let ws = libc::winsize {
             ws_row: rows.max(1),

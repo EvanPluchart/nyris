@@ -40,6 +40,8 @@ message HostRequest {
     Resize resize = 4;
     Kill kill = 5;
     List list = 6;
+    // Capacité « pty.inspect.v1 ».
+    Inspect inspect = 7;
   }
 }
 // `argv[0]` : exécutable (cherché dans le `PATH` de `env` s'il n'a pas de `/`).
@@ -57,6 +59,9 @@ message Resize { string pty_id = 1; uint32 cols = 2; uint32 rows = 3; }
 // `signal` 0 : SIGHUP.
 message Kill { string pty_id = 1; int32 signal = 2; }
 message List {}
+// Capacité « pty.inspect.v1 » : processus au premier plan du PTY (groupe de `tcgetpgrp`, à défaut
+// l'enfant) et son dossier courant.
+message Inspect { string pty_id = 1; }
 // Le client a gardé les octets jusqu'à `offset` (exclu) : l'hôte les oublie.
 // `exit_seen` avec `offset` = fin du flux : le client a lu `Exit`, l'hôte oublie
 // le PTY. Jusque-là, `Exit` est rejoué à chaque attachement et `List` le montre.
@@ -69,6 +74,7 @@ message HostResponse {
     SpawnOk spawned = 3;
     ListOk listed = 4;
     Err err = 5;
+    InspectOk inspected = 6;
   }
 }
 message Done {}
@@ -84,6 +90,8 @@ message PtyInfo {
   bool exited = 7;
   int32 exit_code = 8;
 }
+// `cwd` vide : inconnu (processus disparu, plateforme sans inspection).
+message InspectOk { uint32 pid = 1; string cwd = 2; }
 // `code` : unsupported, not_found, exists, bad_request, spawn_failed,
 // write_buffer_full, input_closed, io, bad_token, unsupported_version.
 message Err { string code = 1; string message = 2; }

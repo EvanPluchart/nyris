@@ -1,0 +1,280 @@
+//! Shell des terminaux (spec §5.3, §5.7 point 5) : shell de connexion de l'utilisateur, son
+//! environnement, et l'intégration au shell, désactivable (`terminal.shell_integration` dans
+//! `settings.json`, vrai par défaut).
+//!
+//! L'intégration enveloppe le shell par défaut sans jamais écrire dans les fichiers de l'utilisateur,
+//! qui sont toujours lus d'abord ; elle ajoute les repères OSC 133 et OSC 7 que le démon intercepte
+//! (`osc`). zsh : `ZDOTDIR` vers nos fichiers, qui chargent ceux de l'utilisateur (`$NYRIS_USER_ZDOTDIR`
+//! ou `$HOME`) puis lui rendent son `ZDOTDIR` ; bash : `--rcfile`, qui rejoue les fichiers que bash
+//! aurait lus ; fish : `XDG_DATA_DIRS` vers un `vendor_conf.d` ; PowerShell : `-NoExit -Command`, après
+//! son profil. Modèle d'Orca (Copyright (c) 2026 Lovecast Inc., MIT, voir `THIRD_PARTY_NOTICES.md`) :
+//! `ZDOTDIR` chaîné, `--rcfile`, `XDG_DATA_DIRS` rendu par le snippet fish.
+
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// Scripts d'intégration, écrits sous `data_dir/shell-integration` (dossiers 0700, fichiers 0600).
+const FILES: &[(&str, &str)] = &[
+    (
+        "zsh/.zshenv",
+        include_str!("../../shell-integration/zsh/.zshenv"),
+    ),
+    (
+        "zsh/.zprofile",
+        include_str!("../../shell-integration/zsh/.zprofile"),
+    ),
+    (
+        "zsh/.zshrc",
+        include_str!("../../shell-integration/zsh/.zshrc"),
+    ),
+    (
+        "bash/rcfile.bash",
+        include_str!("../../shell-integration/bash/rcfile.bash"),
+    ),
+    (
+        "fish/fish/vendor_conf.d/nyris.fish",
+        include_str!("../../shell-integration/fish/nyris.fish"),
+    ),
+    (
+        "pwsh/nyris.ps1",
+        include_str!("../../shell-integration/pwsh/nyris.ps1"),
+    ),
+];
+
+/// Défauts XDG, que fish prend aussi quand `XDG_DATA_DIRS` est absent.
+const XDG_DATA_DIRS_DEFAULT: &str = "/usr/local/share:/usr/share";
+
+/// Shell par défaut : celui de l'utilisateur en shell de connexion (`$SHELL -l`, comme Terminal.app),
+/// `/bin/sh -l` sans `$SHELL` utilisable ; sous Windows, `pwsh.exe` s'il est dans le `PATH`, sinon
+/// `powershell.exe`.
+pub(crate) fn default_shell() -> Vec<String> {
+    if cfg!(windows) {
+        let pwsh = std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join("pwsh.exe").is_file()));
+        let shell = if pwsh { "pwsh.exe" } else { "powershell.exe" };
+        return vec![shell.into()];
+    }
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| Path::new(s).is_absolute() && Path::new(s).is_file())
+        .unwrap_or_else(|| "/bin/sh".into());
+    vec![shell, "-l".into()]
+}
+
+/// `terminal.shell_integration` de `settings.json` (objet `terminal`, clé `shell_integration`) ; vrai si
+/// le fichier, la clé ou sa valeur manque ou est invalide. Le démon ne l'écrit jamais.
+pub(crate) fn integration_enabled(settings: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(settings) else {
+        return true;
+    };
+    // Certains éditeurs écrivent un BOM UTF-8, que `serde_json` refuse.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("terminal")?.get("shell_integration")?.as_bool())
+        .unwrap_or(true)
+}
+
+/// Commande et environnement complet d'un terminal. `argv` vide : shell par défaut, enveloppé par
+/// `integration` si elle est donnée. L'environnement part de celui du démon, puis celui du shell de
+/// connexion (`login_env`, une fois résolu), puis `env` de la requête ; le pty-host garde la dernière
+/// valeur de chaque clé.
+pub(crate) fn command(
+    argv: Vec<String>,
+    env: Vec<String>,
+    login_env: Option<&[(String, String)]>,
+    integration: Option<&Integration>,
+) -> (Vec<String>, Vec<String>) {
+    let default = argv.is_empty();
+    let argv = if default { default_shell() } else { argv };
+    let mut env: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some(format!("{}={}", k.to_str()?, v.to_str()?)))
+        .chain(
+            login_env
+                .unwrap_or_default()
+                .iter()
+                .map(|(k, v)| format!("{k}={v}")),
+        )
+        .chain(env)
+        .chain(
+            [
+                "TERM=xterm-256color",
+                "COLORTERM=truecolor",
+                "TERM_PROGRAM=Nyris",
+            ]
+            .map(String::from),
+        )
+        .collect();
+    let argv = match integration.filter(|_| default) {
+        Some(integration) => integration.apply(argv, &mut env),
+        None => argv,
+    };
+    (argv, env)
+}
+
+/// Dernière valeur non vide de `key` dans `env` (« clé=valeur »).
+fn lookup<'a>(env: &'a [String], key: &str) -> Option<&'a str> {
+    env.iter()
+        .rev()
+        .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+        .filter(|v| !v.is_empty())
+}
+
+/// Scripts d'intégration écrits sur le disque.
+pub(crate) struct Integration {
+    root: PathBuf,
+}
+
+impl Integration {
+    /// Écrit les scripts sous `root`, ou les réécrit si leur contenu a changé (nouvelle version du
+    /// démon) : fichier temporaire voisin puis `rename`, un shell qui démarre ne lit jamais un script à
+    /// moitié écrit.
+    pub fn install(root: &Path) -> io::Result<Integration> {
+        crate::private::dir(root)?;
+        for (name, content) in FILES {
+            let path = root.join(name);
+            if let Some(parent) = path.parent() {
+                crate::private::dir(parent)?;
+            }
+            if std::fs::read(&path).is_ok_and(|old| old == content.as_bytes()) {
+                crate::private::tighten(&path, 0o600)?;
+                continue;
+            }
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            let written = crate::private::open(
+                &tmp,
+                OpenOptions::new().write(true).create(true).truncate(true),
+            )
+            .and_then(|mut file| file.write_all(content.as_bytes()))
+            .and_then(|()| std::fs::rename(&tmp, &path));
+            if written.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            written?;
+        }
+        Ok(Integration {
+            root: root.to_path_buf(),
+        })
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.root.join(name).to_string_lossy().into_owned()
+    }
+
+    /// Enveloppe le shell par défaut `argv` selon son nom ; un shell inconnu (`sh`…) reste tel quel.
+    fn apply(&self, argv: Vec<String>, env: &mut Vec<String>) -> Vec<String> {
+        let name = Path::new(&argv[0])
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        match name.as_str() {
+            "zsh" => {
+                let ours = self.path("zsh");
+                // Un démon lancé depuis un terminal Nyris hérite de notre `ZDOTDIR` : jamais pris pour
+                // celui de l'utilisateur (nos fichiers se chargeraient eux-mêmes).
+                let user = [lookup(env, "ZDOTDIR"), lookup(env, "NYRIS_USER_ZDOTDIR")]
+                    .into_iter()
+                    .flatten()
+                    .find(|dir| Path::new(dir) != Path::new(&ours))
+                    .unwrap_or_default()
+                    .to_owned();
+                env.push(format!("NYRIS_USER_ZDOTDIR={user}"));
+                env.push(format!("ZDOTDIR={ours}"));
+                argv
+            }
+            "bash" => {
+                // `--rcfile` est ignoré par un bash de connexion : le script rejoue lui-même les
+                // fichiers de connexion.
+                let login = argv[1..].iter().any(|a| {
+                    a == "--login"
+                        || (a.starts_with('-') && !a.starts_with("--") && a.contains('l'))
+                });
+                env.push(format!("NYRIS_BASH_LOGIN={}", if login { "1" } else { "" }));
+                vec![
+                    argv[0].clone(),
+                    "--rcfile".into(),
+                    self.path("bash/rcfile.bash"),
+                    "-i".into(),
+                ]
+            }
+            "fish" => {
+                let data = self.path("fish");
+                // `:` sépare les dossiers : un chemin qui en contient ne peut pas y entrer.
+                if !data.contains(':') {
+                    let prefix = match lookup(env, "XDG_DATA_DIRS") {
+                        Some(_) => data,
+                        None => format!("{data}:{XDG_DATA_DIRS_DEFAULT}"),
+                    };
+                    let dirs = match lookup(env, "XDG_DATA_DIRS") {
+                        Some(dirs) => format!("{prefix}:{dirs}"),
+                        None => prefix.clone(),
+                    };
+                    env.push(format!("XDG_DATA_DIRS={dirs}"));
+                    env.push(format!("NYRIS_FISH_XDG_PREFIX={prefix}"));
+                }
+                argv
+            }
+            "pwsh" | "powershell" => {
+                // Bloc de script lu depuis le fichier et exécuté dans la portée de la session : la
+                // stratégie d'exécution (souvent `Restricted`) ne bloque que les fichiers `.ps1` lancés.
+                let script = self.path("pwsh/nyris.ps1").replace('\'', "''");
+                let command = format!(
+                    ". ([scriptblock]::Create((Get-Content -Raw -LiteralPath '{script}')))"
+                );
+                let mut argv = argv;
+                argv.extend(["-NoExit".into(), "-Command".into(), command]);
+                argv
+            }
+            _ => argv,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Les scripts sont privés, et réécrits quand leur contenu change.
+    #[test]
+    fn install_writes_private_files_and_rewrites_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("shell-integration");
+        Integration::install(&root).unwrap();
+        let zshenv = root.join("zsh/.zshenv");
+        std::fs::write(&zshenv, "ancien").unwrap();
+        Integration::install(&root).unwrap();
+        assert_eq!(std::fs::read_to_string(&zshenv).unwrap(), FILES[0].1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&root), 0o700);
+            assert_eq!(mode(&root.join("zsh")), 0o700);
+            assert_eq!(mode(&zshenv), 0o600);
+        }
+        let names = std::fs::read_dir(root.join("zsh")).unwrap().count();
+        assert_eq!(names, 3, "aucun fichier temporaire laissé");
+    }
+
+    #[test]
+    fn integration_setting_defaults_to_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert!(integration_enabled(&path));
+        for (text, want) in [
+            (r#"{"terminal":{"shell_integration":false}}"#, false),
+            (
+                "\u{feff}{\"terminal\":{\"shell_integration\":false}}",
+                false,
+            ),
+            (r#"{"terminal":{"shell_integration":true}}"#, true),
+            (r#"{"terminal":{"shell_integration":"non"}}"#, true),
+            (r#"{"theme":"dark"}"#, true),
+            ("{", true),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(integration_enabled(&path), want, "{text}");
+        }
+    }
+}

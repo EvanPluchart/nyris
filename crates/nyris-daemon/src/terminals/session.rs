@@ -18,7 +18,8 @@ use prost::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::journal::{Journal, Mark};
-use super::{Host, MESSAGE_BUDGET, checkpoint, error, pty_host_error, unavailable};
+use super::osc;
+use super::{Host, MESSAGE_BUDGET, checkpoint, error, logged, pty_host_error, unavailable};
 
 /// Morceaux de l'instantané envoyé à l'attachement.
 const CHUNK: usize = 64 * 1024;
@@ -59,6 +60,12 @@ pub(super) enum Op {
 
 pub(super) struct Meta {
     pub pid: u32,
+    /// Dossier courant : celui du lancement, puis celui que suivent OSC 7 ou l'inspection.
+    pub cwd: String,
+    /// Un OSC 7 est arrivé : le dossier courant vient de l'intégration, sans inspection.
+    pub cwd_reported: bool,
+    /// Premier repère OSC 133 A vu : le shell a affiché son invite.
+    pub shell_ready: bool,
     pub title: Option<String>,
     /// `Some(code)` une fois sorti ; `code` `None` : inconnu.
     pub exit: Option<Option<i32>>,
@@ -126,7 +133,6 @@ pub(super) struct View {
 
 pub(super) struct Terminal {
     pub id: String,
-    pub cwd: String,
     pub background: bool,
     meta: Arc<Mutex<Meta>>,
     cmd: std_mpsc::Sender<Cmd>,
@@ -209,6 +215,9 @@ impl Terminal {
         let title = emu.title().map(str::to_owned);
         let meta = Arc::new(Mutex::new(Meta {
             pid: 0,
+            cwd,
+            cwd_reported: false,
+            shell_ready: false,
             title: title.clone(),
             exit: None,
             cols,
@@ -255,13 +264,13 @@ impl Terminal {
             title,
             scrolled: 0,
             epoch: 0,
+            osc: osc::Scanner::default(),
         };
         std::thread::Builder::new()
             .name(format!("terminal-{id}"))
             .spawn(move || session.run())?;
         Ok(Arc::new(Terminal {
             id,
-            cwd,
             background,
             meta,
             cmd,
@@ -297,6 +306,11 @@ impl Terminal {
     pub fn meta(&self) -> MutexGuard<'_, Meta> {
         // Aucune section critique ne panique ; un poison ne laisse rien d'incohérent.
         self.meta.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Nouveau dossier courant (inspection) : noté et publié s'il a changé.
+    pub fn set_cwd(&self, cwd: String, out: &Outputs) {
+        note_cwd(&self.meta, &self.id, cwd, out.db.as_deref(), &out.events);
     }
 
     /// Faux une fois le thread arrêté.
@@ -363,6 +377,33 @@ fn event(kind: event::Kind) -> v1::Event {
     v1::Event { kind: Some(kind) }
 }
 
+/// Dossier courant de `id` : s'il change, noté (métadonnées, puis base pour un shell relancé après un
+/// redémarrage) et publié.
+fn note_cwd(
+    meta: &Mutex<Meta>,
+    id: &str,
+    cwd: String,
+    db: Option<&Mutex<crate::db::Db>>,
+    events: &broadcast::Sender<v1::Event>,
+) {
+    {
+        let mut meta = meta.lock().unwrap_or_else(|e| e.into_inner());
+        if meta.cwd == cwd {
+            return;
+        }
+        meta.cwd.clone_from(&cwd);
+    }
+    if let Some(db) = db {
+        let db = db.lock().unwrap_or_else(|e| e.into_inner());
+        logged("dossier courant", id, db.terminal_set_cwd(id, &cwd));
+    }
+    let cwd = v1::TerminalCwd {
+        terminal_id: id.into(),
+        cwd,
+    };
+    let _ = events.send(event(event::Kind::TerminalCwd(cwd)));
+}
+
 fn hash_row(row: &Row) -> u64 {
     let mut hasher = DefaultHasher::new();
     row.encode_to_vec().hash(&mut hasher);
@@ -401,6 +442,8 @@ struct Session {
     title: Option<String>,
     scrolled: u64,
     epoch: u64,
+    /// Repères de l'intégration au shell dans les octets du PTY.
+    osc: osc::Scanner,
 }
 
 impl Session {
@@ -423,6 +466,9 @@ impl Session {
             match cmd {
                 Some(Cmd::Data(data, end)) => {
                     self.journal(|j| j.data(end - data.len() as u64, &data));
+                    for mark in self.osc.scan(&data) {
+                        self.mark(mark);
+                    }
                     self.feed(&data, end);
                 }
                 Some(Cmd::Exited) => {
@@ -519,6 +565,35 @@ impl Session {
         }
         if !self.paused {
             self.publish_ack();
+        }
+    }
+
+    /// Repère de l'intégration au shell : publié, avant que l'émulateur ne traite ses octets.
+    fn mark(&mut self, mark: osc::Mark) {
+        match mark {
+            osc::Mark::Cwd(cwd) => {
+                self.meta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cwd_reported = true;
+                note_cwd(&self.meta, &self.id, cwd, self.db.as_deref(), &self.events);
+            }
+            osc::Mark::Command(phase, exit_code) => {
+                if phase == v1::CommandPhase::Prompt {
+                    self.meta
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .shell_ready = true;
+                }
+                let command = v1::TerminalCommand {
+                    terminal_id: self.id.clone(),
+                    phase: phase.into(),
+                    exit_code,
+                };
+                let _ = self
+                    .events
+                    .send(event(event::Kind::TerminalCommand(command)));
+            }
         }
     }
 

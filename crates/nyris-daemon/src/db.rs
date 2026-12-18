@@ -110,6 +110,13 @@ impl Db {
         Ok(())
     }
 
+    /// Dossier courant suivi (OSC 7 ou inspection) : un shell relancé après un redémarrage y repart.
+    pub fn terminal_set_cwd(&self, id: &str, cwd: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("UPDATE terminals SET cwd = ?2 WHERE id = ?1", (id, cwd))?;
+        Ok(())
+    }
+
     pub fn terminal_delete(&self, id: &str) -> rusqlite::Result<()> {
         self.conn
             .execute("DELETE FROM terminals WHERE id = ?1", [id])?;

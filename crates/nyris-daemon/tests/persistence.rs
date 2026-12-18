@@ -61,10 +61,12 @@ impl Home {
 
     /// Lance le démon (le précédent doit être mort) et attend qu'il réponde.
     async fn launch_daemon(&mut self) {
-        // Shell relancé après un redémarrage : `sh`, pas celui (et la configuration) de l'utilisateur.
+        // Shell relancé après un redémarrage : `sh -l`, sans la configuration de l'utilisateur (son
+        // `HOME` est le dossier du test).
         let child = Command::new(common::daemon_bin())
             .env("NYRIS_HOME", &self.paths.data_dir)
             .env("SHELL", "/bin/sh")
+            .env("HOME", &self.paths.data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -398,7 +400,12 @@ async fn simulated_reboot_restores_with_separator() {
         .position(|l| l.starts_with(SEPARATOR))
         .unwrap();
     assert!(history < separator, "{screen:#?}");
-    let pwd = if cfg!(windows) { "cd" } else { "pwd" };
+    // Shell relancé sous Windows : PowerShell.
+    let pwd = if cfg!(windows) {
+        "(Get-Location).Path"
+    } else {
+        "pwd"
+    };
     conn.terminal_input(&id, &line(pwd)).await.unwrap();
     until(&conn, &id, "dossier du shell relancé", |l| {
         l.iter()

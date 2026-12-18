@@ -1,0 +1,388 @@
+//! Shell de connexion et intégration au shell, de bout en bout : vrai pty-host et vrai démon lancés par
+//! le test (tués par leur PID), environnement du démon vidé, `HOME` temporaire garni de faux fichiers
+//! de configuration. Le vrai dossier personnel n'est jamais lu ni écrit.
+//!
+//! Unix seulement : sous Windows, le `bash` de Git passerait par ConPTY avec des chemins msys.
+#![cfg(unix)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use nyris_protocol::v1::{self, ClientKind, CommandPhase, event};
+use nyris_runtime::Paths;
+use nyris_runtime::client::{Connection, connect};
+use tokio::sync::broadcast;
+use tokio::time::{sleep, timeout};
+
+const WAIT: Duration = Duration::from_secs(20);
+
+/// Faux `.zshrc` : du bruit, une commande absente, puis une erreur de syntaxe qui arrête sa lecture :
+/// l'intégration doit tenir quand même.
+const ZSHRC: &str = "echo bruit-zshrc\nexport NYRIS_TEST_RC=zshrc\nPS1='%# '\nnyris_commande_absente 2>/dev/null\nif then fi\n";
+const ZSHENV: &str = "export NYRIS_TEST_ENV=zshenv\n";
+const ZPROFILE: &str = "export NYRIS_TEST_PROFILE=zprofile\n";
+const BASHRC: &str = "echo bruit-bashrc\nexport NYRIS_TEST_RC=bashrc\nPS1='$ '\nnyris_commande_absente 2>/dev/null\nreturn 1\n";
+const BASH_PROFILE: &str = "export NYRIS_TEST_PROFILE=profile\n. \"$HOME/.bashrc\"\n";
+
+/// Ce que le test écrit depuis le shell : les variables posées par les fichiers de l'utilisateur, et
+/// `ZDOTDIR` tel que le voient les programmes lancés.
+const REPORT: &str = "printf '%s\\n' \"${NYRIS_TEST_ENV-}/${NYRIS_TEST_PROFILE-}/${NYRIS_TEST_RC-}/${ZDOTDIR-unset}/${NYRIS_USER_ZDOTDIR-unset}\" > \"$HOME/rapport.txt\"\n";
+
+/// Vers `sous dossier é`, tapé en ASCII : sans `LANG` (environnement vidé), la ligne de commande de bash
+/// 3.2 déformerait l'octet non ASCII.
+const CD_SUB: &str = r#"cd "$(printf 'sous dossier \303\251')""#;
+
+/// `name` dans le `PATH` du test.
+fn find_shell(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+struct Home {
+    paths: Paths,
+    home: PathBuf,
+    _daemon: common::Proc,
+    _host: common::Proc,
+    _dir: tempfile::TempDir,
+}
+
+impl Home {
+    /// `shell` comme `$SHELL` du démon, `files` dans son `HOME` temporaire, `settings` dans son
+    /// `settings.json`. Sans résolution de l'environnement de connexion : il porterait les variables
+    /// des faux fichiers à tous les terminaux, et le test ne prouverait plus que le shell les a lus.
+    async fn start(shell: &Path, files: &[(&str, &str)], settings: Option<&str>) -> Home {
+        Home::launch(shell, files, settings, false).await
+    }
+
+    async fn launch(
+        shell: &Path,
+        files: &[(&str, &str)],
+        settings: Option<&str>,
+        login_env: bool,
+    ) -> Home {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("data")).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        for (name, content) in files {
+            std::fs::write(home.join(name), content).unwrap();
+        }
+        if let Some(settings) = settings {
+            std::fs::write(paths.settings_path(), settings).unwrap();
+        }
+        let host = common::launch_host(&paths).await;
+        let mut daemon = Command::new(common::daemon_bin());
+        daemon.env_clear();
+        if !login_env {
+            daemon.env("NYRIS_LOGIN_ENV", "0");
+        }
+        let daemon = daemon
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("USER", "nyris-test")
+            .env("SHELL", shell)
+            .env("NYRIS_HOME", &paths.data_dir)
+            .env("NYRIS_PTY_HOST_BIN", common::host_bin())
+            .env("NYRIS_PTY_HOST_IDLE_MS", common::HOST_IDLE_MS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let daemon = common::Proc(daemon);
+        let deadline = Instant::now() + WAIT;
+        while connect(&paths, ClientKind::Cli).await.is_err() {
+            assert!(Instant::now() < deadline, "démon pas prêt");
+            sleep(Duration::from_millis(50)).await;
+        }
+        Home {
+            paths,
+            home,
+            _daemon: daemon,
+            _host: host,
+            _dir: dir,
+        }
+    }
+
+    async fn conn(&self) -> Connection {
+        connect(&self.paths, ClientKind::Desktop).await.unwrap()
+    }
+
+    /// Dossier de travail `travail`, avec un sous-dossier dont le nom demande l'encodage d'OSC 7.
+    fn workdirs(&self) -> (PathBuf, PathBuf) {
+        let work = self.home.join("travail");
+        let sub = work.join("sous dossier é");
+        std::fs::create_dir_all(&sub).unwrap();
+        (work, sub)
+    }
+
+    /// Terminal du shell par défaut dans `cwd`.
+    async fn terminal(&self, conn: &Connection, cwd: &Path) -> String {
+        let create = v1::TerminalCreate {
+            cwd: cwd.to_string_lossy().into_owned(),
+            cols: 100,
+            rows: 30,
+            ..Default::default()
+        };
+        conn.terminal_create(create).await.unwrap()
+    }
+
+    /// Rapport écrit par `REPORT`, attendu jusqu'à `WAIT`.
+    async fn report(&self) -> String {
+        let path = self.home.join("rapport.txt");
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && text.ends_with('\n')
+            {
+                return text.trim_end().to_owned();
+            }
+            assert!(Instant::now() < deadline, "pas de rapport du shell");
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        // Arrêt propre : le démon arrête aussi la résolution de l'environnement s'il la mène encore.
+        let paths = self.paths.clone();
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    if let Ok(conn) = connect(&paths, ClientKind::Cli).await {
+                        let _ = conn.shutdown().await;
+                    }
+                });
+        })
+        .join();
+    }
+}
+
+/// Événements de `id` (repères et dossier) jusqu'à celui qui satisfait `done`, inclus.
+async fn events_until(
+    events: &mut broadcast::Receiver<v1::Event>,
+    id: &str,
+    what: &str,
+    mut done: impl FnMut(&event::Kind) -> bool,
+) -> Vec<event::Kind> {
+    let mut seen = Vec::new();
+    let found = timeout(WAIT, async {
+        loop {
+            let Some(kind) = events.recv().await.unwrap().kind else {
+                continue;
+            };
+            let mine = match &kind {
+                event::Kind::TerminalCommand(c) => c.terminal_id == id,
+                event::Kind::TerminalCwd(c) => c.terminal_id == id,
+                _ => false,
+            };
+            if mine {
+                let last = done(&kind);
+                seen.push(kind);
+                if last {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(
+        found.is_ok(),
+        "{what} : pas vu en {WAIT:?} ; vus : {seen:?}"
+    );
+    seen
+}
+
+fn is_phase(kind: &event::Kind, phase: CommandPhase) -> bool {
+    matches!(kind, event::Kind::TerminalCommand(c) if c.phase() == phase)
+}
+
+fn same_dir(a: &str, b: &Path) -> bool {
+    std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok()
+}
+
+/// Première invite (shell prêt), puis une commande qui change de dossier et échoue : C, D avec son
+/// code, OSC 7 du nouveau dossier, A.
+async fn integration_round_trip(home: &Home) {
+    let conn = home.conn().await;
+    let mut events = conn.events();
+    let (work, sub) = home.workdirs();
+    let id = home.terminal(&conn, &work).await;
+    events_until(&mut events, &id, "première invite", |k| {
+        is_phase(k, CommandPhase::Prompt)
+    })
+    .await;
+    let listed = conn.terminal_list().await.unwrap();
+    let info = listed.iter().find(|t| t.terminal_id == id).unwrap();
+    assert!(info.shell_ready, "{info:?}");
+
+    conn.terminal_input(&id, format!("{CD_SUB} && false\n").as_bytes())
+        .await
+        .unwrap();
+    let mut finished = false;
+    let seen = events_until(&mut events, &id, "invite après la commande", |k| {
+        if is_phase(k, CommandPhase::Finished) {
+            finished = true;
+        }
+        finished && is_phase(k, CommandPhase::Prompt)
+    })
+    .await;
+    let position = |pred: &dyn Fn(&event::Kind) -> bool| seen.iter().position(pred);
+    let running = position(&|k| is_phase(k, CommandPhase::Running));
+    let done = position(&|k| {
+        matches!(k, event::Kind::TerminalCommand(c)
+            if c.phase() == CommandPhase::Finished && c.exit_code == Some(1))
+    });
+    let cwd = position(&|k| matches!(k, event::Kind::TerminalCwd(c) if same_dir(&c.cwd, &sub)));
+    assert!(
+        running.is_some() && running < done && done.is_some() && cwd.is_some(),
+        "{seen:#?}"
+    );
+    let listed = conn.terminal_list().await.unwrap();
+    let info = listed.iter().find(|t| t.terminal_id == id).unwrap();
+    assert!(same_dir(&info.cwd, &sub), "{info:?}");
+}
+
+#[tokio::test]
+async fn zsh_integration_emits_osc133_and_cwd() {
+    let Some(zsh) = find_shell("zsh") else {
+        eprintln!("zsh absent du PATH : test ignoré");
+        return;
+    };
+    let files = [
+        (".zshrc", ZSHRC),
+        (".zshenv", ZSHENV),
+        (".zprofile", ZPROFILE),
+    ];
+    let home = Home::start(&zsh, &files, None).await;
+    integration_round_trip(&home).await;
+}
+
+#[tokio::test]
+async fn bash_integration_emits_osc133_and_cwd() {
+    let Some(bash) = find_shell("bash") else {
+        eprintln!("bash absent du PATH : test ignoré");
+        return;
+    };
+    let files = [(".bashrc", BASHRC), (".bash_profile", BASH_PROFILE)];
+    let home = Home::start(&bash, &files, None).await;
+    integration_round_trip(&home).await;
+    // Shell de connexion : le profil de l'utilisateur, qui charge son `.bashrc`.
+    let conn = home.conn().await;
+    let id = home.terminal(&conn, &home.home).await;
+    conn.terminal_input(&id, REPORT.as_bytes()).await.unwrap();
+    assert_eq!(home.report().await, "/profile/bashrc/unset/unset");
+}
+
+/// Les fichiers de l'utilisateur sont tous lus (`.zshenv`, `.zprofile`, `.zshrc`, malgré son erreur),
+/// et les programmes lancés retrouvent son `ZDOTDIR` (ici aucun), pas celui de l'intégration.
+#[tokio::test]
+async fn user_rc_still_loaded() {
+    let Some(zsh) = find_shell("zsh") else {
+        eprintln!("zsh absent du PATH : test ignoré");
+        return;
+    };
+    let files = [
+        (".zshrc", ZSHRC),
+        (".zshenv", ZSHENV),
+        (".zprofile", ZPROFILE),
+    ];
+    let home = Home::start(&zsh, &files, None).await;
+    let conn = home.conn().await;
+    let id = home.terminal(&conn, &home.home).await;
+    conn.terminal_input(&id, REPORT.as_bytes()).await.unwrap();
+    assert_eq!(home.report().await, "zshenv/zprofile/zshrc/unset/unset");
+
+    // `ZDOTDIR` de l'utilisateur : ses fichiers y sont lus, et il le retrouve.
+    let config = home.home.join("config-zsh");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join(".zshrc"), "export NYRIS_TEST_RC=xdg\n").unwrap();
+    std::fs::remove_file(home.home.join("rapport.txt")).unwrap();
+    let create = v1::TerminalCreate {
+        cwd: home.home.to_string_lossy().into_owned(),
+        env: vec![format!("ZDOTDIR={}", config.display())],
+        ..Default::default()
+    };
+    let id = conn.terminal_create(create).await.unwrap();
+    conn.terminal_input(&id, REPORT.as_bytes()).await.unwrap();
+    let expected = format!("//xdg/{}/unset", config.display());
+    assert_eq!(home.report().await, expected);
+}
+
+/// L'environnement du shell de connexion (ici posé par `.zprofile`) arrive à tous les terminaux, même
+/// à un `sh -c` qui ne lit aucun fichier, une fois résolu en arrière-plan ; le bruit des fichiers de
+/// l'utilisateur n'y entre pas.
+#[tokio::test]
+async fn login_env_reaches_terminals() {
+    let Some(zsh) = find_shell("zsh") else {
+        eprintln!("zsh absent du PATH : test ignoré");
+        return;
+    };
+    let files = [(".zshrc", ZSHRC), (".zprofile", ZPROFILE)];
+    let home = Home::launch(&zsh, &files, None, true).await;
+    let conn = home.conn().await;
+    let script = "printf '%s/%s\\n' \"${NYRIS_TEST_PROFILE-}\" \"${PWD-}\" > \"$HOME/rapport.txt\"";
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let _ = std::fs::remove_file(home.home.join("rapport.txt"));
+        let create = v1::TerminalCreate {
+            argv: vec!["sh".into(), "-c".into(), script.into()],
+            cwd: home.home.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        conn.terminal_create(create).await.unwrap();
+        let report = home.report().await;
+        if let Some(pwd) = report.strip_prefix("zprofile/") {
+            // `PWD` du shell résolu jamais repris : celui du terminal.
+            assert!(same_dir(pwd, &home.home), "{report}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "environnement de connexion jamais vu : {report}"
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Intégration désactivée dans les réglages : aucun repère, et le dossier courant vient de
+/// l'inspection du processus par le pty-host.
+#[tokio::test]
+async fn inspect_reports_cwd_after_cd() {
+    let shell = find_shell("bash").unwrap_or_else(|| "/bin/sh".into());
+    let settings = r#"{"theme":"dark","terminal":{"shell_integration":false}}"#;
+    let home = Home::start(&shell, &[], Some(settings)).await;
+    let conn = home.conn().await;
+    let mut events = conn.events();
+    let (work, sub) = home.workdirs();
+    let id = home.terminal(&conn, &work).await;
+    conn.terminal_input(&id, format!("{CD_SUB}\n").as_bytes())
+        .await
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let listed = conn.terminal_list().await.unwrap();
+        let info = listed.iter().find(|t| t.terminal_id == id).unwrap();
+        if same_dir(&info.cwd, &sub) {
+            assert!(!info.shell_ready, "{info:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "dossier jamais vu : {info:?}");
+        sleep(Duration::from_millis(100)).await;
+    }
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event.kind, Some(event::Kind::TerminalCommand(_))),
+            "repère sans intégration : {event:?}"
+        );
+    }
+}

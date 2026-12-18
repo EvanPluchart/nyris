@@ -5,6 +5,8 @@
 //! (`NYRIS_PTY_HOST_IDLE_MS` pour un autre délai). Le démon le lance détaché
 //! s'il est absent et ne l'arrête jamais.
 
+#[cfg(unix)]
+mod process_inspect;
 mod retention;
 mod server;
 mod session;

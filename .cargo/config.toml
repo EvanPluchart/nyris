@@ -1,0 +1,5 @@
+# Processus lancés par cargo (tests, `cargo run`) : le démon ne résout pas l'environnement de connexion,
+# pour ne jamais lancer le shell de l'utilisateur sur son vrai dossier personnel pendant les tests (un
+# terminal d'où l'on lance cargo a déjà cet environnement). Les tests du shell le rétablissent.
+[env]
+NYRIS_LOGIN_ENV = "0"

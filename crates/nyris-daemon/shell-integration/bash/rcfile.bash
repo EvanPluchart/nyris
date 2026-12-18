@@ -1,0 +1,90 @@
+# Nyris : intégration au shell pour bash, chargée par `--rcfile`. Généré par le démon (réécrit à chaque
+# démarrage) : ne pas modifier. D'après Orca (`local-pty-shell-ready-bash-rcfile.ts`,
+# `shell-cwd-report.ts`, commit aa011193), Copyright (c) 2026 Lovecast Inc., MIT (voir
+# `THIRD_PARTY_NOTICES.md`). Compatible bash 3.2 (macOS).
+#
+# Un bash de connexion ignore `--rcfile` : le démon lance `bash --rcfile <ce fichier> -i` et ce fichier
+# lit d'abord ce que bash aurait lu. En connexion : `/etc/profile`, puis le premier de
+# `~/.bash_profile`, `~/.bash_login`, `~/.profile` (qui charge d'ordinaire `~/.bashrc`) ; sinon
+# `~/.bashrc`.
+
+if [ -n "${NYRIS_BASH_LOGIN-}" ]; then
+  unset NYRIS_BASH_LOGIN
+  [ -r /etc/profile ] && . /etc/profile
+  if [ -r "$HOME/.bash_profile" ]; then
+    . "$HOME/.bash_profile"
+  elif [ -r "$HOME/.bash_login" ]; then
+    . "$HOME/.bash_login"
+  elif [ -r "$HOME/.profile" ]; then
+    . "$HOME/.profile"
+  fi
+else
+  unset NYRIS_BASH_LOGIN
+  [ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+fi
+
+# OSC 7, encodé seulement quand le dossier change, renvoyé à chaque invite.
+__nyris_cwd() {
+  if [[ "$PWD" != "${__nyris_cwd_reported-}" ]]; then
+    __nyris_cwd_reported=$PWD
+    local LC_ALL=C e= c i
+    for (( i = 0; i < ${#PWD}; i++ )); do
+      c=${PWD:i:1}
+      case $c in
+        [A-Za-z0-9/._~-]) e+=$c ;;
+        *) builtin printf -v c '%d' "'$c"; builtin printf -v c '%%%02X' $(( c & 255 )); e+=$c ;;
+      esac
+    done
+    __nyris_cwd_encoded=$e
+  fi
+  builtin printf '\033]7;file://localhost%s\007' "${__nyris_cwd_encoded-}"
+}
+
+# Premier de `PROMPT_COMMAND` : voit le code de la commande, et le rend aux suivants.
+__nyris_precmd() {
+  local s=$?
+  if [ -n "${__nyris_cmd-}" ]; then
+    builtin printf '\033]133;D;%s\007' "$s"
+    unset __nyris_cmd
+  fi
+  __nyris_cwd
+  builtin printf '\033]133;A\007'
+  __nyris_in_prompt=1
+  return $s
+}
+
+# Dernier de `PROMPT_COMMAND` : B en fin d'invite, que les thèmes ont pu refaire.
+__nyris_prompt_end() {
+  local s=$?
+  case $PS1 in
+    *'\[\033]133;B\007\]'*) ;;
+    *) PS1=$PS1'\[\033]133;B\007\]' ;;
+  esac
+  unset __nyris_in_prompt
+  return $s
+}
+
+# Piège DEBUG : C avant la première commande lancée depuis l'invite. `$_` passé et rendu tel quel.
+__nyris_preexec() {
+  if [ -z "${__nyris_in_prompt-}${__nyris_cmd-}${COMP_LINE-}" ]; then
+    case $BASH_COMMAND in
+      __nyris_precmd*) ;;
+      *)
+        __nyris_cmd=1
+        builtin printf '\033]133;C\007'
+        ;;
+    esac
+  fi
+  : "$1"
+}
+
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+  PROMPT_COMMAND=(__nyris_precmd "${PROMPT_COMMAND[@]}" __nyris_prompt_end)
+else
+  PROMPT_COMMAND=$'__nyris_precmd\n'"${PROMPT_COMMAND-}"$'\n__nyris_prompt_end'
+fi
+# ponytail: un piège DEBUG de l'utilisateur est gardé tel quel, sans C ni D (A, B et OSC 7 restent) ;
+# les enchaîner demanderait de rejouer son piège depuis le nôtre, comme Orca.
+if [ -z "$(trap -p DEBUG)" ]; then
+  trap '__nyris_preexec "$_"' DEBUG
+fi

@@ -490,7 +490,7 @@ async fn handle(
                 response::Result::TerminalCreated(v1::TerminalCreated { terminal_id })
             }),
         Some(Method::TerminalList(_)) => response::Result::Terminals(v1::Terminals {
-            items: terminals.list(),
+            items: terminals.list().await,
         }),
         Some(Method::TerminalAttach(attach)) => terminals
             .attach(&conn, attach)
