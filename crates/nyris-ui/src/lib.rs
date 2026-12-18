@@ -54,7 +54,9 @@ pub fn init(cx: &mut App, choice: ThemeChoice, themes_dir: &Path) {
 }
 
 fn ensure_atelier_registered(cx: &mut App) {
-    if ThemeRegistry::global(cx).themes().contains_key(DARK_THEME) {
+    let themes = ThemeRegistry::global(cx).themes();
+    // `load_themes_from_str` saute les noms déjà présents : la garde évite seulement la boucle.
+    if themes.contains_key(DARK_THEME) && themes.contains_key(LIGHT_THEME) {
         return;
     }
     ThemeRegistry::global_mut(cx)
