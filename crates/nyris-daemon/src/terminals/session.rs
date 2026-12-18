@@ -26,6 +26,9 @@ const LOW: usize = 128 * 1024;
 const MAX_REPLIES: usize = 64 * 1024;
 /// Opérations en file d'écriture d'un terminal ; pleine, la frappe est refusée (`busy`).
 const OPS: usize = 256;
+/// Octets de frappe en file d'écriture d'un terminal (son programme peut ne pas lire) ; au-delà,
+/// `busy`, comme `MAX_REPLIES`.
+const MAX_INPUT: usize = 1024 * 1024;
 
 /// Opération sur le PTY, faite dans l'ordre par la tâche d'écriture du terminal.
 pub(super) enum Op {
@@ -109,6 +112,8 @@ pub(super) struct Terminal {
     generation: watch::Receiver<u64>,
     /// File d'écriture propre au terminal : un PTY qui ne lit plus ne retarde pas les autres.
     ops: mpsc::Sender<Op>,
+    /// Octets de frappe dans cette file.
+    input: Arc<AtomicUsize>,
 }
 
 /// Ce qu'un terminal publie, et la connexion au pty-host du moment.
@@ -143,6 +148,7 @@ impl Terminal {
         let pending = Arc::new(AtomicUsize::new(0));
         let reads = Reads::default();
         let replies = Arc::new(AtomicUsize::new(0));
+        let input = Arc::new(AtomicUsize::new(0));
         let (ops, ops_rx) = mpsc::channel(OPS);
         let (acks_tx, acks_rx) = watch::channel((accepted, false));
         tokio::spawn(write_ops(
@@ -150,6 +156,7 @@ impl Terminal {
             ops_rx,
             out.host.clone(),
             replies.clone(),
+            input.clone(),
         ));
         tokio::spawn(acks(id.clone(), acks_rx, out.host.clone()));
         let session = Session {
@@ -185,14 +192,28 @@ impl Terminal {
             pending,
             generation,
             ops,
+            input,
         }))
     }
 
-    /// `n` places dans la file d'écriture, prises d'un coup ; `busy` si elle est pleine.
-    pub fn reserve(&self, n: usize) -> Result<mpsc::PermitIterator<'_, Op>, v1::Error> {
-        self.ops
-            .try_reserve_many(n)
-            .map_err(|_| error("busy", "file d'écriture du terminal pleine"))
+    /// `n` places dans la file d'écriture et `input` octets de frappe, pris d'un coup ; `busy` si
+    /// la file est pleine. Les octets sont rendus par la tâche d'écriture (`Op::Write`).
+    pub fn reserve(
+        &self,
+        n: usize,
+        input: usize,
+    ) -> Result<mpsc::PermitIterator<'_, Op>, v1::Error> {
+        let busy = || error("busy", "file d'écriture du terminal pleine");
+        // Une frappe seule passe toujours, même plus grande que la borne (une trame au plus).
+        self.input
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                (queued == 0 || queued + input <= MAX_INPUT).then_some(queued + input)
+            })
+            .map_err(|_| busy())?;
+        self.ops.try_reserve_many(n).map_err(|_| {
+            self.input.fetch_sub(input, Ordering::AcqRel);
+            busy()
+        })
     }
 
     pub fn meta(&self) -> MutexGuard<'_, Meta> {
@@ -483,12 +504,14 @@ async fn write_ops(
     mut ops: mpsc::Receiver<Op>,
     host: watch::Receiver<Host>,
     replies: Arc<AtomicUsize>,
+    input: Arc<AtomicUsize>,
 ) {
     while let Some(op) = ops.recv().await {
         let client = host.borrow().clone();
-        let reply_len = match &op {
-            Op::Reply(data) => data.len(),
-            _ => 0,
+        let (reply_len, input_len) = match &op {
+            Op::Reply(data) => (data.len(), 0),
+            Op::Write(data) => (0, data.len()),
+            _ => (0, 0),
         };
         let result = match (client, op) {
             (None, _) => Err(unavailable()),
@@ -502,6 +525,7 @@ async fn write_ops(
             (Some(c), Op::Kill) => c.kill(&pty_id, 0).await.map_err(pty_host_error),
         };
         replies.fetch_sub(reply_len, Ordering::AcqRel);
+        input.fetch_sub(input_len, Ordering::AcqRel);
         if let Err(e) = result {
             tracing::debug!(pty_id, error = e.message, "écriture perdue");
         }

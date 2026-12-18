@@ -485,17 +485,24 @@ mod unix {
         }
         let at_3s = rss();
         conn.terminal_input(&id, b"\x03").await.unwrap();
-        conn.terminal_input(&id, &line("echo fin-$((1+1))"))
-            .await
-            .unwrap();
-        let (frames, streamed, mut view) = timeout(WAIT, reader)
-            .await
-            .expect("fin du flot pas vue")
-            .unwrap();
+        let stopped = Instant::now();
+        let mut reader = reader;
+        let (frames, streamed, mut view) = loop {
+            // Une frappe arrivée avant que le TTY ait traité Ctrl-C est jetée avec son entrée
+            // (pas de NOFLSH) : retaper jusqu'à la voir, dans la limite de `WAIT`.
+            conn.terminal_input(&id, &line("echo fin-$((1+1))"))
+                .await
+                .unwrap();
+            match timeout(Duration::from_secs(1), &mut reader).await {
+                Ok(done) => break done.unwrap(),
+                Err(_) => assert!(stopped.elapsed() < WAIT, "fin du flot pas vue"),
+            }
+        };
+        let caught_up = stopped.elapsed();
         let at_1s = at_1s.unwrap();
         eprintln!(
             "flot : status au pire {worst:?}, RSS {before} Kio avant, {at_1s} Kio à 1 s, \
-             {at_3s} Kio à 3 s, {frames} images en {streamed:?}"
+             {at_3s} Kio à 3 s, {frames} images en {streamed:?}, fin vue {caught_up:?} après Ctrl-C"
         );
         assert!(worst < Duration::from_millis(200), "status : {worst:?}");
         assert!(at_3s < 256 * 1024, "RSS {at_3s} Kio");
@@ -699,6 +706,29 @@ mod unix {
         assert!(at_3s < 256 * 1024, "RSS {at_3s} Kio");
         assert!(at_3s < at_1s + 64 * 1024, "RSS {at_1s} → {at_3s} Kio");
         conn.terminal_kill(&flooder).await.unwrap();
+    }
+
+    /// Frappe qui ne s'écoule plus (pty-host suspendu par SIGSTOP) : au-delà de 1 Mio en file
+    /// d'écriture du terminal, `busy` ; le démon ne garde pas tout.
+    #[tokio::test]
+    async fn input_backlog_is_byte_bounded() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        let host = home._host.0.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(host, libc::SIGSTOP) }, 0);
+        let mut accepted = 0;
+        let paste = vec![b'x'; 256 * 1024];
+        for _ in 0..8 {
+            let input = conn.terminal_input(&id, &paste);
+            match timeout(WAIT, input).await.expect("frappe sans réponse") {
+                Ok(()) => accepted += 1,
+                Err(e) => assert!(e.to_string().contains("busy"), "{e}"),
+            }
+        }
+        assert_eq!(unsafe { libc::kill(host, libc::SIGCONT) }, 0);
+        assert_eq!(accepted, 4, "1 Mio en file au plus");
+        conn.terminal_kill(&id).await.unwrap();
     }
 
     /// Lignes pleines d'accents combinants : la réponse d'historique reste sous 4 Mio (le client

@@ -614,7 +614,11 @@ impl Terminals {
     ) -> Result<(), v1::Error> {
         let term = self.get(id).ok_or_else(|| not_found(id))?;
         // Places prises avant tout changement : une file pleine ne laisse rien à moitié fait.
-        let permits = term.reserve(2)?;
+        let input = match &op {
+            Some(Op::Write(data)) => data.len(),
+            _ => 0,
+        };
+        let permits = term.reserve(2, input)?;
         let resize = self.take_pilot(conn, &term, view).map(Op::Resize);
         for (permit, op) in permits.zip(resize.into_iter().chain(op)) {
             permit.send(op);
