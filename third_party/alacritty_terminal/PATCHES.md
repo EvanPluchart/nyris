@@ -1,0 +1,66 @@
+# Correctif Nyris sur `alacritty_terminal` 0.26.0
+
+Copie de la crate publiée `alacritty_terminal` 0.26.0 (crates.io, commit amont
+`94e7c8874e526b1e67b349d9ba30ddf81669119e`, voir `.cargo_vcs_info.json`), branchée par `[patch.crates-io]`
+dans le `Cargo.toml` racine. Licence Apache-2.0 (`LICENSE-APACHE`).
+
+Retraits (fichiers inutiles à la compilation comme dépendance) : `tests/` (46 Mo de références),
+`Cargo.lock`, `.cargo-ok`.
+
+Premier ajout : 9 lignes d'accesseurs publics dans `src/term/mod.rs`, juste avant `swap_alt`, aucune ligne
+existante modifiée. Ils servent à l'instantané fidèle de `crates/nyris-term` : lire l'état privé du `Term`
+(grille inactive, tabulations, région, jeu actif, titres) et écrire la grille inactive à la restauration
+(passer par `swap_alt` écraserait le curseur sauvegardé du primaire).
+
+```rust
+    // nyris-patch: accessors for snapshot/restore (begin)
+    pub fn inactive_grid(&self) -> &Grid<Cell> { &self.inactive_grid }
+    pub fn inactive_grid_mut(&mut self) -> &mut Grid<Cell> { &mut self.inactive_grid }
+    pub fn tab_stops(&self) -> Vec<usize> { self.tabs.tabs.iter().enumerate().filter(|t| *t.1).map(|t| t.0).collect() }
+    pub fn scroll_region(&self) -> &Range<Line> { &self.scroll_region }
+    pub fn active_charset(&self) -> CharsetIndex { self.active_charset }
+    pub fn title(&self) -> Option<&str> { self.title.as_deref() }
+    pub fn title_stack(&self) -> &[Option<String>] { &self.title_stack }
+    // nyris-patch (end)
+```
+
+Bornes des titres (revue de sécurité, J2a tâche 4) : un flux hostile ne peut plus faire grossir la mémoire
+par le titre (OSC 0/2) ni par sa pile (`CSI 22 t`). Lignes modifiées ou ajoutées, toutes marquées
+`nyris-patch` sur la ligne même :
+
+```rust
+const TITLE_STACK_MAX_DEPTH: usize = 64; // nyris-patch: 4096 upstream
+const MAX_TITLE: usize = 1024; // nyris-patch: bounded title, in bytes
+const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = 4096; // nyris-patch: was TITLE_STACK_MAX_DEPTH
+        let title = title.map(|mut t| { let mut end = t.len().min(MAX_TITLE); while !t.is_char_boundary(end) { end -= 1; } t.truncate(end); t }); // nyris-patch
+        for _ in 0..65 { // nyris-patch: 4097 upstream
+        assert_eq!(term.title_stack.len(), 64); // nyris-patch: 4096 upstream
+```
+
+- La pile passe de 4096 à 64 entrées ; la pile des modes clavier garde 4096 (elle reprenait la même
+  constante).
+- `set_title` tronque le titre à 1024 octets sur une frontière de caractère avant de le garder et de
+  l'annoncer (`Event::Title`) : `push_title` ne clone donc jamais plus de 1 Kio.
+- Les deux dernières lignes adaptent le test unitaire amont de la pile (non exécuté par le
+  workspace).
+
+Invariant de `Row::occ` (J2a tâche 7), une ligne ajoutée dans `src/grid/row.rs`, `Row::grow` :
+
+```rust
+        self.occ = self.inner.len(); // nyris-patch: cells past `occ` must stay equal (restore stays exact)
+```
+
+`Row::reset` ne remet à zéro que les cellules `0..occ` quand le gabarit a la même couleur de fond que
+la dernière cellule, en supposant les suivantes toutes égales. `grow` ajoutait des cellules par défaut
+derrière des cellules remises au fond coloré sans avancer `occ` : l'invariant cassait, et le fond coloré
+survivait à l'effacement suivant. L'instantané ne porte pas `occ` (état interne) : un terminal restauré
+effaçait ces cellules, l'original non. Le test `random_bytes_always_roundtrip` de `nyris-term` (suite du
+flux et redimensionnements après restauration) le trouvait ; avec l'invariant tenu, `occ` n'a plus
+d'effet visible.
+
+Montée de version : recopier la nouvelle version publiée, réappliquer ces lignes (`grep nyris-patch`),
+changer l'épinglage `=0.26.0` du `Cargo.toml` racine, puis `cargo test -p nyris-term`.
+
+Analyseur (J2a tâche 7) : savoir l'analyseur au repos demande l'état privé de `vte`, qu'un correctif
+d'`alacritty_terminal` n'atteint pas. `vte` 0.15.0 est donc vendu à son tour, avec 2 lignes listées dans
+`third_party/vte/PATCHES.md`.

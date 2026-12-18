@@ -26,10 +26,13 @@ impl Home {
     }
 
     /// `nyris` visant ce dossier, sans toucher à l'environnement du test.
+    /// Le pty-host lancé par le démon hérite d'un délai de retrait court : il
+    /// sort peu après l'arrêt du démon au lieu de survivre 60 s.
     fn nyris(&self) -> Command {
         let mut cmd = cargo_bin_cmd!("nyris");
         cmd.env("NYRIS_HOME", self.0.path())
-            .env("NYRIS_DAEMON_BIN", daemon_bin());
+            .env("NYRIS_DAEMON_BIN", daemon_bin())
+            .env("NYRIS_PTY_HOST_IDLE_MS", "300");
         cmd
     }
 }
@@ -43,6 +46,7 @@ impl Drop for Home {
 #[test]
 fn status_json_has_fields() {
     let home = Home::new();
+    // Premier appel : il lance le démon, qui lance le pty-host.
     let out = home.nyris().args(["status", "--json"]).assert().success();
     let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
     let object = json.as_object().unwrap();
@@ -70,6 +74,7 @@ fn status_json_has_fields() {
 #[test]
 fn status_text_is_human() {
     let home = Home::new();
+    // Premier appel : il lance le démon, qui lance le pty-host.
     let out = home.nyris().arg("status").assert().success();
     let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("démon"), "{stdout}");

@@ -1,6 +1,102 @@
 syntax = "proto3";
 package nyris.v1;
 
-message PtyHostFrame { oneof kind { Ping ping = 1; Pong pong = 2; } }
+// Fil du pty-host (socket `pty-host-v1`). Base figée, capacité « pty.base.v1 » :
+// on ajoute des champs et des messages, on n'en change jamais le sens.
+//
+// Le client ouvre par `HostHello` (jeton du pty-host) ; l'hôte répond par son
+// propre `HostHello` (capacités), ou par `HostResponse { id: 0, err }` puis ferme.
+// Ensuite : requêtes `HostRequest` (une `HostResponse` de même `id` chacune),
+// `Ack` sans réponse, événements `Data` et `Exit`. Une trame de type inconnu est
+// ignorée ; une requête de méthode inconnue reçoit `Err { code: "unsupported" }`.
+message PtyHostFrame {
+  oneof kind {
+    Ping ping = 1;
+    Pong pong = 2;
+    HostHello hello = 3;
+    HostRequest request = 4;
+    HostResponse response = 5;
+    Ack ack = 6;
+    Data data = 7;
+    Exit exit = 8;
+  }
+}
 message Ping { uint64 nonce = 1; }
 message Pong { uint64 nonce = 1; }
+
+message HostHello {
+  uint32 major = 1;
+  uint32 minor = 2;
+  repeated string capabilities = 3;
+  // Jeton du fichier `pty-host-v1.token` ; vide dans la réponse de l'hôte.
+  bytes token = 4;
+}
+
+message HostRequest {
+  uint64 id = 1;
+  oneof method {
+    Spawn spawn = 2;
+    Write write = 3;
+    Resize resize = 4;
+    Kill kill = 5;
+    List list = 6;
+    // Capacité « pty.inspect.v1 ».
+    Inspect inspect = 7;
+  }
+}
+// `argv[0]` : exécutable (cherché dans le `PATH` de `env` s'il n'a pas de `/`).
+// `env` vide : environnement de l'hôte. `cwd` vide : celui de l'hôte.
+message Spawn {
+  string pty_id = 1;
+  repeated string argv = 2;
+  string cwd = 3;
+  repeated string env = 4; // « clé=valeur »
+  uint32 cols = 5;
+  uint32 rows = 6;
+}
+message Write { string pty_id = 1; bytes data = 2; }
+message Resize { string pty_id = 1; uint32 cols = 2; uint32 rows = 3; }
+// `signal` 0 : SIGHUP.
+message Kill { string pty_id = 1; int32 signal = 2; }
+message List {}
+// Capacité « pty.inspect.v1 » : processus au premier plan du PTY (groupe de `tcgetpgrp`, à défaut
+// l'enfant) et son dossier courant.
+message Inspect { string pty_id = 1; }
+// Le client a gardé les octets jusqu'à `offset` (exclu) : l'hôte les oublie.
+// `exit_seen` avec `offset` = fin du flux : le client a lu `Exit`, l'hôte oublie
+// le PTY. Jusque-là, `Exit` est rejoué à chaque attachement et `List` le montre.
+message Ack { string pty_id = 1; uint64 offset = 2; bool exit_seen = 3; }
+
+message HostResponse {
+  uint64 id = 1;
+  oneof result {
+    Done done = 2;
+    SpawnOk spawned = 3;
+    ListOk listed = 4;
+    Err err = 5;
+    InspectOk inspected = 6;
+  }
+}
+message Done {}
+message SpawnOk { uint32 pid = 1; }
+message ListOk { repeated PtyInfo ptys = 1; }
+message PtyInfo {
+  string pty_id = 1;
+  uint32 pid = 2;
+  uint32 cols = 3;
+  uint32 rows = 4;
+  uint64 acked_offset = 5;
+  uint64 next_offset = 6;
+  bool exited = 7;
+  int32 exit_code = 8;
+}
+// `cwd` vide : inconnu (processus disparu, plateforme sans inspection).
+message InspectOk { uint32 pid = 1; string cwd = 2; }
+// `code` : unsupported, not_found, exists, bad_request, spawn_failed,
+// write_buffer_full, input_closed, io, bad_token, unsupported_version.
+message Err { string code = 1; string message = 2; }
+
+// `offset` : position du premier octet de `data` dans le flux du PTY.
+message Data { string pty_id = 1; uint64 offset = 2; bytes data = 3; }
+// Après le dernier `Data` du PTY. Tué par un signal : `code` = 128 + `signal`.
+message Exit { string pty_id = 1; int32 code = 2; int32 signal = 3; }

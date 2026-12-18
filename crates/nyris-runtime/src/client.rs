@@ -4,18 +4,24 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use nyris_protocol::v1::{self, Envelope, envelope::Kind, hello::Auth, request::Method};
+use nyris_protocol::v1::{response::Result as Reply, terminal_stream_item};
 use nyris_protocol::{FrameError, PROTOCOL_VERSION, read_frame, write_frame};
+use prost::Message;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, sleep, timeout};
 
+use crate::mux::{Detacher, Mux};
 use crate::{Endpoint, Paths, token};
 
+/// Connexion locale ouverte par [`open`].
 #[cfg(unix)]
-type Stream = tokio::net::UnixStream;
+pub type LocalStream = tokio::net::UnixStream;
 #[cfg(windows)]
-type Stream = tokio::net::windows::named_pipe::NamedPipeClient;
+pub type LocalStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 /// Durée maximale d'une poignée de main, et de l'attente de l'EOF après `Shutdown`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,6 +45,9 @@ pub enum ClientError {
     StartTimeout { logs_dir: PathBuf },
     #[error("réponse inattendue du démon : {0}")]
     Protocol(String),
+    /// Requête refusée par le démon (`not_found`, `busy`, `exited`…).
+    #[error("{} ({})", .0.message, .0.code)]
+    Daemon(v1::Error),
     #[error("erreur d'entrée/sortie : {0}")]
     Io(#[from] io::Error),
 }
@@ -65,12 +74,14 @@ pub enum ClosedReason {
     Error(String),
 }
 
-/// Connexion authentifiée au démon.
+/// Connexion authentifiée et multiplexée au démon : requêtes concurrentes,
+/// événements et flux partagent la connexion (capacité `mux.v1`).
 #[derive(Debug)]
 pub struct Connection {
-    stream: Stream,
     ack: v1::HelloAck,
-    next_id: u64,
+    mux: Mux,
+    /// Prochain `stream_id` choisi par ce client (`terminal_attach`).
+    next_stream: AtomicU64,
 }
 
 impl Connection {
@@ -78,86 +89,246 @@ impl Connection {
         &self.ack
     }
 
-    pub async fn status(&mut self) -> Result<v1::Status, ClientError> {
-        match self.call(Method::GetStatus(v1::GetStatus {})).await? {
+    pub async fn status(&self) -> Result<v1::Status, ClientError> {
+        match self.request(Method::GetStatus(v1::GetStatus {})).await? {
             v1::response::Result::Status(status) => Ok(status),
             other => Err(ClientError::Protocol(format!("Status attendu : {other:?}"))),
+        }
+    }
+
+    /// Envoie une requête et attend sa réponse ; plusieurs appels peuvent être
+    /// en vol à la fois. Annulable à tout moment.
+    pub async fn request(&self, method: Method) -> Result<v1::response::Result, ClientError> {
+        self.mux.request(method).await
+    }
+
+    /// Événements reçus à partir de cet appel.
+    pub fn events(&self) -> broadcast::Receiver<v1::Event> {
+        self.mux.events()
+    }
+
+    /// Trames du flux `stream_id` reçues à partir de cet appel ; celles d'un
+    /// flux sans abonné sont jetées. Un abonné qui laisse 64 trames en attente
+    /// voit son flux fermé (`recv` rend `None`) : il se réattache pour repartir
+    /// d'un instantané neuf. La connexion, elle, n'attend jamais un abonné.
+    pub fn subscribe(&self, stream_id: u64) -> mpsc::Receiver<v1::StreamData> {
+        self.mux.subscribe(stream_id)
+    }
+
+    /// Crée un terminal ; rend son identifiant.
+    pub async fn terminal_create(&self, create: v1::TerminalCreate) -> Result<String, ClientError> {
+        match self.request(Method::TerminalCreate(create)).await? {
+            Reply::TerminalCreated(created) => Ok(created.terminal_id),
+            other => Err(unexpected("TerminalCreated", other)),
+        }
+    }
+
+    pub async fn terminal_list(&self) -> Result<Vec<v1::TerminalInfo>, ClientError> {
+        match self
+            .request(Method::TerminalList(v1::TerminalList {}))
+            .await?
+        {
+            Reply::Terminals(terminals) => Ok(terminals.items),
+            other => Err(unexpected("Terminals", other)),
+        }
+    }
+
+    /// S'attache au terminal : l'instantané, puis les images. `cols`/`rows` : taille de la vue,
+    /// appliquée quand ce client devient pilote (0 : jamais).
+    pub async fn terminal_attach(
+        &self,
+        terminal_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalStream, ClientError> {
+        // Abonné avant la requête : aucune trame du flux n'arrive sans destinataire.
+        let stream_id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
+        // Lâché sur un échec : le flux est retiré des deux côtés.
+        let stream = TerminalStream {
+            stream_id,
+            rx: self.subscribe(stream_id),
+            chunks: Vec::new(),
+            next_seq: 0,
+            detacher: self.mux.detacher(),
+        };
+        let attach = v1::TerminalAttach {
+            terminal_id: terminal_id.into(),
+            cols: cols.into(),
+            rows: rows.into(),
+            stream_id,
+        };
+        match self.request(Method::TerminalAttach(attach)).await? {
+            Reply::TerminalAttached(_) => Ok(stream),
+            other => Err(unexpected("TerminalAttached", other)),
+        }
+    }
+
+    /// Octets tapés ; ce client devient pilote (sauf la CLI).
+    pub async fn terminal_input(&self, terminal_id: &str, data: &[u8]) -> Result<(), ClientError> {
+        let input = v1::TerminalInput {
+            terminal_id: terminal_id.into(),
+            data: data.to_vec(),
+        };
+        self.ok(Method::TerminalInput(input)).await
+    }
+
+    /// Ce client devient pilote et donne sa taille au terminal (sans effet pour la CLI).
+    pub async fn terminal_resize(
+        &self,
+        terminal_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), ClientError> {
+        let resize = v1::TerminalResize {
+            terminal_id: terminal_id.into(),
+            cols: cols.into(),
+            rows: rows.into(),
+        };
+        self.ok(Method::TerminalResize(resize)).await
+    }
+
+    /// Lignes d'historique `start..start + count` (0 = juste au-dessus de l'écran), 500 au plus.
+    pub async fn terminal_scrollback(
+        &self,
+        terminal_id: &str,
+        start: u32,
+        count: u32,
+    ) -> Result<Vec<v1::Row>, ClientError> {
+        let scrollback = v1::TerminalScrollback {
+            terminal_id: terminal_id.into(),
+            start,
+            count,
+        };
+        match self.request(Method::TerminalScrollback(scrollback)).await? {
+            Reply::Rows(rows) => Ok(rows.rows),
+            other => Err(unexpected("Rows", other)),
+        }
+    }
+
+    /// Vivant : SIGHUP ; déjà sorti : le terminal est oublié.
+    pub async fn terminal_kill(&self, terminal_id: &str) -> Result<(), ClientError> {
+        let kill = v1::TerminalKill {
+            terminal_id: terminal_id.into(),
+        };
+        self.ok(Method::TerminalKill(kill)).await
+    }
+
+    /// Palette et taille de cellule de ce client, pour les terminaux qu'il pilote.
+    pub async fn terminal_set_client_info(
+        &self,
+        info: v1::TerminalSetClientInfo,
+    ) -> Result<(), ClientError> {
+        self.ok(Method::TerminalSetClientInfo(info)).await
+    }
+
+    /// Disposition enregistrée (arbre opaque, JSON de l'application) ; vide si aucune.
+    pub async fn layout_get(&self) -> Result<String, ClientError> {
+        match self.request(Method::LayoutGet(v1::LayoutGet {})).await? {
+            Reply::Layout(layout) => Ok(layout.tree_json),
+            other => Err(unexpected("Layout", other)),
+        }
+    }
+
+    pub async fn layout_set(&self, tree_json: &str) -> Result<(), ClientError> {
+        let set = v1::LayoutSet {
+            tree_json: tree_json.into(),
+        };
+        self.ok(Method::LayoutSet(set)).await
+    }
+
+    async fn ok(&self, method: Method) -> Result<(), ClientError> {
+        match self.request(method).await? {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
         }
     }
 
     /// Demande l'arrêt et attend que le démon ferme la connexion : il le fait
     /// après avoir libéré son verrou, un démon suivant peut alors démarrer.
     pub async fn shutdown(mut self) -> Result<(), ClientError> {
-        match self.call(Method::Shutdown(v1::Shutdown {})).await? {
+        match self.request(Method::Shutdown(v1::Shutdown {})).await? {
             v1::response::Result::Ok(_) => {}
             other => return Err(ClientError::Protocol(format!("Ok attendu : {other:?}"))),
         }
-        // R14 : si le délai expire, la connexion est abandonnée aussitôt.
-        let stream = &mut self.stream;
-        let eof = timeout(HANDSHAKE_TIMEOUT, async {
-            while read_frame::<_, Envelope>(stream).await?.is_some() {}
-            Ok::<_, ClientError>(())
-        });
-        eof.await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        timeout(HANDSHAKE_TIMEOUT, self.mux.finished())
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut).into())
     }
 
-    /// Attend que la connexion se ferme, en ignorant les autres trames.
-    /// Annulable (drop du futur) entre deux trames ; l'annuler en pleine
-    /// trame désynchronise le flux, la connexion ne doit alors plus servir.
-    pub async fn closed(&mut self) -> ClosedReason {
-        loop {
-            match read_frame::<_, Envelope>(&mut self.stream).await {
-                Ok(Some(Envelope {
-                    kind:
-                        Some(Kind::Event(v1::Event {
-                            kind: Some(v1::event::Kind::ShuttingDown(_)),
-                        })),
-                })) => return ClosedReason::ShuttingDown,
-                Ok(Some(_)) => {}
-                Ok(None) | Err(FrameError::Truncated) => return ClosedReason::Eof,
-                Err(e) => return ClosedReason::Error(e.to_string()),
-            }
-        }
+    /// Attend que la connexion se ferme ; `ShuttingDown` dès l'annonce du
+    /// démon. Annulable à tout moment, la connexion continue de servir.
+    pub async fn closed(&self) -> ClosedReason {
+        self.mux.closed().await
+    }
+}
+
+fn unexpected(want: &str, got: Reply) -> ClientError {
+    ClientError::Protocol(format!("{want} attendu : {got:?}"))
+}
+
+/// Ce que montre un terminal attaché.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TerminalUpdate {
+    /// État complet, en premier (morceaux recollés).
+    Snapshot(Box<v1::TerminalSnapshot>),
+    /// Changements depuis l'élément précédent (voir `Frame` dans `terminal.proto`).
+    Frame(v1::Frame),
+}
+
+/// Flux d'un terminal attaché ([`Connection::terminal_attach`]).
+#[derive(Debug)]
+pub struct TerminalStream {
+    stream_id: u64,
+    rx: mpsc::Receiver<v1::StreamData>,
+    chunks: Vec<u8>,
+    next_seq: u64,
+    detacher: Detacher,
+}
+
+/// Lâcher le flux l'arrête aussi côté démon.
+impl Drop for TerminalStream {
+    fn drop(&mut self) {
+        self.detacher.detach(self.stream_id);
+    }
+}
+
+impl TerminalStream {
+    pub fn stream_id(&self) -> u64 {
+        self.stream_id
     }
 
-    /// Envoie une requête et renvoie le résultat de sa réponse ; les
-    /// événements reçus entre-temps sont ignorés.
-    async fn call(&mut self, method: Method) -> Result<v1::response::Result, ClientError> {
-        self.next_id += 1;
-        let id = self.next_id;
-        let request = Kind::Request(v1::Request {
-            id,
-            method: Some(method),
-        });
-        write_frame(
-            &mut self.stream,
-            &Envelope {
-                kind: Some(request),
-            },
-        )
-        .await?;
+    /// Élément suivant. `None` : flux fini (terminal oublié, connexion perdue, abonné trop lent,
+    /// trou de séquence, donnée illisible) ; se réattacher pour repartir d'un instantané neuf.
+    pub async fn next(&mut self) -> Option<TerminalUpdate> {
         loop {
-            match read_frame::<_, Envelope>(&mut self.stream).await? {
-                None => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
-                Some(Envelope {
-                    kind: Some(Kind::Event(_)),
-                }) => {}
-                Some(Envelope {
-                    kind: Some(Kind::Response(response)),
-                }) if response.id == id => {
-                    return match response.result {
-                        Some(v1::response::Result::Error(e)) => {
-                            Err(ClientError::Protocol(format!("{} : {}", e.code, e.message)))
-                        }
-                        Some(result) => Ok(result),
-                        None => Err(ClientError::Protocol("réponse vide".into())),
-                    };
+            let data = self.rx.recv().await?;
+            let item = (data.seq == self.next_seq)
+                .then(|| v1::TerminalStreamItem::decode(data.data.as_slice()).ok())
+                .flatten()
+                .and_then(|item| item.kind);
+            let Some(item) = item else {
+                self.rx.close();
+                return None;
+            };
+            self.next_seq += 1;
+            match item {
+                terminal_stream_item::Kind::Chunk(chunk) => {
+                    self.chunks.extend_from_slice(&chunk.data);
+                    if chunk.index + 1 >= chunk.total {
+                        let bytes = std::mem::take(&mut self.chunks);
+                        let Ok(snapshot) = v1::TerminalSnapshot::decode(bytes.as_slice()) else {
+                            self.rx.close();
+                            return None;
+                        };
+                        return Some(TerminalUpdate::Snapshot(Box::new(snapshot)));
+                    }
                 }
-                Some(other) => {
-                    return Err(ClientError::Protocol(format!(
-                        "réponse {id} attendue : {other:?}"
-                    )));
+                terminal_stream_item::Kind::Frame(frame) => {
+                    return Some(TerminalUpdate::Frame(frame));
+                }
+                terminal_stream_item::Kind::End(_) => {
+                    self.rx.close();
+                    return None;
                 }
             }
         }
@@ -183,7 +354,7 @@ pub async fn ensure_daemon_with(
     let mut spawned = false;
     match connect(paths, kind).await {
         Err(ClientError::NotRunning) => {
-            spawn_detached(paths, daemon_bin)?;
+            spawn_daemon(paths, daemon_bin)?;
             spawned = true;
         }
         Err(e) if not_ready(&e) => {}
@@ -203,7 +374,7 @@ pub async fn ensure_daemon_with(
             // Premier essai tombé sur un démon en train de s'arrêter : il est
             // parti depuis, on lance le nôtre (une fois par appel).
             Err(ClientError::NotRunning) if !spawned => {
-                spawn_detached(paths, daemon_bin)?;
+                spawn_daemon(paths, daemon_bin)?;
                 spawned = true;
             }
             Err(e) if not_ready(&e) => sleep(RETRY_EVERY).await,
@@ -290,9 +461,9 @@ async fn handshake(
         Some(Envelope {
             kind: Some(Kind::HelloAck(ack)),
         }) => Ok(Connection {
-            stream,
             ack,
-            next_id: 0,
+            mux: Mux::start(stream),
+            next_stream: AtomicU64::new(0),
         }),
         Some(Envelope {
             kind: Some(Kind::HelloRejected(r)),
@@ -306,8 +477,10 @@ async fn handshake(
     }
 }
 
-/// Ouvre le point d'accès ; absent ou refusé → `NotRunning`.
-async fn open(endpoint: &Endpoint) -> Result<Stream, ClientError> {
+/// Ouvre le point d'accès (démon ou pty-host) ; absent ou refusé →
+/// `NotRunning`. Sous Windows, refuse un tube dont le serveur n'est pas
+/// l'utilisateur courant.
+pub async fn open(endpoint: &Endpoint) -> Result<LocalStream, ClientError> {
     let opened = match endpoint {
         #[cfg(unix)]
         Endpoint::UnixSocket { dir, name } => tokio::net::UnixStream::connect(dir.join(name)).await,
@@ -339,24 +512,33 @@ async fn open(endpoint: &Endpoint) -> Result<Stream, ClientError> {
     if !crate::win_pipe::pipe_server_is_current_user(&stream)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "le tube du démon appartient à un autre utilisateur",
+            "le tube appartient à un autre utilisateur",
         )
         .into());
     }
     Ok(stream)
 }
 
-/// Lance le démon détaché de ce processus (nouvelle session ou nouveau
-/// groupe), sans entrée ni sortie, dans le dossier de données de `paths`.
-fn spawn_detached(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
-    let missing = || ClientError::DaemonBinaryMissing(daemon_bin.to_path_buf());
-    if !daemon_bin.is_file() {
-        return Err(missing());
+/// Lance le démon ; binaire absent → `DaemonBinaryMissing`.
+fn spawn_daemon(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
+    spawn_detached(paths, daemon_bin).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => ClientError::DaemonBinaryMissing(daemon_bin.to_path_buf()),
+        _ => e.into(),
+    })
+}
+
+/// Lance `bin` (démon ou pty-host) détaché de ce processus (nouvelle session,
+/// ou `DETACHED_PROCESS` sous Windows), sans entrée ni sortie, dans le dossier
+/// de données de `paths` et avec `NYRIS_HOME` ; le reste de l'environnement
+/// est hérité. Binaire absent : `NotFound`.
+pub fn spawn_detached(paths: &Paths, bin: &Path) -> io::Result<()> {
+    if !bin.is_file() {
+        return Err(io::ErrorKind::NotFound.into());
     }
-    let mut command = Command::new(daemon_bin);
+    let mut command = Command::new(bin);
     command
         .env("NYRIS_HOME", &paths.data_dir)
-        // Ne retient pas le dossier courant du client (démontage, suppression).
+        // Ne retient pas le dossier courant du lanceur (démontage, suppression).
         .current_dir(&paths.data_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -387,9 +569,9 @@ fn spawn_detached(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
         use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
         // std appelle CreateProcessW avec bInheritHandles = TRUE : tout handle
-        // héritable d'ici suit le démon, nos propres stdout/stderr compris.
+        // héritable d'ici suit le processus lancé, nos stdout/stderr compris.
         // Tube de `nyris status | jq` ou d'assert_cmd : son lecteur attendrait
-        // l'EOF toute la vie du démon. On les rend non héritables, pour de bon :
+        // l'EOF toute sa vie. On les rend non héritables, pour de bon :
         // un `Stdio::inherit` ultérieur les duplique en handles héritables.
         for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
             // SAFETY: GetStdHandle n'a pas de précondition ; SetHandleInformation
@@ -403,11 +585,8 @@ fn spawn_detached(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
             }
         }
     }
-    let mut child = command.spawn().map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => missing(),
-        _ => e.into(),
-    })?;
-    // Récolte le démon à sa sortie (sinon zombie sous Unix tant que ce
+    let mut child = command.spawn()?;
+    // Récolte le processus à sa sortie (sinon zombie sous Unix tant que ce
     // processus vit) ; le fil dort jusque-là.
     std::thread::spawn(move || {
         let _ = child.wait();

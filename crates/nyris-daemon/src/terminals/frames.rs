@@ -1,0 +1,326 @@
+//! Flux d'un client attaché : l'instantané en morceaux, puis au plus une image toutes les 8 ms,
+//! calculée à partir des empreintes des lignes déjà envoyées à ce client.
+//!
+//! Une tâche par client, qui n'attend que sa propre file : un client lent reçoit des images
+//! fusionnées (l'état le plus récent quand une place se libère), jamais une file sans fin.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use nyris_protocol::v1::{self, Envelope, envelope, terminal_stream_item::Kind};
+use nyris_term::Cursor;
+use prost::Message;
+use tokio::time::{Instant, sleep_until};
+
+use super::MESSAGE_BUDGET;
+use super::session::{Terminal, View};
+use crate::server::ConnHandle;
+
+/// Intervalle minimal entre deux images vers un même client.
+const FRAME_EVERY: Duration = Duration::from_millis(8);
+
+fn stream_data(stream_id: u64, seq: u64, kind: Kind) -> Envelope {
+    let item = v1::TerminalStreamItem { kind: Some(kind) };
+    Envelope {
+        kind: Some(envelope::Kind::StreamData(v1::StreamData {
+            stream_id,
+            seq,
+            data: item.encode_to_vec(),
+        })),
+    }
+}
+
+/// Sert le flux `stream_id` jusqu'au départ du client, à son `TerminalDetach` (tâche interrompue) ou
+/// à la fermeture du terminal (`end` envoyé). `base` : la vue prise au même instant que l'instantané
+/// `chunks`.
+pub(super) async fn push(
+    term: Arc<Terminal>,
+    conn: ConnHandle,
+    stream_id: u64,
+    chunks: Vec<Vec<u8>>,
+    base: Arc<View>,
+) {
+    #[cfg(test)]
+    let _live = tests::Live::new();
+    // Vu comme « changé » dès le départ : rien de ce qui suit l'instantané n'est manqué.
+    let mut generation = term.generation();
+    let total = chunks.len() as u32;
+    let mut seq = 0;
+    for (index, data) in chunks.into_iter().enumerate() {
+        let chunk = Kind::Chunk(v1::SnapshotChunk {
+            index: index as u32,
+            total,
+            data,
+        });
+        if conn
+            .tx
+            .send(stream_data(stream_id, seq, chunk))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        seq += 1;
+    }
+    let mut sent = Sent::new(&base);
+    let mut last: Option<Instant> = None;
+    loop {
+        tokio::select! {
+            changed = generation.changed() => if changed.is_err() { break },
+            () = conn.tx.closed() => return,
+        }
+        if let Some(last) = last {
+            sleep_until(last + FRAME_EVERY).await;
+        }
+        // Une place dans la file de ce client, puis l'état le plus récent : ce qui a changé pendant
+        // l'attente part dans la même image.
+        let Ok(permit) = conn.tx.reserve().await else {
+            return;
+        };
+        let Some(view) = term.view().await else {
+            drop(permit);
+            break;
+        };
+        let Some(frame) = sent.frame(&view, seq) else {
+            continue;
+        };
+        let mut permit = Some(permit);
+        for mut part in split(frame) {
+            let permit = match permit.take() {
+                Some(permit) => permit,
+                None => match conn.tx.reserve().await {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+            };
+            part.seq = seq;
+            permit.send(stream_data(stream_id, seq, Kind::Frame(part)));
+            seq += 1;
+        }
+        last = Some(Instant::now());
+    }
+    // Terminal fermé : le client cesse d'attendre.
+    if let Ok(permit) = conn.tx.reserve().await {
+        permit.send(stream_data(stream_id, seq, Kind::End(v1::StreamEnd {})));
+    }
+}
+
+/// Découpe une image de plus de `MESSAGE_BUDGET` octets : la première garde tout l'en-tête, les
+/// suivantes ne portent que des lignes (ni défilement, ni remise à zéro, ni titre).
+fn split(mut frame: v1::Frame) -> Vec<v1::Frame> {
+    if frame.encoded_len() <= MESSAGE_BUDGET {
+        return vec![frame];
+    }
+    let rows = std::mem::take(&mut frame.rows);
+    let next = v1::Frame {
+        scrolled_into_history: 0,
+        history_reset: false,
+        title: None,
+        ..frame.clone()
+    };
+    let mut parts = Vec::new();
+    let mut part = frame;
+    let mut size = part.encoded_len();
+    for row in rows {
+        // Étiquette et longueur du champ répété : 6 octets au plus.
+        let len = row.encoded_len() + 6;
+        if size + len > MESSAGE_BUDGET && !part.rows.is_empty() {
+            parts.push(std::mem::replace(&mut part, next.clone()));
+            size = part.encoded_len();
+        }
+        size += len;
+        part.rows.push(row);
+    }
+    parts.push(part);
+    parts
+}
+
+/// Ce que le client affiche, d'après ce qu'on lui a envoyé.
+struct Sent {
+    cols: u16,
+    lines: u16,
+    /// Empreinte de chaque ligne visible ; `None` : inconnue du client, à envoyer.
+    hashes: Vec<Option<u64>>,
+    cursor: Cursor,
+    modes: u32,
+    style: (u8, bool),
+    title: Option<String>,
+    scrolled: u64,
+    epoch: u64,
+}
+
+impl Sent {
+    fn new(view: &View) -> Sent {
+        Sent {
+            cols: view.cols,
+            lines: view.lines,
+            hashes: view.hashes.iter().copied().map(Some).collect(),
+            cursor: view.cursor,
+            modes: view.modes,
+            style: view.style,
+            title: view.title.clone(),
+            scrolled: view.scrolled,
+            epoch: view.epoch,
+        }
+    }
+
+    /// Image qui amène le client de ce qu'il affiche à `view` ; `None` si rien n'a changé. Le
+    /// client applique les mêmes règles (voir `Frame` dans `terminal.proto`).
+    fn frame(&mut self, view: &View, seq: u64) -> Option<v1::Frame> {
+        let scrolled = view.scrolled.saturating_sub(self.scrolled);
+        // Plus de lignes passées dans l'historique que le client n'en a à l'écran : il ne peut pas
+        // les y remonter, son historique est à reprendre.
+        let reset = view.epoch != self.epoch || scrolled > u64::from(self.lines);
+        let resized = (view.cols, view.lines) != (self.cols, self.lines);
+        let scrolled = if reset { 0 } else { scrolled };
+        if reset || resized {
+            self.hashes = vec![None; view.lines.into()];
+        } else {
+            let n =
+                usize::try_from(scrolled).map_or(self.hashes.len(), |n| n.min(self.hashes.len()));
+            self.hashes.drain(..n);
+            self.hashes.resize(view.lines.into(), None);
+        }
+        let rows: Vec<v1::FrameRow> = view
+            .hashes
+            .iter()
+            .zip(&view.rows)
+            .enumerate()
+            .filter(|&(i, (&hash, _))| self.hashes[i] != Some(hash))
+            .map(|(i, (_, row))| v1::FrameRow {
+                index: i as u32,
+                row: Some(row.clone()),
+            })
+            .collect();
+        let title = (view.title != self.title).then(|| view.title.clone().unwrap_or_default());
+        let unchanged = rows.is_empty()
+            && scrolled == 0
+            && !reset
+            && !resized
+            && title.is_none()
+            && view.cursor == self.cursor
+            && view.modes == self.modes
+            && view.style == self.style;
+        *self = Sent::new(view);
+        (!unchanged).then(|| v1::Frame {
+            seq,
+            rows,
+            scrolled_into_history: u32::try_from(scrolled).unwrap_or(u32::MAX),
+            cursor: Some(view.cursor),
+            modes: view.modes,
+            title,
+            cols: view.cols.into(),
+            lines: view.lines.into(),
+            history_reset: reset,
+            cursor_shape: view.style.0.into(),
+            cursor_blinking: view.style.1,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// Tâches `push` en cours.
+    pub(in crate::terminals) static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct Live;
+
+    impl Live {
+        pub(super) fn new() -> Live {
+            LIVE.fetch_add(1, Ordering::SeqCst);
+            Live
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn row(text: &str) -> v1::Row {
+        v1::Row {
+            runs: vec![v1::StyleRun {
+                text: text.into(),
+                ..Default::default()
+            }],
+            wrapped: false,
+        }
+    }
+
+    fn view(lines: &[&str], scrolled: u64, epoch: u64) -> View {
+        let rows: Vec<v1::Row> = lines.iter().map(|l| row(l)).collect();
+        View {
+            cols: 80,
+            lines: lines.len() as u16,
+            hashes: lines
+                .iter()
+                .map(|l| l.len() as u64 * 31 + l.bytes().map(u64::from).sum::<u64>())
+                .collect(),
+            rows,
+            cursor: Cursor::default(),
+            modes: 0,
+            style: (0, false),
+            title: None,
+            scrolled,
+            epoch,
+        }
+    }
+
+    fn indexes(frame: &v1::Frame) -> Vec<u32> {
+        frame.rows.iter().map(|r| r.index).collect()
+    }
+
+    #[test]
+    fn oversized_frames_are_split_under_budget() {
+        let big = "e\u{301}".repeat(60_000);
+        let frame = v1::Frame {
+            seq: 0,
+            rows: (0..100)
+                .map(|i| v1::FrameRow {
+                    index: i,
+                    row: Some(row(&big)),
+                })
+                .collect(),
+            scrolled_into_history: 3,
+            history_reset: true,
+            title: Some("t".into()),
+            lines: 100,
+            ..Default::default()
+        };
+        assert!(frame.encoded_len() > 3 * MESSAGE_BUDGET);
+        let parts = split(frame);
+        assert!(parts.len() >= 4, "{} parties", parts.len());
+        assert!(parts.iter().all(|p| p.encoded_len() <= MESSAGE_BUDGET));
+        let indexes: Vec<u32> = parts.iter().flat_map(indexes).collect();
+        assert_eq!(indexes, (0..100).collect::<Vec<_>>());
+        assert!(parts[0].history_reset && parts[0].scrolled_into_history == 3);
+        assert!(parts[1..].iter().all(|p| {
+            !p.history_reset && p.scrolled_into_history == 0 && p.title.is_none() && p.lines == 100
+        }));
+    }
+
+    #[test]
+    fn frames_send_only_what_the_client_lacks() {
+        let mut sent = Sent::new(&view(&["a", "b", "c"], 0, 0));
+        assert_eq!(sent.frame(&view(&["a", "b", "c"], 0, 0), 1), None);
+        // Une ligne change.
+        let f = sent.frame(&view(&["a", "x", "c"], 0, 0), 1).unwrap();
+        assert_eq!((indexes(&f), f.scrolled_into_history), (vec![1], 0));
+        // Défilement d'une ligne : le client remonte les siennes, seule la nouvelle part.
+        let f = sent.frame(&view(&["x", "c", "d"], 1, 0), 2).unwrap();
+        assert_eq!((indexes(&f), f.scrolled_into_history), (vec![2], 1));
+        // Défilement plus grand que l'écran : historique à reprendre.
+        let f = sent.frame(&view(&["e", "f", "g"], 9, 0), 3).unwrap();
+        assert_eq!(indexes(&f), [0, 1, 2]);
+        assert!(f.history_reset && f.scrolled_into_history == 0);
+        // Historique remplacé : tout part, sans défilement.
+        let f = sent.frame(&view(&["e", "f", "g"], 0, 1), 4).unwrap();
+        assert_eq!((indexes(&f), f.history_reset), (vec![0, 1, 2], true));
+        assert_eq!(f.scrolled_into_history, 0);
+    }
+}

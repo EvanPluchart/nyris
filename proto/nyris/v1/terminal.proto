@@ -1,0 +1,216 @@
+syntax = "proto3";
+package nyris.v1;
+
+// État d'un terminal émulé par le démon (crate `nyris-term`). `Row` et `StyleRun` servent aussi aux images
+// (`Frame`) envoyées aux clients.
+//
+// Couleurs : `uint32` empaqueté, octet de poids fort = genre :
+//   0x00000000 | n : couleur nommée alacritty (0–15 ANSI, 256 premier plan, 257 fond, 258 curseur,
+//                    259–266 atténuées, 267 premier plan vif, 268 premier plan atténué) ;
+//   0x01000000 | i : couleur indexée 0–255 ;
+//   0x02RRGGBB     : couleur vraie.
+
+// Suite de cellules de même style.
+message StyleRun {
+  // Pour chaque cellule : son caractère, suivi de ses caractères de largeur nulle (accents combinants).
+  // Les cellules d'espacement des caractères larges sont présentes (en général une espace).
+  string text = 1;
+  uint32 fg = 2;
+  uint32 bg = 3;
+  // Drapeaux de cellule alacritty, sans les bits de largeur (portés par `widths`) ; le WRAPLINE de la
+  // dernière colonne est porté par `Row.wrapped`.
+  uint32 flags = 4;
+  // Vide : une cellule par caractère de `text`, toutes de largeur simple. Sinon un octet par cellule :
+  // bits 0–1 = 0 simple, 1 caractère large, 2 espacement après un caractère large, 3 espacement en fin de
+  // ligne avant un caractère large renvoyé à la ligne ; bits 2–7 = nombre de caractères de largeur nulle
+  // (15 au plus : l'excédent est perdu).
+  bytes widths = 5;
+  // Couleur du soulignement (SGR 58), absente = celle du texte.
+  optional uint32 underline = 6;
+}
+
+// Ligne de la grille, cellules vides de fin omises.
+message Row {
+  repeated StyleRun runs = 1;
+  // La ligne continue sur la suivante (retour à la ligne automatique).
+  bool wrapped = 2;
+}
+
+message TerminalCursor {
+  uint32 line = 1;
+  uint32 col = 2;
+  // Stylo : style des prochains caractères écrits.
+  uint32 fg = 3;
+  uint32 bg = 4;
+  uint32 flags = 5;
+  optional uint32 underline = 6;
+  // Bit i : le jeu Gi est le jeu de tracé de lignes DEC (sinon ASCII).
+  uint32 charsets = 7;
+  // Le prochain caractère passe d'abord à la ligne (curseur sur la dernière colonne).
+  bool wrap_pending = 8;
+}
+
+message TerminalGrid {
+  // Lignes visibles, de haut en bas.
+  repeated Row rows = 1;
+  // Historique, de la plus récente (juste au-dessus de l'écran) à la plus ancienne.
+  repeated Row scrollback = 2;
+  TerminalCursor cursor = 3;
+  TerminalCursor saved_cursor = 4;
+}
+
+message TitleEntry { optional string title = 1; }
+
+message TerminalSnapshot {
+  uint32 cols = 1;
+  uint32 rows = 2;
+  TerminalGrid primary = 3;
+  // Écran alternatif, toujours présent : actif si `modes` contient ALT_SCREEN (1 << 12).
+  TerminalGrid alt = 4;
+  // `TermMode` d'alacritty.
+  uint32 modes = 5;
+  // Région de défilement : lignes [scroll_top, scroll_bottom).
+  uint32 scroll_top = 6;
+  uint32 scroll_bottom = 7;
+  // Colonnes des taquets de tabulation.
+  repeated uint32 tabs = 8;
+  // Jeu actif (SO/SI) : 0–3 pour G0–G3.
+  uint32 charset = 9;
+  // 0 bloc, 1 souligné, 2 barre, 3 bloc creux, 4 caché.
+  uint32 cursor_shape = 10;
+  bool cursor_blinking = 11;
+  optional string title = 12;
+  // Pile des titres (CSI 22 t), du bas vers le haut.
+  repeated TitleEntry title_stack = 13;
+}
+
+// ---------------------------------------------------------------------------
+// Terminaux du démon : requêtes, réponses, événements et flux (`StreamData.data`).
+
+// `argv` vide : shell par défaut. `env` (« clé=valeur ») s'ajoute à l'environnement du démon.
+message TerminalCreate {
+  string cwd = 1;
+  repeated string argv = 2;
+  repeated string env = 3;
+  uint32 cols = 4;
+  uint32 rows = 5;
+  // Hors disposition (agents) : visible par `TerminalList` seulement.
+  bool background = 6;
+}
+message TerminalCreated { string terminal_id = 1; }
+
+message TerminalList {}
+message TerminalInfo {
+  string terminal_id = 1;
+  string cwd = 2;
+  optional string title = 3;
+  uint32 pid = 4;
+  bool exited = 5;
+  // Absent : inconnu (PTY disparu), ou terminal vivant.
+  optional int32 exit_code = 6;
+  bool background = 7;
+  // Le shell a affiché sa première invite (premier repère OSC 133 A de l'intégration au shell).
+  bool shell_ready = 8;
+}
+message Terminals { repeated TerminalInfo items = 1; }
+
+// `stream_id` choisi par le client, qui s'y abonne avant d'envoyer la requête ; refusé s'il est déjà
+// pris sur la connexion. `cols`/`rows` : taille de la vue du client, appliquée quand il devient pilote
+// (0 : jamais, cas de la CLI). Le flux porte des `TerminalStreamItem` : les morceaux de l'instantané,
+// puis des images, puis `end` quand le terminal est oublié.
+message TerminalAttach {
+  string terminal_id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+  uint64 stream_id = 4;
+}
+message TerminalAttached { uint64 stream_id = 1; }
+// Arrête le flux `stream_id` de la connexion ; sans effet s'il n'existe plus. Le client l'envoie sans
+// attendre la réponse (`Request.id` 0 possible).
+message TerminalDetach { uint64 stream_id = 1; }
+
+// Fait du client le pilote du terminal (sauf la CLI). `Ok` dès que les octets sont en file d'écriture
+// du terminal (dans l'ordre) ; erreur `busy` si cette file est pleine, `exited` si le terminal est sorti.
+message TerminalInput { string terminal_id = 1; bytes data = 2; }
+// Fait du client le pilote : sa taille devient celle du terminal (sauf la CLI). Réponse comme
+// `TerminalInput`.
+message TerminalResize { string terminal_id = 1; uint32 cols = 2; uint32 rows = 3; }
+// Lignes d'historique de l'écran actif, index 0 = juste au-dessus de l'écran ; `count` borné à 500, et la
+// réponse à 4 Mio (moins de lignes que demandé : redemander la suite).
+message TerminalScrollback { string terminal_id = 1; uint32 start = 2; uint32 count = 3; }
+message Rows { repeated Row rows = 1; }
+// Vivant : SIGHUP. Déjà sorti : le terminal est oublié.
+message TerminalKill { string terminal_id = 1; }
+// Rendu du client, pour les réponses OSC 10/11 (0xRRGGBB) et `CSI 14t` des terminaux qu'il pilote.
+message TerminalSetClientInfo {
+  uint32 foreground = 1;
+  uint32 background = 2;
+  uint32 cell_width = 3;
+  uint32 cell_height = 4;
+}
+
+message TerminalExited {
+  string terminal_id = 1;
+  // Absent : code inconnu.
+  optional int32 code = 2;
+}
+message TerminalTitle { string terminal_id = 1; optional string title = 2; }
+message TerminalBell { string terminal_id = 1; }
+// Dossier courant du shell : OSC 7 de l'intégration au shell, ou inspection du processus au premier
+// plan (sans intégration). Publié quand il change.
+message TerminalCwd { string terminal_id = 1; string cwd = 2; }
+// Repères OSC 133 de l'intégration au shell.
+enum CommandPhase {
+  COMMAND_PHASE_UNSPECIFIED = 0;
+  // A : début de l'invite.
+  COMMAND_PHASE_PROMPT = 1;
+  // B : fin de l'invite, début de la saisie.
+  COMMAND_PHASE_INPUT = 2;
+  // C : la commande démarre.
+  COMMAND_PHASE_RUNNING = 3;
+  // D : la commande est finie (`exit_code` si le shell l'a donné).
+  COMMAND_PHASE_FINISHED = 4;
+}
+message TerminalCommand {
+  string terminal_id = 1;
+  CommandPhase phase = 2;
+  optional int32 exit_code = 3;
+}
+
+// Élément du flux d'un terminal attaché. `StreamData.seq` se suit sans trou : morceaux, puis images.
+message TerminalStreamItem {
+  oneof kind {
+    SnapshotChunk chunk = 1;
+    Frame frame = 2;
+    // Dernier élément : le terminal est oublié (tué après sa sortie).
+    StreamEnd end = 3;
+  }
+}
+message StreamEnd {}
+// Les `data` recollés dans l'ordre forment un `TerminalSnapshot` encodé.
+message SnapshotChunk { uint32 index = 1; uint32 total = 2; bytes data = 3; }
+
+message FrameRow { uint32 index = 1; Row row = 2; }
+// Image : ce qui a changé depuis la précédente (ou l'instantané), pour l'écran actif. Le client
+// applique, dans l'ordre : la taille (`cols` × `lines`) ; si `history_reset`, il vide son cache
+// d'historique ; sinon il remonte ses lignes visibles de `scrolled_into_history` (celles du haut
+// passent dans l'historique, lignes vides en bas) ; puis il remplace les lignes de `rows`.
+// Une image de plus de 4 Mio est découpée : les suivantes ne portent que des lignes (ni défilement,
+// ni remise à zéro, ni titre).
+message Frame {
+  uint64 seq = 1;
+  repeated FrameRow rows = 2;
+  // L'historique a grandi de n lignes (au plus `lines`, sinon `history_reset`) ; leur contenu se
+  // demande par `TerminalScrollback`.
+  uint32 scrolled_into_history = 3;
+  TerminalCursor cursor = 4;
+  uint32 modes = 5;
+  // Présent quand le titre a changé (vide : plus de titre).
+  optional string title = 6;
+  uint32 cols = 7;
+  uint32 lines = 8;
+  // Historique remplacé (effacé, redimensionné, ou compte perdu) : toutes les lignes visibles suivent.
+  bool history_reset = 9;
+  uint32 cursor_shape = 10;
+  bool cursor_blinking = 11;
+}

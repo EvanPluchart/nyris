@@ -20,7 +20,7 @@ nyris-ui.workspace = true
 serde.workspace = true
 # `preserve_order` : la réécriture de keybindings.json garde l'ordre des clés de l'utilisateur.
 serde_json = { workspace = true, features = ["preserve_order"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true

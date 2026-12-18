@@ -1,7 +1,8 @@
 //! Chaque test lance son propre démon (`run` dans une tâche tokio) sous un
 //! dossier temporaire, et l'arrête (`Shutdown`) ou l'interrompt à la fin.
+//! Sans binaire de pty-host : le lien au pty-host est testé dans `pty_host.rs`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use nyris_daemon::endpoint::{Liveness, Stream, probe};
@@ -13,9 +14,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+/// Absent : aucun pty-host lancé, donc aucun à arrêter après le test.
 fn pty_host_bin() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_nyris-daemon"))
-        .with_file_name(format!("nyris-pty-host{}", std::env::consts::EXE_SUFFIX))
+    PathBuf::from("/nonexistent/nyris-pty-host")
 }
 
 struct Daemon {
@@ -89,15 +90,25 @@ impl Daemon {
         }
     }
 
-    /// Connexion authentifiée et son `HelloAck`.
+    /// Connexion authentifiée et son `HelloAck`, suivi de l'état du pty-host
+    /// (indisponible : pas de binaire).
     async fn authed(&self) -> (Box<dyn Stream>, v1::HelloAck) {
         let mut s = self.connect().await;
         let auth = Auth::LocalToken(self.token.to_vec());
         send(&mut s, hello(PROTOCOL_VERSION, Some(auth))).await;
-        match recv(&mut s).await.and_then(|e| e.kind) {
-            Some(Kind::HelloAck(ack)) => (s, ack),
+        let ack = match recv(&mut s).await.and_then(|e| e.kind) {
+            Some(Kind::HelloAck(ack)) => ack,
             other => panic!("HelloAck attendu : {other:?}"),
-        }
+        };
+        let pty_host = v1::event::Kind::PtyHostState(v1::PtyHostState { alive: false });
+        assert_eq!(
+            recv(&mut s).await.and_then(|e| e.kind),
+            Some(Kind::Event(v1::Event {
+                kind: Some(pty_host)
+            })),
+            "PtyHostState attendu juste après HelloAck"
+        );
+        (s, ack)
     }
 
     /// Envoie `auth` dans un `Hello` et renvoie le refus, suivi d'un EOF.
@@ -186,7 +197,8 @@ async fn good_token_gets_status() {
     assert_eq!(status.pid, std::process::id());
     assert_eq!(status.host_id, ack.host_id);
     assert!(status.started_at_ms > 0);
-    assert!(status.pty_host_alive);
+    // Pty-host introuvable : le démon sert quand même.
+    assert!(!status.pty_host_alive);
 
     // Requête sans méthode connue : erreur, la connexion reste ouverte.
     send(

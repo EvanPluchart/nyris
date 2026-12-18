@@ -12,6 +12,25 @@ Zlib, Unicode-3.0, BSL-1.0 (`xxhash-rust`, tirée par `notify`, texte dans
 toléré pour des crates non modifiées (`option-ext`, `dwrote`, `cbindgen`, par
 exemple). Aucune dépendance GPL, LGPL ou AGPL.
 
+## `alacritty_terminal` et `vte` (vendus et modifiés)
+
+- Dossier : `third_party/alacritty_terminal/`, copie de la crate `alacritty_terminal` 0.26.0 publiée sur
+  crates.io (dépôt <https://github.com/alacritty/alacritty>, commit
+  `94e7c8874e526b1e67b349d9ba30ddf81669119e`), branchée par `[patch.crates-io]`
+- Copyright Christian Duerr, Joe Wilm et les contributeurs d'Alacritty
+- Licence : Apache-2.0, texte complet dans `third_party/alacritty_terminal/LICENSE-APACHE` et
+  `LICENSES/Apache-2.0.txt`
+- Modifications : accesseurs publics (`src/term/mod.rs`), bornes de la pile et de la taille des titres,
+  invariant `occ` rétabli dans `Row::grow` ; chaque ligne est marquée `nyris-patch` et listée dans
+  `third_party/alacritty_terminal/PATCHES.md`, qui fait foi. Dossier `tests/` retiré.
+- `vte` 0.15.0 (analyseur de séquences, dépendance d'`alacritty_terminal`), vendu et modifié :
+  dossier `third_party/vte/`, copie de la crate publiée (dépôt <https://github.com/alacritty/vte>,
+  commit `3b3da71c34cc1256c7e20981cf03f8eb95e08ffc`), branchée par `[patch.crates-io]`. Copyright Joe
+  Wilm, Christian Duerr et les contributeurs. Licence : MIT ou Apache-2.0 au choix, textes dans
+  `third_party/vte/LICENSE-MIT` et `third_party/vte/LICENSE-APACHE`. Modifications : accesseurs de
+  l'état sûr de l'analyseur (`is_ground`), chaque ligne marquée `nyris-patch` et listée dans
+  `third_party/vte/PATCHES.md`, qui fait foi ; dossiers `tests/`, `doc/` et `.builds/` retirés.
+
 ## `gpui_tokio` (Zed Industries)
 
 - Fichier : `crates/nyris-app/src/gpui_tokio.rs`
@@ -21,6 +40,43 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
 - Copyright 2022 - 2025 Zed Industries, Inc.
 - Licence : Apache-2.0, texte complet dans `LICENSES/Apache-2.0.txt`
 - Modifications : en-tête de licence et `#![allow(dead_code)]` ajoutés ; code inchangé.
+
+## Orca (`orca-terminal-host`, Lovecast Inc.)
+
+- Fichiers repris, depuis le dépôt Orca, commit `aa011193` :
+  - `crates/nyris-pty-host/src/unix_pty.rs`, depuis `native/orca-terminal-host/src/unix_pty.rs` ;
+  - `crates/nyris-pty-host/src/windows_conpty.rs`, depuis
+    `native/orca-terminal-host/src/windows_conpty.rs`.
+- Copyright (c) 2026 Lovecast Inc.
+- Licence : MIT, texte complet dans `LICENSES/Orca-MIT.txt`
+- Modifications de `unix_pty.rs` : commentaires traduits, inspection des processus, tube de
+  réveil et nom de terminal explicite retirés, `UnixPtyChild::try_wait` ajouté, blocs `unsafe`
+  explicites dans les `unsafe fn` (édition 2024).
+- Modifications de `windows_conpty.rs` : partie de base seulement (création, E/S, redimensionnement,
+  sortie) ; `conpty.dll` embarquée et repli, job objects, lancement des `.cmd`/`.bat` et
+  détection msys retirés ; résolution de l'exécutable durcie (jamais le dossier courant ni une
+  entrée relative de `PATH`, chemin absolu en `lpApplicationName`) ; `windows-sys` et
+  `OwnedHandle` de std au lieu de déclarations FFI à la main ; commentaires traduits.
+- Idées seulement, sans code copié : `native/orca-terminal-host/src/pty_session.rs` (écritures
+  bornées à 16 MiB sur un thread dédié, lecture suspendue sous contre-pression), dans
+  `crates/nyris-pty-host/src/session.rs`.
+- `crates/nyris-pty-host/src/process_inspect.rs`, depuis `native/orca-terminal-host/src/process_inspect.rs` :
+  `foreground_pgrp` gardé ; noms de processus, enfants, identité de démarrage et job objects Windows
+  retirés ; `process_cwd` ajouté (`proc_pidinfo(PROC_PIDVNODEPATHINFO)` sous macOS, `/proc/<pid>/cwd`
+  sous Linux, d'après `src/main/providers/working-directory/process-cwd.ts`).
+- Scripts d'intégration au shell, sous `crates/nyris-daemon/shell-integration/`, d'après
+  `src/main/pty/shell-startup/` et `src/main/providers/local-pty/` d'Orca (même commit) :
+  - `zsh/.zshenv`, `zsh/.zprofile`, `zsh/.zshrc` : `ZDOTDIR` chaîné et repères OSC 133, d'après
+    `zsh-startup-wrapper-builder.ts` et `shell-templates.ts` ; rapport OSC 7 (encodage du chemin)
+    repris de `shell-cwd-report.ts`. Les fichiers de l'utilisateur sont chargés depuis chacun des
+    nôtres au lieu d'un `precmd` différé ;
+  - `bash/rcfile.bash` : `--rcfile` qui rejoue les fichiers de connexion, d'après
+    `local-pty-shell-ready-bash-rcfile.ts` ; rapport OSC 7 repris de `shell-cwd-report.ts`. Retirés :
+    garde des `exec`, composition du piège DEBUG de l'utilisateur, commande de démarrage, WSL ;
+  - `fish/nyris.fish` : snippet `vendor_conf.d` qui rend `XDG_DATA_DIRS`, repris de
+    `fish-xdg-data-dirs-handoff.ts` et `fish-cwd-report.ts`, avec les repères OSC 133 ajoutés.
+  - `pwsh/nyris.ps1` est écrit pour Nyris (sans code d'Orca).
+- Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)
 

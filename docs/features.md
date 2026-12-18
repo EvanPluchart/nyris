@@ -89,15 +89,15 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 ### Orca : terminaux
 
 - [ ] xterm-class terminal with GPU acceleration, ligatures, fonts, weight, line height, padding, cursor style/blink — orca:src/renderer/src/components/terminal-pane
-- [ ] Persistent terminal daemon: sessions survive app quit/update, live daemon handover — orca:src/main/daemon
-- [ ] Native Rust PTY host (`orca-terminal-host`) owning PTYs across daemon upgrades — orca:native/orca-terminal-host
+- [x] Persistent terminal daemon: sessions survive app quit/update, live daemon handover — orca:src/main/daemon
+- [x] Native Rust PTY host (`orca-terminal-host`) owning PTYs across daemon upgrades — orca:native/orca-terminal-host
 - [ ] PTY process retirement / descendant cleanup, running terminal limit per computer — orca:src/main/pty
-- [ ] Shell-ready detection and environment injection for local PTYs — orca:src/main/providers
+- [x] Shell-ready detection and environment injection for local PTYs — orca:src/main/providers
 - [ ] Default shell + args; Windows PowerShell/cmd/WSL shell choice; Windows administrator mode — orca:src/main/windows [platform]
 - [ ] ConPTY fallback, Windows job objects, process tree — orca:src/main/windows [platform]
 - [ ] Split panes (horizontal/vertical), pane titles, active/inactive pane opacity, focus follows mouse — orca:src/renderer/src/components/terminal-pane
 - [ ] Scrollback, search in terminal, copy terminal context, reset terminal — orca:src/renderer/src/components/terminal-pane
-- [ ] Link detection with link-action popover, click/middle-click behaviour, open in Orca browser or system — orca:src/renderer/src/components/link-actions
+- [ ] Link detection with link-action popover, click/middle-click behaviour, open in Orca browser or system — orca:src/renderer/src/components/link-actions — en J2c : navigateur système ; ouvrir dans le navigateur de Nyris → J12 (spec J2 §8)
 - [ ] OSC 52 clipboard writes for TUIs (also over SSH), copy-on-select, right-click paste, primary-selection middle-click paste — orca:src/renderer/src/components/terminal-pane
 - [ ] Inline images (sixel/iTerm/kitty), dropped/pasted images become file paths — orca:src/renderer/src/components/terminal-pane
 - [ ] Kitty keyboard protocol, macOS Option-as-Alt, JIS Yen→backslash, native key bindings — orca:src/renderer/src/components/terminal-pane
@@ -107,9 +107,9 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Import Warp YAML themes (auto-discover folder) — orca:src/main/warp-themes
 - [ ] Terminal config import preview (choose file, preview settings changes) — orca:src/main/terminal-config-import
 - [ ] External palette watcher (follow OS/terminal palette changes) — orca:src/main/theme
-- [ ] Quick Commands: saved terminal commands and agent-prompt presets, global or per project, synced to mobile — orca:src/renderer/src/components/terminal-quick-commands
+- [ ] Quick Commands: saved terminal commands and agent-prompt presets, global or per project, synced to mobile — orca:src/renderer/src/components/terminal-quick-commands — en J2c : liste locale, globale ; par projet → J3, synchronisation vers le mobile → J11 (spec J2 §8)
 - [ ] Floating terminal / Floating Workspace (global terminal, browser, markdown tabs not tied to a repo) — orca:src/renderer/src/components/floating-terminal
-- [ ] Shell history scoped per worktree — orca:src/renderer/src/components/terminal-pane
+- [~] Shell history scoped per worktree — orca:src/renderer/src/components/terminal-pane — déplacé en J5 (spec J2 §8)
 - [ ] Hidden-terminal parking (save memory from inactive tabs), hidden output replay — orca:src/renderer/src/components/terminal-pane
 - [ ] Standalone terminal window — orca:src/renderer/src/components/standalone-terminal
 - [ ] Terminal process caps on Linux servers (process ceiling, memory/swap max) — orca:src/main/server [platform]
@@ -117,6 +117,10 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Wayland/X11 clipboard helper — orca:native/wayland-clipboard [platform]
 
 ## J3 — Projets et sidebar
+
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Quick Commands par projet
 
 ### Orca : projets, dépôts et worktrees
 
@@ -180,6 +184,10 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Secondary/companion window zoom, UI zoom — orca:src/main/window
 
 ## J5 — Git, git graph et hébergeurs
+
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Historique du shell par worktree
 
 ### Nouveau (hors Orca et T3Code)
 
@@ -461,7 +469,7 @@ Source of truth: `src/cli/specs` (461 command paths). `(hidden)` = present in sp
 - [ ] `orca claude-teams` — Claude Agent Teams with native splits — orca:src/cli/agents
 - [ ] `orca chat rename` — orca:src/cli/agents
 - [ ] `orca file open|diff|open-changed` — orca:src/cli/files
-- [ ] `orca terminal list|show|read|send|wait|create|rename|set-pane-title|split|switch|focus|close` — orca:src/cli/terminals
+- [~] `orca terminal list|show|read|send|wait|create|rename|set-pane-title|split|switch|focus|close` — orca:src/cli/terminals — en J2a : `nyris term new|list|send|read|kill` ; le reste en J8
 - [ ] `orca terminal-daemon status|restart` (hidden) — orca:src/cli/specs/terminal-daemon.ts
 - [ ] `orca orchestration run-create|run-use|run-current|run-list|run-show|send|check|ask|reply|inbox|task-create|task-list|task-update|dispatch|dispatch-show|brief|worker-*|gate-*|reset` (+ `approve|deny|request-show|worker-retain` (hidden)) — orca:src/cli/orchestration
 - [ ] `orca computer capabilities|permissions|list-apps|launch-app|list-windows|get-app-state|wait|click|perform-secondary-action|scroll|drag|type-text|press-key|hotkey|paste-text|set-value` — orca:src/cli/computer
@@ -530,6 +538,10 @@ Source of truth: `src/cli/specs` (461 command paths). `(hidden)` = present in sp
 - [ ] Integrations settings (task trackers, source control) — orca:src/renderer/src/components/integrations
 
 ## J11 — Relay, machines distantes et apps mobiles
+
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Quick Commands synchronisées vers le mobile
 
 ### Orca : hôtes (SSH, WSL, serveurs distants, VMs)
 
@@ -665,6 +677,10 @@ Remote control of a desktop/server Orca; the desktop owns every agent. Routes in
 - [ ] NOT in repo (private): connector service, login.onorca.dev accounts, share.onorca.dev artifacts, console.orca.dev, push deployment — orca:cloud/README.md [cloud]
 
 ## J12 — Navigateur intégré, émulateur, computer use
+
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Ouvrir un lien du terminal dans le navigateur de Nyris
 
 ### Orca : navigateur, Design Mode, émulateur, computer use
 

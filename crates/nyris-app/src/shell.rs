@@ -20,7 +20,7 @@ use tokio::time::timeout;
 use crate::commands::{
     FocusNextRegion, FocusPrevRegion, OpenPalette, OpenSettings, RetryDaemon, ToggleSidebar,
 };
-use crate::daemon_state::{DaemonState, after_close, status_label};
+use crate::daemon_state::{DaemonState, after_close, set_pty_host_alive, status_label};
 use crate::gpui_tokio::Tokio;
 use crate::keymap::shortcut_text;
 use crate::palette::open_palette;
@@ -125,17 +125,20 @@ impl Shell {
         self.connect(cx);
     }
 
-    /// Démarre le démon au besoin, lit son état, puis garde la connexion jusqu'à sa fermeture.
+    /// Démarre le démon au besoin, lit son état, puis garde la connexion jusqu'à sa fermeture en
+    /// suivant l'état du pty-host, que le démon annonce par événement.
     fn connect(&mut self, cx: &mut Context<Self>) {
         self.daemon = DaemonState::Connecting;
         cx.notify();
         let paths = self.paths.clone();
         let open = Tokio::spawn(cx, async move {
-            let mut conn = ensure_daemon(&paths, v1::ClientKind::Desktop)
+            let conn = ensure_daemon(&paths, v1::ClientKind::Desktop)
                 .await
                 .map_err(|e| e.to_string())?;
+            // Abonné avant `status()` : aucun changement d'état du pty-host n'échappe.
+            let events = conn.events();
             match timeout(REQUEST_TIMEOUT, conn.status()).await {
-                Ok(status) => status.map(|s| (s, conn)).map_err(|e| e.to_string()),
+                Ok(status) => status.map(|s| (s, conn, events)).map_err(|e| e.to_string()),
                 Err(_) => Err(format!(
                     "le démon ne répond pas après {} s",
                     REQUEST_TIMEOUT.as_secs()
@@ -143,11 +146,11 @@ impl Shell {
             }
         });
         self.connecting = cx.spawn(async move |this, cx| {
-            let mut conn = match open.await {
-                Ok(Ok((status, conn))) => {
+            let (conn, mut events) = match open.await {
+                Ok(Ok((status, conn, events))) => {
                     tracing::info!(pid = status.pid, "connecté au démon");
                     set_state(&this, cx, DaemonState::Connected(status));
-                    conn
+                    (conn, events)
                 }
                 Ok(Err(e)) => {
                     tracing::error!("connexion au démon : {e}");
@@ -160,8 +163,37 @@ impl Shell {
                     return;
                 }
             };
-            // Annuler cette tâche abandonne `closed()` et ferme la connexion avec elle.
-            let state = match Tokio::spawn(cx, async move { conn.closed().await }).await {
+            // La connexion vit dans une tâche Tokio, qui relaie l'état du pty-host jusqu'à sa
+            // fermeture. Annuler cette tâche-ci abandonne la tâche Tokio et ferme la connexion.
+            let (alive_tx, mut alive_rx) = tokio::sync::mpsc::unbounded_channel();
+            let watch = Tokio::spawn(cx, async move {
+                loop {
+                    tokio::select! {
+                        reason = conn.closed() => return reason,
+                        event = events.recv() => match event {
+                            Ok(v1::Event {
+                                kind: Some(v1::event::Kind::PtyHostState(state)),
+                            }) => {
+                                let _ = alive_tx.send(state.alive);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                return conn.closed().await;
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+            });
+            // Fin du relais (l'émetteur part avec la tâche Tokio) : la connexion est fermée.
+            while let Some(alive) = alive_rx.recv().await {
+                this.update(cx, |shell, cx| {
+                    if set_pty_host_alive(&mut shell.daemon, alive) {
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+            let state = match watch.await {
                 Ok(reason) => {
                     tracing::info!("démon arrêté ({reason:?})");
                     after_close(reason)

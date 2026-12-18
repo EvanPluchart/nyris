@@ -1,17 +1,19 @@
-//! Publication du point d'accès du démon : un seul démon le détient, et
-//! l'entrée d'un démon mort n'est remplacée qu'après preuve de sa mort.
+//! Publication d'un point d'accès local (démon, pty-host) : un seul processus
+//! le détient, et l'entrée d'un détenteur mort n'est remplacée qu'après preuve
+//! de sa mort.
 //!
-//! Sur toutes les plateformes, la preuve de mort est le verrou
-//! `runtime_dir/daemon-v{N}.lock` ([`Paths::lock_path`]), pris avant de toucher
-//! au point d'accès, tenu par le démon toute sa vie et rendu par le système à
-//! sa mort (`kill -9` compris). Il vit dans `runtime_dir`, jamais à côté d'un
-//! socket replié sous `/tmp` qu'un nettoyeur pourrait vider. Le fichier n'est
-//! jamais supprimé (Unix : 0600). Un socket qui refuse les connexions ne prouve
-//! rien : un démon vivant au carnet d'attente plein répond aussi
-//! `ECONNREFUSED` sous macOS.
+//! Sur toutes les plateformes, la preuve de mort est un verrou de vie
+//! (`runtime_dir/daemon-v{N}.lock`, [`Paths::lock_path`], ou
+//! [`Paths::pty_host_lock_path`]), pris avant de toucher au point d'accès, tenu
+//! par le publieur toute sa vie et rendu par le système à sa mort (`kill -9`
+//! compris). Il vit dans `runtime_dir`, jamais à côté d'un socket replié sous
+//! `/tmp` qu'un nettoyeur pourrait vider. Le fichier n'est jamais supprimé
+//! (Unix : 0600). Un socket qui refuse les connexions ne prouve rien : un
+//! publieur vivant au carnet d'attente plein répond aussi `ECONNREFUSED` sous
+//! macOS.
 //!
 //! Windows : verrou en main, un tube déjà présent appartient à un étranger ou
-//! à des clients du démon précédent ; on ne publie pas (`Undecidable`).
+//! à des clients du publieur précédent ; on ne publie pas (`Undecidable`).
 //!
 //! Unix : le socket canonique n'est jamais supprimé, ni à l'arrêt ni dans un `Drop` :
 //! seul le publieur suivant, verrou en main, le remplace (`link` exclusif,
@@ -21,9 +23,9 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
 
-use nyris_runtime::Endpoint;
+use crate::Endpoint;
 #[cfg(doc)]
-use nyris_runtime::Paths;
+use crate::Paths;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Délai de connexion d'une sonde (Unix ; l'ouverture d'un tube est immédiate).
@@ -46,15 +48,15 @@ pub enum Liveness {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PublishError {
-    #[error("un démon écoute déjà sur ce point d'accès")]
+    #[error("un processus écoute déjà sur ce point d'accès")]
     AlreadyRunning,
-    #[error("impossible de prouver que le démon précédent est mort")]
+    #[error("impossible de prouver que le détenteur précédent est mort")]
     Undecidable,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
-/// Connexion acceptée par le démon.
+/// Connexion acceptée par le publieur.
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
@@ -64,14 +66,14 @@ pub enum Listener {
     #[cfg(unix)]
     Unix {
         listener: tokio::net::UnixListener,
-        /// Verrou de vie du démon, rendu avec le `Listener`.
+        /// Verrou de vie du publieur, rendu avec le `Listener`.
         _lock: File,
     },
     #[cfg(windows)]
     Pipe {
         name: String,
         server: tokio::net::windows::named_pipe::NamedPipeServer,
-        /// Verrou de vie du démon, rendu avec le `Listener`.
+        /// Verrou de vie du publieur, rendu avec le `Listener`.
         _lock: File,
     },
 }
@@ -128,10 +130,15 @@ fn liveness(connected: io::Result<()>) -> Liveness {
 }
 
 /// Prend le verrou de vie `lock_path`, puis publie le point d'accès. Échoue
-/// si un démon tient déjà le verrou, ou si l'on ne peut pas prouver que le
-/// précédent est mort.
+/// si un autre processus tient déjà le verrou, ou si l'on ne peut pas prouver
+/// que le précédent est mort.
 pub async fn publish(endpoint: &Endpoint, lock_path: &Path) -> Result<Listener, PublishError> {
-    let lock = lock(lock_path)?;
+    publish_locked(endpoint, lock(lock_path)?).await
+}
+
+/// Publie le point d'accès, verrou de vie `lock` déjà pris par [`lock`] :
+/// le publieur peut préparer ce qui doit exister avant le socket (un jeton).
+pub async fn publish_locked(endpoint: &Endpoint, lock: File) -> Result<Listener, PublishError> {
     match endpoint {
         #[cfg(unix)]
         Endpoint::UnixSocket { dir, name } => unix::publish(dir, name, lock).await,
@@ -141,8 +148,9 @@ pub async fn publish(endpoint: &Endpoint, lock_path: &Path) -> Result<Listener, 
     }
 }
 
-/// Verrou de vie : libre, il prouve que l'ancien démon est mort.
-fn lock(path: &Path) -> Result<File, PublishError> {
+/// Prend le verrou de vie `path` : libre, il prouve que l'ancien détenteur
+/// est mort. `AlreadyRunning` s'il est tenu.
+pub fn lock(path: &Path) -> Result<File, PublishError> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -180,8 +188,9 @@ mod unix {
         lock: File,
     ) -> Result<Listener, PublishError> {
         let canonical = dir.join(name);
-        // 48 bits : `.p` + 12 hex = 14 octets, la longueur de `daemon-v1.sock`,
-        // pour que le nom privé tienne dans `sun_path` dès que le canonique y tient.
+        // 48 bits : `.p` + 12 hex = 14 octets, pas plus que `daemon-v1.sock` ou
+        // `pty-host-v1.sock`, pour que le nom privé tienne dans `sun_path` dès
+        // que le canonique y tient.
         let random = getrandom::u64().map_err(io::Error::from)? & 0xffff_ffff_ffff;
         let private = dir.join(format!(".p{random:012x}"));
         let listener = UnixListener::bind(&private)?;
@@ -207,7 +216,7 @@ mod unix {
         let own = fs::symlink_metadata(private)?.ino();
         match fs::hard_link(private, canonical) {
             Ok(()) => {}
-            // Entrée d'un démon mort (le verrou le prouve) : on la remplace.
+            // Entrée d'un publieur mort (le verrou le prouve) : on la remplace.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::rename(private, canonical)?,
             Err(e) => return Err(e.into()),
         }
@@ -226,7 +235,7 @@ mod pipe {
     use std::io;
     use std::ptr;
 
-    use nyris_runtime::win_pipe;
+    use crate::win_pipe;
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
@@ -245,8 +254,8 @@ mod pipe {
                 _lock: lock,
             }),
             // `first_pipe_instance` : le tube existe déjà. Verrou en main, ce
-            // n'est pas notre démon : un étranger, ou une instance que des
-            // clients du démon précédent tiennent encore.
+            // n'est pas notre publieur : un étranger, ou une instance que des
+            // clients du publieur précédent tiennent encore.
             Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
                 Err(PublishError::Undecidable)
             }

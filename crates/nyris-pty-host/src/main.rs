@@ -1,22 +1,54 @@
-//! Hôte des terminaux du démon Nyris. En J0, il répond seulement aux `Ping` :
-//! une trame `PtyHostFrame` par message sur stdin, réponse sur stdout ; il
-//! s'arrête à l'EOF de stdin (le démon ferme le tube) ou si stdout se ferme.
+//! Hôte des terminaux de Nyris : processus détaché qui détient les PTY, publie
+//! son propre socket (`pty-host-v1`, dans le dossier privé de `NYRIS_HOME`) et
+//! survit au démon. Il garde les octets de chaque PTY jusqu'à l'accusé du
+//! client et se retire seul après 60 s sans PTY ni client
+//! (`NYRIS_PTY_HOST_IDLE_MS` pour un autre délai). Le démon le lance détaché
+//! s'il est absent et ne l'arrête jamais.
 
-use nyris_protocol::v1::{Pong, PtyHostFrame, pty_host_frame::Kind};
-use nyris_protocol::{read_frame, write_frame};
+#[cfg(unix)]
+mod process_inspect;
+mod retention;
+mod server;
+mod session;
+#[cfg(unix)]
+mod unix_pty;
+#[cfg(any(windows, test))]
+mod windows_conpty;
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let mut stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    while let Ok(Some(frame)) = read_frame::<_, PtyHostFrame>(&mut stdin).await {
-        if let Some(Kind::Ping(ping)) = frame.kind {
-            let pong = PtyHostFrame {
-                kind: Some(Kind::Pong(Pong { nonce: ping.nonce })),
-            };
-            if write_frame(&mut stdout, &pong).await.is_err() {
-                break;
-            }
+use std::process::ExitCode;
+use std::time::Duration;
+
+use nyris_runtime::Paths;
+
+const IDLE_EXIT: Duration = Duration::from_secs(60);
+
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("nyris-pty-host : {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let idle = std::env::var("NYRIS_PTY_HOST_IDLE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(IDLE_EXIT, Duration::from_millis);
+    let served = Paths::resolve()
+        .map_err(server::HostError::from)
+        .and_then(|paths| runtime.block_on(server::run(paths, idle)));
+    match served {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(server::HostError::AlreadyRunning) => {
+            println!("pty-host déjà lancé");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("nyris-pty-host : {e}");
+            ExitCode::FAILURE
         }
     }
 }

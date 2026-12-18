@@ -6,7 +6,23 @@ license.workspace = true
 
 [dependencies]
 nyris-protocol.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt"] }
+nyris-runtime.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tracing.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "time"] }

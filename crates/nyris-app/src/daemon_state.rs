@@ -31,6 +31,18 @@ pub fn status_label(client_version: &str, state: &DaemonState) -> String {
     }
 }
 
+/// Annonce `PtyHostState` du démon : le pty-host s'attache (ou se perd) après la lecture de
+/// `Status`. Rend vrai si l'état a changé.
+pub fn set_pty_host_alive(state: &mut DaemonState, alive: bool) -> bool {
+    match state {
+        DaemonState::Connected(status) if status.pty_host_alive != alive => {
+            status.pty_host_alive = alive;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// État après la fin de la connexion : toujours « arrêté », car un démon tué brutalement peut
 /// finir en erreur d'E/S (ECONNRESET) plutôt qu'en fin de flux.
 pub fn after_close(reason: ClosedReason) -> DaemonState {
@@ -52,6 +64,21 @@ mod tests {
             pty_host_alive,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn pty_host_state_updates_connected_label() {
+        let mut state = connected("0.0.1", false);
+        assert!(status_label("0.0.1", &state).contains("terminaux indisponibles"));
+        assert!(set_pty_host_alive(&mut state, true));
+        assert_eq!(
+            status_label("0.0.1", &state),
+            "Démon connecté · v0.0.1 · pid 4242"
+        );
+        assert!(!set_pty_host_alive(&mut state, true), "rien ne change");
+        let mut stopped = DaemonState::Stopped;
+        assert!(!set_pty_host_alive(&mut stopped, true));
+        assert_eq!(stopped, DaemonState::Stopped);
     }
 
     #[test]

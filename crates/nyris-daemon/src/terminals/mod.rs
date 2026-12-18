@@ -1,0 +1,1624 @@
+//! Terminaux du démon (spec §5.1, §5.2) : un émulateur par terminal sur son thread (`session`), les
+//! octets du pty-host routés vers lui, les images par client (`frames`).
+//!
+//! Tâches autour du pty-host :
+//! - `supervise` tient la connexion (reconnexion comprise) ; sa lectrice (`follow`) vide sans
+//!   relâche `PtyHostClient::events()` et n'attend jamais une requête au pty-host : la file des
+//!   événements partage la lectrice avec les réponses, l'attendre là serait un interblocage. Elle
+//!   confie les octets à chaque terminal sans jamais l'attendre ;
+//! - par terminal, une tâche d'écriture envoie dans l'ordre les écritures (frappe des clients,
+//!   réponses de l'émulateur, bornées) et les redimensionnements, et une tâche d'accusés accuse ce
+//!   que son émulateur a traité : un terminal en retard ne met en pause que son PTY ;
+//! - les autres requêtes (`Spawn`, `Kill`) partent des tâches de requête du serveur.
+//!
+//! Persistance (spec §5.4) : chaque terminal connu a sa ligne en base et son dossier
+//! `terminals_dir()/<id>` (journal et point de reprise, tenus par son thread). Au démarrage, ceux qui
+//! n'étaient pas sortis sont restaurés avant la connexion au pty-host ; la réponse à `List` dit ensuite
+//! si leur PTY vit encore (handover : la suite des octets arrive) ou non (redémarrage de la machine :
+//! séparateur, puis un shell neuf dans le même dossier, sous le même identifiant).
+
+mod checkpoint;
+mod frames;
+mod journal;
+mod login_env;
+mod osc;
+mod restore;
+mod session;
+mod shell;
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use nyris_protocol::v1::{self, ClientKind, Envelope, event, response};
+use nyris_runtime::Paths;
+use nyris_term::{DEFAULT_SCROLLBACK, Emulator, ReplyPalette};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio::time::{sleep, timeout, timeout_at};
+
+use crate::db::Db;
+use crate::pty_host::{PtyEvent, PtyHostClient};
+use crate::server::{ConnHandle, response};
+use session::{Cmd, Op, Outputs, Store, Terminal};
+
+/// Pause de `supervise` entre deux connexions, doublée à chaque échec.
+const RECONNECT_EVERY: Duration = Duration::from_millis(500);
+const RECONNECT_MAX: Duration = Duration::from_secs(10);
+/// Attente du pty-host par `TerminalCreate` juste après le démarrage du démon.
+const HOST_WAIT: Duration = Duration::from_secs(5);
+/// Événements gardés pour une connexion lente avant `Lagged`.
+const EVENTS: usize = 256;
+/// Taille d'un PTY découvert par ses octets avant la réponse à `List`.
+const ADOPTED_SIZE: (u16, u16) = (80, 24);
+/// Délai de la résolution de l'environnement de connexion (contrainte globale).
+const LOGIN_ENV_TIMEOUT: Duration = Duration::from_secs(5);
+/// Inspection des dossiers courants par `TerminalList`, tous terminaux confondus.
+const INSPECT_WAIT: Duration = Duration::from_secs(1);
+/// Dossier d'un terminal relu par inspection au plus à ce rythme (un agent qui interroge
+/// `TerminalList` en boucle).
+const INSPECT_EVERY: Duration = Duration::from_secs(1);
+/// Lignes d'historique par `TerminalScrollback`.
+const MAX_SCROLLBACK_ROWS: usize = 500;
+
+/// Taille maximale d'une réponse d'historique ou d'une image, bien sous `MAX_FRAME_LEN` : au-delà, les
+/// lignes partent dans la réponse suivante (historique) ou dans une image de plus.
+const MESSAGE_BUDGET: usize = 4 * 1024 * 1024;
+
+type Host = Option<Arc<PtyHostClient>>;
+/// Flux ouverts, par `(connexion, stream_id)` : la tâche qui les sert (`None` pendant l'attachement).
+type Streams = Arc<Mutex<HashMap<(u64, u64), Option<AbortHandle>>>>;
+/// Rendu d'un client : palette et taille de cellule en pixels.
+type ClientInfo = (ReplyPalette, (u16, u16));
+
+/// Environnement du shell de connexion, résolu une fois au démarrage du démon.
+enum LoginEnv {
+    Pending,
+    Resolved(Arc<Vec<(String, String)>>),
+    /// Délai dépassé, shell en échec, `NYRIS_LOGIN_ENV=0` ou Windows : repli sur celui du démon.
+    Failed,
+}
+
+/// Où vivent les terminaux connus : la base et `terminals_dir()`.
+struct Persist {
+    db: Arc<Mutex<Db>>,
+    dir: PathBuf,
+}
+
+impl Persist {
+    /// Dossier du terminal `id`, seulement pour un identifiant de la forme que le démon crée (UUID) : rien
+    /// d'autre n'est jamais créé ni supprimé sous `terminals_dir()`.
+    fn dir_of(&self, id: &str) -> Option<PathBuf> {
+        let id = uuid::Uuid::parse_str(id).ok()?;
+        Some(self.dir.join(id.hyphenated().to_string()))
+    }
+
+    fn db(&self) -> MutexGuard<'_, Db> {
+        lock(&self.db)
+    }
+}
+
+/// Une écriture en base qui échoue est tracée : le terminal continue, sa persistance est dégradée.
+fn logged(what: &str, id: &str, result: rusqlite::Result<()>) {
+    if let Err(e) = result {
+        tracing::error!(pty_id = id, error = %e, "base : {what}");
+    }
+}
+
+pub(crate) struct Terminals {
+    map: Mutex<HashMap<String, Arc<Terminal>>>,
+    /// Absente dans les tests unitaires.
+    persist: Option<Persist>,
+    host: watch::Receiver<Host>,
+    out: Outputs,
+    /// Palette et cellule de chaque connexion (`TerminalSetClientInfo`).
+    clients: Mutex<HashMap<u64, ClientInfo>>,
+    streams: Streams,
+    /// Scripts de l'intégration au shell ; absents s'ils n'ont pas pu être écrits.
+    integration: Option<shell::Integration>,
+    /// `settings.json`, relu à chaque terminal : le réglage vaut dès le terminal suivant.
+    settings: PathBuf,
+    /// Environnement du shell de connexion, attendu par chaque terminal jusqu'à `login_deadline`.
+    login_env: watch::Receiver<LoginEnv>,
+    /// `LOGIN_ENV_TIMEOUT` après le démarrage du démon.
+    login_deadline: tokio::time::Instant,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Aucune section critique ne panique ; un poison ne laisse rien d'incohérent.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn error(code: &str, message: impl Into<String>) -> v1::Error {
+    v1::Error {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+fn not_found(id: &str) -> v1::Error {
+    error("not_found", format!("terminal {id} inconnu"))
+}
+
+fn unavailable() -> v1::Error {
+    error("pty_host_unavailable", "pty-host injoignable")
+}
+
+fn pty_host_error(e: io::Error) -> v1::Error {
+    error("pty_host", e.to_string())
+}
+
+/// Seul point où le démon accepte des octets d'un PTY : dédoublonnés (rejeu après reconnexion), puis
+/// confiés à l'émulateur, sans l'attendre. Ils sont accusés une fois traités (`session::acks`) ; la
+/// tâche 7 accusera ce qui est à la fois traité et écrit au journal.
+fn accept_bytes(term: &Terminal, offset: u64, data: Vec<u8>) {
+    let end = offset + data.len() as u64;
+    let skip = {
+        let mut meta = term.meta();
+        if end <= meta.accepted {
+            return;
+        }
+        if offset > meta.accepted {
+            tracing::warn!(
+                pty_id = term.id,
+                from = meta.accepted,
+                to = offset,
+                "octets manquants"
+            );
+        }
+        let skip = meta.accepted.saturating_sub(offset) as usize;
+        meta.accepted = end;
+        skip
+    };
+    let data = if skip == 0 {
+        data
+    } else {
+        data[skip..].to_vec()
+    };
+    term.feed(data, end);
+}
+
+fn done(result: Result<(), v1::Error>) -> response::Result {
+    match result {
+        Ok(()) => response::Result::Ok(v1::Empty {}),
+        Err(e) => response::Result::Error(e),
+    }
+}
+
+/// Bornes de l'émulateur (`nyris-term`) : la taille gardée ici est toujours la sienne.
+fn size(cols: u32, rows: u32) -> (u16, u16) {
+    (cols.clamp(2, 1000) as u16, rows.clamp(1, 1000) as u16)
+}
+
+fn home_dir() -> String {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var(var).unwrap_or_default()
+}
+
+/// Restaure les terminaux connus, puis démarre la connexion au pty-host. La tâche rendue tient la
+/// connexion : l'interrompre la ferme (jamais le pty-host).
+pub(crate) fn start(
+    paths: Paths,
+    bin: PathBuf,
+    alive: watch::Sender<bool>,
+    db: Arc<Mutex<Db>>,
+) -> (Arc<Terminals>, JoinHandle<()>) {
+    let (host_tx, host) = watch::channel(None);
+    let (events, _) = broadcast::channel(EVENTS);
+    let (reap, mut reaped) = mpsc::unbounded_channel();
+    let (login_tx, login) = watch::channel(LoginEnv::Pending);
+    // `NYRIS_LOGIN_ENV=0` (tests, `.cargo/config.toml`) : pas de shell de connexion lancé.
+    if std::env::var_os("NYRIS_LOGIN_ENV").is_some_and(|v| v == "0") {
+        login_tx.send_replace(LoginEnv::Failed);
+    } else {
+        tokio::spawn(async move {
+            let shell = shell::default_shell();
+            let resolved = login_env::resolve_login_env(&shell, LOGIN_ENV_TIMEOUT).await;
+            login_tx.send_replace(match resolved {
+                Some(env) => {
+                    tracing::info!(
+                        shell = shell[0],
+                        vars = env.len(),
+                        "environnement de connexion résolu"
+                    );
+                    LoginEnv::Resolved(Arc::new(env))
+                }
+                None => LoginEnv::Failed,
+            });
+        });
+    }
+    let dir = paths.terminals_dir();
+    if let Err(e) = crate::private::dir(&dir) {
+        tracing::error!(dir = %dir.display(), error = %e, "dossier des terminaux");
+    }
+    let terminals = Arc::new(Terminals {
+        map: Mutex::new(HashMap::new()),
+        persist: Some(Persist {
+            db: db.clone(),
+            dir,
+        }),
+        host: host.clone(),
+        out: Outputs {
+            events,
+            host: host.clone(),
+            db: Some(db.clone()),
+            reap,
+        },
+        clients: Mutex::new(HashMap::new()),
+        streams: Arc::default(),
+        integration: shell::Integration::install(&paths.data_dir.join("shell-integration"))
+            .inspect_err(
+                |e| tracing::error!(error = %e, "intégration au shell : scripts non écrits"),
+            )
+            .ok(),
+        settings: paths.settings_path(),
+        login_env: login,
+        login_deadline: tokio::time::Instant::now() + LOGIN_ENV_TIMEOUT,
+    });
+    // Terminaux tués à la demande, oubliés une fois leur sortie accusée (`session::acks`).
+    let weak = Arc::downgrade(&terminals);
+    tokio::spawn(async move {
+        while let Some(id) = reaped.recv().await {
+            let Some(terminals) = weak.upgrade() else {
+                return;
+            };
+            terminals.forget(&id);
+        }
+    });
+    terminals.restore_all();
+    let supervisor = tokio::spawn(supervise(paths, bin, alive, host_tx, terminals.clone()));
+    (terminals, supervisor)
+}
+
+/// Connexion publiée tant qu'elle vit ; retirée (et donc fermée) même si `supervise` est
+/// interrompue.
+struct Attached<'a> {
+    host: &'a watch::Sender<Host>,
+    alive: &'a watch::Sender<bool>,
+}
+
+impl Drop for Attached<'_> {
+    fn drop(&mut self) {
+        self.host.send_replace(None);
+        self.alive.send_replace(false);
+    }
+}
+
+/// Tient la connexion au pty-host toute la vie du démon : connexion (ou lancement), événements,
+/// puis reconnexion en arrière-plan après une perte ou une attente trop longue.
+async fn supervise(
+    paths: Paths,
+    bin: PathBuf,
+    alive: watch::Sender<bool>,
+    host: watch::Sender<Host>,
+    terminals: Arc<Terminals>,
+) {
+    let mut pause = RECONNECT_EVERY;
+    loop {
+        match PtyHostClient::connect_or_launch(&paths, &bin).await {
+            Ok(client) => {
+                tracing::info!(capabilities = ?client.capabilities(), "pty-host attaché");
+                let client = Arc::new(client);
+                let attached = Attached {
+                    host: &host,
+                    alive: &alive,
+                };
+                host.send_replace(Some(client.clone()));
+                alive.send_replace(true);
+                terminals.follow(&client).await;
+                drop(attached);
+                tracing::warn!("connexion au pty-host perdue");
+                pause = RECONNECT_EVERY;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "pty-host injoignable");
+                // Binaire absent, hôte qui ne démarre pas : pas de boucle serrée.
+                pause = (pause * 2).min(RECONNECT_MAX);
+            }
+        }
+        sleep(pause).await;
+    }
+}
+
+impl Terminals {
+    fn map(&self) -> MutexGuard<'_, HashMap<String, Arc<Terminal>>> {
+        lock(&self.map)
+    }
+
+    fn get(&self, id: &str) -> Option<Arc<Terminal>> {
+        self.map().get(id).cloned()
+    }
+
+    pub(crate) fn events(&self) -> broadcast::Receiver<v1::Event> {
+        self.out.events.subscribe()
+    }
+
+    /// `TerminalExited` de chaque terminal sorti encore connu : renvoyés à un client qui a perdu des
+    /// événements.
+    pub(crate) fn exits(&self) -> Vec<v1::Event> {
+        self.map()
+            .values()
+            .filter_map(|term| {
+                let code = term.meta().exit?;
+                let exited = v1::TerminalExited {
+                    terminal_id: term.id.clone(),
+                    code,
+                };
+                Some(v1::Event {
+                    kind: Some(event::Kind::TerminalExited(exited)),
+                })
+            })
+            .collect()
+    }
+
+    /// Commande et environnement d'un terminal (`argv` vide : shell par défaut, avec l'intégration si
+    /// le réglage la permet), une fois l'environnement de connexion résolu ou en échec : attendu au
+    /// plus jusqu'à `LOGIN_ENV_TIMEOUT` après le démarrage du démon, celui du démon à défaut.
+    fn command(
+        &self,
+        argv: Vec<String>,
+        env: Vec<String>,
+    ) -> impl Future<Output = (Vec<String>, Vec<String>)> + Send + 'static {
+        let integration = self
+            .integration
+            .clone()
+            .filter(|_| argv.is_empty() && shell::integration_enabled(&self.settings));
+        let mut login = self.login_env.clone();
+        let deadline = self.login_deadline;
+        async move {
+            let settled = |e: &LoginEnv| !matches!(e, LoginEnv::Pending);
+            let login_env = match timeout_at(deadline, login.wait_for(settled)).await {
+                Ok(Ok(env)) => match &*env {
+                    LoginEnv::Resolved(env) => Some(env.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let login_env = login_env.as_deref().map(Vec::as_slice);
+            shell::command(argv, env, login_env, integration.as_ref())
+        }
+    }
+
+    /// Persistance neuve du terminal `id` (dossier créé) ; `None` sans persistance possible.
+    fn new_store(&self, id: &str) -> Option<Store> {
+        let dir = self.persist.as_ref()?.dir_of(id)?;
+        Store::create(dir)
+            .inspect_err(|e| tracing::error!(pty_id = id, error = %e, "persistance du terminal"))
+            .ok()
+    }
+
+    /// Terminal d'un PTY inconnu de la base (créé par un démon d'avant la persistance) : émulateur
+    /// vide, puis les octets non accusés.
+    fn adopt(&self, pty_id: &str, size: (u16, u16), accepted: u64) -> Option<Arc<Terminal>> {
+        let out = self.out.clone();
+        let emu = Emulator::new(size.0, size.1, DEFAULT_SCROLLBACK);
+        let store = self.new_store(pty_id);
+        // En base seulement s'il a un dossier : il sera restauré au prochain démarrage.
+        if let Some(p) = self.persist.as_ref().filter(|_| store.is_some()) {
+            logged(
+                "PTY repris",
+                pty_id,
+                p.db().terminal_insert(pty_id, "", false),
+            );
+        }
+        match Terminal::start(
+            pty_id.into(),
+            String::new(),
+            false,
+            emu,
+            accepted,
+            store,
+            out,
+        ) {
+            Ok(term) => {
+                tracing::info!(pty_id, "PTY repris");
+                self.map().insert(pty_id.into(), term.clone());
+                Some(term)
+            }
+            Err(e) => {
+                tracing::error!(pty_id, error = %e, "thread du terminal");
+                None
+            }
+        }
+    }
+
+    /// Terminaux connus en base : les sortis sont oubliés (ligne et dossier), les autres restaurés
+    /// depuis leur point de reprise et leur journal, en attente de la réponse à `List`.
+    // ponytail: restauration en série au démarrage, avant de servir ; en parallèle si le nombre de
+    // terminaux la rend lente.
+    fn restore_all(&self) {
+        let Some(p) = &self.persist else { return };
+        let rows = match p.db().terminals() {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(error = %e, "base : terminaux connus illisibles");
+                return;
+            }
+        };
+        for row in rows {
+            let Some(dir) = p.dir_of(&row.id) else {
+                continue;
+            };
+            if row.exited {
+                logged("oubli", &row.id, p.db().terminal_delete(&row.id));
+                if let Err(e) = std::fs::remove_dir_all(&dir)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    tracing::warn!(pty_id = row.id, error = %e, "dossier du terminal non supprimé");
+                }
+                continue;
+            }
+            // Relecture isolée : un fichier qui la fait paniquer (ou la bloque) ne coûte que ce
+            // terminal, mis en quarantaine (jamais supprimé) et repris sur son point de reprise seul.
+            let load = {
+                let dir = dir.clone();
+                restore::guarded(move || restore::load(&dir)).flatten()
+            };
+            let (restored, store) = match load {
+                Some(restored) => {
+                    let store = Store::open(dir, restored.journal_len, restored.next_seq);
+                    (restored, store)
+                }
+                None => match restore::quarantine(&dir) {
+                    Some(quarantined) => {
+                        tracing::error!(
+                            pty_id = row.id,
+                            "relecture en échec : dossier en quarantaine"
+                        );
+                        (restore::fallback(Some(quarantined)), Store::create(dir))
+                    }
+                    // Dossier non déplacé : laissé intact (rien n'y est écrit), sans persistance pour
+                    // cette session ; le prochain démarrage réessaiera.
+                    None => {
+                        tracing::error!(
+                            pty_id = row.id,
+                            "relecture en échec, quarantaine impossible : terminal sans persistance"
+                        );
+                        let restored = restore::fallback(Some(dir));
+                        (restored, Err(io::Error::other("dossier laissé intact")))
+                    }
+                },
+            };
+            let store = store
+                .inspect_err(|e| tracing::error!(pty_id = row.id, error = %e, "persistance"))
+                .ok();
+            let out = self.out.clone();
+            let id = row.id.clone();
+            let end = restored.end;
+            match Terminal::start(id, row.cwd, row.background, restored.emu, end, store, out) {
+                Ok(term) => {
+                    tracing::info!(pty_id = row.id, offset = end, "terminal restauré");
+                    term.meta().restored = true;
+                    self.map().insert(row.id, term);
+                }
+                Err(e) => tracing::error!(pty_id = row.id, error = %e, "thread du terminal"),
+            }
+        }
+    }
+
+    /// Oublie le terminal : sa ligne en base, puis son dossier, par son thread (fichiers fermés) ou ici
+    /// s'il est déjà arrêté (panne : fichiers fermés en sortant).
+    fn forget(&self, id: &str) {
+        if let Some(term) = self.map().remove(id) {
+            let Some(p) = &self.persist else {
+                term.send(Cmd::Close);
+                return;
+            };
+            logged("oubli", id, p.db().terminal_delete(id));
+            if !term.send(Cmd::Close)
+                && let Some(dir) = p.dir_of(id)
+                && let Err(e) = std::fs::remove_dir_all(&dir)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                tracing::warn!(pty_id = id, error = %e, "dossier du terminal non supprimé");
+            }
+        }
+    }
+
+    /// PTY disparu avec la machine : séparateur, puis un shell neuf dans le même dossier, sous le même
+    /// identifiant (tâche à part : `follow` n'attend ni une réponse du pty-host, ni l'environnement de
+    /// connexion).
+    fn reborn(&self, term: Arc<Terminal>) {
+        {
+            let mut meta = term.meta();
+            // Le flux du nouveau PTY repart de 0 ; `Reborn` part avant ses octets.
+            meta.accepted = 0;
+            // Shell neuf : ni invite ni OSC 7 encore.
+            meta.shell_ready = false;
+            meta.cwd_reported = false;
+        }
+        let (reset_tx, reset) = oneshot::channel();
+        term.send(Cmd::Reborn(restore::separator(), reset_tx));
+        let cwd = term.meta().cwd.clone();
+        // Venu de la base (OSC 7 d'une session précédente) : vérifié avant tout accès au disque.
+        let cwd = if osc::valid_cwd(&cwd) && std::path::Path::new(&cwd).is_dir() {
+            cwd
+        } else {
+            home_dir()
+        };
+        let command = self.command(Vec::new(), Vec::new());
+        let host = self.host.clone();
+        tokio::spawn(async move {
+            // Le nouveau PTY porte le même identifiant : avant lui, l'accusé de l'ancien flux est remis
+            // à zéro, et celui qui était peut-être en route est parti. Thread arrêté : terminal fermé.
+            if reset.await.is_err() {
+                return;
+            }
+            drop(term.acks_turn.lock().await);
+            let (argv, env) = command.await;
+            // Taille du moment : un pilote a pu redimensionner pendant l'attente.
+            let (cols, rows) = {
+                let meta = term.meta();
+                (meta.cols, meta.rows)
+            };
+            let spawn = v1::Spawn {
+                pty_id: term.id.clone(),
+                argv,
+                cwd,
+                env,
+                cols: cols.into(),
+                rows: rows.into(),
+            };
+            // Connexion du moment, après l'attente.
+            let client = host.borrow().clone();
+            let spawned = match client {
+                Some(client) => client.spawn(spawn).await,
+                None => Err(io::Error::other("pty-host injoignable")),
+            };
+            match spawned {
+                Ok(pid) => {
+                    tracing::info!(pty_id = term.id, pid, "shell relancé après redémarrage");
+                    term.meta().pid = pid;
+                }
+                Err(e) => {
+                    tracing::warn!(pty_id = term.id, error = %e, "shell non relancé");
+                    term.send(Cmd::Exited(None));
+                }
+            }
+        });
+    }
+
+    /// Suit une connexion au pty-host jusqu'à sa perte.
+    async fn follow(&self, client: &PtyHostClient) {
+        let mut events = client.events();
+        // Seuls les PTY que l'hôte avait déjà (pid reçu) avant `List` peuvent y manquer : un `Spawn`
+        // parti en même temps peut être traité après.
+        let known: HashSet<String> = self
+            .map()
+            .values()
+            .filter(|t| t.meta().pid != 0)
+            .map(|t| t.id.clone())
+            .collect();
+        let list = client.list();
+        tokio::pin!(list);
+        let mut listed = false;
+        loop {
+            tokio::select! {
+                // `List` d'abord : la requête part dès le premier tour, même sous un flot.
+                biased;
+                ptys = &mut list, if !listed => {
+                    listed = true;
+                    let Ok(ptys) = ptys else { return };
+                    // La réponse s'applique d'abord ; les événements déjà en file (lus avant
+                    // elle) passent ensuite, sans qu'une sortie inconnue n'écrase un vrai code.
+                    let queued: Vec<PtyEvent> =
+                        (0..events.len()).map_while(|_| events.try_recv().ok()).collect();
+                    self.apply_list(client, ptys, &known, &queued).await;
+                    for event in queued {
+                        if !self.route(client, event).await {
+                            return;
+                        }
+                    }
+                }
+                event = events.recv() => match event {
+                    Some(event) => if !self.route(client, event).await { return },
+                    None => return,
+                },
+            }
+        }
+    }
+
+    /// État des PTY d'après `List`. `known` : PTY connus de l'hôte avant la requête ; `queued` :
+    /// événements reçus avant la réponse, pas encore traités.
+    async fn apply_list(
+        &self,
+        client: &PtyHostClient,
+        ptys: Vec<v1::PtyInfo>,
+        known: &HashSet<String>,
+        queued: &[PtyEvent],
+    ) {
+        let listed: HashSet<&str> = ptys.iter().map(|p| p.pty_id.as_str()).collect();
+        let exit_queued = |id: &str| {
+            queued
+                .iter()
+                .any(|e| matches!(e, PtyEvent::Exit { pty_id, .. } if pty_id == id))
+        };
+        // Vivants pour nous, absents de la liste : sortis, code inconnu (rien d'eux en file). Sauf si
+        // leur vraie sortie attend en file.
+        let vanished: Vec<Arc<Terminal>> = self
+            .map()
+            .values()
+            .filter(|t| known.contains(&t.id) && t.meta().exit.is_none())
+            .filter(|t| !listed.contains(t.id.as_str()) && !exit_queued(&t.id))
+            .cloned()
+            .collect();
+        for term in vanished {
+            term.send(Cmd::Exited(None));
+        }
+        // Restaurés au démarrage : PTY absent, la machine a redémarré.
+        let reborn: Vec<Arc<Terminal>> = self
+            .map()
+            .values()
+            .filter(|t| std::mem::take(&mut t.meta().restored) && !listed.contains(t.id.as_str()))
+            .cloned()
+            .collect();
+        for term in reborn {
+            self.reborn(term);
+        }
+        for pty in ptys {
+            if pty.exited {
+                // Connu : son `Exit` est déjà en file (l'hôte l'envoie avant de répondre à `List`),
+                // derrière ses dernières données ; son terminal l'accusera une fois tout journalisé.
+                // Inconnu : sans cet accusé, l'hôte le garde et ne se retire jamais.
+                if self.get(&pty.pty_id).is_none() {
+                    let _ = client.ack(&pty.pty_id, pty.next_offset, true).await;
+                }
+                continue;
+            }
+            let size = size(pty.cols, pty.rows);
+            let term = match self.get(&pty.pty_id) {
+                Some(term) => term,
+                None => match self.adopt(&pty.pty_id, size, pty.acked_offset) {
+                    Some(term) => term,
+                    None => continue,
+                },
+            };
+            let mut meta = term.meta();
+            meta.pid = pty.pid;
+            // Taille du PTY, à l'émulateur seulement (repris à 80×24 avant la réponse).
+            if (meta.cols, meta.rows) != size {
+                (meta.cols, meta.rows) = size;
+                term.send(Cmd::Resize(size.0, size.1));
+            }
+        }
+    }
+
+    /// Faux : connexion perdue.
+    async fn route(&self, client: &PtyHostClient, event: PtyEvent) -> bool {
+        match event {
+            PtyEvent::Data {
+                pty_id,
+                offset,
+                data,
+            } => {
+                let term = match self.get(&pty_id) {
+                    Some(term) => term,
+                    None => match self.adopt(&pty_id, ADOPTED_SIZE, offset) {
+                        Some(term) => term,
+                        None => return true,
+                    },
+                };
+                accept_bytes(&term, offset, data);
+            }
+            PtyEvent::Exit {
+                pty_id,
+                code,
+                signal,
+            } => {
+                tracing::info!(pty_id, ?code, ?signal, "PTY sorti");
+                // Inconnu : son accusé part avec la réponse à `List`. Connu : son terminal note la
+                // sortie et l'accuse une fois ses octets traités ; à sa place s'il est en panne (sortie
+                // déjà notée).
+                if let Some(term) = self.get(&pty_id)
+                    && !term.send(Cmd::Exited(code))
+                {
+                    let end = term.meta().accepted;
+                    let _ = client.ack(&pty_id, end, true).await;
+                }
+            }
+            PtyEvent::Lost => return false,
+        }
+        true
+    }
+
+    async fn wait_host(&self) -> Result<Arc<PtyHostClient>, v1::Error> {
+        let mut host = self.host.clone();
+        match timeout(HOST_WAIT, host.wait_for(Option::is_some)).await {
+            Ok(Ok(client)) => client.clone().ok_or_else(unavailable),
+            _ => Err(unavailable()),
+        }
+    }
+
+    pub(crate) async fn create(
+        self: &Arc<Self>,
+        req: v1::TerminalCreate,
+    ) -> Result<String, v1::Error> {
+        // Attentes d'abord : rien n'est encore créé si le demandeur part pendant l'une d'elles.
+        let (argv, env) = self.command(req.argv, req.env).await;
+        let client = self.wait_host().await?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let (cols, rows) = size(
+            if req.cols == 0 { 80 } else { req.cols },
+            if req.rows == 0 { 24 } else { req.rows },
+        );
+        let cwd = if req.cwd.is_empty() {
+            home_dir()
+        } else {
+            req.cwd
+        };
+        if let Some(p) = &self.persist {
+            p.db()
+                .terminal_insert(&id, &cwd, req.background)
+                .map_err(|e| error("db", e.to_string()))?;
+        }
+        let emu = Emulator::new(cols, rows, DEFAULT_SCROLLBACK);
+        let store = self.new_store(&id);
+        let started = Terminal::start(
+            id.clone(),
+            cwd.clone(),
+            req.background,
+            emu,
+            0,
+            store,
+            self.out.clone(),
+        );
+        let term = match started {
+            Ok(term) => term,
+            Err(e) => {
+                if let Some(p) = &self.persist {
+                    logged("oubli", &id, p.db().terminal_delete(&id));
+                }
+                return Err(error("io", e.to_string()));
+            }
+        };
+        // Inscrit avant `Spawn` : ses premiers octets peuvent précéder la réponse.
+        self.map().insert(id.clone(), term.clone());
+        let spawn = v1::Spawn {
+            pty_id: id.clone(),
+            argv,
+            cwd,
+            env,
+            cols: cols.into(),
+            rows: rows.into(),
+        };
+        // Inscrit en base et dans la carte : la suite va au bout même si le demandeur part (Ctrl-C sur
+        // `nyris term new`), jamais un terminal à moitié créé.
+        let terminals = self.clone();
+        let spawned = tokio::spawn(async move {
+            match client.spawn(spawn).await {
+                Ok(pid) => {
+                    term.meta().pid = pid;
+                    Ok(id)
+                }
+                Err(e) => {
+                    terminals.forget(&id);
+                    Err(error("spawn_failed", e.to_string()))
+                }
+            }
+        });
+        spawned.await.map_err(|e| error("io", e.to_string()))?
+    }
+
+    /// Terminaux connus. Le dossier courant de ceux sans OSC 7 (intégration absente ou désactivée) est
+    /// d'abord relu par l'inspection du pty-host, s'il l'annonce.
+    pub(crate) async fn list(&self) -> Vec<v1::TerminalInfo> {
+        let _ = timeout(INSPECT_WAIT, self.inspect_cwds()).await;
+        let mut items: Vec<v1::TerminalInfo> = self
+            .map()
+            .values()
+            .map(|t| {
+                let meta = t.meta();
+                v1::TerminalInfo {
+                    terminal_id: t.id.clone(),
+                    cwd: meta.cwd.clone(),
+                    title: meta.title.clone(),
+                    pid: meta.pid,
+                    exited: meta.exit.is_some(),
+                    exit_code: meta.exit.flatten(),
+                    background: t.background,
+                    shell_ready: meta.shell_ready,
+                }
+            })
+            .collect();
+        // UUIDv7 : ordre de création.
+        items.sort_by(|a, b| a.terminal_id.cmp(&b.terminal_id));
+        items
+    }
+
+    /// Dossier courant des terminaux vivants sans OSC 7, d'après le processus au premier plan.
+    // ponytail: relu à chaque `TerminalList`, un terminal après l'autre ; pas de suivi continu sans
+    // intégration (un shell relancé après un redémarrage part du dernier dossier relu).
+    async fn inspect_cwds(&self) {
+        let Some(client) = self.host.borrow().clone() else {
+            return;
+        };
+        if !client.supports(crate::pty_host::INSPECT) {
+            return;
+        }
+        let terms: Vec<Arc<Terminal>> = self
+            .map()
+            .values()
+            .filter(|t| {
+                let mut meta = t.meta();
+                let due = meta
+                    .inspected
+                    .is_none_or(|at| at.elapsed() >= INSPECT_EVERY);
+                let wanted = meta.pid != 0 && meta.exit.is_none() && !meta.cwd_reported && due;
+                if wanted {
+                    meta.inspected = Some(std::time::Instant::now());
+                }
+                wanted
+            })
+            .cloned()
+            .collect();
+        for term in terms {
+            match client.inspect(&term.id).await {
+                // Même contrôle que l'OSC 7 : un nom de dossier peut porter des caractères de contrôle.
+                Ok(found) if osc::valid_cwd(&found.cwd) => term.set_cwd(found.cwd, &self.out),
+                Ok(_) => {}
+                Err(e) => tracing::debug!(pty_id = term.id, error = %e, "inspection"),
+            }
+        }
+    }
+
+    pub(crate) async fn attach(
+        &self,
+        conn: &ConnHandle,
+        req: v1::TerminalAttach,
+    ) -> Result<u64, v1::Error> {
+        let term = self
+            .get(&req.terminal_id)
+            .ok_or_else(|| not_found(&req.terminal_id))?;
+        let key = (conn.id, req.stream_id);
+        {
+            let mut streams = lock(&self.streams);
+            if streams.contains_key(&key) {
+                return Err(error(
+                    "stream_in_use",
+                    format!("flux {} déjà ouvert", req.stream_id),
+                ));
+            }
+            streams.insert(key, None);
+        }
+        if req.cols > 0 && req.rows > 0 {
+            term.meta().views.insert(conn.id, size(req.cols, req.rows));
+        }
+        let Some((chunks, base)) = term.attach().await else {
+            lock(&self.streams).remove(&key);
+            return Err(not_found(&req.terminal_id));
+        };
+        let mut streams = lock(&self.streams);
+        // Détaché ou connexion fermée pendant l'attente.
+        let Some(slot) = streams.get_mut(&key) else {
+            return Err(error("detached", "flux arrêté pendant l'attachement"));
+        };
+        let all = self.streams.clone();
+        let conn = conn.clone();
+        // Verrou tenu : la tâche ne peut pas finir avant d'être inscrite.
+        let task = tokio::spawn(async move {
+            frames::push(term, conn, key.1, chunks, base).await;
+            let mut streams = lock(&all);
+            if streams
+                .get(&key)
+                .is_some_and(|t| t.as_ref().is_some_and(|t| t.id() == tokio::task::id()))
+            {
+                streams.remove(&key);
+            }
+        });
+        *slot = Some(task.abort_handle());
+        Ok(key.1)
+    }
+
+    /// Arrête un flux de `conn` ; sans effet s'il n'existe plus.
+    pub(crate) fn detach(&self, conn: &ConnHandle, req: v1::TerminalDetach) {
+        if let Some(Some(task)) = lock(&self.streams).remove(&(conn.id, req.stream_id)) {
+            task.abort();
+        }
+    }
+
+    /// `conn` devient pilote de `term` (jamais la CLI) ; rend la taille à donner au PTY si elle change.
+    fn take_pilot(
+        &self,
+        conn: &ConnHandle,
+        term: &Terminal,
+        view: Option<(u16, u16)>,
+    ) -> Option<(u16, u16)> {
+        if conn.kind == ClientKind::Cli {
+            return None;
+        }
+        let mut meta = term.meta();
+        if let Some(view) = view {
+            meta.views.insert(conn.id, view);
+        }
+        if meta.pilot != Some(conn.id) {
+            meta.pilot = Some(conn.id);
+            if let Some(&(palette, cell)) = lock(&self.clients).get(&conn.id) {
+                term.send(Cmd::Palette(palette, cell));
+            }
+        }
+        let want = *meta.views.get(&conn.id)?;
+        if want == (meta.cols, meta.rows) {
+            return None;
+        }
+        (meta.cols, meta.rows) = want;
+        term.send(Cmd::Resize(want.0, want.1));
+        Some(want)
+    }
+
+    /// Frappe d'un client, dans l'ordre de ses requêtes : appelée par la lectrice de la connexion,
+    /// répond dès que les octets sont en file d'écriture du terminal.
+    pub(crate) fn input(
+        &self,
+        conn: &ConnHandle,
+        id: u64,
+        req: v1::TerminalInput,
+        permit: mpsc::OwnedPermit<Envelope>,
+    ) {
+        let result = self.queue(conn, &req.terminal_id, None, Some(Op::Write(req.data)));
+        permit.send(response(id, done(result)));
+    }
+
+    /// Comme [`Terminals::input`].
+    pub(crate) fn resize(
+        &self,
+        conn: &ConnHandle,
+        id: u64,
+        req: v1::TerminalResize,
+        permit: mpsc::OwnedPermit<Envelope>,
+    ) {
+        let view = size(req.cols, req.rows);
+        let result = self.queue(conn, &req.terminal_id, Some(view), None);
+        permit.send(response(id, done(result)));
+    }
+
+    /// `conn` prend la main (taille de sa vue `view` si donnée) puis `op` part, dans l'ordre, après
+    /// l'éventuel redimensionnement.
+    fn queue(
+        &self,
+        conn: &ConnHandle,
+        id: &str,
+        view: Option<(u16, u16)>,
+        op: Option<Op>,
+    ) -> Result<(), v1::Error> {
+        let term = self.get(id).ok_or_else(|| not_found(id))?;
+        // Plus de PTY pour la recevoir : la frappe serait perdue sans le dire.
+        if op.is_some() && term.meta().exit.is_some() {
+            return Err(error("exited", format!("terminal {id} sorti")));
+        }
+        // Places prises avant tout changement : une file pleine ne laisse rien à moitié fait.
+        let input = match &op {
+            Some(Op::Write(data)) => data.len(),
+            _ => 0,
+        };
+        let permits = term.reserve(2, input)?;
+        let resize = self.take_pilot(conn, &term, view).map(Op::Resize);
+        for (permit, op) in permits.zip(resize.into_iter().chain(op)) {
+            permit.send(op);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn scrollback(
+        &self,
+        req: v1::TerminalScrollback,
+    ) -> Result<Vec<v1::Row>, v1::Error> {
+        let term = self
+            .get(&req.terminal_id)
+            .ok_or_else(|| not_found(&req.terminal_id))?;
+        let start = req.start as usize;
+        let count = (req.count as usize).min(MAX_SCROLLBACK_ROWS);
+        term.scrollback(start..start + count)
+            .await
+            .ok_or_else(|| not_found(&req.terminal_id))
+    }
+
+    pub(crate) async fn kill(&self, req: v1::TerminalKill) -> Result<(), v1::Error> {
+        let id = &req.terminal_id;
+        let term = self.get(id).ok_or_else(|| not_found(id))?;
+        // Noté avant le signal : sa sortie, une fois accusée, l'oubliera (`session::acks`). Déjà
+        // sorti : oublié tout de suite.
+        let exited = {
+            let mut meta = term.meta();
+            meta.kill_requested = true;
+            meta.exit.is_some()
+        };
+        if exited {
+            self.forget(id);
+            return Ok(());
+        }
+        let client = self.host.borrow().clone().ok_or_else(unavailable)?;
+        client.kill(id, 0).await.map_err(pty_host_error)
+    }
+
+    pub(crate) fn set_client_info(&self, conn: &ConnHandle, req: v1::TerminalSetClientInfo) {
+        let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+        let palette = ReplyPalette {
+            foreground: rgb(req.foreground),
+            background: rgb(req.background),
+        };
+        let cell = (
+            req.cell_width.clamp(1, 1000) as u16,
+            req.cell_height.clamp(1, 1000) as u16,
+        );
+        lock(&self.clients).insert(conn.id, (palette, cell));
+        for term in self.map().values() {
+            if term.meta().pilot == Some(conn.id) {
+                term.send(Cmd::Palette(palette, cell));
+            }
+        }
+    }
+
+    /// La connexion `conn` est fermée : plus pilote, plus de vue, plus de flux.
+    pub(crate) fn disconnected(&self, conn: u64) {
+        lock(&self.clients).remove(&conn);
+        lock(&self.streams).retain(|&(c, _), task| {
+            if c == conn
+                && let Some(task) = task
+            {
+                task.abort();
+            }
+            c != conn
+        });
+        for term in self.map().values() {
+            let mut meta = term.meta();
+            meta.views.remove(&conn);
+            if meta.pilot == Some(conn) {
+                meta.pilot = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use nyris_protocol::v1::{envelope, terminal_stream_item};
+    use prost::Message;
+
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// Terminaux sans pty-host (`supervise` non lancé) ; garder l'émetteur rendu.
+    fn bare() -> (Terminals, watch::Sender<Host>) {
+        let (host_tx, host) = watch::channel(None);
+        let (events, _) = broadcast::channel(EVENTS);
+        let terminals = Terminals {
+            map: Mutex::default(),
+            persist: None,
+            host: host.clone(),
+            out: Outputs {
+                events,
+                host,
+                db: None,
+                reap: mpsc::unbounded_channel().0,
+            },
+            clients: Mutex::default(),
+            streams: Arc::default(),
+            integration: None,
+            settings: PathBuf::new(),
+            login_env: watch::channel(LoginEnv::Failed).1,
+            login_deadline: tokio::time::Instant::now(),
+        };
+        (terminals, host_tx)
+    }
+
+    fn add(terminals: &Terminals, id: &str) -> Arc<Terminal> {
+        let out = terminals.out.clone();
+        let emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        let term = Terminal::start(id.into(), String::new(), false, emu, 0, None, out).unwrap();
+        terminals.map().insert(id.into(), term.clone());
+        term
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        timeout(WAIT, async {
+            while !done() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what} : pas vu en {WAIT:?}"));
+    }
+
+    /// Un émulateur qui panique ferme son terminal (sortie au code inconnu) ; les autres continuent.
+    #[tokio::test]
+    async fn panicked_emulator_closes_only_its_terminal() {
+        let home = tempfile::tempdir().unwrap();
+        let db = Arc::new(Mutex::new(
+            crate::db::open(&home.path().join("nyris.db")).unwrap(),
+        ));
+        for id in ["a", "b"] {
+            lock(&db).terminal_insert(id, "", false).unwrap();
+        }
+        let (mut terminals, _host) = bare();
+        terminals.out.db = Some(db.clone());
+        let mut events = terminals.events();
+        let a = add(&terminals, "a");
+        let b = add(&terminals, "b");
+        assert!(a.send(Cmd::Panic));
+        let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
+        let Some(event::Kind::TerminalExited(exited)) = event.kind else {
+            panic!("{event:?}");
+        };
+        assert_eq!((exited.terminal_id.as_str(), exited.code), ("a", None));
+        assert_eq!(a.meta().exit, Some(None));
+        // Noté sorti en base : jamais relu (ni rejoué) au démarrage suivant.
+        let exited: Vec<_> = lock(&db)
+            .terminals()
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.id, r.exited))
+            .collect();
+        assert_eq!(exited, [("a".to_string(), true), ("b".to_string(), false)]);
+        // Ses octets ne sont plus comptés en attente : rien ne les attendra.
+        until("thread de A arrêté", || !a.send(Cmd::Resize(80, 24))).await;
+        accept_bytes(&a, 0, vec![b'x'; 1024 * 1024]);
+        assert_eq!(a.pending(), 0);
+        assert!(a.attach().await.is_none());
+
+        let mut generation = b.generation();
+        accept_bytes(&b, 0, b"vivant".to_vec());
+        timeout(WAIT, generation.changed()).await.unwrap().unwrap();
+        let view = b.view().await.unwrap();
+        let text: String = view.rows[0].runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(text.trim_end(), "vivant");
+        assert!(events.try_recv().is_err(), "une seule sortie publiée");
+    }
+
+    /// Mise à jour synchronisée jamais terminée (`?2026h` sans `?2026l`) : les octets retenus
+    /// s'affichent après 1 s, comme sous xterm.
+    #[tokio::test]
+    async fn pending_sync_update_is_flushed_after_a_second() {
+        let (terminals, _host) = bare();
+        let term = add(&terminals, "s");
+        let start = std::time::Instant::now();
+        accept_bytes(&term, 0, b"\x1b[?2026hretenu".to_vec());
+        let text = |view: &session::View| -> String {
+            view.rows[0].runs.iter().map(|r| r.text.as_str()).collect()
+        };
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(text(&term.view().await.unwrap()).trim_end(), "");
+        let mut generation = term.generation();
+        while text(&term.view().await.unwrap()).trim_end() != "retenu" {
+            timeout(WAIT, generation.changed()).await.unwrap().unwrap();
+        }
+        assert!(
+            start.elapsed() >= Duration::from_millis(950),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// Une séquence sans fin (OSC jamais terminé) ne laisse jamais de point sûr : au-delà de 10 Mio
+    /// de journal, elle est abandonnée et le point de reprise vide le journal. Le disque reste borné.
+    #[tokio::test]
+    async fn endless_sequence_is_cut_to_bound_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (terminals, _host) = bare();
+        let store = Store::create(dir.path().join("t")).unwrap();
+        let emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        let out = terminals.out.clone();
+        let term =
+            Terminal::start("t".into(), String::new(), false, emu, 0, Some(store), out).unwrap();
+        accept_bytes(&term, 0, b"\x1b]0;".to_vec());
+        let mut offset = 4;
+        for _ in 0..(12 << 20) / 65536 {
+            accept_bytes(&term, offset, vec![b'x'; 65536]);
+            offset += 65536;
+        }
+        until("octets traités", || term.pending() == 0).await;
+        let journal = std::fs::metadata(dir.path().join("t/journal.bin"))
+            .unwrap()
+            .len();
+        assert!(journal < 3 << 20, "journal de {journal} octets");
+        let checkpoint = std::fs::read(dir.path().join("t/checkpoint.bin")).unwrap();
+        let at = u64::from_le_bytes(checkpoint[..8].try_into().unwrap());
+        assert!(at >= 10 << 20, "point de reprise à {at}");
+    }
+
+    /// Terminaux persistés dans un dossier temporaire, sans pty-host.
+    fn persisted(home: &std::path::Path) -> (Terminals, Arc<Mutex<Db>>, PathBuf) {
+        let db = Arc::new(Mutex::new(crate::db::open(&home.join("nyris.db")).unwrap()));
+        let dir = home.join("terminals");
+        let (mut terminals, _host) = bare();
+        terminals.persist = Some(Persist {
+            db: db.clone(),
+            dir: dir.clone(),
+        });
+        terminals.out.db = Some(db.clone());
+        (terminals, db, dir)
+    }
+
+    /// Un terminal connu en base : point de reprise « avant-<id> » à l'offset 100, puis `data` au journal.
+    fn seed(db: &Mutex<Db>, dir: &std::path::Path, data: &[u8]) -> String {
+        let id = uuid::Uuid::now_v7().to_string();
+        lock(db).terminal_insert(&id, "", false).unwrap();
+        let at = dir.join(&id);
+        crate::private::dir(&at).unwrap();
+        let mut emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        emu.feed(format!("avant-{id} ").as_bytes());
+        checkpoint::write(&at, &emu.snapshot().encode(), 100, 0).unwrap();
+        let path = at.join(journal::FILE);
+        let mut journal = journal::Journal::open(&path, 0, 0).unwrap();
+        journal.data(100, data).unwrap();
+        id
+    }
+
+    async fn screen(terminals: &Terminals, id: &str) -> String {
+        let term = terminals.map().get(id).cloned().unwrap();
+        let view = term.view().await.unwrap();
+        let rows: Vec<String> = view
+            .rows
+            .iter()
+            .map(|r| r.runs.iter().map(|r| r.text.as_str()).collect())
+            .collect();
+        rows.join("\n")
+    }
+
+    /// Contenu de chaque fichier de `dir`, par nom.
+    fn files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Un journal dont la relecture panique, ou un point de reprise illisible, ne coûte que son
+    /// terminal : le démon démarre, l'autre terminal est restauré, le dossier fautif est mis en
+    /// quarantaine (intact), et le terminal repart de son point de reprise s'il se lit, avec une ligne
+    /// qui le dit.
+    #[tokio::test]
+    async fn poisoned_journal_is_quarantined() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let sain = seed(&db, &dir, b"sain");
+        let poison = seed(&db, &dir, restore::POISON);
+        let illisible = seed(&db, &dir, b"jamais relu");
+        let mut garbage = vec![0; 16];
+        garbage.extend_from_slice(&[0xff; 64]);
+        std::fs::write(dir.join(&illisible).join(checkpoint::FILE), &garbage).unwrap();
+        let before = files(&dir.join(&illisible));
+        terminals.restore_all();
+
+        let sain_screen = screen(&terminals, &sain).await;
+        assert!(
+            sain_screen.contains(&format!("avant-{sain} sain")),
+            "{sain_screen}"
+        );
+        let poison_screen = screen(&terminals, &poison).await;
+        assert!(
+            poison_screen.contains(&format!("avant-{poison}")),
+            "{poison_screen}"
+        );
+        assert!(
+            poison_screen.contains("Historique illisible"),
+            "{poison_screen}"
+        );
+        let illisible_screen = screen(&terminals, &illisible).await;
+        assert!(
+            illisible_screen.contains("Historique illisible"),
+            "{illisible_screen}"
+        );
+        assert!(
+            !illisible_screen.contains("jamais relu"),
+            "{illisible_screen}"
+        );
+
+        let quarantined = |id: &str| -> PathBuf {
+            let found: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(&format!("{id}.quarantine-")))
+                .collect();
+            assert_eq!(found.len(), 1, "{found:?}");
+            dir.join(&found[0])
+        };
+        let kept = std::fs::read(quarantined(&poison).join(journal::FILE)).unwrap();
+        assert!(kept.ends_with(restore::POISON));
+        assert_eq!(files(&quarantined(&illisible)), before);
+        // Dossiers neufs : le prochain démarrage ne relit plus le poison.
+        for id in [&poison, &illisible] {
+            assert!(dir.join(id).join(checkpoint::FILE).exists());
+            let journal = std::fs::metadata(dir.join(id).join(journal::FILE)).unwrap();
+            assert_eq!(journal.len(), 0);
+        }
+    }
+
+    /// Quarantaine impossible (renommage refusé) : le dossier fautif reste intact, octet pour octet, et
+    /// le terminal tourne sans persistance.
+    #[tokio::test]
+    async fn failed_quarantine_leaves_files_untouched() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let poison = seed(&db, &dir, restore::POISON);
+        let before = files(&dir.join(&poison));
+        restore::QUARANTINE_FAILS.set(true);
+        terminals.restore_all();
+        restore::QUARANTINE_FAILS.set(false);
+        let screen = screen(&terminals, &poison).await;
+        assert!(screen.contains("Historique illisible"), "{screen}");
+        let term = terminals.map().get(&poison).cloned().unwrap();
+        accept_bytes(&term, 100, b"apres".to_vec());
+        until("octets traités", || term.pending() == 0).await;
+        assert_eq!(files(&dir.join(&poison)), before);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// Point de reprise après 60 s d'activité (300 ms en test), sans attendre 5 Mio de journal.
+    #[tokio::test]
+    async fn idle_activity_is_checkpointed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (terminals, _host) = bare();
+        let store = Store::create(dir.path().join("t")).unwrap();
+        let emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        let out = terminals.out.clone();
+        let term =
+            Terminal::start("t".into(), String::new(), false, emu, 0, Some(store), out).unwrap();
+        let offset = || {
+            let checkpoint = std::fs::read(dir.path().join("t").join(checkpoint::FILE)).unwrap();
+            u64::from_le_bytes(checkpoint[..8].try_into().unwrap())
+        };
+        until("point de reprise initial", || {
+            dir.path().join("t").join(checkpoint::FILE).exists()
+        })
+        .await;
+        accept_bytes(&term, 0, b"abc".to_vec());
+        until("point de reprise à 3", || offset() == 3).await;
+        // Le journal est vidé juste après le renommage du point de reprise : attendu, pas lu aussitôt.
+        let journal = || {
+            std::fs::metadata(dir.path().join("t").join(journal::FILE))
+                .unwrap()
+                .len()
+        };
+        until("journal vidé", || journal() == 0).await;
+    }
+
+    /// Client bloqué pendant un flot de repères (A, B, C, D, OSC 7) sur plusieurs terminaux : sa file
+    /// déborde (`Lagged`), mais la sortie d'un terminal, publiée au milieu, lui arrive quand même.
+    #[tokio::test]
+    async fn exit_survives_lagged_events() {
+        use nyris_protocol::v1::envelope::Kind;
+        let (terminals, _host) = bare();
+        let terminals = Arc::new(terminals);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let conn = crate::server::ConnHandle {
+            tx,
+            id: 1,
+            kind: v1::ClientKind::Desktop,
+        };
+        let pusher = tokio::spawn(crate::server::push_events(
+            conn,
+            terminals.events(),
+            terminals.clone(),
+        ));
+        let terms: Vec<_> = (0..8).map(|i| add(&terminals, &format!("t{i}"))).collect();
+        let mut offsets = [0u64; 8];
+        let start = std::time::Instant::now();
+        let mut round = 0;
+        while start.elapsed() < Duration::from_millis(1500) {
+            for (term, offset) in terms.iter().zip(&mut offsets) {
+                let data = format!(
+                    "\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;{round}\x07\x1b]7;file://localhost/C:/r{round}\x07"
+                )
+                .into_bytes();
+                let len = data.len() as u64;
+                accept_bytes(term, *offset, data);
+                *offset += len;
+            }
+            if round == 5 {
+                terms[3].send(Cmd::Exited(Some(7)));
+            }
+            round += 1;
+            sleep(Duration::from_millis(10)).await;
+        }
+        let (mut received, mut exited) = (0, false);
+        while let Ok(Some(envelope)) = timeout(Duration::from_millis(500), rx.recv()).await {
+            received += 1;
+            if let Some(Kind::Event(v1::Event {
+                kind: Some(event::Kind::TerminalExited(e)),
+            })) = envelope.kind
+            {
+                assert_eq!((e.terminal_id.as_str(), e.code), ("t3", Some(7)));
+                exited = true;
+            }
+        }
+        pusher.abort();
+        assert!(exited, "sortie perdue ({received} événements reçus)");
+    }
+
+    /// Un premier repère part aussitôt (moins de 100 ms), puis le thread du terminal se repose : aucune
+    /// échéance ne reste dans le passé à le faire tourner.
+    #[tokio::test]
+    async fn first_mark_is_published_promptly_then_idle() {
+        let (terminals, _host) = bare();
+        let mut events = terminals.events();
+        let term = add(&terminals, "m");
+        accept_bytes(&term, 0, b"\x1b]133;A\x07".to_vec());
+        let event = timeout(Duration::from_millis(100), events.recv())
+            .await
+            .expect("repère pas publié en 100 ms")
+            .unwrap();
+        assert!(
+            matches!(&event.kind, Some(event::Kind::TerminalCommand(c))
+                if c.phase() == v1::CommandPhase::Prompt),
+            "{event:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+        let before = term.meta().loops;
+        sleep(Duration::from_millis(500)).await;
+        let loops = term.meta().loops;
+        assert!(
+            loops - before <= 3,
+            "{} tours de boucle au repos en 500 ms",
+            loops - before
+        );
+        // Depuis le lancement : quelques tours (octets, lecture, échéance), jamais une rafale.
+        assert!(loops <= 10, "{loops} tours de boucle en tout");
+    }
+
+    /// Un programme qui écrit 100 000 OSC 7 en boucle : le dossier suit aussitôt en mémoire, mais seuls
+    /// quelques événements et écritures en base partent, et une sortie publiée pendant ce temps arrive.
+    #[tokio::test]
+    async fn osc_flood_is_coalesced() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, _dir) = persisted(home.path());
+        let id = uuid::Uuid::now_v7().to_string();
+        lock(&db).terminal_insert(&id, "", false).unwrap();
+        let mut events = terminals.events();
+        let term = add(&terminals, &id);
+        let writes = || session::CWD_WRITES.load(Ordering::SeqCst);
+        let writes_before = writes();
+        let start = std::time::Instant::now();
+        let (mut data, mut offset) = (Vec::new(), 0u64);
+        for i in 0..100_000 {
+            let mark = format!("\x1b]7;file://localhost/C:/flood{}\x07", i % 2);
+            data.extend_from_slice(mark.as_bytes());
+            if data.len() >= 65536 || i == 99_999 {
+                let chunk = std::mem::take(&mut data);
+                let len = chunk.len() as u64;
+                accept_bytes(&term, offset, chunk);
+                offset += len;
+            }
+            if i == 50_000 {
+                term.send(Cmd::Exited(Some(0)));
+            }
+        }
+        until("octets traités", || term.pending() == 0).await;
+        let elapsed = start.elapsed();
+        let want = if cfg!(windows) {
+            "C:/flood1"
+        } else {
+            "/C:/flood1"
+        };
+        assert_eq!(term.meta().cwd, want);
+        // Dernier état publié puis écrit en base à leur échéance.
+        until("base à jour", || {
+            lock(&db).terminals().unwrap()[0].cwd == want
+        })
+        .await;
+        let (mut cwds, mut exited) = (0, false);
+        loop {
+            match events.try_recv() {
+                Ok(v1::Event {
+                    kind: Some(event::Kind::TerminalCwd(_)),
+                }) => cwds += 1,
+                Ok(v1::Event {
+                    kind: Some(event::Kind::TerminalExited(_)),
+                }) => exited = true,
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert!(exited, "sortie perdue");
+        let budget = elapsed.as_millis() as usize / 50 + 3;
+        assert!(
+            cwds <= budget && cwds < 100,
+            "{cwds} événements en {elapsed:?}"
+        );
+        let written = writes() - writes_before;
+        let budget = elapsed.as_secs() as usize + 3;
+        assert!(written <= budget, "{written} écritures en {elapsed:?}");
+    }
+
+    /// `Exit` lu derrière un flot d'octets : `TerminalExited` (et la sortie en base) ne part qu'une fois
+    /// tous les octets d'avant traités.
+    #[tokio::test]
+    async fn exit_waits_for_queued_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, _dir) = persisted(home.path());
+        let id = uuid::Uuid::now_v7().to_string();
+        lock(&db).terminal_insert(&id, "", false).unwrap();
+        let mut events = terminals.events();
+        let term = add(&terminals, &id);
+        for i in 0..128 {
+            accept_bytes(&term, i * 65536, vec![b'x'; 65536]);
+        }
+        assert!(term.send(Cmd::Exited(Some(0))));
+        loop {
+            let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
+            if let Some(event::Kind::TerminalExited(_)) = event.kind {
+                break;
+            }
+        }
+        assert_eq!(term.pending(), 0, "sortie publiée avant les octets en file");
+        assert!(lock(&db).terminals().unwrap()[0].exited);
+    }
+
+    /// Oublier un terminal dont le thread est déjà arrêté (panne) supprime quand même son dossier.
+    #[tokio::test]
+    async fn forget_after_panic_removes_the_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let id = seed(&db, &dir, b"x");
+        terminals.restore_all();
+        let term = terminals.map().get(&id).cloned().unwrap();
+        assert!(term.send(Cmd::Panic));
+        until("thread arrêté", || !term.send(Cmd::Wake)).await;
+        assert!(dir.join(&id).exists());
+        terminals.forget(&id);
+        assert!(!dir.join(&id).exists());
+        assert!(dir.exists());
+    }
+
+    /// Se réattacher dix fois (`TerminalDetach` entre deux) laisse une seule tâche de flux ; oublier
+    /// le terminal finit ce flux par `end`.
+    #[tokio::test]
+    async fn reattach_leaves_one_push_task() {
+        let live = || frames::tests::LIVE.load(Ordering::SeqCst);
+        let (terminals, _host) = bare();
+        add(&terminals, "t");
+        let (tx, mut rx) = mpsc::channel(64);
+        let conn = ConnHandle {
+            tx,
+            id: 1,
+            kind: ClientKind::Desktop,
+        };
+        for stream_id in 1..=10 {
+            if stream_id > 1 {
+                let previous = v1::TerminalDetach {
+                    stream_id: stream_id - 1,
+                };
+                terminals.detach(&conn, previous);
+            }
+            let attach = v1::TerminalAttach {
+                terminal_id: "t".into(),
+                cols: 80,
+                rows: 24,
+                stream_id,
+            };
+            assert_eq!(terminals.attach(&conn, attach).await.unwrap(), stream_id);
+        }
+        until("une seule tâche de flux", || live() == 1).await;
+        assert_eq!(lock(&terminals.streams).len(), 1);
+
+        terminals.forget("t");
+        until("plus de tâche de flux", || live() == 0).await;
+        assert!(lock(&terminals.streams).is_empty());
+        let mut last = None;
+        while let Ok(envelope) = rx.try_recv() {
+            if let Some(envelope::Kind::StreamData(data)) = envelope.kind {
+                last = Some(data);
+            }
+        }
+        let last = last.unwrap();
+        let item = v1::TerminalStreamItem::decode(last.data.as_slice()).unwrap();
+        assert_eq!(last.stream_id, 10);
+        assert!(matches!(
+            item.kind,
+            Some(terminal_stream_item::Kind::End(_))
+        ));
+    }
+}

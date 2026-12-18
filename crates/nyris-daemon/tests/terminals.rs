@@ -1,0 +1,902 @@
+//! Terminaux du démon de bout en bout : vrai pty-host lancé par le test (tué par son PID), vrai démon
+//! (arrêté à la fin), vrais shells. Les clients tiennent un écran à partir de l'instantané et des
+//! images, comme le ferait l'application.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use nyris_protocol::v1::{self, ClientKind};
+use nyris_runtime::Paths;
+use nyris_runtime::client::{
+    Connection, TerminalStream, TerminalUpdate, connect, ensure_daemon_with,
+};
+use tokio::sync::broadcast;
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(15);
+/// `TermMode::ALT_SCREEN` d'alacritty.
+const ALT_SCREEN: u32 = 1 << 12;
+#[cfg(windows)]
+const ENTER: &str = "\r\n";
+#[cfg(unix)]
+const ENTER: &str = "\n";
+
+/// Dossier temporaire, pty-host lancé par le test et démon ; démon arrêté, puis pty-host tué par son
+/// PID (ses shells reçoivent SIGHUP), à la destruction.
+struct Home {
+    paths: Paths,
+    _host: common::Proc,
+    _dir: tempfile::TempDir,
+}
+
+impl Home {
+    async fn new() -> Home {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().to_path_buf()).unwrap();
+        let host = common::launch_host(&paths).await;
+        Home {
+            paths,
+            _host: host,
+            _dir: dir,
+        }
+    }
+
+    async fn client(&self, kind: ClientKind) -> Connection {
+        ensure_daemon_with(&self.paths, kind, common::daemon_bin())
+            .await
+            .unwrap()
+    }
+
+    async fn desktop(&self) -> Connection {
+        self.client(ClientKind::Desktop).await
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let paths = self.paths.clone();
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    if let Ok(conn) = connect(&paths, ClientKind::Cli).await {
+                        let _ = conn.shutdown().await;
+                    }
+                });
+        })
+        .join();
+    }
+}
+
+fn create(argv: &[&str], cols: u32, rows: u32) -> v1::TerminalCreate {
+    v1::TerminalCreate {
+        argv: argv.iter().map(|&a| a.into()).collect(),
+        cols,
+        rows,
+        ..Default::default()
+    }
+}
+
+/// Shell interactif.
+fn shell() -> v1::TerminalCreate {
+    if cfg!(windows) {
+        create(&["cmd", "/d"], 80, 24)
+    } else {
+        create(&["sh"], 80, 24)
+    }
+}
+
+fn line(text: &str) -> Vec<u8> {
+    format!("{text}{ENTER}").into_bytes()
+}
+
+fn row_text(row: &v1::Row) -> String {
+    row.runs.iter().map(|r| r.text.as_str()).collect()
+}
+
+/// Écran d'un client, tenu à partir de l'instantané et des images (règles de `Frame`).
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Screen {
+    cols: u32,
+    rows: Vec<String>,
+    cursor: (u32, u32),
+    modes: u32,
+    title: Option<String>,
+}
+
+impl Screen {
+    fn apply(&mut self, update: TerminalUpdate) {
+        match update {
+            TerminalUpdate::Snapshot(s) => {
+                let s = *s;
+                let grid = if s.modes & ALT_SCREEN != 0 {
+                    s.alt
+                } else {
+                    s.primary
+                };
+                let grid = grid.unwrap_or_default();
+                self.cols = s.cols;
+                self.rows = vec![String::new(); s.rows as usize];
+                for (i, row) in grid.rows.iter().enumerate() {
+                    self.rows[i] = row_text(row);
+                }
+                let c = grid.cursor.unwrap_or_default();
+                self.cursor = (c.line, c.col);
+                self.modes = s.modes;
+                self.title = s.title;
+            }
+            TerminalUpdate::Frame(f) => {
+                self.cols = f.cols;
+                self.rows.resize(f.lines as usize, String::new());
+                if !f.history_reset {
+                    let n = (f.scrolled_into_history as usize).min(self.rows.len());
+                    self.rows.drain(..n);
+                    self.rows.resize(f.lines as usize, String::new());
+                }
+                for r in &f.rows {
+                    self.rows[r.index as usize] = r.row.as_ref().map(row_text).unwrap_or_default();
+                }
+                let c = f.cursor.unwrap_or_default();
+                self.cursor = (c.line, c.col);
+                self.modes = f.modes;
+                if let Some(title) = f.title {
+                    self.title = (!title.is_empty()).then_some(title);
+                }
+            }
+        }
+    }
+
+    /// Une ligne de l'écran vaut exactement `text` (espaces de fin ignorés).
+    fn has_line(&self, text: &str) -> bool {
+        self.rows.iter().any(|r| r.trim_end() == text)
+    }
+
+    /// Une ligne de l'écran contient `text` (l'invite peut la précéder).
+    #[cfg(unix)]
+    fn contains(&self, text: &str) -> bool {
+        self.rows.iter().any(|r| r.contains(text))
+    }
+}
+
+/// Client attaché : son flux et son écran.
+struct View {
+    stream: TerminalStream,
+    screen: Screen,
+}
+
+impl View {
+    async fn attach(conn: &Connection, id: &str, cols: u16, rows: u16) -> View {
+        let mut stream = conn.terminal_attach(id, cols, rows).await.unwrap();
+        let mut screen = Screen::default();
+        match timeout(WAIT, stream.next()).await.unwrap() {
+            Some(u @ TerminalUpdate::Snapshot(_)) => screen.apply(u),
+            other => panic!("instantané attendu en premier : {other:?}"),
+        }
+        View { stream, screen }
+    }
+
+    /// Applique les images jusqu'à ce que `done` soit vrai.
+    async fn until(&mut self, what: &str, done: impl Fn(&Screen) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done(&self.screen) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match timeout(left, self.stream.next()).await {
+                Ok(Some(u @ TerminalUpdate::Frame(_))) => self.screen.apply(u),
+                Ok(other) => panic!("image attendue ({what}) : {other:?}"),
+                Err(_) => panic!("{what} : pas vu en {WAIT:?}, écran :\n{:#?}", self.screen),
+            }
+        }
+    }
+
+    async fn until_line(&mut self, text: &str) {
+        self.until(text, |s| s.has_line(text)).await;
+    }
+
+    /// Le flux finit (`None`) avant `WAIT`, images éventuelles comprises.
+    async fn ended(&mut self) {
+        timeout(WAIT, async {
+            while let Some(update) = self.stream.next().await {
+                self.screen.apply(update);
+            }
+        })
+        .await
+        .expect("flux toujours ouvert");
+    }
+
+    /// Applique les images reçues pendant `quiet` sans nouvelle.
+    #[cfg(unix)]
+    async fn settle(&mut self, quiet: Duration) {
+        while let Ok(update) = timeout(quiet, self.stream.next()).await {
+            self.screen.apply(update.expect("flux fermé"));
+        }
+    }
+}
+
+/// Attend l'invite du shell `id` (dernière ligne non vide finissant par `$`, `#`, `%` ou `>`) : une
+/// frappe envoyée avant serait renvoyée en écho avant elle, et sa sortie partagerait la ligne de
+/// l'invite (`$ hello`). Attachement sans taille : ne compte pas comme une vue.
+async fn ready(conn: &Connection, id: &str) {
+    let mut view = View::attach(conn, id, 0, 0).await;
+    view.until("invite", |s| {
+        s.rows
+            .iter()
+            .map(|r| r.trim_end())
+            .rfind(|r| !r.is_empty())
+            .is_some_and(|r| r.ends_with(['$', '#', '%', '>']))
+    })
+    .await;
+}
+
+async fn wait_exit(events: &mut broadcast::Receiver<v1::Event>, id: &str) -> Option<i32> {
+    timeout(WAIT, async {
+        loop {
+            if let Some(v1::event::Kind::TerminalExited(e)) = events.recv().await.unwrap().kind
+                && e.terminal_id == id
+            {
+                return e.code;
+            }
+        }
+    })
+    .await
+    .expect("TerminalExited attendu")
+}
+
+#[tokio::test]
+async fn create_attach_echo() {
+    let home = Home::new().await;
+    let conn = home.desktop().await;
+    let id = conn.terminal_create(shell()).await.unwrap();
+    ready(&conn, &id).await;
+    let mut view = View::attach(&conn, &id, 80, 24).await;
+    conn.terminal_input(&id, &line("echo hello")).await.unwrap();
+    view.until_line("hello").await;
+    let listed = conn.terminal_list().await.unwrap();
+    let info = listed.iter().find(|t| t.terminal_id == id).unwrap();
+    assert!(!info.exited && info.pid != 0, "{info:?}");
+    conn.terminal_kill(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn exit_event_and_code() {
+    let home = Home::new().await;
+    let conn = home.desktop().await;
+    let mut events = conn.events();
+    let argv: &[&str] = if cfg!(windows) {
+        &["cmd", "/d", "/c", "exit 3"]
+    } else {
+        &["sh", "-c", "exit 3"]
+    };
+    let id = conn.terminal_create(create(argv, 80, 24)).await.unwrap();
+    assert_eq!(wait_exit(&mut events, &id).await, Some(3));
+    let listed = conn.terminal_list().await.unwrap();
+    let info = listed.iter().find(|t| t.terminal_id == id).unwrap();
+    assert!(info.exited, "{info:?}");
+    assert_eq!(info.exit_code, Some(3));
+    // Déjà sorti : `kill` l'oublie.
+    conn.terminal_kill(&id).await.unwrap();
+    let listed = conn.terminal_list().await.unwrap();
+    assert!(listed.iter().all(|t| t.terminal_id != id), "{listed:?}");
+}
+
+#[tokio::test]
+async fn input_to_unknown_terminal_is_not_found() {
+    let home = Home::new().await;
+    let conn = home.desktop().await;
+    let err = conn.terminal_input("inconnu", b"x").await.unwrap_err();
+    assert!(err.to_string().contains("not_found"), "{err}");
+}
+
+/// Un terminal sorti reste visible (dernier écran) ; l'oublier finit les flux attachés.
+#[tokio::test]
+async fn attach_to_exited_then_forget_ends_stream() {
+    let home = Home::new().await;
+    let conn = home.desktop().await;
+    let mut events = conn.events();
+    let argv: &[&str] = if cfg!(windows) {
+        &["cmd", "/d", "/c", "echo dernier& exit 3"]
+    } else {
+        &["sh", "-c", "echo dernier; exit 3"]
+    };
+    let id = conn.terminal_create(create(argv, 80, 24)).await.unwrap();
+    assert_eq!(wait_exit(&mut events, &id).await, Some(3));
+    let mut view = View::attach(&conn, &id, 80, 24).await;
+    // Dernière sortie de ConPTY à la fin du processus : pas vérifiée ici sous Windows.
+    if cfg!(unix) {
+        assert!(view.screen.has_line("dernier"), "{:#?}", view.screen);
+    }
+    conn.terminal_kill(&id).await.unwrap();
+    view.ended().await;
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+
+    /// Deux connexions sur le même terminal voient la même grille, et la même qu'un nouvel
+    /// instantané.
+    #[tokio::test]
+    async fn two_clients_same_grid() {
+        let home = Home::new().await;
+        let a = home.desktop().await;
+        let b = home.desktop().await;
+        let id = a.terminal_create(shell()).await.unwrap();
+        ready(&a, &id).await;
+        let mut va = View::attach(&a, &id, 80, 24).await;
+        let mut vb = View::attach(&b, &id, 80, 24).await;
+        a.terminal_input(
+            &id,
+            &line("seq 1 60; printf '\\033[1;31mrouge\\033[0m\\n'; echo fin-$((1+1))"),
+        )
+        .await
+        .unwrap();
+        va.until_line("fin-2").await;
+        vb.until_line("fin-2").await;
+        va.settle(Duration::from_millis(300)).await;
+        vb.settle(Duration::from_millis(300)).await;
+        assert_eq!(va.screen, vb.screen);
+        assert!(va.screen.has_line("60") && va.screen.has_line("rouge"));
+        let fresh = View::attach(&b, &id, 80, 24).await;
+        assert_eq!(fresh.screen, va.screen);
+
+        // Écran alternatif et zone de défilement (DECSTBM) : seules les lignes 3 à 8 défilent.
+        a.terminal_input(
+            &id,
+            &line(
+                "printf '\\033[?1049h\\033[H\\033[2Jhaut\\033[3;8r\\033[3;1H'; seq 1 20; \
+                 printf '\\033[r\\033[20;1H'; echo alt-$((1+1))",
+            ),
+        )
+        .await
+        .unwrap();
+        va.until_line("alt-2").await;
+        vb.until_line("alt-2").await;
+        va.settle(Duration::from_millis(300)).await;
+        vb.settle(Duration::from_millis(300)).await;
+        assert_eq!(va.screen, vb.screen);
+        assert!(va.screen.modes & ALT_SCREEN != 0);
+        // La zone (6 lignes) garde 16 à 20 puis la ligne vide du dernier saut ; « haut » reste.
+        assert_eq!(va.screen.rows[0].trim_end(), "haut");
+        let zone: Vec<&str> = va.screen.rows[2..8].iter().map(|r| r.trim_end()).collect();
+        assert_eq!(zone, ["16", "17", "18", "19", "20", ""]);
+        assert_eq!(va.screen.rows[19].trim_end(), "alt-2");
+        let fresh = View::attach(&b, &id, 80, 24).await;
+        assert_eq!(fresh.screen, va.screen);
+
+        a.terminal_input(&id, &line("printf '\\033[?1049l'; echo out-$((1+1))"))
+            .await
+            .unwrap();
+        va.until_line("out-2").await;
+        vb.until_line("out-2").await;
+        va.settle(Duration::from_millis(300)).await;
+        vb.settle(Duration::from_millis(300)).await;
+        assert_eq!(va.screen, vb.screen);
+        assert!(va.screen.modes & ALT_SCREEN == 0 && va.screen.has_line("60"));
+        let fresh = View::attach(&b, &id, 80, 24).await;
+        assert_eq!(fresh.screen, va.screen);
+    }
+
+    #[tokio::test]
+    async fn only_pilot_resizes() {
+        let home = Home::new().await;
+        let a = home.desktop().await;
+        let b = home.desktop().await;
+        let cli = home.client(ClientKind::Cli).await;
+        let id = a.terminal_create(shell()).await.unwrap();
+        ready(&a, &id).await;
+        let mut va = View::attach(&a, &id, 80, 24).await;
+        // B s'attache avec une autre taille : il n'est pas pilote, rien ne change.
+        let mut vb = View::attach(&b, &id, 100, 30).await;
+        assert_eq!((vb.screen.cols, vb.screen.rows.len()), (80, 24));
+        // Marqueur : la ligne tapée (`SZ:$(stty size)`) ne peut pas passer pour la réponse.
+        let size = || line("echo SZ:$(stty size)");
+        a.terminal_input(&id, &size()).await.unwrap();
+        va.until("SZ:24 80", |s| s.contains("SZ:24 80")).await;
+        // B tape : il devient pilote, sa taille s'applique.
+        b.terminal_input(&id, &size()).await.unwrap();
+        vb.until("SZ:30 100", |s| s.contains("SZ:30 100")).await;
+        va.until("taille de B", |s| (s.cols, s.rows.len()) == (100, 30))
+            .await;
+        // La CLI ne redimensionne jamais, même en tapant ou en le demandant.
+        let mut vc = View::attach(&cli, &id, 120, 40).await;
+        cli.terminal_resize(&id, 120, 40).await.unwrap();
+        cli.terminal_input(&id, &line("clear; echo SZ:$(stty size)"))
+            .await
+            .unwrap();
+        vc.until("SZ:30 100 après clear", |s| {
+            s.contains("SZ:30 100") && !s.contains("SZ:24 80")
+        })
+        .await;
+        assert_eq!((vc.screen.cols, vc.screen.rows.len()), (100, 30));
+        // A reprend la main par un redimensionnement.
+        a.terminal_resize(&id, 90, 20).await.unwrap();
+        a.terminal_input(&id, &size()).await.unwrap();
+        va.until("SZ:20 90", |s| s.contains("SZ:20 90")).await;
+    }
+
+    #[tokio::test]
+    async fn scrollback_on_demand() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let mut view = View::attach(&conn, &id, 80, 24).await;
+        conn.terminal_input(&id, &line("seq 1 300; echo fin-$((1+1))"))
+            .await
+            .unwrap();
+        view.until_line("fin-2").await;
+        view.settle(Duration::from_millis(300)).await;
+        let history = conn.terminal_scrollback(&id, 0, 1000).await.unwrap();
+        assert!(
+            (250..=500).contains(&history.len()),
+            "{} lignes",
+            history.len()
+        );
+        // Historique (du plus ancien au plus récent) puis écran : 1 à 300 d'affilée.
+        let mut all: Vec<String> = history.iter().rev().map(row_text).collect();
+        all.extend(view.screen.rows.iter().cloned());
+        let start = all.iter().position(|l| l.trim_end() == "1").unwrap();
+        for (n, l) in (1..=300).zip(&all[start..]) {
+            assert_eq!(l.trim_end(), n.to_string());
+        }
+        // Une plage plus loin : la suivante.
+        let next = conn.terminal_scrollback(&id, 10, 5).await.unwrap();
+        assert_eq!(next, history[10..15]);
+    }
+
+    /// `yes` pendant 3 s : le démon répond vite, sa mémoire reste bornée, les images se suivent.
+    #[tokio::test]
+    async fn flood_keeps_daemon_responsive() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let pid = conn.status().await.unwrap().pid;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let mut view = View::attach(&conn, &id, 80, 24).await;
+        let reader = tokio::spawn(async move {
+            let start = Instant::now();
+            let mut frames = 0u64;
+            let mut last_seq = None;
+            loop {
+                match view.stream.next().await {
+                    Some(TerminalUpdate::Frame(f)) => {
+                        if let Some(last) = last_seq {
+                            assert_eq!(f.seq, last + 1, "trou de séquence");
+                        }
+                        last_seq = Some(f.seq);
+                        frames += 1;
+                        view.screen.apply(TerminalUpdate::Frame(f));
+                        if view.screen.has_line("fin-2") {
+                            return (frames, start.elapsed(), view);
+                        }
+                    }
+                    other => panic!("flux interrompu : {other:?}"),
+                }
+            }
+        });
+        let rss = || {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "rss=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let before = rss();
+        conn.terminal_input(&id, &line("yes")).await.unwrap();
+        let start = Instant::now();
+        let mut worst = Duration::ZERO;
+        let mut at_1s = None;
+        while start.elapsed() < Duration::from_secs(3) {
+            let t = Instant::now();
+            timeout(Duration::from_secs(2), conn.status())
+                .await
+                .expect("status sans réponse")
+                .unwrap();
+            worst = worst.max(t.elapsed());
+            if at_1s.is_none() && start.elapsed() >= Duration::from_secs(1) {
+                at_1s = Some(rss());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let at_3s = rss();
+        conn.terminal_input(&id, b"\x03").await.unwrap();
+        let stopped = Instant::now();
+        let mut reader = reader;
+        let (frames, streamed, mut view) = loop {
+            // Une frappe arrivée avant que le TTY ait traité Ctrl-C est jetée avec son entrée
+            // (pas de NOFLSH) : retaper jusqu'à la voir, dans la limite de `WAIT`.
+            conn.terminal_input(&id, &line("echo fin-$((1+1))"))
+                .await
+                .unwrap();
+            match timeout(Duration::from_secs(1), &mut reader).await {
+                Ok(done) => break done.unwrap(),
+                Err(_) => assert!(stopped.elapsed() < WAIT, "fin du flot pas vue"),
+            }
+        };
+        let caught_up = stopped.elapsed();
+        let at_1s = at_1s.unwrap();
+        eprintln!(
+            "flot : status au pire {worst:?}, RSS {before} Kio avant, {at_1s} Kio à 1 s, \
+             {at_3s} Kio à 3 s, {frames} images en {streamed:?}, fin vue {caught_up:?} après Ctrl-C"
+        );
+        assert!(worst < Duration::from_millis(200), "status : {worst:?}");
+        assert!(at_3s < 256 * 1024, "RSS {at_3s} Kio");
+        assert!(at_3s < at_1s + 64 * 1024, "RSS {at_1s} → {at_3s} Kio");
+        // Au plus une image toutes les 8 ms.
+        assert!(
+            frames as u128 <= streamed.as_millis() / 8 + 2,
+            "{frames} images en {streamed:?}"
+        );
+        // Après le flot, l'écran tenu par les images est celui d'un nouvel instantané.
+        view.settle(Duration::from_millis(300)).await;
+        let fresh = View::attach(&conn, &id, 80, 24).await;
+        assert_eq!(fresh.screen, view.screen);
+    }
+
+    /// `yes` dans un terminal : l'aller-retour d'une frappe dans un autre reste sous 300 ms.
+    #[tokio::test]
+    async fn output_flood_does_not_stall_other_terminal() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let flooder = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &flooder).await;
+        let other = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &other).await;
+        let mut view = View::attach(&conn, &other, 80, 24).await;
+        conn.terminal_input(&flooder, &line("yes")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut worst = Duration::ZERO;
+        for n in 0..5 {
+            let t = Instant::now();
+            let text = line(&format!("echo rt-$(({n}+1))"));
+            timeout(Duration::from_secs(2), conn.terminal_input(&other, &text))
+                .await
+                .expect("frappe bloquée derrière l'autre terminal")
+                .unwrap();
+            view.until_line(&format!("rt-{}", n + 1)).await;
+            worst = worst.max(t.elapsed());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        eprintln!("aller-retour pendant le flot : {worst:?} au pire");
+        assert!(
+            worst < Duration::from_millis(300),
+            "aller-retour : {worst:?}"
+        );
+        conn.terminal_kill(&flooder).await.unwrap();
+    }
+
+    /// `kill` d'un terminal vivant : SIGHUP, sortie, puis il est oublié de lui-même, ce qui finit le
+    /// flux attaché.
+    #[tokio::test]
+    async fn kill_ends_attached_streams() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let mut events = conn.events();
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let mut view = View::attach(&conn, &id, 80, 24).await;
+        conn.terminal_kill(&id).await.unwrap();
+        wait_exit(&mut events, &id).await;
+        view.ended().await;
+        let listed = conn.terminal_list().await.unwrap();
+        assert!(listed.iter().all(|t| t.terminal_id != id), "{listed:?}");
+    }
+
+    /// Un client se coupe en plein flux : l'autre continue jusqu'au bout.
+    #[tokio::test]
+    async fn client_drop_mid_stream() {
+        let home = Home::new().await;
+        let a = home.desktop().await;
+        let b = home.desktop().await;
+        let id = a.terminal_create(shell()).await.unwrap();
+        ready(&a, &id).await;
+        let mut va = View::attach(&a, &id, 80, 24).await;
+        let mut vb = View::attach(&b, &id, 80, 24).await;
+        b.terminal_input(&id, &line("seq 1 200000; echo fin-$((1+1))"))
+            .await
+            .unwrap();
+        va.until("le flot commence", |s| s.rows.iter().any(|r| r.len() >= 3))
+            .await;
+        drop(va);
+        drop(a);
+        vb.until_line("fin-2").await;
+        // Le démon sert toujours.
+        b.status().await.unwrap();
+        let again = View::attach(&b, &id, 80, 24).await;
+        assert!(again.screen.has_line("fin-2"));
+    }
+
+    /// Instantané de plus de 64 Kio : plusieurs morceaux, recollés sans couper un caractère large.
+    #[tokio::test]
+    async fn snapshot_chunks_keep_wide_chars() {
+        use nyris_protocol::v1::{request::Method, response, terminal_stream_item::Kind};
+        use prost::Message;
+
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let mut view = View::attach(&conn, &id, 80, 24).await;
+        let wide = "日本語の文字".repeat(6);
+        conn.terminal_input(
+            &id,
+            &line(&format!(
+                "i=0; while [ $i -lt 1500 ]; do echo \"{wide} $i\"; i=$((i+1)); done; echo fin-$((1+1))"
+            )),
+        )
+        .await
+        .unwrap();
+        view.until_line("fin-2").await;
+
+        // Attache à la main pour voir les morceaux.
+        let stream_id = 1_000;
+        let mut rx = conn.subscribe(stream_id);
+        let attach = v1::TerminalAttach {
+            terminal_id: id.clone(),
+            cols: 80,
+            rows: 24,
+            stream_id,
+        };
+        match conn.request(Method::TerminalAttach(attach)).await.unwrap() {
+            response::Result::TerminalAttached(a) => assert_eq!(a.stream_id, stream_id),
+            other => panic!("{other:?}"),
+        }
+        let mut bytes = Vec::new();
+        let mut total = None;
+        for seq in 0.. {
+            let data = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+            assert_eq!(data.seq, seq);
+            let Some(Kind::Chunk(chunk)) = v1::TerminalStreamItem::decode(data.data.as_slice())
+                .unwrap()
+                .kind
+            else {
+                panic!("morceau attendu");
+            };
+            assert!(chunk.data.len() <= 64 * 1024);
+            assert_eq!(chunk.index, seq as u32);
+            total = Some(chunk.total);
+            bytes.extend(chunk.data);
+            if chunk.index + 1 == chunk.total {
+                break;
+            }
+        }
+        assert!(total.unwrap() >= 2, "{total:?} morceau(x)");
+        let snapshot = v1::TerminalSnapshot::decode(bytes.as_slice()).unwrap();
+        let primary = snapshot.primary.unwrap();
+        let lines: Vec<String> = primary.scrollback.iter().rev().map(row_text).collect();
+        let first = lines
+            .iter()
+            .position(|l| l.trim_end().ends_with(" 0") && l.contains('日'))
+            .expect("première ligne large");
+        for (n, l) in (0..1400).zip(&lines[first..]) {
+            // Les cellules d'espacement des caractères larges sont des espaces.
+            let text: String = l.chars().filter(|&c| c != ' ').collect();
+            assert_eq!(text, format!("{}{n}", wide), "ligne {n}");
+        }
+
+        // Un même `stream_id` est refusé sur la connexion.
+        let again = v1::TerminalAttach {
+            terminal_id: id.clone(),
+            cols: 80,
+            rows: 24,
+            stream_id,
+        };
+        assert!(conn.request(Method::TerminalAttach(again)).await.is_err());
+    }
+
+    fn rss(pid: u32) -> u64 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    }
+
+    /// Un programme inonde le terminal de requêtes sans jamais lire son entrée : les réponses en
+    /// attente restent bornées, et un autre terminal accepte toujours la frappe.
+    #[tokio::test]
+    async fn query_flood_with_unread_stdin_is_bounded() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let pid = conn.status().await.unwrap().pid;
+        let flood = r#"stty -echo; q=$(printf '\033[c%.0s' $(seq 1 500)); while :; do printf '%s' "$q"; done"#;
+        let flooder = conn
+            .terminal_create(create(&["sh", "-c", flood], 80, 24))
+            .await
+            .unwrap();
+        let other = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &other).await;
+        let mut view = View::attach(&conn, &other, 80, 24).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let at_1s = rss(pid);
+        for n in 0..3 {
+            let t = Instant::now();
+            let text = line(&format!("echo autre-$(({n}+1))"));
+            timeout(Duration::from_secs(2), conn.terminal_input(&other, &text))
+                .await
+                .expect("frappe bloquée derrière l'autre terminal")
+                .unwrap();
+            view.until_line(&format!("autre-{}", n + 1)).await;
+            assert!(
+                t.elapsed() < Duration::from_secs(2),
+                "frappe : {:?}",
+                t.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let at_3s = rss(pid);
+        eprintln!("requêtes : RSS {at_1s} Kio à 1 s, {at_3s} Kio à 3 s");
+        assert!(at_3s < 256 * 1024, "RSS {at_3s} Kio");
+        assert!(at_3s < at_1s + 64 * 1024, "RSS {at_1s} → {at_3s} Kio");
+        conn.terminal_kill(&flooder).await.unwrap();
+    }
+
+    /// Frappe qui ne s'écoule plus (pty-host suspendu par SIGSTOP) : au-delà de 1 Mio en file
+    /// d'écriture du terminal, `busy` ; le démon ne garde pas tout.
+    #[tokio::test]
+    async fn input_backlog_is_byte_bounded() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let host = home._host.0.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(host, libc::SIGSTOP) }, 0);
+        let resume = Resume(host);
+        let mut accepted = 0;
+        let paste = vec![b'x'; 256 * 1024];
+        for _ in 0..8 {
+            let input = conn.terminal_input(&id, &paste);
+            match timeout(WAIT, input).await.expect("frappe sans réponse") {
+                Ok(()) => accepted += 1,
+                Err(e) => assert!(e.to_string().contains("busy"), "{e}"),
+            }
+        }
+        drop(resume);
+        assert_eq!(accepted, 4, "1 Mio en file au plus");
+        conn.terminal_kill(&id).await.unwrap();
+    }
+
+    /// Demandeur parti pendant le `Spawn` (Ctrl-C sur `nyris term new` ; pty-host suspendu par
+    /// SIGSTOP pour l'y prendre) : la création va quand même au bout, le terminal vit avec son pid.
+    /// Jamais un terminal à moitié créé (pid 0), relancé ensuite comme un shell que personne n'a
+    /// demandé.
+    #[tokio::test]
+    async fn create_survives_dropped_request() {
+        let home = Home::new().await;
+        let lister = home.desktop().await;
+        let deadline = Instant::now() + WAIT;
+        while !lister.status().await.unwrap().pty_host_alive {
+            assert!(Instant::now() < deadline, "pty-host jamais attaché");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let requester = home.desktop().await;
+        let host = home._host.0.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(host, libc::SIGSTOP) }, 0);
+        let resume = Resume(host);
+        let request = tokio::spawn(async move { requester.terminal_create(shell()).await });
+        let id = loop {
+            let listed = lister.terminal_list().await.unwrap();
+            if let Some(t) = listed.first() {
+                assert_eq!(t.pid, 0, "{t:?}");
+                break t.terminal_id.clone();
+            }
+            assert!(Instant::now() < deadline, "terminal jamais inscrit");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        // Connexion du demandeur fermée en pleine création : le démon interrompt sa requête.
+        request.abort();
+        let _ = request.await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(resume);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let listed = lister.terminal_list().await.unwrap();
+            let t = listed.iter().find(|t| t.terminal_id == id).unwrap();
+            if t.pid != 0 {
+                assert!(!t.exited, "{t:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "terminal à moitié créé : {t:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        lister.terminal_kill(&id).await.unwrap();
+    }
+
+    /// Relance le pty-host suspendu (`SIGSTOP`) à la sortie du test, même s'il échoue avant.
+    struct Resume(libc::pid_t);
+
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0, libc::SIGCONT) };
+        }
+    }
+
+    /// Un redimensionnement passe même derrière plus de 1 Mio de frappe en file : il ne porte aucun
+    /// octet.
+    #[tokio::test]
+    async fn resize_passes_a_full_input_backlog() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let resume = Resume(home._host.0.id() as libc::pid_t);
+        assert_eq!(unsafe { libc::kill(resume.0, libc::SIGSTOP) }, 0);
+        // Une frappe seule passe toujours, même au-delà de la borne.
+        let paste = vec![b'x'; 2 * 1024 * 1024];
+        timeout(WAIT, conn.terminal_input(&id, &paste))
+            .await
+            .unwrap()
+            .unwrap();
+        let resize = timeout(WAIT, conn.terminal_resize(&id, 100, 30)).await;
+        drop(resume);
+        resize.expect("redimensionnement sans réponse").unwrap();
+        conn.terminal_kill(&id).await.unwrap();
+    }
+
+    /// Lignes pleines d'accents combinants : la réponse d'historique reste sous 4 Mio (le client
+    /// redemande la suite) et la connexion survit.
+    #[tokio::test]
+    async fn scrollback_of_combining_heavy_rows_stays_under_budget() {
+        use prost::Message;
+
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let mut events = conn.events();
+        // 999 cellules de `e` suivi de 30 accents aigus (U+0301), 360 lignes, puis sortie.
+        let cell = format!("e{}", "\\314\\201".repeat(30));
+        let script = format!(
+            "l=$(printf '{cell}%.0s' $(seq 1 999)); i=0; \
+             while [ $i -lt 360 ]; do echo \"$l\"; i=$((i+1)); done; exit 5"
+        );
+        let id = conn
+            .terminal_create(create(&["sh", "-c", &script], 1000, 50))
+            .await
+            .unwrap();
+        assert_eq!(wait_exit(&mut events, &id).await, Some(5));
+        let rows = timeout(WAIT, conn.terminal_scrollback(&id, 0, 500))
+            .await
+            .expect("réponse d'historique : connexion coupée ?")
+            .unwrap();
+        let size: usize = rows.iter().map(|r| r.encoded_len()).sum();
+        assert!(size <= 4 * 1024 * 1024, "{size} octets");
+        assert!((50..300).contains(&rows.len()), "{} lignes", rows.len());
+        // 15 accents au plus par cellule.
+        let text = row_text(&rows[0]);
+        let cells: Vec<usize> = text
+            .trim_end()
+            .split('e')
+            .skip(1)
+            .map(|accents| accents.chars().count())
+            .collect();
+        assert!(
+            cells.len() > 900 && cells.iter().all(|&n| n == 15),
+            "{cells:?}"
+        );
+        // La suite, à la demande.
+        let rest = conn
+            .terminal_scrollback(&id, rows.len() as u32, 500)
+            .await
+            .unwrap();
+        assert!(!rest.is_empty());
+        conn.status().await.unwrap();
+    }
+
+    /// Sans client attaché, l'émulateur du démon répond à `CSI c` (DA) dans le PTY.
+    #[tokio::test]
+    async fn replies_reach_pty() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let mut events = conn.events();
+        let script = r#"stty raw -echo; printf '\033[c'; r=$(dd bs=1 count=5 2>/dev/null); case "$r" in *'[?6c') exit 7;; *) exit 1;; esac"#;
+        let id = conn
+            .terminal_create(create(&["sh", "-c", script], 80, 24))
+            .await
+            .unwrap();
+        assert_eq!(wait_exit(&mut events, &id).await, Some(7));
+    }
+}

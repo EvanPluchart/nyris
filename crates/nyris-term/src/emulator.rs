@@ -1,0 +1,296 @@
+//! L'émulateur : un `Term` d'alacritty, son analyseur et les réponses à écrire dans le PTY.
+
+use std::mem;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::Line;
+use alacritty_terminal::term::{Config, MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermMode};
+use alacritty_terminal::vte::ansi::{NamedColor, Processor, Rgb};
+
+use crate::snapshot::{self, Cursor, MAX_DIM, Row, Snapshot};
+
+/// Délai d'une mise à jour synchronisée (`?2026h`) avant d'appliquer les octets retenus, comme xterm.
+pub const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
+/// Délai que `vte` 0.15 arme à chaque `?2026h` (`SYNC_UPDATE_TIMEOUT`, privé).
+const VTE_SYNC_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Historique par défaut, en lignes (alacritty en garde 10 000).
+pub const DEFAULT_SCROLLBACK: usize = 5000;
+
+/// Couleurs annoncées aux applications qui interrogent le terminal (OSC 10/11) : celles du client pilote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplyPalette {
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+}
+
+/// One Dark, tant qu'aucun client ne s'est attaché.
+impl Default for ReplyPalette {
+    fn default() -> Self {
+        ReplyPalette {
+            foreground: [0xab, 0xb2, 0xbf],
+            background: [0x28, 0x2c, 0x34],
+        }
+    }
+}
+
+/// Événements du `Term` qui appellent une réponse, dans l'ordre. Partagés par `Arc<Mutex>` : l'émulateur
+/// doit rester `Send` (un thread par terminal).
+#[derive(Clone, Default)]
+struct Events(Arc<Mutex<Vec<Event>>>);
+
+impl Events {
+    fn take(&self) -> Vec<Event> {
+        mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl EventListener for Events {
+    fn send_event(&self, event: Event) {
+        if matches!(
+            event,
+            Event::PtyWrite(_)
+                | Event::ColorRequest(..)
+                | Event::TextAreaSizeRequest(_)
+                | Event::Bell
+        ) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+        }
+    }
+}
+
+struct Size(usize, usize);
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.1
+    }
+    fn screen_lines(&self) -> usize {
+        self.1
+    }
+    fn columns(&self) -> usize {
+        self.0
+    }
+}
+
+/// Dimensions bornées : sous les minimums d'alacritty il panique, au-delà de `MAX_DIM` un client
+/// ferait allouer des milliards de cellules (et l'instantané ne se décoderait plus).
+fn size(cols: u16, rows: u16) -> Size {
+    let max = usize::from(MAX_DIM);
+    Size(
+        usize::from(cols).clamp(MIN_COLUMNS, max),
+        usize::from(rows).clamp(MIN_SCREEN_LINES, max),
+    )
+}
+
+const FOREGROUND: usize = NamedColor::Foreground as usize;
+const BACKGROUND: usize = NamedColor::Background as usize;
+
+pub struct Emulator {
+    term: Term<Events>,
+    parser: Processor,
+    events: Events,
+    replies: Vec<u8>,
+    palette: ReplyPalette,
+    cell: (u16, u16),
+    bell: bool,
+}
+
+const _: () = {
+    const fn send<T: Send>() {}
+    send::<Emulator>();
+};
+
+impl Emulator {
+    pub fn new(cols: u16, rows: u16, scrollback: usize) -> Emulator {
+        let events = Events::default();
+        let config = Config {
+            scrolling_history: scrollback,
+            ..Config::default()
+        };
+        Emulator {
+            term: Term::new(config, &size(cols, rows), events.clone()),
+            parser: Processor::new(),
+            events,
+            replies: Vec::new(),
+            palette: ReplyPalette::default(),
+            cell: (8, 17),
+            bell: false,
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.parser.advance(&mut self.term, bytes);
+        self.collect_replies();
+    }
+
+    /// Analyseur au repos (aucune séquence ni caractère UTF-8 entamé) et aucune mise à jour
+    /// synchronisée (`?2026h`) qui retient des octets : l'instantané dit alors tout, et la suite du flux
+    /// se rejoue exactement dessus (point de reprise puis journal du démon).
+    pub fn at_safe_point(&self) -> bool {
+        self.parser.is_ground() && !self.sync_pending()
+    }
+
+    /// Mise à jour synchronisée en cours : les octets sont retenus, l'écran n'avance pas.
+    fn sync_pending(&self) -> bool {
+        self.parser.sync_timeout().sync_timeout().is_some()
+    }
+
+    /// Échéance de la mise à jour synchronisée en cours : 1 s après le dernier `?2026h`, comme xterm
+    /// (`flush_sync` à appeler alors) ; `None` s'il n'y en a pas.
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        // vte arme son délai (150 ms) à chaque `?2026h`.
+        let vte = self.parser.sync_timeout().sync_timeout()?;
+        Some(vte + SYNC_TIMEOUT - VTE_SYNC_TIMEOUT)
+    }
+
+    /// Termine la mise à jour synchronisée en cours et applique les octets retenus, comme xterm à
+    /// l'expiration de son délai (personne n'appelle `stop_sync` sinon : l'écran resterait figé).
+    pub fn flush_sync(&mut self) {
+        if self.sync_pending() {
+            self.parser.stop_sync(&mut self.term);
+            self.collect_replies();
+        }
+    }
+
+    /// Amène l'émulateur à un point sûr : fin de la mise à jour synchronisée, puis CAN (`0x18`), qui
+    /// abandonne toute séquence entamée comme si le programme l'avait envoyé. Pour un flux qui n'offre
+    /// jamais de point sûr (OSC sans fin) : le journal resterait sans borne.
+    pub fn force_safe_point(&mut self) {
+        self.flush_sync();
+        if !self.parser.is_ground() {
+            self.feed(b"\x18");
+        }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.term.resize(size(cols, rows));
+    }
+
+    /// Réponses aux requêtes (DA, DSR, OSC 10/11, `CSI 14t`…), dans l'ordre, à écrire dans le PTY.
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        mem::take(&mut self.replies)
+    }
+
+    pub fn set_reply_palette(&mut self, palette: ReplyPalette) {
+        self.palette = palette;
+    }
+
+    /// Taille d'une cellule en pixels, pour `CSI 14t`.
+    pub fn set_cell_size(&mut self, width: u16, height: u16) {
+        self.cell = (width, height);
+    }
+
+    /// L'état de l'analyseur (séquence entamée, mise à jour synchronisée en attente) n'est pas dans
+    /// l'instantané : pour reprendre le flux dessus, le prendre à un point sûr (`at_safe_point`).
+    pub fn snapshot(&self) -> Snapshot {
+        snapshot::capture(&self.term)
+    }
+
+    /// Reconstruit un émulateur depuis `snapshot()` ou `Snapshot::decode`, sans rien répondre.
+    pub fn restore(snapshot: &Snapshot, scrollback: usize) -> Emulator {
+        let mut emu = Emulator::new(snapshot.cols, snapshot.rows, scrollback);
+        snapshot::apply(snapshot, &mut emu.term, &mut emu.parser, scrollback);
+        emu.events.take();
+        emu
+    }
+
+    pub fn visible_rows(&self) -> Vec<Row> {
+        let grid = self.term.grid();
+        (0..grid.screen_lines() as i32)
+            .map(|l| snapshot::encode_row(&grid[Line(l)]))
+            .collect()
+    }
+
+    /// Lignes d'historique de l'écran actif ; index 0 = la ligne juste au-dessus de l'écran.
+    pub fn scrollback_rows(&self, range: Range<usize>) -> Vec<Row> {
+        let grid = self.term.grid();
+        let end = range.end.min(grid.history_size());
+        (range.start.min(end)..end)
+            .map(|i| snapshot::encode_row(&grid[Line(-1 - i as i32)]))
+            .collect()
+    }
+
+    /// Vrai si une sonnerie (BEL) a retenti depuis le dernier appel.
+    pub fn take_bell(&mut self) -> bool {
+        mem::take(&mut self.bell)
+    }
+
+    /// `(colonnes, lignes)`.
+    pub fn size(&self) -> (u16, u16) {
+        (self.term.columns() as u16, self.term.screen_lines() as u16)
+    }
+
+    /// Curseur de l'écran actif.
+    pub fn cursor(&self) -> Cursor {
+        snapshot::cursor_of(&self.term.grid().cursor)
+    }
+
+    /// `TermMode` d'alacritty.
+    pub fn modes(&self) -> u32 {
+        self.term.mode().bits()
+    }
+
+    /// Forme (0 bloc, 1 souligné, 2 barre, 3 bloc creux, 4 caché) et clignotement du curseur.
+    pub fn cursor_style(&self) -> (u8, bool) {
+        snapshot::cursor_style(&self.term)
+    }
+
+    /// Lignes d'historique de l'écran actif.
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.term.title()
+    }
+
+    pub fn alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Le `Term` lui-même, pour les tests (oracle de comparaison).
+    #[doc(hidden)]
+    pub fn term(&self) -> &Term<impl EventListener> {
+        &self.term
+    }
+
+    fn collect_replies(&mut self) {
+        for event in self.events.take() {
+            match event {
+                Event::PtyWrite(text) => self.replies.extend_from_slice(text.as_bytes()),
+                Event::ColorRequest(index, format) => {
+                    // Couleur posée par l'application (OSC 10/11 avec valeur), sinon la palette.
+                    // ponytail: OSC 4 et 12 sans couleur posée restent muets ; palette complète au besoin.
+                    let palette = match index {
+                        FOREGROUND => Some(self.palette.foreground),
+                        BACKGROUND => Some(self.palette.background),
+                        _ => None,
+                    };
+                    let palette = palette.map(|[r, g, b]| Rgb { r, g, b });
+                    if let Some(color) = self.term.colors()[index].or(palette) {
+                        self.replies.extend_from_slice(format(color).as_bytes());
+                    }
+                }
+                Event::TextAreaSizeRequest(format) => {
+                    let (cols, rows) =
+                        (self.term.columns() as u16, self.term.screen_lines() as u16);
+                    // alacritty multiplie en u16 : borner la cellule pour ne jamais déborder.
+                    let size = WindowSize {
+                        num_lines: rows,
+                        num_cols: cols,
+                        cell_width: self.cell.0.min(u16::MAX / cols),
+                        cell_height: self.cell.1.min(u16::MAX / rows),
+                    };
+                    self.replies.extend_from_slice(format(size).as_bytes());
+                }
+                Event::Bell => self.bell = true,
+                _ => {}
+            }
+        }
+    }
+}

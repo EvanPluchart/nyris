@@ -1,0 +1,11 @@
+[package]
+name = "nyris-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+nyris-protocol.workspace = true
+prost.workspace = true
+thiserror.workspace = true
