@@ -27,7 +27,9 @@ pub(super) struct Checkpoint {
 /// Remplace le point de reprise de `dir` ; `snapshot` : instantané encodé.
 pub(super) fn write(dir: &Path, snapshot: &[u8], offset: u64, next_seq: u64) -> io::Result<()> {
     let tmp = dir.join(TMP);
-    let mut file = File::create(&tmp)?;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    let mut file = crate::private::open(&tmp, &mut options)?;
     let mut bytes = Vec::with_capacity(16 + snapshot.len());
     bytes.extend_from_slice(&offset.to_le_bytes());
     bytes.extend_from_slice(&next_seq.to_le_bytes());

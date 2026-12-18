@@ -244,7 +244,7 @@ fn checkpoint(text: &str, offset: u64, next_seq: u64) -> Vec<u8> {
 fn seed(home: &Home, cwd: &Path, files: &[(&str, Vec<u8>)]) -> String {
     let id = uuid::Uuid::now_v7().to_string();
     let db = db::open(&home.paths.db_path).unwrap();
-    db.terminal_insert(&id, &cwd.to_string_lossy(), &[], false)
+    db.terminal_insert(&id, &cwd.to_string_lossy(), false)
         .unwrap();
     let dir = home.terminal_dir(&id);
     std::fs::create_dir_all(&dir).unwrap();
@@ -489,6 +489,49 @@ async fn layout_survives_restart() {
 #[cfg(unix)]
 mod unix {
     use super::*;
+
+    /// Ce qu'ont affiché les terminaux (journal, points de reprise) et la base restent à l'utilisateur :
+    /// dossiers en 0700, fichiers en 0600, même s'ils existaient plus ouverts.
+    #[tokio::test]
+    async fn persisted_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let mut home = Home::new();
+        let open = std::fs::Permissions::from_mode(0o755);
+        std::fs::create_dir_all(home.paths.terminals_dir()).unwrap();
+        std::fs::set_permissions(home.paths.terminals_dir(), open.clone()).unwrap();
+        std::fs::write(&home.paths.db_path, b"").unwrap();
+        std::fs::set_permissions(&home.paths.db_path, open).unwrap();
+        home.launch_host().await;
+        home.launch_daemon().await;
+        let conn = home.conn().await;
+        let cwd = home.workdir("projet");
+        let id = conn.terminal_create(create(shell(), &cwd)).await.unwrap();
+        let dir = home.terminal_dir(&id);
+        until_file(&dir.join("checkpoint.bin")).await;
+        assert_eq!(mode(&home.paths.terminals_dir()), 0o700);
+        assert_eq!(mode(&dir), 0o700);
+        for file in ["checkpoint.bin", "journal.bin"] {
+            assert_eq!(mode(&dir.join(file)), 0o600, "{file}");
+        }
+        // Annexes de SQLite (journal de transaction, WAL) : présentes ou non, avec les droits de la base.
+        assert_eq!(mode(&home.paths.db_path), 0o600);
+        for annex in ["-journal", "-wal", "-shm"] {
+            let mut path = home.paths.db_path.as_os_str().to_owned();
+            path.push(annex);
+            if Path::new(&path).exists() {
+                assert_eq!(mode(Path::new(&path)), 0o600, "nyris.db{annex}");
+            }
+        }
+    }
+
+    async fn until_file(path: &Path) {
+        let deadline = Instant::now() + WAIT;
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "{} absent", path.display());
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
 
     /// Écran à la vim (octets du corpus de `nyris-term`) : écran alternatif, titre empilé, modes,
     /// couleurs, zone de défilement, caractères larges, curseur placé.

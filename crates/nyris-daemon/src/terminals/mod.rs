@@ -237,16 +237,20 @@ pub(crate) fn start(
     let (host_tx, host) = watch::channel(None);
     let (events, _) = broadcast::channel(EVENTS);
     let dir = paths.terminals_dir();
-    if let Err(e) = restore::private_dir(&dir) {
+    if let Err(e) = crate::private::dir(&dir) {
         tracing::error!(dir = %dir.display(), error = %e, "dossier des terminaux");
     }
     let terminals = Arc::new(Terminals {
         map: Mutex::new(HashMap::new()),
-        persist: Some(Persist { db, dir }),
+        persist: Some(Persist {
+            db: db.clone(),
+            dir,
+        }),
         host: host.clone(),
         out: Outputs {
             events,
             host: host.clone(),
+            db: Some(db.clone()),
         },
         clients: Mutex::new(HashMap::new()),
         streams: Arc::default(),
@@ -343,7 +347,7 @@ impl Terminals {
             logged(
                 "PTY repris",
                 pty_id,
-                p.db().terminal_insert(pty_id, "", &[], false),
+                p.db().terminal_insert(pty_id, "", false),
             );
         }
         match Terminal::start(
@@ -393,8 +397,28 @@ impl Terminals {
                 }
                 continue;
             }
-            let restored = restore::load(&dir);
-            let store = Store::open(dir, restored.journal_len, restored.next_seq)
+            // Relecture isolée : un fichier qui la fait paniquer (ou la bloque) ne coûte que ce
+            // terminal, mis en quarantaine (jamais supprimé) et repris sur son point de reprise seul.
+            let load = {
+                let dir = dir.clone();
+                restore::guarded(move || restore::load(&dir))
+            };
+            let (restored, store) = match load {
+                Some(restored) => {
+                    let store = Store::open(dir, restored.journal_len, restored.next_seq);
+                    (restored, store)
+                }
+                None => {
+                    tracing::error!(
+                        pty_id = row.id,
+                        "relecture en échec : dossier mis en quarantaine"
+                    );
+                    let quarantined = restore::quarantine(&dir);
+                    let restored = restore::fallback(quarantined);
+                    (restored, Store::create(dir))
+                }
+            };
+            let store = store
                 .inspect_err(|e| tracing::error!(pty_id = row.id, error = %e, "persistance"))
                 .ok();
             let out = self.out.clone();
@@ -628,7 +652,7 @@ impl Terminals {
         };
         if let Some(p) = &self.persist {
             p.db()
-                .terminal_insert(&id, &cwd, &req.argv, req.background)
+                .terminal_insert(&id, &cwd, req.background)
                 .map_err(|e| error("db", e.to_string()))?;
         }
         let (argv, env) = shell_command(req.argv, req.env);
@@ -912,7 +936,11 @@ mod tests {
             map: Mutex::default(),
             persist: None,
             host: host.clone(),
-            out: Outputs { events, host },
+            out: Outputs {
+                events,
+                host,
+                db: None,
+            },
             clients: Mutex::default(),
             streams: Arc::default(),
         };
@@ -940,7 +968,15 @@ mod tests {
     /// Un émulateur qui panique ferme son terminal (sortie au code inconnu) ; les autres continuent.
     #[tokio::test]
     async fn panicked_emulator_closes_only_its_terminal() {
-        let (terminals, _host) = bare();
+        let home = tempfile::tempdir().unwrap();
+        let db = Arc::new(Mutex::new(
+            crate::db::open(&home.path().join("nyris.db")).unwrap(),
+        ));
+        for id in ["a", "b"] {
+            lock(&db).terminal_insert(id, "", false).unwrap();
+        }
+        let (mut terminals, _host) = bare();
+        terminals.out.db = Some(db.clone());
         let mut events = terminals.events();
         let a = add(&terminals, "a");
         let b = add(&terminals, "b");
@@ -951,6 +987,14 @@ mod tests {
         };
         assert_eq!((exited.terminal_id.as_str(), exited.code), ("a", None));
         assert_eq!(a.meta().exit, Some(None));
+        // Noté sorti en base : jamais relu (ni rejoué) au démarrage suivant.
+        let exited: Vec<_> = lock(&db)
+            .terminals()
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.id, r.exited))
+            .collect();
+        assert_eq!(exited, [("a".to_string(), true), ("b".to_string(), false)]);
         // Ses octets ne sont plus comptés en attente : rien ne les attendra.
         until("thread de A arrêté", || !a.send(Cmd::Resize(80, 24))).await;
         accept_bytes(&a, 0, vec![b'x'; 1024 * 1024]);
@@ -1015,6 +1059,84 @@ mod tests {
         let checkpoint = std::fs::read(dir.path().join("t/checkpoint.bin")).unwrap();
         let at = u64::from_le_bytes(checkpoint[..8].try_into().unwrap());
         assert!(at >= 10 << 20, "point de reprise à {at}");
+    }
+
+    /// Un journal dont la relecture panique ne coûte que son terminal : le démon démarre, l'autre
+    /// terminal est restauré, le dossier fautif est mis en quarantaine (intact), et le terminal repart
+    /// de son point de reprise avec une ligne qui le dit.
+    #[tokio::test]
+    async fn poisoned_journal_is_quarantined() {
+        let home = tempfile::tempdir().unwrap();
+        let db = Arc::new(Mutex::new(
+            crate::db::open(&home.path().join("nyris.db")).unwrap(),
+        ));
+        let dir = home.path().join("terminals");
+        let (sain, poison) = (
+            uuid::Uuid::now_v7().to_string(),
+            uuid::Uuid::now_v7().to_string(),
+        );
+        for (id, data) in [(&sain, b"sain".as_slice()), (&poison, restore::POISON)] {
+            lock(&db).terminal_insert(id, "", false).unwrap();
+            let at = dir.join(id);
+            crate::private::dir(&at).unwrap();
+            let mut emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+            emu.feed(format!("avant-{id} ").as_bytes());
+            checkpoint::write(&at, &emu.snapshot().encode(), 100, 0).unwrap();
+            let path = at.join(journal::FILE);
+            journal::Journal::open(&path, 0, 0)
+                .unwrap()
+                .data(100, data)
+                .unwrap();
+        }
+        let (mut terminals, _host) = bare();
+        terminals.persist = Some(Persist {
+            db,
+            dir: dir.clone(),
+        });
+        terminals.restore_all();
+
+        let screen = |id: &str| {
+            let term = terminals.map().get(id).cloned().unwrap();
+            async move {
+                let view = term.view().await.unwrap();
+                let text: Vec<String> = view
+                    .rows
+                    .iter()
+                    .map(|r| r.runs.iter().map(|r| r.text.as_str()).collect())
+                    .collect();
+                text.join("\n")
+            }
+        };
+        let sain_screen = screen(&sain).await;
+        assert!(
+            sain_screen.contains(&format!("avant-{sain} sain")),
+            "{sain_screen}"
+        );
+        let poison_screen = screen(&poison).await;
+        assert!(
+            poison_screen.contains(&format!("avant-{poison}")),
+            "{poison_screen}"
+        );
+        assert!(
+            poison_screen.contains("Historique illisible"),
+            "{poison_screen}"
+        );
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&format!("{poison}.quarantine-")))
+            .collect();
+        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+        let kept = std::fs::read(dir.join(&quarantined[0]).join(journal::FILE)).unwrap();
+        assert!(kept.ends_with(restore::POISON));
+        // Dossier neuf : le prochain démarrage ne relit plus le poison.
+        assert!(dir.join(&poison).join(checkpoint::FILE).exists());
+        assert_eq!(
+            std::fs::metadata(dir.join(&poison).join(journal::FILE))
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     /// Se réattacher dix fois (`TerminalDetach` entre deux) laisse une seule tâche de flux ; oublier

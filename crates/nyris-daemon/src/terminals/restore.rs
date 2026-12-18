@@ -1,8 +1,9 @@
 //! Restauration d'un terminal au démarrage du démon : point de reprise, puis journal (spec §5.4, §5.7).
 
 use std::fs;
-use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nyris_term::{DEFAULT_SCROLLBACK, Emulator};
 
@@ -17,6 +18,76 @@ pub(super) struct Restored {
     pub next_seq: u64,
     /// Octets du journal relus ; la suite (queue déchirée, trames après un trou) est coupée.
     pub journal_len: u64,
+}
+
+/// Au-delà, une restauration est tenue pour bloquée.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Données de journal qui font paniquer la relecture : test de la quarantaine.
+#[cfg(test)]
+pub(super) const POISON: &[u8] = b"\0nyris-test-panic";
+
+/// Écrit dans un terminal dont l'historique n'a pas pu être relu (dossier mis en quarantaine).
+const LOST: &str = "\r\n\x1b[2m── Historique illisible, mis de côté ──\x1b[0m\r\n";
+
+/// `restore` sur un thread à part : `None` s'il panique ou dépasse `RESTORE_TIMEOUT`. Un fichier
+/// empoisonné ne fait jamais tomber ni bloquer le démon.
+// ponytail: un thread bloqué est abandonné (il ne peut pas être tué) ; une borne de travail dans
+// l'émulateur au besoin.
+pub(super) fn guarded<T: Send + 'static>(
+    restore: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("restauration".into())
+        .spawn(move || {
+            let _ = tx.send(restore());
+        })
+        .ok()?;
+    rx.recv_timeout(RESTORE_TIMEOUT).ok()
+}
+
+/// Met `dir` de côté sous `<id>.quarantine-<ms>` (jamais supprimé) ; rend le nouveau chemin.
+pub(super) fn quarantine(dir: &Path) -> Option<PathBuf> {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut name = dir.file_name()?.to_owned();
+    name.push(format!(".quarantine-{ms}"));
+    let to = dir.with_file_name(name);
+    match fs::rename(dir, &to) {
+        Ok(()) => Some(to),
+        Err(e) => {
+            tracing::error!(dir = %dir.display(), error = %e, "quarantaine impossible");
+            None
+        }
+    }
+}
+
+/// Repli après une relecture en échec : le point de reprise seul de `from`, sinon un émulateur vide ;
+/// puis une ligne qui dit l'historique perdu. Journal neuf.
+pub(super) fn fallback(from: Option<PathBuf>) -> Restored {
+    let checkpoint = from.and_then(|from| {
+        guarded(move || {
+            let c = checkpoint::read(&from)?;
+            Some((Emulator::restore(&c.snapshot, DEFAULT_SCROLLBACK), c.offset))
+        })
+        .flatten()
+    });
+    let (mut emu, end) = checkpoint.unwrap_or_else(|| {
+        let (cols, rows) = ADOPTED_SIZE;
+        (Emulator::new(cols, rows, DEFAULT_SCROLLBACK), 0)
+    });
+    emu.force_safe_point();
+    emu.feed(LOST.as_bytes());
+    emu.take_replies();
+    emu.take_bell();
+    Restored {
+        emu,
+        end,
+        next_seq: 0,
+        journal_len: 0,
+    }
 }
 
 /// Point de reprise de `dir` (sinon un émulateur vide), puis les trames du journal qui le suivent, dans
@@ -54,6 +125,8 @@ pub(super) fn load(dir: &Path) -> Restored {
             }
             // Un écart d'offsets est un trou du flux lui-même, déjà vécu par l'émulateur d'origine.
             Record::Data { offset, data } => {
+                #[cfg(test)]
+                assert!(!data.starts_with(POISON), "journal empoisonné (test)");
                 emu.feed(data);
                 end = offset + data.len() as u64;
             }
@@ -91,13 +164,4 @@ pub(super) const RESET: &str = "\x1b7\x1b[r\x1b8\x1b[0m\x1b[?25h\x1b[?1l\x1b>\x1
 pub(super) fn separator() -> String {
     let date = jiff::Zoned::now().strftime("%d/%m/%Y %H:%M");
     format!("\r\n\x1b[2m── Session précédente — {date} ──\x1b[0m\r\n")
-}
-
-/// Crée `path` (et ses parents) ; sous Unix en 0700 : il garde ce qui s'est affiché dans les terminaux.
-pub(super) fn private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
 }

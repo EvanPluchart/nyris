@@ -142,6 +142,8 @@ pub(super) struct Terminal {
 pub(super) struct Outputs {
     pub events: broadcast::Sender<v1::Event>,
     pub host: watch::Receiver<Host>,
+    /// Base, pour noter la sortie d'un émulateur en panne (absente des tests unitaires).
+    pub db: Option<Arc<Mutex<crate::db::Db>>>,
 }
 
 /// Persistance d'un terminal : son dossier `terminals_dir()/<id>`, son journal et l'état de son point de
@@ -172,7 +174,7 @@ impl Store {
 
     /// Terminal restauré : le journal garde ses `journal_len` octets relus.
     pub fn open(dir: PathBuf, journal_len: u64, next_seq: u64) -> io::Result<Store> {
-        super::restore::private_dir(&dir)?;
+        crate::private::dir(&dir)?;
         let journal = Journal::open(&dir.join(super::journal::FILE), journal_len, next_seq)?;
         Ok(Store {
             dir,
@@ -242,6 +244,7 @@ impl Terminal {
             paused: false,
             generation: generation_tx,
             events: out.events,
+            db: out.db,
             ops: ops.clone(),
             replies,
             replies_dropped: false,
@@ -385,6 +388,7 @@ struct Session {
     paused: bool,
     generation: watch::Sender<u64>,
     events: broadcast::Sender<v1::Event>,
+    db: Option<Arc<Mutex<crate::db::Db>>>,
     ops: mpsc::Sender<Op>,
     /// Octets de réponse en file d'écriture.
     replies: Arc<AtomicUsize>,
@@ -741,6 +745,13 @@ impl Drop for Session {
             }
         };
         if first {
+            // En base : le terminal en panne n'est pas restauré (et rejoué) au démarrage suivant.
+            if let Some(db) = &self.db {
+                let db = db.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = db.terminal_exited(&self.id, None) {
+                    tracing::error!(pty_id = self.id, error = %e, "base : sortie");
+                }
+            }
             let exited = v1::TerminalExited {
                 terminal_id: self.id.clone(),
                 code: None,

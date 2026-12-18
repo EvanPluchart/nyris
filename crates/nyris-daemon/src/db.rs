@@ -21,7 +21,6 @@ pub struct Db {
 pub struct TerminalRow {
     pub id: String,
     pub cwd: String,
-    pub argv: Vec<String>,
     pub background: bool,
     /// `exited_at` renseigné : ni restauré ni relancé.
     pub exited: bool,
@@ -35,7 +34,27 @@ fn now_ms() -> i64 {
 
 /// Ouvre (ou crée) la base, applique les migrations manquantes et fixe
 /// l'identifiant de l'hôte au premier démarrage.
+///
+/// La base et ses fichiers annexes sont privés (0600 sous Unix, resserrés s'ils existaient) : elle
+/// garde les dossiers de travail des terminaux. SQLite crée ses annexes avec les droits de la base.
 pub fn open(path: &Path) -> rusqlite::Result<Db> {
+    let private = || -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        crate::private::open(path, &mut options)?;
+        for annex in ["-wal", "-shm", "-journal"] {
+            let mut annex_path = path.as_os_str().to_owned();
+            annex_path.push(annex);
+            crate::private::tighten(Path::new(&annex_path), 0o600)?;
+        }
+        Ok(())
+    };
+    private().map_err(|e| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(format!("{} : {e}", path.display())),
+        )
+    })?;
     let mut conn = Connection::open(path)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)",
@@ -73,18 +92,11 @@ impl Db {
         self.host_id.clone()
     }
 
-    pub fn terminal_insert(
-        &self,
-        id: &str,
-        cwd: &str,
-        argv: &[String],
-        background: bool,
-    ) -> rusqlite::Result<()> {
-        let argv = serde_json::to_string(argv).expect("liste de chaînes");
+    pub fn terminal_insert(&self, id: &str, cwd: &str, background: bool) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO terminals (id, cwd, argv, background, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            (id, cwd, argv, background, now_ms()),
+            "INSERT OR REPLACE INTO terminals (id, cwd, background, created_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            (id, cwd, background, now_ms()),
         )?;
         Ok(())
     }
@@ -107,20 +119,15 @@ impl Db {
     /// Tous les terminaux connus, par ordre de création.
     pub fn terminals(&self) -> rusqlite::Result<Vec<TerminalRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, cwd, argv, background, exited_at IS NOT NULL FROM terminals \
+            "SELECT id, cwd, background, exited_at IS NOT NULL FROM terminals \
              ORDER BY created_at, id",
         )?;
         stmt.query_map([], |r| {
-            let argv: Option<String> = r.get(2)?;
             Ok(TerminalRow {
                 id: r.get(0)?,
                 cwd: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                // Illisible : liste vide, le terminal reste restaurable.
-                argv: argv
-                    .and_then(|a| serde_json::from_str(&a).ok())
-                    .unwrap_or_default(),
-                background: r.get::<_, Option<bool>>(3)?.unwrap_or(false),
-                exited: r.get(4)?,
+                background: r.get::<_, Option<bool>>(2)?.unwrap_or(false),
+                exited: r.get(3)?,
             })
         })?
         .collect()

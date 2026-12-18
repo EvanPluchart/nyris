@@ -83,11 +83,9 @@ impl Journal {
     /// Ouvre (ou crée) `path` en ne gardant que ses `len` premiers octets (les trames relues) : une queue
     /// déchirée est coupée, les ajouts la suivent.
     pub fn open(path: &Path, len: u64, next_seq: u64) -> io::Result<Journal> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(false);
+        let mut file = crate::private::open(path, &mut options)?;
         file.set_len(len)?;
         file.seek(SeekFrom::Start(len))?;
         Ok(Journal {

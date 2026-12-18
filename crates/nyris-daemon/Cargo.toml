@@ -11,7 +11,6 @@ nyris-term = { path = "../nyris-term" }
 jiff = "0.2"
 prost.workspace = true
 rusqlite.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true

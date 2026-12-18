@@ -47,9 +47,8 @@ fn terminals_and_layout_survive_reopen() {
     assert_eq!(db.layout_get().unwrap(), None);
     db.layout_set("{\"split\":[]}").unwrap();
     db.layout_set("{\"leaf\":1}").unwrap();
-    let argv = vec!["sh".to_string(), "-l".to_string()];
-    db.terminal_insert("a", "/tmp", &argv, false).unwrap();
-    db.terminal_insert("b", "", &[], true).unwrap();
+    db.terminal_insert("a", "/tmp", false).unwrap();
+    db.terminal_insert("b", "", true).unwrap();
     db.terminal_exited("b", Some(3)).unwrap();
     drop(db);
 
@@ -61,7 +60,6 @@ fn terminals_and_layout_survive_reopen() {
         .map(|t| (t.id.as_str(), t.cwd.as_str(), t.background, t.exited))
         .collect();
     assert_eq!(ids, [("a", "/tmp", false, false), ("b", "", true, true)]);
-    assert_eq!(rows[0].argv, argv);
     db.terminal_delete("a").unwrap();
     assert_eq!(db.terminals().unwrap().len(), 1);
 }
