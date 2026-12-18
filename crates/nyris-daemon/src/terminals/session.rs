@@ -94,6 +94,8 @@ pub(super) struct Meta {
     /// Restauré au démarrage, pas encore vu dans la réponse à `List` : PTY vivant (handover) ou
     /// disparu (redémarrage de la machine).
     pub restored: bool,
+    /// `TerminalKill` reçu : le terminal est oublié une fois sa sortie accusée (`acks`).
+    pub kill_requested: bool,
 }
 
 pub(super) enum Cmd {
@@ -168,6 +170,8 @@ pub(super) struct Outputs {
     pub host: watch::Receiver<Host>,
     /// Base, pour noter la sortie d'un émulateur en panne (absente des tests unitaires).
     pub db: Option<Arc<Mutex<crate::db::Db>>>,
+    /// Terminaux tués à la demande à oublier, une fois leur sortie accusée.
+    pub reap: mpsc::UnboundedSender<String>,
 }
 
 /// Persistance d'un terminal : son dossier `terminals_dir()/<id>`, son journal et l'état de son point de
@@ -244,6 +248,7 @@ impl Terminal {
             views: HashMap::new(),
             accepted,
             restored: false,
+            kill_requested: false,
         }));
         let pending = Arc::new(AtomicUsize::new(0));
         let reads = Reads::default();
@@ -258,7 +263,13 @@ impl Terminal {
             replies.clone(),
             input.clone(),
         ));
-        tokio::spawn(acks(id.clone(), acks_rx, out.host.clone()));
+        tokio::spawn(acks(
+            id.clone(),
+            acks_rx,
+            out.host.clone(),
+            meta.clone(),
+            out.reap,
+        ));
         let session = Session {
             id: id.clone(),
             cmds: Some(rx),
@@ -999,12 +1010,15 @@ async fn write_ops(
 
 /// Accuse au pty-host les octets traités par l'émulateur, sur la connexion du moment (de nouveau à
 /// chaque reconnexion). Un terminal en retard n'accuse plus : seul son PTY est mis en pause par
-/// l'hôte, à `CAP` (8 Mio) non accusés.
+/// l'hôte, à `CAP` (8 Mio) non accusés. Un terminal tué à la demande est oublié (`reap`) une fois sa
+/// sortie accusée : l'hôte oublie alors son PTY, qu'une reconnexion ne ramènera pas.
 // ponytail: jusqu'à 8 Mio en attente dans le démon par PTY qui inonde ; borne de l'hôte, pas d'ici.
 async fn acks(
     pty_id: String,
     mut acks: watch::Receiver<(u64, bool)>,
     mut host: watch::Receiver<Host>,
+    meta: Arc<Mutex<Meta>>,
+    reap: mpsc::UnboundedSender<String>,
 ) {
     loop {
         tokio::select! {
@@ -1014,8 +1028,13 @@ async fn acks(
         // Déjà min(journalisé, traité) : calculé par le thread de l'émulateur (`publish_ack`).
         let (offset, exit_seen) = *acks.borrow_and_update();
         let client = host.borrow_and_update().clone();
-        if let Some(client) = client {
-            let _ = client.ack(&pty_id, offset, exit_seen).await;
+        let Some(client) = client else { continue };
+        if client.ack(&pty_id, offset, exit_seen).await.is_err() || !exit_seen {
+            continue;
+        }
+        let killed = meta.lock().unwrap_or_else(|e| e.into_inner()).kill_requested;
+        if killed {
+            let _ = reap.send(pty_id.clone());
         }
     }
 }

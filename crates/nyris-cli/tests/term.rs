@@ -337,28 +337,43 @@ fn cli_list_json() {
     assert!(text.lines().any(|l| l.starts_with(&shown)), "{text}");
 }
 
+/// `kill` d'un terminal vivant : il sort, puis il est oublié de lui-même (liste et dossier). Un
+/// terminal sorti de lui-même reste listé : la frappe est refusée, l'écran reste lisible, et `kill`
+/// l'oublie.
 #[test]
 fn cli_kill() {
     let home = Home::start();
     let id = home.new_terminal(&[&home.workdir("tue"), "--background"]);
     home.ready(&id);
+    let dir = home.paths.terminals_dir().join(&id);
+    assert!(dir.is_dir());
     assert_eq!(home.term(&["kill", &id]), "");
+    let deadline = Instant::now() + WAIT;
+    while !home.list().is_empty() || dir.exists() {
+        assert!(Instant::now() < deadline, "terminal tué toujours là");
+        sleep(Duration::from_millis(100));
+    }
+    for args in [["read", &id], ["kill", &id]] {
+        let err = home.term_fails(&args);
+        assert!(err.contains("inconnu"), "{err}");
+    }
+
+    let id = home.new_terminal(&[&home.workdir("sorti"), "--background"]);
+    home.ready(&id);
+    home.send(&id, "exit 3");
     let deadline = Instant::now() + WAIT;
     while home.list()[0]["exited"] != true {
         assert!(Instant::now() < deadline, "terminal toujours vivant");
         sleep(Duration::from_millis(100));
     }
-    // Sorti : la frappe est refusée, l'écran reste lisible.
+    // Sorti de lui-même : toujours listé un moment après.
+    sleep(Duration::from_millis(500));
+    assert_eq!(home.list().len(), 1);
     let err = home.term_fails(&["send", &id, "echo perdu", "--enter"]);
     assert!(err.contains("sorti"), "{err}");
     home.term(&["read", &id]);
-    // Tué une seconde fois : oublié.
     home.term(&["kill", &id]);
     assert_eq!(home.list(), Vec::<serde_json::Value>::new());
-    for args in [["read", &id], ["kill", &id]] {
-        let err = home.term_fails(&args);
-        assert!(err.contains("inconnu"), "{err}");
-    }
 }
 
 #[test]

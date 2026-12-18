@@ -570,7 +570,8 @@ mod unix {
         conn.terminal_kill(&flooder).await.unwrap();
     }
 
-    /// `kill` d'un terminal vivant : SIGHUP, sortie ; puis l'oublier finit le flux attaché.
+    /// `kill` d'un terminal vivant : SIGHUP, sortie, puis il est oublié de lui-même, ce qui finit le
+    /// flux attaché.
     #[tokio::test]
     async fn kill_ends_attached_streams() {
         let home = Home::new().await;
@@ -581,8 +582,9 @@ mod unix {
         let mut view = View::attach(&conn, &id, 80, 24).await;
         conn.terminal_kill(&id).await.unwrap();
         wait_exit(&mut events, &id).await;
-        conn.terminal_kill(&id).await.unwrap();
         view.ended().await;
+        let listed = conn.terminal_list().await.unwrap();
+        assert!(listed.iter().all(|t| t.terminal_id != id), "{listed:?}");
     }
 
     /// Un client se coupe en plein flux : l'autre continue jusqu'au bout.

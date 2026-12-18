@@ -96,7 +96,7 @@ enum TermCommand {
         #[arg(long)]
         scrollback: bool,
     },
-    /// Arrête le terminal (SIGHUP) ; déjà sorti, il est oublié
+    /// Arrête le terminal (SIGHUP), puis l'oublie une fois sorti ; déjà sorti, il est oublié aussitôt
     Kill { id: String },
 }
 

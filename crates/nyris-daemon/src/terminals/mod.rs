@@ -197,6 +197,7 @@ pub(crate) fn start(
 ) -> (Arc<Terminals>, JoinHandle<()>) {
     let (host_tx, host) = watch::channel(None);
     let (events, _) = broadcast::channel(EVENTS);
+    let (reap, mut reaped) = mpsc::unbounded_channel();
     let dir = paths.terminals_dir();
     if let Err(e) = crate::private::dir(&dir) {
         tracing::error!(dir = %dir.display(), error = %e, "dossier des terminaux");
@@ -212,6 +213,7 @@ pub(crate) fn start(
             events,
             host: host.clone(),
             db: Some(db.clone()),
+            reap,
         },
         clients: Mutex::new(HashMap::new()),
         streams: Arc::default(),
@@ -238,6 +240,16 @@ pub(crate) fn start(
             }
         });
     }
+    // Terminaux tués à la demande, oubliés une fois leur sortie accusée (`session::acks`).
+    let weak = Arc::downgrade(&terminals);
+    tokio::spawn(async move {
+        while let Some(id) = reaped.recv().await {
+            let Some(terminals) = weak.upgrade() else {
+                return;
+            };
+            terminals.forget(&id);
+        }
+    });
     terminals.restore_all();
     let supervisor = tokio::spawn(supervise(paths, bin, alive, host_tx, terminals.clone()));
     (terminals, supervisor)
@@ -944,7 +956,14 @@ impl Terminals {
     pub(crate) async fn kill(&self, req: v1::TerminalKill) -> Result<(), v1::Error> {
         let id = &req.terminal_id;
         let term = self.get(id).ok_or_else(|| not_found(id))?;
-        if term.meta().exit.is_some() {
+        // Noté avant le signal : sa sortie, une fois accusée, l'oubliera (`session::acks`). Déjà
+        // sorti : oublié tout de suite.
+        let exited = {
+            let mut meta = term.meta();
+            meta.kill_requested = true;
+            meta.exit.is_some()
+        };
+        if exited {
             self.forget(id);
             return Ok(());
         }
@@ -1014,6 +1033,7 @@ mod tests {
                 events,
                 host,
                 db: None,
+                reap: mpsc::unbounded_channel().0,
             },
             clients: Mutex::default(),
             streams: Arc::default(),
