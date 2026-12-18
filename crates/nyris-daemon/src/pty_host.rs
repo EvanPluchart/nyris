@@ -134,7 +134,9 @@ impl PtyHostClient {
                 Ok(Err(Attempt::Absent)) => {
                     // Un second hôte lancé en même temps perd le verrou et sort.
                     if launched.is_none_or(|at| at.elapsed() >= RELAUNCH_EVERY) {
-                        client::spawn_detached(paths, bin)?;
+                        client::spawn_detached(paths, bin).map_err(|e| {
+                            io::Error::new(e.kind(), format!("{} : {e}", bin.display()))
+                        })?;
                         launched = Some(Instant::now());
                     }
                     io::Error::new(io::ErrorKind::NotFound, "pty-host absent")
@@ -190,11 +192,6 @@ impl PtyHostClient {
     pub fn events(&self) -> mpsc::Receiver<PtyEvent> {
         let taken = self.events.lock().unwrap_or_else(|e| e.into_inner()).take();
         taken.unwrap_or_else(|| mpsc::channel(1).1)
-    }
-
-    /// Faux dès que la connexion est perdue.
-    pub fn is_connected(&self) -> bool {
-        !self.reader.is_finished()
     }
 
     /// Crée un PTY ; rend le pid de l'enfant. Ses `Data` suivent la réponse.
