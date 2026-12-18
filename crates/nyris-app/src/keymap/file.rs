@@ -2,6 +2,7 @@
 //! (`build`). Une entrée invalide est ignorée et signalée, les autres s'appliquent ; rien ne
 //! panique sur le contenu du fichier.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{
@@ -43,6 +44,8 @@ pub struct KeymapError {
 pub fn parse(text: &str) -> (Vec<UserEntry>, Vec<KeymapError>) {
     let mut entries = Vec::new();
     let mut errors = Vec::new();
+    // Certains éditeurs écrivent un BOM UTF-8, que `serde_json` refuse.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     match serde_json::from_str::<Value>(text) {
         Err(e) => errors.push(error(None, None, format!("JSON invalide : {e}"))),
         Ok(Value::Array(blocks)) => {
@@ -117,11 +120,22 @@ fn parse_action(value: Value) -> Result<UserAction, String> {
 const BAD_ACTION: &str = "action attendue : \"nom\", [\"nom\", {…}] ou null";
 
 /// Construit un `KeyBinding` par entrée ; une entrée qui échoue est signalée, jamais fatale.
+/// Un contexte invalide écarte tout son bloc, avec une seule erreur (sans frappe).
 pub fn build(entries: &[UserEntry], cx: &App) -> (Vec<KeyBinding>, Vec<KeymapError>) {
     let mut bindings = Vec::new();
     let mut errors = Vec::new();
+    let mut bad_blocks = HashSet::new();
     for entry in entries {
-        match build_one(entry, cx) {
+        let context = match parse_context(entry.context.as_deref()) {
+            Ok(context) => context,
+            Err(message) => {
+                if bad_blocks.insert(entry.index) {
+                    errors.push(error(Some(entry.index), None, message));
+                }
+                continue;
+            }
+        };
+        match build_one(entry, context, cx) {
             Ok(binding) => bindings.push(binding),
             Err(message) => {
                 errors.push(error(Some(entry.index), Some(entry.keys.clone()), message))
@@ -131,17 +145,22 @@ pub fn build(entries: &[UserEntry], cx: &App) -> (Vec<KeyBinding>, Vec<KeymapErr
     (bindings, errors)
 }
 
-fn build_one(entry: &UserEntry, cx: &App) -> Result<KeyBinding, String> {
-    check_keystrokes(&entry.keys, cx)?;
-    let context = entry
-        .context
-        .as_deref()
+fn parse_context(context: Option<&str>) -> Result<Option<Rc<KeyBindingContextPredicate>>, String> {
+    context
         .map(|context| {
             KeyBindingContextPredicate::parse(context)
                 .map(Rc::new)
                 .map_err(|e| format!("contexte invalide « {context} » : {e}"))
         })
-        .transpose()?;
+        .transpose()
+}
+
+fn build_one(
+    entry: &UserEntry,
+    context: Option<Rc<KeyBindingContextPredicate>>,
+    cx: &App,
+) -> Result<KeyBinding, String> {
+    check_keystrokes(&entry.keys, cx)?;
     let (action, input): (Box<dyn Action>, _) = match &entry.action {
         UserAction::Disable => (Box::new(NoAction), None),
         UserAction::Named(name, data) => {
@@ -174,6 +193,15 @@ fn check_keystrokes(keys: &str, cx: &App) -> Result<(), String> {
     }
     for stroke in keys.split_whitespace() {
         match Keystroke::parse_with_os(stroke, os) {
+            // « ctrl+k » (style VS Code) n'a pas de tiret : gpui y lit une touche nommée
+            // « ctrl+k », qui ne se déclencherait jamais.
+            Ok(parsed) if parsed.key.chars().count() > 1 && parsed.key.contains('+') => {
+                return Err(format!(
+                    "{} ; les touches se joignent par un tiret : « {} »",
+                    bad_stroke(stroke),
+                    stroke.replace('+', "-")
+                ));
+            }
             Ok(parsed) if !parsed.key.is_empty() => {}
             _ => return Err(bad_stroke(stroke)),
         }
@@ -319,7 +347,8 @@ mod tests {
                 [
                     (Some(1), Some("cmd-j")),
                     (Some(2), Some("cmd-")),
-                    (Some(3), Some("cmd-b")),
+                    // Contexte invalide : erreur du bloc, sans frappe.
+                    (Some(3), None),
                 ],
                 "{errors:?}"
             );
@@ -367,6 +396,57 @@ mod tests {
             assert_eq!(errors, []);
             assert_eq!(bindings.len(), 1);
             assert!(gpui::is_no_action(bindings[0].action()));
+        });
+    }
+
+    /// Un éditeur ajoute parfois un BOM UTF-8 : `serde_json` le refuse, pas nous.
+    #[test]
+    fn parse_strips_utf8_bom() {
+        let text = "\u{feff}[{ \"bindings\": { \"cmd-k\": \"nyris::OpenPalette\" } }]";
+        let (entries, errors) = parse(text);
+        assert_eq!(errors, []);
+        assert_eq!(entries.len(), 1);
+    }
+
+    /// Un contexte invalide casse tout son bloc : une seule erreur, pas une par raccourci.
+    #[gpui::test]
+    fn build_bad_context_is_one_error_per_block(cx: &mut TestAppContext) {
+        let entries = [
+            entry(0, Some("a &&"), "cmd-a", named("nyris::OpenPalette")),
+            entry(0, Some("a &&"), "cmd-b", named("nyris::OpenPalette")),
+            entry(0, Some("a &&"), "cmd-c", named("nyris::OpenPalette")),
+            entry(1, Some("b ||"), "cmd-d", named("nyris::OpenPalette")),
+            entry(2, Some("Workspace"), "cmd-e", named("nyris::OpenPalette")),
+        ];
+        cx.update(|cx| {
+            let (bindings, errors) = build(&entries, cx);
+            let failed: Vec<_> = errors
+                .iter()
+                .map(|e| (e.entry, e.keys.as_deref()))
+                .collect();
+            assert_eq!(failed, [(Some(0), None), (Some(1), None)], "{errors:?}");
+            assert!(errors[0].message.contains("a &&"), "{errors:?}");
+            assert_eq!(bindings.len(), 1);
+        });
+    }
+
+    /// `ctrl+k` (style VS Code) passerait pour une touche nommée « ctrl+k » : on le refuse et on
+    /// propose `ctrl-k`. Un `+` seul, ou comme touche (`ctrl-+`), reste une frappe valide.
+    #[gpui::test]
+    fn build_rejects_plus_separated_keystrokes(cx: &mut TestAppContext) {
+        let entries = [
+            entry(0, None, "ctrl+k", named("nyris::Quit")),
+            entry(1, None, "cmd+shift+p", named("nyris::Quit")),
+            entry(2, None, "+", named("nyris::Quit")),
+            entry(3, None, "ctrl-+", named("nyris::Quit")),
+        ];
+        cx.update(|cx| {
+            let (bindings, errors) = build(&entries, cx);
+            assert_eq!(bindings.len(), 2, "{errors:?}");
+            assert_eq!(errors.len(), 2, "{errors:?}");
+            assert_eq!(errors[0].keys.as_deref(), Some("ctrl+k"));
+            assert!(errors[0].message.contains("« ctrl-k »"), "{errors:?}");
+            assert!(errors[1].message.contains("« cmd-shift-p »"), "{errors:?}");
         });
     }
 }

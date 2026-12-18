@@ -1,0 +1,463 @@
+//! `keybindings.json` : application par-dessus les défauts, rechargement à chaud, erreurs en toast.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gpui::{AnyWindowHandle, App};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::notification::Notification;
+use notify::Watcher as _;
+
+use super::KeymapBase;
+use super::file::{self, KeymapError};
+
+/// Délai laissé aux enregistrements en rafale (éditeur qui écrit puis renomme) avant de relire.
+const DEBOUNCE: Duration = Duration::from_millis(100);
+/// Erreurs détaillées dans le toast ; les suivantes sont comptées.
+const MAX_LISTED: usize = 3;
+
+/// Remplace tout le keymap : copie de base (gpui-kit + défauts Nyris), puis les raccourcis de
+/// `text` en dernier, donc prioritaires. `None` = pas de fichier. Une entrée invalide est
+/// signalée et ignorée ; un texte entièrement invalide laisse les défauts. Jamais de keymap vide.
+///
+/// `KeymapBase` doit exister (`install_defaults`) : `clear_key_bindings` vide aussi les raccourcis
+/// internes des composants, que seule cette copie permet de remettre.
+pub fn apply_user_keymap(text: Option<&str>, cx: &mut App) -> Vec<KeymapError> {
+    let (user, errors) = match text {
+        None => (Vec::new(), Vec::new()),
+        Some(text) => {
+            let (entries, mut errors) = file::parse(text);
+            let (bindings, build_errors) = file::build(&entries, cx);
+            errors.extend(build_errors);
+            (bindings, errors)
+        }
+    };
+    let base = cx.global::<KeymapBase>().0.clone();
+    cx.clear_key_bindings();
+    cx.bind_keys(base);
+    cx.bind_keys(user);
+    errors
+}
+
+/// Lit `path` et l'applique. Fichier absent : défauts seuls, sans erreur. Fichier illisible
+/// (droits, pas de l'UTF-8) : une erreur, le keymap actif reste en place.
+pub fn load_keymap(path: &Path, cx: &mut App) -> Vec<KeymapError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::warn!("{} illisible : {e}", path.display());
+            return vec![KeymapError {
+                entry: None,
+                keys: None,
+                message: format!("fichier illisible : {e}"),
+            }];
+        }
+    };
+    let errors = apply_user_keymap(text.as_deref(), cx);
+    for e in &errors {
+        tracing::warn!("{} : {}", path.display(), describe(e));
+    }
+    errors
+}
+
+/// Identifie le toast des raccourcis : un nouveau remplace l'ancien au lieu de s'empiler.
+struct KeymapToast;
+
+/// Un seul toast d'avertissement dans `window` pour tous les `errors` d'un chargement ; sans
+/// erreur, retire celui d'un chargement précédent (le fichier vient d'être corrigé).
+pub fn show_errors(errors: &[KeymapError], window: AnyWindowHandle, cx: &mut App) {
+    let shown = window.update(cx, |_, window, cx| {
+        if errors.is_empty() {
+            window.remove_notification::<KeymapToast>(cx);
+        } else {
+            let toast = Notification::warning(message(errors))
+                .title(title(errors))
+                .id::<KeymapToast>();
+            window.push_notification(toast, cx);
+        }
+    });
+    if let Err(e) = shown {
+        tracing::warn!("erreurs de raccourcis non affichées : {e}");
+    }
+}
+
+fn title(errors: &[KeymapError]) -> String {
+    match errors.len() {
+        1 => "keybindings.json : 1 problème".to_owned(),
+        n => format!("keybindings.json : {n} problèmes"),
+    }
+}
+
+fn message(errors: &[KeymapError]) -> String {
+    let mut lines: Vec<String> = errors.iter().take(MAX_LISTED).map(describe).collect();
+    match errors.len().saturating_sub(MAX_LISTED) {
+        0 => {}
+        1 => lines.push("… et 1 autre".to_owned()),
+        n => lines.push(format!("… et {n} autres")),
+    }
+    lines.push("Les autres raccourcis restent actifs.".to_owned());
+    lines.join("\n")
+}
+
+/// « Entrée 3, « cmd-k » : … » ; les numéros comptent à partir de 1, comme l'utilisateur.
+fn describe(error: &KeymapError) -> String {
+    match (error.entry, &error.keys) {
+        (Some(entry), Some(keys)) => {
+            format!("Entrée {}, « {keys} » : {}", entry + 1, error.message)
+        }
+        (Some(entry), None) => format!("Entrée {} : {}", entry + 1, error.message),
+        (None, _) => error.message.clone(),
+    }
+}
+
+/// Surveille le **dossier** de `path` (un éditeur remplace le fichier par renommage : un watcher
+/// posé sur le fichier perdrait l'inode) et recharge, anti-rebond de [`DEBOUNCE`], sur le thread
+/// UI. Les erreurs vont en toast dans la fenêtre principale. Ne charge pas le fichier lui-même :
+/// voir [`load_keymap`]. Si la surveillance échoue, le fichier reste lu au démarrage seulement.
+pub fn watch_keymap(path: PathBuf, cx: &mut App) {
+    if let Err(e) = start_watching(path, cx) {
+        tracing::error!("rechargement à chaud de keybindings.json désactivé : {e}");
+    }
+}
+
+fn start_watching(path: PathBuf, cx: &mut App) -> notify::Result<()> {
+    let (Some(dir), Some(name)) = (
+        path.parent().map(Path::to_owned),
+        path.file_name().map(ToOwned::to_owned),
+    ) else {
+        return Err(notify::Error::generic(
+            "chemin sans dossier ni nom de fichier",
+        ));
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        dir
+    };
+    // Pas encore de dossier de configuration : le créer pour pouvoir le surveiller.
+    std::fs::create_dir_all(&dir)?;
+
+    let (tx, rx) = async_channel::bounded(1);
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        match event {
+            // Hors `Access` : lire le fichier ne doit pas relancer un rechargement.
+            Ok(event) if concerns(&event, &name) => {
+                let _ = tx.try_send(());
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!("surveillance de keybindings.json : {e}"),
+        }
+    })?;
+    watcher.watch(&dir, notify::RecursiveMode::NonRecursive)?;
+
+    cx.spawn(async move |cx| {
+        // Le watcher s'arrête avec la tâche : le garder en vie ici.
+        let _watcher = watcher;
+        while rx.recv().await.is_ok() {
+            cx.background_executor().timer(DEBOUNCE).await;
+            // Rafale : un seul rechargement pour tous les événements arrivés pendant l'attente.
+            while rx.try_recv().is_ok() {}
+            cx.update(|cx| {
+                let errors = load_keymap(&path, cx);
+                // La fenêtre principale est la première ouverte ; avant elle, l'erreur est loguée.
+                if let Some(window) = cx.windows().first().copied() {
+                    show_errors(&errors, window, cx);
+                }
+            });
+        }
+    })
+    .detach();
+    Ok(())
+}
+
+/// L'événement touche-t-il `name` ? Un rescan (événements perdus) ou un événement sans chemin
+/// comptent aussi : un rechargement de trop coûte moins qu'un raccourci resté périmé.
+fn concerns(event: &notify::Event, name: &std::ffi::OsStr) -> bool {
+    use notify::EventKind::{Any, Create, Modify, Remove};
+    let kind = matches!(event.kind, Any | Create(_) | Modify(_) | Remove(_));
+    let path = event.paths.is_empty() || event.paths.iter().any(|p| p.file_name() == Some(name));
+    event.need_rescan() || (kind && path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use gpui::{AppContext as _, EmptyView, Keystroke, TestAppContext};
+    use gpui_kit::component::Root;
+
+    use super::*;
+    use crate::keymap::{KeymapBase, install_defaults};
+
+    fn setup(cx: &mut App) {
+        gpui_kit::init(cx);
+        install_defaults(cx);
+    }
+
+    /// Actions que `keys` déclenche (la gagnante d'abord), sans contexte de focus.
+    fn resolve(cx: &App, keys: &str) -> Vec<String> {
+        let stroke = Keystroke::parse_with_os(keys, cx.platform_info().os).unwrap();
+        let (bindings, _) = cx
+            .key_bindings()
+            .borrow()
+            .bindings_for_input(&[stroke], &[]);
+        bindings
+            .iter()
+            .map(|b| b.action().name().to_owned())
+            .collect()
+    }
+
+    fn count_prefix(cx: &App, prefix: &str) -> usize {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        keymap
+            .bindings()
+            .filter(|b| b.action().name().starts_with(prefix))
+            .count()
+    }
+
+    const QUIT_ON_K: &str = r#"[{ "bindings": { "secondary-k": "nyris::Quit" } }]"#;
+
+    #[gpui::test]
+    fn reload_keeps_internal_bindings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            setup(cx);
+            let internal = count_prefix(cx, "input::");
+            assert!(internal > 0, "aucun binding input:: de gpui-kit");
+            let total = cx.key_bindings().borrow().bindings().len();
+
+            assert_eq!(apply_user_keymap(Some(QUIT_ON_K), cx), []);
+            assert_eq!(resolve(cx, "secondary-k")[0], "nyris::Quit");
+            assert_eq!(count_prefix(cx, "input::"), internal);
+            assert_eq!(apply_user_keymap(None, cx), []);
+            assert_eq!(count_prefix(cx, "input::"), internal);
+            // Sans fichier : exactement la base, rien de plus (pas d'accumulation).
+            assert_eq!(cx.key_bindings().borrow().bindings().len(), total);
+            assert_eq!(total, cx.global::<KeymapBase>().0.len());
+        });
+    }
+
+    #[gpui::test]
+    fn user_binding_wins_over_default(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            setup(cx);
+            assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
+            assert_eq!(apply_user_keymap(Some(QUIT_ON_K), cx), []);
+            assert_eq!(
+                resolve(cx, "secondary-k"),
+                ["nyris::Quit", "nyris::OpenPalette"]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn null_disables_default(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            setup(cx);
+            let text = r#"[{ "bindings": { "secondary-k": null } }]"#;
+            assert_eq!(apply_user_keymap(Some(text), cx), []);
+            assert_eq!(resolve(cx, "secondary-k"), [] as [&str; 0]);
+            // Les autres frappes de la même action restent liées.
+            assert_eq!(resolve(cx, "secondary-shift-p"), ["nyris::OpenPalette"]);
+        });
+    }
+
+    #[gpui::test]
+    fn invalid_file_keeps_defaults(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            setup(cx);
+            let total = cx.key_bindings().borrow().bindings().len();
+            let errors = apply_user_keymap(Some("[{ \"bindings\": "), cx);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].entry, None);
+            assert_eq!(cx.key_bindings().borrow().bindings().len(), total);
+            assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
+        });
+    }
+
+    #[gpui::test]
+    fn invalid_entries_are_skipped_valid_ones_apply(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            setup(cx);
+            let text = r#"[
+                { "bindings": { "secondary-j": "nyris::Inexistant", "secondary-k": "nyris::Quit" } },
+                { "context": "a &&", "bindings": { "secondary-l": "nyris::Quit" } }
+            ]"#;
+            let errors = apply_user_keymap(Some(text), cx);
+            assert_eq!(errors.len(), 2, "{errors:?}");
+            assert_eq!(resolve(cx, "secondary-j"), [] as [&str; 0]);
+            assert_eq!(resolve(cx, "secondary-k")[0], "nyris::Quit");
+            assert_eq!(resolve(cx, "secondary-b"), ["nyris::ToggleSidebar"]);
+        });
+    }
+
+    #[gpui::test]
+    fn missing_file_means_defaults_and_no_error(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        cx.update(|cx| {
+            setup(cx);
+            std::fs::write(&path, QUIT_ON_K).unwrap();
+            assert_eq!(load_keymap(&path, cx), []);
+            assert_eq!(resolve(cx, "secondary-k")[0], "nyris::Quit");
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(load_keymap(&path, cx), []);
+            assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
+            // Illisible (ici : un dossier) : une erreur, le keymap actif reste en place.
+            std::fs::create_dir(&path).unwrap();
+            let errors = load_keymap(&path, cx);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
+        });
+    }
+
+    #[test]
+    fn toast_text_lists_three_errors_then_counts_the_rest() {
+        let error = |entry, keys: Option<&str>, message: &str| KeymapError {
+            entry,
+            keys: keys.map(str::to_owned),
+            message: message.to_owned(),
+        };
+        let errors = [
+            error(Some(0), Some("cmd-j"), "action inconnue : « a::B »"),
+            error(Some(2), None, "contexte invalide « a && »"),
+            error(None, None, "JSON invalide : oups"),
+            error(Some(3), Some("cmd-x"), "quatrième"),
+            error(Some(4), Some("cmd-y"), "cinquième"),
+        ];
+        assert_eq!(title(&errors[..1]), "keybindings.json : 1 problème");
+        assert_eq!(title(&errors), "keybindings.json : 5 problèmes");
+        let text = message(&errors);
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            [
+                "Entrée 1, « cmd-j » : action inconnue : « a::B »",
+                "Entrée 3 : contexte invalide « a && »",
+                "JSON invalide : oups",
+                "… et 2 autres",
+                "Les autres raccourcis restent actifs.",
+            ]
+        );
+        assert!(message(&errors[..4]).contains("… et 1 autre\n"));
+        assert!(!message(&errors[..3]).contains('…'));
+    }
+
+    #[gpui::test]
+    fn errors_show_a_single_toast(cx: &mut TestAppContext) {
+        cx.update(setup);
+        let window = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        let errors: Vec<_> = (0..6)
+            .map(|i| KeymapError {
+                entry: Some(i),
+                keys: Some(format!("cmd-{i}")),
+                message: "action inconnue".into(),
+            })
+            .collect();
+        let toasts = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| window.notifications(cx).len())
+                .unwrap()
+        };
+        cx.update(|cx| show_errors(&errors, window.into(), cx));
+        assert_eq!(toasts(cx), 1);
+        // Un nouveau chargement remplace le toast précédent au lieu de s'empiler.
+        cx.update(|cx| show_errors(&errors[..2], window.into(), cx));
+        assert_eq!(toasts(cx), 1);
+    }
+
+    /// Attend jusqu'à 5 s (temps réel : le watcher réveille l'exécuteur depuis son thread).
+    async fn wait_for(cx: &mut TestAppContext, what: &str, ready: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cx.update(|cx| ready(cx)) {
+            assert!(Instant::now() < deadline, "délai dépassé : {what}");
+            cx.executor().timer(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Un utilisateur qui tape dans son éditeur enregistre des états intermédiaires : aucun
+    /// plantage, les entrées valides s'appliquent, un seul toast, même quand le fichier se répare.
+    #[gpui::test]
+    async fn watcher_saves_in_progress_show_one_toast(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        cx.update(|cx| {
+            setup(cx);
+            watch_keymap(path.clone(), cx);
+        });
+        let window = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        let first = |cx: &App| resolve(cx, "secondary-j").first().cloned();
+        let toasts = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| window.notifications(cx).len())
+                .unwrap()
+        };
+
+        // Trois erreurs d'entrée (dont une de bloc) et une entrée valide.
+        let partial = r#"[
+            { "bindings": { "secondary-j": "nyris::Quit", "secondary-x": "nyris::Inexistant" } },
+            { "context": "a &&", "bindings": { "secondary-y": "nyris::Quit", "secondary-z": "nyris::Quit" } },
+            42
+        ]"#;
+        std::fs::write(&path, partial).unwrap();
+        wait_for(cx, "entrées valides", |cx| {
+            first(cx).as_deref() == Some("nyris::Quit")
+        })
+        .await;
+        assert_eq!(toasts(cx), 1);
+
+        // JSON coupé en pleine frappe : défauts seuls, toujours un seul toast.
+        std::fs::write(&path, "[{ \"bindings\": { \"secondary-j\": ").unwrap();
+        wait_for(cx, "JSON invalide", |cx| first(cx).is_none()).await;
+        assert_eq!(toasts(cx), 1);
+        assert_eq!(
+            cx.update(|cx| resolve(cx, "secondary-k")),
+            ["nyris::OpenPalette"]
+        );
+    }
+
+    #[gpui::test]
+    async fn watcher_reloads_on_replace(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        cx.update(|cx| {
+            setup(cx);
+            watch_keymap(path.clone(), cx);
+        });
+        let first = |cx: &App| resolve(cx, "secondary-j").first().cloned();
+
+        std::fs::write(
+            &path,
+            r#"[{ "bindings": { "secondary-j": "nyris::Quit" } }]"#,
+        )
+        .unwrap();
+        wait_for(cx, "création", |cx| {
+            first(cx).as_deref() == Some("nyris::Quit")
+        })
+        .await;
+
+        // Un éditeur remplace le fichier par renommage : le dossier est surveillé, pas le fichier.
+        let next = br#"[{ "bindings": { "secondary-j": "nyris::ThemeDark" } }]"#;
+        crate::settings::write_atomic(&path, next).unwrap();
+        wait_for(cx, "remplacement", |cx| {
+            first(cx).as_deref() == Some("nyris::ThemeDark")
+        })
+        .await;
+
+        // Suppression : retour aux défauts, sans erreur ; recréation : de nouveau appliqué.
+        std::fs::remove_file(&path).unwrap();
+        wait_for(cx, "suppression", |cx| first(cx).is_none()).await;
+        std::fs::write(
+            &path,
+            r#"[{ "bindings": { "secondary-j": "nyris::Quit" } }]"#,
+        )
+        .unwrap();
+        wait_for(cx, "recréation", |cx| {
+            first(cx).as_deref() == Some("nyris::Quit")
+        })
+        .await;
+    }
+}

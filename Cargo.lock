@@ -4847,10 +4847,12 @@ name = "nyris-app"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "async-channel",
  "gpui",
  "gpui-kit",
  "gpui_platform",
  "gpui_util",
+ "notify",
  "nyris-protocol",
  "nyris-runtime",
  "nyris-ui",

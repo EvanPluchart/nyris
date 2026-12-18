@@ -40,6 +40,7 @@ fn main() -> ExitCode {
         .init();
 
     let settings_path = paths.settings_path();
+    let keybindings_path = paths.keybindings_path();
     let app_settings = match settings::load(&settings_path) {
         Loaded::Missing => AppSettings {
             settings: Settings::default(),
@@ -70,6 +71,9 @@ fn main() -> ExitCode {
             cx.set_global(app_settings);
             // Raccourcis avant les menus : macOS y affiche ceux déjà liés.
             keymap::install_defaults(cx);
+            keymap::watch_keymap(keybindings_path.clone(), cx);
+            // Les erreurs du fichier attendent la fenêtre pour s'afficher en toast.
+            let keymap_errors = keymap::load_keymap(&keybindings_path, cx);
             menus::init(cx);
             // Fermer la fenêtre quitte l'app ; le démon, détaché, continue.
             cx.on_window_closed(|cx, _| {
@@ -93,8 +97,12 @@ fn main() -> ExitCode {
                 nyris_ui::follow_system_appearance(window, cx);
                 cx.new(|cx| Shell::new(paths, window, cx))
             });
-            cx.spawn(async move |cx| {
-                if let Err(e) = window.await {
+            cx.spawn(async move |cx| match window.await {
+                Ok((window, _)) if !keymap_errors.is_empty() => {
+                    cx.update(|cx| keymap::show_errors(&keymap_errors, window, cx));
+                }
+                Ok(_) => {}
+                Err(e) => {
                     tracing::error!("ouverture de la fenêtre : {e:#}");
                     cx.update(|cx| cx.quit());
                 }

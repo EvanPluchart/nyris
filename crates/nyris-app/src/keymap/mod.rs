@@ -6,21 +6,19 @@ pub mod conflicts;
 mod defaults;
 #[allow(dead_code)]
 pub mod edit;
-// Utilisé par le rechargement de `keybindings.json` (tâche 3).
-#[allow(dead_code)]
 pub mod file;
+mod watch;
 
 use std::rc::Rc;
 
 use gpui::{App, Global, KeyBinding, KeyBindingContextPredicate};
 
 pub use defaults::{Os, default_bindings};
+pub use watch::{load_keymap, show_errors, watch_keymap};
 
 /// Copie de tous les bindings (gpui-kit + défauts Nyris) : `clear_key_bindings` vide tout, y
 /// compris les raccourcis internes des composants, il faut donc les remettre à chaque rechargement.
-// Lu par le rechargement de `keybindings.json` (tâche 3).
-#[allow(dead_code)]
-pub struct KeymapBase(Vec<KeyBinding>);
+pub struct KeymapBase(pub(super) Vec<KeyBinding>);
 
 impl Global for KeymapBase {}
 

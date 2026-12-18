@@ -6,10 +6,14 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# `async-channel` et `notify` : déjà dans l'arbre via gpui-kit (même version), pour la
+# surveillance de keybindings.json.
+async-channel = "2"
 gpui.workspace = true
 gpui-kit.workspace = true
 gpui_platform.workspace = true
 gpui_util.workspace = true
+notify = "9"
 nyris-protocol.workspace = true
 nyris-runtime.workspace = true
 nyris-ui.workspace = true
