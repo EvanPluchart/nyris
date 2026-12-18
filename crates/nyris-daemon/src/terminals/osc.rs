@@ -123,6 +123,12 @@ fn file_url_path(url: &[u8]) -> Option<String> {
     valid_cwd(&path).then_some(path)
 }
 
+/// Titre (OSC 0/2) sans caractère de contrôle : l'analyseur jette les C0, mais DEL et les C1 en UTF-8
+/// passent ; un client qui l'affiche (liste, barre de titre) ne doit rien en exécuter.
+pub(super) fn clean_title(title: &str) -> String {
+    title.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// Dossier courant acceptable venant du flux d'un terminal (OSC 7) ou de la base : aucun caractère de
 /// contrôle ; chemin absolu (`/…` sous Unix) ; sous Windows, lecteur et chemin absolu (`X:\…`,
 /// `X:/…`) seulement : jamais un chemin réseau (`\\serveur\partage`, `//serveur`) ni de périphérique
@@ -169,6 +175,11 @@ fn hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_title_drops_controls() {
+        assert_eq!(clean_title("a\u{7f}b\u{9b}31mc\u{1b}d é"), "ab31mcd é");
+    }
 
     /// Chemin `/C:/…` : absolu sous Unix, et lecteur sous Windows (où `/tmp` serait refusé).
     const STREAM: &[u8] = b"avant\x1b]7;file://localhost/C:/tmp/sous%20dossier%20%C3%A9\x07\

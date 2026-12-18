@@ -85,12 +85,16 @@ enum TermCommand {
         #[arg(long)]
         enter: bool,
     },
-    /// Affiche le texte visible du terminal
+    /// Affiche le texte visible du terminal, en lignes logiques : une ligne repliée par l'écran est
+    /// recollée, le nombre de lignes n'est donc pas celui des rangées de l'écran
     Read {
         id: String,
-        /// Seulement les N dernières lignes non vides
+        /// Seulement les N dernières lignes (lignes vides du bas retirées, celles du milieu gardées)
         #[arg(long, value_name = "N")]
         lines: Option<usize>,
+        /// L'historique d'abord, puis l'écran
+        #[arg(long)]
+        scrollback: bool,
     },
     /// Arrête le terminal (SIGHUP) ; déjà sorti, il est oublié
     Kill { id: String },
@@ -224,12 +228,18 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
             let id = within(CREATE_TIMEOUT, conn.terminal_create(create)).await?;
             if let Some(tree) = layout {
                 let tree = add_pane(tree, &id).to_string();
-                within(REQUEST_TIMEOUT, conn.layout_set(&tree)).await?;
+                if let Err(e) = within(REQUEST_TIMEOUT, conn.layout_set(&tree)).await {
+                    // Le terminal existe : son identifiant permet de le retrouver (ou de le tuer).
+                    let id = printable(&id);
+                    return Err(
+                        format!("terminal {id} créé, disposition non mise à jour : {e}").into(),
+                    );
+                }
             }
             if json {
                 println!("{}", json!({ "terminal_id": id }));
             } else {
-                println!("{id}");
+                println!("{}", printable(&id));
             }
         }
         TermCommand::List { json } => {
@@ -265,7 +275,11 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
             }
             within(REQUEST_TIMEOUT, conn.terminal_input(&id, &data)).await?;
         }
-        TermCommand::Read { id, lines } => {
+        TermCommand::Read {
+            id,
+            lines,
+            scrollback,
+        } => {
             // Attaché en 0×0 : ni vue ni pilote. Le flux lâché envoie `TerminalDetach`.
             let snapshot = within(READ_TIMEOUT, async {
                 let mut stream = conn.terminal_attach(&id, 0, 0).await?;
@@ -277,9 +291,8 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
                 }
             })
             .await?;
-            let mut text = screen_text(&snapshot);
+            let mut text = screen_text(&snapshot, scrollback);
             if let Some(n) = lines {
-                text.retain(|l| !l.is_empty());
                 text.drain(..text.len().saturating_sub(n));
             }
             for line in text {
@@ -306,13 +319,14 @@ fn list_line(t: &v1::TerminalInfo) -> String {
     )
 }
 
-/// `text` aux caractères de contrôle échappés (`\u{1b}`, `\n`, `\t`…) : une chaîne venue d'un terminal
-/// (dossier par OSC 7 ou inspection, texte de l'écran) ne pilote pas le terminal de l'utilisateur et
-/// ne forge pas de ligne dans une sortie qu'un agent analyse.
+/// `text` aux caractères de contrôle échappés (`\u{1b}`, `\n`, `\t`…), et `\` en `\\` pour rester
+/// sans ambiguïté : une chaîne venue d'un terminal (dossier par OSC 7 ou inspection, texte de
+/// l'écran) ne pilote pas le terminal de l'utilisateur et ne forge pas de ligne dans une sortie
+/// qu'un agent analyse.
 fn printable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() {
+        if c.is_control() || c == '\\' {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -321,14 +335,40 @@ fn printable(text: &str) -> String {
     out
 }
 
-/// Disposition enregistrée ; `None` si vide. Illisible : erreur, pour ne jamais l'écraser.
+/// Disposition enregistrée ; `None` si vide. Illisible ou de forme inconnue : erreur, pour ne jamais
+/// l'écraser.
 fn parse_layout(tree: &str) -> Result<Option<Value>, String> {
     if tree.trim().is_empty() {
         return Ok(None);
     }
-    serde_json::from_str(tree)
-        .map(Some)
-        .map_err(|e| format!("disposition illisible, laissée telle quelle : {e}"))
+    let unreadable = |why: String| format!("disposition illisible, laissée telle quelle : {why}");
+    let tree: Value = serde_json::from_str(tree).map_err(|e| unreadable(e.to_string()))?;
+    match active_panes(&tree) {
+        Some(0 | 1) => Ok(Some(tree)),
+        Some(_) => Err(unreadable("plusieurs panneaux actifs".into())),
+        None => Err(unreadable("forme inattendue".into())),
+    }
+}
+
+/// Nombre de panneaux actifs sous `node` ; `None` s'il n'a pas la forme d'un arbre de disposition :
+/// panneau `{"terminal": "<id>", "active"?: bool}`, ou scission `{"split": "h"|"v", "children":
+/// [nœuds…]}` d'au moins un enfant (une scission vide ne montre rien : l'app n'en écrit pas). Les
+/// autres clés sont permises (réglages futurs de l'app, comme les proportions).
+fn active_panes(node: &Value) -> Option<usize> {
+    let node = node.as_object()?;
+    if let Some(terminal) = node.get("terminal") {
+        terminal.as_str().filter(|_| !node.contains_key("split"))?;
+        return match node.get("active") {
+            None => Some(0),
+            Some(active) => active.as_bool().map(usize::from),
+        };
+    }
+    let split = node.get("split")?.as_str()?;
+    let children = node.get("children")?.as_array()?;
+    if !matches!(split, "h" | "v") || children.is_empty() || node.contains_key("active") {
+        return None;
+    }
+    children.iter().map(active_panes).sum()
 }
 
 /// `tree` (arbre de l'app : `{"split":"h|v","children":[…]}` ou `{"terminal":"<id>"}`, `h` = côte à
@@ -374,21 +414,50 @@ fn take_active(node: &mut Value) -> bool {
     node.as_object_mut().and_then(|o| o.remove("active")) == Some(Value::Bool(true))
 }
 
-/// Lignes visibles de l'écran actif, sans blancs de fin, lignes vides du bas retirées.
-fn screen_text(s: &v1::TerminalSnapshot) -> Vec<String> {
+/// Lignes logiques de l'écran actif (historique d'abord si `scrollback`) : rangées repliées recollées,
+/// blancs de fin coupés, lignes vides du bas retirées.
+fn screen_text(s: &v1::TerminalSnapshot, scrollback: bool) -> Vec<String> {
     let grid = if s.modes & ALT_SCREEN != 0 {
         &s.alt
     } else {
         &s.primary
     };
-    let mut lines: Vec<String> = grid.iter().flat_map(|g| &g.rows).map(row_text).collect();
+    let empty = v1::TerminalGrid::default();
+    let grid = grid.as_ref().unwrap_or(&empty);
+    // Historique : du plus récent au plus ancien dans l'instantané.
+    let history = grid.scrollback.iter().rev().filter(|_| scrollback);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for row in history.chain(&grid.rows) {
+        line.push_str(&row_text(row));
+        if row.wrapped {
+            // Rangée repliée : pleine jusqu'au bout. Ses cellules vides de fin, omises dans
+            // l'instantané, sont des espaces de la ligne (repli sur une espace).
+            let cells: usize = row
+                .runs
+                .iter()
+                .map(|r| match r.widths.len() {
+                    0 => r.text.chars().count(),
+                    n => n,
+                })
+                .sum();
+            let missing = (s.cols as usize).saturating_sub(cells);
+            line.extend(std::iter::repeat_n(' ', missing));
+        } else {
+            lines.push(printable(line.trim_end()));
+            line.clear();
+        }
+    }
+    if !line.is_empty() {
+        lines.push(printable(line.trim_end()));
+    }
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
     lines
 }
 
-/// Texte d'une ligne, sans les cellules d'espacement des caractères larges ni les blancs de fin.
+/// Texte brut d'une rangée, sans les cellules d'espacement des caractères larges.
 fn row_text(row: &v1::Row) -> String {
     let mut text = String::new();
     for run in &row.runs {
@@ -408,8 +477,7 @@ fn row_text(row: &v1::Row) -> String {
             }
         }
     }
-    // Les cellules ne gardent pas les C0 (exécutés par l'émulateur), mais un C1 en UTF-8 s'affiche.
-    printable(text.trim_end())
+    text
 }
 
 /// Attend `request` au plus `limit` ; au-delà, elle est abandonnée avec sa connexion.
@@ -456,8 +524,32 @@ mod tests {
                 { "terminal": "b", "active": true },
             ]})
         );
-        assert!(parse_layout("{").is_err());
         assert_eq!(parse_layout("").unwrap(), None);
+    }
+
+    #[test]
+    fn parse_layout_rejects_unknown_shapes() {
+        let two_active = r#"{"split":"h","children":[{"terminal":"a","active":true},
+            {"terminal":"b","active":true}]}"#;
+        for tree in [
+            "{",
+            "null",
+            "{}",
+            "[]",
+            r#"{"type":"row"}"#,
+            two_active,
+            r#"{"split":"h","children":[]}"#,
+            r#"{"split":"x","children":[{"terminal":"a"}]}"#,
+            r#"{"terminal":1}"#,
+            r#"{"terminal":"a","active":"oui"}"#,
+            r#"{"split":"h","active":true,"children":[{"terminal":"a"}]}"#,
+        ] {
+            let err = parse_layout(tree).expect_err(tree);
+            assert!(err.starts_with("disposition illisible"), "{err}");
+        }
+        let tree = r#"{"split":"v","ratio":0.5,"children":[{"terminal":"a"},
+            {"split":"h","children":[{"terminal":"b","active":true}]}]}"#;
+        assert!(parse_layout(tree).unwrap().is_some());
     }
 
     #[test]
@@ -469,6 +561,7 @@ mod tests {
         };
         let line = list_line(&t);
         assert_eq!(line, "id\tvivant\t/tmp/\\u{1b}]0;x\\u{7}\\n\\tfake");
+        assert_eq!(printable(r"C:\x\n"), r"C:\\x\\n");
         assert!(
             !line.chars().any(|c| c.is_control() && c != '\t'),
             "{line:?}"
@@ -476,13 +569,23 @@ mod tests {
         assert_eq!(line.matches('\t').count(), 2);
     }
 
-    #[test]
-    fn row_text_drops_wide_spacers() {
-        let run = |text: &str, widths: &[u8]| v1::StyleRun {
+    fn run(text: &str, widths: &[u8]) -> v1::StyleRun {
+        v1::StyleRun {
             text: text.into(),
             widths: widths.to_vec(),
             ..Default::default()
-        };
+        }
+    }
+
+    fn row(text: &str, wrapped: bool) -> v1::Row {
+        v1::Row {
+            runs: vec![run(text, &[])],
+            wrapped,
+        }
+    }
+
+    #[test]
+    fn row_text_drops_wide_spacers() {
         let row = v1::Row {
             runs: vec![
                 run("日 本  e\u{301}", &[1, 2, 1, 2, 0, 4]),
@@ -490,11 +593,44 @@ mod tests {
             ],
             wrapped: false,
         };
-        assert_eq!(row_text(&row), "日本 e\u{301}ok");
-        let c1 = v1::Row {
-            runs: vec![run("a\u{9b}31mb", &[])],
-            wrapped: false,
+        assert_eq!(row_text(&row), "日本 e\u{301}ok   ");
+    }
+
+    /// Rangées repliées recollées (historique compris, à travers la limite de l'écran), espaces au
+    /// point de repli gardés, blancs de fin et lignes vides du bas retirés, C1 échappé.
+    #[test]
+    fn screen_text_joins_wrapped_rows() {
+        let snapshot = v1::TerminalSnapshot {
+            cols: 9,
+            primary: Some(v1::TerminalGrid {
+                // Du plus récent au plus ancien.
+                scrollback: vec![row("host$ ech", true), row("ancienne", false)],
+                rows: vec![
+                    row("o sans-entree  ", false),
+                    row("", false),
+                    // Espace de fin omise (cellule vide) : rendue par la largeur de l'écran.
+                    row("un mot", true),
+                    row("coupé----", true),
+                    row("a\u{9b}31m  ", false),
+                    row("", false),
+                    row("", false),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
         };
-        assert_eq!(row_text(&c1), "a\\u{9b}31mb");
+        assert_eq!(
+            screen_text(&snapshot, false),
+            ["o sans-entree", "", "un mot   coupé----a\\u{9b}31m"]
+        );
+        assert_eq!(
+            screen_text(&snapshot, true),
+            [
+                "ancienne",
+                "host$ echo sans-entree",
+                "",
+                "un mot   coupé----a\\u{9b}31m"
+            ]
+        );
     }
 }

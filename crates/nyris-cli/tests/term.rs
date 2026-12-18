@@ -164,11 +164,13 @@ impl Home {
         assert_eq!(self.term(&["send", id, text]), "");
     }
 
-    /// Attend que `nyris term read` satisfasse `done` ; rend ses lignes.
+    /// Attend que `nyris term read --scrollback` (historique puis écran : la première peinture de ConPTY
+    /// pousse l'écran dans l'historique) satisfasse `done` ; rend ses lignes.
     fn until(&self, id: &str, what: &str, done: impl Fn(&[String]) -> bool) -> Vec<String> {
         let deadline = Instant::now() + WAIT;
         loop {
-            let lines: Vec<String> = self.term(&["read", id]).lines().map(Into::into).collect();
+            let out = self.term(&["read", id, "--scrollback"]);
+            let lines: Vec<String> = out.lines().map(Into::into).collect();
             if done(&lines) {
                 return lines;
             }
@@ -205,20 +207,31 @@ impl Home {
         serde_json::from_str(&self.term(&["list", "--json"])).unwrap()
     }
 
-    /// Attend que `id` soit listé vivant, avec un pid (PTY repris ou relancé).
-    fn until_alive(&self, id: &str) {
+    /// Attend que `id` soit listé vivant, avec un pid (PTY repris ou relancé) ; rend ce pid.
+    fn until_alive(&self, id: &str) -> u64 {
         let deadline = Instant::now() + WAIT;
         loop {
             let list = self.list();
-            if let Some(t) = list.iter().find(|t| t["terminal_id"] == id) {
-                assert_eq!(t["exited"], false, "{t}");
-                if t["pid"].as_u64().unwrap() != 0 {
-                    return;
-                }
+            let pid = list
+                .iter()
+                .find(|t| t["terminal_id"] == id && t["exited"] == false)
+                .and_then(|t| t["pid"].as_u64())
+                .filter(|&pid| pid != 0);
+            if let Some(pid) = pid {
+                return pid;
             }
             assert!(Instant::now() < deadline, "{id} pas vivant : {list:?}");
             sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Reprise sans redémarrage (handover) : le même shell (même pid), sa sortie `out`, et aucun
+    /// séparateur de session.
+    fn handed_over(&self, id: &str, pid: u64, out: &str, what: &str) {
+        assert_eq!(self.until_alive(id), pid, "{what} : shell remplacé");
+        let lines = self.until(id, what, |l| has(l, out));
+        let separator = lines.iter().any(|l| l.starts_with(SEPARATOR));
+        assert!(!separator, "{what} : restauration à froid\n{lines:#?}");
     }
 
     fn layout(&self) -> serde_json::Value {
@@ -260,6 +273,21 @@ fn cli_new_send_read() {
     let last: Vec<&str> = last.lines().collect();
     assert_eq!(last.len(), 2, "{last:?}");
     assert_eq!(last[0], "hi");
+    // Comme `tail -n` : les lignes vides du milieu restent.
+    #[cfg(unix)]
+    {
+        home.send(&id, "printf 'avant\\n\\napres\\n'");
+        home.until(&id, "printf", |l| has(l, "apres"));
+        home.ready(&id);
+        let last = home.term(&["read", &id, "--lines", "4"]);
+        let last: Vec<&str> = last.lines().collect();
+        assert_eq!(last[..3], ["avant", "", "apres"], "{last:?}");
+        // Plus large que l'écran (80 colonnes) : une seule ligne logique.
+        let long = "0".repeat(100);
+        home.send(&id, "printf '%0100d\\n' 0");
+        home.until(&id, "ligne repliée", |l| has(l, &long));
+        home.ready(&id);
+    }
     // Sans `--enter`, rien ne part : le texte attend sur la ligne de l'invite.
     home.send_raw(&id, "echo sans-entree");
     home.until(&id, "texte en attente", |l| {
@@ -367,6 +395,7 @@ fn terminals_survive_everything() {
     let b = home.new_terminal(&[&home.workdir("projet-b"), "--background"]);
     home.echo(&a, "sortie-a");
     home.echo(&b, "sortie-b");
+    let (pid_a, pid_b) = (home.until_alive(&a), home.until_alive(&b));
 
     // L'app s'attache, tape (elle devient pilote), puis se ferme.
     home.ready(&a);
@@ -375,28 +404,22 @@ fn terminals_survive_everything() {
         let _view = app.terminal_attach(&a, 80, 24).await.unwrap();
         app.terminal_input(&a, b"echo app-ouverte\r").await.unwrap();
     });
-    home.until(&a, "app fermée", |l| {
-        has(l, "sortie-a") && has(l, "app-ouverte")
-    });
-    home.until(&b, "app fermée", |l| has(l, "sortie-b"));
+    home.handed_over(&a, pid_a, "app-ouverte", "app fermée");
+    home.handed_over(&b, pid_b, "sortie-b", "app fermée");
 
     // Mise à jour : le démon s'arrête, un autre reprend les mêmes shells.
     home.nyris().args(["daemon", "stop"]).assert().success();
     home.daemon.as_mut().unwrap().exited();
     home.launch_daemon();
-    for (id, out) in [(&a, "sortie-a"), (&b, "sortie-b")] {
-        home.until_alive(id);
-        home.until(id, "démon relancé", |l| has(l, out));
-    }
+    home.handed_over(&a, pid_a, "app-ouverte", "démon relancé");
+    home.handed_over(&b, pid_b, "sortie-b", "démon relancé");
     home.echo(&a, "apres-relance");
 
     // Démon tué : le suivant restaure l'écran et reprend les shells.
     home.kill_daemon();
     home.launch_daemon();
-    for (id, out) in [(&a, "apres-relance"), (&b, "sortie-b")] {
-        home.until_alive(id);
-        home.until(id, "démon tué", |l| has(l, out));
-    }
+    home.handed_over(&a, pid_a, "apres-relance", "démon tué");
+    home.handed_over(&b, pid_b, "sortie-b", "démon tué");
     home.echo(&b, "apres-kill9");
 
     // Redémarrage : plus aucun PTY. Historique, séparateur, puis un shell neuf dans le même dossier.
@@ -408,11 +431,11 @@ fn terminals_survive_everything() {
     } else {
         "pwd"
     };
-    for (id, out, dir) in [
-        (&a, "apres-relance", "projet-a"),
-        (&b, "apres-kill9", "projet-b"),
+    for (id, pid, out, dir) in [
+        (&a, pid_a, "apres-relance", "projet-a"),
+        (&b, pid_b, "apres-kill9", "projet-b"),
     ] {
-        home.until_alive(id);
+        assert_ne!(home.until_alive(id), pid, "shell neuf attendu");
         let screen = home.until(id, "séparateur", |l| {
             l.iter().any(|l| l.starts_with(SEPARATOR))
         });

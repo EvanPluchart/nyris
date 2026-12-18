@@ -226,7 +226,7 @@ impl Terminal {
         let (cmd, rx) = std_mpsc::channel();
         let (generation_tx, generation) = watch::channel(0);
         let (cols, rows) = emu.size();
-        let title = emu.title().map(str::to_owned);
+        let title = emu.title().map(osc::clean_title);
         let meta = Arc::new(Mutex::new(Meta {
             pid: 0,
             cwd,
@@ -754,8 +754,9 @@ impl Session {
             };
             let _ = self.events.send(event(event::Kind::TerminalBell(bell)));
         }
-        if self.emu.title() != self.title.as_deref() {
-            self.title = self.emu.title().map(str::to_owned);
+        let title = self.emu.title().map(osc::clean_title);
+        if title != self.title {
+            self.title = title;
             self.meta.lock().unwrap_or_else(|e| e.into_inner()).title = self.title.clone();
             let title = v1::TerminalTitle {
                 terminal_id: self.id.clone(),
