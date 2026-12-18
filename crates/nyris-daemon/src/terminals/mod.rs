@@ -937,6 +937,10 @@ impl Terminals {
         op: Option<Op>,
     ) -> Result<(), v1::Error> {
         let term = self.get(id).ok_or_else(|| not_found(id))?;
+        // Plus de PTY pour la recevoir : la frappe serait perdue sans le dire.
+        if op.is_some() && term.meta().exit.is_some() {
+            return Err(error("exited", format!("terminal {id} sorti")));
+        }
         // Places prises avant tout changement : une file pleine ne laisse rien à moitié fait.
         let input = match &op {
             Some(Op::Write(data)) => data.len(),

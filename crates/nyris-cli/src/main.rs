@@ -2,13 +2,15 @@
 
 use std::error::Error;
 use std::future::Future;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use nyris_protocol::v1::{self, ClientKind};
 use nyris_runtime::Paths;
-use nyris_runtime::client::{ClientError, connect, ensure_daemon};
+use nyris_runtime::client::{ClientError, TerminalUpdate, connect, ensure_daemon};
+use serde_json::{Value, json};
 use tokio::time::timeout;
 
 /// Délai accordé à une requête du démon (R22) ; la connexion est abandonnée
@@ -17,6 +19,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Attente de l'attachement du pty-host par un démon tout juste lancé.
 const PTY_HOST_WAIT: Duration = Duration::from_secs(2);
+/// Création d'un terminal : le démon attend jusqu'à 5 s un pty-host absent, puis le lancement.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Instantané d'un terminal : un terminal en restauration ne répond qu'une fois restauré.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// `TermMode::ALT_SCREEN` d'alacritty.
+const ALT_SCREEN: u32 = 1 << 12;
 
 #[derive(Parser)]
 #[command(
@@ -42,6 +50,50 @@ enum Command {
         #[command(subcommand)]
         action: DaemonCommand,
     },
+    /// Pilote les terminaux du démon (agents, scripts)
+    Term {
+        #[command(subcommand)]
+        action: TermCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum TermCommand {
+    /// Ouvre un shell dans DOSSIER (dossier courant par défaut) et affiche son identifiant
+    New {
+        #[arg(value_name = "DOSSIER")]
+        dir: Option<PathBuf>,
+        /// Hors disposition : visible par `nyris term list` seulement
+        #[arg(long)]
+        background: bool,
+        /// Sortie lisible par une machine (JSON)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Liste les terminaux
+    List {
+        /// Sortie lisible par une machine (JSON)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Envoie TEXTE au terminal, tel quel
+    Send {
+        id: String,
+        #[arg(value_name = "TEXTE", allow_hyphen_values = true)]
+        text: String,
+        /// Ajoute la touche Entrée (`\r`)
+        #[arg(long)]
+        enter: bool,
+    },
+    /// Affiche le texte visible du terminal
+    Read {
+        id: String,
+        /// Seulement les N dernières lignes non vides
+        #[arg(long, value_name = "N")]
+        lines: Option<usize>,
+    },
+    /// Arrête le terminal (SIGHUP) ; déjà sorti, il est oublié
+    Kill { id: String },
 }
 
 #[derive(Subcommand)]
@@ -68,6 +120,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         Command::Daemon {
             action: DaemonCommand::Stop,
         } => stop(&paths).await,
+        Command::Term { action } => term(&paths, action).await,
     }
 }
 
@@ -133,6 +186,209 @@ async fn stop(paths: &Paths) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> {
+    let conn = ensure_daemon(paths, ClientKind::Cli).await?;
+    match action {
+        TermCommand::New {
+            dir,
+            background,
+            json,
+        } => {
+            // Chemin absolu : le démon et le pty-host ne partagent pas le dossier courant de la CLI.
+            let dir = std::path::absolute(match dir {
+                Some(dir) => dir,
+                None => std::env::current_dir()?,
+            })?;
+            if !dir.is_dir() {
+                return Err(format!("dossier introuvable : {}", dir.display()).into());
+            }
+            let cwd = dir
+                .to_str()
+                .ok_or("chemin du dossier non UTF-8")?
+                .to_owned();
+            // Lue avant la création : une disposition illisible n'est jamais écrasée.
+            // ponytail: lecture, puis écriture sans verrou : une disposition écrite par l'app entre les
+            // deux est perdue ; une requête de modification atomique au démon si cela arrive.
+            let layout = if background {
+                None
+            } else {
+                Some(parse_layout(
+                    &within(REQUEST_TIMEOUT, conn.layout_get()).await?,
+                )?)
+            };
+            let create = v1::TerminalCreate {
+                cwd,
+                background,
+                ..Default::default()
+            };
+            let id = within(CREATE_TIMEOUT, conn.terminal_create(create)).await?;
+            if let Some(tree) = layout {
+                let tree = add_pane(tree, &id).to_string();
+                within(REQUEST_TIMEOUT, conn.layout_set(&tree)).await?;
+            }
+            if json {
+                println!("{}", json!({ "terminal_id": id }));
+            } else {
+                println!("{id}");
+            }
+        }
+        TermCommand::List { json } => {
+            let items = within(REQUEST_TIMEOUT, conn.terminal_list()).await?;
+            if json {
+                let items: Vec<Value> = items
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "terminal_id": t.terminal_id,
+                            "cwd": t.cwd,
+                            "title": t.title,
+                            "pid": t.pid,
+                            "exited": t.exited,
+                            "exit_code": t.exit_code,
+                            "background": t.background,
+                            "shell_ready": t.shell_ready,
+                        })
+                    })
+                    .collect();
+                println!("{}", Value::from(items));
+                return Ok(());
+            }
+            // Une ligne par terminal : identifiant, état, dossier, séparés par des tabulations.
+            for t in &items {
+                let state = match (t.exited, t.exit_code) {
+                    (false, _) => "vivant".to_owned(),
+                    (true, Some(code)) => format!("sorti ({code})"),
+                    (true, None) => "sorti".to_owned(),
+                };
+                let background = if t.background { ", arrière-plan" } else { "" };
+                println!("{}\t{state}{background}\t{}", t.terminal_id, t.cwd);
+            }
+        }
+        TermCommand::Send { id, text, enter } => {
+            let mut data = text.into_bytes();
+            if enter {
+                // Ce qu'envoie la touche Entrée d'un terminal.
+                data.push(b'\r');
+            }
+            within(REQUEST_TIMEOUT, conn.terminal_input(&id, &data)).await?;
+        }
+        TermCommand::Read { id, lines } => {
+            // Attaché en 0×0 : ni vue ni pilote. Le flux lâché envoie `TerminalDetach`.
+            let snapshot = within(READ_TIMEOUT, async {
+                let mut stream = conn.terminal_attach(&id, 0, 0).await?;
+                match stream.next().await {
+                    Some(TerminalUpdate::Snapshot(s)) => Ok(s),
+                    _ => Err(ClientError::Protocol(format!(
+                        "terminal {id} : flux fermé avant l'instantané"
+                    ))),
+                }
+            })
+            .await?;
+            let mut text = screen_text(&snapshot);
+            if let Some(n) = lines {
+                text.retain(|l| !l.is_empty());
+                text.drain(..text.len().saturating_sub(n));
+            }
+            for line in text {
+                println!("{line}");
+            }
+        }
+        TermCommand::Kill { id } => within(REQUEST_TIMEOUT, conn.terminal_kill(&id)).await?,
+    }
+    Ok(())
+}
+
+/// Disposition enregistrée ; `None` si vide. Illisible : erreur, pour ne jamais l'écraser.
+fn parse_layout(tree: &str) -> Result<Option<Value>, String> {
+    if tree.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(tree)
+        .map(Some)
+        .map_err(|e| format!("disposition illisible, laissée telle quelle : {e}"))
+}
+
+/// `tree` (arbre de l'app : `{"split":"h|v","children":[…]}` ou `{"terminal":"<id>"}`, `h` = côte à
+/// côte, panneau actif marqué `"active": true`) avec le terminal `id` à droite du panneau actif ; il
+/// devient le panneau actif. Sans arbre, il en devient la racine.
+fn add_pane(tree: Option<Value>, id: &str) -> Value {
+    let pane = json!({ "terminal": id, "active": true });
+    let Some(mut root) = tree else {
+        return pane;
+    };
+    if !insert_right(&mut root, &pane) {
+        // Aucun panneau actif : à droite de tout.
+        root = json!({ "split": "h", "children": [root, pane] });
+    }
+    root
+}
+
+/// Place `pane` à droite du panneau actif de `node`, qui cesse de l'être ; faux sans panneau actif.
+fn insert_right(node: &mut Value, pane: &Value) -> bool {
+    if take_active(node) {
+        *node = json!({ "split": "h", "children": [node.take(), pane] });
+        return true;
+    }
+    let side_by_side = node["split"] == "h";
+    let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    for i in 0..children.len() {
+        // Déjà dans une rangée : un frère de plus plutôt qu'une rangée imbriquée.
+        if side_by_side && take_active(&mut children[i]) {
+            children.insert(i + 1, pane.clone());
+            return true;
+        }
+        if insert_right(&mut children[i], pane) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Retire la marque `active` de `node` ; vrai s'il était actif.
+fn take_active(node: &mut Value) -> bool {
+    node.as_object_mut().and_then(|o| o.remove("active")) == Some(Value::Bool(true))
+}
+
+/// Lignes visibles de l'écran actif, sans blancs de fin, lignes vides du bas retirées.
+fn screen_text(s: &v1::TerminalSnapshot) -> Vec<String> {
+    let grid = if s.modes & ALT_SCREEN != 0 {
+        &s.alt
+    } else {
+        &s.primary
+    };
+    let mut lines: Vec<String> = grid.iter().flat_map(|g| &g.rows).map(row_text).collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
+}
+
+/// Texte d'une ligne, sans les cellules d'espacement des caractères larges ni les blancs de fin.
+fn row_text(row: &v1::Row) -> String {
+    let mut text = String::new();
+    for run in &row.runs {
+        if run.widths.is_empty() {
+            text.push_str(&run.text);
+            continue;
+        }
+        // Un octet par cellule : bits 0–1 la largeur (2, 3 : espacement), bits 2–7 le nombre de
+        // caractères de largeur nulle qui suivent le sien.
+        let mut chars = run.text.chars();
+        for &w in &run.widths {
+            let cell = chars.by_ref().take(1 + usize::from(w >> 2));
+            if w & 3 < 2 {
+                text.extend(cell);
+            } else {
+                cell.for_each(drop);
+            }
+        }
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
 /// Attend `request` au plus `limit` ; au-delà, elle est abandonnée avec sa connexion.
 async fn within<T>(
     limit: Duration,
@@ -141,5 +397,60 @@ async fn within<T>(
     match timeout(limit, request).await {
         Ok(result) => Ok(result?),
         Err(_) => Err(format!("le démon ne répond pas après {} s", limit.as_secs()).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_pane_splits_right_of_active() {
+        assert_eq!(
+            add_pane(None, "a"),
+            json!({ "terminal": "a", "active": true })
+        );
+        // Panneau actif dans une colonne : il est scindé en rangée.
+        let tree = json!({ "split": "v", "children": [
+            { "terminal": "a" },
+            { "terminal": "b", "active": true },
+        ]});
+        assert_eq!(
+            add_pane(Some(tree), "c"),
+            json!({ "split": "v", "children": [
+                { "terminal": "a" },
+                { "split": "h", "children": [
+                    { "terminal": "b" },
+                    { "terminal": "c", "active": true },
+                ]},
+            ]})
+        );
+        // Aucun panneau actif : à droite de tout.
+        assert_eq!(
+            add_pane(Some(json!({ "terminal": "a" })), "b"),
+            json!({ "split": "h", "children": [
+                { "terminal": "a" },
+                { "terminal": "b", "active": true },
+            ]})
+        );
+        assert!(parse_layout("{").is_err());
+        assert_eq!(parse_layout("").unwrap(), None);
+    }
+
+    #[test]
+    fn row_text_drops_wide_spacers() {
+        let run = |text: &str, widths: &[u8]| v1::StyleRun {
+            text: text.into(),
+            widths: widths.to_vec(),
+            ..Default::default()
+        };
+        let row = v1::Row {
+            runs: vec![
+                run("日 本  e\u{301}", &[1, 2, 1, 2, 0, 4]),
+                run("ok   ", &[]),
+            ],
+            wrapped: false,
+        };
+        assert_eq!(row_text(&row), "日本 e\u{301}ok");
     }
 }

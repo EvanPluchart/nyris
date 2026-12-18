@@ -114,9 +114,7 @@ impl Mux {
         }
         // Appelant annulé : l'entrée reste jusqu'à la réponse, jetée à l'arrivée.
         match rx.await {
-            Ok(Some(response::Result::Error(e))) => {
-                Err(ClientError::Protocol(format!("{} : {}", e.code, e.message)))
-            }
+            Ok(Some(response::Result::Error(e))) => Err(ClientError::Daemon(e)),
             Ok(Some(result)) => Ok(result),
             Ok(None) => Err(ClientError::Protocol("réponse vide".into())),
             Err(_) => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),

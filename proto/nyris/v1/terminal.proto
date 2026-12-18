@@ -130,7 +130,7 @@ message TerminalAttached { uint64 stream_id = 1; }
 message TerminalDetach { uint64 stream_id = 1; }
 
 // Fait du client le pilote du terminal (sauf la CLI). `Ok` dès que les octets sont en file d'écriture
-// du terminal (dans l'ordre) ; erreur `busy` si cette file est pleine.
+// du terminal (dans l'ordre) ; erreur `busy` si cette file est pleine, `exited` si le terminal est sorti.
 message TerminalInput { string terminal_id = 1; bytes data = 2; }
 // Fait du client le pilote : sa taille devient celle du terminal (sauf la CLI). Réponse comme
 // `TerminalInput`.

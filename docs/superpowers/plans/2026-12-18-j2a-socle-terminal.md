@@ -243,7 +243,7 @@ corpus `crates/nyris-term/tests/corpus/*.bin`.
 **Interfaces :**
 - Fichiers par terminal sous `terminals_dir()/<terminal_id>/` : `journal.bin` (trames `[u32 len][u64 seq][u64 offset][data]`),
   `checkpoint.bin` (instantané encodé + `offset` du dernier octet inclus), écrit en `checkpoint.bin.tmp` puis `rename`.
-- Migration `0002` : `terminals(id TEXT PK, cwd TEXT, argv TEXT, background INTEGER, created_at INTEGER,
+- Migration `0002` : `terminals(id TEXT PK, cwd TEXT, background INTEGER, created_at INTEGER,
   exited_at INTEGER NULL, exit_code INTEGER NULL)`, `layout(id INTEGER PK CHECK (id = 1), tree TEXT NOT NULL)`.
 - Requêtes : `LayoutGet` → `Layout { tree_json }`, `LayoutSet { tree_json }` (arbre opaque pour le démon, défini en J2b).
 - Accusé : `ack(pty_id, offset)` envoyé au pty-host après `write` dans le journal ; `fsync` groupé toutes les 1 s.
@@ -254,7 +254,7 @@ corpus `crates/nyris-term/tests/corpus/*.bin`.
 
 - [ ] Step 1 : tests rouges : `kill9_restores_exact_screen` (sortie colorée + vim simulé (octets du corpus) ; tuer
   le démon par PID ; relancer ; l'instantané servi égale celui d'avant, cellule par cellule), `torn_journal_tail_tolerated`,
-  `sequence_gap_falls_back_to_checkpoint`, `torn_checkpoint_keeps_previous` (`.tmp` à moitié écrit ignoré),
+  `sequence_gap_replays_contiguous_prefix`, `torn_checkpoint_keeps_previous` (`.tmp` à moitié écrit ignoré),
   `simulated_reboot_restores_with_separator` (tuer pty-host et démon, relancer : historique + séparateur + nouveau
   shell, même dossier), `exited_terminals_not_restored`, `checkpoint_every_5mib`.
 - [ ] Step 2 : rouge.

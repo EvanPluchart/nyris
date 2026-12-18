@@ -45,6 +45,9 @@ pub enum ClientError {
     StartTimeout { logs_dir: PathBuf },
     #[error("réponse inattendue du démon : {0}")]
     Protocol(String),
+    /// Requête refusée par le démon (`not_found`, `busy`, `exited`…).
+    #[error("{} ({})", .0.message, .0.code)]
+    Daemon(v1::Error),
     #[error("erreur d'entrée/sortie : {0}")]
     Io(#[from] io::Error),
 }
