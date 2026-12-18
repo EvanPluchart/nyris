@@ -34,6 +34,9 @@ impl NyrisTokens {
 }
 
 /// Jetons du thème courant (posés par [`crate::init`]).
+///
+/// Recalculés quand les effets sont vidés, à la fin de l'`update` : une lecture dans le même
+/// `update` qu'un [`crate::set_theme_choice`] voit encore les jetons précédents.
 pub fn tokens(cx: &App) -> &NyrisTokens {
     cx.global::<NyrisTokens>()
 }

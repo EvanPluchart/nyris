@@ -46,6 +46,8 @@ pub fn set_theme_choice(choice: ThemeChoice, window: Option<&mut Window>, cx: &m
 }
 
 /// Abonne `window` aux changements d'apparence de l'OS ; ne bascule que si le choix est `System`.
+/// Applique aussi tout de suite l'apparence de la fenêtre. À appeler une seule fois par fenêtre
+/// (chaque appel ajoute un abonnement, détaché pour la vie de la fenêtre).
 pub fn follow_system_appearance(window: &mut Window, cx: &mut App) {
     let on_change = |window: &mut Window, cx: &mut App| {
         if cx.global::<CurrentChoice>().0 == ThemeChoice::System {
@@ -59,6 +61,29 @@ pub fn follow_system_appearance(window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fenêtre de test : la plateforme de test rend toujours une apparence claire.
+    #[gpui::test]
+    fn follow_system_appearance_respects_choice(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::init(cx, ThemeChoice::Dark, dir.path()));
+        cx.run_until_parked();
+        let window = cx.add_window(|_, _| gpui::EmptyView);
+
+        // Choix `Dark` : l'apparence claire de la fenêtre ne fait pas basculer.
+        window
+            .update(cx, |_, window, cx| follow_system_appearance(window, cx))
+            .unwrap();
+        cx.update(|cx| assert!(Theme::global(cx).mode.is_dark()));
+
+        // Choix `System` (posé sans l'appliquer) : la fenêtre impose son apparence claire.
+        cx.update(|cx| cx.set_global(CurrentChoice(ThemeChoice::System)));
+        window
+            .update(cx, |_, window, cx| follow_system_appearance(window, cx))
+            .unwrap();
+        cx.update(|cx| assert!(!Theme::global(cx).mode.is_dark()));
+    }
 
     #[test]
     fn mode_for_table() {

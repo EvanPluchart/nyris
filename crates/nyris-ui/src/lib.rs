@@ -8,8 +8,8 @@ mod tokens;
 
 use std::path::Path;
 
-use gpui_kit::App;
-use gpui_kit::component::{Theme, ThemeRegistry};
+use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
+use gpui_kit::{App, Global, SharedString};
 
 pub use appearance::{ThemeChoice, follow_system_appearance, mode_for, set_theme_choice};
 pub use assets::{MARK_PATH, NyrisAssets};
@@ -28,16 +28,24 @@ pub fn init(cx: &mut App, choice: ThemeChoice, themes_dir: &Path) {
     fonts::register(cx);
     gpui_kit::init(cx);
 
+    let registry = ThemeRegistry::global(cx);
+    cx.set_global(BuiltinDefaults {
+        light: registry.default_light_theme().name.clone(),
+        dark: registry.default_dark_theme().name.clone(),
+    });
     ensure_atelier_registered(cx);
+    select_themes(cx);
     // Chaque rechargement de `themes_dir` vide le registre de ce qui n'est pas un fichier :
-    // y remettre Atelier, que l'observateur de gpui-kit re-sélectionne alors par son nom.
-    cx.observe_global::<ThemeRegistry>(ensure_atelier_registered)
-        .detach();
-    let registry = ThemeRegistry::global(cx).themes();
-    let (dark, light) = (registry[DARK_THEME].clone(), registry[LIGHT_THEME].clone());
-    let theme = Theme::global_mut(cx);
-    theme.dark_theme = dark;
-    theme.light_theme = light;
+    // y remettre Atelier (que l'observateur de gpui-kit re-sélectionne par son nom), puis
+    // suivre un éventuel thème utilisateur `is_default` apparu entre-temps.
+    cx.observe_global::<ThemeRegistry>(|cx| {
+        ensure_atelier_registered(cx);
+        if select_themes(cx) {
+            let mode = Theme::global(cx).mode;
+            Theme::change(mode, None, cx);
+        }
+    })
+    .detach();
 
     if let Err(err) = ThemeRegistry::watch_dir(themes_dir.to_path_buf(), cx, |_| {}) {
         tracing::error!(
@@ -51,6 +59,44 @@ pub fn init(cx: &mut App, choice: ThemeChoice, themes_dir: &Path) {
     cx.set_global(NyrisTokens::from_theme(Theme::global(cx)));
     cx.observe_global::<Theme>(|cx| cx.set_global(NyrisTokens::from_theme(Theme::global(cx))))
         .detach();
+}
+
+/// Noms des thèmes par défaut de gpui-kit, notés avant le chargement de `themes_dir`.
+struct BuiltinDefaults {
+    light: SharedString,
+    dark: SharedString,
+}
+
+impl Global for BuiltinDefaults {}
+
+/// Pour chaque mode : le thème utilisateur marqué `is_default` s'il y en a un, sinon Atelier.
+/// Rend `true` si la sélection a changé.
+///
+/// Limite de gpui-kit : son registre ne retire jamais un défaut ; un fichier `is_default` supprimé
+/// reste donc actif jusqu'au redémarrage.
+fn select_themes(cx: &mut App) -> bool {
+    let registry = ThemeRegistry::global(cx);
+    let builtin = cx.global::<BuiltinDefaults>();
+    let pick = |mode: ThemeMode, builtin: &SharedString, atelier: &str| {
+        let default = &registry.default_themes()[&mode];
+        let is_user =
+            default.name != *builtin && default.name != DARK_THEME && default.name != LIGHT_THEME;
+        if is_user {
+            default.clone()
+        } else {
+            registry.themes()[atelier].clone()
+        }
+    };
+    let dark = pick(ThemeMode::Dark, &builtin.dark, DARK_THEME);
+    let light = pick(ThemeMode::Light, &builtin.light, LIGHT_THEME);
+    let theme = Theme::global(cx);
+    if theme.dark_theme.name == dark.name && theme.light_theme.name == light.name {
+        return false;
+    }
+    let theme = Theme::global_mut(cx);
+    theme.dark_theme = dark;
+    theme.light_theme = light;
+    true
 }
 
 fn ensure_atelier_registered(cx: &mut App) {
@@ -115,6 +161,35 @@ mod tests {
         cx.update(|cx| {
             let theme = cx.theme();
             assert!(!theme.mode.is_dark());
+            assert_eq!(theme.theme_name().as_ref(), LIGHT_THEME);
+            assert_eq!(
+                rgb_u8(theme.background),
+                atelier_color(LIGHT_THEME, "background")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn user_default_theme_replaces_atelier(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("mine.json"),
+            r##"{ "name": "Mine", "themes": [{ "name": "Mine Dark", "mode": "dark",
+                "is_default": true, "colors": { "background": "#112233" } }] }"##,
+        )
+        .unwrap();
+        init_and_settle(cx, ThemeChoice::Dark, dir.path());
+        cx.update(|cx| {
+            let theme = cx.theme();
+            assert!(theme.mode.is_dark());
+            assert_eq!(theme.theme_name().as_ref(), "Mine Dark");
+            assert_eq!(rgb_u8(theme.background), [0x11, 0x22, 0x33, 0xff]);
+            // L'autre mode n'a pas de thème utilisateur : il reste Atelier.
+            assert_eq!(theme.light_theme.name.as_ref(), LIGHT_THEME);
+            set_theme_choice(ThemeChoice::Light, None, cx);
+        });
+        cx.update(|cx| {
+            let theme = cx.theme();
             assert_eq!(theme.theme_name().as_ref(), LIGHT_THEME);
             assert_eq!(
                 rgb_u8(theme.background),
