@@ -122,6 +122,37 @@ impl Emulator {
         self.collect_replies();
     }
 
+    /// Analyseur au repos (aucune séquence ni caractère UTF-8 entamé) et aucune mise à jour
+    /// synchronisée (`?2026h`) qui retient des octets : l'instantané dit alors tout, et la suite du flux
+    /// se rejoue exactement dessus (point de reprise puis journal du démon).
+    pub fn at_safe_point(&self) -> bool {
+        self.parser.is_ground() && !self.sync_pending()
+    }
+
+    /// Mise à jour synchronisée en cours : les octets sont retenus, l'écran n'avance pas.
+    pub fn sync_pending(&self) -> bool {
+        self.parser.sync_timeout().sync_timeout().is_some()
+    }
+
+    /// Termine la mise à jour synchronisée en cours et applique les octets retenus, comme xterm à
+    /// l'expiration de son délai (personne n'appelle `stop_sync` sinon : l'écran resterait figé).
+    pub fn flush_sync(&mut self) {
+        if self.sync_pending() {
+            self.parser.stop_sync(&mut self.term);
+            self.collect_replies();
+        }
+    }
+
+    /// Amène l'émulateur à un point sûr : fin de la mise à jour synchronisée, puis CAN (`0x18`), qui
+    /// abandonne toute séquence entamée comme si le programme l'avait envoyé. Pour un flux qui n'offre
+    /// jamais de point sûr (OSC sans fin) : le journal resterait sans borne.
+    pub fn force_safe_point(&mut self) {
+        self.flush_sync();
+        if !self.parser.is_ground() {
+            self.feed(b"\x18");
+        }
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.term.resize(size(cols, rows));
     }
@@ -140,8 +171,8 @@ impl Emulator {
         self.cell = (width, height);
     }
 
-    /// À prendre entre deux appels à `feed` : l'état de l'analyseur (séquence entamée, mise à jour
-    /// synchronisée en attente) n'est pas dans l'instantané.
+    /// L'état de l'analyseur (séquence entamée, mise à jour synchronisée en attente) n'est pas dans
+    /// l'instantané : pour reprendre le flux dessus, le prendre à un point sûr (`at_safe_point`).
     pub fn snapshot(&self) -> Snapshot {
         snapshot::capture(&self.term)
     }

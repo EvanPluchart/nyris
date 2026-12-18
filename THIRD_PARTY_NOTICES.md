@@ -22,8 +22,13 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `LICENSES/Apache-2.0.txt`
 - Modifications : 9 lignes d'accesseurs publics ajoutées dans `src/term/mod.rs`, listées dans
   `third_party/alacritty_terminal/PATCHES.md` ; dossier `tests/` retiré.
-- `vte` 0.15.0 (analyseur de séquences, dépendance d'`alacritty_terminal`, non copiée) : MIT ou
-  Apache-2.0, dépôt <https://github.com/alacritty/vte>.
+- `vte` 0.15.0 (analyseur de séquences, dépendance d'`alacritty_terminal`), vendu et modifié :
+  dossier `third_party/vte/`, copie de la crate publiée (dépôt <https://github.com/alacritty/vte>,
+  commit `3b3da71c34cc1256c7e20981cf03f8eb95e08ffc`), branchée par `[patch.crates-io]`. Copyright Joe
+  Wilm, Christian Duerr et les contributeurs. Licence : MIT ou Apache-2.0 au choix, textes dans
+  `third_party/vte/LICENSE-MIT` et `third_party/vte/LICENSE-APACHE`. Modifications : 2 lignes
+  d'accesseurs listées dans `third_party/vte/PATCHES.md` ; dossiers `tests/`, `doc/` et `.builds/`
+  retirés.
 
 ## `gpui_tokio` (Zed Industries)
 

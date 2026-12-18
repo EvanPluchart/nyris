@@ -629,8 +629,10 @@ impl Rng {
     }
 }
 
-/// Octets aléatoires riches en séquences : chaque état atteint doit passer par instantané, protobuf et
-/// restauration, sans erreur ni panique, et redonner le même `Term`.
+/// Octets aléatoires riches en séquences (mises à jour synchronisées comprises) : chaque état atteint
+/// est amené à un point sûr, passe par instantané, protobuf et restauration, sans erreur ni panique, et
+/// redonne le même `Term`. La suite du flux et des redimensionnements, sur l'original et sur la copie,
+/// garde les deux identiques : c'est ce que rejoue le démon (point de reprise puis journal).
 #[test]
 fn random_bytes_always_roundtrip() {
     const PIECES: &[&str] = &[
@@ -718,28 +720,89 @@ fn random_bytes_always_roundtrip() {
         "\x1b[4:3m",
         "\x1b[38;2;1;2;3m",
         "\x1b[48;5;100m",
+        "\x1b[?2026h",
+        "\x1b[?2026l",
     ];
+    let random = |rng: &mut Rng| {
+        let mut bytes = Vec::new();
+        for _ in 0..rng.below(120) {
+            if rng.below(20) == 0 {
+                bytes.push(rng.next() as u8);
+            } else {
+                bytes.extend_from_slice(PIECES[rng.below(PIECES.len())].as_bytes());
+            }
+        }
+        bytes
+    };
+    let size = |rng: &mut Rng| (1 + rng.below(30) as u16, 1 + rng.below(12) as u16);
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut forced = 0;
     for case in 0..3000 {
         let mut emu = Emulator::new(20, 8, 50);
         for _ in 0..1 + rng.below(4) {
-            let mut bytes = Vec::new();
-            for _ in 0..rng.below(120) {
-                if rng.below(20) == 0 {
-                    bytes.push(rng.next() as u8);
-                } else {
-                    bytes.extend_from_slice(PIECES[rng.below(PIECES.len())].as_bytes());
-                }
-            }
-            emu.feed(&bytes);
+            emu.feed(&random(&mut rng));
             if rng.below(4) == 0 {
-                emu.resize(1 + rng.below(30) as u16, 1 + rng.below(12) as u16);
+                let (cols, rows) = size(&mut rng);
+                emu.resize(cols, rows);
             }
         }
+        if !emu.at_safe_point() {
+            forced += 1;
+            emu.force_safe_point();
+        }
+        assert!(emu.at_safe_point(), "cas {case} : point sûr forcé");
         let bytes = emu.snapshot().encode();
         let decoded = Snapshot::decode(&bytes).unwrap_or_else(|e| panic!("cas {case} : {e}"));
-        let copy = Emulator::restore(&decoded, 50);
+        let mut copy = Emulator::restore(&decoded, 50);
         assert_same(&emu, &copy, &format!("cas {case}"));
+        emu.take_replies();
+        for _ in 0..1 + rng.below(3) {
+            let bytes = random(&mut rng);
+            emu.feed(&bytes);
+            copy.feed(&bytes);
+            assert_eq!(
+                emu.take_replies(),
+                copy.take_replies(),
+                "cas {case} : réponses"
+            );
+            if rng.below(3) == 0 {
+                let (cols, rows) = size(&mut rng);
+                emu.resize(cols, rows);
+                copy.resize(cols, rows);
+            }
+        }
+        emu.force_safe_point();
+        copy.force_safe_point();
+        assert_same(&emu, &copy, &format!("cas {case}, après la suite"));
+    }
+    // Les deux chemins sont pris : point sûr naturel et point sûr forcé.
+    assert!((100..2900).contains(&forced), "{forced} points sûrs forcés");
+}
+
+/// Mise à jour synchronisée jamais terminée : les octets restent retenus (pas de point sûr) jusqu'à
+/// `flush_sync`, qui les applique ; une séquence entamée n'est pas un point sûr.
+#[test]
+fn safe_points() {
+    let mut emu = Emulator::new(COLS, ROWS, HIST);
+    assert!(emu.at_safe_point());
+    emu.feed(b"\x1b[?2026hretenu");
+    assert!(!emu.at_safe_point());
+    let row = |emu: &Emulator| {
+        emu.visible_rows()[0]
+            .runs
+            .iter()
+            .map(|r| r.text.clone())
+            .collect::<String>()
+    };
+    assert_eq!(row(&emu).trim_end(), "");
+    emu.flush_sync();
+    assert!(emu.at_safe_point());
+    assert_eq!(row(&emu).trim_end(), "retenu");
+    for partial in [&b"\x1b["[..], b"\x1b]0;titre", b"\xe6\x97", b"\x1bP1"] {
+        emu.feed(partial);
+        assert!(!emu.at_safe_point(), "{partial:?}");
+        emu.force_safe_point();
+        assert!(emu.at_safe_point(), "{partial:?}");
     }
 }
 

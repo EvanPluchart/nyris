@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Copie vendue (correctif d'accesseurs) : dépendance, pas membre du workspace.
-exclude = ["third_party/alacritty_terminal"]
+# Copies vendues (correctifs d'accesseurs) : dépendances, pas membres du workspace.
+exclude = ["third_party/alacritty_terminal", "third_party/vte"]
 
 [workspace.package]
 version = "0.0.1"
@@ -46,6 +46,8 @@ gpui_util = "=0.3.0"
 # (autre backend, types différents du `gpui` épinglé ci-dessus).
 gpui-kit = "1.0.0"
 
-# Accesseurs ajoutés à alacritty_terminal pour l'instantané fidèle (voir third_party/alacritty_terminal/PATCHES.md).
+# Accesseurs ajoutés à alacritty_terminal pour l'instantané fidèle, et à vte pour savoir l'analyseur au repos
+# (voir third_party/{alacritty_terminal,vte}/PATCHES.md).
 [patch.crates-io]
 alacritty_terminal = { path = "third_party/alacritty_terminal" }
+vte = { path = "third_party/vte" }

@@ -62,6 +62,7 @@ impl<T: Default> Row<T> {
             return;
         }
 
+        self.occ = self.inner.len(); // nyris-patch: cells past `occ` must stay equal (restore stays exact)
         self.inner.resize_with(columns, T::default);
     }
 

@@ -44,5 +44,23 @@ const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = 4096; // nyris-patch: was TITLE_STA
 - Les deux dernières lignes adaptent le test unitaire amont de la pile (non exécuté par le
   workspace).
 
+Invariant de `Row::occ` (J2a tâche 7), une ligne ajoutée dans `src/grid/row.rs`, `Row::grow` :
+
+```rust
+        self.occ = self.inner.len(); // nyris-patch: cells past `occ` must stay equal (restore stays exact)
+```
+
+`Row::reset` ne remet à zéro que les cellules `0..occ` quand le gabarit a la même couleur de fond que
+la dernière cellule, en supposant les suivantes toutes égales. `grow` ajoutait des cellules par défaut
+derrière des cellules remises au fond coloré sans avancer `occ` : l'invariant cassait, et le fond coloré
+survivait à l'effacement suivant. L'instantané ne porte pas `occ` (état interne) : un terminal restauré
+effaçait ces cellules, l'original non. Le test `random_bytes_always_roundtrip` de `nyris-term` (suite du
+flux et redimensionnements après restauration) le trouvait ; avec l'invariant tenu, `occ` n'a plus
+d'effet visible.
+
 Montée de version : recopier la nouvelle version publiée, réappliquer ces lignes (`grep nyris-patch`),
 changer l'épinglage `=0.26.0` du `Cargo.toml` racine, puis `cargo test -p nyris-term`.
+
+Analyseur (J2a tâche 7) : savoir l'analyseur au repos demande l'état privé de `vte`, qu'un correctif
+d'`alacritty_terminal` n'atteint pas. `vte` 0.15.0 est donc vendu à son tour, avec 2 lignes listées dans
+`third_party/vte/PATCHES.md`.
