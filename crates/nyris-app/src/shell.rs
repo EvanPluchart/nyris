@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use gpui::{
-    AsyncApp, Context, Div, FocusHandle, Keystroke, Role, Stateful, Task, WeakEntity, Window, div,
+    App, AsyncApp, Context, Div, FocusHandle, Role, Stateful, Task, WeakEntity, Window, div,
     prelude::*, px, svg,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -17,14 +17,25 @@ use nyris_runtime::Paths;
 use nyris_runtime::client::ensure_daemon;
 use tokio::time::timeout;
 
-use crate::commands::{FocusNextRegion, FocusPrevRegion, OpenPalette, RetryDaemon, ToggleSidebar};
+use crate::commands::{
+    FocusNextRegion, FocusPrevRegion, OpenPalette, OpenSettings, RetryDaemon, ToggleSidebar,
+};
 use crate::daemon_state::{DaemonState, after_close, status_label};
 use crate::gpui_tokio::Tokio;
+use crate::keymap::shortcut_text;
 use crate::palette::open_palette;
 use crate::regions::Region;
 
 /// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Raccourcis annoncés par la coquille (barre de titre, état vide), lus dans le keymap : `None`
+/// quand la commande n'a plus de raccourci (désactivé par `null` dans `keybindings.json`).
+#[derive(Debug, PartialEq)]
+struct Hints {
+    palette: Option<String>,
+    settings: Option<String>,
+}
 
 pub struct Shell {
     paths: Paths,
@@ -50,6 +61,10 @@ impl Shell {
     fn build(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        // Les indications de raccourcis se lisent dans l'arbre de la dernière image, vide à la
+        // première : une image de plus, sans attendre un changement d'état du démon.
+        let this = cx.entity_id();
+        window.on_next_frame(move |_, cx| cx.notify(this));
         Self {
             paths,
             daemon: DaemonState::Connecting,
@@ -57,6 +72,17 @@ impl Shell {
             focus_handle,
             regions: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             sidebar_open: true,
+        }
+    }
+
+    /// Raccourcis prioritaires vus depuis la racine (contexte `Workspace`), recalculés à chaque
+    /// image : un rechargement du keymap est suivi sans autre mécanisme.
+    fn hints(&self, window: &Window, cx: &App) -> Hints {
+        let keys =
+            |action: &dyn gpui::Action| shortcut_text(action, &self.focus_handle, window, cx);
+        Hints {
+            palette: keys(&OpenPalette),
+            settings: keys(&OpenSettings),
         }
     }
 
@@ -199,6 +225,7 @@ fn set_state(this: &WeakEntity<Shell>, cx: &mut AsyncApp, state: DaemonState) {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hints = self.hints(window, cx);
         // Les actions vont sur la racine : le dispatch ne suit que le chemin vers le focus.
         v_flex()
             .size_full()
@@ -217,7 +244,7 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &FocusPrevRegion, window, cx| {
                 shell.cycle_region(false, window, cx)
             }))
-            .child(title_bar(cx))
+            .child(title_bar(&hints, cx))
             .child(
                 h_flex()
                     .flex_1()
@@ -233,7 +260,7 @@ impl Render for Shell {
                         region(self.region(Region::Main), "Zone principale", window, cx)
                             .flex_1()
                             .h_full()
-                            .child(empty_main(cx)),
+                            .child(empty_main(&hints, cx)),
                     ),
             )
             .child(
@@ -267,21 +294,24 @@ fn region(
         })
 }
 
-fn title_bar(cx: &mut Context<Shell>) -> impl IntoElement {
+fn title_bar(hints: &Hints, cx: &mut Context<Shell>) -> impl IntoElement {
     TitleBar::new().child(
         h_flex()
             .w_full()
             .pr_3()
             .justify_between()
             .child(div().text_sm().child("Nyris"))
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(shortcut("cmd-k", "ctrl-k"))
-                    .child("Palette"),
-            ),
+            .when_some(hints.palette.clone(), |bar, keys| {
+                bar.child(
+                    h_flex()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .debug_selector(|| "title-hint-palette".into())
+                        .child(Kbd::label(keys))
+                        .child("Palette"),
+                )
+            }),
     )
 }
 
@@ -299,7 +329,7 @@ fn sidebar() -> impl IntoElement {
         )))
 }
 
-fn empty_main(cx: &mut Context<Shell>) -> impl IntoElement {
+fn empty_main(hints: &Hints, cx: &mut Context<Shell>) -> impl IntoElement {
     let muted = cx.theme().muted_foreground;
     v_flex()
         .size_full()
@@ -318,23 +348,22 @@ fn empty_main(cx: &mut Context<Shell>) -> impl IntoElement {
                 .gap_2()
                 .text_sm()
                 .text_color(muted)
-                .child(hint(shortcut("cmd-k", "ctrl-k"), "Palette de commandes"))
-                .child(hint(shortcut("cmd-,", "ctrl-,"), "Réglages")),
+                .when_some(hints.palette.clone(), |col, keys| {
+                    col.child(hint("main-hint-palette", keys, "Palette de commandes"))
+                })
+                .when_some(hints.settings.clone(), |col, keys| {
+                    col.child(hint("main-hint-settings", keys, "Réglages"))
+                }),
         )
 }
 
-fn hint(kbd: Kbd, label: &'static str) -> impl IntoElement {
-    h_flex().gap_2().child(kbd).child(label)
-}
-
-/// Indice de raccourci : `mac` sur macOS, `other` ailleurs (chaînes littérales).
-fn shortcut(mac: &'static str, other: &'static str) -> Kbd {
-    let key = if cfg!(target_os = "macos") {
-        mac
-    } else {
-        other
-    };
-    Kbd::new(Keystroke::parse(key).expect("raccourci littéral valide"))
+/// Indication « raccourci, libellé » ; `id` ne sert qu'aux tests.
+fn hint(id: &'static str, keys: String, label: &'static str) -> impl IntoElement {
+    h_flex()
+        .gap_2()
+        .debug_selector(|| id.into())
+        .child(Kbd::label(keys))
+        .child(label)
 }
 
 /// État vide d'une section de la barre de gauche : ce qui manque, puis d'où ça viendra.
@@ -463,6 +492,74 @@ mod tests {
             assert!(shell.read(cx).focus_handle.is_focused(window));
         });
         assert_eq!(focused_region(&shell, cx), None);
+    }
+
+    /// Raccourci affiché pour `keys` (écrit comme gpui, `cmd-j`), tel que la palette le montre.
+    fn shown(keys: &str, cx: &mut VisualTestContext) -> String {
+        cx.update(|_, cx| {
+            let os = cx.platform_info().os;
+            let stroke = gpui::Keystroke::parse_with_os(keys, os).unwrap();
+            crate::keymap::key_label(stroke.display(os), &stroke.key)
+        })
+    }
+
+    fn hints(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Hints {
+        cx.update(|window, cx| shell.read(cx).hints(window, cx))
+    }
+
+    fn hint_shown(selector: &'static str, cx: &mut VisualTestContext) -> bool {
+        cx.debug_bounds(selector).is_some()
+    }
+
+    /// Installation neuve : la barre de titre et l'état vide annoncent ⌘K et ⌘, (les défauts),
+    /// lus dans le keymap et non écrits en dur.
+    #[gpui::test]
+    fn hints_show_the_default_shortcuts(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let expected = Hints {
+            palette: Some(shown("secondary-k", cx)),
+            settings: Some(shown("secondary-,", cx)),
+        };
+        assert_eq!(hints(&shell, cx), expected);
+        for selector in [
+            "title-hint-palette",
+            "main-hint-palette",
+            "main-hint-settings",
+        ] {
+            assert!(hint_shown(selector, cx), "{selector} absent");
+        }
+    }
+
+    /// `keybindings.json` relie la palette à une autre frappe : c'est elle qu'on annonce.
+    #[gpui::test]
+    fn hints_follow_a_user_rebinding(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(
+            cx,
+            r#"[{"bindings":{"cmd-j":"nyris::OpenPalette","secondary-,":"nyris::OpenKeybindings"}}]"#,
+        );
+        assert_eq!(hints(&shell, cx).palette, Some(shown("cmd-j", cx)));
+        // Rebranchement à chaud : la vue suit sans rien d'autre qu'une image de plus.
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new("cmd-g", OpenPalette, None)]);
+        });
+        frame(cx);
+        assert_eq!(hints(&shell, cx).palette, Some(shown("cmd-g", cx)));
+    }
+
+    /// Commande sans raccourci (`null` sur chacune de ses frappes) : l'indication disparaît, avec
+    /// son libellé ; l'autre reste.
+    #[gpui::test]
+    fn hints_hide_a_command_without_shortcut(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(
+            cx,
+            r#"[{"bindings":{"secondary-k":null,"secondary-shift-p":null}}]"#,
+        );
+        let found = hints(&shell, cx);
+        assert_eq!(found.palette, None);
+        assert_eq!(found.settings, Some(shown("secondary-,", cx)));
+        assert!(!hint_shown("title-hint-palette", cx));
+        assert!(!hint_shown("main-hint-palette", cx));
+        assert!(hint_shown("main-hint-settings", cx));
     }
 
     /// Chaque commande du registre a un gestionnaire joignable depuis la coquille : sur sa racine

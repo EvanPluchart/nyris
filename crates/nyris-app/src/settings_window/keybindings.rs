@@ -1129,7 +1129,7 @@ mod tests {
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
         capture_one(&h, cx, settings, "secondary-l");
         validate(&h, cx);
-        assert_eq!(settings_keys(cx), [new.clone()]);
+        assert_eq!(settings_keys(cx), std::slice::from_ref(&new));
 
         let user = row(cx, "nyris::OpenSettings", Some(Source::User));
         cx.update(|_, cx| h.editor.update(cx, |e, cx| e.reset(user, cx)));

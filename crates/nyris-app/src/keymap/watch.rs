@@ -278,9 +278,13 @@ fn concerns(event: &notify::Event, name: &std::ffi::OsStr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
-    use gpui::{AppContext as _, EmptyView, Keystroke, TestAppContext};
+    use gpui::{
+        AppContext as _, Context, EmptyView, IntoElement, Keystroke, Render, TestAppContext, Window,
+    };
     use gpui_kit::component::Root;
 
     use super::*;
@@ -790,6 +794,32 @@ mod tests {
             .update(cx, |_, window, cx| window.notifications(cx).len())
             .unwrap();
         assert_eq!(toasts, 1);
+    }
+
+    /// Les fenêtres se redessinent après un rechargement : leurs indications de raccourcis
+    /// (barre de titre, état vide) lisent le keymap à chaque image.
+    #[gpui::test]
+    fn reload_and_report_redraws_windows(cx: &mut TestAppContext) {
+        struct Counter(Rc<Cell<usize>>);
+        impl Render for Counter {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                gpui::div()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        cx.update(setup);
+        let renders = Rc::new(Cell::new(0));
+        let counter = renders.clone();
+        cx.add_window(|window, cx| Root::new(cx.new(|_| Counter(counter)), window, cx));
+        cx.run_until_parked();
+        let before = renders.get();
+
+        std::fs::write(&path, QUIT_ON_K).unwrap();
+        cx.update(|cx| reload_and_report(&path, cx));
+        cx.run_until_parked();
+        assert!(renders.get() > before, "fenêtre non redessinée");
     }
 
     /// Surveillance impossible (ici : le « dossier » est un fichier) : `watch_keymap` le dit, et

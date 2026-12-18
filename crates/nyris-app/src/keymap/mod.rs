@@ -9,7 +9,7 @@ mod watch;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui::{App, Global, KeyBinding, KeyBindingContextPredicate};
+use gpui::{Action, App, FocusHandle, Global, KeyBinding, KeyBindingContextPredicate, Window};
 
 pub use defaults::{Os, default_bindings};
 pub(crate) use watch::reload_and_report;
@@ -36,6 +36,25 @@ pub fn key_label(display: impl std::fmt::Display, key: &str) -> String {
         Some(head) if function => format!("{head}{}", key.to_uppercase()),
         _ => text,
     }
+}
+
+/// Raccourci prioritaire de `action` vu depuis `focus`, chord compris : `Kbd` n'en montre que la
+/// première frappe, on les écrit toutes, séparées par une espace. `None` : sans raccourci. Seule
+/// source des indications de raccourcis affichées (palette, barre de titre, état vide).
+pub fn shortcut_text(
+    action: &dyn Action,
+    focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+) -> Option<String> {
+    let binding = window.highest_precedence_binding_for_action_in(action, focus)?;
+    let os = cx.platform_info().os;
+    let keys: Vec<String> = binding
+        .keystrokes()
+        .iter()
+        .map(|k| key_label(k.display(os), k.key()))
+        .collect();
+    Some(keys.join(" "))
 }
 
 /// Lie les raccourcis par défaut de l'OS courant, puis prend la copie de base.

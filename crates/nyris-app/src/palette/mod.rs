@@ -11,6 +11,7 @@ use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex};
 
 use crate::commands::{CommandInfo, commands};
+use crate::keymap::shortcut_text;
 use fuzzy::rank;
 
 /// Ouvre la palette sur la vue qui a le focus. À appeler depuis la vue principale : sans focus,
@@ -91,24 +92,6 @@ impl Render for Palette {
                 app_focus.dispatch_action(action.as_ref(), window, cx);
             })
     }
-}
-
-/// Raccourci prioritaire de `action` vu depuis `focus`, chord compris : `Kbd` n'en montre que
-/// la première frappe, on les écrit toutes, séparées par une espace.
-fn shortcut_text(
-    action: &dyn Action,
-    focus: &FocusHandle,
-    window: &Window,
-    cx: &App,
-) -> Option<String> {
-    let binding = window.highest_precedence_binding_for_action_in(action, focus)?;
-    let os = cx.platform_info().os;
-    let keys: Vec<String> = binding
-        .keystrokes()
-        .iter()
-        .map(|k| crate::keymap::key_label(k.display(os), k.key()))
-        .collect();
-    Some(keys.join(" "))
 }
 
 #[cfg(test)]
@@ -231,6 +214,25 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(cx.cx.update(|cx| cx.windows().len()), 0);
+    }
+
+    /// Installation neuve : la ligne « Ouvrir la palette » montre ⌘K (`secondary-k`), pas l'autre
+    /// défaut `secondary-shift-p` : le dernier lié a la priorité.
+    #[gpui::test]
+    fn palette_row_shows_cmd_k_on_a_fresh_install(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx, None);
+        cx.update(|window, cx| {
+            let focus = workspace.read(cx).focus.clone();
+            let os = cx.platform_info().os;
+            let expected = Keystroke::parse_with_os("secondary-k", os)
+                .unwrap()
+                .display(os)
+                .to_string();
+            assert_eq!(
+                shortcut_text(&OpenPalette, &focus, window, cx),
+                Some(expected)
+            );
+        });
     }
 
     #[gpui::test]

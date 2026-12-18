@@ -43,12 +43,14 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         Os::Windows => "alt-f4",
     };
     vec![
-        (pick("cmd-k", "ctrl-k"), Box::new(OpenPalette), None),
+        // L'ordre compte : le dernier lié a la priorité à l'affichage (palette, barre de titre).
+        // ⌘K, le raccourci annoncé partout, doit donc venir après ⌘⇧P.
         (
             pick("cmd-shift-p", "ctrl-shift-p"),
             Box::new(OpenPalette),
             None,
         ),
+        (pick("cmd-k", "ctrl-k"), Box::new(OpenPalette), None),
         (pick("cmd-,", "ctrl-,"), Box::new(OpenSettings), None),
         (
             pick("cmd-shift-,", "ctrl-shift-,"),
