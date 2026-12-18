@@ -43,7 +43,7 @@ Le protocole et l'authentification sont pensés pour le mobile dès maintenant :
 - [ ] Authentification dès le départ : jeton local, appareils appairés avec une clé par appareil, révocables (même si seul le desktop s'en sert au début)
 - [x] Schéma du protocole exportable pour générer les clients Kotlin et Swift
 - [x] Aucun état durable dans l'UI : tout vit dans le démon (SQLite) ; l'app GPUI est un client comme le mobile
-- [ ] CI GitHub Actions : build et tests sur les 3 OS, binaires téléchargeables
+- [x] CI GitHub Actions : build et tests sur les 3 OS, binaires téléchargeables
 - [ ] Logs et rapports de crash locaux (démon et app)
 
 ## J1 — Design system, logo, thèmes clair et sombre, raccourcis
