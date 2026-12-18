@@ -163,7 +163,7 @@ ThemeRegistry::watch_dir(themes_dir: PathBuf, cx, on_load: impl Fn(&mut App)) ->
 `watch_dir` : crée le dossier s'il manque, surveille les `*.json` (non récursif, crate `notify` 9), **hot reload** (recharge tout et ré-applique le thème actif par son NOM
 via `observe_global::<ThemeRegistry>`), expose les fichiers invalides (`failed_files`). Un thème `"is_default": true` remplace le défaut de son mode. Un nom déjà pris n'est pas écrasé.
 Sélection : `Theme::global_mut(cx).light_theme / .dark_theme = registry.themes()[name].clone()` puis `Theme::change(mode, None, cx)`.
-Donc un dossier de thèmes utilisateur + des thèmes Nyris embarqués (`load_themes_from_str(include_str!(..))`) sont supportés tels quels.
+**Correction (constatée en J1a, Task 3)** : `ThemeRegistry::reload()` (lancé par `watch_dir` au démarrage et à chaque rechargement à chaud) **vide** les thèmes ajoutés par `load_themes_from_str`. Nyris les remet depuis un `observe_global::<ThemeRegistry>` (voir `nyris-ui`). Autre piège de test : tout `#[gpui::test]` qui démarre `watch_dir` doit appeler `cx.executor().allow_parking()` (thread FSEvents de `notify`).
 
 **Clair/sombre selon l'OS** (aucune synchro automatique, à câbler) :
 ```rust
