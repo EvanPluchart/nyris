@@ -3,6 +3,7 @@
 use std::mem;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
@@ -11,6 +12,11 @@ use alacritty_terminal::term::{Config, MIN_COLUMNS, MIN_SCREEN_LINES, Term, Term
 use alacritty_terminal::vte::ansi::{NamedColor, Processor, Rgb};
 
 use crate::snapshot::{self, Cursor, MAX_DIM, Row, Snapshot};
+
+/// Délai d'une mise à jour synchronisée (`?2026h`) avant d'appliquer les octets retenus, comme xterm.
+pub const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
+/// Délai que `vte` 0.15 arme à chaque `?2026h` (`SYNC_UPDATE_TIMEOUT`, privé).
+const VTE_SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Historique par défaut, en lignes (alacritty en garde 10 000).
 pub const DEFAULT_SCROLLBACK: usize = 5000;
@@ -130,8 +136,16 @@ impl Emulator {
     }
 
     /// Mise à jour synchronisée en cours : les octets sont retenus, l'écran n'avance pas.
-    pub fn sync_pending(&self) -> bool {
+    fn sync_pending(&self) -> bool {
         self.parser.sync_timeout().sync_timeout().is_some()
+    }
+
+    /// Échéance de la mise à jour synchronisée en cours : 1 s après le dernier `?2026h`, comme xterm
+    /// (`flush_sync` à appeler alors) ; `None` s'il n'y en a pas.
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        // vte arme son délai (150 ms) à chaque `?2026h`.
+        let vte = self.parser.sync_timeout().sync_timeout()?;
+        Some(vte + SYNC_TIMEOUT - VTE_SYNC_TIMEOUT)
     }
 
     /// Termine la mise à jour synchronisée en cours et applique les octets retenus, comme xterm à

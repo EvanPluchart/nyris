@@ -10,8 +10,17 @@
 //!   réponses de l'émulateur, bornées) et les redimensionnements, et une tâche d'accusés accuse ce
 //!   que son émulateur a traité : un terminal en retard ne met en pause que son PTY ;
 //! - les autres requêtes (`Spawn`, `Kill`) partent des tâches de requête du serveur.
+//!
+//! Persistance (spec §5.4) : chaque terminal connu a sa ligne en base et son dossier
+//! `terminals_dir()/<id>` (journal et point de reprise, tenus par son thread). Au démarrage, ceux qui
+//! n'étaient pas sortis sont restaurés avant la connexion au pty-host ; la réponse à `List` dit ensuite
+//! si leur PTY vit encore (handover : la suite des octets arrive) ou non (redémarrage de la machine :
+//! séparateur, puis un shell neuf dans le même dossier, sous le même identifiant).
 
+mod checkpoint;
 mod frames;
+mod journal;
+mod restore;
 mod session;
 
 use std::collections::{HashMap, HashSet};
@@ -22,14 +31,15 @@ use std::time::Duration;
 
 use nyris_protocol::v1::{self, ClientKind, Envelope, event, response};
 use nyris_runtime::Paths;
-use nyris_term::ReplyPalette;
+use nyris_term::{DEFAULT_SCROLLBACK, Emulator, ReplyPalette};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{sleep, timeout};
 
+use crate::db::Db;
 use crate::pty_host::{PtyEvent, PtyHostClient};
 use crate::server::{ConnHandle, response};
-use session::{Cmd, Op, Outputs, Terminal};
+use session::{Cmd, Op, Outputs, Store, Terminal};
 
 /// Pause de `supervise` entre deux connexions, doublée à chaque échec.
 const RECONNECT_EVERY: Duration = Duration::from_millis(500);
@@ -53,8 +63,58 @@ type Streams = Arc<Mutex<HashMap<(u64, u64), Option<AbortHandle>>>>;
 /// Rendu d'un client : palette et taille de cellule en pixels.
 type ClientInfo = (ReplyPalette, (u16, u16));
 
+/// Où vivent les terminaux connus : la base et `terminals_dir()`.
+struct Persist {
+    db: Arc<Mutex<Db>>,
+    dir: PathBuf,
+}
+
+impl Persist {
+    /// Dossier du terminal `id`, seulement pour un identifiant de la forme que le démon crée (UUID) : rien
+    /// d'autre n'est jamais créé ni supprimé sous `terminals_dir()`.
+    fn dir_of(&self, id: &str) -> Option<PathBuf> {
+        let id = uuid::Uuid::parse_str(id).ok()?;
+        Some(self.dir.join(id.hyphenated().to_string()))
+    }
+
+    fn db(&self) -> MutexGuard<'_, Db> {
+        lock(&self.db)
+    }
+}
+
+/// Premier code de sortie de `term` : noté en base, puis publié.
+fn exited(
+    db: Option<&Mutex<Db>>,
+    events: &broadcast::Sender<v1::Event>,
+    term: &Terminal,
+    code: Option<i32>,
+) {
+    if term.mark_exited(code) {
+        // En base avant l'accusé `exit_seen` (le thread l'envoie ensuite) : un démon relancé ne
+        // relancera jamais un terminal sorti.
+        if let Some(db) = db {
+            logged("sortie", &term.id, lock(db).terminal_exited(&term.id, code));
+        }
+        let exited = v1::TerminalExited {
+            terminal_id: term.id.clone(),
+            code,
+        };
+        let kind = event::Kind::TerminalExited(exited);
+        let _ = events.send(v1::Event { kind: Some(kind) });
+    }
+}
+
+/// Une écriture en base qui échoue est tracée : le terminal continue, sa persistance est dégradée.
+fn logged(what: &str, id: &str, result: rusqlite::Result<()>) {
+    if let Err(e) = result {
+        tracing::error!(pty_id = id, error = %e, "base : {what}");
+    }
+}
+
 pub(crate) struct Terminals {
     map: Mutex<HashMap<String, Arc<Terminal>>>,
+    /// Absente dans les tests unitaires.
+    persist: Option<Persist>,
     host: watch::Receiver<Host>,
     out: Outputs,
     /// Palette et cellule de chaque connexion (`TerminalSetClientInfo`).
@@ -166,17 +226,23 @@ fn home_dir() -> String {
     std::env::var(var).unwrap_or_default()
 }
 
-/// Démarre les terminaux et la connexion au pty-host. La tâche rendue tient la connexion :
-/// l'interrompre la ferme (jamais le pty-host).
+/// Restaure les terminaux connus, puis démarre la connexion au pty-host. La tâche rendue tient la
+/// connexion : l'interrompre la ferme (jamais le pty-host).
 pub(crate) fn start(
     paths: Paths,
     bin: PathBuf,
     alive: watch::Sender<bool>,
+    db: Arc<Mutex<Db>>,
 ) -> (Arc<Terminals>, JoinHandle<()>) {
     let (host_tx, host) = watch::channel(None);
     let (events, _) = broadcast::channel(EVENTS);
+    let dir = paths.terminals_dir();
+    if let Err(e) = restore::private_dir(&dir) {
+        tracing::error!(dir = %dir.display(), error = %e, "dossier des terminaux");
+    }
     let terminals = Arc::new(Terminals {
         map: Mutex::new(HashMap::new()),
+        persist: Some(Persist { db, dir }),
         host: host.clone(),
         out: Outputs {
             events,
@@ -185,6 +251,7 @@ pub(crate) fn start(
         clients: Mutex::new(HashMap::new()),
         streams: Arc::default(),
     });
+    terminals.restore_all();
     let supervisor = tokio::spawn(supervise(paths, bin, alive, host_tx, terminals.clone()));
     (terminals, supervisor)
 }
@@ -253,22 +320,41 @@ impl Terminals {
     }
 
     fn exited(&self, term: &Terminal, code: Option<i32>) {
-        if term.mark_exited(code) {
-            let exited = v1::TerminalExited {
-                terminal_id: term.id.clone(),
-                code,
-            };
-            let kind = event::Kind::TerminalExited(exited);
-            let _ = self.out.events.send(v1::Event { kind: Some(kind) });
-        }
+        let db = self.persist.as_ref().map(|p| &*p.db);
+        exited(db, &self.out.events, term, code);
     }
 
-    /// Terminal d'un PTY que ce démon n'a pas créé (démon relancé) : émulateur vide, puis les
-    /// octets non accusés.
-    // ponytail: la tâche 7 repartira du point de reprise et du journal.
+    /// Persistance neuve du terminal `id` (dossier créé) ; `None` sans persistance possible.
+    fn new_store(&self, id: &str) -> Option<Store> {
+        let dir = self.persist.as_ref()?.dir_of(id)?;
+        Store::create(dir)
+            .inspect_err(|e| tracing::error!(pty_id = id, error = %e, "persistance du terminal"))
+            .ok()
+    }
+
+    /// Terminal d'un PTY inconnu de la base (créé par un démon d'avant la persistance) : émulateur
+    /// vide, puis les octets non accusés.
     fn adopt(&self, pty_id: &str, size: (u16, u16), accepted: u64) -> Option<Arc<Terminal>> {
         let out = self.out.clone();
-        match Terminal::start(pty_id.into(), String::new(), false, size, accepted, out) {
+        let emu = Emulator::new(size.0, size.1, DEFAULT_SCROLLBACK);
+        let store = self.new_store(pty_id);
+        // En base seulement s'il a un dossier : il sera restauré au prochain démarrage.
+        if let Some(p) = self.persist.as_ref().filter(|_| store.is_some()) {
+            logged(
+                "PTY repris",
+                pty_id,
+                p.db().terminal_insert(pty_id, "", &[], false),
+            );
+        }
+        match Terminal::start(
+            pty_id.into(),
+            String::new(),
+            false,
+            emu,
+            accepted,
+            store,
+            out,
+        ) {
             Ok(term) => {
                 tracing::info!(pty_id, "PTY repris");
                 self.map().insert(pty_id.into(), term.clone());
@@ -281,10 +367,101 @@ impl Terminals {
         }
     }
 
+    /// Terminaux connus en base : les sortis sont oubliés (ligne et dossier), les autres restaurés
+    /// depuis leur point de reprise et leur journal, en attente de la réponse à `List`.
+    // ponytail: restauration en série au démarrage, avant de servir ; en parallèle si le nombre de
+    // terminaux la rend lente.
+    fn restore_all(&self) {
+        let Some(p) = &self.persist else { return };
+        let rows = match p.db().terminals() {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(error = %e, "base : terminaux connus illisibles");
+                return;
+            }
+        };
+        for row in rows {
+            let Some(dir) = p.dir_of(&row.id) else {
+                continue;
+            };
+            if row.exited {
+                logged("oubli", &row.id, p.db().terminal_delete(&row.id));
+                if let Err(e) = std::fs::remove_dir_all(&dir)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    tracing::warn!(pty_id = row.id, error = %e, "dossier du terminal non supprimé");
+                }
+                continue;
+            }
+            let restored = restore::load(&dir);
+            let store = Store::open(dir, restored.journal_len, restored.next_seq)
+                .inspect_err(|e| tracing::error!(pty_id = row.id, error = %e, "persistance"))
+                .ok();
+            let out = self.out.clone();
+            let id = row.id.clone();
+            let end = restored.end;
+            match Terminal::start(id, row.cwd, row.background, restored.emu, end, store, out) {
+                Ok(term) => {
+                    tracing::info!(pty_id = row.id, offset = end, "terminal restauré");
+                    term.meta().restored = true;
+                    self.map().insert(row.id, term);
+                }
+                Err(e) => tracing::error!(pty_id = row.id, error = %e, "thread du terminal"),
+            }
+        }
+    }
+
+    /// Oublie le terminal : sa ligne en base, puis son dossier (par son thread, fichiers fermés).
     fn forget(&self, id: &str) {
         if let Some(term) = self.map().remove(id) {
+            if let Some(p) = &self.persist {
+                logged("oubli", id, p.db().terminal_delete(id));
+            }
             term.send(Cmd::Close);
         }
+    }
+
+    /// PTY disparu avec la machine : séparateur, puis un shell neuf dans le même dossier, sous le même
+    /// identifiant (tâche à part : `follow` n'attend jamais une réponse du pty-host).
+    fn reborn(&self, term: Arc<Terminal>) {
+        let Some(client) = self.host.borrow().clone() else {
+            return;
+        };
+        let (cols, rows) = {
+            let mut meta = term.meta();
+            // Le flux du nouveau PTY repart de 0 ; `Reborn` part avant ses octets.
+            meta.accepted = 0;
+            (meta.cols, meta.rows)
+        };
+        term.send(Cmd::Reborn(restore::separator()));
+        let cwd = if std::path::Path::new(&term.cwd).is_dir() {
+            term.cwd.clone()
+        } else {
+            home_dir()
+        };
+        let (argv, env) = shell_command(Vec::new(), Vec::new());
+        let spawn = v1::Spawn {
+            pty_id: term.id.clone(),
+            argv,
+            cwd,
+            env,
+            cols: cols.into(),
+            rows: rows.into(),
+        };
+        let events = self.out.events.clone();
+        let db = self.persist.as_ref().map(|p| p.db.clone());
+        tokio::spawn(async move {
+            match client.spawn(spawn).await {
+                Ok(pid) => {
+                    tracing::info!(pty_id = term.id, pid, "shell relancé après redémarrage");
+                    term.meta().pid = pid;
+                }
+                Err(e) => {
+                    tracing::warn!(pty_id = term.id, error = %e, "shell non relancé");
+                    exited(db.as_deref(), &events, &term, None);
+                }
+            }
+        });
     }
 
     /// Suit une connexion au pty-host jusqu'à sa perte.
@@ -353,6 +530,16 @@ impl Terminals {
             .collect();
         for term in vanished {
             self.exited(&term, None);
+        }
+        // Restaurés au démarrage : PTY absent, la machine a redémarré.
+        let reborn: Vec<Arc<Terminal>> = self
+            .map()
+            .values()
+            .filter(|t| std::mem::take(&mut t.meta().restored) && !listed.contains(t.id.as_str()))
+            .cloned()
+            .collect();
+        for term in reborn {
+            self.reborn(term);
         }
         for pty in ptys {
             if pty.exited {
@@ -439,16 +626,32 @@ impl Terminals {
         } else {
             req.cwd
         };
+        if let Some(p) = &self.persist {
+            p.db()
+                .terminal_insert(&id, &cwd, &req.argv, req.background)
+                .map_err(|e| error("db", e.to_string()))?;
+        }
         let (argv, env) = shell_command(req.argv, req.env);
-        let term = Terminal::start(
+        let emu = Emulator::new(cols, rows, DEFAULT_SCROLLBACK);
+        let store = self.new_store(&id);
+        let started = Terminal::start(
             id.clone(),
             cwd.clone(),
             req.background,
-            (cols, rows),
+            emu,
             0,
+            store,
             self.out.clone(),
-        )
-        .map_err(|e| error("io", e.to_string()))?;
+        );
+        let term = match started {
+            Ok(term) => term,
+            Err(e) => {
+                if let Some(p) = &self.persist {
+                    logged("oubli", &id, p.db().terminal_delete(&id));
+                }
+                return Err(error("io", e.to_string()));
+            }
+        };
         // Inscrit avant `Spawn` : ses premiers octets peuvent précéder la réponse.
         self.map().insert(id.clone(), term.clone());
         let spawn = v1::Spawn {
@@ -707,6 +910,7 @@ mod tests {
         let (events, _) = broadcast::channel(EVENTS);
         let terminals = Terminals {
             map: Mutex::default(),
+            persist: None,
             host: host.clone(),
             out: Outputs { events, host },
             clients: Mutex::default(),
@@ -717,7 +921,8 @@ mod tests {
 
     fn add(terminals: &Terminals, id: &str) -> Arc<Terminal> {
         let out = terminals.out.clone();
-        let term = Terminal::start(id.into(), String::new(), false, (80, 24), 0, out).unwrap();
+        let emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        let term = Terminal::start(id.into(), String::new(), false, emu, 0, None, out).unwrap();
         terminals.map().insert(id.into(), term.clone());
         term
     }
@@ -759,6 +964,57 @@ mod tests {
         let text: String = view.rows[0].runs.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(text.trim_end(), "vivant");
         assert!(events.try_recv().is_err(), "une seule sortie publiée");
+    }
+
+    /// Mise à jour synchronisée jamais terminée (`?2026h` sans `?2026l`) : les octets retenus
+    /// s'affichent après 1 s, comme sous xterm.
+    #[tokio::test]
+    async fn pending_sync_update_is_flushed_after_a_second() {
+        let (terminals, _host) = bare();
+        let term = add(&terminals, "s");
+        let start = std::time::Instant::now();
+        accept_bytes(&term, 0, b"\x1b[?2026hretenu".to_vec());
+        let text = |view: &session::View| -> String {
+            view.rows[0].runs.iter().map(|r| r.text.as_str()).collect()
+        };
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(text(&term.view().await.unwrap()).trim_end(), "");
+        let mut generation = term.generation();
+        while text(&term.view().await.unwrap()).trim_end() != "retenu" {
+            timeout(WAIT, generation.changed()).await.unwrap().unwrap();
+        }
+        assert!(
+            start.elapsed() >= Duration::from_millis(950),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// Une séquence sans fin (OSC jamais terminé) ne laisse jamais de point sûr : au-delà de 10 Mio
+    /// de journal, elle est abandonnée et le point de reprise vide le journal. Le disque reste borné.
+    #[tokio::test]
+    async fn endless_sequence_is_cut_to_bound_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (terminals, _host) = bare();
+        let store = Store::create(dir.path().join("t")).unwrap();
+        let emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        let out = terminals.out.clone();
+        let term =
+            Terminal::start("t".into(), String::new(), false, emu, 0, Some(store), out).unwrap();
+        accept_bytes(&term, 0, b"\x1b]0;".to_vec());
+        let mut offset = 4;
+        for _ in 0..(12 << 20) / 65536 {
+            accept_bytes(&term, offset, vec![b'x'; 65536]);
+            offset += 65536;
+        }
+        until("octets traités", || term.pending() == 0).await;
+        let journal = std::fs::metadata(dir.path().join("t/journal.bin"))
+            .unwrap()
+            .len();
+        assert!(journal < 3 << 20, "journal de {journal} octets");
+        let checkpoint = std::fs::read(dir.path().join("t/checkpoint.bin")).unwrap();
+        let at = u64::from_le_bytes(checkpoint[..8].try_into().unwrap());
+        assert!(at >= 10 << 20, "point de reprise à {at}");
     }
 
     /// Se réattacher dix fois (`TerminalDetach` entre deux) laisse une seule tâche de flux ; oublier

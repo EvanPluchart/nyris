@@ -103,6 +103,11 @@ impl Paths {
         self.data_dir.join("themes")
     }
 
+    /// Persistance des terminaux (journal et point de reprise de chacun) : `data_dir/terminals`.
+    pub fn terminals_dir(&self) -> PathBuf {
+        self.data_dir.join("terminals")
+    }
+
     /// Chemin du jeton local : `runtime_dir/daemon-v{N}.token`.
     pub fn token_path(&self) -> PathBuf {
         self.runtime_dir

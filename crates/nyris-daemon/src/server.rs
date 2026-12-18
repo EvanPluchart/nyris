@@ -3,8 +3,8 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nyris_protocol::v1::{
@@ -72,6 +72,8 @@ struct State {
     /// Connexion au pty-host établie, tenue par les terminaux.
     pty_host_alive: watch::Receiver<bool>,
     terminals: Arc<Terminals>,
+    /// Base : disposition ici, terminaux connus par `Terminals`.
+    db: Arc<Mutex<db::Db>>,
     shutdown: mpsc::Sender<ShutdownRequest>,
     /// Identifiant de la prochaine connexion acceptée.
     next_conn_id: AtomicU64,
@@ -98,19 +100,23 @@ pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError>
         path: paths.db_path.clone(),
         source,
     })?;
-    // En arrière-plan : ni le démarrage ni `GetStatus` n'attendent le pty-host.
+    let host_id = db.host_id();
+    let db = Arc::new(Mutex::new(db));
+    // En arrière-plan : ni le démarrage ni `GetStatus` n'attendent le pty-host. Les terminaux connus
+    // sont restaurés (point de reprise et journal) avant la connexion au pty-host.
     let (alive, pty_host_alive) = watch::channel(false);
-    let (terminals, supervisor) = terminals::start(paths.clone(), pty_host_bin, alive);
+    let (terminals, supervisor) = terminals::start(paths.clone(), pty_host_bin, alive, db.clone());
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let (shutdown, mut shutdown_requests) = mpsc::channel(1);
     let state = Arc::new(State {
         token,
-        host_id: db.host_id(),
+        host_id,
         started_at_ms,
         pty_host_alive,
         terminals,
+        db: db.clone(),
         shutdown,
         next_conn_id: AtomicU64::new(1),
     });
@@ -453,6 +459,18 @@ fn fit(envelope: Envelope) -> Option<Envelope> {
     }
 }
 
+fn lock_db(db: &Mutex<db::Db>) -> std::sync::MutexGuard<'_, db::Db> {
+    // Aucune section critique ne panique ; un poison ne laisse rien d'incohérent.
+    db.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn db_error(e: rusqlite::Error) -> v1::Error {
+    v1::Error {
+        code: "db".into(),
+        message: e.to_string(),
+    }
+}
+
 /// Une requête, traitée dans sa propre tâche.
 async fn handle(
     request: v1::Request,
@@ -493,6 +511,15 @@ async fn handle(
             terminals.detach(&conn, detach);
             Done(v1::Empty {})
         }
+        Some(Method::LayoutGet(_)) => match lock_db(&state.db).layout_get() {
+            Ok(tree) => response::Result::Layout(v1::Layout {
+                tree_json: tree.unwrap_or_default(),
+            }),
+            Err(e) => Error(db_error(e)),
+        },
+        Some(Method::LayoutSet(set)) => ok(lock_db(&state.db)
+            .layout_set(&set.tree_json)
+            .map_err(db_error)),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {

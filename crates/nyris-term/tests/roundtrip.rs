@@ -785,8 +785,14 @@ fn random_bytes_always_roundtrip() {
 fn safe_points() {
     let mut emu = Emulator::new(COLS, ROWS, HIST);
     assert!(emu.at_safe_point());
+    let before = std::time::Instant::now();
     emu.feed(b"\x1b[?2026hretenu");
     assert!(!emu.at_safe_point());
+    let deadline = emu.sync_deadline().unwrap();
+    assert!(
+        deadline >= before + nyris_term::SYNC_TIMEOUT,
+        "1 s après `?2026h`"
+    );
     let row = |emu: &Emulator| {
         emu.visible_rows()[0]
             .runs
@@ -797,6 +803,7 @@ fn safe_points() {
     assert_eq!(row(&emu).trim_end(), "");
     emu.flush_sync();
     assert!(emu.at_safe_point());
+    assert_eq!(emu.sync_deadline(), None);
     assert_eq!(row(&emu).trim_end(), "retenu");
     for partial in [&b"\x1b["[..], b"\x1b]0;titre", b"\xe6\x97", b"\x1bP1"] {
         emu.feed(partial);

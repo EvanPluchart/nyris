@@ -4929,12 +4929,14 @@ name = "nyris-daemon"
 version = "0.0.1"
 dependencies = [
  "getrandom 0.4.4",
+ "jiff 0.2.46",
  "libc",
  "nyris-protocol",
  "nyris-runtime",
  "nyris-term",
  "prost",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

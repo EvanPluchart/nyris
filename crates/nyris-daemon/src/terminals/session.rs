@@ -1,19 +1,24 @@
 //! Un terminal : son émulateur sur un thread dédié (le parseur ne bloque jamais l'exécuteur tokio),
-//! ses métadonnées, et les demandes que le reste du démon lui adresse.
+//! ses métadonnées, et les demandes que le reste du démon lui adresse. Le même thread tient sa
+//! persistance (spec §5.4) : chaque bloc d'octets est écrit au journal avant d'être traité, et un point
+//! de reprise remplace le journal toutes les 5 Mio ou 60 s d'activité, à un point sûr de l'analyseur.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
 
 use nyris_protocol::v1::{self, event};
 use nyris_term::{Cursor, DEFAULT_SCROLLBACK, Emulator, ReplyPalette, Row};
 use prost::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use super::{Host, MESSAGE_BUDGET, error, pty_host_error, unavailable};
+use super::journal::Journal;
+use super::{Host, MESSAGE_BUDGET, checkpoint, error, pty_host_error, unavailable};
 
 /// Morceaux de l'instantané envoyé à l'attachement.
 const CHUNK: usize = 64 * 1024;
@@ -29,6 +34,15 @@ const OPS: usize = 256;
 /// Octets de frappe en file d'écriture d'un terminal (son programme peut ne pas lire) ; au-delà,
 /// `busy`, comme `MAX_REPLIES`.
 const MAX_INPUT: usize = 1024 * 1024;
+/// Point de reprise dès que le journal atteint cette taille (contrainte globale)…
+const CHECKPOINT_BYTES: u64 = 5 * 1024 * 1024;
+/// … ou après cette durée d'activité.
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
+/// Toujours pas de point sûr à cette taille (séquence sans fin, flux hostile) : il est forcé, pour que
+/// le journal reste borné sur le disque.
+const FORCE_BYTES: u64 = 2 * CHECKPOINT_BYTES;
+/// Nouvel essai après un point de reprise en échec (disque plein…).
+const RETRY: Duration = Duration::from_secs(1);
 
 /// Opération sur le PTY, faite dans l'ordre par la tâche d'écriture du terminal.
 pub(super) enum Op {
@@ -53,6 +67,9 @@ pub(super) struct Meta {
     pub views: HashMap<u64, (u16, u16)>,
     /// Fin des octets du PTY acceptés (le rejeu après reconnexion est dédoublonné).
     pub accepted: u64,
+    /// Restauré au démarrage, pas encore vu dans la réponse à `List` : PTY vivant (handover) ou
+    /// disparu (redémarrage de la machine).
+    pub restored: bool,
 }
 
 pub(super) enum Cmd {
@@ -60,10 +77,14 @@ pub(super) enum Cmd {
     Data(Vec<u8>, u64),
     /// `Exit` lu après toutes les données : l'accuser avec la fin du flux.
     Exited,
+    /// PTY disparu (redémarrage de la machine) : séparateur après l'historique, puis un flux neuf qui
+    /// repart de l'offset 0 (point de reprise à 0, journal vidé), pour le shell relancé.
+    Reborn(String),
     Resize(u16, u16),
     Palette(ReplyPalette, (u16, u16)),
     /// Lectures en attente (`Read`).
     Wake,
+    /// Terminal oublié : le thread s'arrête et supprime son dossier.
     Close,
     #[cfg(test)]
     Panic,
@@ -123,27 +144,74 @@ pub(super) struct Outputs {
     pub host: watch::Receiver<Host>,
 }
 
+/// Persistance d'un terminal : son dossier `terminals_dir()/<id>`, son journal et l'état de son point de
+/// reprise. Tenue par le thread de l'émulateur.
+pub(super) struct Store {
+    dir: PathBuf,
+    journal: Journal,
+    /// Point de reprise initial à écrire (terminal neuf) : il porte la taille de départ.
+    fresh: bool,
+    checkpointed: Instant,
+    /// Octets reçus depuis le dernier point de reprise.
+    active: bool,
+    /// Écriture du journal en échec : les octets suivants ne sont plus journalisés ni accusés, jusqu'au
+    /// prochain point de reprise réussi (qui les contient tous).
+    broken: bool,
+    /// Point de reprise en échec : pas de nouvel essai avant.
+    retry_at: Option<Instant>,
+}
+
+impl Store {
+    /// Terminal neuf : journal vide, point de reprise initial au lancement du thread.
+    pub fn create(dir: PathBuf) -> io::Result<Store> {
+        Store::open(dir, 0, 0).map(|store| Store {
+            fresh: true,
+            ..store
+        })
+    }
+
+    /// Terminal restauré : le journal garde ses `journal_len` octets relus.
+    pub fn open(dir: PathBuf, journal_len: u64, next_seq: u64) -> io::Result<Store> {
+        super::restore::private_dir(&dir)?;
+        let journal = Journal::open(&dir.join(super::journal::FILE), journal_len, next_seq)?;
+        Ok(Store {
+            dir,
+            journal,
+            fresh: false,
+            checkpointed: Instant::now(),
+            active: false,
+            broken: false,
+            retry_at: None,
+        })
+    }
+}
+
 impl Terminal {
-    /// Lance le thread de l'émulateur. `accepted` : décalage du prochain octet attendu du PTY.
+    /// Lance le thread de l'émulateur `emu` (neuf ou restauré). `accepted` : décalage du prochain octet
+    /// attendu du PTY ; `store` : sa persistance (aucune dans les tests unitaires).
     pub fn start(
         id: String,
         cwd: String,
         background: bool,
-        (cols, rows): (u16, u16),
+        emu: Emulator,
         accepted: u64,
+        store: Option<Store>,
         out: Outputs,
     ) -> io::Result<Arc<Terminal>> {
         let (cmd, rx) = std_mpsc::channel();
         let (generation_tx, generation) = watch::channel(0);
+        let (cols, rows) = emu.size();
+        let title = emu.title().map(str::to_owned);
         let meta = Arc::new(Mutex::new(Meta {
             pid: 0,
-            title: None,
+            title: title.clone(),
             exit: None,
             cols,
             rows,
             pilot: None,
             views: HashMap::new(),
             accepted,
+            restored: false,
         }));
         let pending = Arc::new(AtomicUsize::new(0));
         let reads = Reads::default();
@@ -162,12 +230,15 @@ impl Terminal {
         let session = Session {
             id: id.clone(),
             cmds: Some(rx),
-            emu: Emulator::new(cols, rows, DEFAULT_SCROLLBACK),
+            emu,
             meta: meta.clone(),
             reads: reads.clone(),
             pending: pending.clone(),
             acks: acks_tx,
             processed: accepted,
+            journaled: accepted,
+            exited: false,
+            store,
             paused: false,
             generation: generation_tx,
             events: out.events,
@@ -175,7 +246,7 @@ impl Terminal {
             replies,
             replies_dropped: false,
             view: None,
-            title: None,
+            title,
             scrolled: 0,
             epoch: 0,
         };
@@ -204,10 +275,11 @@ impl Terminal {
         input: usize,
     ) -> Result<mpsc::PermitIterator<'_, Op>, v1::Error> {
         let busy = || error("busy", "file d'écriture du terminal pleine");
-        // Une frappe seule passe toujours, même plus grande que la borne (une trame au plus).
+        // Une frappe seule passe toujours, même plus grande que la borne (une trame au plus), et un
+        // redimensionnement (aucun octet) n'est jamais refusé pour les octets en file.
         self.input
             .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                (queued == 0 || queued + input <= MAX_INPUT).then_some(queued + input)
+                (input == 0 || queued == 0 || queued + input <= MAX_INPUT).then_some(queued + input)
             })
             .map_err(|_| busy())?;
         self.ops.try_reserve_many(n).map_err(|_| {
@@ -304,6 +376,11 @@ struct Session {
     acks: watch::Sender<(u64, bool)>,
     /// Fin des octets traités.
     processed: u64,
+    /// Fin des octets écrits au journal (ou dans un point de reprise).
+    journaled: u64,
+    /// `Exit` reçu : à accuser avec la fin du flux.
+    exited: bool,
+    store: Option<Store>,
     /// Plus d'accusé : trop d'octets en attente.
     paused: bool,
     generation: watch::Sender<u64>,
@@ -321,26 +398,52 @@ struct Session {
 
 impl Session {
     fn run(mut self) {
-        while let Some(cmd) = self.cmds.as_ref().and_then(|rx| rx.recv().ok()) {
+        if self.store.as_ref().is_some_and(|s| s.fresh) {
+            self.checkpoint();
+        }
+        while let Some(rx) = self.cmds.as_ref() {
+            let cmd = match self.deadline() {
+                Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                    Ok(cmd) => Some(cmd),
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                },
+                None => match rx.recv() {
+                    Ok(cmd) => Some(cmd),
+                    Err(_) => break,
+                },
+            };
             match cmd {
-                Cmd::Data(data, end) => self.feed(&data, end),
-                Cmd::Exited => {
-                    self.acks.send_replace((self.processed, true));
+                Some(Cmd::Data(data, end)) => {
+                    self.journal(|j| j.data(end - data.len() as u64, &data));
+                    self.feed(&data, end);
                 }
-                Cmd::Resize(cols, rows) => {
+                Some(Cmd::Exited) => {
+                    self.exited = true;
+                    self.publish_ack();
+                }
+                Some(Cmd::Reborn(separator)) => self.reborn(&separator),
+                Some(Cmd::Resize(cols, rows)) => {
                     self.emu.resize(cols, rows);
+                    let size = self.emu.size();
+                    let end = self.processed;
+                    self.journal(|j| j.resize(end, size));
                     self.epoch += 1;
                     self.changed();
                 }
-                Cmd::Palette(palette, (width, height)) => {
+                Some(Cmd::Palette(palette, (width, height))) => {
                     self.emu.set_reply_palette(palette);
                     self.emu.set_cell_size(width, height);
                 }
-                Cmd::Wake => {}
-                Cmd::Close => break,
+                Some(Cmd::Wake) | None => {}
+                Some(Cmd::Close) => {
+                    self.forget();
+                    break;
+                }
                 #[cfg(test)]
-                Cmd::Panic => panic!("panne d'émulateur provoquée"),
+                Some(Cmd::Panic) => panic!("panne d'émulateur provoquée"),
             }
+            self.housekeeping();
             for read in take(&self.reads) {
                 self.read(read);
             }
@@ -374,10 +477,54 @@ impl Session {
         }
     }
 
+    /// Écrit au journal, sauf s'il est en échec ; une erreur le met en échec.
+    fn journal(&mut self, write: impl FnOnce(&mut Journal) -> io::Result<()>) {
+        let Some(store) = &mut self.store else { return };
+        store.active = true;
+        if store.broken {
+            return;
+        }
+        if let Err(e) = write(&mut store.journal) {
+            tracing::error!(pty_id = self.id, error = %e, "journal du terminal : écriture en échec");
+            store.broken = true;
+        }
+    }
+
     fn feed(&mut self, data: &[u8], end: u64) {
+        if self.store.as_ref().is_none_or(|s| !s.broken) {
+            self.journaled = end;
+        }
+        self.apply(|emu| emu.feed(data));
+        self.processed = end;
+        let left = self.pending.fetch_sub(data.len(), Ordering::AcqRel) - data.len();
+        if left > HIGH {
+            self.paused = true;
+        } else if left < LOW {
+            self.paused = false;
+        }
+        if !self.paused {
+            self.publish_ack();
+        }
+    }
+
+    /// Accusé au pty-host : seulement ce qui est à la fois journalisé et traité ; `exit_seen` une fois
+    /// tous les octets dans ce cas.
+    fn publish_ack(&mut self) {
+        let offset = self.processed.min(self.journaled);
+        let ack = (offset, self.exited && offset == self.processed);
+        self.acks.send_if_modified(|sent| {
+            let new = *sent != ack;
+            *sent = ack;
+            new
+        });
+    }
+
+    /// Fait avancer l'émulateur par `step`, puis publie ce qui en découle : réponses, sonnerie, titre,
+    /// défilement, nouvelle génération.
+    fn apply(&mut self, step: impl FnOnce(&mut Emulator)) {
         let alt = self.emu.alt_screen();
         let history = self.emu.history_size();
-        self.emu.feed(data);
+        step(&mut self.emu);
         // ponytail: lignes poussées dans l'historique comptées par l'écart de sa taille, exact tant
         // qu'il n'est pas plein. Historique plein (5000 lignes), effacé ou écran changé : compte perdu,
         // l'historique est annoncé remplacé. Un compte exact demanderait un compteur dans alacritty.
@@ -422,22 +569,129 @@ impl Session {
             };
             let _ = self.events.send(event(event::Kind::TerminalTitle(title)));
         }
+        self.changed();
+    }
 
-        self.processed = end;
-        let left = self.pending.fetch_sub(data.len(), Ordering::AcqRel) - data.len();
-        if left > HIGH {
-            self.paused = true;
-        } else if left < LOW {
-            self.paused = false;
+    /// Prochaine échéance du thread : fin d'une mise à jour synchronisée, `fsync` groupé, point de
+    /// reprise (60 s d'activité, ou nouvel essai).
+    fn deadline(&self) -> Option<Instant> {
+        let store = self.store.as_ref();
+        let checkpoint = store.and_then(|s| {
+            if s.broken {
+                Some(s.retry_at.unwrap_or_else(Instant::now))
+            } else if s.active && self.emu.at_safe_point() {
+                // Pas de point sûr : l'octet suivant en apportera un (ou le forcera), pas l'horloge.
+                Some((s.checkpointed + CHECKPOINT_EVERY).max(s.retry_at.unwrap_or(s.checkpointed)))
+            } else {
+                None
+            }
+        });
+        [
+            self.emu.sync_deadline(),
+            store.and_then(|s| s.journal.sync_due()),
+            checkpoint,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Ce qui est échu : fin de la mise à jour synchronisée, `fsync`, point de reprise.
+    fn housekeeping(&mut self) {
+        let now = Instant::now();
+        if self.emu.sync_deadline().is_some_and(|at| now >= at) {
+            self.apply(Emulator::flush_sync);
+        }
+        let Some(store) = &mut self.store else { return };
+        if store.journal.sync_due().is_some_and(|at| now >= at)
+            && let Err(e) = store.journal.sync()
+        {
+            tracing::warn!(pty_id = self.id, error = %e, "journal du terminal : fsync en échec");
+        }
+        let due = store.broken
+            || store.journal.len() >= CHECKPOINT_BYTES
+            || (store.active && now >= store.checkpointed + CHECKPOINT_EVERY);
+        if !due || store.retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        let broken = store.broken;
+        if !self.emu.at_safe_point() && (broken || store.journal.len() >= FORCE_BYTES) {
+            tracing::warn!(
+                pty_id = self.id,
+                "pas de point sûr : séquence en cours abandonnée"
+            );
+            self.apply(Emulator::force_safe_point);
+        }
+        if self.emu.at_safe_point() {
+            self.checkpoint();
+        } else if broken && let Some(store) = &mut self.store {
+            // Pas de boucle serrée sur l'échéance (`deadline`) : nouvel essai plus tard.
+            store.retry_at = Some(now + RETRY);
+        }
+    }
+
+    /// Écrit un point de reprise à `processed` (à un point sûr), puis vide le journal.
+    fn checkpoint(&mut self) {
+        let Some(store) = &mut self.store else { return };
+        let snapshot = self.emu.snapshot().encode();
+        let next_seq = store.journal.next_seq();
+        let written = checkpoint::write(&store.dir, &snapshot, self.processed, next_seq)
+            .and_then(|()| store.journal.reset());
+        match written {
+            Ok(()) => {
+                store.fresh = false;
+                store.active = false;
+                store.broken = false;
+                store.retry_at = None;
+                store.checkpointed = Instant::now();
+                self.journaled = self.processed;
+            }
+            Err(e) => {
+                tracing::error!(pty_id = self.id, error = %e, "point de reprise en échec");
+                store.retry_at = Some(Instant::now() + RETRY);
+                return;
+            }
         }
         if !self.paused {
-            self.acks.send_if_modified(|ack| {
-                let new = ack.0 != end;
-                ack.0 = end;
-                new
-            });
+            self.publish_ack();
         }
-        self.changed();
+    }
+
+    /// Le PTY a disparu (redémarrage de la machine) : séparateur après l'historique, puis un flux neuf à
+    /// l'offset 0, avec un point de reprise qui le marque.
+    fn reborn(&mut self, separator: &str) {
+        self.apply(|emu| {
+            emu.force_safe_point();
+            if emu.alt_screen() {
+                emu.feed(b"\x1b[?1049l");
+            }
+            emu.feed(super::restore::RESET.as_bytes());
+            emu.feed(separator.as_bytes());
+        });
+        self.processed = 0;
+        self.journaled = 0;
+        self.exited = false;
+        self.acks.send_replace((0, false));
+        // Le journal appartient à l'ancien flux : rien n'y est ajouté avant ce point de reprise (essais
+        // répétés s'il échoue).
+        if let Some(store) = &mut self.store {
+            store.broken = true;
+        }
+        self.checkpoint();
+    }
+
+    /// Terminal oublié : son dossier est supprimé, fichiers fermés d'abord (Windows le refuserait).
+    fn forget(&mut self) {
+        let Some(store) = self.store.take() else {
+            return;
+        };
+        let dir = store.dir.clone();
+        drop(store);
+        if let Err(e) = std::fs::remove_dir_all(&dir)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(pty_id = self.id, error = %e, "dossier du terminal non supprimé");
+        }
     }
 
     fn changed(&mut self) {
@@ -546,7 +800,7 @@ async fn acks(
             changed = acks.changed() => if changed.is_err() { return },
             changed = host.changed() => if changed.is_err() { return },
         }
-        // Tâche 7 : l'offset accusé deviendra min(journalisé, traité).
+        // Déjà min(journalisé, traité) : calculé par le thread de l'émulateur (`publish_ack`).
         let (offset, exit_seen) = *acks.borrow_and_update();
         let client = host.borrow_and_update().clone();
         if let Some(client) = client {

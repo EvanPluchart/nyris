@@ -717,6 +717,7 @@ mod unix {
         let id = conn.terminal_create(shell()).await.unwrap();
         let host = home._host.0.id() as libc::pid_t;
         assert_eq!(unsafe { libc::kill(host, libc::SIGSTOP) }, 0);
+        let resume = Resume(host);
         let mut accepted = 0;
         let paste = vec![b'x'; 256 * 1024];
         for _ in 0..8 {
@@ -726,8 +727,38 @@ mod unix {
                 Err(e) => assert!(e.to_string().contains("busy"), "{e}"),
             }
         }
-        assert_eq!(unsafe { libc::kill(host, libc::SIGCONT) }, 0);
+        drop(resume);
         assert_eq!(accepted, 4, "1 Mio en file au plus");
+        conn.terminal_kill(&id).await.unwrap();
+    }
+
+    /// Relance le pty-host suspendu (`SIGSTOP`) à la sortie du test, même s'il échoue avant.
+    struct Resume(libc::pid_t);
+
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0, libc::SIGCONT) };
+        }
+    }
+
+    /// Un redimensionnement passe même derrière plus de 1 Mio de frappe en file : il ne porte aucun
+    /// octet.
+    #[tokio::test]
+    async fn resize_passes_a_full_input_backlog() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        let resume = Resume(home._host.0.id() as libc::pid_t);
+        assert_eq!(unsafe { libc::kill(resume.0, libc::SIGSTOP) }, 0);
+        // Une frappe seule passe toujours, même au-delà de la borne.
+        let paste = vec![b'x'; 2 * 1024 * 1024];
+        timeout(WAIT, conn.terminal_input(&id, &paste))
+            .await
+            .unwrap()
+            .unwrap();
+        let resize = timeout(WAIT, conn.terminal_resize(&id, 100, 30)).await;
+        drop(resume);
+        resize.expect("redimensionnement sans réponse").unwrap();
         conn.terminal_kill(&id).await.unwrap();
     }
 

@@ -1,0 +1,585 @@
+//! Persistance des terminaux (spec §5.4, §5.7) : journal, points de reprise, restauration après un
+//! `kill -9` du démon (handover) et après un redémarrage simulé de la machine (pty-host et démon tués).
+//!
+//! Le test lance lui-même pty-host et démon, et ne tue que ces PID-là (`common::Proc`), tout sous son
+//! dossier temporaire. Les fichiers abîmés sont écrits au format documenté dans
+//! `src/terminals/{journal,checkpoint}.rs`.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use nyris_daemon::db;
+use nyris_protocol::v1::{self, ClientKind};
+use nyris_runtime::Paths;
+use nyris_runtime::client::{Connection, TerminalUpdate, connect};
+use nyris_term::{DEFAULT_SCROLLBACK, Emulator};
+use tokio::time::{sleep, timeout};
+
+const WAIT: Duration = Duration::from_secs(20);
+/// `TermMode::ALT_SCREEN` d'alacritty.
+const ALT_SCREEN: u32 = 1 << 12;
+#[cfg(windows)]
+const ENTER: &str = "\r\n";
+#[cfg(unix)]
+const ENTER: &str = "\n";
+const SEPARATOR: &str = "── Session précédente — ";
+
+/// Dossier temporaire, pty-host et démon lancés par le test, tués par leur PID à la destruction.
+struct Home {
+    paths: Paths,
+    host: Option<common::Proc>,
+    daemon: Option<common::Proc>,
+    dir: tempfile::TempDir,
+}
+
+impl Home {
+    fn new() -> Home {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        Home {
+            paths,
+            host: None,
+            daemon: None,
+            dir,
+        }
+    }
+
+    /// Pty-host puis démon, comme au premier démarrage.
+    async fn start() -> Home {
+        let mut home = Home::new();
+        home.launch_host().await;
+        home.launch_daemon().await;
+        home
+    }
+
+    async fn launch_host(&mut self) {
+        self.host = Some(common::launch_host(&self.paths).await);
+    }
+
+    /// Lance le démon (le précédent doit être mort) et attend qu'il réponde.
+    async fn launch_daemon(&mut self) {
+        // Shell relancé après un redémarrage : `sh`, pas celui (et la configuration) de l'utilisateur.
+        let child = Command::new(common::daemon_bin())
+            .env("NYRIS_HOME", &self.paths.data_dir)
+            .env("SHELL", "/bin/sh")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.daemon = Some(common::Proc(child));
+        let deadline = Instant::now() + WAIT;
+        while connect(&self.paths, ClientKind::Cli).await.is_err() {
+            assert!(Instant::now() < deadline, "démon pas prêt");
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// `kill -9` du démon lancé par le test.
+    fn kill_daemon(&mut self) {
+        drop(self.daemon.take());
+    }
+
+    /// Redémarrage de la machine : pty-host (et donc ses shells) et démon tués.
+    fn kill_all(&mut self) {
+        self.kill_daemon();
+        drop(self.host.take());
+    }
+
+    async fn conn(&self) -> Connection {
+        connect(&self.paths, ClientKind::Desktop).await.unwrap()
+    }
+
+    fn terminal_dir(&self, id: &str) -> PathBuf {
+        self.paths.terminals_dir().join(id)
+    }
+
+    /// Un dossier de travail à nous, nommé `name`.
+    fn workdir(&self, name: &str) -> PathBuf {
+        let dir = self.dir.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        self.kill_all();
+    }
+}
+
+fn create(argv: &[&str], cwd: &Path) -> v1::TerminalCreate {
+    v1::TerminalCreate {
+        argv: argv.iter().map(|&a| a.into()).collect(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        cols: 80,
+        rows: 24,
+        ..Default::default()
+    }
+}
+
+fn shell() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["cmd", "/d"]
+    } else {
+        &["sh"]
+    }
+}
+
+fn line(text: &str) -> Vec<u8> {
+    format!("{text}{ENTER}").into_bytes()
+}
+
+/// Instantané servi à un nouvel attachement.
+async fn snapshot(conn: &Connection, id: &str) -> v1::TerminalSnapshot {
+    let mut stream = conn.terminal_attach(id, 0, 0).await.unwrap();
+    match timeout(WAIT, stream.next()).await.unwrap() {
+        Some(TerminalUpdate::Snapshot(s)) => *s,
+        other => panic!("instantané attendu : {other:?}"),
+    }
+}
+
+/// Lignes de l'écran actif, historique compris (de la plus ancienne à la plus récente).
+fn lines(s: &v1::TerminalSnapshot) -> Vec<String> {
+    let grid = if s.modes & ALT_SCREEN != 0 {
+        &s.alt
+    } else {
+        &s.primary
+    };
+    let grid = grid.clone().unwrap_or_default();
+    let text = |r: &v1::Row| r.runs.iter().map(|r| r.text.as_str()).collect::<String>();
+    grid.scrollback
+        .iter()
+        .rev()
+        .chain(&grid.rows)
+        .map(|r| text(r).trim_end().to_owned())
+        .collect()
+}
+
+/// Attend qu'un instantané satisfasse `done`, et le rend.
+async fn until(
+    conn: &Connection,
+    id: &str,
+    what: &str,
+    done: impl Fn(&[String]) -> bool,
+) -> v1::TerminalSnapshot {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let s = snapshot(conn, id).await;
+        if done(&lines(&s)) {
+            return s;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what} : pas vu en {WAIT:?}, écran :\n{:#?}",
+            lines(&s)
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn has(lines: &[String], text: &str) -> bool {
+    lines.iter().any(|l| l == text)
+}
+
+/// Attend que le terminal `id` soit listé avec un pid (PTY vivant).
+async fn until_alive(conn: &Connection, id: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let listed = conn.terminal_list().await.unwrap();
+        if let Some(t) = listed.iter().find(|t| t.terminal_id == id) {
+            assert!(!t.exited, "{t:?}");
+            if t.pid != 0 {
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "{id} pas vivant : {listed:?}");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+// --- Fichiers écrits à la main, au format du démon ---
+
+fn frame(seq: u64, offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut f = (data.len() as u32).to_le_bytes().to_vec();
+    f.extend_from_slice(&seq.to_le_bytes());
+    f.extend_from_slice(&offset.to_le_bytes());
+    f.extend_from_slice(data);
+    f
+}
+
+/// Trames de données lisibles d'un journal (`(offset, data)`, redimensionnements sautés) et la longueur
+/// que couvrent toutes ses trames lisibles.
+fn frames(bytes: &[u8]) -> (Vec<(u64, Vec<u8>)>, usize) {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(h) = bytes.get(at..at + 20) {
+        let len = u32::from_le_bytes(h[..4].try_into().unwrap());
+        let size = (len & !(1 << 31)) as usize;
+        let Some(data) = bytes.get(at + 20..at + 20 + size) else {
+            break;
+        };
+        if len & (1 << 31) == 0 {
+            let offset = u64::from_le_bytes(h[12..20].try_into().unwrap());
+            out.push((offset, data.to_vec()));
+        }
+        at += 20 + size;
+    }
+    (out, at)
+}
+
+fn checkpoint(text: &str, offset: u64, next_seq: u64) -> Vec<u8> {
+    let mut emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+    emu.feed(text.as_bytes());
+    let mut bytes = offset.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&next_seq.to_le_bytes());
+    bytes.extend_from_slice(&emu.snapshot().encode());
+    bytes
+}
+
+/// Un terminal connu en base (dossier de travail `cwd`) dont les fichiers sont `files`.
+fn seed(home: &Home, cwd: &Path, files: &[(&str, Vec<u8>)]) -> String {
+    let id = uuid::Uuid::now_v7().to_string();
+    let db = db::open(&home.paths.db_path).unwrap();
+    db.terminal_insert(&id, &cwd.to_string_lossy(), &[], false)
+        .unwrap();
+    let dir = home.terminal_dir(&id);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in files {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    id
+}
+
+/// Démarre pty-host et démon sur un terminal semé (PTY absent : redémarrage) ; rend l'écran une fois
+/// le séparateur affiché.
+async fn restart_seeded(home: &mut Home, id: &str) -> Vec<String> {
+    home.launch_host().await;
+    home.launch_daemon().await;
+    let conn = home.conn().await;
+    let s = until(&conn, id, "séparateur", |l| {
+        l.iter().any(|l| l.starts_with(SEPARATOR))
+    })
+    .await;
+    lines(&s)
+}
+
+/// Queue de journal déchirée (arrêt brutal pendant une écriture) : ignorée à la restauration, puis
+/// coupée ; les trames écrites ensuite se relisent.
+#[tokio::test]
+async fn torn_journal_tail_tolerated() {
+    let mut home = Home::start().await;
+    let conn = home.conn().await;
+    let cwd = home.workdir("torn");
+    let id = conn.terminal_create(create(shell(), &cwd)).await.unwrap();
+    // La ligne tapée (invite comprise) n'est jamais exactement `avant` : seule la sortie compte.
+    conn.terminal_input(&id, &line("echo avant")).await.unwrap();
+    until(&conn, &id, "avant", |l| has(l, "avant")).await;
+    home.kill_daemon();
+
+    let journal = home.terminal_dir(&id).join("journal.bin");
+    let mut bytes = std::fs::read(&journal).unwrap();
+    let (_, whole) = frames(&bytes);
+    assert_eq!(whole, bytes.len(), "journal lisible jusqu'au bout");
+    // Une trame de 100 octets dont 5 seulement sont arrivés.
+    let mut torn = frame(u64::MAX, 0, &[b'x'; 100]);
+    torn.truncate(25);
+    bytes.extend_from_slice(&torn);
+    std::fs::write(&journal, &bytes).unwrap();
+
+    home.launch_daemon().await;
+    let conn = home.conn().await;
+    until(&conn, &id, "écran restauré", |l| has(l, "avant")).await;
+    conn.terminal_input(&id, &line("echo apres")).await.unwrap();
+    until(&conn, &id, "apres", |l| has(l, "apres")).await;
+    // Queue coupée, la suite écrite derrière les trames lisibles.
+    let bytes = std::fs::read(&journal).unwrap();
+    let (records, len) = frames(&bytes);
+    assert_eq!(len, bytes.len(), "plus rien d'illisible");
+    let data: Vec<u8> = records.iter().flat_map(|r| r.1.clone()).collect();
+    let text = String::from_utf8_lossy(&data);
+    assert!(text.contains("apres"), "{text:?}");
+
+    // Et un démon relancé relit le tout.
+    home.kill_daemon();
+    home.launch_daemon().await;
+    let conn = home.conn().await;
+    until(&conn, &id, "tout relu", |l| {
+        has(l, "avant") && has(l, "apres")
+    })
+    .await;
+}
+
+/// Trou de `seq` dans le journal : la relecture s'arrête au trou (point de reprise et trames contiguës
+/// d'avant) ; les trames d'avant le point de reprise sont ignorées.
+#[tokio::test]
+async fn sequence_gap_falls_back_to_checkpoint() {
+    let mut home = Home::new();
+    let cwd = home.workdir("gap");
+    let mut journal = frame(3, 90, b"PERIME\r\n");
+    journal.extend(frame(5, 100, b"ligne-A\r\n"));
+    journal.extend(frame(7, 109, b"ligne-B\r\n"));
+    journal.extend(frame(8, 118, b"ligne-C\r\n"));
+    let files = [
+        ("checkpoint.bin", checkpoint("POINT-DE-REPRISE\r\n", 100, 5)),
+        ("journal.bin", journal),
+    ];
+    let id = seed(&home, &cwd, &files);
+    let screen = restart_seeded(&mut home, &id).await;
+    assert!(has(&screen, "POINT-DE-REPRISE"), "{screen:#?}");
+    assert!(has(&screen, "ligne-A"), "{screen:#?}");
+    for absent in ["PERIME", "ligne-B", "ligne-C"] {
+        assert!(!has(&screen, absent), "{absent} : {screen:#?}");
+    }
+}
+
+/// `checkpoint.bin.tmp` à moitié écrit (arrêt pendant un point de reprise) : le précédent sert, et le
+/// `.tmp` est remplacé au point de reprise suivant.
+#[tokio::test]
+async fn torn_checkpoint_keeps_previous() {
+    let mut home = Home::new();
+    let cwd = home.workdir("tmp");
+    let mut half = checkpoint("POINT-NEUF\r\n", 0, 0);
+    half.truncate(half.len() / 2);
+    let files = [
+        ("checkpoint.bin", checkpoint("POINT-VALIDE\r\n", 0, 0)),
+        ("checkpoint.bin.tmp", half),
+    ];
+    let id = seed(&home, &cwd, &files);
+    let screen = restart_seeded(&mut home, &id).await;
+    assert!(has(&screen, "POINT-VALIDE"), "{screen:#?}");
+    assert!(!has(&screen, "POINT-NEUF"), "{screen:#?}");
+    // Le séparateur a donné un point de reprise neuf : rien d'autre dans le dossier.
+    let mut names: Vec<String> = std::fs::read_dir(home.terminal_dir(&id))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["checkpoint.bin", "journal.bin"]);
+}
+
+/// Redémarrage simulé : pty-host et démon tués. Au démarrage suivant, le terminal revient sous le même
+/// identifiant : historique, séparateur, puis un shell neuf dans le même dossier.
+#[tokio::test]
+async fn simulated_reboot_restores_with_separator() {
+    let mut home = Home::start().await;
+    let conn = home.conn().await;
+    let cwd = home.workdir("projet-nyris");
+    let id = conn.terminal_create(create(shell(), &cwd)).await.unwrap();
+    conn.terminal_input(&id, &line("echo historique"))
+        .await
+        .unwrap();
+    until(&conn, &id, "historique", |l| has(l, "historique")).await;
+    // Un programme plein écran au moment du redémarrage : le séparateur revient à l'écran principal.
+    #[cfg(unix)]
+    {
+        let alt = "printf '\\033[?1049h\\033[HPLEIN-ECRAN\\n'; sleep 600";
+        conn.terminal_input(&id, &line(alt)).await.unwrap();
+        until(&conn, &id, "plein écran", |l| has(l, "PLEIN-ECRAN")).await;
+    }
+    home.kill_all();
+
+    home.launch_host().await;
+    home.launch_daemon().await;
+    let conn = home.conn().await;
+    until_alive(&conn, &id).await;
+    let screen = until(&conn, &id, "séparateur", |l| {
+        l.iter().any(|l| l.starts_with(SEPARATOR))
+    })
+    .await;
+    let screen = lines(&screen);
+    assert!(!has(&screen, "PLEIN-ECRAN"), "{screen:#?}");
+    let history = screen.iter().position(|l| l == "historique").unwrap();
+    let separator = screen
+        .iter()
+        .position(|l| l.starts_with(SEPARATOR))
+        .unwrap();
+    assert!(history < separator, "{screen:#?}");
+    let pwd = if cfg!(windows) { "cd" } else { "pwd" };
+    conn.terminal_input(&id, &line(pwd)).await.unwrap();
+    until(&conn, &id, "dossier du shell relancé", |l| {
+        l.iter()
+            .any(|l| l.ends_with("projet-nyris") && !l.contains(pwd))
+    })
+    .await;
+    let listed = conn.terminal_list().await.unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+}
+
+/// Un terminal sorti n'est pas restauré : sa ligne et son dossier disparaissent au démarrage suivant ;
+/// un terminal vivant revient.
+#[tokio::test]
+async fn exited_terminals_not_restored() {
+    let mut home = Home::start().await;
+    let conn = home.conn().await;
+    let mut events = conn.events();
+    let cwd = home.workdir("sortis");
+    let exit: &[&str] = if cfg!(windows) {
+        &["cmd", "/d", "/c", "exit 3"]
+    } else {
+        &["sh", "-c", "exit 3"]
+    };
+    let gone = conn.terminal_create(create(exit, &cwd)).await.unwrap();
+    let live = conn.terminal_create(create(shell(), &cwd)).await.unwrap();
+    timeout(WAIT, async {
+        loop {
+            if let Some(v1::event::Kind::TerminalExited(e)) = events.recv().await.unwrap().kind
+                && e.terminal_id == gone
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("sortie");
+    assert!(home.terminal_dir(&gone).is_dir());
+    // Oublié (`kill` d'un terminal sorti) : son dossier disparaît aussitôt.
+    let forgotten = conn.terminal_create(create(exit, &cwd)).await.unwrap();
+    let dir = home.terminal_dir(&forgotten);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let listed = conn.terminal_list().await.unwrap();
+        if listed
+            .iter()
+            .any(|t| t.terminal_id == forgotten && t.exited)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "sortie de {forgotten}");
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(dir.is_dir());
+    conn.terminal_kill(&forgotten).await.unwrap();
+    let deadline = Instant::now() + WAIT;
+    while dir.exists() {
+        assert!(Instant::now() < deadline, "dossier oublié toujours là");
+        sleep(Duration::from_millis(50)).await;
+    }
+    home.kill_daemon();
+
+    home.launch_daemon().await;
+    let conn = home.conn().await;
+    until_alive(&conn, &live).await;
+    let listed = conn.terminal_list().await.unwrap();
+    let ids: Vec<&str> = listed.iter().map(|t| t.terminal_id.as_str()).collect();
+    assert_eq!(ids, [live.as_str()]);
+    assert!(!home.terminal_dir(&gone).exists());
+    assert!(home.terminal_dir(&live).is_dir());
+    let rows = db::open(&home.paths.db_path).unwrap().terminals().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, live);
+}
+
+/// La disposition (arbre opaque de l'application) survit au démon.
+#[tokio::test]
+async fn layout_survives_restart() {
+    let mut home = Home::start().await;
+    let conn = home.conn().await;
+    assert_eq!(conn.layout_get().await.unwrap(), "");
+    let tree = r#"{"split":"h","children":[{"leaf":"a"},{"leaf":"b"}]}"#;
+    conn.layout_set(tree).await.unwrap();
+    home.kill_daemon();
+    home.launch_daemon().await;
+    assert_eq!(home.conn().await.layout_get().await.unwrap(), tree);
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+
+    /// Écran à la vim (octets du corpus de `nyris-term`) : écran alternatif, titre empilé, modes,
+    /// couleurs, zone de défilement, caractères larges, curseur placé.
+    const VIM: &str = "\x1b[?1049h\x1b[22;0;0t\x1b]0;vim notes.md\x07\x1b[?1h\x1b=\x1b[?2004h\
+        \x1b[?1006h\x1b[?1002h\x1b[2 q\x1b[H\x1b[2J\x1b[1;1H\x1b[44;37m NORMAL  notes.md \x1b[K\x1b[0m\
+        \x1b[3;3H\x1b[1;31mbold red\x1b[0m \x1b[7;3H日本 é\u{301}\x1b[2;20r\x1b)0\x0e\x1b[5;10H\
+        \x1b[33;41mlqqk\x0f\x1b[0m\x1b[20;1H\n\n\nscrolled-in-region\x1b[12;8H";
+
+    /// `kill -9` du démon : le démon relancé restaure point de reprise et journal, puis lit les octets
+    /// non accusés ; l'instantané servi est celui d'avant, cellule par cellule.
+    #[tokio::test]
+    async fn kill9_restores_exact_screen() {
+        let mut home = Home::start().await;
+        let conn = home.conn().await;
+        let cwd = home.workdir("kill9");
+        let prelude = cwd.join("prelude");
+        let mut colored = String::new();
+        for i in 0..40 {
+            colored +=
+                &format!("\x1b[38;5;{i}mcouleur {i}\x1b[0m \x1b[48;2;10;20;30mfond\x1b[0m\r\n");
+        }
+        std::fs::write(&prelude, colored).unwrap();
+        let vim = cwd.join("vim");
+        let mut corpus = VIM.to_string();
+        for r in 8..12 {
+            corpus += &format!("\x1b[{r};1H\x1b[34m~\x1b[0m ligne {r}");
+        }
+        corpus += "\x1b[15;1HFIN-DU-CORPUS\x1b[12;8H";
+        std::fs::write(&vim, corpus).unwrap();
+        // Plus de 5 Mio d'abord : un point de reprise, puis le journal derrière.
+        let script = "yes 'remplissage du journal' | head -c 6000000; cat prelude; cat vim; \
+                      exec sleep 600";
+        // Taille de départ autre que 80×24 : le point de reprise la porte.
+        let req = v1::TerminalCreate {
+            cols: 100,
+            rows: 30,
+            ..create(&["sh", "-c", script], &cwd)
+        };
+        let id = conn.terminal_create(req).await.unwrap();
+        let before = until(&conn, &id, "corpus", |l| has(l, "FIN-DU-CORPUS")).await;
+        assert!(before.modes & ALT_SCREEN != 0);
+        assert_eq!((before.cols, before.rows), (100, 30));
+        let dir = home.terminal_dir(&id);
+        let checkpoint = std::fs::read(dir.join("checkpoint.bin")).unwrap();
+        let offset = u64::from_le_bytes(checkpoint[..8].try_into().unwrap());
+        assert!(offset > 0, "point de reprise à {offset}");
+        assert!(std::fs::metadata(dir.join("journal.bin")).unwrap().len() > 0);
+
+        home.kill_daemon();
+        home.launch_daemon().await;
+        let conn = home.conn().await;
+        until_alive(&conn, &id).await;
+        let after = snapshot(&conn, &id).await;
+        assert_eq!(after, before, "instantané après kill -9");
+    }
+
+    /// Point de reprise toutes les 5 Mio de journal : un seul point de reprise (remplacé), un journal
+    /// qui repart de zéro ; plus de 10 Mio écrits donnent un point de reprise au-delà de 9 Mio.
+    #[tokio::test]
+    async fn checkpoint_every_5mib() {
+        let home = Home::start().await;
+        let conn = home.conn().await;
+        let cwd = home.workdir("flot");
+        let script = "yes 0123456789abcdef | head -c 11000000; echo; echo FIN; exec sleep 600";
+        let id = conn
+            .terminal_create(create(&["sh", "-c", script], &cwd))
+            .await
+            .unwrap();
+        until(&conn, &id, "FIN", |l| has(l, "FIN")).await;
+        let dir = home.terminal_dir(&id);
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["checkpoint.bin", "journal.bin"]);
+        let checkpoint = std::fs::read(dir.join("checkpoint.bin")).unwrap();
+        let offset = u64::from_le_bytes(checkpoint[..8].try_into().unwrap());
+        // Un point de reprise couvre moins de 5 Mio d'octets du PTY (en-têtes de trames compris) : au-delà,
+        // il y en a eu au moins deux.
+        assert!(
+            (5 << 20..12_000_000).contains(&offset),
+            "point de reprise à {offset}"
+        );
+        let journal = std::fs::read(dir.join("journal.bin")).unwrap();
+        assert!(journal.len() < (5 << 20) + (128 << 10), "{}", journal.len());
+        // Le journal repart exactement du point de reprise.
+        let (records, len) = frames(&journal);
+        assert_eq!(len, journal.len());
+        assert_eq!(records[0].0, offset);
+        let end = records.last().map(|r| r.0 + r.1.len() as u64).unwrap();
+        assert!(end >= 11_000_000, "{end}");
+    }
+}

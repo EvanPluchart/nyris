@@ -55,10 +55,18 @@ message Request {
     TerminalKill terminal_kill = 10;
     TerminalSetClientInfo terminal_set_client_info = 11;
     TerminalDetach terminal_detach = 12;
+    LayoutGet layout_get = 13;
+    LayoutSet layout_set = 14;
   }
 }
 message GetStatus {}
 message Shutdown {}
+
+// Disposition des panneaux (arbre de splits), gardée en base par le démon. Arbre opaque pour lui (JSON
+// défini par l'application) ; `tree_json` vide : aucune disposition enregistrée.
+message LayoutGet {}
+message LayoutSet { string tree_json = 1; }
+message Layout { string tree_json = 1; }
 
 message Response {
   uint64 id = 1;
@@ -70,6 +78,7 @@ message Response {
     Terminals terminals = 6;
     TerminalAttached terminal_attached = 7;
     Rows rows = 8;
+    Layout layout = 9;
   }
 }
 message Empty {}

@@ -218,6 +218,21 @@ impl Connection {
         self.ok(Method::TerminalSetClientInfo(info)).await
     }
 
+    /// Disposition enregistrée (arbre opaque, JSON de l'application) ; vide si aucune.
+    pub async fn layout_get(&self) -> Result<String, ClientError> {
+        match self.request(Method::LayoutGet(v1::LayoutGet {})).await? {
+            Reply::Layout(layout) => Ok(layout.tree_json),
+            other => Err(unexpected("Layout", other)),
+        }
+    }
+
+    pub async fn layout_set(&self, tree_json: &str) -> Result<(), ClientError> {
+        let set = v1::LayoutSet {
+            tree_json: tree_json.into(),
+        };
+        self.ok(Method::LayoutSet(set)).await
+    }
+
     async fn ok(&self, method: Method) -> Result<(), ClientError> {
         match self.request(method).await? {
             Reply::Ok(_) => Ok(()),
