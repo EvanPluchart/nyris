@@ -159,7 +159,7 @@ fn describe(error: &KeymapError) -> String {
 
 /// Surveille le **dossier** de `path` (un éditeur remplace le fichier par renommage : un watcher
 /// posé sur le fichier perdrait l'inode) et recharge, anti-rebond de [`DEBOUNCE`], sur le thread
-/// UI. Les erreurs vont en toast dans la fenêtre principale. Ne charge pas le fichier lui-même :
+/// UI. Les erreurs vont en toast (voir `menus::toast_window`). Ne charge pas le fichier lui-même :
 /// voir [`load_keymap`]. Si la surveillance échoue, le fichier reste lu au démarrage seulement.
 pub fn watch_keymap(path: PathBuf, cx: &mut App) {
     if let Err(e) = start_watching(path, cx) {
@@ -212,9 +212,16 @@ fn start_watching(path: PathBuf, cx: &mut App) -> notify::Result<()> {
                 // macOS fige les raccourcis des menus à leur pose : sans cela, un raccourci
                 // changé ou désactivé (`null`) resterait celui du menu.
                 crate::menus::set_menus(cx);
-                // La fenêtre principale est la première ouverte ; avant elle, l'erreur est loguée.
-                if let Some(window) = cx.windows().first().copied() {
-                    show_errors(&errors, window, cx);
+                // Toast dans la fenêtre active (on enregistre peut-être depuis les réglages),
+                // retiré des autres : un seul à la fois, et aucun périmé une fois le fichier réparé.
+                let target = crate::menus::toast_window(cx);
+                for window in cx.windows() {
+                    let shown = if Some(window) == target {
+                        &errors[..]
+                    } else {
+                        &[]
+                    };
+                    show_errors(shown, window, cx);
                 }
             });
         }
@@ -663,6 +670,50 @@ mod tests {
             first(cx).as_deref() == Some("nyris::ThemeDark")
         })
         .await;
+    }
+
+    /// Deux fenêtres : le toast va dans l'active (on enregistre peut-être depuis les réglages)
+    /// et quitte l'autre ; un fichier réparé le retire partout.
+    #[gpui::test]
+    async fn watcher_toast_follows_active_window(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        cx.update(|cx| {
+            setup(cx);
+            watch_keymap(path.clone(), cx);
+        });
+        let main = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        let other = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        cx.update(|cx| cx.set_global(crate::menus::MainWindow(main.into())));
+        let counts = |cx: &mut TestAppContext| {
+            [main, other].map(|w| {
+                w.update(cx, |_, window, cx| window.notifications(cx).len())
+                    .unwrap()
+            })
+        };
+
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        std::fs::write(
+            &path,
+            r#"[{ "bindings": { "secondary-j": "nyris::Inexistant" } }]"#,
+        )
+        .unwrap();
+        wait_for(cx, "toast dans l'active", |cx| counts(cx) == [0, 1]).await;
+
+        main.update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        std::fs::write(
+            &path,
+            r#"[{ "bindings": { "secondary-y": "nyris::Inexistant" } }]"#,
+        )
+        .unwrap();
+        wait_for(cx, "toast déplacé", |cx| counts(cx) == [1, 0]).await;
+
+        std::fs::write(&path, "[]").unwrap();
+        wait_for(cx, "toast retiré", |cx| counts(cx) == [0, 0]).await;
     }
 
     #[gpui::test]

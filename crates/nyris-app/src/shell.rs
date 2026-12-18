@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use gpui::{
-    AsyncApp, Context, FocusHandle, Keystroke, Task, WeakEntity, Window, div, prelude::*, px, svg,
+    AsyncApp, Context, Div, FocusHandle, Keystroke, Role, Stateful, Task, WeakEntity, Window, div,
+    prelude::*, px, svg,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
@@ -16,10 +17,11 @@ use nyris_runtime::Paths;
 use nyris_runtime::client::ensure_daemon;
 use tokio::time::timeout;
 
-use crate::commands::{OpenPalette, RetryDaemon};
+use crate::commands::{FocusNextRegion, FocusPrevRegion, OpenPalette, RetryDaemon, ToggleSidebar};
 use crate::daemon_state::{DaemonState, after_close, status_label};
 use crate::gpui_tokio::Tokio;
 use crate::palette::open_palette;
+use crate::regions::Region;
 
 /// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,27 +31,70 @@ pub struct Shell {
     daemon: DaemonState,
     /// Connexion en cours, gardée jusqu'à sa fermeture ; la remplacer annule la précédente.
     connecting: Task<()>,
+    /// Racine (contexte `Workspace`), qui porte les actions de la fenêtre.
     focus_handle: FocusHandle,
+    /// Une par région, dans l'ordre de `Region::ALL`.
+    regions: [FocusHandle; 3],
+    sidebar_open: bool,
 }
 
 impl Shell {
     pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle, cx);
-        let mut shell = Self {
-            paths,
-            daemon: DaemonState::Connecting,
-            connecting: Task::ready(()),
-            focus_handle,
-        };
+        let mut shell = Self::build(paths, window, cx);
         shell.connect(cx);
         shell
     }
 
+    /// La coquille sans connexion au démon (les tests s'arrêtent là). Focus sur la zone principale.
+    fn build(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let regions = [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()];
+        window.focus(&regions[Region::Main as usize], cx);
+        Self {
+            paths,
+            daemon: DaemonState::Connecting,
+            connecting: Task::ready(()),
+            focus_handle: cx.focus_handle(),
+            regions,
+            sidebar_open: true,
+        }
+    }
+
+    fn region(&self, region: Region) -> &FocusHandle {
+        &self.regions[region as usize]
+    }
+
+    /// F6 / Maj-F6 : région suivante ou précédente, en sautant la barre de gauche masquée. Hors
+    /// de toute région (focus sur la racine), on part du bout.
+    fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let step = |r: Region| if forward { r.next() } else { r.prev() };
+        let current = Region::ALL
+            .into_iter()
+            .find(|r| self.region(*r).contains_focused(window, cx));
+        let mut target = match current {
+            Some(region) => step(region),
+            None if forward => Region::Sidebar,
+            None => Region::StatusBar,
+        };
+        if target == Region::Sidebar && !self.sidebar_open {
+            target = step(target);
+        }
+        window.focus(self.region(target), cx);
+        cx.notify();
+    }
+
+    /// Masquer la barre de gauche qui a le focus le rend à la zone principale.
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_open && self.region(Region::Sidebar).contains_focused(window, cx) {
+            window.focus(self.region(Region::Main), cx);
+        }
+        self.sidebar_open = !self.sidebar_open;
+        cx.notify();
+    }
+
     /// « Réessayer » (bouton ou action) : le bouton quitte l'arbre une fois cliqué, et le focus
-    /// avec lui ; on le rend à la coquille pour que ses actions (palette…) restent accessibles.
+    /// avec lui ; on le rend à la zone principale pour que les actions (palette…) restent accessibles.
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle, cx);
+        window.focus(self.region(Region::Main), cx);
         self.connect(cx);
     }
 
@@ -150,22 +195,64 @@ fn set_state(this: &WeakEntity<Shell>, cx: &mut AsyncApp, state: DaemonState) {
 
 impl Render for Shell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Les actions vont sur la racine : le dispatch ne suit que le chemin vers le focus.
         v_flex()
             .size_full()
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|shell, _: &RetryDaemon, window, cx| shell.retry(window, cx)))
             .on_action(cx.listener(|_, _: &OpenPalette, window, cx| open_palette(window, cx)))
+            .on_action(
+                cx.listener(|shell, _: &ToggleSidebar, window, cx| {
+                    shell.toggle_sidebar(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|shell, _: &FocusNextRegion, window, cx| {
+                shell.cycle_region(true, window, cx)
+            }))
+            .on_action(cx.listener(|shell, _: &FocusPrevRegion, window, cx| {
+                shell.cycle_region(false, window, cx)
+            }))
             .child(title_bar(cx))
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .child(sidebar())
-                    .child(empty_main(cx)),
+                    .when(self.sidebar_open, |row| {
+                        row.child(
+                            region(self.region(Region::Sidebar), "Barre de gauche", cx)
+                                .h_full()
+                                .child(sidebar()),
+                        )
+                    })
+                    .child(
+                        region(self.region(Region::Main), "Zone principale", cx)
+                            .flex_1()
+                            .h_full()
+                            .child(empty_main(cx)),
+                    ),
             )
-            .child(self.status_bar(cx))
+            .child(
+                region(self.region(Region::StatusBar), "Barre d'état", cx)
+                    .child(self.status_bar(cx)),
+            )
     }
+}
+
+/// Conteneur d'une région F6 : focusable, nommé, anneau de focus ambre (`ring`) au clavier.
+/// Bordure transparente au repos : l'anneau ne décale rien.
+fn region(handle: &FocusHandle, label: &'static str, cx: &Context<Shell>) -> Stateful<Div> {
+    let ring = cx.theme().ring;
+    div()
+        .id(label)
+        .role(Role::Region)
+        .aria_label(label)
+        .track_focus(handle)
+        .flex()
+        .flex_col()
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .focus_visible(move |style| style.border_color(ring))
 }
 
 fn title_bar(cx: &mut Context<Shell>) -> impl IntoElement {
@@ -203,8 +290,7 @@ fn sidebar() -> impl IntoElement {
 fn empty_main(cx: &mut Context<Shell>) -> impl IntoElement {
     let muted = cx.theme().muted_foreground;
     v_flex()
-        .flex_1()
-        .h_full()
+        .size_full()
         .items_center()
         .justify_center()
         .gap_4()
@@ -292,27 +378,26 @@ impl SidebarItem for EmptyHint {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Entity, TestAppContext, VisualTestContext};
     use gpui_kit::component::{Root, WindowExt as _};
     use nyris_ui::ThemeChoice;
 
     use super::*;
+    use crate::commands::commands;
     use crate::keymap::{install_defaults, load_keymap};
     use crate::menus::AppSettings;
     use crate::settings::Settings;
 
-    /// La vraie coquille, sans `connect` (qui démarrerait le démon) : un raccourci lié au
-    /// contexte `Workspace` ouvre la palette, Échap rend le focus à la coquille.
-    #[gpui::test]
-    fn workspace_binding_opens_palette(cx: &mut TestAppContext) {
+    /// La vraie coquille, sans `connect` (qui démarrerait le démon), dans une fenêtre à `Root`.
+    /// `user_keymap` : contenu de keybindings.json.
+    fn setup<'a>(
+        cx: &'a mut TestAppContext,
+        user_keymap: &str,
+    ) -> (Entity<Shell>, &'a mut VisualTestContext) {
         cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         let keymap = dir.path().join("keybindings.json");
-        std::fs::write(
-            &keymap,
-            r#"[{"context":"Workspace","bindings":{"cmd-j":"nyris::OpenPalette"}}]"#,
-        )
-        .unwrap();
+        std::fs::write(&keymap, user_keymap).unwrap();
         cx.update(|cx| {
             nyris_ui::init(cx, ThemeChoice::System, &dir.path().join("themes"));
             cx.set_global(AppSettings {
@@ -321,38 +406,102 @@ mod tests {
             });
             install_defaults(cx);
             assert!(load_keymap(&keymap, cx).is_empty());
+            crate::menus::init(cx);
         });
         let paths = Paths::from_home(dir.path().join("home")).unwrap();
         let mut shell = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                let focus_handle = cx.focus_handle();
-                window.focus(&focus_handle, cx);
-                Shell {
-                    paths,
-                    daemon: DaemonState::Connecting,
-                    connecting: Task::ready(()),
-                    focus_handle,
-                }
-            });
+            let view = cx.new(|cx| Shell::build(paths, window, cx));
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
-        let shell = shell.unwrap();
-        let frame = |cx: &mut VisualTestContext| {
-            cx.update(|window, _| window.refresh());
-            cx.run_until_parked();
-        };
         frame(cx);
+        (shell.unwrap(), cx)
+    }
 
+    fn frame(cx: &mut VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    fn focused_region(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<Region> {
+        cx.update(|window, cx| {
+            let shell = shell.read(cx);
+            Region::ALL
+                .into_iter()
+                .find(|r| shell.region(*r).is_focused(window))
+        })
+    }
+
+    /// Un raccourci lié au contexte `Workspace` ouvre la palette, Échap rend le focus à la zone
+    /// principale.
+    #[gpui::test]
+    fn workspace_binding_opens_palette(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(
+            cx,
+            r#"[{"context":"Workspace","bindings":{"cmd-j":"nyris::OpenPalette"}}]"#,
+        );
         cx.simulate_keystrokes("cmd-j");
         frame(cx);
         cx.update(|window, cx| assert!(window.has_active_dialog(cx), "palette non ouverte"));
         cx.simulate_keystrokes("escape");
         frame(cx);
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+        assert_eq!(focused_region(&shell, cx), Some(Region::Main));
+    }
+
+    /// Chaque commande du registre a un gestionnaire joignable depuis la coquille : sur sa racine
+    /// ou global. Une commande sans gestionnaire serait une ligne morte de la palette.
+    #[gpui::test]
+    fn every_command_is_wired(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
         cx.update(|window, cx| {
-            assert!(!window.has_active_dialog(cx));
-            assert!(shell.read(cx).focus_handle.is_focused(window));
+            let focus = shell.read(cx).focus_handle.clone();
+            for command in commands() {
+                assert!(
+                    window.is_action_available_in(command.action.as_ref(), &focus, cx),
+                    "{} sans gestionnaire",
+                    command.action.name()
+                );
+            }
         });
+    }
+
+    #[gpui::test]
+    fn f6_moves_focus_between_regions(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        assert_eq!(focused_region(&shell, cx), Some(Region::Main));
+        for (keys, expected) in [
+            ("f6", Region::StatusBar),
+            ("f6", Region::Sidebar),
+            ("f6", Region::Main),
+            ("shift-f6", Region::Sidebar),
+            ("shift-f6", Region::StatusBar),
+            ("secondary-alt-left", Region::Main),
+            ("secondary-alt-right", Region::StatusBar),
+        ] {
+            cx.simulate_keystrokes(keys);
+            frame(cx);
+            assert_eq!(focused_region(&shell, cx), Some(expected), "après {keys}");
+        }
+    }
+
+    /// Barre de gauche masquée : F6 la saute ; la masquer quand elle a le focus le rend à la zone
+    /// principale.
+    #[gpui::test]
+    fn toggle_sidebar_skips_and_moves_focus(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        cx.simulate_keystrokes("shift-f6");
+        frame(cx);
+        assert_eq!(focused_region(&shell, cx), Some(Region::Sidebar));
+        cx.simulate_keystrokes("secondary-b");
+        frame(cx);
+        assert_eq!(focused_region(&shell, cx), Some(Region::Main));
+        cx.simulate_keystrokes("f6 f6");
+        frame(cx);
+        assert_eq!(focused_region(&shell, cx), Some(Region::Main));
+        cx.simulate_keystrokes("secondary-b f6 f6");
+        frame(cx);
+        assert_eq!(focused_region(&shell, cx), Some(Region::Sidebar));
     }
 }

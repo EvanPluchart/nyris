@@ -6,7 +6,9 @@ mod gpui_tokio;
 mod keymap;
 mod menus;
 mod palette;
+mod regions;
 mod settings;
+mod settings_window;
 mod shell;
 
 use std::process::ExitCode;
@@ -16,7 +18,7 @@ use gpui_kit::component::TitleBar;
 use nyris_runtime::Paths;
 use nyris_ui::NyrisAssets;
 
-use crate::menus::AppSettings;
+use crate::menus::{AppSettings, MainWindow};
 use crate::settings::{Loaded, Settings};
 use crate::shell::Shell;
 
@@ -72,13 +74,18 @@ fn main() -> ExitCode {
             cx.set_global(app_settings);
             // Raccourcis avant les menus : macOS y affiche ceux déjà liés.
             keymap::install_defaults(cx);
+            cx.set_global(keymap::KeymapPath(keybindings_path.clone()));
             keymap::watch_keymap(keybindings_path.clone(), cx);
             // Les erreurs du fichier attendent la fenêtre pour s'afficher en toast.
             let keymap_errors = keymap::load_keymap(&keybindings_path, cx);
             menus::init(cx);
-            // Fermer la fenêtre quitte l'app ; le démon, détaché, continue.
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+            // Fermer la fenêtre principale quitte l'app (et ferme Réglages) ; fermer Réglages, non.
+            // Le démon, détaché, continue.
+            cx.on_window_closed(|cx, closed| {
+                let main_closed = cx
+                    .try_global::<MainWindow>()
+                    .is_some_and(|main| main.0.window_id() == closed);
+                if main_closed || cx.windows().is_empty() {
                     cx.quit();
                 }
             })
@@ -96,6 +103,7 @@ fn main() -> ExitCode {
             };
             let window = gpui_kit::open_window(options, cx, move |window, cx| {
                 nyris_ui::follow_system_appearance(window, cx);
+                cx.set_global(MainWindow(window.window_handle()));
                 cx.new(|cx| Shell::new(paths, window, cx))
             });
             cx.spawn(async move |cx| match window.await {

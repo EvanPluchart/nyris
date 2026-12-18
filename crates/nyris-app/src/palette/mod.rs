@@ -1,7 +1,7 @@
 //! Palette de commandes : recherche approximative dans le registre des commandes, raccourcis
 //! affichés, action lancée sur la vue qui avait le focus à l'ouverture.
 
-mod fuzzy;
+pub(crate) mod fuzzy;
 
 use gpui::{
     Action, App, AppContext as _, Context, Entity, FocusHandle, IntoElement, Render, Window, div,

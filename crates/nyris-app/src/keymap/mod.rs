@@ -1,14 +1,12 @@
-//! Raccourcis clavier : défauts par OS, puis (plus tard) fichier utilisateur.
+//! Raccourcis clavier : défauts par OS, puis fichier utilisateur `keybindings.json`.
 
-// Utilisés par l'éditeur de raccourcis (tâche 6).
-#[allow(dead_code)]
 pub mod conflicts;
 mod defaults;
-#[allow(dead_code)]
 pub mod edit;
 pub mod file;
 mod watch;
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{App, Global, KeyBinding, KeyBindingContextPredicate};
@@ -21,6 +19,11 @@ pub use watch::{load_keymap, show_errors, watch_keymap};
 pub struct KeymapBase(pub(super) Vec<KeyBinding>);
 
 impl Global for KeymapBase {}
+
+/// Chemin de `keybindings.json`, pour l'éditeur de raccourcis et `OpenKeybindingsFile`.
+pub struct KeymapPath(pub PathBuf);
+
+impl Global for KeymapPath {}
 
 /// Lie les raccourcis par défaut de l'OS courant, puis prend la copie de base.
 /// À appeler après `nyris_ui::init` (donc `gpui_kit::init`), avant `set_menus`.

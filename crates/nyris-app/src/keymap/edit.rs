@@ -145,6 +145,23 @@ pub fn remove_binding(
     Ok(removed)
 }
 
+/// Crée `path` avec `[]` s'il n'existe pas (un éditeur du système ouvre mal un fichier absent).
+/// Un fichier présent n'est jamais touché, même invalide.
+pub fn ensure_file(path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => io::Write::write_all(&mut file, b"[]\n"),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Écriture atomique (fichier temporaire voisin puis `rename`).
 pub fn write_keymap(path: &Path, doc: &Value) -> io::Result<()> {
     let mut json = serde_json::to_string_pretty(doc)?;
@@ -157,6 +174,17 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn ensure_file_creates_empty_array_and_keeps_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sous-dossier").join("keybindings.json");
+        ensure_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]\n");
+        std::fs::write(&path, "{ invalide").unwrap();
+        ensure_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ invalide");
+    }
 
     /// Un fichier écrit à la main : entrée invalide, clé inconnue, autre contexte, paramètres.
     fn hand_written() -> Value {
