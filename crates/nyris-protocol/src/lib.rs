@@ -12,5 +12,9 @@ pub mod v1 {
 /// Version du protocole annoncée dans `Hello` / `HelloAck`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Version majeure du fil du pty-host (`HostHello.major`, nom du socket
+/// `pty-host-v{N}`), indépendante de [`PROTOCOL_VERSION`].
+pub const PTY_HOST_MAJOR: u32 = 1;
+
 /// Taille maximale d'une trame (corps protobuf, préfixe exclu), en octets.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;

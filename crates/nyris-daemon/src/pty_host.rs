@@ -1,4 +1,6 @@
-//! Processus enfant `nyris-pty-host`, piloté par trames sur stdin/stdout.
+//! Processus enfant `nyris-pty-host --stdio`, piloté par trames sur
+//! stdin/stdout (chemin J0 : `Ping` seulement). Le pty-host détaché, sur son
+//! propre socket, prend le relais quand le démon s'y attache (J2a, tâche 5).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -38,6 +40,7 @@ impl PtyHost {
     pub fn spawn(bin: &Path) -> io::Result<PtyHost> {
         let mut command = Command::new(bin);
         command
+            .arg("--stdio")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

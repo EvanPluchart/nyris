@@ -148,3 +148,29 @@ fn endpoint_is_a_named_pipe_with_hash12() {
     assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_eq!(paths.endpoint().unwrap(), Endpoint::NamedPipe(name));
 }
+
+#[test]
+fn pty_host_has_its_own_endpoint_lock_and_token() {
+    use nyris_runtime::Endpoint;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::from_home(tmp.path().to_path_buf()).unwrap();
+
+    assert_eq!(
+        paths.pty_host_lock_path(),
+        paths.runtime_dir.join("pty-host-v1.lock")
+    );
+    assert_eq!(
+        paths.pty_host_token_path(),
+        paths.runtime_dir.join("pty-host-v1.token")
+    );
+    match paths.pty_host_endpoint().unwrap() {
+        Endpoint::UnixSocket { dir, name } => {
+            assert_eq!(dir, paths.runtime_dir);
+            assert_eq!(name, "pty-host-v1.sock");
+        }
+        Endpoint::NamedPipe(name) => {
+            assert!(name.starts_with(r"\\.\pipe\nyris-pty-host-v1-"), "{name}")
+        }
+    }
+}

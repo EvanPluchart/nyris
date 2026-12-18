@@ -35,6 +35,19 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
 - Licence : Apache-2.0, texte complet dans `LICENSES/Apache-2.0.txt`
 - Modifications : en-tête de licence et `#![allow(dead_code)]` ajoutés ; code inchangé.
 
+## Orca (`orca-terminal-host`, Lovecast Inc.)
+
+- Fichier repris : `crates/nyris-pty-host/src/unix_pty.rs`, depuis
+  `native/orca-terminal-host/src/unix_pty.rs` du dépôt Orca, commit `aa011193`
+- Copyright (c) 2026 Lovecast Inc.
+- Licence : MIT, texte complet dans `LICENSES/Orca-MIT.txt`
+- Modifications : commentaires traduits, inspection des processus, tube de réveil et nom de
+  terminal explicite retirés, `UnixPtyChild::try_wait` ajouté, blocs `unsafe` explicites dans
+  les `unsafe fn` (édition 2024).
+- Idées seulement, sans code copié : `native/orca-terminal-host/src/pty_session.rs` (écritures
+  bornées à 16 MiB sur un thread dédié, lecture suspendue sous contre-pression), dans
+  `crates/nyris-pty-host/src/session.rs`.
+
 ## Icônes Lucide (`gpui-kit-assets`)
 
 - Embarquées dans le binaire par la crate `gpui-kit-assets` 1.0.0 (dépendance de

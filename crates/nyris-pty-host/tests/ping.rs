@@ -7,6 +7,7 @@ use nyris_protocol::{read_frame, write_frame};
 #[tokio::test]
 async fn answers_ping_and_exits_on_eof() {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nyris-pty-host"))
+        .arg("--stdio")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
