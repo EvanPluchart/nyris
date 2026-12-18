@@ -289,3 +289,70 @@ impl SidebarItem for EmptyHint {
             )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+    use gpui_kit::component::{Root, WindowExt as _};
+    use nyris_ui::ThemeChoice;
+
+    use super::*;
+    use crate::keymap::{install_defaults, load_keymap};
+    use crate::menus::AppSettings;
+    use crate::settings::Settings;
+
+    /// La vraie coquille, sans `connect` (qui démarrerait le démon) : un raccourci lié au
+    /// contexte `Workspace` ouvre la palette, Échap rend le focus à la coquille.
+    #[gpui::test]
+    fn workspace_binding_opens_palette(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let keymap = dir.path().join("keybindings.json");
+        std::fs::write(
+            &keymap,
+            r#"[{"context":"Workspace","bindings":{"cmd-j":"nyris::OpenPalette"}}]"#,
+        )
+        .unwrap();
+        cx.update(|cx| {
+            nyris_ui::init(cx, ThemeChoice::System, &dir.path().join("themes"));
+            cx.set_global(AppSettings {
+                settings: Settings::default(),
+                path: None,
+            });
+            install_defaults(cx);
+            assert!(load_keymap(&keymap, cx).is_empty());
+        });
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let mut shell = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let focus_handle = cx.focus_handle();
+                window.focus(&focus_handle, cx);
+                Shell {
+                    paths,
+                    daemon: DaemonState::Connecting,
+                    connecting: Task::ready(()),
+                    focus_handle,
+                }
+            });
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.unwrap();
+        let frame = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        frame(cx);
+
+        cx.simulate_keystrokes("cmd-j");
+        frame(cx);
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx), "palette non ouverte"));
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert!(shell.read(cx).focus_handle.is_focused(window));
+        });
+    }
+}

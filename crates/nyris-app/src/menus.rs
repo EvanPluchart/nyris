@@ -19,12 +19,16 @@ impl Global for AppSettings {}
 /// Actions globales, puis menus (qui lisent les raccourcis déjà liés par `keymap::install_defaults`).
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
+    // Différé : l'action arrive pendant la mise à jour de la fenêtre (frappe, palette), qui ne
+    // peut pas être reprise avant la fin de celle-ci.
     cx.on_action(|_: &CloseWindow, cx| {
-        if let Some(window) = cx.active_window() {
-            window
-                .update(cx, |_, window, _| window.remove_window())
-                .ok();
-        }
+        cx.defer(|cx| {
+            if let Some(window) = cx.active_window() {
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+            }
+        })
     });
     cx.on_action(|_: &ThemeSystem, cx| choose_theme(ThemeChoice::System, cx));
     cx.on_action(|_: &ThemeLight, cx| choose_theme(ThemeChoice::Light, cx));

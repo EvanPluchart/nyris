@@ -207,6 +207,32 @@ mod tests {
         cx.update(|window, _| assert!(focus.is_focused(window)));
     }
 
+    /// Flèches puis Entrée : requête vide, la 2e ligne du registre est « Ouvrir les réglages ».
+    #[gpui::test]
+    fn arrows_then_enter_run_the_selected_row(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx, None);
+        cx.simulate_keystrokes("secondary-k");
+        frame(cx);
+        cx.simulate_keystrokes("down down up enter");
+        frame(cx);
+        cx.update(|_, cx| assert_eq!(workspace.read(cx).settings_opened, 1));
+    }
+
+    /// Une action globale qui reprend la fenêtre (fermer) marche aussi depuis la palette.
+    #[gpui::test]
+    fn palette_closes_window(cx: &mut TestAppContext) {
+        let (_, cx) = setup(cx, None);
+        cx.cx.update(crate::menus::init);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_keystrokes("secondary-k");
+        frame(cx);
+        cx.simulate_input("fermer la fenetre");
+        frame(cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(cx.cx.update(|cx| cx.windows().len()), 0);
+    }
+
     #[gpui::test]
     fn palette_shows_context_binding(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(
