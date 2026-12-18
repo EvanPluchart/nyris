@@ -109,7 +109,10 @@ impl Shell {
                     .min_w_0()
                     .child(div().flex_shrink_0().size(px(7.)).rounded_full().bg(dot))
                     .child(
+                        // Un long message d'échec se coupe au lieu de pousser « Réessayer » hors champ.
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .child(status_label(env!("CARGO_PKG_VERSION"), &self.daemon)),
@@ -122,6 +125,7 @@ impl Shell {
                         .accessibility_label("Réessayer la connexion au démon")
                         .ghost()
                         .xsmall()
+                        .flex_shrink_0()
                         .on_click(cx.listener(|shell, _, _, cx| shell.connect(cx))),
                 )
             })

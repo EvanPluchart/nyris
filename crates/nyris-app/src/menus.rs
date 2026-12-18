@@ -86,3 +86,44 @@ fn choose_theme(choice: ThemeChoice, cx: &mut App) {
     }
     set_menus(cx);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    fn init_with(cx: &mut TestAppContext, dir: &std::path::Path, path: Option<PathBuf>) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            nyris_ui::init(cx, ThemeChoice::System, &dir.join("themes"));
+            cx.set_global(AppSettings {
+                settings: Settings::default(),
+                path,
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    /// Fichier invalide au lancement (`path: None`) : changer de thème ne l'écrase pas.
+    #[gpui::test]
+    fn theme_change_keeps_invalid_file(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, r#"{"theme":"#).unwrap();
+        init_with(cx, dir.path(), None);
+        cx.update(|cx| choose_theme(ThemeChoice::Dark, cx));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"theme":"#);
+    }
+
+    #[gpui::test]
+    fn theme_change_is_saved(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        init_with(cx, dir.path(), Some(file.clone()));
+        cx.update(|cx| choose_theme(ThemeChoice::Dark, cx));
+        let crate::settings::Loaded::Ok(saved) = settings::load(&file) else {
+            panic!("réglages enregistrés attendus");
+        };
+        assert_eq!(saved.theme, ThemeChoice::Dark);
+    }
+}
