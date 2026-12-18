@@ -1,6 +1,9 @@
 //! Raccourcis clavier : défauts par OS, puis (plus tard) fichier utilisateur.
 
 mod defaults;
+// Utilisé par le rechargement de `keybindings.json` (tâche 3).
+#[allow(dead_code)]
+pub mod file;
 
 use std::rc::Rc;
 
