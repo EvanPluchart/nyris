@@ -276,7 +276,11 @@ async fn serve(
         conn.clone(),
         state.pty_host_alive.clone(),
     ));
-    tokio::spawn(push_events(conn.clone(), state.terminals.events()));
+    tokio::spawn(push_events(
+        conn.clone(),
+        state.terminals.events(),
+        state.terminals.clone(),
+    ));
     let conn_id = conn.id;
     let terminals = state.terminals.clone();
     let (read_done, read_done_rx) = oneshot::channel::<()>();
@@ -352,8 +356,14 @@ async fn serve(
 }
 
 /// Relaie au client les événements des terminaux, jusqu'à la fermeture de la connexion. N'attend
-/// que la file de cette connexion ; un client trop lent perd des événements (`Lagged`).
-async fn push_events(conn: ConnHandle, mut events: broadcast::Receiver<v1::Event>) {
+/// que la file de cette connexion ; un client trop lent perd des événements (`Lagged`), sauf les
+/// sorties : renvoyées alors pour chaque terminal sorti encore connu (le client les reçoit au plus
+/// deux fois, sans effet la seconde).
+pub(crate) async fn push_events(
+    conn: ConnHandle,
+    mut events: broadcast::Receiver<v1::Event>,
+    terminals: Arc<Terminals>,
+) {
     loop {
         let event = tokio::select! {
             event = events.recv() => event,
@@ -363,6 +373,14 @@ async fn push_events(conn: ConnHandle, mut events: broadcast::Receiver<v1::Event
             Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 tracing::warn!(conn = conn.id, n, "événements de terminal perdus");
+                for event in terminals.exits() {
+                    let envelope = Envelope {
+                        kind: Some(Kind::Event(event)),
+                    };
+                    if conn.tx.send(envelope).await.is_err() {
+                        return;
+                    }
+                }
                 continue;
             }
             Err(broadcast::error::RecvError::Closed) => return,

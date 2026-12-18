@@ -1,13 +1,40 @@
 //! Environnement de connexion de l'utilisateur (spec §5.3) : une app lancée depuis le Finder n'a pas le
-//! `PATH` d'un terminal. Le démon lance une fois, en arrière-plan, le shell de connexion de
-//! l'utilisateur en interactif, qui affiche son environnement (`env -0`) entre deux marqueurs : ce que
-//! ses fichiers de configuration écrivent autour est jeté.
+//! `PATH` d'un terminal, et le démon porte l'environnement du premier client (venv, conda, `TMUX`…).
+//! Le démon lance une fois, en arrière-plan, le shell de connexion de l'utilisateur en interactif,
+//! depuis un environnement minimal (`PASSED`), qui affiche son environnement (`env -0`) entre deux
+//! marqueurs : ce que ses fichiers de configuration écrivent autour est jeté.
 
 use std::time::Duration;
 
 /// Variables propres au shell qui a servi à la résolution, jamais reprises.
 #[cfg(unix)]
 const SHELL_LOCAL: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_"];
+
+/// Seules variables du démon transmises au shell de connexion (plus `LC_*`), qui part d'un `PATH`
+/// système : le reste vient de ses fichiers de configuration, comme dans un vrai terminal.
+#[cfg(unix)]
+const PASSED: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "SSH_AUTH_SOCK",
+    "__CF_USER_TEXT_ENCODING",
+    "XDG_RUNTIME_DIR",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "NYRIS_HOME",
+];
+#[cfg(unix)]
+const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Au-delà, la sortie du shell est abandonnée : des fichiers de configuration bavards ne remplissent
+/// pas la mémoire du démon.
+#[cfg(unix)]
+const MAX_OUTPUT: usize = 4 << 20;
 
 /// Environnement du shell de connexion `shell` (son argv, `-l` compris), ou `None` s'il ne répond pas
 /// en `timeout` (le démon garde alors le sien). Toujours `None` sous Windows : pas de shell de
@@ -28,10 +55,20 @@ pub(crate) async fn resolve_login_env(
     use tokio::io::AsyncReadExt;
 
     let (program, args) = shell.split_first()?;
-    let marker = format!("__NYRIS_ENV_{}__", uuid::Uuid::now_v7().simple());
-    // Compris par sh, bash, zsh et fish ; les marqueurs ne contiennent que des caractères sûrs.
-    let script = format!("printf '%s' {marker}; command env -0; printf '%s' {marker}");
+    let id = uuid::Uuid::now_v7().simple();
+    let marker = format!("__NYRIS_ENV_{id}__");
+    // Compris par sh, bash, zsh et fish ; les marqueurs ne contiennent que des caractères sûrs, et
+    // n'apparaissent jamais entiers dans l'argv (`ps`, un `echo $@` des fichiers de l'utilisateur).
+    let print = format!("printf '%s%s' __NYRIS_ENV_ {id}__");
+    let script = format!("{print}; command env -0; {print}");
+    let passed = std::env::vars_os().filter(|(key, _)| {
+        key.to_str()
+            .is_some_and(|k| PASSED.contains(&k) || k.starts_with("LC_"))
+    });
     let mut child = tokio::process::Command::new(program)
+        .env_clear()
+        .envs(passed)
+        .env("PATH", SYSTEM_PATH)
         .args(args)
         .args(["-i", "-c", &script])
         .stdin(std::process::Stdio::null())
@@ -47,18 +84,32 @@ pub(crate) async fn resolve_login_env(
     let pid = child.id();
     let mut stdout = child.stdout.take()?;
     // Lu jusqu'au second marqueur, pas jusqu'à la fin du flux : une aide restée en arrière-plan
-    // peut garder la sortie ouverte.
+    // peut garder la sortie ouverte. La recherche reprend où elle s'était arrêtée : linéaire.
+    let marker = marker.as_bytes();
     let read = async {
         let mut out = Vec::new();
         let mut chunk = [0u8; 8192];
+        let (mut start, mut from) = (None, 0);
         loop {
-            if let Some(env) = between_markers(&out, marker.as_bytes()) {
-                return Some(env);
-            }
             match stdout.read(&mut chunk).await {
                 Ok(0) | Err(_) => return None,
                 Ok(n) => out.extend_from_slice(&chunk[..n]),
             }
+            if out.len() > MAX_OUTPUT {
+                tracing::warn!(
+                    shell = program,
+                    "shell de connexion : sortie de plus de 4 Mio"
+                );
+                return None;
+            }
+            while let Some(at) = find(&out, marker, from) {
+                from = at + marker.len();
+                match start {
+                    None => start = Some(from),
+                    Some(start) => return Some(parse_env(&out[start..at])),
+                }
+            }
+            from = from.max(out.len().saturating_sub(marker.len() - 1));
         }
     };
     let env = tokio::time::timeout(timeout, read).await.ok().flatten();
@@ -71,32 +122,31 @@ pub(crate) async fn resolve_login_env(
     if env.is_none() {
         tracing::warn!(
             shell = program,
-            "environnement de connexion non résolu en {timeout:?}"
+            "environnement de connexion non résolu (délai : {timeout:?})"
         );
     }
     env
 }
 
-/// Variables `clé=valeur` séparées par NUL entre deux `marker`.
+/// Position de `marker` dans `out`, à partir de `from`.
 #[cfg(unix)]
-fn between_markers(out: &[u8], marker: &[u8]) -> Option<Vec<(String, String)>> {
-    let find = |from: usize| {
-        out.get(from..)?
-            .windows(marker.len())
-            .position(|w| w == marker)
-            .map(|at| from + at)
-    };
-    let start = find(0)? + marker.len();
-    let end = find(start)?;
-    let env = out[start..end]
-        .split(|&b| b == 0)
+fn find(out: &[u8], marker: &[u8], from: usize) -> Option<usize> {
+    out.get(from..)?
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .map(|at| from + at)
+}
+
+/// Variables `clé=valeur` séparées par NUL.
+#[cfg(unix)]
+fn parse_env(env: &[u8]) -> Vec<(String, String)> {
+    env.split(|&b| b == 0)
         .filter_map(|entry| {
             let (key, value) = std::str::from_utf8(entry).ok()?.split_once('=')?;
             (!key.is_empty() && !SHELL_LOCAL.contains(&key))
                 .then(|| (key.to_owned(), value.to_owned()))
         })
-        .collect();
-    Some(env)
+        .collect()
 }
 
 #[cfg(all(test, unix))]
@@ -157,6 +207,38 @@ mod tests {
         assert!(env.is_none(), "{env:?}");
         assert!(
             start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: `kill(pid, 0)` ne fait que tester l'existence du processus que ce test a lancé.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "faux shell {pid} toujours vivant");
+    }
+
+    /// Des fichiers de l'utilisateur qui écrivent plus de 4 Mio : `None` bien avant le délai, sans
+    /// relire toute la sortie à chaque bloc, et le shell est tué.
+    #[tokio::test]
+    async fn login_env_output_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let shell = fake_shell(
+            dir.path(),
+            &format!(
+                "echo $$ > '{}'\nhead -c 6000000 /dev/zero | tr '\\0' x\nfor last; do :; done\neval \"$last\"\nsleep 10\n",
+                pid_file.display()
+            ),
+        );
+        let argv = [shell.to_string_lossy().into_owned(), "-l".into()];
+        let start = Instant::now();
+        let env = resolve_login_env(&argv, Duration::from_secs(5)).await;
+        assert!(env.is_none(), "{:?}", env.map(|e| e.len()));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
             "{:?}",
             start.elapsed()
         );

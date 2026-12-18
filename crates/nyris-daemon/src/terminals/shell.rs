@@ -47,13 +47,18 @@ const XDG_DATA_DIRS_DEFAULT: &str = "/usr/local/share:/usr/share";
 
 /// Shell par défaut : celui de l'utilisateur en shell de connexion (`$SHELL -l`, comme Terminal.app),
 /// `/bin/sh -l` sans `$SHELL` utilisable ; sous Windows, `pwsh.exe` s'il est dans le `PATH`, sinon
-/// `powershell.exe`.
+/// `powershell.exe`, sans le profil de l'utilisateur si `NYRIS_SHELL_NO_PROFILE` est posé (tests :
+/// `.cargo/config.toml`).
 pub(crate) fn default_shell() -> Vec<String> {
     if cfg!(windows) {
         let pwsh = std::env::var_os("PATH")
             .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join("pwsh.exe").is_file()));
         let shell = if pwsh { "pwsh.exe" } else { "powershell.exe" };
-        return vec![shell.into()];
+        let mut argv = vec![shell.to_owned()];
+        if std::env::var_os("NYRIS_SHELL_NO_PROFILE").is_some_and(|v| !v.is_empty()) {
+            argv.push("-NoProfile".into());
+        }
+        return argv;
     }
     let shell = std::env::var("SHELL")
         .ok()
@@ -77,9 +82,9 @@ pub(crate) fn integration_enabled(settings: &Path) -> bool {
 }
 
 /// Commande et environnement complet d'un terminal. `argv` vide : shell par défaut, enveloppé par
-/// `integration` si elle est donnée. L'environnement part de celui du démon, puis celui du shell de
-/// connexion (`login_env`, une fois résolu), puis `env` de la requête ; le pty-host garde la dernière
-/// valeur de chaque clé.
+/// `integration` si elle est donnée. L'environnement part de celui du shell de connexion (`login_env`,
+/// une fois résolu ; celui du démon, qui porte celui de son premier client, tant qu'il ne l'est pas ou
+/// s'il a échoué), puis `env` de la requête ; le pty-host garde la dernière valeur de chaque clé.
 pub(crate) fn command(
     argv: Vec<String>,
     env: Vec<String>,
@@ -88,14 +93,14 @@ pub(crate) fn command(
 ) -> (Vec<String>, Vec<String>) {
     let default = argv.is_empty();
     let argv = if default { default_shell() } else { argv };
-    let mut env: Vec<String> = std::env::vars_os()
-        .filter_map(|(k, v)| Some(format!("{}={}", k.to_str()?, v.to_str()?)))
-        .chain(
-            login_env
-                .unwrap_or_default()
-                .iter()
-                .map(|(k, v)| format!("{k}={v}")),
-        )
+    let base: Vec<String> = match login_env {
+        Some(login_env) => login_env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+        None => std::env::vars_os()
+            .filter_map(|(k, v)| Some(format!("{}={}", k.to_str()?, v.to_str()?)))
+            .collect(),
+    };
+    let mut env: Vec<String> = base
+        .into_iter()
         .chain(env)
         .chain(
             [

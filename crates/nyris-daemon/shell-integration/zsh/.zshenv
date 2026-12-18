@@ -59,7 +59,7 @@ __nyris_preexec() {
 }
 
 ZDOTDIR=${__nyris_user:-$HOME}
-[[ ! -r $ZDOTDIR/.zshenv ]] || builtin source -- $ZDOTDIR/.zshenv
+[[ ! -r $ZDOTDIR/.zshenv ]] || builtin source -- "$ZDOTDIR/.zshenv"
 # Le `.zshenv` de l'utilisateur peut déplacer son `ZDOTDIR` (`~/.config/zsh`).
 [[ ${ZDOTDIR-} == "${__nyris_user:-$HOME}" ]] || __nyris_user=${ZDOTDIR-}
 if [[ -o interactive ]]; then

@@ -8,7 +8,8 @@
 # `~/.bash_profile`, `~/.bash_login`, `~/.profile` (qui charge d'ordinaire `~/.bashrc`) ; sinon
 # `~/.bashrc`.
 
-if [ -n "${NYRIS_BASH_LOGIN-}" ]; then
+__nyris_login=${NYRIS_BASH_LOGIN-}
+if [ -n "$__nyris_login" ]; then
   unset NYRIS_BASH_LOGIN
   [ -r /etc/profile ] && . /etc/profile
   if [ -r "$HOME/.bash_profile" ]; then
@@ -78,13 +79,42 @@ __nyris_preexec() {
   : "$1"
 }
 
-if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
-  PROMPT_COMMAND=(__nyris_precmd "${PROMPT_COMMAND[@]}" __nyris_prompt_end)
+if [ -n "${__bp_imported-}" ]; then
+  # bash-preexec (starship, atuin…) tient le piège DEBUG et `PROMPT_COMMAND` : on passe par ses
+  # tableaux, qui rendent `$?` à chaque fonction.
+  __nyris_bp_preexec() {
+    __nyris_cmd=1
+    builtin printf '\033]133;C\007'
+  }
+  precmd_functions=(__nyris_precmd ${precmd_functions[@]+"${precmd_functions[@]}"} __nyris_prompt_end)
+  preexec_functions=(__nyris_bp_preexec ${preexec_functions[@]+"${preexec_functions[@]}"})
 else
-  PROMPT_COMMAND=$'__nyris_precmd\n'"${PROMPT_COMMAND-}"$'\n__nyris_prompt_end'
+  # `${a[@]+…}` : un tableau vide sous `set -u` est une erreur avant bash 4.4.
+  if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    PROMPT_COMMAND=(__nyris_precmd ${PROMPT_COMMAND[@]+"${PROMPT_COMMAND[@]}"} __nyris_prompt_end)
+  else
+    PROMPT_COMMAND=$'__nyris_precmd\n'"${PROMPT_COMMAND-}"$'\n__nyris_prompt_end'
+  fi
+  # ponytail: un piège DEBUG de l'utilisateur est gardé tel quel, sans C ni D (A, B et OSC 7 restent) ;
+  # les enchaîner demanderait de rejouer son piège depuis le nôtre, comme Orca.
+  if [ -z "$(trap -p DEBUG)" ]; then
+    trap '__nyris_preexec "$_"' DEBUG
+  fi
 fi
-# ponytail: un piège DEBUG de l'utilisateur est gardé tel quel, sans C ni D (A, B et OSC 7 restent) ;
-# les enchaîner demanderait de rejouer son piège depuis le nôtre, comme Orca.
-if [ -z "$(trap -p DEBUG)" ]; then
-  trap '__nyris_preexec "$_"' DEBUG
+
+# Un bash de connexion lit `~/.bash_logout` en sortant ; celui-ci (`-i` seulement) non : piège EXIT,
+# suivi de celui que les fichiers de l'utilisateur ont pu poser.
+if [ -n "$__nyris_login" ]; then
+  __nyris_exit_prev=
+  __nyris_exit_capture() { __nyris_exit_prev=$2; }
+  __nyris_exit=$(trap -p EXIT)
+  [ -z "$__nyris_exit" ] || eval "__nyris_exit_capture ${__nyris_exit#trap }"
+  unset __nyris_exit
+  unset -f __nyris_exit_capture
+  __nyris_logout() {
+    [ -r "$HOME/.bash_logout" ] && . "$HOME/.bash_logout"
+    eval "$__nyris_exit_prev"
+  }
+  trap __nyris_logout EXIT
 fi
+unset __nyris_login

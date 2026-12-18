@@ -57,6 +57,9 @@ const ADOPTED_SIZE: (u16, u16) = (80, 24);
 const LOGIN_ENV_TIMEOUT: Duration = Duration::from_secs(5);
 /// Inspection des dossiers courants par `TerminalList`, tous terminaux confondus.
 const INSPECT_WAIT: Duration = Duration::from_secs(1);
+/// Dossier d'un terminal relu par inspection au plus à ce rythme (un agent qui interroge
+/// `TerminalList` en boucle).
+const INSPECT_EVERY: Duration = Duration::from_secs(1);
 /// Lignes d'historique par `TerminalScrollback`.
 const MAX_SCROLLBACK_ROWS: usize = 500;
 
@@ -323,6 +326,24 @@ impl Terminals {
 
     pub(crate) fn events(&self) -> broadcast::Receiver<v1::Event> {
         self.out.events.subscribe()
+    }
+
+    /// `TerminalExited` de chaque terminal sorti encore connu : renvoyés à un client qui a perdu des
+    /// événements.
+    pub(crate) fn exits(&self) -> Vec<v1::Event> {
+        self.map()
+            .values()
+            .filter_map(|term| {
+                let code = term.meta().exit?;
+                let exited = v1::TerminalExited {
+                    terminal_id: term.id.clone(),
+                    code,
+                };
+                Some(v1::Event {
+                    kind: Some(event::Kind::TerminalExited(exited)),
+                })
+            })
+            .collect()
     }
 
     /// Commande et environnement d'un terminal (`argv` vide : shell par défaut, avec l'intégration si
@@ -775,8 +796,15 @@ impl Terminals {
             .map()
             .values()
             .filter(|t| {
-                let meta = t.meta();
-                meta.pid != 0 && meta.exit.is_none() && !meta.cwd_reported
+                let mut meta = t.meta();
+                let due = meta
+                    .inspected
+                    .is_none_or(|at| at.elapsed() >= INSPECT_EVERY);
+                let wanted = meta.pid != 0 && meta.exit.is_none() && !meta.cwd_reported && due;
+                if wanted {
+                    meta.inspected = Some(std::time::Instant::now());
+                }
+                wanted
             })
             .cloned()
             .collect();
@@ -1296,6 +1324,59 @@ mod tests {
                 .len()
         };
         until("journal vidé", || journal() == 0).await;
+    }
+
+    /// Client bloqué pendant un flot de repères (A, B, C, D, OSC 7) sur plusieurs terminaux : sa file
+    /// déborde (`Lagged`), mais la sortie d'un terminal, publiée au milieu, lui arrive quand même.
+    #[tokio::test]
+    async fn exit_survives_lagged_events() {
+        use nyris_protocol::v1::envelope::Kind;
+        let (terminals, _host) = bare();
+        let terminals = Arc::new(terminals);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let conn = crate::server::ConnHandle {
+            tx,
+            id: 1,
+            kind: v1::ClientKind::Desktop,
+        };
+        let pusher = tokio::spawn(crate::server::push_events(
+            conn,
+            terminals.events(),
+            terminals.clone(),
+        ));
+        let terms: Vec<_> = (0..8).map(|i| add(&terminals, &format!("t{i}"))).collect();
+        let mut offsets = [0u64; 8];
+        let start = std::time::Instant::now();
+        let mut round = 0;
+        while start.elapsed() < Duration::from_millis(1500) {
+            for (term, offset) in terms.iter().zip(&mut offsets) {
+                let data = format!(
+                    "\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;{round}\x07\x1b]7;file://localhost/C:/r{round}\x07"
+                )
+                .into_bytes();
+                let len = data.len() as u64;
+                accept_bytes(term, *offset, data);
+                *offset += len;
+            }
+            if round == 5 {
+                terminals.exited(&terms[3], Some(7));
+            }
+            round += 1;
+            sleep(Duration::from_millis(10)).await;
+        }
+        let (mut received, mut exited) = (0, false);
+        while let Ok(Some(envelope)) = timeout(Duration::from_millis(500), rx.recv()).await {
+            received += 1;
+            if let Some(Kind::Event(v1::Event {
+                kind: Some(event::Kind::TerminalExited(e)),
+            })) = envelope.kind
+            {
+                assert_eq!((e.terminal_id.as_str(), e.code), ("t3", Some(7)));
+                exited = true;
+            }
+        }
+        pusher.abort();
+        assert!(exited, "sortie perdue ({received} événements reçus)");
     }
 
     /// Un premier repère part aussitôt (moins de 100 ms), puis le thread du terminal se repose : aucune

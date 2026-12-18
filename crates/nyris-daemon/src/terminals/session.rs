@@ -72,8 +72,11 @@ pub(super) struct Meta {
     pub cwd: String,
     /// Un OSC 7 est arrivé : le dossier courant vient de l'intégration, sans inspection.
     pub cwd_reported: bool,
-    /// Premier repère OSC 133 A vu : le shell a affiché son invite.
+    /// Premier repère OSC 133 A vu : le shell a affiché son invite. Pas persisté : un démon relancé
+    /// le remet à faux jusqu'à la prochaine invite (le journal relu ne repasse pas par `osc`).
     pub shell_ready: bool,
+    /// Dernière inspection du dossier par le pty-host (`TerminalList`), au plus une par seconde.
+    pub inspected: Option<std::time::Instant>,
     /// Tours de la boucle du thread (un thread au repos n'en fait plus).
     #[cfg(test)]
     pub loops: u64,
@@ -229,6 +232,7 @@ impl Terminal {
             cwd,
             cwd_reported: false,
             shell_ready: false,
+            inspected: None,
             #[cfg(test)]
             loops: 0,
             title: title.clone(),
