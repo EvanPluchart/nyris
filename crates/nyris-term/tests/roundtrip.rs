@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use alacritty_terminal::grid::{Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::MIN_COLUMNS;
 use alacritty_terminal::term::cell::Cell;
 use nyris_term::{Emulator, ReplyPalette, Snapshot, SnapshotError};
 
@@ -176,6 +177,9 @@ fn tabs_region_charset_titles() -> Vec<String> {
             "\x1b[4l",
             "\x1b[23t",
             "\x0f",
+            "\x1b[100;200r", // région hors de l'écran : alacritty la ramène à `rows..rows`, vide
+            "x\n\n",
+            "y\r\n",
             "\x1b[r",
             "\x1b[?25l",
         ]
@@ -449,7 +453,7 @@ fn snapshot_size_budget() {
     let (cols, rows, hist) = (120, 40, 5000);
     let mut emu = Emulator::new(cols, rows, hist);
     for i in 0..(hist + rows as usize) {
-        emu.feed(format!("{PROMPT}{:<20}\r\n", format!("line {i}")).as_bytes());
+        emu.feed(format!("{PROMPT}{:<22}\r\n", format!("line {i}")).as_bytes());
     }
     assert_eq!(emu.term().grid().history_size(), hist);
 
@@ -502,34 +506,219 @@ fn rows_api() {
 }
 
 #[test]
-fn decode_rejects_invalid() {
+fn decode_rejects_only_garbage_and_clamps_the_rest() {
+    let invalid = |s: &Snapshot| {
+        matches!(
+            Snapshot::decode(&s.encode()),
+            Err(SnapshotError::Invalid(_))
+        )
+    };
     assert!(matches!(
         Snapshot::decode(b"\xff\xff\xff"),
         Err(SnapshotError::Decode(_))
     ));
     let good = Emulator::new(COLS, ROWS, HIST).snapshot();
+    for (cols, rows) in [
+        (0, ROWS),
+        (MIN_COLUMNS as u16 - 1, ROWS),
+        (1001, ROWS),
+        (COLS, 0),
+        (COLS, 1001),
+    ] {
+        assert!(
+            invalid(&Snapshot {
+                cols,
+                rows,
+                ..good.clone()
+            }),
+            "{cols}x{rows}"
+        );
+    }
+
     let mut bad = good.clone();
-    bad.cols = 0;
-    assert!(matches!(
-        Snapshot::decode(&bad.encode()),
-        Err(SnapshotError::Invalid(_))
-    ));
-    let mut bad = good.clone();
-    bad.primary.cursor.line = ROWS as u32;
-    assert!(matches!(
-        Snapshot::decode(&bad.encode()),
-        Err(SnapshotError::Invalid(_))
-    ));
-    let mut bad = good.clone();
+    bad.primary.cursor.line = 500;
+    bad.alt.saved_cursor.col = 500;
     bad.tabs.push(COLS);
-    assert!(matches!(
-        Snapshot::decode(&bad.encode()),
-        Err(SnapshotError::Invalid(_))
-    ));
-    let mut bad = good;
     bad.scroll_region = (10, 5);
-    assert!(matches!(
-        Snapshot::decode(&bad.encode()),
-        Err(SnapshotError::Invalid(_))
-    ));
+    bad.charset = 9;
+    bad.cursor_shape = 9;
+    let fixed = Snapshot::decode(&bad.encode()).expect("ramené dans la grille");
+    assert_eq!(
+        (fixed.primary.cursor.line, fixed.alt.saved_cursor.col),
+        (ROWS as u32 - 1, COLS as u32 - 1)
+    );
+    assert_eq!(fixed.tabs, good.tabs);
+    assert_eq!(fixed.scroll_region, (0, ROWS));
+    assert_eq!((fixed.charset, fixed.cursor_shape), (3, 4));
+    Emulator::restore(&fixed, HIST);
+}
+
+/// `\e[100;200r` vient d'une sortie quelconque : l'instantané doit rester décodable et exact.
+#[test]
+fn hostile_scroll_region_roundtrips() {
+    let mut segments = shell(3);
+    segments.extend(["\x1b[100;200r", "a\n\n\n", "b\r\n", "\x1b[3;5r", "c\n\n"].map(String::from));
+    for cut in 0..=segments.len() {
+        check_cut(&segments, cut, &format!("coupé au segment {cut}"));
+    }
+}
+
+/// Dimensions hors bornes (0, 1 colonne, 65535) : ni panique, ni instantané indécodable.
+#[test]
+fn extreme_sizes_are_clamped() {
+    let mut emu = Emulator::new(COLS, ROWS, HIST);
+    feed(&mut emu, &shell(5));
+    for (cols, rows) in [(1, 1), (0, 0), (2, 3), (65535, 65535), (1, 50)] {
+        emu.resize(cols, rows);
+        emu.feed("日本🎉 e\u{301} wide 日\r\n".as_bytes());
+        let copy = Emulator::restore(&through_bytes(&emu.snapshot()), HIST);
+        assert_same(&emu, &copy, &format!("{cols}x{rows}"));
+    }
+    // Titre démesuré, poussé sur la pile : tronqué à 1 Kio sur une frontière de caractère.
+    emu.feed(format!("\x1b]2;{}\x07\x1b[22t", "é".repeat(5000)).as_bytes());
+    let snapshot = through_bytes(&emu.snapshot());
+    let title = snapshot.title.as_deref().unwrap();
+    assert!(
+        title.len() <= 1024 && title.chars().all(|c| c == 'é'),
+        "{}",
+        title.len()
+    );
+    assert_eq!(snapshot.title_stack.last().unwrap().as_deref(), Some(title));
+    Emulator::restore(&snapshot, HIST);
+
+    let huge = Emulator::new(65535, 65535, 0);
+    assert_eq!(
+        (huge.term().columns(), huge.term().screen_lines()),
+        (1000, 1000)
+    );
+    Snapshot::decode(&huge.snapshot().encode()).expect("décodable");
+}
+
+/// Générateur déterministe (xorshift64*), sans dépendance.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// Octets aléatoires riches en séquences : chaque état atteint doit passer par instantané, protobuf et
+/// restauration, sans erreur ni panique, et redonner le même `Term`.
+#[test]
+fn random_bytes_always_roundtrip() {
+    const PIECES: &[&str] = &[
+        "\x1b[",
+        "\x1b[?",
+        ";",
+        "0",
+        "1",
+        "2",
+        "5",
+        "9",
+        "12",
+        "47",
+        "200",
+        "999",
+        "H",
+        "J",
+        "K",
+        "m",
+        "r",
+        "t",
+        "q",
+        " q",
+        "h",
+        "l",
+        "A",
+        "B",
+        "C",
+        "D",
+        "G",
+        "L",
+        "M",
+        "P",
+        "S",
+        "T",
+        "X",
+        "@",
+        "g",
+        "n",
+        "c",
+        "Z",
+        "\x1b7",
+        "\x1b8",
+        "\x1bH",
+        "\x1bM",
+        "\x1bD",
+        "\x1bE",
+        "\x1bc",
+        "\x0e",
+        "\x0f",
+        "\x1b)0",
+        "\x1b(0",
+        "\x1b(B",
+        "\x1b]0;",
+        "\x1b]2;",
+        "\x1b]10;?",
+        "\x1b]11;?",
+        "\x07",
+        "\x1b\\",
+        "\n",
+        "\r",
+        "\t",
+        "\x08",
+        "日",
+        "🎉",
+        "e\u{301}",
+        "\u{200b}",
+        "x",
+        "y",
+        " ",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1b[?47h",
+        "\x1b[?1047l",
+        "\x1b[22t",
+        "\x1b[23t",
+        "\x1b[22;0t",
+        "\x1b[?6h",
+        "\x1b[?6l",
+        "\x1b[4h",
+        "\x1b[?7l",
+        "\x1b[?7h",
+        "\x1b[20h",
+        "\x1b[58:5:3m",
+        "\x1b[4:3m",
+        "\x1b[38;2;1;2;3m",
+        "\x1b[48;5;100m",
+    ];
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for case in 0..3000 {
+        let mut emu = Emulator::new(20, 8, 50);
+        for _ in 0..1 + rng.below(4) {
+            let mut bytes = Vec::new();
+            for _ in 0..rng.below(120) {
+                if rng.below(20) == 0 {
+                    bytes.push(rng.next() as u8);
+                } else {
+                    bytes.extend_from_slice(PIECES[rng.below(PIECES.len())].as_bytes());
+                }
+            }
+            emu.feed(&bytes);
+            if rng.below(4) == 0 {
+                emu.resize(1 + rng.below(30) as u16, 1 + rng.below(12) as u16);
+            }
+        }
+        let bytes = emu.snapshot().encode();
+        let decoded = Snapshot::decode(&bytes).unwrap_or_else(|e| panic!("cas {case} : {e}"));
+        let copy = Emulator::restore(&decoded, 50);
+        assert_same(&emu, &copy, &format!("cas {case}"));
+    }
 }

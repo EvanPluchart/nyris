@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Line;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Config, MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermMode};
 use alacritty_terminal::vte::ansi::{NamedColor, Processor, Rgb};
 
-use crate::snapshot::{self, Row, Snapshot};
+use crate::snapshot::{self, MAX_DIM, Row, Snapshot};
 
 /// Couleurs annoncées aux applications qui interrogent le terminal (OSC 10/11) : celles du client pilote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,8 +65,14 @@ impl Dimensions for Size {
     }
 }
 
+/// Dimensions bornées : sous les minimums d'alacritty il panique, au-delà de `MAX_DIM` un client
+/// ferait allouer des milliards de cellules (et l'instantané ne se décoderait plus).
 fn size(cols: u16, rows: u16) -> Size {
-    Size(cols.max(1).into(), rows.max(1).into())
+    let max = usize::from(MAX_DIM);
+    Size(
+        usize::from(cols).clamp(MIN_COLUMNS, max),
+        usize::from(rows).clamp(MIN_SCREEN_LINES, max),
+    )
 }
 
 const FOREGROUND: usize = NamedColor::Foreground as usize;

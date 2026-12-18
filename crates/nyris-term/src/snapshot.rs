@@ -10,7 +10,7 @@ use alacritty_terminal::grid::{
 };
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
-use alacritty_terminal::term::{Term, TermMode};
+use alacritty_terminal::term::{MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     CharsetIndex, Color, CursorShape, CursorStyle, Handler, NamedColor, Processor, Rgb,
     StandardCharset, TabulationClearMode,
@@ -60,8 +60,11 @@ pub enum SnapshotError {
     Invalid(&'static str),
 }
 
-/// Plafond des dimensions acceptées au décodage : un point de reprise lu sur disque n'est pas sûr.
-const MAX_DIM: u32 = 1000;
+/// Plafond des dimensions de l'émulateur (et du décodage : un point de reprise lu sur disque n'est pas
+/// sûr) ; au-delà, un client hostile ferait allouer des milliards de cellules.
+pub(crate) const MAX_DIM: u16 = 1000;
+/// Titres tronqués à l'instantané : vte ne borne pas un OSC, et la pile en garde 4096.
+const MAX_TITLE: usize = 1024;
 
 impl Snapshot {
     pub fn encode(&self) -> Vec<u8> {
@@ -93,53 +96,57 @@ impl Snapshot {
         .encode_to_vec()
     }
 
-    /// Décode et valide tout ce que `Emulator::restore` utilise comme indice : un instantané décodé se
-    /// restaure sans panique.
+    /// Décode un instantané. Seuls des octets illisibles ou des dimensions impossibles sont refusés ;
+    /// tout le reste est ramené dans la grille (curseurs, tabulations, région, jeu, forme), pour qu'un
+    /// point de reprise abîmé ne fasse jamais perdre le terminal. Un instantané décodé se restaure sans
+    /// panique.
     pub fn decode(bytes: &[u8]) -> Result<Snapshot, SnapshotError> {
         use SnapshotError::Invalid;
         let p = TerminalSnapshot::decode(bytes)?;
-        let dim = |v: u32| (1..=MAX_DIM).contains(&v).then_some(v as u16);
-        let cols = dim(p.cols).ok_or(Invalid("nombre de colonnes"))?;
-        let rows = dim(p.rows).ok_or(Invalid("nombre de lignes"))?;
+        let dim = |v: u32, min: usize| {
+            (min as u32..=MAX_DIM.into())
+                .contains(&v)
+                .then_some(v as u16)
+        };
+        let cols = dim(p.cols, MIN_COLUMNS).ok_or(Invalid("nombre de colonnes"))?;
+        let rows = dim(p.rows, MIN_SCREEN_LINES).ok_or(Invalid("nombre de lignes"))?;
+        let clamp = |mut c: Cursor| {
+            c.line = c.line.min(u32::from(rows) - 1);
+            c.col = c.col.min(u32::from(cols) - 1);
+            c
+        };
         let grid = |g: Option<TerminalGrid>| {
-            let g = g.ok_or(Invalid("grille absente"))?;
-            let (cursor, saved_cursor) = (
-                g.cursor.unwrap_or_default(),
-                g.saved_cursor.unwrap_or_default(),
-            );
-            if [cursor, saved_cursor]
-                .iter()
-                .any(|c| c.line >= p.rows || c.col >= p.cols)
-            {
-                return Err(Invalid("curseur hors de la grille"));
-            }
-            Ok(Grid {
+            let g = g.unwrap_or_default();
+            Grid {
                 rows: g.rows,
                 scrollback: g.scrollback,
-                cursor,
-                saved_cursor,
-            })
+                cursor: clamp(g.cursor.unwrap_or_default()),
+                saved_cursor: clamp(g.saved_cursor.unwrap_or_default()),
+            }
         };
-        let (primary, alt) = (grid(p.primary)?, grid(p.alt)?);
-        if p.scroll_top >= p.scroll_bottom || p.scroll_bottom > p.rows {
-            return Err(Invalid("région de défilement"));
-        }
-        if p.tabs.iter().any(|&t| t >= p.cols) {
-            return Err(Invalid("tabulation hors de la grille"));
-        }
-        if p.charset > 3 || p.cursor_shape > 4 {
-            return Err(Invalid("jeu de caractères ou forme du curseur"));
-        }
+        // Région vide `rows..rows` : alacritty la produit (DECSTBM au-delà de l'écran), on la garde.
+        let (top, bottom) = (p.scroll_top, p.scroll_bottom);
+        let region_ok = (top < bottom && bottom <= p.rows) || (top == p.rows && bottom == p.rows);
+        let scroll_region = if region_ok {
+            (top as u16, bottom as u16)
+        } else {
+            (0, rows)
+        };
         Ok(Snapshot {
             cols,
             rows,
-            primary,
-            alt,
+            primary: grid(p.primary),
+            alt: grid(p.alt),
             modes: p.modes,
-            scroll_region: (p.scroll_top as u16, p.scroll_bottom as u16),
-            tabs: p.tabs.iter().map(|&t| t as u16).collect(),
-            charset: p.charset as u8,
-            cursor_shape: p.cursor_shape as u8,
+            scroll_region,
+            tabs: p
+                .tabs
+                .iter()
+                .filter(|&&t| t < p.cols)
+                .map(|&t| t as u16)
+                .collect(),
+            charset: p.charset.min(3) as u8,
+            cursor_shape: p.cursor_shape.min(4) as u8,
             cursor_blinking: p.cursor_blinking,
             title: p.title,
             title_stack: p.title_stack.into_iter().map(|t| t.title).collect(),
@@ -178,8 +185,12 @@ pub(crate) fn capture<T>(term: &Term<T>) -> Snapshot {
             .unwrap_or(0) as u8,
         cursor_shape: SHAPES.iter().position(|&s| s == style.shape).unwrap_or(0) as u8,
         cursor_blinking: style.blinking,
-        title: term.title().map(str::to_owned),
-        title_stack: term.title_stack().to_vec(),
+        title: term.title().map(truncate),
+        title_stack: term
+            .title_stack()
+            .iter()
+            .map(|t| t.as_deref().map(truncate))
+            .collect(),
     }
 }
 
@@ -229,7 +240,9 @@ pub(crate) fn apply<T: EventListener>(
         term.grid_mut().cursor.point.column = Column(t.into());
         term.set_horizontal_tabstop();
     }
+    // `rows..rows` se reconstruit en demandant une région hors de l'écran, qu'alacritty ramène au bord.
     let (top, bottom) = snapshot.scroll_region;
+    let bottom = if top == bottom { top + 2 } else { bottom };
     term.set_scrolling_region(usize::from(top) + 1, Some(bottom.into()));
     term.set_active_charset(CHARSETS[usize::from(snapshot.charset)]);
     let shape = SHAPES[usize::from(snapshot.cursor_shape)];
@@ -257,6 +270,15 @@ pub(crate) fn apply<T: EventListener>(
     };
     write_grid(term.grid_mut(), active, active_history);
     write_grid(term.inactive_grid_mut(), inactive, inactive_history);
+}
+
+// ponytail: titre exact jusqu'à 1 Kio, tronqué au-delà.
+fn truncate(title: &str) -> String {
+    let end = (0..=title.len().min(MAX_TITLE))
+        .rev()
+        .find(|&i| title.is_char_boundary(i))
+        .unwrap_or(0);
+    title[..end].to_owned()
 }
 
 fn grid_of(g: &TermGrid<Cell>) -> Grid {
@@ -301,22 +323,31 @@ const MAX_ZEROWIDTH: usize = 63;
 pub(crate) fn encode_row(row: &TermRow<Cell>) -> Row {
     let cols = row.len();
     let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-    let blank = |c: &Cell| {
-        c.c == ' '
-            && c.fg == Color::Named(NamedColor::Foreground)
-            && c.bg == Color::Named(NamedColor::Background)
-            && (c.flags - Flags::WRAPLINE).is_empty()
-            && c.zerowidth().is_none_or(<[char]>::is_empty)
-            && c.underline_color().is_none()
+    // WRAPLINE de la dernière colonne passe par `wrapped` ; ailleurs (après un redimensionnement sans
+    // reflow, une insertion…) il reste dans les drapeaux.
+    let flags_at = |c: usize| {
+        let flags = row[Column(c)].flags;
+        if c + 1 == cols {
+            flags - Flags::WRAPLINE
+        } else {
+            flags
+        }
     };
-    let len = (0..cols)
-        .rposition(|c| !blank(&row[Column(c)]))
-        .map_or(0, |c| c + 1);
-    let structural = WIDTH_KINDS.iter().fold(Flags::WRAPLINE, |a, &f| a | f);
+    let blank = |c: usize| {
+        let cell = &row[Column(c)];
+        cell.c == ' '
+            && cell.fg == Color::Named(NamedColor::Foreground)
+            && cell.bg == Color::Named(NamedColor::Background)
+            && flags_at(c).is_empty()
+            && cell.zerowidth().is_none_or(<[char]>::is_empty)
+            && cell.underline_color().is_none()
+    };
+    let len = (0..cols).rposition(|c| !blank(c)).map_or(0, |c| c + 1);
+    let width_flags = WIDTH_KINDS.iter().fold(Flags::empty(), |a, &f| a | f);
     let mut runs: Vec<StyleRun> = Vec::new();
-    for cell in (0..len).map(|c| &row[Column(c)]) {
+    for (c, cell) in (0..len).map(|c| (c, &row[Column(c)])) {
         let (fg, bg) = (pack(cell.fg), pack(cell.bg));
-        let flags = u32::from((cell.flags - structural).bits());
+        let flags = u32::from((flags_at(c) - width_flags).bits());
         let underline = cell.underline_color().map(pack);
         let same = |r: &StyleRun| (r.fg, r.bg, r.flags, r.underline) == (fg, bg, flags, underline);
         if !runs.last().is_some_and(same) {

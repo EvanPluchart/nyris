@@ -17,7 +17,8 @@ message StyleRun {
   string text = 1;
   uint32 fg = 2;
   uint32 bg = 3;
-  // Drapeaux de cellule alacritty, sans WRAPLINE ni les bits de largeur (portés par `widths`).
+  // Drapeaux de cellule alacritty, sans les bits de largeur (portés par `widths`) ; le WRAPLINE de la
+  // dernière colonne est porté par `Row.wrapped`.
   uint32 flags = 4;
   // Vide : une cellule par caractère de `text`, toutes de largeur simple. Sinon un octet par cellule :
   // bits 0–1 = 0 simple, 1 caractère large, 2 espacement après un caractère large, 3 espacement en fin de
