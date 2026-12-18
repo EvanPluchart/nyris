@@ -112,11 +112,15 @@ if [ -n "$__nyris_login" ]; then
   unset __nyris_exit
   unset -f __nyris_exit_capture
   __nyris_logout() {
-    local s=$?
+    # Noms préfixés : `~/.bash_logout` et le piège de l'utilisateur voient ces locales. `set -e`
+    # suspendu : `(exit …)` arrêterait sinon le shell avant son piège.
+    local __nyris_s=$? __nyris_e=
+    case $- in *e*) __nyris_e=1; set +e ;; esac
     [ -r "$HOME/.bash_logout" ] && . "$HOME/.bash_logout"
     # Le piège de l'utilisateur voit le vrai code de sortie.
-    (exit $s)
+    (exit $__nyris_s)
     eval "$__nyris_exit_prev"
+    [ -z "$__nyris_e" ] || set -e
   }
   trap __nyris_logout EXIT
 fi

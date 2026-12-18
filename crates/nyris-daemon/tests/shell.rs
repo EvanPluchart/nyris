@@ -323,6 +323,33 @@ async fn bash_integration_emits_osc133_and_cwd() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "logout\npiege 3\n");
 }
 
+/// Profil en `set -e` : la sortie d'un shell de connexion lit quand même `~/.bash_logout`, puis le
+/// piège EXIT de l'utilisateur, qui voit le vrai code de sortie.
+#[tokio::test]
+async fn bash_logout_under_errexit() {
+    let Some(bash) = find_shell("bash") else {
+        eprintln!("bash absent du PATH : test ignoré");
+        return;
+    };
+    let profile = "set -e\ntrap 'echo piege $? >> \"$HOME/sortie.txt\"' EXIT\nPS1='$ '\n";
+    let files = [(".bash_profile", profile), (".bash_logout", BASH_LOGOUT)];
+    let home = Home::start(&bash, &files, None).await;
+    let conn = home.conn().await;
+    let id = home.terminal(&conn, &home.home).await;
+    conn.terminal_input(&id, b"exit 3\n").await.unwrap();
+    let path = home.home.join("sortie.txt");
+    let deadline = Instant::now() + WAIT;
+    while std::fs::read_to_string(&path).map_or(true, |t| t.lines().count() < 2) {
+        assert!(
+            Instant::now() < deadline,
+            "sortie du shell jamais vue : {:?}",
+            std::fs::read_to_string(&path)
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "logout\npiege 3\n");
+}
+
 /// Les fichiers de l'utilisateur sont tous lus (`.zshenv`, `.zprofile`, `.zshrc`, malgré son erreur),
 /// et les programmes lancés retrouvent son `ZDOTDIR` (ici aucun), pas celui de l'intégration. Son
 /// historique reste chez lui : `/etc/zshrc` de macOS, lu pendant que `ZDOTDIR` est le nôtre, pose
@@ -408,7 +435,7 @@ async fn login_env_reaches_terminals() {
             Instant::now() < deadline,
             "environnement de connexion jamais vu : {report}"
         );
-        sleep(Duration::from_millis(200)).await;
+        sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -482,7 +509,7 @@ async fn login_env_keeps_user_zdotdir() {
             Instant::now() < deadline,
             "environnement de connexion jamais vu : {report}"
         );
-        sleep(Duration::from_millis(200)).await;
+        sleep(Duration::from_millis(500)).await;
     };
     assert_eq!(report, format!("cfg/cfgrc/{}", config.display()));
 

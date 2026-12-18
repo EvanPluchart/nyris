@@ -263,7 +263,9 @@ mod tests {
     }
 
     /// fish : notre dossier passe devant `XDG_DATA_DIRS` venu de l'environnement (de connexion
-    /// compris), sans le remplacer.
+    /// compris), sans le remplacer. Unix seulement : un chemin Windows (`C:\…`) contient le
+    /// séparateur `:`, et l'intégration fish y est alors sautée.
+    #[cfg(unix)]
     #[test]
     fn fish_data_dirs_are_prefixed() {
         let dir = tempfile::tempdir().unwrap();
