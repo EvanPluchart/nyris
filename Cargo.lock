@@ -4848,6 +4848,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "gpui",
+ "gpui-kit",
  "gpui_platform",
  "gpui_util",
  "nyris-protocol",

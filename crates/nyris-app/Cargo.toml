@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 gpui.workspace = true
+gpui-kit.workspace = true
 gpui_platform.workspace = true
 gpui_util.workspace = true
 nyris-protocol.workspace = true
