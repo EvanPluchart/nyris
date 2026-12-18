@@ -7,6 +7,8 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
+use gpui::KeyBindingContextPredicate;
+
 use super::Os;
 use super::conflicts::normalize_keys;
 use crate::settings::write_atomic;
@@ -15,13 +17,15 @@ use crate::settings::write_atomic;
 pub enum EditError {
     /// JSON invalide ou structure inattendue : on n'enregistre rien.
     Invalid(String),
+    /// Le raccourci à retirer n'est pas dans le fichier : on n'enregistre rien.
+    NotFound(String),
     Io(io::Error),
 }
 
 impl std::fmt::Display for EditError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            EditError::Invalid(message) => f.write_str(message),
+            EditError::Invalid(message) | EditError::NotFound(message) => f.write_str(message),
             EditError::Io(e) => write!(f, "lecture impossible : {e}"),
         }
     }
@@ -64,10 +68,36 @@ fn context_bindings<'a>(
         Some(Value::String(context)) => Some(context.as_str()),
         Some(_) => return None,
     };
-    if entry_context != context {
+    if !same_context(entry_context, context) {
         return None;
     }
     entry.get_mut("bindings")?.as_object_mut()
+}
+
+/// Mêmes contextes au sens de gpui (`a&&b` vaut `a && b`) ; texte brut si l'un ne se lit pas.
+fn same_context(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            match (
+                KeyBindingContextPredicate::parse(a),
+                KeyBindingContextPredicate::parse(b),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => a == b,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// La valeur désigne-t-elle `action` (`"nom"` ou `["nom", {…}]`) ?
+fn names(value: &Value, action: &str) -> bool {
+    match value {
+        Value::String(name) => name == action,
+        Value::Array(items) => items.first().and_then(Value::as_str) == Some(action),
+        _ => false,
+    }
 }
 
 fn wanted_keys(keys: &str) -> Result<Vec<String>, EditError> {
@@ -124,11 +154,13 @@ pub fn set_binding(
     Ok(())
 }
 
-/// Retire `keys` de `context` ; `false` si elles n'y étaient pas.
+/// Retire `keys` de `context` quand la clé vaut `action` ou `null` : celle d'une autre action
+/// n'est jamais touchée. `false` si rien n'a été retiré.
 pub fn remove_binding(
     doc: &mut Value,
     context: Option<&str>,
     keys: &str,
+    action: &str,
 ) -> Result<bool, EditError> {
     let entries = entries(doc)?;
     let wanted = wanted_keys(keys)?;
@@ -138,11 +170,46 @@ pub fn remove_binding(
     for entry in entries.iter_mut() {
         if let Some(bindings) = context_bindings(entry, context) {
             let before = bindings.len();
-            bindings.retain(|key, _| normalize_keys(key, Os::current()) != wanted);
+            bindings.retain(|key, value| {
+                normalize_keys(key, Os::current()) != wanted
+                    || !(value.is_null() || names(value, action))
+            });
             removed |= bindings.len() != before;
         }
     }
     Ok(removed)
+}
+
+/// Désactive (`null`) le raccourci `keys` de `action` dans `context`. Une clé qui donne déjà ces
+/// frappes à une autre action reste telle quelle : elle masque déjà le défaut.
+pub fn disable_binding(
+    doc: &mut Value,
+    context: Option<&str>,
+    keys: &str,
+    action: &str,
+) -> Result<(), EditError> {
+    let wanted = wanted_keys(keys)?;
+    let mut owned_elsewhere = false;
+    let mut found = false;
+    for entry in entries(doc)?.iter_mut() {
+        if let Some(bindings) = context_bindings(entry, context) {
+            for (key, value) in bindings.iter_mut() {
+                if normalize_keys(key, Os::current()) != wanted {
+                    continue;
+                }
+                if value.is_null() || names(value, action) {
+                    *value = Value::Null;
+                    found = true;
+                } else {
+                    owned_elsewhere = true;
+                }
+            }
+        }
+    }
+    if found || owned_elsewhere {
+        return Ok(());
+    }
+    set_binding(doc, context, keys, None)
 }
 
 /// Crée `path` avec `[]` s'il n'existe pas (un éditeur du système ouvre mal un fichier absent).
@@ -318,10 +385,10 @@ mod tests {
         assert_eq!(doc[0]["bindings"]["cmd-j"], "a::J");
         assert_eq!(doc.as_array().unwrap().len(), 2);
         // `remove` voit aussi l'entrée null-context.
-        assert!(remove_binding(&mut doc, None, "cmd-k").unwrap());
+        assert!(remove_binding(&mut doc, None, "cmd-k", "a::Three").unwrap());
         assert_eq!(doc[1]["bindings"], json!({ "f6": "a::New" }));
         // Et un contexte nommé ne la touche pas.
-        assert!(!remove_binding(&mut doc, Some("Workspace"), "f6").unwrap());
+        assert!(!remove_binding(&mut doc, Some("Workspace"), "f6", "a::New").unwrap());
     }
 
     #[test]
@@ -348,8 +415,8 @@ mod tests {
     #[test]
     fn remove_returns_false_when_absent() {
         let mut doc = hand_written();
-        assert!(!remove_binding(&mut doc, Some("Workspace"), "cmd-q").unwrap());
-        assert!(!remove_binding(&mut doc, Some("Autre"), "cmd-k").unwrap());
+        assert!(!remove_binding(&mut doc, Some("Workspace"), "cmd-q", "nyris::Quit").unwrap());
+        assert!(!remove_binding(&mut doc, Some("Autre"), "cmd-k", "nyris::OpenPalette").unwrap());
         assert_eq!(doc, hand_written());
     }
 
@@ -357,17 +424,45 @@ mod tests {
     fn remove_keeps_the_order_and_the_rest() {
         let text = r#"[{"context":"X","bindings":{"c":"a::C","a":"a::A","b":"a::B"}}]"#;
         let mut doc: Value = serde_json::from_str(text).unwrap();
-        assert!(remove_binding(&mut doc, Some("X"), "a").unwrap());
+        assert!(remove_binding(&mut doc, Some("X"), "a", "a::A").unwrap());
         assert_eq!(
             doc.to_string(),
             r#"[{"context":"X","bindings":{"c":"a::C","b":"a::B"}}]"#
         );
     }
 
+    /// La clé d'une autre action n'est jamais retirée ni désactivée ; celle de l'action
+    /// (paramètres compris) ou un `null`, si.
+    #[test]
+    fn remove_and_disable_leave_other_actions_alone() {
+        let mut doc = hand_written();
+        assert!(!remove_binding(&mut doc, Some("Workspace"), "cmd-j", "nyris::Quit").unwrap());
+        disable_binding(&mut doc, Some("Workspace"), "cmd-j", "nyris::Quit").unwrap();
+        assert_eq!(doc, hand_written());
+
+        assert!(
+            remove_binding(&mut doc, Some("Workspace"), "cmd-k", "nyris::OpenPalette").unwrap()
+        );
+        disable_binding(&mut doc, Some("Workspace"), "cmd-j", "nyris::OpenSettings").unwrap();
+        assert_eq!(doc[1]["bindings"], json!({ "cmd-j": null }));
+        // Frappes absentes : un `null` est ajouté pour masquer le défaut.
+        disable_binding(&mut doc, None, "cmd-,", "nyris::OpenSettings").unwrap();
+        assert_eq!(doc[4]["bindings"]["cmd-,"], Value::Null);
+    }
+
+    /// Un contexte écrit autrement (`a&&b`) est le même pour gpui, donc pour l'éditeur.
+    #[test]
+    fn contexts_compare_as_predicates() {
+        let mut doc = json!([{ "context": "Workspace&&!Input", "bindings": { "f6": "a::One" } }]);
+        assert!(remove_binding(&mut doc, Some("Workspace && !Input"), "f6", "a::One").unwrap());
+        assert_eq!(doc[0]["bindings"], json!({}));
+    }
+
     #[test]
     fn remove_only_touches_the_matching_context() {
         let mut doc = hand_written();
-        assert!(remove_binding(&mut doc, Some("Editor"), "cmd-k").unwrap());
+        // `null` : retiré quelle que soit l'action demandée.
+        assert!(remove_binding(&mut doc, Some("Editor"), "cmd-k", "nyris::Quit").unwrap());
         let mut expected = hand_written();
         expected[2]["bindings"] = json!({});
         assert_eq!(doc, expected);

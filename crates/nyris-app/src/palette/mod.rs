@@ -106,7 +106,7 @@ fn shortcut_text(
     let keys: Vec<String> = binding
         .keystrokes()
         .iter()
-        .map(|k| k.display(os).to_string())
+        .map(|k| crate::keymap::key_label(k.display(os), k.key()))
         .collect();
     Some(keys.join(" "))
 }

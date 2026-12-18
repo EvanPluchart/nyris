@@ -22,13 +22,20 @@ use serde_json::Value;
 use super::open_keymap_file;
 use crate::commands::commands;
 use crate::keymap::conflicts::{BindingRef, Source, conflicts, normalize_keys};
-use crate::keymap::edit::{EditError, read_doc, remove_binding, set_binding, write_keymap};
-use crate::keymap::{KeymapBase, KeymapPath, Os};
+use crate::keymap::edit::{
+    EditError, disable_binding, read_doc, remove_binding, set_binding, write_keymap,
+};
+use crate::keymap::{KeymapBase, KeymapPath, Os, key_label};
 use crate::palette::fuzzy::score;
 
 const ROW_H: Pixels = px(36.);
 /// Panneau de capture sous la ligne : état annoncé, puis les boutons.
 const CAPTURE_H: Pixels = px(72.);
+/// Colonnes fixes ; la commande prend le reste.
+const SHORTCUT_W: f32 = 110.;
+const CONTEXT_W: f32 = 72.;
+const SOURCE_W: f32 = 52.;
+const ACTIONS_W: f32 = 190.;
 /// Une ligne de conflit.
 const CONFLICT_H: Pixels = px(20.);
 /// Attente d'une seconde frappe, comme gpui pour un chord ; ensuite la frappe seule est finie.
@@ -63,9 +70,11 @@ struct Capture {
     /// La ligne modifiée, copiée : un rechargement peut renuméroter les lignes pendant la capture.
     row: Row,
     keystrokes: Vec<Keystroke>,
-    /// Interception en cours ; `None` une fois la frappe finie (deux frappes, ou une seule
-    /// suivie de [`CHORD_WAIT`] sans rien).
-    intercept: Option<Subscription>,
+    /// Saisie en cours : toutes les frappes de la fenêtre sont prises. Fausse une fois la frappe
+    /// finie (deux frappes, ou une seule suivie de [`CHORD_WAIT`] sans rien) : seule Échap est
+    /// encore interceptée, pour fermer le panneau.
+    recording: bool,
+    _intercept: Subscription,
     /// Attente de la seconde frappe.
     chord_wait: Task<()>,
 }
@@ -77,6 +86,7 @@ pub struct KeybindingsEditor {
     /// Échec du dernier enregistrement (fichier invalide, écriture), affiché en tête.
     error: Option<String>,
     validate_focus: FocusHandle,
+    cancel_focus: FocusHandle,
     scroll: VirtualListScrollHandle,
     _search: Subscription,
 }
@@ -84,8 +94,7 @@ pub struct KeybindingsEditor {
 impl KeybindingsEditor {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Rechercher une commande ou un raccourci (cmd k)")
+            InputState::new(window, cx).placeholder("Rechercher une commande ou un raccourci")
         });
         let _search = cx.subscribe_in(&search, window, |editor, search, event, _, cx| {
             if let InputEvent::Change = event {
@@ -99,6 +108,7 @@ impl KeybindingsEditor {
             capture: None,
             error: None,
             validate_focus: cx.focus_handle(),
+            cancel_focus: cx.focus_handle(),
             scroll: VirtualListScrollHandle::new(),
             _search,
         }
@@ -119,6 +129,15 @@ impl KeybindingsEditor {
             if window.window_handle().window_id() != window_id {
                 return;
             }
+            let Ok(Some(recording)) =
+                editor.read_with(cx, |editor, _| editor.capture.as_ref().map(|c| c.recording))
+            else {
+                return;
+            };
+            // Saisie finie : les frappes reprennent leur cours, sauf Échap qui ferme le panneau.
+            if !recording && event.keystroke.key != "escape" {
+                return;
+            }
             cx.stop_propagation();
             let keystroke = event.keystroke.clone();
             editor
@@ -128,7 +147,8 @@ impl KeybindingsEditor {
         self.capture = Some(Capture {
             row,
             keystrokes: Vec::new(),
-            intercept: Some(intercept),
+            recording: true,
+            _intercept: intercept,
             chord_wait: Task::ready(()),
         });
         self.error = None;
@@ -136,17 +156,16 @@ impl KeybindingsEditor {
     }
 
     fn record(&mut self, keystroke: Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        // Échap, avec ou sans modificateur, annule la capture et n'est jamais liée.
+        if keystroke.key == "escape" {
+            self.close_capture(window, cx);
+            return;
+        }
         let Some(capture) = &mut self.capture else {
             return;
         };
         // gpui envoie aussi un modificateur relâché seul (`platform`…) : ce n'est pas une frappe.
-        if keystroke.is_modifier_key() && !keystroke.modifiers.modified() {
-            return;
-        }
-        // Échap annule la capture et n'est jamais lié.
-        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
-            self.capture = None;
-            cx.notify();
+        if !capture.recording || (keystroke.is_modifier_key() && !keystroke.modifiers.modified()) {
             return;
         }
         capture.keystrokes.push(keystroke);
@@ -162,7 +181,7 @@ impl KeybindingsEditor {
                         let single = editor
                             .capture
                             .as_ref()
-                            .is_some_and(|c| c.intercept.is_some() && c.keystrokes.len() == 1);
+                            .is_some_and(|c| c.recording && c.keystrokes.len() == 1);
                         if single {
                             editor.stop_recording(window, cx);
                             cx.notify();
@@ -174,16 +193,32 @@ impl KeybindingsEditor {
         cx.notify();
     }
 
-    /// Fin de la frappe : l'interception tombe, le focus passe sur « Valider ».
+    /// Fin de la frappe : le clavier reprend son cours, le focus passe sur « Valider », ou sur
+    /// « Annuler » en cas de conflit (on ne confirme pas un conflit d'un Entrée machinal).
     fn stop_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(capture) = &mut self.capture {
-            capture.intercept = None;
+            capture.recording = false;
         }
-        window.focus(&self.validate_focus, cx);
+        let conflicted = !self.capture_conflicts(&rows(cx), cx).is_empty();
+        let target = if conflicted {
+            &self.cancel_focus
+        } else {
+            &self.validate_focus
+        };
+        window.focus(target, cx);
     }
 
+    /// Ferme le panneau sans rien changer (changement de section).
     pub(super) fn cancel(&mut self, cx: &mut Context<Self>) {
         self.capture = None;
+        cx.notify();
+    }
+
+    /// Ferme le panneau (Annuler, Échap, enregistré) : ses boutons quittent l'arbre, le focus
+    /// revient à la recherche.
+    fn close_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture = None;
+        self.focus_search(window, cx);
         cx.notify();
     }
 
@@ -196,7 +231,7 @@ impl KeybindingsEditor {
 
     /// « Valider » : donne les frappes capturées à la commande. L'ancien raccourci de la ligne
     /// est retiré (perso) ou désactivé par `null` (défaut, sinon il marcherait encore).
-    fn validate(&mut self, cx: &mut Context<Self>) {
+    fn validate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(capture) = &self.capture else {
             return;
         };
@@ -228,15 +263,18 @@ impl KeybindingsEditor {
             if !row.keys.is_empty() && !same {
                 match row.source {
                     Some(Source::User) => {
-                        remove_binding(doc, context, &old_keys)?;
+                        if !remove_binding(doc, context, &old_keys, row.action)? {
+                            return Err(not_found(&row));
+                        }
                     }
-                    _ => set_binding(doc, context, &old_keys, None)?,
+                    // Une clé d'une autre action sur ces frappes masque déjà le défaut : gardée.
+                    _ => disable_binding(doc, context, &old_keys, row.action)?,
                 }
             }
             Ok(())
         });
         if saved {
-            self.capture = None;
+            self.close_capture(window, cx);
         }
         cx.notify();
     }
@@ -246,9 +284,16 @@ impl KeybindingsEditor {
     fn reset(&mut self, row: Row, cx: &mut Context<Self>) {
         let hidden = hidden_defaults(row.action, cx);
         self.edit(cx, |doc| {
-            remove_binding(doc, row.context.as_deref(), &row.keys_text())?;
+            if !remove_binding(doc, row.context.as_deref(), &row.keys_text(), row.action)? {
+                return Err(not_found(&row));
+            }
             for (keys, context) in &hidden {
-                remove_binding(doc, context.as_deref(), keys)?;
+                if !remove_binding(doc, context.as_deref(), keys, row.action)? {
+                    return Err(EditError::NotFound(format!(
+                        "Le défaut « {keys} » de « {} » est masqué autrement que par null dans keybindings.json : rien n'a été enregistré.",
+                        row.label
+                    )));
+                }
             }
             Ok(())
         });
@@ -270,6 +315,7 @@ impl KeybindingsEditor {
             Err(EditError::Invalid(reason)) => Some(format!(
                 "keybindings.json est invalide ({reason}). Corrige-le d'abord : rien n'a été enregistré."
             )),
+            Err(EditError::NotFound(message)) => Some(message),
             Err(EditError::Io(e)) => {
                 Some(format!("keybindings.json n'a pas pu être enregistré : {e}"))
             }
@@ -350,22 +396,22 @@ impl KeybindingsEditor {
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .child(
                         div()
-                            .w(px(130.))
+                            .w(px(SHORTCUT_W))
                             .truncate()
                             .when(row.keys.is_empty(), |d| d.text_color(muted))
                             .child(shortcut),
                     )
                     .child(
                         div()
-                            .w(px(110.))
+                            .w(px(CONTEXT_W))
                             .truncate()
                             .text_color(muted)
                             .child(row.context.clone().unwrap_or_else(|| "Partout".into())),
                     )
-                    .child(div().w(px(50.)).text_color(muted).child(source))
+                    .child(div().w(px(SOURCE_W)).text_color(muted).child(source))
                     .child(
                         h_flex()
-                            .w(px(220.))
+                            .w(px(ACTIONS_W))
                             .justify_end()
                             .gap_1()
                             .when(row.source == Some(Source::User), |actions| {
@@ -413,14 +459,9 @@ impl KeybindingsEditor {
         let typed: Vec<String> = capture
             .keystrokes
             .iter()
-            .map(|k| k.display(os).to_string())
+            .map(|k| key_label(k.display(os), &k.key))
             .collect();
-        let recording = capture.intercept.is_some();
-        let status = match (recording, typed.len()) {
-            (true, 0) => "En attente d'une frappe… (Échap pour annuler)".to_owned(),
-            (true, _) => format!("« {} », en attente d'une seconde frappe…", typed.join(" ")),
-            (false, _) => format!("Nouveau raccourci : « {} »", typed.join(" ")),
-        };
+        let status = capture_status(&typed, capture.recording, conflicts);
         let has_conflicts = !conflicts.is_empty();
         v_flex()
             .h(CAPTURE_H + CONFLICT_H * conflicts.len() as f32)
@@ -428,34 +469,27 @@ impl KeybindingsEditor {
             .gap_1()
             .text_sm()
             .child(
+                // Conflits compris : un lecteur d'écran les entend avant de confirmer.
                 LiveRegion::new("capture-status", status)
-                    .h(px(24.))
+                    .h(px(24.) + CONFLICT_H * conflicts.len() as f32)
                     .flex()
-                    .items_center(),
+                    .items_center()
+                    .when(has_conflicts, |region| region.text_color(cx.theme().danger)),
             )
-            .children(conflicts.iter().map(|c| {
-                div()
-                    .h(CONFLICT_H)
-                    .truncate()
-                    .text_color(cx.theme().danger)
-                    .child(format!("Conflit : déjà utilisé par {c}"))
-            }))
             .child(
                 h_flex()
                     .gap_2()
                     .child(
                         Button::new("capture-validate")
-                            .label(if has_conflicts {
-                                "Enregistrer quand même"
-                            } else {
-                                "Valider"
-                            })
-                            .accessibility_label("Enregistrer le nouveau raccourci")
+                            .label(validate_label(has_conflicts))
+                            .accessibility_label(validate_label(has_conflicts))
                             .primary()
                             .small()
                             .track_focus(&self.validate_focus)
                             .disabled(typed.is_empty())
-                            .on_click(cx.listener(|editor, _, _, cx| editor.validate(cx))),
+                            .on_click(
+                                cx.listener(|editor, _, window, cx| editor.validate(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("capture-cancel")
@@ -463,7 +497,10 @@ impl KeybindingsEditor {
                             .accessibility_label("Annuler la modification du raccourci")
                             .ghost()
                             .small()
-                            .on_click(cx.listener(|editor, _, _, cx| editor.cancel(cx))),
+                            .track_focus(&self.cancel_focus)
+                            .on_click(cx.listener(|editor, _, window, cx| {
+                                editor.close_capture(window, cx)
+                            })),
                     )
                     .child(
                         Button::new("capture-clear")
@@ -573,10 +610,10 @@ impl Render for KeybindingsEditor {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(div().px_4().flex_1().child("Commande"))
-                    .child(div().w(px(130.)).child("Raccourci"))
-                    .child(div().w(px(110.)).child("Contexte"))
-                    .child(div().w(px(50.)).child("Source"))
-                    .child(div().w(px(220.) + px(16.))),
+                    .child(div().w(px(SHORTCUT_W)).child("Raccourci"))
+                    .child(div().w(px(CONTEXT_W)).child("Contexte"))
+                    .child(div().w(px(SOURCE_W)).child("Source"))
+                    .child(div().w(px(ACTIONS_W) + px(16.))),
             )
             .child(
                 div()
@@ -616,6 +653,37 @@ impl Render for KeybindingsEditor {
                     }),
             )
     }
+}
+
+/// Texte annoncé du panneau de capture : l'état de la saisie, puis un conflit par ligne.
+fn capture_status(typed: &[String], recording: bool, conflicts: &[String]) -> String {
+    let mut status = match (recording, typed.len()) {
+        (true, 0) => "En attente d'une frappe… (Échap pour annuler)".to_owned(),
+        (true, _) => format!("« {} », en attente d'une seconde frappe…", typed.join(" ")),
+        (false, _) => format!("Nouveau raccourci : « {} »", typed.join(" ")),
+    };
+    for conflict in conflicts {
+        status.push_str(&format!("\nConflit : déjà utilisé par {conflict}"));
+    }
+    status
+}
+
+/// Libellé, visible et accessible, du bouton qui enregistre.
+fn validate_label(conflicted: bool) -> &'static str {
+    if conflicted {
+        "Enregistrer quand même"
+    } else {
+        "Valider"
+    }
+}
+
+/// Le raccourci perso de `row` n'est pas dans le fichier tel que l'éditeur l'y cherche.
+fn not_found(row: &Row) -> EditError {
+    EditError::NotFound(format!(
+        "« {} » de « {} » introuvable dans keybindings.json (écrit autrement ?) : rien n'a été enregistré.",
+        row.keys_text(),
+        row.label
+    ))
 }
 
 /// Signature d'un binding pour reconnaître un défaut : frappes, contexte, action.
@@ -665,7 +733,7 @@ fn rows(cx: &App) -> Vec<Row> {
                 display: binding
                     .keystrokes()
                     .iter()
-                    .map(|k| k.display(os).to_string())
+                    .map(|k| key_label(k.display(os), k.key()))
                     .collect(),
                 keys,
                 context,
@@ -747,7 +815,7 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Focusable as _, TestAppContext, VisualTestContext};
     use gpui_kit::component::Root;
     use nyris_ui::ThemeChoice;
 
@@ -873,7 +941,7 @@ mod tests {
                 .read(cx)
                 .capture
                 .as_ref()
-                .is_some_and(|c| c.intercept.is_some())
+                .is_some_and(|c| c.recording)
         })
     }
 
@@ -964,6 +1032,11 @@ mod tests {
         });
     }
 
+    fn validate(h: &Harness, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| h.editor.update(cx, |e, cx| e.validate(window, cx)));
+        frame(cx);
+    }
+
     fn read(path: &Path) -> Value {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
@@ -1010,7 +1083,7 @@ mod tests {
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
         capture_one(&h, cx, settings, "secondary-l");
         assert_eq!(captured(&h, cx), Some(vec![new.clone()]));
-        cx.update(|_, cx| h.editor.update(cx, |e, cx| e.validate(cx)));
+        cx.update(|window, cx| h.editor.update(cx, |e, cx| e.validate(window, cx)));
         assert_eq!(captured(&h, cx), None);
         let doc = read(&path);
         assert_eq!(doc[0]["note"], "gardée");
@@ -1033,6 +1106,84 @@ mod tests {
         .await;
     }
 
+    fn search_focused(h: &Harness, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| {
+            let search = h.editor.read(cx).search.clone();
+            search.read(cx).focus_handle(cx).is_focused(window)
+        })
+    }
+
+    /// Conflit : il est dans le texte annoncé, et le focus va sur « Annuler », pas sur
+    /// « Enregistrer quand même ».
+    #[gpui::test]
+    fn conflict_is_announced_and_focuses_cancel(cx: &mut TestAppContext) {
+        let (h, _, cx) = setup(cx, None, false);
+        let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
+        capture_one(&h, cx, settings, "secondary-k");
+        cx.update(|window, cx| {
+            let editor = h.editor.read(cx);
+            assert!(editor.cancel_focus.is_focused(window));
+            let all = rows(cx);
+            let conflicts = editor.capture_conflicts(&all, cx);
+            let status = capture_status(&["⌘K".into()], false, &conflicts);
+            assert!(status.contains("Conflit"), "{status}");
+            assert!(status.contains("palette"), "{status}");
+        });
+        assert_eq!(validate_label(true), "Enregistrer quand même");
+    }
+
+    /// Échap, avec ou sans modificateur, ferme le panneau, même après la fin de la saisie ; le
+    /// focus revient à la recherche.
+    #[gpui::test]
+    fn escape_closes_the_panel_after_capture(cx: &mut TestAppContext) {
+        let (h, _, cx) = setup(cx, None, false);
+        let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
+        capture_one(&h, cx, settings.clone(), "secondary-l");
+        assert!(!recording(&h, cx));
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        assert_eq!(captured(&h, cx), None);
+        assert!(search_focused(&h, cx));
+
+        capture(&h, cx, settings.clone(), "shift-escape");
+        assert_eq!(captured(&h, cx), None, "maj-Échap");
+
+        // Après « Valider », le focus revient aussi à la recherche.
+        capture_one(&h, cx, settings, "secondary-l");
+        validate(&h, cx);
+        assert!(search_focused(&h, cx));
+    }
+
+    /// Revue, perte de données : ⌘, donné à la palette (« Enregistrer quand même »), puis le
+    /// défaut ⌘, des réglages changé en ⌘L. La clé de la palette ne doit pas devenir `null`.
+    #[gpui::test]
+    fn disabling_a_default_keeps_another_actions_key(cx: &mut TestAppContext) {
+        let (h, path, cx) = setup(cx, None, false);
+        let (comma, k) = (keys(cx, "secondary-,"), keys(cx, "secondary-k"));
+        let palette = cx.update(|_, cx| {
+            rows(cx)
+                .into_iter()
+                .find(|r| r.action == "nyris::OpenPalette" && r.keys == [k.clone()])
+                .unwrap()
+        });
+        capture_one(&h, cx, palette, "secondary-,");
+        validate(&h, cx);
+        assert_eq!(read(&path)[0]["bindings"][&comma], "nyris::OpenPalette");
+        cx.update(|_, cx| load_keymap(&path, cx));
+        frame(cx);
+
+        let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
+        assert_eq!(settings.keys, std::slice::from_ref(&comma));
+        capture_one(&h, cx, settings, "secondary-l");
+        validate(&h, cx);
+        let doc = read(&path);
+        assert_eq!(doc[0]["bindings"][&comma], "nyris::OpenPalette", "{doc}");
+        assert_eq!(
+            doc[0]["bindings"][&keys(cx, "secondary-l")],
+            "nyris::OpenSettings"
+        );
+    }
+
     /// Fichier invalide : rien n'est écrit (octet pour octet), le message s'affiche, la capture
     /// reste ouverte pour réessayer après correction.
     #[gpui::test]
@@ -1041,7 +1192,7 @@ mod tests {
         let (h, path, cx) = setup(cx, Some(broken), false);
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
         capture_one(&h, cx, settings, "secondary-l");
-        cx.update(|_, cx| h.editor.update(cx, |e, cx| e.validate(cx)));
+        cx.update(|window, cx| h.editor.update(cx, |e, cx| e.validate(window, cx)));
         assert_eq!(std::fs::read(&path).unwrap(), broken.as_bytes());
         cx.update(|_, cx| {
             let editor = h.editor.read(cx);

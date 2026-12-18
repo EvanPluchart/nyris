@@ -74,7 +74,7 @@ pub fn open_settings(section: Section, cx: &mut App) {
 }
 
 fn window_options(cx: &App) -> WindowOptions {
-    let bounds = Bounds::centered(None, size(px(860.), px(600.)), cx);
+    let bounds = Bounds::centered(None, size(px(1000.), px(660.)), cx);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(560.), px(400.))),

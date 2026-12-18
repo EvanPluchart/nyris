@@ -45,16 +45,17 @@ impl Shell {
         shell
     }
 
-    /// La coquille sans connexion au démon (les tests s'arrêtent là). Focus sur la zone principale.
+    /// La coquille sans connexion au démon (les tests s'arrêtent là). Focus sur la racine : aucune
+    /// région n'a d'anneau tant que F6 n'en a pas choisi une.
     fn build(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let regions = [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()];
-        window.focus(&regions[Region::Main as usize], cx);
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         Self {
             paths,
             daemon: DaemonState::Connecting,
             connecting: Task::ready(()),
-            focus_handle: cx.focus_handle(),
-            regions,
+            focus_handle,
+            regions: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             sidebar_open: true,
         }
     }
@@ -92,9 +93,9 @@ impl Shell {
     }
 
     /// « Réessayer » (bouton ou action) : le bouton quitte l'arbre une fois cliqué, et le focus
-    /// avec lui ; on le rend à la zone principale pour que les actions (palette…) restent accessibles.
+    /// avec lui ; on le rend à la racine pour que les actions (palette…) restent accessibles.
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(self.region(Region::Main), cx);
+        window.focus(&self.focus_handle, cx);
         self.connect(cx);
     }
 
@@ -194,7 +195,7 @@ fn set_state(this: &WeakEntity<Shell>, cx: &mut AsyncApp, state: DaemonState) {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Les actions vont sur la racine : le dispatch ne suit que le chemin vers le focus.
         v_flex()
             .size_full()
@@ -220,29 +221,35 @@ impl Render for Shell {
                     .min_h_0()
                     .when(self.sidebar_open, |row| {
                         row.child(
-                            region(self.region(Region::Sidebar), "Barre de gauche", cx)
+                            region(self.region(Region::Sidebar), "Barre de gauche", window, cx)
                                 .h_full()
                                 .child(sidebar()),
                         )
                     })
                     .child(
-                        region(self.region(Region::Main), "Zone principale", cx)
+                        region(self.region(Region::Main), "Zone principale", window, cx)
                             .flex_1()
                             .h_full()
                             .child(empty_main(cx)),
                     ),
             )
             .child(
-                region(self.region(Region::StatusBar), "Barre d'état", cx)
+                region(self.region(Region::StatusBar), "Barre d'état", window, cx)
                     .child(self.status_bar(cx)),
             )
     }
 }
 
-/// Conteneur d'une région F6 : focusable, nommé, anneau de focus ambre (`ring`) au clavier.
-/// Bordure transparente au repos : l'anneau ne décale rien.
-fn region(handle: &FocusHandle, label: &'static str, cx: &Context<Shell>) -> Stateful<Div> {
+/// Conteneur d'une région F6 : focusable, nommé, anneau de focus ambre (`ring`) au clavier et
+/// fenêtre active seulement. Bordure transparente au repos : l'anneau ne décale rien.
+fn region(
+    handle: &FocusHandle,
+    label: &'static str,
+    window: &Window,
+    cx: &Context<Shell>,
+) -> Stateful<Div> {
     let ring = cx.theme().ring;
+    let active = window.is_window_active();
     div()
         .id(label)
         .role(Role::Region)
@@ -252,7 +259,9 @@ fn region(handle: &FocusHandle, label: &'static str, cx: &Context<Shell>) -> Sta
         .flex_col()
         .border_2()
         .border_color(cx.theme().transparent)
-        .focus_visible(move |style| style.border_color(ring))
+        .when(active, |region| {
+            region.focus_visible(move |style| style.border_color(ring))
+        })
 }
 
 fn title_bar(cx: &mut Context<Shell>) -> impl IntoElement {
@@ -433,8 +442,8 @@ mod tests {
         })
     }
 
-    /// Un raccourci lié au contexte `Workspace` ouvre la palette, Échap rend le focus à la zone
-    /// principale.
+    /// Un raccourci lié au contexte `Workspace` ouvre la palette, Échap rend le focus à la
+    /// racine (pas à une région : pas d'anneau après une commande de la palette).
     #[gpui::test]
     fn workspace_binding_opens_palette(cx: &mut TestAppContext) {
         let (shell, cx) = setup(
@@ -446,8 +455,11 @@ mod tests {
         cx.update(|window, cx| assert!(window.has_active_dialog(cx), "palette non ouverte"));
         cx.simulate_keystrokes("escape");
         frame(cx);
-        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
-        assert_eq!(focused_region(&shell, cx), Some(Region::Main));
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert!(shell.read(cx).focus_handle.is_focused(window));
+        });
+        assert_eq!(focused_region(&shell, cx), None);
     }
 
     /// Chaque commande du registre a un gestionnaire joignable depuis la coquille : sur sa racine
@@ -470,8 +482,10 @@ mod tests {
     #[gpui::test]
     fn f6_moves_focus_between_regions(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        assert_eq!(focused_region(&shell, cx), Some(Region::Main));
+        assert_eq!(focused_region(&shell, cx), None);
         for (keys, expected) in [
+            ("f6", Region::Sidebar),
+            ("f6", Region::Main),
             ("f6", Region::StatusBar),
             ("f6", Region::Sidebar),
             ("f6", Region::Main),
@@ -491,7 +505,7 @@ mod tests {
     #[gpui::test]
     fn toggle_sidebar_skips_and_moves_focus(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        cx.simulate_keystrokes("shift-f6");
+        cx.simulate_keystrokes("f6");
         frame(cx);
         assert_eq!(focused_region(&shell, cx), Some(Region::Sidebar));
         cx.simulate_keystrokes("secondary-b");

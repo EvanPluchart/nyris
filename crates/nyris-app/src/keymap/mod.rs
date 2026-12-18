@@ -25,6 +25,18 @@ pub struct KeymapPath(pub PathBuf);
 
 impl Global for KeymapPath {}
 
+/// Texte d'une frappe pour l'œil : l'affichage de gpui (`display`), touches de fonction en
+/// majuscules (« ⇧F6 », pas « ⇧f6 »). `key` : la touche seule, comme gpui la nomme.
+pub fn key_label(display: impl std::fmt::Display, key: &str) -> String {
+    let text = display.to_string();
+    let function =
+        key.len() > 1 && key.starts_with('f') && key[1..].bytes().all(|b| b.is_ascii_digit());
+    match text.strip_suffix(key) {
+        Some(head) if function => format!("{head}{}", key.to_uppercase()),
+        _ => text,
+    }
+}
+
 /// Lie les raccourcis par défaut de l'OS courant, puis prend la copie de base.
 /// À appeler après `nyris_ui::init` (donc `gpui_kit::init`), avant `set_menus`.
 pub fn install_defaults(cx: &mut App) {
@@ -52,6 +64,14 @@ mod tests {
 
     use super::*;
     use crate::commands::OpenPalette;
+
+    #[test]
+    fn function_keys_display_uppercase() {
+        assert_eq!(key_label("⇧f6", "f6"), "⇧F6");
+        assert_eq!(key_label("f12", "f12"), "F12");
+        assert_eq!(key_label("⌘K", "k"), "⌘K");
+        assert_eq!(key_label("⌘f", "f"), "⌘f");
+    }
 
     #[gpui::test]
     fn defaults_install_without_panic(cx: &mut TestAppContext) {
