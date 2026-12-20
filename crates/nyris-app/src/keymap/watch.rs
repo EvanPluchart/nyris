@@ -288,7 +288,7 @@ mod tests {
     use gpui_kit::component::Root;
 
     use super::*;
-    use crate::keymap::{KeymapBase, install_defaults};
+    use crate::keymap::{KeymapBase, app_key, install_defaults};
     use crate::menus::AppSettings;
     use crate::settings::Settings;
 
@@ -325,6 +325,11 @@ mod tests {
 
     const QUIT_ON_K: &str = r#"[{ "bindings": { "secondary-k": "nyris::Quit" } }]"#;
 
+    /// `json` avec le raccourci de la palette (⌘K, Ctrl+Maj+K hors macOS) à la place de `secondary-k`.
+    fn with_app_k(json: &str) -> String {
+        json.replace("secondary-k", &app_key("k"))
+    }
+
     #[gpui::test]
     fn reload_keeps_internal_bindings(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -333,8 +338,11 @@ mod tests {
             assert!(internal > 0, "aucun binding input:: de gpui-kit");
             let total = cx.key_bindings().borrow().bindings().len();
 
-            assert_eq!(apply_user_keymap(Some(QUIT_ON_K), cx), []);
-            assert_eq!(resolve(cx, "secondary-k")[0], "nyris::Quit");
+            assert_eq!(
+                apply_user_keymap(Some(with_app_k(QUIT_ON_K).as_str()), cx),
+                []
+            );
+            assert_eq!(resolve(cx, &app_key("k"))[0], "nyris::Quit");
             assert_eq!(count_prefix(cx, "input::"), internal);
             assert_eq!(apply_user_keymap(None, cx), []);
             assert_eq!(count_prefix(cx, "input::"), internal);
@@ -348,10 +356,13 @@ mod tests {
     fn user_binding_wins_over_default(cx: &mut TestAppContext) {
         cx.update(|cx| {
             setup(cx);
-            assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
-            assert_eq!(apply_user_keymap(Some(QUIT_ON_K), cx), []);
+            assert_eq!(resolve(cx, &app_key("k")), ["nyris::OpenPalette"]);
             assert_eq!(
-                resolve(cx, "secondary-k"),
+                apply_user_keymap(Some(with_app_k(QUIT_ON_K).as_str()), cx),
+                []
+            );
+            assert_eq!(
+                resolve(cx, &app_key("k")),
                 ["nyris::Quit", "nyris::OpenPalette"]
             );
         });
@@ -361,9 +372,9 @@ mod tests {
     fn null_disables_default(cx: &mut TestAppContext) {
         cx.update(|cx| {
             setup(cx);
-            let text = r#"[{ "bindings": { "secondary-k": null } }]"#;
-            assert_eq!(apply_user_keymap(Some(text), cx), []);
-            assert_eq!(resolve(cx, "secondary-k"), [] as [&str; 0]);
+            let text = with_app_k(r#"[{ "bindings": { "secondary-k": null } }]"#);
+            assert_eq!(apply_user_keymap(Some(text.as_str()), cx), []);
+            assert_eq!(resolve(cx, &app_key("k")), [] as [&str; 0]);
             // Les autres frappes de la même action restent liées.
             assert_eq!(resolve(cx, "secondary-shift-p"), ["nyris::OpenPalette"]);
         });
@@ -378,7 +389,7 @@ mod tests {
             assert_eq!(errors.len(), 1, "{errors:?}");
             assert_eq!(errors[0].entry, None);
             assert_eq!(cx.key_bindings().borrow().bindings().len(), total);
-            assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
+            assert_eq!(resolve(cx, &app_key("k")), ["nyris::OpenPalette"]);
         });
     }
 
@@ -386,15 +397,17 @@ mod tests {
     fn invalid_entries_are_skipped_valid_ones_apply(cx: &mut TestAppContext) {
         cx.update(|cx| {
             setup(cx);
-            let text = r#"[
+            let text = with_app_k(
+                r#"[
                 { "bindings": { "secondary-j": "nyris::Inexistant", "secondary-k": "nyris::Quit" } },
                 { "context": "a &&", "bindings": { "secondary-l": "nyris::Quit" } }
-            ]"#;
-            let errors = apply_user_keymap(Some(text), cx);
+            ]"#,
+            );
+            let errors = apply_user_keymap(Some(text.as_str()), cx);
             assert_eq!(errors.len(), 2, "{errors:?}");
             assert_eq!(resolve(cx, "secondary-j"), [] as [&str; 0]);
-            assert_eq!(resolve(cx, "secondary-k")[0], "nyris::Quit");
-            assert_eq!(resolve(cx, "secondary-b"), ["nyris::ToggleSidebar"]);
+            assert_eq!(resolve(cx, &app_key("k"))[0], "nyris::Quit");
+            assert_eq!(resolve(cx, &app_key("b")), ["nyris::ToggleSidebar"]);
         });
     }
 
@@ -404,17 +417,17 @@ mod tests {
         let path = dir.path().join("keybindings.json");
         cx.update(|cx| {
             setup(cx);
-            std::fs::write(&path, QUIT_ON_K).unwrap();
+            std::fs::write(&path, with_app_k(QUIT_ON_K)).unwrap();
             assert_eq!(load_keymap(&path, cx), []);
-            assert_eq!(resolve(cx, "secondary-k")[0], "nyris::Quit");
+            assert_eq!(resolve(cx, &app_key("k"))[0], "nyris::Quit");
             std::fs::remove_file(&path).unwrap();
             assert_eq!(load_keymap(&path, cx), []);
-            assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
+            assert_eq!(resolve(cx, &app_key("k")), ["nyris::OpenPalette"]);
             // Illisible (ici : un dossier) : une erreur, le keymap actif reste en place.
             std::fs::create_dir(&path).unwrap();
             let errors = load_keymap(&path, cx);
             assert_eq!(errors.len(), 1, "{errors:?}");
-            assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
+            assert_eq!(resolve(cx, &app_key("k")), ["nyris::OpenPalette"]);
         });
     }
 
@@ -494,8 +507,10 @@ mod tests {
         cx.update(|cx| {
             setup(cx);
             // Un utilisateur a lié `secondary-j` et désactivé le défaut `secondary-k`.
-            let text = r#"[{ "bindings": { "secondary-j": "nyris::Quit", "secondary-k": null } }]"#;
-            assert_eq!(apply_user_keymap(Some(text), cx), []);
+            let text = with_app_k(
+                r#"[{ "bindings": { "secondary-j": "nyris::Quit", "secondary-k": null } }]"#,
+            );
+            assert_eq!(apply_user_keymap(Some(text.as_str()), cx), []);
             let total = cx.key_bindings().borrow().bindings().len();
 
             for broken in ["[{ \"bindings\": ", r#"{ "bindings": {} }"#, "nope"] {
@@ -504,7 +519,7 @@ mod tests {
                 assert_eq!(errors[0].entry, None);
                 assert_eq!(cx.key_bindings().borrow().bindings().len(), total);
                 assert_eq!(resolve(cx, "secondary-j")[0], "nyris::Quit");
-                assert_eq!(resolve(cx, "secondary-k"), [] as [&str; 0]);
+                assert_eq!(resolve(cx, &app_key("k")), [] as [&str; 0]);
             }
         });
     }
@@ -514,9 +529,12 @@ mod tests {
     fn blank_file_means_defaults_and_no_error(cx: &mut TestAppContext) {
         cx.update(|cx| {
             setup(cx);
-            assert_eq!(apply_user_keymap(Some(QUIT_ON_K), cx), []);
+            assert_eq!(
+                apply_user_keymap(Some(with_app_k(QUIT_ON_K).as_str()), cx),
+                []
+            );
             assert_eq!(apply_user_keymap(Some(" \n\t"), cx), []);
-            assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
+            assert_eq!(resolve(cx, &app_key("k")), ["nyris::OpenPalette"]);
         });
     }
 
@@ -526,9 +544,12 @@ mod tests {
         cx.update(|cx| {
             setup(cx);
             for blank in ["\u{feff}", "\u{feff} \n"] {
-                assert_eq!(apply_user_keymap(Some(QUIT_ON_K), cx), []);
+                assert_eq!(
+                    apply_user_keymap(Some(with_app_k(QUIT_ON_K).as_str()), cx),
+                    []
+                );
                 assert_eq!(apply_user_keymap(Some(blank), cx), [], "{blank:?}");
-                assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
+                assert_eq!(resolve(cx, &app_key("k")), ["nyris::OpenPalette"]);
             }
         });
     }
@@ -575,7 +596,7 @@ mod tests {
         cx.update(|cx| {
             setup(cx);
             let version = |cx: &App| cx.key_bindings().borrow().version();
-            std::fs::write(&path, QUIT_ON_K).unwrap();
+            std::fs::write(&path, with_app_k(QUIT_ON_K)).unwrap();
             // Le chargement du démarrage compte comme dernier texte appliqué.
             assert_eq!(load_keymap(&path, cx), []);
             let applied = version(cx);
@@ -583,10 +604,10 @@ mod tests {
             assert!(version(cx) == applied);
 
             // Texte changé : appliqué. Un texte invalide l'est aussi, une fois.
-            let other = r#"[{ "bindings": { "secondary-k": "nyris::ThemeDark" } }]"#;
+            let other = with_app_k(r#"[{ "bindings": { "secondary-k": "nyris::ThemeDark" } }]"#);
             std::fs::write(&path, other).unwrap();
             assert_eq!(reload(&path, cx), Some(vec![]));
-            assert_eq!(resolve(cx, "secondary-k")[0], "nyris::ThemeDark");
+            assert_eq!(resolve(cx, &app_key("k"))[0], "nyris::ThemeDark");
             std::fs::write(&path, "nope").unwrap();
             assert_eq!(reload(&path, cx).map(|e| e.len()), Some(1));
             assert!(reload(&path, cx).is_none(), "l'erreur n'est pas remontrée");
@@ -594,7 +615,7 @@ mod tests {
             // Fichier supprimé : défauts, une fois.
             std::fs::remove_file(&path).unwrap();
             assert_eq!(reload(&path, cx), Some(vec![]));
-            assert_eq!(resolve(cx, "secondary-k"), ["nyris::OpenPalette"]);
+            assert_eq!(resolve(cx, &app_key("k")), ["nyris::OpenPalette"]);
             assert!(reload(&path, cx).is_none());
 
             // Illisible : l'erreur n'est pas mémorisée, donc le même texte, relisible ensuite,
@@ -713,7 +734,7 @@ mod tests {
         assert_eq!(toasts(cx), 1);
         assert_eq!(first(cx).as_deref(), Some("nyris::Quit"));
         assert_eq!(
-            cx.update(|cx| resolve(cx, "secondary-k")),
+            cx.update(|cx| resolve(cx, &app_key("k"))),
             ["nyris::OpenPalette"]
         );
 
@@ -816,7 +837,7 @@ mod tests {
         cx.run_until_parked();
         let before = renders.get();
 
-        std::fs::write(&path, QUIT_ON_K).unwrap();
+        std::fs::write(&path, with_app_k(QUIT_ON_K)).unwrap();
         cx.update(|cx| reload_and_report(&path, cx));
         cx.run_until_parked();
         assert!(renders.get() > before, "fenêtre non redessinée");

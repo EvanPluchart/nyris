@@ -13,18 +13,21 @@ const BUSY_MAX: Duration = Duration::from_millis(200);
 pub enum QueuedOp {
     Input(Vec<u8>),
     Resize(u16, u16),
+    /// Relance d'un processus sorti : les octets tapés après partent une fois elle acceptée.
+    Relaunch,
 }
 
 /// Réponse du démon à la requête en vol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendResult {
     Ok,
-    /// File d'écriture pleine : le même morceau repart, après une attente.
+    /// File d'écriture pleine, ou shell en cours de relance : le même morceau repart, après une
+    /// attente.
     Busy,
-    /// Processus sorti : octets en attente jetés (le bandeau le montre).
+    /// Processus sorti : octets en attente jetés jusqu'à la prochaine relance (le bandeau le montre).
     Exited,
-    /// Connexion perdue ou terminal inconnu : octets en attente jetés, la réattache repart d'un
-    /// instantané neuf.
+    /// Connexion perdue ou terminal inconnu : octets en attente jetés jusqu'à la prochaine relance,
+    /// la réattache repart d'un instantané neuf.
     Failed,
 }
 
@@ -90,9 +93,19 @@ impl InputQueue {
                 self.retry = op;
                 self.backoff = Some(self.backoff.map_or(BUSY_FIRST, |d| (d * 2).min(BUSY_MAX)));
             }
+            // Octets jetés jusqu'à la prochaine relance : ceux d'après iront au nouveau processus.
             SendResult::Exited | SendResult::Failed => {
                 self.backoff = None;
-                self.queued.retain(|op| matches!(op, QueuedOp::Resize(..)));
+                let barrier = self
+                    .queued
+                    .iter()
+                    .position(|op| *op == QueuedOp::Relaunch)
+                    .unwrap_or(self.queued.len());
+                let mut i = 0;
+                self.queued.retain(|op| {
+                    i += 1;
+                    i > barrier || matches!(op, QueuedOp::Resize(..))
+                });
             }
         }
     }
@@ -168,6 +181,32 @@ mod tests {
         };
         assert_eq!(first.len() + rest.len(), 80 * 1024, "rien perdu");
         assert!(rest.iter().all(|&b| b == b'b'));
+    }
+
+    /// Relance : barrière dans la file. Une frappe d'avant revenue `exited` ne jette que les octets
+    /// d'avant ; ceux tapés après partent une fois la relance acceptée.
+    #[test]
+    fn relaunch_keeps_bytes_typed_after_it() {
+        let mut q = InputQueue::default();
+        q.push(input("a"));
+        assert_eq!(q.next_request(), Some(input("a")));
+        q.push(input("b"));
+        q.push(QueuedOp::Relaunch);
+        q.push(input("c"));
+        q.push(input("d"));
+        q.on_result(SendResult::Exited);
+        assert_eq!(q.next_request(), Some(QueuedOp::Relaunch), "« b » jeté");
+        assert_eq!(q.next_request(), None, "rien avant la réponse");
+        q.on_result(SendResult::Ok);
+        assert_eq!(q.next_request(), Some(input("cd")));
+        q.on_result(SendResult::Ok);
+
+        // Relance refusée : ce qui la suivait allait au même processus sorti.
+        q.push(QueuedOp::Relaunch);
+        q.push(input("e"));
+        assert_eq!(q.next_request(), Some(QueuedOp::Relaunch));
+        q.on_result(SendResult::Failed);
+        assert_eq!(q.next_request(), None);
     }
 
     #[test]

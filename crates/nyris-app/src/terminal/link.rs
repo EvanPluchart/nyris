@@ -50,6 +50,8 @@ pub enum Inbound {
     Forgotten,
     /// Relance acceptée : le bandeau de sortie s'efface.
     Relaunched,
+    /// Relance refusée : le bandeau reste, Entrée la redemande.
+    RelaunchFailed,
 }
 
 pub struct Link {
@@ -126,8 +128,8 @@ async fn pump(conn: &Connection, id: &str, in_tx: async_channel::Sender<Inbound>
     }
 }
 
-/// Vue → démon. Entrées et tailles passent par la file (une requête en vol) ; les autres requêtes
-/// partent à part. `JoinSet` : toutes s'arrêtent avec le lien.
+/// Vue → démon. Entrées, tailles et relances passent par la file (une requête en vol) ; les autres
+/// requêtes partent à part. `JoinSet` : toutes s'arrêtent avec le lien.
 async fn commands(
     conn: &Arc<Connection>,
     id: &str,
@@ -141,16 +143,18 @@ async fn commands(
     loop {
         let delay = queue.delay();
         if let Some(op) = queue.next_request() {
-            let (conn, id) = (conn.clone(), id.to_owned());
+            let (conn, id, in_tx) = (conn.clone(), id.to_owned(), in_tx.clone());
             sending.spawn(async move {
                 if let Some(delay) = delay {
                     tokio::time::sleep(delay).await;
                 }
-                let r = match op {
-                    QueuedOp::Input(bytes) => conn.terminal_input(&id, &bytes).await,
-                    QueuedOp::Resize(cols, rows) => conn.terminal_resize(&id, cols, rows).await,
-                };
-                classify(r)
+                match op {
+                    QueuedOp::Input(bytes) => classify(conn.terminal_input(&id, &bytes).await),
+                    QueuedOp::Resize(cols, rows) => {
+                        classify(conn.terminal_resize(&id, cols, rows).await)
+                    }
+                    QueuedOp::Relaunch => relaunch(&conn, &id, &in_tx).await,
+                }
             });
         }
         tokio::select! {
@@ -203,16 +207,8 @@ fn request(
                 }
             });
         }
-        Outbound::Relaunch => {
-            tasks.spawn(async move {
-                match conn.terminal_relaunch(&id).await {
-                    Ok(()) => {
-                        let _ = in_tx.send(Inbound::Relaunched).await;
-                    }
-                    Err(e) => tracing::warn!("relance de {id} : {e}"),
-                }
-            });
-        }
+        // Dans la file : les octets tapés après partent derrière elle.
+        Outbound::Relaunch => queue.push(QueuedOp::Relaunch),
         Outbound::Clear | Outbound::Reset => {
             let clear = matches!(msg, Outbound::Clear);
             tasks.spawn(async move {
@@ -227,6 +223,30 @@ fn request(
             });
         }
     }
+}
+
+/// Relance, puis la vue l'apprend (bandeau effacé, ou Entrée de nouveau disponible).
+async fn relaunch(
+    conn: &Connection,
+    id: &str,
+    in_tx: &async_channel::Sender<Inbound>,
+) -> SendResult {
+    let result = match conn.terminal_relaunch(id).await {
+        // Relancé par un autre client entre-temps : vivant, comme voulu.
+        Err(ClientError::Daemon(e)) if e.code == "not_exited" => SendResult::Ok,
+        Err(e) => {
+            tracing::warn!("relance de {id} : {e}");
+            classify(Err(e))
+        }
+        Ok(()) => SendResult::Ok,
+    };
+    let msg = match result {
+        SendResult::Ok => Inbound::Relaunched,
+        SendResult::Busy => return result,
+        SendResult::Exited | SendResult::Failed => Inbound::RelaunchFailed,
+    };
+    let _ = in_tx.send(msg).await;
+    result
 }
 
 fn classify(r: Result<(), ClientError>) -> SendResult {
@@ -366,6 +386,32 @@ mod tests {
         h.until_text("y").await;
         h.tx.send(Outbound::Input(vec![3])).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
+        h.task.abort();
+    }
+
+    /// Entrée sur le bandeau puis frappe aussitôt : la frappe part derrière la relance et atteint le
+    /// nouveau shell (le démon répond `busy` tant qu'il n'est pas lancé).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keys_typed_after_relaunch_reach_the_new_shell() {
+        let Some(daemon) = Daemon::start().await else {
+            return;
+        };
+        let mut h = Harness::start(&daemon).await;
+        h.ready().await;
+        h.tx.send(Outbound::Input(b"exit\r".to_vec())).unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let list = h.conn.terminal_list().await.unwrap();
+            if list.iter().any(|t| t.terminal_id == h.id && t.exited) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "le shell ne sort pas");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        h.tx.send(Outbound::Relaunch).unwrap();
+        h.tx.send(Outbound::Input(b"echo apres\r".to_vec()))
+            .unwrap();
+        h.until_text("apres").await;
         h.task.abort();
     }
 

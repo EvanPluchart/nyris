@@ -4,6 +4,7 @@
 
 pub mod element;
 pub mod input_queue;
+pub mod keys;
 pub mod link;
 pub mod metrics;
 pub mod model;

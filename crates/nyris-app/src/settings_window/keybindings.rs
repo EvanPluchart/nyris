@@ -833,7 +833,7 @@ mod tests {
 
     use super::*;
     use crate::commands::{OpenSettings, Quit};
-    use crate::keymap::{install_defaults, load_keymap, watch_keymap};
+    use crate::keymap::{app_key, install_defaults, load_keymap, watch_keymap};
     use crate::menus::AppSettings;
     use crate::settings::Settings;
 
@@ -972,7 +972,7 @@ mod tests {
     fn quit_key() -> &'static str {
         match Os::current() {
             Os::MacOs => "cmd-q",
-            Os::Linux => "ctrl-q",
+            Os::Linux => "ctrl-shift-q",
             Os::Windows => "alt-f4",
         }
     }
@@ -1150,7 +1150,7 @@ mod tests {
     fn conflict_is_announced_and_focuses_cancel(cx: &mut TestAppContext) {
         let (h, _, cx) = setup(cx, None, false);
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
-        capture_one(&h, cx, settings, "secondary-k");
+        capture_one(&h, cx, settings, &app_key("k"));
         cx.update(|window, cx| {
             let editor = h.editor.read(cx);
             assert!(editor.cancel_focus.is_focused(window));
@@ -1190,7 +1190,7 @@ mod tests {
     #[gpui::test]
     fn disabling_a_default_keeps_another_actions_key(cx: &mut TestAppContext) {
         let (h, path, cx) = setup(cx, None, false);
-        let (comma, k) = (keys(cx, "secondary-,"), keys(cx, "secondary-k"));
+        let (comma, k) = (keys(cx, "secondary-,"), keys(cx, &app_key("k")));
         let palette = cx.update(|_, cx| {
             rows(cx)
                 .into_iter()
@@ -1238,7 +1238,7 @@ mod tests {
     fn conflicts_are_listed_while_capturing(cx: &mut TestAppContext) {
         let (h, _, cx) = setup(cx, None, false);
         let settings = row(cx, "nyris::OpenSettings", Some(Source::Default));
-        capture_one(&h, cx, settings, "secondary-k");
+        capture_one(&h, cx, settings, &app_key("k"));
         cx.update(|_, cx| {
             let all = rows(cx);
             let found = h.editor.read(cx).capture_conflicts(&all, cx);

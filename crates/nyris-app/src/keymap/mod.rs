@@ -60,10 +60,15 @@ pub fn shortcut_text(
 /// Lie les raccourcis par défaut de l'OS courant, puis prend la copie de base.
 /// À appeler après `nyris_ui::init` (donc `gpui_kit::init`), avant `set_menus`.
 pub fn install_defaults(cx: &mut App) {
+    install_defaults_for(Os::current(), cx);
+}
+
+/// [`install_defaults`] avec les défauts de `os` (les tests y lient aussi ceux des autres OS).
+pub fn install_defaults_for(os: Os, cx: &mut App) {
     // `KeyBinding::new` veut un type d'action concret ; `load` prend un `Box<dyn Action>`.
     // Les frappes et contextes sont des littéraux du code : `expect` ne peut échouer que sur
     // une faute de frappe de notre part, que les tests de `defaults` attrapent.
-    let bindings: Vec<KeyBinding> = default_bindings(Os::current())
+    let bindings: Vec<KeyBinding> = default_bindings(os)
         .into_iter()
         .map(|(keys, action, context)| {
             let context = context.map(|c| {
@@ -76,6 +81,15 @@ pub fn install_defaults(cx: &mut App) {
     cx.bind_keys(bindings);
     let base = cx.key_bindings().borrow().bindings().cloned().collect();
     cx.set_global(KeymapBase(base));
+}
+
+/// Raccourci de l'app sur `key` (k, b, w…) : ⌘ sur macOS, Ctrl+Maj ailleurs (spec J2 §5.7 point 7).
+#[cfg(test)]
+pub fn app_key(key: &str) -> String {
+    match Os::current() {
+        Os::MacOs => format!("cmd-{key}"),
+        _ => format!("ctrl-shift-{key}"),
+    }
 }
 
 #[cfg(test)]

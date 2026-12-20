@@ -1,6 +1,6 @@
 //! Raccourcis par défaut, par OS.
 
-use gpui::Action;
+use gpui::{Action, NoAction};
 
 use crate::commands::{
     CloseWindow, FocusNextRegion, FocusPrevRegion, OpenKeybindings, OpenPalette, OpenSettings,
@@ -33,16 +33,17 @@ impl Os {
 pub type Binding = (&'static str, Box<dyn Action>, Option<&'static str>);
 
 /// Raccourcis par défaut de `os`. `KeyBinding::new` ne comprend pas `secondary-` : chaque
-/// frappe est écrite en toutes lettres, ⌘ sur macOS, Ctrl ailleurs.
+/// frappe est écrite en toutes lettres. L'app prend ⌘ sur macOS, Ctrl+Maj ailleurs pour ce qu'un
+/// terminal attend en Ctrl+lettre (spec J2 §5.7 point 7) ; Ctrl seul reste au terminal.
 pub fn default_bindings(os: Os) -> Vec<Binding> {
     let mac = os == Os::MacOs;
     let pick = |mac_keys, other_keys| if mac { mac_keys } else { other_keys };
     let quit = match os {
         Os::MacOs => "cmd-q",
-        Os::Linux => "ctrl-q",
+        Os::Linux => "ctrl-shift-q",
         Os::Windows => "alt-f4",
     };
-    vec![
+    let mut bindings: Vec<Binding> = vec![
         // L'ordre compte : le dernier lié a la priorité à l'affichage (palette, barre de titre).
         // ⌘K, le raccourci annoncé partout, doit donc venir après ⌘⇧P.
         (
@@ -50,14 +51,14 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             Box::new(OpenPalette),
             None,
         ),
-        (pick("cmd-k", "ctrl-k"), Box::new(OpenPalette), None),
+        (pick("cmd-k", "ctrl-shift-k"), Box::new(OpenPalette), None),
         (pick("cmd-,", "ctrl-,"), Box::new(OpenSettings), None),
         (
             pick("cmd-shift-,", "ctrl-shift-,"),
             Box::new(OpenKeybindings),
             None,
         ),
-        (pick("cmd-b", "ctrl-b"), Box::new(ToggleSidebar), None),
+        (pick("cmd-b", "ctrl-shift-b"), Box::new(ToggleSidebar), None),
         ("f6", Box::new(FocusNextRegion), None),
         ("shift-f6", Box::new(FocusPrevRegion), None),
         (
@@ -70,9 +71,18 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             Box::new(FocusPrevRegion),
             None,
         ),
-        (pick("cmd-w", "ctrl-w"), Box::new(CloseWindow), None),
+        (pick("cmd-w", "ctrl-shift-w"), Box::new(CloseWindow), None),
         (quit, Box::new(Quit), None),
-    ]
+        // Terminal focalisé : ces touches vont au shell, pas au focus suivant de `Root` (Tab), au
+        // menu contextuel de gpui-kit (Maj-F10) ni à la copie de `Root` (Ctrl-C hors macOS : SIGINT).
+        ("tab", Box::new(NoAction), Some("Terminal")),
+        ("shift-tab", Box::new(NoAction), Some("Terminal")),
+        ("shift-f10", Box::new(NoAction), Some("Terminal")),
+    ];
+    if !mac {
+        bindings.push(("ctrl-c", Box::new(NoAction), Some("Terminal")));
+    }
+    bindings
 }
 
 #[cfg(test)]
@@ -83,45 +93,100 @@ mod tests {
 
     const ALL: [Os; 3] = [Os::MacOs, Os::Linux, Os::Windows];
 
-    /// Table des Global Constraints : `secondary` = ⌘ sur macOS, Ctrl ailleurs.
-    const SPEC: &[(&str, &str)] = &[
-        ("secondary-k", "nyris::OpenPalette"),
-        ("secondary-shift-p", "nyris::OpenPalette"),
-        ("secondary-,", "nyris::OpenSettings"),
-        ("secondary-shift-,", "nyris::OpenKeybindings"),
-        ("secondary-b", "nyris::ToggleSidebar"),
-        ("f6", "nyris::FocusNextRegion"),
-        ("shift-f6", "nyris::FocusPrevRegion"),
-        ("secondary-alt-right", "nyris::FocusNextRegion"),
-        ("secondary-alt-left", "nyris::FocusPrevRegion"),
-        ("secondary-w", "nyris::CloseWindow"),
+    /// Table de la spec J1 §5.5 (mise à jour par la spec J2 §5.7 point 7) : (macOS, Linux, Windows,
+    /// action, contexte) ; `""` : pas de raccourci sur cet OS.
+    const SPEC: &[(&str, &str, &str, &str, Option<&str>)] = &[
+        (
+            "cmd-shift-p",
+            "ctrl-shift-p",
+            "ctrl-shift-p",
+            "nyris::OpenPalette",
+            None,
+        ),
+        (
+            "cmd-k",
+            "ctrl-shift-k",
+            "ctrl-shift-k",
+            "nyris::OpenPalette",
+            None,
+        ),
+        ("cmd-,", "ctrl-,", "ctrl-,", "nyris::OpenSettings", None),
+        (
+            "cmd-shift-,",
+            "ctrl-shift-,",
+            "ctrl-shift-,",
+            "nyris::OpenKeybindings",
+            None,
+        ),
+        (
+            "cmd-b",
+            "ctrl-shift-b",
+            "ctrl-shift-b",
+            "nyris::ToggleSidebar",
+            None,
+        ),
+        ("f6", "f6", "f6", "nyris::FocusNextRegion", None),
+        (
+            "shift-f6",
+            "shift-f6",
+            "shift-f6",
+            "nyris::FocusPrevRegion",
+            None,
+        ),
+        (
+            "cmd-alt-right",
+            "ctrl-alt-right",
+            "ctrl-alt-right",
+            "nyris::FocusNextRegion",
+            None,
+        ),
+        (
+            "cmd-alt-left",
+            "ctrl-alt-left",
+            "ctrl-alt-left",
+            "nyris::FocusPrevRegion",
+            None,
+        ),
+        (
+            "cmd-w",
+            "ctrl-shift-w",
+            "ctrl-shift-w",
+            "nyris::CloseWindow",
+            None,
+        ),
+        ("cmd-q", "ctrl-shift-q", "alt-f4", "nyris::Quit", None),
+        // Le terminal les reçoit : ni focus suivant (`Root`), ni menu contextuel, ni copie.
+        ("tab", "tab", "tab", "zed::NoAction", Some("Terminal")),
+        (
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "zed::NoAction",
+            Some("Terminal"),
+        ),
+        (
+            "shift-f10",
+            "shift-f10",
+            "shift-f10",
+            "zed::NoAction",
+            Some("Terminal"),
+        ),
+        ("", "ctrl-c", "ctrl-c", "zed::NoAction", Some("Terminal")),
     ];
-
-    fn quit_key(os: Os) -> &'static str {
-        match os {
-            Os::MacOs => "cmd-q",
-            Os::Linux => "ctrl-q",
-            Os::Windows => "alt-f4",
-        }
-    }
 
     #[test]
     fn defaults_cover_spec_table() {
-        for os in ALL {
-            let secondary = if os == Os::MacOs { "cmd" } else { "ctrl" };
-            let mut expected: Vec<(String, &str)> = SPEC
+        for (i, os) in ALL.into_iter().enumerate() {
+            let mut expected: Vec<(&str, &str, Option<&str>)> = SPEC
                 .iter()
-                .map(|(keys, action)| (keys.replace("secondary", secondary), *action))
+                .map(|row| ([row.0, row.1, row.2][i], row.3, row.4))
+                .filter(|(keys, ..)| !keys.is_empty())
                 .collect();
-            expected.push((quit_key(os).to_string(), "nyris::Quit"));
             expected.sort();
-
-            let mut actual: Vec<(String, &str)> = default_bindings(os)
+            let bindings = default_bindings(os);
+            let mut actual: Vec<(&str, &str, Option<&str>)> = bindings
                 .iter()
-                .map(|(keys, action, context)| {
-                    assert_eq!(*context, None, "{keys} : défaut global attendu");
-                    (keys.to_string(), action.name())
-                })
+                .map(|(keys, action, context)| (*keys, action.name(), *context))
                 .collect();
             actual.sort();
             assert_eq!(actual, expected, "{os:?}");

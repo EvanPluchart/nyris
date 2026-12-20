@@ -6,9 +6,10 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ContentMask, Element, ElementId, Entity, Font, FontStyle, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, ShapedLine, SharedString,
-    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, outline, point,
+    App, Bounds, ClipboardItem, ContentMask, Element, ElementId, ElementInputHandler, Entity, Font,
+    FontStyle, FontWeight, GlobalElementId, Hsla, InputHandler, InspectorElementId, LayoutId,
+    Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign,
+    TextInputConfiguration, TextRun, UTF16Selection, UnderlineStyle, Window, fill, outline, point,
     px, relative, size,
 };
 use nyris_protocol::term::{cells, modes};
@@ -146,6 +147,8 @@ pub struct Cursor {
 
 pub struct Prepaint {
     bg: Hsla,
+    /// Pré-édition de l'IME, au curseur.
+    preedit: Option<(Point<Pixels>, ShapedLine)>,
     /// Origine de la première cellule, taille d'une cellule.
     origin: gpui::Point<Pixels>,
     cell: gpui::Size<Pixels>,
@@ -202,6 +205,11 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let focus = self.view.read(cx).focus_handle().clone();
+        let handler = TerminalInputHandler {
+            inner: ElementInputHandler::new(bounds, self.view.clone()),
+        };
+        window.handle_input(&focus, handler, cx);
         window.paint_quad(fill(bounds, p.bg));
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (i, (line, bgs)) in p.lines.iter().enumerate() {
@@ -226,6 +234,12 @@ impl Element for TerminalElement {
             }
             if let Some(c) = &p.cursor {
                 paint_cursor(c, p.cell.height, window, cx);
+            }
+            if let Some((origin, line)) = &p.preedit {
+                let back = Bounds::new(*origin, size(line.width, p.cell.height));
+                window.paint_quad(fill(back, p.bg));
+                line.paint(*origin, p.cell.height, TextAlign::Left, None, window, cx)
+                    .ok();
             }
         });
     }
@@ -309,6 +323,25 @@ impl TerminalView {
 
         let origin = bounds.origin + point(px(pad.0), px(pad.1));
         let cursor = self.cursor(visible, &look, font_size, origin, window);
+        let preedit = self.marked.as_ref().map(|text| {
+            let run = TextRun {
+                len: text.len(),
+                font: self.font.clone(),
+                color: hsla(self.palette.fg),
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: None,
+                    wavy: false,
+                }),
+                strikethrough: None,
+            };
+            let line =
+                window
+                    .text_system()
+                    .shape_line(text.clone().into(), font_size, &[run], None);
+            (self.cursor_cell(bounds).origin, line)
+        });
         self.line_cache = cache;
         #[cfg(test)]
         {
@@ -322,11 +355,26 @@ impl TerminalView {
         }
         Prepaint {
             bg: hsla(bg),
+            preedit,
             origin,
             cell: size(m.width, m.height),
             lines,
             cursor,
         }
+    }
+
+    /// Cellule du curseur, en coordonnées de la fenêtre (`bounds` : celles de l'élément).
+    pub(super) fn cursor_cell(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let m = self.metrics;
+        let (pad_x, pad_y) = self.settings.padding;
+        let row = self.model.cursor.line as usize + self.model.display_offset;
+        let col = self.model.cursor.col as usize;
+        let origin = bounds.origin
+            + point(
+                px(pad_x) + m.width * col as f32,
+                px(pad_y) + m.height * row as f32,
+            );
+        Bounds::new(origin, size(m.width, m.height))
     }
 
     fn cursor(
@@ -388,5 +436,147 @@ impl TerminalView {
             color: hsla(color),
             text,
         })
+    }
+}
+
+/// Gestionnaire de texte du terminal : celui de gpui, sauf l'appui long de macOS, coupé pour qu'une
+/// touche maintenue se répète (vim) au lieu d'ouvrir le menu d'accents.
+pub struct TerminalInputHandler {
+    pub inner: ElementInputHandler<TerminalView>,
+}
+
+impl InputHandler for TerminalInputHandler {
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled_input: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        self.inner
+            .selected_text_range(ignore_disabled_input, window, cx)
+    }
+
+    fn marked_text_range(&mut self, window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        self.inner.marked_text_range(window, cx)
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<String> {
+        self.inner
+            .text_for_range(range_utf16, adjusted_range, window, cx)
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        replacement_range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner
+            .replace_text_in_range(replacement_range, text, window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.replace_and_mark_text_in_range(
+            range_utf16,
+            new_text,
+            new_selected_range,
+            window,
+            cx,
+        );
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        self.inner.unmark_text(window, cx);
+    }
+
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {
+        self.inner.paste(item, window, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        self.inner.bounds_for_range(range_utf16, window, cx)
+    }
+
+    fn selection_bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<Bounds<Pixels>> {
+        self.inner
+            .selection_bounds_for_range(range_utf16, window, cx)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<usize> {
+        self.inner.character_index_for_point(point, window, cx)
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.set_selected_text_range(range_utf16, window, cx);
+    }
+
+    fn element_bounds(&mut self, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
+        self.inner.element_bounds(window, cx)
+    }
+
+    fn text_length_utf16(&mut self, window: &mut Window, cx: &mut App) -> Option<usize> {
+        self.inner.text_length_utf16(window, cx)
+    }
+
+    fn apple_press_and_hold_enabled(&mut self) -> bool {
+        false
+    }
+
+    fn accepts_text_input(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.inner.accepts_text_input(window, cx)
+    }
+
+    fn text_input_editable_range(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Range<usize>> {
+        self.inner.text_input_editable_range(window, cx)
+    }
+
+    fn prefers_ime_for_printable_keys(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.inner.prefers_ime_for_printable_keys(window, cx)
+    }
+
+    fn text_input_configuration(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> TextInputConfiguration {
+        self.inner.text_input_configuration(window, cx)
     }
 }

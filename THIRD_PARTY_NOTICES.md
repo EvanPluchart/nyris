@@ -81,6 +81,11 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `src/shared/terminal-themes/defaults.ts` (même commit), recopiées à l'octet près ; seuils de
   contraste minimal automatique (3 sur fond sombre, 4,5 sur fond clair) d'après
   `terminal-contrast-correction.ts`.
+- Valeurs de touches sous macOS, dans `crates/nyris-app/src/terminal/keys.rs` : Option-Gauche /
+  Option-Droite → `\eb` / `\ef` et ⌘-Gauche / ⌘-Droite → `\x01` / `\x05`, d'après
+  `terminal-shortcut-policy.ts` et `terminal-command-arrow.ts` de
+  `src/renderer/src/components/terminal-pane/input/keyboard/` (même commit) ; valeurs seulement, code
+  écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

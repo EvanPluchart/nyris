@@ -2,11 +2,13 @@
 //! thème de l'app et bandeau de sortie.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, FocusHandle, Font, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, Styled, Subscription, Task, Window, div, font,
+    App, Bounds, Context, EntityInputHandler, FocusHandle, Font, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render, Styled, Subscription, Task,
+    UTF16Selection, Window, div, font,
 };
 use gpui_kit::component::{ActiveTheme, Theme};
 use nyris_protocol::term::modes;
@@ -14,6 +16,7 @@ use nyris_protocol::v1;
 use nyris_runtime::client::TerminalUpdate;
 
 use super::element::{LineInput, TerminalElement};
+use super::keys::{KeyEncodeCtx, encode};
 use super::link::{INBOUND_CAPACITY, Inbound, Link, Outbound};
 use super::metrics::{CellMetrics, cell_metrics, pick_family};
 use super::model::ScreenModel;
@@ -44,6 +47,11 @@ pub struct TerminalView {
     resize_timer: Option<Task<()>>,
     pub(super) blink_on: bool,
     blink_task: Option<Task<()>>,
+    /// Pré-édition de l'IME (touche morte, composition) : affichée au curseur, jamais envoyée.
+    pub(super) marked: Option<String>,
+    /// Relance demandée, pas encore acceptée : Entrée va au shell (derrière la relance, dans la
+    /// file), pas en seconde relance.
+    relaunching: bool,
     _subscriptions: Vec<Subscription>,
     _inbound: Task<()>,
     #[cfg(test)]
@@ -150,6 +158,8 @@ impl TerminalView {
             resize_timer: None,
             blink_on: true,
             blink_task: None,
+            marked: None,
+            relaunching: false,
             _subscriptions: subscriptions,
             _inbound: inbound,
             #[cfg(test)]
@@ -173,6 +183,7 @@ impl TerminalView {
 
     pub fn set_exited(&mut self, code: Option<i32>, cx: &mut Context<Self>) {
         self.model.set_exited(code);
+        self.relaunching = false;
         cx.notify();
     }
 
@@ -222,7 +233,58 @@ impl TerminalView {
             }
             Inbound::Reattaching => tracing::debug!("{} : réattache", self.terminal_id),
             Inbound::Forgotten => tracing::info!("{} : oublié du démon", self.terminal_id),
-            Inbound::Relaunched => self.model.exited = None,
+            Inbound::Relaunched => {
+                self.model.exited = None;
+                self.relaunching = false;
+            }
+            Inbound::RelaunchFailed => self.relaunching = false,
+        }
+    }
+
+    /// Touches encodées pour le shell (propagation arrêtée : ni le texte ni l'IME ne la reçoivent
+    /// une seconde fois) ; le reste continue vers le gestionnaire de texte.
+    fn key_down(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // Composition en cours : l'IME décide. AltGr (Windows) : un caractère, pas Ctrl+Alt.
+        if self.marked.is_some() || e.prefer_character_input {
+            return;
+        }
+        let ks = &e.keystroke;
+        let m = ks.modifiers;
+        if ks.key == "enter" && self.model.exited.is_some() && !self.relaunching {
+            self.relaunching = true;
+            self.out(Outbound::Relaunch);
+            cx.stop_propagation();
+            return;
+        }
+        if m.shift && !(m.control || m.alt || m.platform) {
+            let page = i32::from(self.model.lines.max(1));
+            let fetch = match ks.key.as_str() {
+                "pageup" => Some(self.model.scroll_lines(page)),
+                "pagedown" => Some(self.model.scroll_lines(-page)),
+                "home" => Some(self.model.scroll_lines(i32::MAX)),
+                "end" => {
+                    self.model.scroll_to_bottom();
+                    Some(None)
+                }
+                _ => None,
+            };
+            if let Some(fetch) = fetch {
+                if let Some(fetch) = fetch {
+                    self.out(Outbound::Scrollback(fetch));
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        let ctx = KeyEncodeCtx {
+            app_cursor: self.model.modes & modes::APP_CURSOR != 0,
+            option_as_alt: self.settings.option_as_alt,
+            macos: cfg!(target_os = "macos"),
+        };
+        if let Some(bytes) = encode(ks, &ctx) {
+            self.send(bytes, cx);
+            cx.stop_propagation();
         }
     }
 
@@ -336,6 +398,92 @@ impl TerminalView {
     }
 }
 
+/// Texte de l'IME : seule la pré-édition existe (le terminal n'a pas de document à éditer).
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let units: Vec<u16> = self.marked.as_deref()?.encode_utf16().collect();
+        let end = range.end.min(units.len());
+        let range = range.start.min(end)..end;
+        *adjusted_range = Some(range.clone());
+        Some(String::from_utf16_lossy(&units[range]))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.marked.as_ref().map_or(0, |m| m.encode_utf16().count());
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.as_ref().map(|m| 0..m.encode_utf16().count())
+    }
+
+    /// Pré-édition abandonnée, pas envoyée : un `insertText` qui suivrait la doublerait.
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = None;
+        if !text.is_empty() {
+            self.send(text.as_bytes().to_vec(), cx);
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        new_text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = (!new_text.is_empty()).then(|| new_text.to_owned());
+        cx.notify();
+    }
+
+    /// Cellule du curseur : la fenêtre de candidats de l'IME s'y place.
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(self.cursor_cell(element_bounds))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 fn banner_text(code: Option<i32>) -> String {
     match code {
         Some(code) => format!("[processus terminé (code {code})] — Entrée pour relancer"),
@@ -358,6 +506,7 @@ impl Render for TerminalView {
         div()
             .key_context("Terminal")
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::key_down))
             .size_full()
             .flex()
             .flex_col()
@@ -368,11 +517,13 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
+    use gpui_kit::component::Root;
     use nyris_ui::ThemeChoice;
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
+    use crate::keymap::Os;
     use crate::terminal::element::hsla;
     use crate::terminal::link::test_link;
     use crate::terminal::theme::{ONE_DARK, TANGO_LIGHT};
@@ -631,5 +782,202 @@ mod tests {
             banner_text(None),
             "[processus terminé] — Entrée pour relancer"
         );
+    }
+
+    /// Vue focalisée dans une fenêtre à `Root` (gpui-kit), défauts de l'OS installés.
+    fn rooted(cx: &mut TestAppContext) -> Setup<'_> {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            nyris_ui::init(cx, ThemeChoice::Dark, &dir.path().join("themes"));
+            crate::keymap::install_defaults(cx);
+        });
+        let (link, out, inbound) = test_link();
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let v = cx.new(|cx| {
+                TerminalView::with_metrics(
+                    "t1".into(),
+                    link,
+                    &TerminalSettings::default(),
+                    gpui::font("JetBrains Mono"),
+                    CellMetrics::FALLBACK,
+                    window,
+                    cx,
+                )
+            });
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        cx.simulate_resize(size(px(800.), px(600.)));
+        let mut s = Setup {
+            view: view.unwrap(),
+            out,
+            inbound,
+            cx,
+        };
+        s.feed(snapshot(10, 3, &[], 0));
+        s.focus();
+        s.sent();
+        s
+    }
+
+    impl Setup<'_> {
+        /// Octets envoyés au shell, requête par requête.
+        fn inputs(&mut self) -> Vec<Vec<u8>> {
+            self.sent()
+                .into_iter()
+                .filter_map(|m| match m {
+                    Outbound::Input(bytes) => Some(bytes),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn keys(&mut self, keys: &str) -> Vec<Vec<u8>> {
+            self.cx.simulate_keystrokes(keys);
+            frame(self.cx);
+            self.inputs()
+        }
+    }
+
+    fn bytes(chunks: &[&[u8]]) -> Vec<Vec<u8>> {
+        chunks.iter().map(|c| c.to_vec()).collect()
+    }
+
+    /// Tab et Maj-Tab de `Root` (focus suivant) masqués : ils vont au shell, une fois chacun.
+    #[gpui::test]
+    fn tab_and_shift_tab_reach_the_shell(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        assert_eq!(s.keys("tab shift-tab"), bytes(&[b"\t", b"\x1b[Z"]));
+        let focus = s.view.read_with(s.cx, |v, _| v.focus_handle.clone());
+        s.cx.update(|window, _| assert!(focus.is_focused(window), "focus gardé"));
+        // Maj-F10 n'ouvre pas le menu contextuel : il part au shell.
+        assert_eq!(s.keys("shift-f10"), bytes(&[b"\x1b[21;2~"]));
+    }
+
+    /// Entrée et Échap : par l'écouteur de touches seulement, jamais aussi par le texte.
+    #[gpui::test]
+    fn enter_and_escape_sent_once(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        assert_eq!(s.keys("enter escape"), bytes(&[b"\r", b"\x1b"]));
+    }
+
+    /// Caractère accentué : par le gestionnaire de texte seulement, une fois.
+    #[gpui::test]
+    fn printable_key_sent_once(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.cx.simulate_input("é");
+        frame(s.cx);
+        assert_eq!(s.inputs(), bytes(&["é".as_bytes()]));
+        assert_eq!(s.keys("space"), bytes(&[b" "]));
+    }
+
+    /// Touche morte AZERTY : `^` en pré-édition (rien envoyé), puis `ê` composé, envoyé seul.
+    #[gpui::test]
+    fn dead_key_composes_once(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.view.update_in(s.cx, |v, window, cx| {
+            v.replace_and_mark_text_in_range(None, "^", None, window, cx);
+            assert_eq!(v.marked_text_range(window, cx), Some(0..1));
+        });
+        frame(s.cx);
+        assert!(s.inputs().is_empty(), "pré-édition : rien envoyé");
+        s.view.update_in(s.cx, |v, window, cx| {
+            v.replace_text_in_range(None, "ê", window, cx);
+            assert_eq!(v.marked_text_range(window, cx), None);
+        });
+        frame(s.cx);
+        assert_eq!(s.inputs(), bytes(&["ê".as_bytes()]));
+    }
+
+    /// Pendant une composition, les touches sont à l'IME (Retour arrière efface la pré-édition).
+    #[gpui::test]
+    fn keys_during_composition_go_to_ime(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.view.update_in(s.cx, |v, window, cx| {
+            v.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
+        });
+        frame(s.cx);
+        assert!(s.keys("backspace left").is_empty());
+    }
+
+    /// ⌘K (Ctrl+Maj+K sous Linux et Windows) ouvre la palette sans octet ; Ctrl+K va au shell.
+    #[gpui::test]
+    fn app_shortcut_wins_over_terminal(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = opened.clone();
+        s.cx.update(|_, cx| {
+            cx.on_action(move |_: &crate::commands::OpenPalette, _| count.set(count.get() + 1));
+        });
+        assert!(s.keys(&crate::keymap::app_key("k")).is_empty());
+        assert_eq!(opened.get(), 1, "palette");
+        // Défauts Linux et Windows liés en plus : Ctrl+Maj+K à l'app, Ctrl+K au terminal.
+        for os in [Os::Linux, Os::Windows] {
+            s.cx.update(|_, cx| crate::keymap::install_defaults_for(os, cx));
+            assert!(s.keys("ctrl-shift-k").is_empty(), "{os:?}");
+            assert_eq!(s.keys("ctrl-k"), bytes(&[b"\x0b"]), "{os:?}");
+        }
+        assert_eq!(opened.get(), 3);
+    }
+
+    #[gpui::test]
+    fn ctrl_c_reaches_shell(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        assert_eq!(s.keys("ctrl-c"), bytes(&[b"\x03"]));
+    }
+
+    /// Entrée sur le bandeau relance, une fois ; ce qui est tapé ensuite part après la relance
+    /// (dans l'ordre de la file), Entrée comprise.
+    #[gpui::test]
+    fn enter_relaunches_exited_pane(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.view.update(s.cx, |v, cx| v.set_exited(Some(1), cx));
+        frame(s.cx);
+        s.cx.simulate_keystrokes("enter");
+        frame(s.cx);
+        assert_eq!(s.sent(), vec![Outbound::Relaunch]);
+        s.cx.simulate_input("ls");
+        assert_eq!(
+            s.keys("enter"),
+            bytes(&[b"l", b"s", b"\r"]),
+            "pas de 2e relance"
+        );
+        s.feed(Inbound::Relaunched);
+        assert!(s.cx.debug_bounds("exit-banner").is_none());
+        assert_eq!(s.keys("enter"), bytes(&[b"\r"]));
+        // Relance refusée : le bandeau reste, Entrée la redemande.
+        s.view.update(s.cx, |v, cx| v.set_exited(None, cx));
+        s.cx.simulate_keystrokes("enter");
+        s.feed(Inbound::RelaunchFailed);
+        s.sent();
+        s.cx.simulate_keystrokes("enter");
+        frame(s.cx);
+        assert_eq!(s.sent(), vec![Outbound::Relaunch]);
+    }
+
+    /// Maj-Page préc. / Page suiv. / Début / Fin défilent la vue, rien ne part au shell.
+    #[gpui::test]
+    fn shift_page_keys_scroll_locally(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        assert!(
+            s.keys("shift-pageup shift-pagedown shift-home shift-end")
+                .is_empty()
+        );
+        assert_eq!(s.keys("pageup"), bytes(&[b"\x1b[5~"]));
+    }
+
+    /// Touche maintenue : répétée (vim), pas le menu d'accents de macOS.
+    #[gpui::test]
+    fn held_key_repeats(cx: &mut TestAppContext) {
+        let s = rooted(cx);
+        let view = s.view.clone();
+        let mut handler = super::super::element::TerminalInputHandler {
+            inner: gpui::ElementInputHandler::new(Default::default(), view),
+        };
+        assert!(!gpui::InputHandler::apple_press_and_hold_enabled(
+            &mut handler
+        ));
     }
 }

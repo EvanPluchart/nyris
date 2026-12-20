@@ -1072,9 +1072,18 @@ impl Terminals {
         op: Option<Op>,
     ) -> Result<(), v1::Error> {
         let term = self.get(id).ok_or_else(|| not_found(id))?;
+        let (exited, reborning) = {
+            let meta = term.meta();
+            (meta.exit.is_some(), meta.reborning)
+        };
         // Plus de PTY pour la recevoir : la frappe serait perdue sans le dire.
-        if op.is_some() && term.meta().exit.is_some() {
+        if op.is_some() && exited {
             return Err(error("exited", format!("terminal {id} sorti")));
+        }
+        // Relance acceptée, nouveau PTY pas encore lancé : la frappe attend (le client renvoie le
+        // même morceau après `busy`), au lieu de partir vers un PTY qui n'existe pas.
+        if op.is_some() && reborning {
+            return Err(error("busy", format!("terminal {id} en cours de relance")));
         }
         // Places prises avant tout changement : une file pleine ne laisse rien à moitié fait.
         let input = match &op {

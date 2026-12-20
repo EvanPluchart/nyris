@@ -457,7 +457,7 @@ mod tests {
 
     use super::*;
     use crate::commands::commands;
-    use crate::keymap::{install_defaults, load_keymap};
+    use crate::keymap::{app_key, install_defaults, load_keymap};
     use crate::menus::AppSettings;
     use crate::settings::Settings;
 
@@ -549,7 +549,7 @@ mod tests {
     fn hints_show_the_default_shortcuts(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
         let expected = Hints {
-            palette: Some(shown("secondary-k", cx)),
+            palette: Some(shown(&app_key("k"), cx)),
             settings: Some(shown("secondary-,", cx)),
         };
         assert_eq!(hints(&shell, cx), expected);
@@ -579,10 +579,9 @@ mod tests {
     /// son libellé ; l'autre reste.
     #[gpui::test]
     fn hints_hide_a_command_without_shortcut(cx: &mut TestAppContext) {
-        let (shell, cx) = setup(
-            cx,
-            r#"[{"bindings":{"secondary-k":null,"secondary-shift-p":null}}]"#,
-        );
+        let keymap = r#"[{"bindings":{"secondary-k":null,"secondary-shift-p":null}}]"#
+            .replace("secondary-k", &app_key("k"));
+        let (shell, cx) = setup(cx, &keymap);
         let found = hints(&shell, cx);
         assert_eq!(found.palette, None);
         assert_eq!(found.settings, Some(shown("secondary-,", cx)));
@@ -637,13 +636,13 @@ mod tests {
         cx.simulate_keystrokes("f6");
         frame(cx);
         assert_eq!(focused_region(&shell, cx), Some(Region::Sidebar));
-        cx.simulate_keystrokes("secondary-b");
+        cx.simulate_keystrokes(&app_key("b"));
         frame(cx);
         assert_eq!(focused_region(&shell, cx), Some(Region::Main));
         cx.simulate_keystrokes("f6 f6");
         frame(cx);
         assert_eq!(focused_region(&shell, cx), Some(Region::Main));
-        cx.simulate_keystrokes("secondary-b f6 f6");
+        cx.simulate_keystrokes(&format!("{} f6 f6", app_key("b")));
         frame(cx);
         assert_eq!(focused_region(&shell, cx), Some(Region::Sidebar));
     }
