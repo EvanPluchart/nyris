@@ -274,7 +274,7 @@ impl TerminalElement {
         let (view, hb) = (self.view.clone(), hitbox.clone());
         window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hb.is_hovered(window) {
-                view.update(cx, |v, cx| v.mouse_down(e, origin, window, cx));
+                view.update(cx, |v, cx| v.mouse_down(e, origin, cx));
             }
         });
         let (view, hb) = (self.view.clone(), hitbox.clone());

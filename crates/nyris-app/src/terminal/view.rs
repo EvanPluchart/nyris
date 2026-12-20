@@ -442,6 +442,15 @@ impl TerminalView {
         .1
     }
 
+    /// Clic n'importe où dans le panneau (grille ou bandeau), avant tout autre écouteur : il prend
+    /// le focus et l'espace de travail l'apprend.
+    fn click_focus(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            self.focus_handle.focus(window, cx);
+            cx.emit(TerminalEvent::Focused);
+        }
+    }
+
     /// Le programme reçoit la souris (Maj la garde pour la sélection locale).
     pub(super) fn mouse_reported(&self, mods: gpui::Modifiers) -> bool {
         mouse_mode(self.model.modes) != MouseMode::Off && !mods.shift
@@ -479,19 +488,14 @@ impl TerminalView {
         }
     }
 
-    /// Clic dans la grille : focus du panneau (l'espace de travail l'apprend), puis rapport au
-    /// programme ou sélection locale (1 clic simple, Alt bloc, 2 clics mot, 3 clics ligne, Maj étend).
+    /// Clic dans la grille (le focus est pris avant, par `click_focus`) : rapport au programme ou
+    /// sélection locale (1 clic simple, Alt bloc, 2 clics mot, 3 clics ligne, Maj étend).
     pub(super) fn mouse_down(
         &mut self,
         e: &MouseDownEvent,
         origin: Point<Pixels>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_handle.is_focused(window) {
-            self.focus_handle.focus(window, cx);
-            cx.emit(TerminalEvent::Focused);
-        }
         let cell = self.mouse_cell(e.position, origin);
         if self.mouse_reported(e.modifiers) {
             let b = match e.button {
@@ -737,6 +741,7 @@ impl Render for TerminalView {
         div()
             .key_context("Terminal")
             .track_focus(&self.focus_handle)
+            .capture_any_mouse_down(cx.listener(Self::click_focus))
             .on_key_down(cx.listener(Self::key_down))
             .size_full()
             .flex()
@@ -1384,7 +1389,8 @@ mod tests {
         assert!(s.inputs().is_empty());
     }
 
-    /// Clic sur un panneau sans focus : focus pris, l'espace de travail l'apprend, une fois.
+    /// Clic sur un panneau sans focus (grille ou bandeau) : focus pris, l'espace de travail
+    /// l'apprend, une fois par prise de focus.
     #[gpui::test]
     fn click_focuses_and_tells_workspace(cx: &mut TestAppContext) {
         let mut s = setup(cx);
@@ -1398,11 +1404,23 @@ mod tests {
             })
             .detach();
         });
-        s.cx.simulate_click(at(0, 0), gpui::Modifiers::default());
-        s.cx.simulate_click(at(1, 0), gpui::Modifiers::default());
         let focus = s.view.read_with(s.cx, |v, _| v.focus_handle.clone());
+        // Sur le bandeau de sortie (hors de la grille) : Entrée doit ensuite relancer ce panneau.
+        s.view.update(s.cx, |v, cx| v.set_exited(Some(1), cx));
+        frame(s.cx);
+        let banner = s.cx.debug_bounds("exit-banner").expect("bandeau");
+        s.cx.simulate_click(banner.center(), gpui::Modifiers::default());
         s.cx.update(|window, _| assert!(focus.is_focused(window)));
         assert_eq!(*events.borrow(), [TerminalEvent::Focused]);
+        // Sur la grille, après une perte de focus : un de plus ; déjà focalisé : rien.
+        s.cx.update(|window, cx| window.blur(cx));
+        s.cx.simulate_click(at(0, 0), gpui::Modifiers::default());
+        s.cx.simulate_click(at(1, 0), gpui::Modifiers::default());
+        s.cx.update(|window, _| assert!(focus.is_focused(window)));
+        assert_eq!(
+            *events.borrow(),
+            [TerminalEvent::Focused, TerminalEvent::Focused]
+        );
     }
 
     /// Écran alternatif et `ALTERNATE_SCROLL` : la molette devient des flèches (`\eOB` en mode
