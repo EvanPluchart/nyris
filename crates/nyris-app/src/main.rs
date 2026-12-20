@@ -10,6 +10,7 @@ mod regions;
 mod settings;
 mod settings_window;
 mod shell;
+mod terminal;
 
 use std::process::ExitCode;
 
