@@ -690,6 +690,7 @@ impl Terminals {
         for term in reborn {
             self.reborn(term);
         }
+        let mut kills = Vec::new();
         for pty in ptys {
             if pty.exited {
                 // Connu : son `Exit` est déjà en file (l'hôte l'envoie avant de répondre à `List`),
@@ -719,9 +720,22 @@ impl Terminals {
                 meta.kill_requested
             };
             // `kill` accepté pendant une relance dont la réponse s'est perdue avec la connexion.
-            if kill && let Err(e) = client.kill(&pty.pty_id, 0).await {
-                tracing::warn!(pty_id = pty.pty_id, error = %e, "kill en attente non envoyé");
+            if kill {
+                kills.push(pty.pty_id.clone());
             }
+        }
+        // Hors de `follow` : sa réponse arrive derrière le rejeu des octets, que seul `follow` lit.
+        let host = self.host.borrow().clone();
+        if let Some(host) = host
+            && !kills.is_empty()
+        {
+            tokio::spawn(async move {
+                for id in kills {
+                    if let Err(e) = host.kill(&id, 0).await {
+                        tracing::warn!(pty_id = id, error = %e, "kill en attente non envoyé");
+                    }
+                }
+            });
         }
     }
 
@@ -776,7 +790,7 @@ impl Terminals {
         req: v1::TerminalCreate,
     ) -> Result<String, v1::Error> {
         // Attentes d'abord : rien n'est encore créé si le demandeur part pendant l'une d'elles.
-        // Ensemble : 5 s au plus, sous le délai du CLI (10 s).
+        // Ensemble : 5 s, 10 s au pire (connexion tombée pendant l'attente), le délai du CLI.
         let ((argv, env), client) = tokio::join!(self.command(req.argv, req.env), self.wait_host());
         client?;
         // Connexion du moment : celle d'avant l'attente a pu tomber entre-temps.
@@ -1082,8 +1096,14 @@ impl Terminals {
         };
         // Signal non parti : une sortie venue plus tard ne doit pas oublier le terminal. Sauf si une
         // relance a commencé entre-temps : un autre `kill` lui a confié la demande.
-        if killed.is_err() {
+        if let Err(e) = &killed {
             let mut meta = term.meta();
+            // Aucun PTY derrière (relance refusée, différée) : rien à signaler, oublié tout de suite.
+            if meta.pid == 0 && !meta.reborning && e.message.starts_with("not_found") {
+                drop(meta);
+                self.forget(id);
+                return Ok(());
+            }
             if !meta.reborning {
                 meta.kill_requested = false;
             }
