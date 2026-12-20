@@ -92,7 +92,7 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
 - Sensibilités de la molette, dans `crates/nyris-app/src/terminal/view.rs` : 1,15 ligne par cran, 5
   avec Alt, 1 quand le programme reçoit la molette, d'après `terminalScrollSensitivity`,
   `terminalFastScrollSensitivity` et `terminalTuiScrollSensitivity` de
-  `default-global-settings.ts` (même commit) ; valeurs seulement.
+  `src/shared/settings/default-global-settings.ts` (même commit) ; valeurs seulement.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

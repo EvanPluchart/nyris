@@ -100,6 +100,10 @@ impl ScrollAccumulator {
         if cell_h <= 0.0 || !delta_px.is_finite() {
             return 0;
         }
+        // Sens inversé : le reste de l'autre sens ne retarde pas le premier cran.
+        if delta_px != 0.0 && self.rest != 0.0 && (delta_px > 0.0) != (self.rest > 0.0) {
+            self.rest = 0.0;
+        }
         self.rest += delta_px / cell_h * sensitivity;
         let n = self.rest.trunc();
         self.rest -= n;
@@ -236,6 +240,10 @@ mod tests {
         let mut acc = ScrollAccumulator::default();
         assert_eq!(acc.lines(-17.0, 17.0, 5.0), -5);
         assert_eq!(acc.lines(1.0, 0.0, 1.0), 0);
+        // Sens inversé : reste oublié (sinon 0,9 - 1 = -0,1 → 0).
+        let mut acc = ScrollAccumulator::default();
+        assert_eq!(acc.lines(0.9 * 17.0, 17.0, 1.0), 0);
+        assert_eq!(acc.lines(-17.0, 17.0, 1.0), -1);
     }
 
     #[test]

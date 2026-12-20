@@ -34,6 +34,46 @@ pub struct LineInput {
     pub text: SharedString,
     pub runs: Vec<TextRun>,
     pub bgs: Bgs,
+    /// Octet de début de chaque cellule dans `text`.
+    pub offsets: Vec<usize>,
+}
+
+impl LineInput {
+    /// Octets des colonnes `cols` (au-delà du texte : sa fin).
+    fn bytes(&self, cols: &Range<u16>) -> Range<usize> {
+        let at = |c: u16| {
+            self.offsets
+                .get(usize::from(c))
+                .copied()
+                .unwrap_or(self.text.len())
+        };
+        at(cols.start)..at(cols.end)
+    }
+}
+
+/// `runs` avec les octets `sel` recolorés en `color` (texte sélectionné).
+fn recolor(runs: &[TextRun], sel: Range<usize>, color: Hsla) -> Vec<TextRun> {
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    let mut pos = 0;
+    for run in runs {
+        let (start, end) = (pos, pos + run.len);
+        pos = end;
+        let cuts = [
+            start,
+            sel.start.clamp(start, end),
+            sel.end.clamp(start, end),
+            end,
+        ];
+        for w in cuts.windows(2).filter(|w| w[1] > w[0]) {
+            let mut part = run.clone();
+            part.len = w[1] - w[0];
+            if w[0] >= sel.start && w[1] <= sel.end {
+                part.color = color;
+            }
+            out.push(part);
+        }
+    }
+    out
 }
 
 /// Plages de colonnes et leur fond.
@@ -77,6 +117,7 @@ impl Look<'_> {
 
     fn line(&self, row: &v1::Row) -> LineInput {
         let mut text = String::new();
+        let mut offsets = Vec::new();
         let mut runs: Vec<TextRun> = Vec::new();
         let mut bgs = Bgs::new();
         let mut last: Option<CellStyle> = None;
@@ -85,6 +126,7 @@ impl Look<'_> {
             let style = self.style(cell);
             // Une entrée par cellule : `force_width` aligne alors chaque glyphe sur sa colonne.
             let s = if cell.width == 0 { " " } else { cell.text };
+            offsets.push(text.len());
             text.push_str(s);
             match runs.last_mut() {
                 Some(run) if last == Some(style) => run.len += s.len(),
@@ -103,6 +145,7 @@ impl Look<'_> {
             text: text.into(),
             runs,
             bgs,
+            offsets,
         }
     }
 
@@ -220,8 +263,6 @@ impl Element for TerminalElement {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (i, (line, bgs)) in p.lines.iter().enumerate() {
                 let y = p.origin.y + p.cell.height * i as f32;
-                // ponytail: sélection peinte en fond seulement, le texte garde ses couleurs
-                // (`selection_fg` des deux palettes = premier plan par défaut).
                 let selected = p.selection[i].clone().map(|r| (r, p.selection_bg));
                 for (range, color) in bgs.iter().chain(&selected) {
                     let x = p.origin.x + p.cell.width * f32::from(range.start);
@@ -357,6 +398,14 @@ impl TerminalView {
             bg,
             opts,
         };
+        let span = self.selection.as_ref().and_then(|s| s.span(&self.model));
+        let selection: Vec<Option<Range<u16>>> = (0..visible)
+            .map(|v| {
+                let line = v as i64 - self.model.display_offset as i64;
+                span.and_then(|s| s.columns(line, self.model.cols))
+            })
+            .collect();
+        let selection_fg = hsla(self.palette.selection_fg);
         let viewport = self.model.viewport();
         let empty = v1::Row::default();
         let mut lines = Vec::with_capacity(visible);
@@ -366,10 +415,14 @@ impl TerminalView {
                 old.remove(&rev)
                     .unwrap_or_else(|| look.line(row.unwrap_or(&empty)))
             });
+            // Texte sélectionné recoloré (lisible sur `selection_bg`), hors du cache.
+            let selected = selection[v]
+                .as_ref()
+                .map(|cols| recolor(&input.runs, input.bytes(cols), selection_fg));
             let shaped = window.text_system().shape_line(
                 input.text.clone(),
                 font_size,
-                &input.runs,
+                selected.as_deref().unwrap_or(&input.runs),
                 Some(m.width),
             );
             lines.push((shaped, input.bgs.clone()));
@@ -397,13 +450,6 @@ impl TerminalView {
             (self.cursor_cell(bounds).origin, line)
         });
         self.line_cache = cache;
-        let span = self.selection.as_ref().and_then(|s| s.span(&self.model));
-        let selection: Vec<Option<Range<u16>>> = (0..lines.len())
-            .map(|v| {
-                let line = v as i64 - self.model.display_offset as i64;
-                span.and_then(|s| s.columns(line, self.model.cols))
-            })
-            .collect();
         #[cfg(test)]
         {
             self.painted_selection = selection
@@ -653,5 +699,39 @@ impl InputHandler for TerminalInputHandler {
         cx: &mut App,
     ) -> TextInputConfiguration {
         self.inner.text_input_configuration(window, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(len: usize, color: Hsla) -> TextRun {
+        TextRun {
+            len,
+            font: gpui::font("JetBrains Mono"),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }
+    }
+
+    /// Octets 2..7 sélectionnés sur deux passages (3 + 6 octets) : coupés aux bords, recolorés dedans.
+    #[test]
+    fn recolor_splits_runs_at_selection() {
+        let (red, blue, sel) = (gpui::red(), gpui::blue(), gpui::green());
+        let got: Vec<(usize, Hsla)> = recolor(&[run(3, red), run(6, blue)], 2..7, sel)
+            .iter()
+            .map(|r| (r.len, r.color))
+            .collect();
+        assert_eq!(got, [(2, red), (1, sel), (4, sel), (2, blue)]);
+        // Colonnes au-delà du texte : jusqu'à sa fin.
+        let input = LineInput {
+            text: "aé b".into(),
+            offsets: vec![0, 1, 3, 4],
+            ..Default::default()
+        };
+        assert_eq!(input.bytes(&(1..9)), 1..5);
     }
 }

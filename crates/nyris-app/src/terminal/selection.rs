@@ -78,6 +78,11 @@ impl Selection {
         self.head = to;
     }
 
+    /// Point du glissé.
+    pub fn head(&self) -> GridPoint {
+        self.head
+    }
+
     /// `lines` lignes passées dans l'historique : la sélection les suit.
     pub fn shift(&mut self, lines: i64) {
         self.anchor.line -= lines;
@@ -91,7 +96,7 @@ impl Selection {
         let last_col = model.cols.saturating_sub(1);
         let (start, end) = match self.kind {
             SelectionKind::Simple if lo == hi => return None,
-            SelectionKind::Simple => (lo, hi),
+            SelectionKind::Simple => (wide_edge(model, lo, -1), wide_edge(model, hi, 1)),
             SelectionKind::Word => (word_edge(model, lo, -1), word_edge(model, hi, 1)),
             SelectionKind::Line => (
                 GridPoint {
@@ -134,6 +139,9 @@ impl Selection {
             return String::new();
         };
         let mut out = String::new();
+        // Début de la ligne logique en cours : les blancs de fin se coupent sans remonter au-delà
+        // (une ligne vide garde son saut de ligne).
+        let mut seg = 0;
         for line in span.start.line..=span.end.line {
             let Some(cols) = span.columns(line, model.cols) else {
                 continue;
@@ -154,9 +162,10 @@ impl Selection {
                 let missing = to.saturating_sub(cells.len().max(from));
                 out.extend(std::iter::repeat_n(' ', missing));
             } else {
-                out.truncate(out.trim_end().len());
+                out.truncate(seg + out[seg..].trim_end().len());
                 if !last {
                     out.push('\n');
+                    seg = out.len();
                 }
             }
         }
@@ -197,6 +206,27 @@ fn in_word(model: &ScreenModel, p: GridPoint) -> bool {
                 .next()
                 .is_some_and(|ch| !WORD_SEPARATORS.contains(ch))
     })
+}
+
+/// Bord d'une sélection simple posé sur une moitié de caractère large : étendu au caractère entier
+/// (`dir` -1 : début sur l'espacement ; +1 : fin sur le caractère).
+fn wide_edge(model: &ScreenModel, p: GridPoint, dir: i64) -> GridPoint {
+    let Some(row) = model.row_at(p.line) else {
+        return p;
+    };
+    let cells = cells(row);
+    let width = |col: u16| cells.get(usize::from(col)).map(|c| c.width);
+    match dir {
+        -1 if p.col > 0 && width(p.col) == Some(0) && width(p.col - 1) == Some(2) => GridPoint {
+            col: p.col - 1,
+            ..p
+        },
+        1 if width(p.col) == Some(2) => GridPoint {
+            col: p.col + 1,
+            ..p
+        },
+        _ => p,
+    }
 }
 
 /// Point voisin dans le sens de lecture (`dir` ±1), à travers les rangées repliées.
@@ -394,6 +424,50 @@ mod tests {
         let mut sel = Selection::new(p(0, 2), SelectionKind::Simple);
         sel.extend(p(-2, 5));
         assert_eq!(sel.text(&m), "vieux\nvieux\nécr");
+    }
+
+    /// Une ligne vide au milieu garde son saut de ligne (simple, ligne, bloc).
+    #[test]
+    fn blank_middle_row_kept() {
+        let m = model(10, &[("a", false), ("", false), ("b", false)], &[]);
+        let mut simple = Selection::new(p(0, 0), SelectionKind::Simple);
+        simple.extend(p(2, 0));
+        assert_eq!(simple.text(&m), "a\n\nb");
+        let mut line = Selection::new(p(0, 0), SelectionKind::Line);
+        line.extend(p(2, 0));
+        assert_eq!(line.text(&m), "a\n\nb");
+        let m = model(10, &[("x  1", false), ("y", false), ("z  3", false)], &[]);
+        let mut block = Selection::new(p(0, 3), SelectionKind::Block);
+        block.extend(p(2, 3));
+        assert_eq!(block.text(&m), "1\n\n3");
+    }
+
+    /// Bord sur la moitié d'un caractère large : le caractère entier, peint et copié.
+    #[test]
+    fn simple_selection_snaps_to_wide_chars() {
+        let wide = v1::Row {
+            runs: vec![v1::StyleRun {
+                text: "a日 本 b".into(),
+                widths: vec![0, 1, 2, 1, 2, 0],
+                ..Default::default()
+            }],
+            wrapped: false,
+        };
+        let mut m = model(10, &[("", false)], &[]);
+        m.apply_frame(&v1::Frame {
+            cols: 10,
+            lines: 1,
+            rows: vec![v1::FrameRow {
+                index: 0,
+                row: Some(wide),
+            }],
+            ..Default::default()
+        });
+        // Du milieu de 日 (espacement, col 2) au début de 本 (col 3) : 日本, colonnes 1..5.
+        let mut sel = Selection::new(p(0, 2), SelectionKind::Simple);
+        sel.extend(p(0, 3));
+        assert_eq!(sel.text(&m), "日本");
+        assert_eq!(sel.span(&m).unwrap().columns(0, 10), Some(1..5));
     }
 
     #[test]

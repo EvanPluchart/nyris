@@ -546,7 +546,7 @@ impl TerminalView {
         }
         if self.selecting {
             let at = self.grid_point(cell);
-            if let Some(sel) = &mut self.selection {
+            if let Some(sel) = self.selection.as_mut().filter(|s| s.head() != at) {
                 sel.extend(at);
                 cx.notify();
             }
