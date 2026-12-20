@@ -17,7 +17,13 @@ actions!(
         ThemeDark,
         RetryDaemon,
         CloseWindow,
-        Quit
+        Quit,
+        NewTerminal,
+        SplitRight,
+        SplitDown,
+        ClosePane,
+        FocusNextPane,
+        FocusPrevPane
     ]
 );
 
@@ -112,6 +118,42 @@ pub fn commands() -> Vec<CommandInfo> {
         ),
         command(ThemeLight, "Thème : clair", "Apparence", &["jour", "light"]),
         command(ThemeDark, "Thème : sombre", "Apparence", &["nuit", "dark"]),
+        command(
+            NewTerminal,
+            "Nouveau terminal",
+            "Terminal",
+            &["shell", "console", "ouvrir"],
+        ),
+        command(
+            SplitRight,
+            "Scinder à droite",
+            "Terminal",
+            &["panneau", "diviser", "horizontal"],
+        ),
+        command(
+            SplitDown,
+            "Scinder en bas",
+            "Terminal",
+            &["panneau", "diviser", "vertical"],
+        ),
+        command(
+            ClosePane,
+            "Fermer le panneau",
+            "Terminal",
+            &["terminal", "tuer", "close"],
+        ),
+        command(
+            FocusNextPane,
+            "Panneau suivant",
+            "Terminal",
+            &["focus", "terminal", "aller"],
+        ),
+        command(
+            FocusPrevPane,
+            "Panneau précédent",
+            "Terminal",
+            &["focus", "terminal", "aller"],
+        ),
     ]
 }
 

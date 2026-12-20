@@ -1,0 +1,1104 @@
+//! Espace de travail : les panneaux de terminal, rangés selon la disposition enregistrée par le
+//! démon (`nyris_runtime::layout`). L'app rouverte retrouve ses panneaux où elle les avait laissés.
+//!
+//! Toute modification (insertion, retrait, panneau actif, fin de glissement d'un séparateur) est
+//! écrite au démon, une écriture à la fois et dans l'ordre. Le démon renvoie chaque écriture à
+//! toutes les connexions (`LayoutChanged`) : les nôtres, reconnues dans la file `written`, sont
+//! ignorées ; les autres (`nyris term new`, une autre fenêtre) sont accordées à la liste des
+//! terminaux.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use gpui::{
+    AnyElement, App, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled,
+    Subscription, Task, WeakEntity, Window, div, prelude::*, px,
+};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
+use nyris_protocol::v1;
+use nyris_protocol::v1::event::Kind;
+use nyris_runtime::client::{ClientError, Connection};
+use nyris_runtime::layout::{self, Axis, Node};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+use crate::gpui_tokio::{JoinError, Tokio};
+use crate::menus::{AppSettings, show_toast};
+use crate::terminal::link::{Link, spawn_link};
+use crate::terminal::model::sanitize_title;
+use crate::terminal::view::{TerminalEvent, TerminalView};
+
+/// Panneau qui n'a pas le focus (habitude Orca).
+const INACTIVE_OPACITY: f32 = 0.9;
+/// Tous les panneaux, connexion perdue : l'écran reste, il ne vit plus.
+const DISCONNECTED_OPACITY: f32 = 0.5;
+/// Taille d'un terminal créé sans panneau actif pour la donner.
+const DEFAULT_SIZE: (u16, u16) = (80, 24);
+
+/// Canal de l'écrivain des dispositions, et sa tâche Tokio (arrêtée avec lui).
+type Writer = (UnboundedSender<String>, Task<Result<(), JoinError>>);
+
+/// D'où vient la disposition à accorder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// Relue au démon (ouverture, reconnexion, resynchronisation).
+    Stored,
+    /// `LayoutChanged` écrit par un autre client.
+    Foreign,
+}
+
+pub struct Workspace {
+    tree: Option<Node>,
+    panes: HashMap<String, Entity<TerminalView>>,
+    conn: Option<Arc<Connection>>,
+    /// Un état par scission, par chemin de nœud ; vidé à chaque changement de structure (un chemin
+    /// ne désigne plus le même nœud).
+    splits: HashMap<Vec<usize>, Entity<ResizableState>>,
+    /// Nos dispositions écrites, dans l'ordre, dont l'écho n'est pas encore revenu : deux écritures
+    /// rapides X puis Y ne font pas prendre l'écho de X pour un changement venu d'ailleurs.
+    written: VecDeque<String>,
+    /// Écrivain de la connexion : une tâche Tokio qui envoie les dispositions une à une.
+    writer: Option<Writer>,
+    /// Première ouverture faite : un arbre vide montre ensuite l'état vide au lieu d'ouvrir un
+    /// terminal.
+    launched: bool,
+    subscriptions: HashMap<String, Subscription>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Workspace {
+    pub fn new() -> Self {
+        Self {
+            tree: None,
+            panes: HashMap::new(),
+            conn: None,
+            splits: HashMap::new(),
+            written: VecDeque::new(),
+            writer: None,
+            launched: false,
+            subscriptions: HashMap::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tree.is_none()
+    }
+
+    pub fn active_view(&self) -> Option<Entity<TerminalView>> {
+        let id = self.tree.as_ref()?.active()?;
+        self.panes.get(id).cloned()
+    }
+
+    /// Titre du panneau actif (fenêtre, barre de titre).
+    pub fn active_title(&self, cx: &App) -> Option<String> {
+        let title = self.active_view()?.read(cx).model.title.clone()?;
+        (!title.is_empty()).then_some(title)
+    }
+
+    /// Focus au panneau actif ; faux s'il n'y en a pas.
+    pub fn focus_active(&self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(view) = self.active_view() else {
+            return false;
+        };
+        let handle = view.read(cx).focus_handle().clone();
+        window.focus(&handle, cx);
+        true
+    }
+
+    /// Connexion (re)faite : disposition et terminaux relus, vues créées ou rattachées, focus au
+    /// panneau actif. La tâche rendue finit une fois tout accordé.
+    pub fn connected(
+        &mut self,
+        conn: Arc<Connection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        // Liens d'une connexion précédente (« Réessayer » alors qu'elle vivait) lâchés : toutes les
+        // vues se rattachent à celle-ci.
+        self.disconnected(cx);
+        let (tx, mut rx) = unbounded_channel::<String>();
+        let writer = conn.clone();
+        let task = Tokio::spawn(cx, async move {
+            while let Some(json) = rx.recv().await {
+                if let Err(e) = writer.layout_set(&json).await {
+                    tracing::warn!("disposition non enregistrée : {e}");
+                }
+            }
+        });
+        self.writer = Some((tx, task));
+        self.written.clear();
+        self.conn = Some(conn);
+        self.load(None, Source::Stored, true, window, cx)
+    }
+
+    /// Connexion perdue : liens lâchés, écrans gardés et atténués jusqu'à la reconnexion.
+    pub fn disconnected(&mut self, cx: &mut Context<Self>) {
+        self.conn = None;
+        self.writer = None;
+        self.written.clear();
+        for view in self.panes.values() {
+            view.update(cx, |v, cx| v.relink(None, cx));
+        }
+        cx.notify();
+    }
+
+    /// Événements perdus : terminaux et disposition relus.
+    pub fn resync(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        self.load(None, Source::Stored, false, window, cx)
+    }
+
+    /// Un événement du démon ; rend le chargement qu'il lance (la boucle des événements l'attend).
+    pub fn on_event(
+        &mut self,
+        event: v1::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        match event.kind? {
+            Kind::TerminalExited(exit) => {
+                let view = self.panes.get(&exit.terminal_id)?.clone();
+                if exit.code == Some(0) {
+                    // Sorti proprement : le panneau se ferme et le démon l'oublie.
+                    self.kill(&exit.terminal_id, cx);
+                    self.remove_pane(&exit.terminal_id, window, cx);
+                } else {
+                    view.update(cx, |v, cx| v.set_exited(exit.code, cx));
+                }
+                None
+            }
+            Kind::TerminalTitle(t) => {
+                let view = self.panes.get(&t.terminal_id)?;
+                view.update(cx, |v, cx| {
+                    v.model.title = t.title.as_deref().map(sanitize_title);
+                    cx.notify();
+                });
+                None
+            }
+            Kind::TerminalCwd(c) => {
+                let view = self.panes.get(&c.terminal_id)?;
+                view.update(cx, |v, _| v.cwd = Some(c.cwd));
+                None
+            }
+            Kind::LayoutChanged(changed) => {
+                let json = changed.tree_json;
+                if own_echo(&mut self.written, &json) || json == self.json() {
+                    return None;
+                }
+                Some(self.load(Some(json), Source::Foreign, false, window, cx))
+            }
+            _ => None,
+        }
+    }
+
+    /// Nouveau terminal après le panneau actif, le long de `axis` : dossier et taille du panneau
+    /// actif, sinon le dossier personnel et 80 × 24.
+    pub fn new_terminal(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conn) = self.conn.clone() else {
+            return;
+        };
+        let (cwd, (cols, rows)) = match self.active_view() {
+            Some(view) => {
+                let view = view.read(cx);
+                (view.cwd.clone().unwrap_or_default(), view.grid_size())
+            }
+            None => (String::new(), DEFAULT_SIZE),
+        };
+        let (cols, rows) = if cols == 0 || rows == 0 {
+            DEFAULT_SIZE
+        } else {
+            (cols, rows)
+        };
+        let create = Tokio::spawn(cx, async move {
+            conn.terminal_create(v1::TerminalCreate {
+                cwd,
+                cols: cols.into(),
+                rows: rows.into(),
+                ..Default::default()
+            })
+            .await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let error = match create.await {
+                Ok(Ok(id)) => {
+                    this.update_in(cx, |ws, window, cx| ws.insert(id, axis, window, cx))
+                        .ok();
+                    return;
+                }
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            tracing::error!("nouveau terminal : {error}");
+            cx.update(|_, cx| {
+                show_toast(Notification::error(error).title("Terminal non créé"), cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Ferme le panneau actif : son terminal est tué, le précédent prend le focus.
+    pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.tree.as_ref().and_then(Node::active).map(str::to_owned) else {
+            return;
+        };
+        self.kill(&id, cx);
+        self.remove_pane(&id, window, cx);
+    }
+
+    /// Panneau suivant ou précédent, dans l'ordre de l'arbre, en boucle.
+    pub fn focus_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = &mut self.tree else {
+            return;
+        };
+        let order: Vec<String> = tree.panes().into_iter().map(str::to_owned).collect();
+        let n = order.len();
+        let at = tree
+            .active()
+            .and_then(|a| order.iter().position(|p| p == a))
+            .unwrap_or(0);
+        let next = if forward {
+            (at + 1) % n
+        } else {
+            (at + n - 1) % n
+        };
+        tree.set_active(&order[next]);
+        self.save();
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Relit les terminaux, et la disposition sauf si `layout` est donnée, puis accorde l'arbre.
+    fn load(
+        &mut self,
+        layout: Option<String>,
+        source: Source,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let Some(conn) = self.conn.clone() else {
+            return Task::ready(());
+        };
+        let fetch = Tokio::spawn(cx, async move {
+            let layout = match layout {
+                Some(layout) => layout,
+                None => conn.layout_get().await?,
+            };
+            Ok::<_, ClientError>((layout, conn.terminal_list().await?))
+        });
+        cx.spawn_in(window, async move |this, cx| match fetch.await {
+            Ok(Ok((layout, list))) => {
+                this.update_in(cx, |ws, window, cx| {
+                    ws.apply(&layout, &list, source, focus, window, cx)
+                })
+                .ok();
+            }
+            Ok(Err(e)) => tracing::warn!("terminaux et disposition non relus : {e}"),
+            Err(e) => tracing::warn!("terminaux et disposition non relus : {e}"),
+        })
+    }
+
+    /// Accorde la disposition `json` à la liste des terminaux du démon.
+    fn apply(
+        &mut self,
+        json: &str,
+        list: &[v1::TerminalInfo],
+        source: Source,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut unreadable = false;
+        // Venue d'ailleurs pendant que nos écritures sont en route : elles passeront après elle chez
+        // le démon, c'est notre arbre qui reste (complété des terminaux qu'elle ajoutait).
+        let base = if source == Source::Foreign && !self.written.is_empty() {
+            self.tree.clone()
+        } else {
+            layout::parse(json).unwrap_or_else(|e| {
+                tracing::warn!("{e}");
+                unreadable = true;
+                None
+            })
+        };
+        let (tree, finished) = layout::reconcile(base, list);
+        // Sortis avec 0 et retirés de l'arbre : le démon les oublie.
+        for id in &finished {
+            self.kill(id, cx);
+        }
+        let launching = !self.launched;
+        self.launched = true;
+        // Le focus était dans un panneau : il suit le panneau actif, qui a pu changer (`nyris term
+        // new` rend le sien actif). Sinon frappe, ⌘W et titre viseraient deux panneaux différents.
+        let in_pane = self
+            .panes
+            .values()
+            .any(|v| v.read(cx).focus_handle().is_focused(window));
+        self.set_tree(tree, window, cx);
+        for info in list {
+            let Some(view) = self.panes.get(&info.terminal_id) else {
+                continue;
+            };
+            view.update(cx, |v, cx| {
+                if info.exited {
+                    if v.model.exited != Some(info.exit_code) {
+                        v.set_exited(info.exit_code, cx);
+                    }
+                } else if v.model.exited.is_some() && info.pid != 0 {
+                    // Relancé ailleurs pendant une coupure.
+                    v.set_alive(cx);
+                }
+                if !info.cwd.is_empty() {
+                    v.cwd = Some(info.cwd.clone());
+                }
+            });
+        }
+        // Une disposition illisible n'est jamais écrasée d'office : la prochaine modification
+        // l'écrira.
+        if !unreadable && self.json() != json {
+            self.save();
+        }
+        if launching && self.tree.is_none() {
+            // Au lancement, jamais d'écran vide : un terminal (spec §2, objectif 3).
+            self.new_terminal(Axis::H, window, cx);
+        } else if focus || in_pane {
+            self.focus_active(window, cx);
+        }
+    }
+
+    /// Remplace l'arbre : vues retirées lâchées, nouvelles créées et liées, gardées sans lien
+    /// (reconnexion) rattachées ; états des scissions jetés.
+    fn set_tree(&mut self, tree: Option<Node>, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<String> = tree
+            .as_ref()
+            .map(|t| t.panes().into_iter().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let mut refocus = false;
+        self.panes.retain(|id, view| {
+            let keep = ids.contains(id);
+            if !keep {
+                refocus |= view.read(cx).focus_handle().is_focused(window);
+            }
+            keep
+        });
+        self.subscriptions.retain(|id, _| ids.contains(id));
+        if let Some(conn) = self.conn.clone() {
+            for id in &ids {
+                match self.panes.get(id) {
+                    None => {
+                        let link = spawn_link(conn.clone(), id.clone(), cx);
+                        self.add_view(id.clone(), link, window, cx);
+                    }
+                    Some(view) if !view.read(cx).is_linked() => {
+                        let link = spawn_link(conn.clone(), id.clone(), cx);
+                        view.update(cx, |v, cx| v.relink(Some(link), cx));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        self.tree = tree;
+        self.splits.clear();
+        if refocus {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn add_view(&mut self, id: String, link: Link, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = cx
+            .try_global::<AppSettings>()
+            .map(|s| s.settings.terminal().0)
+            .unwrap_or_default();
+        let view = cx.new(|cx| TerminalView::new(id.clone(), link, &settings, window, cx));
+        let pane = id.clone();
+        let subscription = cx.subscribe_in(&view, window, move |ws, _, event, window, cx| {
+            ws.view_event(&pane, event, window, cx)
+        });
+        self.subscriptions.insert(id.clone(), subscription);
+        self.panes.insert(id, view);
+    }
+
+    fn view_event(
+        &mut self,
+        id: &str,
+        event: &TerminalEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TerminalEvent::Focused => {
+                if let Some(tree) = &mut self.tree
+                    && tree.active() != Some(id)
+                    && tree.set_active(id)
+                {
+                    self.save();
+                    cx.notify();
+                }
+            }
+            TerminalEvent::Forgotten => self.remove_pane(id, window, cx),
+        }
+    }
+
+    /// Terminal créé par `new_terminal` : placé après le panneau actif, focalisé.
+    fn insert(&mut self, id: String, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        let tree = match self.tree.clone() {
+            // Déjà ajouté par une resynchronisation venue entre-temps : il devient actif.
+            Some(mut tree) if tree.panes().contains(&id.as_str()) => {
+                tree.set_active(&id);
+                tree
+            }
+            Some(mut tree) => match tree.active().map(str::to_owned) {
+                Some(active) => {
+                    tree.insert(&active, &id, axis);
+                    tree
+                }
+                None => layout::add_pane(Some(tree), &id),
+            },
+            None => layout::add_pane(None, &id),
+        };
+        self.set_tree(Some(tree), window, cx);
+        self.save();
+        self.focus_active(window, cx);
+    }
+
+    /// Retire le panneau `id` (rien s'il est absent) ; le focus suit le nouveau panneau actif.
+    fn remove_pane(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut tree) = self.tree.clone() else {
+            return;
+        };
+        let Some(active) = tree.remove(id) else {
+            return;
+        };
+        self.set_tree(active.map(|_| tree), window, cx);
+        self.save();
+    }
+
+    /// Fin de glissement d'un séparateur : tailles de la scission `path` enregistrées.
+    fn resized(&mut self, path: &[usize], sizes: Vec<f32>) {
+        let Some(Node::Split {
+            children,
+            sizes: saved,
+            ..
+        }) = self.tree.as_mut().and_then(|t| node_at(t, path))
+        else {
+            return;
+        };
+        if sizes.len() == children.len() && saved.as_ref() != Some(&sizes) {
+            *saved = Some(sizes);
+            self.save();
+        }
+    }
+
+    fn json(&self) -> String {
+        self.tree.as_ref().map(layout::to_json).unwrap_or_default()
+    }
+
+    /// Écrit l'arbre au démon (après les écritures précédentes) et attend son écho.
+    fn save(&mut self) {
+        let Some((tx, _)) = &self.writer else {
+            return;
+        };
+        let json = self.json();
+        if tx.send(json.clone()).is_ok() {
+            self.written.push_back(json);
+        }
+    }
+
+    /// Tue (ou fait oublier, s'il est sorti) le terminal `id`, sans attendre.
+    fn kill(&self, id: &str, cx: &mut Context<Self>) {
+        let Some(conn) = self.conn.clone() else {
+            return;
+        };
+        let id = id.to_owned();
+        Tokio::spawn(cx, async move {
+            if let Err(e) = conn.terminal_kill(&id).await {
+                tracing::warn!("terminal {id} non tué : {e}");
+            }
+        })
+        .detach();
+    }
+
+    /// Panneaux sans démon (tests) : vues à liens factices.
+    #[cfg(test)]
+    pub(crate) fn show_offline(&mut self, tree: Node, window: &mut Window, cx: &mut Context<Self>) {
+        for id in tree.panes() {
+            let (link, _, _) = crate::terminal::link::test_link();
+            self.add_view(id.to_owned(), link, window, cx);
+        }
+        self.tree = Some(tree);
+        cx.notify();
+    }
+}
+
+/// `json` est l'écho d'une de nos écritures : retirée, avec celles d'avant (écrites avant elle,
+/// leur écho est passé ou perdu).
+fn own_echo(written: &mut VecDeque<String>, json: &str) -> bool {
+    match written.iter().position(|w| w == json) {
+        Some(at) => {
+            written.drain(..=at);
+            true
+        }
+        None => false,
+    }
+}
+
+fn node_at<'a>(node: &'a mut Node, path: &[usize]) -> Option<&'a mut Node> {
+    match path.split_first() {
+        None => Some(node),
+        Some((i, rest)) => match node {
+            Node::Split { children, .. } => node_at(children.get_mut(*i)?, rest),
+            Node::Pane { .. } => None,
+        },
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
+        let content = match &self.tree {
+            Some(tree) => render_node(tree, Vec::new(), &self.panes, &mut self.splits, &weak, cx),
+            None => div().into_any_element(),
+        };
+        div()
+            .size_full()
+            .when(self.conn.is_none(), |d| d.opacity(DISCONNECTED_OPACITY))
+            .child(content)
+    }
+}
+
+fn render_node(
+    node: &Node,
+    path: Vec<usize>,
+    panes: &HashMap<String, Entity<TerminalView>>,
+    splits: &mut HashMap<Vec<usize>, Entity<ResizableState>>,
+    weak: &WeakEntity<Workspace>,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    match node {
+        Node::Pane {
+            terminal, active, ..
+        } => div()
+            .size_full()
+            .when(!active, |d| d.opacity(INACTIVE_OPACITY))
+            .children(panes.get(terminal).cloned())
+            .into_any_element(),
+        Node::Split { axis, children, .. } => {
+            let state = splits
+                .entry(path.clone())
+                .or_insert_with(|| cx.new(|_| ResizableState::default()))
+                .clone();
+            let id = SharedString::from(format!("split-{path:?}"));
+            let group = match axis {
+                Axis::H => h_resizable(id),
+                Axis::V => v_resizable(id),
+            };
+            let sizes = node.valid_sizes();
+            let (owner, at) = (weak.clone(), path.clone());
+            let mut group = group.with_state(&state).on_resize(move |state, _, cx| {
+                let sizes = state
+                    .read(cx)
+                    .sizes()
+                    .iter()
+                    .map(|s| f32::from(*s))
+                    .collect();
+                owner.update(cx, |ws, _| ws.resized(&at, sizes)).ok();
+            });
+            for (i, child) in children.iter().enumerate() {
+                let mut child_path = path.clone();
+                child_path.push(i);
+                let mut panel = resizable_panel()
+                    .child(render_node(child, child_path, panes, splits, weak, cx));
+                if let Some(sizes) = sizes {
+                    panel = panel.size(px(sizes[i]));
+                }
+                group = group.child(panel);
+            }
+            group.into_any_element()
+        }
+    }
+}
+
+#[cfg(test)]
+mod echo_tests {
+    use super::*;
+
+    /// Deux écritures rapides X puis Y : l'écho de X, arrivé après l'envoi de Y, est reconnu comme
+    /// le nôtre (pas de retour à X) ; celui de Y aussi ; une disposition d'ailleurs ne l'est pas.
+    #[test]
+    fn quick_writes_echo_as_own() {
+        let mut written = VecDeque::from(["X".to_owned(), "Y".to_owned()]);
+        assert!(own_echo(&mut written, "X"));
+        assert!(!own_echo(&mut written, "Z"), "venue d'ailleurs");
+        assert!(own_echo(&mut written, "Y"));
+        assert!(written.is_empty());
+        // Écho de X perdu (abonné en retard) : celui de Y retire X aussi.
+        let mut written = VecDeque::from(["X".to_owned(), "Y".to_owned()]);
+        assert!(own_echo(&mut written, "Y"));
+        assert!(written.is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::future::Future;
+    use std::time::{Duration, Instant};
+
+    use gpui::{TestAppContext, VisualTestContext, size};
+    use gpui_kit::component::Root;
+    use nyris_ui::ThemeChoice;
+
+    use super::*;
+    use crate::commands::{ClosePane, NewTerminal, RetryDaemon, SplitDown};
+    use crate::keymap::{app_key, install_defaults};
+    use crate::settings::Settings;
+    use crate::shell::Shell;
+    use crate::test_support::Daemon;
+
+    const WAIT: Duration = Duration::from_secs(20);
+
+    /// La vraie fenêtre (coquille, espace de travail) sur un vrai démon.
+    struct Harness<'a> {
+        daemon: Daemon,
+        /// Connexion du test, comme celle d'un autre client (CLI).
+        conn: Arc<Connection>,
+        ws: Entity<Workspace>,
+        cx: &'a mut VisualTestContext,
+    }
+
+    fn block<R>(cx: &TestAppContext, f: impl Future<Output = R>) -> R {
+        cx.update(|cx| Tokio::handle(cx)).block_on(f)
+    }
+
+    /// App prête (thème, raccourcis, Tokio) et démon lancé ; `None` si ses binaires manquent.
+    fn init(cx: &mut TestAppContext) -> Option<(Daemon, Arc<Connection>)> {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            crate::gpui_tokio::init(cx);
+            nyris_ui::init(cx, ThemeChoice::Dark, &dir.path().join("themes"));
+            cx.set_global(AppSettings {
+                settings: Settings::default(),
+                path: None,
+            });
+            install_defaults(cx);
+        });
+        let daemon = block(cx, Daemon::start())?;
+        let conn = block(cx, daemon.connect());
+        Some((daemon, conn))
+    }
+
+    /// Ouvre la fenêtre : la coquille se connecte au démon du test.
+    fn open(cx: &mut TestAppContext, daemon: Daemon, conn: Arc<Connection>) -> Harness<'_> {
+        let paths = daemon.paths.clone();
+        let mut shell = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Shell::new(paths, window, cx));
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        cx.update(|window, _| window.activate_window());
+        let ws = shell.unwrap().read_with(cx, |s, _| s.workspace.clone());
+        Harness {
+            daemon,
+            conn,
+            ws,
+            cx,
+        }
+    }
+
+    fn frame(cx: &mut VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    /// Attend `cond`, en laissant tourner la fenêtre et passer le temps (E/S du démon, délais).
+    fn wait(h: &mut Harness, what: &str, mut cond: impl FnMut(&mut Harness) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            frame(h.cx);
+            if cond(h) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let (panes, list) = (h.panes(), h.list());
+                panic!("jamais : {what} ; panneaux {panes:?} ; démon {list:#?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    impl Harness<'_> {
+        fn block<R>(&mut self, f: impl Future<Output = R>) -> R {
+            self.cx.update(|_, cx| Tokio::handle(cx)).block_on(f)
+        }
+
+        fn panes(&mut self) -> Vec<String> {
+            self.ws.read_with(self.cx, |ws, _| {
+                ws.tree
+                    .as_ref()
+                    .map(|t| t.panes().into_iter().map(str::to_owned).collect())
+                    .unwrap_or_default()
+            })
+        }
+
+        fn active(&mut self) -> Option<String> {
+            self.ws.read_with(self.cx, |ws, _| {
+                ws.tree.as_ref().and_then(|t| t.active()).map(str::to_owned)
+            })
+        }
+
+        fn view(&mut self, id: &str) -> Entity<TerminalView> {
+            self.ws.read_with(self.cx, |ws, _| ws.panes[id].clone())
+        }
+
+        fn focused(&mut self, id: &str) -> bool {
+            let view = self.view(id);
+            self.cx
+                .update(|window, cx| view.read(cx).focus_handle().is_focused(window))
+        }
+
+        fn text(&mut self, id: &str) -> Vec<String> {
+            self.view(id)
+                .read_with(self.cx, |v, _| v.model.visible_text())
+        }
+
+        /// Invite du shell affichée : ce qui est tapé ensuite n'arrive pas sur sa ligne.
+        fn ready(&mut self, id: &str) {
+            wait(self, "invite", |h| {
+                let text = h.text(id);
+                let last = text.iter().rfind(|l| !l.is_empty());
+                last.is_some_and(|l| l.ends_with(['$', '#', '%', '>']))
+            });
+        }
+
+        fn type_in(&mut self, id: &str, bytes: &[u8]) {
+            let view = self.view(id);
+            view.update(self.cx, |v, cx| v.send(bytes.to_vec(), cx));
+        }
+
+        fn list(&mut self) -> Vec<v1::TerminalInfo> {
+            let conn = self.conn.clone();
+            self.block(async move { conn.terminal_list().await.unwrap() })
+        }
+
+        fn stored(&mut self) -> Option<Node> {
+            let conn = self.conn.clone();
+            let json = self.block(async move { conn.layout_get().await.unwrap() });
+            layout::parse(&json).unwrap()
+        }
+
+        /// Arbre de l'app, écrit au démon et sans écriture en route.
+        fn settled(&mut self) -> bool {
+            let (tree, idle) = self
+                .ws
+                .read_with(self.cx, |ws, _| (ws.tree.clone(), ws.written.is_empty()));
+            idle && self.stored() == tree
+        }
+
+        fn known(&mut self, id: &str) -> bool {
+            self.list().iter().any(|t| t.terminal_id == id)
+        }
+
+        fn has_banner(&mut self) -> bool {
+            self.cx.debug_bounds("exit-banner").is_some()
+        }
+    }
+
+    fn pane(id: &str, active: bool) -> serde_json::Value {
+        if active {
+            serde_json::json!({"terminal": id, "active": true})
+        } else {
+            serde_json::json!({"terminal": id})
+        }
+    }
+
+    /// Démon neuf, aucune disposition : au lancement, un terminal, focalisé, et la disposition
+    /// enregistrée.
+    #[gpui::test]
+    fn empty_layout_at_launch_opens_a_terminal(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let id = h.panes()[0].clone();
+        wait(&mut h, "panneau focalisé", |h| h.focused(&id));
+        h.ready(&id);
+        wait(&mut h, "disposition enregistrée", |h| h.settled());
+        assert_eq!(h.active().as_deref(), Some(id.as_str()));
+    }
+
+    /// Disposition `h` de trois terminaux, le deuxième actif : le premier sorti avec 3 (bandeau), le
+    /// troisième avec 0 (retiré, oublié du démon). L'app rouvre sur les deux premiers, le second
+    /// focalisé.
+    #[gpui::test]
+    fn opens_on_last_layout(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let ids = block(cx, async {
+            let mut ids = Vec::new();
+            for _ in 0..3 {
+                ids.push(conn.terminal_create(Default::default()).await.unwrap());
+            }
+            conn.terminal_input(&ids[0], b"exit 3\r").await.unwrap();
+            conn.terminal_input(&ids[2], b"exit 0\r").await.unwrap();
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let list = conn.terminal_list().await.unwrap();
+                let exited = |id: &str| list.iter().any(|t| t.terminal_id == id && t.exited);
+                if exited(&ids[0]) && exited(&ids[2]) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "les shells ne sortent pas");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let tree = serde_json::json!({"split": "h", "children": [
+                pane(&ids[0], false), pane(&ids[1], true), pane(&ids[2], false),
+            ]});
+            conn.layout_set(&tree.to_string()).await.unwrap();
+            ids
+        });
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "deux panneaux", |h| h.panes() == ids[..2]);
+        assert_eq!(h.active().as_deref(), Some(ids[1].as_str()));
+        wait(&mut h, "second focalisé", |h| h.focused(&ids[1]));
+        let first = h.view(&ids[0]);
+        let exited = first.read_with(h.cx, |v, _| v.model.exited);
+        assert_eq!(exited, Some(Some(3)), "sortie relue au démon");
+        assert!(h.has_banner());
+        wait(&mut h, "sorti avec 0 oublié", |h| !h.known(&ids[2]));
+        wait(&mut h, "disposition sans lui", |h| h.settled());
+    }
+
+    /// Nouveau terminal, scission en bas, fermeture : la disposition du démon suit, le terminal
+    /// fermé est oublié.
+    #[gpui::test]
+    fn split_and_close_update_layout(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        wait(&mut h, "focalisé", |h| h.focused(&a));
+        h.cx.dispatch_action(NewTerminal);
+        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
+        let b = h.panes()[1].clone();
+        wait(&mut h, "le nouveau focalisé", |h| h.focused(&b));
+        h.cx.dispatch_action(SplitDown);
+        wait(&mut h, "trois panneaux", |h| h.panes().len() == 3);
+        let c = h.panes()[2].clone();
+        wait(&mut h, "le dernier focalisé", |h| h.focused(&c));
+        let expected = serde_json::json!({"split": "h", "children": [
+            pane(&a, false),
+            {"split": "v", "children": [pane(&b, false), pane(&c, true)]},
+        ]});
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        assert_eq!(h.stored(), layout::parse(&expected.to_string()).unwrap());
+        h.cx.dispatch_action(ClosePane);
+        wait(&mut h, "panneau fermé", |h| {
+            h.panes() == [a.clone(), b.clone()]
+        });
+        assert_eq!(h.active(), Some(b.clone()));
+        wait(&mut h, "focus au précédent", |h| h.focused(&b));
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        let expected = serde_json::json!({"split": "h", "children": [
+            pane(&a, false), pane(&b, true),
+        ]});
+        assert_eq!(h.stored(), layout::parse(&expected.to_string()).unwrap());
+        wait(&mut h, "terminal fermé oublié", |h| !h.known(&c));
+    }
+
+    /// `exit 0` : panneau retiré ; `exit 3` : bandeau, Entrée relance un shell qui répond.
+    #[gpui::test]
+    fn exit_zero_closes_pane_nonzero_keeps_banner(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        h.cx.dispatch_action(NewTerminal);
+        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
+        let b = h.panes()[1].clone();
+        h.ready(&a);
+        h.ready(&b);
+        h.type_in(&a, b"exit 0\r");
+        wait(&mut h, "panneau sorti avec 0 retiré", |h| {
+            h.panes() == [b.clone()]
+        });
+        wait(&mut h, "terminal oublié", |h| !h.known(&a));
+        wait(&mut h, "focus au restant", |h| h.focused(&b));
+        h.type_in(&b, b"exit 3\r");
+        wait(&mut h, "bandeau", |h| h.has_banner());
+        let view = h.view(&b);
+        assert_eq!(view.read_with(h.cx, |v, _| v.model.exited), Some(Some(3)));
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "relancé", |h| !h.has_banner());
+        let live = h
+            .list()
+            .into_iter()
+            .find(|t| t.terminal_id == b)
+            .is_some_and(|t| !t.exited && t.pid != 0);
+        assert!(live, "shell relancé avec un PID");
+        h.type_in(&b, b"echo ap\"\"res\r");
+        wait(&mut h, "le shell relancé répond", |h| {
+            h.text(&b).iter().any(|l| l.ends_with("apres"))
+        });
+    }
+
+    /// Une autre connexion ajoute un terminal à la disposition (`nyris term new`) : l'app l'affiche
+    /// sans relance.
+    #[gpui::test]
+    fn layout_changed_event_updates_panes(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        let conn = h.conn.clone();
+        let x = h.block(async move {
+            let x = conn.terminal_create(Default::default()).await.unwrap();
+            let tree = layout::parse(&conn.layout_get().await.unwrap()).unwrap();
+            let tree = layout::to_json(&layout::add_pane(tree, &x));
+            conn.layout_set(&tree).await.unwrap();
+            x
+        });
+        wait(&mut h, "deux panneaux", |h| {
+            h.panes() == [a.clone(), x.clone()]
+        });
+        assert_eq!(h.active(), Some(x.clone()));
+        // Le focus suit le panneau actif : la frappe, ⌘W et le titre visent le même panneau.
+        wait(&mut h, "nouveau focalisé", |h| h.focused(&x));
+        h.ready(&x);
+    }
+
+    /// Démon arrêté : panneaux gardés, sans lien ; relancé puis « Réessayer » : mêmes panneaux,
+    /// écrans restaurés, shells joignables.
+    #[gpui::test]
+    fn reconnect_reattaches_panes(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        h.cx.dispatch_action(NewTerminal);
+        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
+        let b = h.panes()[1].clone();
+        h.ready(&a);
+        h.type_in(&a, b"echo ma\"\"rque\r");
+        wait(&mut h, "sortie", |h| {
+            h.text(&a).iter().any(|l| l.ends_with("marque"))
+        });
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        h.daemon.stop_daemon();
+        wait(&mut h, "déconnecté", |h| {
+            h.ws.read_with(h.cx, |ws, cx| {
+                ws.conn.is_none() && ws.panes.values().all(|v| !v.read(cx).is_linked())
+            })
+        });
+        assert_eq!(h.panes(), [a.clone(), b.clone()], "écrans gardés");
+        // Écran vidé pendant la coupure : la réattache le rend depuis l'instantané du démon.
+        let view = h.view(&a);
+        view.update(h.cx, |v, _| {
+            v.model = crate::terminal::model::ScreenModel::from_snapshot(&Default::default())
+        });
+        let rt = h.cx.update(|_, cx| Tokio::handle(cx));
+        rt.block_on(h.daemon.start_daemon());
+        h.conn = rt.block_on(h.daemon.connect());
+        h.cx.dispatch_action(RetryDaemon);
+        wait(&mut h, "reconnecté", |h| {
+            h.ws.read_with(h.cx, |ws, cx| {
+                ws.conn.is_some() && ws.panes.values().all(|v| v.read(cx).is_linked())
+            })
+        });
+        assert_eq!(h.panes(), [a.clone(), b.clone()]);
+        wait(&mut h, "écran restauré", |h| {
+            h.text(&a).iter().any(|l| l.ends_with("marque"))
+        });
+        h.type_in(&a, b"echo ap\"\"res\r");
+        wait(&mut h, "shell joignable", |h| {
+            h.text(&a).iter().any(|l| l.ends_with("apres"))
+        });
+    }
+
+    /// Dernier panneau fermé : état vide avec l'indication de « Nouveau terminal », dont le
+    /// raccourci rouvre un terminal.
+    #[gpui::test]
+    fn closing_last_pane_shows_empty_state(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        wait(&mut h, "focalisé", |h| h.focused(&a));
+        h.cx.dispatch_action(ClosePane);
+        wait(&mut h, "état vide", |h| {
+            h.panes().is_empty() && h.cx.debug_bounds("main-hint-new-terminal").is_some()
+        });
+        wait(&mut h, "disposition vide écrite", |h| h.settled());
+        wait(&mut h, "terminal oublié", |h| !h.known(&a));
+        h.cx.simulate_keystrokes(&app_key("t"));
+        wait(&mut h, "rouvert au raccourci", |h| h.panes().len() == 1);
+    }
+
+    /// Deux changements de panneau actif d'affilée (deux écritures) : l'écho du premier ne ramène
+    /// pas l'arbre en arrière.
+    #[gpui::test]
+    fn quick_writes_do_not_revert(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        h.cx.dispatch_action(NewTerminal);
+        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
+        let b = h.panes()[1].clone();
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        let ws = h.ws.clone();
+        h.cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.focus_pane(false, window, cx);
+                ws.focus_pane(true, window, cx);
+            })
+        });
+        wait(&mut h, "échos revenus", |h| h.settled());
+        assert_eq!(
+            h.active(),
+            Some(b.clone()),
+            "pas de retour à l'écriture d'avant"
+        );
+        assert_eq!(h.stored().unwrap().active(), Some(b.as_str()));
+    }
+
+    /// Terminal tué par un autre client : son panneau se ferme.
+    #[gpui::test]
+    fn forgotten_terminal_closes_pane(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        h.cx.dispatch_action(NewTerminal);
+        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
+        let b = h.panes()[1].clone();
+        h.ready(&b);
+        let conn = h.conn.clone();
+        let id = b.clone();
+        h.block(async move { conn.terminal_kill(&id).await.unwrap() });
+        wait(&mut h, "panneau fermé", |h| h.panes() == [a.clone()]);
+        wait(&mut h, "disposition écrite", |h| h.settled());
+    }
+}

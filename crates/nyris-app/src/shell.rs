@@ -1,30 +1,37 @@
 //! Vue racine de la fenêtre principale : barre de titre, barre de gauche, zone principale et
 //! barre d'état, avec l'état du démon en direct.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AsyncApp, Context, Div, FocusHandle, Role, Stateful, Task, WeakEntity, Window, div,
-    prelude::*, px, svg,
+    App, AsyncWindowContext, Context, Div, Entity, FocusHandle, Role, Stateful, Task, WeakEntity,
+    Window, div, prelude::*, px, svg,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::sidebar::{Sidebar, SidebarCollapsible, SidebarGroup, SidebarItem};
 use gpui_kit::component::status_bar::StatusBar;
-use gpui_kit::component::{ActiveTheme as _, Collapsible, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Collapsible, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
+};
 use nyris_protocol::v1;
 use nyris_runtime::Paths;
-use nyris_runtime::client::ensure_daemon;
+use nyris_runtime::client::{ClientError, Connection};
+use nyris_runtime::layout::Axis;
+use tokio::sync::broadcast;
 use tokio::time::timeout;
 
 use crate::commands::{
-    FocusNextRegion, FocusPrevRegion, OpenPalette, OpenSettings, RetryDaemon, ToggleSidebar,
+    ClosePane, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion, NewTerminal,
+    OpenPalette, OpenSettings, RetryDaemon, SplitDown, SplitRight, ToggleSidebar,
 };
 use crate::daemon_state::{DaemonState, after_close, set_pty_host_alive, status_label};
 use crate::gpui_tokio::Tokio;
 use crate::keymap::shortcut_text;
 use crate::palette::open_palette;
 use crate::regions::Region;
+use crate::workspace::Workspace;
 
 /// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,6 +42,36 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 struct Hints {
     palette: Option<String>,
     settings: Option<String>,
+    new_terminal: Option<String>,
+}
+
+/// Ce que la boucle de la connexion relaie à la fenêtre.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Pumped {
+    Event(v1::Event),
+    /// Événements perdus (abonné en retard) : état, terminaux et disposition relus.
+    Resync,
+    Closed,
+}
+
+pub(crate) async fn next_event(rx: &mut broadcast::Receiver<v1::Event>) -> Pumped {
+    match rx.recv().await {
+        Ok(event) => Pumped::Event(event),
+        Err(broadcast::error::RecvError::Lagged(n)) => {
+            tracing::warn!("{n} événements du démon perdus : resynchronisation");
+            Pumped::Resync
+        }
+        Err(broadcast::error::RecvError::Closed) => Pumped::Closed,
+    }
+}
+
+/// Connexion au démon. L'app le lance au besoin ; les tests, jamais (`test_support` lance le sien,
+/// aucun démon détaché ne doit leur survivre).
+async fn open_connection(paths: &Paths) -> Result<Connection, ClientError> {
+    #[cfg(not(test))]
+    return nyris_runtime::client::ensure_daemon(paths, v1::ClientKind::Desktop).await;
+    #[cfg(test)]
+    return nyris_runtime::client::connect(paths, v1::ClientKind::Desktop).await;
 }
 
 pub struct Shell {
@@ -47,12 +84,17 @@ pub struct Shell {
     /// Une par région, dans l'ordre de `Region::ALL`.
     regions: [FocusHandle; 3],
     sidebar_open: bool,
+    pub(crate) workspace: Entity<Workspace>,
+    was_empty: bool,
+    /// Titre posé sur la fenêtre, pour ne le reposer qu'à un changement.
+    window_title: String,
+    _observe: gpui::Subscription,
 }
 
 impl Shell {
     pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut shell = Self::build(paths, window, cx);
-        shell.connect(cx);
+        shell.connect(window, cx);
         shell
     }
 
@@ -65,6 +107,21 @@ impl Shell {
         // première : une image de plus, sans attendre un changement d'état du démon.
         let this = cx.entity_id();
         window.on_next_frame(move |_, cx| cx.notify(this));
+        let workspace = cx.new(|_| Workspace::new());
+        // Dernier panneau fermé : le focus, qui y était, revient à la racine (où vivent les
+        // raccourcis), sauf s'il est ailleurs (barre de gauche, barre d'état, dialogue).
+        let observe = cx.observe_in(&workspace, window, |shell, ws, window, cx| {
+            let empty = ws.read(cx).is_empty();
+            let elsewhere = window.has_active_dialog(cx)
+                || [Region::Sidebar, Region::StatusBar]
+                    .into_iter()
+                    .any(|r| shell.region(r).contains_focused(window, cx));
+            if empty && !shell.was_empty && !elsewhere {
+                window.focus(&shell.focus_handle, cx);
+            }
+            shell.was_empty = empty;
+            cx.notify();
+        });
         Self {
             paths,
             daemon: DaemonState::Connecting,
@@ -72,6 +129,10 @@ impl Shell {
             focus_handle,
             regions: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             sidebar_open: true,
+            workspace,
+            was_empty: true,
+            window_title: String::new(),
+            _observe: observe,
         }
     }
 
@@ -83,6 +144,7 @@ impl Shell {
         Hints {
             palette: keys(&OpenPalette),
             settings: keys(&OpenSettings),
+            new_terminal: keys(&NewTerminal),
         }
     }
 
@@ -105,7 +167,14 @@ impl Shell {
         if target == Region::Sidebar && !self.sidebar_open {
             target = step(target);
         }
-        window.focus(self.region(target), cx);
+        // La zone principale, c'est le panneau actif s'il y en a un.
+        let in_pane = target == Region::Main
+            && self
+                .workspace
+                .update(cx, |ws, cx| ws.focus_active(window, cx));
+        if !in_pane {
+            window.focus(self.region(target), cx);
+        }
         cx.notify();
     }
 
@@ -122,31 +191,31 @@ impl Shell {
     /// avec lui ; on le rend à la racine pour que les actions (palette…) restent accessibles.
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
-        self.connect(cx);
+        self.connect(window, cx);
     }
 
-    /// Démarre le démon au besoin, lit son état, puis garde la connexion jusqu'à sa fermeture en
-    /// suivant l'état du pty-host, que le démon annonce par événement.
-    fn connect(&mut self, cx: &mut Context<Self>) {
+    /// Démarre le démon au besoin, lit son état, ouvre l'espace de travail, puis garde la connexion
+    /// jusqu'à sa fermeture en relayant les événements du démon.
+    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.daemon = DaemonState::Connecting;
         cx.notify();
         let paths = self.paths.clone();
         let open = Tokio::spawn(cx, async move {
-            let conn = ensure_daemon(&paths, v1::ClientKind::Desktop)
-                .await
-                .map_err(|e| e.to_string())?;
-            // Abonné avant `status()` : aucun changement d'état du pty-host n'échappe.
+            let conn = open_connection(&paths).await.map_err(|e| e.to_string())?;
+            // Abonné avant `status()` : aucun événement n'échappe (pty-host, disposition…).
             let events = conn.events();
             match timeout(REQUEST_TIMEOUT, conn.status()).await {
-                Ok(status) => status.map(|s| (s, conn, events)).map_err(|e| e.to_string()),
+                Ok(status) => status
+                    .map(|s| (s, Arc::new(conn), events))
+                    .map_err(|e| e.to_string()),
                 Err(_) => Err(format!(
                     "le démon ne répond pas après {} s",
                     REQUEST_TIMEOUT.as_secs()
                 )),
             }
         });
-        self.connecting = cx.spawn(async move |this, cx| {
-            let (conn, mut events) = match open.await {
+        self.connecting = cx.spawn_in(window, async move |this, cx| {
+            let (conn, events) = match open.await {
                 Ok(Ok((status, conn, events))) => {
                     tracing::info!(pid = status.pid, "connecté au démon");
                     set_state(&this, cx, DaemonState::Connected(status));
@@ -163,48 +232,57 @@ impl Shell {
                     return;
                 }
             };
-            // La connexion vit dans une tâche Tokio, qui relaie l'état du pty-host jusqu'à sa
-            // fermeture. Annuler cette tâche-ci abandonne la tâche Tokio et ferme la connexion.
-            let (alive_tx, mut alive_rx) = tokio::sync::mpsc::unbounded_channel();
-            let watch = Tokio::spawn(cx, async move {
-                loop {
-                    tokio::select! {
-                        reason = conn.closed() => return reason,
-                        event = events.recv() => match event {
-                            Ok(v1::Event {
-                                kind: Some(v1::event::Kind::PtyHostState(state)),
-                            }) => {
-                                let _ = alive_tx.send(state.alive);
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                return conn.closed().await;
-                            }
-                            _ => {}
-                        },
-                    }
-                }
-            });
-            // Fin du relais (l'émetteur part avec la tâche Tokio) : la connexion est fermée.
-            while let Some(alive) = alive_rx.recv().await {
-                this.update(cx, |shell, cx| {
-                    if set_pty_host_alive(&mut shell.daemon, alive) {
-                        cx.notify();
-                    }
-                })
-                .ok();
-            }
-            let state = match watch.await {
-                Ok(reason) => {
-                    tracing::info!("démon arrêté ({reason:?})");
-                    after_close(reason)
-                }
-                Err(e) => {
-                    tracing::error!("tâche de surveillance de la connexion : {e}");
-                    DaemonState::Failed(e.to_string())
-                }
-            };
-            set_state(&this, cx, state);
+            run_connection(this, conn, events, cx).await;
         });
+    }
+
+    /// Nouveau terminal (« Nouveau terminal » : à droite, comme « Scinder à droite »).
+    fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |ws, cx| ws.new_terminal(axis, window, cx));
+    }
+
+    /// Un événement relayé ; rend le chargement qu'il lance, que la boucle attend.
+    fn pumped(
+        &mut self,
+        pumped: Pumped,
+        conn: &Arc<Connection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        match pumped {
+            Pumped::Event(v1::Event {
+                kind: Some(v1::event::Kind::PtyHostState(state)),
+            }) => {
+                if set_pty_host_alive(&mut self.daemon, state.alive) {
+                    cx.notify();
+                }
+                None
+            }
+            Pumped::Event(event) => self
+                .workspace
+                .update(cx, |ws, cx| ws.on_event(event, window, cx)),
+            Pumped::Resync => {
+                let load = self.workspace.update(cx, |ws, cx| ws.resync(window, cx));
+                let conn = conn.clone();
+                let status = Tokio::spawn(cx, async move { conn.status().await });
+                Some(cx.spawn(async move |this, cx| {
+                    match status.await {
+                        Ok(Ok(status)) => {
+                            this.update(cx, |shell, cx| {
+                                shell.daemon = DaemonState::Connected(status);
+                                cx.notify();
+                            })
+                            .ok();
+                        }
+                        Ok(Err(e)) => tracing::warn!("état du démon : {e}"),
+                        Err(e) => tracing::warn!("état du démon : {e}"),
+                    }
+                    load.await;
+                }))
+            }
+            Pumped::Closed => None,
+        }
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -247,8 +325,73 @@ impl Shell {
     }
 }
 
-fn set_state(this: &WeakEntity<Shell>, cx: &mut AsyncApp, state: DaemonState) {
+fn set_state(this: &WeakEntity<Shell>, cx: &mut AsyncWindowContext, state: DaemonState) {
     this.update(cx, |shell, cx| {
+        shell.daemon = state;
+        cx.notify();
+    })
+    .ok();
+}
+
+/// Ouvre l'espace de travail sur `conn`, puis relaie les événements jusqu'à la fermeture. Chaque
+/// chargement (ouverture, resynchronisation, disposition venue d'ailleurs) finit avant que
+/// l'événement suivant ne s'applique ; ceux qui arrivent entre-temps attendent dans le canal.
+async fn run_connection(
+    this: WeakEntity<Shell>,
+    conn: Arc<Connection>,
+    mut events: broadcast::Receiver<v1::Event>,
+    cx: &mut AsyncWindowContext,
+) {
+    // Une tâche Tokio relaie les événements jusqu'à la fermeture ; annuler cette tâche-ci
+    // l'abandonne. La connexion se ferme avec sa dernière référence (liens et écrivain de
+    // l'espace de travail, lâchés à la connexion suivante).
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let watched = conn.clone();
+    let watch = Tokio::spawn(cx, async move {
+        loop {
+            tokio::select! {
+                reason = watched.closed() => return reason,
+                pumped = next_event(&mut events) => match pumped {
+                    Pumped::Closed => return watched.closed().await,
+                    pumped => {
+                        let _ = tx.send(pumped);
+                    }
+                },
+            }
+        }
+    });
+    let load = this.update_in(cx, |shell, window, cx| {
+        let conn = conn.clone();
+        shell
+            .workspace
+            .update(cx, |ws, cx| ws.connected(conn, window, cx))
+    });
+    if let Ok(load) = load {
+        load.await;
+    }
+    // Fin du relais (l'émetteur part avec la tâche Tokio) : la connexion est fermée.
+    while let Some(pumped) = rx.recv().await {
+        let Ok(load) = this.update_in(cx, |shell, window, cx| {
+            shell.pumped(pumped, &conn, window, cx)
+        }) else {
+            return;
+        };
+        if let Some(load) = load {
+            load.await;
+        }
+    }
+    let state = match watch.await {
+        Ok(reason) => {
+            tracing::info!("démon arrêté ({reason:?})");
+            after_close(reason)
+        }
+        Err(e) => {
+            tracing::error!("tâche de surveillance de la connexion : {e}");
+            DaemonState::Failed(e.to_string())
+        }
+    };
+    this.update(cx, |shell, cx| {
+        shell.workspace.update(cx, |ws, cx| ws.disconnected(cx));
         shell.daemon = state;
         cx.notify();
     })
@@ -258,6 +401,16 @@ fn set_state(this: &WeakEntity<Shell>, cx: &mut AsyncApp, state: DaemonState) {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hints = self.hints(window, cx);
+        let title = self
+            .workspace
+            .read(cx)
+            .active_title(cx)
+            .unwrap_or_else(|| "Nyris".into());
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title.clone();
+        }
+        let empty = self.workspace.read(cx).is_empty();
         // Les actions vont sur la racine : le dispatch ne suit que le chemin vers le focus.
         v_flex()
             .size_full()
@@ -276,7 +429,19 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &FocusPrevRegion, window, cx| {
                 shell.cycle_region(false, window, cx)
             }))
-            .child(title_bar(&hints, cx))
+            .on_action(cx.listener(|s, _: &NewTerminal, w, cx| s.split(Axis::H, w, cx)))
+            .on_action(cx.listener(|s, _: &SplitRight, w, cx| s.split(Axis::H, w, cx)))
+            .on_action(cx.listener(|s, _: &SplitDown, w, cx| s.split(Axis::V, w, cx)))
+            .on_action(cx.listener(|s, _: &ClosePane, w, cx| {
+                s.workspace.update(cx, |ws, cx| ws.close_active(w, cx))
+            }))
+            .on_action(cx.listener(|s, _: &FocusNextPane, w, cx| {
+                s.workspace.update(cx, |ws, cx| ws.focus_pane(true, w, cx))
+            }))
+            .on_action(cx.listener(|s, _: &FocusPrevPane, w, cx| {
+                s.workspace.update(cx, |ws, cx| ws.focus_pane(false, w, cx))
+            }))
+            .child(title_bar(&hints, &title, cx))
             .child(
                 h_flex()
                     .flex_1()
@@ -292,7 +457,9 @@ impl Render for Shell {
                         region(self.region(Region::Main), "Zone principale", window, cx)
                             .flex_1()
                             .h_full()
-                            .child(empty_main(&hints, cx)),
+                            .min_w_0()
+                            .when(empty, |main| main.child(empty_main(&hints, cx)))
+                            .when(!empty, |main| main.child(self.workspace.clone())),
                     ),
             )
             .child(
@@ -326,13 +493,21 @@ fn region(
         })
 }
 
-fn title_bar(hints: &Hints, cx: &mut Context<Shell>) -> impl IntoElement {
+fn title_bar(hints: &Hints, title: &str, cx: &mut Context<Shell>) -> impl IntoElement {
     TitleBar::new().child(
         h_flex()
             .w_full()
             .pr_3()
             .justify_between()
-            .child(div().text_sm().child("Nyris"))
+            .child(
+                div()
+                    .text_sm()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(title.to_owned()),
+            )
             .when_some(hints.palette.clone(), |bar, keys| {
                 bar.child(
                     h_flex()
@@ -380,6 +555,9 @@ fn empty_main(hints: &Hints, cx: &mut Context<Shell>) -> impl IntoElement {
                 .gap_2()
                 .text_sm()
                 .text_color(muted)
+                .when_some(hints.new_terminal.clone(), |col, keys| {
+                    col.child(hint("main-hint-new-terminal", keys, "Nouveau terminal"))
+                })
                 .when_some(hints.palette.clone(), |col, keys| {
                     col.child(hint("main-hint-palette", keys, "Palette de commandes"))
                 })
@@ -452,7 +630,7 @@ impl SidebarItem for EmptyHint {
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
-    use gpui_kit::component::{Root, WindowExt as _};
+    use gpui_kit::component::Root;
     use nyris_ui::ThemeChoice;
 
     use super::*;
@@ -497,12 +675,13 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// Région qui contient le focus (la zone principale contient les panneaux).
     fn focused_region(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<Region> {
         cx.update(|window, cx| {
             let shell = shell.read(cx);
             Region::ALL
                 .into_iter()
-                .find(|r| shell.region(*r).is_focused(window))
+                .find(|r| shell.region(*r).contains_focused(window, cx))
         })
     }
 
@@ -551,12 +730,14 @@ mod tests {
         let expected = Hints {
             palette: Some(shown(&app_key("k"), cx)),
             settings: Some(shown("secondary-,", cx)),
+            new_terminal: Some(shown(&app_key("t"), cx)),
         };
         assert_eq!(hints(&shell, cx), expected);
         for selector in [
             "title-hint-palette",
             "main-hint-palette",
             "main-hint-settings",
+            "main-hint-new-terminal",
         ] {
             assert!(hint_shown(selector, cx), "{selector} absent");
         }
@@ -585,6 +766,7 @@ mod tests {
         let found = hints(&shell, cx);
         assert_eq!(found.palette, None);
         assert_eq!(found.settings, Some(shown("secondary-,", cx)));
+        assert_eq!(found.new_terminal, Some(shown(&app_key("t"), cx)));
         assert!(!hint_shown("title-hint-palette", cx));
         assert!(!hint_shown("main-hint-palette", cx));
         assert!(hint_shown("main-hint-settings", cx));
@@ -626,6 +808,83 @@ mod tests {
             frame(cx);
             assert_eq!(focused_region(&shell, cx), Some(expected), "après {keys}");
         }
+    }
+
+    /// Zone principale avec des panneaux : F6 donne le focus au panneau actif, pas à la région ;
+    /// F6 suivant en repart vers la barre d'état.
+    #[gpui::test]
+    fn f6_lands_in_active_pane(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let tree = nyris_runtime::layout::parse(
+            r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            ws.update(cx, |ws, cx| ws.show_offline(tree, window, cx));
+        });
+        frame(cx);
+        cx.simulate_keystrokes("f6 f6");
+        frame(cx);
+        assert_eq!(focused_region(&shell, cx), Some(Region::Main));
+        cx.update(|window, cx| {
+            let active = ws.read(cx).active_view().unwrap();
+            assert_eq!(active.read(cx).terminal_id, "b");
+            assert!(
+                active.read(cx).focus_handle().is_focused(window),
+                "panneau actif"
+            );
+            assert!(!shell.read(cx).region(Region::Main).is_focused(window));
+        });
+        cx.simulate_keystrokes("f6");
+        frame(cx);
+        assert_eq!(focused_region(&shell, cx), Some(Region::StatusBar));
+    }
+
+    /// ⌘W (Ctrl+Maj+W) dans un terminal ferme le panneau, pas la fenêtre (le contexte `Terminal`
+    /// l'emporte sur la liaison globale de `CloseWindow`).
+    #[gpui::test]
+    fn close_pane_shortcut_beats_close_window(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let tree = nyris_runtime::layout::parse(
+            r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            ws.update(cx, |ws, cx| {
+                ws.show_offline(tree, window, cx);
+                ws.focus_active(window, cx);
+            });
+        });
+        frame(cx);
+        cx.simulate_keystrokes(&app_key("w"));
+        frame(cx);
+        assert_eq!(cx.windows().len(), 1, "fenêtre fermée");
+        cx.update(|window, cx| {
+            let active = ws.read(cx).active_view().expect("un panneau reste");
+            assert_eq!(active.read(cx).terminal_id, "a");
+            assert!(active.read(cx).focus_handle().is_focused(window));
+        });
+    }
+
+    /// Un abonné en retard (file du `broadcast` débordée) : resynchronisation, puis la suite.
+    #[tokio::test]
+    async fn lagged_becomes_resync() {
+        let (tx, mut rx) = broadcast::channel(1);
+        let event = |alive| v1::Event {
+            kind: Some(v1::event::Kind::PtyHostState(v1::PtyHostState { alive })),
+        };
+        tx.send(event(false)).unwrap();
+        tx.send(event(true)).unwrap();
+        assert_eq!(next_event(&mut rx).await, Pumped::Resync);
+        assert_eq!(next_event(&mut rx).await, Pumped::Event(event(true)));
+        drop(tx);
+        assert_eq!(next_event(&mut rx).await, Pumped::Closed);
     }
 
     /// Barre de gauche masquée : F6 la saute ; la masquer quand elle a le focus le rend à la zone

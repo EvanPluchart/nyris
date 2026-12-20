@@ -41,13 +41,16 @@ const APP_SCROLL_SENSITIVITY: f32 = 1.0;
 pub enum TerminalEvent {
     /// Un clic a donné le focus à ce panneau : il devient le panneau actif.
     Focused,
+    /// Le démon ne connaît plus ce terminal : le panneau se ferme.
+    Forgotten,
 }
 
 pub struct TerminalView {
     pub terminal_id: String,
     pub model: ScreenModel,
     pub cwd: Option<String>,
-    link: Link,
+    /// `None` : connexion perdue, l'écran reste affiché jusqu'à la réattache.
+    link: Option<Link>,
     focus_handle: FocusHandle,
     pub(super) focused: bool,
     pub(super) settings: TerminalSettings,
@@ -68,6 +71,8 @@ pub struct TerminalView {
     /// Relance demandée, pas encore acceptée : Entrée va au shell (derrière la relance, dans la
     /// file), pas en seconde relance.
     relaunching: bool,
+    /// Dernière relance refusée, ou shell jamais démarré : affiché dans le bandeau.
+    relaunch_error: Option<String>,
     pub(super) selection: Option<Selection>,
     /// Glissé de sélection commencé dans cette vue.
     selecting: bool,
@@ -150,31 +155,12 @@ impl TerminalView {
             cx.on_focus_out(&focus_handle, window, |v, _, _, cx| v.focus_out(cx)),
             cx.observe_global::<Theme>(|v, cx| v.theme_changed(cx)),
         ];
-        let rx = link.rx.clone();
-        let inbound = cx.spawn(async move |this, cx| {
-            while let Ok(msg) = rx.recv().await {
-                let alive = this.update(cx, |v, cx| {
-                    v.on_inbound(msg);
-                    // Une mise à jour pour une rafale, bornée : l'image suivante n'attend pas.
-                    for msg in std::iter::from_fn(|| rx.try_recv().ok()).take(INBOUND_CAPACITY) {
-                        v.on_inbound(msg);
-                    }
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    break;
-                }
-                // Reste en attente : rend la main (rendu, autres tâches) avant la suite.
-                if !rx.is_empty() {
-                    cx.background_executor().timer(Duration::ZERO).await;
-                }
-            }
-        });
+        let inbound = listen(&link, cx);
         Self {
             terminal_id,
             model: ScreenModel::from_snapshot(&v1::TerminalSnapshot::default()),
             cwd: None,
-            link,
+            link: Some(link),
             focus_handle,
             focused: false,
             settings: settings.clone(),
@@ -189,6 +175,7 @@ impl TerminalView {
             blink_task: None,
             marked: None,
             relaunching: false,
+            relaunch_error: None,
             selection: None,
             selecting: false,
             reported: None,
@@ -209,6 +196,31 @@ impl TerminalView {
         &self.focus_handle
     }
 
+    /// Nouveau lien (reconnexion) ou aucun (connexion perdue : écran gardé). Le panneau focalisé
+    /// redevient pilote, par le même délai que les autres tailles.
+    pub fn relink(&mut self, link: Option<Link>, cx: &mut Context<Self>) {
+        self._inbound = link.as_ref().map_or(Task::ready(()), |l| listen(l, cx));
+        let attached = link.is_some();
+        self.link = link;
+        // Une relance en route est partie avec l'ancien lien : Entrée la redemandera.
+        self.relaunching = false;
+        if attached && self.focused {
+            self.sent = None;
+            self.schedule_resize(cx);
+            self.out(Outbound::ClientInfo(self.client_info()));
+        }
+        cx.notify();
+    }
+
+    pub fn is_linked(&self) -> bool {
+        self.link.is_some()
+    }
+
+    /// Grille de la vue : mesurée, sinon celle de l'écran reçu.
+    pub fn grid_size(&self) -> (u16, u16) {
+        self.measured.unwrap_or((self.model.cols, self.model.lines))
+    }
+
     /// Octets tapés : la vue revient en bas, le curseur se rallume.
     pub fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         self.model.scroll_to_bottom();
@@ -220,6 +232,15 @@ impl TerminalView {
     pub fn set_exited(&mut self, code: Option<i32>, cx: &mut Context<Self>) {
         self.model.set_exited(code);
         self.relaunching = false;
+        self.relaunch_error = None;
+        cx.notify();
+    }
+
+    /// Vivant d'après le démon (relancé par un autre client pendant une coupure) : bandeau retiré.
+    pub fn set_alive(&mut self, cx: &mut Context<Self>) {
+        self.model.exited = None;
+        self.relaunching = false;
+        self.relaunch_error = None;
         cx.notify();
     }
 
@@ -237,12 +258,14 @@ impl TerminalView {
     }
 
     fn out(&self, msg: Outbound) {
-        // Lien fini : la vue va être remplacée, rien à faire.
-        let _ = self.link.tx.send(msg);
+        // Sans lien (connexion perdue) ou lien fini : rien à faire, l'écran est atténué.
+        if let Some(link) = &self.link {
+            let _ = link.tx.send(msg);
+        }
     }
 
     /// Appelant : `cx.notify()` après une rafale.
-    fn on_inbound(&mut self, msg: Inbound) {
+    fn on_inbound(&mut self, msg: Inbound, cx: &mut Context<Self>) {
         match msg {
             Inbound::Update(TerminalUpdate::Snapshot(s)) => {
                 // La sortie vient des événements du démon, pas de l'instantané.
@@ -274,12 +297,19 @@ impl TerminalView {
                 }
             }
             Inbound::Reattaching => tracing::debug!("{} : réattache", self.terminal_id),
-            Inbound::Forgotten => tracing::info!("{} : oublié du démon", self.terminal_id),
+            Inbound::Forgotten => {
+                tracing::info!("{} : oublié du démon", self.terminal_id);
+                cx.emit(TerminalEvent::Forgotten);
+            }
             Inbound::Relaunched => {
                 self.model.exited = None;
                 self.relaunching = false;
+                self.relaunch_error = None;
             }
-            Inbound::RelaunchFailed => self.relaunching = false,
+            Inbound::RelaunchFailed(error) => {
+                self.relaunching = false;
+                self.relaunch_error = error;
+            }
         }
     }
 
@@ -719,11 +749,39 @@ impl EntityInputHandler for TerminalView {
     }
 }
 
-fn banner_text(code: Option<i32>) -> String {
-    match code {
-        Some(code) => format!("[processus terminé (code {code})] — Entrée pour relancer"),
-        None => "[processus terminé] — Entrée pour relancer".into(),
+fn banner_text(code: Option<i32>, error: Option<&str>) -> String {
+    let end = match code {
+        Some(code) => format!("[processus terminé (code {code})]"),
+        None => "[processus terminé]".into(),
+    };
+    match error {
+        Some(e) => format!("{end} — relance impossible : {e} — Entrée pour réessayer"),
+        None => format!("{end} — Entrée pour relancer"),
     }
+}
+
+/// Lit le lien : une mise à jour de la vue par rafale.
+fn listen(link: &Link, cx: &mut Context<TerminalView>) -> Task<()> {
+    let rx = link.rx.clone();
+    cx.spawn(async move |this, cx| {
+        while let Ok(msg) = rx.recv().await {
+            let alive = this.update(cx, |v, cx| {
+                v.on_inbound(msg, cx);
+                // Une mise à jour pour une rafale, bornée : l'image suivante n'attend pas.
+                for msg in std::iter::from_fn(|| rx.try_recv().ok()).take(INBOUND_CAPACITY) {
+                    v.on_inbound(msg, cx);
+                }
+                cx.notify();
+            });
+            if alive.is_err() {
+                break;
+            }
+            // Reste en attente : rend la main (rendu, autres tâches) avant la suite.
+            if !rx.is_empty() {
+                cx.background_executor().timer(Duration::ZERO).await;
+            }
+        }
+    })
 }
 
 impl Render for TerminalView {
@@ -736,7 +794,7 @@ impl Render for TerminalView {
                 .text_sm()
                 .bg(cx.theme().muted)
                 .text_color(cx.theme().muted_foreground)
-                .child(banner_text(code))
+                .child(banner_text(code, self.relaunch_error.as_deref()))
         });
         div()
             .key_context("Terminal")
@@ -1015,8 +1073,13 @@ mod tests {
             "relance : bandeau effacé"
         );
         assert_eq!(
-            banner_text(None),
+            banner_text(None, None),
             "[processus terminé] — Entrée pour relancer"
+        );
+        assert_eq!(
+            banner_text(Some(3), Some("shell non démarré")),
+            "[processus terminé (code 3)] — relance impossible : shell non démarré — Entrée pour \
+             réessayer"
         );
     }
 
@@ -1237,10 +1300,15 @@ mod tests {
         s.feed(Inbound::Relaunched);
         assert!(s.cx.debug_bounds("exit-banner").is_none());
         assert_eq!(s.keys("enter"), bytes(&[b"\r"]));
-        // Relance refusée : le bandeau reste, Entrée la redemande.
+        // Relance refusée, ou shell jamais démarré : le bandeau reste, avec la raison, et Entrée la
+        // redemande.
         s.view.update(s.cx, |v, cx| v.set_exited(None, cx));
         s.cx.simulate_keystrokes("enter");
-        s.feed(Inbound::RelaunchFailed);
+        s.feed(Inbound::RelaunchFailed(Some("shell non démarré".into())));
+        assert!(s.cx.debug_bounds("exit-banner").is_some());
+        s.view.read_with(s.cx, |v, _| {
+            assert_eq!(v.relaunch_error.as_deref(), Some("shell non démarré"))
+        });
         s.sent();
         s.cx.simulate_keystrokes("enter");
         frame(s.cx);

@@ -7,7 +7,7 @@
 //! démon ferme l'abonné lent ; la vue repart alors d'un instantané neuf.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{App, Task};
 use nyris_protocol::v1;
@@ -23,6 +23,10 @@ use crate::gpui_tokio::{JoinError, Tokio};
 pub const INBOUND_CAPACITY: usize = 64;
 const REATTACH_FIRST: Duration = Duration::from_millis(100);
 const REATTACH_MAX: Duration = Duration::from_secs(2);
+/// Attente du PID d'un shell relancé : au-delà de l'attente du pty-host par le démon (5 s), la relance
+/// est différée (hôte perdu, lancement refusé) et le terminal n'a pas de shell.
+const RELAUNCH_WAIT: Duration = Duration::from_secs(8);
+const RELAUNCH_POLL: Duration = Duration::from_millis(100);
 
 /// Vue → démon.
 #[derive(Debug, PartialEq)]
@@ -48,10 +52,11 @@ pub enum Inbound {
     Reattaching,
     /// Le démon ne connaît plus le terminal.
     Forgotten,
-    /// Relance acceptée : le bandeau de sortie s'efface.
+    /// Relance faite, nouveau shell lancé : le bandeau de sortie s'efface.
     Relaunched,
-    /// Relance refusée : le bandeau reste, Entrée la redemande.
-    RelaunchFailed,
+    /// Relance refusée, ou shell jamais lancé (raison, affichée) : le bandeau reste, Entrée la
+    /// redemande.
+    RelaunchFailed(Option<String>),
 }
 
 pub struct Link {
@@ -96,10 +101,17 @@ async fn run(
     out_rx: UnboundedReceiver<Outbound>,
     in_tx: async_channel::Sender<Inbound>,
 ) {
-    tokio::join!(
-        pump(&conn, &id, in_tx.clone()),
-        commands(&conn, &id, out_rx, in_tx),
-    );
+    // Connexion fermée : plus rien à réessayer. L'espace de travail l'apprend par la coquille (même
+    // connexion) et rattache ses vues à la suivante.
+    tokio::select! {
+        _ = conn.closed() => tracing::debug!("{id} : connexion fermée, lien arrêté"),
+        _ = async {
+            tokio::join!(
+                pump(&conn, &id, in_tx.clone()),
+                commands(&conn, &id, out_rx, in_tx),
+            )
+        } => {}
+    }
 }
 
 /// Flux → vue. Bloquée sur un canal plein, elle ne lit plus le flux : le démon ferme alors l'abonné.
@@ -225,28 +237,68 @@ fn request(
     }
 }
 
-/// Relance, puis la vue l'apprend (bandeau effacé, ou Entrée de nouveau disponible).
+/// Relance, puis la vue l'apprend (bandeau effacé, ou Entrée de nouveau disponible). Requête
+/// acceptée ne veut pas dire shell lancé : la relance reste en vol (les frappes attendent derrière)
+/// jusqu'à ce que le nouveau shell ait un PID.
 async fn relaunch(
     conn: &Connection,
     id: &str,
     in_tx: &async_channel::Sender<Inbound>,
 ) -> SendResult {
-    let result = match conn.terminal_relaunch(id).await {
+    let accepted = match conn.terminal_relaunch(id).await {
         // Relancé par un autre client entre-temps : vivant, comme voulu.
-        Err(ClientError::Daemon(e)) if e.code == "not_exited" => SendResult::Ok,
+        Err(ClientError::Daemon(e)) if e.code == "not_exited" => Ok(()),
+        r => r,
+    };
+    let (result, error) = match accepted {
+        Ok(()) => started(conn, id).await,
         Err(e) => {
             tracing::warn!("relance de {id} : {e}");
-            classify(Err(e))
+            let error = e.to_string();
+            (classify(Err(e)), Some(error))
         }
-        Ok(()) => SendResult::Ok,
     };
     let msg = match result {
         SendResult::Ok => Inbound::Relaunched,
         SendResult::Busy => return result,
-        SendResult::Exited | SendResult::Failed => Inbound::RelaunchFailed,
+        SendResult::Exited | SendResult::Failed => Inbound::RelaunchFailed(error),
     };
     let _ = in_tx.send(msg).await;
     result
+}
+
+/// Attend le PID du shell relancé (le démon n'annonce ni le lancement ni son report).
+// ponytail: `terminal_list` relu toutes les 100 ms pendant au plus 8 s ; un événement du démon
+// (shell relancé, relance différée) l'éviterait.
+async fn started(conn: &Connection, id: &str) -> (SendResult, Option<String>) {
+    let deadline = Instant::now() + RELAUNCH_WAIT;
+    loop {
+        match conn.terminal_list().await {
+            Err(e) => return (SendResult::Failed, Some(e.to_string())),
+            Ok(list) => {
+                if let Some(result) = relaunch_state(&list, id) {
+                    return (result, None);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            tracing::warn!("{id} : shell relancé toujours sans PID");
+            return (SendResult::Failed, Some("le shell n'a pas démarré".into()));
+        }
+        tokio::time::sleep(RELAUNCH_POLL).await;
+    }
+}
+
+/// Où en est un terminal dont la relance a été acceptée ; `None` : shell pas encore lancé.
+fn relaunch_state(list: &[v1::TerminalInfo], id: &str) -> Option<SendResult> {
+    match list.iter().find(|t| t.terminal_id == id) {
+        // Oublié : le flux le dira (`Forgotten`).
+        None => Some(SendResult::Failed),
+        // Lancé, déjà sorti : le bandeau reste, l'événement de sortie donne le code.
+        Some(t) if t.exited => Some(SendResult::Exited),
+        Some(t) if t.pid != 0 => Some(SendResult::Ok),
+        Some(_) => None,
+    }
 }
 
 fn classify(r: Result<(), ClientError>) -> SendResult {
@@ -255,6 +307,36 @@ fn classify(r: Result<(), ClientError>) -> SendResult {
         Err(ClientError::Daemon(e)) if e.code == "busy" => SendResult::Busy,
         Err(ClientError::Daemon(e)) if e.code == "exited" => SendResult::Exited,
         Err(_) => SendResult::Failed,
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    fn info(pid: u32, exited: bool) -> v1::TerminalInfo {
+        v1::TerminalInfo {
+            terminal_id: "t".into(),
+            pid,
+            exited,
+            ..Default::default()
+        }
+    }
+
+    /// PID 0 sans sortie : relance en attente, ou différée (hôte perdu, lancement refusé) ; la vue
+    /// n'annonce un shell vivant qu'une fois son PID connu.
+    #[test]
+    fn relaunch_waits_for_a_pid() {
+        assert_eq!(relaunch_state(&[info(0, false)], "t"), None);
+        assert_eq!(
+            relaunch_state(&[info(42, false)], "t"),
+            Some(SendResult::Ok)
+        );
+        assert_eq!(
+            relaunch_state(&[info(42, true)], "t"),
+            Some(SendResult::Exited)
+        );
+        assert_eq!(relaunch_state(&[], "t"), Some(SendResult::Failed));
     }
 }
 
@@ -419,6 +501,21 @@ mod tests {
             h.next().await;
         }
         h.task.abort();
+    }
+
+    /// Démon arrêté : le lien s'arrête au lieu de réessayer sans fin sur une connexion morte.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn link_stops_when_connection_closes() {
+        let Some(mut daemon) = Daemon::start().await else {
+            return;
+        };
+        let mut h = Harness::start(&daemon).await;
+        h.ready().await;
+        daemon.stop_daemon();
+        tokio::time::timeout(WAIT, &mut h.task)
+            .await
+            .expect("lien toujours actif")
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

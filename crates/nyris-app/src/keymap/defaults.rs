@@ -3,8 +3,9 @@
 use gpui::{Action, NoAction};
 
 use crate::commands::{
-    CloseWindow, FocusNextRegion, FocusPrevRegion, OpenKeybindings, OpenPalette, OpenSettings,
-    Quit, ToggleSidebar,
+    ClosePane, CloseWindow, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion,
+    NewTerminal, OpenKeybindings, OpenPalette, OpenSettings, Quit, SplitDown, SplitRight,
+    ToggleSidebar,
 };
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
@@ -73,6 +74,34 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         ),
         (pick("cmd-w", "ctrl-shift-w"), Box::new(CloseWindow), None),
         (quit, Box::new(Quit), None),
+        // Panneaux de terminal (habitudes Orca) ; ⌘W ferme le panneau dans un terminal, la
+        // fenêtre ailleurs.
+        (pick("cmd-t", "ctrl-shift-t"), Box::new(NewTerminal), None),
+        (
+            pick("cmd-d", "ctrl-shift-d"),
+            Box::new(SplitRight),
+            Some("Terminal"),
+        ),
+        (
+            pick("cmd-shift-d", "alt-shift-d"),
+            Box::new(SplitDown),
+            Some("Terminal"),
+        ),
+        (
+            pick("cmd-w", "ctrl-shift-w"),
+            Box::new(ClosePane),
+            Some("Terminal"),
+        ),
+        (
+            pick("cmd-alt-down", "ctrl-alt-down"),
+            Box::new(FocusNextPane),
+            Some("Terminal"),
+        ),
+        (
+            pick("cmd-alt-up", "ctrl-alt-up"),
+            Box::new(FocusPrevPane),
+            Some("Terminal"),
+        ),
         // Terminal focalisé : ces touches vont au shell, pas au focus suivant de `Root` (Tab), au
         // menu contextuel de gpui-kit (Maj-F10) ni à la copie de `Root` (Ctrl-C hors macOS : SIGINT).
         ("tab", Box::new(NoAction), Some("Terminal")),
@@ -155,6 +184,48 @@ mod tests {
             None,
         ),
         ("cmd-q", "ctrl-shift-q", "alt-f4", "nyris::Quit", None),
+        (
+            "cmd-t",
+            "ctrl-shift-t",
+            "ctrl-shift-t",
+            "nyris::NewTerminal",
+            None,
+        ),
+        (
+            "cmd-d",
+            "ctrl-shift-d",
+            "ctrl-shift-d",
+            "nyris::SplitRight",
+            Some("Terminal"),
+        ),
+        (
+            "cmd-shift-d",
+            "alt-shift-d",
+            "alt-shift-d",
+            "nyris::SplitDown",
+            Some("Terminal"),
+        ),
+        (
+            "cmd-w",
+            "ctrl-shift-w",
+            "ctrl-shift-w",
+            "nyris::ClosePane",
+            Some("Terminal"),
+        ),
+        (
+            "cmd-alt-down",
+            "ctrl-alt-down",
+            "ctrl-alt-down",
+            "nyris::FocusNextPane",
+            Some("Terminal"),
+        ),
+        (
+            "cmd-alt-up",
+            "ctrl-alt-up",
+            "ctrl-alt-up",
+            "nyris::FocusPrevPane",
+            Some("Terminal"),
+        ),
         // Le terminal les reçoit : ni focus suivant (`Root`), ni menu contextuel, ni copie.
         ("tab", "tab", "tab", "zed::NoAction", Some("Terminal")),
         (

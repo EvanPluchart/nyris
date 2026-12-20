@@ -13,6 +13,7 @@ mod shell;
 mod terminal;
 #[cfg(all(test, unix))]
 mod test_support;
+mod workspace;
 
 use std::process::ExitCode;
 

@@ -33,9 +33,11 @@ impl Drop for Proc {
 /// Démon et pty-host d'un dossier temporaire (champs détruits dans l'ordre : démon, pty-host,
 /// dossier).
 pub struct Daemon {
-    _daemon: Proc,
+    daemon: Option<Proc>,
     _host: Proc,
     pub paths: Paths,
+    daemon_bin: PathBuf,
+    host_bin: PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -65,24 +67,8 @@ impl Daemon {
         };
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::from_home(dir.path().join("home")).unwrap();
-        let spawn = |bin: &PathBuf| {
-            // Shells en `sh`, sans la configuration de l'utilisateur.
-            let child = Command::new(bin)
-                .env("NYRIS_HOME", &paths.data_dir)
-                .env("NYRIS_PTY_HOST_BIN", &host_bin)
-                .env("NYRIS_PTY_HOST_IDLE_MS", "30000")
-                .env("SHELL", "/bin/sh")
-                .env("HOME", &paths.data_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            Proc(child)
-        };
-
         // Le pty-host d'abord, jeton publié : le démon s'y attache au lieu d'en lancer un.
-        let mut host = spawn(&host_bin);
+        let mut host = spawn(&host_bin, &host_bin, &paths);
         let endpoint = paths.pty_host_endpoint().unwrap();
         let deadline = Instant::now() + WAIT;
         while !(token::read(&paths.pty_host_token_path()).is_ok()
@@ -92,25 +78,52 @@ impl Daemon {
             assert!(Instant::now() < deadline, "pty-host pas prêt");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let daemon = spawn(&daemon_bin);
-        let daemon = Daemon {
-            _daemon: daemon,
+        let mut daemon = Daemon {
+            daemon: None,
             _host: host,
             paths,
+            daemon_bin,
+            host_bin,
             _dir: dir,
         };
+        daemon.start_daemon().await;
+        Some(daemon)
+    }
+
+    /// Lance le démon (pty-host gardé : les terminaux survivent à un arrêt) et attend qu'il réponde.
+    pub async fn start_daemon(&mut self) {
+        assert!(self.daemon.is_none(), "démon déjà lancé");
+        self.daemon = Some(spawn(&self.daemon_bin, &self.host_bin, &self.paths));
         let deadline = Instant::now() + WAIT;
-        while connect(&daemon.paths, v1::ClientKind::Desktop)
-            .await
-            .is_err()
-        {
+        while connect(&self.paths, v1::ClientKind::Desktop).await.is_err() {
             assert!(Instant::now() < deadline, "démon pas prêt");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        Some(daemon)
+    }
+
+    /// Tue le démon seul (par son PID), le pty-host continue.
+    pub fn stop_daemon(&mut self) {
+        drop(self.daemon.take());
     }
 
     pub async fn connect(&self) -> Arc<Connection> {
         Arc::new(connect(&self.paths, v1::ClientKind::Desktop).await.unwrap())
     }
+}
+
+/// Lance `bin` dans le `NYRIS_HOME` de `paths`, shells en `sh` sans la configuration de
+/// l'utilisateur.
+fn spawn(bin: &PathBuf, host_bin: &PathBuf, paths: &Paths) -> Proc {
+    let child = Command::new(bin)
+        .env("NYRIS_HOME", &paths.data_dir)
+        .env("NYRIS_PTY_HOST_BIN", host_bin)
+        .env("NYRIS_PTY_HOST_IDLE_MS", "30000")
+        .env("SHELL", "/bin/sh")
+        .env("HOME", &paths.data_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    Proc(child)
 }
