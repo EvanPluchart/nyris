@@ -25,6 +25,9 @@ const PTY_HOST_WAIT: Duration = Duration::from_secs(2);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Instantané d'un terminal : un terminal en restauration ne répond qu'une fois restauré.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Frappe refusée `busy` (file pleine, shell en relance : jusqu'à 5 s au démarrage du démon) :
+/// réessayée pendant ce temps au plus.
+const BUSY_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
 #[command(
@@ -274,7 +277,8 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
                 // Ce qu'envoie la touche Entrée d'un terminal.
                 data.push(b'\r');
             }
-            within(REQUEST_TIMEOUT, conn.terminal_input(&id, &data)).await?;
+            let send = retry_busy(BUSY_WAIT, || conn.terminal_input(&id, &data));
+            within(REQUEST_TIMEOUT + BUSY_WAIT, send).await?;
         }
         TermCommand::Read {
             id,
@@ -359,6 +363,27 @@ fn screen_text(s: &v1::TerminalSnapshot, scrollback: bool) -> Vec<String> {
     lines
 }
 
+/// `request` réessayée tant que le démon répond `busy` (attente doublée de 10 à 200 ms), `limit` au
+/// plus ; ensuite, la dernière réponse.
+async fn retry_busy<F: Future<Output = Result<(), ClientError>>>(
+    limit: Duration,
+    mut request: impl FnMut() -> F,
+) -> Result<(), ClientError> {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut wait = Duration::from_millis(10);
+    loop {
+        match request().await {
+            Err(ClientError::Daemon(e))
+                if e.code == "busy" && tokio::time::Instant::now() + wait < deadline =>
+            {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_millis(200));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Attend `request` au plus `limit` ; au-delà, elle est abandonnée avec sa connexion.
 async fn within<T>(
     limit: Duration,
@@ -373,6 +398,28 @@ async fn within<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn busy() -> ClientError {
+        ClientError::Daemon(v1::Error {
+            code: "busy".into(),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn busy_is_retried_then_reported() {
+        let mut calls = 0;
+        let r = retry_busy(Duration::from_secs(5), || {
+            calls += 1;
+            let r = if calls < 3 { Err(busy()) } else { Ok(()) };
+            async move { r }
+        })
+        .await;
+        assert!(r.is_ok());
+        assert_eq!(calls, 3);
+        let r = retry_busy(Duration::from_millis(50), || async { Err(busy()) }).await;
+        assert!(matches!(r, Err(ClientError::Daemon(e)) if e.code == "busy"));
+    }
 
     #[test]
     fn list_line_escapes_controls() {

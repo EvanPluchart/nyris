@@ -572,8 +572,10 @@ impl Terminals {
         let reap = self.out.reap.clone();
         tokio::spawn(async move {
             // Le nouveau PTY porte le même identifiant : avant lui, l'accusé de l'ancien flux est remis
-            // à zéro, et celui qui était peut-être en route est parti. Thread arrêté : terminal fermé.
+            // à zéro, et celui qui était peut-être en route est parti. Thread arrêté : terminal fermé
+            // (sa panne l'a noté sorti) ; plus de relance en cours, sinon `busy` sans fin aux frappes.
             if reset.await.is_err() {
+                term.meta().reborning = false;
                 return;
             }
             drop(term.acks_turn.lock().await);
@@ -1930,6 +1932,18 @@ mod tests {
             .await
             .unwrap();
         assert!(terminals.get(&id).is_none());
+    }
+
+    /// Relance d'un terminal dont l'émulateur est arrêté : elle abandonne sans laisser `reborning`,
+    /// sinon chaque frappe recevrait `busy` pour toujours.
+    #[tokio::test]
+    async fn reborn_on_stopped_emulator_clears_reborning() {
+        let (terminals, _host) = bare();
+        let term = add(&terminals, "t");
+        assert!(term.send(Cmd::Panic));
+        until("thread arrêté", || !term.send(Cmd::Resize(80, 24))).await;
+        terminals.reborn(term.clone(), "\r\n".into(), None);
+        until("relance abandonnée", || !term.meta().reborning).await;
     }
 
     /// `kill` pendant la relance : accepté, puis le terminal est oublié au lieu d'être relancé.

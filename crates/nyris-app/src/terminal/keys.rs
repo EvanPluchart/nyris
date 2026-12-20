@@ -121,15 +121,17 @@ fn special(key: &str, code: u8, app_cursor: bool) -> Option<String> {
     })
 }
 
-/// Ctrl + touche : lettre (Maj ou non) → `0x01..0x1a`, et les quelques signes de la table C0.
+/// Ctrl + touche : lettre (Maj ou non) → `0x01..0x1a`, et les signes de la table C0 avec leurs alias.
 fn ctrl_byte(key: &str) -> Option<u8> {
     match key.as_bytes() {
         [c] if c.is_ascii_alphabetic() => Some(c.to_ascii_lowercase() & 0x1f),
-        b"space" | b"@" => Some(0x00),
+        // Alias xterm : Ctrl-2, Ctrl-6 et Ctrl-- comme Ctrl-@, Ctrl-^ et Ctrl-_ (touches US).
+        b"space" | b"@" | b"2" => Some(0x00),
         b"[" => Some(0x1b),
         b"\\" => Some(0x1c),
         b"]" => Some(0x1d),
-        b"/" => Some(0x1f),
+        b"^" | b"6" => Some(0x1e),
+        b"/" | b"_" | b"-" => Some(0x1f),
         _ => None,
     }
 }
@@ -232,6 +234,11 @@ mod tests {
         ("ctrl-\\", false, false, false, b"\x1c"),
         ("ctrl-]", false, false, false, b"\x1d"),
         ("ctrl-/", false, false, false, b"\x1f"),
+        ("ctrl-^", false, false, false, b"\x1e"),
+        ("ctrl-6", false, false, false, b"\x1e"),
+        ("ctrl-_", false, false, false, b"\x1f"),
+        ("ctrl--", false, false, false, b"\x1f"),
+        ("ctrl-2", false, false, true, b"\x00"),
         // Alt : Linux, Windows, macOS avec Option-comme-Alt.
         ("alt-b", false, false, false, b"\x1bb"),
         ("alt-shift-b", false, false, false, b"\x1bB"),

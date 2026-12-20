@@ -409,9 +409,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         h.tx.send(Outbound::Relaunch).unwrap();
-        h.tx.send(Outbound::Input(b"echo apres\r".to_vec()))
+        // Tapé avant l'invite du nouveau shell, exprès : son écho précède l'invite et la sortie la
+        // suit sur sa ligne sous dash (« $ apres »). `ap""res` : l'écho ne contient pas « apres ».
+        h.tx.send(Outbound::Input(b"echo ap\"\"res\r".to_vec()))
             .unwrap();
-        h.until_text("apres").await;
+        let deadline = Instant::now() + WAIT;
+        while !h.model.visible_text().iter().any(|l| l.ends_with("apres")) {
+            assert!(Instant::now() < deadline, "« apres » jamais affiché");
+            h.next().await;
+        }
         h.task.abort();
     }
 

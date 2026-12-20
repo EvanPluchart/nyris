@@ -363,7 +363,8 @@ impl TerminalView {
         }
     }
 
-    /// Cellule du curseur, en coordonnées de la fenêtre (`bounds` : celles de l'élément).
+    /// Cellule du curseur, en coordonnées de la fenêtre (`bounds` : celles de l'élément), ramenée
+    /// dans l'élément quand la vue remontée dans l'historique le cache.
     pub(super) fn cursor_cell(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
         let m = self.metrics;
         let (pad_x, pad_y) = self.settings.padding;
@@ -374,6 +375,11 @@ impl TerminalView {
                 px(pad_x) + m.width * col as f32,
                 px(pad_y) + m.height * row as f32,
             );
+        let max = point(bounds.right() - m.width, bounds.bottom() - m.height);
+        let origin = point(
+            origin.x.min(max.x).max(bounds.left()),
+            origin.y.min(max.y).max(bounds.top()),
+        );
         Bounds::new(origin, size(m.width, m.height))
     }
 

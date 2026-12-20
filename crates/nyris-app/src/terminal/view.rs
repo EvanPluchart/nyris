@@ -922,6 +922,22 @@ mod tests {
         assert_eq!(s.keys("escape enter"), bytes(&[b"\x1b", b"\r"]));
     }
 
+    /// Vue remontée dans l'historique : la fenêtre de candidats reste dans l'élément.
+    #[gpui::test]
+    fn ime_window_stays_inside_when_scrolled(cx: &mut TestAppContext) {
+        let s = rooted(cx);
+        let bounds = Bounds::new(gpui::point(px(0.), px(0.)), size(px(800.), px(600.)));
+        let cell = s.view.update_in(s.cx, |v, window, cx| {
+            v.model.cursor.line = 2;
+            v.model.display_offset = 1000;
+            v.bounds_for_range(0..0, bounds, window, cx).unwrap()
+        });
+        assert!(
+            bounds.contains(&cell.origin) && cell.bottom() <= bounds.bottom(),
+            "{cell:?}"
+        );
+    }
+
     /// Texte validé par l'IME, la dictée ou un service macOS : jamais d'octet de contrôle brut (ni
     /// `\e`, ni `^C`) ; avec un saut de ligne, traité comme un collage.
     #[gpui::test]
