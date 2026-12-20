@@ -125,3 +125,6 @@ if [ -n "$__nyris_login" ]; then
   trap __nyris_logout EXIT
 fi
 unset __nyris_login
+# Première invite à `$?` = 0, quoi qu'aient laissé les fichiers lus avant (macOS : dernière ligne de
+# `/etc/bashrc` sans `TERM_PROGRAM` reconnu) : sinon `exit` seul sortirait avec 1.
+builtin true

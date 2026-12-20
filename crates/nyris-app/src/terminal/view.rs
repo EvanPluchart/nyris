@@ -11,6 +11,7 @@ use gpui::{
     MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Subscription, Task,
     UTF16Selection, Window, div, font,
 };
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme, Theme};
 use nyris_protocol::term::modes;
 use nyris_protocol::v1;
@@ -26,6 +27,7 @@ use super::mouse::{
 };
 use super::selection::{GridPoint, Selection, SelectionKind};
 use super::theme::{Rgb, TermPalette, effective_cursor, palette_for};
+use crate::menus::show_toast;
 use crate::settings::TerminalSettings;
 
 /// Un redimensionnement au plus par période.
@@ -223,6 +225,10 @@ impl TerminalView {
 
     /// Octets tapés : la vue revient en bas, le curseur se rallume.
     pub fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if self.link.is_none() {
+            offline_hint(cx);
+            return;
+        }
         self.model.scroll_to_bottom();
         self.out(Outbound::Input(bytes));
         self.restart_blink(cx);
@@ -233,6 +239,14 @@ impl TerminalView {
         self.model.set_exited(code);
         self.relaunching = false;
         self.relaunch_error = None;
+        cx.notify();
+    }
+
+    /// Shell jamais lancé (lancement refusé, ou différé sans suite) : bandeau, Entrée relance.
+    pub fn set_start_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.model.set_exited(None);
+        self.relaunching = false;
+        self.relaunch_error = Some(error);
         cx.notify();
     }
 
@@ -323,9 +337,13 @@ impl TerminalView {
         let ks = &e.keystroke;
         let m = ks.modifiers;
         if ks.key == "enter" && self.model.exited.is_some() && !self.relaunching {
+            cx.stop_propagation();
+            if self.link.is_none() {
+                offline_hint(cx);
+                return;
+            }
             self.relaunching = true;
             self.out(Outbound::Relaunch);
-            cx.stop_propagation();
             return;
         }
         if m.shift && !(m.control || m.alt || m.platform) {
@@ -747,6 +765,17 @@ impl EntityInputHandler for TerminalView {
     ) -> Option<usize> {
         None
     }
+}
+
+/// Action perdue faute de démon : un avis, remplacé à chaque fois plutôt qu'empilé.
+pub(crate) fn offline_hint(cx: &mut App) {
+    struct Offline;
+    show_toast(
+        Notification::warning("Reconnexion en attente : l'action n'a pas été faite.")
+            .title("Démon déconnecté")
+            .id::<Offline>(),
+        cx,
+    );
 }
 
 fn banner_text(code: Option<i32>, error: Option<&str>) -> String {
@@ -1313,6 +1342,42 @@ mod tests {
         s.cx.simulate_keystrokes("enter");
         frame(s.cx);
         assert_eq!(s.sent(), vec![Outbound::Relaunch]);
+    }
+
+    /// Shell jamais lancé à l'ouverture : bandeau avec la raison, Entrée relance ; le démon le
+    /// dit vivant ensuite : bandeau retiré.
+    #[gpui::test]
+    fn start_failure_shows_banner(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.view.update(s.cx, |v, cx| {
+            v.set_start_failed("le shell n'a pas démarré".into(), cx)
+        });
+        frame(s.cx);
+        assert!(s.cx.debug_bounds("exit-banner").is_some());
+        s.view.read_with(s.cx, |v, _| {
+            assert_eq!(
+                banner_text(v.model.exited.unwrap(), v.relaunch_error.as_deref()),
+                "[processus terminé] — relance impossible : le shell n'a pas démarré — Entrée pour réessayer"
+            )
+        });
+        s.cx.simulate_keystrokes("enter");
+        frame(s.cx);
+        assert_eq!(s.sent(), vec![Outbound::Relaunch]);
+        s.view.update(s.cx, |v, cx| v.set_alive(cx));
+        frame(s.cx);
+        assert!(s.cx.debug_bounds("exit-banner").is_none());
+    }
+
+    /// Sans lien (démon perdu) : la frappe n'est pas envoyée, un avis le dit (un seul, remplacé).
+    #[gpui::test]
+    fn typing_offline_shows_hint(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let mut s = rooted(cx);
+        s.view.update(s.cx, |v, cx| v.relink(None, cx));
+        s.cx.simulate_input("ls");
+        frame(s.cx);
+        assert!(s.sent().is_empty());
+        s.cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1));
     }
 
     /// Maj-Page préc. / Page suiv. / Début / Fin défilent la vue, rien ne part au shell.

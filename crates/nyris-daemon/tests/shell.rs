@@ -616,3 +616,57 @@ async fn last_output_capped() {
         }
     }
 }
+
+/// Shell neuf, `exit` sans argument dès la première invite : code 0. Les fichiers système (ligne
+/// `[ -r "/etc/zshrc_$TERM_PROGRAM" ] && …` de macOS, `TERM_PROGRAM` absent) ne laissent pas un `$?`
+/// de 1, que `exit` rendrait : l'app garderait alors un bandeau au lieu de fermer le panneau.
+async fn bare_exit_is_zero(shell: &Path) {
+    let home = Home::start(shell, &[], None).await;
+    let conn = home.conn().await;
+    let mut events = conn.events();
+    let id = home.terminal(&conn, &home.home).await;
+    events_until(&mut events, &id, "première invite", |k| {
+        is_phase(k, CommandPhase::Prompt)
+    })
+    .await;
+    conn.terminal_input(&id, b"exit\n").await.unwrap();
+    let code = timeout(WAIT, async {
+        loop {
+            if let Some(event::Kind::TerminalExited(e)) = events.recv().await.unwrap().kind
+                && e.terminal_id == id
+            {
+                return e.code;
+            }
+        }
+    })
+    .await
+    .expect("le shell ne sort pas");
+    assert_eq!(code, Some(0), "{}", shell.display());
+}
+
+#[tokio::test]
+async fn zsh_bare_exit_is_zero() {
+    let Some(zsh) = find_shell("zsh") else {
+        eprintln!("zsh absent du PATH : test ignoré");
+        return;
+    };
+    bare_exit_is_zero(&zsh).await;
+}
+
+#[tokio::test]
+async fn bash_bare_exit_is_zero() {
+    let Some(bash) = find_shell("bash") else {
+        eprintln!("bash absent du PATH : test ignoré");
+        return;
+    };
+    bare_exit_is_zero(&bash).await;
+}
+
+#[tokio::test]
+async fn fish_bare_exit_is_zero() {
+    let Some(fish) = find_shell("fish") else {
+        eprintln!("fish absent du PATH : test ignoré");
+        return;
+    };
+    bare_exit_is_zero(&fish).await;
+}

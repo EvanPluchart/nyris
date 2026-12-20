@@ -51,18 +51,18 @@ pub(crate) enum Pumped {
     Event(v1::Event),
     /// Événements perdus (abonné en retard) : état, terminaux et disposition relus.
     Resync,
-    Closed,
 }
 
-pub(crate) async fn next_event(rx: &mut broadcast::Receiver<v1::Event>) -> Pumped {
-    match rx.recv().await {
+/// `None` : connexion fermée.
+pub(crate) async fn next_event(rx: &mut broadcast::Receiver<v1::Event>) -> Option<Pumped> {
+    Some(match rx.recv().await {
         Ok(event) => Pumped::Event(event),
         Err(broadcast::error::RecvError::Lagged(n)) => {
             tracing::warn!("{n} événements du démon perdus : resynchronisation");
             Pumped::Resync
         }
-        Err(broadcast::error::RecvError::Closed) => Pumped::Closed,
-    }
+        Err(broadcast::error::RecvError::Closed) => return None,
+    })
 }
 
 /// Connexion au démon. L'app le lance au besoin ; les tests, jamais (`test_support` lance le sien,
@@ -167,21 +167,28 @@ impl Shell {
         if target == Region::Sidebar && !self.sidebar_open {
             target = step(target);
         }
-        // La zone principale, c'est le panneau actif s'il y en a un.
-        let in_pane = target == Region::Main
-            && self
-                .workspace
-                .update(cx, |ws, cx| ws.focus_active(window, cx));
-        if !in_pane {
+        if target == Region::Main {
+            self.focus_main(window, cx);
+        } else {
             window.focus(self.region(target), cx);
         }
         cx.notify();
     }
 
+    /// La zone principale, c'est le panneau actif s'il y en a un.
+    fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .workspace
+            .update(cx, |ws, cx| ws.focus_active(window, cx))
+        {
+            window.focus(self.region(Region::Main), cx);
+        }
+    }
+
     /// Masquer la barre de gauche qui a le focus le rend à la zone principale.
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_open && self.region(Region::Sidebar).contains_focused(window, cx) {
-            window.focus(self.region(Region::Main), cx);
+            self.focus_main(window, cx);
         }
         self.sidebar_open = !self.sidebar_open;
         cx.notify();
@@ -281,7 +288,6 @@ impl Shell {
                     load.await;
                 }))
             }
-            Pumped::Closed => None,
         }
     }
 
@@ -352,8 +358,8 @@ async fn run_connection(
             tokio::select! {
                 reason = watched.closed() => return reason,
                 pumped = next_event(&mut events) => match pumped {
-                    Pumped::Closed => return watched.closed().await,
-                    pumped => {
+                    None => return watched.closed().await,
+                    Some(pumped) => {
                         let _ = tx.send(pumped);
                     }
                 },
@@ -843,8 +849,9 @@ mod tests {
         assert_eq!(focused_region(&shell, cx), Some(Region::StatusBar));
     }
 
-    /// ⌘W (Ctrl+Maj+W) dans un terminal ferme le panneau, pas la fenêtre (le contexte `Terminal`
-    /// l'emporte sur la liaison globale de `CloseWindow`).
+    /// ⌘W (Ctrl+Maj+W) dans un terminal vise le panneau, pas la fenêtre (le contexte `Terminal`
+    /// l'emporte sur la liaison globale de `CloseWindow`). Sans démon ici : le panneau reste et
+    /// l'avis « Démon déconnecté » prouve que `ClosePane` a été reçue.
     #[gpui::test]
     fn close_pane_shortcut_beats_close_window(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
@@ -866,9 +873,9 @@ mod tests {
         frame(cx);
         assert_eq!(cx.windows().len(), 1, "fenêtre fermée");
         cx.update(|window, cx| {
-            let active = ws.read(cx).active_view().expect("un panneau reste");
-            assert_eq!(active.read(cx).terminal_id, "a");
-            assert!(active.read(cx).focus_handle().is_focused(window));
+            assert_eq!(window.notifications(cx).len(), 1, "ClosePane non reçue");
+            let active = ws.read(cx).active_view().expect("panneau fermé sans démon");
+            assert_eq!(active.read(cx).terminal_id, "b");
         });
     }
 
@@ -881,10 +888,10 @@ mod tests {
         };
         tx.send(event(false)).unwrap();
         tx.send(event(true)).unwrap();
-        assert_eq!(next_event(&mut rx).await, Pumped::Resync);
-        assert_eq!(next_event(&mut rx).await, Pumped::Event(event(true)));
+        assert_eq!(next_event(&mut rx).await, Some(Pumped::Resync));
+        assert_eq!(next_event(&mut rx).await, Some(Pumped::Event(event(true))));
         drop(tx);
-        assert_eq!(next_event(&mut rx).await, Pumped::Closed);
+        assert_eq!(next_event(&mut rx).await, None);
     }
 
     /// Barre de gauche masquée : F6 la saute ; la masquer quand elle a le focus le rend à la zone

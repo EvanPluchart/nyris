@@ -14,3 +14,6 @@ add-zsh-hook precmd __nyris_precmd
 builtin typeset -ga preexec_functions
 preexec_functions=(__nyris_preexec "${preexec_functions[@]}")
 __nyris_restore
+# Première invite à `$?` = 0, quoi qu'aient laissé les fichiers lus avant (macOS : dernière ligne de
+# `/etc/zshrc` sans `TERM_PROGRAM` reconnu) : sinon `exit` seul sortirait avec 1.
+builtin true

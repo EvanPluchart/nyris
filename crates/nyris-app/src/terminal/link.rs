@@ -270,7 +270,7 @@ async fn relaunch(
 /// Attend le PID du shell relancé (le démon n'annonce ni le lancement ni son report).
 // ponytail: `terminal_list` relu toutes les 100 ms pendant au plus 8 s ; un événement du démon
 // (shell relancé, relance différée) l'éviterait.
-async fn started(conn: &Connection, id: &str) -> (SendResult, Option<String>) {
+pub(crate) async fn started(conn: &Connection, id: &str) -> (SendResult, Option<String>) {
     let deadline = Instant::now() + RELAUNCH_WAIT;
     loop {
         match conn.terminal_list().await {
@@ -436,7 +436,7 @@ mod tests {
         h.task.abort();
     }
 
-    /// Pendant `yes`, la vue ne lit rien 2 s : le démon ferme l'abonné lent, le lien annonce
+    /// Pendant `yes`, la vue ne lit plus : le démon ferme l'abonné lent, le lien annonce
     /// `Reattaching` puis un instantané neuf arrive ; le modèle reste cohérent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lagging_stream_reattaches() {
@@ -445,8 +445,38 @@ mod tests {
         };
         let mut h = Harness::start(&daemon).await;
         h.ready().await;
+        // Un second abonné, lu sans cesse, compte les images que le démon produit.
+        let observer = daemon.connect().await;
+        let mut watch = observer.terminal_attach(&h.id, 0, 0).await.unwrap();
+        let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = frames.clone();
+        let counter = tokio::spawn(async move {
+            while let Some(update) = watch.next().await {
+                if let TerminalUpdate::Frame(_) = update {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        let seen = || frames.load(std::sync::atomic::Ordering::Relaxed);
         h.tx.send(Outbound::Input(b"yes\r".to_vec())).unwrap();
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // La vue ne lit plus : le canal se remplit, la pompe cesse de lire le flux.
+        let deadline = Instant::now() + WAIT;
+        while h.rx.len() < INBOUND_CAPACITY {
+            assert!(Instant::now() < deadline, "canal jamais plein");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Ensuite, la file du flux (64) déborde : l'abonné lent est fermé. Attendre que le démon
+        // ait produit quatre fois plus d'images, vues par un abonné qui suit, et non un temps fixe
+        // (sous charge, le démon en produit moins par seconde).
+        let start = seen();
+        while seen() < start + 4 * INBOUND_CAPACITY {
+            assert!(
+                Instant::now() < deadline,
+                "le démon ne produit plus d'images"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        counter.abort();
         let deadline = Instant::now() + WAIT;
         while !matches!(h.next().await, Inbound::Reattaching) {
             assert!(Instant::now() < deadline, "jamais de réattache");
