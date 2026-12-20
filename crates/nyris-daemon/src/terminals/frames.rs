@@ -106,7 +106,7 @@ pub(super) async fn push(
 }
 
 /// Découpe une image de plus de `MESSAGE_BUDGET` octets : la première garde tout l'en-tête, les
-/// suivantes ne portent que des lignes (ni défilement, ni remise à zéro, ni titre).
+/// suivantes ne portent que des lignes (ni défilement, ni remise à zéro, ni titre, ni couleurs).
 fn split(mut frame: v1::Frame) -> Vec<v1::Frame> {
     if frame.encoded_len() <= MESSAGE_BUDGET {
         return vec![frame];
@@ -116,6 +116,8 @@ fn split(mut frame: v1::Frame) -> Vec<v1::Frame> {
         scrolled_into_history: 0,
         history_reset: false,
         title: None,
+        colors: Vec::new(),
+        colors_changed: false,
         ..frame.clone()
     };
     let mut parts = Vec::new();
@@ -145,6 +147,7 @@ struct Sent {
     modes: u32,
     style: (u8, bool),
     title: Option<String>,
+    colors: Vec<(u16, [u8; 3])>,
     scrolled: u64,
     epoch: u64,
 }
@@ -159,6 +162,7 @@ impl Sent {
             modes: view.modes,
             style: view.style,
             title: view.title.clone(),
+            colors: view.colors.clone(),
             scrolled: view.scrolled,
             epoch: view.epoch,
         }
@@ -193,11 +197,13 @@ impl Sent {
             })
             .collect();
         let title = (view.title != self.title).then(|| view.title.clone().unwrap_or_default());
+        let colors_changed = view.colors != self.colors;
         let unchanged = rows.is_empty()
             && scrolled == 0
             && !reset
             && !resized
             && title.is_none()
+            && !colors_changed
             && view.cursor == self.cursor
             && view.modes == self.modes
             && view.style == self.style;
@@ -214,6 +220,18 @@ impl Sent {
             history_reset: reset,
             cursor_shape: view.style.0.into(),
             cursor_blinking: view.style.1,
+            colors: if colors_changed {
+                view.colors
+                    .iter()
+                    .map(|&(index, [r, g, b])| v1::ColorOverride {
+                        index: index.into(),
+                        rgb: u32::from_be_bytes([0, r, g, b]),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            colors_changed,
         })
     }
 }
@@ -266,6 +284,7 @@ pub(super) mod tests {
             modes: 0,
             style: (0, false),
             title: None,
+            colors: Vec::new(),
             scrolled,
             epoch,
         }
@@ -289,6 +308,8 @@ pub(super) mod tests {
             scrolled_into_history: 3,
             history_reset: true,
             title: Some("t".into()),
+            colors: vec![v1::ColorOverride { index: 1, rgb: 2 }],
+            colors_changed: true,
             lines: 100,
             ..Default::default()
         };
@@ -299,8 +320,14 @@ pub(super) mod tests {
         let indexes: Vec<u32> = parts.iter().flat_map(indexes).collect();
         assert_eq!(indexes, (0..100).collect::<Vec<_>>());
         assert!(parts[0].history_reset && parts[0].scrolled_into_history == 3);
+        assert!(parts[0].colors_changed && parts[0].colors.len() == 1);
         assert!(parts[1..].iter().all(|p| {
-            !p.history_reset && p.scrolled_into_history == 0 && p.title.is_none() && p.lines == 100
+            !p.history_reset
+                && p.scrolled_into_history == 0
+                && p.title.is_none()
+                && !p.colors_changed
+                && p.colors.is_empty()
+                && p.lines == 100
         }));
     }
 
@@ -322,5 +349,20 @@ pub(super) mod tests {
         let f = sent.frame(&view(&["e", "f", "g"], 0, 1), 4).unwrap();
         assert_eq!((indexes(&f), f.history_reset), (vec![0, 1, 2], true));
         assert_eq!(f.scrolled_into_history, 0);
+    }
+
+    /// Couleurs changées seules : une image, liste complète ; remises à zéro : liste vide, annoncée.
+    #[test]
+    fn frames_carry_color_changes() {
+        let mut sent = Sent::new(&view(&["a"], 0, 0));
+        let mut v = view(&["a"], 0, 0);
+        v.colors = vec![(1, [0x12, 0x34, 0x56]), (257, [0, 0, 0])];
+        let f = sent.frame(&v, 1).unwrap();
+        assert!(f.colors_changed && f.rows.is_empty());
+        let rgb: Vec<(u32, u32)> = f.colors.iter().map(|c| (c.index, c.rgb)).collect();
+        assert_eq!(rgb, [(1, 0x12_3456), (257, 0)]);
+        assert_eq!(sent.frame(&v, 2), None);
+        let f = sent.frame(&view(&["a"], 0, 0), 3).unwrap();
+        assert!(f.colors_changed && f.colors.is_empty());
     }
 }

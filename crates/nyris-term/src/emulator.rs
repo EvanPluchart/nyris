@@ -98,6 +98,8 @@ pub struct Emulator {
     palette: ReplyPalette,
     cell: (u16, u16),
     bell: bool,
+    /// Limite d'historique de l'écran primaire.
+    scrollback: usize,
 }
 
 const _: () = {
@@ -120,6 +122,7 @@ impl Emulator {
             palette: ReplyPalette::default(),
             cell: (8, 17),
             bell: false,
+            scrollback,
         }
     }
 
@@ -188,7 +191,7 @@ impl Emulator {
     /// L'état de l'analyseur (séquence entamée, mise à jour synchronisée en attente) n'est pas dans
     /// l'instantané : pour reprendre le flux dessus, le prendre à un point sûr (`at_safe_point`).
     pub fn snapshot(&self) -> Snapshot {
-        snapshot::capture(&self.term)
+        snapshot::capture(&self.term, self.scrollback)
     }
 
     /// Reconstruit un émulateur depuis `snapshot()` ou `Snapshot::decode`, sans rien répondre.
@@ -243,6 +246,22 @@ impl Emulator {
     /// Lignes d'historique de l'écran actif.
     pub fn history_size(&self) -> usize {
         self.term.grid().history_size()
+    }
+
+    /// Limite d'historique de l'écran primaire (l'alternatif n'en a pas).
+    pub fn scrollback_limit(&self) -> usize {
+        self.scrollback
+    }
+
+    /// Lignes entrées dans l'historique de l'écran actif depuis sa création, historique plein compris
+    /// (les plus anciennes en sont alors sorties) ; toujours 0 sur l'écran alternatif, sans historique.
+    pub fn lines_pushed(&self) -> u64 {
+        self.term.grid().history_pushed()
+    }
+
+    /// Couleurs posées par l'application (OSC 4, 10, 11…) : index alacritty, par ordre croissant.
+    pub fn color_overrides(&self) -> Vec<(u16, [u8; 3])> {
+        snapshot::color_overrides(&self.term)
     }
 
     pub fn title(&self) -> Option<&str> {

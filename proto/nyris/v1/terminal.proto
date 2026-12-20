@@ -61,6 +61,14 @@ message TerminalGrid {
 
 message TitleEntry { optional string title = 1; }
 
+// Couleur de palette posée par l'application (OSC 4, 10, 11, 12…), qui remplace celle du thème.
+message ColorOverride {
+  // Index alacritty 0–268 : 0–255 palette indexée, puis les couleurs nommées (voir l'en-tête).
+  uint32 index = 1;
+  // 0xRRGGBB.
+  uint32 rgb = 2;
+}
+
 message TerminalSnapshot {
   uint32 cols = 1;
   uint32 rows = 2;
@@ -82,6 +90,10 @@ message TerminalSnapshot {
   optional string title = 12;
   // Pile des titres (CSI 22 t), du bas vers le haut.
   repeated TitleEntry title_stack = 13;
+  // Couleurs posées par l'application, par index croissant.
+  repeated ColorOverride colors = 14;
+  // Lignes d'historique gardées au plus par l'écran primaire (l'alternatif n'en a pas) ; 0 : aucune.
+  optional uint32 scrollback_limit = 15;
 }
 
 // ---------------------------------------------------------------------------
@@ -200,8 +212,8 @@ message FrameRow { uint32 index = 1; Row row = 2; }
 message Frame {
   uint64 seq = 1;
   repeated FrameRow rows = 2;
-  // L'historique a grandi de n lignes (au plus `lines`, sinon `history_reset`) ; leur contenu se
-  // demande par `TerminalScrollback`.
+  // n lignes sont entrées dans l'historique (au plus `lines`, sinon `history_reset`) ; au-delà de
+  // `scrollback_limit`, les plus anciennes en sortent. Leur contenu se demande par `TerminalScrollback`.
   uint32 scrolled_into_history = 3;
   TerminalCursor cursor = 4;
   uint32 modes = 5;
@@ -209,8 +221,12 @@ message Frame {
   optional string title = 6;
   uint32 cols = 7;
   uint32 lines = 8;
-  // Historique remplacé (effacé, redimensionné, ou compte perdu) : toutes les lignes visibles suivent.
+  // Historique remplacé (effacé, redimensionné, écran changé) : toutes les lignes visibles suivent.
   bool history_reset = 9;
   uint32 cursor_shape = 10;
   bool cursor_blinking = 11;
+  // Liste complète des couleurs posées par l'application, valable si `colors_changed` (vide : plus
+  // aucune).
+  repeated ColorOverride colors = 12;
+  bool colors_changed = 13;
 }

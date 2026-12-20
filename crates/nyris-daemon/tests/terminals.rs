@@ -899,4 +899,76 @@ mod unix {
             .unwrap();
         assert_eq!(wait_exit(&mut events, &id).await, Some(7));
     }
+
+    /// Images reçues jusqu'à ce que `done` soit vrai pour l'une d'elles (comprise), appliquées à l'écran.
+    async fn frames_until(
+        view: &mut View,
+        what: &str,
+        done: impl Fn(&v1::Frame) -> bool,
+    ) -> Vec<v1::Frame> {
+        let deadline = Instant::now() + WAIT;
+        let mut frames = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match timeout(left, view.stream.next()).await {
+                Ok(Some(TerminalUpdate::Frame(f))) => {
+                    let last = done(&f);
+                    frames.push(f.clone());
+                    view.screen.apply(TerminalUpdate::Frame(f));
+                    if last {
+                        return frames;
+                    }
+                }
+                Ok(other) => panic!("image attendue ({what}) : {other:?}"),
+                Err(_) => panic!("{what} : pas vu en {WAIT:?}, écran :\n{:#?}", view.screen),
+            }
+        }
+    }
+
+    /// Historique plein (5000 lignes) : une ligne de plus défile exactement, sans remise à zéro.
+    #[tokio::test]
+    async fn full_history_scrolls_exactly() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let mut view = View::attach(&conn, &id, 80, 24).await;
+        conn.terminal_input(&id, &line("seq 1 6000")).await.unwrap();
+        view.until_line("6000").await;
+        view.settle(Duration::from_millis(300)).await;
+        conn.terminal_input(&id, &line("echo x")).await.unwrap();
+        let frames = frames_until(&mut view, "x", |f| {
+            f.rows.iter().any(|r| {
+                r.row
+                    .as_ref()
+                    .is_some_and(|r| row_text(r).trim_end() == "x")
+            })
+        })
+        .await;
+        assert!(frames.iter().all(|f| !f.history_reset), "{frames:#?}");
+        let scrolled: u32 = frames.iter().map(|f| f.scrolled_into_history).sum();
+        assert!(scrolled >= 1, "{frames:#?}");
+    }
+
+    /// Une couleur de palette posée par l'application (OSC 4) part dans une image, liste complète.
+    #[tokio::test]
+    async fn color_override_reaches_frame() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let mut view = View::attach(&conn, &id, 80, 24).await;
+        conn.terminal_input(&id, &line(r"printf '\033]4;1;rgb:12/34/56\007'"))
+            .await
+            .unwrap();
+        let frames = frames_until(&mut view, "couleur", |f| f.colors_changed).await;
+        let colors = &frames.last().unwrap().colors;
+        assert_eq!(
+            colors,
+            &[v1::ColorOverride {
+                index: 1,
+                rgb: 0x12_3456
+            }]
+        );
+    }
 }

@@ -10,12 +10,13 @@ use alacritty_terminal::grid::{
 };
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::color::COUNT as COLORS;
 use alacritty_terminal::term::{MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     CharsetIndex, Color, CursorShape, CursorStyle, Handler, NamedColor, Processor, Rgb,
     StandardCharset, TabulationClearMode,
 };
-use nyris_protocol::v1::{TerminalGrid, TerminalSnapshot, TitleEntry};
+use nyris_protocol::v1::{ColorOverride, TerminalGrid, TerminalSnapshot, TitleEntry};
 use prost::Message;
 
 pub use nyris_protocol::v1::{Row, StyleRun, TerminalCursor as Cursor};
@@ -50,6 +51,10 @@ pub struct Snapshot {
     pub cursor_blinking: bool,
     pub title: Option<String>,
     pub title_stack: Vec<Option<String>>,
+    /// Couleurs posées par l'application (OSC 4, 10, 11…) : index alacritty, par ordre croissant.
+    pub colors: Vec<(u16, [u8; 3])>,
+    /// Lignes d'historique gardées au plus par l'écran primaire ; 0 : aucune.
+    pub scrollback_limit: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +100,15 @@ impl Snapshot {
                 .iter()
                 .map(|t| TitleEntry { title: t.clone() })
                 .collect(),
+            colors: self
+                .colors
+                .iter()
+                .map(|&(index, [r, g, b])| ColorOverride {
+                    index: index.into(),
+                    rgb: u32::from_be_bytes([0, r, g, b]),
+                })
+                .collect(),
+            scrollback_limit: Some(self.scrollback_limit),
         }
         .encode_to_vec()
     }
@@ -157,6 +171,20 @@ impl Snapshot {
                 .iter()
                 .map(|t| t.title.as_deref().map(truncate))
                 .collect(),
+            // Un index hors palette ferait paniquer la restauration.
+            colors: p
+                .colors
+                .iter()
+                .filter(|c| c.index < COLORS as u32)
+                .map(|c| {
+                    let [_, r, g, b] = c.rgb.to_be_bytes();
+                    (c.index as u16, [r, g, b])
+                })
+                .collect(),
+            // Absente (point de reprise antérieur) : la limite par défaut.
+            scrollback_limit: p
+                .scrollback_limit
+                .unwrap_or(crate::DEFAULT_SCROLLBACK as u32),
         })
     }
 
@@ -176,7 +204,15 @@ pub(crate) fn cursor_style<T>(term: &Term<T>) -> (u8, bool) {
     (shape as u8, style.blinking)
 }
 
-pub(crate) fn capture<T>(term: &Term<T>) -> Snapshot {
+/// Couleurs posées par l'application, par index croissant.
+pub(crate) fn color_overrides<T>(term: &Term<T>) -> Vec<(u16, [u8; 3])> {
+    (0..COLORS)
+        .filter_map(|i| term.colors()[i].map(|Rgb { r, g, b }| (i as u16, [r, g, b])))
+        .collect()
+}
+
+/// `scrollback` : la limite d'historique de l'émulateur, qu'alacritty ne dit pas.
+pub(crate) fn capture<T>(term: &Term<T>, scrollback: usize) -> Snapshot {
     let alt = term.mode().contains(TermMode::ALT_SCREEN);
     let (primary, alt_grid) = if alt {
         (term.inactive_grid(), term.grid())
@@ -205,6 +241,8 @@ pub(crate) fn capture<T>(term: &Term<T>) -> Snapshot {
             .iter()
             .map(|t| t.as_deref().map(truncate))
             .collect(),
+        colors: color_overrides(term),
+        scrollback_limit: u32::try_from(scrollback).unwrap_or(u32::MAX),
     }
 }
 
@@ -269,6 +307,9 @@ pub(crate) fn apply<T: EventListener>(
         term.push_title();
     }
     term.set_title(snapshot.title.clone());
+    for &(index, [r, g, b]) in &snapshot.colors {
+        term.set_color(index.into(), Rgb { r, g, b });
+    }
 
     // Grilles en dernier, curseurs compris : tout ce qui précède déplace le curseur. Écrire la grille
     // inactive directement évite `swap_alt`, qui écrase le curseur sauvegardé du primaire.

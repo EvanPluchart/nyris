@@ -1,6 +1,7 @@
 //! Protocole Nyris : schéma protobuf versionné et tramage des messages.
 
 mod frame;
+pub mod term;
 
 pub use frame::{FrameError, read_frame, write_frame};
 

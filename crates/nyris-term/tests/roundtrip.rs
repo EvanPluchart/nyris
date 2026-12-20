@@ -857,3 +857,47 @@ fn title_memory_is_bounded() {
             .all(|t| t.len() <= 1024)
     );
 }
+
+/// Couleurs posées par l'application (OSC 4, OSC 11) : dans l'instantané, réappliquées à la restauration ;
+/// un index hors palette (point de reprise forgé) est écarté au décodage.
+#[test]
+fn color_overrides_survive_roundtrip() {
+    let mut emu = Emulator::new(COLS, ROWS, HIST);
+    emu.feed(b"\x1b]4;1;rgb:12/34/56\x07\x1b]11;rgb:00/00/00\x07");
+    let expected = vec![(1, [0x12, 0x34, 0x56]), (257, [0, 0, 0])];
+    assert_eq!(emu.color_overrides(), expected);
+    let snapshot = through_bytes(&emu.snapshot());
+    assert_eq!(snapshot.colors, expected);
+    let copy = Emulator::restore(&snapshot, HIST);
+    assert_eq!(copy.color_overrides(), expected);
+    assert_same(&emu, &copy, "couleurs");
+
+    let mut forged = emu.snapshot();
+    forged.colors.push((269, [1, 2, 3]));
+    forged.colors.push((u16::MAX, [1, 2, 3]));
+    let decoded = Snapshot::decode(&forged.encode()).expect("décodage");
+    assert_eq!(decoded.colors, expected);
+    Emulator::restore(&decoded, HIST);
+}
+
+/// La limite d'historique voyage avec l'instantané, 0 compris (aucun historique).
+#[test]
+fn scrollback_limit_in_snapshot() {
+    for limit in [HIST, 0] {
+        let emu = Emulator::new(COLS, ROWS, limit);
+        let snapshot = through_bytes(&emu.snapshot());
+        assert_eq!(snapshot.scrollback_limit, limit as u32);
+    }
+}
+
+/// Lignes entrées dans l'historique, comptées même quand il est plein ; aucune sans historique.
+#[test]
+fn lines_pushed_counts_past_a_full_history() {
+    let mut emu = Emulator::new(COLS, ROWS, 10);
+    emu.feed("x\r\n".repeat(100).as_bytes());
+    assert_eq!(emu.history_size(), 10);
+    assert_eq!(emu.lines_pushed(), 100 + 1 - u64::from(ROWS));
+    let mut none = Emulator::new(COLS, ROWS, 0);
+    none.feed("x\r\n".repeat(100).as_bytes());
+    assert_eq!(none.lines_pushed(), 0);
+}

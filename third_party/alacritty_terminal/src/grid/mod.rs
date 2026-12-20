@@ -135,6 +135,7 @@ pub struct Grid<T> {
 
     /// Maximum number of lines in history.
     max_scroll_limit: usize,
+    history_pushed: u64, // nyris-patch: lines that entered history (full history included)
 }
 
 impl<T: GridCell + Default + PartialEq> Grid<T> {
@@ -147,9 +148,11 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             cursor: Cursor::default(),
             lines,
             columns,
+            history_pushed: 0, // nyris-patch
         }
     }
 
+    pub fn history_pushed(&self) -> u64 { self.history_pushed } // nyris-patch
     /// Update the size of the scrollback history.
     pub fn update_history(&mut self, history_size: usize) {
         let current_history_size = self.history_size();
@@ -272,6 +275,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         if region.start == 0 {
             // Create scrollback for the new lines.
             self.increase_scroll_limit(positions);
+            if self.max_scroll_limit > 0 { self.history_pushed += positions as u64; } // nyris-patch
 
             // Swap the lines fixed at the top to their target positions after rotation.
             //

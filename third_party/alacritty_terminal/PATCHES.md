@@ -58,6 +58,22 @@ effaçait ces cellules, l'original non. Le test `random_bytes_always_roundtrip` 
 flux et redimensionnements après restauration) le trouvait ; avec l'invariant tenu, `occ` n'a plus
 d'effet visible.
 
+Compteur d'historique (J2b tâche 1), 4 lignes ajoutées dans `src/grid/mod.rs` : un champ de `Grid`, son
+initialisation dans `Grid::new`, un accesseur et l'incrément dans `scroll_up`.
+
+```rust
+    history_pushed: u64, // nyris-patch: lines that entered history (full history included)
+            history_pushed: 0, // nyris-patch
+    pub fn history_pushed(&self) -> u64 { self.history_pushed } // nyris-patch
+            if self.max_scroll_limit > 0 { self.history_pushed += positions as u64; } // nyris-patch
+```
+
+Total des lignes entrées dans l'historique depuis la création de la grille, compté là où elles y entrent
+(`scroll_up` quand la région part du haut, effacement de l'écran compris), y compris quand l'historique
+est plein et que les plus anciennes en sortent. Une grille sans historique (`max_scroll_limit` 0 : écran
+alternatif, ou historique désactivé) ne compte rien. La taille de l'historique ne suffit pas : plein, elle
+ne bouge plus, et le démon perdait le compte du défilement (`Frame.scrolled_into_history`).
+
 Montée de version : recopier la nouvelle version publiée, réappliquer ces lignes (`grep nyris-patch`),
 changer l'épinglage `=0.26.0` du `Cargo.toml` racine, puis `cargo test -p nyris-term`.
 

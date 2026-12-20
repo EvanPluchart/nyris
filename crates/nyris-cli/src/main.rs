@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use nyris_protocol::term::{logical_lines, modes::ALT_SCREEN};
 use nyris_protocol::v1::{self, ClientKind};
 use nyris_runtime::Paths;
 use nyris_runtime::client::{ClientError, TerminalUpdate, connect, ensure_daemon};
@@ -23,8 +24,6 @@ const PTY_HOST_WAIT: Duration = Duration::from_secs(2);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Instantané d'un terminal : un terminal en restauration ne répond qu'une fois restauré.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// `TermMode::ALT_SCREEN` d'alacritty.
-const ALT_SCREEN: u32 = 1 << 12;
 
 #[derive(Parser)]
 #[command(
@@ -427,58 +426,15 @@ fn screen_text(s: &v1::TerminalSnapshot, scrollback: bool) -> Vec<String> {
     let grid = grid.as_ref().unwrap_or(&empty);
     // Historique : du plus récent au plus ancien dans l'instantané.
     let history = grid.scrollback.iter().rev().filter(|_| scrollback);
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for row in history.chain(&grid.rows) {
-        line.push_str(&row_text(row));
-        if row.wrapped {
-            // Rangée repliée : pleine jusqu'au bout. Ses cellules vides de fin, omises dans
-            // l'instantané, sont des espaces de la ligne (repli sur une espace).
-            let cells: usize = row
-                .runs
-                .iter()
-                .map(|r| match r.widths.len() {
-                    0 => r.text.chars().count(),
-                    n => n,
-                })
-                .sum();
-            let missing = (s.cols as usize).saturating_sub(cells);
-            line.extend(std::iter::repeat_n(' ', missing));
-        } else {
-            lines.push(printable(line.trim_end()));
-            line.clear();
-        }
-    }
-    if !line.is_empty() {
-        lines.push(printable(line.trim_end()));
-    }
+    let rows: Vec<v1::Row> = history.chain(&grid.rows).cloned().collect();
+    let mut lines: Vec<String> = logical_lines(&rows, s.cols as usize)
+        .iter()
+        .map(|l| printable(l))
+        .collect();
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
     lines
-}
-
-/// Texte brut d'une rangée, sans les cellules d'espacement des caractères larges.
-fn row_text(row: &v1::Row) -> String {
-    let mut text = String::new();
-    for run in &row.runs {
-        if run.widths.is_empty() {
-            text.push_str(&run.text);
-            continue;
-        }
-        // Un octet par cellule : bits 0–1 la largeur (2, 3 : espacement), bits 2–7 le nombre de
-        // caractères de largeur nulle qui suivent le sien.
-        let mut chars = run.text.chars();
-        for &w in &run.widths {
-            let cell = chars.by_ref().take(1 + usize::from(w >> 2));
-            if w & 3 < 2 {
-                text.extend(cell);
-            } else {
-                cell.for_each(drop);
-            }
-        }
-    }
-    text
 }
 
 /// Attend `request` au plus `limit` ; au-delà, elle est abandonnée avec sa connexion.
@@ -583,18 +539,6 @@ mod tests {
             runs: vec![run(text, &[])],
             wrapped,
         }
-    }
-
-    #[test]
-    fn row_text_drops_wide_spacers() {
-        let row = v1::Row {
-            runs: vec![
-                run("日 本  e\u{301}", &[1, 2, 1, 2, 0, 4]),
-                run("ok   ", &[]),
-            ],
-            wrapped: false,
-        };
-        assert_eq!(row_text(&row), "日本 e\u{301}ok   ");
     }
 
     /// Rangées repliées recollées (historique compris, à travers la limite de l'écran), espaces au

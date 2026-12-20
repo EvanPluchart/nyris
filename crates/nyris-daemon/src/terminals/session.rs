@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use nyris_protocol::v1::{self, event};
-use nyris_term::{Cursor, DEFAULT_SCROLLBACK, Emulator, ReplyPalette, Row};
+use nyris_term::{Cursor, Emulator, ReplyPalette, Row};
 use prost::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -146,9 +146,11 @@ pub(super) struct View {
     pub modes: u32,
     pub style: (u8, bool),
     pub title: Option<String>,
-    /// Lignes poussées dans l'historique depuis le début.
+    /// Couleurs posées par l'application (index alacritty, 0xRRGGBB).
+    pub colors: Vec<(u16, [u8; 3])>,
+    /// Lignes entrées dans l'historique de l'écran actif (`Emulator::lines_pushed`).
     pub scrolled: u64,
-    /// Change quand l'historique est remplacé (compte de lignes perdu).
+    /// Change quand l'historique est remplacé : bascule d'écran, effacement, redimensionnement.
     pub epoch: u64,
 }
 
@@ -301,7 +303,6 @@ impl Terminal {
             replies_dropped: false,
             view: None,
             title,
-            scrolled: 0,
             epoch: 0,
             marks: Marks::default(),
         };
@@ -471,7 +472,6 @@ struct Session {
     /// Vue de l'écran courant, calculée à la première demande.
     view: Option<Arc<View>>,
     title: Option<String>,
-    scrolled: u64,
     epoch: u64,
     marks: Marks,
 }
@@ -756,16 +756,17 @@ impl Session {
     /// défilement, nouvelle génération.
     fn apply(&mut self, step: impl FnOnce(&mut Emulator)) {
         let alt = self.emu.alt_screen();
-        let history = self.emu.history_size();
+        let (history, pushed) = (self.emu.history_size(), self.emu.lines_pushed());
         step(&mut self.emu);
-        // ponytail: lignes poussées dans l'historique comptées par l'écart de sa taille, exact tant
-        // qu'il n'est pas plein. Historique plein (5000 lignes), effacé ou écran changé : compte perdu,
-        // l'historique est annoncé remplacé. Un compte exact demanderait un compteur dans alacritty.
-        let now = self.emu.history_size();
-        if alt != self.emu.alt_screen() || now < history || now >= DEFAULT_SCROLLBACK {
+        // Moins de lignes que celles d'avant plus les entrées (bornées par la limite) : l'historique a
+        // été effacé, même s'il s'est rempli à nouveau depuis. Écran changé : l'autre historique.
+        let entered =
+            usize::try_from(self.emu.lines_pushed().saturating_sub(pushed)).unwrap_or(usize::MAX);
+        let expected = history
+            .saturating_add(entered)
+            .min(self.emu.scrollback_limit());
+        if alt != self.emu.alt_screen() || self.emu.history_size() < expected {
             self.epoch += 1;
-        } else {
-            self.scrolled += (now - history) as u64;
         }
 
         let replies = self.emu.take_replies();
@@ -962,7 +963,8 @@ impl Session {
             modes: self.emu.modes(),
             style: self.emu.cursor_style(),
             title: self.title.clone(),
-            scrolled: self.scrolled,
+            colors: self.emu.color_overrides(),
+            scrolled: self.emu.lines_pushed(),
             epoch: self.epoch,
         });
         self.view = Some(view.clone());
