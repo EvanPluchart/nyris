@@ -96,6 +96,9 @@ pub(super) struct Meta {
     pub restored: bool,
     /// `TerminalKill` reçu : le terminal est oublié une fois sa sortie accusée (`acks`).
     pub kill_requested: bool,
+    /// Shell relancé après un redémarrage (`reborn`), `Spawn` pas encore abouti : `kill` passe par
+    /// la tâche de relance.
+    pub reborning: bool,
 }
 
 pub(super) enum Cmd {
@@ -253,6 +256,7 @@ impl Terminal {
             accepted,
             restored: false,
             kill_requested: false,
+            reborning: false,
         }));
         let pending = Arc::new(AtomicUsize::new(0));
         let reads = Reads::default();

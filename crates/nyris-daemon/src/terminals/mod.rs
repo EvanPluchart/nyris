@@ -528,6 +528,7 @@ impl Terminals {
             // Shell neuf : ni invite ni OSC 7 encore.
             meta.shell_ready = false;
             meta.cwd_reported = false;
+            meta.reborning = true;
         }
         let (reset_tx, reset) = oneshot::channel();
         term.send(Cmd::Reborn(restore::separator(), reset_tx));
@@ -540,6 +541,7 @@ impl Terminals {
         };
         let command = self.command(Vec::new(), Vec::new());
         let host = self.host.clone();
+        let reap = self.out.reap.clone();
         tokio::spawn(async move {
             // Le nouveau PTY porte le même identifiant : avant lui, l'accusé de l'ancien flux est remis
             // à zéro, et celui qui était peut-être en route est parti. Thread arrêté : terminal fermé.
@@ -561,19 +563,47 @@ impl Terminals {
                 cols: cols.into(),
                 rows: rows.into(),
             };
-            // Connexion du moment, après l'attente.
-            let client = host.borrow().clone();
+            // Connexion du moment, attendue comme pour une création. Sans elle, le terminal n'est pas
+            // sorti : marqué sorti, il serait effacé (base et historique) au démarrage suivant.
+            let mut host = host;
+            let client = match timeout(HOST_WAIT, host.wait_for(Option::is_some)).await {
+                Ok(Ok(client)) => client.clone(),
+                _ => None,
+            };
+            // Tué pendant l'attente : aucun PTY à accuser, oublié directement.
+            if term.meta().kill_requested {
+                term.meta().reborning = false;
+                let _ = reap.send(term.id.clone());
+                return;
+            }
             let spawned = match client {
-                Some(client) => client.spawn(spawn).await,
-                None => Err(io::Error::other("pty-host injoignable")),
+                Some(client) => client.spawn(spawn).await.map(|pid| (pid, client)),
+                None => Err(io::ErrorKind::BrokenPipe.into()),
             };
             match spawned {
-                Ok(pid) => {
+                Ok((pid, client)) => {
                     tracing::info!(pty_id = term.id, pid, "shell relancé après redémarrage");
-                    term.meta().pid = pid;
+                    let killed = {
+                        let mut meta = term.meta();
+                        meta.pid = pid;
+                        meta.reborning = false;
+                        meta.kill_requested
+                    };
+                    // `kill` arrivé pendant `Spawn` : il a laissé le signal à cette tâche.
+                    if killed && let Err(e) = client.kill(&term.id, 0).await {
+                        tracing::warn!(pty_id = term.id, error = %e, "shell relancé non tué");
+                    }
+                }
+                // Connexion perdue : relancé par le prochain `List` (un second séparateur au plus).
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                    tracing::warn!(pty_id = term.id, "pty-host injoignable, relance différée");
+                    let mut meta = term.meta();
+                    meta.reborning = false;
+                    meta.restored = true;
                 }
                 Err(e) => {
                     tracing::warn!(pty_id = term.id, error = %e, "shell non relancé");
+                    term.meta().reborning = false;
                     term.send(Cmd::Exited(None));
                 }
             }
@@ -736,8 +766,9 @@ impl Terminals {
         req: v1::TerminalCreate,
     ) -> Result<String, v1::Error> {
         // Attentes d'abord : rien n'est encore créé si le demandeur part pendant l'une d'elles.
-        let (argv, env) = self.command(req.argv, req.env).await;
-        let client = self.wait_host().await?;
+        // Ensemble : 5 s au plus, sous le délai du CLI (10 s).
+        let ((argv, env), client) = tokio::join!(self.command(req.argv, req.env), self.wait_host());
+        let client = client?;
         let id = uuid::Uuid::now_v7().to_string();
         let (cols, rows) = size(
             if req.cols == 0 { 80 } else { req.cols },
@@ -1019,17 +1050,29 @@ impl Terminals {
         let term = self.get(id).ok_or_else(|| not_found(id))?;
         // Noté avant le signal : sa sortie, une fois accusée, l'oubliera (`session::acks`). Déjà
         // sorti : oublié tout de suite.
-        let exited = {
+        let (exited, reborning) = {
             let mut meta = term.meta();
             meta.kill_requested = true;
-            meta.exit.is_some()
+            (meta.exit.is_some(), meta.reborning)
         };
         if exited {
             self.forget(id);
             return Ok(());
         }
-        let client = self.host.borrow().clone().ok_or_else(unavailable)?;
-        client.kill(id, 0).await.map_err(pty_host_error)
+        // Shell en cours de relance : sa tâche voit la demande (avant ou après `Spawn`).
+        if reborning {
+            return Ok(());
+        }
+        let client = self.host.borrow().clone();
+        let killed = match client {
+            Some(client) => client.kill(id, 0).await.map_err(pty_host_error),
+            None => Err(unavailable()),
+        };
+        // Signal non parti : une sortie venue plus tard ne doit pas oublier le terminal.
+        if killed.is_err() {
+            term.meta().kill_requested = false;
+        }
+        killed
     }
 
     pub(crate) fn set_client_info(&self, conn: &ConnHandle, req: v1::TerminalSetClientInfo) {
@@ -1571,6 +1614,60 @@ mod tests {
         terminals.forget(&id);
         assert!(!dir.join(&id).exists());
         assert!(dir.exists());
+    }
+
+    /// Relance après redémarrage sans pty-host joignable : le terminal n'est pas sorti (sa ligne et
+    /// son historique survivent) et le prochain `List` le relancera.
+    #[tokio::test]
+    async fn reborn_without_host_is_deferred() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let id = seed(&db, &dir, b"x");
+        terminals.restore_all();
+        let term = terminals.map().get(&id).cloned().unwrap();
+        term.meta().restored = false;
+        terminals.reborn(term.clone());
+        until("relance différée", || term.meta().restored).await;
+        let meta = term.meta();
+        assert!(meta.exit.is_none() && !meta.reborning);
+        drop(meta);
+        assert!(!lock(&db).terminals().unwrap()[0].exited);
+        assert!(dir.join(&id).exists());
+    }
+
+    /// `kill` pendant la relance : accepté, puis le terminal est oublié au lieu d'être relancé.
+    #[tokio::test]
+    async fn kill_during_reborn_forgets() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let id = seed(&db, &dir, b"x");
+        terminals.restore_all();
+        let term = terminals.map().get(&id).cloned().unwrap();
+        term.meta().restored = false;
+        term.meta().reborning = true;
+        let kill = v1::TerminalKill {
+            terminal_id: id.clone(),
+        };
+        let (reap, mut reaped) = mpsc::unbounded_channel();
+        let mut terminals = terminals;
+        terminals.out.reap = reap;
+        terminals.kill(kill).await.unwrap();
+        terminals.reborn(term.clone());
+        let got = timeout(WAIT, reaped.recv()).await.unwrap();
+        assert_eq!(got.as_deref(), Some(id.as_str()));
+        assert!(term.meta().pid == 0 && !term.meta().reborning);
+    }
+
+    /// `kill` sans pty-host : erreur, et la demande n'est pas gardée.
+    #[tokio::test]
+    async fn failed_kill_is_not_remembered() {
+        let (terminals, _host) = bare();
+        let term = add(&terminals, "t");
+        let kill = v1::TerminalKill {
+            terminal_id: "t".into(),
+        };
+        assert!(terminals.kill(kill).await.is_err());
+        assert!(!term.meta().kill_requested);
     }
 
     /// Se réattacher dix fois (`TerminalDetach` entre deux) laisse une seule tâche de flux ; oublier
