@@ -570,9 +570,9 @@ impl Terminals {
                 Ok(Ok(client)) => client.clone(),
                 _ => None,
             };
-            // Tué pendant l'attente : aucun PTY à accuser, oublié directement.
+            // Tué pendant l'attente : aucun PTY à accuser, oublié directement (`reborning` reste vrai :
+            // un second `kill` d'ici là passe aussi par cette tâche).
             if term.meta().kill_requested {
-                term.meta().reborning = false;
                 let _ = reap.send(term.id.clone());
                 return;
             }
@@ -594,17 +594,20 @@ impl Terminals {
                         tracing::warn!(pty_id = term.id, error = %e, "shell relancé non tué");
                     }
                 }
-                // Connexion perdue : relancé par le prochain `List` (un second séparateur au plus).
-                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
-                    tracing::warn!(pty_id = term.id, "pty-host injoignable, relance différée");
+                // Jamais « sorti » : la base et l'historique seraient effacés au démarrage suivant.
+                // Relancé par le prochain `List` (un second séparateur au plus) ; s'il y est (`Spawn`
+                // abouti, réponse perdue), `apply_list` porte un `kill` resté en attente.
+                Err(e) => {
+                    tracing::warn!(pty_id = term.id, error = %e, "shell non relancé, relance différée");
                     let mut meta = term.meta();
+                    // Refusé par un hôte joignable : aucun shell, rien à tuer.
+                    if meta.kill_requested && e.kind() != io::ErrorKind::BrokenPipe {
+                        drop(meta);
+                        let _ = reap.send(term.id.clone());
+                        return;
+                    }
                     meta.reborning = false;
                     meta.restored = true;
-                }
-                Err(e) => {
-                    tracing::warn!(pty_id = term.id, error = %e, "shell non relancé");
-                    term.meta().reborning = false;
-                    term.send(Cmd::Exited(None));
                 }
             }
         });
@@ -705,12 +708,19 @@ impl Terminals {
                     None => continue,
                 },
             };
-            let mut meta = term.meta();
-            meta.pid = pty.pid;
-            // Taille du PTY, à l'émulateur seulement (repris à 80×24 avant la réponse).
-            if (meta.cols, meta.rows) != size {
-                (meta.cols, meta.rows) = size;
-                term.send(Cmd::Resize(size.0, size.1));
+            let kill = {
+                let mut meta = term.meta();
+                meta.pid = pty.pid;
+                // Taille du PTY, à l'émulateur seulement (repris à 80×24 avant la réponse).
+                if (meta.cols, meta.rows) != size {
+                    (meta.cols, meta.rows) = size;
+                    term.send(Cmd::Resize(size.0, size.1));
+                }
+                meta.kill_requested
+            };
+            // `kill` accepté pendant une relance dont la réponse s'est perdue avec la connexion.
+            if kill && let Err(e) = client.kill(&pty.pty_id, 0).await {
+                tracing::warn!(pty_id = pty.pty_id, error = %e, "kill en attente non envoyé");
             }
         }
     }
@@ -768,7 +778,9 @@ impl Terminals {
         // Attentes d'abord : rien n'est encore créé si le demandeur part pendant l'une d'elles.
         // Ensemble : 5 s au plus, sous le délai du CLI (10 s).
         let ((argv, env), client) = tokio::join!(self.command(req.argv, req.env), self.wait_host());
-        let client = client?;
+        client?;
+        // Connexion du moment : celle d'avant l'attente a pu tomber entre-temps.
+        let client = self.wait_host().await?;
         let id = uuid::Uuid::now_v7().to_string();
         let (cols, rows) = size(
             if req.cols == 0 { 80 } else { req.cols },
@@ -1068,9 +1080,13 @@ impl Terminals {
             Some(client) => client.kill(id, 0).await.map_err(pty_host_error),
             None => Err(unavailable()),
         };
-        // Signal non parti : une sortie venue plus tard ne doit pas oublier le terminal.
+        // Signal non parti : une sortie venue plus tard ne doit pas oublier le terminal. Sauf si une
+        // relance a commencé entre-temps : un autre `kill` lui a confié la demande.
         if killed.is_err() {
-            term.meta().kill_requested = false;
+            let mut meta = term.meta();
+            if !meta.reborning {
+                meta.kill_requested = false;
+            }
         }
         killed
     }
@@ -1655,7 +1671,7 @@ mod tests {
         terminals.reborn(term.clone());
         let got = timeout(WAIT, reaped.recv()).await.unwrap();
         assert_eq!(got.as_deref(), Some(id.as_str()));
-        assert!(term.meta().pid == 0 && !term.meta().reborning);
+        assert!(term.meta().pid == 0 && term.meta().reborning);
     }
 
     /// `kill` sans pty-host : erreur, et la demande n'est pas gardée.
