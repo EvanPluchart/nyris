@@ -9,6 +9,7 @@ directories.workspace = true
 getrandom.workspace = true
 nyris-protocol.workspace = true
 prost.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true

@@ -1,8 +1,9 @@
 //! Chemins, dossier privé, jeton local, publication du point d'accès et
-//! client du démon Nyris.
+//! client du démon Nyris, arbre de disposition des panneaux.
 
 pub mod client;
 pub mod endpoint;
+pub mod layout;
 mod mux;
 mod paths;
 pub mod token;

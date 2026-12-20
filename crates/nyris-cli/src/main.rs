@@ -11,6 +11,7 @@ use nyris_protocol::term::{logical_lines, modes::ALT_SCREEN};
 use nyris_protocol::v1::{self, ClientKind};
 use nyris_runtime::Paths;
 use nyris_runtime::client::{ClientError, TerminalUpdate, connect, ensure_daemon};
+use nyris_runtime::layout;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -216,7 +217,7 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
             let layout = if background {
                 None
             } else {
-                Some(parse_layout(
+                Some(layout::parse(
                     &within(REQUEST_TIMEOUT, conn.layout_get()).await?,
                 )?)
             };
@@ -227,7 +228,7 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
             };
             let id = within(CREATE_TIMEOUT, conn.terminal_create(create)).await?;
             if let Some(tree) = layout {
-                let tree = add_pane(tree, &id).to_string();
+                let tree = layout::to_json(&layout::add_pane(tree, &id));
                 if let Err(e) = within(REQUEST_TIMEOUT, conn.layout_set(&tree)).await {
                     // Le terminal existe : son identifiant permet de le retrouver (ou de le tuer).
                     let id = printable(&id);
@@ -335,85 +336,6 @@ fn printable(text: &str) -> String {
     out
 }
 
-/// Disposition enregistrée ; `None` si vide. Illisible ou de forme inconnue : erreur, pour ne jamais
-/// l'écraser.
-fn parse_layout(tree: &str) -> Result<Option<Value>, String> {
-    if tree.trim().is_empty() {
-        return Ok(None);
-    }
-    let unreadable = |why: String| format!("disposition illisible, laissée telle quelle : {why}");
-    let tree: Value = serde_json::from_str(tree).map_err(|e| unreadable(e.to_string()))?;
-    match active_panes(&tree) {
-        Some(0 | 1) => Ok(Some(tree)),
-        Some(_) => Err(unreadable("plusieurs panneaux actifs".into())),
-        None => Err(unreadable("forme inattendue".into())),
-    }
-}
-
-/// Nombre de panneaux actifs sous `node` ; `None` s'il n'a pas la forme d'un arbre de disposition :
-/// panneau `{"terminal": "<id>", "active"?: bool}`, ou scission `{"split": "h"|"v", "children":
-/// [nœuds…]}` d'au moins un enfant (une scission vide ne montre rien : l'app n'en écrit pas). Les
-/// autres clés sont permises (réglages futurs de l'app, comme les proportions).
-fn active_panes(node: &Value) -> Option<usize> {
-    let node = node.as_object()?;
-    if let Some(terminal) = node.get("terminal") {
-        terminal.as_str().filter(|_| !node.contains_key("split"))?;
-        return match node.get("active") {
-            None => Some(0),
-            Some(active) => active.as_bool().map(usize::from),
-        };
-    }
-    let split = node.get("split")?.as_str()?;
-    let children = node.get("children")?.as_array()?;
-    if !matches!(split, "h" | "v") || children.is_empty() || node.contains_key("active") {
-        return None;
-    }
-    children.iter().map(active_panes).sum()
-}
-
-/// `tree` (arbre de l'app : `{"split":"h|v","children":[…]}` ou `{"terminal":"<id>"}`, `h` = côte à
-/// côte, panneau actif marqué `"active": true`) avec le terminal `id` à droite du panneau actif ; il
-/// devient le panneau actif. Sans arbre, il en devient la racine.
-fn add_pane(tree: Option<Value>, id: &str) -> Value {
-    let pane = json!({ "terminal": id, "active": true });
-    let Some(mut root) = tree else {
-        return pane;
-    };
-    if !insert_right(&mut root, &pane) {
-        // Aucun panneau actif : à droite de tout.
-        root = json!({ "split": "h", "children": [root, pane] });
-    }
-    root
-}
-
-/// Place `pane` à droite du panneau actif de `node`, qui cesse de l'être ; faux sans panneau actif.
-fn insert_right(node: &mut Value, pane: &Value) -> bool {
-    if take_active(node) {
-        *node = json!({ "split": "h", "children": [node.take(), pane] });
-        return true;
-    }
-    let side_by_side = node["split"] == "h";
-    let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) else {
-        return false;
-    };
-    for i in 0..children.len() {
-        // Déjà dans une rangée : un frère de plus plutôt qu'une rangée imbriquée.
-        if side_by_side && take_active(&mut children[i]) {
-            children.insert(i + 1, pane.clone());
-            return true;
-        }
-        if insert_right(&mut children[i], pane) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Retire la marque `active` de `node` ; vrai s'il était actif.
-fn take_active(node: &mut Value) -> bool {
-    node.as_object_mut().and_then(|o| o.remove("active")) == Some(Value::Bool(true))
-}
-
 /// Lignes logiques de l'écran actif (historique d'abord si `scrollback`) : rangées repliées recollées,
 /// blancs de fin coupés, lignes vides du bas retirées.
 fn screen_text(s: &v1::TerminalSnapshot, scrollback: bool) -> Vec<String> {
@@ -451,63 +373,6 @@ async fn within<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn add_pane_splits_right_of_active() {
-        assert_eq!(
-            add_pane(None, "a"),
-            json!({ "terminal": "a", "active": true })
-        );
-        // Panneau actif dans une colonne : il est scindé en rangée.
-        let tree = json!({ "split": "v", "children": [
-            { "terminal": "a" },
-            { "terminal": "b", "active": true },
-        ]});
-        assert_eq!(
-            add_pane(Some(tree), "c"),
-            json!({ "split": "v", "children": [
-                { "terminal": "a" },
-                { "split": "h", "children": [
-                    { "terminal": "b" },
-                    { "terminal": "c", "active": true },
-                ]},
-            ]})
-        );
-        // Aucun panneau actif : à droite de tout.
-        assert_eq!(
-            add_pane(Some(json!({ "terminal": "a" })), "b"),
-            json!({ "split": "h", "children": [
-                { "terminal": "a" },
-                { "terminal": "b", "active": true },
-            ]})
-        );
-        assert_eq!(parse_layout("").unwrap(), None);
-    }
-
-    #[test]
-    fn parse_layout_rejects_unknown_shapes() {
-        let two_active = r#"{"split":"h","children":[{"terminal":"a","active":true},
-            {"terminal":"b","active":true}]}"#;
-        for tree in [
-            "{",
-            "null",
-            "{}",
-            "[]",
-            r#"{"type":"row"}"#,
-            two_active,
-            r#"{"split":"h","children":[]}"#,
-            r#"{"split":"x","children":[{"terminal":"a"}]}"#,
-            r#"{"terminal":1}"#,
-            r#"{"terminal":"a","active":"oui"}"#,
-            r#"{"split":"h","active":true,"children":[{"terminal":"a"}]}"#,
-        ] {
-            let err = parse_layout(tree).expect_err(tree);
-            assert!(err.starts_with("disposition illisible"), "{err}");
-        }
-        let tree = r#"{"split":"v","ratio":0.5,"children":[{"terminal":"a"},
-            {"split":"h","children":[{"terminal":"b","active":true}]}]}"#;
-        assert!(parse_layout(tree).unwrap().is_some());
-    }
 
     #[test]
     fn list_line_escapes_controls() {

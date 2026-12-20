@@ -1,0 +1,731 @@
+//! Arbre de disposition des panneaux de terminal, partagé par la CLI et l'app.
+//!
+//! Format figé par la CLI (J2a) : panneau `{"terminal": "<id>", "active"?: bool}`, scission
+//! `{"split": "h"|"v", "children": [≥ 1 nœud]}` (`h` = côte à côte) ; au plus un panneau actif ;
+//! les autres clés sont conservées. L'app ajoute `"sizes": [f32…]` sur une scission (pixels
+//! logiques par enfant), ignoré s'il ne correspond pas aux enfants.
+
+use nyris_protocol::v1;
+use serde_json::{Map, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    /// Côte à côte.
+    H,
+    /// L'un sous l'autre.
+    V,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Node {
+    Pane {
+        terminal: String,
+        active: bool,
+        extra: Map<String, Value>,
+    },
+    Split {
+        axis: Axis,
+        children: Vec<Node>,
+        sizes: Option<Vec<f32>>,
+        extra: Map<String, Value>,
+    },
+}
+
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum LayoutError {
+    #[error("disposition illisible, laissée telle quelle : {0}")]
+    Unreadable(String),
+}
+
+/// Disposition enregistrée ; `None` si vide. Illisible ou de forme inconnue : erreur, pour ne jamais
+/// l'écraser.
+pub fn parse(json: &str) -> Result<Option<Node>, LayoutError> {
+    if json.trim().is_empty() {
+        return Ok(None);
+    }
+    let value: Value =
+        serde_json::from_str(json).map_err(|e| LayoutError::Unreadable(e.to_string()))?;
+    let node =
+        from_value(value).ok_or_else(|| LayoutError::Unreadable("forme inattendue".into()))?;
+    if node.leaves().iter().filter(|(_, active)| *active).count() > 1 {
+        return Err(LayoutError::Unreadable("plusieurs panneaux actifs".into()));
+    }
+    Ok(Some(node))
+}
+
+/// Nœud lu depuis `value` ; `None` s'il n'a pas la forme d'un arbre de disposition. Une scission vide
+/// ne montre rien : l'app n'en écrit pas.
+fn from_value(value: Value) -> Option<Node> {
+    let Value::Object(mut extra) = value else {
+        return None;
+    };
+    if let Some(terminal) = extra.remove("terminal") {
+        let Value::String(terminal) = terminal else {
+            return None;
+        };
+        if extra.contains_key("split") {
+            return None;
+        }
+        let active = match extra.remove("active") {
+            None => false,
+            Some(Value::Bool(active)) => active,
+            Some(_) => return None,
+        };
+        return Some(Node::Pane {
+            terminal,
+            active,
+            extra,
+        });
+    }
+    let axis = match extra.remove("split")?.as_str()? {
+        "h" => Axis::H,
+        "v" => Axis::V,
+        _ => return None,
+    };
+    let Value::Array(children) = extra.remove("children")? else {
+        return None;
+    };
+    if children.is_empty() || extra.contains_key("active") {
+        return None;
+    }
+    let children = children
+        .into_iter()
+        .map(from_value)
+        .collect::<Option<Vec<_>>>()?;
+    // Tailles mal formées : laissées telles quelles parmi les autres clés.
+    let sizes = extra
+        .remove("sizes")
+        .and_then(|raw| match serde_json::from_value(raw.clone()) {
+            Ok(sizes) => Some(sizes),
+            Err(_) => {
+                extra.insert("sizes".into(), raw);
+                None
+            }
+        });
+    Some(Node::Split {
+        axis,
+        children,
+        sizes,
+        extra,
+    })
+}
+
+pub fn to_json(node: &Node) -> String {
+    to_value(node).to_string()
+}
+
+fn to_value(node: &Node) -> Value {
+    let mut object = Map::new();
+    let extra = match node {
+        Node::Pane {
+            terminal,
+            active,
+            extra,
+        } => {
+            object.insert("terminal".into(), terminal.as_str().into());
+            if *active {
+                object.insert("active".into(), true.into());
+            }
+            extra
+        }
+        Node::Split {
+            axis,
+            children,
+            sizes,
+            extra,
+        } => {
+            let axis = match axis {
+                Axis::H => "h",
+                Axis::V => "v",
+            };
+            object.insert("split".into(), axis.into());
+            object.insert(
+                "children".into(),
+                children.iter().map(to_value).collect::<Vec<_>>().into(),
+            );
+            if let Some(sizes) = sizes {
+                object.insert("sizes".into(), sizes.as_slice().into());
+            }
+            extra
+        }
+    };
+    object.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+    Value::Object(object)
+}
+
+fn leaf(terminal: &str, active: bool) -> Node {
+    Node::Pane {
+        terminal: terminal.into(),
+        active,
+        extra: Map::new(),
+    }
+}
+
+fn row(children: Vec<Node>) -> Node {
+    Node::Split {
+        axis: Axis::H,
+        children,
+        sizes: None,
+        extra: Map::new(),
+    }
+}
+
+impl Node {
+    /// Terminaux des panneaux, en profondeur.
+    pub fn panes(&self) -> Vec<&str> {
+        self.leaves().into_iter().map(|(id, _)| id).collect()
+    }
+
+    pub fn active(&self) -> Option<&str> {
+        self.leaves()
+            .into_iter()
+            .find(|(_, active)| *active)
+            .map(|(id, _)| id)
+    }
+
+    /// Rend `id` seul panneau actif ; faux (et rien ne change) s'il est absent.
+    pub fn set_active(&mut self, id: &str) -> bool {
+        if !self.panes().contains(&id) {
+            return false;
+        }
+        self.mark_active(id);
+        true
+    }
+
+    /// Ajoute le panneau `new_id`, actif, après `target` le long de `axis` : frère si le parent de
+    /// `target` va déjà dans ce sens (ses tailles sont alors oubliées), sinon scission imbriquée à la
+    /// place de `target`. Cible absente : rien ne change.
+    pub fn insert(&mut self, target: &str, new_id: &str, axis: Axis) {
+        if !self.panes().contains(&target) {
+            return;
+        }
+        self.mark_active("");
+        self.insert_after(target, new_id, axis);
+    }
+
+    /// Retire le panneau `id` : `None` s'il est absent, `Some(None)` si l'arbre est alors vide, sinon
+    /// `Some(Some(actif))`. Retiré actif (ou aucun actif) : le précédent dans l'ordre prend la main,
+    /// sinon le suivant. Une scission à un enfant est remplacée par cet enfant.
+    pub fn remove(&mut self, id: &str) -> Option<Option<String>> {
+        let order: Vec<String> = self.panes().into_iter().map(str::to_owned).collect();
+        let at = order.iter().position(|p| p == id)?;
+        if self.prune(id) {
+            return Some(None);
+        }
+        if let Some(active) = self.active() {
+            return Some(Some(active.to_owned()));
+        }
+        let remaining = self.panes();
+        let next = order[..at]
+            .iter()
+            .rev()
+            .chain(&order[at + 1..])
+            .find(|p| remaining.contains(&p.as_str()))?
+            .clone();
+        self.mark_active(&next);
+        Some(Some(next))
+    }
+
+    /// Tailles de la scission, si elles valent pour ses enfants (une par enfant, finies, > 0).
+    pub fn valid_sizes(&self) -> Option<&[f32]> {
+        let Node::Split {
+            children,
+            sizes: Some(sizes),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        (sizes.len() == children.len() && sizes.iter().all(|s| s.is_finite() && *s > 0.0))
+            .then_some(sizes.as_slice())
+    }
+
+    fn leaves(&self) -> Vec<(&str, bool)> {
+        match self {
+            Node::Pane {
+                terminal, active, ..
+            } => vec![(terminal.as_str(), *active)],
+            Node::Split { children, .. } => children.iter().flat_map(Node::leaves).collect(),
+        }
+    }
+
+    /// Seul `id` reste actif (aucun si `id` est absent).
+    fn mark_active(&mut self, id: &str) {
+        match self {
+            Node::Pane {
+                terminal, active, ..
+            } => *active = terminal == id,
+            Node::Split { children, .. } => children.iter_mut().for_each(|c| c.mark_active(id)),
+        }
+    }
+
+    /// Voir `insert` ; vrai une fois le panneau placé.
+    fn insert_after(&mut self, target: &str, new_id: &str, axis: Axis) -> bool {
+        let is_target =
+            |node: &Node| matches!(node, Node::Pane { terminal, .. } if terminal == target);
+        if is_target(self) {
+            *self = Node::Split {
+                axis,
+                children: vec![self.clone(), leaf(new_id, true)],
+                sizes: None,
+                extra: Map::new(),
+            };
+            return true;
+        }
+        let Node::Split {
+            axis: own,
+            children,
+            sizes,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        for i in 0..children.len() {
+            if *own == axis && is_target(&children[i]) {
+                children.insert(i + 1, leaf(new_id, true));
+                *sizes = None;
+                return true;
+            }
+            if children[i].insert_after(target, new_id, axis) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Retire les panneaux `id` ; vrai si `self` est alors vide.
+    fn prune(&mut self, id: &str) -> bool {
+        let Node::Split {
+            children, sizes, ..
+        } = self
+        else {
+            return self.panes() == [id];
+        };
+        let before = children.len();
+        children.retain_mut(|c| !c.prune(id));
+        if children.len() != before {
+            *sizes = None;
+        }
+        match children.len() {
+            0 => true,
+            1 => {
+                *self = children.remove(0);
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `tree` avec le terminal `id`, actif, à droite du panneau actif ; sans panneau actif, à droite de
+/// tout ; sans arbre, il en devient la racine (sémantique de `nyris term new`).
+pub fn add_pane(tree: Option<Node>, id: &str) -> Node {
+    let Some(mut root) = tree else {
+        return leaf(id, true);
+    };
+    match root.active().map(str::to_owned) {
+        Some(active) => root.insert(&active, id, Axis::H),
+        None => root = row(vec![root, leaf(id, true)]),
+    }
+    root
+}
+
+/// Accorde `tree` à la liste des terminaux du démon : retire les panneaux absents de la liste ou sortis
+/// avec le code 0 ; garde les sortis avec un autre code ou un code inconnu (bandeau de relance) ; ajoute
+/// à droite de la racine les terminaux vivants, non `background`, absents de l'arbre ; laisse un seul
+/// panneau actif (le premier si aucun). Rend aussi les terminaux sortis avec 0 retirés, que l'appelant
+/// fait oublier au démon.
+pub fn reconcile(
+    tree: Option<Node>,
+    terminals: &[v1::TerminalInfo],
+) -> (Option<Node>, Vec<String>) {
+    let mut tree = tree;
+    let mut finished = Vec::new();
+    let panes: Vec<String> = tree
+        .as_ref()
+        .map(|t| t.panes().into_iter().map(str::to_owned).collect())
+        .unwrap_or_default();
+    for id in &panes {
+        match terminals.iter().find(|t| &t.terminal_id == id) {
+            Some(t) if !(t.exited && t.exit_code == Some(0)) => continue,
+            Some(_) => finished.push(id.clone()),
+            None => {}
+        }
+        if let Some(root) = &mut tree
+            && root.remove(id) == Some(None)
+        {
+            tree = None;
+        }
+    }
+    let mut present: Vec<String> = tree
+        .as_ref()
+        .map(|t| t.panes().into_iter().map(str::to_owned).collect())
+        .unwrap_or_default();
+    for t in terminals {
+        if t.exited || t.background || present.contains(&t.terminal_id) {
+            continue;
+        }
+        let pane = leaf(&t.terminal_id, false);
+        tree = Some(match tree {
+            None => pane,
+            Some(Node::Split {
+                axis: Axis::H,
+                mut children,
+                extra,
+                ..
+            }) => {
+                children.push(pane);
+                Node::Split {
+                    axis: Axis::H,
+                    children,
+                    sizes: None,
+                    extra,
+                }
+            }
+            Some(root) => row(vec![root, pane]),
+        });
+        present.push(t.terminal_id.clone());
+    }
+    if let Some(root) = &mut tree
+        && root.active().is_none()
+    {
+        let first = root.panes()[0].to_owned();
+        root.mark_active(&first);
+    }
+    (tree, finished)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Arbre lu depuis un littéral `json!`.
+    fn tree(value: Value) -> Node {
+        parse(&value.to_string()).unwrap().unwrap()
+    }
+
+    /// JSON écrit, relu en `Value` : l'ordre des clés dépend des fonctions de serde_json.
+    fn written(node: &Node) -> Value {
+        serde_json::from_str(&to_json(node)).unwrap()
+    }
+
+    fn info(id: &str, exited: bool, exit_code: Option<i32>, background: bool) -> v1::TerminalInfo {
+        v1::TerminalInfo {
+            terminal_id: id.into(),
+            exited,
+            exit_code,
+            background,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parse_accepts_cli_shapes() {
+        assert_eq!(parse("").unwrap(), None);
+        assert_eq!(parse("  \n").unwrap(), None);
+        let raw = json!({ "split": "v", "ratio": 0.5, "children": [
+            { "terminal": "a" },
+            { "split": "h", "children": [{ "terminal": "b", "active": true }] },
+        ]});
+        let node = tree(raw.clone());
+        assert_eq!(node.panes(), ["a", "b"]);
+        assert_eq!(node.active(), Some("b"));
+        assert_eq!(written(&node), raw);
+    }
+
+    #[test]
+    fn parse_rejects_unknown_shapes_and_two_active() {
+        let two_active = r#"{"split":"h","children":[{"terminal":"a","active":true},
+            {"terminal":"b","active":true}]}"#;
+        for raw in [
+            "{",
+            "null",
+            "{}",
+            "[]",
+            r#"{"type":"row"}"#,
+            two_active,
+            r#"{"split":"h","children":[]}"#,
+            r#"{"split":"x","children":[{"terminal":"a"}]}"#,
+            r#"{"terminal":1}"#,
+            r#"{"terminal":"a","active":"oui"}"#,
+            r#"{"terminal":"a","split":"h","children":[{"terminal":"b"}]}"#,
+            r#"{"split":"h","active":true,"children":[{"terminal":"a"}]}"#,
+        ] {
+            let err = parse(raw).expect_err(raw).to_string();
+            assert!(err.starts_with("disposition illisible"), "{err}");
+        }
+        assert_eq!(
+            parse(two_active).unwrap_err(),
+            LayoutError::Unreadable("plusieurs panneaux actifs".into())
+        );
+        // Tailles mal formées : clé conservée telle quelle, l'arbre reste lisible.
+        let raw = json!({ "split": "h", "sizes": "abc", "children": [{ "terminal": "a" }] });
+        let node = tree(raw.clone());
+        assert_eq!(node.valid_sizes(), None);
+        assert_eq!(written(&node), raw);
+    }
+
+    #[test]
+    fn add_pane_matches_cli() {
+        assert_eq!(
+            written(&add_pane(None, "a")),
+            json!({ "terminal": "a", "active": true })
+        );
+        // Panneau actif dans une colonne : il est scindé en rangée.
+        let column = tree(json!({ "split": "v", "children": [
+            { "terminal": "a" },
+            { "terminal": "b", "active": true },
+        ]}));
+        assert_eq!(
+            written(&add_pane(Some(column), "c")),
+            json!({ "split": "v", "children": [
+                { "terminal": "a" },
+                { "split": "h", "children": [
+                    { "terminal": "b" },
+                    { "terminal": "c", "active": true },
+                ]},
+            ]})
+        );
+        // Aucun panneau actif : à droite de tout, même si la racine est déjà une rangée.
+        assert_eq!(
+            written(&add_pane(Some(tree(json!({ "terminal": "a" }))), "b")),
+            json!({ "split": "h", "children": [
+                { "terminal": "a" },
+                { "terminal": "b", "active": true },
+            ]})
+        );
+        let row =
+            tree(json!({ "split": "h", "children": [{ "terminal": "a" }, { "terminal": "b" }] }));
+        assert_eq!(
+            written(&add_pane(Some(row), "c")),
+            json!({ "split": "h", "children": [
+                { "split": "h", "children": [{ "terminal": "a" }, { "terminal": "b" }] },
+                { "terminal": "c", "active": true },
+            ]})
+        );
+        // Suite de `nyris term new` : une seule rangée, le dernier actif.
+        let mut root = None;
+        for id in ["a", "b", "c"] {
+            root = Some(add_pane(root, id));
+        }
+        assert_eq!(
+            written(&root.unwrap()),
+            json!({ "split": "h", "children": [
+                { "terminal": "a" },
+                { "terminal": "b" },
+                { "terminal": "c", "active": true },
+            ]})
+        );
+    }
+
+    #[test]
+    fn unknown_keys_survive_roundtrip() {
+        let node = parse(r#"{"terminal":"a","active":true,"x":1}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            written(&node),
+            json!({ "terminal": "a", "active": true, "x": 1 })
+        );
+        let raw = json!({ "split": "h", "y": [1, 2], "sizes": [200.0, 300.0], "children": [
+            { "terminal": "a", "z": { "k": "v" } },
+            { "terminal": "b" },
+        ]});
+        assert_eq!(written(&tree(raw.clone())), raw);
+    }
+
+    #[test]
+    fn insert_down_nests_vertical() {
+        let mut node = tree(json!({ "split": "h", "sizes": [100.0, 200.0], "children": [
+            { "terminal": "a", "active": true },
+            { "terminal": "b" },
+        ]}));
+        node.insert("a", "c", Axis::V);
+        assert_eq!(
+            written(&node),
+            json!({ "split": "h", "sizes": [100.0, 200.0], "children": [
+                { "split": "v", "children": [{ "terminal": "a" }, { "terminal": "c", "active": true }] },
+                { "terminal": "b" },
+            ]})
+        );
+        // Racine seule : elle devient une colonne.
+        let mut node = tree(json!({ "terminal": "a" }));
+        node.insert("a", "b", Axis::V);
+        assert_eq!(
+            written(&node),
+            json!({ "split": "v", "children": [{ "terminal": "a" }, { "terminal": "b", "active": true }] })
+        );
+        // Cible absente : rien ne change.
+        let before = node.clone();
+        node.insert("zz", "c", Axis::H);
+        assert_eq!(node, before);
+    }
+
+    #[test]
+    fn insert_right_in_row_adds_sibling() {
+        let mut node = tree(json!({ "split": "h", "sizes": [100.0, 200.0], "children": [
+            { "terminal": "a" },
+            { "terminal": "b", "active": true },
+        ]}));
+        node.insert("a", "c", Axis::H);
+        assert_eq!(
+            written(&node),
+            json!({ "split": "h", "children": [
+                { "terminal": "a" },
+                { "terminal": "c", "active": true },
+                { "terminal": "b" },
+            ]})
+        );
+        assert!(node.set_active("b"));
+        assert_eq!(node.active(), Some("b"));
+        assert!(!node.set_active("zz"));
+        assert_eq!(node.active(), Some("b"));
+    }
+
+    #[test]
+    fn remove_collapses_and_picks_previous() {
+        let mut node = tree(json!({ "split": "h", "sizes": [1.0, 2.0], "children": [
+            { "terminal": "a" },
+            { "split": "v", "children": [{ "terminal": "b", "active": true }, { "terminal": "c" }] },
+        ]}));
+        assert_eq!(node.remove("zz"), None);
+        // Actif retiré : le précédent dans l'ordre prend la main ; la colonne à un enfant disparaît.
+        assert_eq!(node.remove("b"), Some(Some("a".into())));
+        assert_eq!(
+            written(&node),
+            json!({ "split": "h", "sizes": [1.0, 2.0], "children": [
+                { "terminal": "a", "active": true },
+                { "terminal": "c" },
+            ]})
+        );
+        // Premier retiré : le suivant ; la rangée à un enfant devient ce panneau.
+        assert_eq!(node.remove("a"), Some(Some("c".into())));
+        assert_eq!(written(&node), json!({ "terminal": "c", "active": true }));
+        // Panneau inactif retiré : l'actif reste.
+        let mut node = tree(json!({ "split": "h", "children": [
+            { "terminal": "a" }, { "terminal": "b" }, { "terminal": "c", "active": true },
+        ]}));
+        assert_eq!(node.remove("a"), Some(Some("c".into())));
+        assert_eq!(node.panes(), ["b", "c"]);
+        assert_eq!(node.valid_sizes(), None);
+        // Scission vide après retrait : elle disparaît aussi.
+        let mut node = tree(json!({ "split": "h", "children": [
+            { "split": "v", "children": [{ "terminal": "a" }] },
+            { "terminal": "b" },
+        ]}));
+        assert_eq!(node.remove("a"), Some(Some("b".into())));
+        assert_eq!(written(&node), json!({ "terminal": "b", "active": true }));
+    }
+
+    #[test]
+    fn remove_last_is_empty() {
+        let mut node = tree(json!({ "terminal": "a", "active": true }));
+        assert_eq!(node.remove("a"), Some(None));
+        let mut node = tree(json!({ "split": "v", "children": [{ "terminal": "a" }] }));
+        assert_eq!(node.remove("a"), Some(None));
+    }
+
+    #[test]
+    fn sizes_mismatch_ignored() {
+        let sized = |sizes: Value| {
+            tree(json!({ "split": "h", "sizes": sizes, "children": [
+                { "terminal": "a" }, { "terminal": "b" },
+            ]}))
+        };
+        assert_eq!(
+            sized(json!([200.0, 300.5])).valid_sizes(),
+            Some(&[200.0, 300.5][..])
+        );
+        for bad in [
+            json!([200.0]),
+            json!([1.0, 2.0, 3.0]),
+            json!([0.0, 1.0]),
+            json!([-1.0, 1.0]),
+            json!([1e40, 1.0]),
+            json!([]),
+        ] {
+            assert_eq!(sized(bad.clone()).valid_sizes(), None, "{bad}");
+        }
+        assert_eq!(tree(json!({ "terminal": "a" })).valid_sizes(), None);
+    }
+
+    #[test]
+    fn reconcile_drops_forgotten_and_exit0_keeps_failed() {
+        let node = tree(json!({ "split": "h", "children": [
+            { "terminal": "oublie" },
+            { "terminal": "fini", "active": true },
+            { "terminal": "echoue" },
+            { "terminal": "inconnu" },
+            { "terminal": "vivant" },
+        ]}));
+        let list = [
+            info("fini", true, Some(0), false),
+            info("echoue", true, Some(2), false),
+            info("inconnu", true, None, false),
+            info("vivant", false, None, false),
+        ];
+        let (node, dropped) = reconcile(Some(node), &list);
+        let node = node.unwrap();
+        assert_eq!(node.panes(), ["echoue", "inconnu", "vivant"]);
+        assert_eq!(node.active(), Some("echoue"));
+        // Seuls les terminaux encore listés sont à oublier côté démon.
+        assert_eq!(dropped, ["fini"]);
+        // Tout disparu : arbre vide.
+        let (node, dropped) = reconcile(Some(tree(json!({ "terminal": "oublie" }))), &[]);
+        assert_eq!((node, dropped), (None, Vec::<String>::new()));
+    }
+
+    #[test]
+    fn reconcile_adds_orphans_right() {
+        let list = [
+            info("a", false, None, false),
+            info("orphelin", false, None, false),
+            info("cache", false, None, true),
+            info("mort", true, Some(1), false),
+        ];
+        let (node, dropped) = reconcile(
+            Some(tree(json!({ "terminal": "a", "active": true }))),
+            &list,
+        );
+        assert!(dropped.is_empty());
+        assert_eq!(
+            written(&node.unwrap()),
+            json!({ "split": "h", "children": [
+                { "terminal": "a", "active": true },
+                { "terminal": "orphelin" },
+            ]})
+        );
+        // Racine déjà en rangée : un enfant de plus, tailles oubliées.
+        let row = tree(json!({ "split": "h", "sizes": [1.0, 2.0], "children": [
+            { "terminal": "a", "active": true }, { "terminal": "b" },
+        ]}));
+        let list = [
+            info("a", false, None, false),
+            info("b", false, None, false),
+            info("c", false, None, false),
+        ];
+        assert_eq!(
+            written(&reconcile(Some(row), &list).0.unwrap()),
+            json!({ "split": "h", "children": [
+                { "terminal": "a", "active": true }, { "terminal": "b" }, { "terminal": "c" },
+            ]})
+        );
+        // Sans arbre : les orphelins le forment.
+        let (node, _) = reconcile(None, &list);
+        assert_eq!(node.unwrap().panes(), ["a", "b", "c"]);
+        assert_eq!(reconcile(None, &[]).0, None);
+    }
+
+    #[test]
+    fn reconcile_fixes_missing_active() {
+        let list = [info("a", false, None, false), info("b", false, None, false)];
+        let node =
+            tree(json!({ "split": "v", "children": [{ "terminal": "a" }, { "terminal": "b" }] }));
+        let (node, _) = reconcile(Some(node), &list);
+        assert_eq!(node.unwrap().active(), Some("a"));
+        let (node, _) = reconcile(None, &list);
+        assert_eq!(node.unwrap().active(), Some("a"));
+    }
+}
