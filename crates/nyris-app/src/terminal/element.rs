@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Element, ElementId, ElementInputHandler, Entity, Font,
-    FontStyle, FontWeight, GlobalElementId, Hsla, InputHandler, InspectorElementId, LayoutId,
-    Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign,
-    TextInputConfiguration, TextRun, UTF16Selection, UnderlineStyle, Window, fill, outline, point,
-    px, relative, size,
+    App, Bounds, ClipboardItem, ContentMask, CursorStyle as Pointer, DispatchPhase, Element,
+    ElementId, ElementInputHandler, Entity, Font, FontStyle, FontWeight, GlobalElementId, Hitbox,
+    HitboxBehavior, Hsla, InputHandler, InspectorElementId, LayoutId, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString,
+    StrikethroughStyle, Style, TextAlign, TextInputConfiguration, TextRun, UTF16Selection,
+    UnderlineStyle, Window, fill, outline, point, px, relative, size,
 };
 use nyris_protocol::term::{cells, modes};
 use nyris_protocol::v1;
@@ -153,7 +154,11 @@ pub struct Prepaint {
     origin: gpui::Point<Pixels>,
     cell: gpui::Size<Pixels>,
     lines: Vec<(ShapedLine, Bgs)>,
+    /// Colonnes sélectionnées de chaque ligne peinte.
+    selection: Vec<Option<Range<u16>>>,
+    selection_bg: Hsla,
     cursor: Option<Cursor>,
+    hitbox: Hitbox,
 }
 
 impl Element for TerminalElement {
@@ -210,11 +215,15 @@ impl Element for TerminalElement {
             inner: ElementInputHandler::new(bounds, self.view.clone()),
         };
         window.handle_input(&focus, handler, cx);
+        self.mouse_listeners(bounds.origin, &p.hitbox, window, cx);
         window.paint_quad(fill(bounds, p.bg));
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (i, (line, bgs)) in p.lines.iter().enumerate() {
                 let y = p.origin.y + p.cell.height * i as f32;
-                for (range, color) in bgs {
+                // ponytail: sélection peinte en fond seulement, le texte garde ses couleurs
+                // (`selection_fg` des deux palettes = premier plan par défaut).
+                let selected = p.selection[i].clone().map(|r| (r, p.selection_bg));
+                for (range, color) in bgs.iter().chain(&selected) {
                     let x = p.origin.x + p.cell.width * f32::from(range.start);
                     let w = p.cell.width * f32::from(range.end - range.start);
                     window.paint_quad(fill(
@@ -240,6 +249,51 @@ impl Element for TerminalElement {
                 window.paint_quad(fill(back, p.bg));
                 line.paint(*origin, p.cell.height, TextAlign::Left, None, window, cx)
                     .ok();
+            }
+        });
+    }
+}
+
+impl TerminalElement {
+    /// Pointeur (I-beam sur la grille, flèche quand le programme reçoit la souris) et écouteurs :
+    /// appui et molette sur l'élément ; mouvement et relâché partout (un glissé sort de la vue).
+    fn mouse_listeners(
+        &self,
+        origin: Point<Pixels>,
+        hitbox: &Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let reported = self.view.read(cx).mouse_reported(window.modifiers());
+        let pointer = if reported {
+            Pointer::Arrow
+        } else {
+            Pointer::IBeam
+        };
+        window.set_cursor_style(pointer, hitbox);
+        let (view, hb) = (self.view.clone(), hitbox.clone());
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && hb.is_hovered(window) {
+                view.update(cx, |v, cx| v.mouse_down(e, origin, window, cx));
+            }
+        });
+        let (view, hb) = (self.view.clone(), hitbox.clone());
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble {
+                let hovered = hb.is_hovered(window);
+                view.update(cx, |v, cx| v.mouse_move(e, origin, hovered, cx));
+            }
+        });
+        let view = self.view.clone();
+        window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                view.update(cx, |v, _| v.mouse_up(e, origin));
+            }
+        });
+        let (view, hb) = (self.view.clone(), hitbox.clone());
+        window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && hb.should_handle_scroll(window) {
+                view.update(cx, |v, cx| v.scroll_wheel(e, origin, cx));
             }
         });
     }
@@ -343,8 +397,20 @@ impl TerminalView {
             (self.cursor_cell(bounds).origin, line)
         });
         self.line_cache = cache;
+        let span = self.selection.as_ref().and_then(|s| s.span(&self.model));
+        let selection: Vec<Option<Range<u16>>> = (0..lines.len())
+            .map(|v| {
+                let line = v as i64 - self.model.display_offset as i64;
+                span.and_then(|s| s.columns(line, self.model.cols))
+            })
+            .collect();
         #[cfg(test)]
         {
+            self.painted_selection = selection
+                .iter()
+                .enumerate()
+                .filter_map(|(v, r)| Some((v, r.clone()?)))
+                .collect();
             self.painted_lines = lines.iter().map(|(l, _)| l.text.clone()).collect();
             self.painted_fg = (0..visible)
                 .map(|v| {
@@ -359,7 +425,10 @@ impl TerminalView {
             origin,
             cell: size(m.width, m.height),
             lines,
+            selection,
+            selection_bg: hsla(self.palette.selection_bg),
             cursor,
+            hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),
         }
     }
 

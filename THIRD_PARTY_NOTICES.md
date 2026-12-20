@@ -30,6 +30,9 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `third_party/vte/LICENSE-MIT` et `third_party/vte/LICENSE-APACHE`. Modifications : accesseurs de
   l'état sûr de l'analyseur (`is_ground`), chaque ligne marquée `nyris-patch` et listée dans
   `third_party/vte/PATCHES.md`, qui fait foi ; dossiers `tests/`, `doc/` et `.builds/` retirés.
+- Valeur seulement, sans code copié : séparateurs de mots par défaut d'Alacritty
+  (`selection.semantic_escape_chars`), dans `WORD_SEPARATORS` de
+  `crates/nyris-app/src/terminal/selection.rs`.
 
 ## `gpui_tokio` (Zed Industries)
 
@@ -86,6 +89,10 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `terminal-shortcut-policy.ts` et `terminal-command-arrow.ts` de
   `src/renderer/src/components/terminal-pane/input/keyboard/` (même commit) ; valeurs seulement, code
   écrit pour Nyris.
+- Sensibilités de la molette, dans `crates/nyris-app/src/terminal/view.rs` : 1,15 ligne par cran, 5
+  avec Alt, 1 quand le programme reçoit la molette, d'après `terminalScrollSensitivity`,
+  `terminalFastScrollSensitivity` et `terminalTuiScrollSensitivity` de
+  `default-global-settings.ts` (même commit) ; valeurs seulement.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)
