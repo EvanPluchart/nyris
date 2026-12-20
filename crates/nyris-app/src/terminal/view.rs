@@ -1,6 +1,7 @@
 //! Vue d'un terminal : modèle d'écran nourri par le lien, focus, taille envoyée au démon, palette du
 //! thème de l'app et bandeau de sortie.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui::{
@@ -12,8 +13,8 @@ use nyris_protocol::term::modes;
 use nyris_protocol::v1;
 use nyris_runtime::client::TerminalUpdate;
 
-use super::element::{CachedLine, TerminalElement};
-use super::link::{Inbound, Link, Outbound};
+use super::element::{LineInput, TerminalElement};
+use super::link::{INBOUND_CAPACITY, Inbound, Link, Outbound};
 use super::metrics::{CellMetrics, cell_metrics, pick_family};
 use super::model::ScreenModel;
 use super::theme::{Rgb, TermPalette, effective_cursor, palette_for};
@@ -34,10 +35,9 @@ pub struct TerminalView {
     pub(super) metrics: CellMetrics,
     pub(super) font: Font,
     pub(super) palette: &'static TermPalette,
-    /// Génération palette/police : clé du cache des lignes avec la révision de la ligne.
-    pub(super) generation: u64,
-    /// Une entrée par ligne affichée.
-    pub(super) line_cache: Vec<Option<CachedLine>>,
+    /// Lignes affichées à la dernière image, par révision : une ligne qui défile garde la sienne.
+    /// Vidé quand palette, police ou couleurs du programme changent.
+    pub(super) line_cache: HashMap<u64, LineInput>,
     /// Grille mesurée par l'élément, et la dernière envoyée au démon.
     measured: Option<(u16, u16)>,
     sent: Option<(u16, u16)>,
@@ -48,6 +48,9 @@ pub struct TerminalView {
     _inbound: Task<()>,
     #[cfg(test)]
     pub painted_lines: Vec<gpui::SharedString>,
+    /// Couleur du premier passage de texte de chaque ligne peinte.
+    #[cfg(test)]
+    pub painted_fg: Vec<Option<gpui::Hsla>>,
 }
 
 fn pack(c: Rgb) -> u32 {
@@ -115,14 +118,18 @@ impl TerminalView {
             while let Ok(msg) = rx.recv().await {
                 let alive = this.update(cx, |v, cx| {
                     v.on_inbound(msg);
-                    // Tout ce qui attend : une seule mise à jour pour une rafale.
-                    while let Ok(msg) = rx.try_recv() {
+                    // Une mise à jour pour une rafale, bornée : l'image suivante n'attend pas.
+                    for msg in std::iter::from_fn(|| rx.try_recv().ok()).take(INBOUND_CAPACITY) {
                         v.on_inbound(msg);
                     }
                     cx.notify();
                 });
                 if alive.is_err() {
                     break;
+                }
+                // Reste en attente : rend la main (rendu, autres tâches) avant la suite.
+                if !rx.is_empty() {
+                    cx.background_executor().timer(Duration::ZERO).await;
                 }
             }
         });
@@ -137,8 +144,7 @@ impl TerminalView {
             metrics,
             font,
             palette: palette_for(cx.theme().mode),
-            generation: 0,
-            line_cache: Vec::new(),
+            line_cache: HashMap::new(),
             measured: None,
             sent: None,
             resize_timer: None,
@@ -148,6 +154,8 @@ impl TerminalView {
             _inbound: inbound,
             #[cfg(test)]
             painted_lines: Vec::new(),
+            #[cfg(test)]
+            painted_fg: Vec::new(),
         }
     }
 
@@ -197,6 +205,10 @@ impl TerminalView {
                 self.line_cache.clear();
             }
             Inbound::Update(TerminalUpdate::Frame(f)) => {
+                // OSC 4/10/11 : les lignes inchangées se résolvent à nouveau.
+                if f.colors_changed {
+                    self.line_cache.clear();
+                }
                 if let Some(fetch) = self.model.apply_frame(&f).fetch {
                     self.out(Outbound::Scrollback(fetch));
                 }
@@ -232,7 +244,6 @@ impl TerminalView {
     }
 
     fn style_changed(&mut self, cx: &mut Context<Self>) {
-        self.generation += 1;
         self.line_cache.clear();
         self.out(Outbound::ClientInfo(self.client_info()));
         cx.notify();
@@ -362,8 +373,9 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
+    use crate::terminal::element::hsla;
     use crate::terminal::link::test_link;
-    use crate::terminal::theme::TANGO_LIGHT;
+    use crate::terminal::theme::{ONE_DARK, TANGO_LIGHT};
 
     struct Setup<'a> {
         view: Entity<TerminalView>,
@@ -374,8 +386,11 @@ mod tests {
 
     fn row(text: &str) -> v1::Row {
         v1::Row {
+            // Premier plan et fond par défaut (couleurs nommées 256 et 257).
             runs: vec![v1::StyleRun {
                 text: text.into(),
+                fg: 256,
+                bg: 257,
                 ..Default::default()
             }],
             wrapped: false,
@@ -551,18 +566,17 @@ mod tests {
         let mut s = setup(cx);
         s.feed(snapshot(10, 3, &["hello"], 0));
         s.sent();
-        let first = s.view.read_with(s.cx, |v, _| v.generation);
+        let dark = s.view.read_with(s.cx, |v, _| v.painted_fg[0]);
+        assert_eq!(dark, Some(hsla(ONE_DARK.fg)));
         s.cx.update(|_, cx| nyris_ui::set_theme_choice(ThemeChoice::Light, None, cx));
         frame(s.cx);
+        // Ligne inchangée (même révision) mais repeinte : le cache a été vidé.
         s.view.read_with(s.cx, |v, _| {
             assert_eq!(*v.palette, TANGO_LIGHT);
-            assert!(v.generation > first);
-            assert!(
-                v.line_cache
-                    .iter()
-                    .flatten()
-                    .all(|(_, g, _)| *g == v.generation),
-                "cache vidé"
+            assert_eq!(
+                v.painted_fg[0],
+                Some(hsla(TANGO_LIGHT.fg)),
+                "repeint en Tango"
             );
         });
         let infos: Vec<_> = s
@@ -577,6 +591,28 @@ mod tests {
         assert_eq!(infos[0].background, 0xffffff);
         assert_eq!(infos[0].foreground, 0x2e3434);
         assert_eq!(s.painted()[0], "hello");
+    }
+
+    /// Image qui ne change que les couleurs (OSC 11 : fond blanc) : la ligne inchangée est
+    /// résolue à nouveau, son texte assombri pour le contraste minimal du fond composé.
+    #[gpui::test]
+    fn color_only_frame_repaints_unchanged_rows(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &["hello"], 0));
+        let before = s.view.read_with(s.cx, |v, _| v.painted_fg[0]);
+        assert_eq!(before, Some(hsla(ONE_DARK.fg)));
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            colors_changed: true,
+            colors: vec![v1::ColorOverride {
+                index: 257,
+                rgb: 0xffffff,
+            }],
+            ..Default::default()
+        })));
+        let after = s.view.read_with(s.cx, |v, _| v.painted_fg[0]);
+        assert!(after.is_some() && after != before, "{after:?}");
     }
 
     #[gpui::test]

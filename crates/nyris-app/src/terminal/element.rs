@@ -2,6 +2,7 @@
 //! peint fonds, texte, soulignés, barrés et curseur. Une grille d'une autre taille que la vue (client
 //! non pilote, spec §5.7.4) est peinte telle quelle dans un masque de contenu : rognée, ou avec marge.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use gpui::{
@@ -35,9 +36,6 @@ pub struct LineInput {
 
 /// Plages de colonnes et leur fond.
 pub type Bgs = Vec<(Range<u16>, Hsla)>;
-
-/// Entrée du cache : révision de la ligne, génération palette/police, entrée.
-pub type CachedLine = (u64, u64, LineInput);
 
 pub fn hsla(c: Rgb) -> Hsla {
     gpui::rgb(u32::from_be_bytes([0, c[0], c[1], c[2]])).into()
@@ -284,10 +282,8 @@ impl TerminalView {
         // Lignes qui tiennent dans la vue : celles de la grille au plus.
         let visible = fit.map_or(0, |(_, rows)| rows.min(self.model.lines)) as usize;
         let font_size = px(self.settings.font_size);
-        let generation = self.generation;
-
-        let mut cache = std::mem::take(&mut self.line_cache);
-        cache.resize_with(visible, || None);
+        let mut old = std::mem::take(&mut self.line_cache);
+        let mut cache = HashMap::with_capacity(visible);
         let look = Look {
             view: self,
             bg,
@@ -296,13 +292,12 @@ impl TerminalView {
         let viewport = self.model.viewport();
         let empty = v1::Row::default();
         let mut lines = Vec::with_capacity(visible);
-        for (v, slot) in cache.iter_mut().enumerate() {
+        for (v, row) in viewport.iter().take(visible).enumerate() {
             let rev = self.model.row_rev(v);
-            if !matches!(slot, Some((r, g, _)) if *r == rev && *g == generation) {
-                *slot = None;
-            }
-            let (_, _, input) = slot
-                .get_or_insert_with(|| (rev, generation, look.line(viewport[v].unwrap_or(&empty))));
+            let input: &LineInput = cache.entry(rev).or_insert_with(|| {
+                old.remove(&rev)
+                    .unwrap_or_else(|| look.line(row.unwrap_or(&empty)))
+            });
             let shaped = window.text_system().shape_line(
                 input.text.clone(),
                 font_size,
@@ -318,6 +313,12 @@ impl TerminalView {
         #[cfg(test)]
         {
             self.painted_lines = lines.iter().map(|(l, _)| l.text.clone()).collect();
+            self.painted_fg = (0..visible)
+                .map(|v| {
+                    let input = &self.line_cache[&self.model.row_rev(v)];
+                    input.runs.first().map(|r| r.color)
+                })
+                .collect();
         }
         Prepaint {
             bg: hsla(bg),

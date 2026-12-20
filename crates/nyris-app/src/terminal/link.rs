@@ -20,7 +20,7 @@ use super::model::FetchRequest;
 use crate::gpui_tokio::{JoinError, Tokio};
 
 /// Places du canal `Inbound` : autant que la file d'un abonné du démon.
-const INBOUND_CAPACITY: usize = 64;
+pub const INBOUND_CAPACITY: usize = 64;
 const REATTACH_FIRST: Duration = Duration::from_millis(100);
 const REATTACH_MAX: Duration = Duration::from_secs(2);
 
@@ -135,13 +135,14 @@ async fn commands(
     in_tx: async_channel::Sender<Inbound>,
 ) {
     let mut queue = InputQueue::default();
-    // `Some` : réponse d'une requête de la file.
-    let mut tasks: JoinSet<Option<SendResult>> = JoinSet::new();
+    // La requête en vol de la file (une au plus), et les autres.
+    let mut sending: JoinSet<SendResult> = JoinSet::new();
+    let mut tasks: JoinSet<()> = JoinSet::new();
     loop {
         let delay = queue.delay();
         if let Some(op) = queue.next_request() {
             let (conn, id) = (conn.clone(), id.to_owned());
-            tasks.spawn(async move {
+            sending.spawn(async move {
                 if let Some(delay) = delay {
                     tokio::time::sleep(delay).await;
                 }
@@ -149,7 +150,7 @@ async fn commands(
                     QueuedOp::Input(bytes) => conn.terminal_input(&id, &bytes).await,
                     QueuedOp::Resize(cols, rows) => conn.terminal_resize(&id, cols, rows).await,
                 };
-                Some(classify(r))
+                classify(r)
             });
         }
         tokio::select! {
@@ -157,11 +158,11 @@ async fn commands(
                 None => return,
                 Some(msg) => request(msg, conn, id, &in_tx, &mut queue, &mut tasks),
             },
-            Some(done) = tasks.join_next(), if !tasks.is_empty() => {
-                if let Ok(Some(r)) = done {
-                    queue.on_result(r);
-                }
+            // Tâche paniquée : traitée comme une connexion perdue, la file ne reste pas bloquée.
+            Some(done) = sending.join_next(), if !sending.is_empty() => {
+                queue.on_result(done.unwrap_or(SendResult::Failed));
             }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
     }
 }
@@ -172,7 +173,7 @@ fn request(
     id: &str,
     in_tx: &async_channel::Sender<Inbound>,
     queue: &mut InputQueue,
-    tasks: &mut JoinSet<Option<SendResult>>,
+    tasks: &mut JoinSet<()>,
 ) {
     let (conn, id, in_tx) = (conn.clone(), id.to_owned(), in_tx.clone());
     match msg {
@@ -193,7 +194,6 @@ fn request(
                     }
                     Err(e) => tracing::warn!("historique de {id} : {e}"),
                 }
-                None
             });
         }
         Outbound::ClientInfo(info) => {
@@ -201,7 +201,6 @@ fn request(
                 if let Err(e) = conn.terminal_set_client_info(info).await {
                     tracing::warn!("palette du client : {e}");
                 }
-                None
             });
         }
         Outbound::Relaunch => {
@@ -212,7 +211,6 @@ fn request(
                     }
                     Err(e) => tracing::warn!("relance de {id} : {e}"),
                 }
-                None
             });
         }
         Outbound::Clear | Outbound::Reset => {
@@ -226,7 +224,6 @@ fn request(
                 if let Err(e) = r {
                     tracing::warn!("effacement / réinitialisation de {id} : {e}");
                 }
-                None
             });
         }
     }
@@ -300,6 +297,22 @@ mod tests {
             msg
         }
 
+        /// Attend l'invite (dernière ligne non vide finissant par `$`, `#`, `%` ou `>`) : une frappe
+        /// envoyée avant est renvoyée en écho avant elle, et sa sortie partage la ligne de l'invite
+        /// (`$ hi` sous dash).
+        async fn ready(&mut self) {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let text = self.model.visible_text();
+                let last = text.iter().rfind(|l| !l.is_empty());
+                if last.is_some_and(|l| l.ends_with(['$', '#', '%', '>'])) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "invite pas vue : {last:?}");
+                self.next().await;
+            }
+        }
+
         async fn until_text(&mut self, line: &str) {
             let deadline = Instant::now() + WAIT;
             while !self.model.visible_text().iter().any(|l| l == line) {
@@ -315,6 +328,7 @@ mod tests {
             return;
         };
         let mut h = Harness::start(&daemon).await;
+        h.ready().await;
         h.tx.send(Outbound::Input(b"echo hi\r".to_vec())).unwrap();
         h.until_text("hi").await;
         h.task.abort();
@@ -328,6 +342,7 @@ mod tests {
             return;
         };
         let mut h = Harness::start(&daemon).await;
+        h.ready().await;
         h.tx.send(Outbound::Input(b"yes\r".to_vec())).unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
         let deadline = Instant::now() + WAIT;
@@ -360,6 +375,7 @@ mod tests {
             return;
         };
         let mut h = Harness::start(&daemon).await;
+        h.ready().await;
         h.tx.send(Outbound::Input(b"exit\r".to_vec())).unwrap();
         let deadline = Instant::now() + WAIT;
         loop {
