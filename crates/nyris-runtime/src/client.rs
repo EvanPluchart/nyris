@@ -187,20 +187,21 @@ impl Connection {
         self.ok(Method::TerminalResize(resize)).await
     }
 
-    /// Lignes d'historique `start..start + count` (0 = juste au-dessus de l'écran), 500 au plus.
+    /// Lignes d'historique `start..start + count` (0 = juste au-dessus de l'écran), 500 au plus, avec le
+    /// compteur et l'époque de l'historique au moment de la réponse.
     pub async fn terminal_scrollback(
         &self,
         terminal_id: &str,
         start: u32,
         count: u32,
-    ) -> Result<Vec<v1::Row>, ClientError> {
+    ) -> Result<v1::Rows, ClientError> {
         let scrollback = v1::TerminalScrollback {
             terminal_id: terminal_id.into(),
             start,
             count,
         };
         match self.request(Method::TerminalScrollback(scrollback)).await? {
-            Reply::Rows(rows) => Ok(rows.rows),
+            Reply::Rows(rows) => Ok(rows),
             other => Err(unexpected("Rows", other)),
         }
     }

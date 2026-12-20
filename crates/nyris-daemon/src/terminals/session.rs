@@ -141,7 +141,7 @@ pub(super) enum Cmd {
 enum Read {
     Attach(oneshot::Sender<(Vec<Vec<u8>>, Arc<View>)>),
     View(oneshot::Sender<Arc<View>>),
-    Scrollback(Range<usize>, oneshot::Sender<Vec<Row>>),
+    Scrollback(Range<usize>, oneshot::Sender<v1::Rows>),
 }
 
 type Reads = Arc<Mutex<Vec<Read>>>;
@@ -421,7 +421,8 @@ impl Terminal {
         self.ask(Read::View).await
     }
 
-    pub async fn scrollback(&self, range: Range<usize>) -> Option<Vec<Row>> {
+    /// Lignes d'historique, avec le compteur et l'époque du moment (`v1::Rows`).
+    pub async fn scrollback(&self, range: Range<usize>) -> Option<v1::Rows> {
         self.ask(|tx| Read::Scrollback(range, tx)).await
     }
 }
@@ -635,7 +636,11 @@ impl Session {
                             .is_some()
                     })
                     .collect();
-                let _ = reply.send(rows);
+                let _ = reply.send(v1::Rows {
+                    rows,
+                    lines_pushed: self.emu.lines_pushed(),
+                    epoch: self.epoch,
+                });
             }
         }
     }

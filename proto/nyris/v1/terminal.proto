@@ -150,7 +150,13 @@ message TerminalResize { string terminal_id = 1; uint32 cols = 2; uint32 rows = 
 // Lignes d'historique de l'écran actif, index 0 = juste au-dessus de l'écran ; `count` borné à 500, et la
 // réponse à 4 Mio (moins de lignes que demandé : redemander la suite).
 message TerminalScrollback { string terminal_id = 1; uint32 start = 2; uint32 count = 3; }
-message Rows { repeated Row rows = 1; }
+// `lines_pushed` et `epoch` : ceux de l'historique au moment de la réponse (voir `Frame`), pour placer
+// ces lignes même si des images ont défilé entre-temps.
+message Rows {
+  repeated Row rows = 1;
+  uint64 lines_pushed = 2;
+  uint64 epoch = 3;
+}
 // Vivant : SIGHUP. Déjà sorti : le terminal est oublié.
 message TerminalKill { string terminal_id = 1; }
 // Terminal sorti, encore connu : un shell par défaut neuf dans son dernier dossier, même identifiant, même
@@ -250,4 +256,9 @@ message Frame {
   // aucune).
   repeated ColorOverride colors = 12;
   bool colors_changed = 13;
+  // Compteur absolu des lignes entrées dans l'historique de l'écran actif, et époque de cet historique
+  // (change quand il est remplacé), tels que l'image les reflète : l'index `i` d'une réponse `Rows` est
+  // la ligne `lines_pushed - 1 - i` de cette époque.
+  uint64 lines_pushed = 14;
+  uint64 epoch = 15;
 }

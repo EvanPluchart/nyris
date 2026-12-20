@@ -232,6 +232,8 @@ impl Sent {
                 Vec::new()
             },
             colors_changed,
+            lines_pushed: view.scrolled,
+            epoch: view.epoch,
         })
     }
 }
@@ -341,6 +343,8 @@ pub(super) mod tests {
         // Défilement d'une ligne : le client remonte les siennes, seule la nouvelle part.
         let f = sent.frame(&view(&["x", "c", "d"], 1, 0), 2).unwrap();
         assert_eq!((indexes(&f), f.scrolled_into_history), (vec![2], 1));
+        // Compteur absolu et époque : ceux de la vue reflétée.
+        assert_eq!((f.lines_pushed, f.epoch), (1, 0));
         // Défilement plus grand que l'écran : historique à reprendre.
         let f = sent.frame(&view(&["e", "f", "g"], 9, 0), 3).unwrap();
         assert_eq!(indexes(&f), [0, 1, 2]);
@@ -349,6 +353,7 @@ pub(super) mod tests {
         let f = sent.frame(&view(&["e", "f", "g"], 0, 1), 4).unwrap();
         assert_eq!((indexes(&f), f.history_reset), (vec![0, 1, 2], true));
         assert_eq!(f.scrolled_into_history, 0);
+        assert_eq!((f.lines_pushed, f.epoch), (0, 1));
     }
 
     /// Couleurs changées seules : une image, liste complète ; remises à zéro : liste vide, annoncée.

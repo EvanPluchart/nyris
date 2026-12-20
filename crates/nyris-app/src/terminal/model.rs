@@ -2,7 +2,6 @@
 //! proto (`Frame` dans `terminal.proto`), et l'historique chargé à la demande (`TerminalScrollback`).
 
 use std::collections::{HashMap, VecDeque};
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nyris_protocol::term::{logical_lines, modes};
@@ -21,6 +20,8 @@ pub struct FrameEffect {
     pub scrolled: u32,
     /// Lignes de l'écran remplacées.
     pub changed_rows: Vec<u32>,
+    /// Page d'historique que la vue réclame désormais, à envoyer au démon.
+    pub fetch: Option<FetchRequest>,
 }
 
 /// Requête d'historique à envoyer au démon : lignes `start..start + count`, index 0 juste au-dessus de
@@ -54,8 +55,11 @@ pub struct ScreenModel {
     history_complete: bool,
     /// Limite de l'écran primaire.
     limit: usize,
-    /// Requête d'historique en vol, encore valable.
-    pending: Option<u64>,
+    /// Requête d'historique en vol, encore valable : ticket et `start` demandé.
+    pending: Option<(u64, u32)>,
+    /// `lines_pushed` et `epoch` de la dernière image : numérotation absolue de l'historique.
+    pushed: u64,
+    epoch: u64,
 }
 
 /// Ligne et sa révision : neuve à chaque remplacement, gardée quand la ligne passe à l'historique.
@@ -93,15 +97,16 @@ fn clean_title(raw: &str) -> Option<String> {
 fn color_map(colors: &[v1::ColorOverride]) -> HashMap<u16, [u8; 3]> {
     colors
         .iter()
-        .map(|c| {
+        .filter_map(|c| {
             let [_, r, g, b] = c.rgb.to_be_bytes();
-            (c.index as u16, [r, g, b])
+            Some((u16::try_from(c.index).ok()?, [r, g, b]))
         })
         .collect()
 }
 
 impl ScreenModel {
-    /// Écran actif (`alt` si `ALT_SCREEN`) et son historique, complet dans l'instantané.
+    /// Écran actif (`alt` si `ALT_SCREEN`) et son historique, complet dans l'instantané : aucune requête
+    /// d'historique avant une image `history_reset`, qui porte `lines_pushed` et `epoch`.
     pub fn from_snapshot(s: &v1::TerminalSnapshot) -> Self {
         let grid = if s.modes & modes::ALT_SCREEN != 0 {
             &s.alt
@@ -127,6 +132,8 @@ impl ScreenModel {
                 .scrollback_limit
                 .map_or(DEFAULT_SCROLLBACK, |n| n as usize),
             pending: None,
+            pushed: 0,
+            epoch: 0,
         };
         m.screen.resize_with(m.lines.into(), empty_line);
         m.cap_history();
@@ -170,15 +177,17 @@ impl ScreenModel {
                 self.display_offset += n;
             }
             self.clamp_offset();
-            self.pending = None;
             effect.scrolled = n as u32;
         }
+        self.pushed = f.lines_pushed;
+        self.epoch = f.epoch;
         for fr in &f.rows {
             if let Some(slot) = self.screen.get_mut(fr.index as usize) {
                 *slot = line(fr.row.clone().unwrap_or_default());
                 effect.changed_rows.push(fr.index);
             }
         }
+        effect.fetch = self.next_fetch();
         effect
     }
 
@@ -209,41 +218,45 @@ impl ScreenModel {
     pub fn scroll_lines(&mut self, delta: i32) -> Option<FetchRequest> {
         let offset = self.display_offset as i64 + i64::from(delta);
         self.display_offset = offset.clamp(0, self.max_offset() as i64) as usize;
-        let needed = self.display_offset > 0
-            && self.display_offset + usize::from(self.lines) > self.history.len();
-        if self.history_complete || self.pending.is_some() || !needed {
-            return None;
-        }
-        // ponytail: sous un flot continu la page peut être redemandée plusieurs fois (chaque défilement
-        // l'invalide) ; numérotation absolue des lignes dans `Rows` si cela gêne.
-        let ticket = next_id();
-        self.pending = Some(ticket);
-        Some(FetchRequest {
-            ticket,
-            start: self.history.len() as u32,
-            count: FETCH_PAGE,
-        })
+        self.next_fetch()
     }
 
     pub fn scroll_to_bottom(&mut self) {
         self.display_offset = 0;
     }
 
-    /// Réponse à la requête `ticket` ; jetée (`false`) si une remise à zéro ou un défilement est arrivé
-    /// depuis. Réponse vide : historique complet.
-    pub fn apply_fetch(&mut self, ticket: u64, rows: Vec<v1::Row>) -> bool {
-        if self.pending != Some(ticket) {
-            return false;
+    /// Réponse à la requête `ticket` (jetée si une remise à zéro l'a périmée) ; rend la page suivante à
+    /// demander. Les lignes se placent par numérotation absolue : l'index `i` de la réponse est la ligne
+    /// `reply.lines_pushed - 1 - i`, la prochaine qui manque au modèle `pushed - history.len() - 1`. Une
+    /// réponse servie avant ou après les images qui ont défilé entre-temps se place donc sans doublon ni
+    /// trou ; ce qui ne se place pas se redemande.
+    pub fn apply_fetch(&mut self, ticket: u64, reply: v1::Rows) -> Option<FetchRequest> {
+        let (pending, start) = self.pending?;
+        if pending != ticket {
+            return None;
         }
         self.pending = None;
-        if rows.is_empty() {
-            self.history_complete = true;
-        } else {
-            self.history.extend(rows.into_iter().map(line));
-            self.cap_history();
+        // Autre époque : l'image de remise à zéro arrive (la nôtre aurait jeté le ticket).
+        if reply.epoch != self.epoch || self.history_complete {
+            return None;
+        }
+        // Index, dans la réponse, de la prochaine ligne qui manque.
+        let skip = i128::from(reply.lines_pushed) - i128::from(self.pushed)
+            + self.history.len() as i128
+            - i128::from(start);
+        match usize::try_from(skip) {
+            // Elle n'existe pas chez le démon : historique complet.
+            Ok(_) if reply.rows.is_empty() => self.history_complete = true,
+            Ok(skip) if skip < reply.rows.len() => {
+                self.history
+                    .extend(reply.rows.into_iter().skip(skip).map(line));
+                self.cap_history();
+            }
+            // Trou ou page dépassée : redemandée.
+            _ => {}
         }
         self.clamp_offset();
-        true
+        self.next_fetch()
     }
 
     /// Lignes logiques affichées (copie, accessibilité).
@@ -278,6 +291,23 @@ impl ScreenModel {
             .into_iter()
             .next()
             .unwrap_or_default()
+    }
+
+    /// Page d'historique à demander si la vue (et un écran au-dessus) en manque, une à la fois.
+    fn next_fetch(&mut self) -> Option<FetchRequest> {
+        let needed = self.display_offset > 0
+            && self.display_offset + usize::from(self.lines) > self.history.len();
+        if self.history_complete || self.pending.is_some() || !needed {
+            return None;
+        }
+        let ticket = next_id();
+        let start = self.history.len() as u32;
+        self.pending = Some((ticket, start));
+        Some(FetchRequest {
+            ticket,
+            start,
+            count: FETCH_PAGE,
+        })
     }
 
     fn line_at(&self, line: i64) -> Option<&Line> {
@@ -390,6 +420,8 @@ mod tests {
             lines: m.lines.into(),
             modes: m.modes,
             scrolled_into_history: scrolled,
+            lines_pushed: m.pushed + u64::from(scrolled),
+            epoch: m.epoch,
             rows: changed
                 .iter()
                 .map(|&(index, t)| v1::FrameRow {
@@ -399,6 +431,23 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    /// Réponse d'historique servie au compteur `pushed` de l'époque du modèle.
+    fn reply(m: &ScreenModel, pushed: u64, texts: &[&str]) -> v1::Rows {
+        v1::Rows {
+            rows: rows(texts),
+            lines_pushed: pushed,
+            epoch: m.epoch,
+        }
+    }
+
+    /// Image de remise à zéro : écran `screen`, `pushed` lignes entrées dans l'historique.
+    fn reset(m: &mut ScreenModel, pushed: u64, screen: &[&str]) {
+        let changed: Vec<(u32, &str)> = (0..).zip(screen.iter().copied()).collect();
+        let mut f = frame(m, 0, &changed);
+        (f.history_reset, f.lines_pushed) = (true, pushed);
+        m.apply_frame(&f);
     }
 
     fn screen(m: &ScreenModel) -> Vec<Option<String>> {
@@ -459,6 +508,7 @@ mod tests {
                 history_reset: false,
                 scrolled: 2,
                 changed_rows: vec![1, 2],
+                fetch: None,
             }
         );
         assert_eq!(screen(&m), [s("c"), s("d"), s("e")]);
@@ -511,6 +561,7 @@ mod tests {
         f.history_reset = true;
         let effect = m.apply_frame(&f);
         assert!(effect.history_reset);
+        assert_eq!(effect.fetch, None);
         assert_eq!(m.row_at(-1), None);
 
         let req = m.scroll_lines(10).expect("historique à charger");
@@ -523,40 +574,88 @@ mod tests {
 
         let page: Vec<String> = (0..12).map(|i| format!("h{i}")).collect();
         let page: Vec<&str> = page.iter().map(String::as_str).collect();
-        assert!(m.apply_fetch(req.ticket, rows(&page)));
+        assert_eq!(m.apply_fetch(req.ticket, reply(&m, m.pushed, &page)), None);
         let view: Vec<_> = m.viewport().into_iter().map(text).collect();
         assert_eq!(view, [s("h9"), s("h8")]);
 
         // Suite : réponse vide = historique complet, vue bornée, plus de requête.
         let req = m.scroll_lines(5).expect("suite de l'historique");
         assert_eq!((req.start, req.count), (12, 500));
-        assert!(m.apply_fetch(req.ticket, Vec::new()));
+        assert_eq!(m.apply_fetch(req.ticket, reply(&m, m.pushed, &[])), None);
         assert_eq!(m.display_offset, 12);
         assert_eq!(m.scroll_lines(5), None);
         assert_eq!(m.display_offset, 12);
     }
 
     #[test]
+    fn short_page_and_grown_view_request_more() {
+        let mut m = model(&["a", "b"], &[], None);
+        reset(&mut m, 100, &["r100", "r101"]);
+        let req = m.scroll_lines(1).unwrap();
+        // Page courte (budget du démon) : la suite est demandée aussitôt.
+        let next = m.apply_fetch(req.ticket, reply(&m, 100, &["r99", "r98"]));
+        let next = next.expect("suite de la page courte");
+        assert_eq!(next.start, 2);
+        assert_eq!(
+            m.apply_fetch(next.ticket, reply(&m, 100, &["r97", "r96", "r95"])),
+            None
+        );
+        // Image qui défile et agrandit la vue remontée : la page qui manque part avec l'effet.
+        let mut f = frame(&m, 1, &[]);
+        f.lines = 6;
+        let effect = m.apply_frame(&f);
+        assert_eq!(m.display_offset, 2);
+        assert_eq!(effect.fetch.map(|r| r.start), Some(6));
+    }
+
+    /// Réponse servie avant ou après l'image qui a défilé : aucun doublon, aucun trou.
+    #[test]
+    fn reply_ahead_places_without_duplicate_or_gap() {
+        let page = ["r101", "r100", "r99", "r98", "r97"];
+        let expected: Vec<_> = ["r101", "r100", "r99", "r98", "r97"].map(s).to_vec();
+        let history = |m: &ScreenModel| -> Vec<_> { (1..=5).map(|i| text(m.row_at(-i))).collect() };
+        for frame_first in [false, true] {
+            let mut m = model(&["a", "b"], &[], None);
+            reset(&mut m, 100, &["r100", "r101"]);
+            let req = m.scroll_lines(1).unwrap();
+            // Servie à 102 : deux lignes sont entrées dans l'historique depuis la requête.
+            let scroll = frame(&m, 2, &[(0, "r102"), (1, "r103")]);
+            if frame_first {
+                m.apply_frame(&scroll);
+            }
+            m.apply_fetch(req.ticket, reply(&m, 102, &page));
+            if !frame_first {
+                m.apply_frame(&scroll);
+            }
+            assert_eq!(history(&m), expected, "image d'abord : {frame_first}");
+            assert_eq!(m.row_at(-6), None);
+        }
+
+        // Réponse qui ne se raccorde pas (en retard sur le modèle) : rien de placé, redemandée.
+        let mut m = model(&["a", "b"], &[], None);
+        reset(&mut m, 100, &["r100", "r101"]);
+        let req = m.scroll_lines(1).unwrap();
+        let again = m.apply_fetch(req.ticket, reply(&m, 99, &["r98"]));
+        assert_eq!(m.row_at(-1), None);
+        assert_eq!(again.map(|r| r.start), Some(0));
+    }
+
+    #[test]
     fn stale_fetch_discarded() {
         let mut m = model(&["a", "b"], &[], None);
-        let mut f = frame(&m, 0, &[]);
-        f.history_reset = true;
-        m.apply_frame(&f);
+        reset(&mut m, 10, &[]);
         let req = m.scroll_lines(10).unwrap();
-        m.apply_frame(&frame(&m, 1, &[(1, "c")]));
-        assert!(!m.apply_fetch(req.ticket, rows(&["vieux"])));
-        assert_eq!(text(m.row_at(-1)), s("a"));
-        assert_eq!(m.row_at(-2), None);
-        // La page se redemande depuis la nouvelle fin connue.
-        let again = m.scroll_lines(0).unwrap();
-        assert_eq!(again.start, 1);
-        assert_ne!(again.ticket, req.ticket);
+        // Remise à zéro pendant le vol : jetée.
+        reset(&mut m, 20, &[]);
+        assert_eq!(m.apply_fetch(req.ticket, reply(&m, 20, &["vieux"])), None);
+        assert_eq!(m.row_at(-1), None);
 
-        // Remise à zéro pendant le vol : jeté aussi.
-        let mut f = frame(&m, 0, &[]);
-        f.history_reset = true;
-        m.apply_frame(&f);
-        assert!(!m.apply_fetch(again.ticket, rows(&["vieux"])));
+        // Autre époque (remise à zéro pas encore reçue) ou ticket inconnu : jetées.
+        let req = m.scroll_lines(10).unwrap();
+        assert_eq!(m.apply_fetch(req.ticket + 1, reply(&m, 20, &["x"])), None);
+        let mut other = reply(&m, 20, &["autre époque"]);
+        other.epoch += 1;
+        assert_eq!(m.apply_fetch(req.ticket, other), None);
         assert_eq!(m.row_at(-1), None);
     }
 

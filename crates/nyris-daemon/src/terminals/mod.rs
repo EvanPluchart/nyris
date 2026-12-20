@@ -1092,7 +1092,7 @@ impl Terminals {
     pub(crate) async fn scrollback(
         &self,
         req: v1::TerminalScrollback,
-    ) -> Result<Vec<v1::Row>, v1::Error> {
+    ) -> Result<v1::Rows, v1::Error> {
         let term = self
             .get(&req.terminal_id)
             .ok_or_else(|| not_found(&req.terminal_id))?;

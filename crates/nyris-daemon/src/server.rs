@@ -519,7 +519,7 @@ async fn handle(
         Some(Method::TerminalScrollback(scrollback)) => terminals
             .scrollback(scrollback)
             .await
-            .map_or_else(Error, |rows| response::Result::Rows(v1::Rows { rows })),
+            .map_or_else(Error, response::Result::Rows),
         Some(Method::TerminalKill(kill)) => ok(terminals.kill(kill).await),
         Some(Method::TerminalSetClientInfo(info)) => {
             terminals.set_client_info(&conn, info);
@@ -621,6 +621,7 @@ mod tests {
                 }],
                 wrapped: false,
             }],
+            ..Default::default()
         };
         let too_big = response(7, response::Result::Rows(rows));
         match fit(too_big).and_then(|e| e.kind) {

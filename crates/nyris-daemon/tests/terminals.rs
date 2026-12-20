@@ -165,6 +165,8 @@ impl Screen {
 struct View {
     stream: TerminalStream,
     screen: Screen,
+    /// `lines_pushed` et `epoch` de la dernière image appliquée par `until` ou `settle`.
+    pushed: (u64, u64),
 }
 
 impl View {
@@ -175,7 +177,11 @@ impl View {
             Some(u @ TerminalUpdate::Snapshot(_)) => screen.apply(u),
             other => panic!("instantané attendu en premier : {other:?}"),
         }
-        View { stream, screen }
+        View {
+            stream,
+            screen,
+            pushed: (0, 0),
+        }
     }
 
     /// Applique les images jusqu'à ce que `done` soit vrai.
@@ -184,7 +190,10 @@ impl View {
         while !done(&self.screen) {
             let left = deadline.saturating_duration_since(Instant::now());
             match timeout(left, self.stream.next()).await {
-                Ok(Some(u @ TerminalUpdate::Frame(_))) => self.screen.apply(u),
+                Ok(Some(TerminalUpdate::Frame(f))) => {
+                    self.pushed = (f.lines_pushed, f.epoch);
+                    self.screen.apply(TerminalUpdate::Frame(f));
+                }
                 Ok(other) => panic!("image attendue ({what}) : {other:?}"),
                 Err(_) => panic!("{what} : pas vu en {WAIT:?}, écran :\n{:#?}", self.screen),
             }
@@ -210,7 +219,11 @@ impl View {
     #[cfg(unix)]
     async fn settle(&mut self, quiet: Duration) {
         while let Ok(update) = timeout(quiet, self.stream.next()).await {
-            self.screen.apply(update.expect("flux fermé"));
+            let update = update.expect("flux fermé");
+            if let TerminalUpdate::Frame(f) = &update {
+                self.pushed = (f.lines_pushed, f.epoch);
+            }
+            self.screen.apply(update);
         }
     }
 }
@@ -502,7 +515,11 @@ mod unix {
             .unwrap();
         view.until_line("fin-2").await;
         view.settle(Duration::from_millis(300)).await;
-        let history = conn.terminal_scrollback(&id, 0, 1000).await.unwrap();
+        let reply = conn.terminal_scrollback(&id, 0, 1000).await.unwrap();
+        // Compteur et époque de la réponse : ceux de la dernière image (rien n'a bougé depuis).
+        assert_eq!((reply.lines_pushed, reply.epoch), view.pushed);
+        assert!(reply.lines_pushed >= reply.rows.len() as u64);
+        let history = reply.rows;
         assert!(
             (250..=500).contains(&history.len()),
             "{} lignes",
@@ -517,7 +534,7 @@ mod unix {
         }
         // Une plage plus loin : la suivante.
         let next = conn.terminal_scrollback(&id, 10, 5).await.unwrap();
-        assert_eq!(next, history[10..15]);
+        assert_eq!(next.rows, history[10..15]);
     }
 
     /// `yes` pendant 3 s : le démon répond vite, sa mémoire reste bornée, les images se suivent.
@@ -935,7 +952,8 @@ mod unix {
         let rows = timeout(WAIT, conn.terminal_scrollback(&id, 0, 500))
             .await
             .expect("réponse d'historique : connexion coupée ?")
-            .unwrap();
+            .unwrap()
+            .rows;
         let size: usize = rows.iter().map(|r| r.encoded_len()).sum();
         assert!(size <= 4 * 1024 * 1024, "{size} octets");
         assert!((50..300).contains(&rows.len()), "{} lignes", rows.len());
@@ -956,7 +974,7 @@ mod unix {
             .terminal_scrollback(&id, rows.len() as u32, 500)
             .await
             .unwrap();
-        assert!(!rest.is_empty());
+        assert!(!rest.rows.is_empty());
         conn.status().await.unwrap();
     }
 
