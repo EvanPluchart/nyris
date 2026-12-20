@@ -149,7 +149,11 @@ fn to_value(node: &Node) -> Value {
             extra
         }
     };
-    object.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+    // Les clés connues l'emportent : des tailles mal formées gardées dans `extra` ne masquent pas
+    // celles posées depuis.
+    for (key, value) in extra {
+        object.entry(key).or_insert_with(|| value.clone());
+    }
     Value::Object(object)
 }
 
@@ -188,7 +192,7 @@ impl Node {
         if !self.panes().contains(&id) {
             return false;
         }
-        self.mark_active(id);
+        self.mark_active(Some(id));
         true
     }
 
@@ -199,7 +203,7 @@ impl Node {
         if !self.panes().contains(&target) {
             return;
         }
-        self.mark_active("");
+        self.mark_active(None);
         self.insert_after(target, new_id, axis);
     }
 
@@ -222,7 +226,7 @@ impl Node {
             .chain(&order[at + 1..])
             .find(|p| remaining.contains(&p.as_str()))?
             .clone();
-        self.mark_active(&next);
+        self.mark_active(Some(&next));
         Some(Some(next))
     }
 
@@ -249,12 +253,12 @@ impl Node {
         }
     }
 
-    /// Seul `id` reste actif (aucun si `id` est absent).
-    fn mark_active(&mut self, id: &str) {
+    /// Seul `id` reste actif ; aucun si `id` est `None` ou absent.
+    fn mark_active(&mut self, id: Option<&str>) {
         match self {
             Node::Pane {
                 terminal, active, ..
-            } => *active = terminal == id,
+            } => *active = id == Some(terminal.as_str()),
             Node::Split { children, .. } => children.iter_mut().for_each(|c| c.mark_active(id)),
         }
     }
@@ -349,6 +353,8 @@ pub fn reconcile(
     for id in &panes {
         match terminals.iter().find(|t| &t.terminal_id == id) {
             Some(t) if !(t.exited && t.exit_code == Some(0)) => continue,
+            // Identifiant en double dans l'arbre : rendu une seule fois.
+            Some(_) if finished.contains(id) => continue,
             Some(_) => finished.push(id.clone()),
             None => {}
         }
@@ -391,7 +397,7 @@ pub fn reconcile(
         && root.active().is_none()
     {
         let first = root.panes()[0].to_owned();
-        root.mark_active(&first);
+        root.mark_active(Some(&first));
     }
     (tree, finished)
 }
@@ -649,6 +655,46 @@ mod tests {
             assert_eq!(sized(bad.clone()).valid_sizes(), None, "{bad}");
         }
         assert_eq!(tree(json!({ "terminal": "a" })).valid_sizes(), None);
+    }
+
+    #[test]
+    fn sizes_set_over_malformed_ones_are_written() {
+        let mut node = tree(json!({ "split": "h", "sizes": "abc", "children": [
+            { "terminal": "a" }, { "terminal": "b" },
+        ]}));
+        let Node::Split { sizes, .. } = &mut node else {
+            panic!("scission attendue");
+        };
+        *sizes = Some(vec![100.0, 200.0]);
+        assert_eq!(written(&node)["sizes"], json!([100.0, 200.0]));
+    }
+
+    #[test]
+    fn empty_id_pane_never_becomes_active() {
+        let mut node = tree(json!({ "split": "h", "children": [
+            { "terminal": "" }, { "terminal": "b", "active": true },
+        ]}));
+        node.insert("b", "c", Axis::H);
+        assert_eq!(
+            written(&node),
+            json!({ "split": "h", "children": [
+                { "terminal": "" }, { "terminal": "b" }, { "terminal": "c", "active": true },
+            ]})
+        );
+    }
+
+    #[test]
+    fn reconcile_reports_duplicate_once() {
+        let node = tree(json!({ "split": "h", "children": [
+            { "terminal": "fini" }, { "terminal": "a" }, { "terminal": "fini" },
+        ]}));
+        let list = [
+            info("fini", true, Some(0), false),
+            info("a", false, None, false),
+        ];
+        let (node, dropped) = reconcile(Some(node), &list);
+        assert_eq!(node.unwrap().panes(), ["a"]);
+        assert_eq!(dropped, ["fini"]);
     }
 
     #[test]
