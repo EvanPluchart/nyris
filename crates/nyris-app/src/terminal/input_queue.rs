@@ -1,0 +1,191 @@
+//! File d'entrée d'un terminal : une requête en vol, ordre gardé, `busy` → même morceau renvoyé avant
+//! tout octet plus récent. Vit dans la tâche du lien, seule à voir les réponses du démon.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+/// Octets recollés par requête, au plus.
+const MAX_CHUNK: usize = 64 * 1024;
+const BUSY_FIRST: Duration = Duration::from_millis(10);
+const BUSY_MAX: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueuedOp {
+    Input(Vec<u8>),
+    Resize(u16, u16),
+}
+
+/// Réponse du démon à la requête en vol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendResult {
+    Ok,
+    /// File d'écriture pleine : le même morceau repart, après une attente.
+    Busy,
+    /// Processus sorti : octets en attente jetés (le bandeau le montre).
+    Exited,
+    /// Connexion perdue ou terminal inconnu : octets en attente jetés, la réattache repart d'un
+    /// instantané neuf.
+    Failed,
+}
+
+#[derive(Default)]
+pub struct InputQueue {
+    queued: VecDeque<QueuedOp>,
+    /// Requête envoyée, sans réponse encore.
+    in_flight: Option<QueuedOp>,
+    /// Morceau refusé (`busy`), à renvoyer avant tout le reste.
+    retry: Option<QueuedOp>,
+    /// Attente avant de renvoyer `retry`.
+    backoff: Option<Duration>,
+}
+
+impl InputQueue {
+    pub fn push(&mut self, op: QueuedOp) {
+        self.queued.push_back(op);
+    }
+
+    /// Requête suivante, à envoyer après [`Self::delay`] ; rien tant qu'une requête est en vol. Les
+    /// entrées en attente sont recollées jusqu'à 64 KiB, jamais à travers un `Resize`.
+    pub fn next_request(&mut self) -> Option<QueuedOp> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        let op = match self.retry.take() {
+            Some(op) => op,
+            None => match self.queued.pop_front()? {
+                QueuedOp::Input(mut bytes) => {
+                    while bytes.len() < MAX_CHUNK
+                        && let Some(QueuedOp::Input(next)) = self.queued.front_mut()
+                    {
+                        let take = next.len().min(MAX_CHUNK - bytes.len());
+                        bytes.extend(next.drain(..take));
+                        if next.is_empty() {
+                            self.queued.pop_front();
+                        }
+                    }
+                    if bytes.len() > MAX_CHUNK {
+                        let rest = bytes.split_off(MAX_CHUNK);
+                        self.queued.push_front(QueuedOp::Input(rest));
+                    }
+                    QueuedOp::Input(bytes)
+                }
+                resize => resize,
+            },
+        };
+        self.in_flight = Some(op.clone());
+        Some(op)
+    }
+
+    /// Attente avant d'envoyer la requête que rend [`Self::next_request`] : 10 ms après un premier
+    /// `busy`, doublée jusqu'à 200 ms.
+    pub fn delay(&self) -> Option<Duration> {
+        self.backoff.filter(|_| self.retry.is_some())
+    }
+
+    pub fn on_result(&mut self, r: SendResult) {
+        let op = self.in_flight.take();
+        match r {
+            SendResult::Ok => self.backoff = None,
+            SendResult::Busy => {
+                self.retry = op;
+                self.backoff = Some(self.backoff.map_or(BUSY_FIRST, |d| (d * 2).min(BUSY_MAX)));
+            }
+            SendResult::Exited | SendResult::Failed => {
+                self.backoff = None;
+                self.queued.retain(|op| matches!(op, QueuedOp::Resize(..)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(s: &str) -> QueuedOp {
+        QueuedOp::Input(s.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn input_queue_keeps_order_under_busy() {
+        let mut q = InputQueue::default();
+        q.push(input("a"));
+        q.push(input("b"));
+        assert_eq!(q.next_request(), Some(input("ab")));
+        assert_eq!(q.next_request(), None, "une requête en vol");
+        q.push(input("c"));
+        q.on_result(SendResult::Busy);
+        assert_eq!(q.delay(), Some(Duration::from_millis(10)));
+        assert_eq!(
+            q.next_request(),
+            Some(input("ab")),
+            "même morceau, sans « c »"
+        );
+        q.on_result(SendResult::Busy);
+        assert_eq!(q.delay(), Some(Duration::from_millis(20)));
+        assert_eq!(q.next_request(), Some(input("ab")));
+        q.on_result(SendResult::Ok);
+        assert_eq!(q.delay(), None);
+        assert_eq!(q.next_request(), Some(input("c")));
+        q.on_result(SendResult::Ok);
+
+        // Un `Resize` entre deux entrées reste à sa place.
+        q.push(input("d"));
+        q.push(QueuedOp::Resize(80, 24));
+        q.push(input("e"));
+        assert_eq!(q.next_request(), Some(input("d")));
+        q.on_result(SendResult::Ok);
+        assert_eq!(q.next_request(), Some(QueuedOp::Resize(80, 24)));
+        q.on_result(SendResult::Ok);
+        assert_eq!(q.next_request(), Some(input("e")));
+        q.on_result(SendResult::Ok);
+        assert_eq!(q.next_request(), None);
+    }
+
+    #[test]
+    fn busy_backoff_caps_at_200ms() {
+        let mut q = InputQueue::default();
+        q.push(input("x"));
+        for _ in 0..10 {
+            q.next_request();
+            q.on_result(SendResult::Busy);
+        }
+        assert_eq!(q.delay(), Some(BUSY_MAX));
+    }
+
+    #[test]
+    fn chunks_stop_at_64_kib() {
+        let mut q = InputQueue::default();
+        q.push(QueuedOp::Input(vec![b'a'; 40 * 1024]));
+        q.push(QueuedOp::Input(vec![b'b'; 40 * 1024]));
+        let Some(QueuedOp::Input(first)) = q.next_request() else {
+            panic!("entrée attendue")
+        };
+        assert_eq!(first.len(), MAX_CHUNK);
+        q.on_result(SendResult::Ok);
+        let Some(QueuedOp::Input(rest)) = q.next_request() else {
+            panic!("entrée attendue")
+        };
+        assert_eq!(first.len() + rest.len(), 80 * 1024, "rien perdu");
+        assert!(rest.iter().all(|&b| b == b'b'));
+    }
+
+    #[test]
+    fn exited_and_failed_drop_pending_bytes() {
+        for result in [SendResult::Exited, SendResult::Failed] {
+            let mut q = InputQueue::default();
+            q.push(input("a"));
+            q.next_request();
+            q.push(input("b"));
+            q.push(QueuedOp::Resize(10, 5));
+            q.on_result(result);
+            assert_eq!(
+                q.next_request(),
+                Some(QueuedOp::Resize(10, 5)),
+                "{result:?}"
+            );
+            q.on_result(SendResult::Ok);
+            assert_eq!(q.next_request(), None, "{result:?}");
+        }
+    }
+}

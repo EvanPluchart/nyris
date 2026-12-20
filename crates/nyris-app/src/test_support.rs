@@ -1,0 +1,116 @@
+//! Démon et pty-host réels pour les tests, dans un `NYRIS_HOME` temporaire.
+//!
+//! Binaires `nyris-daemon` et `nyris-pty-host` cherchés dans `target/<profil>/`, au-dessus de
+//! l'exécutable de test, et passés aux processus lancés (`NYRIS_PTY_HOST_BIN` pour le
+//! démon) : l'environnement du processus de test n'est pas touché. Absents : le test est sauté avec un
+//! message, sauf si `NYRIS_REQUIRE_DAEMON_TESTS=1` (CI) : échec. Les deux processus sont tués par leur
+//! PID (`Child::kill`) à la destruction, démon d'abord ; aucun démon détaché n'est lancé
+//! (`ensure_daemon` jamais appelé).
+
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nyris_protocol::v1;
+use nyris_runtime::Paths;
+use nyris_runtime::client::{Connection, connect};
+use nyris_runtime::endpoint::{Liveness, probe};
+use nyris_runtime::token;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+/// Processus lancé par le test ; tué par son PID à la destruction.
+struct Proc(Child);
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Démon et pty-host d'un dossier temporaire (champs détruits dans l'ordre : démon, pty-host,
+/// dossier).
+pub struct Daemon {
+    _daemon: Proc,
+    _host: Proc,
+    pub paths: Paths,
+    _dir: tempfile::TempDir,
+}
+
+/// Premier dossier parent de l'exécutable de test qui contient `name` : `target/<profil>/` est le
+/// parent de `deps/` (ancienne disposition de cargo) ou de `build/nyris-app/<hash>/out/` (`build-dir`).
+fn bin(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors()
+        .skip(1)
+        .take(5)
+        .map(|dir| dir.join(&name))
+        .find(|p| p.is_file())
+}
+
+impl Daemon {
+    /// `None` (message affiché) si les binaires manquent et que la CI ne les exige pas.
+    pub async fn start() -> Option<Daemon> {
+        let (Some(daemon_bin), Some(host_bin)) = (bin("nyris-daemon"), bin("nyris-pty-host"))
+        else {
+            let required = std::env::var("NYRIS_REQUIRE_DAEMON_TESTS").is_ok_and(|v| v == "1");
+            let message = "binaires nyris-daemon / nyris-pty-host absents de target/<profil>/ \
+                           (nice -n 10 cargo build -j 3 -p nyris-daemon -p nyris-pty-host)";
+            assert!(!required, "{message}");
+            eprintln!("test sauté : {message}");
+            return None;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let spawn = |bin: &PathBuf| {
+            // Shells en `sh`, sans la configuration de l'utilisateur.
+            let child = Command::new(bin)
+                .env("NYRIS_HOME", &paths.data_dir)
+                .env("NYRIS_PTY_HOST_BIN", &host_bin)
+                .env("NYRIS_PTY_HOST_IDLE_MS", "30000")
+                .env("SHELL", "/bin/sh")
+                .env("HOME", &paths.data_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            Proc(child)
+        };
+
+        // Le pty-host d'abord, jeton publié : le démon s'y attache au lieu d'en lancer un.
+        let mut host = spawn(&host_bin);
+        let endpoint = paths.pty_host_endpoint().unwrap();
+        let deadline = Instant::now() + WAIT;
+        while !(token::read(&paths.pty_host_token_path()).is_ok()
+            && probe(&endpoint).await == Liveness::Connected)
+        {
+            assert!(host.0.try_wait().unwrap().is_none(), "pty-host sorti");
+            assert!(Instant::now() < deadline, "pty-host pas prêt");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let daemon = spawn(&daemon_bin);
+        let daemon = Daemon {
+            _daemon: daemon,
+            _host: host,
+            paths,
+            _dir: dir,
+        };
+        let deadline = Instant::now() + WAIT;
+        while connect(&daemon.paths, v1::ClientKind::Desktop)
+            .await
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "démon pas prêt");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Some(daemon)
+    }
+
+    pub async fn connect(&self) -> Arc<Connection> {
+        Arc::new(connect(&self.paths, v1::ClientKind::Desktop).await.unwrap())
+    }
+}

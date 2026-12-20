@@ -11,6 +11,8 @@ mod settings;
 mod settings_window;
 mod shell;
 mod terminal;
+#[cfg(all(test, unix))]
+mod test_support;
 
 use std::process::ExitCode;
 
