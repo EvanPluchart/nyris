@@ -2,6 +2,7 @@
 
 #![allow(dead_code)] // J2b, retiré à la Task 12
 
+pub mod clipboard;
 pub mod element;
 pub mod input_queue;
 pub mod keys;

@@ -195,6 +195,11 @@ impl ScreenModel {
         effect
     }
 
+    /// Lignes d'historique chargées (les plus anciennes se demandent au démon en remontant).
+    pub fn loaded_history(&self) -> usize {
+        self.history.len()
+    }
+
     pub fn set_exited(&mut self, code: Option<i32>) {
         self.exited = Some(code);
     }

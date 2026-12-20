@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled,
-    Subscription, Task, WeakEntity, Window, div, prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render,
+    SharedString, Styled, Subscription, Task, WeakEntity, Window, div, prelude::*, px,
 };
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
@@ -23,7 +23,8 @@ use nyris_runtime::layout::{self, Axis, Node};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::gpui_tokio::{JoinError, Tokio};
-use crate::menus::{AppSettings, show_toast};
+use crate::menus::{AppSettings, save_settings, show_toast};
+use crate::terminal::clipboard::{ContextSource, context_text};
 use crate::terminal::link::{Link, spawn_link, started};
 use crate::terminal::model::sanitize_title;
 use crate::terminal::view::{TerminalEvent, TerminalView, offline_hint};
@@ -287,6 +288,87 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Taille de police : `step` points de plus (bornée à 6–72), ou rétablie (`None` : clé retirée).
+    /// Enregistrée si le fichier des réglages était valide au lancement ; tous les panneaux
+    /// remesurent leur cellule (le focalisé renvoie sa grille).
+    pub fn change_font_size(
+        &mut self,
+        step: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = cx.global_mut::<AppSettings>();
+        let current = state.settings.terminal().0.font_size;
+        let size = step.map(|step| (current + step).clamp(6.0, 72.0));
+        if size == Some(current) {
+            return;
+        }
+        state.settings.set_terminal_font_size(size);
+        let settings = state.settings.terminal().0;
+        let failed = state
+            .path
+            .clone()
+            .and_then(|path| save_settings(&path, |s| s.set_terminal_font_size(size)).err());
+        if let Some(message) = failed {
+            tracing::error!("{message}");
+            show_toast(
+                Notification::error(message).title("Taille de police non enregistrée"),
+                cx,
+            );
+        }
+        for view in self.panes.values() {
+            view.update(cx, |v, cx| v.set_settings(settings.clone(), window, cx));
+        }
+    }
+
+    /// Sélection du panneau actif, sinon sortie de la dernière commande, sinon écran visible (avec un
+    /// avis) : au presse-papiers. Sans démon, seule la sélection se copie.
+    pub fn copy_context(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.active_view() else {
+            return;
+        };
+        let view = view.read(cx);
+        if let Some(text) = view.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            return;
+        }
+        let Some(conn) = self.conn.clone() else {
+            offline_hint(cx);
+            return;
+        };
+        let id = view.terminal_id.clone();
+        let screen = view.model.visible_text();
+        let last = Tokio::spawn(cx, async move { conn.terminal_last_output(&id).await });
+        cx.spawn(async move |_, cx| {
+            let last = match last.await {
+                Ok(Ok(last)) => Some(last),
+                Ok(Err(e)) => {
+                    tracing::warn!("sortie de la dernière commande : {e}");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("sortie de la dernière commande : {e}");
+                    None
+                }
+            };
+            let (text, source) = context_text(None, last, screen);
+            cx.update(|cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if source == ContextSource::Screen {
+                    struct ScreenCopied;
+                    show_toast(
+                        Notification::info(
+                            "Sortie de la dernière commande indisponible : écran copié.",
+                        )
+                        .id::<ScreenCopied>(),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     /// Relit les terminaux, et la disposition sauf si `layout` est donnée, puis accorde l'arbre.
@@ -566,17 +648,32 @@ impl Workspace {
         .detach();
     }
 
-    /// Panneaux sans démon (tests) : vues à liens factices.
+    /// Panneaux sans démon (tests) : vues à liens factices, dont les bouts rendus (par panneau).
     #[cfg(test)]
-    pub(crate) fn show_offline(&mut self, tree: Node, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_offline(
+        &mut self,
+        tree: Node,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> HashMap<String, TestLinkEnds> {
+        let mut ends = HashMap::new();
         for id in tree.panes() {
-            let (link, _, _) = crate::terminal::link::test_link();
+            let (link, out, inbound) = crate::terminal::link::test_link();
             self.add_view(id.to_owned(), link, window, cx);
+            ends.insert(id.to_owned(), (out, inbound));
         }
         self.tree = Some(tree);
         cx.notify();
+        ends
     }
 }
+
+/// Bouts d'un lien factice : ce que la vue envoie, et de quoi la nourrir.
+#[cfg(test)]
+pub(crate) type TestLinkEnds = (
+    tokio::sync::mpsc::UnboundedReceiver<crate::terminal::link::Outbound>,
+    async_channel::Sender<crate::terminal::link::Inbound>,
+);
 
 /// `json` est l'écho d'une de nos écritures : retirée, avec celles d'avant (écrites avant elle,
 /// leur écho est passé ou perdu).
@@ -765,7 +862,10 @@ mod tests {
     use nyris_ui::ThemeChoice;
 
     use super::*;
-    use crate::commands::{ClosePane, FocusNextPane, NewTerminal, RetryDaemon, SplitDown};
+    use crate::commands::{
+        ClosePane, CopyTerminalContext, FocusNextPane, NewTerminal, RetryDaemon, SplitDown,
+        TerminalPaste,
+    };
     use crate::keymap::{app_key, install_defaults};
     use crate::settings::Settings;
     use crate::shell::Shell;
@@ -1204,6 +1304,72 @@ mod tests {
             "pas de retour à l'écriture d'avant"
         );
         assert_eq!(h.stored().unwrap().active(), Some(b.as_str()));
+    }
+
+    fn clipboard(h: &mut Harness) -> String {
+        h.cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    }
+
+    /// Collage de 96 Kio sur 8 000 lignes (plus d'un morceau de 64 KiB) dans `cat > fichier` : le
+    /// fichier reçoit chaque ligne une fois, dans l'ordre.
+    #[gpui::test]
+    fn large_paste_reaches_the_shell_once(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        wait(&mut h, "focalisé", |h| h.focused(&a));
+        h.ready(&a);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("colle.txt");
+        // « pret » affiché : le shell a quitté sa ligne de commande, `cat` lit la suite.
+        let command = format!("echo pr\"\"et; cat > '{}'\r", file.display());
+        h.type_in(&a, command.as_bytes());
+        wait(&mut h, "cat lancé", |h| {
+            h.text(&a).iter().any(|l| l.ends_with("pret"))
+        });
+        let text: String = (0..8000).map(|i| format!("ligne {i:05}\n")).collect();
+        assert!(text.len() > 64 * 1024);
+        h.cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+        h.cx.dispatch_action(TerminalPaste);
+        wait(&mut h, "fichier complet", |_| {
+            std::fs::metadata(&file).is_ok_and(|m| m.len() >= text.len() as u64)
+        });
+        h.type_in(&a, b"\x04");
+        h.ready(&a);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    /// `sh` sans intégration : pas de sortie de la dernière commande, l'écran visible est copié, avec
+    /// un avis ; une sélection passe avant.
+    #[gpui::test]
+    fn copy_context_falls_back_to_screen(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        h.ready(&a);
+        h.type_in(&a, b"echo ec\"\"ran\r");
+        wait(&mut h, "sortie", |h| {
+            h.text(&a).iter().any(|l| l.ends_with("ecran"))
+        });
+        h.cx.dispatch_action(CopyTerminalContext);
+        wait(&mut h, "écran copié", |h| clipboard(h).contains("ecran"));
+        h.cx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            assert_eq!(window.notifications(cx).len(), 1, "avis");
+        });
+        let view = h.view(&a);
+        view.update(h.cx, |v, cx| v.select_all(cx));
+        let selected = view.read_with(h.cx, |v, _| v.selected_text()).unwrap();
+        h.cx.dispatch_action(CopyTerminalContext);
+        wait(&mut h, "sélection copiée", |h| clipboard(h) == selected);
     }
 
     /// Terminal tué par un autre client : son panneau se ferme.

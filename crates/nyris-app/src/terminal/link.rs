@@ -140,8 +140,8 @@ async fn pump(conn: &Connection, id: &str, in_tx: async_channel::Sender<Inbound>
     }
 }
 
-/// Vue → démon. Entrées, tailles et relances passent par la file (une requête en vol) ; les autres
-/// requêtes partent à part. `JoinSet` : toutes s'arrêtent avec le lien.
+/// Vue → démon. Entrées, tailles, relances, effacements et réinitialisations passent par la file
+/// (une requête en vol) ; les autres requêtes partent à part. `JoinSet` : toutes s'arrêtent avec le lien.
 async fn commands(
     conn: &Arc<Connection>,
     id: &str,
@@ -166,6 +166,8 @@ async fn commands(
                         classify(conn.terminal_resize(&id, cols, rows).await)
                     }
                     QueuedOp::Relaunch => relaunch(&conn, &id, &in_tx).await,
+                    QueuedOp::Clear => classify(conn.terminal_clear(&id).await),
+                    QueuedOp::Reset => classify(conn.terminal_reset(&id).await),
                 }
             });
         }
@@ -221,19 +223,9 @@ fn request(
         }
         // Dans la file : les octets tapés après partent derrière elle.
         Outbound::Relaunch => queue.push(QueuedOp::Relaunch),
-        Outbound::Clear | Outbound::Reset => {
-            let clear = matches!(msg, Outbound::Clear);
-            tasks.spawn(async move {
-                let r = if clear {
-                    conn.terminal_clear(&id).await
-                } else {
-                    conn.terminal_reset(&id).await
-                };
-                if let Err(e) = r {
-                    tracing::warn!("effacement / réinitialisation de {id} : {e}");
-                }
-            });
-        }
+        // Dans la file aussi : frappes d'avant effacées avec l'écran, celles d'après sur l'écran neuf.
+        Outbound::Clear => queue.push(QueuedOp::Clear),
+        Outbound::Reset => queue.push(QueuedOp::Reset),
     }
 }
 

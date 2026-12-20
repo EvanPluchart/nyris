@@ -15,6 +15,9 @@ pub enum QueuedOp {
     Resize(u16, u16),
     /// Relance d'un processus sorti : les octets tapés après partent une fois elle acceptée.
     Relaunch,
+    /// Effacement (écran et historique) et réinitialisation : à leur place parmi les frappes.
+    Clear,
+    Reset,
 }
 
 /// Réponse du démon à la requête en vol.
@@ -94,6 +97,7 @@ impl InputQueue {
                 self.backoff = Some(self.backoff.map_or(BUSY_FIRST, |d| (d * 2).min(BUSY_MAX)));
             }
             // Octets jetés jusqu'à la prochaine relance : ceux d'après iront au nouveau processus.
+            // Tailles, effacements et réinitialisations restent (l'émulateur vit encore).
             SendResult::Exited | SendResult::Failed => {
                 self.backoff = None;
                 let barrier = self
@@ -104,7 +108,7 @@ impl InputQueue {
                 let mut i = 0;
                 self.queued.retain(|op| {
                     i += 1;
-                    i > barrier || matches!(op, QueuedOp::Resize(..))
+                    i > barrier || !matches!(op, QueuedOp::Input(_))
                 });
             }
         }
@@ -207,6 +211,76 @@ mod tests {
         assert_eq!(q.next_request(), Some(QueuedOp::Relaunch));
         q.on_result(SendResult::Failed);
         assert_eq!(q.next_request(), None);
+    }
+
+    /// ⌘K tapé entre deux frappes : ce qui précède part avant l'effacement, ce qui suit après,
+    /// jamais recollé à travers lui ; un effacement derrière une frappe revenue `exited` reste.
+    #[test]
+    fn clear_and_reset_keep_their_place() {
+        let mut q = InputQueue::default();
+        q.push(input("a"));
+        q.push(QueuedOp::Clear);
+        q.push(input("b"));
+        q.push(QueuedOp::Reset);
+        q.push(input("c"));
+        for expected in [
+            input("a"),
+            QueuedOp::Clear,
+            input("b"),
+            QueuedOp::Reset,
+            input("c"),
+        ] {
+            assert_eq!(q.next_request(), Some(expected));
+            q.on_result(SendResult::Ok);
+        }
+        q.push(input("d"));
+        assert_eq!(q.next_request(), Some(input("d")));
+        q.push(QueuedOp::Clear);
+        q.push(input("e"));
+        q.on_result(SendResult::Exited);
+        assert_eq!(
+            q.next_request(),
+            Some(QueuedOp::Clear),
+            "« e » jeté, pas lui"
+        );
+        q.on_result(SendResult::Busy);
+        assert_eq!(
+            q.next_request(),
+            Some(QueuedOp::Clear),
+            "renvoyé après busy"
+        );
+        q.on_result(SendResult::Ok);
+        assert_eq!(q.next_request(), None);
+    }
+
+    /// Collage de 200 KiB sur plusieurs lignes, entre deux frappes, le démon répondant `busy` :
+    /// morceaux de 64 KiB au plus, tout arrive une fois, dans l'ordre.
+    #[test]
+    fn large_paste_arrives_once_in_order() {
+        let text: String = (0..20_000).map(|i| format!("ligne {i:05}\n")).collect();
+        let paste = crate::terminal::clipboard::paste_bytes(&text, true);
+        assert!(paste.len() > 3 * MAX_CHUNK);
+        let mut q = InputQueue::default();
+        q.push(input("<"));
+        q.push(QueuedOp::Input(paste.clone()));
+        q.push(input(">"));
+        let mut received = Vec::new();
+        let mut n = 0;
+        while let Some(op) = q.next_request() {
+            let QueuedOp::Input(bytes) = op else {
+                panic!("entrée attendue")
+            };
+            assert!(bytes.len() <= MAX_CHUNK);
+            n += 1;
+            // Un `busy` sur deux : le même morceau repart, rien n'est doublé.
+            if n % 2 == 0 {
+                q.on_result(SendResult::Busy);
+            } else {
+                received.extend(bytes);
+                q.on_result(SendResult::Ok);
+            }
+        }
+        assert_eq!(received, [b"<".as_slice(), &paste, b">"].concat());
     }
 
     #[test]

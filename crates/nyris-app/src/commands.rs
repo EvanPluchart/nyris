@@ -23,7 +23,16 @@ actions!(
         SplitDown,
         ClosePane,
         FocusNextPane,
-        FocusPrevPane
+        FocusPrevPane,
+        TerminalCopy,
+        TerminalPaste,
+        TerminalSelectAll,
+        TerminalClear,
+        TerminalReset,
+        FontSizeIncrease,
+        FontSizeDecrease,
+        FontSizeReset,
+        CopyTerminalContext
     ]
 );
 
@@ -154,6 +163,60 @@ pub fn commands() -> Vec<CommandInfo> {
             "Terminal",
             &["focus", "terminal", "aller"],
         ),
+        command(
+            TerminalCopy,
+            "Copier",
+            "Terminal",
+            &["sélection", "presse-papiers", "copy"],
+        ),
+        command(
+            TerminalPaste,
+            "Coller",
+            "Terminal",
+            &["presse-papiers", "paste", "insérer"],
+        ),
+        command(
+            TerminalSelectAll,
+            "Tout sélectionner",
+            "Terminal",
+            &["sélection", "tout", "select"],
+        ),
+        command(
+            TerminalClear,
+            "Effacer l'écran et l'historique",
+            "Terminal",
+            &["clear", "vider", "nettoyer"],
+        ),
+        command(
+            TerminalReset,
+            "Réinitialiser le terminal",
+            "Terminal",
+            &["reset", "remettre", "zéro"],
+        ),
+        command(
+            FontSizeIncrease,
+            "Augmenter la taille de police",
+            "Terminal",
+            &["zoom", "agrandir", "texte"],
+        ),
+        command(
+            FontSizeDecrease,
+            "Diminuer la taille de police",
+            "Terminal",
+            &["zoom", "réduire", "texte"],
+        ),
+        command(
+            FontSizeReset,
+            "Rétablir la taille de police",
+            "Terminal",
+            &["zoom", "défaut", "texte"],
+        ),
+        command(
+            CopyTerminalContext,
+            "Copier le contexte du terminal",
+            "Terminal",
+            &["sortie", "agent", "dernière commande"],
+        ),
     ]
 }
 
@@ -184,6 +247,9 @@ mod tests {
                 c.action.name()
             );
         }
+        // Six commandes de panneaux, neuf de presse-papiers, d'écran et de police.
+        let terminal = list.iter().filter(|c| c.category == "Terminal").count();
+        assert_eq!(terminal, 15);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

@@ -8,6 +8,8 @@
 
 use gpui::Keystroke;
 
+use super::clipboard::paste_bytes;
+
 pub struct KeyEncodeCtx {
     /// Mode curseur applicatif (`DECCKM`) : flèches, Début et Fin en `\eO…`.
     pub app_cursor: bool,
@@ -133,24 +135,6 @@ fn ctrl_byte(key: &str) -> Option<u8> {
         b"^" | b"6" => Some(0x1e),
         b"/" | b"_" | b"-" => Some(0x1f),
         _ => None,
-    }
-}
-
-/// Texte collé, ou validé avec un saut de ligne : fins de ligne en `\r`, `\e[201~` et autres
-/// caractères de contrôle retirés (Tab gardé), encadré par `\e[200~` … `\e[201~` en mode collage.
-pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
-    let text = text
-        .replace("\x1b[201~", "")
-        .replace("\r\n", "\r")
-        .replace('\n', "\r");
-    let body: String = text
-        .chars()
-        .filter(|&c| c == '\t' || c == '\r' || !c.is_control())
-        .collect();
-    if bracketed {
-        format!("\x1b[200~{body}\x1b[201~").into_bytes()
-    } else {
-        body.into_bytes()
     }
 }
 

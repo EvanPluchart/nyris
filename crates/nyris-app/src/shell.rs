@@ -23,14 +23,17 @@ use tokio::sync::broadcast;
 use tokio::time::timeout;
 
 use crate::commands::{
-    ClosePane, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion, NewTerminal,
-    OpenPalette, OpenSettings, RetryDaemon, SplitDown, SplitRight, ToggleSidebar,
+    ClosePane, CopyTerminalContext, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion,
+    FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal, OpenPalette, OpenSettings,
+    RetryDaemon, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalPaste, TerminalReset,
+    TerminalSelectAll, ToggleSidebar,
 };
 use crate::daemon_state::{DaemonState, after_close, set_pty_host_alive, status_label};
 use crate::gpui_tokio::Tokio;
 use crate::keymap::shortcut_text;
 use crate::palette::open_palette;
 use crate::regions::Region;
+use crate::terminal::view::TerminalView;
 use crate::workspace::Workspace;
 
 /// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire.
@@ -249,6 +252,22 @@ impl Shell {
             .update(cx, |ws, cx| ws.new_terminal(axis, window, cx));
     }
 
+    /// `f` sur le panneau actif ; rien sans panneau.
+    fn on_active(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut TerminalView, &mut Context<TerminalView>),
+    ) {
+        if let Some(view) = self.workspace.read(cx).active_view() {
+            view.update(cx, f);
+        }
+    }
+
+    fn font_size(&mut self, step: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |ws, cx| ws.change_font_size(step, window, cx));
+    }
+
     /// Un événement relayé ; rend le chargement qu'il lance, que la boucle attend.
     fn pumped(
         &mut self,
@@ -447,6 +466,29 @@ impl Render for Shell {
             .on_action(cx.listener(|s, _: &FocusPrevPane, w, cx| {
                 s.workspace.update(cx, |ws, cx| ws.focus_pane(false, w, cx))
             }))
+            .on_action(
+                cx.listener(|s, _: &TerminalCopy, _, cx| s.on_active(cx, |v, cx| v.copy(cx))),
+            )
+            .on_action(
+                cx.listener(|s, _: &TerminalPaste, _, cx| s.on_active(cx, |v, cx| v.paste(cx))),
+            )
+            .on_action(cx.listener(|s, _: &TerminalSelectAll, _, cx| {
+                s.on_active(cx, |v, cx| v.select_all(cx))
+            }))
+            .on_action(cx.listener(|s, _: &TerminalClear, _, cx| {
+                s.on_active(cx, |v, cx| v.clear(false, cx))
+            }))
+            .on_action(
+                cx.listener(|s, _: &TerminalReset, _, cx| {
+                    s.on_active(cx, |v, cx| v.clear(true, cx))
+                }),
+            )
+            .on_action(cx.listener(|s, _: &CopyTerminalContext, _, cx| {
+                s.workspace.update(cx, |ws, cx| ws.copy_context(cx))
+            }))
+            .on_action(cx.listener(|s, _: &FontSizeIncrease, w, cx| s.font_size(Some(1.), w, cx)))
+            .on_action(cx.listener(|s, _: &FontSizeDecrease, w, cx| s.font_size(Some(-1.), w, cx)))
+            .on_action(cx.listener(|s, _: &FontSizeReset, w, cx| s.font_size(None, w, cx)))
             .child(title_bar(&hints, &title, cx))
             .child(
                 h_flex()
@@ -639,11 +681,14 @@ mod tests {
     use gpui_kit::component::Root;
     use nyris_ui::ThemeChoice;
 
+    use nyris_protocol::term::modes;
+
     use super::*;
     use crate::commands::commands;
     use crate::keymap::{app_key, install_defaults, load_keymap};
     use crate::menus::AppSettings;
     use crate::settings::Settings;
+    use crate::terminal::link::Outbound;
 
     /// La vraie coquille, sans `connect` (qui démarrerait le démon), dans une fenêtre à `Root`.
     /// `user_keymap` : contenu de keybindings.json.
@@ -877,6 +922,221 @@ mod tests {
             let active = ws.read(cx).active_view().expect("panneau fermé sans démon");
             assert_eq!(active.read(cx).terminal_id, "b");
         });
+    }
+
+    /// Un panneau « a » sans démon, focalisé, qui affiche `lines` ; ses bouts de lien.
+    fn offline_pane(
+        shell: &Entity<Shell>,
+        lines: &[&str],
+        cx: &mut VisualTestContext,
+    ) -> (Entity<TerminalView>, crate::workspace::TestLinkEnds) {
+        let tree = nyris_runtime::layout::parse(r#"{"terminal":"a","active":true}"#)
+            .unwrap()
+            .unwrap();
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let mut ends = cx.update(|window, cx| {
+            window.activate_window();
+            ws.update(cx, |ws, cx| {
+                let ends = ws.show_offline(tree, window, cx);
+                ws.focus_active(window, cx);
+                ends
+            })
+        });
+        let view = ws.read_with(cx, |ws, _| ws.active_view().unwrap());
+        let rows = lines
+            .iter()
+            .map(|text| v1::Row {
+                runs: vec![v1::StyleRun {
+                    text: (*text).into(),
+                    fg: 256,
+                    bg: 257,
+                    ..Default::default()
+                }],
+                wrapped: false,
+            })
+            .collect();
+        let snapshot = v1::TerminalSnapshot {
+            cols: 20,
+            rows: 3,
+            primary: Some(v1::TerminalGrid {
+                rows,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        view.update(cx, |v, _| {
+            v.model = crate::terminal::model::ScreenModel::from_snapshot(&snapshot)
+        });
+        frame(cx);
+        (view, ends.remove("a").unwrap())
+    }
+
+    fn sent(ends: &mut crate::workspace::TestLinkEnds) -> Vec<Outbound> {
+        std::iter::from_fn(|| ends.0.try_recv().ok()).collect()
+    }
+
+    fn inputs(ends: &mut crate::workspace::TestLinkEnds) -> Vec<Vec<u8>> {
+        sent(ends)
+            .into_iter()
+            .filter_map(|m| match m {
+                Outbound::Input(bytes) => Some(bytes),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    /// ⌘A puis ⌘C (Ctrl+Maj+A, Ctrl+Maj+C ailleurs) : tout l'écran au presse-papiers, rien au shell.
+    /// Sans sélection, la copie ne fait rien : ni presse-papiers touché, ni `^C`. Ctrl-C reste
+    /// SIGINT.
+    #[gpui::test]
+    fn copy_writes_selection_to_clipboard(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let (view, mut ends) = offline_pane(&shell, &["$ ls", "", "a  b"], cx);
+        cx.simulate_keystrokes(&format!("{} {}", app_key("a"), app_key("c")));
+        frame(cx);
+        assert_eq!(clipboard(cx).as_deref(), Some("$ ls\n\na  b"));
+        assert!(inputs(&mut ends).is_empty(), "rien au shell");
+        // Défauts Linux et Windows liés en plus : Ctrl+Maj+C copie, Ctrl+C part au shell.
+        for os in [crate::keymap::Os::Linux, crate::keymap::Os::Windows] {
+            cx.update(|_, cx| crate::keymap::install_defaults_for(os, cx));
+            view.update(cx, |v, _| v.selection = None);
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("avant".into()));
+            cx.simulate_keystrokes("ctrl-shift-c");
+            frame(cx);
+            assert_eq!(clipboard(cx).as_deref(), Some("avant"), "{os:?}");
+            assert!(inputs(&mut ends).is_empty(), "{os:?} : pas de ^C");
+            cx.simulate_keystrokes("ctrl-shift-a ctrl-shift-c");
+            frame(cx);
+            assert_eq!(clipboard(cx).as_deref(), Some("$ ls\n\na  b"), "{os:?}");
+            cx.simulate_keystrokes("ctrl-c");
+            frame(cx);
+            assert_eq!(inputs(&mut ends), [b"\x03".to_vec()], "{os:?}");
+        }
+    }
+
+    /// Presse-papiers « ls\n » → `Input("ls\r")`, sélection effacée ; en mode collage, encadré.
+    /// Ctrl+Maj+V et Maj+Inser collent aussi sous Linux et Windows.
+    #[gpui::test]
+    fn paste_goes_through_input_queue(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let (view, mut ends) = offline_pane(&shell, &["$ ls"], cx);
+        cx.simulate_keystrokes(&app_key("a"));
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("ls\n".into()));
+        cx.simulate_keystrokes(&app_key("v"));
+        frame(cx);
+        assert_eq!(inputs(&mut ends), [b"ls\r".to_vec()]);
+        assert!(
+            view.read_with(cx, |v, _| v.selection.is_none()),
+            "sélection"
+        );
+        view.update(cx, |v, _| v.model.modes = modes::BRACKETED_PASTE);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("a\x1b[201~\r\nb".into()));
+        for os in [crate::keymap::Os::Linux, crate::keymap::Os::Windows] {
+            cx.update(|_, cx| crate::keymap::install_defaults_for(os, cx));
+            cx.simulate_keystrokes("ctrl-shift-v shift-insert");
+            frame(cx);
+            let pasted = b"\x1b[200~a\rb\x1b[201~".to_vec();
+            assert_eq!(inputs(&mut ends), [pasted.clone(), pasted], "{os:?}");
+        }
+    }
+
+    /// Effacer et réinitialiser partent à leur place parmi les frappes ; sans démon, un avis et
+    /// rien d'envoyé.
+    #[gpui::test]
+    fn clear_and_reset_keep_typing_order(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let (view, mut ends) = offline_pane(&shell, &[], cx);
+        sent(&mut ends);
+        cx.simulate_input("a");
+        cx.dispatch_action(TerminalClear);
+        cx.simulate_input("b");
+        cx.dispatch_action(TerminalReset);
+        frame(cx);
+        let order: Vec<Outbound> = sent(&mut ends)
+            .into_iter()
+            .filter(|m| !matches!(m, Outbound::ClientInfo(_) | Outbound::Resize(..)))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                Outbound::Input(b"a".to_vec()),
+                Outbound::Clear,
+                Outbound::Input(b"b".to_vec()),
+                Outbound::Reset,
+            ]
+        );
+        view.update(cx, |v, cx| v.relink(None, cx));
+        cx.dispatch_action(TerminalClear);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("x".into()));
+        cx.dispatch_action(TerminalPaste);
+        frame(cx);
+        assert!(sent(&mut ends).is_empty());
+        cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1, "avis"));
+    }
+
+    /// `settings.json` valide : ⌘= écrit `font_size` 15 sans toucher aux autres sous-clés, et le
+    /// panneau focalisé renvoie une grille plus étroite ; ⌘0 retire la clé. Fichier invalide au
+    /// lancement (`path` absent) : la taille change, rien n'est écrit.
+    #[gpui::test]
+    fn font_size_commands_save_and_resize(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"terminal":{"shell_integration":false}}"#).unwrap();
+        let crate::settings::Loaded::Ok(settings) = crate::settings::load(&path) else {
+            panic!("réglages valides attendus")
+        };
+        let (shell, cx) = setup(cx, "[]");
+        cx.update(|_, cx| {
+            cx.set_global(AppSettings {
+                settings,
+                path: Some(path.clone()),
+            })
+        });
+        let (_, mut ends) = offline_pane(&shell, &[], cx);
+        let mut resize = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(60));
+            frame(cx);
+            let sizes: Vec<(u16, u16)> = sent(&mut ends)
+                .into_iter()
+                .filter_map(|m| match m {
+                    Outbound::Resize(c, r) => Some((c, r)),
+                    _ => None,
+                })
+                .collect();
+            sizes.last().copied()
+        };
+        let saved = |key: &str| -> serde_json::Value {
+            let text = std::fs::read_to_string(&path).unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["terminal"][key].clone()
+        };
+        let at_14 = resize(cx).expect("taille du panneau focalisé");
+        cx.simulate_keystrokes("secondary-=");
+        frame(cx);
+        assert_eq!(saved("font_size"), 15);
+        assert_eq!(saved("shell_integration"), false);
+        let at_15 = resize(cx).expect("un Resize suit");
+        assert!(at_15.0 < at_14.0, "{at_15:?} après {at_14:?}");
+        cx.simulate_keystrokes("secondary-0");
+        frame(cx);
+        assert_eq!(saved("font_size"), serde_json::Value::Null, "clé retirée");
+        assert_eq!(saved("shell_integration"), false);
+        assert_eq!(resize(cx), Some(at_14));
+        let before = std::fs::read_to_string(&path).unwrap();
+        cx.update(|_, cx| cx.global_mut::<AppSettings>().path = None);
+        cx.dispatch_action(FontSizeIncrease);
+        frame(cx);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "rien écrit"
+        );
+        let size = cx.update(|_, cx| cx.global::<AppSettings>().settings.terminal().0.font_size);
+        assert_eq!(size, 15.0);
+        assert_eq!(resize(cx), Some(at_15));
     }
 
     /// Un abonné en retard (file du `broadcast` débordée) : resynchronisation, puis la suite.

@@ -4,7 +4,8 @@ use gpui::{Action, NoAction};
 
 use crate::commands::{
     ClosePane, CloseWindow, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion,
-    NewTerminal, OpenKeybindings, OpenPalette, OpenSettings, Quit, SplitDown, SplitRight,
+    FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal, OpenKeybindings, OpenPalette,
+    OpenSettings, Quit, SplitDown, SplitRight, TerminalCopy, TerminalPaste, TerminalSelectAll,
     ToggleSidebar,
 };
 
@@ -107,10 +108,33 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         ("tab", Box::new(NoAction), Some("Terminal")),
         ("shift-tab", Box::new(NoAction), Some("Terminal")),
         ("shift-f10", Box::new(NoAction), Some("Terminal")),
+        // Presse-papiers du terminal : ⌘ sur macOS, Ctrl+Maj ailleurs (Ctrl-C reste SIGINT).
+        (
+            pick("cmd-c", "ctrl-shift-c"),
+            Box::new(TerminalCopy),
+            Some("Terminal"),
+        ),
+        (
+            pick("cmd-a", "ctrl-shift-a"),
+            Box::new(TerminalSelectAll),
+            Some("Terminal"),
+        ),
+        // Taille de police, partout ; ⌘= (Ctrl+=) affiché plutôt que ⌘+.
+        (pick("cmd-+", "ctrl-+"), Box::new(FontSizeIncrease), None),
+        (pick("cmd-=", "ctrl-="), Box::new(FontSizeIncrease), None),
+        (pick("cmd--", "ctrl--"), Box::new(FontSizeDecrease), None),
+        (pick("cmd-0", "ctrl-0"), Box::new(FontSizeReset), None),
     ];
     if !mac {
         bindings.push(("ctrl-c", Box::new(NoAction), Some("Terminal")));
+        bindings.push(("shift-insert", Box::new(TerminalPaste), Some("Terminal")));
     }
+    // Après Maj-Inser : Ctrl+Maj+V est celui qu'on affiche.
+    bindings.push((
+        pick("cmd-v", "ctrl-shift-v"),
+        Box::new(TerminalPaste),
+        Some("Terminal"),
+    ));
     bindings
 }
 
@@ -243,6 +267,39 @@ mod tests {
             Some("Terminal"),
         ),
         ("", "ctrl-c", "ctrl-c", "zed::NoAction", Some("Terminal")),
+        (
+            "cmd-c",
+            "ctrl-shift-c",
+            "ctrl-shift-c",
+            "nyris::TerminalCopy",
+            Some("Terminal"),
+        ),
+        (
+            "cmd-v",
+            "ctrl-shift-v",
+            "ctrl-shift-v",
+            "nyris::TerminalPaste",
+            Some("Terminal"),
+        ),
+        (
+            "",
+            "shift-insert",
+            "shift-insert",
+            "nyris::TerminalPaste",
+            Some("Terminal"),
+        ),
+        (
+            "cmd-a",
+            "ctrl-shift-a",
+            "ctrl-shift-a",
+            "nyris::TerminalSelectAll",
+            Some("Terminal"),
+        ),
+        ("cmd-=", "ctrl-=", "ctrl-=", "nyris::FontSizeIncrease", None),
+        ("cmd-+", "ctrl-+", "ctrl-+", "nyris::FontSizeIncrease", None),
+        ("cmd--", "ctrl--", "ctrl--", "nyris::FontSizeDecrease", None),
+        ("cmd-0", "ctrl-0", "ctrl-0", "nyris::FontSizeReset", None),
+        // `TerminalClear`, `TerminalReset`, `CopyTerminalContext` : sans raccourci (Orca).
     ];
 
     #[test]

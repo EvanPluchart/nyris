@@ -6,10 +6,10 @@ use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, Context, EntityInputHandler, EventEmitter, FocusHandle, Font, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Subscription, Task,
-    UTF16Selection, Window, div, font,
+    App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Font,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Styled,
+    Subscription, Task, UTF16Selection, Window, div, font,
 };
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme, Theme};
@@ -17,6 +17,7 @@ use nyris_protocol::term::modes;
 use nyris_protocol::v1;
 use nyris_runtime::client::TerminalUpdate;
 
+use super::clipboard::paste_bytes;
 use super::element::{LineInput, TerminalElement};
 use super::keys::{KeyEncodeCtx, committed_bytes, encode};
 use super::link::{INBOUND_CAPACITY, Inbound, Link, Outbound};
@@ -75,7 +76,7 @@ pub struct TerminalView {
     relaunching: bool,
     /// Dernière relance refusée, ou shell jamais démarré : affiché dans le bandeau.
     relaunch_error: Option<String>,
-    pub(super) selection: Option<Selection>,
+    pub(crate) selection: Option<Selection>,
     /// Glissé de sélection commencé dans cette vue.
     selecting: bool,
     /// Bouton dont l'appui est parti au programme : son relâché suivra, même hors de la vue.
@@ -233,6 +234,66 @@ impl TerminalView {
         self.out(Outbound::Input(bytes));
         self.restart_blink(cx);
         cx.notify();
+    }
+
+    /// Texte sélectionné ; `None` sans sélection.
+    pub fn selected_text(&self) -> Option<String> {
+        let text = self.selection.as_ref()?.text(&self.model);
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Sélection au presse-papiers ; sans sélection, rien (pas de `^C` non plus).
+    pub fn copy(&self, cx: &mut App) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Presse-papiers → file d'entrée, en un bloc (la file le découpe en morceaux de 64 KiB, sans
+    /// frappe intercalée) ; encadré en mode collage, sélection effacée, vue en bas.
+    pub fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        if self.link.is_some() {
+            self.selection = None;
+        }
+        let bracketed = self.model.modes & modes::BRACKETED_PASTE != 0;
+        self.send(paste_bytes(&text, bracketed), cx);
+    }
+
+    /// De la plus ancienne ligne chargée à la dernière ligne de l'écran (la sélection au clavier de
+    /// J2b).
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        let m = &self.model;
+        let top = GridPoint {
+            line: -(m.loaded_history() as i64),
+            col: 0,
+        };
+        let mut selection = Selection::new(top, SelectionKind::Simple);
+        selection.extend(GridPoint {
+            line: i64::from(m.lines) - 1,
+            col: m.cols.saturating_sub(1),
+        });
+        self.selection = Some(selection);
+        cx.notify();
+    }
+
+    /// Efface écran et historique (`reset` : réinitialise le terminal), dans la file d'entrée : à sa
+    /// place parmi les frappes.
+    pub fn clear(&mut self, reset: bool, cx: &mut Context<Self>) {
+        if self.link.is_none() {
+            offline_hint(cx);
+            return;
+        }
+        self.out(if reset {
+            Outbound::Reset
+        } else {
+            Outbound::Clear
+        });
     }
 
     pub fn set_exited(&mut self, code: Option<i32>, cx: &mut Context<Self>) {

@@ -108,7 +108,7 @@ pub(crate) fn choose_theme(choice: ThemeChoice, cx: &mut App) {
     let failed = state
         .path
         .clone()
-        .and_then(|path| save_theme(choice, &path).err());
+        .and_then(|path| save_settings(&path, |s| s.theme = choice).err());
     set_menus(cx);
     if let Some(message) = failed {
         tracing::error!("{message}");
@@ -119,9 +119,9 @@ pub(crate) fn choose_theme(choice: ThemeChoice, cx: &mut App) {
     }
 }
 
-/// Relit `settings.json` juste avant d'écrire et n'y change que le thème : une clé ajoutée à la
-/// main pendant que l'app tourne est gardée. Fichier devenu invalide : rien n'est écrit.
-fn save_theme(choice: ThemeChoice, path: &Path) -> Result<(), String> {
+/// Relit `settings.json` juste avant d'écrire et n'y change que ce que fait `edit` : une clé ajoutée
+/// à la main pendant que l'app tourne est gardée. Fichier devenu invalide : rien n'est écrit.
+pub(crate) fn save_settings(path: &Path, edit: impl FnOnce(&mut Settings)) -> Result<(), String> {
     let mut fresh = match settings::load(path) {
         Loaded::Missing => Settings::default(),
         Loaded::Ok(fresh) => fresh,
@@ -132,7 +132,7 @@ fn save_theme(choice: ThemeChoice, path: &Path) -> Result<(), String> {
             ));
         }
     };
-    fresh.theme = choice;
+    edit(&mut fresh);
     settings::save(&fresh, path).map_err(|e| format!("enregistrement de {} : {e}", path.display()))
 }
 
