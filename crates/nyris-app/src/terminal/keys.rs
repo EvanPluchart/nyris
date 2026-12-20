@@ -134,6 +134,36 @@ fn ctrl_byte(key: &str) -> Option<u8> {
     }
 }
 
+/// Texte collé, ou validé avec un saut de ligne : fins de ligne en `\r`, `\e[201~` et autres
+/// caractères de contrôle retirés (Tab gardé), encadré par `\e[200~` … `\e[201~` en mode collage.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let text = text
+        .replace("\x1b[201~", "")
+        .replace("\r\n", "\r")
+        .replace('\n', "\r");
+    let body: String = text
+        .chars()
+        .filter(|&c| c == '\t' || c == '\r' || !c.is_control())
+        .collect();
+    if bracketed {
+        format!("\x1b[200~{body}\x1b[201~").into_bytes()
+    } else {
+        body.into_bytes()
+    }
+}
+
+/// Texte validé par le gestionnaire de texte (IME, dictée, services) → octets : sans saut de ligne,
+/// tel quel moins les caractères de contrôle (Tab gardé) ; avec, comme un collage.
+pub fn committed_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if text.contains(['\n', '\r']) {
+        return paste_bytes(text, bracketed);
+    }
+    text.chars()
+        .filter(|&c| c == '\t' || !c.is_control())
+        .collect::<String>()
+        .into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +257,13 @@ mod tests {
                 "{keys} (app_cursor {app_cursor}, option_as_alt {option_as_alt}, macos {macos})"
             );
         }
+    }
+
+    #[test]
+    fn paste_strips_controls_and_brackets() {
+        assert_eq!(paste_bytes("a\r\nb\nc\x1b[201~\x03", false), b"a\rb\rc");
+        assert_eq!(paste_bytes("x\ty", true), b"\x1b[200~x\ty\x1b[201~");
+        assert_eq!(committed_bytes("é\x1bà\u{9b}", false), "éà".as_bytes());
     }
 
     /// Texte, Option qui compose, ⌘ de l'app : au gestionnaire de texte ou aux raccourcis.

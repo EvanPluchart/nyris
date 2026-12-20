@@ -16,7 +16,7 @@ use nyris_protocol::v1;
 use nyris_runtime::client::TerminalUpdate;
 
 use super::element::{LineInput, TerminalElement};
-use super::keys::{KeyEncodeCtx, encode};
+use super::keys::{KeyEncodeCtx, committed_bytes, encode};
 use super::link::{INBOUND_CAPACITY, Inbound, Link, Outbound};
 use super::metrics::{CellMetrics, cell_metrics, pick_family};
 use super::model::ScreenModel;
@@ -327,6 +327,9 @@ impl TerminalView {
 
     fn focus_out(&mut self, cx: &mut Context<Self>) {
         self.focused = false;
+        // Pré-édition abandonnée : l'élément focalisé ensuite ne la terminera pas, et restée là elle
+        // garderait les touches à l'IME au retour.
+        self.marked = None;
         if self.model.modes & modes::FOCUS_IN_OUT != 0 {
             self.out(Outbound::Input(b"\x1b[O".to_vec()));
         }
@@ -445,8 +448,10 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.marked = None;
-        if !text.is_empty() {
-            self.send(text.as_bytes().to_vec(), cx);
+        let bracketed = self.model.modes & modes::BRACKETED_PASTE != 0;
+        let bytes = committed_bytes(text, bracketed);
+        if !bytes.is_empty() {
+            self.send(bytes, cx);
         }
         cx.notify();
     }
@@ -900,6 +905,44 @@ mod tests {
         });
         frame(s.cx);
         assert!(s.keys("backspace left").is_empty());
+    }
+
+    /// Focus perdu pendant une composition : la pré-édition part avec lui (le gestionnaire de texte
+    /// d'un autre élément ne la terminera pas), les touches reviennent au shell au retour.
+    #[gpui::test]
+    fn focus_out_drops_preedit(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.view.update_in(s.cx, |v, window, cx| {
+            v.replace_and_mark_text_in_range(None, "^", None, window, cx);
+        });
+        s.cx.update(|window, cx| window.blur(cx));
+        frame(s.cx);
+        s.focus();
+        s.sent();
+        assert_eq!(s.keys("escape enter"), bytes(&[b"\x1b", b"\r"]));
+    }
+
+    /// Texte validé par l'IME, la dictée ou un service macOS : jamais d'octet de contrôle brut (ni
+    /// `\e`, ni `^C`) ; avec un saut de ligne, traité comme un collage.
+    #[gpui::test]
+    fn committed_text_has_no_control_bytes(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        let commit = |s: &mut Setup, text: &'static str| {
+            s.view.update_in(s.cx, |v, window, cx| {
+                v.replace_text_in_range(None, text, window, cx)
+            });
+            frame(s.cx);
+            s.inputs()
+        };
+        assert_eq!(
+            commit(&mut s, "a\x1b[201~b\x03\tc\x7f"),
+            bytes(&[b"a[201~b\tc"])
+        );
+        s.feed(snapshot(10, 3, &[], modes::BRACKETED_PASTE));
+        assert_eq!(
+            commit(&mut s, "ls\x1b[201~\x03\n"),
+            bytes(&[b"\x1b[200~ls\r\x1b[201~"])
+        );
     }
 
     /// ⌘K (Ctrl+Maj+K sous Linux et Windows) ouvre la palette sans octet ; Ctrl+K va au shell.
