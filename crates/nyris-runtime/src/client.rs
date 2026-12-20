@@ -213,6 +213,30 @@ impl Connection {
         self.ok(Method::TerminalKill(kill)).await
     }
 
+    /// Terminal sorti : shell neuf, même identifiant et même historique.
+    pub async fn terminal_relaunch(&self, terminal_id: &str) -> Result<(), ClientError> {
+        let relaunch = v1::TerminalRelaunch {
+            terminal_id: terminal_id.into(),
+        };
+        self.ok(Method::TerminalRelaunch(relaunch)).await
+    }
+
+    /// Efface écran et historique.
+    pub async fn terminal_clear(&self, terminal_id: &str) -> Result<(), ClientError> {
+        let clear = v1::TerminalClear {
+            terminal_id: terminal_id.into(),
+        };
+        self.ok(Method::TerminalClear(clear)).await
+    }
+
+    /// Réinitialise l'émulateur (RIS).
+    pub async fn terminal_reset(&self, terminal_id: &str) -> Result<(), ClientError> {
+        let reset = v1::TerminalReset {
+            terminal_id: terminal_id.into(),
+        };
+        self.ok(Method::TerminalReset(reset)).await
+    }
+
     /// Palette et taille de cellule de ce client, pour les terminaux qu'il pilote.
     pub async fn terminal_set_client_info(
         &self,

@@ -75,6 +75,9 @@ pub(super) struct Meta {
     /// Premier repère OSC 133 A vu : le shell a affiché son invite. Pas persisté : un démon relancé
     /// le remet à faux jusqu'à la prochaine invite (le journal relu ne repasse pas par `osc`).
     pub shell_ready: bool,
+    /// Dernier repère OSC 133 lu : A ou B, le shell est à son invite (`^L` la redessine). En mémoire
+    /// seulement, comme `shell_ready`.
+    pub last_phase: Option<v1::CommandPhase>,
     /// Dernière inspection du dossier par le pty-host (`TerminalList`), au plus une par seconde.
     pub inspected: Option<std::time::Instant>,
     /// Tours de la boucle du thread (un thread au repos n'en fait plus).
@@ -113,6 +116,8 @@ pub(super) enum Cmd {
     Reborn(String, oneshot::Sender<()>),
     Resize(u16, u16),
     Palette(ReplyPalette, (u16, u16)),
+    /// Effacer ou réinitialiser à la demande d'un client : journalisé, puis appliqué.
+    Mark(Mark),
     /// Lectures en attente (`Read`).
     Wake,
     /// Terminal oublié : le thread s'arrête et supprime son dossier.
@@ -246,6 +251,7 @@ impl Terminal {
             cwd,
             cwd_reported: false,
             shell_ready: false,
+            last_phase: None,
             inspected: None,
             #[cfg(test)]
             loops: 0,
@@ -555,6 +561,7 @@ impl Session {
                     self.emu.set_reply_palette(palette);
                     self.emu.set_cell_size(width, height);
                 }
+                Some(Cmd::Mark(mark)) => self.transition(mark),
                 Some(Cmd::Wake) | None => {}
                 Some(Cmd::Close) => {
                     self.forget();
@@ -610,8 +617,8 @@ impl Session {
         }
     }
 
-    /// Transition décidée par une échéance, pas par les octets : journalisée pour que la relecture la
-    /// rejoue au même endroit.
+    /// Transition venue d'ailleurs que des octets (échéance, demande d'un client) : journalisée pour que
+    /// la relecture la rejoue au même endroit.
     fn transition(&mut self, mark: Mark) {
         let end = self.processed;
         self.journal(|j| j.mark(end, mark));
@@ -655,6 +662,7 @@ impl Session {
                     }
                     osc::Mark::Command(phase, exit_code) => {
                         meta.shell_ready |= phase == v1::CommandPhase::Prompt;
+                        meta.last_phase = Some(phase);
                         self.marks.commands.retain(|(p, _)| *p != phase);
                         self.marks.commands.push((phase, exit_code));
                     }

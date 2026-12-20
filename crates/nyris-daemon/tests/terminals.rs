@@ -311,6 +311,43 @@ async fn attach_to_exited_then_forget_ends_stream() {
     view.ended().await;
 }
 
+/// Relancer un terminal vivant est refusé (`not_exited`), un inconnu aussi (`not_found`).
+#[tokio::test]
+async fn relaunch_live_terminal_refused() {
+    let home = Home::new().await;
+    let conn = home.desktop().await;
+    let id = conn.terminal_create(shell()).await.unwrap();
+    let err = conn.terminal_relaunch(&id).await.unwrap_err();
+    assert!(err.to_string().contains("not_exited"), "{err}");
+    let err = conn.terminal_relaunch("inconnu").await.unwrap_err();
+    assert!(err.to_string().contains("not_found"), "{err}");
+    let listed = conn.terminal_list().await.unwrap();
+    let info = listed.iter().find(|t| t.terminal_id == id).unwrap();
+    assert!(!info.exited, "{info:?}");
+    conn.terminal_kill(&id).await.unwrap();
+}
+
+/// `LayoutSet` réussi : toutes les connexions reçoivent `LayoutChanged` avec l'arbre enregistré.
+#[tokio::test]
+async fn layout_set_broadcasts_layout_changed() {
+    let home = Home::new().await;
+    let a = home.desktop().await;
+    let b = home.desktop().await;
+    let mut events = b.events();
+    let tree = r#"{"split":"v","children":[{"leaf":"x"},{"leaf":"y"}]}"#;
+    a.layout_set(tree).await.unwrap();
+    let got = timeout(WAIT, async {
+        loop {
+            if let Some(v1::event::Kind::LayoutChanged(l)) = events.recv().await.unwrap().kind {
+                return l.tree_json;
+            }
+        }
+    })
+    .await
+    .expect("LayoutChanged attendu");
+    assert_eq!(got, tree);
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -970,5 +1007,70 @@ mod unix {
                 rgb: 0x12_3456
             }]
         );
+    }
+
+    /// `^L` ne part au PTY que si le shell est à son invite (dernier repère OSC 133 A ou B) : sans
+    /// repère, le premier octet lu est la frappe qui suit l'effacement ; après `133;A`, c'est `^L`.
+    #[tokio::test]
+    async fn clear_writes_ff_only_at_prompt() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let mut events = conn.events();
+        let script = "stty raw -echo; printf 'pret\\r\\n'; \
+                      c=$(dd bs=1 count=1 2>/dev/null | od -An -tx1); printf 'lu1=%s\\r\\n' $c; \
+                      printf '\\033]133;A\\007'; \
+                      c=$(dd bs=1 count=1 2>/dev/null | od -An -tx1); printf 'lu2=%s\\r\\n' $c; \
+                      exec sleep 600";
+        let id = conn
+            .terminal_create(create(&["sh", "-c", script], 80, 24))
+            .await
+            .unwrap();
+        let mut view = View::attach(&conn, &id, 80, 24).await;
+        view.until_line("pret").await;
+        conn.terminal_clear(&id).await.unwrap();
+        conn.terminal_input(&id, b"x").await.unwrap();
+        view.until_line("lu1=78").await;
+        timeout(WAIT, async {
+            loop {
+                if let Some(v1::event::Kind::TerminalCommand(c)) = events.recv().await.unwrap().kind
+                    && c.terminal_id == id
+                    && c.phase() == v1::CommandPhase::Prompt
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("repère 133;A");
+        conn.terminal_clear(&id).await.unwrap();
+        view.until_line("lu2=0c").await;
+        conn.terminal_kill(&id).await.unwrap();
+    }
+
+    /// `terminal.scrollback` de `settings.json` borne l'historique d'un terminal créé ensuite, et
+    /// l'instantané porte la limite.
+    #[tokio::test]
+    async fn scrollback_setting_caps_history() {
+        let home = Home::new().await;
+        std::fs::create_dir_all(&home.paths.data_dir).unwrap();
+        std::fs::write(
+            home.paths.settings_path(),
+            r#"{"terminal":{"scrollback":100}}"#,
+        )
+        .unwrap();
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let mut view = View::attach(&conn, &id, 80, 24).await;
+        conn.terminal_input(&id, &line("seq 1 500")).await.unwrap();
+        view.until_line("500").await;
+        let mut stream = conn.terminal_attach(&id, 0, 0).await.unwrap();
+        let Some(TerminalUpdate::Snapshot(s)) = timeout(WAIT, stream.next()).await.unwrap() else {
+            panic!("instantané attendu");
+        };
+        assert_eq!(s.scrollback_limit, Some(100));
+        let history = s.primary.unwrap_or_default().scrollback.len();
+        assert_eq!(history, 100);
+        conn.terminal_kill(&id).await.unwrap();
     }
 }

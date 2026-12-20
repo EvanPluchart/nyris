@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nyris_term::{DEFAULT_SCROLLBACK, Emulator};
+use nyris_term::Emulator;
 
 use super::journal::{self, Mark, Record};
 use super::{ADOPTED_SIZE, checkpoint};
@@ -76,18 +76,18 @@ pub(super) fn quarantine(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Repli après une relecture en échec : le point de reprise seul de `from`, sinon un émulateur vide ;
-/// puis une ligne qui dit l'historique perdu. Journal neuf.
-pub(super) fn fallback(from: Option<PathBuf>) -> Restored {
+/// puis une ligne qui dit l'historique perdu. Journal neuf. `scrollback` : limite d'historique.
+pub(super) fn fallback(from: Option<PathBuf>, scrollback: usize) -> Restored {
     let checkpoint = from.and_then(|from| {
         guarded(move || {
             let c = checkpoint::read(&from).ok()??;
-            Some((Emulator::restore(&c.snapshot, DEFAULT_SCROLLBACK), c.offset))
+            Some((Emulator::restore(&c.snapshot, scrollback), c.offset))
         })
         .flatten()
     });
     let (mut emu, end) = checkpoint.unwrap_or_else(|| {
         let (cols, rows) = ADOPTED_SIZE;
-        (Emulator::new(cols, rows, DEFAULT_SCROLLBACK), 0)
+        (Emulator::new(cols, rows, scrollback), 0)
     });
     emu.force_safe_point();
     emu.feed(LOST.as_bytes());
@@ -104,8 +104,9 @@ pub(super) fn fallback(from: Option<PathBuf>) -> Restored {
 /// Point de reprise de `dir` (sinon un émulateur vide), puis les trames du journal qui le suivent, dans
 /// l'ordre de `seq`. Un trou de `seq` ou un recouvrement d'offsets arrête la relecture : l'écran est celui
 /// du point de reprise et des trames d'avant. Ne répond à rien (les réponses sont jetées). `None` : point
-/// de reprise illisible, le dossier va en quarantaine.
-pub(super) fn load(dir: &Path) -> Option<Restored> {
+/// de reprise illisible, le dossier va en quarantaine. `scrollback` : limite d'historique (réglage du
+/// moment, qui peut différer de celle du point de reprise).
+pub(super) fn load(dir: &Path, scrollback: usize) -> Option<Restored> {
     let checkpoint = checkpoint::read(dir)
         .inspect_err(
             |e| tracing::error!(dir = %dir.display(), error = %e, "point de reprise illisible"),
@@ -113,12 +114,12 @@ pub(super) fn load(dir: &Path) -> Option<Restored> {
         .ok()?;
     let (mut emu, mut end, mut seq) = match checkpoint {
         Some(c) => (
-            Emulator::restore(&c.snapshot, DEFAULT_SCROLLBACK),
+            Emulator::restore(&c.snapshot, scrollback),
             c.offset,
             c.next_seq,
         ),
         None => (
-            Emulator::new(ADOPTED_SIZE.0, ADOPTED_SIZE.1, DEFAULT_SCROLLBACK),
+            Emulator::new(ADOPTED_SIZE.0, ADOPTED_SIZE.1, scrollback),
             0,
             0,
         ),
@@ -171,13 +172,26 @@ pub(super) fn load(dir: &Path) -> Option<Restored> {
     })
 }
 
-/// Applique une transition journalisée, en direct comme en relecture.
+/// Applique une transition journalisée, en direct comme en relecture. Effacer et réinitialiser
+/// arrivent hors du flux du PTY : la séquence entamée est d'abord abandonnée, pour que leurs octets
+/// n'y tombent jamais.
 pub(super) fn apply_mark(emu: &mut Emulator, mark: Mark) {
     match mark {
         Mark::FlushSync => emu.flush_sync(),
         Mark::ForceSafePoint => emu.force_safe_point(),
+        Mark::Clear => {
+            emu.force_safe_point();
+            emu.feed(CLEAR);
+        }
+        Mark::Reset => {
+            emu.force_safe_point();
+            emu.feed(b"\x1bc");
+        }
     }
 }
+
+/// Effacement : curseur en haut, écran, puis historique.
+const CLEAR: &[u8] = b"\x1b[H\x1b[2J\x1b[3J";
 
 /// Remise en état avant le séparateur : le programme d'avant (vim, less…) a disparu avec son PTY. Région
 /// entière (DECSTBM ramène le curseur en haut : il est gardé autour), style, curseur visible, modes

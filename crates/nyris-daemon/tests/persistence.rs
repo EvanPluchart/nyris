@@ -717,4 +717,127 @@ mod unix {
         let end = records.last().map(|r| r.0 + r.1.len() as u64).unwrap();
         assert!(end >= 11_000_000, "{end}");
     }
+
+    /// Code de sortie de `id`, attendu sur `events`.
+    async fn exit_code(
+        events: &mut tokio::sync::broadcast::Receiver<v1::Event>,
+        id: &str,
+    ) -> Option<i32> {
+        timeout(WAIT, async {
+            loop {
+                if let Some(v1::event::Kind::TerminalExited(e)) = events.recv().await.unwrap().kind
+                    && e.terminal_id == id
+                {
+                    return e.code;
+                }
+            }
+        })
+        .await
+        .expect("TerminalExited attendu")
+    }
+
+    /// Relance d'un terminal sorti : même identifiant, flux attaché conservé, l'historique puis l'invite
+    /// d'un shell neuf dans le même dossier ; plus sorti, ni en mémoire ni en base (un démon relancé le
+    /// restaure).
+    #[tokio::test]
+    async fn relaunch_exited_terminal_keeps_history() {
+        let mut home = Home::start().await;
+        let conn = home.conn().await;
+        let mut events = conn.events();
+        let cwd = home.workdir("relance");
+        let id = conn
+            .terminal_create(create(&["sh", "-c", "echo avant; exit 3"], &cwd))
+            .await
+            .unwrap();
+        assert_eq!(exit_code(&mut events, &id).await, Some(3));
+        let mut stream = conn.terminal_attach(&id, 0, 0).await.unwrap();
+        assert!(matches!(
+            timeout(WAIT, stream.next()).await.unwrap(),
+            Some(TerminalUpdate::Snapshot(_))
+        ));
+        conn.terminal_relaunch(&id).await.unwrap();
+        // Le flux continue : une image du shell relancé.
+        assert!(matches!(
+            timeout(WAIT, stream.next()).await.unwrap(),
+            Some(TerminalUpdate::Frame(_))
+        ));
+        until_alive(&conn, &id).await;
+        ready(&conn, &id).await;
+        let screen = lines(&snapshot(&conn, &id).await);
+        let avant = screen.iter().position(|l| l == "avant").unwrap();
+        let prompt = screen.iter().rposition(|l| !l.is_empty()).unwrap();
+        assert!(avant < prompt, "{screen:#?}");
+        conn.terminal_input(&id, &line("pwd")).await.unwrap();
+        until(&conn, &id, "dossier du shell relancé", |l| {
+            l.iter()
+                .any(|l| l.ends_with("relance") && !l.contains("pwd"))
+        })
+        .await;
+        let listed = conn.terminal_list().await.unwrap();
+        let info = listed.iter().find(|t| t.terminal_id == id).unwrap();
+        assert!(!info.exited && info.exit_code.is_none(), "{info:?}");
+
+        home.kill_daemon();
+        home.launch_daemon().await;
+        let conn = home.conn().await;
+        until_alive(&conn, &id).await;
+        until(&conn, &id, "historique", |l| has(l, "avant")).await;
+    }
+
+    /// Effacer vide écran et historique, et le journal le rejoue : après `kill -9` du démon, toujours
+    /// vide.
+    #[tokio::test]
+    async fn clear_survives_kill9() {
+        let mut home = Home::start().await;
+        let conn = home.conn().await;
+        let cwd = home.workdir("effacer");
+        let id = conn
+            .terminal_create(create(&["sh", "-c", "seq 1 200; exec sleep 600"], &cwd))
+            .await
+            .unwrap();
+        let full = until(&conn, &id, "200", |l| has(l, "200")).await;
+        assert!(!full.primary.unwrap_or_default().scrollback.is_empty());
+        conn.terminal_clear(&id).await.unwrap();
+        let cleared = until(&conn, &id, "effacé", |l| l.iter().all(String::is_empty)).await;
+        assert!(
+            cleared
+                .primary
+                .clone()
+                .unwrap_or_default()
+                .scrollback
+                .is_empty()
+        );
+
+        home.kill_daemon();
+        home.launch_daemon().await;
+        let conn = home.conn().await;
+        until_alive(&conn, &id).await;
+        let after = snapshot(&conn, &id).await;
+        assert_eq!(after, cleared, "instantané après kill -9");
+    }
+
+    /// Réinitialiser quitte l'écran alternatif ; le journal le rejoue : identique après `kill -9`.
+    #[tokio::test]
+    async fn reset_leaves_alt_screen() {
+        let mut home = Home::start().await;
+        let conn = home.conn().await;
+        let cwd = home.workdir("reinit");
+        let script = "printf '\\033[?1049hPLEIN-ECRAN'; exec sleep 600";
+        let id = conn
+            .terminal_create(create(&["sh", "-c", script], &cwd))
+            .await
+            .unwrap();
+        let alt = until(&conn, &id, "plein écran", |l| has(l, "PLEIN-ECRAN")).await;
+        assert!(alt.modes & ALT_SCREEN != 0);
+        conn.terminal_reset(&id).await.unwrap();
+        let reset = until(&conn, &id, "réinitialisé", |l| !has(l, "PLEIN-ECRAN")).await;
+        assert_eq!(reset.modes & ALT_SCREEN, 0);
+
+        home.kill_daemon();
+        home.launch_daemon().await;
+        let conn = home.conn().await;
+        until_alive(&conn, &id).await;
+        let after = snapshot(&conn, &id).await;
+        assert_eq!(after, reset, "instantané après kill -9");
+    }
 }

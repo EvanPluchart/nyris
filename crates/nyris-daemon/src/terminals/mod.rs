@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use nyris_protocol::v1::{self, ClientKind, Envelope, event, response};
 use nyris_runtime::Paths;
-use nyris_term::{DEFAULT_SCROLLBACK, Emulator, ReplyPalette};
+use nyris_term::{Emulator, ReplyPalette};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{sleep, timeout, timeout_at};
@@ -42,6 +42,7 @@ use tokio::time::{sleep, timeout, timeout_at};
 use crate::db::Db;
 use crate::pty_host::{PtyEvent, PtyHostClient};
 use crate::server::{ConnHandle, response};
+use journal::Mark;
 use session::{Cmd, Op, Outputs, Store, Terminal};
 
 /// Pause de `supervise` entre deux connexions, doublée à chaque échec.
@@ -335,6 +336,16 @@ impl Terminals {
         self.out.events.subscribe()
     }
 
+    /// Diffuse `kind` à toutes les connexions.
+    pub(crate) fn publish(&self, kind: event::Kind) {
+        let _ = self.out.events.send(v1::Event { kind: Some(kind) });
+    }
+
+    /// Limite d'historique d'un terminal créé ou restauré maintenant (`terminal.scrollback`).
+    fn scrollback_limit(&self) -> usize {
+        shell::scrollback(&self.settings)
+    }
+
     /// `TerminalExited` de chaque terminal sorti encore connu : renvoyés à un client qui a perdu des
     /// événements.
     pub(crate) fn exits(&self) -> Vec<v1::Event> {
@@ -393,7 +404,7 @@ impl Terminals {
     /// vide, puis les octets non accusés.
     fn adopt(&self, pty_id: &str, size: (u16, u16), accepted: u64) -> Option<Arc<Terminal>> {
         let out = self.out.clone();
-        let emu = Emulator::new(size.0, size.1, DEFAULT_SCROLLBACK);
+        let emu = Emulator::new(size.0, size.1, self.scrollback_limit());
         let store = self.new_store(pty_id);
         // En base seulement s'il a un dossier : il sera restauré au prochain démarrage.
         if let Some(p) = self.persist.as_ref().filter(|_| store.is_some()) {
@@ -437,6 +448,7 @@ impl Terminals {
                 return;
             }
         };
+        let scrollback = self.scrollback_limit();
         for row in rows {
             let Some(dir) = p.dir_of(&row.id) else {
                 continue;
@@ -454,7 +466,7 @@ impl Terminals {
             // terminal, mis en quarantaine (jamais supprimé) et repris sur son point de reprise seul.
             let load = {
                 let dir = dir.clone();
-                restore::guarded(move || restore::load(&dir)).flatten()
+                restore::guarded(move || restore::load(&dir, scrollback)).flatten()
             };
             let (restored, store) = match load {
                 Some(restored) => {
@@ -467,7 +479,8 @@ impl Terminals {
                             pty_id = row.id,
                             "relecture en échec : dossier en quarantaine"
                         );
-                        (restore::fallback(Some(quarantined)), Store::create(dir))
+                        let restored = restore::fallback(Some(quarantined), scrollback);
+                        (restored, Store::create(dir))
                     }
                     // Dossier non déplacé : laissé intact (rien n'y est écrit), sans persistance pour
                     // cette session ; le prochain démarrage réessaiera.
@@ -476,7 +489,7 @@ impl Terminals {
                             pty_id = row.id,
                             "relecture en échec, quarantaine impossible : terminal sans persistance"
                         );
-                        let restored = restore::fallback(Some(dir));
+                        let restored = restore::fallback(Some(dir), scrollback);
                         (restored, Err(io::Error::other("dossier laissé intact")))
                     }
                 },
@@ -517,21 +530,24 @@ impl Terminals {
         }
     }
 
-    /// PTY disparu avec la machine : séparateur, puis un shell neuf dans le même dossier, sous le même
-    /// identifiant (tâche à part : `follow` n'attend ni une réponse du pty-host, ni l'environnement de
-    /// connexion).
-    fn reborn(&self, term: Arc<Terminal>) {
+    /// PTY disparu avec la machine, ou terminal sorti relancé à la demande : `separator` après
+    /// l'historique, puis un shell neuf dans le même dossier, sous le même identifiant (tâche à part :
+    /// `follow` n'attend ni une réponse du pty-host, ni l'environnement de connexion). `exit_ack` : fin du
+    /// flux d'un PTY sorti dont l'accusé de sortie a pu être écrasé par la remise à zéro ; accusé avant
+    /// `Spawn`, sur la même connexion, pour que l'hôte l'oublie (sinon `Spawn` est refusé : `exists`).
+    fn reborn(&self, term: Arc<Terminal>, separator: String, exit_ack: Option<u64>) {
         {
             let mut meta = term.meta();
             // Le flux du nouveau PTY repart de 0 ; `Reborn` part avant ses octets.
             meta.accepted = 0;
             // Shell neuf : ni invite ni OSC 7 encore.
             meta.shell_ready = false;
+            meta.last_phase = None;
             meta.cwd_reported = false;
             meta.reborning = true;
         }
         let (reset_tx, reset) = oneshot::channel();
-        term.send(Cmd::Reborn(restore::separator(), reset_tx));
+        term.send(Cmd::Reborn(separator, reset_tx));
         let cwd = term.meta().cwd.clone();
         // Venu de la base (OSC 7 d'une session précédente) : vérifié avant tout accès au disque.
         let cwd = if osc::valid_cwd(&cwd) && std::path::Path::new(&cwd).is_dir() {
@@ -576,13 +592,16 @@ impl Terminals {
                 let _ = reap.send(term.id.clone());
                 return;
             }
+            if let (Some(client), Some(end)) = (&client, exit_ack) {
+                let _ = client.ack(&term.id, end, true).await;
+            }
             let spawned = match client {
                 Some(client) => client.spawn(spawn).await.map(|pid| (pid, client)),
                 None => Err(io::ErrorKind::BrokenPipe.into()),
             };
             match spawned {
                 Ok((pid, client)) => {
-                    tracing::info!(pty_id = term.id, pid, "shell relancé après redémarrage");
+                    tracing::info!(pty_id = term.id, pid, "shell relancé");
                     let killed = {
                         let mut meta = term.meta();
                         meta.pid = pid;
@@ -688,7 +707,7 @@ impl Terminals {
             .cloned()
             .collect();
         for term in reborn {
-            self.reborn(term);
+            self.reborn(term, restore::separator(), None);
         }
         let mut kills = Vec::new();
         for pty in ptys {
@@ -810,7 +829,7 @@ impl Terminals {
                 .terminal_insert(&id, &cwd, req.background)
                 .map_err(|e| error("db", e.to_string()))?;
         }
-        let emu = Emulator::new(cols, rows, DEFAULT_SCROLLBACK);
+        let emu = Emulator::new(cols, rows, self.scrollback_limit());
         let store = self.new_store(&id);
         let started = Terminal::start(
             id.clone(),
@@ -1111,6 +1130,71 @@ impl Terminals {
         killed
     }
 
+    /// Terminal sorti, encore connu : un shell par défaut neuf par le chemin de `reborn`, même identifiant
+    /// et même historique (suivi d'une ligne vide), flux attachés conservés. `Ok` une fois la relance
+    /// lancée ; un `Spawn` en échec la diffère comme après un redémarrage.
+    pub(crate) fn relaunch(&self, id: &str) -> Result<(), v1::Error> {
+        let term = self.get(id).ok_or_else(|| not_found(id))?;
+        // Émulateur en panne : thread arrêté, plus d'écran pour un shell.
+        if !term.send(Cmd::Wake) {
+            return Err(error("exited", format!("terminal {id} en panne")));
+        }
+        // Vérifié et basculé sous le même verrou : deux relances simultanées, une seule passe.
+        let end = {
+            let mut meta = term.meta();
+            if meta.exit.is_none() {
+                return Err(error("not_exited", format!("terminal {id} vivant")));
+            }
+            meta.exit = None;
+            meta.kill_requested = false;
+            meta.pid = 0;
+            // Dès maintenant : un `kill` arrivé avant `reborn` passe déjà par sa tâche.
+            meta.reborning = true;
+            meta.accepted
+        };
+        // Plus sorti en base : un démon relancé le restaure, et sa prochaine sortie y est notée.
+        if let Some(p) = &self.persist {
+            logged("relance", id, p.db().terminal_relaunched(id));
+        }
+        self.reborn(term, "\r\n".into(), Some(end));
+        Ok(())
+    }
+
+    /// Efface écran et historique (journalisé, rejoué à la restauration).
+    pub(crate) fn clear(&self, id: &str) -> Result<(), v1::Error> {
+        self.mark(id, Mark::Clear)
+    }
+
+    /// Réinitialise l'émulateur, RIS (journalisé, rejoué à la restauration).
+    pub(crate) fn reset(&self, id: &str) -> Result<(), v1::Error> {
+        self.mark(id, Mark::Reset)
+    }
+
+    /// `mark` à l'émulateur ; puis `^L` au shell s'il est à son invite (dernier repère OSC 133 A ou B),
+    /// pour qu'il la redessine. Sans repère, ou une commande en cours : rien n'est écrit au PTY.
+    fn mark(&self, id: &str, mark: Mark) -> Result<(), v1::Error> {
+        use v1::CommandPhase::{Input, Prompt};
+        let term = self.get(id).ok_or_else(|| not_found(id))?;
+        let at_prompt = {
+            let meta = term.meta();
+            meta.exit.is_none() && matches!(meta.last_phase, Some(Prompt | Input))
+        };
+        // Place prise d'abord : `busy` ne laisse rien à moitié fait.
+        let permits = if at_prompt {
+            Some(term.reserve(1, 1)?)
+        } else {
+            None
+        };
+        if !term.send(Cmd::Mark(mark)) {
+            return Err(not_found(id));
+        }
+        // Derrière `mark` : le shell redessine sur l'écran effacé.
+        for permit in permits.into_iter().flatten() {
+            permit.send(Op::Write(vec![0x0c]));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_client_info(&self, conn: &ConnHandle, req: v1::TerminalSetClientInfo) {
         let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8];
         let palette = ReplyPalette {
@@ -1155,6 +1239,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use nyris_protocol::v1::{envelope, terminal_stream_item};
+    use nyris_term::DEFAULT_SCROLLBACK;
     use prost::Message;
 
     use super::*;
@@ -1662,7 +1747,7 @@ mod tests {
         terminals.restore_all();
         let term = terminals.map().get(&id).cloned().unwrap();
         term.meta().restored = false;
-        terminals.reborn(term.clone());
+        terminals.reborn(term.clone(), restore::separator(), None);
         until("relance différée", || term.meta().restored).await;
         let meta = term.meta();
         assert!(meta.exit.is_none() && !meta.reborning);
@@ -1688,7 +1773,7 @@ mod tests {
         let mut terminals = terminals;
         terminals.out.reap = reap;
         terminals.kill(kill).await.unwrap();
-        terminals.reborn(term.clone());
+        terminals.reborn(term.clone(), restore::separator(), None);
         let got = timeout(WAIT, reaped.recv()).await.unwrap();
         assert_eq!(got.as_deref(), Some(id.as_str()));
         assert!(term.meta().pid == 0 && term.meta().reborning);

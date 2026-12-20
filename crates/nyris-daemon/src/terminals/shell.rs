@@ -70,15 +70,31 @@ pub(crate) fn default_shell() -> Vec<String> {
 /// `terminal.shell_integration` de `settings.json` (objet `terminal`, clé `shell_integration`) ; vrai si
 /// le fichier, la clé ou sa valeur manque ou est invalide. Le démon ne l'écrit jamais.
 pub(crate) fn integration_enabled(settings: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(settings) else {
-        return true;
-    };
+    terminal_setting(settings, "shell_integration")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// `terminal.scrollback` de `settings.json` : lignes d'historique, bornées à `0..=100_000` (0 : aucun) ;
+/// `DEFAULT_SCROLLBACK` si le fichier, la clé ou sa valeur (entier attendu) manque ou est invalide.
+pub(crate) fn scrollback(settings: &Path) -> usize {
+    terminal_setting(settings, "scrollback")
+        .and_then(|v| v.as_i64())
+        .map_or(nyris_term::DEFAULT_SCROLLBACK, |n| {
+            n.clamp(0, 100_000) as usize
+        })
+}
+
+/// Sous-clé `key` de l'objet `terminal` de `settings.json`.
+fn terminal_setting(settings: &Path, key: &str) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(settings).ok()?;
     // Certains éditeurs écrivent un BOM UTF-8, que `serde_json` refuse.
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .and_then(|v| v.get("terminal")?.get("shell_integration")?.as_bool())
-        .unwrap_or(true)
+    let mut value = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    value
+        .get_mut("terminal")?
+        .get_mut(key)
+        .map(serde_json::Value::take)
 }
 
 /// Commande et environnement complet d'un terminal. `argv` vide : shell par défaut, enveloppé par
@@ -298,6 +314,27 @@ mod tests {
         ] {
             std::fs::write(&path, text).unwrap();
             assert_eq!(integration_enabled(&path), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn scrollback_setting_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert_eq!(scrollback(&path), 5000);
+        for (text, want) in [
+            (r#"{"terminal":{"scrollback":100}}"#, 100),
+            (r#"{"terminal":{"scrollback":0}}"#, 0),
+            (r#"{"terminal":{"scrollback":100000}}"#, 100_000),
+            (r#"{"terminal":{"scrollback":100001}}"#, 100_000),
+            (r#"{"terminal":{"scrollback":-1}}"#, 0),
+            (r#"{"terminal":{"scrollback":12.5}}"#, 5000),
+            (r#"{"terminal":{"scrollback":"9"}}"#, 5000),
+            ("\u{feff}{\"terminal\":{\"scrollback\":42}}", 42),
+            ("{", 5000),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(scrollback(&path), want, "{text}");
         }
     }
 }

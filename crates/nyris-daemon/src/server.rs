@@ -535,9 +535,21 @@ async fn handle(
             }),
             Err(e) => Error(db_error(e)),
         },
-        Some(Method::LayoutSet(set)) => ok(lock_db(&state.db)
-            .layout_set(&set.tree_json)
-            .map_err(db_error)),
+        Some(Method::LayoutSet(set)) => {
+            let saved = lock_db(&state.db)
+                .layout_set(&set.tree_json)
+                .map_err(db_error);
+            if saved.is_ok() {
+                let changed = v1::LayoutChanged {
+                    tree_json: set.tree_json,
+                };
+                terminals.publish(v1::event::Kind::LayoutChanged(changed));
+            }
+            ok(saved)
+        }
+        Some(Method::TerminalRelaunch(r)) => ok(terminals.relaunch(&r.terminal_id)),
+        Some(Method::TerminalClear(c)) => ok(terminals.clear(&c.terminal_id)),
+        Some(Method::TerminalReset(r)) => ok(terminals.reset(&r.terminal_id)),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {

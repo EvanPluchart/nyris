@@ -153,6 +153,15 @@ message TerminalScrollback { string terminal_id = 1; uint32 start = 2; uint32 co
 message Rows { repeated Row rows = 1; }
 // Vivant : SIGHUP. Déjà sorti : le terminal est oublié.
 message TerminalKill { string terminal_id = 1; }
+// Terminal sorti, encore connu : un shell par défaut neuf dans son dernier dossier, même identifiant, même
+// historique (suivi d'une ligne vide), flux attachés conservés. Erreur `not_exited` s'il vit,
+// `not_found` s'il est inconnu.
+message TerminalRelaunch { string terminal_id = 1; }
+// Efface l'écran et l'historique (`ESC [H ESC [2J ESC [3J`). Si le shell est à son invite (dernier repère
+// OSC 133 A ou B), `^L` lui est envoyé pour qu'il la redessine.
+message TerminalClear { string terminal_id = 1; }
+// Réinitialise l'émulateur (`ESC c`, RIS), puis `^L` comme `TerminalClear`.
+message TerminalReset { string terminal_id = 1; }
 // Rendu du client, pour les réponses OSC 10/11 (0xRRGGBB) et `CSI 14t` des terminaux qu'il pilote.
 message TerminalSetClientInfo {
   uint32 foreground = 1;
