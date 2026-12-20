@@ -94,6 +94,9 @@ message TerminalSnapshot {
   repeated ColorOverride colors = 14;
   // Lignes d'historique gardées au plus par l'écran primaire (l'alternatif n'en a pas) ; 0 : aucune.
   optional uint32 scrollback_limit = 15;
+  // Forme du curseur posée par le programme (DECSCUSR) ; faux : défaut du terminal (bloc fixe), que
+  // le client remplace par ses réglages. Absent d'un instantané antérieur : déduit de la forme.
+  bool cursor_style_set = 16;
 }
 
 // ---------------------------------------------------------------------------
@@ -261,4 +264,6 @@ message Frame {
   // la ligne `lines_pushed - 1 - i` de cette époque.
   uint64 lines_pushed = 14;
   uint64 epoch = 15;
+  // Comme `TerminalSnapshot.cursor_style_set`.
+  bool cursor_style_set = 16;
 }

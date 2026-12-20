@@ -145,7 +145,7 @@ struct Sent {
     hashes: Vec<Option<u64>>,
     cursor: Cursor,
     modes: u32,
-    style: (u8, bool),
+    style: (u8, bool, bool),
     title: Option<String>,
     colors: Vec<(u16, [u8; 3])>,
     scrolled: u64,
@@ -220,6 +220,7 @@ impl Sent {
             history_reset: reset,
             cursor_shape: view.style.0.into(),
             cursor_blinking: view.style.1,
+            cursor_style_set: view.style.2,
             colors: if colors_changed {
                 view.colors
                     .iter()
@@ -284,7 +285,7 @@ pub(super) mod tests {
             rows,
             cursor: Cursor::default(),
             modes: 0,
-            style: (0, false),
+            style: (0, false, false),
             title: None,
             colors: Vec::new(),
             scrolled,
@@ -369,5 +370,18 @@ pub(super) mod tests {
         assert_eq!(sent.frame(&v, 2), None);
         let f = sent.frame(&view(&["a"], 0, 0), 3).unwrap();
         assert!(f.colors_changed && f.colors.is_empty());
+    }
+
+    /// Un bloc fixe posé par le programme, de forme égale au défaut : une image porte le bit.
+    #[test]
+    fn frames_carry_program_cursor_style() {
+        let mut sent = Sent::new(&view(&["a"], 0, 0));
+        let mut v = view(&["a"], 0, 0);
+        v.style = (0, false, true);
+        let f = sent.frame(&v, 1).unwrap();
+        assert!(f.cursor_style_set && f.rows.is_empty());
+        assert_eq!((f.cursor_shape, f.cursor_blinking), (0, false));
+        assert_eq!(sent.frame(&v, 2), None);
+        assert!(!sent.frame(&view(&["a"], 0, 0), 3).unwrap().cursor_style_set);
     }
 }

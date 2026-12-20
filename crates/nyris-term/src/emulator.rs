@@ -238,8 +238,9 @@ impl Emulator {
         self.term.mode().bits()
     }
 
-    /// Forme (0 bloc, 1 souligné, 2 barre, 3 bloc creux, 4 caché) et clignotement du curseur.
-    pub fn cursor_style(&self) -> (u8, bool) {
+    /// Forme (0 bloc, 1 souligné, 2 barre, 3 bloc creux, 4 caché), clignotement du curseur, et vrai si
+    /// le programme les a posés (DECSCUSR) plutôt que de suivre le défaut.
+    pub fn cursor_style(&self) -> (u8, bool, bool) {
         snapshot::cursor_style(&self.term)
     }
 

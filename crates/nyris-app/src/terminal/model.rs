@@ -40,6 +40,8 @@ pub struct ScreenModel {
     pub modes: u32,
     pub cursor_shape: u32,
     pub cursor_blinking: bool,
+    /// Forme posée par le programme ; faux : le client applique ses réglages.
+    pub cursor_style_set: bool,
     pub title: Option<String>,
     pub colors: HashMap<u16, [u8; 3]>,
     /// Lignes d'historique au-dessus de la vue ; 0 : en bas.
@@ -121,6 +123,7 @@ impl ScreenModel {
             modes: s.modes,
             cursor_shape: s.cursor_shape,
             cursor_blinking: s.cursor_blinking,
+            cursor_style_set: s.cursor_style_set,
             title: s.title.as_deref().and_then(clean_title),
             colors: color_map(&s.colors),
             display_offset: 0,
@@ -150,6 +153,7 @@ impl ScreenModel {
         }
         self.cursor_shape = f.cursor_shape;
         self.cursor_blinking = f.cursor_blinking;
+        self.cursor_style_set = f.cursor_style_set;
         if let Some(title) = &f.title {
             self.title = clean_title(title);
         }

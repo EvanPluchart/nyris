@@ -150,7 +150,13 @@ pub fn resolve(
         };
     }
     let mut fg_rgb = rgb(fg_color, p, overrides, p.fg);
-    if has(flags::DIM) {
+    // Gras + atténué avec le gras en vif : une couleur de palette garde sa teinte normale (ni vive
+    // ni atténuée), comme alacritty ; le premier plan par défaut (sans version vive) et le RVB
+    // restent atténués.
+    let bold_cancels_dim = opts.bold_is_bright
+        && has(flags::BOLD)
+        && !matches!(fg_color, Color::Rgb(_) | Color::Named(FG));
+    if has(flags::DIM) && !bold_cancels_dim {
         fg_rgb = dim(fg_rgb);
     }
     let mut bg_rgb = rgb(unpack_color(bg), p, overrides, p.bg);
@@ -270,18 +276,17 @@ pub fn ensure_contrast(fg: Rgb, bg: Rgb, min: f32) -> Rgb {
     }
 }
 
-/// Curseur affiché : les réglages donnent le défaut ; une forme posée par le programme (DECSCUSR :
-/// forme du démon ≠ 0 ou clignotement) l'emporte. Un « bloc fixe » demandé par le programme (0, sans
-/// clignotement) ne se distingue pas du défaut du démon : les réglages s'appliquent alors.
-/// Formes du démon : 0 bloc, 1 souligné, 2 barre, 3 bloc creux, 4 caché (les deux derniers ne viennent
-/// pas de DECSCUSR : bloc).
+/// Curseur affiché : la forme et le clignotement posés par le programme (DECSCUSR, `set` : bit
+/// `cursor_style_set` du démon) l'emportent, sinon ceux des réglages. Formes du démon : 0 bloc,
+/// 1 souligné, 2 barre, 3 bloc creux, 4 caché (les deux derniers ne viennent pas de DECSCUSR : bloc).
 pub fn effective_cursor(
     style: CursorStyle,
     blink: bool,
     shape: u32,
     blinking: bool,
+    set: bool,
 ) -> (CursorStyle, bool) {
-    if shape == 0 && !blinking {
+    if !set {
         return (style, blink);
     }
     let style = match shape {
@@ -417,11 +422,29 @@ mod tests {
         assert_eq!(style(268, NAMED_BG, 0).fg, [0x72, 0x77, 0x7f]);
         assert_eq!(style(267, NAMED_BG, 0).fg, ONE_DARK.fg);
         assert_eq!(style(0x0296_9696, NAMED_BG, flags::DIM).fg, [0x64; 3]);
-        // DIM sur une nommée : les deux tiers de la couleur, sans passer au vif même en gras.
-        assert_eq!(
-            style(1, NAMED_BG, flags::DIM | flags::BOLD).fg,
-            [0x95, 0x48, 0x4e]
+        // DIM seul sur une nommée : les deux tiers de la couleur.
+        assert_eq!(style(1, NAMED_BG, flags::DIM).fg, [0x95, 0x48, 0x4e]);
+        // Gras + atténué, gras en vif : la couleur normale (ni vive ni atténuée), comme alacritty ;
+        // le premier plan par défaut et le RVB restent atténués.
+        let bold_dim = flags::DIM | flags::BOLD;
+        assert_eq!(style(1, NAMED_BG, bold_dim).fg, ONE_DARK.ansi[1]);
+        assert_eq!(style(indexed(1), NAMED_BG, bold_dim).fg, ONE_DARK.ansi[1]);
+        assert_eq!(style(NAMED_FG, NAMED_BG, bold_dim).fg, [0x72, 0x77, 0x7f]);
+        assert_eq!(style(0x0296_9696, NAMED_BG, bold_dim).fg, [0x64; 3]);
+        // Gras en vif coupé : gras + atténué atténue.
+        let plain = resolve(
+            1,
+            NAMED_BG,
+            None,
+            bold_dim,
+            &ONE_DARK,
+            &HashMap::new(),
+            ColorOpts {
+                bold_is_bright: false,
+                ..opts()
+            },
         );
+        assert_eq!(plain.fg, [0x95, 0x48, 0x4e]);
     }
 
     #[test]
@@ -479,12 +502,22 @@ mod tests {
     #[test]
     fn program_cursor_overrides_settings() {
         use CursorStyle::*;
-        // Défaut du démon (bloc fixe) : les réglages.
-        assert_eq!(effective_cursor(Block, true, 0, false), (Block, true));
-        assert_eq!(effective_cursor(Bar, false, 0, false), (Bar, false));
-        // Posé par le programme : barre fixe, souligné clignotant, bloc clignotant.
-        assert_eq!(effective_cursor(Block, true, 2, false), (Bar, false));
-        assert_eq!(effective_cursor(Block, false, 1, true), (Underline, true));
-        assert_eq!(effective_cursor(Bar, false, 0, true), (Block, true));
+        // Rien posé par le programme : les réglages.
+        assert_eq!(
+            effective_cursor(Block, true, 0, false, false),
+            (Block, true)
+        );
+        assert_eq!(effective_cursor(Bar, false, 0, false, false), (Bar, false));
+        // Posé par le programme : bloc fixe (Neovim, mode normal) gardé fixe, barre fixe, souligné
+        // clignotant.
+        assert_eq!(
+            effective_cursor(Block, true, 0, false, true),
+            (Block, false)
+        );
+        assert_eq!(effective_cursor(Block, true, 2, false, true), (Bar, false));
+        assert_eq!(
+            effective_cursor(Block, false, 1, true, true),
+            (Underline, true)
+        );
     }
 }

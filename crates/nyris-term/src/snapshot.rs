@@ -49,6 +49,8 @@ pub struct Snapshot {
     /// 0 bloc, 1 souligné, 2 barre, 3 bloc creux, 4 caché.
     pub cursor_shape: u8,
     pub cursor_blinking: bool,
+    /// Forme posée par le programme (DECSCUSR) ; faux : défaut de la configuration.
+    pub cursor_style_set: bool,
     pub title: Option<String>,
     pub title_stack: Vec<Option<String>>,
     /// Couleurs posées par l'application (OSC 4, 10, 11…) : index alacritty, par ordre croissant.
@@ -94,6 +96,7 @@ impl Snapshot {
             charset: self.charset.into(),
             cursor_shape: self.cursor_shape.into(),
             cursor_blinking: self.cursor_blinking,
+            cursor_style_set: self.cursor_style_set,
             title: self.title.clone(),
             title_stack: self
                 .title_stack
@@ -165,6 +168,8 @@ impl Snapshot {
             charset: p.charset.min(3) as u8,
             cursor_shape: p.cursor_shape.min(4) as u8,
             cursor_blinking: p.cursor_blinking,
+            // Instantané antérieur au bit : une forme autre que le défaut (bloc fixe) a été posée.
+            cursor_style_set: p.cursor_style_set || p.cursor_shape != 0 || p.cursor_blinking,
             title: p.title.as_deref().map(truncate),
             // Les entrées les plus récentes, comme la pile du `Term`.
             title_stack: p.title_stack[p.title_stack.len().saturating_sub(MAX_TITLE_STACK)..]
@@ -197,11 +202,12 @@ impl Snapshot {
     }
 }
 
-/// Forme (index de `Snapshot::cursor_shape`) et clignotement du curseur.
-pub(crate) fn cursor_style<T>(term: &Term<T>) -> (u8, bool) {
+/// Forme (index de `Snapshot::cursor_shape`), clignotement du curseur, et vrai si le programme les a
+/// posés.
+pub(crate) fn cursor_style<T>(term: &Term<T>) -> (u8, bool, bool) {
     let style = term.cursor_style();
     let shape = SHAPES.iter().position(|&s| s == style.shape).unwrap_or(0);
-    (shape as u8, style.blinking)
+    (shape as u8, style.blinking, term.cursor_style_set())
 }
 
 /// Couleurs posées par l'application, par index croissant.
@@ -235,6 +241,7 @@ pub(crate) fn capture<T>(term: &Term<T>, scrollback: usize) -> Snapshot {
             .unwrap_or(0) as u8,
         cursor_shape: SHAPES.iter().position(|&s| s == style.shape).unwrap_or(0) as u8,
         cursor_blinking: style.blinking,
+        cursor_style_set: term.cursor_style_set(),
         title: term.title().map(truncate),
         title_stack: term
             .title_stack()
@@ -297,8 +304,9 @@ pub(crate) fn apply<T: EventListener>(
     let bottom = if top == bottom { top + 2 } else { bottom };
     term.set_scrolling_region(usize::from(top) + 1, Some(bottom.into()));
     term.set_active_charset(CHARSETS[usize::from(snapshot.charset)]);
+    // `None` : le défaut de la configuration, comme un terminal où le programme n'a rien posé.
     let shape = SHAPES[usize::from(snapshot.cursor_shape)];
-    term.set_cursor_style(Some(CursorStyle {
+    term.set_cursor_style(snapshot.cursor_style_set.then_some(CursorStyle {
         shape,
         blinking: snapshot.cursor_blinking,
     }));

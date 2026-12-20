@@ -159,7 +159,8 @@ pub(super) struct View {
     pub hashes: Vec<u64>,
     pub cursor: Cursor,
     pub modes: u32,
-    pub style: (u8, bool),
+    /// Forme, clignotement, posés par le programme (voir `Emulator::cursor_style`).
+    pub style: (u8, bool, bool),
     pub title: Option<String>,
     /// Couleurs posées par l'application (index alacritty, 0xRRGGBB).
     pub colors: Vec<(u16, [u8; 3])>,

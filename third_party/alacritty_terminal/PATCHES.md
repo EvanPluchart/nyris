@@ -7,7 +7,7 @@ dans le `Cargo.toml` racine. Licence Apache-2.0 (`LICENSE-APACHE`).
 Retraits (fichiers inutiles à la compilation comme dépendance) : `tests/` (46 Mo de références),
 `Cargo.lock`, `.cargo-ok`.
 
-Premier ajout : 9 lignes d'accesseurs publics dans `src/term/mod.rs`, juste avant `swap_alt`, aucune ligne
+Premier ajout : 9 lignes (10 depuis `cursor_style_set`) d'accesseurs publics dans `src/term/mod.rs`, juste avant `swap_alt`, aucune ligne
 existante modifiée. Ils servent à l'instantané fidèle de `crates/nyris-term` : lire l'état privé du `Term`
 (grille inactive, tabulations, région, jeu actif, titres) et écrire la grille inactive à la restauration
 (passer par `swap_alt` écraserait le curseur sauvegardé du primaire).
@@ -21,8 +21,15 @@ existante modifiée. Ils servent à l'instantané fidèle de `crates/nyris-term`
     pub fn active_charset(&self) -> CharsetIndex { self.active_charset }
     pub fn title(&self) -> Option<&str> { self.title.as_deref() }
     pub fn title_stack(&self) -> &[Option<String>] { &self.title_stack }
+    pub fn cursor_style_set(&self) -> bool { self.cursor_style.is_some() } // nyris-patch: DECSCUSR seen
     // nyris-patch (end)
 ```
+
+`cursor_style_set` (J2b tâche 6, une ligne de plus dans le même bloc) : vrai si le programme a posé la
+forme du curseur (DECSCUSR), faux s'il suit le défaut de la configuration. `cursor_style()` ne les
+distingue pas (un « bloc fixe » demandé vaut le défaut) ; l'app en a besoin pour appliquer ses réglages
+de curseur seulement quand le programme n'a rien demandé. La restauration rétablit l'un ou l'autre par
+`Handler::set_cursor_style(Some(..) | None)`, déjà public : aucun mutateur ajouté.
 
 Bornes des titres (revue de sécurité, J2a tâche 4) : un flux hostile ne peut plus faire grossir la mémoire
 par le titre (OSC 0/2) ni par sa pile (`CSI 22 t`). Lignes modifiées ou ajoutées, toutes marquées

@@ -273,6 +273,13 @@ fn diff(a: &Emulator, b: &Emulator) -> Vec<String> {
     if x.mode() != y.mode() {
         o.push(format!("modes {:?} contre {:?}", x.mode(), y.mode()));
     }
+    if x.cursor_style_set() != y.cursor_style_set() {
+        o.push(format!(
+            "forme posée par le programme {} contre {}",
+            x.cursor_style_set(),
+            y.cursor_style_set()
+        ));
+    }
     if x.cursor_style() != y.cursor_style() {
         o.push(format!(
             "forme du curseur {:?} contre {:?}",
@@ -515,8 +522,8 @@ fn frame_accessors() {
     assert!(!emu.take_bell());
     let cursor = emu.cursor();
     assert_eq!((cursor.line, cursor.col), (2, 4));
-    // Barre (2), sans clignotement ; mode curseur application (APP_CURSOR = 1 << 1).
-    assert_eq!(emu.cursor_style(), (2, false));
+    // Barre (2), sans clignotement, posée par le programme ; mode curseur application (APP_CURSOR = 1 << 1).
+    assert_eq!(emu.cursor_style(), (2, false, true));
     assert_ne!(emu.modes() & 1 << 1, 0);
     assert_eq!(emu.history_size(), 0);
     for i in 0..30 {
@@ -878,6 +885,36 @@ fn color_overrides_survive_roundtrip() {
     let decoded = Snapshot::decode(&forged.encode()).expect("décodage");
     assert_eq!(decoded.colors, expected);
     Emulator::restore(&decoded, HIST);
+}
+
+/// Un bloc fixe demandé par le programme (DECSCUSR 2) se distingue du défaut et survit à la
+/// restauration ; DECSCUSR 0 rend le défaut. Un instantané sans le bit (antérieur) mais avec une forme
+/// autre que le défaut la garde posée.
+#[test]
+fn program_cursor_style_survives_roundtrip() {
+    let mut emu = Emulator::new(COLS, ROWS, HIST);
+    assert_eq!(emu.cursor_style(), (0, false, false));
+    emu.feed(b"\x1b[2 q");
+    assert_eq!(emu.cursor_style(), (0, false, true));
+    let snapshot = through_bytes(&emu.snapshot());
+    assert!(snapshot.cursor_style_set);
+    let copy = Emulator::restore(&snapshot, HIST);
+    assert_eq!(copy.cursor_style(), (0, false, true));
+    assert_same(&emu, &copy, "bloc fixe posé");
+
+    emu.feed(b"\x1b[0 q");
+    assert_eq!(emu.cursor_style(), (0, false, false));
+    let copy = Emulator::restore(&through_bytes(&emu.snapshot()), HIST);
+    assert_eq!(copy.cursor_style(), (0, false, false));
+
+    let mut legacy = emu.snapshot();
+    legacy.cursor_shape = 2;
+    let decoded = Snapshot::decode(&legacy.encode()).expect("décodage");
+    assert!(decoded.cursor_style_set);
+    assert_eq!(
+        Emulator::restore(&decoded, HIST).cursor_style(),
+        (2, false, true)
+    );
 }
 
 /// La limite d'historique voyage avec l'instantané, 0 compris (aucun historique).

@@ -719,6 +719,7 @@ impl<T> Term<T> {
     pub fn active_charset(&self) -> CharsetIndex { self.active_charset }
     pub fn title(&self) -> Option<&str> { self.title.as_deref() }
     pub fn title_stack(&self) -> &[Option<String>] { &self.title_stack }
+    pub fn cursor_style_set(&self) -> bool { self.cursor_style.is_some() } // nyris-patch: DECSCUSR seen
     // nyris-patch (end)
 
     /// Swap primary and alternate screen buffer.
