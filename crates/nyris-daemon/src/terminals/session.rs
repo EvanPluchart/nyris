@@ -56,10 +56,6 @@ const CWD_SAVE_EVERY: Duration = Duration::from_secs(1);
 /// Sortie de la dernière commande gardée au plus, en fin (spec §5.6).
 const MAX_OUTPUT: usize = 1024 * 1024;
 
-/// Écritures du dossier courant et des repères en base par les threads des terminaux.
-#[cfg(test)]
-pub(super) static CWD_WRITES: AtomicUsize = AtomicUsize::new(0);
-
 /// Opération sur le PTY, faite dans l'ordre par la tâche d'écriture du terminal.
 pub(super) enum Op {
     Write(Vec<u8>),
@@ -84,7 +80,7 @@ pub(super) struct Meta {
     pub last_phase: Option<v1::CommandPhase>,
     /// Sortie de la dernière commande finie, entre ses repères C et D (`None` : inconnue ou perdue).
     pub last_output: Option<String>,
-    /// Début de cette sortie perdu (historique tourné, ou plus de `MAX_OUTPUT`). Pas persisté.
+    /// Début de cette sortie perdu (historique tourné, ou plus de `MAX_OUTPUT`).
     pub last_truncated: bool,
     /// Code du dernier repère D.
     pub last_exit_code: Option<i32>,
@@ -93,6 +89,10 @@ pub(super) struct Meta {
     /// Tours de la boucle du thread (un thread au repos n'en fait plus).
     #[cfg(test)]
     pub loops: u64,
+    /// Écritures du dossier courant et des repères en base, par terminal : un compteur global verrait
+    /// celles des autres tests.
+    #[cfg(test)]
+    pub saves: u64,
     pub title: Option<String>,
     /// `Some(code)` une fois sorti ; `code` `None` : inconnu.
     pub exit: Option<Option<i32>>,
@@ -268,6 +268,8 @@ impl Terminal {
             inspected: None,
             #[cfg(test)]
             loops: 0,
+            #[cfg(test)]
+            saves: 0,
             title: title.clone(),
             exit: None,
             cols,
@@ -528,6 +530,8 @@ struct Marks {
     started: Option<(u64, u64)>,
     /// `Meta.cwd` ou les repères pas encore écrits en base.
     unsaved: bool,
+    /// Dont la dernière sortie (repère D) : seule elle la fait réécrire.
+    output_unsaved: bool,
     saved: Option<Instant>,
 }
 
@@ -723,6 +727,7 @@ impl Session {
                     meta.last_truncated = output.as_ref().is_some_and(|(_, cut)| *cut);
                     meta.last_output = output.map(|(text, _)| text);
                     meta.last_exit_code = exit_code;
+                    self.marks.output_unsaved = true;
                 }
                 self.marks.unsaved = true;
                 self.marks.commands.retain(|(p, _)| *p != phase);
@@ -815,26 +820,29 @@ impl Session {
         }
         self.marks.unsaved = false;
         self.marks.saved = Some(clock);
+        let output = std::mem::take(&mut self.marks.output_unsaved);
         let Some(db) = &self.db else { return };
-        // ponytail: la dernière sortie (1 Mio au plus) est réécrite avec chaque repère, au plus une fois
-        // par seconde ; une écriture à part, seulement après un D, si le disque le sent.
+        #[cfg(test)]
+        {
+            self.meta.lock().unwrap_or_else(|e| e.into_inner()).saves += 1;
+        }
         let (cwd, shell) = {
             let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
             let shell = crate::db::ShellState {
                 shell_ready: meta.shell_ready,
-                last_output: meta.last_output.clone(),
+                // Copiée seulement pour être écrite.
+                last_output: meta.last_output.clone().filter(|_| output),
+                last_truncated: meta.last_truncated,
                 last_exit_code: meta.last_exit_code,
                 last_phase: meta.last_phase.map(Into::into),
             };
             (meta.cwd.clone(), shell)
         };
-        #[cfg(test)]
-        CWD_WRITES.fetch_add(1, Ordering::Relaxed);
         let db = db.lock().unwrap_or_else(|e| e.into_inner());
         logged(
             "dossier courant et repères",
             &self.id,
-            db.terminal_save(&self.id, &cwd, &shell),
+            db.terminal_save(&self.id, &cwd, &shell, output),
         );
     }
 

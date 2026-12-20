@@ -513,6 +513,7 @@ impl Terminals {
                         .last_phase
                         .and_then(|p| v1::CommandPhase::try_from(p).ok());
                     meta.last_output = row.shell.last_output;
+                    meta.last_truncated = row.shell.last_truncated;
                     meta.last_exit_code = row.shell.last_exit_code;
                     drop(meta);
                     self.map().insert(row.id, term);
@@ -1669,7 +1670,7 @@ mod tests {
         lock(&db).terminal_insert(&id, "", false).unwrap();
         let mut events = terminals.events();
         let term = add(&terminals, &id);
-        let writes = || session::CWD_WRITES.load(Ordering::SeqCst);
+        let writes = || term.meta().saves;
         let writes_before = writes();
         let start = std::time::Instant::now();
         let (mut data, mut offset) = (Vec::new(), 0u64);
@@ -1719,8 +1720,11 @@ mod tests {
             cwds <= budget && cwds < 100,
             "{cwds} événements en {elapsed:?}"
         );
+        // Écritures de ce terminal seulement (pas d'un compteur global, que les relances des tests voisins
+        // font monter) : au plus une par seconde sur `elapsed` plus la seconde d'échéance de la dernière
+        // (une au début, puis `elapsed.as_secs() + 1`), plus celle, forcée, de la sortie.
         let written = writes() - writes_before;
-        let budget = elapsed.as_secs() as usize + 3;
+        let budget = elapsed.as_secs() + 3;
         assert!(written <= budget, "{written} écritures en {elapsed:?}");
     }
 
@@ -1792,18 +1796,74 @@ mod tests {
         let shell = crate::db::ShellState {
             shell_ready: true,
             last_output: Some("un\ndeux".into()),
+            last_truncated: true,
             last_exit_code: Some(7),
             last_phase: Some(v1::CommandPhase::Input.into()),
         };
-        lock(&db).terminal_save(&id, "/tmp", &shell).unwrap();
+        lock(&db).terminal_save(&id, "/tmp", &shell, true).unwrap();
         terminals.restore_all();
         let out = terminals.last_output(&id).unwrap();
         assert_eq!(out.text.as_deref(), Some("un\ndeux"));
         assert_eq!(out.exit_code, Some(7));
+        assert!(out.truncated);
         let term = terminals.get(&id).unwrap();
         let meta = term.meta();
         assert!(meta.shell_ready);
         assert_eq!(meta.last_phase, Some(v1::CommandPhase::Input));
+    }
+
+    /// Sortie tronquée (début sorti de l'historique) : toujours marquée tronquée après un redémarrage.
+    #[tokio::test]
+    async fn truncated_output_survives_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let id = seed(&db, &dir, b"x");
+        terminals.restore_all();
+        let term = terminals.get(&id).unwrap();
+        let mut data = b"\x1b]133;C\x07".to_vec();
+        for i in 0..DEFAULT_SCROLLBACK + 1000 {
+            data.extend_from_slice(format!("{i}\r\n").as_bytes());
+        }
+        data.extend_from_slice(b"\x1b]133;D;0\x07");
+        // Le point de reprise semé est à 100, son journal porte un octet.
+        accept_bytes(&term, 101, data);
+        until("sortie tronquée en base", || {
+            lock(&db).terminals().unwrap()[0].shell.last_truncated
+        })
+        .await;
+        drop((terminals, term));
+
+        let (terminals, _db, _dir) = persisted(home.path());
+        terminals.restore_all();
+        let out = terminals.last_output(&id).unwrap();
+        assert!(out.truncated, "{:?}", out.exit_code);
+        let last = (DEFAULT_SCROLLBACK + 999).to_string();
+        assert!(out.text.unwrap().ends_with(&last));
+    }
+
+    /// Les repères A et B (chaque invite) n'écrivent que leur état, jamais la dernière sortie (jusqu'à
+    /// 1 Mio) : seul un D la réécrit.
+    #[tokio::test]
+    async fn prompt_marks_do_not_rewrite_output() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, _dir) = persisted(home.path());
+        let id = uuid::Uuid::now_v7().to_string();
+        lock(&db).terminal_insert(&id, "", false).unwrap();
+        let term = add(&terminals, &id);
+        let row = || lock(&db).terminals().unwrap()[0].shell.clone();
+        let command = b"\x1b]133;C\x07un\r\n\x1b]133;D;0\x07".to_vec();
+        let len = command.len() as u64;
+        accept_bytes(&term, 0, command);
+        until("sortie en base", || row().last_output.is_some()).await;
+        // Témoin : réécrite, la sortie redeviendrait « un ».
+        lock(&db)
+            .conn()
+            .execute("UPDATE terminals SET last_output = 'témoin'", [])
+            .unwrap();
+        accept_bytes(&term, len, b"\x1b]133;A\x07\x1b]133;B\x07".to_vec());
+        let input = Some(v1::CommandPhase::Input.into());
+        until("phase en base", || row().last_phase == input).await;
+        assert_eq!(row().last_output.as_deref(), Some("témoin"));
     }
 
     /// Sortie entre C et D : la dernière ligne jusqu'au curseur, une ligne repliée recollée ; un D sans

@@ -33,6 +33,8 @@ pub struct TerminalRow {
 pub struct ShellState {
     pub shell_ready: bool,
     pub last_output: Option<String>,
+    /// Début de `last_output` perdu.
+    pub last_truncated: bool,
     pub last_exit_code: Option<i32>,
     /// `CommandPhase` du dernier repère OSC 133.
     pub last_phase: Option<i32>,
@@ -139,20 +141,31 @@ impl Db {
         Ok(())
     }
 
-    /// Dossier courant et repères de l'intégration au shell.
-    pub fn terminal_save(&self, id: &str, cwd: &str, shell: &ShellState) -> rusqlite::Result<()> {
+    /// Dossier courant et repères de l'intégration au shell ; la dernière sortie (texte, troncature,
+    /// code) seulement si `output` : elle ne change qu'au repère D, et pèse jusqu'à 1 Mio.
+    pub fn terminal_save(
+        &self,
+        id: &str,
+        cwd: &str,
+        shell: &ShellState,
+        output: bool,
+    ) -> rusqlite::Result<()> {
         self.conn.execute(
-            "UPDATE terminals SET cwd = ?2, shell_ready = ?3, last_output = ?4, last_exit_code = ?5, \
-             last_phase = ?6 WHERE id = ?1",
-            (
-                id,
-                cwd,
-                shell.shell_ready,
-                &shell.last_output,
-                shell.last_exit_code,
-                shell.last_phase,
-            ),
+            "UPDATE terminals SET cwd = ?2, shell_ready = ?3, last_phase = ?4 WHERE id = ?1",
+            (id, cwd, shell.shell_ready, shell.last_phase),
         )?;
+        if output {
+            self.conn.execute(
+                "UPDATE terminals SET last_output = ?2, last_truncated = ?3, last_exit_code = ?4 \
+                 WHERE id = ?1",
+                (
+                    id,
+                    &shell.last_output,
+                    shell.last_truncated,
+                    shell.last_exit_code,
+                ),
+            )?;
+        }
         Ok(())
     }
 
@@ -166,7 +179,7 @@ impl Db {
     pub fn terminals(&self) -> rusqlite::Result<Vec<TerminalRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, cwd, background, exited_at IS NOT NULL, shell_ready, last_output, \
-             last_exit_code, last_phase FROM terminals ORDER BY created_at, id",
+             last_exit_code, last_phase, last_truncated FROM terminals ORDER BY created_at, id",
         )?;
         stmt.query_map([], |r| {
             Ok(TerminalRow {
@@ -179,6 +192,7 @@ impl Db {
                     last_output: r.get(5)?,
                     last_exit_code: r.get(6)?,
                     last_phase: r.get(7)?,
+                    last_truncated: r.get(8)?,
                 },
             })
         })?
