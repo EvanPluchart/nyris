@@ -15,7 +15,7 @@ fn migrations_create_tables_and_are_idempotent() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(versions, [1, 2]);
+    assert_eq!(versions, [1, 2, 3]);
     for table in ["meta", "devices", "terminals", "layout"] {
         let n: i64 = conn
             .query_row(

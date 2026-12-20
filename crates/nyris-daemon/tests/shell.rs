@@ -501,3 +501,118 @@ async fn login_env_keeps_user_zdotdir() {
     let expected = format!("/cfg/cfgrc/{}/unset|", config.display());
     assert!(report.starts_with(&expected), "{report}");
 }
+
+// --- Sortie de la dernière commande (repères OSC 133 C et D) ---
+
+/// Repère C (la commande démarre), puis D avec son code.
+const C: &str = r"printf '\033]133;C\007'";
+const D0: &str = r"printf '\033]133;D;0\007'";
+
+/// Terminal `sh -c script` de 100 × 30 dans le `HOME` du test, gardé vivant après le script.
+async fn script_terminal(home: &Home, conn: &Connection, script: &str) -> String {
+    let create = v1::TerminalCreate {
+        argv: vec![
+            "sh".into(),
+            "-c".into(),
+            format!("{script}; exec sleep 600"),
+        ],
+        cwd: home.home.to_string_lossy().into_owned(),
+        cols: 100,
+        rows: 30,
+        ..Default::default()
+    };
+    conn.terminal_create(create).await.unwrap()
+}
+
+/// Lance `script` et attend son repère D : sortie de la dernière commande alors.
+async fn last_output_of(home: &Home, script: &str) -> v1::LastOutput {
+    let conn = home.conn().await;
+    let mut events = conn.events();
+    let id = script_terminal(home, &conn, script).await;
+    events_until(&mut events, &id, "repère D", |k| {
+        is_phase(k, CommandPhase::Finished)
+    })
+    .await;
+    conn.terminal_last_output(&id).await.unwrap()
+}
+
+/// La sortie d'une commande : les lignes entre ses repères C et D, et son code.
+#[tokio::test]
+async fn last_output_between_c_and_d() {
+    let home = Home::start(Path::new("/bin/sh"), &[], None).await;
+    let script = format!("echo avant; {C}; echo un; echo deux; {D0}");
+    let last = last_output_of(&home, &script).await;
+    assert_eq!(last.text.as_deref(), Some("un\ndeux"), "{last:?}");
+    assert_eq!(last.exit_code, Some(0));
+    assert!(!last.truncated);
+}
+
+/// Repère C coupé entre deux blocs d'octets du PTY : même sortie.
+#[tokio::test]
+async fn mark_split_across_chunks() {
+    let home = Home::start(Path::new("/bin/sh"), &[], None).await;
+    let script = format!(
+        r"echo avant; printf '\033]13'; sleep 0.3; printf '3;C\007'; echo un; echo deux; {D0}"
+    );
+    let last = last_output_of(&home, &script).await;
+    assert_eq!(last.text.as_deref(), Some("un\ndeux"), "{last:?}");
+    assert_eq!(last.exit_code, Some(0));
+}
+
+/// Redimensionné entre C et D : les lignes ont changé de place, pas de sortie (le code reste).
+#[tokio::test]
+async fn resize_between_c_and_d_drops_output() {
+    let home = Home::start(Path::new("/bin/sh"), &[], None).await;
+    let conn = home.conn().await;
+    let mut events = conn.events();
+    let go = home.home.join("go");
+    let script = format!(
+        "{C}; echo un; while [ ! -e go ]; do sleep 0.05; done; echo deux; printf '\\033]133;D;4\\007'"
+    );
+    let id = script_terminal(&home, &conn, &script).await;
+    events_until(&mut events, &id, "repère C", |k| {
+        is_phase(k, CommandPhase::Running)
+    })
+    .await;
+    conn.terminal_resize(&id, 90, 30).await.unwrap();
+    std::fs::write(&go, "").unwrap();
+    events_until(&mut events, &id, "repère D", |k| {
+        is_phase(k, CommandPhase::Finished)
+    })
+    .await;
+    let last = conn.terminal_last_output(&id).await.unwrap();
+    assert_eq!(last.text, None, "{last:?}");
+    assert_eq!(last.exit_code, Some(4));
+}
+
+/// Plus de 2 Mio de sortie. Historique par défaut (5000 lignes) : le début en est sorti, la partie
+/// gardée revient, marquée tronquée. Historique de 100 000 lignes : tout y tient, le texte est coupé à
+/// 1 Mio, gardé en fin.
+#[tokio::test]
+async fn last_output_capped() {
+    // 24 000 lignes de 90 caractères : environ 2,2 Mio.
+    let line = "x".repeat(90);
+    let script = format!("{C}; yes {line} | head -n 24000; echo fin; {D0}");
+    for (settings, whole) in [
+        (None, false),
+        (Some(r#"{"terminal":{"scrollback":100000}}"#), true),
+    ] {
+        let home = Home::start(Path::new("/bin/sh"), &[], settings).await;
+        let last = last_output_of(&home, &script).await;
+        let text = last.text.unwrap_or_default();
+        assert!(last.truncated, "{settings:?}");
+        assert!(text.len() <= 1 << 20, "{} octets", text.len());
+        assert!(text.ends_with(&format!("{line}\nfin")), "{settings:?}");
+        if whole {
+            // Coupé par la borne, pas par l'historique.
+            assert!(text.len() > 1000 << 10, "{} octets", text.len());
+        } else {
+            assert_eq!(
+                text.lines().count(),
+                5000 + 30 - 1,
+                "{} lignes",
+                text.lines().count()
+            );
+        }
+    }
+}

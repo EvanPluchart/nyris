@@ -503,7 +503,18 @@ impl Terminals {
             match Terminal::start(id, row.cwd, row.background, restored.emu, end, store, out) {
                 Ok(term) => {
                     tracing::info!(pty_id = row.id, offset = end, "terminal restauré");
-                    term.meta().restored = true;
+                    let mut meta = term.meta();
+                    meta.restored = true;
+                    // Repères relus : justes si le PTY vit encore (handover) ; sinon `reborn` remet
+                    // `shell_ready` et la phase à zéro, la dernière sortie reste.
+                    meta.shell_ready = row.shell.shell_ready;
+                    meta.last_phase = row
+                        .shell
+                        .last_phase
+                        .and_then(|p| v1::CommandPhase::try_from(p).ok());
+                    meta.last_output = row.shell.last_output;
+                    meta.last_exit_code = row.shell.last_exit_code;
+                    drop(meta);
                     self.map().insert(row.id, term);
                 }
                 Err(e) => tracing::error!(pty_id = row.id, error = %e, "thread du terminal"),
@@ -586,14 +597,15 @@ impl Terminals {
                 Ok(Ok(client)) => client.clone(),
                 _ => None,
             };
-            // Tué pendant l'attente : aucun PTY à accuser, oublié directement (`reborning` reste vrai :
-            // un second `kill` d'ici là passe aussi par cette tâche).
+            // Sortie de l'ancien PTY accusée d'abord, même s'il est tué ensuite : sinon l'hôte le garde.
+            if let (Some(client), Some(end)) = (&client, exit_ack) {
+                let _ = client.ack(&term.id, end, true).await;
+            }
+            // Tué pendant l'attente : aucun nouveau PTY, oublié directement (`reborning` reste vrai : un
+            // second `kill` d'ici là passe aussi par cette tâche).
             if term.meta().kill_requested {
                 let _ = reap.send(term.id.clone());
                 return;
-            }
-            if let (Some(client), Some(end)) = (&client, exit_ack) {
-                let _ = client.ack(&term.id, end, true).await;
             }
             let spawned = match client {
                 Some(client) => client.spawn(spawn).await.map(|pid| (pid, client)),
@@ -1139,11 +1151,19 @@ impl Terminals {
         if !term.send(Cmd::Wake) {
             return Err(error("exited", format!("terminal {id} en panne")));
         }
-        // Vérifié et basculé sous le même verrou : deux relances simultanées, une seule passe.
+        // Vérifié, écrit en base et basculé sous le même verrou : deux relances simultanées, une seule
+        // passe ; un `kill` attend la bascule.
         let end = {
             let mut meta = term.meta();
             if meta.exit.is_none() {
                 return Err(error("not_exited", format!("terminal {id} vivant")));
+            }
+            // Plus sorti en base d'abord : resté sorti, il serait effacé (ligne et historique) au
+            // prochain démarrage. En échec, rien n'a changé.
+            if let Some(p) = &self.persist {
+                p.db()
+                    .terminal_relaunched(id)
+                    .map_err(|e| error("db", e.to_string()))?;
             }
             meta.exit = None;
             meta.kill_requested = false;
@@ -1152,12 +1172,19 @@ impl Terminals {
             meta.reborning = true;
             meta.accepted
         };
-        // Plus sorti en base : un démon relancé le restaure, et sa prochaine sortie y est notée.
-        if let Some(p) = &self.persist {
-            logged("relance", id, p.db().terminal_relaunched(id));
-        }
         self.reborn(term, "\r\n".into(), Some(end));
         Ok(())
+    }
+
+    /// Sortie de la dernière commande finie (repères OSC 133 C et D) et son code.
+    pub(crate) fn last_output(&self, id: &str) -> Result<v1::LastOutput, v1::Error> {
+        let term = self.get(id).ok_or_else(|| not_found(id))?;
+        let meta = term.meta();
+        Ok(v1::LastOutput {
+            text: meta.last_output.clone(),
+            exit_code: meta.last_exit_code,
+            truncated: meta.last_truncated,
+        })
     }
 
     /// Efface écran et historique (journalisé, rejoué à la restauration).
@@ -1754,6 +1781,86 @@ mod tests {
         drop(meta);
         assert!(!lock(&db).terminals().unwrap()[0].exited);
         assert!(dir.join(&id).exists());
+    }
+
+    /// Repères gardés en base relus à la restauration (avant la réponse à `List`).
+    #[tokio::test]
+    async fn restored_marks_are_loaded() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let id = seed(&db, &dir, b"x");
+        let shell = crate::db::ShellState {
+            shell_ready: true,
+            last_output: Some("un\ndeux".into()),
+            last_exit_code: Some(7),
+            last_phase: Some(v1::CommandPhase::Input.into()),
+        };
+        lock(&db).terminal_save(&id, "/tmp", &shell).unwrap();
+        terminals.restore_all();
+        let out = terminals.last_output(&id).unwrap();
+        assert_eq!(out.text.as_deref(), Some("un\ndeux"));
+        assert_eq!(out.exit_code, Some(7));
+        let term = terminals.get(&id).unwrap();
+        let meta = term.meta();
+        assert!(meta.shell_ready);
+        assert_eq!(meta.last_phase, Some(v1::CommandPhase::Input));
+    }
+
+    /// Sortie entre C et D : la dernière ligne jusqu'au curseur, une ligne repliée recollée ; un D sans
+    /// C n'a pas de sortie, mais son code.
+    #[tokio::test]
+    async fn last_output_ends_at_cursor() {
+        let (terminals, _host) = bare();
+        let term = add(&terminals, "o");
+        let long = "y".repeat(85);
+        let data = format!("$ cmd\r\n\x1b]133;C\x07un\r\n{long}\r\nabc\x1b]133;D;1\x07$ ");
+        accept_bytes(&term, 0, data.clone().into_bytes());
+        until("sortie", || term.meta().last_exit_code.is_some()).await;
+        let out = terminals.last_output("o").unwrap();
+        assert_eq!(out.text, Some(format!("un\n{long}\nabc")));
+        assert_eq!(out.exit_code, Some(1));
+        accept_bytes(&term, data.len() as u64, b"\x1b]133;D;2\x07".to_vec());
+        until("D sans C", || term.meta().last_exit_code == Some(2)).await;
+        assert_eq!(terminals.last_output("o").unwrap().text, None);
+    }
+
+    /// Relance dont l'écriture en base échoue : refusée (`db`), le terminal reste sorti, en mémoire comme
+    /// en base, et un `kill` l'oublie.
+    #[tokio::test]
+    async fn relaunch_db_failure_keeps_exit() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let id = seed(&db, &dir, b"x");
+        terminals.restore_all();
+        let term = terminals.get(&id).unwrap();
+        term.send(Cmd::Exited(Some(3)));
+        // En base, pas seulement en mémoire : le déclencheur posé avant refuserait l'écriture de la sortie.
+        until("sortie en base", || {
+            lock(&db).terminals().unwrap()[0].exited
+        })
+        .await;
+        lock(&db)
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER refus BEFORE UPDATE ON terminals \
+                 BEGIN SELECT RAISE(ABORT, 'refus'); END",
+            )
+            .unwrap();
+        let e = terminals.relaunch(&id).unwrap_err();
+        assert_eq!(e.code, "db", "{e:?}");
+        {
+            let meta = term.meta();
+            assert_eq!(meta.exit, Some(Some(3)));
+            assert!(!meta.reborning);
+        }
+        assert!(lock(&db).terminals().unwrap()[0].exited);
+        terminals
+            .kill(v1::TerminalKill {
+                terminal_id: id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(terminals.get(&id).is_none());
     }
 
     /// `kill` pendant la relance : accepté, puis le terminal est oublié au lieu d'être relancé.

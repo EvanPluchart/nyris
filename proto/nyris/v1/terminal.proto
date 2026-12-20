@@ -162,6 +162,18 @@ message TerminalRelaunch { string terminal_id = 1; }
 message TerminalClear { string terminal_id = 1; }
 // Réinitialise l'émulateur (`ESC c`, RIS), puis `^L` comme `TerminalClear`.
 message TerminalReset { string terminal_id = 1; }
+// Sortie de la dernière commande finie (texte entre ses repères OSC 133 C et D de l'intégration au shell),
+// pour « Copier le contexte du terminal ».
+message TerminalLastOutput { string terminal_id = 1; }
+message LastOutput {
+  // Lignes logiques jointes par `\n`. Absent : aucune commande finie connue, ou sa sortie perdue
+  // (redimensionnement, effacement ou bascule d'écran entre C et D, D sans C).
+  optional string text = 1;
+  // Code de la dernière commande finie (repère D), absent s'il est inconnu.
+  optional int32 exit_code = 2;
+  // Début perdu : sorti de l'historique, ou texte gardé en fin au-delà de 1 Mio.
+  bool truncated = 3;
+}
 // Rendu du client, pour les réponses OSC 10/11 (0xRRGGBB) et `CSI 14t` des terminaux qu'il pilote.
 message TerminalSetClientInfo {
   uint32 foreground = 1;

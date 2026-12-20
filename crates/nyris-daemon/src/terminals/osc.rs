@@ -31,18 +31,20 @@ pub(super) struct Scanner {
 }
 
 impl Scanner {
-    /// Repères complets dans `data`, à la suite des blocs précédents.
-    pub fn scan(&mut self, data: &[u8]) -> Vec<Mark> {
+    /// Repères complets dans `data`, à la suite des blocs précédents, chacun avec la position de sa fin
+    /// dans `data` (juste après l'octet qui le termine) : l'émulateur nourri jusque-là a son curseur au
+    /// repère.
+    pub fn scan(&mut self, data: &[u8]) -> Vec<(Mark, usize)> {
         let mut marks = Vec::new();
-        for &b in data {
+        for (i, &b) in data.iter().enumerate() {
             self.state = match (self.state, b) {
                 (State::Osc, BEL) => {
-                    marks.extend(self.finish());
+                    marks.extend(self.finish().map(|m| (m, i + 1)));
                     State::Ground
                 }
                 // ESC termine l'OSC (ST = ESC \, comme `vte`) ; la suite est une séquence d'échappement.
                 (State::Osc, ESC) => {
-                    marks.extend(self.finish());
+                    marks.extend(self.finish().map(|m| (m, i + 1)));
                     State::Esc
                 }
                 // CAN, SUB : séquence abandonnée.
@@ -204,19 +206,42 @@ mod tests {
         ]
     }
 
-    /// Le même flux, coupé à chaque position possible (et octet par octet), donne les mêmes repères.
+    fn marks(found: Vec<(Mark, usize)>) -> Vec<Mark> {
+        found.into_iter().map(|(mark, _)| mark).collect()
+    }
+
+    /// Le même flux, coupé à chaque position possible (et octet par octet), donne les mêmes repères,
+    /// chacun à la fin de sa séquence (après BEL, ou après l'ESC de ST).
     #[test]
     fn osc_split_across_chunks() {
-        assert_eq!(Scanner::default().scan(STREAM), expected());
+        let found = Scanner::default().scan(STREAM);
+        let ends: Vec<usize> = found.iter().map(|&(_, end)| end).collect();
+        assert_eq!(STREAM[ends[0] - 1], BEL);
+        let running = &STREAM[..ends[3]];
+        assert!(running.ends_with(b"\x1b]133;C\x1b"), "{running:?}");
+        assert_eq!(marks(found), expected());
         for at in 0..=STREAM.len() {
             let mut scanner = Scanner::default();
-            let mut marks = scanner.scan(&STREAM[..at]);
-            marks.extend(scanner.scan(&STREAM[at..]));
-            assert_eq!(marks, expected(), "coupé à {at}");
+            let mut found = scanner.scan(&STREAM[..at]);
+            found.extend(
+                scanner
+                    .scan(&STREAM[at..])
+                    .into_iter()
+                    .map(|(m, end)| (m, at + end)),
+            );
+            assert_eq!(
+                found.iter().map(|&(_, end)| end).collect::<Vec<_>>(),
+                ends,
+                "coupé à {at}"
+            );
+            assert_eq!(marks(found), expected(), "coupé à {at}");
         }
         let mut scanner = Scanner::default();
-        let marks: Vec<Mark> = STREAM.iter().flat_map(|b| scanner.scan(&[*b])).collect();
-        assert_eq!(marks, expected());
+        let found: Vec<Mark> = STREAM
+            .iter()
+            .flat_map(|b| marks(scanner.scan(&[*b])))
+            .collect();
+        assert_eq!(found, expected());
     }
 
     /// Une séquence trop longue est ignorée, sans empêcher la suivante ; un chemin Windows perd sa
@@ -232,7 +257,7 @@ mod tests {
         } else {
             "/C:/Users/x y"
         };
-        assert_eq!(scanner.scan(&data), [Mark::Cwd(want.into())]);
+        assert_eq!(marks(scanner.scan(&data)), [Mark::Cwd(want.into())]);
     }
 
     fn cwd(url: &str) -> Option<String> {

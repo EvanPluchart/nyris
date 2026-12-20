@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
+use nyris_protocol::term::{cells, logical_lines};
 use nyris_protocol::v1::{self, event};
 use nyris_term::{Cursor, Emulator, ReplyPalette, Row};
 use prost::Message;
@@ -49,10 +50,13 @@ const FORCE_BYTES: u64 = 2 * CHECKPOINT_BYTES;
 const RETRY: Duration = Duration::from_secs(1);
 /// Repères de l'intégration au shell : au plus un lot d'événements par terminal à ce rythme…
 const MARKS_EVERY: Duration = Duration::from_millis(50);
-/// … et au plus une écriture du dossier courant en base (plus au point de reprise et à la sortie).
+/// … et au plus une écriture du dossier courant et des repères en base (plus au point de reprise et à
+/// la sortie).
 const CWD_SAVE_EVERY: Duration = Duration::from_secs(1);
+/// Sortie de la dernière commande gardée au plus, en fin (spec §5.6).
+const MAX_OUTPUT: usize = 1024 * 1024;
 
-/// Écritures du dossier courant en base par les threads des terminaux.
+/// Écritures du dossier courant et des repères en base par les threads des terminaux.
 #[cfg(test)]
 pub(super) static CWD_WRITES: AtomicUsize = AtomicUsize::new(0);
 
@@ -72,12 +76,18 @@ pub(super) struct Meta {
     pub cwd: String,
     /// Un OSC 7 est arrivé : le dossier courant vient de l'intégration, sans inspection.
     pub cwd_reported: bool,
-    /// Premier repère OSC 133 A vu : le shell a affiché son invite. Pas persisté : un démon relancé
-    /// le remet à faux jusqu'à la prochaine invite (le journal relu ne repasse pas par `osc`).
+    /// Premier repère OSC 133 A vu : le shell a affiché son invite. Persisté (un démon relancé le relit),
+    /// remis à faux pour un shell relancé (`reborn`).
     pub shell_ready: bool,
-    /// Dernier repère OSC 133 lu : A ou B, le shell est à son invite (`^L` la redessine). En mémoire
-    /// seulement, comme `shell_ready`.
+    /// Dernier repère OSC 133 lu : A ou B, le shell est à son invite (`^L` la redessine). Persisté
+    /// comme `shell_ready`.
     pub last_phase: Option<v1::CommandPhase>,
+    /// Sortie de la dernière commande finie, entre ses repères C et D (`None` : inconnue ou perdue).
+    pub last_output: Option<String>,
+    /// Début de cette sortie perdu (historique tourné, ou plus de `MAX_OUTPUT`). Pas persisté.
+    pub last_truncated: bool,
+    /// Code du dernier repère D.
+    pub last_exit_code: Option<i32>,
     /// Dernière inspection du dossier par le pty-host (`TerminalList`), au plus une par seconde.
     pub inspected: Option<std::time::Instant>,
     /// Tours de la boucle du thread (un thread au repos n'en fait plus).
@@ -252,6 +262,9 @@ impl Terminal {
             cwd_reported: false,
             shell_ready: false,
             last_phase: None,
+            last_output: None,
+            last_truncated: false,
+            last_exit_code: None,
             inspected: None,
             #[cfg(test)]
             loops: 0,
@@ -448,6 +461,24 @@ fn hash_row(row: &Row) -> u64 {
     hasher.finish()
 }
 
+/// `row` réduite à ses `cols` premières colonnes, texte seul.
+fn cut_row(row: &Row, cols: usize) -> Row {
+    let text = cells(row)
+        .iter()
+        .take(cols)
+        .filter(|c| c.width > 0)
+        .map(|c| c.text)
+        .collect();
+    let run = v1::StyleRun {
+        text,
+        ..Default::default()
+    };
+    Row {
+        runs: vec![run],
+        wrapped: false,
+    }
+}
+
 /// Le thread d'un terminal.
 struct Session {
     id: String,
@@ -493,7 +524,9 @@ struct Marks {
     /// Dernier repère de chaque phase à publier, dans l'ordre de leur dernière arrivée.
     commands: Vec<(v1::CommandPhase, Option<i32>)>,
     published: Option<Instant>,
-    /// `Meta.cwd` pas encore écrit en base.
+    /// Ligne du dernier repère C (`Session::line`), pas encore suivi de son D.
+    started: Option<(u64, u64)>,
+    /// `Meta.cwd` ou les repères pas encore écrits en base.
     unsaved: bool,
     saved: Option<Instant>,
 }
@@ -536,11 +569,10 @@ impl Session {
             match cmd {
                 Some(Cmd::Data(data, end)) => {
                     self.journal(|j| j.data(end - data.len() as u64, &data));
-                    self.marks(&data);
                     self.feed(&data, end);
                 }
                 Some(Cmd::Exited(code)) => {
-                    self.save_cwd(true);
+                    self.save(true);
                     self.note_exit(code);
                     self.exited = true;
                     self.publish_ack();
@@ -625,11 +657,26 @@ impl Session {
         self.apply(|emu| super::restore::apply_mark(emu, mark));
     }
 
+    /// Octets du PTY à l'émulateur, par tranches entre les repères de l'intégration au shell : chacun est
+    /// noté l'émulateur nourri jusqu'à lui (curseur à sa place). Métadonnées à jour aussitôt, publication
+    /// et base au plus à leur rythme.
     fn feed(&mut self, data: &[u8], end: u64) {
         if self.store.as_ref().is_none_or(|s| !s.broken) {
             self.journaled = end;
         }
-        self.apply(|emu| emu.feed(data));
+        let marks = self.marks.scanner.scan(data);
+        let mut fed = 0;
+        for (mark, at) in &marks {
+            self.apply(|emu| emu.feed(&data[fed..*at]));
+            fed = *at;
+            self.note_mark(mark);
+        }
+        if fed < data.len() {
+            self.apply(|emu| emu.feed(&data[fed..]));
+        }
+        if !marks.is_empty() {
+            self.publish_marks();
+        }
         self.processed = end;
         let left = self.pending.fetch_sub(data.len(), Ordering::AcqRel) - data.len();
         if left > HIGH {
@@ -642,34 +689,91 @@ impl Session {
         }
     }
 
-    /// Repères de `data` : métadonnées à jour aussitôt, publication et base au plus à leur rythme.
-    fn marks(&mut self, data: &[u8]) {
-        let marks = self.marks.scanner.scan(data);
-        if marks.is_empty() {
-            return;
-        }
-        {
-            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-            for mark in marks {
-                match mark {
-                    osc::Mark::Cwd(cwd) => {
-                        meta.cwd_reported = true;
-                        if meta.cwd != cwd {
-                            meta.cwd.clone_from(&cwd);
-                            self.marks.cwd = Some(cwd);
-                            self.marks.unsaved = true;
-                        }
-                    }
-                    osc::Mark::Command(phase, exit_code) => {
-                        meta.shell_ready |= phase == v1::CommandPhase::Prompt;
-                        meta.last_phase = Some(phase);
-                        self.marks.commands.retain(|(p, _)| *p != phase);
-                        self.marks.commands.push((phase, exit_code));
-                    }
+    /// Un repère, l'émulateur nourri jusqu'à lui. C : début de la sortie (ligne du curseur) ; D : texte
+    /// de cette sortie, et son code.
+    fn note_mark(&mut self, mark: &osc::Mark) {
+        let finished = match mark {
+            osc::Mark::Command(v1::CommandPhase::Running, _) => {
+                self.marks.started = Some(self.line());
+                None
+            }
+            // Une seule lecture de l'historique par commande, jamais pour un D sans C.
+            osc::Mark::Command(v1::CommandPhase::Finished, _) => Some(
+                self.marks
+                    .started
+                    .take()
+                    .and_then(|start| self.output(start)),
+            ),
+            _ => None,
+        };
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        match mark {
+            osc::Mark::Cwd(cwd) => {
+                meta.cwd_reported = true;
+                if meta.cwd != *cwd {
+                    meta.cwd.clone_from(cwd);
+                    self.marks.cwd = Some(cwd.clone());
+                    self.marks.unsaved = true;
                 }
             }
+            &osc::Mark::Command(phase, exit_code) => {
+                meta.shell_ready |= phase == v1::CommandPhase::Prompt;
+                meta.last_phase = Some(phase);
+                if let Some(output) = finished {
+                    meta.last_truncated = output.as_ref().is_some_and(|(_, cut)| *cut);
+                    meta.last_output = output.map(|(text, _)| text);
+                    meta.last_exit_code = exit_code;
+                }
+                self.marks.unsaved = true;
+                self.marks.commands.retain(|(p, _)| *p != phase);
+                self.marks.commands.push((phase, exit_code));
+            }
         }
-        self.publish_marks();
+    }
+
+    /// Ligne du curseur : époque de l'historique, et lignes entrées dans l'historique avant elle.
+    fn line(&self) -> (u64, u64) {
+        let line = self.emu.cursor().line;
+        (self.epoch, self.emu.lines_pushed() + u64::from(line))
+    }
+
+    /// Texte des lignes de `start` à celle du curseur, celle-ci jusqu'au curseur, et vrai si son début
+    /// est perdu : sorti de l'historique, ou au-delà de `MAX_OUTPUT` (gardé en fin). `None` si les
+    /// lignes ont changé de place depuis (époque changée) ou si le curseur est remonté avant `start`.
+    fn output(&self, (epoch, start): (u64, u64)) -> Option<(String, bool)> {
+        let (epoch_now, end) = self.line();
+        if epoch != epoch_now || start > end {
+            return None;
+        }
+        let pushed = self.emu.lines_pushed();
+        let oldest = pushed.saturating_sub(self.emu.history_size() as u64);
+        let mut truncated = start < oldest;
+        let start = start.max(oldest);
+        // Historique : index 0 juste au-dessus de l'écran, la ligne `l` à l'index `pushed - 1 - l`.
+        let history = usize::try_from(pushed.saturating_sub(start)).unwrap_or(usize::MAX);
+        let mut rows = self.emu.scrollback_rows(0..history);
+        rows.reverse();
+        let cursor = self.emu.cursor();
+        // ponytail: écran entier encodé à chaque D (un flot de C/D le paie) ; seules les lignes utiles
+        // si ça se voit au profilage.
+        let screen = self.emu.visible_rows();
+        let first = usize::try_from(start.saturating_sub(pushed)).unwrap_or(usize::MAX);
+        let line = cursor.line as usize;
+        rows.extend_from_slice(screen.get(first..line).unwrap_or_default());
+        let cut = cursor.col as usize + usize::from(cursor.wrap_pending);
+        if let Some(row) = screen.get(line).filter(|_| cut > 0) {
+            rows.push(cut_row(row, cut));
+        }
+        let mut text = logical_lines(&rows, self.emu.size().0.into()).join("\n");
+        if text.len() > MAX_OUTPUT {
+            let mut at = text.len() - MAX_OUTPUT;
+            while !text.is_char_boundary(at) {
+                at += 1;
+            }
+            text.drain(..at);
+            truncated = true;
+        }
+        Some((text, truncated))
     }
 
     /// Publie les repères en attente si leur échéance est passée, et écrit le dossier en base de même.
@@ -695,11 +799,12 @@ impl Session {
                     .send(event(event::Kind::TerminalCommand(command)));
             }
         }
-        self.save_cwd(false);
+        self.save(false);
     }
 
-    /// Écrit le dossier courant en base s'il a changé : à son échéance, ou tout de suite (`now`).
-    fn save_cwd(&mut self, now: bool) {
+    /// Écrit en base le dossier courant et les repères s'ils ont changé : à leur échéance, ou tout de
+    /// suite (`now`).
+    fn save(&mut self, now: bool) {
         let clock = Instant::now();
         let due = self
             .marks
@@ -711,19 +816,25 @@ impl Session {
         self.marks.unsaved = false;
         self.marks.saved = Some(clock);
         let Some(db) = &self.db else { return };
-        let cwd = self
-            .meta
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cwd
-            .clone();
+        // ponytail: la dernière sortie (1 Mio au plus) est réécrite avec chaque repère, au plus une fois
+        // par seconde ; une écriture à part, seulement après un D, si le disque le sent.
+        let (cwd, shell) = {
+            let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            let shell = crate::db::ShellState {
+                shell_ready: meta.shell_ready,
+                last_output: meta.last_output.clone(),
+                last_exit_code: meta.last_exit_code,
+                last_phase: meta.last_phase.map(Into::into),
+            };
+            (meta.cwd.clone(), shell)
+        };
         #[cfg(test)]
         CWD_WRITES.fetch_add(1, Ordering::Relaxed);
         let db = db.lock().unwrap_or_else(|e| e.into_inner());
         logged(
-            "dossier courant",
+            "dossier courant et repères",
             &self.id,
-            db.terminal_set_cwd(&self.id, &cwd),
+            db.terminal_save(&self.id, &cwd, &shell),
         );
     }
 
@@ -888,7 +999,7 @@ impl Session {
 
     /// Écrit un point de reprise à `processed` (à un point sûr), puis vide le journal.
     fn checkpoint(&mut self) {
-        self.save_cwd(true);
+        self.save(true);
         let Some(store) = &mut self.store else { return };
         let snapshot = self.emu.snapshot().encode();
         let next_seq = store.journal.next_seq();
@@ -928,6 +1039,9 @@ impl Session {
         self.processed = 0;
         self.journaled = 0;
         self.exited = false;
+        // Shell neuf (`shell_ready` remis à faux) : écrit en base au point de reprise qui suit.
+        self.marks.started = None;
+        self.marks.unsaved = true;
         self.acks.send_replace((0, false));
         // Le journal appartient à l'ancien flux : rien n'y est ajouté avant ce point de reprise (essais
         // répétés s'il échoue).

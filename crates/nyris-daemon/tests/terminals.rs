@@ -348,6 +348,43 @@ async fn layout_set_broadcasts_layout_changed() {
     assert_eq!(got, tree);
 }
 
+/// `LayoutSet` concurrents : les `LayoutChanged` partent dans l'ordre des écritures, le dernier reçu est
+/// l'arbre enregistré.
+#[tokio::test]
+async fn concurrent_layout_sets_broadcast_in_write_order() {
+    // Tous les événements tiennent dans la file d'une connexion (64) : lus après coup.
+    const SETS: usize = 25;
+    let home = Home::new().await;
+    let (a, b, watcher) = (
+        home.desktop().await,
+        home.desktop().await,
+        home.desktop().await,
+    );
+    let mut events = watcher.events();
+    let sets = |conn: Connection, name: &'static str| async move {
+        for i in 0..SETS {
+            conn.layout_set(&format!(r#"{{"leaf":"{name}{i}"}}"#))
+                .await
+                .unwrap();
+        }
+    };
+    tokio::join!(sets(a, "a"), sets(b, "b"));
+    let mut last = String::new();
+    timeout(WAIT, async {
+        for _ in 0..2 * SETS {
+            loop {
+                if let Some(v1::event::Kind::LayoutChanged(l)) = events.recv().await.unwrap().kind {
+                    last = l.tree_json;
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("LayoutChanged attendus");
+    assert_eq!(last, watcher.layout_get().await.unwrap());
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;

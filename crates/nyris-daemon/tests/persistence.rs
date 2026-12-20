@@ -840,4 +840,86 @@ mod unix {
         let after = snapshot(&conn, &id).await;
         assert_eq!(after, reset, "instantané après kill -9");
     }
+
+    /// Invite, commande `un`/`deux` finie avec le code 7, nouvelle invite ; puis le terminal vit.
+    const MARKED: &str = r"printf '\033]133;A\007\033]133;B\007\033]133;C\007'; echo un; echo deux; printf '\033]133;D;7\007\033]133;A\007'; exec sleep 600";
+
+    /// Terminal `MARKED`, attendu jusqu'à ce que sa sortie soit écrite en base (au plus 1 s après).
+    async fn marked(home: &Home) -> String {
+        let conn = home.conn().await;
+        let cwd = home.workdir("reperes");
+        let id = conn
+            .terminal_create(create(&["sh", "-c", MARKED], &cwd))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let rows = db::open(&home.paths.db_path).unwrap().terminals().unwrap();
+            let row = rows.iter().find(|r| r.id == id).unwrap();
+            if row.shell.last_output.is_some() {
+                assert_eq!(row.shell.last_phase, Some(v1::CommandPhase::Prompt as i32));
+                assert!(row.shell.shell_ready);
+                break;
+            }
+            assert!(Instant::now() < deadline, "repères jamais écrits en base");
+            sleep(Duration::from_millis(50)).await;
+        }
+        let last = conn.terminal_last_output(&id).await.unwrap();
+        assert_eq!(last.text.as_deref(), Some("un\ndeux"), "{last:?}");
+        assert_eq!(last.exit_code, Some(7));
+        id
+    }
+
+    async fn shell_ready(conn: &Connection, id: &str) -> bool {
+        let listed = conn.terminal_list().await.unwrap();
+        listed
+            .iter()
+            .find(|t| t.terminal_id == id)
+            .unwrap()
+            .shell_ready
+    }
+
+    /// Sortie de la dernière commande, `shell_ready` et dernière phase relus après `kill -9` du démon
+    /// (PTY vivant : aucun repère ne repasse).
+    #[tokio::test]
+    async fn marks_survive_kill9() {
+        let mut home = Home::start().await;
+        let id = marked(&home).await;
+        let before = home.conn().await.terminal_last_output(&id).await.unwrap();
+        home.kill_daemon();
+
+        home.launch_daemon().await;
+        let conn = home.conn().await;
+        until_alive(&conn, &id).await;
+        assert_eq!(conn.terminal_last_output(&id).await.unwrap(), before);
+        assert!(shell_ready(&conn, &id).await);
+    }
+
+    /// Redémarrage de la machine : le shell relancé n'a pas encore d'invite (`shell_ready` faux, en
+    /// mémoire et en base), la sortie de la dernière commande reste.
+    #[tokio::test]
+    async fn reboot_keeps_last_output_resets_ready() {
+        let mut home = Home::start().await;
+        let id = marked(&home).await;
+        let before = home.conn().await.terminal_last_output(&id).await.unwrap();
+        home.kill_all();
+
+        home.launch_host().await;
+        home.launch_daemon().await;
+        let conn = home.conn().await;
+        until_alive(&conn, &id).await;
+        assert_eq!(conn.terminal_last_output(&id).await.unwrap(), before);
+        assert!(!shell_ready(&conn, &id).await);
+        let deadline = Instant::now() + WAIT;
+        while db::open(&home.paths.db_path).unwrap().terminals().unwrap()[0]
+            .shell
+            .shell_ready
+        {
+            assert!(
+                Instant::now() < deadline,
+                "shell_ready toujours vrai en base"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
 }

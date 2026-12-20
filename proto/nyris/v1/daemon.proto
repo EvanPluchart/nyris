@@ -60,6 +60,7 @@ message Request {
     TerminalRelaunch terminal_relaunch = 15;
     TerminalClear terminal_clear = 16;
     TerminalReset terminal_reset = 17;
+    TerminalLastOutput terminal_last_output = 18;
   }
 }
 message GetStatus {}
@@ -84,6 +85,7 @@ message Response {
     TerminalAttached terminal_attached = 7;
     Rows rows = 8;
     Layout layout = 9;
+    LastOutput last_output = 10;
   }
 }
 message Empty {}

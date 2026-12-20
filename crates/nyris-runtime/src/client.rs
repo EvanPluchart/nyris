@@ -237,6 +237,20 @@ impl Connection {
         self.ok(Method::TerminalReset(reset)).await
     }
 
+    /// Sortie et code de la dernière commande finie (repères OSC 133 de l'intégration au shell).
+    pub async fn terminal_last_output(
+        &self,
+        terminal_id: &str,
+    ) -> Result<v1::LastOutput, ClientError> {
+        let last = v1::TerminalLastOutput {
+            terminal_id: terminal_id.into(),
+        };
+        match self.request(Method::TerminalLastOutput(last)).await? {
+            Reply::LastOutput(last) => Ok(last),
+            other => Err(unexpected("LastOutput", other)),
+        }
+    }
+
     /// Palette et taille de cellule de ce client, pour les terminaux qu'il pilote.
     pub async fn terminal_set_client_info(
         &self,

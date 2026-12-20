@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_terminals.sql")),
+    (3, include_str!("../migrations/0003_terminal_marks.sql")),
 ];
 
 pub struct Db {
@@ -24,6 +25,17 @@ pub struct TerminalRow {
     pub background: bool,
     /// `exited_at` renseigné : ni restauré ni relancé.
     pub exited: bool,
+    pub shell: ShellState,
+}
+
+/// Repères de l'intégration au shell d'un terminal, gardés en base.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShellState {
+    pub shell_ready: bool,
+    pub last_output: Option<String>,
+    pub last_exit_code: Option<i32>,
+    /// `CommandPhase` du dernier repère OSC 133.
+    pub last_phase: Option<i32>,
 }
 
 fn now_ms() -> i64 {
@@ -127,6 +139,23 @@ impl Db {
         Ok(())
     }
 
+    /// Dossier courant et repères de l'intégration au shell.
+    pub fn terminal_save(&self, id: &str, cwd: &str, shell: &ShellState) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE terminals SET cwd = ?2, shell_ready = ?3, last_output = ?4, last_exit_code = ?5, \
+             last_phase = ?6 WHERE id = ?1",
+            (
+                id,
+                cwd,
+                shell.shell_ready,
+                &shell.last_output,
+                shell.last_exit_code,
+                shell.last_phase,
+            ),
+        )?;
+        Ok(())
+    }
+
     pub fn terminal_delete(&self, id: &str) -> rusqlite::Result<()> {
         self.conn
             .execute("DELETE FROM terminals WHERE id = ?1", [id])?;
@@ -136,8 +165,8 @@ impl Db {
     /// Tous les terminaux connus, par ordre de création.
     pub fn terminals(&self) -> rusqlite::Result<Vec<TerminalRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, cwd, background, exited_at IS NOT NULL FROM terminals \
-             ORDER BY created_at, id",
+            "SELECT id, cwd, background, exited_at IS NOT NULL, shell_ready, last_output, \
+             last_exit_code, last_phase FROM terminals ORDER BY created_at, id",
         )?;
         stmt.query_map([], |r| {
             Ok(TerminalRow {
@@ -145,9 +174,21 @@ impl Db {
                 cwd: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                 background: r.get::<_, Option<bool>>(2)?.unwrap_or(false),
                 exited: r.get(3)?,
+                shell: ShellState {
+                    shell_ready: r.get(4)?,
+                    last_output: r.get(5)?,
+                    last_exit_code: r.get(6)?,
+                    last_phase: r.get(7)?,
+                },
             })
         })?
         .collect()
+    }
+
+    /// La connexion elle-même, pour provoquer des erreurs dans les tests.
+    #[cfg(test)]
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     pub fn layout_get(&self) -> rusqlite::Result<Option<String>> {
