@@ -40,7 +40,7 @@ pub fn ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
 }
 
 /// Luminance relative d'une couleur sRGB (WCAG 2.x).
-fn luminance([r, g, b]: [u8; 3]) -> f32 {
+pub fn luminance([r, g, b]: [u8; 3]) -> f32 {
     let linear = |c: u8| {
         let c = f32::from(c) / 255.0;
         if c <= 0.04045 {

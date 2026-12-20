@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use nyris_ui::ThemeChoice;
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -12,6 +13,161 @@ pub struct Settings {
     pub theme: ThemeChoice,
     /// Clés non reconnues, réécrites telles quelles.
     rest: Map<String, Value>,
+}
+
+/// Forme du curseur par défaut (un programme peut la changer, voir `terminal::theme::effective_cursor`).
+#[allow(dead_code)] // J2b, retiré à la Task 12
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorStyle {
+    Block,
+    Bar,
+    Underline,
+}
+
+/// Réglages du terminal, clé `"terminal"` de `settings.json`. Ses sous-clés inconnues (dont
+/// `shell_integration` et `scrollback`, lues par le démon) sont ignorées ici et conservées.
+#[allow(dead_code)] // J2b, retiré à la Task 12
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalSettings {
+    /// `None` : SF Mono si présente, sinon JetBrains Mono.
+    pub font_family: Option<String>,
+    /// 6 à 72.
+    pub font_size: f32,
+    /// Multiple de la hauteur naturelle, 0,8 à 2.
+    pub line_height: f32,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
+    pub option_as_alt: bool,
+    /// `None` (absent ou `null`) : automatique selon le fond ; sinon 1 (coupé) à 21.
+    pub minimum_contrast: Option<f32>,
+    pub bold_is_bright: bool,
+    /// Marge intérieure (horizontale, verticale) en pixels, écrite `[8, 6]`.
+    pub padding: (f32, f32),
+}
+
+impl Default for TerminalSettings {
+    fn default() -> Self {
+        Self {
+            font_family: None,
+            font_size: 14.0,
+            line_height: 1.0,
+            cursor_style: CursorStyle::Block,
+            cursor_blink: true,
+            option_as_alt: false,
+            minimum_contrast: None,
+            bold_is_bright: true,
+            padding: (8.0, 6.0),
+        }
+    }
+}
+
+#[allow(dead_code)] // J2b, retiré à la Task 12
+impl Settings {
+    /// Réglages du terminal. Une valeur invalide garde le défaut et ajoute un avertissement (en
+    /// français, nommant la clé) ; le reste du fichier reste valide. Les nombres hors bornes sont
+    /// ramenés dans leurs bornes.
+    pub fn terminal(&self) -> (TerminalSettings, Vec<String>) {
+        let mut out = TerminalSettings::default();
+        let mut warnings = Vec::new();
+        let table = match self.rest.get("terminal") {
+            None => return (out, warnings),
+            Some(Value::Object(table)) => table,
+            Some(_) => {
+                warnings.push("terminal : objet attendu, réglages par défaut".into());
+                return (out, warnings);
+            }
+        };
+        let mut read = |key: &str, apply: &mut dyn FnMut(&Value) -> bool| {
+            if let Some(value) = table.get(key)
+                && !apply(value)
+            {
+                warnings.push(format!(
+                    "terminal.{key} : valeur invalide ({value}), défaut gardé"
+                ));
+            }
+        };
+        let number = |v: &Value| v.as_f64().map(|n| n as f32);
+        read("font_family", &mut |v| match v {
+            Value::Null => true,
+            Value::String(s) if !s.trim().is_empty() => {
+                out.font_family = Some(s.trim().to_owned());
+                true
+            }
+            _ => false,
+        });
+        read("font_size", &mut |v| {
+            number(v)
+                .map(|n| out.font_size = n.clamp(6.0, 72.0))
+                .is_some()
+        });
+        read("line_height", &mut |v| {
+            number(v)
+                .map(|n| out.line_height = n.clamp(0.8, 2.0))
+                .is_some()
+        });
+        read("cursor_style", &mut |v| {
+            CursorStyle::deserialize(v)
+                .map(|s| out.cursor_style = s)
+                .is_ok()
+        });
+        read("cursor_blink", &mut |v| {
+            v.as_bool().map(|b| out.cursor_blink = b).is_some()
+        });
+        read("option_as_alt", &mut |v| {
+            v.as_bool().map(|b| out.option_as_alt = b).is_some()
+        });
+        read("bold_is_bright", &mut |v| {
+            v.as_bool().map(|b| out.bold_is_bright = b).is_some()
+        });
+        read("minimum_contrast", &mut |v| match v {
+            Value::Null => true,
+            _ => number(v)
+                .map(|n| out.minimum_contrast = Some(n.clamp(1.0, 21.0)))
+                .is_some(),
+        });
+        read("padding", &mut |v| match v.as_array().map(Vec::as_slice) {
+            Some([x, y]) => match (number(x), number(y)) {
+                (Some(x), Some(y)) if x >= 0.0 && y >= 0.0 => {
+                    out.padding = (x, y);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        });
+        (out, warnings)
+    }
+
+    /// Écrit `terminal.font_size` (ramenée à 6–72), ou la retire avec `None`. Les autres sous-clés de
+    /// `terminal` restent ; une valeur `terminal` qui n'est pas un objet (déjà invalide) est remplacée.
+    pub fn set_terminal_font_size(&mut self, size: Option<f32>) {
+        let terminal = self
+            .rest
+            .entry("terminal")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !terminal.is_object() {
+            *terminal = Value::Object(Map::new());
+        }
+        let Value::Object(table) = terminal else {
+            unreachable!("objet posé juste au-dessus");
+        };
+        match size {
+            None => {
+                table.shift_remove("font_size");
+            }
+            Some(size) => {
+                // Par le texte : 13.1_f32 s'écrirait 13.100000381469727 ; un entier s'écrit sans `.0`.
+                let size = size.clamp(6.0, 72.0);
+                let value = if size.fract() == 0.0 {
+                    Value::from(size as i64)
+                } else {
+                    Value::from(size.to_string().parse::<f64>().unwrap_or(f64::from(size)))
+                };
+                table.insert("font_size".into(), value);
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -92,6 +248,86 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, content).unwrap();
         path
+    }
+
+    fn terminal_of(json: &str) -> (TerminalSettings, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), json);
+        let Loaded::Ok(settings) = load(&path) else {
+            panic!("réglages attendus");
+        };
+        settings.terminal()
+    }
+
+    #[test]
+    fn terminal_settings_defaults_and_clamps() {
+        let (defaults, warnings) = terminal_of("{}");
+        assert!(warnings.is_empty());
+        assert_eq!(defaults, TerminalSettings::default());
+        assert_eq!(defaults.font_size, 14.0);
+        assert_eq!(defaults.line_height, 1.0);
+        assert_eq!(defaults.cursor_style, CursorStyle::Block);
+        assert!(defaults.cursor_blink && defaults.bold_is_bright && !defaults.option_as_alt);
+        assert_eq!(defaults.minimum_contrast, None);
+        assert_eq!(defaults.padding, (8.0, 6.0));
+
+        let (t, warnings) = terminal_of(
+            r#"{"terminal":{"font_size":200,"line_height":0.1,"minimum_contrast":40,
+                "font_family":"Menlo","cursor_style":"bar","cursor_blink":false,
+                "bold_is_bright":false,"padding":[4,2],"scrollback":9000}}"#,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(t.font_size, 72.0);
+        assert_eq!(t.line_height, 0.8);
+        assert_eq!(t.minimum_contrast, Some(21.0));
+        assert_eq!(t.font_family.as_deref(), Some("Menlo"));
+        assert_eq!(t.cursor_style, CursorStyle::Bar);
+        assert!(!t.cursor_blink && !t.bold_is_bright);
+        assert_eq!(t.padding, (4.0, 2.0));
+        let (t, _) = terminal_of(r#"{"terminal":{"font_size":1,"minimum_contrast":0}}"#);
+        assert_eq!((t.font_size, t.minimum_contrast), (6.0, Some(1.0)));
+    }
+
+    #[test]
+    fn invalid_terminal_key_warns_and_defaults() {
+        let (t, warnings) = terminal_of(
+            r#"{"theme":"dark","terminal":{"font_size":"grand","option_as_alt":true}}"#,
+        );
+        assert_eq!(t.font_size, 14.0);
+        assert!(t.option_as_alt);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("font_size"), "{warnings:?}");
+        let (t, warnings) = terminal_of(r#"{"terminal":{"padding":[-1,2],"cursor_style":"x"}}"#);
+        assert_eq!(t, TerminalSettings::default());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let (_, warnings) = terminal_of(r#"{"terminal":5}"#);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn font_size_save_keeps_terminal_subkeys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            r#"{"terminal":{"shell_integration":false,"font_size":14}}"#,
+        );
+        let Loaded::Ok(mut settings) = load(&path) else {
+            panic!("réglages attendus");
+        };
+        settings.set_terminal_font_size(Some(16.0));
+        save(&settings, &path).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["terminal"]["shell_integration"], false);
+        assert_eq!(saved["terminal"]["font_size"], 16);
+
+        settings.set_terminal_font_size(Some(13.1));
+        assert_eq!(settings.rest["terminal"]["font_size"], 13.1);
+        settings.set_terminal_font_size(None);
+        assert_eq!(
+            settings.rest["terminal"],
+            serde_json::json!({"shell_integration": false})
+        );
+        assert_eq!(settings.terminal().0.font_size, 14.0);
     }
 
     #[test]

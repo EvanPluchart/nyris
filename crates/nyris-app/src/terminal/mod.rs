@@ -2,4 +2,6 @@
 
 #![allow(dead_code)] // J2b, retiré à la Task 12
 
+pub mod metrics;
 pub mod model;
+pub mod theme;

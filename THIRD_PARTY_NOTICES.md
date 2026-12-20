@@ -76,6 +76,11 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   - `fish/nyris.fish` : snippet `vendor_conf.d` qui rend `XDG_DATA_DIRS`, repris de
     `fish-xdg-data-dirs-handoff.ts` et `fish-cwd-report.ts`, avec les repères OSC 133 ajoutés.
   - `pwsh/nyris.ps1` est écrit pour Nyris (sans code d'Orca).
+- Palettes du terminal, dans `crates/nyris-app/src/terminal/theme.rs` : valeurs « One Dark » de
+  `src/shared/terminal-themes/popular-dark-core.ts` et « Builtin Tango Light » de
+  `src/shared/terminal-themes/defaults.ts` (même commit), recopiées à l'octet près ; seuils de
+  contraste minimal automatique (3 sur fond sombre, 4,5 sur fond clair) d'après
+  `terminal-contrast-correction.ts`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)
@@ -111,3 +116,6 @@ copyright dans `LICENSES/OFL-1.1.txt`. Polices non modifiées et non renommées.
 - Fichiers (SHA-256) :
   - `JetBrainsMono-Regular.ttf` : `a0bf60ef0f83c5ed4d7a75d45838548b1f6873372dfac88f71804491898d138f`
   - `JetBrainsMono-Medium.ttf` : `31c92d01a8a08528b718a43addf0ad3df0af2ca4b7b3290a452f70f358e14d3d`
+  - `JetBrainsMono-Bold.ttf` : `5590990c82e097397517f275f430af4546e1c45cff408bde4255dad142479dcb`
+  - `JetBrainsMono-Italic.ttf` : `9d0a1f7a708e6af183f1193b7e81d40da294f5c67682c085d8401c60aac8ded4`
+  - `JetBrainsMono-BoldItalic.ttf` : `4039d5ce0ed225bf9c8b2c8c6436290ae2f356b7e90d70fa666227238324aa3b`
