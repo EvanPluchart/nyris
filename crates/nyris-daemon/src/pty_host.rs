@@ -33,6 +33,8 @@ const BASE: &str = "pty.base.v1";
 pub const INSPECT: &str = "pty.inspect.v1";
 /// `Kill.tree` : l'hôte ferme tout l'arbre du shell.
 const KILL_TREE: &str = "pty.kill_tree.v1";
+/// Scripts `.cmd`/`.bat` lancés par `ComSpec` (Windows) : sans elle, le démon n'en demande pas.
+pub const BATCH: &str = "pty.batch.v1";
 /// `Spawn.inherit_cursor` : ConPTY garde l'écran du client (Windows).
 const INHERIT_CURSOR: &str = "pty.conpty_inherit_cursor.v1";
 /// Délai total de [`PtyHostClient::connect_or_launch`].
@@ -538,7 +540,7 @@ mod tests {
     /// `inherit_cursor`, qu'il ignorerait de toute façon ; avec, le drapeau part.
     #[tokio::test]
     async fn old_host_spawns_without_inherit_cursor() {
-        assert!(!inherit_cursor_sent(&[BASE, KILL_TREE, "pty.batch.v1"]).await);
+        assert!(!inherit_cursor_sent(&[BASE, KILL_TREE, BATCH]).await);
         assert!(inherit_cursor_sent(&[BASE, INHERIT_CURSOR]).await);
     }
 }

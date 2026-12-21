@@ -114,19 +114,71 @@ struct Chosen {
     user_args: bool,
     /// Shell réglé (`terminal.shell`, sinon `terminal.windows_shell`) mais introuvable.
     missing: Option<String>,
-}
-
-fn chosen_shell(settings: &Path, env: &[String]) -> Chosen {
-    choose(settings, env, cfg!(windows))
+    /// Autres lignes de l'avis (script que le pty-host ne lance pas, réglage invalide ignoré).
+    notes: Vec<String>,
 }
 
 /// `terminal.shell` (nom cherché dans le `PATH` de `env`, l'environnement du terminal, ou chemin
 /// absolu), passé par son chemin résolu, suivi de `terminal.shell_args` (tableau de chaînes), sinon de
 /// `-l` (Unix, shell de connexion comme le défaut). Absent ou introuvable : `default_shell` ; sous
 /// Windows (`windows`, paramètre pour que les tests couvrent la branche partout),
-/// `terminal.windows_shell`, et PowerShell si ce choix est introuvable. Réglages lus une fois.
-fn choose(settings: &Path, env: &[String], windows: bool) -> Chosen {
+/// `terminal.windows_shell`, et PowerShell si ce choix est introuvable ; un script `.cmd`/`.bat` réglé
+/// devant un pty-host qui ne les lance pas (`batch_ok` faux) : le même repli, avec un avis. Réglages
+/// lus une fois ; ceux qui sont invalides sont nommés dans l'avis (`invalid_note`).
+fn choose(settings: &Path, env: &[String], windows: bool, batch_ok: bool) -> Chosen {
     let terminal = terminal_settings(settings).unwrap_or_default();
+    let mut chosen = pick(&terminal, env, windows, batch_ok);
+    chosen.notes.extend(invalid_note(&terminal, windows));
+    chosen
+}
+
+/// Clés de `terminal` lues par le démon seul (l'app ne les connaît pas, aucun toast) et réglées à
+/// une valeur qu'il ignore : une ligne d'avis qui les nomme. `null` vaut absent.
+// ponytail: avis dans chaque terminal créé tant que le réglage reste faux ; la validation à la
+// saisie vient avec la fenêtre de réglages (J14).
+fn invalid_note(
+    terminal: &serde_json::Map<String, serde_json::Value>,
+    windows: bool,
+) -> Option<String> {
+    use serde_json::Value;
+    let bad = |key: &str, ok: fn(&Value) -> bool| {
+        terminal.get(key).is_some_and(|v| !v.is_null() && !ok(v))
+    };
+    let mut keys = Vec::new();
+    if windows
+        && bad("windows_shell", |v| {
+            matches!(v.as_str(), Some("" | "powershell" | "cmd" | "wsl"))
+        })
+    {
+        keys.push("`terminal.windows_shell`");
+    }
+    if bad("shell_args", |v| {
+        v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+    }) {
+        keys.push("`terminal.shell_args`");
+    }
+    if bad("max_terminals", Value::is_number) {
+        keys.push("`terminal.max_terminals`");
+    }
+    (!keys.is_empty()).then(|| format!("réglage invalide, ignoré : {}", keys.join(", ")))
+}
+
+/// Script `.cmd`/`.bat`, comme le pty-host le juge (`is_windows_batch_file` : Win32 ignore les
+/// espaces et points finaux).
+fn is_batch(path: &Path) -> bool {
+    let name = path.to_string_lossy();
+    let name = name
+        .trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '.')
+        .to_ascii_lowercase();
+    name.ends_with(".cmd") || name.ends_with(".bat")
+}
+
+fn pick(
+    terminal: &serde_json::Map<String, serde_json::Value>,
+    env: &[String],
+    windows: bool,
+    batch_ok: bool,
+) -> Chosen {
     let text = |key: &str| {
         terminal
             .get(key)
@@ -160,6 +212,7 @@ fn choose(settings: &Path, env: &[String], windows: bool) -> Chosen {
             argv,
             user_args: false,
             missing,
+            notes: Vec::new(),
         }
     };
     let args = terminal.get("shell_args");
@@ -172,6 +225,14 @@ fn choose(settings: &Path, env: &[String], windows: bool) -> Chosen {
     let Some(exe) = found(name) else {
         return fallback(Some(name.to_owned()));
     };
+    if windows && !batch_ok && is_batch(&exe) {
+        let mut chosen = fallback(None);
+        chosen.notes.push(format!(
+            "shell `{name}` non lancé : le pty-host en cours, plus ancien, ne lance pas les scripts \
+             .cmd / .bat (il sera remplacé quand il n'aura plus de terminal) ; shell par défaut lancé"
+        ));
+        return chosen;
+    }
     let args: Option<Vec<String>> = match args {
         Some(serde_json::Value::Array(args)) => {
             args.iter().map(|a| a.as_str().map(str::to_owned)).collect()
@@ -190,6 +251,7 @@ fn choose(settings: &Path, env: &[String], windows: bool) -> Chosen {
         argv,
         user_args,
         missing: None,
+        notes: Vec::new(),
     }
 }
 
@@ -259,11 +321,18 @@ fn pathext_list(pathext: Option<&str>) -> Vec<&str> {
 /// `terminal.windows_shell`) est introuvable. Le nom vient des
 /// réglages : ses caractères de contrôle (séquences d'échappement) deviennent `?`.
 pub(crate) fn missing_notice(name: &str) -> String {
-    let name: String = name
+    notice_line(&format!(
+        "shell `{name}` introuvable, shell par défaut lancé"
+    ))
+}
+
+/// Ligne d'avis atténuée ; ses caractères de contrôle (venus des réglages) deviennent `?`.
+fn notice_line(text: &str) -> String {
+    let text: String = text
         .chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect();
-    format!("\x1b[2mshell `{name}` introuvable, shell par défaut lancé\x1b[0m\r\n")
+    format!("\x1b[2m{text}\x1b[0m\r\n")
 }
 
 /// `terminal.shell_integration` de `settings.json` (objet `terminal`, clé `shell_integration`) ; vrai si
@@ -372,6 +441,7 @@ pub(crate) fn command(
     login_env: Option<&[(String, String)]>,
     integration: Option<&Integration>,
     settings: &Path,
+    batch_ok: bool,
 ) -> (Vec<String>, Vec<String>, Option<String>) {
     let base: Vec<String> = match login_env {
         Some(login_env) => login_env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
@@ -395,12 +465,19 @@ pub(crate) fn command(
         return (argv, env, None);
     }
     // Le shell réglé compte comme shell par défaut : il reçoit l'intégration.
-    let chosen = chosen_shell(settings, &env);
+    let chosen = choose(settings, &env, cfg!(windows), batch_ok);
     let argv = match integration {
         Some(integration) => integration.apply(chosen.argv, &mut env, chosen.user_args),
         None => chosen.argv,
     };
-    (argv, env, chosen.missing.as_deref().map(missing_notice))
+    let notice: String = chosen
+        .missing
+        .as_deref()
+        .map(missing_notice)
+        .into_iter()
+        .chain(chosen.notes.iter().map(|n| notice_line(n)))
+        .collect();
+    (argv, env, (!notice.is_empty()).then_some(notice))
 }
 
 /// Dernière valeur non vide de `key` dans `env` (« clé=valeur »).
@@ -593,9 +670,20 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
+    /// Shell réglé pour `env`, sur cet OS, devant un pty-host qui lance les scripts.
+    fn chosen_shell(settings: &Path, env: &[String]) -> Chosen {
+        choose(settings, env, cfg!(windows), true)
+    }
+
     /// Shell par défaut sans aucun réglage, pour l'environnement `env`.
     fn unset(env: &[String]) -> Vec<String> {
-        choose(Path::new("/nyris/absent/settings.json"), env, cfg!(windows)).argv
+        choose(
+            Path::new("/nyris/absent/settings.json"),
+            env,
+            cfg!(windows),
+            true,
+        )
+        .argv
     }
 
     fn path_env(dir: &Path) -> Vec<String> {
@@ -685,7 +773,14 @@ mod tests {
         let login = [("PATH".to_owned(), bin.to_string_lossy().into_owned())];
         let run = |terminal: serde_json::Value, argv: Vec<String>| {
             let settings = settings_with(dir.path(), terminal);
-            command(argv, vec![], Some(&login), Some(&integration), &settings)
+            command(
+                argv,
+                vec![],
+                Some(&login),
+                Some(&integration),
+                &settings,
+                true,
+            )
         };
         let (argv, _, notice) = run(serde_json::json!({ "shell": "bash" }), vec![]);
         assert_eq!(argv[0], bash);
@@ -742,8 +837,9 @@ mod tests {
         std::fs::write(bin.join("pwsh.exe"), b"").unwrap();
         let env = path_env(&bin);
         let powershell = windows_shell(None, None, true, no_profile());
-        let with =
-            |terminal: serde_json::Value| choose(&settings_with(dir.path(), terminal), &env, true);
+        let with = |terminal: serde_json::Value| {
+            choose(&settings_with(dir.path(), terminal), &env, true, true)
+        };
 
         for (choice, exe) in [("wsl", "wsl.exe"), ("cmd", "cmd.exe")] {
             let chosen =
@@ -759,7 +855,12 @@ mod tests {
         let chosen = with(serde_json::json!({ "windows_shell": "powershell" }));
         assert_eq!(chosen.argv, powershell);
         assert!(chosen.missing.is_none());
-        let chosen = choose(&settings_with(dir.path(), serde_json::json!({})), &[], true);
+        let chosen = choose(
+            &settings_with(dir.path(), serde_json::json!({})),
+            &[],
+            true,
+            true,
+        );
         assert_eq!(chosen.argv, windows_shell(None, None, false, no_profile()));
         assert!(chosen.missing.is_none());
         // `terminal.shell` introuvable puis choix introuvable : l'avis nomme le shell réglé.
@@ -767,6 +868,122 @@ mod tests {
             with(serde_json::json!({ "shell": "absent-de-nyris", "windows_shell": "cmd" }));
         assert_eq!(chosen.argv, powershell);
         assert_eq!(chosen.missing.as_deref(), Some("absent-de-nyris"));
+    }
+
+    /// `terminal.shell` en script `.cmd` sous Windows : lancé devant un pty-host qui annonce
+    /// `pty.batch.v1` ; devant un plus ancien, shell par défaut et un avis qui le nomme, jamais un
+    /// `spawn_failed`. Hors Windows, aucun hôte n'annonce la capacité et rien n'est barré. La branche
+    /// Windows de `choose` tourne sur toutes les plateformes.
+    #[test]
+    fn batch_shell_needs_capable_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("pwsh.exe"), b"").unwrap();
+        let script = bin.join("outil.cmd");
+        std::fs::write(&script, b"").unwrap();
+        let script = script.to_string_lossy().into_owned();
+        let env = path_env(&bin);
+        let settings = settings_with(dir.path(), serde_json::json!({ "shell": "outil.cmd" }));
+
+        let chosen = choose(&settings, &env, true, true);
+        assert_eq!(chosen.argv, [script.as_str()]);
+        assert!(chosen.notes.is_empty(), "{:?}", chosen.notes);
+
+        let chosen = choose(&settings, &env, true, false);
+        assert_eq!(chosen.argv, windows_shell(None, None, true, no_profile()));
+        assert!(chosen.missing.is_none());
+        assert!(!chosen.user_args);
+        assert_eq!(chosen.notes.len(), 1, "{:?}", chosen.notes);
+        assert!(
+            chosen.notes[0].contains("`outil.cmd`"),
+            "{:?}",
+            chosen.notes
+        );
+
+        let chosen = choose(&settings, &env, false, false);
+        assert_eq!(chosen.argv[0], script);
+        assert!(chosen.notes.is_empty(), "{:?}", chosen.notes);
+    }
+
+    /// Réglage lu par le démon seul, réglé mais invalide (mauvais type, choix inconnu) : ignoré
+    /// comme avant, et nommé dans l'avis du terminal (l'app ne connaît pas ces clés). `null` vaut
+    /// absent. `windows_shell` n'est jugé que sous Windows, où il sert.
+    #[test]
+    fn invalid_settings_named_in_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fake_exe(&bin, "monshell");
+        let env = path_env(&bin);
+        let with = |terminal: serde_json::Value, windows: bool| {
+            choose(&settings_with(dir.path(), terminal), &env, windows, true)
+        };
+        for (terminal, key, windows) in [
+            (
+                serde_json::json!({ "windows_shell": "fish" }),
+                "windows_shell",
+                true,
+            ),
+            (
+                serde_json::json!({ "windows_shell": 1 }),
+                "windows_shell",
+                true,
+            ),
+            (
+                serde_json::json!({ "shell_args": "-l" }),
+                "shell_args",
+                false,
+            ),
+            (
+                serde_json::json!({ "shell": "monshell", "shell_args": ["-c", 1] }),
+                "shell_args",
+                false,
+            ),
+            (
+                serde_json::json!({ "max_terminals": "8" }),
+                "max_terminals",
+                false,
+            ),
+        ] {
+            let chosen = with(terminal.clone(), windows);
+            assert_eq!(chosen.notes.len(), 1, "{terminal} : {:?}", chosen.notes);
+            assert!(
+                chosen.notes[0].contains(&format!("`terminal.{key}`")),
+                "{terminal} : {:?}",
+                chosen.notes
+            );
+        }
+        for (terminal, windows) in [
+            (serde_json::json!({ "windows_shell": "cmd" }), true),
+            (serde_json::json!({ "windows_shell": "wsl" }), true),
+            (serde_json::json!({ "windows_shell": "powershell" }), true),
+            (serde_json::json!({ "windows_shell": "" }), true),
+            (serde_json::json!({ "windows_shell": "fish" }), false),
+            (
+                serde_json::json!({ "shell_args": null, "max_terminals": null }),
+                false,
+            ),
+            (serde_json::json!({ "max_terminals": 2.5 }), false),
+            (
+                serde_json::json!({ "shell": "monshell", "shell_args": [] }),
+                false,
+            ),
+            (serde_json::json!({ "shell": 7 }), false),
+        ] {
+            let chosen = with(terminal.clone(), windows);
+            assert!(chosen.notes.is_empty(), "{terminal} : {:?}", chosen.notes);
+        }
+        // L'avis du terminal : une ligne atténuée de plus, après celle du shell introuvable.
+        let terminal = serde_json::json!({ "shell": "absent-de-nyris", "max_terminals": "8" });
+        let settings = settings_with(dir.path(), terminal);
+        let (_, _, notice) = command(vec![], vec![], Some(&[]), None, &settings, true);
+        let notice = notice.unwrap();
+        assert!(
+            notice.starts_with(&missing_notice("absent-de-nyris")),
+            "{notice:?}"
+        );
+        assert!(notice.contains("`terminal.max_terminals`"), "{notice:?}");
+        assert_eq!(notice.matches("\r\n").count(), 2, "{notice:?}");
     }
 
     /// Extensions de `PATHEXT` bien formées, sinon celles par défaut, comme le pty-host
@@ -790,7 +1007,7 @@ mod tests {
         assert_eq!(chosen.argv, unset(&path_env(dir.path())));
         assert!(!chosen.user_args);
         assert_eq!(chosen.missing.as_deref(), Some("absent-de-nyris"));
-        let (argv, _, notice) = command(vec![], vec![], Some(&[]), None, &settings);
+        let (argv, _, notice) = command(vec![], vec![], Some(&[]), None, &settings, true);
         assert_eq!(argv, unset(&[]));
         assert_eq!(
             notice.as_deref(),

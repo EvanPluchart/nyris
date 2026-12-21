@@ -397,9 +397,11 @@ impl Terminals {
     }
 
     /// Commande et environnement d'un terminal (`argv` vide : shell par défaut des réglages, avec
-    /// l'intégration si le réglage la permet), et l'avis d'un shell réglé introuvable, une fois
-    /// l'environnement de connexion résolu ou en échec : attendu au plus jusqu'à `LOGIN_ENV_TIMEOUT`
-    /// après le démarrage du démon, celui du démon à défaut.
+    /// l'intégration si le réglage la permet), et l'avis d'un shell réglé introuvable ou d'un réglage
+    /// invalide, une fois l'environnement de connexion résolu ou en échec : attendu au plus jusqu'à
+    /// `LOGIN_ENV_TIMEOUT` après le démarrage du démon, celui du démon à défaut. Le pty-host est
+    /// attendu en même temps (`HOST_WAIT` au plus) : un hôte d'avant `pty.batch.v1` ne reçoit
+    /// jamais un script `.cmd`/`.bat` réglé, le shell par défaut part à sa place.
     fn command(
         &self,
         argv: Vec<String>,
@@ -412,17 +414,39 @@ impl Terminals {
         let mut login = self.login_env.clone();
         let deadline = self.login_deadline;
         let settings = self.settings.clone();
+        let mut host = self.host.clone();
         async move {
             let settled = |e: &LoginEnv| !matches!(e, LoginEnv::Pending);
-            let login_env = match timeout_at(deadline, login.wait_for(settled)).await {
-                Ok(Ok(env)) => match &*env {
-                    LoginEnv::Resolved(env) => Some(env.clone()),
+            let login_env = async {
+                match timeout_at(deadline, login.wait_for(settled)).await {
+                    Ok(Ok(env)) => match &*env {
+                        LoginEnv::Resolved(env) => Some(env.clone()),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
+                }
             };
+            // ponytail: capacité de la connexion du moment ; une reconnexion avant `Spawn` vers un
+            // autre hôte n'est pas suivie (un hôte n'est remplacé que sans PTY vivant). Sans hôte,
+            // rien ne sera lancé : on suppose la capacité.
+            let batch_ok = async {
+                match timeout(HOST_WAIT, host.wait_for(Option::is_some)).await {
+                    Ok(Ok(client)) => client
+                        .as_ref()
+                        .is_none_or(|c| c.supports(crate::pty_host::BATCH)),
+                    _ => true,
+                }
+            };
+            let (login_env, batch_ok) = tokio::join!(login_env, batch_ok);
             let login_env = login_env.as_deref().map(Vec::as_slice);
-            shell::command(argv, env, login_env, integration.as_ref(), &settings)
+            shell::command(
+                argv,
+                env,
+                login_env,
+                integration.as_ref(),
+                &settings,
+                batch_ok,
+            )
         }
     }
 
