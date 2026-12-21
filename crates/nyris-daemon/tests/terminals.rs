@@ -645,6 +645,7 @@ mod unix {
     /// `yes` pendant 3 s : le démon répond vite, sa mémoire reste bornée, les images se suivent.
     #[tokio::test]
     async fn flood_keeps_daemon_responsive() {
+        let _floods = FLOODS.lock().await;
         let home = Home::new().await;
         let conn = home.desktop().await;
         let pid = conn.status().await.unwrap().pid;
@@ -737,6 +738,7 @@ mod unix {
     /// `yes` dans un terminal : l'aller-retour d'une frappe dans un autre reste sous 300 ms.
     #[tokio::test]
     async fn output_flood_does_not_stall_other_terminal() {
+        let _floods = FLOODS.lock().await;
         let home = Home::new().await;
         let conn = home.desktop().await;
         let flooder = conn.terminal_create(shell()).await.unwrap();
@@ -897,6 +899,7 @@ mod unix {
     /// attente restent bornées, et un autre terminal accepte toujours la frappe.
     #[tokio::test]
     async fn query_flood_with_unread_stdin_is_bounded() {
+        let _floods = FLOODS.lock().await;
         let home = Home::new().await;
         let conn = home.desktop().await;
         let pid = conn.status().await.unwrap().pid;
@@ -1518,3 +1521,9 @@ mod kill_tree {
         assert!(background.alive(), "tâche nohup {} tuée", background.pid);
     }
 }
+
+/// Tests qui inondent un terminal (`yes`, requêtes en boucle) : un à la fois. Ensemble, sur les 3 ou 4
+/// cœurs d'une machine de CI, ils se volent le processeur et faussent les latences que chacun mesure
+/// (aller-retour d'une frappe, `status`).
+#[cfg(unix)]
+static FLOODS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
