@@ -20,7 +20,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::notification::Notification;
 use nyris_protocol::v1::ProbeState;
-use nyris_runtime::client::Connection;
+use nyris_runtime::client::{ClientError, Connection};
 
 use crate::gpui_tokio::Tokio;
 use crate::menus::{AppSettings, save_settings, show_toast};
@@ -54,11 +54,7 @@ fn ask_daemon(conn: Arc<Connection>, id: String, cx: &App) -> Task<ProbeState> {
     let asked = Tokio::spawn(cx, async move { conn.terminal_probe(&id).await });
     cx.background_spawn(async move {
         match asked.await {
-            Ok(Ok(state)) => state,
-            Ok(Err(e)) => {
-                tracing::debug!("sonde : {e}");
-                ProbeState::Unknown
-            }
+            Ok(result) => state_of(result),
             Err(e) => {
                 tracing::debug!("sonde : {e}");
                 ProbeState::Unknown
@@ -67,15 +63,41 @@ fn ask_daemon(conn: Arc<Connection>, id: String, cx: &App) -> Task<ProbeState> {
     })
 }
 
-/// Dialogue « Un programme tourne… » ; « Fermer quand même » (ou Entrée) appelle `close`, après avoir
+/// Réponse du démon : terminal déjà oublié (`not_found`), rien à arrêter, fermé sans demander ; toute
+/// autre erreur (dont un démon sans la capacité) : inconnu, on demande.
+fn state_of(result: Result<ProbeState, ClientError>) -> ProbeState {
+    match result {
+        Ok(state) => state,
+        Err(ClientError::Daemon(e)) if e.code == "not_found" => ProbeState::Idle,
+        Err(e) => {
+            tracing::debug!("sonde : {e}");
+            ProbeState::Unknown
+        }
+    }
+}
+
+/// Titre du dialogue. `other` : le panneau sondé n'est plus l'actif, il est nommé par son titre (vide :
+/// « un autre panneau »).
+pub(crate) fn heading(other: Option<&str>) -> String {
+    match other {
+        None => "Un programme tourne dans ce terminal.".into(),
+        Some("") => "Un programme tourne dans un autre panneau.".into(),
+        Some(title) => format!("Un programme tourne dans « {title} »."),
+    }
+}
+
+/// Dialogue `heading` (voir [`heading`]), « Le fermer l'arrêtera. » ; « Fermer quand même » (ou Entrée) appelle `close`, après avoir
 /// écrit `confirm_close_running: false` si « Ne plus demander » est cochée ; « Annuler » (ou Échap)
 /// ferme le dialogue seul. Les actions de gpui-kit n'atteignent pas nos vues : `close` tient ce qu'il
 /// lui faut (un `WeakEntity`).
 pub(crate) fn confirm(
+    heading: String,
     window: &mut Window,
     cx: &mut App,
     close: impl Fn(&mut Window, &mut App) + 'static,
 ) {
+    #[cfg(test)]
+    tests::ASKED.with(|a| *a.borrow_mut() = Some(heading.clone()));
     let dont_ask = cx.new(|_| DontAsk(false));
     let close = {
         let dont_ask = dont_ask.clone();
@@ -91,7 +113,7 @@ pub(crate) fn confirm(
     window.open_alert_dialog(cx, move |alert, _, _| {
         let (button, enter) = (close.clone(), close.clone());
         alert
-            .title("Un programme tourne dans ce terminal.")
+            .title(heading.clone())
             .description("Le fermer l'arrêtera.")
             .keyboard(true)
             .child(dont_ask.clone())
@@ -169,6 +191,40 @@ pub(crate) mod tests {
         pub(crate) static FAKE: RefCell<Option<Option<ProbeState>>> = const { RefCell::new(None) };
         /// Sondes lancées.
         pub(crate) static PROBES: Cell<usize> = const { Cell::new(0) };
+        /// Titre du dernier dialogue ouvert.
+        pub(crate) static ASKED: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    /// Terminal déjà oublié du démon (`not_found`) : rien à arrêter, fermé sans demander ; toute
+    /// autre erreur reste inconnue (on demande).
+    #[test]
+    fn not_found_closes_without_asking() {
+        use nyris_protocol::v1;
+        use nyris_runtime::client::ClientError;
+        let daemon = |code: &str| {
+            Err(ClientError::Daemon(v1::Error {
+                code: code.into(),
+                message: String::new(),
+            }))
+        };
+        assert_eq!(state_of(daemon("not_found")), ProbeState::Idle);
+        assert_eq!(state_of(daemon("unknown_method")), ProbeState::Unknown);
+        assert_eq!(state_of(Ok(ProbeState::Busy)), ProbeState::Busy);
+    }
+
+    /// Panneau sondé qui n'est plus l'actif : nommé par son titre (sinon « un autre panneau ») ;
+    /// toujours l'actif : texte d'origine.
+    #[test]
+    fn heading_names_background_pane() {
+        assert_eq!(heading(None), "Un programme tourne dans ce terminal.");
+        assert_eq!(
+            heading(Some("build")),
+            "Un programme tourne dans « build »."
+        );
+        assert_eq!(
+            heading(Some("")),
+            "Un programme tourne dans un autre panneau."
+        );
     }
 
     pub(super) fn fake_probe(cx: &App) -> Option<Task<ProbeState>> {

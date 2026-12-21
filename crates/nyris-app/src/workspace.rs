@@ -354,8 +354,19 @@ impl Workspace {
                     ws.close_pane(&id, window, cx);
                     return;
                 }
+                // Le focus a changé de panneau pendant la sonde : le dialogue nomme celui qui sera fermé.
+                let active = ws.tree.as_ref().and_then(Node::active) == Some(id.as_str());
+                let other = (!active).then(|| {
+                    ws.panes[&id]
+                        .read(cx)
+                        .model
+                        .title
+                        .clone()
+                        .unwrap_or_default()
+                });
+                let heading = close_guard::heading(other.as_deref());
                 let this = cx.weak_entity();
-                close_guard::confirm(window, cx, move |window, cx| {
+                close_guard::confirm(heading, window, cx, move |window, cx| {
                     this.update(cx, |ws, cx| {
                         if ws.panes.contains_key(&id) {
                             ws.close_pane(&id, window, cx);
@@ -1995,84 +2006,219 @@ mod tests {
         assert_eq!(PROBES.with(|n| n.get()), 1, "sondé");
         wait(&mut h, "terminal oublié", |h| !h.known(&a));
     }
+}
 
-    /// Sonde sans réponse : rien avant 4 s, puis le dialogue ; un second ⌘W pendant la sonde n'en lance
-    /// pas d'autre. Entrée : fermé quand même, le panneau restant reprend le focus.
+/// Fermeture gardée sans démon réel, sur tous les systèmes : panneaux à liens factices (`show_offline`),
+/// connexion à un faux démon qui répond `Ok` à tout et note les terminaux tués, sonde imposée
+/// (`close_guard::tests::FAKE`).
+#[cfg(test)]
+mod close_tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use gpui::{Modifiers, Pixels, TestAppContext, VisualTestContext, point};
+    use gpui_kit::component::{Root, WindowExt as _};
+    use nyris_protocol::v1::envelope::Kind as Frame;
+    use nyris_protocol::v1::{Envelope, request::Method, response};
+    use nyris_protocol::{PROTOCOL_VERSION, read_frame, write_frame};
+    use nyris_runtime::{Paths, endpoint, token};
+    use nyris_ui::ThemeChoice;
+
+    use super::*;
+    use crate::terminal::close_guard::PROBE_TIMEOUT;
+    use crate::terminal::close_guard::tests::{ASKED, FAKE, PROBES};
+
+    type Killed = Arc<Mutex<Vec<String>>>;
+
+    struct Setup<'a> {
+        ws: Entity<Workspace>,
+        killed: Killed,
+        cx: &'a mut VisualTestContext,
+        /// Bouts des liens factices, gardés : les vues restent liées.
+        _ends: HashMap<String, TestLinkEnds>,
+        _dir: tempfile::TempDir,
+    }
+
+    /// Faux démon : une connexion, poignée de main, puis `Ok` à toute requête (terminaux tués notés).
+    async fn fake_daemon(paths: Paths, killed: Killed) -> Connection {
+        let mut listener = endpoint::publish(&paths.endpoint().unwrap(), &paths.lock_path())
+            .await
+            .unwrap();
+        token::create(&paths.token_path()).unwrap();
+        tokio::spawn(async move {
+            let mut s = listener.accept().await.unwrap();
+            let _hello = read_frame::<_, Envelope>(&mut s).await;
+            let ack = Frame::HelloAck(v1::HelloAck {
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec!["mux.v1".into()],
+                ..Default::default()
+            });
+            write_frame(&mut s, &Envelope { kind: Some(ack) })
+                .await
+                .unwrap();
+            while let Ok(Some(Envelope {
+                kind: Some(Frame::Request(req)),
+            })) = read_frame::<_, Envelope>(&mut s).await
+            {
+                if let Some(Method::TerminalKill(kill)) = req.method {
+                    killed.lock().unwrap().push(kill.terminal_id);
+                }
+                let ok = Frame::Response(v1::Response {
+                    id: req.id,
+                    result: Some(response::Result::Ok(v1::Empty {})),
+                });
+                if write_frame(&mut s, &Envelope { kind: Some(ok) })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        nyris_runtime::client::connect(&paths, v1::ClientKind::Desktop)
+            .await
+            .unwrap()
+    }
+
+    /// Panneaux `a` et `b` (`b` actif, focalisé), reliés au faux démon.
+    fn setup(cx: &mut TestAppContext, settings: Option<PathBuf>) -> Setup<'_> {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = settings.as_deref().map(|p| match crate::settings::load(p) {
+            crate::settings::Loaded::Ok(s) => s,
+            other => panic!("réglages attendus : {other:?}"),
+        });
+        cx.update(|cx| {
+            crate::gpui_tokio::init(cx);
+            nyris_ui::init(cx, ThemeChoice::Dark, &dir.path().join("themes"));
+            cx.set_global(AppSettings {
+                settings: loaded.unwrap_or_default(),
+                path: settings,
+            });
+        });
+        let killed = Killed::default();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let conn = cx
+            .update(|cx| Tokio::handle(cx))
+            .block_on(fake_daemon(paths, killed.clone()));
+        let mut ws = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Workspace::new());
+            ws = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let ws = ws.unwrap();
+        let tree = layout::parse(
+            r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let ends = ws.update_in(cx, |ws, window, cx| {
+            let ends = ws.show_offline(tree, window, cx);
+            ws.conn = Some(Arc::new(conn));
+            ws.focus_active(window, cx);
+            ends
+        });
+        cx.run_until_parked();
+        Setup {
+            ws,
+            killed,
+            cx,
+            _ends: ends,
+            _dir: dir,
+        }
+    }
+
+    impl Setup<'_> {
+        fn close(&mut self) {
+            self.ws
+                .update_in(self.cx, |ws, window, cx| ws.close_active(window, cx));
+        }
+
+        fn panes(&mut self) -> Vec<String> {
+            self.ws.read_with(self.cx, |ws, _| {
+                ws.tree
+                    .as_ref()
+                    .map(|t| t.panes().into_iter().map(str::to_owned).collect())
+                    .unwrap_or_default()
+            })
+        }
+
+        fn focused(&mut self, id: &str) -> bool {
+            let view = self.ws.read_with(self.cx, |ws, _| ws.panes[id].clone());
+            self.cx
+                .update(|window, cx| view.read(cx).focus_handle().is_focused(window))
+        }
+
+        fn dialog(&mut self) -> bool {
+            self.cx.run_until_parked();
+            self.cx.update(|window, cx| window.has_active_dialog(cx))
+        }
+
+        fn click(&mut self, at: gpui::Point<Pixels>) {
+            self.cx.simulate_click(at, Modifiers::default());
+            self.cx.run_until_parked();
+        }
+
+        /// Attend que le faux démon ait reçu l'ordre de tuer `id` (E/S Tokio réelles).
+        fn wait_killed(&mut self, id: &str) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !self.killed.lock().unwrap().iter().any(|k| k == id) {
+                assert!(Instant::now() < deadline, "{id} jamais tué");
+                self.cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    /// Sonde sans réponse : rien avant 4 s, puis le dialogue ; un second « Fermer » pendant la sonde n'en
+    /// lance pas d'autre. Entrée : fermé quand même, le panneau restant reprend le focus.
     #[gpui::test]
     fn probe_timeout_asks(cx: &mut TestAppContext) {
-        use crate::terminal::close_guard::PROBE_TIMEOUT;
-        use crate::terminal::close_guard::tests::{FAKE, PROBES};
-        let Some((daemon, conn)) = init(cx) else {
-            return;
-        };
-        let mut h = open(cx, daemon, conn);
-        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
-        let a = h.panes()[0].clone();
-        h.cx.dispatch_action(NewTerminal);
-        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
-        let b = h.panes()[1].clone();
-        wait(&mut h, "le nouveau focalisé", |h| h.focused(&b));
+        let mut s = setup(cx, None);
         FAKE.with(|f| *f.borrow_mut() = Some(None));
-        h.cx.dispatch_action(ClosePane);
-        h.cx.dispatch_action(ClosePane);
-        frame(h.cx);
+        s.close();
+        s.close();
         assert_eq!(PROBES.with(|n| n.get()), 1, "une sonde à la fois");
-        h.cx.executor()
+        s.cx.executor()
             .advance_clock(PROBE_TIMEOUT - Duration::from_millis(1));
-        frame(h.cx);
-        assert!(!h.dialog(), "délai pas écoulé");
-        assert_eq!(h.panes(), [a.clone(), b.clone()]);
-        h.cx.executor().advance_clock(Duration::from_millis(1));
-        wait(&mut h, "dialogue après le délai", |h| h.dialog());
-        assert_eq!(h.panes(), [a.clone(), b.clone()]);
-        h.cx.simulate_keystrokes("enter");
-        wait(&mut h, "fermé quand même", |h| h.panes() == [a.clone()]);
-        assert!(!h.dialog());
-        wait(&mut h, "focus au panneau restant", |h| h.focused(&a));
-        wait(&mut h, "terminal oublié", |h| !h.known(&b));
+        assert!(!s.dialog(), "délai pas écoulé");
+        assert_eq!(s.panes(), ["a", "b"]);
+        s.cx.executor().advance_clock(Duration::from_millis(1));
+        assert!(s.dialog(), "dialogue après le délai");
+        assert_eq!(
+            ASKED.with(|a| a.borrow().clone()).as_deref(),
+            Some("Un programme tourne dans ce terminal.")
+        );
+        assert_eq!(s.panes(), ["a", "b"]);
+        s.cx.simulate_keystrokes("enter");
+        assert!(!s.dialog());
+        assert_eq!(s.panes(), ["a"], "fermé quand même");
+        assert!(s.focused("a"), "focus au panneau restant");
+        s.wait_killed("b");
     }
 
     /// « Ne plus demander » cochée, puis « Fermer quand même » : `terminal.confirm_close_running` à faux
     /// dans `settings.json`, autres clés gardées ; le panneau suivant se ferme sans sonde.
     #[gpui::test]
     fn dont_ask_again_saves_setting(cx: &mut TestAppContext) {
-        use crate::terminal::close_guard::tests::{FAKE, PROBES};
-        let Some((daemon, conn)) = init(cx) else {
-            return;
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("settings.json");
+        let files = tempfile::tempdir().unwrap();
+        let file = files.path().join("settings.json");
         std::fs::write(
             &file,
             r#"{"theme":"dark","terminal":{"font_size":15},"editeur":{"x":1}}"#,
         )
         .unwrap();
-        let crate::settings::Loaded::Ok(settings) = crate::settings::load(&file) else {
-            panic!("réglages attendus");
-        };
-        cx.update(|cx| {
-            cx.set_global(AppSettings {
-                settings,
-                path: Some(file.clone()),
-            })
-        });
-        let mut h = open(cx, daemon, conn);
-        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
-        let a = h.panes()[0].clone();
-        h.cx.dispatch_action(NewTerminal);
-        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
-        let b = h.panes()[1].clone();
-        wait(&mut h, "le nouveau focalisé", |h| h.focused(&b));
+        let mut s = setup(cx, Some(file.clone()));
         FAKE.with(|f| *f.borrow_mut() = Some(Some(v1::ProbeState::Busy)));
-        h.cx.dispatch_action(ClosePane);
-        wait(&mut h, "dialogue", |h| h.dialog());
-        let row = h.cx.debug_bounds("close-running-dont-ask").unwrap();
+        s.close();
+        assert!(s.dialog());
+        let row = s.cx.debug_bounds("close-running-dont-ask").unwrap();
         // La case, au début de la ligne.
-        let at = gpui::point(row.origin.x + px(8.), row.center().y);
-        h.cx.simulate_click(at, gpui::Modifiers::default());
-        frame(h.cx);
-        h.click("close-running-confirm");
-        wait(&mut h, "fermé", |h| h.panes() == [a.clone()]);
+        s.click(point(row.origin.x + px(8.), row.center().y));
+        let confirm = s.cx.debug_bounds("close-running-confirm").unwrap();
+        s.click(confirm.center());
+        assert_eq!(s.panes(), ["a"], "fermé");
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(saved["terminal"]["confirm_close_running"], false, "{saved}");
@@ -2080,10 +2226,34 @@ mod tests {
         assert_eq!(saved["editeur"]["x"], 1, "{saved}");
         assert_eq!(saved["theme"], "dark", "{saved}");
         // Plus demandé : le dernier panneau se ferme sans sonde ni dialogue.
-        wait(&mut h, "focus au panneau restant", |h| h.focused(&a));
-        h.cx.dispatch_action(ClosePane);
-        wait(&mut h, "dernier fermé", |h| h.panes().is_empty());
-        assert!(!h.dialog());
+        s.close();
+        assert!(s.panes().is_empty());
+        assert!(!s.dialog());
         assert_eq!(PROBES.with(|n| n.get()), 1, "une seule sonde");
+    }
+
+    /// Le focus passe à un autre panneau pendant la sonde : le dialogue nomme le panneau sondé (son
+    /// titre), et « Fermer quand même » ferme celui-là, pas l'actif.
+    #[gpui::test]
+    fn background_pane_is_named(cx: &mut TestAppContext) {
+        let mut s = setup(cx, None);
+        s.ws.update(s.cx, |ws, cx| {
+            ws.panes["b"].update(cx, |v, _| v.model.title = Some("build".into()))
+        });
+        FAKE.with(|f| *f.borrow_mut() = Some(None));
+        s.close();
+        s.ws.update_in(s.cx, |ws, window, cx| ws.focus_pane(false, window, cx));
+        assert!(s.focused("a"));
+        s.cx.executor().advance_clock(PROBE_TIMEOUT);
+        assert!(s.dialog());
+        assert_eq!(
+            ASKED.with(|a| a.borrow().clone()).as_deref(),
+            Some("Un programme tourne dans « build ».")
+        );
+        let confirm = s.cx.debug_bounds("close-running-confirm").unwrap();
+        s.click(confirm.center());
+        assert_eq!(s.panes(), ["a"], "le panneau sondé est fermé");
+        assert!(s.focused("a"));
+        s.wait_killed("b");
     }
 }

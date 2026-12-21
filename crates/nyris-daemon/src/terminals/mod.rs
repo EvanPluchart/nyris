@@ -1159,38 +1159,40 @@ impl Terminals {
 
     /// Un programme tourne-t-il dans le terminal (voir `TerminalProbe`) ?
     pub(crate) async fn probe(&self, id: &str) -> Result<v1::ProbeState, v1::Error> {
-        use v1::CommandPhase::{Finished, Input, Prompt, Running};
-        use v1::ProbeState::{Busy, Idle, Unknown};
         let term = self.get(id).ok_or_else(|| not_found(id))?;
         let (pid, phase) = {
             let meta = term.meta();
             if meta.exit.is_some() {
-                return Ok(Idle);
+                return Ok(v1::ProbeState::Idle);
             }
             (meta.pid, meta.last_phase)
         };
         // Unix seulement : sous Windows, l'inspection rend l'enfant lui-même, toujours « au repos ».
         #[cfg(unix)]
-        if pid != 0 {
-            let client = self.host.borrow().clone();
-            if let Some(client) = client.filter(|c| c.supports(crate::pty_host::INSPECT)) {
-                match client.inspect(id).await {
-                    // pid 0 : enfant déjà récolté, rien à comparer.
-                    Ok(found) if found.pid != 0 => {
-                        return Ok(if found.pid == pid { Idle } else { Busy });
-                    }
-                    Ok(_) => {}
-                    Err(e) => tracing::debug!(pty_id = id, error = %e, "sonde"),
-                }
+        let foreground = self.foreground(id, pid).await;
+        #[cfg(not(unix))]
+        let foreground = None;
+        Ok(probe_state(foreground, pid, phase))
+    }
+
+    /// Groupe au premier plan du PTY `id` (`pty.inspect.v1`) ; `None` sans shell lancé (`pid` 0), sans
+    /// la capacité, en cas d'échec, ou une fois l'enfant récolté (pid 0).
+    #[cfg(unix)]
+    async fn foreground(&self, id: &str, pid: u32) -> Option<u32> {
+        if pid == 0 {
+            return None;
+        }
+        let client = self.host.borrow().clone()?;
+        if !client.supports(crate::pty_host::INSPECT) {
+            return None;
+        }
+        match client.inspect(id).await {
+            Ok(found) => (found.pid != 0).then_some(found.pid),
+            Err(e) => {
+                tracing::debug!(pty_id = id, error = %e, "sonde");
+                None
             }
         }
-        #[cfg(not(unix))]
-        let _ = pid;
-        Ok(match phase {
-            Some(Running) => Busy,
-            Some(Prompt | Input | Finished) => Idle,
-            _ => Unknown,
-        })
     }
 
     pub(crate) async fn kill(&self, req: v1::TerminalKill) -> Result<(), v1::Error> {
@@ -1375,6 +1377,25 @@ impl Terminals {
                 meta.pilot = None;
             }
         }
+    }
+}
+
+/// Décision de `TerminalProbe` : `foreground`, groupe au premier plan lu par le pty-host (s'il l'a lu),
+/// comparé au shell `shell` ; puis le dernier repère OSC 133. Un repère C l'emporte sur un groupe égal
+/// au shell : le pty-host se rabat sur le shell quand il ne peut pas lire le processus au premier plan
+/// (celui d'un autre utilisateur, `sudo`).
+fn probe_state(
+    foreground: Option<u32>,
+    shell: u32,
+    phase: Option<v1::CommandPhase>,
+) -> v1::ProbeState {
+    use v1::CommandPhase::{Finished, Input, Prompt, Running};
+    use v1::ProbeState::{Busy, Idle, Unknown};
+    match (foreground, phase) {
+        (Some(pid), _) if pid != shell => Busy,
+        (_, Some(Running)) => Busy,
+        (Some(_), _) | (None, Some(Prompt | Input | Finished)) => Idle,
+        (None, _) => Unknown,
     }
 }
 
@@ -2168,6 +2189,21 @@ mod tests {
         let meta = term.meta();
         assert!(meta.shell_ready);
         assert_eq!(meta.last_phase, Some(v1::CommandPhase::Input));
+    }
+
+    /// Groupe au premier plan égal au shell mais repère C : le pty-host a pu se rabattre sur le shell
+    /// (processus d'un autre utilisateur, `sudo`) ; occupé, pour demander plutôt que tuer.
+    #[test]
+    fn probe_state_prefers_running_mark() {
+        use v1::CommandPhase::{Finished, Prompt, Running};
+        use v1::ProbeState::{Busy, Idle, Unknown};
+        assert_eq!(probe_state(Some(7), 7, Some(Running)), Busy);
+        assert_eq!(probe_state(Some(7), 7, Some(Prompt)), Idle);
+        assert_eq!(probe_state(Some(7), 7, None), Idle);
+        assert_eq!(probe_state(Some(8), 7, Some(Finished)), Busy);
+        assert_eq!(probe_state(None, 7, Some(Running)), Busy);
+        assert_eq!(probe_state(None, 7, Some(Finished)), Idle);
+        assert_eq!(probe_state(None, 7, None), Unknown);
     }
 
     /// Sonde sans inspection (shell pas encore lancé, ou Windows) : le dernier repère OSC 133 décide ;
