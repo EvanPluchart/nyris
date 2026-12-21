@@ -296,8 +296,13 @@ async fn write_loop<W: AsyncWrite + Unpin>(
 
 /// Ordre d'écriture : le contrôle (`HostHello`, réponses, `Pong`) d'abord, puis chaque PTY à son
 /// tour, une trame chacun, ses `Data` contigus fusionnés jusqu'à [`CHUNK`]. L'ordre d'un PTY est
-/// gardé (`Data` puis `Exit`) ; `SpawnOk`, envoyé avant `attach`, précède ses premiers `Data`.
-/// Mémoire : les trames de la boîte, déplacées sans copie supplémentaire (borne de [`Outbox`]).
+/// gardé (`Data` puis `Exit`) ; `SpawnOk`, envoyé avant `attach`, précède ses premiers `Data`. Seuls
+/// ces deux ordres sont garantis : toute réponse (`List`, `Done` d'un `Write`, `Resize` ou `Kill`…)
+/// peut passer devant des `Data` que son PTY a produits plus tôt. Rien n'en dépend : les accusés
+/// sont des offsets d'octets, jamais « ce qui précède telle réponse ».
+/// Mémoire : les trames de la boîte, déplacées ; la fusion recopie les octets fusionnés dans la
+/// première trame (au plus [`CHUNK`] octets, une réallocation jusqu'à 2 × [`CHUNK`] le temps de son
+/// écriture), une seule à la fois : borne de [`Outbox`] inchangée.
 #[derive(Default)]
 struct Fair {
     control: VecDeque<PtyHostFrame>,
@@ -404,13 +409,18 @@ mod tests {
 
     #[test]
     fn spawn_ok_precedes_first_data() {
-        // `handle` : `SpawnOk` dans la boîte, puis `attach` du PTY.
+        // `handle` : `SpawnOk` de `b` dans la boîte, puis `attach` de `b` ; `a` inonde déjà.
         let spawned = response(1, host_response::Result::Spawned(v1::SpawnOk { pid: 9 }));
-        let mut fair = fair(vec![data("a", 0, 10), spawned, data("b", 0, 3)]);
+        let mut fair = fair(vec![
+            data("a", 0, CHUNK),
+            spawned,
+            data("b", 0, 3),
+            data("a", CHUNK as u64, CHUNK),
+        ]);
         let order = drain(&mut fair);
-        let first_b = order.iter().position(|(p, ..)| p == "b").unwrap();
-        assert_eq!(order[0], (String::new(), 1, 0));
-        assert!(first_b > 0);
+        let spawn_ok = order.iter().position(|o| *o == (String::new(), 1, 0));
+        let first_b = order.iter().position(|(p, ..)| p == "b");
+        assert!(spawn_ok.unwrap() < first_b.unwrap(), "{order:?}");
     }
 
     #[test]

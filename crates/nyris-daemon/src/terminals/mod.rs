@@ -54,7 +54,8 @@ const RECONNECT_MAX: Duration = Duration::from_secs(10);
 const HOST_WAIT: Duration = Duration::from_secs(5);
 /// Événements gardés pour une connexion lente avant `Lagged`.
 const EVENTS: usize = 256;
-/// Taille d'un PTY découvert par ses octets avant la réponse à `List`.
+/// Taille d'un PTY découvert par ses octets avant la réponse à `List` : cas rare, l'hôte écrit ses
+/// réponses avant le rejeu, sauf la part déjà écrite quand la requête lui parvient.
 const ADOPTED_SIZE: (u16, u16) = (80, 24);
 /// Délai de la résolution de l'environnement de connexion (contrainte globale).
 const LOGIN_ENV_TIMEOUT: Duration = Duration::from_secs(5);
@@ -819,10 +820,18 @@ impl Terminals {
         let mut kills = Vec::new();
         for pty in ptys {
             if pty.exited {
-                // Connu : son `Exit` est déjà en file (l'hôte l'envoie avant de répondre à `List`),
-                // derrière ses dernières données ; son terminal l'accusera une fois tout journalisé.
-                // Inconnu : sans cet accusé, l'hôte le garde et ne se retire jamais.
-                if self.get(&pty.pty_id).is_none() {
+                // Connu : son `Exit` vient derrière ses derniers octets (en file, ou après cette
+                // réponse, que l'hôte écrit avant le rejeu) ; son terminal l'accusera une fois tout
+                // journalisé. Inconnu (état perdu) : repris de même, jamais accusé ici avant son
+                // rejeu, que l'hôte oublierait alors. Accusé ici sans octet à rejouer (son `Exit` seul
+                // a pu passer, sans terminal pour l'accuser) ou si la reprise échoue : sans cet
+                // accusé, l'hôte le garde et ne se retire jamais.
+                if self.get(&pty.pty_id).is_none()
+                    && (pty.acked_offset == pty.next_offset
+                        || self
+                            .adopt(&pty.pty_id, size(pty.cols, pty.rows), pty.acked_offset)
+                            .is_none())
+                {
                     let _ = client.ack(&pty.pty_id, pty.next_offset, true).await;
                 }
                 continue;
@@ -852,7 +861,8 @@ impl Terminals {
                 kills.push(pty.pty_id.clone());
             }
         }
-        // Hors de `follow` : sa réponse arrive derrière le rejeu des octets, que seul `follow` lit.
+        // Hors de `follow` : la lectrice de la connexion peut attendre que `follow` vide la file
+        // d'événements (bornée), pleine d'octets reçus avant la réponse.
         let host = self.host.borrow().clone();
         if let Some(host) = host
             && !kills.is_empty()
@@ -890,9 +900,9 @@ impl Terminals {
                 signal,
             } => {
                 tracing::info!(pty_id, ?code, ?signal, "PTY sorti");
-                // Inconnu : son accusé part avec la réponse à `List`. Connu : son terminal note la
-                // sortie et l'accuse une fois ses octets traités ; à sa place s'il est en panne (sortie
-                // déjà notée).
+                // Inconnu : accusé avec la réponse à `List` (rien à rejouer, ou reprise refusée).
+                // Connu : son terminal note la sortie et l'accuse une fois ses octets traités ; à sa
+                // place s'il est en panne (sortie déjà notée).
                 if let Some(term) = self.get(&pty_id)
                     && !term.send(Cmd::Exited(code))
                 {

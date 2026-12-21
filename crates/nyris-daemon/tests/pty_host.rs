@@ -308,12 +308,16 @@ mod real {
         let _host = common::launch_host(&paths).await;
         let token = token::read(&paths.pty_host_token_path()).unwrap();
         let mut s = authed(&paths, &token).await;
-        let a_full = dir.path().join("a-full");
-        let b_said = dir.path().join("b-said");
+        let [b_ready, a_full, b_said] = ["b-ready", "a-full", "b-said"].map(|f| dir.path().join(f));
         let scripts = [
             (
                 "pty-b",
-                format!("read x; echo MARK-B; touch '{}'", b_said.display()),
+                // Sans écho du `\n` envoyé : ses seuls octets sont `MARK-B`.
+                format!(
+                    "stty -echo; touch '{}'; read x; echo MARK-B; touch '{}'",
+                    b_ready.display(),
+                    b_said.display()
+                ),
             ),
             (
                 "pty-a",
@@ -345,6 +349,7 @@ mod real {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
+        until(b_ready, "pty-b pas prêt").await;
         until(a_full, "pty-a n'a pas fini d'écrire").await;
         let write = v1::Write {
             pty_id: "pty-b".into(),
@@ -357,14 +362,58 @@ mod real {
         send(&mut s, Kind::Request(request)).await;
         until(b_said, "pty-b n'a pas répondu").await;
 
+        // `MARK-B` en file chez l'hôte dès que `List` montre un offset non nul pour `pty-b` : `push`
+        // avance l'offset et met la trame en file sous le même verrou. Tout octet de `pty-a` reçu
+        // d'ici `MARK-B` compte, attente des réponses comprise.
         let (mut before, mut b) = (0usize, Vec::new());
-        while !String::from_utf8_lossy(&b).contains("MARK-B") {
-            match next(&mut s, Duration::from_secs(5)).await {
-                Some(Kind::Data(d)) if d.pty_id == "pty-a" => before += d.data.len(),
-                Some(Kind::Data(d)) => b.extend_from_slice(&d.data),
-                Some(Kind::Response(_)) => {}
-                other => panic!("Data ou réponse attendue : {other:?}"),
+        let count = |kind: Option<Kind>, before: &mut usize, b: &mut Vec<u8>| match kind {
+            Some(Kind::Data(d)) if d.pty_id == "pty-a" => {
+                *before += d.data.len();
+                None
             }
+            Some(Kind::Data(d)) => {
+                b.extend_from_slice(&d.data);
+                None
+            }
+            Some(Kind::Response(r)) => Some(r),
+            Some(Kind::Exit(_)) => None,
+            other => panic!("Data, Exit ou réponse attendue : {other:?}"),
+        };
+        let deadline = Instant::now() + common::GUARD;
+        for id in 4.. {
+            let list = HostRequest {
+                id,
+                method: Some(Method::List(v1::List {})),
+            };
+            send(&mut s, Kind::Request(list)).await;
+            let pushed = loop {
+                if let Some(HostResponse {
+                    id: got,
+                    result: Some(host_response::Result::Listed(l)),
+                }) = count(
+                    next(&mut s, Duration::from_secs(5)).await,
+                    &mut before,
+                    &mut b,
+                ) && got == id
+                {
+                    break l
+                        .ptys
+                        .iter()
+                        .any(|p| p.pty_id == "pty-b" && p.next_offset > 0);
+                }
+            };
+            if pushed {
+                break;
+            }
+            assert!(Instant::now() < deadline, "MARK-B jamais en file");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        while !String::from_utf8_lossy(&b).contains("MARK-B") {
+            count(
+                next(&mut s, Duration::from_secs(5)).await,
+                &mut before,
+                &mut b,
+            );
         }
         assert!(
             before < 1024 * 1024,
@@ -627,6 +676,9 @@ enum Replay {
     ExitThenListExited,
     /// Réponse qui montre X vivant, puis `Exit(X, 3)`.
     ListAliveThenExit,
+    /// Réponse qui montre X sorti avec 3, puis `Exit(X, 3)` : l'ordre courant, l'hôte écrit ses
+    /// réponses avant le rejeu.
+    ListExitedThenExit,
 }
 
 /// Le démon crée X par le faux pty-host, qui coupe puis rejoue sa sortie autour de la réponse à
@@ -715,6 +767,10 @@ async fn exit_code_survives_reconnect(replay: Replay) {
             send(&mut s, listed(list_id, vec![info(false)])).await;
             send(&mut s, exit).await;
         }
+        Replay::ListExitedThenExit => {
+            send(&mut s, listed(list_id, vec![info(true)])).await;
+            send(&mut s, exit).await;
+        }
     }
     let _host =
         tokio::spawn(async move { while next(&mut s, Duration::from_secs(30)).await.is_some() {} });
@@ -751,4 +807,79 @@ async fn queued_exit_before_list_exited_reports_once() {
 #[tokio::test]
 async fn exit_after_list_keeps_code() {
     exit_code_survives_reconnect(Replay::ListAliveThenExit).await;
+}
+
+#[tokio::test]
+async fn list_exited_then_exit_reports_once() {
+    exit_code_survives_reconnect(Replay::ListExitedThenExit).await;
+}
+
+/// Un PTY sorti et inconnu du démon (son état perdu) arrive par `List` avant son rejeu, l'ordre
+/// courant de l'hôte : le démon le reprend et ne l'accuse qu'une fois son rejeu reçu. Accusé sur la
+/// seule réponse, l'hôte l'oublierait avant que ses derniers octets ne soient journalisés.
+#[tokio::test]
+async fn unknown_exited_pty_is_acked_only_after_its_replay() {
+    let (_dir, paths) = home();
+    let (mut listener, token) = fake_host(&paths).await;
+    let _daemon = start_in_process(&paths);
+    let conn = daemon_conn(&paths).await;
+    let mut s = accept_daemon(&mut listener, &token).await;
+    send(&mut s, base_hello()).await;
+    let list_id = match next(&mut s, Duration::from_secs(5)).await {
+        Some(Kind::Request(HostRequest {
+            id,
+            method: Some(Method::List(_)),
+        })) => id,
+        other => panic!("List attendu : {other:?}"),
+    };
+    let y = "pty-perdu";
+    let info = v1::PtyInfo {
+        pty_id: y.into(),
+        pid: 42,
+        cols: 80,
+        rows: 24,
+        acked_offset: 0,
+        next_offset: 5,
+        exited: true,
+        exit_code: 3,
+    };
+    send(&mut s, listed(list_id, vec![info])).await;
+    // Absence bornée, comme `assert_daemon_attached` : l'ancien démon accusait la fin et la sortie dès
+    // la réponse. Un accusé de l'offset déjà accusé (0) n'oublie rien.
+    let window = Instant::now() + Duration::from_millis(300);
+    while let Some(frame) = next(&mut s, window.saturating_duration_since(Instant::now())).await {
+        match frame {
+            Kind::Ack(ack) if ack.exit_seen || ack.offset > 0 => {
+                panic!("accusé avant le rejeu : {ack:?}")
+            }
+            Kind::Ack(_) => {}
+            other => panic!("trame inattendue : {other:?}"),
+        }
+    }
+    let data = Kind::Data(v1::Data {
+        pty_id: y.into(),
+        offset: 0,
+        data: b"fin\r\n".to_vec(),
+    });
+    send(&mut s, data).await;
+    let exit = Kind::Exit(v1::Exit {
+        pty_id: y.into(),
+        code: 3,
+        signal: 0,
+    });
+    send(&mut s, exit).await;
+    let ack = loop {
+        match next(&mut s, common::GUARD).await {
+            Some(Kind::Ack(ack)) if ack.exit_seen => break ack,
+            Some(Kind::Ack(_)) => {}
+            other => panic!("accusé attendu : {other:?}"),
+        }
+    };
+    assert_eq!((ack.pty_id.as_str(), ack.offset), (y, 5));
+    let listed = conn.terminal_list().await.unwrap();
+    let info = listed
+        .iter()
+        .find(|t| t.terminal_id == y)
+        .expect("PTY repris");
+    assert!(info.exited && info.exit_code == Some(3), "{info:?}");
 }
