@@ -1365,6 +1365,54 @@ mod tests {
         assert!(inputs(&mut ends).is_empty(), "rien au shell");
     }
 
+    /// Barre ouverte dans le panneau inactif : un clic dans son champ rend son panneau actif, et
+    /// ⌘F comme la palette le visent ensuite.
+    #[gpui::test]
+    fn search_field_focus_activates_its_pane(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let tree = nyris_runtime::layout::parse(
+            r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            ws.update(cx, |ws, cx| {
+                ws.show_offline(tree, window, cx);
+                ws.focus_active(window, cx);
+            });
+        });
+        frame(cx);
+        let active =
+            |cx: &mut VisualTestContext| ws.read_with(cx, |ws, _| ws.active_view().unwrap());
+        let b = active(cx);
+        cx.simulate_keystrokes(&app_key("f"));
+        cx.simulate_input("ab");
+        frame(cx);
+        assert_eq!(search_text(&b, cx).as_deref(), Some("ab"));
+        cx.dispatch_action(FocusNextPane);
+        frame(cx);
+        let a = active(cx);
+        assert_ne!(a, b);
+
+        let bar = cx.debug_bounds("search-bar").expect("barre de b");
+        cx.simulate_click(
+            gpui::point(bar.left() + gpui::px(40.), bar.center().y),
+            gpui::Modifiers::default(),
+        );
+        frame(cx);
+        assert_eq!(active(cx), b, "le panneau du champ devient actif");
+        cx.simulate_keystrokes(&app_key("f"));
+        cx.simulate_input("c");
+        frame(cx);
+        assert_eq!(search_text(&b, cx).as_deref(), Some("c"), "⌘F vise b");
+        cx.dispatch_action(TerminalFind);
+        frame(cx);
+        assert_eq!(search_text(&a, cx), None, "la palette vise b");
+        assert_eq!(search_text(&b, cx).as_deref(), Some("c"));
+    }
+
     /// Effacer et réinitialiser partent à leur place parmi les frappes ; sans démon, un avis et
     /// rien d'envoyé.
     #[gpui::test]

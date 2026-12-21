@@ -3450,9 +3450,10 @@ mod tests {
     }
 
     /// Démon sans la capacité (ou motif refusé) : le message s'affiche, la barre ne reste pas en
-    /// attente et la sortie ne relance plus ; une frappe relance.
+    /// attente ; la sortie relance comme sans erreur (le message reste jusqu'à la réponse), une
+    /// frappe aussi.
     #[gpui::test]
-    fn search_error_shown_and_not_retried_on_output(cx: &mut TestAppContext) {
+    fn search_error_shown_and_retried_on_output(cx: &mut TestAppContext) {
         let mut s = rooted(cx);
         s.synced(1);
         s.open_search();
@@ -3464,7 +3465,9 @@ mod tests {
         s.output(1);
         s.cx.executor().advance_clock(Duration::from_millis(300));
         frame(s.cx);
-        assert!(s.searches().is_empty(), "pas de nouvel essai sur la sortie");
+        assert_eq!(s.searches(), [query("ab")], "nouvel essai sur la sortie");
+        assert_eq!(s.status().as_deref(), Some(msg));
+        s.feed(Inbound::Search(Err(msg.into())));
         s.type_query("c");
         assert_eq!(s.searches(), [query("abc")]);
         // « 1000+ » au plafond, « résultats partiels » quand le démon n'a pas tout lu.
@@ -3518,6 +3521,122 @@ mod tests {
         assert_eq!(s.searches(), [query("ab")]);
         s.feed(result(4, vec![found((100, 8), (101, 2))]));
         assert_eq!(s.painted_matches(), [(0, 8..10, true), (1, 0..2, true)]);
+    }
+
+    /// Page de synchronisation en échec : le message reste jusqu'à ce que la sortie (des images, le
+    /// modèle synchronisé) relance la recherche, dont la réponse le remplace.
+    #[gpui::test]
+    fn sync_failure_retried_on_output(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.open_search();
+        s.type_query("a");
+        let failed = s.fetches();
+        assert_eq!(failed.len(), 1);
+        s.feed(Inbound::RowsFailed {
+            ticket: failed[0].ticket,
+        });
+        let msg = "Recherche impossible : le démon ne répond pas";
+        assert_eq!(s.status().as_deref(), Some(msg));
+        s.output(4);
+        s.cx.executor().advance_clock(Duration::from_millis(300));
+        frame(s.cx);
+        assert_eq!(s.searches(), [query("a")]);
+        assert_eq!(s.status().as_deref(), Some(msg), "jusqu'à la réponse");
+        s.feed(result(4, vec![found((101, 0), (101, 1))]));
+        assert_eq!(s.status().as_deref(), Some("1/1"));
+    }
+
+    /// Champ vidé (tout sélectionner, effacer) pendant une recherche en vol : sa réponse arrive
+    /// périmée, rien n'est peint ni amené à l'écran.
+    #[gpui::test]
+    fn emptied_field_drops_late_reply(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.synced(1);
+        s.open_search();
+        s.type_query("ab");
+        assert_eq!(s.searches().len(), 1);
+        s.cx.simulate_keystrokes("secondary-a backspace");
+        frame(s.cx);
+        assert_eq!(
+            s.view.read_with(s.cx, |v, cx| v.search_text(cx)).as_deref(),
+            Some("")
+        );
+        s.feed(result(
+            1,
+            vec![found((80, 0), (80, 2)), found((101, 0), (101, 2))],
+        ));
+        assert_eq!(s.status(), None);
+        assert_eq!(s.offset(), 0, "rien amené à l'écran");
+        assert!(s.painted_matches().is_empty());
+        assert!(s.searches().is_empty());
+    }
+
+    /// Frappe pendant le délai, la réponse de l'ancienne requête en vol : jetée ; celle de la
+    /// nouvelle choisit sa plus récente et l'amène à l'écran.
+    #[gpui::test]
+    fn keystroke_during_debounce_reveals_new_query(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.synced(1);
+        s.open_search();
+        s.type_query("ab");
+        assert_eq!(s.searches().len(), 1);
+        s.cx.simulate_input("c");
+        frame(s.cx);
+        s.feed(result(1, vec![found((101, 0), (101, 2))]));
+        assert_eq!(s.status(), None, "réponse de « ab » jetée");
+        assert!(s.painted_matches().is_empty());
+        s.cx.executor().advance_clock(TYPING);
+        frame(s.cx);
+        assert_eq!(s.searches(), [query("abc")]);
+        s.feed(result(1, vec![found((80, 0), (80, 3))]));
+        assert_eq!(s.status().as_deref(), Some("1/1"));
+        assert_eq!(s.offset(), 21, "la ligne 80 amenée à l'écran");
+    }
+
+    /// Même requête relancée par la sortie, une autre relance déjà due : la réponse vaut, la
+    /// correspondance active est gardée, la relance due part ensuite. Active disparue : la plus
+    /// récente la remplace et vient à l'écran.
+    #[gpui::test]
+    fn rerun_reply_applied_and_lost_active_revealed(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.synced(1);
+        s.open_search();
+        s.type_query("ab");
+        assert_eq!(s.searches().len(), 1);
+        s.feed(result(
+            1,
+            vec![found((80, 0), (80, 2)), found((101, 0), (101, 2))],
+        ));
+        s.cx.simulate_keystrokes("enter");
+        frame(s.cx);
+        assert_eq!((s.status().as_deref(), s.offset()), (Some("2/2"), 21));
+
+        s.output(1);
+        s.cx.executor().advance_clock(Duration::from_millis(300));
+        frame(s.cx);
+        assert_eq!(s.searches(), [query("ab")]);
+        s.output(1);
+        s.cx.executor().advance_clock(Duration::from_millis(300));
+        frame(s.cx);
+        assert!(s.searches().is_empty(), "une en vol");
+        s.feed(result(
+            1,
+            vec![
+                found((70, 0), (70, 2)),
+                found((80, 0), (80, 2)),
+                found((101, 0), (101, 2)),
+            ],
+        ));
+        assert_eq!(
+            s.status().as_deref(),
+            Some("2/3"),
+            "appliquée, active gardée"
+        );
+        assert_eq!(s.offset(), 21);
+        assert_eq!(s.searches(), [query("ab")], "la relance due part");
+        s.feed(result(1, vec![found((101, 0), (101, 2))]));
+        assert_eq!(s.status().as_deref(), Some("1/1"));
+        assert_eq!(s.offset(), 0, "la plus récente amenée à l'écran");
     }
 
     /// Clic sur la barre (par-dessus la grille, en haut à droite) : ni rapport au programme, ni

@@ -22,7 +22,7 @@ use nyris_protocol::v1;
 use super::link::{Outbound, SearchQuery};
 use super::model::FrameEffect;
 use super::theme::Rgb;
-use super::view::TerminalView;
+use super::view::{TerminalEvent, TerminalView};
 use crate::commands::{
     TerminalCopy, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll,
 };
@@ -50,11 +50,14 @@ pub struct SearchBar {
     partial: bool,
     /// Une réponse (ou une erreur) est arrivée depuis que le champ n'est plus vide.
     answered: bool,
-    /// Motif refusé, démon sans recherche : affiché ; la sortie ne relance plus jusqu'à la
-    /// prochaine frappe.
+    /// Motif refusé, démon sans recherche ou muet : affiché jusqu'à la réponse suivante (frappe,
+    /// sortie).
     error: Option<String>,
-    /// Requête au démon en vol (une au plus : les réponses arrivent dans l'ordre).
-    in_flight: bool,
+    /// Requête et bascules : change à chaque modification (champ vidé compris).
+    generation: u64,
+    /// Génération de la requête au démon en vol (une au plus : les réponses arrivent dans
+    /// l'ordre) ; une réponse d'une autre génération est périmée.
+    in_flight: Option<u64>,
     /// Une recherche est due (frappe, bascule, sortie, époque) ; partira à la réponse en vol.
     wanted: bool,
     /// Requête changée : sa réponse choisit la plus récente et l'amène à l'écran.
@@ -70,6 +73,8 @@ impl SearchBar {
             cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher dans le terminal"));
         let sub = cx.subscribe_in(&input, window, |v, _, event, _, cx| match event {
             InputEvent::Change => v.search_changed(cx),
+            // Clic dans le champ d'un panneau inactif : il devient actif (⌘F, palette le visent).
+            InputEvent::Focus => cx.emit(TerminalEvent::Focused),
             // Entrée : suivante (plus ancienne) ; Maj-Entrée : précédente.
             InputEvent::PressEnter { shift, .. } => v.find_step(!shift, cx),
             _ => {}
@@ -86,7 +91,8 @@ impl SearchBar {
             partial: false,
             answered: false,
             error: None,
-            in_flight: false,
+            generation: 0,
+            in_flight: None,
             wanted: false,
             fresh: false,
             debounce: None,
@@ -194,6 +200,7 @@ impl TerminalView {
             return;
         }
         bar.query = query;
+        bar.generation += 1;
         bar.fresh = true;
         bar.error = None;
         if bar.query.is_empty() {
@@ -218,6 +225,7 @@ impl TerminalView {
         } else {
             bar.case_sensitive = !bar.case_sensitive;
         }
+        bar.generation += 1;
         bar.fresh = true;
         bar.error = None;
         self.request_search();
@@ -258,7 +266,7 @@ impl TerminalView {
         let Some(bar) = self
             .search
             .as_mut()
-            .filter(|b| b.open && b.wanted && !b.in_flight && linked)
+            .filter(|b| b.open && b.wanted && b.in_flight.is_none() && linked)
         else {
             return;
         };
@@ -274,7 +282,7 @@ impl TerminalView {
             return;
         }
         bar.wanted = false;
-        bar.in_flight = true;
+        bar.in_flight = Some(bar.generation);
         let q = SearchQuery {
             query,
             regex: bar.regex,
@@ -283,24 +291,30 @@ impl TerminalView {
         self.out(Outbound::Search(q));
     }
 
-    /// Réponse du démon. Jetée si une recherche plus récente est due (elle part), ou si elle est
-    /// d'une autre époque (l'image de remise à zéro relance) : ses lignes ne sont plus les nôtres.
+    /// Réponse du démon, puis la recherche due s'il y en a une (relance de la sortie).
     pub(super) fn search_result(
         &mut self,
         result: Result<v1::SearchResult, String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(bar) = self.search.as_mut().filter(|b| b.in_flight) else {
+        let Some(bar) = self.search.as_mut() else {
             return;
         };
-        bar.in_flight = false;
-        if !bar.open {
+        let Some(sent) = bar.in_flight.take() else {
             return;
+        };
+        if bar.open && sent == bar.generation {
+            self.apply_search(result, cx);
         }
-        if bar.wanted {
-            self.pump_search();
+        self.pump_search();
+    }
+
+    /// Réponse de la requête affichée. Jetée si elle est d'une autre époque (l'image de remise à
+    /// zéro relance) : ses lignes ne sont plus les nôtres.
+    fn apply_search(&mut self, result: Result<v1::SearchResult, String>, cx: &mut Context<Self>) {
+        let Some(bar) = self.search.as_mut() else {
             return;
-        }
+        };
         let found = match result {
             Err(e) => {
                 bar.clear();
@@ -312,21 +326,21 @@ impl TerminalView {
             Ok(found) if found.epoch != self.model.epoch() => return,
             Ok(found) => found,
         };
-        // Même correspondance active qu'avant (sortie neuve), sinon la plus proche de l'invite.
+        // Même correspondance active qu'avant (sortie neuve), sinon la plus proche de l'invite,
+        // amenée à l'écran si elle remplace l'active disparue.
         let kept = bar
             .active
             .and_then(|i| bar.matches.get(i))
             .filter(|_| !bar.fresh)
-            .cloned();
-        bar.active = kept
-            .and_then(|m| found.matches.iter().position(|f| *f == m))
-            .or(found.matches.len().checked_sub(1));
+            .map(|m| found.matches.iter().position(|f| f == m));
+        let lost = kept == Some(None);
+        bar.active = kept.flatten().or(found.matches.len().checked_sub(1));
         bar.matches = found.matches;
         bar.truncated = found.truncated;
         bar.partial = found.partial;
         bar.answered = true;
         bar.error = None;
-        let reveal = std::mem::take(&mut bar.fresh)
+        let reveal = (std::mem::take(&mut bar.fresh) || lost)
             .then(|| bar.active.map(|i| bar.matches[i].start_line))
             .flatten();
         if let Some(line) = reveal {
@@ -336,9 +350,10 @@ impl TerminalView {
     }
 
     /// Image appliquée : nouvelle époque, correspondances jetées et recherche relancée ; sortie
-    /// neuve, relancée 300 ms après (une fois par période).
+    /// neuve, relancée 300 ms après (une fois par période), erreur affichée comprise : le démon
+    /// peut répondre de nouveau, et un motif refusé l'est vite.
     pub(super) fn search_after_frame(&mut self, effect: &FrameEffect, cx: &mut Context<Self>) {
-        let Some(bar) = self.search.as_mut().filter(|b| b.open && b.error.is_none()) else {
+        let Some(bar) = self.search.as_mut().filter(|b| b.open) else {
             return;
         };
         if effect.history_reset {
@@ -364,8 +379,8 @@ impl TerminalView {
 
     /// Nouveau lien (ou aucun) : la requête en vol est perdue avec l'ancien ; la recherche repart.
     pub(super) fn search_relinked(&mut self) {
-        if let Some(bar) = self.search.as_mut().filter(|b| b.in_flight) {
-            bar.in_flight = false;
+        if let Some(bar) = self.search.as_mut().filter(|b| b.in_flight.is_some()) {
+            bar.in_flight = None;
             bar.wanted = true;
         }
         self.pump_search();
