@@ -73,6 +73,8 @@ pub struct TerminalView {
     pub(super) line_cache: HashMap<u64, LineInput>,
     /// Texte des lignes affichées pour le lecteur d'écran, par révision.
     pub(super) a11y_rows: HashMap<u64, A11yRow>,
+    /// Ligne du curseur pour le lecteur d'écran, et sa clé (colonnes, révisions de ses rangées).
+    pub(super) a11y_cursor_line: Option<((u16, Vec<u64>), String)>,
     /// Grille mesurée par l'élément, et la dernière envoyée au démon.
     measured: Option<(u16, u16)>,
     sent: Option<(u16, u16)>,
@@ -112,7 +114,7 @@ pub struct TerminalView {
     /// Soulignés peints par l'élément : genre, colonnes de début et de fin.
     #[cfg(test)]
     pub painted_underlines: Vec<(super::theme::UnderlineKind, u16, u16)>,
-    /// Rangées dont le texte du lecteur d'écran a été recalculé.
+    /// Rangées (et lignes du curseur) dont le texte du lecteur d'écran a été recalculé.
     #[cfg(test)]
     pub a11y_rows_built: usize,
 }
@@ -200,6 +202,7 @@ impl TerminalView {
             palette: palette_for(cx.theme().mode),
             line_cache: HashMap::new(),
             a11y_rows: HashMap::new(),
+            a11y_cursor_line: None,
             measured: None,
             sent: None,
             resize_timer: None,
@@ -458,7 +461,8 @@ impl TerminalView {
                 self.copy_more(cx);
             }
             Inbound::RowsFailed { ticket } => {
-                self.model.fetch_failed(ticket);
+                self.model
+                    .fetch_failed(ticket, cx.background_executor().now());
                 self.copy_more(cx);
             }
             Inbound::Reattaching => {
@@ -511,10 +515,11 @@ impl TerminalView {
         }
         if m.shift && !(m.control || m.alt || m.platform) {
             let page = i32::from(self.model.lines.max(1));
+            let now = cx.background_executor().now();
             let fetch = match ks.key.as_str() {
-                "pageup" => Some(self.model.scroll_lines(page)),
-                "pagedown" => Some(self.model.scroll_lines(-page)),
-                "home" => Some(self.model.scroll_lines(i32::MAX)),
+                "pageup" => Some(self.model.scroll_lines(page, now)),
+                "pagedown" => Some(self.model.scroll_lines(-page, now)),
+                "home" => Some(self.model.scroll_lines(i32::MAX, now)),
                 "end" => {
                     self.model.scroll_to_bottom();
                     Some(None)
@@ -832,7 +837,8 @@ impl TerminalView {
             };
             let n = self.scroll.lines(dy, h, sensitivity);
             if n != 0 {
-                if let Some(fetch) = self.model.scroll_lines(n) {
+                let now = cx.background_executor().now();
+                if let Some(fetch) = self.model.scroll_lines(n, now) {
                     self.out(Outbound::Scrollback(fetch));
                 }
                 cx.notify();
@@ -1350,17 +1356,23 @@ mod tests {
     fn a11y_text_cached_until_rows_change(cx: &mut TestAppContext) {
         let mut s = setup(cx);
         s.cx.simulate_accessibility_activation();
+        let built = |s: &mut Setup| {
+            s.view
+                .update(s.cx, |v, _| std::mem::take(&mut v.a11y_rows_built))
+        };
+        frame(s.cx);
+        built(&mut s);
         s.feed(snapshot(
             10,
             3,
             &["bonjour", "le", "monde"],
             modes::SHOW_CURSOR,
         ));
-        let built = |s: &mut Setup| {
-            s.view
-                .update(s.cx, |v, _| std::mem::take(&mut v.a11y_rows_built))
-        };
-        assert_eq!(built(&mut s), 3, "première image : toutes les rangées");
+        assert_eq!(
+            built(&mut s),
+            4,
+            "première image : les rangées et la ligne du curseur"
+        );
         frame(s.cx);
         assert_eq!(built(&mut s), 0, "rien de changé : rien recalculé");
         s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
@@ -1373,10 +1385,22 @@ mod tests {
             ..Default::default()
         })));
         assert_eq!(built(&mut s), 1, "la rangée changée seule");
+        // Rangée du curseur changée : la ligne du curseur est relue avec elle.
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            rows: vec![v1::FrameRow {
+                index: 0,
+                row: Some(row("salut")),
+            }],
+            ..Default::default()
+        })));
+        assert_eq!(built(&mut s), 2, "rangée et ligne du curseur");
         let tree =
             s.cx.update(|window, _| window.debug_a11y_tree_json())
                 .unwrap();
-        assert!(tree.contains("bonjour\\ntout\\nmonde"), "{tree}");
+        assert!(tree.contains("salut\\ntout\\nmonde"), "{tree}");
+        assert!(tree.contains("Ligne du curseur : salut"), "{tree}");
         let same = s.view.update(s.cx, |v, _| {
             v.a11y_texts()[1] == v.model.visible_text().join("\n")
         });

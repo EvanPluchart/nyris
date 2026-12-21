@@ -140,7 +140,7 @@ pub fn resolve(
     opts: ColorOpts,
 ) -> CellStyle {
     let has = |bit: u32| flags & bit != 0;
-    let mut fg_color = color(fg);
+    let mut fg_color = color(fg).unwrap_or(Color::Named(FG));
     // Gras en couleurs vives : ANSI 0–7 → 8–15 (nommées comme indexées, comme alacritty).
     if opts.bold_is_bright && has(flags::BOLD) && !has(flags::DIM) {
         fg_color = match fg_color {
@@ -159,7 +159,7 @@ pub fn resolve(
     if has(flags::DIM) && !bold_cancels_dim {
         fg_rgb = dim(fg_rgb);
     }
-    let mut bg_rgb = rgb(color(bg), p, overrides, p.bg);
+    let mut bg_rgb = rgb(color(bg).unwrap_or(Color::Named(BG)), p, overrides, p.bg);
     if has(flags::INVERSE) {
         std::mem::swap(&mut fg_rgb, &mut bg_rgb);
     }
@@ -188,19 +188,22 @@ pub fn resolve(
         underline: underline_kind,
         underline_color: underline
             .filter(|_| !hidden)
-            .map(|u| rgb(color(u), p, overrides, p.fg)),
+            .and_then(color)
+            .map(|c| rgb(c, p, overrides, p.fg)),
         strike: has(flags::STRIKEOUT),
     }
 }
 
-/// Couleur empaquetée d'une cellule. Type inconnu (octet de poids fort > 2), ou nommée sur plus de
-/// 16 bits : `unpack_color` en tirerait une couleur d'index voisin (`0x0300_0001` → rouge) ; elle
-/// devient une nommée hors palette, rendue par la couleur par défaut du plan (report 14).
-fn color(packed: u32) -> Color {
-    match packed >> 24 {
-        1 | 2 => unpack_color(packed),
-        0 if packed <= u32::from(u16::MAX) => unpack_color(packed),
-        _ => Color::Named(u16::MAX),
+/// Couleur empaquetée d'une cellule ; `None` si son type est inconnu (octet de poids fort > 2) ou si
+/// c'est une nommée hors palette (au-delà de 268, ou sur plus de 16 bits) : `unpack_color` en tirerait
+/// une couleur d'index voisin (`0x0300_0001` → rouge). L'appelant prend alors la couleur par défaut
+/// du plan (nommée 256 ou 257, surcharges OSC 10/11 comprises ; « celle du texte » pour le
+/// soulignement), jamais un accès hors bornes (report 14).
+fn color(packed: u32) -> Option<Color> {
+    match (packed >> 24, unpack_color(packed)) {
+        (1 | 2, c) => Some(c),
+        (0, Color::Named(n)) if packed <= u32::from(DIM_FG) => Some(Color::Named(n)),
+        _ => None,
     }
 }
 
@@ -361,18 +364,34 @@ mod tests {
         assert_eq!((odd.fg, odd.bg), (ONE_DARK.fg, ONE_DARK.bg));
     }
 
-    /// Type de couleur inconnu (octet de poids fort > 2) ou nommée hors palette : couleur par défaut
-    /// du plan, jamais une couleur d'index voisin ni un accès hors bornes (report 14).
+    /// Type de couleur inconnu (octet de poids fort > 2) ou nommée hors palette : la nommée par défaut
+    /// du plan (256 premier plan, 257 fond), avec ses surcharges OSC 10/11 et le gras/atténué du
+    /// défaut ; soulignement : « celle du texte ». Jamais une couleur d'index voisin (report 14).
     #[test]
     fn unknown_color_kind_falls_back() {
-        let unknown = style(0x0300_0001, 0x0300_0001, flags::BOLD);
+        const UNKNOWN: u32 = 0x0300_0001;
+        let unknown = style(UNKNOWN, UNKNOWN, flags::BOLD);
         assert_eq!((unknown.fg, unknown.bg), (ONE_DARK.fg, ONE_DARK.bg));
-        let named = style(0xffff, 0xffff, 0);
-        assert_eq!((named.fg, named.bg), (ONE_DARK.fg, ONE_DARK.bg));
-        // Type 0 au-delà de 16 bits : même repli.
-        assert_eq!(style(0x0001_0001, NAMED_BG, 0).fg, ONE_DARK.fg);
+        for odd in [0xffff, 269, 0x0001_0001] {
+            let s = style(odd, odd, 0);
+            assert_eq!((s.fg, s.bg), (ONE_DARK.fg, ONE_DARK.bg), "{odd:#x}");
+        }
+        // Texte rouge sur fond inconnu : rouge sur le fond par défaut.
+        let red = style(1, UNKNOWN, 0);
+        assert_eq!((red.fg, red.bg), (ONE_DARK.ansi[1], ONE_DARK.bg));
+        // Surcharges OSC 10/11 : appliquées comme au défaut.
+        let osc = HashMap::from([(256, [1, 2, 3]), (257, [4, 5, 6])]);
+        let s = resolve(UNKNOWN, UNKNOWN, None, 0, &ONE_DARK, &osc, opts());
+        assert_eq!((s.fg, s.bg), ([1, 2, 3], [4, 5, 6]));
+        // Gras + atténué : comme le premier plan par défaut.
+        let bold_dim = flags::BOLD | flags::DIM;
+        assert_eq!(
+            style(UNKNOWN, NAMED_BG, bold_dim).fg,
+            style(NAMED_FG, NAMED_BG, bold_dim).fg
+        );
+        // Soulignement inconnu : celui du texte.
         let underline = resolve(
-            NAMED_FG,
+            1,
             NAMED_BG,
             Some(0xff00_0002),
             flags::UNDERLINE,
@@ -380,7 +399,7 @@ mod tests {
             &HashMap::new(),
             opts(),
         );
-        assert_eq!(underline.underline_color, Some(ONE_DARK.fg));
+        assert_eq!(underline.underline_color, None);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use nyris_protocol::term::{logical_lines, modes};
 use nyris_protocol::v1;
@@ -11,6 +12,8 @@ use nyris_protocol::v1;
 const DEFAULT_SCROLLBACK: usize = 5000;
 /// Lignes demandées par requête d'historique (borne du démon).
 const FETCH_PAGE: u32 = 500;
+/// Page en échec : délai avant qu'un défilement vers le haut, au sommet chargé, la redemande.
+pub const FAILED_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// Ce qu'une image a changé, pour la vue (sélection, cache).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -55,9 +58,10 @@ pub struct ScreenModel {
     history: VecDeque<Line>,
     /// Tout l'historique du démon est dans `history`.
     history_complete: bool,
-    /// Dernière page en échec (le lien a déjà réessayé) : historique incomplet, plus de requête
-    /// automatique jusqu'à un défilement de l'utilisateur ou une remise à zéro.
-    history_failed: bool,
+    /// Instant du dernier échec d'une page (le lien a déjà réessayé) : historique incomplet, la vue
+    /// s'arrête au sommet chargé et rien n'est demandé de soi-même (voir `scroll_lines`). Effacé par
+    /// une page reçue, une remise à zéro ou un instantané neuf.
+    failed_at: Option<Instant>,
     /// Limite de l'écran primaire.
     limit: usize,
     /// Requête d'historique en vol, encore valable : ticket et `start` demandé.
@@ -134,7 +138,7 @@ impl ScreenModel {
             screen: grid.rows.into_iter().map(line).collect(),
             history: grid.scrollback.into_iter().map(line).collect(),
             history_complete: true,
-            history_failed: false,
+            failed_at: None,
             limit: s
                 .scrollback_limit
                 .map_or(DEFAULT_SCROLLBACK, |n| n as usize),
@@ -170,7 +174,7 @@ impl ScreenModel {
         if f.history_reset {
             self.history.clear();
             self.history_complete = self.history_limit() == 0;
-            self.history_failed = false;
+            self.failed_at = None;
             self.display_offset = 0;
             self.pending = None;
             effect.history_reset = true;
@@ -213,7 +217,15 @@ impl ScreenModel {
     /// Page d'historique suivante, où que soit la vue (copie de « Tout sélectionner ») ; `None` si
     /// tout est chargé ou si une requête est déjà en vol (sa réponse fera suivre).
     pub fn fetch_more(&mut self) -> Option<FetchRequest> {
-        if self.history_complete || self.history_failed || self.pending.is_some() {
+        if self.failed_at.is_some() {
+            return None;
+        }
+        self.request_page()
+    }
+
+    /// Page suivante, sans regarder un échec passé ; `None` si tout est chargé ou une requête en vol.
+    fn request_page(&mut self) -> Option<FetchRequest> {
+        if self.history_complete || self.pending.is_some() {
             return None;
         }
         let ticket = next_id();
@@ -249,12 +261,24 @@ impl ScreenModel {
     }
 
     /// Défile la vue de `delta` lignes (positif : vers l'historique), bornée. Rend la page d'historique à
-    /// demander si la vue en manque.
-    pub fn scroll_lines(&mut self, delta: i32) -> Option<FetchRequest> {
-        // Geste de l'utilisateur : une page en échec peut être redemandée.
-        self.history_failed = false;
+    /// demander si la vue en manque. `now` : horloge de l'exécuteur (factice en test).
+    ///
+    /// Après un échec, la vue s'arrête au sommet chargé, et la page n'est redemandée que si les trois
+    /// conditions tiennent : défilement vers le haut, vue déjà au sommet chargé, `FAILED_RETRY_AFTER`
+    /// écoulé depuis l'échec. Le défilement automatique d'un glisser (toutes les 50 ms) ou une molette
+    /// continue font donc au plus un cycle d'essais (4 essais du lien) par 5 s, sans jamais montrer de
+    /// rangée vide : la vue reste au sommet chargé jusqu'à ce que la page arrive.
+    pub fn scroll_lines(&mut self, delta: i32, now: Instant) -> Option<FetchRequest> {
+        let retry = self.failed_at.is_some_and(|at| {
+            delta > 0
+                && self.display_offset >= self.history.len()
+                && now.saturating_duration_since(at) >= FAILED_RETRY_AFTER
+        });
         let offset = self.display_offset as i64 + i64::from(delta);
         self.display_offset = offset.clamp(0, self.max_offset() as i64) as usize;
+        if retry {
+            return self.request_page();
+        }
         self.next_fetch()
     }
 
@@ -277,6 +301,8 @@ impl ScreenModel {
         if reply.epoch != self.epoch || self.history_complete {
             return None;
         }
+        // Page reçue : le démon répond de nouveau.
+        self.failed_at = None;
         // Index, dans la réponse, de la prochaine ligne qui manque.
         let skip = i128::from(reply.lines_pushed) - i128::from(self.pushed)
             + self.history.len() as i128
@@ -296,21 +322,21 @@ impl ScreenModel {
         self.next_fetch()
     }
 
-    /// Page `ticket` en échec après les nouveaux essais du lien (jetée si périmée) : l'attente est
-    /// libérée et l'historique reste incomplet ; la vue revient sur ce qui est chargé. Rien n'est
-    /// redemandé d'ici.
-    pub fn fetch_failed(&mut self, ticket: u64) {
+    /// Page `ticket` en échec à `now` après les nouveaux essais du lien (jetée si périmée) : l'attente
+    /// est libérée et l'historique marqué incomplet ; une vue montée au-delà du chargé pendant
+    /// l'attente revient au sommet chargé (une fois). Rien n'est redemandé d'ici.
+    pub fn fetch_failed(&mut self, ticket: u64, now: Instant) {
         if self.pending.is_none_or(|(pending, _)| pending != ticket) {
             return;
         }
         self.pending = None;
-        self.history_failed = true;
+        self.failed_at = Some(now);
         self.clamp_offset();
     }
 
-    /// La dernière page d'historique a échoué : ce qui est chargé est tout ce qu'on aura.
+    /// La dernière page d'historique a échoué : ce qui est chargé est tout ce qu'on a pour l'instant.
     pub fn history_failed(&self) -> bool {
-        self.history_failed
+        self.failed_at.is_some()
     }
 
     /// Lignes logiques affichées (copie, accessibilité).
@@ -323,10 +349,10 @@ impl ScreenModel {
         logical_lines(&rows, self.cols.into())
     }
 
-    /// Ligne logique (rangées repliées recollées) qui porte le curseur.
-    pub fn cursor_line_text(&self) -> String {
+    /// Rangées de l'écran (repliées recollées) de la ligne logique qui porte le curseur.
+    fn cursor_rows(&self) -> &[Line] {
         let Some(last) = self.screen.len().checked_sub(1) else {
-            return String::new();
+            return &[];
         };
         let cur = (self.cursor.line as usize).min(last);
         let mut start = cur;
@@ -337,10 +363,17 @@ impl ScreenModel {
         while end < last && self.screen[end].row.wrapped {
             end += 1;
         }
-        let rows: Vec<v1::Row> = self.screen[start..=end]
-            .iter()
-            .map(|l| l.row.clone())
-            .collect();
+        &self.screen[start..=end]
+    }
+
+    /// Révisions des rangées de la ligne du curseur : `cursor_line_text` change avec elles.
+    pub fn cursor_line_revs(&self) -> Vec<u64> {
+        self.cursor_rows().iter().map(|l| l.rev).collect()
+    }
+
+    /// Ligne logique (rangées repliées recollées) qui porte le curseur.
+    pub fn cursor_line_text(&self) -> String {
+        let rows: Vec<v1::Row> = self.cursor_rows().iter().map(|l| l.row.clone()).collect();
         logical_lines(&rows, self.cols.into())
             .into_iter()
             .next()
@@ -389,7 +422,7 @@ impl ScreenModel {
 
     /// Historique incomplet : la vue peut monter jusqu'à la limite, les lignes arrivent ensuite.
     fn max_offset(&self) -> usize {
-        if self.history_complete || self.history_failed {
+        if self.history_complete || self.failed_at.is_some() {
             self.history.len()
         } else {
             self.history_limit()
@@ -577,14 +610,14 @@ mod tests {
         let history: Vec<_> = (1..=4).map(|i| text(m.row_at(-i))).collect();
         assert_eq!(history, [s("4"), s("3"), s("2"), None]);
         // Historique complet : borné, aucune requête.
-        assert_eq!(m.scroll_lines(10), None);
+        assert_eq!(m.scroll_lines(10, Instant::now()), None);
         assert_eq!(m.display_offset, 3);
 
         // Limite 0 : aucun historique.
         let mut m = model(&["a", "b"], &[], Some(0));
         m.apply_frame(&frame(&m, 1, &[(1, "c")]));
         assert_eq!(m.row_at(-1), None);
-        assert_eq!(m.scroll_lines(5), None);
+        assert_eq!(m.scroll_lines(5, Instant::now()), None);
         assert_eq!(m.display_offset, 0);
     }
 
@@ -598,7 +631,7 @@ mod tests {
         m.apply_frame(&frame(&m, 1, &[(1, "z")]));
         assert_eq!(screen(&m), [s("y"), s("z")]);
         assert_eq!(m.row_at(-1), None);
-        assert_eq!(m.scroll_lines(5), None);
+        assert_eq!(m.scroll_lines(5, Instant::now()), None);
     }
 
     #[test]
@@ -611,13 +644,15 @@ mod tests {
         assert_eq!(effect.fetch, None);
         assert_eq!(m.row_at(-1), None);
 
-        let req = m.scroll_lines(10).expect("historique à charger");
+        let req = m
+            .scroll_lines(10, Instant::now())
+            .expect("historique à charger");
         assert_eq!((req.start, req.count), (0, 500));
         assert_eq!(m.display_offset, 10);
         assert_eq!(m.viewport(), [None, None]);
         // Une requête en vol à la fois.
-        assert_eq!(m.scroll_lines(1), None);
-        m.scroll_lines(-1);
+        assert_eq!(m.scroll_lines(1, Instant::now()), None);
+        m.scroll_lines(-1, Instant::now());
 
         let page: Vec<String> = (0..12).map(|i| format!("h{i}")).collect();
         let page: Vec<&str> = page.iter().map(String::as_str).collect();
@@ -626,11 +661,13 @@ mod tests {
         assert_eq!(view, [s("h9"), s("h8")]);
 
         // Suite : réponse vide = historique complet, vue bornée, plus de requête.
-        let req = m.scroll_lines(5).expect("suite de l'historique");
+        let req = m
+            .scroll_lines(5, Instant::now())
+            .expect("suite de l'historique");
         assert_eq!((req.start, req.count), (12, 500));
         assert_eq!(m.apply_fetch(req.ticket, reply(&m, m.pushed, &[])), None);
         assert_eq!(m.display_offset, 12);
-        assert_eq!(m.scroll_lines(5), None);
+        assert_eq!(m.scroll_lines(5, Instant::now()), None);
         assert_eq!(m.display_offset, 12);
     }
 
@@ -638,7 +675,7 @@ mod tests {
     fn short_page_and_grown_view_request_more() {
         let mut m = model(&["a", "b"], &[], None);
         reset(&mut m, 100, &["r100", "r101"]);
-        let req = m.scroll_lines(1).unwrap();
+        let req = m.scroll_lines(1, Instant::now()).unwrap();
         // Page courte (budget du démon) : la suite est demandée aussitôt.
         let next = m.apply_fetch(req.ticket, reply(&m, 100, &["r99", "r98"]));
         let next = next.expect("suite de la page courte");
@@ -664,7 +701,7 @@ mod tests {
         for frame_first in [false, true] {
             let mut m = model(&["a", "b"], &[], None);
             reset(&mut m, 100, &["r100", "r101"]);
-            let req = m.scroll_lines(1).unwrap();
+            let req = m.scroll_lines(1, Instant::now()).unwrap();
             // Servie à 102 : deux lignes sont entrées dans l'historique depuis la requête.
             let scroll = frame(&m, 2, &[(0, "r102"), (1, "r103")]);
             if frame_first {
@@ -681,7 +718,7 @@ mod tests {
         // Réponse qui ne se raccorde pas (en retard sur le modèle) : rien de placé, redemandée.
         let mut m = model(&["a", "b"], &[], None);
         reset(&mut m, 100, &["r100", "r101"]);
-        let req = m.scroll_lines(1).unwrap();
+        let req = m.scroll_lines(1, Instant::now()).unwrap();
         let again = m.apply_fetch(req.ticket, reply(&m, 99, &["r98"]));
         assert_eq!(m.row_at(-1), None);
         assert_eq!(again.map(|r| r.start), Some(0));
@@ -691,14 +728,14 @@ mod tests {
     fn stale_fetch_discarded() {
         let mut m = model(&["a", "b"], &[], None);
         reset(&mut m, 10, &[]);
-        let req = m.scroll_lines(10).unwrap();
+        let req = m.scroll_lines(10, Instant::now()).unwrap();
         // Remise à zéro pendant le vol : jetée.
         reset(&mut m, 20, &[]);
         assert_eq!(m.apply_fetch(req.ticket, reply(&m, 20, &["vieux"])), None);
         assert_eq!(m.row_at(-1), None);
 
         // Autre époque (remise à zéro pas encore reçue) ou ticket inconnu : jetées.
-        let req = m.scroll_lines(10).unwrap();
+        let req = m.scroll_lines(10, Instant::now()).unwrap();
         assert_eq!(m.apply_fetch(req.ticket + 1, reply(&m, 20, &["x"])), None);
         let mut other = reply(&m, 20, &["autre époque"]);
         other.epoch += 1;
@@ -706,33 +743,30 @@ mod tests {
         assert_eq!(m.row_at(-1), None);
     }
 
-    /// Page en échec (le lien a déjà réessayé) : l'attente est libérée, la vue revient sur ce qui
-    /// est chargé, et le modèle ne redemande rien de lui-même ; un défilement de l'utilisateur ou une
-    /// remise à zéro, si (report 15, F16).
+    /// Page en échec (le lien a déjà réessayé) : l'attente est libérée, la vue montée au-delà du
+    /// chargé pendant l'attente revient au sommet chargé ; ni les images ni la copie ne redemandent ;
+    /// une page reçue ou une remise à zéro efface l'échec (report 15, F16).
     #[test]
     fn failed_page_releases_pending() {
+        let t0 = Instant::now();
         let mut m = model(&["a", "b"], &[], None);
         reset(&mut m, 100, &["r100", "r101"]);
-        let first = m.scroll_lines(2).unwrap();
-        // Page courte : deux lignes placées, la suite demandée.
+        let first = m.scroll_lines(2, t0).unwrap();
+        // Page courte : deux lignes placées ; la vue monte encore, dans le vide, pendant la suite.
         let req = m
             .apply_fetch(first.ticket, reply(&m, 100, &["r99", "r98"]))
             .expect("suite demandée");
+        assert_eq!(m.scroll_lines(3, t0), None, "une requête en vol");
+        assert_eq!(m.display_offset, 5);
+        assert_eq!(m.viewport(), [None, None], "au-delà du chargé");
         // Ticket inconnu : ignoré.
-        m.fetch_failed(req.ticket + 1000);
+        m.fetch_failed(req.ticket + 1000, t0);
         assert!(!m.history_failed());
-        assert_eq!(m.fetch_more(), None, "toujours en vol");
-        m.fetch_failed(req.ticket);
-        assert!(m.history_failed());
-        assert!(!m.history_complete());
-        assert_eq!(m.display_offset, 2, "vue sur l'historique chargé");
-        assert_eq!(
-            m.scroll_lines(0).map(|r| r.start),
-            Some(2),
-            "geste : redemandée"
-        );
-        m.fetch_failed(m.pending.unwrap().0);
-        // Vue remontée qui manque de lignes : ni les images ni la copie ne redemandent.
+        m.fetch_failed(req.ticket, t0);
+        assert!(m.history_failed() && !m.history_complete());
+        assert_eq!(m.display_offset, 2, "ramenée au sommet chargé");
+        assert!(m.viewport().iter().all(Option::is_some));
+        // Vue au sommet qui manque de lignes : ni les images ni la copie ne redemandent.
         assert_eq!(m.apply_frame(&frame(&m, 0, &[(1, "x")])).fetch, None);
         assert_eq!(m.fetch_more(), None);
         // Remise à zéro : l'échec est oublié.
@@ -741,12 +775,63 @@ mod tests {
         assert!(m.fetch_more().is_some());
     }
 
+    /// Défilement continu vers le haut (molette, glisser automatique toutes les 50 ms) sur une page
+    /// qui échoue toujours : un cycle d'essais au plus par 5 s, jamais de rangée vide ; une page qui
+    /// arrive enfin rend la suite.
+    #[test]
+    fn failing_page_retried_at_most_every_five_seconds() {
+        let t0 = Instant::now();
+        let mut m = model(&["a", "b"], &[], None);
+        reset(&mut m, 100, &["r100", "r101"]);
+        let first = m.scroll_lines(2, t0).unwrap();
+        let req = m
+            .apply_fetch(first.ticket, reply(&m, 100, &["r99", "r98"]))
+            .unwrap();
+        m.fetch_failed(req.ticket, t0);
+        // Le lien met 1,5 s (4 essais) à renoncer.
+        let link = Duration::from_millis(1500);
+        let mut sent = Vec::new();
+        let mut in_flight: Option<(u64, Instant)> = None;
+        for step in 1..=240 {
+            let now = t0 + Duration::from_millis(50) * step;
+            if let Some((ticket, fails_at)) = in_flight
+                && now >= fails_at
+            {
+                m.fetch_failed(ticket, now);
+                in_flight = None;
+            }
+            if let Some(r) = m.scroll_lines(1, now) {
+                assert!(in_flight.is_none(), "une requête à la fois");
+                sent.push(now - t0);
+                in_flight = Some((r.ticket, now + link));
+            }
+            assert!(
+                m.viewport().iter().all(Option::is_some),
+                "rangée vide à {:?}",
+                now - t0
+            );
+            assert_eq!(m.display_offset, 2);
+        }
+        // Échecs à 0, 6,5 s : nouvel essai à 5 s puis à 11,5 s (12 s parcourues).
+        assert_eq!(
+            sent,
+            [Duration::from_millis(5000), Duration::from_millis(11500)]
+        );
+        // Au sommet, plus de 5 s après l'échec, la page arrive : la vue repart vers le haut.
+        let (ticket, _) = in_flight.unwrap();
+        assert_eq!(m.apply_fetch(ticket, reply(&m, 100, &["r97", "r96"])), None);
+        assert!(!m.history_failed());
+        let more = m.scroll_lines(1, t0 + Duration::from_secs(13));
+        assert_eq!(m.display_offset, 3);
+        assert_eq!(more.map(|r| r.start), Some(4), "la suite, aussitôt");
+    }
+
     #[test]
     fn scrolled_back_view_stays_put() {
         let history: Vec<String> = (0..10).map(|i| format!("h{i}")).collect();
         let history: Vec<&str> = history.iter().map(String::as_str).collect();
         let mut m = model(&["a", "b"], &history, None);
-        assert_eq!(m.scroll_lines(5), None);
+        assert_eq!(m.scroll_lines(5, Instant::now()), None);
         assert_eq!(m.display_offset, 5);
         let top = text(m.viewport()[0]);
         m.apply_frame(&frame(&m, 2, &[(0, "c"), (1, "d")]));
@@ -760,7 +845,7 @@ mod tests {
         let view: Vec<_> = m.viewport().into_iter().map(text).collect();
         assert_eq!(view, [s("d"), s("e")]);
         // Vers le bas au-delà de 0 : borné.
-        m.scroll_lines(-3);
+        m.scroll_lines(-3, Instant::now());
         assert_eq!(m.display_offset, 0);
     }
 
@@ -859,7 +944,7 @@ mod tests {
         m.apply_frame(&f);
         assert_eq!(m.visible_text(), ["pre", "0123456789ab"]);
         assert_eq!(m.cursor_line_text(), "0123456789ab");
-        m.scroll_lines(1);
+        m.scroll_lines(1, Instant::now());
         assert_eq!(m.visible_text(), ["h0", "pre", "0123456789"]);
 
         m.set_exited(Some(2));

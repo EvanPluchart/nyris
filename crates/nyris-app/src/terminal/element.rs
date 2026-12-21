@@ -335,10 +335,24 @@ impl TerminalView {
             Some(title) => format!("Terminal — {title}"),
             None => "Terminal".into(),
         };
+        // Ligne du curseur : relue seulement si ses rangées (ou la largeur) changent.
+        let key = (model.cols, model.cursor_line_revs());
+        let cursor_line = match &self.a11y_cursor_line {
+            Some((k, text)) if *k == key => text.clone(),
+            _ => {
+                #[cfg(test)]
+                {
+                    self.a11y_rows_built += 1;
+                }
+                let text = model.cursor_line_text();
+                self.a11y_cursor_line = Some((key, text.clone()));
+                text
+            }
+        };
         [
             label,
             lines.join("\n"),
-            format!("Ligne du curseur : {}", model.cursor_line_text()),
+            format!("Ligne du curseur : {cursor_line}"),
         ]
     }
 }
