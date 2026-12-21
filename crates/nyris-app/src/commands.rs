@@ -39,7 +39,8 @@ actions!(
         CopyTerminalContext,
         RenamePane,
         ClearPaneTitle,
-        OpenQuickCommands
+        OpenQuickCommands,
+        ImportTerminalConfig
     ]
 );
 
@@ -268,6 +269,13 @@ pub fn commands() -> Vec<CommandInfo> {
             "Terminal",
             &["commande", "envoyer", "quick"],
         ),
+        // Sans raccourci : dialogue des sources, puis aperçu (`terminal::import::preview`).
+        command(
+            ImportTerminalConfig,
+            "Importer la configuration d'un terminal…",
+            "Terminal",
+            &["ghostty", "kitty", "warp", "thème"],
+        ),
     ]
 }
 
@@ -299,9 +307,9 @@ mod tests {
             );
         }
         // Six commandes de panneaux, dix de presse-papiers, de sélection, d'écran et de police, trois
-        // de recherche, deux de titre, une de commandes rapides.
+        // de recherche, deux de titre, une de commandes rapides, une d'import.
         let terminal = list.iter().filter(|c| c.category == "Terminal").count();
-        assert_eq!(terminal, 22);
+        assert_eq!(terminal, 23);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

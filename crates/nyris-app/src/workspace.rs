@@ -511,7 +511,6 @@ impl Workspace {
             return;
         }
         state.settings.set_terminal_font_size(size);
-        let settings = state.settings.terminal().0;
         let failed = state
             .path
             .clone()
@@ -523,6 +522,13 @@ impl Workspace {
                 cx,
             );
         }
+        self.reload_settings(window, cx);
+    }
+
+    /// Réglages du terminal en mémoire (`AppSettings`) repris par tous les panneaux (police,
+    /// cellule, palette), après une modification.
+    pub fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = cx.global::<AppSettings>().settings.terminal().0;
         for view in self.panes.values() {
             view.update(cx, |v, cx| v.set_settings(settings.clone(), window, cx));
         }
