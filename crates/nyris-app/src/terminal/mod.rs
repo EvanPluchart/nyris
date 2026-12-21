@@ -7,6 +7,7 @@ pub mod element;
 pub mod external_palette;
 pub mod header;
 pub mod hyperlink;
+pub mod import;
 pub mod input_queue;
 pub mod keys;
 pub mod link;

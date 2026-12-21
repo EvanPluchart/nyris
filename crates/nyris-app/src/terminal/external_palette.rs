@@ -165,7 +165,7 @@ pub fn parse_external(toml: &str) -> Result<NamedTheme, String> {
 }
 
 /// Clair si la luminance (sRVB non linéarisé) du fond atteint 0,55 (`inferTerminalThemeMode`).
-fn infer_mode([r, g, b]: [u8; 3]) -> ThemeMode {
+pub(crate) fn infer_mode([r, g, b]: [u8; 3]) -> ThemeMode {
     let l = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0;
     if l >= 0.55 {
         ThemeMode::Light
