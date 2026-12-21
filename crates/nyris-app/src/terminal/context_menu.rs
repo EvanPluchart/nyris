@@ -23,11 +23,13 @@ const ITEMS: [Item; 7] = [
     ("menu-select-all", "Tout sélectionner", |v, _, cx| {
         v.select_all(cx)
     }),
-    ("menu-split-right", "Scinder à droite", |v, w, cx| {
-        v.focus_handle().dispatch_action(&SplitRight, w, cx)
+    // Action différée, depuis la vue qui a repris le focus : l'espace de travail lit le panneau
+    // actif, encore en cours de mise à jour pendant ce clic.
+    ("menu-split-right", "Scinder à droite", |_, w, cx| {
+        w.dispatch_action(Box::new(SplitRight), cx)
     }),
-    ("menu-split-down", "Scinder vers le bas", |v, w, cx| {
-        v.focus_handle().dispatch_action(&SplitDown, w, cx)
+    ("menu-split-down", "Scinder vers le bas", |_, w, cx| {
+        w.dispatch_action(Box::new(SplitDown), cx)
     }),
     ("menu-clear", "Effacer", |v, _, cx| v.clear(false, cx)),
     ("menu-reset", "Réinitialiser", |v, _, cx| v.clear(true, cx)),

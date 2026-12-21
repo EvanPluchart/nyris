@@ -1315,6 +1315,37 @@ mod tests {
         wait(&mut h, "terminal fermé oublié", |h| !h.known(&c));
     }
 
+    /// « Scinder à droite » du menu du clic droit : l'action de l'app, avec le dossier et la taille
+    /// du panneau cliqué (la vue n'est plus en cours de mise à jour quand elle part).
+    #[gpui::test]
+    fn context_menu_split_adds_pane(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        wait(&mut h, "focalisé", |h| h.focused(&a));
+        let view = h.view(&a);
+        h.cx.update(|window, cx| {
+            let settings = crate::settings::TerminalSettings {
+                right_click_paste: false,
+                ..Default::default()
+            };
+            view.update(cx, |v, cx| v.set_settings(settings, window, cx));
+        });
+        let center = gpui::point(px(600.), px(400.));
+        let none = gpui::Modifiers::default();
+        h.cx.simulate_mouse_down(center, gpui::MouseButton::Right, none);
+        h.cx.simulate_mouse_up(center, gpui::MouseButton::Right, none);
+        frame(h.cx);
+        let item = h.cx.debug_bounds("menu-split-right").expect("menu ouvert");
+        h.cx.simulate_click(item.center(), none);
+        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
+        let b = h.panes()[1].clone();
+        wait(&mut h, "le nouveau focalisé", |h| h.focused(&b));
+    }
+
     /// ⌘D : le premier panneau, qui perd le focus et la moitié de sa largeur, redimensionne son
     /// terminal (le démon renvoie ses images à la nouvelle largeur).
     #[gpui::test]
