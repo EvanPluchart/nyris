@@ -81,6 +81,28 @@ est plein et que les plus anciennes en sortent. Une grille sans historique (`max
 alternatif, ou historique désactivé) ne compte rien. La taille de l'historique ne suffit pas : plein, elle
 ne bouge plus, et le démon perdait le compte du défilement (`Frame.scrolled_into_history`).
 
+Protocole clavier kitty (J2c1 tâche 12), dans `src/term/mod.rs` : une ligne corrigée et 7 lignes ajoutées
+au bloc d'accesseurs, toutes marquées `nyris-patch`.
+
+```rust
+            let removed = self.keyboard_mode_stack.remove(0); // nyris-patch: was title_stack
+    pub fn keyboard_mode_stacks(&self) -> (Vec<u8>, Vec<u8>) { (…) } // nyris-patch
+    pub fn set_keyboard_mode_stacks(&mut self, active: &[u8], inactive: &[u8]) { // nyris-patch
+        self.keyboard_mode_stack = active.iter().map(|&m| KeyboardModes::from_bits_truncate(m)).collect(); // nyris-patch
+        self.inactive_keyboard_mode_stack = inactive.iter().map(|&m| KeyboardModes::from_bits_truncate(m)).collect(); // nyris-patch
+        let mode = self.keyboard_mode_stack.last().copied().unwrap_or(KeyboardModes::NO_MODE).into(); // nyris-patch
+        self.set_keyboard_mode(mode, KeyboardModesApplyBehavior::Replace); // nyris-patch
+    } // nyris-patch
+```
+
+- Bogue amont : `push_keyboard_mode`, pile des modes pleine (4096), retirait l'entrée du bas de
+  `title_stack` au lieu de `keyboard_mode_stack` : un titre perdu, et une panique (`remove(0)` sur un
+  vecteur vide) sans titre empilé. Le démon pose `Config.kitty_keyboard`, un flux de 4097 `CSI > 1 u`
+  l'aurait fait tomber.
+- Les deux accesseurs servent l'instantané : piles des modes kitty de l'écran courant et de l'autre écran
+  (bits de `KeyboardModes`), rendues à la restauration avec le mode courant recalculé depuis le haut de la
+  pile, comme `swap_alt`.
+
 Montée de version : recopier la nouvelle version publiée, réappliquer ces lignes (`grep nyris-patch`),
 changer l'épinglage `=0.26.0` du `Cargo.toml` racine, puis `cargo test -p nyris-term`.
 

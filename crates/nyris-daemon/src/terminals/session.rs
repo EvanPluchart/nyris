@@ -1135,6 +1135,7 @@ impl Session {
                 emu.feed(b"\x1b[?1049l");
             }
             emu.feed(super::restore::RESET.as_bytes());
+            emu.reset_keyboard_modes();
             emu.feed(separator.as_bytes());
         });
         self.processed = 0;

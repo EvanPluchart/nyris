@@ -33,6 +33,12 @@ pub mod modes {
     pub const MOUSE_DRAG: u32 = 1 << 13;
     pub const UTF8_MOUSE: u32 = 1 << 14;
     pub const ALTERNATE_SCROLL: u32 = 1 << 15;
+    /// Protocole clavier kitty : drapeaux 1, 2, 4, 8, 16 du mode courant, dans cet ordre.
+    pub const DISAMBIGUATE_ESC_CODES: u32 = 1 << 18;
+    pub const REPORT_EVENT_TYPES: u32 = 1 << 19;
+    pub const REPORT_ALTERNATE_KEYS: u32 = 1 << 20;
+    pub const REPORT_ALL_KEYS_AS_ESC: u32 = 1 << 21;
+    pub const REPORT_ASSOCIATED_TEXT: u32 = 1 << 22;
 }
 
 /// Cible OSC 8 la plus longue gardée par le démon ; au-delà, la cellule n'a pas de lien.

@@ -13,8 +13,8 @@ use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
 use alacritty_terminal::term::color::COUNT as COLORS;
 use alacritty_terminal::term::{MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
-    CharsetIndex, Color, CursorShape, CursorStyle, Handler, NamedColor, Processor, Rgb,
-    StandardCharset, TabulationClearMode,
+    CharsetIndex, Color, CursorShape, CursorStyle, Handler, KeyboardModes,
+    KeyboardModesApplyBehavior, NamedColor, Processor, Rgb, StandardCharset, TabulationClearMode,
 };
 use nyris_protocol::term::MAX_LINK;
 use nyris_protocol::v1::{ColorOverride, TerminalGrid, TerminalSnapshot, TitleEntry};
@@ -58,6 +58,9 @@ pub struct Snapshot {
     pub colors: Vec<(u16, [u8; 3])>,
     /// Lignes d'historique gardées au plus par l'écran primaire ; 0 : aucune.
     pub scrollback_limit: u32,
+    /// Piles des modes du protocole clavier kitty (du bas vers le haut) : écran courant, autre écran.
+    pub keyboard_modes: Vec<u8>,
+    pub inactive_keyboard_modes: Vec<u8>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +79,8 @@ pub(crate) const MAX_DIM: u16 = 1000;
 const MAX_TITLE: usize = 1024;
 /// Profondeur de la pile des titres, la même que celle du `Term` vendu.
 const MAX_TITLE_STACK: usize = 64;
+/// Profondeur des piles des modes kitty, la même que celle du `Term`.
+const MAX_KEYBOARD_STACK: usize = 4096;
 
 impl Snapshot {
     pub fn encode(&self) -> Vec<u8> {
@@ -113,6 +118,12 @@ impl Snapshot {
                 })
                 .collect(),
             scrollback_limit: Some(self.scrollback_limit),
+            keyboard_modes: self.keyboard_modes.iter().map(|&m| m.into()).collect(),
+            inactive_keyboard_modes: self
+                .inactive_keyboard_modes
+                .iter()
+                .map(|&m| m.into())
+                .collect(),
         }
         .encode_to_vec()
     }
@@ -148,6 +159,13 @@ impl Snapshot {
         // Région vide `rows..rows` : alacritty la produit (DECSTBM au-delà de l'écran), on la garde.
         let (top, bottom) = (p.scroll_top, p.scroll_bottom);
         let region_ok = (top < bottom && bottom <= p.rows) || (top == p.rows && bottom == p.rows);
+        // Les entrées les plus récentes, drapeaux connus seulement (5 bits).
+        let stack = |s: &[u32]| -> Vec<u8> {
+            s[s.len().saturating_sub(MAX_KEYBOARD_STACK)..]
+                .iter()
+                .map(|&m| (m & 0x1f) as u8)
+                .collect()
+        };
         let scroll_region = if region_ok {
             (top as u16, bottom as u16)
         } else {
@@ -191,6 +209,8 @@ impl Snapshot {
             scrollback_limit: p
                 .scrollback_limit
                 .unwrap_or(crate::DEFAULT_SCROLLBACK as u32),
+            keyboard_modes: stack(&p.keyboard_modes),
+            inactive_keyboard_modes: stack(&p.inactive_keyboard_modes),
         })
     }
 
@@ -228,6 +248,7 @@ pub(crate) fn capture<T>(term: &Term<T>, scrollback: usize) -> Snapshot {
     };
     let style = term.cursor_style();
     let region = term.scroll_region();
+    let (keyboard_modes, inactive_keyboard_modes) = term.keyboard_mode_stacks();
     Snapshot {
         cols: term.columns() as u16,
         rows: term.screen_lines() as u16,
@@ -251,6 +272,8 @@ pub(crate) fn capture<T>(term: &Term<T>, scrollback: usize) -> Snapshot {
             .collect(),
         colors: color_overrides(term),
         scrollback_limit: u32::try_from(scrollback).unwrap_or(u32::MAX),
+        keyboard_modes,
+        inactive_keyboard_modes,
     }
 }
 
@@ -294,6 +317,14 @@ pub(crate) fn apply<T: EventListener>(
     if alt {
         term.swap_alt();
     }
+    // Après `swap_alt`, qui échange les deux piles.
+    term.set_keyboard_mode_stacks(&snapshot.keyboard_modes, &snapshot.inactive_keyboard_modes);
+    // Puis le mode lui-même : `CSI = flags u` le change sans toucher la pile.
+    let kitty = (snapshot.modes / TermMode::DISAMBIGUATE_ESC_CODES.bits()) as u8;
+    term.set_keyboard_mode(
+        KeyboardModes::from_bits_truncate(kitty),
+        KeyboardModesApplyBehavior::Replace,
+    );
 
     term.clear_tabs(TabulationClearMode::All);
     for &t in &snapshot.tabs {

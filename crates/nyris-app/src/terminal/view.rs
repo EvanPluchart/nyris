@@ -1,7 +1,7 @@
 //! Vue d'un terminal : modèle d'écran nourri par le lien, focus, taille envoyée au démon, palette du
 //! thème de l'app et bandeau de sortie.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyWindowHandle, App, Bounds, ClipboardEntry, ClipboardItem, Context, EntityInputHandler,
     EventEmitter, ExternalPaths, FocusHandle, Font, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Subscription, Task, UTF16Selection,
     Window, div, font,
 };
@@ -24,7 +24,7 @@ use super::clipboard::{paste_bytes, quote_paths, save_pasted_image};
 use super::element::{A11yRow, LineInput, TerminalElement, italic_fonts};
 use super::header::{Bell, Rename};
 use super::hyperlink::{self, LinkHit, LinkMenu, link_at};
-use super::keys::{KeyEncodeCtx, committed_bytes, encode};
+use super::keys::{KeyEncodeCtx, KeyEventKind, committed_bytes, encode};
 use super::link::{INBOUND_CAPACITY, Inbound, Link, Outbound};
 use super::metrics::{CellMetrics, cell_metrics, pick_family};
 use super::model::{FrameEffect, ScreenModel};
@@ -110,6 +110,9 @@ pub struct TerminalView {
     blink_task: Option<Task<()>>,
     /// Pré-édition de l'IME (touche morte, composition) : affichée au curseur, jamais envoyée.
     pub(super) marked: Option<String>,
+    /// Touches dont l'appui est parti au shell : seul leur relâchement y part (protocole kitty), pas
+    /// celui d'un raccourci de l'app ou d'une touche pressée ailleurs.
+    pressed: HashSet<String>,
     /// Relance demandée, pas encore acceptée : Entrée va au shell (derrière la relance, dans la
     /// file), pas en seconde relance.
     relaunching: bool,
@@ -278,6 +281,7 @@ impl TerminalView {
             blink_on: true,
             blink_task: None,
             marked: None,
+            pressed: HashSet::new(),
             relaunching: false,
             relaunch_error: None,
             reattaching: false,
@@ -951,14 +955,41 @@ impl TerminalView {
                 return;
             }
         }
-        let ctx = KeyEncodeCtx {
+        let kind = if e.is_held {
+            KeyEventKind::Repeat
+        } else {
+            KeyEventKind::Press
+        };
+        if let Some(bytes) = encode(ks, &self.key_ctx(), kind) {
+            self.pressed.insert(ks.key.clone());
+            self.send(bytes, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Relâchement (protocole kitty, `REPORT_EVENT_TYPES`) d'une touche dont l'appui est parti au
+    /// shell ; mêmes gardes que `key_down`.
+    fn key_up(&mut self, e: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) || self.marking.is_some() || self.marked.is_some()
+        {
+            return;
+        }
+        if !self.pressed.remove(&e.keystroke.key) {
+            return;
+        }
+        if let Some(bytes) = encode(&e.keystroke, &self.key_ctx(), KeyEventKind::Release) {
+            self.send(bytes, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn key_ctx(&self) -> KeyEncodeCtx {
+        KeyEncodeCtx {
             app_cursor: self.model.modes & modes::APP_CURSOR != 0,
             option_as_alt: self.settings.option_as_alt,
             macos: cfg!(target_os = "macos"),
-        };
-        if let Some(bytes) = encode(ks, &ctx) {
-            self.send(bytes, cx);
-            cx.stop_propagation();
+            // Drapeaux kitty 1, 2, 4, 8, 16 : bits contigus à partir de `DISAMBIGUATE_ESC_CODES`.
+            kitty: ((self.model.modes / modes::DISAMBIGUATE_ESC_CODES) & 0x1f) as u8,
         }
     }
 
@@ -1004,6 +1035,7 @@ impl TerminalView {
         // Pré-édition abandonnée : l'élément focalisé ensuite ne la terminera pas, et restée là elle
         // garderait les touches à l'IME au retour.
         self.marked = None;
+        self.pressed.clear();
         // Glissé interrompu (autre fenêtre, raccourci) : plus de défilement ni d'extension.
         self.selecting = false;
         self.autoscroll = None;
@@ -1684,6 +1716,7 @@ impl Render for TerminalView {
             // autre rendu.
             .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(Self::key_up))
             .relative()
             .size_full()
             .flex()
@@ -2514,10 +2547,11 @@ mod tests {
         assert_eq!(s.keys("pageup"), bytes(&[b"\x1b[5~"]));
     }
 
-    /// Touche maintenue : répétée (vim), pas le menu d'accents de macOS.
+    /// Touche maintenue : chaque répétition part au shell (vim), pas le menu d'accents de macOS ;
+    /// sous kitty avec les types d'événement, en répétitions (type 2), puis le relâchement (type 3).
     #[gpui::test]
-    fn held_key_repeats(cx: &mut TestAppContext) {
-        let s = rooted(cx);
+    fn held_key_reaches_shell_each_time(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
         let view = s.view.clone();
         let mut handler = super::super::element::TerminalInputHandler {
             inner: gpui::ElementInputHandler::new(Default::default(), view),
@@ -2525,6 +2559,55 @@ mod tests {
         assert!(!gpui::InputHandler::apple_press_and_hold_enabled(
             &mut handler
         ));
+        let held = |s: &mut Setup| {
+            for _ in 0..2 {
+                s.cx.simulate_event(KeyDownEvent {
+                    keystroke: Keystroke::parse("left").unwrap(),
+                    is_held: true,
+                    prefer_character_input: false,
+                });
+            }
+            s.cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse("left").unwrap(),
+            });
+            frame(s.cx);
+            s.inputs()
+        };
+        assert_eq!(held(&mut s), bytes(&[b"\x1b[D", b"\x1b[D"]));
+        let kitty = modes::DISAMBIGUATE_ESC_CODES | modes::REPORT_EVENT_TYPES;
+        s.feed(snapshot(10, 3, &[], kitty));
+        assert_eq!(
+            held(&mut s),
+            bytes(&[b"\x1b[1;1:2D", b"\x1b[1;1:2D", b"\x1b[1;1:3D"])
+        );
+    }
+
+    /// Kitty, toutes les touches en séquences : le texte part par `encode`, plus par le gestionnaire
+    /// de texte (une seule fois) ; un relâchement sans appui envoyé (raccourci, autre champ) ne part
+    /// pas ; un champ du panneau garde ses frappes.
+    #[gpui::test]
+    fn kitty_all_keys_route_text_through_encode(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        let kitty = modes::DISAMBIGUATE_ESC_CODES
+            | modes::REPORT_EVENT_TYPES
+            | modes::REPORT_ALL_KEYS_AS_ESC;
+        s.feed(snapshot(10, 3, &[], kitty));
+        assert_eq!(s.keys("a"), bytes(&[b"\x1b[97u"]));
+        s.cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("a").unwrap(),
+        });
+        s.cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("b").unwrap(),
+        });
+        frame(s.cx);
+        assert_eq!(s.inputs(), bytes(&[b"\x1b[97;1:3u"]));
+        s.open_search();
+        s.cx.simulate_input("xy");
+        s.cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("x").unwrap(),
+        });
+        frame(s.cx);
+        assert!(s.inputs().is_empty(), "frappes de la barre de recherche");
     }
 
     /// Centre de la cellule (colonne, ligne) : élément en (0, 0), marge 8 × 6, cellule 8 × 17.

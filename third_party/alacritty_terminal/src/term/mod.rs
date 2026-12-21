@@ -720,6 +720,13 @@ impl<T> Term<T> {
     pub fn title(&self) -> Option<&str> { self.title.as_deref() }
     pub fn title_stack(&self) -> &[Option<String>] { &self.title_stack }
     pub fn cursor_style_set(&self) -> bool { self.cursor_style.is_some() } // nyris-patch: DECSCUSR seen
+    pub fn keyboard_mode_stacks(&self) -> (Vec<u8>, Vec<u8>) { (self.keyboard_mode_stack.iter().map(|m| m.bits()).collect(), self.inactive_keyboard_mode_stack.iter().map(|m| m.bits()).collect()) } // nyris-patch
+    pub fn set_keyboard_mode_stacks(&mut self, active: &[u8], inactive: &[u8]) { // nyris-patch
+        self.keyboard_mode_stack = active.iter().map(|&m| KeyboardModes::from_bits_truncate(m)).collect(); // nyris-patch
+        self.inactive_keyboard_mode_stack = inactive.iter().map(|&m| KeyboardModes::from_bits_truncate(m)).collect(); // nyris-patch
+        let mode = self.keyboard_mode_stack.last().copied().unwrap_or(KeyboardModes::NO_MODE).into(); // nyris-patch
+        self.set_keyboard_mode(mode, KeyboardModesApplyBehavior::Replace); // nyris-patch
+    } // nyris-patch
     // nyris-patch (end)
 
     /// Swap primary and alternate screen buffer.
@@ -1305,7 +1312,7 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Pushing `{mode:?}` keyboard mode into the stack");
 
         if self.keyboard_mode_stack.len() >= KEYBOARD_MODE_STACK_MAX_DEPTH {
-            let removed = self.title_stack.remove(0);
+            let removed = self.keyboard_mode_stack.remove(0); // nyris-patch: was title_stack
             trace!(
                 "Removing '{removed:?}' from bottom of keyboard mode stack that exceeds its \
                  maximum depth"

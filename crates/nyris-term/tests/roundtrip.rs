@@ -304,6 +304,13 @@ fn diff(a: &Emulator, b: &Emulator) -> Vec<String> {
             y.active_charset()
         ));
     }
+    if x.keyboard_mode_stacks() != y.keyboard_mode_stacks() {
+        o.push(format!(
+            "piles kitty {:?} contre {:?}",
+            x.keyboard_mode_stacks(),
+            y.keyboard_mode_stacks()
+        ));
+    }
     if x.title() != y.title() || x.title_stack() != y.title_stack() {
         o.push(format!(
             "titres {:?} {:?} contre {:?} {:?}",
@@ -1003,4 +1010,62 @@ fn hyperlink_survives_roundtrip() {
     let copy = Emulator::restore(&snapshot, HIST);
     let history = copy.scrollback_rows(0..100);
     assert!(history.iter().any(|r| r.links == old.links));
+}
+
+/// Protocole clavier kitty : les piles des modes (écran courant, autre écran) voyagent avec
+/// l'instantané ; la copie répond à `\e[?u` comme l'original.
+#[test]
+fn kitty_flags_survive_restore() {
+    let mut emu = Emulator::new(COLS, ROWS, HIST);
+    emu.feed(b"\x1b[>1u");
+    emu.feed(b"\x1b[?u");
+    assert_eq!(emu.take_replies(), b"\x1b[?1u");
+    let mut copy = Emulator::restore(&through_bytes(&emu.snapshot()), HIST);
+    assert_same(&emu, &copy, "mode kitty");
+    copy.feed(b"\x1b[?u");
+    assert_eq!(copy.take_replies(), b"\x1b[?1u");
+
+    // Écran alternatif : sa pile à lui, celle du primaire rendue à la sortie.
+    emu.feed(b"\x1b[?1049h\x1b[>11u\x1b[>3u");
+    let mut copy = Emulator::restore(&through_bytes(&emu.snapshot()), HIST);
+    assert_same(&emu, &copy, "mode kitty dans l'écran alternatif");
+    for e in [&mut emu, &mut copy] {
+        e.feed(b"\x1b[<u\x1b[?u\x1b[?1049l\x1b[?u");
+        assert_eq!(e.take_replies(), b"\x1b[?11u\x1b[?1u");
+    }
+
+    // `CSI = flags u` change le mode sans toucher la pile (alacritty) : le mode suit quand même.
+    let mut set = Emulator::new(COLS, ROWS, HIST);
+    set.feed(b"\x1b[=9u");
+    assert_same(
+        &set,
+        &Emulator::restore(&through_bytes(&set.snapshot()), HIST),
+        "mode posé par CSI = u",
+    );
+
+    // Piles forgées : bornées à 4096 entrées (les plus récentes), bits inconnus écartés.
+    let mut forged = emu.snapshot();
+    forged.keyboard_modes = (0..5000)
+        .map(|i| if i == 4999 { 0xff } else { 1 })
+        .collect();
+    let decoded = Snapshot::decode(&forged.encode()).expect("décodage");
+    assert_eq!(decoded.keyboard_modes.len(), 4096);
+    assert_eq!(decoded.keyboard_modes.last(), Some(&0x1f));
+    Emulator::restore(&decoded, HIST);
+}
+
+/// Pile des modes kitty pleine : le plus ancien mode sort, pas un titre (bogue amont), et une pile
+/// des titres vide ne fait pas paniquer.
+#[test]
+fn push_keyboard_mode_overflow_keeps_titles() {
+    for titles in [0, 1] {
+        let mut emu = Emulator::new(COLS, ROWS, HIST);
+        for _ in 0..titles {
+            emu.feed(b"\x1b]2;titre\x07\x1b[22t");
+        }
+        emu.feed(&b"\x1b[>1u".repeat(4097));
+        let term = emu.term();
+        assert_eq!(term.title_stack().len(), titles);
+        assert_eq!(term.keyboard_mode_stacks().0.len(), 4096);
+    }
 }

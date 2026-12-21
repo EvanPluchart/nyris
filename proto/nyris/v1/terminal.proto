@@ -101,6 +101,10 @@ message TerminalSnapshot {
   // Forme du curseur posée par le programme (DECSCUSR) ; faux : défaut du terminal (bloc fixe), que
   // le client remplace par ses réglages. Absent d'un instantané antérieur : déduit de la forme.
   bool cursor_style_set = 16;
+  // Piles des modes du protocole clavier kitty (`CSI > flags u`), du bas vers le haut : celle de
+  // l'écran courant, puis celle de l'autre écran.
+  repeated uint32 keyboard_modes = 17;
+  repeated uint32 inactive_keyboard_modes = 18;
 }
 
 // ---------------------------------------------------------------------------

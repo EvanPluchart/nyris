@@ -153,6 +153,9 @@ impl Emulator {
             } else {
                 Osc52::Disabled
             },
+            // Protocole clavier kitty : `CSI > u`, `CSI < u`, `CSI = u`, `CSI ? u` servis ; l'app
+            // encode les touches d'après les bits du mode (`nyris_protocol::term::modes`).
+            kitty_keyboard: true,
             ..Config::default()
         };
         Emulator {
@@ -287,6 +290,12 @@ impl Emulator {
     /// Curseur de l'écran actif.
     pub fn cursor(&self) -> Cursor {
         snapshot::cursor_of(&self.term.grid().cursor)
+    }
+
+    /// Vide les piles des modes du protocole clavier kitty (écran courant et autre écran) et le mode
+    /// courant : un programme tombé sans les retirer ne les laisse pas au shell relancé.
+    pub fn reset_keyboard_modes(&mut self) {
+        self.term.set_keyboard_mode_stacks(&[], &[]);
     }
 
     /// `TermMode` d'alacritty.
@@ -447,5 +456,15 @@ mod tests {
         emu.feed(b"\x1b]52;c;aGVsbG8=\x07");
         assert_eq!(emu.take_clipboard(), None);
         assert_eq!(EmulatorOptions::default().scrollback, DEFAULT_SCROLLBACK);
+    }
+
+    /// Shell relancé : aucun mode kitty laissé par le programme d'avant, dans aucun des deux écrans.
+    #[test]
+    fn reset_keyboard_modes_clears_both_stacks() {
+        let mut emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        emu.feed(b"\x1b[>1u\x1b[?1049h\x1b[>11u\x1b[?1049l\x1b[=3u");
+        emu.reset_keyboard_modes();
+        assert_eq!(emu.term().keyboard_mode_stacks(), (vec![], vec![]));
+        assert_eq!(emu.modes() & TermMode::KITTY_KEYBOARD_PROTOCOL.bits(), 0);
     }
 }

@@ -90,6 +90,13 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `src/renderer/src/components/terminal-pane/input/keyboard/` (même commit) ; Maj-Entrée → `\e\r`, d'après
   `encodeTerminalShiftEnter` de `src/shared/terminal/protocol/input-modes/terminal-modified-enter-encoding.ts`
   (même commit, cas sans protocole clavier kitty) ; valeurs seulement, code écrit pour Nyris.
+- Protocole clavier kitty, dans `crates/nyris-app/src/terminal/keys.rs` : forme `CSI code ; mods [: type]
+  [; texte] u` (`;1:type` sans modificateur, champ de modificateurs vide devant un texte associé, texte
+  associé sans caractères de contrôle ni pour Ctrl ou un relâchement) d'après `encodeTerminalKittyCsiU` de
+  `src/renderer/src/components/terminal-pane/input/keyboard/terminal-kitty-csi-u-encoding.ts`, Maj-Entrée
+  `\e[13;2u` d'après `TERMINAL_KITTY_SHIFT_ENTER_INPUT` de `terminal-modified-enter-encoding.ts` (même
+  commit) ; codes des touches de fonction d'après la spécification du protocole
+  (https://sw.kovidgoyal.net/kitty/keyboard-protocol/) ; code écrit pour Nyris.
 - Sensibilités de la molette, dans `crates/nyris-app/src/terminal/view.rs` : 1,15 ligne par cran, 5
   avec Alt, 1 quand le programme reçoit la molette, d'après `terminalScrollSensitivity`,
   `terminalFastScrollSensitivity` et `terminalTuiScrollSensitivity` de

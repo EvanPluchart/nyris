@@ -40,6 +40,23 @@ fn mode_bits_match_alacritty() {
         (modes::BRACKETED_PASTE, TermMode::BRACKETED_PASTE),
         (modes::ALT_SCREEN, TermMode::ALT_SCREEN),
         (modes::LINE_WRAP, TermMode::LINE_WRAP),
+        (
+            modes::DISAMBIGUATE_ESC_CODES,
+            TermMode::DISAMBIGUATE_ESC_CODES,
+        ),
+        (modes::REPORT_EVENT_TYPES, TermMode::REPORT_EVENT_TYPES),
+        (
+            modes::REPORT_ALTERNATE_KEYS,
+            TermMode::REPORT_ALTERNATE_KEYS,
+        ),
+        (
+            modes::REPORT_ALL_KEYS_AS_ESC,
+            TermMode::REPORT_ALL_KEYS_AS_ESC,
+        ),
+        (
+            modes::REPORT_ASSOCIATED_TEXT,
+            TermMode::REPORT_ASSOCIATED_TEXT,
+        ),
     ];
     for (ours, theirs) in pairs {
         assert_eq!(ours, theirs.bits(), "{theirs:?}");
