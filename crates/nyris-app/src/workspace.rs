@@ -93,9 +93,9 @@ pub struct Workspace {
     waiting: HashSet<String>,
     /// Panneaux dont la fermeture attend la sonde du démon : un second « Fermer » est ignoré.
     probing: HashSet<String>,
-    /// Écriture du panneau actif changé à la souris, différée (`ACTIVE_SAVE_DELAY`) ; toute
-    /// écriture de l'arbre la remplace.
-    active_save: Option<Task<()>>,
+    /// Panneau rendu actif à la souris et son écriture différée (`ACTIVE_SAVE_DELAY`) ; seule une
+    /// écriture envoyée de l'arbre l'efface.
+    active_save: Option<(String, Task<()>)>,
 }
 
 impl Default for Workspace {
@@ -627,10 +627,7 @@ impl Workspace {
         let mut unreadable = false;
         // Lue pendant que nos écritures sont en route (venue d'ailleurs, ou relue) : elles passeront
         // après elle chez le démon, c'est notre arbre qui reste (complété des terminaux ajoutés).
-        // De même pour le panneau actif changé à la souris, pas encore écrit : l'arbre est écrit
-        // plus bas s'il diffère.
-        let active_pending = self.active_save.take().is_some();
-        let base = if active_pending || !lock(&self.written).is_empty() {
+        let base = if !lock(&self.written).is_empty() {
             self.tree.clone()
         } else {
             layout::parse(json).unwrap_or_else(|e| {
@@ -652,7 +649,12 @@ impl Workspace {
                 t
             })
             .collect();
-        let (tree, _) = layout::reconcile(base, &held);
+        let (mut tree, _) = layout::reconcile(base, &held);
+        // Panneau rendu actif à la souris, pas encore écrit : il le reste dans l'arbre relu (la
+        // structure d'un autre client est gardée), écrit plus bas s'il diffère.
+        if let (Some(tree), Some((id, _))) = (&mut tree, &self.active_save) {
+            tree.set_active(id);
+        }
         let finished: Vec<String> = tree
             .as_ref()
             .map(|t| t.panes())
@@ -791,10 +793,11 @@ impl Workspace {
                     && tree.active() != Some(id)
                     && tree.set_active(id)
                 {
-                    self.active_save = Some(cx.spawn(async move |this, cx| {
+                    let task = cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(ACTIVE_SAVE_DELAY).await;
                         this.update(cx, |ws, _| ws.save()).ok();
-                    }));
+                    });
+                    self.active_save = Some((id.to_owned(), task));
                     cx.notify();
                 }
             }
@@ -922,8 +925,6 @@ impl Workspace {
 
     /// Écrit l'arbre au démon (après les écritures précédentes) et attend son écho.
     fn save(&mut self) {
-        // Écrit tout l'arbre : l'écriture différée du panneau actif n'a plus lieu d'être.
-        self.active_save = None;
         let Some((tx, ..)) = &self.writer else {
             return;
         };
@@ -936,7 +937,12 @@ impl Workspace {
         });
         if tx.send(json).is_err() {
             written.pop_back();
+            return;
         }
+        drop(written);
+        // Tout l'arbre est parti : l'écriture différée du panneau actif n'a plus lieu d'être. Sans
+        // écrivain (coupure), elle attend la reconnexion, dont `apply` la reprend.
+        self.active_save = None;
     }
 
     /// Tue (ou fait oublier, s'il est sorti) le terminal `id`, sans attendre.
@@ -2965,6 +2971,132 @@ mod pane_tests {
         s.cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
         s.cx.run_until_parked();
         assert!(writes().is_empty(), "pas une seconde fois");
+    }
+
+    /// Trois panneaux (`b` actif, focalisé), focus qui suit la souris, écrivain de test : ses
+    /// écritures arrivent sur le canal rendu.
+    fn hover_setup(
+        cx: &mut TestAppContext,
+    ) -> (
+        Setup<'_>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tempfile::TempDir,
+    ) {
+        let files = tempfile::tempdir().unwrap();
+        let file = files.path().join("settings.json");
+        std::fs::write(&file, r#"{"terminal":{"focus_follows_mouse":true}}"#).unwrap();
+        let mut s = setup(cx, Some(file));
+        let tree = layout::parse(THREE).unwrap().unwrap();
+        let (tx, rx) = unbounded_channel();
+        s.ends = s.ws.update_in(s.cx, |ws, window, cx| {
+            let ends = ws.show_offline(tree, window, cx);
+            ws.focus_active(window, cx);
+            ws.writer = Some((tx, Task::ready(Ok(())), Task::ready(())));
+            ends
+        });
+        s.cx.update(|window, _| window.activate_window());
+        s.cx.run_until_parked();
+        assert!(s.focused("b"));
+        (s, rx, files)
+    }
+
+    const THREE: &str = r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true},{"terminal":"c"}]}"#;
+
+    fn alive(ids: &[&str]) -> Vec<v1::TerminalInfo> {
+        ids.iter()
+            .map(|id| v1::TerminalInfo {
+                terminal_id: (*id).into(),
+                pid: 42,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    impl Setup<'_> {
+        fn apply(&mut self, json: &str, list: &[v1::TerminalInfo]) {
+            self.ws.update_in(self.cx, |ws, window, cx| {
+                ws.apply(json, list, false, window, cx)
+            });
+            self.cx.run_until_parked();
+        }
+    }
+
+    /// Disposition d'un autre client reçue pendant le délai : sa structure (scission, ordre,
+    /// tailles, panneau retiré) reste ; seul le panneau survolé y devient actif, écrit une fois.
+    #[gpui::test]
+    fn hover_save_keeps_foreign_layout(cx: &mut TestAppContext) {
+        let (mut s, mut rx, _files) = hover_setup(cx);
+        s.hover("a", None);
+        s.cx.run_until_parked();
+        assert_eq!(s.active().as_deref(), Some("a"));
+        let foreign = r#"{"split":"v","children":[{"terminal":"c","active":true},{"terminal":"a"}],"sizes":[100.0,300.0]}"#;
+        s.apply(foreign, &alive(&["a", "c"]));
+        let expected = layout::parse(
+            r#"{"split":"v","children":[{"terminal":"c"},{"terminal":"a","active":true}],"sizes":[100.0,300.0]}"#,
+        )
+        .unwrap();
+        let tree = s.ws.read_with(s.cx, |ws, _| ws.tree.clone());
+        assert_eq!(
+            tree, expected,
+            "structure de l'autre client, panneau survolé actif"
+        );
+        assert!(s.focused("a"));
+        let written = drain(&mut rx);
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(layout::parse(&written[0]).unwrap(), expected);
+        s.cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        s.cx.run_until_parked();
+        assert!(drain(&mut rx).is_empty(), "pas une seconde fois");
+    }
+
+    /// Relecture plus ancienne que la version connue (`load` rend alors notre arbre) pendant le
+    /// délai : rien n'est perdu, l'écriture part au terme du délai.
+    #[gpui::test]
+    fn hover_save_survives_stale_reload(cx: &mut TestAppContext) {
+        let (mut s, mut rx, _files) = hover_setup(cx);
+        s.hover("a", None);
+        s.cx.run_until_parked();
+        let ours = s.ws.read_with(s.cx, |ws, _| ws.json());
+        s.apply(&ours, &alive(&["a", "b", "c"]));
+        assert!(drain(&mut rx).is_empty());
+        s.cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        s.cx.run_until_parked();
+        let written = drain(&mut rx);
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(
+            layout::parse(&written[0]).unwrap().unwrap().active(),
+            Some("a")
+        );
+    }
+
+    /// Délai écoulé pendant une coupure : le changement attend la reconnexion, dont le chargement
+    /// l'écrit au lieu de rendre l'ancien panneau actif.
+    #[gpui::test]
+    fn hover_save_survives_disconnect(cx: &mut TestAppContext) {
+        let (mut s, mut rx, _files) = hover_setup(cx);
+        s.hover("a", None);
+        s.cx.run_until_parked();
+        s.ws.update(s.cx, |ws, cx| ws.disconnected(cx));
+        s.cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        s.cx.run_until_parked();
+        assert!(drain(&mut rx).is_empty());
+        let (tx, mut rx) = unbounded_channel();
+        s.ws.update(s.cx, |ws, _| {
+            ws.writer = Some((tx, Task::ready(Ok(())), Task::ready(())))
+        });
+        s.apply(THREE, &alive(&["a", "b", "c"]));
+        assert_eq!(s.active().as_deref(), Some("a"));
+        assert!(s.focused("a"));
+        let written = drain(&mut rx);
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(
+            layout::parse(&written[0]).unwrap().unwrap().active(),
+            Some("a")
+        );
     }
 
     /// Sonnerie : bord du panneau à la couleur d'accent pendant 1,5 s, sans changer la grille.
