@@ -503,6 +503,12 @@ async fn handle(
     use response::Result::{Error, Ok as Done};
     let terminals = &state.terminals;
     let ok = |r: Result<(), v1::Error>| r.map_or_else(Error, |()| Done(v1::Empty {}));
+    // Après la restauration, comme les requêtes de terminaux qui l'attendent dans `terminals`.
+    if let Some(Method::LayoutGet(_) | Method::LayoutSet(_) | Method::TerminalRelaunch(_)) =
+        request.method
+    {
+        terminals.wait_restored().await;
+    }
     let result = match request.method {
         Some(Method::GetStatus(_)) => response::Result::Status(status(&state)),
         Some(Method::TerminalCreate(create)) => terminals

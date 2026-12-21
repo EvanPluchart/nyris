@@ -1374,3 +1374,16 @@ async fn create_over_limit_refused() {
         conn.terminal_kill(&id).await.unwrap();
     }
 }
+
+/// Le pty-host tient son journal à côté de celui du démon : `logs/pty-host.log.AAAA-MM-JJ`, ouvert
+/// avant qu'il écoute.
+#[tokio::test]
+async fn pty_host_writes_its_log() {
+    let home = Home::new().await;
+    let logs: Vec<String> = std::fs::read_dir(&home.paths.logs_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("pty-host.log."))
+        .collect();
+    assert_eq!(logs.len(), 1, "{logs:?}");
+}

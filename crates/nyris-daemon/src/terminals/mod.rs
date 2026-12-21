@@ -129,6 +129,10 @@ pub(crate) struct Terminals {
     login_env: watch::Receiver<LoginEnv>,
     /// `LOGIN_ENV_TIMEOUT` après le démarrage du démon.
     login_deadline: tokio::time::Instant,
+    /// Vrai une fois les terminaux connus restaurés (`restore`) : les requêtes qui lisent ou changent
+    /// les terminaux ou la disposition l'attendent (`wait_restored`), sans quoi un client verrait une
+    /// liste partielle et retirerait de sa disposition les terminaux pas encore restaurés.
+    restored: watch::Sender<bool>,
 }
 
 /// Création comptée dans le plafond jusqu'à son inscription dans la carte, ou son échec.
@@ -211,8 +215,9 @@ fn home_dir() -> String {
     std::env::var(var).unwrap_or_default()
 }
 
-/// Restaure les terminaux connus, puis démarre la connexion au pty-host. La tâche rendue tient la
-/// connexion : l'interrompre la ferme (jamais le pty-host).
+/// Restaure les terminaux connus (hors des workers, voir `Terminals::restore`), puis démarre la
+/// connexion au pty-host, dans la tâche rendue. Elle tient la connexion : l'interrompre la ferme
+/// (jamais le pty-host).
 pub(crate) fn start(
     paths: Paths,
     bin: PathBuf,
@@ -271,6 +276,7 @@ pub(crate) fn start(
         settings: paths.settings_path(),
         login_env: login,
         login_deadline: tokio::time::Instant::now() + LOGIN_ENV_TIMEOUT,
+        restored: watch::Sender::new(false),
     });
     // Terminaux tués à la demande, oubliés une fois leur sortie accusée (`session::acks`).
     let weak = Arc::downgrade(&terminals);
@@ -282,8 +288,14 @@ pub(crate) fn start(
             terminals.forget(&id);
         }
     });
-    terminals.restore_all();
-    let supervisor = tokio::spawn(supervise(paths, bin, alive, host_tx, terminals.clone()));
+    // La connexion au pty-host après la restauration : la réconciliation de `List` lit la carte.
+    let supervisor = tokio::spawn({
+        let terminals = terminals.clone();
+        async move {
+            terminals.clone().restore(|| {}).await;
+            supervise(paths, bin, alive, host_tx, terminals).await;
+        }
+    });
     (terminals, supervisor)
 }
 
@@ -449,10 +461,31 @@ impl Terminals {
         }
     }
 
+    /// `restore_all` hors des workers Tokio (M5), qui servent les connexions pendant ce temps (`GetStatus`
+    /// répond aussitôt), puis ouvre `restored`, même après une panique : jamais de requête en attente
+    /// pour toujours. `hold` passe avant la restauration, sur le même thread (tests).
+    async fn restore(self: Arc<Self>, hold: impl FnOnce() + Send + 'static) {
+        let terminals = self.clone();
+        let restored = tokio::task::spawn_blocking(move || {
+            hold();
+            terminals.restore_all();
+        })
+        .await;
+        if let Err(e) = restored {
+            tracing::error!(error = %e, "restauration interrompue");
+        }
+        self.restored.send_replace(true);
+    }
+
+    /// Attend la fin de la restauration (`restore`).
+    pub(crate) async fn wait_restored(&self) {
+        let _ = self.restored.subscribe().wait_for(|done| *done).await;
+    }
+
     /// Terminaux connus en base : les sortis sont oubliés (ligne et dossier), les autres restaurés
     /// depuis leur point de reprise et leur journal, en attente de la réponse à `List`.
-    // ponytail: restauration en série au démarrage, avant de servir ; en parallèle si le nombre de
-    // terminaux la rend lente.
+    // ponytail: restauration en série, requêtes de terminaux en attente jusqu'au bout ; en parallèle
+    // si le nombre de terminaux la rend lente.
     fn restore_all(&self) {
         let Some(p) = &self.persist else { return };
         let rows = match p.db().terminals() {
@@ -884,7 +917,9 @@ impl Terminals {
         req: v1::TerminalCreate,
     ) -> Result<String, v1::Error> {
         // Attentes d'abord : rien n'est encore créé si le demandeur part pendant l'une d'elles.
-        // Ensemble : 5 s, 10 s au pire (connexion tombée pendant l'attente), le délai du CLI.
+        // Restauration finie : le plafond compte les terminaux restaurés. Ensuite, ensemble : 5 s,
+        // 10 s au pire (connexion tombée pendant l'attente), le délai du CLI.
+        self.wait_restored().await;
         let ((argv, env), client) = tokio::join!(self.command(req.argv, req.env), self.wait_host());
         client?;
         // Connexion du moment : celle d'avant l'attente a pu tomber entre-temps.
@@ -962,6 +997,7 @@ impl Terminals {
     /// Terminaux connus. Le dossier courant de ceux sans OSC 7 (intégration absente ou désactivée) est
     /// d'abord relu par l'inspection du pty-host, s'il l'annonce.
     pub(crate) async fn list(&self) -> Vec<v1::TerminalInfo> {
+        self.wait_restored().await;
         let _ = timeout(INSPECT_WAIT, self.inspect_cwds()).await;
         let mut items: Vec<v1::TerminalInfo> = self
             .map()
@@ -1026,6 +1062,7 @@ impl Terminals {
         conn: &ConnHandle,
         req: v1::TerminalAttach,
     ) -> Result<u64, v1::Error> {
+        self.wait_restored().await;
         let term = self
             .get(&req.terminal_id)
             .ok_or_else(|| not_found(&req.terminal_id))?;
@@ -1186,6 +1223,7 @@ impl Terminals {
         &self,
         req: v1::TerminalSearch,
     ) -> Result<v1::SearchResult, v1::Error> {
+        self.wait_restored().await;
         let id = &req.terminal_id;
         let term = self.get(id).ok_or_else(|| not_found(id))?;
         // Compilé ici : un motif coûteux ou invalide n'atteint jamais le thread de l'émulateur.
@@ -1195,6 +1233,7 @@ impl Terminals {
 
     /// Un programme tourne-t-il dans le terminal (voir `TerminalProbe`) ?
     pub(crate) async fn probe(&self, id: &str) -> Result<v1::ProbeState, v1::Error> {
+        self.wait_restored().await;
         let term = self.get(id).ok_or_else(|| not_found(id))?;
         let (pid, phase) = {
             let meta = term.meta();
@@ -1232,6 +1271,7 @@ impl Terminals {
     }
 
     pub(crate) async fn kill(&self, req: v1::TerminalKill) -> Result<(), v1::Error> {
+        self.wait_restored().await;
         let id = &req.terminal_id;
         let term = self.get(id).ok_or_else(|| not_found(id))?;
         // Noté avant le signal : sa sortie, une fois accusée, l'oubliera (`session::acks`). Déjà
@@ -1468,6 +1508,7 @@ mod tests {
             settings: PathBuf::new(),
             login_env: watch::channel(LoginEnv::Failed).1,
             login_deadline: tokio::time::Instant::now(),
+            restored: watch::Sender::new(true),
         };
         (terminals, host_tx)
     }
@@ -2275,6 +2316,78 @@ mod tests {
             terminals.probe("absent").await.unwrap_err().code,
             "not_found"
         );
+    }
+
+    /// Restauration lancée comme au démarrage (`start`), retenue jusqu'à `release` : rend les
+    /// terminaux, un signal de la restauration retenue, l'ordre de reprise, et (à la fin) si la reprise
+    /// est venue du test plutôt que du délai de garde.
+    fn held_restore(
+        home: &std::path::Path,
+    ) -> (
+        Arc<Terminals>,
+        String,
+        oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        JoinHandle<bool>,
+    ) {
+        let (terminals, db, dir) = persisted(home);
+        let id = seed(&db, &dir, b"x");
+        terminals.restored.send_replace(false);
+        let terminals = Arc::new(terminals);
+        let (held_tx, held) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let (by_test_tx, by_test) = oneshot::channel();
+        let restoring = tokio::spawn(terminals.clone().restore(move || {
+            let _ = held_tx.send(());
+            // Garde : une restauration qui bloquerait le seul worker du test échoue au lieu de pendre.
+            let _ = by_test_tx.send(released.recv_timeout(WAIT).is_ok());
+        }));
+        let done = tokio::spawn(async move {
+            restoring.await.unwrap();
+            by_test.await.unwrap()
+        });
+        (terminals, id, held, release, done)
+    }
+
+    /// `TerminalList` attend la fin de la restauration : jamais de liste partielle, d'où un client
+    /// retirerait de sa disposition les terminaux pas encore restaurés (F2).
+    #[tokio::test]
+    async fn list_waits_for_restore() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, id, held, release, done) = held_restore(home.path());
+        held.await.unwrap();
+        // Délai nul : `list` sondée une fois, prête seulement si elle n'attend pas.
+        assert!(
+            timeout(Duration::ZERO, terminals.list()).await.is_err(),
+            "liste rendue pendant la restauration"
+        );
+        let _ = release.send(());
+        let ids: Vec<String> = terminals
+            .list()
+            .await
+            .into_iter()
+            .map(|t| t.terminal_id)
+            .collect();
+        assert_eq!(ids, [id]);
+        assert!(done.await.unwrap(), "restauration reprise par le délai");
+    }
+
+    /// Pendant une restauration retenue, les workers Tokio servent les autres tâches : `GetStatus`
+    /// (qui ne lit pas les terminaux) répond (M5). Runtime à un seul worker : une restauration faite
+    /// dessus bloquerait tout jusqu'au délai de garde.
+    #[tokio::test]
+    async fn status_answers_during_restore() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, id, held, release, done) = held_restore(home.path());
+        held.await.unwrap();
+        let status = tokio::spawn(async { "statut" });
+        assert_eq!(status.await.unwrap(), "statut");
+        assert!(!*terminals.restored.borrow(), "barrière ouverte trop tôt");
+        assert!(terminals.get(&id).is_none());
+        let _ = release.send(());
+        assert!(done.await.unwrap(), "restauration reprise par le délai");
+        assert!(*terminals.restored.borrow());
+        assert!(terminals.get(&id).is_some());
     }
 
     /// Sortie tronquée (début sorti de l'historique) : toujours marquée tronquée après un redémarrage.

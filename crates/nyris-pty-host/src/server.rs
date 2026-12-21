@@ -89,6 +89,7 @@ pub async fn run(paths: Paths, idle: Duration) -> Result<(), HostError> {
         }
         Err(e) => return Err(e),
     };
+    tracing::info!(pid = std::process::id(), ?endpoint, "pty-host prêt");
     let host = Arc::new(Host::default());
     let slot = Arc::new(Semaphore::new(1));
     let mut idle_since = Some(Instant::now());
@@ -153,6 +154,7 @@ async fn connection(
         None
     };
     if let Some(refused) = refused {
+        tracing::warn!(code = refused.code, "client refusé");
         let _ = write_frame(
             &mut writer,
             &response(0, host_response::Result::Err(refused)),
@@ -172,6 +174,7 @@ async fn connection(
         token: vec![],
     })));
     let sessions: Vec<_> = host.sessions().values().cloned().collect();
+    tracing::info!(ptys = sessions.len(), "client attaché");
     for session in sessions {
         session.attach(&tx);
     }
@@ -208,6 +211,7 @@ async fn connection(
         }
     }
     // Le client est parti : les octets restent gardés pour le suivant.
+    tracing::info!("client parti");
     writer.abort();
 }
 
@@ -224,7 +228,9 @@ fn handle(
             if host.sessions().contains_key(&spawn.pty_id) {
                 return Err(err("exists", format!("PTY {} déjà présent", spawn.pty_id)));
             }
-            let session = session::spawn(&spawn)?;
+            let session = session::spawn(&spawn).inspect_err(|e| {
+                tracing::warn!(pty_id = spawn.pty_id, code = e.code, "PTY non lancé")
+            })?;
             let pid = session.info().pid;
             host.sessions().insert(spawn.pty_id, session.clone());
             // `SpawnOk` avant le premier `Data`.
