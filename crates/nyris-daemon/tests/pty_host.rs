@@ -298,6 +298,79 @@ mod real {
             assert!(tail.contains(&format!("FIN-{id}")), "{tail:?}");
         }
     }
+
+    /// Un PTY qui inonde ne retient pas l'écho d'un autre (écrivain équitable) : `pty-a` a 4 Mio en
+    /// file chez l'hôte quand `pty-b` répond ; la réponse de `pty-b` passe avant ce stock, derrière
+    /// au plus le tampon du socket et une trame de 64 Kio par PTY actif. Compté en octets, sans délai.
+    #[tokio::test]
+    async fn flooding_pty_never_holds_back_another_ptys_output() {
+        let (dir, paths) = home();
+        let _host = common::launch_host(&paths).await;
+        let token = token::read(&paths.pty_host_token_path()).unwrap();
+        let mut s = authed(&paths, &token).await;
+        let a_full = dir.path().join("a-full");
+        let b_said = dir.path().join("b-said");
+        let scripts = [
+            (
+                "pty-b",
+                format!("read x; echo MARK-B; touch '{}'", b_said.display()),
+            ),
+            (
+                "pty-a",
+                format!(
+                    "head -c 4194304 /dev/zero; touch '{}'; cat",
+                    a_full.display()
+                ),
+            ),
+        ];
+        for (n, (id, script)) in scripts.into_iter().enumerate() {
+            let spawn = v1::Spawn {
+                pty_id: id.into(),
+                argv: vec!["sh".into(), "-c".into(), script],
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            };
+            let result = request(&mut s, n as u64 + 1, Method::Spawn(spawn)).await;
+            assert!(
+                matches!(result, host_response::Result::Spawned(_)),
+                "{result:?}"
+            );
+        }
+        // Plus rien n'est lu : le stock de `pty-a` s'accumule chez l'hôte, puis `pty-b` répond.
+        let until = |path: PathBuf, what: &'static str| async move {
+            let deadline = Instant::now() + common::GUARD;
+            while !path.exists() {
+                assert!(Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        until(a_full, "pty-a n'a pas fini d'écrire").await;
+        let write = v1::Write {
+            pty_id: "pty-b".into(),
+            data: b"\n".to_vec(),
+        };
+        let request = HostRequest {
+            id: 3,
+            method: Some(Method::Write(write)),
+        };
+        send(&mut s, Kind::Request(request)).await;
+        until(b_said, "pty-b n'a pas répondu").await;
+
+        let (mut before, mut b) = (0usize, Vec::new());
+        while !String::from_utf8_lossy(&b).contains("MARK-B") {
+            match next(&mut s, Duration::from_secs(5)).await {
+                Some(Kind::Data(d)) if d.pty_id == "pty-a" => before += d.data.len(),
+                Some(Kind::Data(d)) => b.extend_from_slice(&d.data),
+                Some(Kind::Response(_)) => {}
+                other => panic!("Data ou réponse attendue : {other:?}"),
+            }
+        }
+        assert!(
+            before < 1024 * 1024,
+            "{before} octets de pty-a avant la réponse de pty-b"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

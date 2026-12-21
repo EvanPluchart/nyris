@@ -6,7 +6,7 @@
 //! n'ait lu la fin de l'ancienne). Une connexion qui ne s'authentifie pas ne
 //! prend jamais la place.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -22,7 +22,7 @@ use tokio::io::{AsyncWrite, WriteHalf};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::session::{self, Outbox, Session, err};
+use crate::session::{self, CHUNK, Outbox, Session, err};
 
 /// Capacités annoncées dans le `HostHello` de l'hôte. Pas d'inspection sous
 /// Windows ; l'arbre de processus y est le job de l'enfant, les scripts
@@ -270,13 +270,201 @@ fn handle(
     }
 }
 
+/// Écrit les trames de la connexion, équitablement : un PTY qui inonde ne retient ni les réponses ni
+/// les octets des autres PTY. Avant chaque trame, la boîte est vidée dans [`Fair`].
 async fn write_loop<W: AsyncWrite + Unpin>(
     mut w: WriteHalf<W>,
     mut rx: mpsc::UnboundedReceiver<PtyHostFrame>,
 ) {
-    while let Some(frame) = rx.recv().await {
+    let mut fair = Fair::default();
+    loop {
+        while let Ok(frame) = rx.try_recv() {
+            fair.push(frame);
+        }
+        let frame = match fair.next() {
+            Some(frame) => frame,
+            None => match rx.recv().await {
+                Some(frame) => frame,
+                None => return,
+            },
+        };
         if write_frame(&mut w, &frame).await.is_err() {
             return;
         }
+    }
+}
+
+/// Ordre d'écriture : le contrôle (`HostHello`, réponses, `Pong`) d'abord, puis chaque PTY à son
+/// tour, une trame chacun, ses `Data` contigus fusionnés jusqu'à [`CHUNK`]. L'ordre d'un PTY est
+/// gardé (`Data` puis `Exit`) ; `SpawnOk`, envoyé avant `attach`, précède ses premiers `Data`.
+/// Mémoire : les trames de la boîte, déplacées sans copie supplémentaire (borne de [`Outbox`]).
+#[derive(Default)]
+struct Fair {
+    control: VecDeque<PtyHostFrame>,
+    /// PTY ayant des trames en attente, dans l'ordre de leur tour.
+    // ponytail: recherche linéaire, le démon plafonne le nombre de PTY (`terminal_limit`).
+    ptys: VecDeque<(String, VecDeque<PtyHostFrame>)>,
+}
+
+impl Fair {
+    fn push(&mut self, frame: PtyHostFrame) {
+        let pty = match &frame.kind {
+            Some(Kind::Data(d)) => &d.pty_id,
+            Some(Kind::Exit(e)) => &e.pty_id,
+            _ => return self.control.push_back(frame),
+        };
+        match self.ptys.iter_mut().find(|(id, _)| id == pty) {
+            Some((_, queue)) => queue.push_back(frame),
+            None => self.ptys.push_back((pty.clone(), VecDeque::from([frame]))),
+        }
+    }
+
+    fn next(&mut self) -> Option<PtyHostFrame> {
+        if let Some(frame) = self.control.pop_front() {
+            return Some(frame);
+        }
+        let (id, mut queue) = self.ptys.pop_front()?;
+        let mut frame = queue.pop_front()?;
+        if let Some(Kind::Data(d)) = &mut frame.kind {
+            while let Some(PtyHostFrame {
+                kind: Some(Kind::Data(n)),
+            }) = queue.front()
+                && n.offset == d.offset + d.data.len() as u64
+                && d.data.len() + n.data.len() <= CHUNK
+            {
+                if let Some(PtyHostFrame {
+                    kind: Some(Kind::Data(n)),
+                }) = queue.pop_front()
+                {
+                    d.data.extend(n.data);
+                }
+            }
+        }
+        if !queue.is_empty() {
+            self.ptys.push_back((id, queue));
+        }
+        Some(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(pty: &str, offset: u64, len: usize) -> PtyHostFrame {
+        frame(Kind::Data(v1::Data {
+            pty_id: pty.into(),
+            offset,
+            data: vec![b'x'; len],
+        }))
+    }
+
+    fn exit(pty: &str) -> PtyHostFrame {
+        frame(Kind::Exit(v1::Exit {
+            pty_id: pty.into(),
+            code: 0,
+            signal: 0,
+        }))
+    }
+
+    fn done(id: u64) -> PtyHostFrame {
+        response(id, host_response::Result::Done(v1::Done {}))
+    }
+
+    /// `(pty, offset, len)` pour `Data`, `(pty, 0, usize::MAX)` pour `Exit`, `("", id, 0)` sinon.
+    fn drain(fair: &mut Fair) -> Vec<(String, u64, usize)> {
+        std::iter::from_fn(|| fair.next())
+            .map(|f| match f.kind.unwrap() {
+                Kind::Data(d) => (d.pty_id, d.offset, d.data.len()),
+                Kind::Exit(e) => (e.pty_id, 0, usize::MAX),
+                Kind::Response(r) => (String::new(), r.id, 0),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn fair(frames: Vec<PtyHostFrame>) -> Fair {
+        let mut fair = Fair::default();
+        frames.into_iter().for_each(|f| fair.push(f));
+        fair
+    }
+
+    #[test]
+    fn control_never_waits_behind_data() {
+        let mut fair = fair(vec![
+            data("a", 0, CHUNK),
+            data("a", CHUNK as u64, CHUNK),
+            done(7),
+            data("b", 0, 1),
+            done(8),
+        ]);
+        let order = drain(&mut fair);
+        assert_eq!(order[..2], [(String::new(), 7, 0), (String::new(), 8, 0)]);
+    }
+
+    #[test]
+    fn spawn_ok_precedes_first_data() {
+        // `handle` : `SpawnOk` dans la boîte, puis `attach` du PTY.
+        let spawned = response(1, host_response::Result::Spawned(v1::SpawnOk { pid: 9 }));
+        let mut fair = fair(vec![data("a", 0, 10), spawned, data("b", 0, 3)]);
+        let order = drain(&mut fair);
+        let first_b = order.iter().position(|(p, ..)| p == "b").unwrap();
+        assert_eq!(order[0], (String::new(), 1, 0));
+        assert!(first_b > 0);
+    }
+
+    #[test]
+    fn exit_never_overtakes_its_data() {
+        let mut fair = fair(vec![
+            data("a", 0, 10),
+            data("a", 10, 10),
+            exit("a"),
+            data("b", 0, 5),
+            exit("b"),
+        ]);
+        assert_eq!(
+            drain(&mut fair),
+            [
+                ("a".into(), 0, 20),
+                ("b".into(), 0, 5),
+                ("a".into(), 0, usize::MAX),
+                ("b".into(), 0, usize::MAX),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalescing_stays_within_one_pty_and_one_chunk() {
+        let half = (CHUNK / 2) as u64;
+        let mut fair = fair(vec![
+            data("a", 0, CHUNK / 2),
+            data("b", 0, 1),
+            data("a", half, CHUNK / 2),
+            data("a", 2 * half, 1),
+            data("b", 1, 1),
+            // Non contigu : jamais fusionné.
+            data("b", 5, 1),
+        ]);
+        assert_eq!(
+            drain(&mut fair),
+            [
+                ("a".into(), 0, CHUNK),
+                ("b".into(), 0, 2),
+                ("a".into(), 2 * half, 1),
+                ("b".into(), 5, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn quiet_pty_waits_one_frame_per_busy_pty() {
+        let mut frames: Vec<_> = (0..100)
+            .map(|n| data("a", n * CHUNK as u64, CHUNK))
+            .collect();
+        frames.push(data("b", 0, 4));
+        let mut fair = fair(frames);
+        let order = drain(&mut fair);
+        assert_eq!(order[1], ("b".into(), 0, 4));
+        assert_eq!(order.len(), 101);
     }
 }

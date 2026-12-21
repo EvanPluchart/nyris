@@ -21,11 +21,13 @@ use crate::retention::Retention;
 /// (`terminal_limit`, M9). Jamais d'attente ici : un client qui ne lit plus
 /// n'arrête pas la lecture des PTY (sous le verrou de la session, depuis leurs
 /// threads). Une borne en trames bouclerait à la reconnexion : la relecture
-/// (`attach`) remplit la boîte avant que `write_loop` ne la vide.
+/// (`attach`) remplit la boîte avant que `write_loop` ne la vide. `write_loop` vide la boîte dans ses
+/// propres files (une de contrôle, une par PTY) avant chaque trame : les mêmes trames, au plus
+/// fusionnées, donc la même borne.
 pub type Outbox = UnboundedSender<PtyHostFrame>;
 
-/// Taille des lectures et des trames `Data`.
-const CHUNK: usize = 64 * 1024;
+/// Taille des lectures et des trames `Data`, fusionnées comprises.
+pub const CHUNK: usize = 64 * 1024;
 
 pub fn err(code: &str, message: impl Into<String>) -> v1::Err {
     v1::Err {
