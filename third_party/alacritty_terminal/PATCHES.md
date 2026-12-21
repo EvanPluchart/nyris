@@ -103,32 +103,6 @@ au bloc d'accesseurs, toutes marquées `nyris-patch`.
   (bits de `KeyboardModes`), rendues à la restauration avec le mode courant recalculé depuis le haut de la
   pile, comme `swap_alt`.
 
-Sauts de ligne de ConPTY (J2c2 tâche 5), 8 lignes ajoutées dans `src/term/mod.rs`, toutes marquées
-`nyris-patch` : un champ de `Config` et sa valeur par défaut, un champ de `Term` et son initialisation, deux
-lignes dans `carriage_return` et deux dans `linefeed`.
-
-```rust
-    crlf_join: Option<Line>, // nyris-patch: line of a `\r` at a full line, until the next linefeed
-    pub join_crlf_at_margin: bool, // nyris-patch: ConPTY `\r\n` at a full line = soft wrap
-            join_crlf_at_margin: false, // nyris-patch
-            crlf_join: None, // nyris-patch
-        let at_margin = self.config.join_crlf_at_margin && self.grid.cursor.input_needs_wrap && self.mode.contains(TermMode::LINE_WRAP); // nyris-patch
-        self.crlf_join = at_margin.then_some(self.grid.cursor.point.line); // nyris-patch
-        let cursor = self.grid.cursor.point; // nyris-patch
-        if self.crlf_join.take() == Some(cursor.line) && cursor.column == 0 { let last = Column(self.columns() - 1); self.grid[cursor.line][last].flags.insert(Flags::WRAPLINE); } // nyris-patch
-```
-
-ConPTY repeint une ligne plus longue que l'écran en la coupant par `\r\n` à la marge : sans correctif, la
-ligne logique est cassée en deux (copie, recherche, liens, redimensionnement). `Config.join_crlf_at_margin`
-(faux par défaut, posé par le démon pour les terminaux Windows seulement) : un `\r` reçu quand la ligne est
-pleine et le retour à la ligne en attente (`input_needs_wrap`, retour automatique actif) note sa ligne ; le
-saut de ligne qui suit (LF, VT, FF), curseur toujours sur cette ligne en colonne 0, marque sa dernière
-cellule `WRAPLINE` avant de descendre ou de faire défiler, comme un retour automatique. Tout autre `\r`, ou
-tout saut de ligne, efface la note ; ailleurs, `\r\n` reste une coupure dure. La note n'est pas dans
-l'instantané : un point de reprise pris entre le `\r` et le `\n` restaure une coupure dure (une ligne).
-Limite connue : la note survit aux déplacements et défilements entre le `\r` et le `\n` (CUP revenu en
-colonne 0 de la même ligne, `CSI S`/`CSI T`, changement d'écran) ; ConPTY n'émet pas ces suites-là.
-
 Montée de version : recopier la nouvelle version publiée, réappliquer ces lignes (`grep nyris-patch`),
 changer l'épinglage `=0.26.0` du `Cargo.toml` racine, puis `cargo test -p nyris-term`.
 

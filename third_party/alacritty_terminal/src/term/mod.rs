@@ -328,7 +328,6 @@ pub struct Term<T> {
 
     /// Config directly for the terminal.
     config: Config,
-    crlf_join: Option<Line>, // nyris-patch: line of a `\r` at a full line, until the next linefeed
 }
 
 /// Configuration options for the [`Term`].
@@ -353,7 +352,6 @@ pub struct Config {
 
     /// OSC52 support mode.
     pub osc52: Osc52,
-    pub join_crlf_at_margin: bool, // nyris-patch: ConPTY `\r\n` at a full line = soft wrap
 }
 
 impl Default for Config {
@@ -365,7 +363,6 @@ impl Default for Config {
             vi_mode_cursor_style: Default::default(),
             kitty_keyboard: Default::default(),
             osc52: Default::default(),
-            join_crlf_at_margin: false, // nyris-patch
         }
     }
 }
@@ -445,7 +442,6 @@ impl<T> Term<T> {
             selection: Default::default(),
             title: Default::default(),
             mode: Default::default(),
-            crlf_join: None, // nyris-patch
         }
     }
 
@@ -1437,8 +1433,6 @@ impl<T: EventListener> Handler for Term<T> {
         let new_col = 0;
         let line = self.grid.cursor.point.line.0 as usize;
         self.damage.damage_line(line, new_col, self.grid.cursor.point.column.0);
-        let at_margin = self.config.join_crlf_at_margin && self.grid.cursor.input_needs_wrap && self.mode.contains(TermMode::LINE_WRAP); // nyris-patch
-        self.crlf_join = at_margin.then_some(self.grid.cursor.point.line); // nyris-patch
         self.grid.cursor.point.column = Column(new_col);
         self.grid.cursor.input_needs_wrap = false;
     }
@@ -1447,8 +1441,6 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn linefeed(&mut self) {
         trace!("Linefeed");
-        let cursor = self.grid.cursor.point; // nyris-patch
-        if self.crlf_join.take() == Some(cursor.line) && cursor.column == 0 { let last = Column(self.columns() - 1); self.grid[cursor.line][last].flags.insert(Flags::WRAPLINE); } // nyris-patch
         let next = self.grid.cursor.point.line + 1;
         if next == self.scroll_region.end {
             self.scroll_up(1);

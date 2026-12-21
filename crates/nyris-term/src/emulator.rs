@@ -32,9 +32,6 @@ pub struct EmulatorOptions {
     pub scrollback: usize,
     /// Écritures OSC 52 dans le presse-papiers acceptées (les lectures ne sont jamais servies).
     pub allow_osc52: bool,
-    /// `\r\n` reçu sur une ligne pleine, retour à la ligne en attente : rangée repliée, pas coupée.
-    /// ConPTY coupe ainsi les lignes longues qu'il repeint ; vrai pour ses terminaux seulement.
-    pub join_crlf_at_margin: bool,
 }
 
 impl Default for EmulatorOptions {
@@ -42,7 +39,6 @@ impl Default for EmulatorOptions {
         EmulatorOptions {
             scrollback: DEFAULT_SCROLLBACK,
             allow_osc52: true,
-            join_crlf_at_margin: false,
         }
     }
 }
@@ -160,7 +156,6 @@ impl Emulator {
             // Protocole clavier kitty : `CSI > u`, `CSI < u`, `CSI = u`, `CSI ? u` servis ; l'app
             // encode les touches d'après les bits du mode (`nyris_protocol::term::modes`).
             kitty_keyboard: true,
-            join_crlf_at_margin: opts.join_crlf_at_margin,
             ..Config::default()
         };
         Emulator {
@@ -455,15 +450,11 @@ mod tests {
         let off = EmulatorOptions {
             scrollback: 7,
             allow_osc52: false,
-            join_crlf_at_margin: true,
         };
         let mut emu = Emulator::restore_with_options(&snapshot, &off);
         assert_eq!(emu.scrollback_limit(), 7);
         emu.feed(b"\x1b]52;c;aGVsbG8=\x07");
         assert_eq!(emu.take_clipboard(), None);
-        emu.feed(&[b'a'; 80]);
-        emu.feed(b"\r\nb");
-        assert!(emu.visible_rows()[0].wrapped);
         assert_eq!(EmulatorOptions::default().scrollback, DEFAULT_SCROLLBACK);
     }
 

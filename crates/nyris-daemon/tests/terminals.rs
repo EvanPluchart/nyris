@@ -1573,8 +1573,9 @@ async fn configured_shell_runs_with_args() {
     conn.terminal_kill(&id).await.unwrap();
 }
 
-/// Fins de ligne de ConPTY, à 80 colonnes, `join_crlf_at_margin` actif (tout terminal Windows) : ce que
-/// le vrai pseudo-console envoie décide si le recollage reste. Un échec imprime l'écran (lignes logiques,
+/// Fins de ligne de ConPTY, à 80 colonnes, vues par l'émulateur du démon sans correctif : une ligne
+/// longue reste entière, une ligne pleine suivie d'une vraie fin de ligne reste coupée (le recollage des
+/// `\r\n` à la marge, essayé en J2c2 tâche 5, la fusionnait). Un échec imprime l'écran (lignes logiques,
 /// puis chaque rangée avec son drapeau de repli).
 #[cfg(windows)]
 mod conpty_lines {
