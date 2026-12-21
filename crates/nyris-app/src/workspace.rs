@@ -239,13 +239,17 @@ impl Workspace {
                 None
             }
             Kind::LayoutChanged(changed) => {
-                // Même notre écho : la version suit, avant la réponse de l'écrivain.
-                self.version.fetch_max(changed.version, Ordering::SeqCst);
                 if own_echo(&mut lock(&self.written), &changed.tree_json)
                     || changed.tree_json == self.json()
                 {
+                    // Notre écho, ou notre arbre : sa version est la nôtre, même avant la réponse
+                    // de l'écrivain.
+                    self.version.fetch_max(changed.version, Ordering::SeqCst);
                     return None;
                 }
+                // Venue d'ailleurs : sa version n'est adoptée qu'avec l'arbre, par `load` juste
+                // avant `apply` ; d'ici là, une écriture de l'app se fonde sur l'ancienne et est
+                // refusée au lieu d'écraser cet arbre.
                 let layout = v1::Layout {
                     tree_json: changed.tree_json,
                     version: changed.version,
@@ -1548,6 +1552,60 @@ mod tests {
         h.type_in(&a, b"echo vi\"\"vant\r");
         wait(&mut h, "le shell répond", |h| {
             h.text(&a).iter().any(|l| l.ends_with("vivant"))
+        });
+    }
+
+    /// `LayoutChanged` d'ailleurs reçu, son accord pas encore fait : une écriture de l'app dans
+    /// l'intervalle se fonde toujours sur la version d'avant, refusée, au lieu d'écraser l'arbre venu
+    /// d'ailleurs.
+    #[gpui::test]
+    fn foreign_event_before_apply_still_conflicts(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        let conn = h.conn.clone();
+        let (b, x, foreign) = h.block(async move {
+            let b = conn.terminal_create(Default::default()).await.unwrap();
+            let x = conn.terminal_create(Default::default()).await.unwrap();
+            let seen = conn.layout_get().await.unwrap();
+            let tree = layout::parse(&seen.tree_json).unwrap();
+            let tree_json = layout::to_json(&layout::add_pane(tree, &x));
+            let version = conn
+                .layout_set(&tree_json, Some(seen.version))
+                .await
+                .unwrap();
+            (b, x, v1::Layout { tree_json, version })
+        });
+        let (ws, conn, id) = (h.ws.clone(), h.conn.clone(), b.clone());
+        let changed = v1::Event {
+            kind: Some(Kind::LayoutChanged(v1::LayoutChanged {
+                tree_json: foreign.tree_json.clone(),
+                version: foreign.version,
+            })),
+        };
+        let stored = h.cx.update(|window, cx| {
+            let rt = Tokio::handle(cx);
+            ws.update(cx, |ws, cx| {
+                if let Some(load) = ws.on_event(changed, window, cx) {
+                    load.detach();
+                }
+                ws.insert(id, Axis::H, window, cx);
+            });
+            let written = ws.read(cx).written.clone();
+            rt.block_on(async {
+                while lock(&written).iter().any(|p| !p.done) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                conn.layout_get().await.unwrap()
+            })
+        });
+        assert_eq!(stored, foreign, "écriture de l'app refusée");
+        wait(&mut h, "trois panneaux, écrits", |h| {
+            h.panes() == [a.clone(), x.clone(), b.clone()] && h.settled()
         });
     }
 
