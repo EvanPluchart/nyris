@@ -193,6 +193,11 @@ impl TermThemes {
         out
     }
 
+    /// Thèmes intégrés et de fichiers (sans la palette externe, dont le nom est réservé).
+    pub(crate) fn all(&self) -> &[NamedTheme] {
+        &self.themes
+    }
+
     pub fn get(&self, name: &str) -> Option<&NamedTheme> {
         let external = self.external.as_ref().filter(|t| t.name == name);
         self.themes.iter().find(|t| t.name == name).or(external)
@@ -317,10 +322,6 @@ pub fn parse_theme(json: &str) -> Result<NamedTheme, String> {
 
 /// Fichier de thème de `palette` au format de [`parse_theme`], toutes clés écrites (`cursor_text` et
 /// `selection_foreground` comprises) : `parse_theme(&to_json(t)) == t`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "écrit par l'import (tâche 8b de J2c2)")
-)]
 pub fn to_json(theme: &NamedTheme) -> String {
     let hex = |[r, g, b]: Rgb| format!("#{r:02x}{g:02x}{b:02x}");
     let p = &theme.palette;
@@ -465,16 +466,26 @@ pub(crate) fn reload_on(
             // Rafale : une seule relecture pour tous les événements arrivés pendant l'attente.
             while rx.try_recv().is_ok() {}
             cx.update(|cx| {
-                let themes = TermThemes::load(&dir).with_external_of(cx.try_global());
                 // Rien de changé (métadonnées touchées) : ni repeinture ni toast.
-                if cx.try_global::<TermThemes>() != Some(&themes) {
-                    cx.set_global(themes);
+                if reload_now(&dir, cx) {
                     report(cx);
                 }
             });
         }
     })
     .detach();
+}
+
+/// Relit `dir` tout de suite (l'import vient d'y écrire : le thème doit être connu avant que les
+/// vues le cherchent, pas après l'anti-rebond du watcher). Vrai : les thèmes ont changé (global
+/// reposé, les vues repeignent).
+pub(crate) fn reload_now(dir: &Path, cx: &mut App) -> bool {
+    let themes = TermThemes::load(dir).with_external_of(cx.try_global());
+    let changed = cx.try_global::<TermThemes>() != Some(&themes);
+    if changed {
+        cx.set_global(themes);
+    }
+    changed
 }
 
 /// Problèmes actuels ([`TermThemes::problems`]) selon les réglages de l'app.

@@ -232,6 +232,11 @@ impl Settings {
             .insert("confirm_close_running".into(), Value::Bool(on));
     }
 
+    /// Écrit la sous-clé `key` de `terminal` (import d'un autre terminal) ; les autres restent.
+    pub fn set_terminal_value(&mut self, key: &str, value: Value) {
+        self.terminal_table().insert(key.into(), value);
+    }
+
     /// Écrit `terminal.font_size` (ramenée à 6–72), ou la retire avec `None`.
     pub fn set_terminal_font_size(&mut self, size: Option<f32>) {
         let table = self.terminal_table();
@@ -547,6 +552,14 @@ mod tests {
             serde_json::json!({"shell_integration": false})
         );
         assert_eq!(settings.terminal().0.font_size, 14.0);
+
+        // Écriture générique (import) : les autres sous-clés restent.
+        settings.set_terminal_value("cursor_style", Value::from("bar"));
+        assert_eq!(
+            settings.rest["terminal"],
+            serde_json::json!({"shell_integration": false, "cursor_style": "bar"})
+        );
+        assert_eq!(settings.terminal().0.cursor_style, CursorStyle::Bar);
     }
 
     #[test]

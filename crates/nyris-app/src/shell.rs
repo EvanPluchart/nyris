@@ -24,10 +24,10 @@ use tokio::time::timeout;
 
 use crate::commands::{
     ClearPaneTitle, ClosePane, CopyTerminalContext, FocusNextPane, FocusNextRegion, FocusPrevPane,
-    FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal, OpenPalette,
-    OpenQuickCommands, OpenSettings, RenamePane, RetryDaemon, SplitDown, SplitRight, TerminalClear,
-    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
-    TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleSidebar,
+    FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, ImportTerminalConfig,
+    NewTerminal, OpenPalette, OpenQuickCommands, OpenSettings, RenamePane, RetryDaemon, SplitDown,
+    SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
+    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleSidebar,
 };
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive, status_label};
 use crate::gpui_tokio::Tokio;
@@ -353,6 +353,19 @@ impl Shell {
             .update(cx, |ws, cx| ws.change_font_size(step, window, cx));
     }
 
+    /// Import d'un autre terminal : une fois appliqué, les panneaux reprennent leurs réglages.
+    fn import_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = self.workspace.downgrade();
+        crate::terminal::import::preview::open(
+            self.paths.terminal_themes_dir(),
+            move |window, cx| {
+                ws.update(cx, |ws, cx| ws.reload_settings(window, cx)).ok();
+            },
+            window,
+            cx,
+        );
+    }
+
     /// Un événement relayé ; rend le chargement qu'il lance, que la boucle attend.
     fn pumped(
         &mut self,
@@ -603,6 +616,7 @@ impl Render for Shell {
             .on_action(cx.listener(|s, _: &FontSizeIncrease, w, cx| s.font_size(Some(1.), w, cx)))
             .on_action(cx.listener(|s, _: &FontSizeDecrease, w, cx| s.font_size(Some(-1.), w, cx)))
             .on_action(cx.listener(|s, _: &FontSizeReset, w, cx| s.font_size(None, w, cx)))
+            .on_action(cx.listener(|s, _: &ImportTerminalConfig, w, cx| s.import_config(w, cx)))
             .child(title_bar(&hints, &title, cx))
             .child(
                 h_flex()

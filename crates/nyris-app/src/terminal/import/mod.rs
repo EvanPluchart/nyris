@@ -1,6 +1,6 @@
 //! Import des réglages d'un autre terminal (Ghostty, Kitty, Warp) : lecture seule. Chaque source
 //! rend un [`Imported`] (réglages `terminal.*`, thème, clés non reprises) ; l'aperçu et l'écriture
-//! viennent ensuite (tâche 8b).
+//! sont dans [`preview`].
 //!
 //! Le fichier lu est une entrée hostile : taille bornée avant lecture ([`read_capped`]), fichier
 //! ordinaire seulement (un FIFO bloquerait), clés inconnues ou valeurs invalides rangées dans
@@ -13,16 +13,9 @@
 //! `MAX_TOTAL_BYTES` (`src/main/kitty/parser.ts`). Copyright (c) 2026 Lovecast Inc., licence MIT
 //! (voir `THIRD_PARTY_NOTICES.md` et `LICENSES/Orca-MIT.txt`).
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "branché par la tâche 8b (dialogue, aperçu, application)"
-    )
-)]
-
 pub mod ghostty;
 pub mod kitty;
+pub mod preview;
 pub mod warp;
 
 use std::collections::HashSet;
@@ -53,7 +46,7 @@ const MISSING: &str = "introuvable";
 /// Lignes de `ignored` gardées pour l'aperçu ; au-delà, une ligne de compte.
 const MAX_IGNORED: usize = 100;
 
-/// Ce qu'une source apporte. Rien n'est écrit : l'aperçu (tâche 8b) montre chaque réglage
+/// Ce qu'une source apporte. Rien n'est écrit : l'aperçu ([`preview`]) montre chaque réglage
 /// « actuel → importé », puis « Appliquer » écrit ceux qui sont cochés.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Imported {
