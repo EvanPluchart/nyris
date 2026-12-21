@@ -472,6 +472,12 @@ async fn layouts_are_independent() {
     let floating = conn.layout_get_in("floating").await.unwrap();
     assert_eq!((floating.tree_json.as_str(), floating.version), ("f1", 1));
     assert_eq!(floating.name, "floating");
+    // `layout.named.v1` ne connaît que ces deux noms : une faute de frappe échoue au lieu de créer
+    // une disposition.
+    match conn.layout_set_in("Floating", "x", None).await {
+        Err(ClientError::Daemon(e)) => assert_eq!(e.code, "invalid_name"),
+        other => panic!("invalid_name attendu : {other:?}"),
+    }
 }
 
 /// Requête sans nom (ancien client) : la principale, en lecture comme en écriture.

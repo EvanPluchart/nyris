@@ -12,6 +12,7 @@ use nyris_protocol::v1::{
     response,
 };
 use nyris_protocol::{FrameError, MAX_FRAME_LEN, PROTOCOL_VERSION, read_frame, write_frame};
+use nyris_runtime::layout::{FLOATING, MAIN};
 use nyris_runtime::{Paths, PathsError, token};
 use prost::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -414,7 +415,7 @@ pub(crate) async fn push_events(
         };
         if let Some(v1::event::Kind::LayoutChanged(l)) = &event.kind
             && !named
-            && l.name != MAIN_LAYOUT
+            && l.name != MAIN
         {
             continue;
         }
@@ -515,14 +516,16 @@ fn lock_db(db: &Mutex<db::Db>) -> std::sync::MutexGuard<'_, db::Db> {
     db.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Disposition principale, celle d'un ancien client (`name` vide).
-const MAIN_LAYOUT: &str = "main";
-
-fn layout_name(name: String) -> String {
-    if name.is_empty() {
-        MAIN_LAYOUT.into()
-    } else {
-        name
+/// Nom canonique d'une disposition : vide (ancien client) = `main` ; `layout.named.v1` ne connaît
+/// que `main` et `floating`, un autre nom est refusé (`invalid_name`) au lieu d'ajouter une ligne.
+fn layout_name(name: String) -> Result<String, v1::Error> {
+    match name.as_str() {
+        "" => Ok(MAIN.into()),
+        MAIN | FLOATING => Ok(name),
+        _ => Err(v1::Error {
+            code: "invalid_name".into(),
+            message: format!("disposition inconnue : {name}"),
+        }),
     }
 }
 
@@ -591,46 +594,48 @@ async fn handle(
             terminals.detach(&conn, detach);
             Done(v1::Empty {})
         }
-        Some(Method::LayoutGet(get)) => {
-            let name = layout_name(get.name);
-            match lock_db(&state.db).layout_get(&name) {
+        Some(Method::LayoutGet(get)) => match layout_name(get.name) {
+            Err(e) => Error(e),
+            Ok(name) => match lock_db(&state.db).layout_get(&name) {
                 Ok((tree_json, version)) => response::Result::Layout(v1::Layout {
                     tree_json,
                     version,
                     name,
                 }),
                 Err(e) => Error(db_error(e)),
-            }
-        }
-        Some(Method::LayoutSet(set)) => {
+            },
+        },
+        Some(Method::LayoutSet(set)) => match layout_name(set.name) {
+            Err(e) => Error(e),
             // Verrou gardé jusqu'à la diffusion : version vérifiée et écrite d'un tenant, et les
             // `LayoutChanged` partent dans l'ordre des écritures.
-            let name = layout_name(set.name);
-            let db = lock_db(&state.db);
-            let result = match db.layout_set(&name, &set.tree_json, set.expected_version) {
-                Ok(Ok(version)) => {
-                    let changed = v1::LayoutChanged {
-                        tree_json: set.tree_json,
-                        version,
-                        name: name.clone(),
-                    };
-                    terminals.publish(v1::event::Kind::LayoutChanged(changed));
-                    // Arbre déjà connu de l'écrivain : la version seule.
-                    response::Result::Layout(v1::Layout {
-                        tree_json: String::new(),
-                        version,
-                        name,
-                    })
-                }
-                Ok(Err(_)) => Error(v1::Error {
-                    code: "conflict".into(),
-                    message: "disposition modifiée entre-temps".into(),
-                }),
-                Err(e) => Error(db_error(e)),
-            };
-            drop(db);
-            result
-        }
+            Ok(name) => {
+                let db = lock_db(&state.db);
+                let result = match db.layout_set(&name, &set.tree_json, set.expected_version) {
+                    Ok(Ok(version)) => {
+                        let changed = v1::LayoutChanged {
+                            tree_json: set.tree_json,
+                            version,
+                            name: name.clone(),
+                        };
+                        terminals.publish(v1::event::Kind::LayoutChanged(changed));
+                        // Arbre déjà connu de l'écrivain : la version seule.
+                        response::Result::Layout(v1::Layout {
+                            tree_json: String::new(),
+                            version,
+                            name,
+                        })
+                    }
+                    Ok(Err(_)) => Error(v1::Error {
+                        code: "conflict".into(),
+                        message: "disposition modifiée entre-temps".into(),
+                    }),
+                    Err(e) => Error(db_error(e)),
+                };
+                drop(db);
+                result
+            }
+        },
         Some(Method::TerminalRelaunch(r)) => ok(terminals.relaunch(&r.terminal_id)),
         Some(Method::TerminalClear(c)) => ok(terminals.clear(&c.terminal_id)),
         Some(Method::TerminalReset(r)) => ok(terminals.reset(&r.terminal_id)),

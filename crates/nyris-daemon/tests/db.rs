@@ -84,7 +84,7 @@ fn layout_set_rejects_stale_version() {
 }
 
 /// Base de J2c1 (migrations 1 à 4) avec sa disposition unique, version 7 : à la réouverture, elle
-/// devient `main`, même arbre et même version ; l'ancienne table disparaît. Les dispositions ont
+/// devient `main`, même arbre et même version ; l'ancienne table reste, figée. Les dispositions ont
 /// chacune leur version.
 #[test]
 fn migration_0005_moves_layout_to_main() {
@@ -131,5 +131,8 @@ fn migration_0005_moves_layout_to_main() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(old, 0, "table layout supprimée");
+    // Gardée telle quelle : un démon plus ancien relancé sur cette base y lit encore la principale.
+    assert_eq!(old, 1, "table layout gardée");
+    let name_null = conn.execute("INSERT INTO layouts (name, tree) VALUES (NULL, 'x')", []);
+    assert!(name_null.is_err(), "nom NULL refusé");
 }

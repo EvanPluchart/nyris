@@ -15,7 +15,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::mux::{Detacher, Mux};
-use crate::{Endpoint, Paths, token};
+use crate::{Endpoint, Paths, layout, token};
 
 /// Connexion locale ouverte par [`open`].
 #[cfg(unix)]
@@ -330,9 +330,11 @@ impl Connection {
         self.layout_get_in("").await
     }
 
-    /// Disposition `name` (`layout::MAIN`, `layout::FLOATING`). Un démon sans `CAP_LAYOUT_NAMED`
-    /// ignore le nom et rend la principale.
+    /// Disposition `name` (`layout::MAIN`, `layout::FLOATING`). Démon sans `CAP_LAYOUT_NAMED` (il
+    /// ignorerait le nom et rendrait la principale) : erreur `unknown_method` hors de la principale,
+    /// sans rien envoyer.
     pub async fn layout_get_in(&self, name: &str) -> Result<v1::Layout, ClientError> {
+        self.named_layouts(name)?;
         let get = v1::LayoutGet { name: name.into() };
         match self.request(Method::LayoutGet(get)).await? {
             Reply::Layout(layout) => Ok(layout),
@@ -350,14 +352,15 @@ impl Connection {
         self.layout_set_in("", tree_json, expected).await
     }
 
-    /// `layout_set` de la disposition `name`. Un démon sans `CAP_LAYOUT_NAMED` écrirait la
-    /// principale : vérifier `supports` avant d'écrire une autre disposition.
+    /// `layout_set` de la disposition `name`. Démon sans `CAP_LAYOUT_NAMED` (il écraserait la
+    /// principale) : erreur `unknown_method` hors de la principale, sans rien envoyer.
     pub async fn layout_set_in(
         &self,
         name: &str,
         tree_json: &str,
         expected: Option<u64>,
     ) -> Result<u64, ClientError> {
+        self.named_layouts(name)?;
         let set = v1::LayoutSet {
             tree_json: tree_json.into(),
             expected_version: expected,
@@ -367,6 +370,20 @@ impl Connection {
             Reply::Layout(layout) => Ok(layout.version),
             other => Err(unexpected("Layout", other)),
         }
+    }
+
+    /// `name` est la principale, ou le démon connaît les dispositions nommées.
+    fn named_layouts(&self, name: &str) -> Result<(), ClientError> {
+        if name.is_empty()
+            || name == layout::MAIN
+            || self.supports(nyris_protocol::CAP_LAYOUT_NAMED)
+        {
+            return Ok(());
+        }
+        Err(ClientError::Daemon(v1::Error {
+            code: "unknown_method".into(),
+            message: "dispositions nommées non prises en charge par ce démon".into(),
+        }))
     }
 
     async fn ok(&self, method: Method) -> Result<(), ClientError> {
