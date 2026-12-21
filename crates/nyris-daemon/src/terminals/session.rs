@@ -508,6 +508,7 @@ fn cut_row(row: &Row, cols: usize) -> Row {
     Row {
         runs: vec![run],
         wrapped: false,
+        ..Default::default()
     }
 }
 

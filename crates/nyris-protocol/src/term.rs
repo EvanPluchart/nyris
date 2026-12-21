@@ -35,6 +35,9 @@ pub mod modes {
     pub const ALTERNATE_SCROLL: u32 = 1 << 15;
 }
 
+/// Cible OSC 8 la plus longue gardée par le démon ; au-delà, la cellule n'a pas de lien.
+pub const MAX_LINK: usize = 2048;
+
 /// Couleur dépaquetée.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Color {
@@ -68,6 +71,8 @@ pub struct Cell<'a> {
     pub flags: u32,
     /// Couleur du soulignement (SGR 58) ; `None` : celle du texte.
     pub underline: Option<u32>,
+    /// Cible du lien OSC 8 de la cellule.
+    pub link: Option<&'a str>,
 }
 
 /// Une entrée par colonne présente dans `row` (les cellules vides de fin sont omises). Une ligne mal
@@ -75,6 +80,12 @@ pub struct Cell<'a> {
 pub fn cells(row: &v1::Row) -> Vec<Cell<'_>> {
     let mut out = Vec::new();
     for run in &row.runs {
+        // Index hors de `links` ou cible trop longue (image d'un démon hostile) : pas de lien.
+        let link = run
+            .link
+            .and_then(|i| row.links.get(i as usize))
+            .map(String::as_str)
+            .filter(|u| u.len() <= MAX_LINK);
         let mut chars = run.text.char_indices().peekable();
         let mut widths = run.widths.iter().copied();
         loop {
@@ -104,6 +115,7 @@ pub fn cells(row: &v1::Row) -> Vec<Cell<'_>> {
                 bg: run.bg,
                 flags: run.flags,
                 underline: run.underline,
+                link,
             });
         }
     }
@@ -222,7 +234,32 @@ mod tests {
     }
 
     fn row(runs: Vec<v1::StyleRun>, wrapped: bool) -> v1::Row {
-        v1::Row { runs, wrapped }
+        v1::Row {
+            runs,
+            wrapped,
+            ..Default::default()
+        }
+    }
+
+    /// Lien d'une suite : sa cible dans `links` ; index hors de `links` ou cible trop longue : aucun.
+    #[test]
+    fn cells_resolve_links() {
+        let mut a = run("ab", &[]);
+        a.link = Some(1);
+        let mut b = run("c", &[]);
+        b.link = Some(7);
+        let mut long = run("d", &[]);
+        long.link = Some(2);
+        let r = v1::Row {
+            runs: vec![a, b, long, run("e", &[])],
+            links: vec!["x".into(), "https://a.b".into(), "y".repeat(MAX_LINK + 1)],
+            ..Default::default()
+        };
+        let got: Vec<_> = cells(&r).iter().map(|c| c.link).collect();
+        assert_eq!(
+            got,
+            [Some("https://a.b"), Some("https://a.b"), None, None, None]
+        );
     }
 
     #[test]

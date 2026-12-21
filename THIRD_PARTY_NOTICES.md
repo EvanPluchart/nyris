@@ -102,6 +102,13 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `terminal-search-options.ts` ; état « 3/17 », « Aucun résultat », « 1000+ », bascules « Aa » et
   « .* » d'après `TerminalSearch.tsx` ; raccourci ⌘F / Ctrl+Maj+F d'après `definitions-core-3.ts`
   (même commit) ; valeurs et libellés seulement, code écrit pour Nyris.
+- Liens du terminal, dans `crates/nyris-app/src/terminal/hyperlink.rs` et `view.rs` : bornes des URL
+  détectées (schémas `http`, `https`, `file`, caractères exclus, ponctuation de fin coupée,
+  parenthèses gardées après `/`, `?` ou `#` si équilibrées) d'après `src/shared/text/prose-url-boundary.ts`,
+  longueur de 2048 octets au plus d'après `src/shared/terminal/links/terminal-http-link-limits.ts`, gestes
+  (⌘/Ctrl-clic ouvre, clic simple montre les actions, clic milieu ouvre) d'après
+  `links/gestures/terminal-link-click-behavior.ts` (même commit) ; règles et valeurs seulement, code écrit
+  pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

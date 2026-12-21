@@ -523,7 +523,8 @@ impl Element for TerminalElement {
 }
 
 impl TerminalElement {
-    /// Pointeur (I-beam sur la grille, flèche quand le programme reçoit la souris) et écouteurs :
+    /// Pointeur (main sur un lien, ⌘ ou Ctrl tenu ; I-beam sur la grille, flèche quand le programme
+    /// reçoit la souris) et écouteurs :
     /// appui et molette sur l'élément ; mouvement et relâché partout (un glissé sort de la vue).
     fn mouse_listeners(
         &self,
@@ -532,8 +533,12 @@ impl TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let reported = self.view.read(cx).mouse_reported(window.modifiers());
-        let pointer = if reported {
+        let mods = window.modifiers();
+        let view = self.view.read(cx);
+        let reported = view.mouse_reported(mods);
+        let pointer = if view.hover.is_some() && mods.secondary(cx) {
+            Pointer::PointingHand
+        } else if reported {
             Pointer::Arrow
         } else {
             Pointer::IBeam
@@ -556,9 +561,9 @@ impl TerminalElement {
             }
         });
         let view = self.view.clone();
-        window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+        window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble {
-                view.update(cx, |v, _| v.mouse_up(e, origin));
+                view.update(cx, |v, cx| v.mouse_up(e, origin, window, cx));
             }
         });
         let (view, hb) = (self.view.clone(), hitbox.clone());
@@ -657,6 +662,22 @@ impl TerminalView {
                 Some(m.width),
             );
             lines.push((shaped, input.bgs.clone(), input.underlines.clone()));
+        }
+        // Lien survolé, ⌘ ou Ctrl tenu : souligné à chaque image, hors du cache des lignes.
+        if let Some(hit) = self
+            .hover
+            .as_ref()
+            .filter(|_| window.modifiers().secondary(cx))
+        {
+            let color = hsla(self.palette.fg);
+            for (line, cols) in &hit.cells {
+                let v = line + self.model.display_offset as i64;
+                if let Some((.., underlines)) =
+                    usize::try_from(v).ok().and_then(|v| lines.get_mut(v))
+                {
+                    underlines.push((cols.clone(), UnderlineKind::Single, color));
+                }
+            }
         }
 
         let origin = bounds.origin + point(px(pad.0), px(pad.1));

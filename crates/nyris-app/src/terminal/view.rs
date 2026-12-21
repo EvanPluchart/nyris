@@ -20,6 +20,7 @@ use nyris_runtime::client::TerminalUpdate;
 
 use super::clipboard::paste_bytes;
 use super::element::{A11yRow, LineInput, TerminalElement, italic_fonts};
+use super::hyperlink::{self, LinkHit, LinkMenu, link_at};
 use super::keys::{KeyEncodeCtx, committed_bytes, encode};
 use super::link::{INBOUND_CAPACITY, Inbound, Link, Outbound};
 use super::metrics::{CellMetrics, cell_metrics, pick_family};
@@ -113,6 +114,15 @@ pub struct TerminalView {
     pending_copy: Option<PendingCopy>,
     /// Barre de recherche, créée à la première ouverture (requête et bascules gardées fermée).
     pub(super) search: Option<SearchBar>,
+    /// Pointeur sur la grille : position et coin de l'élément (le lien survolé s'en déduit).
+    mouse_pos: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// Lien sous le pointeur ; souligné, main et clic qui ouvre seulement avec ⌘ (Ctrl ailleurs).
+    pub(super) hover: Option<LinkHit>,
+    /// Clic simple sur un lien : sa cible, sa cellule et la position du clic ; le menu d'actions
+    /// s'ouvre au relâché dans la même cellule, sans rien de sélectionné.
+    pending_link: Option<(String, (u16, u16), Point<Pixels>)>,
+    pub(super) link_menu: Option<LinkMenu>,
+    pub(super) menu_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _inbound: Task<()>,
     #[cfg(test)]
@@ -251,6 +261,11 @@ impl TerminalView {
             scroll: ScrollAccumulator::default(),
             pending_copy: None,
             search: None,
+            mouse_pos: None,
+            hover: None,
+            pending_link: None,
+            link_menu: None,
+            menu_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
             _inbound: inbound,
             #[cfg(test)]
@@ -939,6 +954,13 @@ impl TerminalView {
         )
     }
 
+    /// Lien sous le pointeur, s'il est sur la grille.
+    fn link_under_pointer(&self) -> Option<LinkHit> {
+        let (pos, origin) = self.mouse_pos?;
+        let at = self.grid_point(pos, origin);
+        link_at(&self.model, at.line, at.col)
+    }
+
     /// Point de la grille sous `pos`, moitié de cellule comprise ; bornée à la grille.
     fn grid_point(&self, pos: Point<Pixels>, origin: Point<Pixels>) -> GridPoint {
         let (col, row) = self.mouse_cell(pos, origin);
@@ -971,12 +993,22 @@ impl TerminalView {
         origin: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.pending_link = None;
         if e.first_mouse {
             return;
         }
         // La souris prend la sélection : fin du mode marque.
         self.leave_mark(cx);
         let cell = self.mouse_cell(e.position, origin);
+        let at = self.grid_point(e.position, origin);
+        // ⌘-clic (Ctrl ailleurs) : le lien s'ouvre sans menu, même si le programme suit la souris.
+        if e.button == MouseButton::Left
+            && e.modifiers.secondary(cx)
+            && let Some(hit) = link_at(&self.model, at.line, at.col)
+        {
+            hyperlink::open(&hit.uri, cx);
+            return;
+        }
         if self.mouse_reported(e.modifiers) {
             let b = match e.button {
                 MouseButton::Left => ReportButton::Left,
@@ -989,10 +1021,23 @@ impl TerminalView {
             self.report(Some(b), MouseAction::Press, cell, e.modifiers);
             return;
         }
-        if e.button != MouseButton::Left {
-            return;
+        match e.button {
+            MouseButton::Left => {}
+            // Clic milieu sur un lien : il s'ouvre (avant le collage de la sélection primaire,
+            // task 9, qui viendra ici pour un clic hors d'un lien).
+            MouseButton::Middle => {
+                if let Some(hit) = link_at(&self.model, at.line, at.col) {
+                    hyperlink::open(&hit.uri, cx);
+                }
+                return;
+            }
+            _ => return,
         }
-        let at = self.grid_point(e.position, origin);
+        // Clic simple sur un lien : menu d'actions au relâché, s'il n'a rien sélectionné.
+        if e.click_count <= 1 && !e.modifiers.modified() {
+            self.pending_link =
+                link_at(&self.model, at.line, at.col).map(|h| (h.uri, cell, e.position));
+        }
         match &mut self.selection {
             Some(sel) if e.modifiers.shift && e.click_count == 1 => sel.extend(at),
             _ => {
@@ -1021,6 +1066,12 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let cell = self.mouse_cell(e.position, origin);
+        self.mouse_pos = hovered.then_some((e.position, origin));
+        let hover = self.link_under_pointer();
+        if hover != self.hover {
+            self.hover = hover;
+            cx.notify();
+        }
         // Relâché perdu (hors de la fenêtre) : le bouton n'est plus tenu.
         if e.pressed_button.is_none() {
             self.selecting = false;
@@ -1105,9 +1156,25 @@ impl TerminalView {
     }
 
     /// Relâché, même hors de la vue : celui d'un appui rapporté part au programme.
-    pub(super) fn mouse_up(&mut self, e: &MouseUpEvent, origin: Point<Pixels>) {
+    pub(super) fn mouse_up(
+        &mut self,
+        e: &MouseUpEvent,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.selecting = false;
         self.autoscroll = None;
+        if let Some((uri, cell, position)) = self.pending_link.take()
+            && self.mouse_cell(e.position, origin) == cell
+            && self
+                .selection
+                .as_ref()
+                .and_then(|s| s.span(&self.model))
+                .is_none()
+        {
+            self.open_link_menu(uri, position, window, cx);
+        }
         if let Some(b) = self.reported.take()
             && mouse_mode(self.model.modes) != MouseMode::Off
         {
@@ -1314,6 +1381,8 @@ fn listen(link: &Link, cx: &mut Context<TerminalView>) -> Task<()> {
 
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Les lignes ont pu changer sous le pointeur.
+        self.hover = self.link_under_pointer();
         let banner = self.model.exited.map(|code| {
             h_flex()
                 .debug_selector(|| "exit-banner".into())
@@ -1371,6 +1440,8 @@ impl Render for TerminalView {
             .children(banner)
             .children(reconnecting)
             .children(self.search_bar(cx))
+            .children(self.link_target(cx))
+            .children(self.link_menu_element(cx))
     }
 }
 
@@ -1405,6 +1476,7 @@ mod tests {
                 ..Default::default()
             }],
             wrapped: false,
+            ..Default::default()
         }
     }
 
@@ -1764,6 +1836,7 @@ mod tests {
                 run("one", nyris_protocol::term::flags::UNDERLINE),
             ],
             wrapped: false,
+            ..Default::default()
         };
         s.feed(Inbound::Update(TerminalUpdate::Snapshot(Box::new(
             v1::TerminalSnapshot {
@@ -3670,5 +3743,188 @@ mod tests {
         s.cx.simulate_click(at(1, 1), gpui::Modifiers::default());
         frame(s.cx);
         assert!(!s.inputs().is_empty(), "la grille, elle, rapporte");
+    }
+
+    /// Instantané 40 × 3 : « voir https://a.b/c ici » (URL aux colonnes 5 à 17), puis « lien : doc »,
+    /// « doc » (colonnes 7 à 9) lié en OSC 8 à `target`.
+    fn linked(target: &str, modes: u32) -> Inbound {
+        let doc = v1::StyleRun {
+            text: "doc".into(),
+            fg: 256,
+            bg: 257,
+            link: Some(0),
+            ..Default::default()
+        };
+        let mut osc8 = row("lien : ");
+        osc8.runs.push(doc);
+        osc8.links = vec![target.into()];
+        Inbound::Update(TerminalUpdate::Snapshot(Box::new(v1::TerminalSnapshot {
+            cols: 40,
+            rows: 3,
+            primary: Some(v1::TerminalGrid {
+                rows: vec![row("voir https://a.b/c ici"), osc8],
+                ..Default::default()
+            }),
+            alt: Some(v1::TerminalGrid::default()),
+            modes,
+            ..Default::default()
+        })))
+    }
+
+    impl Setup<'_> {
+        fn secondary(&mut self) -> gpui::Modifiers {
+            self.cx.update(|_, cx| gpui::Modifiers::secondary_key(cx))
+        }
+
+        fn menu(&mut self) -> Option<String> {
+            self.view
+                .read_with(self.cx, |v, _| v.link_menu.as_ref().map(|m| m.uri.clone()))
+        }
+
+        fn click_button(&mut self, selector: &'static str) {
+            let bounds = self.cx.debug_bounds(selector).expect(selector);
+            self.cx
+                .simulate_click(bounds.center(), gpui::Modifiers::default());
+            frame(self.cx);
+        }
+    }
+
+    /// ⌘-clic (Ctrl ailleurs) sur une URL ou un lien OSC 8 : ouvert aussitôt, sans menu, même si le
+    /// programme suit la souris (rien ne lui part), sans sélection.
+    #[gpui::test]
+    fn cmd_click_opens_without_popover(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let mode = modes::MOUSE_REPORT_CLICK | modes::SGR_MOUSE;
+        s.feed(linked("https://cible.fr/x", mode));
+        s.sent();
+        let cmd = s.secondary();
+        s.cx.simulate_click(at(7, 0), cmd);
+        frame(s.cx);
+        assert_eq!(s.cx.opened_url().as_deref(), Some("https://a.b/c"));
+        s.cx.simulate_click(at(8, 1), cmd);
+        frame(s.cx);
+        assert_eq!(s.cx.opened_url().as_deref(), Some("https://cible.fr/x"));
+        assert!(s.inputs().is_empty());
+        assert_eq!(s.menu(), None);
+        assert!(s.cx.debug_bounds("link-menu").is_none());
+        assert_eq!(s.copied(), None);
+    }
+
+    /// Clic simple sans glissé sur un lien : rien n'est ouvert, le menu montre la cible ; « Ouvrir
+    /// le lien » l'ouvre et rend le focus au terminal, Échap ferme sans rien envoyer au shell. Cible
+    /// non ouvrable : seulement « Copier le lien ». Un glissé sur le lien sélectionne, sans menu.
+    #[gpui::test]
+    fn plain_click_shows_actions(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(linked("https://cible.fr/x", 0));
+        s.focus();
+        s.sent();
+        let none = gpui::Modifiers::default();
+        s.cx.simulate_click(at(8, 1), none);
+        frame(s.cx);
+        assert_eq!(s.cx.opened_url(), None);
+        assert_eq!(s.menu().as_deref(), Some("https://cible.fr/x"));
+        assert!(s.cx.debug_bounds("link-menu-target").is_some());
+        assert!(s.cx.debug_bounds("link-copy").is_some());
+        s.click_button("link-open");
+        assert_eq!(s.cx.opened_url().as_deref(), Some("https://cible.fr/x"));
+        assert_eq!(s.menu(), None);
+        let focus = s.view.read_with(s.cx, |v, _| v.focus_handle.clone());
+        s.cx.update(|window, _| assert!(focus.is_focused(window)));
+
+        // URL détectée ; Échap ferme, rien au shell.
+        s.cx.simulate_click(at(10, 0), none);
+        frame(s.cx);
+        assert_eq!(s.menu().as_deref(), Some("https://a.b/c"));
+        s.cx.simulate_keystrokes("escape");
+        frame(s.cx);
+        assert_eq!(s.menu(), None);
+        assert!(s.inputs().is_empty());
+        s.cx.update(|window, _| assert!(focus.is_focused(window)));
+
+        // Glissé sur le lien : sélection, pas de menu.
+        s.drag(left(5, 0), right(8, 0));
+        assert_eq!(s.menu(), None);
+        assert_eq!(s.copied().as_deref(), Some("http"));
+
+        // Cible non ouvrable : seulement la copie.
+        s.feed(linked("javascript:alert(1)", 0));
+        s.cx.simulate_click(at(8, 1), none);
+        frame(s.cx);
+        assert_eq!(s.menu().as_deref(), Some("javascript:alert(1)"));
+        assert!(s.cx.debug_bounds("link-open").is_none());
+        s.click_button("link-copy");
+        let clip = s.cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(clip.as_deref(), Some("javascript:alert(1)"));
+        assert_eq!(s.menu(), None);
+        assert_eq!(s.cx.opened_url().as_deref(), Some("https://cible.fr/x"));
+    }
+
+    /// Clic milieu sur un lien : ouvert, sans menu ; hors d'un lien, rien n'est ouvert.
+    #[gpui::test]
+    fn middle_click_opens_link(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(linked("https://cible.fr/x", 0));
+        let none = gpui::Modifiers::default();
+        s.cx.simulate_mouse_down(at(1, 0), MouseButton::Middle, none);
+        s.cx.simulate_mouse_up(at(1, 0), MouseButton::Middle, none);
+        frame(s.cx);
+        assert_eq!(s.cx.opened_url(), None);
+        s.cx.simulate_mouse_down(at(9, 1), MouseButton::Middle, none);
+        s.cx.simulate_mouse_up(at(9, 1), MouseButton::Middle, none);
+        frame(s.cx);
+        assert_eq!(s.cx.opened_url().as_deref(), Some("https://cible.fr/x"));
+        assert_eq!(s.menu(), None);
+    }
+
+    /// Survol d'un lien OSC 8 dont le texte (« doc ») n'est pas la cible : la cible s'affiche, ⌘
+    /// tenu ou non ; avec ⌘ (Ctrl ailleurs), souligné sur ses cellules et main. Une URL détectée se
+    /// lit déjà : soulignée, sans cible affichée.
+    #[gpui::test]
+    fn osc8_hover_shows_target(cx: &mut TestAppContext) {
+        use gpui::CursorStyle as Pointer;
+        let mut s = setup(cx);
+        s.feed(linked("https://cible.fr/x", 0));
+        s.focus();
+        assert_eq!(s.painted()[1].trim_end(), "lien : doc");
+        let none = gpui::Modifiers::default();
+        let target = |s: &mut Setup| {
+            s.view
+                .read_with(s.cx, |v, _| v.shown_target().map(str::to_owned))
+        };
+        let painted = |s: &mut Setup| {
+            s.view.read_with(s.cx, |v, _| {
+                (v.painted_pointer, v.painted_underlines.clone())
+            })
+        };
+        s.cx.simulate_mouse_move(at(8, 1), None, none);
+        frame(s.cx);
+        assert_eq!(target(&mut s).as_deref(), Some("https://cible.fr/x"));
+        assert!(s.cx.debug_bounds("link-target").is_some());
+        assert_eq!(painted(&mut s), (Some(Pointer::IBeam), vec![]));
+
+        let cmd = s.secondary();
+        s.cx.simulate_modifiers_change(cmd);
+        s.cx.run_until_parked();
+        assert_eq!(target(&mut s).as_deref(), Some("https://cible.fr/x"));
+        let single = super::super::theme::UnderlineKind::Single;
+        assert_eq!(
+            painted(&mut s),
+            (Some(Pointer::PointingHand), vec![(single, 7, 10)])
+        );
+
+        s.cx.simulate_mouse_move(at(6, 0), None, cmd);
+        frame(s.cx);
+        assert_eq!(target(&mut s), None);
+        assert!(s.cx.debug_bounds("link-target").is_none());
+        assert_eq!(
+            painted(&mut s),
+            (Some(Pointer::PointingHand), vec![(single, 5, 18)])
+        );
+
+        s.cx.simulate_mouse_move(at(30, 2), None, cmd);
+        frame(s.cx);
+        assert_eq!(target(&mut s), None);
+        assert_eq!(painted(&mut s), (Some(Pointer::IBeam), vec![]));
     }
 }

@@ -9,13 +9,14 @@ use alacritty_terminal::grid::{
     Cursor as TermCursor, Dimensions, Grid as TermGrid, Row as TermRow,
 };
 use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
 use alacritty_terminal::term::color::COUNT as COLORS;
 use alacritty_terminal::term::{MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     CharsetIndex, Color, CursorShape, CursorStyle, Handler, NamedColor, Processor, Rgb,
     StandardCharset, TabulationClearMode,
 };
+use nyris_protocol::term::MAX_LINK;
 use nyris_protocol::v1::{ColorOverride, TerminalGrid, TerminalSnapshot, TitleEntry};
 use prost::Message;
 
@@ -405,21 +406,37 @@ pub(crate) fn encode_row(row: &TermRow<Cell>) -> Row {
             && flags_at(c).is_empty()
             && cell.zerowidth().is_none_or(<[char]>::is_empty)
             && cell.underline_color().is_none()
+            && cell.hyperlink().is_none()
     };
     let len = (0..cols).rposition(|c| !blank(c)).map_or(0, |c| c + 1);
     let width_flags = WIDTH_KINDS.iter().fold(Flags::empty(), |a, &f| a | f);
     let mut runs: Vec<StyleRun> = Vec::new();
+    let mut links: Vec<String> = Vec::new();
     for (c, cell) in (0..len).map(|c| (c, &row[Column(c)])) {
         let (fg, bg) = (pack(cell.fg), pack(cell.bg));
         let flags = u32::from((flags_at(c) - width_flags).bits());
         let underline = cell.underline_color().map(pack);
-        let same = |r: &StyleRun| (r.fg, r.bg, r.flags, r.underline) == (fg, bg, flags, underline);
+        // Cible trop longue : la cellule n'a pas de lien.
+        let link = cell
+            .hyperlink()
+            .filter(|h| h.uri().len() <= MAX_LINK)
+            .map(|h| match links.iter().position(|u| u == h.uri()) {
+                Some(i) => i as u32,
+                None => {
+                    links.push(h.uri().to_owned());
+                    links.len() as u32 - 1
+                }
+            });
+        let same = |r: &StyleRun| {
+            (r.fg, r.bg, r.flags, r.underline, r.link) == (fg, bg, flags, underline, link)
+        };
         if !runs.last().is_some_and(same) {
             runs.push(StyleRun {
                 fg,
                 bg,
                 flags,
                 underline,
+                link,
                 ..StyleRun::default()
             });
         }
@@ -439,7 +456,11 @@ pub(crate) fn encode_row(row: &TermRow<Cell>) -> Row {
             run.widths.clear();
         }
     }
-    Row { runs, wrapped }
+    Row {
+        runs,
+        wrapped,
+        links,
+    }
 }
 
 /// Écrit une ligne encodée dans une ligne vierge ; une ligne mal formée est tronquée, sans panique.
@@ -449,6 +470,13 @@ fn decode_row(row: &Row, dst: &mut TermRow<Cell>) {
     for run in &row.runs {
         let flags = Flags::from_bits_truncate(run.flags as u16);
         let (fg, bg) = (unpack(run.fg), unpack(run.bg));
+        // Une cible par suite, partagée par ses cellules, comme entre `ESC ] 8 ; ; uri ST` et
+        // `ESC ] 8 ; ; ST`. Index hors de `links`, cible trop longue : pas de lien.
+        let link = run
+            .link
+            .and_then(|i| row.links.get(i as usize))
+            .filter(|u| u.len() <= MAX_LINK)
+            .map(|u| Hyperlink::new(None::<String>, u.clone()));
         let mut chars = run.text.chars();
         let mut widths = run.widths.iter().copied();
         while col < cols {
@@ -472,6 +500,9 @@ fn decode_row(row: &Row, dst: &mut TermRow<Cell>) {
             }
             if let Some(u) = run.underline {
                 cell.set_underline_color(Some(unpack(u)));
+            }
+            if link.is_some() {
+                cell.set_hyperlink(link.clone());
             }
             dst[Column(col)] = cell;
             col += 1;

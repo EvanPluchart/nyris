@@ -541,6 +541,7 @@ mod tests {
         v1::Row {
             runs: vec![run(text, &[])],
             wrapped,
+            ..Default::default()
         }
     }
 

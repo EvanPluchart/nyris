@@ -1057,6 +1057,7 @@ mod tests {
                     ..Default::default()
                 }],
                 wrapped: false,
+                ..Default::default()
             })
             .collect();
         let snapshot = v1::TerminalSnapshot {
@@ -1116,6 +1117,7 @@ mod tests {
                             ..Default::default()
                         }],
                         wrapped: false,
+                        ..Default::default()
                     }),
                 }],
                 ..Default::default()

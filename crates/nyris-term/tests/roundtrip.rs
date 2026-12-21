@@ -938,3 +938,63 @@ fn lines_pushed_counts_past_a_full_history() {
     none.feed("x\r\n".repeat(100).as_bytes());
     assert_eq!(none.lines_pushed(), 0);
 }
+
+/// Liens OSC 8 : portés par les lignes de l'instantané (une cible par lien, désignée par ses suites),
+/// rendus aux cellules à la restauration, à l'écran comme dans l'historique ; une espace liée en fin
+/// de ligne est gardée ; une cible de plus de 2048 octets est ignorée.
+#[test]
+fn hyperlink_survives_roundtrip() {
+    let long = format!("https://a.b/{}", "x".repeat(2048));
+    let mut emu = Emulator::new(COLS, ROWS, HIST);
+    emu.feed(b"avant \x1b]8;;https://a.b/c\x1b\\lien\x1b]8;;\x1b\\ apr\xc3\xa8s ");
+    emu.feed(b"\x1b]8;id=x;file:///tmp/f\x07\x1b[31mrouge\x1b[0m \x1b]8;;\x07\r\n");
+    emu.feed(format!("\x1b]8;;{long}\x1b\\trop long\x1b]8;;\x1b\\\r\n").as_bytes());
+    let uri = |emu: &Emulator, line: i32, col: usize| {
+        emu.term().grid()[Line(line)][Column(col)]
+            .hyperlink()
+            .map(|h| h.uri().to_owned())
+    };
+    assert_eq!(uri(&emu, 0, 6).as_deref(), Some("https://a.b/c"));
+
+    let snapshot = through_bytes(&emu.snapshot());
+    let row = &snapshot.primary.rows[0];
+    assert_eq!(row.links, ["https://a.b/c", "file:///tmp/f"]);
+    let links: Vec<_> = nyris_protocol::term::cells(row)
+        .iter()
+        .map(|c| c.link)
+        .collect();
+    let mut expected = vec![None; 6];
+    expected.extend([Some("https://a.b/c"); 4]);
+    expected.extend([None; 7]);
+    expected.extend([Some("file:///tmp/f"); 6]);
+    assert_eq!(links, expected);
+    assert!(snapshot.primary.rows[1].links.is_empty());
+
+    let copy = Emulator::restore(&snapshot, HIST);
+    assert_same(&emu, &copy, "liens");
+    for line in 0..2 {
+        for col in 0..COLS as usize {
+            let want = uri(&emu, line, col).filter(|u| u.len() <= 2048);
+            assert_eq!(uri(&copy, line, col), want, "({line}, {col})");
+        }
+    }
+    // Les cellules d'un même lien partagent une cible, comme après `ESC ] 8`.
+    let cell = |l: i32, c: usize| copy.term().grid()[Line(l)][Column(c)].hyperlink();
+    assert_eq!(cell(0, 6), cell(0, 9));
+
+    // Dans l'historique : la ligne y passe, le lien reste.
+    for _ in 0..ROWS {
+        emu.feed(b"\r\n");
+    }
+    let snapshot = through_bytes(&emu.snapshot());
+    let old = snapshot
+        .primary
+        .scrollback
+        .iter()
+        .find(|r| !r.links.is_empty())
+        .expect("ligne liée dans l'historique");
+    assert_eq!(old.links, ["https://a.b/c", "file:///tmp/f"]);
+    let copy = Emulator::restore(&snapshot, HIST);
+    let history = copy.scrollback_rows(0..100);
+    assert!(history.iter().any(|r| r.links == old.links));
+}

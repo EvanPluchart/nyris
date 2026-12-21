@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod element;
+pub mod hyperlink;
 pub mod input_queue;
 pub mod keys;
 pub mod link;

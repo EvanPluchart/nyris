@@ -486,6 +486,7 @@ mod tests {
                 ..Default::default()
             }],
             wrapped,
+            ..Default::default()
         }
     }
 
@@ -600,6 +601,7 @@ mod tests {
                 ..Default::default()
             }],
             wrapped: false,
+            ..Default::default()
         };
         let mut m = model(10, &[("", false)], &[]);
         m.apply_frame(&v1::Frame {
@@ -649,6 +651,7 @@ mod tests {
                 ..Default::default()
             }],
             wrapped: false,
+            ..Default::default()
         };
         let mut m = model(10, &[("", false)], &[]);
         m.apply_frame(&v1::Frame {
@@ -876,6 +879,7 @@ mod tests {
                 ..Default::default()
             }],
             wrapped: false,
+            ..Default::default()
         };
         let mut m = model(10, &[("", false)], &[]);
         m.apply_frame(&v1::Frame {
@@ -955,6 +959,7 @@ mod tests {
                 ..Default::default()
             }],
             wrapped: false,
+            ..Default::default()
         };
         let mut m = model(10, &[("", false)], &[]);
         m.apply_frame(&v1::Frame {

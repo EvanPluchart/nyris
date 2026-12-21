@@ -635,6 +635,7 @@ mod tests {
                     ..Default::default()
                 }],
                 wrapped: false,
+                ..Default::default()
             }],
             ..Default::default()
         };

@@ -27,6 +27,8 @@ message StyleRun {
   bytes widths = 5;
   // Couleur du soulignement (SGR 58), absente = celle du texte.
   optional uint32 underline = 6;
+  // Lien OSC 8 des cellules : index dans `Row.links` ; absent (ou hors de `links`) = aucun.
+  optional uint32 link = 7;
 }
 
 // Ligne de la grille, cellules vides de fin omises.
@@ -34,6 +36,8 @@ message Row {
   repeated StyleRun runs = 1;
   // La ligne continue sur la suivante (retour à la ligne automatique).
   bool wrapped = 2;
+  // Cibles des liens OSC 8 de la ligne (2048 octets au plus chacune), désignées par `StyleRun.link`.
+  repeated string links = 3;
 }
 
 message TerminalCursor {

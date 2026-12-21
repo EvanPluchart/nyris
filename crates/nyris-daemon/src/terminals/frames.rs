@@ -270,6 +270,7 @@ pub(super) mod tests {
                 ..Default::default()
             }],
             wrapped: false,
+            ..Default::default()
         }
     }
 

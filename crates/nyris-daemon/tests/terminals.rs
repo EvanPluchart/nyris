@@ -1277,4 +1277,66 @@ mod unix {
         assert_eq!(history, 100);
         conn.terminal_kill(&id).await.unwrap();
     }
+
+    /// Un lien OSC 8 imprimé par le shell arrive aux clients : dans l'image qui montre la ligne, puis
+    /// dans un instantané neuf, avec sa cible sur les seules cellules du texte lié.
+    #[tokio::test]
+    async fn osc8_link_reaches_row() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let mut view = View::attach(&conn, &id, 80, 24).await;
+        // BEL plutôt que ST : pas de `\\` à citer sous dash.
+        conn.terminal_input(
+            &id,
+            &line("printf '\\033]8;;https://a.b/c\\007lien\\033]8;;\\007 fin-%s\\n' $((1+1))"),
+        )
+        .await
+        .unwrap();
+        fn linked(row: &v1::Row) -> Vec<(&str, Option<&str>)> {
+            nyris_protocol::term::cells(row)
+                .iter()
+                .map(|c| (c.text, c.link))
+                .collect()
+        }
+        let mut expected = Vec::new();
+        for c in ["l", "i", "e", "n"] {
+            expected.push((c, Some("https://a.b/c")));
+        }
+        for c in [" ", "f", "i", "n", "-", "2"] {
+            expected.push((c, None));
+        }
+        let deadline = Instant::now() + WAIT;
+        let row = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match timeout(left, view.stream.next()).await {
+                Ok(Some(TerminalUpdate::Frame(f))) => {
+                    let found = f
+                        .rows
+                        .iter()
+                        .filter_map(|r| r.row.clone())
+                        .find(|r| row_text(r).trim_end() == "lien fin-2");
+                    if let Some(row) = found {
+                        break row;
+                    }
+                }
+                other => panic!("image avec le lien attendue : {other:?}"),
+            }
+        };
+        assert_eq!(row.links, ["https://a.b/c"]);
+        assert_eq!(linked(&row), expected);
+
+        let mut stream = conn.terminal_attach(&id, 0, 0).await.unwrap();
+        let Some(TerminalUpdate::Snapshot(s)) = timeout(WAIT, stream.next()).await.unwrap() else {
+            panic!("instantané attendu");
+        };
+        let rows = s.primary.unwrap_or_default().rows;
+        let row = rows
+            .iter()
+            .find(|r| row_text(r).trim_end() == "lien fin-2")
+            .expect("ligne du lien dans l'instantané");
+        assert_eq!(linked(row), expected);
+        conn.terminal_kill(&id).await.unwrap();
+    }
 }
