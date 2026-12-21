@@ -16,7 +16,6 @@ pub struct Settings {
 }
 
 /// Forme du curseur par défaut (un programme peut la changer, voir `terminal::theme::effective_cursor`).
-#[allow(dead_code)] // J2b, retiré à la Task 12
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CursorStyle {
@@ -27,7 +26,6 @@ pub enum CursorStyle {
 
 /// Réglages du terminal, clé `"terminal"` de `settings.json`. Ses sous-clés inconnues (dont
 /// `shell_integration` et `scrollback`, lues par le démon) sont ignorées ici et conservées.
-#[allow(dead_code)] // J2b, retiré à la Task 12
 #[derive(Debug, Clone, PartialEq)]
 pub struct TerminalSettings {
     /// `None` : SF Mono si présente, sinon JetBrains Mono.
@@ -62,7 +60,6 @@ impl Default for TerminalSettings {
     }
 }
 
-#[allow(dead_code)] // J2b, retiré à la Task 12
 impl Settings {
     /// Réglages du terminal. Une valeur invalide garde le défaut et ajoute un avertissement (en
     /// français, nommant la clé) ; le reste du fichier reste valide. Les nombres hors bornes sont

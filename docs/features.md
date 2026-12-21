@@ -82,26 +82,26 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 
 ### Reporté de J1 (spec J1 §8)
 
-- [ ] Thèmes VS Code importés d'OpenVSX (palette du terminal et coloration)
+- [ ] Thèmes VS Code importés d'OpenVSX (palette du terminal et coloration) — en J2c (spec J2 §7)
 
 **Condition de reprise** : fermer, mettre à jour ou relancer l'app ne coupe aucun terminal ; en rouvrant, chaque terminal est là, sortie comprise.
 
 ### Orca : terminaux
 
-- [ ] xterm-class terminal with GPU acceleration, ligatures, fonts, weight, line height, padding, cursor style/blink — orca:src/renderer/src/components/terminal-pane
+- [x] xterm-class terminal with GPU acceleration, ligatures, fonts, weight, line height, padding, cursor style/blink — orca:src/renderer/src/components/terminal-pane — J2b, sans ligatures (un glyphe calé par cellule) ; lecteur d'écran : texte visible et ligne du curseur
 - [x] Persistent terminal daemon: sessions survive app quit/update, live daemon handover — orca:src/main/daemon
 - [x] Native Rust PTY host (`orca-terminal-host`) owning PTYs across daemon upgrades — orca:native/orca-terminal-host
 - [ ] PTY process retirement / descendant cleanup, running terminal limit per computer — orca:src/main/pty
 - [x] Shell-ready detection and environment injection for local PTYs — orca:src/main/providers
 - [ ] Default shell + args; Windows PowerShell/cmd/WSL shell choice; Windows administrator mode — orca:src/main/windows [platform]
 - [ ] ConPTY fallback, Windows job objects, process tree — orca:src/main/windows [platform]
-- [ ] Split panes (horizontal/vertical), pane titles, active/inactive pane opacity, focus follows mouse — orca:src/renderer/src/components/terminal-pane
-- [ ] Scrollback, search in terminal, copy terminal context, reset terminal — orca:src/renderer/src/components/terminal-pane
+- [x] Split panes (horizontal/vertical), pane titles, active/inactive pane opacity, focus follows mouse — orca:src/renderer/src/components/terminal-pane — J2b : splits, opacité, titre de la fenêtre qui suit le panneau actif ; en J2c : titres renommables, focus qui suit la souris
+- [x] Scrollback, search in terminal, copy terminal context, reset terminal — orca:src/renderer/src/components/terminal-pane — J2b : défilement, copier le contexte, effacer, réinitialiser ; en J2c : recherche
 - [ ] Link detection with link-action popover, click/middle-click behaviour, open in Orca browser or system — orca:src/renderer/src/components/link-actions — en J2c : navigateur système ; ouvrir dans le navigateur de Nyris → J12 (spec J2 §8)
 - [ ] OSC 52 clipboard writes for TUIs (also over SSH), copy-on-select, right-click paste, primary-selection middle-click paste — orca:src/renderer/src/components/terminal-pane
 - [ ] Inline images (sixel/iTerm/kitty), dropped/pasted images become file paths — orca:src/renderer/src/components/terminal-pane
-- [ ] Kitty keyboard protocol, macOS Option-as-Alt, JIS Yen→backslash, native key bindings — orca:src/renderer/src/components/terminal-pane
-- [ ] Terminal themes, separate light theme, minimum contrast ratio, bold-in-bright — orca:src/renderer/src/components/terminal-pane
+- [x] Kitty keyboard protocol, macOS Option-as-Alt, JIS Yen→backslash, native key bindings — orca:src/renderer/src/components/terminal-pane — J2b : Option-comme-Alt (un booléen, GPUI ne distingue pas gauche et droite), raccourcis natifs ; en J2c : protocole clavier kitty, JIS ¥
+- [x] Terminal themes, separate light theme, minimum contrast ratio, bold-in-bright — orca:src/renderer/src/components/terminal-pane — J2b : One Dark et Tango qui suivent le thème de l'app
 - [ ] Import Ghostty config/themes — orca:src/main/ghostty
 - [ ] Import Kitty config/themes — orca:src/main/kitty
 - [ ] Import Warp YAML themes (auto-discover folder) — orca:src/main/warp-themes

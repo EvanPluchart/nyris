@@ -9,7 +9,7 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, CursorStyle as Pointer, DispatchPhase, Element,
     ElementId, ElementInputHandler, Entity, Font, FontStyle, FontWeight, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InputHandler, InspectorElementId, LayoutId, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollEvent, ShapedLine, SharedString,
     StrikethroughStyle, Style, TextAlign, TextInputConfiguration, TextRun, UTF16Selection,
     UnderlineStyle, Window, fill, outline, point, px, relative, size,
 };
@@ -172,12 +172,28 @@ impl Look<'_> {
 
 pub struct TerminalElement {
     view: Entity<TerminalView>,
+    /// Libellé, valeur (lignes visibles) et description (ligne du curseur) pour le lecteur
+    /// d'écran ; calculés seulement quand l'accessibilité est active.
+    a11y: Option<[String; 3]>,
 }
 
 impl TerminalElement {
     pub fn new(view: Entity<TerminalView>) -> Self {
-        Self { view }
+        Self { view, a11y: None }
     }
+}
+
+/// Textes lus par le lecteur d'écran : libellé, valeur, description.
+fn a11y_texts(view: &TerminalView) -> [String; 3] {
+    let label = match &view.model.title {
+        Some(title) => format!("Terminal — {title}"),
+        None => "Terminal".into(),
+    };
+    [
+        label,
+        view.model.visible_text().join("\n"),
+        format!("Ligne du curseur : {}", view.model.cursor_line_text()),
+    ]
 }
 
 pub struct Cursor {
@@ -209,7 +225,19 @@ impl Element for TerminalElement {
     type PrepaintState = Prepaint;
 
     fn id(&self) -> Option<ElementId> {
-        None
+        Some("terminal".into())
+    }
+
+    fn a11y_role(&self) -> Option<Role> {
+        Some(Role::Terminal)
+    }
+
+    fn write_a11y_info(&self, node: &mut gpui::accesskit::Node) {
+        if let Some([label, value, description]) = &self.a11y {
+            node.set_label(label.as_str());
+            node.set_value(value.as_str());
+            node.set_description(description.as_str());
+        }
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -223,6 +251,10 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
+        // Avant `prepaint` : `write_a11y_info` est appelé entre les deux, sans fenêtre.
+        self.a11y = window
+            .is_a11y_active()
+            .then(|| a11y_texts(self.view.read(cx)));
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         style.flex_grow = 1.;

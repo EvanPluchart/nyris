@@ -210,6 +210,48 @@ rétablir la taille de police, Copier le contexte du terminal (sortie de la dern
 - **Charge** : `yes` pendant 10 s sans gel de l'interface ni perte d'octets.
 - **3 OS** en CI ; le reste à la main sur le Mac du propriétaire (liste dans le rapport de fin).
 
+### Vérification manuelle de J2b : non vérifiée, à faire par le propriétaire
+
+Sur le Mac du propriétaire, clavier AZERTY, `NYRIS_HOME` temporaire, une seule app, arrêtée par son PID. Noter ce
+qui ne répond pas.
+
+- **Clavier et IME** : touches mortes `^e` → ê, `¨i` → ï, `^` puis espace → ^, envoyées une fois, pré-édition
+  soulignée au curseur ; `é è à ç ù` tapés directement arrivent une fois ; une touche maintenue se répète dans vim,
+  sans menu d'accents ; IME japonais (Kotoeri) : pré-édition et fenêtre des candidats au curseur, Entrée valide une
+  fois ; Option-comme-Alt coupé : Option-e / Option-n composent, Option-←/→ avancent d'un mot dans zsh ; activé :
+  Option-b / Option-f / Option-. dans zsh ; ⌘-←/→ début et fin de ligne ; Tab et Maj-Tab vont au shell sans
+  déplacer le focus, Maj-F10 aussi ; Ctrl-C interrompt `sleep 10`, Ctrl-A / Ctrl-E / Ctrl-R dans zsh ;
+  Maj-PgUp / Maj-PgDn font défiler l'historique.
+- **Raccourcis en AZERTY** : ⌘T, ⌘D, ⌘⇧D, ⌘W, ⌘⌥↑/↓, ⌘C, ⌘V, ⌘A, ⌘=, ⌘+, ⌘-, ⌘0 ; ⌘0 est physiquement ⌘⇧à
+  et ⌘+ est ⌘⇧= : avec `use_key_equivalents = false`, `cmd-0` et `cmd-+` peuvent ne jamais correspondre ; ⌘W
+  ferme le panneau et non la fenêtre, et le menu macOS « Fichier › Fermer la fenêtre » ne l'intercepte pas ; ⌘K
+  ouvre la palette sans octet envoyé ; ⌘B marche depuis un terminal ; F6 change de région.
+- **Souris, sélection, défilement** : sens du défilement au trackpad et sensation de 1,15 ligne par cran avec
+  l'inertie, défilement fluide ; double-clic mot et triple-clic ligne sur un vrai `click_count` ; Option-glisser
+  en bloc (macOS peut intercepter Option-clic) ; Maj+molette rendue horizontale par macOS ; souris dans htop
+  (1000/1006), vim `mouse=a` (1002), less / man sur l'écran alterné (flèches) ; pointeur I-beam ou flèche selon
+  que le programme reçoit la souris ; clic sur un panneau sans focus : il le prend ; couleur de sélection sur
+  One Dark et Tango.
+- **Programmes** : vim, less, htop, tmux, Claude Code ; `yes` pendant 10 s sans gel de l'interface.
+- **Rendu et polices** : couleurs 256 et truecolor ; é, 日本 et emoji alignés sur la grille ; « SF Mono »
+  trouvée ou non (repli JetBrains Mono) ; ⌘= / ⌘- changent vraiment la taille des glyphes, cellule remesurée sur
+  la vraie police.
+- **Presse-papiers** : ⌘C / ⌘V avec d'autres apps (TextEdit, Claude Code) ; un collage de plusieurs lignes dans
+  Claude Code arrive en un seul collage entre crochets, pas en plusieurs messages ; « Copier le contexte du
+  terminal » sous zsh avec l'intégration copie la sortie de la dernière commande.
+- **Panneaux, persistance, démon** : glisser un séparateur (apparence, taille gardée à la réouverture, ajustée
+  quand la fenêtre change de taille) ; opacité 0,9 des panneaux inactifs et 0,5 pendant une coupure, lisible et
+  sans clignotement ; titre de la fenêtre qui suit le panneau actif (titre OSC, vim) ; quitter puis rouvrir :
+  mêmes panneaux, même panneau actif, mêmes sorties ; `nyris daemon stop` puis « Réessayer » : panneaux
+  rattachés ; `nyris term new` app ouverte : le panneau apparaît ; `exit`, Entrée sur le bandeau puis `ls` +
+  Entrée aussitôt : `ls` tourne dans le nouveau shell ; relance refusée (pty-host tué pendant la relance) :
+  bandeau « relance impossible ».
+- **Accessibilité** : VoiceOver lit « Terminal — <titre> », le texte visible et « Ligne du curseur : … » ; le
+  bouton « Relancer » du bandeau de sortie est atteignable et s'active.
+- **Linux et Windows** (CI seulement, à la main si une machine est disponible) : Ctrl-K / Ctrl-W / Ctrl-B vont au
+  shell et Ctrl-Maj-K / W / B à l'app ; `ctrl-shift-c`, `ctrl-shift-v`, `shift-insert` sur les vrais claviers,
+  livraison WM_CHAR sous Windows sans doublon ; AltGr+à → `@` sous Windows.
+
 ## 7. Découpage en plans (décision)
 
 - **J2a — Socle** : démultiplexage du protocole ; pty-host détaché (spawn, E/S, resize, sortie, handover) ;
@@ -223,6 +265,10 @@ rétablir la taille de police, Copier le contexte du terminal (sortie de la dern
   nettoyage des descendants, Windows (choix du shell, ConPTY de repli, job objects, mode administrateur), plafonds
   Linux, presse-papiers Wayland / X11, stationnement des terminaux cachés, terminal flottant et fenêtre de terminal
   autonome, imports Ghostty / Kitty / Warp / OpenVSX avec aperçu, suivi de la palette externe.
+  Reportés de J2b (décisions du plan J2b) : liens OSC 8, titres de panneau renommables, focus qui suit la souris,
+  sonnerie visuelle (`TerminalBell` ignoré en J2b), défilement automatique pendant une sélection glissée,
+  sélection au clavier (en J2b, « Tout sélectionner » seulement) ; reportés de J2a : PID réutilisé sous Windows,
+  sauts de ligne CRLF de ConPTY.
 
 Chaque plan est relu tâche par tâche puis en entier, comme J1 ; J2 n'est fini qu'après J2c.
 

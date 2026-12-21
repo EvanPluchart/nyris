@@ -93,6 +93,8 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   avec Alt, 1 quand le programme reçoit la molette, d'après `terminalScrollSensitivity`,
   `terminalFastScrollSensitivity` et `terminalTuiScrollSensitivity` de
   `src/shared/settings/default-global-settings.ts` (même commit) ; valeurs seulement.
+- Opacité 0,9 du panneau de terminal inactif, dans `crates/nyris-app/src/workspace.rs` : réglage par
+  défaut d'Orca (même commit) ; valeur seulement.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

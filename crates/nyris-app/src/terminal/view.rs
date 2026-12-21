@@ -11,8 +11,9 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Styled,
     Subscription, Task, UTF16Selection, Window, div, font,
 };
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme, Theme};
+use gpui_kit::component::{ActiveTheme, Sizable as _, Theme, h_flex};
 use nyris_protocol::term::modes;
 use nyris_protocol::v1;
 use nyris_runtime::client::TerminalUpdate;
@@ -383,6 +384,19 @@ impl TerminalView {
         }
     }
 
+    /// Relance du shell terminé (Entrée ou bouton du bandeau).
+    fn relaunch(&mut self, cx: &mut Context<Self>) {
+        if self.relaunching {
+            return;
+        }
+        if self.link.is_none() {
+            offline_hint(cx);
+            return;
+        }
+        self.relaunching = true;
+        self.out(Outbound::Relaunch);
+    }
+
     /// Touches encodées pour le shell (propagation arrêtée : ni le texte ni l'IME ne la reçoivent
     /// une seconde fois) ; le reste continue vers le gestionnaire de texte.
     fn key_down(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -394,12 +408,7 @@ impl TerminalView {
         let m = ks.modifiers;
         if ks.key == "enter" && self.model.exited.is_some() && !self.relaunching {
             cx.stop_propagation();
-            if self.link.is_none() {
-                offline_hint(cx);
-                return;
-            }
-            self.relaunching = true;
-            self.out(Outbound::Relaunch);
+            self.relaunch(cx);
             return;
         }
         if m.shift && !(m.control || m.alt || m.platform) {
@@ -872,14 +881,29 @@ fn listen(link: &Link, cx: &mut Context<TerminalView>) -> Task<()> {
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let banner = self.model.exited.map(|code| {
-            div()
+            h_flex()
                 .debug_selector(|| "exit-banner".into())
+                .gap_2()
                 .px_2()
                 .py_1()
                 .text_sm()
                 .bg(cx.theme().muted)
                 .text_color(cx.theme().muted_foreground)
-                .child(banner_text(code, self.relaunch_error.as_deref()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(banner_text(code, self.relaunch_error.as_deref())),
+                )
+                .child(
+                    Button::new("relaunch")
+                        .label("Relancer")
+                        .accessibility_label("Relancer le terminal")
+                        .ghost()
+                        .xsmall()
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|v, _, _, cx| v.relaunch(cx))),
+                )
         });
         div()
             .key_context("Terminal")
@@ -1145,6 +1169,34 @@ mod tests {
         assert!(after.is_some() && after != before, "{after:?}");
     }
 
+    /// Lecteur d'écran : rôle terminal, lignes visibles en valeur, ligne du curseur en description ;
+    /// bandeau de sortie : bouton « Relancer » nommé.
+    #[gpui::test]
+    fn a11y_exposes_text_and_cursor_line(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_accessibility_activation();
+        s.feed(snapshot(10, 3, &["bonjour"], modes::SHOW_CURSOR));
+        let tree =
+            s.cx.update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+        for want in ["Terminal", "bonjour", "Ligne du curseur : bonjour"] {
+            assert!(tree.contains(want), "{want} absent de {tree}");
+        }
+        s.view
+            .update(s.cx, |v, _| v.model.title = Some("vim".into()));
+        frame(s.cx);
+        let tree =
+            s.cx.update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+        assert!(tree.contains("Terminal — vim"), "{tree}");
+        s.view.update(s.cx, |v, cx| v.set_exited(Some(0), cx));
+        frame(s.cx);
+        let tree =
+            s.cx.update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+        assert!(tree.contains("Relancer le terminal"), "{tree}");
+    }
+
     #[gpui::test]
     fn exit_banner_shows_code(cx: &mut TestAppContext) {
         let mut s = setup(cx);
@@ -1396,6 +1448,14 @@ mod tests {
         });
         s.sent();
         s.cx.simulate_keystrokes("enter");
+        frame(s.cx);
+        assert_eq!(s.sent(), vec![Outbound::Relaunch]);
+        // Bouton « Relancer » (bout droit du bandeau) : même relance, une fois.
+        s.feed(Inbound::RelaunchFailed(None));
+        let banner = s.cx.debug_bounds("exit-banner").unwrap();
+        let button = gpui::point(banner.right() - px(20.), banner.center().y);
+        s.cx.simulate_click(button, gpui::Modifiers::default());
+        s.cx.simulate_click(button, gpui::Modifiers::default());
         frame(s.cx);
         assert_eq!(s.sent(), vec![Outbound::Relaunch]);
     }

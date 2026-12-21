@@ -143,6 +143,7 @@ impl Selection {
         })
     }
 
+    #[cfg(test)]
     pub fn contains(&self, p: GridPoint, model: &ScreenModel) -> bool {
         self.span(model)
             .and_then(|s| s.columns(p.line, model.cols))
