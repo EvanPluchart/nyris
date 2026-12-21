@@ -18,8 +18,10 @@ pub const FAILED_RETRY_AFTER: Duration = Duration::from_secs(5);
 /// Ce qu'une image a changé, pour la vue (sélection, cache).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FrameEffect {
+    /// Historique remplacé (nouvelle époque : effacé, redimensionné, écran changé) ; une rafale plus
+    /// haute que l'écran vide aussi l'historique chargé, mais se dit par `scrolled`.
     pub history_reset: bool,
-    /// Lignes passées du haut de l'écran à l'historique.
+    /// Lignes passées du haut de l'écran à l'historique, rafale comprise (même au-delà de l'écran).
     pub scrolled: u32,
     /// Lignes de l'écran remplacées.
     pub changed_rows: Vec<u32>,
@@ -66,9 +68,11 @@ pub struct ScreenModel {
     limit: usize,
     /// Requête d'historique en vol, encore valable : ticket et `start` demandé.
     pending: Option<(u64, u32)>,
-    /// `lines_pushed` et `epoch` de la dernière image : numérotation absolue de l'historique.
+    /// `lines_pushed` et `epoch` de la dernière image : numérotation absolue de l'historique ;
+    /// `synced` : une image les a donnés (l'instantané ne les porte pas).
     pushed: u64,
     epoch: u64,
+    synced: bool,
 }
 
 /// Ligne et sa révision : neuve à chaque remplacement, gardée quand la ligne passe à l'historique.
@@ -145,6 +149,7 @@ impl ScreenModel {
             pending: None,
             pushed: 0,
             epoch: 0,
+            synced: false,
         };
         m.screen.resize_with(m.lines.into(), empty_line);
         m.cap_history();
@@ -172,12 +177,23 @@ impl ScreenModel {
         self.lines = to_u16(f.lines);
         self.screen.resize_with(self.lines.into(), empty_line);
         if f.history_reset {
+            // Rafale plus haute que l'écran : le démon remet à zéro sans changer d'époque, les lignes
+            // ont défilé de la différence des compteurs ; l'historique chargé, troué, se redemande.
+            let burst = (self.synced && f.epoch == self.epoch)
+                .then(|| f.lines_pushed.saturating_sub(self.pushed))
+                .filter(|&n| n > 0);
+            match burst {
+                // Même époque : un échec de page tient toujours (voir `scroll_lines`).
+                Some(n) => effect.scrolled = u32::try_from(n).unwrap_or(u32::MAX),
+                None => {
+                    effect.history_reset = true;
+                    self.failed_at = None;
+                }
+            }
             self.history.clear();
             self.history_complete = self.history_limit() == 0;
-            self.failed_at = None;
             self.display_offset = 0;
             self.pending = None;
-            effect.history_reset = true;
         } else if f.scrolled_into_history > 0 {
             let n = (f.scrolled_into_history as usize).min(self.screen.len());
             for l in self.screen.drain(..n) {
@@ -194,6 +210,7 @@ impl ScreenModel {
         }
         self.pushed = f.lines_pushed;
         self.epoch = f.epoch;
+        self.synced = true;
         for fr in &f.rows {
             if let Some(slot) = self.screen.get_mut(fr.index as usize) {
                 *slot = line(fr.row.clone().unwrap_or_default());
@@ -207,6 +224,19 @@ impl ScreenModel {
     /// Lignes d'historique chargées (les plus anciennes se demandent au démon en remontant).
     pub fn loaded_history(&self) -> usize {
         self.history.len()
+    }
+
+    /// Compteur absolu des lignes entrées dans l'historique, tel que la dernière image le donne
+    /// (`Frame.lines_pushed`) ; 0 avant la première image.
+    #[cfg_attr(not(test), expect(dead_code, reason = "lu par la recherche (tâche 7)"))]
+    pub fn lines_pushed(&self) -> u64 {
+        self.pushed
+    }
+
+    /// Époque de l'historique, celle de la dernière image ; 0 avant la première image.
+    #[cfg_attr(not(test), expect(dead_code, reason = "lu par la recherche (tâche 7)"))]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Tout l'historique du démon est chargé.
@@ -402,8 +432,8 @@ impl ScreenModel {
         viewport_row as i64 - self.display_offset as i64
     }
 
-    /// L'écran alternatif n'a pas d'historique.
-    fn history_limit(&self) -> usize {
+    /// Lignes d'historique gardées au plus ; l'écran alternatif n'en a pas.
+    pub fn history_limit(&self) -> usize {
         if self.modes & modes::ALT_SCREEN != 0 {
             0
         } else {
@@ -745,7 +775,7 @@ mod tests {
 
     /// Page en échec (le lien a déjà réessayé) : l'attente est libérée, la vue montée au-delà du
     /// chargé pendant l'attente revient au sommet chargé ; ni les images ni la copie ne redemandent ;
-    /// une page reçue ou une remise à zéro efface l'échec (report 15, F16).
+    /// une page reçue ou une nouvelle époque efface l'échec, pas une rafale (report 15, F16).
     #[test]
     fn failed_page_releases_pending() {
         let t0 = Instant::now();
@@ -769,8 +799,14 @@ mod tests {
         // Vue au sommet qui manque de lignes : ni les images ni la copie ne redemandent.
         assert_eq!(m.apply_frame(&frame(&m, 0, &[(1, "x")])).fetch, None);
         assert_eq!(m.fetch_more(), None);
-        // Remise à zéro : l'échec est oublié.
+        // Rafale plus haute que l'écran (même époque) : l'échec tient, rien n'est redemandé.
         reset(&mut m, 200, &["r200", "r201"]);
+        assert!(m.history_failed());
+        assert_eq!(m.fetch_more(), None);
+        // Nouvelle époque : l'échec est oublié.
+        let mut f = frame(&m, 0, &[]);
+        (f.history_reset, f.epoch) = (true, m.epoch + 1);
+        m.apply_frame(&f);
         assert!(!m.history_failed());
         assert!(m.fetch_more().is_some());
     }

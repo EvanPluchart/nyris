@@ -10,11 +10,33 @@ use super::model::{FrameEffect, ScreenModel};
 /// Séparateurs de mots par défaut d'alacritty (`semantic_escape_chars`).
 pub const WORD_SEPARATORS: &str = ",│`|:\"' ()[]{}<>\t";
 
-/// Point de la grille : `line` 0.. l'écran, < 0 l'historique (-1 juste au-dessus).
+/// Moitié de la cellule sous le pointeur. `Left` avant `Right` : l'ordre des points suit la lecture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Side {
+    #[default]
+    Left,
+    Right,
+}
+
+/// Point de la grille : `line` 0.. l'écran, < 0 l'historique (-1 juste au-dessus) ; `side` : moitié
+/// de la cellule (la sélection simple n'inclut une cellule que si le glissé en passe la moitié ; les
+/// autres genres l'ignorent).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GridPoint {
     pub line: i64,
     pub col: u16,
+    pub side: Side,
+}
+
+impl GridPoint {
+    /// Point sur la moitié gauche de sa cellule.
+    pub fn new(line: i64, col: u16) -> Self {
+        Self {
+            line,
+            col,
+            side: Side::Left,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,44 +118,42 @@ impl Selection {
         self.head.line -= lines;
     }
 
-    /// Bornes étendues ; `None` pour un simple clic (rien de sélectionné).
-    // ponytail: pas de demi-cellule (côté du clic) ; un glissé inclut ses deux cellules extrêmes.
+    /// Bornes étendues ; `None` si rien n'est sélectionné (simple clic, glissé qui ne passe la moitié
+    /// d'aucune cellule).
     pub fn span(&self, model: &ScreenModel) -> Option<Span> {
         let (lo, hi) = (self.anchor.min(self.head), self.anchor.max(self.head));
         let last_col = model.cols.saturating_sub(1);
         let (start, end) = match self.kind {
-            SelectionKind::Simple if lo == hi => return None,
-            SelectionKind::Simple => (wide_edge(model, lo, -1), wide_edge(model, hi, 1)),
+            SelectionKind::Simple => {
+                // Moitié droite au début : sa cellule n'est pas passée, la sélection commence à la
+                // suivante ; moitié gauche à la fin : elle s'arrête à la précédente.
+                let start = match lo.side {
+                    Side::Right if lo.col >= last_col => GridPoint::new(lo.line + 1, 0),
+                    Side::Right => GridPoint::new(lo.line, lo.col + 1),
+                    Side::Left => lo,
+                };
+                let end = match hi.side {
+                    Side::Left if hi.col == 0 => GridPoint::new(hi.line - 1, last_col),
+                    Side::Left => GridPoint::new(hi.line, hi.col - 1),
+                    Side::Right => hi,
+                };
+                if (start.line, start.col) > (end.line, end.col) {
+                    return None;
+                }
+                (wide_edge(model, start, -1), wide_edge(model, end, 1))
+            }
             SelectionKind::Word => (word_edge(model, lo, -1), word_edge(model, hi, 1)),
             SelectionKind::Line => (
-                GridPoint {
-                    line: logical_start(model, lo.line),
-                    col: 0,
-                },
-                GridPoint {
-                    line: logical_end(model, hi.line),
-                    col: last_col,
-                },
+                GridPoint::new(logical_start(model, lo.line), 0),
+                GridPoint::new(logical_end(model, hi.line), last_col),
             ),
             SelectionKind::All => (
-                GridPoint {
-                    line: -(model.loaded_history() as i64),
-                    col: 0,
-                },
-                GridPoint {
-                    line: i64::from(model.lines) - 1,
-                    col: last_col,
-                },
+                GridPoint::new(-(model.loaded_history() as i64), 0),
+                GridPoint::new(i64::from(model.lines) - 1, last_col),
             ),
             SelectionKind::Block => (
-                GridPoint {
-                    line: lo.line,
-                    col: lo.col.min(hi.col),
-                },
-                GridPoint {
-                    line: hi.line,
-                    col: lo.col.max(hi.col),
-                },
+                GridPoint::new(lo.line, lo.col.min(hi.col)),
+                GridPoint::new(hi.line, lo.col.max(hi.col)),
             ),
         };
         Some(Span {
@@ -190,8 +210,9 @@ impl Selection {
         out
     }
 
-    /// Suit une image : `None` (effacée) si l'historique est remis à zéro ou si une ligne remplacée
-    /// la touche ; décalée des lignes passées à l'historique sinon.
+    /// Suit une image : `None` (effacée) si l'historique est remis à zéro, si ses lignes sont sorties
+    /// de l'historique ou si une ligne remplacée la touche ; décalée des lignes passées à l'historique
+    /// sinon, même plus d'un écran d'un coup (une rafale).
     pub fn after_frame(mut self, effect: &FrameEffect, model: &ScreenModel) -> Option<Self> {
         if effect.history_reset {
             return None;
@@ -199,6 +220,9 @@ impl Selection {
         self.shift(effect.scrolled.into());
         if self.kind == SelectionKind::All {
             return Some(self);
+        }
+        if self.anchor.min(self.head).line < -(model.history_limit() as i64) {
+            return None;
         }
         if let Some(span) = self.span(model) {
             let lines = span.start.line..=span.end.line;
@@ -261,10 +285,10 @@ fn step(model: &ScreenModel, p: GridPoint, dir: i64) -> Option<GridPoint> {
             });
         }
         let up = p.line - 1;
-        model.row_at(up)?.wrapped.then_some(GridPoint {
-            line: up,
-            col: last_col,
-        })
+        model
+            .row_at(up)?
+            .wrapped
+            .then_some(GridPoint::new(up, last_col))
     } else {
         if p.col < last_col {
             return Some(GridPoint {
@@ -272,10 +296,10 @@ fn step(model: &ScreenModel, p: GridPoint, dir: i64) -> Option<GridPoint> {
                 ..p
             });
         }
-        model.row_at(p.line)?.wrapped.then_some(GridPoint {
-            line: p.line + 1,
-            col: 0,
-        })
+        model
+            .row_at(p.line)?
+            .wrapped
+            .then_some(GridPoint::new(p.line + 1, 0))
     }
 }
 
@@ -337,8 +361,17 @@ mod tests {
         })
     }
 
+    /// Moitié gauche de la cellule.
     fn p(line: i64, col: u16) -> GridPoint {
-        GridPoint { line, col }
+        GridPoint::new(line, col)
+    }
+
+    /// Moitié droite de la cellule : fin d'un glissé qui l'inclut.
+    fn r(line: i64, col: u16) -> GridPoint {
+        GridPoint {
+            side: Side::Right,
+            ..p(line, col)
+        }
     }
 
     #[test]
@@ -436,13 +469,13 @@ mod tests {
             ..Default::default()
         });
         let mut sel = Selection::new(p(0, 0), SelectionKind::Simple);
-        sel.extend(p(0, 9));
+        sel.extend(r(0, 9));
         assert_eq!(sel.text(&m), "日本");
         // Simple clic : rien.
         assert_eq!(Selection::new(p(0, 0), SelectionKind::Simple).text(&m), "");
         // Sélection dans l'historique, de bas en haut.
         let m = model(10, &[("écran", false)], &["vieux", "plus vieux"]);
-        let mut sel = Selection::new(p(0, 2), SelectionKind::Simple);
+        let mut sel = Selection::new(r(0, 2), SelectionKind::Simple);
         sel.extend(p(-2, 5));
         assert_eq!(sel.text(&m), "vieux\nvieux\nécr");
     }
@@ -452,7 +485,7 @@ mod tests {
     fn blank_middle_row_kept() {
         let m = model(10, &[("a", false), ("", false), ("b", false)], &[]);
         let mut simple = Selection::new(p(0, 0), SelectionKind::Simple);
-        simple.extend(p(2, 0));
+        simple.extend(r(2, 0));
         assert_eq!(simple.text(&m), "a\n\nb");
         let mut line = Selection::new(p(0, 0), SelectionKind::Line);
         line.extend(p(2, 0));
@@ -486,7 +519,7 @@ mod tests {
         });
         // Du milieu de 日 (espacement, col 2) au début de 本 (col 3) : 日本, colonnes 1..5.
         let mut sel = Selection::new(p(0, 2), SelectionKind::Simple);
-        sel.extend(p(0, 3));
+        sel.extend(r(0, 3));
         assert_eq!(sel.text(&m), "日本");
         assert_eq!(sel.span(&m).unwrap().columns(0, 10), Some(1..5));
     }
@@ -495,7 +528,7 @@ mod tests {
     fn selection_shifts_with_scroll() {
         let mut m = model(10, &[("a", false), ("bonjour", false), ("c", false)], &[]);
         let mut sel = Selection::new(p(1, 0), SelectionKind::Simple);
-        sel.extend(p(1, 6));
+        sel.extend(r(1, 6));
         let effect = m.apply_frame(&v1::Frame {
             cols: 10,
             lines: 3,
@@ -506,6 +539,121 @@ mod tests {
         let sel = sel.after_frame(&effect, &m).expect("gardée");
         assert_eq!(sel.text(&m), "bonjour");
         assert!(sel.contains(p(-1, 3), &m));
+    }
+
+    /// Une cellule n'est prise que si le glissé en passe la moitié, aux deux bouts, à travers les
+    /// rangées.
+    #[test]
+    fn half_cell_edges() {
+        let m = model(4, &[("abcd", false), ("efgh", false)], &[]);
+        let sel = |a: GridPoint, b: GridPoint| {
+            let mut s = Selection::new(a, SelectionKind::Simple);
+            s.extend(b);
+            s.text(&m)
+        };
+        // Une cellule, de sa moitié gauche à sa moitié droite, dans un sens ou dans l'autre.
+        assert_eq!(sel(p(0, 1), r(0, 1)), "b");
+        assert_eq!(sel(r(0, 1), p(0, 1)), "b");
+        // De la moitié droite de b à la moitié gauche de c : aucune moitié passée.
+        assert_eq!(sel(r(0, 1), p(0, 2)), "");
+        assert_eq!(sel(r(0, 1), r(0, 2)), "c");
+        // Fin de rangée à début de la suivante : rien ; au-delà, la rangée suivante seule.
+        assert_eq!(sel(r(0, 3), p(1, 0)), "");
+        assert_eq!(sel(r(0, 3), r(1, 1)), "ef");
+        assert_eq!(sel(p(0, 3), p(1, 0)), "d");
+        // Les autres genres ignorent la moitié.
+        let mut block = Selection::new(r(0, 1), SelectionKind::Block);
+        block.extend(p(1, 2));
+        assert_eq!(block.text(&m), "bc\nfg");
+    }
+
+    /// Rafale plus haute que l'écran (remise à zéro de même époque) : la sélection suit les lignes
+    /// poussées dans l'historique, et retrouve son texte une fois l'historique rechargé.
+    #[test]
+    fn selection_follows_burst_into_history() {
+        let mut m = model(10, &[("a", false), ("bonjour", false), ("c", false)], &[]);
+        // Première image : la numérotation absolue est connue (`lines_pushed` 7, époque 2).
+        m.apply_frame(&v1::Frame {
+            cols: 10,
+            lines: 3,
+            lines_pushed: 7,
+            epoch: 2,
+            ..Default::default()
+        });
+        let mut sel = Selection::new(p(1, 0), SelectionKind::Simple);
+        sel.extend(r(1, 6));
+        // Deux écrans d'un coup : le démon remet l'historique à zéro, même époque, 6 lignes de plus.
+        let fresh = |t: &str| Some(row(t, false));
+        let effect = m.apply_frame(&v1::Frame {
+            cols: 10,
+            lines: 3,
+            history_reset: true,
+            lines_pushed: 13,
+            epoch: 2,
+            rows: (0..3)
+                .map(|index| v1::FrameRow {
+                    index,
+                    row: fresh("neuf"),
+                })
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!((m.lines_pushed(), m.epoch()), (13, 2));
+        let sel = sel.after_frame(&effect, &m).expect("suivie, pas effacée");
+        assert_eq!(sel.head().line, 1 - 6);
+        // L'historique rechargé (index 0 juste au-dessus de l'écran) : même texte.
+        let fetch = m.fetch_more().expect("page demandée");
+        let older = ["x", "x", "x", "c", "bonjour", "a"];
+        m.apply_fetch(
+            fetch.ticket,
+            v1::Rows {
+                rows: older.iter().map(|t| row(t, false)).collect(),
+                lines_pushed: 13,
+                epoch: 2,
+            },
+        );
+        assert_eq!(sel.text(&m), "bonjour");
+        // Nouvelle époque (redimensionnement, écran alterné) : effacée.
+        let effect = m.apply_frame(&v1::Frame {
+            cols: 10,
+            lines: 3,
+            history_reset: true,
+            lines_pushed: 13,
+            epoch: 3,
+            ..Default::default()
+        });
+        assert_eq!(sel.clone().after_frame(&effect, &m), None);
+    }
+
+    /// Lignes sorties de l'historique (au-delà de sa limite) : la sélection qui les portait part.
+    #[test]
+    fn selection_dropped_past_history_limit() {
+        let mut m = ScreenModel::from_snapshot(&v1::TerminalSnapshot {
+            cols: 10,
+            rows: 2,
+            primary: Some(v1::TerminalGrid {
+                rows: vec![row("a", false), row("b", false)],
+                ..Default::default()
+            }),
+            alt: Some(v1::TerminalGrid::default()),
+            scrollback_limit: Some(3),
+            ..Default::default()
+        });
+        let mut sel = Selection::new(p(0, 0), SelectionKind::Simple);
+        sel.extend(r(0, 0));
+        let scroll = |m: &mut ScreenModel, n: u32| {
+            m.apply_frame(&v1::Frame {
+                cols: 10,
+                lines: 2,
+                scrolled_into_history: n,
+                lines_pushed: m.lines_pushed() + u64::from(n),
+                ..Default::default()
+            })
+        };
+        let effect = scroll(&mut m, 2);
+        let sel = sel.after_frame(&effect, &m).expect("ligne -2, gardée");
+        let effect = scroll(&mut m, 2);
+        assert_eq!(sel.after_frame(&effect, &m), None, "ligne -4 : sortie");
     }
 
     #[test]
@@ -525,7 +673,7 @@ mod tests {
         };
         let mut m = model(10, &[("a", false), ("bonjour", false), ("c", false)], &[]);
         let mut sel = Selection::new(p(1, 0), SelectionKind::Simple);
-        sel.extend(p(1, 6));
+        sel.extend(r(1, 6));
         // Une autre ligne change : gardée.
         let effect = m.apply_frame(&frame(&[2], false));
         let sel = sel

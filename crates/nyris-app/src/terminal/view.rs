@@ -25,7 +25,8 @@ use super::link::{INBOUND_CAPACITY, Inbound, Link, Outbound};
 use super::metrics::{CellMetrics, cell_metrics, pick_family};
 use super::model::ScreenModel;
 use super::mouse::{
-    MouseAction, MouseMode, ReportButton, ScrollAccumulator, cell_at, encode_mouse, mouse_mode,
+    MouseAction, MouseMode, ReportButton, ScrollAccumulator, autoscroll_lines, cell_at,
+    encode_mouse, mouse_mode, side_at,
 };
 use super::selection::{GridPoint, Selection, SelectionKind};
 use super::theme::{Rgb, TermPalette, effective_cursor, palette_for};
@@ -44,6 +45,8 @@ const APP_SCROLL_SENSITIVITY: f32 = 1.0;
 /// part au presse-papiers.
 const COPY_ALL_PAGES: u32 = 10;
 const COPY_ALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Glissé de sélection hors de la grille : un pas de défilement par période.
+const AUTOSCROLL_EVERY: Duration = Duration::from_millis(50);
 
 /// Ce que la vue dit à son espace de travail.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +97,8 @@ pub struct TerminalView {
     pub(crate) selection: Option<Selection>,
     /// Glissé de sélection commencé dans cette vue.
     selecting: bool,
+    /// Glissé de sélection hors de la grille, en hauteur : la vue défile tant qu'il y reste.
+    autoscroll: Option<Autoscroll>,
     /// Bouton dont l'appui est parti au programme : son relâché suivra, même hors de la vue.
     reported: Option<ReportButton>,
     /// Dernière cellule rapportée en mouvement : un rapport par cellule, pas par pixel.
@@ -117,9 +122,19 @@ pub struct TerminalView {
     /// Rangées (et lignes du curseur) dont le texte du lecteur d'écran a été recalculé.
     #[cfg(test)]
     pub a11y_rows_built: usize,
+    /// Pointeur posé au dernier rendu.
+    #[cfg(test)]
+    pub painted_pointer: Option<gpui::CursorStyle>,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
+
+/// Dernière position du glissé hors de la grille, et la tâche qui fait défiler.
+struct Autoscroll {
+    pos: Point<Pixels>,
+    origin: Point<Pixels>,
+    _task: Task<()>,
+}
 
 /// Pages demandées par la copie en cours ; sa tâche écrit ce qui est chargé au terme du délai.
 struct CopyAll {
@@ -214,6 +229,7 @@ impl TerminalView {
             reattaching: false,
             selection: None,
             selecting: false,
+            autoscroll: None,
             reported: None,
             last_motion: None,
             scroll: ScrollAccumulator::default(),
@@ -230,6 +246,8 @@ impl TerminalView {
             painted_underlines: Vec::new(),
             #[cfg(test)]
             a11y_rows_built: 0,
+            #[cfg(test)]
+            painted_pointer: None,
         }
     }
 
@@ -334,9 +352,23 @@ impl TerminalView {
         }
     }
 
+    /// Fin de la copie de « Tout sélectionner » : tout ce qui est chargé, même si une remise à zéro a
+    /// effacé la sélection entre-temps ; un avis si l'historique n'a pas pu être chargé en entier.
     fn finish_copy(&mut self, cx: &mut Context<Self>) {
-        if self.copy_all.take().is_some() {
-            self.write_selection(cx);
+        if self.copy_all.take().is_none() {
+            return;
+        }
+        let top = GridPoint::new(-(self.model.loaded_history() as i64), 0);
+        let text = Selection::new(top, SelectionKind::All).text(&self.model);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if !self.model.history_complete() {
+            struct Incomplete;
+            show_toast(
+                Notification::warning("Seules les lignes chargées sont au presse-papiers.")
+                    .title("Historique incomplet copié")
+                    .id::<Incomplete>(),
+                cx,
+            );
         }
     }
 
@@ -360,10 +392,7 @@ impl TerminalView {
     /// De la plus ancienne ligne chargée à la dernière ligne de l'écran (la sélection au clavier de
     /// J2b).
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        let top = GridPoint {
-            line: -(self.model.loaded_history() as i64),
-            col: 0,
-        };
+        let top = GridPoint::new(-(self.model.loaded_history() as i64), 0);
         self.selection = Some(Selection::new(top, SelectionKind::All));
         cx.notify();
     }
@@ -450,6 +479,13 @@ impl TerminalView {
                     .and_then(|sel| sel.after_frame(&effect, &self.model));
                 if let Some(fetch) = effect.fetch {
                     self.out(Outbound::Scrollback(fetch));
+                }
+                // Copie en cours : l'historique remplacé se recharge aussitôt, pages recomptées.
+                if let Some(job) = &mut self.copy_all {
+                    if effect.history_reset {
+                        job.pages = 0;
+                    }
+                    self.copy_more(cx);
                 }
             }
             Inbound::Rows { ticket, rows } => {
@@ -666,9 +702,12 @@ impl TerminalView {
         }
     }
 
-    /// Le programme reçoit la souris (Maj la garde pour la sélection locale).
+    /// Le programme reçoit la souris : Maj la garde pour la sélection locale, une vue remontée dans
+    /// l'historique aussi (ses lignes ne sont pas celles du programme).
     pub(super) fn mouse_reported(&self, mods: gpui::Modifiers) -> bool {
-        mouse_mode(self.model.modes) != MouseMode::Off && !mods.shift
+        mouse_mode(self.model.modes) != MouseMode::Off
+            && !mods.shift
+            && self.model.display_offset == 0
     }
 
     /// Cellule sous `pos` ; `origin` : coin de l'élément.
@@ -684,10 +723,14 @@ impl TerminalView {
         )
     }
 
-    fn grid_point(&self, (col, row): (u16, u16)) -> GridPoint {
+    /// Point de la grille sous `pos`, moitié de cellule comprise ; bornée à la grille.
+    fn grid_point(&self, pos: Point<Pixels>, origin: Point<Pixels>) -> GridPoint {
+        let (col, row) = self.mouse_cell(pos, origin);
+        let m = &self.model;
         GridPoint {
-            line: i64::from(row) - self.model.display_offset as i64,
+            line: i64::from(row) - m.display_offset as i64,
             col,
+            side: side_at(pos, origin, self.settings.padding, &self.metrics, m.cols),
         }
     }
 
@@ -704,13 +747,17 @@ impl TerminalView {
     }
 
     /// Clic dans la grille (le focus est pris avant, par `click_focus`) : rapport au programme ou
-    /// sélection locale (1 clic simple, Alt bloc, 2 clics mot, 3 clics ligne, Maj étend).
+    /// sélection locale (1 clic simple, Alt bloc, 2 clics mot, 3 clics ligne, Maj étend). Le clic qui
+    /// active la fenêtre ne fait que prendre le focus.
     pub(super) fn mouse_down(
         &mut self,
         e: &MouseDownEvent,
         origin: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if e.first_mouse {
+            return;
+        }
         let cell = self.mouse_cell(e.position, origin);
         if self.mouse_reported(e.modifiers) {
             let b = match e.button {
@@ -727,7 +774,7 @@ impl TerminalView {
         if e.button != MouseButton::Left {
             return;
         }
-        let at = self.grid_point(cell);
+        let at = self.grid_point(e.position, origin);
         match &mut self.selection {
             Some(sel) if e.modifiers.shift && e.click_count == 1 => sel.extend(at),
             _ => {
@@ -745,7 +792,9 @@ impl TerminalView {
     }
 
     /// Mouvement, dans la vue ou non (`hovered`) : glissé de sélection commencé ici, ou rapport
-    /// (glissé d'un appui rapporté ; mode 1003 : tout mouvement sur la vue), une fois par cellule.
+    /// (glissé d'un appui rapporté ; mode 1003 : tout mouvement sans bouton sur la vue), une fois par
+    /// cellule. Un bouton tenu appartient au panneau où il a été pressé : les autres ne rapportent
+    /// rien.
     pub(super) fn mouse_move(
         &mut self,
         e: &MouseMoveEvent,
@@ -758,19 +807,19 @@ impl TerminalView {
         if e.pressed_button.is_none() {
             self.selecting = false;
             self.reported = None;
+            self.autoscroll = None;
         }
         if self.selecting {
-            let at = self.grid_point(cell);
-            if let Some(sel) = self.selection.as_mut().filter(|s| s.head() != at) {
-                sel.extend(at);
-                cx.notify();
-            }
+            self.drag_to(e.position, origin, cx);
             return;
         }
         let report = match mouse_mode(self.model.modes) {
             MouseMode::Off | MouseMode::Click => false,
             MouseMode::Drag => self.reported.is_some(),
-            MouseMode::Motion => self.reported.is_some() || (hovered && !e.modifiers.shift),
+            MouseMode::Motion => {
+                self.reported.is_some()
+                    || (hovered && e.pressed_button.is_none() && self.mouse_reported(e.modifiers))
+            }
         };
         if report && self.last_motion != Some(cell) {
             self.last_motion = Some(cell);
@@ -778,9 +827,59 @@ impl TerminalView {
         }
     }
 
+    /// Glissé de sélection jusqu'à `pos` ; au-dessus ou au-dessous de la grille, la vue défile d'un
+    /// pas toutes les `AUTOSCROLL_EVERY` tant qu'il y reste, la sélection suivant le bord.
+    fn drag_to(&mut self, pos: Point<Pixels>, origin: Point<Pixels>, cx: &mut Context<Self>) {
+        let m = &self.metrics;
+        let outside = autoscroll_lines(pos, origin, self.settings.padding, m, self.model.lines);
+        if outside == 0 {
+            self.autoscroll = None;
+        } else if let Some(a) = &mut self.autoscroll {
+            (a.pos, a.origin) = (pos, origin);
+        } else {
+            let task = cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(AUTOSCROLL_EVERY).await;
+                    if this.update(cx, |v, cx| v.autoscroll_step(cx)).is_err() {
+                        break;
+                    }
+                }
+            });
+            self.autoscroll = Some(Autoscroll {
+                pos,
+                origin,
+                _task: task,
+            });
+        }
+        let at = self.grid_point(pos, origin);
+        if let Some(sel) = self.selection.as_mut().filter(|s| s.head() != at) {
+            sel.extend(at);
+            cx.notify();
+        }
+    }
+
+    /// Un pas du défilement d'un glissé hors de la grille. `scroll_lines` garde ses bornes : sur un
+    /// historique en échec, la vue reste au sommet chargé et la page n'est redemandée qu'après
+    /// `FAILED_RETRY_AFTER`.
+    fn autoscroll_step(&mut self, cx: &mut Context<Self>) {
+        let Some(a) = &self.autoscroll else {
+            return;
+        };
+        let (pos, origin) = (a.pos, a.origin);
+        let m = &self.metrics;
+        let lines = autoscroll_lines(pos, origin, self.settings.padding, m, self.model.lines);
+        let now = cx.background_executor().now();
+        if let Some(fetch) = self.model.scroll_lines(lines, now) {
+            self.out(Outbound::Scrollback(fetch));
+        }
+        self.drag_to(pos, origin, cx);
+        cx.notify();
+    }
+
     /// Relâché, même hors de la vue : celui d'un appui rapporté part au programme.
     pub(super) fn mouse_up(&mut self, e: &MouseUpEvent, origin: Point<Pixels>) {
         self.selecting = false;
+        self.autoscroll = None;
         if let Some(b) = self.reported.take()
             && mouse_mode(self.model.modes) != MouseMode::Off
         {
@@ -1028,6 +1127,9 @@ impl Render for TerminalView {
             .key_context("Terminal")
             .track_focus(&self.focus_handle)
             .capture_any_mouse_down(cx.listener(Self::click_focus))
+            // Maj change le pointeur (sélection locale ou rapport au programme) : sans attendre un
+            // autre rendu.
+            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             .on_key_down(cx.listener(Self::key_down))
             .relative()
             .size_full()
@@ -1872,6 +1974,15 @@ mod tests {
         )
     }
 
+    /// Moitié gauche, moitié droite de la cellule (colonne, ligne).
+    fn left(col: u16, line: u16) -> Point<Pixels> {
+        at(col, line) - gpui::point(px(3.), px(0.))
+    }
+
+    fn right(col: u16, line: u16) -> Point<Pixels> {
+        at(col, line) + gpui::point(px(3.), px(0.))
+    }
+
     fn shift() -> gpui::Modifiers {
         gpui::Modifiers {
             shift: true,
@@ -1896,6 +2007,335 @@ mod tests {
                 v.selection.as_ref().map(|s| s.text(&v.model))
             })
         }
+
+        /// Ce que copierait ⌘C : `None` si rien n'est sélectionné.
+        fn copied(&mut self) -> Option<String> {
+            self.view.read_with(self.cx, |v, _| v.selected_text())
+        }
+
+        fn offset(&mut self) -> usize {
+            self.view.read_with(self.cx, |v, _| v.model.display_offset)
+        }
+
+        fn fetches(&mut self) -> Vec<FetchRequest> {
+            self.sent()
+                .into_iter()
+                .filter_map(|m| match m {
+                    Outbound::Scrollback(f) => Some(f),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn drag(&mut self, from: Point<Pixels>, to: Point<Pixels>) {
+            let none = gpui::Modifiers::default();
+            self.cx.simulate_mouse_down(from, MouseButton::Left, none);
+            self.cx.simulate_mouse_move(to, MouseButton::Left, none);
+            self.cx.simulate_mouse_up(to, MouseButton::Left, none);
+            frame(self.cx);
+        }
+    }
+
+    /// Glissé dans une seule cellule : prise dès qu'il en passe la moitié ; d'une moitié droite à la
+    /// moitié gauche voisine : rien.
+    #[gpui::test]
+    fn drag_past_half_cell_selects_it(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &["abcdef"], 0));
+        s.drag(left(2, 0), right(2, 0));
+        assert_eq!(s.copied().as_deref(), Some("c"));
+        let painted = s.view.read_with(s.cx, |v, _| v.painted_selection.clone());
+        assert_eq!(painted, [(0, 2..3)]);
+        s.drag(right(2, 0), left(3, 0));
+        assert_eq!(s.copied(), None);
+        // Vers la gauche : de la moitié droite de d à la moitié gauche de b, b à d.
+        s.drag(right(3, 0), left(1, 0));
+        assert_eq!(s.copied().as_deref(), Some("bcd"));
+    }
+
+    /// Clic sans glissé : rien de sélectionné, rien de peint, rien à copier.
+    #[gpui::test]
+    fn click_without_drag_selects_nothing(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &["abcdef"], 0));
+        s.drag(left(1, 0), right(4, 0));
+        assert_eq!(s.copied().as_deref(), Some("bcde"));
+        s.cx.simulate_click(right(2, 0), gpui::Modifiers::default());
+        frame(s.cx);
+        assert_eq!(s.copied(), None);
+        let painted = s.view.read_with(s.cx, |v, _| v.painted_selection.clone());
+        assert!(painted.is_empty(), "{painted:?}");
+    }
+
+    /// Clic qui active la fenêtre : il donne le focus, rien ne part au programme (ni appui ni
+    /// relâché, ni mouvement du bouton tenu) ; le clic suivant est rapporté.
+    #[gpui::test]
+    fn first_mouse_click_not_reported(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let mode = modes::MOUSE_DRAG | modes::SGR_MOUSE;
+        s.feed(snapshot(10, 3, &[], mode));
+        s.sent();
+        s.cx.simulate_event(MouseDownEvent {
+            position: at(1, 0),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: true,
+            ..Default::default()
+        });
+        s.cx.simulate_mouse_move(at(3, 0), MouseButton::Left, gpui::Modifiers::default());
+        s.cx.simulate_mouse_up(at(3, 0), MouseButton::Left, gpui::Modifiers::default());
+        frame(s.cx);
+        let focus = s.view.read_with(s.cx, |v, _| v.focus_handle.clone());
+        s.cx.update(|window, _| assert!(focus.is_focused(window)));
+        assert!(s.inputs().is_empty());
+        assert_eq!(s.copied(), None);
+        s.cx.simulate_click(at(1, 0), gpui::Modifiers::default());
+        frame(s.cx);
+        assert_eq!(s.inputs(), bytes(&[b"\x1b[<0;2;1M", b"\x1b[<0;2;1m"]));
+    }
+
+    /// Vue remontée dans l'historique : la souris sélectionne localement même si le programme la
+    /// demande, la molette redescend la vue ; en bas, le clic part de nouveau au programme.
+    #[gpui::test]
+    fn scrolled_back_mouse_selects_locally(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let mode = modes::MOUSE_REPORT_CLICK | modes::SGR_MOUSE;
+        s.feed(Inbound::Update(TerminalUpdate::Snapshot(Box::new(
+            v1::TerminalSnapshot {
+                cols: 10,
+                rows: 3,
+                primary: Some(v1::TerminalGrid {
+                    rows: ["a", "b", "c"].iter().map(|t| row(t)).collect(),
+                    scrollback: vec![row("vieux")],
+                    ..Default::default()
+                }),
+                alt: Some(v1::TerminalGrid::default()),
+                modes: mode,
+                ..Default::default()
+            },
+        ))));
+        s.sent();
+        s.view.update(s.cx, |v, cx| {
+            v.model.scroll_lines(1, cx.background_executor().now());
+        });
+        frame(s.cx);
+        s.drag(left(0, 0), right(4, 0));
+        assert!(s.inputs().is_empty(), "rien au programme");
+        assert_eq!(s.copied().as_deref(), Some("vieux"));
+        s.wheel(-1., gpui::Modifiers::default());
+        assert_eq!(s.offset(), 0);
+        assert!(s.inputs().is_empty(), "molette locale");
+        s.cx.simulate_click(at(1, 0), gpui::Modifiers::default());
+        frame(s.cx);
+        assert_eq!(s.inputs(), bytes(&[b"\x1b[<0;2;1M", b"\x1b[<0;2;1m"]));
+    }
+
+    /// Mode 1003 : un mouvement bouton tenu dont l'appui a eu lieu ailleurs (un autre panneau) ne
+    /// part pas ; sans bouton, le mouvement survolé part (code 35).
+    #[gpui::test]
+    fn drag_motion_stays_with_origin_pane(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &[], modes::MOUSE_MOTION | modes::SGR_MOUSE));
+        s.sent();
+        let none = gpui::Modifiers::default();
+        s.cx.simulate_mouse_move(at(2, 0), MouseButton::Left, none);
+        s.cx.simulate_mouse_move(at(3, 0), MouseButton::Left, none);
+        frame(s.cx);
+        assert!(s.inputs().is_empty(), "glissé d'un autre panneau");
+        s.cx.simulate_mouse_move(at(4, 1), None, none);
+        frame(s.cx);
+        assert_eq!(s.inputs(), bytes(&[b"\x1b[<35;5;2M"]));
+    }
+
+    /// Le pointeur suit le mode souris dès l'image qui le change, et Maj dès qu'elle est pressée,
+    /// sans attendre un autre rendu.
+    #[gpui::test]
+    fn pointer_follows_mouse_mode_change(cx: &mut TestAppContext) {
+        use gpui::CursorStyle as Pointer;
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &[], 0));
+        s.focus();
+        let pointer = |s: &mut Setup| s.view.read_with(s.cx, |v, _| v.painted_pointer);
+        assert_eq!(pointer(&mut s), Some(Pointer::IBeam));
+        // Sans `frame` (qui force un rendu) : la seule image du démon doit suffire.
+        s.inbound
+            .try_send(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+                cols: 10,
+                lines: 3,
+                modes: modes::MOUSE_REPORT_CLICK,
+                ..Default::default()
+            })))
+            .unwrap();
+        s.cx.run_until_parked();
+        assert_eq!(pointer(&mut s), Some(Pointer::Arrow));
+        s.cx.simulate_modifiers_change(shift());
+        s.cx.run_until_parked();
+        assert_eq!(
+            pointer(&mut s),
+            Some(Pointer::IBeam),
+            "Maj : sélection locale"
+        );
+        s.cx.simulate_modifiers_change(gpui::Modifiers::default());
+        s.cx.run_until_parked();
+        assert_eq!(pointer(&mut s), Some(Pointer::Arrow));
+    }
+
+    /// Glisser au-dessus de la grille : la vue remonte toutes les 50 ms et la sélection suit le bord ;
+    /// sur un historique en échec, elle s'arrête au sommet chargé et ne redemande la page qu'au
+    /// terme des 5 s ; arrêt au retour dans la grille et au relâché.
+    #[gpui::test]
+    fn drag_above_top_autoscrolls(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &["a", "b", "c"], 0));
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            history_reset: true,
+            lines_pushed: 100,
+            ..Default::default()
+        })));
+        s.sent();
+        let none = gpui::Modifiers::default();
+        let tick = |s: &mut Setup, ms: u64| {
+            s.cx.executor().advance_clock(Duration::from_millis(ms));
+            s.cx.run_until_parked();
+        };
+        s.cx.simulate_mouse_down(left(2, 1), MouseButton::Left, none);
+        // Trois lignes au-dessus de la grille (marge 6 px) : 1 + 3 / 2 = 2 lignes par pas.
+        let above = gpui::point(px(8. + 8. * 2. + 1.), px(6. - 17. * 3. - 1.));
+        s.cx.simulate_mouse_move(above, MouseButton::Left, none);
+        frame(s.cx);
+        assert_eq!(s.offset(), 0, "rien avant le premier pas");
+        tick(&mut s, 50);
+        assert_eq!(s.offset(), 2);
+        let first = s.fetches();
+        assert_eq!(first.len(), 1, "historique demandé");
+        let reply = |texts: &[&str]| v1::Rows {
+            rows: texts.iter().map(|t| row(t)).collect(),
+            lines_pushed: 100,
+            epoch: 0,
+        };
+        s.feed(Inbound::Rows {
+            ticket: first[0].ticket,
+            rows: reply(&["h2", "h1"]),
+        });
+        let next = s.fetches();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].start, 2);
+        s.feed(Inbound::RowsFailed {
+            ticket: next[0].ticket,
+        });
+        assert_eq!(s.offset(), 2, "ramenée au sommet chargé");
+        // Pas de 50 ms jusqu'à 4,9 s : la vue reste au sommet chargé, aucune page redemandée.
+        for _ in 0..98 {
+            tick(&mut s, 50);
+        }
+        assert!(s.fetches().is_empty(), "pas d'essai avant 5 s");
+        assert_eq!(s.offset(), 2);
+        let head = s
+            .view
+            .read_with(s.cx, |v, _| v.selection.as_ref().map(|s| s.head().line));
+        assert_eq!(head, Some(-2), "la sélection suit le bord");
+        tick(&mut s, 100);
+        assert_eq!(s.fetches().len(), 1, "un essai au terme des 5 s");
+        // Retour dans la grille : arrêt.
+        s.cx.simulate_mouse_move(left(2, 0), MouseButton::Left, none);
+        frame(s.cx);
+        let before = s.offset();
+        tick(&mut s, 500);
+        assert_eq!(s.offset(), before);
+        // Au-dessous de la grille, vue remontée : elle redescend ; relâché : arrêt.
+        let below = gpui::point(px(30.), px(6. + 17. * 3. + 1.));
+        s.cx.simulate_mouse_move(below, MouseButton::Left, none);
+        tick(&mut s, 50);
+        assert_eq!(s.offset(), before - 1);
+        s.cx.simulate_mouse_up(below, MouseButton::Left, none);
+        tick(&mut s, 500);
+        assert_eq!(s.offset(), before - 1);
+        assert!(s.inputs().is_empty());
+    }
+
+    /// « Tout sélectionner » puis copier pendant une remise à zéro de l'historique : nouvel essai sur
+    /// la nouvelle époque ; sinon l'écran et ce qui est chargé, avec un avis.
+    #[gpui::test]
+    fn select_all_copy_survives_history_reset(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let mut s = rooted(cx);
+        let reset = |epoch: u64, pushed: u64, screen: [&str; 3]| {
+            Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+                cols: 10,
+                lines: 3,
+                history_reset: true,
+                lines_pushed: pushed,
+                epoch,
+                rows: (0..)
+                    .zip(screen)
+                    .map(|(index, t)| v1::FrameRow {
+                        index,
+                        row: Some(row(t)),
+                    })
+                    .collect(),
+                ..Default::default()
+            }))
+        };
+        let toasts = |s: &mut Setup| s.cx.update(|window, cx| window.notifications(cx).len());
+        let clipboard = |s: &mut Setup| s.cx.read_from_clipboard().and_then(|i| i.text());
+        s.feed(reset(0, 100, ["a", "b", "c"]));
+        s.sent();
+        s.view.update(s.cx, |v, cx| {
+            v.select_all(cx);
+            v.copy(cx);
+        });
+        frame(s.cx);
+        let stale = s.fetches();
+        assert_eq!(stale.len(), 1);
+        // Redimensionné pendant la copie : nouvelle époque, redemandée aussitôt.
+        s.feed(reset(1, 50, ["d", "e", "f"]));
+        let retry = s.fetches();
+        assert_eq!(retry.len(), 1, "nouvel essai");
+        assert_eq!(retry[0].start, 0);
+        // La réponse périmée n'y change rien.
+        s.feed(Inbound::Rows {
+            ticket: stale[0].ticket,
+            rows: v1::Rows {
+                rows: vec![row("périmé")],
+                lines_pushed: 100,
+                epoch: 0,
+            },
+        });
+        assert!(s.fetches().is_empty());
+        let reply = |texts: &[&str]| v1::Rows {
+            rows: texts.iter().map(|t| row(t)).collect(),
+            lines_pushed: 50,
+            epoch: 1,
+        };
+        s.feed(Inbound::Rows {
+            ticket: retry[0].ticket,
+            rows: reply(&["n2", "n1"]),
+        });
+        let last = s.fetches();
+        s.feed(Inbound::Rows {
+            ticket: last[0].ticket,
+            rows: reply(&[]),
+        });
+        assert_eq!(clipboard(&mut s).as_deref(), Some("n1\nn2\nd\ne\nf"));
+        assert_eq!(toasts(&mut s), 0);
+        // De nouveau, la page de la nouvelle époque en échec : l'écran, et un avis.
+        s.feed(reset(2, 60, ["x", "y", "z"]));
+        s.view.update(s.cx, |v, cx| {
+            v.select_all(cx);
+            v.copy(cx);
+        });
+        frame(s.cx);
+        assert_eq!(s.fetches().len(), 1);
+        s.feed(reset(3, 60, ["g", "h", "i"]));
+        let retry = s.fetches();
+        assert_eq!(retry.len(), 1);
+        s.feed(Inbound::RowsFailed {
+            ticket: retry[0].ticket,
+        });
+        assert_eq!(clipboard(&mut s).as_deref(), Some("g\nh\ni"));
+        assert_eq!(toasts(&mut s), 1, "Historique incomplet copié");
     }
 
     /// Rapport souris actif : Maj-clic sélectionne localement, rien ne part ; sans Maj, le clic
@@ -1949,9 +2389,9 @@ mod tests {
         let mut s = setup(cx);
         s.feed(snapshot(20, 3, &["ls /tmp/foo bar"], 0));
         let none = gpui::Modifiers::default();
-        s.cx.simulate_mouse_down(at(3, 0), MouseButton::Left, none);
-        s.cx.simulate_mouse_move(at(7, 0), MouseButton::Left, none);
-        s.cx.simulate_mouse_up(at(7, 0), MouseButton::Left, none);
+        s.cx.simulate_mouse_down(left(3, 0), MouseButton::Left, none);
+        s.cx.simulate_mouse_move(right(7, 0), MouseButton::Left, none);
+        s.cx.simulate_mouse_up(right(7, 0), MouseButton::Left, none);
         frame(s.cx);
         assert_eq!(s.selected_text().as_deref(), Some("/tmp/"));
         let painted = s.view.read_with(s.cx, |v, _| v.painted_selection.clone());

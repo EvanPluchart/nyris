@@ -514,6 +514,9 @@ impl TerminalElement {
             Pointer::IBeam
         };
         window.set_cursor_style(pointer, hitbox);
+        #[cfg(test)]
+        self.view
+            .update(cx, |v, _| v.painted_pointer = Some(pointer));
         let (view, hb) = (self.view.clone(), hitbox.clone());
         window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hb.is_hovered(window) {

@@ -5,6 +5,10 @@ use gpui::{Modifiers, Pixels, Point};
 use nyris_protocol::term::modes;
 
 use super::metrics::CellMetrics;
+use super::selection::Side;
+
+/// Défilement pendant un glissé hors de la grille : lignes par pas au plus.
+const AUTOSCROLL_MAX: i32 = 10;
 
 /// Rapport demandé par le programme : clics (1000), glissés (1002), tout mouvement (1003).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +131,47 @@ pub fn cell_at(
     (clamp(x, cols), clamp(y, lines))
 }
 
+/// Moitié de la cellule sous `pos` (`Left` jusqu'au milieu exclu) : à gauche de la grille `Left`, à
+/// droite `Right`.
+pub fn side_at(
+    pos: Point<Pixels>,
+    origin: Point<Pixels>,
+    padding: (f32, f32),
+    m: &CellMetrics,
+    cols: u16,
+) -> Side {
+    let x = (f32::from(pos.x - origin.x) - padding.0) / f32::from(m.width);
+    if x >= f32::from(cols) || (x >= 0.0 && x.fract() >= 0.5) {
+        Side::Right
+    } else {
+        Side::Left
+    }
+}
+
+/// Glissé au-dessus (positif, vers l'historique) ou au-dessous (négatif) de la grille : lignes à
+/// défiler par pas, 1 + distance en lignes / 2, au plus 10 ; 0 dans la grille.
+pub fn autoscroll_lines(
+    pos: Point<Pixels>,
+    origin: Point<Pixels>,
+    padding: (f32, f32),
+    m: &CellMetrics,
+    lines: u16,
+) -> i32 {
+    let h = f32::from(m.height);
+    let top = f32::from(origin.y) + padding.1;
+    let bottom = top + h * f32::from(lines);
+    let y = f32::from(pos.y);
+    let (distance, sign) = if y < top {
+        (top - y, 1)
+    } else if y >= bottom {
+        (y - bottom, -1)
+    } else {
+        return 0;
+    };
+    // `as` sature (NaN → 0).
+    sign * (1 + (distance / h) as i32 / 2).min(AUTOSCROLL_MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{point, px};
@@ -244,6 +289,23 @@ mod tests {
         let mut acc = ScrollAccumulator::default();
         assert_eq!(acc.lines(0.9 * 17.0, 17.0, 1.0), 0);
         assert_eq!(acc.lines(-17.0, 17.0, 1.0), -1);
+    }
+
+    #[test]
+    fn side_and_autoscroll_steps() {
+        let m = CellMetrics::FALLBACK; // 8 × 17
+        let o = point(px(0.), px(0.));
+        let side = |x: f32| side_at(point(px(x), px(10.)), o, (8., 6.), &m, 10);
+        assert_eq!(side(8. + 3.9), Side::Left);
+        assert_eq!(side(8. + 4.), Side::Right);
+        assert_eq!((side(0.), side(500.)), (Side::Left, Side::Right));
+        let lines = |y: f32| autoscroll_lines(point(px(10.), px(y)), o, (8., 6.), &m, 3);
+        // Grille de 6 à 57 px : rien dedans ; juste au-dessus 1, puis +1 toutes les 2 lignes, 10 au
+        // plus ; au-dessous, vers le bas.
+        assert_eq!((lines(6.), lines(56.)), (0, 0));
+        assert_eq!((lines(5.), lines(6. - 17. * 2.)), (1, 2));
+        assert_eq!(lines(-5000.), 10);
+        assert_eq!((lines(57.), lines(57. + 17. * 4.)), (-1, -3));
     }
 
     #[test]
