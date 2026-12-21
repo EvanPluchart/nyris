@@ -75,6 +75,7 @@ fn main() -> ExitCode {
             gpui_tokio::init(cx);
             // Thème appliqué avant la fenêtre : pas de première image dans le mauvais mode.
             nyris_ui::init(cx, app_settings.settings.theme, &paths.themes_dir());
+            terminal::theme::watch_themes(paths.terminal_themes_dir(), cx);
             cx.set_global(app_settings);
             // Raccourcis avant les menus : macOS y affiche ceux déjà liés.
             keymap::install_defaults(cx);
@@ -123,6 +124,8 @@ fn main() -> ExitCode {
                     // Réglages hors bornes ou invalides : ramenés ou ignorés, l'utilisateur le sait.
                     let settings = cx.global::<AppSettings>().settings.clone();
                     settings::show_warnings(&settings, cx);
+                    // Fichiers de thème ignorés, thème choisi inconnu.
+                    terminal::theme::report(cx);
                 }),
                 Err(e) => {
                     tracing::error!("ouverture de la fenêtre : {e:#}");

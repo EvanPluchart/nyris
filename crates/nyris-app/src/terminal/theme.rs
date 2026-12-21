@@ -1,17 +1,31 @@
-//! Couleurs du terminal : palettes, résolution des couleurs empaquetées d'une cellule, contraste minimal.
+//! Couleurs du terminal : palettes, thèmes nommés (intégrés et fichiers de l'utilisateur),
+//! résolution des couleurs empaquetées d'une cellule, contraste minimal.
 //!
 //! Palettes reprises d'Orca (commit aa011193) : « One Dark » de
 //! `src/shared/terminal-themes/popular-dark-core.ts` et « Builtin Tango Light » de
 //! `src/shared/terminal-themes/defaults.ts`. Copyright (c) 2026 Lovecast Inc., licence MIT (voir
-//! `THIRD_PARTY_NOTICES.md` et `LICENSES/Orca-MIT.txt`).
+//! `THIRD_PARTY_NOTICES.md` et `LICENSES/Orca-MIT.txt`). Le format des fichiers de thème est propre
+//! à Nyris.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
-use gpui_kit::component::ThemeMode;
+use async_channel::{Receiver, Sender};
+use gpui::{App, Global};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, ThemeMode, WindowExt as _};
+use notify::Watcher as _;
 use nyris_protocol::term::{Color, flags, unpack_color};
 use nyris_ui::contrast;
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
-use crate::settings::CursorStyle;
+use crate::menus::{AppSettings, has_root, show_toast};
+use crate::settings::{CursorStyle, TerminalSettings};
 
 pub type Rgb = [u8; 3];
 
@@ -82,12 +96,315 @@ pub const TANGO_LIGHT: TermPalette = TermPalette {
     selection_fg: [0x2e, 0x34, 0x34],
 };
 
-/// Palette du terminal selon le mode de l'app : One Dark en sombre, Tango en clair.
-pub fn palette_for(mode: ThemeMode) -> &'static TermPalette {
-    match mode {
-        ThemeMode::Dark => &ONE_DARK,
-        ThemeMode::Light => &TANGO_LIGHT,
+/// Thème du terminal nommé : palette intégrée ou fichier de `terminal-themes/`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedTheme {
+    pub name: String,
+    /// Mode visé par le thème (indicatif : `terminal.theme_dark` peut nommer un thème clair).
+    pub mode: ThemeMode,
+    pub palette: Arc<TermPalette>,
+}
+
+/// Palettes intégrées, créées une fois : leur `Arc` reste le même (comparé par `Arc::ptr_eq`).
+static BUILTINS: LazyLock<[NamedTheme; 2]> = LazyLock::new(|| {
+    [
+        NamedTheme {
+            name: "One Dark".into(),
+            mode: ThemeMode::Dark,
+            palette: Arc::new(ONE_DARK),
+        },
+        NamedTheme {
+            name: "Tango Light".into(),
+            mode: ThemeMode::Light,
+            palette: Arc::new(TANGO_LIGHT),
+        },
+    ]
+});
+
+/// Thème intégré du mode : One Dark en sombre, Tango Light en clair.
+fn builtin(mode: ThemeMode) -> &'static NamedTheme {
+    &BUILTINS[usize::from(mode == ThemeMode::Light)]
+}
+
+/// Thèmes du terminal connus : les intégrés, puis les fichiers valides de `terminal-themes/`, relus
+/// à chaque changement du dossier ([`watch_themes`]). Global de l'app ; absent (tests), les intégrés.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TermThemes {
+    themes: Vec<NamedTheme>,
+    /// « fichier.json : raison », un par fichier ignoré.
+    errors: Vec<String>,
+}
+
+impl Global for TermThemes {}
+
+impl Default for TermThemes {
+    fn default() -> Self {
+        Self {
+            themes: BUILTINS.to_vec(),
+            errors: Vec::new(),
+        }
     }
+}
+
+impl TermThemes {
+    /// Intégrés, puis les `*.json` de `dir` par ordre de nom de fichier. Un fichier invalide, ou dont
+    /// le nom de thème est déjà pris (intégré ou fichier précédent), est ignoré et noté. Dossier
+    /// absent : les intégrés seuls.
+    pub fn load(dir: &Path) -> Self {
+        let mut out = Self::default();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return out,
+            Err(e) => {
+                out.errors.push(format!("{} : {e}", dir.display()));
+                return out;
+            }
+        };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| is_theme_file(path))
+            .collect();
+        files.sort();
+        for path in files {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            let theme = std::fs::read_to_string(&path)
+                .map_err(|e| format!("illisible ({e})"))
+                .and_then(|text| parse_theme(&text));
+            match theme {
+                Ok(theme) if out.get(&theme.name).is_some() => out.errors.push(format!(
+                    "{file} : thème « {} » déjà défini, fichier ignoré",
+                    theme.name
+                )),
+                Ok(theme) => out.themes.push(theme),
+                Err(reason) => out.errors.push(format!("{file} : {reason}")),
+            }
+        }
+        out
+    }
+
+    pub fn get(&self, name: &str) -> Option<&NamedTheme> {
+        self.themes.iter().find(|t| t.name == name)
+    }
+
+    /// Palette choisie par `terminal.theme_dark` ou `terminal.theme_light` selon `mode` ; nom
+    /// inconnu : l'intégrée du mode (signalée par [`TermThemes::problems`]).
+    pub fn palette(&self, mode: ThemeMode, settings: &TerminalSettings) -> Arc<TermPalette> {
+        let name = match mode {
+            ThemeMode::Dark => &settings.theme_dark,
+            ThemeMode::Light => &settings.theme_light,
+        };
+        self.get(name).unwrap_or(builtin(mode)).palette.clone()
+    }
+
+    /// À signaler en toast : fichiers ignorés, puis noms de thème inconnus des réglages.
+    pub fn problems(&self, settings: &TerminalSettings) -> Vec<String> {
+        let mut out = self.errors.clone();
+        for (mode, key, name) in [
+            (ThemeMode::Dark, "theme_dark", &settings.theme_dark),
+            (ThemeMode::Light, "theme_light", &settings.theme_light),
+        ] {
+            if self.get(name).is_none() {
+                out.push(format!(
+                    "terminal.{key} : thème « {name} » inconnu, « {} » utilisé",
+                    builtin(mode).name
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// Palette d'une vue : mode de l'app, réglages `settings`, thèmes connus ([`TermThemes::palette`]).
+pub fn term_palette(settings: &TerminalSettings, cx: &App) -> Arc<TermPalette> {
+    static FALLBACK: LazyLock<TermThemes> = LazyLock::new(TermThemes::default);
+    cx.try_global::<TermThemes>()
+        .unwrap_or(&FALLBACK)
+        .palette(cx.theme().mode, settings)
+}
+
+/// Fichier de thème : `{ "name", "mode": "dark" | "light", "foreground", "background", "cursor",
+/// "cursor_text"?, "selection_background", "selection_foreground"?, "ansi": [16 × "#rrggbb"] }`.
+/// `cursor_text` vaut le fond par défaut, `selection_foreground` le premier plan. Les couleurs
+/// s'écrivent `#rrggbb` (`#rgb` et `#rrggbbff` sont aussi lus) ; les autres clés sont ignorées.
+/// L'erreur, en français, nomme la clé fautive.
+pub fn parse_theme(json: &str) -> Result<NamedTheme, String> {
+    // Certains éditeurs écrivent un BOM UTF-8, que `serde_json` refuse.
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
+    let Ok(Value::Object(map)) = serde_json::from_str(json) else {
+        return Err("JSON invalide ou racine qui n'est pas un objet".into());
+    };
+    let invalid =
+        |key: &str, v: &Value| format!("« {key} » : couleur invalide ({v}), « #rrggbb » attendue");
+    let hex = |v: &Value| v.as_str().and_then(contrast::parse_hex);
+    let optional = |key: &str| match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => hex(v).map(Some).ok_or_else(|| invalid(key, v)),
+    };
+    let required = |key: &str| optional(key)?.ok_or_else(|| format!("« {key} » manquante"));
+    let name = match map.get("name").and_then(Value::as_str).map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => return Err("« name » : nom non vide attendu".into()),
+    };
+    let mode = match map.get("mode").and_then(Value::as_str) {
+        Some("dark") => ThemeMode::Dark,
+        Some("light") => ThemeMode::Light,
+        _ => return Err("« mode » : « dark » ou « light » attendu".into()),
+    };
+    let Some(list) = map
+        .get("ansi")
+        .and_then(Value::as_array)
+        .filter(|list| list.len() == 16)
+    else {
+        return Err("« ansi » : tableau de 16 couleurs attendu".into());
+    };
+    let mut ansi = [[0; 3]; 16];
+    for (i, (slot, v)) in ansi.iter_mut().zip(list).enumerate() {
+        *slot = hex(v).ok_or_else(|| invalid(&format!("ansi[{i}]"), v))?;
+    }
+    let fg = required("foreground")?;
+    let bg = required("background")?;
+    let palette = TermPalette {
+        ansi,
+        fg,
+        bg,
+        cursor: required("cursor")?,
+        cursor_text: optional("cursor_text")?.unwrap_or(bg),
+        selection_bg: required("selection_background")?,
+        selection_fg: optional("selection_foreground")?.unwrap_or(fg),
+    };
+    Ok(NamedTheme {
+        name,
+        mode,
+        palette: Arc::new(palette),
+    })
+}
+
+fn is_theme_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+}
+
+/// Délai laissé aux enregistrements en rafale (éditeur qui écrit puis renomme) avant de relire.
+const DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Charge les thèmes de `dir` (global [`TermThemes`]) et les relit à chaque changement. Le dossier
+/// est surveillé, pas les fichiers (un éditeur remplace un fichier par renommage), et créé s'il
+/// manque. Surveillance impossible : thèmes lus au lancement seulement, erreur au journal.
+pub fn watch_themes(dir: PathBuf, cx: &mut App) {
+    let (tx, rx) = async_channel::bounded(1);
+    let watcher = start_watching(&dir, tx)
+        .inspect_err(|e| tracing::error!("surveillance de {} : {e}", dir.display()))
+        .ok();
+    reload_on(dir, rx, watcher, cx);
+}
+
+fn start_watching(dir: &Path, tx: Sender<()>) -> notify::Result<notify::RecommendedWatcher> {
+    std::fs::create_dir_all(dir)?;
+    let mut watcher = notify::recommended_watcher(move |event| forward(event, &tx))?;
+    watcher.watch(dir, notify::RecursiveMode::NonRecursive)?;
+    Ok(watcher)
+}
+
+/// Rappel du watcher (thread du système) : signale un événement qui touche un fichier de thème.
+pub(crate) fn forward(event: notify::Result<notify::Event>, tx: &Sender<()>) {
+    match event {
+        Ok(event) if concerns(&event) => {
+            let _ = tx.try_send(());
+        }
+        Ok(_) => {}
+        Err(e) => tracing::error!("surveillance des thèmes du terminal : {e}"),
+    }
+}
+
+/// Création, modification, suppression ou renommage d'un `*.json` ; un rescan (événements perdus)
+/// ou un événement sans chemin comptent aussi. Lire un fichier (`Access`) ne compte pas.
+fn concerns(event: &notify::Event) -> bool {
+    use notify::EventKind::{Any, Create, Modify, Remove};
+    let kind = matches!(event.kind, Any | Create(_) | Modify(_) | Remove(_));
+    let path = event.paths.is_empty() || event.paths.iter().any(|p| is_theme_file(p));
+    event.need_rescan() || (kind && path)
+}
+
+/// Pose les thèmes de `dir`, puis les relit après chaque signal de `rx` (anti-rebond de
+/// [`DEBOUNCE`], sur le thread UI). Les vues observent le global : elles repeignent quand il change.
+/// `watcher` vit autant que la boucle.
+pub(crate) fn reload_on(
+    dir: PathBuf,
+    rx: Receiver<()>,
+    watcher: Option<notify::RecommendedWatcher>,
+    cx: &mut App,
+) {
+    cx.set_global(TermThemes::load(&dir));
+    cx.spawn(async move |cx| {
+        let _watcher = watcher;
+        while rx.recv().await.is_ok() {
+            cx.background_executor().timer(DEBOUNCE).await;
+            // Rafale : une seule relecture pour tous les événements arrivés pendant l'attente.
+            while rx.try_recv().is_ok() {}
+            cx.update(|cx| {
+                let themes = TermThemes::load(&dir);
+                // Rien de changé (métadonnées touchées) : ni repeinture ni toast.
+                if cx.try_global::<TermThemes>() != Some(&themes) {
+                    cx.set_global(themes);
+                    report(cx);
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+/// Identifie le toast des thèmes : un nouveau remplace l'ancien.
+struct ThemesToast;
+
+/// Toast des problèmes de thèmes (fichiers ignorés, noms inconnus), sans fermeture automatique ;
+/// aucun problème : celui d'une lecture précédente est retiré. Au lancement et à chaque relecture.
+pub fn report(cx: &mut App) {
+    let settings = cx
+        .try_global::<AppSettings>()
+        .map(|s| s.settings.terminal().0)
+        .unwrap_or_default();
+    let problems = cx
+        .try_global::<TermThemes>()
+        .map(|t| t.problems(&settings))
+        .unwrap_or_default();
+    if problems.is_empty() {
+        for window in cx.windows() {
+            // Sans `Root`, retirer un toast panique.
+            if has_root(window, cx) {
+                let _ = window.update(cx, |_, window, cx| {
+                    window.remove_notification::<ThemesToast>(cx)
+                });
+            }
+        }
+        return;
+    }
+    let s = if problems.len() == 1 { "" } else { "s" };
+    show_toast(
+        Notification::warning(problems.join("\n"))
+            .title(format!(
+                "Thèmes du terminal : {} problème{s}",
+                problems.len()
+            ))
+            .autohide(false)
+            .id::<ThemesToast>(),
+        cx,
+    );
+}
+
+/// Fichier de thème valide, sombre, de premier plan `fg` (tests).
+#[cfg(test)]
+pub(crate) fn test_theme_file(name: &str, fg: &str) -> String {
+    json!({
+        "name": name,
+        "mode": "dark",
+        "foreground": fg,
+        "background": "#000000",
+        "cursor": "#ffffff",
+        "selection_background": "#333333",
+        "ansi": vec!["#010101"; 16],
+    })
+    .to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -344,8 +661,152 @@ mod tests {
         assert_eq!(TANGO_LIGHT.bg, hex("#ffffff"));
         assert_eq!(TANGO_LIGHT.fg, hex("#2e3434"));
         assert_eq!(TANGO_LIGHT.ansi[3], hex("#8e7700"));
-        assert_eq!(palette_for(ThemeMode::Dark), &ONE_DARK);
-        assert_eq!(palette_for(ThemeMode::Light), &TANGO_LIGHT);
+        let themes = TermThemes::default();
+        let defaults = TerminalSettings::default();
+        assert_eq!(*themes.palette(ThemeMode::Dark, &defaults), ONE_DARK);
+        assert_eq!(*themes.palette(ThemeMode::Light, &defaults), TANGO_LIGHT);
+        // Les réglages par défaut nomment les intégrées : rien à signaler.
+        assert!(themes.problems(&defaults).is_empty());
+    }
+
+    /// Fichier `essai.json` de `test_theme_file`, avec `edit` appliqué à son JSON.
+    fn edited(edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> String {
+        let Ok(Value::Object(mut map)) = serde_json::from_str(&test_theme_file("Essai", "#112233"))
+        else {
+            unreachable!()
+        };
+        edit(&mut map);
+        Value::Object(map).to_string()
+    }
+
+    #[test]
+    fn theme_file_parses() {
+        // Nom rogné, BOM d'éditeur accepté.
+        let file = format!("\u{feff}{}", test_theme_file(" Essai ", "#112233"));
+        let theme = parse_theme(&file).unwrap();
+        assert_eq!(
+            (theme.name.as_str(), theme.mode),
+            ("Essai", ThemeMode::Dark)
+        );
+        let p = *theme.palette;
+        assert_eq!(p.fg, [0x11, 0x22, 0x33]);
+        assert_eq!(p.bg, [0; 3]);
+        assert_eq!(p.cursor, [0xff; 3]);
+        assert_eq!(p.selection_bg, [0x33; 3]);
+        assert_eq!(p.ansi, [[1; 3]; 16]);
+        // Facultatives : texte sous le curseur = fond, texte sélectionné = premier plan.
+        assert_eq!((p.cursor_text, p.selection_fg), (p.bg, p.fg));
+        let theme = parse_theme(&edited(|m| {
+            m.insert("cursor_text".into(), "#abcdef".into());
+            m.insert("selection_foreground".into(), "#fedcba".into());
+            m.insert("mode".into(), "light".into());
+            m.insert("inconnue".into(), 42.into());
+        }))
+        .unwrap();
+        assert_eq!(theme.mode, ThemeMode::Light);
+        assert_eq!(
+            (theme.palette.cursor_text, theme.palette.selection_fg),
+            ([0xab, 0xcd, 0xef], [0xfe, 0xdc, 0xba])
+        );
+    }
+
+    #[test]
+    fn theme_file_rejects_bad_color() {
+        let err =
+            |edit: fn(&mut serde_json::Map<String, Value>)| parse_theme(&edited(edit)).unwrap_err();
+        let bad_ansi = err(|m| m["ansi"][3] = "#zz0000".into());
+        assert!(
+            bad_ansi.contains("ansi[3]") && bad_ansi.contains("#zz0000"),
+            "{bad_ansi}"
+        );
+        let bad_fg = err(|m| m["foreground"] = "rouge".into());
+        assert!(
+            bad_fg.contains("foreground") && bad_fg.contains("rouge"),
+            "{bad_fg}"
+        );
+        assert!(err(|m| drop(m.insert("cursor_text".into(), 12.into()))).contains("cursor_text"));
+        assert!(err(|m| drop(m.remove("cursor"))).contains("cursor"));
+        assert!(err(|m| drop(m["ansi"].as_array_mut().unwrap().pop())).contains("ansi"));
+        assert!(err(|m| m["mode"] = "auto".into()).contains("mode"));
+        assert!(err(|m| m["name"] = " ".into()).contains("name"));
+        assert!(parse_theme("[]").is_err());
+        assert!(parse_theme("{").is_err());
+    }
+
+    fn settings(dark: &str, light: &str) -> TerminalSettings {
+        TerminalSettings {
+            theme_dark: dark.into(),
+            theme_light: light.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn setting_selects_named_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |file: &str, text: &str| std::fs::write(dir.path().join(file), text).unwrap();
+        write("essai.json", &test_theme_file("Essai", "#112233"));
+        write("autre.JSON", &test_theme_file("Autre", "#445566"));
+        write("cassé.json", &test_theme_file("Cassé", "rouge"));
+        write("doublon.json", &test_theme_file("One Dark", "#778899"));
+        write("notes.txt", "pas un thème");
+        let themes = TermThemes::load(dir.path());
+
+        let chosen = settings("Essai", "Autre");
+        assert_eq!(
+            themes.palette(ThemeMode::Dark, &chosen).fg,
+            [0x11, 0x22, 0x33]
+        );
+        // Un thème sombre peut servir en mode clair : le nom l'emporte.
+        assert_eq!(
+            themes.palette(ThemeMode::Light, &chosen).fg,
+            [0x44, 0x55, 0x66]
+        );
+        // Défauts : les intégrées, toujours le même `Arc` (pas de repeinture inutile).
+        let defaults = TerminalSettings::default();
+        let dark = themes.palette(ThemeMode::Dark, &defaults);
+        assert!(Arc::ptr_eq(&dark, &builtin(ThemeMode::Dark).palette));
+        assert_eq!(*dark, ONE_DARK, "un fichier ne remplace pas une intégrée");
+        // Fichiers ignorés : nommés avec leur raison.
+        let problems = themes.problems(&defaults);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].starts_with("cassé.json : ") && problems[0].contains("foreground"));
+        assert!(problems[1].starts_with("doublon.json : ") && problems[1].contains("One Dark"));
+        assert_eq!(themes.problems(&chosen), problems);
+    }
+
+    #[test]
+    fn unknown_theme_falls_back() {
+        let themes =
+            TermThemes::load(&std::path::Path::new("/nonexistent").join("terminal-themes"));
+        assert_eq!(themes, TermThemes::default());
+        let absent = settings("Absent", "Absent aussi");
+        let dark = themes.palette(ThemeMode::Dark, &absent);
+        assert!(Arc::ptr_eq(&dark, &builtin(ThemeMode::Dark).palette));
+        assert_eq!(*themes.palette(ThemeMode::Light, &absent), TANGO_LIGHT);
+        assert_eq!(
+            themes.problems(&absent),
+            [
+                "terminal.theme_dark : thème « Absent » inconnu, « One Dark » utilisé",
+                "terminal.theme_light : thème « Absent aussi » inconnu, « Tango Light » utilisé",
+            ]
+        );
+    }
+
+    /// Relire le dossier lit ses fichiers (`Access`) : jamais de relecture en boucle ; un autre fichier
+    /// ne compte pas ; des événements perdus, si.
+    #[test]
+    fn concerns_only_theme_files() {
+        use notify::EventKind::{Access, Modify};
+        use notify::event::{AccessKind, AccessMode, ModifyKind};
+        let event = |kind, path: &str| notify::Event::new(kind).add_path(path.into());
+        let read = Access(AccessKind::Close(AccessMode::Read));
+        assert!(!concerns(&event(read, "/t/essai.json")));
+        assert!(!concerns(&event(Modify(ModifyKind::Any), "/t/notes.txt")));
+        assert!(concerns(&event(Modify(ModifyKind::Any), "/t/essai.json")));
+        let rescan =
+            notify::Event::new(Access(AccessKind::Any)).set_flag(notify::event::Flag::Rescan);
+        assert!(concerns(&rescan));
     }
 
     #[test]

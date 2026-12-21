@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -35,7 +36,7 @@ use super::mouse::{
 use super::quick_commands::configured_quick_commands;
 use super::search::SearchBar;
 use super::selection::{GridPoint, MarkMove, Selection, SelectionKind, Side, mark_move};
-use super::theme::{Rgb, TermPalette, effective_cursor, palette_for};
+use super::theme::{Rgb, TermPalette, TermThemes, effective_cursor, term_palette};
 use crate::menus::show_toast;
 use crate::settings::TerminalSettings;
 
@@ -95,7 +96,7 @@ pub struct TerminalView {
     pub(super) font: Font,
     /// Italique et gras italique de `font` (`element::italic_fonts`).
     pub(super) italic_fonts: [Font; 2],
-    pub(super) palette: &'static TermPalette,
+    pub(super) palette: Arc<TermPalette>,
     /// Lignes affichées à la dernière image, par révision : une ligne qui défile garde la sienne.
     /// Vidé quand palette, police ou couleurs du programme changent.
     pub(super) line_cache: HashMap<u64, LineInput>,
@@ -254,6 +255,8 @@ impl TerminalView {
             cx.on_focus_in(&focus_handle, window, |v, _, cx| v.focus_in(cx)),
             cx.on_focus_out(&focus_handle, window, |v, _, _, cx| v.focus_out(cx)),
             cx.observe_global::<Theme>(|v, cx| v.theme_changed(cx)),
+            // Fichier de `terminal-themes/` changé : la palette choisie a pu changer.
+            cx.observe_global::<TermThemes>(|v, cx| v.theme_changed(cx)),
         ];
         let inbound = listen(&link, cx);
         Self {
@@ -274,7 +277,7 @@ impl TerminalView {
             metrics,
             italic_fonts: italic_fonts(&font, cx),
             font,
-            palette: palette_for(cx.theme().mode),
+            palette: term_palette(settings, cx),
             line_cache: HashMap::new(),
             a11y_rows: HashMap::new(),
             a11y_cursor_line: None,
@@ -793,6 +796,8 @@ impl TerminalView {
         self.italic_fonts = italic_fonts(&self.font, cx);
         self.metrics = measure(&self.font, &settings, window);
         self.settings = settings;
+        // `terminal.theme_dark` / `theme_light` ont pu changer.
+        self.palette = term_palette(&self.settings, cx);
         self.style_changed(cx);
     }
 
@@ -1018,8 +1023,8 @@ impl TerminalView {
     }
 
     fn theme_changed(&mut self, cx: &mut Context<Self>) {
-        let palette = palette_for(cx.theme().mode);
-        if !std::ptr::eq(palette, self.palette) {
+        let palette = term_palette(&self.settings, cx);
+        if !Arc::ptr_eq(&palette, &self.palette) {
             self.palette = palette;
             self.style_changed(cx);
         }
@@ -1979,6 +1984,43 @@ mod tests {
         // Plus petite que la vue : peinte entière, avec marge.
         s.feed(snapshot(20, 5, &["a"], 0));
         assert_eq!(s.painted().len(), 5);
+    }
+
+    /// Un fichier de `terminal-themes/` change : le watcher (événement synthétique) relit le dossier
+    /// après l'anti-rebond, et la vue qui l'a choisi repeint avec les nouvelles couleurs.
+    #[gpui::test]
+    fn theme_dir_change_repaints(cx: &mut TestAppContext) {
+        use crate::terminal::theme::{forward, reload_on, test_theme_file};
+        let mut s = setup(cx);
+        // Couleurs claires sur fond noir : au-dessus du contraste minimal, peintes telles quelles.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("essai.json");
+        std::fs::write(&file, test_theme_file("Essai", "#c0d0e0")).unwrap();
+        let (tx, rx) = async_channel::bounded(1);
+        s.cx.update(|_, cx| reload_on(dir.path().to_owned(), rx, None, cx));
+        let view = s.view.clone();
+        s.cx.update(|window, cx| {
+            let settings = TerminalSettings {
+                theme_dark: "Essai".into(),
+                ..Default::default()
+            };
+            view.update(cx, |v, cx| v.set_settings(settings, window, cx));
+        });
+        s.feed(snapshot(10, 3, &["hello"], 0));
+        let fg = |s: &mut Setup| s.view.read_with(s.cx, |v, _| v.painted_fg[0]);
+        assert_eq!(fg(&mut s), Some(hsla([0xc0, 0xd0, 0xe0])));
+
+        std::fs::write(&file, test_theme_file("Essai", "#e0c0a0")).unwrap();
+        let modified =
+            notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(file.clone());
+        forward(Ok(modified), &tx);
+        // Avant la fin de l'anti-rebond : rien de relu.
+        frame(s.cx);
+        assert_eq!(fg(&mut s), Some(hsla([0xc0, 0xd0, 0xe0])));
+        s.cx.executor().advance_clock(Duration::from_millis(150));
+        frame(s.cx);
+        assert_eq!(fg(&mut s), Some(hsla([0xe0, 0xc0, 0xa0])), "repeint");
     }
 
     #[gpui::test]

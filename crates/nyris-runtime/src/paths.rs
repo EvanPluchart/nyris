@@ -103,6 +103,11 @@ impl Paths {
         self.data_dir.join("themes")
     }
 
+    /// Thèmes du terminal de l'utilisateur (un fichier JSON par thème) : `data_dir/terminal-themes`.
+    pub fn terminal_themes_dir(&self) -> PathBuf {
+        self.data_dir.join("terminal-themes")
+    }
+
     /// Persistance des terminaux (journal et point de reprise de chacun) : `data_dir/terminals`.
     pub fn terminals_dir(&self) -> PathBuf {
         self.data_dir.join("terminals")

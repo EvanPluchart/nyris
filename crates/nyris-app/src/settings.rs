@@ -61,6 +61,10 @@ pub struct TerminalSettings {
     pub confirm_close_running: bool,
     /// Survoler un autre panneau lui donne le focus.
     pub focus_follows_mouse: bool,
+    /// Thème du terminal en mode sombre et en mode clair : nom d'une palette intégrée ou d'un fichier
+    /// de `terminal-themes/` (voir `terminal::theme::TermThemes`).
+    pub theme_dark: String,
+    pub theme_light: String,
 }
 
 impl Default for TerminalSettings {
@@ -82,6 +86,8 @@ impl Default for TerminalSettings {
             confirm_close_running: true,
             // Défaut d'Orca, l. 131.
             focus_follows_mouse: false,
+            theme_dark: "One Dark".into(),
+            theme_light: "Tango Light".into(),
         }
     }
 }
@@ -172,6 +178,18 @@ impl Settings {
         read("focus_follows_mouse", &mut |v| {
             v.as_bool().map(|b| out.focus_follows_mouse = b).is_some()
         });
+        for (key, slot) in [
+            ("theme_dark", &mut out.theme_dark),
+            ("theme_light", &mut out.theme_light),
+        ] {
+            read(key, &mut |v| match v.as_str().map(str::trim) {
+                Some(name) if !name.is_empty() => {
+                    *slot = name.to_owned();
+                    true
+                }
+                _ => false,
+            });
+        }
         read("minimum_contrast", &mut |v| match v {
             Value::Null => true,
             _ => bounded("minimum_contrast", v, 1.0, 21.0)
@@ -387,9 +405,12 @@ mod tests {
                 "font_family":"Menlo","cursor_style":"bar","cursor_blink":false,
                 "bold_is_bright":false,"padding":[4,2],"scrollback":9000,
                 "copy_on_select":true,"right_click_paste":true,"confirm_close_running":false,
-                "focus_follows_mouse":true}}"#,
+                "focus_follows_mouse":true,"theme_dark":" Dracula ","theme_light":""}}"#,
         );
-        assert_eq!(warnings.len(), 3, "bornes signalées : {warnings:?}");
+        // Trois bornes, et `theme_light` vide (défaut gardé).
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert_eq!(t.theme_dark, "Dracula");
+        assert_eq!(t.theme_light, "Tango Light");
         assert_eq!(t.font_size, 72.0);
         assert_eq!(t.line_height, 0.8);
         assert_eq!(t.minimum_contrast, Some(21.0));
