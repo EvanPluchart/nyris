@@ -29,12 +29,14 @@ use serde_json::Value;
 
 use super::{Env, Imported, ghostty, kitty, warp};
 use crate::menus::{AppSettings, save_settings, show_toast};
-use crate::settings::{CursorStyle, Settings, TerminalSettings, write_atomic};
+use crate::settings::{CursorStyle, Loaded, Settings, TerminalSettings, write_atomic};
 use crate::terminal::external_palette::NAME as EXTERNAL;
 use crate::terminal::theme::{self, NamedTheme, TermPalette, TermThemes, to_json};
 
-/// Une source lue : son nom pour la liste (« Ghostty », « Warp : Dracula »), le fichier, la lecture.
+/// Une source lue : son format (« Ghostty »), son nom pour la liste (« Warp : Dracula »), le
+/// fichier, la lecture.
 pub struct Found {
+    pub name: &'static str,
     pub label: String,
     pub path: PathBuf,
     pub read: Result<Imported, String>,
@@ -57,6 +59,7 @@ pub fn discover(home: &Path, env: Env, current: &TerminalSettings) -> Discovered
         .collect();
     if let Some(first) = files.first() {
         out.found.push(Found {
+            name: ghostty::NAME,
             label: ghostty::NAME.into(),
             path: first.clone(),
             read: ghostty::load(&files, &ghostty::theme_dirs(home, env), current),
@@ -67,6 +70,7 @@ pub fn discover(home: &Path, env: Env, current: &TerminalSettings) -> Discovered
         .find(|p| p.is_file())
     {
         out.found.push(Found {
+            name: kitty::NAME,
             label: kitty::NAME.into(),
             read: kitty::load(&path, current),
             path,
@@ -78,6 +82,7 @@ pub fn discover(home: &Path, env: Env, current: &TerminalSettings) -> Discovered
     );
     for (path, imported) in scan.themes {
         out.found.push(Found {
+            name: warp::NAME,
             label: warp_label(&imported),
             path,
             read: Ok(imported),
@@ -117,21 +122,35 @@ pub fn kind_of(path: &Path) -> Kind {
     }
 }
 
-/// Lit un fichier choisi selon [`kind_of`] (Ghostty : ses dossiers de thèmes habituels aussi).
-pub fn read_picked(path: &Path, home: &Path, env: Env, current: &TerminalSettings) -> Found {
-    let (label, read) = match kind_of(path) {
-        Kind::Ghostty => (
-            ghostty::NAME.to_owned(),
-            ghostty::load(&[path.to_owned()], &ghostty::theme_dirs(home, env), current),
+/// Lit un fichier choisi selon [`kind_of`] (Ghostty : ses dossiers de thèmes habituels aussi,
+/// s'il y a un dossier personnel).
+pub fn read_picked(
+    path: &Path,
+    home: Option<&Path>,
+    env: Env,
+    current: &TerminalSettings,
+) -> Found {
+    let (name, label, read) = match kind_of(path) {
+        Kind::Ghostty => {
+            let dirs = home
+                .map(|h| ghostty::theme_dirs(h, env))
+                .unwrap_or_default();
+            let read = ghostty::load(&[path.to_owned()], &dirs, current);
+            (ghostty::NAME, ghostty::NAME.to_owned(), read)
+        }
+        Kind::Kitty => (
+            kitty::NAME,
+            kitty::NAME.to_owned(),
+            kitty::load(path, current),
         ),
-        Kind::Kitty => (kitty::NAME.to_owned(), kitty::load(path, current)),
         Kind::Warp => {
             let read = warp::load(path);
-            let label = read.as_ref().map_or_else(|_| "Warp".into(), warp_label);
-            (label, read)
+            let label = read.as_ref().map_or_else(|_| warp::NAME.into(), warp_label);
+            (warp::NAME, label, read)
         }
     };
     Found {
+        name,
         label,
         path: path.to_owned(),
         read,
@@ -158,10 +177,17 @@ pub struct Row {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Preview {
-    /// « Ghostty (~/.config/ghostty/config) ».
+    /// « Ghostty (/chemin/de/config) ».
     pub source: String,
+    /// Format lu (« Ghostty », « Kitty », « Warp »).
+    pub format: &'static str,
     pub rows: Vec<Row>,
     pub ignored: Vec<String>,
+    /// La source apportait au moins un réglage ou un thème reconnu.
+    pub recognised: bool,
+    /// Réglages effectifs de `settings.json` montrés en « actuel » : « Appliquer » refuse s'ils ont
+    /// changé depuis.
+    pub current: TerminalSettings,
 }
 
 /// Aperçu de `imported` face aux réglages `settings` : une ligne par sous-clé dont la valeur
@@ -170,6 +196,7 @@ pub struct Preview {
 /// les fichiers `files` (noms sans `.json`) de `themes_dir`, et vise la clé de son mode.
 pub fn preview(
     source: String,
+    format: &'static str,
     imported: Imported,
     settings: &Settings,
     known: &[NamedTheme],
@@ -177,6 +204,7 @@ pub fn preview(
     files: &[String],
 ) -> Preview {
     let current = settings.terminal().0;
+    let recognised = !imported.settings.is_empty() || imported.theme.is_some();
     let row = |key: &str, value: Value| {
         let mut after = settings.clone();
         after.set_terminal_value(key, value.clone());
@@ -199,9 +227,7 @@ pub fn preview(
         .filter_map(|(key, value)| row(&key, value))
         .collect();
     if let Some(theme) = imported.theme {
-        // « Ghostty (…) », « Warp : Nom (…) » : le premier mot nomme la source.
-        let source_name = source.split(' ').next().unwrap_or_default();
-        let (name, reused) = unique_name(&theme, source_name, known, files);
+        let (name, reused) = unique_name(&theme, format, known, files);
         let key = match theme.mode {
             ThemeMode::Dark => "theme_dark",
             ThemeMode::Light => "theme_light",
@@ -237,8 +263,40 @@ pub fn preview(
     }
     Preview {
         source,
+        format,
         rows,
         ignored: imported.ignored,
+        recognised,
+        current,
+    }
+}
+
+/// Texte de l'aperçu sans ligne : rien de reconnu (format mal deviné, fichier qui n'en est pas
+/// un), ou rien à changer. `None` : il y a des lignes.
+pub fn empty_message(preview: &Preview) -> Option<String> {
+    if !preview.rows.is_empty() {
+        return None;
+    }
+    Some(if preview.recognised {
+        "Rien à changer : ces réglages sont déjà ceux de Nyris.".into()
+    } else {
+        format!(
+            "Aucun réglage reconnu dans ce fichier (lu comme configuration {}).",
+            preview.format
+        )
+    })
+}
+
+/// `settings.json` tel qu'il est sur le disque maintenant (il a pu être modifié à la main depuis le
+/// lancement : `AppSettings` n'est pas relu). Absent : les défauts ; invalide : erreur.
+fn read_settings(path: &Path) -> Result<Settings, String> {
+    match crate::settings::load(path) {
+        Loaded::Ok(settings) => Ok(settings),
+        Loaded::Missing => Ok(Settings::default()),
+        Loaded::Invalid(reason) => Err(format!(
+            "{} est invalide ({reason}) : corrige-le avant d'importer.",
+            path.display()
+        )),
     }
 }
 
@@ -325,7 +383,8 @@ fn shown(key: &str, t: &TerminalSettings) -> String {
     let yes_no = |b: bool| if b { "oui" } else { "non" }.to_owned();
     match key {
         "font_family" => t.font_family.clone().unwrap_or_else(|| "par défaut".into()),
-        "font_size" => t.font_size.to_string(),
+        // Virgule décimale française : « 13,5 ».
+        "font_size" => t.font_size.to_string().replace('.', ","),
         "cursor_style" => match t.cursor_style {
             CursorStyle::Block => "bloc",
             CursorStyle::Bar => "barre",
@@ -335,7 +394,7 @@ fn shown(key: &str, t: &TerminalSettings) -> String {
         "cursor_blink" => yes_no(t.cursor_blink),
         "option_as_alt" => yes_no(t.option_as_alt),
         "focus_follows_mouse" => yes_no(t.focus_follows_mouse),
-        "padding" => format!("{} × {} px", t.padding.0, t.padding.1),
+        "padding" => format!("{} × {} px", t.padding.0, t.padding.1).replace('.', ","),
         "theme_dark" => t.theme_dark.clone(),
         "theme_light" => t.theme_light.clone(),
         _ => String::new(),
@@ -360,7 +419,16 @@ fn edit<'a>(settings: &mut Settings, rows: impl Iterator<Item = &'a Row>) {
 /// réglages cochés par `save_settings` (relu juste avant, clés inconnues gardées, écriture
 /// atomique). Réglages non écrits : le fichier du thème est retiré. Le thème non écrit : rien
 /// d'autre ne l'est.
-pub fn apply(rows: &[Row], checked: &[bool], settings_path: &Path) -> Result<(), String> {
+pub fn apply(preview: &Preview, checked: &[bool], settings_path: &Path) -> Result<(), String> {
+    let rows = &preview.rows;
+    // Écrire contre ce que l'aperçu a montré : réglages du terminal changés depuis (à la main), refus.
+    // ponytail: le fichier relu ici puis par `save_settings` ; une écriture entre les deux passe.
+    if read_settings(settings_path)?.terminal().0 != preview.current {
+        return Err(format!(
+            "{} a changé depuis l'aperçu : rien n'a été écrit, relance l'import.",
+            settings_path.display()
+        ));
+    }
     let mut written = None;
     for row in chosen(rows, checked) {
         if let Some(NewTheme {
@@ -424,10 +492,13 @@ pub(crate) fn open(
         settings_path,
         on_applied: Rc::new(on_applied),
     };
-    let current = cx.global::<AppSettings>().settings.terminal().0;
+    let path = target.settings_path.clone();
+    // Sans dossier personnel, les chemins habituels seraient relatifs au dossier courant.
     let found = cx.background_spawn(async move {
-        let home = std::env::home_dir().unwrap_or_default();
-        discover(&home, &|k| std::env::var_os(k), &current)
+        let current = read_settings(&path).unwrap_or_default().terminal().0;
+        std::env::home_dir()
+            .map(|home| discover(&home, &|k| std::env::var_os(k), &current))
+            .unwrap_or_default()
     });
     window
         .spawn(cx, async move |cx| {
@@ -506,11 +577,17 @@ impl Render for Sources {
                         .w_full()
                         .label(format!("{} — {path}", source.label))
                         .on_click(move |_, window, cx| {
-                            let Found { label, path, read } = &found.found[i];
+                            let Found {
+                                name,
+                                label,
+                                path,
+                                read,
+                            } = &found.found[i];
                             let Ok(imported) = read else { return };
                             window.close_dialog(cx);
                             let source = format!("{label} ({})", path.display());
-                            show_preview(source, imported.clone(), target.clone(), window, cx);
+                            let (imported, target) = (imported.clone(), target.clone());
+                            show_preview(source, name, imported, target, window, cx);
                         })
                         .into_any_element()
                 }
@@ -553,19 +630,21 @@ fn pick_file(target: Target, window: &mut Window, cx: &mut App) {
                 _ => None,
             };
             let Some(path) = path else { return };
-            let current = cx
-                .update(|_, cx| cx.global::<AppSettings>().settings.terminal().0)
-                .unwrap_or_default();
+            let settings_path = target.settings_path.clone();
             let found = cx
                 .background_spawn(async move {
-                    let home = std::env::home_dir().unwrap_or_default();
-                    read_picked(&path, &home, &|k| std::env::var_os(k), &current)
+                    let current = read_settings(&settings_path)
+                        .unwrap_or_default()
+                        .terminal()
+                        .0;
+                    let home = std::env::home_dir();
+                    read_picked(&path, home.as_deref(), &|k| std::env::var_os(k), &current)
                 })
                 .await;
             cx.update(|window, cx| match found.read {
                 Ok(imported) => {
                     let source = format!("{} ({})", found.label, found.path.display());
-                    show_preview(source, imported, target, window, cx);
+                    show_preview(source, found.name, imported, target, window, cx);
                 }
                 Err(e) => failed(format!("{} : {e}", found.path.display()), cx),
             })
@@ -579,14 +658,14 @@ fn failed(message: String, cx: &mut App) {
 }
 
 /// Aperçu de `imported` (fichiers de thème listés hors du thread UI), puis son dialogue.
-fn show_preview(
+pub(crate) fn show_preview(
     source: String,
+    format: &'static str,
     imported: Imported,
     target: Target,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let settings = cx.global::<AppSettings>().settings.clone();
     let known = cx
         .try_global::<TermThemes>()
         .cloned()
@@ -594,15 +673,22 @@ fn show_preview(
         .all()
         .to_vec();
     let dir = target.themes_dir.clone();
+    let settings_path = target.settings_path.clone();
     let built = cx.background_spawn(async move {
+        let settings = read_settings(&settings_path)?;
         let files = theme_files(&dir);
-        preview(source, imported, &settings, &known, &dir, &files)
+        Ok(preview(
+            source, format, imported, &settings, &known, &dir, &files,
+        ))
     });
     window
         .spawn(cx, async move |cx| {
-            let preview = built.await;
-            cx.update(|window, cx| open_preview(preview, target, window, cx))
-                .ok();
+            let built: Result<Preview, String> = built.await;
+            cx.update(|window, cx| match built {
+                Ok(preview) => open_preview(preview, target, window, cx),
+                Err(message) => failed(message, cx),
+            })
+            .ok();
         })
         .detach();
 }
@@ -610,6 +696,8 @@ fn show_preview(
 /// Dialogue de l'aperçu : rien n'est écrit avant « Appliquer » (Entrée) ; « Annuler » ou Échap
 /// ferment sans écrire.
 pub(crate) fn open_preview(preview: Preview, target: Target, window: &mut Window, cx: &mut App) {
+    #[cfg(test)]
+    tests::OPENED.with(|o| *o.borrow_mut() = Some(preview.clone()));
     let checked = vec![true; preview.rows.len()];
     let view = cx.new(|_| PreviewView {
         preview,
@@ -666,9 +754,10 @@ fn confirm(view: &Entity<PreviewView>, window: &mut Window, cx: &mut App) {
     if !checked.iter().any(|c| *c) {
         return;
     }
-    let (rows, checked, target) = (preview.rows.clone(), checked.clone(), target.clone());
+    let (preview, checked, target) = (preview.clone(), checked.clone(), target.clone());
+    let rows = &preview.rows;
     window.close_dialog(cx);
-    if let Err(message) = apply(&rows, &checked, &target.settings_path) {
+    if let Err(message) = apply(&preview, &checked, &target.settings_path) {
         tracing::error!("{message}");
         show_toast(
             Notification::error(message).title("Import non appliqué"),
@@ -679,7 +768,7 @@ fn confirm(view: &Entity<PreviewView>, window: &mut Window, cx: &mut App) {
     if cx.has_global::<AppSettings>() {
         edit(
             &mut cx.global_mut::<AppSettings>().settings,
-            chosen(&rows, &checked),
+            chosen(rows, &checked),
         );
     }
     theme::reload_now(&target.themes_dir, cx);
@@ -698,13 +787,8 @@ impl Render for PreviewView {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let mut body = v_flex().gap_2();
-        if self.preview.rows.is_empty() {
-            body = body.child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("Rien à changer : ces réglages sont déjà ceux de Nyris."),
-            );
+        if let Some(message) = empty_message(&self.preview) {
+            body = body.child(div().text_sm().text_color(muted).child(message));
         }
         for (i, row) in self.preview.rows.iter().enumerate() {
             let key = row.key.clone();
@@ -783,6 +867,12 @@ mod tests {
     use super::*;
     use crate::settings::{self, Loaded};
     use crate::terminal::theme::{ONE_DARK, builtin, parse_theme, term_palette};
+
+    thread_local! {
+        /// Dernier aperçu ouvert.
+        pub(super) static OPENED: std::cell::RefCell<Option<Preview>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     fn theme(name: &str, mode: ThemeMode, fg: theme::Rgb) -> NamedTheme {
         NamedTheme {
@@ -932,6 +1022,7 @@ mod tests {
         let light = theme("Plage", ThemeMode::Light, [1, 1, 1]);
         let p = preview(
             "Warp (/x/plage.yaml)".into(),
+            "Warp",
             imported(Some(light.clone())),
             &settings,
             &known,
@@ -942,6 +1033,13 @@ mod tests {
         assert_eq!(keys, ["font_size", "cursor_style", "theme_light"]);
         assert_eq!(p.rows[0].text, "Taille de police : 14 → 13");
         assert_eq!(p.rows[1].text, "Forme du curseur : bloc → barre");
+        let half = TerminalSettings {
+            font_size: 13.5,
+            padding: (8.5, 6.0),
+            ..Default::default()
+        };
+        assert_eq!(shown("font_size", &half), "13,5");
+        assert_eq!(shown("padding", &half), "8,5 × 6 px");
         assert_eq!(
             p.rows[2].text,
             "Thème clair : Tango Light → Plage (terminal-themes/Plage.json)"
@@ -1018,6 +1116,7 @@ mod tests {
         let known = cx.update(|_, cx| cx.global::<TermThemes>().all().to_vec());
         let p = preview(
             "Ghostty (/x/config)".into(),
+            "Ghostty",
             imported(Some(theme("Ghostty", ThemeMode::Dark, [7, 7, 7]))),
             &load(&file),
             &known,
@@ -1062,6 +1161,7 @@ mod tests {
         let known = cx.update(|_, cx| cx.global::<TermThemes>().all().to_vec());
         let p = preview(
             "Ghostty (/x/config)".into(),
+            "Ghostty",
             imported(Some(imported_theme.clone())),
             &load(&file),
             &known,
@@ -1116,6 +1216,7 @@ mod tests {
         let new = Some(theme("Neuf", ThemeMode::Dark, [7, 7, 7]));
         let p = preview(
             "Kitty (/x/kitty.conf)".into(),
+            "Kitty",
             imported(new.clone()),
             &load(&file),
             &known,
@@ -1123,12 +1224,13 @@ mod tests {
             &[],
         );
         let all = vec![true; p.rows.len()];
-        assert!(apply(&p.rows, &all, &file).is_err());
+        assert!(apply(&p, &all, &file).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
 
         let themes = dir.path().join("terminal-themes");
         let p = preview(
             "Kitty (/x/kitty.conf)".into(),
+            "Kitty",
             imported(new),
             &load(&file),
             &known,
@@ -1136,7 +1238,7 @@ mod tests {
             &[],
         );
         std::fs::write(&file, "{ invalide").unwrap();
-        assert!(apply(&p.rows, &all, &file).is_err());
+        assert!(apply(&p, &all, &file).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ invalide");
         assert!(listing(&themes).is_empty(), "{:?}", listing(&themes));
 
@@ -1144,11 +1246,123 @@ mod tests {
         std::fs::write(&file, original).unwrap();
         std::fs::create_dir_all(&themes).unwrap();
         std::fs::write(themes.join("Neuf.json"), "à moi").unwrap();
-        assert!(apply(&p.rows, &all, &file).is_err());
+        assert!(apply(&p, &all, &file).is_err());
         assert_eq!(
             std::fs::read_to_string(themes.join("Neuf.json")).unwrap(),
             "à moi"
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    }
+
+    /// L'« actuel » vient de `settings.json` relu, pas des réglages lus au lancement : une valeur
+    /// écrite à la main depuis est montrée, et remplacée seulement par « Appliquer ».
+    #[gpui::test]
+    fn preview_shows_settings_edited_since_launch(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let themes = dir.path().join("terminal-themes");
+        std::fs::write(&file, r#"{"terminal":{"font_size":15}}"#).unwrap();
+        let cx = window(cx, &file, &themes);
+        std::fs::write(&file, r#"{"terminal":{"font_size":18},"x":1}"#).unwrap();
+        let t = target(&file, &themes, Rc::new(Cell::new(0)));
+        cx.update(|window, cx| {
+            let source = "Kitty (/x/kitty.conf)".to_owned();
+            show_preview(source, kitty::NAME, imported(None), t, window, cx)
+        });
+        assert!(dialog(cx));
+        let shown = OPENED.with(|o| o.borrow().clone()).expect("aperçu ouvert");
+        assert_eq!(shown.rows[0].text, "Taille de police : 18 → 13");
+        click(cx, "import-apply");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["terminal"]["font_size"], 13, "{saved}");
+        assert_eq!(saved["x"], 1, "{saved}");
+    }
+
+    /// `settings.json` invalide au moment de l'aperçu : pas de dialogue, rien d'écrit.
+    #[gpui::test]
+    fn preview_refused_when_settings_became_invalid(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let themes = dir.path().join("terminal-themes");
+        std::fs::write(&file, "{}").unwrap();
+        let cx = window(cx, &file, &themes);
+        std::fs::write(&file, "{ invalide").unwrap();
+        let t = target(&file, &themes, Rc::new(Cell::new(0)));
+        cx.update(|window, cx| {
+            let source = "Kitty (/x/kitty.conf)".to_owned();
+            show_preview(source, kitty::NAME, imported(None), t, window, cx)
+        });
+        assert!(!dialog(cx));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ invalide");
+    }
+
+    /// Réglages du terminal modifiés entre l'aperçu et « Appliquer » : refus, ni réglage ni thème
+    /// écrits ; une clé hors de `terminal` changée ne gêne pas.
+    #[test]
+    fn apply_refuses_settings_changed_since_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let themes = dir.path().join("terminal-themes");
+        std::fs::write(&file, r#"{"terminal":{"font_size":15}}"#).unwrap();
+        let known = TermThemes::default().all().to_vec();
+        let p = preview(
+            "Kitty (/x/kitty.conf)".into(),
+            kitty::NAME,
+            imported(Some(theme("Neuf", ThemeMode::Dark, [7, 7, 7]))),
+            &load(&file),
+            &known,
+            &themes,
+            &[],
+        );
+        let all = vec![true; p.rows.len()];
+        let edited = r#"{"terminal":{"font_size":20}}"#;
+        std::fs::write(&file, edited).unwrap();
+        let err = apply(&p, &all, &file).unwrap_err();
+        assert!(err.contains("a changé"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+        assert!(listing(&themes).is_empty(), "{:?}", listing(&themes));
+
+        std::fs::write(&file, r#"{"terminal":{"font_size":15},"editeur":2}"#).unwrap();
+        apply(&p, &all, &file).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["terminal"]["font_size"], 13, "{saved}");
+        assert_eq!(saved["editeur"], 2, "{saved}");
+    }
+
+    /// Aperçu sans ligne : rien de reconnu (format mal deviné, autre fichier) ou rien à changer,
+    /// deux textes distincts ; avec des lignes, aucun.
+    #[test]
+    fn empty_preview_says_why() {
+        let settings = Settings::default();
+        let dir = Path::new("/x");
+        let show = |imported: Imported| {
+            let p = preview(
+                "Kitty (/x/a.conf)".into(),
+                kitty::NAME,
+                imported,
+                &settings,
+                &[],
+                dir,
+                &[],
+            );
+            empty_message(&p)
+        };
+        let nothing = Imported {
+            ignored: vec!["font-size = 13".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            show(nothing).as_deref(),
+            Some("Aucun réglage reconnu dans ce fichier (lu comme configuration Kitty).")
+        );
+        let same = Imported {
+            settings: vec![("font_size".into(), Value::from(14))],
+            ..Default::default()
+        };
+        assert_eq!(
+            show(same).as_deref(),
+            Some("Rien à changer : ces réglages sont déjà ceux de Nyris.")
+        );
+        assert_eq!(show(imported(None)), None);
     }
 }
