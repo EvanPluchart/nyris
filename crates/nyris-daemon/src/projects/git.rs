@@ -51,12 +51,27 @@ pub(crate) async fn git(
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Variables qui désignent un dépôt ailleurs que `cwd` (héritées d'un crochet git, par exemple) :
+/// toujours retirées, sinon git lirait et écrirait dans un autre dépôt.
+const LOCATION_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
+
 fn command(cwd: &Path, args: &[&str], operands: &[&OsStr], mode: Mode) -> Command {
     let mut cmd = Command::new("git");
+    // Messages anglais pour `failure_code`, sans toucher la locale des crochets : `LANGUAGE` passe
+    // avant `LC_ALL` dès que la locale n'est pas `C` (et en `C`, git parle déjà anglais).
     cmd.current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
-        // Messages anglais : `failure_code` les lit.
-        .env("LC_ALL", "C");
+        .env("LANGUAGE", "C")
+        .env("LC_MESSAGES", "C");
     if mode == Mode::Read {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
     }
@@ -66,6 +81,10 @@ fn command(cwd: &Path, args: &[&str], operands: &[&OsStr], mode: Mode) -> Comman
             cmd.env_remove(var);
         }
         TEST_ENV.with(|e| cmd.envs(e.borrow().iter().cloned()));
+    }
+    // Après l'environnement de test : il ne peut pas les remettre.
+    for var in LOCATION_VARS {
+        cmd.env_remove(var);
     }
     cmd.args(args);
     if !operands.is_empty() {
@@ -132,7 +151,8 @@ fn lock_of(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
     locks.entry(key).or_default().clone()
 }
 
-/// Sérialise les écritures git d'un même checkout.
+/// Sérialise les écritures git d'un même checkout. Non réentrant : `git(.., Mode::Write)` le prend
+/// lui-même ; qui le tient n'appelle git sur le même chemin qu'en `Mode::Read`, sinon blocage.
 pub(crate) async fn write_lock(checkout: &Path) -> tokio::sync::OwnedMutexGuard<()> {
     lock_of(checkout).lock_owned().await
 }
@@ -381,6 +401,12 @@ mod tests {
         );
         assert_eq!(env(&read, "GIT_TERMINAL_PROMPT"), Some(Some("0".into())));
         assert_eq!(env(&read, "GIT_OPTIONAL_LOCKS"), Some(Some("0".into())));
+        assert_eq!(env(&read, "LANGUAGE"), Some(Some("C".into())));
+        assert_eq!(env(&read, "LC_MESSAGES"), Some(Some("C".into())));
+        assert_eq!(env(&read, "LC_ALL"), None);
+        for var in LOCATION_VARS {
+            assert_eq!(env(&read, var), Some(None), "{var} retiré");
+        }
         for var in IDENTITY_VARS {
             assert_eq!(env(&read, var), Some(None), "{var} retiré");
         }
@@ -441,6 +467,25 @@ mod tests {
         assert_eq!(list[1].branch.as_deref(), Some("refs/heads/feat"));
         let common = common_dir(&dir.path().join("wt")).await.unwrap();
         assert_eq!(path_key(&common), path_key(&repo.join(".git")));
+    }
+
+    #[tokio::test]
+    async fn inherited_git_dir_is_ignored() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let (repo_a, repo_b) = (repo(a.path()), repo(b.path()));
+        let mut env = isolated_env(a.path());
+        env.push((
+            "GIT_DIR".into(),
+            repo_b.join(".git").to_string_lossy().into_owned(),
+        ));
+        set_env(env);
+        let common = common_dir(&repo_a).await.unwrap();
+        assert_eq!(path_key(&common), path_key(&repo_a.join(".git")));
+        assert_eq!(
+            path_key(&toplevel(&repo_a).await.unwrap()),
+            path_key(&repo_a)
+        );
     }
 
     #[tokio::test]
