@@ -106,8 +106,18 @@ async fn project_list_on_fresh_daemon() {
 #[tokio::test]
 async fn workspace_layout_needs_existing_workspace() {
     let home = Home::new().await;
-    seed(&home.paths, |db| seed_folder_workspace(db, "w1"));
+    seed(&home.paths, |db| {
+        seed_folder_workspace(db, "w1");
+        let mut gone = db.workspace("w1").unwrap().unwrap();
+        gone.id = "w2".into();
+        gone.instance_id = "w2-i".into();
+        gone.gone_at = Some(1);
+        db.workspace_upsert(&gone).unwrap();
+    });
     let conn = home.desktop().await;
+    // Espace disparu : sa disposition reste lisible et inscriptible (« Oublier » la retire).
+    assert_eq!(conn.layout_set_in("ws:w2", "g", None).await.unwrap(), 1);
+    assert_eq!(conn.layout_get_in("ws:w2").await.unwrap().tree_json, "g");
     assert_eq!(
         code(conn.layout_set_in("ws:nope", "x", None).await),
         "unknown_workspace"

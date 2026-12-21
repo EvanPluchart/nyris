@@ -90,6 +90,9 @@ impl Projects {
         &self,
         live: &HashMap<String, u32>,
     ) -> rusqlite::Result<v1::ProjectSnapshot> {
+        // Révision lue avant les lignes : une écriture concurrente laisse au client une révision plus
+        // ancienne (il relira), jamais une plus récente sur des lignes périmées.
+        let revision = self.revision();
         let (groups, projects, checkouts, workspaces, active) = {
             let db = self.db();
             (
@@ -202,7 +205,7 @@ impl Projects {
             })
             .collect();
         Ok(v1::ProjectSnapshot {
-            revision: self.revision(),
+            revision,
             groups,
             projects,
             workspaces,
@@ -216,10 +219,26 @@ fn json_list(json: &str) -> Vec<String> {
     serde_json::from_str(json).unwrap_or_default()
 }
 
-/// Clé de comparaison d'un chemin : `canonicalize` (liens résolus), sinon le chemin tel quel, puis
-/// `fold` selon l'OS (casse ignorée sous macOS et Windows).
+/// Clé de comparaison d'un chemin : chemin absolu, `canonicalize` (liens résolus) de son plus proche
+/// ancêtre existant suivi du reste, puis `fold` selon l'OS (casse ignorée sous macOS et Windows). Un
+/// chemin garde donc sa clé quand il disparaît.
 pub(crate) fn path_key(path: &Path) -> String {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut tail = Vec::new();
+    let mut base = path.as_path();
+    let path = loop {
+        if let Ok(real) = std::fs::canonicalize(base) {
+            break tail.iter().rev().fold(real, |p, name| p.join(name));
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name);
+                base = parent;
+            }
+            // Racine absente, ou `..` en fin de chemin : tel quel.
+            _ => break path.clone(),
+        }
+    };
     fold(
         &path.to_string_lossy(),
         cfg!(any(target_os = "macos", windows)),
@@ -316,6 +335,38 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         assert_eq!(path_key(&dir.path().join("DOSSIER")), key);
+        // Chemin absent : même clé une fois disparu, ancêtre existant résolu.
+        assert_eq!(path_key(&d.join("absent/x")), format!("{key}/absent/x"));
+        #[cfg(unix)]
+        assert_eq!(
+            path_key(&dir.path().join("lien/absent/x")),
+            path_key(&d.join("absent/x"))
+        );
+    }
+
+    /// Brouillon d'agent disparu sous une racine atteinte par un lien (sous macOS, le dossier temporaire
+    /// lui-même : `/var` → `/private/var`) : toujours un brouillon, pas un externe.
+    #[cfg(unix)]
+    #[test]
+    fn gone_scratch_under_symlinked_root_stays_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("depot");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("lien");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let show = ProjectRow {
+            external_visibility: "show".into(),
+            ..Default::default()
+        };
+        for (root, ws_root) in [(&real, &link), (&link, &link), (&link, &real)] {
+            let ck = CheckoutRow {
+                path: root.display().to_string(),
+                ..Default::default()
+            };
+            let gone = ws_root.join(".claude/worktrees/x").display().to_string();
+            let w = ws(&gone, "worktree", "external");
+            assert_eq!(classify(&w, &show, &ck), HiddenScratch, "{gone}");
+        }
     }
 
     fn ws(path: &str, kind: &str, origin: &str) -> WorkspaceRow {
