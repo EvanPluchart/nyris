@@ -780,20 +780,22 @@ async fn env_entry_without_equals_is_bad_request() {
 }
 
 /// Job object de chaque PTY (Windows) : `Kill { tree }` et la mort de l'hôte finissent tout l'arbre
-/// du shell. Les processus suivis sont tenus par une poignée ouverte (leur PID ne peut pas être
-/// réattribué) : le test ne tue que les siens.
+/// d'un shell vivant ; un shell sorti normalement relâche son job. Les processus suivis sont tenus
+/// par une poignée ouverte (leur PID ne peut pas être réattribué) et nés après le shell du test :
+/// le test ne tue que les siens.
 #[cfg(windows)]
 mod job {
     use std::io;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
 
     use super::*;
@@ -818,9 +820,10 @@ mod job {
         );
         // SAFETY: poignée neuve, à nous seuls.
         let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-        // SAFETY: structure C sans pointeur, valide à zéro.
-        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
         let mut found = Vec::new();
         let handle = snapshot.as_raw_handle() as HANDLE;
         // SAFETY: `handle` est l'instantané ouvert, `entry` a sa taille renseignée.
@@ -839,63 +842,94 @@ mod job {
         found
     }
 
+    /// Poignée sur `pid` et son instant de création (unités de 100 ns), s'il vit.
+    fn open(pid: u32) -> Option<(OwnedHandle, u64)> {
+        let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+        // SAFETY: rend une poignée neuve ou nulle.
+        let raw = unsafe { OpenProcess(access, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: poignée neuve, à nous seuls.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: `raw` est ouvert avec le droit de requête ; quatre `FILETIME` à remplir.
+        let ok = unsafe { GetProcessTimes(raw, &mut created, &mut exited, &mut kernel, &mut user) };
+        let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        (ok != 0 && alive(&handle)).then_some((handle, created))
+    }
+
+    fn alive(handle: &OwnedHandle) -> bool {
+        // SAFETY: `handle` est un processus ouvert.
+        unsafe { WaitForSingleObject(handle.as_raw_handle() as HANDLE, 0) != WAIT_OBJECT_0 }
+    }
+
     /// Processus suivi ; terminé à la destruction s'il vit encore.
     struct Tracked {
         pid: u32,
         handle: OwnedHandle,
+        created: u64,
     }
 
     impl Tracked {
-        fn open(pid: u32) -> Tracked {
-            // SAFETY: rend une poignée neuve ou nulle.
-            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
-            assert!(
-                !handle.is_null(),
-                "processus {pid} : {}",
-                io::Error::last_os_error()
-            );
-            // SAFETY: poignée neuve, à nous seuls.
-            let tracked = Tracked {
+        /// Le shell que le test vient de lancer.
+        fn shell(pid: u32) -> Tracked {
+            let (handle, created) = open(pid).expect("shell déjà sorti");
+            Tracked {
                 pid,
-                handle: unsafe { OwnedHandle::from_raw_handle(handle) },
-            };
-            assert!(tracked.alive(), "processus suivi {pid} déjà sorti");
-            tracked
+                handle,
+                created,
+            }
         }
 
-        /// Attend `count` `ping.exe` enfants de `shell` et les ouvre.
-        async fn pings_of(shell: u32, count: usize) -> Vec<Tracked> {
+        /// Attend `count` `ping.exe` enfants de ce shell et les ouvre. Seuls ceux nés après lui
+        /// comptent : un ping orphelin d'un autre lancement, dont le parent mort avait ce PID,
+        /// n'est jamais adopté.
+        async fn pings(&self, count: usize) -> Vec<Tracked> {
             let deadline = Instant::now() + WAIT;
             loop {
-                let pids = children(shell, "PING.EXE");
-                if pids.len() >= count {
-                    return pids.into_iter().map(Tracked::open).collect();
+                // Poignées nues tant que le compte n'y est pas : lâchées sans rien tuer.
+                let ours: Vec<(u32, OwnedHandle, u64)> = children(self.pid, "PING.EXE")
+                    .into_iter()
+                    .filter_map(|pid| open(pid).map(|(handle, created)| (pid, handle, created)))
+                    .filter(|&(_, _, created)| created >= self.created)
+                    .collect();
+                if ours.len() >= count {
+                    return ours
+                        .into_iter()
+                        .map(|(pid, handle, created)| Tracked {
+                            pid,
+                            handle,
+                            created,
+                        })
+                        .collect();
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "{count} ping attendus : {pids:?}"
+                    "{count} ping attendus, {} trouvés",
+                    ours.len()
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
 
         fn alive(&self) -> bool {
-            // SAFETY: `handle` est un processus ouvert.
-            unsafe {
-                WaitForSingleObject(self.handle.as_raw_handle() as HANDLE, 0) != WAIT_OBJECT_0
-            }
+            alive(&self.handle)
         }
 
-        /// Attend la fin du processus, `limit` au plus ; rend `false` s'il vit encore.
+        /// Attend la fin du processus (son objet signalé), `limit` au plus ; rend `false` s'il vit
+        /// encore. Sur un fil bloquant : la tâche de lecture du client continue.
         async fn gone_within(&self, limit: Duration) -> bool {
-            let deadline = Instant::now() + limit;
-            while self.alive() {
-                if Instant::now() >= deadline {
-                    return false;
+            let handle = self.handle.try_clone().unwrap();
+            let ms = limit.as_millis() as u32;
+            tokio::task::spawn_blocking(move || {
+                // SAFETY: `handle` est un processus ouvert, tenu par ce fil.
+                unsafe {
+                    WaitForSingleObject(handle.as_raw_handle() as HANDLE, ms) == WAIT_OBJECT_0
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            true
+            })
+            .await
+            .unwrap()
         }
     }
 
@@ -908,19 +942,22 @@ mod job {
         }
     }
 
+    fn kill_tree(pty_id: &str) -> Method {
+        Method::Kill(Kill {
+            pty_id: pty_id.into(),
+            signal: 0,
+            tree: true,
+        })
+    }
+
     /// `Kill { tree: true }` finit le shell et ses deux `ping`, celui de sa propre console compris.
     #[tokio::test]
     async fn kill_tree_ends_child_processes() {
         let host = Host::start(None);
         let mut client = host.connect().await;
-        let shell = client.spawn("a", pings()).await;
-        let pings = Tracked::pings_of(shell, 2).await;
-        let kill = Kill {
-            pty_id: "a".into(),
-            signal: 0,
-            tree: true,
-        };
-        let result = client.request(Method::Kill(kill)).await;
+        let shell = Tracked::shell(client.spawn("a", pings()).await);
+        let pings = shell.pings(2).await;
+        let result = client.request(kill_tree("a")).await;
         assert!(
             matches!(result, host_response::Result::Done(_)),
             "{result:?}"
@@ -941,17 +978,56 @@ mod job {
     async fn host_exit_leaves_no_orphan() {
         let mut host = Host::start(None);
         let mut client = host.connect().await;
-        let shell = client.spawn("a", pings()).await;
-        let mut tracked = Tracked::pings_of(shell, 2).await;
-        tracked.push(Tracked::open(shell));
+        let shell = Tracked::shell(client.spawn("a", pings()).await);
+        let pings = shell.pings(2).await;
         host.child.kill().unwrap();
         host.child.wait().unwrap();
-        for process in &tracked {
+        for process in pings.iter().chain([&shell]) {
             assert!(
                 process.gone_within(GONE_WITHIN).await,
                 "processus {} vivant {GONE_WITHIN:?} après la mort de l'hôte",
                 process.pid
             );
+        }
+    }
+
+    /// Un shell sorti normalement relâche son job : le programme qu'il a lancé par `start` survit
+    /// à un `Kill { tree }` arrivé après la sortie (course avec la fermeture de l'onglet), à
+    /// l'oubli du PTY et à la mort de l'hôte, comme une tâche `nohup` sous Unix. Témoin : le `ping`
+    /// d'un shell encore vivant meurt avec l'hôte, preuve que ses jobs ont été fermés.
+    #[tokio::test]
+    async fn normal_exit_releases_job() {
+        let mut host = Host::start(None);
+        let mut client = host.connect().await;
+        let argv = shell("", "start /min ping -t 127.0.0.1& set /p x=& exit 0");
+        let shell = Tracked::shell(client.spawn("a", argv).await);
+        let started = shell.pings(1).await;
+
+        client.write("a", ENTER).await;
+        let (out, exit) = client.until_exit("a", 0, true).await;
+        assert_eq!(exit.code, 0);
+        let result = client.request(kill_tree("a")).await;
+        assert!(
+            matches!(result, host_response::Result::Done(_)),
+            "{result:?}"
+        );
+        client.ack_exit("a", out.len() as u64).await;
+        client.until_forgotten("a").await;
+
+        // Lancé après l'oubli de `a` : ses octets ne se mêlent pas à ceux de `a`.
+        let witness_shell = Tracked::shell(client.spawn("b", pings()).await);
+        let witness = witness_shell.pings(2).await;
+        host.child.kill().unwrap();
+        host.child.wait().unwrap();
+        for ping in &witness {
+            assert!(
+                ping.gone_within(GONE_WITHIN).await,
+                "témoin {} vivant {GONE_WITHIN:?} après la mort de l'hôte",
+                ping.pid
+            );
+        }
+        for ping in &started {
+            assert!(ping.alive(), "ping {} lancé par `start` tué", ping.pid);
         }
     }
 }

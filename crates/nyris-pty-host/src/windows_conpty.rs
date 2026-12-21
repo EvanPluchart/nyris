@@ -12,8 +12,9 @@
 //! Job object de chaque enfant (J2c2) : repris d'Orca, même commit et même
 //! licence, `windows_conpty.rs` (`is_msys_or_cygwin_shell`, enfant créé
 //! suspendu puis repris une fois dans son job) et `process_inspect.rs`
-//! (`OwnedWinJobHandle`). Adapté : `KILL_ON_JOB_CLOSE` sur le job de chaque
-//! PTY (Orca le pose sur un job de tout l'hôte), job obligatoire.
+//! (`OwnedWinJobHandle`), relâché à la sortie normale comme chez Orca. Adapté :
+//! `KILL_ON_JOB_CLOSE` sur le job de chaque PTY tant que l'enfant vit (Orca le
+//! pose sur un job de tout l'hôte), job obligatoire.
 //!
 //! Scripts `.cmd`/`.bat` (J2c2) : repris d'Orca, même commit et même licence,
 //! `windows_conpty.rs` (`resolve_comspec`, `quote_cmd_batch_arg`,
@@ -291,7 +292,8 @@ mod win32 {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject,
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
@@ -380,11 +382,55 @@ mod win32 {
         Ok(())
     }
 
+    /// Limites `flags` (`JOB_OBJECT_LIMIT_*`) du job.
+    fn set_limits(job: &OwnedHandle, flags: u32) -> io::Result<()> {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = flags;
+        // SAFETY: `info` est la structure de cette classe, de la taille passée ; `job` est ouvert.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle() as HANDLE,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Relâche le job à la sortie normale de l'enfant : sans `KILL_ON_JOB_CLOSE`, ce qu'il a
+    /// lancé (`start notepad`, `code .`) survit à l'oubli du PTY et à l'hôte, comme une tâche
+    /// `nohup` sous Unix. La sortie du job (`BREAKAWAY_OK`) reste telle quelle.
+    pub fn release_job(job: &OwnedHandle) -> io::Result<()> {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: `info` est la structure de cette classe, de la taille passée ; `job` est ouvert.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle() as HANDLE,
+                JobObjectExtendedLimitInformation,
+                (&raw mut info).cast(),
+                size_of_val(&info) as u32,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        set_limits(
+            job,
+            info.BasicLimitInformation.LimitFlags & !JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        )
+    }
+
     /// Met l'enfant suspendu `process` dans un job neuf, puis le reprend : aucun descendant ne
-    /// naît hors du job. Le job tue ses processus à la fermeture de sa dernière poignée, la nôtre
-    /// (non héritable) : à l'oubli du PTY comme à la mort de l'hôte. Un enfant peut en sortir sur
-    /// demande (`CREATE_BREAKAWAY_FROM_JOB`), sauf sous un shell msys ou cygwin, qui la demande
-    /// pour tous les siens.
+    /// naît hors du job. Tant que l'enfant vit, le job tue ses processus à la fermeture de sa
+    /// dernière poignée, la nôtre (non héritable) : à la mort de l'hôte ; [`release_job`] le
+    /// relâche à la sortie de l'enfant. Un enfant peut en sortir sur demande
+    /// (`CREATE_BREAKAWAY_FROM_JOB`), sauf sous un shell msys ou cygwin, qui la demande pour
+    /// tous les siens.
     fn contain(
         process: &OwnedHandle,
         thread: OwnedHandle,
@@ -397,24 +443,18 @@ mod win32 {
         }
         // SAFETY: poignée neuve, à nous seuls.
         let job = unsafe { OwnedHandle::from_raw_handle(job) };
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if !is_msys_or_cygwin_shell(application) {
-            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-        }
-        // SAFETY: `info` est la structure de cette classe, de la taille passée ; `job`,
-        // `process` et `thread` sont ouverts.
+        let breakaway = if is_msys_or_cygwin_shell(application) {
+            0
+        } else {
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        };
+        set_limits(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | breakaway)?;
+        // SAFETY: `job`, `process` et `thread` sont ouverts.
         unsafe {
-            if SetInformationJobObject(
+            if AssignProcessToJobObject(
                 job.as_raw_handle() as HANDLE,
-                JobObjectExtendedLimitInformation,
-                (&raw const info).cast(),
-                size_of_val(&info) as u32,
+                process.as_raw_handle() as HANDLE,
             ) == 0
-                || AssignProcessToJobObject(
-                    job.as_raw_handle() as HANDLE,
-                    process.as_raw_handle() as HANDLE,
-                ) == 0
                 || ResumeThread(thread.as_raw_handle() as HANDLE) == u32::MAX
             {
                 return Err(io::Error::last_os_error());
@@ -514,7 +554,8 @@ mod win32 {
         pub writer: File,
         pub process: OwnedHandle,
         pub pid: u32,
-        /// Job de l'enfant et de ses descendants ; le fermer les tue.
+        /// Job de l'enfant et de ses descendants ; le fermer les tue, sauf une fois relâché
+        /// (`release_job`).
         pub job: OwnedHandle,
     }
 

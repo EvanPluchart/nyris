@@ -465,8 +465,8 @@ mod windows {
     use crate::retention::Retention;
     use crate::windows_conpty::{
         ConPtyMaster, ConPtySpawnConfig, batch_command_line, build_windows_command_line, comspec,
-        env_lookup, env_pairs, is_windows_batch_file, resolve_executable, spawn_conpty, terminate,
-        terminate_job, wait,
+        env_lookup, env_pairs, is_windows_batch_file, release_job, resolve_executable,
+        spawn_conpty, terminate, terminate_job, wait,
     };
 
     /// Code de sortie d'un enfant terminé par `Kill` (Windows n'a pas de signaux).
@@ -476,8 +476,8 @@ mod windows {
         /// `None` une fois le pseudo-console fermé par le thread d'attente.
         master: Mutex<Option<ConPtyMaster>>,
         process: OwnedHandle,
-        /// Job de l'enfant et de ses descendants, tués à sa fermeture (oubli du PTY, mort de
-        /// l'hôte).
+        /// Job de l'enfant et de ses descendants, tués à sa fermeture (mort de l'hôte) tant que
+        /// l'enfant vit, relâché ensuite (`release_job`).
         job: OwnedHandle,
         pub(super) input: mpsc::Sender<Vec<u8>>,
         pub(super) queued: Arc<AtomicUsize>,
@@ -609,16 +609,20 @@ mod windows {
         }
 
         /// Termine l'enfant (code 1) quel que soit `signal` ; `tree` : tout son job, descendants
-        /// compris (`TerminateJobObject`), même après la fin de l'enfant : le job ne tient que
-        /// les siens.
+        /// compris (`TerminateJobObject`). Sans effet une fois l'enfant récolté : son job est
+        /// relâché (`wait_child`), ce qu'il a lancé survit.
         pub fn kill(&self, _signal: i32, tree: bool) -> Result<(), v1::Err> {
+            // Verrou tenu jusqu'au bout : `wait_child` ne relâche pas le job entre-temps.
+            let state = self.state();
+            if state.reaped {
+                return Ok(());
+            }
             let killed = if tree {
                 terminate_job(&self.pty.job, KILLED_EXIT_CODE)
-            } else if self.state().reaped {
-                return Ok(());
             } else {
                 terminate(&self.pty.process, KILLED_EXIT_CODE)
             };
+            drop(state);
             killed.map_err(|e| err("io", e.to_string()))
         }
 
@@ -634,7 +638,15 @@ mod windows {
                     |e| tracing::error!(pty_id = self.id, error = %e, "attente de l'enfant"),
                 )
                 .ok()?;
-            self.state().reaped = true;
+            {
+                // Sous le verrou de `kill` : un `Kill { tree }` venu après ne tue plus rien.
+                let mut state = self.state();
+                state.reaped = true;
+                // ponytail: relâche impossible (jamais vu) : les restes du job meurent à l'oubli du PTY.
+                if let Err(e) = release_job(&self.pty.job) {
+                    tracing::error!(pty_id = self.id, error = %e, "relâche du job");
+                }
+            }
             let master = self.pty.master().take();
             drop(master);
             Some(code)
