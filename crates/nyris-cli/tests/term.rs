@@ -237,7 +237,7 @@ impl Home {
     fn layout(&self) -> serde_json::Value {
         let tree = block_on(async {
             let conn = connect(&self.paths, ClientKind::Cli).await.unwrap();
-            conn.layout_get().await.unwrap()
+            conn.layout_get().await.unwrap().tree_json
         });
         serde_json::from_str(&tree).unwrap()
     }

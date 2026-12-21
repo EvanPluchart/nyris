@@ -160,8 +160,9 @@ message Rows {
   uint64 lines_pushed = 2;
   uint64 epoch = 3;
 }
-// Vivant : SIGHUP. Déjà sorti : le terminal est oublié.
-message TerminalKill { string terminal_id = 1; }
+// Vivant : SIGHUP. Déjà sorti : le terminal est oublié. `only_if_exited` et terminal vivant (relancé par
+// un autre client) : erreur `not_exited`, rien de tué.
+message TerminalKill { string terminal_id = 1; bool only_if_exited = 2; }
 // Terminal sorti, encore connu : un shell par défaut neuf dans son dernier dossier, même identifiant, même
 // historique (suivi d'une ligne vide), flux attachés conservés. Erreur `not_exited` s'il vit,
 // `not_found` s'il est inconnu.

@@ -67,12 +67,15 @@ message GetStatus {}
 message Shutdown {}
 
 // Disposition des panneaux (arbre de splits), gardée en base par le démon. Arbre opaque pour lui (JSON
-// défini par l'application) ; `tree_json` vide : aucune disposition enregistrée.
+// défini par l'application) ; `tree_json` vide : aucune disposition enregistrée. `version` : +1 à
+// chaque écriture (0 : jamais écrite).
 message LayoutGet {}
-message LayoutSet { string tree_json = 1; }
-message Layout { string tree_json = 1; }
+// `expected_version` donnée et différente de la version enregistrée : erreur `conflict`, rien d'écrit.
+// Réponse : `Layout` avec la version écrite, sans l'arbre.
+message LayoutSet { string tree_json = 1; optional uint64 expected_version = 2; }
+message Layout { string tree_json = 1; uint64 version = 2; }
 // Diffusé à toutes les connexions après chaque `LayoutSet` réussi : l'arbre enregistré.
-message LayoutChanged { string tree_json = 1; }
+message LayoutChanged { string tree_json = 1; uint64 version = 2; }
 
 message Response {
   uint64 id = 1;

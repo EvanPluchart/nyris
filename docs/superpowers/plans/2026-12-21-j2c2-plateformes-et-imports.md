@@ -328,16 +328,19 @@ Test tests de `shell.rs` et de `windows_conpty.rs`, `crates/nyris-daemon/tests/t
 `crates/nyris-app/src/workspace.rs`.
 
 **Interfaces :**
-- Consumes : table `layout` (id 1, `tree`, `version` de J2c1), `Db::layout_get/layout_set`,
-  `Connection::layout_get/layout_set` (J2c1 Task 2), `layout::reconcile`, `Workspace`.
+- Consumes : table `layout` (id 1, `tree`, `version` de J2c1), `Db::layout_get(&self) -> rusqlite::Result<(String, u64)>`,
+  `Db::layout_set(&self, tree: &str, expected: Option<u64>) -> rusqlite::Result<Result<u64, u64>>`,
+  `Connection::layout_get(&self) -> Result<v1::Layout, ClientError>`, `Connection::layout_set(&self, tree_json: &str,
+  expected: Option<u64>) -> Result<u64, ClientError>` (réponse `Layout` portant la version écrite ; J2c1 Task 2),
+  `layout::reconcile`, `Workspace` (version tenue par l'écrivain, `conflict` → relecture).
 - Produces :
   - Migration : `CREATE TABLE layouts (name TEXT PRIMARY KEY, tree TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0);`
     puis la ligne de `layout` copiée sous le nom `main`, puis `DROP TABLE layout;`.
   - Proto : `LayoutGet { string name = 1; }`, `LayoutSet { …; string name = 3; }`, `Layout { …; string name = 3; }`,
     `LayoutChanged { …; string name = 3; }` ; nom vide = `main` (un ancien client lit et écrit la principale).
   - `Db::layout_get(&self, name: &str)`, `Db::layout_set(&self, name: &str, tree: &str, expected: Option<u64>)` ;
-    `Connection::layout_get(&self, name: &str)`, `Connection::layout_set(&self, name: &str, tree_json: &str, expected:
-    Option<u64>)` ; constantes `layout::MAIN = "main"`, `layout::FLOATING = "floating"`.
+    `Connection::layout_get(&self, name: &str) -> Result<v1::Layout, ClientError>`, `Connection::layout_set(&self,
+    name: &str, tree_json: &str, expected: Option<u64>) -> Result<u64, ClientError>` ; constantes `layout::MAIN = "main"`, `layout::FLOATING = "floating"`.
   - `pub fn reconcile(tree: Option<Node>, terminals: &[v1::TerminalInfo], adopt: Option<&HashSet<String>>)
     -> (Option<Node>, Vec<String>)` : `None` → n'adopte aucun terminal hors de l'arbre (flottant) ; `Some(autres)` →
     adopte les terminaux vivants absents de l'arbre **et** de `autres` (principale, `autres` = panneaux du flottant).

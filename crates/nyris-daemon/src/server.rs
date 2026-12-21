@@ -530,23 +530,34 @@ async fn handle(
             Done(v1::Empty {})
         }
         Some(Method::LayoutGet(_)) => match lock_db(&state.db).layout_get() {
-            Ok(tree) => response::Result::Layout(v1::Layout {
-                tree_json: tree.unwrap_or_default(),
-            }),
+            Ok((tree_json, version)) => response::Result::Layout(v1::Layout { tree_json, version }),
             Err(e) => Error(db_error(e)),
         },
         Some(Method::LayoutSet(set)) => {
-            // Verrou gardé jusqu'à la diffusion : les `LayoutChanged` partent dans l'ordre des écritures.
+            // Verrou gardé jusqu'à la diffusion : version vérifiée et écrite d'un tenant, et les
+            // `LayoutChanged` partent dans l'ordre des écritures.
             let db = lock_db(&state.db);
-            let saved = db.layout_set(&set.tree_json).map_err(db_error);
-            if saved.is_ok() {
-                let changed = v1::LayoutChanged {
-                    tree_json: set.tree_json,
-                };
-                terminals.publish(v1::event::Kind::LayoutChanged(changed));
-            }
+            let result = match db.layout_set(&set.tree_json, set.expected_version) {
+                Ok(Ok(version)) => {
+                    let changed = v1::LayoutChanged {
+                        tree_json: set.tree_json,
+                        version,
+                    };
+                    terminals.publish(v1::event::Kind::LayoutChanged(changed));
+                    // Arbre déjà connu de l'écrivain : la version seule.
+                    response::Result::Layout(v1::Layout {
+                        tree_json: String::new(),
+                        version,
+                    })
+                }
+                Ok(Err(_)) => Error(v1::Error {
+                    code: "conflict".into(),
+                    message: "disposition modifiée entre-temps".into(),
+                }),
+                Err(e) => Error(db_error(e)),
+            };
             drop(db);
-            ok(saved)
+            result
         }
         Some(Method::TerminalRelaunch(r)) => ok(terminals.relaunch(&r.terminal_id)),
         Some(Method::TerminalClear(c)) => ok(terminals.clear(&c.terminal_id)),

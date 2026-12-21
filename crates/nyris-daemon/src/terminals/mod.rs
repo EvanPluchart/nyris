@@ -1151,6 +1151,10 @@ impl Terminals {
         // sorti : oublié tout de suite.
         let (exited, reborning) = {
             let mut meta = term.meta();
+            // Sous le verrou de `relaunch` : un shell relancé entre-temps n'est ni tué ni marqué.
+            if req.only_if_exited && meta.exit.is_none() {
+                return Err(error("not_exited", format!("terminal {id} vivant")));
+            }
             meta.kill_requested = true;
             (meta.exit.is_some(), meta.reborning)
         };
@@ -2085,6 +2089,7 @@ mod tests {
         until("sortie notée", || term.meta().exit.is_some()).await;
         let kill = v1::TerminalKill {
             terminal_id: id.clone(),
+            ..Default::default()
         };
         terminals.kill(kill).await.unwrap();
         assert!(terminals.list().await.iter().all(|t| t.terminal_id != id));
@@ -2221,6 +2226,7 @@ mod tests {
         terminals
             .kill(v1::TerminalKill {
                 terminal_id: id.clone(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2307,6 +2313,7 @@ mod tests {
         term.meta().reborning = true;
         let kill = v1::TerminalKill {
             terminal_id: "t".into(),
+            ..Default::default()
         };
         terminals.kill(kill).await.unwrap();
         assert!(term.meta().kill_requested);
@@ -2337,6 +2344,7 @@ mod tests {
         terminals.relaunch(&id).unwrap();
         let kill = v1::TerminalKill {
             terminal_id: id.clone(),
+            ..Default::default()
         };
         terminals.kill(kill).await.unwrap();
         drop(turn);
@@ -2357,6 +2365,7 @@ mod tests {
         term.meta().reborning = true;
         let kill = v1::TerminalKill {
             terminal_id: id.clone(),
+            ..Default::default()
         };
         let (reap, mut reaped) = mpsc::unbounded_channel();
         let mut terminals = terminals;
@@ -2375,6 +2384,7 @@ mod tests {
         let term = add(&terminals, "t");
         let kill = v1::TerminalKill {
             terminal_id: "t".into(),
+            ..Default::default()
         };
         assert!(terminals.kill(kill).await.is_err());
         assert!(!term.meta().kill_requested);

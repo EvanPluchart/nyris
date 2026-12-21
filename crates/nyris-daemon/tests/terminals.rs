@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use nyris_protocol::v1::{self, ClientKind};
 use nyris_runtime::Paths;
 use nyris_runtime::client::{
-    Connection, TerminalStream, TerminalUpdate, connect, ensure_daemon_with,
+    ClientError, Connection, TerminalStream, TerminalUpdate, connect, ensure_daemon_with,
 };
 use tokio::sync::broadcast;
 use tokio::time::timeout;
@@ -348,17 +348,82 @@ async fn layout_set_broadcasts_layout_changed() {
     let b = home.desktop().await;
     let mut events = b.events();
     let tree = r#"{"split":"v","children":[{"leaf":"x"},{"leaf":"y"}]}"#;
-    a.layout_set(tree).await.unwrap();
+    let version = a.layout_set(tree, None).await.unwrap();
+    assert_eq!(version, 1);
     let got = timeout(WAIT, async {
         loop {
             if let Some(v1::event::Kind::LayoutChanged(l)) = events.recv().await.unwrap().kind {
-                return l.tree_json;
+                return l;
             }
         }
     })
     .await
     .expect("LayoutChanged attendu");
-    assert_eq!(got, tree);
+    assert_eq!((got.tree_json.as_str(), got.version), (tree, version));
+}
+
+/// Écriture fondée sur une version périmée : erreur `conflict`, arbre et version inchangés, aucun
+/// `LayoutChanged`. La bonne version écrit et rend la suivante.
+#[tokio::test]
+async fn layout_conflict_error_code() {
+    let home = Home::new().await;
+    let (a, b) = (home.desktop().await, home.desktop().await);
+    let mut events = a.events();
+    let seen = a.layout_get().await.unwrap();
+    assert_eq!((seen.tree_json.as_str(), seen.version), ("", 0));
+    // Un autre client écrit entre la lecture et l'écriture de `a`.
+    assert_eq!(b.layout_set("b", Some(seen.version)).await.unwrap(), 1);
+    let err = a.layout_set("a", Some(seen.version)).await.unwrap_err();
+    match &err {
+        ClientError::Daemon(e) => {
+            assert_eq!(e.code, "conflict");
+            assert_eq!(e.message, "disposition modifiée entre-temps");
+        }
+        other => panic!("conflict attendu : {other}"),
+    }
+    let now = a.layout_get().await.unwrap();
+    assert_eq!((now.tree_json.as_str(), now.version), ("b", 1));
+    assert_eq!(a.layout_set("a", Some(now.version)).await.unwrap(), 2);
+    // Écriture refusée : aucun `LayoutChanged` entre celui de `b` et celui de la bonne écriture.
+    let changes = timeout(WAIT, async {
+        let mut changes = Vec::new();
+        while changes.len() < 2 {
+            if let Some(v1::event::Kind::LayoutChanged(l)) = events.recv().await.unwrap().kind {
+                changes.push((l.tree_json, l.version));
+            }
+        }
+        changes
+    })
+    .await
+    .expect("LayoutChanged attendus");
+    assert_eq!(changes, [("b".to_owned(), 1), ("a".to_owned(), 2)]);
+}
+
+/// `only_if_exited` sur un shell vivant (relancé par un autre client) : `not_exited`, rien de tué ni
+/// marqué : sa sortie ensuite ne l'oublie pas. Une fois sorti, il est oublié.
+#[tokio::test]
+async fn kill_only_if_exited_spares_live_terminal() {
+    let home = Home::new().await;
+    let conn = home.desktop().await;
+    let mut events = conn.events();
+    let id = conn.terminal_create(shell()).await.unwrap();
+    ready(&conn, &id).await;
+    let err = conn.terminal_kill_exited(&id).await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Daemon(e) if e.code == "not_exited"),
+        "{err}"
+    );
+    conn.terminal_input(&id, &line("exit 0")).await.unwrap();
+    assert_eq!(wait_exit(&mut events, &id).await, Some(0));
+    let listed = conn.terminal_list().await.unwrap();
+    let info = listed.iter().find(|t| t.terminal_id == id);
+    assert!(
+        info.is_some_and(|t| t.exited),
+        "sorti, pas oublié : {listed:?}"
+    );
+    conn.terminal_kill_exited(&id).await.unwrap();
+    let listed = conn.terminal_list().await.unwrap();
+    assert!(listed.iter().all(|t| t.terminal_id != id), "{listed:?}");
 }
 
 /// `LayoutSet` concurrents : les `LayoutChanged` partent dans l'ordre des écritures, le dernier reçu est
@@ -376,7 +441,7 @@ async fn concurrent_layout_sets_broadcast_in_write_order() {
     let mut events = watcher.events();
     let sets = |conn: Connection, name: &'static str| async move {
         for i in 0..SETS {
-            conn.layout_set(&format!(r#"{{"leaf":"{name}{i}"}}"#))
+            conn.layout_set(&format!(r#"{{"leaf":"{name}{i}"}}"#), None)
                 .await
                 .unwrap();
         }
@@ -395,7 +460,7 @@ async fn concurrent_layout_sets_broadcast_in_write_order() {
     })
     .await
     .expect("LayoutChanged attendus");
-    assert_eq!(last, watcher.layout_get().await.unwrap());
+    assert_eq!(last, watcher.layout_get().await.unwrap().tree_json);
 }
 
 #[cfg(unix)]

@@ -539,12 +539,13 @@ async fn exited_terminals_not_restored() {
 async fn layout_survives_restart() {
     let mut home = Home::start().await;
     let conn = home.conn().await;
-    assert_eq!(conn.layout_get().await.unwrap(), "");
+    assert_eq!(conn.layout_get().await.unwrap().tree_json, "");
     let tree = r#"{"split":"h","children":[{"leaf":"a"},{"leaf":"b"}]}"#;
-    conn.layout_set(tree).await.unwrap();
+    let version = conn.layout_set(tree, None).await.unwrap();
     home.kill_daemon();
     home.launch_daemon().await;
-    assert_eq!(home.conn().await.layout_get().await.unwrap(), tree);
+    let saved = home.conn().await.layout_get().await.unwrap();
+    assert_eq!((saved.tree_json.as_str(), saved.version), (tree, version));
 }
 
 #[cfg(unix)]

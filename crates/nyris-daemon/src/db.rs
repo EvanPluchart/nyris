@@ -10,6 +10,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_terminals.sql")),
     (3, include_str!("../migrations/0003_terminal_marks.sql")),
+    (4, include_str!("../migrations/0004_layout_version.sql")),
 ];
 
 pub struct Db {
@@ -205,18 +206,37 @@ impl Db {
         &self.conn
     }
 
-    pub fn layout_get(&self) -> rusqlite::Result<Option<String>> {
-        self.conn
-            .query_row("SELECT tree FROM layout WHERE id = 1", [], |r| r.get(0))
-            .optional()
+    /// Disposition enregistrée et sa version ; `("", 0)` si aucune.
+    pub fn layout_get(&self) -> rusqlite::Result<(String, u64)> {
+        let row = self
+            .conn
+            .query_row("SELECT tree, version FROM layout WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)?))
+            })
+            .optional()?;
+        Ok(row.map_or((String::new(), 0), |(tree, version)| {
+            (tree, u64::try_from(version).unwrap_or(0))
+        }))
     }
 
-    pub fn layout_set(&self, tree: &str) -> rusqlite::Result<()> {
+    /// Écrit `tree` si `expected` est absente ou égale à la version enregistrée : `Ok(nouvelle
+    /// version)`, +1 ; sinon rien d'écrit, `Err(version enregistrée)`. Lecture et écriture non
+    /// atomiques : l'appelant tient le verrou de la base.
+    pub fn layout_set(
+        &self,
+        tree: &str,
+        expected: Option<u64>,
+    ) -> rusqlite::Result<Result<u64, u64>> {
+        let (_, current) = self.layout_get()?;
+        if expected.is_some_and(|e| e != current) {
+            return Ok(Err(current));
+        }
+        let next = current + 1;
         self.conn.execute(
-            "INSERT INTO layout (id, tree) VALUES (1, ?1) \
-             ON CONFLICT (id) DO UPDATE SET tree = excluded.tree",
-            [tree],
+            "INSERT INTO layout (id, tree, version) VALUES (1, ?1, ?2) \
+             ON CONFLICT (id) DO UPDATE SET tree = excluded.tree, version = excluded.version",
+            (tree, i64::try_from(next).unwrap_or(i64::MAX)),
         )?;
-        Ok(())
+        Ok(Ok(next))
     }
 }

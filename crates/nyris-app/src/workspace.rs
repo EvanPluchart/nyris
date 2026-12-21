@@ -6,8 +6,14 @@
 //! toutes les connexions (`LayoutChanged`) : les nôtres, reconnues dans la file `written`, sont
 //! ignorées ; les autres (`nyris term new`, une autre fenêtre) sont accordées à la liste des
 //! terminaux.
+//!
+//! Chaque écriture porte la version de la disposition sur laquelle elle se fonde ; l'écrivain enchaîne
+//! la suivante sur la version rendue. Une écriture d'ailleurs passée entre-temps la fait refuser
+//! (`conflict`) : nos écritures en file, périmées, sont jetées, la disposition relue et accordée aux
+//! terminaux (le panneau ajouté ailleurs, vivant, revient), puis réécrite.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gpui::{
@@ -37,8 +43,13 @@ const DISCONNECTED_OPACITY: f32 = 0.5;
 /// Taille d'un terminal créé sans panneau actif pour la donner.
 const DEFAULT_SIZE: (u16, u16) = (80, 24);
 
-/// Canal de l'écrivain des dispositions, et sa tâche Tokio (arrêtée avec lui).
-type Writer = (UnboundedSender<String>, Task<Result<(), JoinError>>);
+/// Canal de l'écrivain des dispositions, sa tâche Tokio et celle qui relit la disposition après un
+/// refus (arrêtées avec lui).
+type Writer = (
+    UnboundedSender<String>,
+    Task<Result<(), JoinError>>,
+    Task<()>,
+);
 
 /// Une de nos dispositions dont l'écho n'est pas revenu ; `done` : le démon l'a enregistrée.
 struct Pending {
@@ -63,6 +74,9 @@ pub struct Workspace {
     /// Nos dispositions écrites, dans l'ordre, dont l'écho n'est pas encore revenu : deux écritures
     /// rapides X puis Y ne font pas prendre l'écho de X pour un changement venu d'ailleurs.
     written: Written,
+    /// Version de la disposition du démon la plus récente connue (lue, écrite, ou reçue) : celle sur
+    /// laquelle se fonde la prochaine écriture. Propre à la connexion.
+    version: Arc<AtomicU64>,
     /// Écrivain de la connexion : une tâche Tokio qui envoie les dispositions une à une.
     writer: Option<Writer>,
     /// Première ouverture faite : un arbre vide montre ensuite l'état vide au lieu d'ouvrir un
@@ -85,6 +99,7 @@ impl Workspace {
             conn: None,
             splits: HashMap::new(),
             written: Written::default(),
+            version: Arc::default(),
             writer: None,
             launched: false,
             subscriptions: HashMap::new(),
@@ -128,20 +143,49 @@ impl Workspace {
         // vues se rattachent à celle-ci.
         self.disconnected(cx);
         let (tx, mut rx) = unbounded_channel::<String>();
+        let (reload_tx, mut reload_rx) = unbounded_channel::<()>();
         let writer = conn.clone();
-        // File neuve : l'écrivain d'avant, arrêté, n'y touche plus.
+        // File et version neuves : l'écrivain d'avant, arrêté, n'y touche plus.
         self.written = Written::default();
-        let written = self.written.clone();
+        self.version = Arc::default();
+        let (written, version) = (self.written.clone(), self.version.clone());
         let task = Tokio::spawn(cx, async move {
             while let Some(json) = rx.recv().await {
-                let result = writer.layout_set(&json).await;
-                if let Err(e) = &result {
-                    tracing::warn!("disposition non enregistrée : {e}");
+                // Lue à l'envoi : la suivante de deux écritures rapides se fonde sur la première.
+                let expected = version.load(Ordering::SeqCst);
+                match writer.layout_set(&json, Some(expected)).await {
+                    Ok(written_version) => {
+                        version.fetch_max(written_version, Ordering::SeqCst);
+                        settle(&written, &json, true);
+                    }
+                    Err(ClientError::Daemon(e)) if e.code == "conflict" => {
+                        // Écrite ailleurs entre-temps : nos écritures en file se fondent sur un arbre
+                        // périmé, jetées (sous le verrou de `save` : aucune n'est inscrite sans être
+                        // vidée) ; la disposition est relue, accordée, puis réécrite.
+                        let mut queue = lock(&written);
+                        while rx.try_recv().is_ok() {}
+                        queue.retain(|p| p.done);
+                        drop(queue);
+                        let _ = reload_tx.send(());
+                    }
+                    Err(e) => {
+                        tracing::warn!("disposition non enregistrée : {e}");
+                        settle(&written, &json, false);
+                    }
                 }
-                settle(&written, &json, result.is_ok());
             }
         });
-        self.writer = Some((tx, task));
+        let reload = cx.spawn_in(window, async move |this, cx| {
+            while reload_rx.recv().await.is_some() {
+                let Ok(load) =
+                    this.update_in(cx, |ws, window, cx| ws.load(None, false, window, cx))
+                else {
+                    return;
+                };
+                load.await;
+            }
+        });
+        self.writer = Some((tx, task, reload));
         self.conn = Some(conn);
         self.load(None, true, window, cx)
     }
@@ -175,12 +219,10 @@ impl Workspace {
             Kind::TerminalExited(exit) => {
                 let view = self.panes.get(&exit.terminal_id)?.clone();
                 if exit.code == Some(0) {
-                    // Sorti proprement : le panneau se ferme et le démon l'oublie.
-                    self.kill(&exit.terminal_id, cx);
-                    self.remove_pane(&exit.terminal_id, window, cx);
-                } else {
-                    view.update(cx, |v, cx| v.set_exited(exit.code, cx));
+                    // Sorti proprement : le démon l'oublie, puis le panneau se ferme.
+                    return Some(self.forget_exited(exit.terminal_id, window, cx));
                 }
+                view.update(cx, |v, cx| v.set_exited(exit.code, cx));
                 None
             }
             Kind::TerminalTitle(t) => {
@@ -197,11 +239,18 @@ impl Workspace {
                 None
             }
             Kind::LayoutChanged(changed) => {
-                let json = changed.tree_json;
-                if own_echo(&mut lock(&self.written), &json) || json == self.json() {
+                // Même notre écho : la version suit, avant la réponse de l'écrivain.
+                self.version.fetch_max(changed.version, Ordering::SeqCst);
+                if own_echo(&mut lock(&self.written), &changed.tree_json)
+                    || changed.tree_json == self.json()
+                {
                     return None;
                 }
-                Some(self.load(Some(json), false, window, cx))
+                let layout = v1::Layout {
+                    tree_json: changed.tree_json,
+                    version: changed.version,
+                };
+                Some(self.load(Some(layout), false, window, cx))
             }
             _ => None,
         }
@@ -377,7 +426,7 @@ impl Workspace {
     /// Relit les terminaux, et la disposition sauf si `layout` est donnée, puis accorde l'arbre.
     fn load(
         &mut self,
-        layout: Option<String>,
+        layout: Option<v1::Layout>,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -395,7 +444,8 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| match fetch.await {
             Ok(Ok((layout, list))) => {
                 this.update_in(cx, |ws, window, cx| {
-                    ws.apply(&layout, &list, focus, window, cx)
+                    ws.version.fetch_max(layout.version, Ordering::SeqCst);
+                    ws.apply(&layout.tree_json, &list, focus, window, cx)
                 })
                 .ok();
             }
@@ -426,9 +476,9 @@ impl Workspace {
             })
         };
         let (tree, finished) = layout::reconcile(base, list);
-        // Sortis avec 0 et retirés de l'arbre : le démon les oublie.
-        for id in &finished {
-            self.kill(id, cx);
+        // Sortis avec 0 et retirés de l'arbre : le démon les oublie, sauf relancés entre-temps.
+        for id in finished {
+            self.forget_exited(id, window, cx).detach();
         }
         let launching = !self.launched;
         self.launched = true;
@@ -622,7 +672,7 @@ impl Workspace {
 
     /// Écrit l'arbre au démon (après les écritures précédentes) et attend son écho.
     fn save(&mut self) {
-        let Some((tx, _)) = &self.writer else {
+        let Some((tx, ..)) = &self.writer else {
             return;
         };
         let json = self.json();
@@ -649,6 +699,43 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// Terminal sorti avec 0 : le démon l'oublie, puis son panneau se ferme (s'il en a encore un).
+    /// Relancé entre-temps par un autre client (`not_exited`) : rien de tué, terminaux et disposition
+    /// relus ; le panneau reste, ou revient s'il était déjà retiré, et se rattache.
+    fn forget_exited(&self, id: String, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let Some(conn) = self.conn.clone() else {
+            return Task::ready(());
+        };
+        let kill = {
+            let id = id.clone();
+            Tokio::spawn(cx, async move { conn.terminal_kill_exited(&id).await })
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let relaunched = match kill.await {
+                Ok(Err(ClientError::Daemon(e))) if e.code == "not_exited" => true,
+                Ok(Ok(())) => false,
+                Ok(Err(e)) => {
+                    tracing::warn!("terminal {id} non oublié : {e}");
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!("terminal {id} non oublié : {e}");
+                    false
+                }
+            };
+            let load = this.update_in(cx, |ws, window, cx| {
+                if relaunched {
+                    return Some(ws.load(None, false, window, cx));
+                }
+                ws.remove_pane(&id, window, cx);
+                None
+            });
+            if let Ok(Some(load)) = load {
+                load.await;
+            }
+        })
     }
 
     /// Panneaux sans démon (tests) : vues à liens factices, dont les bouts rendus (par panneau).
@@ -1004,7 +1091,7 @@ mod tests {
 
         fn stored(&mut self) -> Option<Node> {
             let conn = self.conn.clone();
-            let json = self.block(async move { conn.layout_get().await.unwrap() });
+            let json = self.block(async move { conn.layout_get().await.unwrap().tree_json });
             layout::parse(&json).unwrap()
         }
 
@@ -1077,7 +1164,7 @@ mod tests {
             let tree = serde_json::json!({"split": "h", "children": [
                 pane(&ids[0], false), pane(&ids[1], true), pane(&ids[2], false),
             ]});
-            conn.layout_set(&tree.to_string()).await.unwrap();
+            conn.layout_set(&tree.to_string(), None).await.unwrap();
             ids
         });
         let mut h = open(cx, daemon, conn);
@@ -1213,9 +1300,9 @@ mod tests {
         let conn = h.conn.clone();
         let x = h.block(async move {
             let x = conn.terminal_create(Default::default()).await.unwrap();
-            let tree = layout::parse(&conn.layout_get().await.unwrap()).unwrap();
+            let tree = layout::parse(&conn.layout_get().await.unwrap().tree_json).unwrap();
             let tree = layout::to_json(&layout::add_pane(tree, &x));
-            conn.layout_set(&tree).await.unwrap();
+            conn.layout_set(&tree, None).await.unwrap();
             x
         });
         wait(&mut h, "deux panneaux", |h| {
@@ -1337,6 +1424,131 @@ mod tests {
             "pas de retour à l'écriture d'avant"
         );
         assert_eq!(h.stored().unwrap().active(), Some(b.as_str()));
+    }
+
+    /// `nyris term new` écrit sa disposition pendant que l'app insère un panneau, avant qu'elle ait
+    /// vu cette écriture : la sienne, fondée sur la version d'avant, est refusée ; l'app relit la
+    /// disposition et l'accorde aux terminaux. Les trois panneaux restent, dans l'ordre du démon puis
+    /// le sien (sans version, l'app aurait écrasé l'arbre de la CLI : `[a, b, x]`).
+    #[gpui::test]
+    fn layout_conflict_reloads_and_keeps_new_pane(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        let conn = h.conn.clone();
+        let (b, x) = h.block(async move {
+            let b = conn.terminal_create(Default::default()).await.unwrap();
+            let x = conn.terminal_create(Default::default()).await.unwrap();
+            (b, x)
+        });
+        let (ws, conn, id) = (h.ws.clone(), h.conn.clone(), b.clone());
+        // Un seul tour de l'app : son `LayoutChanged` attend, l'écrivain envoie l'arbre périmé.
+        h.cx.update(|window, cx| {
+            let rt = Tokio::handle(cx);
+            rt.block_on(async {
+                let seen = conn.layout_get().await.unwrap();
+                let tree = layout::parse(&seen.tree_json).unwrap();
+                let tree = layout::to_json(&layout::add_pane(tree, &x));
+                conn.layout_set(&tree, Some(seen.version)).await.unwrap();
+            });
+            ws.update(cx, |ws, cx| ws.insert(id, Axis::H, window, cx));
+            let written = ws.read(cx).written.clone();
+            rt.block_on(async {
+                while lock(&written).iter().any(|p| !p.done) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+        });
+        wait(&mut h, "trois panneaux, écrits", |h| {
+            h.panes() == [a.clone(), x.clone(), b.clone()] && h.settled()
+        });
+    }
+
+    /// `TerminalExited` 0 reçu alors qu'un autre client a déjà relancé le shell : rien de tué, le
+    /// panneau reste, lié.
+    #[gpui::test]
+    fn exit_zero_close_spares_relaunched_shell(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        h.ready(&a);
+        let exited = v1::Event {
+            kind: Some(Kind::TerminalExited(v1::TerminalExited {
+                terminal_id: a.clone(),
+                code: Some(0),
+            })),
+        };
+        let ws = h.ws.clone();
+        let task =
+            h.cx.update(|window, cx| ws.update(cx, |ws, cx| ws.on_event(exited, window, cx)))
+                .expect("tâche de l'oubli");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        h.cx.spawn(async move |_| {
+            task.await;
+            flag.store(true, Ordering::SeqCst);
+        })
+        .detach();
+        wait(&mut h, "réponse du démon", |_| {
+            done.load(Ordering::SeqCst)
+        });
+        assert_eq!(h.panes(), std::slice::from_ref(&a), "panneau gardé");
+        assert!(h.view(&a).read_with(h.cx, |v, _| v.is_linked()));
+        let alive = h
+            .list()
+            .iter()
+            .any(|t| t.terminal_id == a && !t.exited && t.pid != 0);
+        assert!(alive, "shell épargné");
+        h.type_in(&a, b"echo vi\"\"vant\r");
+        wait(&mut h, "le shell répond", |h| {
+            h.text(&a).iter().any(|l| l.ends_with("vivant"))
+        });
+    }
+
+    /// Liste relue où un terminal est sorti avec 0, relancé depuis par un autre client : son panneau,
+    /// retiré par `reconcile`, revient, et le shell vit.
+    #[gpui::test]
+    fn exit_zero_in_list_spares_relaunched_shell(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        h.ready(&a);
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        let mut list = h.list();
+        for t in list.iter_mut().filter(|t| t.terminal_id == a) {
+            t.exited = true;
+            t.exit_code = Some(0);
+        }
+        let ws = h.ws.clone();
+        h.cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let json = ws.json();
+                ws.apply(&json, &list, false, window, cx);
+            })
+        });
+        assert!(h.panes().is_empty(), "retiré par reconcile");
+        wait(&mut h, "panneau revenu, écrit", |h| {
+            h.panes() == [a.clone()] && h.settled()
+        });
+        let alive = h
+            .list()
+            .iter()
+            .any(|t| t.terminal_id == a && !t.exited && t.pid != 0);
+        assert!(alive, "shell épargné");
+        h.type_in(&a, b"echo vi\"\"vant\r");
+        wait(&mut h, "le shell répond", |h| {
+            h.text(&a).iter().any(|l| l.ends_with("vivant"))
+        });
     }
 
     fn clipboard(h: &mut Harness) -> String {

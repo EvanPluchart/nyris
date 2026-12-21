@@ -210,6 +210,17 @@ impl Connection {
     pub async fn terminal_kill(&self, terminal_id: &str) -> Result<(), ClientError> {
         let kill = v1::TerminalKill {
             terminal_id: terminal_id.into(),
+            only_if_exited: false,
+        };
+        self.ok(Method::TerminalKill(kill)).await
+    }
+
+    /// Terminal sorti : oublié. Vivant (relancé par un autre client) : erreur `not_exited`, rien de
+    /// tué.
+    pub async fn terminal_kill_exited(&self, terminal_id: &str) -> Result<(), ClientError> {
+        let kill = v1::TerminalKill {
+            terminal_id: terminal_id.into(),
+            only_if_exited: true,
         };
         self.ok(Method::TerminalKill(kill)).await
     }
@@ -260,19 +271,29 @@ impl Connection {
         self.ok(Method::TerminalSetClientInfo(info)).await
     }
 
-    /// Disposition enregistrée (arbre opaque, JSON de l'application) ; vide si aucune.
-    pub async fn layout_get(&self) -> Result<String, ClientError> {
+    /// Disposition enregistrée (arbre opaque, JSON de l'application ; vide si aucune) et sa version.
+    pub async fn layout_get(&self) -> Result<v1::Layout, ClientError> {
         match self.request(Method::LayoutGet(v1::LayoutGet {})).await? {
-            Reply::Layout(layout) => Ok(layout.tree_json),
+            Reply::Layout(layout) => Ok(layout),
             other => Err(unexpected("Layout", other)),
         }
     }
 
-    pub async fn layout_set(&self, tree_json: &str) -> Result<(), ClientError> {
+    /// Écrit la disposition ; rend sa nouvelle version. `expected` donnée et périmée (écriture d'un
+    /// autre client entre-temps) : erreur `conflict`, rien d'écrit.
+    pub async fn layout_set(
+        &self,
+        tree_json: &str,
+        expected: Option<u64>,
+    ) -> Result<u64, ClientError> {
         let set = v1::LayoutSet {
             tree_json: tree_json.into(),
+            expected_version: expected,
         };
-        self.ok(Method::LayoutSet(set)).await
+        match self.request(Method::LayoutSet(set)).await? {
+            Reply::Layout(layout) => Ok(layout.version),
+            other => Err(unexpected("Layout", other)),
+        }
     }
 
     async fn ok(&self, method: Method) -> Result<(), ClientError> {

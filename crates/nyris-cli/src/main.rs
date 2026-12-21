@@ -28,6 +28,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Frappe refusée `busy` (file pleine, shell en relance : jusqu'à 5 s au démarrage du démon) :
 /// réessayée pendant ce temps au plus.
 const BUSY_WAIT: Duration = Duration::from_secs(5);
+/// Écritures de la disposition par `term new`, une autre écriture venue entre la lecture et chacune.
+const LAYOUT_TRIES: usize = 3;
 
 #[derive(Parser)]
 #[command(
@@ -215,14 +217,12 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
                 .ok_or("chemin du dossier non UTF-8")?
                 .to_owned();
             // Lue avant la création : une disposition illisible n'est jamais écrasée.
-            // ponytail: lecture, puis écriture sans verrou : une disposition écrite par l'app entre les
-            // deux est perdue ; une requête de modification atomique au démon si cela arrive.
             let layout = if background {
                 None
             } else {
-                Some(layout::parse(
-                    &within(REQUEST_TIMEOUT, conn.layout_get()).await?,
-                )?)
+                let layout = within(REQUEST_TIMEOUT, conn.layout_get()).await?;
+                layout::parse(&layout.tree_json)?;
+                Some(layout)
             };
             let create = v1::TerminalCreate {
                 cwd,
@@ -230,9 +230,13 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
                 ..Default::default()
             };
             let id = within(CREATE_TIMEOUT, conn.terminal_create(create)).await?;
-            if let Some(tree) = layout {
-                let tree = layout::to_json(&layout::add_pane(tree, &id));
-                if let Err(e) = within(REQUEST_TIMEOUT, conn.layout_set(&tree)).await {
+            if let Some(layout) = layout {
+                let conn = &conn;
+                let get = || within(REQUEST_TIMEOUT, conn.layout_get());
+                let set = |tree: String, version| async move {
+                    within(REQUEST_TIMEOUT, conn.layout_set(&tree, Some(version))).await
+                };
+                if let Err(e) = add_to_layout(&id, layout, get, set).await {
                     // Le terminal existe : son identifiant permet de le retrouver (ou de le tuer).
                     let id = printable(&id);
                     return Err(
@@ -384,6 +388,35 @@ async fn retry_busy<F: Future<Output = Result<(), ClientError>>>(
     }
 }
 
+/// `id` ajouté à la disposition `layout` et écrit à sa version ; refusé (`conflict` : un autre client
+/// l'a changée entre-temps), relue et réessayé, `LAYOUT_TRIES` fois en tout.
+async fn add_to_layout<G, S>(
+    id: &str,
+    mut layout: v1::Layout,
+    mut get: impl FnMut() -> G,
+    mut set: impl FnMut(String, u64) -> S,
+) -> Result<(), Box<dyn Error>>
+where
+    G: Future<Output = Result<v1::Layout, Box<dyn Error>>>,
+    S: Future<Output = Result<u64, Box<dyn Error>>>,
+{
+    let mut tries = 1;
+    loop {
+        let tree = layout::to_json(&layout::add_pane(layout::parse(&layout.tree_json)?, id));
+        match set(tree, layout.version).await {
+            Err(e) if tries < LAYOUT_TRIES && is_conflict(e.as_ref()) => {
+                tries += 1;
+                layout = get().await?;
+            }
+            r => return r.map(drop),
+        }
+    }
+}
+
+fn is_conflict(e: &(dyn Error + 'static)) -> bool {
+    matches!(e.downcast_ref(), Some(ClientError::Daemon(e)) if e.code == "conflict")
+}
+
 /// Attend `request` au plus `limit` ; au-delà, elle est abandonnée avec sa connexion.
 async fn within<T>(
     limit: Duration,
@@ -419,6 +452,64 @@ mod tests {
         assert_eq!(calls, 3);
         let r = retry_busy(Duration::from_millis(50), || async { Err(busy()) }).await;
         assert!(matches!(r, Err(ClientError::Daemon(e)) if e.code == "busy"));
+    }
+
+    fn conflict() -> Box<dyn Error> {
+        ClientError::Daemon(v1::Error {
+            code: "conflict".into(),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn stored(tree: serde_json::Value, version: u64) -> v1::Layout {
+        v1::Layout {
+            tree_json: tree.to_string(),
+            version,
+        }
+    }
+
+    /// Une autre écriture (`x` ajouté par l'app) entre la lecture et l'écriture : refusée, relue,
+    /// réécrite à la nouvelle version ; les deux panneaux finissent dans l'arbre. Toujours refusée :
+    /// 3 essais, puis l'erreur.
+    #[tokio::test]
+    async fn term_new_retries_on_conflict() {
+        let first = stored(json!({"terminal": "a", "active": true}), 1);
+        let moved = stored(
+            json!({"split": "h", "children": [{"terminal": "a"}, {"terminal": "x", "active": true}]}),
+            2,
+        );
+        let mut sets = Vec::new();
+        let get = || {
+            let moved = moved.clone();
+            async move { Ok(moved) }
+        };
+        let set = |tree: String, version| {
+            sets.push((tree, version));
+            let r = if version == 1 { Err(conflict()) } else { Ok(3) };
+            async move { r }
+        };
+        add_to_layout("n", first.clone(), get, set).await.unwrap();
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[1].1, 2);
+        let tree = layout::parse(&sets[1].0).unwrap().unwrap();
+        assert_eq!(tree.panes(), ["a", "x", "n"]);
+        assert_eq!(tree.active(), Some("n"));
+
+        let mut calls = 0;
+        let get = || {
+            let first = first.clone();
+            async move { Ok(first) }
+        };
+        let set = |_, _| {
+            calls += 1;
+            async { Err::<u64, _>(conflict()) }
+        };
+        let err = add_to_layout("n", first.clone(), get, set)
+            .await
+            .unwrap_err();
+        assert!(is_conflict(err.as_ref()), "{err}");
+        assert_eq!(calls, LAYOUT_TRIES);
     }
 
     #[test]
