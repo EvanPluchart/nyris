@@ -32,7 +32,7 @@ use crate::gpui_tokio::{JoinError, Tokio};
 use crate::menus::{AppSettings, save_settings, show_toast};
 use crate::settings::TerminalSettings;
 use crate::terminal::clipboard::{ContextSource, context_text};
-use crate::terminal::link::{Link, spawn_link, started};
+use crate::terminal::link::{Link, Started, spawn_link, started};
 use crate::terminal::model::sanitize_title;
 use crate::terminal::view::{TerminalEvent, TerminalView, offline_hint};
 
@@ -83,6 +83,9 @@ pub struct Workspace {
     /// terminal.
     launched: bool,
     subscriptions: HashMap<String, Subscription>,
+    /// Panneaux dont le shell est attendu (`wait_started`) sur la connexion actuelle : jamais deux
+    /// attentes pour le même.
+    waiting: HashSet<String>,
 }
 
 impl Default for Workspace {
@@ -103,6 +106,7 @@ impl Workspace {
             writer: None,
             launched: false,
             subscriptions: HashMap::new(),
+            waiting: HashSet::new(),
         }
     }
 
@@ -197,6 +201,7 @@ impl Workspace {
     pub fn disconnected(&mut self, cx: &mut Context<Self>) {
         self.conn = None;
         self.writer = None;
+        self.waiting.clear();
         lock(&self.written).clear();
         for view in self.panes.values() {
             view.update(cx, |v, cx| v.relink(None, cx));
@@ -522,12 +527,14 @@ impl Workspace {
             .panes
             .values()
             .any(|v| v.read(cx).focus_handle().is_focused(window));
-        let known: HashSet<String> = self.panes.keys().cloned().collect();
         self.set_tree(tree, window, cx);
-        for id in unstarted(list, &known) {
-            if let Some(view) = self.panes.get(id) {
-                self.wait_started(id, view.downgrade(), cx);
-            }
+        // Panneaux neufs ou déjà connus (reconnexion pendant une restauration) : tous attendus.
+        let unstarted: Vec<String> = unstarted(list, &self.waiting)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for id in unstarted {
+            self.wait_started(id, cx);
         }
         for info in list {
             let Some(view) = self.panes.get(&info.terminal_id) else {
@@ -690,18 +697,44 @@ impl Workspace {
         }
     }
 
-    /// Shell d'une vue neuve pas encore lancé (lancement refusé, ou différé par le pty-host) : même
-    /// attente bornée qu'une relance, puis le bandeau s'il ne démarre pas.
-    fn wait_started(&self, id: &str, view: WeakEntity<TerminalView>, cx: &mut Context<Self>) {
-        let Some(conn) = self.conn.clone() else {
+    /// Shell d'un panneau pas encore lancé (lancement refusé, différé par le pty-host, restauration
+    /// en cours) : même attente bornée qu'une relance, puis le bandeau s'il ne démarre pas. Connexion
+    /// perdue entre-temps : rien, la reconnexion attend à nouveau.
+    fn wait_started(&mut self, id: String, cx: &mut Context<Self>) {
+        let (Some(conn), Some(view)) = (self.conn.clone(), self.panes.get(&id)) else {
             return;
         };
-        let id = id.to_owned();
-        let wait = Tokio::spawn(cx, async move { started(&conn, &id).await.1 });
-        cx.spawn(async move |_, cx| {
-            if let Ok(Some(error)) = wait.await {
-                view.update(cx, |v, cx| v.set_start_failed(error, cx)).ok();
-            }
+        let view = view.downgrade();
+        self.waiting.insert(id.clone());
+        let wait = {
+            let (conn, id) = (conn.clone(), id.clone());
+            Tokio::spawn(cx, async move { started(&conn, &id).await })
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = wait.await;
+            this.update(cx, |ws, cx| {
+                // Attente d'une connexion précédente : celle de la connexion actuelle décide.
+                if !ws.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
+                    return;
+                }
+                ws.waiting.remove(&id);
+                match outcome {
+                    Ok(Started::Failed(error)) => {
+                        view.update(cx, |v, cx| v.set_start_failed(error, cx)).ok();
+                    }
+                    // Lancé : un bandeau d'une attente précédente s'efface.
+                    Ok(Started::Ok) => {
+                        view.update(cx, |v, cx| {
+                            if v.model.exited.is_some() {
+                                v.set_alive(cx);
+                            }
+                        })
+                        .ok();
+                    }
+                    _ => {}
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -836,9 +869,9 @@ fn exited_zero(t: &v1::TerminalInfo) -> bool {
 }
 
 /// Terminaux de `list` vivants mais sans shell (PID 0), qui n'avaient pas encore de vue.
-fn unstarted<'a>(list: &'a [v1::TerminalInfo], known: &HashSet<String>) -> Vec<&'a str> {
+fn unstarted<'a>(list: &'a [v1::TerminalInfo], waiting: &HashSet<String>) -> Vec<&'a str> {
     list.iter()
-        .filter(|t| !t.exited && t.pid == 0 && !known.contains(&t.terminal_id))
+        .filter(|t| !t.exited && t.pid == 0 && !waiting.contains(&t.terminal_id))
         .map(|t| t.terminal_id.as_str())
         .collect()
 }
@@ -966,9 +999,10 @@ mod echo_tests {
         assert!(lock(&written).is_empty());
     }
 
-    /// Seul un terminal vivant sans PID et sans vue attend son shell.
+    /// Un terminal vivant sans PID attend son shell, panneau neuf ou déjà connu (reconnexion pendant
+    /// une restauration, report 2), jamais deux fois : celui déjà attendu est sauté.
     #[test]
-    fn unstarted_needs_new_live_terminal_without_pid() {
+    fn unstarted_includes_known_panes_once() {
         let info = |id: &str, pid, exited| v1::TerminalInfo {
             terminal_id: id.into(),
             pid,
@@ -981,8 +1015,12 @@ mod echo_tests {
             info("c", 0, true),
             info("d", 0, false),
         ];
-        let known = HashSet::from(["d".to_owned()]);
-        assert_eq!(unstarted(&list, &known), ["a"]);
+        let mut waiting = HashSet::new();
+        assert_eq!(unstarted(&list, &waiting), ["a", "d"]);
+        waiting.insert("d".to_owned());
+        assert_eq!(unstarted(&list, &waiting), ["a"]);
+        waiting.insert("a".to_owned());
+        assert!(unstarted(&list, &waiting).is_empty());
     }
 }
 

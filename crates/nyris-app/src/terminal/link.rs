@@ -7,13 +7,14 @@
 //! démon ferme l'abonné lent ; la vue repart alors d'un instantané neuf.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{App, Task};
 use nyris_protocol::v1;
 use nyris_runtime::client::{ClientError, Connection, TerminalUpdate};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use super::input_queue::{InputQueue, QueuedOp, SendResult};
 use super::model::FetchRequest;
@@ -237,58 +238,132 @@ async fn relaunch(
     id: &str,
     in_tx: &async_channel::Sender<Inbound>,
 ) -> SendResult {
-    let accepted = match conn.terminal_relaunch(id).await {
-        // Relancé par un autre client entre-temps : vivant, comme voulu.
-        Err(ClientError::Daemon(e)) if e.code == "not_exited" => Ok(()),
-        r => r,
-    };
-    let (result, error) = match accepted {
-        Ok(()) => started(conn, id).await,
-        Err(e) => {
-            tracing::warn!("relance de {id} : {e}");
-            let error = e.to_string();
-            (classify(Err(e)), Some(error))
-        }
-    };
-    let msg = match result {
-        SendResult::Ok => Inbound::Relaunched,
-        SendResult::Busy => return result,
-        SendResult::Exited | SendResult::Failed => Inbound::RelaunchFailed(error),
-    };
+    let outcome = relaunch_until(
+        RELAUNCH_WAIT,
+        id,
+        || conn.terminal_relaunch(id),
+        || conn.terminal_list(),
+    )
+    .await;
+    let (result, msg) = relaunch_reply(outcome);
     let _ = in_tx.send(msg).await;
     result
 }
 
-/// Attend le PID du shell relancé (le démon n'annonce ni le lancement ni son report).
-// ponytail: `terminal_list` relu toutes les 100 ms pendant au plus 8 s ; un événement du démon
-// (shell relancé, relance différée) l'éviterait.
-pub(crate) async fn started(conn: &Connection, id: &str) -> (SendResult, Option<String>) {
-    let deadline = Instant::now() + RELAUNCH_WAIT;
+/// Issue de l'attente d'un shell (relancé, ou pas encore lancé).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Started {
+    /// Shell lancé (PID connu).
+    Ok,
+    /// Lancé, déjà sorti : l'événement de sortie donne le code.
+    Exited,
+    /// Le démon ne connaît plus le terminal : le flux le dira (`Forgotten`).
+    Gone,
+    /// Relance refusée, ou toujours sans PID à l'échéance (raison, affichée).
+    Failed(String),
+    /// Connexion perdue : la reconnexion reprend l'attente, ce n'est pas un échec de la relance.
+    Lost,
+}
+
+const NOT_STARTED: &str = "le shell n'a pas démarré";
+
+/// Erreur d'une requête pendant l'attente : du démon (refus), sinon de la connexion.
+fn refused_or_lost(e: ClientError) -> Started {
+    match e {
+        ClientError::Daemon(e) if e.code == "not_found" => Started::Gone,
+        ClientError::Daemon(_) => Started::Failed(e.to_string()),
+        e => {
+            tracing::debug!("connexion perdue pendant l'attente du shell : {e}");
+            Started::Lost
+        }
+    }
+}
+
+/// Ce que la file et la vue apprennent d'une relance.
+fn relaunch_reply(outcome: Started) -> (SendResult, Inbound) {
+    match outcome {
+        Started::Ok => (SendResult::Ok, Inbound::Relaunched),
+        Started::Exited => (SendResult::Exited, Inbound::RelaunchFailed(None)),
+        Started::Gone => (SendResult::Gone, Inbound::RelaunchFailed(None)),
+        Started::Failed(error) => {
+            tracing::warn!("relance : {error}");
+            (SendResult::Failed, Inbound::RelaunchFailed(Some(error)))
+        }
+        // Le lien s'arrête avec la connexion ; la vue garde son bandeau jusqu'à la reconnexion.
+        Started::Lost => (SendResult::Failed, Inbound::Reattaching),
+    }
+}
+
+/// Relance (`ask`), puis attente du PID (`list`), en `wait` au plus en tout. `starting` (création ou
+/// restauration en cours, `List` du pty-host attendu) et `busy` sont redemandés toutes les 100 ms
+/// jusqu'à l'échéance, jamais sans fin : un pty-host qui ne revient pas donne « le shell n'a pas
+/// démarré ».
+async fn relaunch_until<A, L>(
+    wait: Duration,
+    id: &str,
+    mut ask: impl FnMut() -> A,
+    list: impl FnMut() -> L,
+) -> Started
+where
+    A: Future<Output = Result<(), ClientError>>,
+    L: Future<Output = Result<Vec<v1::TerminalInfo>, ClientError>>,
+{
+    let deadline = Instant::now() + wait;
     loop {
-        match conn.terminal_list().await {
-            Err(e) => return (SendResult::Failed, Some(e.to_string())),
+        match ask().await {
+            Ok(()) => break,
+            Err(ClientError::Daemon(e)) => match e.code.as_str() {
+                // Relancé par un autre client entre-temps : vivant, comme voulu.
+                "not_exited" => break,
+                "starting" | "busy" if Instant::now() < deadline => {
+                    tokio::time::sleep(RELAUNCH_POLL).await
+                }
+                "starting" | "busy" => {
+                    tracing::warn!("{id} : relance toujours refusée (`{}`)", e.code);
+                    return Started::Failed(NOT_STARTED.into());
+                }
+                _ => return refused_or_lost(ClientError::Daemon(e)),
+            },
+            Err(e) => return refused_or_lost(e),
+        }
+    }
+    wait_pid(deadline, id, list).await
+}
+
+/// Attend le PID du shell `id`, au plus 8 s (le démon n'annonce ni le lancement ni son report).
+pub(crate) async fn started(conn: &Connection, id: &str) -> Started {
+    wait_pid(Instant::now() + RELAUNCH_WAIT, id, || conn.terminal_list()).await
+}
+
+// ponytail: `terminal_list` relu toutes les 100 ms jusqu'à l'échéance ; un événement du démon
+// (shell relancé, relance différée) l'éviterait.
+async fn wait_pid<L>(deadline: Instant, id: &str, mut list: impl FnMut() -> L) -> Started
+where
+    L: Future<Output = Result<Vec<v1::TerminalInfo>, ClientError>>,
+{
+    loop {
+        match list().await {
+            Err(e) => return refused_or_lost(e),
             Ok(list) => {
-                if let Some(result) = relaunch_state(&list, id) {
-                    return (result, None);
+                if let Some(state) = relaunch_state(&list, id) {
+                    return state;
                 }
             }
         }
         if Instant::now() >= deadline {
             tracing::warn!("{id} : shell relancé toujours sans PID");
-            return (SendResult::Failed, Some("le shell n'a pas démarré".into()));
+            return Started::Failed(NOT_STARTED.into());
         }
         tokio::time::sleep(RELAUNCH_POLL).await;
     }
 }
 
 /// Où en est un terminal dont la relance a été acceptée ; `None` : shell pas encore lancé.
-fn relaunch_state(list: &[v1::TerminalInfo], id: &str) -> Option<SendResult> {
+fn relaunch_state(list: &[v1::TerminalInfo], id: &str) -> Option<Started> {
     match list.iter().find(|t| t.terminal_id == id) {
-        // Oublié : le flux le dira (`Forgotten`).
-        None => Some(SendResult::Failed),
-        // Lancé, déjà sorti : le bandeau reste, l'événement de sortie donne le code.
-        Some(t) if t.exited => Some(SendResult::Exited),
-        Some(t) if t.pid != 0 => Some(SendResult::Ok),
+        None => Some(Started::Gone),
+        Some(t) if t.exited => Some(Started::Exited),
+        Some(t) if t.pid != 0 => Some(Started::Ok),
         Some(_) => None,
     }
 }
@@ -299,7 +374,12 @@ fn classify(r: Result<(), ClientError>) -> SendResult {
         // `starting` : relance demandée pendant la création du shell, renvoyée comme après `busy`.
         Err(ClientError::Daemon(e)) if e.code == "busy" || e.code == "starting" => SendResult::Busy,
         Err(ClientError::Daemon(e)) if e.code == "exited" => SendResult::Exited,
-        Err(_) => SendResult::Failed,
+        Err(ClientError::Daemon(e)) if e.code == "not_found" => SendResult::Gone,
+        // Toute autre erreur (validation, effacement refusé, connexion perdue) : cette requête seule.
+        Err(e) => {
+            tracing::warn!("requête refusée : {e}");
+            SendResult::Failed
+        }
     }
 }
 
@@ -316,34 +396,123 @@ mod state_tests {
         }
     }
 
+    fn daemon(code: &str) -> ClientError {
+        ClientError::Daemon(v1::Error {
+            code: code.into(),
+            message: String::new(),
+        })
+    }
+
     /// PID 0 sans sortie : relance en attente, ou différée (hôte perdu, lancement refusé) ; la vue
     /// n'annonce un shell vivant qu'une fois son PID connu.
     #[test]
     fn relaunch_waits_for_a_pid() {
         assert_eq!(relaunch_state(&[info(0, false)], "t"), None);
-        assert_eq!(
-            relaunch_state(&[info(42, false)], "t"),
-            Some(SendResult::Ok)
-        );
+        assert_eq!(relaunch_state(&[info(42, false)], "t"), Some(Started::Ok));
         assert_eq!(
             relaunch_state(&[info(42, true)], "t"),
-            Some(SendResult::Exited)
+            Some(Started::Exited)
         );
-        assert_eq!(relaunch_state(&[], "t"), Some(SendResult::Failed));
+        assert_eq!(relaunch_state(&[], "t"), Some(Started::Gone));
     }
 
-    /// Relance pendant la création du shell (`starting`) : renvoyée comme après `busy`.
+    /// Relance pendant la création du shell (`starting`) : renvoyée comme après `busy`. Terminal
+    /// disparu (`not_found`) : `Gone` ; toute autre erreur : `Failed`, cette requête seule.
     #[test]
     fn starting_is_retried_like_busy() {
-        let daemon = |code: &str| {
-            Err(ClientError::Daemon(v1::Error {
-                code: code.into(),
-                message: String::new(),
-            }))
-        };
-        assert_eq!(classify(daemon("starting")), SendResult::Busy);
-        assert_eq!(classify(daemon("busy")), SendResult::Busy);
-        assert_eq!(classify(daemon("not_found")), SendResult::Failed);
+        assert_eq!(classify(Err(daemon("starting"))), SendResult::Busy);
+        assert_eq!(classify(Err(daemon("busy"))), SendResult::Busy);
+        assert_eq!(classify(Err(daemon("not_found"))), SendResult::Gone);
+        assert_eq!(classify(Err(daemon("invalid"))), SendResult::Failed);
+    }
+
+    /// Connexion perdue pendant l'attente du PID (relance acceptée, shell pas encore lancé) : la vue
+    /// apprend une réattache, jamais « relance impossible » (report 3).
+    #[tokio::test(start_paused = true)]
+    async fn relaunch_wait_disconnect_is_not_failure() {
+        let mut lists = 0;
+        let outcome = relaunch_until(
+            RELAUNCH_WAIT,
+            "t",
+            || async { Ok(()) },
+            || {
+                lists += 1;
+                let n = lists;
+                async move {
+                    if n < 3 {
+                        Ok(vec![info(0, false)])
+                    } else {
+                        Err(ClientError::Io(std::io::ErrorKind::UnexpectedEof.into()))
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(outcome, Started::Lost);
+        let (result, msg) = relaunch_reply(outcome);
+        assert_eq!(result, SendResult::Failed);
+        assert!(matches!(msg, Inbound::Reattaching), "{msg:?}");
+        // La requête de relance elle-même perdue avec la connexion : pareil.
+        let outcome = relaunch_until(
+            RELAUNCH_WAIT,
+            "t",
+            || async { Err(ClientError::Io(std::io::ErrorKind::BrokenPipe.into())) },
+            || async { unreachable!("pas d'attente sans relance") },
+        )
+        .await;
+        assert_eq!(outcome, Started::Lost);
+    }
+
+    /// Terminal restauré dont le pty-host ne revient jamais : le démon répond `starting` sans fin.
+    /// La relance est redemandée jusqu'à l'échéance de 8 s, puis le bandeau « le shell n'a pas
+    /// démarré » ; jamais de nouvel essai sans fin.
+    #[tokio::test(start_paused = true)]
+    async fn starting_relaunch_gives_up_after_wait() {
+        let start = Instant::now();
+        let mut asks = 0;
+        let outcome = relaunch_until(
+            RELAUNCH_WAIT,
+            "t",
+            || {
+                asks += 1;
+                async { Err(daemon("starting")) }
+            },
+            || async { unreachable!("jamais acceptée") },
+        )
+        .await;
+        assert_eq!(outcome, Started::Failed(NOT_STARTED.into()));
+        assert!(asks > 1, "redemandée");
+        let waited = start.elapsed();
+        assert!(
+            (RELAUNCH_WAIT..RELAUNCH_WAIT + Duration::from_secs(1)).contains(&waited),
+            "{waited:?}"
+        );
+        let (result, msg) = relaunch_reply(outcome);
+        assert_eq!(result, SendResult::Failed);
+        assert!(
+            matches!(&msg, Inbound::RelaunchFailed(Some(e)) if e == NOT_STARTED),
+            "{msg:?}"
+        );
+        // `starting` puis acceptée : l'attente du PID garde la même échéance.
+        let mut asks = 0;
+        let outcome = relaunch_until(
+            RELAUNCH_WAIT,
+            "t",
+            || {
+                asks += 1;
+                let n = asks;
+                async move {
+                    if n < 3 {
+                        Err(daemon("starting"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            || async { Ok(vec![info(42, false)]) },
+        )
+        .await;
+        assert_eq!(outcome, Started::Ok);
     }
 }
 

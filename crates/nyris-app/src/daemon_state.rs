@@ -1,5 +1,7 @@
 //! État de la connexion au démon et texte de la barre d'état.
 
+use std::time::Duration;
+
 use nyris_protocol::v1;
 use nyris_runtime::client::ClosedReason;
 
@@ -7,6 +9,9 @@ use nyris_runtime::client::ClosedReason;
 pub enum DaemonState {
     Connecting,
     Connected(v1::Status),
+    /// Connexion perdue sans arrêt annoncé : nouvel essai automatique après ce délai.
+    Retrying(Duration),
+    /// Arrêt annoncé (`nyris daemon stop`) : aucun nouvel essai sans « Réessayer ».
     Stopped,
     Failed(String),
 }
@@ -26,6 +31,10 @@ pub fn status_label(client_version: &str, state: &DaemonState) -> String {
             }
             label
         }
+        DaemonState::Retrying(delay) => format!(
+            "Démon injoignable — nouvel essai dans {} s",
+            delay.as_millis().div_ceil(1000)
+        ),
         DaemonState::Stopped => "Démon arrêté".into(),
         DaemonState::Failed(error) => format!("Échec de la connexion : {error}"),
     }
@@ -43,13 +52,14 @@ pub fn set_pty_host_alive(state: &mut DaemonState, alive: bool) -> bool {
     }
 }
 
-/// État après la fin de la connexion : toujours « arrêté », car un démon tué brutalement peut
-/// finir en erreur d'E/S (ECONNRESET) plutôt qu'en fin de flux.
-pub fn after_close(reason: ClosedReason) -> DaemonState {
+/// Faut-il se reconnecter après la fin de la connexion ? Pas après un arrêt annoncé (l'app ne
+/// relance pas un démon qu'on vient d'arrêter) ; oui sinon, qu'il finisse en fin de flux ou, tué
+/// brutalement, en erreur d'E/S (ECONNRESET).
+pub fn reconnects_after(reason: &ClosedReason) -> bool {
     if let ClosedReason::Error(error) = reason {
         tracing::warn!("connexion au démon perdue : {error}");
     }
-    DaemonState::Stopped
+    *reason != ClosedReason::ShuttingDown
 }
 
 #[cfg(test)]
@@ -116,18 +126,21 @@ mod tests {
         assert!(label.contains("binaire introuvable : /x"), "{label}");
     }
 
-    /// Un démon tué peut se terminer en ECONNRESET (`Error`) plutôt qu'en EOF : l'utilisateur
-    /// doit voir « Démon arrêté » dans les trois cas.
     #[test]
-    fn after_close_mapping() {
-        assert_eq!(
-            after_close(ClosedReason::ShuttingDown),
-            DaemonState::Stopped
-        );
-        assert_eq!(after_close(ClosedReason::Eof), DaemonState::Stopped);
-        assert_eq!(
-            after_close(ClosedReason::Error("connection reset".into())),
-            DaemonState::Stopped
-        );
+    fn label_retrying() {
+        let label = |ms| status_label("0.0.1", &DaemonState::Retrying(Duration::from_millis(ms)));
+        assert_eq!(label(500), "Démon injoignable — nouvel essai dans 1 s");
+        assert_eq!(label(10_000), "Démon injoignable — nouvel essai dans 10 s");
+    }
+
+    /// Un démon tué peut se terminer en ECONNRESET (`Error`) plutôt qu'en EOF : nouvel essai dans
+    /// les deux cas ; un arrêt annoncé, jamais.
+    #[test]
+    fn reconnects_after_mapping() {
+        assert!(!reconnects_after(&ClosedReason::ShuttingDown));
+        assert!(reconnects_after(&ClosedReason::Eof));
+        assert!(reconnects_after(&ClosedReason::Error(
+            "connection reset".into()
+        )));
     }
 }

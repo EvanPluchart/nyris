@@ -29,8 +29,10 @@ pub enum SendResult {
     Busy,
     /// Processus sorti : octets en attente jetés jusqu'à la prochaine relance (le bandeau le montre).
     Exited,
-    /// Connexion perdue ou terminal inconnu : octets en attente jetés jusqu'à la prochaine relance,
-    /// la réattache repart d'un instantané neuf.
+    /// Terminal inconnu du démon (`not_found`) : toute la file est jetée.
+    Gone,
+    /// Toute autre erreur (validation, effacement refusé, connexion perdue) : cette opération seule
+    /// est jetée, les suivantes partent.
     Failed,
 }
 
@@ -96,9 +98,14 @@ impl InputQueue {
                 self.retry = op;
                 self.backoff = Some(self.backoff.map_or(BUSY_FIRST, |d| (d * 2).min(BUSY_MAX)));
             }
+            SendResult::Failed => self.backoff = None,
+            SendResult::Gone => {
+                self.queued.clear();
+                self.backoff = None;
+            }
             // Octets jetés jusqu'à la prochaine relance : ceux d'après iront au nouveau processus.
             // Tailles, effacements et réinitialisations restent (l'émulateur vit encore).
-            SendResult::Exited | SendResult::Failed => {
+            SendResult::Exited => {
                 self.backoff = None;
                 let barrier = self
                     .queued
@@ -205,11 +212,14 @@ mod tests {
         assert_eq!(q.next_request(), Some(input("cd")));
         q.on_result(SendResult::Ok);
 
-        // Relance refusée : ce qui la suivait allait au même processus sorti.
+        // Relance refusée : elle seule est jetée ; « e » part, et le démon, qui la voit sortie,
+        // répond `exited`.
         q.push(QueuedOp::Relaunch);
         q.push(input("e"));
         assert_eq!(q.next_request(), Some(QueuedOp::Relaunch));
         q.on_result(SendResult::Failed);
+        assert_eq!(q.next_request(), Some(input("e")));
+        q.on_result(SendResult::Exited);
         assert_eq!(q.next_request(), None);
     }
 
@@ -287,21 +297,70 @@ mod tests {
     }
 
     #[test]
-    fn exited_and_failed_drop_pending_bytes() {
-        for result in [SendResult::Exited, SendResult::Failed] {
+    fn exited_drops_pending_bytes() {
+        let mut q = InputQueue::default();
+        q.push(input("a"));
+        q.next_request();
+        q.push(input("b"));
+        q.push(QueuedOp::Resize(10, 5));
+        q.on_result(SendResult::Exited);
+        assert_eq!(q.next_request(), Some(QueuedOp::Resize(10, 5)));
+        q.on_result(SendResult::Ok);
+        assert_eq!(q.next_request(), None);
+    }
+
+    /// Une frappe refusée par une erreur autre que `not_found` (validation…) : elle seule est
+    /// jetée, la suite part dans l'ordre (report 12).
+    #[test]
+    fn failed_validation_keeps_pending_input() {
+        let mut q = InputQueue::default();
+        q.push(input("a"));
+        assert_eq!(q.next_request(), Some(input("a")));
+        q.push(input("b"));
+        q.push(QueuedOp::Resize(10, 5));
+        q.push(input("c"));
+        q.on_result(SendResult::Failed);
+        assert_eq!(q.next_request(), Some(input("b")));
+        q.on_result(SendResult::Ok);
+        assert_eq!(q.next_request(), Some(QueuedOp::Resize(10, 5)));
+        q.on_result(SendResult::Ok);
+        assert_eq!(q.next_request(), Some(input("c")));
+        q.on_result(SendResult::Ok);
+        assert_eq!(q.next_request(), None);
+    }
+
+    /// Effacement ou réinitialisation en erreur (autre que `busy`) : les octets tapés après partent
+    /// quand même (report 13).
+    #[test]
+    fn clear_error_keeps_pending_input() {
+        for op in [QueuedOp::Clear, QueuedOp::Reset] {
             let mut q = InputQueue::default();
+            q.push(op.clone());
             q.push(input("a"));
-            q.next_request();
-            q.push(input("b"));
-            q.push(QueuedOp::Resize(10, 5));
-            q.on_result(result);
-            assert_eq!(
-                q.next_request(),
-                Some(QueuedOp::Resize(10, 5)),
-                "{result:?}"
-            );
+            assert_eq!(q.next_request(), Some(op.clone()));
+            q.on_result(SendResult::Failed);
+            assert_eq!(q.next_request(), Some(input("a")), "{op:?}");
             q.on_result(SendResult::Ok);
-            assert_eq!(q.next_request(), None, "{result:?}");
+            assert_eq!(q.next_request(), None, "{op:?}");
         }
+    }
+
+    /// Terminal disparu : plus rien à envoyer, frappes, tailles, relance, effacement compris.
+    #[test]
+    fn gone_drops_everything() {
+        let mut q = InputQueue::default();
+        q.push(input("a"));
+        assert_eq!(q.next_request(), Some(input("a")));
+        for op in [
+            input("b"),
+            QueuedOp::Resize(10, 5),
+            QueuedOp::Clear,
+            QueuedOp::Relaunch,
+            input("c"),
+        ] {
+            q.push(op);
+        }
+        q.on_result(SendResult::Gone);
+        assert_eq!(q.next_request(), None);
     }
 }
