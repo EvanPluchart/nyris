@@ -414,3 +414,45 @@ async fn search_without_capability_fails_unsent() {
     send(&mut server, status_response(id, 1)).await;
     assert_eq!(status.await.unwrap().unwrap().pid, 1);
 }
+
+/// Démon sans `layout.named.v1` (plus ancien) : il ignorerait le nom et écrirait la principale. Lecture
+/// et écriture d'une autre disposition échouent aussitôt, rien n'est envoyé ; la principale passe.
+#[tokio::test]
+async fn named_layout_without_capability_fails_unsent() {
+    let mut fake = Fake::new().await;
+    let (conn, mut server) = fake.pair().await;
+    assert!(!conn.supports(nyris_protocol::CAP_LAYOUT_NAMED));
+    let set = timeout(WAIT, conn.layout_set_in("floating", "f", Some(3)))
+        .await
+        .unwrap();
+    let get = timeout(WAIT, conn.layout_get_in("floating")).await.unwrap();
+    for code in [set.map(drop), get.map(drop)].map(|r| match r {
+        Err(ClientError::Daemon(e)) => e.code,
+        other => panic!("unknown_method attendu : {other:?}"),
+    }) {
+        assert_eq!(code, "unknown_method");
+    }
+    // Première requête reçue par le faux démon : l'écriture de la principale qui suit.
+    let conn = Arc::new(conn);
+    let main = tokio::spawn({
+        let conn = conn.clone();
+        async move { conn.layout_set_in("main", "m", Some(3)).await }
+    });
+    let id = match recv(&mut server).await {
+        Kind::Request(v1::Request {
+            id,
+            method: Some(Method::LayoutSet(set)),
+        }) if set.tree_json == "m" => id,
+        other => panic!("LayoutSet de la principale attendu : {other:?}"),
+    };
+    let layout = v1::Layout {
+        version: 4,
+        ..Default::default()
+    };
+    let reply = Kind::Response(v1::Response {
+        id,
+        result: Some(response::Result::Layout(layout)),
+    });
+    send(&mut server, reply).await;
+    assert_eq!(main.await.unwrap().unwrap(), 4);
+}
