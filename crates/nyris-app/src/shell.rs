@@ -1314,9 +1314,10 @@ mod tests {
         expected.pop();
         frame(cx);
         assert_eq!(search_text(&view, cx), Some(expected.clone()));
-        // Tout sélectionner et copier : le texte du champ, pas l'écran.
+        // Tout sélectionner et copier (Ctrl+Maj+C, celui de Linux et Windows) : le texte du champ,
+        // pas l'écran.
         cx.simulate_keystrokes(&app_key("a"));
-        cx.simulate_keystrokes(&app_key("c"));
+        cx.simulate_keystrokes("ctrl-shift-c");
         frame(cx);
         assert_eq!(clipboard(cx), Some(expected));
         assert!(view.read_with(cx, |v, _| v.selection.is_none()));

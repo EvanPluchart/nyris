@@ -398,6 +398,10 @@ impl ScreenModel {
             return;
         }
         self.pending = None;
+        // `sync_request` : aucune page d'historique en jeu, rien n'est marqué en échec.
+        if !self.synced {
+            return;
+        }
         self.failed_at = Some(now);
         self.clamp_offset();
     }
@@ -958,6 +962,13 @@ mod tests {
         assert_eq!((m.lines_pushed(), m.epoch()), (42, 7));
         assert_eq!(text(m.row_at(-1)), s("h"), "historique gardé");
         assert_eq!(m.sync_request(), None);
+
+        // En échec : l'attente est libérée, l'historique n'est pas marqué en échec.
+        let mut m = model(&["a"], &[], None);
+        let req = m.sync_request().unwrap();
+        m.fetch_failed(req.ticket, Instant::now());
+        assert!(!m.history_failed() && !m.synced());
+        assert!(m.sync_request().is_some(), "redemandable");
     }
 
     #[test]

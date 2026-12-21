@@ -699,6 +699,7 @@ impl TerminalView {
                 // La vue est revenue au sommet chargé : la marque aussi.
                 self.follow_mark(cx);
                 self.copy_more(cx);
+                self.search_sync_failed(cx);
             }
             Inbound::Reattaching => {
                 tracing::debug!("{} : réattache", self.terminal_id);
@@ -3482,7 +3483,19 @@ mod tests {
     fn idle_pane_syncs_before_searching(cx: &mut TestAppContext) {
         let mut s = rooted(cx);
         s.open_search();
-        s.type_query("ab");
+        s.type_query("a");
+        // Page de synchronisation en échec : la barre le dit, rien ne reste en attente.
+        let failed = s.fetches();
+        assert_eq!(failed.len(), 1);
+        s.feed(Inbound::RowsFailed {
+            ticket: failed[0].ticket,
+        });
+        assert_eq!(
+            s.status().as_deref(),
+            Some("Recherche impossible : le démon ne répond pas")
+        );
+        assert!(!s.view.read_with(s.cx, |v, _| v.model.history_failed()));
+        s.type_query("b");
         let sent = s.sent();
         let sync: Vec<&FetchRequest> = sent
             .iter()
@@ -3522,9 +3535,21 @@ mod tests {
         assert!(s.view.read_with(s.cx, |v, _| v.selection.is_none()));
         let focus = s.view.read_with(s.cx, |v, _| v.focus_handle.clone());
         s.cx.update(|window, _| assert!(!focus.is_focused(window), "le champ garde le focus"));
+        // Un bouton de la barre rend le focus au champ : Échap ferme toujours.
+        let next =
+            s.cx.debug_bounds("search-next")
+                .expect("bouton « suivant »");
+        s.cx.simulate_click(next.center(), gpui::Modifiers::default());
+        frame(s.cx);
+        s.cx.simulate_keystrokes("escape");
+        frame(s.cx);
+        assert!(
+            s.view.read_with(s.cx, |v, cx| v.search_text(cx).is_none()),
+            "fermée"
+        );
+        s.cx.update(|window, _| assert!(focus.is_focused(window)));
         s.cx.simulate_click(at(1, 1), gpui::Modifiers::default());
         frame(s.cx);
         assert!(!s.inputs().is_empty(), "la grille, elle, rapporte");
-        s.cx.update(|window, _| assert!(focus.is_focused(window)));
     }
 }

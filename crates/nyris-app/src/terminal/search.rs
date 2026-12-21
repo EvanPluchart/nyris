@@ -220,9 +220,28 @@ impl TerminalView {
         }
         bar.fresh = true;
         bar.error = None;
-        bar.input.update(cx, |input, cx| input.focus(window, cx));
         self.request_search();
+        self.focus_search_field(window, cx);
         cx.notify();
+    }
+
+    /// Les boutons de la barre prennent le focus au clic : il revient au champ (Échap, Entrée).
+    fn focus_search_field(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(bar) = &self.search {
+            bar.input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    /// Page de synchronisation en échec : la recherche due ne partira pas, la barre le dit.
+    pub(super) fn search_sync_failed(&mut self, cx: &mut Context<Self>) {
+        if self.model.synced() {
+            return;
+        }
+        if let Some(bar) = self.search.as_mut().filter(|b| b.open && b.wanted) {
+            bar.wanted = false;
+            bar.error = Some("Recherche impossible : le démon ne répond pas".into());
+            cx.notify();
+        }
     }
 
     fn request_search(&mut self) {
@@ -422,6 +441,7 @@ impl TerminalView {
         };
         let step = |id: &'static str, icon: IconName, a11y: &'static str| {
             Button::new(id)
+                .debug_selector(move || id.into())
                 .icon(icon)
                 .accessibility_label(a11y)
                 .ghost()
@@ -483,11 +503,18 @@ impl TerminalView {
                         IconName::ChevronDown,
                         "Résultat précédent",
                     )
-                    .on_click(cx.listener(|v, _, _, cx| v.find_step(false, cx))),
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.find_step(false, cx);
+                        v.focus_search_field(w, cx);
+                    })),
                 )
                 .child(
-                    step("search-next", IconName::ChevronUp, "Résultat suivant")
-                        .on_click(cx.listener(|v, _, _, cx| v.find_step(true, cx))),
+                    step("search-next", IconName::ChevronUp, "Résultat suivant").on_click(
+                        cx.listener(|v, _, w, cx| {
+                            v.find_step(true, cx);
+                            v.focus_search_field(w, cx);
+                        }),
+                    ),
                 )
                 .child(
                     step("search-close", IconName::Close, "Fermer la recherche")
