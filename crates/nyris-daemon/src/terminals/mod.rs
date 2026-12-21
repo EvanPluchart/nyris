@@ -557,6 +557,7 @@ impl Terminals {
             meta.last_phase = None;
             meta.cwd_reported = false;
             meta.reborning = true;
+            meta.spawn_deferred = false;
         }
         let (reset_tx, reset) = oneshot::channel();
         term.send(Cmd::Reborn(separator, reset_tx));
@@ -629,6 +630,7 @@ impl Terminals {
                         let mut meta = term.meta();
                         meta.pid = pid;
                         meta.reborning = false;
+                        meta.spawn_deferred = false;
                         meta.kill_requested
                     };
                     // `kill` arrivé pendant `Spawn` : il a laissé le signal à cette tâche.
@@ -650,6 +652,8 @@ impl Terminals {
                     }
                     meta.reborning = false;
                     meta.restored = true;
+                    // `relaunch` peut le relancer sans attendre `List`.
+                    meta.spawn_deferred = true;
                 }
             }
         });
@@ -722,11 +726,20 @@ impl Terminals {
         for term in vanished {
             term.send(Cmd::Exited(None));
         }
-        // Restaurés au démarrage : PTY absent, la machine a redémarré.
+        // Restaurés au démarrage (ou relance différée) : PTY absent, la machine a redémarré. Relance
+        // notée sous le même verrou : un `relaunch` venu avant `reborn` n'en lance pas une seconde.
         let reborn: Vec<Arc<Terminal>> = self
             .map()
             .values()
-            .filter(|t| std::mem::take(&mut t.meta().restored) && !listed.contains(t.id.as_str()))
+            .filter(|t| {
+                let mut meta = t.meta();
+                let due = std::mem::take(&mut meta.restored) && !listed.contains(t.id.as_str());
+                if due {
+                    meta.reborning = true;
+                    meta.spawn_deferred = false;
+                }
+                due
+            })
             .cloned()
             .collect();
         for term in reborn {
@@ -754,6 +767,8 @@ impl Terminals {
             let kill = {
                 let mut meta = term.meta();
                 meta.pid = pty.pid;
+                // `Spawn` abouti, réponse perdue : le shell vit.
+                meta.spawn_deferred = false;
                 // Taille du PTY, à l'émulateur seulement (repris à 80×24 avant la réponse).
                 if (meta.cols, meta.rows) != size {
                     (meta.cols, meta.rows) = size;
@@ -1164,7 +1179,10 @@ impl Terminals {
 
     /// Terminal sorti, encore connu : un shell par défaut neuf par le chemin de `reborn`, même identifiant
     /// et même historique (suivi d'une ligne vide), flux attachés conservés. `Ok` une fois la relance
-    /// lancée ; un `Spawn` en échec la diffère comme après un redémarrage.
+    /// lancée ; un `Spawn` en échec la diffère comme après un redémarrage. Relance différée : lancée tout
+    /// de suite, sans attendre le prochain `List`. Relance déjà en cours : `Ok`, sans second essai.
+    /// Création ou restauration en cours (pid 0, `Spawn` en vol ou `List` attendu) : `starting`, que le
+    /// client traite comme `busy`.
     pub(crate) fn relaunch(&self, id: &str) -> Result<(), v1::Error> {
         let term = self.get(id).ok_or_else(|| not_found(id))?;
         // Émulateur en panne : thread arrêté, plus d'écran pour un shell.
@@ -1176,6 +1194,25 @@ impl Terminals {
         let end = {
             let mut meta = term.meta();
             if meta.exit.is_none() {
+                if meta.reborning {
+                    return Ok(());
+                }
+                if meta.spawn_deferred {
+                    // Séparateur déjà écrit par la relance différée. `restored` retiré : le prochain
+                    // `List` ne la relance pas une seconde fois.
+                    meta.spawn_deferred = false;
+                    meta.restored = false;
+                    meta.reborning = true;
+                    drop(meta);
+                    self.reborn(term, String::new(), None);
+                    return Ok(());
+                }
+                if meta.pid == 0 {
+                    return Err(error(
+                        "starting",
+                        format!("terminal {id} en cours de lancement"),
+                    ));
+                }
                 return Err(error("not_exited", format!("terminal {id} vivant")));
             }
             // Plus sorti en base d'abord : resté sorti, il serait effacé (ligne et historique) au
@@ -1800,10 +1837,181 @@ mod tests {
         terminals.reborn(term.clone(), restore::separator(), None);
         until("relance différée", || term.meta().restored).await;
         let meta = term.meta();
-        assert!(meta.exit.is_none() && !meta.reborning);
+        assert!(meta.exit.is_none() && !meta.reborning && meta.spawn_deferred);
         drop(meta);
         assert!(!lock(&db).terminals().unwrap()[0].exited);
         assert!(dir.join(&id).exists());
+    }
+
+    /// Faux pty-host sur un tube en mémoire : `Spawn` → pid 4242, toute autre requête → `Done`. Rend
+    /// le client et le nom des requêtes reçues, dans l'ordre. `dead` : l'autre bout est déjà fermé,
+    /// chaque requête échoue (connexion perdue).
+    fn fake_host(dead: bool) -> (Arc<PtyHostClient>, Arc<Mutex<Vec<&'static str>>>) {
+        use nyris_protocol::v1::{
+            HostResponse, PtyHostFrame, host_request::Method, host_response, pty_host_frame::Kind,
+        };
+        use nyris_protocol::{read_frame, write_frame};
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let client = Arc::new(PtyHostClient::start(ours, Vec::new()));
+        if dead {
+            drop(theirs);
+            return (client, seen);
+        }
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(frame)) = read_frame::<_, PtyHostFrame>(&mut theirs).await {
+                let Some(Kind::Request(req)) = frame.kind else {
+                    continue;
+                };
+                let (name, result) = match req.method {
+                    Some(Method::Spawn(_)) => (
+                        "spawn",
+                        host_response::Result::Spawned(v1::SpawnOk { pid: 4242 }),
+                    ),
+                    Some(Method::List(_)) => {
+                        ("list", host_response::Result::Listed(v1::ListOk::default()))
+                    }
+                    _ => ("other", host_response::Result::Done(v1::Done {})),
+                };
+                lock(&log).push(name);
+                let response = HostResponse {
+                    id: req.id,
+                    result: Some(result),
+                };
+                let frame = PtyHostFrame {
+                    kind: Some(Kind::Response(response)),
+                };
+                if write_frame(&mut theirs, &frame).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (client, seen)
+    }
+
+    /// Relance différée (pty-host injoignable), puis l'hôte revient : `relaunch` lance le shell tout
+    /// de suite, sans attendre le `List` suivant ; une seconde demande pendant la relance n'en lance
+    /// pas un autre.
+    #[tokio::test]
+    async fn relaunch_unstarted_spawns_now() {
+        let (terminals, host) = bare();
+        let term = add(&terminals, "t");
+        host.send_replace(Some(fake_host(true).0));
+        terminals.reborn(term.clone(), "\r\n".into(), None);
+        until("relance différée", || term.meta().spawn_deferred).await;
+        assert!(!term.meta().reborning);
+
+        let (client, seen) = fake_host(false);
+        host.send_replace(Some(client));
+        // Tour des accusés tenu : la tâche de relance attend avant `Spawn`.
+        let turn = term.acks_turn.clone().lock_owned().await;
+        terminals.relaunch("t").unwrap();
+        terminals.relaunch("t").unwrap();
+        drop(turn);
+        until("shell lancé", || term.meta().pid == 4242).await;
+        let meta = term.meta();
+        assert!(!meta.spawn_deferred && !meta.reborning && !meta.restored);
+        drop(meta);
+        assert_eq!(*lock(&seen), ["spawn"]);
+        let e = terminals.relaunch("t").unwrap_err();
+        assert_eq!(e.code, "not_exited", "{e:?}");
+    }
+
+    /// Pid 0 sans relance différée : création (`Spawn` en vol) ou restauration en attente de `List`.
+    /// `relaunch` répond `starting` (le client renvoie comme après `busy`), jamais un second shell.
+    #[tokio::test]
+    async fn relaunch_while_starting_is_refused() {
+        let (terminals, _host) = bare();
+        let term = add(&terminals, "t");
+        let e = terminals.relaunch("t").unwrap_err();
+        assert_eq!(e.code, "starting", "{e:?}");
+        let meta = term.meta();
+        assert!(!meta.reborning && meta.pid == 0);
+    }
+
+    /// Écriture en base refusée (repère D) : la sortie reste à écrire, et part au tour suivant une
+    /// fois la base de nouveau disponible.
+    #[tokio::test]
+    async fn failed_save_keeps_output_unsaved() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, _dir) = persisted(home.path());
+        let id = uuid::Uuid::now_v7().to_string();
+        lock(&db).terminal_insert(&id, "", false).unwrap();
+        let term = add(&terminals, &id);
+        lock(&db)
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER refus BEFORE UPDATE ON terminals \
+                 BEGIN SELECT RAISE(ABORT, 'refus'); END",
+            )
+            .unwrap();
+        let before = term.meta().saves;
+        accept_bytes(&term, 0, b"\x1b]133;C\x07un\r\n\x1b]133;D;0\x07".to_vec());
+        until("écriture tentée", || term.meta().saves > before).await;
+        lock(&db)
+            .conn()
+            .execute_batch("DROP TRIGGER refus")
+            .unwrap();
+        until("sortie écrite au tour suivant", || {
+            lock(&db).terminals().unwrap()[0]
+                .shell
+                .last_output
+                .as_deref()
+                == Some("un")
+        })
+        .await;
+    }
+
+    /// Sortie de 3 Mio entre C et D : `MAX_OUTPUT` octets, la fin, marqués tronqués, sans lire tout
+    /// l'historique.
+    #[tokio::test]
+    async fn huge_output_reads_only_tail() {
+        let (terminals, _host) = bare();
+        let emu = Emulator::new(1000, 24, 10_000);
+        let out = terminals.out.clone();
+        let term = Terminal::start("h".into(), String::new(), false, emu, 0, None, out).unwrap();
+        terminals.map().insert("h".into(), term.clone());
+        let x = "x".repeat(993);
+        let lines: Vec<String> = (0..3200).map(|i| format!("{i:06}{x}")).collect();
+        let mut data = b"\x1b]133;C\x07".to_vec();
+        for line in &lines {
+            data.extend_from_slice(line.as_bytes());
+            data.extend_from_slice(b"\r\n");
+        }
+        data.extend_from_slice(b"\x1b]133;D;0\x07");
+        accept_bytes(&term, 0, data);
+        until("sortie", || term.meta().last_exit_code.is_some()).await;
+        let out = terminals.last_output("h").unwrap();
+        let text = out.text.unwrap();
+        let full = lines.join("\n");
+        assert_eq!(text.len(), session::MAX_OUTPUT);
+        assert!(
+            text == full[full.len() - session::MAX_OUTPUT..],
+            "fin attendue"
+        );
+        assert!(out.truncated);
+        let read = term.meta().rows_read;
+        assert!(read > 0 && read < 2000, "{read} lignes lues");
+    }
+
+    /// Émulateur en panne puis `TerminalKill` : terminal oublié (liste, dossier).
+    #[tokio::test]
+    async fn panicked_then_killed_is_forgotten() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let id = seed(&db, &dir, b"x");
+        terminals.restore_all();
+        let term = terminals.get(&id).unwrap();
+        assert!(term.send(Cmd::Panic));
+        until("thread arrêté", || !term.send(Cmd::Wake)).await;
+        until("sortie notée", || term.meta().exit.is_some()).await;
+        let kill = v1::TerminalKill {
+            terminal_id: id.clone(),
+        };
+        terminals.kill(kill).await.unwrap();
+        assert!(terminals.list().await.iter().all(|t| t.terminal_id != id));
+        assert!(!dir.join(&id).exists());
     }
 
     /// Repères gardés en base relus à la restauration (avant la réponse à `List`).

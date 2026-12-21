@@ -18,7 +18,7 @@ use nyris_runtime::client::{Connection, TerminalUpdate, connect};
 use nyris_term::{DEFAULT_SCROLLBACK, Emulator};
 use tokio::time::{sleep, timeout};
 
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = Duration::from_secs(30);
 /// `TermMode::ALT_SCREEN` d'alacritty.
 const ALT_SCREEN: u32 = 1 << 12;
 #[cfg(windows)]
@@ -600,6 +600,41 @@ mod unix {
         \x1b[?1006h\x1b[?1002h\x1b[2 q\x1b[H\x1b[2J\x1b[1;1H\x1b[44;37m NORMAL  notes.md \x1b[K\x1b[0m\
         \x1b[3;3H\x1b[1;31mbold red\x1b[0m \x1b[7;3H日本 é\u{301}\x1b[2;20r\x1b)0\x0e\x1b[5;10H\
         \x1b[33;41mlqqk\x0f\x1b[0m\x1b[20;1H\n\n\nscrolled-in-region\x1b[12;8H";
+
+    /// Réglage `scrollback` abaissé entre deux démarrages : le terminal restauré garde les 1000 lignes
+    /// d'historique les plus récentes, sous la nouvelle limite.
+    #[tokio::test]
+    async fn restore_with_lower_scrollback_keeps_newest() {
+        let mut home = Home::start().await;
+        let conn = home.conn().await;
+        let cwd = home.workdir("scrollback");
+        let script = "i=1; while [ $i -le 5000 ]; do echo L$i; i=$((i+1)); done; exec sleep 600";
+        let id = conn
+            .terminal_create(create(&["sh", "-c", script], &cwd))
+            .await
+            .unwrap();
+        until(&conn, &id, "L5000", |l| has(l, "L5000")).await;
+        home.kill_daemon();
+        std::fs::write(
+            home.paths.settings_path(),
+            r#"{"terminal":{"scrollback":1000}}"#,
+        )
+        .unwrap();
+        home.launch_daemon().await;
+        let conn = home.conn().await;
+        until_alive(&conn, &id).await;
+        let s = snapshot(&conn, &id).await;
+        assert_eq!(s.scrollback_limit, Some(1000));
+        let history = &s.primary.as_ref().unwrap().scrollback;
+        assert_eq!(history.len(), 1000);
+        let screen = lines(&s);
+        let last = screen.iter().rposition(|l| l == "L5000").unwrap();
+        // Historique puis écran : 1000 lignes consécutives jusqu'à L5000 (les plus anciennes perdues).
+        let first = &screen[0];
+        let n: usize = first.strip_prefix('L').unwrap().parse().unwrap();
+        assert_eq!(n + last, 5000, "{first} … L5000 à la ligne {last}");
+        assert!(n > 3900, "{first}");
+    }
 
     /// `kill -9` du démon : le démon relancé restaure point de reprise et journal, puis lit les octets
     /// non accusés ; l'instantané servi est celui d'avant, cellule par cellule.

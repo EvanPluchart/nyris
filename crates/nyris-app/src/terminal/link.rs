@@ -296,7 +296,8 @@ fn relaunch_state(list: &[v1::TerminalInfo], id: &str) -> Option<SendResult> {
 fn classify(r: Result<(), ClientError>) -> SendResult {
     match r {
         Ok(()) => SendResult::Ok,
-        Err(ClientError::Daemon(e)) if e.code == "busy" => SendResult::Busy,
+        // `starting` : relance demandée pendant la création du shell, renvoyée comme après `busy`.
+        Err(ClientError::Daemon(e)) if e.code == "busy" || e.code == "starting" => SendResult::Busy,
         Err(ClientError::Daemon(e)) if e.code == "exited" => SendResult::Exited,
         Err(_) => SendResult::Failed,
     }
@@ -329,6 +330,20 @@ mod state_tests {
             Some(SendResult::Exited)
         );
         assert_eq!(relaunch_state(&[], "t"), Some(SendResult::Failed));
+    }
+
+    /// Relance pendant la création du shell (`starting`) : renvoyée comme après `busy`.
+    #[test]
+    fn starting_is_retried_like_busy() {
+        let daemon = |code: &str| {
+            Err(ClientError::Daemon(v1::Error {
+                code: code.into(),
+                message: String::new(),
+            }))
+        };
+        assert_eq!(classify(daemon("starting")), SendResult::Busy);
+        assert_eq!(classify(daemon("busy")), SendResult::Busy);
+        assert_eq!(classify(daemon("not_found")), SendResult::Failed);
     }
 }
 

@@ -158,7 +158,7 @@ impl PtyHostClient {
         }
     }
 
-    fn start<S>(stream: S, capabilities: Vec<String>) -> PtyHostClient
+    pub(crate) fn start<S>(stream: S, capabilities: Vec<String>) -> PtyHostClient
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {

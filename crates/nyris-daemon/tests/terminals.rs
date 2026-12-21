@@ -401,6 +401,7 @@ async fn concurrent_layout_sets_broadcast_in_write_order() {
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use nyris_runtime::client::ClientError;
 
     /// Deux connexions sur le même terminal voient la même grille, et la même qu'un nouvel
     /// instantané.
@@ -896,6 +897,43 @@ mod unix {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         lister.terminal_kill(&id).await.unwrap();
+    }
+
+    /// Relance demandée pendant une création (`Spawn` en vol, pty-host suspendu par SIGSTOP) :
+    /// `starting`, rien n'est lancé ; la création va au bout avec son seul shell.
+    #[tokio::test]
+    async fn relaunch_during_create_is_starting() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let deadline = Instant::now() + WAIT;
+        while !conn.status().await.unwrap().pty_host_alive {
+            assert!(Instant::now() < deadline, "pty-host jamais attaché");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let requester = home.desktop().await;
+        let host = home._host.0.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(host, libc::SIGSTOP) }, 0);
+        let resume = Resume(host);
+        let request = tokio::spawn(async move { requester.terminal_create(shell()).await });
+        let id = loop {
+            if let Some(t) = conn.terminal_list().await.unwrap().first() {
+                assert_eq!(t.pid, 0, "{t:?}");
+                break t.terminal_id.clone();
+            }
+            assert!(Instant::now() < deadline, "terminal jamais inscrit");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        match conn.terminal_relaunch(&id).await {
+            Err(ClientError::Daemon(e)) => assert_eq!(e.code, "starting", "{e:?}"),
+            other => panic!("`starting` attendu : {other:?}"),
+        }
+        drop(resume);
+        let created = timeout(WAIT, request).await.unwrap().unwrap().unwrap();
+        assert_eq!(created, id);
+        let listed = conn.terminal_list().await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].pid != 0 && !listed[0].exited, "{listed:?}");
+        conn.terminal_kill(&id).await.unwrap();
     }
 
     /// Relance le pty-host suspendu (`SIGSTOP`) à la sortie du test, même s'il échoue avant.

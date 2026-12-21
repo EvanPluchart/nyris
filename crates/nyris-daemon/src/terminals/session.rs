@@ -54,7 +54,9 @@ const MARKS_EVERY: Duration = Duration::from_millis(50);
 /// la sortie).
 const CWD_SAVE_EVERY: Duration = Duration::from_secs(1);
 /// Sortie de la dernière commande gardée au plus, en fin (spec §5.6).
-const MAX_OUTPUT: usize = 1024 * 1024;
+pub(super) const MAX_OUTPUT: usize = 1024 * 1024;
+/// Lignes d'historique lues à la fois pour cette sortie.
+const OUTPUT_BLOCK: usize = 256;
 
 /// Opération sur le PTY, faite dans l'ordre par la tâche d'écriture du terminal.
 pub(super) enum Op {
@@ -93,6 +95,9 @@ pub(super) struct Meta {
     /// celles des autres tests.
     #[cfg(test)]
     pub saves: u64,
+    /// Lignes d'historique lues par la dernière lecture de sortie (repère D).
+    #[cfg(test)]
+    pub rows_read: usize,
     pub title: Option<String>,
     /// `Some(code)` une fois sorti ; `code` `None` : inconnu.
     pub exit: Option<Option<i32>>,
@@ -112,6 +117,10 @@ pub(super) struct Meta {
     /// Shell relancé après un redémarrage (`reborn`), `Spawn` pas encore abouti : `kill` passe par
     /// la tâche de relance.
     pub reborning: bool,
+    /// Relance différée (`Spawn` refusé, pty-host injoignable) : aucun shell, aucun `Spawn` en vol.
+    /// Seul cet état se relance tout de suite (`relaunch`) ; un pid 0 sans lui est une création ou une
+    /// restauration en cours.
+    pub spawn_deferred: bool,
 }
 
 pub(super) enum Cmd {
@@ -271,6 +280,8 @@ impl Terminal {
             loops: 0,
             #[cfg(test)]
             saves: 0,
+            #[cfg(test)]
+            rows_read: 0,
             title: title.clone(),
             exit: None,
             cols,
@@ -281,6 +292,7 @@ impl Terminal {
             restored: false,
             kill_requested: false,
             reborning: false,
+            spawn_deferred: false,
         }));
         let pending = Arc::new(AtomicUsize::new(0));
         let reads = Reads::default();
@@ -771,20 +783,51 @@ impl Session {
         let start = start.max(oldest);
         // Historique : index 0 juste au-dessus de l'écran, la ligne `l` à l'index `pushed - 1 - l`.
         let history = usize::try_from(pushed.saturating_sub(start)).unwrap_or(usize::MAX);
-        let mut rows = self.emu.scrollback_rows(0..history);
-        rows.reverse();
+        let cols = self.emu.size().0.into();
         let cursor = self.emu.cursor();
         // ponytail: écran entier encodé à chaque D (un flot de C/D le paie) ; seules les lignes utiles
         // si ça se voit au profilage.
         let screen = self.emu.visible_rows();
         let first = usize::try_from(start.saturating_sub(pushed)).unwrap_or(usize::MAX);
         let line = cursor.line as usize;
-        rows.extend_from_slice(screen.get(first..line).unwrap_or_default());
+        let mut tail = screen.get(first..line).unwrap_or_default().to_vec();
         let cut = cursor.col as usize + usize::from(cursor.wrap_pending);
         if let Some(row) = screen.get(line).filter(|_| cut > 0) {
-            rows.push(cut_row(row, cut));
+            tail.push(cut_row(row, cut));
         }
-        let mut text = logical_lines(&rows, self.emu.size().0.into()).join("\n");
+        // Historique lu par blocs, du plus récent au plus ancien, jusqu'à `MAX_OUTPUT` octets sûrs : les
+        // lignes logiques d'un bloc pris seul (sans sauts de ligne, lignes coupées aux bords) ne sont
+        // jamais plus longues que sa part du texte entier. Le texte des rangées lues est une fin du texte
+        // entier (la plus ancienne peut continuer une ligne repliée : seul son début manque).
+        let bound =
+            |rows: &[Row]| -> usize { logical_lines(rows, cols).iter().map(String::len).sum() };
+        let mut known = bound(&tail);
+        let mut blocks = Vec::new();
+        let mut read = 0;
+        while read < history && known < MAX_OUTPUT {
+            let mut block = self
+                .emu
+                .scrollback_rows(read..(read + OUTPUT_BLOCK).min(history));
+            if block.is_empty() {
+                break;
+            }
+            read += block.len();
+            block.reverse();
+            known += bound(&block);
+            blocks.push(block);
+        }
+        #[cfg(test)]
+        {
+            self.meta
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rows_read = read;
+        }
+        // Lignes de la sortie non lues : perdues pour le texte rendu.
+        truncated |= read < history;
+        let mut rows: Vec<Row> = blocks.into_iter().rev().flatten().collect();
+        rows.extend(tail);
+        let mut text = logical_lines(&rows, cols).join("\n");
         if text.len() > MAX_OUTPUT {
             let mut at = text.len() - MAX_OUTPUT;
             while !text.is_char_boundary(at) {
@@ -853,12 +896,16 @@ impl Session {
             };
             (meta.cwd.clone(), shell)
         };
-        let db = db.lock().unwrap_or_else(|e| e.into_inner());
-        logged(
-            "dossier courant et repères",
-            &self.id,
-            db.terminal_save(&self.id, &cwd, &shell, output),
-        );
+        let result = {
+            let db = db.lock().unwrap_or_else(|e| e.into_inner());
+            db.terminal_save(&self.id, &cwd, &shell, output)
+        };
+        // Écriture refusée : tout reste à écrire, nouvel essai à l'échéance suivante.
+        if result.is_err() {
+            self.marks.unsaved = true;
+            self.marks.output_unsaved |= output;
+        }
+        logged("dossier courant et repères", &self.id, result);
     }
 
     /// Premier code de sortie : noté (métadonnées, puis base : un démon relancé ne relancera jamais un

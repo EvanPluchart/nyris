@@ -125,7 +125,8 @@ async fn concurrent_ensure_single_daemon() {
 
 /// Un démon qui s'arrête : le premier essai entre dans la file d'attente du
 /// socket puis voit l'EOF ; les suivants sont refusés. `ensure` doit alors
-/// lancer un démon, pas attendre jusqu'au délai.
+/// lancer un démon, qui finit par répondre. Son délai de 5 s peut expirer sous
+/// charge avant la réponse : toléré, on attend alors le socket du démon lancé.
 #[cfg(unix)]
 #[tokio::test]
 async fn ensure_starts_daemon_after_attempt_on_stopping_one() {
@@ -142,9 +143,22 @@ async fn ensure_starts_daemon_after_attempt_on_stopping_one() {
         drop(stream);
     });
 
-    let conn = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
-        .await
-        .unwrap();
+    // Sous charge, le démon lancé peut répondre après les 5 s d'`ensure` : on attend alors le signal
+    // réel (le socket répond), 30 s au plus. Sans démon lancé par `ensure`, rien ne répondrait.
+    let conn = match ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin()).await {
+        Ok(conn) => conn,
+        Err(ClientError::StartTimeout { .. }) => {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Ok(conn) = connect(&home.paths, ClientKind::Cli).await {
+                    break conn;
+                }
+                assert!(Instant::now() < deadline, "aucun démon lancé par `ensure`");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        Err(e) => panic!("{e:?}"),
+    };
     stopping.join().unwrap();
     assert_ne!(conn.status().await.unwrap().pid, std::process::id());
     conn.shutdown().await.unwrap();

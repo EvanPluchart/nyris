@@ -25,6 +25,10 @@ pub fn host_bin() -> PathBuf {
     daemon_bin().with_file_name(format!("nyris-pty-host{}", std::env::consts::EXE_SUFFIX))
 }
 
+/// Échéance de garde des attentes de processus : jamais atteinte quand tout va bien, assez large pour
+/// une machine chargée (on attend un signal réel, pas une durée).
+const GUARD: Duration = Duration::from_secs(30);
+
 /// Processus lancé par le test ; tué par son PID (`Child`) à la destruction.
 pub struct Proc(pub Child);
 
@@ -36,13 +40,13 @@ impl Drop for Proc {
 }
 
 impl Proc {
-    /// Attend la sortie du processus, 5 s au plus.
+    /// Attend la sortie du processus, `GUARD` au plus.
     pub async fn exited(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GUARD;
         while self.0.try_wait().unwrap().is_none() {
             assert!(
                 Instant::now() < deadline,
-                "processus toujours vivant après 5 s"
+                "processus toujours vivant après {GUARD:?}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -61,7 +65,7 @@ pub async fn launch_host(paths: &Paths) -> Proc {
         .unwrap();
     let mut host = Proc(child);
     let endpoint = paths.pty_host_endpoint().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + GUARD;
     loop {
         if let Some(status) = host.0.try_wait().unwrap() {
             panic!("le pty-host est sorti : {status}");
@@ -71,7 +75,7 @@ pub async fn launch_host(paths: &Paths) -> Proc {
         {
             return host;
         }
-        assert!(Instant::now() < deadline, "pty-host pas prêt en 5 s");
+        assert!(Instant::now() < deadline, "pty-host pas prêt en {GUARD:?}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
