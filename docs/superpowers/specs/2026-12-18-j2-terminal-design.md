@@ -278,11 +278,26 @@ Chaque plan est relu tâche par tâche puis en entier, comme J1 ; J2 n'est fini 
 
 ## 8. Backlog : ce que J2 déplace
 
-- Quick Commands « synchronisées vers le mobile » : la liste locale (globale ou par projet) en J2c ; la
-  synchronisation en **J11**. « Par projet » s'appuie sur J3 : en J2c, globales seulement, par projet en **J3**.
+- Quick Commands « synchronisées vers le mobile » : la liste locale, globale, en J2c1 (`settings.json`, sans
+  fenêtre d'édition jusqu'à J14) ; la synchronisation en **J11**. « Par projet » s'appuie sur J3 : par projet en
+  **J3**. Le type « invite d'agent » d'Orca → **J6** (agents).
 - Historique du shell par worktree → **J5** (worktrees).
-- Ouvrir un lien dans le navigateur de Nyris → **J12** ; en J2, navigateur système.
+- Ouvrir un lien dans le navigateur de Nyris → **J12** ; en J2, navigateur système. Liens : URL seulement en J2 ;
+  chemins de fichiers cliquables → **J9** (éditeur).
 - Ligatures : plus tard, après J2c, si demandé (J2b peint un glyphe calé par cellule).
+- Images inline (sixel / iTerm / kitty) → **backlog après J2** : ni `alacritty_terminal` 0.26 ni `vte` n'ont de
+  modèle graphique ; il faudrait analyser DCS / APC, placer les images dans la grille et les transporter ; rien
+  de l'usage du propriétaire n'en émet. Les images collées et les fichiers déposés deviennent des chemins (J2c1).
+- JIS ¥ → backslash → **backlog après J2** : GPUI 0.3 ne donne pas la touche physique (`IntlYen`), qu'Orca exige
+  pour ne pas réécrire un ¥ voulu ; défaut d'Orca désactivé, clavier du propriétaire AZERTY.
+- Pavé numérique sous le protocole clavier kitty : non distingué (GPUI 0.3 ne le signale pas) ; à reprendre si
+  GPUI l'expose.
+- Aide presse-papiers Wayland / X11 d'Orca : **écartée**. Elle contourne un bogue d'Electron (#54645,
+  `native/wayland-clipboard/README.md`) ; GPUI parle à Wayland et X11 directement. Vérifié à la main sous Linux
+  en J2c2.
+- Dialogue « quitter et arrêter toutes les sessions » d'Orca : **écarté**. Quitter ou fermer la fenêtre ne
+  demande rien : les terminaux de Nyris survivent à l'app par conception ; `nyris daemon stop` reste là.
+- Sonnerie : visuelle seulement en J2c1 ; les notifications système viennent avec l'attention des agents (**J6**).
 
 ## 9. Décisions prises par Claude (à relire)
 
