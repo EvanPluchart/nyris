@@ -158,7 +158,8 @@ pub fn comspec(value: Option<&str>) -> String {
 /// Cite un argument pour `cmd.exe /d /s /v:off /c "…"`. cmd.exe n'a aucun échappement sûr de `"`
 /// entre guillemets (`\"` les ferme : CVE-2024-24576) et développe `%VAR%` même entre guillemets :
 /// `"` et `%` sont refusés, comme CR, LF et NUL. Les autres métacaractères (`& | < > ^ ( ) !`…)
-/// restent inertes entre guillemets (`/v:off` : `!` non plus).
+/// restent inertes entre guillemets (`/v:off` : `!` non plus). Les délimiteurs de cmd.exe (espace,
+/// tabulation, VT, FF, `;`, `,`, `=`) sont cités aussi.
 fn quote_batch_arg(arg: &str) -> Result<String, String> {
     if arg.contains(['\r', '\n', '\0']) {
         return Err("argument de script .cmd/.bat avec CR, LF ou NUL".into());
@@ -172,7 +173,20 @@ fn quote_batch_arg(arg: &str) -> Result<String, String> {
         && !arg.chars().any(|c| {
             matches!(
                 c,
-                ' ' | '\t' | '&' | '|' | '<' | '>' | '(' | ')' | '^' | ';' | ',' | '=' | '!'
+                ' ' | '\t'
+                    | '\x0b'
+                    | '\x0c'
+                    | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '^'
+                    | ';'
+                    | ','
+                    | '='
+                    | '!'
             )
         });
     if plain {
@@ -811,7 +825,10 @@ mod tests {
             line(&["run", "a&b", "x|y", r"C:\my dir\"]).unwrap(),
             r#"C:\Windows\System32\cmd.exe /d /s /v:off /c ""C:\Program Files\nodejs\npm.cmd" run "a&b" "x|y" "C:\my dir\\"""#
         );
-        for arg in ["a&b", "x|y", "a<b", "a>b", "a^b", "a b", ""] {
+        // VT et FF : délimiteurs de cmd.exe, comme l'espace.
+        for arg in [
+            "a&b", "x|y", "a<b", "a>b", "a^b", "a b", "a\x0bb", "a\x0cb", "",
+        ] {
             let got = line(&[arg]).unwrap();
             // Cité, puis le guillemet extérieur de `/c "…"`.
             assert!(got.ends_with(&format!(r#" "{arg}"""#)), "{arg} : {got}");

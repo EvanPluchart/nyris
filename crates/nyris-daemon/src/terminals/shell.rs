@@ -60,10 +60,12 @@ pub(crate) fn default_shell() -> Vec<String> {
     vec![shell, "-l".into()]
 }
 
-/// `pwsh.exe` (PowerShell 7) dans le `PATH` du démon.
+/// `pwsh.exe` (PowerShell 7) dans une entrée absolue du `PATH` du démon, comme le pty-host le
+/// chercherait.
 fn pwsh_in_path() -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join("pwsh.exe").is_file()))
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|d| d.is_absolute() && d.join("pwsh.exe").is_file())
+    })
 }
 
 /// `NYRIS_SHELL_NO_PROFILE` posé (tests : `.cargo/config.toml`) : PowerShell sans le profil de
@@ -74,9 +76,10 @@ fn no_profile() -> bool {
 
 /// Shell Windows de `terminal.windows_shell` : `"cmd"` (`cmd.exe`), `"wsl"` (`wsl.exe`, et
 /// `-d <distro>` si `terminal.wsl_distro` est réglé), sinon PowerShell (`"powershell"`, le défaut) :
-/// `pwsh.exe` (7) s'il est là, sinon `powershell.exe` (Windows PowerShell 5), comme Orca
+/// `pwsh.exe` (7) s'il est là, sinon `powershell.exe` (Windows PowerShell 5), dans l'ordre d'Orca
 /// (`src/main/providers/shell-launch/windows/powershell-executable.ts`, Copyright (c) 2026 Lovecast
-/// Inc., MIT), `-NoProfile` si `no_profile`.
+/// Inc., MIT ; ses autres sources, dossiers d'installation et App Paths, ne sont pas reprises),
+/// `-NoProfile` si `no_profile`.
 fn windows_shell(
     choice: Option<&str>,
     distro: Option<&str>,
@@ -103,69 +106,83 @@ fn windows_shell(
     }
 }
 
-/// Chaîne non vide `terminal.<key>` de `settings.json`.
-fn text_setting(settings: &Path, key: &str) -> Option<String> {
-    terminal_setting(settings, key)
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .filter(|s| !s.is_empty())
-}
-
-/// Shell par défaut sans `terminal.shell` : `default_shell`, sous Windows celui de
-/// `terminal.windows_shell`.
-fn platform_shell(settings: &Path) -> Vec<String> {
-    if !cfg!(windows) {
-        return default_shell();
-    }
-    let choice = text_setting(settings, "windows_shell");
-    let distro = text_setting(settings, "wsl_distro");
-    windows_shell(
-        choice.as_deref(),
-        distro.as_deref(),
-        pwsh_in_path(),
-        no_profile(),
-    )
-}
-
 /// Shell par défaut d'un terminal créé maintenant.
 struct Chosen {
     argv: Vec<String>,
     /// Arguments de `terminal.shell_args` : l'intégration qui réécrit l'argv (bash, PowerShell)
     /// s'abstient.
     user_args: bool,
-    /// `terminal.shell` réglé mais introuvable.
+    /// Shell réglé (`terminal.shell`, sinon `terminal.windows_shell`) mais introuvable.
     missing: Option<String>,
+}
+
+fn chosen_shell(settings: &Path, env: &[String]) -> Chosen {
+    choose(settings, env, cfg!(windows))
 }
 
 /// `terminal.shell` (nom cherché dans le `PATH` de `env`, l'environnement du terminal, ou chemin
 /// absolu), passé par son chemin résolu, suivi de `terminal.shell_args` (tableau de chaînes), sinon de
-/// `-l` (Unix, shell de connexion comme le défaut). Absent : `platform_shell`, introuvable aussi.
-fn chosen_shell(settings: &Path, env: &[String]) -> Chosen {
-    let fallback = |missing| Chosen {
-        argv: platform_shell(settings),
-        user_args: false,
-        missing,
+/// `-l` (Unix, shell de connexion comme le défaut). Absent ou introuvable : `default_shell` ; sous
+/// Windows (`windows`, paramètre pour que les tests couvrent la branche partout),
+/// `terminal.windows_shell`, et PowerShell si ce choix est introuvable. Réglages lus une fois.
+fn choose(settings: &Path, env: &[String], windows: bool) -> Chosen {
+    let terminal = terminal_settings(settings).unwrap_or_default();
+    let text = |key: &str| {
+        terminal
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
     };
-    let Some(name) = text_setting(settings, "shell") else {
+    let (path, pathext) = (env_var(env, "PATH"), env_var(env, "PATHEXT"));
+    let found = |name: &str| find_executable(name, path, pathext);
+    let fallback = |mut missing: Option<String>| {
+        let argv = if windows {
+            // `pwsh.exe` cherché dans le `PATH` du terminal, comme le pty-host le lancera.
+            let pwsh = found("pwsh.exe").is_some();
+            let powershell = windows_shell(None, None, pwsh, no_profile());
+            let argv = windows_shell(
+                text("windows_shell"),
+                text("wsl_distro"),
+                pwsh,
+                no_profile(),
+            );
+            // PowerShell, le défaut, n'a pas de repli.
+            if argv != powershell && found(&argv[0]).is_none() {
+                missing.get_or_insert_with(|| argv[0].clone());
+                powershell
+            } else {
+                argv
+            }
+        } else {
+            default_shell()
+        };
+        Chosen {
+            argv,
+            user_args: false,
+            missing,
+        }
+    };
+    let args = terminal.get("shell_args");
+    let Some(name) = text("shell") else {
+        if args.is_some() {
+            tracing::warn!("terminal.shell_args ignoré : terminal.shell n'est pas réglé");
+        }
         return fallback(None);
     };
-    let Some(exe) = find_executable(&name, env_var(env, "PATH"), env_var(env, "PATHEXT")) else {
-        return fallback(Some(name));
+    let Some(exe) = found(name) else {
+        return fallback(Some(name.to_owned()));
     };
-    let args: Option<Vec<String>> = match terminal_setting(settings, "shell_args") {
-        Some(serde_json::Value::Array(args)) => args
-            .into_iter()
-            .map(|a| a.as_str().map(str::to_owned))
-            .collect(),
+    let args: Option<Vec<String>> = match args {
+        Some(serde_json::Value::Array(args)) => {
+            args.iter().map(|a| a.as_str().map(str::to_owned)).collect()
+        }
         _ => None,
     };
+    if args.is_none() && terminal.get("shell_args").is_some() {
+        tracing::warn!("terminal.shell_args ignoré : tableau de chaînes attendu");
+    }
     let user_args = args.is_some();
-    let args = args.unwrap_or_else(|| {
-        if cfg!(windows) {
-            vec![]
-        } else {
-            vec!["-l".into()]
-        }
-    });
+    let args = args.unwrap_or_else(|| if windows { vec![] } else { vec!["-l".into()] });
     let argv = std::iter::once(exe.to_string_lossy().into_owned())
         .chain(args)
         .collect();
@@ -193,13 +210,8 @@ fn env_var<'a>(env: &'a [String], key: &str) -> Option<&'a str> {
 /// absolues de `path` ; sous Windows, sans extension, avec celles de `pathext`. Jamais le dossier
 /// courant, une entrée relative de `PATH` ni un nom relatif à séparateur.
 fn find_executable(name: &str, path: Option<&str>, pathext: Option<&str>) -> Option<PathBuf> {
-    let exts: Vec<&str> = if cfg!(windows) {
-        pathext
-            .unwrap_or(".COM;.EXE;.BAT;.CMD")
-            .split(';')
-            .map(str::trim)
-            .filter(|e| e.len() >= 2 && e.starts_with('.'))
-            .collect()
+    let exts = if cfg!(windows) {
+        pathext_list(pathext)
     } else {
         Vec::new()
     };
@@ -226,7 +238,25 @@ fn find_executable(name: &str, path: Option<&str>, pathext: Option<&str>) -> Opt
         .find_map(|dir| find(dir.join(name)))
 }
 
-/// Ligne écrite dans le flux d'un terminal dont `terminal.shell` est introuvable. Le nom vient des
+/// Extensions bien formées de `pathext`, sinon `.COM;.EXE;.BAT;.CMD`, comme le pty-host
+/// (`sanitize_pathext_entries`).
+// ponytail: copie de la résolution du pty-host (binaire à part) ; la déplacer dans `nyris-runtime`
+// si une troisième copie apparaît.
+fn pathext_list(pathext: Option<&str>) -> Vec<&str> {
+    let exts: Vec<&str> = pathext
+        .unwrap_or_default()
+        .split(';')
+        .map(str::trim)
+        .filter(|e| e.len() >= 2 && e.starts_with('.'))
+        .collect();
+    if exts.is_empty() {
+        return vec![".COM", ".EXE", ".BAT", ".CMD"];
+    }
+    exts
+}
+
+/// Ligne écrite dans le flux d'un terminal dont le shell réglé (`terminal.shell` ou
+/// `terminal.windows_shell`) est introuvable. Le nom vient des
 /// réglages : ses caractères de contrôle (séquences d'échappement) deviennent `?`.
 pub(crate) fn missing_notice(name: &str) -> String {
     let name: String = name
@@ -315,14 +345,19 @@ fn system_pty_limit() -> Option<usize> {
 
 /// Sous-clé `key` de l'objet `terminal` de `settings.json`.
 fn terminal_setting(settings: &Path, key: &str) -> Option<serde_json::Value> {
+    terminal_settings(settings)?.remove(key)
+}
+
+/// Objet `terminal` de `settings.json`, lu en une fois.
+fn terminal_settings(settings: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
     let text = std::fs::read_to_string(settings).ok()?;
     // Certains éditeurs écrivent un BOM UTF-8, que `serde_json` refuse.
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut value = serde_json::from_str::<serde_json::Value>(text).ok()?;
-    value
-        .get_mut("terminal")?
-        .get_mut(key)
-        .map(serde_json::Value::take)
+    match value.get_mut("terminal")?.take() {
+        serde_json::Value::Object(map) => Some(map),
+        _ => None,
+    }
 }
 
 /// Commande et environnement complet d'un terminal, et l'avis à écrire dans son flux si le shell réglé
@@ -558,6 +593,11 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
+    /// Shell par défaut sans aucun réglage, pour l'environnement `env`.
+    fn unset(env: &[String]) -> Vec<String> {
+        choose(Path::new("/nyris/absent/settings.json"), env, cfg!(windows)).argv
+    }
+
     fn path_env(dir: &Path) -> Vec<String> {
         vec![format!("PATH={}", dir.display())]
     }
@@ -597,7 +637,7 @@ mod tests {
         ] {
             let settings = settings_with(dir.path(), terminal.clone());
             let chosen = chosen_shell(&settings, &path_env(&bin));
-            assert_eq!(chosen.argv, platform_shell(&settings), "{terminal}");
+            assert_eq!(chosen.argv, unset(&path_env(&bin)), "{terminal}");
             assert!(chosen.missing.is_none(), "{terminal}");
         }
 
@@ -689,16 +729,54 @@ mod tests {
             windows_shell(Some("wsl"), Some("Ubuntu-24.04"), true, true),
             ["wsl.exe", "-d", "Ubuntu-24.04"]
         );
-        #[cfg(windows)]
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let terminal = serde_json::json!({ "windows_shell": "wsl", "wsl_distro": "Debian" });
-            let settings = settings_with(dir.path(), terminal);
-            assert_eq!(
-                chosen_shell(&settings, &[]).argv,
-                ["wsl.exe", "-d", "Debian"]
-            );
+    }
+
+    /// Choix Windows introuvable (`wsl.exe` absent, `cmd.exe` absent) : PowerShell, le défaut, et
+    /// l'avis ; présent, il est lancé. Le `PATH` est celui du terminal, comme pour `pwsh.exe`. La
+    /// branche Windows de `choose` tourne sur toutes les plateformes.
+    #[test]
+    fn missing_windows_shell_falls_back_with_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("pwsh.exe"), b"").unwrap();
+        let env = path_env(&bin);
+        let powershell = windows_shell(None, None, true, no_profile());
+        let with =
+            |terminal: serde_json::Value| choose(&settings_with(dir.path(), terminal), &env, true);
+
+        for (choice, exe) in [("wsl", "wsl.exe"), ("cmd", "cmd.exe")] {
+            let chosen =
+                with(serde_json::json!({ "windows_shell": choice, "wsl_distro": "Debian" }));
+            assert_eq!(chosen.argv, powershell, "{choice}");
+            assert_eq!(chosen.missing.as_deref(), Some(exe), "{choice}");
         }
+        std::fs::write(bin.join("wsl.exe"), b"").unwrap();
+        let chosen = with(serde_json::json!({ "windows_shell": "wsl", "wsl_distro": "Debian" }));
+        assert_eq!(chosen.argv, ["wsl.exe", "-d", "Debian"]);
+        assert!(chosen.missing.is_none());
+        // PowerShell lui-même n'a pas de repli : jamais d'avis.
+        let chosen = with(serde_json::json!({ "windows_shell": "powershell" }));
+        assert_eq!(chosen.argv, powershell);
+        assert!(chosen.missing.is_none());
+        let chosen = choose(&settings_with(dir.path(), serde_json::json!({})), &[], true);
+        assert_eq!(chosen.argv, windows_shell(None, None, false, no_profile()));
+        assert!(chosen.missing.is_none());
+        // `terminal.shell` introuvable puis choix introuvable : l'avis nomme le shell réglé.
+        let chosen =
+            with(serde_json::json!({ "shell": "absent-de-nyris", "windows_shell": "cmd" }));
+        assert_eq!(chosen.argv, powershell);
+        assert_eq!(chosen.missing.as_deref(), Some("absent-de-nyris"));
+    }
+
+    /// Extensions de `PATHEXT` bien formées, sinon celles par défaut, comme le pty-host
+    /// (`sanitize_pathext_entries`).
+    #[test]
+    fn pathext_defaults_when_empty() {
+        let default = [".COM", ".EXE", ".BAT", ".CMD"];
+        assert_eq!(pathext_list(None), default);
+        assert_eq!(pathext_list(Some(";; .;BAT")), default);
+        assert_eq!(pathext_list(Some(".exe; .Cmd ;")), [".exe", ".Cmd"]);
     }
 
     /// `terminal.shell` introuvable : shell par défaut, et l'avis à écrire dans le flux. Le nom vient
@@ -709,11 +787,11 @@ mod tests {
         let terminal = serde_json::json!({ "shell": "absent-de-nyris", "shell_args": ["-x"] });
         let settings = settings_with(dir.path(), terminal);
         let chosen = chosen_shell(&settings, &path_env(dir.path()));
-        assert_eq!(chosen.argv, platform_shell(&settings));
+        assert_eq!(chosen.argv, unset(&path_env(dir.path())));
         assert!(!chosen.user_args);
         assert_eq!(chosen.missing.as_deref(), Some("absent-de-nyris"));
         let (argv, _, notice) = command(vec![], vec![], Some(&[]), None, &settings);
-        assert_eq!(argv, platform_shell(&settings));
+        assert_eq!(argv, unset(&[]));
         assert_eq!(
             notice.as_deref(),
             Some("\x1b[2mshell `absent-de-nyris` introuvable, shell par défaut lancé\x1b[0m\r\n")
