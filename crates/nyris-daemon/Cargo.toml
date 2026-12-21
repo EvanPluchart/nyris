@@ -9,10 +9,12 @@ nyris-protocol.workspace = true
 nyris-runtime.workspace = true
 nyris-term = { path = "../nyris-term" }
 jiff = "0.2"
+notify = "9"
 prost.workspace = true
 regex = "1"
 rusqlite.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
@@ -27,4 +29,4 @@ libc.workspace = true
 getrandom.workspace = true
 prost.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

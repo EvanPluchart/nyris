@@ -1,0 +1,506 @@
+//! Lignes des projets (migration `0006`) : groupes, projets, emplacements (`checkouts`) et espaces.
+//!
+//! Chaque upsert écrit toutes les colonnes (`ON CONFLICT(id) DO UPDATE`) : la ligne est mise à jour
+//! sans être remplacée, ses enfants restent. Les lectures rendent toutes les lignes, par ordre
+//! d'insertion.
+
+use rusqlite::{OptionalExtension, Row, ToSql, params};
+
+use super::Db;
+
+/// Un groupe de projets (table `project_groups`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GroupRow {
+    pub id: String,
+    pub name: String,
+    pub parent_group_id: Option<String>,
+    /// Groupe adossé à un dossier.
+    pub path: Option<String>,
+    /// `manual`, `folder-scan` ou `orca`.
+    pub created_from: String,
+    /// `None` : devant les autres.
+    pub rank: Option<f64>,
+    pub tab_order: i64,
+    pub collapsed: bool,
+    pub color: Option<String>,
+    pub hook_settings_json: Option<String>,
+    pub orca_id: Option<String>,
+    pub imported_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Un projet (table `projects`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ProjectRow {
+    pub id: String,
+    pub name: String,
+    /// `git` ou `folder`.
+    pub kind: String,
+    pub badge_color: String,
+    pub icon_json: Option<String>,
+    pub group_id: Option<String>,
+    /// Rang dans le groupe, ou à la racine sans groupe.
+    pub group_rank: Option<f64>,
+    pub hidden_at: Option<i64>,
+    /// `show` ou `hide`.
+    pub external_visibility: String,
+    pub agent_trust: Option<String>,
+    /// `Repo.id` d'Orca.
+    pub orca_id: Option<String>,
+    /// `Project.id` d'Orca (`github:…`, `git:…`, `repo:…`).
+    pub orca_project_id: Option<String>,
+    pub imported_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// L'emplacement d'un projet sur un hôte (table `checkouts`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckoutRow {
+    pub id: String,
+    pub project_id: String,
+    pub host_id: String,
+    pub path: String,
+    pub setup_state: String,
+    pub setup_method: String,
+    pub base_ref: Option<String>,
+    pub worktree_root: Option<String>,
+    pub git_username: Option<String>,
+    pub hook_settings_json: String,
+    pub shown_external_paths_json: String,
+}
+
+/// Valeurs par défaut de la table : les colonnes JSON portent du JSON valide.
+impl Default for CheckoutRow {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            project_id: String::new(),
+            host_id: String::new(),
+            path: String::new(),
+            setup_state: "ready".to_owned(),
+            setup_method: String::new(),
+            base_ref: None,
+            worktree_root: None,
+            git_username: None,
+            hook_settings_json: "{}".to_owned(),
+            shown_external_paths_json: "[]".to_owned(),
+        }
+    }
+}
+
+/// Un espace de travail (table `workspaces`) : rattaché à un emplacement ou à un groupe, jamais aux
+/// deux.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceRow {
+    pub id: String,
+    pub checkout_id: Option<String>,
+    pub group_id: Option<String>,
+    pub path: String,
+    /// `main`, `worktree` ou `folder`.
+    pub kind: String,
+    pub instance_id: String,
+    /// `nyris`, `orca` ou `external`.
+    pub origin: String,
+    pub display_name: Option<String>,
+    pub display_name_pinned: bool,
+    pub comment: String,
+    pub pinned: bool,
+    pub unread: bool,
+    pub status: Option<String>,
+    pub manual_order: Option<f64>,
+    pub sort_order: i64,
+    pub last_activity_at: i64,
+    pub created_at: i64,
+    pub base_ref: Option<String>,
+    pub preserve_branch: bool,
+    pub parent_id: Option<String>,
+    pub parent_instance_id: Option<String>,
+    pub links_json: String,
+    /// Dossier disparu (git ne le liste plus).
+    pub gone_at: Option<i64>,
+    pub extra_json: String,
+    pub orca_id: Option<String>,
+    pub imported_at: Option<i64>,
+}
+
+/// Valeurs par défaut de la table : les colonnes JSON portent du JSON valide.
+impl Default for WorkspaceRow {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            checkout_id: None,
+            group_id: None,
+            path: String::new(),
+            kind: String::new(),
+            instance_id: String::new(),
+            origin: String::new(),
+            display_name: None,
+            display_name_pinned: false,
+            comment: String::new(),
+            pinned: false,
+            unread: false,
+            status: None,
+            manual_order: None,
+            sort_order: 0,
+            last_activity_at: 0,
+            created_at: 0,
+            base_ref: None,
+            preserve_branch: false,
+            parent_id: None,
+            parent_instance_id: None,
+            links_json: "[]".to_owned(),
+            gone_at: None,
+            extra_json: "{}".to_owned(),
+            orca_id: None,
+            imported_at: None,
+        }
+    }
+}
+
+// Colonnes de chaque table, `id` en tête ; l'ordre est celui des lectures (`from_row`) et des
+// paramètres des upserts.
+const GROUP_COLS: &[&str] = &[
+    "id",
+    "name",
+    "parent_group_id",
+    "path",
+    "created_from",
+    "rank",
+    "tab_order",
+    "collapsed",
+    "color",
+    "hook_settings_json",
+    "orca_id",
+    "imported_at",
+    "created_at",
+    "updated_at",
+];
+const PROJECT_COLS: &[&str] = &[
+    "id",
+    "name",
+    "kind",
+    "badge_color",
+    "icon_json",
+    "group_id",
+    "group_rank",
+    "hidden_at",
+    "external_visibility",
+    "agent_trust",
+    "orca_id",
+    "orca_project_id",
+    "imported_at",
+    "created_at",
+    "updated_at",
+];
+const CHECKOUT_COLS: &[&str] = &[
+    "id",
+    "project_id",
+    "host_id",
+    "path",
+    "setup_state",
+    "setup_method",
+    "base_ref",
+    "worktree_root",
+    "git_username",
+    "hook_settings_json",
+    "shown_external_paths_json",
+];
+const WORKSPACE_COLS: &[&str] = &[
+    "id",
+    "checkout_id",
+    "group_id",
+    "path",
+    "kind",
+    "instance_id",
+    "origin",
+    "display_name",
+    "display_name_pinned",
+    "comment",
+    "pinned",
+    "unread",
+    "status",
+    "manual_order",
+    "sort_order",
+    "last_activity_at",
+    "created_at",
+    "base_ref",
+    "preserve_branch",
+    "parent_id",
+    "parent_instance_id",
+    "links_json",
+    "gone_at",
+    "extra_json",
+    "orca_id",
+    "imported_at",
+];
+
+fn select_sql(table: &str, cols: &[&str]) -> String {
+    format!("SELECT {} FROM {table}", cols.join(", "))
+}
+
+fn upsert_sql(table: &str, cols: &[&str]) -> String {
+    let marks: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+    let set: Vec<String> = cols[1..]
+        .iter()
+        .map(|c| format!("{c} = excluded.{c}"))
+        .collect();
+    format!(
+        "INSERT INTO {table} ({}) VALUES ({}) ON CONFLICT(id) DO UPDATE SET {}",
+        cols.join(", "),
+        marks.join(", "),
+        set.join(", ")
+    )
+}
+
+fn group_from_row(r: &Row<'_>) -> rusqlite::Result<GroupRow> {
+    Ok(GroupRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        parent_group_id: r.get(2)?,
+        path: r.get(3)?,
+        created_from: r.get(4)?,
+        rank: r.get(5)?,
+        tab_order: r.get(6)?,
+        collapsed: r.get(7)?,
+        color: r.get(8)?,
+        hook_settings_json: r.get(9)?,
+        orca_id: r.get(10)?,
+        imported_at: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+    })
+}
+
+fn project_from_row(r: &Row<'_>) -> rusqlite::Result<ProjectRow> {
+    Ok(ProjectRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        kind: r.get(2)?,
+        badge_color: r.get(3)?,
+        icon_json: r.get(4)?,
+        group_id: r.get(5)?,
+        group_rank: r.get(6)?,
+        hidden_at: r.get(7)?,
+        external_visibility: r.get(8)?,
+        agent_trust: r.get(9)?,
+        orca_id: r.get(10)?,
+        orca_project_id: r.get(11)?,
+        imported_at: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+    })
+}
+
+fn checkout_from_row(r: &Row<'_>) -> rusqlite::Result<CheckoutRow> {
+    Ok(CheckoutRow {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        host_id: r.get(2)?,
+        path: r.get(3)?,
+        setup_state: r.get(4)?,
+        setup_method: r.get(5)?,
+        base_ref: r.get(6)?,
+        worktree_root: r.get(7)?,
+        git_username: r.get(8)?,
+        hook_settings_json: r.get(9)?,
+        shown_external_paths_json: r.get(10)?,
+    })
+}
+
+fn workspace_from_row(r: &Row<'_>) -> rusqlite::Result<WorkspaceRow> {
+    Ok(WorkspaceRow {
+        id: r.get(0)?,
+        checkout_id: r.get(1)?,
+        group_id: r.get(2)?,
+        path: r.get(3)?,
+        kind: r.get(4)?,
+        instance_id: r.get(5)?,
+        origin: r.get(6)?,
+        display_name: r.get(7)?,
+        display_name_pinned: r.get(8)?,
+        comment: r.get(9)?,
+        pinned: r.get(10)?,
+        unread: r.get(11)?,
+        status: r.get(12)?,
+        manual_order: r.get(13)?,
+        sort_order: r.get(14)?,
+        last_activity_at: r.get(15)?,
+        created_at: r.get(16)?,
+        base_ref: r.get(17)?,
+        preserve_branch: r.get(18)?,
+        parent_id: r.get(19)?,
+        parent_instance_id: r.get(20)?,
+        links_json: r.get(21)?,
+        gone_at: r.get(22)?,
+        extra_json: r.get(23)?,
+        orca_id: r.get(24)?,
+        imported_at: r.get(25)?,
+    })
+}
+
+impl Db {
+    fn all<T>(
+        &self,
+        table: &str,
+        cols: &[&str],
+        from_row: fn(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<Vec<T>> {
+        let sql = format!("{} ORDER BY rowid", select_sql(table, cols));
+        self.conn.prepare(&sql)?.query_map([], from_row)?.collect()
+    }
+
+    fn upsert(&self, table: &str, cols: &[&str], values: &[&dyn ToSql]) -> rusqlite::Result<()> {
+        debug_assert_eq!(cols.len(), values.len(), "{table}");
+        self.conn.execute(&upsert_sql(table, cols), values)?;
+        Ok(())
+    }
+
+    fn delete(&self, table: &str, id: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?;
+        Ok(())
+    }
+
+    pub fn groups(&self) -> rusqlite::Result<Vec<GroupRow>> {
+        self.all("project_groups", GROUP_COLS, group_from_row)
+    }
+
+    pub fn projects(&self) -> rusqlite::Result<Vec<ProjectRow>> {
+        self.all("projects", PROJECT_COLS, project_from_row)
+    }
+
+    pub fn checkouts(&self) -> rusqlite::Result<Vec<CheckoutRow>> {
+        self.all("checkouts", CHECKOUT_COLS, checkout_from_row)
+    }
+
+    /// Tous les espaces, disparus (`gone_at`) compris.
+    pub fn workspaces(&self) -> rusqlite::Result<Vec<WorkspaceRow>> {
+        self.all("workspaces", WORKSPACE_COLS, workspace_from_row)
+    }
+
+    pub fn workspace(&self, id: &str) -> rusqlite::Result<Option<WorkspaceRow>> {
+        let sql = format!("{} WHERE id = ?1", select_sql("workspaces", WORKSPACE_COLS));
+        self.conn
+            .query_row(&sql, [id], workspace_from_row)
+            .optional()
+    }
+
+    pub fn group_upsert(&self, g: &GroupRow) -> rusqlite::Result<()> {
+        self.upsert(
+            "project_groups",
+            GROUP_COLS,
+            params![
+                g.id,
+                g.name,
+                g.parent_group_id,
+                g.path,
+                g.created_from,
+                g.rank,
+                g.tab_order,
+                g.collapsed,
+                g.color,
+                g.hook_settings_json,
+                g.orca_id,
+                g.imported_at,
+                g.created_at,
+                g.updated_at,
+            ],
+        )
+    }
+
+    pub fn project_upsert(&self, p: &ProjectRow) -> rusqlite::Result<()> {
+        self.upsert(
+            "projects",
+            PROJECT_COLS,
+            params![
+                p.id,
+                p.name,
+                p.kind,
+                p.badge_color,
+                p.icon_json,
+                p.group_id,
+                p.group_rank,
+                p.hidden_at,
+                p.external_visibility,
+                p.agent_trust,
+                p.orca_id,
+                p.orca_project_id,
+                p.imported_at,
+                p.created_at,
+                p.updated_at,
+            ],
+        )
+    }
+
+    pub fn checkout_upsert(&self, c: &CheckoutRow) -> rusqlite::Result<()> {
+        self.upsert(
+            "checkouts",
+            CHECKOUT_COLS,
+            params![
+                c.id,
+                c.project_id,
+                c.host_id,
+                c.path,
+                c.setup_state,
+                c.setup_method,
+                c.base_ref,
+                c.worktree_root,
+                c.git_username,
+                c.hook_settings_json,
+                c.shown_external_paths_json,
+            ],
+        )
+    }
+
+    pub fn workspace_upsert(&self, w: &WorkspaceRow) -> rusqlite::Result<()> {
+        self.upsert(
+            "workspaces",
+            WORKSPACE_COLS,
+            params![
+                w.id,
+                w.checkout_id,
+                w.group_id,
+                w.path,
+                w.kind,
+                w.instance_id,
+                w.origin,
+                w.display_name,
+                w.display_name_pinned,
+                w.comment,
+                w.pinned,
+                w.unread,
+                w.status,
+                w.manual_order,
+                w.sort_order,
+                w.last_activity_at,
+                w.created_at,
+                w.base_ref,
+                w.preserve_branch,
+                w.parent_id,
+                w.parent_instance_id,
+                w.links_json,
+                w.gone_at,
+                w.extra_json,
+                w.orca_id,
+                w.imported_at,
+            ],
+        )
+    }
+
+    /// Ses sous-groupes et ses projets reviennent à la racine ; ses espaces dossiers partent avec lui.
+    pub fn group_delete(&self, id: &str) -> rusqlite::Result<()> {
+        self.delete("project_groups", id)
+    }
+
+    /// Ses emplacements et leurs espaces partent avec lui.
+    pub fn project_delete(&self, id: &str) -> rusqlite::Result<()> {
+        self.delete("projects", id)
+    }
+
+    /// Ses enfants (`parent_id`) deviennent orphelins.
+    pub fn workspace_delete(&self, id: &str) -> rusqlite::Result<()> {
+        self.delete("workspaces", id)
+    }
+}
