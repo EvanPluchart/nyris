@@ -40,7 +40,8 @@ actions!(
         RenamePane,
         ClearPaneTitle,
         OpenQuickCommands,
-        ImportTerminalConfig
+        ImportTerminalConfig,
+        ToggleFloatingTerminal
     ]
 );
 
@@ -276,6 +277,12 @@ pub fn commands() -> Vec<CommandInfo> {
             "Terminal",
             &["ghostty", "kitty", "warp", "thème"],
         ),
+        command(
+            ToggleFloatingTerminal,
+            "Terminal flottant",
+            "Terminal",
+            &["flottant", "afficher", "masquer", "floating"],
+        ),
     ]
 }
 
@@ -307,9 +314,9 @@ mod tests {
             );
         }
         // Six commandes de panneaux, dix de presse-papiers, de sélection, d'écran et de police, trois
-        // de recherche, deux de titre, une de commandes rapides, une d'import.
+        // de recherche, deux de titre, une de commandes rapides, une d'import, une de terminal flottant.
         let terminal = list.iter().filter(|c| c.category == "Terminal").count();
-        assert_eq!(terminal, 23);
+        assert_eq!(terminal, 24);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

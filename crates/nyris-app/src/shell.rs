@@ -10,6 +10,7 @@ use gpui::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::sidebar::{Sidebar, SidebarCollapsible, SidebarGroup, SidebarItem};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
@@ -27,15 +28,18 @@ use crate::commands::{
     FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, ImportTerminalConfig,
     NewTerminal, OpenPalette, OpenQuickCommands, OpenSettings, RenamePane, RetryDaemon, SplitDown,
     SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
-    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleSidebar,
+    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleFloatingTerminal,
+    ToggleSidebar,
 };
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive, status_label};
+use crate::floating::Floating;
 use crate::gpui_tokio::Tokio;
 use crate::keymap::shortcut_text;
+use crate::menus::show_toast;
 use crate::palette::open_palette;
 use crate::regions::Region;
-use crate::terminal::view::TerminalView;
-use crate::workspace::Workspace;
+use crate::terminal::view::offline_hint;
+use crate::workspace::{Emptied, Workspace};
 
 /// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -109,10 +113,12 @@ pub struct Shell {
     regions: [FocusHandle; 3],
     sidebar_open: bool,
     pub(crate) workspace: Entity<Workspace>,
+    /// Terminal flottant, par-dessus la zone principale ; caché au lancement.
+    pub(crate) floating: Entity<Floating>,
     was_empty: bool,
     /// Titre posé sur la fenêtre, pour ne le reposer qu'à un changement.
     window_title: String,
-    _observe: gpui::Subscription,
+    _observe: [gpui::Subscription; 2],
 }
 
 impl Shell {
@@ -132,11 +138,14 @@ impl Shell {
         let this = cx.entity_id();
         window.on_next_frame(move |_, cx| cx.notify(this));
         let workspace = cx.new(|_| Workspace::new());
+        let floating = cx.new(Floating::new);
         // Dernier panneau fermé : le focus, qui y était, revient à la racine (où vivent les
-        // raccourcis), sauf s'il est ailleurs (barre de gauche, barre d'état, dialogue).
+        // raccourcis), sauf s'il est ailleurs (barre de gauche, barre d'état, dialogue, terminal
+        // flottant).
         let observe = cx.observe_in(&workspace, window, |shell, ws, window, cx| {
             let empty = ws.read(cx).is_empty();
             let elsewhere = window.has_active_dialog(cx)
+                || shell.floating_ws(cx).read(cx).contains_focus(window, cx)
                 || [Region::Sidebar, Region::StatusBar]
                     .into_iter()
                     .any(|r| shell.region(r).contains_focused(window, cx));
@@ -146,6 +155,12 @@ impl Shell {
             shell.was_empty = empty;
             cx.notify();
         });
+        // Dernier panneau du flottant fermé : il se cache.
+        let emptied = cx.subscribe_in(
+            &floating.read(cx).workspace.clone(),
+            window,
+            |shell, _, _: &Emptied, window, cx| shell.hide_floating(window, cx),
+        );
         Self {
             paths,
             daemon: DaemonState::Connecting,
@@ -158,9 +173,66 @@ impl Shell {
             regions: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             sidebar_open: true,
             workspace,
+            floating,
             was_empty: true,
             window_title: String::new(),
-            _observe: observe,
+            _observe: [observe, emptied],
+        }
+    }
+
+    pub(crate) fn floating_ws(&self, cx: &App) -> Entity<Workspace> {
+        self.floating.read(cx).workspace.clone()
+    }
+
+    /// ⌘⌥A : le terminal flottant paraît (relu, rattaché, focalisé) ou se cache.
+    fn toggle_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.floating.read(cx).visible {
+            self.hide_floating(window, cx);
+            return;
+        }
+        let Some(conn) = self.workspace.read(cx).connection() else {
+            offline_hint(cx);
+            return;
+        };
+        // Un ancien démon lirait et écrirait la disposition principale à sa place.
+        if !conn.supports(nyris_protocol::CAP_LAYOUT_NAMED) {
+            struct FloatingUnavailable;
+            show_toast(
+                Notification::warning("Terminal flottant indisponible : redémarrez le démon")
+                    .id::<FloatingUnavailable>(),
+                cx,
+            );
+            return;
+        }
+        self.floating.update(cx, |f, cx| f.show(window, cx));
+        cx.notify();
+    }
+
+    /// Le flottant se cache (vues lâchées) ; le focus qui y était (ou dans son panneau qui vient de
+    /// se fermer) revient à la zone principale. Ailleurs (régions, dialogue), il reste.
+    fn hide_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.floating.read(cx).visible {
+            return;
+        }
+        let elsewhere = window.has_active_dialog(cx)
+            || Region::ALL
+                .into_iter()
+                .any(|r| self.region(r).contains_focused(window, cx));
+        if !elsewhere
+            && !self
+                .workspace
+                .update(cx, |ws, cx| ws.focus_active(window, cx))
+        {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.floating.update(cx, |f, cx| f.hide(cx));
+        cx.notify();
+    }
+
+    /// Réglages du terminal changés (police, import) : les panneaux des deux espaces les reprennent.
+    pub(crate) fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for ws in [self.workspace.clone(), self.floating_ws(cx)] {
+            ws.update(cx, |ws, cx| ws.reload_settings(window, cx));
         }
     }
 
@@ -314,66 +386,40 @@ impl Shell {
         });
     }
 
-    /// Nouveau terminal (« Nouveau terminal » : à droite, comme « Scinder à droite »).
-    fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace
-            .update(cx, |ws, cx| ws.new_terminal(axis, window, cx));
-    }
-
-    /// `f` sur le panneau actif ; rien sans panneau.
-    fn on_active(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut TerminalView, &mut Window, &mut Context<TerminalView>),
-    ) {
-        if let Some(view) = self.workspace.read(cx).active_view() {
-            view.update(cx, |v, cx| f(v, window, cx));
-        }
-    }
-
-    /// `f` sur le panneau actif, seulement si c'est sa propre vue qui a le focus : un champ du panneau
-    /// (sous le contexte `Terminal`) garde ses touches, la copie, le collage et la sélection ne
-    /// visent pas le shell à sa place.
-    fn on_focused(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut TerminalView, &mut Context<TerminalView>),
-    ) {
-        if let Some(view) = self.workspace.read(cx).active_view()
-            && view.read(cx).focus_handle().is_focused(window)
-        {
-            view.update(cx, f);
-        }
-    }
-
+    /// Taille de police (enregistrée par la principale), reprise par les panneaux des deux espaces.
     fn font_size(&mut self, step: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace
             .update(cx, |ws, cx| ws.change_font_size(step, window, cx));
+        self.floating_ws(cx)
+            .update(cx, |ws, cx| ws.reload_settings(window, cx));
     }
 
-    /// Import d'un autre terminal : une fois appliqué, les panneaux reprennent leurs réglages.
+    /// Import d'un autre terminal : une fois appliqué, les panneaux (principale et flottant)
+    /// reprennent leurs réglages.
     fn import_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ws = self.workspace.downgrade();
+        let shell = cx.weak_entity();
         crate::terminal::import::preview::open(
             self.paths.terminal_themes_dir(),
             move |window, cx| {
-                ws.update(cx, |ws, cx| ws.reload_settings(window, cx)).ok();
+                shell
+                    .update(cx, |shell, cx| shell.reload_settings(window, cx))
+                    .ok();
             },
             window,
             cx,
         );
     }
 
-    /// Un événement relayé ; rend le chargement qu'il lance, que la boucle attend.
+    /// Un événement relayé, aux deux espaces de travail ; rend les chargements qu'il lance, que la
+    /// boucle attend.
     fn pumped(
         &mut self,
         pumped: Pumped,
         conn: &Arc<Connection>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Task<()>> {
+    ) -> Vec<Task<()>> {
+        let spaces = [self.workspace.clone(), self.floating_ws(cx)];
         match pumped {
             Pumped::Event(v1::Event {
                 kind: Some(v1::event::Kind::PtyHostState(state)),
@@ -381,16 +427,20 @@ impl Shell {
                 if set_pty_host_alive(&mut self.daemon, state.alive) {
                     cx.notify();
                 }
-                None
+                Vec::new()
             }
-            Pumped::Event(event) => self
-                .workspace
-                .update(cx, |ws, cx| ws.on_event(event, window, cx)),
+            Pumped::Event(event) => spaces
+                .iter()
+                .filter_map(|ws| ws.update(cx, |ws, cx| ws.on_event(event.clone(), window, cx)))
+                .collect(),
             Pumped::Resync => {
-                let load = self.workspace.update(cx, |ws, cx| ws.resync(window, cx));
+                let loads: Vec<Task<()>> = spaces
+                    .iter()
+                    .map(|ws| ws.update(cx, |ws, cx| ws.resync(window, cx)))
+                    .collect();
                 let conn = conn.clone();
                 let status = Tokio::spawn(cx, async move { conn.status().await });
-                Some(cx.spawn(async move |this, cx| {
+                vec![cx.spawn(async move |this, cx| {
                     match status.await {
                         Ok(Ok(status)) => {
                             this.update(cx, |shell, cx| {
@@ -402,10 +452,36 @@ impl Shell {
                         Ok(Err(e)) => tracing::warn!("état du démon : {e}"),
                         Err(e) => tracing::warn!("état du démon : {e}"),
                     }
-                    load.await;
-                }))
+                    for load in loads {
+                        load.await;
+                    }
+                })]
             }
         }
+    }
+
+    /// Connexion faite : la principale et le flottant s'y rattachent ; le flottant seulement si le
+    /// démon connaît les dispositions nommées, sinon il se cache (un ancien démon écrirait la
+    /// principale à sa place).
+    fn connected(
+        &mut self,
+        conn: Arc<Connection>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Task<()>> {
+        let mut loads = vec![
+            self.workspace
+                .update(cx, |ws, cx| ws.connected(conn.clone(), focus, window, cx)),
+        ];
+        let floating = self.floating_ws(cx);
+        if conn.supports(nyris_protocol::CAP_LAYOUT_NAMED) {
+            loads.push(floating.update(cx, |ws, cx| ws.connected(conn, false, window, cx)));
+        } else {
+            self.hide_floating(window, cx);
+            floating.update(cx, |ws, cx| ws.disconnected(cx));
+        }
+        loads
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -481,23 +557,20 @@ async fn run_connection(
             }
         }
     });
-    let load = this.update_in(cx, |shell, window, cx| {
-        let conn = conn.clone();
-        shell
-            .workspace
-            .update(cx, |ws, cx| ws.connected(conn, focus, window, cx))
+    let loads = this.update_in(cx, |shell, window, cx| {
+        shell.connected(conn.clone(), focus, window, cx)
     });
-    if let Ok(load) = load {
+    for load in loads.unwrap_or_default() {
         load.await;
     }
     // Fin du relais (l'émetteur part avec la tâche Tokio) : la connexion est fermée.
     while let Some(pumped) = rx.recv().await {
-        let Ok(load) = this.update_in(cx, |shell, window, cx| {
+        let Ok(loads) = this.update_in(cx, |shell, window, cx| {
             shell.pumped(pumped, &conn, window, cx)
         }) else {
             return;
         };
-        if let Some(load) = load {
+        for load in loads {
             load.await;
         }
     }
@@ -517,7 +590,9 @@ async fn run_connection(
         }
     };
     this.update_in(cx, |shell, window, cx| {
-        shell.workspace.update(cx, |ws, cx| ws.disconnected(cx));
+        for ws in [shell.workspace.clone(), shell.floating_ws(cx)] {
+            ws.update(cx, |ws, cx| ws.disconnected(cx));
+        }
         shell.stable = Task::ready(());
         shell.reconnecting = reconnect;
         if reconnect {
@@ -543,9 +618,13 @@ impl Render for Shell {
             self.window_title = title.clone();
         }
         let empty = self.workspace.read(cx).is_empty();
-        // Les actions vont sur la racine : le dispatch ne suit que le chemin vers le focus.
-        v_flex()
-            .size_full()
+        let floating = self.floating.read(cx).visible;
+        // Les actions vont sur la racine : le dispatch ne suit que le chemin vers le focus. Celles
+        // des panneaux visent la principale ; le flottant pose les siennes sur sa propre racine, qui
+        // les reçoit d'abord quand le focus est chez lui.
+        let root = pane_actions(v_flex(), &self.workspace);
+        root.size_full()
+            .relative()
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|shell, _: &RetryDaemon, window, cx| shell.retry(window, cx)))
@@ -561,62 +640,11 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &FocusPrevRegion, window, cx| {
                 shell.cycle_region(false, window, cx)
             }))
-            .on_action(cx.listener(|s, _: &NewTerminal, w, cx| s.split(Axis::H, w, cx)))
-            .on_action(cx.listener(|s, _: &SplitRight, w, cx| s.split(Axis::H, w, cx)))
-            .on_action(cx.listener(|s, _: &SplitDown, w, cx| s.split(Axis::V, w, cx)))
-            .on_action(cx.listener(|s, _: &ClosePane, w, cx| {
-                s.workspace.update(cx, |ws, cx| ws.close_active(w, cx))
-            }))
-            .on_action(cx.listener(|s, _: &FocusNextPane, w, cx| {
-                s.workspace.update(cx, |ws, cx| ws.focus_pane(true, w, cx))
-            }))
-            .on_action(cx.listener(|s, _: &FocusPrevPane, w, cx| {
-                s.workspace.update(cx, |ws, cx| ws.focus_pane(false, w, cx))
-            }))
-            .on_action(
-                cx.listener(|s, _: &TerminalCopy, w, cx| s.on_focused(w, cx, |v, cx| v.copy(cx))),
-            )
-            .on_action(
-                cx.listener(|s, _: &TerminalPaste, w, cx| s.on_focused(w, cx, |v, cx| v.paste(cx))),
-            )
-            .on_action(cx.listener(|s, _: &TerminalSelectAll, w, cx| {
-                s.on_focused(w, cx, |v, cx| v.select_all(cx))
-            }))
-            .on_action(cx.listener(|s, _: &TerminalSelectMode, w, cx| {
-                s.on_focused(w, cx, |v, cx| v.select_mode(cx))
-            }))
-            .on_action(cx.listener(|s, _: &TerminalClear, w, cx| {
-                s.on_active(w, cx, |v, _, cx| v.clear(false, cx))
-            }))
-            .on_action(cx.listener(|s, _: &TerminalReset, w, cx| {
-                s.on_active(w, cx, |v, _, cx| v.clear(true, cx))
-            }))
-            // Recherche : jamais vers le shell, depuis le terminal, son champ ou la palette.
-            .on_action(cx.listener(|s, _: &TerminalFind, w, cx| {
-                s.on_active(w, cx, |v, w, cx| v.open_search(w, cx))
-            }))
-            .on_action(cx.listener(|s, _: &TerminalFindNext, w, cx| {
-                s.on_active(w, cx, |v, _, cx| v.find_step(true, cx))
-            }))
-            .on_action(cx.listener(|s, _: &TerminalFindPrevious, w, cx| {
-                s.on_active(w, cx, |v, _, cx| v.find_step(false, cx))
-            }))
-            .on_action(cx.listener(|s, _: &CopyTerminalContext, _, cx| {
-                s.workspace.update(cx, |ws, cx| ws.copy_context(cx))
-            }))
-            .on_action(cx.listener(|s, _: &RenamePane, w, cx| {
-                s.workspace.update(cx, |ws, cx| ws.rename_active(w, cx))
-            }))
-            .on_action(cx.listener(|s, _: &ClearPaneTitle, _, cx| {
-                s.workspace.update(cx, |ws, cx| ws.clear_active_title(cx))
-            }))
-            .on_action(cx.listener(|s, _: &OpenQuickCommands, w, cx| {
-                s.on_active(w, cx, |v, w, cx| v.open_quick_commands(w, cx))
-            }))
             .on_action(cx.listener(|s, _: &FontSizeIncrease, w, cx| s.font_size(Some(1.), w, cx)))
             .on_action(cx.listener(|s, _: &FontSizeDecrease, w, cx| s.font_size(Some(-1.), w, cx)))
             .on_action(cx.listener(|s, _: &FontSizeReset, w, cx| s.font_size(None, w, cx)))
             .on_action(cx.listener(|s, _: &ImportTerminalConfig, w, cx| s.import_config(w, cx)))
+            .on_action(cx.listener(|s, _: &ToggleFloatingTerminal, w, cx| s.toggle_floating(w, cx)))
             .child(title_bar(&hints, &title, cx))
             .child(
                 h_flex()
@@ -642,7 +670,63 @@ impl Render for Shell {
                 region(self.region(Region::StatusBar), "Barre d'état", window, cx)
                     .child(self.status_bar(cx)),
             )
+            // Dernier enfant de la racine : peint par-dessus, et les actions qu'il ne prend pas
+            // remontent à la coquille.
+            .when(floating, |root| root.child(self.floating.clone()))
     }
+}
+
+/// Actions des panneaux de terminal, vers `ws`. Posées sur la racine de la coquille (principale) et
+/// sur celle du terminal flottant : le dispatch remonte depuis le focus, le premier espace rencontré
+/// est celui qui a le focus.
+pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<Workspace>) -> E {
+    fn on<A: gpui::Action, E: InteractiveElement>(
+        el: E,
+        ws: &Entity<Workspace>,
+        f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    ) -> E {
+        let ws = ws.clone();
+        el.on_action(move |_: &A, window, cx| ws.update(cx, |ws, cx| f(ws, window, cx)))
+    }
+    // « Nouveau terminal » : à droite, comme « Scinder à droite ».
+    let el = on::<NewTerminal, _>(el, ws, |ws, w, cx| ws.new_terminal(Axis::H, w, cx));
+    let el = on::<SplitRight, _>(el, ws, |ws, w, cx| ws.new_terminal(Axis::H, w, cx));
+    let el = on::<SplitDown, _>(el, ws, |ws, w, cx| ws.new_terminal(Axis::V, w, cx));
+    let el = on::<ClosePane, _>(el, ws, |ws, w, cx| ws.close_active(w, cx));
+    let el = on::<FocusNextPane, _>(el, ws, |ws, w, cx| ws.focus_pane(true, w, cx));
+    let el = on::<FocusPrevPane, _>(el, ws, |ws, w, cx| ws.focus_pane(false, w, cx));
+    let el = on::<TerminalCopy, _>(el, ws, |ws, w, cx| ws.on_focused(w, cx, |v, cx| v.copy(cx)));
+    let el = on::<TerminalPaste, _>(el, ws, |ws, w, cx| {
+        ws.on_focused(w, cx, |v, cx| v.paste(cx))
+    });
+    let el = on::<TerminalSelectAll, _>(el, ws, |ws, w, cx| {
+        ws.on_focused(w, cx, |v, cx| v.select_all(cx))
+    });
+    let el = on::<TerminalSelectMode, _>(el, ws, |ws, w, cx| {
+        ws.on_focused(w, cx, |v, cx| v.select_mode(cx))
+    });
+    let el = on::<TerminalClear, _>(el, ws, |ws, w, cx| {
+        ws.on_active(w, cx, |v, _, cx| v.clear(false, cx))
+    });
+    let el = on::<TerminalReset, _>(el, ws, |ws, w, cx| {
+        ws.on_active(w, cx, |v, _, cx| v.clear(true, cx))
+    });
+    // Recherche : jamais vers le shell, depuis le terminal, son champ ou la palette.
+    let el = on::<TerminalFind, _>(el, ws, |ws, w, cx| {
+        ws.on_active(w, cx, |v, w, cx| v.open_search(w, cx))
+    });
+    let el = on::<TerminalFindNext, _>(el, ws, |ws, w, cx| {
+        ws.on_active(w, cx, |v, _, cx| v.find_step(true, cx))
+    });
+    let el = on::<TerminalFindPrevious, _>(el, ws, |ws, w, cx| {
+        ws.on_active(w, cx, |v, _, cx| v.find_step(false, cx))
+    });
+    let el = on::<CopyTerminalContext, _>(el, ws, |ws, _, cx| ws.copy_context(cx));
+    let el = on::<RenamePane, _>(el, ws, |ws, w, cx| ws.rename_active(w, cx));
+    let el = on::<ClearPaneTitle, _>(el, ws, |ws, _, cx| ws.clear_active_title(cx));
+    on::<OpenQuickCommands, _>(el, ws, |ws, w, cx| {
+        ws.on_active(w, cx, |v, w, cx| v.open_quick_commands(w, cx))
+    })
 }
 
 /// Conteneur d'une région F6 : focusable, nommé, anneau de focus ambre (`ring`) au clavier et
@@ -817,6 +901,7 @@ mod tests {
     use crate::menus::AppSettings;
     use crate::settings::Settings;
     use crate::terminal::link::{Inbound, Outbound};
+    use crate::terminal::view::TerminalView;
     use nyris_runtime::client::TerminalUpdate;
 
     /// La vraie coquille, sans `connect` (qui démarrerait le démon), dans une fenêtre à `Root`.
@@ -1490,6 +1575,178 @@ mod tests {
         frame(cx);
         assert_eq!(search_text(&a, cx), None, "la palette vise b");
         assert_eq!(search_text(&b, cx).as_deref(), Some("c"));
+    }
+
+    /// Le flottant montré sans démon, sur les panneaux `json` (liens factices) ; son espace de
+    /// travail et les bouts des liens.
+    fn offline_floating(
+        shell: &Entity<Shell>,
+        json: &str,
+        cx: &mut VisualTestContext,
+    ) -> (
+        Entity<Workspace>,
+        std::collections::HashMap<String, crate::workspace::TestLinkEnds>,
+    ) {
+        let tree = nyris_runtime::layout::parse(json).unwrap().unwrap();
+        let floating = shell.read_with(cx, |s, _| s.floating.clone());
+        let ws = floating.read_with(cx, |f, _| f.workspace.clone());
+        let ends = cx.update(|window, cx| {
+            window.activate_window();
+            floating.update(cx, |f, cx| {
+                f.visible = true;
+                cx.notify();
+            });
+            ws.update(cx, |ws, cx| ws.show_offline(tree, window, cx))
+        });
+        frame(cx);
+        (ws, ends)
+    }
+
+    fn active_id(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+        ws.read_with(cx, |ws, cx| {
+            ws.active_view().unwrap().read(cx).terminal_id.clone()
+        })
+    }
+
+    fn pane_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<TerminalView> {
+        ws.read_with(cx, |ws, _| ws.active_view().unwrap())
+    }
+
+    /// Raccourci du terminal flottant sur cet OS.
+    fn floating_key() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "cmd-alt-a"
+        } else {
+            "ctrl-alt-a"
+        }
+    }
+
+    /// Commandes des panneaux : vers l'espace de travail qui a le focus, flottant ou principal,
+    /// jamais l'autre.
+    #[gpui::test]
+    fn commands_target_focused_workspace(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let two = nyris_runtime::layout::parse(
+            r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        cx.update(|window, cx| {
+            window.activate_window();
+            main.update(cx, |ws, cx| {
+                ws.show_offline(two, window, cx);
+            });
+        });
+        let (floating, _ends) = offline_floating(
+            &shell,
+            r#"{"split":"v","children":[{"terminal":"f"},{"terminal":"g","active":true}]}"#,
+            cx,
+        );
+        assert!(
+            cx.debug_bounds("floating-terminal").is_some(),
+            "panneau peint"
+        );
+        cx.update(|window, cx| floating.update(cx, |ws, cx| ws.focus_active(window, cx)));
+        frame(cx);
+        cx.dispatch_action(FocusNextPane);
+        frame(cx);
+        assert_eq!(active_id(&floating, cx), "f");
+        assert_eq!(active_id(&main, cx), "b", "la principale n'a pas bougé");
+        // La recherche s'ouvre dans le panneau actif du flottant.
+        cx.dispatch_action(TerminalFind);
+        frame(cx);
+        let (f, b) = (pane_view(&floating, cx), pane_view(&main, cx));
+        assert!(search_text(&f, cx).is_some(), "recherche du flottant");
+        assert_eq!(search_text(&b, cx), None);
+        // Focus à la principale : les mêmes commandes la visent.
+        cx.update(|window, cx| main.update(cx, |ws, cx| ws.focus_active(window, cx)));
+        frame(cx);
+        cx.dispatch_action(FocusNextPane);
+        frame(cx);
+        assert_eq!(active_id(&main, cx), "a");
+        assert_eq!(active_id(&floating, cx), "f");
+        cx.dispatch_action(TerminalFind);
+        frame(cx);
+        let a = pane_view(&main, cx);
+        assert!(search_text(&a, cx).is_some(), "recherche de la principale");
+        // La palette commande depuis le panneau du flottant qui avait le focus.
+        cx.update(|window, cx| floating.update(cx, |ws, cx| ws.focus_active(window, cx)));
+        frame(cx);
+        cx.simulate_keystrokes(&app_key("k"));
+        frame(cx);
+        cx.simulate_input("Panneau suivant");
+        frame(cx);
+        cx.simulate_keystrokes("enter");
+        frame(cx);
+        assert_eq!(active_id(&floating, cx), "g", "la palette vise le flottant");
+        assert_eq!(active_id(&main, cx), "a");
+    }
+
+    /// Démon sans dispositions nommées (`CAP_LAYOUT_NAMED`) : ⌘⌥A depuis un terminal affiche
+    /// « Terminal flottant indisponible : redémarrez le démon » et ne crée rien ; rien n'atteint
+    /// le shell.
+    #[gpui::test]
+    fn floating_disabled_on_old_daemon(cx: &mut TestAppContext) {
+        cx.update(crate::gpui_tokio::init);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let conn =
+            cx.update(|cx| Tokio::handle(cx))
+                .block_on(crate::workspace::close_tests::fake_daemon(
+                    paths,
+                    Default::default(),
+                ));
+        assert!(!conn.supports(nyris_protocol::CAP_LAYOUT_NAMED));
+        let (shell, cx) = setup(cx, "[]");
+        let (_, mut ends) = offline_pane(&shell, &[], cx);
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        main.update(cx, |ws, _| ws.set_connection(Arc::new(conn)));
+        cx.simulate_keystrokes(floating_key());
+        frame(cx);
+        let floating = shell.read_with(cx, |s, _| s.floating.clone());
+        assert!(!floating.read_with(cx, |f, _| f.visible), "panneau caché");
+        let ws = floating.read_with(cx, |f, _| f.workspace.clone());
+        assert!(ws.read_with(cx, |ws, _| ws.is_empty()), "rien de créé");
+        assert!(cx.debug_bounds("floating-terminal").is_none());
+        cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1, "un avis"));
+        assert!(inputs(&mut ends).is_empty(), "rien au shell");
+    }
+
+    /// Police changée depuis la principale (et import appliqué, même chemin) : les panneaux du
+    /// flottant reprennent leurs réglages et renvoient une grille plus étroite.
+    #[gpui::test]
+    fn settings_reload_reaches_floating(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        offline_pane(&shell, &[], cx);
+        let (_, mut ends) = offline_floating(&shell, r#"{"terminal":"f","active":true}"#, cx);
+        let mut f = ends.remove("f").unwrap();
+        let mut resize = |cx: &mut VisualTestContext| {
+            frame(cx);
+            cx.executor().advance_clock(Duration::from_millis(60));
+            frame(cx);
+            let sizes: Vec<(u16, u16)> = sent(&mut f)
+                .into_iter()
+                .filter_map(|m| match m {
+                    Outbound::Resize(c, r) => Some((c, r)),
+                    _ => None,
+                })
+                .collect();
+            sizes.last().copied()
+        };
+        let at_14 = resize(cx).expect("taille du panneau flottant");
+        cx.dispatch_action(FontSizeIncrease);
+        let at_15 = resize(cx).expect("un Resize suit le changement de police");
+        assert!(at_15.0 < at_14.0, "{at_15:?} après {at_14:?}");
+        // Import appliqué : `Shell::reload_settings`, le rappel de l'aperçu.
+        cx.update(|_, cx| {
+            cx.global_mut::<AppSettings>()
+                .settings
+                .set_terminal_font_size(Some(20.))
+        });
+        cx.update(|window, cx| shell.update(cx, |s, cx| s.reload_settings(window, cx)));
+        let at_20 = resize(cx).expect("un Resize suit l'import");
+        assert!(at_20.0 < at_15.0, "{at_20:?} après {at_15:?}");
     }
 
     /// Effacer et réinitialiser partent à leur place parmi les frappes ; sans démon, un avis et
