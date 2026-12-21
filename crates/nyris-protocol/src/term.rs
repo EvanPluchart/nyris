@@ -112,15 +112,25 @@ pub fn cells(row: &v1::Row) -> Vec<Cell<'_>> {
 
 /// Lignes logiques : rangées `wrapped` recollées à la suivante (leurs cellules vides de fin, omises,
 /// rendues en espaces jusqu'à `cols`), espacements sautés, blancs de fin coupés.
+// Sans `logical_lines_with_cols` : appelée sur le thread de l'émulateur à chaque commande finie, elle ne
+// paie pas la place des cellules.
 pub fn logical_lines(rows: &[v1::Row], cols: usize) -> Vec<String> {
-    logical_lines_with_cols(rows, cols)
-        .into_iter()
-        .map(|line| {
-            let mut text = line.text;
-            text.truncate(text.trim_end().len());
-            text
-        })
-        .collect()
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for row in rows {
+        let cells = cells(row);
+        line.extend(cells.iter().filter(|c| c.width > 0).map(|c| c.text));
+        if row.wrapped {
+            line.extend(std::iter::repeat_n(' ', cols.saturating_sub(cells.len())));
+        } else {
+            lines.push(line.trim_end().to_owned());
+            line.clear();
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line.trim_end().to_owned());
+    }
+    lines
 }
 
 /// Ligne logique et la place, dans la grille, de chaque cellule de son texte.

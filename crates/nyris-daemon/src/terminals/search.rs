@@ -11,10 +11,11 @@ use regex::{Regex, RegexBuilder};
 
 /// Correspondances au plus par recherche (`max` 0, ou plus grand).
 const MAX_MATCHES: usize = 1000;
-/// Rangées d'historique lues au plus, les plus récentes.
+/// Rangées d'historique lues au plus, les plus récentes : tout l'historique par défaut
+/// (`DEFAULT_SCROLLBACK`), environ 30 ms au pire en release (200 colonnes pleines d'accents combinants).
 // ponytail: au-delà (historique jusqu'à 100 000 lignes), le début n'est pas cherché et `truncated` le dit ;
 // une recherche par tranches entre deux blocs d'octets si l'on veut tout l'historique.
-pub(super) const MAX_ROWS: usize = 10_000;
+pub(super) const MAX_ROWS: usize = 5_000;
 
 /// Recherche compilée, prête pour le thread de l'émulateur.
 pub(super) struct Query {
