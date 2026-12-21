@@ -4,6 +4,8 @@
 use std::io::{self, Write};
 use std::path::Path;
 
+use gpui::App;
+use gpui_kit::component::notification::Notification;
 use nyris_ui::ThemeChoice;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -63,7 +65,7 @@ impl Default for TerminalSettings {
 impl Settings {
     /// Réglages du terminal. Une valeur invalide garde le défaut et ajoute un avertissement (en
     /// français, nommant la clé) ; le reste du fichier reste valide. Les nombres hors bornes sont
-    /// ramenés dans leurs bornes.
+    /// ramenés dans leurs bornes, avec un avertissement (`bounded`, pour toute clé bornée).
     pub fn terminal(&self) -> (TerminalSettings, Vec<String>) {
         let mut out = TerminalSettings::default();
         let mut warnings = Vec::new();
@@ -85,6 +87,18 @@ impl Settings {
             }
         };
         let number = |v: &Value| v.as_f64().map(|n| n as f32);
+        // Nombre ramené à `lo..=hi` ; hors bornes, l'utilisateur l'apprend.
+        let mut clamped = Vec::new();
+        let mut bounded = |key: &str, v: &Value, lo: f32, hi: f32| -> Option<f32> {
+            let n = number(v)?;
+            let used = n.clamp(lo, hi);
+            if used != n {
+                clamped.push(format!(
+                    "terminal.{key} = {v} hors bornes ({lo}–{hi}) : {used} utilisé"
+                ));
+            }
+            Some(used)
+        };
         read("font_family", &mut |v| match v {
             Value::Null => true,
             Value::String(s) if !s.trim().is_empty() => {
@@ -94,13 +108,13 @@ impl Settings {
             _ => false,
         });
         read("font_size", &mut |v| {
-            number(v)
-                .map(|n| out.font_size = n.clamp(6.0, 72.0))
+            bounded("font_size", v, 6.0, 72.0)
+                .map(|n| out.font_size = n)
                 .is_some()
         });
         read("line_height", &mut |v| {
-            number(v)
-                .map(|n| out.line_height = n.clamp(0.8, 2.0))
+            bounded("line_height", v, 0.8, 2.0)
+                .map(|n| out.line_height = n)
                 .is_some()
         });
         read("cursor_style", &mut |v| {
@@ -119,8 +133,8 @@ impl Settings {
         });
         read("minimum_contrast", &mut |v| match v {
             Value::Null => true,
-            _ => number(v)
-                .map(|n| out.minimum_contrast = Some(n.clamp(1.0, 21.0)))
+            _ => bounded("minimum_contrast", v, 1.0, 21.0)
+                .map(|n| out.minimum_contrast = Some(n))
                 .is_some(),
         });
         read("padding", &mut |v| match v.as_array().map(Vec::as_slice) {
@@ -133,6 +147,7 @@ impl Settings {
             },
             _ => false,
         });
+        warnings.extend(clamped);
         (out, warnings)
     }
 
@@ -165,6 +180,28 @@ impl Settings {
             }
         }
     }
+}
+
+/// Avertissements des réglages du terminal (valeur invalide, hors bornes) dans un toast, à chaque
+/// lecture de `settings.json` (lancement ; rechargement s'il en vient un). Un seul toast, remplacé à
+/// chaque lecture, sans fermeture automatique : il reste jusqu'à ce qu'on l'ait lu.
+pub(crate) fn show_warnings(settings: &Settings, cx: &mut App) {
+    struct SettingsToast;
+    let (_, warnings) = settings.terminal();
+    if warnings.is_empty() {
+        return;
+    }
+    let title = match warnings.len() {
+        1 => "settings.json : 1 réglage corrigé".to_owned(),
+        n => format!("settings.json : {n} réglages corrigés"),
+    };
+    crate::menus::show_toast(
+        Notification::warning(warnings.join("\n"))
+            .title(title)
+            .autohide(false)
+            .id::<SettingsToast>(),
+        cx,
+    );
 }
 
 #[derive(Debug, PartialEq)]
@@ -273,7 +310,7 @@ mod tests {
                 "font_family":"Menlo","cursor_style":"bar","cursor_blink":false,
                 "bold_is_bright":false,"padding":[4,2],"scrollback":9000}}"#,
         );
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(warnings.len(), 3, "bornes signalées : {warnings:?}");
         assert_eq!(t.font_size, 72.0);
         assert_eq!(t.line_height, 0.8);
         assert_eq!(t.minimum_contrast, Some(21.0));
@@ -283,6 +320,60 @@ mod tests {
         assert_eq!(t.padding, (4.0, 2.0));
         let (t, _) = terminal_of(r#"{"terminal":{"font_size":1,"minimum_contrast":0}}"#);
         assert_eq!((t.font_size, t.minimum_contrast), (6.0, Some(1.0)));
+    }
+
+    /// Valeur hors bornes : ramenée à la borne, et l'utilisateur le saura (report 18).
+    #[test]
+    fn out_of_bounds_settings_warn() {
+        let (t, warnings) = terminal_of(
+            r#"{"terminal":{"font_size":200,"line_height":0.5,"minimum_contrast":0.5}}"#,
+        );
+        assert_eq!(
+            (t.font_size, t.line_height, t.minimum_contrast),
+            (72.0, 0.8, Some(1.0))
+        );
+        assert_eq!(
+            warnings,
+            [
+                "terminal.font_size = 200 hors bornes (6–72) : 72 utilisé",
+                "terminal.line_height = 0.5 hors bornes (0.8–2) : 0.8 utilisé",
+                "terminal.minimum_contrast = 0.5 hors bornes (1–21) : 1 utilisé",
+            ]
+        );
+        // Dans les bornes, bornes comprises : rien à dire.
+        let (_, warnings) =
+            terminal_of(r#"{"terminal":{"font_size":72,"line_height":0.8,"minimum_contrast":21}}"#);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// Avertissements des réglages en toast dans la fenêtre (lancement).
+    #[gpui::test]
+    fn clamped_settings_raise_toast(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, EmptyView};
+        use gpui_kit::component::{Root, WindowExt as _};
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| nyris_ui::init(cx, nyris_ui::ThemeChoice::Dark, &dir.path().join("themes")));
+        let window = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        let toasts = |cx: &mut gpui::TestAppContext| {
+            window
+                .update(cx, |_, window, cx| window.notifications(cx).len())
+                .unwrap()
+        };
+        let path = write(dir.path(), r#"{"terminal":{"font_size":200}}"#);
+        let Loaded::Ok(settings) = load(&path) else {
+            panic!("réglages attendus");
+        };
+        cx.update(|cx| show_warnings(&Settings::default(), cx));
+        cx.run_until_parked();
+        assert_eq!(toasts(cx), 0, "rien à signaler");
+        cx.update(|cx| show_warnings(&settings, cx));
+        cx.run_until_parked();
+        assert_eq!(toasts(cx), 1);
+        // Signalés de nouveau (rechargement) : remplacé, pas empilé.
+        cx.update(|cx| show_warnings(&settings, cx));
+        cx.run_until_parked();
+        assert_eq!(toasts(cx), 1);
     }
 
     #[test]

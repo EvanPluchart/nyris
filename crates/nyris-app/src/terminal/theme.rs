@@ -140,7 +140,7 @@ pub fn resolve(
     opts: ColorOpts,
 ) -> CellStyle {
     let has = |bit: u32| flags & bit != 0;
-    let mut fg_color = unpack_color(fg);
+    let mut fg_color = color(fg);
     // Gras en couleurs vives : ANSI 0–7 → 8–15 (nommées comme indexées, comme alacritty).
     if opts.bold_is_bright && has(flags::BOLD) && !has(flags::DIM) {
         fg_color = match fg_color {
@@ -159,7 +159,7 @@ pub fn resolve(
     if has(flags::DIM) && !bold_cancels_dim {
         fg_rgb = dim(fg_rgb);
     }
-    let mut bg_rgb = rgb(unpack_color(bg), p, overrides, p.bg);
+    let mut bg_rgb = rgb(color(bg), p, overrides, p.bg);
     if has(flags::INVERSE) {
         std::mem::swap(&mut fg_rgb, &mut bg_rgb);
     }
@@ -188,13 +188,23 @@ pub fn resolve(
         underline: underline_kind,
         underline_color: underline
             .filter(|_| !hidden)
-            .map(|u| rgb(unpack_color(u), p, overrides, p.fg)),
+            .map(|u| rgb(color(u), p, overrides, p.fg)),
         strike: has(flags::STRIKEOUT),
     }
 }
 
-/// Couleur dépaquetée → RVB. `default` sert aux couleurs nommées inconnues (`unpack_color` ne les
-/// borne pas).
+/// Couleur empaquetée d'une cellule. Type inconnu (octet de poids fort > 2), ou nommée sur plus de
+/// 16 bits : `unpack_color` en tirerait une couleur d'index voisin (`0x0300_0001` → rouge) ; elle
+/// devient une nommée hors palette, rendue par la couleur par défaut du plan (report 14).
+fn color(packed: u32) -> Color {
+    match packed >> 24 {
+        1 | 2 => unpack_color(packed),
+        0 if packed <= u32::from(u16::MAX) => unpack_color(packed),
+        _ => Color::Named(u16::MAX),
+    }
+}
+
+/// Couleur dépaquetée → RVB. `default` sert aux couleurs nommées hors palette.
 fn rgb(color: Color, p: &TermPalette, overrides: &HashMap<u16, Rgb>, default: Rgb) -> Rgb {
     let index = match color {
         Color::Rgb(rgb) => return rgb,
@@ -349,6 +359,28 @@ mod tests {
         // Nommée inconnue (non bornée par `unpack_color`) : premier plan / fond par défaut.
         let odd = style(0xffff, 0xffff, 0);
         assert_eq!((odd.fg, odd.bg), (ONE_DARK.fg, ONE_DARK.bg));
+    }
+
+    /// Type de couleur inconnu (octet de poids fort > 2) ou nommée hors palette : couleur par défaut
+    /// du plan, jamais une couleur d'index voisin ni un accès hors bornes (report 14).
+    #[test]
+    fn unknown_color_kind_falls_back() {
+        let unknown = style(0x0300_0001, 0x0300_0001, flags::BOLD);
+        assert_eq!((unknown.fg, unknown.bg), (ONE_DARK.fg, ONE_DARK.bg));
+        let named = style(0xffff, 0xffff, 0);
+        assert_eq!((named.fg, named.bg), (ONE_DARK.fg, ONE_DARK.bg));
+        // Type 0 au-delà de 16 bits : même repli.
+        assert_eq!(style(0x0001_0001, NAMED_BG, 0).fg, ONE_DARK.fg);
+        let underline = resolve(
+            NAMED_FG,
+            NAMED_BG,
+            Some(0xff00_0002),
+            flags::UNDERLINE,
+            &ONE_DARK,
+            &HashMap::new(),
+            opts(),
+        );
+        assert_eq!(underline.underline_color, Some(ONE_DARK.fg));
     }
 
     #[test]

@@ -28,6 +28,10 @@ const REATTACH_MAX: Duration = Duration::from_secs(2);
 /// est différée (hôte perdu, lancement refusé) et le terminal n'a pas de shell.
 const RELAUNCH_WAIT: Duration = Duration::from_secs(8);
 const RELAUNCH_POLL: Duration = Duration::from_millis(100);
+/// Page d'historique en échec : redemandée après ce délai, `SCROLLBACK_RETRIES` fois au plus, puis
+/// `Inbound::RowsFailed` (le modèle ne redemande pas de lui-même).
+const SCROLLBACK_RETRY: Duration = Duration::from_millis(500);
+const SCROLLBACK_RETRIES: u32 = 3;
 
 /// Vue → démon.
 #[derive(Debug, PartialEq)]
@@ -48,6 +52,10 @@ pub enum Inbound {
     Rows {
         ticket: u64,
         rows: v1::Rows,
+    },
+    /// Page d'historique toujours en échec après les nouveaux essais du lien.
+    RowsFailed {
+        ticket: u64,
     },
     /// Flux fini, terminal encore connu : un instantané neuf suit.
     Reattaching,
@@ -204,15 +212,12 @@ fn request(
         Outbound::Resize(..) => {}
         Outbound::Scrollback(req) => {
             tasks.spawn(async move {
-                // ponytail: une page en échec laisse le modèle attendre ; la réattache (instantané
-                // neuf) le remet à zéro.
-                match conn.terminal_scrollback(&id, req.start, req.count).await {
-                    Ok(rows) => {
-                        let ticket = req.ticket;
-                        let _ = in_tx.send(Inbound::Rows { ticket, rows }).await;
-                    }
-                    Err(e) => tracing::warn!("historique de {id} : {e}"),
+                let got =
+                    fetch_with_retry(|| conn.terminal_scrollback(&id, req.start, req.count)).await;
+                if let Err(e) = &got {
+                    tracing::warn!("historique de {id} : {e}");
                 }
+                let _ = in_tx.send(rows_reply(req.ticket, got)).await;
             });
         }
         Outbound::ClientInfo(info) => {
@@ -227,6 +232,36 @@ fn request(
         // Dans la file aussi : frappes d'avant effacées avec l'écran, celles d'après sur l'écran neuf.
         Outbound::Clear => queue.push(QueuedOp::Clear),
         Outbound::Reset => queue.push(QueuedOp::Reset),
+    }
+}
+
+/// Page d'historique : `ask`, redemandée `SCROLLBACK_RETRIES` fois à `SCROLLBACK_RETRY` d'intervalle
+/// tant qu'elle échoue ; terminal disparu (`not_found`) : aucun nouvel essai, le flux le dira.
+async fn fetch_with_retry<F>(mut ask: impl FnMut() -> F) -> Result<v1::Rows, ClientError>
+where
+    F: Future<Output = Result<v1::Rows, ClientError>>,
+{
+    let mut retries = 0;
+    loop {
+        match ask().await {
+            Err(ClientError::Daemon(e)) if e.code == "not_found" => {
+                return Err(ClientError::Daemon(e));
+            }
+            Err(e) if retries < SCROLLBACK_RETRIES => {
+                tracing::debug!("historique, nouvel essai : {e}");
+                retries += 1;
+                tokio::time::sleep(SCROLLBACK_RETRY).await;
+            }
+            got => return got,
+        }
+    }
+}
+
+/// Ce que la vue apprend d'une page d'historique.
+fn rows_reply(ticket: u64, got: Result<v1::Rows, ClientError>) -> Inbound {
+    match got {
+        Ok(rows) => Inbound::Rows { ticket, rows },
+        Err(_) => Inbound::RowsFailed { ticket },
     }
 }
 
@@ -467,6 +502,54 @@ mod state_tests {
         )
         .await;
         assert_eq!(outcome, Started::Lost);
+    }
+
+    /// Page d'historique en échec : le lien seul réessaie, 3 fois à 500 ms d'intervalle (4 essais en
+    /// tout), puis la vue apprend `RowsFailed` ; terminal disparu : aucun nouvel essai (F16).
+    #[tokio::test(start_paused = true)]
+    async fn failed_page_is_retried() {
+        let start = Instant::now();
+        let mut asks = 0;
+        let got = fetch_with_retry(|| {
+            asks += 1;
+            async { Err(daemon("internal")) }
+        })
+        .await;
+        assert_eq!(asks, 4);
+        assert_eq!(start.elapsed(), 3 * SCROLLBACK_RETRY);
+        assert!(matches!(
+            rows_reply(7, got),
+            Inbound::RowsFailed { ticket: 7 }
+        ));
+        // Réussie au deuxième essai : la page arrive.
+        let mut asks = 0;
+        let got = fetch_with_retry(|| {
+            asks += 1;
+            let n = asks;
+            async move {
+                if n < 2 {
+                    Err(daemon("internal"))
+                } else {
+                    Ok(v1::Rows::default())
+                }
+            }
+        })
+        .await;
+        assert_eq!(asks, 2);
+        assert!(matches!(
+            rows_reply(8, got),
+            Inbound::Rows { ticket: 8, .. }
+        ));
+        // Terminal disparu : un seul essai.
+        let start = Instant::now();
+        let mut asks = 0;
+        let got = fetch_with_retry(|| {
+            asks += 1;
+            async { Err(daemon("not_found")) }
+        })
+        .await;
+        assert_eq!((asks, start.elapsed()), (1, Duration::ZERO));
+        assert!(got.is_err());
     }
 
     /// Terminal restauré dont le pty-host ne revient jamais : le démon répond `starting` sans fin.

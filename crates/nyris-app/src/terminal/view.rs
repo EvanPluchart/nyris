@@ -19,7 +19,7 @@ use nyris_protocol::v1;
 use nyris_runtime::client::TerminalUpdate;
 
 use super::clipboard::paste_bytes;
-use super::element::{LineInput, TerminalElement};
+use super::element::{A11yRow, LineInput, TerminalElement, italic_fonts};
 use super::keys::{KeyEncodeCtx, committed_bytes, encode};
 use super::link::{INBOUND_CAPACITY, Inbound, Link, Outbound};
 use super::metrics::{CellMetrics, cell_metrics, pick_family};
@@ -65,10 +65,14 @@ pub struct TerminalView {
     pub(super) settings: TerminalSettings,
     pub(super) metrics: CellMetrics,
     pub(super) font: Font,
+    /// Italique et gras italique de `font` (`element::italic_fonts`).
+    pub(super) italic_fonts: [Font; 2],
     pub(super) palette: &'static TermPalette,
     /// Lignes affichées à la dernière image, par révision : une ligne qui défile garde la sienne.
     /// Vidé quand palette, police ou couleurs du programme changent.
     pub(super) line_cache: HashMap<u64, LineInput>,
+    /// Texte des lignes affichées pour le lecteur d'écran, par révision.
+    pub(super) a11y_rows: HashMap<u64, A11yRow>,
     /// Grille mesurée par l'élément, et la dernière envoyée au démon.
     measured: Option<(u16, u16)>,
     sent: Option<(u16, u16)>,
@@ -105,6 +109,12 @@ pub struct TerminalView {
     /// Colonnes surlignées par ligne peinte.
     #[cfg(test)]
     pub painted_selection: Vec<(usize, Range<u16>)>,
+    /// Soulignés peints par l'élément : genre, colonnes de début et de fin.
+    #[cfg(test)]
+    pub painted_underlines: Vec<(super::theme::UnderlineKind, u16, u16)>,
+    /// Rangées dont le texte du lecteur d'écran a été recalculé.
+    #[cfg(test)]
+    pub a11y_rows_built: usize,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -185,9 +195,11 @@ impl TerminalView {
             focused: false,
             settings: settings.clone(),
             metrics,
+            italic_fonts: italic_fonts(&font, cx),
             font,
             palette: palette_for(cx.theme().mode),
             line_cache: HashMap::new(),
+            a11y_rows: HashMap::new(),
             measured: None,
             sent: None,
             resize_timer: None,
@@ -211,6 +223,10 @@ impl TerminalView {
             painted_fg: Vec::new(),
             #[cfg(test)]
             painted_selection: Vec::new(),
+            #[cfg(test)]
+            painted_underlines: Vec::new(),
+            #[cfg(test)]
+            a11y_rows_built: 0,
         }
     }
 
@@ -296,13 +312,16 @@ impl TerminalView {
         }
     }
 
-    /// Copie en cours : page d'historique suivante, ou fin (historique complet, `COPY_ALL_PAGES`
-    /// demandées). Une requête déjà en vol (défilement) fera suivre à sa réponse.
+    /// Copie en cours : page d'historique suivante, ou fin (historique complet ou en échec,
+    /// `COPY_ALL_PAGES` demandées). Une requête déjà en vol (défilement) fera suivre à sa réponse.
     fn copy_more(&mut self, cx: &mut Context<Self>) {
         let Some(job) = &mut self.copy_all else {
             return;
         };
-        if self.model.history_complete() || job.pages >= COPY_ALL_PAGES {
+        if self.model.history_complete()
+            || self.model.history_failed()
+            || job.pages >= COPY_ALL_PAGES
+        {
             self.finish_copy(cx);
             return;
         }
@@ -391,6 +410,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.font = terminal_font(&settings, cx);
+        self.italic_fonts = italic_fonts(&self.font, cx);
         self.metrics = measure(&self.font, &settings, window);
         self.settings = settings;
         self.style_changed(cx);
@@ -435,6 +455,10 @@ impl TerminalView {
                 if let Some(next) = self.model.apply_fetch(ticket, rows) {
                     self.out(Outbound::Scrollback(next));
                 }
+                self.copy_more(cx);
+            }
+            Inbound::RowsFailed { ticket } => {
+                self.model.fetch_failed(ticket);
                 self.copy_more(cx);
             }
             Inbound::Reattaching => {
@@ -1318,6 +1342,136 @@ mod tests {
             s.cx.update(|window, _| window.debug_a11y_tree_json())
                 .unwrap();
         assert!(tree.contains("Relancer le terminal"), "{tree}");
+    }
+
+    /// Texte du lecteur d'écran mis en cache par révision : une image sans changement ne recalcule
+    /// aucune rangée, une rangée changée seule l'est (report 26).
+    #[gpui::test]
+    fn a11y_text_cached_until_rows_change(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_accessibility_activation();
+        s.feed(snapshot(
+            10,
+            3,
+            &["bonjour", "le", "monde"],
+            modes::SHOW_CURSOR,
+        ));
+        let built = |s: &mut Setup| {
+            s.view
+                .update(s.cx, |v, _| std::mem::take(&mut v.a11y_rows_built))
+        };
+        assert_eq!(built(&mut s), 3, "première image : toutes les rangées");
+        frame(s.cx);
+        assert_eq!(built(&mut s), 0, "rien de changé : rien recalculé");
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            rows: vec![v1::FrameRow {
+                index: 1,
+                row: Some(row("tout")),
+            }],
+            ..Default::default()
+        })));
+        assert_eq!(built(&mut s), 1, "la rangée changée seule");
+        let tree =
+            s.cx.update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+        assert!(tree.contains("bonjour\\ntout\\nmonde"), "{tree}");
+        let same = s.view.update(s.cx, |v, _| {
+            v.a11y_texts()[1] == v.model.visible_text().join("\n")
+        });
+        assert!(same, "même texte que les lignes logiques");
+    }
+
+    /// Soulignés double, pointillé et tireté peints par l'élément (pas en simple par gpui) ; simple
+    /// et ondulé restent à gpui. Couleur SGR 58 gardée (report 16).
+    #[gpui::test]
+    fn double_and_dotted_underlines_painted_distinctly(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let run = |text: &str, flags: u32| v1::StyleRun {
+            text: text.into(),
+            fg: 256,
+            bg: 257,
+            flags,
+            underline: Some(0x0200_ff00),
+            ..Default::default()
+        };
+        let styled = v1::Row {
+            runs: vec![
+                run("dbl", nyris_protocol::term::flags::DOUBLE_UNDERLINE),
+                run(" ", 0),
+                run("dot", nyris_protocol::term::flags::DOTTED_UNDERLINE),
+                run("das", nyris_protocol::term::flags::DASHED_UNDERLINE),
+                run("one", nyris_protocol::term::flags::UNDERLINE),
+            ],
+            wrapped: false,
+        };
+        s.feed(Inbound::Update(TerminalUpdate::Snapshot(Box::new(
+            v1::TerminalSnapshot {
+                cols: 20,
+                rows: 1,
+                primary: Some(v1::TerminalGrid {
+                    rows: vec![styled],
+                    ..Default::default()
+                }),
+                alt: Some(v1::TerminalGrid::default()),
+                ..Default::default()
+            },
+        ))));
+        s.view.read_with(s.cx, |v, _| {
+            use crate::terminal::theme::UnderlineKind::*;
+            assert_eq!(
+                v.painted_underlines,
+                [(Double, 0, 3), (Dotted, 4, 7), (Dashed, 7, 10)]
+            );
+            let input = &v.line_cache[&v.model.row_rev(0)];
+            let gpui_underlines: Vec<_> = input
+                .runs
+                .iter()
+                .filter_map(|r| r.underline.map(|u| (r.len, u.color)))
+                .collect();
+            assert_eq!(gpui_underlines, [(3, Some(hsla([0, 0xff, 0])))]);
+            assert!(
+                input
+                    .underlines
+                    .iter()
+                    .all(|(_, _, color)| *color == hsla([0, 0xff, 0]))
+            );
+        });
+    }
+
+    /// Page d'historique en échec (le lien a réessayé) : la copie de « Tout sélectionner » part
+    /// aussitôt avec ce qui est chargé, sans attendre le délai ; aucune page redemandée.
+    #[gpui::test]
+    fn failed_page_finishes_copy_without_waiting(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &["a", "b", "c"], 0));
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            history_reset: true,
+            lines_pushed: 100,
+            ..Default::default()
+        })));
+        s.sent();
+        s.view.update(s.cx, |v, cx| {
+            v.select_all(cx);
+            v.copy(cx);
+        });
+        frame(s.cx);
+        let ticket = s
+            .sent()
+            .into_iter()
+            .find_map(|m| match m {
+                Outbound::Scrollback(f) => Some(f.ticket),
+                _ => None,
+            })
+            .expect("page demandée");
+        s.feed(Inbound::RowsFailed { ticket });
+        assert!(s.sent().is_empty(), "rien redemandé");
+        let text = s.cx.read_from_clipboard().and_then(|i| i.text());
+        assert_eq!(text.as_deref(), Some("a\nb\nc"));
+        assert!(s.view.read_with(s.cx, |v, _| v.model.history_failed()));
     }
 
     #[gpui::test]

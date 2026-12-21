@@ -55,6 +55,9 @@ pub struct ScreenModel {
     history: VecDeque<Line>,
     /// Tout l'historique du démon est dans `history`.
     history_complete: bool,
+    /// Dernière page en échec (le lien a déjà réessayé) : historique incomplet, plus de requête
+    /// automatique jusqu'à un défilement de l'utilisateur ou une remise à zéro.
+    history_failed: bool,
     /// Limite de l'écran primaire.
     limit: usize,
     /// Requête d'historique en vol, encore valable : ticket et `start` demandé.
@@ -131,6 +134,7 @@ impl ScreenModel {
             screen: grid.rows.into_iter().map(line).collect(),
             history: grid.scrollback.into_iter().map(line).collect(),
             history_complete: true,
+            history_failed: false,
             limit: s
                 .scrollback_limit
                 .map_or(DEFAULT_SCROLLBACK, |n| n as usize),
@@ -166,6 +170,7 @@ impl ScreenModel {
         if f.history_reset {
             self.history.clear();
             self.history_complete = self.history_limit() == 0;
+            self.history_failed = false;
             self.display_offset = 0;
             self.pending = None;
             effect.history_reset = true;
@@ -208,7 +213,7 @@ impl ScreenModel {
     /// Page d'historique suivante, où que soit la vue (copie de « Tout sélectionner ») ; `None` si
     /// tout est chargé ou si une requête est déjà en vol (sa réponse fera suivre).
     pub fn fetch_more(&mut self) -> Option<FetchRequest> {
-        if self.history_complete || self.pending.is_some() {
+        if self.history_complete || self.history_failed || self.pending.is_some() {
             return None;
         }
         let ticket = next_id();
@@ -246,6 +251,8 @@ impl ScreenModel {
     /// Défile la vue de `delta` lignes (positif : vers l'historique), bornée. Rend la page d'historique à
     /// demander si la vue en manque.
     pub fn scroll_lines(&mut self, delta: i32) -> Option<FetchRequest> {
+        // Geste de l'utilisateur : une page en échec peut être redemandée.
+        self.history_failed = false;
         let offset = self.display_offset as i64 + i64::from(delta);
         self.display_offset = offset.clamp(0, self.max_offset() as i64) as usize;
         self.next_fetch()
@@ -287,6 +294,23 @@ impl ScreenModel {
         }
         self.clamp_offset();
         self.next_fetch()
+    }
+
+    /// Page `ticket` en échec après les nouveaux essais du lien (jetée si périmée) : l'attente est
+    /// libérée et l'historique reste incomplet ; la vue revient sur ce qui est chargé. Rien n'est
+    /// redemandé d'ici.
+    pub fn fetch_failed(&mut self, ticket: u64) {
+        if self.pending.is_none_or(|(pending, _)| pending != ticket) {
+            return;
+        }
+        self.pending = None;
+        self.history_failed = true;
+        self.clamp_offset();
+    }
+
+    /// La dernière page d'historique a échoué : ce qui est chargé est tout ce qu'on aura.
+    pub fn history_failed(&self) -> bool {
+        self.history_failed
     }
 
     /// Lignes logiques affichées (copie, accessibilité).
@@ -365,7 +389,7 @@ impl ScreenModel {
 
     /// Historique incomplet : la vue peut monter jusqu'à la limite, les lignes arrivent ensuite.
     fn max_offset(&self) -> usize {
-        if self.history_complete {
+        if self.history_complete || self.history_failed {
             self.history.len()
         } else {
             self.history_limit()
@@ -680,6 +704,41 @@ mod tests {
         other.epoch += 1;
         assert_eq!(m.apply_fetch(req.ticket, other), None);
         assert_eq!(m.row_at(-1), None);
+    }
+
+    /// Page en échec (le lien a déjà réessayé) : l'attente est libérée, la vue revient sur ce qui
+    /// est chargé, et le modèle ne redemande rien de lui-même ; un défilement de l'utilisateur ou une
+    /// remise à zéro, si (report 15, F16).
+    #[test]
+    fn failed_page_releases_pending() {
+        let mut m = model(&["a", "b"], &[], None);
+        reset(&mut m, 100, &["r100", "r101"]);
+        let first = m.scroll_lines(2).unwrap();
+        // Page courte : deux lignes placées, la suite demandée.
+        let req = m
+            .apply_fetch(first.ticket, reply(&m, 100, &["r99", "r98"]))
+            .expect("suite demandée");
+        // Ticket inconnu : ignoré.
+        m.fetch_failed(req.ticket + 1000);
+        assert!(!m.history_failed());
+        assert_eq!(m.fetch_more(), None, "toujours en vol");
+        m.fetch_failed(req.ticket);
+        assert!(m.history_failed());
+        assert!(!m.history_complete());
+        assert_eq!(m.display_offset, 2, "vue sur l'historique chargé");
+        assert_eq!(
+            m.scroll_lines(0).map(|r| r.start),
+            Some(2),
+            "geste : redemandée"
+        );
+        m.fetch_failed(m.pending.unwrap().0);
+        // Vue remontée qui manque de lignes : ni les images ni la copie ne redemandent.
+        assert_eq!(m.apply_frame(&frame(&m, 0, &[(1, "x")])).fetch, None);
+        assert_eq!(m.fetch_more(), None);
+        // Remise à zéro : l'échec est oublié.
+        reset(&mut m, 200, &["r200", "r201"]);
+        assert!(!m.history_failed());
+        assert!(m.fetch_more().is_some());
     }
 
     #[test]

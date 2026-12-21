@@ -119,6 +119,9 @@ fn main() -> ExitCode {
                     if !watching {
                         keymap::show_watch_off(window, cx);
                     }
+                    // Réglages hors bornes ou invalides : ramenés ou ignorés, l'utilisateur le sait.
+                    let settings = cx.global::<AppSettings>().settings.clone();
+                    settings::show_warnings(&settings, cx);
                 }),
                 Err(e) => {
                     tracing::error!("ouverture de la fenêtre : {e:#}");

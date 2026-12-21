@@ -11,7 +11,7 @@ use gpui::{
     HitboxBehavior, Hsla, InputHandler, InspectorElementId, LayoutId, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollEvent, ShapedLine, SharedString,
     StrikethroughStyle, Style, TextAlign, TextInputConfiguration, TextRun, UTF16Selection,
-    UnderlineStyle, Window, fill, outline, point, px, relative, size,
+    UnderlineStyle, Window, fill, outline, point, px, relative, size, underline_y_offset,
 };
 use nyris_protocol::term::{cells, modes};
 use nyris_protocol::v1;
@@ -26,6 +26,12 @@ const BG: u16 = 257;
 /// Numéro alacritty de la couleur du curseur (surcharge OSC 12).
 const CURSOR: u16 = 258;
 const CURSOR_THICKNESS: Pixels = px(2.0);
+/// Soulignés peints par l'élément : épaisseur, écart entre les deux traits du double, pas des
+/// points et des tirets.
+const UNDERLINE_THICKNESS: Pixels = px(1.0);
+const DOUBLE_GAP: Pixels = px(2.0);
+const DOT: (Pixels, Pixels) = (px(1.0), px(1.0));
+const DASH: (Pixels, Pixels) = (px(3.0), px(2.0));
 
 /// Ligne prête à mettre en forme : texte (une entrée par cellule, espacement → espace), styles et
 /// plages de fond hors fond par défaut, en colonnes.
@@ -34,6 +40,8 @@ pub struct LineInput {
     pub text: SharedString,
     pub runs: Vec<TextRun>,
     pub bgs: Bgs,
+    /// Soulignés double, pointillé et tireté (gpui ne peint que le simple et l'ondulé), en colonnes.
+    pub underlines: Underlines,
     /// Octet de début de chaque cellule dans `text`.
     pub offsets: Vec<usize>,
 }
@@ -78,6 +86,71 @@ fn recolor(runs: &[TextRun], sel: Range<usize>, color: Hsla) -> Vec<TextRun> {
 
 /// Plages de colonnes et leur fond.
 pub type Bgs = Vec<(Range<u16>, Hsla)>;
+/// Plages de colonnes soulignées par l'élément, genre et couleur.
+pub type Underlines = Vec<(Range<u16>, UnderlineKind, Hsla)>;
+
+/// Italique de `base` : à sa graisse si la face existe (`has_face`), sinon en 400, qui existe
+/// toujours ; jamais l'italique d'une graisse absente, que le système synthétiserait (report 17).
+pub fn italic_font(base: &Font, has_face: impl Fn(&Font) -> bool) -> Font {
+    let mut font = base.clone();
+    font.style = FontStyle::Italic;
+    if font.weight != FontWeight::NORMAL && !has_face(&font) {
+        font.weight = FontWeight::NORMAL;
+    }
+    font
+}
+
+/// Italique et gras italique de `base`. Une face absente se résout vers la même que l'italique 400
+/// (choix de la plus proche) : c'est ainsi qu'on la reconnaît.
+pub fn italic_fonts(base: &Font, cx: &App) -> [Font; 2] {
+    let ts = cx.text_system();
+    let has_face = |f: &Font| {
+        let regular = Font {
+            weight: FontWeight::NORMAL,
+            ..f.clone()
+        };
+        ts.resolve_font(f) != ts.resolve_font(&regular)
+    };
+    let bold = Font {
+        weight: FontWeight::BOLD,
+        ..base.clone()
+    };
+    [italic_font(base, has_face), italic_font(&bold, has_face)]
+}
+
+/// Traits d'un souligné double, pointillé ou tireté de `width` à partir de `origin` (où gpui peint
+/// le simple), peints par `paint_quad`, sans dépasser la plage.
+fn underline_strokes(
+    kind: UnderlineKind,
+    origin: Point<Pixels>,
+    width: Pixels,
+) -> Vec<Bounds<Pixels>> {
+    let stroke =
+        |x: Pixels, y: Pixels, w: Pixels| Bounds::new(point(x, y), size(w, UNDERLINE_THICKNESS));
+    let (on, off) = match kind {
+        // De part et d'autre de la ligne du simple : le second trait reste dans la cellule.
+        UnderlineKind::Double => {
+            let top = origin.y - DOUBLE_GAP / 2.;
+            return vec![
+                stroke(origin.x, top, width),
+                stroke(origin.x, top + DOUBLE_GAP, width),
+            ];
+        }
+        UnderlineKind::Dotted => DOT,
+        UnderlineKind::Dashed => DASH,
+        UnderlineKind::Single | UnderlineKind::Curly => {
+            return vec![stroke(origin.x, origin.y, width)];
+        }
+    };
+    let end = origin.x + width;
+    let mut x = origin.x;
+    let mut out = Vec::new();
+    while x < end {
+        out.push(stroke(x, origin.y, on.min(end - x)));
+        x += on + off;
+    }
+    out
+}
 
 pub fn hsla(c: Rgb) -> Hsla {
     gpui::rgb(u32::from_be_bytes([0, c[0], c[1], c[2]])).into()
@@ -88,6 +161,11 @@ struct Look<'a> {
     view: &'a TerminalView,
     bg: Rgb,
     opts: ColorOpts,
+}
+
+/// Peint par l'élément plutôt que par gpui (qui n'a que le simple et l'ondulé).
+fn painted_here(kind: UnderlineKind) -> bool {
+    !matches!(kind, UnderlineKind::Single | UnderlineKind::Curly)
 }
 
 impl Look<'_> {
@@ -105,14 +183,15 @@ impl Look<'_> {
     }
 
     fn font(&self, style: &CellStyle) -> Font {
-        let mut font = self.view.font.clone();
-        if style.bold {
-            font.weight = FontWeight::BOLD;
+        let v = self.view;
+        match (style.bold, style.italic) {
+            (false, false) => v.font.clone(),
+            (true, false) => Font {
+                weight: FontWeight::BOLD,
+                ..v.font.clone()
+            },
+            (bold, true) => v.italic_fonts[usize::from(bold)].clone(),
         }
-        if style.italic {
-            font.style = FontStyle::Italic;
-        }
-        font
     }
 
     fn line(&self, row: &v1::Row) -> LineInput {
@@ -120,6 +199,7 @@ impl Look<'_> {
         let mut offsets = Vec::new();
         let mut runs: Vec<TextRun> = Vec::new();
         let mut bgs = Bgs::new();
+        let mut underlines = Underlines::new();
         let mut last: Option<CellStyle> = None;
         for (col, cell) in cells(row).iter().enumerate() {
             let col = col as u16;
@@ -140,11 +220,21 @@ impl Look<'_> {
                     _ => bgs.push((col..col + 1, bg)),
                 }
             }
+            if let Some(kind) = style.underline.filter(|&k| painted_here(k)) {
+                let color = hsla(style.underline_color.unwrap_or(style.fg));
+                match underlines.last_mut() {
+                    Some((range, k, c)) if range.end == col && *k == kind && *c == color => {
+                        range.end += 1
+                    }
+                    _ => underlines.push((col..col + 1, kind, color)),
+                }
+            }
         }
         LineInput {
             text: text.into(),
             runs,
             bgs,
+            underlines,
             offsets,
         }
     }
@@ -156,12 +246,15 @@ impl Look<'_> {
             font: self.font(style),
             color,
             background_color: None,
-            // ponytail: double, pointillé et tireté peints en simple (gpui n'a que droit et ondulé).
-            underline: style.underline.map(|kind| UnderlineStyle {
-                thickness: px(1.0),
-                color: Some(style.underline_color.map_or(color, hsla)),
-                wavy: kind == UnderlineKind::Curly,
-            }),
+            // Double, pointillé et tireté : peints par l'élément (`LineInput::underlines`).
+            underline: style
+                .underline
+                .filter(|&k| !painted_here(k))
+                .map(|kind| UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(style.underline_color.map_or(color, hsla)),
+                    wavy: kind == UnderlineKind::Curly,
+                }),
             strikethrough: style.strike.then_some(StrikethroughStyle {
                 thickness: px(1.0),
                 color: Some(color),
@@ -183,17 +276,71 @@ impl TerminalElement {
     }
 }
 
-/// Textes lus par le lecteur d'écran : libellé, valeur, description.
-fn a11y_texts(view: &TerminalView) -> [String; 3] {
-    let label = match &view.model.title {
-        Some(title) => format!("Terminal — {title}"),
-        None => "Terminal".into(),
-    };
-    [
-        label,
-        view.model.visible_text().join("\n"),
-        format!("Ligne du curseur : {}", view.model.cursor_line_text()),
-    ]
+/// Texte d'une rangée pour le lecteur d'écran, gardé par révision.
+pub struct A11yRow {
+    /// Caractères des cellules (espacements sautés).
+    text: String,
+    cells: usize,
+    wrapped: bool,
+}
+
+fn a11y_row(row: &v1::Row) -> A11yRow {
+    let cells = cells(row);
+    A11yRow {
+        text: cells
+            .iter()
+            .filter(|c| c.width > 0)
+            .map(|c| c.text)
+            .collect(),
+        cells: cells.len(),
+        wrapped: row.wrapped,
+    }
+}
+
+impl TerminalView {
+    /// Textes lus par le lecteur d'écran : libellé, valeur (lignes logiques visibles, comme
+    /// `ScreenModel::visible_text`), description. Seules les rangées de révision nouvelle sont
+    /// relues (report 26).
+    pub(super) fn a11y_texts(&mut self) -> [String; 3] {
+        let model = &self.model;
+        let cols = usize::from(model.cols);
+        let mut old = std::mem::take(&mut self.a11y_rows);
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        for (v, row) in model.viewport().into_iter().enumerate() {
+            let rev = model.row_rev(v);
+            let r = self.a11y_rows.entry(rev).or_insert_with(|| {
+                old.remove(&rev).unwrap_or_else(|| {
+                    #[cfg(test)]
+                    {
+                        self.a11y_rows_built += 1;
+                    }
+                    a11y_row(row.unwrap_or(&v1::Row::default()))
+                })
+            });
+            // Comme `logical_lines` : rangée repliée recollée à la suivante, cellules vides de fin
+            // rendues en espaces.
+            line.push_str(&r.text);
+            if r.wrapped {
+                line.extend(std::iter::repeat_n(' ', cols.saturating_sub(r.cells)));
+            } else {
+                lines.push(line.trim_end().to_owned());
+                line.clear();
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line.trim_end().to_owned());
+        }
+        let label = match &model.title {
+            Some(title) => format!("Terminal — {title}"),
+            None => "Terminal".into(),
+        };
+        [
+            label,
+            lines.join("\n"),
+            format!("Ligne du curseur : {}", model.cursor_line_text()),
+        ]
+    }
 }
 
 pub struct Cursor {
@@ -212,7 +359,7 @@ pub struct Prepaint {
     /// Origine de la première cellule, taille d'une cellule.
     origin: gpui::Point<Pixels>,
     cell: gpui::Size<Pixels>,
-    lines: Vec<(ShapedLine, Bgs)>,
+    lines: Vec<(ShapedLine, Bgs, Underlines)>,
     /// Colonnes sélectionnées de chaque ligne peinte.
     selection: Vec<Option<Range<u16>>>,
     selection_bg: Hsla,
@@ -254,7 +401,7 @@ impl Element for TerminalElement {
         // Avant `prepaint` : `write_a11y_info` est appelé entre les deux, sans fenêtre.
         self.a11y = window
             .is_a11y_active()
-            .then(|| a11y_texts(self.view.read(cx)));
+            .then(|| self.view.update(cx, |v, _| v.a11y_texts()));
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         style.flex_grow = 1.;
@@ -293,7 +440,7 @@ impl Element for TerminalElement {
         self.mouse_listeners(bounds.origin, &p.hitbox, window, cx);
         window.paint_quad(fill(bounds, p.bg));
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for (i, (line, bgs)) in p.lines.iter().enumerate() {
+            for (i, (line, bgs, underlines)) in p.lines.iter().enumerate() {
                 let y = p.origin.y + p.cell.height * i as f32;
                 let selected = p.selection[i].clone().map(|r| (r, p.selection_bg));
                 for (range, color) in bgs.iter().chain(&selected) {
@@ -313,6 +460,15 @@ impl Element for TerminalElement {
                     cx,
                 )
                 .ok();
+                // À la hauteur où gpui peint le simple.
+                let under = y + underline_y_offset(p.cell.height, line.ascent, line.descent);
+                for (range, kind, color) in underlines {
+                    let x = p.origin.x + p.cell.width * f32::from(range.start);
+                    let w = p.cell.width * f32::from(range.end - range.start);
+                    for stroke in underline_strokes(*kind, point(x, under), w) {
+                        window.paint_quad(fill(stroke, *color));
+                    }
+                }
             }
             if let Some(c) = &p.cursor {
                 paint_cursor(c, p.cell.height, window, cx);
@@ -457,7 +613,7 @@ impl TerminalView {
                 selected.as_deref().unwrap_or(&input.runs),
                 Some(m.width),
             );
-            lines.push((shaped, input.bgs.clone()));
+            lines.push((shaped, input.bgs.clone(), input.underlines.clone()));
         }
 
         let origin = bounds.origin + point(px(pad.0), px(pad.1));
@@ -489,7 +645,11 @@ impl TerminalView {
                 .enumerate()
                 .filter_map(|(v, r)| Some((v, r.clone()?)))
                 .collect();
-            self.painted_lines = lines.iter().map(|(l, _)| l.text.clone()).collect();
+            self.painted_lines = lines.iter().map(|(l, ..)| l.text.clone()).collect();
+            self.painted_underlines = lines
+                .iter()
+                .flat_map(|(.., u)| u.iter().map(|(r, k, _)| (*k, r.start, r.end)))
+                .collect();
             self.painted_fg = (0..visible)
                 .map(|v| {
                     let input = &self.line_cache[&self.model.row_rev(v)];
@@ -746,6 +906,48 @@ mod tests {
             background_color: None,
             underline: None,
             strikethrough: None,
+        }
+    }
+
+    /// Pas de face italique à la graisse du réglage (JetBrains Mono n'a pas de Medium Italic) :
+    /// italique 400, jamais un faux italique synthétisé ; la face existe : sa graisse (report 17).
+    #[test]
+    fn italic_font_falls_back_to_regular_weight() {
+        let mut base = gpui::font("JetBrains Mono");
+        base.weight = FontWeight::MEDIUM;
+        let missing = italic_font(&base, |f| f.weight != FontWeight::MEDIUM);
+        assert_eq!(
+            (missing.weight, missing.style),
+            (FontWeight::NORMAL, FontStyle::Italic)
+        );
+        let present = italic_font(&base, |_| true);
+        assert_eq!(
+            (present.weight, present.style),
+            (FontWeight::MEDIUM, FontStyle::Italic)
+        );
+        base.weight = FontWeight::BOLD;
+        let bold = italic_font(&base, |f| f.weight == FontWeight::BOLD);
+        assert_eq!(bold.weight, FontWeight::BOLD);
+    }
+
+    /// Double : deux traits de 1 px sur toute la largeur ; pointillé : points de 1 px ; tireté :
+    /// tirets plus longs ; aucun ne dépasse la plage.
+    #[test]
+    fn underline_strokes_by_kind() {
+        let at = point(px(10.), px(20.));
+        let width = px(16.);
+        let double = underline_strokes(UnderlineKind::Double, at, width);
+        assert_eq!(double.len(), 2);
+        assert!(double.iter().all(|b| b.size == size(width, px(1.))));
+        assert_eq!(double[1].origin.y - double[0].origin.y, px(2.));
+        let dotted = underline_strokes(UnderlineKind::Dotted, at, width);
+        assert_eq!(dotted.len(), 8);
+        assert!(dotted.iter().all(|b| b.size == size(px(1.), px(1.))));
+        let dashed = underline_strokes(UnderlineKind::Dashed, at, width);
+        assert!(dashed.len() >= 2 && dashed.len() < dotted.len());
+        assert!(dashed[0].size.width > px(1.));
+        for b in double.iter().chain(&dotted).chain(&dashed) {
+            assert!(b.left() >= at.x && b.right() <= at.x + width, "{b:?}");
         }
     }
 
