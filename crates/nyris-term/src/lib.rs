@@ -5,5 +5,7 @@
 mod emulator;
 mod snapshot;
 
-pub use emulator::{DEFAULT_SCROLLBACK, Emulator, ReplyPalette, SYNC_TIMEOUT};
+pub use emulator::{
+    DEFAULT_SCROLLBACK, Emulator, EmulatorOptions, OSC52_MAX, ReplyPalette, SYNC_TIMEOUT,
+};
 pub use snapshot::{Cursor, Grid, Row, Snapshot, SnapshotError, StyleRun};

@@ -109,6 +109,10 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   (⌘/Ctrl-clic ouvre, clic simple montre les actions, clic milieu ouvre) d'après
   `links/gestures/terminal-link-click-behavior.ts` (même commit) ; règles et valeurs seulement, code écrit
   pour Nyris.
+- Presse-papiers OSC 52, dans `crates/nyris-term/src/emulator.rs` (`OSC52_MAX`) : écriture de 96 Kio de
+  texte au plus (128 Kio de base64), d'après `src/shared/terminal/clipboard/osc52-clipboard.ts` ;
+  réglage `terminal.allow_osc52` vrai par défaut, d'après `src/shared/settings/default-global-settings.ts`
+  (même commit) ; valeurs seulement, code écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

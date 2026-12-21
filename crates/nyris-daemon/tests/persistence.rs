@@ -552,6 +552,46 @@ async fn layout_survives_restart() {
 mod unix {
     use super::*;
 
+    /// Écriture OSC 52 rejouée depuis le journal après `kill -9` du démon : jamais renvoyée au client
+    /// (seules les écritures vécues en direct partent).
+    #[tokio::test]
+    async fn osc52_not_replayed_on_restore() {
+        let mut home = Home::start().await;
+        let conn = home.conn().await;
+        let cwd = home.workdir("osc52");
+        let script =
+            r"printf '\033]52;c;dmlldXg=\007'; echo PRET; read x; echo APRES; exec sleep 600";
+        let id = conn
+            .terminal_create(create(&["sh", "-c", script], &cwd))
+            .await
+            .unwrap();
+        until(&conn, &id, "PRET", |l| has(l, "PRET")).await;
+
+        home.kill_daemon();
+        home.launch_daemon().await;
+        let conn = home.conn().await;
+        until_alive(&conn, &id).await;
+        let mut stream = conn.terminal_attach(&id, 80, 24).await.unwrap();
+        assert!(matches!(
+            timeout(WAIT, stream.next()).await.unwrap(),
+            Some(TerminalUpdate::Snapshot(_))
+        ));
+        // Frappe : cette connexion devient pilote, le terminal avance.
+        conn.terminal_input(&id, &line("go")).await.unwrap();
+        let mut clipboards = Vec::new();
+        loop {
+            let Some(TerminalUpdate::Frame(f)) = timeout(WAIT, stream.next()).await.unwrap() else {
+                panic!("image attendue");
+            };
+            clipboards.extend(f.clipboard.clone());
+            let text = f.rows.iter().flat_map(|r| &r.row).flat_map(|r| &r.runs);
+            if text.into_iter().any(|r| r.text.contains("APRES")) {
+                break;
+            }
+        }
+        assert!(clipboards.is_empty(), "{clipboards:?}");
+    }
+
     /// Ce qu'ont affiché les terminaux (journal, points de reprise) et la base restent à l'utilisateur :
     /// dossiers en 0700, fichiers en 0600, même s'ils existaient plus ouverts.
     #[tokio::test]

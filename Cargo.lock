@@ -5000,6 +5000,7 @@ dependencies = [
  "nyris-protocol",
  "prost",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

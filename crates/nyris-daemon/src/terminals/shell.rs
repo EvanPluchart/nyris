@@ -85,6 +85,18 @@ pub(crate) fn scrollback(settings: &Path) -> usize {
         })
 }
 
+/// Réglages d'un émulateur créé ou restauré maintenant : `terminal.scrollback`, et
+/// `terminal.allow_osc52` (écritures OSC 52 dans le presse-papiers ; vrai si le fichier, la clé ou sa
+/// valeur manque ou est invalide).
+pub(crate) fn emulator_options(settings: &Path) -> nyris_term::EmulatorOptions {
+    nyris_term::EmulatorOptions {
+        scrollback: scrollback(settings),
+        allow_osc52: terminal_setting(settings, "allow_osc52")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+    }
+}
+
 /// Sous-clé `key` de l'objet `terminal` de `settings.json`.
 fn terminal_setting(settings: &Path, key: &str) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(settings).ok()?;

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Line;
-use alacritty_terminal::term::{Config, MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermMode};
+use alacritty_terminal::term::{Config, MIN_COLUMNS, MIN_SCREEN_LINES, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{NamedColor, Processor, Rgb};
 
 use crate::snapshot::{self, Cursor, MAX_DIM, Row, Snapshot};
@@ -20,6 +20,28 @@ const VTE_SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Historique par défaut, en lignes (alacritty en garde 10 000).
 pub const DEFAULT_SCROLLBACK: usize = 5000;
+
+/// Texte d'une écriture OSC 52 au plus, en octets : 96 Kio, soit 128 Kio de base64 (valeur d'Orca,
+/// `src/shared/terminal/clipboard/osc52-clipboard.ts`, MIT). Au-delà, l'écriture est jetée.
+pub const OSC52_MAX: usize = 96 * 1024;
+
+/// Réglages d'un émulateur, fixés à sa création ou à sa restauration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmulatorOptions {
+    /// Limite d'historique de l'écran primaire, en lignes.
+    pub scrollback: usize,
+    /// Écritures OSC 52 dans le presse-papiers acceptées (les lectures ne sont jamais servies).
+    pub allow_osc52: bool,
+}
+
+impl Default for EmulatorOptions {
+    fn default() -> Self {
+        EmulatorOptions {
+            scrollback: DEFAULT_SCROLLBACK,
+            allow_osc52: true,
+        }
+    }
+}
 
 /// Couleurs annoncées aux applications qui interrogent le terminal (OSC 10/11) : celles du client pilote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +79,7 @@ impl EventListener for Events {
                 | Event::ColorRequest(..)
                 | Event::TextAreaSizeRequest(_)
                 | Event::Bell
+                | Event::ClipboardStore(..)
         ) {
             self.0.lock().unwrap_or_else(|e| e.into_inner()).push(event);
         }
@@ -98,6 +121,8 @@ pub struct Emulator {
     palette: ReplyPalette,
     cell: (u16, u16),
     bell: bool,
+    /// Dernière écriture OSC 52 pas encore prise.
+    clipboard: Option<String>,
     /// Limite d'historique de l'écran primaire.
     scrollback: usize,
 }
@@ -109,9 +134,24 @@ const _: () = {
 
 impl Emulator {
     pub fn new(cols: u16, rows: u16, scrollback: usize) -> Emulator {
+        let opts = EmulatorOptions {
+            scrollback,
+            ..EmulatorOptions::default()
+        };
+        Emulator::with_options(cols, rows, &opts)
+    }
+
+    pub fn with_options(cols: u16, rows: u16, opts: &EmulatorOptions) -> Emulator {
         let events = Events::default();
+        let scrollback = opts.scrollback;
         let config = Config {
             scrolling_history: scrollback,
+            // Lecture (`?`) jamais servie : un programme ne lit pas le presse-papiers de l'utilisateur.
+            osc52: if opts.allow_osc52 {
+                Osc52::OnlyCopy
+            } else {
+                Osc52::Disabled
+            },
             ..Config::default()
         };
         Emulator {
@@ -122,6 +162,7 @@ impl Emulator {
             palette: ReplyPalette::default(),
             cell: (8, 17),
             bell: false,
+            clipboard: None,
             scrollback,
         }
     }
@@ -196,8 +237,17 @@ impl Emulator {
 
     /// Reconstruit un émulateur depuis `snapshot()` ou `Snapshot::decode`, sans rien répondre.
     pub fn restore(snapshot: &Snapshot, scrollback: usize) -> Emulator {
-        let mut emu = Emulator::new(snapshot.cols, snapshot.rows, scrollback);
-        snapshot::apply(snapshot, &mut emu.term, &mut emu.parser, scrollback);
+        let opts = EmulatorOptions {
+            scrollback,
+            ..EmulatorOptions::default()
+        };
+        Emulator::restore_with_options(snapshot, &opts)
+    }
+
+    /// Comme [`Emulator::restore`], avec tous les réglages.
+    pub fn restore_with_options(snapshot: &Snapshot, opts: &EmulatorOptions) -> Emulator {
+        let mut emu = Emulator::with_options(snapshot.cols, snapshot.rows, opts);
+        snapshot::apply(snapshot, &mut emu.term, &mut emu.parser, opts.scrollback);
         emu.events.take();
         emu
     }
@@ -221,6 +271,11 @@ impl Emulator {
     /// Vrai si une sonnerie (BEL) a retenti depuis le dernier appel.
     pub fn take_bell(&mut self) -> bool {
         mem::take(&mut self.bell)
+    }
+
+    /// Dernière écriture OSC 52 (presse-papiers ou sélection) depuis le dernier appel.
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.clipboard.take()
     }
 
     /// `(colonnes, lignes)`.
@@ -309,8 +364,81 @@ impl Emulator {
                     self.replies.extend_from_slice(format(size).as_bytes());
                 }
                 Event::Bell => self.bell = true,
+                // Jamais le texte au journal (ni l'`Event` en `Debug`, qui le contient).
+                Event::ClipboardStore(_, text) if text.len() > OSC52_MAX => {
+                    tracing::warn!(len = text.len(), "écriture OSC 52 trop grande : jetée");
+                }
+                Event::ClipboardStore(_, text) => self.clipboard = Some(text),
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `n` fois « A » en base64 (`n` multiple de 3, plus un « A » si `extra`).
+    fn a_base64(n: usize, extra: bool) -> String {
+        "QUFB".repeat(n / 3) + if extra { "QQ==" } else { "" }
+    }
+
+    /// OSC 52 écrit : capté par défaut, la dernière écriture d'un bloc seulement, une fois ; base64
+    /// invalide ignoré.
+    #[test]
+    fn osc52_store_captured() {
+        let mut emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        emu.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(emu.take_clipboard().as_deref(), Some("hello"));
+        assert_eq!(emu.take_clipboard(), None);
+        emu.feed(b"\x1b]52;c;dW4=\x07\x1b]52;p;ZGV1eA==\x1b\\");
+        assert_eq!(emu.take_clipboard().as_deref(), Some("deux"));
+        emu.feed(b"\x1b]52;c;!!pas du base64!!\x07");
+        assert_eq!(emu.take_clipboard(), None);
+        assert!(emu.take_replies().is_empty());
+    }
+
+    /// Plus de 96 Kio de texte (128 Kio de base64) : jeté ; 96 Kio pile : gardé.
+    #[test]
+    fn osc52_over_cap_dropped() {
+        let mut emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        let at_cap = format!("\x1b]52;c;{}\x07", a_base64(OSC52_MAX, false));
+        emu.feed(at_cap.as_bytes());
+        assert_eq!(emu.take_clipboard().map(|t| t.len()), Some(OSC52_MAX));
+        let over = format!("\x1b]52;c;{}\x07", a_base64(OSC52_MAX, true));
+        emu.feed(over.as_bytes());
+        assert_eq!(emu.take_clipboard(), None);
+    }
+
+    /// Lecture (`?`) : jamais servie, ni réponse ni écriture ; réglage coupé : écriture ignorée.
+    #[test]
+    fn osc52_query_ignored() {
+        let mut emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        emu.feed(b"\x1b]52;c;?\x07\x1b]52;p;?\x1b\\");
+        assert!(emu.take_replies().is_empty());
+        assert_eq!(emu.take_clipboard(), None);
+        let off = EmulatorOptions {
+            allow_osc52: false,
+            ..EmulatorOptions::default()
+        };
+        let mut emu = Emulator::with_options(80, 24, &off);
+        emu.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(emu.take_clipboard(), None);
+    }
+
+    /// Restauration depuis un instantané : options appliquées, rien en attente.
+    #[test]
+    fn restore_with_options_keeps_them() {
+        let snapshot = Emulator::new(80, 24, DEFAULT_SCROLLBACK).snapshot();
+        let off = EmulatorOptions {
+            scrollback: 7,
+            allow_osc52: false,
+        };
+        let mut emu = Emulator::restore_with_options(&snapshot, &off);
+        assert_eq!(emu.scrollback_limit(), 7);
+        emu.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(emu.take_clipboard(), None);
+        assert_eq!(EmulatorOptions::default().scrollback, DEFAULT_SCROLLBACK);
     }
 }

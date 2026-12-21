@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nyris_protocol::v1::{self, Envelope, envelope, terminal_stream_item::Kind};
+use nyris_protocol::v1::{self, ClientKind, Envelope, envelope, terminal_stream_item::Kind};
 use nyris_term::Cursor;
 use prost::Message;
 use tokio::time::{Instant, sleep_until};
@@ -81,7 +81,8 @@ pub(super) async fn push(
             drop(permit);
             break;
         };
-        let Some(frame) = sent.frame(&view, seq) else {
+        let clipboard = view.clipboard.is_some() && clipboard_allowed(&term, &conn);
+        let Some(frame) = sent.frame(&view, seq, clipboard) else {
             continue;
         };
         let mut permit = Some(permit);
@@ -105,8 +106,18 @@ pub(super) async fn push(
     }
 }
 
+/// Le presse-papiers écrit par un programme (OSC 52) ne va qu'à la connexion pilote (la dernière qui
+/// a tapé), à défaut à chaque client `Desktop` ; jamais à la CLI.
+fn clipboard_allowed(term: &Terminal, conn: &ConnHandle) -> bool {
+    match term.meta().pilot {
+        Some(pilot) => pilot == conn.id,
+        None => conn.kind == ClientKind::Desktop,
+    }
+}
+
 /// Découpe une image de plus de `MESSAGE_BUDGET` octets : la première garde tout l'en-tête, les
-/// suivantes ne portent que des lignes (ni défilement, ni remise à zéro, ni titre, ni couleurs).
+/// suivantes ne portent que des lignes (ni défilement, ni remise à zéro, ni titre, ni couleurs, ni
+/// presse-papiers).
 fn split(mut frame: v1::Frame) -> Vec<v1::Frame> {
     if frame.encoded_len() <= MESSAGE_BUDGET {
         return vec![frame];
@@ -118,6 +129,7 @@ fn split(mut frame: v1::Frame) -> Vec<v1::Frame> {
         title: None,
         colors: Vec::new(),
         colors_changed: false,
+        clipboard: None,
         ..frame.clone()
     };
     let mut parts = Vec::new();
@@ -150,6 +162,9 @@ struct Sent {
     colors: Vec<(u16, [u8; 3])>,
     scrolled: u64,
     epoch: u64,
+    /// Numéro de la dernière écriture OSC 52 vue (envoyée ou non) ; celle de l'attachement n'est
+    /// jamais envoyée.
+    clipboard: u64,
 }
 
 impl Sent {
@@ -165,12 +180,14 @@ impl Sent {
             colors: view.colors.clone(),
             scrolled: view.scrolled,
             epoch: view.epoch,
+            clipboard: view.clipboard.as_ref().map_or(0, |(n, _)| *n),
         }
     }
 
     /// Image qui amène le client de ce qu'il affiche à `view` ; `None` si rien n'a changé. Le
-    /// client applique les mêmes règles (voir `Frame` dans `terminal.proto`).
-    fn frame(&mut self, view: &View, seq: u64) -> Option<v1::Frame> {
+    /// client applique les mêmes règles (voir `Frame` dans `terminal.proto`). `clipboard` : ce flux
+    /// reçoit le presse-papiers (`clipboard_allowed`).
+    fn frame(&mut self, view: &View, seq: u64, clipboard: bool) -> Option<v1::Frame> {
         let scrolled = view.scrolled.saturating_sub(self.scrolled);
         // Plus de lignes passées dans l'historique que le client n'en a à l'écran : il ne peut pas
         // les y remonter, son historique est à reprendre.
@@ -198,6 +215,11 @@ impl Sent {
             .collect();
         let title = (view.title != self.title).then(|| view.title.clone().unwrap_or_default());
         let colors_changed = view.colors != self.colors;
+        let clipboard = view
+            .clipboard
+            .as_ref()
+            .filter(|(n, _)| clipboard && *n != self.clipboard)
+            .map(|(_, text)| text.to_string());
         let unchanged = rows.is_empty()
             && scrolled == 0
             && !reset
@@ -206,7 +228,8 @@ impl Sent {
             && !colors_changed
             && view.cursor == self.cursor
             && view.modes == self.modes
-            && view.style == self.style;
+            && view.style == self.style
+            && clipboard.is_none();
         *self = Sent::new(view);
         (!unchanged).then(|| v1::Frame {
             seq,
@@ -235,6 +258,7 @@ impl Sent {
             colors_changed,
             lines_pushed: view.scrolled,
             epoch: view.epoch,
+            clipboard,
         })
     }
 }
@@ -291,6 +315,7 @@ pub(super) mod tests {
             colors: Vec::new(),
             scrolled,
             epoch,
+            clipboard: None,
         }
     }
 
@@ -315,6 +340,7 @@ pub(super) mod tests {
             colors: vec![v1::ColorOverride { index: 1, rgb: 2 }],
             colors_changed: true,
             lines: 100,
+            clipboard: Some("copié".into()),
             ..Default::default()
         };
         assert!(frame.encoded_len() > 3 * MESSAGE_BUDGET);
@@ -325,12 +351,14 @@ pub(super) mod tests {
         assert_eq!(indexes, (0..100).collect::<Vec<_>>());
         assert!(parts[0].history_reset && parts[0].scrolled_into_history == 3);
         assert!(parts[0].colors_changed && parts[0].colors.len() == 1);
+        assert_eq!(parts[0].clipboard.as_deref(), Some("copié"));
         assert!(parts[1..].iter().all(|p| {
             !p.history_reset
                 && p.scrolled_into_history == 0
                 && p.title.is_none()
                 && !p.colors_changed
                 && p.colors.is_empty()
+                && p.clipboard.is_none()
                 && p.lines == 100
         }));
     }
@@ -338,21 +366,21 @@ pub(super) mod tests {
     #[test]
     fn frames_send_only_what_the_client_lacks() {
         let mut sent = Sent::new(&view(&["a", "b", "c"], 0, 0));
-        assert_eq!(sent.frame(&view(&["a", "b", "c"], 0, 0), 1), None);
+        assert_eq!(sent.frame(&view(&["a", "b", "c"], 0, 0), 1, false), None);
         // Une ligne change.
-        let f = sent.frame(&view(&["a", "x", "c"], 0, 0), 1).unwrap();
+        let f = sent.frame(&view(&["a", "x", "c"], 0, 0), 1, false).unwrap();
         assert_eq!((indexes(&f), f.scrolled_into_history), (vec![1], 0));
         // Défilement d'une ligne : le client remonte les siennes, seule la nouvelle part.
-        let f = sent.frame(&view(&["x", "c", "d"], 1, 0), 2).unwrap();
+        let f = sent.frame(&view(&["x", "c", "d"], 1, 0), 2, false).unwrap();
         assert_eq!((indexes(&f), f.scrolled_into_history), (vec![2], 1));
         // Compteur absolu et époque : ceux de la vue reflétée.
         assert_eq!((f.lines_pushed, f.epoch), (1, 0));
         // Défilement plus grand que l'écran : historique à reprendre.
-        let f = sent.frame(&view(&["e", "f", "g"], 9, 0), 3).unwrap();
+        let f = sent.frame(&view(&["e", "f", "g"], 9, 0), 3, false).unwrap();
         assert_eq!(indexes(&f), [0, 1, 2]);
         assert!(f.history_reset && f.scrolled_into_history == 0);
         // Historique remplacé : tout part, sans défilement.
-        let f = sent.frame(&view(&["e", "f", "g"], 0, 1), 4).unwrap();
+        let f = sent.frame(&view(&["e", "f", "g"], 0, 1), 4, false).unwrap();
         assert_eq!((indexes(&f), f.history_reset), (vec![0, 1, 2], true));
         assert_eq!(f.scrolled_into_history, 0);
         assert_eq!((f.lines_pushed, f.epoch), (0, 1));
@@ -364,12 +392,12 @@ pub(super) mod tests {
         let mut sent = Sent::new(&view(&["a"], 0, 0));
         let mut v = view(&["a"], 0, 0);
         v.colors = vec![(1, [0x12, 0x34, 0x56]), (257, [0, 0, 0])];
-        let f = sent.frame(&v, 1).unwrap();
+        let f = sent.frame(&v, 1, false).unwrap();
         assert!(f.colors_changed && f.rows.is_empty());
         let rgb: Vec<(u32, u32)> = f.colors.iter().map(|c| (c.index, c.rgb)).collect();
         assert_eq!(rgb, [(1, 0x12_3456), (257, 0)]);
-        assert_eq!(sent.frame(&v, 2), None);
-        let f = sent.frame(&view(&["a"], 0, 0), 3).unwrap();
+        assert_eq!(sent.frame(&v, 2, false), None);
+        let f = sent.frame(&view(&["a"], 0, 0), 3, false).unwrap();
         assert!(f.colors_changed && f.colors.is_empty());
     }
 
@@ -379,10 +407,37 @@ pub(super) mod tests {
         let mut sent = Sent::new(&view(&["a"], 0, 0));
         let mut v = view(&["a"], 0, 0);
         v.style = (0, false, true);
-        let f = sent.frame(&v, 1).unwrap();
+        let f = sent.frame(&v, 1, false).unwrap();
         assert!(f.cursor_style_set && f.rows.is_empty());
         assert_eq!((f.cursor_shape, f.cursor_blinking), (0, false));
-        assert_eq!(sent.frame(&v, 2), None);
-        assert!(!sent.frame(&view(&["a"], 0, 0), 3).unwrap().cursor_style_set);
+        assert_eq!(sent.frame(&v, 2, false), None);
+        assert!(
+            !sent
+                .frame(&view(&["a"], 0, 0), 3, false)
+                .unwrap()
+                .cursor_style_set
+        );
+    }
+
+    /// Presse-papiers (OSC 52) : une image, une fois, même écran inchangé ; jamais celui d'avant
+    /// l'attachement ; un flux qui n'y a pas droit le passe pour de bon.
+    #[test]
+    fn frames_carry_clipboard_once() {
+        let mut base = view(&["a"], 0, 0);
+        base.clipboard = Some((1, "vieux".into()));
+        let mut sent = Sent::new(&base);
+        assert_eq!(sent.frame(&base, 1, true), None);
+        let mut v = view(&["a"], 0, 0);
+        v.clipboard = Some((2, "neuf".into()));
+        let f = sent.frame(&v, 2, true).unwrap();
+        assert_eq!(f.clipboard.as_deref(), Some("neuf"));
+        assert!(f.rows.is_empty());
+        assert_eq!(sent.frame(&v, 3, true), None);
+        v.clipboard = Some((3, "autre".into()));
+        assert_eq!(sent.frame(&v, 4, false), None);
+        assert_eq!(sent.frame(&v, 5, true), None);
+        v.rows[0] = row("b");
+        v.hashes[0] += 1;
+        assert_eq!(sent.frame(&v, 6, true).unwrap().clipboard, None);
     }
 }

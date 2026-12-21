@@ -663,6 +663,10 @@ impl TerminalView {
                 self.search_after_frame(&reset, cx);
             }
             Inbound::Update(TerminalUpdate::Frame(f)) => {
+                // OSC 52 : le démon ne l'envoie qu'au client pilote, selon `terminal.allow_osc52`.
+                if let Some(text) = &f.clipboard {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                }
                 // OSC 4/10/11 : les lignes inchangées se résolvent à nouveau.
                 if f.colors_changed {
                     self.line_cache.clear();
@@ -2591,6 +2595,34 @@ mod tests {
         tick(&mut s, 500);
         assert_eq!(s.offset(), before - 1);
         assert!(s.inputs().is_empty());
+    }
+
+    /// Presse-papiers écrit par un programme (OSC 52, routé par le démon) : écrit dans celui du système,
+    /// même sans focus ; une image sans lui n'y touche pas.
+    #[gpui::test]
+    fn frame_clipboard_written(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let clipboard = |s: &mut Setup| s.cx.read_from_clipboard().and_then(|i| i.text());
+        s.feed(snapshot(10, 3, &["a"], 0));
+        s.cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            clipboard: Some("de vim".into()),
+            ..Default::default()
+        })));
+        assert_eq!(clipboard(&mut s).as_deref(), Some("de vim"));
+        s.cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            rows: vec![v1::FrameRow {
+                index: 0,
+                row: Some(row("b")),
+            }],
+            ..Default::default()
+        })));
+        assert_eq!(clipboard(&mut s).as_deref(), Some("avant"));
     }
 
     /// Sélection poussée dans l'historique par une rafale, historique pas encore rechargé : ⌘C

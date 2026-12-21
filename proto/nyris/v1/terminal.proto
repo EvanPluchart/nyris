@@ -303,4 +303,8 @@ message Frame {
   uint64 epoch = 15;
   // Comme `TerminalSnapshot.cursor_style_set`.
   bool cursor_style_set = 16;
+  // Texte qu'un programme a écrit dans le presse-papiers (OSC 52, 96 Kio au plus), à écrire dans celui
+  // du système. Seulement dans le flux de la connexion pilote, à défaut dans chaque flux d'un client
+  // `Desktop` ; une fois par écriture, jamais dans un instantané. Un client ancien l'ignore.
+  optional string clipboard = 17;
 }

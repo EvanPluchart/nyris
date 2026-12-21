@@ -179,6 +179,8 @@ pub(super) struct View {
     pub scrolled: u64,
     /// Change quand l'historique est remplacé : bascule d'écran, effacement, redimensionnement.
     pub epoch: u64,
+    /// Dernière écriture OSC 52 vécue en direct, et son numéro (croissant, à partir de 1).
+    pub clipboard: Option<(u64, Arc<str>)>,
 }
 
 pub(super) struct Terminal {
@@ -340,6 +342,7 @@ impl Terminal {
             view: None,
             title,
             epoch: 0,
+            clipboard: None,
             marks: Marks::default(),
         };
         std::thread::Builder::new()
@@ -543,6 +546,8 @@ struct Session {
     view: Option<Arc<View>>,
     title: Option<String>,
     epoch: u64,
+    /// Voir `View::clipboard`.
+    clipboard: Option<(u64, Arc<str>)>,
     marks: Marks,
 }
 
@@ -959,8 +964,8 @@ impl Session {
         });
     }
 
-    /// Fait avancer l'émulateur par `step`, puis publie ce qui en découle : réponses, sonnerie, titre,
-    /// défilement, nouvelle génération.
+    /// Fait avancer l'émulateur par `step`, puis publie ce qui en découle : réponses, sonnerie,
+    /// presse-papiers, titre, défilement, nouvelle génération.
     fn apply(&mut self, step: impl FnOnce(&mut Emulator)) {
         let alt = self.emu.alt_screen();
         let (history, pushed) = (self.emu.history_size(), self.emu.lines_pushed());
@@ -1000,6 +1005,10 @@ impl Session {
                 terminal_id: self.id.clone(),
             };
             let _ = self.events.send(event(event::Kind::TerminalBell(bell)));
+        }
+        if let Some(text) = self.emu.take_clipboard() {
+            let n = self.clipboard.as_ref().map_or(1, |(n, _)| n + 1);
+            self.clipboard = Some((n, text.into()));
         }
         let title = self.emu.title().map(osc::clean_title);
         if title != self.title {
@@ -1176,6 +1185,7 @@ impl Session {
             colors: self.emu.color_overrides(),
             scrolled: self.emu.lines_pushed(),
             epoch: self.epoch,
+            clipboard: self.clipboard.clone(),
         });
         self.view = Some(view.clone());
         view

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nyris_term::Emulator;
+use nyris_term::{Emulator, EmulatorOptions};
 
 use super::journal::{self, Mark, Record};
 use super::{ADOPTED_SIZE, checkpoint};
@@ -76,23 +76,25 @@ pub(super) fn quarantine(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Repli après une relecture en échec : le point de reprise seul de `from`, sinon un émulateur vide ;
-/// puis une ligne qui dit l'historique perdu. Journal neuf. `scrollback` : limite d'historique.
-pub(super) fn fallback(from: Option<PathBuf>, scrollback: usize) -> Restored {
+/// puis une ligne qui dit l'historique perdu. Journal neuf. `opts` : réglages de l'émulateur.
+pub(super) fn fallback(from: Option<PathBuf>, opts: &EmulatorOptions) -> Restored {
+    let opts = *opts;
     let checkpoint = from.and_then(|from| {
         guarded(move || {
             let c = checkpoint::read(&from).ok()??;
-            Some((Emulator::restore(&c.snapshot, scrollback), c.offset))
+            Some((Emulator::restore_with_options(&c.snapshot, &opts), c.offset))
         })
         .flatten()
     });
     let (mut emu, end) = checkpoint.unwrap_or_else(|| {
         let (cols, rows) = ADOPTED_SIZE;
-        (Emulator::new(cols, rows, scrollback), 0)
+        (Emulator::with_options(cols, rows, &opts), 0)
     });
     emu.force_safe_point();
     emu.feed(LOST.as_bytes());
     emu.take_replies();
     emu.take_bell();
+    emu.take_clipboard();
     Restored {
         emu,
         end,
@@ -103,10 +105,10 @@ pub(super) fn fallback(from: Option<PathBuf>, scrollback: usize) -> Restored {
 
 /// Point de reprise de `dir` (sinon un émulateur vide), puis les trames du journal qui le suivent, dans
 /// l'ordre de `seq`. Un trou de `seq` ou un recouvrement d'offsets arrête la relecture : l'écran est celui
-/// du point de reprise et des trames d'avant. Ne répond à rien (les réponses sont jetées). `None` : point
-/// de reprise illisible, le dossier va en quarantaine. `scrollback` : limite d'historique (réglage du
-/// moment, qui peut différer de celle du point de reprise).
-pub(super) fn load(dir: &Path, scrollback: usize) -> Option<Restored> {
+/// du point de reprise et des trames d'avant. Ne répond à rien (réponses, sonnerie et presse-papiers jetés). `None` : point
+/// de reprise illisible, le dossier va en quarantaine. `opts` : réglages de l'émulateur (ceux du
+/// moment : la limite d'historique peut différer de celle du point de reprise).
+pub(super) fn load(dir: &Path, opts: &EmulatorOptions) -> Option<Restored> {
     let checkpoint = checkpoint::read(dir)
         .inspect_err(
             |e| tracing::error!(dir = %dir.display(), error = %e, "point de reprise illisible"),
@@ -114,12 +116,12 @@ pub(super) fn load(dir: &Path, scrollback: usize) -> Option<Restored> {
         .ok()?;
     let (mut emu, mut end, mut seq) = match checkpoint {
         Some(c) => (
-            Emulator::restore(&c.snapshot, scrollback),
+            Emulator::restore_with_options(&c.snapshot, opts),
             c.offset,
             c.next_seq,
         ),
         None => (
-            Emulator::new(ADOPTED_SIZE.0, ADOPTED_SIZE.1, scrollback),
+            Emulator::with_options(ADOPTED_SIZE.0, ADOPTED_SIZE.1, opts),
             0,
             0,
         ),
@@ -164,6 +166,7 @@ pub(super) fn load(dir: &Path, scrollback: usize) -> Option<Restored> {
     }
     emu.take_replies();
     emu.take_bell();
+    emu.take_clipboard();
     Some(Restored {
         emu,
         end,

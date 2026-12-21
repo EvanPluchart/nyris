@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use nyris_protocol::v1::{self, ClientKind, Envelope, event, response};
 use nyris_runtime::Paths;
-use nyris_term::{Emulator, ReplyPalette};
+use nyris_term::{Emulator, EmulatorOptions, ReplyPalette};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{sleep, timeout, timeout_at};
@@ -342,9 +342,9 @@ impl Terminals {
         let _ = self.out.events.send(v1::Event { kind: Some(kind) });
     }
 
-    /// Limite d'historique d'un terminal créé ou restauré maintenant (`terminal.scrollback`).
-    fn scrollback_limit(&self) -> usize {
-        shell::scrollback(&self.settings)
+    /// Réglages d'un émulateur créé ou restauré maintenant (`shell::emulator_options`).
+    fn emulator_options(&self) -> EmulatorOptions {
+        shell::emulator_options(&self.settings)
     }
 
     /// `TerminalExited` de chaque terminal sorti encore connu : renvoyés à un client qui a perdu des
@@ -405,7 +405,7 @@ impl Terminals {
     /// vide, puis les octets non accusés.
     fn adopt(&self, pty_id: &str, size: (u16, u16), accepted: u64) -> Option<Arc<Terminal>> {
         let out = self.out.clone();
-        let emu = Emulator::new(size.0, size.1, self.scrollback_limit());
+        let emu = Emulator::with_options(size.0, size.1, &self.emulator_options());
         let store = self.new_store(pty_id);
         // En base seulement s'il a un dossier : il sera restauré au prochain démarrage.
         if let Some(p) = self.persist.as_ref().filter(|_| store.is_some()) {
@@ -449,7 +449,7 @@ impl Terminals {
                 return;
             }
         };
-        let scrollback = self.scrollback_limit();
+        let opts = self.emulator_options();
         for row in rows {
             let Some(dir) = p.dir_of(&row.id) else {
                 continue;
@@ -467,7 +467,7 @@ impl Terminals {
             // terminal, mis en quarantaine (jamais supprimé) et repris sur son point de reprise seul.
             let load = {
                 let dir = dir.clone();
-                restore::guarded(move || restore::load(&dir, scrollback)).flatten()
+                restore::guarded(move || restore::load(&dir, &opts)).flatten()
             };
             let (restored, store) = match load {
                 Some(restored) => {
@@ -480,7 +480,7 @@ impl Terminals {
                             pty_id = row.id,
                             "relecture en échec : dossier en quarantaine"
                         );
-                        let restored = restore::fallback(Some(quarantined), scrollback);
+                        let restored = restore::fallback(Some(quarantined), &opts);
                         (restored, Store::create(dir))
                     }
                     // Dossier non déplacé : laissé intact (rien n'y est écrit), sans persistance pour
@@ -490,7 +490,7 @@ impl Terminals {
                             pty_id = row.id,
                             "relecture en échec, quarantaine impossible : terminal sans persistance"
                         );
-                        let restored = restore::fallback(Some(dir), scrollback);
+                        let restored = restore::fallback(Some(dir), &opts);
                         (restored, Err(io::Error::other("dossier laissé intact")))
                     }
                 },
@@ -875,7 +875,7 @@ impl Terminals {
                 .terminal_insert(&id, &cwd, req.background)
                 .map_err(|e| error("db", e.to_string()))?;
         }
-        let emu = Emulator::new(cols, rows, self.scrollback_limit());
+        let emu = Emulator::with_options(cols, rows, &self.emulator_options());
         let store = self.new_store(&id);
         let started = Terminal::start(
             id.clone(),
@@ -2450,5 +2450,125 @@ mod tests {
             item.kind,
             Some(terminal_stream_item::Kind::End(_))
         ));
+    }
+
+    /// Connexion de test `id`, de type `kind`, et ce que le démon lui envoie.
+    fn test_conn(id: u64, kind: ClientKind) -> (ConnHandle, mpsc::Receiver<Envelope>) {
+        let (tx, rx) = mpsc::channel(256);
+        (ConnHandle { tx, id, kind }, rx)
+    }
+
+    async fn attach_to(terminals: &Terminals, conn: &ConnHandle, id: &str) {
+        let attach = v1::TerminalAttach {
+            terminal_id: id.into(),
+            cols: 80,
+            rows: 24,
+            stream_id: 1,
+        };
+        terminals.attach(conn, attach).await.unwrap();
+    }
+
+    /// Images reçues par `rx`, jusqu'à la première qui satisfait `done` comprise.
+    async fn frames_until(
+        rx: &mut mpsc::Receiver<Envelope>,
+        done: impl Fn(&v1::Frame) -> bool,
+    ) -> Vec<v1::Frame> {
+        let mut frames = Vec::new();
+        timeout(WAIT, async {
+            loop {
+                let envelope = rx.recv().await.expect("flux fermé");
+                let Some(envelope::Kind::StreamData(data)) = envelope.kind else {
+                    continue;
+                };
+                let item = v1::TerminalStreamItem::decode(data.data.as_slice()).unwrap();
+                if let Some(terminal_stream_item::Kind::Frame(f)) = item.kind {
+                    let stop = done(&f);
+                    frames.push(f);
+                    if stop {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("image attendue pas vue en {WAIT:?} : {frames:?}"));
+        frames
+    }
+
+    fn shows(f: &v1::Frame, text: &str) -> bool {
+        f.rows
+            .iter()
+            .flat_map(|r| &r.row)
+            .flat_map(|r| &r.runs)
+            .any(|r| r.text.contains(text))
+    }
+
+    fn clipboards(frames: &[v1::Frame]) -> Vec<&str> {
+        frames
+            .iter()
+            .filter_map(|f| f.clipboard.as_deref())
+            .collect()
+    }
+
+    /// OSC 52 : sans pilote, chaque client Desktop (jamais la CLI) ; avec un pilote (celui qui a tapé),
+    /// lui seul. Écran inchangé (curseur immobile) : l'image part quand même.
+    #[tokio::test]
+    async fn osc52_reaches_pilot_only() {
+        let (terminals, _host) = bare();
+        let term = add(&terminals, "t");
+        let (a, mut rx_a) = test_conn(1, ClientKind::Desktop);
+        let (b, mut rx_b) = test_conn(2, ClientKind::Desktop);
+        let (cli, mut rx_cli) = test_conn(3, ClientKind::Cli);
+        for conn in [&a, &b, &cli] {
+            attach_to(&terminals, conn, "t").await;
+        }
+        let mut end = 0;
+        let mut feed = |bytes: &[u8]| {
+            end += bytes.len() as u64;
+            term.feed(bytes.to_vec(), end);
+        };
+        feed(b"\x1b]52;c;dW4=\x07");
+        for rx in [&mut rx_a, &mut rx_b] {
+            let frames = frames_until(rx, |f| f.clipboard.is_some()).await;
+            assert_eq!(clipboards(&frames), ["un"]);
+            assert!(frames.last().unwrap().rows.is_empty(), "écran inchangé");
+        }
+        feed(b"x");
+        let frames = frames_until(&mut rx_cli, |f| shows(f, "x")).await;
+        assert!(clipboards(&frames).is_empty(), "{frames:?}");
+
+        terminals
+            .queue(&a, "t", None, Some(Op::Write(b"k".to_vec())))
+            .unwrap();
+        assert_eq!(terminals.get("t").unwrap().meta().pilot, Some(1));
+        feed(b"\x1b]52;c;ZGV1eA==\x07y");
+        let frames = frames_until(&mut rx_a, |f| shows(f, "y")).await;
+        assert_eq!(clipboards(&frames), ["deux"]);
+        let frames = frames_until(&mut rx_b, |f| shows(f, "y")).await;
+        assert!(clipboards(&frames).is_empty(), "{frames:?}");
+    }
+
+    /// `terminal.allow_osc52` de `settings.json` : absent, vrai (le presse-papiers part) ; faux, un
+    /// terminal créé ensuite n'écrit rien.
+    #[tokio::test]
+    async fn osc52_disabled_by_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut terminals, _host) = bare();
+        terminals.settings = dir.path().join("settings.json");
+        let mut seen = Vec::new();
+        for (id, conn_id) in [("on", 1), ("off", 2)] {
+            if id == "off" {
+                std::fs::write(&terminals.settings, r#"{"terminal":{"allow_osc52":false}}"#)
+                    .unwrap();
+            }
+            let term = terminals.adopt(id, (80, 24), 0).unwrap();
+            let (conn, mut rx) = test_conn(conn_id, ClientKind::Desktop);
+            attach_to(&terminals, &conn, id).await;
+            let bytes = b"\x1b]52;c;aGVsbG8=\x07fin";
+            term.feed(bytes.to_vec(), bytes.len() as u64);
+            let frames = frames_until(&mut rx, |f| shows(f, "fin")).await;
+            seen.push(clipboards(&frames).join(","));
+        }
+        assert_eq!(seen, ["hello", ""]);
     }
 }
