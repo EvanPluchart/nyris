@@ -465,6 +465,36 @@ async fn inspect_reports_cwd_after_cd() {
     }
 }
 
+/// Sonde avant fermeture, intégration désactivée (le groupe au premier plan seul en décide) : `sleep`
+/// au premier plan → `BUSY` ; interrompu, de retour à l'invite → `IDLE`.
+#[tokio::test]
+async fn probe_reports_busy_foreground() {
+    use v1::ProbeState::{Busy, Idle};
+    let shell = find_shell("bash").unwrap_or_else(|| "/bin/sh".into());
+    let settings = r#"{"terminal":{"shell_integration":false}}"#;
+    let home = Home::start(&shell, &[], Some(settings)).await;
+    let conn = home.conn().await;
+    let id = home.terminal(&conn, &home.home).await;
+    probe_until(&conn, &id, Idle).await;
+    conn.terminal_input(&id, b"sleep 30\n").await.unwrap();
+    probe_until(&conn, &id, Busy).await;
+    conn.terminal_input(&id, b"\x03").await.unwrap();
+    probe_until(&conn, &id, Idle).await;
+}
+
+/// Sonde de `id` jusqu'à `want`, au plus `WAIT`.
+async fn probe_until(conn: &Connection, id: &str, want: v1::ProbeState) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let got = conn.terminal_probe(id).await.unwrap();
+        if got == want {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{want:?} attendu, {got:?} reçu");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// `ZDOTDIR` de l'utilisateur dans l'environnement du démon : le shell de connexion résolu lit ses
 /// fichiers là (pas ceux de `$HOME`), et un terminal zsh retrouve ce `ZDOTDIR`.
 #[tokio::test]

@@ -380,7 +380,21 @@ async fn hello_ack_announces_mux_v1() {
         conn.hello_ack().capabilities
     );
     assert!(conn.supports(nyris_protocol::CAP_TERMINAL_SEARCH));
+    assert!(conn.supports(nyris_protocol::CAP_TERMINAL_PROBE));
     conn.shutdown().await.unwrap();
+}
+
+/// Démon sans `terminal.probe.v1` (plus ancien) : la sonde échoue aussitôt, sans rien envoyer (l'app
+/// demande alors confirmation).
+#[tokio::test]
+async fn probe_without_capability_fails_unsent() {
+    let mut fake = Fake::new().await;
+    let (conn, _server) = fake.pair().await;
+    assert!(!conn.supports(nyris_protocol::CAP_TERMINAL_PROBE));
+    match timeout(WAIT, conn.terminal_probe("t")).await.unwrap() {
+        Err(ClientError::Daemon(e)) => assert_eq!(e.code, "unknown_method"),
+        other => panic!("unknown_method attendu : {other:?}"),
+    }
 }
 
 /// Démon sans `terminal.search.v1` (plus ancien) : la recherche échoue aussitôt, rien n'est envoyé.

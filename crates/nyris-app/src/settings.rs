@@ -51,6 +51,8 @@ pub struct TerminalSettings {
     pub copy_on_select: bool,
     /// Clic droit : colle au lieu d'ouvrir le menu (vrai par défaut sous Windows seulement).
     pub right_click_paste: bool,
+    /// Fermer un panneau où tourne un programme demande confirmation.
+    pub confirm_close_running: bool,
 }
 
 impl Default for TerminalSettings {
@@ -68,6 +70,8 @@ impl Default for TerminalSettings {
             // Défauts d'Orca (`default-global-settings.ts`, l. 115–117 et 139).
             copy_on_select: false,
             right_click_paste: cfg!(target_os = "windows"),
+            // Inverse de `skipCloseTerminalWithRunningProcessConfirm` (faux), l. 234.
+            confirm_close_running: true,
         }
     }
 }
@@ -147,6 +151,9 @@ impl Settings {
         read("right_click_paste", &mut |v| {
             v.as_bool().map(|b| out.right_click_paste = b).is_some()
         });
+        read("confirm_close_running", &mut |v| {
+            v.as_bool().map(|b| out.confirm_close_running = b).is_some()
+        });
         read("minimum_contrast", &mut |v| match v {
             Value::Null => true,
             _ => bounded("minimum_contrast", v, 1.0, 21.0)
@@ -167,9 +174,9 @@ impl Settings {
         (out, warnings)
     }
 
-    /// Écrit `terminal.font_size` (ramenée à 6–72), ou la retire avec `None`. Les autres sous-clés de
-    /// `terminal` restent ; une valeur `terminal` qui n'est pas un objet (déjà invalide) est remplacée.
-    pub fn set_terminal_font_size(&mut self, size: Option<f32>) {
+    /// Sous-clés de `terminal`, à modifier. Les autres restent ; une valeur `terminal` qui n'est pas un
+    /// objet (déjà invalide) est remplacée.
+    fn terminal_table(&mut self) -> &mut Map<String, Value> {
         let terminal = self
             .rest
             .entry("terminal")
@@ -180,6 +187,18 @@ impl Settings {
         let Value::Object(table) = terminal else {
             unreachable!("objet posé juste au-dessus");
         };
+        table
+    }
+
+    /// Écrit `terminal.confirm_close_running`.
+    pub fn set_terminal_confirm_close_running(&mut self, on: bool) {
+        self.terminal_table()
+            .insert("confirm_close_running".into(), Value::Bool(on));
+    }
+
+    /// Écrit `terminal.font_size` (ramenée à 6–72), ou la retire avec `None`.
+    pub fn set_terminal_font_size(&mut self, size: Option<f32>) {
+        let table = self.terminal_table();
         match size {
             None => {
                 table.shift_remove("font_size");
@@ -320,12 +339,13 @@ mod tests {
         assert!(defaults.cursor_blink && defaults.bold_is_bright && !defaults.option_as_alt);
         assert_eq!(defaults.minimum_contrast, None);
         assert_eq!(defaults.padding, (8.0, 6.0));
+        assert!(defaults.confirm_close_running);
 
         let (t, warnings) = terminal_of(
             r#"{"terminal":{"font_size":200,"line_height":0.1,"minimum_contrast":40,
                 "font_family":"Menlo","cursor_style":"bar","cursor_blink":false,
                 "bold_is_bright":false,"padding":[4,2],"scrollback":9000,
-                "copy_on_select":true,"right_click_paste":true}}"#,
+                "copy_on_select":true,"right_click_paste":true,"confirm_close_running":false}}"#,
         );
         assert_eq!(warnings.len(), 3, "bornes signalées : {warnings:?}");
         assert_eq!(t.font_size, 72.0);
@@ -335,9 +355,18 @@ mod tests {
         assert_eq!(t.cursor_style, CursorStyle::Bar);
         assert!(!t.cursor_blink && !t.bold_is_bright);
         assert!(t.copy_on_select && t.right_click_paste);
+        assert!(!t.confirm_close_running);
         assert_eq!(t.padding, (4.0, 2.0));
         let (t, _) = terminal_of(r#"{"terminal":{"font_size":1,"minimum_contrast":0}}"#);
         assert_eq!((t.font_size, t.minimum_contrast), (6.0, Some(1.0)));
+        // Valeur invalide : défaut gardé, avertissement (toast).
+        let (t, warnings) = terminal_of(r#"{"terminal":{"confirm_close_running":"non"}}"#);
+        assert!(t.confirm_close_running);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("confirm_close_running"),
+            "{warnings:?}"
+        );
     }
 
     /// Valeur hors bornes : ramenée à la borne, et l'utilisateur le saura (report 18).

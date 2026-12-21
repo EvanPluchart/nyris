@@ -126,6 +126,13 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   seulement, code écrit pour Nyris. Nyris ignore en plus les chemins qu'aucune citation ne protège
   dans tous les shells (`\` sous Unix ; `$`, `` ` ``, `%`, `!`, `^`, `"` et guillemets typographiques
   sous Windows).
+- Confirmation avant de fermer un terminal occupé, dans `crates/nyris-app/src/terminal/close_guard.rs` :
+  sonde attendue 4 s au plus, puis confirmation (`RUNNING_CLOSE_PROBE_TIMEOUT_MS` de
+  `src/renderer/src/components/terminal/tab-lifecycle/terminal-close-ptys.ts`), dialogue avec case
+  « Ne plus demander » d'après `terminal-pane/layout/close/RunningTerminalCloseDialogSurface.tsx`,
+  réglage `terminal.confirm_close_running` vrai par défaut (inverse de
+  `skipCloseTerminalWithRunningProcessConfirm`, `src/shared/settings/default-global-settings.ts`
+  l. 234) (même commit) ; valeurs et comportement seulement, code écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

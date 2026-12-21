@@ -32,6 +32,7 @@ use crate::gpui_tokio::{JoinError, Tokio};
 use crate::menus::{AppSettings, save_settings, show_toast};
 use crate::settings::TerminalSettings;
 use crate::terminal::clipboard::{ContextSource, context_text};
+use crate::terminal::close_guard;
 use crate::terminal::link::{Link, Started, spawn_link, started};
 use crate::terminal::model::sanitize_title;
 use crate::terminal::view::{TerminalEvent, TerminalView, offline_hint};
@@ -86,6 +87,8 @@ pub struct Workspace {
     /// Panneaux dont le shell est attendu (`wait_started`) sur la connexion actuelle : jamais deux
     /// attentes pour le même.
     waiting: HashSet<String>,
+    /// Panneaux dont la fermeture attend la sonde du démon : un second « Fermer » est ignoré.
+    probing: HashSet<String>,
 }
 
 impl Default for Workspace {
@@ -107,6 +110,7 @@ impl Workspace {
             launched: false,
             subscriptions: HashMap::new(),
             waiting: HashSet::new(),
+            probing: HashSet::new(),
         }
     }
 
@@ -315,18 +319,66 @@ impl Workspace {
         .detach();
     }
 
-    /// Ferme le panneau actif : son terminal est tué, le précédent prend le focus.
+    /// Ferme le panneau actif : son terminal est tué, le précédent prend le focus. Un terminal vivant
+    /// est d'abord sondé (`close_guard`) : un programme en cours, ou pas de réponse, demande
+    /// confirmation.
     pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.tree.as_ref().and_then(Node::active).map(str::to_owned) else {
             return;
         };
-        // Sans démon, le terminal survivrait au panneau : rien n'est fermé.
+        let Some(conn) = self.conn.clone() else {
+            offline_hint(cx);
+            return;
+        };
+        let exited = self
+            .panes
+            .get(&id)
+            .is_some_and(|v| v.read(cx).model.exited.is_some());
+        if exited || !close_guard::enabled(cx) {
+            self.close_pane(&id, window, cx);
+            return;
+        }
+        if !self.probing.insert(id.clone()) {
+            return;
+        }
+        let probe = close_guard::probe(conn, id.clone(), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let state = probe.await;
+            this.update_in(cx, |ws, window, cx| {
+                ws.probing.remove(&id);
+                // Panneau parti entre-temps (sorti, retiré ailleurs) : rien à fermer.
+                if !ws.panes.contains_key(&id) {
+                    return;
+                }
+                if state == v1::ProbeState::Idle {
+                    ws.close_pane(&id, window, cx);
+                    return;
+                }
+                let this = cx.weak_entity();
+                close_guard::confirm(window, cx, move |window, cx| {
+                    this.update(cx, |ws, cx| {
+                        if ws.panes.contains_key(&id) {
+                            ws.close_pane(&id, window, cx);
+                            ws.focus_active(window, cx);
+                        }
+                    })
+                    .ok();
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Tue le terminal `id` et retire son panneau. Sans démon, le terminal survivrait au panneau : rien
+    /// n'est fermé.
+    fn close_pane(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.conn.is_none() {
             offline_hint(cx);
             return;
         }
-        self.kill(&id, cx);
-        self.remove_pane(&id, window, cx);
+        self.kill(id, cx);
+        self.remove_pane(id, window, cx);
     }
 
     /// Panneau suivant ou précédent, dans l'ordre de l'arbre, en boucle.
@@ -1207,6 +1259,22 @@ mod tests {
         fn has_banner(&mut self) -> bool {
             self.cx.debug_bounds("exit-banner").is_some()
         }
+
+        fn dialog(&mut self) -> bool {
+            use gpui_kit::component::WindowExt as _;
+            self.cx.update(|window, cx| window.has_active_dialog(cx))
+        }
+
+        fn probe(&mut self, id: &str) -> v1::ProbeState {
+            let (conn, id) = (self.conn.clone(), id.to_owned());
+            self.block(async move { conn.terminal_probe(&id).await.unwrap() })
+        }
+
+        fn click(&mut self, selector: &'static str) {
+            let bounds = self.cx.debug_bounds(selector).expect(selector);
+            self.cx
+                .simulate_click(bounds.center(), gpui::Modifiers::default());
+        }
     }
 
     fn pane(id: &str, active: bool) -> serde_json::Value {
@@ -1882,5 +1950,140 @@ mod tests {
         h.block(async move { conn.terminal_kill(&id).await.unwrap() });
         wait(&mut h, "panneau fermé", |h| h.panes() == [a.clone()]);
         wait(&mut h, "disposition écrite", |h| h.settled());
+    }
+
+    /// Programme au premier plan (`sleep`, vraie sonde du démon) : fermer demande confirmation ;
+    /// « Annuler » garde le panneau et son terminal, et rend le focus au panneau.
+    #[gpui::test]
+    fn close_busy_pane_asks(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        wait(&mut h, "focalisé", |h| h.focused(&a));
+        h.ready(&a);
+        h.type_in(&a, b"sleep 30\r");
+        wait(&mut h, "sleep au premier plan", |h| {
+            h.probe(&a) == v1::ProbeState::Busy
+        });
+        h.cx.dispatch_action(ClosePane);
+        wait(&mut h, "dialogue", |h| h.dialog());
+        assert_eq!(h.panes(), [a.as_str()], "rien fermé sans réponse");
+        h.click("close-running-cancel");
+        wait(&mut h, "dialogue fermé", |h| !h.dialog());
+        assert_eq!(h.panes(), [a.as_str()], "annulé : panneau gardé");
+        assert!(h.known(&a), "annulé : terminal gardé");
+        wait(&mut h, "focus rendu au panneau", |h| h.focused(&a));
+    }
+
+    /// Shell à son invite (vraie sonde) : sondé, puis fermé sans dialogue.
+    #[gpui::test]
+    fn close_idle_pane_no_dialog(cx: &mut TestAppContext) {
+        use crate::terminal::close_guard::tests::PROBES;
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        h.ready(&a);
+        h.cx.dispatch_action(ClosePane);
+        wait(&mut h, "fermé", |h| h.panes().is_empty());
+        assert!(!h.dialog(), "au repos : pas de dialogue");
+        assert_eq!(PROBES.with(|n| n.get()), 1, "sondé");
+        wait(&mut h, "terminal oublié", |h| !h.known(&a));
+    }
+
+    /// Sonde sans réponse : rien avant 4 s, puis le dialogue ; un second ⌘W pendant la sonde n'en lance
+    /// pas d'autre. Entrée : fermé quand même, le panneau restant reprend le focus.
+    #[gpui::test]
+    fn probe_timeout_asks(cx: &mut TestAppContext) {
+        use crate::terminal::close_guard::PROBE_TIMEOUT;
+        use crate::terminal::close_guard::tests::{FAKE, PROBES};
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        h.cx.dispatch_action(NewTerminal);
+        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
+        let b = h.panes()[1].clone();
+        wait(&mut h, "le nouveau focalisé", |h| h.focused(&b));
+        FAKE.with(|f| *f.borrow_mut() = Some(None));
+        h.cx.dispatch_action(ClosePane);
+        h.cx.dispatch_action(ClosePane);
+        frame(h.cx);
+        assert_eq!(PROBES.with(|n| n.get()), 1, "une sonde à la fois");
+        h.cx.executor()
+            .advance_clock(PROBE_TIMEOUT - Duration::from_millis(1));
+        frame(h.cx);
+        assert!(!h.dialog(), "délai pas écoulé");
+        assert_eq!(h.panes(), [a.clone(), b.clone()]);
+        h.cx.executor().advance_clock(Duration::from_millis(1));
+        wait(&mut h, "dialogue après le délai", |h| h.dialog());
+        assert_eq!(h.panes(), [a.clone(), b.clone()]);
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "fermé quand même", |h| h.panes() == [a.clone()]);
+        assert!(!h.dialog());
+        wait(&mut h, "focus au panneau restant", |h| h.focused(&a));
+        wait(&mut h, "terminal oublié", |h| !h.known(&b));
+    }
+
+    /// « Ne plus demander » cochée, puis « Fermer quand même » : `terminal.confirm_close_running` à faux
+    /// dans `settings.json`, autres clés gardées ; le panneau suivant se ferme sans sonde.
+    #[gpui::test]
+    fn dont_ask_again_saves_setting(cx: &mut TestAppContext) {
+        use crate::terminal::close_guard::tests::{FAKE, PROBES};
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(
+            &file,
+            r#"{"theme":"dark","terminal":{"font_size":15},"editeur":{"x":1}}"#,
+        )
+        .unwrap();
+        let crate::settings::Loaded::Ok(settings) = crate::settings::load(&file) else {
+            panic!("réglages attendus");
+        };
+        cx.update(|cx| {
+            cx.set_global(AppSettings {
+                settings,
+                path: Some(file.clone()),
+            })
+        });
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        h.cx.dispatch_action(NewTerminal);
+        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
+        let b = h.panes()[1].clone();
+        wait(&mut h, "le nouveau focalisé", |h| h.focused(&b));
+        FAKE.with(|f| *f.borrow_mut() = Some(Some(v1::ProbeState::Busy)));
+        h.cx.dispatch_action(ClosePane);
+        wait(&mut h, "dialogue", |h| h.dialog());
+        let row = h.cx.debug_bounds("close-running-dont-ask").unwrap();
+        // La case, au début de la ligne.
+        let at = gpui::point(row.origin.x + px(8.), row.center().y);
+        h.cx.simulate_click(at, gpui::Modifiers::default());
+        frame(h.cx);
+        h.click("close-running-confirm");
+        wait(&mut h, "fermé", |h| h.panes() == [a.clone()]);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["terminal"]["confirm_close_running"], false, "{saved}");
+        assert_eq!(saved["terminal"]["font_size"], 15, "{saved}");
+        assert_eq!(saved["editeur"]["x"], 1, "{saved}");
+        assert_eq!(saved["theme"], "dark", "{saved}");
+        // Plus demandé : le dernier panneau se ferme sans sonde ni dialogue.
+        wait(&mut h, "focus au panneau restant", |h| h.focused(&a));
+        h.cx.dispatch_action(ClosePane);
+        wait(&mut h, "dernier fermé", |h| h.panes().is_empty());
+        assert!(!h.dialog());
+        assert_eq!(PROBES.with(|n| n.get()), 1, "une seule sonde");
     }
 }

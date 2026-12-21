@@ -241,6 +241,24 @@ impl Connection {
         }
     }
 
+    /// Un programme tourne-t-il dans le terminal (voir `TerminalProbe`) ? Démon sans la capacité
+    /// `terminal.probe.v1` : erreur `unknown_method`, sans rien envoyer.
+    pub async fn terminal_probe(&self, terminal_id: &str) -> Result<v1::ProbeState, ClientError> {
+        if !self.supports(nyris_protocol::CAP_TERMINAL_PROBE) {
+            return Err(ClientError::Daemon(v1::Error {
+                code: "unknown_method".into(),
+                message: "sonde non prise en charge par ce démon".into(),
+            }));
+        }
+        let probe = v1::TerminalProbe {
+            terminal_id: terminal_id.into(),
+        };
+        match self.request(Method::TerminalProbe(probe)).await? {
+            Reply::Probe(probe) => Ok(probe.state()),
+            other => Err(unexpected("Probe", other)),
+        }
+    }
+
     /// Vivant : SIGHUP ; déjà sorti : le terminal est oublié.
     pub async fn terminal_kill(&self, terminal_id: &str) -> Result<(), ClientError> {
         let kill = v1::TerminalKill {

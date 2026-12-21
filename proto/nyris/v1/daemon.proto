@@ -37,6 +37,7 @@ message HelloAck {
   // routées par `Response.id`, dans n'importe quel ordre), `Event` et
   // `StreamData` intercalés à tout moment entre les réponses.
   // "terminal.search.v1" : `TerminalSearch`.
+  // "terminal.probe.v1" : `TerminalProbe`.
   repeated string capabilities = 4;
 }
 enum RejectReason { REJECT_REASON_UNSPECIFIED = 0; REJECT_REASON_BAD_TOKEN = 1; REJECT_REASON_UNSUPPORTED_VERSION = 2; REJECT_REASON_UNSUPPORTED_AUTH = 3; }
@@ -63,6 +64,7 @@ message Request {
     TerminalReset terminal_reset = 17;
     TerminalLastOutput terminal_last_output = 18;
     TerminalSearch terminal_search = 19;
+    TerminalProbe terminal_probe = 20;
   }
 }
 message GetStatus {}
@@ -92,6 +94,7 @@ message Response {
     Layout layout = 9;
     LastOutput last_output = 10;
     SearchResult search_result = 11;
+    Probe probe = 12;
   }
 }
 message Empty {}

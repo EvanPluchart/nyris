@@ -196,6 +196,17 @@ message SearchMatch {
   uint64 end_line = 3;
   uint32 end_col = 4;
 }
+// Un programme tourne-t-il dans le terminal (confirmation avant de le fermer) ? Sorti : `IDLE`. Sous Unix,
+// groupe au premier plan du PTY (pty-host `pty.inspect.v1`) : autre que le shell → `BUSY`, le shell →
+// `IDLE`. Sinon, dernier repère OSC 133 : C → `BUSY`, A, B ou D → `IDLE`. Sinon `UNKNOWN`. Capacité
+// `terminal.probe.v1` (un démon plus ancien répond `unknown_method`).
+message TerminalProbe { string terminal_id = 1; }
+message Probe { ProbeState state = 1; }
+enum ProbeState {
+  PROBE_STATE_UNKNOWN = 0;
+  PROBE_STATE_IDLE = 1;
+  PROBE_STATE_BUSY = 2;
+}
 // Vivant : SIGHUP. Déjà sorti : le terminal est oublié. `only_if_exited` et terminal vivant (relancé par
 // un autre client) : erreur `not_exited`, rien de tué.
 message TerminalKill { string terminal_id = 1; bool only_if_exited = 2; }

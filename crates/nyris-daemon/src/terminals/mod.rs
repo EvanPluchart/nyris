@@ -1157,6 +1157,42 @@ impl Terminals {
         term.search(query).await.ok_or_else(|| not_found(id))
     }
 
+    /// Un programme tourne-t-il dans le terminal (voir `TerminalProbe`) ?
+    pub(crate) async fn probe(&self, id: &str) -> Result<v1::ProbeState, v1::Error> {
+        use v1::CommandPhase::{Finished, Input, Prompt, Running};
+        use v1::ProbeState::{Busy, Idle, Unknown};
+        let term = self.get(id).ok_or_else(|| not_found(id))?;
+        let (pid, phase) = {
+            let meta = term.meta();
+            if meta.exit.is_some() {
+                return Ok(Idle);
+            }
+            (meta.pid, meta.last_phase)
+        };
+        // Unix seulement : sous Windows, l'inspection rend l'enfant lui-même, toujours « au repos ».
+        #[cfg(unix)]
+        if pid != 0 {
+            let client = self.host.borrow().clone();
+            if let Some(client) = client.filter(|c| c.supports(crate::pty_host::INSPECT)) {
+                match client.inspect(id).await {
+                    // pid 0 : enfant déjà récolté, rien à comparer.
+                    Ok(found) if found.pid != 0 => {
+                        return Ok(if found.pid == pid { Idle } else { Busy });
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::debug!(pty_id = id, error = %e, "sonde"),
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+        Ok(match phase {
+            Some(Running) => Busy,
+            Some(Prompt | Input | Finished) => Idle,
+            _ => Unknown,
+        })
+    }
+
     pub(crate) async fn kill(&self, req: v1::TerminalKill) -> Result<(), v1::Error> {
         let id = &req.terminal_id;
         let term = self.get(id).ok_or_else(|| not_found(id))?;
@@ -2132,6 +2168,40 @@ mod tests {
         let meta = term.meta();
         assert!(meta.shell_ready);
         assert_eq!(meta.last_phase, Some(v1::CommandPhase::Input));
+    }
+
+    /// Sonde sans inspection (shell pas encore lancé, ou Windows) : le dernier repère OSC 133 décide ;
+    /// sorti : au repos ; inconnu : `not_found`.
+    #[tokio::test]
+    async fn probe_falls_back_to_marks() {
+        use v1::CommandPhase::{Finished, Input, Prompt, Running};
+        use v1::ProbeState::{Busy, Idle, Unknown};
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let id = seed(&db, &dir, b"x");
+        terminals.restore_all();
+        let term = terminals.get(&id).unwrap();
+        assert_eq!(term.meta().pid, 0, "aucun pty-host : rien d'inspecté");
+        for (phase, want) in [
+            (None, Unknown),
+            (Some(Running), Busy),
+            (Some(Prompt), Idle),
+            (Some(Input), Idle),
+            (Some(Finished), Idle),
+        ] {
+            term.meta().last_phase = phase;
+            assert_eq!(terminals.probe(&id).await.unwrap(), want, "{phase:?}");
+        }
+        {
+            let mut meta = term.meta();
+            meta.last_phase = Some(Running);
+            meta.exit = Some(None);
+        }
+        assert_eq!(terminals.probe(&id).await.unwrap(), Idle, "sorti");
+        assert_eq!(
+            terminals.probe("absent").await.unwrap_err().code,
+            "not_found"
+        );
     }
 
     /// Sortie tronquée (début sorti de l'historique) : toujours marquée tronquée après un redémarrage.
