@@ -2,13 +2,15 @@
 //! courant d'Omarchy), suivies en direct. Choisie par `terminal.theme_dark` / `theme_light` =
 //! « Externe » ; sans fichier, l'intégrée du mode.
 //!
-//! Repris d'Orca (commit aa011193) : clés, synonymes et règles de `parseExternalPaletteToml`
+//! Repris d'Orca (commit aa011193) : clés et synonymes de `parseExternalPaletteToml`
 //! (`src/shared/terminal-themes/external-palette-toml.ts`), mode déduit du fond
 //! (`inferTerminalThemeMode`, `src/shared/terminal-themes/terminal-custom-themes.ts:168-176`),
+//! palette utilisable (`hasUsableTerminalThemeColors`, même fichier, l. 178-181),
 //! sources, dossiers surveillés et anti-rebond (`src/main/theme/external-palette-watcher.ts`) ;
 //! exemple Omarchy des tests repris de `src/shared/terminal-themes/external-palette-toml.test.ts`.
 //! Copyright (c) 2026 Lovecast Inc., licence MIT (voir `THIRD_PARTY_NOTICES.md` et
-//! `LICENSES/Orca-MIT.txt`).
+//! `LICENSES/Orca-MIT.txt`). Plus souple qu'Orca, qui refuse toute ligne autre que
+//! `clé = "chaîne"` : Nyris lit du TOML complet et ignore sections et clés inconnues de tout type.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -23,7 +25,7 @@ use gpui_kit::component::ThemeMode;
 use notify::Watcher as _;
 use nyris_ui::contrast;
 
-use super::theme::{NamedTheme, TermThemes, builtin, report};
+use super::theme::{NamedTheme, TermThemes, builtin, problems, read_theme_file, report};
 
 /// Nom du thème dans `terminal.theme_dark` / `theme_light`.
 pub const NAME: &str = "Externe";
@@ -96,11 +98,16 @@ pub fn parse_external(toml: &str) -> Result<NamedTheme, String> {
     if toml.contains("{{") || toml.contains("}}") {
         return Err("gabarit non rendu ({{ … }})".into());
     }
-    let table: toml::Table = toml
-        .strip_prefix('\u{feff}')
-        .unwrap_or(toml)
-        .parse()
-        .map_err(|e: toml::de::Error| format!("TOML invalide : {}", e.to_string().trim()))?;
+    let toml = toml.strip_prefix('\u{feff}').unwrap_or(toml);
+    let table: toml::Table = toml.parse().map_err(|e: toml::de::Error| {
+        // Ligne seulement : le message de `toml` cite un extrait du fichier.
+        let at = e.span().map_or(0, |span| span.start);
+        let line = toml
+            .get(..at)
+            .map_or(0, |before| before.matches('\n').count())
+            + 1;
+        format!("TOML invalide (ligne {line})")
+    })?;
     let recognized = |key: &str| KEYS.iter().any(|(_, aliases)| aliases.contains(&key));
     let mut colors: HashMap<String, [u8; 3]> = HashMap::new();
     let mut mode = None;
@@ -110,20 +117,14 @@ pub fn parse_external(toml: &str) -> Result<NamedTheme, String> {
             mode = match value.as_str().map(str::to_ascii_lowercase).as_deref() {
                 Some("dark") => Some(ThemeMode::Dark),
                 Some("light") => Some(ThemeMode::Light),
-                _ => {
-                    return Err(format!(
-                        "« mode » : « dark » ou « light » attendu ({value})"
-                    ));
-                }
+                _ => return Err("« mode » : « dark » ou « light » attendu".into()),
             };
         } else if recognized(&key) {
             let rgb = value
                 .as_str()
                 .filter(|s| s.len() == 7)
                 .and_then(contrast::parse_hex)
-                .ok_or_else(|| {
-                    format!("« {key} » : couleur invalide ({value}), « #rrggbb » attendue")
-                })?;
+                .ok_or_else(|| format!("« {key} » : couleur invalide, « #rrggbb » attendue"))?;
             if colors.insert(key.clone(), rgb).is_some() {
                 return Err(format!("« {key} » : clé en double"));
             }
@@ -232,7 +233,7 @@ impl Sources {
 /// Un fichier présent mais invalide n'est pas sauté (Orca garde alors la dernière bonne palette).
 pub(crate) fn read(files: &[PathBuf]) -> Option<Result<NamedTheme, String>> {
     for path in files {
-        let text = match std::fs::read_to_string(path) {
+        let text = match read_theme_file(path) {
             Ok(text) => text,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 continue;
@@ -270,16 +271,42 @@ fn start_watching(dirs: &[PathBuf], tx: Sender<()>) -> Option<notify::Recommende
     Some(watcher)
 }
 
-/// Rappel du watcher (thread du système). Dossiers petits et ciblés : tout changement compte,
-/// sauf une lecture (`Access`) ; une relecture sans changement ne fait rien.
+/// Rappel du watcher (thread du système) : signale un événement qui touche un fichier lu
+/// ([`concerns`]).
 pub(crate) fn forward(event: notify::Result<notify::Event>, tx: &Sender<()>) {
     match event {
-        Ok(event) if event.need_rescan() || !event.kind.is_access() => {
+        Ok(event) if concerns(&event) => {
             let _ = tx.try_send(());
         }
         Ok(_) => {}
         Err(e) => tracing::error!("surveillance de la palette externe : {e}"),
     }
+}
+
+/// Noms qui mènent aux fichiers lus depuis un dossier surveillé (le dossier voulu, ou un parent
+/// quand il manque) : `nyris/theme.toml`, `omarchy/current/theme/colors.toml`.
+const PATH_NAMES: [&str; 6] = [
+    "nyris",
+    "theme.toml",
+    "omarchy",
+    "current",
+    "theme",
+    "colors.toml",
+];
+
+/// Création, modification, suppression ou renommage sur le chemin d'un fichier lu ; un rescan ou
+/// un événement sans chemin comptent aussi. Un voisin (autre fichier de `~/.config`) ne compte
+/// pas, ni une lecture (`Access`, que la relecture elle-même produit sous Linux).
+fn concerns(event: &notify::Event) -> bool {
+    use notify::EventKind::{Any, Create, Modify, Remove};
+    let kind = matches!(event.kind, Any | Create(_) | Modify(_) | Remove(_));
+    let on_path = |p: &PathBuf| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| PATH_NAMES.contains(&n))
+    };
+    let path = event.paths.is_empty() || event.paths.iter().any(on_path);
+    event.need_rescan() || (kind && path)
 }
 
 /// Pose la palette des fichiers de `sources`, puis la relit après chaque rafale de signaux de `rx`.
@@ -306,7 +333,10 @@ pub(crate) fn follow(sources: Sources, rx: Receiver<()>, tx: Option<Sender<()>>,
                 .and_then(|tx| start_watching(&sources.watched(), tx.clone()));
             let external = read(&sources.files);
             cx.update(|cx| {
-                if apply(external, cx) {
+                // Toast seulement si la liste des problèmes change : sinon un toast fermé (fichier
+                // de `terminal-themes/` invalide) reviendrait à chaque changement de palette.
+                let before = problems(cx);
+                if apply(external, cx) && problems(cx) != before {
                     report(cx);
                 }
             });
@@ -444,13 +474,45 @@ bright_magenta = "#bb9af7"
         ] {
             let err = p(bad).unwrap_err();
             assert!(err.contains(key), "{bad:?} → {err}");
+            // La valeur fautive (contenu du fichier) n'est jamais citée.
+            assert!(!err.contains("#a00\"") && !err.contains("sepia"), "{err}");
         }
+        // Erreur de syntaxe : la ligne, jamais un extrait du fichier.
+        let err = parse_external("a = 1\nsecret = \"jamais cité").unwrap_err();
+        assert!(err.contains("ligne 2") && !err.contains("secret"), "{err}");
         assert!(
             parse_external("red = \"#aa0000\"")
                 .unwrap_err()
                 .contains("background")
         );
         assert!(parse_external("red = ").unwrap_err().contains("TOML"));
+    }
+
+    #[test]
+    fn concerns_only_palette_paths() {
+        use notify::EventKind::{Access, Create, Modify};
+        use notify::event::{AccessKind, CreateKind, Flag, ModifyKind};
+        let event = |kind, path: &str| notify::Event::new(kind).add_path(path.into());
+        let modify = Modify(ModifyKind::Any);
+        assert!(!concerns(&event(modify, "/h/.config/fish")), "voisin");
+        assert!(!concerns(&event(modify, "/h/.config/nyris/settings.json")));
+        assert!(concerns(&event(modify, "/h/.config/nyris/theme.toml")));
+        assert!(concerns(&event(
+            Create(CreateKind::Folder),
+            "/h/.config/nyris"
+        )));
+        assert!(concerns(&event(
+            Create(CreateKind::Any),
+            "/s/omarchy/current/theme"
+        )));
+        assert!(concerns(&event(modify, "/themes/tokyo/colors.toml")));
+        assert!(!concerns(&event(
+            Access(AccessKind::Any),
+            "/s/omarchy/current/theme/colors.toml"
+        )));
+        assert!(concerns(&notify::Event::new(modify)), "sans chemin");
+        let rescan = notify::Event::new(Access(AccessKind::Any)).set_flag(Flag::Rescan);
+        assert!(concerns(&rescan));
     }
 
     fn settings() -> TerminalSettings {
