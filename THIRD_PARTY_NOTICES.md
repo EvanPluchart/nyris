@@ -84,17 +84,19 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `src/shared/terminal-themes/defaults.ts` (même commit), recopiées à l'octet près ; seuils de
   contraste minimal automatique (3 sur fond sombre, 4,5 sur fond clair) d'après
   `terminal-contrast-correction.ts`.
-- Valeurs de touches sous macOS, dans `crates/nyris-app/src/terminal/keys.rs` : Option-Gauche /
+- Valeurs de touches, dans `crates/nyris-app/src/terminal/keys.rs` : sous macOS, Option-Gauche /
   Option-Droite → `\eb` / `\ef` et ⌘-Gauche / ⌘-Droite → `\x01` / `\x05`, d'après
   `terminal-shortcut-policy.ts` et `terminal-command-arrow.ts` de
-  `src/renderer/src/components/terminal-pane/input/keyboard/` (même commit) ; valeurs seulement, code
-  écrit pour Nyris.
+  `src/renderer/src/components/terminal-pane/input/keyboard/` (même commit) ; Maj-Entrée → `\e\r`, d'après
+  `encodeTerminalShiftEnter` de `src/shared/terminal/protocol/input-modes/terminal-modified-enter-encoding.ts`
+  (même commit, cas sans protocole clavier kitty) ; valeurs seulement, code écrit pour Nyris.
 - Sensibilités de la molette, dans `crates/nyris-app/src/terminal/view.rs` : 1,15 ligne par cran, 5
   avec Alt, 1 quand le programme reçoit la molette, d'après `terminalScrollSensitivity`,
   `terminalFastScrollSensitivity` et `terminalTuiScrollSensitivity` de
   `src/shared/settings/default-global-settings.ts` (même commit) ; valeurs seulement.
-- Opacité 0,9 du panneau de terminal inactif, dans `crates/nyris-app/src/workspace.rs` : réglage par
-  défaut d'Orca (même commit) ; valeur seulement.
+- Opacité 0,9 du panneau de terminal inactif, dans `crates/nyris-app/src/workspace.rs` (`INACTIVE_OPACITY`) :
+  valeur de `src/shared/terminal/appearance/terminal-pane-opacity.ts`, ligne 1 (même commit ; Copyright (c)
+  2026 Lovecast Inc., MIT) ; valeur seulement.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

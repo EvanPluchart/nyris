@@ -208,7 +208,7 @@ rétablir la taille de police, Copier le contexte du terminal (sortie de la dern
   PTY vivants (handover), redémarrage simulé (PTY absents).
 - **Clavier** : table d'encodage xterm ; touches mortes et IME via `EntityInputHandler` ; Option-comme-Alt.
 - **Charge** : `yes` pendant 10 s sans gel de l'interface ni perte d'octets.
-- **3 OS** en CI ; le reste à la main sur le Mac du propriétaire (liste dans le rapport de fin).
+- **3 OS** en CI ; le reste à la main sur le Mac du propriétaire.
 
 ### Vérification manuelle de J2b : non vérifiée, à faire par le propriétaire
 
@@ -221,7 +221,8 @@ qui ne répond pas.
   fois ; Option-comme-Alt coupé : Option-e / Option-n composent, Option-←/→ avancent d'un mot dans zsh ; activé :
   Option-b / Option-f / Option-. dans zsh ; ⌘-←/→ début et fin de ligne ; Tab et Maj-Tab vont au shell sans
   déplacer le focus, Maj-F10 aussi ; Ctrl-C interrompt `sleep 10`, Ctrl-A / Ctrl-E / Ctrl-R dans zsh ;
-  Maj-PgUp / Maj-PgDn font défiler l'historique.
+  Maj-PgUp / Maj-PgDn font défiler l'historique ; Maj-Entrée dans Claude Code insère un saut de ligne sans
+  envoyer le message.
 - **Raccourcis en AZERTY** : ⌘T, ⌘D, ⌘⇧D, ⌘W, ⌘⌥↑/↓, ⌘C, ⌘V, ⌘A, ⌘=, ⌘+, ⌘-, ⌘0 ; ⌘0 est physiquement ⌘⇧à
   et ⌘+ est ⌘⇧= : avec `use_key_equivalents = false`, `cmd-0` et `cmd-+` peuvent ne jamais correspondre ; ⌘W
   ferme le panneau et non la fenêtre, et le menu macOS « Fichier › Fermer la fenêtre » ne l'intercepte pas ; ⌘K
@@ -239,7 +240,8 @@ qui ne répond pas.
 - **Presse-papiers** : ⌘C / ⌘V avec d'autres apps (TextEdit, Claude Code) ; un collage de plusieurs lignes dans
   Claude Code arrive en un seul collage entre crochets, pas en plusieurs messages ; « Copier le contexte du
   terminal » sous zsh avec l'intégration copie la sortie de la dernière commande.
-- **Panneaux, persistance, démon** : glisser un séparateur (apparence, taille gardée à la réouverture, ajustée
+- **Panneaux, persistance, démon** : ⌘D dans un panneau qui affiche une sortie large (Claude Code, `ls -l`) :
+  le panneau de gauche se remet en forme à sa nouvelle largeur, rien de coupé à droite ; glisser un séparateur (apparence, taille gardée à la réouverture, ajustée
   quand la fenêtre change de taille) ; opacité 0,9 des panneaux inactifs et 0,5 pendant une coupure, lisible et
   sans clignotement ; titre de la fenêtre qui suit le panneau actif (titre OSC, vim) ; quitter puis rouvrir :
   mêmes panneaux, même panneau actif, mêmes sorties ; `nyris daemon stop` puis « Réessayer » : panneaux
@@ -269,6 +271,8 @@ qui ne répond pas.
   sonnerie visuelle (`TerminalBell` ignoré en J2b), défilement automatique pendant une sélection glissée,
   sélection au clavier (en J2b, « Tout sélectionner » seulement) ; reportés de J2a : PID réutilisé sous Windows,
   sauts de ligne CRLF de ConPTY.
+  Conflit connu, accepté : sous Linux et Windows, `alt-shift-d` (scinder vers le bas) masque Meta-Maj-D de
+  readline.
 
 Chaque plan est relu tâche par tâche puis en entier, comme J1 ; J2 n'est fini qu'après J2c.
 
@@ -278,6 +282,7 @@ Chaque plan est relu tâche par tâche puis en entier, comme J1 ; J2 n'est fini 
   synchronisation en **J11**. « Par projet » s'appuie sur J3 : en J2c, globales seulement, par projet en **J3**.
 - Historique du shell par worktree → **J5** (worktrees).
 - Ouvrir un lien dans le navigateur de Nyris → **J12** ; en J2, navigateur système.
+- Ligatures : plus tard, après J2c, si demandé (J2b peint un glyphe calé par cellule).
 
 ## 9. Décisions prises par Claude (à relire)
 
