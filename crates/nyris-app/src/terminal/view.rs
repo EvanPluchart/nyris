@@ -2023,6 +2023,59 @@ mod tests {
         assert_eq!(fg(&mut s), Some(hsla([0xe0, 0xc0, 0xa0])), "repeint");
     }
 
+    /// La palette « Externe » change : relue 150 ms après le dernier événement (pas le premier),
+    /// la vue qui l'a choisie repeint.
+    #[gpui::test]
+    fn external_file_change_repaints_after_debounce(cx: &mut TestAppContext) {
+        use crate::terminal::external_palette::{NAME, Sources, follow, forward};
+        let mut s = setup(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("theme.toml");
+        let palette = |fg: &str| {
+            format!("background = \"#000000\"\nforeground = \"{fg}\"\nred = \"#aa0000\"\n")
+        };
+        std::fs::write(&file, palette("#c0d0e0")).unwrap();
+        let (tx, rx) = async_channel::bounded(1);
+        let sources = Sources {
+            files: vec![file.clone()],
+            dirs: Vec::new(),
+        };
+        s.cx.update(|_, cx| follow(sources, rx, None, cx));
+        let view = s.view.clone();
+        s.cx.update(|window, cx| {
+            let settings = TerminalSettings {
+                theme_dark: NAME.into(),
+                ..Default::default()
+            };
+            view.update(cx, |v, cx| v.set_settings(settings, window, cx));
+        });
+        s.feed(snapshot(10, 3, &["hello"], 0));
+        let fg = |s: &mut Setup| s.view.read_with(s.cx, |v, _| v.painted_fg[0]);
+        assert_eq!(fg(&mut s), Some(hsla([0xc0, 0xd0, 0xe0])));
+
+        std::fs::write(&file, palette("#e0c0a0")).unwrap();
+        let modified = || {
+            Ok(
+                notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                    .add_path(file.clone()),
+            )
+        };
+        forward(modified(), &tx);
+        s.cx.executor().advance_clock(Duration::from_millis(100));
+        // Second événement de la rafale : l'attente repart de lui.
+        forward(modified(), &tx);
+        s.cx.executor().advance_clock(Duration::from_millis(100));
+        frame(s.cx);
+        assert_eq!(
+            fg(&mut s),
+            Some(hsla([0xc0, 0xd0, 0xe0])),
+            "rafale en cours"
+        );
+        s.cx.executor().advance_clock(Duration::from_millis(50));
+        frame(s.cx);
+        assert_eq!(fg(&mut s), Some(hsla([0xe0, 0xc0, 0xa0])), "repeint");
+    }
+
     #[gpui::test]
     fn theme_switch_repaints_and_resends_client_info(cx: &mut TestAppContext) {
         let mut s = setup(cx);
