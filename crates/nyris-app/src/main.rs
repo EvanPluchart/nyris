@@ -2,6 +2,7 @@
 
 mod commands;
 mod daemon_state;
+mod floating;
 mod gpui_tokio;
 mod keymap;
 mod menus;

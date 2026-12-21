@@ -1,0 +1,304 @@
+//! Terminal flottant : un panneau par-dessus la fenêtre principale, montré et caché d'une touche
+//! (⌘⌥A, Ctrl+Alt+A ailleurs), avec ses propres panneaux, rangés dans la disposition `floating` du
+//! démon. Caché, il ne garde aucune vue : ses terminaux tournent dans le démon.
+//!
+//! Valeurs reprises d'Orca (licence MIT) : `floating-terminal/geometry/floating-terminal-panel-bounds.ts`
+//! (taille par défaut, minimum, écart au bas, marge agrandie) et le raccourci
+//! (`definitions-core-1.ts`, `floatingTerminal.toggle`).
+
+use gpui::{
+    Bounds, Context, CursorStyle, DragMoveEvent, Empty, Entity, MouseButton, MouseDownEvent,
+    Pixels, Point, Render, Role, Size, Window, div, point, prelude::*, px, size,
+};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+
+use crate::commands::ToggleFloatingTerminal;
+use crate::shell::pane_actions;
+use crate::workspace::Workspace;
+
+const DEFAULT_SIZE: (f32, f32) = (920., 560.);
+const MIN_SIZE: (f32, f32) = (420., 280.);
+/// Écart entre le bas du panneau (position par défaut) et le bas de la fenêtre.
+const BOTTOM_GAP: f32 = 36.;
+/// Agrandi : marge autour du panneau.
+const MAXIMIZED_MARGIN: f32 = 12.;
+const HEADER_HEIGHT: f32 = 28.;
+/// Coin de redimensionnement, en bas à droite.
+const GRIP: f32 = 12.;
+
+pub struct Floating {
+    pub(crate) workspace: Entity<Workspace>,
+    pub(crate) visible: bool,
+    maximized: bool,
+    /// Déplacé ou redimensionné : ses bornes ; `None` : centré par défaut. Jamais enregistrées : un
+    /// nouveau lancement repart du défaut.
+    placed: Option<Bounds<Pixels>>,
+    /// Geste en cours : position de la souris et bornes du panneau au clic.
+    grab: Option<(Point<Pixels>, Bounds<Pixels>)>,
+}
+
+/// Geste porté par le glissement de gpui ; rien n'est peint sous la souris.
+#[derive(Clone, Copy)]
+enum Grab {
+    Move,
+    Resize,
+}
+
+impl Render for Grab {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+impl Floating {
+    /// Caché : son espace de travail ne relit rien tant qu'il n'est pas montré.
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let workspace = cx.new(|cx| {
+            let mut ws = Workspace::floating();
+            ws.park(cx);
+            ws
+        });
+        Self {
+            workspace,
+            visible: false,
+            maximized: false,
+            placed: None,
+            grab: None,
+        }
+    }
+
+    /// Montré : panneaux relus et rattachés, focus au panneau actif ; disposition vide, un terminal
+    /// neuf.
+    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.visible = true;
+        self.workspace
+            .update(cx, |ws, cx| ws.unpark(window, cx))
+            .detach();
+        cx.notify();
+    }
+
+    /// Caché : vues lâchées, terminaux laissés au démon.
+    pub fn hide(&mut self, cx: &mut Context<Self>) {
+        self.visible = false;
+        self.grab = None;
+        self.workspace.update(cx, |ws, cx| ws.park(cx));
+        cx.notify();
+    }
+
+    fn grabbed(&mut self, event: &MouseDownEvent, window: &mut Window, _: &mut Context<Self>) {
+        let bounds = panel_bounds(window.viewport_size(), self.placed, self.maximized);
+        self.grab = Some((event.position, bounds));
+    }
+
+    fn dragged(
+        &mut self,
+        event: &DragMoveEvent<Grab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((from, start)) = self.grab else {
+            return;
+        };
+        let viewport = window.viewport_size();
+        let delta = event.event.position - from;
+        let bounds = match event.drag(cx) {
+            Grab::Move => Bounds::new(start.origin + delta, start.size),
+            // Le coin haut-gauche reste : la taille s'arrête au bord de la fenêtre.
+            Grab::Resize => Bounds::new(
+                start.origin,
+                size(
+                    (start.size.width + delta.x).min(viewport.width - start.origin.x),
+                    (start.size.height + delta.y).min(viewport.height - start.origin.y),
+                ),
+            ),
+        };
+        self.placed = Some(panel_bounds(viewport, Some(bounds), false));
+        self.maximized = false;
+        cx.notify();
+    }
+}
+
+/// Bornes du panneau dans une fenêtre de taille `window` : agrandi, la fenêtre moins sa marge ;
+/// sinon `placed`, ou 920 × 560 centré à 36 px du bas. Jamais sous 420 × 280, jamais hors de la
+/// fenêtre (qui l'emporte si elle est plus petite que le minimum).
+pub(crate) fn panel_bounds(
+    window: Size<Pixels>,
+    placed: Option<Bounds<Pixels>>,
+    maximized: bool,
+) -> Bounds<Pixels> {
+    let (ww, wh) = (f32::from(window.width), f32::from(window.height));
+    let (x, y, w, h) = if maximized {
+        let m = MAXIMIZED_MARGIN;
+        (m, m, ww - 2. * m, wh - 2. * m)
+    } else {
+        match placed {
+            Some(b) => (
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+            ),
+            None => {
+                let (w, h) = DEFAULT_SIZE;
+                ((ww - w) / 2., wh - h - BOTTOM_GAP, w, h)
+            }
+        }
+    };
+    let w = w.max(MIN_SIZE.0).min(ww).max(0.);
+    let h = h.max(MIN_SIZE.1).min(wh).max(0.);
+    let x = x.min(ww - w).max(0.);
+    let y = y.min(wh - h).max(0.);
+    Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+}
+
+impl Render for Floating {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bounds = panel_bounds(window.viewport_size(), self.placed, self.maximized);
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let (maximize, maximize_label) = if self.maximized {
+            ("Rétablir", "Rétablir la taille du terminal flottant")
+        } else {
+            ("Agrandir", "Agrandir le terminal flottant")
+        };
+        let header = h_flex()
+            .id("floating-header")
+            .debug_selector(|| "floating-header".into())
+            .flex_shrink_0()
+            .h(px(HEADER_HEIGHT))
+            .pl_2()
+            .pr_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(border)
+            .text_xs()
+            .text_color(muted)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::grabbed))
+            .on_drag(Grab::Move, |grab, _, _, cx| cx.new(|_| *grab))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child("Terminal flottant"),
+            )
+            .child(
+                Button::new("floating-maximize")
+                    .label(maximize)
+                    .accessibility_label(maximize_label)
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(|f, _, _, cx| {
+                        f.maximized = !f.maximized;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("floating-hide")
+                    .label("Masquer")
+                    .accessibility_label("Masquer le terminal flottant")
+                    .ghost()
+                    .xsmall()
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleFloatingTerminal), cx)
+                    }),
+            );
+        let grip = div()
+            .id("floating-grip")
+            .occlude()
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .size(px(GRIP))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::grabbed))
+            .on_drag(Grab::Resize, |grab, _, _, cx| cx.new(|_| *grab))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(3.))
+                    .bottom(px(3.))
+                    .size(px(6.))
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(muted),
+            );
+        // Actions des panneaux sur la racine du flottant : avec le focus chez lui, elles visent ses
+        // panneaux ; les autres (palette, police, ⌘⌥A) remontent à la coquille.
+        pane_actions(v_flex().id("floating-terminal"), &self.workspace)
+            .role(Role::Region)
+            .aria_label("Terminal flottant")
+            .debug_selector(|| "floating-terminal".into())
+            // Rien ne passe aux panneaux de dessous (clic, survol qui donnerait le focus).
+            .occlude()
+            .absolute()
+            .left(bounds.origin.x)
+            .top(bounds.origin.y)
+            .w(bounds.size.width)
+            .h(bounds.size.height)
+            .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().background)
+            .shadow_lg()
+            .on_drag_move(cx.listener(Self::dragged))
+            .child(header)
+            .child(div().flex_1().min_h_0().child(self.workspace.clone()))
+            .child(grip)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn floating_bounds_clamped_to_min_and_window() {
+        let window = size(px(1200.), px(800.));
+        // Défaut : 920 × 560, centré, bas à 36 px du bas de la fenêtre.
+        assert_eq!(
+            panel_bounds(window, None, false),
+            rect(140., 204., 920., 560.)
+        );
+        // Trop petit : le minimum.
+        assert_eq!(
+            panel_bounds(window, Some(rect(10., 10., 100., 50.)), false),
+            rect(10., 10., 420., 280.)
+        );
+        // Sorti à droite et en bas, ou à gauche et en haut : ramené dans la fenêtre.
+        assert_eq!(
+            panel_bounds(window, Some(rect(1000., 700., 500., 300.)), false),
+            rect(700., 500., 500., 300.)
+        );
+        assert_eq!(
+            panel_bounds(window, Some(rect(-50., -20., 500., 300.)), false),
+            rect(0., 0., 500., 300.)
+        );
+        // Plus grand que la fenêtre : la fenêtre.
+        assert_eq!(
+            panel_bounds(window, Some(rect(0., 0., 3000., 2000.)), false),
+            rect(0., 0., 1200., 800.)
+        );
+        // Agrandi : 12 px de marge, quelle que soit la position choisie.
+        assert_eq!(
+            panel_bounds(window, Some(rect(10., 10., 500., 300.)), true),
+            rect(12., 12., 1176., 776.)
+        );
+        // Petite fenêtre : le défaut s'y loge, collé en haut.
+        assert_eq!(
+            panel_bounds(size(px(700.), px(500.)), None, false),
+            rect(0., 0., 700., 500.)
+        );
+        // Fenêtre plus petite que le minimum : elle l'emporte.
+        assert_eq!(
+            panel_bounds(size(px(300.), px(200.)), None, false),
+            rect(0., 0., 300., 200.)
+        );
+    }
+}

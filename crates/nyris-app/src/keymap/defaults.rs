@@ -6,7 +6,8 @@ use crate::commands::{
     ClosePane, CloseWindow, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion,
     FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal, OpenKeybindings, OpenPalette,
     OpenSettings, Quit, SplitDown, SplitRight, TerminalCopy, TerminalFind, TerminalFindNext,
-    TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode, ToggleSidebar,
+    TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
+    ToggleFloatingTerminal, ToggleSidebar,
 };
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
@@ -137,6 +138,12 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         (pick("cmd-=", "ctrl-="), Box::new(FontSizeIncrease), None),
         (pick("cmd--", "ctrl--"), Box::new(FontSizeDecrease), None),
         (pick("cmd-0", "ctrl-0"), Box::new(FontSizeReset), None),
+        // Terminal flottant, partout, terminal compris (Orca, `floatingTerminal.toggle`, Mod+Alt+A).
+        (
+            pick("cmd-alt-a", "ctrl-alt-a"),
+            Box::new(ToggleFloatingTerminal),
+            None,
+        ),
     ];
     if mac {
         bindings.push(("cmd-g", Box::new(TerminalFindNext), Some("TerminalSearch")));
@@ -349,6 +356,13 @@ mod tests {
         ("cmd-+", "ctrl-+", "ctrl-+", "nyris::FontSizeIncrease", None),
         ("cmd--", "ctrl--", "ctrl--", "nyris::FontSizeDecrease", None),
         ("cmd-0", "ctrl-0", "ctrl-0", "nyris::FontSizeReset", None),
+        (
+            "cmd-alt-a",
+            "ctrl-alt-a",
+            "ctrl-alt-a",
+            "nyris::ToggleFloatingTerminal",
+            None,
+        ),
         // `TerminalClear`, `TerminalReset`, `CopyTerminalContext` : sans raccourci (Orca).
     ];
 
