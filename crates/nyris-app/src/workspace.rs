@@ -2042,6 +2042,33 @@ mod tests {
         assert_eq!(main_panes, [a], "la principale n'a rien adopté");
     }
 
+    /// Flottant montré, focus passé à la barre d'état (F6) : ⌘T crée dans le flottant (terminal en
+    /// arrière-plan), jamais un terminal principal sous le panneau.
+    #[gpui::test]
+    fn new_terminal_from_region_goes_to_floating(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        let (main, a) = with_floating(&mut h, &shell);
+        h.cx.dispatch_action(ToggleFloatingTerminal);
+        wait(&mut h, "un panneau flottant", |h| h.panes().len() == 1);
+        let f = h.panes()[0].clone();
+        wait(&mut h, "panneau flottant focalisé", |h| h.focused(&f));
+        h.cx.simulate_keystrokes("f6");
+        frame(h.cx);
+        assert!(!h.focused(&f), "focus passé à une région");
+        h.cx.dispatch_action(NewTerminal);
+        wait(&mut h, "second panneau flottant", |h| h.panes().len() == 2);
+        let new = h.panes().into_iter().find(|p| *p != f).unwrap();
+        let info = h.list().into_iter().find(|t| t.terminal_id == new).unwrap();
+        assert!(info.background, "créé dans le flottant");
+        let main_panes = main.read_with(h.cx, |ws, _| ws.panes.keys().cloned().collect::<Vec<_>>());
+        assert_eq!(main_panes, [a], "rien de créé sous le panneau");
+        let all = h.list();
+        assert_eq!(all.len(), 3, "a, f et le nouveau : {all:#?}");
+    }
+
     /// Caché : plus aucune vue ni lien (rien de peint ni de gardé), le terminal vit dans le démon et
     /// le focus revient à la principale ; remontré, l'écran revient de l'instantané. Dernier panneau
     /// fermé : le flottant se cache.
