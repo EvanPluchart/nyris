@@ -465,7 +465,7 @@ mod windows {
     use crate::retention::Retention;
     use crate::windows_conpty::{
         ConPtyMaster, ConPtySpawnConfig, env_lookup, env_pairs, is_windows_batch_file,
-        resolve_executable, spawn_conpty, terminate, wait,
+        resolve_executable, spawn_conpty, terminate, terminate_job, wait,
     };
 
     /// Code de sortie d'un enfant terminé par `Kill` (Windows n'a pas de signaux).
@@ -475,6 +475,9 @@ mod windows {
         /// `None` une fois le pseudo-console fermé par le thread d'attente.
         master: Mutex<Option<ConPtyMaster>>,
         process: OwnedHandle,
+        /// Job de l'enfant et de ses descendants, tués à sa fermeture (oubli du PTY, mort de
+        /// l'hôte).
+        job: OwnedHandle,
         pub(super) input: mpsc::Sender<Vec<u8>>,
         pub(super) queued: Arc<AtomicUsize>,
     }
@@ -545,6 +548,7 @@ mod windows {
             pty: Pty {
                 master: Mutex::new(Some(spawned.master)),
                 process: spawned.process,
+                job: spawned.job,
                 input,
                 queued: queued.clone(),
             },
@@ -576,9 +580,9 @@ mod windows {
             });
         // Sur un échec, `reader` est déjà lâché avec sa fermeture : le
         // `ClosePseudoConsole` de `session` ne peut pas attendre.
-        // ponytail: l'enfant est terminé, sans `Exit` (aucun client ne l'a vu).
+        // ponytail: l'enfant et son job sont terminés, sans `Exit` (aucun client ne l'a vu).
         if let Err(e) = started {
-            let _ = terminate(&session.pty.process, KILLED_EXIT_CODE);
+            let _ = terminate_job(&session.pty.job, KILLED_EXIT_CODE);
             return Err(err("spawn_failed", format!("thread : {e}")));
         }
         Ok(session)
@@ -603,12 +607,18 @@ mod windows {
             Ok(())
         }
 
-        /// Termine l'enfant (code 1) quel que soit `signal` ; `tree` sans effet (pas annoncé).
-        pub fn kill(&self, _signal: i32, _tree: bool) -> Result<(), v1::Err> {
-            if self.state().reaped {
+        /// Termine l'enfant (code 1) quel que soit `signal` ; `tree` : tout son job, descendants
+        /// compris (`TerminateJobObject`), même après la fin de l'enfant : le job ne tient que
+        /// les siens.
+        pub fn kill(&self, _signal: i32, tree: bool) -> Result<(), v1::Err> {
+            let killed = if tree {
+                terminate_job(&self.pty.job, KILLED_EXIT_CODE)
+            } else if self.state().reaped {
                 return Ok(());
-            }
-            terminate(&self.pty.process, KILLED_EXIT_CODE).map_err(|e| err("io", e.to_string()))
+            } else {
+                terminate(&self.pty.process, KILLED_EXIT_CODE)
+            };
+            killed.map_err(|e| err("io", e.to_string()))
         }
 
         /// Attend la fin de l'enfant, puis ferme le pseudo-console (hors

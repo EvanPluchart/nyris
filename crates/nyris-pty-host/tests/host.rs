@@ -142,7 +142,9 @@ impl Host {
         match client.frame().await {
             Some(Kind::Hello(hello)) => {
                 assert_eq!(hello.major, 1);
-                assert!(hello.capabilities.iter().any(|c| c == "pty.base.v1"));
+                for capability in ["pty.base.v1", "pty.kill_tree.v1"] {
+                    assert!(hello.capabilities.iter().any(|c| c == capability));
+                }
             }
             other => panic!("HostHello attendu : {other:?}"),
         }
@@ -773,4 +775,181 @@ async fn env_entry_without_equals_is_bad_request() {
         other => panic!("refus attendu : {other:?}"),
     }
     assert!(client.list().await.is_empty());
+}
+
+/// Job object de chaque PTY (Windows) : `Kill { tree }` et la mort de l'hôte finissent tout l'arbre
+/// du shell. Les processus suivis sont tenus par une poignée ouverte (leur PID ne peut pas être
+/// réattribué) : le test ne tue que les siens.
+#[cfg(windows)]
+mod job {
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
+
+    use super::*;
+
+    const GONE_WITHIN: Duration = Duration::from_secs(5);
+
+    /// Deux `ping` : l'un dans sa propre console (`start`, hors du pseudo-console : seul le job
+    /// l'atteint), l'autre au premier plan.
+    fn pings() -> Vec<String> {
+        shell("", "start /min ping -t 127.0.0.1& ping -t 127.0.0.1")
+    }
+
+    /// PID des enfants de `parent` nommés `exe` (sans casse), d'après un instantané.
+    fn children(parent: u32, exe: &str) -> Vec<u32> {
+        // SAFETY: instantané neuf, fermé par `OwnedHandle`.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        assert_ne!(
+            snapshot,
+            INVALID_HANDLE_VALUE,
+            "{}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: poignée neuve, à nous seuls.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        // SAFETY: structure C sans pointeur, valide à zéro.
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = Vec::new();
+        let handle = snapshot.as_raw_handle() as HANDLE;
+        // SAFETY: `handle` est l'instantané ouvert, `entry` a sa taille renseignée.
+        let mut more = unsafe { Process32FirstW(handle, &mut entry) } != 0;
+        while more {
+            let name = &entry.szExeFile;
+            let name = String::from_utf16_lossy(
+                &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())],
+            );
+            if entry.th32ParentProcessID == parent && name.eq_ignore_ascii_case(exe) {
+                found.push(entry.th32ProcessID);
+            }
+            // SAFETY: comme ci-dessus.
+            more = unsafe { Process32NextW(handle, &mut entry) } != 0;
+        }
+        found
+    }
+
+    /// Processus suivi ; terminé à la destruction s'il vit encore.
+    struct Tracked {
+        pid: u32,
+        handle: OwnedHandle,
+    }
+
+    impl Tracked {
+        fn open(pid: u32) -> Tracked {
+            // SAFETY: rend une poignée neuve ou nulle.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+            assert!(
+                !handle.is_null(),
+                "processus {pid} : {}",
+                io::Error::last_os_error()
+            );
+            // SAFETY: poignée neuve, à nous seuls.
+            let tracked = Tracked {
+                pid,
+                handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+            };
+            assert!(tracked.alive(), "processus suivi {pid} déjà sorti");
+            tracked
+        }
+
+        /// Attend `count` `ping.exe` enfants de `shell` et les ouvre.
+        async fn pings_of(shell: u32, count: usize) -> Vec<Tracked> {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let pids = children(shell, "PING.EXE");
+                if pids.len() >= count {
+                    return pids.into_iter().map(Tracked::open).collect();
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{count} ping attendus : {pids:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        fn alive(&self) -> bool {
+            // SAFETY: `handle` est un processus ouvert.
+            unsafe {
+                WaitForSingleObject(self.handle.as_raw_handle() as HANDLE, 0) != WAIT_OBJECT_0
+            }
+        }
+
+        /// Attend la fin du processus, `limit` au plus ; rend `false` s'il vit encore.
+        async fn gone_within(&self, limit: Duration) -> bool {
+            let deadline = Instant::now() + limit;
+            while self.alive() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            true
+        }
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            if self.alive() {
+                // SAFETY: notre poignée : jamais un autre processus que celui suivi.
+                unsafe { TerminateProcess(self.handle.as_raw_handle() as HANDLE, 1) };
+            }
+        }
+    }
+
+    /// `Kill { tree: true }` finit le shell et ses deux `ping`, celui de sa propre console compris.
+    #[tokio::test]
+    async fn kill_tree_ends_child_processes() {
+        let host = Host::start(None);
+        let mut client = host.connect().await;
+        let shell = client.spawn("a", pings()).await;
+        let pings = Tracked::pings_of(shell, 2).await;
+        let kill = Kill {
+            pty_id: "a".into(),
+            signal: 0,
+            tree: true,
+        };
+        let result = client.request(Method::Kill(kill)).await;
+        assert!(
+            matches!(result, host_response::Result::Done(_)),
+            "{result:?}"
+        );
+        for ping in &pings {
+            assert!(
+                ping.gone_within(GONE_WITHIN).await,
+                "ping {} vivant {GONE_WITHIN:?} après la fermeture",
+                ping.pid
+            );
+        }
+        let (_, exit) = client.until_exit("a", 0, true).await;
+        assert_eq!(exit.code, 1);
+    }
+
+    /// L'hôte qui meurt ferme ses jobs : ni le shell ni ses `ping` ne lui survivent.
+    #[tokio::test]
+    async fn host_exit_leaves_no_orphan() {
+        let mut host = Host::start(None);
+        let mut client = host.connect().await;
+        let shell = client.spawn("a", pings()).await;
+        let mut tracked = Tracked::pings_of(shell, 2).await;
+        tracked.push(Tracked::open(shell));
+        host.child.kill().unwrap();
+        host.child.wait().unwrap();
+        for process in &tracked {
+            assert!(
+                process.gone_within(GONE_WITHIN).await,
+                "processus {} vivant {GONE_WITHIN:?} après la mort de l'hôte",
+                process.pid
+            );
+        }
+    }
 }

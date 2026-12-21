@@ -4,11 +4,16 @@
 //! Repris d'Orca, `native/orca-terminal-host/src/windows_conpty.rs` (commit
 //! aa011193), Copyright (c) 2026 Lovecast Inc., licence MIT (voir
 //! `THIRD_PARTY_NOTICES.md` et `LICENSES/Orca-MIT.txt`). Retiré pour J2c :
-//! `conpty.dll` embarquée et repli, job objects, fichiers `.cmd`/`.bat`
-//! (refusés), détection msys. Adapté : `windows-sys` au lieu de déclarations
-//! FFI à la main, `OwnedHandle` de std ; résolution de l'exécutable durcie
-//! (jamais le dossier courant ni une entrée relative de `PATH`, chemin absolu
-//! passé en `lpApplicationName`).
+//! `conpty.dll` embarquée et repli, fichiers `.cmd`/`.bat` (refusés). Adapté :
+//! `windows-sys` au lieu de déclarations FFI à la main, `OwnedHandle` de std ;
+//! résolution de l'exécutable durcie (jamais le dossier courant ni une entrée
+//! relative de `PATH`, chemin absolu passé en `lpApplicationName`).
+//!
+//! Job object de chaque enfant (J2c2) : repris d'Orca, même commit et même
+//! licence, `windows_conpty.rs` (`is_msys_or_cygwin_shell`, enfant créé
+//! suspendu puis repris une fois dans son job) et `process_inspect.rs`
+//! (`OwnedWinJobHandle`). Adapté : `KILL_ON_JOB_CLOSE` sur le job de chaque
+//! PTY (Orca le pose sur un job de tout l'hôte), job obligatoire.
 
 // Les fonctions pures sont testées sur toutes les plateformes.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -80,6 +85,23 @@ pub fn resolve_executable(
     std::env::split_paths(path?)
         .filter(|dir| dir.is_absolute())
         .find_map(|dir| find(&dir.join(file)))
+}
+
+/// Shell msys ou cygwin (Git Bash, MSYS2, Cygwin) : sa DLL d'exécution est à côté de lui, dans son
+/// `usr\bin` ou dans le `usr\bin` du dossier parent. Il demande à sortir du job pour chacun de ses
+/// enfants : la sortie lui est refusée, sinon ils survivraient au terminal.
+pub fn is_msys_or_cygwin_shell(resolved: &Path) -> bool {
+    let has_runtime = |dir: &Path| {
+        ["msys-2.0.dll", "cygwin1.dll"]
+            .iter()
+            .any(|dll| dir.join(dll).is_file())
+    };
+    let usr_bin = |dir: &Path| dir.join("usr").join("bin");
+    resolved.parent().is_some_and(|dir| {
+        has_runtime(dir)
+            || has_runtime(&usr_bin(dir))
+            || dir.parent().is_some_and(|up| has_runtime(&usr_bin(up)))
+    })
 }
 
 /// Cite un argument selon les règles de `CommandLineToArgvW` / CRT MS.
@@ -194,16 +216,21 @@ mod win32 {
         COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
         SetConsoleCtrlHandler,
     };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-        EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
         InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+        PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
         UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
-    use super::{build_windows_command_line, build_windows_env_block};
+    use super::{build_windows_command_line, build_windows_env_block, is_msys_or_cygwin_shell};
 
     fn coord(cols: u16, rows: u16) -> COORD {
         COORD {
@@ -269,6 +296,59 @@ mod win32 {
             }
         }
         Ok(())
+    }
+
+    /// Termine tous les processus du job avec `code` : l'enfant et ses descendants, jamais un
+    /// processus étranger (un PID réattribué n'y entre pas).
+    pub fn terminate_job(job: &OwnedHandle, code: u32) -> io::Result<()> {
+        // SAFETY: `job` est un job ouvert, tenu par l'appelant.
+        if unsafe { TerminateJobObject(job.as_raw_handle() as HANDLE, code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Met l'enfant suspendu `process` dans un job neuf, puis le reprend : aucun descendant ne
+    /// naît hors du job. Le job tue ses processus à la fermeture de sa dernière poignée, la nôtre
+    /// (non héritable) : à l'oubli du PTY comme à la mort de l'hôte. Un enfant peut en sortir sur
+    /// demande (`CREATE_BREAKAWAY_FROM_JOB`), sauf sous un shell msys ou cygwin, qui la demande
+    /// pour tous les siens.
+    fn contain(
+        process: &OwnedHandle,
+        thread: OwnedHandle,
+        application: &Path,
+    ) -> io::Result<OwnedHandle> {
+        // SAFETY: attributs et nom nuls : job anonyme, poignée non héritable.
+        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: poignée neuve, à nous seuls.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if !is_msys_or_cygwin_shell(application) {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        }
+        // SAFETY: `info` est la structure de cette classe, de la taille passée ; `job`,
+        // `process` et `thread` sont ouverts.
+        unsafe {
+            if SetInformationJobObject(
+                job.as_raw_handle() as HANDLE,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            ) == 0
+                || AssignProcessToJobObject(
+                    job.as_raw_handle() as HANDLE,
+                    process.as_raw_handle() as HANDLE,
+                ) == 0
+                || ResumeThread(thread.as_raw_handle() as HANDLE) == u32::MAX
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(job)
     }
 
     fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
@@ -362,6 +442,8 @@ mod win32 {
         pub writer: File,
         pub process: OwnedHandle,
         pub pid: u32,
+        /// Job de l'enfant et de ses descendants ; le fermer les tue.
+        pub job: OwnedHandle,
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -430,7 +512,8 @@ mod win32 {
                 ptr::null(),
                 ptr::null(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                // Suspendu jusqu'à son entrée dans le job (`contain`).
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                 env.as_ptr().cast(),
                 cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
                 &si.StartupInfo,
@@ -448,13 +531,17 @@ mod win32 {
                 OwnedHandle::from_raw_handle(pi.hThread),
             )
         };
-        drop(thread);
+        // Jamais repris hors de son job.
+        let job = contain(&process, thread, cfg.application).inspect_err(|_| {
+            let _ = terminate(&process, 1);
+        })?;
         Ok(ConPtySpawned {
             master,
             reader: File::from(pty_out_read),
             writer: File::from(pty_in_write),
             process,
             pid: pi.dwProcessId,
+            job,
         })
     }
 }
@@ -564,6 +651,36 @@ mod tests {
             resolve_executable(missing.to_str().unwrap(), None, ext),
             None
         );
+    }
+
+    /// Les trois dispositions d'Orca : DLL à côté du shell (MSYS2, Cygwin), dans son `usr\bin`
+    /// (`git-bash.exe`), dans le `usr\bin` du dossier parent (`bin\bash.exe` de Git for Windows).
+    #[test]
+    fn is_msys_or_cygwin_shell_detects_dll() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = |rel: &str| {
+            let dir = root.path().join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let msys = dir("msys64/usr/bin");
+        std::fs::write(msys.join("msys-2.0.dll"), b"").unwrap();
+        assert!(is_msys_or_cygwin_shell(&msys.join("bash.exe")));
+
+        let cygwin = dir("cygwin/bin");
+        std::fs::write(cygwin.join("cygwin1.dll"), b"").unwrap();
+        assert!(is_msys_or_cygwin_shell(&cygwin.join("bash.exe")));
+
+        let git = dir("Git/usr/bin");
+        std::fs::write(git.join("msys-2.0.dll"), b"").unwrap();
+        assert!(is_msys_or_cygwin_shell(
+            &root.path().join("Git/git-bash.exe")
+        ));
+        assert!(is_msys_or_cygwin_shell(&dir("Git/bin").join("bash.exe")));
+
+        let plain = dir("Windows/System32");
+        assert!(!is_msys_or_cygwin_shell(&plain.join("cmd.exe")));
+        assert!(!is_msys_or_cygwin_shell(Path::new("cmd.exe")));
     }
 
     #[test]
