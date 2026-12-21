@@ -195,10 +195,12 @@ const CLEAR: &[u8] = b"\x1b[H\x1b[2J\x1b[3J";
 
 /// Remise en état avant le séparateur : le programme d'avant (vim, less…) a disparu avec son PTY. Région
 /// entière (DECSTBM ramène le curseur en haut : il est gardé autour), style, curseur visible, modes
-/// clavier, souris et collage, jeu ASCII. L'écran principal est rétabli à part, seulement depuis l'écran
-/// alternatif (`?1049l` replace aussi le curseur).
+/// clavier, souris, collage et suivi du focus, jeu ASCII, forme du curseur par défaut (DECSCUSR 0),
+/// couleurs posées par OSC 4 / 10 / 11 / 12 rendues (OSC 104 / 110 / 111 / 112). L'écran principal est
+/// rétabli à part, seulement depuis l'écran alternatif (`?1049l` replace aussi le curseur).
 pub(super) const RESET: &str = "\x1b7\x1b[r\x1b8\x1b[0m\x1b[?25h\x1b[?1l\x1b>\x1b[?1000l\x1b[?1002l\
-                                \x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b(B\x0f";
+                                \x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b(B\x0f\x1b[0 q\
+                                \x1b]104\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07";
 
 /// Écrit entre l'historique d'un terminal et le shell relancé après un redémarrage de la machine.
 pub(super) fn separator() -> String {

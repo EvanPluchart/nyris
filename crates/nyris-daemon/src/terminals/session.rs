@@ -395,6 +395,15 @@ impl Terminal {
         self.pending.load(Ordering::Acquire)
     }
 
+    /// Verrou des métadonnées tenu par quelqu'un d'autre.
+    #[cfg(test)]
+    pub fn meta_busy(&self) -> bool {
+        matches!(
+            self.meta.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
     /// Change à chaque modification de l'écran ; fermé quand le thread s'arrête.
     pub fn generation(&self) -> watch::Receiver<u64> {
         self.generation.clone()
@@ -853,7 +862,8 @@ impl Session {
     }
 
     /// Premier code de sortie : noté (métadonnées, puis base : un démon relancé ne relancera jamais un
-    /// terminal sorti), puis publié.
+    /// terminal sorti), puis publié. Base écrite sous le verrou des métadonnées, dans l'ordre de
+    /// `relaunch` : une relance ne passe pas entre les deux pour voir son « plus sorti » écrasé.
     fn note_exit(&self, code: Option<i32>) {
         {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -861,10 +871,10 @@ impl Session {
                 return;
             }
             meta.exit = Some(code);
-        }
-        if let Some(db) = &self.db {
-            let db = db.lock().unwrap_or_else(|e| e.into_inner());
-            logged("sortie", &self.id, db.terminal_exited(&self.id, code));
+            if let Some(db) = &self.db {
+                let db = db.lock().unwrap_or_else(|e| e.into_inner());
+                logged("sortie", &self.id, db.terminal_exited(&self.id, code));
+            }
         }
         let exited = v1::TerminalExited {
             terminal_id: self.id.clone(),

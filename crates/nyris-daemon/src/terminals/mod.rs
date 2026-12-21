@@ -574,8 +574,16 @@ impl Terminals {
             // Le nouveau PTY porte le même identifiant : avant lui, l'accusé de l'ancien flux est remis
             // à zéro, et celui qui était peut-être en route est parti. Thread arrêté : terminal fermé
             // (sa panne l'a noté sorti) ; plus de relance en cours, sinon `busy` sans fin aux frappes.
+            // Un `kill` accepté entre-temps (confié à cette tâche) oublie le terminal.
             if reset.await.is_err() {
-                term.meta().reborning = false;
+                let killed = {
+                    let mut meta = term.meta();
+                    meta.reborning = false;
+                    meta.kill_requested
+                };
+                if killed {
+                    let _ = reap.send(term.id.clone());
+                }
                 return;
             }
             drop(term.acks_turn.lock().await);
@@ -1944,6 +1952,112 @@ mod tests {
         until("thread arrêté", || !term.send(Cmd::Resize(80, 24))).await;
         terminals.reborn(term.clone(), "\r\n".into(), None);
         until("relance abandonnée", || !term.meta().reborning).await;
+    }
+
+    /// Sortie écrite en base sous le verrou des métadonnées, dans l'ordre de `relaunch`
+    /// (métadonnées puis base) : une relance ne passe pas entre les deux, sinon l'écriture tardive
+    /// noterait sorti un terminal relancé (effacé, base et historique, au démarrage suivant).
+    // La base est tenue exprès pendant l'attente : le thread de l'émulateur s'y bloque.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn exit_is_written_under_the_meta_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, _dir) = persisted(home.path());
+        lock(&db).terminal_insert("t", "", false).unwrap();
+        let term = add(&terminals, "t");
+        let held = lock(&db);
+        assert!(term.send(Cmd::Exited(Some(0))));
+        // Tenu d'un sondage à l'autre : pas un passage bref (compteur de tours, repères).
+        let hits = std::cell::Cell::new(0);
+        until("verrou des métadonnées tenu pendant l'écriture", || {
+            hits.set(if term.meta_busy() { hits.get() + 1 } else { 0 });
+            hits.get() >= 3
+        })
+        .await;
+        let rt = tokio::runtime::Handle::current();
+        std::thread::scope(|s| {
+            let relaunch = s.spawn(|| {
+                let _rt = rt.enter();
+                terminals.relaunch("t")
+            });
+            drop(held);
+            relaunch.join().unwrap().unwrap();
+        });
+        assert!(term.meta().exit.is_none());
+        assert!(!lock(&db).terminals().unwrap()[0].exited, "relancé en base");
+    }
+
+    /// Shell neuf après relance : l'état laissé par le programme d'avant (suivi du focus, forme du
+    /// curseur, couleurs OSC 4 / 10 / 11 / 12) est remis aux défauts.
+    #[tokio::test]
+    async fn reborn_resets_program_state() {
+        let (terminals, _host) = bare();
+        let term = add(&terminals, "t");
+        let state: &[u8] = b"\x1b[?1004h\x1b[5 q\x1b]4;1;rgb:12/34/56\x07\x1b]10;rgb:aa/bb/cc\x07\
+                             \x1b]11;rgb:01/02/03\x07\x1b]12;rgb:ff/00/00\x07";
+        term.feed(state.to_vec(), state.len() as u64);
+        let view = term.view().await.unwrap();
+        assert_ne!(view.modes & nyris_protocol::term::modes::FOCUS_IN_OUT, 0);
+        assert!(view.style.2, "forme posée");
+        assert_eq!(view.colors.len(), 4, "{:?}", view.colors);
+        let (tx, rx) = oneshot::channel();
+        assert!(term.send(Cmd::Reborn("\r\n".into(), tx)));
+        rx.await.unwrap();
+        let view = term.view().await.unwrap();
+        assert_eq!(
+            view.modes & nyris_protocol::term::modes::FOCUS_IN_OUT,
+            0,
+            "suivi du focus coupé"
+        );
+        assert!(!view.style.2, "forme du curseur par défaut");
+        assert!(view.colors.is_empty(), "{:?}", view.colors);
+    }
+
+    /// `kill` accepté pendant une relance, puis émulateur arrêté : la relance abandonne et le
+    /// terminal est oublié (sinon il resterait connu, `kill_requested` sans suite).
+    #[tokio::test]
+    async fn kill_during_reborn_on_stopped_emulator_forgets() {
+        let (mut terminals, _host) = bare();
+        let term = add(&terminals, "t");
+        term.meta().reborning = true;
+        let kill = v1::TerminalKill {
+            terminal_id: "t".into(),
+        };
+        terminals.kill(kill).await.unwrap();
+        assert!(term.meta().kill_requested);
+        assert!(term.send(Cmd::Panic));
+        until("thread arrêté", || !term.send(Cmd::Resize(80, 24))).await;
+        let (reap, mut reaped) = mpsc::unbounded_channel();
+        terminals.out.reap = reap;
+        terminals.reborn(term.clone(), "\r\n".into(), None);
+        let got = timeout(WAIT, reaped.recv()).await.unwrap();
+        assert_eq!(got.as_deref(), Some("t"));
+        assert!(!term.meta().reborning);
+    }
+
+    /// `kill` pendant `relaunch` (terminal sorti relancé à la demande) : accepté, puis le terminal
+    /// est oublié au lieu d'être relancé. Le tour des accusés, tenu, garde la tâche de relance avant
+    /// `Spawn` jusqu'au `kill`.
+    #[tokio::test]
+    async fn kill_during_relaunch_forgets() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut terminals, db, dir) = persisted(home.path());
+        let id = seed(&db, &dir, b"x");
+        terminals.restore_all();
+        let term = terminals.map().get(&id).cloned().unwrap();
+        term.meta().exit = Some(Some(0));
+        let (reap, mut reaped) = mpsc::unbounded_channel();
+        terminals.out.reap = reap;
+        let turn = term.acks_turn.clone().lock_owned().await;
+        terminals.relaunch(&id).unwrap();
+        let kill = v1::TerminalKill {
+            terminal_id: id.clone(),
+        };
+        terminals.kill(kill).await.unwrap();
+        drop(turn);
+        let got = timeout(WAIT, reaped.recv()).await.unwrap();
+        assert_eq!(got.as_deref(), Some(id.as_str()));
+        assert_eq!(term.meta().pid, 0, "aucun shell relancé");
     }
 
     /// `kill` pendant la relance : accepté, puis le terminal est oublié au lieu d'être relancé.
