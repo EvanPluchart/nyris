@@ -11,7 +11,7 @@ use std::time::Duration;
 use nyris_daemon::endpoint::{self, Listener, Stream};
 use nyris_protocol::v1::{self, Envelope, envelope::Kind, request::Method, response};
 use nyris_protocol::{PROTOCOL_VERSION, read_frame, write_frame};
-use nyris_runtime::client::{ClosedReason, Connection, connect, ensure_daemon_with};
+use nyris_runtime::client::{ClientError, ClosedReason, Connection, connect, ensure_daemon_with};
 use nyris_runtime::{Paths, token};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -379,5 +379,36 @@ async fn hello_ack_announces_mux_v1() {
         "{:?}",
         conn.hello_ack().capabilities
     );
+    assert!(conn.supports(nyris_protocol::CAP_TERMINAL_SEARCH));
     conn.shutdown().await.unwrap();
+}
+
+/// Démon sans `terminal.search.v1` (plus ancien) : la recherche échoue aussitôt, rien n'est envoyé.
+#[tokio::test]
+async fn search_without_capability_fails_unsent() {
+    let mut fake = Fake::new().await;
+    let (conn, mut server) = fake.pair().await;
+    assert!(!conn.supports(nyris_protocol::CAP_TERMINAL_SEARCH));
+    let got = timeout(WAIT, conn.terminal_search("t", "x", false, false))
+        .await
+        .unwrap();
+    match got {
+        Err(ClientError::Daemon(e)) => assert_eq!(e.code, "unknown_method"),
+        other => panic!("unknown_method attendu : {other:?}"),
+    }
+    // Première requête reçue par le faux démon : le `GetStatus` qui suit.
+    let conn = Arc::new(conn);
+    let status = tokio::spawn({
+        let conn = conn.clone();
+        async move { conn.status().await }
+    });
+    let id = match recv(&mut server).await {
+        Kind::Request(v1::Request {
+            id,
+            method: Some(Method::GetStatus(_)),
+        }) => id,
+        other => panic!("GetStatus attendu : {other:?}"),
+    };
+    send(&mut server, status_response(id, 1)).await;
+    assert_eq!(status.await.unwrap().unwrap().pid, 1);
 }

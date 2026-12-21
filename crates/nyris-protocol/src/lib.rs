@@ -17,5 +17,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// `pty-host-v{N}`), indépendante de [`PROTOCOL_VERSION`].
 pub const PTY_HOST_MAJOR: u32 = 1;
 
+/// Capacité du démon (`HelloAck.capabilities`) : il sert `TerminalSearch`.
+pub const CAP_TERMINAL_SEARCH: &str = "terminal.search.v1";
+
 /// Taille maximale d'une trame (corps protobuf, préfixe exclu), en octets.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;

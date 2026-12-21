@@ -23,6 +23,7 @@ mod journal;
 mod login_env;
 mod osc;
 mod restore;
+mod search;
 mod session;
 mod shell;
 
@@ -1142,6 +1143,18 @@ impl Terminals {
         term.scrollback(start..start + count)
             .await
             .ok_or_else(|| not_found(&req.terminal_id))
+    }
+
+    /// Recherche dans l'historique et l'écran (voir `TerminalSearch`).
+    pub(crate) async fn search(
+        &self,
+        req: v1::TerminalSearch,
+    ) -> Result<v1::SearchResult, v1::Error> {
+        let id = &req.terminal_id;
+        let term = self.get(id).ok_or_else(|| not_found(id))?;
+        // Compilé ici : un motif coûteux ou invalide n'atteint jamais le thread de l'émulateur.
+        let query = search::compile(&req)?;
+        term.search(query).await.ok_or_else(|| not_found(id))
     }
 
     pub(crate) async fn kill(&self, req: v1::TerminalKill) -> Result<(), v1::Error> {

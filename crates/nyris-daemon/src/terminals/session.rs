@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::journal::{Journal, Mark};
 use super::osc;
+use super::search;
 use super::{Host, MESSAGE_BUDGET, checkpoint, error, logged, pty_host_error, unavailable};
 
 /// Morceaux de l'instantané envoyé à l'attachement.
@@ -151,6 +152,7 @@ enum Read {
     Attach(oneshot::Sender<(Vec<Vec<u8>>, Arc<View>)>),
     View(oneshot::Sender<Arc<View>>),
     Scrollback(Range<usize>, oneshot::Sender<v1::Rows>),
+    Search(search::Query, oneshot::Sender<v1::SearchResult>),
 }
 
 type Reads = Arc<Mutex<Vec<Read>>>;
@@ -447,6 +449,11 @@ impl Terminal {
     pub async fn scrollback(&self, range: Range<usize>) -> Option<v1::Rows> {
         self.ask(|tx| Read::Scrollback(range, tx)).await
     }
+
+    /// Correspondances dans l'historique récent et l'écran, avec l'époque du moment.
+    pub async fn search(&self, query: search::Query) -> Option<v1::SearchResult> {
+        self.ask(|tx| Read::Search(query, tx)).await
+    }
 }
 
 fn event(kind: event::Kind) -> v1::Event {
@@ -663,6 +670,10 @@ impl Session {
                     lines_pushed: self.emu.lines_pushed(),
                     epoch: self.epoch,
                 });
+            }
+            Read::Search(query, reply) => {
+                let found = search::search(&self.emu, self.epoch, &query, search::MAX_ROWS);
+                let _ = reply.send(found);
             }
         }
     }

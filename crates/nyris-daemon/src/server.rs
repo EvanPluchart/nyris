@@ -32,7 +32,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Trames en attente d'écriture, par connexion.
 const OUTBOX: usize = 64;
 /// Capacités annoncées dans `HelloAck`.
-const CAPABILITIES: &[&str] = &["mux.v1"];
+const CAPABILITIES: &[&str] = &["mux.v1", nyris_protocol::CAP_TERMINAL_SEARCH];
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -520,6 +520,10 @@ async fn handle(
             .scrollback(scrollback)
             .await
             .map_or_else(Error, response::Result::Rows),
+        Some(Method::TerminalSearch(search)) => terminals
+            .search(search)
+            .await
+            .map_or_else(Error, response::Result::SearchResult),
         Some(Method::TerminalKill(kill)) => ok(terminals.kill(kill).await),
         Some(Method::TerminalSetClientInfo(info)) => {
             terminals.set_client_info(&conn, info);

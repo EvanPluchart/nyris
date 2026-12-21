@@ -160,6 +160,33 @@ message Rows {
   uint64 lines_pushed = 2;
   uint64 epoch = 3;
 }
+// Recherche dans l'historique et l'écran actif. `regex` faux : `query` cherché tel quel. `max` : nombre de
+// correspondances au plus, 0 = 1000, borné à 1000. Motif invalide : erreur `bad_request`. Capacité
+// `terminal.search.v1` (un démon plus ancien répond `unknown_method`).
+message TerminalSearch {
+  string terminal_id = 1;
+  string query = 2;
+  bool regex = 3;
+  bool case_sensitive = 4;
+  uint32 max = 5;
+}
+// Correspondances par ordre croissant. Au-delà de `max`, ou de l'historique lu (les lignes les plus
+// récentes, en nombre borné), ce sont les plus proches de l'écran qui restent, et `truncated` est vrai.
+// `epoch` : celle de l'historique (voir `Frame`) ; d'une autre époque, les lignes ont changé de place.
+message SearchResult {
+  repeated SearchMatch matches = 1;
+  bool truncated = 2;
+  uint64 epoch = 3;
+}
+// Lignes absolues : ligne `L` = nombre de lignes entrées dans l'historique avant elle (rangée `i` de l'écran :
+// `lines_pushed + i`). Colonnes en cellules, fin exclusive ; rangées repliées recollées, une
+// correspondance peut couvrir plusieurs rangées.
+message SearchMatch {
+  uint64 start_line = 1;
+  uint32 start_col = 2;
+  uint64 end_line = 3;
+  uint32 end_col = 4;
+}
 // Vivant : SIGHUP. Déjà sorti : le terminal est oublié. `only_if_exited` et terminal vivant (relancé par
 // un autre client) : erreur `not_exited`, rien de tué.
 message TerminalKill { string terminal_id = 1; bool only_if_exited = 2; }

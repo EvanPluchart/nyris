@@ -603,6 +603,52 @@ mod unix {
         assert_eq!(next.rows, history[10..15]);
     }
 
+    /// « 1234 » de `seq 1 3000`, dans l'historique : une correspondance, dont la ligne absolue désigne,
+    /// à la même époque, la rangée d'historique `lines_pushed - 1 - ligne`.
+    #[tokio::test]
+    async fn search_finds_history_line() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let mut view = View::attach(&conn, &id, 80, 24).await;
+        conn.terminal_input(&id, &line("seq 1 3000; echo fin-$((1+1))"))
+            .await
+            .unwrap();
+        view.until_line("fin-2").await;
+        let found = conn
+            .terminal_search(&id, "1234", false, true)
+            .await
+            .unwrap();
+        let [m] = found.matches.as_slice() else {
+            panic!("une correspondance attendue : {found:?}")
+        };
+        assert!(!found.truncated);
+        assert_eq!((m.start_col, m.end_line, m.end_col), (0, m.start_line, 4));
+        // Les lignes absolues ne bougent pas quand d'autres entrent : un compteur relu avec la rangée
+        // suffit.
+        let row = loop {
+            let now = conn.terminal_scrollback(&id, 0, 0).await.unwrap();
+            assert_eq!(now.epoch, found.epoch);
+            assert!(m.start_line < now.lines_pushed);
+            let index = (now.lines_pushed - 1 - m.start_line) as u32;
+            let got = conn.terminal_scrollback(&id, index, 1).await.unwrap();
+            if got.lines_pushed == now.lines_pushed {
+                break got.rows[0].clone();
+            }
+        };
+        assert_eq!(row_text(&row).trim_end(), "1234");
+        // Motif invalide, terminal inconnu : erreurs du démon.
+        match conn.terminal_search(&id, "a(", true, true).await {
+            Err(ClientError::Daemon(e)) => assert_eq!(e.code, "bad_request"),
+            other => panic!("bad_request attendu : {other:?}"),
+        }
+        match conn.terminal_search("inconnu", "x", false, true).await {
+            Err(ClientError::Daemon(e)) => assert_eq!(e.code, "not_found"),
+            other => panic!("not_found attendu : {other:?}"),
+        }
+    }
+
     /// `yes` pendant 3 s : le démon répond vite, sa mémoire reste bornée, les images se suivent.
     #[tokio::test]
     async fn flood_keeps_daemon_responsive() {

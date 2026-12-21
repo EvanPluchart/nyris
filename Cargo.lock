@@ -4935,6 +4935,7 @@ dependencies = [
  "nyris-runtime",
  "nyris-term",
  "prost",
+ "regex",
  "rusqlite",
  "serde_json",
  "tempfile",

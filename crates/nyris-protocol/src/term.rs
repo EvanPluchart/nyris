@@ -113,20 +113,88 @@ pub fn cells(row: &v1::Row) -> Vec<Cell<'_>> {
 /// Lignes logiques : rangées `wrapped` recollées à la suivante (leurs cellules vides de fin, omises,
 /// rendues en espaces jusqu'à `cols`), espacements sautés, blancs de fin coupés.
 pub fn logical_lines(rows: &[v1::Row], cols: usize) -> Vec<String> {
+    logical_lines_with_cols(rows, cols)
+        .into_iter()
+        .map(|line| {
+            let mut text = line.text;
+            text.truncate(text.trim_end().len());
+            text
+        })
+        .collect()
+}
+
+/// Ligne logique et la place, dans la grille, de chaque cellule de son texte.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogicalLine {
+    pub text: String,
+    /// Une par cellule dessinée de `text`, dans l'ordre.
+    pub cells: Vec<CellPos>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellPos {
+    /// Début de la cellule dans `text` (son caractère et ses caractères de largeur nulle).
+    pub byte: usize,
+    /// Index de la rangée dans les `rows` données.
+    pub row: usize,
+    pub col: u32,
+    /// 1 ou 2.
+    pub width: u8,
+}
+
+impl LogicalLine {
+    /// Cellule qui contient l'octet `byte` de `text`.
+    pub fn cell_at(&self, byte: usize) -> Option<CellPos> {
+        if byte >= self.text.len() {
+            return None;
+        }
+        let i = self.cells.partition_point(|c| c.byte <= byte);
+        i.checked_sub(1).map(|i| self.cells[i])
+    }
+
+    /// Rangée et colonne du début des octets `bytes` de `text`, puis de leur fin (exclusive : après la
+    /// dernière cellule touchée). `None` si `bytes` est vide ou hors du texte.
+    pub fn span(&self, bytes: std::ops::Range<usize>) -> Option<((usize, u32), (usize, u32))> {
+        let start = self
+            .cell_at(bytes.start)
+            .filter(|_| bytes.start < bytes.end)?;
+        let last = self.cell_at(bytes.end - 1)?;
+        Some((
+            (start.row, start.col),
+            (last.row, last.col + u32::from(last.width)),
+        ))
+    }
+}
+
+/// [`logical_lines`] sans couper les blancs de fin, avec la rangée et la colonne de chaque cellule :
+/// un caractère large tient deux colonnes, ses caractères de largeur nulle restent dans sa cellule.
+pub fn logical_lines_with_cols(rows: &[v1::Row], cols: usize) -> Vec<LogicalLine> {
     let mut lines = Vec::new();
-    let mut line = String::new();
-    for row in rows {
+    let mut line = LogicalLine::default();
+    for (r, row) in rows.iter().enumerate() {
         let cells = cells(row);
-        line.extend(cells.iter().filter(|c| c.width > 0).map(|c| c.text));
+        let mut push = |col: usize, width: u8, text: &str| {
+            line.cells.push(CellPos {
+                byte: line.text.len(),
+                row: r,
+                col: col as u32,
+                width,
+            });
+            line.text.push_str(text);
+        };
+        for (col, c) in cells.iter().enumerate().filter(|(_, c)| c.width > 0) {
+            push(col, c.width, c.text);
+        }
         if row.wrapped {
-            line.extend(std::iter::repeat_n(' ', cols.saturating_sub(cells.len())));
+            for col in cells.len()..cols {
+                push(col, 1, " ");
+            }
         } else {
-            lines.push(line.trim_end().to_owned());
-            line.clear();
+            lines.push(std::mem::take(&mut line));
         }
     }
-    if !line.is_empty() {
-        lines.push(line.trim_end().to_owned());
+    if !line.text.is_empty() {
+        lines.push(line);
     }
     lines
 }
@@ -189,5 +257,32 @@ mod tests {
             row(vec![run("fin", &[])], true),
         ];
         assert_eq!(logical_lines(&rows, 3), ["日本 e\u{301}", "", "fin"]);
+    }
+
+    #[test]
+    fn logical_lines_with_cols_maps_wide_and_zero_width() {
+        // a | 日 (2 colonnes) | e + accent combinant | x
+        let rows = [row(
+            vec![run("a日 e\u{301}x", &[0, 1, 2, 1 << 2, 0])],
+            false,
+        )];
+        let lines = logical_lines_with_cols(&rows, 10);
+        let line = &lines[0];
+        assert_eq!(line.text, "a日e\u{301}x");
+        let at = |s: &str| line.text.find(s).unwrap();
+        assert_eq!(line.span(at("日")..at("e")), Some(((0, 1), (0, 3))));
+        assert_eq!(line.span(at("e")..at("x")), Some(((0, 3), (0, 4))));
+        // Octet au milieu d'un caractère de largeur nulle : sa cellule.
+        assert_eq!(line.cell_at(at("e") + 2).unwrap().col, 3);
+        assert_eq!(line.span(at("x")..line.text.len()), Some(((0, 4), (0, 5))));
+        assert_eq!(line.span(1..1), None);
+        // Rangée repliée : blancs de fin aux colonnes 2 et 3, puis la rangée suivante.
+        let rows = [
+            row(vec![run("ab", &[])], true),
+            row(vec![run("cd", &[])], false),
+        ];
+        let lines = logical_lines_with_cols(&rows, 4);
+        assert_eq!(lines[0].text, "ab  cd");
+        assert_eq!(lines[0].span(3..5), Some(((0, 3), (1, 1))));
     }
 }

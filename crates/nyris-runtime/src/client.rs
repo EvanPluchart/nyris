@@ -89,6 +89,11 @@ impl Connection {
         &self.ack
     }
 
+    /// Le démon annonce `capability` (`HelloAck.capabilities`).
+    pub fn supports(&self, capability: &str) -> bool {
+        self.ack.capabilities.iter().any(|c| c == capability)
+    }
+
     pub async fn status(&self) -> Result<v1::Status, ClientError> {
         match self.request(Method::GetStatus(v1::GetStatus {})).await? {
             v1::response::Result::Status(status) => Ok(status),
@@ -203,6 +208,35 @@ impl Connection {
         match self.request(Method::TerminalScrollback(scrollback)).await? {
             Reply::Rows(rows) => Ok(rows),
             other => Err(unexpected("Rows", other)),
+        }
+    }
+
+    /// Correspondances de `query` dans l'historique récent et l'écran (voir `TerminalSearch`), 1000 au
+    /// plus. Motif invalide : erreur `bad_request`. Démon sans la capacité `terminal.search.v1` : erreur
+    /// `unknown_method`, comme celle qu'il répondrait, sans rien envoyer.
+    pub async fn terminal_search(
+        &self,
+        terminal_id: &str,
+        query: &str,
+        regex: bool,
+        case_sensitive: bool,
+    ) -> Result<v1::SearchResult, ClientError> {
+        if !self.supports(nyris_protocol::CAP_TERMINAL_SEARCH) {
+            return Err(ClientError::Daemon(v1::Error {
+                code: "unknown_method".into(),
+                message: "recherche non prise en charge par ce démon".into(),
+            }));
+        }
+        let search = v1::TerminalSearch {
+            terminal_id: terminal_id.into(),
+            query: query.into(),
+            regex,
+            case_sensitive,
+            max: 0,
+        };
+        match self.request(Method::TerminalSearch(search)).await? {
+            Reply::SearchResult(result) => Ok(result),
+            other => Err(unexpected("SearchResult", other)),
         }
     }
 
