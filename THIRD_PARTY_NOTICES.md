@@ -22,8 +22,7 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `LICENSES/Apache-2.0.txt`
 - Modifications : accesseurs publics (`src/term/mod.rs`), bornes de la pile et de la taille des titres,
   invariant `occ` rétabli dans `Row::grow`, compteur d'historique (`src/grid/mod.rs`), pile des modes du
-  clavier kitty (bogue amont corrigé, accesseurs), lignes coupées par ConPTY recollées
-  (`Config.join_crlf_at_margin`) ; chaque ligne est marquée `nyris-patch` et listée dans
+  clavier kitty (bogue amont corrigé, accesseurs) ; chaque ligne est marquée `nyris-patch` et listée dans
   `third_party/alacritty_terminal/PATCHES.md`, qui fait foi. Dossier `tests/` retiré.
 - `vte` 0.15.0 (analyseur de séquences, dépendance d'`alacritty_terminal`), vendu et modifié :
   dossier `third_party/vte/`, copie de la crate publiée (dépôt <https://github.com/alacritty/vte>,

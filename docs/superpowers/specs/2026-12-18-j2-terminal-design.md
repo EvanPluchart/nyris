@@ -94,8 +94,10 @@ coûte peu (instantané 6–10 ms, restauration 6–22 ms sous charge).
   l'exécuteur tokio). C'est lui qui répond aux requêtes du terminal ; un `Term` en restauration ne répond pas.
 - **Contre-pression** : au-delà d'un seuil d'octets non traités, le démon cesse de lire le PTY (le shell attend) ;
   aucun octet n'est perdu. Les images vers un client lent sont fusionnées, jamais mises en file sans fin.
-  Le pty-host écrit au démon les sorties des PTY à tour de rôle (écrivain équitable, J2c2) : un terminal qui
-  inonde sa sortie ne retarde pas l'écho des autres.
+  Le pty-host écrit au démon équitablement (J2c2) : les trames de contrôle d'abord (`HostHello`, réponses,
+  `Pong`), puis chaque PTY à son tour, une trame chacun, ses `Data` contigus fusionnés jusqu'à 64 Kio ; l'ordre
+  d'un PTY est gardé (`Data` puis `Exit`), une réponse peut passer devant des `Data` antérieurs de son PTY. Un
+  terminal qui inonde sa sortie ne retarde pas l'écho des autres.
 
 ### 5.2 Protocole
 
@@ -187,7 +189,7 @@ rétablir la taille de police, Copier le contexte du terminal (sortie de la dern
    redémarrage). Test : démon N+1 contre pty-host N.
 3. **Windows dès J2a** : ConPTY de base (créer, E/S, redimensionner, sortie) dans J2a, la CI devant rester verte sur
    les 3 OS ; job objects et choix PowerShell / cmd / WSL en J2c2 ; ConPTY de repli et mode administrateur
-   déplacés en J14 (§8).
+   déplacés en J14 (§8). Les sauts de ligne de ConPTY ne sont pas retouchés : aucun recollage (§8).
 4. **Taille avec plusieurs clients** : le client « pilote » est le dernier qui a tapé ou pris le focus sur ce
    terminal ; lui seul redimensionne. Les autres affichent la grille telle quelle (rognée ou avec marges). Le CLI ne
    redimensionne jamais. Les réponses OSC 10/11 et `CSI 14t` utilisent la palette et la taille de cellule du dernier
@@ -283,7 +285,7 @@ qui ne répond pas.
   JIS ¥ en backlog ; aide presse-papiers Wayland / X11 écartée.
 - **J2c2 — Plateformes et imports** : plafond de terminaux, nettoyage des descendants (arbre de processus sous Unix,
   job objects sous Windows), shell par défaut et choix Windows (PowerShell / cmd / WSL, scripts `.cmd` / `.bat`),
-  ConPTY (curseur hérité à la relance, lignes coupées recollées), thèmes nommés et fichiers de thème, palette
+  ConPTY (curseur hérité à la relance ; lignes longues entières sans recollage, §8), thèmes nommés et fichiers de thème, palette
   externe, imports Ghostty / Kitty / Warp avec aperçu, dispositions nommées, terminal flottant et son
   stationnement. Reportés de J2a : PID réutilisé sous Windows, sauts de ligne CRLF de ConPTY. Déplacés (§8) :
   ConPTY de repli, mode administrateur, plafonds Linux, OpenVSX, fenêtre de terminal autonome, stationnement des
@@ -335,6 +337,11 @@ Chaque plan est relu tâche par tâche puis en entier, comme J1 ; J2 n'est fini 
   de réglages : l'app ne connaît pas le shell d'un terminal (aucun champ dans `TerminalInfo`), et le deviner
   d'après `terminal.shell` serait faux pour un terminal créé avant un changement. En J2, la citation suit l'OS du
   client.
+- Sauts de ligne CRLF de ConPTY (report de J2a) : recollage **écarté** après essai. Recoller un `\r\n` reçu
+  après une ligne pleine fusionnait de vraies lignes : sur la CI Windows, une ligne de 80 caractères suivie de
+  `echo b` s'affichait « yyy…yb » (`conpty_lines::full_width_line_then_newline_stays_two_lines`). Sans
+  recollage, les deux tests Windows passent, dont `long_line_is_one_logical_line` : ConPTY replie une ligne
+  longue sans `\r\n`, elle reste une seule ligne logique sans heuristique.
 - Lien OSC 8 encore ouvert au moment d'un instantané → **backlog après J2** : il n'est pas gardé, et les
   caractères écrits après une restauration, avant la fin du lien, sont sans lien ; il faut un champ de plus dans
   l'instantané, pour un cas rare.
