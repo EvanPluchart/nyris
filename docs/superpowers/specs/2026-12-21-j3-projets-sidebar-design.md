@@ -66,8 +66,11 @@ fenêtre de réglages (J14).
   `TerminalCreate` 7, `TerminalInfo` 9. Migrations à partir de `0006`, jamais modifiées une fois publiées.
 - **Dépendances** : `sha2` (déjà tiré par `nyris-runtime`), `notify` (déjà dans l'app, ajouté au démon), `ignore`
   (déjà au `Cargo.lock`) ; une seule nouvelle : un analyseur YAML permissif (§5.8).
-- **Import d'Orca** : `profile-state.db` ouvert `mode=ro` (jamais `immutable=1` : la WAL est plus récente que la base),
-  lu en une transaction, Orca pouvant tourner. Jamais d'écriture, jamais de copie partielle sans `-wal`.
+- **Import d'Orca** : SQLite n'ouvre jamais les fichiers d'Orca. Même en `mode=ro`, une connexion écrit dans le
+  `-shm` et le crée s'il manque. Nyris copie donc `profile-state.db` et `profile-state.db-wal` dans un dossier
+  temporaire à lui, sans le `-shm`, et lit cette copie en une transaction ; Orca peut tourner pendant ce temps. Si
+  la taille d'un des deux fichiers change pendant la copie, ou si `PRAGMA quick_check` échoue, Nyris recopie, trois
+  fois au plus, puis renonce avec un message. Rien n'est jamais écrit ni créé dans le dossier d'Orca.
 - **Licences** : la logique reprise d'Orca est créditée dans `THIRD_PARTY_NOTICES.md` selon ses conventions (fichier
   repris : la liste des créatures marines ; valeurs et règles seulement : doublons de projet, nommage, base par défaut,
   confiance, `orca.yaml`, `.worktreeinclude`, ordre de la barre, goldens du planificateur).
@@ -199,7 +202,7 @@ Migration `0006_projects.sql` (J3a), tables normalisées plutôt que les documen
   ses terminaux fermés.
 - **Importer depuis Orca** (Orca : `profile-state-storage-paths.ts`, `profile-state-document-parts-*.ts`) :
   1. `userData` (`~/Library/Application Support/orca`, `~/.config/orca`, `%APPDATA%\orca`), profil actif
-     d'`orca-profile-index.json`, `profile-state.db` en `mode=ro`, tous les domaines en une transaction ; pour un
+     d'`orca-profile-index.json`, copie instantanée de `profile-state.db` + `-wal` (§3), tous les domaines en une transaction ; pour un
      domaine découpé (`worktreeMeta`…), les parties font foi si `legacy_revision` = révision du document,
      recomposées par `ordinal` et vérifiées par SHA-256 ; sinon le document. Avec le marqueur `.authority`, les
      `orca-data.json*` sont ignorés ;
@@ -212,7 +215,12 @@ Migration `0006_projects.sql` (J3a), tables normalisées plutôt que les documen
   3. icônes : `data:` gardée (PNG, WebP, 400 Kio au plus) ; une URL `https:` est gardée dans `icon_json` mais
      affichée en lettres sur la couleur (aucun accès réseau en J3, §8) ;
   4. **aperçu** (`dry_run`) : à importer, déjà connus, absents du disque (8 sur 20 chez le propriétaire, décochés
-     par défaut), erreurs ; puis import, idempotent par chemin normalisé et identifiant d'Orca, et relecture git.
+     par défaut), erreurs ; puis import, idempotent par chemin normalisé et identifiant d'Orca, et relecture git ;
+  5. **relancer l'import** (Orca et Nyris utilisés en même temps) n'ajoute que ce que Nyris ne connaît pas encore :
+     nouveaux dépôts et groupes, et métadonnées des espaces dont le chemin est inconnu de Nyris. Un champ que Nyris
+     connaît déjà n'est jamais modifié, car Nyris fait foi après le premier import. La migration `0006` porte la
+     provenance : `orca_id` (identifiant d'Orca, unique s'il est présent) et `imported_at` sur les projets, les
+     groupes et les espaces.
      Proposé dans l'état vide de la barre quand un profil existe ; réglages et raccourcis d'Orca en J14 (spec J1 §8).
 
 ### 5.7 Créer et supprimer un worktree
@@ -407,7 +415,8 @@ Migration `0006_projects.sql` (J3a), tables normalisées plutôt que les documen
   → `gone_at` sans terminal tué.
 - **Import** : profil synthétique construit par le test (documents, parties, `legacy_revision` à jour et périmée,
   empreinte fausse → document), champs absents, chemins absents, relance idempotente, base ouverte en écriture par
-  une autre connexion pendant la lecture (WAL) ; aucun octet modifié dans le dossier d'Orca (empreinte avant / après).
+  une autre connexion pendant la lecture (WAL) ; aucun octet modifié ni fichier créé dans le dossier d'Orca, `-shm` compris (empreinte et liste des fichiers avant
+  et après) ; copie recommencée quand la base change pendant la copie.
 - **Protocole** : capacité absente → échec sans envoi ; client J2 face au démon J3 (aucun terminal d'espace adopté
   dans `main`, aucun `LayoutChanged` `ws:`) ; opérations reprises à la reconnexion ; `setup_decision_required` avant
   tout appel git (aucun worktree créé).
@@ -574,3 +583,9 @@ Chaque décision porte son coût si elle est fausse.
     manquent jusqu'à leur jalon ; aucune n'est utilisée chaque jour par le propriétaire d'après ses données Orca.
 18. **Découpage J3a → J3b → (J3c ∥ J3d)**, 44 tâches, chaque plan livrable seul. *Coût* : si J3d passe avant J3c,
     les worktrees créés par Nyris attendent ; l'ordre se change sans reprendre les plans.
+19. **Import d'Orca par copie instantanée** (`.db` + `-wal`, sans `-shm`) plutôt qu'une ouverture `mode=ro`, qui
+    écrit dans le `-shm` d'Orca. Décision prise après le contrôle du constructeur. *Coût* : une copie de quelques
+    Mio par import, et trois essais au plus si Orca écrit pendant la copie.
+20. **Import relançable en ajout seul** : Nyris fait foi sur tout ce qu'il connaît déjà ; provenance `orca_id` et
+    `imported_at` dans `0006`. Décision prise après le contrôle du constructeur. *Coût* : un renommage fait dans
+    Orca après l'import ne passe pas dans Nyris ; une fusion champ par champ demanderait une seconde migration.
