@@ -29,8 +29,8 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   commit `3b3da71c34cc1256c7e20981cf03f8eb95e08ffc`), branchée par `[patch.crates-io]`. Copyright Joe
   Wilm, Christian Duerr et les contributeurs. Licence : MIT ou Apache-2.0 au choix, textes dans
   `third_party/vte/LICENSE-MIT` et `third_party/vte/LICENSE-APACHE`. Modifications : accesseurs de
-  l'état sûr de l'analyseur (`is_ground`), OSC borné à 160 Kio avec `std`, chaque ligne marquée `nyris-patch` et listée dans
-  `third_party/vte/PATCHES.md`, qui fait foi ; dossiers `tests/`, `doc/` et `.builds/` retirés.
+  l'état sûr de l'analyseur (`is_ground`), OSC borné à 160 Kio avec `std`, chaque ligne marquée `nyris-patch` et
+  listée dans `third_party/vte/PATCHES.md`, qui fait foi ; dossiers `tests/`, `doc/` et `.builds/` retirés.
 - Valeur seulement, sans code copié : séparateurs de mots par défaut d'Alacritty
   (`selection.semantic_escape_chars`), dans `WORD_SEPARATORS` de
   `crates/nyris-app/src/terminal/selection.rs`.
@@ -58,16 +58,17 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   explicites dans les `unsafe fn` (édition 2024).
 - Modifications de `windows_conpty.rs` : partie de base en J2a (création, E/S, redimensionnement,
   sortie) ; job objects, détection msys / cygwin et lancement des `.cmd`/`.bat` repris en J2c2 (voir
-  plus bas) ; `conpty.dll` embarquée et repli retirés (déplacés en J14) ; résolution de l'exécutable durcie (jamais le dossier courant ni une
-  entrée relative de `PATH`, chemin absolu en `lpApplicationName`) ; `windows-sys` et
+  plus bas) ; `conpty.dll` embarquée et repli retirés (déplacés en J14) ; résolution de l'exécutable durcie (jamais le
+  dossier courant ni une entrée relative de `PATH`, chemin absolu en `lpApplicationName`) ; `windows-sys` et
   `OwnedHandle` de std au lieu de déclarations FFI à la main ; commentaires traduits.
 - Idées seulement, sans code copié : `native/orca-terminal-host/src/pty_session.rs` (écritures
   bornées à 16 MiB sur un thread dédié, lecture suspendue sous contre-pression), dans
   `crates/nyris-pty-host/src/session.rs`.
 - `crates/nyris-pty-host/src/process_inspect.rs`, depuis `native/orca-terminal-host/src/process_inspect.rs` :
   `foreground_pgrp` gardé ; noms de processus, enfants, identité de démarrage et job objects Windows
-  retirés de ce fichier (identité de démarrage et job Windows repris ailleurs en J2c2, voir plus bas) ; `process_cwd` ajouté (`proc_pidinfo(PROC_PIDVNODEPATHINFO)` sous macOS, `/proc/<pid>/cwd`
-  sous Linux, d'après `src/main/providers/working-directory/process-cwd.ts`).
+  retirés de ce fichier (identité de démarrage et job Windows repris ailleurs en J2c2, voir plus bas) ; `process_cwd`
+  ajouté (`proc_pidinfo(PROC_PIDVNODEPATHINFO)` sous macOS, `/proc/<pid>/cwd` sous Linux, d'après
+  `src/main/providers/working-directory/process-cwd.ts`).
 - Scripts d'intégration au shell, sous `crates/nyris-daemon/shell-integration/`, d'après
   `src/main/pty/shell-startup/` et `src/main/providers/local-pty/` d'Orca (même commit) :
   - `zsh/.zshenv`, `zsh/.zprofile`, `zsh/.zshrc` : `ZDOTDIR` chaîné et repères OSC 133, d'après
@@ -155,9 +156,9 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `use-terminal-pane-title-state.ts` ; commandes « Renommer le panneau… » et « Effacer le titre du
   panneau » sans raccourci d'après `definitions-core-4.ts` et `context-menu/TerminalContextMenu.tsx` ;
   flash du bord de 1,5 s d'après `input/focus/focused-pane-rim-flash.ts` ; conditions du focus au
-  survol (bouton tenu, fenêtre inactive) d'après `src/renderer/src/lib/pane-manager/pane-focus/focus-follows-mouse.ts` ;
-  réglage `terminal.focus_follows_mouse` faux par défaut d'après `src/shared/settings/default-global-settings.ts`
-  l. 131 (même commit) ; valeurs et règles seulement, code écrit pour Nyris.
+  survol (bouton tenu, fenêtre inactive) d'après
+  `src/renderer/src/lib/pane-manager/pane-focus/focus-follows-mouse.ts` ; réglage `terminal.focus_follows_mouse`
+  faux par défaut d'après `src/shared/settings/default-global-settings.ts` l. 131 (même commit) ; valeurs et règles seulement, code écrit pour Nyris.
 - Commandes rapides, dans `crates/nyris-app/src/terminal/quick_commands.rs` et `context_menu.rs` :
   libellé de 80 et commande de 4000 caractères au plus (l. 11–14), liste vide par défaut (l. 17),
   `append_enter` vrai s'il manque, lignes coupées, vides retirées et jointes par `"; "` (l. 238–252),
@@ -179,12 +180,14 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
 - pty-host, `crates/nyris-pty-host/src/windows_conpty.rs` (J2c2, tâche 3) : job object de chaque enfant
   ConPTY, créé suspendu puis repris une fois dans son job, et détection des shells msys / cygwin
   (`is_msys_or_cygwin_shell`), repris de `native/orca-terminal-host/src/windows_conpty.rs` et
-  `native/orca-terminal-host/src/process_inspect.rs` (`OwnedWinJobHandle`) (même commit). Adapté :
-  `KILL_ON_JOB_CLOSE` sur le job de chaque PTY, job obligatoire, `windows-sys`.
+  `native/orca-terminal-host/src/process_inspect.rs` (`OwnedWinJobHandle`) (même commit), relâché à la sortie
+  normale du shell et à la fermeture du terminal comme chez Orca. Adapté : `KILL_ON_JOB_CLOSE` sur le job de
+  chaque PTY tant que l'enfant vit (Orca le pose sur un job de tout l'hôte), job obligatoire, `windows-sys`.
 - Scripts `.cmd` / `.bat` (J2c2, tâche 4) : `resolve_comspec`, `quote_cmd_batch_arg` et
   `build_windows_batch_command_line` de `native/orca-terminal-host/src/windows_conpty.rs`, repris dans
   `crates/nyris-pty-host/src/windows_conpty.rs` (`comspec`, `quote_batch_arg`, `batch_command_line`) :
-  lancement par `ComSpec /d /s /v:off /c`, `"` et `%` refusés. Ordre PowerShell 7 puis Windows PowerShell
+  lancement par `ComSpec /d /s /v:off /c`, `"` et `%` refusés. Adapté : `ComSpec` gardé seulement s'il est
+  absolu sur un lecteur, script passé par son chemin résolu. Ordre PowerShell 7 puis Windows PowerShell
   d'après `src/main/providers/shell-launch/windows/powershell-executable.ts`, dans
   `crates/nyris-daemon/src/terminals/shell.rs` (`windows_shell`) (même commit).
 - Curseur hérité de ConPTY (J2c2, tâche 5) : Orca crée toujours la pseudo-console avec `dwFlags = 0`
@@ -213,8 +216,8 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
 - Terminal flottant, dans `crates/nyris-app/src/floating.rs` : valeurs de géométrie (920 × 560 par défaut,
   minimum 420 × 280, 36 px au-dessus du bas, marge de 12 px une fois agrandi) d'après
   `src/renderer/src/components/floating-terminal/geometry/floating-terminal-panel-bounds.ts`, et raccourci
-  Mod+Alt+A (`src/shared/keybindings/definitions-core-1.ts`, `floatingTerminal.toggle`) (même commit) ; valeurs seulement, code écrit pour
-  Nyris.
+  Mod+Alt+A (`src/shared/keybindings/definitions-core-1.ts`, `floatingTerminal.toggle`) (même commit) ; valeurs
+  seulement, code écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

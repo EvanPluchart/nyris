@@ -121,7 +121,11 @@ coûte peu (instantané 6–10 ms, restauration 6–22 ms sous charge).
 - Shell de connexion de l'utilisateur (`$SHELL -l`, PowerShell par défaut sous Windows, avec choix cmd / WSL) ;
   `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=Nyris`. J2c2 : `terminal.shell` et
   `terminal.shell_args` dans `settings.json` ; sans `shell_args`, un shell réglé reçoit `-l` sous Unix, comme le
-  défaut ; avec `shell_args`, pas d'intégration au shell (l'argv de l'utilisateur reste tel quel).
+  défaut ; avec `shell_args`, bash et PowerShell restent sans intégration (l'argv de l'utilisateur reste tel
+  quel), zsh et fish la gardent (environnement seulement : `ZDOTDIR`, `XDG_DATA_DIRS`). Un script `.cmd` / `.bat`
+  réglé ne part que vers un pty-host qui annonce `pty.batch.v1` ; sinon, shell par défaut et un avis. Un réglage
+  lu par le seul démon et invalide (`windows_shell` inconnu, `shell_args` ou `max_terminals` du mauvais type) est
+  ignoré et nommé dans l'avis du terminal.
 - **Environnement** : le démon résout une fois l'environnement de connexion de l'utilisateur (shell interactif de
   connexion, avec délai maximal) au lieu d'hériter du premier client (dette J0 corrigée) ; une app lancée depuis le
   Finder a donc le même `PATH` qu'un terminal.
@@ -178,10 +182,14 @@ rétablir la taille de police, Copier le contexte du terminal (sortie de la dern
    accusé. Si ce tampon dépasse 8 MiB par PTY (démon absent pendant un `cargo build` bavard), le pty-host **cesse de
    lire** le PTY : le shell attend, rien n'est écrasé. Après un `kill -9` du démon, le nouveau démon restaure point de
    reprise + journal puis relit les octets non accusés : l'écran est exact. Seul un crash du système (ou une
-   coupure de courant) peut perdre du journal : environ la dernière seconde, plus un `fsync` en cours ; un
-   `kill -9` du démon ne perd rien (le cache des pages survit). Depuis J2c2, les `fsync` du journal tournent sur
-   un thread à eux, hors du fil de l'émulateur : aucun écran n'attend le disque. Le test « démon tué » fait partie
-   de J2a.
+   coupure de courant) peut perdre du journal ; un `kill -9` du démon ne perd rien (le cache des pages survit).
+   Depuis J2c2, les `fsync` du journal tournent sur un thread à eux, partagé, hors du fil de l'émulateur : aucun
+   écran n'attend le `fsync` d'un autre terminal (ceux du point de reprise restent sur le fil de son émulateur).
+   La fenêtre perdue est donc, d'après `Syncer` (`terminals/journal.rs`) : « les octets écrits depuis le début du
+   dernier `fsync` réussi du journal, soit au plus `SYNC_EVERY`, plus l'attente dans la file (au plus un `fsync`
+   de chacun des autres journaux qui attendent : un journal redemandé repasse en fin de file), plus son propre
+   `fsync` ». Avec beaucoup de terminaux bavards sur un disque lent, elle peut dépasser plusieurs secondes. Le
+   test « démon tué » fait partie de J2a.
 2. **Évolution du pty-host.** Son protocole est **additif et figé** : une base stable (créer, écrire, redimensionner,
    lire avec accusé, lister, signaler une sortie) plus des capacités annoncées à la poignée de main. Le nom de son
    socket ne porte que la version **majeure** ; un démon plus récent parle à un pty-host plus ancien en n'utilisant
@@ -285,8 +293,8 @@ qui ne répond pas.
   JIS ¥ en backlog ; aide presse-papiers Wayland / X11 écartée.
 - **J2c2 — Plateformes et imports** : plafond de terminaux, nettoyage des descendants (arbre de processus sous Unix,
   job objects sous Windows), shell par défaut et choix Windows (PowerShell / cmd / WSL, scripts `.cmd` / `.bat`),
-  ConPTY (curseur hérité à la relance ; lignes longues entières sans recollage, §8), thèmes nommés et fichiers de thème, palette
-  externe, imports Ghostty / Kitty / Warp avec aperçu, dispositions nommées, terminal flottant et son
+  ConPTY (curseur hérité à la relance ; lignes longues entières sans recollage, §8), thèmes nommés et fichiers de
+  thème, palette externe, imports Ghostty / Kitty / Warp avec aperçu, dispositions nommées, terminal flottant et son
   stationnement. Reportés de J2a : PID réutilisé sous Windows, sauts de ligne CRLF de ConPTY. Déplacés (§8) :
   ConPTY de repli, mode administrateur, plafonds Linux, OpenVSX, fenêtre de terminal autonome, stationnement des
   onglets cachés.
@@ -342,6 +350,14 @@ Chaque plan est relu tâche par tâche puis en entier, comme J1 ; J2 n'est fini 
   `echo b` s'affichait « yyy…yb » (`conpty_lines::full_width_line_then_newline_stays_two_lines`). Sans
   recollage, les deux tests Windows passent, dont `long_line_is_one_logical_line` : ConPTY replie une ligne
   longue sans `\r\n`, elle reste une seule ligne logique sans heuristique.
+- Fermeture d'un terminal sous Windows : le job du shell est **relâché**, pas terminé. Fermer le panneau retire
+  `KILL_ON_JOB_CLOSE` du job, termine le shell puis ferme le pseudo-console : ses clients console (`npm run dev`,
+  `node`) reçoivent `CTRL_CLOSE_EVENT` et s'arrêtent, comme à la fermeture d'un onglet de Windows Terminal ; ce
+  que le shell a lancé hors de sa console (`start notepad`, `code .`) survit, comme une tâche `nohup` sous Unix
+  et comme chez Orca. La règle de la tâche 3 (`TerminateJobObject` à la fermeture) est **écartée** à la revue
+  finale : avec la confirmation de fermeture de J2c1, aveugle aux programmes graphiques sous Windows, elle tuait
+  Notepad et son texte non enregistré sans rien demander. Seule la mort du pty-host, shell vivant, tue encore
+  tout le job. Coût accepté : un programme console qui ignore `CTRL_CLOSE_EVENT` peut survivre à son panneau.
 - Lien OSC 8 encore ouvert au moment d'un instantané → **backlog après J2** : il n'est pas gardé, et les
   caractères écrits après une restauration, avant la fin du lien, sont sans lien ; il faut un champ de plus dans
   l'instantané, pour un cas rare.

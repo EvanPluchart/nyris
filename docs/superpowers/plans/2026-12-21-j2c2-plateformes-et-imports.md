@@ -445,7 +445,7 @@ Test tests de `shell.rs` et de `windows_conpty.rs`, `crates/nyris-daemon/tests/t
 9. **ConPTY de repli (`conpty.dll` embarquée) déplacé en J14** : Nyris n'a pas d'installateur avant J14 pour livrer
    `conpty.dll` et `OpenConsole.exe` ; le ConPTY du système marche sur les Windows pris en charge.
 10. **Lignes CRLF recollées seulement pour ConPTY** : une ligne pleine suivie de `\r\n` y est un repli ; ailleurs ce
-    serait deviner.
+    serait deviner. *Retirée après la CI Windows : le recollage fusionnait de vraies lignes (spec J2 §8).*
 11. **Mode administrateur Windows déplacé en J14** : il faut un lanceur élevé signé et un second pty-host élevé, donc
     l'empaquetage.
 12. **Plafonds Linux (scopes systemd, mémoire) déplacés en J11** : Orca les range sous `src/main/server`, pour les
