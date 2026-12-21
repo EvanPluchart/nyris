@@ -623,7 +623,7 @@ mod unix {
         let [m] = found.matches.as_slice() else {
             panic!("une correspondance attendue : {found:?}")
         };
-        assert!(!found.truncated);
+        assert!(!found.truncated && !found.partial);
         assert_eq!((m.start_col, m.end_line, m.end_col), (0, m.start_line, 4));
         // Les lignes absolues ne bougent pas quand d'autres entrent : un compteur relu avec la rangée
         // suffit.

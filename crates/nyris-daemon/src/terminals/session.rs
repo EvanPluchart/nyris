@@ -450,7 +450,7 @@ impl Terminal {
         self.ask(|tx| Read::Scrollback(range, tx)).await
     }
 
-    /// Correspondances dans l'historique récent et l'écran, avec l'époque du moment.
+    /// Correspondances dans l'écran et l'historique, avec l'époque du moment.
     pub async fn search(&self, query: search::Query) -> Option<v1::SearchResult> {
         self.ask(|tx| Read::Search(query, tx)).await
     }
@@ -672,7 +672,12 @@ impl Session {
                 });
             }
             Read::Search(query, reply) => {
-                let found = search::search(&self.emu, self.epoch, &query, search::MAX_ROWS);
+                let found = search::search(
+                    &self.emu,
+                    self.epoch,
+                    &query,
+                    Instant::now() + search::MAX_TIME,
+                );
                 let _ = reply.send(found);
             }
         }

@@ -161,8 +161,8 @@ message Rows {
   uint64 epoch = 3;
 }
 // Recherche dans l'historique et l'écran actif. `regex` faux : `query` cherché tel quel. `max` : nombre de
-// correspondances au plus, 0 = 1000, borné à 1000. Motif invalide : erreur `bad_request`. Capacité
-// `terminal.search.v1` (un démon plus ancien répond `unknown_method`).
+// correspondances au plus, 0 = 1000, borné à 1000. Motif invalide ou de plus de 1 Kio : erreur
+// `bad_request`. Capacité `terminal.search.v1` (un démon plus ancien répond `unknown_method`).
 message TerminalSearch {
   string terminal_id = 1;
   string query = 2;
@@ -170,13 +170,18 @@ message TerminalSearch {
   bool case_sensitive = 4;
   uint32 max = 5;
 }
-// Correspondances par ordre croissant. Au-delà de `max`, ou de l'historique lu (les lignes les plus
-// récentes, en nombre borné), ce sont les plus proches de l'écran qui restent, et `truncated` est vrai.
-// `epoch` : celle de l'historique (voir `Frame`) ; d'une autre époque, les lignes ont changé de place.
+// Correspondances par ordre croissant, en partant de l'écran vers le haut : les plus proches de l'écran
+// restent. `epoch` : celle de l'historique (voir `Frame`) ; d'une autre époque, les lignes ont changé de
+// place.
 message SearchResult {
   repeated SearchMatch matches = 1;
+  // Plus de `max` correspondances : les plus anciennes sont omises (« 1000+ »).
   bool truncated = 2;
   uint64 epoch = 3;
+  // Recherche incomplète (« résultats partiels ») : délai écoulé (25 ms sur le thread de l'émulateur)
+  // avant le haut de l'historique, ou ligne logique très longue lue par morceaux (une correspondance à
+  // cheval sur une coupure est perdue).
+  bool partial = 4;
 }
 // Lignes absolues : ligne `L` = nombre de lignes entrées dans l'historique avant elle (rangée `i` de l'écran :
 // `lines_pushed + i`). Colonnes en cellules, fin exclusive ; rangées repliées recollées, une

@@ -211,8 +211,9 @@ impl Connection {
         }
     }
 
-    /// Correspondances de `query` dans l'historique récent et l'écran (voir `TerminalSearch`), 1000 au
-    /// plus. Motif invalide : erreur `bad_request`. Démon sans la capacité `terminal.search.v1` : erreur
+    /// Correspondances de `query` dans l'écran et l'historique (voir `TerminalSearch`), les 1000 plus
+    /// proches de l'écran au plus (`truncated` s'il y en a d'autres) ; `partial` si le démon n'a pas pu
+    /// tout lire à temps. Motif invalide ou de plus de 1 Kio : erreur `bad_request`. Démon sans la capacité `terminal.search.v1` : erreur
     /// `unknown_method`, comme celle qu'il répondrait, sans rien envoyer.
     pub async fn terminal_search(
         &self,
