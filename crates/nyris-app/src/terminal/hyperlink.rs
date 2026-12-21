@@ -13,6 +13,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme, Sizable as _, ThemeStyled as _, h_flex, v_flex};
 use nyris_protocol::term::{cells, logical_lines_with_cols};
 use nyris_protocol::v1;
+use url::{Position, Url};
 
 use super::model::ScreenModel;
 use super::view::TerminalView;
@@ -194,6 +195,12 @@ impl TerminalView {
             .map(|h| shown_parts(&h.uri, STATUS_TAIL))
     }
 
+    /// Tête et reste de la cible du menu ouvert (`shown_parts`).
+    pub(super) fn menu_parts(&self) -> Option<(String, String)> {
+        let menu = self.link_menu.as_ref()?;
+        Some(shown_parts(&menu.uri, MENU_TAIL))
+    }
+
     /// Menu « Ouvrir le lien » (cible ouvrable seulement), « Copier le lien », cible affichée.
     pub(super) fn link_menu_element(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let menu = self.link_menu.as_ref()?;
@@ -224,7 +231,7 @@ impl TerminalView {
                 v.close_link_menu(window, cx);
             }));
         let theme = cx.theme();
-        let (head, tail) = shown_parts(&menu.uri, MENU_TAIL);
+        let (head, tail) = self.menu_parts()?;
         let body = v_flex()
             .id("link-menu")
             .debug_selector(|| "link-menu".into())
@@ -272,11 +279,12 @@ impl TerminalView {
     }
 }
 
-/// Ouvre `uri` si son schéma le permet : `http` et `https` au navigateur système ; `file` montré
-/// dans le gestionnaire de fichiers, jamais ouvert (un `.app`, un `.command` s'exécuteraient).
+/// Ouvre `uri` si la vérification le permet (`target`) : `http` et `https` au navigateur système,
+/// sous leur forme analysée (celle qui a été vérifiée et montrée) ; `file` montré dans le
+/// gestionnaire de fichiers, jamais ouvert (un `.app`, un `.command` s'exécuteraient).
 pub fn open(uri: &str, cx: &App) {
     match target(uri) {
-        Some(Target::Url) => cx.open_url(uri),
+        Some(Target::Url(url)) => cx.open_url(&url),
         // La plateforme de test de gpui n'implémente pas `reveal_path`.
         #[cfg(test)]
         Some(Target::Reveal(path)) => tests::REVEALED.with(|r| *r.borrow_mut() = Some(path)),
@@ -288,19 +296,35 @@ pub fn open(uri: &str, cx: &App) {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
-    /// `http`, `https` : au navigateur système.
-    Url,
+    /// `http`, `https` : au navigateur système, sérialisation de `url`.
+    Url(String),
     /// `file` : montré, jamais lancé.
     Reveal(PathBuf),
 }
 
+/// Une analyse (WHATWG, crate `url`) pour la vérification, l'affichage et l'ouverture. Refusé :
+/// caractère caché, analyse en échec, schéma hors de `http`, `https`, `file` ; pour `http(s)`, un
+/// texte qui ne commence pas par `schéma://hôte` (les navigateurs lisent `https:evil.fr`,
+/// `https:\\evil.fr` ou `https:///a@evil.fr` autrement qu'on ne les lit) ou un hôte vide ; pour
+/// `file`, un chemin qui n'est pas local (`file_path`).
 fn target(uri: &str) -> Option<Target> {
-    if !openable(uri) {
-        None
-    } else if is_file(uri) {
-        file_path(uri).map(Target::Reveal)
-    } else {
-        Some(Target::Url)
+    if uri.chars().any(hidden) {
+        return None;
+    }
+    let url = Url::parse(uri).ok()?;
+    match url.scheme() {
+        scheme @ ("http" | "https") => {
+            let prefix = format!("{scheme}://");
+            let after = uri
+                .get(..prefix.len())
+                .filter(|p| p.eq_ignore_ascii_case(&prefix))
+                .map(|_| &uri[prefix.len()..])?;
+            let first = after.chars().next()?;
+            let host = url.host_str().unwrap_or("");
+            (!matches!(first, '/' | '\\') && !host.is_empty()).then(|| Target::Url(url.into()))
+        }
+        "file" => file_path(uri).map(Target::Reveal),
+        _ => None,
     }
 }
 
@@ -453,29 +477,28 @@ pub fn display(uri: &str) -> String {
 /// Identifiant (`user:pass@`) d'une cible affichée : masqué, l'hôte réel reste lisible.
 pub const MASKED_USER: &str = "‹identifiant masqué›";
 
-/// Cible affichée en deux parties : la tête (schéma, `‹identifiant masqué›@` s'il y a un
-/// identifiant, hôte et port), jamais coupée ; le reste (chemin, requête, fragment), coupé au milieu
-/// au-delà de `max` caractères, la fin d'un chemin `file` (nom du fichier) gardée entière.
-/// Caractères cachés échappés dans les deux.
+/// Cible affichée en deux parties, d'après la même analyse que `target` (crate `url`) : la tête
+/// (schéma, `‹identifiant masqué›@` s'il y a un identifiant, hôte — punycode `xn--` pour un nom
+/// international — et port), jamais coupée ; le reste (chemin, requête, fragment), coupé au milieu
+/// au-delà de `max` caractères, la fin d'un chemin `file` (nom du fichier) gardée entière. Cible
+/// illisible : tout dans le reste. Caractères cachés échappés dans les deux.
 pub fn shown_parts(uri: &str, max: usize) -> (String, String) {
-    let (head, tail) = match uri.split_once("://") {
-        Some((scheme, rest)) => {
-            // `\` termine l'autorité comme `/` (les navigateurs le lisent ainsi) : `evil\@bon.fr`
-            // n'affiche pas `bon.fr` pour un lien qui mène à `evil`.
-            let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-            let (authority, tail) = rest.split_at(end);
-            let host = match authority.rsplit_once('@') {
-                Some((_, host)) => format!("{MASKED_USER}@{}", display(host)),
-                None => display(authority),
-            };
-            (format!("{}://{host}", display(scheme)), tail)
+    let (head, tail) = match Url::parse(uri) {
+        Ok(url) => {
+            let mut head = url[..Position::BeforeUsername].to_owned();
+            if !url.username().is_empty() || url.password().is_some() {
+                head.push_str(MASKED_USER);
+                head.push('@');
+            }
+            head.push_str(url.host_str().unwrap_or(""));
+            if let Some(port) = url.port() {
+                head.push_str(&format!(":{port}"));
+            }
+            (head, url[Position::BeforePath..].to_owned())
         }
-        None => match uri.split_once(':') {
-            Some((scheme, rest)) => (format!("{}:", display(scheme)), rest),
-            None => (String::new(), uri),
-        },
+        Err(_) => (String::new(), uri.to_owned()),
     };
-    let tail = display(tail);
+    let (head, tail) = (display(&head), display(&tail));
     let name = if is_file(uri) {
         tail.rsplit('/').next().map_or(0, |n| n.chars().count() + 1)
     } else {
@@ -497,14 +520,9 @@ fn cut_middle(s: &str, max: usize, keep_end: usize) -> String {
     format!("{head}…{tail}")
 }
 
-/// Seuls `http`, `https` et `file` s'ouvrent ; jamais une cible à caractère caché (`hidden`).
+/// Cible que `open` ouvrirait (`target`) : sinon, « Copier le lien » seulement.
 pub fn openable(uri: &str) -> bool {
-    !uri.chars().any(hidden)
-        && uri.split_once(':').is_some_and(|(scheme, _)| {
-            ["http", "https", "file"]
-                .iter()
-                .any(|s| scheme.eq_ignore_ascii_case(s))
-        })
+    target(uri).is_some()
 }
 
 #[cfg(test)]
@@ -584,7 +602,10 @@ pub(crate) mod tests {
         let (uri, path) = LOCAL;
         assert_eq!(target(uri), Some(Target::Reveal(PathBuf::from(path))));
         assert_eq!(target("file:relative"), None);
-        assert_eq!(target("HTTPS://a.b"), Some(Target::Url));
+        assert_eq!(
+            target("HTTPS://a.b"),
+            Some(Target::Url("https://a.b/".into()))
+        );
         for uri in ["javascript:alert(1)", "ssh://h", "data:,x"] {
             assert_eq!(target(uri), None, "{uri}");
             cx.update(|cx| open(uri, cx));
@@ -654,6 +675,50 @@ pub(crate) mod tests {
         }
     }
 
+    /// Cibles que les navigateurs (WHATWG) lisent autrement que leur texte : jamais ouvrables
+    /// (copie seulement) ; l'hôte montré est celui de l'analyse.
+    #[test]
+    fn whatwg_lookalike_targets_not_openable() {
+        for uri in [
+            "https:///google.com.x@evil.fr/",
+            "https:\\\\evil.fr",
+            "https:/\\evil.fr",
+            "https:evil.fr",
+            "http:///evil.fr",
+            "https://",
+        ] {
+            assert!(!openable(uri), "{uri}");
+            assert_eq!(target(uri), None, "{uri}");
+        }
+        let (head, _) = shown_parts("https:///google.com.x@evil.fr/", 40);
+        assert_eq!(head, format!("https://{MASKED_USER}@evil.fr"));
+    }
+
+    /// Identifiant masqué, hôte IDN montré en punycode, cible ouverte telle que montrée.
+    #[test]
+    fn display_and_open_follow_one_parse() {
+        assert!(openable("https://user@evil.fr"));
+        let (head, tail) = shown_parts("https://user:pw@evil.fr", 40);
+        assert_eq!(
+            (head.as_str(), tail.as_str()),
+            (&*format!("https://{MASKED_USER}@evil.fr"), "/")
+        );
+        // « а » cyrillique.
+        let (head, _) = shown_parts("https://\u{430}pple.com/x", 40);
+        assert!(
+            head.starts_with("https://xn--") && head.is_ascii(),
+            "{head}"
+        );
+        assert_eq!(
+            target("https://example.com/a?b#c"),
+            Some(Target::Url("https://example.com/a?b#c".into()))
+        );
+        assert_eq!(
+            target("HTTPS://Example.COM"),
+            Some(Target::Url("https://example.com/".into()))
+        );
+    }
+
     /// Tête jamais coupée, identifiant masqué ; reste coupé au milieu, nom du fichier gardé.
     #[test]
     fn shown_parts_keep_host_and_cut_path_middle() {
@@ -680,13 +745,20 @@ pub(crate) mod tests {
             tail.ends_with("/rapport-final.pdf") && tail.contains('…'),
             "{tail}"
         );
-        // `\` ferme l'autorité ; caractères cachés échappés dans l'hôte.
+        // `\` vaut `/` (WHATWG) : l'hôte est celui avant lui.
         let (head, _) = shown_parts("https://evil.fr\\@bon.fr/", 40);
         assert_eq!(head, "https://evil.fr");
+        // Hôte à caractère caché : illisible, tout dans le reste, échappé ; dans un chemin, l'analyse
+        // le code en `%…`.
         let (head, tail) = shown_parts("https://e\u{202e}rf.x/\u{200b}", 40);
         assert_eq!(
             (head.as_str(), tail.as_str()),
-            ("https://e\\u{202e}rf.x", "/\\u{200b}")
+            ("", "https://e\\u{202e}rf.x/\\u{200b}")
+        );
+        let (head, tail) = shown_parts("https://e.fr/\u{202e}x", 40);
+        assert_eq!(
+            (head.as_str(), tail.as_str()),
+            ("https://e.fr", "/%E2%80%AEx")
         );
         assert_eq!(
             shown_parts("javascript:alert(1)", 40),

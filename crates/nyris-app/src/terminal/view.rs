@@ -4029,7 +4029,8 @@ mod tests {
         let shown = s
             .view
             .read_with(s.cx, |v, _| v.shown_target().map(|(h, t)| h + &t));
-        assert_eq!(shown.as_deref(), Some("https://e.fr/\\u{202e}fdp.exe"));
+        // Le chemin analysé code le caractère (`%E2%80%AE`) ; la copie l'échappe.
+        assert_eq!(shown.as_deref(), Some("https://e.fr/%E2%80%AEfdp.exe"));
         down_up(&mut s, at(8, 1), 1, gpui::Modifiers::default());
         assert!(s.cx.debug_bounds("link-open").is_none());
         s.click_button("link-copy");
@@ -4164,6 +4165,37 @@ mod tests {
             let host = s.cx.debug_bounds("link-menu-host").expect("hôte du menu");
             assert!(inside_window(host), "{host:?}");
             assert!(s.cx.debug_bounds("link-menu-path").is_some());
+            s.cx.simulate_keystrokes("escape");
+            frame(s.cx);
+        }
+    }
+
+    /// Hôte international (« а » cyrillique de « аpple.com ») : montré en punycode `xn--`, dans la
+    /// barre et dans le menu ; `https://user@…` montre l'hôte réel, identifiant masqué.
+    #[gpui::test]
+    fn idn_and_userinfo_shown_by_parsed_host(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.focus();
+        let masked = format!("https://{}@evil.fr", hyperlink::MASKED_USER);
+        for (uri, check) in [
+            (
+                "https://\u{430}pple.com/x",
+                Box::new(|h: &str| h.starts_with("https://xn--") && h.is_ascii())
+                    as Box<dyn Fn(&str) -> bool>,
+            ),
+            (
+                "https://user@evil.fr/",
+                Box::new(move |h: &str| h == masked),
+            ),
+        ] {
+            s.feed(linked(uri, 0));
+            s.cx.simulate_mouse_move(at(8, 1), None, gpui::Modifiers::default());
+            frame(s.cx);
+            let (head, _) = s.view.read_with(s.cx, |v, _| v.shown_target()).unwrap();
+            assert!(check(&head), "{head}");
+            down_up(&mut s, at(8, 1), 1, gpui::Modifiers::default());
+            let (head, _) = s.view.read_with(s.cx, |v, _| v.menu_parts()).unwrap();
+            assert!(check(&head), "{head}");
             s.cx.simulate_keystrokes("escape");
             frame(s.cx);
         }
