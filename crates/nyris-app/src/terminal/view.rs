@@ -186,9 +186,11 @@ struct Autoscroll {
 }
 
 /// Pages demandées par la copie en cours ; sa tâche la termine au terme du délai. `all` : « Tout
-/// sélectionner » (ce qui est chargé part quand même) ; sinon la sélection, entière ou rien.
+/// sélectionner » (ce qui est chargé part quand même) ; sinon `selection`, celle du moment de la
+/// copie (suivie au fil des images, pas des gestes de l'utilisateur), entière ou rien.
 struct PendingCopy {
     all: bool,
+    selection: Option<Selection>,
     pages: u32,
     _deadline: Task<()>,
 }
@@ -387,14 +389,15 @@ impl TerminalView {
     /// manquantes d'abord, sans bloquer l'interface, puis une seule écriture. Une copie plus récente
     /// remplace celle en attente.
     pub fn copy(&mut self, cx: &mut Context<Self>) {
-        // Copie du mode marque : il se quitte, la sélection reste (la copie en attente la relit).
+        // Copie du mode marque : il se quitte, la sélection reste (la copie en attente en garde une
+        // copie).
         self.leave_mark(cx);
         self.pending_copy = None;
         let all = matches!(&self.selection, Some(s) if s.kind == SelectionKind::All);
         let ready = if all {
             self.link.is_none() || self.model.history_complete()
         } else {
-            self.selection_loaded()
+            self.selection_loaded(self.selection.as_ref())
         };
         if ready {
             self.write_selection(cx);
@@ -406,17 +409,16 @@ impl TerminalView {
         });
         self.pending_copy = Some(PendingCopy {
             all,
+            selection: self.selection.clone().filter(|_| !all),
             pages: 0,
             _deadline: deadline,
         });
         self.copy_more(cx);
     }
 
-    /// Les lignes de la sélection sont toutes chargées (vrai sans sélection).
-    fn selection_loaded(&self) -> bool {
-        let top = self
-            .selection
-            .as_ref()
+    /// Les lignes de `selection` sont toutes chargées (vrai sans sélection).
+    fn selection_loaded(&self, selection: Option<&Selection>) -> bool {
+        let top = selection
             .and_then(|s| s.span(&self.model))
             .map_or(0, |span| span.start.line);
         -top <= self.model.loaded_history() as i64
@@ -435,7 +437,7 @@ impl TerminalView {
         let Some(job) = &self.pending_copy else {
             return;
         };
-        let loaded = !job.all && self.selection_loaded();
+        let loaded = !job.all && self.selection_loaded(job.selection.as_ref());
         if loaded
             || self.link.is_none()
             || self.model.history_complete()
@@ -462,7 +464,12 @@ impl TerminalView {
             return;
         };
         if !job.all {
-            match self.selected_text().filter(|_| self.selection_loaded()) {
+            let selection = job.selection.as_ref();
+            let text = selection
+                .filter(|s| self.selection_loaded(Some(s)))
+                .map(|s| s.text(&self.model))
+                .filter(|t| !t.is_empty());
+            match text {
                 Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
                 None => {
                     struct NotCopied;
@@ -806,6 +813,10 @@ impl TerminalView {
                 self.model.exited = exited;
                 self.line_cache.clear();
                 self.selection = None;
+                // Lignes renumérotées : la sélection d'une copie en attente ne désigne plus rien.
+                if let Some(job) = &mut self.pending_copy {
+                    job.selection = None;
+                }
                 self.marking = None;
                 self.reattaching = false;
                 // Lignes absolues inconnues jusqu'à la synchronisation : correspondances jetées.
@@ -845,8 +856,13 @@ impl TerminalView {
                 if let Some(fetch) = effect.fetch.take() {
                     self.out(Outbound::Scrollback(fetch));
                 }
-                // Copie en cours : l'historique remplacé se recharge aussitôt, pages recomptées.
+                // Copie en cours : sa sélection suit les lignes comme l'autre ; l'historique
+                // remplacé se recharge aussitôt, pages recomptées.
                 if let Some(job) = &mut self.pending_copy {
+                    job.selection = job
+                        .selection
+                        .take()
+                        .and_then(|sel| sel.after_frame(&effect, &self.model));
                     if effect.history_reset {
                         job.pages = 0;
                     }
@@ -3068,6 +3084,78 @@ mod tests {
         frame(s.cx);
         assert_eq!(clipboard(&mut s).as_deref(), Some("k"));
         assert_eq!(toasts(&mut s), 1, "aucun avis de la copie remplacée");
+    }
+
+    /// Copie en attente de l'historique : la sélection copiée est celle du moment de ⌘C, même si
+    /// l'utilisateur en fait une autre ou l'efface avant l'arrivée des lignes.
+    #[gpui::test]
+    fn pending_copy_writes_selection_of_the_request(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let mut s = rooted(cx);
+        let toasts = |s: &mut Setup| s.cx.update(|window, cx| window.notifications(cx).len());
+        let clipboard = |s: &mut Setup| s.cx.read_from_clipboard().and_then(|i| i.text());
+        let frame_at = |pushed: u64, screen: [&str; 3]| {
+            Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+                cols: 10,
+                lines: 3,
+                history_reset: true,
+                lines_pushed: pushed,
+                rows: (0..)
+                    .zip(screen)
+                    .map(|(index, t)| v1::FrameRow {
+                        index,
+                        row: Some(row(t)),
+                    })
+                    .collect(),
+                ..Default::default()
+            }))
+        };
+        let reply = |pushed: u64, texts: &[&str]| v1::Rows {
+            rows: texts.iter().map(|t| row(t)).collect(),
+            lines_pushed: pushed,
+            epoch: 0,
+        };
+        s.feed(frame_at(7, ["a", "b", "c"]));
+        s.drag(left(0, 0), right(0, 1));
+        s.cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
+        // Rafale : « a », « b » aux lignes -6 et -5, pas encore chargées. ⌘C, puis une autre
+        // sélection (« e ») avant les lignes.
+        s.feed(frame_at(13, ["d", "e", "f"]));
+        s.sent();
+        s.view.update(s.cx, |v, cx| v.copy(cx));
+        frame(s.cx);
+        let page = s.fetches();
+        assert_eq!(page.len(), 1);
+        s.drag(left(0, 1), right(0, 1));
+        assert_eq!(s.copied().as_deref(), Some("e"));
+        assert_eq!(clipboard(&mut s).as_deref(), Some("avant"));
+        s.feed(Inbound::Rows {
+            ticket: page[0].ticket,
+            rows: reply(13, &["x", "x", "x", "c", "b", "a"]),
+        });
+        assert_eq!(
+            clipboard(&mut s).as_deref(),
+            Some("a\nb"),
+            "la sélection de ⌘C"
+        );
+        // Rafale encore : « e » à la ligne -5. ⌘C, puis la sélection effacée avant les lignes.
+        s.feed(frame_at(19, ["g", "h", "i"]));
+        s.sent();
+        s.view.update(s.cx, |v, cx| v.copy(cx));
+        frame(s.cx);
+        let page = s.fetches();
+        assert_eq!(page.len(), 1);
+        s.view.update(s.cx, |v, _| v.selection = None);
+        s.feed(Inbound::Rows {
+            ticket: page[0].ticket,
+            rows: reply(19, &["x", "x", "x", "f", "e", "d"]),
+        });
+        assert_eq!(
+            clipboard(&mut s).as_deref(),
+            Some("e"),
+            "effacée : copiée quand même"
+        );
+        assert_eq!(toasts(&mut s), 0);
     }
 
     /// « Tout sélectionner » puis copier pendant une remise à zéro de l'historique : nouvel essai sur

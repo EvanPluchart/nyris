@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render,
@@ -43,6 +44,9 @@ const INACTIVE_OPACITY: f32 = 0.9;
 const DISCONNECTED_OPACITY: f32 = 0.5;
 /// Taille d'un terminal créé sans panneau actif pour la donner.
 const DEFAULT_SIZE: (u16, u16) = (80, 24);
+/// Panneau actif changé à la souris (clic, survol) : écrit au démon après ce délai sans autre
+/// changement ; un balayage de la souris sur les panneaux n'écrit qu'une fois.
+const ACTIVE_SAVE_DELAY: Duration = Duration::from_millis(300);
 
 /// Canal de l'écrivain des dispositions, sa tâche Tokio et celle qui relit la disposition après un
 /// refus (arrêtées avec lui).
@@ -89,6 +93,9 @@ pub struct Workspace {
     waiting: HashSet<String>,
     /// Panneaux dont la fermeture attend la sonde du démon : un second « Fermer » est ignoré.
     probing: HashSet<String>,
+    /// Écriture du panneau actif changé à la souris, différée (`ACTIVE_SAVE_DELAY`) ; toute
+    /// écriture de l'arbre la remplace.
+    active_save: Option<Task<()>>,
 }
 
 impl Default for Workspace {
@@ -111,6 +118,7 @@ impl Workspace {
             subscriptions: HashMap::new(),
             waiting: HashSet::new(),
             probing: HashSet::new(),
+            active_save: None,
         }
     }
 
@@ -619,7 +627,10 @@ impl Workspace {
         let mut unreadable = false;
         // Lue pendant que nos écritures sont en route (venue d'ailleurs, ou relue) : elles passeront
         // après elle chez le démon, c'est notre arbre qui reste (complété des terminaux ajoutés).
-        let base = if !lock(&self.written).is_empty() {
+        // De même pour le panneau actif changé à la souris, pas encore écrit : l'arbre est écrit
+        // plus bas s'il diffère.
+        let active_pending = self.active_save.take().is_some();
+        let base = if active_pending || !lock(&self.written).is_empty() {
             self.tree.clone()
         } else {
             layout::parse(json).unwrap_or_else(|e| {
@@ -706,7 +717,9 @@ impl Workspace {
             // Au lancement, jamais d'écran vide : un terminal (spec §2, objectif 3), même si les
             // seuls panneaux, sortis avec 0, vont se fermer.
             self.new_terminal(Axis::H, window, cx);
-        } else if focus || in_pane {
+        } else if focus || in_pane || launching {
+            // Premier chargement depuis le lancement, même fait par une reconnexion automatique
+            // (connexion du lancement perdue avant) : le panneau actif prend le focus.
             self.focus_active(window, cx);
         }
     }
@@ -778,7 +791,10 @@ impl Workspace {
                     && tree.active() != Some(id)
                     && tree.set_active(id)
                 {
-                    self.save();
+                    self.active_save = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(ACTIVE_SAVE_DELAY).await;
+                        this.update(cx, |ws, _| ws.save()).ok();
+                    }));
                     cx.notify();
                 }
             }
@@ -906,6 +922,8 @@ impl Workspace {
 
     /// Écrit l'arbre au démon (après les écritures précédentes) et attend son écho.
     fn save(&mut self) {
+        // Écrit tout l'arbre : l'écriture différée du panneau actif n'a plus lieu d'être.
+        self.active_save = None;
         let Some((tx, ..)) = &self.writer else {
             return;
         };
@@ -2501,6 +2519,43 @@ mod close_tests {
         assert!(s.focused("a"));
         s.wait_killed("b");
     }
+
+    /// Connexion du lancement perdue avant le premier chargement : celui de la reconnexion
+    /// automatique (sans `focus`) donne quand même le focus au panneau actif. Les suivants ne le
+    /// prennent jamais à un champ.
+    #[gpui::test]
+    fn first_load_after_dropped_launch_focuses_pane(cx: &mut TestAppContext) {
+        let mut s = setup(cx, None);
+        s.cx.update(|window, _| window.activate_window());
+        s.cx.update(|window, cx| window.blur(cx));
+        s.cx.run_until_parked();
+        assert!(!s.focused("b"));
+        let info = |id: &str| v1::TerminalInfo {
+            terminal_id: id.into(),
+            pid: 42,
+            ..Default::default()
+        };
+        let list = [info("a"), info("b")];
+        let apply = |s: &mut Setup| {
+            s.ws.update_in(s.cx, |ws, window, cx| {
+                let json = ws.json();
+                ws.apply(&json, &list, false, window, cx)
+            });
+            s.cx.run_until_parked();
+        };
+        apply(&mut s);
+        assert!(
+            s.focused("b"),
+            "premier chargement : focus au panneau actif"
+        );
+        let b = s.ws.read_with(s.cx, |ws, _| ws.panes["b"].clone());
+        b.update_in(s.cx, |v, window, cx| v.open_search(window, cx));
+        apply(&mut s);
+        assert!(
+            !s.focused("b"),
+            "reconnexion suivante : le champ garde le focus"
+        );
+    }
 }
 
 /// Titres, focus qui suit la souris, sonnerie : deux panneaux sur le faux démon, tous systèmes.
@@ -2850,6 +2905,66 @@ mod pane_tests {
         s.hover("a", None);
         assert!(s.focused("a"), "survol : focus");
         assert_eq!(s.active().as_deref(), Some("a"), "panneau actif");
+    }
+
+    /// Souris balayée sur trois panneaux : chaque passage les rend actifs aussitôt, mais une seule
+    /// écriture de la disposition part, `ACTIVE_SAVE_DELAY` après le dernier.
+    #[gpui::test]
+    fn hover_sweep_writes_layout_once(cx: &mut TestAppContext) {
+        let files = tempfile::tempdir().unwrap();
+        let file = files.path().join("settings.json");
+        std::fs::write(&file, r#"{"terminal":{"focus_follows_mouse":true}}"#).unwrap();
+        let mut s = setup(cx, Some(file));
+        let tree = layout::parse(
+            r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true},{"terminal":"c"}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        s.ends = s.ws.update_in(s.cx, |ws, window, cx| {
+            let ends = ws.show_offline(tree, window, cx);
+            ws.focus_active(window, cx);
+            ws.writer = Some((tx, Task::ready(Ok(())), Task::ready(())));
+            ends
+        });
+        s.cx.update(|window, _| window.activate_window());
+        s.cx.run_until_parked();
+        assert!(s.focused("b"));
+        for id in ["a", "b", "c"] {
+            s.hover(id, None);
+            s.cx.run_until_parked();
+            assert_eq!(s.active().as_deref(), Some(id), "actif aussitôt");
+        }
+        let mut writes = || std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(writes().is_empty(), "rien écrit pendant le balayage");
+        s.cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        s.cx.run_until_parked();
+        let written = writes();
+        assert_eq!(written.len(), 1, "une écriture : {written:?}");
+        let stored = layout::parse(&written[0]).unwrap().unwrap();
+        assert_eq!(stored.active(), Some("c"));
+        // Écho revenu.
+        s.ws.update(s.cx, |ws, _| lock(&ws.written).clear());
+        // Disposition relue pendant le délai (resynchronisation, reconnexion) : l'écriture en attente
+        // part aussitôt, le panneau survolé reste actif.
+        s.hover("a", None);
+        s.cx.run_until_parked();
+        let list = ["a", "b", "c"].map(|id| v1::TerminalInfo {
+            terminal_id: id.into(),
+            pid: 42,
+            ..Default::default()
+        });
+        s.ws.update_in(s.cx, |ws, window, cx| {
+            ws.apply(&written[0], &list, false, window, cx)
+        });
+        s.cx.run_until_parked();
+        assert_eq!(s.active().as_deref(), Some("a"));
+        assert!(s.focused("a"));
+        let flushed = writes();
+        assert_eq!(flushed.len(), 1, "écrite aussitôt : {flushed:?}");
+        s.cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        s.cx.run_until_parked();
+        assert!(writes().is_empty(), "pas une seconde fois");
     }
 
     /// Sonnerie : bord du panneau à la couleur d'accent pendant 1,5 s, sans changer la grille.
