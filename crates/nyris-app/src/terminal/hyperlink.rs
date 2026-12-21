@@ -6,11 +6,11 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use gpui::{
-    App, ClipboardItem, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Pixels, Point, Styled, Window, anchored, deferred, div, px,
+    Anchor, App, Bounds, ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Pixels, Styled, Window, anchored, deferred, div, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme, Sizable as _, ThemeStyled as _, v_flex};
+use gpui_kit::component::{ActiveTheme, Sizable as _, ThemeStyled as _, h_flex, v_flex};
 use nyris_protocol::term::{cells, logical_lines_with_cols};
 use nyris_protocol::v1;
 
@@ -109,23 +109,28 @@ pub fn link_at(model: &ScreenModel, line: i64, col: u16) -> Option<LinkHit> {
     })
 }
 
-/// Menu d'actions d'un lien, ouvert par un clic simple : sa cible, et où (coordonnées de la
-/// fenêtre : sous la rangée cliquée, pour qu'un double clic retombe sur la grille).
+/// Menu d'actions d'un lien, ouvert par un clic simple : sa cible, et la rangée cliquée (à
+/// l'abscisse du clic, en coordonnées de la fenêtre). Le menu s'ouvre dessous, ou dessus s'il n'y
+/// tient pas : jamais sur elle, pour qu'un double clic retombe sur la grille.
 #[derive(Clone, Debug)]
 pub struct LinkMenu {
     pub uri: String,
-    pub position: Point<Pixels>,
+    pub row: Bounds<Pixels>,
 }
+
+/// Reste de la cible (chemin…) affiché au plus : barre d'état, menu.
+const STATUS_TAIL: usize = 80;
+const MENU_TAIL: usize = 180;
 
 impl TerminalView {
     pub(super) fn open_link_menu(
         &mut self,
         uri: String,
-        position: Point<Pixels>,
+        row: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.link_menu = Some(LinkMenu { uri, position });
+        self.link_menu = Some(LinkMenu { uri, row });
         // Échap le ferme : rien ne part au shell tant qu'il est ouvert.
         self.menu_focus.focus(window, cx);
         cx.notify();
@@ -140,34 +145,53 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Cible d'un lien OSC 8 survolé, en bas à gauche, sur une ligne (coupée d'une ellipse) : son
-    /// texte peut dire autre chose, elle se voit avant tout clic.
+    /// Cible d'un lien OSC 8 survolé, en bas à gauche : son texte peut dire autre chose, elle se
+    /// voit avant tout clic. L'hôte n'est jamais coupé (il passe à la ligne s'il est plus large que
+    /// le panneau) ; le reste tient sur sa ligne, coupé au milieu puis par une ellipse.
     pub(super) fn link_target(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let uri = self.shown_target()?;
+        let (head, tail) = self.shown_target()?;
         let theme = cx.theme();
+        let line = h_flex()
+            .debug_selector(|| "link-target".into())
+            .max_w_full()
+            .items_start()
+            .px_2()
+            .py_1()
+            .text_xs()
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .child(
+                div()
+                    .debug_selector(|| "link-target-host".into())
+                    .flex_shrink_0()
+                    .max_w_full()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(head),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.muted_foreground)
+                    .child(tail),
+            );
         Some(
             div()
-                .debug_selector(|| "link-target".into())
                 .absolute()
                 .bottom_0()
                 .left_0()
-                .max_w_full()
-                .truncate()
-                .px_2()
-                .py_1()
-                .text_xs()
-                .bg(theme.popover)
-                .text_color(theme.popover_foreground)
-                .child(uri),
+                .right_0()
+                .flex()
+                .child(line),
         )
     }
 
-    /// Cible montrée par `link_target`, caractères cachés échappés.
-    pub(super) fn shown_target(&self) -> Option<String> {
+    /// Cible montrée par `link_target` : tête entière et reste (`shown_parts`).
+    pub(super) fn shown_target(&self) -> Option<(String, String)> {
         self.hover
             .as_ref()
             .filter(|h| h.osc8)
-            .map(|h| display(&h.uri))
+            .map(|h| shown_parts(&h.uri, STATUS_TAIL))
     }
 
     /// Menu « Ouvrir le lien » (cible ouvrable seulement), « Copier le lien », cible affichée.
@@ -200,6 +224,7 @@ impl TerminalView {
                 v.close_link_menu(window, cx);
             }));
         let theme = cx.theme();
+        let (head, tail) = shown_parts(&menu.uri, MENU_TAIL);
         let body = v_flex()
             .id("link-menu")
             .debug_selector(|| "link-menu".into())
@@ -217,19 +242,30 @@ impl TerminalView {
             .gap_1()
             .max_w(px(420.))
             .child(
-                div()
+                v_flex()
                     .debug_selector(|| "link-menu-target".into())
                     .px_2()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .line_clamp(3)
-                    .child(display(&menu.uri)),
+                    .child(
+                        div()
+                            .debug_selector(|| "link-menu-host".into())
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(head),
+                    )
+                    .children((!tail.is_empty()).then(|| {
+                        div()
+                            .debug_selector(|| "link-menu-path".into())
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(tail)
+                    })),
             )
             .children(open_button)
             .child(copy_button);
         Some(deferred(
             anchored()
-                .position(menu.position)
+                .anchor(Anchor::TopLeft)
+                .attach(menu.row, Anchor::BottomLeft)
                 .snap_to_window_with_margin(px(8.))
                 .child(body),
         ))
@@ -414,6 +450,53 @@ pub fn display(uri: &str) -> String {
     out
 }
 
+/// Identifiant (`user:pass@`) d'une cible affichée : masqué, l'hôte réel reste lisible.
+pub const MASKED_USER: &str = "‹identifiant masqué›";
+
+/// Cible affichée en deux parties : la tête (schéma, `‹identifiant masqué›@` s'il y a un
+/// identifiant, hôte et port), jamais coupée ; le reste (chemin, requête, fragment), coupé au milieu
+/// au-delà de `max` caractères, la fin d'un chemin `file` (nom du fichier) gardée entière.
+/// Caractères cachés échappés dans les deux.
+pub fn shown_parts(uri: &str, max: usize) -> (String, String) {
+    let (head, tail) = match uri.split_once("://") {
+        Some((scheme, rest)) => {
+            // `\` termine l'autorité comme `/` (les navigateurs le lisent ainsi) : `evil\@bon.fr`
+            // n'affiche pas `bon.fr` pour un lien qui mène à `evil`.
+            let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+            let (authority, tail) = rest.split_at(end);
+            let host = match authority.rsplit_once('@') {
+                Some((_, host)) => format!("{MASKED_USER}@{}", display(host)),
+                None => display(authority),
+            };
+            (format!("{}://{host}", display(scheme)), tail)
+        }
+        None => match uri.split_once(':') {
+            Some((scheme, rest)) => (format!("{}:", display(scheme)), rest),
+            None => (String::new(), uri),
+        },
+    };
+    let tail = display(tail);
+    let name = if is_file(uri) {
+        tail.rsplit('/').next().map_or(0, |n| n.chars().count() + 1)
+    } else {
+        0
+    };
+    (head, cut_middle(&tail, max, name))
+}
+
+/// `s` coupé au milieu (`…`) au-delà de `max` caractères ; ses `keep_end` derniers au moins gardés.
+fn cut_middle(s: &str, max: usize, keep_end: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_owned();
+    }
+    let end = keep_end.max(max / 2).min(n);
+    let start = max.saturating_sub(end);
+    let head: String = s.chars().take(start).collect();
+    let tail: String = s.chars().skip(n - end).collect();
+    format!("{head}…{tail}")
+}
+
 /// Seuls `http`, `https` et `file` s'ouvrent ; jamais une cible à caractère caché (`hidden`).
 pub fn openable(uri: &str) -> bool {
     !uri.chars().any(hidden)
@@ -569,6 +652,46 @@ pub(crate) mod tests {
         ] {
             assert_eq!(file_path(no), None, "{no}");
         }
+    }
+
+    /// Tête jamais coupée, identifiant masqué ; reste coupé au milieu, nom du fichier gardé.
+    #[test]
+    fn shown_parts_keep_host_and_cut_path_middle() {
+        let user = format!("https://google.com.{}@evil.example/x", "a".repeat(300));
+        assert_eq!(
+            shown_parts(&user, 40),
+            (format!("https://{MASKED_USER}@evil.example"), "/x".into())
+        );
+        let sub = format!("https://google.com.{}.evil.example/p?q#f", "a".repeat(300));
+        let (head, tail) = shown_parts(&sub, 40);
+        assert_eq!(head, sub[..sub.len() - 6]);
+        assert_eq!(tail, "/p?q#f");
+        let (head, tail) = shown_parts(&format!("https://a.b:8443/{}end", "x".repeat(500)), 40);
+        assert_eq!(head, "https://a.b:8443");
+        assert_eq!(tail.chars().count(), 41);
+        assert!(
+            tail.starts_with("/xx") && tail.contains('…') && tail.ends_with("xend"),
+            "{tail}"
+        );
+        let file = format!("file:///{}/rapport-final.pdf", "dossier/".repeat(50));
+        let (head, tail) = shown_parts(&file, 20);
+        assert_eq!(head, "file://");
+        assert!(
+            tail.ends_with("/rapport-final.pdf") && tail.contains('…'),
+            "{tail}"
+        );
+        // `\` ferme l'autorité ; caractères cachés échappés dans l'hôte.
+        let (head, _) = shown_parts("https://evil.fr\\@bon.fr/", 40);
+        assert_eq!(head, "https://evil.fr");
+        let (head, tail) = shown_parts("https://e\u{202e}rf.x/\u{200b}", 40);
+        assert_eq!(
+            (head.as_str(), tail.as_str()),
+            ("https://e\\u{202e}rf.x", "/\\u{200b}")
+        );
+        assert_eq!(
+            shown_parts("javascript:alert(1)", 40),
+            ("javascript:".into(), "alert(1)".into())
+        );
     }
 
     /// Caractères cachés (direction, sans chasse, U+FEFF, contrôle) échappés à l'affichage.

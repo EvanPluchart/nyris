@@ -120,7 +120,7 @@ pub struct TerminalView {
     pub(super) hover: Option<LinkHit>,
     /// Clic simple sur un lien : sa cible, sa cellule et la place du menu d'actions, qui s'ouvre
     /// au relâché dans la même cellule, sans rien de sélectionné.
-    pending_link: Option<(String, (u16, u16), Point<Pixels>)>,
+    pending_link: Option<(String, (u16, u16), Bounds<Pixels>)>,
     pub(super) link_menu: Option<LinkMenu>,
     pub(super) menu_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -1047,12 +1047,16 @@ impl TerminalView {
         }
         // Clic simple sur un lien : menu d'actions au relâché, s'il n'a rien sélectionné.
         if e.click_count <= 1 && !e.modifiers.modified() {
-            // Sous la rangée cliquée : le second appui d'un double clic tombe sur la grille.
+            // La rangée cliquée, à l'abscisse du clic : le menu s'ouvre dessous ou dessus, jamais
+            // sur elle (le second appui d'un double clic tombe sur la grille).
             let top = origin.y
                 + gpui::px(self.settings.padding.1)
-                + self.metrics.height * f32::from(cell.1 + 1);
-            self.pending_link = link_at(&self.model, at.line, at.col)
-                .map(|h| (h.uri, cell, Point::new(e.position.x, top)));
+                + self.metrics.height * f32::from(cell.1);
+            let row = Bounds::new(
+                Point::new(e.position.x, top),
+                gpui::size(gpui::px(0.), self.metrics.height),
+            );
+            self.pending_link = link_at(&self.model, at.line, at.col).map(|h| (h.uri, cell, row));
         }
         match &mut self.selection {
             Some(sel) if e.modifiers.shift && e.click_count == 1 => sel.extend(at),
@@ -1181,7 +1185,7 @@ impl TerminalView {
     ) {
         self.selecting = false;
         self.autoscroll = None;
-        if let Some((uri, cell, position)) = self.pending_link.take()
+        if let Some((uri, cell, row)) = self.pending_link.take()
             && self.mouse_cell(e.position, origin) == cell
             && self
                 .selection
@@ -1189,7 +1193,7 @@ impl TerminalView {
                 .and_then(|s| s.span(&self.model))
                 .is_none()
         {
-            self.open_link_menu(uri, position, window, cx);
+            self.open_link_menu(uri, row, window, cx);
         }
         if let Some(b) = self.reported.take()
             && mouse_mode(self.model.modes) != MouseMode::Off
@@ -3904,7 +3908,10 @@ mod tests {
         s.focus();
         assert_eq!(s.painted()[1].trim_end(), "lien : doc");
         let none = gpui::Modifiers::default();
-        let target = |s: &mut Setup| s.view.read_with(s.cx, |v, _| v.shown_target());
+        let target = |s: &mut Setup| {
+            s.view
+                .read_with(s.cx, |v, _| v.shown_target().map(|(h, t)| h + &t))
+        };
         let painted = |s: &mut Setup| {
             s.view.read_with(s.cx, |v, _| {
                 (v.painted_pointer, v.painted_underlines.clone())
@@ -4019,7 +4026,9 @@ mod tests {
         s.feed(linked("https://e.fr/\u{202e}fdp.exe", 0));
         s.cx.simulate_mouse_move(at(8, 1), None, gpui::Modifiers::default());
         frame(s.cx);
-        let shown = s.view.read_with(s.cx, |v, _| v.shown_target());
+        let shown = s
+            .view
+            .read_with(s.cx, |v, _| v.shown_target().map(|(h, t)| h + &t));
         assert_eq!(shown.as_deref(), Some("https://e.fr/\\u{202e}fdp.exe"));
         down_up(&mut s, at(8, 1), 1, gpui::Modifiers::default());
         assert!(s.cx.debug_bounds("link-open").is_none());
@@ -4084,5 +4093,79 @@ mod tests {
         assert_eq!(s.cx.opened_url(), None);
         let revealed = REVEALED.with(|r| r.borrow_mut().take());
         assert_eq!(revealed, Some(std::path::PathBuf::from(path)));
+    }
+
+    /// Instantané 98 × 34 (toute la fenêtre) : « lien : doc » sur la dernière rangée, « doc » lié
+    /// en OSC 8 à `target`.
+    fn linked_at_bottom(target: &str) -> Inbound {
+        let Inbound::Update(TerminalUpdate::Snapshot(mut snap)) = linked(target, 0) else {
+            unreachable!()
+        };
+        let grid = snap.primary.as_mut().unwrap();
+        let osc8 = grid.rows.pop().unwrap();
+        grid.rows = vec![row(""); 33];
+        grid.rows.push(osc8);
+        (snap.cols, snap.rows) = (98, 34);
+        Inbound::Update(TerminalUpdate::Snapshot(snap))
+    }
+
+    /// Lien sur la dernière rangée : le menu, qui n'y tient pas dessous, s'ouvre au-dessus sans la
+    /// couvrir ; le double clic sélectionne le mot.
+    #[gpui::test]
+    fn menu_above_last_row_never_covers_it(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(linked_at_bottom("https://cible.fr/x"));
+        s.focus();
+        let none = gpui::Modifiers::default();
+        down_up(&mut s, at(8, 33), 1, none);
+        assert_eq!(s.menu().as_deref(), Some("https://cible.fr/x"));
+        let menu = s.cx.debug_bounds("link-menu").unwrap();
+        let row_top = px(6. + 17. * 33.);
+        assert!(menu.bottom() <= row_top, "{menu:?}");
+        down_up(&mut s, at(8, 33), 2, none);
+        assert_eq!(s.menu(), None);
+        assert_eq!(s.copied().as_deref(), Some("doc"));
+    }
+
+    /// Bornes d'un élément entièrement dans la fenêtre (800 × 600).
+    fn inside_window(b: gpui::Bounds<Pixels>) -> bool {
+        b.left() >= px(0.) && b.top() >= px(0.) && b.right() <= px(800.) && b.bottom() <= px(600.)
+    }
+
+    /// Identifiant très long ou sous-domaine trompeur : l'hôte réel s'affiche entier, dans la barre
+    /// et dans le menu (identifiant masqué) ; un long chemin est coupé au milieu, hôte intact.
+    #[gpui::test]
+    fn real_host_always_visible(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let user = format!("https://google.com.{}@evil.example/x", "a".repeat(300));
+        let sub = format!("https://google.com.{}.evil.example/p", "a".repeat(300));
+        let path = format!("https://a.b/{}fin", "x".repeat(1500));
+        let cases = [
+            (
+                user,
+                format!("https://{}@evil.example", hyperlink::MASKED_USER),
+            ),
+            (sub.clone(), sub[..sub.len() - 2].to_owned()),
+            (path, "https://a.b".to_owned()),
+        ];
+        for (uri, head) in cases {
+            s.feed(linked(&uri, 0));
+            s.cx.simulate_mouse_move(at(8, 1), None, gpui::Modifiers::default());
+            frame(s.cx);
+            let (shown, tail) = s
+                .view
+                .read_with(s.cx, |v, _| v.shown_target())
+                .expect(&head);
+            assert_eq!(shown, head);
+            assert!(tail.chars().count() <= 81, "{tail}");
+            let host = s.cx.debug_bounds("link-target-host").expect("hôte affiché");
+            assert!(inside_window(host), "{host:?}");
+            down_up(&mut s, at(8, 1), 1, gpui::Modifiers::default());
+            let host = s.cx.debug_bounds("link-menu-host").expect("hôte du menu");
+            assert!(inside_window(host), "{host:?}");
+            assert!(s.cx.debug_bounds("link-menu-path").is_some());
+            s.cx.simulate_keystrokes("escape");
+            frame(s.cx);
+        }
     }
 }
