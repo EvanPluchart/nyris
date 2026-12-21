@@ -717,13 +717,17 @@ impl Workspace {
                 if !ws.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
                     return;
                 }
-                ws.waiting.remove(&id);
                 match outcome {
+                    // Gardé dans `waiting` jusqu'à la déconnexion : jamais réattendu, le bandeau ne
+                    // revient pas sur une relance en cours ; `apply` l'efface s'il démarre.
                     Ok(Started::Failed(error)) => {
                         view.update(cx, |v, cx| v.set_start_failed(error, cx)).ok();
                     }
-                    // Lancé : un bandeau d'une attente précédente s'efface.
+                    // La déconnexion vide `waiting`, la reconnexion attend à nouveau.
+                    Ok(Started::Lost) => {}
+                    // Lancé : un bandeau d'une connexion précédente s'efface.
                     Ok(Started::Ok) => {
+                        ws.waiting.remove(&id);
                         view.update(cx, |v, cx| {
                             if v.model.exited.is_some() {
                                 v.set_alive(cx);
@@ -731,7 +735,9 @@ impl Workspace {
                         })
                         .ok();
                     }
-                    _ => {}
+                    _ => {
+                        ws.waiting.remove(&id);
+                    }
                 }
             })
             .ok();

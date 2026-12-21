@@ -294,10 +294,11 @@ fn relaunch_reply(outcome: Started) -> (SendResult, Inbound) {
     }
 }
 
-/// Relance (`ask`), puis attente du PID (`list`), en `wait` au plus en tout. `starting` (création ou
+/// Relance (`ask`), puis attente du PID (`list`), chacune en `wait` au plus. `starting` (création ou
 /// restauration en cours, `List` du pty-host attendu) et `busy` sont redemandés toutes les 100 ms
 /// jusqu'à l'échéance, jamais sans fin : un pty-host qui ne revient pas donne « le shell n'a pas
-/// démarré ».
+/// démarré ». Acceptée, la relance a de nouveau `wait` pour lancer le shell (le démon attend le
+/// pty-host 5 s).
 async fn relaunch_until<A, L>(
     wait: Duration,
     id: &str,
@@ -327,7 +328,7 @@ where
             Err(e) => return refused_or_lost(e),
         }
     }
-    wait_pid(deadline, id, list).await
+    wait_pid(Instant::now() + wait, id, list).await
 }
 
 /// Attend le PID du shell `id`, au plus 8 s (le démon n'annonce ni le lancement ni son report).
@@ -493,23 +494,28 @@ mod state_tests {
             matches!(&msg, Inbound::RelaunchFailed(Some(e)) if e == NOT_STARTED),
             "{msg:?}"
         );
-        // `starting` puis acceptée : l'attente du PID garde la même échéance.
-        let mut asks = 0;
+        // Acceptée juste avant l'échéance, PID venu 1 s après : l'attente du PID a sa propre
+        // échéance, pas de faux « le shell n'a pas démarré ».
+        let start = Instant::now();
+        let accept_at = RELAUNCH_WAIT - Duration::from_millis(100);
         let outcome = relaunch_until(
             RELAUNCH_WAIT,
             "t",
-            || {
-                asks += 1;
-                let n = asks;
-                async move {
-                    if n < 3 {
-                        Err(daemon("starting"))
-                    } else {
-                        Ok(())
-                    }
+            || async move {
+                if start.elapsed() < accept_at {
+                    Err(daemon("starting"))
+                } else {
+                    Ok(())
                 }
             },
-            || async { Ok(vec![info(42, false)]) },
+            || async move {
+                let pid = if start.elapsed() < accept_at + Duration::from_secs(1) {
+                    0
+                } else {
+                    42
+                };
+                Ok(vec![info(pid, false)])
+            },
         )
         .await;
         assert_eq!(outcome, Started::Ok);
