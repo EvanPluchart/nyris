@@ -31,7 +31,7 @@ pub struct GroupRow {
 }
 
 /// Un projet (table `projects`).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProjectRow {
     pub id: String,
     pub name: String,
@@ -53,6 +53,29 @@ pub struct ProjectRow {
     pub imported_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Valeurs par défaut de la table : worktrees externes masqués.
+impl Default for ProjectRow {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: String::new(),
+            badge_color: String::new(),
+            icon_json: None,
+            group_id: None,
+            group_rank: None,
+            hidden_at: None,
+            external_visibility: "hide".to_owned(),
+            agent_trust: None,
+            orca_id: None,
+            orca_project_id: None,
+            imported_at: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
 }
 
 /// L'emplacement d'un projet sur un hôte (table `checkouts`).

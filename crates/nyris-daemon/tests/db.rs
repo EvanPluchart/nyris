@@ -335,6 +335,7 @@ fn project_rows_roundtrip() {
     assert_eq!(db.workspace("w2").unwrap(), Some(wt));
     assert_eq!(db.workspace("absent").unwrap(), None);
 
+    assert_eq!(ProjectRow::default().external_visibility, "hide");
     let defaults = CheckoutRow::default();
     assert_eq!(defaults.setup_state, "ready");
     assert_eq!(defaults.hook_settings_json, "{}");
@@ -366,11 +367,22 @@ fn deletes_cascade_and_ungroup() {
     let dir = tempfile::tempdir().unwrap();
     let db = seeded(&dir.path().join("nyris.db"));
     db.group_upsert(&group("g", None)).unwrap();
+    db.group_upsert(&group("child", Some("g"))).unwrap();
     db.project_upsert(&project("p", Some("g"))).unwrap();
+    let folder = WorkspaceRow {
+        checkout_id: None,
+        group_id: Some("g".to_owned()),
+        ..workspace("f", "", "folder", "/src/g")
+    };
+    db.workspace_upsert(&folder).unwrap();
     db.group_delete("g").unwrap();
     let projects = db.projects().unwrap();
     assert_eq!(projects[0].group_id, None);
-    assert!(db.groups().unwrap().is_empty());
+    let groups = db.groups().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].id, "child");
+    assert_eq!(groups[0].parent_group_id, None);
+    assert_eq!(db.workspace("f").unwrap(), None);
 
     db.workspace_delete("w2").unwrap();
     assert_eq!(db.workspaces().unwrap().len(), 1);
