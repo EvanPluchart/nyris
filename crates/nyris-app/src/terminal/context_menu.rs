@@ -14,7 +14,8 @@ use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, v_flex};
 use super::hyperlink::LinkMenu;
 use super::quick_commands::{QuickCommand, configured_quick_commands, input_bytes};
 use super::view::TerminalView;
-use crate::commands::{ClearPaneTitle, OpenSettings, RenamePane, SplitDown, SplitRight};
+use crate::commands::{ClearPaneTitle, RenamePane, SplitDown, SplitRight};
+use crate::settings_window::open_settings_file;
 
 /// Entrées : sélecteur de test, libellé, action. Le menu se ferme et rend le focus à la vue avant
 /// l'action, qui appelle la vue directement (les actions `nyris::` exigent son focus).
@@ -117,7 +118,8 @@ impl TerminalView {
     }
 
     /// Section des commandes rapides (libellés assainis à la lecture) ; liste vide : une entrée
-    /// ouvre les réglages. `after` : sous d'autres entrées, séparée par un trait.
+    /// ouvre `settings.json` (menu de la palette ; le clic droit n'a alors pas de section).
+    /// `after` : sous d'autres entrées, séparée par un trait.
     pub(super) fn quick_items(
         &self,
         list: &[QuickCommand],
@@ -147,10 +149,10 @@ impl TerminalView {
                 .accessibility_label(label)
                 .ghost()
                 .xsmall()
-                // Différée : l'app ouvre les réglages hors de la mise à jour de la vue.
+                // Différée (`open_settings_file`) : hors de la mise à jour de la vue.
                 .on_click(cx.listener(|v, _, window, cx| {
                     v.close_link_menu(window, cx);
-                    window.dispatch_action(Box::new(OpenSettings), cx);
+                    open_settings_file(cx);
                 }))
         });
         let list = v_flex()

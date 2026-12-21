@@ -2914,31 +2914,92 @@ mod pane_tests {
         assert!(s.focused("a"));
     }
 
-    /// Aucune commande rapide : l'entrée « modifier les réglages » lance `OpenSettings` (différée :
-    /// un envoi immédiat relirait la vue en pleine mise à jour) et ferme le menu.
+    /// Aucune commande rapide : pas de section au clic droit ; au menu de la palette, l'entrée
+    /// « modifier les réglages » crée `settings.json` (`{}`) s'il manque et l'ouvre dans l'éditeur du
+    /// système (différée : la vue est en pleine mise à jour), puis ferme le menu.
     #[gpui::test]
     fn quick_commands_empty_entry_opens_settings(cx: &mut TestAppContext) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let mut s = setup(cx, Some(quick_settings(dir.path(), "[]")));
         s.cx.update(|window, _| window.activate_window());
-        let opened = Arc::new(AtomicUsize::new(0));
-        let counter = opened.clone();
-        s.cx.update(|_, cx| {
-            cx.on_action(move |_: &crate::commands::OpenSettings, _| {
-                counter.fetch_add(1, Ordering::SeqCst);
-            });
-        });
+        // Fichier absent (chemin de `Paths`, pas `AppSettings.path`).
+        let file = dir.path().join("neuf").join("settings.json");
+        let path = file.clone();
+        s.cx.update(|_, cx| cx.set_global(crate::settings::SettingsPath(path)));
         s.typed("b");
         s.right_click("b");
-        s.click_on("menu-quick-empty");
-        assert!(!s.menu_open());
-        assert_eq!(opened.load(Ordering::SeqCst), 1, "réglages ouverts");
-        // Même entrée dans le menu de la palette.
+        assert!(s.cx.debug_bounds("menu-copy").is_some(), "menu du terminal");
+        assert!(
+            s.cx.debug_bounds("menu-quick-empty").is_none(),
+            "pas au clic droit"
+        );
+        assert!(s.cx.debug_bounds("menu-quick-list").is_none());
+        s.cx.simulate_keystrokes("escape");
         let b = s.view("b");
         b.update_in(s.cx, |v, window, cx| v.open_quick_commands(window, cx));
         s.click_on("menu-quick-empty");
-        assert_eq!(opened.load(Ordering::SeqCst), 2);
+        assert!(!s.menu_open());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}\n", "créé");
+        assert_eq!(s.cx.opened_path(), Some(file.clone()), "ouvert");
+        // Présent (même invalide) : jamais réécrit.
+        std::fs::write(&file, "{ invalide").unwrap();
+        b.update_in(s.cx, |v, window, cx| v.open_quick_commands(window, cx));
+        s.click_on("menu-quick-empty");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ invalide");
         assert_eq!(s.typed("b"), b"");
+    }
+
+    /// `settings.json` relu à chaque ouverture : une commande ajoutée après le lancement apparaît
+    /// (palette et clic droit) ; fichier invalide : la dernière liste lue reste ; une entrée ignorée
+    /// fait un toast, pas remontré tant que les avertissements ne changent pas.
+    #[gpui::test]
+    fn quick_commands_reread_on_open(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = quick_settings(dir.path(), "[]");
+        let mut s = setup(cx, Some(file.clone()));
+        s.cx.update(|window, _| window.activate_window());
+        let path = file.clone();
+        s.cx.update(|_, cx| cx.set_global(crate::settings::SettingsPath(path)));
+        let b = s.view("b");
+        let open = |s: &mut Setup, b: &Entity<TerminalView>| {
+            b.update_in(s.cx, |v, window, cx| v.open_quick_commands(window, cx));
+            s.frame();
+        };
+        open(&mut s, &b);
+        assert!(s.cx.debug_bounds("menu-quick-empty").is_some());
+        s.cx.simulate_keystrokes("escape");
+        quick_settings(dir.path(), r#"[{"label":"Ajoutée","command":"make"}]"#);
+        open(&mut s, &b);
+        assert!(s.cx.debug_bounds("menu-quick-empty").is_none());
+        s.click_on("menu-quick-0");
+        s.typed("a");
+        assert_eq!(s.typed("b"), b"make\r", "sans redémarrer");
+        s.right_click("a");
+        s.click_on("menu-quick-0");
+        assert_eq!(s.typed("a"), b"make\r", "clic droit aussi");
+
+        std::fs::write(&file, "{ invalide").unwrap();
+        open(&mut s, &b);
+        assert!(
+            s.cx.debug_bounds("menu-quick-0").is_some(),
+            "dernière liste gardée"
+        );
+        s.cx.simulate_keystrokes("escape");
+
+        let toasts = |s: &mut Setup| s.cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(toasts(&mut s), 0);
+        quick_settings(dir.path(), r#"[{"label":"A","command":"a"},{"label":"B"}]"#);
+        open(&mut s, &b);
+        assert_eq!(toasts(&mut s), 1, "entrée ignorée signalée");
+        assert!(s.cx.debug_bounds("menu-quick-1").is_none());
+        s.cx.simulate_keystrokes("escape");
+        s.cx.update(|window, cx| window.clear_notifications(cx));
+        // Fermeture animée : le toast quitte la liste à la fin.
+        s.cx.executor().advance_clock(Duration::from_secs(5));
+        s.frame();
+        assert_eq!(toasts(&mut s), 0, "toast fermé");
+        open(&mut s, &b);
+        assert_eq!(toasts(&mut s), 0, "mêmes avertissements : pas remontrés");
     }
 }

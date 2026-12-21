@@ -1258,7 +1258,8 @@ impl TerminalView {
                     let menu = LinkMenu {
                         uri,
                         context: true,
-                        quick: Some(configured_quick_commands(cx)),
+                        // Liste vide : pas de section (l'entrée « modifier » reste à la palette).
+                        quick: Some(configured_quick_commands(cx)).filter(|l| !l.is_empty()),
                         row: Some(row),
                     };
                     self.open_link_menu(menu, window, cx);

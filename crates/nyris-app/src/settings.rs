@@ -2,13 +2,19 @@
 //! clés inconnues (écrites par une autre version) survivent à la sauvegarde.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use gpui::App;
+use gpui::{App, Global};
 use gpui_kit::component::notification::Notification;
 use nyris_ui::ThemeChoice;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+
+/// Chemin de `settings.json` (`Paths::settings_path`), même quand le fichier est invalide (alors
+/// que `AppSettings.path` vaut `None`) : relu par les commandes rapides, ouvert pour les modifier.
+pub struct SettingsPath(pub PathBuf);
+
+impl Global for SettingsPath {}
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Settings {
@@ -234,16 +240,22 @@ impl Settings {
 /// vient un). Un seul toast, remplacé à chaque lecture, sans fermeture automatique : il reste
 /// jusqu'à ce qu'on l'ait lu.
 pub(crate) fn show_warnings(settings: &Settings, cx: &mut App) {
-    struct SettingsToast;
     let (_, mut warnings) = settings.terminal();
-    warnings.extend(crate::terminal::quick_commands::quick_commands(settings).1);
+    let quick = crate::terminal::quick_commands::quick_commands(settings).1;
+    let ignored = quick.len();
+    crate::terminal::quick_commands::warned(quick.clone(), cx);
+    warnings.extend(quick);
+    warnings_toast(warnings, ignored, cx);
+}
+
+/// Toast des réglages (un seul, remplacé) ; les `ignored` derniers avertissements sont des entrées
+/// ignorées (commandes rapides), les autres des valeurs corrigées.
+pub(crate) fn warnings_toast(warnings: Vec<String>, ignored: usize, cx: &mut App) {
+    struct SettingsToast;
     if warnings.is_empty() {
         return;
     }
-    let title = match warnings.len() {
-        1 => "settings.json : 1 réglage corrigé".to_owned(),
-        n => format!("settings.json : {n} réglages corrigés"),
-    };
+    let title = toast_title(warnings.len(), ignored);
     crate::menus::show_toast(
         Notification::warning(warnings.join("\n"))
             .title(title)
@@ -251,6 +263,20 @@ pub(crate) fn show_warnings(settings: &Settings, cx: &mut App) {
             .id::<SettingsToast>(),
         cx,
     );
+}
+
+/// « settings.json : 3 réglages corrigés ou ignorés » : `n` avertissements, dont `ignored` entrées
+/// ignorées.
+fn toast_title(n: usize, ignored: usize) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    let what = if ignored == 0 {
+        format!("corrigé{s}")
+    } else if ignored == n {
+        format!("ignoré{s}")
+    } else {
+        format!("corrigé{s} ou ignoré{s}")
+    };
+    format!("settings.json : {n} réglage{s} {what}")
 }
 
 #[derive(Debug, PartialEq)]
@@ -446,6 +472,18 @@ mod tests {
         cx.update(|cx| show_warnings(&settings, cx));
         cx.run_until_parked();
         assert_eq!(toasts(cx), 1);
+    }
+
+    #[test]
+    fn toast_title_says_corrected_or_ignored() {
+        assert_eq!(toast_title(1, 0), "settings.json : 1 réglage corrigé");
+        assert_eq!(toast_title(1, 1), "settings.json : 1 réglage ignoré");
+        assert_eq!(toast_title(3, 0), "settings.json : 3 réglages corrigés");
+        assert_eq!(toast_title(2, 2), "settings.json : 2 réglages ignorés");
+        assert_eq!(
+            toast_title(3, 1),
+            "settings.json : 3 réglages corrigés ou ignorés"
+        );
     }
 
     #[test]

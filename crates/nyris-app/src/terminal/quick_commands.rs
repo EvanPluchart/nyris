@@ -2,11 +2,11 @@
 //! un menu. Bornes (libellé 80, commande 4000 caractères), défaut `[]`, lignes jointes par `"; "` et
 //! Entrée finale d'après Orca (`src/shared/terminal/quick-commands/terminal-quick-commands.ts`).
 
-use gpui::App;
+use gpui::{App, Global};
 use serde_json::Value;
 
 use crate::menus::AppSettings;
-use crate::settings::Settings;
+use crate::settings::{Loaded, Settings, SettingsPath, load, warnings_toast};
 
 const MAX_LABEL: usize = 80;
 const MAX_COMMAND: usize = 4000;
@@ -40,12 +40,53 @@ pub fn quick_commands(settings: &Settings) -> (Vec<QuickCommand>, Vec<String>) {
     (out, warnings)
 }
 
-/// Commandes valides des réglages de l'app, lues à l'ouverture d'un menu (avertissements montrés
-/// au chargement, `settings::show_warnings`).
-pub fn configured_quick_commands(cx: &App) -> Vec<QuickCommand> {
-    cx.try_global::<AppSettings>()
-        .map(|s| quick_commands(&s.settings).0)
-        .unwrap_or_default()
+/// Dernière liste lue d'un `settings.json` valide, et derniers avertissements montrés.
+#[derive(Default)]
+struct LastQuick {
+    list: Option<Vec<QuickCommand>>,
+    warned: Vec<String>,
+}
+
+impl Global for LastQuick {}
+
+/// Avertissements des commandes rapides montrés (chargement, `settings::show_warnings`) : pas
+/// remontrés à l'ouverture d'un menu tant qu'ils ne changent pas.
+pub(crate) fn warned(warnings: Vec<String>, cx: &mut App) {
+    cx.default_global::<LastQuick>().warned = warnings;
+}
+
+/// Commandes valides, relues de `settings.json` à chaque ouverture d'un menu : une commande
+/// ajoutée sert sans redémarrer. Fichier illisible ou invalide : la dernière liste lue (sinon
+/// celle du lancement). Entrées ignorées : un toast, seulement si les avertissements ont changé.
+/// Sans `SettingsPath` (tests) : les réglages en mémoire.
+// ponytail: lecture synchrone d'un petit fichier au clic ; à surveiller s'il devenait gros.
+pub fn configured_quick_commands(cx: &mut App) -> Vec<QuickCommand> {
+    let read = match cx.try_global::<SettingsPath>() {
+        Some(path) => match load(&path.0) {
+            Loaded::Ok(settings) => Some(quick_commands(&settings)),
+            Loaded::Missing => Some((Vec::new(), Vec::new())),
+            Loaded::Invalid(_) => None,
+        },
+        None => cx
+            .try_global::<AppSettings>()
+            .map(|s| quick_commands(&s.settings)),
+    };
+    let Some((list, warnings)) = read else {
+        let last = cx.default_global::<LastQuick>().list.clone();
+        return last.unwrap_or_else(|| {
+            cx.try_global::<AppSettings>()
+                .map(|s| quick_commands(&s.settings).0)
+                .unwrap_or_default()
+        });
+    };
+    let last = cx.default_global::<LastQuick>();
+    last.list = Some(list.clone());
+    if last.warned != warnings {
+        last.warned = warnings.clone();
+        let ignored = warnings.len();
+        warnings_toast(warnings, ignored, cx);
+    }
+    list
 }
 
 fn parse(item: &Value) -> Result<QuickCommand, &'static str> {

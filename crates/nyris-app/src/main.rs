@@ -79,6 +79,7 @@ fn main() -> ExitCode {
             // Raccourcis avant les menus : macOS y affiche ceux déjà liés.
             keymap::install_defaults(cx);
             cx.set_global(keymap::KeymapPath(keybindings_path.clone()));
+            cx.set_global(settings::SettingsPath(paths.settings_path()));
             let watching = keymap::watch_keymap(keybindings_path.clone(), cx);
             // Les erreurs du fichier (et l'avertissement de surveillance coupée) attendent la
             // fenêtre pour s'afficher en toast.

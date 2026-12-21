@@ -1007,6 +1007,58 @@ mod tests {
         assert_eq!(focused_region(&shell, cx), Some(Region::StatusBar));
     }
 
+    /// `OpenQuickCommands` lancée depuis le panneau actif (comme la palette, par la racine de la
+    /// coquille) : menu en haut du panneau ; Échap le ferme, rend le focus au terminal, et rien ne
+    /// part au shell.
+    #[gpui::test]
+    fn quick_commands_from_shell_root(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let tree = nyris_runtime::layout::parse(
+            r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let mut ends = cx.update(|window, cx| {
+            window.activate_window();
+            ws.update(cx, |ws, cx| {
+                let ends = ws.show_offline(tree, window, cx);
+                ws.focus_active(window, cx);
+                ends
+            })
+        });
+        frame(cx);
+        let active = cx.update(|_, cx| ws.read(cx).active_view().unwrap());
+        cx.update(|window, cx| assert!(active.read(cx).focus_handle().is_focused(window)));
+        cx.dispatch_action(OpenQuickCommands);
+        frame(cx);
+        assert!(cx.debug_bounds("terminal-menu").is_some(), "menu ouvert");
+        assert!(cx.debug_bounds("menu-quick-empty").is_some());
+        cx.update(|window, cx| {
+            assert!(
+                !active.read(cx).focus_handle().is_focused(window),
+                "focus au menu"
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        assert!(cx.debug_bounds("terminal-menu").is_none(), "Échap ferme");
+        cx.update(|window, cx| {
+            assert!(
+                active.read(cx).focus_handle().is_focused(window),
+                "focus rendu"
+            );
+        });
+        for (id, (out, _)) in &mut ends {
+            while let Ok(msg) = out.try_recv() {
+                assert!(
+                    !matches!(msg, Outbound::Input(_)),
+                    "{id} : {msg:?} au shell"
+                );
+            }
+        }
+    }
+
     /// ⌘W (Ctrl+Maj+W) dans un terminal vise le panneau, pas la fenêtre (le contexte `Terminal`
     /// l'emporte sur la liaison globale de `CloseWindow`). Sans démon ici : le panneau reste et
     /// l'avis « Démon déconnecté » prouve que `ClosePane` a été reçue.
