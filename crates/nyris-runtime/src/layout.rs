@@ -162,6 +162,13 @@ fn to_value(node: &Node) -> Value {
     Value::Object(object)
 }
 
+/// Titre de panneau affichable : `sanitize_title`, `MAX_PANE_TITLE` caractères au plus ; vide → aucun.
+fn clean_title(raw: &str) -> Option<String> {
+    let cut: String = sanitize_title(raw).chars().take(MAX_PANE_TITLE).collect();
+    let cut = cut.trim_end();
+    (!cut.is_empty()).then(|| cut.to_owned())
+}
+
 fn leaf(terminal: &str, active: bool) -> Node {
     Node::Pane {
         terminal: terminal.into(),
@@ -235,14 +242,15 @@ impl Node {
         Some(Some(next))
     }
 
-    /// Titre choisi pour le panneau `terminal`, s'il en a un.
-    pub fn pane_title(&self, terminal: &str) -> Option<&str> {
+    /// Titre choisi pour le panneau `terminal`, s'il en a un : nettoyé et coupé comme à l'écriture, la
+    /// disposition pouvant venir de n'importe quel client.
+    pub fn pane_title(&self, terminal: &str) -> Option<String> {
         match self {
             Node::Pane {
                 terminal: id,
                 extra,
                 ..
-            } if id == terminal => extra.get("title")?.as_str().filter(|t| !t.is_empty()),
+            } if id == terminal => clean_title(extra.get("title")?.as_str()?),
             Node::Pane { .. } => None,
             Node::Split { children, .. } => children.iter().find_map(|c| c.pane_title(terminal)),
         }
@@ -256,11 +264,7 @@ impl Node {
         let Some(extra) = self.pane_extra(terminal) else {
             return false;
         };
-        let title = title.map(|t| {
-            let cut: String = sanitize_title(&t).chars().take(MAX_PANE_TITLE).collect();
-            Value::String(cut.trim_end().to_owned())
-        });
-        let title = title.filter(|t| t.as_str() != Some(""));
+        let title = title.and_then(|t| clean_title(&t)).map(Value::String);
         if extra.get("title") == title.as_ref() {
             return false;
         }
@@ -836,21 +840,18 @@ mod tests {
         ]}));
         assert_eq!(node.pane_title("a"), None);
         assert!(node.set_pane_title("a", Some("  build \u{1b}\u{202e} ".into())));
-        assert_eq!(node.pane_title("a"), Some("build"));
+        assert_eq!(node.pane_title("a"), Some("build".into()));
         assert_eq!(node.pane_title("b"), None);
         // Inchangé, panneau absent : rien.
         assert!(!node.set_pane_title("a", Some("build".into())));
         assert!(!node.set_pane_title("x", Some("y".into())));
         // Gardé à l'écriture, relu, autres clés intactes.
         let again = tree(written(&node));
-        assert_eq!(again.pane_title("a"), Some("build"));
+        assert_eq!(again.pane_title("a"), Some("build".into()));
         assert_eq!(written(&again)["children"][0]["keep"], 1);
         // 128 caractères au plus.
         assert!(node.set_pane_title("b", Some("é".repeat(300))));
-        assert_eq!(
-            node.pane_title("b"),
-            Some("é".repeat(MAX_PANE_TITLE).as_str())
-        );
+        assert_eq!(node.pane_title("b"), Some("é".repeat(MAX_PANE_TITLE)));
         // Vide après nettoyage, ou `None` : retiré.
         assert!(node.set_pane_title("a", Some(" \u{7} ".into())));
         assert_eq!(node.pane_title("a"), None);
@@ -863,5 +864,17 @@ mod tests {
         assert_eq!(odd.pane_title("a"), None);
         assert!(odd.set_pane_title("a", None));
         assert_eq!(written(&odd), json!({ "terminal": "a" }));
+    }
+    /// Titre lu d'une disposition écrite par un autre client : nettoyé, coupé, vide → aucun.
+    #[test]
+    fn pane_title_read_is_sanitized() {
+        let node = tree(json!({ "split": "h", "children": [
+            { "terminal": "a", "title": "\u{202e}abc\u{1b}x" },
+            { "terminal": "b", "title": "é".repeat(5000) },
+            { "terminal": "c", "title": " \u{7}\u{2066} " },
+        ]}));
+        assert_eq!(node.pane_title("a").as_deref(), Some("abcx"));
+        assert_eq!(node.pane_title("b"), Some("é".repeat(MAX_PANE_TITLE)));
+        assert_eq!(node.pane_title("c"), None);
     }
 }

@@ -472,7 +472,7 @@ impl Workspace {
         };
         let multi = tree.panes().len() >= 2;
         for (id, view) in &self.panes {
-            let title = tree.pane_title(id).map(str::to_owned);
+            let title = tree.pane_title(id);
             view.update(cx, |v, cx| {
                 if v.pane_title != title || v.multi_pane != multi {
                     v.pane_title = title;
@@ -1554,7 +1554,7 @@ mod tests {
         assert_eq!(title(&mut h).as_deref(), Some("build"));
         wait(&mut h, "titre écrit", |h| h.settled());
         let stored = h.stored().unwrap();
-        assert_eq!(stored.pane_title(&a), Some("build"));
+        assert_eq!(stored.pane_title(&a).as_deref(), Some("build"));
         // Oublié par l'app, relu au démon.
         h.ws.update(h.cx, |ws, cx| {
             ws.tree.as_mut().unwrap().set_pane_title(&a, None);
@@ -2465,9 +2465,8 @@ mod pane_tests {
         }
 
         fn title(&mut self, id: &str) -> Option<String> {
-            self.ws.read_with(self.cx, |ws, _| {
-                ws.tree.as_ref()?.pane_title(id).map(str::to_owned)
-            })
+            self.ws
+                .read_with(self.cx, |ws, _| ws.tree.as_ref()?.pane_title(id))
         }
 
         /// Octets partis vers le shell de `id` depuis le dernier appel.
@@ -2562,7 +2561,8 @@ mod pane_tests {
     }
 
     /// Clic dans le champ de renommage : le champ garde le focus (le terminal ne le prend pas) et le
-    /// renommage continue ; clic sur la grille : le terminal reprend le focus, renommage annulé.
+    /// renommage continue ; clic sur la grille : le terminal reprend le focus, le titre tapé est
+    /// enregistré (Orca).
     #[gpui::test]
     fn click_in_rename_field_keeps_it(cx: &mut TestAppContext) {
         let mut s = setup(cx, None);
@@ -2578,13 +2578,91 @@ mod pane_tests {
         assert!(!s.focused("b"), "le champ garde le focus");
         s.cx.simulate_keystrokes("x");
         let text = s.view("b").read_with(s.cx, |v, cx| v.rename_text(cx));
-        assert!(text.is_some_and(|t| t.contains('x')), "frappe au champ");
+        let text = text.filter(|t| t.contains('x')).expect("frappe au champ");
         let grid = s.cx.debug_bounds(selector("terminal", "b")).unwrap();
         s.cx.simulate_click(grid.center(), Modifiers::default());
         assert!(s.focused("b"), "clic sur la grille : le terminal");
-        assert!(!s.shown("pane-rename", "b"), "renommage annulé");
-        assert_eq!(s.title("b"), None);
+        assert!(!s.shown("pane-rename", "b"), "champ fermé");
+        assert_eq!(s.title("b"), Some(text), "titre enregistré");
         assert_eq!(s.typed("b"), b"");
+    }
+
+    /// Titres d'une disposition écrite par un autre client (contrôles, bidi, trop longs) et dossier
+    /// courant piégé : nettoyés, coupés, dans l'en-tête comme dans le titre de la fenêtre.
+    #[gpui::test]
+    fn stored_titles_are_sanitized(cx: &mut TestAppContext) {
+        let mut s = setup(cx, None);
+        let long = "é".repeat(5000);
+        let json = serde_json::json!({"split": "h", "children": [
+            {"terminal": "a", "title": "\u{7}\u{202e}"},
+            {"terminal": "b", "active": true, "title": "\u{202e}abc\u{1b}x"},
+        ]});
+        s.ws.update_in(s.cx, |ws, window, cx| {
+            let tree = layout::parse(&json.to_string()).unwrap();
+            ws.set_tree(tree, window, cx);
+            ws.panes["a"].update(cx, |v, _| v.cwd = Some("/tmp/\u{202e}evil\u{1b}".into()));
+        });
+        let title = |s: &mut Setup| s.ws.read_with(s.cx, |ws, cx| ws.active_title(cx));
+        let header = |s: &mut Setup, id: &str| s.view(id).read_with(s.cx, |v, _| v.header_title());
+        assert_eq!(title(&mut s).as_deref(), Some("abcx"));
+        assert_eq!(header(&mut s, "b"), "abcx");
+        // Titre vide une fois nettoyé : aucun ; le dossier, nettoyé, le remplace.
+        assert_eq!(header(&mut s, "a"), "evil");
+        s.ws.update(s.cx, |ws, cx| {
+            ws.panes["a"].update(cx, |v, _| v.cwd = Some("/tmp/\u{7}\u{202e}".into()))
+        });
+        assert_eq!(
+            header(&mut s, "a"),
+            "Terminal",
+            "dossier vide une fois nettoyé"
+        );
+        let json = serde_json::json!({"terminal": "b", "active": true, "title": long});
+        s.ws.update_in(s.cx, |ws, window, cx| {
+            ws.set_tree(layout::parse(&json.to_string()).unwrap(), window, cx)
+        });
+        let capped = "é".repeat(layout::MAX_PANE_TITLE);
+        assert_eq!(title(&mut s), Some(capped.clone()));
+        assert_eq!(header(&mut s, "b"), capped);
+    }
+
+    /// Seul panneau : le champ de renommage passe par-dessus l'écran ; ouvert puis validé, la grille
+    /// ne change pas (aucun redimensionnement, aucun SIGWINCH au programme).
+    #[gpui::test]
+    fn single_pane_rename_does_not_resize(cx: &mut TestAppContext) {
+        let mut s = setup(cx, None);
+        s.cx.update(|window, cx| {
+            install_defaults(cx);
+            window.activate_window();
+        });
+        let json = r#"{"terminal":"b","active":true}"#;
+        s.ws.update_in(s.cx, |ws, window, cx| {
+            ws.set_tree(layout::parse(json).unwrap(), window, cx);
+            ws.focus_active(window, cx);
+        });
+        let settle = |s: &mut Setup| {
+            for _ in 0..3 {
+                s.frame();
+                s.cx.executor().advance_clock(Duration::from_millis(100));
+            }
+            s.cx.run_until_parked();
+        };
+        let resizes = |s: &mut Setup| {
+            let (out, _) = s.ends.get_mut("b").unwrap();
+            let mut n = 0;
+            while let Ok(msg) = out.try_recv() {
+                n += usize::from(matches!(msg, Outbound::Resize(..)));
+            }
+            n
+        };
+        settle(&mut s);
+        resizes(&mut s);
+        s.ws.update_in(s.cx, |ws, window, cx| ws.rename_active(window, cx));
+        assert!(s.shown("pane-rename", "b"));
+        settle(&mut s);
+        s.cx.simulate_keystrokes("o k enter");
+        settle(&mut s);
+        assert_eq!(s.title("b").as_deref(), Some("ok"));
+        assert_eq!(resizes(&mut s), 0, "grille inchangée");
     }
 
     /// Titre de la fenêtre : titre choisi, sinon celui du programme. En-tête (deux panneaux) : titre

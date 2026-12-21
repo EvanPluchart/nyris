@@ -8,16 +8,19 @@
 //! (`input/focus/focused-pane-rim-flash.ts`), conditions du focus au survol
 //! (`pane-focus/focus-follows-mouse.ts`).
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseMoveEvent,
-    ParentElement as _, Styled as _, Subscription, Task, Window, div, px,
+    ParentElement as _, Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _,
+    px,
 };
 use gpui_kit::component::input::{Copy, Escape, Input, InputEvent, InputState, Paste, SelectAll};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
 
+use super::model::sanitize_title;
 use super::view::{TerminalEvent, TerminalView};
 use crate::commands::{TerminalCopy, TerminalPaste, TerminalSelectAll};
 
@@ -46,10 +49,13 @@ pub(super) struct Bell {
 impl TerminalView {
     /// Titre de l'en-tête : choisi, sinon celui du programme, sinon le nom du dossier courant.
     pub fn header_title(&self) -> String {
+        // Affichage seulement : le dossier du démon reste tel quel (il sert à lancer les shells).
         let folder = || {
-            let cwd = self.cwd.as_deref().filter(|c| !c.is_empty())?;
-            let name = Path::new(cwd).file_name().map(|n| n.to_string_lossy());
-            Some(name.map_or_else(|| cwd.to_owned(), |n| n.into_owned()))
+            let cwd = self.cwd.as_deref()?;
+            let name = Path::new(cwd)
+                .file_name()
+                .map_or(Cow::Borrowed(cwd), |n| n.to_string_lossy());
+            Some(sanitize_title(&name)).filter(|n| !n.is_empty())
         };
         self.pane_title
             .clone()
@@ -74,13 +80,9 @@ impl TerminalView {
                     .default_value(value)
             });
             let sub = cx.subscribe_in(&input, window, |v, _, event, window, cx| match event {
-                InputEvent::PressEnter { .. } => v.finish_rename(true, window, cx),
-                // Clic ailleurs : annulé, le focus reste où il est allé.
-                InputEvent::Blur => {
-                    if v.rename.take().is_some() {
-                        cx.notify();
-                    }
-                }
+                InputEvent::PressEnter { .. } => v.finish_rename(true, true, window, cx),
+                // Clic ailleurs : enregistré (Orca), le focus reste où il est allé.
+                InputEvent::Blur => v.finish_rename(true, false, window, cx),
                 InputEvent::Focus => cx.emit(TerminalEvent::Focused),
                 _ => {}
             });
@@ -99,13 +101,21 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Ferme le champ et rend le focus au terminal ; `save` : Entrée. Vide, ou inchangé (titre affiché
-    /// proposé), le titre choisi est retiré (Orca).
-    fn finish_rename(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ferme le champ ; `save` : Entrée ou clic ailleurs, `refocus` : le terminal reprend le focus
+    /// (Entrée, Échap). Vide, ou inchangé (titre affiché proposé), le titre choisi est retiré (Orca).
+    fn finish_rename(
+        &mut self,
+        save: bool,
+        refocus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(rename) = self.rename.take() else {
             return;
         };
-        self.focus_handle().clone().focus(window, cx);
+        if refocus {
+            self.focus_handle().clone().focus(window, cx);
+        }
         if save {
             let text = rename.input.read(cx).value();
             let text = text.trim();
@@ -164,8 +174,8 @@ impl TerminalView {
         Some(self.rename.as_ref()?.input.read(cx).value().to_string())
     }
 
-    /// En-tête de 22 px : au moins deux panneaux, ou renommage en cours. Un long titre finit par une
-    /// ellipse, l'en-tête ne grandit pas.
+    /// En-tête de 22 px : au moins deux panneaux (dans la colonne), ou renommage d'un seul panneau
+    /// (par-dessus). Un long titre finit par une ellipse, l'en-tête ne grandit pas.
     pub(super) fn header(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.header_shown() {
             return None;
@@ -197,6 +207,11 @@ impl TerminalView {
         Some(
             h_flex()
                 .debug_selector(move || format!("pane-header-{id}"))
+                // Seul panneau, le temps d'un renommage : par-dessus l'écran, la grille ne change pas
+                // (pas de SIGWINCH au programme).
+                .when(!self.multi_pane, |h| {
+                    h.absolute().top_0().left_0().right_0()
+                })
                 .h(px(HEADER_HEIGHT))
                 .flex_shrink_0()
                 .px_2()
@@ -210,7 +225,9 @@ impl TerminalView {
                     theme.muted_foreground
                 })
                 .on_action(
-                    cx.listener(|v, _: &Escape, window, cx| v.finish_rename(false, window, cx)),
+                    cx.listener(|v, _: &Escape, window, cx| {
+                        v.finish_rename(false, true, window, cx)
+                    }),
                 )
                 // Raccourcis du terminal (Ctrl+Maj+V, Maj+Inser…) : au champ, jamais au shell.
                 .on_action(|_: &TerminalPaste, window, cx| {
