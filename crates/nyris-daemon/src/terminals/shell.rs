@@ -286,13 +286,15 @@ pub(crate) fn scrollback(settings: &Path) -> usize {
 
 /// Réglages d'un émulateur créé ou restauré maintenant : `terminal.scrollback`, et
 /// `terminal.allow_osc52` (écritures OSC 52 dans le presse-papiers ; vrai si le fichier, la clé ou
-/// sa valeur manque ou est invalide).
+/// sa valeur manque ou est invalide). Sous Windows, `\r\n` en fin de ligne pleine recollé (ConPTY).
 pub(crate) fn emulator_options(settings: &Path) -> nyris_term::EmulatorOptions {
     nyris_term::EmulatorOptions {
         scrollback: scrollback(settings),
         allow_osc52: terminal_setting(settings, "allow_osc52")
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
+        // Tout terminal Windows passe par ConPTY.
+        join_crlf_at_margin: cfg!(windows),
     }
 }
 

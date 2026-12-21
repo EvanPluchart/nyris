@@ -9,7 +9,8 @@ use alacritty_terminal::grid::{Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::MIN_COLUMNS;
 use alacritty_terminal::term::cell::Cell;
-use nyris_term::{Emulator, ReplyPalette, Snapshot, SnapshotError};
+use nyris_protocol::term::logical_lines;
+use nyris_term::{Emulator, EmulatorOptions, ReplyPalette, Snapshot, SnapshotError};
 
 const COLS: u16 = 80;
 const ROWS: u16 = 24;
@@ -1115,4 +1116,74 @@ fn oversized_osc_is_dropped_and_parser_recovers() {
     emu.feed(b"\x1b]2;apres\x07");
     assert_eq!(emu.title(), Some("apres"));
     assert!(emu.at_safe_point());
+}
+
+/// Émulateur de 80 colonnes, `\r\n` en fin de ligne pleine recollé ou non (ConPTY).
+fn conpty(join: bool) -> Emulator {
+    let opts = EmulatorOptions {
+        join_crlf_at_margin: join,
+        ..EmulatorOptions::default()
+    };
+    Emulator::with_options(COLS, ROWS, &opts)
+}
+
+/// Lignes logiques de l'écran, sans les lignes vides du bas.
+fn screen_lines(emu: &Emulator) -> Vec<String> {
+    let mut lines = logical_lines(&emu.visible_rows(), COLS.into());
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
+}
+
+/// ConPTY coupe une ligne longue par `\r\n` à la marge : la rangée est repliée, la ligne logique entière.
+/// En bas de l'écran aussi (le `\n` y fait défiler) : le repli reste sur la rangée partie en historique.
+#[test]
+fn conpty_crlf_at_margin_joins_line() {
+    let mut emu = conpty(true);
+    emu.feed(format!("{}\r\nb", "a".repeat(80)).as_bytes());
+    assert_eq!(screen_lines(&emu), [format!("{}b", "a".repeat(80))]);
+
+    let mut emu = conpty(true);
+    emu.feed(&b"\r\n".repeat(ROWS as usize - 1));
+    emu.feed(format!("{}\r\nb", "c".repeat(80)).as_bytes());
+    assert!(emu.visible_rows()[ROWS as usize - 2].wrapped);
+    assert_eq!(
+        screen_lines(&emu).last().unwrap(),
+        &format!("{}b", "c".repeat(80))
+    );
+}
+
+/// Sans l'option (Unix) : `\r\n` reste une coupure dure, même à la marge.
+#[test]
+fn crlf_join_off_by_default() {
+    let mut emu = Emulator::new(COLS, ROWS, HIST);
+    emu.feed(format!("{}\r\nb", "a".repeat(80)).as_bytes());
+    assert_eq!(screen_lines(&emu), ["a".repeat(80), "b".into()]);
+}
+
+/// Avec l'option, seule une ligne pleine au retour à la ligne en attente est recollée : ligne courte,
+/// `\r` seul suivi d'un texte, `\r` puis autre chose qu'un `\n`, ou retour automatique coupé (DECAWM).
+#[test]
+fn crlf_before_margin_stays_hard() {
+    let mut emu = conpty(true);
+    emu.feed(format!("{}\r\nb", "a".repeat(79)).as_bytes());
+    assert_eq!(screen_lines(&emu), ["a".repeat(79), "b".into()]);
+
+    // `\r`, texte, puis `\n` : le `\r` n'est plus suivi du saut de ligne.
+    let mut emu = conpty(true);
+    emu.feed(format!("{}\rx\r\nb", "a".repeat(80)).as_bytes());
+    assert_eq!(
+        screen_lines(&emu),
+        [format!("x{}", "a".repeat(79)), "b".into()]
+    );
+
+    // `\r`, curseur déplacé sur une autre ligne, puis `\n`.
+    let mut emu = conpty(true);
+    emu.feed(format!("{}\r\x1b[3;1H\nb", "a".repeat(80)).as_bytes());
+    assert!(!emu.visible_rows()[0].wrapped);
+
+    let mut emu = conpty(true);
+    emu.feed(format!("\x1b[?7l{}\r\nb", "a".repeat(80)).as_bytes());
+    assert_eq!(screen_lines(&emu), ["a".repeat(80), "b".into()]);
 }

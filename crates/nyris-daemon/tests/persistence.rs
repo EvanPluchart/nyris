@@ -1086,3 +1086,58 @@ async fn missing_shell_notice_survives_restart() {
     );
     conn.terminal_kill(&id).await.unwrap();
 }
+
+/// Redémarrage simulé sous Windows : le shell relancé part avec `PSEUDOCONSOLE_INHERIT_CURSOR`. ConPTY
+/// reprend le curseur (sa requête `ESC[6n` reçoit la réponse de l'émulateur du démon) au lieu d'effacer
+/// l'écran : l'historique et le séparateur restent sur les rangées visibles (un effacement les pousserait
+/// dans l'historique), l'invite du shell relancé vient après. Puis un redimensionnement et une commande :
+/// le pseudo-console répond toujours.
+#[cfg(windows)]
+#[tokio::test]
+async fn reborn_keeps_screen_with_inherit_cursor() {
+    let mut home = Home::start().await;
+    let conn = home.conn().await;
+    let cwd = home.workdir("curseur");
+    let id = conn.terminal_create(create(shell(), &cwd)).await.unwrap();
+    ready(&conn, &id).await;
+    conn.terminal_input(&id, &line("echo historique"))
+        .await
+        .unwrap();
+    until(&conn, &id, "historique", |l| has(l, "historique")).await;
+    drop(conn);
+    home.kill_all();
+
+    home.launch_host().await;
+    home.launch_daemon().await;
+    let conn = home.conn().await;
+    until_alive(&conn, &id).await;
+    until(&conn, &id, "séparateur", |l| {
+        l.iter().any(|l| l.starts_with(SEPARATOR))
+    })
+    .await;
+    ready(&conn, &id).await;
+    let s = snapshot(&conn, &id).await;
+    let text = |r: &v1::Row| r.runs.iter().map(|r| r.text.as_str()).collect::<String>();
+    let visible: Vec<String> = s
+        .primary
+        .unwrap_or_default()
+        .rows
+        .iter()
+        .map(|r| text(r).trim_end().to_owned())
+        .collect();
+    let history = visible.iter().position(|l| l == "historique");
+    let separator = visible.iter().position(|l| l.starts_with(SEPARATOR));
+    let prompt = visible.iter().rposition(|l| l.ends_with('>'));
+    assert!(
+        matches!((history, separator, prompt), (Some(h), Some(sep), Some(p)) if h < sep && sep < p),
+        "écran effacé ou dans le désordre : {visible:#?}"
+    );
+
+    conn.terminal_resize(&id, 100, 24).await.unwrap();
+    conn.terminal_input(&id, &line("echo apres")).await.unwrap();
+    until(&conn, &id, "commande après la relance", |l| {
+        has(l, "apres")
+    })
+    .await;
+    conn.terminal_kill(&id).await.unwrap();
+}

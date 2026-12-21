@@ -25,12 +25,18 @@ use tokio::time::{Instant, sleep_until, timeout};
 use crate::session::{self, Outbox, Session, err};
 
 /// Capacités annoncées dans le `HostHello` de l'hôte. Pas d'inspection sous
-/// Windows ; l'arbre de processus y est le job de l'enfant, et les scripts
-/// `.cmd`/`.bat` y sont lancés par `ComSpec` (`pty.batch.v1`).
+/// Windows ; l'arbre de processus y est le job de l'enfant, les scripts
+/// `.cmd`/`.bat` y sont lancés par `ComSpec` (`pty.batch.v1`), et ConPTY y reprend
+/// le curseur sur demande (`pty.conpty_inherit_cursor.v1`).
 #[cfg(unix)]
 const CAPABILITIES: &[&str] = &["pty.base.v1", "pty.inspect.v1", "pty.kill_tree.v1"];
 #[cfg(not(unix))]
-const CAPABILITIES: &[&str] = &["pty.base.v1", "pty.kill_tree.v1", "pty.batch.v1"];
+const CAPABILITIES: &[&str] = &[
+    "pty.base.v1",
+    "pty.kill_tree.v1",
+    "pty.batch.v1",
+    "pty.conpty_inherit_cursor.v1",
+];
 /// Délai du `HostHello` d'un client.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Inactif, l'hôte vérifie au plus à ce rythme s'il doit se retirer.

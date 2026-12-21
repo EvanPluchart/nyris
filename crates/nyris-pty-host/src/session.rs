@@ -528,6 +528,7 @@ mod windows {
             env: &env,
             cols,
             rows,
+            inherit_cursor: spawn.inherit_cursor,
         })
         .map_err(|e| err("spawn_failed", format!("'{file}' : {e}")))?;
 

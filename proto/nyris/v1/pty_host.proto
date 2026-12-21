@@ -55,6 +55,10 @@ message Spawn {
   repeated string env = 4; // « clé=valeur »
   uint32 cols = 5;
   uint32 rows = 6;
+  // Capacité « pty.conpty_inherit_cursor.v1 » (Windows) : `PSEUDOCONSOLE_INHERIT_CURSOR`, ConPTY
+  // reprend le curseur du client (requête `ESC[6n` sur la sortie, réponse attendue en entrée) au lieu
+  // d'effacer l'écran à sa première peinture. Ignoré ailleurs.
+  bool inherit_cursor = 7;
 }
 message Write { string pty_id = 1; bytes data = 2; }
 message Resize { string pty_id = 1; uint32 cols = 2; uint32 rows = 3; }

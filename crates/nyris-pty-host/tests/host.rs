@@ -145,8 +145,10 @@ impl Host {
                 for capability in ["pty.base.v1", "pty.kill_tree.v1"] {
                     assert!(hello.capabilities.iter().any(|c| c == capability));
                 }
-                let batch = hello.capabilities.iter().any(|c| c == "pty.batch.v1");
-                assert_eq!(batch, cfg!(windows), "{:?}", hello.capabilities);
+                for windows_only in ["pty.batch.v1", "pty.conpty_inherit_cursor.v1"] {
+                    let announced = hello.capabilities.iter().any(|c| c == windows_only);
+                    assert_eq!(announced, cfg!(windows), "{:?}", hello.capabilities);
+                }
             }
             other => panic!("HostHello attendu : {other:?}"),
         }
@@ -259,6 +261,7 @@ impl Client {
             env: vec![],
             cols: 80,
             rows: 24,
+            inherit_cursor: false,
         };
         match self.request(Method::Spawn(spawn)).await {
             host_response::Result::Spawned(ok) => ok.pid,
@@ -770,6 +773,7 @@ async fn env_entry_without_equals_is_bad_request() {
         env: vec!["PATH=/usr/bin:/bin".into(), "NOEQUALS".into()],
         cols: 80,
         rows: 24,
+        inherit_cursor: false,
     };
 
     match client.request(Method::Spawn(spawn)).await {
@@ -1057,6 +1061,7 @@ async fn cmd_script_runs() {
         env: vec![],
         cols: 80,
         rows: 24,
+        inherit_cursor: false,
     };
     match client.request(Method::Spawn(spawn)).await {
         host_response::Result::Spawned(_) => {}
@@ -1082,6 +1087,7 @@ async fn cmd_script_runs() {
             env: vec![],
             cols: 80,
             rows: 24,
+            inherit_cursor: false,
         };
         match client.request(Method::Spawn(spawn)).await {
             host_response::Result::Err(e) => assert_eq!(e.code, "bad_request", "{bad}"),

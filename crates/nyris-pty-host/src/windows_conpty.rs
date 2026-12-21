@@ -20,6 +20,11 @@
 //! `windows_conpty.rs` (`resolve_comspec`, `quote_cmd_batch_arg`,
 //! `build_windows_batch_command_line`). Adapté : `ComSpec` gardé seulement
 //! s'il est absolu sur un lecteur, script passé par son chemin résolu.
+//!
+//! Curseur hérité (J2c2) : Orca crée toujours le pseudo-console avec `dwFlags = 0`.
+//! Ici, `PSEUDOCONSOLE_INHERIT_CURSOR` sur demande (shell relancé sur un écran
+//! restauré) : la lectrice tourne dès la création et l'émulateur du démon répond à
+//! la requête de position.
 
 // Les fonctions pures sont testées sur toutes les plateformes.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -300,8 +305,8 @@ mod win32 {
     use windows_sys::Win32::Foundation::{HANDLE, S_OK, WAIT_OBJECT_0};
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::System::Console::{
-        COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
-        SetConsoleCtrlHandler,
+        COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, PSEUDOCONSOLE_INHERIT_CURSOR,
+        ResizePseudoConsole, SetConsoleCtrlHandler,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
@@ -558,6 +563,12 @@ mod win32 {
         pub env: &'a [(String, String)],
         pub cols: u16,
         pub rows: u16,
+        /// `PSEUDOCONSOLE_INHERIT_CURSOR` : ConPTY demande la position du curseur
+        /// (`ESC[6n` sur la sortie) et l'attend en entrée, au lieu d'effacer
+        /// l'écran à sa première peinture. Sans réponse, un appel suivant au
+        /// pseudo-console peut bloquer (Microsoft Learn) : la lectrice doit tourner
+        /// et le client répondre.
+        pub inherit_cursor: bool,
     }
 
     pub struct ConPtySpawned {
@@ -586,14 +597,18 @@ mod win32 {
         let (pty_out_read, pty_out_write) = pipe()?;
 
         let mut hpc: HPCON = 0;
-        // SAFETY: tubes valides ; `dwFlags = 0` (pas d'héritage du curseur, qui
-        // attendrait une réponse à `ESC[6n`).
+        let flags = if cfg.inherit_cursor {
+            PSEUDOCONSOLE_INHERIT_CURSOR
+        } else {
+            0
+        };
+        // SAFETY: tubes valides ; `flags` vaut 0 ou `PSEUDOCONSOLE_INHERIT_CURSOR`.
         let hr = unsafe {
             CreatePseudoConsole(
                 coord(cfg.cols, cfg.rows),
                 pty_in_read.as_raw_handle() as HANDLE,
                 pty_out_write.as_raw_handle() as HANDLE,
-                0,
+                flags,
                 &mut hpc,
             )
         };

@@ -33,6 +33,8 @@ const BASE: &str = "pty.base.v1";
 pub const INSPECT: &str = "pty.inspect.v1";
 /// `Kill.tree` : l'hôte ferme tout l'arbre du shell.
 const KILL_TREE: &str = "pty.kill_tree.v1";
+/// `Spawn.inherit_cursor` : ConPTY garde l'écran du client (Windows).
+const INHERIT_CURSOR: &str = "pty.conpty_inherit_cursor.v1";
 /// Délai total de [`PtyHostClient::connect_or_launch`].
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// Attente du `HostHello` de l'hôte. Au-delà, un autre client tient la place
@@ -211,8 +213,10 @@ impl PtyHostClient {
         taken.unwrap_or_else(|| mpsc::channel(1).1)
     }
 
-    /// Crée un PTY ; rend le pid de l'enfant. Ses `Data` suivent la réponse.
-    pub async fn spawn(&self, spawn: v1::Spawn) -> io::Result<u32> {
+    /// Crée un PTY ; rend le pid de l'enfant. Ses `Data` suivent la réponse. `inherit_cursor` n'est
+    /// envoyé qu'à un hôte qui l'annonce (`pty.conpty_inherit_cursor.v1`).
+    pub async fn spawn(&self, mut spawn: v1::Spawn) -> io::Result<u32> {
+        spawn.inherit_cursor &= self.supports(INHERIT_CURSOR);
         match self.request(Method::Spawn(spawn)).await? {
             host_response::Result::Spawned(v1::SpawnOk { pid }) => Ok(pid),
             other => Err(unexpected(other)),
@@ -465,33 +469,62 @@ where
 mod tests {
     use super::*;
 
-    /// `tree` du `Kill` envoyé par un client dont l'hôte annonce `capabilities`.
-    async fn kill_tree_sent(capabilities: &[&str]) -> bool {
+    /// Client dont l'hôte annonce `capabilities`, et cet hôte factice : il lit une requête, y répond
+    /// (`SpawnOk` à `Spawn`, `Done` sinon) et la rend.
+    fn fake_host(capabilities: &[&str]) -> (PtyHostClient, impl Future<Output = Method>) {
         let (ours, mut theirs) = tokio::io::duplex(1 << 16);
         let caps = capabilities.iter().map(|&c| c.into()).collect();
         let client = PtyHostClient::start(ours, caps);
-        let host = async {
+        let host = async move {
             let Ok(Some(PtyHostFrame {
                 kind: Some(Kind::Request(req)),
             })) = read_frame::<_, PtyHostFrame>(&mut theirs).await
             else {
                 panic!("requête attendue");
             };
-            let Some(Method::Kill(kill)) = req.method else {
-                panic!("Kill attendu : {req:?}");
+            let method = req.method.expect("méthode");
+            let result = match method {
+                Method::Spawn(_) => host_response::Result::Spawned(v1::SpawnOk { pid: 1 }),
+                _ => host_response::Result::Done(v1::Done {}),
             };
             let done = HostResponse {
                 id: req.id,
-                result: Some(host_response::Result::Done(v1::Done {})),
+                result: Some(result),
             };
             write_frame(&mut theirs, &frame(Kind::Response(done)))
                 .await
                 .unwrap();
-            kill.tree
+            method
         };
-        let (sent, tree) = tokio::join!(client.kill("t", 0), host);
+        (client, host)
+    }
+
+    /// `tree` du `Kill` envoyé par un client dont l'hôte annonce `capabilities`.
+    async fn kill_tree_sent(capabilities: &[&str]) -> bool {
+        let (client, host) = fake_host(capabilities);
+        let (sent, method) = tokio::join!(client.kill("t", 0), host);
         sent.unwrap();
-        tree
+        let Method::Kill(kill) = method else {
+            panic!("Kill attendu : {method:?}");
+        };
+        kill.tree
+    }
+
+    /// `inherit_cursor` du `Spawn` qui le demande, tel que reçu par un hôte qui annonce `capabilities`.
+    async fn inherit_cursor_sent(capabilities: &[&str]) -> bool {
+        let (client, host) = fake_host(capabilities);
+        let spawn = v1::Spawn {
+            pty_id: "t".into(),
+            argv: vec!["sh".into()],
+            inherit_cursor: true,
+            ..Default::default()
+        };
+        let (sent, method) = tokio::join!(client.spawn(spawn), host);
+        assert_eq!(sent.unwrap(), 1);
+        let Method::Spawn(spawn) = method else {
+            panic!("Spawn attendu : {method:?}");
+        };
+        spawn.inherit_cursor
     }
 
     /// Hôte sans `pty.kill_tree.v1` : l'ancien `Kill`, sans `tree` ; avec, `tree`.
@@ -499,5 +532,13 @@ mod tests {
     async fn old_host_gets_plain_kill() {
         assert!(!kill_tree_sent(&[BASE, INSPECT]).await);
         assert!(kill_tree_sent(&[BASE, KILL_TREE]).await);
+    }
+
+    /// Hôte sans `pty.conpty_inherit_cursor.v1` (ancien, ou pas Windows) : `Spawn` sans
+    /// `inherit_cursor`, qu'il ignorerait de toute façon ; avec, le drapeau part.
+    #[tokio::test]
+    async fn old_host_spawns_without_inherit_cursor() {
+        assert!(!inherit_cursor_sent(&[BASE, KILL_TREE, "pty.batch.v1"]).await);
+        assert!(inherit_cursor_sent(&[BASE, INHERIT_CURSOR]).await);
     }
 }

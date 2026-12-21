@@ -661,6 +661,10 @@ impl Terminals {
                 env,
                 cols: cols.into(),
                 rows: rows.into(),
+                // L'écran garde l'historique (et le séparateur) : ConPTY y reprend le curseur, sans
+                // l'effacer à sa première peinture. Sa requête de position (`ESC[6n`) reçoit la réponse
+                // de l'émulateur, comme toute requête. Hôte sans la capacité : retiré (`spawn`).
+                inherit_cursor: true,
             };
             // Connexion du moment, attendue comme pour une création. Sans elle, le terminal n'est pas
             // sorti : marqué sorti, il serait effacé (base et historique) au démarrage suivant.
@@ -993,6 +997,7 @@ impl Terminals {
             env,
             cols: cols.into(),
             rows: rows.into(),
+            inherit_cursor: false,
         };
         // Inscrit en base et dans la carte : la suite va au bout même si le demandeur part (Ctrl-C sur
         // `nyris term new`), jamais un terminal à moitié créé.
