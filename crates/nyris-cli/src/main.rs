@@ -466,6 +466,7 @@ mod tests {
         v1::Layout {
             tree_json: tree.to_string(),
             version,
+            ..Default::default()
         }
     }
 

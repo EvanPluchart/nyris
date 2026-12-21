@@ -36,6 +36,7 @@ const CAPABILITIES: &[&str] = &[
     "mux.v1",
     nyris_protocol::CAP_TERMINAL_SEARCH,
     nyris_protocol::CAP_TERMINAL_PROBE,
+    nyris_protocol::CAP_LAYOUT_NAMED,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -214,16 +215,16 @@ async fn connection(
         },
         () = closed(&mut phase) => None,
     };
-    if let Some(kind) = accepted {
-        serve(stream, state, phase, kind).await;
+    if let Some((kind, named)) = accepted {
+        serve(stream, state, phase, kind, named).await;
     }
 }
 
-/// Genre du client s'il est accepté ; sinon la connexion se ferme.
+/// Genre du client s'il est accepté, et s'il annonce `CAP_LAYOUT_NAMED` ; sinon la connexion se ferme.
 async fn handshake(
     stream: &mut Box<dyn Stream>,
     state: &State,
-) -> Result<Option<ClientKind>, FrameError> {
+) -> Result<Option<(ClientKind, bool)>, FrameError> {
     let hello = match read_frame::<_, Envelope>(stream).await? {
         Some(Envelope {
             kind: Some(Kind::Hello(hello)),
@@ -260,9 +261,14 @@ async fn handshake(
         }
     };
     write_frame(stream, &Envelope { kind: Some(reply) }).await?;
-    Ok(rejected
-        .is_none()
-        .then(|| ClientKind::try_from(hello.client_kind).unwrap_or(ClientKind::Unspecified)))
+    Ok(rejected.is_none().then(|| {
+        let kind = ClientKind::try_from(hello.client_kind).unwrap_or(ClientKind::Unspecified);
+        let named = hello
+            .capabilities
+            .iter()
+            .any(|c| c == nyris_protocol::CAP_LAYOUT_NAMED);
+        (kind, named)
+    }))
 }
 
 /// Accès d'une connexion pour lui pousser réponses, événements et flux : tout
@@ -281,6 +287,7 @@ async fn serve(
     state: Arc<State>,
     mut phase: watch::Receiver<Phase>,
     kind: ClientKind,
+    named: bool,
 ) {
     let (mut reader, writer) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel(OUTBOX);
@@ -297,6 +304,7 @@ async fn serve(
         conn.clone(),
         state.terminals.events(),
         state.terminals.clone(),
+        named,
     ));
     let conn_id = conn.id;
     let terminals = state.terminals.clone();
@@ -375,11 +383,13 @@ async fn serve(
 /// Relaie au client les événements des terminaux, jusqu'à la fermeture de la connexion. N'attend
 /// que la file de cette connexion ; un client trop lent perd des événements (`Lagged`), sauf les
 /// sorties : renvoyées alors pour chaque terminal sorti encore connu (le client les reçoit au plus
-/// deux fois, sans effet la seconde).
+/// deux fois, sans effet la seconde). Sans `named` (client qui n'annonce pas `CAP_LAYOUT_NAMED`),
+/// seuls les `LayoutChanged` de `main` partent : il prendrait les autres pour la principale.
 pub(crate) async fn push_events(
     conn: ConnHandle,
     mut events: broadcast::Receiver<v1::Event>,
     terminals: Arc<Terminals>,
+    named: bool,
 ) {
     loop {
         let event = tokio::select! {
@@ -402,6 +412,12 @@ pub(crate) async fn push_events(
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
+        if let Some(v1::event::Kind::LayoutChanged(l)) = &event.kind
+            && !named
+            && l.name != MAIN_LAYOUT
+        {
+            continue;
+        }
         let envelope = Envelope {
             kind: Some(Kind::Event(event)),
         };
@@ -499,6 +515,17 @@ fn lock_db(db: &Mutex<db::Db>) -> std::sync::MutexGuard<'_, db::Db> {
     db.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Disposition principale, celle d'un ancien client (`name` vide).
+const MAIN_LAYOUT: &str = "main";
+
+fn layout_name(name: String) -> String {
+    if name.is_empty() {
+        MAIN_LAYOUT.into()
+    } else {
+        name
+    }
+}
+
 fn db_error(e: rusqlite::Error) -> v1::Error {
     v1::Error {
         code: "db".into(),
@@ -564,25 +591,35 @@ async fn handle(
             terminals.detach(&conn, detach);
             Done(v1::Empty {})
         }
-        Some(Method::LayoutGet(_)) => match lock_db(&state.db).layout_get() {
-            Ok((tree_json, version)) => response::Result::Layout(v1::Layout { tree_json, version }),
-            Err(e) => Error(db_error(e)),
-        },
+        Some(Method::LayoutGet(get)) => {
+            let name = layout_name(get.name);
+            match lock_db(&state.db).layout_get(&name) {
+                Ok((tree_json, version)) => response::Result::Layout(v1::Layout {
+                    tree_json,
+                    version,
+                    name,
+                }),
+                Err(e) => Error(db_error(e)),
+            }
+        }
         Some(Method::LayoutSet(set)) => {
             // Verrou gardé jusqu'à la diffusion : version vérifiée et écrite d'un tenant, et les
             // `LayoutChanged` partent dans l'ordre des écritures.
+            let name = layout_name(set.name);
             let db = lock_db(&state.db);
-            let result = match db.layout_set(&set.tree_json, set.expected_version) {
+            let result = match db.layout_set(&name, &set.tree_json, set.expected_version) {
                 Ok(Ok(version)) => {
                     let changed = v1::LayoutChanged {
                         tree_json: set.tree_json,
                         version,
+                        name: name.clone(),
                     };
                     terminals.publish(v1::event::Kind::LayoutChanged(changed));
                     // Arbre déjà connu de l'écrivain : la version seule.
                     response::Result::Layout(v1::Layout {
                         tree_json: String::new(),
                         version,
+                        name,
                     })
                 }
                 Ok(Err(_)) => Error(v1::Error {

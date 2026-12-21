@@ -1924,6 +1924,7 @@ mod tests {
             conn,
             terminals.events(),
             terminals.clone(),
+            true,
         ));
         let terms: Vec<_> = (0..8).map(|i| add(&terminals, &format!("t{i}"))).collect();
         let mut offsets = [0u64; 8];
