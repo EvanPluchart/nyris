@@ -1139,6 +1139,23 @@ mod tests {
         assert_eq!(resizes(&s.sent()), vec![(48, 34)]);
     }
 
+    /// Reconnexion d'un panneau sans focus : sa taille repart sur le nouveau lien (le démon a pu
+    /// changer de taille entre-temps), sans palette (celle du panneau focalisé).
+    #[gpui::test]
+    fn relink_resends_size_of_unfocused_pane(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.executor().advance_clock(Duration::from_millis(60));
+        frame(s.cx);
+        s.sent();
+        let (link, mut out, _inbound) = test_link();
+        s.view.update(s.cx, |v, cx| v.relink(Some(link), cx));
+        s.cx.executor().advance_clock(Duration::from_millis(60));
+        frame(s.cx);
+        let sent: Vec<Outbound> = std::iter::from_fn(|| out.try_recv().ok()).collect();
+        assert_eq!(resizes(&sent), vec![(98, 34)]);
+        assert!(!sent.iter().any(|m| matches!(m, Outbound::ClientInfo(_))));
+    }
+
     /// Fenêtre vide : jamais de `Resize` ; contrôle : rendue à 800 × 600, un seul.
     #[gpui::test]
     fn zero_size_never_resizes(cx: &mut TestAppContext) {
