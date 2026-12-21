@@ -175,16 +175,17 @@ impl TermThemes {
         files.sort();
         for path in files {
             let file = path.file_name().unwrap_or_default().to_string_lossy();
-            let theme = std::fs::read_to_string(&path)
+            let theme = read_theme_file(&path)
                 .map_err(|e| format!("illisible ({e})"))
                 .and_then(|text| parse_theme(&text));
             match theme {
-                Ok(theme) if theme.name == EXTERNAL || out.get(&theme.name).is_some() => {
-                    out.errors.push(format!(
-                        "{file} : thème « {} » déjà défini, fichier ignoré",
-                        theme.name
-                    ))
-                }
+                Ok(theme) if theme.name == EXTERNAL => out.errors.push(format!(
+                    "{file} : nom « {EXTERNAL} » réservé à la palette externe, fichier ignoré"
+                )),
+                Ok(theme) if out.get(&theme.name).is_some() => out.errors.push(format!(
+                    "{file} : thème « {} » déjà défini, fichier ignoré",
+                    theme.name
+                )),
                 Ok(theme) => out.themes.push(theme),
                 Err(reason) => out.errors.push(format!("{file} : {reason}")),
             }
@@ -269,7 +270,7 @@ pub fn parse_theme(json: &str) -> Result<NamedTheme, String> {
         return Err("JSON invalide ou racine qui n'est pas un objet".into());
     };
     let invalid =
-        |key: &str, v: &Value| format!("« {key} » : couleur invalide ({v}), « #rrggbb » attendue");
+        |key: &str, _: &Value| format!("« {key} » : couleur invalide, « #rrggbb » attendue");
     let hex = |v: &Value| v.as_str().and_then(contrast::parse_hex);
     let optional = |key: &str| match map.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -339,6 +340,65 @@ pub fn to_json(theme: &NamedTheme) -> String {
         "ansi": p.ansi.map(hex),
     });
     serde_json::to_string_pretty(&file).unwrap_or_default()
+}
+
+/// Plafond d'un fichier de thème lu (un thème tient en quelques Ko ; 256 Kio laissent de la marge
+/// aux commentaires) : la lecture se fait sur le thread UI, parfois sur un fichier d'un tiers.
+const MAX_THEME_FILE: u64 = 256 * 1024;
+
+/// Lit un fichier de thème (`terminal-themes/`, palette externe) : fichier ordinaire seulement,
+/// lien suivi (jamais une FIFO ni un périphérique, qui bloqueraient ou ne finiraient pas), au plus
+/// [`MAX_THEME_FILE`] octets. Fichier absent : `NotFound`. L'erreur ne cite jamais le contenu.
+pub(crate) fn read_theme_file(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, Read as _};
+    let regular = |meta: std::fs::Metadata| {
+        if !meta.is_file() {
+            return Err(Error::other("pas un fichier ordinaire"));
+        }
+        if meta.len() > MAX_THEME_FILE {
+            return Err(too_big());
+        }
+        Ok(())
+    };
+    // Avant l'ouverture : ouvrir une FIFO sans écrivain bloquerait.
+    regular(std::fs::metadata(path)?)?;
+    let file = std::fs::File::open(path)?;
+    // ponytail: lien remplacé entre les deux appels par une FIFO : l'ouverture bloquerait ; il
+    // faudrait `O_NONBLOCK` (dépendance `libc`) si ce cas se présente.
+    regular(file.metadata()?)?;
+    let mut text = String::new();
+    // Fichier qui grandit pendant la lecture : jamais plus du plafond en mémoire.
+    file.take(MAX_THEME_FILE + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_THEME_FILE {
+        return Err(too_big());
+    }
+    Ok(text)
+}
+
+fn too_big() -> std::io::Error {
+    std::io::Error::other(format!(
+        "fichier trop gros, {} Kio au plus",
+        MAX_THEME_FILE / 1024
+    ))
+}
+
+/// Texte du toast : au plus [`TOAST_LINES`] problèmes de [`TOAST_LINE_CHARS`] caractères chacun.
+const TOAST_LINES: usize = 10;
+const TOAST_LINE_CHARS: usize = 200;
+
+fn toast_text(problems: &[String]) -> String {
+    let mut lines: Vec<String> = problems
+        .iter()
+        .take(TOAST_LINES)
+        .map(|p| match p.char_indices().nth(TOAST_LINE_CHARS) {
+            Some((cut, _)) => format!("{}…", &p[..cut]),
+            None => p.clone(),
+        })
+        .collect();
+    if problems.len() > TOAST_LINES {
+        lines.push(format!("… et {} autres", problems.len() - TOAST_LINES));
+    }
+    lines.join("\n")
 }
 
 fn is_theme_file(path: &Path) -> bool {
@@ -417,20 +477,24 @@ pub(crate) fn reload_on(
     .detach();
 }
 
+/// Problèmes actuels ([`TermThemes::problems`]) selon les réglages de l'app.
+pub(crate) fn problems(cx: &App) -> Vec<String> {
+    let settings = cx
+        .try_global::<AppSettings>()
+        .map(|s| s.settings.terminal().0)
+        .unwrap_or_default();
+    cx.try_global::<TermThemes>()
+        .map(|t| t.problems(&settings))
+        .unwrap_or_default()
+}
+
 /// Identifie le toast des thèmes : un nouveau remplace l'ancien.
 struct ThemesToast;
 
 /// Toast des problèmes de thèmes (fichiers ignorés, noms inconnus), sans fermeture automatique ;
 /// aucun problème : celui d'une lecture précédente est retiré. Au lancement et à chaque relecture.
 pub fn report(cx: &mut App) {
-    let settings = cx
-        .try_global::<AppSettings>()
-        .map(|s| s.settings.terminal().0)
-        .unwrap_or_default();
-    let problems = cx
-        .try_global::<TermThemes>()
-        .map(|t| t.problems(&settings))
-        .unwrap_or_default();
+    let problems = problems(cx);
     if problems.is_empty() {
         for window in cx.windows() {
             // Sans `Root`, retirer un toast panique.
@@ -444,7 +508,7 @@ pub fn report(cx: &mut App) {
     }
     let s = if problems.len() == 1 { "" } else { "s" };
     show_toast(
-        Notification::warning(problems.join("\n"))
+        Notification::warning(toast_text(&problems))
             .title(format!(
                 "Thèmes du terminal : {} problème{s}",
                 problems.len()
@@ -806,14 +870,15 @@ mod tests {
     fn theme_file_rejects_bad_color() {
         let err =
             |edit: fn(&mut serde_json::Map<String, Value>)| parse_theme(&edited(edit)).unwrap_err();
+        // La clé est nommée, la valeur fautive (contenu du fichier) jamais citée.
         let bad_ansi = err(|m| m["ansi"][3] = "#zz0000".into());
         assert!(
-            bad_ansi.contains("ansi[3]") && bad_ansi.contains("#zz0000"),
+            bad_ansi.contains("ansi[3]") && !bad_ansi.contains("#zz0000"),
             "{bad_ansi}"
         );
         let bad_fg = err(|m| m["foreground"] = "rouge".into());
         assert!(
-            bad_fg.contains("foreground") && bad_fg.contains("rouge"),
+            bad_fg.contains("foreground") && !bad_fg.contains("rouge"),
             "{bad_fg}"
         );
         assert!(err(|m| drop(m.insert("cursor_text".into(), 12.into()))).contains("cursor_text"));
@@ -885,6 +950,74 @@ mod tests {
         );
     }
 
+    /// Lecture gardée : fichier trop gros, dossier ou FIFO refusés sans bloquer ni citer le contenu ;
+    /// les autres thèmes du dossier se chargent.
+    #[test]
+    fn theme_file_read_is_guarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("gros.json");
+        let filler = "x".repeat(MAX_THEME_FILE as usize);
+        std::fs::write(&big, format!("{{\"name\": \"{filler}\"}}")).unwrap();
+        let err = read_theme_file(&big).unwrap_err().to_string();
+        assert!(err.contains("trop gros") && !err.contains("xxx"), "{err}");
+        let at_limit = dir.path().join("juste.json");
+        std::fs::write(&at_limit, "x".repeat(MAX_THEME_FILE as usize)).unwrap();
+        assert_eq!(
+            read_theme_file(&at_limit).unwrap().len(),
+            MAX_THEME_FILE as usize
+        );
+        std::fs::remove_file(&at_limit).unwrap();
+
+        let folder = dir.path().join("dossier.json");
+        std::fs::create_dir(&folder).unwrap();
+        let err = read_theme_file(&folder).unwrap_err().to_string();
+        assert!(err.contains("pas un fichier ordinaire"), "{err}");
+        assert_eq!(
+            read_theme_file(&dir.path().join("absent.json"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("fifo.json");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            // Ouvrir une FIFO sans écrivain bloquerait : refusée avant l'ouverture.
+            let err = read_theme_file(&fifo).unwrap_err().to_string();
+            assert!(err.contains("pas un fichier ordinaire"), "{err}");
+        }
+
+        std::fs::write(dir.path().join("ok.json"), test_theme_file("Ok", "#c0d0e0")).unwrap();
+        let themes = TermThemes::load(dir.path());
+        assert!(themes.get("Ok").is_some());
+        let errors = themes.problems(&settings("One Dark", "Tango Light"));
+        assert_eq!(errors.len(), if cfg!(unix) { 3 } else { 2 }, "{errors:?}");
+        assert!(errors.iter().all(|e| !e.contains("xxx")), "{errors:?}");
+    }
+
+    /// Toast plafonné : dix lignes de 200 caractères au plus, puis le compte du reste.
+    #[test]
+    fn toast_text_is_capped() {
+        let problems: Vec<String> = (0..25)
+            .map(|i| format!("{i} {}", "é".repeat(500)))
+            .collect();
+        let text = toast_text(&problems);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), TOAST_LINES + 1, "{text}");
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.chars().count() <= TOAST_LINE_CHARS + 1)
+        );
+        assert!(lines[0].ends_with('…'));
+        assert_eq!(lines[TOAST_LINES], "… et 15 autres");
+        assert_eq!(toast_text(&["court".into()]), "court");
+    }
+
     /// Relire `terminal-themes/` garde la palette « Externe » (même `Arc`, pas de repeinture) ; un
     /// fichier qui prend ce nom est refusé.
     #[test]
@@ -906,7 +1039,7 @@ mod tests {
         assert!(Arc::ptr_eq(&kept(&themes), &kept(&old)));
         assert_eq!(
             themes.problems(&settings(EXTERNAL, EXTERNAL)),
-            ["externe.json : thème « Externe » déjà défini, fichier ignoré"]
+            ["externe.json : nom « Externe » réservé à la palette externe, fichier ignoré"]
         );
     }
 
