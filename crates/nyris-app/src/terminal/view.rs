@@ -28,7 +28,7 @@ use super::mouse::{
     MouseAction, MouseMode, ReportButton, ScrollAccumulator, autoscroll_lines, cell_at,
     encode_mouse, mouse_mode, side_at,
 };
-use super::selection::{GridPoint, Selection, SelectionKind};
+use super::selection::{GridPoint, Selection, SelectionKind, Side};
 use super::theme::{Rgb, TermPalette, effective_cursor, palette_for};
 use crate::menus::show_toast;
 use crate::settings::TerminalSettings;
@@ -104,8 +104,9 @@ pub struct TerminalView {
     /// Dernière cellule rapportée en mouvement : un rapport par cellule, pas par pixel.
     last_motion: Option<(u16, u16)>,
     scroll: ScrollAccumulator,
-    /// Copie de « Tout sélectionner » en attente de l'historique manquant.
-    copy_all: Option<CopyAll>,
+    /// Copie en attente de l'historique manquant (« Tout sélectionner », sélection passée dans un
+    /// historique pas encore rechargé).
+    pending_copy: Option<PendingCopy>,
     _subscriptions: Vec<Subscription>,
     _inbound: Task<()>,
     #[cfg(test)]
@@ -136,8 +137,10 @@ struct Autoscroll {
     _task: Task<()>,
 }
 
-/// Pages demandées par la copie en cours ; sa tâche écrit ce qui est chargé au terme du délai.
-struct CopyAll {
+/// Pages demandées par la copie en cours ; sa tâche la termine au terme du délai. `all` : « Tout
+/// sélectionner » (ce qui est chargé part quand même) ; sinon la sélection, entière ou rien.
+struct PendingCopy {
+    all: bool,
     pages: u32,
     _deadline: Task<()>,
 }
@@ -233,7 +236,7 @@ impl TerminalView {
             reported: None,
             last_motion: None,
             scroll: ScrollAccumulator::default(),
-            copy_all: None,
+            pending_copy: None,
             _subscriptions: subscriptions,
             _inbound: inbound,
             #[cfg(test)]
@@ -307,12 +310,19 @@ impl TerminalView {
         (!text.is_empty()).then_some(text)
     }
 
-    /// Sélection au presse-papiers ; sans sélection, rien (pas de `^C` non plus). « Tout
-    /// sélectionner » sur un historique incomplet (remis à zéro par un redimensionnement, l'écran
-    /// alterné) : les pages manquantes d'abord, sans bloquer l'interface, puis une seule écriture.
+    /// Sélection au presse-papiers ; sans sélection, rien (pas de `^C` non plus). Historique
+    /// incomplet (remis à zéro par un redimensionnement, l'écran alterné, une rafale) : les pages
+    /// manquantes d'abord, sans bloquer l'interface, puis une seule écriture. Une copie plus récente
+    /// remplace celle en attente.
     pub fn copy(&mut self, cx: &mut Context<Self>) {
+        self.pending_copy = None;
         let all = matches!(&self.selection, Some(s) if s.kind == SelectionKind::All);
-        if !all || self.link.is_none() || self.model.history_complete() {
+        let ready = if all {
+            self.link.is_none() || self.model.history_complete()
+        } else {
+            self.selection_loaded()
+        };
+        if ready {
             self.write_selection(cx);
             return;
         }
@@ -320,11 +330,22 @@ impl TerminalView {
             cx.background_executor().timer(COPY_ALL_TIMEOUT).await;
             this.update(cx, |v, cx| v.finish_copy(cx)).ok();
         });
-        self.copy_all = Some(CopyAll {
+        self.pending_copy = Some(PendingCopy {
+            all,
             pages: 0,
             _deadline: deadline,
         });
         self.copy_more(cx);
+    }
+
+    /// Les lignes de la sélection sont toutes chargées (vrai sans sélection).
+    fn selection_loaded(&self) -> bool {
+        let top = self
+            .selection
+            .as_ref()
+            .and_then(|s| s.span(&self.model))
+            .map_or(0, |span| span.start.line);
+        -top <= self.model.loaded_history() as i64
     }
 
     fn write_selection(&self, cx: &mut App) {
@@ -333,13 +354,17 @@ impl TerminalView {
         }
     }
 
-    /// Copie en cours : page d'historique suivante, ou fin (historique complet ou en échec,
-    /// `COPY_ALL_PAGES` demandées). Une requête déjà en vol (défilement) fera suivre à sa réponse.
+    /// Copie en cours : page d'historique suivante, ou fin (ce qu'il lui faut est chargé,
+    /// historique complet ou en échec, `COPY_ALL_PAGES` demandées, plus de lien). Une requête déjà en
+    /// vol (défilement) fera suivre à sa réponse.
     fn copy_more(&mut self, cx: &mut Context<Self>) {
-        let Some(job) = &mut self.copy_all else {
+        let Some(job) = &self.pending_copy else {
             return;
         };
-        if self.model.history_complete()
+        let loaded = !job.all && self.selection_loaded();
+        if loaded
+            || self.link.is_none()
+            || self.model.history_complete()
             || self.model.history_failed()
             || job.pages >= COPY_ALL_PAGES
         {
@@ -347,15 +372,34 @@ impl TerminalView {
             return;
         }
         if let Some(fetch) = self.model.fetch_more() {
-            job.pages += 1;
+            if let Some(job) = &mut self.pending_copy {
+                job.pages += 1;
+            }
             self.out(Outbound::Scrollback(fetch));
         }
     }
 
-    /// Fin de la copie de « Tout sélectionner » : tout ce qui est chargé, même si une remise à zéro a
-    /// effacé la sélection entre-temps ; un avis si l'historique n'a pas pu être chargé en entier.
+    /// Fin de la copie en attente. « Tout sélectionner » : tout ce qui est chargé, même si une remise
+    /// à zéro a effacé la sélection entre-temps, avec un avis si l'historique n'a pas pu être chargé
+    /// en entier. Une sélection : son texte si toutes ses lignes sont chargées ; sinon rien n'est
+    /// écrit (jamais de lignes vides à la place du texte), un avis le dit.
     fn finish_copy(&mut self, cx: &mut Context<Self>) {
-        if self.copy_all.take().is_none() {
+        let Some(job) = self.pending_copy.take() else {
+            return;
+        };
+        if !job.all {
+            match self.selected_text().filter(|_| self.selection_loaded()) {
+                Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                None => {
+                    struct NotCopied;
+                    show_toast(
+                        Notification::warning("L'historique n'a pas pu être rechargé.")
+                            .title("Sélection non copiée")
+                            .id::<NotCopied>(),
+                        cx,
+                    );
+                }
+            }
             return;
         }
         let top = GridPoint::new(-(self.model.loaded_history() as i64), 0);
@@ -481,7 +525,7 @@ impl TerminalView {
                     self.out(Outbound::Scrollback(fetch));
                 }
                 // Copie en cours : l'historique remplacé se recharge aussitôt, pages recomptées.
-                if let Some(job) = &mut self.copy_all {
+                if let Some(job) = &mut self.pending_copy {
                     if effect.history_reset {
                         job.pages = 0;
                     }
@@ -624,6 +668,9 @@ impl TerminalView {
         // Pré-édition abandonnée : l'élément focalisé ensuite ne la terminera pas, et restée là elle
         // garderait les touches à l'IME au retour.
         self.marked = None;
+        // Glissé interrompu (autre fenêtre, raccourci) : plus de défilement ni d'extension.
+        self.selecting = false;
+        self.autoscroll = None;
         if self.model.modes & modes::FOCUS_IN_OUT != 0 {
             self.out(Outbound::Input(b"\x1b[O".to_vec()));
         }
@@ -851,7 +898,13 @@ impl TerminalView {
                 _task: task,
             });
         }
-        let at = self.grid_point(pos, origin);
+        // Au-dessus : début de la rangée du bord ; au-dessous : sa fin (xterm.js, alacritty).
+        let mut at = self.grid_point(pos, origin);
+        if outside > 0 {
+            (at.col, at.side) = (0, Side::Left);
+        } else if outside < 0 {
+            (at.col, at.side) = (self.model.cols.saturating_sub(1), Side::Right);
+        }
         if let Some(sel) = self.selection.as_mut().filter(|s| s.head() != at) {
             sel.extend(at);
             cx.notify();
@@ -869,11 +922,15 @@ impl TerminalView {
         let m = &self.metrics;
         let lines = autoscroll_lines(pos, origin, self.settings.padding, m, self.model.lines);
         let now = cx.background_executor().now();
+        let before = self.model.display_offset;
         if let Some(fetch) = self.model.scroll_lines(lines, now) {
             self.out(Outbound::Scrollback(fetch));
         }
+        if self.model.display_offset != before {
+            cx.notify();
+        }
+        // Notifie si la tête bouge.
         self.drag_to(pos, origin, cx);
-        cx.notify();
     }
 
     /// Relâché, même hors de la vue : celui d'un appui rapporté part au programme.
@@ -2232,10 +2289,12 @@ mod tests {
         }
         assert!(s.fetches().is_empty(), "pas d'essai avant 5 s");
         assert_eq!(s.offset(), 2);
-        let head = s
-            .view
-            .read_with(s.cx, |v, _| v.selection.as_ref().map(|s| s.head().line));
-        assert_eq!(head, Some(-2), "la sélection suit le bord");
+        let head = |s: &mut Setup| {
+            s.view
+                .read_with(s.cx, |v, _| v.selection.as_ref().map(|s| s.head()))
+        };
+        // Au-dessus : la sélection suit le bord, jusqu'au début de sa rangée.
+        assert_eq!(head(&mut s), Some(GridPoint::new(-2, 0)));
         tick(&mut s, 100);
         assert_eq!(s.fetches().len(), 1, "un essai au terme des 5 s");
         // Retour dans la grille : arrêt.
@@ -2249,10 +2308,110 @@ mod tests {
         s.cx.simulate_mouse_move(below, MouseButton::Left, none);
         tick(&mut s, 50);
         assert_eq!(s.offset(), before - 1);
+        // Au-dessous : jusqu'à la fin de la dernière rangée affichée.
+        let last = 2 - (before as i64 - 1);
+        assert_eq!(
+            head(&mut s),
+            Some(GridPoint {
+                line: last,
+                col: 9,
+                side: Side::Right
+            })
+        );
         s.cx.simulate_mouse_up(below, MouseButton::Left, none);
         tick(&mut s, 500);
         assert_eq!(s.offset(), before - 1);
         assert!(s.inputs().is_empty());
+    }
+
+    /// Sélection poussée dans l'historique par une rafale, historique pas encore rechargé : ⌘C
+    /// charge d'abord ses lignes, puis écrit son vrai texte ; page en échec : presse-papiers intact et
+    /// un avis. Une copie plus récente remplace celle en attente.
+    #[gpui::test]
+    fn burst_selection_copies_after_fetch(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let mut s = rooted(cx);
+        let toasts = |s: &mut Setup| s.cx.update(|window, cx| window.notifications(cx).len());
+        let clipboard = |s: &mut Setup| s.cx.read_from_clipboard().and_then(|i| i.text());
+        let frame_at = |pushed: u64, epoch: u64, reset: bool, screen: [&str; 3]| {
+            Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+                cols: 10,
+                lines: 3,
+                history_reset: reset,
+                lines_pushed: pushed,
+                epoch,
+                rows: (0..)
+                    .zip(screen)
+                    .map(|(index, t)| v1::FrameRow {
+                        index,
+                        row: Some(row(t)),
+                    })
+                    .collect(),
+                ..Default::default()
+            }))
+        };
+        let reply = |pushed: u64, texts: &[&str]| v1::Rows {
+            rows: texts.iter().map(|t| row(t)).collect(),
+            lines_pushed: pushed,
+            epoch: 0,
+        };
+        s.feed(frame_at(7, 0, false, ["a", "b", "c"]));
+        s.drag(left(0, 0), right(0, 1));
+        assert_eq!(s.copied().as_deref(), Some("a\nb"));
+        s.cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
+        // Deux écrans d'un coup : la sélection passe aux lignes -6 et -5, pas encore chargées.
+        s.feed(frame_at(13, 0, true, ["d", "e", "f"]));
+        s.sent();
+        s.view.update(s.cx, |v, cx| v.copy(cx));
+        frame(s.cx);
+        let page = s.fetches();
+        assert_eq!(page.len(), 1);
+        assert_eq!(
+            clipboard(&mut s).as_deref(),
+            Some("avant"),
+            "pas de lignes vides"
+        );
+        s.feed(Inbound::Rows {
+            ticket: page[0].ticket,
+            rows: reply(13, &["x", "x", "x", "c", "b", "a"]),
+        });
+        assert_eq!(clipboard(&mut s).as_deref(), Some("a\nb"));
+        assert_eq!(toasts(&mut s), 0);
+        // Rafale encore, page en échec : rien d'écrit, un avis.
+        s.feed(frame_at(19, 0, true, ["g", "h", "i"]));
+        s.sent();
+        s.cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
+        s.view.update(s.cx, |v, cx| v.copy(cx));
+        frame(s.cx);
+        let page = s.fetches();
+        assert_eq!(page.len(), 1);
+        s.feed(Inbound::RowsFailed {
+            ticket: page[0].ticket,
+        });
+        assert_eq!(clipboard(&mut s).as_deref(), Some("avant"));
+        assert_eq!(toasts(&mut s), 1, "Sélection non copiée");
+        // Nouvelle époque, « Tout sélectionner » en attente, puis une sélection copiée : la plus
+        // récente gagne, la première ne finit jamais.
+        s.feed(frame_at(19, 1, true, ["j", "k", "l"]));
+        s.sent();
+        s.view.update(s.cx, |v, cx| {
+            v.select_all(cx);
+            v.copy(cx);
+        });
+        frame(s.cx);
+        let page = s.fetches();
+        assert_eq!(page.len(), 1);
+        s.drag(left(0, 1), right(0, 1));
+        s.view.update(s.cx, |v, cx| v.copy(cx));
+        frame(s.cx);
+        assert_eq!(clipboard(&mut s).as_deref(), Some("k"));
+        s.feed(Inbound::RowsFailed {
+            ticket: page[0].ticket,
+        });
+        s.cx.executor().advance_clock(COPY_ALL_TIMEOUT);
+        frame(s.cx);
+        assert_eq!(clipboard(&mut s).as_deref(), Some("k"));
+        assert_eq!(toasts(&mut s), 1, "aucun avis de la copie remplacée");
     }
 
     /// « Tout sélectionner » puis copier pendant une remise à zéro de l'historique : nouvel essai sur
