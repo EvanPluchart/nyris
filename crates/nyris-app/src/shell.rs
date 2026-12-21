@@ -639,10 +639,17 @@ impl Render for Shell {
         }
         let empty = self.workspace.read(cx).is_empty();
         let floating = self.floating.read(cx).visible;
-        // Les actions vont sur la racine : le dispatch ne suit que le chemin vers le focus. Celles
-        // des panneaux visent la principale ; le flottant pose les siennes sur sa propre racine, qui
-        // les reçoit d'abord quand le focus est chez lui.
-        let root = pane_actions(v_flex(), &self.workspace);
+        // Le dispatch ne suit que le chemin vers le focus : chaque espace pose les actions des
+        // panneaux sur sa zone (la principale, la racine du flottant), qui les reçoit d'abord quand le
+        // focus est chez lui. Celles de la racine, focus dans une région (barre de gauche, barre
+        // d'état), visent l'espace visible : le flottant montré couvre la principale, ⌘T ne crée
+        // jamais sous lui.
+        let target = if floating {
+            self.floating_ws(cx)
+        } else {
+            self.workspace.clone()
+        };
+        let root = pane_actions(v_flex(), &target);
         root.size_full()
             .relative()
             .key_context("Workspace")
@@ -678,12 +685,15 @@ impl Render for Shell {
                         )
                     })
                     .child(
-                        region(self.region(Region::Main), "Zone principale", window, cx)
-                            .flex_1()
-                            .h_full()
-                            .min_w_0()
-                            .when(empty, |main| main.child(empty_main(&hints, cx)))
-                            .when(!empty, |main| main.child(self.workspace.clone())),
+                        pane_actions(
+                            region(self.region(Region::Main), "Zone principale", window, cx),
+                            &self.workspace,
+                        )
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .when(empty, |main| main.child(empty_main(&hints, cx)))
+                        .when(!empty, |main| main.child(self.workspace.clone())),
                     ),
             )
             .child(
@@ -696,9 +706,9 @@ impl Render for Shell {
     }
 }
 
-/// Actions des panneaux de terminal, vers `ws`. Posées sur la racine de la coquille (principale) et
-/// sur celle du terminal flottant : le dispatch remonte depuis le focus, le premier espace rencontré
-/// est celui qui a le focus.
+/// Actions des panneaux de terminal, vers `ws`. Posées sur la zone principale, sur la racine du
+/// terminal flottant, et sur celle de la coquille (vers l'espace visible) : le dispatch remonte depuis
+/// le focus, le premier espace rencontré est celui qui a le focus.
 pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<Workspace>) -> E {
     fn on<A: gpui::Action, E: InteractiveElement>(
         el: E,
@@ -1701,6 +1711,57 @@ mod tests {
         frame(cx);
         assert_eq!(active_id(&floating, cx), "g", "la palette vise le flottant");
         assert_eq!(active_id(&main, cx), "a");
+    }
+
+    /// Flottant montré, focus dans une région (barre de gauche, barre d'état) : les commandes des
+    /// panneaux (⌘T compris, posé au même endroit) visent le flottant, jamais la principale cachée
+    /// dessous.
+    #[gpui::test]
+    fn region_commands_target_visible_floating(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let two = nyris_runtime::layout::parse(
+            r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        cx.update(|window, cx| {
+            window.activate_window();
+            main.update(cx, |ws, cx| {
+                ws.show_offline(two, window, cx);
+            });
+        });
+        let (floating, _ends) = offline_floating(
+            &shell,
+            r#"{"split":"v","children":[{"terminal":"f"},{"terminal":"g","active":true}]}"#,
+            cx,
+        );
+        for region in [Region::Sidebar, Region::StatusBar] {
+            cx.update(|window, cx| {
+                let handle = shell.read(cx).region(region).clone();
+                window.focus(&handle, cx)
+            });
+            frame(cx);
+            assert_eq!(focused_region(&shell, cx), Some(region));
+            let before = active_id(&floating, cx);
+            cx.dispatch_action(FocusNextPane);
+            frame(cx);
+            assert_ne!(
+                active_id(&floating, cx),
+                before,
+                "{region:?} : le flottant bouge"
+            );
+            assert_eq!(
+                active_id(&main, cx),
+                "b",
+                "{region:?} : la principale n'a pas bougé"
+            );
+        }
+        cx.dispatch_action(TerminalFind);
+        frame(cx);
+        let (f, b) = (pane_view(&floating, cx), pane_view(&main, cx));
+        assert!(search_text(&f, cx).is_some(), "recherche du flottant");
+        assert_eq!(search_text(&b, cx), None);
     }
 
     /// Démon sans dispositions nommées (`CAP_LAYOUT_NAMED`) : ⌘⌥A depuis un terminal affiche
