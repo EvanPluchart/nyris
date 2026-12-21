@@ -314,6 +314,33 @@ pub fn parse_theme(json: &str) -> Result<NamedTheme, String> {
     })
 }
 
+/// Fichier de thème de `palette` au format de [`parse_theme`], toutes clés écrites (`cursor_text` et
+/// `selection_foreground` comprises) : `parse_theme(&to_json(t)) == t`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "écrit par l'import (tâche 8b de J2c2)")
+)]
+pub fn to_json(theme: &NamedTheme) -> String {
+    let hex = |[r, g, b]: Rgb| format!("#{r:02x}{g:02x}{b:02x}");
+    let p = &theme.palette;
+    let mode = match theme.mode {
+        ThemeMode::Light => "light",
+        ThemeMode::Dark => "dark",
+    };
+    let file = serde_json::json!({
+        "name": theme.name,
+        "mode": mode,
+        "foreground": hex(p.fg),
+        "background": hex(p.bg),
+        "cursor": hex(p.cursor),
+        "cursor_text": hex(p.cursor_text),
+        "selection_background": hex(p.selection_bg),
+        "selection_foreground": hex(p.selection_fg),
+        "ansi": p.ansi.map(hex),
+    });
+    serde_json::to_string_pretty(&file).unwrap_or_default()
+}
+
 fn is_theme_file(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
@@ -744,6 +771,35 @@ mod tests {
             (theme.palette.cursor_text, theme.palette.selection_fg),
             ([0xab, 0xcd, 0xef], [0xfe, 0xdc, 0xba])
         );
+    }
+
+    #[test]
+    fn theme_json_round_trip() {
+        let mut distinct = TermPalette {
+            ansi: [[0; 3]; 16],
+            fg: [0xf0, 0xe1, 0xd2],
+            bg: [0x01, 0x02, 0x03],
+            cursor: [0xc0, 0xff, 0xee],
+            cursor_text: [0x0a, 0x0b, 0x0c],
+            selection_bg: [0x44, 0x55, 0x66],
+            selection_fg: [0x77, 0x88, 0x99],
+        };
+        for (i, c) in distinct.ansi.iter_mut().enumerate() {
+            *c = [i as u8, 0x80 + i as u8, 0xff - i as u8];
+        }
+        let themes = [
+            builtin(ThemeMode::Dark).clone(),
+            builtin(ThemeMode::Light).clone(),
+            NamedTheme {
+                name: "Distincte « é »".into(),
+                mode: ThemeMode::Light,
+                palette: Arc::new(distinct),
+            },
+        ];
+        for theme in themes {
+            let json = to_json(&theme);
+            assert_eq!(parse_theme(&json).as_ref(), Ok(&theme), "{json}");
+        }
     }
 
     #[test]
