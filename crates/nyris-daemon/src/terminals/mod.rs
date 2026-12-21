@@ -30,6 +30,7 @@ mod shell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -111,6 +112,8 @@ fn logged(what: &str, id: &str, result: rusqlite::Result<()>) {
 
 pub(crate) struct Terminals {
     map: Mutex<HashMap<String, Arc<Terminal>>>,
+    /// Créations comptées dans le plafond (`shell::terminal_limit`), pas encore dans `map`.
+    creating: AtomicUsize,
     /// Absente dans les tests unitaires.
     persist: Option<Persist>,
     host: watch::Receiver<Host>,
@@ -126,6 +129,15 @@ pub(crate) struct Terminals {
     login_env: watch::Receiver<LoginEnv>,
     /// `LOGIN_ENV_TIMEOUT` après le démarrage du démon.
     login_deadline: tokio::time::Instant,
+}
+
+/// Création comptée dans le plafond jusqu'à son inscription dans la carte, ou son échec.
+struct Reserved<'a>(&'a AtomicUsize);
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -237,6 +249,7 @@ pub(crate) fn start(
     }
     let terminals = Arc::new(Terminals {
         map: Mutex::new(HashMap::new()),
+        creating: AtomicUsize::new(0),
         persist: Some(Persist {
             db: db.clone(),
             dir,
@@ -842,6 +855,22 @@ impl Terminals {
         true
     }
 
+    /// Une place sous le plafond, comptée et réservée sous le verrou de la carte : de créations
+    /// simultanées, celles au-delà sont refusées (`limit`). Comptés : les terminaux non sortis et les
+    /// créations en cours ; la restauration et la relance n'y passent jamais.
+    fn reserve(&self) -> Result<Reserved<'_>, v1::Error> {
+        let limit = shell::terminal_limit(&self.settings);
+        let map = self.map();
+        let open = map.values().filter(|t| t.meta().exit.is_none()).count()
+            + self.creating.load(Ordering::Relaxed);
+        if open >= limit {
+            let message = format!("{open} terminaux ouverts, le maximum : fermez-en un d'abord");
+            return Err(error("limit", message));
+        }
+        self.creating.fetch_add(1, Ordering::Relaxed);
+        Ok(Reserved(&self.creating))
+    }
+
     async fn wait_host(&self) -> Result<Arc<PtyHostClient>, v1::Error> {
         let mut host = self.host.clone();
         match timeout(HOST_WAIT, host.wait_for(Option::is_some)).await {
@@ -860,6 +889,8 @@ impl Terminals {
         client?;
         // Connexion du moment : celle d'avant l'attente a pu tomber entre-temps.
         let client = self.wait_host().await?;
+        // Plus aucune attente d'ici l'inscription : la réservation ne survit pas à un demandeur parti.
+        let reserved = self.reserve()?;
         let id = uuid::Uuid::now_v7().to_string();
         let (cols, rows) = size(
             if req.cols == 0 { 80 } else { req.cols },
@@ -895,8 +926,13 @@ impl Terminals {
                 return Err(error("io", e.to_string()));
             }
         };
-        // Inscrit avant `Spawn` : ses premiers octets peuvent précéder la réponse.
-        self.map().insert(id.clone(), term.clone());
+        // Inscrit avant `Spawn` : ses premiers octets peuvent précéder la réponse. Réservation rendue
+        // sous le même verrou : jamais comptée deux fois.
+        {
+            let mut map = self.map();
+            map.insert(id.clone(), term.clone());
+            drop(reserved);
+        }
         let spawn = v1::Spawn {
             pty_id: id.clone(),
             argv,
@@ -1417,6 +1453,7 @@ mod tests {
         let (events, _) = broadcast::channel(EVENTS);
         let terminals = Terminals {
             map: Mutex::default(),
+            creating: AtomicUsize::new(0),
             persist: None,
             host: host.clone(),
             out: Outputs {

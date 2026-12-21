@@ -1333,3 +1333,44 @@ mod unix {
         conn.terminal_kill(&id).await.unwrap();
     }
 }
+
+/// Plafond `terminal.max_terminals` à 2 : de trois créations simultanées, une seule est refusée
+/// (`limit`), avant toute écriture : deux terminaux listés, deux dossiers.
+#[tokio::test]
+async fn create_over_limit_refused() {
+    let home = Home::new().await;
+    std::fs::create_dir_all(&home.paths.data_dir).unwrap();
+    std::fs::write(
+        home.paths.settings_path(),
+        r#"{"terminal":{"max_terminals":2}}"#,
+    )
+    .unwrap();
+    let conn = home.desktop().await;
+    let (a, b, c) = tokio::join!(
+        conn.terminal_create(shell()),
+        conn.terminal_create(shell()),
+        conn.terminal_create(shell()),
+    );
+    let mut created = Vec::new();
+    let mut refused = Vec::new();
+    for result in [a, b, c] {
+        match result {
+            Ok(id) => created.push(id),
+            Err(e) => refused.push(e.to_string()),
+        }
+    }
+    assert_eq!(created.len(), 2, "{refused:?}");
+    assert!(
+        refused[0].contains("limit")
+            && refused[0].contains("2 terminaux ouverts, le maximum : fermez-en un d'abord"),
+        "{refused:?}"
+    );
+    assert_eq!(conn.terminal_list().await.unwrap().len(), 2);
+    let dirs = std::fs::read_dir(home.paths.terminals_dir())
+        .unwrap()
+        .count();
+    assert_eq!(dirs, 2);
+    for id in created {
+        conn.terminal_kill(&id).await.unwrap();
+    }
+}

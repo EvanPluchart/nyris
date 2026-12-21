@@ -14,8 +14,14 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::retention::Retention;
 
-/// Trames vers le client attaché. Sans borne : n'y passent que des octets
-/// non accusés (au plus `CAP` par PTY) et des réponses.
+/// Trames vers le client attaché. Sans borne de trames, mais le payload l'est :
+/// n'y passent que des octets non accusés (au plus `CAP` = 8 MiB par PTY, la
+/// lectrice attend au plafond, `wait_room`) et des réponses, soit au plus
+/// nombre de PTY × `CAP`, nombre que le démon plafonne à la création
+/// (`terminal_limit`, M9). Jamais d'attente ici : un client qui ne lit plus
+/// n'arrête pas la lecture des PTY (sous le verrou de la session, depuis leurs
+/// threads). Une borne en trames bouclerait à la reconnexion : la relecture
+/// (`attach`) remplit la boîte avant que `write_loop` ne la vide.
 pub type Outbox = UnboundedSender<PtyHostFrame>;
 
 /// Taille des lectures et des trames `Data`.

@@ -97,6 +97,50 @@ pub(crate) fn emulator_options(settings: &Path) -> nyris_term::EmulatorOptions {
     }
 }
 
+/// Plafond des terminaux sans réglage ni limite du système lisible : 256 (Orca,
+/// `src/main/daemon/admission/host-terminal-ledger.ts:24`, `DEFAULT_MAX_HOST_TERMINALS`, Copyright (c)
+/// 2026 Lovecast Inc., MIT).
+const DEFAULT_MAX_TERMINALS: usize = 256;
+/// Plafond le plus haut, réglé ou déduit du système (Orca, `MAX_CONFIGURED_TERMINALS`).
+const MAX_TERMINALS: usize = 4096;
+
+/// Terminaux non sortis au plus : `terminal.max_terminals` de `settings.json` s'il est réglé (entier,
+/// borné à `1..=4096`), sinon la moitié de la limite de PTY du système (4096 au plus), sinon 256.
+pub(crate) fn terminal_limit(settings: &Path) -> usize {
+    let configured = terminal_setting(settings, "max_terminals").and_then(|v| v.as_i64());
+    limit_from(configured, system_pty_limit())
+}
+
+/// Règle d'Orca (`src/main/daemon/admission/host-terminal-policy.ts:127-131`) : la moitié de la limite
+/// du système laisse l'autre aux autres terminaux de la machine.
+fn limit_from(configured: Option<i64>, system: Option<usize>) -> usize {
+    match (configured, system) {
+        (Some(n), _) => n.clamp(1, MAX_TERMINALS as i64) as usize,
+        (None, Some(sys)) => sys.div_ceil(2).min(MAX_TERMINALS),
+        (None, None) => DEFAULT_MAX_TERMINALS,
+    }
+}
+
+/// Limite de PTY du système, lue une fois : `sysctl -n kern.tty.ptmx_max` (macOS) ou
+/// `/proc/sys/kernel/pty/max` (Linux), comme Orca (`src/main/daemon/admission/system-pty-limit.ts:44,54`).
+fn system_pty_limit() -> Option<usize> {
+    static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let text = if cfg!(target_os = "macos") {
+            let out = std::process::Command::new("/usr/sbin/sysctl")
+                .args(["-n", "kern.tty.ptmx_max"])
+                .output()
+                .ok()?;
+            String::from_utf8(out.stdout).ok()?
+        } else if cfg!(target_os = "linux") {
+            std::fs::read_to_string("/proc/sys/kernel/pty/max").ok()?
+        } else {
+            return None;
+        };
+        text.trim().parse().ok().filter(|&n| n > 0)
+    })
+}
+
 /// Sous-clé `key` de l'objet `terminal` de `settings.json`.
 fn terminal_setting(settings: &Path, key: &str) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(settings).ok()?;
@@ -327,6 +371,27 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             assert_eq!(integration_enabled(&path), want, "{text}");
         }
+    }
+
+    #[test]
+    fn terminal_limit_from_system_or_default() {
+        // Réglage : borné à 1..=4096, prioritaire sur la limite du système.
+        assert_eq!(limit_from(Some(2), Some(511)), 2);
+        assert_eq!(limit_from(Some(0), None), 1);
+        assert_eq!(limit_from(Some(-3), None), 1);
+        assert_eq!(limit_from(Some(10_000), None), 4096);
+        // Sans réglage : moitié de la limite du système (arrondie au-dessus), 4096 au plus.
+        assert_eq!(limit_from(None, Some(511)), 256);
+        assert_eq!(limit_from(None, Some(1)), 1);
+        assert_eq!(limit_from(None, Some(100_000)), 4096);
+        // Ni l'un ni l'autre : 256.
+        assert_eq!(limit_from(None, None), 256);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"terminal":{"max_terminals":7}}"#).unwrap();
+        assert_eq!(terminal_limit(&path), 7);
+        std::fs::write(&path, r#"{"terminal":{"max_terminals":"7"}}"#).unwrap();
+        assert_eq!(terminal_limit(&path), limit_from(None, system_pty_limit()));
     }
 
     #[test]

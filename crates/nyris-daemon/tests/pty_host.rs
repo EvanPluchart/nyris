@@ -237,6 +237,67 @@ mod real {
     async fn daemon_kill9_keeps_pty() {
         keeps_pty_across_daemon_restart(true).await;
     }
+
+    /// Un client qui ne lit plus sa connexion n'arrête jamais la lecture des PTY (M9) : boîte d'envoi
+    /// sans borne, payload borné par les octets non accusés (`CAP` par PTY). Deux PTY écrivent chacun
+    /// 1 Mio (bien plus que les tampons du socket et du PTY) puis posent leur témoin ; le client
+    /// suivant relit tout depuis l'offset 0, sans trou, jusqu'à `Exit`.
+    #[tokio::test]
+    async fn non_reading_client_never_stalls_pty_reads() {
+        let (dir, paths) = home();
+        let _host = common::launch_host(&paths).await;
+        let token = token::read(&paths.pty_host_token_path()).unwrap();
+        let ids = ["pty-a", "pty-b"];
+        let mut stalled = authed(&paths, &token).await;
+        for (n, id) in ids.iter().enumerate() {
+            let marker = dir.path().join(id);
+            let script = format!(
+                "head -c 1048576 /dev/zero; echo FIN-{id}; touch '{}'",
+                marker.display()
+            );
+            let spawn = v1::Spawn {
+                pty_id: (*id).into(),
+                argv: vec!["sh".into(), "-c".into(), script],
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            };
+            let result = request(&mut stalled, n as u64 + 1, Method::Spawn(spawn)).await;
+            assert!(
+                matches!(result, host_response::Result::Spawned(_)),
+                "{result:?}"
+            );
+        }
+        // `stalled` ne lit plus rien : les PTY doivent quand même aller au bout.
+        let deadline = Instant::now() + common::GUARD;
+        while !ids.iter().all(|id| dir.path().join(id).exists()) {
+            assert!(Instant::now() < deadline, "lecture des PTY arrêtée");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(stalled);
+
+        // Client suivant : tout est rejoué depuis l'offset 0, contigu, jusqu'à `Exit`.
+        let mut s = authed(&paths, &token).await;
+        let mut streams: std::collections::HashMap<String, Vec<u8>> = Default::default();
+        let mut exited = 0;
+        while exited < ids.len() {
+            match next(&mut s, Duration::from_secs(5)).await {
+                Some(Kind::Data(d)) => {
+                    let stream = streams.entry(d.pty_id).or_default();
+                    assert_eq!(d.offset, stream.len() as u64, "trou dans le flux");
+                    stream.extend_from_slice(&d.data);
+                }
+                Some(Kind::Exit(_)) => exited += 1,
+                other => panic!("Data ou Exit attendu : {other:?}"),
+            }
+        }
+        for id in ids {
+            let stream = &streams[id];
+            assert!(stream.len() > 1_048_576, "{id} : {} octets", stream.len());
+            let tail = String::from_utf8_lossy(&stream[stream.len() - 64..]);
+            assert!(tail.contains(&format!("FIN-{id}")), "{tail:?}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

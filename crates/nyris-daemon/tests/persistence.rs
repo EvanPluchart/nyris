@@ -999,3 +999,35 @@ mod unix {
         }
     }
 }
+
+/// Plafond abaissé sous le nombre de terminaux entre deux démarrages : la restauration (et la relance
+/// des shells après le redémarrage de la machine) n'est jamais refusée ; une création l'est.
+#[tokio::test]
+async fn restore_ignores_limit() {
+    let mut home = Home::start().await;
+    let conn = home.conn().await;
+    let cwd = home.workdir("plafond");
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(conn.terminal_create(create(shell(), &cwd)).await.unwrap());
+    }
+    home.kill_all();
+    std::fs::write(
+        home.paths.settings_path(),
+        r#"{"terminal":{"max_terminals":1}}"#,
+    )
+    .unwrap();
+
+    home.launch_host().await;
+    home.launch_daemon().await;
+    let conn = home.conn().await;
+    for id in &ids {
+        until_alive(&conn, id).await;
+    }
+    assert_eq!(conn.terminal_list().await.unwrap().len(), 3);
+    let err = conn
+        .terminal_create(create(shell(), &cwd))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("limit"), "{err}");
+}

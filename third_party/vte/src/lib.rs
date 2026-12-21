@@ -44,6 +44,7 @@ pub use params::{Params, ParamsIter};
 const MAX_INTERMEDIATES: usize = 2;
 const MAX_OSC_PARAMS: usize = 16;
 const MAX_OSC_RAW: usize = 1024;
+#[cfg(feature = "std")] const MAX_OSC_RAW_STD: usize = 160 * 1024; // nyris-patch: above OSC 52's 128 KiB of base64
 
 /// Parser for raw _VTE_ protocol which delegates actions to a [`Perform`]
 ///
@@ -64,6 +65,7 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     osc_raw: Vec<u8>,
     osc_params: [(usize, usize); MAX_OSC_PARAMS],
     osc_num_params: usize,
+    osc_oversized: bool, // nyris-patch: OSC over MAX_OSC_RAW_STD, skipped until its terminator
     ignoring: bool,
     partial_utf8: [u8; 4],
     partial_utf8_len: usize,
@@ -550,12 +552,14 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 return;
             }
         }
+        #[cfg(feature = "std")] if self.osc_raw.len() >= MAX_OSC_RAW_STD { self.osc_oversized = true; return; } // nyris-patch
         self.osc_raw.push(byte);
     }
 
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         self.action_osc_put_param();
-        self.osc_dispatch(performer, byte);
+        if !self.osc_oversized { self.osc_dispatch(performer, byte); } // nyris-patch: oversized OSC dropped
+        self.osc_oversized = false; // nyris-patch
         self.osc_raw.clear();
         self.osc_num_params = 0;
     }

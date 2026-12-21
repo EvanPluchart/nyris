@@ -1069,3 +1069,37 @@ fn push_keyboard_mode_overflow_keeps_titles() {
         assert_eq!(term.keyboard_mode_stacks().0.len(), 4096);
     }
 }
+
+/// OSC au-delà de 160 Kio (correctif `nyris-patch` de `vte`) : ignoré jusqu'à son terminateur, même
+/// coupé en plusieurs lectures ; l'analyseur repart propre. Un OSC 52 de 128 Kio de base64 passe.
+#[test]
+fn oversized_osc_is_dropped_and_parser_recovers() {
+    let mut emu = Emulator::new(COLS, ROWS, HIST);
+    emu.feed(b"\x1b]2;avant\x07");
+    emu.feed(b"\x1b]52;c;");
+    for _ in 0..4 {
+        emu.feed(&[b'A'; 64 * 1024]);
+    }
+    emu.feed(b"\x07suite");
+    assert_eq!(emu.take_clipboard(), None);
+    assert_eq!(emu.title(), Some("avant"));
+    assert!(emu.at_safe_point());
+    let text = |row: &nyris_term::Row| row.runs.iter().map(|r| r.text.as_str()).collect::<String>();
+    assert_eq!(text(&emu.visible_rows()[0]).trim_end(), "suite");
+
+    // Titre trop long terminé par ST (ESC \) : ignoré aussi.
+    emu.feed(b"\x1b]2;");
+    emu.feed(&[b'x'; 200 * 1024]);
+    emu.feed(b"\x1b\\");
+    assert_eq!(emu.title(), Some("avant"));
+
+    // 128 Kio de base64 (« AAAA » décode en trois octets nuls) : sous la borne, reçu.
+    let mut osc52 = b"\x1b]52;c;".to_vec();
+    osc52.extend([b'A'; 128 * 1024]);
+    osc52.push(0x07);
+    emu.feed(&osc52);
+    assert_eq!(emu.take_clipboard().map(|c| c.len()), Some(96 * 1024));
+    emu.feed(b"\x1b]2;apres\x07");
+    assert_eq!(emu.title(), Some("apres"));
+    assert!(emu.at_safe_point());
+}
