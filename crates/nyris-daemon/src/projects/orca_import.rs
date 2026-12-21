@@ -248,6 +248,15 @@ pub(crate) fn read_domains(copy: &Path) -> Result<(Domains, Vec<String>), v1::Er
         |e: rusqlite::Error| err("orca_unreadable", format!("{}: {e}", copy.display()));
     let mut conn = Connection::open(copy).map_err(unreadable)?;
     let tx = conn.transaction().map_err(unreadable)?;
+    // Base qu'aucun Orca récent n'a ouverte : pas de tables de parties, les documents font foi.
+    let has_parts: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' \
+             AND name = 'profile_state_document_parts_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(unreadable)?;
     let mut domains = HashMap::new();
     let mut warnings = Vec::new();
     for domain in DOMAINS {
@@ -259,8 +268,11 @@ pub(crate) fn read_domains(copy: &Path) -> Result<(Domains, Vec<String>), v1::Er
             )
             .optional()
             .map_err(unreadable)?;
-        let parts = read_parts(&tx, domain, doc.as_ref().map(|d| d.1), &mut warnings)
-            .map_err(unreadable)?;
+        let parts = if has_parts {
+            read_parts(&tx, domain, doc.as_ref().map(|d| d.1), &mut warnings).map_err(unreadable)?
+        } else {
+            None
+        };
         let Some(text) = parts.or(doc.map(|d| d.0)) else {
             continue;
         };
@@ -777,9 +789,8 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
             ));
             continue;
         };
+        // Métadonnées d'un dépôt retiré d'Orca : ignorées sans bruit.
         let Some(repo) = repos.get(repo_id) else {
-            plan.items
-                .push(error_item("workspace", key, path, "unknown repo"));
             continue;
         };
         let name = text(&meta["displayName"]).unwrap_or_default();
@@ -887,6 +898,13 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
         .collect();
     for w in &mut plan.workspaces {
         let link = &lineage[w.orca_id.as_deref().unwrap_or_default()];
+        // Lignée d'un worktree recréé au même chemin : instance différente, lien ignoré.
+        if link["worktreeInstanceId"]
+            .as_str()
+            .is_some_and(|i| i != w.instance_id)
+        {
+            continue;
+        }
         if let Some(parent) = link["parentWorktreeId"]
             .as_str()
             .and_then(|p| parent_of.get(p))
@@ -993,15 +1011,16 @@ pub(crate) fn import_with(
     let (profile_id, profile) = locate(&user_data)?;
     // C9 : le marqueur et le JSON hérité se lisent dans le profil, avant toute copie.
     let legacy = profile.join("orca-data.json");
-    let (domains, warnings) = if !profile.join(AUTHORITY).exists() && legacy.is_file() {
-        (read_legacy(&legacy)?, Vec::new())
-    } else {
-        let scratch = Scratch(std::env::temp_dir().join(format!("nyris-orca-{}", new_id())));
-        crate::private::dir(&scratch.0)
-            .map_err(|e| err("orca_unreadable", format!("{}: {e}", scratch.0.display())))?;
-        snapshot_copy(&profile, &scratch.0, between)?;
-        read_domains(&scratch.0.join(DB))?
-    };
+    let (domains, warnings) =
+        if std::fs::symlink_metadata(profile.join(AUTHORITY)).is_err() && legacy.is_file() {
+            (read_legacy(&legacy)?, Vec::new())
+        } else {
+            let scratch = Scratch(std::env::temp_dir().join(format!("nyris-orca-{}", new_id())));
+            crate::private::dir(&scratch.0)
+                .map_err(|e| err("orca_unreadable", format!("{}: {e}", scratch.0.display())))?;
+            snapshot_copy(&profile, &scratch.0, between)?;
+            read_domains(&scratch.0.join(DB))?
+        };
     let db_err = |e: rusqlite::Error| err("db", e.to_string());
     // Lecture, plan et écriture sous un seul verrou : aucun ajout concurrent entre les deux. Ni git ni
     // `await` ici, seulement des `stat`.
@@ -1227,6 +1246,66 @@ mod tests {
     }
 
     #[test]
+    fn base_without_parts_tables_reads_documents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = orca_profile(tmp.path(), "p");
+        profile
+            .conn
+            .execute_batch(
+                "DROP TABLE profile_state_document_parts; \
+                 DROP TABLE profile_state_document_parts_meta;",
+            )
+            .unwrap();
+        profile.put_document("repos", &json!([repo("r", "/x")]), 1);
+        let (domains, warnings) = copy_and_read(&profile);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(domains.0["repos"], json!([repo("r", "/x")]));
+    }
+
+    #[test]
+    fn lineage_needs_the_child_instance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data = tmp.path().join("orca");
+        let a = dir(tmp.path(), "a");
+        let parent = format!("ra::{}", dir(tmp.path(), "p"));
+        let same = format!("ra::{}", dir(tmp.path(), "same"));
+        let stale = format!("ra::{}", dir(tmp.path(), "stale"));
+        let profile = orca_profile(&user_data, "p");
+        profile.put_document("repos", &json!([repo("ra", &a)]), 1);
+        profile.put_document(
+            "worktreeMeta",
+            &json!({
+                parent.clone(): { "instanceId": "ip" },
+                same.clone(): { "instanceId": "is" },
+                stale.clone(): { "instanceId": "new" },
+            }),
+            1,
+        );
+        let link = |child: &str, instance: &str| {
+            json!({ "worktreeId": child, "worktreeInstanceId": instance,
+                    "parentWorktreeId": parent, "parentWorktreeInstanceId": "ip" })
+        };
+        profile.put_document(
+            "worktreeLineageById",
+            &json!({ same.clone(): link(&same, "is"), stale.clone(): link(&stale, "old") }),
+            1,
+        );
+        let projects = nyris(tmp.path());
+        run(&projects, &user_data, false, &[]);
+        let wss = projects.db().workspaces().unwrap();
+        let p = ws_by_orca(&wss, &parent);
+        assert_eq!(
+            ws_by_orca(&wss, &same).parent_id.as_deref(),
+            Some(p.id.as_str())
+        );
+        let s = ws_by_orca(&wss, &stale);
+        assert_eq!(
+            (s.parent_id.as_deref(), s.parent_instance_id.as_deref()),
+            (None, None)
+        );
+    }
+
+    #[test]
     fn stale_parts_fall_back_to_document() {
         let tmp = tempfile::tempdir().unwrap();
         let profile = split_profile(tmp.path(), 6);
@@ -1337,6 +1416,15 @@ mod tests {
         let (report, _, _) = run(&projects, &user_data, true, &[]);
         assert_eq!(bucket(&report, "from-db"), New);
         assert!(report.items.iter().all(|i| i.orca_id != "from-json"));
+        // Marqueur en lien cassé : il compte encore (Orca fait un `lstat`).
+        #[cfg(unix)]
+        {
+            let marker = profile_dir.join("profile-state.db.authority");
+            std::fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink(profile_dir.join("absent"), &marker).unwrap();
+            let (report, _, _) = run(&projects, &user_data, true, &[]);
+            assert_eq!(bucket(&report, "from-db"), New);
+        }
         // Marqueur absent : le JSON remplace la base.
         std::fs::remove_file(profile_dir.join("profile-state.db.authority")).unwrap();
         let (report, _, _) = run(&projects, &user_data, true, &[]);
@@ -1375,7 +1463,11 @@ mod tests {
         let wt_key = format!("r-new::{wt_gone}");
         profile.put_document(
             "worktreeMeta",
-            &json!({ wt_key.clone(): { "displayName": "x" } }),
+            &json!({
+                wt_key.clone(): { "displayName": "x" },
+                // Dépôt retiré d'Orca : ignoré, pas une erreur.
+                format!("r-removed::{here}"): { "displayName": "vieux" },
+            }),
             1,
         );
         let before = counts(&projects);
@@ -1388,6 +1480,14 @@ mod tests {
         assert_eq!(bucket(&report, "g-outer"), New);
         assert_eq!(bucket(&report, "g-inner"), New);
         assert_eq!(bucket(&report, &wt_key), Missing);
+        assert!(
+            report
+                .items
+                .iter()
+                .all(|i| !i.orca_id.starts_with("r-removed")),
+            "{:?}",
+            report.items
+        );
         let kinds: Vec<_> = report.items.iter().map(|i| i.kind.as_str()).collect();
         assert!(kinds.contains(&"group") && kinds.contains(&"project"));
         assert!(kinds.contains(&"workspace"));
