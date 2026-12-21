@@ -1,20 +1,76 @@
-//! Base SQLite du démon : migrations versionnées et identité de l'hôte.
+//! Base SQLite du démon : migrations versionnées, identité de l'hôte, terminaux connus et disposition.
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 /// Migrations dans l'ordre ; une version appliquée ne change plus jamais.
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_terminals.sql")),
+    (3, include_str!("../migrations/0003_terminal_marks.sql")),
+    (4, include_str!("../migrations/0004_layout_version.sql")),
+    (5, include_str!("../migrations/0005_named_layouts.sql")),
+];
 
 pub struct Db {
-    _conn: Connection,
+    conn: Connection,
     host_id: String,
+}
+
+/// Un terminal connu (table `terminals`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalRow {
+    pub id: String,
+    pub cwd: String,
+    pub background: bool,
+    /// `exited_at` renseigné : ni restauré ni relancé.
+    pub exited: bool,
+    pub shell: ShellState,
+}
+
+/// Repères de l'intégration au shell d'un terminal, gardés en base.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShellState {
+    pub shell_ready: bool,
+    pub last_output: Option<String>,
+    /// Début de `last_output` perdu.
+    pub last_truncated: bool,
+    pub last_exit_code: Option<i32>,
+    /// `CommandPhase` du dernier repère OSC 133.
+    pub last_phase: Option<i32>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// Ouvre (ou crée) la base, applique les migrations manquantes et fixe
 /// l'identifiant de l'hôte au premier démarrage.
+///
+/// La base et ses fichiers annexes sont privés (0600 sous Unix, resserrés s'ils existaient) : elle
+/// garde les dossiers de travail des terminaux. SQLite crée ses annexes avec les droits de la base.
 pub fn open(path: &Path) -> rusqlite::Result<Db> {
+    let private = || -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        crate::private::open(path, &mut options)?;
+        for annex in ["-wal", "-shm", "-journal"] {
+            let mut annex_path = path.as_os_str().to_owned();
+            annex_path.push(annex);
+            crate::private::tighten(Path::new(&annex_path), 0o600)?;
+        }
+        Ok(())
+    };
+    private().map_err(|e| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(format!("{} : {e}", path.display())),
+        )
+    })?;
     let mut conn = Connection::open(path)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)",
@@ -43,15 +99,148 @@ pub fn open(path: &Path) -> rusqlite::Result<Db> {
     let host_id = conn.query_row("SELECT value FROM meta WHERE key = 'host_id'", [], |r| {
         r.get(0)
     })?;
-    Ok(Db {
-        _conn: conn,
-        host_id,
-    })
+    Ok(Db { conn, host_id })
 }
 
 impl Db {
     /// Identifiant UUIDv7 de cet hôte, stable d'un démarrage à l'autre.
     pub fn host_id(&self) -> String {
         self.host_id.clone()
+    }
+
+    pub fn terminal_insert(&self, id: &str, cwd: &str, background: bool) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO terminals (id, cwd, background, created_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            (id, cwd, background, now_ms()),
+        )?;
+        Ok(())
+    }
+
+    /// Note la sortie (premier code gardé) : le terminal ne sera plus restauré.
+    pub fn terminal_exited(&self, id: &str, code: Option<i32>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE terminals SET exited_at = ?2, exit_code = ?3 WHERE id = ?1 AND exited_at IS NULL",
+            (id, now_ms(), code),
+        )?;
+        Ok(())
+    }
+
+    /// Terminal sorti relancé (`TerminalRelaunch`) : de nouveau restauré au démarrage, et sa prochaine
+    /// sortie notée.
+    pub fn terminal_relaunched(&self, id: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE terminals SET exited_at = NULL, exit_code = NULL WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// Dossier courant suivi (OSC 7 ou inspection) : un shell relancé après un redémarrage y repart.
+    pub fn terminal_set_cwd(&self, id: &str, cwd: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("UPDATE terminals SET cwd = ?2 WHERE id = ?1", (id, cwd))?;
+        Ok(())
+    }
+
+    /// Dossier courant et repères de l'intégration au shell ; la dernière sortie (texte, troncature,
+    /// code) seulement si `output` : elle ne change qu'au repère D, et pèse jusqu'à 1 Mio.
+    pub fn terminal_save(
+        &self,
+        id: &str,
+        cwd: &str,
+        shell: &ShellState,
+        output: bool,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE terminals SET cwd = ?2, shell_ready = ?3, last_phase = ?4 WHERE id = ?1",
+            (id, cwd, shell.shell_ready, shell.last_phase),
+        )?;
+        if output {
+            self.conn.execute(
+                "UPDATE terminals SET last_output = ?2, last_truncated = ?3, last_exit_code = ?4 \
+                 WHERE id = ?1",
+                (
+                    id,
+                    &shell.last_output,
+                    shell.last_truncated,
+                    shell.last_exit_code,
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn terminal_delete(&self, id: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM terminals WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Tous les terminaux connus, par ordre de création.
+    pub fn terminals(&self) -> rusqlite::Result<Vec<TerminalRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, cwd, background, exited_at IS NOT NULL, shell_ready, last_output, \
+             last_exit_code, last_phase, last_truncated FROM terminals ORDER BY created_at, id",
+        )?;
+        stmt.query_map([], |r| {
+            Ok(TerminalRow {
+                id: r.get(0)?,
+                cwd: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                background: r.get::<_, Option<bool>>(2)?.unwrap_or(false),
+                exited: r.get(3)?,
+                shell: ShellState {
+                    shell_ready: r.get(4)?,
+                    last_output: r.get(5)?,
+                    last_exit_code: r.get(6)?,
+                    last_phase: r.get(7)?,
+                    last_truncated: r.get(8)?,
+                },
+            })
+        })?
+        .collect()
+    }
+
+    /// La connexion elle-même, pour provoquer des erreurs dans les tests.
+    #[cfg(test)]
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Disposition `name` enregistrée et sa version ; `("", 0)` si aucune.
+    pub fn layout_get(&self, name: &str) -> rusqlite::Result<(String, u64)> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT tree, version FROM layouts WHERE name = ?1",
+                [name],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        Ok(row.map_or((String::new(), 0), |(tree, version)| {
+            (tree, u64::try_from(version).unwrap_or(0))
+        }))
+    }
+
+    /// Écrit `tree` sous `name` si `expected` est absente ou égale à la version enregistrée : `Ok(nouvelle
+    /// version)`, +1 ; sinon rien d'écrit, `Err(version enregistrée)`. Lecture et écriture non
+    /// atomiques : l'appelant tient le verrou de la base.
+    pub fn layout_set(
+        &self,
+        name: &str,
+        tree: &str,
+        expected: Option<u64>,
+    ) -> rusqlite::Result<Result<u64, u64>> {
+        let (_, current) = self.layout_get(name)?;
+        if expected.is_some_and(|e| e != current) {
+            return Ok(Err(current));
+        }
+        let next = current + 1;
+        self.conn.execute(
+            "INSERT INTO layouts (name, tree, version) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (name) DO UPDATE SET tree = excluded.tree, version = excluded.version",
+            (name, tree, i64::try_from(next).unwrap_or(i64::MAX)),
+        )?;
+        Ok(Ok(next))
     }
 }

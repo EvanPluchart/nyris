@@ -2,6 +2,7 @@
 
 mod commands;
 mod daemon_state;
+mod floating;
 mod gpui_tokio;
 mod keymap;
 mod menus;
@@ -10,6 +11,10 @@ mod regions;
 mod settings;
 mod settings_window;
 mod shell;
+mod terminal;
+#[cfg(all(test, unix))]
+mod test_support;
+mod workspace;
 
 use std::process::ExitCode;
 
@@ -71,10 +76,14 @@ fn main() -> ExitCode {
             gpui_tokio::init(cx);
             // Thème appliqué avant la fenêtre : pas de première image dans le mauvais mode.
             nyris_ui::init(cx, app_settings.settings.theme, &paths.themes_dir());
+            terminal::theme::watch_themes(paths.terminal_themes_dir(), cx);
+            // Après `watch_themes` : la palette « Externe » s'ajoute aux thèmes déjà posés.
+            terminal::external_palette::watch_external(cx);
             cx.set_global(app_settings);
             // Raccourcis avant les menus : macOS y affiche ceux déjà liés.
             keymap::install_defaults(cx);
             cx.set_global(keymap::KeymapPath(keybindings_path.clone()));
+            cx.set_global(settings::SettingsPath(paths.settings_path()));
             let watching = keymap::watch_keymap(keybindings_path.clone(), cx);
             // Les erreurs du fichier (et l'avertissement de surveillance coupée) attendent la
             // fenêtre pour s'afficher en toast.
@@ -115,6 +124,11 @@ fn main() -> ExitCode {
                     if !watching {
                         keymap::show_watch_off(window, cx);
                     }
+                    // Réglages hors bornes ou invalides : ramenés ou ignorés, l'utilisateur le sait.
+                    let settings = cx.global::<AppSettings>().settings.clone();
+                    settings::show_warnings(&settings, cx);
+                    // Fichiers de thème ignorés, thème choisi inconnu.
+                    terminal::theme::report(cx);
                 }),
                 Err(e) => {
                     tracing::error!("ouverture de la fenêtre : {e:#}");

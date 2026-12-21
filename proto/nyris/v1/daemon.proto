@@ -1,6 +1,8 @@
 syntax = "proto3";
 package nyris.v1;
 
+import "nyris/v1/terminal.proto";
+
 message Envelope {
   oneof kind {
     Hello hello = 1;
@@ -31,18 +33,72 @@ message HelloAck {
   uint32 protocol_version = 1;
   string daemon_version = 2;
   string host_id = 3;
+  // "mux.v1" : connexion multiplexée. Plusieurs requêtes en vol (réponses
+  // routées par `Response.id`, dans n'importe quel ordre), `Event` et
+  // `StreamData` intercalés à tout moment entre les réponses.
+  // "terminal.search.v1" : `TerminalSearch`.
+  // "terminal.probe.v1" : `TerminalProbe`.
   repeated string capabilities = 4;
 }
 enum RejectReason { REJECT_REASON_UNSPECIFIED = 0; REJECT_REASON_BAD_TOKEN = 1; REJECT_REASON_UNSUPPORTED_VERSION = 2; REJECT_REASON_UNSUPPORTED_AUTH = 3; }
 message HelloRejected { RejectReason reason = 1; uint32 daemon_protocol_version = 2; }
 
-message Request { uint64 id = 1; oneof method { GetStatus get_status = 2; Shutdown shutdown = 3; } }
+message Request {
+  uint64 id = 1;
+  oneof method {
+    GetStatus get_status = 2;
+    Shutdown shutdown = 3;
+    TerminalCreate terminal_create = 4;
+    TerminalList terminal_list = 5;
+    TerminalAttach terminal_attach = 6;
+    TerminalInput terminal_input = 7;
+    TerminalResize terminal_resize = 8;
+    TerminalScrollback terminal_scrollback = 9;
+    TerminalKill terminal_kill = 10;
+    TerminalSetClientInfo terminal_set_client_info = 11;
+    TerminalDetach terminal_detach = 12;
+    LayoutGet layout_get = 13;
+    LayoutSet layout_set = 14;
+    TerminalRelaunch terminal_relaunch = 15;
+    TerminalClear terminal_clear = 16;
+    TerminalReset terminal_reset = 17;
+    TerminalLastOutput terminal_last_output = 18;
+    TerminalSearch terminal_search = 19;
+    TerminalProbe terminal_probe = 20;
+  }
+}
 message GetStatus {}
 message Shutdown {}
 
+// Disposition des panneaux (arbre de splits), gardée en base par le démon. Arbre opaque pour lui (JSON
+// défini par l'application) ; `tree_json` vide : aucune disposition enregistrée. `version` : +1 à
+// chaque écriture (0 : jamais écrite). Une disposition par `name`, chacune sa version (`main` : la
+// principale, `floating` : le terminal flottant) ; `name` vide = `main`, ce qu'envoie un ancien client.
+message LayoutGet { string name = 1; }
+// `expected_version` donnée et différente de la version enregistrée : erreur `conflict`, rien d'écrit.
+// Réponse : `Layout` avec la version écrite, sans l'arbre.
+message LayoutSet { string tree_json = 1; optional uint64 expected_version = 2; string name = 3; }
+message Layout { string tree_json = 1; uint64 version = 2; string name = 3; }
+// Diffusé après chaque `LayoutSet` réussi : l'arbre enregistré, `name` jamais vide. Une disposition
+// autre que `main` ne part qu'aux connexions qui annoncent `layout.named.v1` dans `Hello` : un ancien
+// client la prendrait pour la principale.
+message LayoutChanged { string tree_json = 1; uint64 version = 2; string name = 3; }
+
 message Response {
   uint64 id = 1;
-  oneof result { Status status = 2; Empty ok = 3; Error error = 4; }
+  oneof result {
+    Status status = 2;
+    Empty ok = 3;
+    Error error = 4;
+    TerminalCreated terminal_created = 5;
+    Terminals terminals = 6;
+    TerminalAttached terminal_attached = 7;
+    Rows rows = 8;
+    Layout layout = 9;
+    LastOutput last_output = 10;
+    SearchResult search_result = 11;
+    Probe probe = 12;
+  }
 }
 message Empty {}
 message Error { string code = 1; string message = 2; }
@@ -56,8 +112,22 @@ message Status {
   bool pty_host_alive = 6;
 }
 
-message Event { oneof kind { ShuttingDown shutting_down = 1; } }
+message Event {
+  oneof kind {
+    ShuttingDown shutting_down = 1;
+    PtyHostState pty_host_state = 2;
+    TerminalExited terminal_exited = 3;
+    TerminalTitle terminal_title = 4;
+    TerminalBell terminal_bell = 5;
+    TerminalCwd terminal_cwd = 6;
+    TerminalCommand terminal_command = 7;
+    LayoutChanged layout_changed = 8;
+  }
+}
 message ShuttingDown {}
+// Lien du démon au pty-host : envoyé juste après `HelloAck`, puis à chaque
+// changement (le démon s'y attache en arrière-plan).
+message PtyHostState { bool alive = 1; }
 
 message StreamData { uint64 stream_id = 1; uint64 seq = 2; bytes data = 3; }
 

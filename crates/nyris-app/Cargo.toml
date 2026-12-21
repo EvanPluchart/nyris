@@ -20,11 +20,19 @@ nyris-ui.workspace = true
 serde.workspace = true
 # `preserve_order` : la réécriture de keybindings.json garde l'ordre des clés de l'utilisateur.
 serde_json = { workspace = true, features = ["preserve_order"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+# Dossier privé de chaque image collée (`mkdtemp`).
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+# Palette externe (`theme.toml`, `colors.toml` d'Omarchy) ; version déjà dans l'arbre (Cargo.lock).
+toml = "1.2.3"
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+# Cibles des liens analysées comme les navigateurs (WHATWG) ; déjà dans l'arbre via gpui, même version.
+url = "2.5.9"
+uuid.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
+# `test-util` : horloge suspendue (`start_paused`) pour les échéances du lien.
+tokio = { workspace = true, features = ["test-util"] }

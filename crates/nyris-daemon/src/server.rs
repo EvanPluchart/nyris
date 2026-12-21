@@ -3,21 +3,25 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nyris_protocol::v1::{
-    self, Envelope, RejectReason, envelope::Kind, hello::Auth, request::Method, response,
+    self, ClientKind, Envelope, RejectReason, envelope::Kind, hello::Auth, request::Method,
+    response,
 };
-use nyris_protocol::{FrameError, PROTOCOL_VERSION, read_frame, write_frame};
+use nyris_protocol::{FrameError, MAX_FRAME_LEN, PROTOCOL_VERSION, read_frame, write_frame};
+use nyris_runtime::layout::{FLOATING, MAIN};
 use nyris_runtime::{Paths, PathsError, token};
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use prost::Message;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::db;
 use crate::endpoint::{self, PublishError, Stream};
-use crate::pty_host::PtyHost;
+use crate::terminals::{self, Terminals};
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Délai de la poignée de main complète.
@@ -26,6 +30,15 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Délai laissé aux connexions pour se fermer avant d'être interrompues.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Trames en attente d'écriture, par connexion.
+const OUTBOX: usize = 64;
+/// Capacités annoncées dans `HelloAck`.
+const CAPABILITIES: &[&str] = &[
+    "mux.v1",
+    nyris_protocol::CAP_TERMINAL_SEARCH,
+    nyris_protocol::CAP_TERMINAL_PROBE,
+    nyris_protocol::CAP_LAYOUT_NAMED,
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -42,8 +55,6 @@ pub enum DaemonError {
         path: PathBuf,
         source: rusqlite::Error,
     },
-    #[error("lancement du pty-host {} : {source}", path.display())]
-    PtyHost { path: PathBuf, source: io::Error },
 }
 
 /// Étapes de l'arrêt, vues par les connexions.
@@ -64,40 +75,66 @@ struct State {
     token: [u8; 32],
     host_id: String,
     started_at_ms: i64,
-    pty_host: Mutex<PtyHost>,
+    /// Connexion au pty-host établie, tenue par les terminaux.
+    pty_host_alive: watch::Receiver<bool>,
+    terminals: Arc<Terminals>,
+    /// Base : disposition ici, terminaux connus par `Terminals`.
+    db: Arc<Mutex<db::Db>>,
     shutdown: mpsc::Sender<ShutdownRequest>,
+    /// Identifiant de la prochaine connexion acceptée.
+    next_conn_id: AtomicU64,
 }
 
 /// Publie le point d'accès, sert les clients jusqu'à un `Shutdown`, puis
-/// s'arrête dans l'ordre (R6). Le socket n'est jamais supprimé.
+/// s'arrête dans l'ordre (R6). Le socket n'est jamais supprimé, et le
+/// pty-host n'est jamais arrêté : le démon suivant s'y rattache.
 pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError> {
+    run_with(paths, pty_host_bin, |_| {}).await
+}
+
+/// `run`, avec `hold` passé avant la restauration des terminaux (tests).
+pub(crate) async fn run_with(
+    paths: Paths,
+    pty_host_bin: PathBuf,
+    hold: impl FnOnce(&Terminals) + Send + 'static,
+) -> Result<(), DaemonError> {
     let endpoint = paths.endpoint()?;
-    let mut listener = match endpoint::publish(&endpoint, &paths.lock_path()).await {
-        Ok(listener) => listener,
+    let lock = match endpoint::lock(&paths.lock_path()) {
+        Ok(lock) => lock,
         Err(PublishError::AlreadyRunning) => return Err(DaemonError::AlreadyRunning),
         Err(e) => return Err(DaemonError::Publish(e)),
     };
-    // Seul le gagnant de la publication remplace le jeton.
+    // Verrou en main, jeton avant socket : seul ce démon remplace le jeton, et
+    // un client qui se connecte dès la publication ne lit jamais l'ancien.
     let path = paths.token_path();
     let token = token::create(&path).map_err(|source| DaemonError::Token { path, source })?;
+    let mut listener = endpoint::publish_locked(&endpoint, lock)
+        .await
+        .map_err(DaemonError::Publish)?;
     let db = db::open(&paths.db_path).map_err(|source| DaemonError::Db {
         path: paths.db_path.clone(),
         source,
     })?;
-    let pty_host = PtyHost::spawn(&pty_host_bin).map_err(|source| DaemonError::PtyHost {
-        path: pty_host_bin,
-        source,
-    })?;
+    let host_id = db.host_id();
+    let db = Arc::new(Mutex::new(db));
+    // En arrière-plan : ni le démarrage ni `GetStatus` n'attendent le pty-host. Les terminaux connus
+    // sont restaurés (point de reprise et journal) avant la connexion au pty-host.
+    let (alive, pty_host_alive) = watch::channel(false);
+    let (terminals, supervisor) =
+        terminals::start(paths.clone(), pty_host_bin, alive, db.clone(), hold);
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let (shutdown, mut shutdown_requests) = mpsc::channel(1);
     let state = Arc::new(State {
         token,
-        host_id: db.host_id(),
+        host_id,
         started_at_ms,
-        pty_host: Mutex::new(pty_host),
+        pty_host_alive,
+        terminals,
+        db: db.clone(),
         shutdown,
+        next_conn_id: AtomicU64::new(1),
     });
     let (phase, phase_rx) = watch::channel(Phase::Running);
     tracing::info!(pid = std::process::id(), ?endpoint, "démon prêt");
@@ -133,8 +170,12 @@ pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError>
     }
     // 3. `ShuttingDown` aux autres connexions.
     phase.send_replace(Phase::ShuttingDown);
-    // 4. pty-host.
-    state.pty_host.lock().await.stop().await;
+    // 4. Restauration finie (elle écrit en base et sous `terminals_dir()`, et ne s'interrompt pas) :
+    // pas de second démon sur ses fichiers avant. Puis connexion au pty-host fermée ; lui et ses PTY
+    // continuent.
+    state.terminals.wait_restored().await;
+    supervisor.abort();
+    let _ = supervisor.await;
     // 5. Base.
     drop(db);
     // 6. Écoute fermée et verrou de vie rendu ; le socket reste en place.
@@ -166,31 +207,34 @@ async fn connection(
             Ok(Ok(accepted)) => accepted,
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "poignée de main : trame invalide");
-                false
+                None
             }
             Err(_) => {
                 tracing::debug!("pas de Hello dans le délai");
-                false
+                None
             }
         },
-        () = closed(&mut phase) => false,
+        () = closed(&mut phase) => None,
     };
-    if accepted {
-        serve(&mut stream, &state, &mut phase).await;
+    if let Some((kind, named)) = accepted {
+        serve(stream, state, phase, kind, named).await;
     }
 }
 
-/// `Ok(true)` si le client est accepté ; sinon la connexion se ferme.
-async fn handshake(stream: &mut Box<dyn Stream>, state: &State) -> Result<bool, FrameError> {
+/// Genre du client s'il est accepté, et s'il annonce `CAP_LAYOUT_NAMED` ; sinon la connexion se ferme.
+async fn handshake(
+    stream: &mut Box<dyn Stream>,
+    state: &State,
+) -> Result<Option<(ClientKind, bool)>, FrameError> {
     let hello = match read_frame::<_, Envelope>(stream).await? {
         Some(Envelope {
             kind: Some(Kind::Hello(hello)),
         }) => hello,
         // EOF immédiat : une sonde (sous Windows, elle prend une instance du tube).
-        None => return Ok(false),
+        None => return Ok(None),
         Some(_) => {
             tracing::debug!("première trame autre que Hello");
-            return Ok(false);
+            return Ok(None);
         }
     };
     let rejected = if hello.protocol_version != PROTOCOL_VERSION {
@@ -207,7 +251,7 @@ async fn handshake(stream: &mut Box<dyn Stream>, state: &State) -> Result<bool, 
             protocol_version: PROTOCOL_VERSION,
             daemon_version: DAEMON_VERSION.into(),
             host_id: state.host_id.clone(),
-            capabilities: vec![],
+            capabilities: CAPABILITIES.iter().map(|&c| c.into()).collect(),
         }),
         Some(reason) => {
             tracing::info!(?reason, version = hello.protocol_version, "client refusé");
@@ -218,87 +262,425 @@ async fn handshake(stream: &mut Box<dyn Stream>, state: &State) -> Result<bool, 
         }
     };
     write_frame(stream, &Envelope { kind: Some(reply) }).await?;
-    Ok(rejected.is_none())
+    Ok(rejected.is_none().then(|| {
+        let kind = ClientKind::try_from(hello.client_kind).unwrap_or(ClientKind::Unspecified);
+        let named = hello
+            .capabilities
+            .iter()
+            .any(|c| c == nyris_protocol::CAP_LAYOUT_NAMED);
+        (kind, named)
+    }))
 }
 
-/// Requêtes d'un client accepté, jusqu'à son départ ou l'arrêt du démon.
-async fn serve(stream: &mut Box<dyn Stream>, state: &State, phase: &mut watch::Receiver<Phase>) {
-    let notify = loop {
-        let frame = tokio::select! {
-            biased;
-            // R14 : la lecture en cours est abandonnée, on ne relit plus.
-            _ = phase.wait_for(|p| *p != Phase::Running) => break true,
-            frame = read_frame::<_, Envelope>(stream) => frame,
-        };
-        let request = match frame {
-            Ok(Some(Envelope {
-                kind: Some(Kind::Request(request)),
-            })) => request,
-            Ok(None) => return,
-            Ok(Some(_)) => {
-                tracing::warn!("trame inattendue, connexion fermée");
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "trame invalide, connexion fermée");
-                return;
-            }
-        };
-        let result = match request.method {
-            Some(Method::GetStatus(_)) => response::Result::Status(status(state).await),
-            Some(Method::Shutdown(_)) => {
-                shutdown(stream, state, request.id).await;
+/// Accès d'une connexion pour lui pousser réponses, événements et flux : tout
+/// passe par la tâche écrivain, dans l'ordre d'envoi.
+#[derive(Clone)]
+pub(crate) struct ConnHandle {
+    pub(crate) tx: mpsc::Sender<Envelope>,
+    pub(crate) id: u64,
+    pub(crate) kind: ClientKind,
+}
+
+/// Un client accepté : une lectrice (ici), une tâche par requête, un écrivain
+/// alimenté par un canal unique. Jusqu'au départ du client ou l'arrêt du démon.
+async fn serve(
+    stream: Box<dyn Stream>,
+    state: Arc<State>,
+    mut phase: watch::Receiver<Phase>,
+    kind: ClientKind,
+    named: bool,
+) {
+    let (mut reader, writer) = tokio::io::split(stream);
+    let (tx, rx) = mpsc::channel(OUTBOX);
+    let conn = ConnHandle {
+        tx,
+        id: state.next_conn_id.fetch_add(1, Ordering::Relaxed),
+        kind,
+    };
+    tokio::spawn(push_pty_host_state(
+        conn.clone(),
+        state.pty_host_alive.clone(),
+    ));
+    tokio::spawn(push_events(
+        conn.clone(),
+        state.terminals.events(),
+        state.terminals.clone(),
+        named,
+    ));
+    let conn_id = conn.id;
+    let terminals = state.terminals.clone();
+    let (read_done, read_done_rx) = oneshot::channel::<()>();
+    let read = async move {
+        // Lâchées à la sortie : les requêtes en cours sont interrompues.
+        let mut requests = JoinSet::new();
+        let notify = loop {
+            let frame = tokio::select! {
+                biased;
+                // R14 : la lecture en cours est abandonnée, on ne relit plus.
+                _ = phase.wait_for(|p| *p != Phase::Running) => break true,
+                frame = read_frame::<_, Envelope>(&mut reader) => frame,
+            };
+            while requests.try_join_next().is_some() {}
+            let request = match frame {
+                Ok(Some(Envelope {
+                    kind: Some(Kind::Request(request)),
+                })) => request,
+                Ok(None) => break false,
+                Ok(Some(_)) => {
+                    tracing::warn!(conn = conn.id, "trame inattendue, connexion fermée");
+                    break false;
+                }
+                Err(e) => {
+                    tracing::warn!(conn = conn.id, error = %e, "trame invalide, connexion fermée");
+                    break false;
+                }
+            };
+            if let Some(Method::Shutdown(_)) = request.method {
+                // Ni `ShuttingDown` ni autre requête pour le demandeur : `Ok`, puis EOF.
+                shutdown(&conn, &state, request.id).await;
+                closed(&mut phase).await;
                 break false;
             }
-            None => response::Result::Error(v1::Error {
-                code: "unknown_method".into(),
-                message: "méthode inconnue".into(),
-            }),
+            // Place de la réponse prise avant de lancer la requête : au plus
+            // `OUTBOX` requêtes en vol, et un client qui ne lit plus cesse
+            // d'être lu (contre-pression). Écrivain parti : fin de la lecture.
+            let permit = tokio::select! {
+                biased;
+                _ = phase.wait_for(|p| *p != Phase::Running) => break true,
+                permit = conn.tx.clone().reserve_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => break false,
+                },
+            };
+            // Frappe et taille partent dans l'ordre des requêtes de la connexion.
+            match request.method {
+                Some(Method::TerminalInput(input)) => {
+                    state.terminals.input(&conn, request.id, input, permit);
+                }
+                Some(Method::TerminalResize(resize)) => {
+                    state.terminals.resize(&conn, request.id, resize, permit);
+                }
+                _ => {
+                    requests.spawn(handle(request, state.clone(), conn.clone(), permit));
+                }
+            }
         };
-        if let Err(e) = write_frame(stream, &response(request.id, result)).await {
-            tracing::debug!(error = %e, "réponse non remise, connexion fermée");
+        if notify {
+            let event = Envelope {
+                kind: Some(Kind::Event(v1::Event {
+                    kind: Some(v1::event::Kind::ShuttingDown(v1::ShuttingDown {})),
+                })),
+            };
+            let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, conn.tx.send(event)).await;
+            // EOF seulement une fois l'écoute fermée et le verrou rendu (R6).
+            closed(&mut phase).await;
+        }
+        drop(read_done);
+    };
+    tokio::join!(read, write_loop(writer, rx, read_done_rx));
+    terminals.disconnected(conn_id);
+}
+
+/// Relaie au client les événements des terminaux, jusqu'à la fermeture de la connexion. N'attend
+/// que la file de cette connexion ; un client trop lent perd des événements (`Lagged`), sauf les
+/// sorties : renvoyées alors pour chaque terminal sorti encore connu (le client les reçoit au plus
+/// deux fois, sans effet la seconde). Sans `named` (client qui n'annonce pas `CAP_LAYOUT_NAMED`),
+/// seuls les `LayoutChanged` de `main` partent : il prendrait les autres pour la principale.
+pub(crate) async fn push_events(
+    conn: ConnHandle,
+    mut events: broadcast::Receiver<v1::Event>,
+    terminals: Arc<Terminals>,
+    named: bool,
+) {
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => event,
+            () = conn.tx.closed() => return,
+        };
+        let event = match event {
+            Ok(event) => event,
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!(conn = conn.id, n, "événements de terminal perdus");
+                for event in terminals.exits() {
+                    let envelope = Envelope {
+                        kind: Some(Kind::Event(event)),
+                    };
+                    if conn.tx.send(envelope).await.is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        if let Some(v1::event::Kind::LayoutChanged(l)) = &event.kind
+            && !named
+            && l.name != MAIN
+        {
+            continue;
+        }
+        let envelope = Envelope {
+            kind: Some(Kind::Event(event)),
+        };
+        if conn.tx.send(envelope).await.is_err() {
             return;
         }
-    };
-    if notify {
+    }
+}
+
+/// Pousse `PtyHostState` au client : l'état courant juste après `HelloAck`,
+/// puis chaque changement, jusqu'à la fermeture de la connexion.
+async fn push_pty_host_state(conn: ConnHandle, mut alive: watch::Receiver<bool>) {
+    loop {
+        let state = v1::PtyHostState {
+            alive: *alive.borrow_and_update(),
+        };
         let event = Envelope {
             kind: Some(Kind::Event(v1::Event {
-                kind: Some(v1::event::Kind::ShuttingDown(v1::ShuttingDown {})),
+                kind: Some(v1::event::Kind::PtyHostState(state)),
             })),
         };
-        let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, write_frame(stream, &event)).await;
+        if conn.tx.send(event).await.is_err() {
+            return;
+        }
+        tokio::select! {
+            changed = alive.changed() => if changed.is_err() { return },
+            () = conn.tx.closed() => return,
+        }
     }
-    // EOF seulement une fois l'écoute fermée et le verrou rendu (R6).
-    closed(phase).await;
+}
+
+/// Écrit les trames de la connexion. Une fois la lectrice partie, envoie ce
+/// qui reste en file (en `SHUTDOWN_WRITE_TIMEOUT` au plus) puis ferme.
+async fn write_loop<W>(
+    mut w: W,
+    mut rx: mpsc::Receiver<Envelope>,
+    mut read_done: oneshot::Receiver<()>,
+) where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        // L'écriture se fait hors du `select!` : jamais abandonnée en pleine trame.
+        let envelope = tokio::select! {
+            _ = &mut read_done => break,
+            envelope = rx.recv() => envelope,
+        };
+        let Some(envelope) = envelope else { return };
+        let Some(envelope) = fit(envelope) else {
+            continue;
+        };
+        if let Err(e) = write_frame(&mut w, &envelope).await {
+            tracing::debug!(error = %e, "trame non remise, connexion fermée");
+            return;
+        }
+    }
+    // Plus d'envoi accepté : les détenteurs d'un `ConnHandle` le voient fermé.
+    rx.close();
+    let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, async {
+        while let Some(envelope) = rx.recv().await {
+            let Some(envelope) = fit(envelope) else {
+                continue;
+            };
+            if write_frame(&mut w, &envelope).await.is_err() {
+                return;
+            }
+        }
+    })
+    .await;
+}
+
+/// Une trame trop grosse ne coupe jamais la connexion : une réponse devient une erreur, le reste
+/// est jeté (un flux voit alors un trou de séquence, et son client se réattache).
+fn fit(envelope: Envelope) -> Option<Envelope> {
+    if envelope.encoded_len() <= MAX_FRAME_LEN {
+        return Some(envelope);
+    }
+    tracing::warn!(
+        len = envelope.encoded_len(),
+        "trame trop grosse, non envoyée"
+    );
+    match envelope.kind {
+        Some(Kind::Response(r)) => Some(response(
+            r.id,
+            response::Result::Error(v1::Error {
+                code: "too_large".into(),
+                message: "réponse trop grosse".into(),
+            }),
+        )),
+        _ => None,
+    }
+}
+
+fn lock_db(db: &Mutex<db::Db>) -> std::sync::MutexGuard<'_, db::Db> {
+    // Aucune section critique ne panique ; un poison ne laisse rien d'incohérent.
+    db.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Nom canonique d'une disposition : vide (ancien client) = `main` ; `layout.named.v1` ne connaît
+/// que `main` et `floating`, un autre nom est refusé (`invalid_name`) au lieu d'ajouter une ligne.
+fn layout_name(name: String) -> Result<String, v1::Error> {
+    match name.as_str() {
+        "" => Ok(MAIN.into()),
+        MAIN | FLOATING => Ok(name),
+        _ => Err(v1::Error {
+            code: "invalid_name".into(),
+            message: format!("disposition inconnue : {name}"),
+        }),
+    }
+}
+
+fn db_error(e: rusqlite::Error) -> v1::Error {
+    v1::Error {
+        code: "db".into(),
+        message: e.to_string(),
+    }
+}
+
+/// Une requête, traitée dans sa propre tâche.
+async fn handle(
+    request: v1::Request,
+    state: Arc<State>,
+    conn: ConnHandle,
+    permit: mpsc::OwnedPermit<Envelope>,
+) {
+    use response::Result::{Error, Ok as Done};
+    let terminals = &state.terminals;
+    let ok = |r: Result<(), v1::Error>| r.map_or_else(Error, |()| Done(v1::Empty {}));
+    // Après la restauration, comme les requêtes de terminaux qui l'attendent dans `terminals`.
+    if let Some(Method::LayoutGet(_) | Method::LayoutSet(_) | Method::TerminalRelaunch(_)) =
+        request.method
+    {
+        terminals.wait_restored().await;
+    }
+    let result = match request.method {
+        Some(Method::GetStatus(_)) => response::Result::Status(status(&state)),
+        Some(Method::TerminalCreate(create)) => terminals
+            .create(create)
+            .await
+            .map_or_else(Error, |terminal_id| {
+                response::Result::TerminalCreated(v1::TerminalCreated { terminal_id })
+            }),
+        Some(Method::TerminalList(_)) => response::Result::Terminals(v1::Terminals {
+            items: terminals.list().await,
+        }),
+        Some(Method::TerminalAttach(attach)) => terminals
+            .attach(&conn, attach)
+            .await
+            .map_or_else(Error, |stream_id| {
+                response::Result::TerminalAttached(v1::TerminalAttached { stream_id })
+            }),
+        Some(Method::TerminalScrollback(scrollback)) => terminals
+            .scrollback(scrollback)
+            .await
+            .map_or_else(Error, response::Result::Rows),
+        Some(Method::TerminalSearch(search)) => terminals
+            .search(search)
+            .await
+            .map_or_else(Error, response::Result::SearchResult),
+        Some(Method::TerminalProbe(probe)) => terminals
+            .probe(&probe.terminal_id)
+            .await
+            .map_or_else(Error, |state| {
+                response::Result::Probe(v1::Probe {
+                    state: state.into(),
+                })
+            }),
+        Some(Method::TerminalKill(kill)) => ok(terminals.kill(kill).await),
+        Some(Method::TerminalSetClientInfo(info)) => {
+            terminals.set_client_info(&conn, info);
+            Done(v1::Empty {})
+        }
+        Some(Method::TerminalDetach(detach)) => {
+            terminals.detach(&conn, detach);
+            Done(v1::Empty {})
+        }
+        Some(Method::LayoutGet(get)) => match layout_name(get.name) {
+            Err(e) => Error(e),
+            Ok(name) => match lock_db(&state.db).layout_get(&name) {
+                Ok((tree_json, version)) => response::Result::Layout(v1::Layout {
+                    tree_json,
+                    version,
+                    name,
+                }),
+                Err(e) => Error(db_error(e)),
+            },
+        },
+        Some(Method::LayoutSet(set)) => match layout_name(set.name) {
+            Err(e) => Error(e),
+            // Verrou gardé jusqu'à la diffusion : version vérifiée et écrite d'un tenant, et les
+            // `LayoutChanged` partent dans l'ordre des écritures.
+            Ok(name) => {
+                let db = lock_db(&state.db);
+                let result = match db.layout_set(&name, &set.tree_json, set.expected_version) {
+                    Ok(Ok(version)) => {
+                        let changed = v1::LayoutChanged {
+                            tree_json: set.tree_json,
+                            version,
+                            name: name.clone(),
+                        };
+                        terminals.publish(v1::event::Kind::LayoutChanged(changed));
+                        // Arbre déjà connu de l'écrivain : la version seule.
+                        response::Result::Layout(v1::Layout {
+                            tree_json: String::new(),
+                            version,
+                            name,
+                        })
+                    }
+                    Ok(Err(_)) => Error(v1::Error {
+                        code: "conflict".into(),
+                        message: "disposition modifiée entre-temps".into(),
+                    }),
+                    Err(e) => Error(db_error(e)),
+                };
+                drop(db);
+                result
+            }
+        },
+        Some(Method::TerminalRelaunch(r)) => ok(terminals.relaunch(&r.terminal_id)),
+        Some(Method::TerminalClear(c)) => ok(terminals.clear(&c.terminal_id)),
+        Some(Method::TerminalReset(r)) => ok(terminals.reset(&r.terminal_id)),
+        Some(Method::TerminalLastOutput(r)) => terminals
+            .last_output(&r.terminal_id)
+            .map_or_else(Error, response::Result::LastOutput),
+        // Traités par `serve` avant d'arriver ici.
+        Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
+            response::Result::Error(v1::Error {
+                code: "unknown_method".into(),
+                message: "méthode inconnue".into(),
+            })
+        }
+    };
+    permit.send(response(request.id, result));
 }
 
 /// Demande l'arrêt à `run` et répond `Ok` une fois l'écoute arrêtée. Si un
 /// arrêt est déjà en cours, répond `Ok` aussitôt.
-async fn shutdown(stream: &mut Box<dyn Stream>, state: &State, id: u64) {
+async fn shutdown(conn: &ConnHandle, state: &State, id: u64) {
     let (request, accepted) = oneshot::channel();
     let sent = match state.shutdown.send(request).await {
         Ok(()) => accepted.await.ok(),
         Err(_) => None,
     };
     let ok = response(id, response::Result::Ok(v1::Empty {}));
-    let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, write_frame(stream, &ok)).await;
+    // `Ok` en file : l'écrivain le remet avant l'EOF, qui attend la phase `Closed`.
+    let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, conn.tx.send(ok)).await;
     if let Some(sent) = sent {
         let _ = sent.send(());
     }
 }
 
-async fn status(state: &State) -> v1::Status {
+fn status(state: &State) -> v1::Status {
     v1::Status {
         daemon_version: DAEMON_VERSION.into(),
         protocol_version: PROTOCOL_VERSION,
         pid: std::process::id(),
         host_id: state.host_id.clone(),
         started_at_ms: state.started_at_ms,
-        pty_host_alive: state.pty_host.lock().await.alive().await,
+        pty_host_alive: *state.pty_host_alive.borrow(),
     }
 }
 
-fn response(id: u64, result: response::Result) -> Envelope {
+pub(crate) fn response(id: u64, result: response::Result) -> Envelope {
     Envelope {
         kind: Some(Kind::Response(v1::Response {
             id,
@@ -310,4 +692,43 @@ fn response(id: u64, result: response::Result) -> Envelope {
 /// Attend la phase `Closed` (ou la fin de `run`).
 async fn closed(phase: &mut watch::Receiver<Phase>) {
     let _ = phase.wait_for(|p| *p == Phase::Closed).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_envelopes_never_reach_the_socket() {
+        let huge = vec![0u8; MAX_FRAME_LEN + 1];
+        let rows = v1::Rows {
+            rows: vec![v1::Row {
+                runs: vec![v1::StyleRun {
+                    widths: huge.clone(),
+                    ..Default::default()
+                }],
+                wrapped: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let too_big = response(7, response::Result::Rows(rows));
+        match fit(too_big).and_then(|e| e.kind) {
+            Some(Kind::Response(v1::Response {
+                id: 7,
+                result: Some(response::Result::Error(e)),
+            })) => assert_eq!(e.code, "too_large"),
+            other => panic!("erreur attendue : {other:?}"),
+        }
+        let stream = Envelope {
+            kind: Some(Kind::StreamData(v1::StreamData {
+                stream_id: 1,
+                seq: 0,
+                data: huge,
+            })),
+        };
+        assert!(fit(stream).is_none());
+        let small = response(1, response::Result::Ok(v1::Empty {}));
+        assert_eq!(fit(small.clone()), Some(small));
+    }
 }

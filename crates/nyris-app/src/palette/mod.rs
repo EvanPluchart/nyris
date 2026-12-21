@@ -103,7 +103,7 @@ mod tests {
 
     use super::*;
     use crate::commands::{OpenPalette, OpenSettings, ThemeDark};
-    use crate::keymap::{install_defaults, load_keymap};
+    use crate::keymap::{app_key, install_defaults, load_keymap};
     use crate::menus::AppSettings;
     use crate::settings::Settings;
 
@@ -168,7 +168,7 @@ mod tests {
     #[gpui::test]
     fn palette_dispatches_to_app_view(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx, None);
-        cx.simulate_keystrokes("secondary-k");
+        cx.simulate_keystrokes(&app_key("k"));
         frame(cx);
         cx.simulate_input("reglages");
         frame(cx);
@@ -181,7 +181,7 @@ mod tests {
     #[gpui::test]
     fn escape_restores_focus(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx, None);
-        cx.simulate_keystrokes("secondary-k");
+        cx.simulate_keystrokes(&app_key("k"));
         frame(cx);
         let focus = cx.update(|_, cx| workspace.read(cx).focus.clone());
         cx.update(|window, _| assert!(!focus.is_focused(window), "palette non ouverte"));
@@ -194,7 +194,7 @@ mod tests {
     #[gpui::test]
     fn arrows_then_enter_run_the_selected_row(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx, None);
-        cx.simulate_keystrokes("secondary-k");
+        cx.simulate_keystrokes(&app_key("k"));
         frame(cx);
         cx.simulate_keystrokes("down down up enter");
         frame(cx);
@@ -207,7 +207,7 @@ mod tests {
         let (_, cx) = setup(cx, None);
         cx.cx.update(crate::menus::init);
         cx.update(|window, _| window.activate_window());
-        cx.simulate_keystrokes("secondary-k");
+        cx.simulate_keystrokes(&app_key("k"));
         frame(cx);
         cx.simulate_input("fermer la fenetre");
         frame(cx);
@@ -216,7 +216,7 @@ mod tests {
         assert_eq!(cx.cx.update(|cx| cx.windows().len()), 0);
     }
 
-    /// Installation neuve : la ligne « Ouvrir la palette » montre ⌘K (`secondary-k`), pas l'autre
+    /// Installation neuve : la ligne « Ouvrir la palette » montre ⌘K (Ctrl+Maj+K hors macOS), pas l'autre
     /// défaut `secondary-shift-p` : le dernier lié a la priorité.
     #[gpui::test]
     fn palette_row_shows_cmd_k_on_a_fresh_install(cx: &mut TestAppContext) {
@@ -224,7 +224,7 @@ mod tests {
         cx.update(|window, cx| {
             let focus = workspace.read(cx).focus.clone();
             let os = cx.platform_info().os;
-            let expected = Keystroke::parse_with_os("secondary-k", os)
+            let expected = Keystroke::parse_with_os(&app_key("k"), os)
                 .unwrap()
                 .display(os)
                 .to_string();
@@ -243,7 +243,7 @@ mod tests {
                 r#"[{"context":"Workspace","bindings":{"cmd-j":"nyris::OpenSettings","cmd-g cmd-t":"nyris::ThemeDark"}}]"#,
             ),
         );
-        cx.simulate_keystrokes("secondary-k");
+        cx.simulate_keystrokes(&app_key("k"));
         frame(cx);
         cx.update(|window, cx| {
             let focus = workspace.read(cx).focus.clone();

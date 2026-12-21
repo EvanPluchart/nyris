@@ -16,6 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, Selectable as _, TitleBar, h_flex, v
 use crate::keymap::KeymapPath;
 use crate::keymap::edit::ensure_file;
 use crate::menus::{AppSettings, show_toast};
+use crate::settings::SettingsPath;
 use keybindings::KeybindingsEditor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,13 +92,29 @@ pub fn open_keymap_file(cx: &mut App) {
     let Some(path) = cx.try_global::<KeymapPath>().map(|p| p.0.clone()) else {
         return;
     };
-    match ensure_file(&path) {
-        Ok(()) => cx.open_with_system(&path),
+    open_file(&path, b"[]\n", "keybindings.json introuvable", cx);
+}
+
+/// `settings.json` dans l'éditeur du système, créé avec `{}` s'il manque (entrée « modifier les
+/// réglages » des commandes rapides). Chemin de `SettingsPath` : `AppSettings.path` vaut `None`
+/// justement quand le fichier est invalide, et c'est alors qu'il faut l'ouvrir. Différé : appelé
+/// depuis un clic, pendant la mise à jour d'une vue.
+pub fn open_settings_file(cx: &mut App) {
+    cx.defer(|cx| {
+        let Some(path) = cx.try_global::<SettingsPath>().map(|p| p.0.clone()) else {
+            return;
+        };
+        open_file(&path, b"{}\n", "settings.json introuvable", cx);
+    });
+}
+
+fn open_file(path: &std::path::Path, initial: &[u8], failed: &'static str, cx: &mut App) {
+    match ensure_file(path, initial) {
+        Ok(()) => cx.open_with_system(path),
         Err(e) => {
             tracing::error!("création de {} : {e}", path.display());
             show_toast(
-                Notification::error(format!("{} : {e}", path.display()))
-                    .title("keybindings.json introuvable"),
+                Notification::error(format!("{} : {e}", path.display())).title(failed),
                 cx,
             );
         }

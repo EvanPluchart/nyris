@@ -212,9 +212,9 @@ pub fn disable_binding(
     set_binding(doc, context, keys, None)
 }
 
-/// Crée `path` avec `[]` s'il n'existe pas (un éditeur du système ouvre mal un fichier absent).
-/// Un fichier présent n'est jamais touché, même invalide.
-pub fn ensure_file(path: &Path) -> io::Result<()> {
+/// Crée `path` avec `initial` s'il n'existe pas (un éditeur du système ouvre mal un fichier
+/// absent). Un fichier présent n'est jamais touché, même invalide.
+pub fn ensure_file(path: &Path, initial: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -223,7 +223,7 @@ pub fn ensure_file(path: &Path) -> io::Result<()> {
         .create_new(true)
         .open(path)
     {
-        Ok(mut file) => io::Write::write_all(&mut file, b"[]\n"),
+        Ok(mut file) => io::Write::write_all(&mut file, initial),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
     }
@@ -246,10 +246,10 @@ mod tests {
     fn ensure_file_creates_empty_array_and_keeps_existing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sous-dossier").join("keybindings.json");
-        ensure_file(&path).unwrap();
+        ensure_file(&path, b"[]\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]\n");
         std::fs::write(&path, "{ invalide").unwrap();
-        ensure_file(&path).unwrap();
+        ensure_file(&path, b"[]\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ invalide");
     }
 

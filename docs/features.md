@@ -73,7 +73,7 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 
 ### T3Code : personnalisation et accessibilité
 
-- [~] Theme engine: custom palettes, custom CSS, background image, VS Code themes imported from OpenVSX, "ask an agent to make a theme", publish a theme — t3:apps/web/src/openVsxThemes.ts — en J1 : thèmes utilisateur JSON rechargés à chaud ; OpenVSX → J2, thème par agent → J8, publication et image de fond → J14 (spec J1 §8)
+- [~] Theme engine: custom palettes, custom CSS, background image, VS Code themes imported from OpenVSX, "ask an agent to make a theme", publish a theme — t3:apps/web/src/openVsxThemes.ts — en J1 : thèmes utilisateur JSON rechargés à chaud ; OpenVSX → J2 puis J14 (spec J2 §8), thème par agent → J8, publication et image de fond → J14 (spec J1 §8)
 - [~] Custom frontends: point the desktop app at a worktree's dev UI or your own fork build and hot-reload agent UI edits live — t3:docs/user/custom-frontends.md — sans objet pour une app native (spec J1 §8)
 - [x] Full keyboard workspace navigation (F6 cycles regions, sidebar and settings by keyboard) — t3:docs/user/keyboard-focus.md
 - [x] `keybindings.json` with VS Code-style `when` conditions — t3:apps/server/src/keybindings.ts [maybe-in-orca]
@@ -82,41 +82,46 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 
 ### Reporté de J1 (spec J1 §8)
 
-- [ ] Thèmes VS Code importés d'OpenVSX (palette du terminal et coloration)
+- [~] Thèmes VS Code importés d'OpenVSX (palette du terminal et coloration) — déplacé en J14 (réglages et thèmes) : il faut un client réseau, un lecteur d'archives `.vsix` et la conversion des thèmes VS Code (JSON avec commentaires) ; en J2c2, imports Ghostty / Kitty / Warp et fichiers de thème (spec J2 §8)
 
 **Condition de reprise** : fermer, mettre à jour ou relancer l'app ne coupe aucun terminal ; en rouvrant, chaque terminal est là, sortie comprise.
 
 ### Orca : terminaux
 
-- [ ] xterm-class terminal with GPU acceleration, ligatures, fonts, weight, line height, padding, cursor style/blink — orca:src/renderer/src/components/terminal-pane
-- [ ] Persistent terminal daemon: sessions survive app quit/update, live daemon handover — orca:src/main/daemon
-- [ ] Native Rust PTY host (`orca-terminal-host`) owning PTYs across daemon upgrades — orca:native/orca-terminal-host
-- [ ] PTY process retirement / descendant cleanup, running terminal limit per computer — orca:src/main/pty
-- [ ] Shell-ready detection and environment injection for local PTYs — orca:src/main/providers
-- [ ] Default shell + args; Windows PowerShell/cmd/WSL shell choice; Windows administrator mode — orca:src/main/windows [platform]
-- [ ] ConPTY fallback, Windows job objects, process tree — orca:src/main/windows [platform]
-- [ ] Split panes (horizontal/vertical), pane titles, active/inactive pane opacity, focus follows mouse — orca:src/renderer/src/components/terminal-pane
-- [ ] Scrollback, search in terminal, copy terminal context, reset terminal — orca:src/renderer/src/components/terminal-pane
-- [ ] Link detection with link-action popover, click/middle-click behaviour, open in Orca browser or system — orca:src/renderer/src/components/link-actions
-- [ ] OSC 52 clipboard writes for TUIs (also over SSH), copy-on-select, right-click paste, primary-selection middle-click paste — orca:src/renderer/src/components/terminal-pane
-- [ ] Inline images (sixel/iTerm/kitty), dropped/pasted images become file paths — orca:src/renderer/src/components/terminal-pane
-- [ ] Kitty keyboard protocol, macOS Option-as-Alt, JIS Yen→backslash, native key bindings — orca:src/renderer/src/components/terminal-pane
-- [ ] Terminal themes, separate light theme, minimum contrast ratio, bold-in-bright — orca:src/renderer/src/components/terminal-pane
-- [ ] Import Ghostty config/themes — orca:src/main/ghostty
-- [ ] Import Kitty config/themes — orca:src/main/kitty
-- [ ] Import Warp YAML themes (auto-discover folder) — orca:src/main/warp-themes
-- [ ] Terminal config import preview (choose file, preview settings changes) — orca:src/main/terminal-config-import
-- [ ] External palette watcher (follow OS/terminal palette changes) — orca:src/main/theme
-- [ ] Quick Commands: saved terminal commands and agent-prompt presets, global or per project, synced to mobile — orca:src/renderer/src/components/terminal-quick-commands
-- [ ] Floating terminal / Floating Workspace (global terminal, browser, markdown tabs not tied to a repo) — orca:src/renderer/src/components/floating-terminal
-- [ ] Shell history scoped per worktree — orca:src/renderer/src/components/terminal-pane
-- [ ] Hidden-terminal parking (save memory from inactive tabs), hidden output replay — orca:src/renderer/src/components/terminal-pane
-- [ ] Standalone terminal window — orca:src/renderer/src/components/standalone-terminal
-- [ ] Terminal process caps on Linux servers (process ceiling, memory/swap max) — orca:src/main/server [platform]
-- [ ] Close-terminal-with-running-process confirmation; quit and stop all sessions dialog — orca:src/renderer/src/components/terminal-pane
-- [ ] Wayland/X11 clipboard helper — orca:native/wayland-clipboard [platform]
+- [~] xterm-class terminal with GPU acceleration, ligatures, fonts, weight, line height, padding, cursor style/blink — orca:src/renderer/src/components/terminal-pane — J2b, sans ligatures (un glyphe calé par cellule ; ligatures → backlog après J2, spec J2 §8) ; lecteur d'écran : texte visible et ligne du curseur
+- [~] Ligatures — orca:src/renderer/src/components/terminal-pane — déplacé en backlog après J2, si demandé : J2b peint un glyphe calé par cellule (spec J2 §8)
+- [x] Persistent terminal daemon: sessions survive app quit/update, live daemon handover — orca:src/main/daemon
+- [x] Native Rust PTY host (`orca-terminal-host`) owning PTYs across daemon upgrades — orca:native/orca-terminal-host
+- [x] PTY process retirement / descendant cleanup, running terminal limit per computer — orca:src/main/pty — J2c2 : plafond de terminaux d'Orca (moitié de la limite de PTY du système, 4096 au plus, 256 si elle est illisible), `terminal.max_terminals` pour le changer, jamais appliqué à la restauration ni à la relance ; fermeture d'un terminal : SIGHUP, 2 s, puis SIGKILL aux descendants de même identité (pid et départ) des groupes du shell et du premier plan, une tâche `nohup` d'arrière-plan survit ; sous Windows, un job par terminal : à la sortie du shell comme à la fermeture du terminal, il est relâché et ce que le shell a lancé hors de sa console (`start notepad`, `code .`) survit, comme `nohup` ; seule la mort du pty-host, shell vivant, tue tout le job
+- [x] Shell-ready detection and environment injection for local PTYs — orca:src/main/providers — `/bin/sh` sans intégration : `exit` nu sort avec le dernier statut, le bandeau le montre et Entrée relance
+- [~] Default shell + args; Windows PowerShell/cmd/WSL shell choice; Windows administrator mode — orca:src/main/windows [platform] — J2c2, dans `settings.json` (fenêtre de réglages en J14) : `terminal.shell` et `terminal.shell_args` (sans `shell_args`, un shell réglé reçoit `-l` sous Unix, shell de connexion comme le défaut ; avec `shell_args`, bash et PowerShell restent sans intégration, leur argv tel quel ; zsh et fish la gardent, par l'environnement seulement), `terminal.windows_shell` (PowerShell par défaut, version 7 si présente ; `cmd` ; `wsl` avec `terminal.wsl_distro`) ; shell introuvable, ou script `.cmd` / `.bat` qu'un pty-host plus ancien ne lance pas : shell par défaut et un avis dans le terminal ; réglage invalide (`terminal.windows_shell` inconnu, `terminal.shell_args` ou `terminal.max_terminals` du mauvais type) : ignoré, nommé dans un avis du terminal ; scripts `.cmd` / `.bat` lancés par `cmd.exe /d /s /v:off /c`, `"` et `%` refusés plutôt que mal cités ; mode administrateur → J14 : il faut un lanceur élevé signé et un second pty-host élevé, donc l'empaquetage (spec J2 §8)
+- [~] ConPTY fallback, Windows job objects, process tree — orca:src/main/windows [platform] — J2c2 : un job object par terminal (sortie du job permise sauf pour les shells msys / cygwin), fermer le terminal relâche le job puis ferme le shell et sa console : les programmes console (`npm run dev`) reçoivent `CTRL_CLOSE_EVENT` et s'arrêtent, comme dans Windows Terminal, ceux lancés hors de la console (`start notepad`, `code .`) survivent ; relance après un redémarrage sans écran effacé (curseur hérité de ConPTY) ; lignes longues : ConPTY les replie sans `\r\n`, elles restent une seule ligne logique sans heuristique ; le recollage des `\r\n` après une ligne pleine, essayé, est retiré : la CI Windows a montré qu'il fusionnait de vraies lignes (spec J2 §8) ; ConPTY de repli (`conpty.dll` embarquée) → J14 : pas d'installateur avant J14 pour livrer `conpty.dll` et `OpenConsole.exe`, le ConPTY du système marche sur les Windows pris en charge (spec J2 §8)
+- [x] Split panes (horizontal/vertical), pane titles, active/inactive pane opacity, focus follows mouse — orca:src/renderer/src/components/terminal-pane — J2b : splits, opacité, titre de la fenêtre qui suit le panneau actif ; J2c1 : titres de panneau renommables (Entrée ou clic ailleurs enregistre, Échap annule ; gardés dans la disposition, partagés avec la CLI, en-tête à partir de deux panneaux), focus qui suit la souris (désactivé par défaut), sonnerie visuelle
+- [x] Scrollback, search in terminal, copy terminal context, reset terminal — orca:src/renderer/src/components/terminal-pane — J2b : défilement, copier le contexte, effacer, réinitialiser ; J2c1 : recherche dans le démon (1000 correspondances au plus, puis « 1000+ »), sélection au clavier par mode marque (⌘⇧M / Ctrl+Maj+M)
+- [~] Link detection with link-action popover, click/middle-click behaviour, open in Orca browser or system — orca:src/renderer/src/components/link-actions — J2c1 : URL `http`, `https`, `file` (OSC 8 d'abord), ouvertes par le navigateur système, liens `file:` montrés dans le Finder / l'Explorateur ; ⌘/Ctrl-clic ouvre, clic simple montre les actions, clic milieu ouvre ; ouvrir dans le navigateur de Nyris → J12, chemins de fichiers cliquables → J9 ; un lien OSC 8 encore ouvert au moment d'un instantané n'y est pas gardé (les caractères écrits après une restauration, avant la fin du lien, sont sans lien) → backlog après J2 : il faut un champ de plus dans l'instantané (spec J2 §8)
+- [x] OSC 52 clipboard writes for TUIs (also over SSH), copy-on-select, right-click paste, primary-selection middle-click paste — orca:src/renderer/src/components/terminal-pane — J2c1 : OSC 52 en écriture seulement (96 Kio de texte au plus), accepté seulement si le panneau a le focus dans la fenêtre active, avec un toast ; copier à la sélection désactivé par défaut ; clic droit : collage sous Windows, menu du terminal ailleurs ; clic milieu : collage primaire sous Linux
+- [~] Inline images (sixel/iTerm/kitty), dropped/pasted images become file paths — orca:src/renderer/src/components/terminal-pane — J2c1 : fichiers déposés, fichiers copiés dans le Finder / l'Explorateur et images collées deviennent des chemins (image écrite dans un dossier privé neuf `nyris-paste-XXXX/` du dossier temporaire ; Nyris ne purge jamais ces dossiers, le système nettoie son dossier temporaire) ; chemin nu s'il ne contient que `A-Za-z0-9_./@:-` (plus `\` sous Windows), sinon `'…'` (Unix) ou `"…"` (Windows) ; chemin qu'aucune citation ne protège ignoré avec un toast (caractère de contrôle partout ; `\` sous Unix ; `$`, `` ` ``, `%`, `!`, `^`, `"` et guillemets typographiques sous Windows) ; la citation suit l'OS du client ; suivre le vrai shell du terminal (pwsh sous Unix) → J14 ; images inline → backlog après J2 (spec J2 §8)
+- [~] Kitty keyboard protocol, macOS Option-as-Alt, JIS Yen→backslash, native key bindings — orca:src/renderer/src/components/terminal-pane — J2b : Option-comme-Alt (un booléen, GPUI ne distingue pas gauche et droite), raccourcis natifs ; J2c1 : protocole clavier kitty (modes gardés par le démon), sans distinguer le pavé numérique (limite de GPUI 0.3) ; JIS ¥ → backlog après J2 (spec J2 §8)
+- [x] Terminal themes, separate light theme, minimum contrast ratio, bold-in-bright — orca:src/renderer/src/components/terminal-pane — J2b : One Dark et Tango qui suivent le thème de l'app ; J2c2 : thèmes nommés (`terminal.theme_dark`, `terminal.theme_light`), deux intégrés plus des fichiers JSON de `terminal-themes/` rechargés à chaud
+- [x] Import Ghostty config/themes — orca:src/main/ghostty — J2c2 : commande « Importer la configuration d'un terminal… », réglages du terminal et palette seulement, ce qui n'a pas d'équivalent est listé « ignoré » ; inclusions limitées au dossier de la configuration ; 16 couleurs de base seulement ; une paire `theme = light:A,dark:B` est refusée avec une note (un import porte un seul thème)
+- [x] Import Kitty config/themes — orca:src/main/kitty — J2c2 : même commande et mêmes règles
+- [x] Import Warp YAML themes (auto-discover folder) — orca:src/main/warp-themes — J2c2 : dossier de thèmes découvert (sous Windows, les deux emplacements sont regardés : celui d'Orca et `%LOCALAPPDATA%\Warp\themes`), lecteur YAML minimal sans ancres, lecture bornée
+- [x] Terminal config import preview (choose file, preview settings changes) — orca:src/main/terminal-config-import — J2c2 : source découverte ou fichier choisi, aperçu obligatoire des seules valeurs qui changent, une case par ligne ; le thème importé est écrit dans `terminal-themes/` sous un nom libre, ou un thème identique déjà là est repris
+- [x] External palette watcher (follow OS/terminal palette changes) — orca:src/main/theme — J2c2 : palette « Externe », choisie par son nom dans `terminal.theme_dark` ou `terminal.theme_light` plutôt qu'appliquée d'office ; lue dans `$XDG_CONFIG_HOME/nyris/theme.toml`, sinon dans le thème courant d'Omarchy, relue 150 ms après le dernier changement ; un fichier invalide garde la dernière bonne palette
+- [~] Quick Commands: saved terminal commands and agent-prompt presets, global or per project, synced to mobile — orca:src/renderer/src/components/terminal-quick-commands — J2c1 : liste globale dans `settings.json`, relue à chaque ouverture du menu (palette et clic droit) ; liste vide : l'entrée « Aucune commande rapide — modifier les réglages » ouvre `settings.json` ; type « invite d'agent » → J6, par projet → J3, synchronisation vers le mobile → J11 (spec J2 §8)
+- [~] Floating terminal / Floating Workspace (global terminal, browser, markdown tabs not tied to a repo) — orca:src/renderer/src/components/floating-terminal — J2c2 : terminal flottant superposé à la fenêtre principale (comme Orca), ⌘⌥A / Ctrl+Alt+A ou la palette, ses panneaux dans la disposition `floating`, position non gardée d'un lancement à l'autre ; sous Windows, avec une disposition de clavier où AltGr+A tape un caractère (« ą » en polonais), Ctrl+Alt+A ne fait rien tant qu'un terminal a le focus : passer par la palette ou changer le raccourci ; onglets navigateur et Markdown du « Floating Workspace » → J12 et J9 (spec J2 §8)
+- [~] Shell history scoped per worktree — orca:src/renderer/src/components/terminal-pane — déplacé en J5 (spec J2 §8)
+- [~] Hidden-terminal parking (save memory from inactive tabs), hidden output replay — orca:src/renderer/src/components/terminal-pane — J2c2 : le terminal flottant caché lâche ses vues (rien n'est peint ni gardé côté app), son écran revient de l'instantané du démon ; stationnement des onglets cachés → J4, avec les onglets (spec J2 §8)
+- [~] Standalone terminal window — orca:src/renderer/src/components/standalone-terminal — déplacé en J10 : chez Orca, `standalone-terminal` est un terminal miroir pour les cartes du tableau de bord (`open-standalone-terminal.ts`), pas une fenêtre ; la vue de terminal est déjà autonome ; une vraie fenêtre système de terminal, si elle est demandée, viendra avec les fenêtres (J4) (spec J2 §8)
+- [~] Terminal process caps on Linux servers (process ceiling, memory/swap max) — orca:src/main/server [platform] — déplacé en J11 : Orca les range sous `src/main/server`, pour les machines distantes qui font tourner beaucoup d'agents ; le poste de bureau n'en a pas besoin (spec J2 §8)
+- [~] Close-terminal-with-running-process confirmation; quit and stop all sessions dialog — orca:src/renderer/src/components/terminal-pane — J2c1 : confirmation avant de fermer un panneau occupé (groupe au premier plan ≠ shell ou dernier repère OSC 133 C ; sonde de 4 s, inconnu → on demande), activée par défaut, « Ne plus demander » ; dialogue « quitter et arrêter toutes les sessions » écarté : les terminaux survivent à l'app par conception, `nyris daemon stop` reste (spec J2 §8)
+- [~] Wayland/X11 clipboard helper — orca:native/wayland-clipboard [platform] — écarté : l'aide d'Orca contourne un bogue d'Electron, GPUI parle à Wayland et X11 directement ; à vérifier à la main sous Linux, non vérifié en J2c2 faute de machine (spec J2 §8)
 
 ## J3 — Projets et sidebar
+
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Quick Commands par projet
 
 ### Orca : projets, dépôts et worktrees
 
@@ -159,6 +164,10 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 
 **Condition de reprise** : après un redémarrage de la machine ou du démon, projets, onglets, splits, onglet actif et historique des terminaux sont restaurés.
 
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Stationnement des terminaux des onglets cachés (mémoire libérée, sortie rejouée au retour)
+
 ### Orca : onglets, panneaux, navigation, fenêtres
 
 - [ ] Tab bar per worktree (terminal, chat, editor, diff, browser, PR, plugin tabs), pinned tabs, tab hover card, auto-generated tab titles — orca:src/renderer/src/components/tab-bar
@@ -180,6 +189,10 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Secondary/companion window zoom, UI zoom — orca:src/main/window
 
 ## J5 — Git, git graph et hébergeurs
+
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Historique du shell par worktree
 
 ### Nouveau (hors Orca et T3Code)
 
@@ -229,6 +242,11 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] PR sharing across environments and saved PR views per device — t3:apps/web/src/components/SavedViewsMenu.tsx [maybe-in-orca]
 
 ## J6 — Agents (Claude, Codex…) et limites d'usage
+
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Quick Commands de type « invite d'agent »
+- [ ] Notifications système de la sonnerie du terminal, avec l'attention des agents
 
 **Condition de reprise** : après un redémarrage, chaque agent est relancé automatiquement sur sa session (`claude --resume <id>`, `codex resume <id>`, oh-my-pi…), comme Orca ; l'identifiant est capté par les hooks pendant que l'agent tourne. L'interface distingue un agent relancé d'un agent qui n'a jamais été interrompu.
 
@@ -461,7 +479,7 @@ Source of truth: `src/cli/specs` (461 command paths). `(hidden)` = present in sp
 - [ ] `orca claude-teams` — Claude Agent Teams with native splits — orca:src/cli/agents
 - [ ] `orca chat rename` — orca:src/cli/agents
 - [ ] `orca file open|diff|open-changed` — orca:src/cli/files
-- [ ] `orca terminal list|show|read|send|wait|create|rename|set-pane-title|split|switch|focus|close` — orca:src/cli/terminals
+- [~] `orca terminal list|show|read|send|wait|create|rename|set-pane-title|split|switch|focus|close` — orca:src/cli/terminals — en J2a : `nyris term new|list|send|read|kill` ; le reste en J8
 - [ ] `orca terminal-daemon status|restart` (hidden) — orca:src/cli/specs/terminal-daemon.ts
 - [ ] `orca orchestration run-create|run-use|run-current|run-list|run-show|send|check|ask|reply|inbox|task-create|task-list|task-update|dispatch|dispatch-show|brief|worker-*|gate-*|reset` (+ `approve|deny|request-show|worker-retain` (hidden)) — orca:src/cli/orchestration
 - [ ] `orca computer capabilities|permissions|list-apps|launch-app|list-windows|get-app-state|wait|click|perform-secondary-action|scroll|drag|type-text|press-key|hotkey|paste-text|set-value` — orca:src/cli/computer
@@ -477,6 +495,11 @@ Source of truth: `src/cli/specs` (461 command paths). `(hidden)` = present in sp
 - [ ] Global options: `--json`, `--environment`, `--pairing-code`, selectors (`id:`, `name:`, `branch:`, `issue:`, `path:`, `active`) — orca:src/cli/arguments
 
 ## J9 — Éditeur et fichiers
+
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Chemins de fichiers cliquables dans le terminal
+- [ ] Onglets Markdown du terminal flottant
 
 ### Orca : éditeur, fichiers, visionneuses
 
@@ -508,6 +531,10 @@ Source of truth: `src/cli/specs` (461 command paths). `(hidden)` = present in sp
 
 ## J10 — Orchestration et tâches
 
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Terminal autonome : terminal miroir pour les cartes du tableau de bord (`standalone-terminal` d'Orca)
+
 ### Orca : orchestration, agent à agent
 
 - [ ] Orchestration Runs: coordinator agent creates tasks, dispatches to supervised workers in own worktrees — orca:src/shared/orchestration
@@ -530,6 +557,11 @@ Source of truth: `src/cli/specs` (461 command paths). `(hidden)` = present in sp
 - [ ] Integrations settings (task trackers, source control) — orca:src/renderer/src/components/integrations
 
 ## J11 — Relay, machines distantes et apps mobiles
+
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Quick Commands synchronisées vers le mobile
+- [ ] Plafonds des terminaux sur les serveurs Linux : nombre de processus, mémoire et swap
 
 ### Orca : hôtes (SSH, WSL, serveurs distants, VMs)
 
@@ -666,6 +698,11 @@ Remote control of a desktop/server Orca; the desktop owns every agent. Routes in
 
 ## J12 — Navigateur intégré, émulateur, computer use
 
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Ouvrir un lien du terminal dans le navigateur de Nyris
+- [ ] Onglets navigateur du terminal flottant
+
 ### Orca : navigateur, Design Mode, émulateur, computer use
 
 - [ ] Per-worktree Chromium browser: tabs, history, devtools dock, zoom, downloads, viewport/device emulation — orca:src/main/browser
@@ -735,6 +772,13 @@ Remote control of a desktop/server Orca; the desktop owns every agent. Routes in
 - [ ] Import des raccourcis et réglages d'Orca (avec la migration depuis Conductor)
 - [ ] Accent, densité, police d'UI, variantes d'icône d'app, teinte de la barre de gauche
 - [ ] Publier un thème ; image de fond
+
+### Reporté de J2 (spec J2 §8)
+
+- [ ] Thèmes VS Code importés d'OpenVSX (palette du terminal et coloration)
+- [ ] Mode administrateur Windows : lanceur élevé signé et second pty-host élevé
+- [ ] ConPTY de repli : `conpty.dll` et `OpenConsole.exe` livrés avec l'installateur
+- [ ] Chemins collés cités selon le vrai shell du terminal (pwsh sous Unix), pas selon l'OS
 
 ### Nouveau (hors Orca et T3Code)
 

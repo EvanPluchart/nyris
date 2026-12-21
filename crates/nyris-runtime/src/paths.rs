@@ -3,7 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use nyris_protocol::PROTOCOL_VERSION;
+use nyris_protocol::{PROTOCOL_VERSION, PTY_HOST_MAJOR};
 use sha2::{Digest, Sha256};
 
 /// Longueur maximale de `dir/name` pour un socket Unix : `sun_path` mesure
@@ -103,6 +103,16 @@ impl Paths {
         self.data_dir.join("themes")
     }
 
+    /// Thèmes du terminal de l'utilisateur (un fichier JSON par thème) : `data_dir/terminal-themes`.
+    pub fn terminal_themes_dir(&self) -> PathBuf {
+        self.data_dir.join("terminal-themes")
+    }
+
+    /// Persistance des terminaux (journal et point de reprise de chacun) : `data_dir/terminals`.
+    pub fn terminals_dir(&self) -> PathBuf {
+        self.data_dir.join("terminals")
+    }
+
     /// Chemin du jeton local : `runtime_dir/daemon-v{N}.token`.
     pub fn token_path(&self) -> PathBuf {
         self.runtime_dir
@@ -116,13 +126,37 @@ impl Paths {
             .join(format!("daemon-v{PROTOCOL_VERSION}.lock"))
     }
 
-    /// Point d'accès du démon. Sous Unix, `runtime_dir/daemon-v{N}.sock` si le
-    /// chemin tient dans `sun_path`, sinon `/tmp/.nyris-daemon-<uid>/<hash12>/`
-    /// (créé en 0700, ou refusé s'il existe sans être privé).
+    /// Point d'accès du démon : [`Paths::endpoint_named`] de `daemon-v{N}`.
     pub fn endpoint(&self) -> Result<Endpoint, PathsError> {
+        self.endpoint_named(&format!("daemon-v{PROTOCOL_VERSION}"))
+    }
+
+    /// Jeton du pty-host : `runtime_dir/pty-host-v{M}.token`.
+    pub fn pty_host_token_path(&self) -> PathBuf {
+        self.runtime_dir
+            .join(format!("pty-host-v{PTY_HOST_MAJOR}.token"))
+    }
+
+    /// Verrou de vie du pty-host : `runtime_dir/pty-host-v{M}.lock`.
+    pub fn pty_host_lock_path(&self) -> PathBuf {
+        self.runtime_dir
+            .join(format!("pty-host-v{PTY_HOST_MAJOR}.lock"))
+    }
+
+    /// Point d'accès du pty-host : [`Paths::endpoint_named`] de
+    /// `pty-host-v{M}` (version majeure seulement).
+    pub fn pty_host_endpoint(&self) -> Result<Endpoint, PathsError> {
+        self.endpoint_named(&format!("pty-host-v{PTY_HOST_MAJOR}"))
+    }
+
+    /// Sous Unix, `runtime_dir/{stem}.sock` si le chemin tient dans
+    /// `sun_path`, sinon `/tmp/.nyris-daemon-<uid>/<hash12>/{stem}.sock` (créé
+    /// en 0700, ou refusé s'il existe sans être privé). Sous Windows, le tube
+    /// `\\.\pipe\nyris-{stem}-<hash12>`.
+    fn endpoint_named(&self, stem: &str) -> Result<Endpoint, PathsError> {
         #[cfg(unix)]
         {
-            let name = format!("daemon-v{PROTOCOL_VERSION}.sock");
+            let name = format!("{stem}.sock");
             if self.runtime_dir.join(&name).as_os_str().len() <= MAX_SOCKET_PATH {
                 return Ok(Endpoint::UnixSocket {
                     dir: self.runtime_dir.clone(),
@@ -139,7 +173,7 @@ impl Paths {
         #[cfg(not(unix))]
         {
             Ok(Endpoint::NamedPipe(format!(
-                r"\\.\pipe\nyris-daemon-v{PROTOCOL_VERSION}-{}",
+                r"\\.\pipe\nyris-{stem}-{}",
                 self.hash12()
             )))
         }
