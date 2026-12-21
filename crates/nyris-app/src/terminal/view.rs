@@ -517,7 +517,7 @@ impl TerminalView {
         } else if due(self.ignored_toast, IGNORED_TOAST_EVERY) {
             self.ignored_toast = Some(now);
             show_toast(
-                Notification::warning("Copie du terminal ignorée (panneau inactif)"),
+                Notification::warning("Copie du terminal ignorée (terminal sans le focus)"),
                 cx,
             );
         }
@@ -2970,7 +2970,7 @@ mod tests {
         assert_eq!(
             toasts(&mut s),
             1,
-            "Copie du terminal ignorée (panneau inactif)"
+            "Copie du terminal ignorée (terminal sans le focus)"
         );
         // Focalisé, fenêtre inactive : ignoré aussi, sans nouvel avis avant 10 s.
         s.focus();

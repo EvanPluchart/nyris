@@ -143,11 +143,14 @@ impl Workspace {
         true
     }
 
-    /// Connexion (re)faite : disposition et terminaux relus, vues créées ou rattachées, focus au
-    /// panneau actif. La tâche rendue finit une fois tout accordé.
+    /// Connexion (re)faite : disposition et terminaux relus, vues créées ou rattachées. `focus` :
+    /// focus au panneau actif (lancement, « Réessayer ») ; sinon (reconnexion automatique) il ne
+    /// suit le panneau actif que s'il était dans un terminal, jamais pris à un champ ou un
+    /// dialogue. La tâche rendue finit une fois tout accordé.
     pub fn connected(
         &mut self,
         conn: Arc<Connection>,
+        focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<()> {
@@ -202,7 +205,7 @@ impl Workspace {
         });
         self.writer = Some((tx, task, reload));
         self.conn = Some(conn);
-        self.load(None, true, window, cx)
+        self.load(None, focus, window, cx)
     }
 
     /// Connexion perdue : liens lâchés, écrans gardés et atténués jusqu'à la reconnexion.
@@ -1748,6 +1751,81 @@ mod tests {
         wait(&mut h, "shell joignable", |h| {
             h.text(&a).iter().any(|l| l.ends_with("apres"))
         });
+    }
+
+    /// Démon tué : la coquille attend la reconnexion (bandeau « Reconnexion… »).
+    fn go_offline(h: &mut Harness) {
+        h.daemon.stop_daemon();
+        wait(h, "déconnecté", |h| {
+            h.ws.read_with(h.cx, |ws, _| ws.conn.is_none())
+        });
+    }
+
+    /// Démon relancé : la coquille se reconnecte seule (minuteur, sans « Réessayer »).
+    fn come_back(h: &mut Harness) {
+        let rt = h.cx.update(|_, cx| Tokio::handle(cx));
+        rt.block_on(h.daemon.start_daemon());
+        h.conn = rt.block_on(h.daemon.connect());
+        // Plus long que tout délai de la file (500 ms, puis 1 s après une reconnexion récente).
+        h.cx.executor().advance_clock(Duration::from_secs(2));
+        wait(h, "reconnecté", |h| {
+            h.ws.read_with(h.cx, |ws, cx| {
+                ws.conn.is_some() && ws.panes.values().all(|v| v.read(cx).is_linked())
+            })
+        });
+    }
+
+    /// Reconnexion automatique : le focus reste au champ qui l'avait (I1). La barre de recherche
+    /// garde sa frappe, rien n'atteint le shell ; le champ de renommage n'est ni enregistré à
+    /// moitié ni fermé.
+    #[gpui::test]
+    fn auto_reconnect_keeps_field_focus(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        wait(&mut h, "focalisé", |h| h.focused(&a));
+        h.ready(&a);
+        wait(&mut h, "disposition écrite", |h| h.settled());
+
+        let view = h.view(&a);
+        // Barre ouverte pendant la coupure, frappe avant et après la reconnexion.
+        go_offline(&mut h);
+        h.cx.simulate_keystrokes(&app_key("f"));
+        h.cx.simulate_keystrokes("a b");
+        come_back(&mut h);
+        h.cx.simulate_keystrokes("c d");
+        frame(h.cx);
+        assert_eq!(
+            view.read_with(h.cx, |v, cx| v.search_text(cx)).as_deref(),
+            Some("abcd"),
+            "frappe gardée au champ"
+        );
+        assert!(!h.focused(&a), "le terminal n'a pas pris le focus");
+        h.cx.simulate_keystrokes("escape");
+        // File d'entrée ordonnée : un « cd » parti au shell aurait précédé cette commande.
+        h.ready(&a);
+        h.type_in(&a, b"echo fi\"\"n\r");
+        wait(&mut h, "rien au shell avant la commande", |h| {
+            h.text(&a).iter().any(|l| l.ends_with("fin"))
+        });
+
+        h.ws.update_in(h.cx, |ws, window, cx| ws.rename_active(window, cx));
+        h.cx.simulate_keystrokes("x y");
+        go_offline(&mut h);
+        come_back(&mut h);
+        h.cx.simulate_keystrokes("z");
+        frame(h.cx);
+        assert_eq!(
+            view.read_with(h.cx, |v, cx| v.rename_text(cx)).as_deref(),
+            Some("xyz"),
+            "champ ouvert, frappe gardée"
+        );
+        let title =
+            h.ws.read_with(h.cx, |ws, _| ws.tree.as_ref()?.pane_title(&a));
+        assert_eq!(title, None, "rien enregistré à moitié");
     }
 
     /// Dernier panneau fermé : état vide avec l'indication de « Nouveau terminal », dont le

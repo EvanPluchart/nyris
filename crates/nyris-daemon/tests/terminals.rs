@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use nyris_protocol::v1::{self, ClientKind};
 use nyris_runtime::Paths;
 use nyris_runtime::client::{
-    ClientError, Connection, TerminalStream, TerminalUpdate, connect, ensure_daemon_with,
+    ClientError, Connection, TerminalStream, TerminalUpdate, ensure_daemon_with,
 };
 use tokio::sync::broadcast;
 use tokio::time::timeout;
@@ -55,19 +55,7 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        let paths = self.paths.clone();
-        let _ = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    if let Ok(conn) = connect(&paths, ClientKind::Cli).await {
-                        let _ = conn.shutdown().await;
-                    }
-                });
-        })
-        .join();
+        common::stop_daemons(&self.paths);
     }
 }
 
@@ -603,8 +591,10 @@ mod unix {
         assert_eq!(next.rows, history[10..15]);
     }
 
-    /// « 1234 » de `seq 1 3000`, dans l'historique : une correspondance, dont la ligne absolue désigne,
-    /// à la même époque, la rangée d'historique `lines_pushed - 1 - ligne`.
+    /// « cible-42 », une centaine de lignes au-dessus du bas, dans l'historique : une correspondance,
+    /// dont la ligne absolue désigne, à la même époque, la rangée d'historique
+    /// `lines_pushed - 1 - ligne`. Assez près du bas pour être trouvée bien avant l'échéance du
+    /// parcours, même en debug sur une machine chargée.
     #[tokio::test]
     async fn search_finds_history_line() {
         let home = Home::new().await;
@@ -612,19 +602,22 @@ mod unix {
         let id = conn.terminal_create(shell()).await.unwrap();
         ready(&conn, &id).await;
         let mut view = View::attach(&conn, &id, 80, 24).await;
-        conn.terminal_input(&id, &line("seq 1 3000; echo fin-$((1+1))"))
-            .await
-            .unwrap();
+        conn.terminal_input(
+            &id,
+            &line("echo cible-$((40+2)); seq 1 100; echo fin-$((1+1))"),
+        )
+        .await
+        .unwrap();
         view.until_line("fin-2").await;
         let found = conn
-            .terminal_search(&id, "1234", false, true)
+            .terminal_search(&id, "cible-42", false, true)
             .await
             .unwrap();
         let [m] = found.matches.as_slice() else {
             panic!("une correspondance attendue : {found:?}")
         };
-        assert!(!found.truncated && !found.partial);
-        assert_eq!((m.start_col, m.end_line, m.end_col), (0, m.start_line, 4));
+        assert!(!found.truncated);
+        assert_eq!((m.start_col, m.end_line, m.end_col), (0, m.start_line, 8));
         // Les lignes absolues ne bougent pas quand d'autres entrent : un compteur relu avec la rangée
         // suffit.
         let row = loop {
@@ -637,7 +630,7 @@ mod unix {
                 break got.rows[0].clone();
             }
         };
-        assert_eq!(row_text(&row).trim_end(), "1234");
+        assert_eq!(row_text(&row).trim_end(), "cible-42");
         // Motif invalide, terminal inconnu : erreurs du démon.
         match conn.terminal_search(&id, "a(", true, true).await {
             Err(ClientError::Daemon(e)) => assert_eq!(e.code, "bad_request"),

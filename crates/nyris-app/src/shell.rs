@@ -118,7 +118,7 @@ pub struct Shell {
 impl Shell {
     pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut shell = Self::build(paths, window, cx);
-        shell.connect(window, cx);
+        shell.connect(true, window, cx);
         shell
     }
 
@@ -229,7 +229,7 @@ impl Shell {
         window.focus(&self.focus_handle, cx);
         self.reconnect = Task::ready(());
         self.delay = None;
-        self.connect(window, cx);
+        self.connect(true, window, cx);
     }
 
     /// Prochain essai dans un délai doublé à chaque échec (minuteur GPUI) ; `error` : la cause,
@@ -246,7 +246,7 @@ impl Shell {
         cx.notify();
         self.reconnect = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(delay).await;
-            this.update_in(cx, |shell, window, cx| shell.connect(window, cx))
+            this.update_in(cx, |shell, window, cx| shell.connect(false, window, cx))
                 .ok();
         });
     }
@@ -263,8 +263,9 @@ impl Shell {
     }
 
     /// Démarre le démon au besoin, lit son état, ouvre l'espace de travail, puis garde la connexion
-    /// jusqu'à sa fermeture en relayant les événements du démon.
-    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// jusqu'à sa fermeture en relayant les événements du démon. `focus` : le panneau actif prend
+    /// le focus une fois connecté (lancement, « Réessayer »), pas sur une reconnexion automatique.
+    fn connect(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.daemon = DaemonState::Connecting;
         cx.notify();
         let paths = self.paths.clone();
@@ -296,7 +297,7 @@ impl Shell {
                         cx.notify();
                     })
                     .ok();
-                    run_connection(this, conn, events, cx).await;
+                    run_connection(this, conn, events, focus, cx).await;
                     return;
                 }
                 Ok(Err(e)) => {
@@ -446,6 +447,7 @@ async fn run_connection(
     this: WeakEntity<Shell>,
     conn: Arc<Connection>,
     mut events: broadcast::Receiver<v1::Event>,
+    focus: bool,
     cx: &mut AsyncWindowContext,
 ) {
     // Une tâche Tokio relaie les événements jusqu'à la fermeture ; annuler cette tâche-ci
@@ -470,7 +472,7 @@ async fn run_connection(
         let conn = conn.clone();
         shell
             .workspace
-            .update(cx, |ws, cx| ws.connected(conn, window, cx))
+            .update(cx, |ws, cx| ws.connected(conn, focus, window, cx))
     });
     if let Ok(load) = load {
         load.await;

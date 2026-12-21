@@ -6,6 +6,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nyris_daemon::endpoint::{Liveness, probe};
+use nyris_protocol::v1::ClientKind;
+use nyris_runtime::client::connect;
 use nyris_runtime::{Paths, token};
 
 /// Délai de retrait injecté au pty-host qu'un démon lance : il sort 300 ms
@@ -27,7 +29,7 @@ pub fn host_bin() -> PathBuf {
 
 /// Échéance de garde des attentes de processus : jamais atteinte quand tout va bien, assez large pour
 /// une machine chargée (on attend un signal réel, pas une durée).
-const GUARD: Duration = Duration::from_secs(30);
+pub const GUARD: Duration = Duration::from_secs(30);
 
 /// Processus lancé par le test ; tué par son PID (`Child`) à la destruction.
 pub struct Proc(pub Child);
@@ -78,4 +80,30 @@ pub async fn launch_host(paths: &Paths) -> Proc {
         assert!(Instant::now() < deadline, "pty-host pas prêt en {GUARD:?}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Arrête tout démon qui répond sous `paths`, jusqu'à ce qu'aucun ne réponde pendant 500 ms
+/// (10 s au plus) : un perdant d'une course à `ensure`, lent à démarrer, peut se publier après
+/// l'arrêt du gagnant ; il ne survit pas au test, ni le pty-host qu'il lancerait. Sur un fil à
+/// part : appelable depuis un `Drop` sous un runtime.
+pub fn stop_daemons(paths: &Paths) {
+    let paths = paths.clone();
+    let _ = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut quiet = Instant::now();
+                while quiet.elapsed() < Duration::from_millis(500) && Instant::now() < deadline {
+                    if let Ok(conn) = connect(&paths, ClientKind::Cli).await {
+                        let _ = conn.shutdown().await;
+                        quiet = Instant::now();
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+    })
+    .join();
 }

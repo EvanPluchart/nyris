@@ -51,19 +51,7 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        let paths = self.paths.clone();
-        let _ = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    if let Ok(conn) = connect(&paths, v1::ClientKind::Cli).await {
-                        let _ = conn.shutdown().await;
-                    }
-                });
-        })
-        .join();
+        common::stop_daemons(&self.paths);
     }
 }
 

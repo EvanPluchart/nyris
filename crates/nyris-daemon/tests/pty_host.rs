@@ -585,15 +585,16 @@ async fn exit_code_survives_reconnect(replay: Replay) {
     let _host =
         tokio::spawn(async move { while next(&mut s, Duration::from_secs(30)).await.is_some() {} });
 
+    // Le premier `TerminalExited` attendu sous garde large (signal réel, machine chargée) ; puis
+    // une courte fenêtre seulement, pour prouver qu'aucun autre ne suit.
     let mut codes = Vec::new();
-    let _ = timeout(Duration::from_secs(1), async {
-        loop {
-            if let Some(v1::event::Kind::TerminalExited(e)) = events.recv().await.unwrap().kind {
-                codes.push((e.terminal_id, e.code));
-            }
+    let mut wait = common::GUARD;
+    while let Ok(event) = timeout(wait, events.recv()).await {
+        if let Some(v1::event::Kind::TerminalExited(e)) = event.unwrap().kind {
+            codes.push((e.terminal_id, e.code));
+            wait = Duration::from_millis(500);
         }
-    })
-    .await;
+    }
     assert_eq!(codes, [(x.clone(), Some(3))], "{replay:?}");
     let listed = conn.terminal_list().await.unwrap();
     let info = listed.iter().find(|t| t.terminal_id == x).unwrap();

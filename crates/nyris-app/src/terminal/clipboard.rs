@@ -93,11 +93,9 @@ fn quote_path(path: &str, windows: bool) -> Option<String> {
 // Purge au lancement s'ils s'accumulent.
 pub fn save_pasted_image(image: &gpui::Image) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
-    let dir = tempfile::Builder::new()
-        .prefix("nyris-paste-")
-        .tempdir()?
-        .keep();
-    let path = dir.join(format!(
+    // Gardé seulement une fois le fichier écrit : en cas d'échec, le dossier part avec lui.
+    let dir = tempfile::Builder::new().prefix("nyris-paste-").tempdir()?;
+    let path = dir.path().join(format!(
         "{}.{}",
         uuid::Uuid::now_v7(),
         image.format.extension()
@@ -107,6 +105,7 @@ pub fn save_pasted_image(image: &gpui::Image) -> std::io::Result<PathBuf> {
         .create_new(true)
         .open(&path)?
         .write_all(&image.bytes)?;
+    let _ = dir.keep();
     Ok(path)
 }
 

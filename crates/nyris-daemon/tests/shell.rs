@@ -169,20 +169,7 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        // Arrêt propre : le démon arrête aussi la résolution de l'environnement s'il la mène encore.
-        let paths = self.paths.clone();
-        let _ = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    if let Ok(conn) = connect(&paths, ClientKind::Cli).await {
-                        let _ = conn.shutdown().await;
-                    }
-                });
-        })
-        .join();
+        common::stop_daemons(&self.paths);
     }
 }
 
