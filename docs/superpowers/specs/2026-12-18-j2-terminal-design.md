@@ -94,6 +94,8 @@ coûte peu (instantané 6–10 ms, restauration 6–22 ms sous charge).
   l'exécuteur tokio). C'est lui qui répond aux requêtes du terminal ; un `Term` en restauration ne répond pas.
 - **Contre-pression** : au-delà d'un seuil d'octets non traités, le démon cesse de lire le PTY (le shell attend) ;
   aucun octet n'est perdu. Les images vers un client lent sont fusionnées, jamais mises en file sans fin.
+  Le pty-host écrit au démon les sorties des PTY à tour de rôle (écrivain équitable, J2c2) : un terminal qui
+  inonde sa sortie ne retarde pas l'écho des autres.
 
 ### 5.2 Protocole
 
@@ -115,7 +117,9 @@ coûte peu (instantané 6–10 ms, restauration 6–22 ms sous charge).
 ### 5.3 Shell et environnement
 
 - Shell de connexion de l'utilisateur (`$SHELL -l`, PowerShell par défaut sous Windows, avec choix cmd / WSL) ;
-  `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=Nyris`.
+  `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=Nyris`. J2c2 : `terminal.shell` et
+  `terminal.shell_args` dans `settings.json` ; sans `shell_args`, un shell réglé reçoit `-l` sous Unix, comme le
+  défaut ; avec `shell_args`, pas d'intégration au shell (l'argv de l'utilisateur reste tel quel).
 - **Environnement** : le démon résout une fois l'environnement de connexion de l'utilisateur (shell interactif de
   connexion, avec délai maximal) au lieu d'hériter du premier client (dette J0 corrigée) ; une app lancée depuis le
   Finder a donc le même `PATH` qu'un terminal.
@@ -171,15 +175,19 @@ rétablir la taille de police, Copier le contexte du terminal (sortie de la dern
    écrits dans le journal (`write`, `fsync` groupé toutes les secondes) ; le pty-host garde tout ce qui n'est pas
    accusé. Si ce tampon dépasse 8 MiB par PTY (démon absent pendant un `cargo build` bavard), le pty-host **cesse de
    lire** le PTY : le shell attend, rien n'est écrasé. Après un `kill -9` du démon, le nouveau démon restaure point de
-   reprise + journal puis relit les octets non accusés : l'écran est exact. Seul un crash de la machine peut perdre
-   au plus la dernière seconde de journal. Le test « démon tué » fait partie de J2a.
+   reprise + journal puis relit les octets non accusés : l'écran est exact. Seul un crash du système (ou une
+   coupure de courant) peut perdre du journal : environ la dernière seconde, plus un `fsync` en cours ; un
+   `kill -9` du démon ne perd rien (le cache des pages survit). Depuis J2c2, les `fsync` du journal tournent sur
+   un thread à eux, hors du fil de l'émulateur : aucun écran n'attend le disque. Le test « démon tué » fait partie
+   de J2a.
 2. **Évolution du pty-host.** Son protocole est **additif et figé** : une base stable (créer, écrire, redimensionner,
    lire avec accusé, lister, signaler une sortie) plus des capacités annoncées à la poignée de main. Le nom de son
    socket ne porte que la version **majeure** ; un démon plus récent parle à un pty-host plus ancien en n'utilisant
    que ses capacités annoncées. Le binaire du pty-host n'est remplacé que lorsqu'il n'a plus de PTY (ou au
    redémarrage). Test : démon N+1 contre pty-host N.
 3. **Windows dès J2a** : ConPTY de base (créer, E/S, redimensionner, sortie) dans J2a, la CI devant rester verte sur
-   les 3 OS ; ConPTY de repli, job objects, mode administrateur, choix PowerShell / cmd / WSL en J2c.
+   les 3 OS ; job objects et choix PowerShell / cmd / WSL en J2c2 ; ConPTY de repli et mode administrateur
+   déplacés en J14 (§8).
 4. **Taille avec plusieurs clients** : le client « pilote » est le dernier qui a tapé ou pris le focus sur ce
    terminal ; lui seul redimensionne. Les autres affichent la grille telle quelle (rognée ou avec marges). Le CLI ne
    redimensionne jamais. Les réponses OSC 10/11 et `CSI 14t` utilisent la palette et la taille de cellule du dernier
@@ -194,7 +202,9 @@ rétablir la taille de police, Copier le contexte du terminal (sortie de la dern
    `--background` crée un terminal hors disposition (visible par `nyris term list`, pour les agents). Quand le shell
    sort avec le code 0, le panneau se ferme ; sinon il reste avec « [processus terminé (code N)] — Entrée pour
    relancer ». Après un redémarrage, sont restaurés les terminaux dont le processus vivait, dans la disposition ou
-   non ; les terminaux déjà sortis ne le sont pas.
+   non ; les terminaux déjà sortis ne le sont pas. J2c2 : dispositions nommées `main` et `floating` (migration
+   `0005`) ; l'ancienne table `layout` reste, figée, jusqu'à ce qu'une migration ultérieure la retire : un démon
+   plus ancien relancé sur la base y lit la disposition principale telle qu'elle était à la migration.
 7. **Conflit avec J1 sous Linux et Windows** : les défauts J1 `ctrl-k`, `ctrl-b`, `ctrl-w`, `ctrl-q` passent en
    `ctrl-shift-*` (macOS inchangé, ⌘) ; le test `defaults_cover_spec_table` et la table de la spec J1 §5.5 sont mis à
    jour dans J2b.
@@ -262,19 +272,26 @@ qui ne répond pas.
   verbes CLI `nyris term new | list | send | kill`. Acceptation : critères 3, 4 et 5 du §2 vérifiés par tests.
 - **J2b — Vue** : élément terminal, clavier et IME, souris, sélection, copier / coller, défilement, thèmes et
   polices, splits, commandes, ouverture sur la dernière disposition.
-- **J2c — Fonctions** : recherche, liens, OSC 52, copier à la sélection, collage clic droit / clic milieu, images
-  inline (sixel / iTerm / kitty), protocole clavier kitty, JIS ¥, confirmation de fermeture, plafond de terminaux,
-  nettoyage des descendants, Windows (choix du shell, ConPTY de repli, job objects, mode administrateur), plafonds
-  Linux, presse-papiers Wayland / X11, stationnement des terminaux cachés, terminal flottant et fenêtre de terminal
-  autonome, imports Ghostty / Kitty / Warp / OpenVSX avec aperçu, suivi de la palette externe.
+- **J2c1 — Fonctions quotidiennes** : relance immédiate et dernière sortie, disposition versionnée, reconnexion
+  automatique, rendu (couleurs, soulignements, italique), souris et sélection, sélection au clavier (mode marque),
+  recherche, liens (URL et OSC 8), presse-papiers (OSC 52, copier à la sélection, collage clic droit / clic milieu,
+  fichiers déposés, images collées), confirmation de fermeture, titres de panneau renommables, focus qui suit la
+  souris, sonnerie visuelle, protocole clavier kitty, commandes rapides (liste globale).
   Reportés de J2b (décisions du plan J2b) : liens OSC 8, titres de panneau renommables, focus qui suit la souris,
   sonnerie visuelle (`TerminalBell` ignoré en J2b), défilement automatique pendant une sélection glissée,
-  sélection au clavier (en J2b, « Tout sélectionner » seulement) ; reportés de J2a : PID réutilisé sous Windows,
-  sauts de ligne CRLF de ConPTY.
-  Conflit connu, accepté : sous Linux et Windows, `alt-shift-d` (scinder vers le bas) masque Meta-Maj-D de
-  readline.
+  sélection au clavier (en J2b, « Tout sélectionner » seulement). Déplacés ou écartés (§8) : images inline et
+  JIS ¥ en backlog ; aide presse-papiers Wayland / X11 écartée.
+- **J2c2 — Plateformes et imports** : plafond de terminaux, nettoyage des descendants (arbre de processus sous Unix,
+  job objects sous Windows), shell par défaut et choix Windows (PowerShell / cmd / WSL, scripts `.cmd` / `.bat`),
+  ConPTY (curseur hérité à la relance, lignes coupées recollées), thèmes nommés et fichiers de thème, palette
+  externe, imports Ghostty / Kitty / Warp avec aperçu, dispositions nommées, terminal flottant et son
+  stationnement. Reportés de J2a : PID réutilisé sous Windows, sauts de ligne CRLF de ConPTY. Déplacés (§8) :
+  ConPTY de repli, mode administrateur, plafonds Linux, OpenVSX, fenêtre de terminal autonome, stationnement des
+  onglets cachés.
 
-Chaque plan est relu tâche par tâche puis en entier, comme J1 ; J2 n'est fini qu'après J2c.
+Conflit connu, accepté : sous Linux et Windows, `alt-shift-d` (scinder vers le bas) masque Meta-Maj-D de readline.
+
+Chaque plan est relu tâche par tâche puis en entier, comme J1 ; J2 n'est fini qu'après J2c2.
 
 ## 8. Backlog : ce que J2 déplace
 
@@ -284,7 +301,7 @@ Chaque plan est relu tâche par tâche puis en entier, comme J1 ; J2 n'est fini 
 - Historique du shell par worktree → **J5** (worktrees).
 - Ouvrir un lien dans le navigateur de Nyris → **J12** ; en J2, navigateur système. Liens : URL seulement en J2 ;
   chemins de fichiers cliquables → **J9** (éditeur).
-- Ligatures : plus tard, après J2c, si demandé (J2b peint un glyphe calé par cellule).
+- Ligatures → **backlog après J2**, si demandé (J2b peint un glyphe calé par cellule).
 - Images inline (sixel / iTerm / kitty) → **backlog après J2** : ni `alacritty_terminal` 0.26 ni `vte` n'ont de
   modèle graphique ; il faudrait analyser DCS / APC, placer les images dans la grille et les transporter ; rien
   de l'usage du propriétaire n'en émet. Les images collées et les fichiers déposés deviennent des chemins (J2c1).
@@ -293,11 +310,34 @@ Chaque plan est relu tâche par tâche puis en entier, comme J1 ; J2 n'est fini 
 - Pavé numérique sous le protocole clavier kitty : non distingué (GPUI 0.3 ne le signale pas) ; à reprendre si
   GPUI l'expose.
 - Aide presse-papiers Wayland / X11 d'Orca : **écartée**. Elle contourne un bogue d'Electron (#54645,
-  `native/wayland-clipboard/README.md`) ; GPUI parle à Wayland et X11 directement. Vérifié à la main sous Linux
-  en J2c2.
+  `native/wayland-clipboard/README.md`) ; GPUI parle à Wayland et X11 directement. À vérifier à la main sous
+  Linux : non vérifié en J2c2, faute de machine.
 - Dialogue « quitter et arrêter toutes les sessions » d'Orca : **écarté**. Quitter ou fermer la fenêtre ne
   demande rien : les terminaux de Nyris survivent à l'app par conception ; `nyris daemon stop` reste là.
 - Sonnerie : visuelle seulement en J2c1 ; les notifications système viennent avec l'attention des agents (**J6**).
+- Mode administrateur Windows → **J14** : il faut un lanceur élevé signé et un second pty-host élevé, donc
+  l'empaquetage.
+- ConPTY de repli (`conpty.dll` et `OpenConsole.exe` embarqués) → **J14** : Nyris n'a pas d'installateur avant J14
+  pour les livrer ; le ConPTY du système marche sur les Windows pris en charge.
+- Plafonds des terminaux sous Linux (scopes systemd, mémoire) → **J11** : Orca les range sous `src/main/server`,
+  pour les machines distantes qui font tourner beaucoup d'agents ; le poste de bureau n'en a pas besoin.
+- Thèmes VS Code importés d'OpenVSX → **J14** (réglages et thèmes) : il faut un client réseau, un lecteur
+  d'archives `.vsix` (aucun crate zip au `Cargo.lock`) et la conversion des thèmes VS Code (JSON avec
+  commentaires). En J2c2, imports Ghostty / Kitty / Warp et fichiers de thème.
+- Fenêtre de terminal autonome → **J10** : chez Orca, `standalone-terminal` est un terminal miroir pour les cartes
+  du tableau de bord (`open-standalone-terminal.ts`), pas une fenêtre ; `TerminalView::new(terminal_id, link,
+  settings, …)` est déjà autonome. Une vraie fenêtre système de terminal, si elle est demandée, viendra avec les
+  fenêtres (**J4**).
+- Stationnement des terminaux cachés : en J2c2, le terminal flottant caché lâche ses vues ; le stationnement des
+  onglets cachés vient avec les onglets (**J4**).
+- Terminal flottant : les onglets navigateur et Markdown du « Floating Workspace » d'Orca → **J12** et **J9**.
+- Chemins collés cités selon le vrai shell du terminal (pwsh comme `$SHELL` sous Unix) → **J14**, avec la fenêtre
+  de réglages : l'app ne connaît pas le shell d'un terminal (aucun champ dans `TerminalInfo`), et le deviner
+  d'après `terminal.shell` serait faux pour un terminal créé avant un changement. En J2, la citation suit l'OS du
+  client.
+- Lien OSC 8 encore ouvert au moment d'un instantané → **backlog après J2** : il n'est pas gardé, et les
+  caractères écrits après une restauration, avant la fin du lien, sont sans lien ; il faut un champ de plus dans
+  l'instantané, pour un cas rare.
 
 ## 9. Décisions prises par Claude (à relire)
 
@@ -310,7 +350,7 @@ Chaque plan est relu tâche par tâche puis en entier, comme J1 ; J2 n'est fini 
 7. Option-comme-Alt désactivé par défaut.
 8. Environnement de connexion résolu par le démon (dette J0).
 9. Redémarrage machine : historique restauré + séparateur + shell neuf dans le même dossier.
-10. Découpage J2a / J2b / J2c et reports du §8.
+10. Découpage J2a / J2b / J2c1 / J2c2 et reports du §8.
 11. Les sept réponses du §5.7 : octets gardés jusqu'à l'accusé, protocole du pty-host additif, ConPTY de base dès
     J2a, client pilote, intégration au shell façon Orca, disposition détenue par le démon, raccourcis Linux /
     Windows en Ctrl+Maj.

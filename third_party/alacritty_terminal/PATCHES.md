@@ -107,5 +107,5 @@ Montée de version : recopier la nouvelle version publiée, réappliquer ces lig
 changer l'épinglage `=0.26.0` du `Cargo.toml` racine, puis `cargo test -p nyris-term`.
 
 Analyseur (J2a tâche 7) : savoir l'analyseur au repos demande l'état privé de `vte`, qu'un correctif
-d'`alacritty_terminal` n'atteint pas. `vte` 0.15.0 est donc vendu à son tour, avec 2 lignes listées dans
+d'`alacritty_terminal` n'atteint pas. `vte` 0.15.0 est donc vendu à son tour, ses lignes étant listées dans
 `third_party/vte/PATCHES.md`.

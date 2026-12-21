@@ -21,14 +21,16 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
 - Licence : Apache-2.0, texte complet dans `third_party/alacritty_terminal/LICENSE-APACHE` et
   `LICENSES/Apache-2.0.txt`
 - Modifications : accesseurs publics (`src/term/mod.rs`), bornes de la pile et de la taille des titres,
-  invariant `occ` rétabli dans `Row::grow` ; chaque ligne est marquée `nyris-patch` et listée dans
+  invariant `occ` rétabli dans `Row::grow`, compteur d'historique (`src/grid/mod.rs`), pile des modes du
+  clavier kitty (bogue amont corrigé, accesseurs), lignes coupées par ConPTY recollées
+  (`Config.join_crlf_at_margin`) ; chaque ligne est marquée `nyris-patch` et listée dans
   `third_party/alacritty_terminal/PATCHES.md`, qui fait foi. Dossier `tests/` retiré.
 - `vte` 0.15.0 (analyseur de séquences, dépendance d'`alacritty_terminal`), vendu et modifié :
   dossier `third_party/vte/`, copie de la crate publiée (dépôt <https://github.com/alacritty/vte>,
   commit `3b3da71c34cc1256c7e20981cf03f8eb95e08ffc`), branchée par `[patch.crates-io]`. Copyright Joe
   Wilm, Christian Duerr et les contributeurs. Licence : MIT ou Apache-2.0 au choix, textes dans
   `third_party/vte/LICENSE-MIT` et `third_party/vte/LICENSE-APACHE`. Modifications : accesseurs de
-  l'état sûr de l'analyseur (`is_ground`), chaque ligne marquée `nyris-patch` et listée dans
+  l'état sûr de l'analyseur (`is_ground`), OSC borné à 160 Kio avec `std`, chaque ligne marquée `nyris-patch` et listée dans
   `third_party/vte/PATCHES.md`, qui fait foi ; dossiers `tests/`, `doc/` et `.builds/` retirés.
 - Valeur seulement, sans code copié : séparateurs de mots par défaut d'Alacritty
   (`selection.semantic_escape_chars`), dans `WORD_SEPARATORS` de
@@ -55,9 +57,9 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
 - Modifications de `unix_pty.rs` : commentaires traduits, inspection des processus, tube de
   réveil et nom de terminal explicite retirés, `UnixPtyChild::try_wait` ajouté, blocs `unsafe`
   explicites dans les `unsafe fn` (édition 2024).
-- Modifications de `windows_conpty.rs` : partie de base seulement (création, E/S, redimensionnement,
-  sortie) ; `conpty.dll` embarquée et repli, job objects, lancement des `.cmd`/`.bat` et
-  détection msys retirés ; résolution de l'exécutable durcie (jamais le dossier courant ni une
+- Modifications de `windows_conpty.rs` : partie de base en J2a (création, E/S, redimensionnement,
+  sortie) ; job objects, détection msys / cygwin et lancement des `.cmd`/`.bat` repris en J2c2 (voir
+  plus bas) ; `conpty.dll` embarquée et repli retirés (déplacés en J14) ; résolution de l'exécutable durcie (jamais le dossier courant ni une
   entrée relative de `PATH`, chemin absolu en `lpApplicationName`) ; `windows-sys` et
   `OwnedHandle` de std au lieu de déclarations FFI à la main ; commentaires traduits.
 - Idées seulement, sans code copié : `native/orca-terminal-host/src/pty_session.rs` (écritures
@@ -65,7 +67,7 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `crates/nyris-pty-host/src/session.rs`.
 - `crates/nyris-pty-host/src/process_inspect.rs`, depuis `native/orca-terminal-host/src/process_inspect.rs` :
   `foreground_pgrp` gardé ; noms de processus, enfants, identité de démarrage et job objects Windows
-  retirés ; `process_cwd` ajouté (`proc_pidinfo(PROC_PIDVNODEPATHINFO)` sous macOS, `/proc/<pid>/cwd`
+  retirés de ce fichier (identité de démarrage et job Windows repris ailleurs en J2c2, voir plus bas) ; `process_cwd` ajouté (`proc_pidinfo(PROC_PIDVNODEPATHINFO)` sous macOS, `/proc/<pid>/cwd`
   sous Linux, d'après `src/main/providers/working-directory/process-cwd.ts`).
 - Scripts d'intégration au shell, sous `crates/nyris-daemon/shell-integration/`, d'après
   `src/main/pty/shell-startup/` et `src/main/providers/local-pty/` d'Orca (même commit) :
@@ -132,7 +134,14 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `src/shared/shell/launch/shell-path-quoting.ts` et `shell-argument-quoting.ts` (même commit) ; règles
   seulement, code écrit pour Nyris. Nyris ignore en plus les chemins qu'aucune citation ne protège
   dans tous les shells (`\` sous Unix ; `$`, `` ` ``, `%`, `!`, `^`, `"` et guillemets typographiques
-  sous Windows).
+  sous Windows). Fichiers copiés dans le Finder / l'Explorateur collés comme un dépôt, d'après le genre
+  `file-paths` de `src/renderer/src/components/terminal-pane/clipboard/terminal-clipboard-paste.ts`
+  (même commit) ; comportement seulement.
+- Collage primaire au clic milieu, dans `crates/nyris-app/src/terminal/view.rs` : sous Linux seulement,
+  sélection relâchée écrite dans la sélection primaire et collée au clic milieu hors d'un lien, d'après
+  `src/renderer/src/lib/clipboard/primary-selection/primary-selection.ts` et
+  `src/renderer/src/components/terminal-pane/input/selection/use-terminal-primary-selection-actions.ts`
+  (même commit) ; comportement seulement, code écrit pour Nyris.
 - Confirmation avant de fermer un terminal occupé, dans `crates/nyris-app/src/terminal/close_guard.rs` :
   sonde attendue 4 s au plus, puis confirmation (`RUNNING_CLOSE_PROBE_TIMEOUT_MS` de
   `src/renderer/src/components/terminal/tab-lifecycle/terminal-close-ptys.ts`), dialogue avec case
@@ -157,6 +166,56 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   section du menu du terminal et entrée de liste vide d'après
   `src/renderer/src/components/terminal-pane/quick-commands/TerminalQuickCommandsSubmenu.tsx` (même
   commit) ; valeurs et règles seulement, code écrit pour Nyris.
+- Plafond de terminaux du démon, dans `crates/nyris-daemon/src/terminals/shell.rs` (`terminal_limit`) :
+  valeurs et règle d'Orca, `src/main/daemon/admission/host-terminal-policy.ts` (moitié de la limite de PTY du
+  système, 4096 au plus), `system-pty-limit.ts` (`sysctl -n kern.tty.ptmx_max` sous macOS,
+  `/proc/sys/kernel/pty/max` sous Linux) et `host-terminal-ledger.ts` (256 par défaut) (même commit) ; valeurs
+  et règle seulement.
+- Arbre de processus, dans `crates/nyris-pty-host/src/process_tree.rs` (J2c2, tâche 2) : identité de
+  démarrage d'un processus d'après `process_start_identity` de `native/orca-terminal-host/src/process_inspect.rs`
+  (`proc_pidinfo(PROC_PIDTBSDINFO)`, `pbi_start_tvsec * 1e6 + pbi_start_tvusec` sous macOS, champ 22 de
+  `/proc/<pid>/stat` sous Linux) ; 2 s de grâce avant le SIGKILL des descendants (`DESCENDANT_KILL_GRACE_MS`,
+  `src/main/pty/process-retirement/pty-descendant-termination.ts`) ; tâches d'arrière-plan du shell épargnées
+  (`pty-shell-job-preservation.ts`) (même commit).
+- pty-host, `crates/nyris-pty-host/src/windows_conpty.rs` (J2c2, tâche 3) : job object de chaque enfant
+  ConPTY, créé suspendu puis repris une fois dans son job, et détection des shells msys / cygwin
+  (`is_msys_or_cygwin_shell`), repris de `native/orca-terminal-host/src/windows_conpty.rs` et
+  `native/orca-terminal-host/src/process_inspect.rs` (`OwnedWinJobHandle`) (même commit). Adapté :
+  `KILL_ON_JOB_CLOSE` sur le job de chaque PTY, job obligatoire, `windows-sys`.
+- Scripts `.cmd` / `.bat` (J2c2, tâche 4) : `resolve_comspec`, `quote_cmd_batch_arg` et
+  `build_windows_batch_command_line` de `native/orca-terminal-host/src/windows_conpty.rs`, repris dans
+  `crates/nyris-pty-host/src/windows_conpty.rs` (`comspec`, `quote_batch_arg`, `batch_command_line`) :
+  lancement par `ComSpec /d /s /v:off /c`, `"` et `%` refusés. Ordre PowerShell 7 puis Windows PowerShell
+  d'après `src/main/providers/shell-launch/windows/powershell-executable.ts`, dans
+  `crates/nyris-daemon/src/terminals/shell.rs` (`windows_shell`) (même commit).
+- Curseur hérité de ConPTY (J2c2, tâche 5) : Orca crée toujours la pseudo-console avec `dwFlags = 0`
+  (`native/orca-terminal-host/src/windows_conpty.rs`, même commit) pour ne jamais attendre `ESC[6n`. Nyris
+  passe `PSEUDOCONSOLE_INHERIT_CURSOR` au shell relancé sur un écran restauré (capacité
+  `pty.conpty_inherit_cursor.v1`), l'émulateur du démon répondant à la requête de position.
+- Palette externe suivie, dans `crates/nyris-app/src/terminal/external_palette.rs` : clés, synonymes et règles
+  de refus de `parseExternalPaletteToml` (`src/shared/terminal-themes/external-palette-toml.ts`), mode déduit
+  du fond (`inferTerminalThemeMode`) et couleurs utilisables (`hasUsableTerminalThemeColors`) de
+  `src/shared/terminal-themes/terminal-custom-themes.ts` (l. 168-181), sources, dossiers surveillés et
+  anti-rebond de 150 ms (`src/main/theme/external-palette-watcher.ts`), exemple Omarchy des tests
+  (`src/shared/terminal-themes/external-palette-toml.test.ts`) (même commit).
+- Import des réglages d'autres terminaux, `crates/nyris-app/src/terminal/import/` (même commit) :
+  emplacements des configurations (`src/main/ghostty/discovery.ts`, `src/main/kitty/discovery.ts`,
+  `src/main/warp-themes/discovery.ts`), lecture des lignes et des inclusions (`src/main/ghostty/parser.ts`,
+  `src/main/kitty/parser.ts`), clés reprises et leurs valeurs (`src/main/ghostty/mapper.ts`,
+  `numeric-config-values.ts`, `src/main/kitty/mapper.ts`), fusion des fichiers de Ghostty
+  (`src/main/ghostty/index.ts`), dossiers et clés des thèmes de Ghostty (`theme-resolution.ts`), clés des
+  thèmes Warp et budget d'analyse (`src/main/warp-themes/parser.ts`), bornes de lecture
+  (`config-file-reader.ts`). Réécrit en Rust ; inclusions limitées au dossier de la configuration, lecteur
+  YAML minimal sans ancres à la place de la bibliothèque `yaml`. Aperçu et application
+  (`crates/nyris-app/src/terminal/import/preview.rs`) : seules les valeurs qui changent sont proposées
+  (`src/main/terminal-config-import/settings-changes.ts`), découverte puis aperçu, ou fichier choisi sans
+  filtre d'extension (`src/main/terminal-config-import/preview.ts`, `choose-config-file.ts`). Réécrit en
+  Rust ; comparaison sur les réglages effectifs, nom de thème rendu libre au lieu d'écraser un fichier.
+- Terminal flottant, dans `crates/nyris-app/src/floating.rs` : valeurs de géométrie (920 × 560 par défaut,
+  minimum 420 × 280, 36 px au-dessus du bas, marge de 12 px une fois agrandi) d'après
+  `src/renderer/src/components/floating-terminal/geometry/floating-terminal-panel-bounds.ts`, et raccourci
+  Mod+Alt+A (`src/shared/keybindings/definitions-core-1.ts`, `floatingTerminal.toggle`) (même commit) ; valeurs seulement, code écrit pour
+  Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

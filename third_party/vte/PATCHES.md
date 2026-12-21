@@ -25,7 +25,7 @@ amont : un programme pouvait faire grossir la mémoire du démon sans fin). Au-d
 terminateur (BEL, CAN, SUB ou ESC, dont ST : un ESC nu ouvre la séquence suivante, comme en amont
 pour tout OSC), sans être transmise, et l'analyseur repart propre. Le chemin `no_std`
 d'amont tronque au lieu d'ignorer : inchangé. Test : `oversized_osc_is_dropped_and_parser_recovers` dans
-`crates/nyris-term/tests/roundtrip.rs` (ce dossier est hors du workspace).
+`crates/nyris-term/tests/roundtrip.rs` (`third_party/vte` est hors du workspace).
 
 ```rust
 // src/lib.rs, après `const MAX_OSC_RAW`
