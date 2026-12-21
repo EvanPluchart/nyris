@@ -26,7 +26,7 @@ use crate::commands::{
     ClosePane, CopyTerminalContext, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion,
     FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal, OpenPalette, OpenSettings,
     RetryDaemon, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalPaste, TerminalReset,
-    TerminalSelectAll, ToggleSidebar,
+    TerminalSelectAll, TerminalSelectMode, ToggleSidebar,
 };
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive, status_label};
 use crate::gpui_tokio::Tokio;
@@ -329,6 +329,22 @@ impl Shell {
         }
     }
 
+    /// `f` sur le panneau actif, seulement si c'est sa propre vue qui a le focus : un champ du panneau
+    /// (sous le contexte `Terminal`) garde ses touches, la copie, le collage et la sélection ne
+    /// visent pas le shell à sa place.
+    fn on_focused(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut TerminalView, &mut Context<TerminalView>),
+    ) {
+        if let Some(view) = self.workspace.read(cx).active_view()
+            && view.read(cx).focus_handle().is_focused(window)
+        {
+            view.update(cx, f);
+        }
+    }
+
     fn font_size(&mut self, step: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace
             .update(cx, |ws, cx| ws.change_font_size(step, window, cx));
@@ -541,13 +557,16 @@ impl Render for Shell {
                 s.workspace.update(cx, |ws, cx| ws.focus_pane(false, w, cx))
             }))
             .on_action(
-                cx.listener(|s, _: &TerminalCopy, _, cx| s.on_active(cx, |v, cx| v.copy(cx))),
+                cx.listener(|s, _: &TerminalCopy, w, cx| s.on_focused(w, cx, |v, cx| v.copy(cx))),
             )
             .on_action(
-                cx.listener(|s, _: &TerminalPaste, _, cx| s.on_active(cx, |v, cx| v.paste(cx))),
+                cx.listener(|s, _: &TerminalPaste, w, cx| s.on_focused(w, cx, |v, cx| v.paste(cx))),
             )
-            .on_action(cx.listener(|s, _: &TerminalSelectAll, _, cx| {
-                s.on_active(cx, |v, cx| v.select_all(cx))
+            .on_action(cx.listener(|s, _: &TerminalSelectAll, w, cx| {
+                s.on_focused(w, cx, |v, cx| v.select_all(cx))
+            }))
+            .on_action(cx.listener(|s, _: &TerminalSelectMode, w, cx| {
+                s.on_focused(w, cx, |v, cx| v.select_mode(cx))
             }))
             .on_action(cx.listener(|s, _: &TerminalClear, _, cx| {
                 s.on_active(cx, |v, cx| v.clear(false, cx))
@@ -1139,6 +1158,120 @@ mod tests {
             let pasted = b"\x1b[200~a\rb\x1b[201~".to_vec();
             assert_eq!(inputs(&mut ends), [pasted.clone(), pasted], "{os:?}");
         }
+    }
+
+    /// Raccourci du mode marque : ⌘⇧M sur macOS, Ctrl+Maj+M ailleurs.
+    const MARK_KEY: &str = if cfg!(target_os = "macos") {
+        "cmd-shift-m"
+    } else {
+        "ctrl-shift-m"
+    };
+
+    fn marking(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+    ) -> Option<crate::terminal::selection::GridPoint> {
+        view.read_with(cx, |v, _| v.marking)
+    }
+
+    /// Mode marque au clavier de bout en bout : la marque part du curseur, Maj+→ ×6 sélectionne
+    /// « bonjour » (la cellule de la marque comprise), Entrée copie et sort ; vers la gauche et par
+    /// la touche de copie du système de même ; rien au shell.
+    #[gpui::test]
+    fn mark_mode_extends_and_copies(cx: &mut TestAppContext) {
+        use crate::terminal::selection::GridPoint;
+        let (shell, cx) = setup(cx, "[]");
+        let (view, mut ends) = offline_pane(&shell, &["bonjour monde"], cx);
+        sent(&mut ends);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("avant".into()));
+        cx.simulate_keystrokes(MARK_KEY);
+        frame(cx);
+        assert_eq!(marking(&view, cx), Some(GridPoint::new(0, 0)));
+        cx.simulate_keystrokes("shift-right shift-right shift-right shift-right shift-right");
+        frame(cx);
+        assert_eq!(clipboard(cx).as_deref(), Some("avant"), "pas encore copié");
+        cx.simulate_keystrokes("shift-right enter");
+        frame(cx);
+        assert_eq!(clipboard(cx).as_deref(), Some("bonjour"));
+        assert_eq!(marking(&view, cx), None, "mode quitté");
+        // Vers la gauche : de « r » au début, copié par ⌘C (Ctrl+Maj+C).
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("avant".into()));
+        cx.simulate_keystrokes(MARK_KEY);
+        cx.simulate_keystrokes("right right right right right right");
+        cx.simulate_keystrokes("shift-left shift-left shift-left shift-left shift-left shift-left");
+        frame(cx);
+        assert_eq!(marking(&view, cx), Some(GridPoint::new(0, 0)));
+        cx.simulate_keystrokes(&app_key("c"));
+        frame(cx);
+        assert_eq!(clipboard(cx).as_deref(), Some("bonjour"));
+        assert_eq!(marking(&view, cx), None, "mode quitté");
+        assert!(inputs(&mut ends).is_empty(), "rien au shell");
+        // Le raccourci bascule : une seconde fois, il quitte.
+        cx.simulate_keystrokes(MARK_KEY);
+        cx.simulate_keystrokes(MARK_KEY);
+        frame(cx);
+        assert_eq!(marking(&view, cx), None);
+    }
+
+    /// Le collage ne part pas au shell en mode marque (⌘V, Ctrl+Maj+V, Maj+Inser) ; sorti, il part.
+    #[gpui::test]
+    fn mark_mode_blocks_paste(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let (view, mut ends) = offline_pane(&shell, &["bonjour monde"], cx);
+        sent(&mut ends);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("x".into()));
+        cx.simulate_keystrokes(MARK_KEY);
+        cx.simulate_keystrokes(&app_key("v"));
+        if cfg!(not(target_os = "macos")) {
+            cx.simulate_keystrokes("shift-insert");
+        }
+        frame(cx);
+        assert!(inputs(&mut ends).is_empty());
+        assert!(marking(&view, cx).is_some(), "toujours en mode marque");
+        cx.simulate_keystrokes("escape");
+        cx.simulate_keystrokes(&app_key("v"));
+        frame(cx);
+        assert_eq!(inputs(&mut ends), [b"x".to_vec()]);
+    }
+
+    /// Les actions de copie, de collage et de sélection n'agissent que sur la vue qui a le focus :
+    /// un champ du panneau (sous le même contexte `Terminal`) garde ses touches. La palette, qui
+    /// rend le focus à la vue avant, les lance.
+    #[gpui::test]
+    fn terminal_actions_need_the_view_focus(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let (view, mut ends) = offline_pane(&shell, &["bonjour monde"], cx);
+        sent(&mut ends);
+        cx.update(|window, cx| shell.read(cx).focus_handle.clone().focus(window, cx));
+        frame(cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("x".into()));
+        cx.dispatch_action(TerminalSelectMode);
+        cx.dispatch_action(TerminalSelectAll);
+        cx.dispatch_action(TerminalPaste);
+        frame(cx);
+        assert_eq!(marking(&view, cx), None);
+        assert!(view.read_with(cx, |v, _| v.selection.is_none()));
+        assert!(inputs(&mut ends).is_empty(), "rien collé");
+        // Le focus à la vue : les touches du système agissent.
+        cx.update(|window, cx| view.read(cx).focus_handle().clone().focus(window, cx));
+        frame(cx);
+        cx.simulate_keystrokes(&app_key("a"));
+        frame(cx);
+        assert!(view.read_with(cx, |v, _| v.selection.is_some()));
+        cx.simulate_keystrokes(MARK_KEY);
+        frame(cx);
+        assert!(marking(&view, cx).is_some());
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        assert_eq!(marking(&view, cx), None);
+        // Depuis la palette : le dialogue a pris le focus, l'action revient à la vue.
+        cx.simulate_keystrokes(&app_key("k"));
+        frame(cx);
+        cx.simulate_input("selection au clavier");
+        frame(cx);
+        cx.simulate_keystrokes("enter");
+        frame(cx);
+        assert!(marking(&view, cx).is_some(), "lancé depuis la palette");
     }
 
     /// Effacer et réinitialiser partent à leur place parmi les frappes ; sans démon, un avis et

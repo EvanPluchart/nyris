@@ -277,6 +277,7 @@ impl TerminalElement {
 }
 
 /// Texte d'une rangée pour le lecteur d'écran, gardé par révision.
+#[derive(Default)]
 pub struct A11yRow {
     /// Caractères des cellules (espacements sautés).
     text: String,
@@ -331,7 +332,7 @@ impl TerminalView {
         if !line.is_empty() {
             lines.push(line.trim_end().to_owned());
         }
-        let label = match &model.title {
+        let mut label = match &model.title {
             Some(title) => format!("Terminal — {title}"),
             None => "Terminal".into(),
         };
@@ -349,11 +350,14 @@ impl TerminalView {
                 text
             }
         };
-        [
-            label,
-            lines.join("\n"),
-            format!("Ligne du curseur : {cursor_line}"),
-        ]
+        let mut description = format!("Ligne du curseur : {cursor_line}");
+        // Mode marque : annoncé, avec la ligne que la marque occupe.
+        if let Some(at) = self.marking {
+            label = format!("Sélection au clavier — {label}");
+            let text = model.row_at(at.line).map(a11y_row).unwrap_or_default().text;
+            description = format!("Ligne de la marque : {}", text.trim_end());
+        }
+        [label, lines.join("\n"), description]
     }
 }
 
@@ -378,6 +382,8 @@ pub struct Prepaint {
     selection: Vec<Option<Range<u16>>>,
     selection_bg: Hsla,
     cursor: Option<Cursor>,
+    /// Marque du mode marque, par-dessus le curseur.
+    mark: Option<Cursor>,
     hitbox: Hitbox,
 }
 
@@ -484,7 +490,7 @@ impl Element for TerminalElement {
                     }
                 }
             }
-            if let Some(c) = &p.cursor {
+            for c in p.cursor.iter().chain(&p.mark) {
                 paint_cursor(c, p.cell.height, window, cx);
             }
             if let Some((origin, line)) = &p.preedit {
@@ -635,6 +641,7 @@ impl TerminalView {
 
         let origin = bounds.origin + point(px(pad.0), px(pad.1));
         let cursor = self.cursor(visible, &look, font_size, origin, window);
+        let mark = self.mark_cursor(visible, origin);
         let preedit = self.marked.as_ref().map(|text| {
             let run = TextRun {
                 len: text.len(),
@@ -662,6 +669,10 @@ impl TerminalView {
                 .enumerate()
                 .filter_map(|(v, r)| Some((v, r.clone()?)))
                 .collect();
+            self.painted_mark = self.marking.zip(mark.as_ref()).map(|(at, c)| {
+                let row = at.line + self.model.display_offset as i64;
+                (row as usize, at.col, c.color)
+            });
             self.painted_lines = lines.iter().map(|(l, ..)| l.text.clone()).collect();
             self.painted_underlines = lines
                 .iter()
@@ -683,6 +694,7 @@ impl TerminalView {
             selection,
             selection_bg: hsla(self.palette.selection_bg),
             cursor,
+            mark,
             hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),
         }
     }
@@ -717,7 +729,8 @@ impl TerminalView {
     ) -> Option<Cursor> {
         let model = &self.model;
         let row = model.cursor.line as usize + model.display_offset;
-        if model.modes & modes::SHOW_CURSOR == 0 || row >= visible {
+        // Mode marque : la marque, creuse, part du curseur du shell et s'y confondrait.
+        if model.modes & modes::SHOW_CURSOR == 0 || row >= visible || self.marking.is_some() {
             return None;
         }
         let (style, blink) = effective_cursor(
@@ -738,11 +751,7 @@ impl TerminalView {
         let m = self.metrics;
         let origin = origin + point(m.width * col as f32, m.height * row as f32);
         let width = if wide { m.width * 2.0 } else { m.width };
-        let color = model
-            .colors
-            .get(&CURSOR)
-            .copied()
-            .unwrap_or(self.palette.cursor);
+        let color = self.cursor_color();
         let hollow = !self.focused;
         let text = (style == CursorStyle::Block && !hollow)
             .then_some(cell)
@@ -763,8 +772,41 @@ impl TerminalView {
             bounds: Bounds::new(origin, size(width, m.height)),
             style,
             hollow,
-            color: hsla(color),
+            color,
             text,
+        })
+    }
+
+    /// Couleur du curseur : celle du programme (OSC 12) ou de la palette.
+    fn cursor_color(&self) -> Hsla {
+        hsla(
+            self.model
+                .colors
+                .get(&CURSOR)
+                .copied()
+                .unwrap_or(self.palette.cursor),
+        )
+    }
+
+    /// Marque du mode marque : bloc creux de la couleur du curseur sur sa cellule, si elle est
+    /// dans la vue.
+    fn mark_cursor(&self, visible: usize, origin: gpui::Point<Pixels>) -> Option<Cursor> {
+        let at = self.marking?;
+        let row = usize::try_from(at.line + self.model.display_offset as i64)
+            .ok()
+            .filter(|&row| row < visible)?;
+        let empty = v1::Row::default();
+        let cells = cells(self.model.row_at(at.line).unwrap_or(&empty));
+        let wide = cells.get(usize::from(at.col)).is_some_and(|c| c.width == 2);
+        let m = self.metrics;
+        let origin = origin + point(m.width * f32::from(at.col), m.height * row as f32);
+        let width = if wide { m.width * 2.0 } else { m.width };
+        Some(Cursor {
+            bounds: Bounds::new(origin, size(width, m.height)),
+            style: CursorStyle::Block,
+            hollow: true,
+            color: self.cursor_color(),
+            text: None,
         })
     }
 }

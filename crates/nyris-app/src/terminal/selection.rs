@@ -99,6 +99,27 @@ impl Selection {
         }
     }
 
+    /// Sélection simple du mode marque, de l'ancre `a` à la marque `b`, leurs deux cellules
+    /// comprises : le point le plus tôt dans la lecture prend la moitié gauche, l'autre la droite
+    /// (ancre à gauche d'une tête à droite, ou l'inverse quand la marque remonte).
+    pub fn marked(a: GridPoint, b: GridPoint) -> Self {
+        let (first, second) = if (a.line, a.col) <= (b.line, b.col) {
+            (Side::Left, Side::Right)
+        } else {
+            (Side::Right, Side::Left)
+        };
+        Self {
+            anchor: GridPoint { side: first, ..a },
+            head: GridPoint { side: second, ..b },
+            kind: SelectionKind::Simple,
+        }
+    }
+
+    /// Point du clic (ou de l'ancre du mode marque).
+    pub fn anchor(&self) -> GridPoint {
+        self.anchor
+    }
+
     pub fn extend(&mut self, to: GridPoint) {
         // Maj-clic après « Tout sélectionner » : une sélection ordinaire depuis le haut.
         if self.kind == SelectionKind::All {
@@ -328,6 +349,128 @@ fn logical_end(model: &ScreenModel, mut line: i64) -> i64 {
         line += 1;
     }
     line
+}
+
+/// Déplacement du curseur de marque (`TerminalSelectMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkMove {
+    Left,
+    Right,
+    Up,
+    Down,
+    /// Fin du mot suivant et début du mot précédent (⌥ ou Ctrl + flèche), comme dans un éditeur
+    /// macOS : Maj + mot depuis le début d'un mot le sélectionne exactement.
+    WordRight,
+    WordLeft,
+    /// Première cellule de la rangée, dernière cellule non vide de la rangée.
+    LineStart,
+    LineEnd,
+    /// Un écran de lignes.
+    PageUp,
+    PageDown,
+}
+
+/// Cellule voisine dans le sens de lecture (`dir` ±1), d'une rangée à l'autre ; `None` aux bords
+/// (`top` : plus haute ligne permise). Saute l'espacement d'un caractère large.
+fn walk(model: &ScreenModel, p: GridPoint, dir: i64, top: i64) -> Option<GridPoint> {
+    let last_col = model.cols.saturating_sub(1);
+    let col = i64::from(p.col) + dir;
+    let q = if (0..=i64::from(last_col)).contains(&col) {
+        GridPoint::new(p.line, col as u16)
+    } else {
+        let line = p.line + dir;
+        if line < top || line >= i64::from(model.lines) {
+            return None;
+        }
+        GridPoint::new(line, if dir < 0 { last_col } else { 0 })
+    };
+    if is_spacer(model, q) {
+        return walk(model, q, dir, top);
+    }
+    Some(q)
+}
+
+/// Espacement qui suit un caractère large.
+fn is_spacer(model: &ScreenModel, p: GridPoint) -> bool {
+    model.row_at(p.line).is_some_and(|row| {
+        cells(row)
+            .get(usize::from(p.col))
+            .is_some_and(|c| c.width == 0)
+    })
+}
+
+/// Mot qui continue d'une cellule à l'autre : même rangée, ou rangée du dessus repliée.
+fn joined(model: &ScreenModel, p: GridPoint, q: GridPoint) -> bool {
+    p.line == q.line
+        || model
+            .row_at(p.line.min(q.line))
+            .is_some_and(|row| row.wrapped)
+}
+
+/// Fin du mot suivant : séparateurs passés, puis le mot jusqu'à sa dernière cellule.
+fn word_right(model: &ScreenModel, at: GridPoint, top: i64) -> Option<GridPoint> {
+    let mut p = walk(model, at, 1, top)?;
+    while !in_word(model, p) {
+        p = walk(model, p, 1, top)?;
+    }
+    while let Some(q) = walk(model, p, 1, top).filter(|&q| joined(model, p, q) && in_word(model, q))
+    {
+        p = q;
+    }
+    Some(p)
+}
+
+/// Début du mot précédent.
+fn word_left(model: &ScreenModel, at: GridPoint, top: i64) -> Option<GridPoint> {
+    let mut p = walk(model, at, -1, top)?;
+    while !in_word(model, p) {
+        p = walk(model, p, -1, top)?;
+    }
+    while let Some(q) =
+        walk(model, p, -1, top).filter(|&q| joined(model, p, q) && in_word(model, q))
+    {
+        p = q;
+    }
+    Some(p)
+}
+
+/// Où va la marque `at` pour `mv`, restée dans la grille : jusqu'à la limite d'historique pour les
+/// lignes (la vue en demande les pages), jusqu'à l'historique chargé pour les mots (la recherche
+/// ne parcourt pas des lignes absentes). Une marque qui ne peut pas bouger reste en place.
+pub fn mark_move(model: &ScreenModel, at: GridPoint, mv: MarkMove) -> GridPoint {
+    let at = GridPoint::new(at.line, at.col);
+    let (top, loaded) = (
+        -(model.history_limit() as i64),
+        -(model.loaded_history() as i64),
+    );
+    let page = i64::from(model.lines.max(1));
+    // Même colonne sur une autre ligne, ramenée sur le caractère large qu'elle coupe.
+    let vertical = |by: i64| {
+        let line = (at.line + by).max(top).min(i64::from(model.lines) - 1);
+        let to = GridPoint::new(line, at.col.min(model.cols.saturating_sub(1)));
+        if is_spacer(model, to) {
+            GridPoint::new(line, to.col - 1)
+        } else {
+            to
+        }
+    };
+    match mv {
+        MarkMove::Left => walk(model, at, -1, top).unwrap_or(at),
+        MarkMove::Right => walk(model, at, 1, top).unwrap_or(at),
+        MarkMove::Up => vertical(-1),
+        MarkMove::Down => vertical(1),
+        MarkMove::PageUp => vertical(-page),
+        MarkMove::PageDown => vertical(page),
+        MarkMove::WordRight => word_right(model, at, loaded).unwrap_or(at),
+        MarkMove::WordLeft => word_left(model, at, loaded).unwrap_or(at),
+        MarkMove::LineStart => GridPoint::new(at.line, 0),
+        MarkMove::LineEnd => {
+            let last = model
+                .row_at(at.line)
+                .and_then(|row| cells(row).iter().rposition(|c| !c.text.trim().is_empty()));
+            GridPoint::new(at.line, last.map_or(0, |col| col as u16))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -712,5 +855,119 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(sel.after_frame(&effect, &m), None);
+    }
+    /// Mode marque : les deux cellules sont prises, dans les deux sens ; sur une seule cellule, elle
+    /// seule ; un caractère large aux bouts en entier.
+    #[test]
+    fn marked_selection_includes_both_cells() {
+        let m = model(20, &[("bonjour monde", false)], &[]);
+        assert_eq!(Selection::marked(p(0, 0), p(0, 6)).text(&m), "bonjour");
+        assert_eq!(Selection::marked(p(0, 6), p(0, 0)).text(&m), "bonjour");
+        assert_eq!(Selection::marked(p(0, 3), p(0, 3)).text(&m), "j");
+        // Sur deux lignes, vers le haut : de la cellule de la marque à celle de l'ancre.
+        let m = model(10, &[("abc", false), ("def", false)], &[]);
+        assert_eq!(Selection::marked(p(1, 1), p(0, 1)).text(&m), "bc\nde");
+        assert_eq!(Selection::marked(p(0, 1), p(1, 1)).text(&m), "bc\nde");
+        // « a日 本 b » : 日 en colonnes 1-2, 本 en 3-4 ; ancre et marque sur les cellules larges.
+        let wide = v1::Row {
+            runs: vec![v1::StyleRun {
+                text: "a日 本 b".into(),
+                widths: vec![0, 1, 2, 1, 2, 0],
+                ..Default::default()
+            }],
+            wrapped: false,
+        };
+        let mut m = model(10, &[("", false)], &[]);
+        m.apply_frame(&v1::Frame {
+            cols: 10,
+            lines: 1,
+            rows: vec![v1::FrameRow {
+                index: 0,
+                row: Some(wide),
+            }],
+            ..Default::default()
+        });
+        assert_eq!(Selection::marked(p(0, 1), p(0, 3)).text(&m), "日本");
+        assert_eq!(Selection::marked(p(0, 3), p(0, 1)).text(&m), "日本");
+        assert_eq!(Selection::marked(p(0, 3), p(0, 3)).text(&m), "本");
+    }
+
+    /// Déplacements de la marque : flèches d'une rangée à l'autre, mots (fin du suivant, début du
+    /// précédent), bords de rangée, pages, bornes de la grille.
+    #[test]
+    fn mark_moves_by_cell_word_line_and_page() {
+        let m = model(
+            20,
+            &[("bonjour monde, ça va", false), ("", false), ("fin", false)],
+            &["h1", "h2", "h3", "h4"],
+        );
+        let go = |from: GridPoint, mv| mark_move(&m, from, mv);
+        // Gauche et droite passent d'une rangée à l'autre ; bornées au bout de la grille.
+        assert_eq!(go(p(0, 19), MarkMove::Right), p(1, 0));
+        assert_eq!(go(p(1, 0), MarkMove::Left), p(0, 19));
+        assert_eq!(go(p(2, 19), MarkMove::Right), p(2, 19));
+        // Haut et bas gardent la colonne ; bas de l'écran et sommet de l'historique en butée.
+        assert_eq!(go(p(0, 5), MarkMove::Down), p(1, 5));
+        assert_eq!(go(p(2, 5), MarkMove::Down), p(2, 5));
+        assert_eq!(go(p(0, 5), MarkMove::Up), p(-1, 5));
+        // Mots : fin du suivant, début du précédent, sur la même rangée.
+        let mut at = p(0, 0);
+        for end in [6, 12, 16, 19] {
+            at = go(at, MarkMove::WordRight);
+            assert_eq!(at, p(0, end));
+        }
+        // Plus de mot au-delà de « va » avant la dernière rangée : « fin ».
+        assert_eq!(go(at, MarkMove::WordRight), p(2, 2));
+        assert_eq!(go(p(2, 2), MarkMove::WordRight), p(2, 2), "plus de mot");
+        for start in [18, 15, 8, 0] {
+            at = go(at, MarkMove::WordLeft);
+            assert_eq!(at, p(0, start));
+        }
+        // Début du mot « h4 » (le plus ancien chargé) : rien de plus haut.
+        assert_eq!(go(p(-4, 1), MarkMove::WordLeft), p(-4, 0));
+        assert_eq!(go(p(-4, 0), MarkMove::WordLeft), p(-4, 0));
+        // Bords de rangée : début, dernière cellule non vide (0 sur une rangée vide).
+        assert_eq!(go(p(0, 9), MarkMove::LineStart), p(0, 0));
+        assert_eq!(go(p(0, 3), MarkMove::LineEnd), p(0, 19));
+        assert_eq!(go(p(2, 0), MarkMove::LineEnd), p(2, 2));
+        assert_eq!(go(p(1, 7), MarkMove::LineEnd), p(1, 0));
+        // Page : un écran (3 lignes) vers le haut et vers le bas, borné.
+        assert_eq!(go(p(0, 4), MarkMove::PageUp), p(-3, 4));
+        assert_eq!(go(p(-3, 4), MarkMove::PageDown), p(0, 4));
+        assert_eq!(go(p(1, 4), MarkMove::PageDown), p(2, 4));
+    }
+
+    /// Un mot coupé par le repli d'une rangée reste un mot ; sans repli, la rangée le coupe. La marque
+    /// saute l'espacement d'un caractère large.
+    #[test]
+    fn mark_words_follow_wrap_and_wide_chars() {
+        let m = model(4, &[("x ab", true), ("cd y", false), ("zzzz", false)], &[]);
+        // De « x » : le mot « abcd » finit rangée 1, colonne 1.
+        assert_eq!(mark_move(&m, p(0, 0), MarkMove::WordRight), p(1, 1));
+        assert_eq!(mark_move(&m, p(1, 1), MarkMove::WordLeft), p(0, 2));
+        // Rangée pleine non repliée : « y » et « zzzz » sont deux mots.
+        assert_eq!(mark_move(&m, p(1, 3), MarkMove::WordRight), p(2, 3));
+        assert_eq!(mark_move(&m, p(2, 0), MarkMove::WordLeft), p(1, 3));
+        let wide = v1::Row {
+            runs: vec![v1::StyleRun {
+                text: "a日 本 b".into(),
+                widths: vec![0, 1, 2, 1, 2, 0],
+                ..Default::default()
+            }],
+            wrapped: false,
+        };
+        let mut m = model(10, &[("", false)], &[]);
+        m.apply_frame(&v1::Frame {
+            cols: 10,
+            lines: 1,
+            rows: vec![v1::FrameRow {
+                index: 0,
+                row: Some(wide),
+            }],
+            ..Default::default()
+        });
+        assert_eq!(mark_move(&m, p(0, 0), MarkMove::Right), p(0, 1));
+        assert_eq!(mark_move(&m, p(0, 1), MarkMove::Right), p(0, 3));
+        assert_eq!(mark_move(&m, p(0, 3), MarkMove::Left), p(0, 1));
     }
 }

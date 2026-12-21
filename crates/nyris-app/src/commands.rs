@@ -27,6 +27,7 @@ actions!(
         TerminalCopy,
         TerminalPaste,
         TerminalSelectAll,
+        TerminalSelectMode,
         TerminalClear,
         TerminalReset,
         FontSizeIncrease,
@@ -182,6 +183,12 @@ pub fn commands() -> Vec<CommandInfo> {
             &["sélection", "tout", "select"],
         ),
         command(
+            TerminalSelectMode,
+            "Sélection au clavier",
+            "Terminal",
+            &["sélection", "marque", "clavier", "mark"],
+        ),
+        command(
             TerminalClear,
             "Effacer l'écran et l'historique",
             "Terminal",
@@ -247,9 +254,9 @@ mod tests {
                 c.action.name()
             );
         }
-        // Six commandes de panneaux, neuf de presse-papiers, d'écran et de police.
+        // Six commandes de panneaux, dix de presse-papiers, de sélection, d'écran et de police.
         let terminal = list.iter().filter(|c| c.category == "Terminal").count();
-        assert_eq!(terminal, 15);
+        assert_eq!(terminal, 16);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

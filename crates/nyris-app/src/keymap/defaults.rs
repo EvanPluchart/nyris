@@ -6,7 +6,7 @@ use crate::commands::{
     ClosePane, CloseWindow, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion,
     FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal, OpenKeybindings, OpenPalette,
     OpenSettings, Quit, SplitDown, SplitRight, TerminalCopy, TerminalPaste, TerminalSelectAll,
-    ToggleSidebar,
+    TerminalSelectMode, ToggleSidebar,
 };
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
@@ -117,6 +117,12 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         (
             pick("cmd-a", "ctrl-shift-a"),
             Box::new(TerminalSelectAll),
+            Some("Terminal"),
+        ),
+        // Mode marque de Windows Terminal : sélection au clavier.
+        (
+            pick("cmd-shift-m", "ctrl-shift-m"),
+            Box::new(TerminalSelectMode),
             Some("Terminal"),
         ),
         // Taille de police, partout ; ⌘= (Ctrl+=) affiché plutôt que ⌘+.
@@ -293,6 +299,14 @@ mod tests {
             "ctrl-shift-a",
             "ctrl-shift-a",
             "nyris::TerminalSelectAll",
+            Some("Terminal"),
+        ),
+        // Mode marque de Windows Terminal.
+        (
+            "cmd-shift-m",
+            "ctrl-shift-m",
+            "ctrl-shift-m",
+            "nyris::TerminalSelectMode",
             Some("Terminal"),
         ),
         ("cmd-=", "ctrl-=", "ctrl-=", "nyris::FontSizeIncrease", None),

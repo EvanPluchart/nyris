@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Font,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Styled,
-    Subscription, Task, UTF16Selection, Window, div, font,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollEvent, Styled, Subscription, Task, UTF16Selection, Window, div, font,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
@@ -28,7 +28,7 @@ use super::mouse::{
     MouseAction, MouseMode, ReportButton, ScrollAccumulator, autoscroll_lines, cell_at,
     encode_mouse, mouse_mode, side_at,
 };
-use super::selection::{GridPoint, Selection, SelectionKind, Side};
+use super::selection::{GridPoint, MarkMove, Selection, SelectionKind, Side, mark_move};
 use super::theme::{Rgb, TermPalette, effective_cursor, palette_for};
 use crate::menus::show_toast;
 use crate::settings::TerminalSettings;
@@ -95,6 +95,9 @@ pub struct TerminalView {
     /// « reconnexion », comme sans lien.
     reattaching: bool,
     pub(crate) selection: Option<Selection>,
+    /// Mode marque (`TerminalSelectMode`) : cellule de la marque, partie du curseur du shell. Les
+    /// touches sont au mode, rien ne part au shell ; l'ancre est celle de `selection`.
+    pub(crate) marking: Option<GridPoint>,
     /// Glissé de sélection commencé dans cette vue.
     selecting: bool,
     /// Glissé de sélection hors de la grille, en hauteur : la vue défile tant qu'il y reste.
@@ -126,6 +129,9 @@ pub struct TerminalView {
     /// Pointeur posé au dernier rendu.
     #[cfg(test)]
     pub painted_pointer: Option<gpui::CursorStyle>,
+    /// Marque peinte : ligne affichée, colonne, couleur.
+    #[cfg(test)]
+    pub painted_mark: Option<(usize, u16, gpui::Hsla)>,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -231,6 +237,7 @@ impl TerminalView {
             relaunch_error: None,
             reattaching: false,
             selection: None,
+            marking: None,
             selecting: false,
             autoscroll: None,
             reported: None,
@@ -251,6 +258,8 @@ impl TerminalView {
             a11y_rows_built: 0,
             #[cfg(test)]
             painted_pointer: None,
+            #[cfg(test)]
+            painted_mark: None,
         }
     }
 
@@ -294,6 +303,10 @@ impl TerminalView {
 
     /// Octets tapés : la vue revient en bas, le curseur se rallume.
     pub fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        // Mode marque : aucune frappe n'atteint le shell, d'où qu'elle vienne (texte, IME, collage).
+        if self.marking.is_some() {
+            return;
+        }
         if self.link.is_none() {
             offline_hint(cx);
             return;
@@ -315,6 +328,8 @@ impl TerminalView {
     /// manquantes d'abord, sans bloquer l'interface, puis une seule écriture. Une copie plus récente
     /// remplace celle en attente.
     pub fn copy(&mut self, cx: &mut Context<Self>) {
+        // Copie du mode marque : il se quitte, la sélection reste (la copie en attente la relit).
+        self.leave_mark(cx);
         self.pending_copy = None;
         let all = matches!(&self.selection, Some(s) if s.kind == SelectionKind::All);
         let ready = if all {
@@ -419,6 +434,9 @@ impl TerminalView {
     /// Presse-papiers → file d'entrée, en un bloc (la file le découpe en morceaux de 64 KiB, sans
     /// frappe intercalée) ; encadré en mode collage, sélection effacée, vue en bas.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
+        if self.marking.is_some() {
+            return;
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
@@ -436,9 +454,110 @@ impl TerminalView {
     /// De la plus ancienne ligne chargée à la dernière ligne de l'écran (la sélection au clavier de
     /// J2b).
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.marking = None;
         let top = GridPoint::new(-(self.model.loaded_history() as i64), 0);
         self.selection = Some(Selection::new(top, SelectionKind::All));
         cx.notify();
+    }
+
+    /// Mode marque (Windows Terminal) : la marque part du curseur du shell, les flèches la
+    /// déplacent, Maj étend la sélection (ancre et marque comprises), Entrée ou ⌘C copient et
+    /// sortent, Échap sort. Déjà en mode marque : le quitte, sélection effacée.
+    pub fn select_mode(&mut self, cx: &mut Context<Self>) {
+        self.selection = None;
+        if self.marking.is_some() {
+            self.leave_mark(cx);
+            return;
+        }
+        // Une pré-édition d'IME ne survivrait pas au mode : les touches ne lui vont plus.
+        self.marked = None;
+        let c = self.model.cursor;
+        let col = u16::try_from(c.col).unwrap_or(u16::MAX);
+        self.marking = Some(GridPoint::new(
+            i64::from(c.line).min(i64::from(self.model.lines) - 1),
+            col.min(self.model.cols.saturating_sub(1)),
+        ));
+        self.follow_mark(cx);
+        cx.notify();
+    }
+
+    /// Sort du mode marque ; la sélection reste.
+    fn leave_mark(&mut self, cx: &mut Context<Self>) {
+        if self.marking.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Touche du mode marque (la propagation est déjà arrêtée : rien n'en part au shell).
+    fn mark_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let m = ks.modifiers;
+        let word = m.alt || m.control;
+        let mv = match ks.key.as_str() {
+            "enter" => {
+                self.copy(cx);
+                return;
+            }
+            "escape" => {
+                self.selection = None;
+                self.leave_mark(cx);
+                return;
+            }
+            // ⌘← et ⌘→ : début et fin de rangée, comme au shell sous macOS.
+            "left" if m.platform => MarkMove::LineStart,
+            "right" if m.platform => MarkMove::LineEnd,
+            "left" if word => MarkMove::WordLeft,
+            "right" if word => MarkMove::WordRight,
+            "left" => MarkMove::Left,
+            "right" => MarkMove::Right,
+            "up" => MarkMove::Up,
+            "down" => MarkMove::Down,
+            "home" => MarkMove::LineStart,
+            "end" => MarkMove::LineEnd,
+            "pageup" => MarkMove::PageUp,
+            "pagedown" => MarkMove::PageDown,
+            _ => return,
+        };
+        let Some(at) = self.marking else {
+            return;
+        };
+        // Ancre : celle de la sélection en cours, sinon la marque avant ce déplacement.
+        let anchor = self.selection.as_ref().map_or(at, Selection::anchor);
+        self.marking = Some(mark_move(&self.model, at, mv));
+        self.follow_mark(cx);
+        self.selection = self
+            .marking
+            .filter(|_| m.shift)
+            .map(|to| Selection::marked(anchor, to));
+        cx.notify();
+    }
+
+    /// La vue suit la marque : elle défile d'autant que la marque en sort (page d'historique
+    /// demandée au besoin). `scroll_lines` garde ses bornes, notamment sur un historique en échec :
+    /// la vue s'arrête au sommet chargé et la marque y reste.
+    fn follow_mark(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.marking else {
+            return;
+        };
+        let (lines, offset) = (
+            i64::from(self.model.lines),
+            self.model.display_offset as i64,
+        );
+        let by = if at.line < -offset {
+            -offset - at.line
+        } else if at.line >= lines - offset {
+            lines - offset - 1 - at.line
+        } else {
+            0
+        };
+        if by != 0 {
+            let now = cx.background_executor().now();
+            let by = by.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            if let Some(fetch) = self.model.scroll_lines(by, now) {
+                self.out(Outbound::Scrollback(fetch));
+            }
+            let top = -(self.model.display_offset as i64);
+            self.marking = Some(GridPoint::new(at.line.max(top), at.col));
+        }
     }
 
     /// Efface écran et historique (`reset` : réinitialise le terminal), dans la file d'entrée : à sa
@@ -509,6 +628,7 @@ impl TerminalView {
                 self.model.exited = exited;
                 self.line_cache.clear();
                 self.selection = None;
+                self.marking = None;
                 self.reattaching = false;
             }
             Inbound::Update(TerminalUpdate::Frame(f)) => {
@@ -521,6 +641,19 @@ impl TerminalView {
                     .selection
                     .take()
                     .and_then(|sel| sel.after_frame(&effect, &self.model));
+                // La marque suit les lignes comme la sélection ; l'historique remis à zéro la
+                // retire (les numéros de ligne ne sont plus les siens).
+                if effect.history_reset {
+                    self.marking = None;
+                }
+                let (cols, lines) = (self.model.cols, i64::from(self.model.lines));
+                let limit = -(self.model.history_limit() as i64);
+                if let Some(m) = &mut self.marking {
+                    m.line = (m.line - i64::from(effect.scrolled))
+                        .max(limit)
+                        .min(lines - 1);
+                    m.col = m.col.min(cols.saturating_sub(1));
+                }
                 if let Some(fetch) = effect.fetch {
                     self.out(Outbound::Scrollback(fetch));
                 }
@@ -538,11 +671,14 @@ impl TerminalView {
                 if let Some(next) = self.model.apply_fetch(ticket, rows) {
                     self.out(Outbound::Scrollback(next));
                 }
+                self.follow_mark(cx);
                 self.copy_more(cx);
             }
             Inbound::RowsFailed { ticket } => {
                 self.model
                     .fetch_failed(ticket, cx.background_executor().now());
+                // La vue est revenue au sommet chargé : la marque aussi.
+                self.follow_mark(cx);
                 self.copy_more(cx);
             }
             Inbound::Reattaching => {
@@ -581,6 +717,12 @@ impl TerminalView {
     /// Touches encodées pour le shell (propagation arrêtée : ni le texte ni l'IME ne la reçoivent
     /// une seconde fois) ; le reste continue vers le gestionnaire de texte.
     fn key_down(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // Mode marque : toutes les touches sont à lui, ni le shell ni le texte n'en reçoivent.
+        if self.marking.is_some() {
+            cx.stop_propagation();
+            self.mark_key(&e.keystroke, cx);
+            return;
+        }
         // Composition en cours : l'IME décide. AltGr (Windows) : un caractère, pas Ctrl+Alt.
         if self.marked.is_some() || e.prefer_character_input {
             return;
@@ -671,6 +813,8 @@ impl TerminalView {
         // Glissé interrompu (autre fenêtre, raccourci) : plus de défilement ni d'extension.
         self.selecting = false;
         self.autoscroll = None;
+        // Les touches ne vont plus à ce panneau : pas de mode caché dans un panneau sans focus.
+        self.marking = None;
         if self.model.modes & modes::FOCUS_IN_OUT != 0 {
             self.out(Outbound::Input(b"\x1b[O".to_vec()));
         }
@@ -805,6 +949,8 @@ impl TerminalView {
         if e.first_mouse {
             return;
         }
+        // La souris prend la sélection : fin du mode marque.
+        self.leave_mark(cx);
         let cell = self.mouse_cell(e.position, origin);
         if self.mouse_reported(e.modifiers) {
             let b = match e.button {
@@ -1050,6 +1196,9 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.marked = None;
+        if self.marking.is_some() {
+            return;
+        }
         let bracketed = self.model.modes & modes::BRACKETED_PASTE != 0;
         let bytes = committed_bytes(text, bracketed);
         if !bytes.is_empty() {
@@ -1066,7 +1215,8 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.marked = (!new_text.is_empty()).then(|| new_text.to_owned());
+        // Mode marque : pas de pré-édition, ses touches ne vont pas à l'IME.
+        self.marked = (!new_text.is_empty() && self.marking.is_none()).then(|| new_text.to_owned());
         cx.notify();
     }
 
@@ -1209,7 +1359,7 @@ mod tests {
     use crate::keymap::Os;
     use crate::terminal::element::hsla;
     use crate::terminal::link::test_link;
-    use crate::terminal::model::FetchRequest;
+    use crate::terminal::model::{FAILED_RETRY_AFTER, FetchRequest};
     use crate::terminal::theme::{ONE_DARK, TANGO_LIGHT};
 
     struct Setup<'a> {
@@ -2758,5 +2908,262 @@ mod tests {
         assert!(s.inputs().is_empty(), "rien au shell");
         s.view.update(s.cx, |v, cx| v.send(b"x".to_vec(), cx));
         assert_eq!(s.view.read_with(s.cx, |v, _| v.model.display_offset), 0);
+    }
+    impl Setup<'_> {
+        /// Entre en mode marque (l'action est câblée par la coquille, testée dans `shell.rs`).
+        fn mark(&mut self) {
+            self.view.update(self.cx, |v, cx| v.select_mode(cx));
+            frame(self.cx);
+        }
+
+        fn marking(&mut self) -> Option<GridPoint> {
+            self.view.read_with(self.cx, |v, _| v.marking)
+        }
+    }
+
+    /// Écran 3 lignes (« s1 » à « s3 ») sur un historique complet « h1 » (juste au-dessus) à « h6 ».
+    fn with_history() -> Inbound {
+        Inbound::Update(TerminalUpdate::Snapshot(Box::new(v1::TerminalSnapshot {
+            cols: 10,
+            rows: 3,
+            primary: Some(v1::TerminalGrid {
+                rows: ["s1", "s2", "s3"].map(row).to_vec(),
+                scrollback: ["h1", "h2", "h3", "h4", "h5", "h6"].map(row).to_vec(),
+                ..Default::default()
+            }),
+            alt: Some(v1::TerminalGrid::default()),
+            ..Default::default()
+        })))
+    }
+
+    /// Mode marque : toute touche est à lui (flèches, mots, bords, pages, caractères, Tab, Ctrl,
+    /// texte de l'IME), rien ne part au shell ; Entrée copie et sort, et la même touche repart
+    /// ensuite (sinon le test passerait à vide).
+    #[gpui::test]
+    fn mark_mode_keys_never_reach_shell(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.feed(snapshot(20, 3, &["bonjour monde"], modes::SHOW_CURSOR));
+        s.mark();
+        assert_eq!(s.marking(), Some(GridPoint::new(0, 0)));
+        let keys = "left right up down shift-left shift-right alt-left alt-right ctrl-left \
+            ctrl-right home end pageup pagedown shift-pageup shift-home a b space tab shift-tab \
+            ctrl-c ctrl-d backspace delete f5";
+        assert!(s.keys(keys).is_empty(), "aucune touche au shell");
+        s.cx.simulate_input("é");
+        s.view.update_in(s.cx, |v, window, cx| {
+            v.replace_and_mark_text_in_range(None, "^", None, window, cx);
+            v.replace_text_in_range(None, "ê", window, cx);
+        });
+        frame(s.cx);
+        assert!(s.inputs().is_empty(), "ni le texte ni l'IME");
+        assert!(s.marking().is_some(), "toujours en mode marque");
+        assert!(s.keys("enter").is_empty(), "Entrée copie, rien au shell");
+        assert_eq!(s.marking(), None);
+        assert_eq!(
+            s.keys("a"),
+            bytes(&[b"a"]),
+            "mode quitté : la touche repart"
+        );
+        // Échap sort aussi, et efface la sélection.
+        s.mark();
+        s.keys("shift-right");
+        assert_eq!(s.copied().as_deref(), Some("bo"));
+        assert!(s.keys("escape").is_empty());
+        assert_eq!((s.marking(), s.copied()), (None, None));
+        assert_eq!(s.keys("escape"), bytes(&[b"\x1b"]));
+    }
+
+    /// ⌥ ou Ctrl + flèche : fin du mot suivant, début du précédent ; avec Maj, le mot entier (la
+    /// cellule de la marque comprise).
+    #[gpui::test]
+    fn mark_mode_word_jump(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.feed(snapshot(
+            20,
+            3,
+            &["bonjour monde, ça va"],
+            modes::SHOW_CURSOR,
+        ));
+        s.mark();
+        for (keys, col) in [
+            ("alt-right", 6),
+            ("ctrl-right", 12),
+            ("alt-right", 16),
+            ("ctrl-left", 15),
+            ("alt-left", 8),
+            ("ctrl-left", 0),
+            ("end", 19),
+            ("home", 0),
+        ] {
+            s.keys(keys);
+            assert_eq!(s.marking(), Some(GridPoint::new(0, col)), "{keys}");
+        }
+        assert_eq!(s.copied(), None, "sans Maj, rien de sélectionné");
+        s.keys("shift-alt-right");
+        assert_eq!(s.copied().as_deref(), Some("bonjour"));
+        s.keys("shift-ctrl-right shift-end");
+        assert_eq!(s.copied().as_deref(), Some("bonjour monde, ça va"));
+        // Une flèche sans Maj referme la sélection, la marque part de là où elle est.
+        s.keys("left");
+        assert_eq!(s.copied(), None);
+        assert_eq!(s.marking(), Some(GridPoint::new(0, 18)));
+        assert!(s.inputs().is_empty());
+    }
+
+    /// Pages : un écran à la fois, la vue suit la marque et s'arrête au sommet chargé ; Maj étend la
+    /// sélection à travers l'historique.
+    #[gpui::test]
+    fn mark_mode_pages_and_view_follows(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.feed(with_history());
+        s.mark();
+        s.keys("pageup");
+        assert_eq!((s.marking(), s.offset()), (Some(GridPoint::new(-3, 0)), 3));
+        s.keys("pageup pageup");
+        assert_eq!(
+            (s.marking(), s.offset()),
+            (Some(GridPoint::new(-6, 0)), 6),
+            "arrêtée au sommet chargé"
+        );
+        s.keys("shift-pagedown");
+        assert_eq!(s.copied().as_deref(), Some("h6\nh5\nh4\nh"));
+        assert_eq!((s.marking(), s.offset()), (Some(GridPoint::new(-3, 0)), 5));
+        s.keys("pagedown");
+        assert_eq!((s.marking(), s.offset()), (Some(GridPoint::new(0, 0)), 2));
+        // Dans la vue : la vue ne bouge pas.
+        s.keys("up down");
+        assert_eq!((s.marking(), s.offset()), (Some(GridPoint::new(0, 0)), 2));
+        assert!(s.inputs().is_empty());
+    }
+
+    /// Un écran qui défile décale la marque et la sélection ; une remise à zéro de l'historique les
+    /// retire (et sort du mode).
+    #[gpui::test]
+    fn mark_follows_frames(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.feed(snapshot(10, 3, &["aaa", "bbb", "ccc"], modes::SHOW_CURSOR));
+        s.mark();
+        s.keys("down shift-right");
+        assert_eq!(s.marking(), Some(GridPoint::new(1, 1)));
+        assert_eq!(s.copied().as_deref(), Some("bb"));
+        let frame_with = |scrolled: u32, reset: bool| {
+            Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+                cols: 10,
+                lines: 3,
+                scrolled_into_history: scrolled,
+                history_reset: reset,
+                rows: vec![v1::FrameRow {
+                    index: 2,
+                    row: Some(row("ddd")),
+                }],
+                ..Default::default()
+            }))
+        };
+        s.feed(frame_with(1, false));
+        assert_eq!(s.marking(), Some(GridPoint::new(0, 1)));
+        assert_eq!(s.copied().as_deref(), Some("bb"));
+        s.feed(frame_with(0, true));
+        assert_eq!((s.marking(), s.copied()), (None, None));
+    }
+
+    /// Clic dans la grille, perte du focus : le mode marque est quitté (pas de touches avalées par un
+    /// panneau qui n'est plus celui où l'on écrit).
+    #[gpui::test]
+    fn mark_mode_ends_on_click_and_blur(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.feed(snapshot(20, 3, &["bonjour monde"], modes::SHOW_CURSOR));
+        s.mark();
+        s.cx.simulate_click(at(3, 0), gpui::Modifiers::default());
+        frame(s.cx);
+        assert_eq!(s.marking(), None);
+        s.mark();
+        s.cx.update(|window, cx| window.blur(cx));
+        frame(s.cx);
+        assert_eq!(s.marking(), None);
+        s.focus();
+        s.sent();
+        assert_eq!(s.keys("a"), bytes(&[b"a"]));
+    }
+
+    /// La marque est un bloc creux de la couleur du curseur, le lecteur d'écran annonce « Sélection
+    /// au clavier » et la ligne de la marque.
+    #[gpui::test]
+    fn mark_cursor_painted_hollow_and_announced(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.cx.simulate_accessibility_activation();
+        s.feed(snapshot(20, 3, &["bonjour monde"], modes::SHOW_CURSOR));
+        let painted = |s: &mut Setup| s.view.read_with(s.cx, |v, _| v.painted_mark);
+        assert_eq!(painted(&mut s), None);
+        s.mark();
+        s.keys("right right right");
+        let cursor = s.view.read_with(s.cx, |v, _| hsla(v.palette.cursor));
+        assert_eq!(painted(&mut s), Some((0, 3, cursor)));
+        let tree =
+            s.cx.update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+        for want in ["Sélection au clavier", "Ligne de la marque : bonjour monde"] {
+            assert!(tree.contains(want), "{want} absent de {tree}");
+        }
+        s.keys("escape");
+        assert_eq!(painted(&mut s), None);
+        let tree =
+            s.cx.update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+        assert!(!tree.contains("Sélection au clavier"), "{tree}");
+    }
+
+    /// Historique qui ne se charge pas : la marque monte jusqu'au sommet chargé et y reste, rien
+    /// n'est redemandé avant `FAILED_RETRY_AFTER`, puis une seule page.
+    #[gpui::test]
+    fn mark_stops_at_loaded_top_when_history_fails(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.feed(snapshot(10, 3, &["a", "b", "c"], 0));
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            history_reset: true,
+            lines_pushed: 100,
+            ..Default::default()
+        })));
+        s.mark();
+        s.sent();
+        // Touches, puis pages d'historique demandées ; rien au shell.
+        let press = |s: &mut Setup, keys: &str| {
+            s.cx.simulate_keystrokes(keys);
+            frame(s.cx);
+            let sent = s.sent();
+            assert!(!sent.iter().any(|m| matches!(m, Outbound::Input(_))));
+            sent.into_iter()
+                .filter_map(|m| match m {
+                    Outbound::Scrollback(f) => Some(f),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = press(&mut s, "pageup");
+        assert_eq!(first.len(), 1, "page demandée");
+        assert_eq!((s.marking(), s.offset()), (Some(GridPoint::new(-3, 0)), 3));
+        s.feed(Inbound::Rows {
+            ticket: first[0].ticket,
+            rows: v1::Rows {
+                rows: vec![row("h2"), row("h1")],
+                lines_pushed: 100,
+                epoch: 0,
+            },
+        });
+        let next = s.fetches();
+        assert_eq!(next.len(), 1, "page suivante");
+        s.feed(Inbound::RowsFailed {
+            ticket: next[0].ticket,
+        });
+        assert_eq!(
+            (s.marking(), s.offset()),
+            (Some(GridPoint::new(-2, 0)), 2),
+            "ramenée au sommet chargé avec la vue"
+        );
+        assert!(press(&mut s, "up up").is_empty(), "pas d'essai avant 5 s");
+        assert_eq!((s.marking(), s.offset()), (Some(GridPoint::new(-2, 0)), 2));
+        s.cx.executor().advance_clock(FAILED_RETRY_AFTER);
+        assert_eq!(press(&mut s, "up").len(), 1, "un essai au terme des 5 s");
     }
 }
