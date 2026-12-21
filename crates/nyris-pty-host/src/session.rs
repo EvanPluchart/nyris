@@ -322,14 +322,19 @@ mod unix {
             }
         }
 
-        /// `signal` 0 : SIGHUP. Sans effet une fois l'enfant récolté (son
-        /// PID a pu être réattribué).
-        pub fn kill(&self, signal: i32) -> Result<(), v1::Err> {
+        /// `signal` 0 : SIGHUP. `tree` : tout l'arbre du shell (`process_tree::kill`). Sans effet
+        /// une fois l'enfant récolté (son PID a pu être réattribué).
+        pub fn kill(&self, signal: i32, tree: bool) -> Result<(), v1::Err> {
             let state = self.state();
             if state.reaped {
                 return Ok(());
             }
             let signal = if signal == 0 { libc::SIGHUP } else { signal };
+            if tree {
+                let foreground = crate::process_inspect::foreground_pgrp(self.pty.master.raw_fd());
+                return crate::process_tree::kill(self.pid as i32, foreground, signal)
+                    .map_err(|e| err("io", e.to_string()));
+            }
             // SAFETY: `kill(2)` n'a pas de précondition mémoire. ponytail: entre
             // le retour de `waitpid` et `reaped`, le PID pourrait être réattribué
             // (fenêtre de quelques µs ; un pidfd la fermerait sous Linux).
@@ -594,8 +599,8 @@ mod windows {
             Ok(())
         }
 
-        /// Termine l'enfant (code 1) quel que soit `signal`.
-        pub fn kill(&self, _signal: i32) -> Result<(), v1::Err> {
+        /// Termine l'enfant (code 1) quel que soit `signal` ; `tree` sans effet (pas annoncé).
+        pub fn kill(&self, _signal: i32, _tree: bool) -> Result<(), v1::Err> {
             if self.state().reaped {
                 return Ok(());
             }

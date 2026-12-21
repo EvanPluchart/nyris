@@ -31,6 +31,8 @@ use tokio::time::{Instant, sleep, timeout};
 const BASE: &str = "pty.base.v1";
 /// `Inspect` : processus au premier plan d'un PTY et son dossier courant.
 pub const INSPECT: &str = "pty.inspect.v1";
+/// `Kill.tree` : l'hôte ferme tout l'arbre du shell.
+const KILL_TREE: &str = "pty.kill_tree.v1";
 /// Délai total de [`PtyHostClient::connect_or_launch`].
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// Attente du `HostHello` de l'hôte. Au-delà, un autre client tient la place
@@ -234,11 +236,13 @@ impl PtyHostClient {
         self.done(Method::Resize(resize)).await
     }
 
-    /// `signal` 0 : SIGHUP.
+    /// `signal` 0 : SIGHUP. Tout l'arbre du shell si l'hôte le sait (`pty.kill_tree.v1`) ; ici, pour
+    /// que tous les appelants en profitent (fermeture, fermeture différée, demandes en attente).
     pub async fn kill(&self, pty_id: &str, signal: i32) -> io::Result<()> {
         let kill = v1::Kill {
             pty_id: pty_id.into(),
             signal,
+            tree: self.supports(KILL_TREE),
         };
         self.done(Method::Kill(kill)).await
     }
@@ -454,5 +458,46 @@ where
         if write_frame(&mut w, &frame).await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `tree` du `Kill` envoyé par un client dont l'hôte annonce `capabilities`.
+    async fn kill_tree_sent(capabilities: &[&str]) -> bool {
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        let caps = capabilities.iter().map(|&c| c.into()).collect();
+        let client = PtyHostClient::start(ours, caps);
+        let host = async {
+            let Ok(Some(PtyHostFrame {
+                kind: Some(Kind::Request(req)),
+            })) = read_frame::<_, PtyHostFrame>(&mut theirs).await
+            else {
+                panic!("requête attendue");
+            };
+            let Some(Method::Kill(kill)) = req.method else {
+                panic!("Kill attendu : {req:?}");
+            };
+            let done = HostResponse {
+                id: req.id,
+                result: Some(host_response::Result::Done(v1::Done {})),
+            };
+            write_frame(&mut theirs, &frame(Kind::Response(done)))
+                .await
+                .unwrap();
+            kill.tree
+        };
+        let (sent, tree) = tokio::join!(client.kill("t", 0), host);
+        sent.unwrap();
+        tree
+    }
+
+    /// Hôte sans `pty.kill_tree.v1` : l'ancien `Kill`, sans `tree` ; avec, `tree`.
+    #[tokio::test]
+    async fn old_host_gets_plain_kill() {
+        assert!(!kill_tree_sent(&[BASE, INSPECT]).await);
+        assert!(kill_tree_sent(&[BASE, KILL_TREE]).await);
     }
 }

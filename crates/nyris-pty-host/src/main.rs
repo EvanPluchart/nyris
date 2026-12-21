@@ -7,6 +7,8 @@
 
 #[cfg(unix)]
 mod process_inspect;
+#[cfg(unix)]
+mod process_tree;
 mod retention;
 mod server;
 mod session;

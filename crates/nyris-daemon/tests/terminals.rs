@@ -1387,3 +1387,134 @@ async fn pty_host_writes_its_log() {
         .collect();
     assert_eq!(logs.len(), 1, "{logs:?}");
 }
+
+/// Fermeture d'un terminal : tout l'arbre du shell (`pty.kill_tree.v1`). Les processus suivis sont
+/// identifiés par PID et instant de départ (`ps -o lstart=`) : le test ne tue que les siens.
+#[cfg(unix)]
+mod kill_tree {
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::*;
+
+    /// Délai de la fermeture : 2 s de grâce avant SIGKILL, et de la marge.
+    const GONE_WITHIN: Duration = Duration::from_secs(5);
+
+    /// Instant de départ du processus `pid` s'il vit (zombie compris comme disparu).
+    fn started(pid: i32) -> Option<String> {
+        let out = Command::new("ps")
+            .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        let out = String::from_utf8(out.stdout).ok()?;
+        let (stat, start) = out.trim().split_once(char::is_whitespace)?;
+        (!stat.starts_with('Z')).then(|| start.trim().to_owned())
+    }
+
+    /// Processus lancé dans le terminal par le test ; tué à la destruction (son groupe compris),
+    /// seulement s'il a toujours la même identité.
+    struct Spawned {
+        pid: i32,
+        start: String,
+    }
+
+    impl Spawned {
+        /// Attend que le shell ait écrit le PID (ligne complète) dans `file`.
+        async fn read(file: &Path) -> Spawned {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let text = std::fs::read_to_string(file).unwrap_or_default();
+                if let Some(pid) = text.strip_suffix('\n').and_then(|t| t.parse().ok()) {
+                    let start = started(pid).expect("processus suivi déjà sorti");
+                    return Spawned { pid, start };
+                }
+                assert!(Instant::now() < deadline, "{} jamais écrit", file.display());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        fn alive(&self) -> bool {
+            started(self.pid).as_ref() == Some(&self.start)
+        }
+
+        /// Attend la disparition du processus, `limit` au plus ; rend `false` s'il vit encore.
+        async fn gone_within(&self, limit: Duration) -> bool {
+            let deadline = Instant::now() + limit;
+            while self.alive() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            true
+        }
+    }
+
+    impl Drop for Spawned {
+        fn drop(&mut self) {
+            if self.alive() {
+                // SAFETY: `kill(2)` n'a pas de précondition mémoire ; identité vérifiée juste avant.
+                unsafe {
+                    libc::kill(-self.pid, libc::SIGKILL);
+                    libc::kill(self.pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    /// Commande qui lance au premier plan un petit-enfant qui ignore SIGHUP et écrit son PID.
+    fn hup_ignorer(file: &Path) -> String {
+        format!(
+            "sh -c 'trap \"\" HUP; echo $$ > {}; sleep 300'",
+            file.display()
+        )
+    }
+
+    /// Un petit-enfant qui ignore SIGHUP disparaît dans les 5 s après la fermeture du terminal.
+    #[tokio::test]
+    async fn kill_tree_reaps_grandchild() {
+        let home = Home::new().await;
+        let files = tempfile::tempdir().unwrap();
+        let pid_file = files.path().join("pid");
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        conn.terminal_input(&id, &line(&hup_ignorer(&pid_file)))
+            .await
+            .unwrap();
+        let grandchild = Spawned::read(&pid_file).await;
+        conn.terminal_kill(&id).await.unwrap();
+        assert!(
+            grandchild.gone_within(GONE_WITHIN).await,
+            "petit-enfant {} vivant {GONE_WITHIN:?} après la fermeture",
+            grandchild.pid
+        );
+    }
+
+    /// Une tâche `nohup` d'arrière-plan (son propre groupe) survit à la fermeture : vivante une fois
+    /// le petit-enfant du premier plan tué par le même passage.
+    #[tokio::test]
+    async fn nohup_background_job_survives() {
+        let home = Home::new().await;
+        let files = tempfile::tempdir().unwrap();
+        let (bg_file, fg_file) = (files.path().join("bg"), files.path().join("fg"));
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let command = format!(
+            "set -m; nohup sleep 300 >/dev/null 2>&1 & echo $! > {}; {}",
+            bg_file.display(),
+            hup_ignorer(&fg_file)
+        );
+        conn.terminal_input(&id, &line(&command)).await.unwrap();
+        let background = Spawned::read(&bg_file).await;
+        let foreground = Spawned::read(&fg_file).await;
+        conn.terminal_kill(&id).await.unwrap();
+        assert!(
+            foreground.gone_within(GONE_WITHIN).await,
+            "premier plan {} vivant {GONE_WITHIN:?} après la fermeture",
+            foreground.pid
+        );
+        assert!(background.alive(), "tâche nohup {} tuée", background.pid);
+    }
+}

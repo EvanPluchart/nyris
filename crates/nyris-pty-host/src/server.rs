@@ -24,10 +24,10 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::session::{self, Outbox, Session, err};
 
-/// Capacités annoncées dans le `HostHello` de l'hôte. Pas d'inspection sous
-/// Windows : la capacité n'y est pas annoncée.
+/// Capacités annoncées dans le `HostHello` de l'hôte. Ni inspection ni arbre
+/// de processus sous Windows : ces capacités n'y sont pas annoncées.
 #[cfg(unix)]
-const CAPABILITIES: &[&str] = &["pty.base.v1", "pty.inspect.v1"];
+const CAPABILITIES: &[&str] = &["pty.base.v1", "pty.inspect.v1", "pty.kill_tree.v1"];
 #[cfg(not(unix))]
 const CAPABILITIES: &[&str] = &["pty.base.v1"];
 /// Délai du `HostHello` d'un client.
@@ -246,7 +246,10 @@ fn handle(
             .get(&resize.pty_id)?
             .resize(resize.cols, resize.rows)
             .map(|()| done()),
-        Method::Kill(kill) => host.get(&kill.pty_id)?.kill(kill.signal).map(|()| done()),
+        Method::Kill(kill) => host
+            .get(&kill.pty_id)?
+            .kill(kill.signal, kill.tree)
+            .map(|()| done()),
         #[cfg(unix)]
         Method::Inspect(inspect) => Ok(Some(host_response::Result::Inspected(
             host.get(&inspect.pty_id)?.inspect(),

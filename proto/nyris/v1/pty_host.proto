@@ -56,8 +56,10 @@ message Spawn {
 }
 message Write { string pty_id = 1; bytes data = 2; }
 message Resize { string pty_id = 1; uint32 cols = 2; uint32 rows = 3; }
-// `signal` 0 : SIGHUP.
-message Kill { string pty_id = 1; int32 signal = 2; }
+// `signal` 0 : SIGHUP. `tree` (capacité « pty.kill_tree.v1 ») : tout l'arbre du shell, pas le seul
+// shell ; sous Unix, `signal` aux groupes du shell et du premier plan, puis SIGKILL après 2 s aux
+// descendants de ces groupes encore vivants.
+message Kill { string pty_id = 1; int32 signal = 2; bool tree = 3; }
 message List {}
 // Capacité « pty.inspect.v1 » : processus au premier plan du PTY (groupe de `tcgetpgrp`, à défaut
 // l'enfant) et son dossier courant.

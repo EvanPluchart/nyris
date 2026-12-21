@@ -720,6 +720,7 @@ async fn kill_sends_sighup_by_default() {
     let kill = Kill {
         pty_id: "a".into(),
         signal: 0,
+        tree: false,
     };
     let result = client.request(Method::Kill(kill)).await;
     assert!(
