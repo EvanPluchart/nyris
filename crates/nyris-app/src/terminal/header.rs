@@ -176,7 +176,7 @@ impl TerminalView {
 
     /// En-tête de 22 px : au moins deux panneaux (dans la colonne), ou renommage d'un seul panneau
     /// (par-dessus). Un long titre finit par une ellipse, l'en-tête ne grandit pas.
-    pub(super) fn header(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    pub(super) fn header(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         if !self.header_shown() {
             return None;
         }
@@ -207,10 +207,11 @@ impl TerminalView {
         Some(
             h_flex()
                 .debug_selector(move || format!("pane-header-{id}"))
-                // Seul panneau, le temps d'un renommage : par-dessus l'écran, la grille ne change pas
-                // (pas de SIGWINCH au programme).
+                // Seul panneau, le temps d'un renommage : par-dessus l'écran (peint après la grille par la
+                // vue), la grille ne change pas (pas de SIGWINCH au programme) ; la souris s'arrête à
+                // lui (ni sélection ni rapport au programme sous le champ).
                 .when(!self.multi_pane, |h| {
-                    h.absolute().top_0().left_0().right_0()
+                    h.absolute().top_0().left_0().right_0().occlude()
                 })
                 .h(px(HEADER_HEIGHT))
                 .flex_shrink_0()

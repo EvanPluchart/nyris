@@ -1664,6 +1664,14 @@ impl Render for TerminalView {
                 .text_color(cx.theme().muted_foreground)
                 .child("Reconnexion…")
         });
+        // Au moins deux panneaux : en-tête dans la colonne, au-dessus de la grille. Seul panneau (le
+        // temps d'un renommage) : par-dessus la grille, peint après elle.
+        let header = self.header(cx);
+        let (column_header, overlay_header) = if self.multi_pane {
+            (header, None)
+        } else {
+            (None, header)
+        };
         let id = self.terminal_id.clone();
         div()
             .debug_selector(move || format!("terminal-{id}"))
@@ -1680,11 +1688,12 @@ impl Render for TerminalView {
             .size_full()
             .flex()
             .flex_col()
-            .children(self.header(cx))
+            .children(column_header)
             .child(TerminalElement::new(cx.entity()))
             .children(banner)
             .children(reconnecting)
             .children(self.search_bar(cx))
+            .children(overlay_header)
             .children(self.link_target(cx))
             .children(self.link_menu_element(cx))
             .children(self.bell_rim(cx))

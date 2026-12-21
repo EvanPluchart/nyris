@@ -2625,6 +2625,54 @@ mod pane_tests {
         assert_eq!(header(&mut s, "b"), capped);
     }
 
+    /// Seul panneau, programme qui reçoit la souris (vim, htop) : le champ de renommage est au-dessus
+    /// de la grille ; un clic dedans le garde ouvert et focalisé, sans rapport de souris ni sélection.
+    #[gpui::test]
+    fn single_pane_rename_field_is_on_top(cx: &mut TestAppContext) {
+        use crate::terminal::link::Inbound;
+        use nyris_protocol::term::modes;
+        use nyris_runtime::client::TerminalUpdate;
+
+        let mut s = setup(cx, None);
+        s.cx.update(|window, cx| {
+            install_defaults(cx);
+            window.activate_window();
+        });
+        s.ws.update_in(s.cx, |ws, window, cx| {
+            let tree = layout::parse(r#"{"terminal":"b","active":true}"#).unwrap();
+            ws.set_tree(tree, window, cx);
+            ws.focus_active(window, cx);
+        });
+        let snapshot = v1::TerminalSnapshot {
+            cols: 80,
+            rows: 24,
+            primary: Some(v1::TerminalGrid::default()),
+            alt: Some(v1::TerminalGrid::default()),
+            modes: modes::MOUSE_REPORT_CLICK | modes::SGR_MOUSE,
+            ..Default::default()
+        };
+        let (_, inbound) = &s.ends["b"];
+        inbound
+            .try_send(Inbound::Update(TerminalUpdate::Snapshot(Box::new(
+                snapshot,
+            ))))
+            .unwrap();
+        s.frame();
+        s.typed("b");
+        s.ws.update_in(s.cx, |ws, window, cx| ws.rename_active(window, cx));
+        assert!(s.shown("pane-rename", "b"));
+        let field = s.cx.debug_bounds(selector("pane-rename", "b")).unwrap();
+        s.cx.simulate_click(field.center(), Modifiers::default());
+        assert!(s.shown("pane-rename", "b"), "champ toujours ouvert");
+        assert!(!s.focused("b"), "le champ garde le focus");
+        assert_eq!(s.typed("b"), b"", "aucun rapport de souris au programme");
+        let selected = s.view("b").read_with(s.cx, |v, _| v.selection.is_some());
+        assert!(!selected, "aucune sélection");
+        s.cx.simulate_keystrokes("x");
+        let text = s.view("b").read_with(s.cx, |v, cx| v.rename_text(cx));
+        assert!(text.is_some_and(|t| t.contains('x')), "frappe au champ");
+    }
+
     /// Seul panneau : le champ de renommage passe par-dessus l'écran ; ouvert puis validé, la grille
     /// ne change pas (aucun redimensionnement, aucun SIGWINCH au programme).
     #[gpui::test]
