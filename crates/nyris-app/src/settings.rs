@@ -46,6 +46,11 @@ pub struct TerminalSettings {
     pub bold_is_bright: bool,
     /// Marge intérieure (horizontale, verticale) en pixels, écrite `[8, 6]`.
     pub padding: (f32, f32),
+    /// Relâcher une sélection la copie aussi au presse-papiers (sous Linux, la sélection primaire
+    /// est toujours écrite).
+    pub copy_on_select: bool,
+    /// Clic droit : colle au lieu d'ouvrir le menu (vrai par défaut sous Windows seulement).
+    pub right_click_paste: bool,
 }
 
 impl Default for TerminalSettings {
@@ -60,6 +65,9 @@ impl Default for TerminalSettings {
             minimum_contrast: None,
             bold_is_bright: true,
             padding: (8.0, 6.0),
+            // Défauts d'Orca (`default-global-settings.ts`, l. 115–117 et 139).
+            copy_on_select: false,
+            right_click_paste: cfg!(target_os = "windows"),
         }
     }
 }
@@ -132,6 +140,12 @@ impl Settings {
         });
         read("bold_is_bright", &mut |v| {
             v.as_bool().map(|b| out.bold_is_bright = b).is_some()
+        });
+        read("copy_on_select", &mut |v| {
+            v.as_bool().map(|b| out.copy_on_select = b).is_some()
+        });
+        read("right_click_paste", &mut |v| {
+            v.as_bool().map(|b| out.right_click_paste = b).is_some()
         });
         read("minimum_contrast", &mut |v| match v {
             Value::Null => true,
@@ -310,7 +324,8 @@ mod tests {
         let (t, warnings) = terminal_of(
             r#"{"terminal":{"font_size":200,"line_height":0.1,"minimum_contrast":40,
                 "font_family":"Menlo","cursor_style":"bar","cursor_blink":false,
-                "bold_is_bright":false,"padding":[4,2],"scrollback":9000}}"#,
+                "bold_is_bright":false,"padding":[4,2],"scrollback":9000,
+                "copy_on_select":true,"right_click_paste":true}}"#,
         );
         assert_eq!(warnings.len(), 3, "bornes signalées : {warnings:?}");
         assert_eq!(t.font_size, 72.0);
@@ -319,6 +334,7 @@ mod tests {
         assert_eq!(t.font_family.as_deref(), Some("Menlo"));
         assert_eq!(t.cursor_style, CursorStyle::Bar);
         assert!(!t.cursor_blink && !t.bold_is_bright);
+        assert!(t.copy_on_select && t.right_click_paste);
         assert_eq!(t.padding, (4.0, 2.0));
         let (t, _) = terminal_of(r#"{"terminal":{"font_size":1,"minimum_contrast":0}}"#);
         assert_eq!((t.font_size, t.minimum_contrast), (6.0, Some(1.0)));

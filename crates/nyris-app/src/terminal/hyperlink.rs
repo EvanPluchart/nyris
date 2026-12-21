@@ -110,12 +110,14 @@ pub fn link_at(model: &ScreenModel, line: i64, col: u16) -> Option<LinkHit> {
     })
 }
 
-/// Menu d'actions d'un lien, ouvert par un clic simple : sa cible, et la rangée cliquée (à
+/// Menu du terminal : actions d'un lien (clic simple sur lui), celles du terminal (`context`, clic
+/// droit, `context_menu.rs`), ou les deux (clic droit sur un lien) ; et la rangée cliquée (à
 /// l'abscisse du clic, en coordonnées de la fenêtre). Le menu s'ouvre dessous, ou dessus s'il n'y
 /// tient pas : jamais sur elle, pour qu'un double clic retombe sur la grille.
 #[derive(Clone, Debug)]
 pub struct LinkMenu {
-    pub uri: String,
+    pub uri: Option<String>,
+    pub context: bool,
     pub row: Bounds<Pixels>,
 }
 
@@ -126,12 +128,11 @@ const MENU_TAIL: usize = 180;
 impl TerminalView {
     pub(super) fn open_link_menu(
         &mut self,
-        uri: String,
-        row: Bounds<Pixels>,
+        menu: LinkMenu,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.link_menu = Some(LinkMenu { uri, row });
+        self.link_menu = Some(menu);
         // Échap le ferme : rien ne part au shell tant qu'il est ouvert.
         self.menu_focus.focus(window, cx);
         cx.notify();
@@ -196,45 +197,23 @@ impl TerminalView {
     }
 
     /// Tête et reste de la cible du menu ouvert (`shown_parts`).
+    #[cfg(test)]
     pub(super) fn menu_parts(&self) -> Option<(String, String)> {
-        let menu = self.link_menu.as_ref()?;
-        Some(shown_parts(&menu.uri, MENU_TAIL))
+        let uri = self.link_menu.as_ref()?.uri.as_ref()?;
+        Some(shown_parts(uri, MENU_TAIL))
     }
 
-    /// Menu « Ouvrir le lien » (cible ouvrable seulement), « Copier le lien », cible affichée.
+    /// Menu ouvert : cible affichée, « Ouvrir le lien » (cible ouvrable seulement) et « Copier le
+    /// lien » s'il vient d'un lien, puis les actions du terminal s'il vient d'un clic droit.
     pub(super) fn link_menu_element(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let menu = self.link_menu.as_ref()?;
-        let open_button = openable(&menu.uri).then(|| {
-            Button::new("link-open")
-                .debug_selector(|| "link-open".into())
-                .label("Ouvrir le lien")
-                .accessibility_label("Ouvrir le lien")
-                .ghost()
-                .xsmall()
-                .on_click(cx.listener(|v, _, window, cx| {
-                    if let Some(m) = &v.link_menu {
-                        open(&m.uri, cx);
-                    }
-                    v.close_link_menu(window, cx);
-                }))
-        });
-        let copy_button = Button::new("link-copy")
-            .debug_selector(|| "link-copy".into())
-            .label("Copier le lien")
-            .accessibility_label("Copier le lien")
-            .ghost()
-            .xsmall()
-            .on_click(cx.listener(|v, _, window, cx| {
-                if let Some(m) = &v.link_menu {
-                    cx.write_to_clipboard(ClipboardItem::new_string(display(&m.uri)));
-                }
-                v.close_link_menu(window, cx);
-            }));
-        let theme = cx.theme();
-        let (head, tail) = self.menu_parts()?;
+        let link = menu.uri.as_deref().map(|uri| self.link_items(uri, cx));
+        let context = menu
+            .context
+            .then(|| self.context_items(menu.uri.is_some(), cx));
         let body = v_flex()
-            .id("link-menu")
-            .debug_selector(|| "link-menu".into())
+            .id("terminal-menu")
+            .debug_selector(|| "terminal-menu".into())
             .occlude()
             .track_focus(&self.menu_focus)
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
@@ -248,6 +227,49 @@ impl TerminalView {
             .p_1()
             .gap_1()
             .max_w(px(420.))
+            .children(link)
+            .children(context);
+        Some(deferred(
+            anchored()
+                .anchor(Anchor::TopLeft)
+                .attach(menu.row, Anchor::BottomLeft)
+                .snap_to_window_with_margin(px(8.))
+                .child(body),
+        ))
+    }
+
+    /// Partie « lien » du menu : cible affichée, « Ouvrir le lien », « Copier le lien ».
+    fn link_items(&self, uri: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let open_button = openable(uri).then(|| {
+            Button::new("link-open")
+                .debug_selector(|| "link-open".into())
+                .label("Ouvrir le lien")
+                .accessibility_label("Ouvrir le lien")
+                .ghost()
+                .xsmall()
+                .on_click(cx.listener(|v, _, window, cx| {
+                    if let Some(uri) = v.link_menu.as_ref().and_then(|m| m.uri.as_ref()) {
+                        open(uri, cx);
+                    }
+                    v.close_link_menu(window, cx);
+                }))
+        });
+        let copy_button = Button::new("link-copy")
+            .debug_selector(|| "link-copy".into())
+            .label("Copier le lien")
+            .accessibility_label("Copier le lien")
+            .ghost()
+            .xsmall()
+            .on_click(cx.listener(|v, _, window, cx| {
+                if let Some(uri) = v.link_menu.as_ref().and_then(|m| m.uri.as_ref()) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(display(uri)));
+                }
+                v.close_link_menu(window, cx);
+            }));
+        let (head, tail) = shown_parts(uri, MENU_TAIL);
+        let theme = cx.theme();
+        v_flex()
+            .gap_1()
             .child(
                 v_flex()
                     .debug_selector(|| "link-menu-target".into())
@@ -268,14 +290,7 @@ impl TerminalView {
                     })),
             )
             .children(open_button)
-            .child(copy_button);
-        Some(deferred(
-            anchored()
-                .anchor(Anchor::TopLeft)
-                .attach(menu.row, Anchor::BottomLeft)
-                .snap_to_window_with_margin(px(8.))
-                .child(body),
-        ))
+            .child(copy_button)
     }
 }
 

@@ -1,6 +1,7 @@
 //! Vue d'un terminal du démon : rendu mince, sans émulateur (le démon émule, l'app affiche).
 
 pub mod clipboard;
+pub mod context_menu;
 pub mod element;
 pub mod hyperlink;
 pub mod input_queue;

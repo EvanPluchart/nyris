@@ -113,6 +113,12 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   texte au plus (128 Kio de base64), d'après `src/shared/terminal/clipboard/osc52-clipboard.ts` ;
   réglage `terminal.allow_osc52` vrai par défaut, d'après `src/shared/settings/default-global-settings.ts`
   (même commit) ; valeurs seulement, code écrit pour Nyris.
+- Menu du terminal, dans `crates/nyris-app/src/terminal/context_menu.rs` : entrées et libellés (Copier,
+  Coller, Tout sélectionner, Scinder à droite, Scinder vers le bas, Effacer, Réinitialiser) d'après
+  `context-menu/TerminalContextMenu.tsx` ; réglages `terminal.copy_on_select` (faux) et
+  `terminal.right_click_paste` (vrai sous Windows seulement), d'après
+  `src/shared/settings/default-global-settings.ts` (même commit) ; valeurs et libellés seulement, code
+  écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

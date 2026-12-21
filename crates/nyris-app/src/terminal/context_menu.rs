@@ -1,0 +1,69 @@
+//! Menu du terminal, ouvert par un clic droit (Orca, `context-menu/TerminalContextMenu.tsx`,
+//! entrées et libellés seulement) : il s'ajoute aux actions d'un lien dans le menu de
+//! `hyperlink.rs`, pour un seul menu sur un lien.
+
+use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, px};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, v_flex};
+
+use super::view::TerminalView;
+use crate::commands::{SplitDown, SplitRight};
+
+/// Entrées : sélecteur de test, libellé, action. Le menu se ferme et rend le focus à la vue avant
+/// l'action, qui appelle la vue directement (les actions `nyris::` exigent son focus).
+type Item = (
+    &'static str,
+    &'static str,
+    fn(&mut TerminalView, &mut Window, &mut Context<TerminalView>),
+);
+
+const ITEMS: [Item; 7] = [
+    ("menu-copy", "Copier", |v, _, cx| v.copy(cx)),
+    ("menu-paste", "Coller", |v, _, cx| v.paste(cx)),
+    ("menu-select-all", "Tout sélectionner", |v, _, cx| {
+        v.select_all(cx)
+    }),
+    ("menu-split-right", "Scinder à droite", |v, w, cx| {
+        v.focus_handle().dispatch_action(&SplitRight, w, cx)
+    }),
+    ("menu-split-down", "Scinder vers le bas", |v, w, cx| {
+        v.focus_handle().dispatch_action(&SplitDown, w, cx)
+    }),
+    ("menu-clear", "Effacer", |v, _, cx| v.clear(false, cx)),
+    ("menu-reset", "Réinitialiser", |v, _, cx| v.clear(true, cx)),
+];
+
+impl TerminalView {
+    /// Actions du terminal ; `after_link` : sous celles d'un lien, séparées par un trait.
+    pub(super) fn context_items(
+        &self,
+        after_link: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let has_selection = self
+            .selection
+            .as_ref()
+            .and_then(|s| s.span(&self.model))
+            .is_some();
+        let border = cx.theme().border;
+        let items = ITEMS.into_iter().map(|(id, label, action)| {
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .label(label)
+                .accessibility_label(label)
+                .ghost()
+                .xsmall()
+                .disabled(id == "menu-copy" && !has_selection)
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    v.close_link_menu(window, cx);
+                    action(v, window, cx);
+                }))
+        });
+        let list = v_flex().gap_1().min_w(px(180.)).children(items);
+        if after_link {
+            list.border_t_1().border_color(border).pt_1()
+        } else {
+            list
+        }
+    }
+}

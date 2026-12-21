@@ -504,14 +504,18 @@ impl TerminalView {
     /// Presse-papiers → file d'entrée, en un bloc (la file le découpe en morceaux de 64 KiB, sans
     /// frappe intercalée) ; encadré en mode collage, sélection effacée, vue en bas.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.paste_text(&text, cx);
+        }
+    }
+
+    /// Texte collé (presse-papiers, sélection primaire) : un seul chemin, `paste_bytes`.
+    fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.marking.is_some() {
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
-        };
         let bracketed = self.model.modes & modes::BRACKETED_PASTE != 0;
-        let bytes = paste_bytes(&text, bracketed);
+        let bytes = paste_bytes(text, bracketed);
         if bytes.is_empty() {
             return;
         }
@@ -1048,6 +1052,7 @@ impl TerminalView {
         &mut self,
         e: &MouseDownEvent,
         origin: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.pending_link = None;
@@ -1082,29 +1087,47 @@ impl TerminalView {
             self.report(Some(b), MouseAction::Press, cell, e.modifiers);
             return;
         }
+        // La rangée cliquée, à l'abscisse du clic : un menu s'ouvre dessous ou dessus, jamais sur
+        // elle (le second appui d'un double clic tombe sur la grille).
+        let top =
+            origin.y + gpui::px(self.settings.padding.1) + self.metrics.height * f32::from(cell.1);
+        let row = Bounds::new(
+            Point::new(e.position.x, top),
+            gpui::size(gpui::px(0.), self.metrics.height),
+        );
         match e.button {
             MouseButton::Left => {}
-            // Clic milieu sur un lien : il s'ouvre (avant le collage de la sélection primaire,
-            // task 9, qui viendra ici pour un clic hors d'un lien).
+            // Clic milieu : le lien s'ouvre ; ailleurs, la sélection primaire est collée (Linux).
             MouseButton::Middle => {
                 if let Some(hit) = link_at(&self.model, at.line, at.col) {
                     hyperlink::open(&hit.uri, cx);
+                } else if let Some(text) = read_primary(cx) {
+                    self.paste_text(&text, cx);
                 }
                 return;
             }
-            _ => return,
+            // Clic droit : collage (`right_click_paste`) ou menu du terminal, actions du lien
+            // comprises ; la sélection reste (« Copier »).
+            MouseButton::Right => {
+                if self.settings.right_click_paste {
+                    self.paste(cx);
+                } else {
+                    let uri = link_at(&self.model, at.line, at.col).map(|h| h.uri);
+                    let menu = LinkMenu {
+                        uri,
+                        context: true,
+                        row,
+                    };
+                    self.open_link_menu(menu, window, cx);
+                    // Le panneau, focalisable, reprendrait le focus à ce même appui.
+                    window.prevent_default();
+                }
+                return;
+            }
+            MouseButton::Navigate(_) => return,
         }
         // Clic simple sur un lien : menu d'actions au relâché, s'il n'a rien sélectionné.
         if e.click_count <= 1 && !e.modifiers.modified() {
-            // La rangée cliquée, à l'abscisse du clic : le menu s'ouvre dessous ou dessus, jamais
-            // sur elle (le second appui d'un double clic tombe sur la grille).
-            let top = origin.y
-                + gpui::px(self.settings.padding.1)
-                + self.metrics.height * f32::from(cell.1);
-            let row = Bounds::new(
-                Point::new(e.position.x, top),
-                gpui::size(gpui::px(0.), self.metrics.height),
-            );
             self.pending_link = link_at(&self.model, at.line, at.col).map(|h| (h.uri, cell, row));
         }
         match &mut self.selection {
@@ -1232,8 +1255,17 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selecting = false;
+        let selected = std::mem::take(&mut self.selecting)
+            .then(|| self.selected_text())
+            .flatten();
         self.autoscroll = None;
+        // Sélection relâchée : sélection primaire (Linux), presse-papiers avec `copy_on_select`.
+        if let Some(text) = selected {
+            write_primary(&text, cx);
+            if self.settings.copy_on_select {
+                self.copy(cx);
+            }
+        }
         if let Some((uri, cell, row)) = self.pending_link.take()
             && self.mouse_cell(e.position, origin) == cell
             && self
@@ -1242,7 +1274,15 @@ impl TerminalView {
                 .and_then(|s| s.span(&self.model))
                 .is_none()
         {
-            self.open_link_menu(uri, row, window, cx);
+            self.open_link_menu(
+                LinkMenu {
+                    uri: Some(uri),
+                    context: false,
+                    row,
+                },
+                window,
+                cx,
+            );
         }
         if let Some(b) = self.reported.take()
             && mouse_mode(self.model.modes) != MouseMode::Off
@@ -1401,6 +1441,26 @@ impl EntityInputHandler for TerminalView {
         None
     }
 }
+
+/// Sélection primaire (Linux) ; `None` ailleurs.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn read_primary(cx: &App) -> Option<String> {
+    cx.read_from_primary().and_then(|item| item.text())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn read_primary(_: &App) -> Option<String> {
+    None
+}
+
+/// Écrit la sélection primaire (Linux) ; rien ailleurs.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn write_primary(text: &str, cx: &App) {
+    cx.write_to_primary(ClipboardItem::new_string(text.to_owned()));
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn write_primary(_: &str, _: &App) {}
 
 /// Action perdue faute de démon : un avis, remplacé à chaque fois plutôt qu'empilé.
 pub(crate) fn offline_hint(cx: &mut App) {
@@ -3913,8 +3973,9 @@ mod tests {
         }
 
         fn menu(&mut self) -> Option<String> {
-            self.view
-                .read_with(self.cx, |v, _| v.link_menu.as_ref().map(|m| m.uri.clone()))
+            self.view.read_with(self.cx, |v, _| {
+                v.link_menu.as_ref().and_then(|m| m.uri.clone())
+            })
         }
 
         fn click_button(&mut self, selector: &'static str) {
@@ -3942,7 +4003,7 @@ mod tests {
         assert_eq!(s.cx.opened_url().as_deref(), Some("https://cible.fr/x"));
         assert!(s.inputs().is_empty());
         assert_eq!(s.menu(), None);
-        assert!(s.cx.debug_bounds("link-menu").is_none());
+        assert!(s.cx.debug_bounds("terminal-menu").is_none());
         assert_eq!(s.copied(), None);
     }
 
@@ -4091,7 +4152,7 @@ mod tests {
         let none = gpui::Modifiers::default();
         down_up(&mut s, at(8, 1), 1, none);
         assert_eq!(s.menu().as_deref(), Some("https://cible.fr/x"));
-        let menu = s.cx.debug_bounds("link-menu").unwrap();
+        let menu = s.cx.debug_bounds("terminal-menu").unwrap();
         assert!(menu.top() >= at(8, 1).y + px(8.), "{menu:?}");
         down_up(&mut s, at(8, 1), 2, none);
         assert_eq!(s.menu(), None);
@@ -4236,7 +4297,7 @@ mod tests {
         let none = gpui::Modifiers::default();
         down_up(&mut s, at(8, 33), 1, none);
         assert_eq!(s.menu().as_deref(), Some("https://cible.fr/x"));
-        let menu = s.cx.debug_bounds("link-menu").unwrap();
+        let menu = s.cx.debug_bounds("terminal-menu").unwrap();
         let row_top = px(6. + 17. * 33.);
         assert!(menu.bottom() <= row_top, "{menu:?}");
         down_up(&mut s, at(8, 33), 2, none);
@@ -4315,5 +4376,202 @@ mod tests {
             s.cx.simulate_keystrokes("escape");
             frame(s.cx);
         }
+    }
+
+    impl Setup<'_> {
+        fn clipboard(&mut self) -> Option<String> {
+            self.cx.read_from_clipboard().and_then(|i| i.text())
+        }
+
+        /// Clic d'un autre bouton que le gauche (appui, relâché).
+        fn button_click(&mut self, pos: Point<Pixels>, button: MouseButton, mods: gpui::Modifiers) {
+            self.cx.simulate_mouse_down(pos, button, mods);
+            self.cx.simulate_mouse_up(pos, button, mods);
+            frame(self.cx);
+        }
+
+        /// Le menu du terminal (clic droit) est ouvert.
+        fn context_menu(&mut self) -> bool {
+            self.view.read_with(self.cx, |v, _| {
+                v.link_menu.as_ref().is_some_and(|m| m.context)
+            })
+        }
+
+        fn set(&mut self, f: impl FnOnce(&mut TerminalSettings)) {
+            self.view.update(self.cx, |v, _| f(&mut v.settings));
+        }
+    }
+
+    /// Relâcher une sélection ne touche pas au presse-papiers par défaut (sous Linux, la sélection
+    /// primaire est écrite) ; avec `copy_on_select`, la sélection y part. Un clic sans glissé
+    /// n'écrit rien.
+    #[gpui::test]
+    fn copy_on_select_off_by_default(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.feed(snapshot(10, 3, &["abcdef"], 0));
+        s.cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
+        s.drag(left(1, 0), right(3, 0));
+        assert_eq!(s.copied().as_deref(), Some("bcd"));
+        assert_eq!(s.clipboard().as_deref(), Some("avant"));
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        assert_eq!(
+            s.cx.update(|_, cx| cx.read_from_primary().and_then(|i| i.text()))
+                .as_deref(),
+            Some("bcd")
+        );
+
+        s.set(|t| t.copy_on_select = true);
+        s.drag(left(2, 0), right(4, 0));
+        assert_eq!(s.clipboard().as_deref(), Some("cde"));
+        s.cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
+        s.cx.simulate_click(at(5, 0), gpui::Modifiers::default());
+        frame(s.cx);
+        assert_eq!(
+            s.clipboard().as_deref(),
+            Some("avant"),
+            "clic simple : rien"
+        );
+        assert!(s.inputs().is_empty());
+    }
+
+    /// Clic droit : menu du terminal, ou collage avec `right_click_paste` (défaut : collage sous
+    /// Windows, menu ailleurs). Le menu garde la sélection ; « Coller » colle dans son panneau, qui
+    /// reprend le focus ; « Copier » copie la sélection ; Échap ferme sans rien envoyer. Sur un lien :
+    /// un seul menu, actions du lien comprises. Programme qui suit la souris : le clic droit lui
+    /// part, sauf Maj tenue.
+    #[gpui::test]
+    fn right_click_menu_or_paste(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.feed(linked("https://cible.fr/x", 0));
+        s.cx.write_to_clipboard(ClipboardItem::new_string("coller".into()));
+        let none = gpui::Modifiers::default();
+        let focus = s.view.read_with(s.cx, |v, _| v.focus_handle.clone());
+
+        // Défaut de la plateforme.
+        s.button_click(at(20, 2), MouseButton::Right, none);
+        if cfg!(target_os = "windows") {
+            assert!(!s.context_menu());
+            assert_eq!(s.inputs(), [b"coller".to_vec()]);
+        } else {
+            assert!(s.context_menu());
+            assert!(s.inputs().is_empty());
+            s.cx.simulate_keystrokes("escape");
+            frame(s.cx);
+        }
+        assert!(!s.context_menu());
+
+        // Menu : la sélection reste, Copier, Coller.
+        s.set(|t| t.right_click_paste = false);
+        s.drag(left(0, 0), right(3, 0));
+        s.button_click(at(20, 2), MouseButton::Right, none);
+        assert!(s.context_menu());
+        // Un second clic droit le rouvre à sa place.
+        s.button_click(at(25, 2), MouseButton::Right, none);
+        assert!(s.context_menu());
+        assert_eq!(s.menu(), None, "hors d'un lien : pas d'actions de lien");
+        assert!(s.cx.debug_bounds("link-open").is_none());
+        for item in [
+            "menu-copy",
+            "menu-paste",
+            "menu-select-all",
+            "menu-split-right",
+            "menu-split-down",
+            "menu-clear",
+            "menu-reset",
+        ] {
+            assert!(s.cx.debug_bounds(item).is_some(), "{item}");
+        }
+        assert_eq!(s.copied().as_deref(), Some("voir"));
+        s.click_button("menu-copy");
+        assert_eq!(s.clipboard().as_deref(), Some("voir"));
+        assert!(!s.context_menu());
+        s.cx.update(|window, _| assert!(focus.is_focused(window)));
+
+        s.cx.write_to_clipboard(ClipboardItem::new_string("coller".into()));
+        s.button_click(at(20, 2), MouseButton::Right, none);
+        s.click_button("menu-paste");
+        assert_eq!(s.inputs(), [b"coller".to_vec()]);
+        assert!(!s.context_menu());
+        s.cx.update(|window, _| assert!(focus.is_focused(window)));
+
+        // Effacer passe par la file d'entrée ; Scinder à droite part comme l'action.
+        s.button_click(at(20, 2), MouseButton::Right, none);
+        s.click_button("menu-clear");
+        assert!(s.sent().contains(&Outbound::Clear));
+        let split = std::rc::Rc::new(std::cell::Cell::new(false));
+        let hit = split.clone();
+        s.cx.update(|_, cx| {
+            cx.on_action(move |_: &crate::commands::SplitRight, _| hit.set(true));
+        });
+        s.button_click(at(20, 2), MouseButton::Right, none);
+        s.click_button("menu-split-right");
+        assert!(split.get());
+
+        // Sur un lien : un seul menu, ses actions et celles du terminal.
+        s.button_click(at(8, 1), MouseButton::Right, none);
+        assert!(s.context_menu());
+        assert_eq!(s.menu().as_deref(), Some("https://cible.fr/x"));
+        assert!(s.cx.debug_bounds("link-open").is_some());
+        assert!(s.cx.debug_bounds("menu-paste").is_some());
+        s.cx.simulate_keystrokes("escape");
+        frame(s.cx);
+        assert!(s.inputs().is_empty());
+
+        // Collage au clic droit, sans menu.
+        s.set(|t| t.right_click_paste = true);
+        s.button_click(at(20, 2), MouseButton::Right, none);
+        assert!(!s.context_menu());
+        assert_eq!(s.inputs(), [b"coller".to_vec()]);
+
+        // Programme qui suit la souris : le clic droit lui part ; Maj le garde.
+        s.set(|t| t.right_click_paste = false);
+        s.feed(linked(
+            "https://cible.fr/x",
+            modes::MOUSE_REPORT_CLICK | modes::SGR_MOUSE,
+        ));
+        s.button_click(at(20, 2), MouseButton::Right, none);
+        assert!(!s.context_menu());
+        assert_eq!(
+            s.inputs(),
+            [b"\x1b[<2;21;3M".to_vec(), b"\x1b[<2;21;3m".to_vec()]
+        );
+        s.button_click(at(20, 2), MouseButton::Right, shift());
+        assert!(s.context_menu());
+        assert!(s.inputs().is_empty());
+    }
+
+    /// Clic milieu hors d'un lien : sous Linux, la sélection primaire est collée (encadrée en mode
+    /// collage) ; ailleurs, rien. Sur un lien, il l'ouvre sans coller.
+    #[gpui::test]
+    fn middle_click_off_link(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.feed(linked("https://cible.fr/x", modes::BRACKETED_PASTE));
+        s.cx.write_to_clipboard(ClipboardItem::new_string("presse-papiers".into()));
+        let none = gpui::Modifiers::default();
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        s.cx.update(|_, cx| cx.write_to_primary(ClipboardItem::new_string("primaire".into())));
+        s.button_click(at(20, 2), MouseButton::Middle, none);
+        let expected: Vec<Vec<u8>> = if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            vec![paste_bytes("primaire", true)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(s.inputs(), expected);
+        s.button_click(at(8, 1), MouseButton::Middle, none);
+        assert_eq!(s.cx.opened_url().as_deref(), Some("https://cible.fr/x"));
+        assert!(s.inputs().is_empty());
+    }
+
+    /// Sous Linux, clic milieu : la sélection primaire, jamais le presse-papiers, par le chemin
+    /// d'un collage.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn middle_click_pastes_primary(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.feed(snapshot(10, 3, &["abcdef"], 0));
+        s.cx.write_to_clipboard(ClipboardItem::new_string("presse-papiers".into()));
+        s.drag(left(1, 0), right(3, 0));
+        s.button_click(at(5, 2), MouseButton::Middle, gpui::Modifiers::default());
+        assert_eq!(s.inputs(), [paste_bytes("bcd", false)]);
     }
 }
