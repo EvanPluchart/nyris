@@ -242,8 +242,10 @@ impl PtyHostClient {
         self.done(Method::Resize(resize)).await
     }
 
-    /// `signal` 0 : SIGHUP. Tout l'arbre du shell si l'hôte le sait (`pty.kill_tree.v1`) ; ici, pour
-    /// que tous les appelants en profitent (fermeture, fermeture différée, demandes en attente).
+    /// `signal` 0 : SIGHUP. `tree` si l'hôte le sait (`pty.kill_tree.v1`) : sous Unix tout l'arbre du
+    /// shell, sous Windows le job relâché et la console fermée (voir `Kill` dans `pty_host.proto`) ;
+    /// ici, pour que tous les appelants en profitent (fermeture, fermeture différée, demandes en
+    /// attente).
     pub async fn kill(&self, pty_id: &str, signal: i32) -> io::Result<()> {
         let kill = v1::Kill {
             pty_id: pty_id.into(),

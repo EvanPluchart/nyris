@@ -972,6 +972,8 @@ mod job {
         );
         let shell = Tracked::shell(client.spawn("a", argv).await);
         let started = shell.spawned("CMD.EXE", 1).await.remove(0);
+        // Suivi pour être tué à la fin : il vit dans la console du `cmd` de `start`.
+        let started_ping = started.spawned("PING.EXE", 1).await.remove(0);
         let console = shell.spawned("PING.EXE", 1).await.remove(0);
         let closed = Instant::now();
         let result = client.request(kill_tree("a")).await;
@@ -979,13 +981,14 @@ mod job {
             matches!(result, host_response::Result::Done(_)),
             "{result:?}"
         );
-        let (out, exit) = client.until_exit("a", 0, true).await;
+        // Avant `Exit`, qui ne part qu'une fois le pseudo-console fermé : un ping qui y resterait
+        // attaché le retiendrait, l'échec dit alors ce qui vivait. Les trames attendent au client.
         let console_gone = console.gone_within(CLOSE_WITHIN).await;
         let seen = |what: &str| {
             format!(
                 "{what} ; {:?} après la fermeture ; shell {} vivant : {} ; ping {} vivant : {} ; \
-                 cmd de start {} vivant : {} ; enfants du shell : cmd {:?}, ping {:?} ; code {} ; \
-                 sortie {:?}",
+                 cmd de start {} vivant : {} (son ping {} vivant : {}) ; enfants du shell : \
+                 cmd {:?}, ping {:?}",
                 closed.elapsed(),
                 shell.pid,
                 shell.alive(),
@@ -993,10 +996,10 @@ mod job {
                 console.alive(),
                 started.pid,
                 started.alive(),
+                started_ping.pid,
+                started_ping.alive(),
                 children(shell.pid, "CMD.EXE"),
                 children(shell.pid, "PING.EXE"),
-                exit.code,
-                String::from_utf8_lossy(&out),
             )
         };
         assert!(console_gone, "{}", seen("ping au premier plan vivant"));
@@ -1005,7 +1008,16 @@ mod job {
             "{}",
             seen("cmd de start tué à la fermeture")
         );
-        assert_eq!(exit.code, 1, "{}", seen("code de sortie"));
+        let Ok((out, exit)) = timeout(WAIT, client.until_exit("a", 0, true)).await else {
+            panic!("{}", seen("aucun Exit"));
+        };
+        assert_eq!(
+            exit.code,
+            1,
+            "{} ; sortie {:?}",
+            seen("code de sortie"),
+            String::from_utf8_lossy(&out)
+        );
         // Le PTY oublié (sortie accusée), puis l'hôte mort : le job, relâché, ne tue rien.
         client.ack_exit("a", out.len() as u64).await;
         client.until_forgotten("a").await;
