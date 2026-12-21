@@ -451,6 +451,101 @@ async fn concurrent_layout_sets_broadcast_in_write_order() {
     assert_eq!(last, watcher.layout_get().await.unwrap().tree_json);
 }
 
+/// `main` et `floating` : chacune son arbre et sa version ; un conflit sur l'une laisse l'autre.
+#[tokio::test]
+async fn layouts_are_independent() {
+    let home = Home::new().await;
+    let conn = home.desktop().await;
+    assert!(conn.supports(nyris_protocol::CAP_LAYOUT_NAMED));
+    assert_eq!(conn.layout_set_in("main", "m1", Some(0)).await.unwrap(), 1);
+    assert_eq!(conn.layout_set_in("main", "m2", Some(1)).await.unwrap(), 2);
+    assert_eq!(
+        conn.layout_set_in("floating", "f1", Some(0)).await.unwrap(),
+        1
+    );
+    match conn.layout_set_in("floating", "f2", Some(2)).await {
+        Err(ClientError::Daemon(e)) => assert_eq!(e.code, "conflict"),
+        other => panic!("conflict attendu : {other:?}"),
+    }
+    let main = conn.layout_get_in("main").await.unwrap();
+    assert_eq!((main.tree_json.as_str(), main.version), ("m2", 2));
+    let floating = conn.layout_get_in("floating").await.unwrap();
+    assert_eq!((floating.tree_json.as_str(), floating.version), ("f1", 1));
+    assert_eq!(floating.name, "floating");
+}
+
+/// Requête sans nom (ancien client) : la principale, en lecture comme en écriture.
+#[tokio::test]
+async fn old_client_reads_main_layout() {
+    let home = Home::new().await;
+    let conn = home.desktop().await;
+    conn.layout_set_in("main", "m", None).await.unwrap();
+    conn.layout_set_in("floating", "f", None).await.unwrap();
+    let old = |method| conn.request(method);
+    let v1::response::Result::Layout(got) = old(v1::request::Method::LayoutGet(v1::LayoutGet {
+        name: String::new(),
+    }))
+    .await
+    .unwrap() else {
+        panic!("Layout attendu");
+    };
+    assert_eq!((got.tree_json.as_str(), got.version), ("m", 1));
+    let set = v1::LayoutSet {
+        tree_json: "m2".into(),
+        expected_version: Some(1),
+        name: String::new(),
+    };
+    old(v1::request::Method::LayoutSet(set)).await.unwrap();
+    assert_eq!(conn.layout_get_in("main").await.unwrap().tree_json, "m2");
+    assert_eq!(conn.layout_get_in("floating").await.unwrap().tree_json, "f");
+}
+
+/// Client qui n'annonce pas `layout.named.v1` : il ne reçoit que les `LayoutChanged` de `main`. Le
+/// flottant écrit avant la principale : le premier reçu est celui de la principale.
+#[tokio::test]
+async fn old_client_never_sees_floating_changes() {
+    use nyris_protocol::v1::{Envelope, envelope::Kind, hello::Auth};
+    let home = Home::new().await;
+    let conn = home.desktop().await;
+    let mut old = nyris_runtime::client::open(&home.paths.endpoint().unwrap())
+        .await
+        .unwrap();
+    let token = nyris_runtime::token::read(&home.paths.token_path()).unwrap();
+    let hello = Kind::Hello(v1::Hello {
+        protocol_version: nyris_protocol::PROTOCOL_VERSION,
+        client_kind: ClientKind::Desktop as i32,
+        client_version: "j2c1".into(),
+        capabilities: vec![],
+        auth: Some(Auth::LocalToken(token.to_vec())),
+    });
+    nyris_protocol::write_frame(&mut old, &Envelope { kind: Some(hello) })
+        .await
+        .unwrap();
+    let mut recv = async || {
+        timeout(WAIT, nyris_protocol::read_frame::<_, Envelope>(&mut old))
+            .await
+            .expect("trame attendue")
+            .unwrap()
+            .expect("connexion fermée")
+            .kind
+    };
+    assert!(matches!(recv().await, Some(Kind::HelloAck(_))));
+    conn.layout_set_in("floating", "f", None).await.unwrap();
+    conn.layout_set_in("main", "m", None).await.unwrap();
+    let changed = loop {
+        if let Some(Kind::Event(v1::Event {
+            kind: Some(v1::event::Kind::LayoutChanged(l)),
+        })) = recv().await
+        {
+            break l;
+        }
+    };
+    assert_eq!(
+        (changed.tree_json.as_str(), changed.name.as_str()),
+        ("m", "main")
+    );
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;

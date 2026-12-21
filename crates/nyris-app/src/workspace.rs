@@ -70,6 +70,8 @@ fn lock(written: &Written) -> MutexGuard<'_, VecDeque<Pending>> {
 }
 
 pub struct Workspace {
+    /// Disposition tenue (`layout::MAIN`, `layout::FLOATING`) : lue, écrite et suivie sous ce nom.
+    layout: &'static str,
     tree: Option<Node>,
     panes: HashMap<String, Entity<TerminalView>>,
     conn: Option<Arc<Connection>>,
@@ -105,8 +107,25 @@ impl Default for Workspace {
 }
 
 impl Workspace {
+    /// Disposition principale.
     pub fn new() -> Self {
+        Self::with_layout(layout::MAIN)
+    }
+
+    /// Terminal flottant : ses terminaux sont créés `background` (la principale ne les adopte pas) et
+    /// il n'adopte aucun terminal. À n'ouvrir que si le démon annonce `CAP_LAYOUT_NAMED` : un ancien
+    /// démon écrirait sa disposition sur la principale.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "ouvert par le terminal flottant (tâche 10)")
+    )]
+    pub fn floating() -> Self {
+        Self::with_layout(layout::FLOATING)
+    }
+
+    fn with_layout(layout: &'static str) -> Self {
         Self {
+            layout,
             tree: None,
             panes: HashMap::new(),
             conn: None,
@@ -172,11 +191,12 @@ impl Workspace {
         self.written = Written::default();
         self.version = Arc::default();
         let (written, version) = (self.written.clone(), self.version.clone());
+        let name = self.layout;
         let task = Tokio::spawn(cx, async move {
             while let Some(json) = rx.recv().await {
                 // Lue à l'envoi : la suivante de deux écritures rapides se fonde sur la première.
                 let expected = version.load(Ordering::SeqCst);
-                match writer.layout_set(&json, Some(expected)).await {
+                match writer.layout_set_in(name, &json, Some(expected)).await {
                     Ok(written_version) => {
                         version.fetch_max(written_version, Ordering::SeqCst);
                         settle(&written, &json, true);
@@ -276,6 +296,15 @@ impl Workspace {
                 None
             }
             Kind::LayoutChanged(changed) => {
+                // Une autre disposition (vide : `main`, d'un ancien démon).
+                let name = if changed.name.is_empty() {
+                    layout::MAIN
+                } else {
+                    &changed.name
+                };
+                if name != self.layout {
+                    return None;
+                }
                 if own_echo(&mut lock(&self.written), &changed.tree_json)
                     || changed.tree_json == self.json()
                 {
@@ -290,6 +319,7 @@ impl Workspace {
                 let layout = v1::Layout {
                     tree_json: changed.tree_json,
                     version: changed.version,
+                    name: changed.name,
                 };
                 Some(self.load(Some(layout), false, window, cx))
             }
@@ -316,11 +346,13 @@ impl Workspace {
         } else {
             (cols, rows)
         };
+        let background = self.layout == layout::FLOATING;
         let create = Tokio::spawn(cx, async move {
             conn.terminal_create(v1::TerminalCreate {
                 cwd,
                 cols: cols.into(),
                 rows: rows.into(),
+                background,
                 ..Default::default()
             })
             .await
@@ -594,10 +626,11 @@ impl Workspace {
         let Some(conn) = self.conn.clone() else {
             return Task::ready(());
         };
+        let name = self.layout;
         let fetch = Tokio::spawn(cx, async move {
             let layout = match layout {
                 Some(layout) => layout,
-                None => conn.layout_get().await?,
+                None => conn.layout_get_in(name).await?,
             };
             Ok::<_, ClientError>((layout, conn.terminal_list().await?))
         });
@@ -645,8 +678,7 @@ impl Workspace {
         // Sortis avec 0 : leur panneau reste (à sa place, même vue) jusqu'à la réponse du démon, qui
         // l'oublie (le panneau se ferme alors) ou répond qu'un autre client l'a relancé. Code masqué
         // pour `reconcile`, qui sinon retirerait le panneau.
-        let held: Vec<v1::TerminalInfo> = list
-            .iter()
+        let held: Vec<v1::TerminalInfo> = layout::terminals_for(self.layout, list)
             .map(|t| {
                 let mut t = t.clone();
                 if exited_zero(&t) {
@@ -1721,6 +1753,105 @@ mod tests {
         h.ready(&x);
     }
 
+    /// Terminal du flottant (`background`, dans la disposition `floating`) : la principale ignore
+    /// l'écriture du flottant et n'adopte jamais son terminal, même en relisant la liste quand une
+    /// autre connexion lui ajoute un panneau.
+    #[gpui::test]
+    fn main_ignores_floating_terminals(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        let conn = h.conn.clone();
+        let (f, floating) = h.block(async move {
+            let create = v1::TerminalCreate {
+                background: true,
+                ..Default::default()
+            };
+            let f = conn.terminal_create(create).await.unwrap();
+            let tree = layout::to_json(&layout::add_pane(None, &f));
+            let version = conn
+                .layout_set_in(layout::FLOATING, &tree, None)
+                .await
+                .unwrap();
+            (
+                f,
+                v1::LayoutChanged {
+                    tree_json: tree,
+                    version: version + 100,
+                    name: layout::FLOATING.into(),
+                },
+            )
+        });
+        let event = v1::Event {
+            kind: Some(Kind::LayoutChanged(floating)),
+        };
+        let load =
+            h.ws.update_in(h.cx, |ws, window, cx| ws.on_event(event, window, cx));
+        assert!(load.is_none(), "disposition du flottant ignorée");
+        let conn = h.conn.clone();
+        let x = h.block(async move {
+            let x = conn.terminal_create(Default::default()).await.unwrap();
+            let tree = layout::parse(&conn.layout_get().await.unwrap().tree_json).unwrap();
+            let tree = layout::to_json(&layout::add_pane(tree, &x));
+            conn.layout_set(&tree, None).await.unwrap();
+            x
+        });
+        wait(&mut h, "deux panneaux", |h| {
+            h.panes() == [a.clone(), x.clone()]
+        });
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        assert!(!h.panes().contains(&f));
+        assert!(h.list().iter().any(|t| t.terminal_id == f && !t.exited));
+    }
+
+    /// Flottant ouvert sur un démon sans disposition : son terminal est créé `background` et écrit
+    /// sous `floating` ; la principale reste vide.
+    #[gpui::test]
+    fn floating_terminals_are_background(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let floating_conn = block(cx, daemon.connect());
+        let mut ws = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Workspace::floating());
+            ws = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let ws = ws.unwrap();
+        ws.update_in(cx, |ws, window, cx| {
+            ws.connected(floating_conn, true, window, cx).detach()
+        });
+        let mut h = Harness {
+            daemon,
+            conn,
+            ws,
+            cx,
+        };
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let f = h.panes()[0].clone();
+        let conn = h.conn.clone();
+        wait(&mut h, "disposition du flottant écrite", |h| {
+            let conn = conn.clone();
+            let json = h.block(async move {
+                conn.layout_get_in(layout::FLOATING)
+                    .await
+                    .unwrap()
+                    .tree_json
+            });
+            layout::parse(&json)
+                .unwrap()
+                .is_some_and(|t| t.panes() == [f.as_str()])
+        });
+        let info = h.list().into_iter().find(|t| t.terminal_id == f).unwrap();
+        assert!(info.background, "terminal du flottant en arrière-plan");
+        assert_eq!(h.stored(), None, "principale intacte");
+    }
+
     /// Démon arrêté : panneaux gardés, sans lien ; relancé puis « Réessayer » : mêmes panneaux,
     /// écrans restaurés, shells joignables.
     #[gpui::test]
@@ -2080,6 +2211,7 @@ mod tests {
                 serde_json::json!({"split": "h", "children": [pane(&a, false), pane(&b, true)]})
                     .to_string(),
             version: 0,
+            ..Default::default()
         };
         let ws = h.ws.clone();
         let load = h
@@ -2121,13 +2253,19 @@ mod tests {
                 .layout_set(&tree_json, Some(seen.version))
                 .await
                 .unwrap();
-            (b, x, v1::Layout { tree_json, version })
+            let foreign = v1::Layout {
+                tree_json,
+                version,
+                name: layout::MAIN.into(),
+            };
+            (b, x, foreign)
         });
         let (ws, conn, id) = (h.ws.clone(), h.conn.clone(), b.clone());
         let changed = v1::Event {
             kind: Some(Kind::LayoutChanged(v1::LayoutChanged {
                 tree_json: foreign.tree_json.clone(),
                 version: foreign.version,
+                ..Default::default()
             })),
         };
         let stored = h.cx.update(|window, cx| {

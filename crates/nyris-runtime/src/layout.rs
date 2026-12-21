@@ -13,6 +13,24 @@ use serde_json::{Map, Value};
 /// Titre de panneau le plus long gardé, en caractères.
 pub const MAX_PANE_TITLE: usize = 128;
 
+/// Disposition principale, celle de la fenêtre (et de `nyris term new`).
+pub const MAIN: &str = "main";
+/// Disposition du terminal flottant. Ses terminaux sont créés `background` : aucune autre disposition
+/// ne les adopte.
+pub const FLOATING: &str = "floating";
+
+/// Terminaux que la disposition `name` peut garder, à passer à `reconcile` : tous pour la principale
+/// (qui n'adopte pas les `background`, ceux du flottant), seuls les `background` pour les autres, qui
+/// n'adoptent donc rien.
+pub fn terminals_for<'a>(
+    name: &'a str,
+    terminals: &'a [v1::TerminalInfo],
+) -> impl Iterator<Item = &'a v1::TerminalInfo> {
+    terminals
+        .iter()
+        .filter(move |t| name == MAIN || t.background)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
     /// Côte à côte.
@@ -876,5 +894,26 @@ mod tests {
         assert_eq!(node.pane_title("a").as_deref(), Some("abcx"));
         assert_eq!(node.pane_title("b"), Some("é".repeat(MAX_PANE_TITLE)));
         assert_eq!(node.pane_title("c"), None);
+    }
+
+    /// Le flottant garde ses panneaux et n'adopte rien, ni les terminaux de la principale ni un
+    /// terminal `background` absent de son arbre ; un terminal de la principale glissé dans son arbre
+    /// en est retiré.
+    #[test]
+    fn floating_never_adopts() {
+        let list = [
+            info("a", false, None, false),
+            info("f", false, None, true),
+            info("g", false, None, true),
+        ];
+        let held: Vec<_> = terminals_for(FLOATING, &list).cloned().collect();
+        let (floating, _) = reconcile(Some(leaf("f", true)), &held);
+        assert_eq!(floating.unwrap().panes(), ["f"]);
+        assert_eq!(reconcile(None, &held).0, None);
+        let both = tree(json!({ "split": "h", "children": [
+            { "terminal": "a" }, { "terminal": "f", "active": true },
+        ]}));
+        let (floating, _) = reconcile(Some(both), &held);
+        assert_eq!(floating.unwrap().panes(), ["f"]);
     }
 }

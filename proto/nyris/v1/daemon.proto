@@ -72,14 +72,17 @@ message Shutdown {}
 
 // Disposition des panneaux (arbre de splits), gardée en base par le démon. Arbre opaque pour lui (JSON
 // défini par l'application) ; `tree_json` vide : aucune disposition enregistrée. `version` : +1 à
-// chaque écriture (0 : jamais écrite).
-message LayoutGet {}
+// chaque écriture (0 : jamais écrite). Une disposition par `name`, chacune sa version (`main` : la
+// principale, `floating` : le terminal flottant) ; `name` vide = `main`, ce qu'envoie un ancien client.
+message LayoutGet { string name = 1; }
 // `expected_version` donnée et différente de la version enregistrée : erreur `conflict`, rien d'écrit.
 // Réponse : `Layout` avec la version écrite, sans l'arbre.
-message LayoutSet { string tree_json = 1; optional uint64 expected_version = 2; }
-message Layout { string tree_json = 1; uint64 version = 2; }
-// Diffusé à toutes les connexions après chaque `LayoutSet` réussi : l'arbre enregistré.
-message LayoutChanged { string tree_json = 1; uint64 version = 2; }
+message LayoutSet { string tree_json = 1; optional uint64 expected_version = 2; string name = 3; }
+message Layout { string tree_json = 1; uint64 version = 2; string name = 3; }
+// Diffusé après chaque `LayoutSet` réussi : l'arbre enregistré, `name` jamais vide. Une disposition
+// autre que `main` ne part qu'aux connexions qui annoncent `layout.named.v1` dans `Hello` : un ancien
+// client la prendrait pour la principale.
+message LayoutChanged { string tree_json = 1; uint64 version = 2; string name = 3; }
 
 message Response {
   uint64 id = 1;

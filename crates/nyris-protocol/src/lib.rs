@@ -23,5 +23,9 @@ pub const CAP_TERMINAL_SEARCH: &str = "terminal.search.v1";
 /// Capacité du démon (`HelloAck.capabilities`) : il sert `TerminalProbe`.
 pub const CAP_TERMINAL_PROBE: &str = "terminal.probe.v1";
 
+/// Capacité du démon (`HelloAck`) : dispositions nommées (`LayoutGet.name`…). Annoncée aussi par le
+/// client (`Hello`) : sans elle, le démon ne lui envoie que les `LayoutChanged` de `main`.
+pub const CAP_LAYOUT_NAMED: &str = "layout.named.v1";
+
 /// Taille maximale d'une trame (corps protobuf, préfixe exclu), en octets.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;

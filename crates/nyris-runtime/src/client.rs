@@ -324,24 +324,44 @@ impl Connection {
         self.ok(Method::TerminalSetClientInfo(info)).await
     }
 
-    /// Disposition enregistrée (arbre opaque, JSON de l'application ; vide si aucune) et sa version.
+    /// Disposition principale enregistrée (arbre opaque, JSON de l'application ; vide si aucune) et
+    /// sa version. Requête sans nom, comme un ancien client.
     pub async fn layout_get(&self) -> Result<v1::Layout, ClientError> {
-        match self.request(Method::LayoutGet(v1::LayoutGet {})).await? {
+        self.layout_get_in("").await
+    }
+
+    /// Disposition `name` (`layout::MAIN`, `layout::FLOATING`). Un démon sans `CAP_LAYOUT_NAMED`
+    /// ignore le nom et rend la principale.
+    pub async fn layout_get_in(&self, name: &str) -> Result<v1::Layout, ClientError> {
+        let get = v1::LayoutGet { name: name.into() };
+        match self.request(Method::LayoutGet(get)).await? {
             Reply::Layout(layout) => Ok(layout),
             other => Err(unexpected("Layout", other)),
         }
     }
 
-    /// Écrit la disposition ; rend sa nouvelle version. `expected` donnée et périmée (écriture d'un
-    /// autre client entre-temps) : erreur `conflict`, rien d'écrit.
+    /// Écrit la disposition principale ; rend sa nouvelle version. `expected` donnée et périmée
+    /// (écriture d'un autre client entre-temps) : erreur `conflict`, rien d'écrit.
     pub async fn layout_set(
         &self,
+        tree_json: &str,
+        expected: Option<u64>,
+    ) -> Result<u64, ClientError> {
+        self.layout_set_in("", tree_json, expected).await
+    }
+
+    /// `layout_set` de la disposition `name`. Un démon sans `CAP_LAYOUT_NAMED` écrirait la
+    /// principale : vérifier `supports` avant d'écrire une autre disposition.
+    pub async fn layout_set_in(
+        &self,
+        name: &str,
         tree_json: &str,
         expected: Option<u64>,
     ) -> Result<u64, ClientError> {
         let set = v1::LayoutSet {
             tree_json: tree_json.into(),
             expected_version: expected,
+            name: name.into(),
         };
         match self.request(Method::LayoutSet(set)).await? {
             Reply::Layout(layout) => Ok(layout.version),
@@ -566,7 +586,7 @@ async fn handshake(
         protocol_version: PROTOCOL_VERSION,
         client_kind: kind as i32,
         client_version: env!("CARGO_PKG_VERSION").into(),
-        capabilities: vec![],
+        capabilities: vec![nyris_protocol::CAP_LAYOUT_NAMED.into()],
         auth: Some(Auth::LocalToken(token.to_vec())),
     });
     write_frame(&mut stream, &Envelope { kind: Some(hello) }).await?;
