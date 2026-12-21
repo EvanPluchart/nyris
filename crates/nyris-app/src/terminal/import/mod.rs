@@ -114,12 +114,14 @@ impl Builder {
         if self.files.len() >= MAX_FILES {
             return Err(format!("plus de {MAX_FILES} fichiers"));
         }
-        self.files.insert(path.to_owned());
-        let text = read_capped(path, MAX_FILE_BYTES)?;
-        self.bytes += text.len();
-        if self.bytes > MAX_TOTAL_BYTES {
+        // Borne dure : vérifiée avant de lire, et le fichier ne peut dépasser ce qui reste.
+        let left = MAX_TOTAL_BYTES.saturating_sub(self.bytes);
+        if left == 0 {
             return Err(format!("plus de {MAX_TOTAL_BYTES} octets en tout"));
         }
+        self.files.insert(path.to_owned());
+        let text = read_capped(path, MAX_FILE_BYTES.min(left as u64))?;
+        self.bytes += text.len();
         Ok(Some(text))
     }
 
@@ -395,6 +397,22 @@ mod tests {
             imported.ignored[MAX_IGNORED],
             "… et 20 autres lignes non reprises"
         );
+    }
+
+    #[test]
+    fn total_bytes_is_a_hard_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = Builder::default();
+        // 4 fichiers de 1 Mo atteignent la borne ; le suivant n'est plus lu du tout.
+        for i in 0..4 {
+            let path = dir.path().join(format!("f{i}"));
+            std::fs::write(&path, vec![b'a'; MAX_FILE_BYTES as usize]).unwrap();
+            assert!(b.read_once(&path).unwrap().is_some());
+        }
+        let last = dir.path().join("dernier");
+        std::fs::write(&last, "a = 1\n").unwrap();
+        assert!(b.read_once(&last).unwrap_err().contains("octets en tout"));
+        assert!(b.bytes <= MAX_TOTAL_BYTES, "{} octets lus", b.bytes);
     }
 
     #[test]

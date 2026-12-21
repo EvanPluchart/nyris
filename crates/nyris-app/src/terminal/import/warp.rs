@@ -26,6 +26,12 @@ pub const SCAN_BUDGET: Duration = Duration::from_secs(1);
 /// Profondeur des sous-dossiers parcourus et entrées lues par dossier.
 const MAX_DEPTH: usize = 2;
 const MAX_DIR_ENTRIES: usize = 1_000;
+/// Bornes du lecteur YAML : sans elles, une longue clé répétée en préfixe de chaque feuille
+/// (`clé.b`, `clé.b`…) ferait d'un fichier de 256 Kio des gigaoctets de chaînes. La forme des
+/// thèmes Warp tient en 3 niveaux (`terminal_colors.normal.black`) et une trentaine d'entrées.
+const MAX_KEY_BYTES: usize = 128;
+const MAX_NESTING: usize = 4;
+const MAX_ENTRIES: usize = 256;
 
 const COLOR_NAMES: [&str; 8] = [
     "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
@@ -209,7 +215,8 @@ fn parse(yaml: &str, fallback: &str) -> Result<Imported, String> {
 }
 
 /// Paires (`a.b.c`, valeur) d'un YAML limité aux tables imbriquées par l'indentation (espaces) et
-/// aux valeurs d'une ligne ; listes sautées. Erreur : ligne qui n'est pas `clé: valeur`.
+/// aux valeurs d'une ligne ; listes sautées. Erreur : ligne qui n'est pas `clé: valeur`, ou
+/// au-delà de [`MAX_KEY_BYTES`], [`MAX_NESTING`] ou [`MAX_ENTRIES`] (mémoire bornée par l'entrée).
 fn flatten(yaml: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     let mut stack: Vec<(usize, String)> = Vec::new();
@@ -226,12 +233,24 @@ fn flatten(yaml: &str) -> Result<Vec<(String, String)>, String> {
         let Some((key, value)) = split_entry(body) else {
             return Err(format!("ligne {} : « clé: valeur » attendue", n + 1));
         };
+        if key.len() > MAX_KEY_BYTES {
+            return Err(format!(
+                "ligne {} : clé de plus de {MAX_KEY_BYTES} octets",
+                n + 1
+            ));
+        }
         while stack.last().is_some_and(|(i, _)| *i >= indent.len()) {
             stack.pop();
+        }
+        if stack.len() >= MAX_NESTING {
+            return Err(format!("ligne {} : plus de {MAX_NESTING} niveaux", n + 1));
         }
         if value.is_empty() {
             stack.push((indent.len(), key));
         } else {
+            if out.len() >= MAX_ENTRIES {
+                return Err(format!("plus de {MAX_ENTRIES} entrées"));
+            }
             let path: Vec<&str> = stack
                 .iter()
                 .map(|(_, k)| k.as_str())
@@ -426,6 +445,30 @@ background_image:
         // Ni ancre ni alias : la valeur reste un texte, refusée comme couleur.
         let alias = "background: &a '#000000'\nforeground: *a\n";
         assert!(parse(alias, "x").is_err());
+    }
+
+    #[test]
+    fn warp_flatten_bounded() {
+        // Clé trop longue, imbrication trop profonde, trop d'entrées : refus net.
+        assert!(flatten(&format!("{}: 1\n", "k".repeat(MAX_KEY_BYTES + 1))).is_err());
+        assert!(flatten(&format!("{}: 1\n", "k".repeat(MAX_KEY_BYTES))).is_ok());
+        assert!(flatten("a:\n b:\n  c:\n   d: 1\n").is_ok());
+        assert!(flatten("a:\n b:\n  c:\n   d:\n    e: 1\n").is_err());
+        let many: String = (0..=MAX_ENTRIES).map(|i| format!("k{i}: 1\n")).collect();
+        assert!(flatten(&many).is_err());
+        // Cas de la revue : une clé de 128 Kio puis `  b: 1` jusqu'à la taille maximale d'un thème
+        // donnaient 18 724 entrées et environ 2,45 Go de chaînes ; refusé dès la première ligne.
+        let mut yaml = format!("{}:\n", "a".repeat(128 * 1024));
+        while yaml.len() + 7 <= MAX_THEME_BYTES as usize {
+            yaml.push_str("  b: 1\n");
+        }
+        assert!(flatten(&yaml).is_err());
+        // Même forme sous les bornes de clé : arrêtée par le nombre d'entrées.
+        let mut yaml = format!("{}:\n", "a".repeat(MAX_KEY_BYTES));
+        while yaml.len() + 7 <= MAX_THEME_BYTES as usize {
+            yaml.push_str("  b: 1\n");
+        }
+        assert!(flatten(&yaml).is_err());
     }
 
     #[test]
