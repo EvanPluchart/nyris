@@ -159,6 +159,7 @@ impl Workspace {
                         settle(&written, &json, true);
                     }
                     Err(ClientError::Daemon(e)) if e.code == "conflict" => {
+                        tracing::debug!("disposition refusée (version {expected}) : relue");
                         // Écrite ailleurs entre-temps : nos écritures en file se fondent sur un arbre
                         // périmé, jetées (sous le verrou de `save` : aucune n'est inscrite sans être
                         // vidée) ; la disposition est relue, accordée, puis réécrite.
@@ -177,6 +178,8 @@ impl Workspace {
         });
         let reload = cx.spawn_in(window, async move |this, cx| {
             while reload_rx.recv().await.is_some() {
+                // Refus arrivés pendant la relecture précédente : une seule relecture pour tous.
+                while reload_rx.try_recv().is_ok() {}
                 let Ok(load) =
                     this.update_in(cx, |ws, window, cx| ws.load(None, false, window, cx))
                 else {
@@ -448,8 +451,15 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| match fetch.await {
             Ok(Ok((layout, list))) => {
                 this.update_in(cx, |ws, window, cx| {
-                    ws.version.fetch_max(layout.version, Ordering::SeqCst);
-                    ws.apply(&layout.tree_json, &list, focus, window, cx)
+                    // Plus ancienne que la version connue (relue avant une écriture, ou événement
+                    // dépassé) : son arbre n'est pas repris ; le nôtre est accordé à la liste.
+                    let json = if layout.version < ws.version.load(Ordering::SeqCst) {
+                        ws.json()
+                    } else {
+                        ws.version.fetch_max(layout.version, Ordering::SeqCst);
+                        layout.tree_json
+                    };
+                    ws.apply(&json, &list, focus, window, cx)
                 })
                 .ok();
             }
@@ -479,10 +489,30 @@ impl Workspace {
                 None
             })
         };
-        let (tree, finished) = layout::reconcile(base, list);
-        // Sortis avec 0 et retirés de l'arbre : le démon les oublie, sauf relancés entre-temps.
-        for id in finished {
-            self.forget_exited(id, window, cx).detach();
+        // Sortis avec 0 : leur panneau reste (à sa place, même vue) jusqu'à la réponse du démon, qui
+        // l'oublie (le panneau se ferme alors) ou répond qu'un autre client l'a relancé. Code masqué
+        // pour `reconcile`, qui sinon retirerait le panneau.
+        let held: Vec<v1::TerminalInfo> = list
+            .iter()
+            .map(|t| {
+                let mut t = t.clone();
+                if exited_zero(&t) {
+                    t.exit_code = None;
+                }
+                t
+            })
+            .collect();
+        let (tree, _) = layout::reconcile(base, &held);
+        let finished: Vec<String> = tree
+            .as_ref()
+            .map(|t| t.panes())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| list.iter().any(|t| t.terminal_id == *id && exited_zero(t)))
+            .map(str::to_owned)
+            .collect();
+        for id in &finished {
+            self.forget_exited(id.clone(), window, cx).detach();
         }
         let launching = !self.launched;
         self.launched = true;
@@ -505,7 +535,8 @@ impl Workspace {
             };
             view.update(cx, |v, cx| {
                 if info.exited {
-                    if v.model.exited != Some(info.exit_code) {
+                    // Sorti avec 0 : pas de bandeau, le panneau se ferme à la réponse du démon.
+                    if !exited_zero(info) && v.model.exited != Some(info.exit_code) {
                         v.set_exited(info.exit_code, cx);
                     }
                 } else if v.model.exited.is_some() && info.pid != 0 {
@@ -522,8 +553,13 @@ impl Workspace {
         if !unreadable && self.json() != json {
             self.save();
         }
-        if launching && self.tree.is_none() {
-            // Au lancement, jamais d'écran vide : un terminal (spec §2, objectif 3).
+        let only_finished = self
+            .tree
+            .as_ref()
+            .is_none_or(|t| t.panes().iter().all(|p| finished.iter().any(|f| f == p)));
+        if launching && only_finished {
+            // Au lancement, jamais d'écran vide : un terminal (spec §2, objectif 3), même si les
+            // seuls panneaux, sortis avec 0, vont se fermer.
             self.new_terminal(Axis::H, window, cx);
         } else if focus || in_pane {
             self.focus_active(window, cx);
@@ -707,7 +743,7 @@ impl Workspace {
 
     /// Terminal sorti avec 0 : le démon l'oublie, puis son panneau se ferme (s'il en a encore un).
     /// Relancé entre-temps par un autre client (`not_exited`) : rien de tué, terminaux et disposition
-    /// relus ; le panneau reste, ou revient s'il était déjà retiré, et se rattache.
+    /// relus ; le panneau reste à sa place, avec sa vue.
     fn forget_exited(&self, id: String, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         let Some(conn) = self.conn.clone() else {
             return Task::ready(());
@@ -793,6 +829,10 @@ fn settle(written: &Written, json: &str, ok: bool) {
     } else {
         written.remove(at);
     }
+}
+
+fn exited_zero(t: &v1::TerminalInfo) -> bool {
+    t.exited && t.exit_code == Some(0)
 }
 
 /// Terminaux de `list` vivants mais sans shell (PID 0), qui n'avaient pas encore de vue.
@@ -1516,8 +1556,8 @@ mod tests {
         });
     }
 
-    /// Liste relue où un terminal est sorti avec 0, relancé depuis par un autre client : son panneau,
-    /// retiré par `reconcile`, revient, et le shell vit.
+    /// Liste relue où un terminal est sorti avec 0, relancé depuis par un autre client : son panneau ne
+    /// part jamais (même place, même vue), aucun arbre sans lui n'est écrit, et le shell vit.
     #[gpui::test]
     fn exit_zero_in_list_spares_relaunched_shell(cx: &mut TestAppContext) {
         let Some((daemon, conn)) = init(cx) else {
@@ -1526,33 +1566,91 @@ mod tests {
         let mut h = open(cx, daemon, conn);
         wait(&mut h, "un panneau", |h| h.panes().len() == 1);
         let a = h.panes()[0].clone();
+        h.cx.dispatch_action(NewTerminal);
+        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
+        let b = h.panes()[1].clone();
         h.ready(&a);
         wait(&mut h, "disposition écrite", |h| h.settled());
+        let before = h.ws.read_with(h.cx, |ws, _| ws.tree.clone());
+        let view = h.view(&a).entity_id();
+        let mut events = h.conn.events();
         let mut list = h.list();
         for t in list.iter_mut().filter(|t| t.terminal_id == a) {
             t.exited = true;
             t.exit_code = Some(0);
         }
         let ws = h.ws.clone();
-        h.cx.update(|window, cx| {
+        let (tree, queued) = h.cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 let json = ws.json();
                 ws.apply(&json, &list, false, window, cx);
+                (ws.tree.clone(), !lock(&ws.written).is_empty())
             })
         });
-        assert!(h.panes().is_empty(), "retiré par reconcile");
-        wait(&mut h, "panneau revenu, écrit", |h| {
-            h.panes() == [a.clone()] && h.settled()
+        assert_eq!(tree, before, "panneau gardé à sa place");
+        assert!(!queued, "aucune écriture sans lui");
+        // Le shell répond : la demande d'oubli, partie avant, a eu sa réponse.
+        h.type_in(&a, b"echo vi\"\"vant\r");
+        wait(&mut h, "le shell répond", |h| {
+            h.text(&a).iter().any(|l| l.ends_with("vivant"))
         });
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        assert_eq!(h.panes(), [a.clone(), b.clone()]);
+        assert_eq!(h.view(&a).entity_id(), view, "même vue");
+        assert!(!h.has_banner());
         let alive = h
             .list()
             .iter()
             .any(|t| t.terminal_id == a && !t.exited && t.pid != 0);
         assert!(alive, "shell épargné");
-        h.type_in(&a, b"echo vi\"\"vant\r");
-        wait(&mut h, "le shell répond", |h| {
-            h.text(&a).iter().any(|l| l.ends_with("vivant"))
-        });
+        while let Ok(event) = events.try_recv() {
+            if let Some(Kind::LayoutChanged(l)) = event.kind {
+                let tree = layout::parse(&l.tree_json).unwrap();
+                assert!(
+                    tree.is_some_and(|t| t.panes().contains(&a.as_str())),
+                    "arbre sans lui écrit : {}",
+                    l.tree_json
+                );
+            }
+        }
+    }
+
+    /// Disposition relue plus ancienne que la version connue (événement dépassé) : son arbre n'est
+    /// pas repris, le nôtre reste.
+    #[gpui::test]
+    fn stale_loaded_layout_is_ignored(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        h.cx.dispatch_action(SplitDown);
+        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
+        let b = h.panes()[1].clone();
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        let ours = h.ws.read_with(h.cx, |ws, _| ws.tree.clone());
+        let stale = v1::Layout {
+            tree_json:
+                serde_json::json!({"split": "h", "children": [pane(&a, false), pane(&b, true)]})
+                    .to_string(),
+            version: 0,
+        };
+        let ws = h.ws.clone();
+        let load = h
+            .cx
+            .update(|window, cx| ws.update(cx, |ws, cx| ws.load(Some(stale), false, window, cx)));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        h.cx.spawn(async move |_| {
+            load.await;
+            flag.store(true, Ordering::SeqCst);
+        })
+        .detach();
+        wait(&mut h, "relu", |_| done.load(Ordering::SeqCst));
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        assert_eq!(h.ws.read_with(h.cx, |ws, _| ws.tree.clone()), ours);
+        assert_eq!(h.stored(), ours);
     }
 
     /// `LayoutChanged` d'ailleurs reçu, son accord pas encore fait : une écriture de l'app dans
