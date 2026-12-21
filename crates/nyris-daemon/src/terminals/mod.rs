@@ -1810,6 +1810,54 @@ mod tests {
         until("journal vidé", || journal() == 0).await;
     }
 
+    /// Un `fsync` de journal bloqué sur le disque (celui de A, puis celui de B) ne retarde jamais l'écran
+    /// de B : ni sa vue, ni donc son image (`frames::push` la demande par `view`). Relâchés, les `fsync`
+    /// passent tous, dans l'ordre de leur demande.
+    #[tokio::test]
+    async fn stuck_journal_sync_never_delays_a_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let (terminals, _host) = bare();
+        let (entered_tx, mut entered) = mpsc::unbounded_channel::<PathBuf>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let syncer = journal::Syncer::spawn(move |path, _| {
+            let _ = entered_tx.send(path.to_path_buf());
+            // Garde : jamais retenu au-delà de `WAIT`, même quand le test échoue.
+            let _ = lock(&released).recv_timeout(WAIT);
+            Ok(())
+        });
+        let start = |id: &str| {
+            let mut store = Store::create(dir.path().join(id)).unwrap();
+            store.set_syncer(syncer.clone());
+            let emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+            let out = terminals.out.clone();
+            Terminal::start(id.into(), String::new(), false, emu, 0, Some(store), out).unwrap()
+        };
+        // B d'abord : son `fsync` est dû (1 s après l'ouverture de son journal) avant celui de A.
+        let b = start("b");
+        let a = start("a");
+        accept_bytes(&a, 0, b"a".to_vec());
+        let path = timeout(WAIT, entered.recv()).await.unwrap().unwrap();
+        assert_eq!(path, dir.path().join("a").join(journal::FILE));
+        // `fsync` de A bloqué ; celui de B est dû dès ses premiers octets.
+        accept_bytes(&b, 0, b"b-visible".to_vec());
+        let text = |view: &session::View| -> String {
+            view.rows[0].runs.iter().map(|r| r.text.as_str()).collect()
+        };
+        let mut generation = b.generation();
+        let shown = timeout(Duration::from_secs(2), async {
+            while text(&b.view().await.unwrap()).trim_end() != "b-visible" {
+                generation.changed().await.unwrap();
+            }
+        })
+        .await;
+        assert!(shown.is_ok(), "écran de B retenu par un fsync bloqué");
+        release.send(()).unwrap();
+        let path = timeout(WAIT, entered.recv()).await.unwrap().unwrap();
+        assert_eq!(path, dir.path().join("b").join(journal::FILE));
+        release.send(()).unwrap();
+    }
+
     /// L'avis d'un shell réglé introuvable va au point de reprise, comme le séparateur d'une relance :
     /// un démon redémarré le rend, avant les octets du PTY qui le suivent, sans décaler leurs offsets.
     #[tokio::test]

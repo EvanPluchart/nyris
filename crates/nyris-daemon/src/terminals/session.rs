@@ -258,6 +258,12 @@ impl Store {
             retry_at: None,
         })
     }
+
+    /// `fsync` du journal par `syncer` (tests : disque bloqué).
+    #[cfg(test)]
+    pub fn set_syncer(&mut self, syncer: super::journal::Syncer) {
+        self.journal.set_syncer(syncer);
+    }
 }
 
 impl Terminal {
@@ -1069,10 +1075,9 @@ impl Session {
         }
         self.publish_marks();
         let Some(store) = &mut self.store else { return };
-        if store.journal.sync_due().is_some_and(|at| now >= at)
-            && let Err(e) = store.journal.sync()
-        {
-            tracing::warn!(pty_id = self.id, error = %e, "journal du terminal : fsync en échec");
+        // Demandé seulement : le `fsync` se fait hors de ce thread (`journal::Syncer`).
+        if store.journal.sync_due().is_some_and(|at| now >= at) {
+            store.journal.sync();
         }
         let due = store.broken
             || store.journal.len() >= CHECKPOINT_BYTES

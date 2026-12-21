@@ -16,7 +16,8 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 pub(super) const FILE: &str = "journal.bin";
@@ -97,9 +98,103 @@ pub(super) struct Journal {
     file: File,
     len: u64,
     next_seq: u64,
-    /// Écrit depuis le dernier `fsync`.
+    /// Écrit depuis le dernier `fsync` demandé.
     dirty: bool,
     synced: Instant,
+    /// Le même fichier pour `Syncer`, et l'état de son `fsync`.
+    sync: Arc<SyncTarget>,
+    syncer: Syncer,
+}
+
+/// `fsync` d'un fichier, remplaçable dans les tests (disque bloqué).
+pub(super) type SyncFn = dyn Fn(&Path, &File) -> io::Result<()> + Send + Sync;
+
+/// Fait les `fsync` des journaux sur un thread à lui, jamais sur celui d'un émulateur : aucun écran
+/// n'attend le disque (un `fsync` lent sous une inondation retenait l'image d'un autre terminal).
+///
+/// Fenêtre de durabilité. Avant : à une panne du système (pas du démon, le cache des pages survit à un
+/// `kill -9`), au plus la dernière seconde d'octets journalisés était perdue, et l'émulateur s'arrêtait
+/// pendant chaque `fsync`. Maintenant : au plus les octets écrits depuis le début du dernier `fsync`
+/// achevé, soit une seconde plus la durée d'un `fsync` en cours (un disque lent ne bloque plus l'écriture
+/// au journal, il retarde la durabilité). Les accusés suivent toujours l'écriture, pas le `fsync`
+/// (spec §5.4) : le pty-host oublie déjà, avant comme après, les octets de cette fenêtre. Les `fsync` du
+/// point de reprise restent sur le thread de l'émulateur, avant son `rename` et le vidage du journal.
+#[derive(Clone)]
+pub(super) struct Syncer {
+    /// Faible : un journal lâché (terminal oublié) ne garde pas son fichier ouvert dans la file, ce que
+    /// Windows refuserait à la suppression de son dossier.
+    jobs: mpsc::Sender<Weak<SyncTarget>>,
+    sync: Arc<SyncFn>,
+}
+
+pub(super) struct SyncTarget {
+    path: PathBuf,
+    /// Descripteur dupliqué : son `fsync` couvre le fichier écrit par le journal.
+    file: File,
+    state: Mutex<SyncState>,
+}
+
+#[derive(Default)]
+struct SyncState {
+    /// Un `fsync` en file ou en cours.
+    running: bool,
+    /// Redemandé pendant qu'il tournait : refait aussitôt après.
+    again: bool,
+    /// Le dernier a échoué : nouvel essai à l'échéance suivante.
+    failed: bool,
+}
+
+impl SyncTarget {
+    fn state(&self) -> MutexGuard<'_, SyncState> {
+        // Aucune section critique ne panique ; un poison ne laisse rien d'incohérent.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Syncer {
+    /// Thread de `fsync` servi par `sync`. S'il ne démarre pas, les `fsync` se font sur place.
+    pub fn spawn(sync: impl Fn(&Path, &File) -> io::Result<()> + Send + Sync + 'static) -> Syncer {
+        let sync: Arc<SyncFn> = Arc::new(sync);
+        let (jobs, rx) = mpsc::channel::<Weak<SyncTarget>>();
+        let worker = sync.clone();
+        let started = std::thread::Builder::new()
+            .name("journal-sync".into())
+            .spawn(move || {
+                for target in rx {
+                    if let Some(target) = target.upgrade() {
+                        run(&*worker, &target);
+                    }
+                }
+            });
+        if let Err(e) = started {
+            tracing::error!(error = %e, "pas de thread de fsync : fsync sur le thread de l'émulateur");
+        }
+        Syncer { jobs, sync }
+    }
+
+    /// Celui du démon : `sync_data`.
+    pub fn shared() -> Syncer {
+        static SHARED: OnceLock<Syncer> = OnceLock::new();
+        SHARED
+            .get_or_init(|| Syncer::spawn(|_, file| file.sync_data()))
+            .clone()
+    }
+}
+
+/// `fsync` de `target`, refait tant qu'il est redemandé pendant qu'il tourne.
+fn run(sync: &SyncFn, target: &SyncTarget) {
+    loop {
+        let result = sync(&target.path, &target.file);
+        if let Err(e) = &result {
+            tracing::warn!(path = %target.path.display(), error = %e, "journal : fsync en échec");
+        }
+        let mut state = target.state();
+        state.failed |= result.is_err();
+        if !std::mem::take(&mut state.again) {
+            state.running = false;
+            return;
+        }
+    }
 }
 
 impl Journal {
@@ -111,13 +206,26 @@ impl Journal {
         let mut file = crate::private::open(path, &mut options)?;
         file.set_len(len)?;
         file.seek(SeekFrom::Start(len))?;
+        let sync = Arc::new(SyncTarget {
+            path: path.to_path_buf(),
+            file: file.try_clone()?,
+            state: Mutex::default(),
+        });
         Ok(Journal {
             file,
             len,
             next_seq,
             dirty: false,
             synced: Instant::now(),
+            sync,
+            syncer: Syncer::shared(),
         })
+    }
+
+    /// `fsync` par `syncer` (tests : disque bloqué).
+    #[cfg(test)]
+    pub fn set_syncer(&mut self, syncer: Syncer) {
+        self.syncer = syncer;
     }
 
     /// Taille du journal, en octets.
@@ -168,23 +276,76 @@ impl Journal {
         Ok(())
     }
 
-    /// Échéance du prochain `fsync`, s'il y a du neuf.
+    /// Échéance du prochain `fsync`, s'il y a du neuf ou si le dernier a échoué.
     pub fn sync_due(&self) -> Option<Instant> {
-        self.dirty.then_some(self.synced + SYNC_EVERY)
+        (self.dirty || self.sync.state().failed).then_some(self.synced + SYNC_EVERY)
     }
 
-    /// `fsync` ; en échec, nouvel essai à l'échéance suivante.
-    pub fn sync(&mut self) -> io::Result<()> {
+    /// Demande un `fsync` à `Syncer` ; un `fsync` déjà en cours est refait juste après lui.
+    pub fn sync(&mut self) {
         self.synced = Instant::now();
-        self.file.sync_data()?;
         self.dirty = false;
-        Ok(())
+        {
+            let mut state = self.sync.state();
+            state.failed = false;
+            if state.running {
+                state.again = true;
+                return;
+            }
+            state.running = true;
+        }
+        // Thread absent : sur place, comme avant.
+        if self.syncer.jobs.send(Arc::downgrade(&self.sync)).is_err() {
+            run(&*self.syncer.sync, &self.sync);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `sync` rend la main avant la fin du `fsync` (jamais sur le thread appelant) ; redemandé pendant
+    /// qu'il tourne, il est refait juste après lui, ce qui couvre les octets écrits entre-temps.
+    #[test]
+    fn sync_runs_off_the_caller_and_is_redone_if_asked_meanwhile() {
+        let wait = Duration::from_secs(5);
+        let dir = tempfile::tempdir().unwrap();
+        let (entered_tx, entered) = mpsc::channel::<()>();
+        let (done_tx, done) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let syncer = Syncer::spawn(move |_, file| {
+            let _ = entered_tx.send(());
+            // Garde : jamais retenu au-delà de `wait`, même quand le test échoue.
+            let _ = released.lock().unwrap().recv_timeout(wait);
+            let _ = done_tx.send(());
+            file.sync_data()
+        });
+        let mut journal = Journal::open(&dir.path().join(FILE), 0, 0).unwrap();
+        journal.set_syncer(syncer);
+        journal.data(0, b"a").unwrap();
+        journal.sync();
+        assert!(
+            done.try_recv().is_err(),
+            "fsync fait sur le thread appelant"
+        );
+        entered.recv_timeout(wait).unwrap();
+        journal.data(1, b"b").unwrap();
+        assert!(journal.sync_due().is_some());
+        journal.sync();
+        assert!(journal.sync_due().is_none());
+        assert!(
+            done.try_recv().is_err(),
+            "fsync fait sur le thread appelant"
+        );
+        release.send(()).unwrap();
+        done.recv_timeout(wait).unwrap();
+        // Second `fsync`, pour « b ».
+        entered.recv_timeout(wait).unwrap();
+        release.send(()).unwrap();
+        done.recv_timeout(wait).unwrap();
+    }
 
     #[test]
     fn frames_roundtrip_and_torn_tail_is_cut() {
