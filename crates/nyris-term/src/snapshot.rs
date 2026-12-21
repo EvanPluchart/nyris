@@ -417,14 +417,22 @@ pub(crate) fn encode_row(row: &TermRow<Cell>) -> Row {
         let flags = u32::from((flags_at(c) - width_flags).bits());
         let underline = cell.underline_color().map(pack);
         // Cible trop longue : la cellule n'a pas de lien.
+        // Même cible que la cellule précédente (le cas courant) : son index, sans parcourir `links`.
+        let prev = runs.last().and_then(|r| r.link);
         let link = cell
             .hyperlink()
             .filter(|h| h.uri().len() <= MAX_LINK)
-            .map(|h| match links.iter().position(|u| u == h.uri()) {
-                Some(i) => i as u32,
-                None => {
-                    links.push(h.uri().to_owned());
-                    links.len() as u32 - 1
+            .map(|h| {
+                let uri = h.uri();
+                match prev.filter(|&i| links[i as usize] == uri) {
+                    Some(i) => i,
+                    None => match links.iter().position(|u| u == uri) {
+                        Some(i) => i as u32,
+                        None => {
+                            links.push(uri.to_owned());
+                            links.len() as u32 - 1
+                        }
+                    },
                 }
             });
         let same = |r: &StyleRun| {

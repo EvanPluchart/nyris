@@ -9,9 +9,10 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, CursorStyle as Pointer, DispatchPhase, Element,
     ElementId, ElementInputHandler, Entity, Font, FontStyle, FontWeight, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InputHandler, InspectorElementId, LayoutId, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollEvent, ShapedLine, SharedString,
-    StrikethroughStyle, Style, TextAlign, TextInputConfiguration, TextRun, UTF16Selection,
-    UnderlineStyle, Window, fill, outline, point, px, relative, size, underline_y_offset,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollEvent, ShapedLine,
+    SharedString, StrikethroughStyle, Style, TextAlign, TextInputConfiguration, TextRun,
+    UTF16Selection, UnderlineStyle, Window, fill, outline, point, px, relative, size,
+    underline_y_offset,
 };
 use nyris_protocol::term::{cells, modes};
 use nyris_protocol::v1;
@@ -564,6 +565,12 @@ impl TerminalElement {
         window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble {
                 view.update(cx, |v, cx| v.mouse_up(e, origin, window, cx));
+            }
+        });
+        let view = self.view.clone();
+        window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                view.update(cx, |v, cx| v.mouse_exited(cx));
             }
         });
         let (view, hb) = (self.view.clone(), hitbox.clone());

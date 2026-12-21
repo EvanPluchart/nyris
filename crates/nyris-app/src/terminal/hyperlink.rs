@@ -110,7 +110,7 @@ pub fn link_at(model: &ScreenModel, line: i64, col: u16) -> Option<LinkHit> {
 }
 
 /// Menu d'actions d'un lien, ouvert par un clic simple : sa cible, et où (coordonnées de la
-/// fenêtre).
+/// fenêtre : sous la rangée cliquée, pour qu'un double clic retombe sur la grille).
 #[derive(Clone, Debug)]
 pub struct LinkMenu {
     pub uri: String,
@@ -131,17 +131,17 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Ferme le menu ; `refocus` : le terminal reprend le focus (Échap, action choisie), pas après
-    /// un clic ailleurs, qui le donne où il tombe.
-    fn close_link_menu(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.link_menu.take().is_some() && refocus {
+    /// Ferme le menu ; le terminal reprend le focus si le menu l'avait encore (Échap, action, clic
+    /// hors de tout élément focalisable). Un clic sur un autre panneau le lui a déjà donné.
+    pub(super) fn close_link_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.link_menu.take().is_some() && self.menu_focus.contains_focused(window, cx) {
             self.focus_handle().clone().focus(window, cx);
         }
         cx.notify();
     }
 
-    /// Cible d'un lien OSC 8 survolé, en bas à gauche : son texte peut dire autre chose, elle se
-    /// voit avant tout clic.
+    /// Cible d'un lien OSC 8 survolé, en bas à gauche, sur une ligne (coupée d'une ellipse) : son
+    /// texte peut dire autre chose, elle se voit avant tout clic.
     pub(super) fn link_target(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let uri = self.shown_target()?;
         let theme = cx.theme();
@@ -152,21 +152,22 @@ impl TerminalView {
                 .bottom_0()
                 .left_0()
                 .max_w_full()
+                .truncate()
                 .px_2()
                 .py_1()
                 .text_xs()
                 .bg(theme.popover)
                 .text_color(theme.popover_foreground)
-                .child(uri.to_owned()),
+                .child(uri),
         )
     }
 
-    /// Cible montrée par `link_target`.
-    pub(super) fn shown_target(&self) -> Option<&str> {
+    /// Cible montrée par `link_target`, caractères cachés échappés.
+    pub(super) fn shown_target(&self) -> Option<String> {
         self.hover
             .as_ref()
             .filter(|h| h.osc8)
-            .map(|h| h.uri.as_str())
+            .map(|h| display(&h.uri))
     }
 
     /// Menu « Ouvrir le lien » (cible ouvrable seulement), « Copier le lien », cible affichée.
@@ -183,7 +184,7 @@ impl TerminalView {
                     if let Some(m) = &v.link_menu {
                         open(&m.uri, cx);
                     }
-                    v.close_link_menu(true, window, cx);
+                    v.close_link_menu(window, cx);
                 }))
         });
         let copy_button = Button::new("link-copy")
@@ -194,9 +195,9 @@ impl TerminalView {
             .xsmall()
             .on_click(cx.listener(|v, _, window, cx| {
                 if let Some(m) = &v.link_menu {
-                    cx.write_to_clipboard(ClipboardItem::new_string(m.uri.clone()));
+                    cx.write_to_clipboard(ClipboardItem::new_string(display(&m.uri)));
                 }
-                v.close_link_menu(true, window, cx);
+                v.close_link_menu(window, cx);
             }));
         let theme = cx.theme();
         let body = v_flex()
@@ -207,10 +208,10 @@ impl TerminalView {
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    v.close_link_menu(true, window, cx);
+                    v.close_link_menu(window, cx);
                 }
             }))
-            .on_mouse_down_out(cx.listener(|v, _, window, cx| v.close_link_menu(false, window, cx)))
+            .on_mouse_down_out(cx.listener(|v, _, window, cx| v.close_link_menu(window, cx)))
             .popover_style(cx)
             .p_1()
             .gap_1()
@@ -221,7 +222,8 @@ impl TerminalView {
                     .px_2()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(menu.uri.clone()),
+                    .line_clamp(3)
+                    .child(display(&menu.uri)),
             )
             .children(open_button)
             .child(copy_button);
@@ -239,6 +241,10 @@ impl TerminalView {
 pub fn open(uri: &str, cx: &App) {
     match target(uri) {
         Some(Target::Url) => cx.open_url(uri),
+        // La plateforme de test de gpui n'implémente pas `reveal_path`.
+        #[cfg(test)]
+        Some(Target::Reveal(path)) => tests::REVEALED.with(|r| *r.borrow_mut() = Some(path)),
+        #[cfg(not(test))]
         Some(Target::Reveal(path)) => cx.reveal_path(&path),
         None => {}
     }
@@ -294,13 +300,30 @@ pub fn file_path(uri: &str) -> Option<PathBuf> {
         }
     }
     let path = String::from_utf8(out).ok()?;
-    // `file:///C:/x` : le chemin Windows commence à la lettre du lecteur.
+    local_path(&path).map(PathBuf::from)
+}
+
+/// Chemin décodé gardé s'il est local et absolu, sans caractère caché : jamais un partage réseau
+/// (`//hôte/partage`, qui sous Windows enverrait l'identité NTLM), ni un préfixe `\\?\` ou `\\.\`.
+fn local_path(path: &str) -> Option<&str> {
+    if path.chars().any(hidden) || path.starts_with("//") {
+        return None;
+    }
+    // Windows : `file:///C:/x` seulement, chemin pris à la lettre du lecteur, sans `\`.
     #[cfg(windows)]
     let path = match path.as_bytes() {
-        [b'/', d, b':', ..] if d.is_ascii_alphabetic() => path[1..].to_owned(),
-        _ => path,
+        [b'/', d, b':', rest @ ..]
+            if d.is_ascii_alphabetic()
+                && (rest.is_empty() || rest[0] == b'/')
+                && !path.contains('\\') =>
+        {
+            &path[1..]
+        }
+        _ => return None,
     };
-    Some(PathBuf::from(path))
+    #[cfg(not(windows))]
+    let path = path.starts_with('/').then_some(path)?;
+    Some(path)
 }
 
 /// URL `http`, `https` et `file` de `line`, en octets, après coupe de la ponctuation de fin.
@@ -341,35 +364,59 @@ fn next_scheme(line: &str, from: usize) -> Option<(usize, usize)> {
 /// Fin de l'URL dont le corps (après `://`) commence à `body` : arrêt au premier caractère exclu
 /// (parenthèses permises après `/`, `?` ou `#`), puis ponctuation de fin coupée, sauf une `)` qui
 /// ferme une parenthèse de l'URL.
+// Linéaire : parenthèses comptées au parcours, décomptées à la coupe (une ligne de 25 000 `)` ne
+// recompte pas l'URL à chaque caractère coupé).
 fn url_end(line: &str, body: usize) -> usize {
     let mut path = false;
     let mut end = body;
+    let (mut opens, mut closes) = (0usize, 0usize);
     for (i, c) in line[body..].char_indices() {
         let paren = matches!(c, '(' | ')');
         if c.is_whitespace() || (paren && !path) || "\"'*{}|\\^<>`".contains(c) {
             break;
         }
         path |= matches!(c, '/' | '?' | '#');
+        opens += usize::from(c == '(');
+        closes += usize::from(c == ')');
         end = body + i + c.len_utf8();
     }
     while let Some(c) = line[body..end].chars().next_back() {
-        let url = &line[body..end];
-        let closes = c == ')' && url.matches('(').count() >= url.matches(')').count();
-        if closes || !"\"'*:,.!?{}|\\^~[]`()<>".contains(c) {
+        let balanced = c == ')' && opens >= closes;
+        if balanced || !"\"'*:,.!?{}|\\^~[]`()<>".contains(c) {
             break;
         }
+        opens -= usize::from(c == '(');
+        closes -= usize::from(c == ')');
         end -= c.len_utf8();
     }
     end
 }
 
-/// Seuls `http`, `https` et `file` s'ouvrent ; jamais une cible à caractère de contrôle ou de
-/// direction (U+202E… : la cible affichée mentirait).
+/// Caractère qui ferait mentir une cible affichée : contrôle, contrôle de direction (Bidi_Control),
+/// format invisible (espaces sans chasse, jointures, U+FEFF).
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
+/// Cible telle qu'affichée ou copiée : caractères cachés échappés (`\u{202e}`), jamais bruts.
+pub fn display(uri: &str) -> String {
+    let mut out = String::with_capacity(uri.len());
+    for c in uri.chars() {
+        if hidden(c) {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Seuls `http`, `https` et `file` s'ouvrent ; jamais une cible à caractère caché (`hidden`).
 pub fn openable(uri: &str) -> bool {
-    !uri.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    })
+    !uri.chars().any(hidden)
         && uri.split_once(':').is_some_and(|(scheme, _)| {
             ["http", "https", "file"]
                 .iter()
@@ -378,8 +425,13 @@ pub fn openable(uri: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Dernier chemin montré par `open`.
+        pub(crate) static REVEALED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
 
     fn run(text: &str, link: Option<u32>) -> v1::StyleRun {
         v1::StyleRun {
@@ -446,10 +498,8 @@ mod tests {
     /// de fichiers, qui ne lance rien) ; schéma refusé, rien.
     #[gpui::test]
     fn open_never_hands_file_or_other_schemes_to_open_url(cx: &mut gpui::TestAppContext) {
-        assert_eq!(
-            target("file:///tmp/x.command"),
-            Some(Target::Reveal(PathBuf::from("/tmp/x.command")))
-        );
+        let (uri, path) = LOCAL;
+        assert_eq!(target(uri), Some(Target::Reveal(PathBuf::from(path))));
         assert_eq!(target("file:relative"), None);
         assert_eq!(target("HTTPS://a.b"), Some(Target::Url));
         for uri in ["javascript:alert(1)", "ssh://h", "data:,x"] {
@@ -461,8 +511,33 @@ mod tests {
         assert_eq!(cx.opened_url().as_deref(), Some("https://a.b/c"));
     }
 
+    /// Une URL `file` locale de la plateforme, et son chemin.
+    #[cfg(windows)]
+    pub(crate) const LOCAL: (&str, &str) = ("file:///C:/x/y.cmd", "C:/x/y.cmd");
+    #[cfg(not(windows))]
+    pub(crate) const LOCAL: (&str, &str) = ("file:///tmp/x.command", "/tmp/x.command");
+
+    /// Décodage, hôte ignoré ; partages réseau (`//hôte`, encodés ou non) et caractères cachés
+    /// (après décodage) refusés, sur toutes les plateformes.
     #[test]
     fn file_url_to_path() {
+        assert_eq!(file_path("https://a.b/c"), None);
+        assert_eq!(file_path("file:relative"), None);
+        for unc in [
+            "file:////host/share/x",
+            "file://///host/share/x",
+            "file:///%2Fhost/share/x",
+            "file:///tmp/%E2%80%AEtxt.exe",
+            "file:///tmp/a%00b",
+            "file:///tmp/%EF%BB%BFx",
+        ] {
+            assert_eq!(file_path(unc), None, "{unc}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn file_url_to_unix_path() {
         assert_eq!(
             file_path("file:///tmp/a%20b/%C3%A9.txt"),
             Some(PathBuf::from("/tmp/a b/é.txt"))
@@ -472,8 +547,38 @@ mod tests {
             Some(PathBuf::from("/Users/x"))
         );
         assert_eq!(file_path("file:///a%+1"), Some(PathBuf::from("/a%+1")));
-        assert_eq!(file_path("https://a.b/c"), None);
-        assert_eq!(file_path("file:relative"), None);
+    }
+
+    /// Windows : lettre de lecteur seulement ; ni `\\`, ni `\\?\` / `\\.\`, ni chemin sans lecteur.
+    #[cfg(windows)]
+    #[test]
+    fn file_url_to_windows_path() {
+        assert_eq!(
+            file_path("file:///C:/a%20b/x.txt"),
+            Some(PathBuf::from("C:/a b/x.txt"))
+        );
+        assert_eq!(file_path("file:///d:"), Some(PathBuf::from("d:")));
+        for no in [
+            "file:///C:%5C..%5Cx",
+            "file:///%5C%5Chost%5Cshare",
+            "file:///%5C%5C%3F%5CC:%5Cx",
+            "file:///%5C%5C.%5Cpipe%5Cx",
+            "file:///tmp/x",
+            "file://host/share/x",
+            "file:///C:x",
+        ] {
+            assert_eq!(file_path(no), None, "{no}");
+        }
+    }
+
+    /// Caractères cachés (direction, sans chasse, U+FEFF, contrôle) échappés à l'affichage.
+    #[test]
+    fn display_escapes_hidden_characters() {
+        assert_eq!(display("https://a.b/c"), "https://a.b/c");
+        assert_eq!(
+            display("https://e.fr/\u{202e}gpj.exe\u{200b}\u{7}"),
+            "https://e.fr/\\u{202e}gpj.exe\\u{200b}\\u{7}"
+        );
     }
 
     fn urls(line: &str) -> Vec<String> {
@@ -521,6 +626,46 @@ mod tests {
         assert_eq!(urls(&fits), [fits]);
     }
 
+    /// Lignes pathologiques (25 000 caractères) : temps linéaire, pas de parcours par caractère coupé.
+    #[test]
+    fn pathological_line_stays_fast() {
+        let n = 25_000;
+        for line in [
+            format!("https://x/{}", ")".repeat(n)),
+            format!("https://x/{}", "(".repeat(n)),
+            format!("https://x/{}", ".".repeat(n)),
+            format!("https://x/{}", "()".repeat(n / 2)),
+            "https://a ".repeat(n / 10),
+        ] {
+            let t = std::time::Instant::now();
+            let found = find_urls(&line);
+            let took = t.elapsed();
+            assert!(
+                took < std::time::Duration::from_millis(50),
+                "{took:?} sur {:?}…",
+                &line[..20]
+            );
+            assert!(found.iter().all(|(r, _)| r.len() <= MAX_URL));
+        }
+        assert_eq!(
+            urls(&format!("https://x/{}", ")".repeat(n))),
+            ["https://x/"]
+        );
+        assert_eq!(
+            urls(&format!("https://x/{}", ".".repeat(n))),
+            ["https://x/"]
+        );
+        // Coupée de sa ponctuation, elle tient : gardée ; plus longue avant sa fin réelle : ignorée.
+        let tail = format!("https://a.b/c{}", ".".repeat(3 * MAX_URL));
+        assert_eq!(urls(&tail), ["https://a.b/c"]);
+        let long = format!(
+            "https://a.b/{}{}x",
+            "c".repeat(MAX_URL - 20),
+            ".".repeat(100)
+        );
+        assert!(urls(&long).is_empty());
+    }
+
     #[test]
     fn link_scheme_allowlist() {
         for ok in ["http://a.b", "HTTPS://a.b/c", "file:///tmp/x"] {
@@ -534,6 +679,11 @@ mod tests {
             "/tmp/x",
             "https://a.b/\u{7}",
             "https://evil.fr/\u{202e}rf.nob",
+            "https://a.b/\u{61c}",
+            "https://a.b/\u{2067}",
+            "https://a\u{200b}.b",
+            "https://a.b/\u{2063}",
+            "https://a.b/\u{feff}",
             "",
         ] {
             assert!(!openable(no), "{no}");

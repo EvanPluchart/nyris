@@ -118,8 +118,8 @@ pub struct TerminalView {
     mouse_pos: Option<(Point<Pixels>, Point<Pixels>)>,
     /// Lien sous le pointeur ; souligné, main et clic qui ouvre seulement avec ⌘ (Ctrl ailleurs).
     pub(super) hover: Option<LinkHit>,
-    /// Clic simple sur un lien : sa cible, sa cellule et la position du clic ; le menu d'actions
-    /// s'ouvre au relâché dans la même cellule, sans rien de sélectionné.
+    /// Clic simple sur un lien : sa cible, sa cellule et la place du menu d'actions, qui s'ouvre
+    /// au relâché dans la même cellule, sans rien de sélectionné.
     pending_link: Option<(String, (u16, u16), Point<Pixels>)>,
     pub(super) link_menu: Option<LinkMenu>,
     pub(super) menu_focus: FocusHandle,
@@ -954,6 +954,14 @@ impl TerminalView {
         )
     }
 
+    /// Le pointeur a quitté la fenêtre : plus de lien survolé.
+    pub(super) fn mouse_exited(&mut self, cx: &mut Context<Self>) {
+        self.mouse_pos = None;
+        if self.hover.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Lien sous le pointeur, s'il est sur la grille.
     fn link_under_pointer(&self) -> Option<LinkHit> {
         let (pos, origin) = self.mouse_pos?;
@@ -994,6 +1002,10 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.pending_link = None;
+        // Tout appui sur la grille ferme le menu d'un lien (le double clic sélectionne le mot).
+        if self.link_menu.take().is_some() {
+            cx.notify();
+        }
         if e.first_mouse {
             return;
         }
@@ -1035,8 +1047,12 @@ impl TerminalView {
         }
         // Clic simple sur un lien : menu d'actions au relâché, s'il n'a rien sélectionné.
         if e.click_count <= 1 && !e.modifiers.modified() {
-            self.pending_link =
-                link_at(&self.model, at.line, at.col).map(|h| (h.uri, cell, e.position));
+            // Sous la rangée cliquée : le second appui d'un double clic tombe sur la grille.
+            let top = origin.y
+                + gpui::px(self.settings.padding.1)
+                + self.metrics.height * f32::from(cell.1 + 1);
+            self.pending_link = link_at(&self.model, at.line, at.col)
+                .map(|h| (h.uri, cell, Point::new(e.position.x, top)));
         }
         match &mut self.selection {
             Some(sel) if e.modifiers.shift && e.click_count == 1 => sel.extend(at),
@@ -3888,10 +3904,7 @@ mod tests {
         s.focus();
         assert_eq!(s.painted()[1].trim_end(), "lien : doc");
         let none = gpui::Modifiers::default();
-        let target = |s: &mut Setup| {
-            s.view
-                .read_with(s.cx, |v, _| v.shown_target().map(str::to_owned))
-        };
+        let target = |s: &mut Setup| s.view.read_with(s.cx, |v, _| v.shown_target());
         let painted = |s: &mut Setup| {
             s.view.read_with(s.cx, |v, _| {
                 (v.painted_pointer, v.painted_underlines.clone())
@@ -3926,5 +3939,150 @@ mod tests {
         frame(s.cx);
         assert_eq!(target(&mut s), None);
         assert_eq!(painted(&mut s), (Some(Pointer::IBeam), vec![]));
+    }
+
+    fn down_up(s: &mut Setup, pos: Point<Pixels>, clicks: usize, modifiers: gpui::Modifiers) {
+        s.cx.simulate_event(MouseDownEvent {
+            position: pos,
+            button: MouseButton::Left,
+            click_count: clicks,
+            modifiers,
+            ..Default::default()
+        });
+        s.cx.simulate_event(MouseUpEvent {
+            position: pos,
+            button: MouseButton::Left,
+            click_count: clicks,
+            modifiers,
+        });
+        frame(s.cx);
+    }
+
+    /// Double et triple clic sur un lien : mot puis ligne sélectionnés, menu fermé (il s'ouvre sous
+    /// la rangée : le second appui retombe sur la grille).
+    #[gpui::test]
+    fn double_click_on_link_selects_word(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(linked("https://cible.fr/x", 0));
+        s.focus();
+        let none = gpui::Modifiers::default();
+        down_up(&mut s, at(8, 1), 1, none);
+        assert_eq!(s.menu().as_deref(), Some("https://cible.fr/x"));
+        let menu = s.cx.debug_bounds("link-menu").unwrap();
+        assert!(menu.top() >= at(8, 1).y + px(8.), "{menu:?}");
+        down_up(&mut s, at(8, 1), 2, none);
+        assert_eq!(s.menu(), None);
+        assert_eq!(s.copied().as_deref(), Some("doc"));
+        down_up(&mut s, at(8, 1), 3, none);
+        assert_eq!(s.menu(), None);
+        assert_eq!(s.copied().as_deref(), Some("lien : doc"));
+        assert_eq!(s.cx.opened_url(), None);
+    }
+
+    /// Clic hors du menu et de toute vue : le menu se ferme, le terminal reprend le focus.
+    #[gpui::test]
+    fn click_outside_menu_refocuses_terminal(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(linked("https://cible.fr/x", 0));
+        s.focus();
+        down_up(&mut s, at(8, 1), 1, gpui::Modifiers::default());
+        let (focus, menu_focus) = s
+            .view
+            .read_with(s.cx, |v, _| (v.focus_handle.clone(), v.menu_focus.clone()));
+        s.cx.update(|window, _| assert!(menu_focus.is_focused(window)));
+        let outside = gpui::point(px(5000.), px(5000.));
+        s.cx.simulate_mouse_down(outside, MouseButton::Left, gpui::Modifiers::default());
+        frame(s.cx);
+        assert_eq!(s.menu(), None);
+        s.cx.update(|window, _| assert!(focus.is_focused(window)));
+    }
+
+    /// Pointeur sorti de la fenêtre : plus de lien survolé ni de cible affichée.
+    #[gpui::test]
+    fn mouse_exit_clears_hover(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(linked("https://cible.fr/x", 0));
+        s.cx.simulate_mouse_move(at(8, 1), None, gpui::Modifiers::default());
+        frame(s.cx);
+        assert!(s.cx.debug_bounds("link-target").is_some());
+        s.cx.simulate_event(gpui::MouseExitEvent::default());
+        frame(s.cx);
+        assert!(s.cx.debug_bounds("link-target").is_none());
+        assert_eq!(s.view.read_with(s.cx, |v, _| v.hover.clone()), None);
+    }
+
+    /// Cible OSC 8 à caractère caché : échappée, sur une seule ligne même très longue ; le menu la
+    /// montre échappée, sans « Ouvrir », et la copie est l'échappée.
+    #[gpui::test]
+    fn hidden_characters_escaped_and_status_on_one_line(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(linked("https://e.fr/\u{202e}fdp.exe", 0));
+        s.cx.simulate_mouse_move(at(8, 1), None, gpui::Modifiers::default());
+        frame(s.cx);
+        let shown = s.view.read_with(s.cx, |v, _| v.shown_target());
+        assert_eq!(shown.as_deref(), Some("https://e.fr/\\u{202e}fdp.exe"));
+        down_up(&mut s, at(8, 1), 1, gpui::Modifiers::default());
+        assert!(s.cx.debug_bounds("link-open").is_none());
+        s.click_button("link-copy");
+        let clip = s.cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(clip.as_deref(), Some("https://e.fr/\\u{202e}fdp.exe"));
+
+        let long = format!("https://a.b/{}", "x".repeat(2000));
+        s.feed(linked(&long, 0));
+        s.cx.simulate_mouse_move(at(9, 1), None, gpui::Modifiers::default());
+        frame(s.cx);
+        let bounds = s.cx.debug_bounds("link-target").unwrap();
+        assert!(bounds.size.height < px(34.), "{bounds:?}");
+    }
+
+    /// Clic qui active la fenêtre sur un lien, ⌘ tenu ou non : rien d'ouvert, pas de menu.
+    #[gpui::test]
+    fn first_mouse_on_link_does_not_open(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(linked("https://cible.fr/x", 0));
+        let cmd = s.secondary();
+        for modifiers in [cmd, gpui::Modifiers::default()] {
+            s.cx.simulate_event(MouseDownEvent {
+                position: at(8, 1),
+                button: MouseButton::Left,
+                click_count: 1,
+                first_mouse: true,
+                modifiers,
+            });
+            s.cx.simulate_mouse_up(at(8, 1), MouseButton::Left, modifiers);
+            frame(s.cx);
+        }
+        assert_eq!(s.cx.opened_url(), None);
+        assert_eq!(s.menu(), None);
+    }
+
+    /// Maj-clic sur un lien : la sélection s'étend jusqu'à lui, sans menu.
+    #[gpui::test]
+    fn shift_click_on_link_extends_selection(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(linked("https://cible.fr/x", 0));
+        s.drag(left(0, 1), right(1, 1));
+        assert_eq!(s.copied().as_deref(), Some("li"));
+        s.cx.simulate_click(right(8, 1), shift());
+        frame(s.cx);
+        assert_eq!(s.menu(), None);
+        assert_eq!(s.copied().as_deref(), Some("lien : do"));
+        assert_eq!(s.cx.opened_url(), None);
+    }
+
+    /// ⌘-clic sur une cible `file` : montrée dans le gestionnaire de fichiers, jamais ouverte.
+    #[gpui::test]
+    fn cmd_click_on_file_reveals_never_opens(cx: &mut TestAppContext) {
+        use crate::terminal::hyperlink::tests::{LOCAL, REVEALED};
+        let mut s = setup(cx);
+        let (uri, path) = LOCAL;
+        s.feed(linked(uri, 0));
+        REVEALED.with(|r| r.borrow_mut().take());
+        let cmd = s.secondary();
+        s.cx.simulate_click(at(8, 1), cmd);
+        frame(s.cx);
+        assert_eq!(s.cx.opened_url(), None);
+        let revealed = REVEALED.with(|r| r.borrow_mut().take());
+        assert_eq!(revealed, Some(std::path::PathBuf::from(path)));
     }
 }

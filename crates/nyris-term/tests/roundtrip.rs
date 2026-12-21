@@ -981,6 +981,12 @@ fn hyperlink_survives_roundtrip() {
     // Les cellules d'un même lien partagent une cible, comme après `ESC ] 8`.
     let cell = |l: i32, c: usize| copy.term().grid()[Line(l)][Column(c)].hyperlink();
     assert_eq!(cell(0, 6), cell(0, 9));
+    // Volontaire : seules les cibles (URI) survivent, pas les id OSC 8 (`id=x` ici). La restauration
+    // en fabrique de neufs ; le protocole ne porte pas d'id.
+    let orig = emu.term().grid()[Line(0)][Column(17)].hyperlink().unwrap();
+    let restored = cell(0, 17).unwrap();
+    assert_eq!((orig.id(), restored.uri()), ("x", orig.uri()));
+    assert_ne!(restored.id(), orig.id());
 
     // Dans l'historique : la ligne y passe, le lien reste.
     for _ in 0..ROWS {
