@@ -176,13 +176,6 @@ impl Workspace {
         self.conn.clone()
     }
 
-    /// Le focus est dans un panneau : sa vue ou un de ses champs.
-    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
-        self.panes
-            .values()
-            .any(|v| v.read(cx).focus_handle().contains_focused(window, cx))
-    }
-
     /// `f` sur la vue du panneau actif ; rien sans panneau.
     pub fn on_active(
         &self,
@@ -779,9 +772,13 @@ impl Workspace {
         if let (Some(tree), Some((id, _))) = (&mut tree, &self.active_save) {
             tree.set_active(id);
         }
+        // Ce qui s'écrit : l'arbre rapproché, sans l'actif d'un champ ci-dessous.
+        let to_write = tree.as_ref().map(layout::to_json).unwrap_or_default();
         // Le focus est dans un champ d'un panneau (recherche, renommage, menu) : ce panneau reste
         // actif, sinon ⌘W, la recherche et le titre viseraient un autre panneau que celui du champ.
         // Le focus suit le panneau actif, il n'est jamais pris à un champ : c'est l'actif qui suit.
+        // État local de la vue, jamais écrit pour lui-même : deux fenêtres avec chacune un champ
+        // ouvert se renverraient sinon la disposition sans fin.
         let field = self.panes.iter().find(|(_, v)| {
             let handle = v.read(cx).focus_handle();
             handle.contains_focused(window, cx) && !handle.is_focused(window)
@@ -842,8 +839,8 @@ impl Workspace {
         }
         // Une disposition illisible n'est jamais écrasée d'office : la prochaine modification
         // l'écrira.
-        if !unreadable && self.json() != json {
-            self.save();
+        if !unreadable && to_write != json {
+            self.save_json(to_write);
         }
         let only_finished = self
             .tree
@@ -1065,10 +1062,15 @@ impl Workspace {
 
     /// Écrit l'arbre au démon (après les écritures précédentes) et attend son écho.
     fn save(&mut self) {
+        let json = self.json();
+        self.save_json(json);
+    }
+
+    /// Écrit `json` au démon (après les écritures précédentes) et attend son écho.
+    fn save_json(&mut self, json: String) {
         let Some((tx, ..)) = &self.writer else {
             return;
         };
-        let json = self.json();
         // Inscrite avant l'envoi : l'écrivain la trouve toujours.
         let mut written = lock(&self.written);
         written.push_back(Pending {
@@ -2092,6 +2094,31 @@ mod tests {
         );
     }
 
+    /// Montré, caché, remontré avant que le premier terminal ne soit créé : un seul terminal, montré.
+    #[gpui::test]
+    fn quick_toggles_create_one_terminal(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        with_floating(&mut h, &shell);
+        for _ in 0..3 {
+            h.cx.dispatch_action(ToggleFloatingTerminal);
+        }
+        wait(&mut h, "un panneau flottant rattaché", |h| {
+            h.ws.read_with(h.cx, |ws, cx| {
+                ws.panes.len() == 1 && ws.panes.values().all(|v| v.read(cx).is_linked())
+            })
+        });
+        assert!(floating_shown(&shell, &mut h));
+        let f = h.panes()[0].clone();
+        wait(&mut h, "disposition du flottant écrite", |h| {
+            floating_stored(h).is_some_and(|t| t.panes() == [f.as_str()])
+        });
+        let floating: Vec<_> = h.list().into_iter().filter(|t| t.background).collect();
+        assert_eq!(floating.len(), 1, "{floating:#?}");
+    }
+
     /// Le shell du flottant sort avec 0 pendant qu'il est caché : remontré, un terminal neuf le
     /// remplace, le panneau reste montré (l'oubli du terminal sorti, plus rapide que la création, ne
     /// le cache pas), et l'ancien est oublié du démon.
@@ -2798,6 +2825,16 @@ pub(crate) mod close_tests {
 
     /// Faux démon : une connexion, poignée de main, puis `Ok` à toute requête (terminaux tués notés).
     pub(crate) async fn fake_daemon(paths: Paths, killed: Killed) -> Connection {
+        fake_daemon_with(paths, killed, &["mux.v1"]).await
+    }
+
+    /// `fake_daemon` qui annonce `capabilities`.
+    pub(crate) async fn fake_daemon_with(
+        paths: Paths,
+        killed: Killed,
+        capabilities: &[&str],
+    ) -> Connection {
+        let capabilities: Vec<String> = capabilities.iter().map(|c| (*c).into()).collect();
         let mut listener = endpoint::publish(&paths.endpoint().unwrap(), &paths.lock_path())
             .await
             .unwrap();
@@ -2807,7 +2844,7 @@ pub(crate) mod close_tests {
             let _hello = read_frame::<_, Envelope>(&mut s).await;
             let ack = Frame::HelloAck(v1::HelloAck {
                 protocol_version: PROTOCOL_VERSION,
-                capabilities: vec!["mux.v1".into()],
+                capabilities,
                 ..Default::default()
             });
             write_frame(&mut s, &Envelope { kind: Some(ack) })
@@ -3594,6 +3631,35 @@ mod pane_tests {
         s.cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
         s.cx.run_until_parked();
         assert!(drain(&mut rx).is_empty(), "pas une seconde fois");
+    }
+
+    /// Champ ouvert dans « b » ; un autre client rend « a » actif : « b » reste actif ici, sans rien
+    /// écrire (deux fenêtres avec chacune un champ ouvert ne se renvoient pas la disposition). Une
+    /// structure changée par le rapprochement s'écrit, avec l'actif reçu, pas l'actif local.
+    #[gpui::test]
+    fn field_override_is_never_written(cx: &mut TestAppContext) {
+        let (mut s, mut rx, _files) = hover_setup(cx);
+        // Premier chargement (celui du lancement) passé.
+        s.apply(THREE, &alive(&["a", "b", "c"]));
+        drain(&mut rx);
+        let b = s.view("b");
+        b.update_in(s.cx, |v, window, cx| v.open_search(window, cx));
+        s.frame();
+        let a_active = r#"{"split":"h","children":[{"terminal":"a","active":true},{"terminal":"b"},{"terminal":"c"}]}"#;
+        s.apply(a_active, &alive(&["a", "b", "c"]));
+        assert_eq!(
+            s.active().as_deref(),
+            Some("b"),
+            "le panneau du champ reste actif"
+        );
+        assert!(drain(&mut rx).is_empty(), "rien d'écrit pour l'actif local");
+        s.apply(a_active, &alive(&["a", "b"]));
+        assert_eq!(s.active().as_deref(), Some("b"));
+        let written = drain(&mut rx);
+        assert_eq!(written.len(), 1, "{written:?}");
+        let tree = layout::parse(&written[0]).unwrap().unwrap();
+        assert_eq!(tree.panes(), ["a", "b"]);
+        assert_eq!(tree.active(), Some("a"), "l'actif reçu, pas l'actif local");
     }
 
     /// Relecture plus ancienne que la version connue (`load` rend alors notre arbre) pendant le
