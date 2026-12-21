@@ -8,6 +8,7 @@ pub mod link;
 pub mod metrics;
 pub mod model;
 pub mod mouse;
+pub mod search;
 pub mod selection;
 pub mod theme;
 pub mod view;

@@ -5,8 +5,8 @@ use gpui::{Action, NoAction};
 use crate::commands::{
     ClosePane, CloseWindow, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion,
     FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal, OpenKeybindings, OpenPalette,
-    OpenSettings, Quit, SplitDown, SplitRight, TerminalCopy, TerminalPaste, TerminalSelectAll,
-    TerminalSelectMode, ToggleSidebar,
+    OpenSettings, Quit, SplitDown, SplitRight, TerminalCopy, TerminalFind, TerminalFindNext,
+    TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode, ToggleSidebar,
 };
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
@@ -125,13 +125,27 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             Box::new(TerminalSelectMode),
             Some("Terminal"),
         ),
+        // Recherche (Orca). Suivant et précédent : Entrée et Maj-Entrée dans le champ (événement
+        // `PressEnter` de l'`Input`, qui lie ces touches plus bas que nous), ⌘G et ⌘⇧G sous macOS.
+        (
+            pick("cmd-f", "ctrl-shift-f"),
+            Box::new(TerminalFind),
+            Some("Terminal"),
+        ),
         // Taille de police, partout ; ⌘= (Ctrl+=) affiché plutôt que ⌘+.
         (pick("cmd-+", "ctrl-+"), Box::new(FontSizeIncrease), None),
         (pick("cmd-=", "ctrl-="), Box::new(FontSizeIncrease), None),
         (pick("cmd--", "ctrl--"), Box::new(FontSizeDecrease), None),
         (pick("cmd-0", "ctrl-0"), Box::new(FontSizeReset), None),
     ];
-    if !mac {
+    if mac {
+        bindings.push(("cmd-g", Box::new(TerminalFindNext), Some("TerminalSearch")));
+        bindings.push((
+            "cmd-shift-g",
+            Box::new(TerminalFindPrevious),
+            Some("TerminalSearch"),
+        ));
+    } else {
         bindings.push(("ctrl-c", Box::new(NoAction), Some("Terminal")));
         bindings.push(("shift-insert", Box::new(TerminalPaste), Some("Terminal")));
     }
@@ -308,6 +322,28 @@ mod tests {
             "ctrl-shift-m",
             "nyris::TerminalSelectMode",
             Some("Terminal"),
+        ),
+        // Recherche (Orca) ; Entrée et Maj-Entrée viennent du champ (`PressEnter`), sans liaison.
+        (
+            "cmd-f",
+            "ctrl-shift-f",
+            "ctrl-shift-f",
+            "nyris::TerminalFind",
+            Some("Terminal"),
+        ),
+        (
+            "cmd-g",
+            "",
+            "",
+            "nyris::TerminalFindNext",
+            Some("TerminalSearch"),
+        ),
+        (
+            "cmd-shift-g",
+            "",
+            "",
+            "nyris::TerminalFindPrevious",
+            Some("TerminalSearch"),
         ),
         ("cmd-=", "ctrl-=", "ctrl-=", "nyris::FontSizeIncrease", None),
         ("cmd-+", "ctrl-+", "ctrl-+", "nyris::FontSizeIncrease", None),

@@ -17,6 +17,7 @@ use nyris_protocol::term::{cells, modes};
 use nyris_protocol::v1;
 
 use super::metrics::grid_size;
+use super::search::{ACTIVE_BG, ACTIVE_BORDER, MATCH_BG};
 use super::theme::{CellStyle, ColorOpts, Rgb, UnderlineKind, effective_cursor, resolve};
 use super::view::TerminalView;
 use crate::settings::CursorStyle;
@@ -381,6 +382,8 @@ pub struct Prepaint {
     /// Colonnes sélectionnées de chaque ligne peinte.
     selection: Vec<Option<Range<u16>>>,
     selection_bg: Hsla,
+    /// Correspondances de la recherche de chaque ligne peinte, et si c'est l'active.
+    found: Vec<Vec<(Range<u16>, bool)>>,
     cursor: Option<Cursor>,
     /// Marque du mode marque, par-dessus le curseur.
     mark: Option<Cursor>,
@@ -462,14 +465,30 @@ impl Element for TerminalElement {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (i, (line, bgs, underlines)) in p.lines.iter().enumerate() {
                 let y = p.origin.y + p.cell.height * i as f32;
-                let selected = p.selection[i].clone().map(|r| (r, p.selection_bg));
-                for (range, color) in bgs.iter().chain(&selected) {
+                let area = |range: &Range<u16>| {
                     let x = p.origin.x + p.cell.width * f32::from(range.start);
                     let w = p.cell.width * f32::from(range.end - range.start);
-                    window.paint_quad(fill(
-                        Bounds::new(point(x, y), size(w, p.cell.height)),
-                        *color,
-                    ));
+                    Bounds::new(point(x, y), size(w, p.cell.height))
+                };
+                for (range, color) in bgs {
+                    window.paint_quad(fill(area(range), *color));
+                }
+                // Correspondances de la recherche sous la sélection ; l'active, bordée.
+                for (range, active) in &p.found[i] {
+                    let bounds = area(range);
+                    if *active {
+                        window.paint_quad(fill(bounds, hsla(ACTIVE_BG)));
+                        window.paint_quad(outline(
+                            bounds,
+                            hsla(ACTIVE_BORDER),
+                            gpui::BorderStyle::Solid,
+                        ));
+                    } else {
+                        window.paint_quad(fill(bounds, hsla(MATCH_BG)));
+                    }
+                }
+                if let Some(range) = &p.selection[i] {
+                    window.paint_quad(fill(area(range), p.selection_bg));
                 }
                 line.paint(
                     point(p.origin.x, y),
@@ -617,6 +636,7 @@ impl TerminalView {
             })
             .collect();
         let selection_fg = hsla(self.palette.selection_fg);
+        let found = self.search_columns(visible);
         let viewport = self.model.viewport();
         let empty = v1::Row::default();
         let mut lines = Vec::with_capacity(visible);
@@ -673,6 +693,11 @@ impl TerminalView {
                 let row = at.line + self.model.display_offset as i64;
                 (row as usize, at.col, c.color)
             });
+            self.painted_matches = found
+                .iter()
+                .enumerate()
+                .flat_map(|(v, cols)| cols.iter().map(move |(r, active)| (v, r.clone(), *active)))
+                .collect();
             self.painted_lines = lines.iter().map(|(l, ..)| l.text.clone()).collect();
             self.painted_underlines = lines
                 .iter()
@@ -693,6 +718,7 @@ impl TerminalView {
             lines,
             selection,
             selection_bg: hsla(self.palette.selection_bg),
+            found,
             cursor,
             mark,
             hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),

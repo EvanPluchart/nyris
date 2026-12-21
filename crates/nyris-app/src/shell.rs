@@ -25,8 +25,9 @@ use tokio::time::timeout;
 use crate::commands::{
     ClosePane, CopyTerminalContext, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion,
     FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal, OpenPalette, OpenSettings,
-    RetryDaemon, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalPaste, TerminalReset,
-    TerminalSelectAll, TerminalSelectMode, ToggleSidebar,
+    RetryDaemon, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind,
+    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll,
+    TerminalSelectMode, ToggleSidebar,
 };
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive, status_label};
 use crate::gpui_tokio::Tokio;
@@ -321,11 +322,12 @@ impl Shell {
     /// `f` sur le panneau actif ; rien sans panneau.
     fn on_active(
         &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
-        f: impl FnOnce(&mut TerminalView, &mut Context<TerminalView>),
+        f: impl FnOnce(&mut TerminalView, &mut Window, &mut Context<TerminalView>),
     ) {
         if let Some(view) = self.workspace.read(cx).active_view() {
-            view.update(cx, f);
+            view.update(cx, |v, cx| f(v, window, cx));
         }
     }
 
@@ -568,14 +570,22 @@ impl Render for Shell {
             .on_action(cx.listener(|s, _: &TerminalSelectMode, w, cx| {
                 s.on_focused(w, cx, |v, cx| v.select_mode(cx))
             }))
-            .on_action(cx.listener(|s, _: &TerminalClear, _, cx| {
-                s.on_active(cx, |v, cx| v.clear(false, cx))
+            .on_action(cx.listener(|s, _: &TerminalClear, w, cx| {
+                s.on_active(w, cx, |v, _, cx| v.clear(false, cx))
             }))
-            .on_action(
-                cx.listener(|s, _: &TerminalReset, _, cx| {
-                    s.on_active(cx, |v, cx| v.clear(true, cx))
-                }),
-            )
+            .on_action(cx.listener(|s, _: &TerminalReset, w, cx| {
+                s.on_active(w, cx, |v, _, cx| v.clear(true, cx))
+            }))
+            // Recherche : jamais vers le shell, depuis le terminal, son champ ou la palette.
+            .on_action(cx.listener(|s, _: &TerminalFind, w, cx| {
+                s.on_active(w, cx, |v, w, cx| v.open_search(w, cx))
+            }))
+            .on_action(cx.listener(|s, _: &TerminalFindNext, w, cx| {
+                s.on_active(w, cx, |v, _, cx| v.find_step(true, cx))
+            }))
+            .on_action(cx.listener(|s, _: &TerminalFindPrevious, w, cx| {
+                s.on_active(w, cx, |v, _, cx| v.find_step(false, cx))
+            }))
             .on_action(cx.listener(|s, _: &CopyTerminalContext, _, cx| {
                 s.workspace.update(cx, |ws, cx| ws.copy_context(cx))
             }))
@@ -1272,6 +1282,86 @@ mod tests {
         cx.simulate_keystrokes("enter");
         frame(cx);
         assert!(marking(&view, cx).is_some(), "lancé depuis la palette");
+    }
+
+    fn search_text(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> Option<String> {
+        view.read_with(cx, |v, cx| v.search_text(cx))
+    }
+
+    /// Barre de recherche (⌘F, Ctrl+Maj+F) : la frappe, le collage par toutes les touches du système
+    /// (⌘V ; Ctrl+V, Ctrl+Maj+V, Maj+Inser ailleurs), Entrée, la sélection et la copie restent au
+    /// champ, rien n'atteint le shell (F4) ; Échap la ferme et rend le focus au terminal.
+    #[gpui::test]
+    fn search_typing_never_reaches_shell(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let (view, mut ends) = offline_pane(&shell, &["bonjour monde"], cx);
+        sent(&mut ends);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("x".into()));
+        cx.simulate_keystrokes(&app_key("f"));
+        frame(cx);
+        assert_eq!(search_text(&view, cx).as_deref(), Some(""), "barre ouverte");
+        cx.simulate_keystrokes("l s secondary-v");
+        let mut expected = String::from("lsx");
+        if cfg!(target_os = "macos") {
+            cx.simulate_keystrokes("cmd-v");
+            expected.push('x');
+        }
+        // Collage du terminal sous Linux et Windows (liés en plus ici sous macOS) : au champ.
+        cx.update(|_, cx| crate::keymap::install_defaults_for(crate::keymap::Os::Linux, cx));
+        cx.simulate_keystrokes("ctrl-shift-v shift-insert");
+        expected.push_str("xx");
+        cx.simulate_keystrokes("enter shift-enter backspace");
+        expected.pop();
+        frame(cx);
+        assert_eq!(search_text(&view, cx), Some(expected.clone()));
+        // Tout sélectionner et copier : le texte du champ, pas l'écran.
+        cx.simulate_keystrokes(&app_key("a"));
+        cx.simulate_keystrokes(&app_key("c"));
+        frame(cx);
+        assert_eq!(clipboard(cx), Some(expected));
+        assert!(view.read_with(cx, |v, _| v.selection.is_none()));
+        assert!(inputs(&mut ends).is_empty(), "rien au shell");
+
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        assert_eq!(search_text(&view, cx), None, "fermée");
+        cx.update(|window, cx| assert!(view.read(cx).focus_handle().is_focused(window)));
+        cx.simulate_keystrokes("l s");
+        frame(cx);
+        assert_eq!(inputs(&mut ends), [b"l".to_vec(), b"s".to_vec()]);
+    }
+
+    /// Mode marque puis recherche : le mode s'arrête, les touches vont au champ (report de la
+    /// tâche 6) ; la palette ouvre la barre aussi.
+    #[gpui::test]
+    fn search_ends_mark_mode(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let (view, mut ends) = offline_pane(&shell, &["bonjour monde"], cx);
+        sent(&mut ends);
+        cx.simulate_keystrokes(MARK_KEY);
+        frame(cx);
+        assert!(marking(&view, cx).is_some());
+        cx.simulate_keystrokes(&app_key("f"));
+        cx.simulate_keystrokes("a b left");
+        frame(cx);
+        assert_eq!(marking(&view, cx), None);
+        assert_eq!(search_text(&view, cx).as_deref(), Some("ab"));
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        cx.dispatch_action(TerminalFind);
+        frame(cx);
+        assert_eq!(
+            search_text(&view, cx).as_deref(),
+            Some("ab"),
+            "requête gardée"
+        );
+        // ⌘F depuis le champ (sélection défaite) : le texte est resélectionné, la frappe le remplace.
+        cx.simulate_keystrokes("right");
+        cx.simulate_keystrokes(&app_key("f"));
+        cx.simulate_keystrokes("c");
+        frame(cx);
+        assert_eq!(search_text(&view, cx).as_deref(), Some("c"));
+        assert!(inputs(&mut ends).is_empty(), "rien au shell");
     }
 
     /// Effacer et réinitialiser partent à leur place parmi les frappes ; sans démon, un avis et

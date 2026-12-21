@@ -30,6 +30,9 @@ actions!(
         TerminalSelectMode,
         TerminalClear,
         TerminalReset,
+        TerminalFind,
+        TerminalFindNext,
+        TerminalFindPrevious,
         FontSizeIncrease,
         FontSizeDecrease,
         FontSizeReset,
@@ -201,6 +204,24 @@ pub fn commands() -> Vec<CommandInfo> {
             &["reset", "remettre", "zéro"],
         ),
         command(
+            TerminalFind,
+            "Rechercher dans le terminal",
+            "Terminal",
+            &["chercher", "trouver", "find"],
+        ),
+        command(
+            TerminalFindNext,
+            "Résultat suivant",
+            "Terminal",
+            &["recherche", "suivant", "next"],
+        ),
+        command(
+            TerminalFindPrevious,
+            "Résultat précédent",
+            "Terminal",
+            &["recherche", "précédent", "previous"],
+        ),
+        command(
             FontSizeIncrease,
             "Augmenter la taille de police",
             "Terminal",
@@ -254,9 +275,10 @@ mod tests {
                 c.action.name()
             );
         }
-        // Six commandes de panneaux, dix de presse-papiers, de sélection, d'écran et de police.
+        // Six commandes de panneaux, dix de presse-papiers, de sélection, d'écran et de police, trois
+        // de recherche.
         let terminal = list.iter().filter(|c| c.category == "Terminal").count();
-        assert_eq!(terminal, 16);
+        assert_eq!(terminal, 19);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

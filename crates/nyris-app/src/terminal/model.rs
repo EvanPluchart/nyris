@@ -228,15 +228,48 @@ impl ScreenModel {
 
     /// Compteur absolu des lignes entrées dans l'historique, tel que la dernière image le donne
     /// (`Frame.lines_pushed`) ; 0 avant la première image.
-    #[cfg_attr(not(test), expect(dead_code, reason = "lu par la recherche (tâche 7)"))]
     pub fn lines_pushed(&self) -> u64 {
         self.pushed
     }
 
     /// Époque de l'historique, celle de la dernière image ; 0 avant la première image.
-    #[cfg_attr(not(test), expect(dead_code, reason = "lu par la recherche (tâche 7)"))]
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// `lines_pushed` et `epoch` connus (une image ou `sync_request`) : les lignes absolues du démon
+    /// se placent.
+    pub fn synced(&self) -> bool {
+        self.synced
+    }
+
+    /// Instantané sans image depuis (terminal inactif : le démon n'envoie rien) : une page vide de
+    /// l'historique rapporte `lines_pushed` et `epoch`. `None` si déjà connus ou une requête en vol.
+    /// Une image arrivée après la réponse les remplace : elle seule dit ce que l'écran montre.
+    pub fn sync_request(&mut self) -> Option<FetchRequest> {
+        if self.synced || self.pending.is_some() {
+            return None;
+        }
+        let ticket = next_id();
+        self.pending = Some((ticket, 0));
+        Some(FetchRequest {
+            ticket,
+            start: 0,
+            count: 0,
+        })
+    }
+
+    /// Amène la ligne absolue `abs` (numérotation de `lines_pushed`) au centre de la vue, sauf si
+    /// elle y est déjà ; bornée comme `scroll_lines` (historique en échec : la vue s'arrête au
+    /// sommet chargé, jamais sur des rangées vides). Rend la page d'historique à demander.
+    pub fn scroll_to_line(&mut self, abs: u64) -> Option<FetchRequest> {
+        let line = i128::from(abs) - i128::from(self.pushed);
+        let (offset, lines) = (self.display_offset as i128, i128::from(self.lines));
+        if !(-offset..lines - offset).contains(&line) {
+            let centered = lines / 2 - line;
+            self.display_offset = centered.clamp(0, self.max_offset() as i128) as usize;
+        }
+        self.next_fetch()
     }
 
     /// Tout l'historique du démon est chargé.
@@ -327,6 +360,11 @@ impl ScreenModel {
             return None;
         }
         self.pending = None;
+        // Réponse à `sync_request` : seule une image aurait pu les donner entre-temps.
+        if !self.synced {
+            (self.pushed, self.epoch, self.synced) = (reply.lines_pushed, reply.epoch, true);
+            return None;
+        }
         // Autre époque : l'image de remise à zéro arrive (la nôtre aurait jeté le ticket).
         if reply.epoch != self.epoch || self.history_complete {
             return None;
@@ -860,6 +898,66 @@ mod tests {
         let more = m.scroll_lines(1, t0 + Duration::from_secs(13));
         assert_eq!(m.display_offset, 3);
         assert_eq!(more.map(|r| r.start), Some(4), "la suite, aussitôt");
+    }
+
+    /// Ligne absolue amenée au centre de la vue (rien ne bouge si elle est déjà affichée) ; dans
+    /// l'historique pas encore chargé, la page part ; historique en échec : la vue s'arrête au
+    /// sommet chargé, sans rangée vide ni requête (règle de la tâche 4).
+    #[test]
+    fn scroll_to_line_centers_and_respects_failed_history() {
+        let t0 = Instant::now();
+        let mut m = model(&["a", "b", "c", "d"], &[], None);
+        reset(&mut m, 100, &["r100", "r101", "r102", "r103"]);
+        // À l'écran : rien ne bouge.
+        assert_eq!(m.scroll_to_line(102), None);
+        assert_eq!(m.display_offset, 0);
+        // Ligne 90 (index 9 de l'historique) au centre : rangée 2 de 4.
+        let req = m.scroll_to_line(90).expect("page demandée");
+        assert_eq!(m.display_offset, 12);
+        let page: Vec<String> = (0..20).map(|i| format!("r{}", 99 - i)).collect();
+        let page: Vec<&str> = page.iter().map(String::as_str).collect();
+        assert_eq!(m.apply_fetch(req.ticket, reply(&m, 100, &page)), None);
+        assert_eq!(text(m.viewport()[2]), s("r90"));
+        // Déjà affichée : rien ne bouge.
+        assert_eq!(m.scroll_to_line(91), None);
+        assert_eq!(m.display_offset, 12);
+
+        // Historique en échec : la vue s'arrête au sommet chargé (2 lignes), sans requête.
+        let mut m = model(&["a", "b"], &[], None);
+        reset(&mut m, 100, &["r100", "r101"]);
+        let first = m.scroll_lines(1, t0).unwrap();
+        let req = m
+            .apply_fetch(first.ticket, reply(&m, 100, &["r99", "r98"]))
+            .unwrap();
+        m.fetch_failed(req.ticket, t0);
+        m.scroll_to_bottom();
+        assert_eq!(m.scroll_to_line(10), None);
+        assert_eq!(m.display_offset, 2);
+        assert!(
+            m.viewport().iter().all(Option::is_some),
+            "aucune rangée vide"
+        );
+    }
+
+    /// Instantané sans image (terminal inactif) : une page vide donne `lines_pushed` et `epoch` ;
+    /// une seule requête, et plus aucune une fois synchronisé.
+    #[test]
+    fn sync_request_learns_counters_from_an_empty_page() {
+        let mut m = model(&["a", "b"], &["h"], None);
+        assert!(!m.synced());
+        let req = m.sync_request().expect("requête de synchronisation");
+        assert_eq!((req.start, req.count), (0, 0));
+        assert_eq!(m.sync_request(), None, "une en vol");
+        let reply = v1::Rows {
+            rows: Vec::new(),
+            lines_pushed: 42,
+            epoch: 7,
+        };
+        assert_eq!(m.apply_fetch(req.ticket, reply), None);
+        assert!(m.synced());
+        assert_eq!((m.lines_pushed(), m.epoch()), (42, 7));
+        assert_eq!(text(m.row_at(-1)), s("h"), "historique gardé");
+        assert_eq!(m.sync_request(), None);
     }
 
     #[test]

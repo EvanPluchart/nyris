@@ -43,6 +43,16 @@ pub enum Outbound {
     Relaunch,
     Clear,
     Reset,
+    /// Recherche dans l'écran et l'historique ; une seule en vol par vue (sa réponse est
+    /// `Inbound::Search`, sans ticket : l'ordre suit celui des envois).
+    Search(SearchQuery),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SearchQuery {
+    pub query: String,
+    pub regex: bool,
+    pub case_sensitive: bool,
 }
 
 /// Démon → vue.
@@ -66,6 +76,8 @@ pub enum Inbound {
     /// Relance refusée, ou shell jamais lancé (raison, affichée) : le bandeau reste, Entrée la
     /// redemande.
     RelaunchFailed(Option<String>),
+    /// Réponse à `Outbound::Search` ; l'erreur est le message affiché par la barre.
+    Search(Result<v1::SearchResult, String>),
 }
 
 pub struct Link {
@@ -232,6 +244,26 @@ fn request(
         // Dans la file aussi : frappes d'avant effacées avec l'écran, celles d'après sur l'écran neuf.
         Outbound::Clear => queue.push(QueuedOp::Clear),
         Outbound::Reset => queue.push(QueuedOp::Reset),
+        Outbound::Search(q) => {
+            tasks.spawn(async move {
+                let got = conn
+                    .terminal_search(&id, &q.query, q.regex, q.case_sensitive)
+                    .await;
+                let _ = in_tx.send(Inbound::Search(got.map_err(search_error))).await;
+            });
+        }
+    }
+}
+
+/// Message de la barre de recherche : motif refusé (celui de `regex`), démon trop ancien, ou
+/// autre échec.
+fn search_error(e: ClientError) -> String {
+    match e {
+        ClientError::Daemon(e) if e.code == "bad_request" => e.message,
+        ClientError::Daemon(e) if e.code == "unknown_method" => {
+            "Recherche indisponible : démon trop ancien, relancez-le".into()
+        }
+        e => format!("Recherche impossible : {e}"),
     }
 }
 
@@ -465,6 +497,19 @@ mod state_tests {
         assert_eq!(classify(Err(daemon("busy"))), SendResult::Busy);
         assert_eq!(classify(Err(daemon("not_found"))), SendResult::Gone);
         assert_eq!(classify(Err(daemon("invalid"))), SendResult::Failed);
+    }
+
+    /// Message de la barre : celui de `regex` pour un motif refusé, une phrase claire pour un démon
+    /// sans la capacité, l'erreur sinon (rien n'est redemandé : la barre ne reste pas en attente).
+    #[test]
+    fn search_errors_are_readable() {
+        let refused = ClientError::Daemon(v1::Error {
+            code: "bad_request".into(),
+            message: "regex parse error: unclosed group".into(),
+        });
+        assert_eq!(search_error(refused), "regex parse error: unclosed group");
+        assert!(search_error(daemon("unknown_method")).starts_with("Recherche indisponible"));
+        assert!(search_error(daemon("not_found")).starts_with("Recherche impossible"));
     }
 
     /// Connexion perdue pendant l'attente du PID (relance acceptée, shell pas encore lancé) : la vue
@@ -703,6 +748,59 @@ mod tests {
         h.ready().await;
         h.tx.send(Outbound::Input(b"echo hi\r".to_vec())).unwrap();
         h.until_text("hi").await;
+        h.task.abort();
+    }
+
+    /// Recherche par le lien : la ligne absolue de la réponse est celle que le modèle affiche
+    /// (`lines_pushed` + rangée), à la même époque ; un motif refusé revient en message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn link_search_roundtrip() {
+        let Some(daemon) = Daemon::start().await else {
+            return;
+        };
+        let mut h = Harness::start(&daemon).await;
+        h.ready().await;
+        // `tr""ouve` : l'écho de la commande ne correspond pas.
+        h.tx.send(Outbound::Input(b"echo tr\"\"ouve\r".to_vec()))
+            .unwrap();
+        h.until_text("trouve").await;
+        h.ready().await;
+        let search = |query: &str, regex: bool| {
+            Outbound::Search(SearchQuery {
+                query: query.into(),
+                regex,
+                case_sensitive: false,
+            })
+        };
+        h.tx.send(search("TROUVE", false)).unwrap();
+        let deadline = Instant::now() + WAIT;
+        let found = loop {
+            if let Inbound::Search(r) = h.next().await {
+                break r.expect("recherche");
+            }
+            assert!(Instant::now() < deadline, "pas de réponse");
+        };
+        let row = h
+            .model
+            .viewport()
+            .iter()
+            .position(|r| r.is_some_and(|r| r.runs.iter().any(|run| run.text == "trouve")))
+            .expect("ligne affichée") as u64;
+        assert_eq!(found.epoch, h.model.epoch());
+        let lines: Vec<(u64, u32, u32)> = found
+            .matches
+            .iter()
+            .map(|m| (m.start_line, m.start_col, m.end_col))
+            .collect();
+        assert_eq!(lines, [(h.model.lines_pushed() + row, 0, 6)]);
+        h.tx.send(search("a(", true)).unwrap();
+        loop {
+            if let Inbound::Search(r) = h.next().await {
+                assert!(r.is_err_and(|e| e.contains("regex")), "motif refusé");
+                break;
+            }
+            assert!(Instant::now() < deadline, "pas de réponse");
+        }
         h.task.abort();
     }
 

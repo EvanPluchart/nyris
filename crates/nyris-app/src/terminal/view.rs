@@ -23,11 +23,12 @@ use super::element::{A11yRow, LineInput, TerminalElement, italic_fonts};
 use super::keys::{KeyEncodeCtx, committed_bytes, encode};
 use super::link::{INBOUND_CAPACITY, Inbound, Link, Outbound};
 use super::metrics::{CellMetrics, cell_metrics, pick_family};
-use super::model::ScreenModel;
+use super::model::{FrameEffect, ScreenModel};
 use super::mouse::{
     MouseAction, MouseMode, ReportButton, ScrollAccumulator, autoscroll_lines, cell_at,
     encode_mouse, mouse_mode, side_at,
 };
+use super::search::SearchBar;
 use super::selection::{GridPoint, MarkMove, Selection, SelectionKind, Side, mark_move};
 use super::theme::{Rgb, TermPalette, effective_cursor, palette_for};
 use crate::menus::show_toast;
@@ -110,6 +111,8 @@ pub struct TerminalView {
     /// Copie en attente de l'historique manquant (« Tout sélectionner », sélection passée dans un
     /// historique pas encore rechargé).
     pending_copy: Option<PendingCopy>,
+    /// Barre de recherche, créée à la première ouverture (requête et bascules gardées fermée).
+    pub(super) search: Option<SearchBar>,
     _subscriptions: Vec<Subscription>,
     _inbound: Task<()>,
     #[cfg(test)]
@@ -132,6 +135,9 @@ pub struct TerminalView {
     /// Marque peinte : ligne affichée, colonne, couleur.
     #[cfg(test)]
     pub painted_mark: Option<(usize, u16, gpui::Hsla)>,
+    /// Correspondances peintes : ligne affichée, colonnes, active.
+    #[cfg(test)]
+    pub painted_matches: Vec<(usize, Range<u16>, bool)>,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -244,6 +250,7 @@ impl TerminalView {
             last_motion: None,
             scroll: ScrollAccumulator::default(),
             pending_copy: None,
+            search: None,
             _subscriptions: subscriptions,
             _inbound: inbound,
             #[cfg(test)]
@@ -260,6 +267,8 @@ impl TerminalView {
             painted_pointer: None,
             #[cfg(test)]
             painted_mark: None,
+            #[cfg(test)]
+            painted_matches: Vec::new(),
         }
     }
 
@@ -284,6 +293,7 @@ impl TerminalView {
                 self.out(Outbound::ClientInfo(self.client_info()));
             }
         }
+        self.search_relinked();
         cx.notify();
     }
 
@@ -611,7 +621,7 @@ impl TerminalView {
         self.style_changed(cx);
     }
 
-    fn out(&self, msg: Outbound) {
+    pub(super) fn out(&self, msg: Outbound) {
         // Sans lien (connexion perdue) ou lien fini : rien à faire, l'écran est atténué.
         if let Some(link) = &self.link {
             let _ = link.tx.send(msg);
@@ -630,13 +640,19 @@ impl TerminalView {
                 self.selection = None;
                 self.marking = None;
                 self.reattaching = false;
+                // Lignes absolues inconnues jusqu'à la synchronisation : correspondances jetées.
+                let reset = FrameEffect {
+                    history_reset: true,
+                    ..Default::default()
+                };
+                self.search_after_frame(&reset, cx);
             }
             Inbound::Update(TerminalUpdate::Frame(f)) => {
                 // OSC 4/10/11 : les lignes inchangées se résolvent à nouveau.
                 if f.colors_changed {
                     self.line_cache.clear();
                 }
-                let effect = self.model.apply_frame(&f);
+                let mut effect = self.model.apply_frame(&f);
                 self.selection = self
                     .selection
                     .take()
@@ -654,7 +670,7 @@ impl TerminalView {
                         .min(lines - 1);
                     m.col = m.col.min(cols.saturating_sub(1));
                 }
-                if let Some(fetch) = effect.fetch {
+                if let Some(fetch) = effect.fetch.take() {
                     self.out(Outbound::Scrollback(fetch));
                 }
                 // Copie en cours : l'historique remplacé se recharge aussitôt, pages recomptées.
@@ -664,6 +680,7 @@ impl TerminalView {
                     }
                     self.copy_more(cx);
                 }
+                self.search_after_frame(&effect, cx);
             }
             Inbound::Rows { ticket, rows } => {
                 // ponytail: une réponse en avance sur nos images se redemande aussitôt ; la rafale
@@ -673,6 +690,8 @@ impl TerminalView {
                 }
                 self.follow_mark(cx);
                 self.copy_more(cx);
+                // Compteurs appris (`sync_request`) : la recherche en attente part.
+                self.pump_search();
             }
             Inbound::RowsFailed { ticket } => {
                 self.model
@@ -698,6 +717,7 @@ impl TerminalView {
                 self.relaunching = false;
                 self.relaunch_error = error;
             }
+            Inbound::Search(result) => self.search_result(result, cx),
         }
     }
 
@@ -716,7 +736,11 @@ impl TerminalView {
 
     /// Touches encodées pour le shell (propagation arrêtée : ni le texte ni l'IME ne la reçoivent
     /// une seconde fois) ; le reste continue vers le gestionnaire de texte.
-    fn key_down(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Touche d'un champ du panneau (barre de recherche) : elle lui revient, jamais au shell.
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
         // Mode marque : toutes les touches sont à lui, ni le shell ni le texte n'en reçoivent.
         if self.marking.is_some() {
             cx.stop_propagation();
@@ -1345,6 +1369,7 @@ impl Render for TerminalView {
             .child(TerminalElement::new(cx.entity()))
             .children(banner)
             .children(reconnecting)
+            .children(self.search_bar(cx))
     }
 }
 
@@ -3165,5 +3190,341 @@ mod tests {
         assert_eq!((s.marking(), s.offset()), (Some(GridPoint::new(-2, 0)), 2));
         s.cx.executor().advance_clock(FAILED_RETRY_AFTER);
         assert_eq!(press(&mut s, "up").len(), 1, "un essai au terme des 5 s");
+    }
+
+    // Recherche (tâche 7b).
+
+    use crate::terminal::link::SearchQuery;
+
+    const TYPING: Duration = Duration::from_millis(100);
+
+    fn found(start: (u64, u32), end: (u64, u32)) -> v1::SearchMatch {
+        v1::SearchMatch {
+            start_line: start.0,
+            start_col: start.1,
+            end_line: end.0,
+            end_col: end.1,
+        }
+    }
+
+    fn result(epoch: u64, matches: Vec<v1::SearchMatch>) -> Inbound {
+        Inbound::Search(Ok(v1::SearchResult {
+            matches,
+            epoch,
+            ..Default::default()
+        }))
+    }
+
+    impl Setup<'_> {
+        /// Image de remise à zéro de l'écran 10 × 3 : lignes absolues 100 à 102, époque `epoch`.
+        fn synced(&mut self, epoch: u64) {
+            self.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+                cols: 10,
+                lines: 3,
+                history_reset: true,
+                lines_pushed: 100,
+                epoch,
+                ..Default::default()
+            })));
+        }
+
+        /// Sortie neuve sur la dernière rangée, même époque.
+        fn output(&mut self, epoch: u64) {
+            self.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+                cols: 10,
+                lines: 3,
+                lines_pushed: 100,
+                epoch,
+                rows: vec![v1::FrameRow {
+                    index: 2,
+                    row: Some(row("sortie")),
+                }],
+                ..Default::default()
+            })));
+        }
+
+        fn open_search(&mut self) {
+            self.view
+                .update_in(self.cx, |v, window, cx| v.open_search(window, cx));
+            frame(self.cx);
+        }
+
+        /// Tape `text` dans le champ et attend le délai de frappe.
+        fn type_query(&mut self, text: &str) {
+            self.cx.simulate_input(text);
+            frame(self.cx);
+            self.cx.executor().advance_clock(TYPING);
+            frame(self.cx);
+        }
+
+        fn searches(&mut self) -> Vec<SearchQuery> {
+            self.sent()
+                .into_iter()
+                .filter_map(|m| match m {
+                    Outbound::Search(q) => Some(q),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn status(&mut self) -> Option<String> {
+            self.view
+                .read_with(self.cx, |v, _| v.search.as_ref().and_then(|b| b.status()))
+        }
+
+        fn painted_matches(&mut self) -> Vec<(usize, Range<u16>, bool)> {
+            frame(self.cx);
+            self.view
+                .read_with(self.cx, |v, _| v.painted_matches.clone())
+        }
+    }
+
+    fn query(text: &str) -> SearchQuery {
+        SearchQuery {
+            query: text.into(),
+            regex: false,
+            case_sensitive: false,
+        }
+    }
+
+    /// Une requête 100 ms après la dernière frappe ; la plus récente est active (« 1/2 ») ; Entrée
+    /// passe à la suivante, plus ancienne, et la vue la centre (page d'historique demandée) ;
+    /// Maj-Entrée revient (⌘G et ⌘⇧G aussi sous macOS). Rien ne part au shell.
+    #[gpui::test]
+    fn enter_moves_to_next_match_and_scrolls(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.synced(1);
+        s.sent();
+        s.open_search();
+        s.cx.simulate_input("a");
+        frame(s.cx);
+        s.cx.executor().advance_clock(TYPING / 2);
+        s.type_query("b");
+        assert_eq!(
+            s.searches(),
+            [query("ab")],
+            "une seule, après la dernière frappe"
+        );
+        s.feed(result(
+            1,
+            vec![found((80, 2), (80, 4)), found((101, 0), (101, 2))],
+        ));
+        assert_eq!(s.status().as_deref(), Some("1/2"));
+        assert_eq!(s.offset(), 0, "la plus récente est à l'écran");
+        assert_eq!(s.painted_matches(), [(1, 0..2, true)]);
+
+        s.cx.simulate_keystrokes("enter");
+        frame(s.cx);
+        let sent = s.sent();
+        assert!(
+            sent.iter().any(|m| matches!(m, Outbound::Scrollback(_))),
+            "page demandée : {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|m| matches!(m, Outbound::Input(_))),
+            "{sent:?}"
+        );
+        assert_eq!(s.status().as_deref(), Some("2/2"));
+        // Ligne 80 au centre (rangée 1 de 3) : 20 lignes au-dessus de l'écran, plus une.
+        assert_eq!(s.offset(), 21);
+        assert_eq!(s.painted_matches(), [(1, 2..4, true)]);
+
+        s.cx.simulate_keystrokes("shift-enter");
+        frame(s.cx);
+        assert_eq!(s.status().as_deref(), Some("1/2"));
+        assert_eq!(s.offset(), 0);
+        if cfg!(target_os = "macos") {
+            s.cx.simulate_keystrokes("cmd-g");
+            frame(s.cx);
+            assert_eq!(s.status().as_deref(), Some("2/2"));
+            s.cx.simulate_keystrokes("cmd-shift-g");
+            frame(s.cx);
+            assert_eq!(s.status().as_deref(), Some("1/2"));
+        }
+        assert!(s.inputs().is_empty(), "rien au shell");
+    }
+
+    /// Réponse d'une autre époque : jetée. L'image d'une nouvelle époque jette les correspondances
+    /// affichées et relance aussitôt ; une réponse en retard de l'ancienne époque reste jetée.
+    #[gpui::test]
+    fn stale_epoch_matches_dropped(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.synced(1);
+        s.open_search();
+        s.type_query("ab");
+        assert_eq!(s.searches().len(), 1);
+        s.feed(result(2, vec![found((101, 0), (101, 2))]));
+        assert_eq!(s.status(), None, "jetée");
+        assert!(s.painted_matches().is_empty());
+
+        s.synced(2);
+        assert_eq!(s.searches(), [query("ab")], "relancée sur nouvelle époque");
+        s.feed(result(2, vec![found((101, 0), (101, 2))]));
+        assert_eq!(s.status().as_deref(), Some("1/1"));
+        assert_eq!(s.painted_matches(), [(1, 0..2, true)]);
+
+        s.synced(3);
+        assert!(s.painted_matches().is_empty(), "jetées avec leur époque");
+        assert_eq!(s.status(), None);
+        assert_eq!(s.searches().len(), 1);
+        s.feed(result(2, vec![found((101, 0), (101, 2))]));
+        assert!(s.painted_matches().is_empty(), "réponse en retard jetée");
+    }
+
+    /// Sortie neuve, barre ouverte : relancée 300 ms après, une fois pour plusieurs images, la
+    /// correspondance active gardée ; image sans changement de texte : rien ; barre fermée : plus
+    /// aucune relance. Une frappe pendant une recherche en vol attend sa réponse (une en vol).
+    #[gpui::test]
+    fn output_reruns_search_at_most_every_300_ms(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.synced(1);
+        s.open_search();
+        s.type_query("ab");
+        assert_eq!(s.searches().len(), 1);
+        s.feed(result(
+            1,
+            vec![found((80, 0), (80, 2)), found((101, 0), (101, 2))],
+        ));
+        s.cx.simulate_keystrokes("enter");
+        frame(s.cx);
+        assert_eq!(s.status().as_deref(), Some("2/2"));
+
+        // 300 ms après la première image, pas après la dernière : une sortie continue relance.
+        s.output(1);
+        s.cx.executor().advance_clock(Duration::from_millis(200));
+        s.output(1);
+        s.cx.executor().advance_clock(Duration::from_millis(99));
+        frame(s.cx);
+        let early = s.searches();
+        assert!(early.is_empty(), "pas avant 300 ms : {early:?}");
+        s.cx.executor().advance_clock(Duration::from_millis(1));
+        frame(s.cx);
+        assert_eq!(s.searches(), [query("ab")]);
+        // Une frappe pendant le vol : partira à la réponse, celle-ci jetée.
+        s.type_query("c");
+        assert!(s.searches().is_empty(), "une en vol");
+        s.feed(result(1, vec![found((101, 0), (101, 2))]));
+        assert_eq!(s.searches(), [query("abc")]);
+        assert_eq!(s.status().as_deref(), Some("2/2"), "réponse périmée jetée");
+        s.feed(result(
+            1,
+            vec![
+                found((70, 0), (70, 3)),
+                found((80, 0), (80, 3)),
+                found((101, 0), (101, 3)),
+            ],
+        ));
+        assert_eq!(
+            s.status().as_deref(),
+            Some("1/3"),
+            "requête neuve : la plus récente"
+        );
+
+        // Curseur seul : pas de relance.
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            lines_pushed: 100,
+            epoch: 1,
+            ..Default::default()
+        })));
+        s.cx.executor().advance_clock(Duration::from_millis(300));
+        frame(s.cx);
+        assert!(s.searches().is_empty());
+
+        s.cx.simulate_keystrokes("escape");
+        frame(s.cx);
+        assert!(s.painted_matches().is_empty(), "barre fermée");
+        let focus = s.view.read_with(s.cx, |v, _| v.focus_handle.clone());
+        s.cx.update(|window, _| assert!(focus.is_focused(window), "focus rendu au terminal"));
+        s.output(1);
+        s.cx.executor().advance_clock(Duration::from_millis(300));
+        frame(s.cx);
+        assert!(s.searches().is_empty(), "plus de relance barre fermée");
+        assert_eq!(
+            s.keys("x"),
+            bytes(&[b"x"]),
+            "les touches reviennent au shell"
+        );
+    }
+
+    /// Démon sans la capacité (ou motif refusé) : le message s'affiche, la barre ne reste pas en
+    /// attente et la sortie ne relance plus ; une frappe relance.
+    #[gpui::test]
+    fn search_error_shown_and_not_retried_on_output(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.synced(1);
+        s.open_search();
+        s.type_query("ab");
+        assert_eq!(s.searches().len(), 1);
+        let msg = "Recherche indisponible : démon trop ancien, relancez-le";
+        s.feed(Inbound::Search(Err(msg.into())));
+        assert_eq!(s.status().as_deref(), Some(msg));
+        s.output(1);
+        s.cx.executor().advance_clock(Duration::from_millis(300));
+        frame(s.cx);
+        assert!(s.searches().is_empty(), "pas de nouvel essai sur la sortie");
+        s.type_query("c");
+        assert_eq!(s.searches(), [query("abc")]);
+        // « 1000+ » au plafond, « résultats partiels » quand le démon n'a pas tout lu.
+        s.feed(Inbound::Search(Ok(v1::SearchResult {
+            matches: vec![found((101, 0), (101, 2))],
+            truncated: true,
+            partial: true,
+            epoch: 1,
+        })));
+        assert_eq!(s.status().as_deref(), Some("1/1+ (résultats partiels)"));
+    }
+
+    /// Terminal inactif (instantané seul, aucune image) : ses compteurs d'abord (page vide), la
+    /// recherche ensuite ; une correspondance sur deux rangées repliées est peinte sur chacune.
+    #[gpui::test]
+    fn idle_pane_syncs_before_searching(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.open_search();
+        s.type_query("ab");
+        let sent = s.sent();
+        let sync: Vec<&FetchRequest> = sent
+            .iter()
+            .filter_map(|m| match m {
+                Outbound::Scrollback(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sync.len(), 1, "{sent:?}");
+        assert_eq!(sync[0].count, 0);
+        assert!(!sent.iter().any(|m| matches!(m, Outbound::Search(_))));
+        s.feed(Inbound::Rows {
+            ticket: sync[0].ticket,
+            rows: v1::Rows {
+                rows: Vec::new(),
+                lines_pushed: 100,
+                epoch: 4,
+            },
+        });
+        assert_eq!(s.searches(), [query("ab")]);
+        s.feed(result(4, vec![found((100, 8), (101, 2))]));
+        assert_eq!(s.painted_matches(), [(0, 8..10, true), (1, 0..2, true)]);
+    }
+
+    /// Clic sur la barre (par-dessus la grille, en haut à droite) : ni rapport au programme, ni
+    /// sélection, et le champ garde le focus ; sur la grille, le clic part au programme.
+    #[gpui::test]
+    fn click_on_search_bar_never_reaches_grid(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        s.feed(snapshot(10, 3, &[], modes::MOUSE_DRAG | modes::SGR_MOUSE));
+        s.open_search();
+        s.sent();
+        let on_bar = gpui::point(px(600.), px(14.));
+        s.cx.simulate_click(on_bar, gpui::Modifiers::default());
+        frame(s.cx);
+        assert!(s.inputs().is_empty(), "rien au programme");
+        assert!(s.view.read_with(s.cx, |v, _| v.selection.is_none()));
+        let focus = s.view.read_with(s.cx, |v, _| v.focus_handle.clone());
+        s.cx.update(|window, _| assert!(!focus.is_focused(window), "le champ garde le focus"));
+        s.cx.simulate_click(at(1, 1), gpui::Modifiers::default());
+        frame(s.cx);
+        assert!(!s.inputs().is_empty(), "la grille, elle, rapporte");
+        s.cx.update(|window, _| assert!(focus.is_focused(window)));
     }
 }

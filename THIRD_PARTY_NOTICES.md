@@ -97,6 +97,11 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
 - Opacité 0,9 du panneau de terminal inactif, dans `crates/nyris-app/src/workspace.rs` (`INACTIVE_OPACITY`) :
   valeur de `src/shared/terminal/appearance/terminal-pane-opacity.ts`, ligne 1 (même commit ; Copyright (c)
   2026 Lovecast Inc., MIT) ; valeur seulement.
+- Recherche dans le terminal, dans `crates/nyris-app/src/terminal/search.rs` : couleurs des
+  correspondances (fond `#5c4a00`, active fond `#c4580e` et bord `#ffcf6b`) d'après
+  `terminal-search-options.ts` ; état « 3/17 », « Aucun résultat », « 1000+ », bascules « Aa » et
+  « .* » d'après `TerminalSearch.tsx` ; raccourci ⌘F / Ctrl+Maj+F d'après `definitions-core-3.ts`
+  (même commit) ; valeurs et libellés seulement, code écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)
