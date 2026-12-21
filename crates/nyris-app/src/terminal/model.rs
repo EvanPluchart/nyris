@@ -200,6 +200,27 @@ impl ScreenModel {
         self.history.len()
     }
 
+    /// Tout l'historique du démon est chargé.
+    pub fn history_complete(&self) -> bool {
+        self.history_complete
+    }
+
+    /// Page d'historique suivante, où que soit la vue (copie de « Tout sélectionner ») ; `None` si
+    /// tout est chargé ou si une requête est déjà en vol (sa réponse fera suivre).
+    pub fn fetch_more(&mut self) -> Option<FetchRequest> {
+        if self.history_complete || self.pending.is_some() {
+            return None;
+        }
+        let ticket = next_id();
+        let start = self.history.len() as u32;
+        self.pending = Some((ticket, start));
+        Some(FetchRequest {
+            ticket,
+            start,
+            count: FETCH_PAGE,
+        })
+    }
+
     pub fn set_exited(&mut self, code: Option<i32>) {
         self.exited = Some(code);
     }
@@ -306,17 +327,10 @@ impl ScreenModel {
     fn next_fetch(&mut self) -> Option<FetchRequest> {
         let needed = self.display_offset > 0
             && self.display_offset + usize::from(self.lines) > self.history.len();
-        if self.history_complete || self.pending.is_some() || !needed {
+        if !needed {
             return None;
         }
-        let ticket = next_id();
-        let start = self.history.len() as u32;
-        self.pending = Some((ticket, start));
-        Some(FetchRequest {
-            ticket,
-            start,
-            count: FETCH_PAGE,
-        })
+        self.fetch_more()
     }
 
     fn line_at(&self, line: i64) -> Option<&Line> {

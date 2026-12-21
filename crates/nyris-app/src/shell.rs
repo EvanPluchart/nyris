@@ -1167,6 +1167,45 @@ mod tests {
         assert_eq!(resize(cx), Some(at_15));
     }
 
+    /// Deux panneaux côte à côte, `b` focalisé : `a`, sans focus, envoie aussi sa taille, puis une
+    /// grille plus étroite quand la police grandit.
+    #[gpui::test]
+    fn font_change_resizes_unfocused_pane(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let tree = nyris_runtime::layout::parse(
+            r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let mut ends = cx.update(|window, cx| {
+            window.activate_window();
+            ws.update(cx, |ws, cx| {
+                let ends = ws.show_offline(tree, window, cx);
+                ws.focus_active(window, cx);
+                ends
+            })
+        });
+        let mut a = ends.remove("a").unwrap();
+        let mut resize = |cx: &mut VisualTestContext| {
+            frame(cx);
+            cx.executor().advance_clock(Duration::from_millis(60));
+            frame(cx);
+            let sizes: Vec<(u16, u16)> = sent(&mut a)
+                .into_iter()
+                .filter_map(|m| match m {
+                    Outbound::Resize(c, r) => Some((c, r)),
+                    _ => None,
+                })
+                .collect();
+            sizes.last().copied()
+        };
+        let at_14 = resize(cx).expect("taille du panneau sans focus");
+        cx.dispatch_action(FontSizeIncrease);
+        let at_15 = resize(cx).expect("un Resize suit le changement de police");
+        assert!(at_15.0 < at_14.0, "{at_15:?} après {at_14:?}");
+    }
+
     /// Un abonné en retard (file du `broadcast` débordée) : resynchronisation, puis la suite.
     #[tokio::test]
     async fn lagged_becomes_resync() {

@@ -39,6 +39,11 @@ const BLINK: Duration = Duration::from_millis(530);
 const SCROLL_SENSITIVITY: f32 = 1.15;
 const FAST_SCROLL_SENSITIVITY: f32 = 5.0;
 const APP_SCROLL_SENSITIVITY: f32 = 1.0;
+/// Copie de « Tout sélectionner » sur un historique incomplet : pages demandées au plus (500 lignes
+/// chacune, bornées aussi par la limite d'historique), puis délai au terme duquel ce qui est chargé
+/// part au presse-papiers.
+const COPY_ALL_PAGES: u32 = 10;
+const COPY_ALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Ce que la vue dit à son espace de travail.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +90,8 @@ pub struct TerminalView {
     /// Dernière cellule rapportée en mouvement : un rapport par cellule, pas par pixel.
     last_motion: Option<(u16, u16)>,
     scroll: ScrollAccumulator,
+    /// Copie de « Tout sélectionner » en attente de l'historique manquant.
+    copy_all: Option<CopyAll>,
     _subscriptions: Vec<Subscription>,
     _inbound: Task<()>,
     #[cfg(test)]
@@ -98,6 +105,12 @@ pub struct TerminalView {
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
+
+/// Pages demandées par la copie en cours ; sa tâche écrit ce qui est chargé au terme du délai.
+struct CopyAll {
+    pages: u32,
+    _deadline: Task<()>,
+}
 
 fn pack(c: Rgb) -> u32 {
     u32::from_be_bytes([0, c[0], c[1], c[2]])
@@ -185,6 +198,7 @@ impl TerminalView {
             reported: None,
             last_motion: None,
             scroll: ScrollAccumulator::default(),
+            copy_all: None,
             _subscriptions: subscriptions,
             _inbound: inbound,
             #[cfg(test)]
@@ -200,18 +214,20 @@ impl TerminalView {
         &self.focus_handle
     }
 
-    /// Nouveau lien (reconnexion) ou aucun (connexion perdue : écran gardé). Le panneau focalisé
-    /// redevient pilote, par le même délai que les autres tailles.
+    /// Nouveau lien (reconnexion) ou aucun (connexion perdue : écran gardé). Chaque panneau renvoie
+    /// sa taille, par le même délai que les autres ; le panneau focalisé, sa palette.
     pub fn relink(&mut self, link: Option<Link>, cx: &mut Context<Self>) {
         self._inbound = link.as_ref().map_or(Task::ready(()), |l| listen(l, cx));
         let attached = link.is_some();
         self.link = link;
         // Une relance en route est partie avec l'ancien lien : Entrée la redemandera.
         self.relaunching = false;
-        if attached && self.focused {
+        if attached {
             self.sent = None;
             self.schedule_resize(cx);
-            self.out(Outbound::ClientInfo(self.client_info()));
+            if self.focused {
+                self.out(Outbound::ClientInfo(self.client_info()));
+            }
         }
         cx.notify();
     }
@@ -243,10 +259,51 @@ impl TerminalView {
         (!text.is_empty()).then_some(text)
     }
 
-    /// Sélection au presse-papiers ; sans sélection, rien (pas de `^C` non plus).
-    pub fn copy(&self, cx: &mut App) {
+    /// Sélection au presse-papiers ; sans sélection, rien (pas de `^C` non plus). « Tout
+    /// sélectionner » sur un historique incomplet (remis à zéro par un redimensionnement, l'écran
+    /// alterné) : les pages manquantes d'abord, sans bloquer l'interface, puis une seule écriture.
+    pub fn copy(&mut self, cx: &mut Context<Self>) {
+        let all = matches!(&self.selection, Some(s) if s.kind == SelectionKind::All);
+        if !all || self.link.is_none() || self.model.history_complete() {
+            self.write_selection(cx);
+            return;
+        }
+        let deadline = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPY_ALL_TIMEOUT).await;
+            this.update(cx, |v, cx| v.finish_copy(cx)).ok();
+        });
+        self.copy_all = Some(CopyAll {
+            pages: 0,
+            _deadline: deadline,
+        });
+        self.copy_more(cx);
+    }
+
+    fn write_selection(&self, cx: &mut App) {
         if let Some(text) = self.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Copie en cours : page d'historique suivante, ou fin (historique complet, `COPY_ALL_PAGES`
+    /// demandées). Une requête déjà en vol (défilement) fera suivre à sa réponse.
+    fn copy_more(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = &mut self.copy_all else {
+            return;
+        };
+        if self.model.history_complete() || job.pages >= COPY_ALL_PAGES {
+            self.finish_copy(cx);
+            return;
+        }
+        if let Some(fetch) = self.model.fetch_more() {
+            job.pages += 1;
+            self.out(Outbound::Scrollback(fetch));
+        }
+    }
+
+    fn finish_copy(&mut self, cx: &mut Context<Self>) {
+        if self.copy_all.take().is_some() {
+            self.write_selection(cx);
         }
     }
 
@@ -366,6 +423,7 @@ impl TerminalView {
                 if let Some(next) = self.model.apply_fetch(ticket, rows) {
                     self.out(Outbound::Scrollback(next));
                 }
+                self.copy_more(cx);
             }
             Inbound::Reattaching => tracing::debug!("{} : réattache", self.terminal_id),
             Inbound::Forgotten => {
@@ -406,7 +464,8 @@ impl TerminalView {
         }
         let ks = &e.keystroke;
         let m = ks.modifiers;
-        if ks.key == "enter" && self.model.exited.is_some() && !self.relaunching {
+        // Entrée seule : Maj-Entrée (saut de ligne d'un agent) ne relance pas un shell sorti.
+        if ks.key == "enter" && !m.modified() && self.model.exited.is_some() && !self.relaunching {
             cx.stop_propagation();
             self.relaunch(cx);
             return;
@@ -466,8 +525,8 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Focus gagné : la vue devient pilote (sa taille part, par le même délai que les autres),
-    /// donne sa palette, et le programme qui le demande reçoit `\e[I`.
+    /// Focus gagné : la vue redevient pilote (sa taille repart, même inchangée, par le même délai
+    /// que les autres), donne sa palette, et le programme qui le demande reçoit `\e[I`.
     fn focus_in(&mut self, cx: &mut Context<Self>) {
         self.focused = true;
         self.sent = None;
@@ -502,7 +561,7 @@ impl TerminalView {
     }
 
     /// Délai fixe depuis le premier changement, la dernière taille part à son terme : un `Resize`
-    /// au plus par période, et seulement de la vue focalisée (le pilote).
+    /// au plus par période, de chaque panneau visible (focalisé ou non), seulement s'il a changé.
     fn schedule_resize(&mut self, cx: &mut Context<Self>) {
         if self.resize_timer.is_some() {
             return;
@@ -511,8 +570,7 @@ impl TerminalView {
             cx.background_executor().timer(RESIZE_DEBOUNCE).await;
             this.update(cx, |v, _| {
                 v.resize_timer = None;
-                if let Some((cols, rows)) = v.measured.filter(|_| v.focused && v.measured != v.sent)
-                {
+                if let Some((cols, rows)) = v.measured.filter(|_| v.measured != v.sent) {
                     v.sent = v.measured;
                     v.out(Outbound::Resize(cols, rows));
                 }
@@ -929,6 +987,7 @@ mod tests {
     use crate::keymap::Os;
     use crate::terminal::element::hsla;
     use crate::terminal::link::test_link;
+    use crate::terminal::model::FetchRequest;
     use crate::terminal::theme::{ONE_DARK, TANGO_LIGHT};
 
     struct Setup<'a> {
@@ -1064,6 +1123,20 @@ mod tests {
         let cols = ((800. - 16.) / 8f32).floor() as u16;
         let rows = ((600. - 12.) / 17f32).floor() as u16;
         assert_eq!(resizes(&s.sent()), vec![(cols, rows)]);
+    }
+
+    /// Panneau sans focus (l'autre moitié d'un split) : sa taille part aussi, une fois, après le délai.
+    #[gpui::test]
+    fn unfocused_pane_sends_its_size(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.executor().advance_clock(Duration::from_millis(60));
+        frame(s.cx);
+        assert_eq!(resizes(&s.sent()), vec![(98, 34)]);
+        s.cx.simulate_resize(size(px(400.), px(600.)));
+        frame(s.cx);
+        s.cx.executor().advance_clock(Duration::from_millis(60));
+        frame(s.cx);
+        assert_eq!(resizes(&s.sent()), vec![(48, 34)]);
     }
 
     /// Fenêtre vide : jamais de `Resize` ; contrôle : rendue à 800 × 600, un seul.
@@ -1418,6 +1491,25 @@ mod tests {
         assert_eq!(s.keys("ctrl-c"), bytes(&[b"\x03"]));
     }
 
+    /// Maj-Entrée : `\e\r` au shell, une fois (Claude Code y lit un saut de ligne) ; sur le bandeau
+    /// de sortie, ni relance ni octet : seule Entrée sans modificateur relance.
+    #[gpui::test]
+    fn shift_enter_sends_esc_cr_and_never_relaunches(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        assert_eq!(s.keys("shift-enter"), bytes(&[b"\x1b\r"]));
+        s.view.update(s.cx, |v, cx| v.set_exited(Some(1), cx));
+        frame(s.cx);
+        s.cx.simulate_keystrokes("shift-enter");
+        frame(s.cx);
+        assert!(
+            !s.sent().contains(&Outbound::Relaunch),
+            "Maj-Entrée ne relance pas"
+        );
+        s.cx.simulate_keystrokes("enter");
+        frame(s.cx);
+        assert_eq!(s.sent(), vec![Outbound::Relaunch]);
+    }
+
     /// Entrée sur le bandeau relance, une fois ; ce qui est tapé ensuite part après la relance
     /// (dans l'ordre de la file), Entrée comprise.
     #[gpui::test]
@@ -1704,6 +1796,79 @@ mod tests {
         };
         s.wheel(2., ctrl);
         assert_eq!(s.inputs(), bytes(&[b"\x1b[<80;2;2M\x1b[<80;2;2M"]));
+    }
+
+    /// Historique remis à zéro (redimensionnement, écran alterné), puis « Tout sélectionner » et
+    /// copier : les pages manquantes se chargent d'abord, puis le presse-papiers reçoit historique et
+    /// écran, une fois.
+    #[gpui::test]
+    fn select_all_copy_loads_missing_history(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &["a", "b", "c"], 0));
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            history_reset: true,
+            lines_pushed: 100,
+            ..Default::default()
+        })));
+        s.sent();
+        s.cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
+        let clipboard = |s: &mut Setup| s.cx.read_from_clipboard().and_then(|i| i.text());
+        let fetches = |s: &mut Setup| -> Vec<FetchRequest> {
+            s.sent()
+                .into_iter()
+                .filter_map(|m| match m {
+                    Outbound::Scrollback(f) => Some(f),
+                    _ => None,
+                })
+                .collect()
+        };
+        s.view.update(s.cx, |v, cx| {
+            v.select_all(cx);
+            v.copy(cx);
+        });
+        frame(s.cx);
+        let first = fetches(&mut s);
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].start, first[0].count), (0, 500));
+        assert_eq!(clipboard(&mut s).as_deref(), Some("avant"), "pas encore");
+        let reply = |texts: &[&str]| v1::Rows {
+            rows: texts.iter().map(|t| row(t)).collect(),
+            lines_pushed: 100,
+            epoch: 0,
+        };
+        s.feed(Inbound::Rows {
+            ticket: first[0].ticket,
+            rows: reply(&["h2", "h1"]),
+        });
+        let next = fetches(&mut s);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].start, 2);
+        s.feed(Inbound::Rows {
+            ticket: next[0].ticket,
+            rows: reply(&[]),
+        });
+        assert!(fetches(&mut s).is_empty(), "historique complet");
+        assert_eq!(clipboard(&mut s).as_deref(), Some("h1\nh2\na\nb\nc"));
+        // Démon muet : au terme du délai, ce qui est chargé (l'écran, après une nouvelle remise à
+        // zéro).
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            history_reset: true,
+            lines_pushed: 200,
+            ..Default::default()
+        })));
+        s.view.update(s.cx, |v, cx| {
+            v.select_all(cx);
+            v.copy(cx);
+        });
+        frame(s.cx);
+        assert_eq!(fetches(&mut s).len(), 1);
+        s.cx.executor().advance_clock(COPY_ALL_TIMEOUT);
+        frame(s.cx);
+        assert_eq!(clipboard(&mut s).as_deref(), Some("a\nb\nc"));
     }
 
     /// Molette sur l'écran primaire : la vue remonte, l'historique remis à zéro se redemande ;

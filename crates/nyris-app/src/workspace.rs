@@ -331,11 +331,12 @@ impl Workspace {
         let Some(view) = self.active_view() else {
             return;
         };
-        let view = view.read(cx);
-        if let Some(text) = view.selected_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        // Par la copie de la vue : « Tout sélectionner » y charge d'abord l'historique manquant.
+        if view.read(cx).selected_text().is_some() {
+            view.update(cx, |v, cx| v.copy(cx));
             return;
         }
+        let view = view.read(cx);
         let Some(conn) = self.conn.clone() else {
             offline_hint(cx);
             return;
@@ -1128,6 +1129,36 @@ mod tests {
         ]});
         assert_eq!(h.stored(), layout::parse(&expected.to_string()).unwrap());
         wait(&mut h, "terminal fermé oublié", |h| !h.known(&c));
+    }
+
+    /// ⌘D : le premier panneau, qui perd le focus et la moitié de sa largeur, redimensionne son
+    /// terminal (le démon renvoie ses images à la nouvelle largeur).
+    #[gpui::test]
+    fn split_resizes_the_first_pane(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        h.ready(&a);
+        // Le délai du redimensionnement court sur l'horloge simulée de gpui.
+        let cols = |h: &mut Harness| {
+            h.cx.executor().advance_clock(Duration::from_millis(60));
+            let view = h.view(&a);
+            view.read_with(h.cx, |v, _| (v.model.cols, v.grid_size().0))
+        };
+        wait(&mut h, "taille pleine reçue", |h| {
+            let (model, grid) = cols(h);
+            model == grid
+        });
+        let full = cols(&mut h).0;
+        h.cx.dispatch_action(NewTerminal);
+        wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
+        wait(&mut h, "premier panneau à sa nouvelle largeur", |h| {
+            let (model, grid) = cols(h);
+            model == grid && model < full
+        });
     }
 
     /// `exit 0` : panneau retiré ; `exit 3` : bandeau, Entrée relance un shell qui répond.

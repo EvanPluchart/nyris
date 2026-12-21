@@ -4,7 +4,9 @@
 //! Option-Gauche / Option-Droite → `\eb` / `\ef` et ⌘-Gauche / ⌘-Droite → `\x01` / `\x05` sous macOS :
 //! habitudes d'Orca (Copyright (c) 2026 Lovecast Inc., MIT), valeurs reprises de
 //! `terminal-shortcut-policy.ts` et `terminal-command-arrow.ts`
-//! (`src/renderer/src/components/terminal-pane/input/keyboard/`, commit `aa011193`).
+//! (`src/renderer/src/components/terminal-pane/input/keyboard/`, commit `aa011193`). Maj-Entrée → `\e\r` :
+//! valeur de `encodeTerminalShiftEnter` sans protocole clavier kitty
+//! (`src/shared/terminal/protocol/input-modes/terminal-modified-enter-encoding.ts`, même commit).
 
 use gpui::Keystroke;
 
@@ -50,6 +52,8 @@ pub fn encode(ks: &Keystroke, ctx: &KeyEncodeCtx) -> Option<Vec<u8>> {
         }
     };
     let plain = match key {
+        // Orca sans protocole clavier kitty : Claude Code lit `\e\r` comme un saut de ligne.
+        "enter" if m.shift && !m.alt && !m.control => Some(b"\x1b\r".to_vec()),
         "enter" => Some(vec![b'\r']),
         "tab" if m.shift => Some(b"\x1b[Z".to_vec()),
         "tab" => Some(vec![b'\t']),
@@ -171,6 +175,9 @@ mod tests {
     /// (frappe, app_cursor, option_as_alt, macos, octets).
     const TABLE: &[(&str, bool, bool, bool, &[u8])] = &[
         ("enter", false, false, true, b"\r"),
+        // Maj-Entrée : `\e\r` (Orca, sans protocole clavier kitty) ; Claude Code y lit un saut de ligne.
+        ("shift-enter", false, false, true, b"\x1b\r"),
+        ("shift-enter", false, false, false, b"\x1b\r"),
         ("tab", false, false, true, b"\t"),
         ("shift-tab", false, false, true, b"\x1b[Z"),
         ("backspace", false, false, true, b"\x7f"),
