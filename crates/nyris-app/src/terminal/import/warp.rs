@@ -19,6 +19,9 @@ use super::{
 };
 use crate::settings::TerminalSettings;
 
+/// Nom de la source (et du thème sans nom).
+pub const NAME: &str = "Warp";
+
 /// Fichiers de thème lus par un parcours.
 pub const MAX_SCAN_FILES: usize = 100;
 /// Durée d'analyse d'un parcours (Orca `MAX_PARSE_MS`).
@@ -210,7 +213,7 @@ fn parse(yaml: &str, fallback: &str) -> Result<Imported, String> {
             b.ignore(short(key));
         }
     }
-    let name = theme_name(get("name").unwrap_or(""), &theme_name(fallback, "Warp"));
+    let name = theme_name(get("name").unwrap_or(""), &theme_name(fallback, NAME));
     Ok(b.finish(&name, &TerminalSettings::default()))
 }
 
