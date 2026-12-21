@@ -14,6 +14,7 @@
 //! Une trame incomplète en fin de fichier (queue déchirée par un arrêt brutal) est ignorée, puis coupée
 //! avant le prochain ajout.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -112,17 +113,20 @@ pub(super) type SyncFn = dyn Fn(&Path, &File) -> io::Result<()> + Send + Sync;
 /// Fait les `fsync` des journaux sur un thread à lui, jamais sur celui d'un émulateur : aucun écran
 /// n'attend le disque (un `fsync` lent sous une inondation retenait l'image d'un autre terminal).
 ///
-/// Fenêtre de durabilité. Avant : à une panne du système (pas du démon, le cache des pages survit à un
-/// `kill -9`), au plus la dernière seconde d'octets journalisés était perdue, et l'émulateur s'arrêtait
-/// pendant chaque `fsync`. Maintenant : au plus les octets écrits depuis le début du dernier `fsync`
-/// achevé, soit une seconde plus la durée d'un `fsync` en cours (un disque lent ne bloque plus l'écriture
-/// au journal, il retarde la durabilité). Les accusés suivent toujours l'écriture, pas le `fsync`
-/// (spec §5.4) : le pty-host oublie déjà, avant comme après, les octets de cette fenêtre. Les `fsync` du
-/// point de reprise restent sur le thread de l'émulateur, avant son `rename` et le vidage du journal.
+/// Fenêtre de durabilité, à une panne du système seulement (le cache des pages survit à l'arrêt du
+/// démon comme à un `kill -9`). Avant : au plus la dernière seconde d'octets journalisés, l'émulateur
+/// arrêté pendant chaque `fsync`. Maintenant : les octets écrits depuis le début du dernier `fsync`
+/// réussi du journal, soit au plus `SYNC_EVERY`, plus l'attente dans la file (au plus un `fsync` de
+/// chacun des autres journaux qui attendent : un journal redemandé repasse en fin de file), plus son
+/// propre `fsync`. Après un échec, jusqu'au nouvel essai réussi, armé à l'échéance suivante du terminal
+/// (un terminal au repos le refait à son prochain événement). Les `fsync` encore en file à la sortie du
+/// démon sont abandonnés. Les accusés suivent toujours l'écriture, pas le `fsync` (spec §5.4) : le
+/// pty-host oublie déjà, avant comme après, les octets de cette fenêtre. Les `fsync` du point de reprise
+/// restent sur le thread de l'émulateur, avant son `rename` et le vidage du journal.
 #[derive(Clone)]
 pub(super) struct Syncer {
-    /// Faible : un journal lâché (terminal oublié) ne garde pas son fichier ouvert dans la file, ce que
-    /// Windows refuserait à la suppression de son dossier.
+    /// Faible : un journal lâché (terminal oublié) ne garde pas son fichier ouvert tant qu'il attend
+    /// dans la file (un `fsync` déjà en cours, lui, le tient jusqu'à sa fin).
     jobs: mpsc::Sender<Weak<SyncTarget>>,
     sync: Arc<SyncFn>,
 }
@@ -138,7 +142,7 @@ pub(super) struct SyncTarget {
 struct SyncState {
     /// Un `fsync` en file ou en cours.
     running: bool,
-    /// Redemandé pendant qu'il tournait : refait aussitôt après.
+    /// Redemandé pendant qu'il tournait : refait, en fin de file.
     again: bool,
     /// Le dernier a échoué : nouvel essai à l'échéance suivante.
     failed: bool,
@@ -160,9 +164,24 @@ impl Syncer {
         let started = std::thread::Builder::new()
             .name("journal-sync".into())
             .spawn(move || {
-                for target in rx {
-                    if let Some(target) = target.upgrade() {
-                        run(&*worker, &target);
+                // File d'attente FIFO : un journal redemandé repasse derrière ceux qui attendent, jamais
+                // une boucle sur un seul journal qui inonde.
+                let mut queue = VecDeque::new();
+                loop {
+                    queue.extend(rx.try_iter());
+                    let next = match queue.pop_front() {
+                        Some(next) => next,
+                        None => match rx.recv() {
+                            Ok(next) => next,
+                            Err(_) => return,
+                        },
+                    };
+                    let Some(target) = next.upgrade() else {
+                        continue;
+                    };
+                    if run(&*worker, &target) {
+                        queue.extend(rx.try_iter());
+                        queue.push_back(next);
                     }
                 }
             });
@@ -181,20 +200,21 @@ impl Syncer {
     }
 }
 
-/// `fsync` de `target`, refait tant qu'il est redemandé pendant qu'il tourne.
-fn run(sync: &SyncFn, target: &SyncTarget) {
-    loop {
-        let result = sync(&target.path, &target.file);
-        if let Err(e) = &result {
-            tracing::warn!(path = %target.path.display(), error = %e, "journal : fsync en échec");
-        }
-        let mut state = target.state();
-        state.failed |= result.is_err();
-        if !std::mem::take(&mut state.again) {
-            state.running = false;
-            return;
-        }
+/// Un `fsync` de `target` ; vrai s'il a été redemandé pendant qu'il tournait (`running` reste vrai :
+/// à refaire). Une panique de `sync` compte comme un échec : le thread et l'état restent sains.
+fn run(sync: &SyncFn, target: &SyncTarget) -> bool {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sync(&target.path, &target.file)
+    }))
+    .unwrap_or_else(|_| Err(io::Error::other("fsync : panique")));
+    if let Err(e) = &result {
+        tracing::warn!(path = %target.path.display(), error = %e, "journal : fsync en échec");
     }
+    let mut state = target.state();
+    state.failed = result.is_err();
+    let again = std::mem::take(&mut state.again);
+    state.running = again;
+    again
 }
 
 impl Journal {
@@ -281,7 +301,7 @@ impl Journal {
         (self.dirty || self.sync.state().failed).then_some(self.synced + SYNC_EVERY)
     }
 
-    /// Demande un `fsync` à `Syncer` ; un `fsync` déjà en cours est refait juste après lui.
+    /// Demande un `fsync` à `Syncer` ; un `fsync` déjà en cours est refait après lui, en fin de file.
     pub fn sync(&mut self) {
         self.synced = Instant::now();
         self.dirty = false;
@@ -296,7 +316,7 @@ impl Journal {
         }
         // Thread absent : sur place, comme avant.
         if self.syncer.jobs.send(Arc::downgrade(&self.sync)).is_err() {
-            run(&*self.syncer.sync, &self.sync);
+            while run(&*self.syncer.sync, &self.sync) {}
         }
     }
 }
@@ -304,6 +324,43 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un journal qui redemande son `fsync` pendant qu'il tourne (inondation, disque lent) repasse en fin
+    /// de file : le `fsync` de B, demandé entre-temps, passe avant le second de A.
+    #[test]
+    fn redone_sync_goes_behind_waiting_journals() {
+        let wait = Duration::from_secs(5);
+        let dir = tempfile::tempdir().unwrap();
+        let (entered_tx, entered) = mpsc::channel::<PathBuf>();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let syncer = Syncer::spawn(move |path, _| {
+            let _ = entered_tx.send(path.to_path_buf());
+            // Garde : jamais retenu au-delà de `wait`, même quand le test échoue.
+            let _ = released.lock().unwrap().recv_timeout(wait);
+            Ok(())
+        });
+        let open = |name: &str| {
+            let path = dir.path().join(name);
+            let mut journal = Journal::open(&path, 0, 0).unwrap();
+            journal.set_syncer(syncer.clone());
+            (journal, path)
+        };
+        let ((mut a, a_path), (mut b, b_path)) = (open("a"), open("b"));
+        a.data(0, b"a").unwrap();
+        a.sync();
+        assert_eq!(entered.recv_timeout(wait).unwrap(), a_path);
+        // A redemande pendant son `fsync` ; B demande le sien.
+        a.data(1, b"a").unwrap();
+        a.sync();
+        b.data(0, b"b").unwrap();
+        b.sync();
+        release.send(()).unwrap();
+        assert_eq!(entered.recv_timeout(wait).unwrap(), b_path, "B après A");
+        release.send(()).unwrap();
+        assert_eq!(entered.recv_timeout(wait).unwrap(), a_path, "A refait");
+        release.send(()).unwrap();
+    }
 
     /// `sync` rend la main avant la fin du `fsync` (jamais sur le thread appelant) ; redemandé pendant
     /// qu'il tourne, il est refait juste après lui, ce qui couvre les octets écrits entre-temps.
