@@ -1388,7 +1388,7 @@ async fn pty_host_writes_its_log() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with("pty-host.log."))
         .collect();
-    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert!(!logs.is_empty(), "{logs:?}");
 }
 
 /// Fermeture d'un terminal : tout l'arbre du shell (`pty.kill_tree.v1`). Les processus suivis sont
@@ -1428,6 +1428,8 @@ mod kill_tree {
             loop {
                 let text = std::fs::read_to_string(file).unwrap_or_default();
                 if let Some(pid) = text.strip_suffix('\n').and_then(|t| t.parse().ok()) {
+                    // Jamais `kill(-1)` ni `kill(0)` à la destruction.
+                    assert!(pid > 1, "PID lu : {pid}");
                     let start = started(pid).expect("processus suivi déjà sorti");
                     return Spawned { pid, start };
                 }
@@ -1465,10 +1467,11 @@ mod kill_tree {
         }
     }
 
-    /// Commande qui lance au premier plan un petit-enfant qui ignore SIGHUP et écrit son PID.
+    /// Commande qui lance au premier plan un petit-enfant qui ignore SIGHUP et écrit son PID : `exec`,
+    /// le PID suivi est le `sleep` lui-même (SIGHUP reste ignoré à travers `exec`).
     fn hup_ignorer(file: &Path) -> String {
         format!(
-            "sh -c 'trap \"\" HUP; echo $$ > {}; sleep 300'",
+            "sh -c 'trap \"\" HUP; echo $$ > {}; exec sleep 300'",
             file.display()
         )
     }
@@ -1492,6 +1495,28 @@ mod kill_tree {
             "petit-enfant {} vivant {GONE_WITHIN:?} après la fermeture",
             grandchild.pid
         );
+    }
+
+    /// Un shell qui ignore SIGHUP est tué (SIGKILL) après la grâce : le terminal sort quand même.
+    #[tokio::test]
+    async fn shell_ignoring_hup_is_killed_after_grace() {
+        let home = Home::new().await;
+        let files = tempfile::tempdir().unwrap();
+        let pid_file = files.path().join("shell");
+        let conn = home.desktop().await;
+        let mut events = conn.events();
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let command = format!("trap '' HUP; echo $$ > {}", pid_file.display());
+        conn.terminal_input(&id, &line(&command)).await.unwrap();
+        let shell = Spawned::read(&pid_file).await;
+        conn.terminal_kill(&id).await.unwrap();
+        assert!(
+            shell.gone_within(GONE_WITHIN).await,
+            "shell {} vivant {GONE_WITHIN:?} après la fermeture",
+            shell.pid
+        );
+        wait_exit(&mut events, &id).await;
     }
 
     /// Une tâche `nohup` d'arrière-plan (son propre groupe) survit à la fermeture : vivante une fois

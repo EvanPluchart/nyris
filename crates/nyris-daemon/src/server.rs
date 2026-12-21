@@ -87,6 +87,15 @@ struct State {
 /// s'arrête dans l'ordre (R6). Le socket n'est jamais supprimé, et le
 /// pty-host n'est jamais arrêté : le démon suivant s'y rattache.
 pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError> {
+    run_with(paths, pty_host_bin, |_| {}).await
+}
+
+/// `run`, avec `hold` passé avant la restauration des terminaux (tests).
+pub(crate) async fn run_with(
+    paths: Paths,
+    pty_host_bin: PathBuf,
+    hold: impl FnOnce(&Terminals) + Send + 'static,
+) -> Result<(), DaemonError> {
     let endpoint = paths.endpoint()?;
     let lock = match endpoint::lock(&paths.lock_path()) {
         Ok(lock) => lock,
@@ -109,7 +118,8 @@ pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError>
     // En arrière-plan : ni le démarrage ni `GetStatus` n'attendent le pty-host. Les terminaux connus
     // sont restaurés (point de reprise et journal) avant la connexion au pty-host.
     let (alive, pty_host_alive) = watch::channel(false);
-    let (terminals, supervisor) = terminals::start(paths.clone(), pty_host_bin, alive, db.clone());
+    let (terminals, supervisor) =
+        terminals::start(paths.clone(), pty_host_bin, alive, db.clone(), hold);
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
@@ -158,7 +168,10 @@ pub async fn run(paths: Paths, pty_host_bin: PathBuf) -> Result<(), DaemonError>
     }
     // 3. `ShuttingDown` aux autres connexions.
     phase.send_replace(Phase::ShuttingDown);
-    // 4. Connexion au pty-host fermée ; lui et ses PTY continuent.
+    // 4. Restauration finie (elle écrit en base et sous `terminals_dir()`, et ne s'interrompt pas) :
+    // pas de second démon sur ses fichiers avant. Puis connexion au pty-host fermée ; lui et ses PTY
+    // continuent.
+    state.terminals.wait_restored().await;
     supervisor.abort();
     let _ = supervisor.await;
     // 5. Base.

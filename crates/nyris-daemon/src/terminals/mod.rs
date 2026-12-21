@@ -217,12 +217,13 @@ fn home_dir() -> String {
 
 /// Restaure les terminaux connus (hors des workers, voir `Terminals::restore`), puis démarre la
 /// connexion au pty-host, dans la tâche rendue. Elle tient la connexion : l'interrompre la ferme
-/// (jamais le pty-host).
+/// (jamais le pty-host). `hold` passe avant la restauration (`Terminals::restore`).
 pub(crate) fn start(
     paths: Paths,
     bin: PathBuf,
     alive: watch::Sender<bool>,
     db: Arc<Mutex<Db>>,
+    hold: impl FnOnce(&Terminals) + Send + 'static,
 ) -> (Arc<Terminals>, JoinHandle<()>) {
     let (host_tx, host) = watch::channel(None);
     let (events, _) = broadcast::channel(EVENTS);
@@ -292,7 +293,7 @@ pub(crate) fn start(
     let supervisor = tokio::spawn({
         let terminals = terminals.clone();
         async move {
-            terminals.clone().restore(|| {}).await;
+            terminals.clone().restore(hold).await;
             supervise(paths, bin, alive, host_tx, terminals).await;
         }
     });
@@ -463,11 +464,13 @@ impl Terminals {
 
     /// `restore_all` hors des workers Tokio (M5), qui servent les connexions pendant ce temps (`GetStatus`
     /// répond aussitôt), puis ouvre `restored`, même après une panique : jamais de requête en attente
-    /// pour toujours. `hold` passe avant la restauration, sur le même thread (tests).
-    async fn restore(self: Arc<Self>, hold: impl FnOnce() + Send + 'static) {
+    /// pour toujours, au prix d'une liste partielle si la panique a coupé la boucle (lignes non
+    /// restaurées : leurs PTY seront repris vides par `adopt`). `hold` passe avant la restauration, sur
+    /// le même thread (tests : restauration retenue).
+    async fn restore(self: Arc<Self>, hold: impl FnOnce(&Terminals) + Send + 'static) {
         let terminals = self.clone();
         let restored = tokio::task::spawn_blocking(move || {
-            hold();
+            hold(&terminals);
             terminals.restore_all();
         })
         .await;
@@ -2337,7 +2340,7 @@ mod tests {
         let (held_tx, held) = oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
         let (by_test_tx, by_test) = oneshot::channel();
-        let restoring = tokio::spawn(terminals.clone().restore(move || {
+        let restoring = tokio::spawn(terminals.clone().restore(move |_| {
             let _ = held_tx.send(());
             // Garde : une restauration qui bloquerait le seul worker du test échoue au lieu de pendre.
             let _ = by_test_tx.send(released.recv_timeout(WAIT).is_ok());
@@ -2372,22 +2375,173 @@ mod tests {
         assert!(done.await.unwrap(), "restauration reprise par le délai");
     }
 
-    /// Pendant une restauration retenue, les workers Tokio servent les autres tâches : `GetStatus`
-    /// (qui ne lit pas les terminaux) répond (M5). Runtime à un seul worker : une restauration faite
-    /// dessus bloquerait tout jusqu'au délai de garde.
+    /// Attend `done` sur un thread bloquant (celui de la restauration retenue), `WAIT` au plus ; rend
+    /// `false` si le délai passe.
+    fn polled(done: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + WAIT;
+        while !done() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// Démon complet dans le test (`server::run_with`), sur `home` avec un terminal connu, pty-host
+    /// introuvable ; `hold` retient sa restauration. Rend ses chemins, l'identifiant du terminal et la
+    /// tâche du démon.
+    fn daemon_holding(
+        home: &std::path::Path,
+        hold: impl FnOnce(&Terminals) + Send + 'static,
+    ) -> (
+        Paths,
+        String,
+        JoinHandle<Result<(), crate::server::DaemonError>>,
+    ) {
+        let paths = Paths::from_home(home.to_path_buf()).unwrap();
+        let db = Mutex::new(crate::db::open(&paths.db_path).unwrap());
+        let id = seed(&db, &paths.terminals_dir(), b"x");
+        drop(db);
+        let bin = home.join("pty-host-absent");
+        let daemon = tokio::spawn(crate::server::run_with(paths.clone(), bin, hold));
+        (paths, id, daemon)
+    }
+
+    /// Pendant la restauration (retenue), le démon répond à `GetStatus` (M5 : restauration hors des
+    /// workers, ici un seul), tandis que `LayoutGet`, `LayoutSet` et `TerminalRelaunch` (attente dans
+    /// `server.rs`) attendent la barrière ; relâchée, la relance voit le terminal restauré.
     #[tokio::test]
     async fn status_answers_during_restore() {
         let home = tempfile::tempdir().unwrap();
-        let (terminals, id, held, release, done) = held_restore(home.path());
-        held.await.unwrap();
-        let status = tokio::spawn(async { "statut" });
-        assert_eq!(status.await.unwrap(), "statut");
-        assert!(!*terminals.restored.borrow(), "barrière ouverte trop tôt");
-        assert!(terminals.get(&id).is_none());
-        let _ = release.send(());
-        assert!(done.await.unwrap(), "restauration reprise par le délai");
-        assert!(*terminals.restored.borrow());
-        assert!(terminals.get(&id).is_some());
+        let (entered_tx, entered) = oneshot::channel();
+        let (parked_tx, parked) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (by_test_tx, by_test) = oneshot::channel();
+        let (paths, id, daemon) = daemon_holding(home.path(), move |t| {
+            let _ = entered_tx.send(());
+            let _ = parked_tx.send(polled(|| t.restored.receiver_count() >= 3));
+            let _ = by_test_tx.send(released.recv_timeout(WAIT).is_ok());
+        });
+        entered.await.unwrap();
+        let conn = nyris_runtime::client::connect(&paths, ClientKind::Desktop)
+            .await
+            .unwrap();
+        let requests = async {
+            tokio::join!(
+                conn.layout_get(),
+                conn.layout_set("{}", None),
+                conn.terminal_relaunch(&id),
+            )
+        };
+        let control = async {
+            assert!(
+                parked.await.unwrap(),
+                "requêtes non retenues par la barrière"
+            );
+            conn.status().await.unwrap();
+            release.send(()).unwrap();
+        };
+        let ((get, set, relaunch), ()) = tokio::join!(requests, control);
+        assert!(by_test.await.unwrap(), "restauration reprise par le délai");
+        get.unwrap();
+        set.unwrap();
+        let e = relaunch.unwrap_err().to_string();
+        assert!(e.contains("starting"), "{e}");
+        conn.shutdown().await.unwrap();
+        daemon.await.unwrap().unwrap();
+    }
+
+    /// Un arrêt demandé pendant la restauration attend sa fin avant de rendre le verrou de vie : jamais
+    /// deux démons sur les mêmes fichiers.
+    #[tokio::test]
+    async fn shutdown_waits_for_restore() {
+        let home = tempfile::tempdir().unwrap();
+        let lock_path = Paths::from_home(home.path().to_path_buf())
+            .unwrap()
+            .lock_path();
+        let (entered_tx, entered) = oneshot::channel();
+        let (seen_tx, seen) = oneshot::channel();
+        let (paths, id, daemon) = daemon_holding(home.path(), move |t| {
+            let _ = entered_tx.send(());
+            // L'arrêt attend la barrière ; le verrou est alors toujours tenu.
+            let parked = polled(|| t.restored.receiver_count() >= 1);
+            let locked = matches!(
+                crate::endpoint::lock(&lock_path),
+                Err(crate::endpoint::PublishError::AlreadyRunning)
+            );
+            let _ = seen_tx.send((parked, locked));
+        });
+        entered.await.unwrap();
+        let conn = nyris_runtime::client::connect(&paths, ClientKind::Cli)
+            .await
+            .unwrap();
+        conn.shutdown().await.unwrap();
+        assert_eq!(
+            seen.await.unwrap(),
+            (true, true),
+            "(arrêt en attente, verrou tenu)"
+        );
+        daemon.await.unwrap().unwrap();
+        // Restauration allée au bout : le terminal restauré est toujours en base.
+        let db = crate::db::open(&paths.db_path).unwrap();
+        assert!(db.terminals().unwrap().iter().any(|row| row.id == id));
+    }
+
+    /// `list`, `attach`, `kill`, `search`, `probe` et `create` attendent la barrière : sondés une
+    /// fois, aucun n'aboutit, et `create` n'a encore rien inscrit (pty-host là).
+    #[tokio::test]
+    async fn entry_points_wait_for_restore() {
+        let (terminals, host_tx) = bare();
+        terminals.restored.send_replace(false);
+        let (client, _seen) = fake_host(Fake::Spawns);
+        host_tx.send_replace(Some(client));
+        let terminals = Arc::new(terminals);
+        let conn = ConnHandle {
+            tx: mpsc::channel(4).0,
+            id: 1,
+            kind: v1::ClientKind::Desktop,
+        };
+        let absent = || "absent".to_string();
+        let mut ready = Vec::new();
+        let zero = Duration::ZERO;
+        if timeout(zero, terminals.list()).await.is_ok() {
+            ready.push("list");
+        }
+        let attach = v1::TerminalAttach {
+            terminal_id: absent(),
+            ..Default::default()
+        };
+        if timeout(zero, terminals.attach(&conn, attach)).await.is_ok() {
+            ready.push("attach");
+        }
+        let kill = v1::TerminalKill {
+            terminal_id: absent(),
+            ..Default::default()
+        };
+        if timeout(zero, terminals.kill(kill)).await.is_ok() {
+            ready.push("kill");
+        }
+        let search = v1::TerminalSearch {
+            terminal_id: absent(),
+            query: "x".into(),
+            ..Default::default()
+        };
+        if timeout(zero, terminals.search(search)).await.is_ok() {
+            ready.push("search");
+        }
+        if timeout(zero, terminals.probe("absent")).await.is_ok() {
+            ready.push("probe");
+        }
+        let create = terminals.create(v1::TerminalCreate::default());
+        if timeout(zero, create).await.is_ok() || !terminals.map().is_empty() {
+            ready.push("create");
+        }
+        assert!(
+            ready.is_empty(),
+            "sans attendre la restauration : {ready:?}"
+        );
+        assert_eq!(terminals.creating.load(Ordering::Relaxed), 0);
     }
 
     /// Sortie tronquée (début sorti de l'historique) : toujours marquée tronquée après un redémarrage.

@@ -56,11 +56,24 @@ pub fn alive(id: ProcId) -> bool {
     row(id.pid).is_some_and(|row| row.id == id)
 }
 
-/// Processus à tuer après la grâce : ceux de `targets` encore vivants sous la même identité.
+/// Groupes à signaler : celui du shell, puis celui du premier plan s'il diffère. Jamais un groupe
+/// ≤ 1 (`kill(-1)` toucherait tous les processus de l'utilisateur, `kill(0)` le groupe de l'hôte) :
+/// rien du tout si le shell n'en a pas un valide.
+fn signal_groups(shell: i32, foreground: Option<i32>) -> Vec<i32> {
+    if shell <= 1 {
+        return Vec::new();
+    }
+    let mut groups = vec![shell];
+    groups.extend(foreground.filter(|&g| g > 1 && g != shell));
+    groups
+}
+
+/// Processus à tuer après la grâce : ceux de `targets` encore vivants sous la même identité, jamais
+/// un PID ≤ 1.
 fn survivors(targets: &[ProcId], alive: impl Fn(ProcId) -> bool) -> Vec<i32> {
     targets
         .iter()
-        .filter(|&&id| alive(id))
+        .filter(|&&id| id.pid > 1 && alive(id))
         .map(|id| id.pid)
         .collect()
 }
@@ -70,17 +83,23 @@ fn survivors(targets: &[ProcId], alive: impl Fn(ProcId) -> bool) -> Vec<i32> {
 /// ne tient que l'instantané (la session peut être oubliée entre-temps). Rend l'erreur du signal au
 /// groupe du shell.
 pub fn kill(shell: i32, foreground: Option<i32>, signal: i32) -> std::io::Result<()> {
-    let groups = [Some(shell), foreground.filter(|&g| g != shell)];
+    let groups = signal_groups(shell, foreground);
+    if groups.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("PID de shell invalide : {shell}"),
+        ));
+    }
     // Instantané avant tout signal : une fois le shell sorti, ses enfants changent de parent.
     let mut targets: Vec<ProcId> = descendants(shell)
         .into_iter()
-        .filter(|(_, pgid)| groups.contains(&Some(*pgid)))
+        .filter(|(_, pgid)| groups.contains(pgid))
         .map(|(id, _)| id)
         .collect();
     // Le shell lui-même, s'il ignore le signal.
     targets.extend(row(shell).map(|row| row.id));
     let mut result = Ok(());
-    for group in groups.into_iter().flatten() {
+    for group in groups {
         // SAFETY: `kill(2)` n'a pas de précondition mémoire.
         if unsafe { libc::kill(-group, signal) } != 0 && group == shell {
             result = Err(std::io::Error::last_os_error());
@@ -233,6 +252,23 @@ mod tests {
         let (id, pgid) = found.into_iter().find(|(id, _)| id.pid == pid).unwrap();
         assert_eq!(pgid, me.pgid);
         assert!(id.start >= me.id.start);
+    }
+
+    /// Jamais un groupe ou un PID ≤ 1 : `kill(-1)` toucherait tous les processus de l'utilisateur,
+    /// `kill(0)` le groupe de l'hôte, le PID 1 est `init`/`launchd`.
+    #[test]
+    fn never_signals_pid_one_or_less() {
+        assert_eq!(signal_groups(42, None), [42]);
+        assert_eq!(signal_groups(42, Some(43)), [42, 43]);
+        assert_eq!(signal_groups(42, Some(42)), [42]);
+        for foreground in [0, 1, -1, -42] {
+            assert_eq!(signal_groups(42, Some(foreground)), [42], "{foreground}");
+        }
+        for shell in [1, 0, -1] {
+            assert_eq!(signal_groups(shell, Some(43)), Vec::<i32>::new(), "{shell}");
+        }
+        let id = |pid| ProcId { pid, start: 7 };
+        assert_eq!(survivors(&[id(1), id(0), id(-1), id(42)], |_| true), [42]);
     }
 
     #[test]

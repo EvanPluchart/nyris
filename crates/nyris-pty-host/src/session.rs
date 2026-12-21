@@ -329,6 +329,10 @@ mod unix {
             if state.reaped {
                 return Ok(());
             }
+            // `kill(0)` viserait le groupe de l'hôte, `kill(1)` `init`.
+            if self.pid <= 1 {
+                return Err(err("io", format!("PID invalide : {}", self.pid)));
+            }
             let signal = if signal == 0 { libc::SIGHUP } else { signal };
             if tree {
                 let foreground = crate::process_inspect::foreground_pgrp(self.pty.master.raw_fd());
