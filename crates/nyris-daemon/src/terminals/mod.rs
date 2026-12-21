@@ -2510,8 +2510,9 @@ mod tests {
             .collect()
     }
 
-    /// OSC 52 : sans pilote, chaque client Desktop (jamais la CLI) ; avec un pilote (celui qui a tapé),
-    /// lui seul. Écran inchangé (curseur immobile) : l'image part quand même.
+    /// OSC 52 : sans pilote, chaque client Desktop (jamais la CLI) ; avec un pilote (celui qui a
+    /// tapé), lui seul ; pilote détaché, de nouveau les clients Desktop. Écran inchangé (curseur
+    /// immobile) : l'image part quand même.
     #[tokio::test]
     async fn osc52_reaches_pilot_only() {
         let (terminals, _host) = bare();
@@ -2546,6 +2547,17 @@ mod tests {
         assert_eq!(clipboards(&frames), ["deux"]);
         let frames = frames_until(&mut rx_b, |f| shows(f, "y")).await;
         assert!(clipboards(&frames).is_empty(), "{frames:?}");
+
+        // Le pilote se détache sans fermer sa connexion : retour aux clients Desktop.
+        terminals.detach(&a, v1::TerminalDetach { stream_id: 1 });
+        until("flux du pilote fermé", || {
+            !term.meta().streams.contains_key(&1)
+        })
+        .await;
+        assert_eq!(term.meta().pilot, Some(1));
+        feed(b"\x1b]52;c;dHJvaXM=\x07z");
+        let frames = frames_until(&mut rx_b, |f| shows(f, "z")).await;
+        assert_eq!(clipboards(&frames), ["trois"]);
     }
 
     /// `terminal.allow_osc52` de `settings.json` : absent, vrai (le presse-papiers part) ; faux, un

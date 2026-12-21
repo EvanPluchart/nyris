@@ -3,13 +3,13 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Font,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollEvent, Styled, Subscription, Task, UTF16Selection, Window, div, font,
+    AnyWindowHandle, App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter,
+    FocusHandle, Font, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    Render, ScrollEvent, Styled, Subscription, Task, UTF16Selection, Window, div, font,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
@@ -59,6 +59,10 @@ pub enum TerminalEvent {
     Forgotten,
 }
 
+/// Avis « presse-papiers rempli » au plus une fois par intervalle, « copie ignorée » par panneau.
+const COPY_TOAST_EVERY: Duration = Duration::from_secs(2);
+const IGNORED_TOAST_EVERY: Duration = Duration::from_secs(10);
+
 pub struct TerminalView {
     pub terminal_id: String,
     pub model: ScreenModel,
@@ -66,6 +70,11 @@ pub struct TerminalView {
     /// `None` : connexion perdue, l'écran reste affiché jusqu'à la réattache.
     link: Option<Link>,
     focus_handle: FocusHandle,
+    /// Fenêtre de la vue : le presse-papiers d'un programme ne s'écrit que si elle est active.
+    window: AnyWindowHandle,
+    /// Derniers avis du presse-papiers écrit par un programme : rempli, ignoré (`program_copy`).
+    copy_toast: Option<Instant>,
+    ignored_toast: Option<Instant>,
     pub(super) focused: bool,
     pub(super) settings: TerminalSettings,
     pub(super) metrics: CellMetrics,
@@ -234,6 +243,9 @@ impl TerminalView {
             cwd: None,
             link: Some(link),
             focus_handle,
+            window: window.window_handle(),
+            copy_toast: None,
+            ignored_toast: None,
             focused: false,
             settings: settings.clone(),
             metrics,
@@ -456,6 +468,39 @@ impl TerminalView {
         }
     }
 
+    /// Presse-papiers écrit par un programme (OSC 52) : seulement si ce panneau a le focus dans une
+    /// fenêtre active, avec un avis discret (un par `COPY_TOAST_EVERY` au plus) ; sinon jeté, avec
+    /// un avis par `IGNORED_TOAST_EVERY` au plus. Un panneau en arrière-plan ne remplace jamais en
+    /// silence ce que l'utilisateur a copié.
+    fn program_copy(&mut self, text: String, cx: &mut Context<Self>) {
+        let focus = self.focus_handle.clone();
+        // Fenêtre déjà prise (jamais ici : appelé par la tâche du lien) : traitée comme inactive.
+        let focused = self
+            .window
+            .update(cx, |_, window, _| {
+                window.is_window_active() && focus.is_focused(window)
+            })
+            .unwrap_or(false);
+        let now = cx.background_executor().now();
+        let due = |last: Option<Instant>, every| last.is_none_or(|at| now >= at + every);
+        if focused {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            if due(self.copy_toast, COPY_TOAST_EVERY) {
+                self.copy_toast = Some(now);
+                show_toast(
+                    Notification::info("Presse-papiers rempli par le terminal"),
+                    cx,
+                );
+            }
+        } else if due(self.ignored_toast, IGNORED_TOAST_EVERY) {
+            self.ignored_toast = Some(now);
+            show_toast(
+                Notification::warning("Copie du terminal ignorée (panneau inactif)"),
+                cx,
+            );
+        }
+    }
+
     /// Presse-papiers → file d'entrée, en un bloc (la file le découpe en morceaux de 64 KiB, sans
     /// frappe intercalée) ; encadré en mode collage, sélection effacée, vue en bas.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
@@ -665,7 +710,7 @@ impl TerminalView {
             Inbound::Update(TerminalUpdate::Frame(f)) => {
                 // OSC 52 : le démon ne l'envoie qu'au client pilote, selon `terminal.allow_osc52`.
                 if let Some(text) = &f.clipboard {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    self.program_copy(text.clone(), cx);
                 }
                 // OSC 4/10/11 : les lignes inchangées se résolvent à nouveau.
                 if f.colors_changed {
@@ -2597,21 +2642,33 @@ mod tests {
         assert!(s.inputs().is_empty());
     }
 
-    /// Presse-papiers écrit par un programme (OSC 52, routé par le démon) : écrit dans celui du système,
-    /// même sans focus ; une image sans lui n'y touche pas.
-    #[gpui::test]
-    fn frame_clipboard_written(cx: &mut TestAppContext) {
-        let mut s = setup(cx);
-        let clipboard = |s: &mut Setup| s.cx.read_from_clipboard().and_then(|i| i.text());
-        s.feed(snapshot(10, 3, &["a"], 0));
-        s.cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
-        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+    fn osc52(text: &str) -> Inbound {
+        Inbound::Update(TerminalUpdate::Frame(v1::Frame {
             cols: 10,
             lines: 3,
-            clipboard: Some("de vim".into()),
+            clipboard: Some(text.into()),
             ..Default::default()
-        })));
+        }))
+    }
+
+    /// Presse-papiers écrit par un programme (OSC 52, routé par le démon), panneau focalisé dans
+    /// une fenêtre active : écrit dans celui du système, un avis discret, un seul pour une rafale ;
+    /// une image sans lui n'y touche pas.
+    #[gpui::test]
+    fn frame_clipboard_written(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        let clipboard = |s: &mut Setup| s.cx.read_from_clipboard().and_then(|i| i.text());
+        use gpui_kit::component::WindowExt as _;
+        let toasts = |s: &mut Setup| s.cx.update(|window, cx| window.notifications(cx).len());
+        s.cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
+        s.feed(osc52("de vim"));
         assert_eq!(clipboard(&mut s).as_deref(), Some("de vim"));
+        assert_eq!(toasts(&mut s), 1, "Presse-papiers rempli par le terminal");
+        for text in ["1", "2", "3"] {
+            s.feed(osc52(text));
+        }
+        assert_eq!(clipboard(&mut s).as_deref(), Some("3"));
+        assert_eq!(toasts(&mut s), 1, "rafale : un seul avis");
         s.cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
         s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
             cols: 10,
@@ -2623,6 +2680,33 @@ mod tests {
             ..Default::default()
         })));
         assert_eq!(clipboard(&mut s).as_deref(), Some("avant"));
+    }
+
+    /// Panneau sans focus, ou fenêtre inactive : presse-papiers intact, un avis « ignorée » au plus
+    /// toutes les 10 s par panneau.
+    #[gpui::test]
+    fn unfocused_frame_clipboard_ignored(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        let clipboard = |s: &mut Setup| s.cx.read_from_clipboard().and_then(|i| i.text());
+        use gpui_kit::component::WindowExt as _;
+        let toasts = |s: &mut Setup| s.cx.update(|window, cx| window.notifications(cx).len());
+        s.cx.write_to_clipboard(ClipboardItem::new_string("avant".into()));
+        s.cx.update(|window, cx| window.blur(cx));
+        frame(s.cx);
+        s.feed(osc52("un"));
+        s.feed(osc52("deux"));
+        assert_eq!(clipboard(&mut s).as_deref(), Some("avant"));
+        assert_eq!(
+            toasts(&mut s),
+            1,
+            "Copie du terminal ignorée (panneau inactif)"
+        );
+        // Focalisé, fenêtre inactive : ignoré aussi, sans nouvel avis avant 10 s.
+        s.focus();
+        s.cx.deactivate_window();
+        s.feed(osc52("trois"));
+        assert_eq!(clipboard(&mut s).as_deref(), Some("avant"));
+        assert_eq!(toasts(&mut s), 1);
     }
 
     /// Sélection poussée dans l'historique par une rafale, historique pas encore rechargé : ⌘C

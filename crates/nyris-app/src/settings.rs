@@ -28,7 +28,8 @@ pub enum CursorStyle {
 
 /// Réglages du terminal, clé `"terminal"` de `settings.json`. Ses sous-clés inconnues (dont
 /// `shell_integration`, `scrollback` et `allow_osc52`, lues par le démon) sont ignorées ici et
-/// conservées.
+/// conservées. `scrollback` et `allow_osc52` valent pour les terminaux créés ensuite, ou pour tous
+/// après un redémarrage du démon.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TerminalSettings {
     /// `None` : SF Mono si présente, sinon JetBrains Mono.

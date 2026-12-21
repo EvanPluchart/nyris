@@ -106,6 +106,9 @@ pub(super) struct Meta {
     pub rows: u16,
     /// Connexion pilote : la dernière (hors CLI) qui a tapé ou redimensionné.
     pub pilot: Option<u64>,
+    /// Flux ouverts (`frames::push`) par connexion : un pilote sans flux ne reçoit plus le
+    /// presse-papiers d'un programme.
+    pub streams: HashMap<u64, usize>,
     /// Taille de la vue de chaque connexion qui l'a donnée.
     pub views: HashMap<u64, (u16, u16)>,
     /// Fin des octets du PTY acceptés (le rejeu après reconnexion est dédoublonné).
@@ -291,6 +294,7 @@ impl Terminal {
             cols,
             rows,
             pilot: None,
+            streams: HashMap::new(),
             views: HashMap::new(),
             accepted,
             restored: false,

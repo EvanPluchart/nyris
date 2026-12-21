@@ -552,8 +552,8 @@ async fn layout_survives_restart() {
 mod unix {
     use super::*;
 
-    /// Écriture OSC 52 rejouée depuis le journal après `kill -9` du démon : jamais renvoyée au client
-    /// (seules les écritures vécues en direct partent).
+    /// Écriture OSC 52 rejouée depuis le journal après `kill -9` du démon : jamais renvoyée au
+    /// client (seules les écritures vécues en direct partent).
     #[tokio::test]
     async fn osc52_not_replayed_on_restore() {
         let mut home = Home::start().await;

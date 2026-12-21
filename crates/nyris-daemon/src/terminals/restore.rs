@@ -103,11 +103,12 @@ pub(super) fn fallback(from: Option<PathBuf>, opts: &EmulatorOptions) -> Restore
     }
 }
 
-/// Point de reprise de `dir` (sinon un émulateur vide), puis les trames du journal qui le suivent, dans
-/// l'ordre de `seq`. Un trou de `seq` ou un recouvrement d'offsets arrête la relecture : l'écran est celui
-/// du point de reprise et des trames d'avant. Ne répond à rien (réponses, sonnerie et presse-papiers jetés). `None` : point
-/// de reprise illisible, le dossier va en quarantaine. `opts` : réglages de l'émulateur (ceux du
-/// moment : la limite d'historique peut différer de celle du point de reprise).
+/// Point de reprise de `dir` (sinon un émulateur vide), puis les trames du journal qui le suivent,
+/// dans l'ordre de `seq`. Un trou de `seq` ou un recouvrement d'offsets arrête la relecture :
+/// l'écran est celui du point de reprise et des trames d'avant. Ne répond à rien (réponses,
+/// sonnerie et presse-papiers jetés). `None` : point de reprise illisible, le dossier va en
+/// quarantaine. `opts` : réglages de l'émulateur (ceux du moment : la limite d'historique peut
+/// différer de celle du point de reprise).
 pub(super) fn load(dir: &Path, opts: &EmulatorOptions) -> Option<Restored> {
     let checkpoint = checkpoint::read(dir)
         .inspect_err(

@@ -146,7 +146,8 @@ impl Emulator {
         let scrollback = opts.scrollback;
         let config = Config {
             scrolling_history: scrollback,
-            // Lecture (`?`) jamais servie : un programme ne lit pas le presse-papiers de l'utilisateur.
+            // Lecture (`?`) jamais servie : un programme ne lit pas le presse-papiers de
+            // l'utilisateur.
             osc52: if opts.allow_osc52 {
                 Osc52::OnlyCopy
             } else {
@@ -364,9 +365,12 @@ impl Emulator {
                     self.replies.extend_from_slice(format(size).as_bytes());
                 }
                 Event::Bell => self.bell = true,
-                // Jamais le texte au journal (ni l'`Event` en `Debug`, qui le contient).
+                // Jamais le texte au journal (ni l'`Event` en `Debug`, qui le contient). La
+                // dernière écriture du bloc l'emporte, même jetée : celle d'avant n'est pas
+                // ressortie.
                 Event::ClipboardStore(_, text) if text.len() > OSC52_MAX => {
                     tracing::warn!(len = text.len(), "écriture OSC 52 trop grande : jetée");
+                    self.clipboard = None;
                 }
                 Event::ClipboardStore(_, text) => self.clipboard = Some(text),
                 _ => {}
@@ -408,6 +412,9 @@ mod tests {
         assert_eq!(emu.take_clipboard().map(|t| t.len()), Some(OSC52_MAX));
         let over = format!("\x1b]52;c;{}\x07", a_base64(OSC52_MAX, true));
         emu.feed(over.as_bytes());
+        assert_eq!(emu.take_clipboard(), None);
+        // Dans un même bloc, la dernière écriture l'emporte, même jetée.
+        emu.feed(format!("\x1b]52;c;aGVsbG8=\x07{over}").as_bytes());
         assert_eq!(emu.take_clipboard(), None);
     }
 

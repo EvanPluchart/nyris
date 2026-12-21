@@ -42,6 +42,7 @@ pub(super) async fn push(
 ) {
     #[cfg(test)]
     let _live = tests::Live::new();
+    let _streaming = Streaming::new(&term, conn.id);
     // Vu comme « changé » dès le départ : rien de ce qui suit l'instantané n'est manqué.
     let mut generation = term.generation();
     let total = chunks.len() as u32;
@@ -106,12 +107,37 @@ pub(super) async fn push(
     }
 }
 
-/// Le presse-papiers écrit par un programme (OSC 52) ne va qu'à la connexion pilote (la dernière qui
-/// a tapé), à défaut à chaque client `Desktop` ; jamais à la CLI.
+/// Le presse-papiers écrit par un programme (OSC 52) ne va qu'à la connexion pilote (la dernière
+/// qui a tapé) si elle a un flux ouvert sur ce terminal, à défaut à chaque client `Desktop` ;
+/// jamais à la CLI.
 fn clipboard_allowed(term: &Terminal, conn: &ConnHandle) -> bool {
-    match term.meta().pilot {
+    let meta = term.meta();
+    match meta.pilot.filter(|pilot| meta.streams.contains_key(pilot)) {
         Some(pilot) => pilot == conn.id,
         None => conn.kind == ClientKind::Desktop,
+    }
+}
+
+/// Flux ouvert de `conn` sur `term`, compté dans `Meta.streams` le temps de `push` (tâche
+/// interrompue comprise).
+struct Streaming(Arc<Terminal>, u64);
+
+impl Streaming {
+    fn new(term: &Arc<Terminal>, conn: u64) -> Streaming {
+        *term.meta().streams.entry(conn).or_default() += 1;
+        Streaming(term.clone(), conn)
+    }
+}
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        let mut meta = self.0.meta();
+        if let Some(n) = meta.streams.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                meta.streams.remove(&self.1);
+            }
+        }
     }
 }
 
