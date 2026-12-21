@@ -76,6 +76,8 @@ fn main() -> ExitCode {
             // Thème appliqué avant la fenêtre : pas de première image dans le mauvais mode.
             nyris_ui::init(cx, app_settings.settings.theme, &paths.themes_dir());
             terminal::theme::watch_themes(paths.terminal_themes_dir(), cx);
+            // Après `watch_themes` : la palette « Externe » s'ajoute aux thèmes déjà posés.
+            terminal::external_palette::watch_external(cx);
             cx.set_global(app_settings);
             // Raccourcis avant les menus : macOS y affiche ceux déjà liés.
             keymap::install_defaults(cx);

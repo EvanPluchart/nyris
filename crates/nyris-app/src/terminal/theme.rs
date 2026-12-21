@@ -24,6 +24,7 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 
+use super::external_palette::NAME as EXTERNAL;
 use crate::menus::{AppSettings, has_root, show_toast};
 use crate::settings::{CursorStyle, TerminalSettings};
 
@@ -122,17 +123,22 @@ static BUILTINS: LazyLock<[NamedTheme; 2]> = LazyLock::new(|| {
 });
 
 /// Thème intégré du mode : One Dark en sombre, Tango Light en clair.
-fn builtin(mode: ThemeMode) -> &'static NamedTheme {
+pub(crate) fn builtin(mode: ThemeMode) -> &'static NamedTheme {
     &BUILTINS[usize::from(mode == ThemeMode::Light)]
 }
 
 /// Thèmes du terminal connus : les intégrés, puis les fichiers valides de `terminal-themes/`, relus
-/// à chaque changement du dossier ([`watch_themes`]). Global de l'app ; absent (tests), les intégrés.
+/// à chaque changement du dossier ([`watch_themes`]), et la palette « Externe »
+/// ([`super::external_palette`], suivie à part). Global de l'app ; absent (tests), les intégrés.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TermThemes {
     themes: Vec<NamedTheme>,
     /// « fichier.json : raison », un par fichier ignoré.
     errors: Vec<String>,
+    /// Palette « Externe » ; `None` : aucun fichier (l'intégrée du mode la remplace).
+    external: Option<NamedTheme>,
+    /// Fichier externe refusé (la dernière bonne palette reste).
+    external_error: Option<String>,
 }
 
 impl Global for TermThemes {}
@@ -142,6 +148,8 @@ impl Default for TermThemes {
         Self {
             themes: BUILTINS.to_vec(),
             errors: Vec::new(),
+            external: None,
+            external_error: None,
         }
     }
 }
@@ -171,10 +179,12 @@ impl TermThemes {
                 .map_err(|e| format!("illisible ({e})"))
                 .and_then(|text| parse_theme(&text));
             match theme {
-                Ok(theme) if out.get(&theme.name).is_some() => out.errors.push(format!(
-                    "{file} : thème « {} » déjà défini, fichier ignoré",
-                    theme.name
-                )),
+                Ok(theme) if theme.name == EXTERNAL || out.get(&theme.name).is_some() => {
+                    out.errors.push(format!(
+                        "{file} : thème « {} » déjà défini, fichier ignoré",
+                        theme.name
+                    ))
+                }
                 Ok(theme) => out.themes.push(theme),
                 Err(reason) => out.errors.push(format!("{file} : {reason}")),
             }
@@ -183,7 +193,27 @@ impl TermThemes {
     }
 
     pub fn get(&self, name: &str) -> Option<&NamedTheme> {
-        self.themes.iter().find(|t| t.name == name)
+        let external = self.external.as_ref().filter(|t| t.name == name);
+        self.themes.iter().find(|t| t.name == name).or(external)
+    }
+
+    /// Lecture de la palette externe ([`super::external_palette::read`]) : `None`, aucun fichier ; une
+    /// erreur garde la dernière bonne palette et se signale.
+    pub(crate) fn set_external(&mut self, read: Option<Result<NamedTheme, String>>) {
+        match read {
+            None => (self.external, self.external_error) = (None, None),
+            Some(Ok(theme)) => (self.external, self.external_error) = (Some(theme), None),
+            Some(Err(reason)) => self.external_error = Some(reason),
+        }
+    }
+
+    /// Mêmes thèmes de fichiers, palette externe de `other` (deux sources suivies à part).
+    fn with_external_of(mut self, other: Option<&Self>) -> Self {
+        if let Some(other) = other {
+            self.external.clone_from(&other.external);
+            self.external_error.clone_from(&other.external_error);
+        }
+        self
     }
 
     /// Palette choisie par `terminal.theme_dark` ou `terminal.theme_light` selon `mode` ; nom
@@ -196,14 +226,19 @@ impl TermThemes {
         self.get(name).unwrap_or(builtin(mode)).palette.clone()
     }
 
-    /// À signaler en toast : fichiers ignorés, puis noms de thème inconnus des réglages.
+    /// À signaler en toast : fichiers ignorés, puis noms de thème inconnus des réglages
+    /// (« Externe » sans fichier n'en est pas un : l'intégrée la remplace sans bruit).
     pub fn problems(&self, settings: &TerminalSettings) -> Vec<String> {
         let mut out = self.errors.clone();
+        // Fichier externe refusé : signalé seulement à qui a choisi « Externe ».
+        if settings.theme_dark == EXTERNAL || settings.theme_light == EXTERNAL {
+            out.extend(self.external_error.clone());
+        }
         for (mode, key, name) in [
             (ThemeMode::Dark, "theme_dark", &settings.theme_dark),
             (ThemeMode::Light, "theme_light", &settings.theme_light),
         ] {
-            if self.get(name).is_none() {
+            if name != EXTERNAL && self.get(name).is_none() {
                 out.push(format!(
                     "terminal.{key} : thème « {name} » inconnu, « {} » utilisé",
                     builtin(mode).name
@@ -334,7 +369,8 @@ pub(crate) fn reload_on(
     watcher: Option<notify::RecommendedWatcher>,
     cx: &mut App,
 ) {
-    cx.set_global(TermThemes::load(&dir));
+    let themes = TermThemes::load(&dir).with_external_of(cx.try_global());
+    cx.set_global(themes);
     cx.spawn(async move |cx| {
         let _watcher = watcher;
         while rx.recv().await.is_ok() {
@@ -342,7 +378,7 @@ pub(crate) fn reload_on(
             // Rafale : une seule relecture pour tous les événements arrivés pendant l'attente.
             while rx.try_recv().is_ok() {}
             cx.update(|cx| {
-                let themes = TermThemes::load(&dir);
+                let themes = TermThemes::load(&dir).with_external_of(cx.try_global());
                 // Rien de changé (métadonnées touchées) : ni repeinture ni toast.
                 if cx.try_global::<TermThemes>() != Some(&themes) {
                     cx.set_global(themes);
@@ -790,6 +826,31 @@ mod tests {
                 "terminal.theme_dark : thème « Absent » inconnu, « One Dark » utilisé",
                 "terminal.theme_light : thème « Absent aussi » inconnu, « Tango Light » utilisé",
             ]
+        );
+    }
+
+    /// Relire `terminal-themes/` garde la palette « Externe » (même `Arc`, pas de repeinture) ; un
+    /// fichier qui prend ce nom est refusé.
+    #[test]
+    fn dir_reload_keeps_external() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("externe.json"),
+            test_theme_file(EXTERNAL, "#c0d0e0"),
+        )
+        .unwrap();
+        let mut old = TermThemes::default();
+        old.set_external(Some(Ok(NamedTheme {
+            name: EXTERNAL.into(),
+            mode: ThemeMode::Light,
+            palette: Arc::new(TANGO_LIGHT),
+        })));
+        let themes = TermThemes::load(dir.path()).with_external_of(Some(&old));
+        let kept = |t: &TermThemes| t.get(EXTERNAL).unwrap().palette.clone();
+        assert!(Arc::ptr_eq(&kept(&themes), &kept(&old)));
+        assert_eq!(
+            themes.problems(&settings(EXTERNAL, EXTERNAL)),
+            ["externe.json : thème « Externe » déjà défini, fichier ignoré"]
         );
     }
 
