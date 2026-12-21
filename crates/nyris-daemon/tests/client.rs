@@ -148,6 +148,12 @@ async fn ensure_starts_daemon_after_attempt_on_stopping_one() {
     let conn = match ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin()).await {
         Ok(conn) => conn,
         Err(ClientError::StartTimeout { .. }) => {
+            // Un démon qui répond aussitôt : `ensure` a abandonné alors qu'il était là.
+            let first = connect(&home.paths, ClientKind::Cli).await;
+            assert!(
+                first.is_err(),
+                "`ensure` a abandonné un démon qui répondait"
+            );
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 if let Ok(conn) = connect(&home.paths, ClientKind::Cli).await {

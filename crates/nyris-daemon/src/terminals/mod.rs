@@ -652,8 +652,10 @@ impl Terminals {
                     }
                     meta.reborning = false;
                     meta.restored = true;
-                    // `relaunch` peut le relancer sans attendre `List`.
-                    meta.spawn_deferred = true;
+                    // `relaunch` peut le relancer sans attendre `List`. Sauf si un pid est arrivé
+                    // entre-temps (`List` : un `Spawn` d'avant a abouti, celui-ci est refusé, `exists`) :
+                    // le shell vit, une relance le remettrait à zéro.
+                    meta.spawn_deferred = meta.pid == 0;
                 }
             }
         });
@@ -733,7 +735,12 @@ impl Terminals {
             .values()
             .filter(|t| {
                 let mut meta = t.meta();
-                let due = std::mem::take(&mut meta.restored) && !listed.contains(t.id.as_str());
+                let listed = listed.contains(t.id.as_str());
+                let due = std::mem::take(&mut meta.restored) && !listed;
+                // Listé : son PTY existe, plus rien de différé.
+                if listed {
+                    meta.spawn_deferred = false;
+                }
                 if due {
                     meta.reborning = true;
                     meta.spawn_deferred = false;
@@ -1197,7 +1204,7 @@ impl Terminals {
                 if meta.reborning {
                     return Ok(());
                 }
-                if meta.spawn_deferred {
+                if meta.spawn_deferred && meta.pid == 0 {
                     // Séparateur déjà écrit par la relance différée. `restored` retiré : le prochain
                     // `List` ne la relance pas une seconde fois.
                     meta.spawn_deferred = false;
@@ -1843,10 +1850,17 @@ mod tests {
         assert!(dir.join(&id).exists());
     }
 
-    /// Faux pty-host sur un tube en mémoire : `Spawn` → pid 4242, toute autre requête → `Done`. Rend
-    /// le client et le nom des requêtes reçues, dans l'ordre. `dead` : l'autre bout est déjà fermé,
-    /// chaque requête échoue (connexion perdue).
-    fn fake_host(dead: bool) -> (Arc<PtyHostClient>, Arc<Mutex<Vec<&'static str>>>) {
+    /// Faux pty-host : connexion déjà perdue, `Spawn` → pid 4242, ou `Spawn` refusé (`exists`).
+    #[derive(PartialEq)]
+    enum Fake {
+        Dead,
+        Spawns,
+        Exists,
+    }
+
+    /// Faux pty-host sur un tube en mémoire (`Fake`), toute requête autre que `Spawn` → `Done`. Rend
+    /// le client et le nom des requêtes reçues, dans l'ordre.
+    fn fake_host(mode: Fake) -> (Arc<PtyHostClient>, Arc<Mutex<Vec<&'static str>>>) {
         use nyris_protocol::v1::{
             HostResponse, PtyHostFrame, host_request::Method, host_response, pty_host_frame::Kind,
         };
@@ -1854,7 +1868,7 @@ mod tests {
         let (ours, mut theirs) = tokio::io::duplex(1 << 16);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let client = Arc::new(PtyHostClient::start(ours, Vec::new()));
-        if dead {
+        if mode == Fake::Dead {
             drop(theirs);
             return (client, seen);
         }
@@ -1865,6 +1879,13 @@ mod tests {
                     continue;
                 };
                 let (name, result) = match req.method {
+                    Some(Method::Spawn(_)) if mode == Fake::Exists => (
+                        "spawn",
+                        host_response::Result::Err(v1::Err {
+                            code: "exists".into(),
+                            message: "PTY déjà là".into(),
+                        }),
+                    ),
                     Some(Method::Spawn(_)) => (
                         "spawn",
                         host_response::Result::Spawned(v1::SpawnOk { pid: 4242 }),
@@ -1897,12 +1918,12 @@ mod tests {
     async fn relaunch_unstarted_spawns_now() {
         let (terminals, host) = bare();
         let term = add(&terminals, "t");
-        host.send_replace(Some(fake_host(true).0));
+        host.send_replace(Some(fake_host(Fake::Dead).0));
         terminals.reborn(term.clone(), "\r\n".into(), None);
         until("relance différée", || term.meta().spawn_deferred).await;
         assert!(!term.meta().reborning);
 
-        let (client, seen) = fake_host(false);
+        let (client, seen) = fake_host(Fake::Spawns);
         host.send_replace(Some(client));
         // Tour des accusés tenu : la tâche de relance attend avant `Spawn`.
         let turn = term.acks_turn.clone().lock_owned().await;
@@ -1914,6 +1935,26 @@ mod tests {
         assert!(!meta.spawn_deferred && !meta.reborning && !meta.restored);
         drop(meta);
         assert_eq!(*lock(&seen), ["spawn"]);
+        let e = terminals.relaunch("t").unwrap_err();
+        assert_eq!(e.code, "not_exited", "{e:?}");
+    }
+
+    /// `Spawn` refusé (`exists`) alors qu'un pid est arrivé entre-temps (`List` : le `Spawn` d'avant,
+    /// réponse perdue, a abouti) : rien de différé, une relance ne remet pas le shell vivant à zéro.
+    #[tokio::test]
+    async fn refused_spawn_with_live_pid_is_not_deferred() {
+        let (terminals, host) = bare();
+        let term = add(&terminals, "t");
+        host.send_replace(Some(fake_host(Fake::Exists).0));
+        let turn = term.acks_turn.clone().lock_owned().await;
+        terminals.reborn(term.clone(), "\r\n".into(), None);
+        // `List` pendant la relance : le PTY du `Spawn` d'avant vit.
+        term.meta().pid = 77;
+        drop(turn);
+        until("relance refusée", || !term.meta().reborning).await;
+        let meta = term.meta();
+        assert!(!meta.spawn_deferred && meta.pid == 77);
+        drop(meta);
         let e = terminals.relaunch("t").unwrap_err();
         assert_eq!(e.code, "not_exited", "{e:?}");
     }
@@ -1993,6 +2034,42 @@ mod tests {
         assert!(out.truncated);
         let read = term.meta().rows_read;
         assert!(read > 0 && read < 2000, "{read} lignes lues");
+    }
+
+    /// Même lecture bornée sur des lignes de caractères multioctets et larges (é, 日本, emoji), la
+    /// coupe de `MAX_OUTPUT` tombant au milieu d'un caractère : le texte rendu reprend au caractère
+    /// suivant, identique à la fin du texte entier.
+    #[tokio::test]
+    async fn huge_multibyte_output_cuts_on_char_boundary() {
+        let (terminals, _host) = bare();
+        let emu = Emulator::new(1000, 24, 10_000);
+        let out = terminals.out.clone();
+        let term = Terminal::start("u".into(), String::new(), false, emu, 0, None, out).unwrap();
+        terminals.map().insert("u".into(), term.clone());
+        let unit = "é日本😀a".repeat(120);
+        let lines: Vec<String> = (0..2100).map(|i| format!("{i:06}{unit}")).collect();
+        let full = lines.join("\n");
+        let cut = full.len() - session::MAX_OUTPUT;
+        assert!(
+            !full.is_char_boundary(cut),
+            "la coupe doit tomber dans un caractère"
+        );
+        let mut data = b"\x1b]133;C\x07".to_vec();
+        for line in &lines {
+            data.extend_from_slice(line.as_bytes());
+            data.extend_from_slice(b"\r\n");
+        }
+        data.extend_from_slice(b"\x1b]133;D;0\x07");
+        accept_bytes(&term, 0, data);
+        until("sortie", || term.meta().last_exit_code.is_some()).await;
+        let out = terminals.last_output("u").unwrap();
+        let text = out.text.unwrap();
+        let start = (cut..).find(|&i| full.is_char_boundary(i)).unwrap();
+        assert!(text == full[start..], "fin attendue");
+        assert!(text.len() < session::MAX_OUTPUT);
+        assert!(out.truncated);
+        let read = term.meta().rows_read;
+        assert!(read > 0 && read < 1500, "{read} lignes lues");
     }
 
     /// Émulateur en panne puis `TerminalKill` : terminal oublié (liste, dossier).
