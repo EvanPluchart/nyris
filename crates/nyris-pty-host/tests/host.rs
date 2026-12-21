@@ -805,9 +805,12 @@ mod job {
     use super::*;
 
     const GONE_WITHIN: Duration = Duration::from_secs(5);
+    /// Un client console reçoit `CTRL_CLOSE_EVENT` à la fermeture du pseudo-console : Windows lui
+    /// laisse quelques secondes avant de le terminer.
+    const CLOSE_WITHIN: Duration = Duration::from_secs(15);
 
-    /// Deux `ping` : l'un dans sa propre console (`start`, hors du pseudo-console : seul le job
-    /// l'atteint), l'autre au premier plan.
+    /// Deux `ping` : l'un dans sa propre console (`start`, hors du pseudo-console : seule la mort
+    /// de l'hôte, par le job, l'atteint), l'autre au premier plan.
     fn pings() -> Vec<String> {
         shell("", "start /min ping -t 127.0.0.1& ping -t 127.0.0.1")
     }
@@ -886,14 +889,14 @@ mod job {
             }
         }
 
-        /// Attend `count` `ping.exe` enfants de ce shell et les ouvre. Seuls ceux nés après lui
-        /// comptent : un ping orphelin d'un autre lancement, dont le parent mort avait ce PID,
-        /// n'est jamais adopté.
-        async fn pings(&self, count: usize) -> Vec<Tracked> {
+        /// Attend `count` enfants `exe` de ce shell et les ouvre. Seuls ceux nés après lui
+        /// comptent : un orphelin d'un autre lancement, dont le parent mort avait ce PID, n'est
+        /// jamais adopté.
+        async fn spawned(&self, exe: &str, count: usize) -> Vec<Tracked> {
             let deadline = Instant::now() + WAIT;
             loop {
                 // Poignées nues tant que le compte n'y est pas : lâchées sans rien tuer.
-                let ours: Vec<(u32, OwnedHandle, u64)> = children(self.pid, "PING.EXE")
+                let ours: Vec<(u32, OwnedHandle, u64)> = children(self.pid, exe)
                     .into_iter()
                     .filter_map(|pid| open(pid).map(|(handle, created)| (pid, handle, created)))
                     .filter(|&(_, _, created)| created >= self.created)
@@ -910,7 +913,7 @@ mod job {
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "{count} ping attendus, {} trouvés",
+                    "{count} {exe} attendus, {} trouvés",
                     ours.len()
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -954,27 +957,62 @@ mod job {
         })
     }
 
-    /// `Kill { tree: true }` finit le shell et ses deux `ping`, celui de sa propre console compris.
+    /// Fermer le panneau (`Kill { tree: true }`) relâche le job puis finit le shell : le `ping` au
+    /// premier plan, client du pseudo-console, meurt avec sa fermeture (`CTRL_CLOSE_EVENT`) ; le
+    /// `cmd` lancé par `start` dans sa propre console survit, même à l'oubli du PTY et à la mort de
+    /// l'hôte, comme `start notepad` ou `code .` (comme sous Windows Terminal et chez Orca). Un
+    /// échec dit ce qui vivait encore.
     #[tokio::test]
-    async fn kill_tree_ends_child_processes() {
-        let host = Host::start(None);
+    async fn kill_tree_spares_started_programs() {
+        let mut host = Host::start(None);
         let mut client = host.connect().await;
-        let shell = Tracked::shell(client.spawn("a", pings()).await);
-        let pings = shell.pings(2).await;
+        let argv = shell(
+            "",
+            "start /min cmd /d /c ping -t 127.0.0.1& ping -t 127.0.0.1",
+        );
+        let shell = Tracked::shell(client.spawn("a", argv).await);
+        let started = shell.spawned("CMD.EXE", 1).await.remove(0);
+        let console = shell.spawned("PING.EXE", 1).await.remove(0);
+        let closed = Instant::now();
         let result = client.request(kill_tree("a")).await;
         assert!(
             matches!(result, host_response::Result::Done(_)),
             "{result:?}"
         );
-        for ping in &pings {
-            assert!(
-                ping.gone_within(GONE_WITHIN).await,
-                "ping {} vivant {GONE_WITHIN:?} après la fermeture",
-                ping.pid
-            );
-        }
-        let (_, exit) = client.until_exit("a", 0, true).await;
-        assert_eq!(exit.code, 1);
+        let (out, exit) = client.until_exit("a", 0, true).await;
+        let console_gone = console.gone_within(CLOSE_WITHIN).await;
+        let seen = |what: &str| {
+            format!(
+                "{what} ; {:?} après la fermeture ; shell {} vivant : {} ; ping {} vivant : {} ; \
+                 cmd de start {} vivant : {} ; enfants du shell : cmd {:?}, ping {:?} ; code {} ; \
+                 sortie {:?}",
+                closed.elapsed(),
+                shell.pid,
+                shell.alive(),
+                console.pid,
+                console.alive(),
+                started.pid,
+                started.alive(),
+                children(shell.pid, "CMD.EXE"),
+                children(shell.pid, "PING.EXE"),
+                exit.code,
+                String::from_utf8_lossy(&out),
+            )
+        };
+        assert!(console_gone, "{}", seen("ping au premier plan vivant"));
+        assert!(
+            started.alive(),
+            "{}",
+            seen("cmd de start tué à la fermeture")
+        );
+        assert_eq!(exit.code, 1, "{}", seen("code de sortie"));
+        // Le PTY oublié (sortie accusée), puis l'hôte mort : le job, relâché, ne tue rien.
+        client.ack_exit("a", out.len() as u64).await;
+        client.until_forgotten("a").await;
+        host.child.kill().unwrap();
+        host.child.wait().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(started.alive(), "{}", seen("cmd de start tué avec l'hôte"));
     }
 
     /// L'hôte qui meurt ferme ses jobs : ni le shell ni ses `ping` ne lui survivent.
@@ -983,7 +1021,7 @@ mod job {
         let mut host = Host::start(None);
         let mut client = host.connect().await;
         let shell = Tracked::shell(client.spawn("a", pings()).await);
-        let pings = shell.pings(2).await;
+        let pings = shell.spawned("PING.EXE", 2).await;
         host.child.kill().unwrap();
         host.child.wait().unwrap();
         for process in pings.iter().chain([&shell]) {
@@ -1005,7 +1043,7 @@ mod job {
         let mut client = host.connect().await;
         let argv = shell("", "start /min ping -t 127.0.0.1& set /p x=& exit 0");
         let shell = Tracked::shell(client.spawn("a", argv).await);
-        let started = shell.pings(1).await;
+        let started = shell.spawned("PING.EXE", 1).await;
 
         client.write("a", ENTER).await;
         let (out, exit) = client.until_exit("a", 0, true).await;
@@ -1020,7 +1058,7 @@ mod job {
 
         // Lancé après l'oubli de `a` : ses octets ne se mêlent pas à ceux de `a`.
         let witness_shell = Tracked::shell(client.spawn("b", pings()).await);
-        let witness = witness_shell.pings(2).await;
+        let witness = witness_shell.spawned("PING.EXE", 2).await;
         host.child.kill().unwrap();
         host.child.wait().unwrap();
         for ping in &witness {

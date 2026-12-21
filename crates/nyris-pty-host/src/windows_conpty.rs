@@ -12,9 +12,10 @@
 //! Job object de chaque enfant (J2c2) : repris d'Orca, même commit et même
 //! licence, `windows_conpty.rs` (`is_msys_or_cygwin_shell`, enfant créé
 //! suspendu puis repris une fois dans son job) et `process_inspect.rs`
-//! (`OwnedWinJobHandle`), relâché à la sortie normale comme chez Orca. Adapté :
-//! `KILL_ON_JOB_CLOSE` sur le job de chaque PTY tant que l'enfant vit (Orca le
-//! pose sur un job de tout l'hôte), job obligatoire.
+//! (`OwnedWinJobHandle`), relâché à la sortie normale et à la fermeture du
+//! terminal comme chez Orca. Adapté : `KILL_ON_JOB_CLOSE` sur le job de chaque
+//! PTY tant que l'enfant vit (Orca le pose sur un job de tout l'hôte), job
+//! obligatoire.
 //!
 //! Scripts `.cmd`/`.bat` (J2c2) : repris d'Orca, même commit et même licence,
 //! `windows_conpty.rs` (`resolve_comspec`, `quote_cmd_batch_arg`,
@@ -392,7 +393,8 @@ mod win32 {
     }
 
     /// Termine tous les processus du job avec `code` : l'enfant et ses descendants, jamais un
-    /// processus étranger (un PID réattribué n'y entre pas).
+    /// processus étranger (un PID réattribué n'y entre pas). Seulement quand le lancement échoue
+    /// après la création du job : fermer un terminal relâche son job (`release_job`).
     pub fn terminate_job(job: &OwnedHandle, code: u32) -> io::Result<()> {
         // SAFETY: `job` est un job ouvert, tenu par l'appelant.
         if unsafe { TerminateJobObject(job.as_raw_handle() as HANDLE, code) } == 0 {
@@ -420,9 +422,10 @@ mod win32 {
         Ok(())
     }
 
-    /// Relâche le job à la sortie normale de l'enfant : sans `KILL_ON_JOB_CLOSE`, ce qu'il a
-    /// lancé (`start notepad`, `code .`) survit à l'oubli du PTY et à l'hôte, comme une tâche
-    /// `nohup` sous Unix. La sortie du job (`BREAKAWAY_OK`) reste telle quelle.
+    /// Relâche le job à la sortie de l'enfant, ou avant de le fermer (`Kill { tree }`) : sans
+    /// `KILL_ON_JOB_CLOSE`, ce qu'il a lancé hors du pseudo-console (`start notepad`, `code .`)
+    /// survit à l'oubli du PTY et à l'hôte, comme une tâche `nohup` sous Unix. La sortie du job
+    /// (`BREAKAWAY_OK`) reste telle quelle.
     pub fn release_job(job: &OwnedHandle) -> io::Result<()> {
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         // SAFETY: `info` est la structure de cette classe, de la taille passée ; `job` est ouvert.
@@ -447,9 +450,9 @@ mod win32 {
     /// Met l'enfant suspendu `process` dans un job neuf, puis le reprend : aucun descendant ne
     /// naît hors du job. Tant que l'enfant vit, le job tue ses processus à la fermeture de sa
     /// dernière poignée, la nôtre (non héritable) : à la mort de l'hôte ; [`release_job`] le
-    /// relâche à la sortie de l'enfant. Un enfant peut en sortir sur demande
-    /// (`CREATE_BREAKAWAY_FROM_JOB`), sauf sous un shell msys ou cygwin, qui la demande pour
-    /// tous les siens.
+    /// relâche à la sortie de l'enfant et à la fermeture du terminal. Un enfant peut en sortir
+    /// sur demande (`CREATE_BREAKAWAY_FROM_JOB`), sauf sous un shell msys ou cygwin, qui la
+    /// demande pour tous les siens.
     fn contain(
         process: &OwnedHandle,
         thread: OwnedHandle,

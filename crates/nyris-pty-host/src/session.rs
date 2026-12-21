@@ -488,7 +488,7 @@ mod windows {
         resize: mpsc::Sender<ResizeRequest>,
         process: OwnedHandle,
         /// Job de l'enfant et de ses descendants, tués à sa fermeture (mort de l'hôte) tant que
-        /// l'enfant vit, relâché ensuite (`release_job`).
+        /// l'enfant vit, relâché à sa sortie ou à la fermeture du terminal (`release_job`).
         job: OwnedHandle,
         pub(super) input: mpsc::Sender<Vec<u8>>,
         pub(super) queued: Arc<AtomicUsize>,
@@ -601,7 +601,8 @@ mod windows {
                     })
             });
         // Sur un échec, `reader` est déjà lâché avec sa fermeture : le
-        // `ClosePseudoConsole` de `session` ne peut pas attendre.
+        // `ClosePseudoConsole` de `session` ne peut pas attendre. Seul appel de `TerminateJobObject` :
+        // ce job, neuf, n'a rien lancé que l'utilisateur ait vu.
         // ponytail: l'enfant et son job sont terminés, sans `Exit` (aucun client ne l'a vu).
         if let Err(e) = started {
             let _ = terminate_job(&session.pty.job, KILLED_EXIT_CODE);
@@ -633,20 +634,25 @@ mod windows {
             }
         }
 
-        /// Termine l'enfant (code 1) quel que soit `signal` ; `tree` : tout son job, descendants
-        /// compris (`TerminateJobObject`). Sans effet une fois l'enfant récolté : son job est
-        /// relâché (`wait_child`), ce qu'il a lancé survit.
+        /// Termine l'enfant (code 1) quel que soit `signal`. `tree` (fermeture d'un panneau) :
+        /// d'abord le job relâché (`release_job`), comme à une sortie normale ; puis `wait_child`
+        /// ferme le pseudo-console, et Windows ferme ses clients console (`CTRL_CLOSE_EVENT`, comme
+        /// à la fermeture d'un onglet de Windows Terminal). Ce que le shell a lancé hors de la
+        /// console (`start notepad`, `code .`) survit, comme une tâche d'arrière-plan sous Unix et
+        /// chez Orca. Seule la mort de l'hôte, shell vivant, tue encore tout le job. Sans effet une
+        /// fois l'enfant récolté : son job est déjà relâché.
         pub fn kill(&self, _signal: i32, tree: bool) -> Result<(), v1::Err> {
             // Verrou tenu jusqu'au bout : `wait_child` ne relâche pas le job entre-temps.
             let state = self.state();
             if state.reaped {
                 return Ok(());
             }
-            let killed = if tree {
-                terminate_job(&self.pty.job, KILLED_EXIT_CODE)
-            } else {
-                terminate(&self.pty.process, KILLED_EXIT_CODE)
-            };
+            // ponytail: relâche impossible (jamais vu) : le shell est fermé quand même, le job
+            // garde `KILL_ON_JOB_CLOSE` et ses restes meurent à l'oubli du PTY.
+            if tree && let Err(e) = release_job(&self.pty.job) {
+                tracing::error!(pty_id = self.id, error = %e, "relâche du job à la fermeture");
+            }
+            let killed = terminate(&self.pty.process, KILLED_EXIT_CODE);
             drop(state);
             killed.map_err(|e| err("io", e.to_string()))
         }
