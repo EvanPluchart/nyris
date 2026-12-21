@@ -537,6 +537,10 @@ impl Workspace {
             self.wait_started(id, cx);
         }
         for info in list {
+            // Lancé : une chute à pid 0 plus tard (relance, restauration) sera de nouveau attendue.
+            if info.pid != 0 {
+                self.waiting.remove(&info.terminal_id);
+            }
             let Some(view) = self.panes.get(&info.terminal_id) else {
                 continue;
             };
@@ -704,6 +708,10 @@ impl Workspace {
         let (Some(conn), Some(view)) = (self.conn.clone(), self.panes.get(&id)) else {
             return;
         };
+        // Relance en cours : son lien attend déjà le shell, et donnera le bandeau.
+        if view.read(cx).is_relaunching() {
+            return;
+        }
         let view = view.downgrade();
         self.waiting.insert(id.clone());
         let wait = {
@@ -874,7 +882,8 @@ fn exited_zero(t: &v1::TerminalInfo) -> bool {
     t.exited && t.exit_code == Some(0)
 }
 
-/// Terminaux de `list` vivants mais sans shell (PID 0), qui n'avaient pas encore de vue.
+/// Terminaux de `list` vivants mais sans shell (PID 0), panneau neuf ou déjà connu, sauf ceux déjà
+/// attendus (`waiting`).
 fn unstarted<'a>(list: &'a [v1::TerminalInfo], waiting: &HashSet<String>) -> Vec<&'a str> {
     list.iter()
         .filter(|t| !t.exited && t.pid == 0 && !waiting.contains(&t.terminal_id))
@@ -1428,6 +1437,10 @@ mod tests {
             })
         });
         assert_eq!(h.panes(), [a.clone(), b.clone()], "écrans gardés");
+        assert!(
+            h.cx.debug_bounds("reconnect-banner").is_some(),
+            "bandeau « reconnexion »"
+        );
         // Sans démon, ni fermeture ni création : un avis au lieu d'une perte silencieuse.
         h.cx.dispatch_action(ClosePane);
         h.cx.dispatch_action(NewTerminal);
@@ -1448,6 +1461,9 @@ mod tests {
             })
         });
         assert_eq!(h.panes(), [a.clone(), b.clone()]);
+        wait(&mut h, "bandeau « reconnexion » retiré", |h| {
+            h.cx.debug_bounds("reconnect-banner").is_none()
+        });
         wait(&mut h, "écran restauré", |h| {
             h.text(&a).iter().any(|l| l.ends_with("marque"))
         });

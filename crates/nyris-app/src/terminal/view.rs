@@ -82,6 +82,9 @@ pub struct TerminalView {
     relaunching: bool,
     /// Dernière relance refusée, ou shell jamais démarré : affiché dans le bandeau.
     relaunch_error: Option<String>,
+    /// Flux fini, réattache en cours (`Inbound::Reattaching`) jusqu'à l'instantané neuf : bandeau
+    /// « reconnexion », comme sans lien.
+    reattaching: bool,
     pub(crate) selection: Option<Selection>,
     /// Glissé de sélection commencé dans cette vue.
     selecting: bool,
@@ -193,6 +196,7 @@ impl TerminalView {
             marked: None,
             relaunching: false,
             relaunch_error: None,
+            reattaching: false,
             selection: None,
             selecting: false,
             reported: None,
@@ -222,6 +226,8 @@ impl TerminalView {
         self.link = link;
         // Une relance en route est partie avec l'ancien lien : Entrée la redemandera.
         self.relaunching = false;
+        // Sans lien, le bandeau « reconnexion » vient de l'absence de lien ; avec, il part.
+        self.reattaching = false;
         if attached {
             self.sent = None;
             self.schedule_resize(cx);
@@ -234,6 +240,11 @@ impl TerminalView {
 
     pub fn is_linked(&self) -> bool {
         self.link.is_some()
+    }
+
+    /// Relance demandée, pas encore aboutie : le lien attend déjà le shell.
+    pub fn is_relaunching(&self) -> bool {
+        self.relaunching
     }
 
     /// Grille de la vue : mesurée, sinon celle de l'écran reçu.
@@ -402,6 +413,7 @@ impl TerminalView {
                 self.model.exited = exited;
                 self.line_cache.clear();
                 self.selection = None;
+                self.reattaching = false;
             }
             Inbound::Update(TerminalUpdate::Frame(f)) => {
                 // OSC 4/10/11 : les lignes inchangées se résolvent à nouveau.
@@ -425,7 +437,10 @@ impl TerminalView {
                 }
                 self.copy_more(cx);
             }
-            Inbound::Reattaching => tracing::debug!("{} : réattache", self.terminal_id),
+            Inbound::Reattaching => {
+                tracing::debug!("{} : réattache", self.terminal_id);
+                self.reattaching = true;
+            }
             Inbound::Forgotten => {
                 tracing::info!("{} : oublié du démon", self.terminal_id);
                 cx.emit(TerminalEvent::Forgotten);
@@ -963,16 +978,34 @@ impl Render for TerminalView {
                         .on_click(cx.listener(|v, _, _, cx| v.relaunch(cx))),
                 )
         });
+        // Par-dessus l'écran, sans prendre de place : la grille (et la taille envoyée au retour du
+        // lien) ne change pas.
+        let reconnecting = (self.link.is_none() || self.reattaching).then(|| {
+            div()
+                .debug_selector(|| "reconnect-banner".into())
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .px_2()
+                .py_1()
+                .text_sm()
+                .bg(cx.theme().muted)
+                .text_color(cx.theme().muted_foreground)
+                .child("Reconnexion…")
+        });
         div()
             .key_context("Terminal")
             .track_focus(&self.focus_handle)
             .capture_any_mouse_down(cx.listener(Self::click_focus))
             .on_key_down(cx.listener(Self::key_down))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .child(TerminalElement::new(cx.entity()))
             .children(banner)
+            .children(reconnecting)
     }
 }
 
@@ -1567,6 +1600,30 @@ mod tests {
         s.cx.simulate_click(button, gpui::Modifiers::default());
         frame(s.cx);
         assert_eq!(s.sent(), vec![Outbound::Relaunch]);
+    }
+
+    /// Bandeau « reconnexion » : lien perdu (connexion au démon fermée) ou flux en réattache ;
+    /// retiré au retour du lien ou à l'instantané neuf. Posé par-dessus l'écran : la grille ne
+    /// change pas.
+    #[gpui::test]
+    fn reconnect_banner_follows_link(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let banner = |s: &mut Setup| s.cx.debug_bounds("reconnect-banner").is_some();
+        assert!(!banner(&mut s));
+        let grid = s.view.read_with(s.cx, |v, _| v.grid_size());
+        s.view.update(s.cx, |v, cx| v.relink(None, cx));
+        frame(s.cx);
+        assert!(banner(&mut s), "connexion perdue");
+        assert_eq!(s.view.read_with(s.cx, |v, _| v.grid_size()), grid);
+        let (link, _out, inbound) = test_link();
+        s.inbound = inbound;
+        s.view.update(s.cx, |v, cx| v.relink(Some(link), cx));
+        frame(s.cx);
+        assert!(!banner(&mut s), "lien revenu");
+        s.feed(Inbound::Reattaching);
+        assert!(banner(&mut s), "flux en réattache");
+        s.feed(Inbound::Update(TerminalUpdate::Snapshot(Box::default())));
+        assert!(!banner(&mut s), "instantané neuf");
     }
 
     /// Shell jamais lancé à l'ouverture : bandeau avec la raison, Entrée relance ; le démon le

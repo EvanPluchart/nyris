@@ -17,7 +17,7 @@ use gpui_kit::component::{
 };
 use nyris_protocol::v1;
 use nyris_runtime::Paths;
-use nyris_runtime::client::{ClientError, Connection};
+use nyris_runtime::client::{ClientError, ClosedReason, Connection};
 use nyris_runtime::layout::Axis;
 use tokio::sync::broadcast;
 use tokio::time::timeout;
@@ -42,6 +42,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// démon envers le pty-host).
 const RECONNECT_EVERY: Duration = Duration::from_millis(500);
 const RECONNECT_MAX: Duration = Duration::from_secs(10);
+/// Connexion restée ouverte ce temps : le délai repart de 500 ms. Un démon qui tombe juste après la
+/// poignée de main ne fait pas boucler les essais toutes les 500 ms.
+const RECONNECT_STABLE: Duration = Duration::from_secs(10);
 
 /// Délai avant le prochain essai de reconnexion, `prev` étant celui du précédent.
 fn next_delay(prev: Option<Duration>) -> Duration {
@@ -95,8 +98,10 @@ pub struct Shell {
     reconnect: Task<()>,
     /// Connexion perdue sans arrêt annoncé : chaque essai en échec en programme un autre.
     reconnecting: bool,
-    /// Délai du dernier essai programmé ; `None` après une connexion réussie ou « Réessayer ».
+    /// Délai du dernier essai programmé ; `None` après 10 s de connexion ou « Réessayer ».
     delay: Option<Duration>,
+    /// Remet `delay` à zéro après 10 s de connexion ; annulé à la fermeture.
+    stable: Task<()>,
     /// Racine (contexte `Workspace`), qui porte les actions de la fenêtre.
     focus_handle: FocusHandle,
     /// Une par région, dans l'ordre de `Region::ALL`.
@@ -147,6 +152,7 @@ impl Shell {
             reconnect: Task::ready(()),
             reconnecting: false,
             delay: None,
+            stable: Task::ready(()),
             focus_handle,
             regions: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             sidebar_open: true,
@@ -225,11 +231,17 @@ impl Shell {
         self.connect(window, cx);
     }
 
-    /// Prochain essai dans un délai doublé à chaque échec (minuteur GPUI).
-    fn schedule_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Prochain essai dans un délai doublé à chaque échec (minuteur GPUI) ; `error` : la cause,
+    /// affichée.
+    fn schedule_reconnect(
+        &mut self,
+        error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let delay = next_delay(self.delay);
         self.delay = Some(delay);
-        self.daemon = DaemonState::Retrying(delay);
+        self.daemon = DaemonState::Retrying { delay, error };
         cx.notify();
         self.reconnect = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(delay).await;
@@ -242,7 +254,7 @@ impl Shell {
     /// arrêt annoncé, l'échec reste affiché avec « Réessayer ».
     fn failed(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.reconnecting {
-            self.schedule_reconnect(window, cx);
+            self.schedule_reconnect(Some(error), window, cx);
         } else {
             self.daemon = DaemonState::Failed(error);
             cx.notify();
@@ -275,8 +287,11 @@ impl Shell {
                     tracing::info!(pid = status.pid, "connecté au démon");
                     this.update(cx, |shell, cx| {
                         shell.reconnecting = false;
-                        shell.delay = None;
                         shell.daemon = DaemonState::Connected(status);
+                        shell.stable = cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(RECONNECT_STABLE).await;
+                            this.update(cx, |shell, _| shell.delay = None).ok();
+                        });
                         cx.notify();
                     })
                     .ok();
@@ -365,14 +380,14 @@ impl Shell {
         let tokens = nyris_ui::tokens(cx);
         let dot = match self.daemon {
             DaemonState::Connected(_) => tokens.daemon_ok,
-            DaemonState::Stopped | DaemonState::Failed(_) | DaemonState::Retrying(_) => {
+            DaemonState::Stopped | DaemonState::Failed(_) | DaemonState::Retrying { .. } => {
                 tokens.daemon_down
             }
             DaemonState::Connecting => cx.theme().muted_foreground,
         };
         let retry = matches!(
             self.daemon,
-            DaemonState::Stopped | DaemonState::Failed(_) | DaemonState::Retrying(_)
+            DaemonState::Stopped | DaemonState::Failed(_) | DaemonState::Retrying { .. }
         );
         StatusBar::new()
             .h(px(24.))
@@ -453,21 +468,27 @@ async fn run_connection(
             load.await;
         }
     }
-    let reconnect = match watch.await {
+    let (reconnect, error) = match watch.await {
         Ok(reason) => {
             tracing::info!("connexion au démon fermée ({reason:?})");
-            reconnects_after(&reason)
+            let reconnect = reconnects_after(&reason);
+            let error = match reason {
+                ClosedReason::Error(e) => Some(e),
+                _ => None,
+            };
+            (reconnect, error)
         }
         Err(e) => {
             tracing::error!("tâche de surveillance de la connexion : {e}");
-            true
+            (true, Some(e.to_string()))
         }
     };
     this.update_in(cx, |shell, window, cx| {
         shell.workspace.update(cx, |ws, cx| ws.disconnected(cx));
+        shell.stable = Task::ready(());
         shell.reconnecting = reconnect;
         if reconnect {
-            shell.schedule_reconnect(window, cx);
+            shell.schedule_reconnect(error, window, cx);
         } else {
             shell.daemon = DaemonState::Stopped;
             cx.notify();
@@ -1382,44 +1403,98 @@ mod daemon_tests {
         }
     }
 
+    /// Attend `cond` sur la fenêtre, E/S réelles, sans avancer l'horloge.
+    fn until(
+        cx: &mut VisualTestContext,
+        what: &str,
+        cond: impl Fn(&mut VisualTestContext) -> bool,
+    ) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            cx.run_until_parked();
+            if cond(cx) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "jamais : {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn connected(s: &DaemonState) -> bool {
         matches!(s, DaemonState::Connected(_))
     }
 
-    /// Démon tué : nouvel essai après 500 ms, puis 1 s s'il échoue ; relancé, la coquille se
-    /// reconnecte sans clic, et l'espace de travail avec elle.
+    /// Nouvel essai programmé dans `ms`.
+    fn retrying(ms: u64) -> impl Fn(&DaemonState) -> bool {
+        move |s| matches!(s, DaemonState::Retrying { delay, .. } if *delay == Duration::from_millis(ms))
+    }
+
+    /// Démon tué : nouvel essai après 500 ms, puis 1 s s'il échoue, la cause affichée ; relancé,
+    /// la coquille se reconnecte sans clic, et l'espace de travail avec elle.
     #[gpui::test]
     fn closed_connection_reconnects_without_click(cx: &mut TestAppContext) {
         let Some((mut daemon, shell, cx)) = open(cx) else {
             return;
         };
         wait(&shell, cx, "connecté", connected);
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        // Premier terminal créé avant la coupure : sinon l'espace reste vide (état vide) à bon droit.
+        until(cx, "premier panneau", |cx| {
+            !ws.read_with(cx, |ws, _| ws.is_empty())
+        });
         daemon.stop_daemon();
-        let retrying =
-            |ms| move |s: &DaemonState| *s == DaemonState::Retrying(Duration::from_millis(ms));
         wait(&shell, cx, "nouvel essai dans 500 ms", retrying(500));
-        // Démon toujours absent : l'essai échoue, le suivant attend deux fois plus.
+        // Démon toujours absent : l'essai échoue, le suivant attend deux fois plus, la cause
+        // (connexion refusée, démon absent) n'est pas masquée.
         cx.executor().advance_clock(Duration::from_millis(500));
         wait(&shell, cx, "nouvel essai dans 1 s", retrying(1000));
+        assert!(
+            matches!(
+                state(&shell, cx),
+                DaemonState::Retrying { error: Some(_), .. }
+            ),
+            "{:?}",
+            state(&shell, cx)
+        );
         let rt = cx.update(|_, cx| Tokio::handle(cx));
         rt.block_on(daemon.start_daemon());
         cx.executor().advance_clock(Duration::from_secs(1));
         wait(&shell, cx, "reconnecté", connected);
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
-        let deadline = Instant::now() + WAIT;
-        while ws.read_with(cx, |ws, _| ws.is_empty()) {
-            assert!(
-                Instant::now() < deadline,
-                "espace de travail jamais rouvert"
-            );
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        until(cx, "panneau rattaché", |cx| {
+            ws.read_with(cx, |ws, cx| {
+                !ws.is_empty() && ws.active_view().is_some_and(|v| v.read(cx).is_linked())
+            })
+        });
+    }
+
+    /// Démon qui tombe juste après la poignée de main : le délai continue de doubler. Il ne repart
+    /// de 500 ms qu'après 10 s de connexion.
+    #[gpui::test]
+    fn quick_crash_keeps_backoff(cx: &mut TestAppContext) {
+        let Some((mut daemon, shell, cx)) = open(cx) else {
+            return;
+        };
+        let rt = cx.update(|_, cx| Tokio::handle(cx));
+        wait(&shell, cx, "connecté", connected);
+        daemon.stop_daemon();
+        wait(&shell, cx, "nouvel essai dans 500 ms", retrying(500));
+        rt.block_on(daemon.start_daemon());
+        cx.executor().advance_clock(Duration::from_millis(500));
+        wait(&shell, cx, "reconnecté", connected);
+        daemon.stop_daemon();
+        wait(&shell, cx, "délai doublé, pas remis à zéro", retrying(1000));
+        rt.block_on(daemon.start_daemon());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        wait(&shell, cx, "reconnecté", connected);
+        cx.executor().advance_clock(RECONNECT_STABLE);
+        cx.run_until_parked();
         assert_eq!(
             shell.read_with(cx, |s, _| s.delay),
             None,
-            "délai remis à zéro"
+            "10 s de connexion"
         );
+        daemon.stop_daemon();
+        wait(&shell, cx, "délai reparti de 500 ms", retrying(500));
     }
 
     /// Arrêt annoncé (`nyris daemon stop`) : « Démon arrêté », aucun nouvel essai, même longtemps

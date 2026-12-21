@@ -376,9 +376,14 @@ fn classify(r: Result<(), ClientError>) -> SendResult {
         Err(ClientError::Daemon(e)) if e.code == "busy" || e.code == "starting" => SendResult::Busy,
         Err(ClientError::Daemon(e)) if e.code == "exited" => SendResult::Exited,
         Err(ClientError::Daemon(e)) if e.code == "not_found" => SendResult::Gone,
-        // Toute autre erreur (validation, effacement refusé, connexion perdue) : cette requête seule.
+        // Toute autre erreur (validation, effacement refusé) : cette requête seule.
+        Err(ClientError::Daemon(e)) => {
+            tracing::warn!("requête refusée : {} ({})", e.message, e.code);
+            SendResult::Failed
+        }
+        // Connexion perdue : la coquille le journalise une fois ; la file qui se vide, en détail.
         Err(e) => {
-            tracing::warn!("requête refusée : {e}");
+            tracing::debug!("requête perdue avec la connexion : {e}");
             SendResult::Failed
         }
     }

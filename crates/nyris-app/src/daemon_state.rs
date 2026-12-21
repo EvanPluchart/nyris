@@ -9,8 +9,12 @@ use nyris_runtime::client::ClosedReason;
 pub enum DaemonState {
     Connecting,
     Connected(v1::Status),
-    /// Connexion perdue sans arrêt annoncé : nouvel essai automatique après ce délai.
-    Retrying(Duration),
+    /// Connexion perdue sans arrêt annoncé : nouvel essai automatique après `delay` ; `error` : la
+    /// dernière erreur de connexion (binaire introuvable, refus…), montrée avec.
+    Retrying {
+        delay: Duration,
+        error: Option<String>,
+    },
     /// Arrêt annoncé (`nyris daemon stop`) : aucun nouvel essai sans « Réessayer ».
     Stopped,
     Failed(String),
@@ -31,10 +35,16 @@ pub fn status_label(client_version: &str, state: &DaemonState) -> String {
             }
             label
         }
-        DaemonState::Retrying(delay) => format!(
-            "Démon injoignable — nouvel essai dans {} s",
-            delay.as_millis().div_ceil(1000)
-        ),
+        DaemonState::Retrying { delay, error } => {
+            let mut label = format!(
+                "Démon injoignable — nouvel essai dans {} s",
+                delay.as_millis().div_ceil(1000)
+            );
+            if let Some(error) = error {
+                label.push_str(&format!(" · {error}"));
+            }
+            label
+        }
         DaemonState::Stopped => "Démon arrêté".into(),
         DaemonState::Failed(error) => format!("Échec de la connexion : {error}"),
     }
@@ -128,9 +138,28 @@ mod tests {
 
     #[test]
     fn label_retrying() {
-        let label = |ms| status_label("0.0.1", &DaemonState::Retrying(Duration::from_millis(ms)));
-        assert_eq!(label(500), "Démon injoignable — nouvel essai dans 1 s");
-        assert_eq!(label(10_000), "Démon injoignable — nouvel essai dans 10 s");
+        let label = |ms, error: Option<&str>| {
+            status_label(
+                "0.0.1",
+                &DaemonState::Retrying {
+                    delay: Duration::from_millis(ms),
+                    error: error.map(Into::into),
+                },
+            )
+        };
+        assert_eq!(
+            label(500, None),
+            "Démon injoignable — nouvel essai dans 1 s"
+        );
+        assert_eq!(
+            label(10_000, None),
+            "Démon injoignable — nouvel essai dans 10 s"
+        );
+        // L'erreur n'est pas masquée : binaire introuvable, connexion refusée…
+        assert_eq!(
+            label(2000, Some("binaire introuvable : /x")),
+            "Démon injoignable — nouvel essai dans 2 s · binaire introuvable : /x"
+        );
     }
 
     /// Un démon tué peut se terminer en ECONNRESET (`Error`) plutôt qu'en EOF : nouvel essai dans
