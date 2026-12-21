@@ -1095,3 +1095,55 @@ async fn cmd_script_runs() {
         }
     }
 }
+
+/// `PSEUDOCONSOLE_INHERIT_CURSOR` : ConPTY demande la position du curseur (`ESC[6n`) et l'attend. Un
+/// `Resize` reçu avant la réponse est servi sans attendre conhost (sinon la connexion entière, et avec
+/// elle la réponse qui la suit, resterait bloquée) ; la réponse débloque ensuite le shell.
+#[cfg(windows)]
+#[tokio::test]
+async fn resize_before_cursor_answer_never_blocks() {
+    let host = Host::start(None);
+    let mut client = host.connect().await;
+    let spawn = Spawn {
+        pty_id: "c".into(),
+        argv: vec!["cmd".into(), "/d".into()],
+        cwd: String::new(),
+        env: vec![],
+        cols: 80,
+        rows: 24,
+        inherit_cursor: true,
+    };
+    match client.request(Method::Spawn(spawn)).await {
+        host_response::Result::Spawned(_) => {}
+        other => panic!("SpawnOk attendu : {other:?}"),
+    }
+    let (out, exit) = client
+        .read_from("c", 0, true, |o| contains(o, "\x1b[6n"))
+        .await;
+    assert!(exit.is_none(), "{:?}", String::from_utf8_lossy(&out));
+
+    let resize = Resize {
+        pty_id: "c".into(),
+        cols: 100,
+        rows: 30,
+    };
+    let result = timeout(
+        Duration::from_secs(2),
+        client.request(Method::Resize(resize)),
+    )
+    .await
+    .expect("Resize bloqué par la requête de curseur sans réponse");
+    assert!(
+        matches!(result, host_response::Result::Done(_)),
+        "{result:?}"
+    );
+
+    client.write("c", b"\x1b[1;1R").await;
+    // `o^k` : seule la sortie de `echo` contient `ok`, pas l'écho de la frappe.
+    client.write("c", &line("echo o^k")).await;
+    let from = out.len() as u64;
+    let (more, exit) = client
+        .read_from("c", from, true, |o| contains(o, "ok"))
+        .await;
+    assert!(exit.is_none(), "{:?}", String::from_utf8_lossy(&more));
+}

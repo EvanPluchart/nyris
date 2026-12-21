@@ -1091,7 +1091,7 @@ async fn missing_shell_notice_survives_restart() {
 /// reprend le curseur (sa requête `ESC[6n` reçoit la réponse de l'émulateur du démon) au lieu d'effacer
 /// l'écran : l'historique et le séparateur restent sur les rangées visibles (un effacement les pousserait
 /// dans l'historique), l'invite du shell relancé vient après. Puis un redimensionnement et une commande :
-/// le pseudo-console répond toujours.
+/// le pseudo-console répond toujours, l'historique est toujours là.
 #[cfg(windows)]
 #[tokio::test]
 async fn reborn_keeps_screen_with_inherit_cursor() {
@@ -1135,9 +1135,16 @@ async fn reborn_keeps_screen_with_inherit_cursor() {
 
     conn.terminal_resize(&id, 100, 24).await.unwrap();
     conn.terminal_input(&id, &line("echo apres")).await.unwrap();
-    until(&conn, &id, "commande après la relance", |l| {
+    let after = until(&conn, &id, "commande après la relance", |l| {
         has(l, "apres")
     })
     .await;
+    // Historique compris : un ConPTY qui repeint son tampon vide au redimensionnement peut sortir ces
+    // lignes de l'écran visible (vérification manuelle), jamais les perdre.
+    let after = lines(&after);
+    assert!(
+        has(&after, "historique") && after.iter().any(|l| l.starts_with(SEPARATOR)),
+        "historique perdu après le redimensionnement : {after:#?}"
+    );
     conn.terminal_kill(&id).await.unwrap();
 }

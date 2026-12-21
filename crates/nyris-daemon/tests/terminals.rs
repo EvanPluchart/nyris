@@ -1572,3 +1572,89 @@ async fn configured_shell_runs_with_args() {
     view.until_line("nyris-42").await;
     conn.terminal_kill(&id).await.unwrap();
 }
+
+/// Fins de ligne de ConPTY, à 80 colonnes, `join_crlf_at_margin` actif (tout terminal Windows) : ce que
+/// le vrai pseudo-console envoie décide si le recollage reste. Un échec imprime l'écran (lignes logiques,
+/// puis chaque rangée avec son drapeau de repli).
+#[cfg(windows)]
+mod conpty_lines {
+    use nyris_protocol::term::logical_lines;
+
+    use super::*;
+
+    /// Historique puis écran du premier instantané servi.
+    async fn rows(conn: &Connection, id: &str) -> Vec<v1::Row> {
+        let mut stream = conn.terminal_attach(id, 0, 0).await.unwrap();
+        let Some(TerminalUpdate::Snapshot(s)) = timeout(WAIT, stream.next()).await.unwrap() else {
+            panic!("instantané attendu");
+        };
+        let grid = s.primary.unwrap_or_default();
+        grid.scrollback.into_iter().rev().chain(grid.rows).collect()
+    }
+
+    /// Attend que les lignes logiques satisfassent `done` ; sinon échoue en montrant l'écran.
+    async fn until_lines(
+        conn: &Connection,
+        id: &str,
+        what: &str,
+        done: impl Fn(&[String]) -> bool,
+    ) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let rows = rows(conn, id).await;
+            let lines = logical_lines(&rows, 80);
+            if done(&lines) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let raw: Vec<String> = rows
+                    .iter()
+                    .map(|r| format!("{} {:?}", if r.wrapped { "~" } else { "|" }, row_text(r)))
+                    .collect();
+                panic!(
+                    "{what} : pas vu en {WAIT:?}\nlignes logiques : {lines:#?}\nrangées (~ repliée) : {raw:#?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Une ligne de 200 caractères, repliée par ConPTY, revient en une seule ligne logique.
+    #[tokio::test]
+    async fn long_line_is_one_logical_line() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let long = "x".repeat(200);
+        conn.terminal_input(&id, &line(&format!("echo {long}")))
+            .await
+            .unwrap();
+        until_lines(&conn, &id, "ligne de 200 caractères entière", |l| {
+            l.contains(&long)
+        })
+        .await;
+        conn.terminal_kill(&id).await.unwrap();
+    }
+
+    /// Une ligne d'exactement 80 caractères suivie d'une vraie fin de ligne reste coupée de la suivante.
+    #[tokio::test]
+    async fn full_width_line_then_newline_stays_two_lines() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let id = conn.terminal_create(shell()).await.unwrap();
+        ready(&conn, &id).await;
+        let full = "y".repeat(80);
+        conn.terminal_input(&id, &line(&format!("echo {full}& echo b")))
+            .await
+            .unwrap();
+        until_lines(
+            &conn,
+            &id,
+            "80 caractères puis « b », deux lignes",
+            |l| l.windows(2).any(|w| w[0] == full && w[1] == "b"),
+        )
+        .await;
+        conn.terminal_kill(&id).await.unwrap();
+    }
+}

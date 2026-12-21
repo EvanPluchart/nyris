@@ -458,6 +458,7 @@ mod windows {
     use std::os::windows::io::OwnedHandle;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+    use std::time::Duration;
 
     use nyris_protocol::v1;
 
@@ -471,10 +472,18 @@ mod windows {
 
     /// Code de sortie d'un enfant terminé par `Kill` (Windows n'a pas de signaux).
     const KILLED_EXIT_CODE: u32 = 1;
+    /// Attente au plus d'un redimensionnement par le serveur (voir [`Session::resize`]).
+    const RESIZE_WAIT: Duration = Duration::from_millis(100);
+
+    /// Taille demandée, et où dire le résultat de `ResizePseudoConsole`.
+    type ResizeRequest = ((u16, u16), mpsc::Sender<Result<(), String>>);
+    type Master = Arc<Mutex<Option<ConPtyMaster>>>;
 
     pub struct Pty {
         /// `None` une fois le pseudo-console fermé par le thread d'attente.
-        master: Mutex<Option<ConPtyMaster>>,
+        master: Master,
+        /// Vers le thread qui redimensionne le pseudo-console.
+        resize: mpsc::Sender<ResizeRequest>,
         process: OwnedHandle,
         /// Job de l'enfant et de ses descendants, tués à sa fermeture (mort de l'hôte) tant que
         /// l'enfant vit, relâché ensuite (`release_job`).
@@ -531,6 +540,8 @@ mod windows {
             inherit_cursor: spawn.inherit_cursor,
         })
         .map_err(|e| err("spawn_failed", format!("'{file}' : {e}")))?;
+        let (resize, resizes) = mpsc::channel();
+        let master: Master = Arc::new(Mutex::new(Some(spawned.master)));
 
         let (input, rx) = mpsc::channel();
         let queued = Arc::new(AtomicUsize::new(0));
@@ -548,7 +559,8 @@ mod windows {
             }),
             resume: Condvar::new(),
             pty: Pty {
-                master: Mutex::new(Some(spawned.master)),
+                master: master.clone(),
+                resize,
                 process: spawned.process,
                 job: spawned.job,
                 input,
@@ -563,6 +575,12 @@ mod windows {
         let started = std::thread::Builder::new()
             .name(format!("pty-w-{id}"))
             .spawn(move || write_loop(writer, rx, queued))
+            .and_then(|_| {
+                let id = id.clone();
+                std::thread::Builder::new()
+                    .name(format!("pty-z-{id}"))
+                    .spawn(move || resize_loop(&id, &master, resizes))
+            })
             .and_then(|_| {
                 let session = session.clone();
                 std::thread::Builder::new()
@@ -591,22 +609,26 @@ mod windows {
     }
 
     impl Session {
+        /// `ResizePseudoConsole` part sur le thread du PTY (`resize_loop`), jamais sur celui du
+        /// serveur : il peut attendre conhost (requête de curseur sans réponse encore, avec
+        /// `PSEUDOCONSOLE_INHERIT_CURSOR` ; sortie bloquée au plafond). Le serveur l'attend au plus
+        /// `RESIZE_WAIT` : d'ordinaire la taille est posée avant la réponse, donc avant les frappes
+        /// qui suivent ; sinon `Done` part quand même, la connexion continue (la réponse au curseur
+        /// passe) et le thread finit plus tard, la dernière taille gagnant.
         pub fn resize(&self, cols: u32, rows: u32) -> Result<(), v1::Err> {
             let (cols, rows) = dims(cols, rows)?;
-            // Pseudo-console déjà fermé (enfant sorti) : rien à faire.
-            // ponytail: si la lectrice est suspendue au plafond, conhost est
-            // bloqué sur le tube de sortie ; `ResizePseudoConsole` pourrait
-            // alors attendre (cas rare, non observé), et avec lui le thread
-            // du serveur qui reçoit les accusés. Passer l'appel sur un thread
-            // à part si cela se produit.
-            if let Some(master) = &*self.pty.master() {
-                master
-                    .resize(cols, rows)
-                    .map_err(|e| err("io", e.to_string()))?;
+            {
+                let mut state = self.state();
+                (state.cols, state.rows) = (cols, rows);
             }
-            let mut state = self.state();
-            (state.cols, state.rows) = (cols, rows);
-            Ok(())
+            let (done, result) = mpsc::channel();
+            // Le thread vit autant que `self.pty` : l'envoi n'échoue pas.
+            let _ = self.pty.resize.send(((cols, rows), done));
+            match result.recv_timeout(RESIZE_WAIT) {
+                Ok(Err(e)) => Err(err("io", e)),
+                // Posée, dépassée par une taille plus récente, ou encore en cours.
+                _ => Ok(()),
+            }
         }
 
         /// Termine l'enfant (code 1) quel que soit `signal` ; `tree` : tout son job, descendants
@@ -651,6 +673,30 @@ mod windows {
             let master = self.pty.master().take();
             drop(master);
             Some(code)
+        }
+    }
+
+    /// Applique les tailles demandées, la dernière seulement si plusieurs attendent (les demandes
+    /// dépassées répondent aussitôt : leur expéditeur est lâché). Sous le verrou du pseudo-console :
+    /// `wait_child` ne le ferme jamais pendant un `ResizePseudoConsole` ; si celui-ci attend conhost,
+    /// seule la fermeture de ce PTY attend avec lui. Fin quand la session est lâchée.
+    fn resize_loop(id: &str, master: &Master, resizes: mpsc::Receiver<ResizeRequest>) {
+        while let Ok(mut next) = resizes.recv() {
+            while let Ok(newer) = resizes.try_recv() {
+                next = newer;
+            }
+            let ((cols, rows), done) = next;
+            let master = master.lock().unwrap_or_else(|e| e.into_inner());
+            // Pseudo-console déjà fermé (enfant sorti) : rien à faire.
+            let result = match &*master {
+                Some(master) => master.resize(cols, rows).map_err(|e| e.to_string()),
+                None => Ok(()),
+            };
+            drop(master);
+            if let Err(e) = &result {
+                tracing::warn!(pty_id = id, error = e, "pseudo-console non redimensionné");
+            }
+            let _ = done.send(result);
         }
     }
 

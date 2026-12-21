@@ -126,6 +126,8 @@ saut de ligne qui suit (LF, VT, FF), curseur toujours sur cette ligne en colonne
 cellule `WRAPLINE` avant de descendre ou de faire défiler, comme un retour automatique. Tout autre `\r`, ou
 tout saut de ligne, efface la note ; ailleurs, `\r\n` reste une coupure dure. La note n'est pas dans
 l'instantané : un point de reprise pris entre le `\r` et le `\n` restaure une coupure dure (une ligne).
+Limite connue : la note survit aux déplacements et défilements entre le `\r` et le `\n` (CUP revenu en
+colonne 0 de la même ligne, `CSI S`/`CSI T`, changement d'écran) ; ConPTY n'émet pas ces suites-là.
 
 Montée de version : recopier la nouvelle version publiée, réappliquer ces lignes (`grep nyris-patch`),
 changer l'épinglage `=0.26.0` du `Cargo.toml` racine, puis `cargo test -p nyris-term`.
