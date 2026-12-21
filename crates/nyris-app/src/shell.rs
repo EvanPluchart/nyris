@@ -41,6 +41,9 @@ use crate::regions::Region;
 use crate::terminal::view::offline_hint;
 use crate::workspace::{Emptied, Workspace};
 
+/// Hauteur de la barre d'état (le terminal flottant ne la couvre jamais).
+pub(crate) const STATUS_BAR_HEIGHT: f32 = 24.;
+
 /// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Reconnexion automatique : premier essai après 500 ms, délai doublé jusqu'à 10 s (valeurs du
@@ -145,7 +148,7 @@ impl Shell {
         let observe = cx.observe_in(&workspace, window, |shell, ws, window, cx| {
             let empty = ws.read(cx).is_empty();
             let elsewhere = window.has_active_dialog(cx)
-                || shell.floating_ws(cx).read(cx).contains_focus(window, cx)
+                || shell.floating.read(cx).contains_focus(window, cx)
                 || [Region::Sidebar, Region::StatusBar]
                     .into_iter()
                     .any(|r| shell.region(r).contains_focused(window, cx));
@@ -253,12 +256,18 @@ impl Shell {
     }
 
     /// F6 / Maj-F6 : région suivante ou précédente, en sautant la barre de gauche masquée. Hors
-    /// de toute région (focus sur la racine), on part du bout.
+    /// de toute région (focus sur la racine), on part du bout. Terminal flottant montré : il tient
+    /// lieu de zone principale, qu'il couvre.
     fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let step = |r: Region| if forward { r.next() } else { r.prev() };
-        let current = Region::ALL
-            .into_iter()
-            .find(|r| self.region(*r).contains_focused(window, cx));
+        let floating = self.floating.read(cx);
+        let current = if floating.visible && floating.contains_focus(window, cx) {
+            Some(Region::Main)
+        } else {
+            Region::ALL
+                .into_iter()
+                .find(|r| self.region(*r).contains_focused(window, cx))
+        };
         let mut target = match current {
             Some(region) => step(region),
             None if forward => Region::Sidebar,
@@ -275,8 +284,13 @@ impl Shell {
         cx.notify();
     }
 
-    /// La zone principale, c'est le panneau actif s'il y en a un.
+    /// La zone principale, c'est le panneau actif s'il y en a un ; jamais sous le terminal flottant
+    /// montré : c'est lui qui prend le focus.
     fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.floating.read(cx).visible {
+            self.floating.update(cx, |f, cx| f.focus(window, cx));
+            return;
+        }
         if !self
             .workspace
             .update(cx, |ws, cx| ws.focus_active(window, cx))
@@ -295,10 +309,14 @@ impl Shell {
     }
 
     /// « Réessayer » (bouton ou action) : le bouton quitte l'arbre une fois cliqué, et le focus
-    /// avec lui ; on le rend à la racine pour que les actions (palette…) restent accessibles. Essai
-    /// tout de suite, délai remis à 500 ms.
+    /// avec lui ; on le rend à la racine pour que les actions (palette…) restent accessibles, ou
+    /// au terminal flottant montré. Essai tout de suite, délai remis à 500 ms.
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle, cx);
+        if self.floating.read(cx).visible {
+            self.floating.update(cx, |f, cx| f.focus(window, cx));
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
         self.reconnect = Task::ready(());
         self.delay = None;
         self.connect(true, window, cx);
@@ -462,7 +480,8 @@ impl Shell {
 
     /// Connexion faite : la principale et le flottant s'y rattachent ; le flottant seulement si le
     /// démon connaît les dispositions nommées, sinon il se cache (un ancien démon écrirait la
-    /// principale à sa place).
+    /// principale à sa place). `focus` va au flottant s'il est montré, jamais à la principale qu'il
+    /// couvre.
     fn connected(
         &mut self,
         conn: Arc<Connection>,
@@ -470,13 +489,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Task<()>> {
-        let mut loads = vec![
-            self.workspace
-                .update(cx, |ws, cx| ws.connected(conn.clone(), focus, window, cx)),
-        ];
+        let shown = self.floating.read(cx).visible;
+        let mut loads = vec![self.workspace.update(cx, |ws, cx| {
+            ws.connected(conn.clone(), focus && !shown, window, cx)
+        })];
         let floating = self.floating_ws(cx);
         if conn.supports(nyris_protocol::CAP_LAYOUT_NAMED) {
-            loads.push(floating.update(cx, |ws, cx| ws.connected(conn, false, window, cx)));
+            loads
+                .push(floating.update(cx, |ws, cx| ws.connected(conn, focus && shown, window, cx)));
         } else {
             self.hide_floating(window, cx);
             floating.update(cx, |ws, cx| ws.disconnected(cx));
@@ -498,7 +518,7 @@ impl Shell {
             DaemonState::Stopped | DaemonState::Failed(_) | DaemonState::Retrying { .. }
         );
         StatusBar::new()
-            .h(px(24.))
+            .h(px(STATUS_BAR_HEIGHT))
             .py_0()
             .left(
                 h_flex()
@@ -1711,6 +1731,121 @@ mod tests {
         assert!(cx.debug_bounds("floating-terminal").is_none());
         cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1, "un avis"));
         assert!(inputs(&mut ends).is_empty(), "rien au shell");
+    }
+
+    /// Connexion à un faux démon qui annonce `capabilities` (et son dossier, à garder).
+    fn fake_conn(
+        cx: &mut TestAppContext,
+        capabilities: &[&str],
+    ) -> (Arc<Connection>, tempfile::TempDir) {
+        cx.update(crate::gpui_tokio::init);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let conn = cx.update(|cx| Tokio::handle(cx)).block_on(
+            crate::workspace::close_tests::fake_daemon_with(
+                paths,
+                Default::default(),
+                capabilities,
+            ),
+        );
+        (Arc::new(conn), dir)
+    }
+
+    /// ⌘⌥A depuis un terminal de la principale : le focus passe tout de suite au panneau flottant,
+    /// avant que ses terminaux ne soient lus (ce faux démon ne les donne jamais). La frappe qui suit
+    /// n'atteint pas le shell caché dessous.
+    #[gpui::test]
+    fn show_focuses_panel_before_load(cx: &mut TestAppContext) {
+        let (conn, _dir) = fake_conn(cx, &["mux.v1", nyris_protocol::CAP_LAYOUT_NAMED]);
+        let (shell, cx) = setup(cx, "[]");
+        let (main_view, mut ends) = offline_pane(&shell, &[], cx);
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let floating = shell.read_with(cx, |s, cx| s.floating_ws(cx));
+        main.update(cx, |ws, _| ws.set_connection(conn.clone()));
+        floating.update(cx, |ws, _| ws.set_connection(conn));
+        cx.simulate_keystrokes(floating_key());
+        cx.simulate_keystrokes("l s enter");
+        frame(cx);
+        assert!(shell.read_with(cx, |s, cx| s.floating.read(cx).visible));
+        assert!(floating.read_with(cx, |ws, _| ws.is_empty()), "rien de lu");
+        cx.update(|window, cx| {
+            assert!(!main_view.read(cx).focus_handle().is_focused(window));
+            assert!(window.focused(cx).is_some(), "focus quelque part");
+        });
+        assert!(inputs(&mut ends).is_empty(), "rien au shell caché");
+    }
+
+    /// Flottant montré : F6 s'y arrête à la place de la zone principale qu'il couvre (jamais sur un
+    /// panneau principal dessous), dans les deux sens ; « Réessayer » le laisse au flottant.
+    #[gpui::test]
+    fn f6_and_retry_reach_floating(cx: &mut TestAppContext) {
+        cx.update(crate::gpui_tokio::init);
+        let (shell, cx) = setup(cx, "[]");
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let two = nyris_runtime::layout::parse(
+            r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        cx.update(|window, cx| {
+            window.activate_window();
+            main.update(cx, |ws, cx| {
+                ws.show_offline(two, window, cx);
+            });
+        });
+        let (floating, _ends) = offline_floating(&shell, r#"{"terminal":"f","active":true}"#, cx);
+        let f = pane_view(&floating, cx);
+        let in_floating = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| f.read(cx).focus_handle().is_focused(window))
+        };
+        let in_main = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                main.read(cx)
+                    .active_view()
+                    .is_some_and(|v| v.read(cx).focus_handle().contains_focused(window, cx))
+                    || shell.read(cx).region(Region::Main).is_focused(window)
+            })
+        };
+        cx.update(|window, cx| floating.update(cx, |ws, cx| ws.focus_active(window, cx)));
+        frame(cx);
+        for (keys, expected) in [
+            ("f6", Some(Region::StatusBar)),
+            ("f6", Some(Region::Sidebar)),
+            ("f6", None),
+            ("shift-f6", Some(Region::Sidebar)),
+            ("shift-f6", Some(Region::StatusBar)),
+            ("shift-f6", None),
+        ] {
+            cx.simulate_keystrokes(keys);
+            frame(cx);
+            assert_eq!(focused_region(&shell, cx), expected, "après {keys}");
+            assert!(!in_main(cx), "après {keys} : focus sous le flottant");
+            if expected.is_none() {
+                assert!(in_floating(cx), "après {keys} : au flottant");
+            }
+        }
+        cx.dispatch_action(RetryDaemon);
+        frame(cx);
+        assert!(in_floating(cx), "« Réessayer » : focus gardé au flottant");
+        assert!(!in_main(cx));
+    }
+
+    /// Reconnexion à un démon sans dispositions nommées (rétrogradé) : le flottant se cache et ne
+    /// reçoit pas la connexion (rien ne lui ferait lire ni écrire la principale).
+    #[gpui::test]
+    fn old_daemon_reconnect_hides_floating(cx: &mut TestAppContext) {
+        let (conn, _dir) = fake_conn(cx, &["mux.v1"]);
+        let (shell, cx) = setup(cx, "[]");
+        let (floating, _ends) = offline_floating(&shell, r#"{"terminal":"f","active":true}"#, cx);
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.connected(conn, false, window, cx);
+            })
+        });
+        frame(cx);
+        assert!(!shell.read_with(cx, |s, cx| s.floating.read(cx).visible));
+        assert!(floating.read_with(cx, |ws, _| ws.connection().is_none()));
+        assert!(cx.debug_bounds("floating-terminal").is_none());
     }
 
     /// Police changée depuis la principale (et import appliqué, même chemin) : les panneaux du

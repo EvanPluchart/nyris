@@ -7,14 +7,14 @@
 //! (`definitions-core-1.ts`, `floatingTerminal.toggle`).
 
 use gpui::{
-    Bounds, Context, CursorStyle, DragMoveEvent, Empty, Entity, MouseButton, MouseDownEvent,
-    Pixels, Point, Render, Role, Size, Window, div, point, prelude::*, px, size,
+    App, Bounds, Context, CursorStyle, DragMoveEvent, Empty, Entity, FocusHandle, MouseButton,
+    MouseDownEvent, Pixels, Point, Render, Role, Size, Window, div, point, prelude::*, px, size,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, TITLE_BAR_HEIGHT, h_flex, v_flex};
 
 use crate::commands::ToggleFloatingTerminal;
-use crate::shell::pane_actions;
+use crate::shell::{STATUS_BAR_HEIGHT, pane_actions};
 use crate::workspace::Workspace;
 
 const DEFAULT_SIZE: (f32, f32) = (920., 560.);
@@ -26,9 +26,13 @@ const MAXIMIZED_MARGIN: f32 = 12.;
 const HEADER_HEIGHT: f32 = 28.;
 /// Coin de redimensionnement, en bas à droite.
 const GRIP: f32 = 12.;
+/// Bordure des régions F6 (`shell::region`), au-dessus et au-dessous de la barre d'état.
+const REGION_BORDERS: f32 = 4.;
 
 pub struct Floating {
     pub(crate) workspace: Entity<Workspace>,
+    /// Racine du panneau : focalisée dès qu'il paraît, avant que ses panneaux n'existent.
+    focus_handle: FocusHandle,
     pub(crate) visible: bool,
     maximized: bool,
     /// Déplacé ou redimensionné : ses bornes ; `None` : centré par défaut. Jamais enregistrées : un
@@ -61,6 +65,7 @@ impl Floating {
         });
         Self {
             workspace,
+            focus_handle: cx.focus_handle(),
             visible: false,
             maximized: false,
             placed: None,
@@ -68,10 +73,12 @@ impl Floating {
         }
     }
 
-    /// Montré : panneaux relus et rattachés, focus au panneau actif ; disposition vide, un terminal
-    /// neuf.
+    /// Montré : focus à sa racine tout de suite (la frappe ne va plus au shell qu'il couvre, ni
+    /// ailleurs), puis panneaux relus et rattachés, focus au panneau actif ; disposition vide, un
+    /// terminal neuf, qui prend le focus.
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = true;
+        window.focus(&self.focus_handle, cx);
         self.workspace
             .update(cx, |ws, cx| ws.unpark(window, cx))
             .detach();
@@ -84,6 +91,19 @@ impl Floating {
         self.grab = None;
         self.workspace.update(cx, |ws, cx| ws.park(cx));
         cx.notify();
+    }
+
+    /// Focus au panneau actif, sinon à la racine du flottant.
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        let ws = self.workspace.clone();
+        if !ws.update(cx, |ws, cx| ws.focus_active(window, cx)) {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    /// Le focus est dans le panneau : sa racine, un terminal ou un de leurs champs.
+    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.contains_focused(window, cx)
     }
 
     fn grabbed(&mut self, event: &MouseDownEvent, window: &mut Window, _: &mut Context<Self>) {
@@ -101,6 +121,7 @@ impl Floating {
             return;
         };
         let viewport = window.viewport_size();
+        let bottom = content_area(viewport).bottom();
         let delta = event.event.position - from;
         let bounds = match event.drag(cx) {
             Grab::Move => Bounds::new(start.origin + delta, start.size),
@@ -109,7 +130,7 @@ impl Floating {
                 start.origin,
                 size(
                     (start.size.width + delta.x).min(viewport.width - start.origin.x),
-                    (start.size.height + delta.y).min(viewport.height - start.origin.y),
+                    (start.size.height + delta.y).min(bottom - start.origin.y),
                 ),
             ),
         };
@@ -119,15 +140,33 @@ impl Floating {
     }
 }
 
-/// Bornes du panneau dans une fenêtre de taille `window` : agrandi, la fenêtre moins sa marge ;
-/// sinon `placed`, ou 920 × 560 centré à 36 px du bas. Jamais sous 420 × 280, jamais hors de la
-/// fenêtre (qui l'emporte si elle est plus petite que le minimum).
+/// Zone de contenu d'une fenêtre de taille `window` : sous la barre de titre (boutons de la fenêtre,
+/// zone de glissement), au-dessus de la barre d'état (état du démon, « Réessayer »).
+fn content_area(window: Size<Pixels>) -> Bounds<Pixels> {
+    let top = f32::from(TITLE_BAR_HEIGHT);
+    let bottom = f32::from(window.height) - STATUS_BAR_HEIGHT - REGION_BORDERS;
+    Bounds::new(
+        point(px(0.), px(top)),
+        size(window.width, px((bottom - top).max(0.))),
+    )
+}
+
+/// Bornes du panneau dans une fenêtre de taille `window`, toujours dans sa zone de contenu :
+/// agrandi, la zone moins sa marge ; sinon `placed`, ou 920 × 560 centré à 36 px du bas de la zone.
+/// Jamais sous 420 × 280, jamais hors de la zone (qui l'emporte si elle est plus petite que le
+/// minimum).
 pub(crate) fn panel_bounds(
     window: Size<Pixels>,
     placed: Option<Bounds<Pixels>>,
     maximized: bool,
 ) -> Bounds<Pixels> {
-    let (ww, wh) = (f32::from(window.width), f32::from(window.height));
+    let area = content_area(window);
+    let (top, ww, wh) = (
+        f32::from(area.origin.y),
+        f32::from(area.size.width),
+        f32::from(area.size.height),
+    );
+    // Calculé dans la zone (origine 0, 0), décalé de `top` à la fin.
     let (x, y, w, h) = if maximized {
         let m = MAXIMIZED_MARGIN;
         (m, m, ww - 2. * m, wh - 2. * m)
@@ -135,7 +174,7 @@ pub(crate) fn panel_bounds(
         match placed {
             Some(b) => (
                 f32::from(b.origin.x),
-                f32::from(b.origin.y),
+                f32::from(b.origin.y) - top,
                 f32::from(b.size.width),
                 f32::from(b.size.height),
             ),
@@ -149,7 +188,7 @@ pub(crate) fn panel_bounds(
     let h = h.max(MIN_SIZE.1).min(wh).max(0.);
     let x = x.min(ww - w).max(0.);
     let y = y.min(wh - h).max(0.);
-    Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    Bounds::new(point(px(x), px(y + top)), size(px(w), px(h)))
 }
 
 impl Render for Floating {
@@ -157,6 +196,12 @@ impl Render for Floating {
         let bounds = panel_bounds(window.viewport_size(), self.placed, self.maximized);
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
+        // Focus chez lui : bordure ambre, comme l'anneau des régions.
+        let edge = if self.contains_focus(window, cx) {
+            theme.ring
+        } else {
+            border
+        };
         let (maximize, maximize_label) = if self.maximized {
             ("Rétablir", "Rétablir la taille du terminal flottant")
         } else {
@@ -230,6 +275,7 @@ impl Render for Floating {
             .role(Role::Region)
             .aria_label("Terminal flottant")
             .debug_selector(|| "floating-terminal".into())
+            .track_focus(&self.focus_handle)
             // Rien ne passe aux panneaux de dessous (clic, survol qui donnerait le focus).
             .occlude()
             .absolute()
@@ -240,7 +286,7 @@ impl Render for Floating {
             .overflow_hidden()
             .rounded_md()
             .border_1()
-            .border_color(border)
+            .border_color(edge)
             .bg(cx.theme().background)
             .shadow_lg()
             .on_drag_move(cx.listener(Self::dragged))
@@ -260,45 +306,46 @@ mod tests {
 
     #[test]
     fn floating_bounds_clamped_to_min_and_window() {
+        // Zone de contenu : sous la barre de titre (34 px), au-dessus de la barre d'état (28 px).
         let window = size(px(1200.), px(800.));
-        // Défaut : 920 × 560, centré, bas à 36 px du bas de la fenêtre.
+        // Défaut : 920 × 560, centré, bas à 36 px du haut de la barre d'état.
         assert_eq!(
             panel_bounds(window, None, false),
-            rect(140., 204., 920., 560.)
+            rect(140., 176., 920., 560.)
         );
-        // Trop petit : le minimum.
+        // Trop petit : le minimum ; trop haut : sous la barre de titre.
         assert_eq!(
             panel_bounds(window, Some(rect(10., 10., 100., 50.)), false),
-            rect(10., 10., 420., 280.)
+            rect(10., 34., 420., 280.)
         );
-        // Sorti à droite et en bas, ou à gauche et en haut : ramené dans la fenêtre.
+        // Sorti à droite et en bas, ou à gauche et en haut : ramené dans la zone de contenu.
         assert_eq!(
             panel_bounds(window, Some(rect(1000., 700., 500., 300.)), false),
-            rect(700., 500., 500., 300.)
+            rect(700., 472., 500., 300.)
         );
         assert_eq!(
             panel_bounds(window, Some(rect(-50., -20., 500., 300.)), false),
-            rect(0., 0., 500., 300.)
+            rect(0., 34., 500., 300.)
         );
-        // Plus grand que la fenêtre : la fenêtre.
+        // Plus grand que la zone : la zone, barres de titre et d'état découvertes.
         assert_eq!(
             panel_bounds(window, Some(rect(0., 0., 3000., 2000.)), false),
-            rect(0., 0., 1200., 800.)
+            rect(0., 34., 1200., 738.)
         );
-        // Agrandi : 12 px de marge, quelle que soit la position choisie.
+        // Agrandi : 12 px de marge dans la zone, quelle que soit la position choisie.
         assert_eq!(
             panel_bounds(window, Some(rect(10., 10., 500., 300.)), true),
-            rect(12., 12., 1176., 776.)
+            rect(12., 46., 1176., 714.)
         );
-        // Petite fenêtre : le défaut s'y loge, collé en haut.
+        // Petite fenêtre : le défaut s'y loge, collé sous la barre de titre.
         assert_eq!(
             panel_bounds(size(px(700.), px(500.)), None, false),
-            rect(0., 0., 700., 500.)
+            rect(0., 34., 700., 438.)
         );
-        // Fenêtre plus petite que le minimum : elle l'emporte.
+        // Zone plus petite que le minimum : elle l'emporte.
         assert_eq!(
             panel_bounds(size(px(300.), px(200.)), None, false),
-            rect(0., 0., 300., 200.)
+            rect(0., 34., 300., 138.)
         );
     }
 }
