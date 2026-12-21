@@ -18,6 +18,18 @@ pub const MAIN: &str = "main";
 /// Disposition du terminal flottant. Ses terminaux sont créés `background` : aucune autre disposition
 /// ne les adopte.
 pub const FLOATING: &str = "floating";
+/// Disposition de la barre de projets (document de l'app, `layout.workspace.v1`).
+pub const SIDEBAR: &str = "ui.sidebar";
+
+/// Nom de la disposition de l'espace `id` (`layout.workspace.v1`).
+pub fn workspace_layout(id: &str) -> String {
+    format!("ws:{id}")
+}
+
+/// Espace de la disposition `name`, si c'en est une.
+pub fn layout_workspace_id(name: &str) -> Option<&str> {
+    name.strip_prefix("ws:")
+}
 
 /// Terminaux que la disposition `name` peut garder, à passer à `reconcile` : tous pour la principale
 /// (qui n'adopte pas les `background`, ceux du flottant), seuls les `background` pour les autres, qui

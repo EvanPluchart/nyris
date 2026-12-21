@@ -3,6 +3,7 @@ fn main() {
     let fds = protox::compile(
         [
             "nyris/v1/daemon.proto",
+            "nyris/v1/project.proto",
             "nyris/v1/pty_host.proto",
             "nyris/v1/terminal.proto",
         ],

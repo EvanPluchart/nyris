@@ -1,0 +1,168 @@
+syntax = "proto3";
+package nyris.v1;
+
+// Projets, groupes et espaces de travail du démon (capacité `project.v1`). Chaînes vides : absent.
+// Erreurs : codes stables (`not_found`, `unknown_project`, `unknown_workspace`, …), message anglais.
+
+// Instantané complet ; relu à chaque `ProjectsChanged`.
+message ProjectList {}
+message ProjectSnapshot {
+  uint64 revision = 1;
+  repeated ProjectGroup groups = 2;
+  repeated Project projects = 3;
+  repeated Workspace workspaces = 4;
+  string active_workspace_id = 5;
+  // Opérations en cours : J3c, à partir de 6.
+}
+message ProjectGroup {
+  string id = 1;
+  string name = 2;
+  string parent_group_id = 3;
+  string path = 4;
+  string created_from = 5;
+  optional double rank = 6;
+  int64 tab_order = 7;
+  bool collapsed = 8;
+  string color = 9;
+}
+message Project {
+  string id = 1;
+  string name = 2;
+  string kind = 3;
+  string badge_color = 4;
+  string icon_json = 5;
+  string group_id = 6;
+  optional double group_rank = 7;
+  optional int64 hidden_at = 8;
+  string external_visibility = 9;
+  string agent_trust = 10;
+  string orca_id = 11;
+  repeated Checkout checkouts = 12;
+}
+message Checkout {
+  string id = 1;
+  string host_id = 2;
+  string path = 3;
+  string setup_state = 4;
+  string setup_method = 5;
+  string base_ref = 6;
+  string worktree_root = 7;
+  string git_username = 8;
+  repeated string shown_external_paths = 9;
+  // Chemin absent du disque.
+  bool missing = 10;
+}
+enum WorkspaceVisibility {
+  WORKSPACE_VISIBILITY_UNSPECIFIED = 0;
+  WORKSPACE_VISIBILITY_VISIBLE = 1;
+  WORKSPACE_VISIBILITY_HIDDEN_EXTERNAL = 2;
+  WORKSPACE_VISIBILITY_HIDDEN_SCRATCH = 3;
+}
+message Workspace {
+  string id = 1;
+  string project_id = 2;
+  string checkout_id = 3;
+  string group_id = 4;
+  string path = 5;
+  string kind = 6;
+  string instance_id = 7;
+  string origin = 8;
+  string display_name = 9;
+  bool display_name_pinned = 10;
+  string comment = 11;
+  bool pinned = 12;
+  bool unread = 13;
+  string status = 14;
+  optional double manual_order = 15;
+  int64 sort_order = 16;
+  int64 last_activity_at = 17;
+  int64 created_at = 18;
+  string base_ref = 19;
+  bool preserve_branch = 20;
+  string parent_id = 21;
+  string parent_instance_id = 22;
+  repeated string links = 23;
+  optional int64 gone_at = 24;
+  // Faits git de la dernière relecture ; `branch` courte, vide si détachée.
+  string branch = 25;
+  string head = 26;
+  bool detached = 27;
+  bool locked = 28;
+  bool prunable = 29;
+  WorkspaceVisibility visibility = 30;
+  uint32 live_terminals = 31;
+}
+message StringList { repeated string items = 1; }
+
+message ProjectAdd { string path = 1; bool as_folder = 2; }
+// `kind` vide : git.
+message ProjectCreate { string parent = 1; string name = 2; string kind = 3; }
+message ProjectRemove { string project_id = 1; }
+// `group_id` vide : racine.
+message ProjectUpdate {
+  string project_id = 1;
+  optional string name = 2;
+  optional string badge_color = 3;
+  optional string icon_json = 4;
+  optional string group_id = 5;
+  optional double group_rank = 6;
+  optional bool hidden = 7;
+  optional string external_visibility = 8;
+  StringList shown_external_paths = 9;
+}
+// `group_id` vide : création.
+message GroupUpdate {
+  string group_id = 1;
+  optional string name = 2;
+  optional string parent_group_id = 3;
+  optional double rank = 4;
+  optional bool collapsed = 5;
+  optional string color = 6;
+}
+message GroupRemove { string group_id = 1; }
+// Chaîne vide : effacer.
+message WorkspaceUpdate {
+  string workspace_id = 1;
+  optional string display_name = 2;
+  optional bool display_name_pinned = 3;
+  optional bool pinned = 4;
+  optional bool unread = 5;
+  optional string comment = 6;
+  optional string status = 7;
+  optional double manual_order = 8;
+  optional string parent_id = 9;
+  StringList links = 10;
+}
+message WorkspaceForget { string workspace_id = 1; }
+// `workspace_id` vide : hors projet (`main`).
+message WorkspaceActivate { string workspace_id = 1; }
+// `project_id` vide : tous.
+message ProjectRefresh { string project_id = 1; }
+
+message ImportOrca { bool dry_run = 1; repeated string orca_ids = 2; string user_data = 3; }
+enum OrcaImportBucket {
+  ORCA_IMPORT_BUCKET_UNSPECIFIED = 0;
+  ORCA_IMPORT_BUCKET_NEW = 1;
+  ORCA_IMPORT_BUCKET_KNOWN = 2;
+  ORCA_IMPORT_BUCKET_MISSING = 3;
+  ORCA_IMPORT_BUCKET_ERROR = 4;
+}
+// `kind` : group, project ou workspace.
+message OrcaImportItem {
+  string orca_id = 1;
+  string kind = 2;
+  string name = 3;
+  string path = 4;
+  OrcaImportBucket bucket = 5;
+  string error = 6;
+}
+message OrcaImportReport {
+  bool dry_run = 1;
+  string profile_id = 2;
+  repeated OrcaImportItem items = 3;
+  repeated string warnings = 4;
+}
+
+message Created { string id = 1; bool already_known = 2; }
+// Diffusé à chaque changement des projets (aux connexions `project.v1`) : relire `ProjectList`.
+message ProjectsChanged { uint64 revision = 1; }

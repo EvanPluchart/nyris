@@ -368,6 +368,11 @@ impl Terminals {
         self.out.events.subscribe()
     }
 
+    /// Émetteur des événements des connexions, partagé avec les projets.
+    pub(crate) fn event_sender(&self) -> broadcast::Sender<v1::Event> {
+        self.out.events.clone()
+    }
+
     /// Diffuse `kind` à toutes les connexions.
     pub(crate) fn publish(&self, kind: event::Kind) {
         let _ = self.out.events.send(v1::Event { kind: Some(kind) });
@@ -1070,6 +1075,7 @@ impl Terminals {
                     exit_code: meta.exit.flatten(),
                     background: t.background,
                     shell_ready: meta.shell_ready,
+                    workspace_id: String::new(),
                 }
             })
             .collect();
@@ -1944,11 +1950,20 @@ mod tests {
             id: 1,
             kind: v1::ClientKind::Desktop,
         };
+        let home = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&home.path().join("nyris.db")).unwrap();
+        let projects =
+            crate::projects::Projects::new(Arc::new(Mutex::new(db)), terminals.event_sender());
+        let caps = crate::server::ClientCaps {
+            layout_named: true,
+            ..Default::default()
+        };
         let pusher = tokio::spawn(crate::server::push_events(
             conn,
             terminals.events(),
             terminals.clone(),
-            true,
+            caps,
+            projects,
         ));
         let terms: Vec<_> = (0..8).map(|i| add(&terminals, &format!("t{i}"))).collect();
         let mut offsets = [0u64; 8];
@@ -1983,6 +1998,61 @@ mod tests {
         }
         pusher.abort();
         assert!(exited, "sortie perdue ({received} événements reçus)");
+    }
+
+    /// File d'un client débordée (`Lagged`) : un client `project.v1` reçoit aussitôt `ProjectsChanged` à la
+    /// révision courante, pour relire la barre ; un client sans la capacité ne le reçoit pas.
+    #[tokio::test]
+    async fn lagged_client_gets_projects_changed() {
+        use nyris_protocol::v1::envelope::Kind;
+        let (terminals, _host) = bare();
+        let terminals = Arc::new(terminals);
+        let (events, _) = broadcast::channel(1);
+        let home = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&home.path().join("nyris.db")).unwrap();
+        let projects = crate::projects::Projects::new(Arc::new(Mutex::new(db)), events.clone());
+        let mut clients = Vec::new();
+        for project in [true, false] {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let conn = crate::server::ConnHandle {
+                tx,
+                id: 1,
+                kind: v1::ClientKind::Desktop,
+            };
+            let caps = crate::server::ClientCaps {
+                project,
+                ..Default::default()
+            };
+            clients.push((conn, events.subscribe(), caps, rx));
+        }
+        // Canal de capacité 1 débordé avant toute lecture : révision 2, puis la sentinelle seule en file.
+        projects.changed();
+        projects.changed();
+        let sentinel = event::Kind::TerminalTitle(v1::TerminalTitle {
+            terminal_id: "s".into(),
+            title: None,
+        });
+        let _ = events.send(v1::Event {
+            kind: Some(sentinel.clone()),
+        });
+        let mut firsts = Vec::new();
+        for (conn, rx_events, caps, mut rx) in clients {
+            let pusher = tokio::spawn(crate::server::push_events(
+                conn,
+                rx_events,
+                terminals.clone(),
+                caps,
+                projects.clone(),
+            ));
+            let first = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+            pusher.abort();
+            let Some(Kind::Event(v1::Event { kind: Some(first) })) = first.kind else {
+                panic!("événement attendu : {first:?}");
+            };
+            firsts.push(first);
+        }
+        let changed = event::Kind::ProjectsChanged(v1::ProjectsChanged { revision: 2 });
+        assert_eq!(firsts, [changed, sentinel]);
     }
 
     /// Un premier repère part aussitôt (moins de 100 ms), puis le thread du terminal se repose : aucune

@@ -1,0 +1,501 @@
+//! Projets, groupes et espaces de travail (`project.v1`) : état partagé, instantané, classement des
+//! espaces et normalisation des chemins.
+
+mod activity;
+mod add;
+mod discovery;
+mod git;
+mod mutate;
+mod orca_import;
+#[cfg(test)]
+mod test_git;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use nyris_protocol::v1;
+use tokio::sync::broadcast;
+
+use crate::db::{CheckoutRow, Db, ProjectRow, WorkspaceRow};
+
+/// Faits git d'un espace, relus par la découverte (jamais gardés en base).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct GitFacts {
+    /// Nom court ; vide si la tête est détachée.
+    pub branch: String,
+    pub head: String,
+    pub detached: bool,
+    pub locked: bool,
+    pub prunable: bool,
+}
+
+/// État des projets du démon, partagé par les connexions.
+pub(crate) struct Projects {
+    db: Arc<Mutex<Db>>,
+    /// Canal des événements des terminaux, partagé : `ProjectsChanged` y passe aussi.
+    events: broadcast::Sender<v1::Event>,
+    revision: AtomicU64,
+    /// Faits git par identifiant d'espace (lignes vivantes seulement).
+    git: Mutex<HashMap<String, GitFacts>>,
+    /// Espace actif de chaque connexion.
+    active: Mutex<HashMap<u64, String>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Aucune section critique ne panique ; un poison ne laisse rien d'incohérent.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Projects {
+    pub(crate) fn new(db: Arc<Mutex<Db>>, events: broadcast::Sender<v1::Event>) -> Arc<Projects> {
+        Arc::new(Projects {
+            db,
+            events,
+            revision: AtomicU64::new(0),
+            git: Mutex::default(),
+            active: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn db(&self) -> MutexGuard<'_, Db> {
+        lock(&self.db)
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    /// Révision suivante, diffusée par `ProjectsChanged`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
+    pub(crate) fn changed(&self) {
+        let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        let kind = v1::event::Kind::ProjectsChanged(v1::ProjectsChanged { revision });
+        let _ = self.events.send(v1::Event { kind: Some(kind) });
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
+    pub(crate) fn events(&self) -> broadcast::Receiver<v1::Event> {
+        self.events.subscribe()
+    }
+
+    /// La connexion `conn` est partie : elle n'a plus d'espace actif.
+    pub(crate) fn disconnected(&self, conn: u64) {
+        lock(&self.active).remove(&conn);
+    }
+
+    /// Instantané complet. `live` : terminaux vivants par espace.
+    pub(crate) fn snapshot(
+        &self,
+        live: &HashMap<String, u32>,
+    ) -> rusqlite::Result<v1::ProjectSnapshot> {
+        let (groups, projects, checkouts, workspaces, active) = {
+            let db = self.db();
+            (
+                db.groups()?,
+                db.projects()?,
+                db.checkouts()?,
+                db.workspaces()?,
+                db.meta_get("active_workspace")?,
+            )
+        };
+        // Hors du verrou de la base : `path_key` et `is_dir` touchent le disque.
+        let git = lock(&self.git).clone();
+        let project_of: HashMap<&str, &ProjectRow> =
+            projects.iter().map(|p| (p.id.as_str(), p)).collect();
+        let checkout_of: HashMap<&str, &CheckoutRow> =
+            checkouts.iter().map(|c| (c.id.as_str(), c)).collect();
+        let workspaces = workspaces
+            .iter()
+            .map(|w| {
+                let owner = w
+                    .checkout_id
+                    .as_deref()
+                    .and_then(|id| checkout_of.get(id))
+                    .and_then(|c| Some((*c, *project_of.get(c.project_id.as_str())?)));
+                let visibility = match owner {
+                    Some((c, p)) => classify(w, p, c),
+                    // Espace de groupe, sans emplacement.
+                    None => v1::WorkspaceVisibility::Visible,
+                };
+                let facts = git.get(&w.id).cloned().unwrap_or_default();
+                v1::Workspace {
+                    id: w.id.clone(),
+                    project_id: owner.map(|(c, _)| c.project_id.clone()).unwrap_or_default(),
+                    checkout_id: w.checkout_id.clone().unwrap_or_default(),
+                    group_id: w.group_id.clone().unwrap_or_default(),
+                    path: w.path.clone(),
+                    kind: w.kind.clone(),
+                    instance_id: w.instance_id.clone(),
+                    origin: w.origin.clone(),
+                    display_name: w.display_name.clone().unwrap_or_default(),
+                    display_name_pinned: w.display_name_pinned,
+                    comment: w.comment.clone(),
+                    pinned: w.pinned,
+                    unread: w.unread,
+                    status: w.status.clone().unwrap_or_default(),
+                    manual_order: w.manual_order,
+                    sort_order: w.sort_order,
+                    last_activity_at: w.last_activity_at,
+                    created_at: w.created_at,
+                    base_ref: w.base_ref.clone().unwrap_or_default(),
+                    preserve_branch: w.preserve_branch,
+                    parent_id: w.parent_id.clone().unwrap_or_default(),
+                    parent_instance_id: w.parent_instance_id.clone().unwrap_or_default(),
+                    links: json_list(&w.links_json),
+                    gone_at: w.gone_at,
+                    branch: facts.branch,
+                    head: facts.head,
+                    detached: facts.detached,
+                    locked: facts.locked,
+                    prunable: facts.prunable,
+                    visibility: visibility.into(),
+                    live_terminals: live.get(&w.id).copied().unwrap_or(0),
+                }
+            })
+            .collect();
+        let projects = projects
+            .iter()
+            .map(|p| v1::Project {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                kind: p.kind.clone(),
+                badge_color: p.badge_color.clone(),
+                icon_json: p.icon_json.clone().unwrap_or_default(),
+                group_id: p.group_id.clone().unwrap_or_default(),
+                group_rank: p.group_rank,
+                hidden_at: p.hidden_at,
+                external_visibility: p.external_visibility.clone(),
+                agent_trust: p.agent_trust.clone().unwrap_or_default(),
+                orca_id: p.orca_id.clone().unwrap_or_default(),
+                checkouts: checkouts
+                    .iter()
+                    .filter(|c| c.project_id == p.id)
+                    .map(|c| v1::Checkout {
+                        id: c.id.clone(),
+                        host_id: c.host_id.clone(),
+                        path: c.path.clone(),
+                        setup_state: c.setup_state.clone(),
+                        setup_method: c.setup_method.clone(),
+                        base_ref: c.base_ref.clone().unwrap_or_default(),
+                        worktree_root: c.worktree_root.clone().unwrap_or_default(),
+                        git_username: c.git_username.clone().unwrap_or_default(),
+                        shown_external_paths: json_list(&c.shown_external_paths_json),
+                        missing: !Path::new(&c.path).is_dir(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let groups = groups
+            .into_iter()
+            .map(|g| v1::ProjectGroup {
+                id: g.id,
+                name: g.name,
+                parent_group_id: g.parent_group_id.unwrap_or_default(),
+                path: g.path.unwrap_or_default(),
+                created_from: g.created_from,
+                rank: g.rank,
+                tab_order: g.tab_order,
+                collapsed: g.collapsed,
+                color: g.color.unwrap_or_default(),
+            })
+            .collect();
+        Ok(v1::ProjectSnapshot {
+            revision: self.revision(),
+            groups,
+            projects,
+            workspaces,
+            active_workspace_id: active.unwrap_or_default(),
+        })
+    }
+}
+
+/// Liste JSON de chaînes d'une colonne ; vide si elle est illisible.
+fn json_list(json: &str) -> Vec<String> {
+    serde_json::from_str(json).unwrap_or_default()
+}
+
+/// Clé de comparaison d'un chemin : `canonicalize` (liens résolus), sinon le chemin tel quel, puis
+/// `fold` selon l'OS (casse ignorée sous macOS et Windows).
+pub(crate) fn path_key(path: &Path) -> String {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    fold(
+        &path.to_string_lossy(),
+        cfg!(any(target_os = "macos", windows)),
+        cfg!(windows),
+    )
+}
+
+/// Orthographe normalisée : sous Windows, préfixe `\\?\` retiré (`\\?\UNC\` → `\\`) et `\` → `/` ;
+/// minuscules si `fold_case` ; slash final retiré, sauf à la racine.
+fn fold(s: &str, fold_case: bool, windows: bool) -> String {
+    let mut s = s.to_owned();
+    if windows {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            s = format!(r"\\{rest}");
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_owned();
+        }
+        s = s.replace('\\', "/");
+    }
+    if fold_case {
+        s = s.to_lowercase();
+    }
+    // Racine gardée : `/`, ou `c:/` sous Windows.
+    let root = s == "/" || (windows && s.len() == 3 && s.ends_with(":/"));
+    if !root && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+/// Visibilité d'un espace d'emplacement (spec §5.3 ; Orca `worktree/visibility/ownership.ts`,
+/// `agent-scratch-worktrees.ts`), dans l'ordre : créé par Nyris ou par Orca ; checkout principal ou
+/// dossier ; brouillon d'agent (`.claude/worktrees/`, `.gsd-workspaces/` à la racine de
+/// l'emplacement) ; sinon externe, montré selon le projet ou la liste de l'emplacement.
+pub(crate) fn classify(
+    ws: &WorkspaceRow,
+    project: &ProjectRow,
+    checkout: &CheckoutRow,
+) -> v1::WorkspaceVisibility {
+    use v1::WorkspaceVisibility::{HiddenExternal, HiddenScratch, Visible};
+    if matches!(ws.origin.as_str(), "nyris" | "orca")
+        || matches!(ws.kind.as_str(), "main" | "folder")
+    {
+        return Visible;
+    }
+    let key = path_key(Path::new(&ws.path));
+    let root = path_key(Path::new(&checkout.path));
+    let under_root = key.strip_prefix(&root).and_then(|r| r.strip_prefix('/'));
+    if under_root
+        .is_some_and(|r| r.starts_with(".claude/worktrees/") || r.starts_with(".gsd-workspaces/"))
+    {
+        return HiddenScratch;
+    }
+    let shown = project.external_visibility == "show"
+        || json_list(&checkout.shown_external_paths_json)
+            .iter()
+            .any(|p| path_key(Path::new(p)) == key);
+    if shown { Visible } else { HiddenExternal }
+}
+
+/// Erreur de protocole : `code` stable, message anglais.
+pub(crate) fn err(code: &str, message: impl Into<String>) -> v1::Error {
+    v1::Error {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::db::{CheckoutRow, GroupRow, ProjectRow, WorkspaceRow};
+    use v1::WorkspaceVisibility::{HiddenExternal, HiddenScratch, Visible};
+
+    #[test]
+    fn path_key_normalizes_spelling() {
+        assert_eq!(fold(r"\\?\C:\Users\X\", true, true), "c:/users/x");
+        assert_eq!(fold(r"\\?\UNC\srv\share\", false, true), "//srv/share");
+        assert_eq!(fold("/a/B/", false, false), "/a/B");
+        assert_eq!(fold("/", false, false), "/");
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("Dossier");
+        std::fs::create_dir(&d).unwrap();
+        let key = path_key(&d);
+        assert_eq!(path_key(&d.join(".")), key);
+        assert_eq!(path_key(Path::new(&format!("{}/", d.display()))), key);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("lien");
+            std::os::unix::fs::symlink(&d, &link).unwrap();
+            assert_eq!(path_key(&link), key);
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(path_key(&dir.path().join("DOSSIER")), key);
+    }
+
+    fn ws(path: &str, kind: &str, origin: &str) -> WorkspaceRow {
+        WorkspaceRow {
+            path: path.into(),
+            kind: kind.into(),
+            origin: origin.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn classify_follows_spec_order() {
+        let hide = ProjectRow::default();
+        let show = ProjectRow {
+            external_visibility: "show".into(),
+            ..Default::default()
+        };
+        let ck = CheckoutRow {
+            path: "/r/p".into(),
+            ..Default::default()
+        };
+        let scratch = "/r/p/.claude/worktrees/a";
+        let cases = [
+            (ws(scratch, "worktree", "nyris"), &hide, &ck, Visible),
+            (ws(scratch, "worktree", "orca"), &hide, &ck, Visible),
+            (ws("/r/p", "main", "external"), &hide, &ck, Visible),
+            (ws("/r/f", "folder", "external"), &hide, &ck, Visible),
+            (
+                ws(scratch, "worktree", "external"),
+                &show,
+                &ck,
+                HiddenScratch,
+            ),
+            (
+                ws("/r/p/.gsd-workspaces/b", "worktree", "external"),
+                &show,
+                &ck,
+                HiddenScratch,
+            ),
+            (
+                ws("/r/p/sub/.claude/worktrees/x", "worktree", "external"),
+                &hide,
+                &ck,
+                HiddenExternal,
+            ),
+            (
+                ws("/r/w", "worktree", "external"),
+                &hide,
+                &ck,
+                HiddenExternal,
+            ),
+            (ws("/r/w", "worktree", "external"), &show, &ck, Visible),
+        ];
+        for (i, (w, p, c, want)) in cases.iter().enumerate() {
+            assert_eq!(classify(w, p, c), *want, "cas {i} : {}", w.path);
+        }
+        let shown = CheckoutRow {
+            shown_external_paths_json: r#"["/r/w/"]"#.into(),
+            ..ck.clone()
+        };
+        assert_eq!(
+            classify(&ws("/r/w", "worktree", "external"), &hide, &shown),
+            Visible
+        );
+    }
+
+    fn projects_in(dir: &Path) -> Arc<Projects> {
+        let db = crate::db::open(&dir.join("nyris.db")).unwrap();
+        Projects::new(Arc::new(Mutex::new(db)), broadcast::channel(16).0)
+    }
+
+    #[test]
+    fn snapshot_maps_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let gone = dir.path().join("absent").display().to_string();
+        let here = dir.path().display().to_string();
+        {
+            let db = projects.db();
+            db.group_upsert(&GroupRow {
+                id: "g".into(),
+                name: "G".into(),
+                created_from: "manual".into(),
+                rank: Some(2.0),
+                ..Default::default()
+            })
+            .unwrap();
+            db.project_upsert(&ProjectRow {
+                id: "p".into(),
+                name: "P".into(),
+                kind: "git".into(),
+                badge_color: "#8b5cf6".into(),
+                group_id: Some("g".into()),
+                ..Default::default()
+            })
+            .unwrap();
+            for (id, path) in [("c1", &gone), ("c2", &here)] {
+                db.checkout_upsert(&CheckoutRow {
+                    id: id.into(),
+                    project_id: "p".into(),
+                    host_id: id.into(),
+                    path: path.clone(),
+                    shown_external_paths_json: r#"["/x"]"#.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            db.workspace_upsert(&WorkspaceRow {
+                id: "w".into(),
+                checkout_id: Some("c2".into()),
+                path: here.clone(),
+                kind: "main".into(),
+                instance_id: "i".into(),
+                origin: "external".into(),
+                links_json: r#"["https://exemple.test"]"#.into(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.meta_set("active_workspace", Some("w")).unwrap();
+        }
+        projects.git.lock().unwrap().insert(
+            "w".into(),
+            GitFacts {
+                branch: "main".into(),
+                head: "abc".into(),
+                detached: false,
+                locked: true,
+                prunable: false,
+            },
+        );
+        let live = HashMap::from([("w".to_owned(), 2)]);
+        let s = projects.snapshot(&live).unwrap();
+        assert_eq!(s.groups.len(), 1);
+        assert_eq!(
+            (s.groups[0].id.as_str(), s.groups[0].rank),
+            ("g", Some(2.0))
+        );
+        let p = &s.projects[0];
+        assert_eq!(
+            (p.group_id.as_str(), p.external_visibility.as_str()),
+            ("g", "hide")
+        );
+        assert_eq!(p.checkouts.len(), 2);
+        assert!(p.checkouts[0].missing && !p.checkouts[1].missing);
+        assert_eq!(p.checkouts[0].shown_external_paths, ["/x"]);
+        let w = &s.workspaces[0];
+        assert_eq!((w.project_id.as_str(), w.checkout_id.as_str()), ("p", "c2"));
+        assert_eq!(w.live_terminals, 2);
+        assert_eq!(
+            (w.branch.as_str(), w.head.as_str(), w.locked),
+            ("main", "abc", true)
+        );
+        assert_eq!(w.links, ["https://exemple.test"]);
+        assert_eq!(w.visibility(), Visible);
+        assert_eq!(s.active_workspace_id, "w");
+    }
+
+    #[test]
+    fn changed_bumps_revision_and_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let mut events = projects.events();
+        projects.changed();
+        projects.changed();
+        for want in [1, 2] {
+            match events.try_recv().unwrap().kind {
+                Some(v1::event::Kind::ProjectsChanged(c)) => assert_eq!(c.revision, want),
+                other => panic!("ProjectsChanged attendu : {other:?}"),
+            }
+        }
+        assert_eq!(projects.snapshot(&HashMap::new()).unwrap().revision, 2);
+    }
+
+    #[test]
+    fn disconnected_forgets_active_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        projects.active.lock().unwrap().insert(7, "w".into());
+        projects.disconnected(7);
+        assert!(projects.active.lock().unwrap().is_empty());
+    }
+}

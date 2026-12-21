@@ -372,17 +372,20 @@ impl Connection {
         }
     }
 
-    /// `name` est la principale, ou le démon connaît les dispositions nommées.
+    /// `name` est la principale, ou le démon connaît les dispositions nommées ; une disposition d'espace
+    /// ou la barre exige en plus `CAP_LAYOUT_WORKSPACE`.
     fn named_layouts(&self, name: &str) -> Result<(), ClientError> {
-        if name.is_empty()
-            || name == layout::MAIN
-            || self.supports(nyris_protocol::CAP_LAYOUT_NAMED)
-        {
+        let cap = if name == layout::SIDEBAR || layout::layout_workspace_id(name).is_some() {
+            nyris_protocol::CAP_LAYOUT_WORKSPACE
+        } else {
+            nyris_protocol::CAP_LAYOUT_NAMED
+        };
+        if name.is_empty() || name == layout::MAIN || self.supports(cap) {
             return Ok(());
         }
         Err(ClientError::Daemon(v1::Error {
             code: "unknown_method".into(),
-            message: "dispositions nommées non prises en charge par ce démon".into(),
+            message: format!("disposition {name} non prise en charge par ce démon"),
         }))
     }
 
@@ -603,7 +606,11 @@ async fn handshake(
         protocol_version: PROTOCOL_VERSION,
         client_kind: kind as i32,
         client_version: env!("CARGO_PKG_VERSION").into(),
-        capabilities: vec![nyris_protocol::CAP_LAYOUT_NAMED.into()],
+        capabilities: vec![
+            nyris_protocol::CAP_LAYOUT_NAMED.into(),
+            nyris_protocol::CAP_PROJECT.into(),
+            nyris_protocol::CAP_LAYOUT_WORKSPACE.into(),
+        ],
         auth: Some(Auth::LocalToken(token.to_vec())),
     });
     write_frame(&mut stream, &Envelope { kind: Some(hello) }).await?;

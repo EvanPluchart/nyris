@@ -1,6 +1,7 @@
 syntax = "proto3";
 package nyris.v1;
 
+import "nyris/v1/project.proto";
 import "nyris/v1/terminal.proto";
 
 message Envelope {
@@ -38,6 +39,11 @@ message HelloAck {
   // `StreamData` intercalés à tout moment entre les réponses.
   // "terminal.search.v1" : `TerminalSearch`.
   // "terminal.probe.v1" : `TerminalProbe`.
+  // "layout.named.v1" : dispositions nommées (`LayoutGet.name`…).
+  // "project.v1" : projets, groupes et espaces (`ProjectList`…, `ProjectsChanged`).
+  // "layout.workspace.v1" : dispositions `ws:<workspace_id>` et `ui.sidebar`.
+  // Les trois dernières sont annoncées aussi par le client dans `Hello` : sans elles, le démon ne lui
+  // pousse pas les événements correspondants.
   repeated string capabilities = 4;
 }
 enum RejectReason { REJECT_REASON_UNSPECIFIED = 0; REJECT_REASON_BAD_TOKEN = 1; REJECT_REASON_UNSUPPORTED_VERSION = 2; REJECT_REASON_UNSUPPORTED_AUTH = 3; }
@@ -65,6 +71,18 @@ message Request {
     TerminalLastOutput terminal_last_output = 18;
     TerminalSearch terminal_search = 19;
     TerminalProbe terminal_probe = 20;
+    ProjectList project_list = 21;
+    ProjectAdd project_add = 22;
+    ProjectCreate project_create = 23;
+    ProjectRemove project_remove = 24;
+    ProjectUpdate project_update = 25;
+    GroupUpdate group_update = 26;
+    GroupRemove group_remove = 27;
+    WorkspaceUpdate workspace_update = 28;
+    WorkspaceForget workspace_forget = 29;
+    WorkspaceActivate workspace_activate = 30;
+    ProjectRefresh project_refresh = 31;
+    ImportOrca import_orca = 32;
   }
 }
 message GetStatus {}
@@ -73,15 +91,18 @@ message Shutdown {}
 // Disposition des panneaux (arbre de splits), gardée en base par le démon. Arbre opaque pour lui (JSON
 // défini par l'application) ; `tree_json` vide : aucune disposition enregistrée. `version` : +1 à
 // chaque écriture (0 : jamais écrite). Une disposition par `name`, chacune sa version (`main` : la
-// principale, `floating` : le terminal flottant) ; `name` vide = `main`, ce qu'envoie un ancien client.
+// principale, `floating` : le terminal flottant, `ui.sidebar` : la barre de projets, `ws:<id>` : l'espace
+// `id`, refusé en `unknown_workspace` s'il n'existe pas) ; `name` vide = `main`, ce qu'envoie un ancien
+// client. Autre nom : `invalid_name`.
 message LayoutGet { string name = 1; }
 // `expected_version` donnée et différente de la version enregistrée : erreur `conflict`, rien d'écrit.
 // Réponse : `Layout` avec la version écrite, sans l'arbre.
 message LayoutSet { string tree_json = 1; optional uint64 expected_version = 2; string name = 3; }
 message Layout { string tree_json = 1; uint64 version = 2; string name = 3; }
 // Diffusé après chaque `LayoutSet` réussi : l'arbre enregistré, `name` jamais vide. Une disposition
-// autre que `main` ne part qu'aux connexions qui annoncent `layout.named.v1` dans `Hello` : un ancien
-// client la prendrait pour la principale.
+// autre que `main` ne part qu'aux connexions qui annoncent `layout.named.v1` dans `Hello` (un ancien
+// client la prendrait pour la principale) ; `ws:*` et `ui.sidebar`, qu'à celles qui annoncent
+// `layout.workspace.v1`.
 message LayoutChanged { string tree_json = 1; uint64 version = 2; string name = 3; }
 
 message Response {
@@ -98,6 +119,9 @@ message Response {
     LastOutput last_output = 10;
     SearchResult search_result = 11;
     Probe probe = 12;
+    ProjectSnapshot project_snapshot = 13;
+    Created created = 14;
+    OrcaImportReport orca_import_report = 15;
   }
 }
 message Empty {}
@@ -122,6 +146,7 @@ message Event {
     TerminalCwd terminal_cwd = 6;
     TerminalCommand terminal_command = 7;
     LayoutChanged layout_changed = 8;
+    ProjectsChanged projects_changed = 9;
   }
 }
 message ShuttingDown {}

@@ -1,6 +1,7 @@
 //! Vie du démon : publication, poignée de main authentifiée, requêtes, arrêt
 //! ordonné.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +13,7 @@ use nyris_protocol::v1::{
     response,
 };
 use nyris_protocol::{FrameError, MAX_FRAME_LEN, PROTOCOL_VERSION, read_frame, write_frame};
-use nyris_runtime::layout::{FLOATING, MAIN};
+use nyris_runtime::layout::{self, FLOATING, MAIN, SIDEBAR};
 use nyris_runtime::{Paths, PathsError, token};
 use prost::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -21,6 +22,7 @@ use tokio::time::timeout;
 
 use crate::db;
 use crate::endpoint::{self, PublishError, Stream};
+use crate::projects::{self, Projects};
 use crate::terminals::{self, Terminals};
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -38,6 +40,8 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_TERMINAL_SEARCH,
     nyris_protocol::CAP_TERMINAL_PROBE,
     nyris_protocol::CAP_LAYOUT_NAMED,
+    nyris_protocol::CAP_PROJECT,
+    nyris_protocol::CAP_LAYOUT_WORKSPACE,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -78,7 +82,8 @@ struct State {
     /// Connexion au pty-host établie, tenue par les terminaux.
     pty_host_alive: watch::Receiver<bool>,
     terminals: Arc<Terminals>,
-    /// Base : disposition ici, terminaux connus par `Terminals`.
+    projects: Arc<Projects>,
+    /// Base : disposition ici, terminaux connus par `Terminals`, projets par `Projects`.
     db: Arc<Mutex<db::Db>>,
     shutdown: mpsc::Sender<ShutdownRequest>,
     /// Identifiant de la prochaine connexion acceptée.
@@ -122,6 +127,7 @@ pub(crate) async fn run_with(
     let (alive, pty_host_alive) = watch::channel(false);
     let (terminals, supervisor) =
         terminals::start(paths.clone(), pty_host_bin, alive, db.clone(), hold);
+    let projects = Projects::new(db.clone(), terminals.event_sender());
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
@@ -132,6 +138,7 @@ pub(crate) async fn run_with(
         started_at_ms,
         pty_host_alive,
         terminals,
+        projects,
         db: db.clone(),
         shutdown,
         next_conn_id: AtomicU64::new(1),
@@ -216,16 +223,51 @@ async fn connection(
         },
         () = closed(&mut phase) => None,
     };
-    if let Some((kind, named)) = accepted {
-        serve(stream, state, phase, kind, named).await;
+    if let Some((kind, caps)) = accepted {
+        serve(stream, state, phase, kind, caps).await;
     }
 }
 
-/// Genre du client s'il est accepté, et s'il annonce `CAP_LAYOUT_NAMED` ; sinon la connexion se ferme.
+/// Capacités annoncées par le client dans `Hello` : elles règlent les événements qu'il reçoit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ClientCaps {
+    pub(crate) layout_named: bool,
+    pub(crate) layout_workspace: bool,
+    pub(crate) project: bool,
+}
+
+impl ClientCaps {
+    fn from_hello(capabilities: &[String]) -> ClientCaps {
+        let has = |cap: &str| capabilities.iter().any(|c| c == cap);
+        ClientCaps {
+            layout_named: has(nyris_protocol::CAP_LAYOUT_NAMED),
+            layout_workspace: has(nyris_protocol::CAP_LAYOUT_WORKSPACE),
+            project: has(nyris_protocol::CAP_PROJECT),
+        }
+    }
+
+    /// `event` part vers ce client : il ne reçoit que ce qu'il sait lire. Un client sans
+    /// `layout.named.v1` prendrait une autre disposition pour la principale.
+    pub(crate) fn forwards(&self, event: &v1::Event) -> bool {
+        match &event.kind {
+            Some(v1::event::Kind::ProjectsChanged(_)) => self.project,
+            Some(v1::event::Kind::LayoutChanged(l)) => {
+                if l.name == SIDEBAR || layout::layout_workspace_id(&l.name).is_some() {
+                    self.layout_workspace
+                } else {
+                    l.name == MAIN || self.layout_named
+                }
+            }
+            _ => true,
+        }
+    }
+}
+
+/// Genre et capacités du client s'il est accepté ; sinon la connexion se ferme.
 async fn handshake(
     stream: &mut Box<dyn Stream>,
     state: &State,
-) -> Result<Option<(ClientKind, bool)>, FrameError> {
+) -> Result<Option<(ClientKind, ClientCaps)>, FrameError> {
     let hello = match read_frame::<_, Envelope>(stream).await? {
         Some(Envelope {
             kind: Some(Kind::Hello(hello)),
@@ -264,11 +306,7 @@ async fn handshake(
     write_frame(stream, &Envelope { kind: Some(reply) }).await?;
     Ok(rejected.is_none().then(|| {
         let kind = ClientKind::try_from(hello.client_kind).unwrap_or(ClientKind::Unspecified);
-        let named = hello
-            .capabilities
-            .iter()
-            .any(|c| c == nyris_protocol::CAP_LAYOUT_NAMED);
-        (kind, named)
+        (kind, ClientCaps::from_hello(&hello.capabilities))
     }))
 }
 
@@ -288,7 +326,7 @@ async fn serve(
     state: Arc<State>,
     mut phase: watch::Receiver<Phase>,
     kind: ClientKind,
-    named: bool,
+    caps: ClientCaps,
 ) {
     let (mut reader, writer) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel(OUTBOX);
@@ -305,10 +343,12 @@ async fn serve(
         conn.clone(),
         state.terminals.events(),
         state.terminals.clone(),
-        named,
+        caps,
+        state.projects.clone(),
     ));
     let conn_id = conn.id;
     let terminals = state.terminals.clone();
+    let projects = state.projects.clone();
     let (read_done, read_done_rx) = oneshot::channel::<()>();
     let read = async move {
         // Lâchées à la sortie : les requêtes en cours sont interrompues.
@@ -379,18 +419,21 @@ async fn serve(
     };
     tokio::join!(read, write_loop(writer, rx, read_done_rx));
     terminals.disconnected(conn_id);
+    projects.disconnected(conn_id);
 }
 
 /// Relaie au client les événements des terminaux, jusqu'à la fermeture de la connexion. N'attend
 /// que la file de cette connexion ; un client trop lent perd des événements (`Lagged`), sauf les
 /// sorties : renvoyées alors pour chaque terminal sorti encore connu (le client les reçoit au plus
-/// deux fois, sans effet la seconde). Sans `named` (client qui n'annonce pas `CAP_LAYOUT_NAMED`),
-/// seuls les `LayoutChanged` de `main` partent : il prendrait les autres pour la principale.
+/// deux fois, sans effet la seconde), puis, à un client `project.v1`, `ProjectsChanged` à la révision
+/// courante : une rafale d'événements de terminaux ne laisse jamais sa barre périmée. Seuls partent
+/// les événements que le client sait lire (`ClientCaps::forwards`).
 pub(crate) async fn push_events(
     conn: ConnHandle,
     mut events: broadcast::Receiver<v1::Event>,
     terminals: Arc<Terminals>,
-    named: bool,
+    caps: ClientCaps,
+    projects: Arc<Projects>,
 ) {
     loop {
         let event = tokio::select! {
@@ -401,7 +444,12 @@ pub(crate) async fn push_events(
             Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 tracing::warn!(conn = conn.id, n, "événements de terminal perdus");
-                for event in terminals.exits() {
+                let changed = caps.project.then(|| v1::Event {
+                    kind: Some(v1::event::Kind::ProjectsChanged(v1::ProjectsChanged {
+                        revision: projects.revision(),
+                    })),
+                });
+                for event in terminals.exits().into_iter().chain(changed) {
                     let envelope = Envelope {
                         kind: Some(Kind::Event(event)),
                     };
@@ -413,10 +461,7 @@ pub(crate) async fn push_events(
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
-        if let Some(v1::event::Kind::LayoutChanged(l)) = &event.kind
-            && !named
-            && l.name != MAIN
-        {
+        if !caps.forwards(&event) {
             continue;
         }
         let envelope = Envelope {
@@ -516,16 +561,27 @@ fn lock_db(db: &Mutex<db::Db>) -> std::sync::MutexGuard<'_, db::Db> {
     db.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Nom canonique d'une disposition : vide (ancien client) = `main` ; `layout.named.v1` ne connaît
-/// que `main` et `floating`, un autre nom est refusé (`invalid_name`) au lieu d'ajouter une ligne.
-fn layout_name(name: String) -> Result<String, v1::Error> {
+/// Nom canonique d'une disposition : vide (ancien client) = `main` ; `main`, `floating`, `ui.sidebar`,
+/// et `ws:<id>` si l'espace `id` existe (disparu compris), sinon `unknown_workspace`. Un autre nom est
+/// refusé (`invalid_name`) au lieu d'ajouter une ligne.
+fn layout_name(name: String, db: &db::Db) -> Result<String, v1::Error> {
+    if let Some(id) = layout::layout_workspace_id(&name) {
+        return match db.workspace(id) {
+            Ok(Some(_)) => Ok(name),
+            Ok(None) => Err(projects::err(
+                "unknown_workspace",
+                format!("unknown workspace: {id}"),
+            )),
+            Err(e) => Err(db_error(e)),
+        };
+    }
     match name.as_str() {
         "" => Ok(MAIN.into()),
-        MAIN | FLOATING => Ok(name),
-        _ => Err(v1::Error {
-            code: "invalid_name".into(),
-            message: format!("disposition inconnue : {name}"),
-        }),
+        MAIN | FLOATING | SIDEBAR => Ok(name),
+        _ => Err(projects::err(
+            "invalid_name",
+            format!("disposition inconnue : {name}"),
+        )),
     }
 }
 
@@ -594,24 +650,27 @@ async fn handle(
             terminals.detach(&conn, detach);
             Done(v1::Empty {})
         }
-        Some(Method::LayoutGet(get)) => match layout_name(get.name) {
-            Err(e) => Error(e),
-            Ok(name) => match lock_db(&state.db).layout_get(&name) {
-                Ok((tree_json, version)) => response::Result::Layout(v1::Layout {
-                    tree_json,
-                    version,
-                    name,
-                }),
-                Err(e) => Error(db_error(e)),
-            },
-        },
-        Some(Method::LayoutSet(set)) => match layout_name(set.name) {
-            Err(e) => Error(e),
-            // Verrou gardé jusqu'à la diffusion : version vérifiée et écrite d'un tenant, et les
+        Some(Method::LayoutGet(get)) => {
+            let db = lock_db(&state.db);
+            match layout_name(get.name, &db) {
+                Err(e) => Error(e),
+                Ok(name) => match db.layout_get(&name) {
+                    Ok((tree_json, version)) => response::Result::Layout(v1::Layout {
+                        tree_json,
+                        version,
+                        name,
+                    }),
+                    Err(e) => Error(db_error(e)),
+                },
+            }
+        }
+        Some(Method::LayoutSet(set)) => {
+            // Verrou gardé jusqu'à la diffusion : nom et version vérifiés et écrits d'un tenant, et les
             // `LayoutChanged` partent dans l'ordre des écritures.
-            Ok(name) => {
-                let db = lock_db(&state.db);
-                let result = match db.layout_set(&name, &set.tree_json, set.expected_version) {
+            let db = lock_db(&state.db);
+            match layout_name(set.name, &db) {
+                Err(e) => Error(e),
+                Ok(name) => match db.layout_set(&name, &set.tree_json, set.expected_version) {
                     Ok(Ok(version)) => {
                         let changed = v1::LayoutChanged {
                             tree_json: set.tree_json,
@@ -631,24 +690,41 @@ async fn handle(
                         message: "disposition modifiée entre-temps".into(),
                     }),
                     Err(e) => Error(db_error(e)),
-                };
-                drop(db);
-                result
+                },
             }
-        },
+        }
         Some(Method::TerminalRelaunch(r)) => ok(terminals.relaunch(&r.terminal_id)),
         Some(Method::TerminalClear(c)) => ok(terminals.clear(&c.terminal_id)),
         Some(Method::TerminalReset(r)) => ok(terminals.reset(&r.terminal_id)),
         Some(Method::TerminalLastOutput(r)) => terminals
             .last_output(&r.terminal_id)
             .map_or_else(Error, response::Result::LastOutput),
-        // Traités par `serve` avant d'arriver ici.
-        Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
-            response::Result::Error(v1::Error {
-                code: "unknown_method".into(),
-                message: "méthode inconnue".into(),
-            })
-        }
+        // Vivacité des espaces : tâche 6.
+        Some(Method::ProjectList(_)) => state
+            .projects
+            .snapshot(&HashMap::new())
+            .map_or_else(|e| Error(db_error(e)), response::Result::ProjectSnapshot),
+        // Traités par `serve` avant d'arriver ici ; les mutations des projets, par la tâche 6.
+        Some(
+            Method::Shutdown(_)
+            | Method::TerminalInput(_)
+            | Method::TerminalResize(_)
+            | Method::ProjectAdd(_)
+            | Method::ProjectCreate(_)
+            | Method::ProjectRemove(_)
+            | Method::ProjectUpdate(_)
+            | Method::GroupUpdate(_)
+            | Method::GroupRemove(_)
+            | Method::WorkspaceUpdate(_)
+            | Method::WorkspaceForget(_)
+            | Method::WorkspaceActivate(_)
+            | Method::ProjectRefresh(_)
+            | Method::ImportOrca(_),
+        )
+        | None => response::Result::Error(v1::Error {
+            code: "unknown_method".into(),
+            message: "méthode inconnue".into(),
+        }),
     };
     permit.send(response(request.id, result));
 }
@@ -697,6 +773,50 @@ async fn closed(phase: &mut watch::Receiver<Phase>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caps_filter_events() {
+        let layout = |name: &str| v1::Event {
+            kind: Some(v1::event::Kind::LayoutChanged(v1::LayoutChanged {
+                name: name.into(),
+                ..Default::default()
+            })),
+        };
+        let projects = v1::Event {
+            kind: Some(v1::event::Kind::ProjectsChanged(v1::ProjectsChanged {
+                revision: 1,
+            })),
+        };
+        let all = ClientCaps {
+            layout_named: true,
+            layout_workspace: true,
+            project: true,
+        };
+        let none = ClientCaps::default();
+        for event in [
+            &projects,
+            &layout("ws:x"),
+            &layout("ui.sidebar"),
+            &layout("floating"),
+        ] {
+            assert!(all.forwards(event), "{event:?}");
+            assert!(!none.forwards(event), "{event:?}");
+        }
+        let named = ClientCaps {
+            layout_named: true,
+            ..none
+        };
+        assert!(named.forwards(&layout("floating")));
+        assert!(!named.forwards(&layout("ws:x")) && !named.forwards(&layout("ui.sidebar")));
+        assert!(!named.forwards(&projects));
+        for caps in [all, none, named] {
+            assert!(caps.forwards(&layout("main")));
+        }
+        let title = v1::Event {
+            kind: Some(v1::event::Kind::TerminalTitle(v1::TerminalTitle::default())),
+        };
+        assert!(none.forwards(&title));
+    }
 
     #[test]
     fn oversized_envelopes_never_reach_the_socket() {
