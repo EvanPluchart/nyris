@@ -1,5 +1,7 @@
 //! Presse-papiers du terminal : octets d'un collage, texte de « Copier le contexte du terminal ».
 
+use std::path::PathBuf;
+
 use nyris_protocol::v1;
 
 /// Texte collé, ou validé avec un saut de ligne : `\e[200~` et `\e[201~` retirés où qu'ils soient
@@ -49,6 +51,59 @@ pub fn context_text(
     }
     let screen = screen.join("\n");
     (screen.trim_end().to_owned(), ContextSource::Screen)
+}
+
+/// Chemins déposés ou image collée, cités pour le shell et séparés par une espace ; le nombre
+/// de chemins ignorés (non UTF-8, ou avec un caractère de contrôle que le collage retirerait).
+/// Un mot de `A-Za-z0-9_./@:-` (et `\` sous Windows) part nu : Claude Code ou Codex y
+/// reconnaissent une image. Sinon apostrophes (`'` → `'\''`), ou guillemets doubles sous Windows
+/// (`"` → `""`). Règles d'Orca (`shell-path-quoting.ts`), selon l'OS du client.
+pub fn quote_paths(paths: &[PathBuf], windows: bool) -> (String, usize) {
+    let words: Vec<String> = paths
+        .iter()
+        .filter_map(|p| p.to_str())
+        .filter(|p| !p.chars().any(char::is_control))
+        .map(|p| quote_path(p, windows))
+        .collect();
+    (words.join(" "), paths.len() - words.len())
+}
+
+fn quote_path(path: &str, windows: bool) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./@:-".contains(c) || windows && c == '\\';
+    if !path.is_empty() && path.chars().all(plain) {
+        path.to_owned()
+    } else if windows {
+        format!("\"{}\"", path.replace('"', "\"\""))
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+/// Image du presse-papiers écrite dans `temp_dir()/nyris-paste/<uuid v7>.<ext>` (dossier 0700,
+/// fichier neuf 0600 sous Unix).
+// ponytail: les anciennes images ne sont jamais effacées ; le nettoyage du dossier temporaire de
+// l'OS s'en charge. Purge au lancement si le dossier grossit.
+pub fn save_pasted_image(image: &gpui::Image) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir().join("nyris-paste");
+    std::fs::create_dir_all(&dir)?;
+    // Un lien posé là par un autre (`/tmp` partagé) : jamais suivi.
+    if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
+        return Err(std::io::Error::other("nyris-paste est un lien symbolique"));
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        // `/tmp` partagé (Linux) : échoue si le dossier est à un autre utilisateur.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        open.mode(0o600);
+    }
+    let name = format!("{}.{}", uuid::Uuid::now_v7(), image.format.extension());
+    let path = dir.join(name);
+    open.open(&path)?.write_all(&image.bytes)?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -104,5 +159,59 @@ mod tests {
                 ("$ ls\na b".into(), ContextSource::Screen)
             );
         }
+    }
+
+    #[test]
+    fn quote_paths_both_styles() {
+        let paths: Vec<PathBuf> = [
+            "/tmp/a-b_c.d@e:f",
+            "/tmp/mon fichier",
+            "/tmp/l'été",
+            "/tmp/x\x01y",
+            "/tmp/del\x7f",
+            "/tmp/c1\u{85}",
+            r#"C:\Users\a b\"q".txt"#,
+            r"C:\x\y.png",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        assert_eq!(
+            quote_paths(&paths, false),
+            (
+                [
+                    "/tmp/a-b_c.d@e:f",
+                    "'/tmp/mon fichier'",
+                    r"'/tmp/l'\''été'",
+                    r#"'C:\Users\a b\"q".txt'"#,
+                    r"'C:\x\y.png'",
+                ]
+                .join(" "),
+                3
+            )
+        );
+        assert_eq!(
+            quote_paths(&paths, true),
+            (
+                [
+                    "/tmp/a-b_c.d@e:f",
+                    r#""/tmp/mon fichier""#,
+                    r#""/tmp/l'été""#,
+                    r#""C:\Users\a b\""q"".txt""#,
+                    r"C:\x\y.png",
+                ]
+                .join(" "),
+                3
+            )
+        );
+        assert_eq!(quote_paths(&[], false), (String::new(), 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_skipped() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+        assert_eq!(quote_paths(&[bad, "/ok".into()], false), ("/ok".into(), 1));
     }
 }

@@ -119,6 +119,11 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `terminal.right_click_paste` (vrai sous Windows seulement), d'après
   `src/shared/settings/default-global-settings.ts` (même commit) ; valeurs et libellés seulement, code
   écrit pour Nyris.
+- Chemins collés (fichiers déposés, image collée), dans `crates/nyris-app/src/terminal/clipboard.rs`
+  (`quote_paths`) : mot de `A-Za-z0-9_./@:-` laissé nu (plus `\` sous Windows), sinon apostrophes
+  avec `'` → `'\''`, ou guillemets doubles avec `"` → `""` sous Windows, d'après
+  `src/shared/shell/launch/shell-path-quoting.ts` et `shell-argument-quoting.ts` (même commit) ; règles
+  seulement, code écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

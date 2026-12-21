@@ -26,6 +26,7 @@ tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 # Cibles des liens analysées comme les navigateurs (WHATWG) ; déjà dans l'arbre via gpui, même version.
 url = "2.5.9"
+uuid.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

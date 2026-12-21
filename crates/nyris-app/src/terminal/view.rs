@@ -3,13 +3,15 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter,
-    FocusHandle, Font, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, ScrollEvent, Styled, Subscription, Task, UTF16Selection, Window, div, font,
+    AnyWindowHandle, App, Bounds, ClipboardEntry, ClipboardItem, Context, EntityInputHandler,
+    EventEmitter, ExternalPaths, FocusHandle, Font, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Subscription, Task, UTF16Selection,
+    Window, div, font,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
@@ -18,7 +20,7 @@ use nyris_protocol::term::modes;
 use nyris_protocol::v1;
 use nyris_runtime::client::TerminalUpdate;
 
-use super::clipboard::paste_bytes;
+use super::clipboard::{paste_bytes, quote_paths, save_pasted_image};
 use super::element::{A11yRow, LineInput, TerminalElement, italic_fonts};
 use super::hyperlink::{self, LinkHit, LinkMenu, link_at};
 use super::keys::{KeyEncodeCtx, committed_bytes, encode};
@@ -503,10 +505,60 @@ impl TerminalView {
 
     /// Presse-papiers → file d'entrée, en un bloc (la file le découpe en morceaux de 64 KiB, sans
     /// frappe intercalée) ; encadré en mode collage, sélection effacée, vue en bas.
+    /// Une image sans texte : écrite dans un fichier temporaire (hors du fil de l'interface), son
+    /// chemin collé.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(text) = item.text() {
             self.paste_text(&text, cx);
+            return;
         }
+        let image = item.entries().iter().find_map(|e| match e {
+            ClipboardEntry::Image(image) => Some(image.clone()),
+            _ => None,
+        });
+        let Some(image) = image.filter(|_| self.marking.is_none()) else {
+            return;
+        };
+        let saved = cx
+            .background_executor()
+            .spawn(async move { save_pasted_image(&image) });
+        cx.spawn(async move |this, cx| {
+            let saved = saved.await;
+            this.update(cx, |v, cx| match saved {
+                Ok(path) => v.paste_paths(&[path], cx),
+                Err(e) => {
+                    tracing::warn!("image collée non écrite : {e}");
+                    struct NotPasted;
+                    show_toast(
+                        Notification::warning(e.to_string())
+                            .title("Image non collée")
+                            .id::<NotPasted>(),
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Chemins (fichiers déposés, image collée) collés, cités pour le shell ; un avis si certains
+    /// sont ignorés.
+    fn paste_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let (text, skipped) = quote_paths(paths, cfg!(windows));
+        if skipped > 0 {
+            struct Skipped;
+            show_toast(
+                Notification::warning("Nom avec caractère de contrôle ou illisible.")
+                    .title("Fichier ignoré")
+                    .id::<Skipped>(),
+                cx,
+            );
+        }
+        self.paste_text(&text, cx);
     }
 
     /// Texte collé (presse-papiers, sélection primaire) : un seul chemin, `paste_bytes`.
@@ -980,6 +1032,16 @@ impl TerminalView {
     /// Clic n'importe où dans le panneau (grille ou bandeau), avant tout autre écouteur : il prend
     /// le focus et l'espace de travail l'apprend.
     fn click_focus(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_focus(window, cx);
+    }
+
+    /// Fichiers déposés sur le panneau : il prend le focus, puis les chemins sont collés.
+    fn drop_paths(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_focus(window, cx);
+        self.paste_paths(paths.paths(), cx);
+    }
+
+    fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus_handle.is_focused(window) {
             self.focus_handle.focus(window, cx);
             cx.emit(TerminalEvent::Focused);
@@ -1557,6 +1619,7 @@ impl Render for TerminalView {
             .key_context("Terminal")
             .track_focus(&self.focus_handle)
             .capture_any_mouse_down(cx.listener(Self::click_focus))
+            .on_drop(cx.listener(Self::drop_paths))
             // Maj change le pointeur (sélection locale ou rapport au programme) : sans attendre un
             // autre rendu.
             .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
@@ -4538,6 +4601,66 @@ mod tests {
         s.button_click(at(20, 2), MouseButton::Right, shift());
         assert!(s.context_menu());
         assert!(s.inputs().is_empty());
+    }
+
+    /// Fichiers déposés : la vue prend le focus, les chemins partent comme un collage, cités pour
+    /// le shell ; un chemin avec un caractère de contrôle est ignoré, avec un avis.
+    #[gpui::test]
+    fn dropped_paths_are_quoted(cx: &mut TestAppContext) {
+        use gpui::{ExternalPaths, FileDropEvent};
+        use gpui_kit::component::WindowExt as _;
+        let mut s = rooted(cx);
+        let focus = s.view.read_with(s.cx, |v, _| v.focus_handle.clone());
+        s.cx.update(|window, cx| window.blur(cx));
+        s.cx.update(|window, _| assert!(!focus.is_focused(window)));
+        assert_eq!(s.cx.update(|w, cx| w.notifications(cx).len()), 0);
+        let paths = ["/tmp/plain.png", "/tmp/l'été 1.txt", "/tmp/x\x01y"];
+        let paths = ExternalPaths(paths.iter().map(PathBuf::from).collect::<Vec<_>>().into());
+        let position = at(2, 1);
+        s.cx.simulate_event(FileDropEvent::Entered { position, paths });
+        frame(s.cx);
+        s.cx.simulate_event(FileDropEvent::Submit { position });
+        frame(s.cx);
+        let expected = if cfg!(windows) {
+            r#"/tmp/plain.png "/tmp/l'été 1.txt""#
+        } else {
+            r"/tmp/plain.png '/tmp/l'\''été 1.txt'"
+        };
+        assert_eq!(s.inputs(), [expected.as_bytes().to_vec()]);
+        s.cx.update(|window, _| assert!(focus.is_focused(window)));
+        assert_eq!(
+            s.cx.update(|window, cx| window.notifications(cx).len()),
+            1,
+            "Fichier ignoré"
+        );
+    }
+
+    /// Image collée (presse-papiers sans texte) : écrite sous `temp_dir()/nyris-paste`, son chemin
+    /// collé.
+    #[gpui::test]
+    fn pasted_image_becomes_path(cx: &mut TestAppContext) {
+        let mut s = rooted(cx);
+        let bytes = b"\x89PNG synthetique".to_vec();
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes.clone());
+        s.cx.write_to_clipboard(ClipboardItem::new_image(&image));
+        s.view.update(s.cx, |v, cx| v.paste(cx));
+        frame(s.cx);
+        let sent = s.inputs();
+        assert_eq!(sent.len(), 1, "un seul collage : {sent:?}");
+        let dir = std::env::temp_dir().join("nyris-paste");
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                sent[0]
+                    == quote_paths(std::slice::from_ref(p), cfg!(windows))
+                        .0
+                        .into_bytes()
+            })
+            .expect("le chemin collé est un fichier de nyris-paste");
+        assert_eq!(file.extension().unwrap(), "png");
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// Clic milieu hors d'un lien : sous Linux, la sélection primaire est collée (encadrée en mode
