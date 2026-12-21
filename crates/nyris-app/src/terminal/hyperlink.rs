@@ -863,9 +863,17 @@ pub(crate) mod tests {
 
     #[test]
     fn link_scheme_allowlist() {
-        for ok in ["http://a.b", "HTTPS://a.b/c", "file:///tmp/x"] {
+        // Cible `file` locale de la plateforme (`/tmp/x` ; sous Windows, une lettre de lecteur).
+        #[cfg(not(windows))]
+        let local = "file:///tmp/x";
+        #[cfg(windows)]
+        let local = "file:///C:/tmp/x";
+        for ok in ["http://a.b", "HTTPS://a.b/c", local] {
             assert!(openable(ok), "{ok}");
         }
+        // Sous Windows, un chemin sans lecteur n'est pas local.
+        #[cfg(windows)]
+        assert!(!openable("file:///tmp/x"));
         for no in [
             "javascript:alert(1)",
             "ssh://host",
