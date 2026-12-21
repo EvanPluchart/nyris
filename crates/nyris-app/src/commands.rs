@@ -38,7 +38,8 @@ actions!(
         FontSizeReset,
         CopyTerminalContext,
         RenamePane,
-        ClearPaneTitle
+        ClearPaneTitle,
+        OpenQuickCommands
     ]
 );
 
@@ -260,6 +261,13 @@ pub fn commands() -> Vec<CommandInfo> {
             "Terminal",
             &["titre", "nom", "retirer"],
         ),
+        // Sans raccourci : menu en haut du panneau actif (`quick_commands` des réglages).
+        command(
+            OpenQuickCommands,
+            "Commandes rapides…",
+            "Terminal",
+            &["commande", "envoyer", "quick"],
+        ),
     ]
 }
 
@@ -291,9 +299,9 @@ mod tests {
             );
         }
         // Six commandes de panneaux, dix de presse-papiers, de sélection, d'écran et de police, trois
-        // de recherche, deux de titre.
+        // de recherche, deux de titre, une de commandes rapides.
         let terminal = list.iter().filter(|c| c.category == "Terminal").count();
-        assert_eq!(terminal, 21);
+        assert_eq!(terminal, 22);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

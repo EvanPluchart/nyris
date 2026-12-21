@@ -2806,4 +2806,139 @@ mod pane_tests {
         s.ring("a");
         assert!(s.shown("bell-rim", "a"), "une seconde passée : rallumé");
     }
+
+    /// Réglages des tests de commandes rapides : menu au clic droit partout (Windows colle par
+    /// défaut) et `quick` en `quick_commands`.
+    fn quick_settings(dir: &std::path::Path, quick: &str) -> std::path::PathBuf {
+        let path = dir.join("settings.json");
+        let json =
+            format!(r#"{{"terminal":{{"right_click_paste":false}},"quick_commands":{quick}}}"#);
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    const QUICK: &str = r#"[{"label":"Statut","command":"git status"},
+        {"label":"Build","command":"cd src\nmake"},
+        {"label":"Insérer","command":"echo ","append_enter":false}]"#;
+
+    impl Setup<'_> {
+        fn click_on(&mut self, selector: &'static str) {
+            self.frame();
+            let bounds = self.cx.debug_bounds(selector).expect(selector);
+            self.cx
+                .simulate_click(bounds.center(), Modifiers::default());
+            self.frame();
+        }
+
+        fn right_click(&mut self, id: &str) {
+            self.frame();
+            let at = self
+                .cx
+                .debug_bounds(selector("terminal", id))
+                .unwrap()
+                .center();
+            self.cx
+                .simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+            self.cx
+                .simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+            self.frame();
+        }
+
+        fn menu_open(&mut self) -> bool {
+            self.frame();
+            self.cx.debug_bounds("terminal-menu").is_some()
+        }
+    }
+
+    /// `OpenQuickCommands` (palette) : menu des commandes rapides seules, en haut du panneau actif ;
+    /// Échap le ferme sans rien envoyer ; une entrée part au panneau actif, brute (lignes jointes,
+    /// Entrée finale), et lui rend le focus. En mode sélection, refusée.
+    #[gpui::test]
+    fn quick_command_sent_to_active_pane(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = setup(cx, Some(quick_settings(dir.path(), QUICK)));
+        s.cx.update(|window, _| window.activate_window());
+        s.typed("a");
+        s.typed("b");
+        let b = s.view("b");
+        b.update_in(s.cx, |v, window, cx| v.open_quick_commands(window, cx));
+        assert!(s.menu_open());
+        let menu = s.cx.debug_bounds("terminal-menu").unwrap();
+        let pane = s.cx.debug_bounds(selector("terminal", "b")).unwrap();
+        assert!(
+            pane.contains(&menu.origin) && menu.top() < pane.top() + px(40.),
+            "en haut du panneau actif : {menu:?} dans {pane:?}"
+        );
+        assert!(s.cx.debug_bounds("menu-copy").is_none(), "commandes seules");
+        assert!(s.cx.debug_bounds("menu-quick-empty").is_none());
+        s.cx.simulate_keystrokes("escape");
+        assert!(!s.menu_open(), "Échap ferme");
+        assert!(s.focused("b"), "focus rendu au terminal");
+        assert_eq!(s.typed("b"), b"");
+
+        b.update_in(s.cx, |v, window, cx| v.open_quick_commands(window, cx));
+        s.click_on("menu-quick-1");
+        assert!(!s.menu_open());
+        assert_eq!(s.typed("b"), b"cd src; make\r");
+        assert_eq!(s.typed("a"), b"");
+        assert!(s.focused("b"));
+        b.update_in(s.cx, |v, window, cx| v.open_quick_commands(window, cx));
+        s.click_on("menu-quick-2");
+        assert_eq!(s.typed("b"), b"echo", "sans Entrée");
+
+        // Mode sélection : rien ne part.
+        b.update_in(s.cx, |v, window, cx| v.open_quick_commands(window, cx));
+        b.update(s.cx, |v, cx| v.select_mode(cx));
+        s.click_on("menu-quick-0");
+        assert_eq!(s.typed("b"), b"", "refusée en mode sélection");
+        let toasts = s.cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(toasts, 1, "un avis le dit");
+    }
+
+    /// Clic droit sur `a` (`b` actif) : la section des commandes rapides suit les actions du
+    /// terminal, et l'entrée choisie part au panneau cliqué.
+    #[gpui::test]
+    fn context_menu_quick_command_goes_to_clicked_pane(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = setup(cx, Some(quick_settings(dir.path(), QUICK)));
+        s.cx.update(|window, _| window.activate_window());
+        s.typed("a");
+        s.typed("b");
+        s.right_click("a");
+        assert!(s.cx.debug_bounds("menu-copy").is_some(), "menu du terminal");
+        s.click_on("menu-quick-0");
+        assert!(!s.menu_open());
+        assert_eq!(s.typed("a"), b"git status\r");
+        assert_eq!(s.typed("b"), b"");
+        assert!(s.focused("a"));
+    }
+
+    /// Aucune commande rapide : l'entrée « modifier les réglages » lance `OpenSettings` (différée :
+    /// un envoi immédiat relirait la vue en pleine mise à jour) et ferme le menu.
+    #[gpui::test]
+    fn quick_commands_empty_entry_opens_settings(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = setup(cx, Some(quick_settings(dir.path(), "[]")));
+        s.cx.update(|window, _| window.activate_window());
+        let opened = Arc::new(AtomicUsize::new(0));
+        let counter = opened.clone();
+        s.cx.update(|_, cx| {
+            cx.on_action(move |_: &crate::commands::OpenSettings, _| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+        s.typed("b");
+        s.right_click("b");
+        s.click_on("menu-quick-empty");
+        assert!(!s.menu_open());
+        assert_eq!(opened.load(Ordering::SeqCst), 1, "réglages ouverts");
+        // Même entrée dans le menu de la palette.
+        let b = s.view("b");
+        b.update_in(s.cx, |v, window, cx| v.open_quick_commands(window, cx));
+        s.click_on("menu-quick-empty");
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+        assert_eq!(s.typed("b"), b"");
+    }
 }

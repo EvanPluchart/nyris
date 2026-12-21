@@ -12,6 +12,7 @@ pub mod link;
 pub mod metrics;
 pub mod model;
 pub mod mouse;
+pub mod quick_commands;
 pub mod search;
 pub mod selection;
 pub mod theme;

@@ -81,6 +81,11 @@ impl Default for TerminalSettings {
 }
 
 impl Settings {
+    /// Valeur d'une clé racine non reconnue (`quick_commands`…), telle que lue.
+    pub fn root_value(&self, key: &str) -> Option<&Value> {
+        self.rest.get(key)
+    }
+
     /// Réglages du terminal. Une valeur invalide garde le défaut et ajoute un avertissement (en
     /// français, nommant la clé) ; le reste du fichier reste valide. Les nombres hors bornes sont
     /// ramenés dans leurs bornes, avec un avertissement (`bounded`, pour toute clé bornée).
@@ -224,12 +229,14 @@ impl Settings {
     }
 }
 
-/// Avertissements des réglages du terminal (valeur invalide, hors bornes) dans un toast, à chaque
-/// lecture de `settings.json` (lancement ; rechargement s'il en vient un). Un seul toast, remplacé à
-/// chaque lecture, sans fermeture automatique : il reste jusqu'à ce qu'on l'ait lu.
+/// Avertissements des réglages du terminal (valeur invalide, hors bornes) et des commandes rapides
+/// ignorées dans un toast, à chaque lecture de `settings.json` (lancement ; rechargement s'il en
+/// vient un). Un seul toast, remplacé à chaque lecture, sans fermeture automatique : il reste
+/// jusqu'à ce qu'on l'ait lu.
 pub(crate) fn show_warnings(settings: &Settings, cx: &mut App) {
     struct SettingsToast;
-    let (_, warnings) = settings.terminal();
+    let (_, mut warnings) = settings.terminal();
+    warnings.extend(crate::terminal::quick_commands::quick_commands(settings).1);
     if warnings.is_empty() {
         return;
     }
@@ -417,13 +424,21 @@ mod tests {
                 .update(cx, |_, window, cx| window.notifications(cx).len())
                 .unwrap()
         };
+        cx.update(|cx| show_warnings(&Settings::default(), cx));
+        cx.run_until_parked();
+        assert_eq!(toasts(cx), 0, "rien à signaler");
+        // Commande rapide ignorée : signalée aussi.
+        let quick = write(dir.path(), r#"{"quick_commands":[{"label":"L"}]}"#);
+        let Loaded::Ok(quick) = load(&quick) else {
+            panic!("réglages attendus");
+        };
+        cx.update(|cx| show_warnings(&quick, cx));
+        cx.run_until_parked();
+        assert_eq!(toasts(cx), 1);
         let path = write(dir.path(), r#"{"terminal":{"font_size":200}}"#);
         let Loaded::Ok(settings) = load(&path) else {
             panic!("réglages attendus");
         };
-        cx.update(|cx| show_warnings(&Settings::default(), cx));
-        cx.run_until_parked();
-        assert_eq!(toasts(cx), 0, "rien à signaler");
         cx.update(|cx| show_warnings(&settings, cx));
         cx.run_until_parked();
         assert_eq!(toasts(cx), 1);

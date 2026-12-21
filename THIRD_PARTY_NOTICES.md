@@ -150,6 +150,13 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   survol (bouton tenu, fenêtre inactive) d'après `src/renderer/src/lib/pane-manager/pane-focus/focus-follows-mouse.ts` ;
   réglage `terminal.focus_follows_mouse` faux par défaut d'après `src/shared/settings/default-global-settings.ts`
   l. 131 (même commit) ; valeurs et règles seulement, code écrit pour Nyris.
+- Commandes rapides, dans `crates/nyris-app/src/terminal/quick_commands.rs` et `context_menu.rs` :
+  libellé de 80 et commande de 4000 caractères au plus (l. 11–14), liste vide par défaut (l. 17),
+  `append_enter` vrai s'il manque, lignes coupées, vides retirées et jointes par `"; "` (l. 238–252),
+  Entrée `\r` finale (l. 230) d'après `src/shared/terminal/quick-commands/terminal-quick-commands.ts` ;
+  section du menu du terminal et entrée de liste vide d'après
+  `src/renderer/src/components/terminal-pane/quick-commands/TerminalQuickCommandsSubmenu.tsx` (même
+  commit) ; valeurs et règles seulement, code écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

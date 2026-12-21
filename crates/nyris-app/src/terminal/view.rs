@@ -32,6 +32,7 @@ use super::mouse::{
     MouseAction, MouseMode, ReportButton, ScrollAccumulator, autoscroll_lines, cell_at,
     encode_mouse, mouse_mode, side_at,
 };
+use super::quick_commands::configured_quick_commands;
 use super::search::SearchBar;
 use super::selection::{GridPoint, MarkMove, Selection, SelectionKind, Side, mark_move};
 use super::theme::{Rgb, TermPalette, effective_cursor, palette_for};
@@ -557,7 +558,7 @@ impl TerminalView {
         let Some(image) = image else {
             return;
         };
-        if self.refused_in_mark_mode(cx) {
+        if self.refused_in_mark_mode("Collage ignoré (mode sélection)", cx) {
             return;
         }
         let saved = cx
@@ -603,7 +604,7 @@ impl TerminalView {
 
     /// Texte collé (presse-papiers, sélection primaire) : un seul chemin, `paste_bytes`.
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.refused_in_mark_mode(cx) {
+        if self.refused_in_mark_mode("Collage ignoré (mode sélection)", cx) {
             return;
         }
         let bracketed = self.model.modes & modes::BRACKETED_PASTE != 0;
@@ -617,16 +618,14 @@ impl TerminalView {
         self.send(bytes, cx);
     }
 
-    /// Mode sélection (marque) : un collage est jeté, un avis le dit (remplacé, pas empilé).
-    fn refused_in_mark_mode(&self, cx: &mut App) -> bool {
+    /// Mode sélection (marque) : un collage ou une commande rapide est jeté, un avis le dit
+    /// (`message`, remplacé, pas empilé).
+    pub(super) fn refused_in_mark_mode(&self, message: &'static str, cx: &mut App) -> bool {
         if self.marking.is_none() {
             return false;
         }
         struct PasteIgnored;
-        show_toast(
-            Notification::warning("Collage ignoré (mode sélection)").id::<PasteIgnored>(),
-            cx,
-        );
+        show_toast(Notification::warning(message).id::<PasteIgnored>(), cx);
         true
     }
 
@@ -1259,7 +1258,8 @@ impl TerminalView {
                     let menu = LinkMenu {
                         uri,
                         context: true,
-                        row,
+                        quick: Some(configured_quick_commands(cx)),
+                        row: Some(row),
                     };
                     self.open_link_menu(menu, window, cx);
                     // Le panneau, focalisable, reprendrait le focus à ce même appui.
@@ -1421,7 +1421,8 @@ impl TerminalView {
                 LinkMenu {
                     uri: Some(uri),
                     context: false,
-                    row,
+                    quick: None,
+                    row: Some(row),
                 },
                 window,
                 cx,

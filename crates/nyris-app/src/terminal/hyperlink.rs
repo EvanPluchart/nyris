@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use gpui::{
     Anchor, App, Bounds, ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Pixels, Styled, Window, anchored, deferred, div, px,
+    KeyDownEvent, ParentElement, Pixels, Styled, Window, anchored, deferred, div, point, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme, Sizable as _, ThemeStyled as _, h_flex, v_flex};
@@ -16,6 +16,7 @@ use nyris_protocol::v1;
 use url::{Position, Url};
 
 use super::model::ScreenModel;
+use super::quick_commands::QuickCommand;
 use super::view::TerminalView;
 
 /// Au-delà, une URL détectée est ignorée (et le démon n'envoie pas une cible OSC 8 plus longue).
@@ -111,14 +112,16 @@ pub fn link_at(model: &ScreenModel, line: i64, col: u16) -> Option<LinkHit> {
 }
 
 /// Menu du terminal : actions d'un lien (clic simple sur lui), celles du terminal (`context`, clic
-/// droit, `context_menu.rs`), ou les deux (clic droit sur un lien) ; et la rangée cliquée (à
-/// l'abscisse du clic, en coordonnées de la fenêtre). Le menu s'ouvre dessous, ou dessus s'il n'y
-/// tient pas : jamais sur elle, pour qu'un double clic retombe sur la grille.
+/// droit, `context_menu.rs`), ou les deux (clic droit sur un lien) ; les commandes rapides lues à
+/// l'ouverture (`quick` : clic droit, palette) ; et la rangée cliquée (à l'abscisse du clic, en
+/// coordonnées de la fenêtre). Le menu s'ouvre dessous, ou dessus s'il n'y tient pas : jamais sur
+/// elle, pour qu'un double clic retombe sur la grille. Sans rangée (palette) : en haut du panneau.
 #[derive(Clone, Debug)]
 pub struct LinkMenu {
     pub uri: Option<String>,
     pub context: bool,
-    pub row: Bounds<Pixels>,
+    pub quick: Option<Vec<QuickCommand>>,
+    pub row: Option<Bounds<Pixels>>,
 }
 
 /// Reste de la cible (chemin…) affiché au plus : barre d'état, menu.
@@ -211,6 +214,10 @@ impl TerminalView {
         let context = menu
             .context
             .then(|| self.context_items(menu.uri.is_some(), cx));
+        let quick = menu
+            .quick
+            .as_deref()
+            .map(|list| self.quick_items(list, menu.context || menu.uri.is_some(), cx));
         let body = v_flex()
             .id("terminal-menu")
             .debug_selector(|| "terminal-menu".into())
@@ -228,14 +235,23 @@ impl TerminalView {
             .gap_1()
             .max_w(px(420.))
             .children(link)
-            .children(context);
-        Some(deferred(
-            anchored()
+            .children(context)
+            .children(quick);
+        let place = anchored().snap_to_window_with_margin(px(8.));
+        let place = match menu.row {
+            Some(row) => place
                 .anchor(Anchor::TopLeft)
-                .attach(menu.row, Anchor::BottomLeft)
-                .snap_to_window_with_margin(px(8.))
-                .child(body),
-        ))
+                .attach(row, Anchor::BottomLeft),
+            // En place : au coin du panneau (élément absolu en haut à gauche de la vue).
+            None => place.offset(point(px(8.), px(8.))),
+        };
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .child(deferred(place.child(body))),
+        )
     }
 
     /// Partie « lien » du menu : cible affichée, « Ouvrir le lien », « Copier le lien ».

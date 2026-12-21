@@ -1,13 +1,20 @@
 //! Menu du terminal, ouvert par un clic droit (Orca, `context-menu/TerminalContextMenu.tsx`,
 //! entrées et libellés seulement) : il s'ajoute aux actions d'un lien dans le menu de
-//! `hyperlink.rs`, pour un seul menu sur un lien.
+//! `hyperlink.rs`, pour un seul menu sur un lien. Les commandes rapides y ont leur section (Orca,
+//! `quick-commands/TerminalQuickCommandsSubmenu.tsx`, en section plutôt qu'en sous-menu : le menu
+//! est une colonne de boutons) ; seules, elles forment le menu de `OpenQuickCommands`.
 
-use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, px};
+use gpui::{
+    Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement as _,
+    Styled, Window, div, px,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, v_flex};
 
+use super::hyperlink::LinkMenu;
+use super::quick_commands::{QuickCommand, configured_quick_commands, input_bytes};
 use super::view::TerminalView;
-use crate::commands::{ClearPaneTitle, RenamePane, SplitDown, SplitRight};
+use crate::commands::{ClearPaneTitle, OpenSettings, RenamePane, SplitDown, SplitRight};
 
 /// Entrées : sélecteur de test, libellé, action. Le menu se ferme et rend le focus à la vue avant
 /// l'action, qui appelle la vue directement (les actions `nyris::` exigent son focus).
@@ -77,6 +84,91 @@ impl TerminalView {
         });
         let list = v_flex().gap_1().min_w(px(180.)).children(items);
         if after_link {
+            list.border_t_1().border_color(border).pt_1()
+        } else {
+            list
+        }
+    }
+
+    /// Menu des commandes rapides seul, en haut du panneau (`OpenQuickCommands`, palette).
+    pub fn open_quick_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = LinkMenu {
+            uri: None,
+            context: false,
+            quick: Some(configured_quick_commands(cx)),
+            row: None,
+        };
+        self.open_link_menu(menu, window, cx);
+    }
+
+    /// Envoi brut par la file d'entrée (sans mode collage), puis focus au terminal ; refusé en mode
+    /// sélection, comme un collage.
+    pub fn run_quick_command(
+        &mut self,
+        cmd: &QuickCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refused_in_mark_mode("Commande rapide ignorée (mode sélection)", cx) {
+            return;
+        }
+        self.send(input_bytes(cmd), cx);
+        self.focus_handle().clone().focus(window, cx);
+    }
+
+    /// Section des commandes rapides (libellés assainis à la lecture) ; liste vide : une entrée
+    /// ouvre les réglages. `after` : sous d'autres entrées, séparée par un trait.
+    pub(super) fn quick_items(
+        &self,
+        list: &[QuickCommand],
+        after: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let items = list.iter().enumerate().map(|(ix, cmd)| {
+            let cmd = cmd.clone();
+            Button::new(("menu-quick", ix))
+                .debug_selector(move || format!("menu-quick-{ix}"))
+                .label(cmd.label.clone())
+                .accessibility_label(cmd.label.clone())
+                .ghost()
+                .xsmall()
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    v.close_link_menu(window, cx);
+                    v.run_quick_command(&cmd, window, cx);
+                }))
+        });
+        let empty = list.is_empty().then(|| {
+            let label = "Aucune commande rapide — modifier les réglages";
+            Button::new("menu-quick-empty")
+                .debug_selector(|| "menu-quick-empty".into())
+                .label(label)
+                .accessibility_label(label)
+                .ghost()
+                .xsmall()
+                // Différée : l'app ouvre les réglages hors de la mise à jour de la vue.
+                .on_click(cx.listener(|v, _, window, cx| {
+                    v.close_link_menu(window, cx);
+                    window.dispatch_action(Box::new(OpenSettings), cx);
+                }))
+        });
+        let list = v_flex()
+            .id("menu-quick-list")
+            .gap_1()
+            .min_w(px(180.))
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Commandes rapides"),
+            )
+            .children(items)
+            .children(empty);
+        if after {
             list.border_t_1().border_color(border).pt_1()
         } else {
             list
