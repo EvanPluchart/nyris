@@ -53,56 +53,60 @@ pub fn context_text(
     (screen.trim_end().to_owned(), ContextSource::Screen)
 }
 
-/// Chemins déposés ou image collée, cités pour le shell et séparés par une espace ; le nombre
-/// de chemins ignorés (non UTF-8, ou avec un caractère de contrôle que le collage retirerait).
-/// Un mot de `A-Za-z0-9_./@:-` (et `\` sous Windows) part nu : Claude Code ou Codex y
-/// reconnaissent une image. Sinon apostrophes (`'` → `'\''`), ou guillemets doubles sous Windows
-/// (`"` → `""`). Règles d'Orca (`shell-path-quoting.ts`), selon l'OS du client.
+/// Chemins déposés ou collés, cités pour le shell et séparés par une espace ; le nombre de
+/// chemins ignorés. Un mot de `A-Za-z0-9_./@:-` (et `\` sous Windows) part nu : Claude Code ou
+/// Codex y reconnaissent une image. Sinon apostrophes (`'` → `'\''`), ou guillemets doubles sous
+/// Windows. Règles d'Orca (`shell-path-quoting.ts`), selon l'OS du client.
 pub fn quote_paths(paths: &[PathBuf], windows: bool) -> (String, usize) {
     let words: Vec<String> = paths
         .iter()
-        .filter_map(|p| p.to_str())
-        .filter(|p| !p.chars().any(char::is_control))
-        .map(|p| quote_path(p, windows))
+        .filter_map(|p| quote_path(p.to_str()?, windows))
         .collect();
     (words.join(" "), paths.len() - words.len())
 }
 
-fn quote_path(path: &str, windows: bool) -> String {
+/// `None` pour un chemin qu'aucune citation ne protège dans tous les shells : un caractère de
+/// contrôle (le collage le retirerait) ; sous Unix, `\` (fish le lit entre apostrophes) ; sous
+/// Windows, ce que PowerShell (`$`, `` ` ``, guillemets typographiques lus comme `"`) ou cmd (`%`,
+/// `!`, `^`) développent entre guillemets, et `"`.
+fn quote_path(path: &str, windows: bool) -> Option<String> {
+    if path.chars().any(char::is_control) {
+        return None;
+    }
     let plain = |c: char| c.is_ascii_alphanumeric() || "_./@:-".contains(c) || windows && c == '\\';
     if !path.is_empty() && path.chars().all(plain) {
-        path.to_owned()
+        Some(path.to_owned())
     } else if windows {
-        format!("\"{}\"", path.replace('"', "\"\""))
+        const UNSAFE: [char; 9] = [
+            '$', '`', '%', '!', '^', '"', '\u{201C}', '\u{201D}', '\u{201E}',
+        ];
+        (!path.contains(UNSAFE)).then(|| format!("\"{path}\""))
     } else {
-        format!("'{}'", path.replace('\'', r"'\''"))
+        (!path.contains('\\')).then(|| format!("'{}'", path.replace('\'', r"'\''")))
     }
 }
 
-/// Image du presse-papiers écrite dans `temp_dir()/nyris-paste/<uuid v7>.<ext>` (dossier 0700,
-/// fichier neuf 0600 sous Unix).
-// ponytail: les anciennes images ne sont jamais effacées ; le nettoyage du dossier temporaire de
-// l'OS s'en charge. Purge au lancement si le dossier grossit.
+/// Image du presse-papiers écrite dans un dossier neuf `temp_dir()/nyris-paste-*` (`mkdtemp` :
+/// nom aléatoire, 0700 sous Unix, créé d'un coup ; jamais un dossier fixe d'un `/tmp` partagé),
+/// fichier `<uuid v7>.<ext>`.
+// ponytail: dossiers jamais effacés ; le nettoyage du dossier temporaire de l'OS s'en charge.
+// Purge au lancement s'ils s'accumulent.
 pub fn save_pasted_image(image: &gpui::Image) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
-    let dir = std::env::temp_dir().join("nyris-paste");
-    std::fs::create_dir_all(&dir)?;
-    // Un lien posé là par un autre (`/tmp` partagé) : jamais suivi.
-    if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
-        return Err(std::io::Error::other("nyris-paste est un lien symbolique"));
-    }
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        // `/tmp` partagé (Linux) : échoue si le dossier est à un autre utilisateur.
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        open.mode(0o600);
-    }
-    let name = format!("{}.{}", uuid::Uuid::now_v7(), image.format.extension());
-    let path = dir.join(name);
-    open.open(&path)?.write_all(&image.bytes)?;
+    let dir = tempfile::Builder::new()
+        .prefix("nyris-paste-")
+        .tempdir()?
+        .keep();
+    let path = dir.join(format!(
+        "{}.{}",
+        uuid::Uuid::now_v7(),
+        image.format.extension()
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?
+        .write_all(&image.bytes)?;
     Ok(path)
 }
 
@@ -166,12 +170,26 @@ mod tests {
         let paths: Vec<PathBuf> = [
             "/tmp/a-b_c.d@e:f",
             "/tmp/mon fichier",
-            "/tmp/l'été",
+            "/tmp/Capture d'écran.png",
+            // Caractères de contrôle : ignorés partout.
             "/tmp/x\x01y",
             "/tmp/del\x7f",
             "/tmp/c1\u{85}",
-            r#"C:\Users\a b\"q".txt"#,
+            // Barre oblique inverse : fish la lit entre apostrophes.
             r"C:\x\y.png",
+            r"/tmp/a\'b",
+            r"C:\a b\x.txt",
+            // Développés par PowerShell (`$`, `` ` ``, guillemets typographiques) ou cmd (`%`, `!`,
+            // `^`), ou fin des guillemets.
+            "/tmp/$HOME",
+            "/tmp/a`b",
+            "/tmp/50%",
+            "/tmp/oui!",
+            "/tmp/a^b",
+            "/tmp/\"q\"",
+            "/tmp/\u{201C}x",
+            "/tmp/\u{201D}x",
+            "/tmp/\u{201E}x",
         ]
         .iter()
         .map(PathBuf::from)
@@ -182,12 +200,19 @@ mod tests {
                 [
                     "/tmp/a-b_c.d@e:f",
                     "'/tmp/mon fichier'",
-                    r"'/tmp/l'\''été'",
-                    r#"'C:\Users\a b\"q".txt'"#,
-                    r"'C:\x\y.png'",
+                    r"'/tmp/Capture d'\''écran.png'",
+                    "'/tmp/$HOME'",
+                    "'/tmp/a`b'",
+                    "'/tmp/50%'",
+                    "'/tmp/oui!'",
+                    "'/tmp/a^b'",
+                    "'/tmp/\"q\"'",
+                    "'/tmp/\u{201C}x'",
+                    "'/tmp/\u{201D}x'",
+                    "'/tmp/\u{201E}x'",
                 ]
                 .join(" "),
-                3
+                6
             )
         );
         assert_eq!(
@@ -196,12 +221,13 @@ mod tests {
                 [
                     "/tmp/a-b_c.d@e:f",
                     r#""/tmp/mon fichier""#,
-                    r#""/tmp/l'été""#,
-                    r#""C:\Users\a b\""q"".txt""#,
+                    r#""/tmp/Capture d'écran.png""#,
                     r"C:\x\y.png",
+                    r#""/tmp/a\'b""#,
+                    r#""C:\a b\x.txt""#,
                 ]
                 .join(" "),
-                3
+                12
             )
         );
         assert_eq!(quote_paths(&[], false), (String::new(), 0));

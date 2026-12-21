@@ -121,9 +121,11 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   écrit pour Nyris.
 - Chemins collés (fichiers déposés, image collée), dans `crates/nyris-app/src/terminal/clipboard.rs`
   (`quote_paths`) : mot de `A-Za-z0-9_./@:-` laissé nu (plus `\` sous Windows), sinon apostrophes
-  avec `'` → `'\''`, ou guillemets doubles avec `"` → `""` sous Windows, d'après
+  avec `'` → `'\''`, ou guillemets doubles sous Windows, d'après
   `src/shared/shell/launch/shell-path-quoting.ts` et `shell-argument-quoting.ts` (même commit) ; règles
-  seulement, code écrit pour Nyris.
+  seulement, code écrit pour Nyris. Nyris ignore en plus les chemins qu'aucune citation ne protège
+  dans tous les shells (`\` sous Unix ; `$`, `` ` ``, `%`, `!`, `^`, `"` et guillemets typographiques
+  sous Windows).
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

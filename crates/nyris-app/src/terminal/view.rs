@@ -511,6 +511,22 @@ impl TerminalView {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        // Fichiers copiés (Finder ajoute leur seul nom en texte, l'Explorateur aucun texte) :
+        // comme un dépôt.
+        let paths: Vec<PathBuf> = item
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                ClipboardEntry::ExternalPaths(p) => Some(p.paths()),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect();
+        if !paths.is_empty() {
+            self.paste_paths(&paths, cx);
+            return;
+        }
         if let Some(text) = item.text() {
             self.paste_text(&text, cx);
             return;
@@ -519,9 +535,12 @@ impl TerminalView {
             ClipboardEntry::Image(image) => Some(image.clone()),
             _ => None,
         });
-        let Some(image) = image.filter(|_| self.marking.is_none()) else {
+        let Some(image) = image else {
             return;
         };
+        if self.refused_in_mark_mode(cx) {
+            return;
+        }
         let saved = cx
             .background_executor()
             .spawn(async move { save_pasted_image(&image) });
@@ -533,7 +552,7 @@ impl TerminalView {
                     tracing::warn!("image collée non écrite : {e}");
                     struct NotPasted;
                     show_toast(
-                        Notification::warning(e.to_string())
+                        Notification::warning("Le fichier temporaire n'a pas pu être écrit.")
                             .title("Image non collée")
                             .id::<NotPasted>(),
                         cx,
@@ -545,25 +564,27 @@ impl TerminalView {
         .detach();
     }
 
-    /// Chemins (fichiers déposés, image collée) collés, cités pour le shell ; un avis si certains
-    /// sont ignorés.
+    /// Chemins (fichiers déposés ou copiés, image collée) collés, cités pour le shell ; un avis si
+    /// certains sont ignorés.
     fn paste_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let (text, skipped) = quote_paths(paths, cfg!(windows));
         if skipped > 0 {
             struct Skipped;
             show_toast(
-                Notification::warning("Nom avec caractère de contrôle ou illisible.")
+                Notification::warning("Nom illisible ou avec un caractère risqué pour le shell.")
                     .title("Fichier ignoré")
                     .id::<Skipped>(),
                 cx,
             );
         }
-        self.paste_text(&text, cx);
+        if !text.is_empty() {
+            self.paste_text(&text, cx);
+        }
     }
 
     /// Texte collé (presse-papiers, sélection primaire) : un seul chemin, `paste_bytes`.
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.marking.is_some() {
+        if self.refused_in_mark_mode(cx) {
             return;
         }
         let bracketed = self.model.modes & modes::BRACKETED_PASTE != 0;
@@ -575,6 +596,19 @@ impl TerminalView {
             self.selection = None;
         }
         self.send(bytes, cx);
+    }
+
+    /// Mode sélection (marque) : un collage est jeté, un avis le dit (remplacé, pas empilé).
+    fn refused_in_mark_mode(&self, cx: &mut App) -> bool {
+        if self.marking.is_none() {
+            return false;
+        }
+        struct PasteIgnored;
+        show_toast(
+            Notification::warning("Collage ignoré (mode sélection)").id::<PasteIgnored>(),
+            cx,
+        );
+        true
     }
 
     /// De la plus ancienne ligne chargée à la dernière ligne de l'écran (la sélection au clavier de
@@ -4614,7 +4648,7 @@ mod tests {
         s.cx.update(|window, cx| window.blur(cx));
         s.cx.update(|window, _| assert!(!focus.is_focused(window)));
         assert_eq!(s.cx.update(|w, cx| w.notifications(cx).len()), 0);
-        let paths = ["/tmp/plain.png", "/tmp/l'été 1.txt", "/tmp/x\x01y"];
+        let paths = ["/tmp/plain.png", "/tmp/Capture d'écran.png", "/tmp/x\x01y"];
         let paths = ExternalPaths(paths.iter().map(PathBuf::from).collect::<Vec<_>>().into());
         let position = at(2, 1);
         s.cx.simulate_event(FileDropEvent::Entered { position, paths });
@@ -4622,9 +4656,9 @@ mod tests {
         s.cx.simulate_event(FileDropEvent::Submit { position });
         frame(s.cx);
         let expected = if cfg!(windows) {
-            r#"/tmp/plain.png "/tmp/l'été 1.txt""#
+            r#"/tmp/plain.png "/tmp/Capture d'écran.png""#
         } else {
-            r"/tmp/plain.png '/tmp/l'\''été 1.txt'"
+            r"/tmp/plain.png '/tmp/Capture d'\''écran.png'"
         };
         assert_eq!(s.inputs(), [expected.as_bytes().to_vec()]);
         s.cx.update(|window, _| assert!(focus.is_focused(window)));
@@ -4635,8 +4669,8 @@ mod tests {
         );
     }
 
-    /// Image collée (presse-papiers sans texte) : écrite sous `temp_dir()/nyris-paste`, son chemin
-    /// collé.
+    /// Image collée (presse-papiers sans texte) : écrite dans un dossier neuf
+    /// `temp_dir()/nyris-paste-*`, son chemin collé.
     #[gpui::test]
     fn pasted_image_becomes_path(cx: &mut TestAppContext) {
         let mut s = rooted(cx);
@@ -4647,20 +4681,56 @@ mod tests {
         frame(s.cx);
         let sent = s.inputs();
         assert_eq!(sent.len(), 1, "un seul collage : {sent:?}");
-        let dir = std::env::temp_dir().join("nyris-paste");
-        let file = std::fs::read_dir(&dir)
+        let file = std::fs::read_dir(std::env::temp_dir())
             .unwrap()
             .map(|e| e.unwrap().path())
+            .filter(|d| {
+                let name = d.file_name().unwrap().to_string_lossy();
+                name.starts_with("nyris-paste-") && d.is_dir()
+            })
+            .flat_map(|d| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()))
             .find(|p| {
                 sent[0]
                     == quote_paths(std::slice::from_ref(p), cfg!(windows))
                         .0
                         .into_bytes()
             })
-            .expect("le chemin collé est un fichier de nyris-paste");
+            .expect("le chemin collé est un fichier d'un dossier nyris-paste-*");
         assert_eq!(file.extension().unwrap(), "png");
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
-        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    /// Fichiers copiés (Finder : leur nom en texte en plus ; Explorateur : aucun texte) : collés
+    /// comme un dépôt, avant le texte. En mode sélection, un collage est ignoré avec un avis.
+    #[gpui::test]
+    fn clipboard_files_pasted_as_paths(cx: &mut TestAppContext) {
+        use gpui::ExternalPaths;
+        use gpui_kit::component::WindowExt as _;
+        let mut s = rooted(cx);
+        let toasts = |s: &mut Setup| s.cx.update(|w, cx| w.notifications(cx).len());
+        let paths = ["/tmp/Capture d'écran.png", "/tmp/x\x01y"];
+        let paths = ExternalPaths(paths.iter().map(PathBuf::from).collect::<Vec<_>>().into());
+        let mut item = ClipboardItem::new_string("Capture d'écran.png".into());
+        item.entries.push(ClipboardEntry::ExternalPaths(paths));
+        s.cx.write_to_clipboard(item);
+        s.view.update(s.cx, |v, cx| v.paste(cx));
+        frame(s.cx);
+        let expected = if cfg!(windows) {
+            r#""/tmp/Capture d'écran.png""#
+        } else {
+            r"'/tmp/Capture d'\''écran.png'"
+        };
+        assert_eq!(s.inputs(), [expected.as_bytes().to_vec()]);
+        assert_eq!(toasts(&mut s), 1, "Fichier ignoré");
+
+        // Mode sélection : rien n'est collé, un avis le dit.
+        s.view.update(s.cx, |v, cx| v.select_mode(cx));
+        s.cx.write_to_clipboard(ClipboardItem::new_string("texte".into()));
+        s.view.update(s.cx, |v, cx| v.paste(cx));
+        frame(s.cx);
+        assert!(s.inputs().is_empty());
+        assert_eq!(toasts(&mut s), 2, "Collage ignoré (mode sélection)");
     }
 
     /// Clic milieu hors d'un lien : sous Linux, la sélection primaire est collée (encadrée en mode

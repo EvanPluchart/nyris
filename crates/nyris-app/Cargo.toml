@@ -20,6 +20,8 @@ nyris-ui.workspace = true
 serde.workspace = true
 # `preserve_order` : la réécriture de keybindings.json garde l'ordre des clés de l'utilisateur.
 serde_json = { workspace = true, features = ["preserve_order"] }
+# Dossier privé de chaque image collée (`mkdtemp`).
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
 tracing-appender.workspace = true
@@ -30,6 +32,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 # `test-util` : horloge suspendue (`start_paused`) pour les échéances du lien.
 tokio = { workspace = true, features = ["test-util"] }
