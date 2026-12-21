@@ -178,7 +178,7 @@ impl Look<'_> {
             cell.bg,
             cell.underline,
             cell.flags,
-            v.palette,
+            &v.palette,
             &v.model.colors,
             self.opts,
         )
