@@ -1031,3 +1031,58 @@ async fn restore_ignores_limit() {
         .unwrap_err();
     assert!(err.to_string().contains("limit"), "{err}");
 }
+
+/// `terminal.shell` introuvable : le terminal part avec le shell par défaut (`$SHELL`, `/bin/sh` ici)
+/// et l'avis en tête, qui survit au `kill -9` du démon (point de reprise) ; après un redémarrage de la
+/// machine, le shell relancé, toujours introuvable, le redonne après le séparateur.
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_shell_notice_survives_restart() {
+    const NOTICE: &str = "shell `nyris-shell-absent` introuvable, shell par défaut lancé";
+    let mut home = Home::start().await;
+    std::fs::write(
+        home.paths.settings_path(),
+        r#"{"terminal":{"shell":"nyris-shell-absent"}}"#,
+    )
+    .unwrap();
+    let cwd = home.workdir("avis");
+    let conn = home.conn().await;
+    let id = conn.terminal_create(create(&[], &cwd)).await.unwrap();
+    ready(&conn, &id).await;
+    let screen = lines(&snapshot(&conn, &id).await);
+    assert_eq!(
+        screen.first().map(String::as_str),
+        Some(NOTICE),
+        "{screen:#?}"
+    );
+
+    drop(conn);
+    home.kill_daemon();
+    home.launch_daemon().await;
+    let conn = home.conn().await;
+    let screen = lines(&snapshot(&conn, &id).await);
+    assert_eq!(
+        screen.first().map(String::as_str),
+        Some(NOTICE),
+        "{screen:#?}"
+    );
+
+    drop(conn);
+    home.kill_all();
+    home.launch_host().await;
+    home.launch_daemon().await;
+    let conn = home.conn().await;
+    until_alive(&conn, &id).await;
+    ready(&conn, &id).await;
+    let screen = lines(&snapshot(&conn, &id).await);
+    let separator = screen
+        .iter()
+        .position(|l| l.starts_with(SEPARATOR))
+        .unwrap_or_else(|| panic!("séparateur absent : {screen:#?}"));
+    assert_eq!(
+        screen.get(separator + 1).map(String::as_str),
+        Some(NOTICE),
+        "{screen:#?}"
+    );
+    conn.terminal_kill(&id).await.unwrap();
+}

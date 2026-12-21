@@ -4,7 +4,7 @@
 //! Repris d'Orca, `native/orca-terminal-host/src/windows_conpty.rs` (commit
 //! aa011193), Copyright (c) 2026 Lovecast Inc., licence MIT (voir
 //! `THIRD_PARTY_NOTICES.md` et `LICENSES/Orca-MIT.txt`). Retiré pour J2c :
-//! `conpty.dll` embarquée et repli, fichiers `.cmd`/`.bat` (refusés). Adapté :
+//! `conpty.dll` embarquée et repli. Adapté :
 //! `windows-sys` au lieu de déclarations FFI à la main, `OwnedHandle` de std ;
 //! résolution de l'exécutable durcie (jamais le dossier courant ni une entrée
 //! relative de `PATH`, chemin absolu passé en `lpApplicationName`).
@@ -14,6 +14,11 @@
 //! suspendu puis repris une fois dans son job) et `process_inspect.rs`
 //! (`OwnedWinJobHandle`). Adapté : `KILL_ON_JOB_CLOSE` sur le job de chaque
 //! PTY (Orca le pose sur un job de tout l'hôte), job obligatoire.
+//!
+//! Scripts `.cmd`/`.bat` (J2c2) : repris d'Orca, même commit et même licence,
+//! `windows_conpty.rs` (`resolve_comspec`, `quote_cmd_batch_arg`,
+//! `build_windows_batch_command_line`). Adapté : `ComSpec` gardé seulement
+//! s'il est absolu sur un lecteur, script passé par son chemin résolu.
 
 // Les fonctions pures sont testées sur toutes les plateformes.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -134,6 +139,73 @@ pub fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
+/// `cmd.exe` quand `ComSpec` manque ou n'est pas absolu.
+pub const DEFAULT_COMSPEC: &str = r"C:\Windows\System32\cmd.exe";
+
+/// Interpréteur des scripts `.cmd`/`.bat` : `value` (`ComSpec`) s'il est absolu sur un lecteur
+/// (`X:\` ou `X:/`), sinon `DEFAULT_COMSPEC`. Ni un chemin relatif (cherché dans le dossier
+/// courant), ni un partage réseau. Test à la main : `Path::is_absolute` ne connaît pas les lecteurs
+/// hors de Windows, où la fonction est aussi testée.
+pub fn comspec(value: Option<&str>) -> String {
+    let value = value.map(str::trim).unwrap_or_default();
+    match value.as_bytes() {
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic() => value.to_owned(),
+        _ => DEFAULT_COMSPEC.to_owned(),
+    }
+}
+
+/// Cite un argument pour `cmd.exe /d /s /v:off /c "…"`. cmd.exe n'a aucun échappement sûr de `"`
+/// entre guillemets (`\"` les ferme : CVE-2024-24576) et développe `%VAR%` même entre guillemets :
+/// `"` et `%` sont refusés, comme CR, LF et NUL. Les autres métacaractères (`& | < > ^ ( ) !`…)
+/// restent inertes entre guillemets (`/v:off` : `!` non plus).
+fn quote_batch_arg(arg: &str) -> Result<String, String> {
+    if arg.contains(['\r', '\n', '\0']) {
+        return Err("argument de script .cmd/.bat avec CR, LF ou NUL".into());
+    }
+    if arg.contains(['"', '%']) {
+        return Err(format!(
+            "argument de script .cmd/.bat avec '\"' ou '%', impossible à passer sûrement à cmd.exe : {arg}"
+        ));
+    }
+    let plain = !arg.is_empty()
+        && !arg.chars().any(|c| {
+            matches!(
+                c,
+                ' ' | '\t' | '&' | '|' | '<' | '>' | '(' | ')' | '^' | ';' | ',' | '=' | '!'
+            )
+        });
+    if plain {
+        return Ok(arg.to_owned());
+    }
+    // Barres obliques inverses finales doublées : un analyseur CRT en aval ne lit pas `\"`.
+    let trailing = arg.bytes().rev().take_while(|&b| b == b'\\').count();
+    Ok(format!("\"{arg}{}\"", "\\".repeat(trailing)))
+}
+
+/// Ligne de commande de `CreateProcessW` pour le script `script` (chemin résolu, absolu) : `cmd.exe`
+/// le lance par `<comspec> /d /s /v:off /c ""<script>" <arguments cités>"` (`/d` : sans AutoRun,
+/// `/s` : seuls les guillemets extérieurs sont retirés). Refusé si un argument ou le chemin du
+/// script ne peut pas être cité sûrement (`"`, `%`, `!` dans le chemin, CR, LF, NUL).
+pub fn batch_command_line(comspec: &str, script: &Path, args: &[String]) -> Result<String, String> {
+    let script = script
+        .to_str()
+        .ok_or("chemin de script .cmd/.bat non UTF-8")?;
+    if script.contains(['\r', '\n', '\0', '"', '%', '!']) {
+        return Err(format!(
+            "chemin de script .cmd/.bat avec un caractère de contrôle, '\"', '%' ou '!' : {script}"
+        ));
+    }
+    let mut inner = format!("\"{script}\"");
+    for arg in args {
+        inner.push(' ');
+        inner.push_str(&quote_batch_arg(arg)?);
+    }
+    Ok(format!(
+        "{} /d /s /v:off /c \"{inner}\"",
+        quote_windows_arg(comspec)
+    ))
+}
+
 /// Ligne de commande de `CreateProcessW`.
 pub fn build_windows_command_line(program: &str, args: &[String]) -> String {
     let mut cmd = quote_windows_arg(program);
@@ -230,7 +302,7 @@ mod win32 {
         UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
-    use super::{build_windows_command_line, build_windows_env_block, is_msys_or_cygwin_shell};
+    use super::{build_windows_env_block, is_msys_or_cygwin_shell};
 
     fn coord(cols: u16, rows: u16) -> COORD {
         COORD {
@@ -425,9 +497,9 @@ mod win32 {
     pub struct ConPtySpawnConfig<'a> {
         /// Exécutable résolu (absolu), passé en `lpApplicationName`.
         pub application: &'a Path,
-        /// `argv[0]` tel que donné, pour la ligne de commande.
-        pub file: &'a str,
-        pub args: &'a [String],
+        /// Ligne de commande complète (`build_windows_command_line` ou
+        /// `batch_command_line`).
+        pub command_line: &'a str,
         pub cwd: Option<&'a str>,
         pub env: &'a [(String, String)],
         pub cols: u16,
@@ -486,7 +558,7 @@ mod win32 {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let mut cmd_line = wide(&build_windows_command_line(cfg.file, cfg.args));
+        let mut cmd_line = wide(cfg.command_line);
         let cwd = cfg.cwd.filter(|c| !c.is_empty()).map(wide);
         let env = build_windows_env_block(cfg.env);
 
@@ -681,6 +753,64 @@ mod tests {
         let plain = dir("Windows/System32");
         assert!(!is_msys_or_cygwin_shell(&plain.join("cmd.exe")));
         assert!(!is_msys_or_cygwin_shell(Path::new("cmd.exe")));
+    }
+
+    /// Chaque métacaractère de cmd.exe (`&`, `|`, `<`, `>`, `^`) reste entre guillemets ; `"` et `%`,
+    /// sans citation sûre (CVE-2024-24576), sont refusés, comme CR, LF et NUL. Le script lui-même
+    /// refuse aussi `!`.
+    #[test]
+    fn batch_args_quoted_safely() {
+        let comspec = r"C:\Windows\System32\cmd.exe";
+        let script = Path::new(r"C:\Program Files\nodejs\npm.cmd");
+        let line = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|&a| a.into()).collect();
+            batch_command_line(comspec, script, &args)
+        };
+        assert_eq!(
+            line(&["run", "a&b", "x|y", r"C:\my dir\"]).unwrap(),
+            r#"C:\Windows\System32\cmd.exe /d /s /v:off /c ""C:\Program Files\nodejs\npm.cmd" run "a&b" "x|y" "C:\my dir\\"""#
+        );
+        for arg in ["a&b", "x|y", "a<b", "a>b", "a^b", "a b", ""] {
+            let got = line(&[arg]).unwrap();
+            // Cité, puis le guillemet extérieur de `/c "…"`.
+            assert!(got.ends_with(&format!(r#" "{arg}"""#)), "{arg} : {got}");
+        }
+        for arg in [
+            r#"a"b"#,
+            "%TEMP%",
+            "a%b",
+            r#"a"&calc.exe"#,
+            "a\nb",
+            "a\rb",
+            "a\0b",
+        ] {
+            assert!(line(&[arg]).is_err(), "{arg:?} accepté");
+        }
+        for bad in [r#"C:\a"b.cmd"#, r"C:\a%TEMP%\b.cmd", r"C:\a!PATH!\b.cmd"] {
+            assert!(
+                batch_command_line(comspec, Path::new(bad), &[]).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// `ComSpec` gardé seulement s'il est absolu (lecteur, puis `\` ou `/`) ; sinon (relatif, vide,
+    /// UNC, absent) `C:\Windows\System32\cmd.exe`.
+    #[test]
+    fn comspec_fallback_when_relative() {
+        assert_eq!(comspec(Some(r"D:\Custom\cmd.exe")), r"D:\Custom\cmd.exe");
+        assert_eq!(comspec(Some(" d:/tools/cmd.exe ")), "d:/tools/cmd.exe");
+        for bad in [
+            Some("cmd.exe"),
+            Some(r"System32\cmd.exe"),
+            Some(r"C:cmd.exe"),
+            Some(r"\\serveur\partage\cmd.exe"),
+            Some(r"\Windows\cmd.exe"),
+            Some(""),
+            None,
+        ] {
+            assert_eq!(comspec(bad), DEFAULT_COMSPEC, "{bad:?}");
+        }
     }
 
     #[test]

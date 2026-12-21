@@ -145,6 +145,8 @@ impl Host {
                 for capability in ["pty.base.v1", "pty.kill_tree.v1"] {
                     assert!(hello.capabilities.iter().any(|c| c == capability));
                 }
+                let batch = hello.capabilities.iter().any(|c| c == "pty.batch.v1");
+                assert_eq!(batch, cfg!(windows), "{:?}", hello.capabilities);
             }
             other => panic!("HostHello attendu : {other:?}"),
         }
@@ -950,6 +952,64 @@ mod job {
                 "processus {} vivant {GONE_WITHIN:?} après la mort de l'hôte",
                 process.pid
             );
+        }
+    }
+}
+
+/// Script `.cmd` lancé par `ComSpec` sous ConPTY : ses arguments arrivent tels quels, cités
+/// (`ARG1="a&b"` : `%1` garde les guillemets, aucune commande ne s'exécute dans le script), et un
+/// argument qui tente une injection n'exécute rien. `"` ou `%` dans un argument : refusé avant tout
+/// lancement. Le titre de fenêtre émis par ConPTY porte la ligne de commande : seule la vraie sortie
+/// contient `ARG1=`. Injection relative au dossier courant du script : la ligne affichée tient dans
+/// les 80 colonnes (ConPTY coupe une ligne plus longue à la marge).
+#[cfg(windows)]
+#[tokio::test]
+async fn cmd_script_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("args.cmd");
+    std::fs::write(&script, "@echo off\r\necho ARG1=%1 ARG2=%2 ARG3=%3\r\n").unwrap();
+    let sentinel = dir.path().join("pwned.txt");
+    let injection = "x&echo pwned>pwned.txt";
+    let script = script.to_str().unwrap().to_owned();
+
+    let host = Host::start(None);
+    let mut client = host.connect().await;
+    let spawn = Spawn {
+        pty_id: "s".into(),
+        argv: vec![script.clone(), "a&b".into(), "x|y".into(), injection.into()],
+        cwd: dir.path().to_str().unwrap().into(),
+        env: vec![],
+        cols: 80,
+        rows: 24,
+    };
+    match client.request(Method::Spawn(spawn)).await {
+        host_response::Result::Spawned(_) => {}
+        other => panic!("SpawnOk attendu : {other:?}"),
+    }
+    let (out, exit) = client.until_exit("s", 0, true).await;
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        contains(
+            &out,
+            &format!(r#"ARG1="a&b" ARG2="x|y" ARG3="{injection}""#)
+        ),
+        "{text}"
+    );
+    assert_eq!(exit.code, 0, "{text}");
+    assert!(!sentinel.exists(), "injection exécutée : {text}");
+
+    for bad in [r#"a"b"#, "%TEMP%"] {
+        let spawn = Spawn {
+            pty_id: "refuse".into(),
+            argv: vec![script.clone(), bad.into()],
+            cwd: String::new(),
+            env: vec![],
+            cols: 80,
+            rows: 24,
+        };
+        match client.request(Method::Spawn(spawn)).await {
+            host_response::Result::Err(e) => assert_eq!(e.code, "bad_request", "{bad}"),
+            other => panic!("refus attendu pour {bad} : {other:?}"),
         }
     }
 }

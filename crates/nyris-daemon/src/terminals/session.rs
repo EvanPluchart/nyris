@@ -137,6 +137,9 @@ pub(super) enum Cmd {
     /// repart de l'offset 0 (point de reprise à 0, journal vidé), pour le shell relancé. Le second
     /// champ répond une fois l'accusé remis à zéro : plus aucun accusé de l'ancien flux n'est publié.
     Reborn(String, oneshot::Sender<()>),
+    /// Avis du démon (shell réglé introuvable) : écrit dans l'émulateur comme le séparateur de
+    /// `Reborn`, hors du flux du PTY, puis point de reprise, pour qu'il survive à un redémarrage.
+    Notice(String),
     Resize(u16, u16),
     Palette(ReplyPalette, (u16, u16)),
     /// Effacer ou réinitialiser à la demande d'un client : journalisé, puis appliqué.
@@ -624,6 +627,10 @@ impl Session {
                 Some(Cmd::Reborn(separator, reset)) => {
                     self.reborn(&separator);
                     let _ = reset.send(());
+                }
+                Some(Cmd::Notice(text)) => {
+                    self.apply(|emu| emu.feed(text.as_bytes()));
+                    self.checkpoint();
                 }
                 Some(Cmd::Resize(cols, rows)) => {
                     self.emu.resize(cols, rows);

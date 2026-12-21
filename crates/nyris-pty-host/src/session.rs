@@ -464,8 +464,9 @@ mod windows {
     use super::{CHUNK, Session, State, dims, err, parse_env};
     use crate::retention::Retention;
     use crate::windows_conpty::{
-        ConPtyMaster, ConPtySpawnConfig, env_lookup, env_pairs, is_windows_batch_file,
-        resolve_executable, spawn_conpty, terminate, terminate_job, wait,
+        ConPtyMaster, ConPtySpawnConfig, batch_command_line, build_windows_command_line, comspec,
+        env_lookup, env_pairs, is_windows_batch_file, resolve_executable, spawn_conpty, terminate,
+        terminate_job, wait,
     };
 
     /// Code de sortie d'un enfant terminé par `Kill` (Windows n'a pas de signaux).
@@ -508,21 +509,21 @@ mod windows {
         else {
             return Err(err("not_found", format!("'{file}' introuvable dans PATH")));
         };
-        // `CreateProcessW` ne lance pas un script en `lpApplicationName` ;
-        // `%ComSpec% /c` et sa citation sûre : J2c.
-        if is_windows_batch_file(&application) {
-            return Err(err(
-                "unsupported",
-                format!(
-                    "script .cmd/.bat non pris en charge : {}",
-                    application.display()
-                ),
-            ));
-        }
+        // `CreateProcessW` ne lance pas un script en `lpApplicationName` : `ComSpec` le lance, avec
+        // le chemin résolu du script (jamais `file`, que cmd.exe chercherait d'abord dans le dossier
+        // courant).
+        let (application, command_line) = if is_windows_batch_file(&application) {
+            let comspec = comspec(var("ComSpec").as_deref());
+            let line = batch_command_line(&comspec, &application, args)
+                .map_err(|e| err("bad_request", e))?;
+            (comspec.into(), line)
+        } else {
+            let line = build_windows_command_line(file, args);
+            (application, line)
+        };
         let spawned = spawn_conpty(ConPtySpawnConfig {
             application: &application,
-            file,
-            args,
+            command_line: &command_line,
             cwd: Some(spawn.cwd.as_str()),
             env: &env,
             cols,

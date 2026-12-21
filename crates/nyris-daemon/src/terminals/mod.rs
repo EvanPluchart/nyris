@@ -234,6 +234,10 @@ pub(crate) fn start(
         login_tx.send_replace(LoginEnv::Failed);
     } else {
         tokio::spawn(async move {
+            // `$SHELL` (`default_shell`), jamais `terminal.shell` : l'environnement de connexion est
+            // celui de la session de l'utilisateur, résolu une fois au démarrage du démon, alors que le
+            // réglage change à tout moment et peut nommer un shell qui ne sait pas le rendre
+            // (`nu`, `cmd`…).
             let shell = shell::default_shell();
             let resolved = login_env::resolve_login_env(&shell, LOGIN_ENV_TIMEOUT).await;
             login_tx.send_replace(match resolved {
@@ -391,20 +395,22 @@ impl Terminals {
             .collect()
     }
 
-    /// Commande et environnement d'un terminal (`argv` vide : shell par défaut, avec l'intégration si
-    /// le réglage la permet), une fois l'environnement de connexion résolu ou en échec : attendu au
-    /// plus jusqu'à `LOGIN_ENV_TIMEOUT` après le démarrage du démon, celui du démon à défaut.
+    /// Commande et environnement d'un terminal (`argv` vide : shell par défaut des réglages, avec
+    /// l'intégration si le réglage la permet), et l'avis d'un shell réglé introuvable, une fois
+    /// l'environnement de connexion résolu ou en échec : attendu au plus jusqu'à `LOGIN_ENV_TIMEOUT`
+    /// après le démarrage du démon, celui du démon à défaut.
     fn command(
         &self,
         argv: Vec<String>,
         env: Vec<String>,
-    ) -> impl Future<Output = (Vec<String>, Vec<String>)> + Send + 'static {
+    ) -> impl Future<Output = (Vec<String>, Vec<String>, Option<String>)> + Send + 'static {
         let integration = self
             .integration
             .clone()
             .filter(|_| argv.is_empty() && shell::integration_enabled(&self.settings));
         let mut login = self.login_env.clone();
         let deadline = self.login_deadline;
+        let settings = self.settings.clone();
         async move {
             let settled = |e: &LoginEnv| !matches!(e, LoginEnv::Pending);
             let login_env = match timeout_at(deadline, login.wait_for(settled)).await {
@@ -415,7 +421,7 @@ impl Terminals {
                 _ => None,
             };
             let login_env = login_env.as_deref().map(Vec::as_slice);
-            shell::command(argv, env, login_env, integration.as_ref())
+            shell::command(argv, env, login_env, integration.as_ref(), &settings)
         }
     }
 
@@ -638,7 +644,11 @@ impl Terminals {
                 return;
             }
             drop(term.acks_turn.lock().await);
-            let (argv, env) = command.await;
+            let (argv, env, notice) = command.await;
+            // Après le séparateur, avant tout octet du nouveau PTY.
+            if let Some(notice) = notice {
+                term.send(Cmd::Notice(notice));
+            }
             // Taille du moment : un pilote a pu redimensionner pendant l'attente.
             let (cols, rows) = {
                 let meta = term.meta();
@@ -923,7 +933,8 @@ impl Terminals {
         // Restauration finie : le plafond compte les terminaux restaurés. Ensuite, ensemble : 5 s,
         // 10 s au pire (connexion tombée pendant l'attente), le délai du CLI.
         self.wait_restored().await;
-        let ((argv, env), client) = tokio::join!(self.command(req.argv, req.env), self.wait_host());
+        let ((argv, env, notice), client) =
+            tokio::join!(self.command(req.argv, req.env), self.wait_host());
         client?;
         // Connexion du moment : celle d'avant l'attente a pu tomber entre-temps.
         let client = self.wait_host().await?;
@@ -964,6 +975,10 @@ impl Terminals {
                 return Err(error("io", e.to_string()));
             }
         };
+        // Avant tout octet du PTY : en tête du terminal, comme le séparateur d'une relance.
+        if let Some(notice) = notice {
+            term.send(Cmd::Notice(notice));
+        }
         // Inscrit avant `Spawn` : ses premiers octets peuvent précéder la réponse. Réservation rendue
         // sous le même verrou : jamais comptée deux fois.
         {
@@ -1793,6 +1808,40 @@ mod tests {
                 .len()
         };
         until("journal vidé", || journal() == 0).await;
+    }
+
+    /// L'avis d'un shell réglé introuvable va au point de reprise, comme le séparateur d'une relance :
+    /// un démon redémarré le rend, avant les octets du PTY qui le suivent, sans décaler leurs offsets.
+    #[tokio::test]
+    async fn missing_shell_notice_is_checkpointed() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let id = uuid::Uuid::now_v7().to_string();
+        lock(&db).terminal_insert(&id, "", false).unwrap();
+        let store = Store::create(dir.join(&id)).unwrap();
+        let emu = Emulator::new(80, 24, DEFAULT_SCROLLBACK);
+        let out = terminals.out.clone();
+        let term =
+            Terminal::start(id.clone(), String::new(), false, emu, 0, Some(store), out).unwrap();
+        assert!(term.send(Cmd::Notice(shell::missing_notice("absent"))));
+        accept_bytes(&term, 0, b"invite$ ".to_vec());
+        until("octets traités", || term.pending() == 0).await;
+        // Fichier brut : l'offset (8 octets) puis l'instantané encodé, qui porte le texte.
+        let checkpoint = || std::fs::read(dir.join(&id).join(checkpoint::FILE)).unwrap_or_default();
+        until("avis au point de reprise", || {
+            let c = checkpoint();
+            c.starts_with(&0u64.to_le_bytes()) && c.windows(11).any(|w| w == b"introuvable")
+        })
+        .await;
+        drop(term);
+
+        let (restarted, _, _) = persisted(home.path());
+        restarted.restore_all();
+        let screen = screen(&restarted, &id).await;
+        assert!(
+            screen.contains("shell `absent` introuvable, shell par défaut lancé\ninvite$"),
+            "{screen}"
+        );
     }
 
     /// Client bloqué pendant un flot de repères (A, B, C, D, OSC 7) sur plusieurs terminaux : sa file

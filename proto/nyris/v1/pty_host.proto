@@ -45,7 +45,9 @@ message HostRequest {
   }
 }
 // `argv[0]` : exécutable (cherché dans le `PATH` de `env` s'il n'a pas de `/`).
-// `env` vide : environnement de l'hôte. `cwd` vide : celui de l'hôte.
+// `env` vide : environnement de l'hôte. `cwd` vide : celui de l'hôte. Sous Windows (capacité
+// « pty.batch.v1 »), un script `.cmd`/`.bat` est lancé par `ComSpec /d /s /v:off /c` ; un argument
+// avec `"`, `%`, CR, LF ou NUL y est refusé (`bad_request`), faute de citation sûre.
 message Spawn {
   string pty_id = 1;
   repeated string argv = 2;

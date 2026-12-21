@@ -1552,3 +1552,23 @@ mod kill_tree {
 /// (aller-retour d'une frappe, `status`).
 #[cfg(unix)]
 static FLOODS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `terminal.shell` (nom cherché dans le `PATH`) et `terminal.shell_args` : un terminal créé sans
+/// commande lance le shell réglé avec ses arguments. `$((6*7))` : seule l'exécution par le shell
+/// affiche `nyris-42`.
+#[cfg(unix)]
+#[tokio::test]
+async fn configured_shell_runs_with_args() {
+    let home = Home::new().await;
+    std::fs::create_dir_all(&home.paths.data_dir).unwrap();
+    std::fs::write(
+        home.paths.settings_path(),
+        r#"{"terminal":{"shell":"sh","shell_args":["-c","echo nyris-$((6*7)); exec cat"]}}"#,
+    )
+    .unwrap();
+    let conn = home.desktop().await;
+    let id = conn.terminal_create(create(&[], 80, 24)).await.unwrap();
+    let mut view = View::attach(&conn, &id, 80, 24).await;
+    view.until_line("nyris-42").await;
+    conn.terminal_kill(&id).await.unwrap();
+}
