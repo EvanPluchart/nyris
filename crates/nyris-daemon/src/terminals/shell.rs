@@ -104,10 +104,13 @@ const DEFAULT_MAX_TERMINALS: usize = 256;
 /// Plafond le plus haut, réglé ou déduit du système (Orca, `MAX_CONFIGURED_TERMINALS`).
 const MAX_TERMINALS: usize = 4096;
 
-/// Terminaux non sortis au plus : `terminal.max_terminals` de `settings.json` s'il est réglé (entier,
-/// borné à `1..=4096`), sinon la moitié de la limite de PTY du système (4096 au plus), sinon 256.
+/// Terminaux non sortis au plus : `terminal.max_terminals` de `settings.json` s'il est réglé (nombre,
+/// tronqué et borné à `1..=4096`), sinon la moitié de la limite de PTY du système (4096 au plus), sinon 256.
 pub(crate) fn terminal_limit(settings: &Path) -> usize {
-    let configured = terminal_setting(settings, "max_terminals").and_then(|v| v.as_i64());
+    // Tout nombre JSON (entier hors `i64`, flottant) : conversion saturante, puis bornée.
+    let configured = terminal_setting(settings, "max_terminals")
+        .and_then(|v| v.as_f64())
+        .map(|n| n as i64);
     limit_from(configured, system_pty_limit())
 }
 
@@ -390,6 +393,19 @@ mod tests {
         let path = dir.path().join("settings.json");
         std::fs::write(&path, r#"{"terminal":{"max_terminals":7}}"#).unwrap();
         assert_eq!(terminal_limit(&path), 7);
+        // Tout nombre JSON est un réglage, borné : jamais de repli sur la limite du système.
+        for (text, want) in [
+            (
+                r#"{"terminal":{"max_terminals":18446744073709551615}}"#,
+                4096,
+            ),
+            (r#"{"terminal":{"max_terminals":1e30}}"#, 4096),
+            (r#"{"terminal":{"max_terminals":-1e30}}"#, 1),
+            (r#"{"terminal":{"max_terminals":2.0}}"#, 2),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(terminal_limit(&path), want, "{text}");
+        }
         std::fs::write(&path, r#"{"terminal":{"max_terminals":"7"}}"#).unwrap();
         assert_eq!(terminal_limit(&path), limit_from(None, system_pty_limit()));
     }

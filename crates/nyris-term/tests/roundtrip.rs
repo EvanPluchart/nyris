@@ -1070,28 +1070,41 @@ fn push_keyboard_mode_overflow_keeps_titles() {
     }
 }
 
-/// OSC au-delà de 160 Kio (correctif `nyris-patch` de `vte`) : ignoré jusqu'à son terminateur, même
-/// coupé en plusieurs lectures ; l'analyseur repart propre. Un OSC 52 de 128 Kio de base64 passe.
+/// OSC au-delà de 160 Kio (correctif `nyris-patch` de `vte`) : ignoré jusqu'à son terminateur (BEL, ST,
+/// CAN, SUB, ou un ESC nu, dont la suite est lue comme une séquence), même coupé en plusieurs lectures ;
+/// l'analyseur repart propre. Un OSC 52 de 128 Kio de base64 passe.
 #[test]
 fn oversized_osc_is_dropped_and_parser_recovers() {
+    let text = |row: &nyris_term::Row| row.runs.iter().map(|r| r.text.as_str()).collect::<String>();
+    let oversized = |emu: &mut Emulator| {
+        emu.feed(b"\x1b]2;");
+        for _ in 0..4 {
+            emu.feed(&[b'x'; 64 * 1024]);
+        }
+    };
     let mut emu = Emulator::new(COLS, ROWS, HIST);
     emu.feed(b"\x1b]2;avant\x07");
-    emu.feed(b"\x1b]52;c;");
-    for _ in 0..4 {
-        emu.feed(&[b'A'; 64 * 1024]);
-    }
+
+    // BEL, puis du texte.
+    oversized(&mut emu);
     emu.feed(b"\x07suite");
-    assert_eq!(emu.take_clipboard(), None);
     assert_eq!(emu.title(), Some("avant"));
     assert!(emu.at_safe_point());
-    let text = |row: &nyris_term::Row| row.runs.iter().map(|r| r.text.as_str()).collect::<String>();
     assert_eq!(text(&emu.visible_rows()[0]).trim_end(), "suite");
 
-    // Titre trop long terminé par ST (ESC \) : ignoré aussi.
-    emu.feed(b"\x1b]2;");
-    emu.feed(&[b'x'; 200 * 1024]);
-    emu.feed(b"\x1b\\");
+    // ST (ESC \\), CAN, SUB.
+    for end in [&b"\x1b\\"[..], b"\x18", b"\x1a"] {
+        oversized(&mut emu);
+        emu.feed(end);
+        assert_eq!(emu.title(), Some("avant"), "terminateur {end:?}");
+        assert!(emu.at_safe_point(), "terminateur {end:?}");
+    }
+
+    // ESC nu : la séquence trop longue est ignorée, l'ESC ouvre la suivante (CUP ligne 3).
+    oversized(&mut emu);
+    emu.feed(b"\x1b[3;1Hesc");
     assert_eq!(emu.title(), Some("avant"));
+    assert_eq!(text(&emu.visible_rows()[2]).trim_end(), "esc");
 
     // 128 Kio de base64 (« AAAA » décode en trois octets nuls) : sous la borne, reçu.
     let mut osc52 = b"\x1b]52;c;".to_vec();

@@ -648,3 +648,43 @@ mod windows {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// M9 : un client qui ne lit plus n'arrête jamais la lectrice d'un PTY. Bien plus de trames que la
+    /// borne de 1024 écartée (F1), toutes en file, sans attente ; le payload reste sous `CAP`.
+    #[test]
+    fn push_never_waits_on_unread_outbox() {
+        const FRAMES: usize = 10_000;
+        let spawn = v1::Spawn {
+            pty_id: "muet".into(),
+            argv: vec!["sleep".into(), "30".into()],
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        let session = super::spawn(&spawn).unwrap();
+        // Receveur gardé, jamais lu.
+        let (outbox, rx) = tokio::sync::mpsc::unbounded_channel();
+        session.attach(&outbox);
+        let pusher = session.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..FRAMES {
+                pusher.push(b"x");
+            }
+            let _ = done.send(());
+        });
+        let finished = finished.recv_timeout(Duration::from_secs(10)).is_ok();
+        let queued = rx.len();
+        // Par son PID, sans le verrou de la session : une `push` bloquée le tiendrait.
+        // SAFETY: `kill(2)` n'a pas de précondition mémoire ; `sleep`, lancé ici, n'est pas récolté.
+        unsafe { libc::kill(session.pid as libc::pid_t, libc::SIGKILL) };
+        assert!(finished, "`push` attend un client qui ne lit pas");
+        assert_eq!(queued, FRAMES);
+    }
+}

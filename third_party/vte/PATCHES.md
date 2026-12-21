@@ -22,7 +22,8 @@ pour que point de reprise + journal redonnent exactement l'écran.
 Ajout (J2c2 tâche 1a) : borne de l'OSC avec la fonctionnalité `std` (tampon `osc_raw` sans limite en
 amont : un programme pouvait faire grossir la mémoire du démon sans fin). Au-delà de 160 Kio (au-dessus des
 128 Kio de base64 d'un OSC 52 accepté par `crates/nyris-term`), la séquence est ignorée jusqu'à son
-terminateur (BEL, ST, CAN, SUB), sans être transmise, et l'analyseur repart propre. Le chemin `no_std`
+terminateur (BEL, CAN, SUB ou ESC, dont ST : un ESC nu ouvre la séquence suivante, comme en amont
+pour tout OSC), sans être transmise, et l'analyseur repart propre. Le chemin `no_std`
 d'amont tronque au lieu d'ignorer : inchangé. Test : `oversized_osc_is_dropped_and_parser_recovers` dans
 `crates/nyris-term/tests/roundtrip.rs` (ce dossier est hors du workspace).
 
