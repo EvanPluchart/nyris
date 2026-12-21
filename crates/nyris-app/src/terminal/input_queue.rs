@@ -263,7 +263,6 @@ mod tests {
         let mut q = InputQueue::default();
         q.push(input("<"));
         q.push(QueuedOp::Input(paste.clone()));
-        q.push(input(">"));
         let mut received = Vec::new();
         let mut n = 0;
         while let Some(op) = q.next_request() {
@@ -272,6 +271,10 @@ mod tests {
             };
             assert!(bytes.len() <= MAX_CHUNK);
             n += 1;
+            // Frappe pendant que le premier morceau est en vol : après tout le collage.
+            if n == 1 {
+                q.push(input(">"));
+            }
             // Un `busy` sur deux : le même morceau repart, rien n'est doublé.
             if n % 2 == 0 {
                 q.on_result(SendResult::Busy);

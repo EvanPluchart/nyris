@@ -24,6 +24,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::gpui_tokio::{JoinError, Tokio};
 use crate::menus::{AppSettings, save_settings, show_toast};
+use crate::settings::TerminalSettings;
 use crate::terminal::clipboard::{ContextSource, context_text};
 use crate::terminal::link::{Link, spawn_link, started};
 use crate::terminal::model::sanitize_title;
@@ -302,7 +303,8 @@ impl Workspace {
         let state = cx.global_mut::<AppSettings>();
         let current = state.settings.terminal().0.font_size;
         let size = step.map(|step| (current + step).clamp(6.0, 72.0));
-        if size == Some(current) {
+        // Taille inchangée (borne atteinte, ou déjà celle par défaut) : rien à réécrire.
+        if size.unwrap_or(TerminalSettings::default().font_size) == current {
             return;
         }
         state.settings.set_terminal_font_size(size);

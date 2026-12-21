@@ -688,7 +688,8 @@ mod tests {
     use crate::keymap::{app_key, install_defaults, load_keymap};
     use crate::menus::AppSettings;
     use crate::settings::Settings;
-    use crate::terminal::link::Outbound;
+    use crate::terminal::link::{Inbound, Outbound};
+    use nyris_runtime::client::TerminalUpdate;
 
     /// La vraie coquille, sans `connect` (qui démarrerait le démon), dans une fenêtre à `Root`.
     /// `user_keymap` : contenu de keybindings.json.
@@ -995,8 +996,30 @@ mod tests {
     #[gpui::test]
     fn copy_writes_selection_to_clipboard(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let (view, mut ends) = offline_pane(&shell, &["$ ls", "", "a  b"], cx);
-        cx.simulate_keystrokes(&format!("{} {}", app_key("a"), app_key("c")));
+        let (view, mut ends) = offline_pane(&shell, &["$ ls", "", "a"], cx);
+        cx.simulate_keystrokes(&app_key("a"));
+        // L'état d'un agent redessiné pendant ce temps : la sélection de tout reste, relue à la copie.
+        ends.1
+            .try_send(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+                cols: 20,
+                lines: 3,
+                rows: vec![v1::FrameRow {
+                    index: 2,
+                    row: Some(v1::Row {
+                        runs: vec![v1::StyleRun {
+                            text: "a  b".into(),
+                            fg: 256,
+                            bg: 257,
+                            ..Default::default()
+                        }],
+                        wrapped: false,
+                    }),
+                }],
+                ..Default::default()
+            })))
+            .unwrap();
+        frame(cx);
+        cx.simulate_keystrokes(&app_key("c"));
         frame(cx);
         assert_eq!(clipboard(cx).as_deref(), Some("$ ls\n\na  b"));
         assert!(inputs(&mut ends).is_empty(), "rien au shell");
@@ -1114,6 +1137,11 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&text).unwrap()["terminal"][key].clone()
         };
         let at_14 = resize(cx).expect("taille du panneau focalisé");
+        // Déjà à la taille par défaut : ⌘0 ne réécrit pas le fichier.
+        let untouched = std::fs::read_to_string(&path).unwrap();
+        cx.simulate_keystrokes("secondary-0");
+        frame(cx);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), untouched);
         cx.simulate_keystrokes("secondary-=");
         frame(cx);
         assert_eq!(saved("font_size"), 15);

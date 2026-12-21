@@ -255,30 +255,25 @@ impl TerminalView {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
-        if text.is_empty() {
+        let bracketed = self.model.modes & modes::BRACKETED_PASTE != 0;
+        let bytes = paste_bytes(&text, bracketed);
+        if bytes.is_empty() {
             return;
         }
         if self.link.is_some() {
             self.selection = None;
         }
-        let bracketed = self.model.modes & modes::BRACKETED_PASTE != 0;
-        self.send(paste_bytes(&text, bracketed), cx);
+        self.send(bytes, cx);
     }
 
     /// De la plus ancienne ligne chargée à la dernière ligne de l'écran (la sélection au clavier de
     /// J2b).
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        let m = &self.model;
         let top = GridPoint {
-            line: -(m.loaded_history() as i64),
+            line: -(self.model.loaded_history() as i64),
             col: 0,
         };
-        let mut selection = Selection::new(top, SelectionKind::Simple);
-        selection.extend(GridPoint {
-            line: i64::from(m.lines) - 1,
-            col: m.cols.saturating_sub(1),
-        });
-        self.selection = Some(selection);
+        self.selection = Some(Selection::new(top, SelectionKind::All));
         cx.notify();
     }
 

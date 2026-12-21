@@ -23,6 +23,9 @@ pub enum SelectionKind {
     Word,
     Line,
     Block,
+    /// Tout sélectionner : tout l'historique chargé et l'écran, bornes relues sur le modèle à chaque
+    /// lecture ; survit aux lignes qui changent (un agent redessine son état sans cesse).
+    All,
 }
 
 /// Ancre (le clic) et tête (le glissé) ; mots et lignes s'étendent à la lecture, sur le modèle du
@@ -75,6 +78,10 @@ impl Selection {
     }
 
     pub fn extend(&mut self, to: GridPoint) {
+        // Maj-clic après « Tout sélectionner » : une sélection ordinaire depuis le haut.
+        if self.kind == SelectionKind::All {
+            self.kind = SelectionKind::Simple;
+        }
         self.head = to;
     }
 
@@ -105,6 +112,16 @@ impl Selection {
                 },
                 GridPoint {
                     line: logical_end(model, hi.line),
+                    col: last_col,
+                },
+            ),
+            SelectionKind::All => (
+                GridPoint {
+                    line: -(model.loaded_history() as i64),
+                    col: 0,
+                },
+                GridPoint {
+                    line: i64::from(model.lines) - 1,
                     col: last_col,
                 },
             ),
@@ -179,6 +196,9 @@ impl Selection {
             return None;
         }
         self.shift(effect.scrolled.into());
+        if self.kind == SelectionKind::All {
+            return Some(self);
+        }
         if let Some(span) = self.span(model) {
             let lines = span.start.line..=span.end.line;
             if effect
@@ -515,6 +535,33 @@ mod tests {
         assert_eq!(sel.clone().after_frame(&effect, &m), None);
         // Remise à zéro de l'historique : effacée.
         let effect = m.apply_frame(&frame(&[], true));
+        assert_eq!(sel.after_frame(&effect, &m), None);
+    }
+
+    /// Tout sélectionner : gardée quand des lignes changent (l'état d'un agent redessiné), texte relu
+    /// à la copie ; effacée par une remise à zéro de l'historique, comme les autres.
+    #[test]
+    fn select_all_survives_row_changes() {
+        let mut m = model(10, &[("a", false), ("b", false)], &["vieux"]);
+        let sel = Selection::new(p(-1, 0), SelectionKind::All);
+        assert_eq!(sel.text(&m), "vieux\na\nb");
+        let effect = m.apply_frame(&v1::Frame {
+            cols: 10,
+            lines: 2,
+            rows: vec![v1::FrameRow {
+                index: 1,
+                row: Some(row("neuf", false)),
+            }],
+            ..Default::default()
+        });
+        let sel = sel.after_frame(&effect, &m).expect("gardée");
+        assert_eq!(sel.text(&m), "vieux\na\nneuf");
+        let effect = m.apply_frame(&v1::Frame {
+            cols: 10,
+            lines: 2,
+            history_reset: true,
+            ..Default::default()
+        });
         assert_eq!(sel.after_frame(&effect, &m), None);
     }
 }

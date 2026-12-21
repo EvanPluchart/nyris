@@ -4,7 +4,8 @@ use nyris_protocol::v1;
 
 /// Texte collé, ou validé avec un saut de ligne : `\e[200~` et `\e[201~` retirés où qu'ils soient
 /// (le collé ne sort pas du mode collage), fins de ligne en `\r`, autres caractères de contrôle
-/// retirés (Tab gardé), encadré par `\e[200~` … `\e[201~` en mode collage.
+/// retirés (Tab gardé), encadré par `\e[200~` … `\e[201~` en mode collage. Rien s'il ne reste rien
+/// (collage de seuls caractères de contrôle).
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     let text = text
         .replace("\x1b[200~", "")
@@ -16,6 +17,9 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
         .chars()
         .filter(|&c| c == '\t' || c == '\r' || !c.is_control())
         .collect();
+    if body.is_empty() {
+        return Vec::new();
+    }
     if bracketed {
         format!("\x1b[200~{body}\x1b[201~").into_bytes()
     } else {
@@ -60,6 +64,14 @@ mod tests {
         let escapes = nested.iter().filter(|&&b| b == 0x1b).count();
         assert_eq!(escapes, 2, "seuls les marqueurs d'encadrement");
         assert!(nested.starts_with(b"\x1b[200~") && nested.ends_with(b"\x1b[201~"));
+    }
+
+    #[test]
+    fn control_only_paste_is_empty() {
+        for bracketed in [false, true] {
+            assert!(paste_bytes("\x1b[201~\x03\x1b", bracketed).is_empty());
+            assert!(paste_bytes("", bracketed).is_empty());
+        }
     }
 
     #[test]
