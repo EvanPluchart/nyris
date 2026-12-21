@@ -123,9 +123,13 @@ impl Workspace {
         self.panes.get(id).cloned()
     }
 
-    /// Titre du panneau actif (fenêtre, barre de titre).
+    /// Titre du panneau actif (fenêtre, barre de titre) : choisi, sinon celui du programme.
     pub fn active_title(&self, cx: &App) -> Option<String> {
-        let title = self.active_view()?.read(cx).model.title.clone()?;
+        let view = self.active_view()?.read(cx);
+        let title = view
+            .pane_title
+            .clone()
+            .or_else(|| view.model.title.clone())?;
         (!title.is_empty()).then_some(title)
     }
 
@@ -247,7 +251,17 @@ impl Workspace {
             }
             Kind::TerminalCwd(c) => {
                 let view = self.panes.get(&c.terminal_id)?;
-                view.update(cx, |v, _| v.cwd = Some(c.cwd));
+                // L'en-tête peut montrer le dossier.
+                view.update(cx, |v, cx| {
+                    v.cwd = Some(c.cwd);
+                    cx.notify();
+                });
+                None
+            }
+            Kind::TerminalBell(b) => {
+                self.panes
+                    .get(&b.terminal_id)?
+                    .update(cx, |v, cx| v.ring(cx));
                 None
             }
             Kind::LayoutChanged(changed) => {
@@ -413,6 +427,60 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Champ de renommage du panneau actif. Sans démon, le titre ne pourrait pas s'enregistrer : un
+    /// avis à la place.
+    pub fn rename_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.active_view() else {
+            return;
+        };
+        if self.conn.is_none() {
+            offline_hint(cx);
+            return;
+        }
+        view.update(cx, |v, cx| v.start_rename(window, cx));
+    }
+
+    /// Retire le titre choisi du panneau actif.
+    pub fn clear_active_title(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.tree.as_ref().and_then(Node::active).map(str::to_owned) else {
+            return;
+        };
+        if self.conn.is_none() {
+            offline_hint(cx);
+            return;
+        }
+        self.set_title(&id, None, cx);
+    }
+
+    /// Titre choisi du panneau `id` posé (ou retiré) et la disposition écrite, s'il change.
+    fn set_title(&mut self, id: &str, title: Option<String>, cx: &mut Context<Self>) {
+        if let Some(tree) = &mut self.tree
+            && tree.set_pane_title(id, title)
+        {
+            self.save();
+            self.sync_headers(cx);
+            cx.notify();
+        }
+    }
+
+    /// Titre choisi et en-tête (au moins deux panneaux) de chaque vue, depuis l'arbre.
+    fn sync_headers(&self, cx: &mut App) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let multi = tree.panes().len() >= 2;
+        for (id, view) in &self.panes {
+            let title = tree.pane_title(id).map(str::to_owned);
+            view.update(cx, |v, cx| {
+                if v.pane_title != title || v.multi_pane != multi {
+                    v.pane_title = title;
+                    v.multi_pane = multi;
+                    cx.notify();
+                }
+            });
+        }
     }
 
     /// Taille de police : `step` points de plus (bornée à 6–72), ou rétablie (`None` : clé retirée).
@@ -673,6 +741,7 @@ impl Workspace {
         }
         self.tree = tree;
         self.splits.clear();
+        self.sync_headers(cx);
         if refocus {
             self.focus_active(window, cx);
         }
@@ -711,6 +780,18 @@ impl Workspace {
                 }
             }
             TerminalEvent::Forgotten => self.remove_pane(id, window, cx),
+            TerminalEvent::Renamed(title) => self.set_title(id, title.clone(), cx),
+            TerminalEvent::Hovered => {
+                // Le focus est dans un autre terminal, pas dans un champ de texte (recherche,
+                // renommage, dialogue, palette) : il suit la souris.
+                let in_terminal = self
+                    .panes
+                    .values()
+                    .any(|v| v.read(cx).focus_handle().is_focused(window));
+                if in_terminal && let Some(view) = self.panes.get(id) {
+                    view.update(cx, |v, cx| v.take_focus(window, cx));
+                }
+            }
         }
     }
 
@@ -903,6 +984,7 @@ impl Workspace {
             ends.insert(id.to_owned(), (out, inbound));
         }
         self.tree = Some(tree);
+        self.sync_headers(cx);
         cx.notify();
         ends
     }
@@ -1113,8 +1195,8 @@ mod tests {
 
     use super::*;
     use crate::commands::{
-        ClosePane, CopyTerminalContext, FocusNextPane, NewTerminal, RetryDaemon, SplitDown,
-        TerminalPaste,
+        ClearPaneTitle, ClosePane, CopyTerminalContext, FocusNextPane, NewTerminal, RetryDaemon,
+        SplitDown, TerminalPaste,
     };
     use crate::keymap::{app_key, install_defaults};
     use crate::settings::Settings;
@@ -1423,6 +1505,91 @@ mod tests {
         wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
         let b = h.panes()[1].clone();
         wait(&mut h, "le nouveau focalisé", |h| h.focused(&b));
+    }
+
+    /// « Renommer le panneau… » du menu du clic droit : champ dans l'en-tête (montré le temps du
+    /// renommage, seul panneau), Entrée écrit le titre dans la disposition du démon ; relue, la
+    /// disposition le rend. « Effacer le titre du panneau » (palette) le retire.
+    #[gpui::test]
+    fn rename_saves_title_in_layout(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        wait(&mut h, "focalisé", |h| h.focused(&a));
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        let leak =
+            |what: &str| -> &'static str { Box::leak(format!("{what}-{a}").into_boxed_str()) };
+        let (header, field) = (leak("pane-header"), leak("pane-rename"));
+        assert!(
+            h.cx.debug_bounds(header).is_none(),
+            "un panneau : pas d'en-tête"
+        );
+        let center = gpui::point(px(600.), px(400.));
+        let none = gpui::Modifiers::default();
+        h.cx.simulate_mouse_down(center, gpui::MouseButton::Right, none);
+        h.cx.simulate_mouse_up(center, gpui::MouseButton::Right, none);
+        frame(h.cx);
+        assert!(
+            h.cx.debug_bounds("menu-clear-title").is_none(),
+            "pas de titre : rien à effacer"
+        );
+        let item = h.cx.debug_bounds("menu-rename").expect("menu ouvert");
+        h.cx.simulate_click(item.center(), none);
+        frame(h.cx);
+        assert!(
+            h.cx.debug_bounds(header).is_some(),
+            "en-tête le temps du renommage"
+        );
+        assert!(h.cx.debug_bounds(field).is_some());
+        h.cx.simulate_keystrokes("b u i l d enter");
+        frame(h.cx);
+        assert!(
+            h.cx.debug_bounds(header).is_none(),
+            "renommé : en-tête caché"
+        );
+        let title = |h: &mut Harness| h.ws.read_with(h.cx, |ws, cx| ws.active_title(cx));
+        assert_eq!(title(&mut h).as_deref(), Some("build"));
+        wait(&mut h, "titre écrit", |h| h.settled());
+        let stored = h.stored().unwrap();
+        assert_eq!(stored.pane_title(&a), Some("build"));
+        // Oublié par l'app, relu au démon.
+        h.ws.update(h.cx, |ws, cx| {
+            ws.tree.as_mut().unwrap().set_pane_title(&a, None);
+            ws.sync_headers(cx);
+        });
+        assert_ne!(title(&mut h).as_deref(), Some("build"));
+        h.ws.update_in(h.cx, |ws, window, cx| ws.resync(window, cx))
+            .detach();
+        wait(&mut h, "titre relu", |h| {
+            title(h).as_deref() == Some("build")
+        });
+        let view = h.view(&a);
+        let shown = view.read_with(h.cx, |v, _| v.header_title());
+        assert_eq!(shown, "build");
+        h.cx.dispatch_action(ClearPaneTitle);
+        wait(&mut h, "titre retiré", |h| {
+            h.settled() && h.stored().unwrap().pane_title(&a).is_none()
+        });
+        assert_ne!(title(&mut h).as_deref(), Some("build"));
+        // Depuis la palette : le champ s'ouvre et garde le focus après sa fermeture.
+        h.cx.simulate_keystrokes(&app_key("k"));
+        frame(h.cx);
+        h.cx.simulate_input("renommer");
+        frame(h.cx);
+        h.cx.simulate_keystrokes("enter");
+        frame(h.cx);
+        assert!(
+            h.cx.debug_bounds(field).is_some(),
+            "champ ouvert depuis la palette"
+        );
+        assert!(!h.focused(&a), "le champ a le focus");
+        h.cx.simulate_keystrokes("t e s t enter");
+        frame(h.cx);
+        assert_eq!(title(&mut h).as_deref(), Some("test"));
+        assert!(h.focused(&a));
     }
 
     /// ⌘D : le premier panneau, qui perd le focus et la moitié de sa largeur, redimensionne son
@@ -2030,12 +2197,12 @@ mod close_tests {
 
     type Killed = Arc<Mutex<Vec<String>>>;
 
-    struct Setup<'a> {
-        ws: Entity<Workspace>,
+    pub(super) struct Setup<'a> {
+        pub(super) ws: Entity<Workspace>,
         killed: Killed,
-        cx: &'a mut VisualTestContext,
+        pub(super) cx: &'a mut VisualTestContext,
         /// Bouts des liens factices, gardés : les vues restent liées.
-        _ends: HashMap<String, TestLinkEnds>,
+        pub(super) ends: HashMap<String, TestLinkEnds>,
         _dir: tempfile::TempDir,
     }
 
@@ -2081,7 +2248,7 @@ mod close_tests {
     }
 
     /// Panneaux `a` et `b` (`b` actif, focalisé), reliés au faux démon.
-    fn setup(cx: &mut TestAppContext, settings: Option<PathBuf>) -> Setup<'_> {
+    pub(super) fn setup(cx: &mut TestAppContext, settings: Option<PathBuf>) -> Setup<'_> {
         cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         let loaded = settings.as_deref().map(|p| match crate::settings::load(p) {
@@ -2124,7 +2291,7 @@ mod close_tests {
             ws,
             killed,
             cx,
-            _ends: ends,
+            ends,
             _dir: dir,
         }
     }
@@ -2144,7 +2311,7 @@ mod close_tests {
             })
         }
 
-        fn focused(&mut self, id: &str) -> bool {
+        pub(super) fn focused(&mut self, id: &str) -> bool {
             let view = self.ws.read_with(self.cx, |ws, _| ws.panes[id].clone());
             self.cx
                 .update(|window, cx| view.read(cx).focus_handle().is_focused(window))
@@ -2255,5 +2422,262 @@ mod close_tests {
         assert_eq!(s.panes(), ["a"], "le panneau sondé est fermé");
         assert!(s.focused("a"));
         s.wait_killed("b");
+    }
+}
+
+/// Titres, focus qui suit la souris, sonnerie : deux panneaux sur le faux démon, tous systèmes.
+#[cfg(test)]
+mod pane_tests {
+    use std::time::Duration;
+
+    use gpui::{Modifiers, MouseButton, TestAppContext, point};
+
+    use super::close_tests::{Setup, setup};
+    use super::*;
+    use crate::keymap::install_defaults;
+    use crate::terminal::header::{BELL_EVERY, BELL_FLASH};
+    use crate::terminal::link::Outbound;
+
+    /// Sélecteur de test d'un élément de la vue `id`.
+    fn selector(what: &str, id: &str) -> &'static str {
+        Box::leak(format!("{what}-{id}").into_boxed_str())
+    }
+
+    impl Setup<'_> {
+        fn view(&mut self, id: &str) -> Entity<TerminalView> {
+            self.ws.read_with(self.cx, |ws, _| ws.panes[id].clone())
+        }
+
+        fn frame(&mut self) {
+            self.cx.update(|window, _| window.refresh());
+            self.cx.run_until_parked();
+        }
+
+        fn shown(&mut self, what: &str, id: &str) -> bool {
+            self.frame();
+            self.cx.debug_bounds(selector(what, id)).is_some()
+        }
+
+        fn active(&mut self) -> Option<String> {
+            self.ws.read_with(self.cx, |ws, _| {
+                ws.tree.as_ref().and_then(Node::active).map(str::to_owned)
+            })
+        }
+
+        fn title(&mut self, id: &str) -> Option<String> {
+            self.ws.read_with(self.cx, |ws, _| {
+                ws.tree.as_ref()?.pane_title(id).map(str::to_owned)
+            })
+        }
+
+        /// Octets partis vers le shell de `id` depuis le dernier appel.
+        fn typed(&mut self, id: &str) -> Vec<u8> {
+            self.cx.run_until_parked();
+            let (out, _) = self.ends.get_mut(id).unwrap();
+            let mut bytes = Vec::new();
+            while let Ok(msg) = out.try_recv() {
+                if let Outbound::Input(b) = msg {
+                    bytes.extend(b);
+                }
+            }
+            bytes
+        }
+
+        fn ring(&mut self, id: &str) {
+            let event = v1::Event {
+                kind: Some(Kind::TerminalBell(v1::TerminalBell {
+                    terminal_id: id.into(),
+                })),
+            };
+            self.ws
+                .update_in(self.cx, |ws, window, cx| ws.on_event(event, window, cx));
+        }
+
+        /// Pointeur au centre du panneau `id`, bouton `button` tenu.
+        fn hover(&mut self, id: &str, button: Option<MouseButton>) {
+            self.frame();
+            let bounds = self.cx.debug_bounds(selector("terminal", id)).unwrap();
+            // Deux mouvements : le premier peut seulement entrer dans la fenêtre.
+            for dx in [0., 1.] {
+                let at = point(bounds.center().x + px(dx), bounds.center().y);
+                self.cx
+                    .simulate_mouse_move(at, button, Modifiers::default());
+            }
+        }
+    }
+
+    /// Champ de renommage (deux panneaux, `b` actif) : frappe, collages (raccourci de la plateforme,
+    /// ⌘V / Ctrl+V, ceux du terminal sous Linux et Windows), Entrée et Échap restent au champ ;
+    /// aucun octet ne part au shell. Entrée enregistre le titre, Échap annule.
+    #[gpui::test]
+    fn rename_typing_never_reaches_shell(cx: &mut TestAppContext) {
+        let mut s = setup(cx, None);
+        s.cx.update(|window, cx| {
+            install_defaults(cx);
+            window.activate_window();
+            cx.write_to_clipboard(ClipboardItem::new_string("colle".into()));
+        });
+        s.typed("a");
+        s.typed("b");
+        s.ws.update_in(s.cx, |ws, window, cx| ws.rename_active(window, cx));
+        assert!(s.shown("pane-rename", "b"), "champ dans l'en-tête");
+        assert!(!s.focused("b"), "le champ a le focus, pas le terminal");
+        s.cx.simulate_keystrokes("x y");
+        s.cx.simulate_keystrokes("secondary-v");
+        let paste = if cfg!(target_os = "macos") {
+            &["cmd-v"][..]
+        } else {
+            &["ctrl-shift-v", "shift-insert"][..]
+        };
+        for keys in paste {
+            s.cx.simulate_keystrokes(keys);
+        }
+        let text = s.view("b").read_with(s.cx, |v, cx| v.rename_text(cx));
+        let text = text.expect("champ ouvert");
+        assert!(
+            text.starts_with("xycolle"),
+            "frappe et collage au champ : {text}"
+        );
+        assert_eq!(
+            text.matches("colle").count(),
+            1 + paste.len(),
+            "chaque collage au champ : {text}"
+        );
+        s.cx.simulate_keystrokes("enter");
+        assert!(!s.shown("pane-rename", "b"), "Entrée ferme le champ");
+        assert_eq!(s.title("b").as_deref(), Some(text.as_str()), "titre posé");
+        assert!(s.focused("b"), "focus rendu au terminal");
+        // Échap : rien ne change.
+        s.ws.update_in(s.cx, |ws, window, cx| ws.rename_active(window, cx));
+        assert!(s.shown("pane-rename", "b"));
+        s.cx.simulate_keystrokes("z escape");
+        assert!(!s.shown("pane-rename", "b"), "Échap ferme le champ");
+        assert_eq!(s.title("b").as_deref(), Some(text.as_str()), "Échap annule");
+        assert!(s.focused("b"));
+        assert_eq!(s.typed("b"), b"", "rien au shell");
+        assert_eq!(s.typed("a"), b"");
+        // Le terminal reçoit de nouveau ses touches.
+        s.cx.simulate_keystrokes("q");
+        assert_eq!(s.typed("b"), b"q");
+    }
+
+    /// Clic dans le champ de renommage : le champ garde le focus (le terminal ne le prend pas) et le
+    /// renommage continue ; clic sur la grille : le terminal reprend le focus, renommage annulé.
+    #[gpui::test]
+    fn click_in_rename_field_keeps_it(cx: &mut TestAppContext) {
+        let mut s = setup(cx, None);
+        s.cx.update(|window, cx| {
+            install_defaults(cx);
+            window.activate_window();
+        });
+        s.ws.update_in(s.cx, |ws, window, cx| ws.rename_active(window, cx));
+        assert!(s.shown("pane-rename", "b"));
+        let field = s.cx.debug_bounds(selector("pane-rename", "b")).unwrap();
+        s.cx.simulate_click(field.center(), Modifiers::default());
+        assert!(s.shown("pane-rename", "b"), "champ toujours ouvert");
+        assert!(!s.focused("b"), "le champ garde le focus");
+        s.cx.simulate_keystrokes("x");
+        let text = s.view("b").read_with(s.cx, |v, cx| v.rename_text(cx));
+        assert!(text.is_some_and(|t| t.contains('x')), "frappe au champ");
+        let grid = s.cx.debug_bounds(selector("terminal", "b")).unwrap();
+        s.cx.simulate_click(grid.center(), Modifiers::default());
+        assert!(s.focused("b"), "clic sur la grille : le terminal");
+        assert!(!s.shown("pane-rename", "b"), "renommage annulé");
+        assert_eq!(s.title("b"), None);
+        assert_eq!(s.typed("b"), b"");
+    }
+
+    /// Titre de la fenêtre : titre choisi, sinon celui du programme. En-tête (deux panneaux) : titre
+    /// choisi, sinon celui du programme, sinon le nom du dossier courant.
+    #[gpui::test]
+    fn window_title_prefers_custom_title(cx: &mut TestAppContext) {
+        let mut s = setup(cx, None);
+        s.ws.update(s.cx, |ws, cx| {
+            ws.panes["b"].update(cx, |v, _| v.model.title = Some("vim".into()));
+            ws.panes["a"].update(cx, |v, _| v.cwd = Some("/tmp/projet".into()));
+        });
+        let title = |s: &mut Setup| s.ws.read_with(s.cx, |ws, cx| ws.active_title(cx));
+        assert_eq!(title(&mut s).as_deref(), Some("vim"));
+        s.ws.update(s.cx, |ws, cx| ws.set_title("b", Some("build".into()), cx));
+        assert_eq!(title(&mut s).as_deref(), Some("build"));
+        let header = |s: &mut Setup, id: &str| s.view(id).read_with(s.cx, |v, _| v.header_title());
+        assert_eq!(header(&mut s, "b"), "build");
+        assert_eq!(header(&mut s, "a"), "projet");
+        assert!(s.shown("pane-header", "a") && s.shown("pane-header", "b"));
+        // Titre retiré : celui du programme revient.
+        s.ws.update(s.cx, |ws, cx| ws.clear_active_title(cx));
+        assert_eq!(title(&mut s).as_deref(), Some("vim"));
+        assert_eq!(header(&mut s, "b"), "vim");
+    }
+
+    /// Réglages par défaut : survoler un autre panneau ne déplace pas le focus.
+    #[gpui::test]
+    fn focus_follows_mouse_off_by_default(cx: &mut TestAppContext) {
+        let mut s = setup(cx, None);
+        s.cx.update(|window, _| window.activate_window());
+        assert!(s.focused("b"));
+        s.hover("a", None);
+        assert!(s.focused("b"), "le focus reste");
+        assert_eq!(s.active().as_deref(), Some("b"));
+    }
+
+    /// `terminal.focus_follows_mouse` : le panneau survolé prend le focus et devient actif, sauf
+    /// bouton tenu, fenêtre inactive ou champ de texte focalisé.
+    #[gpui::test]
+    fn hover_focuses_when_enabled(cx: &mut TestAppContext) {
+        let files = tempfile::tempdir().unwrap();
+        let file = files.path().join("settings.json");
+        std::fs::write(&file, r#"{"terminal":{"focus_follows_mouse":true}}"#).unwrap();
+        let mut s = setup(cx, Some(file));
+        s.cx.update(|window, _| window.activate_window());
+        assert!(s.focused("b"));
+        s.hover("a", Some(MouseButton::Left));
+        assert!(s.focused("b"), "bouton tenu : pas de focus");
+        s.cx.deactivate_window();
+        s.hover("a", None);
+        assert!(s.focused("b"), "fenêtre inactive : pas de focus");
+        s.cx.update(|window, _| window.activate_window());
+        let b = s.view("b");
+        b.update_in(s.cx, |v, window, cx| v.open_search(window, cx));
+        s.hover("a", None);
+        assert!(!s.focused("a"), "champ de recherche focalisé : il le garde");
+        b.update_in(s.cx, |v, window, cx| v.close_search(window, cx));
+        assert!(s.focused("b"));
+        s.hover("a", None);
+        assert!(s.focused("a"), "survol : focus");
+        assert_eq!(s.active().as_deref(), Some("a"), "panneau actif");
+    }
+
+    /// Sonnerie : bord du panneau à la couleur d'accent pendant 1,5 s, sans changer la grille.
+    #[gpui::test]
+    fn bell_flashes_pane_rim(cx: &mut TestAppContext) {
+        let mut s = setup(cx, None);
+        s.frame();
+        let grid = s.view("a").read_with(s.cx, |v, _| v.grid_size());
+        assert!(!s.shown("bell-rim", "a"));
+        s.ring("a");
+        assert!(s.shown("bell-rim", "a"), "bord allumé");
+        assert!(!s.shown("bell-rim", "b"), "seulement le panneau qui sonne");
+        assert_eq!(s.view("a").read_with(s.cx, |v, _| v.grid_size()), grid);
+        s.cx.executor()
+            .advance_clock(BELL_FLASH - Duration::from_millis(1));
+        assert!(s.shown("bell-rim", "a"));
+        s.cx.executor().advance_clock(Duration::from_millis(1));
+        assert!(!s.shown("bell-rim", "a"), "éteint après 1,5 s");
+    }
+
+    /// Une sonnerie au plus par seconde : une seconde, 0,5 s après, ne prolonge pas le flash ; une
+    /// sonnerie une seconde après la première le rallume.
+    #[gpui::test]
+    fn bell_throttled(cx: &mut TestAppContext) {
+        let mut s = setup(cx, None);
+        s.ring("a");
+        assert!(s.shown("bell-rim", "a"));
+        s.cx.executor().advance_clock(BELL_EVERY / 2);
+        s.ring("a");
+        s.cx.executor().advance_clock(BELL_FLASH - BELL_EVERY / 2);
+        assert!(!s.shown("bell-rim", "a"), "la seconde n'a pas compté");
+        s.ring("a");
+        assert!(s.shown("bell-rim", "a"), "une seconde passée : rallumé");
     }
 }

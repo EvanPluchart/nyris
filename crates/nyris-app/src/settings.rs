@@ -53,6 +53,8 @@ pub struct TerminalSettings {
     pub right_click_paste: bool,
     /// Fermer un panneau où tourne un programme demande confirmation.
     pub confirm_close_running: bool,
+    /// Survoler un autre panneau lui donne le focus.
+    pub focus_follows_mouse: bool,
 }
 
 impl Default for TerminalSettings {
@@ -72,6 +74,8 @@ impl Default for TerminalSettings {
             right_click_paste: cfg!(target_os = "windows"),
             // Inverse de `skipCloseTerminalWithRunningProcessConfirm` (faux), l. 234.
             confirm_close_running: true,
+            // Défaut d'Orca, l. 131.
+            focus_follows_mouse: false,
         }
     }
 }
@@ -153,6 +157,9 @@ impl Settings {
         });
         read("confirm_close_running", &mut |v| {
             v.as_bool().map(|b| out.confirm_close_running = b).is_some()
+        });
+        read("focus_follows_mouse", &mut |v| {
+            v.as_bool().map(|b| out.focus_follows_mouse = b).is_some()
         });
         read("minimum_contrast", &mut |v| match v {
             Value::Null => true,
@@ -340,12 +347,14 @@ mod tests {
         assert_eq!(defaults.minimum_contrast, None);
         assert_eq!(defaults.padding, (8.0, 6.0));
         assert!(defaults.confirm_close_running);
+        assert!(!defaults.focus_follows_mouse);
 
         let (t, warnings) = terminal_of(
             r#"{"terminal":{"font_size":200,"line_height":0.1,"minimum_contrast":40,
                 "font_family":"Menlo","cursor_style":"bar","cursor_blink":false,
                 "bold_is_bright":false,"padding":[4,2],"scrollback":9000,
-                "copy_on_select":true,"right_click_paste":true,"confirm_close_running":false}}"#,
+                "copy_on_select":true,"right_click_paste":true,"confirm_close_running":false,
+                "focus_follows_mouse":true}}"#,
         );
         assert_eq!(warnings.len(), 3, "bornes signalées : {warnings:?}");
         assert_eq!(t.font_size, 72.0);
@@ -356,6 +365,7 @@ mod tests {
         assert!(!t.cursor_blink && !t.bold_is_bright);
         assert!(t.copy_on_select && t.right_click_paste);
         assert!(!t.confirm_close_running);
+        assert!(t.focus_follows_mouse);
         assert_eq!(t.padding, (4.0, 2.0));
         let (t, _) = terminal_of(r#"{"terminal":{"font_size":1,"minimum_contrast":0}}"#);
         assert_eq!((t.font_size, t.minimum_contrast), (6.0, Some(1.0)));

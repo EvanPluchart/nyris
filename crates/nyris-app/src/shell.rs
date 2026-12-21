@@ -23,11 +23,11 @@ use tokio::sync::broadcast;
 use tokio::time::timeout;
 
 use crate::commands::{
-    ClosePane, CopyTerminalContext, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion,
-    FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal, OpenPalette, OpenSettings,
-    RetryDaemon, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind,
-    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll,
-    TerminalSelectMode, ToggleSidebar,
+    ClearPaneTitle, ClosePane, CopyTerminalContext, FocusNextPane, FocusNextRegion, FocusPrevPane,
+    FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal, OpenPalette,
+    OpenSettings, RenamePane, RetryDaemon, SplitDown, SplitRight, TerminalClear, TerminalCopy,
+    TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset,
+    TerminalSelectAll, TerminalSelectMode, ToggleSidebar,
 };
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive, status_label};
 use crate::gpui_tokio::Tokio;
@@ -588,6 +588,12 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|s, _: &CopyTerminalContext, _, cx| {
                 s.workspace.update(cx, |ws, cx| ws.copy_context(cx))
+            }))
+            .on_action(cx.listener(|s, _: &RenamePane, w, cx| {
+                s.workspace.update(cx, |ws, cx| ws.rename_active(w, cx))
+            }))
+            .on_action(cx.listener(|s, _: &ClearPaneTitle, _, cx| {
+                s.workspace.update(cx, |ws, cx| ws.clear_active_title(cx))
             }))
             .on_action(cx.listener(|s, _: &FontSizeIncrease, w, cx| s.font_size(Some(1.), w, cx)))
             .on_action(cx.listener(|s, _: &FontSizeDecrease, w, cx| s.font_size(Some(-1.), w, cx)))

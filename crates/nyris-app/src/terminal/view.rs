@@ -22,6 +22,7 @@ use nyris_runtime::client::TerminalUpdate;
 
 use super::clipboard::{paste_bytes, quote_paths, save_pasted_image};
 use super::element::{A11yRow, LineInput, TerminalElement, italic_fonts};
+use super::header::{Bell, Rename};
 use super::hyperlink::{self, LinkHit, LinkMenu, link_at};
 use super::keys::{KeyEncodeCtx, committed_bytes, encode};
 use super::link::{INBOUND_CAPACITY, Inbound, Link, Outbound};
@@ -59,6 +60,10 @@ pub enum TerminalEvent {
     Focused,
     /// Le démon ne connaît plus ce terminal : le panneau se ferme.
     Forgotten,
+    /// Renommage validé : titre choisi, ou `None` pour le retirer.
+    Renamed(Option<String>),
+    /// Survolé, focus qui suit la souris : il veut le focus si aucun champ de texte ne l'a.
+    Hovered,
 }
 
 /// Avis « presse-papiers rempli » au plus une fois par intervalle, « copie ignorée » par panneau.
@@ -69,6 +74,12 @@ pub struct TerminalView {
     pub terminal_id: String,
     pub model: ScreenModel,
     pub cwd: Option<String>,
+    /// Titre choisi pour ce panneau (disposition), posé par l'espace de travail.
+    pub pane_title: Option<String>,
+    /// L'arbre a au moins deux panneaux : l'en-tête se montre.
+    pub multi_pane: bool,
+    pub(super) rename: Option<Rename>,
+    pub(super) bell: Bell,
     /// `None` : connexion perdue, l'écran reste affiché jusqu'à la réattache.
     link: Option<Link>,
     focus_handle: FocusHandle,
@@ -243,6 +254,10 @@ impl TerminalView {
             terminal_id,
             model: ScreenModel::from_snapshot(&v1::TerminalSnapshot::default()),
             cwd: None,
+            pane_title: None,
+            multi_pane: false,
+            rename: None,
+            bell: Bell::default(),
             link: Some(link),
             focus_handle,
             window: window.window_handle(),
@@ -1075,7 +1090,7 @@ impl TerminalView {
         self.paste_paths(paths.paths(), cx);
     }
 
-    fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus_handle.is_focused(window) {
             self.focus_handle.focus(window, cx);
             cx.emit(TerminalEvent::Focused);
@@ -1649,10 +1664,13 @@ impl Render for TerminalView {
                 .text_color(cx.theme().muted_foreground)
                 .child("Reconnexion…")
         });
+        let id = self.terminal_id.clone();
         div()
+            .debug_selector(move || format!("terminal-{id}"))
             .key_context("Terminal")
             .track_focus(&self.focus_handle)
             .capture_any_mouse_down(cx.listener(Self::click_focus))
+            .on_mouse_move(cx.listener(Self::hover_focus))
             .on_drop(cx.listener(Self::drop_paths))
             // Maj change le pointeur (sélection locale ou rapport au programme) : sans attendre un
             // autre rendu.
@@ -1662,12 +1680,14 @@ impl Render for TerminalView {
             .size_full()
             .flex()
             .flex_col()
+            .children(self.header(cx))
             .child(TerminalElement::new(cx.entity()))
             .children(banner)
             .children(reconnecting)
             .children(self.search_bar(cx))
             .children(self.link_target(cx))
             .children(self.link_menu_element(cx))
+            .children(self.bell_rim(cx))
     }
 }
 

@@ -3,10 +3,15 @@
 //! Format figé par la CLI (J2a) : panneau `{"terminal": "<id>", "active"?: bool}`, scission
 //! `{"split": "h"|"v", "children": [≥ 1 nœud]}` (`h` = côte à côte) ; au plus un panneau actif ;
 //! les autres clés sont conservées. L'app ajoute `"sizes": [f32…]` sur une scission (pixels
-//! logiques par enfant), ignoré s'il ne correspond pas aux enfants.
+//! logiques par enfant), ignoré s'il ne correspond pas aux enfants, et `"title"` sur un panneau (titre
+//! choisi par l'utilisateur, `MAX_PANE_TITLE` caractères au plus).
 
+use nyris_protocol::term::sanitize_title;
 use nyris_protocol::v1;
 use serde_json::{Map, Value};
+
+/// Titre de panneau le plus long gardé, en caractères.
+pub const MAX_PANE_TITLE: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
@@ -228,6 +233,56 @@ impl Node {
             .clone();
         self.mark_active(Some(&next));
         Some(Some(next))
+    }
+
+    /// Titre choisi pour le panneau `terminal`, s'il en a un.
+    pub fn pane_title(&self, terminal: &str) -> Option<&str> {
+        match self {
+            Node::Pane {
+                terminal: id,
+                extra,
+                ..
+            } if id == terminal => extra.get("title")?.as_str().filter(|t| !t.is_empty()),
+            Node::Pane { .. } => None,
+            Node::Split { children, .. } => children.iter().find_map(|c| c.pane_title(terminal)),
+        }
+    }
+
+    /// Pose (ou retire, `None`) le titre du panneau `terminal` (Orca,
+    /// `titles/use-pane-title-rename-actions.ts`) : nettoyé (`sanitize_title`), coupé à
+    /// `MAX_PANE_TITLE` caractères ; vide après nettoyage, il est retiré. Faux si rien ne change ou si
+    /// le panneau est absent.
+    pub fn set_pane_title(&mut self, terminal: &str, title: Option<String>) -> bool {
+        let Some(extra) = self.pane_extra(terminal) else {
+            return false;
+        };
+        let title = title.map(|t| {
+            let cut: String = sanitize_title(&t).chars().take(MAX_PANE_TITLE).collect();
+            Value::String(cut.trim_end().to_owned())
+        });
+        let title = title.filter(|t| t.as_str() != Some(""));
+        if extra.get("title") == title.as_ref() {
+            return false;
+        }
+        match title {
+            Some(title) => extra.insert("title".into(), title),
+            None => extra.remove("title"),
+        };
+        true
+    }
+
+    /// Clés libres du (premier) panneau `terminal`.
+    fn pane_extra(&mut self, terminal: &str) -> Option<&mut Map<String, Value>> {
+        match self {
+            Node::Pane {
+                terminal: id,
+                extra,
+                ..
+            } => (id == terminal).then_some(extra),
+            Node::Split { children, .. } => {
+                children.iter_mut().find_map(|c| c.pane_extra(terminal))
+            }
+        }
     }
 
     /// Tailles de la scission, si elles valent pour ses enfants (une par enfant, finies, > 0).
@@ -773,5 +828,40 @@ mod tests {
         assert_eq!(node.unwrap().active(), Some("a"));
         let (node, _) = reconcile(None, &list);
         assert_eq!(node.unwrap().active(), Some("a"));
+    }
+    #[test]
+    fn pane_title_set_trim_and_clear() {
+        let mut node = tree(json!({ "split": "h", "children": [
+            { "terminal": "a", "keep": 1 }, { "terminal": "b", "active": true },
+        ]}));
+        assert_eq!(node.pane_title("a"), None);
+        assert!(node.set_pane_title("a", Some("  build \u{1b}\u{202e} ".into())));
+        assert_eq!(node.pane_title("a"), Some("build"));
+        assert_eq!(node.pane_title("b"), None);
+        // Inchangé, panneau absent : rien.
+        assert!(!node.set_pane_title("a", Some("build".into())));
+        assert!(!node.set_pane_title("x", Some("y".into())));
+        // Gardé à l'écriture, relu, autres clés intactes.
+        let again = tree(written(&node));
+        assert_eq!(again.pane_title("a"), Some("build"));
+        assert_eq!(written(&again)["children"][0]["keep"], 1);
+        // 128 caractères au plus.
+        assert!(node.set_pane_title("b", Some("é".repeat(300))));
+        assert_eq!(
+            node.pane_title("b"),
+            Some("é".repeat(MAX_PANE_TITLE).as_str())
+        );
+        // Vide après nettoyage, ou `None` : retiré.
+        assert!(node.set_pane_title("a", Some(" \u{7} ".into())));
+        assert_eq!(node.pane_title("a"), None);
+        assert!(written(&node)["children"][0].get("title").is_none());
+        assert!(!node.set_pane_title("a", None));
+        assert!(node.set_pane_title("b", None));
+        assert_eq!(node.pane_title("b"), None);
+        // Titre illisible (pas une chaîne) : aucun ; `None` le retire.
+        let mut odd = tree(json!({ "terminal": "a", "title": 3 }));
+        assert_eq!(odd.pane_title("a"), None);
+        assert!(odd.set_pane_title("a", None));
+        assert_eq!(written(&odd), json!({ "terminal": "a" }));
     }
 }

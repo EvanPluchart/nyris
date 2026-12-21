@@ -19,6 +19,7 @@ use gpui_kit::component::input::{Copy, Escape, Input, InputEvent, InputState, Pa
 use gpui_kit::component::{ActiveTheme as _, IconName, Selectable as _, Sizable as _, h_flex};
 use nyris_protocol::v1;
 
+use super::header::HEADER_HEIGHT;
 use super::link::{Outbound, SearchQuery};
 use super::model::FrameEffect;
 use super::theme::Rgb;
@@ -468,7 +469,12 @@ impl TerminalView {
                 .key_context("TerminalSearch")
                 .occlude()
                 .absolute()
-                .top_1()
+                // Sous l'en-tête du panneau, s'il est là.
+                .top(px(if self.header_shown() {
+                    HEADER_HEIGHT + 4.
+                } else {
+                    4.
+                }))
                 .right_1()
                 .w(px(BAR_WIDTH))
                 .gap_1()

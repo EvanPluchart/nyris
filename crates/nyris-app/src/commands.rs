@@ -36,7 +36,9 @@ actions!(
         FontSizeIncrease,
         FontSizeDecrease,
         FontSizeReset,
-        CopyTerminalContext
+        CopyTerminalContext,
+        RenamePane,
+        ClearPaneTitle
     ]
 );
 
@@ -245,6 +247,19 @@ pub fn commands() -> Vec<CommandInfo> {
             "Terminal",
             &["sortie", "agent", "dernière commande"],
         ),
+        // Sans raccourci (Orca, `definitions-core-4.ts`).
+        command(
+            RenamePane,
+            "Renommer le panneau…",
+            "Terminal",
+            &["titre", "nom", "rename"],
+        ),
+        command(
+            ClearPaneTitle,
+            "Effacer le titre du panneau",
+            "Terminal",
+            &["titre", "nom", "retirer"],
+        ),
     ]
 }
 
@@ -276,9 +291,9 @@ mod tests {
             );
         }
         // Six commandes de panneaux, dix de presse-papiers, de sélection, d'écran et de police, trois
-        // de recherche.
+        // de recherche, deux de titre.
         let terminal = list.iter().filter(|c| c.category == "Terminal").count();
-        assert_eq!(terminal, 19);
+        assert_eq!(terminal, 21);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

@@ -221,6 +221,23 @@ pub fn logical_lines_with_cols(rows: &[v1::Row], cols: usize) -> Vec<LogicalLine
     lines
 }
 
+/// Titre affichable : sans contrôles C0, C1, DEL ni contrôles bidi, coupé aux blancs, 256 caractères au
+/// plus (le dernier devient « … »).
+pub fn sanitize_title(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    let clean = clean.trim();
+    if clean.chars().count() <= 256 {
+        clean.to_owned()
+    } else {
+        clean.chars().take(255).chain(['…']).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +348,14 @@ mod tests {
         let lines = logical_lines_with_cols(&rows, 4);
         assert_eq!(lines[0].text, "ab  cd");
         assert_eq!(lines[0].span(3..5), Some(((0, 3), (1, 1))));
+    }
+    #[test]
+    fn title_sanitized() {
+        assert_eq!(sanitize_title("ti\u{1b}[31mtle\u{202e}\u{7}"), "ti[31mtle");
+        assert_eq!(sanitize_title(" \u{2066}a\u{9b}b\u{7f}\u{2069} "), "ab");
+        let long = sanitize_title(&"é".repeat(300));
+        assert_eq!(long.chars().count(), 256);
+        assert!(long.ends_with('…'));
+        assert_eq!(sanitize_title(&"x".repeat(256)), "x".repeat(256));
     }
 }

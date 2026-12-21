@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod close_guard;
 pub mod context_menu;
 pub mod element;
+pub mod header;
 pub mod hyperlink;
 pub mod input_queue;
 pub mod keys;

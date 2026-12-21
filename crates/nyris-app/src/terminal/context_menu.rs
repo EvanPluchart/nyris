@@ -7,7 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, v_flex};
 
 use super::view::TerminalView;
-use crate::commands::{SplitDown, SplitRight};
+use crate::commands::{ClearPaneTitle, RenamePane, SplitDown, SplitRight};
 
 /// Entrées : sélecteur de test, libellé, action. Le menu se ferme et rend le focus à la vue avant
 /// l'action, qui appelle la vue directement (les actions `nyris::` exigent son focus).
@@ -17,7 +17,7 @@ type Item = (
     fn(&mut TerminalView, &mut Window, &mut Context<TerminalView>),
 );
 
-const ITEMS: [Item; 7] = [
+const ITEMS: [Item; 9] = [
     ("menu-copy", "Copier", |v, _, cx| v.copy(cx)),
     ("menu-paste", "Coller", |v, _, cx| v.paste(cx)),
     ("menu-select-all", "Tout sélectionner", |v, _, cx| {
@@ -31,6 +31,16 @@ const ITEMS: [Item; 7] = [
     ("menu-split-down", "Scinder vers le bas", |_, w, cx| {
         w.dispatch_action(Box::new(SplitDown), cx)
     }),
+    // Différées aussi : l'espace de travail vise le panneau actif.
+    ("menu-rename", "Renommer le panneau…", |_, w, cx| {
+        w.dispatch_action(Box::new(RenamePane), cx)
+    }),
+    // Montrée seulement si le panneau a un titre choisi (Orca).
+    (
+        "menu-clear-title",
+        "Effacer le titre du panneau",
+        |_, w, cx| w.dispatch_action(Box::new(ClearPaneTitle), cx),
+    ),
     ("menu-clear", "Effacer", |v, _, cx| v.clear(false, cx)),
     ("menu-reset", "Réinitialiser", |v, _, cx| v.clear(true, cx)),
 ];
@@ -48,7 +58,11 @@ impl TerminalView {
             .and_then(|s| s.span(&self.model))
             .is_some();
         let border = cx.theme().border;
-        let items = ITEMS.into_iter().map(|(id, label, action)| {
+        let titled = self.pane_title.is_some();
+        let items = ITEMS
+            .into_iter()
+            .filter(move |(id, ..)| titled || *id != "menu-clear-title");
+        let items = items.map(|(id, label, action)| {
             Button::new(id)
                 .debug_selector(move || id.into())
                 .label(label)

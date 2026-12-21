@@ -133,6 +133,16 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   réglage `terminal.confirm_close_running` vrai par défaut (inverse de
   `skipCloseTerminalWithRunningProcessConfirm`, `src/shared/settings/default-global-settings.ts`
   l. 234) (même commit) ; valeurs et comportement seulement, code écrit pour Nyris.
+- Titres de panneau, focus qui suit la souris et sonnerie visuelle, dans
+  `crates/nyris-app/src/terminal/header.rs` et `crates/nyris-runtime/src/layout.rs` : renommage (titre
+  vide, ou titre affiché proposé validé tel quel → titre retiré ; champ prérempli du titre choisi, sinon
+  du titre affiché) d'après `terminal-pane/titles/use-pane-title-rename-actions.ts` et
+  `use-terminal-pane-title-state.ts` ; commandes « Renommer le panneau… » et « Effacer le titre du
+  panneau » sans raccourci d'après `definitions-core-4.ts` et `context-menu/TerminalContextMenu.tsx` ;
+  flash du bord de 1,5 s d'après `input/focus/focused-pane-rim-flash.ts` ; conditions du focus au
+  survol (bouton tenu, fenêtre inactive) d'après `src/renderer/src/lib/pane-manager/pane-focus/focus-follows-mouse.ts` ;
+  réglage `terminal.focus_follows_mouse` faux par défaut d'après `src/shared/settings/default-global-settings.ts`
+  l. 131 (même commit) ; valeurs et règles seulement, code écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)
