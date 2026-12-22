@@ -855,7 +855,13 @@ impl Shell {
     ) -> Task<()> {
         let first = !std::mem::replace(&mut self.attached, true);
         let current = self.current_space(cx);
-        let snapshot = self.projects.read(cx).snapshot();
+        // Démon sans projets (rétrogradé) : l'instantané gardé ne compte plus, il refuserait les
+        // dispositions `ws:` ; retour à `main`, comme en J2.
+        let snapshot = self
+            .projects
+            .read(cx)
+            .snapshot()
+            .filter(|_| model::supported(&conn));
         let exists = |id: &str| snapshot.is_some_and(|s| s.workspaces.iter().any(|w| w.id == id));
         let space = space_on_connect(
             first,
@@ -1307,6 +1313,7 @@ mod tests {
     use nyris_ui::ThemeChoice;
 
     use nyris_protocol::term::modes;
+    use nyris_protocol::v1::{request::Method, response};
 
     use super::*;
     use crate::commands::commands;
@@ -2290,6 +2297,111 @@ mod tests {
         assert!(!shell.read_with(cx, |s, cx| s.floating.read(cx).visible));
         assert!(floating.read_with(cx, |ws, _| ws.connection().is_none()));
         assert!(cx.debug_bounds("floating-terminal").is_none());
+    }
+
+    /// Faux démon qui répond `answer(méthode)` et annonce `capabilities` (et son dossier, à garder).
+    /// Tokio déjà prêt : le relancer couperait les connexions d'avant.
+    fn fake_answering(
+        cx: &mut TestAppContext,
+        capabilities: &[&str],
+        answer: impl Fn(Option<&Method>) -> response::Result + Send + 'static,
+    ) -> (Arc<Connection>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let conn = cx.update(|cx| Tokio::handle(cx)).block_on(
+            crate::workspace::close_tests::fake_daemon_answering(paths, capabilities, answer),
+        );
+        (Arc::new(conn), dir)
+    }
+
+    /// Branche la coquille sur `conn` (tâches de chargement détachées) puis attend `cond`, E/S
+    /// réelles du faux démon (10 s au plus).
+    fn connect_until(
+        shell: &Entity<Shell>,
+        conn: Arc<Connection>,
+        cx: &mut VisualTestContext,
+        what: &str,
+        cond: impl Fn(&mut VisualTestContext) -> bool,
+    ) {
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                for load in s.connected(conn, false, window, cx) {
+                    load.detach();
+                }
+            })
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            frame(cx);
+            if cond(cx) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "jamais : {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Reconnexion à un démon sans projets alors qu'un espace de projet est affiché : retour à
+    /// `main`, chargée (l'ancien démon refuse les dispositions `ws:`, l'espace resterait vide).
+    #[gpui::test]
+    fn old_daemon_reconnect_falls_back_to_main(cx: &mut TestAppContext) {
+        use Method as M;
+        let layout = |name: &str, tree: &str| {
+            response::Result::Layout(v1::Layout {
+                tree_json: tree.into(),
+                version: 1,
+                name: name.into(),
+            })
+        };
+        cx.update(crate::gpui_tokio::init);
+        let caps = [
+            nyris_protocol::CAP_PROJECT,
+            nyris_protocol::CAP_LAYOUT_WORKSPACE,
+        ];
+        let (new, _new_dir) = fake_answering(cx, &caps, move |method| match method {
+            Some(M::ProjectList(_)) => {
+                response::Result::ProjectSnapshot(crate::sidebar::plan::fixture())
+            }
+            Some(M::LayoutGet(get)) if get.name == nyris_runtime::layout::SIDEBAR => {
+                layout(&get.name, r#"{"version":1}"#)
+            }
+            Some(M::LayoutGet(get)) => layout(&get.name, ""),
+            Some(M::TerminalList(_)) => response::Result::Terminals(Default::default()),
+            Some(M::WorkspaceActivate(_)) => response::Result::Ok(v1::Empty {}),
+            _ => response::Result::Error(v1::Error {
+                code: "orca_not_found".into(),
+                message: String::new(),
+            }),
+        });
+        // Démon de J2 : `main` seule, avec son terminal.
+        let (old, _old_dir) = fake_answering(cx, &["mux.v1"], move |method| match method {
+            Some(M::LayoutGet(get)) => layout(&get.name, r#"{"terminal":"t1","active":true}"#),
+            Some(M::TerminalList(_)) => response::Result::Terminals(v1::Terminals {
+                items: vec![v1::TerminalInfo {
+                    terminal_id: "t1".into(),
+                    pid: 1,
+                    ..Default::default()
+                }],
+            }),
+            _ => response::Result::Error(v1::Error {
+                code: "unknown_method".into(),
+                message: String::new(),
+            }),
+        });
+        let (shell, cx) = setup(cx, "[]");
+        connect_until(&shell, new, cx, "branchée au démon à projets", |cx| {
+            shell.read_with(cx, |s, cx| {
+                s.attached && s.projects.read(cx).status() == ProjectsStatus::Ready
+            })
+        });
+        activate(&shell, "w2", cx);
+        assert_eq!(space(&shell, cx), "w2");
+        connect_until(&shell, old, cx, "main chargée sur l'ancien démon", |cx| {
+            shell.read_with(cx, |s, cx| {
+                let ws = s.workspace.read(cx);
+                s.current_space(cx).is_empty() && !ws.is_loading() && !ws.is_empty()
+            })
+        });
     }
 
     /// Police changée depuis la principale (et import appliqué, même chemin) : les panneaux du
