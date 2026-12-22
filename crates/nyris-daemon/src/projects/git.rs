@@ -1,5 +1,4 @@
 //! Appels à git (tâche 2) : tout passe par `git()` (CLI, jamais libgit2 ni `gix`).
-#![cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
 
 use std::collections::HashMap;
 use std::ffi::OsStr;

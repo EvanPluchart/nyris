@@ -1,5 +1,4 @@
 //! Activité et non-lu des espaces (tâche 8).
-#![cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
 
 use std::collections::HashMap;
 use std::sync::Arc;

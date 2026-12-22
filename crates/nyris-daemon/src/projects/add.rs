@@ -1,5 +1,4 @@
 //! Ajouter, créer et retirer un projet (tâche 5).
-#![cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -8,7 +7,8 @@ use nyris_protocol::v1;
 
 use super::discovery::{db_err, refresh_checkout};
 use super::git::{Mode, git, toplevel, worktrees};
-use super::{Projects, err, lock, path_key};
+use super::mutate::{forget_rows, forgotten};
+use super::{Projects, err, path_key};
 use crate::db::{CheckoutRow, Db, ProjectRow, WorkspaceRow, now_ms};
 
 /// Couleurs automatiques des projets ajoutés (Orca `repo-badge-color.ts`), jamais le neutre.
@@ -296,28 +296,14 @@ pub(crate) fn remove(projects: &Projects, project_id: &str) -> Result<Vec<String
                 })
                 .map(|w| w.id)
                 .collect();
-            for id in &ids {
-                db.layout_delete(&format!("ws:{id}"))?;
-            }
-            if db
-                .meta_get("active_workspace")?
-                .is_some_and(|a| ids.contains(&a))
-            {
-                db.meta_set("active_workspace", None)?;
-            }
+            forget_rows(db, &ids)?;
             // Emplacements et espaces suivent par cascade.
             db.project_delete(project_id)?;
             Ok(Some(ids))
         })
         .map_err(db_err)?
         .ok_or_else(|| err("unknown_project", format!("unknown project {project_id}")))?;
-    {
-        let mut git = lock(&projects.git);
-        for id in &ids {
-            git.remove(id);
-        }
-    }
-    projects.changed();
+    forgotten(projects, &ids);
     Ok(ids)
 }
 

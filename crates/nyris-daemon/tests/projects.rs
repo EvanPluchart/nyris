@@ -3,12 +3,15 @@
 
 mod common;
 
-use std::time::Duration;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use nyris_daemon::db::{self, Db, GroupRow, WorkspaceRow};
+use nyris_daemon::db::{self, CheckoutRow, Db, GroupRow, ProjectRow, WorkspaceRow};
 use nyris_protocol::v1::{self, ClientKind, request::Method, response};
 use nyris_runtime::Paths;
-use nyris_runtime::client::{ClientError, Connection, ensure_daemon_with};
+use nyris_runtime::client::{ClientError, Connection, connect, ensure_daemon_with};
+use tokio::sync::broadcast;
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -16,6 +19,8 @@ const WAIT: Duration = Duration::from_secs(15);
 /// Dossier temporaire, pty-host lancé par le test et démon ; démon arrêté, puis pty-host tué par son
 /// PID, à la destruction.
 struct Home {
+    /// Démon lancé par `desktop_git`, s'il y en a un.
+    daemon: Option<common::Proc>,
     paths: Paths,
     _host: common::Proc,
     _dir: tempfile::TempDir,
@@ -27,6 +32,7 @@ impl Home {
         let paths = Paths::from_home(dir.path().to_path_buf()).unwrap();
         let host = common::launch_host(&paths).await;
         Home {
+            daemon: None,
             paths,
             _host: host,
             _dir: dir,
@@ -37,6 +43,33 @@ impl Home {
         ensure_daemon_with(&self.paths, ClientKind::Desktop, common::daemon_bin())
             .await
             .unwrap()
+    }
+
+    /// Démon lancé par le test avec l'environnement git isolé (`<dossier du test>/gitconfig`, sans
+    /// identité héritée) : ses appels à git ne lisent rien de la configuration du propriétaire.
+    async fn desktop_git(&mut self) -> Connection {
+        let mut cmd = Command::new(common::daemon_bin());
+        for var in common::test_git::IDENTITY_VARS {
+            cmd.env_remove(var);
+        }
+        let child = cmd
+            .envs(common::test_git::isolated_env(self._dir.path()))
+            .env("NYRIS_HOME", &self.paths.data_dir)
+            .current_dir(&self.paths.data_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.daemon = Some(common::Proc(child));
+        let deadline = Instant::now() + common::GUARD;
+        loop {
+            if let Ok(conn) = connect(&self.paths, ClientKind::Desktop).await {
+                return conn;
+            }
+            assert!(Instant::now() < deadline, "démon pas prêt");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 
@@ -282,4 +315,303 @@ async fn workspace_terminal_in_gone_dir_starts_at_home() {
         t.cwd
     );
     assert_eq!(t.workspace_id, "w1");
+}
+
+async fn snapshot(conn: &Connection) -> v1::ProjectSnapshot {
+    match conn.request(Method::ProjectList(v1::ProjectList {})).await {
+        Ok(response::Result::ProjectSnapshot(s)) => s,
+        other => panic!("ProjectSnapshot attendu : {other:?}"),
+    }
+}
+
+/// Prochain `ProjectsChanged` reçu (sa révision).
+async fn projects_changed(events: &mut broadcast::Receiver<v1::Event>) -> u64 {
+    timeout(WAIT, async {
+        loop {
+            if let Ok(v1::Event {
+                kind: Some(v1::event::Kind::ProjectsChanged(c)),
+            }) = events.recv().await
+            {
+                return c.revision;
+            }
+        }
+    })
+    .await
+    .expect("ProjectsChanged attendu")
+}
+
+/// Instantané qui vérifie `ok`, relu à chaque `ProjectsChanged` (abonné avant la première lecture).
+async fn snapshot_until(
+    conn: &Connection,
+    ok: impl Fn(&v1::ProjectSnapshot) -> bool,
+) -> v1::ProjectSnapshot {
+    let mut events = conn.events();
+    loop {
+        let s = snapshot(conn).await;
+        if ok(&s) {
+            return s;
+        }
+        projects_changed(&mut events).await;
+    }
+}
+
+async fn add_project(conn: &Connection, path: &Path) -> v1::Created {
+    let add = v1::ProjectAdd {
+        path: path.to_string_lossy().into_owned(),
+        as_folder: false,
+    };
+    match conn.request(Method::ProjectAdd(add)).await {
+        Ok(response::Result::Created(c)) => c,
+        other => panic!("Created attendu : {other:?}"),
+    }
+}
+
+/// Requêtes brutes : chaque mutation répond (`Created`, `Ok`) puis publie `ProjectsChanged`, et
+/// l'instantané la montre.
+#[tokio::test]
+async fn mutations_publish_projects_changed() {
+    let mut home = Home::new().await;
+    let repos = tempfile::tempdir().unwrap();
+    let repo = common::git_repo(repos.path());
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let created = add_project(&conn, &repo).await;
+    assert!(!created.already_known);
+    let first = projects_changed(&mut events).await;
+    let s = snapshot(&conn).await;
+    let p = s.projects.iter().find(|p| p.id == created.id).unwrap();
+    assert_eq!((p.name.as_str(), p.kind.as_str()), ("repo", "git"));
+    let main = s.workspaces.iter().find(|w| w.kind == "main").unwrap();
+    assert_eq!(
+        (main.project_id.as_str(), main.branch.as_str()),
+        (p.id.as_str(), "main")
+    );
+    // Groupe créé, projet déplacé dedans.
+    let group = v1::GroupUpdate {
+        name: Some("G".into()),
+        ..Default::default()
+    };
+    let Ok(response::Result::Created(g)) = conn.request(Method::GroupUpdate(group)).await else {
+        panic!("Created attendu");
+    };
+    assert!(projects_changed(&mut events).await > first);
+    let update = v1::ProjectUpdate {
+        project_id: created.id.clone(),
+        group_id: Some(g.id.clone()),
+        ..Default::default()
+    };
+    let done = conn.request(Method::ProjectUpdate(update)).await.unwrap();
+    assert!(matches!(done, response::Result::Ok(_)), "{done:?}");
+    projects_changed(&mut events).await;
+    let s = snapshot(&conn).await;
+    assert_eq!(s.groups.len(), 1);
+    assert_eq!(s.projects[0].group_id, g.id);
+    // Relecture : d'un projet, de tous ; un projet inconnu est refusé.
+    let refresh = |project_id: &str| {
+        conn.request(Method::ProjectRefresh(v1::ProjectRefresh {
+            project_id: project_id.into(),
+        }))
+    };
+    assert!(matches!(
+        refresh(&created.id).await,
+        Ok(response::Result::Ok(_))
+    ));
+    assert!(matches!(refresh("").await, Ok(response::Result::Ok(_))));
+    assert_eq!(code(refresh("nope").await), "unknown_project");
+}
+
+/// `ProjectRemove` ferme le terminal de l'espace principal (sorti, puis oublié) et laisse le dossier.
+#[tokio::test]
+async fn project_remove_closes_workspace_terminals() {
+    let mut home = Home::new().await;
+    let repos = tempfile::tempdir().unwrap();
+    let repo = common::git_repo(repos.path());
+    let conn = home.desktop_git().await;
+    let created = add_project(&conn, &repo).await;
+    let s = snapshot(&conn).await;
+    let main = s.workspaces.iter().find(|w| w.kind == "main").unwrap();
+    let mut events = conn.events();
+    let id = conn.terminal_create(in_workspace(&main.id)).await.unwrap();
+    let s = snapshot_until(&conn, |s| {
+        s.workspaces.iter().any(|w| w.live_terminals == 1)
+    })
+    .await;
+    assert_eq!(s.workspaces[0].id, main.id);
+    let remove = v1::ProjectRemove {
+        project_id: created.id,
+    };
+    let done = conn.request(Method::ProjectRemove(remove)).await.unwrap();
+    assert!(matches!(done, response::Result::Ok(_)), "{done:?}");
+    timeout(WAIT, async {
+        loop {
+            if let Ok(v1::Event {
+                kind: Some(v1::event::Kind::TerminalExited(e)),
+            }) = events.recv().await
+                && e.terminal_id == id
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("TerminalExited attendu");
+    // Oubli une fois la sortie accusée par le pty-host.
+    let deadline = Instant::now() + common::GUARD;
+    while conn
+        .terminal_list()
+        .await
+        .unwrap()
+        .iter()
+        .any(|t| t.terminal_id == id)
+    {
+        assert!(Instant::now() < deadline, "terminal {id} toujours connu");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let s = snapshot(&conn).await;
+    assert!(s.projects.is_empty() && s.workspaces.is_empty());
+    assert!(repo.join(".git").is_dir(), "le dépôt reste sur le disque");
+}
+
+/// Base semée avec un dépôt qui a un worktree lié, sans espace : au lancement, la veille relit tout
+/// et trouve les deux, branches comprises.
+#[tokio::test]
+async fn startup_refresh_discovers_worktrees() {
+    let mut home = Home::new().await;
+    let repos = tempfile::tempdir().unwrap();
+    let repo = common::git_repo(repos.path());
+    let linked = repos.path().join("lie");
+    common::git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            &linked.to_string_lossy(),
+        ],
+    );
+    seed(&home.paths, |db| {
+        db.project_upsert(&ProjectRow {
+            id: "p".into(),
+            name: "repo".into(),
+            kind: "git".into(),
+            badge_color: "#8b5cf6".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.checkout_upsert(&CheckoutRow {
+            id: "c".into(),
+            project_id: "p".into(),
+            host_id: "local".into(),
+            path: repo.to_string_lossy().into_owned(),
+            setup_method: "imported-existing-folder".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    });
+    let conn = home.desktop_git().await;
+    let s = snapshot_until(&conn, |s| {
+        s.workspaces.len() == 2 && s.workspaces.iter().all(|w| !w.branch.is_empty())
+    })
+    .await;
+    let mut branches: Vec<&str> = s.workspaces.iter().map(|w| w.branch.as_str()).collect();
+    branches.sort_unstable();
+    assert_eq!(branches, ["feature", "main"]);
+    assert!(s.workspaces.iter().all(|w| w.project_id == "p"));
+}
+
+#[tokio::test]
+async fn activate_reaches_snapshot() {
+    let home = Home::new().await;
+    seed(&home.paths, |db| {
+        seed_folder_workspace(db, "w1", "/nulle-part/g")
+    });
+    let conn = home.desktop().await;
+    let mut events = conn.events();
+    let activate = |id: &str| {
+        conn.request(Method::WorkspaceActivate(v1::WorkspaceActivate {
+            workspace_id: id.into(),
+        }))
+    };
+    assert!(matches!(activate("w1").await, Ok(response::Result::Ok(_))));
+    projects_changed(&mut events).await;
+    assert_eq!(snapshot(&conn).await.active_workspace_id, "w1");
+    assert_eq!(code(activate("nope").await), "unknown_workspace");
+    assert!(matches!(activate("").await, Ok(response::Result::Ok(_))));
+    assert_eq!(snapshot(&conn).await.active_workspace_id, "");
+}
+
+/// `GroupRemove` et `WorkspaceForget` ferment aussi les terminaux des espaces retirés (C5).
+#[tokio::test]
+async fn group_remove_closes_folder_terminals() {
+    let home = Home::new().await;
+    let p = tempfile::tempdir().unwrap();
+    seed(&home.paths, |db| {
+        seed_folder_workspace(db, "w1", &p.path().to_string_lossy())
+    });
+    let conn = home.desktop().await;
+    let mut events = conn.events();
+    let id = conn.terminal_create(in_workspace("w1")).await.unwrap();
+    let remove = v1::GroupRemove {
+        group_id: "g".into(),
+    };
+    let done = conn.request(Method::GroupRemove(remove)).await.unwrap();
+    assert!(matches!(done, response::Result::Ok(_)), "{done:?}");
+    timeout(WAIT, async {
+        loop {
+            if let Ok(v1::Event {
+                kind: Some(v1::event::Kind::TerminalExited(e)),
+            }) = events.recv().await
+                && e.terminal_id == id
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("TerminalExited attendu");
+    assert!(snapshot(&conn).await.groups.is_empty());
+}
+
+#[path = "fixtures/orca_profile.rs"]
+mod orca_profile;
+
+/// Import qui écrit `ui.sidebar` : `LayoutChanged` de `ui.sidebar` publié, version 1 (C21).
+#[tokio::test]
+async fn import_orca_publishes_sidebar_layout() {
+    let home = Home::new().await;
+    let orca = tempfile::tempdir().unwrap();
+    let profile = orca_profile::orca_profile(orca.path(), "p");
+    profile.put_document("ui", &serde_json::json!({ "groupBy": "repo" }), 1);
+    drop(profile.close());
+    let conn = home.desktop().await;
+    let mut events = conn.events();
+    let import = v1::ImportOrca {
+        user_data: orca.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let report = conn.request(Method::ImportOrca(import)).await.unwrap();
+    let response::Result::OrcaImportReport(report) = report else {
+        panic!("OrcaImportReport attendu : {report:?}");
+    };
+    assert_eq!((report.profile_id.as_str(), report.dry_run), ("p", false));
+    let changed = timeout(WAIT, async {
+        loop {
+            if let Ok(v1::Event {
+                kind: Some(v1::event::Kind::LayoutChanged(l)),
+            }) = events.recv().await
+                && l.name == "ui.sidebar"
+            {
+                return l;
+            }
+        }
+    })
+    .await
+    .expect("LayoutChanged attendu");
+    assert_eq!(changed.version, 1);
+    assert_eq!(
+        conn.layout_get_in("ui.sidebar").await.unwrap().tree_json,
+        changed.tree_json
+    );
 }

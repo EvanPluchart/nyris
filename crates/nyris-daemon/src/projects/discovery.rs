@@ -1,5 +1,4 @@
 //! Relecture des emplacements et surveillance des worktrees (tâche 3).
-#![cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

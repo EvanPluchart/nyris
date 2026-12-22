@@ -1,12 +1,12 @@
 //! Projets, groupes et espaces de travail (`project.v1`) : état partagé, instantané, classement des
 //! espaces et normalisation des chemins.
 
-mod activity;
-mod add;
-mod discovery;
+pub(crate) mod activity;
+pub(crate) mod add;
+pub(crate) mod discovery;
 mod git;
-mod mutate;
-mod orca_import;
+pub(crate) mod mutate;
+pub(crate) mod orca_import;
 #[cfg(test)]
 mod test_git;
 
@@ -68,14 +68,12 @@ impl Projects {
     }
 
     /// Révision suivante, diffusée par `ProjectsChanged`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
     pub(crate) fn changed(&self) {
         let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
         let kind = v1::event::Kind::ProjectsChanged(v1::ProjectsChanged { revision });
         let _ = self.events.send(v1::Event { kind: Some(kind) });
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
     pub(crate) fn events(&self) -> broadcast::Receiver<v1::Event> {
         self.events.subscribe()
     }
@@ -297,6 +295,32 @@ pub(crate) fn classify(
             .iter()
             .any(|p| path_key(Path::new(p)) == key);
     if shown { Visible } else { HiddenExternal }
+}
+
+/// Orca `MAX_REPO_ICON_DATA_URL_LENGTH`.
+pub(crate) const MAX_ICON: usize = 400 * 1024;
+
+/// `#rgb` ou `#rrggbb` en minuscules ; sinon `None`.
+pub(crate) fn normalize_color(color: &str) -> Option<String> {
+    let hex = color.strip_prefix('#')?;
+    (matches!(hex.len(), 3 | 6) && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| color.to_ascii_lowercase())
+}
+
+/// Icône gardée : tout type sauf une image en `data:` autre que PNG ou WebP, de plus de 400 Kio, ou
+/// ni `data:` ni `https:`.
+pub(crate) fn icon_ok(icon: &serde_json::Value) -> bool {
+    if !icon.is_object() {
+        return false;
+    }
+    if icon["type"] != "image" {
+        return true;
+    }
+    let src = icon["src"].as_str().unwrap_or_default();
+    src.len() <= MAX_ICON
+        && (src.starts_with("data:image/png;")
+            || src.starts_with("data:image/webp;")
+            || src.starts_with("https:"))
 }
 
 /// Erreur de protocole : `code` stable, message anglais.
@@ -523,6 +547,25 @@ mod tests {
         assert_eq!(w.links, ["https://exemple.test"]);
         assert_eq!(w.visibility(), Visible);
         assert_eq!(s.active_workspace_id, "w");
+    }
+
+    #[test]
+    fn colors_and_icons() {
+        assert_eq!(normalize_color("#ABC").as_deref(), Some("#abc"));
+        assert_eq!(normalize_color("#a1B2c3").as_deref(), Some("#a1b2c3"));
+        for bad in ["red", "#abcd", "#ggg", "abc", ""] {
+            assert_eq!(normalize_color(bad), None, "{bad}");
+        }
+        assert!(icon_ok(
+            &serde_json::json!({ "type": "lucide", "name": "Box" })
+        ));
+        assert!(icon_ok(
+            &serde_json::json!({ "type": "image", "src": "data:image/webp;base64,AA", "source": "file" })
+        ));
+        assert!(!icon_ok(
+            &serde_json::json!({ "type": "image", "src": "http://x/y.png", "source": "favicon" })
+        ));
+        assert!(!icon_ok(&serde_json::json!("texte")));
     }
 
     #[test]

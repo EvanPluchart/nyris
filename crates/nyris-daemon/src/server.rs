@@ -1,9 +1,8 @@
 //! Vie du démon : publication, poignée de main authentifiée, requêtes, arrêt
 //! ordonné.
 
-use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,7 +21,7 @@ use tokio::time::timeout;
 
 use crate::db;
 use crate::endpoint::{self, PublishError, Stream};
-use crate::projects::{self, Projects};
+use crate::projects::{self, Projects, activity, add, discovery, mutate, orca_import};
 use crate::terminals::{self, Terminals};
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -128,6 +127,17 @@ pub(crate) async fn run_with(
     let (terminals, supervisor) =
         terminals::start(paths.clone(), pty_host_bin, alive, db.clone(), hold);
     let projects = Projects::new(db.clone(), terminals.event_sender());
+    // Veille git (relecture de tout au lancement) et activité des espaces, jusqu'à l'étape 4.
+    let watch = discovery::spawn_watch(projects.clone());
+    let activity = {
+        let terminals = terminals.clone();
+        tokio::spawn(activity::run(
+            projects.clone(),
+            terminals.events(),
+            terminals.activity(),
+            move |t| terminals.workspace_of(t),
+        ))
+    };
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
@@ -180,9 +190,12 @@ pub(crate) async fn run_with(
     // 4. Restauration finie (elle écrit en base et sous `terminals_dir()`, et ne s'interrompt pas) :
     // pas de second démon sur ses fichiers avant. Puis connexion au pty-host fermée ; lui et ses PTY
     // continuent.
+    // Veille et activité aussi, avant de lâcher la base.
     state.terminals.wait_restored().await;
-    supervisor.abort();
-    let _ = supervisor.await;
+    for task in [supervisor, watch, activity] {
+        task.abort();
+        let _ = task.await;
+    }
     // 5. Base.
     drop(db);
     // 6. Écoute fermée et verrou de vie rendu ; le socket reste en place.
@@ -603,8 +616,15 @@ async fn handle(
     let terminals = &state.terminals;
     let ok = |r: Result<(), v1::Error>| r.map_or_else(Error, |()| Done(v1::Empty {}));
     // Après la restauration, comme les requêtes de terminaux qui l'attendent dans `terminals`.
-    if let Some(Method::LayoutGet(_) | Method::LayoutSet(_) | Method::TerminalRelaunch(_)) =
-        request.method
+    if let Some(
+        Method::LayoutGet(_)
+        | Method::LayoutSet(_)
+        | Method::TerminalRelaunch(_)
+        | Method::ProjectList(_)
+        | Method::ProjectRemove(_)
+        | Method::GroupRemove(_)
+        | Method::WorkspaceForget(_),
+    ) = request.method
     {
         terminals.wait_restored().await;
     }
@@ -699,34 +719,135 @@ async fn handle(
         Some(Method::TerminalLastOutput(r)) => terminals
             .last_output(&r.terminal_id)
             .map_or_else(Error, response::Result::LastOutput),
-        // Vivacité des espaces : tâche 6.
         Some(Method::ProjectList(_)) => state
             .projects
-            .snapshot(&HashMap::new())
+            .snapshot(&terminals.live_by_workspace())
             .map_or_else(|e| Error(db_error(e)), response::Result::ProjectSnapshot),
-        // Traités par `serve` avant d'arriver ici ; les mutations des projets, par la tâche 6.
-        Some(
-            Method::Shutdown(_)
-            | Method::TerminalInput(_)
-            | Method::TerminalResize(_)
-            | Method::ProjectAdd(_)
-            | Method::ProjectCreate(_)
-            | Method::ProjectRemove(_)
-            | Method::ProjectUpdate(_)
-            | Method::GroupUpdate(_)
-            | Method::GroupRemove(_)
-            | Method::WorkspaceUpdate(_)
-            | Method::WorkspaceForget(_)
-            | Method::WorkspaceActivate(_)
-            | Method::ProjectRefresh(_)
-            | Method::ImportOrca(_),
-        )
-        | None => response::Result::Error(v1::Error {
-            code: "unknown_method".into(),
-            message: "méthode inconnue".into(),
-        }),
+        Some(Method::ProjectAdd(a)) => add::add(&state.projects, Path::new(&a.path), a.as_folder)
+            .await
+            .map_or_else(Error, response::Result::Created),
+        Some(Method::ProjectCreate(c)) => {
+            add::create(&state.projects, Path::new(&c.parent), &c.name, &c.kind)
+                .await
+                .map_or_else(Error, response::Result::Created)
+        }
+        Some(Method::ProjectRemove(r)) => {
+            let removed = add::remove(&state.projects, &r.project_id);
+            ok(close_workspaces(terminals, removed).await)
+        }
+        Some(Method::ProjectUpdate(u)) => ok(mutate::project_update(&state.projects, u)),
+        Some(Method::GroupUpdate(u)) => {
+            mutate::group_update(&state.projects, u).map_or_else(Error, response::Result::Created)
+        }
+        Some(Method::GroupRemove(r)) => {
+            let removed = mutate::group_remove(&state.projects, &r.group_id);
+            ok(close_workspaces(terminals, removed).await)
+        }
+        Some(Method::WorkspaceUpdate(u)) => ok(mutate::workspace_update(&state.projects, u)),
+        Some(Method::WorkspaceForget(f)) => {
+            let removed = mutate::workspace_forget(&state.projects, &f.workspace_id)
+                .map(|()| vec![f.workspace_id]);
+            ok(close_workspaces(terminals, removed).await)
+        }
+        Some(Method::WorkspaceActivate(a)) => ok(state.projects.activate(conn.id, &a.workspace_id)),
+        Some(Method::ProjectRefresh(r)) => ok(refresh(&state.projects, &r.project_id).await),
+        Some(Method::ImportOrca(req)) => import_orca(&state, req)
+            .await
+            .map_or_else(Error, response::Result::OrcaImportReport),
+        // Traités par `serve` avant d'arriver ici.
+        Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
+            response::Result::Error(v1::Error {
+                code: "unknown_method".into(),
+                message: "méthode inconnue".into(),
+            })
+        }
     };
     permit.send(response(request.id, result));
+}
+
+/// Après le retrait d'espaces (`removed` : leurs identifiants), ferme leurs terminaux. Un terminal qui
+/// refuse de mourir est journalisé : le retrait est fait.
+async fn close_workspaces(
+    terminals: &Terminals,
+    removed: Result<Vec<String>, v1::Error>,
+) -> Result<(), v1::Error> {
+    let ids = removed?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    for t in terminals.list().await {
+        if !ids.contains(&t.workspace_id) {
+            continue;
+        }
+        let kill = v1::TerminalKill {
+            terminal_id: t.terminal_id.clone(),
+            only_if_exited: false,
+        };
+        if let Err(e) = terminals.kill(kill).await {
+            tracing::warn!(terminal = %t.terminal_id, code = %e.code, "terminal d'un espace retiré : {}", e.message);
+        }
+    }
+    Ok(())
+}
+
+/// `ProjectRefresh` : `""` relit tous les emplacements (erreurs journalisées) ; sinon l'emplacement
+/// local du projet, dont l'erreur est rendue.
+async fn refresh(projects: &Projects, project_id: &str) -> Result<(), v1::Error> {
+    if project_id.is_empty() {
+        discovery::refresh_all(projects).await;
+        return Ok(());
+    }
+    let checkout = projects
+        .db()
+        .checkouts()
+        .map_err(db_error)?
+        .into_iter()
+        .find(|c| c.project_id == project_id && c.host_id == "local");
+    let checkout = checkout
+        .ok_or_else(|| projects::err("unknown_project", format!("unknown project {project_id}")))?;
+    let id = checkout.id;
+    discovery::refresh_checkout(projects, &id)
+        .await
+        .inspect_err(|e| {
+            tracing::warn!("relecture de l'emplacement {id} : {} {}", e.code, e.message);
+        })?;
+    Ok(())
+}
+
+/// `ImportOrca` : import (bloquant) hors du runtime, relecture des emplacements écrits, puis
+/// `ProjectsChanged`, et `LayoutChanged` si `ui.sidebar` a été écrite (C21).
+async fn import_orca(
+    state: &State,
+    req: v1::ImportOrca,
+) -> Result<v1::OrcaImportReport, v1::Error> {
+    let projects = state.projects.clone();
+    let (report, checkouts, sidebar) =
+        tokio::task::spawn_blocking(move || orca_import::import(&projects, req))
+            .await
+            .map_err(|e| projects::err("db", format!("import interrompu : {e}")))??;
+    if report.dry_run {
+        return Ok(report);
+    }
+    for id in &checkouts {
+        if let Err(e) = discovery::refresh_checkout(&state.projects, id).await {
+            tracing::warn!("relecture de l'emplacement {id} : {} {}", e.code, e.message);
+        }
+    }
+    state.projects.changed();
+    if sidebar {
+        // Verrou tenu jusqu'à la diffusion, comme `LayoutSet` : les `LayoutChanged` dans l'ordre.
+        let db = lock_db(&state.db);
+        let (tree_json, version) = db.layout_get(SIDEBAR).map_err(db_error)?;
+        let changed = v1::LayoutChanged {
+            tree_json,
+            version,
+            name: SIDEBAR.into(),
+        };
+        state
+            .terminals
+            .publish(v1::event::Kind::LayoutChanged(changed));
+    }
+    Ok(report)
 }
 
 /// Demande l'arrêt à `run` et répond `Ok` une fois l'écoute arrêtée. Si un

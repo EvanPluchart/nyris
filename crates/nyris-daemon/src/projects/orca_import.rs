@@ -8,7 +8,6 @@
 //! `userData`, paquet `orca`), domaines découpés (`profile-state-document-parts*.ts`), visibilité
 //! externe (`external-worktree-visibility.ts:59-85`), métadonnées fortes (`ownership.ts:227-238`),
 //! rangs (`project-groups.ts:163-183`), icônes (`repo-icon.ts`).
-#![cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
 
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -21,7 +20,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{Projects, err, path_key};
+use super::{Projects, err, icon_ok, normalize_color, path_key};
 use crate::db::{CheckoutRow, Db, GroupRow, ProjectRow, WorkspaceRow, now_ms};
 use v1::OrcaImportBucket::{Error as ERROR, Known as KNOWN, Missing as MISSING, New as NEW};
 
@@ -44,8 +43,6 @@ const ATTEMPTS: u32 = 3;
 const SIDEBAR: &str = "ui.sidebar";
 /// Couleur neutre d'Orca, pour une couleur illisible.
 const FALLBACK_COLOR: &str = "#737373";
-/// Orca `MAX_REPO_ICON_DATA_URL_LENGTH`.
-const MAX_ICON: usize = 400 * 1024;
 /// Métadonnées « fortes » : l'espace a été créé par Orca (Orca `hasStrongOrcaMetadata`).
 const STRONG: [&str; 8] = [
     "orcaCreatedAt",
@@ -347,29 +344,6 @@ fn read_legacy(path: &Path) -> Result<Domains, v1::Error> {
         )),
         _ => Err(unreadable("not a JSON object".into())),
     }
-}
-
-/// `#rgb` ou `#rrggbb` en minuscules ; sinon `None`.
-pub(crate) fn normalize_color(color: &str) -> Option<String> {
-    let hex = color.strip_prefix('#')?;
-    (matches!(hex.len(), 3 | 6) && hex.chars().all(|c| c.is_ascii_hexdigit()))
-        .then(|| color.to_ascii_lowercase())
-}
-
-/// Icône gardée : tout type sauf une image en `data:` autre que PNG ou WebP, de plus de 400 Kio, ou
-/// ni `data:` ni `https:`.
-pub(crate) fn icon_ok(icon: &Value) -> bool {
-    if !icon.is_object() {
-        return false;
-    }
-    if icon["type"] != "image" {
-        return true;
-    }
-    let src = icon["src"].as_str().unwrap_or_default();
-    src.len() <= MAX_ICON
-        && (src.starts_with("data:image/png;")
-            || src.starts_with("data:image/webp;")
-            || src.starts_with("https:"))
 }
 
 /// Visibilité externe effective (Orca `effectiveExternalWorktreeVisibility`) : champ du dépôt, sinon
@@ -1915,22 +1889,5 @@ mod tests {
             projects.db().layout_get("ui.sidebar").unwrap(),
             ("{\"mine\":true}".to_owned(), 1)
         );
-    }
-
-    #[test]
-    fn colors_and_icons() {
-        assert_eq!(normalize_color("#ABC").as_deref(), Some("#abc"));
-        assert_eq!(normalize_color("#a1B2c3").as_deref(), Some("#a1b2c3"));
-        for bad in ["red", "#abcd", "#ggg", "abc", ""] {
-            assert_eq!(normalize_color(bad), None, "{bad}");
-        }
-        assert!(icon_ok(&json!({ "type": "lucide", "name": "Box" })));
-        assert!(icon_ok(
-            &json!({ "type": "image", "src": "data:image/webp;base64,AA", "source": "file" })
-        ));
-        assert!(!icon_ok(
-            &json!({ "type": "image", "src": "http://x/y.png", "source": "favicon" })
-        ));
-        assert!(!icon_ok(&json!("texte")));
     }
 }

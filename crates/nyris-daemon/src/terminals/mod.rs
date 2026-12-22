@@ -383,13 +383,11 @@ impl Terminals {
         self.out.events.clone()
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
     pub(crate) fn activity(&self) -> broadcast::Receiver<Activity> {
         self.activity.subscribe()
     }
 
     /// Terminaux non sortis, par espace.
-    #[cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
     pub(crate) fn live_by_workspace(&self) -> HashMap<String, u32> {
         let mut live = HashMap::new();
         for term in self.map().values() {
