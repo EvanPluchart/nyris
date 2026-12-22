@@ -64,7 +64,8 @@ pub(crate) async fn run(
                     update(&projects, &ws, stamp);
                     projects.changed();
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                // Un `Started` a pu être perdu : `live_terminals` relu.
+                Err(broadcast::error::RecvError::Lagged(_)) => projects.changed(),
                 Err(broadcast::error::RecvError::Closed) => return,
             },
         }

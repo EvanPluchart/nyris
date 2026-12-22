@@ -1092,10 +1092,6 @@ impl Terminals {
             map.insert(id.clone(), term.clone());
             drop(reserved);
         }
-        // Inscrit : `live_by_workspace` le compte déjà.
-        if let Some(ws) = workspace_id {
-            let _ = self.activity.send(Activity::Started(ws));
-        }
         let spawn = v1::Spawn {
             pty_id: id.clone(),
             argv,
@@ -1112,6 +1108,11 @@ impl Terminals {
             match client.spawn(spawn).await {
                 Ok(pid) => {
                     term.meta().pid = pid;
+                    // Lancé, et inscrit : `live_by_workspace` le compte déjà. Un échec n'annonce rien,
+                    // `forget` ne publiant aucune sortie.
+                    if let Some(ws) = workspace_id {
+                        let _ = terminals.activity.send(Activity::Started(ws));
+                    }
                     Ok(id)
                 }
                 Err(e) => {
@@ -1686,6 +1687,10 @@ mod tests {
         let (terminals, _host) = bare();
         add(&terminals, "t").meta().workspace_id = Some("w".into());
         add(&terminals, "hors");
+        // Frappe refusée (`exited`) : pas de `Typed`.
+        let fini = add(&terminals, "fini");
+        fini.meta().workspace_id = Some("w".into());
+        fini.meta().exit = Some(Some(0));
         let mut activity = terminals.activity();
         let (tx, mut rx) = mpsc::channel(4);
         let conn = crate::server::ConnHandle {
@@ -1693,7 +1698,7 @@ mod tests {
             id: 1,
             kind: v1::ClientKind::Desktop,
         };
-        for id in ["t", "hors"] {
+        for (id, accepted) in [("fini", false), ("t", true), ("hors", true)] {
             let req = v1::TerminalInput {
                 terminal_id: id.into(),
                 data: b"x".to_vec(),
@@ -1701,19 +1706,64 @@ mod tests {
             let permit = tx.clone().reserve_owned().await.unwrap();
             terminals.input(&conn, 7, req, permit);
             let reply = rx.recv().await.unwrap();
-            assert!(
-                !matches!(
-                    reply.kind,
-                    Some(envelope::Kind::Response(v1::Response {
-                        result: Some(response::Result::Error(_)),
-                        ..
-                    }))
-                ),
-                "{reply:?}"
+            let refused = matches!(
+                reply.kind,
+                Some(envelope::Kind::Response(v1::Response {
+                    result: Some(response::Result::Error(_)),
+                    ..
+                }))
             );
+            assert_eq!(refused, !accepted, "{id} : {reply:?}");
         }
         assert_eq!(activity.try_recv().unwrap(), Activity::Typed("w".into()));
         assert!(activity.try_recv().is_err());
+    }
+
+    /// `Spawn` refusé : `spawn_failed`, ni `Started` ni terminal vivant. Témoin (C11) : la création
+    /// suivante, lancée, dont le `Started` est le premier reçu.
+    #[tokio::test]
+    async fn started_only_after_successful_spawn() {
+        use crate::db::{GroupRow, WorkspaceRow};
+        let home = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&home.path().join("nyris.db")).unwrap();
+        db.group_upsert(&GroupRow {
+            id: "g".into(),
+            name: "G".into(),
+            created_from: "manual".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.workspace_upsert(&WorkspaceRow {
+            id: "w".into(),
+            group_id: Some("g".into()),
+            path: home.path().display().to_string(),
+            kind: "folder".into(),
+            instance_id: "i".into(),
+            origin: "nyris".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let (mut terminals, host) = bare();
+        terminals.persist = Some(Persist {
+            db: Arc::new(Mutex::new(db)),
+            dir: home.path().join("terminals"),
+        });
+        let terminals = Arc::new(terminals);
+        let mut activity = terminals.activity();
+        let req = || v1::TerminalCreate {
+            workspace_id: "w".into(),
+            ..Default::default()
+        };
+        host.send_replace(Some(fake_host(Fake::Exists).0));
+        let e = terminals.create(req()).await.unwrap_err();
+        assert_eq!(e.code, "spawn_failed", "{e:?}");
+        assert!(terminals.live_by_workspace().is_empty());
+        host.send_replace(Some(fake_host(Fake::Spawns).0));
+        terminals.create(req()).await.unwrap();
+        assert_eq!(activity.try_recv().unwrap(), Activity::Started("w".into()));
+        assert!(activity.try_recv().is_err());
+        let live = terminals.live_by_workspace();
+        assert_eq!(live, HashMap::from([("w".to_string(), 1)]));
     }
 
     /// Un émulateur qui panique ferme son terminal (sortie au code inconnu) ; les autres continuent.
