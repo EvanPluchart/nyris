@@ -1,0 +1,15 @@
+OUT
+HEADER pinned "Épinglés" 3 collapsed
+HEADER group:g-folders "Folders" 2
+  WS notes
+  WS review
+HEADER project:p-api "api" 2 collapsed
+HEADER group:g-work "Work" 2 collapsed
+HEADER project:p-ext "ext" 1
+  WS ext
+HEADER project:p-shared "shared" 1
+  WS same
+HEADER project:p-empty "empty" 0
+HIDDEN 1
+  PROJECT p-old
+jump: 1=- 2=notes 3=review 4=ext 5=same
