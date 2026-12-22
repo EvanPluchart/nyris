@@ -499,10 +499,7 @@ pub fn plan(input: &PlanInput) -> Plan {
         Some(Empty::NoProjects)
     } else if !group_spaces && snap.projects.iter().all(|p| p.hidden_at.is_some()) {
         Some(Empty::AllHidden)
-    } else if filtering
-        && !snap.projects.is_empty()
-        && !p.rows.iter().any(|r| matches!(r, Row::Workspace { .. }))
-    {
+    } else if filtering && !snap.projects.is_empty() && shown.is_empty() {
         Some(Empty::Filtered)
     } else {
         None
@@ -937,6 +934,17 @@ mod tests {
         let p = plan_with(&s, "Zeta", 1);
         assert!(p.dump().lines().any(|l| l.trim() == "WS Zeta"));
         assert!(!plan_with(&s, "w2", 1).workspaces().contains(&"Zeta"));
+    }
+
+    /// Des espaces filtrés existent sous des en-têtes repliés : pas d'état vide « filtré ».
+    #[test]
+    fn collapsed_matches_are_not_filtered_empty() {
+        let mut s = state();
+        s.filters.projects = vec!["p-orca".into()];
+        s.collapsed = ["pinned", "group:g-work"].map(String::from).into();
+        let p = plan_with(&s, "", 0);
+        assert!(!p.rows.iter().any(|r| matches!(r, Row::Workspace { .. })));
+        assert_eq!(p.empty, None);
     }
 
     #[test]
