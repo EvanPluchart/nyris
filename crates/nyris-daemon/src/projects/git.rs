@@ -1,4 +1,7 @@
 //! Appels à git (tâche 2) : tout passe par `git()` (CLI, jamais libgit2 ni `gix`).
+//!
+//! Valeurs et règles d'Orca (MIT), code écrit pour Nyris : checkout principal d'un sous-module ou d'un
+//! `--separate-git-dir` rendu à sa racine (`worktree-list-reader.ts:159-190`).
 
 use std::collections::HashMap;
 use std::ffi::OsStr;

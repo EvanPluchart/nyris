@@ -222,8 +222,13 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   - doublons d'ajout (un chemin déjà déclaré rend son projet), dans `add.rs`, d'après
     `src/main/ipc/repos/local-repo-registration.ts` ; valeurs et règles seulement, code écrit pour Nyris.
   - création d'un dépôt (dossier créé, `git init` et commit vide, retrait en cas d'échec), dans `add.rs`,
-    d'après `src/main/ipc/repos/repo-creation-handlers.ts` ; valeurs et règles seulement, code écrit pour
-    Nyris.
+    d'après `src/main/ipc/repos/repo-creation-handlers.ts`, et identité git absente au commit
+    (`git_identity_missing`) d'après `src/main/runtime/repositories/repository-git-init.ts:34` ; valeurs et
+    règles seulement, code écrit pour Nyris.
+  - checkout principal d'un sous-module ou d'un `--separate-git-dir` rendu à sa racine (git le liste à son
+    dossier git), dans `git.rs` (`worktrees`), d'après
+    `src/main/git/worktrees/catalog/worktree-list-reader.ts:159-190` (`normalizeMainWorktreePath`) ; valeurs
+    et règles seulement, code écrit pour Nyris.
   - couleurs automatiques (violet d'abord, puis le tour de la roue, jamais le neutre), dans `add.rs`
     (`AUTO_COLORS`), d'après `src/shared/repository/appearance/repo-badge-color.ts:1-21` ; valeurs et
     règles seulement, code écrit pour Nyris.

@@ -1,5 +1,9 @@
 //! Projets, groupes et espaces de travail (`project.v1`) : état partagé, instantané, classement des
 //! espaces et normalisation des chemins.
+//!
+//! Valeurs et règles d'Orca (MIT), code écrit pour Nyris : comparaison de chemins
+//! (`cross-platform-path.ts`), icônes importées (`repo-icon.ts`), classement des worktrees et
+//! brouillons d'agents (`ownership.ts:227-238`, `agent-scratch-worktrees.ts:9-12`).
 
 pub(crate) mod activity;
 pub(crate) mod add;

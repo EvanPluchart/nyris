@@ -1,4 +1,7 @@
 //! Activité et non-lu des espaces (tâche 8).
+//!
+//! Valeurs et règles d'Orca (MIT), code écrit pour Nyris : frappe datée au plus toutes les 10 s par
+//! espace (`sort-stamps.ts`).
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -1,4 +1,8 @@
 //! Ajouter, créer et retirer un projet (tâche 5).
+//!
+//! Valeurs et règles d'Orca (MIT), code écrit pour Nyris : doublons d'ajout
+//! (`local-repo-registration.ts`), création d'un dépôt (`repo-creation-handlers.ts`, identité absente
+//! au commit d'après `repository-git-init.ts:34`), couleurs automatiques (`repo-badge-color.ts`).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

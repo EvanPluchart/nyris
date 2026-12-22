@@ -1,5 +1,6 @@
 //! Profil Orca synthétique pour les tests d'import (jamais les vraies données d'Orca). Autonome :
 //! rusqlite, sha2 et serde_json seulement ; inclus par `#[path]` depuis le démon et le CLI.
+//! Format d'Orca (MIT), code écrit pour Nyris : `profile-state-document-parts*.ts`.
 //!
 //! Disposition reproduite : `<user_data>/orca-profile-index.json` (`activeProfileId`),
 //! `<user_data>/profiles/<id>/profile-state.db` en WAL et son marqueur `profile-state.db.authority`.
