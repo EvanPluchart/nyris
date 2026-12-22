@@ -22,8 +22,9 @@ pub(super) fn db_err(e: rusqlite::Error) -> v1::Error {
 
 /// Verrou de relecture de l'emplacement `checkout_id` : deux relectures d'un même emplacement ne se
 /// croisent jamais (une liste plus ancienne validée après une plus récente retirerait un espace
-/// vivant) ; un dépôt lent ne bloque pas les autres.
-fn refresh_lock(checkout_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+/// vivant) ; un dépôt lent ne bloque pas les autres. Qui tient aussi la barrière d'écriture la prend
+/// d'abord, comme `ProjectRefresh`.
+pub(super) fn refresh_lock(checkout_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     // ponytail: la table ne se vide jamais, une entrée par emplacement relu ; élaguer si ça compte.
     static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(Mutex::default);
@@ -73,17 +74,7 @@ pub(crate) async fn refresh_checkout(
             key: path_key(&e.path),
             path: e.path.to_string_lossy().into_owned(),
             kind: if i == 0 { "main" } else { "worktree" },
-            facts: GitFacts {
-                branch: e
-                    .branch
-                    .as_deref()
-                    .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_owned())
-                    .unwrap_or_default(),
-                head: e.head,
-                detached: e.detached,
-                locked: e.locked,
-                prunable: e.prunable,
-            },
+            facts: GitFacts::from(&e),
         })
         .collect();
 

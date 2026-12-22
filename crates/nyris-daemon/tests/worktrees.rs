@@ -22,6 +22,8 @@ struct Home {
     paths: Paths,
     _host: common::Proc,
     dir: tempfile::TempDir,
+    /// `PATH` du démon, s'il n'est pas celui du test.
+    path: Option<String>,
 }
 
 impl Home {
@@ -40,6 +42,7 @@ impl Home {
             paths,
             _host: host,
             dir,
+            path: None,
         }
     }
 
@@ -53,6 +56,9 @@ impl Home {
         let mut cmd = Command::new(common::daemon_bin());
         for var in common::test_git::IDENTITY_VARS {
             cmd.env_remove(var);
+        }
+        if let Some(path) = &self.path {
+            cmd.env("PATH", path);
         }
         let home = self.root().join("home");
         let child = cmd
@@ -449,4 +455,150 @@ async fn late_setup_is_killed_before_a_rerun() {
     release(fifo).await;
     f.setup("succeeded").await;
     assert_eq!(lines(&home.root().join("trace")), ["fin"]);
+}
+
+#[path = "fixtures/orca_profile.rs"]
+mod orca_profile;
+
+/// Crée un espace et attend la fin de l'opération.
+async fn created(conn: &Connection, req: v1::WorkspaceCreate) -> v1::OperationResult {
+    let mut events = conn.events();
+    let op = conn.workspace_create(req).await.unwrap();
+    let done = timeout(WAIT, async {
+        loop {
+            match events.recv().await.unwrap().kind {
+                Some(v1::event::Kind::OperationDone(d)) if d.op_id == op => return d.outcome,
+                _ => {}
+            }
+        }
+    });
+    match done.await.expect("création jamais finie") {
+        Some(v1::operation_done::Outcome::Result(r)) => r,
+        other => panic!("espace attendu : {other:?}"),
+    }
+}
+
+/// L'espace `id` une fois son setup réussi ; rend son dossier.
+async fn set_up(conn: &Connection, id: &str) -> PathBuf {
+    let find = |s: &v1::ProjectSnapshot| s.workspaces.iter().find(|w| w.id == id).cloned();
+    let ok = |s: &v1::ProjectSnapshot| find(s).is_some_and(|w| w.setup_state == "succeeded");
+    let ws = find(&snapshot_until(conn, ok).await).unwrap();
+    assert!(!ws.setup_terminal_id.is_empty());
+    ws.path.into()
+}
+
+/// Script approuvé dans Orca, importé, inchangé : lancé sans rien demander ; modifié : décision demandée.
+#[tokio::test]
+async fn approved_orca_setup_runs_without_prompt() {
+    let mut home = Home::new().await;
+    let root = home.root();
+    let repo = common::git_repo(&root);
+    let commit = |script: &str| {
+        std::fs::write(repo.join("orca.yaml"), yaml(script)).unwrap();
+        common::git(&repo, &["add", "orca.yaml"]);
+        common::git(&repo, &["commit", "-q", "-m", "setup"]);
+    };
+    commit("touch lance");
+    let orca = root.join("orca");
+    let profile = orca_profile::orca_profile(&orca, "p");
+    let repos = serde_json::json!([
+        { "id": "ra", "path": repo, "displayName": "ra", "badgeColor": "#123456", "kind": "git" }
+    ]);
+    profile.put_document("repos", &repos, 1);
+    let approved = serde_json::json!({
+        "contentHash": orca_profile::sha256_hex("touch lance"), "approvedAt": 5
+    });
+    let ui = serde_json::json!({ "trustedOrcaHooks": { "ra": { "setup": approved } } });
+    profile.put_document("ui", &ui, 1);
+    drop(profile.close());
+    let conn = home.connect().await;
+    let import = v1::ImportOrca {
+        user_data: orca.to_str().unwrap().into(),
+        ..Default::default()
+    };
+    conn.request(Method::ImportOrca(import)).await.unwrap();
+    let project_id = snapshot(&conn).await.projects[0].id.clone();
+    let req = |name: &str| v1::WorkspaceCreate {
+        project_id: project_id.clone(),
+        name: name.into(),
+        ..Default::default()
+    };
+    let result = created(&conn, req("a")).await;
+    assert!(
+        result.setup_skipped.is_empty() && result.warnings.is_empty(),
+        "{result:?}"
+    );
+    let path = set_up(&conn, &result.workspace_id).await;
+    assert_eq!(path, root.join("workspaces/repo/a"));
+    assert!(path.join("lance").exists() && !repo.join("lance").exists());
+
+    commit("touch autre");
+    let refused = conn.workspace_create(req("b")).await.map(drop);
+    assert_eq!(code(refused), "setup_decision_required");
+    assert!(!root.join("workspaces/repo/b").exists());
+}
+
+/// Approuvé avec « toujours pour ce projet » : lancé, retenu, et la version suivante part sans empreinte.
+#[tokio::test]
+async fn always_trusted_runs_changed_file() {
+    let mut home = Home::new().await;
+    let f = home.with_worktree("wt", &yaml("touch lance-a")).await;
+    let req = |name: &str| v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: name.into(),
+        ..Default::default()
+    };
+    let first = v1::WorkspaceCreate {
+        setup: "run".into(),
+        approved_setup_hash: f.hash().await,
+        always_trust: true,
+        ..req("a")
+    };
+    let result = created(&f.conn, first).await;
+    let path = set_up(&f.conn, &result.workspace_id).await;
+    assert!(path.join("lance-a").exists());
+
+    std::fs::write(f.repo.join("orca.yaml"), yaml("touch lance-b")).unwrap();
+    common::git(&f.repo, &["commit", "-q", "-a", "-m", "b"]);
+    let result = created(&f.conn, req("b")).await;
+    assert_eq!(result.setup_skipped, "");
+    let path = set_up(&f.conn, &result.workspace_id).await;
+    assert!(path.join("lance-b").exists());
+}
+
+/// Démon arrêté pendant `git worktree add` : création annulée, nettoyée, arrêt sous 10 s ; rien au
+/// redémarrage.
+#[tokio::test]
+async fn shutdown_cancels_running_creation() {
+    let mut home = Home::new().await;
+    let bin = home.root().join("bin");
+    home.path = Some(common::test_git::stuck_worktree_add(&bin));
+    let f = home.with_worktree("wt", "").await;
+    let req = v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: "x".into(),
+        ..Default::default()
+    };
+    f.conn.workspace_create(req).await.unwrap();
+    let deadline = Instant::now() + common::GUARD;
+    while !bin.join("pid").exists() {
+        assert!(Instant::now() < deadline, "git jamais lancé");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let target = home.root().join("workspaces/repo/x");
+    assert!(target.join("moitie").exists());
+    let started = Instant::now();
+    home.stop(f.conn).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!target.exists());
+    let left = std::fs::read_dir(f.repo.join(".git/worktrees")).unwrap();
+    assert_eq!(left.count(), 1, "seul `wt` reste inscrit");
+    assert!(!f.repo.join(".git/refs/heads/x").exists());
+    let conn = home.connect().await;
+    let s = snapshot(&conn).await;
+    assert_eq!((s.workspaces.len(), s.operations.len()), (2, 0));
 }

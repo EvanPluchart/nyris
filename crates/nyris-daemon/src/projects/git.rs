@@ -12,22 +12,34 @@ use std::time::Duration;
 
 use nyris_protocol::v1;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::sync::OwnedMutexGuard;
 
 use super::{err, path_key};
 
 /// Délai de tout appel git.
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// `Read` n'écrit rien (`GIT_OPTIONAL_LOCKS=0`) ; `Write` prend d'abord `write_lock`.
+/// Laissé à un git abandonné pour finir proprement (il retire ses verrous et ce qu'il a commencé), avant
+/// `SIGKILL`.
+#[cfg(unix)]
+const TERM_GRACE: Duration = Duration::from_secs(2);
+/// Attente de la fin des sorties d'un git long déjà fini : un crochet laissé en arrière-plan les garde
+/// ouvertes.
+const PIPE_GRACE: Duration = Duration::from_secs(1);
+
+/// `Read` n'écrit rien (`GIT_OPTIONAL_LOCKS=0`) ; `Write` prend d'abord `write_lock`. `Long` : écriture
+/// sans délai ; sa sortie n'est là que pour un message (voir `PIPE_GRACE`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
     Read,
     Write,
+    Long,
 }
 
 /// `git <args> [-- <operands>]` dans `cwd` ; stdout si git réussit. `operands` : chemins ou URL
-/// venus de l'utilisateur, jamais lus comme options. Annuler = lâcher le futur (git est tué).
+/// venus de l'utilisateur, jamais lus comme options. Annuler = lâcher le futur (git est tué ; en
+/// `Long`, avec ses crochets, et `write_lock` n'est rendu qu'à sa mort).
 pub(crate) async fn git(
     cwd: &Path,
     args: &[&str],
@@ -41,11 +53,16 @@ pub(crate) async fn git(
             format!("{} is not a directory", cwd.display()),
         ));
     }
-    let _guard = match mode {
-        Mode::Write => Some(write_lock(cwd).await),
+    let guard = match mode {
+        Mode::Write | Mode::Long => Some(write_lock(cwd).await),
         Mode::Read => None,
     };
-    let out = run(command(cwd, args, operands, mode), GIT_TIMEOUT).await?;
+    let cmd = command(cwd, args, operands, mode);
+    let out = match mode {
+        Mode::Long => run_long(cmd, guard).await?,
+        // `guard` tenu jusqu'à la fin.
+        Mode::Read | Mode::Write => run(cmd, GIT_TIMEOUT).await?,
+    };
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         return Err(err(failure_code(&stderr), stderr));
@@ -95,8 +112,8 @@ fn command(cwd: &Path, args: &[&str], operands: &[&OsStr], mode: Mode) -> Comman
     cmd
 }
 
-/// Lance `cmd` (stdin nul) et attend sa sortie au plus `limit` ; au-delà, il est tué et ramassé.
-async fn run(mut cmd: Command, limit: Duration) -> Result<Output, v1::Error> {
+/// Lance `cmd`, stdin nul et sorties en tube.
+fn spawn(mut cmd: Command) -> Result<(Child, ChildStdout, ChildStderr), v1::Error> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -107,8 +124,14 @@ async fn run(mut cmd: Command, limit: Duration) -> Result<Output, v1::Error> {
             std::io::ErrorKind::NotFound => err("git_missing", format!("git not found: {e}")),
             _ => err("git_failed", format!("cannot run git: {e}")),
         })?;
-    let mut stdout = child.stdout.take().expect("stdout en tube");
-    let mut stderr = child.stderr.take().expect("stderr en tube");
+    let stdout = child.stdout.take().expect("stdout en tube");
+    let stderr = child.stderr.take().expect("stderr en tube");
+    Ok((child, stdout, stderr))
+}
+
+/// Lance `cmd` et attend sa sortie au plus `limit` ; au-delà, il est tué et ramassé.
+async fn run(cmd: Command, limit: Duration) -> Result<Output, v1::Error> {
+    let (mut child, mut stdout, mut stderr) = spawn(cmd)?;
     let waited = tokio::time::timeout(limit, async {
         let (mut out, mut errs) = (Vec::new(), Vec::new());
         let (status, ..) = tokio::try_join!(
@@ -130,6 +153,107 @@ async fn run(mut cmd: Command, limit: Duration) -> Result<Output, v1::Error> {
             Err(err("git_timeout", format!("git timed out after {limit:?}")))
         }
     }
+}
+
+/// Git en mode long, dans son propre groupe de processus sous Unix. Lâché avant sa fin : `SIGTERM` au
+/// groupe (crochets et filtres compris), `SIGKILL` après `TERM_GRACE`.
+struct Running {
+    child: Option<Child>,
+    /// Rendu une fois git mort : qui nettoie après lui (`Mode::Write`) l'attend.
+    lock: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let lock = self.lock.take();
+        #[cfg(unix)]
+        let group = child.id().and_then(|pid| i32::try_from(pid).ok());
+        #[cfg(unix)]
+        signal(group, libc::SIGTERM);
+        // Sans runtime (démon qui s'arrête) : `kill_on_drop`.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            #[cfg(unix)]
+            {
+                let deadline = tokio::time::Instant::now() + TERM_GRACE;
+                while !group.is_none_or(exited) && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                // Git, ou un crochet qui lui survit. Avant `wait` : git pas encore ramassé, le numéro de son
+                // groupe n'a pas pu être réattribué.
+                signal(group, libc::SIGKILL);
+                let _ = child.wait().await;
+            }
+            #[cfg(not(unix))]
+            let _ = child.kill().await;
+            drop(lock);
+        });
+    }
+}
+
+#[cfg(unix)]
+fn signal(group: Option<i32>, signal: i32) {
+    if let Some(group) = group {
+        // SAFETY: `kill(2)` n'a pas de précondition mémoire ; le groupe est celui créé pour cet enfant.
+        unsafe { libc::kill(-group, signal) };
+    }
+}
+
+/// L'enfant `pid` est mort ; il reste à ramasser (`WNOWAIT`).
+#[cfg(unix)]
+fn exited(pid: i32) -> bool {
+    // SAFETY: `siginfo_t` est une structure C dont tous les octets nuls sont valides, et `waitid` n'écrit
+    // qu'elle.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) != 0 || info.si_signo != 0
+    }
+}
+
+/// `run` sans délai, `lock` tenu jusqu'à la mort de git (voir `Running`).
+async fn run_long(
+    #[cfg_attr(not(unix), allow(unused_mut))] mut cmd: Command,
+    lock: Option<OwnedMutexGuard<()>>,
+) -> Result<Output, v1::Error> {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let (child, mut stdout, mut stderr) = spawn(cmd)?;
+    let mut running = Running {
+        child: Some(child),
+        lock,
+    };
+    let (mut out, mut errs) = (Vec::new(), Vec::new());
+    let (over, ended) = tokio::sync::oneshot::channel::<()>();
+    let child = running.child.as_mut().expect("git lancé");
+    let (status, ()) = tokio::join!(
+        async {
+            let status = child.wait().await;
+            drop(over);
+            status
+        },
+        async {
+            tokio::select! {
+                _ = async { tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut errs)) } => {}
+                () = async {
+                    let _ = ended.await;
+                    tokio::time::sleep(PIPE_GRACE).await;
+                } => {}
+            }
+        }
+    );
+    let status = status.map_err(|e| err("git_failed", format!("git: {e}")))?;
+    running.child = None;
+    Ok(Output {
+        status,
+        stdout: out,
+        stderr: errs,
+    })
 }
 
 /// Code d'erreur d'un échec de git, d'après son stderr.
@@ -155,7 +279,7 @@ fn lock_of(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
 
 /// Sérialise les écritures git d'un même checkout. Non réentrant : `git(.., Mode::Write)` le prend
 /// lui-même ; qui le tient n'appelle git sur le même chemin qu'en `Mode::Read`, sinon blocage.
-pub(crate) async fn write_lock(checkout: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+pub(crate) async fn write_lock(checkout: &Path) -> OwnedMutexGuard<()> {
     lock_of(checkout).lock_owned().await
 }
 
@@ -412,6 +536,87 @@ mod tests {
         // SAFETY: `kill(pid, 0)` ne fait que tester l'existence du processus que ce test a lancé.
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "sleep {pid} toujours vivant");
+    }
+
+    /// Sous `dir` : script `git` qui lance un enfant, note leurs deux PID dans `pids` et attend.
+    #[cfg(unix)]
+    fn slow_git(dir: &Path, prelude: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let pids = dir.join("pids");
+        let text = format!(
+            "#!/bin/sh\n{prelude}\nsleep 30 &\necho \"$$ $!\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nwait\nwait\n",
+            pids.display()
+        );
+        let git = dir.join("git");
+        std::fs::write(&git, text).unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        pids
+    }
+
+    /// `done` vrai avant 5 s.
+    #[cfg(unix)]
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Futur abandonné : git et l'enfant qu'il a lancé meurent, puis seulement le verrou est rendu ; même
+    /// si git ignore `SIGTERM`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_mode_dropped_kills_git() {
+        for prelude in ["", "trap '' TERM"] {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let pids = slow_git(&bin, prelude);
+            let path = format!("{}:/usr/bin:/bin", bin.display());
+            set_env(vec![("PATH".into(), path)]);
+            {
+                let args = ["fetch"];
+                let fetch = git(dir.path(), &args, &[], Mode::Long);
+                let started = until("git lancé", || pids.exists());
+                tokio::select! {
+                    r = fetch => panic!("{r:?}"),
+                    () = started => {}
+                }
+            }
+            assert!(
+                lock_of(dir.path()).try_lock().is_err(),
+                "verrou rendu trop tôt"
+            );
+            let pids: Vec<i32> = std::fs::read_to_string(&pids)
+                .unwrap()
+                .split_whitespace()
+                .map(|p| p.parse().unwrap())
+                .collect();
+            // Verrou rendu : git est mort.
+            tokio::time::timeout(Duration::from_secs(5), write_lock(dir.path()))
+                .await
+                .expect("verrou jamais rendu");
+            // SAFETY: `kill(pid, 0)` ne fait que tester l'existence de processus lancés par ce test.
+            let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+            assert!(!alive(pids[0]), "git vivant ({prelude})");
+            until("enfant vivant", || !alive(pids[1])).await;
+        }
+    }
+
+    /// Un crochet resté en arrière-plan garde les sorties ouvertes : git a fini, on ne l'attend pas.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_mode_does_not_wait_for_background_children() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 20 & echo fait; exit 3");
+        let start = std::time::Instant::now();
+        let out = run_long(cmd, None).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            (out.status.code(), out.stdout),
+            (Some(3), b"fait\n".to_vec())
+        );
     }
 
     #[test]

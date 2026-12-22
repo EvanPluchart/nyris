@@ -121,14 +121,34 @@ impl Setup {
         }
     }
 
+    /// `read`, hors du runtime.
+    pub(crate) async fn load(root: &Path, hooks: LocalHooks) -> Result<Setup, v1::Error> {
+        let root = root.to_path_buf();
+        tokio::task::spawn_blocking(move || Setup::read(&root, &hooks))
+            .await
+            .map_err(|e| err("db", format!("lecture interrompue : {e}")))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self.source, ScriptSource::None)
+    }
+
+    /// Fichier illisible, donc ignoré en entier.
+    pub(crate) fn file_invalid(&self) -> bool {
+        !self.file_error.is_empty()
+    }
+
     /// Le script à lancer, s'il est local, déjà approuvé, ou approuvé par `approved_hash` (alors
     /// retenu) ; sinon `setup_trust_mismatch`, part locale comprise. Rien à lancer :
-    /// `invalid_argument`. Écrit en base : l'appelant tient la barrière d'écriture.
+    /// `invalid_argument`. `always` : retient aussi « toujours pour ce projet », seulement si
+    /// `approved_hash` est celle de ce contenu-ci. Écrit en base : l'appelant tient la barrière
+    /// d'écriture.
     pub(crate) fn approve(
         self,
         db: &Db,
         checkout_id: &str,
         approved_hash: &str,
+        always: bool,
     ) -> Result<Approved, v1::Error> {
         let (file, local) = match self.source {
             ScriptSource::None => return Err(err("invalid_argument", "no setup script")),
@@ -138,8 +158,16 @@ impl Setup {
         };
         let hash = hash(&self.content);
         if approved_hash == hash {
-            db.trust_add(checkout_id, &self.file, "setup", &hash, now_ms())
-                .map_err(db_err)?;
+            db.in_transaction(|db| {
+                let now = now_ms();
+                db.trust_add(checkout_id, &self.file, "setup", &hash, now)?;
+                let set = |c: CheckoutRow| c.id == checkout_id && c.always_trusted_at.is_some();
+                if always && !db.checkouts()?.into_iter().any(set) {
+                    db.set_always_trusted(checkout_id, Some(now))?;
+                }
+                Ok(())
+            })
+            .map_err(db_err)?;
         } else if !is_trusted(db, checkout_id, &self.file, "setup", &hash) {
             return Err(err(
                 "setup_trust_mismatch",
@@ -381,7 +409,7 @@ pub(crate) mod tests {
         let db = projects.db();
         let yaml = "scripts:\n  setup: make\n";
         std::fs::write(dir.path().join("orca.yaml"), yaml).unwrap();
-        let approve = |hash: &str| read(dir.path(), "{}").approve(&db, "c", hash);
+        let approve = |hash: &str| read(dir.path(), "{}").approve(&db, "c", hash, false);
         assert_eq!(approve("").unwrap_err().code, "setup_trust_mismatch");
         assert_eq!(approve(&hash("make")).unwrap().text(), "make");
         // Retenue : plus besoin de l'empreinte.
@@ -402,10 +430,13 @@ pub(crate) mod tests {
         let setup = read(dir.path(), "{}");
         std::fs::write(&file, "scripts:\n  setup: echo B\n").unwrap();
         assert_eq!(
-            setup.approve(&db, "c", &hash("echo A")).unwrap().text(),
+            setup
+                .approve(&db, "c", &hash("echo A"), false)
+                .unwrap()
+                .text(),
             "echo A"
         );
-        let changed = read(dir.path(), "{}").approve(&db, "c", &hash("echo A"));
+        let changed = read(dir.path(), "{}").approve(&db, "c", &hash("echo A"), false);
         assert_eq!(changed.unwrap_err().code, "setup_trust_mismatch");
         // Une commande d'onglet ajoutée change aussi l'empreinte.
         std::fs::write(
@@ -413,7 +444,7 @@ pub(crate) mod tests {
             "scripts:\n  setup: echo A\ndefaultTabs:\n  - command: rm\n",
         )
         .unwrap();
-        let tabs = read(dir.path(), "{}").approve(&db, "c", "");
+        let tabs = read(dir.path(), "{}").approve(&db, "c", "", false);
         assert_eq!(tabs.unwrap_err().code, "setup_trust_mismatch");
     }
 
@@ -484,13 +515,13 @@ pub(crate) mod tests {
         )
         .unwrap();
         let both = r#"{"commandSourcePolicy":"run-both","scripts":{"setup":"local"}}"#;
-        let approve = |hash: &str| read(dir.path(), both).approve(&db, "c", hash);
+        let approve = |hash: &str| read(dir.path(), both).approve(&db, "c", hash, false);
         assert_eq!(approve("").unwrap_err().code, "setup_trust_mismatch");
         let local = approve(&hash("local")).unwrap_err();
         assert_eq!(local.code, "setup_trust_mismatch");
         let ok = approve(&hash("du fichier")).unwrap();
         assert_eq!(ok.text(), "du fichier\nlocal");
-        let none = read(&dir.path().join("vide"), "{}").approve(&db, "c", "");
+        let none = read(&dir.path().join("vide"), "{}").approve(&db, "c", "", false);
         assert_eq!(none.unwrap_err().code, "invalid_argument");
     }
 

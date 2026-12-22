@@ -38,6 +38,8 @@ pub(crate) struct WorkspaceSettings {
     pub branch_prefix: BranchPrefix,
     /// `workspaces.dir`, tel qu'écrit.
     pub dir: Option<String>,
+    /// Avancer la branche locale de la base avant une création.
+    pub refresh_base_on_create: bool,
 }
 
 /// Nom d'un espace sans nom saisi.
@@ -71,6 +73,10 @@ pub(crate) fn workspace_settings(settings: &Path) -> WorkspaceSettings {
             _ => BranchPrefix::GitUsername,
         },
         dir: non_blank(get("dir")).map(str::to_owned),
+        refresh_base_on_create: map
+            .get("refresh_base_on_create")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
     }
 }
 
@@ -263,7 +269,7 @@ pub(crate) struct NamePlan<'a> {
 pub(crate) struct Planned {
     /// Nom affiché : le texte saisi, sinon `dir`.
     pub display: String,
-    #[allow(dead_code)] // ponytail: lu par la tâche 5
+    /// Vide pour un projet dossier.
     pub dir: String,
     pub branch: String,
     pub path: PathBuf,
@@ -587,6 +593,7 @@ mod tests {
             naming: Naming::Creatures,
             branch_prefix: BranchPrefix::GitUsername,
             dir: None,
+            refresh_base_on_create: false,
         };
         assert_eq!(workspace_settings(&file), default);
         let read = |json: &str| {
@@ -600,12 +607,14 @@ mod tests {
         assert_eq!(
             read(
                 r#"{"workspaces":{"naming":"prefix","naming_prefix":"ma tâche","dir":"~/x",
-                    "branch_prefix":"custom","branch_prefix_custom":"equipe/evan"}}"#
+                    "branch_prefix":"custom","branch_prefix_custom":"equipe/evan",
+                    "refresh_base_on_create":true}}"#
             ),
             WorkspaceSettings {
                 naming: Naming::Prefix("ma-tâche".into()),
                 branch_prefix: BranchPrefix::Custom("equipe/evan".into()),
                 dir: Some("~/x".into()),
+                refresh_base_on_create: true,
             }
         );
         let none = read(r#"{"workspaces":{"branch_prefix":"none"}}"#);
@@ -677,6 +686,7 @@ mod tests {
             naming: Naming::Creatures,
             branch_prefix: BranchPrefix::None,
             dir: None,
+            refresh_base_on_create: false,
         };
         assert_eq!(
             workspaces_root(&settings, &checkout, &home),

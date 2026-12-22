@@ -359,7 +359,7 @@ fn unknown_workspace(id: &str) -> v1::Error {
 
 /// L'espace `parent_id`, parent valide de `w` : un espace du même projet dont `w` n'est pas un
 /// ancêtre (spec §5.11).
-fn workspace_parent(
+pub(super) fn workspace_parent(
     db: &Db,
     w: &WorkspaceRow,
     parent_id: &str,

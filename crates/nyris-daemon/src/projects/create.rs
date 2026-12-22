@@ -1,27 +1,43 @@
 //! Création d'un espace (worktree) : aperçu et opération.
+//!
+//! Étapes d'Orca (MIT, commit `aa011193`, `src/main/runtime/workspaces/creation/runtime-local-worktree-create.ts`
+//! et `src/main/git/worktrees/creation/worktree-add.ts`), code écrit pour Nyris.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::ffi::OsStr;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use nyris_protocol::v1;
 
-use super::bases;
+use super::bases::{self, Base, ExistingBranch, Refresh};
 use super::config::{LocalHooks, checkout_kind};
-use super::discovery::db_err;
+use super::discovery::{db_err, refresh_lock};
+use super::git::{self, Mode, WorktreeEntry};
+use super::mutate::{forget_rows, forgotten, workspace_parent};
 use super::naming::{
     NamePlan, Planned, branch_prefix, generated_name, plan_name, random_index, validate_branch,
     workspace_settings, workspaces_root,
 };
-use super::operations::OpCtx;
+use super::operations::{self, OpCtx, OpHandle};
+use super::runner::{start_setup, target};
 use super::trust::Setup;
-use super::{Projects, err, path_key};
-use crate::db::CheckoutRow;
+use super::{GitFacts, Projects, err, lock, path_key};
+use crate::db::{CheckoutRow, Db, WorkspaceRow, now_ms};
 use crate::terminals::home_dir;
 
 pub(crate) async fn preview(
     ctx: &OpCtx,
     req: v1::WorkspaceCreatePreview,
 ) -> Result<v1::response::Result, v1::Error> {
+    if !req.workspace_id.is_empty() {
+        let (ws, checkout) = target(ctx, &req.workspace_id)?;
+        let setup = setup_info(ctx, &checkout, Path::new(&ws.path)).await?;
+        return Ok(v1::response::Result::CreatePreview(v1::CreatePreview {
+            setup: Some(setup),
+            ..Default::default()
+        }));
+    }
     let p = plan(&ctx.projects, &ctx.settings, Path::new(&home_dir()), &req).await?;
     let (checkout, folder) = checkout_kind(&ctx.projects.db(), &req.project_id)?;
     let (mut branch, mut base_ref) = (p.branch, String::new());
@@ -42,7 +58,7 @@ pub(crate) async fn preview(
             base => base.unwrap_or_default(),
         };
     }
-    let setup = setup_info(ctx, checkout, folder).await?;
+    let setup = main_setup(ctx, &checkout, folder).await?;
     Ok(v1::response::Result::CreatePreview(v1::CreatePreview {
         name: p.display,
         branch,
@@ -53,26 +69,31 @@ pub(crate) async fn preview(
 }
 
 /// Setup du checkout principal. Projet dossier : aucun, un setup tourne dans un worktree git.
-async fn setup_info(
+async fn main_setup(
     ctx: &OpCtx,
-    checkout: CheckoutRow,
+    checkout: &CheckoutRow,
     folder: bool,
 ) -> Result<v1::SetupInfo, v1::Error> {
-    let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
     if folder {
         return Ok(v1::SetupInfo {
             trusted: true,
-            policy: hooks.setup_run_policy,
+            policy: LocalHooks::from_json(&checkout.hook_settings_json).setup_run_policy,
             ..Default::default()
         });
     }
-    let projects = ctx.projects.clone();
-    tokio::task::spawn_blocking(move || {
-        let setup = Setup::read(Path::new(&checkout.path), &hooks);
-        setup.info(&projects.db(), &checkout.id, hooks.setup_run_policy)
-    })
-    .await
-    .map_err(|e| err("db", format!("lecture interrompue : {e}")))
+    setup_info(ctx, checkout, Path::new(&checkout.path)).await
+}
+
+/// Setup de `checkout` tel que le porte son worktree `root`.
+async fn setup_info(
+    ctx: &OpCtx,
+    checkout: &CheckoutRow,
+    root: &Path,
+) -> Result<v1::SetupInfo, v1::Error> {
+    let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
+    let policy = hooks.setup_run_policy.clone();
+    let setup = Setup::load(root, hooks).await?;
+    Ok(setup.info(&ctx.projects.db(), &checkout.id, policy))
 }
 
 /// Nom, branche et chemin de l'espace demandé. Branche donnée (`branch`) : gardée telle quelle, à
@@ -129,8 +150,13 @@ pub(crate) async fn plan(
         Default::default()
     };
     let name = repo.file_name().unwrap_or_default().to_string_lossy();
-    // Worktree encore inscrit dont le dossier a disparu : git refuserait son chemin.
-    let paths: HashSet<String> = live.map(|w| path_key(Path::new(&w.path))).collect();
+    // Worktree encore inscrit dont le dossier a disparu : git refuserait son chemin. Sa liste compte aussi,
+    // la base peut ne pas encore connaître celui qu'un démon mort a laissé.
+    let listed = git::worktrees(repo).await?;
+    let paths: HashSet<String> = live
+        .map(|w| path_key(Path::new(&w.path)))
+        .chain(listed.iter().map(|w| path_key(&w.path)))
+        .collect();
     let mut planned = plan_name(
         &req.name,
         &NamePlan {
@@ -202,11 +228,609 @@ fn branch_taken(branches: &Branches, branch: &str) -> bool {
     branches.local.iter().chain(&branches.remote).any(blocks)
 }
 
+/// `WorkspaceCreate` : refus immédiats, avant tout git, puis l'opération, dans sa propre tâche.
 pub(crate) async fn start(
-    _ctx: &OpCtx,
-    _req: v1::WorkspaceCreate,
+    ctx: &OpCtx,
+    req: v1::WorkspaceCreate,
 ) -> Result<v1::response::Result, v1::Error> {
-    Err(err("unknown_method", "not implemented yet"))
+    if !["", "run", "skip"].contains(&req.setup.as_str()) {
+        let message = format!("unknown setup choice {:?}", req.setup);
+        return Err(err("invalid_argument", message));
+    }
+    let (checkout, folder) = {
+        let db = ctx.projects.db();
+        let (checkout, folder) = checkout_kind(&db, &req.project_id)?;
+        if !req.parent_id.is_empty() {
+            let child = WorkspaceRow {
+                checkout_id: Some(checkout.id.clone()),
+                ..Default::default()
+            };
+            workspace_parent(&db, &child, &req.parent_id).map_err(db_err)??;
+        }
+        (checkout, folder)
+    };
+    if needs_decision(&req, &main_setup(ctx, &checkout, folder).await?) {
+        return Err(err(
+            "setup_decision_required",
+            "the setup script needs a decision first",
+        ));
+    }
+    let label = [&req.name, &req.branch].map(|s| s.trim());
+    let op = operations::start(
+        &ctx.projects,
+        v1::Operation {
+            kind: "create".into(),
+            project_id: req.project_id.clone(),
+            label: label
+                .into_iter()
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .into(),
+            retry: Some(req.clone()),
+            ..Default::default()
+        },
+    )?;
+    let started = v1::OperationStarted {
+        op_id: op.op_id.clone(),
+    };
+    let ctx = ctx.clone();
+    // Hors de la requête, qui tient la barrière d'écriture : la tâche la prend elle-même.
+    tokio::spawn(async move {
+        let outcome = create(&ctx, &op, &req).await;
+        if let Err(e) = &outcome {
+            tracing::warn!(op = %op.op_id, code = %e.code, "création d'espace : {}", e.message);
+        }
+        op.done(outcome);
+    });
+    Ok(v1::response::Result::OperationStarted(started))
+}
+
+/// Script du dépôt pas encore approuvé, ou politique `ask`, sans que la demande ait tranché.
+fn needs_decision(req: &v1::WorkspaceCreate, setup: &v1::SetupInfo) -> bool {
+    let unapproved = !setup.trusted && setup.hash != req.approved_setup_hash;
+    match req.setup.as_str() {
+        "run" => unapproved,
+        "skip" => false,
+        _ => match setup.policy.as_str() {
+            "ask" => !setup.source.is_empty(),
+            "skip-by-default" => false,
+            _ => unapproved,
+        },
+    }
+}
+
+/// Mène la création à son terme, ou défait ce qu'elle a posé.
+async fn create(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    req: &v1::WorkspaceCreate,
+) -> Result<v1::OperationResult, v1::Error> {
+    op.progress("Préparation", None, "");
+    let checkout_id = checkout_kind(&ctx.projects.db(), &req.project_id)?.0.id;
+    let serial = ctx.projects.operations.serial(&checkout_id);
+    let _serial = op.or_cancelled(serial).await?;
+    // Relu : l'attente a pu être longue.
+    let (checkout, folder) = checkout_kind(&ctx.projects.db(), &req.project_id)?;
+    if folder {
+        return create_folder(ctx, op, req, &checkout).await;
+    }
+    let mut made = None;
+    let outcome = create_worktree(ctx, op, req, &checkout, &mut made).await;
+    if let (Err(_), Some(made)) = (&outcome, made) {
+        undo(ctx, &checkout, made).await;
+    }
+    outcome
+}
+
+fn asked(req: &v1::WorkspaceCreate) -> v1::WorkspaceCreatePreview {
+    v1::WorkspaceCreatePreview {
+        project_id: req.project_id.clone(),
+        name: req.name.clone(),
+        branch: req.branch.clone(),
+        existing_branch: req.existing_branch,
+        ..Default::default()
+    }
+}
+
+/// Un espace de plus sur le dossier du projet, sans git.
+async fn create_folder(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    req: &v1::WorkspaceCreate,
+    checkout: &CheckoutRow,
+) -> Result<v1::OperationResult, v1::Error> {
+    let (home, asked) = (home_dir(), asked(req));
+    let p = plan(&ctx.projects, &ctx.settings, Path::new(&home), &asked);
+    let p = op.or_cancelled(p).await??;
+    op.set_label(&p.display);
+    let _gate = ctx.writes.enter().await?;
+    op.check()?;
+    let row = WorkspaceRow {
+        path: checkout.path.clone(),
+        kind: "folder".into(),
+        display_name: Some(p.display),
+        ..new_row(req, checkout)
+    };
+    let id = ctx
+        .projects
+        .db()
+        .in_transaction(|db| write_metadata(db, row));
+    let id = id.map_err(db_err)?;
+    ctx.projects.changed();
+    Ok(v1::OperationResult {
+        project_id: req.project_id.clone(),
+        workspace_id: id,
+        ..Default::default()
+    })
+}
+
+/// Ce qu'une création a posé, et qu'elle seule a posé : `undo` ne touche à rien d'autre.
+struct Made {
+    /// Dossier créé par `claim`.
+    path: PathBuf,
+    /// Ce dossier-là, pas un autre mis à sa place depuis.
+    dir: DirId,
+    key: String,
+    /// `git worktree add` a été lancé.
+    added: bool,
+    /// Branche absente juste avant, et le commit où git la crée.
+    branch: Option<(String, String)>,
+    /// Espaces connus avant `git worktree add`.
+    known: HashSet<String>,
+}
+
+async fn create_worktree(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    req: &v1::WorkspaceCreate,
+    checkout: &CheckoutRow,
+    made: &mut Option<Made>,
+) -> Result<v1::OperationResult, v1::Error> {
+    let repo = Path::new(&checkout.path);
+    let mut warnings: Vec<String> = Vec::new();
+
+    let origin = op.or_cancelled(origin(repo, req, checkout)).await??;
+    let (p, dir) = op.or_cancelled(claim(ctx, req)).await??;
+    let made = made.insert(Made {
+        key: path_key(&p.path),
+        path: p.path.clone(),
+        dir,
+        added: false,
+        branch: None,
+        known: HashSet::new(),
+    });
+    op.set_label(&p.display);
+    let existing = origin.existing.as_ref();
+    let branch = existing.map_or(&p.branch, |e| &e.branch);
+    if origin.from.is_some() {
+        op.or_cancelled(absent(repo, branch)).await??;
+    }
+
+    op.progress("Récupération de la base", None, "");
+    if let Some(from) = &origin.from {
+        if let Err(message) = op.or_cancelled(bases::fetch_base(repo, from)).await? {
+            tracing::warn!(base = %from.name, "base non récupérée : {message}");
+            warnings.push("base_fetch_failed".into());
+        }
+        if existing.is_none() && workspace_settings(&ctx.settings).refresh_base_on_create {
+            // Jamais lâché en route : il avance peut-être l'arbre de l'utilisateur.
+            warnings.extend(match bases::refresh(repo, from).await {
+                None | Some(Refresh::Updated) => None,
+                Some(Refresh::SkippedDirtyWorktree) => Some("base_refresh_dirty".into()),
+                Some(Refresh::SkippedNotFastForward) => Some("base_refresh_diverged".into()),
+                Some(Refresh::SkippedError) => Some("base_refresh_failed".into()),
+            });
+        }
+    }
+
+    op.progress("Création", None, "");
+    op.check()?;
+    let entry = add(ctx, op, repo, &origin, branch, made, &mut warnings).await?;
+    if existing.is_none()
+        && let Some(base) = &origin.base
+    {
+        configure(repo, branch, &base.name).await;
+    }
+    op.check()?;
+
+    // Tâche 6 : dossiers partagés et `.worktreeinclude`, ici, sous `op.or_cancelled` ; du checkout
+    // principal `repo` vers `entry.path`, avertissements dans `warnings`.
+
+    let row = WorkspaceRow {
+        path: entry.path.to_string_lossy().into_owned(),
+        kind: "worktree".into(),
+        // Le nom du dossier s'affiche de lui-même.
+        display_name: (p.display != p.dir).then_some(p.display),
+        base_ref: origin.base.as_ref().map(|b| b.name.clone()),
+        preserve_branch: existing.is_some(),
+        ..new_row(req, checkout)
+    };
+    let ws = {
+        let _gate = ctx.writes.enter().await?;
+        op.check()?;
+        let id = ctx
+            .projects
+            .db()
+            .in_transaction(|db| write_metadata(db, row.clone()));
+        let id = id.map_err(db_err)?;
+        lock(&ctx.projects.git).insert(id.clone(), GitFacts::from(&entry));
+        ctx.projects.changed();
+        WorkspaceRow { id, ..row }
+    };
+
+    op.progress("Setup", None, "");
+    let setup_skipped = run_setup(ctx, op, req, checkout, &ws, &mut warnings).await?;
+    Ok(v1::OperationResult {
+        project_id: req.project_id.clone(),
+        workspace_id: ws.id,
+        warnings,
+        setup_skipped,
+        ..Default::default()
+    })
+}
+
+/// D'où part un espace.
+struct Origin {
+    /// Base rangée avec l'espace. À côté d'une branche existante, elle ne sert que d'information :
+    /// introuvable, elle est absente.
+    base: Option<Base>,
+    existing: Option<ExistingBranch>,
+    /// Départ de la branche à créer : la base, ou la branche distante à suivre. Absent : la branche locale
+    /// existe déjà.
+    from: Option<Base>,
+}
+
+async fn origin(
+    repo: &Path,
+    req: &v1::WorkspaceCreate,
+    checkout: &CheckoutRow,
+) -> Result<Origin, v1::Error> {
+    let base = async {
+        let base = bases::resolve(repo, &req.base_ref, checkout.base_ref.as_deref()).await?;
+        bases::pin(repo, &base).await
+    };
+    if !req.existing_branch {
+        let base = Some(base.await?);
+        return Ok(Origin {
+            from: base.clone(),
+            base,
+            existing: None,
+        });
+    }
+    let existing = bases::existing_branch(repo, &req.branch).await?;
+    let local = format!("refs/heads/{}", existing.branch);
+    let list = git::worktrees(repo).await?;
+    if let Some(w) = list.iter().find(|w| w.branch.as_ref() == Some(&local)) {
+        let message = format!("{} is checked out at {}", existing.branch, w.path.display());
+        return Err(err("branch_exists", message));
+    }
+    let from = match &existing.track {
+        Some(track) => Some(bases::pin(repo, track).await?),
+        None => None,
+    };
+    Ok(Origin {
+        base: base.await.ok(),
+        existing: Some(existing),
+        from,
+    })
+}
+
+/// `branch_exists` si la branche locale `branch` existe. Demandé à git : à la casse près, une branche peut
+/// en être une autre selon le disque.
+async fn absent(repo: &Path, branch: &str) -> Result<(), v1::Error> {
+    match bases::commit(repo, &format!("refs/heads/{branch}")).await? {
+        Some(_) => Err(err(
+            "branch_exists",
+            format!("branch {branch} already exists"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Choisit le nom et crée le dossier, vide, que git remplira : preuve qu'il est à cette création. Pris
+/// entre le choix et la création (un autre projet du même nom) : on choisit de nouveau.
+async fn claim(ctx: &OpCtx, req: &v1::WorkspaceCreate) -> Result<(Planned, DirId), v1::Error> {
+    let home = home_dir();
+    for _ in 0..10 {
+        let p = plan(&ctx.projects, &ctx.settings, Path::new(&home), &asked(req)).await?;
+        // Aucune attente après : le dossier créé est toujours rendu à l'appelant.
+        if let Some(dir) = claim_dir(&p.path)? {
+            return Ok((p, dir));
+        }
+    }
+    Err(err("invalid_name", "no free workspace folder"))
+}
+
+/// Identité d'un dossier : numéro de fichier, ou date de création hors d'Unix.
+#[cfg(unix)]
+type DirId = (u64, u64);
+#[cfg(not(unix))]
+type DirId = std::time::SystemTime;
+
+fn dir_id(path: &Path) -> std::io::Result<DirId> {
+    let meta = path.symlink_metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    meta.created()
+}
+
+/// Crée `path` et ses parents, et rend l'identité du dossier ; `None` s'il existe déjà.
+fn claim_dir(path: &Path) -> Result<Option<DirId>, v1::Error> {
+    let created = match path.parent() {
+        Some(parent) => std::fs::create_dir_all(parent).and_then(|()| std::fs::create_dir(path)),
+        None => std::fs::create_dir(path),
+    };
+    match created.and_then(|()| dir_id(path)) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && path.symlink_metadata().is_ok() => {
+            Ok(None)
+        }
+        Err(e) => Err(err("io", format!("cannot create {}: {e}", path.display()))),
+    }
+}
+
+/// `git worktree add` dans le dossier réservé ; rend le worktree tel que git le liste.
+async fn add(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    repo: &Path,
+    origin: &Origin,
+    branch: &str,
+    made: &mut Made,
+    warnings: &mut Vec<String>,
+) -> Result<WorktreeEntry, v1::Error> {
+    let mut args = vec!["worktree", "add"];
+    let mut operands = vec![made.path.as_os_str()];
+    match &origin.from {
+        // Nom court : d'un nom complet, git détacherait la tête.
+        None => operands.push(OsStr::new(branch)),
+        Some(from) => {
+            let track = match origin.existing {
+                Some(_) => "--track",
+                None => "--no-track",
+            };
+            args.extend([track, "-b", branch]);
+            operands.push(OsStr::new(&from.rev));
+            // Encore absente après la récupération, juste avant git : `undo` ne retirera que la nôtre.
+            absent(repo, branch).await?;
+            let start = bases::commit(repo, &from.rev).await?;
+            let start =
+                start.ok_or_else(|| err("invalid_argument", format!("{} is gone", from.name)))?;
+            made.branch = Some((branch.to_owned(), start));
+        }
+    }
+    let rows = ctx.projects.db().workspaces().map_err(db_err)?;
+    made.known = rows.into_iter().map(|w| w.id).collect();
+    made.added = true;
+    let added = op
+        .or_cancelled(git::git(repo, &args, &operands, Mode::Long))
+        .await?;
+    let list = op.or_cancelled(git::worktrees(repo)).await??;
+    let mut list = list.into_iter();
+    let entry = list.find(|e| !e.locked && path_key(&e.path) == made.key);
+    match (added, entry) {
+        (Ok(_), Some(entry)) => Ok(entry),
+        (Ok(_), None) => Err(err("git_failed", "git does not list the new worktree")),
+        // Un `add` raté ne laisse rien ; un worktree complet, c'est `post-checkout` qui a échoué.
+        (Err(e), Some(entry)) if made.path.join(".git").exists() => {
+            tracing::warn!("crochet post-checkout : {}", e.message);
+            warnings.push("checkout_hook_failed".into());
+            Ok(entry)
+        }
+        (Err(e), _) => {
+            // Créée par un autre depuis `absent` : git a refusé avant de rien créer, elle n'est pas à nous.
+            if e.message.contains("already exists") {
+                made.branch = None;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Réglages git d'une branche neuve, comme Orca : sa base, et `git push` sans amont. Un échec n'empêche
+/// rien.
+async fn configure(repo: &Path, branch: &str, base: &str) {
+    let key = format!("branch.{branch}.base");
+    let set = async |args: &[&str]| {
+        if let Err(e) = git::git(repo, args, &[], Mode::Write).await {
+            tracing::warn!("git {args:?} : {}", e.message);
+        }
+    };
+    set(&["config", "--local", "--replace-all", &key, base]).await;
+    let push = "push.autoSetupRemote";
+    let read = git::git(repo, &["config", "--get", push], &[], Mode::Read).await;
+    // `git_failed` : réglé nulle part.
+    if read.is_err_and(|e| e.code == "git_failed") {
+        set(&["config", "--local", push, "true"]).await;
+    }
+}
+
+/// Champs communs d'un espace créé ici, maintenant (après toute la git : une relecture commencée avant ne
+/// le retire pas).
+fn new_row(req: &v1::WorkspaceCreate, checkout: &CheckoutRow) -> WorkspaceRow {
+    let now = now_ms();
+    WorkspaceRow {
+        id: uuid::Uuid::now_v7().to_string(),
+        checkout_id: Some(checkout.id.clone()),
+        instance_id: uuid::Uuid::now_v7().to_string(),
+        origin: "nyris".into(),
+        comment: req.comment.clone(),
+        parent_id: Some(req.parent_id.clone()).filter(|p| !p.is_empty()),
+        last_activity_at: now,
+        created_at: now,
+        ..Default::default()
+    }
+}
+
+/// Écrit l'espace `row`, en tête du tri manuel, et rend son identifiant : celui de la ligne que la veille
+/// a pu écrire avant, à ce chemin. Un parent parti entre-temps est oublié.
+pub(crate) fn write_metadata(db: &Db, mut row: WorkspaceRow) -> rusqlite::Result<String> {
+    let all = db.workspaces()?;
+    // Les espaces d'un projet dossier partagent leur chemin avec sa racine : rien à adopter.
+    if row.kind != "folder" {
+        let key = path_key(Path::new(&row.path));
+        let written = all.iter().find(|w| {
+            w.checkout_id == row.checkout_id
+                && w.gone_at.is_none()
+                && path_key(Path::new(&w.path)) == key
+        });
+        if let Some(written) = written {
+            row.id.clone_from(&written.id);
+        }
+    }
+    // Rang décroissant, comme la barre le lit.
+    let rank = |w: &WorkspaceRow| {
+        w.manual_order
+            .or((w.sort_order != 0).then_some(w.sort_order as f64))
+    };
+    let top = all.iter().filter_map(rank).max_by(f64::total_cmp);
+    row.manual_order = Some(top.unwrap_or(0.0) + 1.0);
+    let parent = all.iter().find(|w| Some(&w.id) == row.parent_id.as_ref());
+    row.parent_id = parent.map(|p| p.id.clone());
+    row.parent_instance_id = parent.map(|p| p.instance_id.clone());
+    db.workspace_upsert(&row)?;
+    Ok(row.id)
+}
+
+/// Lance le setup du nouveau worktree s'il est voulu et approuvé. Rend la raison d'un setup sauté
+/// (`setup_trust_mismatch`), sinon vide. Seule erreur : l'annulation ou l'arrêt, avant le lancement ; ensuite,
+/// l'espace existe et reste, un échec n'est qu'un avertissement.
+async fn run_setup(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    req: &v1::WorkspaceCreate,
+    checkout: &CheckoutRow,
+    ws: &WorkspaceRow,
+    warnings: &mut Vec<String>,
+) -> Result<String, v1::Error> {
+    let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
+    let ask = match (req.setup.as_str(), hooks.setup_run_policy.as_str()) {
+        ("skip", _) | ("", "skip-by-default") => return Ok(String::new()),
+        ("", "ask") => true,
+        _ => false,
+    };
+    let mismatch = || Ok("setup_trust_mismatch".to_owned());
+    let failed = |e: v1::Error, warnings: &mut Vec<String>| {
+        tracing::warn!(workspace = %ws.id, code = %e.code, "setup non lancé : {}", e.message);
+        warnings.push("setup_start_failed".into());
+        Ok(String::new())
+    };
+    let setup = match Setup::load(Path::new(&ws.path), hooks).await {
+        Ok(setup) => setup,
+        Err(e) => return failed(e, warnings),
+    };
+    if setup.file_invalid() {
+        warnings.push("setup_file_invalid".into());
+    }
+    if setup.is_empty() {
+        return Ok(String::new());
+    }
+    if ask {
+        // Le checkout principal n'a pas de setup, la branche si : la question n'a pas été posée.
+        return mismatch();
+    }
+    // Tenue jusqu'à ce que `running` soit écrit (voir `OpCtx`), jamais pendant le script.
+    let _gate = ctx.writes.enter().await?;
+    // Dernière occasion d'annuler : `start_setup` va ensuite à son terme, sinon personne ne suivrait le
+    // script.
+    op.check()?;
+    let approved = setup.approve(
+        &ctx.projects.db(),
+        &checkout.id,
+        &req.approved_setup_hash,
+        req.always_trust,
+    );
+    let script = match approved {
+        Ok(script) => script,
+        Err(e) if e.code == "setup_trust_mismatch" => return mismatch(),
+        Err(e) => return failed(e, warnings),
+    };
+    match start_setup(ctx, ws, &script).await {
+        Ok(_) => Ok(String::new()),
+        Err(e) => failed(e, warnings),
+    }
+}
+
+/// Retire ce que la création a posé : worktree, branche, lignes. Au mieux : ce qui résiste est journalisé.
+async fn undo(ctx: &OpCtx, checkout: &CheckoutRow, made: Made) {
+    let repo = Path::new(&checkout.path);
+    if made.added {
+        // `--force` deux fois : interrompu, `add` laisse un worktree verrouillé.
+        let args = ["worktree", "remove", "--force", "--force"];
+        let operands = [made.path.as_os_str()];
+        let remove = || git::git(repo, &args, &operands, Mode::Long);
+        if remove().await.is_err() {
+            // Sans `.git`, git refuse : dossier retiré d'abord, puis l'inscription qui reste. `prune` ne
+            // ferait rien, il saute les worktrees verrouillés. Git refuse aussi un dossier mis à la place du
+            // nôtre : celui-là reste.
+            let (path, dir) = (made.path.clone(), made.dir);
+            let _ = tokio::task::spawn_blocking(move || match dir_id(&path) {
+                Ok(there) if there == dir => std::fs::remove_dir_all(path),
+                _ => Ok(()),
+            })
+            .await;
+            let _ = remove().await;
+        }
+    } else if dir_id(&made.path).is_ok_and(|d| d == made.dir) {
+        // Encore vide.
+        let _ = std::fs::remove_dir(&made.path);
+    }
+    if made.path.symlink_metadata().is_ok() {
+        tracing::warn!("dossier non retiré : {}", made.path.display());
+    }
+    if let Some((branch, start)) = &made.branch {
+        let tip = bases::commit(repo, &format!("refs/heads/{branch}")).await;
+        // Ailleurs que là où git l'a créée : quelqu'un d'autre s'en sert.
+        if tip.is_ok_and(|tip| tip.as_ref() == Some(start)) {
+            let operands = [OsStr::new(branch)];
+            let deleted = git::git(repo, &["branch", "-D"], &operands, Mode::Write).await;
+            if let Err(e) = deleted {
+                tracing::warn!(branch, "branche non retirée : {}", e.message);
+            }
+        }
+    }
+    if made.added {
+        forget(ctx, checkout, &made).await;
+    }
+}
+
+/// Efface les lignes parues au chemin de `made` depuis `git worktree add` : celle de la création, ou celle
+/// de la veille, qui deviendrait une carte « Dossier introuvable ».
+async fn forget(ctx: &OpCtx, checkout: &CheckoutRow, made: &Made) {
+    let Ok(_gate) = ctx.writes.enter().await else {
+        return;
+    };
+    // Une relecture commencée avant le retrait écrirait encore la ligne : elle finit d'abord.
+    let _settled = refresh_lock(&checkout.id).lock_owned().await;
+    let forgot = ctx.projects.db().in_transaction(|db| {
+        let ids: Vec<String> = db
+            .workspaces()?
+            .into_iter()
+            .filter(|w| {
+                w.checkout_id.as_ref() == Some(&checkout.id)
+                    && !made.known.contains(&w.id)
+                    && path_key(Path::new(&w.path)) == made.key
+            })
+            .map(|w| w.id)
+            .collect();
+        forget_rows(db, &ids)?;
+        for id in &ids {
+            db.workspace_delete(id)?;
+        }
+        Ok(ids)
+    });
+    match forgot {
+        Ok(ids) if ids.is_empty() => {}
+        Ok(ids) => {
+            forgotten(&ctx.projects, &ids);
+            let _ = crate::server::close_workspaces(&ctx.terminals, Ok(ids)).await;
+        }
+        Err(e) => tracing::error!(error = %e, "base : création annulée"),
+    }
 }
 
 #[cfg(test)]
@@ -512,5 +1136,663 @@ pub(crate) mod tests {
             assert_eq!(p.display, want);
             assert_eq!((p.branch.as_str(), p.path.as_path()), ("", dir.path()));
         }
+    }
+
+    /// Dépôt `<dir>/repo` déclaré, préfixe `tester`, espaces sous `<dir>/wt/repo`.
+    fn bench(dir: &Path) -> (PathBuf, OpCtx) {
+        let repo = repo(dir);
+        git::set_env(isolated_env(dir));
+        sh_git(&repo, &["config", "github.user", "tester"]);
+        let ctx = ctx(&project(dir, "git", &repo), dir);
+        workspaces(&ctx, dir, "{}");
+        (repo, ctx)
+    }
+
+    /// Espaces sous `<dir>/wt`, avec les réglages `more`.
+    fn workspaces(ctx: &OpCtx, dir: &Path, more: &str) {
+        let mut settings: serde_json::Value = serde_json::from_str(more).unwrap();
+        settings["dir"] = dir.join("wt").to_str().unwrap().into();
+        let settings = serde_json::json!({ "workspaces": settings });
+        std::fs::write(&ctx.settings, settings.to_string()).unwrap();
+    }
+
+    fn request(name: &str) -> v1::WorkspaceCreate {
+        v1::WorkspaceCreate {
+            project_id: "p".into(),
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    async fn begin(ctx: &OpCtx, req: v1::WorkspaceCreate) -> Result<String, v1::Error> {
+        match start(ctx, req).await? {
+            v1::response::Result::OperationStarted(s) => Ok(s.op_id),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    type Events = tokio::sync::broadcast::Receiver<v1::Event>;
+
+    /// Phases annoncées, puis la fin de l'opération.
+    async fn ended(events: &mut Events) -> (Vec<String>, Result<v1::OperationResult, v1::Error>) {
+        let mut phases = Vec::new();
+        let done = async {
+            loop {
+                match events.recv().await.unwrap().kind {
+                    Some(v1::event::Kind::OperationProgress(p)) => phases.push(p.phase),
+                    Some(v1::event::Kind::OperationDone(d)) => return d.outcome.unwrap(),
+                    _ => {}
+                }
+            }
+        };
+        let done = tokio::time::timeout(std::time::Duration::from_secs(30), done).await;
+        let outcome = match done.expect("opération jamais finie") {
+            v1::operation_done::Outcome::Result(r) => Ok(r),
+            v1::operation_done::Outcome::Error(e) => Err(e),
+        };
+        (phases, outcome)
+    }
+
+    /// Crée un espace et attend la fin.
+    async fn made(
+        ctx: &OpCtx,
+        req: v1::WorkspaceCreate,
+    ) -> Result<(WorkspaceRow, v1::OperationResult), v1::Error> {
+        let mut events = ctx.projects.events();
+        begin(ctx, req).await?;
+        let result = ended(&mut events).await.1?;
+        let rows = ctx.projects.db().workspaces().unwrap();
+        let row = rows.into_iter().find(|w| w.id == result.workspace_id);
+        Ok((row.unwrap(), result))
+    }
+
+    async fn out(cwd: &Path, args: &[&str]) -> String {
+        let out = git::git(cwd, args, &[], Mode::Read).await;
+        out.map_or_else(|e| e.code, |out| out.trim().to_owned())
+    }
+
+    /// Ce qu'une création peut laisser : worktrees et branches de git, lignes, dossiers.
+    async fn traces(ctx: &OpCtx, repo: &Path, dir: &Path) -> (String, String, usize, Vec<String>) {
+        let folders = std::fs::read_dir(dir.join("wt").join("repo"));
+        let names = folders.into_iter().flatten();
+        let mut names: Vec<String> = names
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        (
+            out(repo, &["worktree", "list", "--porcelain"]).await,
+            out(repo, &["for-each-ref"]).await,
+            ctx.projects.db().workspaces().unwrap().len(),
+            names,
+        )
+    }
+
+    #[test]
+    fn setup_needs_a_decision() {
+        let info = |policy: &str, trusted: bool, source: &str| v1::SetupInfo {
+            policy: policy.into(),
+            trusted,
+            source: source.into(),
+            hash: if source == "file" {
+                "h".into()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        };
+        // (politique, approuvé, source) → besoin pour `""`, `run`, `skip`, `""` + empreinte, `run` + empreinte.
+        for (policy, trusted, source, want) in [
+            (
+                "run-by-default",
+                false,
+                "file",
+                [true, true, false, false, false],
+            ),
+            ("run-by-default", true, "file", [false; 5]),
+            ("run-by-default", true, "local", [false; 5]),
+            ("run-by-default", true, "", [false; 5]),
+            (
+                "skip-by-default",
+                false,
+                "file",
+                [false, true, false, false, false],
+            ),
+            ("ask", false, "file", [true, true, false, true, false]),
+            ("ask", true, "local", [true, false, false, true, false]),
+            ("ask", true, "", [false; 5]),
+        ] {
+            let cases = [("", ""), ("run", ""), ("skip", ""), ("", "h"), ("run", "h")];
+            let got = cases.map(|(setup, hash)| {
+                let req = v1::WorkspaceCreate {
+                    setup: setup.into(),
+                    approved_setup_hash: hash.into(),
+                    ..Default::default()
+                };
+                needs_decision(&req, &info(policy, trusted, source))
+            });
+            assert_eq!(got, want, "{policy} {trusted} {source}");
+        }
+    }
+
+    /// Sans nom, sans distant : créature, dossier, branche, réglages git, phases, carte en tête.
+    #[tokio::test]
+    async fn create_basic() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        workspace(&ctx.projects, "main", &repo, "main", None);
+        let mut events = ctx.projects.events();
+        let req = v1::WorkspaceCreate {
+            comment: "note".into(),
+            parent_id: "main".into(),
+            ..request("")
+        };
+        let op = begin(&ctx, req.clone()).await.unwrap();
+        let listed = ctx.projects.operations.list();
+        assert_eq!(
+            (listed[0].op_id.as_str(), &listed[0].retry),
+            (op.as_str(), &Some(req))
+        );
+        let (phases, result) = ended(&mut events).await;
+        let want = [
+            "Préparation",
+            "Récupération de la base",
+            "Création",
+            "Setup",
+        ];
+        assert_eq!(phases, want);
+        assert!(ctx.projects.operations.list().is_empty());
+        let result = result.unwrap();
+        assert!(
+            result.warnings.is_empty() && result.setup_skipped.is_empty(),
+            "{result:?}"
+        );
+
+        let rows = ctx.projects.db().workspaces().unwrap();
+        let ws = rows.iter().find(|w| w.id == result.workspace_id).unwrap();
+        let path = Path::new(&ws.path);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            CREATURES.iter().any(|c| c.eq_ignore_ascii_case(name)),
+            "{name}"
+        );
+        assert_eq!(
+            path_key(path),
+            path_key(&dir.path().join("wt/repo").join(name))
+        );
+        let branch = format!("tester/{name}");
+        assert_eq!(out(path, &["branch", "--show-current"]).await, branch);
+        let base = format!("branch.{branch}.base");
+        assert_eq!(out(&repo, &["config", "--local", &base]).await, "main");
+        assert_eq!(
+            out(&repo, &["config", "--local", "push.autoSetupRemote"]).await,
+            "true"
+        );
+        let head = lock(&ctx.projects.git).get(&ws.id).unwrap().clone();
+        assert!(
+            format!("{head:?}").contains(&branch),
+            "carte complète tout de suite"
+        );
+        assert_eq!(
+            (
+                ws.origin.as_str(),
+                ws.kind.as_str(),
+                ws.comment.as_str(),
+                ws.preserve_branch
+            ),
+            ("nyris", "worktree", "note", false)
+        );
+        assert_eq!(ws.base_ref.as_deref(), Some("main"));
+        assert_eq!(ws.parent_id.as_deref(), Some("main"));
+        let first = ws.manual_order;
+
+        // Le suivant passe devant ; un nom que le dossier ne peut pas porter reste affiché.
+        let (next, _) = made(&ctx, request("Ma Tâche 🚀")).await.unwrap();
+        assert!(next.manual_order > first && first.is_some());
+        assert_eq!(next.display_name.as_deref(), Some("Ma Tâche 🚀"));
+        assert_eq!(
+            out(Path::new(&next.path), &["branch", "--show-current"]).await,
+            "tester/Ma-Tâche"
+        );
+    }
+
+    /// Base distante : récupérée d'abord, sans suivre `main` ; branche locale avancée si le réglage le dit ;
+    /// distant injoignable : un avertissement.
+    #[tokio::test]
+    async fn create_with_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
+        let clone = dir.path().join("clone");
+        sh_git(&clone, &["config", "push.autoSetupRemote", "false"]);
+        let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
+        workspaces(&ctx, dir.path(), "{}");
+        let push = |m: &str| sh_git(&origin, &["commit", "-q", "--allow-empty", "-m", m]);
+        let head = async |at: &Path, rev: &str| bases::commit(at, rev).await.unwrap().unwrap();
+
+        push("deux");
+        let (ws, result) = made(&ctx, request("a")).await.unwrap();
+        assert_eq!(ws.base_ref.as_deref(), Some("origin/main"));
+        let new = head(&origin, "HEAD").await;
+        assert_eq!(head(Path::new(&ws.path), "HEAD").await, new);
+        assert_ne!(head(&clone, "main").await, new);
+        assert_eq!(
+            out(&clone, &["config", "branch.a.base"]).await,
+            "origin/main"
+        );
+        assert_eq!(
+            out(&clone, &["config", "branch.a.merge"]).await,
+            "git_failed"
+        );
+        // Déjà réglé : gardé.
+        assert_eq!(
+            out(&clone, &["config", "push.autoSetupRemote"]).await,
+            "false"
+        );
+        assert!(result.warnings.is_empty(), "{result:?}");
+
+        workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
+        push("trois");
+        made(&ctx, request("b")).await.unwrap();
+        assert_eq!(head(&clone, "main").await, head(&origin, "HEAD").await);
+
+        sh_git(&clone, &["config", "remote.origin.url", "../absent"]);
+        let (ws, result) = made(&ctx, request("c")).await.unwrap();
+        assert_eq!(result.warnings, ["base_fetch_failed"]);
+        assert_eq!(
+            head(Path::new(&ws.path), "HEAD").await,
+            head(&clone, "origin/main").await
+        );
+    }
+
+    /// Une étiquette du nom de la base ne la remplace pas.
+    #[tokio::test]
+    async fn base_named_like_a_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        sh_git(&repo, &["tag", "main"]);
+        sh_git(&repo, &["commit", "-q", "--allow-empty", "-m", "deux"]);
+        let (ws, _) = made(&ctx, request("a")).await.unwrap();
+        let of = async |rev: &str| bases::commit(&repo, rev).await.unwrap();
+        assert_eq!(of("tester/a").await, of("refs/heads/main").await);
+        assert_ne!(of("tester/a").await, of("refs/tags/main").await);
+        assert_eq!(ws.base_ref.as_deref(), Some("main"));
+    }
+
+    /// Dossier et branche déjà pris, puis restes d'une création coupée par la mort du démon (branche,
+    /// inscription verrouillée, dossier disparu) : le nom suivant, et rien de ce qui était là ne bouge.
+    #[tokio::test]
+    async fn name_and_branch_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let root = dir.path().join("wt").join("repo");
+        std::fs::create_dir_all(root.join("nautilus")).unwrap();
+        std::fs::write(root.join("nautilus").join("moi"), "x").unwrap();
+        sh_git(&repo, &["branch", "tester/nautilus"]);
+        let name = |ws: &WorkspaceRow| Path::new(&ws.path).file_name().unwrap().to_owned();
+        let (ws, _) = made(&ctx, request("nautilus")).await.unwrap();
+        assert_eq!(name(&ws), "nautilus-2");
+        assert!(root.join("nautilus").join("moi").exists());
+
+        let left = root.join("calmar");
+        let arg = left.to_str().unwrap();
+        let add = ["worktree", "add", "-q", "--lock", "--detach", arg];
+        sh_git(&repo, &add);
+        std::fs::remove_dir_all(&left).unwrap();
+        let (ws, _) = made(&ctx, request("calmar")).await.unwrap();
+        assert_eq!(name(&ws), "calmar-2");
+    }
+
+    /// Onglet « Branche » : extraite telle quelle, gardée à la suppression ; distante : créée et suivie.
+    /// Déjà extraite, ou neuve mais existante : `branch_exists`, sans rien laisser.
+    #[tokio::test]
+    async fn existing_branch_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        sh_git(&origin, &["branch", "feat/loin"]);
+        sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
+        let clone = dir.path().join("clone");
+        sh_git(&clone, &["branch", "--no-track", "feat/x"]);
+        let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
+        workspaces(&ctx, dir.path(), "{}");
+        let on = |branch: &str, existing_branch: bool| v1::WorkspaceCreate {
+            branch: branch.into(),
+            existing_branch,
+            ..request("x")
+        };
+
+        let (ws, _) = made(&ctx, on("feat/x", true)).await.unwrap();
+        assert!(ws.preserve_branch);
+        assert_eq!(
+            out(Path::new(&ws.path), &["branch", "--show-current"]).await,
+            "feat/x"
+        );
+        // Pas la nôtre : ses réglages ne changent pas.
+        assert_eq!(
+            out(&clone, &["config", "branch.feat/x.base"]).await,
+            "git_failed"
+        );
+
+        let (ws, _) = made(&ctx, on("origin/feat/loin", true)).await.unwrap();
+        assert!(ws.preserve_branch);
+        let upstream = ["rev-parse", "--abbrev-ref", "feat/loin@{upstream}"];
+        assert_eq!(
+            out(Path::new(&ws.path), &upstream).await,
+            "origin/feat/loin"
+        );
+
+        let before = traces(&ctx, &clone, dir.path()).await;
+        for (branch, existing) in [
+            ("feat/x", true),
+            ("origin/feat/loin", true),
+            ("feat/x", false),
+        ] {
+            let e = made(&ctx, on(branch, existing)).await.unwrap_err();
+            assert_eq!(e.code, "branch_exists", "{branch} {existing}");
+        }
+        assert_eq!(traces(&ctx, &clone, dir.path()).await, before);
+        // Neuve et libre : le nom donné, sans préfixe.
+        let (ws, _) = made(&ctx, on("neuve", false)).await.unwrap();
+        assert!(!ws.preserve_branch);
+        assert_eq!(
+            out(Path::new(&ws.path), &["branch", "--show-current"]).await,
+            "neuve"
+        );
+    }
+
+    /// Fichier pas encore approuvé, aucune décision : refus immédiat, aucune opération, aucun git.
+    #[tokio::test]
+    async fn setup_decision_required_before_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        std::fs::write(repo.join("orca.yaml"), "scripts:\n  setup: echo A\n").unwrap();
+        let before = traces(&ctx, &repo, dir.path()).await;
+        for setup in ["", "run"] {
+            let req = v1::WorkspaceCreate {
+                setup: setup.into(),
+                ..request("x")
+            };
+            let e = begin(&ctx, req).await.unwrap_err();
+            assert_eq!(e.code, "setup_decision_required");
+        }
+        let odd = v1::WorkspaceCreate {
+            setup: "oui".into(),
+            ..request("x")
+        };
+        assert_eq!(begin(&ctx, odd).await.unwrap_err().code, "invalid_argument");
+        assert!(ctx.projects.operations.list().is_empty());
+        assert_eq!(traces(&ctx, &repo, dir.path()).await, before);
+        // Sauté : rien à approuver.
+        let req = v1::WorkspaceCreate {
+            setup: "skip".into(),
+            ..request("x")
+        };
+        let (_, result) = made(&ctx, req).await.unwrap();
+        assert!(result.setup_skipped.is_empty() && result.warnings.is_empty());
+    }
+
+    /// Script approuvé sur `main`, autre script dans la base : rien ne tourne et rien n'est retenu, même
+    /// « toujours pour ce projet ».
+    #[tokio::test]
+    async fn changed_setup_in_branch_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let file = repo.join("orca.yaml");
+        std::fs::write(&file, "scripts:\n  setup: echo B\n").unwrap();
+        sh_git(&repo, &["add", "orca.yaml"]);
+        sh_git(&repo, &["commit", "-q", "-m", "B"]);
+        // Arbre du checkout principal modifié : c'est lui que l'app a montré.
+        std::fs::write(&file, "scripts:\n  setup: echo A\n").unwrap();
+        let shown = v1::WorkspaceCreatePreview {
+            workspace_id: String::new(),
+            ..asked("x", "", false)
+        };
+        let v1::response::Result::CreatePreview(shown) = preview(&ctx, shown).await.unwrap() else {
+            panic!("aperçu attendu");
+        };
+        let hash = shown.setup.unwrap().hash;
+        let req = |setup: &str| v1::WorkspaceCreate {
+            setup: setup.into(),
+            approved_setup_hash: hash.clone(),
+            always_trust: true,
+            ..request("x")
+        };
+        for setup in ["", "run"] {
+            let (ws, result) = made(&ctx, req(setup)).await.unwrap();
+            assert_eq!(result.setup_skipped, "setup_trust_mismatch");
+            assert_eq!(
+                (ws.setup_state, ws.setup_terminal_id),
+                (String::new(), None)
+            );
+        }
+        let db = ctx.projects.db();
+        assert!(
+            db.trust_hashes("c", "orca.yaml", "setup")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(db.checkouts().unwrap()[0].always_trusted_at, None);
+    }
+
+    /// Setup d'un espace déjà là : lu dans son worktree, pas dans le checkout principal.
+    #[tokio::test]
+    async fn preview_reads_the_setup_of_a_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        std::fs::write(repo.join("orca.yaml"), "scripts:\n  setup: echo A\n").unwrap();
+        let there = dir.path().join("w");
+        sh_git(&repo, &["worktree", "add", "-q", there.to_str().unwrap()]);
+        std::fs::write(there.join("orca.yaml"), "scripts:\n  setup: echo B\n").unwrap();
+        workspace(&ctx.projects, "w", &there, "worktree", None);
+        let show = async |id: &str| {
+            let req = v1::WorkspaceCreatePreview {
+                workspace_id: id.into(),
+                ..Default::default()
+            };
+            match preview(&ctx, req).await? {
+                v1::response::Result::CreatePreview(p) => Ok::<_, v1::Error>(p),
+                other => panic!("{other:?}"),
+            }
+        };
+        let shown = show("w").await.unwrap();
+        assert_eq!(shown.setup.as_ref().unwrap().script, "echo B");
+        assert_eq!((shown.name, shown.path), (String::new(), String::new()));
+        assert_eq!(show("?").await.unwrap_err().code, "unknown_workspace");
+        std::fs::remove_dir_all(&there).unwrap();
+        assert_eq!(show("w").await.unwrap_err().code, "not_found");
+    }
+
+    /// Échec : gardé dans la liste avec la demande, et rien d'autre. Un dossier déjà là, au chemin que
+    /// l'espace aurait pris, est intact.
+    #[tokio::test]
+    async fn failed_operation_listed_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let mine = dir.path().join("wt").join("repo").join("x");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("moi"), "x").unwrap();
+        let before = traces(&ctx, &repo, dir.path()).await;
+        let req = v1::WorkspaceCreate {
+            base_ref: "gone".into(),
+            ..request("x")
+        };
+        let e = made(&ctx, req.clone()).await.unwrap_err();
+        assert_eq!(e.code, "invalid_argument");
+        let list = ctx.projects.operations.list();
+        assert_eq!(list[0].retry, Some(req));
+        assert_eq!(list[0].error, Some(e));
+
+        // Git échoue après le choix du dossier : le nôtre est retiré, avec sa branche.
+        let hold = repo.join(".git").join("worktrees");
+        std::fs::write(&hold, "").unwrap();
+        assert_eq!(
+            made(&ctx, request("x")).await.unwrap_err().code,
+            "git_failed"
+        );
+        std::fs::remove_file(&hold).unwrap();
+        assert_eq!(traces(&ctx, &repo, dir.path()).await, before);
+        assert!(mine.join("moi").exists());
+        // Course entre le choix du nom et la création : jamais pris pour le nôtre.
+        assert_eq!(claim_dir(&mine).unwrap(), None);
+        assert!(claim_dir(&mine.with_file_name("y")).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn folder_project_adds_folder_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(&project(dir.path(), "folder", dir.path()), dir.path());
+        workspace(&ctx.projects, "root", dir.path(), "folder", Some("Racine"));
+        let (ws, _) = made(&ctx, request("Notes")).await.unwrap();
+        assert_ne!(ws.id, "root");
+        assert_eq!(ws.path, dir.path().display().to_string());
+        assert_eq!(
+            (
+                ws.kind.as_str(),
+                ws.origin.as_str(),
+                ws.display_name.as_deref()
+            ),
+            ("folder", "nyris", Some("Notes"))
+        );
+        assert_eq!(ctx.projects.db().workspaces().unwrap().len(), 2);
+    }
+
+    /// Ligne écrite par la veille avant la nôtre : adoptée, une seule carte.
+    #[tokio::test]
+    async fn create_adopts_row_inserted_by_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = project(dir.path(), "git", dir.path());
+        workspace(&projects, "veille", &dir.path().join("w"), "worktree", None);
+        let db = projects.db();
+        let mut seen = db.workspaces().unwrap().remove(0);
+        seen.origin = "external".into();
+        db.workspace_upsert(&seen).unwrap();
+        let checkout = db.checkouts().unwrap().remove(0);
+        let row = WorkspaceRow {
+            path: seen.path.clone(),
+            kind: "worktree".into(),
+            ..new_row(&request("w"), &checkout)
+        };
+        let id = write_metadata(&db, row.clone()).unwrap();
+        assert_eq!(id, "veille");
+        let rows = db.workspaces().unwrap();
+        assert_eq!((rows.len(), rows[0].origin.as_str()), (1, "nyris"));
+        assert_eq!(rows[0].instance_id, row.instance_id);
+    }
+
+    /// Annulée pendant `git worktree add`, à moitié fait et verrouillé : git et son enfant meurent, puis
+    /// dossier, branche, inscription et ligne de la veille disparaissent. Un dossier d'avant reste.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_during_add_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let root = dir.path().join("wt").join("repo");
+        std::fs::create_dir_all(root.join("x")).unwrap();
+        std::fs::write(root.join("x").join("moi"), "x").unwrap();
+        let before = traces(&ctx, &repo, dir.path()).await;
+        let bin = dir.path().join("bin");
+        let path = crate::projects::test_git::stuck_worktree_add(&bin);
+        let mut env = isolated_env(dir.path());
+        env.push(("PATH".into(), path));
+        git::set_env(env);
+
+        let mut events = ctx.projects.events();
+        let op = begin(&ctx, request("x")).await.unwrap();
+        let pid = bin.join("pid");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !pid.exists() {
+            assert!(std::time::Instant::now() < deadline, "git jamais lancé");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(root.join("x-2").join("moitie").exists());
+        workspace(&ctx.projects, "veille", &root.join("x-2"), "worktree", None);
+        assert_ne!(traces(&ctx, &repo, dir.path()).await, before);
+        operations::cancel(&ctx.projects, &op).unwrap();
+        assert_eq!(ended(&mut events).await.1.unwrap_err().code, "cancelled");
+        assert_eq!(traces(&ctx, &repo, dir.path()).await, before);
+        assert!(root.join("x").join("moi").exists());
+        let child: i32 = std::fs::read_to_string(&pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: `kill(pid, 0)` ne fait que tester l'existence d'un processus lancé par ce test.
+        while unsafe { libc::kill(child, 0) } == 0 {
+            assert!(std::time::Instant::now() < deadline, "enfant vivant");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Dossier d'un autre mis à la place du nôtre pendant la création : jamais retiré, vide ou non.
+    #[tokio::test]
+    async fn undo_spares_a_folder_put_in_place_of_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_repo, ctx) = bench(dir.path());
+        let checkout = ctx.projects.db().checkouts().unwrap().remove(0);
+        for (name, added) in [("a", true), ("b", false)] {
+            let path = dir.path().join("wt").join(name);
+            let id = claim_dir(&path).unwrap().unwrap();
+            // Gardé à côté : supprimé, son numéro pourrait resservir.
+            std::fs::rename(&path, path.with_extension("nôtre")).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            if added {
+                std::fs::write(path.join("moi"), "x").unwrap();
+            }
+            let made = Made {
+                key: path_key(&path),
+                path: path.clone(),
+                dir: id,
+                added,
+                branch: None,
+                known: HashSet::new(),
+            };
+            undo(&ctx, &checkout, made).await;
+            assert!(
+                path.exists() && path.join("moi").exists() == added,
+                "{name}"
+            );
+        }
+    }
+
+    /// Branche du même nom créée par un autre juste avant git : l'échec ne la supprime pas.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn branch_of_someone_else_survives_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let race = "'REAL' branch tester/x main\nexec 'REAL' worktree add \"$@\"";
+        let path = crate::projects::test_git::fake_worktree_add(&dir.path().join("bin"), race);
+        let mut env = isolated_env(dir.path());
+        env.push(("PATH".into(), path));
+        git::set_env(env);
+        assert_eq!(
+            made(&ctx, request("x")).await.unwrap_err().code,
+            "git_failed"
+        );
+        assert!(
+            bases::commit(&repo, "refs/heads/tester/x")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(!dir.path().join("wt").join("repo").join("x").exists());
+    }
+
+    /// `post-checkout` en échec : git sort en erreur, le worktree est complet ; gardé, avec un avertissement.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failing_checkout_hook_is_a_warning() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let hooks = repo.join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (ws, result) = made(&ctx, request("x")).await.unwrap();
+        assert_eq!(result.warnings, ["checkout_hook_failed"]);
+        assert!(Path::new(&ws.path).join(".git").exists());
     }
 }

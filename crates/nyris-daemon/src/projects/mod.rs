@@ -47,6 +47,19 @@ pub(crate) struct GitFacts {
     pub prunable: bool,
 }
 
+impl From<&git::WorktreeEntry> for GitFacts {
+    fn from(e: &git::WorktreeEntry) -> GitFacts {
+        let branch = e.branch.as_deref().unwrap_or_default();
+        GitFacts {
+            branch: branch.strip_prefix("refs/heads/").unwrap_or(branch).into(),
+            head: e.head.clone(),
+            detached: e.detached,
+            locked: e.locked,
+            prunable: e.prunable,
+        }
+    }
+}
+
 /// État des projets du démon, partagé par les connexions.
 pub(crate) struct Projects {
     db: Arc<Mutex<Db>>,
@@ -89,7 +102,12 @@ impl Projects {
     /// Révision suivante, diffusée par `ProjectsChanged`.
     pub(crate) fn changed(&self) {
         let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
-        let kind = v1::event::Kind::ProjectsChanged(v1::ProjectsChanged { revision });
+        self.publish(v1::event::Kind::ProjectsChanged(v1::ProjectsChanged {
+            revision,
+        }));
+    }
+
+    pub(crate) fn publish(&self, kind: v1::event::Kind) {
         let _ = self.events.send(v1::Event { kind: Some(kind) });
     }
 

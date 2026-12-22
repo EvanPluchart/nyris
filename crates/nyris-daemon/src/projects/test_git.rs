@@ -77,3 +77,38 @@ pub(crate) fn sh_git(dir: &Path, args: &[&str]) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Pose dans `bin` un `git` dont `worktree add` est `body` (`REAL` : le vrai git, `BIN` : `bin`, `$@` : ce
+/// qui suit `worktree add`). Toute autre commande va au vrai git. Rend le `PATH` à employer.
+#[cfg(unix)]
+#[allow(dead_code)] // Les tests de l'app incluent ce fichier sans elle.
+pub(crate) fn fake_worktree_add(bin: &Path, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let out = Command::new("sh").args(["-c", "command -v git"]).output();
+    let real = String::from_utf8(out.expect("lancer sh").stdout).expect("chemin de git");
+    let bin = bin.to_str().expect("dossier en UTF-8");
+    let text = format!(
+        "#!/bin/sh\nif [ \"$1 $2\" != \"worktree add\" ]; then exec 'REAL' \"$@\"; fi\nshift 2\n{body}\n"
+    );
+    let text = text.replace("REAL", real.trim()).replace("BIN", bin);
+    std::fs::create_dir_all(bin).expect("créer le dossier du faux git");
+    let git = Path::new(bin).join("git");
+    std::fs::write(&git, text).expect("écrire le faux git");
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).expect("droits");
+    format!("{bin}:{}", std::env::var("PATH").expect("PATH"))
+}
+
+/// `git` qui s'arrête au milieu de `worktree add`, comme pendant une longue extraction : branche créée,
+/// inscription verrouillée, dossier entamé sans `.git`, un enfant en cours. Il écrit alors le PID de
+/// l'enfant dans `<bin>/pid`.
+#[cfg(unix)]
+#[allow(dead_code)] // Idem.
+pub(crate) fn stuck_worktree_add(bin: &Path) -> String {
+    let body = r#"'REAL' worktree add --lock --no-checkout "$@" || exit 1
+for a; do case $a in /*) rm "$a/.git"; echo x > "$a/moitie"; break;; esac; done
+sleep 60 &
+echo $! > 'BIN/pid.tmp'
+mv 'BIN/pid.tmp' 'BIN/pid'
+wait"#;
+    fake_worktree_add(bin, body)
+}

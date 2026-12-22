@@ -4,6 +4,7 @@
 //! écrit pour Nyris.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +34,14 @@ pub(crate) struct Branch {
     pub remote: bool,
     /// Le distant est configuré (faux : distant retiré dont les références restent, ou branche locale).
     configured: bool,
+}
+
+impl Branch {
+    /// Nom complet, que git ne confond pas avec une étiquette ou une branche de même nom court.
+    fn full(&self) -> String {
+        let kind = if self.remote { "remotes" } else { "heads" };
+        format!("refs/{kind}/{}", self.name)
+    }
 }
 
 /// Distants qui ont une URL. Pas `git remote` : il invente `origin` dès qu'un `remote.origin.prune` est
@@ -154,16 +163,21 @@ async fn detect_now(root: &Path) -> Result<String, v1::Error> {
     Ok(String::new())
 }
 
-/// `rev` désigne un commit de `root`. Jamais lu comme une option, ni comme une exclusion (`^main`).
+/// `rev` désigne un commit de `root`.
 async fn is_commit(root: &Path, rev: &str) -> Result<bool, v1::Error> {
+    Ok(commit(root, rev).await?.is_some())
+}
+
+/// Commit de `root` que désigne `rev`. Jamais lu comme une option, ni comme une exclusion (`^main`).
+pub(crate) async fn commit(root: &Path, rev: &str) -> Result<Option<String>, v1::Error> {
     if rev.starts_with(['-', '^']) {
-        return Ok(false);
+        return Ok(None);
     }
     let rev = format!("{rev}^{{commit}}");
     let args = ["rev-parse", "--verify", "--quiet", &rev];
     match git::git(root, &args, &[], Mode::Read).await {
-        Ok(_) => Ok(true),
-        Err(e) if e.code == "git_failed" => Ok(false),
+        Ok(sha) => Ok(Some(sha.trim_end().to_owned())),
+        Err(e) if e.code == "git_failed" => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -190,10 +204,156 @@ pub(crate) async fn resolve(
     {
         return Ok(base.into());
     }
-    match detect(root).await {
-        base if base.is_empty() => Err(err("invalid_argument", "no default base branch found")),
-        base => Ok(base),
+    let mut base = detect(root).await;
+    // Gardée 5 min : la branche a pu être supprimée depuis.
+    if !base.is_empty()
+        && !is_commit(root, &format!("refs/remotes/{base}")).await?
+        && !is_commit(root, &format!("refs/heads/{base}")).await?
+    {
+        lock(&DETECTED).remove(root);
+        base = detect(root).await;
     }
+    match base.is_empty() {
+        true => Err(err("invalid_argument", "no default base branch found")),
+        false => Ok(base),
+    }
+}
+
+/// Base fixée : elle désigne la même chose demain, et git la lit sans ambiguïté.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Base {
+    /// À ranger et à montrer : nom court d'une branche (`main`, `origin/main`), nom complet d'une étiquette
+    /// ou d'une branche au nom ambigu, sinon SHA. `pin` le relit en la même base.
+    pub name: String,
+    /// À donner à git : nom complet, ou SHA.
+    pub rev: String,
+    /// `(distant, branche)` d'une branche d'un distant configuré.
+    pub remote: Option<(String, String)>,
+}
+
+/// Fixe `base`, ce que `resolve` rend. Une branche passe avant une étiquette de même nom, et celle d'un
+/// distant avant une locale (`origin/main`). `HEAD`, `@{-1}` : la branche désignée ; `main~1` : le SHA.
+/// Inconnue : `invalid_argument`.
+pub(crate) async fn pin(root: &Path, base: &str) -> Result<Base, v1::Error> {
+    let base = base.trim();
+    let branches = branches(root, "--sort=refname").await?;
+    let named = |name: &str| {
+        let same = branches.iter().filter(|b| b.name == name);
+        same.max_by_key(|b| b.configured)
+    };
+    let mut found = named(base);
+    let mut full = String::new();
+    let mut sha = None;
+    if found.is_none() {
+        // Refuse aussi `-x` et `^x`, avant de le donner à `rev-parse`.
+        sha = commit(root, base).await?;
+        if sha.is_none() {
+            return Err(err("invalid_argument", format!("unknown base {base:?}")));
+        }
+        let args = ["rev-parse", "--symbolic-full-name", base];
+        // Nom ambigu : git échoue, le SHA reste.
+        if let Ok(out) = git::git(root, &args, &[], Mode::Read).await {
+            full = out.trim_end().to_owned();
+        }
+        found = branches.iter().find(|b| b.full() == full);
+    }
+    Ok(match found {
+        Some(b) => {
+            let short = named(&b.name).is_some_and(|n| n.remote == b.remote);
+            let remote = b.name.strip_suffix(&b.branch);
+            let remote = remote.and_then(|r| r.strip_suffix('/'));
+            Base {
+                name: if short { b.name.clone() } else { b.full() },
+                rev: b.full(),
+                remote: remote
+                    .filter(|_| b.configured)
+                    .map(|r| (r.to_owned(), b.branch.clone())),
+            }
+        }
+        None if full.starts_with("refs/tags/") => Base {
+            name: full.clone(),
+            rev: full,
+            remote: None,
+        },
+        None => {
+            let sha = sha.unwrap_or_default();
+            Base {
+                name: sha.clone(),
+                rev: sha,
+                remote: None,
+            }
+        }
+    })
+}
+
+/// Récupère la branche distante de `base` ; rien si elle n'en est pas une. Sans délai (spec §5.3) : lâcher
+/// le futur l'annule. Échec : le message de git, `base` reste ce qu'elle était.
+pub(crate) async fn fetch_base(root: &Path, base: &Base) -> Result<(), String> {
+    let Some((remote, branch)) = &base.remote else {
+        return Ok(());
+    };
+    // Nom complet : une étiquette du distant porte peut-être le même nom.
+    let branch = format!("refs/heads/{branch}");
+    let operands = [OsStr::new(remote), OsStr::new(&branch)];
+    git::git(root, &["fetch", "--quiet"], &operands, Mode::Long)
+        .await
+        .map(drop)
+        .map_err(|e| e.message)
+}
+
+/// Sort de la branche locale d'une base distante.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Refresh {
+    Updated,
+    SkippedDirtyWorktree,
+    SkippedNotFastForward,
+    SkippedError,
+}
+
+/// Avance la branche locale `<b>` jusqu'à la base `<distant>/<b>`, en avance rapide seulement ; `None` :
+/// rien à avancer (base locale, pas de branche `<b>`, déjà à jour). Extraite quelque part, elle avance
+/// avec son arbre, s'il n'a pas de fichier suivi modifié. Ne pas lâcher ce futur : git serait coupé au
+/// milieu de l'arbre de l'utilisateur.
+pub(crate) async fn refresh(root: &Path, base: &Base) -> Option<Refresh> {
+    let (_, branch) = base.remote.as_ref()?;
+    let result = advance(root, &format!("refs/heads/{branch}"), &base.rev).await;
+    result.unwrap_or_else(|e| {
+        tracing::warn!(branch, code = %e.code, "branche locale non avancée : {}", e.message);
+        Some(Refresh::SkippedError)
+    })
+}
+
+async fn advance(root: &Path, local: &str, to: &str) -> Result<Option<Refresh>, v1::Error> {
+    let Some(old) = commit(root, local).await? else {
+        return Ok(None);
+    };
+    let new = commit(root, to).await?;
+    let new = new.ok_or_else(|| err("not_found", format!("{to} is gone")))?;
+    if old == new {
+        return Ok(None);
+    }
+    let ancestor = ["merge-base", "--is-ancestor", &old, &new];
+    match git::git(root, &ancestor, &[], Mode::Read).await {
+        Ok(_) => {}
+        Err(e) if e.code == "git_failed" => return Ok(Some(Refresh::SkippedNotFastForward)),
+        Err(e) => return Err(e),
+    }
+    let list = git::worktrees(root).await?;
+    let Some(owner) = list.iter().find(|w| w.branch.as_deref() == Some(local)) else {
+        // `old` : une branche avancée entre-temps n'est pas écrasée.
+        let args = ["update-ref", local, &new, &old];
+        git::git(root, &args, &[], Mode::Write).await?;
+        return Ok(Some(Refresh::Updated));
+    };
+    let args = ["status", "--porcelain", "--untracked-files=no"];
+    let status = git::git(&owner.path, &args, &[], Mode::Read).await?;
+    if !status.is_empty() {
+        return Ok(Some(Refresh::SkippedDirtyWorktree));
+    }
+    // Sans délai : tué à mi-chemin, il laisserait l'arbre à moitié avancé.
+    let args = ["merge", "--ff-only", "--quiet", &new];
+    git::git(&owner.path, &args, &[], Mode::Long).await?;
+    Ok(Some(Refresh::Updated))
 }
 
 /// Branche existante choisie pour un espace.
@@ -202,7 +362,6 @@ pub(crate) struct ExistingBranch {
     /// Branche locale à extraire, ou à créer si `track` est donné. Ne commence jamais par `-`.
     pub branch: String,
     /// `refs/remotes/<distant>/<b>` à suivre : la branche locale n'existe pas encore.
-    #[allow(dead_code)] // ponytail: lu par la tâche 5
     pub track: Option<String>,
 }
 
@@ -490,5 +649,154 @@ mod tests {
         sh_git(&clone, &["branch", "origin/feat/x"]);
         let local = get("origin/feat/x").await.unwrap();
         assert_eq!(local, found("origin/feat/x", None));
+    }
+
+    /// Chaque forme de base devient un nom stable et un nom complet (ou un SHA) pour git ; relue, la même.
+    #[tokio::test]
+    async fn pin_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        sh_git(&origin, &["branch", "feat/x"]);
+        let clone = clone(dir.path(), "clone");
+        for args in [
+            &["commit", "-q", "--allow-empty", "-m", "deux"][..],
+            &["tag", "v1"],
+            // Branche locale du nom d'une distante.
+            &["branch", "origin/feat/x"],
+            &["config", "remote.team/up.url", "../repo"],
+            &["update-ref", "refs/remotes/team/up/z", "HEAD"],
+            &["update-ref", "refs/remotes/vieux/z", "HEAD"],
+            &["checkout", "-q", "-b", "avant"],
+            &["checkout", "-q", "-b", "ici"],
+            // Étiquette du nom d'une branche.
+            &["tag", "main", "HEAD~1"],
+        ] {
+            sh_git(&clone, args);
+        }
+        let head = commit(&clone, "HEAD").await.unwrap().unwrap();
+        let parent = commit(&clone, "HEAD~1").await.unwrap().unwrap();
+        let x = "refs/remotes/origin/feat/x";
+        for (base, name, rev, remote) in [
+            ("main", "main", "refs/heads/main", None),
+            ("v1", "refs/tags/v1", "refs/tags/v1", None),
+            ("HEAD", "ici", "refs/heads/ici", None),
+            ("@{-1}", "avant", "refs/heads/avant", None),
+            ("ici~1", &parent, &parent, None),
+            (&head[..12], &head, &head, None),
+            (
+                " origin/feat/x ",
+                "origin/feat/x",
+                x,
+                Some(("origin", "feat/x")),
+            ),
+            (x, "origin/feat/x", x, Some(("origin", "feat/x"))),
+            (
+                "refs/heads/origin/feat/x",
+                "refs/heads/origin/feat/x",
+                "refs/heads/origin/feat/x",
+                None,
+            ),
+            // Distant dont le nom a un `/` ; distant retiré : rien à récupérer.
+            (
+                "team/up/z",
+                "team/up/z",
+                "refs/remotes/team/up/z",
+                Some(("team/up", "z")),
+            ),
+            ("vieux/z", "vieux/z", "refs/remotes/vieux/z", None),
+        ] {
+            let pinned = pin(&clone, base).await.unwrap();
+            let want = Base {
+                name: name.into(),
+                rev: rev.into(),
+                remote: remote.map(|(r, b)| (r.into(), b.into())),
+            };
+            assert_eq!(pinned, want, "{base}");
+            assert_eq!(
+                pin(&clone, &pinned.name).await.unwrap(),
+                want,
+                "{base}, relue"
+            );
+        }
+        for bad in ["", "gone", "-q", "^main", "--all"] {
+            let e = pin(&clone, bad).await.unwrap_err();
+            assert_eq!(e.code, "invalid_argument", "{bad:?}");
+        }
+        sh_git(&clone, &["checkout", "-q", "--detach"]);
+        assert_eq!(pin(&clone, "HEAD").await.unwrap().rev, head);
+    }
+
+    /// Base gardée dont la branche a disparu : cherchée de nouveau.
+    #[tokio::test]
+    async fn stale_cached_base_is_detected_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        assert_eq!(resolve(&repo, "", None).await.unwrap(), "main");
+        sh_git(&repo, &["branch", "-m", "main", "master"]);
+        assert_eq!(resolve(&repo, "", None).await.unwrap(), "master");
+    }
+
+    #[tokio::test]
+    async fn refresh_statuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let push = |file: &str| {
+            std::fs::write(origin.join(file), file).unwrap();
+            sh_git(&origin, &["add", file]);
+            sh_git(&origin, &["commit", "-q", "-m", file]);
+        };
+        push("a");
+        let clone = clone(dir.path(), "clone");
+        let base = pin(&clone, "origin/main").await.unwrap();
+        let next = async || {
+            fetch_base(&clone, &base).await.unwrap();
+            refresh(&clone, &base).await
+        };
+        let at = async |rev: &str| commit(&clone, rev).await.unwrap().unwrap();
+        assert_eq!(next().await, None);
+
+        // Extraite : l'arbre avance avec elle, fichier non suivi compris.
+        push("b");
+        std::fs::write(clone.join("note"), "").unwrap();
+        assert_eq!(next().await, Some(Refresh::Updated));
+        assert!(clone.join("b").exists());
+        // Fichier suivi modifié : intact.
+        push("c");
+        std::fs::write(clone.join("a"), "à moi").unwrap();
+        let before = at("main").await;
+        assert_eq!(next().await, Some(Refresh::SkippedDirtyWorktree));
+        assert_eq!(at("main").await, before);
+        assert_eq!(std::fs::read_to_string(clone.join("a")).unwrap(), "à moi");
+        // Extraite nulle part.
+        sh_git(&clone, &["checkout", "-q", "-b", "autre"]);
+        assert_eq!(next().await, Some(Refresh::Updated));
+        assert_eq!(at("main").await, at("origin/main").await);
+        // Divergence : la branche locale garde son commit.
+        push("d");
+        let args = ["commit-tree", "-p", "main", "-m", "local", "main^{tree}"];
+        let local = git::git(&clone, &args, &[], Mode::Write).await.unwrap();
+        sh_git(&clone, &["branch", "-f", "main", local.trim()]);
+        assert_eq!(next().await, Some(Refresh::SkippedNotFastForward));
+        assert_eq!(at("main").await, local.trim());
+
+        // Distant injoignable : le message de git, et la référence d'avant ; jamais récupéré : `SkippedError`.
+        sh_git(&clone, &["config", "remote.origin.url", "../absent"]);
+        let seen = at("origin/main").await;
+        assert!(fetch_base(&clone, &base).await.is_err());
+        assert_eq!(at("origin/main").await, seen);
+        let never = Base {
+            rev: "refs/remotes/loin/main".into(),
+            remote: Some(("loin".into(), "main".into())),
+            ..base.clone()
+        };
+        assert!(fetch_base(&clone, &never).await.is_err());
+        assert_eq!(refresh(&clone, &never).await, Some(Refresh::SkippedError));
+        // Base locale : ni récupérée, ni avancée.
+        let main = pin(&clone, "main").await.unwrap();
+        fetch_base(&clone, &main).await.unwrap();
+        assert_eq!(refresh(&clone, &main).await, None);
     }
 }

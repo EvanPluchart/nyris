@@ -164,7 +164,10 @@ fn unknown(workspace_id: &str) -> v1::Error {
 
 /// L'espace et son emplacement. Projet dossier, espace d'un groupe : `invalid_argument` ; worktree
 /// disparu : `not_found`. Avant tout appel à git (un dossier parent peut être un dépôt).
-fn target(ctx: &OpCtx, workspace_id: &str) -> Result<(WorkspaceRow, CheckoutRow), v1::Error> {
+pub(crate) fn target(
+    ctx: &OpCtx,
+    workspace_id: &str,
+) -> Result<(WorkspaceRow, CheckoutRow), v1::Error> {
     let db = ctx.projects.db();
     let ws = db.workspace(workspace_id).map_err(db_err)?;
     let ws = ws.ok_or_else(|| unknown(workspace_id))?;
@@ -357,11 +360,8 @@ pub(crate) async fn setup_run(
 ) -> Result<v1::response::Result, v1::Error> {
     let (ws, checkout) = target(ctx, &req.workspace_id)?;
     let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
-    let root = PathBuf::from(&ws.path);
-    let setup = tokio::task::spawn_blocking(move || Setup::read(&root, &hooks))
-        .await
-        .map_err(|e| err("db", format!("lecture interrompue : {e}")))?;
-    let script = setup.approve(&ctx.projects.db(), &checkout.id, &req.approved_hash)?;
+    let setup = Setup::load(Path::new(&ws.path), hooks).await?;
+    let script = setup.approve(&ctx.projects.db(), &checkout.id, &req.approved_hash, false)?;
     start_setup(ctx, &ws, &script).await?;
     Ok(v1::response::Result::Ok(v1::Empty {}))
 }
@@ -558,7 +558,7 @@ mod tests {
             ..Default::default()
         };
         Setup::read(Path::new("/nulle-part"), &hooks)
-            .approve(&ctx.projects.db(), "c", "")
+            .approve(&ctx.projects.db(), "c", "", false)
             .unwrap()
     }
 

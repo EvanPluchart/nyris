@@ -827,7 +827,7 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ImportOrca(req)) => import_orca(&state, req)
             .await
             .map_or_else(Error, response::Result::OrcaImportReport),
-        Some(Method::OperationCancel(c)) => ok(state.projects.operations.cancel(&c.op_id)),
+        Some(Method::OperationCancel(c)) => ok(operations::cancel(&state.projects, &c.op_id)),
         Some(Method::WorkspaceCreate(r)) => op(create::start(&state.op_ctx(), r).await),
         Some(Method::WorkspaceCreatePreview(r)) => op(create::preview(&state.op_ctx(), r).await),
         Some(Method::RefSearch(r)) => op(bases::search(&state.op_ctx(), r).await),
@@ -1432,7 +1432,7 @@ mod tests {
             .unwrap();
             let want = match id {
                 33 => "not_found",
-                35 | 36 | 41 | 42 | 43 => "unknown_project",
+                34..=36 | 41..=43 => "unknown_project",
                 44 => "unknown_workspace",
                 _ => "unknown_method",
             };
@@ -1452,6 +1452,37 @@ mod tests {
             answer(&mut client, 99).await,
             response::Result::Status(_)
         ));
+    }
+
+    /// Progression et fin d'une opération : seulement au client qui annonce les worktrees.
+    #[tokio::test]
+    async fn operation_events_need_worktree_cap() {
+        use nyris_protocol::{CAP_PROJECT, CAP_WORKTREE};
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (mut old, _, _old_phase) = accepted(&state, &[CAP_PROJECT]).await;
+        let (mut new, _, _new_phase) = accepted(&state, &[CAP_PROJECT, CAP_WORKTREE]).await;
+        let op = projects::operations::start(&state.projects, v1::Operation::default()).unwrap();
+        op.progress("Création", None, "");
+        op.done(Ok(v1::OperationResult::default()));
+        for (client, want) in [(&mut old, [0, 0]), (&mut new, [1, 1])] {
+            let (mut seen, mut changes) = ([0, 0], 0);
+            // Début et fin : la seconde annonce suit `OperationDone`.
+            while changes < 2 {
+                match read_frame::<_, Envelope>(client).await.unwrap() {
+                    Some(Envelope {
+                        kind: Some(Kind::Event(event)),
+                    }) => match event.kind {
+                        Some(v1::event::Kind::OperationProgress(_)) => seen[0] += 1,
+                        Some(v1::event::Kind::OperationDone(_)) => seen[1] += 1,
+                        Some(v1::event::Kind::ProjectsChanged(_)) => changes += 1,
+                        _ => {}
+                    },
+                    other => panic!("évènement attendu : {other:?}"),
+                }
+            }
+            assert_eq!(seen, want);
+        }
     }
 
     #[test]
