@@ -175,7 +175,7 @@ fn space(shell: &Shell, window: &Window, cx: &App) -> Option<v1::Workspace> {
 }
 
 /// Le projet visé, ou celui de l'espace visé.
-fn project(shell: &Shell, window: &Window, cx: &App) -> Option<v1::Project> {
+pub(crate) fn project(shell: &Shell, window: &Window, cx: &App) -> Option<v1::Project> {
     match target(shell, window, cx)? {
         Target::Project(p) => Some(*p),
         Target::Space(ws) => {

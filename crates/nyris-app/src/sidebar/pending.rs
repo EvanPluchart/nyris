@@ -1,0 +1,413 @@
+//! Lignes en attente de la barre (J3c) : une par opération de `ProjectSnapshot.operations` en cours
+//! ou finie en erreur, en tête de son projet (C26). Une création dont le projet n'a pas d'en-tête
+//! déplié (regroupement par statut, projet replié, masqué ou filtré) et un clonage (sans projet)
+//! vont en tête de la racine, sous « Hors projet ». Une suppression n'a pas de ligne : elle se lit
+//! sur la carte de l'espace (tâche 11).
+
+use gpui::{AnyElement, Context, Div, SharedString, Stateful, Window, div, prelude::*, px};
+use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, v_flex};
+use nyris_protocol::v1;
+
+use super::card::Dot;
+use super::plan::{Plan, Row};
+use super::view::{SidebarEvent, SidebarView};
+use super::{call, new_workspace, project_conn};
+use crate::menus::show_toast;
+use crate::shell::Shell;
+
+/// Bouton d'une ligne en attente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Cancel,
+    Retry,
+    Close,
+}
+
+/// Ce qu'un bouton demande au démon.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PendingAction {
+    /// `operation_cancel` : annule l'opération en cours, ou ferme celle en échec.
+    Cancel(String),
+    /// Relance la création, puis ferme l'ancienne.
+    Retry(v1::WorkspaceCreate, String),
+    /// Bouton sans effet dans cet état (Réessayer sans requête à relancer).
+    Nothing,
+}
+
+/// Lignes des opérations montrées, dans l'ordre du démon (profondeur 0).
+pub fn pending_rows(ops: &[v1::Operation]) -> Vec<Row> {
+    ops.iter()
+        .filter(|op| op.kind != "delete")
+        .map(|op| Row::Pending {
+            op_id: op.op_id.clone(),
+            project_id: op.project_id.clone(),
+            label: op.label.clone(),
+            phase: op.phase.clone(),
+            percent: op.percent,
+            error: op.error.clone(),
+            depth: 0,
+        })
+        .collect()
+}
+
+/// Pose les lignes en attente dans `plan` (passe après `plan()`, C26).
+pub fn insert(plan: &mut Plan, ops: &[v1::Operation]) {
+    // À l'envers : chaque ligne posée au même endroit passe devant la suivante du démon.
+    for mut row in pending_rows(ops).into_iter().rev() {
+        let Row::Pending {
+            project_id, depth, ..
+        } = &mut row
+        else {
+            continue;
+        };
+        let header = format!("project:{project_id}");
+        let under = plan
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Header { key, collapsed: false, .. } if *key == header));
+        let at = match under {
+            Some(i) => {
+                if let Row::Header { depth: d, .. } = plan.rows[i] {
+                    *depth = d + 1;
+                }
+                i + 1
+            }
+            None => usize::from(plan.rows.first() == Some(&Row::OutOfProject)),
+        };
+        plan.rows.insert(at, row);
+    }
+}
+
+/// Ligne du golden : `PENDING <op> "<libellé>" <phase>[ <n>%][ error=<code>]`.
+#[cfg(test)]
+pub(crate) fn dump(row: &Row) -> String {
+    let Row::Pending {
+        op_id,
+        label,
+        phase,
+        percent,
+        error,
+        ..
+    } = row
+    else {
+        return String::new();
+    };
+    let mut out = format!("PENDING {op_id} \"{label}\" {phase}");
+    if let Some(n) = percent {
+        out += &format!(" {n}%");
+    }
+    if let Some(e) = error {
+        out += &format!(" error={}", e.code);
+    }
+    out
+}
+
+/// Bouton d'une ligne en attente cliqué : annuler ou fermer (`operation_cancel`), ou relancer la
+/// création (l'espace s'affichera à la fin) puis fermer l'ancienne. Un refus : un toast.
+pub fn run(shell: &Shell, action: PendingAction, window: &mut Window, cx: &mut Context<Shell>) {
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    let (retry, old) = match action {
+        PendingAction::Nothing => return,
+        PendingAction::Cancel(id) => (None, id),
+        PendingAction::Retry(req, id) => (Some(req), id),
+    };
+    let relaunched = retry.map(|req| {
+        let launch = new_workspace::launcher(cx.weak_entity(), conn.clone());
+        launch(req, true, window, cx)
+    });
+    cx.spawn(async move |_, cx| {
+        let failed = match relaunched {
+            Some(task) => task.await.err(),
+            None => None,
+        };
+        let failed = match failed {
+            Some(e) => Some(e),
+            None => call(cx, async move { conn.operation_cancel(&old).await })
+                .await
+                .err(),
+        };
+        if let Some(e) = failed {
+            cx.update(|cx| {
+                show_toast(
+                    Notification::error(super::error_text(&e)).title("Opération non changée"),
+                    cx,
+                )
+            });
+        }
+    })
+    .detach();
+}
+
+/// Ligne en attente peinte dans `base` (le conteneur commun de la vue) : ◐ (✕ en échec), libellé,
+/// phase ou erreur en rouge, barre ambre du pourcentage ; « Annuler » en cours, « Réessayer » et
+/// « Fermer » en échec, hors de l'ordre de Tab (C12).
+pub(crate) fn paint(
+    base: Stateful<Div>,
+    row: &Row,
+    snap: &v1::ProjectSnapshot,
+    cx: &Context<SidebarView>,
+) -> AnyElement {
+    let Row::Pending {
+        op_id,
+        label,
+        phase,
+        percent,
+        error,
+        ..
+    } = row
+    else {
+        return base.into_any_element();
+    };
+    let theme = cx.theme();
+    let op = snap.operations.iter().find(|o| o.op_id == *op_id);
+    let button = |which: Button, text: &'static str, key: &str| {
+        let action = op.map_or(PendingAction::Nothing, |op| action(op, which));
+        (action != PendingAction::Nothing).then(|| {
+            let selector = format!("pending-{key}-{op_id}");
+            gpui_kit::component::button::Button::new(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .label(text)
+                .ghost()
+                .xsmall()
+                .tab_stop(false)
+                .on_click(
+                    cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Pending(action.clone()))),
+                )
+        })
+    };
+    let buttons = [
+        button(Button::Cancel, "Annuler", "cancel"),
+        button(Button::Retry, "Réessayer", "retry"),
+        button(Button::Close, "Fermer", "close"),
+    ];
+    let (dot, dot_color, line2, color) = match error {
+        Some(e) => (Dot::SetupFailed, theme.danger, error_text(e), theme.danger),
+        None => (
+            Dot::SetupRunning,
+            theme.primary,
+            phase.clone(),
+            theme.muted_foreground,
+        ),
+    };
+    let bar = percent.map(|n| {
+        div().h(px(2.)).w_full().bg(theme.muted).child(
+            div()
+                .h_full()
+                .w(gpui::relative(n.min(100) as f32 / 100.))
+                .bg(theme.primary),
+        )
+    });
+    base.child(
+        div()
+            .flex_shrink_0()
+            .text_xs()
+            .text_color(dot_color)
+            .child(dot.glyph()),
+    )
+    .child(
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_0p5()
+            .child(div().truncate().child(label.clone()))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(color)
+                    .child(line2),
+            )
+            .children(bar),
+    )
+    .children(buttons.into_iter().flatten())
+    .into_any_element()
+}
+
+/// Ce que le lecteur d'écran lit de la ligne.
+pub fn read(row: &Row) -> String {
+    let Row::Pending {
+        label,
+        phase,
+        percent,
+        error,
+        ..
+    } = row
+    else {
+        return String::new();
+    };
+    match (error, percent) {
+        (Some(e), _) => format!("{label}, échec : {}", error_text(e)),
+        (None, Some(n)) => format!("{label}, {phase}, {n} %"),
+        (None, None) => format!("{label}, {phase}"),
+    }
+}
+
+/// Erreur d'une opération en français (`error_text`).
+pub fn error_text(e: &v1::Error) -> String {
+    super::error_text(&nyris_runtime::client::ClientError::Daemon(e.clone()))
+}
+
+pub fn action(op: &v1::Operation, button: Button) -> PendingAction {
+    let id = op.op_id.clone();
+    match (button, &op.error, &op.retry) {
+        (Button::Cancel, None, _) | (Button::Close, Some(_), _) => PendingAction::Cancel(id),
+        (Button::Retry, Some(_), Some(retry)) => PendingAction::Retry(retry.clone(), id),
+        _ => PendingAction::Nothing,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sidebar::plan::{PlanInput, fixture, golden, plan};
+    use crate::sidebar::state::SidebarDoc;
+
+    fn op(id: &str, kind: &str, project: &str, label: &str) -> v1::Operation {
+        v1::Operation {
+            op_id: id.into(),
+            kind: kind.into(),
+            project_id: project.into(),
+            label: label.into(),
+            phase: "Préparation".into(),
+            ..Default::default()
+        }
+    }
+
+    fn failed(e: &str) -> v1::Error {
+        v1::Error {
+            code: e.into(),
+            message: "fatal: bad object".into(),
+        }
+    }
+
+    /// Une création à 40 % dans `api` (projet racine), une en échec dans `orca` (sous le groupe
+    /// « Work »), un clonage (sans projet) et une suppression (sans ligne).
+    fn ops() -> Vec<v1::Operation> {
+        let mut creating = op("op-1", "create", "p-api", "crabe");
+        creating.phase = "Création".into();
+        creating.percent = Some(40);
+        let mut broken = op("op-2", "create", "p-orca", "homard");
+        broken.phase = "Création".into();
+        broken.error = Some(failed("git_failed"));
+        broken.retry = Some(v1::WorkspaceCreate {
+            project_id: "p-orca".into(),
+            name: "homard".into(),
+            ..Default::default()
+        });
+        let mut clone = op("op-3", "clone", "", "repo");
+        clone.phase = "Réception".into();
+        clone.percent = Some(12);
+        let deleting = op("op-4", "delete", "p-api", "api-y");
+        vec![creating, broken, clone, deleting]
+    }
+
+    fn planned(ops: Vec<v1::Operation>) -> Plan {
+        let mut snapshot = fixture();
+        snapshot.operations = ops;
+        plan(&PlanInput {
+            snapshot: &snapshot,
+            state: &SidebarDoc::default().resolve(),
+            active: "w2",
+            main_terminals: 1,
+        })
+    }
+
+    #[test]
+    fn pending_golden() {
+        let dump = planned(ops()).dump();
+        if std::env::var("NYRIS_UPDATE_GOLDENS").is_ok_and(|v| v == "1") {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/sidebar/goldens/pending.txt");
+            std::fs::write(path, &dump).unwrap();
+            return;
+        }
+        assert_eq!(golden("pending"), dump);
+    }
+
+    /// Les lignes en attente ne comptent ni dans ⌘1–9, ni dans les nombres des en-têtes : le plan
+    /// sans elles est le même, lignes en attente ôtées.
+    #[test]
+    fn pending_rows_change_nothing_else() {
+        let with = planned(ops());
+        let without = planned(Vec::new());
+        assert_eq!(with.workspaces(), without.workspaces());
+        let kept: Vec<_> = with
+            .rows
+            .iter()
+            .filter(|r| !matches!(r, Row::Pending { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(kept, without.rows);
+        let keys: Vec<_> = with
+            .rows
+            .iter()
+            .filter(|r| matches!(r, Row::Pending { .. }))
+            .map(Row::key)
+            .collect();
+        assert_eq!(keys, ["op:op-3", "op:op-1", "op:op-2"]);
+    }
+
+    /// Projet replié : la ligne remonte en tête de la racine plutôt que de disparaître.
+    #[test]
+    fn collapsed_project_sends_row_to_root() {
+        let mut snapshot = fixture();
+        snapshot.operations = vec![op("op-1", "create", "p-api", "crabe")];
+        let mut state = SidebarDoc::default().resolve();
+        state.collapsed.insert("project:p-api".into());
+        let p = plan(&PlanInput {
+            snapshot: &snapshot,
+            state: &state,
+            active: "w2",
+            main_terminals: 1,
+        });
+        assert_eq!(p.rows[0], Row::OutOfProject);
+        assert_eq!(p.rows[1].key(), "op:op-1");
+    }
+
+    #[test]
+    fn pending_rows_skip_deletions() {
+        let rows = pending_rows(&ops());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0],
+            Row::Pending {
+                op_id: "op-1".into(),
+                project_id: "p-api".into(),
+                label: "crabe".into(),
+                phase: "Création".into(),
+                percent: Some(40),
+                error: None,
+                depth: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn pending_row_actions() {
+        let all = ops();
+        let (running, broken) = (&all[0], &all[1]);
+        assert_eq!(
+            action(running, Button::Cancel),
+            PendingAction::Cancel("op-1".into())
+        );
+        assert_eq!(
+            action(broken, Button::Retry),
+            PendingAction::Retry(broken.retry.clone().unwrap(), "op-2".into())
+        );
+        assert_eq!(
+            action(broken, Button::Close),
+            PendingAction::Cancel("op-2".into())
+        );
+        // En cours : ni Réessayer ni Fermer ; en échec sans requête : rien à relancer.
+        assert_eq!(action(running, Button::Retry), PendingAction::Nothing);
+        let mut no_retry = broken.clone();
+        no_retry.retry = None;
+        assert_eq!(action(&no_retry, Button::Retry), PendingAction::Nothing);
+    }
+}

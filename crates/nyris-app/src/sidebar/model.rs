@@ -61,6 +61,8 @@ pub struct ProjectsModel {
     /// relecture qui l'a lancée (attendue avant l'événement suivant) ne l'attend pas.
     orca_probed: bool,
     orca_probe: Task<()>,
+    /// Progression et issues des opérations longues (J3c).
+    pub(crate) ops: super::operations::Ops,
 }
 
 /// Terminaux vivants de « Hors projet » : ni d'un espace, ni du flottant (`background`).
@@ -88,7 +90,6 @@ pub(crate) fn supported(conn: &Connection) -> bool {
 }
 
 /// Création, suppression et clonage d'espaces (`CAP_WORKTREE`), en plus de la barre.
-#[allow(dead_code)] // ponytail: appelée par la tâche 10 (C13)
 pub(crate) fn worktree_supported(conn: &Connection) -> bool {
     supported(conn) && conn.supports(nyris_protocol::CAP_WORKTREE)
 }
@@ -113,6 +114,7 @@ impl ProjectsModel {
             reload_again: false,
             orca_probed: false,
             orca_probe: Task::ready(()),
+            ops: Default::default(),
         }
     }
 
@@ -236,6 +238,9 @@ impl ProjectsModel {
                 self.recount(cx)
             }
             Kind::TerminalExited(_) => self.recount(cx),
+            Kind::OperationProgress(_) | Kind::OperationDone(_) => {
+                super::operations::on_event(&mut self.ops, self.snapshot.as_mut(), event, cx)
+            }
             _ => None,
         }
     }
@@ -310,7 +315,8 @@ impl ProjectsModel {
     }
 
     /// Nouvel instantané ; sans projet, le profil d'Orca est cherché.
-    fn adopt_snapshot(&mut self, snapshot: v1::ProjectSnapshot, cx: &mut Context<Self>) {
+    fn adopt_snapshot(&mut self, mut snapshot: v1::ProjectSnapshot, cx: &mut Context<Self>) {
+        self.ops.overlay(&mut snapshot);
         self.snapshot = Some(snapshot);
         cx.notify();
         self.probe_orca(cx);

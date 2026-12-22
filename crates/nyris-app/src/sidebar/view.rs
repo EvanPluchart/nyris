@@ -30,6 +30,7 @@ use super::nav::{
     SelectNext, SelectPageDown, SelectPageUp, SelectPrev, Side, ToggleCollapse,
 };
 use super::options::{self, Opt};
+use super::pending::{self, PendingAction};
 use super::plan::{HeaderKind, Plan, PlanInput, Row, label, plan};
 use super::state::{CardStyle, SidebarState, status_color};
 use crate::commands::AddProject;
@@ -42,6 +43,8 @@ pub enum SidebarEvent {
     Rename { id: String, name: String },
     /// Projet masqué à remontrer (« Afficher », Entrée sur sa ligne).
     ShowProject(String),
+    /// Bouton d'une ligne en attente (J3c).
+    Pending(PendingAction),
 }
 
 /// Menu contextuel ouvert sur la ligne `key` : ses entrées, un focus par entrée.
@@ -688,6 +691,10 @@ impl SidebarView {
                 let ws = p.snap.workspaces.iter().find(|w| w.id == *id)?;
                 return Some(self.card(ws, *depth, p, cx));
             }
+            Row::Pending { depth, .. } => {
+                let base = self.base(row.key(), read, CARD_HEIGHT, *depth, p, cx);
+                return Some(pending::paint(base, row, p.snap, cx));
+            }
             Row::HiddenProjects { count, collapsed } => self
                 .base(row.key(), read, HEADER_HEIGHT, 0, p, cx)
                 .aria_expanded(!collapsed)
@@ -905,6 +912,7 @@ impl Render for SidebarView {
             _ => Vec::new(),
         };
         let add_keys = shortcut_text(&AddProject, &self.focus_handle, window, cx);
+        let new_button = super::new_workspace::header_button(&self.focus_handle, window, cx);
         let empty = empty_state(
             status,
             plan.empty,
@@ -926,6 +934,7 @@ impl Render for SidebarView {
             .child(
                 section("PROJETS", theme).justify_between().child(
                     h_flex()
+                        .child(new_button)
                         .child(
                             div().debug_selector(|| "sidebar-add".into()).child(
                                 Button::new("sidebar-add")
@@ -1189,6 +1198,7 @@ fn row_label(row: &Row, snap: &v1::ProjectSnapshot, main_terminals: usize) -> St
         Row::HiddenProject { id } => project(id)
             .map(|p| format!("{}, masqué", p.name))
             .unwrap_or_default(),
+        Row::Pending { .. } => pending::read(row),
     }
 }
 
@@ -2081,6 +2091,87 @@ mod tests {
         s.keys("enter");
         assert_eq!(*shown.borrow(), ["p-old", "p-old"]);
         assert!(s.activated.borrow().is_empty());
+    }
+
+    /// Lignes en attente (J3c) : une création à 40 % dans `api` (« Annuler »), une en échec dans
+    /// `orca` (« Réessayer », « Fermer ») ; les boutons émettent leur action, Entrée sur la ligne ne
+    /// fait rien, ⌘1–9 les sautent.
+    #[gpui::test]
+    fn pending_rows_paint_and_emit(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_accessibility_activation();
+        let mut snap = fixture();
+        let retry = v1::WorkspaceCreate {
+            project_id: "p-orca".into(),
+            ..Default::default()
+        };
+        snap.operations = vec![
+            v1::Operation {
+                op_id: "a".into(),
+                kind: "create".into(),
+                project_id: "p-api".into(),
+                label: "crabe".into(),
+                phase: "Création".into(),
+                percent: Some(40),
+                ..Default::default()
+            },
+            v1::Operation {
+                op_id: "b".into(),
+                kind: "create".into(),
+                project_id: "p-orca".into(),
+                label: "homard".into(),
+                error: Some(v1::Error {
+                    code: "branch_exists".into(),
+                    message: String::new(),
+                }),
+                retry: Some(retry.clone()),
+                ..Default::default()
+            },
+        ];
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
+        s.frame();
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let seen = actions.clone();
+        let view = s.view.clone();
+        s.cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, e: &SidebarEvent, _| {
+                if let SidebarEvent::Pending(a) = e {
+                    seen.borrow_mut().push(a.clone());
+                }
+            })
+            .detach()
+        });
+        assert!(s.bounds("op:a").is_some() && s.bounds("op:b").is_some());
+        assert!(s.cx.debug_bounds("pending-retry-a").is_none());
+        for selector in ["pending-cancel-a", "pending-retry-b", "pending-close-b"] {
+            let b = s.cx.debug_bounds(selector).expect(selector);
+            s.cx.simulate_click(b.center(), Modifiers::none());
+            s.frame();
+        }
+        assert_eq!(
+            *actions.borrow(),
+            [
+                PendingAction::Cancel("a".into()),
+                PendingAction::Retry(retry, "b".into()),
+                PendingAction::Cancel("b".into()),
+            ]
+        );
+        assert_eq!(
+            s.aria("op:b")["label"],
+            "homard, échec : Cette branche existe déjà ou est extraite ailleurs"
+        );
+        s.focus_list();
+        let view = s.view.clone();
+        view.update(s.cx, |v, cx| {
+            let plan = v.plan(cx);
+            v.select(Some("op:a".into()), &plan, cx)
+        });
+        s.keys("enter");
+        assert!(s.activated.borrow().is_empty(), "Entrée sans effet");
+        assert_eq!(
+            view.read_with(s.cx, |v, cx| v.plan(cx).jump(2).map(String::from)),
+            Some("feat-a".into())
+        );
     }
 }
 

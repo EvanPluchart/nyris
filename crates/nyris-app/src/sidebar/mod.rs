@@ -15,7 +15,10 @@ pub mod import;
 pub mod menu;
 pub mod model;
 pub mod nav;
+pub mod new_workspace;
+pub mod operations;
 pub mod options;
+pub mod pending;
 pub mod plan;
 pub mod state;
 pub mod text_order;
@@ -49,8 +52,24 @@ pub fn error_text(e: &ClientError) -> String {
         "orca_busy" => "Orca écrit en ce moment : réessayez".into(),
         "orca_unreadable" => "Profil Orca illisible".into(),
         "unknown_method" => "Démon trop ancien".into(),
+        // J3c (C22).
+        "setup_decision_required" => "Script de setup non approuvé".into(),
+        "branch_exists" => "Cette branche existe déjà ou est extraite ailleurs".into(),
+        "dirty_worktree" => "L'espace a des changements non commités".into(),
+        "archive_hook_failed" => format!("Le script d'archive a échoué : {message}"),
+        "cancelled" => "Annulé".into(),
+        "conflict" => "Changé ailleurs entre-temps : réessayez".into(),
         _ if message.is_empty() => e.code.clone(),
         _ => message.clone(),
+    }
+}
+
+/// Avertissement d'une opération (`OperationResult.warnings`) en français ; un code inconnu (ou un
+/// message du démon) tel quel (C29).
+pub fn warning_text(code: &str) -> String {
+    match code {
+        "archive_untrusted" => "Script d'archive non approuvé : il n'a pas été exécuté".into(),
+        _ => code.into(),
     }
 }
 
@@ -129,9 +148,26 @@ mod tests {
             "Cet espace existe encore : seul un espace disparu s'oublie"
         );
         assert_eq!(
-            error_text(&refused("conflict", "")),
-            "conflict",
+            error_text(&refused("mystery", "")),
+            "mystery",
             "message vide : le code"
+        );
+        // J3c (C22).
+        for (code, french) in [
+            ("setup_decision_required", "Script de setup non approuvé"),
+            (
+                "branch_exists",
+                "Cette branche existe déjà ou est extraite ailleurs",
+            ),
+            ("dirty_worktree", "L'espace a des changements non commités"),
+            ("cancelled", "Annulé"),
+            ("conflict", "Changé ailleurs entre-temps : réessayez"),
+        ] {
+            assert_eq!(error_text(&refused(code, "english")), french, "{code}");
+        }
+        assert_eq!(
+            error_text(&refused("archive_hook_failed", "exit 1")),
+            "Le script d'archive a échoué : exit 1"
         );
         assert_eq!(
             error_text(&refused("db", "shutting down")),

@@ -57,6 +57,16 @@ pub enum Row {
     HiddenProject {
         id: String,
     },
+    /// Opération en cours ou en échec (J3c, `pending.rs`).
+    Pending {
+        op_id: String,
+        project_id: String,
+        label: String,
+        phase: String,
+        percent: Option<u32>,
+        error: Option<v1::Error>,
+        depth: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +93,7 @@ impl Row {
             Row::Workspace { id, .. } => format!("ws:{id}"),
             Row::HiddenProjects { .. } => "hidden".into(),
             Row::HiddenProject { id } => format!("hidden:{id}"),
+            Row::Pending { op_id, .. } => format!("op:{op_id}"),
         }
     }
 
@@ -91,6 +102,7 @@ impl Row {
             Row::Header { depth, .. } | Row::Workspace { depth, .. } => *depth,
             Row::HiddenProject { .. } => 1,
             Row::OutOfProject | Row::HiddenProjects { .. } => 0,
+            Row::Pending { depth, .. } => *depth,
         }
     }
 }
@@ -150,6 +162,7 @@ impl Plan {
                     write!(out, "HIDDEN {count}{}", folded(*collapsed))
                 }
                 Row::HiddenProject { id } => write!(out, "PROJECT {id}"),
+                Row::Pending { .. } => write!(out, "{}", super::pending::dump(row)),
             };
             out.push('\n');
         }
@@ -516,12 +529,14 @@ pub fn plan(input: &PlanInput) -> Plan {
         .filter(|w| w.gone_at.is_some())
         .map(|w| w.id.clone())
         .collect();
-    Plan {
+    let mut plan = Plan {
         rows: p.rows,
         empty,
         #[cfg(test)]
         gone,
-    }
+    };
+    super::pending::insert(&mut plan, &snap.operations);
+    plan
 }
 
 /// Golden `goldens/{name}.txt`, fins de ligne normalisées (une extraction Windows peut les

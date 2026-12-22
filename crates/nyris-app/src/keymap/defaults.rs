@@ -6,10 +6,11 @@ use crate::commands::{
     AddProject, ClosePane, CloseWindow, FocusNextPane, FocusNextRegion, FocusPrevPane,
     FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, GoToWorkspace1,
     GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7,
-    GoToWorkspace8, GoToWorkspace9, NewTerminal, NextWorkspace, OpenKeybindings, OpenPalette,
-    OpenSettings, PrevWorkspace, Quit, RenameWorkspace, SplitDown, SplitRight, TerminalCopy,
-    TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll,
-    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar,
+    GoToWorkspace8, GoToWorkspace9, NewTerminal, NewWorkspace, NextWorkspace, OpenKeybindings,
+    OpenPalette, OpenSettings, PrevWorkspace, Quit, RenameWorkspace, SplitDown, SplitRight,
+    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
+    ToggleSidebar,
 };
 use crate::sidebar::nav::{
     CollapseOrParent, Confirm, ExpandOrChild, OpenMenu, SelectFirst, SelectLast, SelectNext,
@@ -167,6 +168,8 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             Box::new(ToggleAllProjects),
             None,
         ),
+        // J3c : ⌘N n'est lié nulle part ailleurs (menus macOS, gpui-kit) ; Ctrl+Maj hors macOS.
+        (pick("cmd-n", "ctrl-shift-n"), Box::new(NewWorkspace), None),
         // Barre de gauche, liste focalisée (spec J3 §5.10, Orca `use-keyboard.ts`). Un champ ou un
         // menu posé dans la barre prend son propre contexte et y lie `NoAction` à ces touches.
         ("up", Box::new(SelectPrev), Some("Sidebar")),
@@ -625,6 +628,14 @@ mod tests {
             "shift-tab",
             "zed::NoAction",
             Some("SidebarMenu"),
+        ),
+        // J3c : nouvel espace, partout (spec J3 §5.10).
+        (
+            "cmd-n",
+            "ctrl-shift-n",
+            "ctrl-shift-n",
+            "nyris::NewWorkspace",
+            None,
         ),
     ];
 

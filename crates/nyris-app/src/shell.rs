@@ -29,12 +29,12 @@ use crate::commands::{
     FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, ForgetWorkspace,
     GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6,
     GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject, ImportFromOrca,
-    ImportTerminalConfig, NewTerminal, NextWorkspace, OpenPalette, OpenQuickCommands, OpenSettings,
-    PrevWorkspace, RemoveProject, RenamePane, RenameWorkspace, RetryDaemon, RevealWorkspace,
-    SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext,
-    TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode,
-    ToggleAllProjects, ToggleFloatingTerminal, TogglePinWorkspace, ToggleSidebar,
-    ToggleWorkspaceUnread,
+    ImportTerminalConfig, NewTerminal, NewWorkspace, NextWorkspace, OpenPalette, OpenQuickCommands,
+    OpenSettings, PrevWorkspace, RemoveProject, RenamePane, RenameWorkspace, RetryDaemon,
+    RevealWorkspace, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind,
+    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll,
+    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, TogglePinWorkspace,
+    ToggleSidebar, ToggleWorkspaceUnread,
 };
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive, status_label};
 use crate::floating::Floating;
@@ -47,7 +47,7 @@ use crate::sidebar::model::{self, ProjectsModel, ProjectsStatus};
 use crate::sidebar::plan::{Plan, Row};
 use crate::sidebar::state::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, clamp_width};
 use crate::sidebar::view::{SidebarEvent, SidebarView};
-use crate::sidebar::{add, import, menu};
+use crate::sidebar::{add, import, menu, new_workspace, pending};
 use crate::terminal::view::offline_hint;
 use crate::workspace::{Emptied, SpaceGone, Workspace};
 
@@ -234,6 +234,7 @@ impl Shell {
                 SidebarEvent::Activate(id) => shell.activate_workspace(id, true, window, cx),
                 SidebarEvent::Rename { id, name } => menu::commit_rename(shell, id, name, cx),
                 SidebarEvent::ShowProject(id) => menu::show_project(shell, id, cx),
+                SidebarEvent::Pending(action) => pending::run(shell, action.clone(), window, cx),
             },
         );
         let watch = Self::watch(&workspace, window, cx);
@@ -1078,6 +1079,9 @@ impl Render for Shell {
             .on_action(cx.listener(|s, _: &NextWorkspace, w, cx| s.step_workspace(true, w, cx)))
             .on_action(cx.listener(|s, _: &PrevWorkspace, w, cx| s.step_workspace(false, w, cx)))
             .on_action(cx.listener(|s, _: &ToggleAllProjects, _, cx| s.toggle_all_projects(cx)))
+            .on_action(
+                cx.listener(|s, _: &NewWorkspace, w, cx| new_workspace::new_workspace(s, w, cx)),
+            )
             .child(title_bar(&hints, &title, cx))
             .child(
                 div().flex_1().min_h_0().child(
@@ -1307,7 +1311,7 @@ fn hint(id: &'static str, keys: String, label: &'static str) -> impl IntoElement
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
     use gpui_kit::component::Root;
     use nyris_ui::ThemeChoice;
@@ -1326,7 +1330,7 @@ mod tests {
 
     /// La vraie coquille, sans `connect` (qui démarrerait le démon), dans une fenêtre à `Root`.
     /// `user_keymap` : contenu de keybindings.json.
-    fn setup<'a>(
+    pub(crate) fn setup<'a>(
         cx: &'a mut TestAppContext,
         user_keymap: &str,
     ) -> (Entity<Shell>, &'a mut VisualTestContext) {
