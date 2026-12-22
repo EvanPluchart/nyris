@@ -2,13 +2,14 @@
 //! requêtes de worktrees.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nyris_protocol::v1;
+use tokio::task::JoinSet;
 
-use super::{Projects, err, lock};
+use super::{Projects, err, lock, path_key};
 use crate::server::WriteGate;
 use crate::terminals::Terminals;
 
@@ -34,30 +35,34 @@ pub(crate) struct Operations {
     /// Arrêt commencé : plus aucune opération ne démarre (`db`), les cours sont annulés puis nettoyés
     /// avant la fermeture du `WriteGate`.
     closing: AtomicBool,
-    /// Espaces dont un setup est en cours de lancement (`starting`).
+    /// Worktrees (`path_key`) dont un setup est en cours de lancement (`starting`).
     starting: Mutex<HashSet<String>>,
+    /// Lancements, menés à leur terme même quand leur appelant n'attend plus (`runner::launch`).
+    pub(super) launches: Mutex<JoinSet<()>>,
 }
 
 /// Lancement en cours d'un setup, jusqu'à sa destruction.
-pub(crate) struct Starting<'a>(&'a Operations, String);
+pub(crate) struct Starting(Arc<Projects>, String);
 
-impl Drop for Starting<'_> {
+impl Drop for Starting {
     fn drop(&mut self) {
-        lock(&self.0.starting).remove(&self.1);
+        lock(&self.0.operations.starting).remove(&self.1);
     }
+}
+
+/// Réserve le lancement d'un setup dans `worktree`, que deux espaces peuvent partager, comme son
+/// lanceur ; `None` s'il est déjà en cours. N'attend jamais : l'appelant tient la barrière d'écriture, que
+/// l'arrêt attend.
+pub(crate) fn starting(projects: &Arc<Projects>, worktree: &Path) -> Option<Starting> {
+    let key = path_key(worktree);
+    lock(&projects.operations.starting)
+        .insert(key.clone())
+        .then(|| Starting(projects.clone(), key))
 }
 
 impl Operations {
     pub(crate) fn list(&self) -> Vec<v1::Operation> {
         lock(&self.ops).clone()
-    }
-
-    /// Réserve le lancement du setup de l'espace ; `None` s'il est déjà en cours. N'attend jamais :
-    /// l'appelant tient la barrière d'écriture, que l'arrêt attend.
-    pub(crate) fn starting(&self, workspace_id: &str) -> Option<Starting<'_>> {
-        lock(&self.starting)
-            .insert(workspace_id.into())
-            .then(|| Starting(self, workspace_id.into()))
     }
 
     /// Annule l'opération `op_id` ; inconnue : `not_found`.
@@ -77,6 +82,13 @@ pub(crate) async fn shutdown(ctx: &OpCtx) {
         .operations
         .closing
         .store(true, Ordering::SeqCst);
+}
+
+/// Étape 4 de l'arrêt, une fois le `WriteGate` fermé (plus aucun lancement ne commence) : abandonne ceux
+/// que personne n'attend plus.
+pub(crate) async fn abandon_launches(ctx: &OpCtx) {
+    let mut launches = std::mem::take(&mut *lock(&ctx.projects.operations.launches));
+    launches.shutdown().await;
 }
 
 #[cfg(test)]

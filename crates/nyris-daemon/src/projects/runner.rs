@@ -16,19 +16,21 @@ use std::time::Duration;
 
 use nyris_protocol::v1;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::config::LocalHooks;
 use super::discovery::db_err;
-use super::operations::OpCtx;
+use super::operations::{OpCtx, Starting, starting};
 use super::trust::{Approved, Setup};
-use super::{Projects, cmd_runner, err, git};
+use super::{Projects, cmd_runner, err, git, lock};
 use crate::db::{CheckoutRow, WorkspaceRow};
+use crate::terminals::Terminals;
 
 /// Attente du pty-host pour créer un terminal : au-delà des 10 s que `Terminals::create` passe au pire
-/// avant de lui demander.
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// avant de lui demander. Plus court dans les tests.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
 /// Texte du lanceur : `.cmd` si `windows`, sinon bash. `title` : titre du terminal (OSC 0).
 pub(crate) fn runner_text(script: &str, title: &str, windows: bool) -> String {
@@ -160,8 +162,8 @@ fn unknown(workspace_id: &str) -> v1::Error {
     err("unknown_workspace", message)
 }
 
-/// L'espace et son emplacement. Projet dossier, espace d'un groupe : `invalid_argument`, avant tout appel
-/// à git (un dossier parent peut être un dépôt).
+/// L'espace et son emplacement. Projet dossier, espace d'un groupe : `invalid_argument` ; worktree
+/// disparu : `not_found`. Avant tout appel à git (un dossier parent peut être un dépôt).
 fn target(ctx: &OpCtx, workspace_id: &str) -> Result<(WorkspaceRow, CheckoutRow), v1::Error> {
     let db = ctx.projects.db();
     let ws = db.workspace(workspace_id).map_err(db_err)?;
@@ -171,18 +173,24 @@ fn target(ctx: &OpCtx, workspace_id: &str) -> Result<(WorkspaceRow, CheckoutRow)
         .into_iter()
         .find(|c| ws.kind != "folder" && Some(&c.id) == ws.checkout_id.as_ref())
         .ok_or_else(|| err("invalid_argument", "scripts need a git workspace"))?;
+    if ws.gone_at.is_some() || !Path::new(&ws.path).is_dir() {
+        let message = format!("the workspace folder is gone: {}", ws.path);
+        return Err(err("not_found", message));
+    }
     Ok((ws, checkout))
 }
 
 /// Écrit le lanceur de `script` et le lance dans un terminal de l'espace ; rend l'identifiant du
-/// terminal.
+/// terminal et la réservation. Pty-host trop lent : `pty_host_unavailable` au bout de `LAUNCH_TIMEOUT` ;
+/// la réservation tient alors jusqu'à l'échec du lancement, ou la mort du script parti en retard.
 async fn launch(
     ctx: &OpCtx,
     ws: &WorkspaceRow,
     checkout: &CheckoutRow,
     title: &str,
     script: &Approved,
-) -> Result<String, v1::Error> {
+    starting: Starting,
+) -> Result<(String, Starting), v1::Error> {
     let worktree = Path::new(&ws.path);
     let runner = write_runner(worktree, title, script).await?;
     let runner = runner.to_string_lossy().into_owned();
@@ -202,15 +210,55 @@ async fn launch(
         workspace_id: ws.id.clone(),
         ..Default::default()
     };
+    // `Spawn` envoyé, le script peut partir à tout moment : la suite va au bout sans l'appelant.
+    let terminals = ctx.terminals.clone();
+    let (tx, mut rx) = oneshot::channel();
+    {
+        let mut launches = lock(&ctx.projects.operations.launches);
+        while launches.try_join_next().is_some() {}
+        launches.spawn(async move {
+            let created = terminals.create(create).await;
+            if let Err((Ok(late), _starting)) = tx.send((created, starting)) {
+                stop_late(&terminals, &late).await;
+            }
+        });
+    }
     // Borné : l'arrêt attend la barrière que tient l'appelant, un pty-host muet ne le retient pas.
-    timeout(LAUNCH_TIMEOUT, ctx.terminals.create(create))
-        .await
-        .unwrap_or_else(|_| {
-            Err(err(
-                "pty_host_unavailable",
-                "pty-host did not answer in time",
-            ))
-        })
+    let created = match timeout(LAUNCH_TIMEOUT, &mut rx).await {
+        Ok(created) => created.ok(),
+        Err(_) => {
+            // Rendu entre l'échéance et la fermeture : pris, sinon personne ne suivrait ce script.
+            rx.close();
+            rx.try_recv().ok()
+        }
+    };
+    let (terminal, starting) = created.ok_or_else(|| {
+        let message = "pty-host did not answer in time; the script will be stopped if it starts";
+        err("pty_host_unavailable", message)
+    })?;
+    Ok((terminal?, starting))
+}
+
+/// Tue un script parti après que son appelant a reçu une erreur, et attend sa mort.
+async fn stop_late(terminals: &Terminals, terminal_id: &str) {
+    tracing::warn!(terminal_id, "script lancé trop tard : arrêté");
+    let mut events = terminals.events();
+    while terminals.ended(terminal_id).is_none() {
+        let kill = v1::TerminalKill {
+            terminal_id: terminal_id.into(),
+            only_if_exited: false,
+        };
+        if let Err(e) = terminals.kill(kill).await {
+            tracing::warn!(terminal_id, code = %e.code, "script lancé trop tard : {}", e.message);
+        }
+        // Redemandé tant qu'il vit : la connexion au pty-host a pu tomber.
+        let dead = async {
+            while terminals.ended(terminal_id).is_none() {
+                let _ = events.recv().await;
+            }
+        };
+        let _ = timeout(LAUNCH_TIMEOUT, dead).await;
+    }
 }
 
 /// Oublie le terminal, en le tuant s'il vit, sauf `only_if_exited`.
@@ -239,8 +287,7 @@ pub(crate) async fn start_setup(
     script: &Approved,
 ) -> Result<String, v1::Error> {
     let conflict = || err("conflict", "setup is still running");
-    let starting = ctx.projects.operations.starting(&ws.id);
-    let _starting = starting.ok_or_else(conflict)?;
+    let starting = starting(&ctx.projects, Path::new(&ws.path)).ok_or_else(conflict)?;
     ctx.terminals.wait_restored().await;
     let (ws, checkout) = target(ctx, &ws.id)?;
     let previous = ws.setup_terminal_id.clone();
@@ -248,7 +295,7 @@ pub(crate) async fn start_setup(
     if ws.setup_state == "running" && previous.as_ref().is_some_and(alive) {
         return Err(conflict());
     }
-    let terminal = launch(ctx, &ws, &checkout, "Setup", script).await?;
+    let (terminal, _starting) = launch(ctx, &ws, &checkout, "Setup", script, starting).await?;
     match track(ctx, &ws.id, &terminal) {
         Ok(true) => {}
         // Espace oublié entre-temps, ou base en échec : personne ne suivrait ce script.
@@ -364,8 +411,10 @@ mod tests {
     use super::*;
     use crate::projects::create::tests::{ctx, project};
     use crate::projects::test_git::{isolated_env, repo, sh_git};
+    use crate::pty_host::PtyHostClient;
     use crate::terminals::EVENTS;
-    use crate::terminals::tests::{add_live, bare, set_exit};
+    use crate::terminals::tests::{add_live, bare, persisted_in, set_exit};
+    use tokio::sync::{Notify, mpsc};
 
     #[test]
     fn runner_text_posix_and_cmd() {
@@ -592,13 +641,147 @@ mod tests {
         let ctx = with_workspace(dir.path(), dir.path(), "main", "", "");
         let ws = ctx.projects.db().workspace("w").unwrap().unwrap();
         let script = approved(&ctx, "make");
-        let operations = &ctx.projects.operations;
-        let first = operations.starting("w").unwrap();
-        assert!(operations.starting("autre").is_some());
+        // Par un autre espace du même worktree, sous une autre écriture du chemin.
+        let first = starting(&ctx.projects, &dir.path().join(".")).unwrap();
+        assert!(starting(&ctx.projects, &dir.path().join("autre")).is_some());
         let e = start_setup(&ctx, &ws, &script).await.unwrap_err();
         assert_eq!(e.code, "conflict");
         drop(first);
-        assert!(operations.starting("w").is_some());
+        assert!(starting(&ctx.projects, dir.path()).is_some());
+    }
+
+    /// Worktree disparu, pour git ou du disque : refusé avant d'approuver ou d'écrire quoi que ce soit.
+    #[tokio::test]
+    async fn gone_worktree_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        std::fs::write(repo.join("orca.yaml"), "scripts:\n  setup: make\n").unwrap();
+        let ctx = with_workspace(dir.path(), &repo, "worktree", "", "");
+        let mut ws = ctx.projects.db().workspace("w").unwrap().unwrap();
+        for (gone_at, path) in [(Some(1), repo.clone()), (None, repo.join("absent"))] {
+            ws.gone_at = gone_at;
+            ws.path = path.display().to_string();
+            ctx.projects.db().workspace_upsert(&ws).unwrap();
+            let run = v1::SetupRun {
+                workspace_id: "w".into(),
+                approved_hash: crate::projects::trust::hash("make"),
+            };
+            assert_eq!(setup_run(&ctx, run).await.unwrap_err().code, "not_found");
+            let script = approved(&ctx, "make");
+            let e = start_setup(&ctx, &ws, &script).await.unwrap_err();
+            assert_eq!(e.code, "not_found");
+        }
+        let trusted = ctx.projects.db().trust_hashes("c", "orca.yaml", "setup");
+        assert!(trusted.unwrap().is_empty());
+        assert!(!repo.join(".git/nyris").exists());
+    }
+
+    /// Faux pty-host dont chaque `Spawn` attend `go` ; rend aussi le nom des `Spawn` et `Kill` reçus.
+    fn slow_host(go: Arc<Notify>) -> (PtyHostClient, mpsc::UnboundedReceiver<&'static str>) {
+        use nyris_protocol::v1::{
+            HostResponse, PtyHostFrame, host_request::Method, host_response, pty_host_frame::Kind,
+        };
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        let (log, seen) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(Some(frame)) =
+                nyris_protocol::read_frame::<_, PtyHostFrame>(&mut theirs).await
+            {
+                let Some(Kind::Request(req)) = frame.kind else {
+                    continue;
+                };
+                let result = if let Some(Method::Spawn(_)) = req.method {
+                    let _ = log.send("spawn");
+                    go.notified().await;
+                    host_response::Result::Spawned(v1::SpawnOk { pid: 4242 })
+                } else {
+                    let _ = log.send("kill");
+                    host_response::Result::Done(v1::Done {})
+                };
+                let frame = PtyHostFrame {
+                    kind: Some(Kind::Response(HostResponse {
+                        id: req.id,
+                        result: Some(result),
+                    })),
+                };
+                if nyris_protocol::write_frame(&mut theirs, &frame)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let capabilities = vec![crate::pty_host::BATCH.into()];
+        (PtyHostClient::start(ours, capabilities), seen)
+    }
+
+    /// Contexte dont l'espace `w` est un vrai dépôt, devant un `slow_host`. Garder l'émetteur.
+    fn with_slow_host(
+        dir: &Path,
+        go: Arc<Notify>,
+    ) -> (OpCtx, impl Sized, mpsc::UnboundedReceiver<&'static str>) {
+        git::set_env(isolated_env(dir));
+        let mut ctx = with_workspace(dir, &repo(dir), "main", "", "");
+        let (terminals, host) = persisted_in(ctx.projects.db.clone(), dir.join("terminals"));
+        let (client, seen) = slow_host(go);
+        host.send_replace(Some(Arc::new(client)));
+        ctx.terminals = Arc::new(terminals);
+        (ctx, host, seen)
+    }
+
+    /// Script parti après l'échéance : tué, et `conflict` jusqu'à sa mort ; ensuite, un nouveau lancement
+    /// passe.
+    #[tokio::test]
+    async fn late_script_is_killed_and_blocks_reruns() {
+        let dir = tempfile::tempdir().unwrap();
+        let go = Arc::new(Notify::new());
+        let (ctx, _host, mut seen) = with_slow_host(dir.path(), go.clone());
+        let ws = ctx.projects.db().workspace("w").unwrap().unwrap();
+        let script = approved(&ctx, "make");
+        let run = || start_setup(&ctx, &ws, &script);
+        assert_eq!(run().await.unwrap_err().code, "pty_host_unavailable");
+        assert_eq!(seen.recv().await, Some("spawn"));
+        assert_eq!(run().await.unwrap_err().code, "conflict");
+
+        go.notify_one();
+        let next = timeout(Duration::from_secs(5), seen.recv()).await;
+        assert_eq!(next.expect("Kill attendu"), Some("kill"));
+        assert_eq!(run().await.unwrap_err().code, "conflict", "encore vivant");
+        assert_eq!(state(&ctx), "");
+
+        let late = ctx.projects.db().terminals().unwrap().remove(0).id;
+        set_exit(&ctx.terminals, &late, 129);
+        let exited = v1::TerminalExited {
+            terminal_id: late.clone(),
+            code: Some(129),
+        };
+        ctx.terminals
+            .publish(v1::event::Kind::TerminalExited(exited));
+        let released = async {
+            while starting(&ctx.projects, Path::new(&ws.path)).is_none() {
+                tokio::task::yield_now().await;
+            }
+        };
+        timeout(Duration::from_secs(5), released).await.unwrap();
+        go.notify_one();
+        assert_ne!(run().await.unwrap(), late);
+        assert_eq!(state(&ctx), "running");
+    }
+
+    /// Arrêt pendant un lancement que personne n'attend plus : il ne le retient pas.
+    #[tokio::test]
+    async fn shutdown_abandons_late_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _host, _seen) = with_slow_host(dir.path(), Arc::default());
+        let ws = ctx.projects.db().workspace("w").unwrap().unwrap();
+        let script = approved(&ctx, "make");
+        let e = start_setup(&ctx, &ws, &script).await.unwrap_err();
+        assert_eq!(e.code, "pty_host_unavailable");
+        let abandoned = crate::projects::operations::abandon_launches(&ctx);
+        timeout(Duration::from_secs(5), abandoned).await.unwrap();
+        assert!(starting(&ctx.projects, Path::new(&ws.path)).is_some());
     }
 
     /// Setup en cours : `conflict`, avant d'écrire le moindre lanceur. Projet dossier : pas de git, même

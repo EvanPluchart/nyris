@@ -210,6 +210,7 @@ pub(crate) async fn run_with(
     // Veille, activité et suivi des setups aussi, avant de lâcher la base.
     operations::shutdown(&ctx).await;
     state.writes.close().await;
+    operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
     for task in [supervisor, watch, activity, setups] {
         task.abort();

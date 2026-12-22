@@ -400,3 +400,53 @@ async fn exit_noted_before_restart_settles() {
         assert_eq!(f.setup(state).await.setup_terminal_id, ws.setup_terminal_id);
     }
 }
+
+/// Relance le pty-host suspendu (`SIGSTOP`) à la sortie du test, même s'il échoue avant.
+struct Resume(i32);
+
+impl Drop for Resume {
+    fn drop(&mut self) {
+        // SAFETY: `kill(2)` n'a pas de précondition mémoire ; le PID est celui d'un enfant du test.
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+
+/// Pty-host trop lent : l'erreur est rendue, puis le script parti en retard est tué. `conflict` jusqu'à
+/// sa mort : jamais deux setups à la fois, et le premier ne va pas au bout.
+#[tokio::test]
+async fn late_setup_is_killed_before_a_rerun() {
+    let mut home = Home::new().await;
+    let fifo = home.root().join("libere");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let script = "cd \"$ORCA_ROOT_PATH/..\"\ncat libere\necho fin >> trace";
+    let f = home.with_worktree("wt", &yaml(script)).await;
+    let hash = f.hash().await;
+    let host = Resume(home._host.0.id() as i32);
+    // SAFETY: voir `Resume`.
+    assert_eq!(unsafe { libc::kill(host.0, libc::SIGSTOP) }, 0);
+    let late = f.conn.setup_run(&f.ws, &hash).await;
+    assert_eq!(code(late), "pty_host_unavailable");
+    assert_eq!(code(f.conn.setup_run(&f.ws, "").await), "conflict");
+    drop(host);
+
+    let deadline = Instant::now() + common::GUARD;
+    while let Err(ClientError::Daemon(e)) = f.conn.setup_run(&f.ws, "").await {
+        assert_eq!(e.code, "conflict");
+        assert!(Instant::now() < deadline, "réservation jamais rendue");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ws = f.setup("running").await;
+    let terminals = f.conn.terminal_list().await.unwrap();
+    let live: Vec<_> = terminals.iter().filter(|t| !t.exited).collect();
+    assert_eq!(live.len(), 1, "{terminals:?}");
+    assert_eq!(live[0].terminal_id, ws.setup_terminal_id);
+    release(fifo).await;
+    f.setup("succeeded").await;
+    assert_eq!(lines(&home.root().join("trace")), ["fin"]);
+}

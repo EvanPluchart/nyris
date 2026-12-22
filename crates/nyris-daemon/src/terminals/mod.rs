@@ -1905,13 +1905,22 @@ pub(crate) mod tests {
     fn persisted(home: &std::path::Path) -> (Terminals, Arc<Mutex<Db>>, PathBuf) {
         let db = Arc::new(Mutex::new(crate::db::open(&home.join("nyris.db")).unwrap()));
         let dir = home.join("terminals");
-        let (mut terminals, _host) = bare();
+        let (terminals, _host) = persisted_in(db.clone(), dir.clone());
+        (terminals, db, dir)
+    }
+
+    /// `bare` avec sa persistance dans `db` et `dir`.
+    pub(crate) fn persisted_in(
+        db: Arc<Mutex<Db>>,
+        dir: PathBuf,
+    ) -> (Terminals, watch::Sender<Host>) {
+        let (mut terminals, host) = bare();
         terminals.persist = Some(Persist {
             db: db.clone(),
-            dir: dir.clone(),
+            dir,
         });
-        terminals.out.db = Some(db.clone());
-        (terminals, db, dir)
+        terminals.out.db = Some(db);
+        (terminals, host)
     }
 
     /// Un terminal connu en base : point de reprise « avant-<id> » à l'offset 100, puis `data` au journal.
