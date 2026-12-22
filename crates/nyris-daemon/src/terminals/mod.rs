@@ -77,6 +77,13 @@ type Streams = Arc<Mutex<HashMap<(u64, u64), Option<AbortHandle>>>>;
 /// Rendu d'un client : palette et taille de cellule en pixels.
 type ClientInfo = (ReplyPalette, (u16, u16));
 
+/// Activité d'un terminal d'espace, par identifiant d'espace (`projects::activity::run`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Activity {
+    Started(String),
+    Typed(String),
+}
+
 /// Environnement du shell de connexion, résolu une fois au démarrage du démon.
 enum LoginEnv {
     Pending,
@@ -134,6 +141,8 @@ pub(crate) struct Terminals {
     /// les terminaux ou la disposition l'attendent (`wait_restored`), sans quoi un client verrait une
     /// liste partielle et retirerait de sa disposition les terminaux pas encore restaurés.
     restored: watch::Sender<bool>,
+    /// Activité des terminaux d'espace (`Terminals::activity`).
+    activity: broadcast::Sender<Activity>,
 }
 
 /// Création comptée dans le plafond jusqu'à son inscription dans la carte, ou son échec.
@@ -283,6 +292,7 @@ pub(crate) fn start(
         login_env: login,
         login_deadline: tokio::time::Instant::now() + LOGIN_ENV_TIMEOUT,
         restored: watch::Sender::new(false),
+        activity: broadcast::channel(EVENTS).0,
     });
     // Terminaux tués à la demande, oubliés une fois leur sortie accusée (`session::acks`).
     let weak = Arc::downgrade(&terminals);
@@ -371,6 +381,29 @@ impl Terminals {
     /// Émetteur des événements des connexions, partagé avec les projets.
     pub(crate) fn event_sender(&self) -> broadcast::Sender<v1::Event> {
         self.out.events.clone()
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
+    pub(crate) fn activity(&self) -> broadcast::Receiver<Activity> {
+        self.activity.subscribe()
+    }
+
+    /// Terminaux non sortis, par espace.
+    #[cfg_attr(not(test), expect(dead_code, reason = "câblé par la tâche 6"))]
+    pub(crate) fn live_by_workspace(&self) -> HashMap<String, u32> {
+        let mut live = HashMap::new();
+        for term in self.map().values() {
+            let meta = term.meta();
+            if let (Some(ws), None) = (&meta.workspace_id, meta.exit) {
+                *live.entry(ws.clone()).or_default() += 1;
+            }
+        }
+        live
+    }
+
+    /// Espace du terminal `terminal_id`, `None` hors espace ou s'il est inconnu.
+    pub(crate) fn workspace_of(&self, terminal_id: &str) -> Option<String> {
+        self.get(terminal_id)?.meta().workspace_id.clone()
     }
 
     /// Diffuse `kind` à toutes les connexions.
@@ -1038,7 +1071,7 @@ impl Terminals {
         );
         let term = match started {
             Ok(term) => {
-                term.meta().workspace_id = workspace_id;
+                term.meta().workspace_id = workspace_id.clone();
                 term
             }
             Err(e) => {
@@ -1058,6 +1091,10 @@ impl Terminals {
             let mut map = self.map();
             map.insert(id.clone(), term.clone());
             drop(reserved);
+        }
+        // Inscrit : `live_by_workspace` le compte déjà.
+        if let Some(ws) = workspace_id {
+            let _ = self.activity.send(Activity::Started(ws));
         }
         let spawn = v1::Spawn {
             pty_id: id.clone(),
@@ -1245,6 +1282,11 @@ impl Terminals {
         permit: mpsc::OwnedPermit<Envelope>,
     ) {
         let result = self.queue(conn, &req.terminal_id, None, Some(Op::Write(req.data)));
+        if result.is_ok()
+            && let Some(ws) = self.workspace_of(&req.terminal_id)
+        {
+            let _ = self.activity.send(Activity::Typed(ws));
+        }
         permit.send(response(id, done(result)));
     }
 
@@ -1602,6 +1644,7 @@ mod tests {
             login_env: watch::channel(LoginEnv::Failed).1,
             login_deadline: tokio::time::Instant::now(),
             restored: watch::Sender::new(true),
+            activity: broadcast::channel(EVENTS).0,
         };
         (terminals, host_tx)
     }
@@ -1622,6 +1665,55 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("{what} : pas vu en {WAIT:?}"));
+    }
+
+    /// Deux terminaux de l'espace `w`, dont un sorti, et un hors espace : seul le vivant de `w` compte.
+    #[tokio::test]
+    async fn live_by_workspace_counts_running_only() {
+        let (terminals, _host) = bare();
+        for id in ["a", "b"] {
+            add(&terminals, id).meta().workspace_id = Some("w".into());
+        }
+        add(&terminals, "hors");
+        terminals.get("b").unwrap().meta().exit = Some(Some(0));
+        let live = terminals.live_by_workspace();
+        assert_eq!(live, HashMap::from([("w".to_string(), 1)]));
+    }
+
+    /// Une frappe acceptée publie `Typed` pour un terminal d'espace, rien hors espace.
+    #[tokio::test]
+    async fn typed_activity_for_workspace_terminals_only() {
+        let (terminals, _host) = bare();
+        add(&terminals, "t").meta().workspace_id = Some("w".into());
+        add(&terminals, "hors");
+        let mut activity = terminals.activity();
+        let (tx, mut rx) = mpsc::channel(4);
+        let conn = crate::server::ConnHandle {
+            tx: tx.clone(),
+            id: 1,
+            kind: v1::ClientKind::Desktop,
+        };
+        for id in ["t", "hors"] {
+            let req = v1::TerminalInput {
+                terminal_id: id.into(),
+                data: b"x".to_vec(),
+            };
+            let permit = tx.clone().reserve_owned().await.unwrap();
+            terminals.input(&conn, 7, req, permit);
+            let reply = rx.recv().await.unwrap();
+            assert!(
+                !matches!(
+                    reply.kind,
+                    Some(envelope::Kind::Response(v1::Response {
+                        result: Some(response::Result::Error(_)),
+                        ..
+                    }))
+                ),
+                "{reply:?}"
+            );
+        }
+        assert_eq!(activity.try_recv().unwrap(), Activity::Typed("w".into()));
+        assert!(activity.try_recv().is_err());
     }
 
     /// Un émulateur qui panique ferme son terminal (sortie au code inconnu) ; les autres continuent.
