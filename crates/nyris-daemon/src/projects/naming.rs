@@ -7,6 +7,7 @@
 //! chemin (`src/main/ipc/worktrees/paths/worktree-logic.ts`).
 
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -24,6 +25,11 @@ use crate::terminals::shell::settings_object;
 const MAX_TRIES: u32 = 100;
 /// NFC réordonne une suite de marques en temps quadratique : une suite de cette longueur devient `-`.
 const MAX_MARKS: usize = 64;
+
+/// Octets gardés d'un nom de dossier : un nom de fichier en tient 255, moins le suffixe de collision, le
+/// `.lock` que git ajoute à la branche et un préfixe aplati (`evan-`). Orca n'a pas de limite ici.
+// ponytail: fixe ; un préfixe aplati de plus de 45 octets ferait encore échouer git.
+const MAX_NAME: usize = 200;
 
 /// Réglages `workspaces` de `settings.json`.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,7 +62,7 @@ pub(crate) fn workspace_settings(settings: &Path) -> WorkspaceSettings {
     let prefix = sanitize(get("naming_prefix"), cfg!(windows));
     WorkspaceSettings {
         naming: match get("naming") {
-            "prefix" if !prefix.is_empty() => Naming::Prefix(prefix),
+            "prefix" if !prefix.is_empty() => Naming::Prefix(cut(&prefix).to_owned()),
             _ => Naming::Creatures,
         },
         branch_prefix: match get("branch_prefix") {
@@ -73,7 +79,8 @@ fn non_blank(s: &str) -> Option<&str> {
 }
 
 /// Racine des espaces : celle de l'emplacement, sinon `workspaces.dir`, sinon
-/// `<home>/nyris/workspaces`. `~` développé, chemin relatif résolu depuis le dépôt.
+/// `<home>/nyris/workspaces`. `~` développé, chemin relatif résolu depuis le dépôt. `home` vide
+/// (inconnu) ou `~autre` : chemin relatif, que `plan_name` refuse.
 pub(crate) fn workspaces_root(
     settings: &WorkspaceSettings,
     checkout: &CheckoutRow,
@@ -87,14 +94,14 @@ pub(crate) fn workspaces_root(
     let Some(dir) = set else {
         return home.join("nyris").join("workspaces");
     };
-    let dir = match dir.strip_prefix('~') {
+    match dir.strip_prefix('~') {
         Some("") => home.to_path_buf(),
         Some(rest) if rest.starts_with(std::path::is_separator) => {
             home.join(rest.trim_start_matches(std::path::is_separator))
         }
-        _ => dir.into(),
-    };
-    Path::new(&checkout.path).join(dir)
+        Some(_) => dir.into(),
+        None => Path::new(&checkout.path).join(dir),
+    }
 }
 
 fn re(pattern: &str) -> Regex {
@@ -111,7 +118,7 @@ pub(crate) fn sanitize(input: &str, windows: bool) -> String {
     static HYPHENS: LazyLock<Regex> = LazyLock::new(|| re(r"-{2,}"));
     static DOTS: LazyLock<Regex> = LazyLock::new(|| re(r"\.{2,}"));
     static DEVICE: LazyLock<Regex> =
-        LazyLock::new(|| re(r"(?i)^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]) *(?:\.|$)"));
+        LazyLock::new(|| re(r"(?i)^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)"));
 
     let s = MARKS.replace_all(input, |c: &Captures| {
         let run = &c[0];
@@ -132,6 +139,11 @@ pub(crate) fn sanitize(input: &str, windows: bool) -> String {
     } else {
         s.to_owned()
     }
+}
+
+/// Nom nettoyé, `MAX_NAME` octets au plus.
+fn cut(name: &str) -> &str {
+    name[..name.floor_char_boundary(MAX_NAME)].trim_end_matches(['.', '-'])
 }
 
 /// `sanitize`, sans la fin `.lock` que git refuse.
@@ -242,7 +254,8 @@ pub(crate) struct NamePlan<'a> {
     pub root: &'a Path,
     /// Dossier du dépôt sous `root`.
     pub repo: &'a str,
-    pub prefix: Option<&'a str>,
+    /// Mis tel quel devant le nom de branche : `evan/`, `evan-` ou vide.
+    pub prefix: &'a str,
     pub windows: bool,
 }
 
@@ -256,7 +269,7 @@ pub(crate) struct Planned {
     pub path: PathBuf,
 }
 
-/// Nom, dossier, branche et chemin d'un nouvel espace. Chemin existant, `taken(chemin, branche)` ou nom
+/// Nom, dossier, branche et chemin d'un nouvel espace. Chemin existant ou illisible, `taken(chemin, branche)` ou nom
 /// retiré : un nom saisi prend `-2`, `-3`…, un nom généré est retiré au sort (ou compté) de nouveau.
 /// `invalid_name` après 100 essais, ou si le chemin sortirait de `<root>/<repo>`.
 pub(crate) fn plan_name(
@@ -278,21 +291,18 @@ pub(crate) fn plan_name(
     let retired: HashSet<String> = plan.retired.iter().map(|n| n.to_lowercase()).collect();
     let mut avoid: HashSet<String> = plan.used.union(&retired).cloned().collect();
     let base = sanitize(typed, plan.windows);
+    let base = cut(&base);
     for n in 1..=MAX_TRIES {
-        let dir = match (base.as_str(), n) {
+        let dir = match (base, n) {
             ("", _) => generated_name(plan.naming, &avoid, plan.exhausted_tiers, random),
             (base, 1) => base.to_owned(),
             (base, n) => format!("{base}-{n}"),
         };
-        let leaf = branch_segment(&dir, plan.windows);
-        let branch = match plan.prefix {
-            Some(prefix) => format!("{prefix}/{leaf}"),
-            None => leaf,
-        };
+        let branch = format!("{}{}", plan.prefix, branch_segment(&dir, plan.windows));
         let path = parent.join(&dir);
         // Un lien cassé occupe aussi la place.
         if !retired.contains(&dir.to_lowercase())
-            && path.symlink_metadata().is_err()
+            && matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
             && !taken(&path, &branch)
         {
             return Ok(Planned {
@@ -344,7 +354,7 @@ mod tests {
             exhausted_tiers: 0,
             root,
             repo: "repo",
-            prefix: Some("evan"),
+            prefix: "evan/",
             windows: false,
         }
     }
@@ -375,6 +385,10 @@ mod tests {
             ("con", "_con"),
             ("aux.txt", "_aux.txt"),
             ("Lpt9", "_Lpt9"),
+            ("COM¹", "_COM¹"),
+            ("com².log", "_com².log"),
+            ("lpt³", "_lpt³"),
+            ("com⁴", "com⁴"),
             ("com0", "com0"),
             ("console", "console"),
         ] {
@@ -447,7 +461,7 @@ mod tests {
         );
         // Dossier et branche se nettoient chacun à leur façon ; sans préfixe, la branche est nue.
         let bare = NamePlan {
-            prefix: None,
+            prefix: "",
             ..input
         };
         let p = plan_name("wip.lock", &bare, &free, &mut |_| 0).unwrap();
@@ -455,6 +469,46 @@ mod tests {
             (p.dir.as_str(), p.branch.as_str()),
             ("wip.lock", "wip-lock")
         );
+    }
+
+    /// Dossier et branche tiennent dans un nom de fichier, suffixe compris, que le parent existe ou non.
+    #[test]
+    fn long_names_are_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let used = set(&[]);
+        let input = plan(dir.path(), &Naming::Creatures, &used);
+        let long = "日".repeat(300);
+        let p = plan_name(&long, &input, &|_, _| false, &mut |_| 0).unwrap();
+        assert_eq!((p.display, p.dir), (long.clone(), "日".repeat(66)));
+        std::fs::create_dir_all(&p.path).unwrap();
+        let p = plan_name(&long, &input, &|_, _| false, &mut |_| 0).unwrap();
+        assert_eq!(p.dir, format!("{}-2", "日".repeat(66)));
+        // Coupé sur un tiret : il part aussi.
+        let typed = format!("{}-{}", "a".repeat(199), "b".repeat(99));
+        let p = plan_name(&typed, &input, &|_, _| false, &mut |_| 0).unwrap();
+        assert_eq!(p.dir, "a".repeat(199));
+
+        let file = dir.path().join("settings.json");
+        let json = format!(
+            r#"{{"workspaces":{{"naming":"prefix","naming_prefix":"{}"}}}}"#,
+            "a".repeat(300)
+        );
+        std::fs::write(&file, json).unwrap();
+        assert_eq!(
+            workspace_settings(&file).naming,
+            Naming::Prefix("a".repeat(200))
+        );
+    }
+
+    /// Chemin que le système refuse de lire : pas libre pour autant.
+    #[test]
+    fn unreadable_path_is_not_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let used = set(&[]);
+        let root = dir.path().join("a".repeat(300));
+        let input = plan(&root, &Naming::Creatures, &used);
+        let e = plan_name("x", &input, &|_, _| false, &mut |_| 0).unwrap_err();
+        assert_eq!(e.code, "invalid_name");
     }
 
     #[test]

@@ -80,10 +80,10 @@ pub(crate) async fn plan(
     let auto_branch = given.is_empty() && !req.existing_branch;
     let (prefix, branches) = if auto_branch {
         let imported = checkout.git_username.as_deref();
-        (
-            branch_prefix(repo, &settings.branch_prefix, imported).await,
-            branch_names(repo).await?,
-        )
+        let prefix = branch_prefix(repo, &settings.branch_prefix, imported).await;
+        let branches = branch_names(repo).await?;
+        let prefix = prefix.map(|p| joined_prefix(&branches, &p));
+        (prefix.unwrap_or_default(), branches)
     } else {
         Default::default()
     };
@@ -99,7 +99,7 @@ pub(crate) async fn plan(
             exhausted_tiers,
             root: &workspaces_root(&settings, &checkout, home),
             repo: name.strip_suffix(".git").unwrap_or(&name),
-            prefix: prefix.as_deref(),
+            prefix: &prefix,
             windows: cfg!(windows),
         },
         &|path, branch| {
@@ -149,17 +149,26 @@ async fn branch_names(repo: &Path) -> Result<Branches, v1::Error> {
     Ok(branches)
 }
 
-/// `branch` existe, une branche est au-dessous d'elle, ou une branche locale au-dessus : git ne garde
-/// pas `a` et `a/b` ensemble, mais `a` chez un distant ne gêne pas `a/b` ici.
+/// `<prefix>/`, chaque `/` précédé d'une branche locale devenant `-` : à côté d'une branche `evan`, git
+/// refuse `evan/x`, donc `evan-x` (Orca, `flattenBlockedBranchSegment`). Un distant ne gêne pas.
+fn joined_prefix(branches: &Branches, prefix: &str) -> String {
+    prefix.split('/').fold(String::new(), |mut joined, part| {
+        joined += part;
+        let blocked = branches.local.contains(&joined.to_lowercase());
+        joined.push(if blocked { '-' } else { '/' });
+        joined
+    })
+}
+
+/// `branch` existe, ou une branche est au-dessous d'elle : git ne garde pas `a` et `a/b` ensemble.
+/// Au-dessus : voir `joined_prefix`.
 fn branch_taken(branches: &Branches, branch: &str) -> bool {
     let branch = branch.to_lowercase();
-    let under = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
-    let blocks = |b: &String| *b == branch || under(b, &branch);
-    branches
-        .local
-        .iter()
-        .any(|b| blocks(b) || under(&branch, b))
-        || branches.remote.iter().any(blocks)
+    let blocks = |b: &String| {
+        b.strip_prefix(&branch)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    branches.local.iter().chain(&branches.remote).any(blocks)
 }
 
 pub(crate) async fn start(
@@ -277,7 +286,7 @@ mod tests {
         .unwrap();
         let e = plan(asked("x", "", false)).await.unwrap_err();
         assert_eq!(e.code, "invalid_name");
-        // Branche locale nommée comme le préfixe : git refuserait `bloc/x`.
+        // Branche locale nommée comme le préfixe : git refuse `bloc/x`, d'où la forme plate.
         std::fs::write(
             &settings,
             r#"{"workspaces":{"branch_prefix":"custom","branch_prefix_custom":"bloc"}}"#,
@@ -285,10 +294,57 @@ mod tests {
         .unwrap();
         assert_eq!(plan(asked("x", "", false)).await.unwrap().branch, "bloc/x");
         sh_git(&repo, &["branch", "bloc"]);
-        let e = plan(asked("x", "", false)).await.unwrap_err();
-        assert_eq!(e.code, "invalid_name");
+        let p = plan(asked("x", "", false)).await.unwrap();
+        assert_eq!((p.branch.as_str(), p.dir.as_str()), ("bloc-x", "x"));
+        sh_git(&repo, &["branch", &p.branch]);
+        let p = plan(asked("x", "", false)).await.unwrap();
+        assert_eq!(p.branch, "bloc-x-2");
         let unknown = v1::WorkspaceCreatePreview::default();
         assert_eq!(plan(unknown).await.unwrap_err().code, "unknown_project");
+    }
+
+    #[test]
+    fn flat_prefix_cases() {
+        let names = |n: &[&str]| n.iter().map(|n| n.to_string()).collect();
+        let branches = Branches {
+            local: names(&["evan", "equipe", "a", "a-b", "x/y"]),
+            remote: names(&["loin"]),
+        };
+        for (prefix, want) in [
+            ("libre", "libre/"),
+            ("evan", "evan-"),
+            ("Evan", "Evan-"),
+            ("equipe/evan", "equipe-evan/"),
+            ("a/b", "a-b-"),
+            ("x/y", "x/y-"),
+            ("x", "x/"),
+            ("loin", "loin/"),
+        ] {
+            assert_eq!(joined_prefix(&branches, prefix), want, "{prefix}");
+        }
+    }
+
+    /// Dossier personnel inconnu : `~` est refusé, jamais pris pour un dossier du dépôt.
+    #[tokio::test]
+    async fn tilde_without_home_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let projects = project(dir.path(), "git", &repo);
+        let settings = dir.path().join("settings.json");
+        for (root, home) in [("~", ""), ("~/x", ""), ("~autre/x", ""), ("~autre/x", "/h")] {
+            let json = format!(r#"{{"workspaces":{{"dir":"{root}"}}}}"#);
+            std::fs::write(&settings, json).unwrap();
+            let e = plan(
+                &projects,
+                &settings,
+                Path::new(home),
+                &asked("x", "", false),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e.code, "invalid_name", "{root} {home}");
+        }
     }
 
     /// Une seule créature ni vivante ni retirée : elle est proposée.
