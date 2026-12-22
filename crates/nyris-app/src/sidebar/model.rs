@@ -238,6 +238,26 @@ impl ProjectsModel {
         self.start_writer(cx);
     }
 
+    /// Instantané que l'app vient de lire (ajout, création) : pris s'il n'est pas plus ancien que
+    /// le nôtre, pour afficher aussitôt l'espace créé sans attendre `ProjectsChanged`.
+    pub fn take_snapshot(&mut self, snapshot: v1::ProjectSnapshot, cx: &mut Context<Self>) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.revision > snapshot.revision)
+        {
+            return;
+        }
+        self.adopt_snapshot(snapshot, cx);
+    }
+
+    /// Profil d'Orca posé sans démon (tests de vue).
+    #[cfg(test)]
+    pub(crate) fn set_orca_profile(&mut self, found: Option<bool>, cx: &mut Context<Self>) {
+        self.orca_profile = found;
+        cx.notify();
+    }
+
     /// Instantané posé sans démon (tests de vue).
     #[cfg(test)]
     pub(crate) fn set_snapshot(&mut self, snapshot: v1::ProjectSnapshot, cx: &mut Context<Self>) {

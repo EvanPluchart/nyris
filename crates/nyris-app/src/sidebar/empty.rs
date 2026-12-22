@@ -1,26 +1,33 @@
 //! États vides de la barre de projets : chargement, démon injoignable ou trop ancien, aucun projet,
 //! tous masqués, filtres qui cachent tout.
 
-use gpui::{AnyElement, App, Entity, div, prelude::*};
+use gpui::{Action as _, AnyElement, App, Entity, div, prelude::*};
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, v_flex};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 
 use super::model::{ProjectsModel, ProjectsStatus};
 use super::plan::Empty;
 use super::state::Filters;
+use crate::commands::{AddProject, ImportFromOrca};
 
 /// Message à montrer sous les lignes ; `None` : rien. Sans instantané, seul l'état de la connexion
 /// compte ; démon trop ancien : l'explication, sans bouton (« Réessayer » est dans la barre d'état).
+/// Aucun projet : « Ajouter un projet » (avec `shortcut`, son raccourci), et « Importer depuis
+/// Orca » s'il y a un profil.
 pub fn empty_state(
     status: ProjectsStatus,
     empty: Option<Empty>,
     has_snapshot: bool,
     model: &Entity<ProjectsModel>,
+    shortcut: Option<String>,
     cx: &App,
 ) -> Option<AnyElement> {
     let text = empty_text(status, empty, has_snapshot)?;
-    let filtered =
-        status != ProjectsStatus::Unsupported && has_snapshot && empty == Some(Empty::Filtered);
+    let usable = status != ProjectsStatus::Unsupported && has_snapshot;
+    let filtered = usable && empty == Some(Empty::Filtered);
+    let none = usable && empty == Some(Empty::NoProjects);
+    let orca = none && model.read(cx).orca_profile() == Some(true);
     let model = model.clone();
     Some(
         v_flex()
@@ -47,6 +54,36 @@ pub fn empty_state(
                                     })
                                 }),
                         ),
+                )
+            })
+            .when(none, |col| {
+                col.child(
+                    h_flex()
+                        .gap_2()
+                        .debug_selector(|| "sidebar-empty-add".into())
+                        .child(
+                            Button::new("sidebar-empty-add")
+                                .label("Ajouter un projet")
+                                .outline()
+                                .xsmall()
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(AddProject.boxed_clone(), cx)
+                                }),
+                        )
+                        .children(shortcut.map(Kbd::label)),
+                )
+            })
+            .when(orca, |col| {
+                col.child(
+                    div().debug_selector(|| "sidebar-empty-orca".into()).child(
+                        Button::new("sidebar-empty-orca")
+                            .label("Importer depuis Orca")
+                            .outline()
+                            .xsmall()
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(ImportFromOrca.boxed_clone(), cx)
+                            }),
+                    ),
                 )
             })
             .into_any_element(),

@@ -41,7 +41,10 @@ actions!(
         ClearPaneTitle,
         OpenQuickCommands,
         ImportTerminalConfig,
-        ToggleFloatingTerminal
+        ToggleFloatingTerminal,
+        AddProject,
+        CreateRepository,
+        ImportFromOrca
     ]
 );
 
@@ -283,6 +286,24 @@ pub fn commands() -> Vec<CommandInfo> {
             "Terminal",
             &["flottant", "afficher", "masquer", "floating"],
         ),
+        command(
+            AddProject,
+            "Ajouter un projet…",
+            "Projets",
+            &["dossier", "dépôt", "ouvrir"],
+        ),
+        command(
+            CreateRepository,
+            "Créer un dépôt…",
+            "Projets",
+            &["nouveau", "git", "init"],
+        ),
+        command(
+            ImportFromOrca,
+            "Importer depuis Orca…",
+            "Projets",
+            &["orca", "projets", "migrer"],
+        ),
     ]
 }
 
@@ -317,6 +338,10 @@ mod tests {
         // de recherche, deux de titre, une de commandes rapides, une d'import, une de terminal flottant.
         let terminal = list.iter().filter(|c| c.category == "Terminal").count();
         assert_eq!(terminal, 24);
+        // Ajouter un projet, créer un dépôt, importer depuis Orca ; les menus (tâche 8) et la
+        // navigation (tâche 6) en ajoutent.
+        let projets = list.iter().filter(|c| c.category == "Projets").count();
+        assert_eq!(projets, 3);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

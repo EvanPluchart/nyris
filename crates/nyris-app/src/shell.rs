@@ -23,12 +23,12 @@ use tokio::sync::broadcast;
 use tokio::time::timeout;
 
 use crate::commands::{
-    ClearPaneTitle, ClosePane, CopyTerminalContext, FocusNextPane, FocusNextRegion, FocusPrevPane,
-    FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, ImportTerminalConfig,
-    NewTerminal, OpenPalette, OpenQuickCommands, OpenSettings, RenamePane, RetryDaemon, SplitDown,
-    SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
-    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleFloatingTerminal,
-    ToggleSidebar,
+    AddProject, ClearPaneTitle, ClosePane, CopyTerminalContext, CreateRepository, FocusNextPane,
+    FocusNextRegion, FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease,
+    FontSizeReset, ImportFromOrca, ImportTerminalConfig, NewTerminal, OpenPalette,
+    OpenQuickCommands, OpenSettings, RenamePane, RetryDaemon, SplitDown, SplitRight, TerminalClear,
+    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleFloatingTerminal, ToggleSidebar,
 };
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive, status_label};
 use crate::floating::Floating;
@@ -39,6 +39,7 @@ use crate::palette::open_palette;
 use crate::regions::Region;
 use crate::sidebar::model::{ProjectsModel, ProjectsStatus};
 use crate::sidebar::view::{SidebarEvent, SidebarView};
+use crate::sidebar::{add, import};
 use crate::terminal::view::offline_hint;
 use crate::workspace::{Emptied, SpaceGone, Workspace};
 
@@ -253,6 +254,11 @@ impl Shell {
             shell.activate_workspace("", false, window, cx)
         });
         [observe, gone]
+    }
+
+    /// Connexion au démon de l'espace affiché ; `None` hors ligne.
+    pub(crate) fn connection(&self, cx: &App) -> Option<Arc<Connection>> {
+        self.workspace.read(cx).connection()
     }
 
     /// Espace affiché : `""` pour `main`, sinon l'identifiant de l'espace du projet.
@@ -922,6 +928,13 @@ impl Render for Shell {
             .on_action(cx.listener(|s, _: &FontSizeReset, w, cx| s.font_size(None, w, cx)))
             .on_action(cx.listener(|s, _: &ImportTerminalConfig, w, cx| s.import_config(w, cx)))
             .on_action(cx.listener(|s, _: &ToggleFloatingTerminal, w, cx| s.toggle_floating(w, cx)))
+            .on_action(cx.listener(|s, _: &AddProject, w, cx| add::add_project(s, w, cx)))
+            .on_action(
+                cx.listener(|s, _: &CreateRepository, w, cx| add::create_repository(s, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &ImportFromOrca, w, cx| import::import_from_orca(s, w, cx)),
+            )
             .child(title_bar(&hints, &title, cx))
             .child(
                 h_flex()
@@ -2295,6 +2308,25 @@ mod tests {
             frame(cx);
             assert_eq!(shell.read_with(cx, |s, cx| s.current_space(cx)), space);
         }
+    }
+
+    /// Hors ligne : ⊕ de la barre et les commandes « Projets » arrivent à la coquille, qui dit que
+    /// le démon manque, sans sélecteur de dossier ni dialogue.
+    #[gpui::test]
+    fn project_commands_reach_shell_offline(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        let b = cx.debug_bounds("sidebar-add").expect("⊕");
+        cx.simulate_click(b.center(), gpui::Modifiers::none());
+        frame(cx);
+        cx.dispatch_action(CreateRepository);
+        cx.dispatch_action(ImportFromOrca);
+        frame(cx);
+        assert!(!cx.did_prompt_for_paths());
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(window.notifications(cx).len(), 1, "« Démon déconnecté »");
+        });
     }
 
     fn with_projects(shell: &Entity<Shell>, cx: &mut VisualTestContext) {

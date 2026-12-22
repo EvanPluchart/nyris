@@ -3,11 +3,11 @@
 use gpui::{Action, NoAction};
 
 use crate::commands::{
-    ClosePane, CloseWindow, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion,
-    FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal, OpenKeybindings, OpenPalette,
-    OpenSettings, Quit, SplitDown, SplitRight, TerminalCopy, TerminalFind, TerminalFindNext,
-    TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
-    ToggleFloatingTerminal, ToggleSidebar,
+    AddProject, ClosePane, CloseWindow, FocusNextPane, FocusNextRegion, FocusPrevPane,
+    FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal,
+    OpenKeybindings, OpenPalette, OpenSettings, Quit, SplitDown, SplitRight, TerminalCopy,
+    TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll,
+    TerminalSelectMode, ToggleFloatingTerminal, ToggleSidebar,
 };
 use crate::sidebar::nav::{
     CollapseOrParent, Confirm, ExpandOrChild, SelectFirst, SelectLast, SelectNext, SelectPageDown,
@@ -148,6 +148,8 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             Box::new(ToggleFloatingTerminal),
             None,
         ),
+        // Projets, partout (spec J3 §5.10).
+        (pick("cmd-o", "ctrl-shift-o"), Box::new(AddProject), None),
         // Barre de gauche, liste focalisée (spec J3 §5.10, Orca `use-keyboard.ts`). Un champ ou un
         // menu posé dans la barre prend son propre contexte et y lie `NoAction` à ces touches.
         ("up", Box::new(SelectPrev), Some("Sidebar")),
@@ -380,6 +382,14 @@ mod tests {
             None,
         ),
         // `TerminalClear`, `TerminalReset`, `CopyTerminalContext` : sans raccourci (Orca).
+        // Projets (spec J3 §5.10).
+        (
+            "cmd-o",
+            "ctrl-shift-o",
+            "ctrl-shift-o",
+            "nyris::AddProject",
+            None,
+        ),
         // Barre de gauche, liste focalisée (spec J3 §5.10) : mêmes touches partout.
         ("up", "up", "up", "sidebar::SelectPrev", Some("Sidebar")),
         (

@@ -4,11 +4,12 @@
 use std::path::{MAIN_SEPARATOR, Path};
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
-    ScrollHandle, SharedString, Stateful, Subscription, Window, div, prelude::*, px,
+    Action as _, AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight,
+    Hsla, ScrollHandle, SharedString, Stateful, Subscription, Window, div, prelude::*, px,
 };
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, h_flex, v_flex};
 use nyris_protocol::v1;
 use nyris_ui::contrast::parse_hex;
 
@@ -21,6 +22,8 @@ use super::nav::{
 };
 use super::plan::{HeaderKind, Plan, PlanInput, Row, label, plan};
 use super::state::{CardStyle, SidebarState, status_color};
+use crate::commands::AddProject;
+use crate::keymap::shortcut_text;
 
 pub enum SidebarEvent {
     /// Espace à afficher (`""` : hors projet).
@@ -456,7 +459,15 @@ impl Render for SidebarView {
             }
             _ => Vec::new(),
         };
-        let empty = empty_state(status, plan.empty, snap.is_some(), &self.model, cx);
+        let add_keys = shortcut_text(&AddProject, &self.focus_handle, window, cx);
+        let empty = empty_state(
+            status,
+            plan.empty,
+            snap.is_some(),
+            &self.model,
+            add_keys.clone(),
+            cx,
+        );
         let keyboard_focus =
             focused && window.is_window_active() && window.last_input_was_keyboard();
         let theme = cx.theme();
@@ -468,7 +479,23 @@ impl Render for SidebarView {
             .text_color(theme.sidebar_foreground)
             .border_r_1()
             .border_color(theme.sidebar_border)
-            .child(section("PROJETS", theme))
+            .child(
+                section("PROJETS", theme).justify_between().child(
+                    div().debug_selector(|| "sidebar-add".into()).child(
+                        Button::new("sidebar-add")
+                            .label("⊕")
+                            .ghost()
+                            .xsmall()
+                            .tooltip(match add_keys {
+                                Some(keys) => format!("Ajouter un projet ({keys})"),
+                                None => "Ajouter un projet".into(),
+                            })
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(AddProject.boxed_clone(), cx)
+                            }),
+                    ),
+                ),
+            )
             .child(
                 // Anneau de la liste focalisée au clavier, comme celui des régions F6 ; autour d'elle :
                 // sur la liste même, la bordure rognerait la ligne qu'on fait défiler en vue.
@@ -977,6 +1004,59 @@ mod tests {
         s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
         s.frame();
         assert_eq!(s.selected().as_deref(), Some("ws:gone"));
+    }
+
+    /// Aucun projet : « Ajouter un projet » avec son raccourci, « Importer depuis Orca » seulement
+    /// si un profil existe ; chaque bouton (et ⊕ de l'en-tête) envoie sa commande.
+    #[gpui::test]
+    fn empty_offers_add_and_import(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let seen = sent.clone();
+        s.cx.update(|_, cx| {
+            let add = seen.clone();
+            cx.on_action(move |_: &AddProject, _| add.borrow_mut().push("add"));
+            cx.on_action(move |_: &crate::commands::ImportFromOrca, _| {
+                seen.borrow_mut().push("orca")
+            });
+        });
+        let mut snap = fixture();
+        snap.projects.clear();
+        snap.workspaces.clear();
+        snap.groups.clear();
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
+        s.frame();
+        assert!(s.cx.debug_bounds("sidebar-empty").is_some());
+        assert!(s.cx.debug_bounds("sidebar-empty-add").is_some());
+        assert!(
+            s.cx.debug_bounds("sidebar-empty-orca").is_none(),
+            "profil inconnu"
+        );
+        let keys = s.cx.update(|window, cx| {
+            let focus = s.view.read(cx).focus_handle().clone();
+            shortcut_text(&AddProject, &focus, window, cx)
+        });
+        assert!(keys.is_some(), "⌘O / Ctrl+Maj+O lu dans le keymap");
+        s.model
+            .update(s.cx, |m, cx| m.set_orca_profile(Some(false), cx));
+        s.frame();
+        assert!(
+            s.cx.debug_bounds("sidebar-empty-orca").is_none(),
+            "pas de profil"
+        );
+        s.model
+            .update(s.cx, |m, cx| m.set_orca_profile(Some(true), cx));
+        s.frame();
+        for selector in ["sidebar-empty-add", "sidebar-empty-orca", "sidebar-add"] {
+            let b = s.cx.debug_bounds(selector).expect(selector);
+            // Le bouton est à gauche de sa ligne (le raccourci suit).
+            s.cx.simulate_click(
+                gpui::point(b.origin.x + px(12.), b.center().y),
+                Modifiers::none(),
+            );
+            s.frame();
+        }
+        assert_eq!(*sent.borrow(), ["add", "orca", "add"]);
     }
 
     /// Focus sur le bouton de l'état vide : Entrée le presse, la barre ne la prend pas.
