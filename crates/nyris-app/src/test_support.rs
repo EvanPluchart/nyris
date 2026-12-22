@@ -23,10 +23,7 @@ use nyris_runtime::token;
 mod test_git;
 
 // La fenêtre réelle sur ce démon, et git isolé, pour les tests des autres modules.
-// ponytail: `Harness`, `frame` (tâches 4, 5) et `sh_git` (tâche 8) n'ont pas encore d'appelant.
-#[allow(unused_imports)]
 pub(crate) use crate::workspace::harness::{Harness, block, frame, init, open_shell, wait};
-#[allow(unused_imports)]
 pub(crate) use test_git::sh_git;
 
 const WAIT: Duration = Duration::from_secs(10);

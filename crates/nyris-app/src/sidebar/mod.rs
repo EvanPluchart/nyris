@@ -16,6 +16,7 @@ pub mod add;
 pub mod card;
 pub mod empty;
 pub mod import;
+pub mod menu;
 pub mod model;
 pub mod nav;
 pub mod plan;
@@ -75,10 +76,9 @@ pub(crate) fn project_conn(
 /// Espace racine du projet `id` : celui au chemin de son emplacement (décision 8 du plan ; un
 /// worktree lié ajouté par son chemin est sa propre racine).
 pub fn root_workspace<'a>(snap: &'a v1::ProjectSnapshot, id: &str) -> Option<&'a v1::Workspace> {
-    let project = snap.projects.iter().find(|p| p.id == id)?;
     snap.workspaces
         .iter()
-        .find(|w| w.project_id == id && project.checkouts.iter().any(|c| c.path == w.path))
+        .find(|w| w.project_id == id && menu::is_project_root(w, snap))
 }
 
 /// Requête au démon sur Tokio, rendue au thread de l'app ; tâche perdue : erreur d'E/S.

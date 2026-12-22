@@ -21,6 +21,7 @@ actions!(
         CollapseOrParent,
         ExpandOrChild,
         ToggleCollapse,
+        OpenMenu,
     ]
 );
 

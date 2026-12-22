@@ -4,21 +4,26 @@
 use std::path::{MAIN_SEPARATOR, Path};
 
 use gpui::{
-    Action as _, AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight,
-    Hsla, ScrollHandle, SharedString, Stateful, Subscription, Window, div, prelude::*, px,
+    Action as _, Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle,
+    FontWeight, Hsla, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Stateful,
+    Subscription, Window, anchored, deferred, div, prelude::*, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, Theme, ThemeStyled as _, h_flex, v_flex,
+};
 use nyris_protocol::v1;
 use nyris_ui::contrast::parse_hex;
 
 use super::card::{self, CARD_HEIGHT, COMPACT_HEIGHT, Dot, HEADER_HEIGHT, Mark};
 use super::empty::empty_state;
+use super::menu::{self, MenuItem};
 use super::model::{ProjectsModel, ProjectsStatus};
 use super::nav::{
-    self, CollapseOrParent, Confirm, ExpandOrChild, Move, SelectFirst, SelectLast, SelectNext,
-    SelectPageDown, SelectPageUp, SelectPrev, Side, ToggleCollapse,
+    self, CollapseOrParent, Confirm, ExpandOrChild, Move, OpenMenu, SelectFirst, SelectLast,
+    SelectNext, SelectPageDown, SelectPageUp, SelectPrev, Side, ToggleCollapse,
 };
 use super::plan::{HeaderKind, Plan, PlanInput, Row, label, plan};
 use super::state::{CardStyle, SidebarState, status_color};
@@ -28,6 +33,22 @@ use crate::keymap::shortcut_text;
 pub enum SidebarEvent {
     /// Espace à afficher (`""` : hors projet).
     Activate(String),
+    /// Nom validé dans la carte (`""` : nom automatique).
+    Rename { id: String, name: String },
+}
+
+/// Menu contextuel ouvert sur la ligne `key` : ses entrées, un focus par entrée.
+struct Menu {
+    key: String,
+    items: Vec<MenuItem>,
+    focus: Vec<FocusHandle>,
+}
+
+/// Renommage en place de l'espace `id` : la ligne 1 de sa carte devient ce champ.
+struct Editing {
+    id: String,
+    input: Entity<InputState>,
+    _events: Subscription,
 }
 
 pub struct SidebarView {
@@ -40,6 +61,8 @@ pub struct SidebarView {
     /// Défilement de la liste, une ligne du plan par enfant.
     scroll: ScrollHandle,
     agents_open: bool,
+    menu: Option<Menu>,
+    editing: Option<Editing>,
     _observe: Subscription,
 }
 
@@ -69,6 +92,19 @@ impl SidebarView {
             if key != v.selected {
                 v.select(key, &new, cx);
             }
+            // Ligne du menu ou du champ partie (espace oublié, projet retiré) : fermés.
+            if v.menu
+                .as_ref()
+                .is_some_and(|m| nav::index(&new, &m.key).is_none())
+            {
+                v.menu = None;
+            }
+            if v.editing
+                .as_ref()
+                .is_some_and(|e| nav::index(&new, &format!("ws:{}", e.id)).is_none())
+            {
+                v.editing = None;
+            }
             v.last = new;
             cx.notify();
         });
@@ -79,6 +115,8 @@ impl SidebarView {
             last: Plan::default(),
             scroll: ScrollHandle::new(),
             agents_open: false,
+            menu: None,
+            editing: None,
             _observe: observe,
         };
         view.last = view.plan(cx);
@@ -201,6 +239,193 @@ impl SidebarView {
         });
     }
 
+    /// Ouvre le menu de la ligne `key` (carte ou en-tête de projet ; rien sur une autre), ancré
+    /// sous elle, focus sur sa première entrée.
+    fn open_menu(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let m = self.model.read(cx);
+        let items = match (key.strip_prefix("ws:"), m.snapshot()) {
+            (Some(id), Some(snap)) => match snap.workspaces.iter().find(|w| w.id == id) {
+                Some(ws) => menu::workspace_items(ws, snap),
+                None => return,
+            },
+            _ if key.starts_with("project:") => menu::project_items(),
+            _ => return,
+        };
+        self.editing = None;
+        let plan = self.plan(cx);
+        self.select(Some(key.clone()), &plan, cx);
+        let focus: Vec<FocusHandle> = items.iter().map(|_| cx.focus_handle()).collect();
+        window.focus(&focus[0], cx);
+        self.menu = Some(Menu { key, items, focus });
+        cx.notify();
+    }
+
+    /// Ferme le menu ; la liste reprend le focus s'il était dans le menu (Échap, entrée choisie),
+    /// pas après un clic ailleurs.
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.take()
+            && menu.focus.iter().any(|f| f.is_focused(window))
+        {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    /// Entrée `i` du menu : la commande « Projets » qui la fait, envoyée depuis la liste focalisée
+    /// sur sa ligne (elle vise donc cette ligne).
+    fn run_item(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.menu.as_ref().and_then(|m| m.items.get(i).copied()) else {
+            return;
+        };
+        self.close_menu(window, cx);
+        window.focus(&self.focus_handle, cx);
+        window.dispatch_action(item.command(), cx);
+    }
+
+    /// Clavier du menu : ↑/↓ et Tab passent d'une entrée à l'autre (en boucle), Début/Fin aux
+    /// bouts, Entrée ou Espace lance l'entrée focalisée, Échap ferme.
+    fn menu_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = &self.menu else {
+            return;
+        };
+        let len = menu.focus.len();
+        let at = menu.focus.iter().position(|f| f.is_focused(window));
+        let shift = e.keystroke.modifiers.shift;
+        let to = match (e.keystroke.key.as_str(), at) {
+            ("escape", _) => {
+                cx.stop_propagation();
+                return self.close_menu(window, cx);
+            }
+            ("enter" | "space", Some(i)) => {
+                cx.stop_propagation();
+                return self.run_item(i, window, cx);
+            }
+            ("down", _) | ("tab", _) if !shift => at.map_or(0, |i| (i + 1) % len),
+            ("up", _) | ("tab", _) => at.map_or(len - 1, |i| (i + len - 1) % len),
+            ("home" | "pageup", _) => 0,
+            ("end" | "pagedown", _) => len - 1,
+            _ => return,
+        };
+        cx.stop_propagation();
+        window.focus(&menu.focus[to], cx);
+        cx.notify();
+    }
+
+    /// Ouvre le renommage en place de `ws` : liste focalisée, sa ligne sélectionnée, champ
+    /// prérempli et tout sélectionné. Faux si la ligne n'est pas dans le plan.
+    pub(crate) fn start_rename(
+        &mut self,
+        ws: &v1::Workspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = format!("ws:{}", ws.id);
+        let plan = self.plan(cx);
+        if nav::index(&plan, &key).is_none() {
+            return false;
+        }
+        self.menu = None;
+        self.select(Some(key), &plan, cx);
+        if self.editing.as_ref().is_some_and(|e| e.id == ws.id) {
+            return true;
+        }
+        let name = label(ws);
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        input.update(cx, |i, cx| {
+            i.select_all(window, cx);
+            i.focus(window, cx);
+        });
+        let events = cx.subscribe_in(&input, window, |v, _, e: &InputEvent, window, cx| {
+            match e {
+                InputEvent::PressEnter { .. } => v.end_rename(true, window, cx),
+                // Focus parti ailleurs (clic hors de la carte) : abandon.
+                InputEvent::Blur => v.end_rename(false, window, cx),
+                _ => {}
+            }
+        });
+        self.editing = Some(Editing {
+            id: ws.id.clone(),
+            input,
+            _events: events,
+        });
+        cx.notify();
+        true
+    }
+
+    /// Fin du renommage : `commit` (Entrée) envoie le nom s'il a changé, sinon (Échap) rien ; la
+    /// liste reprend le focus s'il était encore chez elle (dans le champ).
+    fn end_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        let input = editing.input.read(cx);
+        let name = input.value().trim().to_owned();
+        let unchanged = self
+            .model
+            .read(cx)
+            .snapshot()
+            .and_then(|s| s.workspaces.iter().find(|w| w.id == editing.id))
+            .is_some_and(|ws| label(ws) == name);
+        if self.focus_handle.contains_focused(window, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
+        if commit && !unchanged {
+            cx.emit(SidebarEvent::Rename {
+                id: editing.id,
+                name,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Le menu ouvert, sous sa ligne (même forme que celui du terminal).
+    fn menu_el(&self, plan: &Plan, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let menu = self.menu.as_ref()?;
+        let row = self.scroll.bounds_for_item(nav::index(plan, &menu.key)?)?;
+        let items = menu
+            .items
+            .iter()
+            .zip(&menu.focus)
+            .enumerate()
+            .map(|(i, (item, focus))| {
+                let selector = format!("sidebar-menu-{i}");
+                Button::new(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
+                    .label(item.label())
+                    .accessibility_label(item.label())
+                    .ghost()
+                    .xsmall()
+                    .w_full()
+                    .justify_start()
+                    .track_focus(focus)
+                    .on_click(cx.listener(move |v, _, window, cx| v.run_item(i, window, cx)))
+            });
+        let items: Vec<_> = items.collect();
+        let body = v_flex()
+            .id("sidebar-menu")
+            .debug_selector(|| "sidebar-menu".into())
+            .key_context("SidebarMenu")
+            .occlude()
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| v.menu_key(e, window, cx)))
+            .on_mouse_down_out(cx.listener(|v, _, window, cx| v.close_menu(window, cx)))
+            .popover_style(cx)
+            .p_1()
+            .gap_0p5()
+            .min_w(px(200.))
+            .children(items);
+        let place = anchored()
+            .snap_to_window_with_margin(px(8.))
+            .anchor(Anchor::TopLeft)
+            .attach(row, Anchor::BottomLeft);
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .child(deferred(place.child(body))),
+        )
+    }
+
     /// Conteneur commun : hauteur fixe, retrait, fond de l'espace affiché, anneau de sélection
     /// (bordure transparente au repos : rien ne bouge).
     fn base(&self, key: String, height: f32, depth: usize, p: &Paint, cx: &App) -> Stateful<Div> {
@@ -268,7 +493,7 @@ impl SidebarView {
                         }),
                     HeaderKind::Pinned | HeaderKind::All => None,
                 };
-                let target = key.clone();
+                let (target, menu_key) = (key.clone(), key.clone());
                 self.base(key.clone(), HEADER_HEIGHT, *depth, p, cx)
                     .cursor_pointer()
                     .child(chevron(*collapsed, theme))
@@ -276,6 +501,14 @@ impl SidebarView {
                     .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                     .child(div().text_xs().text_color(muted).child(count.to_string()))
                     .on_click(cx.listener(move |v, _, _, cx| v.toggle(&target, cx)))
+                    .when(*kind == HeaderKind::Project, |h| {
+                        h.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |v, _, window, cx| {
+                                v.open_menu(menu_key.clone(), window, cx)
+                            }),
+                        )
+                    })
             }
             Row::Workspace { id, depth } => {
                 let ws = p.snap.workspaces.iter().find(|w| w.id == *id)?;
@@ -328,6 +561,7 @@ impl SidebarView {
             .collect::<Vec<_>>()
             .join("\n")
             .into();
+        let editing = self.editing.as_ref().filter(|e| e.id == ws.id);
         let title = div()
             .id(SharedString::from(format!("card-title-{}", ws.id)))
             .flex_1()
@@ -338,6 +572,22 @@ impl SidebarView {
             .when(!compact, |t| {
                 t.tooltip(move |window, cx| Tooltip::new(title_tip.clone()).build(window, cx))
             });
+        // Contexte à lui (C7) : les touches de la liste ne visent jamais le champ ; Échap annule.
+        let title = match editing {
+            Some(e) => div()
+                .flex_1()
+                .min_w_0()
+                .key_context("SidebarEdit")
+                .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        v.end_rename(false, window, cx);
+                    }
+                }))
+                .child(Input::new(&e.input).xsmall().aria_label("Nom de l'espace"))
+                .into_any_element(),
+            None => title.into_any_element(),
+        };
         let line1 = h_flex()
             .w_full()
             .min_w_0()
@@ -366,6 +616,8 @@ impl SidebarView {
             .filter(|t| !t.is_empty())
             .map(Into::into);
         let id = ws.id.clone();
+        let key = format!("ws:{}", ws.id);
+        let is_editing = editing.is_some();
         let height = if compact { COMPACT_HEIGHT } else { CARD_HEIGHT };
         self.base(format!("ws:{}", ws.id), height, depth, p, cx)
             .cursor_pointer()
@@ -381,7 +633,16 @@ impl SidebarView {
             .when_some(compact_tip, |c, tip| {
                 c.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Activate(id.clone()))))
+            // En édition, un clic dans le champ ne doit pas activer l'espace.
+            .when(!is_editing, |c| {
+                c.on_click(
+                    cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Activate(id.clone()))),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |v, _, window, cx| v.open_menu(key.clone(), window, cx)),
+            )
             .into_any_element()
     }
 
@@ -470,6 +731,7 @@ impl Render for SidebarView {
         );
         let keyboard_focus =
             focused && window.is_window_active() && window.last_input_was_keyboard();
+        let menu = self.menu_el(&plan, cx);
         let theme = cx.theme();
         v_flex()
             .w(px(state.width))
@@ -547,6 +809,13 @@ impl Render for SidebarView {
                                     v.toggle_selected(w, cx)
                                 }),
                             )
+                            .on_action(cx.listener(|v, _: &OpenMenu, w, cx| {
+                                if v.mine(w, cx)
+                                    && let Some(key) = v.selected.clone()
+                                {
+                                    v.open_menu(key, w, cx)
+                                }
+                            }))
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
@@ -555,6 +824,7 @@ impl Render for SidebarView {
                     ),
             )
             .child(self.agents(cx))
+            .children(menu)
     }
 }
 
@@ -789,8 +1059,9 @@ mod tests {
         let seen = activated.clone();
         cx.update(|_, cx| {
             cx.subscribe(&view, move |_, e: &SidebarEvent, _| {
-                let SidebarEvent::Activate(id) = e;
-                seen.borrow_mut().push(id.clone());
+                if let SidebarEvent::Activate(id) = e {
+                    seen.borrow_mut().push(id.clone());
+                }
             })
             .detach()
         });
@@ -1088,5 +1359,381 @@ mod tests {
         let filters = s.model.read_with(s.cx, |m, _| m.state().filters);
         assert_eq!(filters, Filters::default(), "bouton pressé");
         assert!(s.activated.borrow().is_empty(), "rien activé");
+    }
+
+    /// Entrée focalisée du menu ouvert.
+    fn menu_at(s: &mut S) -> Option<usize> {
+        let view = s.view.clone();
+        s.cx.update(|window, cx| {
+            let v = view.read(cx);
+            v.menu
+                .as_ref()?
+                .focus
+                .iter()
+                .position(|f| f.is_focused(window))
+        })
+    }
+
+    fn list_focused(s: &mut S) -> bool {
+        let view = s.view.clone();
+        s.cx.update(|window, cx| view.read(cx).focus_handle().is_focused(window))
+    }
+
+    /// Maj-F10 (ou la touche menu) sur la ligne sélectionnée : le menu s'ouvre sous elle, focus
+    /// sur sa première entrée ; Échap le ferme et rend le focus à la liste.
+    #[gpui::test]
+    fn shift_f10_opens_menu_on_selection(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.focus_list();
+        s.keys("down down down");
+        assert_eq!(s.selected().as_deref(), Some("ws:feat-a"));
+        for key in ["shift-f10", "menu"] {
+            s.keys(key);
+            let menu = s.cx.debug_bounds("sidebar-menu").expect("menu ouvert");
+            let row = s.bounds("ws:feat-a").unwrap();
+            assert!(
+                menu.top() >= row.bottom() - px(1.) && menu.top() <= row.bottom() + px(8.),
+                "sous la ligne : {menu:?} {row:?}"
+            );
+            assert!(
+                menu.left() >= row.left() && menu.left() <= row.left() + px(8.),
+                "{menu:?} {row:?}"
+            );
+            assert_eq!(menu_at(&mut s), Some(0), "focus sur la première entrée");
+            assert!(s.cx.debug_bounds("sidebar-menu-0").is_some());
+            s.keys("escape");
+            assert!(s.cx.debug_bounds("sidebar-menu").is_none(), "{key} : fermé");
+            assert!(list_focused(&mut s), "{key} : focus rendu à la liste");
+        }
+        // Ligne sans menu (« Hors projet ») : rien.
+        s.keys("home shift-f10");
+        assert!(s.cx.debug_bounds("sidebar-menu").is_none());
+    }
+
+    /// Dans le menu, les touches de la liste restent au menu (C7) : ↑/↓, Tab et Maj-Tab bouclent
+    /// sur les entrées ; ↓ puis Entrée lance la deuxième (`feat-a` épinglé : « Désépingler »).
+    #[gpui::test]
+    fn menu_keys_stay_in_menu(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let sent = Rc::new(RefCell::new(0));
+        let seen = sent.clone();
+        s.cx.update(|_, cx| {
+            cx.on_action(move |_: &crate::commands::TogglePinWorkspace, _| *seen.borrow_mut() += 1);
+        });
+        s.focus_list();
+        s.keys("down down down shift-f10");
+        let items = s
+            .view
+            .read_with(s.cx, |v, _| v.menu.as_ref().unwrap().items.clone());
+        assert_eq!(items[1], MenuItem::Unpin);
+        let last = items.len() - 1;
+        for (key, at) in [
+            ("down", 1),
+            ("up", 0),
+            ("shift-tab", last),
+            ("tab", 0),
+            ("end", last),
+            ("home", 0),
+        ] {
+            s.keys(key);
+            assert_eq!(menu_at(&mut s), Some(at), "{key}");
+        }
+        assert_eq!(s.selected().as_deref(), Some("ws:feat-a"), "liste immobile");
+        s.keys("down enter");
+        assert_eq!(*sent.borrow(), 1, "deuxième entrée lancée");
+        assert!(s.cx.debug_bounds("sidebar-menu").is_none());
+        assert!(list_focused(&mut s));
+        assert_eq!(s.selected().as_deref(), Some("ws:feat-a"));
+        assert!(s.activated.borrow().is_empty(), "rien activé");
+        assert!(s.collapsed().is_empty(), "rien replié");
+    }
+
+    /// Champ de renommage et menu : aucune touche de la liste n'y est liée (C7) ; elles vont au
+    /// champ ou au menu.
+    #[gpui::test]
+    fn list_keys_stop_at_edit_and_menu(cx: &mut TestAppContext) {
+        let s = setup(cx);
+        s.cx.update(|_, cx| {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let stack = |inner: Option<&str>| -> Vec<gpui::KeyContext> {
+                ["Workspace", "Sidebar"]
+                    .into_iter()
+                    .chain(inner)
+                    .map(|c| gpui::KeyContext::parse(c).unwrap())
+                    .collect()
+            };
+            for key in [
+                "up", "down", "home", "end", "pageup", "pagedown", "enter", "left", "right",
+                "space",
+            ] {
+                let input = [gpui::Keystroke::parse(key).unwrap()];
+                let (list, _) = keymap.bindings_for_input(&input, &stack(None));
+                assert!(!list.is_empty(), "{key} liée dans la liste");
+                for inner in ["SidebarEdit", "SidebarMenu"] {
+                    let (found, _) = keymap.bindings_for_input(&input, &stack(Some(inner)));
+                    let names: Vec<&str> = found.iter().map(|b| b.action().name()).collect();
+                    assert!(names.is_empty(), "{key} dans {inner} : {names:?}");
+                }
+            }
+        });
+    }
+
+    fn right_click(s: &mut S, key: &str) {
+        let position = s.bounds(key).unwrap().center();
+        s.cx.simulate_event(gpui::MouseDownEvent {
+            position,
+            modifiers: Modifiers::none(),
+            button: gpui::MouseButton::Right,
+            click_count: 1,
+            first_mouse: false,
+        });
+        s.cx.simulate_event(gpui::MouseUpEvent {
+            position,
+            modifiers: Modifiers::none(),
+            button: gpui::MouseButton::Right,
+            click_count: 1,
+        });
+        s.frame();
+    }
+
+    /// Clic droit sur un en-tête de projet ou une carte : le menu de la ligne, sélectionnée.
+    #[gpui::test]
+    fn right_click_opens_menu(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let items = |s: &mut S| {
+            s.view
+                .read_with(s.cx, |v, _| v.menu.as_ref().map(|m| m.items.clone()))
+        };
+        right_click(&mut s, "project:p-orca");
+        assert_eq!(items(&mut s), Some(menu::project_items()));
+        assert_eq!(s.selected().as_deref(), Some("project:p-orca"));
+        s.keys("escape");
+        right_click(&mut s, "ws:gone");
+        assert!(items(&mut s).unwrap().contains(&MenuItem::Forget));
+        assert_eq!(s.selected().as_deref(), Some("ws:gone"));
+        s.keys("escape");
+        right_click(&mut s, "group:g-work");
+        assert_eq!(items(&mut s), None, "pas de menu de groupe");
+    }
+}
+
+/// Renommer, masquer, retirer, sur un vrai démon, par la coquille.
+#[cfg(all(test, unix))]
+mod daemon_tests {
+    use std::path::Path;
+
+    use gpui::{Modifiers, TestAppContext};
+
+    use super::*;
+    use crate::commands::{HideProject, RemoveProject};
+    use crate::shell::Shell;
+    use crate::sidebar::root_workspace;
+    use crate::test_support::{Harness, frame, git_repo, init, open_shell, wait};
+
+    /// Espace `id` de l'instantané de la barre.
+    fn ws(h: &mut Harness, shell: &Entity<Shell>, id: &str) -> Option<v1::Workspace> {
+        shell.read_with(h.cx, |s, cx| {
+            let snap = s.projects.read(cx).snapshot()?;
+            snap.workspaces.iter().find(|w| w.id == id).cloned()
+        })
+    }
+
+    fn project(h: &mut Harness, shell: &Entity<Shell>, id: &str) -> Option<v1::Project> {
+        shell.read_with(h.cx, |s, cx| {
+            let snap = s.projects.read(cx).snapshot()?;
+            snap.projects.iter().find(|p| p.id == id).cloned()
+        })
+    }
+
+    fn editing(h: &mut Harness, shell: &Entity<Shell>) -> bool {
+        shell.read_with(h.cx, |s, cx| s.sidebar.read(cx).editing.is_some())
+    }
+
+    fn list_focused(h: &mut Harness, shell: &Entity<Shell>) -> bool {
+        h.cx.update(|window, cx| {
+            let s = shell.read(cx);
+            s.sidebar.read(cx).focus_handle().is_focused(window)
+        })
+    }
+
+    /// Coquille au démon du test, dépôt `<dir>/repo` déclaré ; la liste focalisée sélectionne la
+    /// carte de sa racine. Rend aussi le projet et sa racine.
+    fn with_repo<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &Path,
+    ) -> Option<(Harness<'a>, Entity<Shell>, String, String)> {
+        let repo = git_repo(dir);
+        let (daemon, conn) = init(cx)?;
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        // Le premier panneau de « Hors projet » prend le focus à son chargement : attendu.
+        wait(&mut h, "premier panneau", |h| h.panes().len() == 1);
+        let first = h.panes()[0].clone();
+        wait(&mut h, "premier panneau focalisé", |h| h.focused(&first));
+        let conn = h.conn.clone();
+        let path = repo.display().to_string();
+        let created = h
+            .block(async move { conn.project_add(&path, false).await })
+            .unwrap();
+        let root = |h: &mut Harness| {
+            shell.read_with(h.cx, |s, cx| {
+                let snap = s.projects.read(cx).snapshot()?;
+                root_workspace(snap, &created.id).map(|w| w.id.clone())
+            })
+        };
+        wait(&mut h, "racine dans la barre", |h| root(h).is_some());
+        let root = root(&mut h).unwrap();
+        let sidebar = shell.read_with(h.cx, |s, _| s.sidebar.clone());
+        let key = format!("ws:{root}");
+        h.cx.update(|window, cx| {
+            window.focus(&sidebar.read(cx).focus_handle().clone(), cx);
+            sidebar.update(cx, |v, _| v.selected = Some(key));
+        });
+        wait(&mut h, "liste focalisée", |h| list_focused(h, &shell));
+        Some((h, shell, created.id, root))
+    }
+
+    /// F2 sur la carte, « tâche », Entrée : nom posé et épinglé, sans activer l'espace (Entrée
+    /// reste au champ). L'espace se tape (C7) : « a b ».
+    #[gpui::test]
+    fn rename_in_place(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, _, root)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let before = shell.read_with(h.cx, |s, cx| s.current_space(cx));
+        for (typed, name) in [("tâche", "tâche"), ("a b", "a b")] {
+            h.cx.simulate_keystrokes("f2");
+            wait(&mut h, "champ ouvert", |h| editing(h, &shell));
+            if typed.contains(' ') {
+                h.cx.simulate_keystrokes("a space b");
+            } else {
+                h.cx.simulate_input(typed);
+            }
+            h.cx.simulate_keystrokes("enter");
+            wait(&mut h, "nom posé", |h| {
+                ws(h, &shell, &root)
+                    .is_some_and(|w| w.display_name == name && w.display_name_pinned)
+            });
+            assert!(!editing(&mut h, &shell));
+            assert!(list_focused(&mut h, &shell), "focus rendu à la liste");
+            assert_eq!(
+                shell.read_with(h.cx, |s, cx| s.current_space(cx)),
+                before,
+                "Entrée n'active pas l'espace"
+            );
+        }
+    }
+
+    /// Échap annule : rien d'envoyé, focus rendu à la liste.
+    #[gpui::test]
+    fn escape_cancels_rename(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, _, root)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        h.cx.simulate_keystrokes("f2");
+        wait(&mut h, "champ ouvert", |h| editing(h, &shell));
+        h.cx.simulate_input("x");
+        h.cx.simulate_keystrokes("escape");
+        wait(&mut h, "champ fermé", |h| !editing(h, &shell));
+        assert!(list_focused(&mut h, &shell));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        frame(h.cx);
+        let w = ws(&mut h, &shell, &root).unwrap();
+        assert_eq!(w.display_name, "");
+        assert!(!w.display_name_pinned);
+    }
+
+    /// Nom vidé : `display_name: ""` avec `display_name_pinned: false`, le nom redevient
+    /// automatique (C22).
+    #[gpui::test]
+    fn empty_rename_unpins_name(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, _, root)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let (conn, id) = (h.conn.clone(), root.clone());
+        h.block(async move {
+            conn.workspace_update(v1::WorkspaceUpdate {
+                workspace_id: id,
+                display_name: Some("tâche".into()),
+                display_name_pinned: Some(true),
+                ..Default::default()
+            })
+            .await
+        })
+        .unwrap();
+        wait(&mut h, "nom posé", |h| {
+            ws(h, &shell, &root).is_some_and(|w| w.display_name_pinned)
+        });
+        h.cx.simulate_keystrokes("f2");
+        wait(&mut h, "champ ouvert", |h| editing(h, &shell));
+        h.cx.simulate_keystrokes("backspace enter");
+        wait(&mut h, "nom automatique", |h| {
+            ws(h, &shell, &root)
+                .is_some_and(|w| w.display_name.is_empty() && !w.display_name_pinned)
+        });
+    }
+
+    /// « Masquer le projet » : `hidden_at` posé ; « Annuler » du toast : effacé.
+    #[gpui::test]
+    fn hide_then_undo(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, id, _)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        h.cx.dispatch_action(HideProject);
+        wait(&mut h, "projet masqué", |h| {
+            project(h, &shell, &id).is_some_and(|p| p.hidden_at.is_some())
+        });
+        // Le toast glisse depuis le haut (horloge de test) : cliqué une fois immobile.
+        let mut last = None;
+        wait(&mut h, "toast « Projet masqué » en place", |h| {
+            h.cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            let now = h.cx.debug_bounds("sidebar-hidden-undo");
+            let still = now.is_some() && now == last;
+            last = now;
+            still
+        });
+        let b = h.cx.debug_bounds("sidebar-hidden-undo").unwrap();
+        h.cx.simulate_click(b.center(), Modifiers::none());
+        wait(&mut h, "projet remontré", |h| {
+            project(h, &shell, &id).is_some_and(|p| p.hidden_at.is_none())
+        });
+    }
+
+    /// « Retirer le projet… », confirmé : projet absent, terminal de sa racine fermé, dossier
+    /// intact.
+    #[gpui::test]
+    fn remove_project_closes_its_terminals(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, id, root)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let (conn, ws_id) = (h.conn.clone(), root.clone());
+        let terminal = h
+            .block(async move {
+                conn.terminal_create(v1::TerminalCreate {
+                    workspace_id: ws_id,
+                    background: true,
+                    ..Default::default()
+                })
+                .await
+            })
+            .unwrap();
+        assert!(h.known(&terminal));
+        h.cx.dispatch_action(RemoveProject);
+        wait(&mut h, "confirmation", |h| {
+            h.cx.debug_bounds("sidebar-confirm-ok").is_some()
+        });
+        let b = h.cx.debug_bounds("sidebar-confirm-ok").unwrap();
+        h.cx.simulate_click(b.center(), Modifiers::none());
+        wait(&mut h, "projet retiré", |h| {
+            project(h, &shell, &id).is_none()
+        });
+        wait(&mut h, "terminal fermé", |h| !h.known(&terminal));
+        assert!(dir.path().join("repo/.git").exists(), "dossier intact");
     }
 }

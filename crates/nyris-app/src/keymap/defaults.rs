@@ -5,13 +5,13 @@ use gpui::{Action, NoAction};
 use crate::commands::{
     AddProject, ClosePane, CloseWindow, FocusNextPane, FocusNextRegion, FocusPrevPane,
     FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal,
-    OpenKeybindings, OpenPalette, OpenSettings, Quit, SplitDown, SplitRight, TerminalCopy,
-    TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll,
-    TerminalSelectMode, ToggleFloatingTerminal, ToggleSidebar,
+    OpenKeybindings, OpenPalette, OpenSettings, Quit, RenameWorkspace, SplitDown, SplitRight,
+    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    TerminalSelectAll, TerminalSelectMode, ToggleFloatingTerminal, ToggleSidebar,
 };
 use crate::sidebar::nav::{
-    CollapseOrParent, Confirm, ExpandOrChild, SelectFirst, SelectLast, SelectNext, SelectPageDown,
-    SelectPageUp, SelectPrev, ToggleCollapse,
+    CollapseOrParent, Confirm, ExpandOrChild, OpenMenu, SelectFirst, SelectLast, SelectNext,
+    SelectPageDown, SelectPageUp, SelectPrev, ToggleCollapse,
 };
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
@@ -162,7 +162,22 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         ("left", Box::new(CollapseOrParent), Some("Sidebar")),
         ("right", Box::new(ExpandOrChild), Some("Sidebar")),
         ("space", Box::new(ToggleCollapse), Some("Sidebar")),
+        // Menus de la barre (spec J3 §5.10) ; la touche menu de Windows (`VK_APPS`) aussi.
+        ("f2", Box::new(RenameWorkspace), Some("Sidebar")),
+        ("shift-f10", Box::new(OpenMenu), Some("Sidebar")),
+        ("menu", Box::new(OpenMenu), Some("Sidebar")),
     ];
+    // Champ de renommage et menu posés dans la barre : ses touches de liste n'y vont pas (C7) ; le
+    // menu garde Tab pour passer d'une entrée à l'autre sans en sortir.
+    for context in ["SidebarEdit", "SidebarMenu"] {
+        for keys in [
+            "up", "down", "home", "end", "pageup", "pagedown", "enter", "left", "right", "space",
+        ] {
+            bindings.push((keys, Box::new(NoAction), Some(context)));
+        }
+    }
+    bindings.push(("tab", Box::new(NoAction), Some("SidebarMenu")));
+    bindings.push(("shift-tab", Box::new(NoAction), Some("SidebarMenu")));
     if mac {
         bindings.push(("cmd-g", Box::new(TerminalFindNext), Some("TerminalSearch")));
         bindings.push((
@@ -448,6 +463,106 @@ mod tests {
             "space",
             "sidebar::ToggleCollapse",
             Some("Sidebar"),
+        ),
+        // Menus de la barre (tâche 8) ; la touche menu (`VK_APPS`) aussi, inerte sans elle.
+        ("f2", "f2", "f2", "nyris::RenameWorkspace", Some("Sidebar")),
+        (
+            "shift-f10",
+            "shift-f10",
+            "shift-f10",
+            "sidebar::OpenMenu",
+            Some("Sidebar"),
+        ),
+        ("menu", "menu", "menu", "sidebar::OpenMenu", Some("Sidebar")),
+        // Champ de renommage et menu posés dans la barre : ses touches n'y vont pas (C7) ; le menu
+        // garde Tab pour lui.
+        ("up", "up", "up", "zed::NoAction", Some("SidebarEdit")),
+        ("down", "down", "down", "zed::NoAction", Some("SidebarEdit")),
+        ("home", "home", "home", "zed::NoAction", Some("SidebarEdit")),
+        ("end", "end", "end", "zed::NoAction", Some("SidebarEdit")),
+        (
+            "pageup",
+            "pageup",
+            "pageup",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "pagedown",
+            "pagedown",
+            "pagedown",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "enter",
+            "enter",
+            "enter",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        ("left", "left", "left", "zed::NoAction", Some("SidebarEdit")),
+        (
+            "right",
+            "right",
+            "right",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "space",
+            "space",
+            "space",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        ("up", "up", "up", "zed::NoAction", Some("SidebarMenu")),
+        ("down", "down", "down", "zed::NoAction", Some("SidebarMenu")),
+        ("home", "home", "home", "zed::NoAction", Some("SidebarMenu")),
+        ("end", "end", "end", "zed::NoAction", Some("SidebarMenu")),
+        (
+            "pageup",
+            "pageup",
+            "pageup",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        (
+            "pagedown",
+            "pagedown",
+            "pagedown",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        (
+            "enter",
+            "enter",
+            "enter",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        ("left", "left", "left", "zed::NoAction", Some("SidebarMenu")),
+        (
+            "right",
+            "right",
+            "right",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        (
+            "space",
+            "space",
+            "space",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        ("tab", "tab", "tab", "zed::NoAction", Some("SidebarMenu")),
+        (
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "zed::NoAction",
+            Some("SidebarMenu"),
         ),
     ];
 

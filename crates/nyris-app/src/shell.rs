@@ -23,12 +23,14 @@ use tokio::sync::broadcast;
 use tokio::time::timeout;
 
 use crate::commands::{
-    AddProject, ClearPaneTitle, ClosePane, CopyTerminalContext, CreateRepository, FocusNextPane,
-    FocusNextRegion, FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease,
-    FontSizeReset, ImportFromOrca, ImportTerminalConfig, NewTerminal, OpenPalette,
-    OpenQuickCommands, OpenSettings, RenamePane, RetryDaemon, SplitDown, SplitRight, TerminalClear,
-    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
-    TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleFloatingTerminal, ToggleSidebar,
+    AddProject, ClearPaneTitle, ClosePane, CopyTerminalContext, CopyWorkspaceBranch,
+    CopyWorkspacePath, CreateRepository, FocusNextPane, FocusNextRegion, FocusPrevPane,
+    FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, ForgetWorkspace,
+    HideProject, ImportFromOrca, ImportTerminalConfig, NewTerminal, OpenPalette, OpenQuickCommands,
+    OpenSettings, RemoveProject, RenamePane, RenameWorkspace, RetryDaemon, RevealWorkspace,
+    SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext,
+    TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode,
+    ToggleFloatingTerminal, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
 };
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive, status_label};
 use crate::floating::Floating;
@@ -39,7 +41,7 @@ use crate::palette::open_palette;
 use crate::regions::Region;
 use crate::sidebar::model::{ProjectsModel, ProjectsStatus};
 use crate::sidebar::view::{SidebarEvent, SidebarView};
-use crate::sidebar::{add, import};
+use crate::sidebar::{add, import, menu};
 use crate::terminal::view::offline_hint;
 use crate::workspace::{Emptied, SpaceGone, Workspace};
 
@@ -136,7 +138,7 @@ pub struct Shell {
     pub(crate) focus_handle: FocusHandle,
     /// Une par région, dans l'ordre de `Region::ALL`.
     regions: [FocusHandle; 3],
-    sidebar_open: bool,
+    pub(crate) sidebar_open: bool,
     /// Espace affiché (`main` ou celui d'un projet) ; remplacé par une entité neuve à chaque
     /// changement d'espace.
     pub(crate) workspace: Entity<Workspace>,
@@ -198,10 +200,14 @@ impl Shell {
             }
         });
         let sidebar = cx.new(|cx| SidebarView::new(projects.clone(), window, cx));
-        let activate = cx.subscribe_in(&sidebar, window, |shell, _, event, window, cx| {
-            let SidebarEvent::Activate(id) = event;
-            shell.activate_workspace(id, true, window, cx);
-        });
+        let activate = cx.subscribe_in(
+            &sidebar,
+            window,
+            |shell, _, event, window, cx| match event {
+                SidebarEvent::Activate(id) => shell.activate_workspace(id, true, window, cx),
+                SidebarEvent::Rename { id, name } => menu::commit_rename(shell, id, name, cx),
+            },
+        );
         let watch = Self::watch(&workspace, window, cx);
         Self {
             paths,
@@ -935,6 +941,17 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|s, _: &ImportFromOrca, w, cx| import::import_from_orca(s, w, cx)),
             )
+            .on_action(cx.listener(|s, _: &RenameWorkspace, w, cx| menu::rename(s, w, cx)))
+            .on_action(cx.listener(|s, _: &TogglePinWorkspace, w, cx| menu::toggle_pin(s, w, cx)))
+            .on_action(
+                cx.listener(|s, _: &ToggleWorkspaceUnread, w, cx| menu::toggle_unread(s, w, cx)),
+            )
+            .on_action(cx.listener(|s, _: &CopyWorkspacePath, w, cx| menu::copy_path(s, w, cx)))
+            .on_action(cx.listener(|s, _: &CopyWorkspaceBranch, w, cx| menu::copy_branch(s, w, cx)))
+            .on_action(cx.listener(|s, _: &RevealWorkspace, w, cx| menu::reveal(s, w, cx)))
+            .on_action(cx.listener(|s, _: &HideProject, w, cx| menu::hide_project(s, w, cx)))
+            .on_action(cx.listener(|s, _: &RemoveProject, w, cx| menu::remove_project(s, w, cx)))
+            .on_action(cx.listener(|s, _: &ForgetWorkspace, w, cx| menu::forget(s, w, cx)))
             .child(title_bar(&hints, &title, cx))
             .child(
                 h_flex()
@@ -2399,6 +2416,51 @@ mod tests {
         cx.simulate_keystrokes("enter");
         frame(cx);
         assert_eq!(shell.read_with(cx, |s, cx| s.current_space(cx)), "feat-a");
+    }
+
+    /// Commandes des menus : la ligne sélectionnée, liste focalisée (espace, ou racine d'un projet
+    /// sur son en-tête) ; hors de la barre, l'espace affiché (hors projet : rien). « Oublier » une
+    /// racine : refus local, sans dialogue.
+    #[gpui::test]
+    fn menu_commands_target_selection(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        let select = |key: &str, cx: &mut VisualTestContext| {
+            let sidebar = shell.read_with(cx, |s, _| s.sidebar.clone());
+            cx.update(|window, cx| {
+                window.focus(&sidebar.read(cx).focus_handle().clone(), cx);
+                sidebar.update(cx, |v, _| v.selected = Some(key.into()));
+            });
+            frame(cx);
+        };
+        select("ws:w2", cx);
+        cx.dispatch_action(CopyWorkspacePath);
+        frame(cx);
+        assert_eq!(clipboard(cx).as_deref(), Some("/r/w2"));
+        cx.dispatch_action(CopyWorkspaceBranch);
+        frame(cx);
+        assert_eq!(clipboard(cx).as_deref(), Some("w2"));
+        select("project:p-orca", cx);
+        cx.dispatch_action(CopyWorkspacePath);
+        frame(cx);
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("/r/orca"),
+            "racine du projet"
+        );
+        // Hors de la barre, hors projet : rien.
+        cx.update(|window, cx| window.focus(&shell.read(cx).focus_handle.clone(), cx));
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("avant".into()));
+        cx.dispatch_action(CopyWorkspacePath);
+        frame(cx);
+        assert_eq!(clipboard(cx).as_deref(), Some("avant"));
+        select("ws:orca", cx);
+        cx.dispatch_action(ForgetWorkspace);
+        frame(cx);
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx), "pas de confirmation");
+            assert_eq!(window.notifications(cx).len(), 1, "refus local");
+        });
     }
 
     /// Barre de gauche masquée : F6 la saute ; la masquer quand elle a le focus le rend à la zone

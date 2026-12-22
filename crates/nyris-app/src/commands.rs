@@ -44,7 +44,16 @@ actions!(
         ToggleFloatingTerminal,
         AddProject,
         CreateRepository,
-        ImportFromOrca
+        ImportFromOrca,
+        RenameWorkspace,
+        TogglePinWorkspace,
+        ToggleWorkspaceUnread,
+        CopyWorkspacePath,
+        CopyWorkspaceBranch,
+        RevealWorkspace,
+        HideProject,
+        RemoveProject,
+        ForgetWorkspace
     ]
 );
 
@@ -304,6 +313,62 @@ pub fn commands() -> Vec<CommandInfo> {
             "Projets",
             &["orca", "projets", "migrer"],
         ),
+        // Menus de la barre (tâche 8) : la ligne sélectionnée si le focus est dans la barre, sinon
+        // l'espace affiché ; sans raccourci sauf F2 (contexte `Sidebar`).
+        command(
+            RenameWorkspace,
+            "Renommer l'espace",
+            "Projets",
+            &["nom", "titre", "rename"],
+        ),
+        command(
+            TogglePinWorkspace,
+            "Épingler ou désépingler l'espace",
+            "Projets",
+            &["épingle", "pin", "favori"],
+        ),
+        command(
+            ToggleWorkspaceUnread,
+            "Marquer l'espace comme lu ou non lu",
+            "Projets",
+            &["lu", "non lu", "unread"],
+        ),
+        command(
+            CopyWorkspacePath,
+            "Copier le chemin de l'espace",
+            "Projets",
+            &["chemin", "dossier", "presse-papiers"],
+        ),
+        command(
+            CopyWorkspaceBranch,
+            "Copier la branche de l'espace",
+            "Projets",
+            &["branche", "git", "presse-papiers"],
+        ),
+        command(
+            RevealWorkspace,
+            crate::sidebar::menu::REVEAL,
+            "Projets",
+            &["finder", "explorateur", "dossier"],
+        ),
+        command(
+            HideProject,
+            "Masquer le projet",
+            "Projets",
+            &["cacher", "projet", "hide"],
+        ),
+        command(
+            RemoveProject,
+            "Retirer le projet…",
+            "Projets",
+            &["supprimer", "projet", "remove"],
+        ),
+        command(
+            ForgetWorkspace,
+            "Oublier l'espace…",
+            "Projets",
+            &["disparu", "supprimer", "forget"],
+        ),
     ]
 }
 
@@ -338,10 +403,10 @@ mod tests {
         // de recherche, deux de titre, une de commandes rapides, une d'import, une de terminal flottant.
         let terminal = list.iter().filter(|c| c.category == "Terminal").count();
         assert_eq!(terminal, 24);
-        // Ajouter un projet, créer un dépôt, importer depuis Orca ; les menus (tâche 8) et la
-        // navigation (tâche 6) en ajoutent.
+        // Ajouter un projet, créer un dépôt, importer depuis Orca, et les neuf des menus de la
+        // barre ; la navigation (tâche 6) en ajoute.
         let projets = list.iter().filter(|c| c.category == "Projets").count();
-        assert_eq!(projets, 3);
+        assert_eq!(projets, 12);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {
