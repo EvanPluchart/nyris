@@ -4,10 +4,12 @@ use gpui::{Action, NoAction};
 
 use crate::commands::{
     AddProject, ClosePane, CloseWindow, FocusNextPane, FocusNextRegion, FocusPrevPane,
-    FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal,
-    OpenKeybindings, OpenPalette, OpenSettings, Quit, RenameWorkspace, SplitDown, SplitRight,
-    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
-    TerminalSelectAll, TerminalSelectMode, ToggleFloatingTerminal, ToggleSidebar,
+    FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, GoToWorkspace1,
+    GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7,
+    GoToWorkspace8, GoToWorkspace9, NewTerminal, NextWorkspace, OpenKeybindings, OpenPalette,
+    OpenSettings, PrevWorkspace, Quit, RenameWorkspace, SplitDown, SplitRight, TerminalCopy,
+    TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll,
+    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar,
 };
 use crate::sidebar::nav::{
     CollapseOrParent, Confirm, ExpandOrChild, OpenMenu, SelectFirst, SelectLast, SelectNext,
@@ -150,6 +152,21 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         ),
         // Projets, partout (spec J3 §5.10).
         (pick("cmd-o", "ctrl-shift-o"), Box::new(AddProject), None),
+        (
+            pick("cmd-shift-down", "ctrl-shift-down"),
+            Box::new(NextWorkspace),
+            None,
+        ),
+        (
+            pick("cmd-shift-up", "ctrl-shift-up"),
+            Box::new(PrevWorkspace),
+            None,
+        ),
+        (
+            pick("cmd-alt-p", "ctrl-shift-h"),
+            Box::new(ToggleAllProjects),
+            None,
+        ),
         // Barre de gauche, liste focalisée (spec J3 §5.10, Orca `use-keyboard.ts`). Un champ ou un
         // menu posé dans la barre prend son propre contexte et y lie `NoAction` à ces touches.
         ("up", Box::new(SelectPrev), Some("Sidebar")),
@@ -167,6 +184,21 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         ("shift-f10", Box::new(OpenMenu), Some("Sidebar")),
         ("menu", Box::new(OpenMenu), Some("Sidebar")),
     ];
+    // ⌘1–9 : Ctrl+chiffre hors macOS, que readline ne lie pas (spec J3 §5.10).
+    let jumps: [(&str, &str, Box<dyn Action>); 9] = [
+        ("cmd-1", "ctrl-1", Box::new(GoToWorkspace1)),
+        ("cmd-2", "ctrl-2", Box::new(GoToWorkspace2)),
+        ("cmd-3", "ctrl-3", Box::new(GoToWorkspace3)),
+        ("cmd-4", "ctrl-4", Box::new(GoToWorkspace4)),
+        ("cmd-5", "ctrl-5", Box::new(GoToWorkspace5)),
+        ("cmd-6", "ctrl-6", Box::new(GoToWorkspace6)),
+        ("cmd-7", "ctrl-7", Box::new(GoToWorkspace7)),
+        ("cmd-8", "ctrl-8", Box::new(GoToWorkspace8)),
+        ("cmd-9", "ctrl-9", Box::new(GoToWorkspace9)),
+    ];
+    for (mac_keys, other_keys, action) in jumps {
+        bindings.push((pick(mac_keys, other_keys), action, None));
+    }
     // Champ de renommage et menu posés dans la barre : ses touches de liste n'y vont pas (C7) ; le
     // menu garde Tab pour passer d'une entrée à l'autre sans en sortir.
     for context in ["SidebarEdit", "SidebarMenu"] {
@@ -403,6 +435,36 @@ mod tests {
             "ctrl-shift-o",
             "ctrl-shift-o",
             "nyris::AddProject",
+            None,
+        ),
+        (
+            "cmd-shift-down",
+            "ctrl-shift-down",
+            "ctrl-shift-down",
+            "nyris::NextWorkspace",
+            None,
+        ),
+        (
+            "cmd-shift-up",
+            "ctrl-shift-up",
+            "ctrl-shift-up",
+            "nyris::PrevWorkspace",
+            None,
+        ),
+        ("cmd-1", "ctrl-1", "ctrl-1", "nyris::GoToWorkspace1", None),
+        ("cmd-2", "ctrl-2", "ctrl-2", "nyris::GoToWorkspace2", None),
+        ("cmd-3", "ctrl-3", "ctrl-3", "nyris::GoToWorkspace3", None),
+        ("cmd-4", "ctrl-4", "ctrl-4", "nyris::GoToWorkspace4", None),
+        ("cmd-5", "ctrl-5", "ctrl-5", "nyris::GoToWorkspace5", None),
+        ("cmd-6", "ctrl-6", "ctrl-6", "nyris::GoToWorkspace6", None),
+        ("cmd-7", "ctrl-7", "ctrl-7", "nyris::GoToWorkspace7", None),
+        ("cmd-8", "ctrl-8", "ctrl-8", "nyris::GoToWorkspace8", None),
+        ("cmd-9", "ctrl-9", "ctrl-9", "nyris::GoToWorkspace9", None),
+        (
+            "cmd-alt-p",
+            "ctrl-shift-h",
+            "ctrl-shift-h",
+            "nyris::ToggleAllProjects",
             None,
         ),
         // Barre de gauche, liste focalisée (spec J3 §5.10) : mêmes touches partout.

@@ -276,6 +276,13 @@ impl ProjectsModel {
         cx.notify();
     }
 
+    /// Terminaux de « Hors projet » posés sans démon (tests de vue).
+    #[cfg(test)]
+    pub(crate) fn set_main_terminals(&mut self, n: usize, cx: &mut Context<Self>) {
+        self.main_terminals = n;
+        cx.notify();
+    }
+
     /// État posé sans démon (tests de vue).
     #[cfg(test)]
     pub(crate) fn set_status(&mut self, status: ProjectsStatus, cx: &mut Context<Self>) {

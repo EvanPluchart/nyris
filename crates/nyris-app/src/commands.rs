@@ -53,7 +53,19 @@ actions!(
         RevealWorkspace,
         HideProject,
         RemoveProject,
-        ForgetWorkspace
+        ForgetWorkspace,
+        NextWorkspace,
+        PrevWorkspace,
+        GoToWorkspace1,
+        GoToWorkspace2,
+        GoToWorkspace3,
+        GoToWorkspace4,
+        GoToWorkspace5,
+        GoToWorkspace6,
+        GoToWorkspace7,
+        GoToWorkspace8,
+        GoToWorkspace9,
+        ToggleAllProjects
     ]
 );
 
@@ -369,6 +381,79 @@ pub fn commands() -> Vec<CommandInfo> {
             "Projets",
             &["disparu", "supprimer", "forget"],
         ),
+        // Navigation (tâche 6) : ordre visible de la barre, masquée comprise.
+        command(
+            NextWorkspace,
+            "Espace suivant",
+            "Projets",
+            &["aller", "suivant", "next"],
+        ),
+        command(
+            PrevWorkspace,
+            "Espace précédent",
+            "Projets",
+            &["aller", "précédent", "previous"],
+        ),
+        command(
+            GoToWorkspace1,
+            "Aller à l'espace 1",
+            "Projets",
+            &["aller", "espace", "numéro"],
+        ),
+        command(
+            GoToWorkspace2,
+            "Aller à l'espace 2",
+            "Projets",
+            &["aller", "espace", "numéro"],
+        ),
+        command(
+            GoToWorkspace3,
+            "Aller à l'espace 3",
+            "Projets",
+            &["aller", "espace", "numéro"],
+        ),
+        command(
+            GoToWorkspace4,
+            "Aller à l'espace 4",
+            "Projets",
+            &["aller", "espace", "numéro"],
+        ),
+        command(
+            GoToWorkspace5,
+            "Aller à l'espace 5",
+            "Projets",
+            &["aller", "espace", "numéro"],
+        ),
+        command(
+            GoToWorkspace6,
+            "Aller à l'espace 6",
+            "Projets",
+            &["aller", "espace", "numéro"],
+        ),
+        command(
+            GoToWorkspace7,
+            "Aller à l'espace 7",
+            "Projets",
+            &["aller", "espace", "numéro"],
+        ),
+        command(
+            GoToWorkspace8,
+            "Aller à l'espace 8",
+            "Projets",
+            &["aller", "espace", "numéro"],
+        ),
+        command(
+            GoToWorkspace9,
+            "Aller à l'espace 9",
+            "Projets",
+            &["aller", "espace", "numéro"],
+        ),
+        command(
+            ToggleAllProjects,
+            "Replier ou déplier tous les projets",
+            "Projets",
+            &["replier", "déplier", "groupes"],
+        ),
     ]
 }
 
@@ -403,10 +488,10 @@ mod tests {
         // de recherche, deux de titre, une de commandes rapides, une d'import, une de terminal flottant.
         let terminal = list.iter().filter(|c| c.category == "Terminal").count();
         assert_eq!(terminal, 24);
-        // Ajouter un projet, créer un dépôt, importer depuis Orca, et les neuf des menus de la
-        // barre ; la navigation (tâche 6) en ajoute.
+        // Ajouter un projet, créer un dépôt, importer depuis Orca (3), les neuf des menus de la
+        // barre (9), et la navigation : suivant, précédent, aller à 1 à 9, tout replier (12).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
-        assert_eq!(projets, 12);
+        assert_eq!(projets, 24);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

@@ -26,11 +26,14 @@ use crate::commands::{
     AddProject, ClearPaneTitle, ClosePane, CopyTerminalContext, CopyWorkspaceBranch,
     CopyWorkspacePath, CreateRepository, FocusNextPane, FocusNextRegion, FocusPrevPane,
     FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, ForgetWorkspace,
-    HideProject, ImportFromOrca, ImportTerminalConfig, NewTerminal, OpenPalette, OpenQuickCommands,
-    OpenSettings, RemoveProject, RenamePane, RenameWorkspace, RetryDaemon, RevealWorkspace,
+    GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6,
+    GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject, ImportFromOrca,
+    ImportTerminalConfig, NewTerminal, NextWorkspace, OpenPalette, OpenQuickCommands, OpenSettings,
+    PrevWorkspace, RemoveProject, RenamePane, RenameWorkspace, RetryDaemon, RevealWorkspace,
     SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext,
     TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode,
-    ToggleFloatingTerminal, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
+    ToggleAllProjects, ToggleFloatingTerminal, TogglePinWorkspace, ToggleSidebar,
+    ToggleWorkspaceUnread,
 };
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive, status_label};
 use crate::floating::Floating;
@@ -39,7 +42,8 @@ use crate::keymap::shortcut_text;
 use crate::menus::show_toast;
 use crate::palette::open_palette;
 use crate::regions::Region;
-use crate::sidebar::model::{ProjectsModel, ProjectsStatus};
+use crate::sidebar::model::{self, ProjectsModel, ProjectsStatus};
+use crate::sidebar::plan::{Plan, Row};
 use crate::sidebar::view::{SidebarEvent, SidebarView};
 use crate::sidebar::{add, import, menu};
 use crate::terminal::view::offline_hint;
@@ -492,6 +496,77 @@ impl Shell {
         }
     }
 
+    /// Lignes de la barre pour une commande de navigation ; démon sans projets : l'avis, rien.
+    fn nav_plan(&self, cx: &mut App) -> Option<Plan> {
+        if self.connection(cx).is_some_and(|c| !model::supported(&c)) {
+            model::unavailable(cx);
+            return None;
+        }
+        Some(self.sidebar.read(cx).plan(cx))
+    }
+
+    /// ⌘⇧↓ / ⌘⇧↑ : l'espace suivant ou précédent dans l'ordre visible, en boucle. L'espace affiché
+    /// absent des lignes (projet masqué) : le premier, ou le dernier.
+    fn step_workspace(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = self.nav_plan(cx) else {
+            return;
+        };
+        let list = plan.workspaces();
+        let len = list.len();
+        if len == 0 {
+            return;
+        }
+        let current = self.current_space(cx);
+        let next = match list.iter().position(|w| *w == current) {
+            Some(i) if forward => (i + 1) % len,
+            Some(i) => (i + len - 1) % len,
+            None if forward => 0,
+            None => len - 1,
+        };
+        let id = list[next].to_owned();
+        self.activate_workspace(&id, true, window, cx);
+    }
+
+    /// ⌘`n` : le `n`-ième espace visible (« Hors projet » compris s'il est montré) ; rien s'il
+    /// n'existe pas.
+    fn go_to_workspace(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = self.nav_plan(cx) else {
+            return;
+        };
+        if let Some(id) = plan.jump(n).map(str::to_owned) {
+            self.activate_workspace(&id, true, window, cx);
+        }
+    }
+
+    /// ⌘⌥P : un en-tête de projet ou de groupe visible déplié, tous ceux des lignes se replient ;
+    /// sinon tous se déplient, cachés sous un groupe replié compris (C9). « Épinglés », masqués et
+    /// statuts n'en sont pas.
+    fn toggle_all_projects(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = self.nav_plan(cx) else {
+            return;
+        };
+        let is_project = |k: &str| k.starts_with("group:") || k.starts_with("project:");
+        let headers: Vec<(&String, bool)> = plan
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Header { key, collapsed, .. } if is_project(key) => Some((key, *collapsed)),
+                _ => None,
+            })
+            .collect();
+        let fold = headers.iter().any(|(_, collapsed)| !collapsed);
+        self.projects.update(cx, |m, cx| {
+            let mut collapsed = m.state().collapsed;
+            if fold {
+                collapsed.extend(headers.iter().map(|(k, _)| (*k).clone()));
+            } else {
+                collapsed.retain(|k| !is_project(k));
+            }
+            // Posée même vide : retirée, `collapsed` d'Orca reviendrait.
+            m.update_doc(cx, |d| d.set("collapsed", Some(collapsed)));
+        });
+    }
+
     /// Masquer la barre de gauche qui a le focus le rend à la zone principale.
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_open && self.region(Region::Sidebar).contains_focused(window, cx) {
@@ -911,7 +986,7 @@ impl Render for Shell {
         } else {
             self.workspace.clone()
         };
-        let root = pane_actions(v_flex(), &target);
+        let root = jump_actions(pane_actions(v_flex(), &target), cx);
         root.size_full()
             .relative()
             .key_context("Workspace")
@@ -952,6 +1027,9 @@ impl Render for Shell {
             .on_action(cx.listener(|s, _: &HideProject, w, cx| menu::hide_project(s, w, cx)))
             .on_action(cx.listener(|s, _: &RemoveProject, w, cx| menu::remove_project(s, w, cx)))
             .on_action(cx.listener(|s, _: &ForgetWorkspace, w, cx| menu::forget(s, w, cx)))
+            .on_action(cx.listener(|s, _: &NextWorkspace, w, cx| s.step_workspace(true, w, cx)))
+            .on_action(cx.listener(|s, _: &PrevWorkspace, w, cx| s.step_workspace(false, w, cx)))
+            .on_action(cx.listener(|s, _: &ToggleAllProjects, _, cx| s.toggle_all_projects(cx)))
             .child(title_bar(&hints, &title, cx))
             .child(
                 h_flex()
@@ -984,6 +1062,22 @@ impl Render for Shell {
             // remontent à la coquille.
             .when(floating, |root| root.child(self.floating.clone()))
     }
+}
+
+/// ⌘1–9 : `GoToWorkspace1`…`9` vers `Shell::go_to_workspace`.
+fn jump_actions(el: Div, cx: &mut Context<Shell>) -> Div {
+    fn on<A: gpui::Action>(el: Div, n: usize, cx: &mut Context<Shell>) -> Div {
+        el.on_action(cx.listener(move |s, _: &A, w, cx| s.go_to_workspace(n, w, cx)))
+    }
+    let el = on::<GoToWorkspace1>(el, 1, cx);
+    let el = on::<GoToWorkspace2>(el, 2, cx);
+    let el = on::<GoToWorkspace3>(el, 3, cx);
+    let el = on::<GoToWorkspace4>(el, 4, cx);
+    let el = on::<GoToWorkspace5>(el, 5, cx);
+    let el = on::<GoToWorkspace6>(el, 6, cx);
+    let el = on::<GoToWorkspace7>(el, 7, cx);
+    let el = on::<GoToWorkspace8>(el, 8, cx);
+    on::<GoToWorkspace9>(el, 9, cx)
 }
 
 /// Actions des panneaux de terminal, vers `ws`. Posées sur la zone principale, sur la racine du
@@ -2355,6 +2449,12 @@ mod tests {
         let (shell, cx) = setup(cx, "[]");
         let main = shell.read_with(cx, |s, _| s.workspace.clone());
         main.update(cx, |ws, _| ws.set_connection(conn));
+        // Navigation (tâche 6) : l'avis aussi, rien d'écrit au document.
+        cx.dispatch_action(NextWorkspace);
+        cx.dispatch_action(GoToWorkspace1);
+        cx.dispatch_action(ToggleAllProjects);
+        frame(cx);
+        cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1, "navigation"));
         cx.dispatch_action(AddProject);
         cx.dispatch_action(CreateRepository);
         cx.dispatch_action(ImportFromOrca);
@@ -2461,6 +2561,108 @@ mod tests {
             assert!(!window.has_active_dialog(cx), "pas de confirmation");
             assert_eq!(window.notifications(cx).len(), 1, "refus local");
         });
+    }
+
+    /// ⌘`n` sous macOS, Ctrl+`n` ailleurs (spec J3 §5.10).
+    fn jump_key(n: usize) -> String {
+        match crate::keymap::Os::current() {
+            crate::keymap::Os::MacOs => format!("cmd-{n}"),
+            _ => format!("ctrl-{n}"),
+        }
+    }
+
+    /// Fixture de la barre, avec un terminal dans `main` : « Hors projet » reste montré.
+    fn with_projects_and_main(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+        with_projects(shell, cx);
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| m.set_main_terminals(1, cx));
+        frame(cx);
+    }
+
+    fn space(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
+        shell.read_with(cx, |s, cx| s.current_space(cx))
+    }
+
+    fn activate(shell: &Entity<Shell>, id: &str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| s.activate_workspace(id, false, window, cx))
+        });
+        frame(cx);
+    }
+
+    /// ⌘1–9 suivent l'ordre visible : « Hors projet » en 1 ; « Épinglés » replié, ⌘2 va au
+    /// premier espace visible ; « Hors projet » masqué (aucun terminal, pas affiché), tout remonte.
+    #[gpui::test]
+    fn go_to_workspace_follows_visible_order(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects_and_main(&shell, cx);
+        cx.simulate_keystrokes(&jump_key(2));
+        frame(cx);
+        assert_eq!(space(&shell, cx), "feat-a");
+        cx.simulate_keystrokes(&jump_key(1));
+        frame(cx);
+        assert_eq!(space(&shell, cx), "");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            m.update_doc(cx, |d| d.set("collapsed", Some(["pinned"])))
+        });
+        frame(cx);
+        cx.simulate_keystrokes(&jump_key(2));
+        frame(cx);
+        assert_eq!(space(&shell, cx), "notes");
+        projects.update(cx, |m, cx| m.set_main_terminals(0, cx));
+        frame(cx);
+        cx.simulate_keystrokes(&jump_key(2));
+        frame(cx);
+        assert_eq!(space(&shell, cx), "review", "« Hors projet » masqué");
+    }
+
+    /// Suivant et précédent dans l'ordre visible, en boucle par « Hors projet ».
+    #[gpui::test]
+    fn next_prev_workspace_wrap(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects_and_main(&shell, cx);
+        activate(&shell, "lab", cx);
+        cx.dispatch_action(NextWorkspace);
+        frame(cx);
+        assert_eq!(space(&shell, cx), "w2");
+        cx.dispatch_action(PrevWorkspace);
+        frame(cx);
+        assert_eq!(space(&shell, cx), "lab");
+        activate(&shell, "same", cx);
+        cx.dispatch_action(NextWorkspace);
+        frame(cx);
+        assert_eq!(space(&shell, cx), "", "dernier, suivant : le premier");
+        cx.dispatch_action(PrevWorkspace);
+        frame(cx);
+        assert_eq!(space(&shell, cx), "same", "premier, précédent : le dernier");
+        // Espace d'un projet masqué, même affiché : hors des lignes, suivant part du premier.
+        activate(&shell, "old", cx);
+        assert_eq!(space(&shell, cx), "old");
+        cx.dispatch_action(NextWorkspace);
+        frame(cx);
+        assert_eq!(space(&shell, cx), "");
+    }
+
+    /// Un en-tête de projet ou de groupe déplié : tout se replie (« Épinglés » non) ; sinon tout se
+    /// déplie, en-têtes cachés sous un groupe replié compris (C9).
+    #[gpui::test]
+    fn toggle_all_projects(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        let collapsed =
+            |cx: &mut VisualTestContext| projects.read_with(cx, |m, _| m.state().collapsed);
+        cx.dispatch_action(ToggleAllProjects);
+        frame(cx);
+        let first = collapsed(cx);
+        for key in ["project:p-orca", "group:g-work", "group:g-nested"] {
+            assert!(first.contains(key), "{key} replié");
+        }
+        assert!(!first.contains("pinned"));
+        cx.dispatch_action(ToggleAllProjects);
+        frame(cx);
+        assert!(collapsed(cx).is_empty());
     }
 
     /// Barre de gauche masquée : F6 la saute ; la masquer quand elle a le focus le rend à la zone
