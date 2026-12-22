@@ -218,6 +218,43 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `src/renderer/src/components/floating-terminal/geometry/floating-terminal-panel-bounds.ts`, et raccourci
   Mod+Alt+A (`src/shared/keybindings/definitions-core-1.ts`, `floatingTerminal.toggle`) (même commit) ; valeurs
   seulement, code écrit pour Nyris.
+- Projets (J3a), sous `crates/nyris-daemon/src/projects/` (même commit) :
+  - doublons d'ajout (un chemin déjà déclaré rend son projet), dans `add.rs`, d'après
+    `src/main/ipc/repos/local-repo-registration.ts` ; valeurs et règles seulement, code écrit pour Nyris.
+  - création d'un dépôt (dossier créé, `git init` et commit vide, retrait en cas d'échec), dans `add.rs`,
+    d'après `src/main/ipc/repos/repo-creation-handlers.ts` ; valeurs et règles seulement, code écrit pour
+    Nyris.
+  - couleurs automatiques (violet d'abord, puis le tour de la roue, jamais le neutre), dans `add.rs`
+    (`AUTO_COLORS`), d'après `src/shared/repository/appearance/repo-badge-color.ts:1-21` ; valeurs et
+    règles seulement, code écrit pour Nyris.
+  - comparaison de chemins (sous Windows, `/` et minuscules ; Linux exact), dans `mod.rs` (`path_key`),
+    d'après `src/shared/file-access/cross-platform-path.ts` ; Nyris ignore aussi la casse sous macOS, sans
+    la normalisation NFC d'Orca ; valeurs et règles seulement, code écrit pour Nyris.
+  - icônes importées (image gardée seulement en `data:` PNG ou WebP, ou en `https:`, 400 Kio au plus),
+    dans `mod.rs` (`icon_ok`), d'après `src/shared/repository/appearance/repo-icon.ts`
+    (`MAX_REPO_ICON_DATA_URL_LENGTH`) ; valeurs et règles seulement, code écrit pour Nyris.
+  - classement des worktrees et brouillons d'agents (métadonnées fortes d'Orca, `.claude/worktrees/` et
+    `.gsd-workspaces/` à la racine), dans `mod.rs` (`classify`) et `orca_import.rs`, d'après
+    `src/shared/worktree/visibility/ownership.ts:227-238` et `agent-scratch-worktrees.ts:9-12` ; valeurs et
+    règles seulement, code écrit pour Nyris.
+  - visibilité externe (champ du dépôt, puis `worktreeVisibilityDefaults.external`, puis le booléen
+    hérité), dans `orca_import.rs`, d'après `src/shared/worktree/visibility/external-worktree-visibility.ts:59-85` ;
+    valeurs et règles seulement, code écrit pour Nyris.
+  - format du profil et recomposition des parties (tables de `profile-state.db`, texte d'un domaine
+    recomposé et son SHA-256, parties retenues seulement si `legacy_revision` suit le document), dans
+    `orca_import.rs` et `crates/nyris-daemon/tests/fixtures/` (`orca_schema.sql`, `orca_profile.rs`),
+    d'après `src/main/persistence/profile-state/database/profile-state-database-schema.ts`,
+    `document-parts/profile-state-document-parts.ts:98-146` et
+    `document-parts/profile-state-document-parts-storage.ts:85-154` ; emplacement du profil : dossier
+    `userData` d'Electron pour le paquet `orca` (macOS `~/Library/Application Support/orca`, Linux
+    `$XDG_CONFIG_HOME/orca` ou `~/.config/orca`, Windows `%APPDATA%\orca`), dans `orca_import.rs`
+    (`default_user_data`) ; valeurs et règles seulement, code écrit pour Nyris.
+  - ordre des rangs (`projectGroupOrder` s'il est fini, sinon rang du dépôt × 1000), dans `orca_import.rs`,
+    d'après `src/shared/project/groups/project-groups.ts:163-183`, et ordre des entrées racine d'après
+    `src/shared/sidebar-list/sections/root-project-order.ts:15-40` ; valeurs et règles seulement, code
+    écrit pour Nyris.
+  - activité (frappe datée au plus toutes les 10 s par espace), dans `activity.rs`, d'après
+    `src/shared/sidebar-list/sorting/sort-stamps.ts` ; valeurs et règles seulement, code écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

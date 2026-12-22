@@ -131,7 +131,7 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Clone a repository from URL / create a new git repo from "Add project" — orca:src/main/workspaces
 - [ ] Multi-repo projects (project groups) and nested-repo import from a folder scan, with gitignore-aware discovery — orca:src/main/project-groups
 - [ ] Folder workspaces (non-git) and task folders with coordinated worktrees across member repos — orca:src/main/project-groups
-- [ ] Per-host project setups (import existing folder / clone / provisioned) so one project lives on several machines — orca:src/main/workspaces
+- [~] Per-host project setups (import existing folder / clone / provisioned) so one project lives on several machines — orca:src/main/workspaces — modèle fait en J3a (emplacements `host_id`, `setup_state`, `setup_method`) ; mise en place sur une autre machine → J11 (spec J3 §8)
 - [ ] Create a git worktree per task in the background, with start-from picker (branch / PR / issue / base ref) — orca:src/main/workspaces
 - [ ] Create dialog: project, "Run on" host, agent, prompt, model/effort, linked GitHub/GitLab/Linear/Jira item, sparse preset — orca:src/renderer/src/components/new-workspace
 - [ ] Smart create modes: Smart / GitHub / Linear / GitLab / Branch / Name — orca:src/renderer/src/components/worktree-creation
