@@ -424,6 +424,23 @@ impl Db {
             .optional()
     }
 
+    /// Noms retirés de l'emplacement (jamais réutilisés) et nombre de paliers de créatures épuisés.
+    // ponytail: `exhausted_tiers` n'est jamais incrémenté (pas de compactage) : la liste grandit d'un nom
+    // par espace supprimé ; compacter un palier entier (environ 550 noms) si elle devient lourde.
+    pub fn retired(&self, checkout_id: &str) -> rusqlite::Result<(Vec<String>, u32)> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT names_json, exhausted_tiers FROM retired_names WHERE checkout_id = ?1",
+                [checkout_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map_or_else(Default::default, |(json, tiers)| {
+            (serde_json::from_str(&json).unwrap_or_default(), tiers)
+        }))
+    }
+
     pub fn group_upsert(&self, g: &GroupRow) -> rusqlite::Result<()> {
         self.upsert(
             "project_groups",

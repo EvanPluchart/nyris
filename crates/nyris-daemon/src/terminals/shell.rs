@@ -417,13 +417,20 @@ fn terminal_setting(settings: &Path, key: &str) -> Option<serde_json::Value> {
     terminal_settings(settings)?.remove(key)
 }
 
-/// Objet `terminal` de `settings.json`, lu en une fois.
 fn terminal_settings(settings: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    settings_object(settings, "terminal")
+}
+
+/// Objet `key` de `settings.json`, lu en une fois.
+pub(crate) fn settings_object(
+    settings: &Path,
+    key: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     let text = std::fs::read_to_string(settings).ok()?;
     // Certains éditeurs écrivent un BOM UTF-8, que `serde_json` refuse.
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut value = serde_json::from_str::<serde_json::Value>(text).ok()?;
-    match value.get_mut("terminal")?.take() {
+    match value.get_mut(key)?.take() {
         serde_json::Value::Object(map) => Some(map),
         _ => None,
     }

@@ -291,6 +291,15 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
     `src/renderer/src/components/sidebar/hidden-projects/HiddenProjectsSectionSurface.tsx` et
     `src/renderer/src/components/sidebar/hidden-projects/set-project-hidden.ts` ; valeurs et règles seulement,
     code écrit pour Nyris.
+- Worktrees (J3c), sous `crates/nyris-daemon/src/projects/` (même commit) :
+  - listes de créatures marines (552 noms), dans `creatures.rs`, recopiées telles quelles de
+    `src/shared/worktree/naming/marine-creature-names-primary.ts` et `marine-creature-names-secondary.ts`.
+  - noms des espaces (nettoyage, plafond de 64 marques, tirage par paliers, ordre et forme du préfixe de
+    branche, chemin `<racine>/<dépôt>/<nom>`), dans `naming.rs`, d'après
+    `src/main/ipc/worktrees/paths/worktree-name-sanitization.ts`,
+    `src/shared/worktree/naming/worktree-name-suggestion.ts`, `src/main/git/repositories/git-username.ts`,
+    `src/shared/git/branches/branch-prefix.ts` et `src/main/ipc/worktrees/paths/worktree-logic.ts` ; valeurs
+    et règles seulement, code écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

@@ -25,7 +25,7 @@ mod osc;
 mod restore;
 mod search;
 mod session;
-mod shell;
+pub(crate) mod shell;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -220,7 +220,8 @@ fn size(cols: u32, rows: u32) -> (u16, u16) {
     (cols.clamp(2, 1000) as u16, rows.clamp(1, 1000) as u16)
 }
 
-fn home_dir() -> String {
+/// Dossier personnel de l'utilisateur ; vide si la variable manque.
+pub(crate) fn home_dir() -> String {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var(var).unwrap_or_default()
 }

@@ -14,7 +14,7 @@ use crate::terminals::Terminals;
 /// Ce qu'une requête de worktrees, ou une opération lancée par elle, touche. Une opération ne tient le
 /// `WriteGate` que pendant chaque écriture en base, jamais pendant git ou un script.
 #[derive(Clone)]
-#[allow(dead_code)] // ponytail: champs lus par les tâches 3, 5, 7
+#[allow(dead_code)] // ponytail: champs lus par les tâches 5, 7
 pub(crate) struct OpCtx {
     pub projects: Arc<Projects>,
     pub terminals: Arc<Terminals>,

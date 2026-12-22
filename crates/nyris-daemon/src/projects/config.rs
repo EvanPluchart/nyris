@@ -394,7 +394,7 @@ pub(crate) fn suggest_setup(root: &Path) -> Option<(String, String)> {
 }
 
 /// L'emplacement local du projet ; aucun : `unknown_project`.
-fn local_checkout(db: &Db, project_id: &str) -> Result<CheckoutRow, v1::Error> {
+pub(crate) fn local_checkout(db: &Db, project_id: &str) -> Result<CheckoutRow, v1::Error> {
     db.checkouts()
         .map_err(db_err)?
         .into_iter()
