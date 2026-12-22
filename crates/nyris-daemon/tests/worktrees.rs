@@ -1,0 +1,390 @@
+//! Worktrees et scripts du démon de bout en bout : vrai pty-host et vrai démon lancés par le test, sous
+//! un dossier personnel temporaire.
+#![cfg(unix)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use nyris_protocol::v1::{self, ClientKind, request::Method, response};
+use nyris_runtime::Paths;
+use nyris_runtime::client::{ClientError, Connection, connect};
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(15);
+
+/// Dossier temporaire : données de Nyris, dossier personnel, configuration git et dépôts. Démon arrêté,
+/// puis pty-host tué par son PID, à la destruction.
+struct Home {
+    daemon: Option<common::Proc>,
+    paths: Paths,
+    _host: common::Proc,
+    dir: tempfile::TempDir,
+}
+
+impl Home {
+    async fn new() -> Home {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("data")).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir(dir.path().join("home")).unwrap();
+        // Jamais le vrai `~/nyris/workspaces`.
+        let settings =
+            serde_json::json!({ "workspaces": { "dir": dir.path().join("workspaces") } });
+        std::fs::write(paths.settings_path(), settings.to_string()).unwrap();
+        let host = common::launch_host(&paths).await;
+        Home {
+            daemon: None,
+            paths,
+            _host: host,
+            dir,
+        }
+    }
+
+    /// Racine du test, liens résolus (`/var` de macOS).
+    fn root(&self) -> PathBuf {
+        std::fs::canonicalize(self.dir.path()).unwrap()
+    }
+
+    /// Lance le démon : dossier personnel et configuration git temporaires, rien du propriétaire.
+    async fn connect(&mut self) -> Connection {
+        let mut cmd = Command::new(common::daemon_bin());
+        for var in common::test_git::IDENTITY_VARS {
+            cmd.env_remove(var);
+        }
+        let home = self.root().join("home");
+        let child = cmd
+            .envs(common::test_git::isolated_env(self.dir.path()))
+            .env("NYRIS_HOME", &self.paths.data_dir)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .current_dir(&self.paths.data_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.daemon = Some(common::Proc(child));
+        let deadline = Instant::now() + common::GUARD;
+        loop {
+            if let Ok(conn) = connect(&self.paths, ClientKind::Desktop).await {
+                return conn;
+            }
+            assert!(Instant::now() < deadline, "démon pas prêt");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Arrête le démon (le pty-host et ses terminaux continuent).
+    async fn stop(&mut self, conn: Connection) {
+        conn.shutdown().await.unwrap();
+        self.daemon.as_mut().unwrap().exited().await;
+    }
+
+    /// Démon, dépôt déclaré dont `orca.yaml` porte `yaml`, et un worktree lié `name` découvert.
+    async fn with_worktree(&mut self, name: &str, yaml: &str) -> Fixture {
+        let root = self.root();
+        let repo = common::git_repo(&root);
+        std::fs::write(repo.join("orca.yaml"), yaml).unwrap();
+        common::git(&repo, &["add", "orca.yaml"]);
+        common::git(&repo, &["commit", "-q", "-m", "setup"]);
+        let path = root.join(name);
+        let arg = path.to_str().unwrap();
+        common::git(&repo, &["worktree", "add", "-q", "-b", "lie", arg]);
+        let conn = self.connect().await;
+        let add = v1::ProjectAdd {
+            path: repo.to_str().unwrap().into(),
+            as_folder: false,
+        };
+        let project = match conn.request(Method::ProjectAdd(add)).await.unwrap() {
+            response::Result::Created(c) => c.id,
+            other => panic!("Created attendu : {other:?}"),
+        };
+        let s = snapshot_until(&conn, |s| s.workspaces.iter().any(|w| w.kind == "worktree")).await;
+        let ws = s.workspaces.iter().find(|w| w.kind == "worktree").unwrap();
+        Fixture {
+            ws: ws.id.clone(),
+            conn,
+            project,
+            repo,
+            path,
+        }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        common::stop_daemons(&self.paths);
+    }
+}
+
+struct Fixture {
+    conn: Connection,
+    project: String,
+    ws: String,
+    repo: PathBuf,
+    path: PathBuf,
+}
+
+impl Fixture {
+    /// Empreinte à approuver, telle que l'aperçu la donne à l'app.
+    async fn hash(&self) -> String {
+        let req = v1::WorkspaceCreatePreview {
+            project_id: self.project.clone(),
+            name: "x".into(),
+            ..Default::default()
+        };
+        let preview = self.conn.workspace_create_preview(req).await.unwrap();
+        preview.setup.unwrap().hash
+    }
+
+    async fn workspace(&self, ok: impl Fn(&v1::Workspace) -> bool) -> v1::Workspace {
+        let find = |s: &v1::ProjectSnapshot| s.workspaces.iter().find(|w| w.id == self.ws).cloned();
+        let s = snapshot_until(&self.conn, |s| find(s).is_some_and(|w| ok(&w))).await;
+        find(&s).unwrap()
+    }
+
+    /// L'espace une fois son setup dans l'état `state`.
+    async fn setup(&self, state: &str) -> v1::Workspace {
+        self.workspace(|w| w.setup_state == state).await
+    }
+
+    async fn terminal(&self, id: &str) -> Option<v1::TerminalInfo> {
+        let list = self.conn.terminal_list().await.unwrap();
+        list.into_iter().find(|t| t.terminal_id == id)
+    }
+}
+
+/// Setup `script` (une ligne) dans un `orca.yaml`.
+fn yaml(script: &str) -> String {
+    format!(
+        "scripts:\n  setup: |\n    {}\n",
+        script.replace('\n', "\n    ")
+    )
+}
+
+fn code(r: Result<(), ClientError>) -> String {
+    match r {
+        Err(ClientError::Daemon(e)) => e.code,
+        other => panic!("erreur du démon attendue : {other:?}"),
+    }
+}
+
+async fn snapshot(conn: &Connection) -> v1::ProjectSnapshot {
+    match conn.request(Method::ProjectList(v1::ProjectList {})).await {
+        Ok(response::Result::ProjectSnapshot(s)) => s,
+        other => panic!("ProjectSnapshot attendu : {other:?}"),
+    }
+}
+
+/// Instantané qui vérifie `ok`, relu à chaque `ProjectsChanged` (abonné avant la première lecture).
+async fn snapshot_until(
+    conn: &Connection,
+    ok: impl Fn(&v1::ProjectSnapshot) -> bool,
+) -> v1::ProjectSnapshot {
+    let mut events = conn.events();
+    let mut last = None;
+    let found = timeout(WAIT, async {
+        loop {
+            let s = snapshot(conn).await;
+            if ok(&s) {
+                return s;
+            }
+            last = Some(s);
+            while !matches!(
+                events.recv().await.unwrap().kind,
+                Some(v1::event::Kind::ProjectsChanged(_))
+            ) {}
+        }
+    })
+    .await;
+    found.unwrap_or_else(|_| panic!("instantané attendu, dernier : {last:?}"))
+}
+
+fn lines(path: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap();
+    text.lines().map(str::to_owned).collect()
+}
+
+/// Terminal d'arrière-plan de l'espace, dans son dossier, variables des trois outils, dossier personnel
+/// du test. Le nom du worktree, hostile, reste une donnée.
+#[tokio::test]
+async fn setup_runs_in_background_terminal() {
+    let mut home = Home::new().await;
+    let name = "a'b\"$(touch injecte)`touch injecte`; touch injecte #";
+    let script = "printf '%s\\n' \"$ORCA_WORKSPACE_NAME\" \"$CONDUCTOR_ROOT_PATH\" \"$PWD\" \
+                  \"$NYRIS_WORKSPACE_ID\" \"$HOME\" > \"$ORCA_ROOT_PATH/sortie\"";
+    let f = home.with_worktree(name, &yaml(script)).await;
+    f.conn.setup_run(&f.ws, &f.hash().await).await.unwrap();
+    let ws = f.setup("succeeded").await;
+    let t = f.terminal(&ws.setup_terminal_id).await.unwrap();
+    assert!(t.background && t.exited, "{t:?}");
+    assert_eq!(t.workspace_id, f.ws);
+    let personal = home.root().join("home");
+    let want = [
+        name,
+        f.repo.to_str().unwrap(),
+        f.path.to_str().unwrap(),
+        &f.ws,
+        personal.to_str().unwrap(),
+    ];
+    assert_eq!(lines(&f.repo.join("sortie")), want);
+    // Arbre de travail intact : ni lanceur, ni commande glissée par le nom.
+    let mut files: Vec<_> = std::fs::read_dir(&f.path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, [".git", "orca.yaml"]);
+}
+
+/// Rien ne part sans l'approbation du contenu exact du worktree.
+#[tokio::test]
+async fn changed_or_unapproved_setup_never_runs() {
+    let mut home = Home::new().await;
+    let f = home.with_worktree("wt", &yaml("touch lance-a")).await;
+    let approved = f.hash().await;
+    assert_eq!(
+        code(f.conn.setup_run(&f.ws, "").await),
+        "setup_trust_mismatch"
+    );
+    // Le worktree porte un autre script que celui approuvé sur le checkout principal.
+    std::fs::write(f.path.join("orca.yaml"), yaml("touch lance-b")).unwrap();
+    assert_eq!(
+        code(f.conn.setup_run(&f.ws, &approved).await),
+        "setup_trust_mismatch"
+    );
+    // Script local et `run-both` : la part du fichier bloque tout.
+    let settings = v1::ProjectSettingsSet {
+        project_id: f.project.clone(),
+        local_setup: Some("touch lance-local".into()),
+        command_source: Some("run-both".into()),
+        ..Default::default()
+    };
+    f.conn.project_settings_set(settings).await.unwrap();
+    assert_eq!(
+        code(f.conn.setup_run(&f.ws, "").await),
+        "setup_trust_mismatch"
+    );
+    let ws = f.workspace(|_| true).await;
+    assert_eq!((ws.setup_state, ws.live_terminals), (String::new(), 0));
+    assert!(f.conn.terminal_list().await.unwrap().is_empty());
+
+    // Script local seul : écrit dans Nyris, aucune approbation.
+    let settings = v1::ProjectSettingsSet {
+        project_id: f.project.clone(),
+        command_source: Some("local-only".into()),
+        ..Default::default()
+    };
+    f.conn.project_settings_set(settings).await.unwrap();
+    f.conn.setup_run(&f.ws, "").await.unwrap();
+    f.setup("succeeded").await;
+    let ran = |name: &str| f.path.join(name).exists();
+    assert!(ran("lance-local") && !ran("lance-a") && !ran("lance-b"));
+}
+
+/// Script fini avant même que le démon note son terminal : jamais bloqué sur `running`.
+#[tokio::test]
+async fn fast_setup_settles() {
+    let mut home = Home::new().await;
+    let f = home.with_worktree("wt", &yaml("true")).await;
+    let hash = f.hash().await;
+    for _ in 0..5 {
+        f.conn.setup_run(&f.ws, &hash).await.unwrap();
+        f.setup("succeeded").await;
+    }
+}
+
+/// Première commande en échec : le reste ne tourne pas.
+#[tokio::test]
+async fn setup_failure_marks_failed() {
+    let mut home = Home::new().await;
+    let f = home
+        .with_worktree("wt", &yaml("(exit 3)\ntouch apres"))
+        .await;
+    f.conn.setup_run(&f.ws, &f.hash().await).await.unwrap();
+    let ws = f.setup("failed").await;
+    let t = f.terminal(&ws.setup_terminal_id).await.unwrap();
+    assert_eq!(t.exit_code, Some(3));
+    assert!(!f.path.join("apres").exists());
+}
+
+/// Setup qui attend d'être libéré par le test.
+fn waits_for_release(home: &Home) -> (PathBuf, String) {
+    let fifo = home.root().join("libere");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let script = yaml("cat \"$ORCA_ROOT_PATH/../libere\"");
+    (fifo, script)
+}
+
+/// Ouvre le tube nommé en écriture : le `cat` du setup finit. Sur un fil à part, borné par `WAIT`.
+async fn release(fifo: PathBuf) {
+    let open = tokio::task::spawn_blocking(move || std::fs::write(fifo, "x"));
+    timeout(WAIT, open).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn setup_interrupted_marks_failed() {
+    let mut home = Home::new().await;
+    let (_fifo, script) = waits_for_release(&home);
+    let f = home.with_worktree("wt", &script).await;
+    f.conn.setup_run(&f.ws, &f.hash().await).await.unwrap();
+    let ws = f.setup("running").await;
+    f.conn.terminal_kill(&ws.setup_terminal_id).await.unwrap();
+    f.setup("failed").await;
+}
+
+/// Encore en cours : `conflict`, même pour deux demandes simultanées ; fini : remplacé.
+#[tokio::test]
+async fn rerun_setup_replaces_finished_terminal() {
+    let mut home = Home::new().await;
+    let (fifo, script) = waits_for_release(&home);
+    let f = home.with_worktree("wt", &script).await;
+    let hash = f.hash().await;
+    let (a, b) = tokio::join!(
+        f.conn.setup_run(&f.ws, &hash),
+        f.conn.setup_run(&f.ws, &hash)
+    );
+    assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+    assert_eq!(code(if a.is_ok() { b } else { a }), "conflict");
+    let first = f.setup("running").await.setup_terminal_id;
+    assert_eq!(f.conn.terminal_list().await.unwrap().len(), 1);
+    release(fifo.clone()).await;
+    f.setup("succeeded").await;
+
+    // Approuvée au premier lancement : plus d'empreinte à donner.
+    f.conn.setup_run(&f.ws, "").await.unwrap();
+    let second = f
+        .workspace(|w| w.setup_state == "running" && w.setup_terminal_id != first)
+        .await;
+    assert!(f.terminal(&first).await.is_none(), "l'ancien est oublié");
+    assert!(f.terminal(&second.setup_terminal_id).await.is_some());
+    release(fifo).await;
+    f.setup("succeeded").await;
+}
+
+/// Démon relancé pendant un setup : toujours en cours, et sa fin est notée.
+#[tokio::test]
+async fn setup_survives_daemon_restart() {
+    let mut home = Home::new().await;
+    let (fifo, script) = waits_for_release(&home);
+    let mut f = home.with_worktree("wt", &script).await;
+    f.conn.setup_run(&f.ws, &f.hash().await).await.unwrap();
+    f.setup("running").await;
+    home.stop(f.conn).await;
+    f.conn = home.connect().await;
+    // Rendue après la restauration des terminaux.
+    assert_eq!(f.conn.terminal_list().await.unwrap().len(), 1);
+    assert_eq!(f.workspace(|_| true).await.setup_state, "running");
+    release(fifo).await;
+    f.setup("succeeded").await;
+}

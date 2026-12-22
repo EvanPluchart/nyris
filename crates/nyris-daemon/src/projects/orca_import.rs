@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{Projects, err, icon_ok, normalize_color, path_key};
+use super::{Projects, err, icon_ok, normalize_color, path_key, trust};
 use crate::db::{CheckoutRow, Db, GroupRow, ProjectRow, WorkspaceRow, now_ms};
 use v1::OrcaImportBucket::{Error as ERROR, Known as KNOWN, Missing as MISSING, New as NEW};
 
@@ -95,6 +95,7 @@ pub(crate) struct Existing {
     pub workspaces: Vec<WorkspaceRow>,
     /// La disposition `ui.sidebar` et sa version, si elle existe.
     pub sidebar: Option<(String, u64)>,
+    pub trust: trust::Known,
 }
 
 /// Ce qu'un import écrirait, et le rapport de l'aperçu.
@@ -108,6 +109,7 @@ pub(crate) struct ImportPlan {
     workspaces: Vec<WorkspaceRow>,
     /// `ui.sidebar` à écrire et la version attendue.
     sidebar: Option<(String, u64)>,
+    trusts: Vec<trust::Import>,
 }
 
 /// Dossier `userData` d'Orca (Electron, paquet `orca`) : macOS `~/Library/Application Support/orca`,
@@ -233,7 +235,7 @@ fn assemble(parts: &[(String, String)]) -> String {
     format!("{{{}}}", body.join(","))
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(super) fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -384,7 +386,7 @@ fn text(v: &Value) -> Option<String> {
     v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-fn int(v: &Value) -> Option<i64> {
+pub(super) fn int(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
 }
 
@@ -483,10 +485,12 @@ fn workspace_row(meta: &Value, orca_id: &str, now: i64) -> WorkspaceRow {
 
 impl Existing {
     pub(crate) fn read(db: &Db) -> rusqlite::Result<Existing> {
+        let checkouts = db.checkouts()?;
         Ok(Existing {
             groups: db.groups()?,
             projects: db.projects()?,
-            checkouts: db.checkouts()?,
+            trust: trust::Known::read(db, &checkouts)?,
+            checkouts,
             workspaces: db.workspaces()?,
             sidebar: Some(db.layout_get(SIDEBAR)?).filter(|(_, v)| *v > 0),
         })
@@ -614,6 +618,7 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
         })
         .collect();
     let orca_projects = array(domains.get("projects"));
+    let mut trusted = nyris.trust.clone();
     let mut repos: HashMap<String, RepoPlan> = HashMap::new();
     // `Project.id` et `Repo.id` d'Orca → projet Nyris, pour `ui.collapsedGroups`.
     let mut project_ids: HashMap<String, String> = HashMap::new();
@@ -673,6 +678,7 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
             MISSING
         };
         plan.items.push(item("project", &id, &name, &path, bucket));
+        let label = name.clone();
         let (project, checkout) = if let Some((project, checkout)) = known {
             (Some(project), checkout)
         } else if imported(bucket, &id) {
@@ -736,6 +742,19 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
             (None, None)
         };
         let follow = project.is_some() && (!explicit || chosen(&id));
+        // Confiances des scripts, dépôt déjà connu compris ; elles suivent leur dépôt.
+        if let Some((c, _)) = &checkout {
+            let mut same = array(domains.get("repos"))
+                .iter()
+                .filter(|r| r["id"] == id.as_str());
+            let one_host = same.nth(1).is_none();
+            if let Some(import) = trusted.learn(c, &ui["trustedOrcaHooks"][&id], one_host) {
+                plan.items.push(item("trust", &id, &label, &path, NEW));
+                if follow {
+                    plan.trusts.push(import);
+                }
+            }
+        }
         // Un projet connu garde son genre.
         let folder = project.as_ref().map_or(kind == "folder", |p| {
             nyris
@@ -1030,6 +1049,9 @@ pub(crate) fn apply(db: &Db, plan: &ImportPlan) -> rusqlite::Result<(Vec<String>
                 imported_at,
                 ..w.clone()
             })?;
+        }
+        for t in &plan.trusts {
+            trust::import(db, t)?;
         }
         let sidebar = match &plan.sidebar {
             Some((tree, version)) => db.layout_set(SIDEBAR, tree, Some(*version))?.is_ok(),
@@ -1853,6 +1875,166 @@ mod tests {
             "note Nyris"
         );
         assert_eq!(db.groups().unwrap().len(), 1);
+    }
+
+    fn trusts(report: &v1::OrcaImportReport) -> Vec<(&str, v1::OrcaImportBucket)> {
+        let items = report.items.iter().filter(|i| i.kind == "trust");
+        items.map(|i| (i.orca_id.as_str(), i.bucket())).collect()
+    }
+
+    /// Emplacement du projet Nyris importé du dépôt d'Orca `id`.
+    fn checkout_of(db: &Db, id: &str) -> CheckoutRow {
+        let project = project_by_orca(&db.projects().unwrap(), id).id.clone();
+        let mut all = db.checkouts().unwrap().into_iter();
+        all.find(|c| c.project_id == project).unwrap()
+    }
+
+    #[test]
+    fn imports_orca_trust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data = tmp.path().join("orca");
+        let [a, b, c] = ["a", "b", "c"].map(|n| dir(tmp.path(), n));
+        let profile = orca_profile(&user_data, "p");
+        // `rb` : même identifiant sur deux hôtes.
+        let mut remote = repo("rb", "/ailleurs/b");
+        remote["hostId"] = json!("ssh");
+        profile.put_document(
+            "repos",
+            &json!([repo("ra", &a), repo("rb", &b), remote, repo("rc", &c)]),
+            1,
+        );
+        let long = "x".repeat(129);
+        profile.put_document(
+            "ui",
+            &json!({ "trustedOrcaHooks": {
+                "ra": {
+                    "all": { "approvedAt": 7 },
+                    "setup": { "contentHash": "s2", "approvedAt": 100,
+                               "previousContentHashes": ["s1", "s2", "", 3, long] },
+                    "archive": { "contentHash": "a1", "approvedAt": 50 },
+                    "issueCommand": { "contentHash": "i1", "approvedAt": 50 },
+                },
+                "rb": { "all": { "approvedAt": 7 },
+                        "commands": { "contentHash": "c1", "approvedAt": 1 } },
+                "rc": { "setup": "illisible" },
+                "inconnu": { "all": { "approvedAt": 7 } },
+            } }),
+            1,
+        );
+        let projects = nyris(tmp.path());
+        let (preview, _, _) = run(&projects, &user_data, true, &[]);
+        assert_eq!(trusts(&preview), [("ra", New), ("rb", New)]);
+        assert!(projects.db().checkouts().unwrap().is_empty());
+        run(&projects, &user_data, false, &[]);
+        {
+            let db = projects.db();
+            let (ra, rb) = (checkout_of(&db, "ra"), checkout_of(&db, "rb"));
+            let hashes = |c: &CheckoutRow, kind| db.trust_hashes(&c.id, "orca.yaml", kind).unwrap();
+            assert_eq!(hashes(&ra, "setup"), ["s2", "s1"]);
+            assert_eq!(hashes(&ra, "archive"), ["a1"]);
+            assert_eq!(hashes(&rb, "commands"), ["c1"]);
+            assert_eq!(ra.always_trusted_at, Some(7));
+            assert_eq!(rb.always_trusted_at, None);
+            assert_eq!(checkout_of(&db, "rc").always_trusted_at, None);
+            let n: i64 = db
+                .conn()
+                .query_row("SELECT count(*) FROM hook_trust", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 4);
+        }
+        // Tout est connu : plus rien à proposer.
+        let (again, _, _) = run(&projects, &user_data, true, &[]);
+        assert_eq!(trusts(&again), []);
+    }
+
+    /// Dépôt déjà connu de Nyris : ses confiances arrivent à la relance, en ajout seul, et seulement s'il
+    /// est choisi.
+    #[test]
+    fn reimport_adds_trust_for_known_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data = tmp.path().join("orca");
+        let [a, b] = ["a", "b"].map(|n| dir(tmp.path(), n));
+        let profile = orca_profile(&user_data, "p");
+        profile.put_document("repos", &json!([repo("ra", &a), repo("rb", &b)]), 1);
+        let projects = nyris(tmp.path());
+        // `rb` déclaré dans Nyris, connu par son chemin.
+        declare(&projects, "local", &b);
+        run(&projects, &user_data, false, &[]);
+        let entry = json!({ "setup": { "contentHash": "h", "approvedAt": 5 } });
+        profile.put_document(
+            "ui",
+            &json!({ "trustedOrcaHooks": { "ra": entry, "rb": entry } }),
+            1,
+        );
+        let (preview, _, _) = run(&projects, &user_data, true, &[]);
+        assert_eq!(trusts(&preview), [("ra", New), ("rb", New)]);
+        let ra = checkout_of(&projects.db(), "ra").id;
+        let hashes = |c: &str| {
+            let db = projects.db();
+            db.trust_hashes(c, "orca.yaml", "setup").unwrap()
+        };
+        run(&projects, &user_data, false, &["rb"]);
+        assert_eq!((hashes(&ra).len(), hashes("local-c").len()), (0, 1));
+        run(&projects, &user_data, false, &[]);
+        assert_eq!(hashes(&ra), ["h"]);
+    }
+
+    /// Une confiance connue n'est ni réécrite ni évincée, et « toujours » retiré dans Nyris ne revient
+    /// pas.
+    #[test]
+    fn reimport_keeps_existing_trust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data = tmp.path().join("orca");
+        let a = dir(tmp.path(), "a");
+        let profile = orca_profile(&user_data, "p");
+        profile.put_document("repos", &json!([repo("ra", &a)]), 1);
+        let ui = |all: bool, latest: &str, previous: Vec<String>| {
+            let mut entry = json!({ "setup": { "contentHash": latest, "approvedAt": 1000,
+                                               "previousContentHashes": previous } });
+            if all {
+                entry["all"] = json!({ "approvedAt": 7 });
+            }
+            json!({ "trustedOrcaHooks": { "ra": entry } })
+        };
+        profile.put_document("ui", &ui(true, "h", Vec::new()), 1);
+        let projects = nyris(tmp.path());
+        run(&projects, &user_data, false, &[]);
+        let id = {
+            let db = projects.db();
+            let mut c = checkout_of(&db, "ra");
+            assert_eq!(c.always_trusted_at, Some(7));
+            trust::clear_always(&db, &mut c).unwrap();
+            db.checkout_upsert(&c).unwrap();
+            // Approuvés dans Nyris, plus anciens que ceux d'Orca.
+            for i in 0..18 {
+                db.trust_add(&c.id, "orca.yaml", "setup", &format!("n{i}"), i)
+                    .unwrap();
+            }
+            c.id
+        };
+        let previous = ["h", "o1", "o2"].map(str::to_owned).to_vec();
+        profile.put_document("ui", &ui(true, "o0", previous), 2);
+        run(&projects, &user_data, false, &[]);
+        let (report, _, _) = run(&projects, &user_data, true, &[]);
+        assert_eq!(trusts(&report), [], "plus de place : rien à proposer");
+        let db = projects.db();
+        assert_eq!(checkout_of(&db, "ra").always_trusted_at, None);
+        let hashes = db.trust_hashes(&id, "orca.yaml", "setup").unwrap();
+        assert_eq!(hashes.len(), 20);
+        let has = |h: &str| hashes.iter().any(|x| x == h);
+        assert!(
+            has("o0") && has("h") && has("n0") && !has("o1"),
+            "{hashes:?}"
+        );
+        let at: i64 = db
+            .conn()
+            .query_row(
+                "SELECT approved_at FROM hook_trust WHERE hash = 'h'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(at, 1000);
     }
 
     #[test]

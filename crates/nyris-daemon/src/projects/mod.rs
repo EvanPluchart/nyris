@@ -9,6 +9,7 @@ pub(crate) mod activity;
 pub(crate) mod add;
 pub(crate) mod bases;
 pub(crate) mod clone;
+mod cmd_runner;
 pub(crate) mod config;
 pub(crate) mod create;
 pub(crate) mod creatures;

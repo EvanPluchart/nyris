@@ -1392,7 +1392,7 @@ mod tests {
     }
 
     /// Chaque requête 33–44 a sa réponse (encore `unknown_method`, sauf l'annulation d'une opération
-    /// inconnue : `not_found`, et l'aperçu ou les réglages d'un projet inconnu : `unknown_project`),
+    /// inconnue : `not_found`, et ce qui vise un projet ou un espace inconnu : `unknown_*`),
     /// et la connexion sert encore.
     #[tokio::test]
     async fn worktree_requests_are_routed() {
@@ -1428,7 +1428,8 @@ mod tests {
             .unwrap();
             let want = match id {
                 33 => "not_found",
-                35 | 36 | 41 | 42 => "unknown_project",
+                35 | 36 | 41 | 42 | 43 => "unknown_project",
+                44 => "unknown_workspace",
                 _ => "unknown_method",
             };
             match answer(&mut client, id).await {

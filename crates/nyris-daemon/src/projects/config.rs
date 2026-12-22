@@ -19,7 +19,7 @@ use yaml_rust2::scanner::TScalarStyle;
 use super::bases;
 use super::discovery::db_err;
 use super::operations::OpCtx;
-use super::{Projects, err};
+use super::{Projects, err, trust};
 use crate::db::{CheckoutRow, Db, now_ms};
 
 pub(crate) const MAX_FILE: usize = 256 * 1024;
@@ -40,7 +40,6 @@ pub(crate) struct RepoConfig {
     pub archive: Option<String>,
     /// `start-immediately` ou `wait-for-setup`.
     pub setup_agent_startup_policy: Option<String>,
-    #[allow(dead_code)] // ponytail: lu par T7
     pub default_tabs: Vec<Tab>,
     /// Chemins bruts : la tâche 6 (`safe_relative`) les filtre.
     #[allow(dead_code)] // ponytail: lu par T6
@@ -51,7 +50,6 @@ pub(crate) struct RepoConfig {
 
 /// Onglet de `defaultTabs` ; gardé s'il a un titre, une commande ou une couleur valide (sa place
 /// compte dans le contenu approuvé, `# defaultTabs[i+1]`).
-#[allow(dead_code)] // ponytail: lu par T7
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Tab {
     pub title: Option<String>,
@@ -213,9 +211,12 @@ fn hex_color(c: &str) -> bool {
         .is_some_and(|h| matches!(h.len(), 3 | 6) && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Fichiers lus, dans l'ordre.
+pub(crate) const FILES: [&str; 2] = ["nyris.yaml", "orca.yaml"];
+
 /// Le fichier du dépôt : `nyris.yaml` s'il existe, sinon `orca.yaml`.
-fn config_file(root: &Path) -> Option<(&'static str, PathBuf)> {
-    ["nyris.yaml", "orca.yaml"]
+pub(crate) fn config_file(root: &Path) -> Option<(&'static str, PathBuf)> {
+    FILES
         .into_iter()
         .map(|f| (f, root.join(f)))
         .find(|(_, p)| p.is_file())
@@ -231,8 +232,15 @@ pub(crate) fn read(root: &Path) -> Option<Result<RepoConfig, String>> {
     )
 }
 
-/// Texte UTF-8 d'un fichier du dépôt, `MAX_FILE` octets au plus, sans BOM.
+/// Texte UTF-8 d'un fichier du dépôt, `MAX_FILE` octets au plus, sans BOM. Fichier régulier seulement,
+/// vérifié avant l'ouverture : ouvrir un tube nommé bloquerait le démon.
 fn read_text(path: &Path) -> Result<String, String> {
+    if !std::fs::metadata(path)
+        .map_err(|e| e.to_string())?
+        .is_file()
+    {
+        return Err("not a regular file".into());
+    }
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes))
@@ -321,6 +329,39 @@ impl LocalHooks {
             v.remove("setupInviteDismissed");
         }
         Value::Object(v).to_string()
+    }
+}
+
+/// D'où vient un script à lancer ; chaînes rognées, jamais vides.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ScriptSource {
+    None,
+    Local(String),
+    File(String),
+    /// Le fichier d'abord, comme Orca.
+    Both {
+        file: String,
+        local: String,
+    },
+}
+
+/// Setup à lancer selon `commandSourcePolicy`. Script local fait d'espaces : absent.
+pub(crate) fn effective_setup(local: &LocalHooks, file: Option<&RepoConfig>) -> ScriptSource {
+    let some = |s: &str| Some(s.trim().to_owned()).filter(|s| !s.is_empty());
+    let local_script = some(&local.setup);
+    let file_script = file.and_then(|f| f.setup.as_deref()).and_then(some);
+    let (local, file) = match local.command_source.as_str() {
+        "local-only" => (local_script, None),
+        "shared-only" => (None, file_script),
+        "run-both" => (local_script, file_script),
+        _ if local_script.is_some() => (local_script, None),
+        _ => (None, file_script),
+    };
+    match (file, local) {
+        (None, None) => ScriptSource::None,
+        (None, Some(local)) => ScriptSource::Local(local),
+        (Some(file), None) => ScriptSource::File(file),
+        (Some(file), Some(local)) => ScriptSource::Both { file, local },
     }
 }
 
@@ -419,7 +460,6 @@ fn get(projects: &Projects, project_id: &str) -> Result<v1::ProjectSettings, v1:
     let c = local_checkout(&projects.db(), project_id)?;
     let root = Path::new(&c.path);
     let hooks = LocalHooks::from_json(&c.hook_settings_json);
-    // ponytail: `commands_*` arrivent avec la tâche 7.
     let mut s = v1::ProjectSettings {
         base_ref: c.base_ref.unwrap_or_default(),
         local_setup: hooks.setup,
@@ -439,6 +479,12 @@ fn get(projects: &Projects, project_id: &str) -> Result<v1::ProjectSettings, v1:
             s.file = f.file;
             s.file_setup = f.setup.unwrap_or_default();
             s.file_archive = f.archive.unwrap_or_default();
+            if !f.commands.is_empty() {
+                s.commands_content = trust::commands_content(&f.commands);
+                s.commands_hash = trust::hash(&s.commands_content);
+                s.commands_trusted =
+                    trust::is_trusted(&projects.db(), &c.id, &s.file, "commands", &s.commands_hash);
+            }
             s.commands = f
                 .commands
                 .into_iter()
@@ -506,7 +552,7 @@ fn set(projects: &Projects, req: v1::ProjectSettingsSet) -> Result<(), v1::Error
         }
         match req.always_trusted {
             Some(true) => c.always_trusted_at = c.always_trusted_at.or(Some(now_ms())),
-            Some(false) => c.always_trusted_at = None,
+            Some(false) => trust::clear_always(&db, &mut c).map_err(db_err)?,
             None => {}
         }
         db.checkout_upsert(&c).map_err(db_err)?;
@@ -744,6 +790,61 @@ commands:
     }
 
     #[test]
+    fn effective_setup_matrix() {
+        use ScriptSource::{File, Local, None as Nothing};
+        let hooks = |policy: &str, setup: &str| LocalHooks {
+            command_source: policy.into(),
+            setup: setup.into(),
+            ..Default::default()
+        };
+        let file = |setup: Option<&str>| RepoConfig {
+            setup: setup.map(str::to_owned),
+            ..Default::default()
+        };
+        let (l, f) = (Local("l".into()), File("f".into()));
+        let both = ScriptSource::Both {
+            file: "f".into(),
+            local: "l".into(),
+        };
+        // politique ; local seul, fichier seul, les deux
+        for (policy, only_local, only_file, two) in [
+            ("", &l, &f, &l),
+            ("local-only", &l, &Nothing, &l),
+            ("shared-only", &Nothing, &f, &f),
+            ("run-both", &l, &f, &both),
+        ] {
+            let got = |local, setup| effective_setup(&hooks(policy, local), Some(&file(setup)));
+            assert_eq!(&got(" l\n", None), only_local, "{policy} local");
+            for blank in ["", " \n\t"] {
+                assert_eq!(&got(blank, Some("f")), only_file, "{policy} fichier");
+                assert_eq!(got(blank, None), Nothing, "{policy} rien");
+            }
+            assert_eq!(&got("l", Some("f")), two, "{policy} les deux");
+            assert_eq!(&effective_setup(&hooks(policy, "l"), None), only_local);
+        }
+    }
+
+    /// Un tube nommé sans écrivain bloquerait à l'ouverture ; un périphérique ne finit jamais.
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_files_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("package.json");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        std::os::unix::fs::symlink("/dev/zero", dir.path().join("conductor.json")).unwrap();
+        for name in ["package.json", "conductor.json"] {
+            let e = read_text(&dir.path().join(name)).unwrap_err();
+            assert!(e.contains("regular"), "{name} : {e}");
+        }
+        assert_eq!(suggest_setup(dir.path()), None);
+        for name in FILES {
+            std::os::unix::fs::symlink("/dev/zero", dir.path().join(name)).unwrap();
+        }
+        assert!(read(dir.path()).is_none());
+    }
+
+    #[test]
     fn suggest_setup_cases() {
         let case = |files: &[(&str, &str)]| {
             let dir = tempfile::tempdir().unwrap();
@@ -870,6 +971,16 @@ commands:
         assert_eq!(s.file_setup, "make");
         assert_eq!(s.setup_run_policy, "run-by-default");
         assert_eq!(s.commands.len(), 1);
+        let command = &s.commands[0];
+        let content = format!("# commands[1] {}\n{}", command.name, command.command);
+        assert_eq!(s.commands_content, content);
+        assert_eq!(s.commands_hash, crate::projects::trust::hash(&content));
+        assert!(!s.commands_trusted);
+        projects
+            .db()
+            .trust_add("c", "orca.yaml", "commands", &s.commands_hash, 1)
+            .unwrap();
+        assert!(get(&projects, "p").unwrap().commands_trusted);
         assert_eq!(
             (s.detected_setup.as_str(), s.detected_setup_source.as_str()),
             ("npm install", "lockfile")

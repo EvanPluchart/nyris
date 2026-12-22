@@ -8,6 +8,9 @@ use rusqlite::{OptionalExtension, Row, ToSql, params};
 
 use super::Db;
 
+/// Empreintes approuvées gardées par emplacement, fichier et sorte (Orca `MAX_APPROVED_ORCA_HOOK_HASHES`).
+pub const TRUST_KEPT: usize = 20;
+
 /// Un groupe de projets (table `project_groups`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GroupRow {
@@ -441,6 +444,94 @@ impl Db {
         }))
     }
 
+    /// Empreintes approuvées des scripts `kind` du fichier `file`, plus récente d'abord.
+    pub fn trust_hashes(
+        &self,
+        checkout_id: &str,
+        file: &str,
+        kind: &str,
+    ) -> rusqlite::Result<Vec<String>> {
+        self.conn
+            .prepare(
+                "SELECT hash FROM hook_trust WHERE checkout_id = ?1 AND file = ?2 AND kind = ?3 \
+                 ORDER BY approved_at DESC, rowid DESC",
+            )?
+            .query_map([checkout_id, file, kind], |r| r.get(0))?
+            .collect()
+    }
+
+    /// Approuve `hash` à `at`, et ne garde que les `TRUST_KEPT` plus récentes de `(checkout_id, file,
+    /// kind)`. Celle-ci reste toujours, même datée d'avant les autres (horloge reculée).
+    pub fn trust_add(
+        &self,
+        checkout_id: &str,
+        file: &str,
+        kind: &str,
+        hash: &str,
+        at: i64,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO hook_trust (checkout_id, file, kind, hash, approved_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT DO UPDATE SET approved_at = excluded.approved_at",
+            params![checkout_id, file, kind, hash, at],
+        )?;
+        self.conn.execute(
+            &format!(
+                "DELETE FROM hook_trust WHERE checkout_id = ?1 AND file = ?2 AND kind = ?3 \
+                 AND hash <> ?4 AND rowid NOT IN (SELECT rowid FROM hook_trust \
+                 WHERE checkout_id = ?1 AND file = ?2 AND kind = ?3 \
+                 ORDER BY approved_at DESC, rowid DESC LIMIT {TRUST_KEPT})"
+            ),
+            [checkout_id, file, kind, hash],
+        )?;
+        Ok(())
+    }
+
+    /// « Toujours pour ce projet » posé à `at`, ou retiré.
+    pub fn set_always_trusted(&self, checkout_id: &str, at: Option<i64>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE checkouts SET always_trusted_at = ?2 WHERE id = ?1",
+            params![checkout_id, at],
+        )?;
+        Ok(())
+    }
+
+    /// État et terminal de setup de l'espace `id` ; faux s'il n'existe plus.
+    pub fn workspace_set_setup(
+        &self,
+        id: &str,
+        state: &str,
+        terminal_id: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE workspaces SET setup_state = ?2, setup_terminal_id = ?3 WHERE id = ?1",
+            params![id, state, terminal_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Terminaux des setups `running`.
+    pub fn setups_running(&self) -> rusqlite::Result<Vec<String>> {
+        self.conn
+            .prepare(
+                "SELECT coalesce(setup_terminal_id, '') FROM workspaces \
+                 WHERE setup_state = 'running'",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect()
+    }
+
+    /// Fin du setup lancé dans `terminal_id` ; faux si aucun n'y tourne (déjà noté, relancé ailleurs).
+    pub fn setup_settle(&self, terminal_id: &str, state: &str) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE workspaces SET setup_state = ?2 \
+             WHERE coalesce(setup_terminal_id, '') = ?1 AND setup_state = 'running'",
+            [terminal_id, state],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn group_upsert(&self, g: &GroupRow) -> rusqlite::Result<()> {
         self.upsert(
             "project_groups",
@@ -617,5 +708,39 @@ mod tests {
         co.always_trusted_at = Some(5);
         db.checkout_upsert(&co).unwrap();
         assert_eq!(db.checkouts().unwrap()[0], co);
+    }
+
+    #[test]
+    fn trust_keeps_twenty_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("nyris.db")).unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO projects (id, name, kind, badge_color, created_at, updated_at)
+                   VALUES ('p', 'p', 'git', '', 1, 1);
+                 INSERT INTO checkouts (id, project_id, host_id, path, setup_method)
+                   VALUES ('c', 'p', 'local', '/r/p', '');",
+            )
+            .unwrap();
+        let hashes = || db.trust_hashes("c", "orca.yaml", "setup").unwrap();
+        db.trust_add("c", "nyris.yaml", "setup", "autre", 0)
+            .unwrap();
+        for i in 0..22 {
+            db.trust_add("c", "orca.yaml", "setup", &format!("h{i}"), i)
+                .unwrap();
+        }
+        let want: Vec<String> = (2..22).rev().map(|i| format!("h{i}")).collect();
+        assert_eq!(hashes(), want);
+        // Réapprouvée : en tête, rien d'autre ne part.
+        db.trust_add("c", "orca.yaml", "setup", "h5", 50).unwrap();
+        assert_eq!((hashes().len(), hashes()[0].as_str()), (20, "h5"));
+        // Horloge reculée : l'approbation donnée à l'instant vaut quand même.
+        db.trust_add("c", "orca.yaml", "setup", "vieux", -1)
+            .unwrap();
+        assert!(hashes().contains(&"vieux".to_owned()));
+        assert_eq!(
+            db.trust_hashes("c", "nyris.yaml", "setup").unwrap(),
+            ["autre"]
+        );
     }
 }

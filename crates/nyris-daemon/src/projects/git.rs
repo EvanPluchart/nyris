@@ -257,7 +257,7 @@ pub(crate) async fn common_dir(path: &Path) -> Result<PathBuf, v1::Error> {
 
 /// Chemin d'une sortie d'une ligne : seul le saut de ligne final est retiré (un chemin peut finir
 /// par une espace).
-fn line(out: String) -> Result<PathBuf, v1::Error> {
+pub(super) fn line(out: String) -> Result<PathBuf, v1::Error> {
     let path = out.strip_suffix('\n').unwrap_or(&out);
     Ok(path.strip_suffix('\r').unwrap_or(path).into())
 }

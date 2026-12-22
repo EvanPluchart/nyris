@@ -6,17 +6,18 @@ use std::path::Path;
 use nyris_protocol::v1;
 
 use super::bases;
-use super::config::checkout_kind;
+use super::config::{LocalHooks, checkout_kind};
 use super::discovery::db_err;
 use super::naming::{
     NamePlan, Planned, branch_prefix, generated_name, plan_name, random_index, validate_branch,
     workspace_settings, workspaces_root,
 };
 use super::operations::OpCtx;
+use super::trust::Setup;
 use super::{Projects, err, path_key};
+use crate::db::CheckoutRow;
 use crate::terminals::home_dir;
 
-// ponytail: setup vide jusqu'à la tâche 7.
 pub(crate) async fn preview(
     ctx: &OpCtx,
     req: v1::WorkspaceCreatePreview,
@@ -41,13 +42,37 @@ pub(crate) async fn preview(
             base => base.unwrap_or_default(),
         };
     }
+    let setup = setup_info(ctx, checkout, folder).await?;
     Ok(v1::response::Result::CreatePreview(v1::CreatePreview {
         name: p.display,
         branch,
         path: p.path.display().to_string(),
         base_ref,
-        ..Default::default()
+        setup: Some(setup),
     }))
+}
+
+/// Setup du checkout principal. Projet dossier : aucun, un setup tourne dans un worktree git.
+async fn setup_info(
+    ctx: &OpCtx,
+    checkout: CheckoutRow,
+    folder: bool,
+) -> Result<v1::SetupInfo, v1::Error> {
+    let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
+    if folder {
+        return Ok(v1::SetupInfo {
+            trusted: true,
+            policy: hooks.setup_run_policy,
+            ..Default::default()
+        });
+    }
+    let projects = ctx.projects.clone();
+    tokio::task::spawn_blocking(move || {
+        let setup = Setup::read(Path::new(&checkout.path), &hooks);
+        setup.info(&projects.db(), &checkout.id, hooks.setup_run_policy)
+    })
+    .await
+    .map_err(|e| err("db", format!("lecture interrompue : {e}")))
 }
 
 /// Nom, branche et chemin de l'espace demandé. Branche donnée (`branch`) : gardée telle quelle, à
@@ -189,7 +214,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::db::{CheckoutRow, ProjectRow, WorkspaceRow};
+    use crate::db::{ProjectRow, WorkspaceRow};
     use crate::projects::creatures::CREATURES;
     use crate::projects::git;
     use crate::projects::test_git::{isolated_env, repo, sh_git};
@@ -403,6 +428,17 @@ pub(crate) mod tests {
         for typing in ["", "origin/fe", "-x"] {
             assert_eq!(show(typing, true, "gone").await, is(typing, ""), "{typing}");
         }
+
+        std::fs::write(clone.join("orca.yaml"), "scripts:\n  setup: make\n").unwrap();
+        let setup = match preview(&ctx, asked("x", "", false)).await.unwrap() {
+            v1::response::Result::CreatePreview(p) => p.setup.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            (setup.source.as_str(), setup.script.as_str(), setup.trusted),
+            ("file", "make", false)
+        );
+        assert_eq!(setup.policy, "run-by-default");
 
         let (dir2, empty) = (tempfile::tempdir().unwrap(), dir.path().join("vide"));
         sh_git(dir.path(), &["init", "-q", "-b", "main", "vide"]);

@@ -37,7 +37,7 @@ use std::time::Duration;
 use nyris_protocol::v1::{self, ClientKind, Envelope, event, response};
 use nyris_runtime::Paths;
 use nyris_term::{Emulator, EmulatorOptions, ReplyPalette};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{sleep, timeout, timeout_at};
 
@@ -143,6 +143,9 @@ pub(crate) struct Terminals {
     restored: watch::Sender<bool>,
     /// Activité des terminaux d'espace (`Terminals::activity`).
     activity: broadcast::Sender<Activity>,
+    /// Un processus d'origine est perdu (`reborn`) : réveille `projects::runner::watch_setups`, seul à
+    /// l'attendre.
+    pub(crate) reborns: Notify,
 }
 
 /// Création comptée dans le plafond jusqu'à son inscription dans la carte, ou son échec.
@@ -294,6 +297,7 @@ pub(crate) fn start(
         login_deadline: tokio::time::Instant::now() + LOGIN_ENV_TIMEOUT,
         restored: watch::Sender::new(false),
         activity: broadcast::channel(EVENTS).0,
+        reborns: Notify::new(),
     });
     // Terminaux tués à la demande, oubliés une fois leur sortie accusée (`session::acks`).
     let weak = Arc::downgrade(&terminals);
@@ -403,6 +407,17 @@ impl Terminals {
     /// Espace du terminal `terminal_id`, `None` hors espace ou s'il est inconnu.
     pub(crate) fn workspace_of(&self, terminal_id: &str) -> Option<String> {
         self.get(terminal_id)?.meta().workspace_id.clone()
+    }
+
+    /// Fin du processus lancé dans le terminal `id` : `None` s'il vit, sinon son code (`None` : inconnu,
+    /// terminal oublié, ou processus perdu et remplacé par un shell neuf sous le même identifiant).
+    /// Jamais sous le verrou de la base : `note_exit` prend les métadonnées, puis la base.
+    pub(crate) fn ended(&self, id: &str) -> Option<Option<i32>> {
+        let Some(term) = self.get(id) else {
+            return Some(None);
+        };
+        let meta = term.meta();
+        if meta.reborn { Some(None) } else { meta.exit }
     }
 
     /// `settings.json` du démon.
@@ -681,8 +696,10 @@ impl Terminals {
             meta.last_phase = None;
             meta.cwd_reported = false;
             meta.reborning = true;
+            meta.reborn = true;
             meta.spawn_deferred = false;
         }
+        self.reborns.notify_one();
         let (reset_tx, reset) = oneshot::channel();
         term.send(Cmd::Reborn(separator, reset_tx));
         let cwd = term.meta().cwd.clone();
@@ -1650,8 +1667,14 @@ pub(crate) mod tests {
             login_deadline: tokio::time::Instant::now(),
             restored: watch::Sender::new(true),
             activity: broadcast::channel(EVENTS).0,
+            reborns: Notify::new(),
         };
         (terminals, host_tx)
+    }
+
+    /// Terminal inscrit et vivant pour le démon, sans PTY (tests des autres modules).
+    pub(crate) fn add_live(terminals: &Terminals, id: &str) {
+        add(terminals, id);
     }
 
     fn add(terminals: &Terminals, id: &str) -> Arc<Terminal> {
@@ -1681,6 +1704,8 @@ pub(crate) mod tests {
         }
         add(&terminals, "hors");
         terminals.get("b").unwrap().meta().exit = Some(Some(0));
+        let ended = ["a", "b", "absent"].map(|id| terminals.ended(id));
+        assert_eq!(ended, [None, Some(Some(0)), Some(None)]);
         let live = terminals.live_by_workspace();
         assert_eq!(live, HashMap::from([("w".to_string(), 1)]));
     }
@@ -2381,9 +2406,13 @@ pub(crate) mod tests {
         term.meta().restored = false;
         terminals.reborn(term.clone(), restore::separator(), None);
         until("relance différée", || term.meta().restored).await;
-        let meta = term.meta();
-        assert!(meta.exit.is_none() && !meta.reborning && meta.spawn_deferred);
-        drop(meta);
+        {
+            let meta = term.meta();
+            assert!(meta.exit.is_none() && !meta.reborning && meta.spawn_deferred);
+        }
+        // Pas sorti, mais son processus d'origine (un setup, par exemple) est bien fini.
+        assert_eq!(terminals.ended(&id), Some(None));
+        timeout(WAIT, terminals.reborns.notified()).await.unwrap();
         assert!(!lock(&db).terminals().unwrap()[0].exited);
         assert!(dir.join(&id).exists());
     }

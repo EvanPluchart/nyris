@@ -155,7 +155,7 @@ enum OrcaImportBucket {
   ORCA_IMPORT_BUCKET_MISSING = 3;
   ORCA_IMPORT_BUCKET_ERROR = 4;
 }
-// `kind` : group, project ou workspace.
+// `kind` : group, project, workspace ou trust (scripts déjà approuvés ; `orca_id` du dépôt).
 message OrcaImportItem {
   string orca_id = 1;
   string kind = 2;
