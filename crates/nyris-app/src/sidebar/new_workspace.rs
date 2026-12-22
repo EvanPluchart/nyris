@@ -652,7 +652,12 @@ impl NewWorkspace {
             return;
         }
         *self.value_mut(field) = value.clone();
-        self.clear_errors();
+        if field == Field::Note {
+            // Pas dans l'aperçu : son refus reste.
+            self.error = None;
+        } else {
+            self.clear_errors();
+        }
         if matches!(field, Field::Existing | Field::Base) {
             self.searching = Some(field);
             self.find_refs(value, window, cx);
@@ -1856,6 +1861,11 @@ pub(crate) mod tests {
         type_in(cx, &base, "z");
         debounce(cx);
         wait_for(cx, "base introuvable", shown);
+        // La note ne relit pas l'aperçu : son refus vaut toujours.
+        click(cx, "new-workspace-advanced");
+        let note = view.read_with(cx, |v, _| v.note.clone());
+        type_in(cx, &note, "a");
+        assert!(shown(cx), "note tapée");
         click(cx, "new-workspace-tab-branch");
         wait_for(cx, "aperçu relu", |_| asked_for(""));
         round_trip(cx, &conn, &asked);
