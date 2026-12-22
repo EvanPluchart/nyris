@@ -87,7 +87,12 @@ fn same_path(a: &str, b: &str) -> bool {
     fn norm(p: &str) -> String {
         let p = std::fs::canonicalize(p).map_or_else(|_| p.to_owned(), |c| c.display().to_string());
         let trimmed = p.trim_end_matches(['/', '\\']);
-        let p = if trimmed.is_empty() { &p[..1] } else { trimmed };
+        // Fait de séparateurs : le premier (ASCII) ; vide (donnée du démon) : vide.
+        let p = if trimmed.is_empty() {
+            p.get(..1).unwrap_or("")
+        } else {
+            trimmed
+        };
         if cfg!(any(target_os = "macos", target_os = "windows")) {
             p.to_lowercase()
         } else {
@@ -441,22 +446,29 @@ pub fn remove_project(shell: &Shell, window: &mut Window, cx: &mut Context<Shell
     });
 }
 
-/// « Oublier l'espace… » : un espace disparu ou d'un groupe, après confirmation ; jamais la racine
-/// d'un projet (on retire le projet).
+/// « Oublier l'espace… » : un espace disparu ou un dossier, après confirmation ; jamais la racine
+/// d'un projet (on retire le projet) ni un worktree encore là (refus local, comme le menu).
 pub fn forget(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
     let Some(ws) = space(shell, window, cx) else {
         return;
     };
-    let root = shell
-        .projects
-        .read(cx)
-        .snapshot()
-        .is_some_and(|s| is_project_root(&ws, s));
-    if root {
+    let Some(snap) = shell.projects.read(cx).snapshot() else {
+        return;
+    };
+    if is_project_root(&ws, snap) {
         struct Root;
         show_toast(
             Notification::warning("La racine d'un projet ne s'oublie pas : retirez le projet")
                 .id::<Root>(),
+            cx,
+        );
+        return;
+    }
+    // La règle du menu : un worktree encore là ne s'oublie pas (le démon répondrait `not_gone`).
+    if !workspace_items(&ws, snap).contains(&MenuItem::Forget) {
+        struct NotGone;
+        show_toast(
+            Notification::warning("Seul un espace disparu ou un dossier s'oublie").id::<NotGone>(),
             cx,
         );
         return;
@@ -558,6 +570,13 @@ mod tests {
         assert!(label("orca").contains(&"Retirer le projet…"));
         assert!(label("gone").contains(&"Oublier…"));
         assert!(label("orca").contains(&REVEAL));
+    }
+
+    /// Chemin vide venu du démon : comparé sans panique.
+    #[test]
+    fn empty_path_compares() {
+        assert!(same_path("", ""));
+        assert!(!same_path("", "/r/orca"));
     }
 
     /// Chemins comparés après `canonicalize`, séparateur final retiré, casse ignorée sous macOS et

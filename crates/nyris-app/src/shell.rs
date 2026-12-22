@@ -2773,6 +2773,39 @@ mod tests {
         });
     }
 
+    /// « Oublier » hors du menu (palette) suit la règle du menu : un worktree vivant ne s'oublie
+    /// pas (le démon répondrait `not_gone`), refus local sans dialogue ; un espace disparu, oui.
+    #[gpui::test]
+    fn forget_live_worktree_refused_locally(cx: &mut TestAppContext) {
+        let (conn, _dir) = fake_conn(
+            cx,
+            &[
+                nyris_protocol::CAP_PROJECT,
+                nyris_protocol::CAP_LAYOUT_WORKSPACE,
+            ],
+        );
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        main.update(cx, |ws, _| ws.set_connection(conn));
+        let forget = |key: &str, cx: &mut VisualTestContext| {
+            let sidebar = shell.read_with(cx, |s, _| s.sidebar.clone());
+            cx.update(|window, cx| {
+                window.focus(&sidebar.read(cx).focus_handle().clone(), cx);
+                sidebar.update(cx, |v, _| v.selected = Some(key.into()));
+            });
+            cx.dispatch_action(ForgetWorkspace);
+            frame(cx);
+        };
+        forget("ws:w10", cx);
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx), "pas de confirmation");
+            assert_eq!(window.notifications(cx).len(), 1, "refus local");
+        });
+        forget("ws:gone", cx);
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx), "disparu : confirmation"));
+    }
+
     /// ⌘`n` sous macOS, Ctrl+`n` ailleurs (spec J3 §5.10).
     fn jump_key(n: usize) -> String {
         match crate::keymap::Os::current() {

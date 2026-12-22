@@ -44,6 +44,7 @@ pub fn error_text(e: &ClientError) -> String {
             "Introuvable : la liste a changé".into()
         }
         "invalid_argument" => "Action refusée par le démon".into(),
+        "not_gone" => "Cet espace existe encore : seul un espace disparu s'oublie".into(),
         "orca_not_found" => "Aucun profil Orca sur cette machine".into(),
         "orca_busy" => "Orca écrit en ce moment : réessayez".into(),
         "orca_unreadable" => "Profil Orca illisible".into(),
@@ -122,6 +123,10 @@ mod tests {
         assert_eq!(
             error_text(&refused("git_failed", "fatal: bad object")),
             "git a échoué : fatal: bad object"
+        );
+        assert_eq!(
+            error_text(&refused("not_gone", "workspace still exists")),
+            "Cet espace existe encore : seul un espace disparu s'oublie"
         );
         assert_eq!(
             error_text(&refused("conflict", "")),
