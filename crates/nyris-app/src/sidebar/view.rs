@@ -244,17 +244,7 @@ impl SidebarView {
                 .child(line2(ws, p.snap, p.state))
         });
         let compact_tip: Option<SharedString> = compact
-            .then(|| {
-                [
-                    place(ws),
-                    ws.comment.trim().to_owned(),
-                    status_label(ws, p.state).unwrap_or_default(),
-                ]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n")
-            })
+            .then(|| compact_tip(ws, p.state))
             .filter(|t| !t.is_empty())
             .map(Into::into);
         let id = ws.id.clone();
@@ -482,6 +472,22 @@ fn status_label(ws: &v1::Workspace, state: &SidebarState) -> Option<String> {
         .map(|s| s.label.clone())
 }
 
+/// Infobulle d'une carte compacte : « Dossier introuvable » d'abord si l'espace a disparu, puis
+/// lieu, note, statut.
+fn compact_tip(ws: &v1::Workspace, state: &SidebarState) -> String {
+    [
+        ws.gone_at.map(|_| "Dossier introuvable".to_owned()),
+        Some(place(ws)),
+        Some(ws.comment.trim().to_owned()),
+        status_label(ws, state),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
 /// Ligne 2 d'une carte v2 : lieu, note, statut, enfants (chacun masquable).
 fn line2(ws: &v1::Workspace, snap: &v1::ProjectSnapshot, state: &SidebarState) -> String {
     if ws.gone_at.is_some() {
@@ -491,7 +497,8 @@ fn line2(ws: &v1::Workspace, snap: &v1::ProjectSnapshot, state: &SidebarState) -
     let children = snap
         .workspaces
         .iter()
-        .filter(|c| c.parent_id == ws.id)
+        // Lien valide seulement si l'instance du parent correspond (Orca : lignée résolue).
+        .filter(|c| c.parent_id == ws.id && c.parent_instance_id == ws.instance_id)
         .count();
     [
         show.branch.then(|| place(ws)),
@@ -620,6 +627,32 @@ mod tests {
         assert_eq!(line2(ws("gone"), &snap, &state), "Dossier introuvable");
         assert_eq!(line2(ws("w2"), &snap, &state), "w2 · En revue");
         assert_eq!(line2(ws("w10"), &snap, &state), "HEAD détachée");
+        assert_eq!(compact_tip(ws("gone"), &state), "Dossier introuvable\ngone");
+        assert_eq!(compact_tip(ws("w2"), &state), "w2\nEn revue");
+    }
+
+    /// `N ↳` : enfants dont le lien vise l'instance courante du parent ; un lien périmé (parent
+    /// recréé, autre `instance_id`) ne compte pas.
+    #[test]
+    fn children_need_matching_instance() {
+        let mut snap = fixture();
+        let state = SidebarDoc::default().resolve();
+        for w in &mut snap.workspaces {
+            match w.id.as_str() {
+                "api" => w.instance_id = "i-api".into(),
+                "api-y" => {
+                    w.parent_id = "api".into();
+                    w.parent_instance_id = "i-api".into();
+                }
+                "w2" => {
+                    w.parent_id = "api".into();
+                    w.parent_instance_id = "i-old".into();
+                }
+                _ => {}
+            }
+        }
+        let api = snap.workspaces.iter().find(|w| w.id == "api").unwrap();
+        assert_eq!(line2(api, &snap, &state), "api · 1 ↳");
     }
 
     #[gpui::test]
