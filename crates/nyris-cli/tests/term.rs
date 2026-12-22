@@ -320,6 +320,7 @@ fn cli_list_json() {
                 "shell_ready",
                 "terminal_id",
                 "title",
+                "workspace_id",
             ]
         );
         // Dossier inspecté (`sh` n'envoie pas d'OSC 7) : chemin réel, liens résolus.

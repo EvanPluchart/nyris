@@ -4922,7 +4922,9 @@ dependencies = [
  "clap",
  "nyris-protocol",
  "nyris-runtime",
+ "rusqlite",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]

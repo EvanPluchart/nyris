@@ -120,8 +120,13 @@ impl Connection {
         self.mux.subscribe(stream_id)
     }
 
-    /// Crée un terminal ; rend son identifiant.
+    /// Crée un terminal ; rend son identifiant. Avec un `workspace_id`, démon sans
+    /// `CAP_LAYOUT_WORKSPACE` (J2 ignorerait le champ et mettrait le terminal dans `main`) : erreur
+    /// `unknown_method`, sans rien envoyer.
     pub async fn terminal_create(&self, create: v1::TerminalCreate) -> Result<String, ClientError> {
+        if !create.workspace_id.is_empty() {
+            self.require(nyris_protocol::CAP_LAYOUT_WORKSPACE)?;
+        }
         match self.request(Method::TerminalCreate(create)).await? {
             Reply::TerminalCreated(created) => Ok(created.terminal_id),
             other => Err(unexpected("TerminalCreated", other)),
@@ -393,6 +398,141 @@ impl Connection {
         match self.request(method).await? {
             Reply::Ok(_) => Ok(()),
             other => Err(unexpected("Ok", other)),
+        }
+    }
+
+    /// Le démon annonce `capability` ; sinon erreur `unknown_method`, comme celle qu'il répondrait.
+    fn require(&self, capability: &str) -> Result<(), ClientError> {
+        if self.supports(capability) {
+            return Ok(());
+        }
+        Err(ClientError::Daemon(v1::Error {
+            code: "unknown_method".into(),
+            message: format!("{capability} non pris en charge par ce démon"),
+        }))
+    }
+
+    /// Requête de projets : démon sans `CAP_PROJECT` (J2) → `unknown_method`, rien d'envoyé.
+    async fn project_request(&self, method: Method) -> Result<Reply, ClientError> {
+        self.require(nyris_protocol::CAP_PROJECT)?;
+        self.request(method).await
+    }
+
+    async fn project_ok(&self, method: Method) -> Result<(), ClientError> {
+        match self.project_request(method).await? {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
+        }
+    }
+
+    async fn project_created(&self, method: Method) -> Result<v1::Created, ClientError> {
+        match self.project_request(method).await? {
+            Reply::Created(created) => Ok(created),
+            other => Err(unexpected("Created", other)),
+        }
+    }
+
+    /// Instantané des groupes, projets et espaces. Les méthodes de projets qui suivent échouent toutes
+    /// en `unknown_method`, sans rien envoyer, face à un démon sans `CAP_PROJECT`.
+    pub async fn project_list(&self) -> Result<v1::ProjectSnapshot, ClientError> {
+        match self
+            .project_request(Method::ProjectList(v1::ProjectList {}))
+            .await?
+        {
+            Reply::ProjectSnapshot(snapshot) => Ok(snapshot),
+            other => Err(unexpected("ProjectSnapshot", other)),
+        }
+    }
+
+    /// Déclare le dépôt (ou, `as_folder`, le dossier) `path` ; déjà déclaré : son identifiant et
+    /// `already_known`.
+    pub async fn project_add(
+        &self,
+        path: &str,
+        as_folder: bool,
+    ) -> Result<v1::Created, ClientError> {
+        let add = v1::ProjectAdd {
+            path: path.into(),
+            as_folder,
+        };
+        self.project_created(Method::ProjectAdd(add)).await
+    }
+
+    /// Crée le dossier `parent/name` et le déclare (`kind` vide : dépôt git).
+    pub async fn project_create(
+        &self,
+        parent: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<v1::Created, ClientError> {
+        let create = v1::ProjectCreate {
+            parent: parent.into(),
+            name: name.into(),
+            kind: kind.into(),
+        };
+        self.project_created(Method::ProjectCreate(create)).await
+    }
+
+    /// Oublie le projet (rien n'est effacé du disque) ; ses terminaux sont fermés.
+    pub async fn project_remove(&self, project_id: &str) -> Result<(), ClientError> {
+        let remove = v1::ProjectRemove {
+            project_id: project_id.into(),
+        };
+        self.project_ok(Method::ProjectRemove(remove)).await
+    }
+
+    pub async fn project_update(&self, update: v1::ProjectUpdate) -> Result<(), ClientError> {
+        self.project_ok(Method::ProjectUpdate(update)).await
+    }
+
+    /// Modifie un groupe, ou le crée (`group_id` vide) ; rend son identifiant.
+    pub async fn group_update(&self, update: v1::GroupUpdate) -> Result<v1::Created, ClientError> {
+        self.project_created(Method::GroupUpdate(update)).await
+    }
+
+    pub async fn group_remove(&self, group_id: &str) -> Result<(), ClientError> {
+        let remove = v1::GroupRemove {
+            group_id: group_id.into(),
+        };
+        self.project_ok(Method::GroupRemove(remove)).await
+    }
+
+    pub async fn workspace_update(&self, update: v1::WorkspaceUpdate) -> Result<(), ClientError> {
+        self.project_ok(Method::WorkspaceUpdate(update)).await
+    }
+
+    /// Oublie un espace disparu (`not_gone` s'il est encore là) ou un espace de groupe.
+    pub async fn workspace_forget(&self, workspace_id: &str) -> Result<(), ClientError> {
+        let forget = v1::WorkspaceForget {
+            workspace_id: workspace_id.into(),
+        };
+        self.project_ok(Method::WorkspaceForget(forget)).await
+    }
+
+    /// Espace actif de ce client (`""` : hors projet).
+    pub async fn workspace_activate(&self, workspace_id: &str) -> Result<(), ClientError> {
+        let activate = v1::WorkspaceActivate {
+            workspace_id: workspace_id.into(),
+        };
+        self.project_ok(Method::WorkspaceActivate(activate)).await
+    }
+
+    /// Relit git pour le projet (`""` : tous).
+    pub async fn project_refresh(&self, project_id: &str) -> Result<(), ClientError> {
+        let refresh = v1::ProjectRefresh {
+            project_id: project_id.into(),
+        };
+        self.project_ok(Method::ProjectRefresh(refresh)).await
+    }
+
+    /// Importe (ou, `dry_run`, simule l'import de) l'état d'Orca.
+    pub async fn import_orca(
+        &self,
+        import: v1::ImportOrca,
+    ) -> Result<v1::OrcaImportReport, ClientError> {
+        match self.project_request(Method::ImportOrca(import)).await? {
+            Reply::OrcaImportReport(report) => Ok(report),
+            other => Err(unexpected("OrcaImportReport", other)),
         }
     }
 
