@@ -201,7 +201,10 @@ pub(crate) fn parse_worktree_list(z: &[u8]) -> Vec<WorktreeEntry> {
     list
 }
 
-/// Worktrees du dépôt de `checkout`, principal d'abord.
+/// Worktrees du dépôt de `checkout`, principal d'abord. Sous-module ou `--separate-git-dir` : git
+/// liste le principal à son dossier git, rendu ici à sa racine (Orca `normalizeMainWorktreePath`,
+/// `worktree-list-reader.ts:159-190`), seulement relu depuis le principal lui-même (un worktree lié
+/// prendrait sa propre racine pour celle du principal).
 pub(crate) async fn worktrees(checkout: &Path) -> Result<Vec<WorktreeEntry>, v1::Error> {
     let out = git(
         checkout,
@@ -210,7 +213,32 @@ pub(crate) async fn worktrees(checkout: &Path) -> Result<Vec<WorktreeEntry>, v1:
         Mode::Read,
     )
     .await?;
-    Ok(parse_worktree_list(out.as_bytes()))
+    let mut list = parse_worktree_list(out.as_bytes());
+    let Some(main) = list.first_mut().filter(|m| !m.bare) else {
+        return Ok(list);
+    };
+    if path_key(&main.path) == path_key(checkout) {
+        return Ok(list);
+    }
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+        "--show-toplevel",
+    ];
+    // Échec (dépôt nu…) : la liste telle quelle.
+    let Ok(out) = git(checkout, &args, &[], Mode::Read).await else {
+        return Ok(list);
+    };
+    let lines: Vec<&str> = out.lines().collect();
+    if let [git_dir, common, top] = lines[..] {
+        let common = path_key(Path::new(common));
+        if path_key(&main.path) == common && path_key(Path::new(git_dir)) == common {
+            main.path = top.into();
+        }
+    }
+    Ok(list)
 }
 
 /// Racine du worktree qui contient `path`.
@@ -248,7 +276,7 @@ mod tests {
 
     use super::*;
     use crate::projects::path_key;
-    use crate::projects::test_git::{IDENTITY_VARS, isolated_env, repo};
+    use crate::projects::test_git::{IDENTITY_VARS, isolated_env, repo, sh_git};
 
     fn entry(path: &str) -> WorktreeEntry {
         WorktreeEntry {
@@ -466,6 +494,42 @@ mod tests {
         assert_eq!(list[1].branch.as_deref(), Some("refs/heads/feat"));
         let common = common_dir(&dir.path().join("wt")).await.unwrap();
         assert_eq!(path_key(&common), path_key(&repo.join(".git")));
+    }
+
+    /// `--separate-git-dir` et sous-module : git liste le principal au dossier git ; `worktrees` le
+    /// rend à sa racine (Orca `normalizeMainWorktreePath`). Un dépôt nu garde le sien.
+    #[tokio::test]
+    async fn main_worktree_is_toplevel_for_separate_git_dir_and_submodule() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        sh_git(
+            dir.path(),
+            &["init", "-q", "-b", "main", "--separate-git-dir", "sep.git", "work"],
+        );
+        let work = dir.path().join("work");
+        sh_git(&work, &["commit", "-q", "--allow-empty", "--no-verify", "-m", "i"]);
+        let list = worktrees(&work).await.unwrap();
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(path_key(&list[0].path), path_key(&work));
+
+        let outer = dir.path().join("outer");
+        std::fs::create_dir(&outer).unwrap();
+        sh_git(&outer, &["init", "-q", "-b", "main"]);
+        let src = source.to_string_lossy().into_owned();
+        sh_git(
+            &outer,
+            &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &src, "sub"],
+        );
+        let sub = outer.join("sub");
+        let list = worktrees(&sub).await.unwrap();
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(path_key(&list[0].path), path_key(&sub));
+
+        sh_git(dir.path(), &["init", "-q", "--bare", "nu.git"]);
+        let bare = dir.path().join("nu.git");
+        let list = worktrees(&bare).await.unwrap();
+        assert!(list[0].bare && path_key(&list[0].path) == path_key(&bare), "{list:?}");
     }
 
     #[tokio::test]

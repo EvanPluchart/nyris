@@ -474,6 +474,39 @@ mod tests {
         assert_eq!(kind_at(&repo), ("main", "external"));
     }
 
+    /// Sous-module et `--separate-git-dir` : une racine vivante `main`, jamais d'espace dans le dossier
+    /// git, même après deux relectures.
+    #[tokio::test]
+    async fn add_submodule_and_separate_git_dir_keep_their_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = setup(dir.path());
+        let source = repo(dir.path());
+        sh_git(
+            dir.path(),
+            &["init", "-q", "-b", "main", "--separate-git-dir", "sep.git", "work"],
+        );
+        let work = dir.path().join("work");
+        sh_git(&work, &["commit", "-q", "--allow-empty", "--no-verify", "-m", "i"]);
+        let outer = mkdir(dir.path(), "outer");
+        sh_git(&outer, &["init", "-q", "-b", "main"]);
+        let src = source.to_string_lossy().into_owned();
+        sh_git(
+            &outer,
+            &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &src, "sub"],
+        );
+        for root in [work, outer.join("sub")] {
+            let c = add(&p, &root, false).await.unwrap();
+            let ck = checkout_of(&p, &c.id);
+            refresh_checkout(&p, &ck.id).await.unwrap();
+            refresh_checkout(&p, &ck.id).await.unwrap();
+            let ws = workspaces_of(&p, &ck.id);
+            assert_eq!(ws.len(), 1, "{root:?} : {ws:?}");
+            assert_eq!(path_key(Path::new(&ws[0].path)), path_key(&root));
+            assert_eq!(ws[0].kind, "main", "{ws:?}");
+            assert_eq!(ws[0].gone_at, None, "{ws:?}");
+        }
+    }
+
     #[tokio::test]
     async fn add_non_git_needs_folder() {
         let dir = tempfile::tempdir().unwrap();
