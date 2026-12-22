@@ -524,6 +524,18 @@ pub fn plan(input: &PlanInput) -> Plan {
     }
 }
 
+/// Golden `goldens/{name}.txt`, fins de ligne normalisées (une extraction Windows peut les
+/// rendre en CRLF) ; vide s'il manque.
+#[cfg(test)]
+pub(crate) fn golden(name: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/sidebar/goldens")
+        .join(format!("{name}.txt"));
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .replace("\r\n", "\n")
+}
+
 /// Instantané de test : groupes, projets et espaces de la tâche 2 (calqués sur `group-by-repo.txt`
 /// d'Orca). Une extraction par projet au chemin de son espace `main`, sauf `p-empty` ; branche =
 /// identifiant, sauf HEAD détachée et dossiers.
@@ -848,9 +860,7 @@ mod tests {
                 std::fs::write(&path, &dump).unwrap();
                 continue;
             }
-            let want = std::fs::read_to_string(&path)
-                .unwrap_or_default()
-                .replace("\r\n", "\n");
+            let want = golden(name);
             if want != dump {
                 failures.push(format!("{name}.txt\n--- attendu\n{want}--- obtenu\n{dump}"));
             }

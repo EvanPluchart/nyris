@@ -135,7 +135,7 @@ mod tests {
 
     fn reference() -> Plan {
         let p = plan_of(&fixture(), &SidebarDoc::default().resolve());
-        assert_eq!(p.dump(), include_str!("goldens/group-by-project.txt"));
+        assert_eq!(p.dump(), crate::sidebar::plan::golden("group-by-project"));
         p
     }
 

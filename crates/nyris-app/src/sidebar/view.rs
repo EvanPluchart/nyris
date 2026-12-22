@@ -1451,7 +1451,10 @@ mod tests {
     fn rows_follow_plan(cx: &mut TestAppContext) {
         let mut s = setup(cx);
         let plan = s.view.read_with(s.cx, |v, cx| v.plan(cx));
-        assert_eq!(plan.dump(), include_str!("goldens/group-by-project.txt"));
+        assert_eq!(
+            plan.dump(),
+            crate::sidebar::plan::golden("group-by-project")
+        );
         let mut above = None;
         for row in &plan.rows {
             let key = row.key();
