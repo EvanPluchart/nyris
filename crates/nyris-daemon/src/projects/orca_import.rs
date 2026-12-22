@@ -93,8 +93,8 @@ pub(crate) struct Existing {
     pub projects: Vec<ProjectRow>,
     pub checkouts: Vec<CheckoutRow>,
     pub workspaces: Vec<WorkspaceRow>,
-    /// La disposition `ui.sidebar` existe déjà.
-    pub sidebar: bool,
+    /// La disposition `ui.sidebar` et sa version, si elle existe.
+    pub sidebar: Option<(String, u64)>,
 }
 
 /// Ce qu'un import écrirait, et le rapport de l'aperçu.
@@ -106,7 +106,8 @@ pub(crate) struct ImportPlan {
     groups: Vec<GroupRow>,
     projects: Vec<(ProjectRow, CheckoutRow)>,
     workspaces: Vec<WorkspaceRow>,
-    sidebar: Option<String>,
+    /// `ui.sidebar` à écrire et la version attendue.
+    sidebar: Option<(String, u64)>,
 }
 
 /// Dossier `userData` d'Orca (Electron, paquet `orca`) : macOS `~/Library/Application Support/orca`,
@@ -487,7 +488,7 @@ impl Existing {
             projects: db.projects()?,
             checkouts: db.checkouts()?,
             workspaces: db.workspaces()?,
-            sidebar: db.layout_get(SIDEBAR)?.1 > 0,
+            sidebar: Some(db.layout_get(SIDEBAR)?).filter(|(_, v)| *v > 0),
         })
     }
 }
@@ -944,7 +945,7 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
         }
     }
 
-    if !nyris.sidebar && ui.is_object() {
+    if ui.is_object() {
         let collapsed: Vec<String> = array(&ui["collapsedGroups"])
             .iter()
             .filter_map(Value::as_str)
@@ -957,22 +958,37 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
                 }
             })
             .collect();
-        let tree = json!({ "version": 1, "orca": {
+        let orca = json!({
             "groupBy": ui["groupBy"],
             "sortBy": ui["sortBy"],
             "projectOrderBy": ui["projectOrderBy"],
             "collapsed": collapsed,
             "workspaceStatuses": ui["workspaceStatuses"],
             "worktreeCardProperties": ui["worktreeCardProperties"],
-        }});
-        plan.sidebar = Some(tree.to_string());
+        });
+        // Document existant (créé par la barre) : seule la clé `orca` est écrite, le reste gardé.
+        match &nyris.sidebar {
+            None => {
+                let tree = json!({ "version": 1, "orca": orca });
+                plan.sidebar = Some((tree.to_string(), 0));
+            }
+            Some((tree, version)) => match serde_json::from_str::<Value>(tree) {
+                Ok(Value::Object(mut doc)) => {
+                    doc.insert("orca".into(), orca);
+                    plan.sidebar = Some((Value::Object(doc).to_string(), *version));
+                }
+                _ => plan
+                    .warnings
+                    .push("ui.sidebar is not a JSON object: Orca's sidebar state skipped".into()),
+            },
+        }
     }
     plan.groups = groups.rows;
     plan
 }
 
 /// Écrit le plan en une transaction. Rend les emplacements à relire et si `ui.sidebar` a été écrite
-/// (seulement si elle n'existait pas).
+/// (sa clé `orca` seulement, si elle existait).
 pub(crate) fn apply(db: &Db, plan: &ImportPlan) -> rusqlite::Result<(Vec<String>, bool)> {
     db.in_transaction(|db| {
         // Date d'écriture, après tout `stat` du plan : une relecture dont la liste a commencé avant ne
@@ -1006,7 +1022,7 @@ pub(crate) fn apply(db: &Db, plan: &ImportPlan) -> rusqlite::Result<(Vec<String>
             })?;
         }
         let sidebar = match &plan.sidebar {
-            Some(tree) => db.layout_set(SIDEBAR, tree, Some(0))?.is_ok(),
+            Some((tree, version)) => db.layout_set(SIDEBAR, tree, Some(*version))?.is_ok(),
             None => false,
         };
         let mut seen = HashSet::new();
@@ -2040,7 +2056,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_sidebar_written_once() {
+    fn ui_sidebar_merges_orca_key() {
         let tmp = tempfile::tempdir().unwrap();
         let user_data = tmp.path().join("orca");
         let a = dir(tmp.path(), "a");
@@ -2078,19 +2094,36 @@ mod tests {
             }})
         );
         drop(db);
-        // Version existante : intacte.
+        // Document existant (J3b le crée avant l'import) : seule la clé `orca` est écrite, le reste
+        // gardé ; une clé `orca` déjà là est remplacée.
         let other = tempfile::tempdir().unwrap();
         let projects = nyris(other.path());
         projects
             .db()
-            .layout_set("ui.sidebar", "{\"mine\":true}", None)
+            .layout_set("ui.sidebar", r#"{"mine":true,"orca":"ancien"}"#, None)
             .unwrap()
             .unwrap();
         let (_, _, written) = run(&projects, &user_data, false, &[]);
-        assert!(!written);
+        assert!(written);
+        let (merged, version) = projects.db().layout_get("ui.sidebar").unwrap();
+        assert_eq!(version, 2);
+        let merged: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(merged["mine"], json!(true));
+        assert_eq!(merged["orca"]["groupBy"], json!("repo"));
+        assert_eq!(merged.as_object().unwrap().len(), 2, "{merged}");
+        // Document qui n'est pas un objet : intact, avertissement.
+        let third = tempfile::tempdir().unwrap();
+        let projects = nyris(third.path());
+        projects
+            .db()
+            .layout_set("ui.sidebar", "[1]", None)
+            .unwrap()
+            .unwrap();
+        let (report, _, written) = run(&projects, &user_data, false, &[]);
+        assert!(!written && !report.warnings.is_empty());
         assert_eq!(
             projects.db().layout_get("ui.sidebar").unwrap(),
-            ("{\"mine\":true}".to_owned(), 1)
+            ("[1]".to_owned(), 1)
         );
     }
 }
