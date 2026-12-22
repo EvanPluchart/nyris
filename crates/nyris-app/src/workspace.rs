@@ -3207,6 +3207,17 @@ mod space_tests {
         wait(&mut h, "focus à la liste", |h| {
             h.panes().is_empty() && list(h)
         });
+        // ⌘T depuis la liste : le panneau neuf prend le focus ; refermé, il le rend à la liste.
+        h.cx.simulate_keystrokes(&crate::keymap::app_key("t"));
+        wait(&mut h, "panneau neuf focalisé", |h| {
+            let panes = h.panes();
+            panes.len() == 1 && h.focused(&panes[0])
+        });
+        wait(&mut h, "main écrite", |h| h.settled());
+        h.cx.dispatch_action(crate::commands::ClosePane);
+        wait(&mut h, "focus rendu à la liste", |h| {
+            h.panes().is_empty() && list(h)
+        });
 
         h.cx.simulate_keystrokes("end");
         let selected = sidebar.read_with(h.cx, |v, _| v.selected.clone());
