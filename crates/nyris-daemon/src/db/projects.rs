@@ -1,4 +1,4 @@
-//! Lignes des projets (migration `0006`) : groupes, projets, emplacements (`checkouts`) et espaces.
+//! Lignes des projets (migrations `0006`, `0007`) : groupes, projets, emplacements (`checkouts`) et espaces.
 //!
 //! Chaque upsert écrit toutes les colonnes (`ON CONFLICT(id) DO UPDATE`) : la ligne est mise à jour
 //! sans être remplacée, ses enfants restent. Les lectures rendent toutes les lignes, par ordre
@@ -92,6 +92,8 @@ pub struct CheckoutRow {
     pub git_username: Option<String>,
     pub hook_settings_json: String,
     pub shown_external_paths_json: String,
+    /// « Toujours pour ce projet » : scripts du fichier du dépôt approuvés quelle que soit l'empreinte.
+    pub always_trusted_at: Option<i64>,
 }
 
 /// Valeurs par défaut de la table : les colonnes JSON portent du JSON valide.
@@ -109,6 +111,7 @@ impl Default for CheckoutRow {
             git_username: None,
             hook_settings_json: "{}".to_owned(),
             shown_external_paths_json: "[]".to_owned(),
+            always_trusted_at: None,
         }
     }
 }
@@ -146,6 +149,9 @@ pub struct WorkspaceRow {
     pub extra_json: String,
     pub orca_id: Option<String>,
     pub imported_at: Option<i64>,
+    /// `""`, `running`, `succeeded` ou `failed`.
+    pub setup_state: String,
+    pub setup_terminal_id: Option<String>,
 }
 
 /// Valeurs par défaut de la table : les colonnes JSON portent du JSON valide.
@@ -178,6 +184,8 @@ impl Default for WorkspaceRow {
             extra_json: "{}".to_owned(),
             orca_id: None,
             imported_at: None,
+            setup_state: String::new(),
+            setup_terminal_id: None,
         }
     }
 }
@@ -229,6 +237,7 @@ const CHECKOUT_COLS: &[&str] = &[
     "git_username",
     "hook_settings_json",
     "shown_external_paths_json",
+    "always_trusted_at",
 ];
 const WORKSPACE_COLS: &[&str] = &[
     "id",
@@ -257,6 +266,8 @@ const WORKSPACE_COLS: &[&str] = &[
     "extra_json",
     "orca_id",
     "imported_at",
+    "setup_state",
+    "setup_terminal_id",
 ];
 
 fn select_sql(table: &str, cols: &[&str]) -> String {
@@ -329,6 +340,7 @@ fn checkout_from_row(r: &Row<'_>) -> rusqlite::Result<CheckoutRow> {
         git_username: r.get(8)?,
         hook_settings_json: r.get(9)?,
         shown_external_paths_json: r.get(10)?,
+        always_trusted_at: r.get(11)?,
     })
 }
 
@@ -360,6 +372,8 @@ fn workspace_from_row(r: &Row<'_>) -> rusqlite::Result<WorkspaceRow> {
         extra_json: r.get(23)?,
         orca_id: r.get(24)?,
         imported_at: r.get(25)?,
+        setup_state: r.get(26)?,
+        setup_terminal_id: r.get(27)?,
     })
 }
 
@@ -473,6 +487,7 @@ impl Db {
                 c.git_username,
                 c.hook_settings_json,
                 c.shown_external_paths_json,
+                c.always_trusted_at,
             ],
         )
     }
@@ -508,6 +523,8 @@ impl Db {
                 w.extra_json,
                 w.orca_id,
                 w.imported_at,
+                w.setup_state,
+                w.setup_terminal_id,
             ],
         )
     }
@@ -525,5 +542,63 @@ impl Db {
     /// Ses enfants (`parent_id`) deviennent orphelins.
     pub fn workspace_delete(&self, id: &str) -> rusqlite::Result<()> {
         self.delete("workspaces", id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    /// Base de J3b (migrations 1 à 6) avec un espace : la 7 s'applique, setup vide, rien d'approuvé,
+    /// tables de confiance et de noms retirés vides.
+    #[test]
+    fn migration_0007_applies_on_0006_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyris.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+            .unwrap();
+        for &(version, sql) in super::super::MIGRATIONS.iter().filter(|(v, _)| *v <= 6) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version) VALUES (?1)",
+                [version],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, kind, badge_color, created_at, updated_at)
+               VALUES ('p', 'p', 'git', '', 1, 1);
+             INSERT INTO checkouts (id, project_id, host_id, path, setup_method)
+               VALUES ('c', 'p', 'local', '/r/p', '');
+             INSERT INTO workspaces (id, checkout_id, path, kind, instance_id, origin,
+               last_activity_at, created_at)
+               VALUES ('w', 'c', '/r/p', 'main', 'i', 'nyris', 1, 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = crate::db::open(&path).unwrap();
+        let ws = db.workspace("w").unwrap().unwrap();
+        assert_eq!(ws.setup_state, "");
+        assert_eq!(ws.setup_terminal_id, None);
+        assert_eq!(db.checkouts().unwrap()[0].always_trusted_at, None);
+        for table in ["hook_trust", "retired_names"] {
+            let n: i64 = db
+                .conn()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+        // Lu et écrit par les upserts existants.
+        let mut ws = ws;
+        ws.setup_state = "running".into();
+        ws.setup_terminal_id = Some("t".into());
+        db.workspace_upsert(&ws).unwrap();
+        assert_eq!(db.workspace("w").unwrap().unwrap(), ws);
+        let mut co = db.checkouts().unwrap().remove(0);
+        co.always_trusted_at = Some(5);
+        db.checkout_upsert(&co).unwrap();
+        assert_eq!(db.checkouts().unwrap()[0], co);
     }
 }

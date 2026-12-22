@@ -94,11 +94,11 @@ impl Dot {
     }
 }
 
-/// Setup de l'extraction d'abord, puis un terminal vivant au moins.
-pub fn dot(ws: &v1::Workspace, checkout: Option<&v1::Checkout>) -> Dot {
-    match checkout.map(|c| c.setup_state.as_str()) {
-        Some("running") => Dot::SetupRunning,
-        Some("failed") => Dot::SetupFailed,
+/// Setup de l'espace d'abord, puis un terminal vivant au moins.
+pub fn dot(ws: &v1::Workspace) -> Dot {
+    match ws.setup_state.as_str() {
+        "running" => Dot::SetupRunning,
+        "failed" => Dot::SetupFailed,
         _ if ws.live_terminals > 0 => Dot::Live,
         _ => Dot::Asleep,
     }
@@ -161,17 +161,15 @@ mod tests {
 
     #[test]
     fn dot_states() {
-        let ws = |live| v1::Workspace {
+        let ws = |setup: &str, live| v1::Workspace {
+            setup_state: setup.into(),
             live_terminals: live,
             ..Default::default()
         };
-        let setup = |state: &str| v1::Checkout {
-            setup_state: state.into(),
-            ..Default::default()
-        };
-        assert_eq!(dot(&ws(2), Some(&setup("running"))), Dot::SetupRunning);
-        assert_eq!(dot(&ws(2), Some(&setup("failed"))), Dot::SetupFailed);
-        assert_eq!(dot(&ws(2), Some(&setup("succeeded"))), Dot::Live);
-        assert_eq!(dot(&ws(0), None), Dot::Asleep);
+        assert_eq!(dot(&ws("running", 0)), Dot::SetupRunning);
+        assert_eq!(dot(&ws("failed", 2)), Dot::SetupFailed);
+        assert_eq!(dot(&ws("succeeded", 2)), Dot::Live);
+        assert_eq!(dot(&ws("", 1)), Dot::Live);
+        assert_eq!(dot(&ws("", 0)), Dot::Asleep);
     }
 }

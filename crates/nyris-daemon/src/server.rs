@@ -21,7 +21,11 @@ use tokio::time::timeout;
 
 use crate::db;
 use crate::endpoint::{self, PublishError, Stream};
-use crate::projects::{self, Projects, activity, add, discovery, mutate, orca_import};
+use crate::projects::operations::{self, OpCtx};
+use crate::projects::{
+    self, Projects, activity, add, bases, clone, config, create, delete, discovery, mutate,
+    orca_import, runner, trust,
+};
 use crate::terminals::{self, Terminals};
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -43,6 +47,7 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_LAYOUT_NAMED,
     nyris_protocol::CAP_PROJECT,
     nyris_protocol::CAP_LAYOUT_WORKSPACE,
+    nyris_protocol::CAP_WORKTREE,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -157,6 +162,8 @@ pub(crate) async fn run_with(
         writes: WriteGate::default(),
         next_conn_id: AtomicU64::new(1),
     });
+    let ctx = state.op_ctx();
+    let setups = runner::watch_setups(ctx.clone());
     let (phase, phase_rx) = watch::channel(Phase::Running);
     tracing::info!(pid = std::process::id(), ?endpoint, "démon prêt");
 
@@ -191,14 +198,17 @@ pub(crate) async fn run_with(
     }
     // 3. `ShuttingDown` aux autres connexions.
     phase.send_replace(Phase::ShuttingDown);
-    // 4. Mutations des projets (imports d'Orca compris) refusées désormais, celles en cours attendues :
+    // 4. Opérations de worktrees annulées et nettoyées d'abord : leur nettoyage écrit en base, sous
+    // la barrière. Puis mutations des projets (imports d'Orca compris) refusées désormais, celles en
+    // cours attendues :
     // aucune n'écrit après l'étape 6. Restauration finie (elle écrit en base et sous `terminals_dir()`, et ne s'interrompt pas) :
     // pas de second démon sur ses fichiers avant. Puis connexion au pty-host fermée ; lui et ses PTY
     // continuent.
-    // Veille et activité aussi, avant de lâcher la base.
+    // Veille, activité et suivi des setups aussi, avant de lâcher la base.
+    operations::shutdown(&ctx).await;
     state.writes.close().await;
     state.terminals.wait_restored().await;
-    for task in [supervisor, watch, activity] {
+    for task in [supervisor, watch, activity, setups] {
         task.abort();
         let _ = task.await;
     }
@@ -253,6 +263,7 @@ pub(crate) struct ClientCaps {
     pub(crate) layout_named: bool,
     pub(crate) layout_workspace: bool,
     pub(crate) project: bool,
+    pub(crate) worktree: bool,
 }
 
 impl ClientCaps {
@@ -262,6 +273,7 @@ impl ClientCaps {
             layout_named: has(nyris_protocol::CAP_LAYOUT_NAMED),
             layout_workspace: has(nyris_protocol::CAP_LAYOUT_WORKSPACE),
             project: has(nyris_protocol::CAP_PROJECT),
+            worktree: has(nyris_protocol::CAP_WORKTREE),
         }
     }
 
@@ -270,6 +282,9 @@ impl ClientCaps {
     pub(crate) fn forwards(&self, event: &v1::Event) -> bool {
         match &event.kind {
             Some(v1::event::Kind::ProjectsChanged(_)) => self.project,
+            Some(v1::event::Kind::OperationProgress(_) | v1::event::Kind::OperationDone(_)) => {
+                self.worktree
+            }
             Some(v1::event::Kind::LayoutChanged(l)) => {
                 if l.name == SIDEBAR || layout::layout_workspace_id(&l.name).is_some() {
                     self.layout_workspace
@@ -648,6 +663,13 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::WorkspaceForget(_)
                 | Method::WorkspaceActivate(_)
                 | Method::ImportOrca(_)
+                | Method::WorkspaceCreate(_)
+                | Method::WorkspaceDelete(_)
+                | Method::BranchDelete(_)
+                | Method::ProjectClone(_)
+                | Method::ProjectSettingsSet(_)
+                | Method::HookTrust(_)
+                | Method::SetupRun(_)
         )
     )
 }
@@ -657,6 +679,7 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
     use response::Result::{Error, Ok as Done};
     let terminals = &state.terminals;
     let ok = |r: Result<(), v1::Error>| r.map_or_else(Error, |()| Done(v1::Empty {}));
+    let op = |r: Result<response::Result, v1::Error>| r.unwrap_or_else(Error);
     // Après la restauration, comme les requêtes de terminaux qui l'attendent dans `terminals`.
     if let Some(
         Method::LayoutGet(_)
@@ -800,6 +823,18 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ImportOrca(req)) => import_orca(&state, req)
             .await
             .map_or_else(Error, response::Result::OrcaImportReport),
+        Some(Method::OperationCancel(c)) => ok(state.projects.operations.cancel(&c.op_id)),
+        Some(Method::WorkspaceCreate(r)) => op(create::start(&state.op_ctx(), r).await),
+        Some(Method::WorkspaceCreatePreview(r)) => op(create::preview(&state.op_ctx(), r).await),
+        Some(Method::RefSearch(r)) => op(bases::search(&state.op_ctx(), r).await),
+        Some(Method::WorkspaceDeleteCheck(r)) => op(delete::check(&state.op_ctx(), r).await),
+        Some(Method::WorkspaceDelete(r)) => op(delete::start(&state.op_ctx(), r).await),
+        Some(Method::BranchDelete(r)) => op(delete::branch_delete(&state.op_ctx(), r).await),
+        Some(Method::ProjectClone(r)) => op(clone::start(&state.op_ctx(), r).await),
+        Some(Method::ProjectSettingsGet(r)) => op(config::settings_get(&state.op_ctx(), r).await),
+        Some(Method::ProjectSettingsSet(r)) => op(config::settings_set(&state.op_ctx(), r).await),
+        Some(Method::HookTrust(r)) => op(trust::approve(&state.op_ctx(), r).await),
+        Some(Method::SetupRun(r)) => op(runner::setup_run(&state.op_ctx(), r).await),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -812,7 +847,7 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
 
 /// Après le retrait d'espaces (`removed` : leurs identifiants), ferme leurs terminaux. Un terminal qui
 /// refuse de mourir est journalisé : le retrait est fait.
-async fn close_workspaces(
+pub(crate) async fn close_workspaces(
     terminals: &Terminals,
     removed: Result<Vec<String>, v1::Error>,
 ) -> Result<(), v1::Error> {
@@ -903,23 +938,30 @@ async fn import_orca(
     Ok(report)
 }
 
-/// Mutations en cours (`mutates`) : chacune tient une lecture ; l'arrêt prend l'écriture, qui attend
-/// celles en cours, et ferme. Les entrées suivantes, et celles qui attendaient derrière, sont refusées.
-#[derive(Default)]
-struct WriteGate(Arc<tokio::sync::RwLock<bool>>);
+/// Mutations en cours (`mutates`) et écritures des opérations : chacune tient une lecture ; l'arrêt
+/// prend l'écriture, qui attend celles en cours, et ferme. Les entrées suivantes, et celles qui
+/// attendaient derrière, sont refusées.
+#[derive(Default, Clone)]
+pub(crate) struct WriteGate(Arc<tokio::sync::RwLock<bool>>);
 
 impl WriteGate {
-    /// `body` dans sa propre tâche, la barrière tenue jusqu'à sa fin : un client parti (sa requête
-    /// interrompue) ne la coupe pas, et ce qu'elle publie part quand même. Arrêt commencé : `db` (le
-    /// démon lâche sa base ; aucun code stable ne nomme l'arrêt).
-    async fn run<T: Send + 'static>(
-        &self,
-        body: impl Future<Output = T> + Send + 'static,
-    ) -> Result<T, v1::Error> {
+    /// Entre : la barrière est tenue tant que la garde vit. Arrêt commencé : `db` (le démon lâche sa
+    /// base ; aucun code stable ne nomme l'arrêt).
+    pub(crate) async fn enter(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<bool>, v1::Error> {
         let entered = self.0.clone().read_owned().await;
         if *entered {
             return Err(projects::err("db", "daemon shutting down"));
         }
+        Ok(entered)
+    }
+
+    /// `body` dans sa propre tâche, la barrière tenue jusqu'à sa fin : un client parti (sa requête
+    /// interrompue) ne la coupe pas, et ce qu'elle publie part quand même.
+    async fn run<T: Send + 'static>(
+        &self,
+        body: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T, v1::Error> {
+        let entered = self.enter().await?;
         tokio::spawn(async move {
             let _entered = entered;
             body.await
@@ -947,6 +989,18 @@ async fn shutdown(conn: &ConnHandle, state: &State, id: u64) {
     let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, conn.tx.send(ok)).await;
     if let Some(sent) = sent {
         let _ = sent.send(());
+    }
+}
+
+impl State {
+    /// Contexte des requêtes de worktrees ; même barrière d'écriture que les mutations.
+    fn op_ctx(&self) -> OpCtx {
+        OpCtx {
+            projects: self.projects.clone(),
+            terminals: self.terminals.clone(),
+            writes: self.writes.clone(),
+            settings: self.terminals.settings_path().to_path_buf(),
+        }
     }
 }
 
@@ -992,10 +1046,19 @@ mod tests {
                 revision: 1,
             })),
         };
+        let progress = v1::Event {
+            kind: Some(v1::event::Kind::OperationProgress(
+                v1::OperationProgress::default(),
+            )),
+        };
+        let done = v1::Event {
+            kind: Some(v1::event::Kind::OperationDone(v1::OperationDone::default())),
+        };
         let all = ClientCaps {
             layout_named: true,
             layout_workspace: true,
             project: true,
+            worktree: true,
         };
         let none = ClientCaps::default();
         for event in [
@@ -1003,6 +1066,8 @@ mod tests {
             &layout("ws:x"),
             &layout("ui.sidebar"),
             &layout("floating"),
+            &progress,
+            &done,
         ] {
             assert!(all.forwards(event), "{event:?}");
             assert!(!none.forwards(event), "{event:?}");
@@ -1014,6 +1079,12 @@ mod tests {
         assert!(named.forwards(&layout("floating")));
         assert!(!named.forwards(&layout("ws:x")) && !named.forwards(&layout("ui.sidebar")));
         assert!(!named.forwards(&projects));
+        let project = ClientCaps {
+            project: true,
+            layout_workspace: true,
+            ..none
+        };
+        assert!(!project.forwards(&progress) && !project.forwards(&done));
         for caps in [all, none, named] {
             assert!(caps.forwards(&layout("main")));
         }
@@ -1259,6 +1330,122 @@ mod tests {
         };
         handle(request, state.clone(), conn, permit).await;
         assert!(!state.projects.active.lock().unwrap().contains_key(&5));
+    }
+
+    /// Client accepté par `connection` sur `state`, avec les capacités `caps`, et son `HelloAck`. La
+    /// phase rendue doit vivre autant que le client.
+    async fn accepted(
+        state: &Arc<State>,
+        caps: &[&str],
+    ) -> (tokio::io::DuplexStream, v1::HelloAck, watch::Sender<Phase>) {
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let (phase, phase_rx) = watch::channel(Phase::Running);
+        tokio::spawn(connection(Box::new(server), state.clone(), phase_rx));
+        let hello = Kind::Hello(v1::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: caps.iter().map(|&c| c.into()).collect(),
+            auth: Some(Auth::LocalToken(state.token.to_vec())),
+            ..Default::default()
+        });
+        write_frame(&mut client, &Envelope { kind: Some(hello) })
+            .await
+            .unwrap();
+        match read_frame::<_, Envelope>(&mut client).await.unwrap() {
+            Some(Envelope {
+                kind: Some(Kind::HelloAck(ack)),
+            }) => (client, ack, phase),
+            other => panic!("HelloAck attendu : {other:?}"),
+        }
+    }
+
+    /// Réponse à la requête `id` (les événements intercalés sont sautés).
+    async fn answer(client: &mut tokio::io::DuplexStream, id: u64) -> response::Result {
+        loop {
+            match read_frame::<_, Envelope>(client).await.unwrap() {
+                Some(Envelope {
+                    kind:
+                        Some(Kind::Response(v1::Response {
+                            id: got,
+                            result: Some(r),
+                        })),
+                }) if got == id => return r,
+                Some(Envelope {
+                    kind: Some(Kind::Event(_)),
+                }) => {}
+                other => panic!("réponse {id} attendue : {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_announces_worktree_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (_client, ack, _phase) = accepted(&state, &[]).await;
+        assert!(
+            ack.capabilities
+                .iter()
+                .any(|c| c == nyris_protocol::CAP_WORKTREE),
+            "{:?}",
+            ack.capabilities
+        );
+    }
+
+    /// Chaque requête 33–44 a sa réponse (encore `unknown_method`, sauf l'annulation d'une opération
+    /// inconnue : `not_found`), et la connexion sert encore.
+    #[tokio::test]
+    async fn worktree_requests_are_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (mut client, _ack, _phase) = accepted(&state, &[nyris_protocol::CAP_WORKTREE]).await;
+        let methods = [
+            Method::OperationCancel(v1::OperationCancel::default()),
+            Method::WorkspaceCreate(v1::WorkspaceCreate::default()),
+            Method::WorkspaceCreatePreview(v1::WorkspaceCreatePreview::default()),
+            Method::RefSearch(v1::RefSearch::default()),
+            Method::WorkspaceDeleteCheck(v1::WorkspaceDeleteCheck::default()),
+            Method::WorkspaceDelete(v1::WorkspaceDelete::default()),
+            Method::BranchDelete(v1::BranchDelete::default()),
+            Method::ProjectClone(v1::ProjectClone::default()),
+            Method::ProjectSettingsGet(v1::ProjectSettingsGet::default()),
+            Method::ProjectSettingsSet(v1::ProjectSettingsSet::default()),
+            Method::HookTrust(v1::HookTrust::default()),
+            Method::SetupRun(v1::SetupRun::default()),
+        ];
+        for (id, method) in (33..).zip(methods) {
+            let request = Kind::Request(v1::Request {
+                id,
+                method: Some(method),
+            });
+            write_frame(
+                &mut client,
+                &Envelope {
+                    kind: Some(request),
+                },
+            )
+            .await
+            .unwrap();
+            let want = if id == 33 {
+                "not_found"
+            } else {
+                "unknown_method"
+            };
+            match answer(&mut client, id).await {
+                response::Result::Error(e) => assert_eq!(e.code, want, "requête {id}"),
+                other => panic!("requête {id} : erreur attendue, {other:?}"),
+            }
+        }
+        let status = Kind::Request(v1::Request {
+            id: 99,
+            method: Some(Method::GetStatus(v1::GetStatus {})),
+        });
+        write_frame(&mut client, &Envelope { kind: Some(status) })
+            .await
+            .unwrap();
+        assert!(matches!(
+            answer(&mut client, 99).await,
+            response::Result::Status(_)
+        ));
     }
 
     #[test]

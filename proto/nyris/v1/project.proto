@@ -1,6 +1,8 @@
 syntax = "proto3";
 package nyris.v1;
 
+import "nyris/v1/worktree.proto";
+
 // Projets, groupes et espaces de travail du démon (capacité `project.v1`). Chaînes vides : absent.
 // Erreurs : codes stables (`not_found`, `unknown_project`, `unknown_workspace`, …), message anglais.
 
@@ -12,7 +14,8 @@ message ProjectSnapshot {
   repeated Project projects = 3;
   repeated Workspace workspaces = 4;
   string active_workspace_id = 5;
-  // Opérations en cours : J3c, à partir de 6.
+  // Opérations en cours, et finies en erreur jusqu'à leur fermeture (`project.worktree.v1`).
+  repeated Operation operations = 6;
 }
 message ProjectGroup {
   string id = 1;
@@ -51,6 +54,8 @@ message Checkout {
   repeated string shown_external_paths = 9;
   // Chemin absent du disque.
   bool missing = 10;
+  // Scripts du fichier de ce dépôt toujours approuvés (« Toujours pour ce projet »).
+  bool always_trusted = 11;
 }
 enum WorkspaceVisibility {
   WORKSPACE_VISIBILITY_UNSPECIFIED = 0;
@@ -91,6 +96,9 @@ message Workspace {
   bool prunable = 29;
   WorkspaceVisibility visibility = 30;
   uint32 live_terminals = 31;
+  // Setup de cet espace : `""`, `running`, `succeeded` ou `failed` ; son terminal.
+  string setup_state = 32;
+  string setup_terminal_id = 33;
 }
 message StringList { repeated string items = 1; }
 

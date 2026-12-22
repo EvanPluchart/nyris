@@ -1,0 +1,150 @@
+syntax = "proto3";
+package nyris.v1;
+
+// Worktrees et scripts (capacité `project.worktree.v1`) : opérations longues (création, suppression,
+// clonage), aperçus, réglages et confiance des scripts d'un projet. Fichier feuille, sans import :
+// `daemon.proto` et `project.proto` l'importent tous deux. Chaînes vides : absent.
+
+// Erreur d'une requête ou d'une opération : `code` stable, message anglais. Ici plutôt que dans
+// `daemon.proto` pour éviter un cycle d'import ; même nom complet (`nyris.v1.Error`), même fil.
+message Error { string code = 1; string message = 2; }
+
+// Opération en cours ou finie en erreur (dans `ProjectSnapshot.operations`). `kind` : `create`,
+// `delete` ou `clone`. `retry` : la création à relancer telle quelle.
+message Operation {
+  string op_id = 1;
+  string kind = 2;
+  string project_id = 3;
+  string workspace_id = 4;
+  string label = 5;
+  string phase = 6;
+  optional uint32 percent = 7;
+  string message = 8;
+  Error error = 9;
+  WorkspaceCreate retry = 10;
+}
+message OperationStarted { string op_id = 1; }
+message OperationProgress { string op_id = 1; string phase = 2; optional uint32 percent = 3; string message = 4; }
+message OperationResult {
+  string project_id = 1;
+  string workspace_id = 2;
+  repeated string warnings = 3;
+  bool branch_kept = 4;
+  string saved_branch = 5;
+  string setup_skipped = 6;
+}
+message OperationDone {
+  string op_id = 1;
+  oneof outcome {
+    OperationResult result = 2;
+    Error error = 3;
+  }
+}
+message OperationCancel { string op_id = 1; }
+
+// `setup` : `""` (politique du projet), `run` ou `skip`.
+message WorkspaceCreate {
+  string project_id = 1;
+  string name = 2;
+  string branch = 3;
+  bool existing_branch = 4;
+  string base_ref = 5;
+  string setup = 6;
+  string approved_setup_hash = 7;
+  bool always_trust = 8;
+  string parent_id = 9;
+  string comment = 10;
+}
+message WorkspaceCreatePreview {
+  string project_id = 1;
+  string name = 2;
+  string branch = 3;
+  bool existing_branch = 4;
+  string base_ref = 5;
+}
+// `source` : `""`, `local`, `file` ou `both`.
+message SetupInfo {
+  string source = 1;
+  string file = 2;
+  string script = 3;
+  string hash = 4;
+  bool trusted = 5;
+  string policy = 6;
+  string file_error = 7;
+}
+message CreatePreview {
+  string name = 1;
+  string branch = 2;
+  string path = 3;
+  string base_ref = 4;
+  SetupInfo setup = 5;
+}
+
+message RefSearch { string project_id = 1; string query = 2; }
+message Ref { string name = 1; bool remote = 2; bool is_default = 3; }
+message RefList { repeated Ref refs = 1; }
+
+message WorkspaceDeleteCheck { string workspace_id = 1; }
+// `mode` : `worktree`, `main` ou `folder`.
+message DeleteCheck {
+  string mode = 1;
+  string path = 2;
+  string branch = 3;
+  bool dirty = 4;
+  repeated string dirty_files = 5;
+  uint32 live_terminals = 6;
+  string archive_script = 7;
+  string archive_hash = 8;
+  bool archive_trusted = 9;
+  string archive_file = 10;
+}
+message WorkspaceDelete {
+  string workspace_id = 1;
+  bool force = 2;
+  bool ignore_archive_failure = 3;
+  string approved_archive_hash = 4;
+}
+message BranchDelete { string project_id = 1; string branch = 2; }
+
+// `dry_run` : le plan (`ClonePlan`) seulement.
+message ProjectClone { string url = 1; string parent = 2; string name = 3; bool dry_run = 4; }
+message ClonePlan { string name = 1; string path = 2; }
+
+message ProjectSettingsGet { string project_id = 1; }
+message FileCommand { string name = 1; string command = 2; }
+message ProjectSettings {
+  string base_ref = 1;
+  string detected_base = 2;
+  string local_setup = 3;
+  string local_archive = 4;
+  string setup_run_policy = 5;
+  string command_source = 6;
+  string setup_agent_startup_policy = 7;
+  string file = 8;
+  string file_error = 9;
+  string file_setup = 10;
+  string file_archive = 11;
+  repeated FileCommand commands = 12;
+  string commands_hash = 13;
+  bool commands_trusted = 14;
+  string detected_setup = 15;
+  string detected_setup_source = 16;
+  bool setup_invite_dismissed = 17;
+  bool always_trusted = 18;
+  // Contenu approuvé des commandes du fichier (celui que hache `commands_hash`).
+  string commands_content = 19;
+}
+// `always_trusted` : vrai pose « toujours confiance », faux l'efface.
+message ProjectSettingsSet {
+  string project_id = 1;
+  optional string base_ref = 2;
+  optional string local_setup = 3;
+  optional string local_archive = 4;
+  optional string setup_run_policy = 5;
+  optional string command_source = 6;
+  optional bool setup_invite_dismissed = 7;
+  optional bool always_trusted = 8;
+}
+// `kind` : `setup`, `archive` ou `commands`.
+message HookTrust { string project_id = 1; string file = 2; string kind = 3; string hash = 4; bool always = 5; }
+message SetupRun { string workspace_id = 1; string approved_hash = 2; }

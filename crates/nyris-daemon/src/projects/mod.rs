@@ -7,12 +7,23 @@
 
 pub(crate) mod activity;
 pub(crate) mod add;
+pub(crate) mod bases;
+pub(crate) mod clone;
+pub(crate) mod config;
+pub(crate) mod create;
+pub(crate) mod creatures;
+pub(crate) mod delete;
 pub(crate) mod discovery;
 pub(crate) mod git;
 pub(crate) mod mutate;
+pub(crate) mod naming;
+pub(crate) mod operations;
 pub(crate) mod orca_import;
+pub(crate) mod runner;
+pub(crate) mod shared_files;
 #[cfg(test)]
 pub(crate) mod test_git;
+pub(crate) mod trust;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -45,6 +56,8 @@ pub(crate) struct Projects {
     git: Mutex<HashMap<String, GitFacts>>,
     /// Espace actif de chaque connexion.
     pub(crate) active: Mutex<HashMap<u64, String>>,
+    /// Opérations longues (worktrees).
+    pub(crate) operations: operations::Operations,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -60,6 +73,7 @@ impl Projects {
             revision: AtomicU64::new(0),
             git: Mutex::default(),
             active: Mutex::default(),
+            operations: operations::Operations::default(),
         })
     }
 
@@ -157,6 +171,8 @@ impl Projects {
                     prunable: facts.prunable,
                     visibility: visibility.into(),
                     live_terminals: live.get(&w.id).copied().unwrap_or(0),
+                    setup_state: w.setup_state.clone(),
+                    setup_terminal_id: w.setup_terminal_id.clone().unwrap_or_default(),
                 }
             })
             .collect();
@@ -188,6 +204,7 @@ impl Projects {
                         git_username: c.git_username.clone().unwrap_or_default(),
                         shown_external_paths: json_list(&c.shown_external_paths_json),
                         missing: !Path::new(&c.path).is_dir(),
+                        always_trusted: c.always_trusted_at.is_some(),
                     })
                     .collect(),
             })
@@ -212,6 +229,7 @@ impl Projects {
             projects,
             workspaces,
             active_workspace_id: active.unwrap_or_default(),
+            operations: self.operations.list(),
         })
     }
 }

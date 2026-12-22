@@ -736,13 +736,7 @@ impl SidebarView {
     fn card(&self, ws: &v1::Workspace, depth: usize, p: &Paint, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let checkout = p
-            .snap
-            .projects
-            .iter()
-            .find(|pr| pr.id == ws.project_id)
-            .and_then(|pr| pr.checkouts.iter().find(|c| c.id == ws.checkout_id));
-        let dot = card::dot(ws, checkout);
+        let dot = card::dot(ws);
         let compact = p.state.card_style == CardStyle::Compact;
         let title_tip: SharedString = [label(ws), ws.path.clone(), ws.comment.trim().to_owned()]
             .into_iter()

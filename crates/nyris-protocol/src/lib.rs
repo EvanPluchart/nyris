@@ -35,5 +35,10 @@ pub const CAP_PROJECT: &str = "project.v1";
 /// `ui.sidebar`. Sans elle côté client, le démon ne lui envoie pas leurs `LayoutChanged`.
 pub const CAP_LAYOUT_WORKSPACE: &str = "layout.workspace.v1";
 
+/// Capacité annoncée par le démon (`HelloAck`) et par le client (`Hello`) : worktrees et scripts
+/// (`WorkspaceCreate`…). Sans elle côté client, le démon ne lui envoie pas `OperationProgress` ni
+/// `OperationDone`.
+pub const CAP_WORKTREE: &str = "project.worktree.v1";
+
 /// Taille maximale d'une trame (corps protobuf, préfixe exclu), en octets.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;

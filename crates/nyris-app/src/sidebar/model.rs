@@ -87,6 +87,12 @@ pub(crate) fn supported(conn: &Connection) -> bool {
         && conn.supports(nyris_protocol::CAP_LAYOUT_WORKSPACE)
 }
 
+/// Création, suppression et clonage d'espaces (`CAP_WORKTREE`), en plus de la barre.
+#[allow(dead_code)] // ponytail: appelée par la tâche 10 (C13)
+pub(crate) fn worktree_supported(conn: &Connection) -> bool {
+    supported(conn) && conn.supports(nyris_protocol::CAP_WORKTREE)
+}
+
 impl ProjectsModel {
     pub fn new() -> Self {
         Self {

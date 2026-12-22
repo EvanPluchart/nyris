@@ -3,6 +3,7 @@ package nyris.v1;
 
 import "nyris/v1/project.proto";
 import "nyris/v1/terminal.proto";
+import "nyris/v1/worktree.proto";
 
 message Envelope {
   oneof kind {
@@ -42,7 +43,9 @@ message HelloAck {
   // "layout.named.v1" : dispositions nommées (`LayoutGet.name`…).
   // "project.v1" : projets, groupes et espaces (`ProjectList`…, `ProjectsChanged`).
   // "layout.workspace.v1" : dispositions `ws:<workspace_id>` et `ui.sidebar`.
-  // Les trois dernières sont annoncées aussi par le client dans `Hello` : sans elles, le démon ne lui
+  // "project.worktree.v1" : worktrees et scripts (`WorkspaceCreate`…, `OperationProgress`,
+  // `OperationDone`).
+  // Les quatre dernières sont annoncées aussi par le client dans `Hello` : sans elles, le démon ne lui
   // pousse pas les événements correspondants.
   repeated string capabilities = 4;
 }
@@ -83,6 +86,18 @@ message Request {
     WorkspaceActivate workspace_activate = 30;
     ProjectRefresh project_refresh = 31;
     ImportOrca import_orca = 32;
+    OperationCancel operation_cancel = 33;
+    WorkspaceCreate workspace_create = 34;
+    WorkspaceCreatePreview workspace_create_preview = 35;
+    RefSearch ref_search = 36;
+    WorkspaceDeleteCheck workspace_delete_check = 37;
+    WorkspaceDelete workspace_delete = 38;
+    BranchDelete branch_delete = 39;
+    ProjectClone project_clone = 40;
+    ProjectSettingsGet project_settings_get = 41;
+    ProjectSettingsSet project_settings_set = 42;
+    HookTrust hook_trust = 43;
+    SetupRun setup_run = 44;
   }
 }
 message GetStatus {}
@@ -122,10 +137,16 @@ message Response {
     ProjectSnapshot project_snapshot = 13;
     Created created = 14;
     OrcaImportReport orca_import_report = 15;
+    OperationStarted operation_started = 16;
+    CreatePreview create_preview = 17;
+    RefList ref_list = 18;
+    DeleteCheck delete_check = 19;
+    ClonePlan clone_plan = 20;
+    ProjectSettings project_settings = 21;
   }
 }
 message Empty {}
-message Error { string code = 1; string message = 2; }
+// `Error` : dans `worktree.proto`.
 
 message Status {
   string daemon_version = 1;
@@ -147,6 +168,8 @@ message Event {
     TerminalCommand terminal_command = 7;
     LayoutChanged layout_changed = 8;
     ProjectsChanged projects_changed = 9;
+    OperationProgress operation_progress = 10;
+    OperationDone operation_done = 11;
   }
 }
 message ShuttingDown {}

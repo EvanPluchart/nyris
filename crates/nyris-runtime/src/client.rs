@@ -63,6 +63,15 @@ impl From<FrameError> for ClientError {
     }
 }
 
+/// Réponse à [`Connection::project_clone`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum CloneReply {
+    /// `dry_run` : nom et chemin que prendrait le clone.
+    Plan(v1::ClonePlan),
+    /// Clonage lancé : identifiant de l'opération.
+    Started(String),
+}
+
 /// Pourquoi une connexion s'est fermée, selon [`Connection::closed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClosedReason {
@@ -536,6 +545,151 @@ impl Connection {
         }
     }
 
+    /// Requête de worktrees : démon sans `CAP_WORKTREE` (J3b) → `unknown_method`, rien d'envoyé.
+    async fn worktree_request(&self, method: Method) -> Result<Reply, ClientError> {
+        self.require(nyris_protocol::CAP_WORKTREE)?;
+        self.request(method).await
+    }
+
+    async fn worktree_ok(&self, method: Method) -> Result<(), ClientError> {
+        match self.worktree_request(method).await? {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
+        }
+    }
+
+    /// Opération lancée : son identifiant (son issue arrive par `OperationDone`).
+    async fn worktree_started(&self, method: Method) -> Result<String, ClientError> {
+        match self.worktree_request(method).await? {
+            Reply::OperationStarted(started) => Ok(started.op_id),
+            other => Err(unexpected("OperationStarted", other)),
+        }
+    }
+
+    /// Annule une opération en cours. Les méthodes de worktrees qui suivent échouent toutes en
+    /// `unknown_method`, sans rien envoyer, face à un démon sans `CAP_WORKTREE`.
+    pub async fn operation_cancel(&self, op_id: &str) -> Result<(), ClientError> {
+        let cancel = v1::OperationCancel {
+            op_id: op_id.into(),
+        };
+        self.worktree_ok(Method::OperationCancel(cancel)).await
+    }
+
+    /// Lance la création d'un espace ; rend l'identifiant de l'opération.
+    pub async fn workspace_create(&self, req: v1::WorkspaceCreate) -> Result<String, ClientError> {
+        self.worktree_started(Method::WorkspaceCreate(req)).await
+    }
+
+    /// Nom, branche, chemin, base et setup que prendrait l'espace.
+    pub async fn workspace_create_preview(
+        &self,
+        req: v1::WorkspaceCreatePreview,
+    ) -> Result<v1::CreatePreview, ClientError> {
+        match self
+            .worktree_request(Method::WorkspaceCreatePreview(req))
+            .await?
+        {
+            Reply::CreatePreview(preview) => Ok(preview),
+            other => Err(unexpected("CreatePreview", other)),
+        }
+    }
+
+    /// Références du projet qui correspondent à `query`.
+    pub async fn ref_search(
+        &self,
+        project_id: &str,
+        query: &str,
+    ) -> Result<Vec<v1::Ref>, ClientError> {
+        let search = v1::RefSearch {
+            project_id: project_id.into(),
+            query: query.into(),
+        };
+        match self.worktree_request(Method::RefSearch(search)).await? {
+            Reply::RefList(list) => Ok(list.refs),
+            other => Err(unexpected("RefList", other)),
+        }
+    }
+
+    /// Ce que la suppression de l'espace emporterait.
+    pub async fn workspace_delete_check(
+        &self,
+        workspace_id: &str,
+    ) -> Result<v1::DeleteCheck, ClientError> {
+        let check = v1::WorkspaceDeleteCheck {
+            workspace_id: workspace_id.into(),
+        };
+        match self
+            .worktree_request(Method::WorkspaceDeleteCheck(check))
+            .await?
+        {
+            Reply::DeleteCheck(check) => Ok(check),
+            other => Err(unexpected("DeleteCheck", other)),
+        }
+    }
+
+    /// Lance la suppression d'un espace ; rend l'identifiant de l'opération.
+    pub async fn workspace_delete(&self, req: v1::WorkspaceDelete) -> Result<String, ClientError> {
+        self.worktree_started(Method::WorkspaceDelete(req)).await
+    }
+
+    pub async fn branch_delete(&self, project_id: &str, branch: &str) -> Result<(), ClientError> {
+        let delete = v1::BranchDelete {
+            project_id: project_id.into(),
+            branch: branch.into(),
+        };
+        self.worktree_ok(Method::BranchDelete(delete)).await
+    }
+
+    /// Clone un dépôt en nouveau projet, ou (`dry_run`) rend le plan du clone.
+    pub async fn project_clone(&self, req: v1::ProjectClone) -> Result<CloneReply, ClientError> {
+        match self.worktree_request(Method::ProjectClone(req)).await? {
+            Reply::ClonePlan(plan) => Ok(CloneReply::Plan(plan)),
+            Reply::OperationStarted(started) => Ok(CloneReply::Started(started.op_id)),
+            other => Err(unexpected("ClonePlan ou OperationStarted", other)),
+        }
+    }
+
+    pub async fn project_settings_get(
+        &self,
+        project_id: &str,
+    ) -> Result<v1::ProjectSettings, ClientError> {
+        let get = v1::ProjectSettingsGet {
+            project_id: project_id.into(),
+        };
+        match self
+            .worktree_request(Method::ProjectSettingsGet(get))
+            .await?
+        {
+            Reply::ProjectSettings(settings) => Ok(settings),
+            other => Err(unexpected("ProjectSettings", other)),
+        }
+    }
+
+    pub async fn project_settings_set(
+        &self,
+        req: v1::ProjectSettingsSet,
+    ) -> Result<(), ClientError> {
+        self.worktree_ok(Method::ProjectSettingsSet(req)).await
+    }
+
+    /// Approuve un script du dépôt (son empreinte, ou `always` : tous ceux du projet).
+    pub async fn hook_trust(&self, req: v1::HookTrust) -> Result<(), ClientError> {
+        self.worktree_ok(Method::HookTrust(req)).await
+    }
+
+    /// Relance le setup de l'espace.
+    pub async fn setup_run(
+        &self,
+        workspace_id: &str,
+        approved_hash: &str,
+    ) -> Result<(), ClientError> {
+        let run = v1::SetupRun {
+            workspace_id: workspace_id.into(),
+            approved_hash: approved_hash.into(),
+        };
+        self.worktree_ok(Method::SetupRun(run)).await
+    }
+
     /// Demande l'arrêt et attend que le démon ferme la connexion : il le fait
     /// après avoir libéré son verrou, un démon suivant peut alors démarrer.
     pub async fn shutdown(mut self) -> Result<(), ClientError> {
@@ -750,6 +904,7 @@ async fn handshake(
             nyris_protocol::CAP_LAYOUT_NAMED.into(),
             nyris_protocol::CAP_PROJECT.into(),
             nyris_protocol::CAP_LAYOUT_WORKSPACE.into(),
+            nyris_protocol::CAP_WORKTREE.into(),
         ],
         auth: Some(Auth::LocalToken(token.to_vec())),
     });
@@ -889,4 +1044,64 @@ pub fn spawn_detached(paths: &Paths, bin: &Path) -> io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    /// Démon sans `project.worktree.v1` (J3b) : chaque appel échoue en `unknown_method` sans rien
+    /// envoyer.
+    #[test]
+    fn worktree_calls_need_capability() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(worktree_calls_unsent());
+    }
+
+    async fn worktree_calls_unsent() {
+        let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+        let conn = Connection {
+            ack: v1::HelloAck {
+                capabilities: vec![
+                    nyris_protocol::CAP_PROJECT.into(),
+                    nyris_protocol::CAP_LAYOUT_WORKSPACE.into(),
+                ],
+                ..Default::default()
+            },
+            mux: Mux::start(ours),
+            next_stream: AtomicU64::new(0),
+        };
+        let code = |r: Result<(), ClientError>| match r {
+            Err(ClientError::Daemon(e)) => e.code,
+            other => panic!("unknown_method attendu : {other:?}"),
+        };
+        let codes = [
+            code(conn.operation_cancel("o").await),
+            code(conn.workspace_create(Default::default()).await.map(drop)),
+            code(
+                conn.workspace_create_preview(Default::default())
+                    .await
+                    .map(drop),
+            ),
+            code(conn.ref_search("p", "q").await.map(drop)),
+            code(conn.workspace_delete_check("w").await.map(drop)),
+            code(conn.workspace_delete(Default::default()).await.map(drop)),
+            code(conn.branch_delete("p", "b").await),
+            code(conn.project_clone(Default::default()).await.map(drop)),
+            code(conn.project_settings_get("p").await.map(drop)),
+            code(conn.project_settings_set(Default::default()).await),
+            code(conn.hook_trust(Default::default()).await),
+            code(conn.setup_run("w", "h").await),
+        ];
+        assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
+        drop(conn);
+        let mut sent = Vec::new();
+        daemon.read_to_end(&mut sent).await.unwrap();
+        assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+    }
 }

@@ -29,7 +29,7 @@ mod shell;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -402,6 +402,11 @@ impl Terminals {
     /// Espace du terminal `terminal_id`, `None` hors espace ou s'il est inconnu.
     pub(crate) fn workspace_of(&self, terminal_id: &str) -> Option<String> {
         self.get(terminal_id)?.meta().workspace_id.clone()
+    }
+
+    /// `settings.json` du démon.
+    pub(crate) fn settings_path(&self) -> &Path {
+        &self.settings
     }
 
     /// Diffuse `kind` à toutes les connexions.

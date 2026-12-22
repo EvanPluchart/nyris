@@ -652,6 +652,7 @@ pub(crate) fn fixture() -> v1::ProjectSnapshot {
         projects: projects.into(),
         workspaces,
         active_workspace_id: "w2".into(),
+        operations: Vec::new(),
     }
 }
 
