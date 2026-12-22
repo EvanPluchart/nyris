@@ -43,13 +43,19 @@ async fn register(
         ));
     }
     // Toute la git d'abord : aucune écriture en base ne l'attend.
-    let (root, main) = if as_folder {
+    let (root, main, root_kind) = if as_folder {
         // `components` retire les `.` intérieurs et le slash final.
-        (path.components().collect::<PathBuf>(), None)
+        (path.components().collect::<PathBuf>(), None, "folder")
     } else {
         let root = toplevel(path).await?;
-        let main = worktrees(&root).await?.into_iter().next().map(|e| e.path);
-        (root, main)
+        let first = worktrees(&root).await?.into_iter().next();
+        // Le libellé que la relecture donnerait : `main` seulement pour le checkout principal non nu
+        // (elle ne réécrit jamais `kind`), sinon la racine est un worktree lié.
+        let is_main = first
+            .as_ref()
+            .is_some_and(|e| !e.bare && path_key(&e.path) == path_key(&root));
+        let kind = if is_main { "main" } else { "worktree" };
+        (root, first.map(|e| e.path), kind)
     };
     // Dans l'ordre : chemin donné, racine, checkout principal.
     let keys: Vec<String> = [Some(path), Some(root.as_path()), main.as_deref()]
@@ -92,7 +98,7 @@ async fn register(
                 ..Default::default()
             };
             db.checkout_upsert(&checkout)?;
-            write_root(db, &checkout, if as_folder { "folder" } else { "main" })?;
+            write_root(db, &checkout, root_kind)?;
             Ok((project.id, Some(checkout.id)))
         })
         .map_err(db_err)?;
@@ -182,6 +188,7 @@ pub(crate) async fn create(
     name: &str,
     kind: &str,
 ) -> Result<v1::Created, v1::Error> {
+    let name = name.trim();
     if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
         return Err(err(
             "invalid_name",
@@ -193,7 +200,7 @@ pub(crate) async fn create(
         "folder" => true,
         _ => {
             return Err(err(
-                "invalid_kind",
+                "invalid_argument",
                 format!("unknown project kind {kind:?}"),
             ));
         }
@@ -228,13 +235,22 @@ pub(crate) async fn create(
                 _ => e,
             })?;
     }
-    if !existed {
-        std::fs::create_dir(&target).map_err(|e| {
-            err(
-                "create_failed",
-                format!("cannot create {}: {e}", target.display()),
-            )
-        })?;
+    if !existed && let Err(e) = std::fs::create_dir(&target) {
+        let message = format!("cannot create {}: {e}", target.display());
+        return match e.kind() {
+            // Une création concurrente l'a emporté (Orca, EEXIST) : son projet, s'il est déjà écrit.
+            std::io::ErrorKind::AlreadyExists => {
+                match known(&projects.db(), &[path_key(&target)]).map_err(db_err)? {
+                    Some(id) => Ok(v1::Created {
+                        id,
+                        already_known: true,
+                    }),
+                    None => Err(err("target_not_empty", message)),
+                }
+            }
+            std::io::ErrorKind::NotFound => Err(err("not_found", message)),
+            _ => Err(err("invalid_argument", message)),
+        };
     }
     if !as_folder && let Err(e) = init_repo(&target).await {
         // Rien d'autre que ce qu'on a créé : le dossier, ou seulement `.git`.
@@ -412,7 +428,8 @@ mod tests {
             &repo,
             &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
         );
-        let mut paths = vec![repo.clone(), repo.join(".").join("")];
+        // Le sous-dossier est reconnu par la clé de la racine.
+        let mut paths = vec![repo.clone(), repo.join(".").join(""), mkdir(&repo, "a")];
         #[cfg(unix)]
         {
             let link = dir.path().join("lien");
@@ -430,6 +447,34 @@ mod tests {
         let c = add(&p, &repo, true).await.unwrap();
         assert!(c.already_known && c.id == first.id);
         assert_eq!(project(&p, &first.id).kind, "git");
+    }
+
+    /// Worktree lié d'un dépôt non déclaré : la racine reste le worktree lié (comme Orca), libellée
+    /// `worktree` ; le seul `main` est le vrai checkout principal, écrit par la relecture.
+    #[tokio::test]
+    async fn add_linked_worktree_labels_root_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = setup(dir.path());
+        let repo = repo(dir.path());
+        let wt = dir.path().join("wt");
+        sh_git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+        );
+        let c = add(&p, &wt, false).await.unwrap();
+        let ck = checkout_of(&p, &c.id);
+        assert_eq!(path_key(Path::new(&ck.path)), path_key(&wt));
+        let ws = workspaces_of(&p, &ck.id);
+        let kind_at = |path: &Path| {
+            let w = ws
+                .iter()
+                .find(|w| path_key(Path::new(&w.path)) == path_key(path))
+                .unwrap_or_else(|| panic!("{path:?} absent : {ws:?}"));
+            (w.kind.as_str(), w.origin.as_str())
+        };
+        assert_eq!(ws.len(), 2, "{ws:?}");
+        assert_eq!(kind_at(&wt), ("worktree", "nyris"));
+        assert_eq!(kind_at(&repo), ("main", "external"));
     }
 
     #[tokio::test]
@@ -489,7 +534,7 @@ mod tests {
         assert_eq!(project(&p, &c.id).kind, "folder");
         assert!(!parent.join("dossier/.git").exists());
         let e = create(&p, &parent, "x", "svn").await.unwrap_err();
-        assert_eq!(e.code, "invalid_kind");
+        assert_eq!(e.code, "invalid_argument");
     }
 
     #[tokio::test]
@@ -497,7 +542,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = setup(dir.path());
         let parent = mkdir(dir.path(), "parent");
-        for name in ["", "a/b", r"a\b", ".", ".."] {
+        for name in ["", "  ", "a/b", r"a\b", ".", ".."] {
             let e = create(&p, &parent, name, "").await.unwrap_err();
             assert_eq!(e.code, "invalid_name", "{name:?}");
         }
@@ -523,6 +568,13 @@ mod tests {
         std::fs::write(parent.join("fichier"), "x").unwrap();
         let e = create(&p, &parent, "fichier", "").await.unwrap_err();
         assert_eq!(e.code, "target_not_empty");
+        // Lien pendant : `create_dir` échoue en `AlreadyExists`, sans projet gagnant.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(parent.join("absent"), parent.join("pendant")).unwrap();
+            let e = create(&p, &parent, "pendant", "").await.unwrap_err();
+            assert_eq!(e.code, "target_not_empty");
+        }
         mkdir(&parent, "vide");
         let first = create(&p, &parent, "vide", "").await.unwrap();
         assert!(!first.already_known);
