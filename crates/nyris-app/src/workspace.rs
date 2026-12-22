@@ -70,8 +70,12 @@ fn lock(written: &Written) -> MutexGuard<'_, VecDeque<Pending>> {
 }
 
 pub struct Workspace {
-    /// Disposition tenue (`layout::MAIN`, `layout::FLOATING`) : lue, écrite et suivie sous ce nom.
-    layout: &'static str,
+    /// Disposition tenue (`layout::MAIN`, `layout::FLOATING`, `ws:<id>`) : lue, écrite et suivie
+    /// sous ce nom.
+    layout: SharedString,
+    /// Dossier de l'espace (`ws:<id>`) : celui d'un terminal créé sans panneau actif ; vide pour la
+    /// principale et le flottant.
+    dir: String,
     tree: Option<Node>,
     panes: HashMap<String, Entity<TerminalView>>,
     conn: Option<Arc<Connection>>,
@@ -89,6 +93,9 @@ pub struct Workspace {
     /// Première ouverture faite : un arbre vide montre ensuite l'état vide au lieu d'ouvrir un
     /// terminal.
     launched: bool,
+    /// Le premier chargement donne le focus au panneau actif (lancement de l'app) ; faux pour un
+    /// espace monté sans focus (retour à `main` quand l'espace affiché disparaît).
+    launch_focus: bool,
     subscriptions: HashMap<String, Subscription>,
     /// Panneaux dont le shell est attendu (`wait_started`) sur la connexion actuelle : jamais deux
     /// attentes pour le même.
@@ -111,6 +118,12 @@ pub struct Emptied;
 
 impl EventEmitter<Emptied> for Workspace {}
 
+/// L'espace tenu n'existe plus chez le démon (`unknown_workspace` à la création d'un terminal) : la
+/// coquille revient à la principale.
+pub struct SpaceGone;
+
+impl EventEmitter<SpaceGone> for Workspace {}
+
 impl Default for Workspace {
     fn default() -> Self {
         Self::new()
@@ -120,19 +133,32 @@ impl Default for Workspace {
 impl Workspace {
     /// Disposition principale.
     pub fn new() -> Self {
-        Self::with_layout(layout::MAIN)
+        Self::with_layout(layout::MAIN.into(), String::new())
     }
 
     /// Terminal flottant : ses terminaux sont créés `background` (la principale ne les adopte pas) et
     /// il n'adopte aucun terminal. À n'ouvrir que si le démon annonce `CAP_LAYOUT_NAMED` : un ancien
     /// démon écrirait sa disposition sur la principale.
     pub fn floating() -> Self {
-        Self::with_layout(layout::FLOATING)
+        Self::with_layout(layout::FLOATING.into(), String::new())
     }
 
-    fn with_layout(layout: &'static str) -> Self {
+    /// Espace d'un projet : disposition `layout` (`ws:<id>`), terminaux créés dans cet espace
+    /// (`background` : un client J2 ne les adopte jamais), dans `dir` sans panneau actif.
+    pub fn for_space(layout: SharedString, dir: String) -> Self {
+        Self::with_layout(layout, dir)
+    }
+
+    /// `launch_focus` : son premier chargement prend le focus (oui par défaut).
+    pub fn launch_focus(mut self, focus: bool) -> Self {
+        self.launch_focus = focus;
+        self
+    }
+
+    fn with_layout(layout: SharedString, dir: String) -> Self {
         Self {
             layout,
+            dir,
             tree: None,
             panes: HashMap::new(),
             conn: None,
@@ -141,6 +167,7 @@ impl Workspace {
             version: Arc::default(),
             writer: None,
             launched: false,
+            launch_focus: true,
             subscriptions: HashMap::new(),
             waiting: HashSet::new(),
             probing: HashSet::new(),
@@ -174,6 +201,10 @@ impl Workspace {
 
     pub fn connection(&self) -> Option<Arc<Connection>> {
         self.conn.clone()
+    }
+
+    pub fn layout(&self) -> &SharedString {
+        &self.layout
     }
 
     /// `f` sur la vue du panneau actif ; rien sans panneau.
@@ -254,12 +285,12 @@ impl Workspace {
         self.written = Written::default();
         self.version = Arc::default();
         let (written, version) = (self.written.clone(), self.version.clone());
-        let name = self.layout;
+        let name = self.layout.clone();
         let task = Tokio::spawn(cx, async move {
             while let Some(json) = rx.recv().await {
                 // Lue à l'envoi : la suivante de deux écritures rapides se fonde sur la première.
                 let expected = version.load(Ordering::SeqCst);
-                match writer.layout_set_in(name, &json, Some(expected)).await {
+                match writer.layout_set_in(&name, &json, Some(expected)).await {
                     Ok(written_version) => {
                         version.fetch_max(written_version, Ordering::SeqCst);
                         settle(&written, &json, true);
@@ -365,7 +396,7 @@ impl Workspace {
                 } else {
                     &changed.name
                 };
-                if name != self.layout {
+                if name != self.layout.as_ref() {
                     return None;
                 }
                 if own_echo(&mut lock(&self.written), &changed.tree_json)
@@ -391,7 +422,8 @@ impl Workspace {
     }
 
     /// Nouveau terminal après le panneau actif, le long de `axis` : dossier et taille du panneau
-    /// actif, sinon le dossier personnel et 80 × 24.
+    /// actif, sinon le dossier de l'espace (vide : celui que choisit le démon, le dossier personnel
+    /// pour la principale) et 80 × 24.
     pub fn new_terminal(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.conn.clone() else {
             offline_hint(cx);
@@ -402,14 +434,18 @@ impl Workspace {
                 let view = view.read(cx);
                 (view.cwd.clone().unwrap_or_default(), view.grid_size())
             }
-            None => (String::new(), DEFAULT_SIZE),
+            None => (self.dir.clone(), DEFAULT_SIZE),
         };
         let (cols, rows) = if cols == 0 || rows == 0 {
             DEFAULT_SIZE
         } else {
             (cols, rows)
         };
-        let background = self.layout == layout::FLOATING;
+        let workspace_id = layout::layout_workspace_id(&self.layout)
+            .unwrap_or_default()
+            .to_owned();
+        // Flottant ou espace : jamais adopté par la principale d'un client J2.
+        let background = self.layout == layout::FLOATING || !workspace_id.is_empty();
         self.creating += 1;
         let create = Tokio::spawn(cx, async move {
             conn.terminal_create(v1::TerminalCreate {
@@ -417,12 +453,13 @@ impl Workspace {
                 cols: cols.into(),
                 rows: rows.into(),
                 background,
+                workspace_id,
                 ..Default::default()
             })
             .await
         });
         cx.spawn_in(window, async move |this, cx| {
-            let error = match create.await {
+            let (error, gone) = match create.await {
                 Ok(Ok(id)) => {
                     this.update_in(cx, |ws, window, cx| {
                         ws.creating -= 1;
@@ -431,8 +468,12 @@ impl Workspace {
                     .ok();
                     return;
                 }
-                Ok(Err(e)) => e.to_string(),
-                Err(e) => e.to_string(),
+                Ok(Err(e)) => {
+                    let gone =
+                        matches!(&e, ClientError::Daemon(e) if e.code == "unknown_workspace");
+                    (e.to_string(), gone)
+                }
+                Err(e) => (e.to_string(), false),
             };
             tracing::error!("nouveau terminal : {error}");
             this.update(cx, |ws, cx| {
@@ -441,8 +482,15 @@ impl Workspace {
                 if ws.tree.is_none() && ws.creating == 0 {
                     cx.emit(Emptied);
                 }
+                if gone {
+                    cx.emit(SpaceGone);
+                }
             })
             .ok();
+            // Espace disparu : la coquille revient à la principale, sans toast d'erreur.
+            if gone {
+                return;
+            }
             cx.update(|_, cx| {
                 show_toast(Notification::error(error).title("Terminal non créé"), cx)
             })
@@ -701,11 +749,11 @@ impl Workspace {
         let Some(conn) = self.conn.clone().filter(|_| !self.parked) else {
             return Task::ready(());
         };
-        let name = self.layout;
+        let name = self.layout.clone();
         let fetch = Tokio::spawn(cx, async move {
             let layout = match layout {
                 Some(layout) => layout,
-                None => conn.layout_get_in(name).await?,
+                None => conn.layout_get_in(&name).await?,
             };
             Ok::<_, ClientError>((layout, conn.terminal_list().await?))
         });
@@ -757,7 +805,7 @@ impl Workspace {
         // Sortis avec 0 : leur panneau reste (à sa place, même vue) jusqu'à la réponse du démon, qui
         // l'oublie (le panneau se ferme alors) ou répond qu'un autre client l'a relancé. Code masqué
         // pour `reconcile`, qui sinon retirerait le panneau.
-        let held: Vec<v1::TerminalInfo> = layout::terminals_for(self.layout, list)
+        let held: Vec<v1::TerminalInfo> = layout::terminals_for(&self.layout, list)
             .map(|t| {
                 let mut t = t.clone();
                 if exited_zero(&t) {
@@ -851,7 +899,7 @@ impl Workspace {
             // Au lancement, jamais d'écran vide : un terminal (spec §2, objectif 3), même si les
             // seuls panneaux, sortis avec 0, vont se fermer.
             self.new_terminal(Axis::H, window, cx);
-        } else if focus || in_pane || launching {
+        } else if focus || in_pane || (launching && self.launch_focus) {
             // Premier chargement depuis le lancement, même fait par une reconnexion automatique
             // (connexion du lancement perdue avant) : le panneau actif prend le focus.
             self.focus_active(window, cx);
@@ -1546,9 +1594,13 @@ pub(crate) mod harness {
         /// Arbre de l'app, écrit au démon et sans écriture en route.
         pub(crate) fn settled(&mut self) -> bool {
             let (tree, idle, name) = self.ws().read_with(self.cx, |ws, _| {
-                (ws.tree.clone(), lock(&ws.written).is_empty(), ws.layout)
+                (
+                    ws.tree.clone(),
+                    lock(&ws.written).is_empty(),
+                    ws.layout.clone(),
+                )
             });
-            idle && self.stored(name) == tree
+            idle && self.stored(&name) == tree
         }
 
         pub(crate) fn known(&mut self, id: &str) -> bool {
@@ -2864,6 +2916,244 @@ mod tests {
         assert!(!h.dialog(), "au repos : pas de dialogue");
         assert_eq!(PROBES.with(|n| n.get()), 1, "sondé");
         wait(&mut h, "terminal oublié", |h| !h.known(&a));
+    }
+}
+
+/// Un espace par projet (`ws:<id>`), le dernier rouvert, et le retour à `main` : vraie coquille, vrai
+/// démon, un dépôt ajouté par la connexion du test.
+#[cfg(all(test, unix))]
+mod space_tests {
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    use gpui::TestAppContext;
+
+    use super::harness::{Harness, init, open_shell, wait};
+    use super::*;
+    use crate::shell::Shell;
+    use crate::test_support::git_repo;
+
+    /// Le dépôt `repo` ajouté par la connexion du test : son projet, son espace `main` et le dossier
+    /// de celui-ci.
+    fn add_project(h: &mut Harness, repo: &Path) -> (String, String, String) {
+        let (conn, repo) = (h.conn.clone(), repo.to_str().unwrap().to_owned());
+        h.block(async move {
+            let project = conn.project_add(&repo, false).await.unwrap().id;
+            let snapshot = conn.project_list().await.unwrap();
+            let ws = snapshot
+                .workspaces
+                .iter()
+                .find(|w| w.project_id == project)
+                .unwrap();
+            (project, ws.id.clone(), ws.path.clone())
+        })
+    }
+
+    fn shell(h: &Harness) -> Entity<Shell> {
+        h.shell.clone().unwrap()
+    }
+
+    /// Attend que la coquille connaisse l'espace `id` (instantané relu), puis l'active.
+    fn activate(h: &mut Harness, id: &str) {
+        let shell = shell(h);
+        if !id.is_empty() {
+            wait(h, "espace dans l'instantané", |h| {
+                shell.read_with(h.cx, |s, cx| {
+                    s.projects
+                        .read(cx)
+                        .snapshot()
+                        .is_some_and(|snap| snap.workspaces.iter().any(|w| w.id == id))
+                })
+            });
+        }
+        shell.update_in(h.cx, |s, window, cx| {
+            s.activate_workspace(id, true, window, cx)
+        });
+    }
+
+    fn space(h: &mut Harness) -> String {
+        shell(h).read_with(h.cx, |s, cx| s.current_space(cx))
+    }
+
+    fn ids(h: &mut Harness) -> HashSet<String> {
+        h.list().into_iter().map(|t| t.terminal_id).collect()
+    }
+
+    fn in_space(h: &mut Harness, w: &str) -> HashSet<String> {
+        h.list()
+            .into_iter()
+            .filter(|t| t.workspace_id == w)
+            .map(|t| t.terminal_id)
+            .collect()
+    }
+
+    fn canonical(path: &str) -> std::path::PathBuf {
+        std::fs::canonicalize(path).unwrap()
+    }
+
+    /// Coquille ouverte sur `main`, un panneau écrit ; rend son terminal.
+    fn main_pane(h: &mut Harness) -> String {
+        wait(h, "un panneau", |h| h.panes().len() == 1);
+        let a = h.panes()[0].clone();
+        wait(h, "disposition écrite", |h| h.settled());
+        a
+    }
+
+    /// Activer `W` : un terminal de `W`, dans le dossier du dépôt, rangé sous `ws:W` ; `main` revient
+    /// avec son panneau ; `W` réactivé retrouve le sien, sans en créer.
+    #[gpui::test]
+    fn switching_spaces_keeps_each_layout(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let (mut h, _) = open_shell(cx, daemon, conn);
+        let a = main_pane(&mut h);
+        let (_, w, path) = add_project(&mut h, &repo);
+        activate(&mut h, &w);
+        assert_eq!(space(&mut h), w);
+        wait(&mut h, "un panneau dans W", |h| h.panes().len() == 1);
+        let t = h.panes()[0].clone();
+        wait(&mut h, "focalisé", |h| h.focused(&t));
+        let info = h.list().into_iter().find(|i| i.terminal_id == t).unwrap();
+        assert_eq!(info.workspace_id, w);
+        assert!(info.background, "jamais adopté par un client J2");
+        assert_eq!(canonical(&info.cwd), canonical(&path));
+        assert_eq!(canonical(&path), canonical(repo.to_str().unwrap()));
+        wait(&mut h, "ws:W écrite", |h| h.settled());
+        let layout = layout::workspace_layout(&w);
+        assert_eq!(h.stored(&layout).unwrap().panes(), [t.as_str()]);
+        assert_eq!(h.stored(layout::MAIN).unwrap().panes(), [a.as_str()]);
+        let known = ids(&mut h);
+        activate(&mut h, "");
+        assert_eq!(space(&mut h), "");
+        wait(&mut h, "panneau de main", |h| h.panes() == [a.clone()]);
+        activate(&mut h, &w);
+        wait(&mut h, "panneau de W", |h| h.panes() == [t.clone()]);
+        wait(&mut h, "ws:W écrite", |h| h.settled());
+        assert_eq!(ids(&mut h), known, "aucun terminal créé");
+    }
+
+    /// `W` actif, la fenêtre fermée : une nouvelle coquille rouvre `W`, avec ses panneaux.
+    #[gpui::test]
+    fn relaunch_opens_last_active_workspace(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let (mut h, _) = open_shell(cx, daemon, conn);
+        main_pane(&mut h);
+        let (_, w, _) = add_project(&mut h, &repo);
+        activate(&mut h, &w);
+        wait(&mut h, "un panneau dans W", |h| h.panes().len() == 1);
+        wait(&mut h, "ws:W écrite", |h| h.settled());
+        let panes = h.panes();
+        let conn = h.conn.clone();
+        wait(&mut h, "W actif chez le démon", |h| {
+            let conn = conn.clone();
+            h.block(async move { conn.project_list().await.unwrap().active_workspace_id }) == w
+        });
+        h.cx.update(|window, _| window.remove_window());
+        h.cx.run_until_parked();
+        let Harness { daemon, conn, .. } = h;
+        let (mut h, _) = open_shell(cx, daemon, conn);
+        wait(&mut h, "W rouvert", |h| space(h) == w && h.panes() == panes);
+    }
+
+    /// `W` puis `main` sans attendre : la coquille finit sur `main` et ses panneaux ; `ws:W` ne tient
+    /// que des terminaux de `W`.
+    #[gpui::test]
+    fn rapid_switch_settles_on_last(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let (mut h, _) = open_shell(cx, daemon, conn);
+        let a = main_pane(&mut h);
+        let (_, w, _) = add_project(&mut h, &repo);
+        activate(&mut h, &w);
+        assert_eq!(space(&mut h), w);
+        activate(&mut h, "");
+        assert_eq!(space(&mut h), "");
+        wait(&mut h, "panneaux de main", |h| h.panes() == [a.clone()]);
+        wait(&mut h, "main écrite", |h| h.settled());
+        let conn = h.conn.clone();
+        wait(&mut h, "main active chez le démon", |h| {
+            let conn = conn.clone();
+            h.block(async move { conn.project_list().await.unwrap().active_workspace_id })
+                .is_empty()
+        });
+        assert_eq!(space(&mut h), "");
+        let of_w = in_space(&mut h, &w);
+        if let Some(tree) = h.stored(&layout::workspace_layout(&w)) {
+            assert!(tree.panes().iter().all(|p| of_w.contains(*p)), "{tree:?}");
+        }
+    }
+
+    /// `W` actif, son projet retiré par un autre client : retour à `main`, sans terminal créé dans
+    /// `W`.
+    #[gpui::test]
+    fn removed_active_workspace_falls_back_to_main(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let (mut h, _) = open_shell(cx, daemon, conn);
+        let a = main_pane(&mut h);
+        let (project, w, _) = add_project(&mut h, &repo);
+        activate(&mut h, &w);
+        assert_eq!(space(&mut h), w);
+        wait(&mut h, "un panneau dans W", |h| h.panes().len() == 1);
+        wait(&mut h, "ws:W écrite", |h| h.settled());
+        let before = in_space(&mut h, &w);
+        let conn = h.conn.clone();
+        h.block(async move { conn.project_remove(&project).await.unwrap() });
+        wait(&mut h, "retour à main", |h| {
+            space(h).is_empty() && h.panes() == [a.clone()]
+        });
+        wait(&mut h, "main écrite", |h| h.settled());
+        assert!(in_space(&mut h, &w).is_subset(&before), "rien créé dans W");
+    }
+
+    /// Un terminal créé dans `W` n'apparaît jamais dans `main`, même relue.
+    #[gpui::test]
+    fn main_ignores_workspace_terminals(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let (mut h, _) = open_shell(cx, daemon, conn);
+        let a = main_pane(&mut h);
+        let (_, w, _) = add_project(&mut h, &repo);
+        let conn = h.conn.clone();
+        let (u, x) = h.block(async move {
+            let create = v1::TerminalCreate {
+                workspace_id: w,
+                ..Default::default()
+            };
+            let u = conn.terminal_create(create).await.unwrap();
+            let x = conn.terminal_create(Default::default()).await.unwrap();
+            let tree = layout::parse(&conn.layout_get().await.unwrap().tree_json).unwrap();
+            let tree = layout::to_json(&layout::add_pane(tree, &x));
+            conn.layout_set(&tree, None).await.unwrap();
+            (u, x)
+        });
+        wait(&mut h, "deux panneaux", |h| {
+            h.panes() == [a.clone(), x.clone()]
+        });
+        wait(&mut h, "main écrite", |h| h.settled());
+        assert!(!h.panes().contains(&u));
+        assert!(
+            !h.stored(layout::MAIN)
+                .unwrap()
+                .panes()
+                .contains(&u.as_str())
+        );
     }
 }
 

@@ -119,6 +119,14 @@ impl ProjectsModel {
         &self.active
     }
 
+    /// Espace affiché par la coquille (`""` : hors projet).
+    pub fn set_active(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.active != id {
+            self.active = id.to_owned();
+            cx.notify();
+        }
+    }
+
     fn is_conn(&self, conn: &Arc<Connection>) -> bool {
         self.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn))
     }

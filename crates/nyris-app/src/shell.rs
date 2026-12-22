@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AsyncWindowContext, Context, Div, Entity, FocusHandle, Role, Stateful, Task, WeakEntity,
-    Window, div, prelude::*, px, svg,
+    App, AsyncWindowContext, Context, Div, Entity, FocusHandle, FutureExt as _, Role, Stateful,
+    Subscription, Task, WeakEntity, Window, div, prelude::*, px, svg,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
@@ -19,7 +19,7 @@ use gpui_kit::component::{
 use nyris_protocol::v1;
 use nyris_runtime::Paths;
 use nyris_runtime::client::{ClientError, ClosedReason, Connection};
-use nyris_runtime::layout::Axis;
+use nyris_runtime::layout::{self, Axis};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
@@ -38,9 +38,9 @@ use crate::keymap::shortcut_text;
 use crate::menus::show_toast;
 use crate::palette::open_palette;
 use crate::regions::Region;
-use crate::sidebar::model::ProjectsModel;
+use crate::sidebar::model::{ProjectsModel, ProjectsStatus};
 use crate::terminal::view::offline_hint;
-use crate::workspace::{Emptied, Workspace};
+use crate::workspace::{Emptied, SpaceGone, Workspace};
 
 /// Hauteur de la barre d'état (le terminal flottant ne la couvre jamais).
 pub(crate) const STATUS_BAR_HEIGHT: f32 = 24.;
@@ -54,6 +54,26 @@ const RECONNECT_MAX: Duration = Duration::from_secs(10);
 /// Connexion restée ouverte ce temps : le délai repart de 500 ms. Un démon qui tombe juste après la
 /// poignée de main ne fait pas boucler les essais toutes les 500 ms.
 const RECONNECT_STABLE: Duration = Duration::from_secs(10);
+
+/// Espace branché à la connexion : au premier branchement de la fenêtre, celui que rend le démon
+/// (`offered`), aux suivants l'espace courant ; `main` (`""`) s'il n'existe pas (plus).
+fn space_on_connect(
+    first: bool,
+    current: &str,
+    offered: Option<&str>,
+    exists: impl Fn(&str) -> bool,
+) -> String {
+    let wanted = if first {
+        offered.unwrap_or("")
+    } else {
+        current
+    };
+    if !wanted.is_empty() && exists(wanted) {
+        wanted.to_owned()
+    } else {
+        String::new()
+    }
+}
 
 /// Délai avant le prochain essai de reconnexion, `prev` étant celui du précédent.
 fn next_delay(prev: Option<Duration>) -> Duration {
@@ -116,6 +136,8 @@ pub struct Shell {
     /// Une par région, dans l'ordre de `Region::ALL`.
     regions: [FocusHandle; 3],
     sidebar_open: bool,
+    /// Espace affiché (`main` ou celui d'un projet) ; remplacé par une entité neuve à chaque
+    /// changement d'espace.
     pub(crate) workspace: Entity<Workspace>,
     /// Terminal flottant, par-dessus la zone principale ; caché au lancement.
     pub(crate) floating: Entity<Floating>,
@@ -124,7 +146,14 @@ pub struct Shell {
     was_empty: bool,
     /// Titre posé sur la fenêtre, pour ne le reposer qu'à un changement.
     window_title: String,
-    _observe: [gpui::Subscription; 2],
+    /// La fenêtre s'est déjà branchée au démon : une reconnexion garde l'espace courant.
+    attached: bool,
+    /// Dernière activation envoyée au démon ; la suivante l'attend (ordre gardé).
+    activation: Task<()>,
+    /// Observateur « vide » et abonnement `SpaceGone` de l'espace affiché, refaits à chaque changement.
+    _watch: [Subscription; 2],
+    /// Flottant vidé ; instantané relu.
+    _observe: [Subscription; 2],
 }
 
 impl Shell {
@@ -145,28 +174,27 @@ impl Shell {
         window.on_next_frame(move |_, cx| cx.notify(this));
         let workspace = cx.new(|_| Workspace::new());
         let floating = cx.new(Floating::new);
-        // Dernier panneau fermé : le focus, qui y était, revient à la racine (où vivent les
-        // raccourcis), sauf s'il est ailleurs (barre de gauche, barre d'état, dialogue, terminal
-        // flottant).
-        let observe = cx.observe_in(&workspace, window, |shell, ws, window, cx| {
-            let empty = ws.read(cx).is_empty();
-            let elsewhere = window.has_active_dialog(cx)
-                || shell.floating.read(cx).contains_focus(window, cx)
-                || [Region::Sidebar, Region::StatusBar]
-                    .into_iter()
-                    .any(|r| shell.region(r).contains_focused(window, cx));
-            if empty && !shell.was_empty && !elsewhere {
-                window.focus(&shell.focus_handle, cx);
-            }
-            shell.was_empty = empty;
-            cx.notify();
-        });
+        let projects = cx.new(|_| ProjectsModel::new());
         // Dernier panneau du flottant fermé : il se cache.
         let emptied = cx.subscribe_in(
             &floating.read(cx).workspace.clone(),
             window,
             |shell, _, _: &Emptied, window, cx| shell.hide_floating(window, cx),
         );
+        // Instantané relu sans l'espace affiché (projet retiré, espace oublié) : retour à `main`.
+        let gone = cx.observe_in(&projects, window, |shell, projects, window, cx| {
+            let current = shell.current_space(cx);
+            let projects = projects.read(cx);
+            let gone = !current.is_empty()
+                && projects.status() == ProjectsStatus::Ready
+                && projects
+                    .snapshot()
+                    .is_some_and(|s| !s.workspaces.iter().any(|w| w.id == current));
+            if gone {
+                shell.activate_workspace("", false, window, cx);
+            }
+        });
+        let watch = Self::watch(&workspace, window, cx);
         Self {
             paths,
             daemon: DaemonState::Connecting,
@@ -180,11 +208,142 @@ impl Shell {
             sidebar_open: true,
             workspace,
             floating,
-            projects: cx.new(|_| ProjectsModel::new()),
+            projects,
             was_empty: true,
             window_title: String::new(),
-            _observe: [observe, emptied],
+            attached: false,
+            activation: Task::ready(()),
+            _watch: watch,
+            _observe: [emptied, gone],
         }
+    }
+
+    /// Abonnements à l'espace affiché `ws`. Dernier panneau fermé : le focus, qui y était, revient à
+    /// la racine (où vivent les raccourcis), sauf s'il est ailleurs (barre de gauche, barre d'état,
+    /// dialogue, terminal flottant). Espace disparu chez le démon : retour à `main`.
+    fn watch(
+        ws: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 2] {
+        let observe = cx.observe_in(ws, window, |shell, ws, window, cx| {
+            let empty = ws.read(cx).is_empty();
+            let elsewhere = window.has_active_dialog(cx)
+                || shell.floating.read(cx).contains_focus(window, cx)
+                || [Region::Sidebar, Region::StatusBar]
+                    .into_iter()
+                    .any(|r| shell.region(r).contains_focused(window, cx));
+            if empty && !shell.was_empty && !elsewhere {
+                window.focus(&shell.focus_handle, cx);
+            }
+            shell.was_empty = empty;
+            cx.notify();
+        });
+        let gone = cx.subscribe_in(ws, window, |shell, _, _: &SpaceGone, window, cx| {
+            shell.activate_workspace("", false, window, cx)
+        });
+        [observe, gone]
+    }
+
+    /// Espace affiché : `""` pour `main`, sinon l'identifiant de l'espace du projet.
+    pub(crate) fn current_space(&self, cx: &App) -> String {
+        layout::layout_workspace_id(self.workspace.read(cx).layout())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Affiche l'espace `id` (`""` : `main`) ; inconnu de l'instantané : rien. Déjà affiché : le
+    /// focus seulement. Sinon une entité neuve remplace l'affichée, se connecte, et le démon retient
+    /// l'espace comme dernier actif. `focus` : le panneau actif le prend, ou le flottant s'il est
+    /// montré.
+    pub fn activate_workspace(
+        &mut self,
+        id: &str,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if id == self.current_space(cx) {
+            if focus {
+                self.focus_main(window, cx);
+            }
+            return;
+        }
+        // Jamais sous le flottant montré : c'est lui qui prend le focus.
+        let shown = self.floating.read(cx).visible;
+        let conn = self.workspace.read(cx).connection();
+        if !self.mount(id, focus && !shown, window, cx) {
+            return;
+        }
+        if focus && shown {
+            self.focus_main(window, cx);
+        }
+        if let Some(conn) = conn {
+            self.workspace
+                .update(cx, |ws, cx| {
+                    ws.connected(conn.clone(), focus && !shown, window, cx)
+                })
+                .detach();
+            self.tell_daemon(conn, id, cx);
+        }
+        self.projects.update(cx, |m, cx| m.set_active(id, cx));
+    }
+
+    /// Monte l'espace `id` (pas encore connecté) à la place de l'affiché, lâché avec ses vues, son
+    /// écrivain et ses chargements ; faux si l'instantané ne le connaît pas. Son premier chargement
+    /// prend le focus si `focus`, ou si le focus était dans l'espace quitté (il partirait avec ses
+    /// vues).
+    fn mount(
+        &mut self,
+        id: &str,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ws = if id.is_empty() {
+            Workspace::new()
+        } else {
+            let path = self
+                .projects
+                .read(cx)
+                .snapshot()
+                .and_then(|s| s.workspaces.iter().find(|w| w.id == id))
+                .map(|w| w.path.clone());
+            let Some(path) = path else {
+                return false;
+            };
+            Workspace::for_space(layout::workspace_layout(id).into(), path)
+        };
+        let focus = focus || self.region(Region::Main).contains_focused(window, cx);
+        // ponytail: chaque changement d'espace relit la disposition et rattache les flux de ses
+        // terminaux ; un cache d'entités par espace si ce coût se voit.
+        self.workspace = cx.new(|_| ws.launch_focus(focus));
+        self._watch = Self::watch(&self.workspace, window, cx);
+        // L'entité neuve est vide jusqu'à son chargement : ce n'est pas « dernier panneau fermé ».
+        self.was_empty = true;
+        cx.notify();
+        true
+    }
+
+    /// Le démon retient `id` comme dernier espace actif ; chaque activation attend la précédente, le
+    /// démon les reçoit dans l'ordre. Démon sans projets : rien.
+    fn tell_daemon(&mut self, conn: Arc<Connection>, id: &str, cx: &mut Context<Self>) {
+        if !conn.supports(nyris_protocol::CAP_PROJECT) {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.activation, Task::ready(()));
+        let id = id.to_owned();
+        self.activation = cx.spawn(async move |_, cx| {
+            previous.await;
+            let activate = Tokio::spawn(cx, async move { conn.workspace_activate(&id).await });
+            let error = match activate.await {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            tracing::error!("espace non activé : {error}");
+            cx.update(|cx| show_toast(Notification::error(error).title("Espace non activé"), cx));
+        });
     }
 
     pub(crate) fn floating_ws(&self, cx: &App) -> Entity<Workspace> {
@@ -499,26 +658,70 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Vec<Task<()>> {
         let shown = self.floating.read(cx).visible;
-        let projects = self
-            .projects
-            .update(cx, |m, cx| m.connected(conn.clone(), cx));
-        let mut loads = vec![
-            self.workspace.update(cx, |ws, cx| {
-                ws.connected(conn.clone(), focus && !shown, window, cx)
-            }),
-            cx.spawn(async move |_, _| {
-                projects.await;
-            }),
-        ];
+        let mut loads = Vec::new();
         let floating = self.floating_ws(cx);
         if conn.supports(nyris_protocol::CAP_LAYOUT_NAMED) {
-            loads
-                .push(floating.update(cx, |ws, cx| ws.connected(conn, focus && shown, window, cx)));
+            loads.push(floating.update(cx, |ws, cx| {
+                ws.connected(conn.clone(), focus && shown, window, cx)
+            }));
         } else {
             self.hide_floating(window, cx);
             floating.update(cx, |ws, cx| ws.disconnected(cx));
         }
+        // Projets relus d'abord (5 s au plus), pour savoir quel espace brancher. Leur relecture
+        // continue au-delà : seule l'attente s'arrête.
+        let projects = self
+            .projects
+            .update(cx, |m, cx| m.connected(conn.clone(), cx));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        cx.spawn(async move |_, _| {
+            let _ = tx.send(projects.await);
+        })
+        .detach();
+        let executor = cx.background_executor().clone();
+        loads.push(cx.spawn_in(window, async move |this, cx| {
+            let offered = match rx.with_timeout(REQUEST_TIMEOUT, &executor).await {
+                Ok(offered) => offered.ok().flatten(),
+                Err(_) => {
+                    tracing::warn!("projets non relus après {} s", REQUEST_TIMEOUT.as_secs());
+                    None
+                }
+            };
+            let Ok(load) = this.update_in(cx, |shell, window, cx| {
+                shell.attach(conn, offered.as_deref(), focus && !shown, window, cx)
+            }) else {
+                return;
+            };
+            load.await;
+        }));
         loads
+    }
+
+    /// Branche l'espace choisi par `space_on_connect` (monté s'il change) sur `conn` ; le démon le
+    /// retient comme dernier actif. Rend son chargement.
+    fn attach(
+        &mut self,
+        conn: Arc<Connection>,
+        offered: Option<&str>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let first = !std::mem::replace(&mut self.attached, true);
+        let current = self.current_space(cx);
+        let snapshot = self.projects.read(cx).snapshot();
+        let exists = |id: &str| snapshot.is_some_and(|s| s.workspaces.iter().any(|w| w.id == id));
+        let space = space_on_connect(first, &current, offered, exists);
+        // Premier branchement : c'est le lancement, dont le premier chargement prend le focus.
+        if space != current {
+            self.mount(&space, first || focus, window, cx);
+        }
+        let load = self
+            .workspace
+            .update(cx, |ws, cx| ws.connected(conn.clone(), focus, window, cx));
+        self.tell_daemon(conn, &space, cx);
+        self.projects.update(cx, |m, cx| m.set_active(&space, cx));
+        load
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2140,6 +2343,19 @@ mod tests {
 #[cfg(test)]
 mod reconnect_tests {
     use super::*;
+
+    /// Au premier branchement, l'espace rendu par le démon s'il existe ; ensuite, l'espace courant
+    /// s'il existe encore ; sinon `main`.
+    #[test]
+    fn space_on_connect_rules() {
+        let exists = |id: &str| ["w", "v"].contains(&id);
+        assert_eq!(space_on_connect(true, "", Some("w"), exists), "w");
+        assert_eq!(space_on_connect(true, "", None, exists), "");
+        assert_eq!(space_on_connect(true, "", Some("x"), exists), "");
+        assert_eq!(space_on_connect(false, "w", Some("v"), exists), "w");
+        assert_eq!(space_on_connect(false, "", Some("v"), exists), "");
+        assert_eq!(space_on_connect(false, "x", Some("w"), exists), "");
+    }
 
     #[test]
     fn reconnect_delay_doubles_to_ten_seconds() {
