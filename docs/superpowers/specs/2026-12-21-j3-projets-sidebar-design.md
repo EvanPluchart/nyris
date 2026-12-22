@@ -589,3 +589,10 @@ Chaque décision porte son coût si elle est fausse.
 20. **Import relançable en ajout seul** : Nyris fait foi sur tout ce qu'il connaît déjà ; provenance `orca_id` et
     `imported_at` dans `0006`. Décision prise après le contrôle du constructeur. *Coût* : un renommage fait dans
     Orca après l'import ne passe pas dans Nyris ; une fusion champ par champ demanderait une seconde migration.
+
+## Errata (pré-vol de J3b, 2026-12-22)
+
+- §5.9, tri manuel : les égalités se départagent par libellé puis identifiant, comme le code d'Orca, pas par activité. Une barre triée à la main ne doit pas bouger pendant qu'on travaille.
+- §5.9, « Épinglés » : une seule section globale en tête de la barre, pas une par projet. C'est le comportement des goldens d'Orca, et §5.11 ne prévoit qu'une cible de dépôt.
+- §5.5, « Hors projet » : la ligne s'affiche aussi quand `main` est l'espace actif, même sans terminal. Sinon, il n'y aurait ni surlignage ni cible pour ⌘1.
+- §5.9, fond de la barre : c'est le jeton `sidebar` du thème (`#121316` en sombre), pas `#0e0f11`, qui est déjà la couleur de la zone principale.
