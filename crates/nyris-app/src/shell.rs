@@ -170,9 +170,13 @@ pub struct Shell {
     activation: Task<()>,
     /// Observateur « vide » et abonnement `SpaceGone` de l'espace affiché, refaits à chaque changement.
     _watch: [Subscription; 2],
-    /// Flottant vidé ; instantané relu ; espace choisi dans la barre.
-    _observe: [Subscription; 3],
+    /// Flottant vidé ; instantané relu ; espace choisi dans la barre ; focus perdu.
+    _observe: [Subscription; 4],
 }
+
+/// Attente avant de rattraper un focus perdu : un dialogue qui se ferme le rend lui-même à la fin de
+/// sa transition (250 ms).
+const FOCUS_LOST: Duration = Duration::from_millis(300);
 
 impl Shell {
     pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -237,6 +241,7 @@ impl Shell {
                 SidebarEvent::Pending(action) => pending::run(shell, action.clone(), window, cx),
             },
         );
+        let lost = cx.on_focus_lost(window, Self::focus_lost);
         let watch = Self::watch(&workspace, window, cx);
         Self {
             paths,
@@ -261,7 +266,7 @@ impl Shell {
             attached: false,
             activation: Task::ready(()),
             _watch: watch,
-            _observe: [emptied, gone, activate],
+            _observe: [emptied, gone, activate, lost],
         }
     }
 
@@ -534,6 +539,30 @@ impl Shell {
         {
             window.focus(self.region(Region::Main), cx);
         }
+    }
+
+    /// L'élément qui avait le focus a quitté la fenêtre : la zone principale le prend, si rien ne l'a
+    /// pris entre-temps. Cas type : l'espace affiché a changé sous un dialogue, qui n'a plus à qui
+    /// rendre le focus en se fermant.
+    fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Le nouveau focus, s'il y en a un, est hors de l'arbre.
+        let stray = window.focused(cx);
+        cx.spawn_in(window, async move |shell, cx| {
+            cx.background_executor().timer(FOCUS_LOST).await;
+            shell
+                .update_in(cx, |shell, window, cx| {
+                    let now = window.focused(cx);
+                    let lost = now.is_none() || now == stray;
+                    if lost
+                        && !window.has_active_dialog(cx)
+                        && !shell.focus_handle.contains_focused(window, cx)
+                    {
+                        shell.focus_main(window, cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
     }
 
     /// Lignes de la barre pour une commande de navigation ; démon sans projets : l'avis, rien.
@@ -2775,6 +2804,44 @@ pub(crate) mod tests {
             assert!(!window.has_active_dialog(cx), "pas de confirmation");
             assert_eq!(window.notifications(cx).len(), 1, "refus local");
         });
+    }
+
+    /// L'espace affiché change sous un dialogue : le panneau à qui le dialogue rendrait le focus n'est
+    /// plus là. Fermé, la zone principale le prend ; un dialogue ouvert entre-temps le garde.
+    #[gpui::test]
+    fn lost_focus_returns_to_main(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        let open = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.open_alert_dialog(cx, |a, _, _| a.title("?")));
+            frame(cx);
+        };
+        let settle = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(FOCUS_LOST);
+            frame(cx);
+        };
+        let (pane, _ends) = offline_pane(&shell, &[], cx);
+        drop(pane);
+        open(cx);
+        shell.update_in(cx, |s, window, cx| {
+            s.activate_workspace("api", false, window, cx)
+        });
+        frame(cx);
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        settle(cx);
+        assert_eq!(focused_region(&shell, cx), Some(Region::Main));
+
+        open(cx);
+        shell.update_in(cx, |s, window, cx| {
+            s.activate_workspace("w2", false, window, cx)
+        });
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        open(cx);
+        settle(cx);
+        assert_eq!(focused_region(&shell, cx), None, "au dialogue");
+        assert!(cx.update(|window, cx| window.focused(cx).is_some()));
     }
 
     /// « Oublier » hors du menu (palette) suit la règle du menu : un worktree vivant ne s'oublie

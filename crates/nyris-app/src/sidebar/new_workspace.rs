@@ -329,7 +329,6 @@ pub(crate) fn show(
     let opened = view.clone();
     let id = window.open_dialog(cx, move |dialog, _, cx| {
         let busy = view.read(cx).busy;
-        let footer = view.read(cx).keys[1].clone();
         let (submit, cancel, closed) = (view.clone(), view.clone(), view.clone());
         dialog
             .title("Nouvel espace")
@@ -340,32 +339,35 @@ pub(crate) fn show(
             .on_ok(|_, _, _| false)
             .on_close(move |_, _, cx| closed.update(cx, |v, _| v.closed = true))
             .footer(
-                div().track_focus(&footer).child(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("new-workspace-cancel")
-                                .label("Annuler")
-                                .debug_selector(|| "new-workspace-cancel".into())
-                                .on_click(move |_, window, cx| {
-                                    // `close_dialog` n'appelle pas `on_close`.
-                                    cancel.update(cx, |v, _| v.closed = true);
-                                    window.close_dialog(cx)
-                                }),
-                        )
-                        .child(
-                            Button::new("new-workspace-create")
-                                .label("Créer")
-                                .primary()
-                                .loading(busy)
-                                .debug_selector(|| "new-workspace-create".into())
-                                .on_click(move |_, window, cx| {
-                                    submit.update(cx, |v, cx| v.submit(window, cx))
-                                }),
-                        ),
-                ),
+                DialogFooter::new()
+                    .child(
+                        Button::new("new-workspace-cancel")
+                            .label("Annuler")
+                            .debug_selector(|| "new-workspace-cancel".into())
+                            .on_click(move |_, window, cx| {
+                                // `close_dialog` n'appelle pas `on_close`.
+                                cancel.update(cx, |v, _| v.closed = true);
+                                window.close_dialog(cx)
+                            }),
+                    )
+                    .child(
+                        Button::new("new-workspace-create")
+                            .label("Créer")
+                            .primary()
+                            .loading(busy)
+                            .debug_selector(|| "new-workspace-create".into())
+                            .on_click(move |_, window, cx| {
+                                submit.update(cx, |v, cx| v.submit(window, cx))
+                            }),
+                    ),
             )
     });
-    opened.update(cx, |v, _| v.dialog = Some(id));
+    // `open_dialog` vient de donner le focus au conteneur du dialogue.
+    let container = window.focused(cx);
+    opened.update(cx, |v, _| {
+        v.dialog = Some(id);
+        v.container = container;
+    });
 }
 
 /// Bouton « + » de l'en-tête « PROJETS » (C28 : un appel depuis la vue).
@@ -430,8 +432,8 @@ pub(crate) struct NewWorkspace {
     told: String,
     /// Prochaine image : focus au champ de l'onglet montré (absent de l'arbre avant elle).
     focus_field: bool,
-    /// Contenu et pied du dialogue, pour savoir si le focus y est.
-    keys: [FocusHandle; 2],
+    /// Conteneur du dialogue (barre de titre, contenu et pied), pour savoir si le focus y est.
+    container: Option<FocusHandle>,
     reload: Task<()>,
     search: Task<()>,
     _subs: Vec<Subscription>,
@@ -514,7 +516,6 @@ impl NewWorkspace {
             })
             .ok();
         }));
-        let keys = [cx.focus_handle(), cx.focus_handle()];
         let mut view = Self {
             conn,
             launch,
@@ -545,7 +546,7 @@ impl NewWorkspace {
             closed: false,
             told: String::new(),
             focus_field: true,
-            keys,
+            container: None,
             reload: Task::ready(()),
             search: Task::ready(()),
             _subs: subs,
@@ -557,11 +558,10 @@ impl NewWorkspace {
         view
     }
 
-    /// Le focus est dans ce dialogue (contenu, pied, ou conteneur), pas dans un autre posé dessus.
+    /// Le focus est dans ce dialogue, pas dans un autre posé dessus.
     fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        window.focused(cx).is_some_and(|f| {
-            f.contains(&self.keys[0], window) || self.keys.iter().any(|k| k.contains(&f, window))
-        })
+        let container = self.container.as_ref();
+        container.is_some_and(|c| c.contains_focused(window, cx))
     }
 
     /// Requête que « Créer » envoie, d'après le formulaire (pure) ; « Nom » vide : le nom proposé.
@@ -891,6 +891,9 @@ impl NewWorkspace {
                 }
                 self.end_search();
                 self.proposed.clear();
+                // Dossier et branche de l'espace qu'on vient de créer ; le setup vaut toujours.
+                self.preview.path.clear();
+                self.preview.branch.clear();
                 self.show_hints(window, cx);
                 self.focus_field = true;
                 self.reload(false, window, cx);
@@ -1041,7 +1044,6 @@ impl Render for NewWorkspace {
         // Contexte à lui (C7) : les touches de la barre ne visent jamais ces champs.
         v_flex()
             .key_context("ProjectDialog")
-            .track_focus(&self.keys[0])
             .gap_2()
             .child(label("Projet"))
             .child(
@@ -1756,6 +1758,61 @@ pub(crate) mod tests {
         cx.simulate_keystrokes("b");
         frame(cx);
         assert_eq!(view.read_with(cx, |v, _| v.request().branch), "b");
+    }
+
+    /// « Créer d'autres » : ni dossier ni branche de l'espace qu'on vient de créer, même si l'aperçu
+    /// suivant est refusé ; le setup du projet reste connu.
+    #[gpui::test]
+    fn create_more_forgets_old_preview(cx: &mut TestAppContext) {
+        let created = std::sync::atomic::AtomicBool::new(false);
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, move |m| match m {
+            Method::WorkspaceCreatePreview(_)
+                if created.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                Some(Reply::Error(refusal("git_timeout")))
+            }
+            Method::WorkspaceCreate(_) => {
+                created.store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(Reply::OperationStarted(v1::OperationStarted {
+                    op_id: "op-new".into(),
+                }))
+            }
+            _ => None,
+        });
+        let (_shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_by_keys(cx);
+        create_more(cx, &view);
+        // Aperçu du nom tapé encore en route à l'envoi : il ne revient pas après.
+        cx.simulate_keystrokes("a");
+        debounce(cx);
+        cx.simulate_keystrokes(submit_keys());
+        wait_for(cx, "aperçu suivant refusé", |cx| {
+            view.read_with(cx, |v, _| v.preview_error.is_some())
+        });
+        round_trip(cx, &conn, &asked);
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.preview.path, "", "« Dossier »");
+            let hint = v.branch.read(cx).presentation().placeholder().to_string();
+            assert_eq!(hint, "", "branche");
+            assert!(v.preview.setup.is_some(), "même projet");
+        });
+    }
+
+    /// ⌘Entrée depuis chaque arrêt de Tab du dialogue, ✕ de la barre de titre compris.
+    #[gpui::test]
+    fn cmd_enter_from_every_tab_stop(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (view, sent) = opened(cx, preview());
+        create_more(cx, &view);
+        for tabs in 0..14 {
+            for _ in 0..tabs {
+                cx.simulate_keystrokes("tab");
+            }
+            // « Créer d'autres » rend ensuite le focus à « Nom ».
+            cx.simulate_keystrokes(submit_keys());
+            frame(cx);
+            assert_eq!(sent.borrow().len(), tabs + 1, "{tabs} Tab depuis « Nom »");
+        }
     }
 
     /// Politique `ask` : la case est montrée sans ouvrir « Avancé » ; sinon elle y reste.

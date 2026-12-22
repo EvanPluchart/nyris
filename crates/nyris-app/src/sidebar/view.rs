@@ -111,11 +111,13 @@ impl SidebarView {
             if key != v.selected {
                 v.select(key, &new, cx);
             }
-            // Ligne du menu ou du champ partie (espace oublié, projet retiré) : fermés.
-            if v.menu
-                .as_ref()
-                .is_some_and(|m| nav::index(&new, &m.key).is_none())
-            {
+            // Ligne du menu ou du champ partie (espace oublié, projet retiré) : fermés. Le menu d'une
+            // ligne en attente aussi quand ses boutons changent (l'opération échoue).
+            let snap = v.model.read(cx).snapshot();
+            if v.menu.as_ref().is_some_and(|m| {
+                nav::index(&new, &m.key).is_none()
+                    || m.key.starts_with("op:") && m.items != pending::menu_items(&m.key, snap)
+            }) {
                 v.close_menu(window, cx);
             }
             if v.editing
@@ -2250,6 +2252,31 @@ mod tests {
         s.keys("shift-f10");
         assert_eq!(menu_at(&mut s), Some(0));
         s.model.update(s.cx, |m, cx| m.set_snapshot(fixture(), cx));
+        s.frame();
+        assert!(s.cx.debug_bounds("sidebar-menu").is_none());
+        assert!(list_focused(&mut s), "focus rendu à la liste");
+    }
+
+    /// Opération qui échoue, son menu ouvert : « Annuler » n'y vaut plus, le menu se ferme et la
+    /// liste reprend le focus. Une progression, elle, le laisse ouvert.
+    #[gpui::test]
+    fn pending_menu_closes_when_its_buttons_change(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.model
+            .update(s.cx, |m, cx| m.set_snapshot(with_operations(), cx));
+        s.frame();
+        s.focus_list();
+        let view = s.view.clone();
+        view.update_in(s.cx, |v, window, cx| v.open_menu("op:a".into(), window, cx));
+        s.frame();
+        let mut snap = with_operations();
+        snap.operations[0].percent = Some(80);
+        s.model
+            .update(s.cx, |m, cx| m.set_snapshot(snap.clone(), cx));
+        s.frame();
+        assert_eq!(menu_at(&mut s), Some(0), "progression");
+        snap.operations[0].error = Some(v1::Error::default());
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
         s.frame();
         assert!(s.cx.debug_bounds("sidebar-menu").is_none());
         assert!(list_focused(&mut s), "focus rendu à la liste");
