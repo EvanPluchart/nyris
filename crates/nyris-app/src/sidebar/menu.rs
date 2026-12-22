@@ -19,6 +19,7 @@ use nyris_runtime::client::ClientError;
 
 use super::pending::deletion;
 use super::plan::label;
+use super::trust::enter_presses_the_button;
 use super::{call, error_text, project_conn, root_workspace};
 use crate::commands as cmd;
 use crate::menus::show_toast;
@@ -402,7 +403,8 @@ fn hidden(project_id: String, hidden: bool) -> v1::ProjectUpdate {
     }
 }
 
-/// Dialogue de confirmation : « Annuler » (Échap) ou `ok` (Entrée), qui lance `run`.
+/// Dialogue de confirmation : « Annuler » (Échap), focalisé à l'ouverture, ou `ok`, qui lance
+/// `run`. Entrée presse le bouton focalisé.
 pub(crate) fn confirm(
     window: &mut Window,
     cx: &mut App,
@@ -413,7 +415,7 @@ pub(crate) fn confirm(
 ) {
     let run = Arc::new(run);
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let (button, enter) = (run.clone(), run.clone());
+        let run = run.clone();
         let alert = alert.title(title.clone()).keyboard(true);
         let alert = match &description {
             Some(d) => alert.description(d.clone()),
@@ -435,14 +437,11 @@ pub(crate) fn confirm(
                             .debug_selector(|| "sidebar-confirm-ok".into())
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
-                                button(cx);
+                                run(cx);
                             }),
                     ),
             )
-            .on_ok(move |_, _, cx| {
-                enter(cx);
-                true
-            })
+            .on_ok(enter_presses_the_button)
     });
 }
 

@@ -1,16 +1,18 @@
 //! « Supprimer l'espace » (spec J3 §5.7) : l'état lu par le démon (`DeleteCheck`), sa confirmation,
 //! puis l'issue de l'opération (archive en échec, branche gardée, commits sauvés). Rien n'est forcé
-//! que l'utilisateur n'ait vu : `force` part seulement si l'état montré était sale, et l'archive
-//! seulement avec l'empreinte du script montré.
+//! que l'utilisateur n'ait vu : `force` part seulement si l'état montré était sale et l'est resté à
+//! l'identique, et l'archive seulement avec l'empreinte du script montré.
 //!
 //! Enchaînement (checkout principal et dossier à part, vérification, confirmation passée si le
 //! réglage le dit et que rien n'est perdu) d'après Orca (MIT, « Copyright (c) 2026 Lovecast Inc. ») :
 //! `src/renderer/src/components/sidebar/workspace-actions/deletion/delete-worktree-flow.ts`.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, Context, Task, WeakEntity, Window, div, prelude::*, px,
+    AnyWindowHandle, App, AppContext, Context, FocusHandle, Task, WeakEntity, Window, div,
+    prelude::*, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -22,10 +24,11 @@ use nyris_protocol::v1::operation_done::Outcome;
 use nyris_runtime::client::{ClientError, Connection};
 use serde_json::{Map, Value};
 
+use super::model::{self, ProjectsModel};
 use super::operations::{self, Claim};
 use super::pending::deletion;
 use super::trust::{self, Script, TrustChoice, enter_presses_the_button, visible};
-use super::{call, error_text, menu, model, plan, project_conn};
+use super::{call, error_text, menu, plan, project_conn};
 use crate::menus::{AppSettings, save_settings, show_toast};
 use crate::settings::Settings;
 use crate::shell::Shell;
@@ -33,12 +36,57 @@ use crate::shell::Shell;
 /// Fichiers modifiés que le démon liste, au plus.
 const FILES: usize = 50;
 
+/// « Forcer » n'obéit qu'une fois affiché depuis ce délai : une frappe ou un clic parti avant le
+/// visait encore autre chose.
+const ARMING: Duration = Duration::from_millis(500);
+
 /// Espace à supprimer, et de quoi le demander.
 #[derive(Clone)]
 struct Target {
     shell: WeakEntity<Shell>,
+    projects: WeakEntity<ProjectsModel>,
     conn: Arc<Connection>,
     ws: v1::Workspace,
+}
+
+impl Target {
+    /// Suppression demandée ; `over` à son issue, ou si elle ne part pas.
+    fn asked(&self, cx: &mut App) {
+        let (id, now) = (&self.ws.id, cx.background_executor().now());
+        let projects = &self.projects;
+        projects.update(cx, |m, _| m.ops.delete_asked(id, now)).ok();
+    }
+
+    fn over(&self, cx: &mut App) {
+        let (id, now) = (&self.ws.id, cx.background_executor().now());
+        let projects = &self.projects;
+        projects.update(cx, |m, _| m.ops.delete_over(id, now)).ok();
+    }
+}
+
+/// Suppression confirmée.
+#[derive(Clone)]
+struct Order {
+    /// État sur lequel elle l'a été.
+    shown: v1::DeleteCheck,
+    req: v1::WorkspaceDelete,
+    /// « Toujours pour ce projet » choisi devant l'archive de `shown`.
+    always: bool,
+}
+
+/// Même état, pour qui l'a confirmé : fichiers, branche et script d'archive. Pas les terminaux ni
+/// la confiance : celui de l'archive et son approbation les changent.
+// ponytail: un fichier déjà listé réécrit, ou un 51e, ne se voit pas ; il y faudrait une empreinte
+// de l'état dans `DeleteCheck`.
+fn same(a: &v1::DeleteCheck, b: &v1::DeleteCheck) -> bool {
+    let key = |c: &v1::DeleteCheck| {
+        (
+            (c.mode.clone(), c.branch.clone(), c.dirty),
+            c.dirty_files.clone(),
+            (c.archive_script.clone(), c.archive_hash.clone()),
+        )
+    };
+    key(a) == key(b)
 }
 
 /// ⌘⇧⌫, palette et menu : l'espace visé ; rien sur un projet.
@@ -51,7 +99,8 @@ pub fn delete_target(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>
 /// Supprime l'espace `id` après confirmation : un worktree par son dialogue, la racine d'un projet
 /// (ou un checkout principal) en retirant le projet, un dossier ou un espace disparu en l'oubliant.
 /// `ask` : toujours par le dialogue (touche seule, « Réessayer ») ; sinon le réglage « Ne plus
-/// demander » le passe quand rien ne serait perdu (C11).
+/// demander » le passe quand rien ne serait perdu (C11) et qu'aucune autre suppression ne court ni
+/// ne vient de finir : la touche répétée ne vise pas l'espace d'à côté.
 pub fn delete_workspace(
     shell: &Shell,
     id: &str,
@@ -74,10 +123,14 @@ pub fn delete_workspace(
     if ws.kind == "folder" || ws.gone_at.is_some() {
         return leave("folder", shell, ws, window, cx);
     }
-    if deletion(snap, id).is_some_and(|op| op.error.is_none()) {
+    let ops = &shell.projects.read(cx).ops;
+    if ops.deleting(id) || deletion(snap, id).is_some_and(|op| op.error.is_none()) {
         // Déjà en route : la carte le montre.
         return;
     }
+    let running = |op: &v1::Operation| op.kind == "delete" && op.error.is_none();
+    let unsettled =
+        ops.delete_unsettled(cx.background_executor().now()) || snap.operations.iter().any(running);
     let Some(conn) = project_conn(shell, cx) else {
         return;
     };
@@ -87,13 +140,14 @@ pub fn delete_workspace(
     }
     let target = Target {
         shell: cx.weak_entity(),
+        projects: shell.projects.downgrade(),
         conn,
         ws,
     };
-    if ask || confirms(cx) {
-        show(target, None, window, cx);
+    if ask || unsettled || confirms(cx) {
+        show(target, None, false, window, cx);
     } else {
-        delete_quietly(target, window, cx);
+        delete_checked(target, None, window, cx);
     }
 }
 
@@ -153,34 +207,48 @@ fn stop_asking(cx: &mut App) {
     }
 }
 
-/// Sans dialogue si l'état lu est propre ; sinon le dialogue, sur cet état.
-fn delete_quietly(target: Target, window: &mut Window, cx: &mut App) {
+/// Relit l'état, puis supprime sans dialogue s'il est resté celui de `again` (« Supprimer quand
+/// même »), ou, sans `again`, s'il est propre ; sinon le dialogue, sur cet état.
+fn delete_checked(target: Target, again: Option<Order>, window: &mut Window, cx: &mut App) {
+    target.asked(cx);
     window
         .spawn(cx, async move |cx| {
             let check = check(&target, cx).await;
-            let sent = cx.update(|window, cx| match check {
-                Ok(c) if c.mode == "worktree" && !c.dirty => {
-                    let branch = c.branch;
-                    let req = v1::WorkspaceDelete {
-                        workspace_id: target.ws.id.clone(),
-                        ..Default::default()
-                    };
-                    Some(launch(&target, branch, req, None, window, cx))
+            let sent = cx.update(|window, cx| {
+                let go = |c: &v1::DeleteCheck| match &again {
+                    Some(order) => same(&order.shown, c),
+                    None => c.mode == "worktree" && !c.dirty,
+                };
+                if let Ok(c) = &check
+                    && go(c)
+                {
+                    let order = again.unwrap_or_else(|| Order {
+                        shown: c.clone(),
+                        req: v1::WorkspaceDelete {
+                            workspace_id: target.ws.id.clone(),
+                            ..Default::default()
+                        },
+                        always: false,
+                    });
+                    return Some(launch(&target, order, window, cx));
                 }
-                // Un autre dialogue ouvert pendant la lecture : il garde la place.
-                Ok(_) if window.has_active_dialog(cx) => None,
-                Ok(c) if stays(&c.mode) => {
-                    let (shell, ws) = (target.shell, target.ws);
-                    shell
-                        .update(cx, |s, cx| leave(&c.mode, s, ws, window, cx))
-                        .ok();
-                    None
+                target.over(cx);
+                match check {
+                    // Un autre dialogue ouvert pendant la lecture : il garde la place.
+                    Ok(_) if window.has_active_dialog(cx) => None,
+                    Ok(c) if stays(&c.mode) => {
+                        let (shell, ws) = (target.shell, target.ws);
+                        shell
+                            .update(cx, |s, cx| leave(&c.mode, s, ws, window, cx))
+                            .ok();
+                        None
+                    }
+                    Ok(c) => {
+                        show(target, Some(c), again.is_some(), window, cx);
+                        None
+                    }
+                    Err(e) => Some(Task::ready(Err(e))),
                 }
-                Ok(c) => {
-                    show(target, Some(c), window, cx);
-                    None
-                }
-                Err(e) => Some(Task::ready(Err(e))),
             });
             if let Ok(Some(sent)) = sent
                 && let Err(e) = sent.await
@@ -203,85 +271,120 @@ fn check(target: &Target, cx: &impl AppContext) -> Task<Result<v1::DeleteCheck, 
     call(cx, async move { conn.workspace_delete_check(&id).await })
 }
 
-/// Envoie `req` (la confiance `trust` d'abord : refusée, rien n'est supprimé) et réclame l'issue ;
-/// acceptée, l'échec précédent de cet espace, que sa carte montrait, est fermé.
+/// Envoie la suppression et réclame l'issue ; acceptée, l'échec précédent de cet espace, que sa
+/// carte montrait, est fermé.
 fn launch(
     target: &Target,
-    branch: String,
-    req: v1::WorkspaceDelete,
-    trust: Option<v1::HookTrust>,
+    order: Order,
     window: &mut Window,
     cx: &mut App,
 ) -> Task<Result<(), ClientError>> {
+    target.asked(cx);
     let (target, handle) = (target.clone(), window.window_handle());
     // Relevés avant l'envoi : la nouvelle opération peut paraître avant la réponse.
     let failed: Vec<String> = target
-        .shell
+        .projects
         .upgrade()
-        .and_then(|s| {
-            let snap = s.read(cx).projects.read(cx).snapshot()?;
+        .and_then(|m| {
+            let snap = m.read(cx).snapshot()?;
             let old = |op: &&v1::Operation| {
-                op.kind == "delete" && op.workspace_id == req.workspace_id && op.error.is_some()
+                op.kind == "delete" && op.workspace_id == target.ws.id && op.error.is_some()
             };
             let ops = snap.operations.iter().filter(old);
             Some(ops.map(|op| op.op_id.clone()).collect())
         })
         .unwrap_or_default();
     window.spawn(cx, async move |cx| {
-        let (conn, sent) = (target.conn.clone(), req.clone());
-        let op_id = call(cx, async move {
-            if let Some(trust) = trust {
-                conn.hook_trust(trust).await?;
-            }
-            conn.workspace_delete(sent).await
-        })
-        .await?;
-        let shell = target.shell.clone();
-        shell
-            .update(cx, |s, cx| {
-                for old in failed {
-                    let conn = target.conn.clone();
-                    call(cx, async move { conn.operation_cancel(&old).await }).detach();
+        let (conn, req) = (target.conn.clone(), order.req.clone());
+        let sent = call(cx, async move { conn.workspace_delete(req).await }).await;
+        cx.update(|_, cx| {
+            let op_id = match sent {
+                Ok(op_id) => op_id,
+                Err(e) => {
+                    target.over(cx);
+                    return Err(e);
                 }
-                let then = finish(target, branch, req, handle);
-                s.projects.update(cx, |m, cx| m.claim(&op_id, then, cx))
-            })
-            .ok();
-        Ok(())
+            };
+            for old in failed {
+                let conn = target.conn.clone();
+                call(cx, async move { conn.operation_cancel(&old).await }).detach();
+            }
+            let projects = target.projects.clone();
+            let then = finish(target, order, handle);
+            projects.update(cx, |m, cx| m.claim(&op_id, then, cx)).ok();
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
     })
 }
 
 /// Issue d'une suppression lancée ici. Un échec se lit sur la carte (« Réessayer », « Fermer ») ;
 /// celui du script d'archive a son dialogue, sauf si un autre est ouvert.
-fn finish(
-    target: Target,
-    branch: String,
-    req: v1::WorkspaceDelete,
-    window: AnyWindowHandle,
-) -> Claim {
-    Box::new(move |done, cx| match done.outcome {
-        Some(Outcome::Result(result)) => {
-            let title = "Espace supprimé, avec des avertissements";
-            operations::warnings_toast(title, &result.warnings, cx);
-            if result.branch_kept {
-                branch_toast(&target, branch, cx);
+fn finish(target: Target, order: Order, window: AnyWindowHandle) -> Claim {
+    Box::new(move |done, cx| {
+        target.over(cx);
+        match done.outcome {
+            Some(Outcome::Result(result)) => {
+                let title = "Espace supprimé, avec des avertissements";
+                operations::warnings_toast(title, &result.warnings, cx);
+                if result.branch_kept {
+                    branch_toast(&target, order.shown.branch.clone(), cx);
+                }
+                if !result.saved_branch.is_empty() {
+                    let text = format!("Commits sauvés dans {}", result.saved_branch);
+                    show_toast(Notification::info(text).autohide(false), cx);
+                }
+                if order.always {
+                    trust_archive(&target, order.shown, archive_run(&result), cx);
+                }
             }
-            if !result.saved_branch.is_empty() {
-                let text = format!("Commits sauvés dans {}", result.saved_branch);
-                show_toast(Notification::info(text).autohide(false), cx);
+            Some(Outcome::Error(e)) if e.code == "archive_hook_failed" => {
+                window
+                    .update(cx, |_, window, cx| {
+                        if !window.has_active_dialog(cx) {
+                            archive_failed(target, order, &e.message, window, cx);
+                        }
+                    })
+                    .ok();
             }
+            _ => {}
         }
-        Some(Outcome::Error(e)) if e.code == "archive_hook_failed" => {
-            window
-                .update(cx, |_, window, cx| {
-                    if !window.has_active_dialog(cx) {
-                        archive_failed(target, branch, req, &e.message, window, cx);
-                    }
-                })
-                .ok();
-        }
-        _ => {}
     })
+}
+
+/// Empreinte du script d'archive que l'opération a exécuté.
+// ponytail: `OperationResult` ne la donne pas encore (demandé à la tâche 8, `archive_hash`) ;
+// l'absence de l'avertissement `archive_untrusted` ne prouve rien, le script a pu disparaître du
+// fichier entre-temps. Jusque-là, « Toujours » n'est pas enregistré.
+fn archive_run(_: &v1::OperationResult) -> Option<&str> {
+    None
+}
+
+/// « Toujours » choisi devant l'archive de `shown` : enregistré si c'est elle qui a tourné (`run`),
+/// jamais avant, sinon dit.
+fn trust_archive(target: &Target, shown: v1::DeleteCheck, run: Option<&str>, cx: &mut App) {
+    const TITLE: &str = "« Toujours » non enregistré";
+    if run != Some(shown.archive_hash.as_str()) {
+        let text = "Nyris ne peut pas confirmer que ce script d'archive a tourné";
+        show_toast(Notification::warning(text).title(TITLE), cx);
+        return;
+    }
+    let trust = v1::HookTrust {
+        project_id: target.ws.project_id.clone(),
+        file: shown.archive_file,
+        kind: "archive".into(),
+        hash: shown.archive_hash,
+        always: true,
+    };
+    let conn = target.conn.clone();
+    let sent = call(cx, async move { conn.hook_trust(trust).await });
+    cx.spawn(async move |cx| {
+        if let Err(e) = sent.await {
+            let toast = Notification::error(error_text(&e)).title(TITLE);
+            cx.update(|cx| show_toast(toast, cx));
+        }
+    })
+    .detach();
 }
 
 /// « Espace supprimé, branche gardée » et « Supprimer la branche ».
@@ -313,20 +416,13 @@ fn branch_toast(target: &Target, branch: String, cx: &mut App) {
     show_toast(toast, cx);
 }
 
-/// « Le script d'archive a échoué » : sa sortie, et « Supprimer quand même », qui renvoie `req` en
-/// passant outre l'archive seulement.
-fn archive_failed(
-    target: Target,
-    branch: String,
-    req: v1::WorkspaceDelete,
-    output: &str,
-    window: &mut Window,
-    cx: &mut App,
-) {
+/// « Le script d'archive a échoué » : sa sortie, et « Supprimer quand même », qui renvoie la
+/// suppression en passant outre l'archive seulement, si l'état n'a pas changé.
+fn archive_failed(target: Target, order: Order, output: &str, window: &mut Window, cx: &mut App) {
     let output = Script::view(None, output, cx);
     let name = plan::label(&target.ws);
     window.open_dialog(cx, move |dialog, _, _| {
-        let (target, branch, req) = (target.clone(), branch.clone(), req.clone());
+        let (target, order) = (target.clone(), order.clone());
         dialog
             .title("Le script d'archive a échoué")
             .keyboard(true)
@@ -349,34 +445,37 @@ fn archive_failed(
                             .debug_selector(|| "delete-anyway".into())
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
-                                let req = v1::WorkspaceDelete {
-                                    ignore_archive_failure: true,
-                                    ..req.clone()
-                                };
-                                let sent = launch(&target, branch.clone(), req, None, window, cx);
-                                cx.spawn(async move |cx| {
-                                    if let Err(e) = sent.await {
-                                        cx.update(|cx| not_deleted(&e, cx));
-                                    }
-                                })
-                                .detach();
+                                let mut order = order.clone();
+                                order.req.ignore_archive_failure = true;
+                                delete_checked(target.clone(), Some(order), window, cx);
                             }),
                     ),
             )
     });
 }
 
-/// Ouvre « Supprimer l'espace » sur l'état `known`, ou le lit (« Vérification… »).
-fn show(target: Target, known: Option<v1::DeleteCheck>, window: &mut Window, cx: &mut App) {
-    let load = known.is_none();
+/// Ouvre « Supprimer l'espace » sur l'état `known`, ou le lit (« Vérification… »). `anyway` : après
+/// « Supprimer quand même », l'état ayant changé.
+fn show(
+    target: Target,
+    known: Option<v1::DeleteCheck>,
+    anyway: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let cancel_focus = cx.focus_handle();
+    let handle = cancel_focus.clone();
     let view = cx.new(|_| DeleteSpace {
         target,
-        check: known,
+        check: None,
+        shown_at: None,
+        cancel_focus: handle,
+        anyway,
         unread: false,
         approval: None,
         dont_ask: false,
         busy: false,
-        error: None,
+        error: anyway.then(|| CHANGED.into()),
         dialog: None,
         closed: false,
     });
@@ -386,6 +485,12 @@ fn show(target: Target, known: Option<v1::DeleteCheck>, window: &mut Window, cx:
     let id = window.open_dialog(cx, move |dialog, _, cx| {
         let v = view.read(cx);
         let (label, busy, ready) = (v.ok_label(), v.busy, v.check.is_some());
+        // Un identifiant à lui : « Forcer » n'hérite pas du focus de « Supprimer ».
+        let ok = if v.dirty() {
+            "delete-force"
+        } else {
+            "delete-confirm"
+        };
         let (submit, cancel, closed) = (view.clone(), view.clone(), view.clone());
         dialog
             .title("Supprimer l'espace")
@@ -399,6 +504,7 @@ fn show(target: Target, known: Option<v1::DeleteCheck>, window: &mut Window, cx:
                     .child(
                         Button::new("delete-cancel")
                             .label("Annuler")
+                            .track_focus(&cancel_focus)
                             .debug_selector(|| "delete-cancel".into())
                             .on_click(move |_, window, cx| {
                                 // `close_dialog` n'appelle pas `on_close`.
@@ -407,12 +513,12 @@ fn show(target: Target, known: Option<v1::DeleteCheck>, window: &mut Window, cx:
                             }),
                     )
                     .child(
-                        Button::new("delete-confirm")
+                        Button::new(ok)
                             .label(label)
                             .danger()
                             .disabled(!ready)
                             .loading(busy)
-                            .debug_selector(|| "delete-confirm".into())
+                            .debug_selector(move || ok.into())
                             .on_click(move |_, window, cx| {
                                 submit.update(cx, |v, cx| v.submit(window, cx))
                             }),
@@ -421,17 +527,26 @@ fn show(target: Target, known: Option<v1::DeleteCheck>, window: &mut Window, cx:
     });
     opened.update(cx, |v, cx| {
         v.dialog = Some(id);
-        if load {
-            v.load(window, cx);
+        match known {
+            Some(c) => v.set_check(c, window, cx),
+            None => v.load(window, cx),
         }
     });
 }
+
+const CHANGED: &str = "L'état de l'espace a changé : relisez avant de confirmer";
 
 /// Contenu du dialogue.
 pub(crate) struct DeleteSpace {
     target: Target,
     /// État montré ; `None` pendant la vérification.
     check: Option<v1::DeleteCheck>,
+    /// Depuis quand `check` est montré.
+    shown_at: Option<Instant>,
+    /// Bouton « Annuler ».
+    cancel_focus: FocusHandle,
+    /// Passe outre l'échec du script d'archive, déjà constaté.
+    anyway: bool,
     /// La vérification a échoué.
     unread: bool,
     /// Archive de `check` approuvée ici ; vrai : pour tout le projet.
@@ -459,6 +574,16 @@ impl DeleteSpace {
         .detach();
     }
 
+    /// Montre l'état `c`. Sale : le focus va à « Annuler », et « Forcer » attend `ARMING`.
+    fn set_check(&mut self, c: v1::DeleteCheck, window: &mut Window, cx: &mut Context<Self>) {
+        if c.dirty {
+            window.focus(&self.cancel_focus, cx);
+        }
+        self.check = Some(c);
+        self.shown_at = Some(cx.background_executor().now());
+        cx.notify();
+    }
+
     fn checked(
         &mut self,
         read: Result<v1::DeleteCheck, ClientError>,
@@ -478,7 +603,7 @@ impl DeleteSpace {
                     .update(cx, |s, cx| leave(&c.mode, s, ws, window, cx))
                     .ok();
             }
-            Ok(c) => self.check = Some(c),
+            Ok(c) => self.set_check(c, window, cx),
             Err(e) => {
                 self.unread = true;
                 self.error = Some(error_text(&e));
@@ -544,7 +669,7 @@ impl DeleteSpace {
     /// « Approuver et exécuter » : l'invite montre le script ; la suppression, elle, se confirme
     /// encore.
     fn approve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(c) = self.check.clone() else {
+        let Some(c) = self.check.clone().filter(|_| !self.busy) else {
             return;
         };
         let view = cx.weak_entity();
@@ -565,8 +690,9 @@ impl DeleteSpace {
         trust::prompt(file, "archive", script, &c.archive_hash, on, window, cx);
     }
 
-    /// « Supprimer » ou « Forcer » : lancée, le dialogue se ferme ; refusée, l'erreur s'y lit.
-    /// Changé depuis la vérification (`dirty_worktree`) : l'état est relu, rien n'est forcé.
+    /// « Supprimer », ou « Forcer », qui relit l'état d'abord : changé, il est montré et tout est à
+    /// reconfirmer. Lancée, le dialogue se ferme ; refusée, l'erreur s'y lit (`dirty_worktree` : sali
+    /// depuis la vérification, l'état est relu).
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.check.clone() else {
             return;
@@ -574,27 +700,63 @@ impl DeleteSpace {
         if self.busy || self.closed {
             return;
         }
+        let now = cx.background_executor().now();
+        if c.dirty
+            && self
+                .shown_at
+                .is_none_or(|at| now.duration_since(at) < ARMING)
+        {
+            return;
+        }
         self.busy = true;
         self.error = None;
         cx.notify();
+        if !c.dirty {
+            return self.send(c, window, cx);
+        }
+        let read = check(&self.target, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            this.update_in(cx, |v, window, cx| match read {
+                // Fermé pendant la relecture : c'est non.
+                _ if v.closed => {}
+                Ok(now) if same(&c, &now) => v.send(c, window, cx),
+                read => {
+                    v.busy = false;
+                    match read {
+                        Ok(_) => {
+                            v.approval = None;
+                            v.error = Some(CHANGED.into());
+                            v.checked(read, window, cx);
+                        }
+                        Err(e) => v.error = Some(error_text(&e)),
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Envoie la suppression confirmée sur l'état `c`.
+    fn send(&mut self, c: v1::DeleteCheck, window: &mut Window, cx: &mut Context<Self>) {
         let req = v1::WorkspaceDelete {
             workspace_id: self.target.ws.id.clone(),
             force: c.dirty,
-            ignore_archive_failure: false,
+            ignore_archive_failure: self.anyway,
             approved_archive_hash: self
                 .approval
                 .map(|_| c.archive_hash.clone())
                 .unwrap_or_default(),
         };
-        let trust = (self.approval == Some(true)).then(|| v1::HookTrust {
-            project_id: self.target.ws.project_id.clone(),
-            file: c.archive_file,
-            kind: "archive".into(),
-            hash: c.archive_hash,
-            always: true,
-        });
         let dont_ask = self.dont_ask && !c.dirty;
-        let sent = launch(&self.target, c.branch, req, trust, window, cx);
+        let order = Order {
+            shown: c,
+            req,
+            always: self.approval == Some(true),
+        };
+        let sent = launch(&self.target, order, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let sent = sent.await;
             cx.update(|window, cx| {
@@ -628,6 +790,7 @@ impl DeleteSpace {
             Err(e) => {
                 self.error = Some(error_text(e));
                 if matches!(e, ClientError::Daemon(d) if d.code == "dirty_worktree") {
+                    window.focus(&self.cancel_focus, cx);
                     self.load(window, cx);
                 }
             }
@@ -688,6 +851,7 @@ impl Render for DeleteSpace {
                 c.child(
                     Button::new("delete-archive-approve")
                         .label("Approuver et exécuter")
+                        .disabled(self.busy)
                         .debug_selector(|| "delete-archive-approve".into())
                         .on_click(cx.listener(|v, _, window, cx| v.approve(window, cx))),
                 )
@@ -810,6 +974,31 @@ pub(crate) mod tests {
         view
     }
 
+    fn after(cx: &mut VisualTestContext, ms: u64) {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(ms));
+        frame(cx);
+    }
+
+    /// `workspaces.confirm_delete` à faux, en mémoire seulement.
+    fn never_ask(cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            let table = serde_json::json!({"confirm_delete": false});
+            let state = cx.global_mut::<AppSettings>();
+            state.settings.set_root_value("workspaces", table);
+        });
+    }
+
+    fn escape(cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes("escape");
+        after(cx, 1000);
+        assert!(!dialog_open(cx));
+    }
+
+    fn sent(asked: &Asked, wanted: impl Fn(&Method) -> bool) -> bool {
+        asked.lock().unwrap().iter().any(wanted)
+    }
+
     fn deletions(asked: &Asked) -> Vec<v1::WorkspaceDelete> {
         let asked = asked.lock().unwrap();
         let delete = |m: &Method| match m {
@@ -867,7 +1056,8 @@ pub(crate) mod tests {
         press(cx, "enter");
         assert!(deletions(&asked).is_empty() && !dialog_open(cx));
         open_on(&shell, cx);
-        click(cx, "delete-confirm");
+        after(cx, 500);
+        click(cx, "delete-force");
         wait_for(cx, "fermé", |cx| !dialog_open(cx));
         let sent = deletions(&asked);
         assert_eq!(sent.len(), 1);
@@ -893,7 +1083,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn clean_offers_dont_ask_again(cx: &mut TestAppContext) {
         let (conn, _dir, asked) = daemon(cx, clean);
-        let (shell, cx) = shell_on(cx, conn, "w2");
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         settings_at(
@@ -920,6 +1110,9 @@ pub(crate) mod tests {
         assert!(text.contains("\"dir\": \"~/w\""), "{text}");
         assert!(!deletions(&asked)[0].force);
 
+        round_trip(cx, &conn, &asked);
+        finished(&shell, cx, "op-0", Outcome::Result(Default::default()));
+        after(cx, 1000);
         select(&shell, cx, "ws:w10");
         cx.dispatch_action(DeleteWorkspace);
         wait_for(cx, "sans dialogue", |cx| {
@@ -1008,22 +1201,11 @@ pub(crate) mod tests {
     }
 
     /// Archive non approuvée : dit, et sautée ; approuvée ici, son empreinte part avec la
-    /// suppression ; « Toujours » l'approuve d'abord pour le projet, et un refus arrête tout.
+    /// suppression, et rien d'autre, « Toujours » compris.
     #[gpui::test]
     fn archive_needs_approval(cx: &mut TestAppContext) {
-        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let refused = refuse.clone();
-        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, move |m| match m {
-            Method::WorkspaceDeleteCheck(_) => Some(Reply::DeleteCheck(untrusted_archive())),
-            Method::HookTrust(_) if refused.load(std::sync::atomic::Ordering::Relaxed) => {
-                Some(Reply::Error(refusal("db")))
-            }
-            Method::WorkspaceDelete(_) => Some(Reply::OperationStarted(v1::OperationStarted {
-                op_id: "op".into(),
-            })),
-            _ => None,
-        });
-        let (shell, cx) = shell_on(cx, conn, "w2");
+        let (conn, _dir, asked) = daemon(cx, untrusted_archive);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
         let view = open_on(&shell, cx);
         assert_eq!(
             view.read_with(cx, |v, _| v.archive_text()),
@@ -1033,7 +1215,10 @@ pub(crate) mod tests {
         wait_for(cx, "fermé", |cx| !dialog_open(cx));
         assert_eq!(deletions(&asked)[0].approved_archive_hash, "");
 
-        for (button, always) in [("trust-run", false), ("trust-always", true)] {
+        for (n, button) in ["trust-run", "trust-always"].into_iter().enumerate() {
+            round_trip(cx, &conn, &asked);
+            let failed = Outcome::Error(refusal("conflict"));
+            finished(&shell, cx, &format!("op-{n}"), failed);
             asked.lock().unwrap().clear();
             let view = open_on(&shell, cx);
             click(cx, "delete-archive-approve");
@@ -1050,28 +1235,64 @@ pub(crate) mod tests {
                 deletions(&asked)[0].approved_archive_hash,
                 trust::tests::HASH
             );
-            let trusted = |m: &Method| matches!(m, Method::HookTrust(t) if t.always && t.kind == "archive" && t.project_id == "p-orca" && t.file == "orca.yaml");
-            assert_eq!(asked.lock().unwrap().iter().any(trusted), always);
+            assert!(!sent(&asked, |m| matches!(m, Method::HookTrust(_))));
         }
+    }
 
-        asked.lock().unwrap().clear();
-        refuse.store(true, std::sync::atomic::Ordering::Relaxed);
-        open_on(&shell, cx);
+    /// « Toujours » sur l'archive : rien d'enregistré si la suppression est refusée, ni tant que
+    /// l'issue ne dit pas que ce script a tourné ; l'utilisateur l'apprend.
+    #[gpui::test]
+    fn always_waits_for_the_archive_to_run(cx: &mut TestAppContext) {
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let refused = refuse.clone();
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, move |m| match m {
+            Method::WorkspaceDeleteCheck(_) => Some(Reply::DeleteCheck(untrusted_archive())),
+            Method::WorkspaceDelete(_) if refused.load(std::sync::atomic::Ordering::Relaxed) => {
+                Some(Reply::Error(refusal("dirty_worktree")))
+            }
+            Method::WorkspaceDelete(_) => Some(Reply::OperationStarted(v1::OperationStarted {
+                op_id: "op".into(),
+            })),
+            _ => None,
+        });
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_on(&shell, cx);
+        let trusted = |m: &Method| matches!(m, Method::HookTrust(_));
         click(cx, "delete-archive-approve");
         click(cx, "trust-always");
         click(cx, "delete-confirm");
-        wait_for(cx, "refus montré", |cx| {
-            cx.debug_bounds("delete-error").is_some()
+        wait_for(cx, "refusée", |cx| {
+            view.read_with(cx, |v, _| v.error.is_some() && v.check.is_some())
         });
-        assert!(deletions(&asked).is_empty(), "rien de supprimé");
+        round_trip(cx, &conn, &asked);
+        assert!(!sent(&asked, trusted), "suppression refusée");
+
+        refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+        click(cx, "delete-archive-approve");
+        click(cx, "trust-always");
+        click(cx, "delete-confirm");
+        wait_for(cx, "fermé", |cx| !dialog_open(cx));
+        round_trip(cx, &conn, &asked);
+        assert!(!sent(&asked, trusted), "archive pas encore exécutée");
+        finished(&shell, cx, "op", Outcome::Result(Default::default()));
+        round_trip(cx, &conn, &asked);
+        assert!(!sent(&asked, trusted), "exécution non prouvée");
+        assert_eq!(toasts(cx), 1, "dit");
+
+        // Ce que fera `finish` une fois l'empreinte exécutée connue.
+        let target = view.read_with(cx, |v, _| v.target.clone());
+        for (run, recorded) in [("autre", false), (trust::tests::HASH, true)] {
+            cx.update(|_, cx| trust_archive(&target, untrusted_archive(), Some(run), cx));
+            round_trip(cx, &conn, &asked);
+            let exact = |m: &Method| matches!(m, Method::HookTrust(t) if t.always && t.kind == "archive" && t.project_id == "p-orca" && t.file == "orca.yaml" && t.hash == trust::tests::HASH);
+            assert_eq!(sent(&asked, exact), recorded, "{run}");
+        }
     }
 
-    /// Changé depuis la vérification : le démon refuse, l'état est relu et montré, rien n'est forcé
-    /// sans un nouveau clic.
-    #[gpui::test]
-    fn state_changed_since_the_check(cx: &mut TestAppContext) {
+    /// Faux démon : propre jusqu'à la première suppression, qu'il refuse, sale ensuite.
+    fn turns_dirty(cx: &mut TestAppContext) -> (Arc<Connection>, tempfile::TempDir, Asked) {
         let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, move |m| match m {
+        fake_with(cx, &WORKTREE, move |m| match m {
             Method::WorkspaceDeleteCheck(_) => {
                 let now = changed.load(std::sync::atomic::Ordering::Relaxed);
                 Some(Reply::DeleteCheck(if now { dirty() } else { clean() }))
@@ -1084,18 +1305,201 @@ pub(crate) mod tests {
                 op_id: "op".into(),
             })),
             _ => None,
-        });
-        let (shell, cx) = shell_on(cx, conn, "w2");
+        })
+    }
+
+    /// Changé depuis la vérification : le démon refuse, l'état est relu et montré, rien n'est forcé
+    /// sans un nouveau clic, ignoré tant que « Forcer » vient d'apparaître.
+    #[gpui::test]
+    fn state_changed_since_the_check(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = turns_dirty(cx);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
         let view = open_on(&shell, cx);
         click(cx, "delete-confirm");
         wait_for(cx, "état relu", |cx| {
             view.read_with(cx, |v, _| v.ok_label() == "Forcer")
         });
+        frame(cx);
         assert_eq!(deletions(&asked).len(), 1);
         assert!(cx.debug_bounds("delete-error").is_some());
-        click(cx, "delete-confirm");
+        click(cx, "delete-force");
+        after(cx, 499);
+        click(cx, "delete-force");
+        round_trip(cx, &conn, &asked);
+        assert_eq!(deletions(&asked).len(), 1, "trop tôt");
+        after(cx, 1);
+        click(cx, "delete-force");
         wait_for(cx, "fermé", |cx| !dialog_open(cx));
         assert!(deletions(&asked)[1].force);
+    }
+
+    /// Entrée répétée sur « Supprimer » : refusée faute d'état à jour, la seconde frappe tombe sur
+    /// « Annuler », jamais sur « Forcer ».
+    #[gpui::test]
+    fn second_enter_does_not_force(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = turns_dirty(cx);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_on(&shell, cx);
+        press(cx, "tab");
+        press(cx, "enter");
+        wait_for(cx, "état relu", |cx| {
+            view.read_with(cx, |v, _| v.ok_label() == "Forcer")
+        });
+        after(cx, 1000);
+        press(cx, "enter");
+        round_trip(cx, &conn, &asked);
+        let forced: Vec<bool> = deletions(&asked).iter().map(|d| d.force).collect();
+        assert_eq!(forced, [false]);
+        assert!(!dialog_open(cx), "« Annuler »");
+    }
+
+    /// Fichiers changés depuis l'ouverture : « Forcer » relit l'état, montre la nouvelle liste et
+    /// redemande ; inchangée, la suppression part.
+    #[gpui::test]
+    fn force_checks_again(cx: &mut TestAppContext) {
+        let files = Arc::new(std::sync::Mutex::new(vec!["a".to_owned()]));
+        let now = files.clone();
+        let (conn, _dir, asked) = daemon(cx, move || v1::DeleteCheck {
+            dirty_files: now.lock().unwrap().clone(),
+            ..dirty()
+        });
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_on(&shell, cx);
+        files.lock().unwrap().push("b".into());
+        after(cx, 500);
+        click(cx, "delete-force");
+        wait_for(cx, "nouvelle liste", |cx| {
+            view.read_with(cx, |v, _| v.files() == ["a", "b"])
+        });
+        frame(cx);
+        assert!(cx.debug_bounds("delete-error").is_some(), "dit");
+        click(cx, "delete-force");
+        round_trip(cx, &conn, &asked);
+        assert!(deletions(&asked).is_empty(), "redemandé");
+        after(cx, 500);
+        click(cx, "delete-force");
+        wait_for(cx, "fermé", |cx| !dialog_open(cx));
+        assert!(deletions(&asked)[0].force);
+    }
+
+    /// Dialogue fermé pendant la relecture de « Forcer » : rien ne part.
+    #[gpui::test]
+    fn closing_during_the_check_sends_nothing(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = daemon(cx, dirty);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_on(&shell, cx);
+        after(cx, 500);
+        view.update_in(cx, |v, window, cx| {
+            v.submit(window, cx);
+            v.close(window, cx);
+        });
+        round_trip(cx, &conn, &asked);
+        round_trip(cx, &conn, &asked);
+        assert!(deletions(&asked).is_empty());
+    }
+
+    /// Suppression en cours d'envoi : « Approuver et exécuter » n'ouvre plus l'invite.
+    #[gpui::test]
+    fn approve_is_inert_while_sending(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = daemon(cx, untrusted_archive);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_on(&shell, cx);
+        view.update_in(cx, |v, window, cx| {
+            v.submit(window, cx);
+            v.approve(window, cx);
+        });
+        round_trip(cx, &conn, &asked);
+        after(cx, 1000);
+        assert!(!dialog_open(cx), "aucune invite");
+        assert_eq!(deletions(&asked).len(), 1);
+    }
+
+    /// « Ne plus demander », ⌘⇧⌫ répété : une seule suppression pour le même espace ; une autre,
+    /// pendant qu'elle court ou juste après son issue, passe par le dialogue.
+    #[gpui::test]
+    fn repeated_key_never_deletes_the_next_space(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = daemon(cx, clean);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        never_ask(cx);
+        select(&shell, cx, "ws:w10");
+        for _ in 0..3 {
+            cx.dispatch_action(DeleteWorkspace);
+        }
+        wait_for(cx, "partie", |_| !deletions(&asked).is_empty());
+        round_trip(cx, &conn, &asked);
+        after(cx, 5000);
+        cx.dispatch_action(DeleteWorkspace);
+        round_trip(cx, &conn, &asked);
+        assert_eq!(deletions(&asked).len(), 1, "le même espace");
+        assert!(!dialog_open(cx));
+
+        // Elle court encore, l'espace déjà parti de la liste.
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            let mut snap = plan::fixture();
+            snap.workspaces.retain(|w| w.id != "w10");
+            m.set_snapshot(snap, cx)
+        });
+        select(&shell, cx, "ws:gitlab-mr");
+        cx.dispatch_action(DeleteWorkspace);
+        frame(cx);
+        assert!(dialog_open(cx), "une autre court");
+        escape(cx);
+
+        finished(&shell, cx, "op-0", Outcome::Result(Default::default()));
+        after(cx, 900);
+        cx.dispatch_action(DeleteWorkspace);
+        frame(cx);
+        assert!(dialog_open(cx), "issue toute fraîche");
+        escape(cx);
+        round_trip(cx, &conn, &asked);
+        assert_eq!(deletions(&asked).len(), 1);
+
+        cx.dispatch_action(DeleteWorkspace);
+        wait_for(cx, "sans dialogue", |_| deletions(&asked).len() == 2);
+        assert!(!dialog_open(cx));
+    }
+
+    /// Issue perdue avec les événements : l'espace n'est pas indélébile pour autant.
+    #[gpui::test]
+    fn lost_outcome_frees_the_space(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = daemon(cx, clean);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        never_ask(cx);
+        select(&shell, cx, "ws:w10");
+        cx.dispatch_action(DeleteWorkspace);
+        wait_for(cx, "partie", |_| !deletions(&asked).is_empty());
+        round_trip(cx, &conn, &asked);
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| m.resync(cx)).detach();
+        after(cx, 1000);
+        cx.dispatch_action(DeleteWorkspace);
+        wait_for(cx, "de nouveau", |_| deletions(&asked).len() == 2);
+    }
+
+    /// « Retirer » et « Oublier » : Entrée sur « Annuler », focalisé à l'ouverture, annule.
+    #[gpui::test]
+    fn enter_on_cancel_cancels(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = daemon(cx, clean);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        for key in ["ws:orca", "ws:notes"] {
+            select(&shell, cx, key);
+            cx.dispatch_action(DeleteWorkspace);
+            frame(cx);
+            assert!(dialog_open(cx));
+            press(cx, "enter");
+            after(cx, 1000);
+            assert!(!dialog_open(cx), "{key}");
+        }
+        round_trip(cx, &conn, &asked);
+        let gone = |m: &Method| matches!(m, Method::ProjectRemove(_) | Method::WorkspaceForget(_));
+        assert!(!sent(&asked, gone));
+        cx.dispatch_action(DeleteWorkspace);
+        frame(cx);
+        press(cx, "tab");
+        press(cx, "enter");
+        round_trip(cx, &conn, &asked);
+        assert!(sent(&asked, gone), "sur « Oublier »");
     }
 
     /// Script d'archive en échec : sa sortie (caractères cachés échappés) et « Supprimer quand
@@ -1105,7 +1509,8 @@ pub(crate) mod tests {
         let (conn, _dir, asked) = daemon(cx, dirty);
         let (shell, cx) = shell_on(cx, conn.clone(), "w2");
         open_on(&shell, cx);
-        click(cx, "delete-confirm");
+        after(cx, 500);
+        click(cx, "delete-force");
         wait_for(cx, "fermé", |cx| !dialog_open(cx));
         round_trip(cx, &conn, &asked);
         let error = v1::Error {
@@ -1142,6 +1547,38 @@ pub(crate) mod tests {
                 .iter()
                 .any(|m| matches!(m, Method::OperationCancel(c) if c.op_id == "op-0"))
         });
+    }
+
+    /// Fichiers changés depuis la confirmation (le script d'archive a pu en écrire) : « Supprimer
+    /// quand même » rouvre le dialogue sur la nouvelle liste, et passe ensuite outre l'archive.
+    #[gpui::test]
+    fn delete_anyway_checks_again(cx: &mut TestAppContext) {
+        let files = Arc::new(std::sync::Mutex::new(vec!["a".to_owned()]));
+        let now = files.clone();
+        let (conn, _dir, asked) = daemon(cx, move || v1::DeleteCheck {
+            dirty_files: now.lock().unwrap().clone(),
+            ..dirty()
+        });
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        open_on(&shell, cx);
+        after(cx, 500);
+        click(cx, "delete-force");
+        wait_for(cx, "fermé", |cx| !dialog_open(cx));
+        round_trip(cx, &conn, &asked);
+        files.lock().unwrap().push("b".into());
+        let failed = Outcome::Error(refusal("archive_hook_failed"));
+        finished(&shell, cx, "op-0", failed);
+        click(cx, "delete-anyway");
+        wait_for(cx, "rouvert", |cx| {
+            opened().read_with(cx, |v, _| v.files() == ["a", "b"]) && dialog_open(cx)
+        });
+        after(cx, 500);
+        round_trip(cx, &conn, &asked);
+        assert_eq!(deletions(&asked).len(), 1, "redemandé");
+        click(cx, "delete-force");
+        wait_for(cx, "relancée", |_| deletions(&asked).len() == 2);
+        let again = deletions(&asked).remove(1);
+        assert!(again.ignore_archive_failure && again.force);
     }
 
     /// La nouvelle opération est dans l'instantané avant la réponse du démon : l'échec d'avant est

@@ -29,13 +29,45 @@ pub(crate) struct Ops {
     claims: HashMap<String, Claim>,
     /// Opérations en échec déjà relancées (« Réessayer »), jusqu'à ce que leur ligne parte.
     retried: HashSet<String>,
+    /// Espaces dont la suppression est demandée ici, de la touche à l'issue.
+    deleting: HashSet<String>,
+    /// Dernière suppression demandée ou finie.
+    deleted_at: Option<Instant>,
 }
+
+/// Délai après une suppression pendant lequel la suivante se confirme : la touche visait encore
+/// la première, l'espace d'à côté venant de prendre sa place dans la liste.
+const SETTLE: Duration = Duration::from_secs(1);
 
 impl Ops {
     /// Connexion ou événements perdus : la progression connue peut être dépassée. Les réclamations
-    /// restent : l'opération continue chez le démon.
+    /// restent : l'opération continue chez le démon. L'issue d'une suppression a pu se perdre :
+    /// l'instantané relu dit seul si elle court encore.
     pub(crate) fn forget_progress(&mut self) {
         self.progress.clear();
+        self.deleting.clear();
+    }
+
+    /// Suppression de l'espace `id` demandée.
+    pub(crate) fn delete_asked(&mut self, id: &str, now: Instant) {
+        self.deleting.insert(id.to_owned());
+        self.deleted_at = Some(now);
+    }
+
+    /// Celle de `id` est finie, refusée ou abandonnée.
+    pub(crate) fn delete_over(&mut self, id: &str, now: Instant) {
+        self.deleting.remove(id);
+        self.deleted_at = Some(now);
+    }
+
+    pub(crate) fn deleting(&self, id: &str) -> bool {
+        self.deleting.contains(id)
+    }
+
+    /// Une suppression court, ou vient d'être demandée ou de finir.
+    pub(crate) fn delete_unsettled(&self, now: Instant) -> bool {
+        let recent = |at| now.duration_since(at) < SETTLE;
+        !self.deleting.is_empty() || self.deleted_at.is_some_and(recent)
     }
 
     /// Note que `op_id` est relancée ; faux si elle l'est déjà.

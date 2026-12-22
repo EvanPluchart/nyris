@@ -343,8 +343,9 @@ pub(crate) fn show(
             .keyboard(true)
             .w(px(520.))
             .child(view.clone())
-            // Entrée seule ne crée pas (un champ de recherche la reçoit aussi) : ⌘Entrée crée.
-            .on_ok(|_, _, _| false)
+            // Entrée seule presse le bouton focalisé et ne crée pas d'un champ (une recherche la
+            // reçoit aussi) : ⌘Entrée crée de partout.
+            .on_ok(trust::enter_presses_the_button)
             .on_close(move |_, _, cx| closed.update(cx, |v, _| v.closed = true))
             .footer(
                 DialogFooter::new()
@@ -800,7 +801,7 @@ impl NewWorkspace {
             self.told = setup.file_error.clone();
             struct SetupFileError;
             show_toast(
-                Notification::error(file_error(&setup))
+                Notification::error(file_error(&setup.file, &setup.file_error))
                     .title("Fichier du dépôt ignoré")
                     .id::<SetupFileError>(),
                 cx,
@@ -1047,13 +1048,13 @@ fn parents(spaces: &[(String, Choice)], project: &str) -> Vec<Choice> {
 }
 
 /// « <fichier> invalide, ignoré : <erreur> ».
-fn file_error(setup: &v1::SetupInfo) -> String {
-    let file = if setup.file.is_empty() {
+pub(crate) fn file_error(file: &str, error: &str) -> String {
+    let file = if file.is_empty() {
         "Fichier du dépôt"
     } else {
-        setup.file.as_str()
+        file
     };
-    format!("{file} invalide, ignoré : {}", setup.file_error)
+    format!("{file} invalide, ignoré : {error}")
 }
 
 impl Render for NewWorkspace {
@@ -1173,7 +1174,7 @@ impl Render for NewWorkspace {
                         .debug_selector(|| "new-workspace-file-error".into())
                         .text_sm()
                         .text_color(danger)
-                        .child(file_error(&setup)),
+                        .child(file_error(&setup.file, &setup.file_error)),
                 )
             })
             .children(error.map(|error| {
@@ -2037,6 +2038,42 @@ pub(crate) mod tests {
             frame(cx);
             assert_eq!(sent.borrow().len(), tabs + 1, "{tabs} Tab depuis « Nom »");
         }
+    }
+
+    /// Entrée presse le bouton focalisé (« Créer », « Annuler ») et rien d'autre : ni un champ ni la
+    /// recherche ne créent, et le texte tapé reste.
+    #[gpui::test]
+    fn enter_presses_only_a_focused_button(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (view, sent) = opened(cx, preview());
+        let (name, base) = view.read_with(cx, |v, _| (v.name.clone(), v.base.clone()));
+        type_in(cx, &name, "a b");
+        press(cx, "enter");
+        type_in(cx, &base, "o");
+        press(cx, "enter");
+        assert!(sent.borrow().is_empty() && dialog_open(cx));
+        assert_eq!(name.read_with(cx, |i, _| i.value().to_string()), "ab");
+        cx.update(|window, cx| window.close_all_dialogs(cx));
+
+        // Un dialogue neuf par arrêt de Tab depuis « Nom ».
+        let (mut created, mut cancelled) = (0, 0);
+        for tabs in 0..9 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            frame(cx);
+            let (_view, sent) = opened(cx, preview());
+            for _ in 0..tabs {
+                press(cx, "tab");
+            }
+            press(cx, "enter");
+            match (sent.borrow().len(), dialog_open(cx)) {
+                (1, false) => created += 1,
+                (0, false) => cancelled += 1,
+                (0, true) => cx.update(|window, cx| window.close_all_dialogs(cx)),
+                other => panic!("{tabs} Tab : {other:?}"),
+            }
+        }
+        assert_eq!(created, 1, "« Créer »");
+        assert!(cancelled >= 1, "« Annuler »");
     }
 
     /// Politique `ask` : la case est montrée sans ouvrir « Avancé » ; sinon elle y reste.

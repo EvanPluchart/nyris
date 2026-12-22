@@ -18,10 +18,16 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
 use nyris_protocol::v1;
 use nyris_runtime::client::{ClientError, Connection};
 
+use super::new_workspace::file_error;
 use super::{call, error_text, menu, model, operations, project_conn};
 use crate::menus::show_toast;
 use crate::shell::Shell;
 use crate::terminal::hyperlink;
+
+/// Portée de « Toujours » : `is_trusted` du démon ne compare plus rien, de quelque nature que soit
+/// le script.
+const ALWAYS: &str = "« Toujours pour ce projet » approuve tous les scripts du projet (setup, \
+     archive et commandes), versions à venir comprises, sans plus les montrer.";
 
 /// Réponse à l'invite ; Échap ou ✕ n'en donnent aucune.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,8 +113,9 @@ fn open(
             .when(known, |d| {
                 d.child(
                     div()
+                        .debug_selector(|| "trust-scope".into())
                         .text_sm()
-                        .child("« Toujours pour ce projet » approuve aussi ses versions à venir."),
+                        .child(ALWAYS),
                 )
             })
             .on_ok(enter_presses_the_button)
@@ -316,26 +323,42 @@ pub(crate) fn run_setup(shell: &Shell, window: &mut Window, cx: &mut Context<She
         let started = {
             let (conn, project, id) = (conn.clone(), ws.project_id.clone(), ws.id.clone());
             call(cx, async move {
-                // Sans setup, rien à relancer : `None`.
                 let s = conn.project_settings_get(&project).await?;
+                // Fichier invalide : ignoré, et dit ; le script local, lui, tourne.
+                let ignored =
+                    (!s.file_error.is_empty()).then(|| file_error(&s.file, &s.file_error));
+                // Sans setup, rien à relancer : `None`.
                 if s.local_setup.trim().is_empty() && s.file_setup.trim().is_empty() {
-                    return Ok(None);
+                    return Ok((ignored, None));
                 }
-                conn.setup_run(&id, "").await.map(Some)
+                Ok((ignored, Some(conn.setup_run(&id, "").await)))
             })
             .await
         };
-        cx.update(|window, cx| match started {
-            Ok(Some(())) => {}
-            Ok(None) => {
-                struct NoSetup;
-                let text = "Aucun script de setup dans ce projet";
-                show_toast(Notification::info(text).id::<NoSetup>(), cx)
+        cx.update(|window, cx| {
+            let (ignored, started) = match started {
+                Ok(read) => read,
+                Err(e) => return not_started(&e, cx),
+            };
+            let told = ignored.is_some();
+            if let Some(text) = ignored {
+                struct FileIgnored;
+                let toast = Notification::error(text).title("Fichier du dépôt ignoré");
+                show_toast(toast.id::<FileIgnored>(), cx);
             }
-            Err(e) if code(&e) == "setup_trust_mismatch" => {
-                review(shell, conn, ws.id, String::new(), window, cx)
+            match started {
+                Some(Ok(())) => {}
+                None if told => {}
+                None => {
+                    struct NoSetup;
+                    let text = "Aucun script de setup dans ce projet";
+                    show_toast(Notification::info(text).id::<NoSetup>(), cx)
+                }
+                Some(Err(e)) if code(&e) == "setup_trust_mismatch" => {
+                    review(shell, conn, ws.id, String::new(), None, window, cx)
+                }
+                Some(Err(e)) => not_started(&e, cx),
             }
-            Err(e) => not_started(&e, cx),
         })
         .ok();
     })
@@ -383,8 +406,8 @@ pub(crate) fn changed_toast(
                         return;
                     }
                     let (id, approved) = (id.clone(), approved.clone());
-                    review(shell.clone(), conn.clone(), id, approved, window, cx);
-                    note.update(cx, |n, cx| n.dismiss(window, cx)).ok();
+                    let (shell, conn, note) = (shell.clone(), conn.clone(), note.clone());
+                    review(shell, conn, id, approved, Some(note), window, cx);
                 })
         });
     show_toast(toast, cx);
@@ -420,20 +443,27 @@ pub(crate) fn needs_trust(s: &v1::SetupInfo) -> bool {
         && !s.hash.is_empty()
 }
 
-/// Montre le script de setup de l'espace `id`, puis le lance s'il est approuvé.
+/// Montre le script de setup de l'espace `id`, puis le lance s'il est approuvé. `note` : le toast qui
+/// y mène, fermé une fois le script (ou l'avis qui en tient lieu) montré, pas avant.
 fn review(
     shell: WeakEntity<Shell>,
     conn: Arc<Connection>,
     id: String,
     approved: String,
+    note: Option<WeakEntity<Notification>>,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let dismiss = move |window: &mut Window, cx: &mut App| {
+        if let Some(note) = note {
+            note.update(cx, |n, cx| n.dismiss(window, cx)).ok();
+        }
+    };
     let Some(ws) = shell.upgrade().and_then(|s| {
         let snap = s.read(cx).projects.read(cx).snapshot()?;
         snap.workspaces.iter().find(|w| w.id == id).cloned()
     }) else {
-        return;
+        return dismiss(window, cx);
     };
     window
         .spawn(cx, async move |cx| {
@@ -458,16 +488,17 @@ fn review(
                             TrustChoice::Always => start(conn.clone(), &id, trust, true, cx),
                         }
                     };
+                    dismiss(window, cx);
                     prompt_setup(&s, on, window, cx);
                 }
-                Ok(None) => show_toast(
-                    Notification::warning(
-                        "Lisez-le dans l'espace : Nyris ne peut pas encore montrer le script d'une \
-                         branche",
-                    )
-                    .title("Script de setup non lancé"),
-                    cx,
-                ),
+                Ok(None) => {
+                    struct Unread;
+                    dismiss(window, cx);
+                    let text = "Lisez-le dans l'espace : Nyris ne peut pas encore montrer le script \
+                                d'une branche";
+                    let toast = Notification::warning(text).title("Script de setup non lancé");
+                    show_toast(toast.id::<Unread>(), cx)
+                }
                 Err(e) => not_started(&e, cx),
             })
             .ok();
@@ -732,7 +763,7 @@ pub(crate) mod tests {
         });
         let (shell, cx) = shell_on(cx, conn.clone(), "w2");
         let (weak, link) = (shell.downgrade(), conn.clone());
-        cx.update(|window, cx| review(weak, link, "w2".into(), String::new(), window, cx));
+        cx.update(|window, cx| review(weak, link, "w2".into(), String::new(), None, window, cx));
         wait_for(cx, "invite", dialog_open);
         frame(cx);
         click(cx, "trust-always");
@@ -801,6 +832,86 @@ pub(crate) mod tests {
             let sent = (req.setup.as_str(), req.approved_setup_hash.as_str());
             assert_eq!(sent, (setup, ""), "{source}");
         }
+    }
+
+    /// « Toujours » vaut pour tous les scripts du projet, versions à venir comprises : l'invite le
+    /// dit, quel que soit celui qu'elle montre.
+    #[gpui::test]
+    fn always_says_what_it_covers(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        for kind in ["setup", "archive", "commands"] {
+            prompted(cx, kind, "make");
+            assert!(cx.debug_bounds("trust-scope").is_some(), "{kind}");
+            click(cx, "trust-skip");
+        }
+        for part in ["tous les scripts", "setup, archive et commandes", "à venir"] {
+            assert!(ALWAYS.contains(part), "{part}");
+        }
+    }
+
+    /// Un autre dialogue s'ouvre pendant la lecture du script : le toast, seul accès, reste.
+    #[gpui::test]
+    fn review_keeps_its_toast_until_shown(cx: &mut TestAppContext) {
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let wait = gate.clone();
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, move |m| match m {
+            Method::WorkspaceCreatePreview(_) => {
+                drop(wait.lock().unwrap());
+                Some(preview_of(branch_setup()))
+            }
+            _ => None,
+        });
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let (weak, link) = (shell.downgrade(), conn.clone());
+        cx.update(|_, cx| changed_toast(weak, link, "w2".into(), String::new(), cx));
+        frame(cx);
+        let held = gate.lock().unwrap();
+        click_toast(cx, "trust-review");
+        prompted(cx, "commands", "autre");
+        drop(held);
+        round_trip(cx, &conn, &asked);
+        click(cx, "trust-skip");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        frame(cx);
+        click_toast(cx, "trust-review");
+        wait_for(cx, "invite", dialog_open);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        frame(cx);
+        assert_eq!(toasts(cx), 0, "montré : le toast part");
+    }
+
+    /// « Relancer le setup », fichier invalide : son erreur est dite, à la place de « Aucun script » ;
+    /// un script local tourne quand même.
+    #[gpui::test]
+    fn run_setup_tells_the_file_error(cx: &mut TestAppContext) {
+        let settings = Arc::new(std::sync::Mutex::new(v1::ProjectSettings {
+            file: "orca.yaml".into(),
+            file_error: "ligne 3 : tabulation".into(),
+            local_setup: "make".into(),
+            ..Default::default()
+        }));
+        let now = settings.clone();
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, move |m| match m {
+            Method::ProjectSettingsGet(_) => {
+                Some(Reply::ProjectSettings(now.lock().unwrap().clone()))
+            }
+            _ => None,
+        });
+        let (_shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let run = |cx: &mut VisualTestContext| {
+            cx.dispatch_action(crate::commands::RunSetup);
+            round_trip(cx, &conn, &asked);
+            round_trip(cx, &conn, &asked);
+            (toasts(cx), setup_runs(&asked).len())
+        };
+        assert_eq!(run(cx), (1, 1), "l'erreur, et le script local");
+        settings.lock().unwrap().local_setup.clear();
+        assert_eq!(run(cx), (1, 1), "l'erreur seule");
+        // Un toast par identifiant : « Aucun script » s'ajoute à l'erreur au lieu de la remplacer.
+        settings.lock().unwrap().file_error.clear();
+        assert_eq!(run(cx), (2, 1), "« Aucun script », un autre toast");
     }
 
     /// « Toujours » : `always_trust`, et l'empreinte du script montré.
