@@ -1694,17 +1694,38 @@ mod daemon_tests {
         let Some((mut h, shell, _, root)) = with_repo(cx, dir.path()) else {
             return;
         };
+        // Noms validés par la barre (émis tout de suite, avant toute requête).
+        let renamed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = renamed.clone();
+        let sidebar = shell.read_with(h.cx, |s, _| s.sidebar.clone());
+        h.cx.update(|_, cx| {
+            cx.subscribe(&sidebar, move |_, e: &SidebarEvent, _| {
+                if let SidebarEvent::Rename { name, .. } = e {
+                    seen.borrow_mut().push(name.clone());
+                }
+            })
+            .detach()
+        });
         h.cx.simulate_keystrokes("f2");
         wait(&mut h, "champ ouvert", |h| editing(h, &shell));
         h.cx.simulate_input("x");
         h.cx.simulate_keystrokes("escape");
         wait(&mut h, "champ fermé", |h| !editing(h, &shell));
         assert!(list_focused(&mut h, &shell));
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        frame(h.cx);
-        let w = ws(&mut h, &shell, &root).unwrap();
-        assert_eq!(w.display_name, "");
-        assert!(!w.display_name_pinned);
+        assert!(
+            renamed.borrow().is_empty(),
+            "Échap envoie {:?}",
+            renamed.borrow()
+        );
+        // Le renommage suivant passe : seul lui est envoyé.
+        h.cx.simulate_keystrokes("f2");
+        wait(&mut h, "champ rouvert", |h| editing(h, &shell));
+        h.cx.simulate_input("y");
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "nom posé", |h| {
+            ws(h, &shell, &root).is_some_and(|w| w.display_name == "y")
+        });
+        assert_eq!(*renamed.borrow(), ["y"]);
     }
 
     /// Nom vidé : `display_name: ""` avec `display_name_pinned: false`, le nom redevient
