@@ -177,9 +177,14 @@ pub struct Shell {
 impl Shell {
     pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut shell = Self::build(paths, window, cx);
-        shell.launch_focus = true;
-        shell.connect(true, window, cx);
+        shell.launch(window, cx);
         shell
+    }
+
+    /// Lancement : connexion au démon ; le premier panneau prendra le focus s'il est encore libre.
+    fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.launch_focus = true;
+        self.connect(true, window, cx);
     }
 
     /// La coquille sans connexion au démon (les tests s'arrêtent là). Focus sur la racine : aucune
@@ -3004,23 +3009,43 @@ mod daemon_tests {
     }
 
     /// Course du lancement : un dialogue (la palette) ou la liste de la barre qui a pris le focus
-    /// avant que le premier panneau n'arrive le garde ; le panneau ne le reprend pas.
+    /// avant que le premier panneau n'arrive le garde ; le panneau ne le reprend pas. La coquille
+    /// est construite sans connexion, le focus déplacé, puis le lancement part (`launch`) : aucun
+    /// panneau ne peut arriver avant.
     fn launch_race(cx: &mut TestAppContext, sidebar: bool) {
-        use crate::test_support::{frame, init, open_shell, wait as wait_for};
+        use crate::test_support::{Harness, frame, init, wait as wait_for};
         let Some((daemon, conn)) = init(cx) else {
             return;
         };
-        let (mut h, shell) = open_shell(cx, daemon, conn);
+        let paths = daemon.paths.clone();
+        let mut shell = None;
+        let (_, vcx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Shell::build(paths, window, cx));
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        vcx.update(|window, _| window.activate_window());
+        let shell = shell.unwrap();
+        let mut h = Harness {
+            daemon,
+            conn,
+            shell: Some(shell.clone()),
+            target: None,
+            cx: vcx,
+        };
         let list = shell.read_with(h.cx, |s, cx| s.sidebar.read(cx).focus_handle().clone());
         h.cx.update(|window, cx| {
             let root = shell.read(cx).focus_handle.clone();
-            assert!(root.is_focused(window), "rien chargé encore");
+            assert!(root.is_focused(window), "focus de départ à la racine");
             if sidebar {
                 window.focus(&list, cx);
             } else {
                 window.dispatch_action(Box::new(OpenPalette), cx);
             }
         });
+        frame(h.cx);
+        h.cx.update(|window, cx| shell.update(cx, |s, cx| s.launch(window, cx)));
         wait_for(&mut h, "premier panneau", |h| h.panes().len() == 1);
         let first = h.panes()[0].clone();
         // Quelques images de plus : un focus en retard aurait le temps d'arriver.
