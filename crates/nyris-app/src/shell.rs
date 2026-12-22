@@ -2911,10 +2911,8 @@ pub(crate) mod tests {
         assert_eq!(name, "ab");
         assert!(cx.debug_bounds("delete-confirm").is_none());
         let deletions = |m: &Method| {
-            matches!(
-                m,
-                Method::WorkspaceDeleteCheck(_) | Method::ProjectSettingsGet(_)
-            )
+            matches!(m, Method::WorkspaceDeleteCheck(_) | Method::SetupRun(_))
+                || matches!(m, Method::WorkspaceCreatePreview(p) if !p.workspace_id.is_empty())
         };
         assert!(!asked.lock().unwrap().iter().any(deletions));
         // Un seul dialogue : Échap une fois.

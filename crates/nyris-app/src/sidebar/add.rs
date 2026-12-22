@@ -16,6 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use nyris_protocol::v1;
 use nyris_runtime::client::{ClientError, Connection};
 
+use super::trust::enter_runs;
 use super::{call, error_text, project_conn, root_workspace};
 use crate::menus::show_toast;
 use crate::shell::Shell;
@@ -86,7 +87,8 @@ async fn add_path(
     }
 }
 
-/// « <nom> n'est pas un dépôt git. » : « Ajouter comme dossier » (Entrée) ou « Annuler » (Échap).
+/// « <nom> n'est pas un dépôt git. » : « Ajouter comme dossier », ou « Annuler » (Échap), focalisé à
+/// l'ouverture : Entrée le presse.
 fn offer_folder(
     shell: WeakEntity<Shell>,
     conn: Arc<Connection>,
@@ -107,6 +109,7 @@ fn offer_folder(
             })
             .detach();
     });
+    let cancel = cx.focus_handle();
     window.open_alert_dialog(cx, move |alert, _, _| {
         let (button, enter) = (add.clone(), add.clone());
         alert
@@ -118,6 +121,7 @@ fn offer_folder(
                     .child(
                         Button::new("add-folder-cancel")
                             .label("Annuler")
+                            .track_focus(&cancel)
                             .debug_selector(|| "add-folder-cancel".into())
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
@@ -129,10 +133,7 @@ fn offer_folder(
                             .on_click(move |_, window, cx| button(window, cx)),
                     ),
             )
-            .on_ok(move |_, window, cx| {
-                enter(window, cx);
-                false
-            })
+            .on_ok(enter_runs(&cancel, move |window, cx| enter(window, cx)))
     });
 }
 
@@ -184,7 +185,7 @@ pub fn create_repository(shell: &Shell, window: &mut Window, cx: &mut Context<Sh
     open_create(cx.weak_entity(), conn, home, window, cx);
 }
 
-/// Dialogue « Créer un dépôt » : Entrée et ⌘Entrée créent, Échap ferme ; une erreur s'affiche
+/// Dialogue « Créer un dépôt » : Entrée (sauf sur « Annuler ») et ⌘Entrée créent, Échap ferme ; une erreur s'affiche
 /// sous le nom, le dialogue reste ouvert.
 fn open_create(
     shell: WeakEntity<Shell>,
@@ -197,6 +198,7 @@ fn open_create(
     #[cfg(test)]
     tests::CREATE.with(|c| *c.borrow_mut() = Some(view.clone()));
     let shown = view.clone();
+    let cancel = cx.focus_handle();
     window.open_dialog(cx, move |dialog, _, cx| {
         let view = shown.clone();
         let (ok_view, button_view) = (view.clone(), view.clone());
@@ -206,15 +208,15 @@ fn open_create(
             .keyboard(true)
             .w(px(480.))
             .child(view.clone())
-            .on_ok(move |_, window, cx| {
-                ok_view.update(cx, |v, cx| v.submit(window, cx));
-                false
-            })
+            .on_ok(enter_runs(&cancel, move |window, cx| {
+                ok_view.update(cx, |v, cx| v.submit(window, cx))
+            }))
             .footer(
                 DialogFooter::new()
                     .child(
                         Button::new("create-repo-cancel")
                             .label("Annuler")
+                            .track_focus(&cancel)
                             .debug_selector(|| "create-repo-cancel".into())
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
@@ -407,7 +409,13 @@ impl Render for CreateRepo {
 pub(crate) mod tests {
     use std::cell::RefCell;
 
+    use gpui::TestAppContext;
+    use nyris_protocol::v1::request::Method;
+
     use super::*;
+    use crate::sidebar::new_workspace::tests::{
+        WORKTREE, dialog_open, fake_with, frame, press, round_trip, shell_on, wait_for,
+    };
 
     thread_local! {
         /// Dernier dialogue « Créer un dépôt » ouvert.
@@ -425,6 +433,54 @@ pub(crate) mod tests {
         }
         for good in ["neuf", "é-1"] {
             assert_eq!(validate_repo_name(good), Ok(()), "{good:?}");
+        }
+    }
+
+    /// Entrée sur « Annuler » focalisé n'ajoute rien ; sur « Ajouter comme dossier », elle ajoute.
+    #[gpui::test]
+    fn enter_on_cancel_adds_no_folder(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |_| None);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let open = |cx: &mut gpui::VisualTestContext| {
+            let (shell, conn) = (shell.downgrade(), conn.clone());
+            cx.update(|window, cx| offer_folder(shell, conn, "/r/notes".into(), window, cx));
+            frame(cx);
+        };
+        let added = |m: &Method| matches!(m, Method::ProjectAdd(a) if a.as_folder);
+        open(cx);
+        press(cx, "enter");
+        assert!(!dialog_open(cx));
+        round_trip(cx, &conn, &asked);
+        assert!(!asked.lock().unwrap().iter().any(added));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        open(cx);
+        press(cx, "tab");
+        press(cx, "enter");
+        wait_for(cx, "ajouté", |_| asked.lock().unwrap().iter().any(added));
+    }
+
+    /// « Créer un dépôt » : Entrée dans « Nom » crée ; sur « Annuler » focalisé, elle ferme sans créer.
+    #[gpui::test]
+    fn enter_on_cancel_creates_nothing(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |_| None);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let created = |m: &Method| matches!(m, Method::ProjectCreate(c) if c.name == "a");
+        for cancel in [true, false] {
+            let (weak, link) = (shell.downgrade(), conn.clone());
+            cx.update(|window, cx| open_create(weak, link, "/r".into(), window, cx));
+            frame(cx);
+            cx.simulate_keystrokes("a");
+            if cancel {
+                press(cx, "tab");
+            }
+            press(cx, "enter");
+            assert_eq!(!dialog_open(cx), cancel);
+            round_trip(cx, &conn, &asked);
+            assert_eq!(asked.lock().unwrap().iter().any(created), !cancel);
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            frame(cx);
         }
     }
 }

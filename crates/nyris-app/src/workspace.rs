@@ -3518,6 +3518,19 @@ pub(crate) mod close_tests {
         s.wait_killed("b");
     }
 
+    /// Entrée sur « Annuler » focalisé annule : le programme tourne encore.
+    #[gpui::test]
+    fn enter_on_cancel_keeps_the_pane(cx: &mut TestAppContext) {
+        let mut s = setup(cx, None);
+        FAKE.with(|f| *f.borrow_mut() = Some(Some(v1::ProbeState::Busy)));
+        s.close();
+        assert!(s.dialog());
+        crate::sidebar::new_workspace::tests::press(s.cx, "tab");
+        crate::sidebar::new_workspace::tests::press(s.cx, "enter");
+        assert!(!s.dialog(), "annulé");
+        assert_eq!(s.panes(), ["a", "b"]);
+    }
+
     /// « Ne plus demander » cochée, puis « Fermer quand même » : `terminal.confirm_close_running` à faux
     /// dans `settings.json`, autres clés gardées ; le panneau suivant se ferme sans sonde.
     #[gpui::test]

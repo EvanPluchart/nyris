@@ -24,6 +24,7 @@ use nyris_runtime::client::{ClientError, Connection};
 
 use crate::gpui_tokio::Tokio;
 use crate::menus::{AppSettings, save_settings, show_toast};
+use crate::sidebar::trust::enter_runs;
 
 /// Attente de la sonde, puis confirmation demandée (Orca `RUNNING_CLOSE_PROBE_TIMEOUT_MS`).
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -110,6 +111,7 @@ pub(crate) fn confirm(
             close(window, cx);
         })
     };
+    let cancel = cx.focus_handle();
     window.open_alert_dialog(cx, move |alert, _, _| {
         let (button, enter) = (close.clone(), close.clone());
         alert
@@ -122,6 +124,7 @@ pub(crate) fn confirm(
                     .child(
                         Button::new("close-running-cancel")
                             .label("Annuler")
+                            .track_focus(&cancel)
                             .debug_selector(|| "close-running-cancel".into())
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
@@ -133,10 +136,7 @@ pub(crate) fn confirm(
                             .on_click(move |_, window, cx| button(window, cx)),
                     ),
             )
-            .on_ok(move |_, window, cx| {
-                enter(window, cx);
-                false
-            })
+            .on_ok(enter_runs(&cancel, move |window, cx| enter(window, cx)))
     });
 }
 

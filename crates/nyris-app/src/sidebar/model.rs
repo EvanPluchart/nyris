@@ -319,6 +319,7 @@ impl ProjectsModel {
     /// Nouvel instantané ; sans projet, le profil d'Orca est cherché.
     fn adopt_snapshot(&mut self, mut snapshot: v1::ProjectSnapshot, cx: &mut Context<Self>) {
         self.ops.overlay(&mut snapshot);
+        self.ops.reread(cx.background_executor().now());
         self.snapshot = Some(snapshot);
         cx.notify();
         self.probe_orca(cx);

@@ -83,10 +83,15 @@ fn same(a: &v1::DeleteCheck, b: &v1::DeleteCheck) -> bool {
         (
             (c.mode.clone(), c.branch.clone(), c.dirty),
             c.dirty_files.clone(),
-            (c.archive_script.clone(), c.archive_hash.clone()),
+            (archive(c), c.archive_source.clone()),
         )
     };
     key(a) == key(b)
+}
+
+/// Script d'archive de `c` et son empreinte.
+fn archive(c: &v1::DeleteCheck) -> (String, String) {
+    (c.archive_script.clone(), c.archive_hash.clone())
 }
 
 /// ⌘⇧⌫, palette et menu : l'espace visé ; rien sur un projet.
@@ -145,7 +150,7 @@ pub fn delete_workspace(
         ws,
     };
     if ask || unsettled || confirms(cx) {
-        show(target, None, false, window, cx);
+        show(target, None, None, window, cx);
     } else {
         delete_checked(target, None, window, cx);
     }
@@ -233,6 +238,12 @@ fn delete_checked(target: Target, again: Option<Order>, window: &mut Window, cx:
                     return Some(launch(&target, order, window, cx));
                 }
                 target.over(cx);
+                if again.as_ref().is_some_and(|order| order.always) {
+                    not_trusted(
+                        "L'état de l'espace a changé avant que l'archive ne tourne",
+                        cx,
+                    );
+                }
                 match check {
                     // Un autre dialogue ouvert pendant la lecture : il garde la place.
                     Ok(_) if window.has_active_dialog(cx) => None,
@@ -244,7 +255,8 @@ fn delete_checked(target: Target, again: Option<Order>, window: &mut Window, cx:
                         None
                     }
                     Ok(c) => {
-                        show(target, Some(c), again.is_some(), window, cx);
+                        let failed = again.map(|order| archive(&order.shown));
+                        show(target, Some(c), failed, window, cx);
                         None
                     }
                     Err(e) => Some(Task::ready(Err(e))),
@@ -352,22 +364,26 @@ fn finish(target: Target, order: Order, window: AnyWindowHandle) -> Claim {
     })
 }
 
-/// Empreinte du script d'archive que l'opération a exécuté.
-// ponytail: `OperationResult` ne la donne pas encore (demandé à la tâche 8, `archive_hash`) ;
-// l'absence de l'avertissement `archive_untrusted` ne prouve rien, le script a pu disparaître du
-// fichier entre-temps. Jusque-là, « Toujours » n'est pas enregistré.
-fn archive_run(_: &v1::OperationResult) -> Option<&str> {
-    None
+/// Empreinte du script d'archive du dépôt que l'opération a exécuté ; `None` : aucun, ou démon qui ne
+/// le dit pas.
+fn archive_run(result: &v1::OperationResult) -> Option<&str> {
+    Some(result.archive_hash.as_str()).filter(|h| !h.is_empty())
+}
+
+const NOT_TRUSTED: &str = "« Toujours » non enregistré";
+
+/// « Toujours » choisi devant une archive, et perdu.
+fn not_trusted(why: &str, cx: &mut App) {
+    let toast = Notification::warning(why.to_owned()).title(NOT_TRUSTED);
+    show_toast(toast, cx);
 }
 
 /// « Toujours » choisi devant l'archive de `shown` : enregistré si c'est elle qui a tourné (`run`),
 /// jamais avant, sinon dit.
 fn trust_archive(target: &Target, shown: v1::DeleteCheck, run: Option<&str>, cx: &mut App) {
-    const TITLE: &str = "« Toujours » non enregistré";
     if run != Some(shown.archive_hash.as_str()) {
         let text = "Nyris ne peut pas confirmer que ce script d'archive a tourné";
-        show_toast(Notification::warning(text).title(TITLE), cx);
-        return;
+        return not_trusted(text, cx);
     }
     let trust = v1::HookTrust {
         project_id: target.ws.project_id.clone(),
@@ -380,7 +396,7 @@ fn trust_archive(target: &Target, shown: v1::DeleteCheck, run: Option<&str>, cx:
     let sent = call(cx, async move { conn.hook_trust(trust).await });
     cx.spawn(async move |cx| {
         if let Err(e) = sent.await {
-            let toast = Notification::error(error_text(&e)).title(TITLE);
+            let toast = Notification::error(error_text(&e)).title(NOT_TRUSTED);
             cx.update(|cx| show_toast(toast, cx));
         }
     })
@@ -454,28 +470,32 @@ fn archive_failed(target: Target, order: Order, output: &str, window: &mut Windo
     });
 }
 
-/// Ouvre « Supprimer l'espace » sur l'état `known`, ou le lit (« Vérification… »). `anyway` : après
-/// « Supprimer quand même », l'état ayant changé.
+/// Ouvre « Supprimer l'espace » sur l'état `known`, ou le lit (« Vérification… »). `failed` : après
+/// « Supprimer quand même », l'état ayant changé, l'archive (`archive`) dont l'échec est constaté.
 fn show(
     target: Target,
     known: Option<v1::DeleteCheck>,
-    anyway: bool,
+    failed: Option<(String, String)>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let cancel_focus = cx.focus_handle();
     let handle = cancel_focus.clone();
+    let error = failed.as_ref().map(|failed| match &known {
+        Some(c) if archive(c) != *failed => ARCHIVE_CHANGED.into(),
+        _ => CHANGED.into(),
+    });
     let view = cx.new(|_| DeleteSpace {
         target,
         check: None,
         shown_at: None,
         cancel_focus: handle,
-        anyway,
+        failed,
         unread: false,
         approval: None,
         dont_ask: false,
         busy: false,
-        error: anyway.then(|| CHANGED.into()),
+        error,
         dialog: None,
         closed: false,
     });
@@ -535,6 +555,8 @@ fn show(
 }
 
 const CHANGED: &str = "L'état de l'espace a changé : relisez avant de confirmer";
+const ARCHIVE_CHANGED: &str =
+    "Le script d'archive a changé : s'il échoue, l'espace ne sera pas supprimé";
 
 /// Contenu du dialogue.
 pub(crate) struct DeleteSpace {
@@ -545,8 +567,8 @@ pub(crate) struct DeleteSpace {
     shown_at: Option<Instant>,
     /// Bouton « Annuler ».
     cancel_focus: FocusHandle,
-    /// Passe outre l'échec du script d'archive, déjà constaté.
-    anyway: bool,
+    /// Script d'archive dont l'échec est constaté : passé outre, tant que l'espace a encore celui-là.
+    failed: Option<(String, String)>,
     /// La vérification a échoué.
     unread: bool,
     /// Archive de `check` approuvée ici ; vrai : pour tout le projet.
@@ -574,12 +596,18 @@ impl DeleteSpace {
         .detach();
     }
 
-    /// Montre l'état `c`. Sale : le focus va à « Annuler », et « Forcer » attend `ARMING`.
+    /// L'état montré vient de prendre la place d'un autre, ou ferait perdre des changements : le focus
+    /// va à « Annuler », et le bouton qui supprime attend `ARMING`.
+    fn careful(&self) -> bool {
+        self.dirty() || self.error.is_some()
+    }
+
+    /// Montre l'état `c`.
     fn set_check(&mut self, c: v1::DeleteCheck, window: &mut Window, cx: &mut Context<Self>) {
-        if c.dirty {
+        self.check = Some(c);
+        if self.careful() {
             window.focus(&self.cancel_focus, cx);
         }
-        self.check = Some(c);
         self.shown_at = Some(cx.background_executor().now());
         cx.notify();
     }
@@ -686,8 +714,7 @@ impl DeleteSpace {
             })
             .ok();
         };
-        let (file, script) = (&c.archive_file, &c.archive_script);
-        trust::prompt(file, "archive", script, &c.archive_hash, on, window, cx);
+        trust::prompt_archive(&c, on, window, cx);
     }
 
     /// « Supprimer », ou « Forcer », qui relit l'état d'abord : changé, il est montré et tout est à
@@ -701,7 +728,7 @@ impl DeleteSpace {
             return;
         }
         let now = cx.background_executor().now();
-        if c.dirty
+        if self.careful()
             && self
                 .shown_at
                 .is_none_or(|at| now.duration_since(at) < ARMING)
@@ -744,7 +771,7 @@ impl DeleteSpace {
         let req = v1::WorkspaceDelete {
             workspace_id: self.target.ws.id.clone(),
             force: c.dirty,
-            ignore_archive_failure: self.anyway,
+            ignore_archive_failure: self.failed.as_ref() == Some(&archive(&c)),
             approved_archive_hash: self
                 .approval
                 .map(|_| c.archive_hash.clone())
@@ -1270,23 +1297,166 @@ pub(crate) mod tests {
         refuse.store(false, std::sync::atomic::Ordering::Relaxed);
         click(cx, "delete-archive-approve");
         click(cx, "trust-always");
+        // Après un refus, « Supprimer » ne répond qu'au bout d'un instant.
+        after(cx, 500);
         click(cx, "delete-confirm");
         wait_for(cx, "fermé", |cx| !dialog_open(cx));
         round_trip(cx, &conn, &asked);
         assert!(!sent(&asked, trusted), "archive pas encore exécutée");
-        finished(&shell, cx, "op", Outcome::Result(Default::default()));
-        round_trip(cx, &conn, &asked);
-        assert!(!sent(&asked, trusted), "exécution non prouvée");
-        assert_eq!(toasts(cx), 1, "dit");
-
-        // Ce que fera `finish` une fois l'empreinte exécutée connue.
-        let target = view.read_with(cx, |v, _| v.target.clone());
-        for (run, recorded) in [("autre", false), (trust::tests::HASH, true)] {
-            cx.update(|_, cx| trust_archive(&target, untrusted_archive(), Some(run), cx));
+        // L'issue ne dit pas que ce script a tourné (aucun, ou un autre) : rien, et c'est dit.
+        for (n, run, recorded) in [
+            (1, "", false),
+            (1, "autre", false),
+            (0, trust::tests::HASH, true),
+        ] {
+            let result = v1::OperationResult {
+                archive_hash: run.into(),
+                ..Default::default()
+            };
+            finished(&shell, cx, "op", Outcome::Result(result));
             round_trip(cx, &conn, &asked);
+            assert_eq!(toasts(cx), n, "dit : {run}");
             let exact = |m: &Method| matches!(m, Method::HookTrust(t) if t.always && t.kind == "archive" && t.project_id == "p-orca" && t.file == "orca.yaml" && t.hash == trust::tests::HASH);
             assert_eq!(sent(&asked, exact), recorded, "{run}");
+            // La même suppression, de nouveau, pour l'issue suivante.
+            if !recorded {
+                cx.update(|window, cx| window.clear_notifications(cx));
+                after(cx, 1000);
+                open_on(&shell, cx);
+                click(cx, "delete-archive-approve");
+                click(cx, "trust-always");
+                click(cx, "delete-confirm");
+                wait_for(cx, "fermé", |cx| !dialog_open(cx));
+                round_trip(cx, &conn, &asked);
+            }
         }
+    }
+
+    /// Source `both` : l'invite de l'archive dit que le script local, non montré, tourne aussi.
+    #[gpui::test]
+    fn local_archive_is_announced(cx: &mut TestAppContext) {
+        let source = Arc::new(std::sync::Mutex::new("file"));
+        let now = source.clone();
+        let (conn, _dir, _) = daemon(cx, move || v1::DeleteCheck {
+            archive_source: now.lock().unwrap().to_string(),
+            ..untrusted_archive()
+        });
+        let (shell, cx) = shell_on(cx, conn, "w2");
+        for (s, told) in [("file", false), ("both", true)] {
+            *source.lock().unwrap() = s;
+            open_on(&shell, cx);
+            click(cx, "delete-archive-approve");
+            assert!(cx.debug_bounds("trust-run").is_some());
+            assert_eq!(cx.debug_bounds("trust-local").is_some(), told, "{s}");
+            click(cx, "trust-skip");
+            escape(cx);
+        }
+    }
+
+    /// Faux démon dont l'état des espaces se change en cours de test.
+    fn changing(
+        cx: &mut TestAppContext,
+        first: v1::DeleteCheck,
+    ) -> (
+        Arc<std::sync::Mutex<v1::DeleteCheck>>,
+        (Arc<Connection>, tempfile::TempDir, Asked),
+    ) {
+        let state = Arc::new(std::sync::Mutex::new(first));
+        let now = state.clone();
+        (state, daemon(cx, move || now.lock().unwrap().clone()))
+    }
+
+    /// Relu propre mais différent (un agent a commité) : montré, « Annuler » focalisé, et
+    /// « Supprimer » ignoré tant qu'il vient d'apparaître (second clic d'un double-clic).
+    #[gpui::test]
+    fn changed_but_clean_is_asked_again(cx: &mut TestAppContext) {
+        let (state, (conn, _dir, asked)) = changing(cx, dirty());
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_on(&shell, cx);
+        after(cx, 500);
+        *state.lock().unwrap() = clean();
+        click(cx, "delete-force");
+        wait_for(cx, "état relu", |cx| {
+            view.read_with(cx, |v, _| v.ok_label() == "Supprimer")
+        });
+        frame(cx);
+        assert!(cx.debug_bounds("delete-error").is_some(), "dit");
+        let cancel = view.read_with(cx, |v, _| v.cancel_focus.clone());
+        assert!(cx.update(|window, _| cancel.is_focused(window)));
+        click(cx, "delete-confirm");
+        round_trip(cx, &conn, &asked);
+        assert!(deletions(&asked).is_empty(), "trop tôt");
+        after(cx, 500);
+        click(cx, "delete-confirm");
+        wait_for(cx, "fermé", |cx| !dialog_open(cx));
+        assert!(!deletions(&asked)[0].force);
+    }
+
+    /// « Supprimer quand même » sur un script d'archive qui a changé depuis son échec : le dialogue
+    /// se rouvre, et l'échec du nouveau script bloquera ; le « Toujours » donné à l'ancien est perdu,
+    /// un toast le dit.
+    #[gpui::test]
+    fn changed_archive_is_not_ignored(cx: &mut TestAppContext) {
+        let (state, (conn, _dir, asked)) = changing(cx, untrusted_archive());
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        open_on(&shell, cx);
+        click(cx, "delete-archive-approve");
+        click(cx, "trust-always");
+        click(cx, "delete-confirm");
+        wait_for(cx, "fermé", |cx| !dialog_open(cx));
+        round_trip(cx, &conn, &asked);
+        {
+            let mut state = state.lock().unwrap();
+            state.archive_script = "rm -rf /tmp/autre".into();
+            state.archive_hash = "autre".into();
+        }
+        finished(
+            &shell,
+            cx,
+            "op-0",
+            Outcome::Error(refusal("archive_hook_failed")),
+        );
+        click(cx, "delete-anyway");
+        wait_for(cx, "rouvert", |cx| {
+            cx.debug_bounds("delete-confirm").is_some()
+        });
+        assert_eq!(toasts(cx), 1, "« Toujours » non enregistré");
+        after(cx, 500);
+        click(cx, "delete-confirm");
+        wait_for(cx, "relancée", |_| deletions(&asked).len() == 2);
+        let again = deletions(&asked).remove(1);
+        assert!(!again.ignore_archive_failure);
+        assert_eq!(again.approved_archive_hash, "", "approbation tombée");
+    }
+
+    /// Suppression finie pendant une perte d'événements : l'instantané relu met le voisin à sa place,
+    /// et la touche répétée ne le supprime pas sans demander ; une seconde après, elle le peut.
+    #[gpui::test]
+    fn deletion_ended_while_events_were_lost(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = daemon(cx, clean);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        never_ask(cx);
+        select(&shell, cx, "ws:w10");
+        cx.dispatch_action(DeleteWorkspace);
+        wait_for(cx, "partie", |_| !deletions(&asked).is_empty());
+        round_trip(cx, &conn, &asked);
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| m.resync(cx)).detach();
+        after(cx, 5000);
+        projects.update(cx, |m, cx| {
+            let mut snap = plan::fixture();
+            snap.revision = 100;
+            snap.workspaces.retain(|w| w.id != "w10");
+            m.take_snapshot(snap, cx)
+        });
+        select(&shell, cx, "ws:gitlab-mr");
+        cx.dispatch_action(DeleteWorkspace);
+        frame(cx);
+        assert!(dialog_open(cx), "liste toute fraîche");
+        escape(cx);
+        assert_eq!(deletions(&asked).len(), 1);
+        cx.dispatch_action(DeleteWorkspace);
+        wait_for(cx, "sans dialogue", |_| deletions(&asked).len() == 2);
     }
 
     /// Faux démon : propre jusqu'à la première suppression, qu'il refuse, sale ensuite.

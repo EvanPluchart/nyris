@@ -39,7 +39,8 @@ pub enum TrustChoice {
 
 /// Invite sur `content`, d'empreinte `hash`, de nature `kind` (`setup`, `archive`, `commands`) dans
 /// le fichier `file` du dépôt ; `on` reçoit le choix, l'invite fermée. Contenu ou empreinte
-/// inconnus : rien ne s'approuve.
+/// inconnus : rien ne s'approuve. Les commandes rapides du dépôt (T13) passent par elle.
+#[cfg_attr(not(test), expect(dead_code))]
 pub fn prompt(
     file: &str,
     kind: &str,
@@ -62,6 +63,30 @@ pub(crate) fn prompt_setup(
 ) {
     let local = s.source == "both";
     open(&s.file, "setup", &s.script, &s.hash, local, on, window, cx);
+}
+
+/// `prompt` sur le script d'archive de `c`, source `both` dite comme celle d'un setup.
+pub(crate) fn prompt_archive(
+    c: &v1::DeleteCheck,
+    on: impl Fn(TrustChoice, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (file, script, local) = (
+        &c.archive_file,
+        &c.archive_script,
+        c.archive_source == "both",
+    );
+    open(
+        file,
+        "archive",
+        script,
+        &c.archive_hash,
+        local,
+        on,
+        window,
+        cx,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -141,6 +166,21 @@ fn open(
 pub(crate) fn enter_presses_the_button(_: &ClickEvent, _: &mut Window, cx: &mut App) -> bool {
     cx.propagate();
     false
+}
+
+/// `on_ok` d'un dialogue où Entrée lance `run`, sauf « Annuler » (`cancel`) focalisé, qu'elle presse.
+pub(crate) fn enter_runs(
+    cancel: &FocusHandle,
+    run: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static {
+    let cancel = cancel.clone();
+    move |e, window, cx| {
+        if cancel.is_focused(window) {
+            return enter_presses_the_button(e, window, cx);
+        }
+        run(window, cx);
+        false
+    }
 }
 
 fn title(kind: &str, file: &str) -> String {
@@ -321,17 +361,17 @@ pub(crate) fn run_setup(shell: &Shell, window: &mut Window, cx: &mut Context<She
     let shell = cx.weak_entity();
     cx.spawn_in(window, async move |_, cx| {
         let started = {
-            let (conn, project, id) = (conn.clone(), ws.project_id.clone(), ws.id.clone());
+            let (conn, ws) = (conn.clone(), ws.clone());
             call(cx, async move {
-                let s = conn.project_settings_get(&project).await?;
+                let s = setup_of(&conn, &ws).await?;
                 // Fichier invalide : ignoré, et dit ; le script local, lui, tourne.
                 let ignored =
                     (!s.file_error.is_empty()).then(|| file_error(&s.file, &s.file_error));
                 // Sans setup, rien à relancer : `None`.
-                if s.local_setup.trim().is_empty() && s.file_setup.trim().is_empty() {
+                if s.source.is_empty() {
                     return Ok((ignored, None));
                 }
-                Ok((ignored, Some(conn.setup_run(&id, "").await)))
+                Ok((ignored, Some(conn.setup_run(&ws.id, "").await)))
             })
             .await
         };
@@ -351,7 +391,7 @@ pub(crate) fn run_setup(shell: &Shell, window: &mut Window, cx: &mut Context<She
                 None if told => {}
                 None => {
                     struct NoSetup;
-                    let text = "Aucun script de setup dans ce projet";
+                    let text = "Aucun script de setup dans cet espace";
                     show_toast(Notification::info(text).id::<NoSetup>(), cx)
                 }
                 Some(Err(e)) if code(&e) == "setup_trust_mismatch" => {
@@ -413,26 +453,32 @@ pub(crate) fn changed_toast(
     show_toast(toast, cx);
 }
 
-/// Script de setup que porterait un espace neuf de la branche de `ws`. `approved` : l'empreinte que
-/// le démon vient de refuser pour cet espace ; `None` si le script reçu est celui-là, ou un script
-/// déjà approuvé : ce n'est pas celui de la branche, le montrer comme tel mentirait.
-// ponytail: aucune requête ne donne le script d'un espace existant, et l'aperçu lit encore le
-// checkout principal ; à remplacer par une requête du démon. D'ici là, `setup_run` compare
-// l'empreinte montrée à celle de la branche, tant que le projet n'est pas « toujours » approuvé :
-// d'où l'ordre de `start`.
+/// Setup de l'espace `ws`, lu dans son worktree. Un démon qui ne connaît pas `workspace_id` rend
+/// celui du checkout principal.
+async fn setup_of(conn: &Connection, ws: &v1::Workspace) -> Result<v1::SetupInfo, ClientError> {
+    let req = v1::WorkspaceCreatePreview {
+        project_id: ws.project_id.clone(),
+        branch: ws.branch.clone(),
+        existing_branch: true,
+        workspace_id: ws.id.clone(),
+        ..Default::default()
+    };
+    let preview = conn.workspace_create_preview(req).await?;
+    Ok(preview.setup.unwrap_or_default())
+}
+
+/// Script de setup de `ws` à approuver. `approved` : l'empreinte que le démon vient de refuser pour
+/// cet espace ; `None` si le script reçu est celui-là, ou un script déjà approuvé : ce n'est pas
+/// celui de l'espace (démon qui a lu le checkout principal), le montrer comme tel mentirait.
+/// `setup_run` compare encore l'empreinte montrée à celle de l'espace, tant que le projet n'est pas
+/// « toujours » approuvé : d'où l'ordre de `start`.
 async fn script_of(
     conn: Arc<Connection>,
     ws: v1::Workspace,
     approved: String,
 ) -> Result<Option<v1::SetupInfo>, ClientError> {
-    let req = v1::WorkspaceCreatePreview {
-        project_id: ws.project_id,
-        branch: ws.branch,
-        existing_branch: true,
-        ..Default::default()
-    };
-    let setup = conn.workspace_create_preview(req).await?.setup;
-    Ok(setup.filter(|s| needs_trust(s) && s.hash != approved))
+    let setup = setup_of(&conn, &ws).await?;
+    Ok(Some(setup).filter(|s| needs_trust(s) && s.hash != approved))
 }
 
 /// Script du dépôt pas encore approuvé, dont le contenu et l'empreinte sont connus.
@@ -723,6 +769,16 @@ pub(crate) mod tests {
         asked.iter().filter_map(run).collect()
     }
 
+    /// Espaces dont le setup a été demandé.
+    fn asked_of(asked: &Asked) -> Vec<String> {
+        let asked = asked.lock().unwrap();
+        let of = |m: &Method| match m {
+            Method::WorkspaceCreatePreview(p) => Some(p.workspace_id.clone()),
+            _ => None,
+        };
+        asked.iter().filter_map(of).collect()
+    }
+
     /// Setup sauté (`setup_trust_mismatch`) : toast, « Revoir » montre le script de la branche, puis
     /// `setup_run` avec son empreinte ; « Toujours » étend ensuite la confiance au projet.
     #[gpui::test]
@@ -745,6 +801,7 @@ pub(crate) mod tests {
             click(cx, button);
             wait_for(cx, "relancé", |_| !setup_runs(&asked).is_empty());
             assert_eq!(setup_runs(&asked), [("w2".to_owned(), HASH.to_owned())]);
+            assert_eq!(asked_of(&asked), ["w2"], "le script de cet espace");
             round_trip(cx, &conn, &asked);
             let last = asked.lock().unwrap().last().cloned();
             let trusted = matches!(last, Some(Method::HookTrust(t)) if t.always && t.kind == "setup" && t.hash == HASH && t.file == "orca.yaml" && t.project_id == "p-orca");
@@ -886,16 +943,18 @@ pub(crate) mod tests {
     /// un script local tourne quand même.
     #[gpui::test]
     fn run_setup_tells_the_file_error(cx: &mut TestAppContext) {
-        let settings = Arc::new(std::sync::Mutex::new(v1::ProjectSettings {
+        let setup = Arc::new(std::sync::Mutex::new(v1::SetupInfo {
+            source: "local".into(),
             file: "orca.yaml".into(),
             file_error: "ligne 3 : tabulation".into(),
-            local_setup: "make".into(),
+            script: "make".into(),
+            trusted: true,
             ..Default::default()
         }));
-        let now = settings.clone();
+        let now = setup.clone();
         let (conn, _dir, asked) = fake_with(cx, &WORKTREE, move |m| match m {
-            Method::ProjectSettingsGet(_) => {
-                Some(Reply::ProjectSettings(now.lock().unwrap().clone()))
+            Method::WorkspaceCreatePreview(p) if p.workspace_id == "w2" => {
+                Some(preview_of(now.lock().unwrap().clone()))
             }
             _ => None,
         });
@@ -907,10 +966,10 @@ pub(crate) mod tests {
             (toasts(cx), setup_runs(&asked).len())
         };
         assert_eq!(run(cx), (1, 1), "l'erreur, et le script local");
-        settings.lock().unwrap().local_setup.clear();
+        setup.lock().unwrap().source.clear();
         assert_eq!(run(cx), (1, 1), "l'erreur seule");
         // Un toast par identifiant : « Aucun script » s'ajoute à l'erreur au lieu de la remplacer.
-        settings.lock().unwrap().file_error.clear();
+        setup.lock().unwrap().file_error.clear();
         assert_eq!(run(cx), (2, 1), "« Aucun script », un autre toast");
     }
 
@@ -956,23 +1015,21 @@ pub(crate) mod tests {
         assert!(setup_runs(&asked).is_empty());
     }
 
-    /// « Relancer le setup » : approuvé, il part ; script changé, l'invite ; sans setup, un toast.
+    /// « Relancer le setup » lit le setup de l'espace, pas celui du checkout principal : approuvé, il
+    /// part ; script changé, l'invite ; sans setup, un toast.
     #[gpui::test]
     fn run_setup_again(cx: &mut TestAppContext) {
         let known = std::sync::atomic::AtomicBool::new(false);
         let (conn, _dir, asked) = fake_with(cx, &WORKTREE, move |m| match m {
-            Method::ProjectSettingsGet(_) => Some(Reply::ProjectSettings(v1::ProjectSettings {
-                file_setup: if known.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    "make autre".into()
-                } else {
-                    String::new()
+            Method::WorkspaceCreatePreview(p) if p.workspace_id == "w2" => Some(
+                match known.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    true => preview_of(branch_setup()),
+                    false => preview_of(Default::default()),
                 },
-                ..Default::default()
-            })),
+            ),
             Method::SetupRun(r) if r.approved_hash.is_empty() => {
                 Some(Reply::Error(refusal("setup_trust_mismatch")))
             }
-            Method::WorkspaceCreatePreview(_) => Some(preview_of(branch_setup())),
             _ => None,
         });
         let (_shell, cx) = shell_on(cx, conn, "w2");

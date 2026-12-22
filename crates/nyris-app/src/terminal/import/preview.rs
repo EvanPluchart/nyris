@@ -30,6 +30,7 @@ use serde_json::Value;
 use super::{Env, Imported, ghostty, kitty, warp};
 use crate::menus::{AppSettings, save_settings, show_toast};
 use crate::settings::{CursorStyle, Loaded, Settings, TerminalSettings, write_atomic};
+use crate::sidebar::trust::enter_runs;
 use crate::terminal::external_palette::NAME as EXTERNAL;
 use crate::terminal::theme::{self, NamedTheme, TermPalette, TermThemes, to_json};
 
@@ -693,8 +694,8 @@ pub(crate) fn show_preview(
         .detach();
 }
 
-/// Dialogue de l'aperçu : rien n'est écrit avant « Appliquer » (Entrée) ; « Annuler » ou Échap
-/// ferment sans écrire.
+/// Dialogue de l'aperçu : rien n'est écrit avant « Appliquer » (Entrée, sauf sur « Annuler »
+/// focalisé) ; « Annuler » ou Échap ferment sans écrire.
 pub(crate) fn open_preview(preview: Preview, target: Target, window: &mut Window, cx: &mut App) {
     #[cfg(test)]
     tests::OPENED.with(|o| *o.borrow_mut() = Some(preview.clone()));
@@ -704,6 +705,7 @@ pub(crate) fn open_preview(preview: Preview, target: Target, window: &mut Window
         checked,
         target,
     });
+    let cancel = cx.focus_handle();
     window.open_dialog(cx, move |dialog, _, cx| {
         let (apply_view, enter_view) = (view.clone(), view.clone());
         let any = view.read(cx).checked.iter().any(|c| *c);
@@ -713,15 +715,15 @@ pub(crate) fn open_preview(preview: Preview, target: Target, window: &mut Window
             .keyboard(true)
             .w(px(600.))
             .child(view.clone())
-            .on_ok(move |_, window, cx| {
-                confirm(&enter_view, window, cx);
-                false
-            })
+            .on_ok(enter_runs(&cancel, move |window, cx| {
+                confirm(&enter_view, window, cx)
+            }))
             .footer(
                 DialogFooter::new()
                     .child(
                         Button::new("import-cancel")
                             .label("Annuler")
+                            .track_focus(&cancel)
                             .debug_selector(|| "import-cancel".into())
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )

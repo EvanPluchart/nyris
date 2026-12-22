@@ -16,6 +16,7 @@ use nyris_protocol::v1::OrcaImportBucket::{
 };
 use nyris_runtime::client::{ClientError, Connection};
 
+use super::trust::enter_runs;
 use super::{call, error_text, project_conn};
 use crate::menus::show_toast;
 use crate::shell::Shell;
@@ -190,6 +191,7 @@ pub(crate) fn open(conn: Arc<Connection>, window: &mut Window, cx: &mut App) -> 
         importing: false,
         error: None,
     });
+    let cancel = cx.focus_handle();
     window.open_dialog(cx, {
         let view = view.clone();
         move |dialog, _, cx| {
@@ -203,15 +205,15 @@ pub(crate) fn open(conn: Arc<Connection>, window: &mut Window, cx: &mut App) -> 
                 .keyboard(true)
                 .w(px(560.))
                 .child(view.clone())
-                .on_ok(move |_, window, cx| {
-                    confirm(&ok_view, window, cx);
-                    false
-                })
+                .on_ok(enter_runs(&cancel, move |window, cx| {
+                    confirm(&ok_view, window, cx)
+                }))
                 .footer(
                     DialogFooter::new()
                         .child(
                             Button::new("orca-import-cancel")
                                 .label("Annuler")
+                                .track_focus(&cancel)
                                 .debug_selector(|| "orca-import-cancel".into())
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
@@ -255,7 +257,7 @@ pub(crate) fn open(conn: Arc<Connection>, window: &mut Window, cx: &mut App) -> 
     view
 }
 
-/// « Importer (N) » ou Entrée : import réel de la sélection ; fait : dialogue fermé, toasts du
+/// « Importer (N) » ou Entrée (sauf sur « Annuler » focalisé) : import réel de la sélection ; fait : dialogue fermé, toasts du
 /// compte et des avertissements. Rien de coché, ou import en route : rien.
 fn confirm(view: &Entity<ImportView>, window: &mut Window, cx: &mut App) {
     let v = view.read(cx);

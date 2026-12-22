@@ -33,6 +33,9 @@ pub(crate) struct Ops {
     deleting: HashSet<String>,
     /// Dernière suppression demandée ou finie.
     deleted_at: Option<Instant>,
+    /// Une suppression demandée ici courait quand les événements se sont perdus : son issue ne viendra
+    /// pas, l'instantané relu la dira.
+    delete_lost: bool,
 }
 
 /// Délai après une suppression pendant lequel la suivante se confirme : la touche visait encore
@@ -45,7 +48,16 @@ impl Ops {
     /// l'instantané relu dit seul si elle court encore.
     pub(crate) fn forget_progress(&mut self) {
         self.progress.clear();
+        self.delete_lost |= !self.deleting.is_empty();
         self.deleting.clear();
+    }
+
+    /// Instantané relu : la suppression perdue de vue a pu y faire passer l'espace d'à côté à la place
+    /// du sien. Elle compte comme finie maintenant.
+    pub(crate) fn reread(&mut self, now: Instant) {
+        if std::mem::take(&mut self.delete_lost) {
+            self.deleted_at = Some(now);
+        }
     }
 
     /// Suppression de l'espace `id` demandée.
