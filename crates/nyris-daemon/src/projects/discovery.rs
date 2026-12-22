@@ -149,8 +149,9 @@ fn join(
                 matched.insert(i);
                 facts.insert(w.id, listed[i].facts.clone());
             }
-            // Écrite après le début de la liste : la prochaine relecture en jugera.
-            None if w.created_at >= now => {}
+            // Écrite (ajoutée ou importée) après le début de la liste : la prochaine relecture en
+            // jugera. Un import garde la date d'Orca dans `created_at`.
+            None if w.created_at.max(w.imported_at.unwrap_or(0)) >= now => {}
             // Un `prunable` reste listé : seul un worktree absent de la liste disparaît.
             None => {
                 w.gone_at = Some(now);
@@ -706,6 +707,43 @@ mod tests {
         assert_eq!((dead, changed), (vec!["ancien".to_owned()], true));
         let neuf = projects.db().workspace("neuf").unwrap().unwrap();
         assert_eq!(neuf.gone_at, None);
+    }
+
+    /// Import validé après le début d'une liste qui ne voit pas encore son worktree : la date
+    /// d'Orca (`createdAt`) est ancienne, mais `imported_at`, pris à l'écriture, le garde vivant.
+    #[test]
+    fn imported_after_listing_is_not_gone() {
+        use super::super::orca_import::{Domains, Existing, apply, plan};
+        let dir = tempfile::tempdir().unwrap();
+        let projects = seeded(dir.path(), dir.path());
+        let wt = dir.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let root = dir.path().display().to_string();
+        let domains = Domains(HashMap::from([
+            (
+                "repos".to_owned(),
+                serde_json::json!([{ "id": "r", "path": root, "kind": "git" }]),
+            ),
+            (
+                "worktreeMeta".to_owned(),
+                serde_json::json!({ format!("r::{}", wt.display()): { "createdAt": 1 } }),
+            ),
+        ]));
+        let plan = plan(&domains, &Existing::read(&projects.db()).unwrap(), &[]);
+        // Liste commencée après le plan, avant l'écriture.
+        let planned = now_ms();
+        while now_ms() <= planned {
+            std::hint::spin_loop();
+        }
+        let started = now_ms();
+        apply(&projects.db(), &plan).unwrap();
+        let (_, dead, _) = join(&projects.db(), "c", &[], started).unwrap();
+        let imported = rows(&projects)
+            .into_iter()
+            .find(|w| w.orca_id.is_some())
+            .unwrap();
+        assert_eq!(imported.gone_at, None, "{imported:?}");
+        assert!(!dead.contains(&imported.id));
     }
 
     #[tokio::test]

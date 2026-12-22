@@ -919,22 +919,35 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
 /// (seulement si elle n'existait pas).
 pub(crate) fn apply(db: &Db, plan: &ImportPlan) -> rusqlite::Result<(Vec<String>, bool)> {
     db.in_transaction(|db| {
+        // Date d'écriture, après tout `stat` du plan : une relecture dont la liste a commencé avant ne
+        // retire jamais ces espaces (`discovery::join`).
+        let imported_at = Some(now_ms());
         for g in &plan.groups {
-            db.group_upsert(g)?;
+            db.group_upsert(&GroupRow {
+                imported_at,
+                ..g.clone()
+            })?;
         }
         for (p, c) in &plan.projects {
-            db.project_upsert(p)?;
+            db.project_upsert(&ProjectRow {
+                imported_at,
+                ..p.clone()
+            })?;
             db.checkout_upsert(c)?;
         }
         // Parents avant enfants (`parent_id` est une clé étrangère) : tout sans parent, puis les liens.
         for w in &plan.workspaces {
             db.workspace_upsert(&WorkspaceRow {
                 parent_id: None,
+                imported_at,
                 ..w.clone()
             })?;
         }
         for w in plan.workspaces.iter().filter(|w| w.parent_id.is_some()) {
-            db.workspace_upsert(w)?;
+            db.workspace_upsert(&WorkspaceRow {
+                imported_at,
+                ..w.clone()
+            })?;
         }
         let sidebar = match &plan.sidebar {
             Some(tree) => db.layout_set(SIDEBAR, tree, Some(0))?.is_ok(),
