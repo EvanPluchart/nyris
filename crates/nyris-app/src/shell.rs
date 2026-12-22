@@ -2329,6 +2329,31 @@ mod tests {
         });
     }
 
+    /// Démon sans projets (J2) : les commandes « Projets » restent dans la palette (spec §5.4,
+    /// comme le flottant de J2c2) et disent « Barre de projets indisponible », sans sélecteur ni
+    /// dialogue ni requête.
+    #[gpui::test]
+    fn project_commands_on_old_daemon(cx: &mut TestAppContext) {
+        let (conn, _dir) = fake_conn(cx, &["mux.v1"]);
+        let (shell, cx) = setup(cx, "[]");
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        main.update(cx, |ws, _| ws.set_connection(conn));
+        cx.dispatch_action(AddProject);
+        cx.dispatch_action(CreateRepository);
+        cx.dispatch_action(ImportFromOrca);
+        frame(cx);
+        assert!(!cx.did_prompt_for_paths());
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(window.notifications(cx).len(), 1, "un seul avis");
+            let focus = shell.read(cx).focus_handle.clone();
+            assert!(
+                window.is_action_available_in(&AddProject, &focus, cx),
+                "dans la palette"
+            );
+        });
+    }
+
     fn with_projects(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
         let projects = shell.read_with(cx, |s, _| s.projects.clone());
         projects.update(cx, |m, cx| {

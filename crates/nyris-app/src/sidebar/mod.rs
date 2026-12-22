@@ -55,6 +55,23 @@ pub fn error_text(e: &ClientError) -> String {
     }
 }
 
+/// Connexion pour une commande « Projets » : hors ligne, ou démon sans projets (le toast de la
+/// barre, comme le flottant de J2c2), rien n'est ouvert.
+pub(crate) fn project_conn(
+    shell: &crate::shell::Shell,
+    cx: &mut gpui::App,
+) -> Option<std::sync::Arc<nyris_runtime::client::Connection>> {
+    let Some(conn) = shell.connection(cx) else {
+        crate::terminal::view::offline_hint(cx);
+        return None;
+    };
+    if !model::supported(&conn) {
+        model::unavailable(cx);
+        return None;
+    }
+    Some(conn)
+}
+
 /// Espace racine du projet `id` : celui au chemin de son emplacement (décision 8 du plan ; un
 /// worktree lié ajouté par son chemin est sa propre racine).
 pub fn root_workspace<'a>(snap: &'a v1::ProjectSnapshot, id: &str) -> Option<&'a v1::Workspace> {
@@ -104,6 +121,15 @@ mod tests {
         assert_eq!(
             error_text(&refused("dubious_ownership", "owned by someone else")),
             "Git refuse ce dépôt (propriétaire différent) : owned by someone else"
+        );
+        assert_eq!(
+            error_text(&refused("git_failed", "fatal: bad object")),
+            "git a échoué : fatal: bad object"
+        );
+        assert_eq!(
+            error_text(&refused("conflict", "")),
+            "conflict",
+            "message vide : le code"
         );
         assert_eq!(
             error_text(&refused("db", "shutting down")),

@@ -16,10 +16,9 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use nyris_protocol::v1;
 use nyris_runtime::client::{ClientError, Connection};
 
-use super::{call, error_text, root_workspace};
+use super::{call, error_text, project_conn, root_workspace};
 use crate::menus::show_toast;
 use crate::shell::Shell;
-use crate::terminal::view::offline_hint;
 
 /// Nom d'un dépôt à créer dans un dossier parent (Orca, `repo-creation-handlers.ts`) : un seul
 /// composant de chemin.
@@ -37,8 +36,7 @@ fn failed(message: String, cx: &mut App) {
 /// « Ajouter un projet… » (⌘O) : un dossier choisi, déclaré au démon. Démon injoignable : rien
 /// n'est demandé.
 pub fn add_project(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
-    let Some(conn) = shell.connection(cx) else {
-        offline_hint(cx);
+    let Some(conn) = project_conn(shell, cx) else {
         return;
     };
     let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -159,7 +157,10 @@ async fn show_created(
                         shell.activate_workspace(&root, true, window, cx);
                     }
                 }
-                Err(e) => failed(error_text(&e), cx),
+                Err(e) => show_toast(
+                    Notification::error(error_text(&e)).title("Projet ajouté, liste non relue"),
+                    cx,
+                ),
             }
             if created.already_known {
                 struct AlreadyKnown;
@@ -174,8 +175,7 @@ async fn show_created(
 
 /// « Créer un dépôt… » : dialogue du dossier parent (le dossier personnel par défaut) et du nom.
 pub fn create_repository(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
-    let Some(conn) = shell.connection(cx) else {
-        offline_hint(cx);
+    let Some(conn) = project_conn(shell, cx) else {
         return;
     };
     let home = std::env::home_dir()
@@ -319,7 +319,10 @@ impl CreateRepo {
             };
             match created {
                 Ok(created) => {
-                    cx.update(|window, cx| window.close_dialog(cx)).ok();
+                    // Fermé entre-temps (Échap) : le dialogue du dessus n'est pas le nôtre.
+                    if this.upgrade().is_some() {
+                        cx.update(|window, cx| window.close_dialog(cx)).ok();
+                    }
                     show_created(shell, conn, created, cx).await;
                 }
                 Err(e) => {

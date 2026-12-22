@@ -16,10 +16,9 @@ use nyris_protocol::v1::OrcaImportBucket::{
 };
 use nyris_runtime::client::{ClientError, Connection};
 
-use super::{call, error_text};
+use super::{call, error_text, project_conn};
 use crate::menus::show_toast;
 use crate::shell::Shell;
-use crate::terminal::view::offline_hint;
 
 /// Une case : un projet, ou un espace dossier de groupe (`orca_id` sans `::`) ; les worktrees
 /// (`<repoId>::<chemin>`) suivent leur projet, les groupes leurs membres.
@@ -35,10 +34,16 @@ struct Check {
     default: bool,
 }
 
-/// Cases de l'aperçu : `NEW` cochés, `MISSING` décochés, `KNOWN` et `ERROR` sans case.
+/// Cases de l'aperçu : `NEW` cochés, `MISSING` décochés, `KNOWN` et `ERROR` sans case. Le `NEW`
+/// sans case fait toujours partie de l'import : les worktrees dont le dépôt est connu ou coché, et,
+/// avec la sélection par défaut, les groupes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImportSelection {
     checks: Vec<Check>,
+    /// Groupes `NEW`.
+    groups: usize,
+    /// Worktrees `NEW` : `orca_id` de leur dépôt, et s'il est déjà connu de Nyris.
+    worktrees: Vec<(String, bool)>,
 }
 
 impl ImportSelection {
@@ -54,7 +59,20 @@ impl ImportSelection {
                 default: i.bucket() == NEW,
             })
             .collect();
-        Self { checks }
+        let known = |repo: &str| {
+            r.items
+                .iter()
+                .any(|i| i.kind == "project" && i.orca_id == repo && i.bucket() == KNOWN)
+        };
+        let new = r.items.iter().filter(|i| i.bucket() == NEW);
+        Self {
+            checks,
+            groups: new.clone().filter(|i| i.kind == "group").count(),
+            worktrees: new
+                .filter_map(|i| i.orca_id.split_once("::").map(|(repo, _)| repo))
+                .map(|repo| (repo.to_owned(), known(repo)))
+                .collect(),
+        }
     }
 
     /// `None` : pas de case.
@@ -71,28 +89,52 @@ impl ImportSelection {
         }
     }
 
-    /// Liste envoyée au démon. Rien de coché : `None` (bouton désactivé ; une liste vide voudrait
-    /// dire « tout le nouveau »). Sélection par défaut : `Some(vec![])`, tout le `NEW`, groupes
-    /// vides compris. Sinon les cochés.
-    pub fn orca_ids(&self) -> Option<Vec<String>> {
-        if !self.checks.iter().any(|c| c.checked) {
-            return None;
-        }
-        if self.checks.iter().all(|c| c.checked == c.default) {
-            return Some(Vec::new());
-        }
-        Some(
-            self.checks
-                .iter()
-                .filter(|c| c.checked)
-                .map(|c| c.orca_id.clone())
-                .collect(),
-        )
+    fn is_default(&self) -> bool {
+        self.checks.iter().all(|c| c.checked == c.default)
     }
 
-    /// Cases cochées (bouton « Importer (N) »).
-    fn count(&self) -> usize {
-        self.checks.iter().filter(|c| c.checked).count()
+    /// Worktrees qui suivent leur dépôt : connu, ou coché.
+    fn following(&self) -> impl Iterator<Item = &(String, bool)> {
+        self.worktrees
+            .iter()
+            .filter(|(repo, known)| *known || self.checked(repo) == Some(true))
+    }
+
+    /// Groupes importés : tous les nouveaux avec la sélection par défaut ; avec une liste
+    /// explicite, le démon ne prend que ceux de ses projets (non comptés ici).
+    fn groups(&self) -> usize {
+        if self.is_default() { self.groups } else { 0 }
+    }
+
+    /// Liste envoyée au démon. L'import n'apporterait rien : `None` (bouton désactivé ; une liste
+    /// vide voudrait dire « tout le nouveau »). Sélection par défaut : `Some(vec![])`, tout le
+    /// `NEW`. Sinon les cochés, plus les dépôts connus dont un worktree nouveau suit (le démon ne
+    /// lit pas l'identifiant d'un worktree ni d'un groupe dans une liste explicite).
+    pub fn orca_ids(&self) -> Option<Vec<String>> {
+        if self.count() == 0 {
+            return None;
+        }
+        if self.is_default() {
+            return Some(Vec::new());
+        }
+        let mut ids: Vec<String> = self
+            .checks
+            .iter()
+            .filter(|c| c.checked)
+            .map(|c| c.orca_id.clone())
+            .collect();
+        for (repo, known) in self.following() {
+            if *known && !ids.contains(repo) {
+                ids.push(repo.clone());
+            }
+        }
+        Some(ids)
+    }
+
+    /// Ce que l'import apporte (bouton « Importer (N) ») : cases cochées, worktrees qui suivent,
+    /// groupes de la sélection par défaut.
+    pub fn count(&self) -> usize {
+        self.checks.iter().filter(|c| c.checked).count() + self.following().count() + self.groups()
     }
 
     /// Projets cochés (toast de fin).
@@ -106,8 +148,7 @@ impl ImportSelection {
 
 /// « Importer depuis Orca… » : dialogue ouvert tout de suite, aperçu à blanc dedans.
 pub fn import_from_orca(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
-    let Some(conn) = shell.connection(cx) else {
-        offline_hint(cx);
+    let Some(conn) = project_conn(shell, cx) else {
         return;
     };
     open(conn, window, cx);
@@ -244,7 +285,10 @@ fn confirm(view: &Entity<ImportView>, window: &mut Window, cx: &mut App) {
         .spawn(cx, async move |cx| match run.await {
             Ok(report) => {
                 cx.update(|window, cx| {
-                    window.close_dialog(cx);
+                    // Fermé entre-temps (Échap) : le dialogue du dessus n'est pas le nôtre.
+                    if weak.upgrade().is_some() {
+                        window.close_dialog(cx);
+                    }
                     imported(projects, &report.warnings, cx);
                 })
                 .ok();
@@ -263,10 +307,12 @@ fn confirm(view: &Entity<ImportView>, window: &mut Window, cx: &mut App) {
 
 fn imported(projects: usize, warnings: &[String], cx: &mut App) {
     let s = if projects == 1 { "" } else { "s" };
-    show_toast(
-        Notification::success(format!("{projects} projet{s} importé{s}")),
-        cx,
-    );
+    let done = match projects {
+        // Seulement des espaces ou des groupes qui suivent.
+        0 => "Import terminé".to_owned(),
+        n => format!("{n} projet{s} importé{s}"),
+    };
+    show_toast(Notification::success(done), cx);
     if !warnings.is_empty() {
         show_toast(
             Notification::warning(warnings.join("\n")).title("Import d'Orca"),
@@ -368,27 +414,20 @@ impl Render for ImportView {
                 body = body.child(row);
             }
         }
-        // Groupes et worktrees n'ont pas de case : ils suivent leurs projets.
-        let new = |f: fn(&v1::OrcaImportItem) -> bool| {
-            report
-                .items
-                .iter()
-                .filter(|i| i.bucket() == NEW && f(i))
-                .count()
+        // Groupes et worktrees n'ont pas de case : ce qui suit vraiment, selon la sélection.
+        let plural = |n: usize, one: &str, many: &str| {
+            (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }))
         };
-        let groups = new(|i| i.kind == "group");
-        let worktrees = new(|i| i.kind == "workspace" && i.orca_id.contains("::"));
-        if groups + worktrees > 0 {
-            let plural = |n: usize, one: &str, many: &str| {
-                format!("{n} {}", if n == 1 { one } else { many })
-            };
+        let follow: Vec<String> = [
+            plural(selection.groups(), "groupe", "groupes"),
+            plural(selection.following().count(), "espace", "espaces"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !follow.is_empty() {
             body = body.child(note(
-                format!(
-                    "Suivent leurs projets : {}, {}.",
-                    plural(groups, "groupe", "groupes"),
-                    plural(worktrees, "espace", "espaces")
-                )
-                .into(),
+                format!("Suivent leurs projets : {}.", follow.join(", ")).into(),
             ));
         }
         if report.items.is_empty() {
@@ -502,6 +541,7 @@ mod tests {
     /// import réel sont notés.
     fn dialog(
         cx: &mut TestAppContext,
+        report: fn() -> v1::OrcaImportReport,
     ) -> (
         &mut VisualTestContext,
         Entity<ImportView>,
@@ -517,6 +557,7 @@ mod tests {
         let paths = Paths::from_home(dir.path().join("home")).unwrap();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let seen = sent.clone();
+        let report_of = report;
         let answer = move |method: Option<&Method>| match method {
             Some(Method::ImportOrca(req)) => {
                 if !req.dry_run {
@@ -525,7 +566,7 @@ mod tests {
                 response::Result::OrcaImportReport(v1::OrcaImportReport {
                     dry_run: req.dry_run,
                     warnings: vec!["icône ignorée".into()],
-                    ..report()
+                    ..report_of()
                 })
             }
             _ => response::Result::Error(v1::Error {
@@ -600,7 +641,7 @@ mod tests {
     /// avertissements.
     #[gpui::test]
     fn import_dialog_sends_only_a_selection(cx: &mut TestAppContext) {
-        let (cx, view, sent, _dir) = dialog(cx);
+        let (cx, view, sent, _dir) = dialog(cx, report);
         assert!(
             cx.debug_bounds("orca-item-r4").is_some(),
             "déjà connu montré"
@@ -619,8 +660,6 @@ mod tests {
         click(cx, "orca-import-confirm");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(100));
-        cx.run_until_parked();
         assert!(shown(cx), "dialogue ouvert");
         assert!(sent.lock().unwrap().is_empty(), "rien importé");
         assert!(!view.read_with(cx, |v, _| v.importing));
@@ -638,6 +677,59 @@ mod tests {
         cx.update(|window, cx| {
             assert_eq!(window.notifications(cx).len(), 2, "compte, avertissements")
         });
+    }
+
+    /// Ré-import où le seul nouveau est un worktree d'un dépôt connu.
+    fn reimport() -> v1::OrcaImportReport {
+        v1::OrcaImportReport {
+            items: vec![
+                item("project", "r4", Known),
+                item("workspace", "r4::/w", New),
+                item("project", "r3", Missing),
+            ],
+            ..report()
+        }
+    }
+
+    /// Sans case, le nouveau part quand même : bouton actif, compté ; la liste par défaut reste
+    /// vide. Une liste explicite y ajoute le dépôt connu (le démon n'y lit pas les worktrees).
+    #[test]
+    fn boxless_new_items_are_imported() {
+        let mut s = ImportSelection::from_report(&reimport());
+        assert_eq!(s.checked("r4::/w"), None);
+        assert_eq!(s.count(), 1);
+        assert_eq!(s.orca_ids(), Some(vec![]));
+        s.toggle("r3");
+        assert_eq!(s.count(), 2);
+        assert_eq!(s.orca_ids(), Some(["r3", "r4"].map(String::from).to_vec()));
+        // Groupe nouveau seul : il part avec la sélection par défaut.
+        let group = v1::OrcaImportReport {
+            items: vec![item("group", "g1", New)],
+            ..report()
+        };
+        let g = ImportSelection::from_report(&group);
+        assert_eq!((g.count(), g.orca_ids()), (1, Some(vec![])));
+        // Worktree d'un dépôt nouveau décoché : il ne suit pas.
+        let mut d = ImportSelection::from_report(&report());
+        for id in ["r1", "r2", "f1"] {
+            d.toggle(id);
+        }
+        assert_eq!(d.count(), 0);
+    }
+
+    /// GPUI : le ré-import d'un seul worktree active « Importer (1) » et envoie la liste vide.
+    #[gpui::test]
+    fn reimport_of_a_worktree_is_enabled(cx: &mut TestAppContext) {
+        let (cx, _view, sent, _dir) = dialog(cx, reimport);
+        assert_eq!(import_button(cx), ("Importer (1)".into(), true));
+        click(cx, "orca-import-confirm");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while shown(cx) {
+            assert!(Instant::now() < deadline, "jamais fermé");
+            std::thread::sleep(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        assert_eq!(*sent.lock().unwrap(), [Vec::<String>::new()]);
     }
 
     #[test]

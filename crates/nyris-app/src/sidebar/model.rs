@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use gpui::{Context, Task};
+use gpui::{App, Context, Task};
 use gpui_kit::component::notification::Notification;
 use nyris_protocol::v1;
 use nyris_protocol::v1::event::Kind;
@@ -68,6 +68,23 @@ fn count_main(list: &[v1::TerminalInfo]) -> usize {
     layout::terminals_for(MAIN, list)
         .filter(|t| !t.exited && !t.background)
         .count()
+}
+
+/// Démon sans `CAP_PROJECT` ou sans `CAP_LAYOUT_WORKSPACE` : un seul toast (l'identifiant le
+/// remplace), à la connexion comme à une commande « Projets ».
+pub(crate) fn unavailable(cx: &mut App) {
+    struct ProjectsUnavailable;
+    show_toast(
+        Notification::warning("Barre de projets indisponible : redémarrez le démon")
+            .id::<ProjectsUnavailable>(),
+        cx,
+    );
+}
+
+/// Les deux capacités de la barre de projets.
+pub(crate) fn supported(conn: &Connection) -> bool {
+    conn.supports(nyris_protocol::CAP_PROJECT)
+        && conn.supports(nyris_protocol::CAP_LAYOUT_WORKSPACE)
 }
 
 impl ProjectsModel {
@@ -139,17 +156,10 @@ impl ProjectsModel {
         cx: &mut Context<Self>,
     ) -> Task<Option<String>> {
         self.drop_connection();
-        if !(conn.supports(nyris_protocol::CAP_PROJECT)
-            && conn.supports(nyris_protocol::CAP_LAYOUT_WORKSPACE))
-        {
+        if !supported(&conn) {
             self.status = ProjectsStatus::Unsupported;
             cx.notify();
-            struct ProjectsUnavailable;
-            show_toast(
-                Notification::warning("Barre de projets indisponible : redémarrez le démon")
-                    .id::<ProjectsUnavailable>(),
-                cx,
-            );
+            unavailable(cx);
             return Task::ready(None);
         }
         self.conn = Some(conn);
@@ -364,7 +374,8 @@ impl ProjectsModel {
                         return false;
                     }
                     match list {
-                        Ok(Ok(snapshot)) => m.adopt_snapshot(snapshot, cx),
+                        // Plus ancien qu'un instantané pris entre-temps (`take_snapshot`) : ignoré.
+                        Ok(Ok(snapshot)) => m.take_snapshot(snapshot, cx),
                         Ok(Err(e)) => tracing::warn!("projets non relus : {e}"),
                         Err(e) => tracing::warn!("projets non relus : {e}"),
                     }
