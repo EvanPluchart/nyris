@@ -256,8 +256,8 @@ impl CreateRepo {
     ) -> Self {
         let parent = cx.new(|cx| InputState::new(window, cx).default_value(parent));
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("mon-projet"));
-        // Entrée et ⌘Entrée dans un champ : son événement (l'action du champ ne remonte pas au
-        // `Confirm` du dialogue) ; `busy` écarte un second envoi.
+        // Entrée seule remonte au `Confirm` du dialogue (`on_ok`) ; ⌘Entrée n'y est pas liée :
+        // elle passe par l'événement du champ. `busy` écarte un second envoi.
         fn on_input(
             v: &mut CreateRepo,
             _: &Entity<InputState>,
@@ -266,7 +266,9 @@ impl CreateRepo {
             cx: &mut Context<CreateRepo>,
         ) {
             match e {
-                InputEvent::PressEnter { .. } => v.submit(window, cx),
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => v.submit(window, cx),
                 InputEvent::Change if v.error.is_some() => {
                     v.error = None;
                     cx.notify();
