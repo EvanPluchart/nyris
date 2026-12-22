@@ -89,6 +89,7 @@ fn main() -> ExitCode {
             // Les erreurs du fichier (et l'avertissement de surveillance coupée) attendent la
             // fenêtre pour s'afficher en toast.
             let keymap_errors = keymap::load_keymap(&keybindings_path, cx);
+            keymap::watch_layout(cx);
             menus::init(cx);
             // Fermer la fenêtre principale quitte l'app (et ferme Réglages) ; fermer Réglages, non.
             // Le démon, détaché, continue.
