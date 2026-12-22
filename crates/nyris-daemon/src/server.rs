@@ -85,6 +85,7 @@ struct State {
     /// Base : disposition ici, terminaux connus par `Terminals`, projets par `Projects`.
     db: Arc<Mutex<db::Db>>,
     shutdown: mpsc::Sender<ShutdownRequest>,
+    imports: ImportGate,
     /// Identifiant de la prochaine connexion acceptée.
     next_conn_id: AtomicU64,
 }
@@ -151,6 +152,7 @@ pub(crate) async fn run_with(
         projects,
         db: db.clone(),
         shutdown,
+        imports: ImportGate::default(),
         next_conn_id: AtomicU64::new(1),
     });
     let (phase, phase_rx) = watch::channel(Phase::Running);
@@ -187,10 +189,12 @@ pub(crate) async fn run_with(
     }
     // 3. `ShuttingDown` aux autres connexions.
     phase.send_replace(Phase::ShuttingDown);
-    // 4. Restauration finie (elle écrit en base et sous `terminals_dir()`, et ne s'interrompt pas) :
+    // 4. Imports d'Orca refusés désormais, ceux en cours attendus : aucun n'écrit après l'étape 6.
+    // Restauration finie (elle écrit en base et sous `terminals_dir()`, et ne s'interrompt pas) :
     // pas de second démon sur ses fichiers avant. Puis connexion au pty-host fermée ; lui et ses PTY
     // continuent.
     // Veille et activité aussi, avant de lâcher la base.
+    state.imports.close().await;
     state.terminals.wait_restored().await;
     for task in [supervisor, watch, activity] {
         task.abort();
@@ -820,11 +824,14 @@ async fn import_orca(
     state: &State,
     req: v1::ImportOrca,
 ) -> Result<v1::OrcaImportReport, v1::Error> {
+    let entered = state.imports.enter().await?;
     let projects = state.projects.clone();
-    let (report, checkouts, sidebar) =
-        tokio::task::spawn_blocking(move || orca_import::import(&projects, req))
+    // L'entrée suit l'import bloquant : rendue à sa fin, même si cette requête est interrompue avant.
+    let (imported, _entered) =
+        tokio::task::spawn_blocking(move || (orca_import::import(&projects, req), entered))
             .await
-            .map_err(|e| projects::err("db", format!("import interrompu : {e}")))??;
+            .map_err(|e| projects::err("db", format!("import interrompu : {e}")))?;
+    let (report, checkouts, sidebar) = imported?;
     if report.dry_run {
         return Ok(report);
     }
@@ -848,6 +855,28 @@ async fn import_orca(
             .publish(v1::event::Kind::LayoutChanged(changed));
     }
     Ok(report)
+}
+
+/// Imports d'Orca en cours : chacun tient une lecture ; l'arrêt prend l'écriture, qui attend ceux en
+/// cours, et ferme. Les entrées suivantes, et celles qui attendaient derrière, sont refusées.
+#[derive(Default)]
+struct ImportGate(Arc<tokio::sync::RwLock<bool>>);
+
+impl ImportGate {
+    /// Entrée d'un import, à tenir jusqu'à sa dernière écriture. Arrêt commencé : `db` (le démon lâche
+    /// sa base ; aucun code stable ne nomme l'arrêt).
+    async fn enter(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<bool>, v1::Error> {
+        let entered = self.0.clone().read_owned().await;
+        if *entered {
+            return Err(projects::err("db", "daemon shutting down"));
+        }
+        Ok(entered)
+    }
+
+    /// Attend les imports en cours, puis ferme.
+    async fn close(&self) {
+        *self.0.write().await = true;
+    }
 }
 
 /// Demande l'arrêt à `run` et répond `Ok` une fois l'écoute arrêtée. Si un
@@ -937,6 +966,30 @@ mod tests {
             kind: Some(v1::event::Kind::TerminalTitle(v1::TerminalTitle::default())),
         };
         assert!(none.forwards(&title));
+    }
+
+    /// Un import en cours retient l'arrêt ; une entrée qui arrive pendant l'attente, ou après, est
+    /// refusée en `db`.
+    #[tokio::test]
+    async fn shutdown_waits_running_import_then_refuses() {
+        let gate = Arc::new(ImportGate::default());
+        let running = gate.enter().await.unwrap();
+        let close = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.close().await }
+        });
+        // Fil unique : la fermeture s'inscrit (écriture en attente) avant la reprise de ce test.
+        tokio::task::yield_now().await;
+        let late = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.enter().await.map(drop) }
+        });
+        tokio::task::yield_now().await;
+        assert!(!close.is_finished(), "l'arrêt attend l'import en cours");
+        drop(running);
+        close.await.unwrap();
+        assert_eq!(late.await.unwrap().unwrap_err().code, "db");
+        assert_eq!(gate.enter().await.unwrap_err().code, "db");
     }
 
     #[test]
