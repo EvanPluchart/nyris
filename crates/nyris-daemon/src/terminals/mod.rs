@@ -1008,10 +1008,16 @@ impl Terminals {
             if req.cols == 0 { 80 } else { req.cols },
             if req.rows == 0 { 24 } else { req.rows },
         );
+        // Dossier de l'espace venu de la base (import d'Orca compris) : vérifié comme dans `reborn`,
+        // dossier personnel s'il a disparu.
         let cwd = match (req.cwd.is_empty(), &workspace) {
             (false, _) => req.cwd,
-            (true, Some((_, path))) => path.clone(),
-            (true, None) => home_dir(),
+            (true, Some((_, path)))
+                if osc::valid_cwd(path) && std::path::Path::new(path).is_dir() =>
+            {
+                path.clone()
+            }
+            (true, _) => home_dir(),
         };
         let workspace_id = workspace.map(|(id, _)| id);
         if let Some(p) = &self.persist {

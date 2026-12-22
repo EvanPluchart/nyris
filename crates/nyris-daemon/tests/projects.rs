@@ -259,3 +259,27 @@ async fn workspace_terminal_survives_daemon_restart() {
     let t = list.iter().find(|t| t.terminal_id == id).unwrap();
     assert_eq!((t.workspace_id.as_str(), t.background), ("w1", true));
 }
+
+/// Espace au dossier disparu, `cwd` vide : le terminal démarre dans le dossier personnel (repli de J2
+/// pour un dossier absent), jamais dans le dossier disparu.
+#[tokio::test]
+async fn workspace_terminal_in_gone_dir_starts_at_home() {
+    let p = tempfile::tempdir().unwrap();
+    let gone = p.path().join("disparu");
+    let home = Home::new().await;
+    seed(&home.paths, |db| {
+        seed_folder_workspace(db, "w1", &gone.to_string_lossy())
+    });
+    let conn = home.desktop().await;
+    let id = conn.terminal_create(in_workspace("w1")).await.unwrap();
+    let list = conn.terminal_list().await.unwrap();
+    let t = list.iter().find(|t| t.terminal_id == id).unwrap();
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let user_home = std::env::var(var).unwrap();
+    assert!(
+        same_dir(&t.cwd, std::path::Path::new(&user_home)),
+        "{} au lieu du dossier personnel",
+        t.cwd
+    );
+    assert_eq!(t.workspace_id, "w1");
+}
