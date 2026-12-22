@@ -596,3 +596,10 @@ Chaque décision porte son coût si elle est fausse.
 - §5.9, « Épinglés » : une seule section globale en tête de la barre, pas une par projet. C'est le comportement des goldens d'Orca, et §5.11 ne prévoit qu'une cible de dépôt.
 - §5.5, « Hors projet » : la ligne s'affiche aussi quand `main` est l'espace actif, même sans terminal. Sinon, il n'y aurait ni surlignage ni cible pour ⌘1.
 - §5.9, fond de la barre : c'est le jeton `sidebar` du thème (`#121316` en sombre), pas `#0e0f11`, qui est déjà la couleur de la zone principale.
+
+## Errata (pré-vol de J3c, 2026-12-22)
+
+- §5.4, capacités : les opérations sur les worktrees (créer, supprimer, cloner) sont annoncées par une capacité à part, `project.worktree.v1`, et non par `project.v1`. Un démon J3b annonce déjà `project.v1` sans savoir créer de worktree : si l'app se fiait à `project.v1`, ⌘N, « + », ⌘⇧⌫ et « Cloner » seraient des boutons morts face à lui (§5.9, §2).
+- §5.8, empreinte de confiance : l'indice des `defaultTabs` part de 1 (`# defaultTabs[i+1]`), comme le calcule Orca (`orca-hook-setup-config.ts:18`). Sans cela, les confiances importées d'Orca ne seraient plus valides.
+- §5.7, normalisation NFC : elle est faite avec `icu_normalizer`, déjà présent dans `Cargo.lock`.
+- §5.3, récupération de la base : pas de délai, et elle peut être annulée. En cas d'échec, un avertissement s'affiche et la création continue.
