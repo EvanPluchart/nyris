@@ -267,7 +267,18 @@ pub(crate) async fn create(
 async fn init_repo(target: &Path) -> Result<(), v1::Error> {
     git(target, &["init"], &[], Mode::Write).await?;
     let commit = ["commit", "--allow-empty", "-m", "Initial commit"];
-    git(target, &commit, &[], Mode::Write).await?;
+    git(target, &commit, &[], Mode::Write)
+        .await
+        .map_err(|e| {
+            // Identité absente au commit (Orca `repository-git-init.ts:34`) : un parent dont le dépôt
+            // a la sienne passe `git var`, pas le dépôt neuf.
+            let identity = ["Please tell me who you are", "user.name", "user.email"];
+            if e.code == "git_failed" && identity.iter().any(|m| e.message.contains(m)) {
+                err("git_identity_missing", e.message)
+            } else {
+                e
+            }
+        })?;
     Ok(())
 }
 
@@ -592,6 +603,22 @@ mod tests {
         let e = create(&p, &parent, "vide", "git").await.unwrap_err();
         assert_eq!(e.code, "git_identity_missing");
         assert!(empty.is_dir() && !empty.join(".git").exists());
+        assert!(p.db().projects().unwrap().is_empty());
+    }
+
+    /// Parent dans un dépôt qui a sa propre identité : `git var` passe, puis le commit du dépôt neuf
+    /// échoue faute d'identité (Orca `repository-git-init.ts:34`) : `git_identity_missing`, rien gardé.
+    #[tokio::test]
+    async fn commit_without_identity_is_git_identity_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = projects_in(dir.path());
+        let parent = repo(dir.path());
+        sh_git(&parent, &["config", "user.name", "Local"]);
+        sh_git(&parent, &["config", "user.email", "local@example.invalid"]);
+        no_identity(dir.path());
+        let e = create(&p, &parent, "neuf", "").await.unwrap_err();
+        assert_eq!(e.code, "git_identity_missing", "{}", e.message);
+        assert!(!parent.join("neuf").exists());
         assert!(p.db().projects().unwrap().is_empty());
     }
 
