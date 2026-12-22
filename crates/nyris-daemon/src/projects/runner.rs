@@ -169,6 +169,8 @@ fn target(ctx: &OpCtx, workspace_id: &str) -> Result<(WorkspaceRow, CheckoutRow)
     let ws = db.workspace(workspace_id).map_err(db_err)?;
     let ws = ws.ok_or_else(|| unknown(workspace_id))?;
     let checkouts = db.checkouts().map_err(db_err)?;
+    // Avant de toucher le disque : un volume réseau bloqué ne retient pas la base.
+    drop(db);
     let checkout = checkouts
         .into_iter()
         .find(|c| ws.kind != "folder" && Some(&c.id) == ws.checkout_id.as_ref())
@@ -211,15 +213,20 @@ async fn launch(
         ..Default::default()
     };
     // `Spawn` envoyé, le script peut partir à tout moment : la suite va au bout sans l'appelant.
-    let terminals = ctx.terminals.clone();
     let (tx, mut rx) = oneshot::channel();
     {
+        let (task, ws, setup) = (ctx.clone(), ws.clone(), title == "Setup");
         let mut launches = lock(&ctx.projects.operations.launches);
         while launches.try_join_next().is_some() {}
         launches.spawn(async move {
-            let created = terminals.create(create).await;
+            let created = task.terminals.create(create).await;
             if let Err((Ok(late), _starting)) = tx.send((created, starting)) {
-                stop_late(&terminals, &late).await;
+                let noted = setup && late_setup(&task, &ws.id, &late);
+                stop_late(&task.terminals, &late).await;
+                // Plus rien ne désigne le terminal du setup précédent.
+                if let Some(previous) = ws.setup_terminal_id.filter(|_| noted) {
+                    forget(&task, &previous, true).await;
+                }
             }
         });
     }
@@ -237,6 +244,22 @@ async fn launch(
         err("pty_host_unavailable", message)
     })?;
     Ok((terminal?, starting))
+}
+
+/// Setup parti en retard, donc coupé en route : `failed`, le résultat du précédent ne vaut plus. Écrit
+/// sans la barrière : `abandon_launches` arrête cette tâche avant que la base soit lâchée.
+fn late_setup(ctx: &OpCtx, workspace_id: &str, terminal: &str) -> bool {
+    let db = ctx.projects.db();
+    let written = db.workspace_set_setup(workspace_id, "failed", Some(terminal));
+    drop(db);
+    let written = written.unwrap_or_else(|e| {
+        tracing::error!(workspace_id, error = %e, "base : setup lancé trop tard");
+        false
+    });
+    if written {
+        ctx.projects.changed();
+    }
+    written
 }
 
 /// Tue un script parti après que son appelant a reçu une erreur, et attend sa mort.
@@ -741,7 +764,14 @@ mod tests {
         let ws = ctx.projects.db().workspace("w").unwrap().unwrap();
         let script = approved(&ctx, "make");
         let run = || start_setup(&ctx, &ws, &script);
+        // Un setup réussi avant celui-ci.
+        let stored = ctx
+            .projects
+            .db()
+            .workspace_set_setup("w", "succeeded", None);
+        assert!(stored.unwrap());
         assert_eq!(run().await.unwrap_err().code, "pty_host_unavailable");
+        assert_eq!(state(&ctx), "succeeded", "rien n'a encore tourné");
         assert_eq!(seen.recv().await, Some("spawn"));
         assert_eq!(run().await.unwrap_err().code, "conflict");
 
@@ -749,9 +779,13 @@ mod tests {
         let next = timeout(Duration::from_secs(5), seen.recv()).await;
         assert_eq!(next.expect("Kill attendu"), Some("kill"));
         assert_eq!(run().await.unwrap_err().code, "conflict", "encore vivant");
-        assert_eq!(state(&ctx), "");
-
         let late = ctx.projects.db().terminals().unwrap().remove(0).id;
+        let after = ctx.projects.db().workspace("w").unwrap().unwrap();
+        assert_eq!(
+            (after.setup_state.as_str(), after.setup_terminal_id),
+            ("failed", Some(late.clone())),
+            "le worktree a pu changer"
+        );
         set_exit(&ctx.terminals, &late, 129);
         let exited = v1::TerminalExited {
             terminal_id: late.clone(),
