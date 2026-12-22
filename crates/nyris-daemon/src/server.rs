@@ -31,6 +31,8 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Délai laissé aux connexions pour se fermer avant d'être interrompues.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Délai de chaque `kill` des terminaux d'un espace retiré.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Trames en attente d'écriture, par connexion.
 const OUTBOX: usize = 64;
 /// Capacités annoncées dans `HelloAck`.
@@ -789,7 +791,11 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 .map(|()| vec![f.workspace_id]);
             ok(close_workspaces(terminals, removed).await)
         }
-        Some(Method::WorkspaceActivate(a)) => ok(state.projects.activate(conn.id, &a.workspace_id)),
+        Some(Method::WorkspaceActivate(a)) => {
+            ok(state
+                .projects
+                .activate(conn.id, &a.workspace_id, || !conn.tx.is_closed()))
+        }
         Some(Method::ProjectRefresh(r)) => ok(refresh(&state.projects, &r.project_id).await),
         Some(Method::ImportOrca(req)) => import_orca(&state, req)
             .await
@@ -822,8 +828,15 @@ async fn close_workspaces(
             terminal_id: t.terminal_id.clone(),
             only_if_exited: false,
         };
-        if let Err(e) = terminals.kill(kill).await {
-            tracing::warn!(terminal = %t.terminal_id, code = %e.code, "terminal d'un espace retiré : {}", e.message);
+        // Borné : l'arrêt (étape 4) attend cette mutation, un pty-host muet ne le retient pas.
+        match timeout(KILL_TIMEOUT, terminals.kill(kill)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(terminal = %t.terminal_id, code = %e.code, "terminal d'un espace retiré : {}", e.message);
+            }
+            Err(_) => {
+                tracing::warn!(terminal = %t.terminal_id, "terminal d'un espace retiré : pas de réponse du pty-host en {KILL_TIMEOUT:?}");
+            }
         }
     }
     Ok(())
@@ -1192,6 +1205,60 @@ mod tests {
             response::Result::Created(c) => assert!(!c.already_known),
             other => panic!("création attendue : {other:?}"),
         }
+    }
+
+    /// `WorkspaceActivate` achevé après le départ de son client : la connexion n'est pas inscrite
+    /// active (elle ne le serait plus jamais retirée, et l'espace ne deviendrait plus non lu).
+    #[tokio::test]
+    async fn activate_after_disconnect_leaves_no_active_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        {
+            let db = state.projects.db();
+            db.project_upsert(&db::ProjectRow {
+                id: "p".into(),
+                name: "p".into(),
+                kind: "folder".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.checkout_upsert(&db::CheckoutRow {
+                id: "c".into(),
+                project_id: "p".into(),
+                host_id: "local".into(),
+                path: dir.path().display().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.workspace_upsert(&db::WorkspaceRow {
+                id: "w".into(),
+                checkout_id: Some("c".into()),
+                path: dir.path().display().to_string(),
+                kind: "folder".into(),
+                instance_id: "i".into(),
+                origin: "nyris".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let (tx, rx) = mpsc::channel(4);
+        let conn = ConnHandle {
+            tx,
+            id: 5,
+            kind: ClientKind::Cli,
+        };
+        let permit = conn.tx.clone().reserve_owned().await.unwrap();
+        // Client parti : l'écrivain a fermé sa file, puis `disconnected` est passé.
+        drop(rx);
+        state.projects.disconnected(5);
+        let request = v1::Request {
+            id: 9,
+            method: Some(Method::WorkspaceActivate(v1::WorkspaceActivate {
+                workspace_id: "w".into(),
+            })),
+        };
+        handle(request, state.clone(), conn, permit).await;
+        assert!(!state.projects.active.lock().unwrap().contains_key(&5));
     }
 
     #[test]

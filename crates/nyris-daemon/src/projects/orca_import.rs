@@ -821,9 +821,16 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
         let mut row = workspace_row(meta, key, now);
         row.checkout_id = Some(slot.0.clone());
         row.path = path.into();
-        // Libellé provisoire d'un dépôt git : la relecture qui suit l'import le fixe d'après git
-        // (`main` seulement pour le checkout principal, comme `add`), jamais d'après le chemin d'Orca.
-        row.kind = if repo.folder { "folder" } else { "worktree" }.into();
+        // Indice provisoire d'un dépôt git (racine de l'emplacement : `main`) : la relecture qui suit
+        // l'import le corrige d'après git (`main` seulement pour le checkout principal, comme `add`).
+        // Une relecture qui échoue ne cache donc pas la racine.
+        let root = repo.checkout.as_ref().is_some_and(|(_, k)| *k == wkey);
+        row.kind = match (repo.folder, root) {
+            (true, _) => "folder",
+            (false, true) => "main",
+            (false, false) => "worktree",
+        }
+        .into();
         if let Some(w) = adopt {
             row.id = w.id.clone();
             row.path = w.path.clone();
@@ -966,7 +973,8 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
             "workspaceStatuses": ui["workspaceStatuses"],
             "worktreeCardProperties": ui["worktreeCardProperties"],
         });
-        // Document existant (créé par la barre) : seule la clé `orca` est écrite, le reste gardé.
+        // Document existant (créé par la barre) : la clé `orca` ajoutée si elle manque, le reste gardé ;
+        // déjà là, Nyris fait foi (décision 20) : rien d'écrit.
         match &nyris.sidebar {
             None => {
                 let tree = json!({ "version": 1, "orca": orca });
@@ -974,8 +982,10 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
             }
             Some((tree, version)) => match serde_json::from_str::<Value>(tree) {
                 Ok(Value::Object(mut doc)) => {
-                    doc.insert("orca".into(), orca);
-                    plan.sidebar = Some((Value::Object(doc).to_string(), *version));
+                    if !doc.contains_key("orca") {
+                        doc.insert("orca".into(), orca);
+                        plan.sidebar = Some((Value::Object(doc).to_string(), *version));
+                    }
                 }
                 _ => plan
                     .warnings
@@ -1759,10 +1769,11 @@ mod tests {
 
         let main = ws_by_orca(&wss, &k_main);
         assert_eq!(main.checkout_id.as_deref(), Some(ca.id.as_str()));
-        // Libellé provisoire : la relecture git le fixe (`a` n'est pas un dépôt ici).
+        // Indice provisoire (chemin du dépôt) ; la relecture git le corrige au besoin (`a` n'est pas
+        // un dépôt ici).
         assert_eq!(
             (main.kind.as_str(), main.origin.as_str()),
-            ("worktree", "external")
+            ("main", "external")
         );
         assert_eq!(main.instance_id, "inst-main");
         assert_eq!(
@@ -2094,13 +2105,13 @@ mod tests {
             }})
         );
         drop(db);
-        // Document existant (J3b le crée avant l'import) : seule la clé `orca` est écrite, le reste
-        // gardé ; une clé `orca` déjà là est remplacée.
+        // Document existant sans clé `orca` (J3b le crée avant l'import) : seule cette clé est
+        // ajoutée, le reste gardé.
         let other = tempfile::tempdir().unwrap();
         let projects = nyris(other.path());
         projects
             .db()
-            .layout_set("ui.sidebar", r#"{"mine":true,"orca":"ancien"}"#, None)
+            .layout_set("ui.sidebar", r#"{"mine":true}"#, None)
             .unwrap()
             .unwrap();
         let (_, _, written) = run(&projects, &user_data, false, &[]);
@@ -2111,6 +2122,21 @@ mod tests {
         assert_eq!(merged["mine"], json!(true));
         assert_eq!(merged["orca"]["groupBy"], json!("repo"));
         assert_eq!(merged.as_object().unwrap().len(), 2, "{merged}");
+        // Clé `orca` déjà là (import précédent) : Nyris fait foi (décision 20), rien d'écrit.
+        let kept = tempfile::tempdir().unwrap();
+        let projects = nyris(kept.path());
+        let doc = r#"{"mine":true,"orca":"ancien"}"#;
+        projects
+            .db()
+            .layout_set("ui.sidebar", doc, None)
+            .unwrap()
+            .unwrap();
+        let (_, _, written) = run(&projects, &user_data, false, &[]);
+        assert!(!written);
+        assert_eq!(
+            projects.db().layout_get("ui.sidebar").unwrap(),
+            (doc.to_owned(), 1)
+        );
         // Document qui n'est pas un objet : intact, avertissement.
         let third = tempfile::tempdir().unwrap();
         let projects = nyris(third.path());

@@ -106,7 +106,14 @@ fn db_err(e: rusqlite::Error) -> v1::Error {
 impl Projects {
     /// `WorkspaceActivate` : l'espace `workspace_id` devient l'espace actif de la connexion `conn` et le
     /// dernier actif du démon (`meta.active_workspace`), lu et daté ; `""` revient à `main`.
-    pub(crate) fn activate(&self, conn: u64, workspace_id: &str) -> Result<(), v1::Error> {
+    /// `alive` : la connexion `conn` est encore là. Lu sous le verrou de `active`, que `disconnected`
+    /// prend après sa fermeture : une activation achevée après le départ du client n'y laisse rien.
+    pub(crate) fn activate(
+        &self,
+        conn: u64,
+        workspace_id: &str,
+        alive: impl Fn() -> bool,
+    ) -> Result<(), v1::Error> {
         if workspace_id.is_empty() {
             self.db()
                 .meta_set("active_workspace", None)
@@ -127,7 +134,10 @@ impl Projects {
                 db.meta_set("active_workspace", Some(workspace_id))
                     .map_err(db_err)?;
             }
-            lock(&self.active).insert(conn, workspace_id.into());
+            let mut active = lock(&self.active);
+            if alive() {
+                active.insert(conn, workspace_id.into());
+            }
         }
         // L'instantané change dans les deux cas (`active_workspace_id`).
         self.changed();
@@ -192,7 +202,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let projects = seeded(dir.path());
         let mut events = projects.events();
-        projects.activate(3, "w").unwrap();
+        projects.activate(3, "w", || true).unwrap();
         let w = projects.db().workspace("w").unwrap().unwrap();
         assert!(!w.unread);
         assert!(w.last_activity_at > 1);
@@ -217,7 +227,7 @@ mod tests {
         let projects = seeded(dir.path());
         let mut events = projects.events();
         assert_eq!(
-            projects.activate(3, "nope").unwrap_err().code,
+            projects.activate(3, "nope", || true).unwrap_err().code,
             "unknown_workspace"
         );
         assert_eq!(projects.db().meta_get("active_workspace").unwrap(), None);
@@ -229,10 +239,10 @@ mod tests {
     fn activate_empty_returns_to_main() {
         let dir = tempfile::tempdir().unwrap();
         let projects = seeded(dir.path());
-        projects.activate(3, "w").unwrap();
-        projects.activate(4, "w").unwrap();
+        projects.activate(3, "w", || true).unwrap();
+        projects.activate(4, "w", || true).unwrap();
         let mut events = projects.events();
-        projects.activate(3, "").unwrap();
+        projects.activate(3, "", || true).unwrap();
         assert_eq!(projects.db().meta_get("active_workspace").unwrap(), None);
         let active = projects.active.lock().unwrap().clone();
         assert_eq!(active.keys().collect::<Vec<_>>(), [&4]);
@@ -339,7 +349,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let projects = two_read(dir.path());
         // `w2` actif ailleurs : `w` reste inactif.
-        projects.activate(1, "w2").unwrap();
+        projects.activate(1, "w2", || true).unwrap();
         let base = projects.revision();
         assert_eq!(ring(&projects, "t").await, [base + 1, base + 2]);
         assert!(unread(&projects, "w"));
@@ -350,7 +360,7 @@ mod tests {
     async fn bell_in_active_workspace_stays_read() {
         let dir = tempfile::tempdir().unwrap();
         let projects = two_read(dir.path());
-        projects.activate(1, "w").unwrap();
+        projects.activate(1, "w", || true).unwrap();
         let base = projects.revision();
         // Seul le témoin publie.
         assert_eq!(ring(&projects, "t").await, [base + 1]);

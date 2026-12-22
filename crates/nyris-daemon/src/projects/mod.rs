@@ -44,7 +44,7 @@ pub(crate) struct Projects {
     /// Faits git par identifiant d'espace (lignes vivantes seulement).
     git: Mutex<HashMap<String, GitFacts>>,
     /// Espace actif de chaque connexion.
-    active: Mutex<HashMap<u64, String>>,
+    pub(crate) active: Mutex<HashMap<u64, String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
