@@ -32,6 +32,8 @@ message OperationResult {
   bool branch_kept = 4;
   string saved_branch = 5;
   string setup_skipped = 6;
+  // Empreinte du script d'archive du dépôt qui a tourné, même en échec ignoré ; vide s'il n'a pas tourné.
+  string archive_hash = 7;
 }
 message OperationDone {
   string op_id = 1;
@@ -61,6 +63,8 @@ message WorkspaceCreatePreview {
   string branch = 3;
   bool existing_branch = 4;
   string base_ref = 5;
+  // Rempli : setup de cet espace, lu dans son worktree ; seul `CreatePreview.setup` est rendu.
+  string workspace_id = 6;
 }
 // `source` : `""`, `local`, `file` ou `both`.
 message SetupInfo {
@@ -97,6 +101,8 @@ message DeleteCheck {
   string archive_hash = 8;
   bool archive_trusted = 9;
   string archive_file = 10;
+  // Mêmes valeurs que `SetupInfo.source` ; `both` : un script local tourne aussi, sans être montré.
+  string archive_source = 11;
 }
 message WorkspaceDelete {
   string workspace_id = 1;
