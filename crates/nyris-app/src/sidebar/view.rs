@@ -5,7 +5,7 @@ use std::path::{MAIN_SEPARATOR, Path};
 
 use gpui::{
     AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
-    SharedString, Stateful, Subscription, Window, div, prelude::*, px,
+    ScrollHandle, SharedString, Stateful, Subscription, Window, div, prelude::*, px,
 };
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Theme, h_flex, v_flex};
@@ -15,6 +15,10 @@ use nyris_ui::contrast::parse_hex;
 use super::card::{self, CARD_HEIGHT, COMPACT_HEIGHT, Dot, HEADER_HEIGHT, Mark};
 use super::empty::empty_state;
 use super::model::{ProjectsModel, ProjectsStatus};
+use super::nav::{
+    self, CollapseOrParent, Confirm, ExpandOrChild, Move, SelectFirst, SelectLast, SelectNext,
+    SelectPageDown, SelectPageUp, SelectPrev, Side, ToggleCollapse,
+};
 use super::plan::{HeaderKind, Plan, PlanInput, Row, label, plan};
 use super::state::{CardStyle, SidebarState, status_color};
 
@@ -26,8 +30,12 @@ pub enum SidebarEvent {
 pub struct SidebarView {
     model: Entity<ProjectsModel>,
     focus_handle: FocusHandle,
-    /// Ligne choisie au clavier (`Row::key`), tâche 4.
+    /// Ligne choisie au clavier (`Row::key`) ; suit `nav::reselect` quand le plan change.
     pub(crate) selected: Option<String>,
+    /// Plan de la dernière relecture du modèle, pour `reselect`.
+    last: Plan,
+    /// Défilement de la liste, une ligne du plan par enfant.
+    scroll: ScrollHandle,
     agents_open: bool,
     _observe: Subscription,
 }
@@ -43,22 +51,47 @@ struct Paint<'a> {
     /// Clé de la ligne sélectionnée, liste focalisée seulement.
     ring: Option<&'a str>,
     light: bool,
+    /// Démon injoignable : lignes estompées.
+    offline: bool,
 }
 
 impl SidebarView {
     pub fn new(model: Entity<ProjectsModel>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(&model, |_, _, cx| cx.notify());
-        Self {
+        let observe = cx.observe(&model, |v, _, cx| {
+            let new = v.plan(cx);
+            let key = v
+                .selected
+                .as_deref()
+                .and_then(|k| nav::reselect(&v.last, &new, k));
+            if key != v.selected {
+                v.select(key, &new, cx);
+            }
+            v.last = new;
+            cx.notify();
+        });
+        let mut view = Self {
             model,
             focus_handle: cx.focus_handle(),
             selected: None,
+            last: Plan::default(),
+            scroll: ScrollHandle::new(),
             agents_open: false,
             _observe: observe,
-        }
+        };
+        view.last = view.plan(cx);
+        view
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
+    }
+
+    /// La liste peint des lignes de projets : instantané lu, démon compatible, au moins un projet.
+    /// Sinon F6 et la fermeture du dernier panneau s'arrêtent à la région.
+    pub fn shows_projects(&self, cx: &App) -> bool {
+        let m = self.model.read(cx);
+        m.status() != ProjectsStatus::Unsupported
+            && m.snapshot().is_some_and(|s| !s.projects.is_empty())
     }
 
     /// Lignes de l'instantané (vide s'il n'y en a pas encore), de l'état, de l'espace affiché.
@@ -71,6 +104,87 @@ impl SidebarView {
             active: m.active(),
             main_terminals: m.main_terminals(),
         })
+    }
+
+    /// Sélectionne `key` et la fait défiler en vue.
+    fn select(&mut self, key: Option<String>, plan: &Plan, cx: &mut Context<Self>) {
+        if let Some(i) = key.as_deref().and_then(|k| nav::index(plan, k)) {
+            self.scroll.scroll_to_item(i);
+        }
+        self.selected = key;
+        cx.notify();
+    }
+
+    /// Les actions de la barre ne valent que pour la liste focalisée elle-même : focus sur un
+    /// enfant (bouton de l'état vide), la touche continue vers lui.
+    fn mine(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let mine = self.focus_handle.is_focused(window);
+        if !mine {
+            cx.propagate();
+        }
+        mine
+    }
+
+    fn go(&mut self, m: Move, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mine(window, cx) {
+            return;
+        }
+        let plan = self.plan(cx);
+        let key = nav::step(&plan, self.selected.as_deref(), m);
+        self.select(key, &plan, cx);
+    }
+
+    /// Entrée : un espace s'active (le focus va ensuite à son panneau), un en-tête se replie ou se
+    /// déplie. Un projet masqué : rien avant la tâche 9.
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mine(window, cx) {
+            return;
+        }
+        let plan = self.plan(cx);
+        let Some(key) = self.selected.clone() else {
+            return;
+        };
+        match nav::index(&plan, &key).map(|i| &plan.rows[i]) {
+            Some(Row::OutOfProject) => cx.emit(SidebarEvent::Activate(String::new())),
+            Some(Row::Workspace { id, .. }) => cx.emit(SidebarEvent::Activate(id.clone())),
+            Some(row) if nav::folded(row).is_some() => self.toggle(&key, cx),
+            _ => {}
+        }
+    }
+
+    /// ← et → : replier, déplier, ou aller au parent, au premier enfant.
+    fn side(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mine(window, cx) {
+            return;
+        }
+        let plan = self.plan(cx);
+        let Some(key) = self.selected.as_deref() else {
+            return;
+        };
+        let side = if right {
+            nav::right(&plan, key)
+        } else {
+            nav::left(&plan, key)
+        };
+        match side {
+            Side::Collapse(k) | Side::Expand(k) => self.toggle(&k, cx),
+            Side::Select(k) => self.select(Some(k), &plan, cx),
+            Side::Nothing => {}
+        }
+    }
+
+    /// Espace : replie ou déplie l'en-tête sélectionné ; rien sur une autre ligne.
+    fn toggle_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mine(window, cx) {
+            return;
+        }
+        let plan = self.plan(cx);
+        let Some(key) = self.selected.clone() else {
+            return;
+        };
+        if nav::index(&plan, &key).is_some_and(|i| nav::folded(&plan.rows[i]).is_some()) {
+            self.toggle(&key, cx);
+        }
     }
 
     /// Replie ou déplie l'en-tête `key` ; part des replis lus (ceux d'Orca compris).
@@ -105,6 +219,7 @@ impl SidebarView {
             .border_1()
             .border_color(if ring { theme.ring } else { theme.transparent })
             .when(active, |row| row.bg(theme.sidebar_accent))
+            .when(p.offline, |row| row.opacity(0.5))
     }
 
     fn row(&self, row: &Row, p: &Paint, cx: &Context<Self>) -> Option<AnyElement> {
@@ -319,6 +434,8 @@ impl Render for SidebarView {
         let ring = self.selected.as_deref().filter(|_| focused);
         let light = !cx.theme().mode.is_dark();
         // ponytail: pas de liste virtuelle, une centaine de lignes au plus ; `gpui::list` au-delà.
+        // Une ligne du plan par enfant de la liste (vide si introuvable) : `scroll_to_item` les
+        // compte.
         let rows: Vec<AnyElement> = match &snap {
             Some(snap) if status != ProjectsStatus::Unsupported => {
                 let p = Paint {
@@ -327,15 +444,21 @@ impl Render for SidebarView {
                     active,
                     ring,
                     light,
+                    offline: status == ProjectsStatus::Offline,
                 };
                 plan.rows
                     .iter()
-                    .filter_map(|row| self.row(row, &p, cx))
+                    .map(|row| {
+                        self.row(row, &p, cx)
+                            .unwrap_or_else(|| div().into_any_element())
+                    })
                     .collect()
             }
             _ => Vec::new(),
         };
         let empty = empty_state(status, plan.empty, snap.is_some(), &self.model, cx);
+        let keyboard_focus =
+            focused && window.is_window_active() && window.last_input_was_keyboard();
         let theme = cx.theme();
         v_flex()
             .w(px(state.width))
@@ -347,17 +470,62 @@ impl Render for SidebarView {
             .border_color(theme.sidebar_border)
             .child(section("PROJETS", theme))
             .child(
+                // Anneau de la liste focalisée au clavier, comme celui des régions F6 ; autour d'elle :
+                // sur la liste même, la bordure rognerait la ligne qu'on fait défiler en vue.
                 div()
-                    .id("sidebar-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(if keyboard_focus {
+                        theme.ring
+                    } else {
+                        theme.transparent
+                    })
                     .child(
-                        v_flex()
-                            .when(status == ProjectsStatus::Offline, |l| l.opacity(0.5))
-                            .children(rows),
-                    )
-                    .children(empty),
+                        div()
+                            .id("sidebar-list")
+                            .debug_selector(|| "sidebar-list".into())
+                            .key_context("Sidebar")
+                            .track_focus(&self.focus_handle)
+                            .track_scroll(&self.scroll)
+                            .on_action(
+                                cx.listener(|v, _: &SelectPrev, w, cx| v.go(Move::Prev, w, cx)),
+                            )
+                            .on_action(
+                                cx.listener(|v, _: &SelectNext, w, cx| v.go(Move::Next, w, cx)),
+                            )
+                            .on_action(
+                                cx.listener(|v, _: &SelectFirst, w, cx| v.go(Move::First, w, cx)),
+                            )
+                            .on_action(
+                                cx.listener(|v, _: &SelectLast, w, cx| v.go(Move::Last, w, cx)),
+                            )
+                            .on_action(
+                                cx.listener(|v, _: &SelectPageUp, w, cx| v.go(Move::PageUp, w, cx)),
+                            )
+                            .on_action(cx.listener(|v, _: &SelectPageDown, w, cx| {
+                                v.go(Move::PageDown, w, cx)
+                            }))
+                            .on_action(cx.listener(|v, _: &Confirm, w, cx| v.confirm(w, cx)))
+                            .on_action(
+                                cx.listener(|v, _: &CollapseOrParent, w, cx| v.side(false, w, cx)),
+                            )
+                            .on_action(
+                                cx.listener(|v, _: &ExpandOrChild, w, cx| v.side(true, w, cx)),
+                            )
+                            .on_action(
+                                cx.listener(|v, _: &ToggleCollapse, w, cx| {
+                                    v.toggle_selected(w, cx)
+                                }),
+                            )
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(rows)
+                            .children(empty),
+                    ),
             )
             .child(self.agents(cx))
     }
@@ -554,13 +722,39 @@ mod tests {
             self.model.update(self.cx, |m, cx| m.update_doc(cx, f));
             self.frame();
         }
+
+        /// Fenêtre active, focus sur la liste.
+        fn focus_list(&mut self) {
+            let view = self.view.clone();
+            self.cx.update(|window, cx| {
+                window.activate_window();
+                window.focus(&view.read(cx).focus_handle().clone(), cx);
+            });
+            self.frame();
+        }
+
+        fn keys(&mut self, keys: &str) {
+            self.cx.simulate_keystrokes(keys);
+            self.frame();
+        }
+
+        fn selected(&mut self) -> Option<String> {
+            self.view.read_with(self.cx, |v, _| v.selected.clone())
+        }
+
+        fn collapsed(&mut self) -> std::collections::BTreeSet<String> {
+            self.model.read_with(self.cx, |m, _| m.state().collapsed)
+        }
     }
 
     /// Barre seule dans une fenêtre, sans démon ; instantané de la tâche 2.
     fn setup(cx: &mut TestAppContext) -> S<'_> {
         cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
-        cx.update(|cx| nyris_ui::init(cx, ThemeChoice::System, &dir.path().join("themes")));
+        cx.update(|cx| {
+            nyris_ui::init(cx, ThemeChoice::System, &dir.path().join("themes"));
+            crate::keymap::install_defaults(cx);
+        });
         let model = cx.new(|_| ProjectsModel::new());
         let m = model.clone();
         let (view, cx) = cx.add_window_view(|window, cx| SidebarView::new(m, window, cx));
@@ -715,5 +909,104 @@ mod tests {
             Some("Chargement des projets…")
         );
         assert_eq!(empty_text(ProjectsStatus::Ready, None, true), None);
+    }
+
+    /// Espace replie et déplie l'en-tête sélectionné, rien sur un espace ; Entrée sur un en-tête
+    /// aussi ; ← / → replient, déplient, vont au parent ou au premier enfant.
+    #[gpui::test]
+    fn space_toggles_header(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.focus_list();
+        s.keys("down down");
+        assert_eq!(s.selected().as_deref(), Some("pinned"));
+        s.keys("space");
+        assert!(s.collapsed().contains("pinned"));
+        assert!(s.bounds("ws:feat-a").is_none());
+        s.keys("space");
+        assert!(s.collapsed().is_empty());
+        s.keys("enter");
+        assert!(s.collapsed().contains("pinned"), "Entrée sur un en-tête");
+        s.keys("right");
+        assert!(s.collapsed().is_empty(), "→ déplie");
+        s.keys("right");
+        assert_eq!(
+            s.selected().as_deref(),
+            Some("ws:feat-a"),
+            "→ premier enfant"
+        );
+        s.keys("space");
+        assert!(s.collapsed().is_empty(), "rien sur un espace");
+        s.keys("left");
+        assert_eq!(s.selected().as_deref(), Some("pinned"), "← parent");
+        s.keys("left");
+        assert!(s.collapsed().contains("pinned"), "← replie");
+        assert!(s.activated.borrow().is_empty());
+        s.keys("up enter");
+        assert_eq!(*s.activated.borrow(), [""], "Entrée sur « Hors projet »");
+    }
+
+    /// Fin sur une barre courte : la dernière ligne défile en vue.
+    #[gpui::test]
+    fn selection_scrolls_into_view(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_resize(gpui::size(px(300.), px(400.)));
+        s.frame();
+        let list = |s: &mut S| s.cx.debug_bounds("sidebar-list").unwrap();
+        let bottom = list(&mut s).bottom();
+        assert!(
+            s.bounds("hidden:p-old").unwrap().bottom() > bottom,
+            "hors vue"
+        );
+        s.focus_list();
+        s.keys("end");
+        assert_eq!(s.selected().as_deref(), Some("hidden:p-old"));
+        let row = s.bounds("hidden:p-old").unwrap();
+        assert!(row.bottom() <= list(&mut s).bottom(), "{row:?}");
+        s.keys("home");
+        assert!(s.bounds("out").unwrap().top() >= list(&mut s).top());
+    }
+
+    /// Plan relu sans la ligne sélectionnée : la sélection passe à celle qui la suivait.
+    #[gpui::test]
+    fn selection_follows_replan(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.view
+            .update(s.cx, |v, _| v.selected = Some("ws:w10".into()));
+        let mut snap = fixture();
+        snap.workspaces.retain(|w| w.id != "w10");
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
+        s.frame();
+        assert_eq!(s.selected().as_deref(), Some("ws:gone"));
+    }
+
+    /// Focus sur le bouton de l'état vide : Entrée le presse, la barre ne la prend pas.
+    #[gpui::test]
+    fn child_button_keeps_enter(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.update_doc(|d| {
+            d.set(
+                "filters",
+                Some(serde_json::json!({"projects": ["p-empty"]})),
+            )
+        });
+        s.focus_list();
+        s.keys("down");
+        assert_eq!(s.selected().as_deref(), Some("out"));
+        s.cx.update(|window, cx| window.focus_next(cx));
+        s.frame();
+        let view = s.view.clone();
+        s.cx.update(|window, cx| {
+            let list = view.read(cx).focus_handle();
+            assert!(!list.is_focused(window) && list.contains_focused(window, cx));
+        });
+        // Le clic au clavier de gpui part au relâchement, que `simulate_keystrokes` n'envoie pas.
+        s.keys("enter");
+        s.cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        s.frame();
+        let filters = s.model.read_with(s.cx, |m, _| m.state().filters);
+        assert_eq!(filters, Filters::default(), "bouton pressé");
+        assert!(s.activated.borrow().is_empty(), "rien activé");
     }
 }

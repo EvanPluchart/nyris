@@ -63,7 +63,7 @@ pub enum Empty {
     Filtered,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     pub rows: Vec<Row>,
     pub empty: Option<Empty>,

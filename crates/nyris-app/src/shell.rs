@@ -132,7 +132,7 @@ pub struct Shell {
     /// Remet `delay` à zéro après 10 s de connexion ; annulé à la fermeture.
     stable: Task<()>,
     /// Racine (contexte `Workspace`), qui porte les actions de la fenêtre.
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
     /// Une par région, dans l'ordre de `Region::ALL`.
     regions: [FocusHandle; 3],
     sidebar_open: bool,
@@ -226,9 +226,10 @@ impl Shell {
         }
     }
 
-    /// Abonnements à l'espace affiché `ws`. Dernier panneau fermé : le focus, qui y était, revient à
-    /// la racine (où vivent les raccourcis), sauf s'il est ailleurs (barre de gauche, barre d'état,
-    /// dialogue, terminal flottant). Espace disparu chez le démon : retour à `main`.
+    /// Abonnements à l'espace affiché `ws`. Dernier panneau fermé : le focus, qui y était, va à la
+    /// liste de la barre de gauche ouverte qui montre des projets (spec J3 §6), sinon à la racine
+    /// (où vivent les raccourcis) ; rien s'il est ailleurs (barre de gauche, barre d'état, dialogue,
+    /// terminal flottant). Espace disparu chez le démon : retour à `main`.
     fn watch(
         ws: &Entity<Workspace>,
         window: &mut Window,
@@ -242,7 +243,8 @@ impl Shell {
                     .into_iter()
                     .any(|r| shell.region(r).contains_focused(window, cx));
             if empty && !shell.was_empty && !elsewhere {
-                window.focus(&shell.focus_handle, cx);
+                let list = shell.sidebar_list(cx).filter(|_| shell.sidebar_open);
+                window.focus(list.as_ref().unwrap_or(&shell.focus_handle), cx);
             }
             shell.was_empty = empty;
             cx.notify();
@@ -428,7 +430,7 @@ impl Shell {
 
     /// F6 / Maj-F6 : région suivante ou précédente, en sautant la barre de gauche masquée. Hors
     /// de toute région (focus sur la racine), on part du bout. Terminal flottant montré : il tient
-    /// lieu de zone principale, qu'il couvre.
+    /// lieu de zone principale, qu'il couvre. Barre de gauche : sa liste, si elle montre des projets.
     fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let step = |r: Region| if forward { r.next() } else { r.prev() };
         let floating = self.floating.read(cx);
@@ -447,12 +449,20 @@ impl Shell {
         if target == Region::Sidebar && !self.sidebar_open {
             target = step(target);
         }
-        if target == Region::Main {
-            self.focus_main(window, cx);
-        } else {
-            window.focus(self.region(target), cx);
+        match (target, self.sidebar_list(cx)) {
+            (Region::Main, _) => self.focus_main(window, cx),
+            (Region::Sidebar, Some(list)) => window.focus(&list, cx),
+            _ => window.focus(self.region(target), cx),
         }
         cx.notify();
+    }
+
+    /// La liste de la barre de gauche, si elle montre des projets (sinon la région en tient lieu).
+    fn sidebar_list(&self, cx: &App) -> Option<FocusHandle> {
+        let sidebar = self.sidebar.read(cx);
+        sidebar
+            .shows_projects(cx)
+            .then(|| sidebar.focus_handle().clone())
     }
 
     /// La zone principale, c'est le panneau actif s'il y en a un ; jamais sous le terminal flottant
@@ -2278,17 +2288,60 @@ mod tests {
     #[gpui::test]
     fn sidebar_click_activates_space(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let projects = shell.read_with(cx, |s, _| s.projects.clone());
-        projects.update(cx, |m, cx| {
-            m.set_snapshot(crate::sidebar::plan::fixture(), cx)
-        });
-        frame(cx);
+        with_projects(&shell, cx);
         for (row, space) in [("sidebar-row-ws:api", "api"), ("sidebar-row-ws:w2", "w2")] {
             let b = cx.debug_bounds(row).expect(row);
             cx.simulate_click(b.center(), gpui::Modifiers::none());
             frame(cx);
             assert_eq!(shell.read_with(cx, |s, cx| s.current_space(cx)), space);
         }
+    }
+
+    fn with_projects(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            m.set_snapshot(crate::sidebar::plan::fixture(), cx)
+        });
+        frame(cx);
+    }
+
+    fn list_focused(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| {
+            shell
+                .read(cx)
+                .sidebar
+                .read(cx)
+                .focus_handle()
+                .is_focused(window)
+        })
+    }
+
+    /// La barre montre des projets : F6 entre dans sa liste, dans la région « Barre de gauche ».
+    #[gpui::test]
+    fn f6_lands_in_sidebar_list(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        cx.simulate_keystrokes("f6");
+        frame(cx);
+        assert!(list_focused(&shell, cx));
+        assert_eq!(focused_region(&shell, cx), Some(Region::Sidebar));
+        cx.simulate_keystrokes("f6 shift-f6");
+        frame(cx);
+        assert!(list_focused(&shell, cx), "Maj-F6 aussi");
+    }
+
+    /// F6, ↓ ×3 (« Hors projet », « Épinglés », `feat-a`), Entrée : la coquille affiche `feat-a`.
+    #[gpui::test]
+    fn arrows_and_enter_activate(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        cx.simulate_keystrokes("f6 down down down");
+        frame(cx);
+        let selected = shell.read_with(cx, |s, cx| s.sidebar.read(cx).selected.clone());
+        assert_eq!(selected.as_deref(), Some("ws:feat-a"));
+        cx.simulate_keystrokes("enter");
+        frame(cx);
+        assert_eq!(shell.read_with(cx, |s, cx| s.current_space(cx)), "feat-a");
     }
 
     /// Barre de gauche masquée : F6 la saute ; la masquer quand elle a le focus le rend à la zone

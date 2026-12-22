@@ -3182,6 +3182,53 @@ mod space_tests {
         assert!(h.focused(&f), "le flottant garde le focus");
     }
 
+    /// Dernier panneau fermé, focus dedans : la liste de la barre, qui montre un projet, prend le
+    /// focus (spec J3 §6) ; Fin puis Entrée y activent `W`, dont le panneau prend le focus. Barre
+    /// masquée (⌘B) : le focus revient à la racine, comme avant.
+    #[gpui::test]
+    fn closing_last_pane_focuses_sidebar(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        let a = main_pane(&mut h);
+        let (_, w, _) = add_project(&mut h, &repo);
+        let sidebar = shell.read_with(h.cx, |s, _| s.sidebar.clone());
+        wait(&mut h, "projet dans la barre", |h| {
+            sidebar.read_with(h.cx, |v, cx| v.shows_projects(cx))
+        });
+        wait(&mut h, "focalisé", |h| h.focused(&a));
+        h.cx.dispatch_action(crate::commands::ClosePane);
+        let list = |h: &mut Harness| {
+            h.cx.update(|window, cx| sidebar.read(cx).focus_handle().is_focused(window))
+        };
+        wait(&mut h, "focus à la liste", |h| {
+            h.panes().is_empty() && list(h)
+        });
+
+        h.cx.simulate_keystrokes("end");
+        let selected = sidebar.read_with(h.cx, |v, _| v.selected.clone());
+        assert_eq!(selected, Some(format!("ws:{w}")));
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "panneau de W focalisé", |h| {
+            let panes = h.panes();
+            space(h) == w && panes.len() == 1 && h.focused(&panes[0])
+        });
+
+        h.cx.dispatch_action(crate::commands::ToggleSidebar);
+        wait(&mut h, "ws:W écrite", |h| h.settled());
+        h.cx.dispatch_action(crate::commands::ClosePane);
+        let root = |h: &mut Harness| {
+            h.cx.update(|window, cx| shell.read(cx).focus_handle.is_focused(window))
+        };
+        wait(&mut h, "focus à la racine", |h| {
+            h.panes().is_empty() && root(h)
+        });
+        assert!(!list(&mut h));
+    }
+
     /// `W` actif, son projet retiré par un autre client : retour à `main`, sans terminal créé dans
     /// `W`.
     #[gpui::test]

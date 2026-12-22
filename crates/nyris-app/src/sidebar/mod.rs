@@ -7,6 +7,7 @@
 pub mod card;
 pub mod empty;
 pub mod model;
+pub mod nav;
 pub mod plan;
 pub mod state;
 pub mod text_order;

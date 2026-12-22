@@ -9,6 +9,10 @@ use crate::commands::{
     TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
     ToggleFloatingTerminal, ToggleSidebar,
 };
+use crate::sidebar::nav::{
+    CollapseOrParent, Confirm, ExpandOrChild, SelectFirst, SelectLast, SelectNext, SelectPageDown,
+    SelectPageUp, SelectPrev, ToggleCollapse,
+};
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
 /// se calculent sans `App`).
@@ -144,6 +148,18 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             Box::new(ToggleFloatingTerminal),
             None,
         ),
+        // Barre de gauche, liste focalisée (spec J3 §5.10, Orca `use-keyboard.ts`). Un champ ou un
+        // menu posé dans la barre prend son propre contexte et y lie `NoAction` à ces touches.
+        ("up", Box::new(SelectPrev), Some("Sidebar")),
+        ("down", Box::new(SelectNext), Some("Sidebar")),
+        ("home", Box::new(SelectFirst), Some("Sidebar")),
+        ("end", Box::new(SelectLast), Some("Sidebar")),
+        ("pageup", Box::new(SelectPageUp), Some("Sidebar")),
+        ("pagedown", Box::new(SelectPageDown), Some("Sidebar")),
+        ("enter", Box::new(Confirm), Some("Sidebar")),
+        ("left", Box::new(CollapseOrParent), Some("Sidebar")),
+        ("right", Box::new(ExpandOrChild), Some("Sidebar")),
+        ("space", Box::new(ToggleCollapse), Some("Sidebar")),
     ];
     if mac {
         bindings.push(("cmd-g", Box::new(TerminalFindNext), Some("TerminalSearch")));
@@ -364,6 +380,65 @@ mod tests {
             None,
         ),
         // `TerminalClear`, `TerminalReset`, `CopyTerminalContext` : sans raccourci (Orca).
+        // Barre de gauche, liste focalisée (spec J3 §5.10) : mêmes touches partout.
+        ("up", "up", "up", "sidebar::SelectPrev", Some("Sidebar")),
+        (
+            "down",
+            "down",
+            "down",
+            "sidebar::SelectNext",
+            Some("Sidebar"),
+        ),
+        (
+            "home",
+            "home",
+            "home",
+            "sidebar::SelectFirst",
+            Some("Sidebar"),
+        ),
+        ("end", "end", "end", "sidebar::SelectLast", Some("Sidebar")),
+        (
+            "pageup",
+            "pageup",
+            "pageup",
+            "sidebar::SelectPageUp",
+            Some("Sidebar"),
+        ),
+        (
+            "pagedown",
+            "pagedown",
+            "pagedown",
+            "sidebar::SelectPageDown",
+            Some("Sidebar"),
+        ),
+        (
+            "enter",
+            "enter",
+            "enter",
+            "sidebar::Confirm",
+            Some("Sidebar"),
+        ),
+        (
+            "left",
+            "left",
+            "left",
+            "sidebar::CollapseOrParent",
+            Some("Sidebar"),
+        ),
+        (
+            "right",
+            "right",
+            "right",
+            "sidebar::ExpandOrChild",
+            Some("Sidebar"),
+        ),
+        (
+            "space",
+            "space",
+            "space",
+            "sidebar::ToggleCollapse",
+            Some("Sidebar"),
+        ),
     ];
 
     #[test]
