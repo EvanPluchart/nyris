@@ -721,6 +721,15 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
                 created_at: int(&repo["addedAt"]).unwrap_or(now),
                 updated_at: now,
             };
+            // Scripts et politiques écrits pour cette machine seulement. Dépôt d'un autre hôte : ceux du
+            // dépôt local importé au même chemin, qui sera tenu pour connu.
+            let hooks_of = std::iter::once(repo)
+                .chain(array(domains.get("repos")).iter().filter(|r| {
+                    let (id, path) = (text(&r["id"]), text(&r["path"]));
+                    id.is_some_and(|id| imported(bucket, &id))
+                        && path.is_some_and(|p| path_key(Path::new(&p)) == key)
+                }))
+                .find(|r| on_local_host(r));
             let checkout = CheckoutRow {
                 id: new_id(),
                 project_id: project.id.clone(),
@@ -733,7 +742,8 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
                 worktree_root: text(&repo["worktreeBasePath"])
                     .map(|r| Path::new(&path).join(r).display().to_string()),
                 git_username: text(&repo["gitUsername"]),
-                hook_settings_json: object_json(&repo["hookSettings"])
+                hook_settings_json: hooks_of
+                    .and_then(|r| object_json(&r["hookSettings"]))
                     .unwrap_or_else(|| "{}".into()),
                 shown_external_paths_json: Some(&repo["importedExternalWorktreePaths"])
                     .filter(|v| v.is_array())
@@ -2033,6 +2043,46 @@ mod tests {
         profile.put_document("ui", &hooks, 1);
         let (report, _, _) = run(&projects, &user_data, false, &[]);
         assert_eq!(trusts(&report), [("local", New)]);
+    }
+
+    /// Scripts et politiques d'un dépôt d'un autre hôte : écrits pour une autre machine, jamais repris. Un
+    /// dépôt local du même chemin garde les siens, quel que soit l'ordre, relance comprise.
+    #[test]
+    fn remote_hook_settings_are_ignored() {
+        let setup = |id: &str, path: &str, script: &str, host: Value| {
+            let mut r = repo(id, path);
+            r["executionHostId"] = host;
+            r["hookSettings"] = json!({ "commandSourcePolicy": "local-only",
+                                        "scripts": { "setup": script } });
+            r
+        };
+        for remote_first in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let user_data = tmp.path().join("orca");
+            let [a, b] = ["a", "b"].map(|n| dir(tmp.path(), n));
+            let mut repos = vec![
+                setup("distant", &a, "distant", json!("ssh:box")),
+                setup("local", &a, "ici", Value::Null),
+            ];
+            if !remote_first {
+                repos.reverse();
+            }
+            repos.push(setup("seul", &b, "distant", json!("runtime:env")));
+            let profile = orca_profile(&user_data, "p");
+            profile.put_document("repos", &json!(repos), 1);
+            let projects = nyris(tmp.path());
+            for _ in 0..2 {
+                run(&projects, &user_data, false, &[]);
+                let checkouts = projects.db().checkouts().unwrap();
+                assert_eq!(checkouts.len(), 2);
+                let settings = |path: &str| {
+                    let c = checkouts.iter().find(|c| c.path == path).unwrap();
+                    c.hook_settings_json.as_str()
+                };
+                assert!(settings(&a).contains("ici"), "{}", settings(&a));
+                assert_eq!(settings(&b), "{}");
+            }
+        }
     }
 
     /// Deux dépôts locaux au même chemin : les confiances des deux arrivent, et celles du seul choisi ne
