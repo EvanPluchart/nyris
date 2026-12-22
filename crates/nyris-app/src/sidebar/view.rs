@@ -2493,7 +2493,8 @@ mod daemon_tests {
                     .unwrap()
                     .tree_json
             });
-            serde_json::from_str::<serde_json::Value>(&json).unwrap()["width"].as_f64()
+            // Vide avant la première écriture.
+            serde_json::from_str::<serde_json::Value>(&json).ok()?["width"].as_f64()
         };
         wait(&mut h, "largeur écrite", |h| stored(h) == Some(320.));
         assert_eq!(

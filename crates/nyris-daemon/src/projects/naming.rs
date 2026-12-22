@@ -500,7 +500,9 @@ mod tests {
         );
     }
 
-    /// Chemin que le système refuse de lire : pas libre pour autant.
+    /// Chemin que le système refuse de lire : pas libre pour autant. Unix seulement : Windows répond
+    /// `NotFound` à un nom de 300 caractères.
+    #[cfg(unix)]
     #[test]
     fn unreadable_path_is_not_free() {
         let dir = tempfile::tempdir().unwrap();
