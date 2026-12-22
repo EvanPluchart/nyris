@@ -1360,7 +1360,10 @@ mod echo_tests {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod harness {
+    //! La vraie fenêtre (coquille, espace de travail) sur un vrai démon : aide des tests au démon
+    //! réel, réexportée par `test_support`. Module enfant : il lit les champs privés de `Workspace`.
+
     use std::future::Future;
     use std::time::{Duration, Instant};
 
@@ -1369,32 +1372,32 @@ mod tests {
     use nyris_ui::ThemeChoice;
 
     use super::*;
-    use crate::commands::{
-        ClearPaneTitle, ClosePane, CopyTerminalContext, FocusNextPane, NewTerminal, RetryDaemon,
-        SplitDown, TerminalPaste, ToggleFloatingTerminal,
-    };
-    use crate::keymap::{app_key, install_defaults};
+    use crate::keymap::install_defaults;
     use crate::settings::Settings;
     use crate::shell::Shell;
     use crate::test_support::Daemon;
 
-    const WAIT: Duration = Duration::from_secs(20);
+    pub(crate) const WAIT: Duration = Duration::from_secs(20);
 
     /// La vraie fenêtre (coquille, espace de travail) sur un vrai démon.
-    struct Harness<'a> {
-        daemon: Daemon,
+    pub(crate) struct Harness<'a> {
+        pub(crate) daemon: Daemon,
         /// Connexion du test, comme celle d'un autre client (CLI).
-        conn: Arc<Connection>,
-        ws: Entity<Workspace>,
-        cx: &'a mut VisualTestContext,
+        pub(crate) conn: Arc<Connection>,
+        /// La coquille ; `None` pour un espace de travail ouvert seul.
+        pub(crate) shell: Option<Entity<Shell>>,
+        /// Espace visé par les aides ; `None` : celui que la coquille montre, relu à chaque appel
+        /// (il change quand on change d'espace).
+        pub(crate) target: Option<Entity<Workspace>>,
+        pub(crate) cx: &'a mut VisualTestContext,
     }
 
-    fn block<R>(cx: &TestAppContext, f: impl Future<Output = R>) -> R {
+    pub(crate) fn block<R>(cx: &TestAppContext, f: impl Future<Output = R>) -> R {
         cx.update(|cx| Tokio::handle(cx)).block_on(f)
     }
 
     /// App prête (thème, raccourcis, Tokio) et démon lancé ; `None` si ses binaires manquent.
-    fn init(cx: &mut TestAppContext) -> Option<(Daemon, Arc<Connection>)> {
+    pub(crate) fn init(cx: &mut TestAppContext) -> Option<(Daemon, Arc<Connection>)> {
         cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| {
@@ -1412,12 +1415,16 @@ mod tests {
     }
 
     /// Ouvre la fenêtre : la coquille se connecte au démon du test.
-    fn open(cx: &mut TestAppContext, daemon: Daemon, conn: Arc<Connection>) -> Harness<'_> {
+    pub(crate) fn open(
+        cx: &mut TestAppContext,
+        daemon: Daemon,
+        conn: Arc<Connection>,
+    ) -> Harness<'_> {
         open_shell(cx, daemon, conn).0
     }
 
     /// `open`, et la coquille.
-    fn open_shell(
+    pub(crate) fn open_shell(
         cx: &mut TestAppContext,
         daemon: Daemon,
         conn: Arc<Connection>,
@@ -1432,25 +1439,25 @@ mod tests {
         cx.simulate_resize(size(px(1200.), px(800.)));
         cx.update(|window, _| window.activate_window());
         let shell = shell.unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
         (
             Harness {
                 daemon,
                 conn,
-                ws,
+                shell: Some(shell.clone()),
+                target: None,
                 cx,
             },
             shell,
         )
     }
 
-    fn frame(cx: &mut VisualTestContext) {
+    pub(crate) fn frame(cx: &mut VisualTestContext) {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
     }
 
     /// Attend `cond`, en laissant tourner la fenêtre et passer le temps (E/S du démon, délais).
-    fn wait(h: &mut Harness, what: &str, mut cond: impl FnMut(&mut Harness) -> bool) {
+    pub(crate) fn wait(h: &mut Harness, what: &str, mut cond: impl FnMut(&mut Harness) -> bool) {
         let deadline = Instant::now() + WAIT;
         loop {
             frame(h.cx);
@@ -1466,12 +1473,21 @@ mod tests {
     }
 
     impl Harness<'_> {
-        fn block<R>(&mut self, f: impl Future<Output = R>) -> R {
+        /// Espace visé : `target`, sinon celui que la coquille montre.
+        pub(crate) fn ws(&mut self) -> Entity<Workspace> {
+            if let Some(ws) = &self.target {
+                return ws.clone();
+            }
+            let shell = self.shell.clone().expect("coquille ou espace visé");
+            shell.read_with(self.cx, |s, _| s.workspace.clone())
+        }
+
+        pub(crate) fn block<R>(&mut self, f: impl Future<Output = R>) -> R {
             self.cx.update(|_, cx| Tokio::handle(cx)).block_on(f)
         }
 
-        fn panes(&mut self) -> Vec<String> {
-            self.ws.read_with(self.cx, |ws, _| {
+        pub(crate) fn panes(&mut self) -> Vec<String> {
+            self.ws().read_with(self.cx, |ws, _| {
                 ws.tree
                     .as_ref()
                     .map(|t| t.panes().into_iter().map(str::to_owned).collect())
@@ -1479,29 +1495,29 @@ mod tests {
             })
         }
 
-        fn active(&mut self) -> Option<String> {
-            self.ws.read_with(self.cx, |ws, _| {
+        pub(crate) fn active(&mut self) -> Option<String> {
+            self.ws().read_with(self.cx, |ws, _| {
                 ws.tree.as_ref().and_then(|t| t.active()).map(str::to_owned)
             })
         }
 
-        fn view(&mut self, id: &str) -> Entity<TerminalView> {
-            self.ws.read_with(self.cx, |ws, _| ws.panes[id].clone())
+        pub(crate) fn view(&mut self, id: &str) -> Entity<TerminalView> {
+            self.ws().read_with(self.cx, |ws, _| ws.panes[id].clone())
         }
 
-        fn focused(&mut self, id: &str) -> bool {
+        pub(crate) fn focused(&mut self, id: &str) -> bool {
             let view = self.view(id);
             self.cx
                 .update(|window, cx| view.read(cx).focus_handle().is_focused(window))
         }
 
-        fn text(&mut self, id: &str) -> Vec<String> {
+        pub(crate) fn text(&mut self, id: &str) -> Vec<String> {
             self.view(id)
                 .read_with(self.cx, |v, _| v.model.visible_text())
         }
 
         /// Invite du shell affichée : ce qui est tapé ensuite n'arrive pas sur sa ligne.
-        fn ready(&mut self, id: &str) {
+        pub(crate) fn ready(&mut self, id: &str) {
             wait(self, "invite", |h| {
                 let text = h.text(id);
                 let last = text.iter().rfind(|l| !l.is_empty());
@@ -1509,54 +1525,73 @@ mod tests {
             });
         }
 
-        fn type_in(&mut self, id: &str, bytes: &[u8]) {
+        pub(crate) fn type_in(&mut self, id: &str, bytes: &[u8]) {
             let view = self.view(id);
             view.update(self.cx, |v, cx| v.send(bytes.to_vec(), cx));
         }
 
-        fn list(&mut self) -> Vec<v1::TerminalInfo> {
+        pub(crate) fn list(&mut self) -> Vec<v1::TerminalInfo> {
             let conn = self.conn.clone();
             self.block(async move { conn.terminal_list().await.unwrap() })
         }
 
-        fn stored(&mut self) -> Option<Node> {
-            let conn = self.conn.clone();
-            let json = self.block(async move { conn.layout_get().await.unwrap().tree_json });
+        /// Disposition `name` du démon.
+        pub(crate) fn stored(&mut self, name: &str) -> Option<Node> {
+            let (conn, name) = (self.conn.clone(), name.to_owned());
+            let json =
+                self.block(async move { conn.layout_get_in(&name).await.unwrap().tree_json });
             layout::parse(&json).unwrap()
         }
 
         /// Arbre de l'app, écrit au démon et sans écriture en route.
-        fn settled(&mut self) -> bool {
-            let (tree, idle) = self.ws.read_with(self.cx, |ws, _| {
-                (ws.tree.clone(), lock(&ws.written).is_empty())
+        pub(crate) fn settled(&mut self) -> bool {
+            let (tree, idle, name) = self.ws().read_with(self.cx, |ws, _| {
+                (ws.tree.clone(), lock(&ws.written).is_empty(), ws.layout)
             });
-            idle && self.stored() == tree
+            idle && self.stored(name) == tree
         }
 
-        fn known(&mut self, id: &str) -> bool {
+        pub(crate) fn known(&mut self, id: &str) -> bool {
             self.list().iter().any(|t| t.terminal_id == id)
         }
 
-        fn has_banner(&mut self) -> bool {
+        pub(crate) fn has_banner(&mut self) -> bool {
             self.cx.debug_bounds("exit-banner").is_some()
         }
 
-        fn dialog(&mut self) -> bool {
+        pub(crate) fn dialog(&mut self) -> bool {
             use gpui_kit::component::WindowExt as _;
             self.cx.update(|window, cx| window.has_active_dialog(cx))
         }
 
-        fn probe(&mut self, id: &str) -> v1::ProbeState {
+        pub(crate) fn probe(&mut self, id: &str) -> v1::ProbeState {
             let (conn, id) = (self.conn.clone(), id.to_owned());
             self.block(async move { conn.terminal_probe(&id).await.unwrap() })
         }
 
-        fn click(&mut self, selector: &'static str) {
+        pub(crate) fn click(&mut self, selector: &'static str) {
             let bounds = self.cx.debug_bounds(selector).expect(selector);
             self.cx
                 .simulate_click(bounds.center(), gpui::Modifiers::default());
         }
     }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use gpui::TestAppContext;
+    use gpui_kit::component::Root;
+
+    use super::harness::{Harness, WAIT, block, frame, init, open, open_shell, wait};
+    use super::*;
+    use crate::commands::{
+        ClearPaneTitle, ClosePane, CopyTerminalContext, FocusNextPane, NewTerminal, RetryDaemon,
+        SplitDown, TerminalPaste, ToggleFloatingTerminal,
+    };
+    use crate::keymap::app_key;
+    use crate::shell::Shell;
 
     fn pane(id: &str, active: bool) -> serde_json::Value {
         if active {
@@ -1649,7 +1684,10 @@ mod tests {
             {"split": "v", "children": [pane(&b, false), pane(&c, true)]},
         ]});
         wait(&mut h, "disposition écrite", |h| h.settled());
-        assert_eq!(h.stored(), layout::parse(&expected.to_string()).unwrap());
+        assert_eq!(
+            h.stored(layout::MAIN),
+            layout::parse(&expected.to_string()).unwrap()
+        );
         h.cx.dispatch_action(ClosePane);
         wait(&mut h, "panneau fermé", |h| {
             h.panes() == [a.clone(), b.clone()]
@@ -1660,7 +1698,10 @@ mod tests {
         let expected = serde_json::json!({"split": "h", "children": [
             pane(&a, false), pane(&b, true),
         ]});
-        assert_eq!(h.stored(), layout::parse(&expected.to_string()).unwrap());
+        assert_eq!(
+            h.stored(layout::MAIN),
+            layout::parse(&expected.to_string()).unwrap()
+        );
         wait(&mut h, "terminal fermé oublié", |h| !h.known(&c));
     }
 
@@ -1738,18 +1779,19 @@ mod tests {
             h.cx.debug_bounds(header).is_none(),
             "renommé : en-tête caché"
         );
-        let title = |h: &mut Harness| h.ws.read_with(h.cx, |ws, cx| ws.active_title(cx));
+        let title = |h: &mut Harness| h.ws().read_with(h.cx, |ws, cx| ws.active_title(cx));
         assert_eq!(title(&mut h).as_deref(), Some("build"));
         wait(&mut h, "titre écrit", |h| h.settled());
-        let stored = h.stored().unwrap();
+        let stored = h.stored(layout::MAIN).unwrap();
         assert_eq!(stored.pane_title(&a).as_deref(), Some("build"));
         // Oublié par l'app, relu au démon.
-        h.ws.update(h.cx, |ws, cx| {
+        h.ws().update(h.cx, |ws, cx| {
             ws.tree.as_mut().unwrap().set_pane_title(&a, None);
             ws.sync_headers(cx);
         });
         assert_ne!(title(&mut h).as_deref(), Some("build"));
-        h.ws.update_in(h.cx, |ws, window, cx| ws.resync(window, cx))
+        h.ws()
+            .update_in(h.cx, |ws, window, cx| ws.resync(window, cx))
             .detach();
         wait(&mut h, "titre relu", |h| {
             title(h).as_deref() == Some("build")
@@ -1759,7 +1801,7 @@ mod tests {
         assert_eq!(shown, "build");
         h.cx.dispatch_action(ClearPaneTitle);
         wait(&mut h, "titre retiré", |h| {
-            h.settled() && h.stored().unwrap().pane_title(&a).is_none()
+            h.settled() && h.stored(layout::MAIN).unwrap().pane_title(&a).is_none()
         });
         assert_ne!(title(&mut h).as_deref(), Some("build"));
         // Depuis la palette : le champ s'ouvre et garde le focus après sa fermeture.
@@ -1912,8 +1954,9 @@ mod tests {
         let event = v1::Event {
             kind: Some(Kind::LayoutChanged(floating)),
         };
-        let load =
-            h.ws.update_in(h.cx, |ws, window, cx| ws.on_event(event, window, cx));
+        let load = h
+            .ws()
+            .update_in(h.cx, |ws, window, cx| ws.on_event(event, window, cx));
         assert!(load.is_none(), "disposition du flottant ignorée");
         let conn = h.conn.clone();
         let x = h.block(async move {
@@ -1952,7 +1995,8 @@ mod tests {
         let mut h = Harness {
             daemon,
             conn,
-            ws,
+            shell: None,
+            target: Some(ws),
             cx,
         };
         wait(&mut h, "un panneau", |h| h.panes().len() == 1);
@@ -1972,7 +2016,7 @@ mod tests {
         });
         let info = h.list().into_iter().find(|t| t.terminal_id == f).unwrap();
         assert!(info.background, "terminal du flottant en arrière-plan");
-        assert_eq!(h.stored(), None, "principale intacte");
+        assert_eq!(h.stored(layout::MAIN), None, "principale intacte");
     }
 
     /// Disposition `floating` du démon.
@@ -1991,15 +2035,17 @@ mod tests {
         shell.read_with(h.cx, |s, cx| s.floating.read(cx).visible)
     }
 
-    /// Coquille connectée, un panneau principal focalisé ; `h.ws` devient le flottant (les aides du
-    /// harnais le visent), la principale est rendue à part.
+    /// Coquille connectée, un panneau principal focalisé ; le flottant devient l'espace visé (les
+    /// aides du harnais le visent), la principale est rendue à part.
     fn with_floating(h: &mut Harness, shell: &Entity<Shell>) -> (Entity<Workspace>, String) {
         wait(h, "un panneau", |h| h.panes().len() == 1);
         let a = h.panes()[0].clone();
         wait(h, "focalisé", |h| h.focused(&a));
         wait(h, "disposition écrite", |h| h.settled());
         let floating = shell.read_with(h.cx, |s, cx| s.floating_ws(cx));
-        (std::mem::replace(&mut h.ws, floating), a)
+        let main = h.ws();
+        h.target = Some(floating);
+        (main, a)
     }
 
     /// ⌘⌥A : un terminal neuf (en arrière-plan, sous `floating`), focalisé ; caché puis remontré :
@@ -2025,7 +2071,7 @@ mod tests {
         assert!(!floating_shown(&shell, &mut h));
         h.cx.dispatch_action(ToggleFloatingTerminal);
         wait(&mut h, "panneau flottant rattaché", |h| {
-            h.ws.read_with(h.cx, |ws, cx| {
+            h.ws().read_with(h.cx, |ws, cx| {
                 ws.panes.get(&f).is_some_and(|v| v.read(cx).is_linked())
             })
         });
@@ -2091,7 +2137,7 @@ mod tests {
         h.cx.dispatch_action(ToggleFloatingTerminal);
         frame(h.cx);
         assert!(view.upgrade().is_none(), "vue lâchée, lien avec elle");
-        assert!(h.ws.read_with(h.cx, |ws, _| ws.panes.is_empty()));
+        assert!(h.ws().read_with(h.cx, |ws, _| ws.panes.is_empty()));
         assert!(
             h.cx.debug_bounds("floating-terminal").is_none(),
             "rien de peint"
@@ -2107,14 +2153,14 @@ mod tests {
         );
         h.cx.dispatch_action(ToggleFloatingTerminal);
         wait(&mut h, "écran revenu de l'instantané", |h| {
-            h.ws.read_with(h.cx, |ws, _| ws.panes.contains_key(&f))
+            h.ws().read_with(h.cx, |ws, _| ws.panes.contains_key(&f))
                 && h.text(&f).iter().any(|l| l.ends_with("flot"))
         });
         wait(&mut h, "refocalisé", |h| h.focused(&f));
         // Le dernier panneau fermé (shell sorti avec 0) : caché, focus à la principale.
         h.type_in(&f, b"exit\r");
         wait(&mut h, "flottant caché", |h| !floating_shown(&shell, h));
-        assert!(h.ws.read_with(h.cx, |ws, _| ws.panes.is_empty()));
+        assert!(h.ws().read_with(h.cx, |ws, _| ws.panes.is_empty()));
         assert!(
             h.cx.update(|window, cx| a_view.read(cx).focus_handle().is_focused(window)),
             "focus rendu à la principale"
@@ -2133,7 +2179,7 @@ mod tests {
             h.cx.dispatch_action(ToggleFloatingTerminal);
         }
         wait(&mut h, "un panneau flottant rattaché", |h| {
-            h.ws.read_with(h.cx, |ws, cx| {
+            h.ws().read_with(h.cx, |ws, cx| {
                 ws.panes.len() == 1 && ws.panes.values().all(|v| v.read(cx).is_linked())
             })
         });
@@ -2171,7 +2217,7 @@ mod tests {
         });
         h.cx.dispatch_action(ToggleFloatingTerminal);
         wait(&mut h, "terminal neuf rattaché", |h| {
-            h.ws.read_with(h.cx, |ws, cx| {
+            h.ws().read_with(h.cx, |ws, cx| {
                 ws.panes.len() == 1
                     && !ws.panes.contains_key(&f)
                     && ws.panes.values().all(|v| v.read(cx).is_linked())
@@ -2232,7 +2278,7 @@ mod tests {
         );
         go_offline(&mut h);
         wait(&mut h, "vues du flottant sans lien", |h| {
-            h.ws.read_with(h.cx, |ws, cx| {
+            h.ws().read_with(h.cx, |ws, cx| {
                 ws.panes.values().all(|v| !v.read(cx).is_linked())
             })
         });
@@ -2271,7 +2317,7 @@ mod tests {
         wait(&mut h, "disposition écrite", |h| h.settled());
         h.daemon.stop_daemon();
         wait(&mut h, "déconnecté", |h| {
-            h.ws.read_with(h.cx, |ws, cx| {
+            h.ws().read_with(h.cx, |ws, cx| {
                 ws.conn.is_none() && ws.panes.values().all(|v| !v.read(cx).is_linked())
             })
         });
@@ -2295,7 +2341,7 @@ mod tests {
         h.conn = rt.block_on(h.daemon.connect());
         h.cx.dispatch_action(RetryDaemon);
         wait(&mut h, "reconnecté", |h| {
-            h.ws.read_with(h.cx, |ws, cx| {
+            h.ws().read_with(h.cx, |ws, cx| {
                 ws.conn.is_some() && ws.panes.values().all(|v| v.read(cx).is_linked())
             })
         });
@@ -2316,7 +2362,7 @@ mod tests {
     fn go_offline(h: &mut Harness) {
         h.daemon.stop_daemon();
         wait(h, "déconnecté", |h| {
-            h.ws.read_with(h.cx, |ws, _| ws.conn.is_none())
+            h.ws().read_with(h.cx, |ws, _| ws.conn.is_none())
         });
     }
 
@@ -2328,7 +2374,7 @@ mod tests {
         // Plus long que tout délai de la file (500 ms, puis 1 s après une reconnexion récente).
         h.cx.executor().advance_clock(Duration::from_secs(2));
         wait(h, "reconnecté", |h| {
-            h.ws.read_with(h.cx, |ws, cx| {
+            h.ws().read_with(h.cx, |ws, cx| {
                 ws.conn.is_some() && ws.panes.values().all(|v| v.read(cx).is_linked())
             })
         });
@@ -2371,7 +2417,8 @@ mod tests {
             h.text(&a).iter().any(|l| l.ends_with("fin"))
         });
 
-        h.ws.update_in(h.cx, |ws, window, cx| ws.rename_active(window, cx));
+        h.ws()
+            .update_in(h.cx, |ws, window, cx| ws.rename_active(window, cx));
         h.cx.simulate_keystrokes("x y");
         go_offline(&mut h);
         come_back(&mut h);
@@ -2382,8 +2429,9 @@ mod tests {
             Some("xyz"),
             "champ ouvert, frappe gardée"
         );
-        let title =
-            h.ws.read_with(h.cx, |ws, _| ws.tree.as_ref()?.pane_title(&a));
+        let title = h
+            .ws()
+            .read_with(h.cx, |ws, _| ws.tree.as_ref()?.pane_title(&a));
         assert_eq!(title, None, "rien enregistré à moitié");
     }
 
@@ -2402,7 +2450,7 @@ mod tests {
         wait(&mut h, "disposition écrite", |h| h.settled());
         h.cx.dispatch_action(FocusNextPane);
         assert!(
-            h.ws.read_with(h.cx, |ws, _| lock(&ws.written).is_empty()),
+            h.ws().read_with(h.cx, |ws, _| lock(&ws.written).is_empty()),
             "écriture sans changement"
         );
         h.cx.dispatch_action(ClosePane);
@@ -2428,7 +2476,7 @@ mod tests {
         wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
         let b = h.panes()[1].clone();
         wait(&mut h, "disposition écrite", |h| h.settled());
-        let ws = h.ws.clone();
+        let ws = h.ws();
         h.cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 ws.focus_pane(false, window, cx);
@@ -2441,7 +2489,7 @@ mod tests {
             Some(b.clone()),
             "pas de retour à l'écriture d'avant"
         );
-        assert_eq!(h.stored().unwrap().active(), Some(b.as_str()));
+        assert_eq!(h.stored(layout::MAIN).unwrap().active(), Some(b.as_str()));
     }
 
     /// `nyris term new` écrit sa disposition pendant que l'app insère un panneau, avant qu'elle ait
@@ -2463,7 +2511,7 @@ mod tests {
             let x = conn.terminal_create(Default::default()).await.unwrap();
             (b, x)
         });
-        let (ws, conn, id) = (h.ws.clone(), h.conn.clone(), b.clone());
+        let (ws, conn, id) = (h.ws(), h.conn.clone(), b.clone());
         // Un seul tour de l'app : son `LayoutChanged` attend, l'écrivain envoie l'arbre périmé.
         h.cx.update(|window, cx| {
             let rt = Tokio::handle(cx);
@@ -2503,7 +2551,7 @@ mod tests {
                 code: Some(0),
             })),
         };
-        let ws = h.ws.clone();
+        let ws = h.ws();
         let task =
             h.cx.update(|window, cx| ws.update(cx, |ws, cx| ws.on_event(exited, window, cx)))
                 .expect("tâche de l'oubli");
@@ -2545,7 +2593,7 @@ mod tests {
         let b = h.panes()[1].clone();
         h.ready(&a);
         wait(&mut h, "disposition écrite", |h| h.settled());
-        let before = h.ws.read_with(h.cx, |ws, _| ws.tree.clone());
+        let before = h.ws().read_with(h.cx, |ws, _| ws.tree.clone());
         let view = h.view(&a).entity_id();
         let mut events = h.conn.events();
         let mut list = h.list();
@@ -2553,7 +2601,7 @@ mod tests {
             t.exited = true;
             t.exit_code = Some(0);
         }
-        let ws = h.ws.clone();
+        let ws = h.ws();
         let (tree, queued) = h.cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 let json = ws.json();
@@ -2603,7 +2651,7 @@ mod tests {
         wait(&mut h, "deux panneaux", |h| h.panes().len() == 2);
         let b = h.panes()[1].clone();
         wait(&mut h, "disposition écrite", |h| h.settled());
-        let ours = h.ws.read_with(h.cx, |ws, _| ws.tree.clone());
+        let ours = h.ws().read_with(h.cx, |ws, _| ws.tree.clone());
         let stale = v1::Layout {
             tree_json:
                 serde_json::json!({"split": "h", "children": [pane(&a, false), pane(&b, true)]})
@@ -2611,7 +2659,7 @@ mod tests {
             version: 0,
             ..Default::default()
         };
-        let ws = h.ws.clone();
+        let ws = h.ws();
         let load = h
             .cx
             .update(|window, cx| ws.update(cx, |ws, cx| ws.load(Some(stale), false, window, cx)));
@@ -2624,8 +2672,8 @@ mod tests {
         .detach();
         wait(&mut h, "relu", |_| done.load(Ordering::SeqCst));
         wait(&mut h, "disposition écrite", |h| h.settled());
-        assert_eq!(h.ws.read_with(h.cx, |ws, _| ws.tree.clone()), ours);
-        assert_eq!(h.stored(), ours);
+        assert_eq!(h.ws().read_with(h.cx, |ws, _| ws.tree.clone()), ours);
+        assert_eq!(h.stored(layout::MAIN), ours);
     }
 
     /// `LayoutChanged` d'ailleurs reçu, son accord pas encore fait : une écriture de l'app dans
@@ -2658,7 +2706,7 @@ mod tests {
             };
             (b, x, foreign)
         });
-        let (ws, conn, id) = (h.ws.clone(), h.conn.clone(), b.clone());
+        let (ws, conn, id) = (h.ws(), h.conn.clone(), b.clone());
         let changed = v1::Event {
             kind: Some(Kind::LayoutChanged(v1::LayoutChanged {
                 tree_json: foreign.tree_json.clone(),

@@ -38,6 +38,7 @@ use crate::keymap::shortcut_text;
 use crate::menus::show_toast;
 use crate::palette::open_palette;
 use crate::regions::Region;
+use crate::sidebar::model::ProjectsModel;
 use crate::terminal::view::offline_hint;
 use crate::workspace::{Emptied, Workspace};
 
@@ -118,6 +119,8 @@ pub struct Shell {
     pub(crate) workspace: Entity<Workspace>,
     /// Terminal flottant, par-dessus la zone principale ; caché au lancement.
     pub(crate) floating: Entity<Floating>,
+    /// Projets du démon et document de la barre.
+    pub(crate) projects: Entity<ProjectsModel>,
     was_empty: bool,
     /// Titre posé sur la fenêtre, pour ne le reposer qu'à un changement.
     window_title: String,
@@ -177,6 +180,7 @@ impl Shell {
             sidebar_open: true,
             workspace,
             floating,
+            projects: cx.new(|_| ProjectsModel::new()),
             was_empty: true,
             window_title: String::new(),
             _observe: [observe, emptied],
@@ -447,15 +451,20 @@ impl Shell {
                 }
                 Vec::new()
             }
-            Pumped::Event(event) => spaces
-                .iter()
-                .filter_map(|ws| ws.update(cx, |ws, cx| ws.on_event(event.clone(), window, cx)))
-                .collect(),
+            Pumped::Event(event) => {
+                let mut loads: Vec<Task<()>> = spaces
+                    .iter()
+                    .filter_map(|ws| ws.update(cx, |ws, cx| ws.on_event(event.clone(), window, cx)))
+                    .collect();
+                loads.extend(self.projects.update(cx, |m, cx| m.on_event(&event, cx)));
+                loads
+            }
             Pumped::Resync => {
-                let loads: Vec<Task<()>> = spaces
+                let mut loads: Vec<Task<()>> = spaces
                     .iter()
                     .map(|ws| ws.update(cx, |ws, cx| ws.resync(window, cx)))
                     .collect();
+                loads.push(self.projects.update(cx, |m, cx| m.resync(cx)));
                 let conn = conn.clone();
                 let status = Tokio::spawn(cx, async move { conn.status().await });
                 vec![cx.spawn(async move |this, cx| {
@@ -481,7 +490,7 @@ impl Shell {
     /// Connexion faite : la principale et le flottant s'y rattachent ; le flottant seulement si le
     /// démon connaît les dispositions nommées, sinon il se cache (un ancien démon écrirait la
     /// principale à sa place). `focus` va au flottant s'il est montré, jamais à la principale qu'il
-    /// couvre.
+    /// couvre. Les projets se relisent avec eux.
     fn connected(
         &mut self,
         conn: Arc<Connection>,
@@ -490,9 +499,17 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Vec<Task<()>> {
         let shown = self.floating.read(cx).visible;
-        let mut loads = vec![self.workspace.update(cx, |ws, cx| {
-            ws.connected(conn.clone(), focus && !shown, window, cx)
-        })];
+        let projects = self
+            .projects
+            .update(cx, |m, cx| m.connected(conn.clone(), cx));
+        let mut loads = vec![
+            self.workspace.update(cx, |ws, cx| {
+                ws.connected(conn.clone(), focus && !shown, window, cx)
+            }),
+            cx.spawn(async move |_, _| {
+                projects.await;
+            }),
+        ];
         let floating = self.floating_ws(cx);
         if conn.supports(nyris_protocol::CAP_LAYOUT_NAMED) {
             loads
@@ -613,6 +630,7 @@ async fn run_connection(
         for ws in [shell.workspace.clone(), shell.floating_ws(cx)] {
             ws.update(cx, |ws, cx| ws.disconnected(cx));
         }
+        shell.projects.update(cx, |m, cx| m.disconnected(cx));
         shell.stable = Task::ready(());
         shell.reconnecting = reconnect;
         if reconnect {

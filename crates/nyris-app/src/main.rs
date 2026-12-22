@@ -11,6 +11,7 @@ mod regions;
 mod settings;
 mod settings_window;
 mod shell;
+mod sidebar;
 mod terminal;
 #[cfg(all(test, unix))]
 mod test_support;
