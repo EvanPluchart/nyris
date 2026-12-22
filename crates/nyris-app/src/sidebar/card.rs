@@ -1,7 +1,7 @@
 //! Cartes et en-têtes de la barre : hauteurs, retrait, couleurs de projet, marque et pastille.
 //!
 //! Valeurs reprises d'Orca (MIT, « Copyright (c) 2026 Lovecast Inc. ») : les 8 couleurs de
-//! `src/shared/repository/appearance/repo-badge-color.ts` (remappées en tons sourds Atelier),
+//! `src/shared/repository/appearance/repo-badge-color.ts:1-10` (remappées en tons sourds Atelier),
 //! hauteurs de `default-workspace-card.json`, forme de `icon_json` de `repo-icon.ts`.
 
 use nyris_protocol::v1;

@@ -3091,6 +3091,8 @@ mod space_tests {
         let Harness { daemon, conn, .. } = h;
         let (mut h, _) = open_shell(cx, daemon, conn);
         wait(&mut h, "W rouvert", |h| space(h) == w && h.panes() == panes);
+        // Lancement dans un espace de projet : son premier panneau prend le focus resté libre.
+        wait(&mut h, "panneau de W focalisé", |h| h.focused(&panes[0]));
     }
 
     /// `W` quitté pour `main` pendant que son terminal du lancement se crée : la coquille finit sur

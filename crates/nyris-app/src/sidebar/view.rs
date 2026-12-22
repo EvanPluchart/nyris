@@ -1,11 +1,15 @@
 //! Vue de la barre de projets : en-tête « PROJETS », lignes du plan (en-têtes, « Hors projet »,
 //! cartes v2 ou compactes, projets masqués), états vides, puis la section « Agents » repliée.
+//!
+//! Ligne d'un projet masqué et son bouton « Afficher » d'après Orca (MIT, « Copyright (c) 2026
+//! Lovecast Inc. ») :
+//! `src/renderer/src/components/sidebar/hidden-projects/HiddenProjectsSectionSurface.tsx`.
 
 use std::path::{MAIN_SEPARATOR, Path};
 
 use gpui::{
     Action as _, Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle,
-    FontWeight, Hsla, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Stateful,
+    FontWeight, Hsla, KeyDownEvent, MouseButton, Role, ScrollHandle, SharedString, Stateful,
     Subscription, Window, anchored, deferred, div, prelude::*, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -465,6 +469,8 @@ impl SidebarView {
         let muted = cx.theme().muted_foreground;
         let mut body = v_flex()
             .id("sidebar-options-popover")
+            .role(Role::Menu)
+            .aria_label("Options de la barre")
             .debug_selector(|| "sidebar-options-popover".into())
             // Contexte du menu (C7) : ses touches de liste y sont liées à `NoAction`.
             .key_context("SidebarMenu")
@@ -548,6 +554,8 @@ impl SidebarView {
         let items: Vec<_> = items.collect();
         let body = v_flex()
             .id("sidebar-menu")
+            .role(Role::Menu)
+            .aria_label("Menu de la ligne")
             .debug_selector(|| "sidebar-menu".into())
             .key_context("SidebarMenu")
             .occlude()
@@ -572,13 +580,28 @@ impl SidebarView {
     }
 
     /// Conteneur commun : hauteur fixe, retrait, fond de l'espace affiché, anneau de sélection
-    /// (bordure transparente au repos : rien ne bouge).
-    fn base(&self, key: String, height: f32, depth: usize, p: &Paint, cx: &App) -> Stateful<Div> {
+    /// (bordure transparente au repos : rien ne bouge) ; élément de l'arbre lu sous `label`.
+    fn base(
+        &self,
+        key: String,
+        label: String,
+        height: f32,
+        depth: usize,
+        p: &Paint,
+        cx: &App,
+    ) -> Stateful<Div> {
         let theme = cx.theme();
         let ring = p.ring == Some(key.as_str());
         let active = p.active == key;
+        let selected = self.selected.as_deref() == Some(key.as_str());
         div()
             .id(SharedString::from(key.clone()))
+            .role(Role::TreeItem)
+            .aria_label(label)
+            .aria_level(depth + 1)
+            .aria_selected(selected)
+            // Liste focalisée : le lecteur d'écran annonce la ligne choisie, pas la liste.
+            .when(selected, |row| row.aria_active_descendant())
             .debug_selector(move || format!("sidebar-row-{key}"))
             .flex_shrink_0()
             .h(px(height))
@@ -598,11 +621,16 @@ impl SidebarView {
     fn row(&self, row: &Row, p: &Paint, cx: &Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        let main_terminals = self.model.read(cx).main_terminals();
+        let read = row_label(row, p.snap, main_terminals);
         let el = match row {
             Row::OutOfProject => {
-                let live = self.model.read(cx).main_terminals() > 0;
-                let dot = if live { Dot::Live } else { Dot::Asleep };
-                self.base(row.key(), COMPACT_HEIGHT, 0, p, cx)
+                let dot = if main_terminals > 0 {
+                    Dot::Live
+                } else {
+                    Dot::Asleep
+                };
+                self.base(row.key(), read, COMPACT_HEIGHT, 0, p, cx)
                     .cursor_pointer()
                     .child(dot_el(dot, theme))
                     .child(div().flex_1().min_w_0().truncate().child("Hors projet"))
@@ -639,7 +667,8 @@ impl SidebarView {
                     HeaderKind::Pinned | HeaderKind::All => None,
                 };
                 let (target, menu_key) = (key.clone(), key.clone());
-                self.base(key.clone(), HEADER_HEIGHT, *depth, p, cx)
+                self.base(key.clone(), read, HEADER_HEIGHT, *depth, p, cx)
+                    .aria_expanded(!collapsed)
                     .cursor_pointer()
                     .child(chevron(*collapsed, theme))
                     .children(icon)
@@ -660,7 +689,8 @@ impl SidebarView {
                 return Some(self.card(ws, *depth, p, cx));
             }
             Row::HiddenProjects { count, collapsed } => self
-                .base(row.key(), HEADER_HEIGHT, 0, p, cx)
+                .base(row.key(), read, HEADER_HEIGHT, 0, p, cx)
+                .aria_expanded(!collapsed)
                 .cursor_pointer()
                 .child(chevron(*collapsed, theme))
                 .child(
@@ -674,7 +704,7 @@ impl SidebarView {
             Row::HiddenProject { id } => {
                 let project = p.snap.projects.iter().find(|pr| pr.id == *id)?;
                 let (selector, show) = (format!("sidebar-show-{id}"), id.clone());
-                self.base(row.key(), HEADER_HEIGHT, 1, p, cx)
+                self.base(row.key(), read, HEADER_HEIGHT, 1, p, cx)
                     .text_color(muted)
                     .child(mark_el(project, p.light))
                     .child(
@@ -688,6 +718,7 @@ impl SidebarView {
                         Button::new(SharedString::from(selector.clone()))
                             .debug_selector(move || selector)
                             .label("Afficher")
+                            .accessibility_label(format!("Afficher le projet {}", project.name))
                             .ghost()
                             .xsmall()
                             // Au clavier : Entrée sur la ligne (la liste est un seul arrêt de Tab).
@@ -777,7 +808,8 @@ impl SidebarView {
         let key = format!("ws:{}", ws.id);
         let is_editing = editing.is_some();
         let height = if compact { COMPACT_HEIGHT } else { CARD_HEIGHT };
-        self.base(format!("ws:{}", ws.id), height, depth, p, cx)
+        let read = card_label(ws, p.snap);
+        self.base(format!("ws:{}", ws.id), read, height, depth, p, cx)
             .cursor_pointer()
             .when(ws.gone_at.is_some(), |c| c.opacity(0.5))
             .child(
@@ -904,6 +936,7 @@ impl Render for SidebarView {
                             div().debug_selector(|| "sidebar-add".into()).child(
                                 Button::new("sidebar-add")
                                     .label("⊕")
+                                    .accessibility_label("Ajouter un projet")
                                     .ghost()
                                     .xsmall()
                                     .tooltip(match add_keys {
@@ -952,6 +985,8 @@ impl Render for SidebarView {
                     .child(
                         div()
                             .id("sidebar-list")
+                            .role(Role::Tree)
+                            .aria_label("Projets")
                             .debug_selector(|| "sidebar-list".into())
                             .key_context("Sidebar")
                             .track_focus(&self.focus_handle)
@@ -1130,6 +1165,80 @@ fn compact_tip(ws: &v1::Workspace, state: &SidebarState) -> String {
     .join("\n")
 }
 
+/// « 1 espace », « 3 espaces » (0 et 1 au singulier, en français).
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n > 1 { many } else { one })
+}
+
+/// Ce que le lecteur d'écran lit d'une ligne (les cartes : `card_label`).
+fn row_label(row: &Row, snap: &v1::ProjectSnapshot, main_terminals: usize) -> String {
+    let project = |id: &str| snap.projects.iter().find(|p| p.id == id);
+    match row {
+        Row::OutOfProject => format!(
+            "Hors projet, {}",
+            count(main_terminals, "terminal", "terminaux")
+        ),
+        Row::Header {
+            label, count: n, ..
+        } => {
+            format!("{label}, {}", count(*n, "espace", "espaces"))
+        }
+        Row::Workspace { id, .. } => snap
+            .workspaces
+            .iter()
+            .find(|w| w.id == *id)
+            .map(|ws| card_label(ws, snap))
+            .unwrap_or_default(),
+        Row::HiddenProjects { count: n, .. } => {
+            format!("Projets masqués, {}", count(*n, "projet", "projets"))
+        }
+        Row::HiddenProject { id } => project(id)
+            .map(|p| format!("{}, masqué", p.name))
+            .unwrap_or_default(),
+    }
+}
+
+/// Carte lue : nom, projet (groupe d'un espace dossier), lieu, terminaux, non lu, disparu.
+fn card_label(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> String {
+    let owner = match snap.projects.iter().find(|p| p.id == ws.project_id) {
+        Some(p) => p.name.clone(),
+        None => snap
+            .groups
+            .iter()
+            .find(|g| g.id == ws.group_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_default(),
+    };
+    let place = match place(ws) {
+        p if ws.kind == "folder" => format!("dossier {p}"),
+        p if ws.detached || p.is_empty() => p,
+        b => format!("branche {b}"),
+    };
+    let live = ws.live_terminals as usize;
+    [
+        label(ws),
+        owner,
+        place,
+        if live > 0 {
+            count(live, "terminal actif", "terminaux actifs")
+        } else {
+            "en veille".into()
+        },
+        if ws.unread {
+            "non lu".into()
+        } else {
+            String::new()
+        },
+        ws.gone_at
+            .map(|_| "dossier introuvable".into())
+            .unwrap_or_default(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 /// Ligne 2 d'une carte v2 : lieu, note, statut, enfants (chacun masquable).
 fn line2(ws: &v1::Workspace, snap: &v1::ProjectSnapshot, state: &SidebarState) -> String {
     if ws.gone_at.is_some() {
@@ -1217,6 +1326,32 @@ mod tests {
             self.view.read_with(self.cx, |v, _| v.selected.clone())
         }
 
+        /// Arbre d'accessibilité de la dernière image.
+        fn a11y(&mut self) -> serde_json::Value {
+            let json = self
+                .cx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .expect("accessibilité activée");
+            serde_json::from_str(&json).unwrap()
+        }
+
+        /// Clé du nœud de l'élément `id` dans `tree`.
+        fn node<'t>(tree: &'t serde_json::Value, id: &str) -> Option<&'t String> {
+            let name = format!("Name(\"{id}\")");
+            tree["nodes"]
+                .as_object()?
+                .iter()
+                .find(|(_, n)| n["element_id"] == name.as_str())
+                .map(|(k, _)| k)
+        }
+
+        /// Propriétés d'accessibilité de l'élément `id`.
+        fn aria(&mut self, id: &str) -> serde_json::Value {
+            let tree = self.a11y();
+            let key = Self::node(&tree, id).unwrap_or_else(|| panic!("{id} absent de {tree}"));
+            tree["nodes"][key]["aria"].clone()
+        }
+
         fn collapsed(&mut self) -> std::collections::BTreeSet<String> {
             self.model.read_with(self.cx, |m, _| m.state().collapsed)
         }
@@ -1252,6 +1387,63 @@ mod tests {
         s.model.update(s.cx, |m, cx| m.set_snapshot(fixture(), cx));
         s.frame();
         s
+    }
+
+    /// Lecteur d'écran : arbre « Projets », cartes et en-têtes nommés, niveaux, état replié, ligne
+    /// sélectionnée.
+    #[gpui::test]
+    fn a11y_tree_reads_cards(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_accessibility_activation();
+        s.focus_list();
+        s.keys("down");
+        let list = s.aria("sidebar-list");
+        assert_eq!(list["role"], "Tree");
+        assert_eq!(list["label"], "Projets");
+        let w2 = s.aria("ws:w2");
+        assert_eq!(w2["role"], "TreeItem");
+        assert_eq!(
+            w2["label"],
+            "w2, orca, branche w2, 2 terminaux actifs, non lu"
+        );
+        assert_eq!(w2["level"], 3);
+        assert_eq!(w2["selected"], false);
+        let orca = s.aria("project:p-orca");
+        assert_eq!(orca["role"], "TreeItem");
+        assert_eq!(orca["label"], "orca, 5 espaces");
+        assert_eq!(orca["level"], 2);
+        assert_eq!(orca["expanded"], true);
+        let out = s.aria("out");
+        assert_eq!(out["label"], "Hors projet, 0 terminal");
+        assert_eq!(out["selected"], true, "sélection au clavier");
+        let tree = s.a11y();
+        assert_eq!(
+            tree["active_descendant_focus"].as_str(),
+            S::node(&tree, "out").map(String::as_str),
+            "ligne sélectionnée annoncée"
+        );
+        assert_eq!(
+            s.aria("ws:w10")["label"],
+            "w10, orca, HEAD détachée, en veille"
+        );
+        assert_eq!(
+            s.aria("ws:gone")["label"],
+            "gone, orca, branche gone, en veille, dossier introuvable"
+        );
+        assert_eq!(
+            s.aria("ws:notes")["label"],
+            "notes, Folders, dossier /r/notes, en veille"
+        );
+        assert_eq!(s.aria("hidden")["expanded"], true);
+        assert_eq!(s.aria("sidebar-add")["label"], "Ajouter un projet");
+        assert_eq!(
+            s.aria("sidebar-show-p-old")["label"],
+            "Afficher le projet old"
+        );
+        s.click("project:p-orca");
+        let orca = s.aria("project:p-orca");
+        assert_eq!(orca["label"], "orca, 5 espaces");
+        assert_eq!(orca["expanded"], false, "replié");
     }
 
     /// Chaque ligne du golden de référence est peinte, dans son ordre, de haut en bas.

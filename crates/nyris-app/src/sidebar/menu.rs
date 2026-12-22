@@ -1,5 +1,9 @@
 //! Menus contextuels de la barre (tâche 8) : ce qu'un espace ou un projet offre, et les neuf
 //! commandes « Projets » qui le font.
+//!
+//! Masquer un projet, avec « Annuler » dans le toast, et le remontrer : règles reprises d'Orca (MIT,
+//! « Copyright (c) 2026 Lovecast Inc. »),
+//! `src/renderer/src/components/sidebar/hidden-projects/set-project-hidden.ts`.
 
 use std::future::Future;
 use std::path::Path;

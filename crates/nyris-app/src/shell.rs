@@ -159,6 +159,9 @@ pub struct Shell {
     resizable: Entity<ResizableState>,
     sidebar_width: f32,
     was_empty: bool,
+    /// Lancement (`new`) : le premier panneau prendra le focus s'il est encore à la racine
+    /// (`watch`).
+    launch_focus: bool,
     /// Titre posé sur la fenêtre, pour ne le reposer qu'à un changement.
     window_title: String,
     /// La fenêtre s'est déjà branchée au démon : une reconnexion garde l'espace courant.
@@ -174,6 +177,7 @@ pub struct Shell {
 impl Shell {
     pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut shell = Self::build(paths, window, cx);
+        shell.launch_focus = true;
         shell.connect(true, window, cx);
         shell
     }
@@ -187,7 +191,8 @@ impl Shell {
         // première : une image de plus, sans attendre un changement d'état du démon.
         let this = cx.entity_id();
         window.on_next_frame(move |_, cx| cx.notify(this));
-        let workspace = cx.new(|_| Workspace::new());
+        // Son premier panneau ne prend pas le focus lui-même : `watch` le lui donne s'il est libre.
+        let workspace = cx.new(|_| Workspace::new().launch_focus(false));
         let floating = cx.new(Floating::new);
         let projects = cx.new(|_| ProjectsModel::new());
         // Dernier panneau du flottant fermé : il se cache.
@@ -245,6 +250,7 @@ impl Shell {
             resizable: cx.new(|_| ResizableState::default()),
             sidebar_width: DEFAULT_WIDTH,
             was_empty: true,
+            launch_focus: false,
             window_title: String::new(),
             attached: false,
             activation: Task::ready(()),
@@ -272,6 +278,18 @@ impl Shell {
             if empty && !shell.was_empty && !elsewhere {
                 let list = shell.sidebar_list(cx).filter(|_| shell.sidebar_open);
                 window.focus(list.as_ref().unwrap_or(&shell.focus_handle), cx);
+            }
+            // Premier panneau du lancement : il prend le focus resté à la racine, à la région
+            // principale (F6) ou nulle part, jamais celui qu'un dialogue, la barre ou le flottant
+            // a pris entre-temps.
+            if !empty && std::mem::take(&mut shell.launch_focus) {
+                let free = !window.has_active_dialog(cx)
+                    && window.focused(cx).is_none_or(|f| {
+                        f == shell.focus_handle || f == *shell.region(Region::Main)
+                    });
+                if free {
+                    ws.update(cx, |ws, cx| ws.focus_active(window, cx));
+                }
             }
             shell.was_empty = empty;
             cx.notify();
@@ -840,9 +858,11 @@ impl Shell {
             offered.as_ref().ok().and_then(Option::as_deref),
             exists,
         );
-        // Premier branchement : c'est le lancement, dont le premier chargement prend le focus.
+        // Premier branchement : c'est le lancement, dont le premier panneau prend le focus par
+        // `watch`, s'il est encore libre.
+        let focus = focus && !first;
         if space != current {
-            self.mount(&space, first || focus, window, cx);
+            self.mount(&space, focus, window, cx);
         }
         let load = self
             .workspace
@@ -2981,5 +3001,47 @@ mod daemon_tests {
         );
         cx.dispatch_action(RetryDaemon);
         wait(&shell, cx, "reconnecté", connected);
+    }
+
+    /// Course du lancement : un dialogue (la palette) ou la liste de la barre qui a pris le focus
+    /// avant que le premier panneau n'arrive le garde ; le panneau ne le reprend pas.
+    fn launch_race(cx: &mut TestAppContext, sidebar: bool) {
+        use crate::test_support::{frame, init, open_shell, wait as wait_for};
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        let list = shell.read_with(h.cx, |s, cx| s.sidebar.read(cx).focus_handle().clone());
+        h.cx.update(|window, cx| {
+            let root = shell.read(cx).focus_handle.clone();
+            assert!(root.is_focused(window), "rien chargé encore");
+            if sidebar {
+                window.focus(&list, cx);
+            } else {
+                window.dispatch_action(Box::new(OpenPalette), cx);
+            }
+        });
+        wait_for(&mut h, "premier panneau", |h| h.panes().len() == 1);
+        let first = h.panes()[0].clone();
+        // Quelques images de plus : un focus en retard aurait le temps d'arriver.
+        for _ in 0..5 {
+            frame(h.cx);
+        }
+        assert!(!h.focused(&first), "panneau focalisé");
+        if sidebar {
+            h.cx.update(|window, _| assert!(list.is_focused(window), "liste"));
+        } else {
+            assert!(h.dialog(), "palette fermée");
+        }
+    }
+
+    #[gpui::test]
+    fn launch_pane_leaves_focus_to_dialog(cx: &mut TestAppContext) {
+        launch_race(cx, false);
+    }
+
+    #[gpui::test]
+    fn launch_pane_leaves_focus_to_sidebar(cx: &mut TestAppContext) {
+        launch_race(cx, true);
     }
 }

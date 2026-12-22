@@ -125,10 +125,10 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 
 ### Orca : projets, dépôts et worktrees
 
-- [ ] Importer les projets et worktrees déjà déclarés dans Orca
+- [x] Importer les projets et worktrees déjà déclarés dans Orca
 
-- [ ] Add a repo/project by path (git repo or plain folder) and show it in the left sidebar — orca:src/main/workspaces
-- [ ] Clone a repository from URL / create a new git repo from "Add project" — orca:src/main/workspaces
+- [~] Add a repo/project by path (git repo or plain folder) and show it in the left sidebar — orca:src/main/workspaces — ajout par chemin et barre de gauche faits en J3b ; la ligne reste partielle jusqu'au clonage (J3c)
+- [~] Clone a repository from URL / create a new git repo from "Add project" — orca:src/main/workspaces — création d'un dépôt faite en J3b ; clonage → J3c
 - [ ] Multi-repo projects (project groups) and nested-repo import from a folder scan, with gitignore-aware discovery — orca:src/main/project-groups
 - [ ] Folder workspaces (non-git) and task folders with coordinated worktrees across member repos — orca:src/main/project-groups
 - [~] Per-host project setups (import existing folder / clone / provisioned) so one project lives on several machines — orca:src/main/workspaces — modèle fait en J3a (emplacements `host_id`, `setup_state`, `setup_method`) ; mise en place sur une autre machine → J11 (spec J3 §8)
@@ -144,8 +144,8 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Setup script runner on worktree create (with trust prompt, wait-for-setup or start-immediately) and archive script on removal — orca:src/main/workspace-hooks
 - [ ] Setup-script prompts in sidebar + script editor rows for repo hooks — orca:src/renderer/src/components/script-editor
 - [ ] Parent/child worktree lineage ("N children" chip, nested workspaces) — orca:src/main/workspaces
-- [ ] Sidebar worktree cards with agent status dots, PR/issue badges, unread state, pinned worktrees, compact/V2 card styles — orca:src/renderer/src/components/sidebar
-- [ ] Sidebar organization: groups, drag-reorder, sort order, hide/unhide projects, external (non-Orca) worktree visibility — orca:src/renderer/src/components/sidebar
+- [~] Sidebar worktree cards with agent status dots, PR/issue badges, unread state, pinned worktrees, compact/V2 card styles — orca:src/renderer/src/components/sidebar — cartes v2 et compactes, vivacité, non-lu et épinglés faits en J3b ; pastilles d'agent → J6, badges PR/issue → J5
+- [~] Sidebar organization: groups, drag-reorder, sort order, hide/unhide projects, external (non-Orca) worktree visibility — orca:src/renderer/src/components/sidebar — tri et masquage des projets faits en J3b ; groupes et glisser-déposer → J3d, visibilité externe → J3d
 - [ ] Workspace status (custom card status) and worktree comments/checkpoints published by agents — orca:src/renderer/src/components/sidebar
 - [ ] Workspace Board (Kanban of workspaces) — orca:src/renderer/src/components/sidebar
 - [ ] Sleeping / hibernated workspace filter — orca:src/renderer/src/components/sidebar

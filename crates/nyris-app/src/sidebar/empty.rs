@@ -1,5 +1,8 @@
 //! États vides de la barre de projets : chargement, démon injoignable ou trop ancien, aucun projet,
 //! tous masqués, filtres qui cachent tout.
+//!
+//! Cas, textes (traduits) et « Effacer les filtres » repris d'Orca (MIT, « Copyright (c) 2026 Lovecast Inc. ») :
+//! `src/renderer/src/components/sidebar/worktree-list/listing/EmptyState.tsx`.
 
 use gpui::{Action as _, AnyElement, App, Entity, div, prelude::*};
 use gpui_kit::component::button::Button;
@@ -46,6 +49,7 @@ pub fn empty_state(
                         .child(
                             Button::new("sidebar-clear-filters")
                                 .label("Effacer les filtres")
+                                .accessibility_label("Effacer les filtres")
                                 .outline()
                                 .xsmall()
                                 .on_click(move |_, _, cx| {
@@ -64,6 +68,7 @@ pub fn empty_state(
                         .child(
                             Button::new("sidebar-empty-add")
                                 .label("Ajouter un projet")
+                                .accessibility_label("Ajouter un projet")
                                 .outline()
                                 .xsmall()
                                 .on_click(|_, window, cx| {
@@ -78,6 +83,7 @@ pub fn empty_state(
                     div().debug_selector(|| "sidebar-empty-orca".into()).child(
                         Button::new("sidebar-empty-orca")
                             .label("Importer depuis Orca")
+                            .accessibility_label("Importer depuis Orca")
                             .outline()
                             .xsmall()
                             .on_click(|_, window, cx| {

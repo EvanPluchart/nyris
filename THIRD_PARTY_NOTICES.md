@@ -260,6 +260,37 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
     écrit pour Nyris.
   - activité (frappe datée au plus toutes les 10 s par espace), dans `activity.rs`, d'après
     `src/shared/sidebar-list/sorting/sort-stamps.ts` ; valeurs et règles seulement, code écrit pour Nyris.
+- Barre de projets (J3b), sous `crates/nyris-app/src/sidebar/` (même commit) :
+  - ordre des libellés (clé pliée, casse et accents ignorés, ordre naturel, puis points de code), dans
+    `text_order.rs`, d'après `src/shared/sidebar-list/sorting/text-order.ts` ; valeurs et règles seulement,
+    code écrit pour Nyris.
+  - ordre de la racine (rang des projets et des groupes), dans `plan.rs`, d'après
+    `src/shared/sidebar-list/sections/root-project-order.ts:15-40` ; valeurs et règles seulement, code écrit
+    pour Nyris.
+  - tri des espaces et rang manuel (`manualOrder`, sinon `sortOrder`), dans `plan.rs`, d'après
+    `src/shared/workspace-view/workspace-row-sort.ts` et `src/shared/sidebar-list/sorting/smart-sort.ts:105-106` ;
+    valeurs et règles seulement, code écrit pour Nyris.
+  - scénarios et format des goldens du planificateur, dans `plan.rs` et `goldens/`, d'après
+    `src/renderer/src/components/sidebar/__goldens__/sidebar-list-stamp-order/` (jeu sans horloge, fixture
+    écrite pour Nyris) ; valeurs et règles seulement, code écrit pour Nyris.
+  - clavier de la liste (flèches, Début, Fin, pages, Entrée, ←/→ qui replient ou vont au parent), dans
+    `nav.rs` et `crates/nyris-app/src/keymap/defaults.rs`, d'après
+    `src/renderer/src/components/sidebar/worktree-list/navigation/use-keyboard.ts` ; valeurs et règles
+    seulement, code écrit pour Nyris.
+  - 8 couleurs de projet, remappées en tons sourds lisibles sur les fonds Atelier sombre et clair, dans
+    `card.rs`, d'après `src/shared/repository/appearance/repo-badge-color.ts:1-10` ; valeurs seulement, code
+    écrit pour Nyris.
+  - statuts par défaut (identifiants et couleurs, libellés traduits), dans `state.rs`, d'après
+    `src/shared/workspace-status/workspace-status-defaults.ts` ; valeurs et règles seulement, code écrit pour
+    Nyris.
+  - états vides (aucun espace, tous les projets masqués, « Effacer les filtres »), dans `empty.rs`, d'après
+    `src/renderer/src/components/sidebar/worktree-list/listing/EmptyState.tsx` ; valeurs et règles seulement,
+    code écrit pour Nyris.
+  - projets masqués (section « Projets masqués (N) », « Afficher », masquer avec « Annuler »), dans `plan.rs`,
+    `view.rs` et `menu.rs`, d'après
+    `src/renderer/src/components/sidebar/hidden-projects/HiddenProjectsSectionSurface.tsx` et
+    `src/renderer/src/components/sidebar/hidden-projects/set-project-hidden.ts` ; valeurs et règles seulement,
+    code écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

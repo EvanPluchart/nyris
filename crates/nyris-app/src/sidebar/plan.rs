@@ -1,13 +1,16 @@
 //! Planificateur pur : projets, espaces et état de la barre → lignes (tâche 2).
 //!
 //! Règles reprises d'Orca (MIT, « Copyright (c) 2026 Lovecast Inc. ») :
-//! `src/shared/sidebar-list/sections/root-project-order.ts` (rang des projets et des groupes),
-//! `src/shared/workspace-view/workspace-row-sort.ts` (tri des espaces) ; scénarios et format des
-//! goldens de `src/renderer/src/components/sidebar/__goldens__/sidebar-list-stamp-order/`.
+//! `src/shared/sidebar-list/sections/root-project-order.ts:15-40` (rang des projets et des groupes),
+//! `src/shared/workspace-view/workspace-row-sort.ts` (tri des espaces),
+//! `src/shared/sidebar-list/sorting/smart-sort.ts:105-106` (rang manuel : `manualOrder`, sinon
+//! `sortOrder`),
+//! `src/renderer/src/components/sidebar/hidden-projects/HiddenProjectsSectionSurface.tsx`
+//! (section « Projets masqués (N) ») ; scénarios et format des goldens de
+//! `src/renderer/src/components/sidebar/__goldens__/sidebar-list-stamp-order/`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
-use std::fmt::Write;
+use std::collections::HashMap;
 use std::path::Path;
 
 use nyris_protocol::v1;
@@ -68,7 +71,8 @@ pub struct Plan {
     pub rows: Vec<Row>,
     pub empty: Option<Empty>,
     /// Espaces disparus (`gone_at`), pour `dump`.
-    gone: BTreeSet<String>,
+    #[cfg(test)]
+    gone: std::collections::BTreeSet<String>,
 }
 
 impl Row {
@@ -118,7 +122,9 @@ impl Plan {
         self.rows[..index].iter().rposition(|r| r.depth() < depth)
     }
 
+    #[cfg(test)]
     pub fn dump(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = String::new();
         let folded = |c: bool| if c { " collapsed" } else { "" };
         for row in &self.rows {
@@ -504,6 +510,7 @@ pub fn plan(input: &PlanInput) -> Plan {
     } else {
         None
     };
+    #[cfg(test)]
     let gone = shown
         .iter()
         .filter(|w| w.gone_at.is_some())
@@ -512,6 +519,7 @@ pub fn plan(input: &PlanInput) -> Plan {
     Plan {
         rows: p.rows,
         empty,
+        #[cfg(test)]
         gone,
     }
 }
