@@ -4,11 +4,11 @@
 pub(crate) mod activity;
 pub(crate) mod add;
 pub(crate) mod discovery;
-mod git;
+pub(crate) mod git;
 pub(crate) mod mutate;
 pub(crate) mod orca_import;
 #[cfg(test)]
-mod test_git;
+pub(crate) mod test_git;
 
 use std::collections::HashMap;
 use std::path::Path;

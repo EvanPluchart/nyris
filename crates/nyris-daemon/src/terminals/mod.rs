@@ -1610,7 +1610,7 @@ fn probe_state(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::Ordering;
 
     use nyris_protocol::v1::{envelope, terminal_stream_item};
@@ -1622,7 +1622,7 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(5);
 
     /// Terminaux sans pty-host (`supervise` non lancé) ; garder l'émetteur rendu.
-    fn bare() -> (Terminals, watch::Sender<Host>) {
+    pub(crate) fn bare() -> (Terminals, watch::Sender<Host>) {
         let (host_tx, host) = watch::channel(None);
         let (events, _) = broadcast::channel(EVENTS);
         let terminals = Terminals {

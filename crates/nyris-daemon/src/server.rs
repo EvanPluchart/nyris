@@ -85,7 +85,7 @@ struct State {
     /// Base : disposition ici, terminaux connus par `Terminals`, projets par `Projects`.
     db: Arc<Mutex<db::Db>>,
     shutdown: mpsc::Sender<ShutdownRequest>,
-    imports: ImportGate,
+    writes: WriteGate,
     /// Identifiant de la prochaine connexion acceptée.
     next_conn_id: AtomicU64,
 }
@@ -152,7 +152,7 @@ pub(crate) async fn run_with(
         projects,
         db: db.clone(),
         shutdown,
-        imports: ImportGate::default(),
+        writes: WriteGate::default(),
         next_conn_id: AtomicU64::new(1),
     });
     let (phase, phase_rx) = watch::channel(Phase::Running);
@@ -189,12 +189,12 @@ pub(crate) async fn run_with(
     }
     // 3. `ShuttingDown` aux autres connexions.
     phase.send_replace(Phase::ShuttingDown);
-    // 4. Imports d'Orca refusés désormais, ceux en cours attendus : aucun n'écrit après l'étape 6.
-    // Restauration finie (elle écrit en base et sous `terminals_dir()`, et ne s'interrompt pas) :
+    // 4. Mutations des projets (imports d'Orca compris) refusées désormais, celles en cours attendues :
+    // aucune n'écrit après l'étape 6. Restauration finie (elle écrit en base et sous `terminals_dir()`, et ne s'interrompt pas) :
     // pas de second démon sur ses fichiers avant. Puis connexion au pty-host fermée ; lui et ses PTY
     // continuent.
     // Veille et activité aussi, avant de lâcher la base.
-    state.imports.close().await;
+    state.writes.close().await;
     state.terminals.wait_restored().await;
     for task in [supervisor, watch, activity] {
         task.abort();
@@ -609,13 +609,49 @@ fn db_error(e: rusqlite::Error) -> v1::Error {
     }
 }
 
-/// Une requête, traitée dans sa propre tâche.
+/// Une requête, traitée dans sa propre tâche. Une mutation des projets passe par la barrière
+/// d'écriture (`WriteGate::run`).
 async fn handle(
     request: v1::Request,
     state: Arc<State>,
     conn: ConnHandle,
     permit: mpsc::OwnedPermit<Envelope>,
 ) {
+    let result = if mutates(request.method.as_ref()) {
+        let body = dispatch(request.method, state.clone(), conn);
+        state
+            .writes
+            .run(body)
+            .await
+            .unwrap_or_else(response::Result::Error)
+    } else {
+        dispatch(request.method, state, conn).await
+    };
+    permit.send(response(request.id, result));
+}
+
+/// Requête qui écrit la base ou le disque (projets, groupes, espaces, import d'Orca).
+fn mutates(method: Option<&Method>) -> bool {
+    matches!(
+        method,
+        Some(
+            Method::ProjectAdd(_)
+                | Method::ProjectCreate(_)
+                | Method::ProjectRemove(_)
+                | Method::ProjectUpdate(_)
+                | Method::ProjectRefresh(_)
+                | Method::GroupUpdate(_)
+                | Method::GroupRemove(_)
+                | Method::WorkspaceUpdate(_)
+                | Method::WorkspaceForget(_)
+                | Method::WorkspaceActivate(_)
+                | Method::ImportOrca(_)
+        )
+    )
+}
+
+/// Résultat de la requête `method`.
+async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -> response::Result {
     use response::Result::{Error, Ok as Done};
     let terminals = &state.terminals;
     let ok = |r: Result<(), v1::Error>| r.map_or_else(Error, |()| Done(v1::Empty {}));
@@ -628,11 +664,11 @@ async fn handle(
         | Method::ProjectRemove(_)
         | Method::GroupRemove(_)
         | Method::WorkspaceForget(_),
-    ) = request.method
+    ) = method
     {
         terminals.wait_restored().await;
     }
-    let result = match request.method {
+    match method {
         Some(Method::GetStatus(_)) => response::Result::Status(status(&state)),
         Some(Method::TerminalCreate(create)) => terminals
             .create(create)
@@ -765,8 +801,7 @@ async fn handle(
                 message: "méthode inconnue".into(),
             })
         }
-    };
-    permit.send(response(request.id, result));
+    }
 }
 
 /// Après le retrait d'espaces (`removed` : leurs identifiants), ferme leurs terminaux. Un terminal qui
@@ -819,19 +854,17 @@ async fn refresh(projects: &Projects, project_id: &str) -> Result<(), v1::Error>
 }
 
 /// `ImportOrca` : import (bloquant) hors du runtime, relecture des emplacements écrits, puis
-/// `ProjectsChanged`, et `LayoutChanged` si `ui.sidebar` a été écrite (C21).
+/// `ProjectsChanged`, et `LayoutChanged` si `ui.sidebar` a été écrite (C21). Tenu par la barrière
+/// d'écriture (`handle`).
 async fn import_orca(
     state: &State,
     req: v1::ImportOrca,
 ) -> Result<v1::OrcaImportReport, v1::Error> {
-    let entered = state.imports.enter().await?;
     let projects = state.projects.clone();
-    // L'entrée suit l'import bloquant : rendue à sa fin, même si cette requête est interrompue avant.
-    let (imported, _entered) =
-        tokio::task::spawn_blocking(move || (orca_import::import(&projects, req), entered))
+    let (report, checkouts, sidebar) =
+        tokio::task::spawn_blocking(move || orca_import::import(&projects, req))
             .await
-            .map_err(|e| projects::err("db", format!("import interrompu : {e}")))?;
-    let (report, checkouts, sidebar) = imported?;
+            .map_err(|e| projects::err("db", format!("import interrompu : {e}")))??;
     if report.dry_run {
         return Ok(report);
     }
@@ -857,23 +890,32 @@ async fn import_orca(
     Ok(report)
 }
 
-/// Imports d'Orca en cours : chacun tient une lecture ; l'arrêt prend l'écriture, qui attend ceux en
-/// cours, et ferme. Les entrées suivantes, et celles qui attendaient derrière, sont refusées.
+/// Mutations en cours (`mutates`) : chacune tient une lecture ; l'arrêt prend l'écriture, qui attend
+/// celles en cours, et ferme. Les entrées suivantes, et celles qui attendaient derrière, sont refusées.
 #[derive(Default)]
-struct ImportGate(Arc<tokio::sync::RwLock<bool>>);
+struct WriteGate(Arc<tokio::sync::RwLock<bool>>);
 
-impl ImportGate {
-    /// Entrée d'un import, à tenir jusqu'à sa dernière écriture. Arrêt commencé : `db` (le démon lâche
-    /// sa base ; aucun code stable ne nomme l'arrêt).
-    async fn enter(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<bool>, v1::Error> {
+impl WriteGate {
+    /// `body` dans sa propre tâche, la barrière tenue jusqu'à sa fin : un client parti (sa requête
+    /// interrompue) ne la coupe pas, et ce qu'elle publie part quand même. Arrêt commencé : `db` (le
+    /// démon lâche sa base ; aucun code stable ne nomme l'arrêt).
+    async fn run<T: Send + 'static>(
+        &self,
+        body: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T, v1::Error> {
         let entered = self.0.clone().read_owned().await;
         if *entered {
             return Err(projects::err("db", "daemon shutting down"));
         }
-        Ok(entered)
+        tokio::spawn(async move {
+            let _entered = entered;
+            body.await
+        })
+        .await
+        .map_err(|e| projects::err("db", format!("request interrupted: {e}")))
     }
 
-    /// Attend les imports en cours, puis ferme.
+    /// Attend les mutations en cours, puis ferme.
     async fn close(&self) {
         *self.0.write().await = true;
     }
@@ -968,12 +1010,17 @@ mod tests {
         assert!(none.forwards(&title));
     }
 
-    /// Un import en cours retient l'arrêt ; une entrée qui arrive pendant l'attente, ou après, est
+    /// Une mutation en cours retient l'arrêt ; une entrée qui arrive pendant l'attente, ou après, est
     /// refusée en `db`.
     #[tokio::test]
-    async fn shutdown_waits_running_import_then_refuses() {
-        let gate = Arc::new(ImportGate::default());
-        let running = gate.enter().await.unwrap();
+    async fn shutdown_waits_running_mutation_then_refuses() {
+        let gate = Arc::new(WriteGate::default());
+        let (release, released) = oneshot::channel::<()>();
+        let running = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.run(async { released.await.ok() }).await }
+        });
+        tokio::task::yield_now().await;
         let close = tokio::spawn({
             let gate = gate.clone();
             async move { gate.close().await }
@@ -982,14 +1029,169 @@ mod tests {
         tokio::task::yield_now().await;
         let late = tokio::spawn({
             let gate = gate.clone();
-            async move { gate.enter().await.map(drop) }
+            async move { gate.run(async {}).await }
         });
         tokio::task::yield_now().await;
-        assert!(!close.is_finished(), "l'arrêt attend l'import en cours");
-        drop(running);
+        assert!(!close.is_finished(), "l'arrêt attend la mutation en cours");
+        release.send(()).unwrap();
+        assert_eq!(running.await.unwrap().unwrap(), Some(()));
         close.await.unwrap();
         assert_eq!(late.await.unwrap().unwrap_err().code, "db");
-        assert_eq!(gate.enter().await.unwrap_err().code, "db");
+        assert_eq!(gate.run(async {}).await.unwrap_err().code, "db");
+    }
+
+    /// État du démon sans pty-host ni écoute, base sous `dir`.
+    fn bare_state(dir: &Path) -> Arc<State> {
+        let db = Arc::new(Mutex::new(db::open(&dir.join("nyris.db")).unwrap()));
+        let terminals = Arc::new(crate::terminals::tests::bare().0);
+        let projects = Projects::new(db.clone(), terminals.event_sender());
+        Arc::new(State {
+            token: [0; 32],
+            host_id: "h".into(),
+            started_at_ms: 0,
+            pty_host_alive: watch::channel(false).1,
+            terminals,
+            projects,
+            db,
+            shutdown: mpsc::channel(1).0,
+            writes: WriteGate::default(),
+            next_conn_id: AtomicU64::new(1),
+        })
+    }
+
+    /// `ProjectCreate` de `parent/neuf` traité par `handle` ; sa réponse arrive sur le récepteur rendu.
+    async fn create_request(
+        state: &Arc<State>,
+        parent: &Path,
+    ) -> (
+        impl std::future::Future<Output = ()> + Send + 'static,
+        mpsc::Receiver<Envelope>,
+    ) {
+        let (tx, rx) = mpsc::channel(4);
+        let conn = ConnHandle {
+            tx,
+            id: 1,
+            kind: ClientKind::Cli,
+        };
+        let permit = conn.tx.clone().reserve_owned().await.unwrap();
+        let request = v1::Request {
+            id: 9,
+            method: Some(Method::ProjectCreate(v1::ProjectCreate {
+                parent: parent.display().to_string(),
+                name: "neuf".into(),
+                kind: String::new(),
+            })),
+        };
+        (handle(request, state.clone(), conn, permit), rx)
+    }
+
+    fn reply(envelope: Envelope) -> response::Result {
+        match envelope.kind {
+            Some(Kind::Response(v1::Response {
+                id: 9,
+                result: Some(r),
+            })) => r,
+            other => panic!("réponse attendue : {other:?}"),
+        }
+    }
+
+    /// Laisse tourner les autres tâches jusqu'à ce qu'une requête tienne la barrière d'écriture.
+    async fn until_gate_held(state: &State) -> bool {
+        for _ in 0..1000 {
+            if state.writes.0.try_write().is_err() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        false
+    }
+
+    /// Dossier `parent/neuf` vide (clé de chemin stable) et son verrou d'écriture git, tenu : le
+    /// `git init` de la création attend qu'on le lâche.
+    async fn parked_target(dir: &Path) -> (PathBuf, tokio::sync::OwnedMutexGuard<()>) {
+        crate::projects::git::set_env(crate::projects::test_git::isolated_env(dir));
+        let parent = dir.join("parent");
+        std::fs::create_dir_all(parent.join("neuf")).unwrap();
+        let lock = crate::projects::git::write_lock(&parent.join("neuf")).await;
+        (parent, lock)
+    }
+
+    /// Arrêt commencé : une mutation est refusée en `db`, sans rien créer.
+    #[tokio::test]
+    async fn mutation_refused_once_shutdown_started() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::projects::git::set_env(crate::projects::test_git::isolated_env(dir.path()));
+        let state = bare_state(dir.path());
+        let parent = dir.path().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        state.writes.close().await;
+        let (request, mut rx) = create_request(&state, &parent).await;
+        request.await;
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::Error(e) => assert_eq!(e.code, "db"),
+            other => panic!("refus attendu : {other:?}"),
+        }
+        assert!(!parent.join("neuf").exists());
+        assert!(state.projects.db().projects().unwrap().is_empty());
+    }
+
+    /// Le client part en pleine création : elle va au bout (dépôt et projet) et publie
+    /// `ProjectsChanged`.
+    #[tokio::test]
+    async fn mutation_outlives_its_requester() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (parent, lock) = parked_target(dir.path()).await;
+        let mut events = state.projects.events();
+        let (request, _rx) = create_request(&state, &parent).await;
+        let requester = tokio::spawn(request);
+        until_gate_held(&state).await;
+        requester.abort();
+        let _ = requester.await;
+        drop(lock);
+        let published = timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(v1::Event {
+                    kind: Some(v1::event::Kind::ProjectsChanged(_)),
+                }) = events.recv().await
+                {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(published.is_ok(), "création interrompue avec son client");
+        assert_eq!(state.projects.db().projects().unwrap().len(), 1);
+        crate::projects::test_git::sh_git(&parent.join("neuf"), &["rev-parse", "HEAD"]);
+    }
+
+    /// L'arrêt (sa barrière, étape 4) attend la mutation en cours, qui répond.
+    #[tokio::test]
+    async fn shutdown_waits_for_running_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (parent, lock) = parked_target(dir.path()).await;
+        let (request, mut rx) = create_request(&state, &parent).await;
+        let requester = tokio::spawn(request);
+        assert!(
+            until_gate_held(&state).await,
+            "mutation hors de la barrière"
+        );
+        let close = tokio::spawn({
+            let state = state.clone();
+            async move { state.writes.close().await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!close.is_finished(), "l'arrêt n'attend pas la mutation");
+        drop(lock);
+        close.await.unwrap();
+        assert!(requester.is_finished() || requester.await.is_ok());
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::Created(c) => assert!(!c.already_known),
+            other => panic!("création attendue : {other:?}"),
+        }
     }
 
     #[test]
