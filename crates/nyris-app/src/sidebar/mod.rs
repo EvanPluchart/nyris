@@ -2,7 +2,7 @@
 
 // ponytail: types et méthodes posés par la tâche 1 avant leurs appelants (tâches 2 à 9) ; la
 // tâche 10 retire cet attribut et ce qui reste inutilisé.
-#![cfg_attr(not(test), allow(dead_code))]
+#![cfg_attr(any(not(test), not(unix)), allow(dead_code))]
 
 pub mod model;
 pub mod plan;

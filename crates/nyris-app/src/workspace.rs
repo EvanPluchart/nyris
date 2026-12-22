@@ -2909,6 +2909,21 @@ pub(crate) mod close_tests {
         killed: Killed,
         capabilities: &[&str],
     ) -> Connection {
+        fake_daemon_answering(paths, capabilities, move |method| {
+            if let Some(Method::TerminalKill(kill)) = method {
+                killed.lock().unwrap().push(kill.terminal_id.clone());
+            }
+            response::Result::Ok(v1::Empty {})
+        })
+        .await
+    }
+
+    /// Faux démon qui annonce `capabilities`, puis répond `answer(méthode)` à chaque requête.
+    pub(crate) async fn fake_daemon_answering(
+        paths: Paths,
+        capabilities: &[&str],
+        answer: impl Fn(Option<&Method>) -> response::Result + Send + 'static,
+    ) -> Connection {
         let capabilities: Vec<String> = capabilities.iter().map(|c| (*c).into()).collect();
         let mut listener = endpoint::publish(&paths.endpoint().unwrap(), &paths.lock_path())
             .await
@@ -2929,14 +2944,11 @@ pub(crate) mod close_tests {
                 kind: Some(Frame::Request(req)),
             })) = read_frame::<_, Envelope>(&mut s).await
             {
-                if let Some(Method::TerminalKill(kill)) = req.method {
-                    killed.lock().unwrap().push(kill.terminal_id);
-                }
-                let ok = Frame::Response(v1::Response {
+                let reply = Frame::Response(v1::Response {
                     id: req.id,
-                    result: Some(response::Result::Ok(v1::Empty {})),
+                    result: Some(answer(req.method.as_ref())),
                 });
-                if write_frame(&mut s, &Envelope { kind: Some(ok) })
+                if write_frame(&mut s, &Envelope { kind: Some(reply) })
                     .await
                     .is_err()
                 {

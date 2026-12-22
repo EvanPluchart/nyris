@@ -31,6 +31,24 @@ pub(crate) use test_git::sh_git;
 
 const WAIT: Duration = Duration::from_secs(10);
 
+/// Attend `cond` sans fenêtre (modèle seul), en laissant tourner l'app et passer le temps (E/S
+/// du démon) ; échec après 20 s. Avec une fenêtre : `wait`.
+pub(crate) fn until(
+    cx: &mut gpui::TestAppContext,
+    what: &str,
+    mut cond: impl FnMut(&mut gpui::TestAppContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if cond(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "jamais : {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Dépôt git `<dir>/repo` (branche `main`, un commit vide), configuration isolée dans `<dir>`.
 pub fn git_repo(dir: &Path) -> PathBuf {
     test_git::repo(dir)

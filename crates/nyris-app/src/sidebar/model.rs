@@ -160,6 +160,8 @@ impl ProjectsModel {
     /// Tâches de la connexion arrêtées ; une écriture en route sera refaite à la suivante.
     fn drop_connection(&mut self) {
         self.conn = None;
+        // Un autre démon (`NYRIS_HOME` neuf) peut repartir d'une version plus basse.
+        self.doc_version = 0;
         self.written.clear();
         self.dirty.append(&mut self.sending);
         self.writer = Task::ready(());
@@ -266,14 +268,24 @@ impl ProjectsModel {
             })
         };
         cx.spawn(async move |this, cx| {
-            let (snapshot, doc, list) = match fetch.await {
-                Ok(Ok(loaded)) => loaded,
-                Ok(Err(e)) => {
-                    tracing::warn!("projets non relus : {e}");
-                    return None;
-                }
+            let fetched = match fetch.await {
+                Ok(Ok(loaded)) => Ok(loaded),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let (snapshot, doc, list) = match fetched {
+                Ok(loaded) => loaded,
                 Err(e) => {
+                    // Montrée hors ligne (instantané gardé, aucune écriture) jusqu'à la prochaine
+                    // relecture : resynchronisation ou reconnexion.
                     tracing::warn!("projets non relus : {e}");
+                    this.update(cx, |m, cx| {
+                        if m.is_conn(&conn) {
+                            m.status = ProjectsStatus::Offline;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
                     return None;
                 }
             };
@@ -285,7 +297,10 @@ impl ProjectsModel {
                 let offered = (!active.is_empty()
                     && snapshot.workspaces.iter().any(|w| &w.id == active))
                 .then(|| active.clone());
-                m.adopt_doc(&doc.tree_json, doc.version);
+                // Plus ancien qu'une de nos écritures faite entre-temps (resynchronisation) : gardé.
+                if doc.version >= m.doc_version {
+                    m.adopt_doc(&doc.tree_json, doc.version);
+                }
                 m.main_terminals = count_main(&list);
                 m.status = ProjectsStatus::Ready;
                 // Changements faits hors ligne : écrits maintenant.
@@ -394,9 +409,20 @@ impl ProjectsModel {
         });
     }
 
-    /// Lance l'écrivain s'il y a à écrire, une connexion, et qu'il ne tourne pas déjà.
+    fn forget_written(&mut self, json: &str) {
+        if let Some(i) = self.written.iter().position(|w| w == json) {
+            self.written.remove(i);
+        }
+    }
+
+    /// Lance l'écrivain s'il y a à écrire, que le document est relu (`Ready` : une écriture pendant
+    /// la relecture serait défaite par elle) et qu'il ne tourne pas déjà.
     fn start_writer(&mut self, cx: &mut Context<Self>) {
-        if self.writing || self.dirty.is_empty() || self.conn.is_none() {
+        if self.writing
+            || self.dirty.is_empty()
+            || self.conn.is_none()
+            || self.status != ProjectsStatus::Ready
+        {
             return;
         }
         self.writing = true;
@@ -436,37 +462,41 @@ impl ProjectsModel {
                         continue;
                     }
                     Ok(Err(e)) => e,
-                    Err(e) => ClientError::Protocol(e.to_string()),
+                    Err(e) => ClientError::Io(std::io::Error::other(e)),
                 };
-                let conflict = matches!(&error, ClientError::Daemon(e) if e.code == "conflict");
-                refused = if conflict { refused + 1 } else { 0 };
-                let given_up = conflict && refused >= WRITE_ATTEMPTS;
-                if !conflict || given_up {
+                let lost = matches!(error, ClientError::Io(_));
+                if lost {
+                    // Connexion perdue : écrite à la prochaine connexion, après sa relecture.
                     tracing::warn!("{SIDEBAR} non enregistrée : {error}");
+                    this.update(cx, |m, _| {
+                        m.forget_written(&json);
+                        m.dirty.append(&mut m.sending);
+                        m.writing = false;
+                    })
+                    .ok();
+                    return;
+                }
+                // Refusée (`conflict` : écrite ailleurs entre-temps ; ou autre refus) : relue, nos
+                // clés reposées dessus, puis réécrite ; au troisième refus de suite, abandonnée.
+                refused += 1;
+                let given_up = refused >= WRITE_ATTEMPTS;
+                if given_up {
+                    tracing::warn!("{SIDEBAR} non enregistrée après {refused} refus : {error}");
+                    refused = 0;
+                } else {
+                    tracing::debug!("{SIDEBAR} refusée : {error}");
                 }
                 let forgot = this.update(cx, |m, _| {
-                    if let Some(i) = m.written.iter().position(|w| *w == json) {
-                        m.written.remove(i);
-                    }
+                    m.forget_written(&json);
                     if given_up {
-                        // Refusée trois fois : gardée ici seulement.
                         m.sending.clear();
                     } else {
                         m.dirty.append(&mut m.sending);
                     }
-                    if !conflict {
-                        // Démon qui s'arrête (`db`), connexion perdue : écrite à la prochaine
-                        // connexion, après sa relecture.
-                        m.writing = false;
-                    }
                 });
-                if forgot.is_err() || !conflict {
+                if forgot.is_err() {
                     return;
                 }
-                if given_up {
-                    continue;
-                }
-                // Écrit ailleurs entre-temps : relu, nos clés reposées dessus, puis réécrit.
                 let theirs = {
                     let conn = conn.clone();
                     Tokio::spawn(cx, async move { conn.layout_get_in(SIDEBAR).await })
@@ -538,32 +568,59 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod daemon_tests {
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use gpui::{AppContext as _, Entity, TestAppContext};
+    use nyris_protocol::v1::{request::Method, response};
+    use nyris_runtime::Paths;
     use serde_json::Value;
 
     use super::*;
-    use crate::sidebar::state::SortBy;
-    use crate::test_support::{Daemon, block, git_repo, init, open_shell, wait};
+    use crate::sidebar::state::{DEFAULT_WIDTH, SortBy};
+    use crate::test_support::{Daemon, block, git_repo, init, open_shell, until, wait};
+    use crate::workspace::close_tests::{fake_daemon_answering, fake_daemon_with};
 
-    const WAIT: Duration = Duration::from_secs(20);
+    const CAPS: [&str; 2] = [
+        nyris_protocol::CAP_PROJECT,
+        nyris_protocol::CAP_LAYOUT_WORKSPACE,
+    ];
 
-    /// Attend `cond`, en laissant tourner l'app et passer le temps (E/S du démon).
-    fn until(
+    /// Faux démon des projets : aucun projet ni terminal, `ui.sidebar` = `{"version":1}` en version
+    /// 1 ; chaque écriture reçoit `set` (comptées dans `sets`). Rend aussi le modèle relié, prêt.
+    fn fake(
         cx: &mut TestAppContext,
-        what: &str,
-        mut cond: impl FnMut(&mut TestAppContext) -> bool,
-    ) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            cx.run_until_parked();
-            if cond(cx) {
-                return;
+        set: response::Result,
+    ) -> (Entity<ProjectsModel>, Arc<AtomicUsize>, tempfile::TempDir) {
+        cx.executor().allow_parking();
+        cx.update(crate::gpui_tokio::init);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let sets = Arc::new(AtomicUsize::new(0));
+        let counted = sets.clone();
+        let answer = move |method: Option<&Method>| match method {
+            Some(Method::ProjectList(_)) => response::Result::ProjectSnapshot(Default::default()),
+            Some(Method::LayoutGet(_)) => response::Result::Layout(v1::Layout {
+                tree_json: r#"{"version":1}"#.into(),
+                version: 1,
+                name: SIDEBAR.into(),
+            }),
+            Some(Method::TerminalList(_)) => response::Result::Terminals(Default::default()),
+            Some(Method::LayoutSet(_)) => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                set.clone()
             }
-            assert!(Instant::now() < deadline, "jamais : {what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+            _ => response::Result::Error(v1::Error {
+                code: "orca_not_found".into(),
+                message: String::new(),
+            }),
+        };
+        let conn = Arc::new(block(cx, fake_daemon_answering(paths, &CAPS, answer)));
+        let model = cx.new(|_| ProjectsModel::new());
+        model.update(cx, |m, cx| m.connected(conn, cx)).detach();
+        until(cx, "barre prête", |cx| {
+            model.read_with(cx, |m, _| m.status() == ProjectsStatus::Ready)
+        });
+        (model, sets, dir)
     }
 
     /// Un modèle seul, sur sa propre connexion : aucun événement ne lui est relayé.
@@ -713,6 +770,93 @@ mod daemon_tests {
             .detach();
         until(cx, "largeur écrite", |cx| {
             stored(cx, &conn)["width"] == 300.
+        });
+    }
+
+    /// Changement fait pendant la relecture de la connexion : pas écrit avant qu'elle finisse (elle
+    /// le déferait), puis écrit sur le document relu.
+    #[gpui::test]
+    fn writer_waits_for_load(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let own = block(cx, daemon.connect());
+        let model = cx.new(|_| ProjectsModel::new());
+        model.update(cx, |m, cx| {
+            m.connected(own, cx).detach();
+            m.update_doc(cx, |d| d.set("width", Some(300.)));
+            assert!(!m.writing, "aucune écriture avant la relecture");
+        });
+        until(cx, "largeur écrite", |cx| {
+            stored(cx, &conn)["width"] == 300.
+        });
+        assert_eq!(model.read_with(cx, |m, _| m.state().width), 300.);
+    }
+
+    /// Resynchronisation qui relit un document plus ancien que notre écriture : la nôtre reste.
+    #[gpui::test]
+    fn resync_keeps_newer_write(cx: &mut TestAppContext) {
+        let written = response::Result::Layout(v1::Layout {
+            version: 5,
+            ..Default::default()
+        });
+        let (model, sets, _dir) = fake(cx, written);
+        model.update(cx, |m, cx| m.update_doc(cx, |d| d.set("width", Some(300.))));
+        until(cx, "largeur écrite", |cx| {
+            model.read_with(cx, |m, _| !m.writing)
+        });
+        assert_eq!(sets.load(Ordering::SeqCst), 1);
+        let resync = model.update(cx, |m, cx| m.resync(cx));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        cx.foreground_executor()
+            .spawn(async move {
+                resync.await;
+                flag.store(true, Ordering::SeqCst);
+            })
+            .detach();
+        until(cx, "relu", |_| done.load(Ordering::SeqCst));
+        model.read_with(cx, |m, _| {
+            assert_eq!(m.state().width, 300.);
+            assert_eq!(m.doc_version, 5);
+        });
+    }
+
+    /// Relecture refusée par un démon qui répond mal : hors ligne, pas « connexion » sans fin.
+    #[gpui::test]
+    fn failed_load_goes_offline(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::gpui_tokio::init);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let conn = Arc::new(block(
+            cx,
+            fake_daemon_with(paths, Default::default(), &CAPS),
+        ));
+        let model = cx.new(|_| ProjectsModel::new());
+        model.update(cx, |m, cx| m.connected(conn, cx)).detach();
+        until(cx, "hors ligne", |cx| {
+            model.read_with(cx, |m, _| m.status() == ProjectsStatus::Offline)
+        });
+    }
+
+    /// Écriture refusée (`db`) sur une connexion vivante : trois essais, puis abandonnée et le
+    /// document relu ; la clé ne masque pas celle du démon.
+    #[gpui::test]
+    fn refused_write_given_up_and_reread(cx: &mut TestAppContext) {
+        let refused = response::Result::Error(v1::Error {
+            code: "db".into(),
+            message: "database closing".into(),
+        });
+        let (model, sets, _dir) = fake(cx, refused);
+        model.update(cx, |m, cx| m.update_doc(cx, |d| d.set("width", Some(300.))));
+        until(cx, "écriture abandonnée", |cx| {
+            model.read_with(cx, |m, _| !m.writing)
+        });
+        assert_eq!(sets.load(Ordering::SeqCst), WRITE_ATTEMPTS as usize);
+        model.read_with(cx, |m, _| {
+            assert_eq!(m.state().width, DEFAULT_WIDTH, "document relu");
+            assert!(m.dirty.is_empty() && m.sending.is_empty());
         });
     }
 
