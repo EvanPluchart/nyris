@@ -239,6 +239,11 @@ impl Workspace {
         self.tree.is_none()
     }
 
+    /// Connecté, premier chargement pas encore fait : ni panneau ni état vide à montrer.
+    pub fn is_loading(&self) -> bool {
+        self.conn.is_some() && !self.launched && !self.parked
+    }
+
     pub fn active_view(&self) -> Option<Entity<TerminalView>> {
         let id = self.tree.as_ref()?.active()?;
         self.panes.get(id).cloned()
@@ -425,6 +430,18 @@ impl Workspace {
     /// actif, sinon le dossier de l'espace (vide : celui que choisit le démon, le dossier personnel
     /// pour la principale) et 80 × 24.
     pub fn new_terminal(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_terminal(axis, true, window, cx);
+    }
+
+    /// `new_terminal` ; `focus` : le panneau neuf prend le focus (faux pour le terminal du lancement
+    /// d'un espace monté sans focus).
+    fn create_terminal(
+        &mut self,
+        axis: Axis,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(conn) = self.conn.clone() else {
             offline_hint(cx);
             return;
@@ -463,7 +480,7 @@ impl Workspace {
                 Ok(Ok(id)) => {
                     this.update_in(cx, |ws, window, cx| {
                         ws.creating -= 1;
-                        ws.insert(id, axis, window, cx)
+                        ws.insert(id, axis, focus, window, cx)
                     })
                     .ok();
                     return;
@@ -898,7 +915,7 @@ impl Workspace {
         if launching && only_finished && self.creating == 0 {
             // Au lancement, jamais d'écran vide : un terminal (spec §2, objectif 3), même si les
             // seuls panneaux, sortis avec 0, vont se fermer.
-            self.new_terminal(Axis::H, window, cx);
+            self.create_terminal(Axis::H, focus || self.launch_focus, window, cx);
         } else if focus || in_pane || (launching && self.launch_focus) {
             // Premier chargement depuis le lancement, même fait par une reconnexion automatique
             // (connexion du lancement perdue avant) : le panneau actif prend le focus.
@@ -997,8 +1014,15 @@ impl Workspace {
         }
     }
 
-    /// Terminal créé par `new_terminal` : placé après le panneau actif, focalisé.
-    fn insert(&mut self, id: String, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+    /// Terminal créé par `new_terminal` : placé après le panneau actif, focalisé si `focus`.
+    fn insert(
+        &mut self,
+        id: String,
+        axis: Axis,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tree = match self.tree.clone() {
             // Déjà ajouté par une resynchronisation venue entre-temps : il devient actif.
             Some(mut tree) if tree.panes().contains(&id.as_str()) => {
@@ -1016,7 +1040,9 @@ impl Workspace {
         };
         self.set_tree(Some(tree), window, cx);
         self.save();
-        self.focus_active(window, cx);
+        if focus {
+            self.focus_active(window, cx);
+        }
     }
 
     /// Retire le panneau `id` (rien s'il est absent) ; le focus suit le nouveau panneau actif.
@@ -2573,7 +2599,7 @@ mod tests {
                 let tree = layout::to_json(&layout::add_pane(tree, &x));
                 conn.layout_set(&tree, Some(seen.version)).await.unwrap();
             });
-            ws.update(cx, |ws, cx| ws.insert(id, Axis::H, window, cx));
+            ws.update(cx, |ws, cx| ws.insert(id, Axis::H, true, window, cx));
             let written = ws.read(cx).written.clone();
             rt.block_on(async {
                 while lock(&written).iter().any(|p| !p.done) {
@@ -2772,7 +2798,7 @@ mod tests {
                 if let Some(load) = ws.on_event(changed, window, cx) {
                     load.detach();
                 }
-                ws.insert(id, Axis::H, window, cx);
+                ws.insert(id, Axis::H, true, window, cx);
             });
             let written = ws.read(cx).written.clone();
             rt.block_on(async {
@@ -2953,8 +2979,13 @@ mod space_tests {
         h.shell.clone().unwrap()
     }
 
-    /// Attend que la coquille connaisse l'espace `id` (instantané relu), puis l'active.
+    /// Attend que la coquille connaisse l'espace `id` (instantané relu), puis l'active, focus au
+    /// panneau actif.
     fn activate(h: &mut Harness, id: &str) {
+        activate_with(h, id, true);
+    }
+
+    fn activate_with(h: &mut Harness, id: &str, focus: bool) {
         let shell = shell(h);
         if !id.is_empty() {
             wait(h, "espace dans l'instantané", |h| {
@@ -2967,7 +2998,7 @@ mod space_tests {
             });
         }
         shell.update_in(h.cx, |s, window, cx| {
-            s.activate_workspace(id, true, window, cx)
+            s.activate_workspace(id, focus, window, cx)
         });
     }
 
@@ -3062,8 +3093,9 @@ mod space_tests {
         wait(&mut h, "W rouvert", |h| space(h) == w && h.panes() == panes);
     }
 
-    /// `W` puis `main` sans attendre : la coquille finit sur `main` et ses panneaux ; `ws:W` ne tient
-    /// que des terminaux de `W`.
+    /// `W` quitté pour `main` pendant que son terminal du lancement se crée : la coquille finit sur
+    /// `main` et ses panneaux ; le terminal de `W` arrivé après n'est jamais rangé sous `main`, et
+    /// `ws:W` ne tient que des terminaux de `W`.
     #[gpui::test]
     fn rapid_switch_settles_on_last(cx: &mut TestAppContext) {
         let Some((daemon, conn)) = init(cx) else {
@@ -3076,10 +3108,17 @@ mod space_tests {
         let (_, w, _) = add_project(&mut h, &repo);
         activate(&mut h, &w);
         assert_eq!(space(&mut h), w);
+        wait(&mut h, "terminal du lancement de W demandé", |h| {
+            h.ws().read_with(h.cx, |ws, _| ws.launched)
+        });
         activate(&mut h, "");
         assert_eq!(space(&mut h), "");
+        wait(&mut h, "terminal de W créé", |h| {
+            !in_space(h, &w).is_empty()
+        });
         wait(&mut h, "panneaux de main", |h| h.panes() == [a.clone()]);
         wait(&mut h, "main écrite", |h| h.settled());
+        assert_eq!(h.stored(layout::MAIN).unwrap().panes(), [a.as_str()]);
         let conn = h.conn.clone();
         wait(&mut h, "main active chez le démon", |h| {
             let conn = conn.clone();
@@ -3091,6 +3130,56 @@ mod space_tests {
         if let Some(tree) = h.stored(&layout::workspace_layout(&w)) {
             assert!(tree.panes().iter().all(|p| of_w.contains(*p)), "{tree:?}");
         }
+    }
+
+    /// Focus hors de la zone principale (F6 vers la barre d'état) : un `W` neuf activé sans focus
+    /// ouvre son terminal sans le lui prendre.
+    #[gpui::test]
+    fn unfocused_activation_keeps_focus_out(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let (mut h, _) = open_shell(cx, daemon, conn);
+        let a = main_pane(&mut h);
+        wait(&mut h, "focalisé", |h| h.focused(&a));
+        h.cx.dispatch_action(crate::commands::FocusNextRegion);
+        assert!(!h.focused(&a), "focus parti de la zone principale");
+        let (_, w, _) = add_project(&mut h, &repo);
+        activate_with(&mut h, &w, false);
+        wait(&mut h, "un panneau dans W", |h| h.panes().len() == 1);
+        let t = h.panes()[0].clone();
+        wait(&mut h, "ws:W écrite", |h| h.settled());
+        assert!(!h.focused(&t), "focus laissé hors de W");
+    }
+
+    /// Flottant montré : un `W` neuf activé avec focus ouvre son terminal sous le flottant, qui garde
+    /// le focus.
+    #[gpui::test]
+    fn activation_under_floating_keeps_floating_focus(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let (mut h, _) = open_shell(cx, daemon, conn);
+        main_pane(&mut h);
+        let floating = shell(&h).read_with(h.cx, |s, cx| s.floating_ws(cx));
+        h.cx.dispatch_action(crate::commands::ToggleFloatingTerminal);
+        h.target = Some(floating);
+        wait(&mut h, "un panneau flottant", |h| h.panes().len() == 1);
+        let f = h.panes()[0].clone();
+        wait(&mut h, "flottant focalisé", |h| h.focused(&f));
+        h.target = None;
+        let (_, w, _) = add_project(&mut h, &repo);
+        activate(&mut h, &w);
+        wait(&mut h, "un panneau dans W", |h| h.panes().len() == 1);
+        let t = h.panes()[0].clone();
+        wait(&mut h, "ws:W écrite", |h| h.settled());
+        assert!(!h.focused(&t), "jamais sous le flottant");
+        h.target = Some(shell(&h).read_with(h.cx, |s, cx| s.floating_ws(cx)));
+        assert!(h.focused(&f), "le flottant garde le focus");
     }
 
     /// `W` actif, son projet retiré par un autre client : retour à `main`, sans terminal créé dans

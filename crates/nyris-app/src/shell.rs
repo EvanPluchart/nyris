@@ -337,9 +337,9 @@ impl Shell {
             previous.await;
             let activate = Tokio::spawn(cx, async move { conn.workspace_activate(&id).await });
             let error = match activate.await {
-                Ok(Ok(())) => return,
+                // Connexion perdue (ou tâche annulée) : la reconnexion renvoie l'espace (`attach`).
+                Ok(Ok(())) | Ok(Err(ClientError::Io(_))) | Err(_) => return,
                 Ok(Err(e)) => e.to_string(),
-                Err(e) => e.to_string(),
             };
             tracing::error!("espace non activé : {error}");
             cx.update(|cx| show_toast(Notification::error(error).title("Espace non activé"), cx));
@@ -680,15 +680,16 @@ impl Shell {
         .detach();
         let executor = cx.background_executor().clone();
         loads.push(cx.spawn_in(window, async move |this, cx| {
+            // `Err` : projets pas relus à temps.
             let offered = match rx.with_timeout(REQUEST_TIMEOUT, &executor).await {
-                Ok(offered) => offered.ok().flatten(),
+                Ok(offered) => Ok(offered.ok().flatten()),
                 Err(_) => {
                     tracing::warn!("projets non relus après {} s", REQUEST_TIMEOUT.as_secs());
-                    None
+                    Err(())
                 }
             };
             let Ok(load) = this.update_in(cx, |shell, window, cx| {
-                shell.attach(conn, offered.as_deref(), focus && !shown, window, cx)
+                shell.attach(conn, offered, focus && !shown, window, cx)
             }) else {
                 return;
             };
@@ -698,11 +699,12 @@ impl Shell {
     }
 
     /// Branche l'espace choisi par `space_on_connect` (monté s'il change) sur `conn` ; le démon le
-    /// retient comme dernier actif. Rend son chargement.
+    /// retient comme dernier actif, sauf si les projets n'ont pas été relus à temps (`offered` en
+    /// erreur) : son dernier espace n'est pas écrasé par ce repli. Rend son chargement.
     fn attach(
         &mut self,
         conn: Arc<Connection>,
-        offered: Option<&str>,
+        offered: Result<Option<String>, ()>,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -711,7 +713,12 @@ impl Shell {
         let current = self.current_space(cx);
         let snapshot = self.projects.read(cx).snapshot();
         let exists = |id: &str| snapshot.is_some_and(|s| s.workspaces.iter().any(|w| w.id == id));
-        let space = space_on_connect(first, &current, offered, exists);
+        let space = space_on_connect(
+            first,
+            &current,
+            offered.as_ref().ok().and_then(Option::as_deref),
+            exists,
+        );
         // Premier branchement : c'est le lancement, dont le premier chargement prend le focus.
         if space != current {
             self.mount(&space, first || focus, window, cx);
@@ -719,7 +726,9 @@ impl Shell {
         let load = self
             .workspace
             .update(cx, |ws, cx| ws.connected(conn.clone(), focus, window, cx));
-        self.tell_daemon(conn, &space, cx);
+        if offered.is_ok() {
+            self.tell_daemon(conn, &space, cx);
+        }
         self.projects.update(cx, |m, cx| m.set_active(&space, cx));
         load
     }
@@ -859,6 +868,8 @@ impl Render for Shell {
             self.window_title = title.clone();
         }
         let empty = self.workspace.read(cx).is_empty();
+        // Espace neuf en cours de chargement : rien plutôt qu'un état vide qui clignote.
+        let loading = self.workspace.read(cx).is_loading();
         let floating = self.floating.read(cx).visible;
         // Le dispatch ne suit que le chemin vers le focus : chaque espace pose les actions des
         // panneaux sur sa zone (la principale, la racine du flottant), qui les reçoit d'abord quand le
@@ -913,7 +924,7 @@ impl Render for Shell {
                         .flex_1()
                         .h_full()
                         .min_w_0()
-                        .when(empty, |main| main.child(empty_main(&hints, cx)))
+                        .when(empty && !loading, |main| main.child(empty_main(&hints, cx)))
                         .when(!empty, |main| main.child(self.workspace.clone())),
                     ),
             )
