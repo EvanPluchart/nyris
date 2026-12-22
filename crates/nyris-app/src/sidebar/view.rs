@@ -1524,6 +1524,7 @@ mod daemon_tests {
     use std::path::Path;
 
     use gpui::{Modifiers, TestAppContext};
+    use gpui_kit::component::WindowExt as _;
 
     use super::*;
     use crate::commands::{HideProject, RemoveProject};
@@ -1623,6 +1624,67 @@ mod daemon_tests {
                 "Entrée n'active pas l'espace"
             );
         }
+    }
+
+    /// F2 / « Renommer l'espace » hors de la barre : l'espace affiché ; la barre fermée s'ouvre,
+    /// la liste prend le focus, le champ s'ouvre sur sa ligne. Ligne absente du plan (projet
+    /// replié) : un toast, rien d'ouvert.
+    #[gpui::test]
+    fn rename_from_outside_opens_bar(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, id, root)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        h.cx.update(|window, cx| {
+            shell.update(cx, |s, cx| s.activate_workspace(&root, false, window, cx))
+        });
+        wait(&mut h, "racine affichée", |h| {
+            shell.read_with(h.cx, |s, cx| s.current_space(cx)) == root
+        });
+        let outside = |h: &mut Harness| {
+            h.cx.update(|window, cx| window.focus(&shell.read(cx).focus_handle.clone(), cx));
+            frame(h.cx);
+        };
+        outside(&mut h);
+        h.cx.dispatch_action(crate::commands::ToggleSidebar);
+        frame(h.cx);
+        assert!(
+            !shell.read_with(h.cx, |s, _| s.sidebar_open),
+            "barre fermée"
+        );
+        h.cx.dispatch_action(crate::commands::RenameWorkspace);
+        wait(&mut h, "champ ouvert", |h| editing(h, &shell));
+        assert!(
+            shell.read_with(h.cx, |s, _| s.sidebar_open),
+            "barre rouverte"
+        );
+        let in_list = h.cx.update(|window, cx| {
+            let s = shell.read(cx);
+            s.sidebar
+                .read(cx)
+                .focus_handle()
+                .contains_focused(window, cx)
+        });
+        assert!(in_list, "focus dans la liste");
+        h.cx.simulate_input("x");
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "nom posé", |h| {
+            ws(h, &shell, &root).is_some_and(|w| w.display_name == "x")
+        });
+
+        let projects = shell.read_with(h.cx, |s, _| s.projects.clone());
+        let collapsed: std::collections::BTreeSet<String> = [format!("project:{id}")].into();
+        projects.update(h.cx, |m, cx| {
+            m.update_doc(cx, |d| d.set("collapsed", Some(collapsed)))
+        });
+        outside(&mut h);
+        let toasts = |h: &mut Harness| h.cx.update(|window, cx| window.notifications(cx).len());
+        let before = toasts(&mut h);
+        h.cx.dispatch_action(crate::commands::RenameWorkspace);
+        wait(&mut h, "toast « Espace absent »", |h| {
+            toasts(h) == before + 1
+        });
+        assert!(!editing(&mut h, &shell));
     }
 
     /// Échap annule : rien d'envoyé, focus rendu à la liste.
