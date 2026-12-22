@@ -246,6 +246,13 @@ impl ProjectsModel {
         cx.notify();
     }
 
+    /// État posé sans démon (tests de vue).
+    #[cfg(test)]
+    pub(crate) fn set_status(&mut self, status: ProjectsStatus, cx: &mut Context<Self>) {
+        self.status = status;
+        cx.notify();
+    }
+
     /// Document du démon (version `version`), nos clés en attente gardées.
     fn adopt_doc(&mut self, json: &str, version: u64) {
         let pending: BTreeSet<String> = self.dirty.union(&self.sending).cloned().collect();

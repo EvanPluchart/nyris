@@ -11,10 +11,9 @@ use gpui::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::sidebar::{Sidebar, SidebarCollapsible, SidebarGroup, SidebarItem};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
-    ActiveTheme as _, Collapsible, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use nyris_protocol::v1;
 use nyris_runtime::Paths;
@@ -39,6 +38,7 @@ use crate::menus::show_toast;
 use crate::palette::open_palette;
 use crate::regions::Region;
 use crate::sidebar::model::{ProjectsModel, ProjectsStatus};
+use crate::sidebar::view::{SidebarEvent, SidebarView};
 use crate::terminal::view::offline_hint;
 use crate::workspace::{Emptied, SpaceGone, Workspace};
 
@@ -143,6 +143,8 @@ pub struct Shell {
     pub(crate) floating: Entity<Floating>,
     /// Projets du démon et document de la barre.
     pub(crate) projects: Entity<ProjectsModel>,
+    /// Barre de projets, dans la région « Barre de gauche ».
+    pub(crate) sidebar: Entity<SidebarView>,
     was_empty: bool,
     /// Titre posé sur la fenêtre, pour ne le reposer qu'à un changement.
     window_title: String,
@@ -152,8 +154,8 @@ pub struct Shell {
     activation: Task<()>,
     /// Observateur « vide » et abonnement `SpaceGone` de l'espace affiché, refaits à chaque changement.
     _watch: [Subscription; 2],
-    /// Flottant vidé ; instantané relu.
-    _observe: [Subscription; 2],
+    /// Flottant vidé ; instantané relu ; espace choisi dans la barre.
+    _observe: [Subscription; 3],
 }
 
 impl Shell {
@@ -194,6 +196,11 @@ impl Shell {
                 shell.activate_workspace("", false, window, cx);
             }
         });
+        let sidebar = cx.new(|cx| SidebarView::new(projects.clone(), window, cx));
+        let activate = cx.subscribe_in(&sidebar, window, |shell, _, event, window, cx| {
+            let SidebarEvent::Activate(id) = event;
+            shell.activate_workspace(id, true, window, cx);
+        });
         let watch = Self::watch(&workspace, window, cx);
         Self {
             paths,
@@ -209,12 +216,13 @@ impl Shell {
             workspace,
             floating,
             projects,
+            sidebar,
             was_empty: true,
             window_title: String::new(),
             attached: false,
             activation: Task::ready(()),
             _watch: watch,
-            _observe: [emptied, gone],
+            _observe: [emptied, gone, activate],
         }
     }
 
@@ -913,7 +921,7 @@ impl Render for Shell {
                         row.child(
                             region(self.region(Region::Sidebar), "Barre de gauche", window, cx)
                                 .h_full()
-                                .child(sidebar()),
+                                .child(self.sidebar.clone()),
                         )
                     })
                     .child(
@@ -1044,20 +1052,6 @@ fn title_bar(hints: &Hints, title: &str, cx: &mut Context<Shell>) -> impl IntoEl
     )
 }
 
-fn sidebar() -> impl IntoElement {
-    Sidebar::new("sidebar")
-        .collapsible(SidebarCollapsible::None)
-        .w(px(240.))
-        .child(SidebarGroup::new("Projets").child(EmptyHint::new(
-            "Aucun projet ouvert",
-            "Les projets arrivent avec la barre de projets.",
-        )))
-        .child(SidebarGroup::new("Agents").child(EmptyHint::new(
-            "Aucun agent en cours",
-            "Les agents arrivent avec les terminaux.",
-        )))
-}
-
 fn empty_main(hints: &Hints, cx: &mut Context<Shell>) -> impl IntoElement {
     let muted = cx.theme().muted_foreground;
     v_flex()
@@ -1096,57 +1090,6 @@ fn hint(id: &'static str, keys: String, label: &'static str) -> impl IntoElement
         .debug_selector(|| id.into())
         .child(Kbd::label(keys))
         .child(label)
-}
-
-/// État vide d'une section de la barre de gauche : ce qui manque, puis d'où ça viendra.
-/// Du texte seul, sans rien de cliquable.
-#[derive(Clone)]
-struct EmptyHint {
-    title: &'static str,
-    detail: &'static str,
-    collapsed: bool,
-}
-
-impl EmptyHint {
-    fn new(title: &'static str, detail: &'static str) -> Self {
-        Self {
-            title,
-            detail,
-            collapsed: false,
-        }
-    }
-}
-
-impl Collapsible for EmptyHint {
-    fn collapsed(mut self, collapsed: bool) -> Self {
-        self.collapsed = collapsed;
-        self
-    }
-
-    fn is_collapsed(&self) -> bool {
-        self.collapsed
-    }
-}
-
-impl SidebarItem for EmptyHint {
-    fn render(
-        self,
-        id: impl Into<gpui::ElementId>,
-        _window: &mut Window,
-        cx: &mut gpui::App,
-    ) -> impl IntoElement {
-        v_flex()
-            .id(id)
-            .px_2()
-            .gap_0p5()
-            .child(div().text_sm().child(self.title))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.detail),
-            )
-    }
 }
 
 #[cfg(test)]
@@ -2329,6 +2272,23 @@ mod tests {
         assert_eq!(next_event(&mut rx).await, Some(Pumped::Event(event(true))));
         drop(tx);
         assert_eq!(next_event(&mut rx).await, None);
+    }
+
+    /// Clic sur une carte de la barre : la coquille affiche cet espace.
+    #[gpui::test]
+    fn sidebar_click_activates_space(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            m.set_snapshot(crate::sidebar::plan::fixture(), cx)
+        });
+        frame(cx);
+        for (row, space) in [("sidebar-row-ws:api", "api"), ("sidebar-row-ws:w2", "w2")] {
+            let b = cx.debug_bounds(row).expect(row);
+            cx.simulate_click(b.center(), gpui::Modifiers::none());
+            frame(cx);
+            assert_eq!(shell.read_with(cx, |s, cx| s.current_space(cx)), space);
+        }
     }
 
     /// Barre de gauche masquée : F6 la saute ; la masquer quand elle a le focus le rend à la zone

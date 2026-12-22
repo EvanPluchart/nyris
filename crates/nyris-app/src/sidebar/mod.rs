@@ -4,7 +4,10 @@
 // tâche 10 retire cet attribut et ce qui reste inutilisé.
 #![cfg_attr(any(not(test), not(unix)), allow(dead_code))]
 
+pub mod card;
+pub mod empty;
 pub mod model;
 pub mod plan;
 pub mod state;
 pub mod text_order;
+pub mod view;
