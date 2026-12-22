@@ -196,11 +196,13 @@ impl ProjectsModel {
         self.reload_again = false;
         self.orca_probed = false;
         self.orca_probe = Task::ready(());
+        self.ops.forget_progress();
     }
 
     /// Événements perdus : tout est relu ; les échos perdus avec eux ne reviendront pas.
     pub fn resync(&mut self, cx: &mut Context<Self>) -> Task<()> {
         self.written.clear();
+        self.ops.forget_progress();
         let load = self.load(cx);
         cx.spawn(async move |_, _| {
             load.await;
@@ -593,6 +595,44 @@ mod tests {
     use gpui::{AppContext as _, TestAppContext};
 
     use super::*;
+
+    /// Connexion perdue ou événements perdus : la progression d'avant ne recouvre pas l'instantané
+    /// relu ensuite.
+    #[gpui::test]
+    fn lost_connection_forgets_progress(cx: &mut TestAppContext) {
+        let snapshot = |phase: &str| v1::ProjectSnapshot {
+            operations: vec![v1::Operation {
+                op_id: "a".into(),
+                phase: phase.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let progress = v1::Event {
+            kind: Some(Kind::OperationProgress(v1::OperationProgress {
+                op_id: "a".into(),
+                phase: "Création".into(),
+                percent: Some(40),
+                ..Default::default()
+            })),
+        };
+        let model = cx.new(|_| ProjectsModel::new());
+        for resync in [false, true] {
+            model.update(cx, |m, cx| {
+                let phase = |m: &ProjectsModel| m.snapshot().unwrap().operations[0].phase.clone();
+                m.take_snapshot(snapshot("Préparation"), cx);
+                m.on_event(&progress, cx);
+                assert_eq!(phase(m), "Création");
+                if resync {
+                    m.resync(cx).detach();
+                } else {
+                    m.disconnected(cx);
+                }
+                m.take_snapshot(snapshot("Setup"), cx);
+                assert_eq!(phase(m), "Setup", "resync : {resync}");
+            });
+        }
+    }
 
     /// Sans démon : instantané posé, document changé tout de suite.
     #[gpui::test]

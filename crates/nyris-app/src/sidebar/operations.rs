@@ -3,7 +3,7 @@
 //! (`OperationDone`) rendue à celui qui a lancé l'opération. L'issue peut arriver avant la réponse
 //! qui donne l'identifiant (C8) : elle est gardée 60 s en attendant d'être réclamée.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use gpui::{App, Context, Task};
@@ -27,16 +27,35 @@ pub(crate) struct Ops {
     /// Issues arrivées sans réclamation, avec leur heure d'arrivée.
     done: Vec<(Instant, v1::OperationDone)>,
     claims: HashMap<String, Claim>,
+    /// Opérations en échec déjà relancées (« Réessayer »), jusqu'à ce que leur ligne parte.
+    retried: HashSet<String>,
 }
 
 impl Ops {
+    /// Connexion ou événements perdus : la progression connue peut être dépassée. Les réclamations
+    /// restent : l'opération continue chez le démon.
+    pub(crate) fn forget_progress(&mut self) {
+        self.progress.clear();
+    }
+
+    /// Note que `op_id` est relancée ; faux si elle l'est déjà.
+    pub(crate) fn retry(&mut self, op_id: &str) -> bool {
+        self.retried.insert(op_id.to_owned())
+    }
+
+    /// Relance refusée : « Réessayer » vaut de nouveau.
+    pub(crate) fn retry_refused(&mut self, op_id: &str) {
+        self.retried.remove(op_id);
+    }
+
     /// Pose la dernière progression connue sur les opérations de `snap` ; oublie celle des
     /// opérations qu'il n'a plus.
     pub(crate) fn overlay(&mut self, snap: &mut v1::ProjectSnapshot) {
         // ponytail: un instantané relu avant la progression qu'il précède la perd un tic ; la
         // suivante la repose.
-        self.progress
-            .retain(|id, _| snap.operations.iter().any(|op| op.op_id == *id));
+        let listed = |id: &String| snap.operations.iter().any(|op| op.op_id == *id);
+        self.progress.retain(|id, _| listed(id));
+        self.retried.retain(listed);
         for op in &mut snap.operations {
             if let Some(p) = self.progress.get(&op.op_id) {
                 op.phase = p.phase.clone();

@@ -45,6 +45,8 @@ pub enum MenuItem {
     HideProject,
     RemoveProject,
     Forget,
+    /// Bouton d'une ligne en attente (J3c), envoyé par la barre et non par une commande.
+    Pending(super::pending::Button),
 }
 
 impl MenuItem {
@@ -61,6 +63,7 @@ impl MenuItem {
             MenuItem::HideProject => "Masquer le projet",
             MenuItem::RemoveProject => "Retirer le projet…",
             MenuItem::Forget => "Oublier…",
+            MenuItem::Pending(button) => button.label(),
         }
     }
 
@@ -77,6 +80,7 @@ impl MenuItem {
             MenuItem::HideProject => Box::new(cmd::HideProject),
             MenuItem::RemoveProject => Box::new(cmd::RemoveProject),
             MenuItem::Forget => Box::new(cmd::ForgetWorkspace),
+            MenuItem::Pending(_) => Box::new(gpui::NoAction),
         }
     }
 }

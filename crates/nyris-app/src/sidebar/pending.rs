@@ -7,10 +7,12 @@
 use gpui::{AnyElement, Context, Div, SharedString, Stateful, Window, div, prelude::*, px};
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, v_flex};
 use nyris_protocol::v1;
 
 use super::card::Dot;
+use super::menu::MenuItem;
 use super::plan::{Plan, Row};
 use super::view::{SidebarEvent, SidebarView};
 use super::{call, new_workspace, project_conn};
@@ -23,6 +25,24 @@ pub enum Button {
     Cancel,
     Retry,
     Close,
+}
+
+impl Button {
+    pub fn label(self) -> &'static str {
+        match self {
+            Button::Cancel => "Annuler",
+            Button::Retry => "Réessayer",
+            Button::Close => "Fermer",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Button::Cancel => "cancel",
+            Button::Retry => "retry",
+            Button::Close => "close",
+        }
+    }
 }
 
 /// Ce qu'un bouton demande au démon.
@@ -105,7 +125,8 @@ pub(crate) fn dump(row: &Row) -> String {
 }
 
 /// Bouton d'une ligne en attente cliqué : annuler ou fermer (`operation_cancel`), ou relancer la
-/// création (l'espace s'affichera à la fin) puis fermer l'ancienne. Un refus : un toast.
+/// création (l'espace s'affichera à la fin) puis fermer l'ancienne, une seule fois par ligne. Un
+/// refus : un toast.
 pub fn run(shell: &Shell, action: PendingAction, window: &mut Window, cx: &mut Context<Shell>) {
     let Some(conn) = project_conn(shell, cx) else {
         return;
@@ -115,22 +136,27 @@ pub fn run(shell: &Shell, action: PendingAction, window: &mut Window, cx: &mut C
         PendingAction::Cancel(id) => (None, id),
         PendingAction::Retry(req, id) => (Some(req), id),
     };
+    let projects = shell.projects.clone();
+    if retry.is_some() && !projects.update(cx, |m, _| m.ops.retry(&old)) {
+        return;
+    }
+    let from = shell.current_space(cx);
     let relaunched = retry.map(|req| {
-        let launch = new_workspace::launcher(cx.weak_entity(), conn.clone());
-        launch(req, true, window, cx)
+        let shell = cx.weak_entity();
+        new_workspace::create(shell, conn.clone(), from, req, true, window, cx)
     });
     cx.spawn(async move |_, cx| {
-        let failed = match relaunched {
-            Some(task) => task.await.err(),
-            None => None,
-        };
-        let failed = match failed {
-            Some(e) => Some(e),
-            None => call(cx, async move { conn.operation_cancel(&old).await })
-                .await
-                .err(),
-        };
-        if let Some(e) = failed {
+        let mut done = Ok(());
+        if let Some(task) = relaunched {
+            done = task.await;
+            if done.is_err() {
+                projects.update(cx, |m, _| m.ops.retry_refused(&old));
+            }
+        }
+        if done.is_ok() {
+            done = call(cx, async move { conn.operation_cancel(&old).await }).await;
+        }
+        if let Err(e) = done {
             cx.update(|cx| {
                 show_toast(
                     Notification::error(super::error_text(&e)).title("Opération non changée"),
@@ -142,9 +168,39 @@ pub fn run(shell: &Shell, action: PendingAction, window: &mut Window, cx: &mut C
     .detach();
 }
 
+/// Boutons qu'offre `op`, dans l'ordre.
+fn buttons(op: &v1::Operation) -> Vec<Button> {
+    [Button::Cancel, Button::Retry, Button::Close]
+        .into_iter()
+        .filter(|b| action(op, *b) != PendingAction::Nothing)
+        .collect()
+}
+
+/// Opération de la ligne `key` (`op:<id>`).
+fn find<'a>(key: &str, snap: Option<&'a v1::ProjectSnapshot>) -> Option<&'a v1::Operation> {
+    let id = key.strip_prefix("op:")?;
+    snap?.operations.iter().find(|op| op.op_id == id)
+}
+
+/// Entrées du menu de la ligne `key`, le chemin clavier de ses boutons ; vide si elle n'est plus là.
+pub(crate) fn menu_items(key: &str, snap: Option<&v1::ProjectSnapshot>) -> Vec<MenuItem> {
+    let buttons = find(key, snap).map(buttons).unwrap_or_default();
+    buttons.into_iter().map(MenuItem::Pending).collect()
+}
+
+/// Ce que demande l'entrée `button` du menu de `key`, l'opération lue à l'instant.
+pub(crate) fn menu_action(
+    key: &str,
+    button: Button,
+    snap: Option<&v1::ProjectSnapshot>,
+) -> PendingAction {
+    find(key, snap).map_or(PendingAction::Nothing, |op| action(op, button))
+}
+
 /// Ligne en attente peinte dans `base` (le conteneur commun de la vue) : ◐ (✕ en échec), libellé,
-/// phase ou erreur en rouge, barre ambre du pourcentage ; « Annuler » en cours, « Réessayer » et
-/// « Fermer » en échec, hors de l'ordre de Tab (C12).
+/// phase ou erreur en rouge (entière en infobulle), barre ambre du pourcentage ; « Annuler » en
+/// cours, « Réessayer » et « Fermer » en échec, hors de l'ordre de Tab : au clavier, le menu de la
+/// ligne.
 pub(crate) fn paint(
     base: Stateful<Div>,
     row: &Row,
@@ -164,26 +220,23 @@ pub(crate) fn paint(
     };
     let theme = cx.theme();
     let op = snap.operations.iter().find(|o| o.op_id == *op_id);
-    let button = |which: Button, text: &'static str, key: &str| {
-        let action = op.map_or(PendingAction::Nothing, |op| action(op, which));
-        (action != PendingAction::Nothing).then(|| {
-            let selector = format!("pending-{key}-{op_id}");
-            gpui_kit::component::button::Button::new(SharedString::from(selector.clone()))
-                .debug_selector(move || selector)
-                .label(text)
-                .ghost()
-                .xsmall()
-                .tab_stop(false)
-                .on_click(
-                    cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Pending(action.clone()))),
-                )
-        })
+    let button = |op: &v1::Operation, which: Button| {
+        let action = action(op, which);
+        let selector = format!("pending-{}-{op_id}", which.id());
+        gpui_kit::component::button::Button::new(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .label(which.label())
+            .ghost()
+            .xsmall()
+            .tab_stop(false)
+            .on_click(
+                cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Pending(action.clone()))),
+            )
     };
-    let buttons = [
-        button(Button::Cancel, "Annuler", "cancel"),
-        button(Button::Retry, "Réessayer", "retry"),
-        button(Button::Close, "Fermer", "close"),
-    ];
+    let buttons: Vec<_> = op
+        .map(|op| buttons(op).into_iter().map(|b| button(op, b)).collect())
+        .unwrap_or_default();
+    let tip: Option<SharedString> = error.as_ref().map(|e| error_text(e).into());
     let (dot, dot_color, line2, color) = match error {
         Some(e) => (Dot::SetupFailed, theme.danger, error_text(e), theme.danger),
         None => (
@@ -216,16 +269,29 @@ pub(crate) fn paint(
             .child(div().truncate().child(label.clone()))
             .child(
                 div()
+                    .id(SharedString::from(format!("pending-line2-{op_id}")))
                     .w_full()
                     .min_w_0()
                     .truncate()
                     .text_xs()
                     .text_color(color)
-                    .child(line2),
+                    .child(line2)
+                    .when_some(tip, |line, tip| {
+                        line.tooltip(move |window, cx| {
+                            let tip = tip.clone();
+                            Tooltip::element(move |_, _| {
+                                div()
+                                    .debug_selector(|| "pending-error-tip".into())
+                                    .max_w(px(480.))
+                                    .child(tip.clone())
+                            })
+                            .build(window, cx)
+                        })
+                    }),
             )
             .children(bar),
     )
-    .children(buttons.into_iter().flatten())
+    .children(buttons)
     .into_any_element()
 }
 

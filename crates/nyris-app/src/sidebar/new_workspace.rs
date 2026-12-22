@@ -8,13 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Action as _, AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, SharedString,
-    Subscription, Task, WeakEntity, Window, div, prelude::*, px,
+    Action as _, AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, Modifiers,
+    SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px,
 };
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::dialog::{DialogFooter, DialogId};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
@@ -93,19 +93,20 @@ struct Form {
 }
 
 /// Données du dialogue : projets où créer (ceux qui ont un emplacement local), projet choisi,
-/// espaces candidats au rôle de parent, aperçu du démon.
+/// espaces candidats au rôle de parent, aperçu du démon (ou son refus, en français : le dialogue
+/// s'ouvre quand même, un autre projet peut y être choisi).
 pub(crate) struct Init {
     pub projects: Vec<Choice>,
     pub project_id: String,
     pub spaces: Vec<(String, Choice)>,
-    pub preview: v1::CreatePreview,
+    pub preview: Result<v1::CreatePreview, String>,
 }
 
 impl Init {
     pub(crate) fn new(
         snap: &v1::ProjectSnapshot,
         project_id: &str,
-        preview: v1::CreatePreview,
+        preview: Result<v1::CreatePreview, String>,
     ) -> Self {
         let mut projects: Vec<Choice> = snap
             .projects
@@ -151,7 +152,7 @@ pub(crate) fn default_project(snap: &v1::ProjectSnapshot, current: &str) -> Opti
         .find(|w| w.id == current && eligible(&w.project_id))
         .map(|w| w.project_id.clone())
         .or_else(|| {
-            Init::new(snap, "", Default::default())
+            Init::new(snap, "", Ok(Default::default()))
                 .projects
                 .first()
                 .map(|c| c.id.clone())
@@ -173,7 +174,7 @@ pub fn new_workspace(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>
 }
 
 /// Ouvre le dialogue sur `project_id` (`None`, ou projet sans emplacement : celui de l'espace
-/// affiché), aperçu lu d'abord. `supported` : l'appelant a vu `CAP_WORKTREE` (C13) ; sinon un
+/// affiché), aperçu lu d'abord ; refusé, le dialogue le dit. `supported` : l'appelant a vu `CAP_WORKTREE` (C13) ; sinon un
 /// toast, aucun dialogue.
 pub fn open(
     shell: &Shell,
@@ -221,54 +222,60 @@ pub fn open(
             let conn = conn.clone();
             call(cx, async move { conn.workspace_create_preview(req).await }).await
         };
-        cx.update(|window, cx| match preview {
+        cx.update(|window, cx| {
             // Un autre dialogue ouvert pendant la lecture : il garde la place.
-            Ok(_) if window.has_active_dialog(cx) => {}
-            Ok(preview) => show(
-                Init::new(&snap, &project, preview),
-                Some(conn),
-                launch,
-                window,
-                cx,
-            ),
-            Err(e) => show_toast(
-                Notification::error(error_text(&e)).title("Nouvel espace indisponible"),
-                cx,
-            ),
+            if !window.has_active_dialog(cx) {
+                let init = Init::new(&snap, &project, preview.map_err(|e| error_text(&e)));
+                show(init, Some(conn), launch, window, cx);
+            }
         })
         .ok();
     })
     .detach();
 }
 
-/// Envoi réel : `WorkspaceCreate`, puis l'issue réclamée (C8) : avertissements (C29) et
-/// activation si l'espace affiché n'a pas changé depuis l'envoi (C7).
+/// Envoi réel d'un dialogue : `create` depuis l'espace affiché à l'envoi.
 pub(crate) fn launcher(shell: WeakEntity<Shell>, conn: Arc<Connection>) -> Launch {
     Rc::new(move |req, activate, window, cx| {
         let from = shell
             .upgrade()
             .map(|s| s.read(cx).current_space(cx))
             .unwrap_or_default();
-        let (shell, conn) = (shell.clone(), conn.clone());
-        let handle = window.window_handle();
-        window.spawn(cx, async move |cx| {
-            let op_id = {
-                let conn = conn.clone();
-                call(cx, async move { conn.workspace_create(req).await }).await?
-            };
-            let then = finish(shell.clone(), conn, handle, from, activate);
-            shell
-                .update(cx, |s, cx| {
-                    s.projects.update(cx, |m, cx| m.claim(&op_id, then, cx))
-                })
-                .ok();
-            Ok(())
-        })
+        create(shell.clone(), conn.clone(), from, req, activate, window, cx)
+    })
+}
+
+/// `WorkspaceCreate`, puis l'issue réclamée (C8) : avertissements (C29) et activation si l'espace
+/// affiché est encore `from` (C7). `from` est donné : la coquille peut être en cours de mise à jour
+/// (« Réessayer »).
+pub(crate) fn create(
+    shell: WeakEntity<Shell>,
+    conn: Arc<Connection>,
+    from: String,
+    req: v1::WorkspaceCreate,
+    activate: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Task<Result<(), ClientError>> {
+    let handle = window.window_handle();
+    window.spawn(cx, async move |cx| {
+        let op_id = {
+            let conn = conn.clone();
+            call(cx, async move { conn.workspace_create(req).await }).await?
+        };
+        let then = finish(shell.clone(), conn, handle, from, activate);
+        shell
+            .update(cx, |s, cx| {
+                s.projects.update(cx, |m, cx| m.claim(&op_id, then, cx))
+            })
+            .ok();
+        Ok(())
     })
 }
 
 /// Issue d'une création lancée ici : ses avertissements en toast ; espace affiché si `activate` et
-/// que l'utilisateur est resté sur `from` (instantané relu d'abord : l'espace doit y être).
+/// que l'utilisateur est resté sur `from` (instantané relu d'abord : l'espace doit y être). Sous un
+/// dialogue ouvert depuis, le clavier reste au dialogue.
 pub(crate) fn finish(
     shell: WeakEntity<Shell>,
     conn: Arc<Connection>,
@@ -297,7 +304,8 @@ pub(crate) fn finish(
                             s.projects.update(cx, |m, cx| m.take_snapshot(snapshot, cx));
                         }
                         if s.current_space(cx) == from {
-                            s.activate_workspace(&result.workspace_id, true, window, cx);
+                            let focus = !window.has_active_dialog(cx);
+                            s.activate_workspace(&result.workspace_id, focus, window, cx);
                         }
                     })
                 })
@@ -318,9 +326,11 @@ pub(crate) fn show(
     let view = cx.new(|cx| NewWorkspace::new(init, conn, launch, window, cx));
     #[cfg(test)]
     tests::OPEN.with(|c| *c.borrow_mut() = Some(view.clone()));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let opened = view.clone();
+    let id = window.open_dialog(cx, move |dialog, _, cx| {
         let busy = view.read(cx).busy;
-        let submit = view.clone();
+        let footer = view.read(cx).keys[1].clone();
+        let (submit, cancel, closed) = (view.clone(), view.clone(), view.clone());
         dialog
             .title("Nouvel espace")
             .keyboard(true)
@@ -328,26 +338,34 @@ pub(crate) fn show(
             .child(view.clone())
             // Entrée seule ne crée pas (un champ de recherche la reçoit aussi) : ⌘Entrée crée.
             .on_ok(|_, _, _| false)
+            .on_close(move |_, _, cx| closed.update(cx, |v, _| v.closed = true))
             .footer(
-                DialogFooter::new()
-                    .child(
-                        Button::new("new-workspace-cancel")
-                            .label("Annuler")
-                            .debug_selector(|| "new-workspace-cancel".into())
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("new-workspace-create")
-                            .label("Créer")
-                            .primary()
-                            .loading(busy)
-                            .debug_selector(|| "new-workspace-create".into())
-                            .on_click(move |_, window, cx| {
-                                submit.update(cx, |v, cx| v.submit(window, cx))
-                            }),
-                    ),
+                div().track_focus(&footer).child(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("new-workspace-cancel")
+                                .label("Annuler")
+                                .debug_selector(|| "new-workspace-cancel".into())
+                                .on_click(move |_, window, cx| {
+                                    // `close_dialog` n'appelle pas `on_close`.
+                                    cancel.update(cx, |v, _| v.closed = true);
+                                    window.close_dialog(cx)
+                                }),
+                        )
+                        .child(
+                            Button::new("new-workspace-create")
+                                .label("Créer")
+                                .primary()
+                                .loading(busy)
+                                .debug_selector(|| "new-workspace-create".into())
+                                .on_click(move |_, window, cx| {
+                                    submit.update(cx, |v, cx| v.submit(window, cx))
+                                }),
+                        ),
+                ),
             )
     });
+    opened.update(cx, |v, _| v.dialog = Some(id));
 }
 
 /// Bouton « + » de l'en-tête « PROJETS » (C28 : un appel depuis la vue).
@@ -379,6 +397,9 @@ pub(crate) struct NewWorkspace {
     project: ChoiceSelect,
     parent: ChoiceSelect,
     pub(crate) preview: v1::CreatePreview,
+    /// Nom proposé par le dernier aperçu sans nom tapé : montré en indice et envoyé tel quel, le nom
+    /// montré est donc le nom créé. Vide : au démon d'en tirer un.
+    proposed: String,
     pub(crate) tab: Tab,
     form: Form,
     pub(crate) name: Entity<InputState>,
@@ -396,11 +417,21 @@ pub(crate) struct NewWorkspace {
     /// Le démon a répondu `setup_decision_required` : le setup ne peut que sauter.
     decision_required: bool,
     pub(crate) create_more: bool,
+    /// Refus de la création, ou de la recherche de références.
     pub(crate) error: Option<String>,
+    /// Refus du dernier aperçu : part avec le suivant.
+    preview_error: Option<String>,
     busy: bool,
+    /// Ce dialogue : un autre peut être posé dessus quand la réponse arrive.
+    dialog: Option<DialogId>,
+    /// Dialogue fermé, la création peut-être encore en route.
+    closed: bool,
     /// Erreur de fichier déjà dite par un toast (C27).
     told: String,
-    focus_name: bool,
+    /// Prochaine image : focus au champ de l'onglet montré (absent de l'arbre avant elle).
+    focus_field: bool,
+    /// Contenu et pied du dialogue, pour savoir si le focus y est.
+    keys: [FocusHandle; 2],
     reload: Task<()>,
     search: Task<()>,
     _subs: Vec<Subscription>,
@@ -465,6 +496,25 @@ impl NewWorkspace {
                 }),
             );
         }
+        // ⌘Entrée dans tout le dialogue. Pas une liaison de touches : gpui-kit la prend déjà pour ses
+        // champs et ses listes, et rien ne la reçoit quand le focus est au conteneur du dialogue.
+        let this = cx.weak_entity();
+        subs.push(cx.intercept_keystrokes(move |e, window, cx| {
+            let pressed =
+                e.keystroke.key == "enter" && e.keystroke.modifiers == Modifiers::secondary_key(cx);
+            // Liste ouverte : elle choisit l'entrée surlignée.
+            if !pressed || e.context_stack.iter().any(|c| c.contains("List")) {
+                return;
+            }
+            this.update(cx, |v, cx| {
+                if v.has_focus(window, cx) {
+                    cx.stop_propagation();
+                    v.submit(window, cx);
+                }
+            })
+            .ok();
+        }));
+        let keys = [cx.focus_handle(), cx.focus_handle()];
         let mut view = Self {
             conn,
             launch,
@@ -473,6 +523,7 @@ impl NewWorkspace {
             project,
             parent,
             preview: v1::CreatePreview::default(),
+            proposed: String::new(),
             tab: Tab::Name,
             form: Form::default(),
             name,
@@ -488,24 +539,42 @@ impl NewWorkspace {
             decision_required: false,
             create_more: false,
             error: None,
+            preview_error: None,
             busy: false,
+            dialog: None,
+            closed: false,
             told: String::new(),
-            focus_name: true,
+            focus_field: true,
+            keys,
             reload: Task::ready(()),
             search: Task::ready(()),
             _subs: subs,
         };
-        view.set_preview(init.preview, window, cx);
+        match init.preview {
+            Ok(preview) => view.set_preview(preview, window, cx),
+            Err(e) => view.preview_error = Some(e),
+        }
         view
     }
 
-    /// Requête que « Créer » envoie, d'après le formulaire (pure).
+    /// Le focus est dans ce dialogue (contenu, pied, ou conteneur), pas dans un autre posé dessus.
+    fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        window.focused(cx).is_some_and(|f| {
+            f.contains(&self.keys[0], window) || self.keys.iter().any(|k| k.contains(&f, window))
+        })
+    }
+
+    /// Requête que « Créer » envoie, d'après le formulaire (pure) ; « Nom » vide : le nom proposé.
     pub fn request(&self) -> v1::WorkspaceCreate {
         let f = &self.form;
         let existing = self.tab == Tab::Branch;
+        let name = match f.name.trim() {
+            "" => &self.proposed,
+            name => name,
+        };
         v1::WorkspaceCreate {
             project_id: self.project_id.clone(),
-            name: f.name.trim().into(),
+            name: name.into(),
             branch: if existing { &f.existing } else { &f.branch }.trim().into(),
             existing_branch: existing,
             base_ref: if existing { "" } else { f.base.trim() }.into(),
@@ -516,29 +585,33 @@ impl NewWorkspace {
         }
     }
 
-    /// Le setup du projet : aucun → la politique (`""`) ; non approuvé → sauté (la tâche 11
-    /// demandera l'approbation) ; sinon la case.
+    /// Non approuvé, ou refusé par le démon → sauté (la tâche 11 demandera l'approbation) ; aucun
+    /// setup connu → la politique du projet (`""`) ; sinon la case.
     fn setup_choice(&self) -> &'static str {
+        if self.untrusted() {
+            return "skip";
+        }
         match &self.preview.setup {
             Some(s) if !s.source.is_empty() => {
-                if self.untrusted() || !self.run_setup {
-                    "skip"
-                } else {
+                if self.run_setup {
                     "run"
+                } else {
+                    "skip"
                 }
             }
             _ => "",
         }
     }
 
-    /// Script de setup du fichier du dépôt pas encore approuvé.
+    /// Script de setup du fichier du dépôt pas encore approuvé. Un script local n'a pas à l'être
+    /// (§5.8), même à côté d'un fichier (ignoré ou invalide).
     pub(crate) fn untrusted(&self) -> bool {
         self.decision_required
             || self
                 .preview
                 .setup
                 .as_ref()
-                .is_some_and(|s| !s.file.is_empty() && !s.trusted)
+                .is_some_and(|s| matches!(s.source.as_str(), "file" | "both") && !s.trusted)
     }
 
     fn input(&self, field: Field) -> &Entity<InputState> {
@@ -561,8 +634,7 @@ impl NewWorkspace {
         }
     }
 
-    /// ⌘Entrée crée ; une frappe relit l'aperçu (et, dans un champ de référence, la recherche)
-    /// après `DEBOUNCE`.
+    /// Une frappe relit l'aperçu (et, dans un champ de référence, la recherche) après `DEBOUNCE`.
     fn on_input(
         &mut self,
         field: Field,
@@ -571,33 +643,49 @@ impl NewWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match e {
-            InputEvent::PressEnter {
-                secondary: true, ..
-            } => self.submit(window, cx),
-            InputEvent::Change => {
-                let value = input.read(cx).value().to_string();
-                // Posée par nous (`pick`, « Créer d'autres ») : rien à relire.
-                if *self.value_mut(field) == value {
-                    return;
-                }
-                *self.value_mut(field) = value.clone();
-                self.error = None;
-                if matches!(field, Field::Existing | Field::Base) {
-                    self.searching = Some(field);
-                    self.find_refs(value, window, cx);
-                }
-                if field != Field::Note {
-                    self.reload(true, window, cx);
-                }
-                cx.notify();
-            }
-            _ => {}
+        if !matches!(e, InputEvent::Change) {
+            return;
         }
+        let value = input.read(cx).value().to_string();
+        // Posée par nous (`pick`, « Créer d'autres ») : rien à relire.
+        if *self.value_mut(field) == value {
+            return;
+        }
+        *self.value_mut(field) = value.clone();
+        self.clear_errors();
+        if matches!(field, Field::Existing | Field::Base) {
+            self.searching = Some(field);
+            self.find_refs(value, window, cx);
+        } else {
+            self.end_search();
+        }
+        if field != Field::Note {
+            self.reload(true, window, cx);
+        }
+        cx.notify();
     }
 
-    /// Autre projet : aperçu relu de suite, parent et recherche remis à zéro, case du setup
-    /// reprise de sa politique.
+    fn clear_errors(&mut self) {
+        self.error = None;
+        self.preview_error = None;
+    }
+
+    /// Liste de références fermée ; une recherche en route est abandonnée.
+    fn end_search(&mut self) {
+        self.search = Task::ready(());
+        self.searching = None;
+        self.refs.clear();
+    }
+
+    /// Vide `field` et sa copie.
+    fn clear(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
+        self.value_mut(field).clear();
+        let input = self.input(field).clone();
+        input.update(cx, |i, cx| i.set_value("", window, cx));
+    }
+
+    /// Autre projet : rien du précédent ne reste (aperçu, nom proposé, parent, recherche, erreurs),
+    /// et l'aperçu est relu de suite ; la case du setup reprendra sa politique.
     fn choose_project(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if id == self.project_id {
             return;
@@ -609,10 +697,13 @@ impl NewWorkspace {
             s.set_items(items, window, cx);
             s.set_selected_index(Some(IndexPath::default()), window, cx);
         });
-        self.refs.clear();
-        self.searching = None;
+        self.end_search();
+        self.clear_errors();
         self.decision_required = false;
         self.reset_setup = true;
+        self.proposed.clear();
+        self.preview = Default::default();
+        self.show_hints(window, cx);
         self.reload(false, window, cx);
         cx.notify();
     }
@@ -641,7 +732,7 @@ impl NewWorkspace {
                 Ok(p) if v.project_id == project => v.set_preview(p, window, cx),
                 Ok(_) => {}
                 Err(e) => {
-                    v.error = Some(error_text(&e));
+                    v.preview_error = Some(error_text(&e));
                     cx.notify();
                 }
             })
@@ -680,18 +771,15 @@ impl NewWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let base = match preview.base_ref.as_str() {
-            "" => String::new(),
-            b => format!("{b} (par défaut)"),
-        };
-        for (input, hint) in [
-            (&self.name, preview.name.clone()),
-            (&self.branch, preview.branch.clone()),
-            (&self.base, base),
-        ] {
-            input.update(cx, |i, cx| i.set_placeholder(hint, window, cx));
+        // Un nom tapé revient tel quel : le nom proposé, lui, attend que le champ soit vidé.
+        if self.form.name.trim().is_empty() {
+            self.proposed = preview.name.clone();
         }
         let setup = preview.setup.clone().unwrap_or_default();
+        // Setup connu : sa confiance et sa politique disent mieux qu'un refus d'avant l'aperçu.
+        if !setup.source.is_empty() {
+            self.decision_required = false;
+        }
         if std::mem::take(&mut self.reset_setup) {
             self.run_setup = setup.policy != "skip-by-default";
         }
@@ -706,35 +794,57 @@ impl NewWorkspace {
             );
         }
         self.preview = preview;
+        self.preview_error = None;
+        self.show_hints(window, cx);
         cx.notify();
+    }
+
+    /// Indices des champs vides : nom proposé, branche et base de l'aperçu.
+    fn show_hints(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let base = match self.preview.base_ref.as_str() {
+            "" => String::new(),
+            b => format!("{b} (par défaut)"),
+        };
+        for (input, hint) in [
+            (&self.name, self.proposed.clone()),
+            (&self.branch, self.preview.branch.clone()),
+            (&self.base, base),
+        ] {
+            input.update(cx, |i, cx| i.set_placeholder(hint, window, cx));
+        }
     }
 
     /// Référence choisie dans la liste : elle remplit le champ qui l'a cherchée.
     fn pick(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(field) = self.searching.take() else {
+        let Some(field) = self.searching else {
             return;
         };
         *self.value_mut(field) = name.clone();
         let input = self.input(field).clone();
         input.update(cx, |i, cx| i.set_value(name, window, cx));
-        self.refs.clear();
+        self.end_search();
+        self.clear_errors();
         self.reload(false, window, cx);
         cx.notify();
     }
 
+    /// Autre onglet : son champ prend le focus, celui de l'ancien quitte l'arbre.
     fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
-            self.searching = None;
+            self.focus_field = true;
+            self.end_search();
+            self.clear_errors();
             self.reload(false, window, cx);
             cx.notify();
         }
     }
 
     /// Envoie la requête ; lancée : dialogue fermé, ou, « Créer d'autres » cochée, gardé ouvert,
-    /// nom vidé. Refusée : l'erreur sous les champs.
+    /// nom et branches vidés. Refusée : l'erreur sous les champs, ou en toast si le dialogue a été
+    /// fermé entre-temps.
     pub(crate) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.closed {
             return;
         }
         self.busy = true;
@@ -744,31 +854,56 @@ impl NewWorkspace {
         let sent = (self.launch)(self.request(), !self.create_more, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let sent = sent.await;
-            this.update_in(cx, |v, window, cx| {
-                v.busy = false;
-                match sent {
-                    Ok(()) if v.create_more => {
-                        v.form.name.clear();
-                        v.name.update(cx, |i, cx| {
-                            i.set_value("", window, cx);
-                            i.focus(window, cx);
-                        });
-                        v.reload(false, window, cx);
-                    }
-                    Ok(()) => window.close_dialog(cx),
-                    Err(e) => {
-                        if matches!(&e, ClientError::Daemon(d) if d.code == "setup_decision_required")
-                        {
-                            v.decision_required = true;
-                        }
-                        v.error = Some(error_text(&e));
-                    }
+            let refused = sent.as_ref().err().map(error_text);
+            let open = this.update_in(cx, |v, window, cx| {
+                if !v.closed {
+                    v.answered(sent, window, cx);
                 }
-                cx.notify();
-            })
-            .ok();
+                !v.closed
+            });
+            if let (false, Some(text)) = (open.unwrap_or(false), refused) {
+                cx.update(|_, cx| {
+                    show_toast(Notification::error(text).title("Espace non créé"), cx)
+                })
+                .ok();
+            }
         })
         .detach();
+    }
+
+    /// Réponse du démon, dialogue encore ouvert.
+    fn answered(
+        &mut self,
+        sent: Result<(), ClientError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = false;
+        match sent {
+            Ok(()) if self.create_more => {
+                for field in [Field::Name, Field::Existing, Field::Branch] {
+                    self.clear(field, window, cx);
+                }
+                self.end_search();
+                self.proposed.clear();
+                self.show_hints(window, cx);
+                self.focus_field = true;
+                self.reload(false, window, cx);
+            }
+            Ok(()) => {
+                self.closed = true;
+                if let Some(id) = self.dialog {
+                    window.close_dialog_by_id(id, cx);
+                }
+            }
+            Err(e) => {
+                if matches!(&e, ClientError::Daemon(d) if d.code == "setup_decision_required") {
+                    self.decision_required = true;
+                }
+                self.error = Some(error_text(&e));
+            }
+        }
+        cx.notify();
     }
 
     fn results(&self, field: Field, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -827,8 +962,12 @@ fn file_error(setup: &v1::SetupInfo) -> String {
 
 impl Render for NewWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.focus_name) {
-            self.name.update(cx, |i, cx| i.focus(window, cx));
+        if std::mem::take(&mut self.focus_field) {
+            let field = match self.tab {
+                Tab::Name => &self.name,
+                Tab::Branch => &self.existing,
+            };
+            field.update(cx, |i, cx| i.focus(window, cx));
         }
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
@@ -848,30 +987,40 @@ impl Render for NewWorkspace {
         let branch_tab = tab("new-workspace-tab-branch", "Branche", Tab::Branch, cx);
         let base_results = self.results(Field::Base, cx);
         let branch_results = self.results(Field::Existing, cx);
-        let advanced = self.advanced.then(|| {
-            let setup_row = if setup.source.is_empty() {
-                None
-            } else if self.untrusted() {
-                Some(
-                    div()
-                        .debug_selector(|| "new-workspace-untrusted".into())
-                        .text_sm()
-                        .text_color(muted)
-                        .child("Script de setup non approuvé")
-                        .into_any_element(),
-                )
-            } else {
-                Some(
+        let setup_row = if self.untrusted() {
+            Some(
+                div()
+                    .debug_selector(|| "new-workspace-untrusted".into())
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Script de setup non approuvé"),
+            )
+        } else if setup.source.is_empty() {
+            None
+        } else {
+            Some(
+                div().debug_selector(|| "new-workspace-setup".into()).child(
                     Checkbox::new("new-workspace-setup")
                         .label("Lancer le setup")
                         .checked(self.run_setup)
                         .on_click(cx.listener(|v, checked: &bool, _, cx| {
                             v.run_setup = *checked;
                             cx.notify();
-                        }))
-                        .into_any_element(),
-                )
-            };
+                        })),
+                ),
+            )
+        };
+        // Script non approuvé, ou politique qui demande : jamais caché sous « Avancé ».
+        let (told, setup_row) = if self.untrusted() || setup.policy == "ask" {
+            (setup_row, None)
+        } else {
+            (None, setup_row)
+        };
+        // Texte à moitié tapé : pas d'erreur sous la liste où choisir.
+        let listed = self.searching.is_some() && !self.refs.is_empty();
+        let preview_error = self.preview_error.clone().filter(|_| !listed);
+        let error = self.error.clone().or(preview_error);
+        let advanced = self.advanced.then(|| {
             v_flex()
                 .gap_2()
                 .when(by_name, |c| {
@@ -887,6 +1036,7 @@ impl Render for NewWorkspace {
         // Contexte à lui (C7) : les touches de la barre ne visent jamais ces champs.
         v_flex()
             .key_context("ProjectDialog")
+            .track_focus(&self.keys[0])
             .gap_2()
             .child(label("Projet"))
             .child(
@@ -905,6 +1055,7 @@ impl Render for NewWorkspace {
                 c.child(Input::new(&self.existing).aria_label("Branche"))
                     .children(branch_results)
             })
+            .children(told)
             .child(
                 Button::new("new-workspace-advanced")
                     .label(if self.advanced {
@@ -930,7 +1081,7 @@ impl Render for NewWorkspace {
                         .child(file_error(&setup)),
                 )
             })
-            .children(self.error.clone().map(|error| {
+            .children(error.map(|error| {
                 div()
                     .debug_selector(|| "new-workspace-error".into())
                     .text_sm()
@@ -961,10 +1112,14 @@ impl Render for NewWorkspace {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::RefCell;
+    use std::sync::Mutex;
 
-    use gpui::{Focusable as _, Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Focusable as _, TestAppContext, VisualTestContext};
+    use nyris_protocol::v1::request::Method;
+    use nyris_protocol::v1::response::Result as Reply;
 
     use super::*;
+    use crate::sidebar::pending;
 
     thread_local! {
         /// Dernier dialogue « Nouvel espace » ouvert.
@@ -1001,13 +1156,42 @@ pub(crate) mod tests {
             noted.borrow_mut().push((req, activate));
             Task::ready(Ok(()))
         });
+        (opened_with(cx, preview, launch), sent)
+    }
+
+    /// `opened`, dont la création est `launch`.
+    fn opened_with(
+        cx: &mut VisualTestContext,
+        preview: v1::CreatePreview,
+        launch: Launch,
+    ) -> Entity<NewWorkspace> {
         cx.update(|window, cx| {
-            let init = Init::new(&plan::fixture(), "p-orca", preview);
+            let init = Init::new(&plan::fixture(), "p-orca", Ok(preview));
             show(init, None, launch, window, cx);
         });
         frame(cx);
-        let view = OPEN.with(|c| c.borrow().clone()).expect("dialogue");
-        (view, sent)
+        OPEN.with(|c| c.borrow().clone()).expect("dialogue")
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let b = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(b.center(), Modifiers::none());
+        frame(cx);
+    }
+
+    /// Frappes dans `input`, focalisé d'abord : les champs ne relisent que les frappes.
+    fn type_in(cx: &mut VisualTestContext, input: &Entity<InputState>, keys: &str) {
+        cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
+        cx.simulate_keystrokes(keys);
+        frame(cx);
+    }
+
+    fn create_more(cx: &mut VisualTestContext, view: &Entity<NewWorkspace>) {
+        view.update(cx, |v, cx| {
+            v.create_more = true;
+            cx.notify();
+        });
+        frame(cx);
     }
 
     fn frame(cx: &mut VisualTestContext) {
@@ -1040,7 +1224,7 @@ pub(crate) mod tests {
         // n'en a pas).
         assert_eq!(default_project(&snap, "").as_deref(), Some("p-api"));
         assert_eq!(default_project(&snap, "notes").as_deref(), Some("p-api"));
-        let names: Vec<_> = Init::new(&snap, "", Default::default())
+        let names: Vec<_> = Init::new(&snap, "", Ok(Default::default()))
             .projects
             .into_iter()
             .map(|c| c.name)
@@ -1112,24 +1296,13 @@ pub(crate) mod tests {
     fn branch_tab_and_advanced(cx: &mut TestAppContext) {
         let cx = window(cx);
         let (view, _) = opened(cx, preview());
-        let click = |cx: &mut VisualTestContext, selector: &'static str| {
-            let b = cx.debug_bounds(selector).expect(selector);
-            cx.simulate_click(b.center(), Modifiers::none());
-            frame(cx);
-        };
         click(cx, "new-workspace-advanced");
-        // Les champs ne relisent que les frappes : on tape.
-        let type_in = |cx: &mut VisualTestContext, input: Entity<InputState>, keys: &str| {
-            cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
-            cx.simulate_keystrokes(keys);
-            frame(cx);
-        };
         let note = view.read_with(cx, |v, _| v.note.clone());
-        type_in(cx, note, "space r e v o i r space");
+        type_in(cx, &note, "space r e v o i r space");
         view.update(cx, |v, _| v.run_setup = false);
         click(cx, "new-workspace-tab-branch");
         let existing = view.read_with(cx, |v, _| v.existing.clone());
-        type_in(cx, existing, "f e a t / x");
+        type_in(cx, &existing, "f e a t / x");
         let req = view.read_with(cx, |v, _| v.request());
         assert_eq!(req.branch, "feat/x");
         assert!(req.existing_branch);
@@ -1139,7 +1312,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// Script du fichier non approuvé : le message, et « Créer » sans setup (tâche 11 : invite).
+    /// Script du fichier non approuvé : le message, « Avancé » replié ou non, et « Créer » sans setup
+    /// (tâche 11 : invite).
     #[gpui::test]
     fn untrusted_setup_creates_without_it(cx: &mut TestAppContext) {
         let cx = window(cx);
@@ -1152,10 +1326,10 @@ pub(crate) mod tests {
             ..Default::default()
         });
         let (view, _) = opened(cx, p);
-        let b = cx.debug_bounds("new-workspace-advanced").unwrap();
-        cx.simulate_click(b.center(), Modifiers::none());
-        frame(cx);
-        assert!(cx.debug_bounds("new-workspace-untrusted").is_some());
+        assert!(
+            cx.debug_bounds("new-workspace-untrusted").is_some(),
+            "dit sans ouvrir « Avancé »"
+        );
         assert_eq!(view.read_with(cx, |v, _| v.request().setup), "skip");
     }
 
@@ -1202,38 +1376,119 @@ pub(crate) mod tests {
         nyris_protocol::CAP_WORKTREE,
     ];
 
-    /// Faux démon qui annonce `caps` : aperçu `preview()`, instantané de la tâche 2 (révision 7), une
-    /// référence ;
-    /// le reste : `Ok`.
+    /// Requêtes reçues par le faux démon, dans l'ordre.
+    type Asked = Arc<Mutex<Vec<Method>>>;
+
+    /// Faux démon qui annonce `caps` : aperçu `preview()`, instantané de la tâche 2 (révision 7),
+    /// une référence ; le reste : `Ok`.
     fn fake(cx: &mut TestAppContext, caps: &[&str]) -> (Arc<Connection>, tempfile::TempDir) {
-        use nyris_protocol::v1::{request::Method, response};
+        let (conn, dir, _) = fake_with(cx, caps, |_| None);
+        (conn, dir)
+    }
+
+    /// `fake`, dont `special` impose des réponses ; rend aussi les requêtes reçues.
+    fn fake_with(
+        cx: &mut TestAppContext,
+        caps: &[&str],
+        special: impl Fn(&Method) -> Option<Reply> + Send + 'static,
+    ) -> (Arc<Connection>, tempfile::TempDir, Asked) {
         cx.update(crate::gpui_tokio::init);
         let dir = tempfile::tempdir().unwrap();
         let paths = nyris_runtime::Paths::from_home(dir.path().join("home")).unwrap();
-        let answer = |method: Option<&Method>| match method {
-            Some(Method::WorkspaceCreatePreview(_)) => response::Result::CreatePreview(preview()),
-            // Révision 7 : relu après la fin d'une création (`finish`).
-            Some(Method::ProjectList(_)) => {
-                response::Result::ProjectSnapshot(v1::ProjectSnapshot {
+        let asked = Asked::default();
+        let noted = asked.clone();
+        let answer = move |method: Option<&Method>| {
+            let Some(method) = method else {
+                return Reply::Ok(v1::Empty {});
+            };
+            noted.lock().unwrap().push(method.clone());
+            special(method).unwrap_or_else(|| match method {
+                Method::WorkspaceCreatePreview(_) => Reply::CreatePreview(preview()),
+                // Révision 7 : relu après la fin d'une création (`finish`).
+                Method::ProjectList(_) => Reply::ProjectSnapshot(v1::ProjectSnapshot {
                     revision: 7,
                     ..plan::fixture()
-                })
-            }
-            Some(Method::RefSearch(_)) => response::Result::RefList(v1::RefList {
-                refs: vec![v1::Ref {
-                    name: "origin/main".into(),
-                    remote: true,
-                    is_default: true,
-                }],
-            }),
-            _ => response::Result::Ok(v1::Empty {}),
+                }),
+                Method::RefSearch(_) => Reply::RefList(v1::RefList {
+                    refs: vec![v1::Ref {
+                        name: "origin/main".into(),
+                        remote: true,
+                        is_default: true,
+                    }],
+                }),
+                _ => Reply::Ok(v1::Empty {}),
+            })
         };
         let conn = cx
             .update(|cx| crate::gpui_tokio::Tokio::handle(cx))
             .block_on(crate::workspace::close_tests::fake_daemon_answering(
                 paths, caps, answer,
             ));
-        (Arc::new(conn), dir)
+        (Arc::new(conn), dir, asked)
+    }
+
+    fn refusal(code: &str) -> v1::Error {
+        v1::Error {
+            code: code.into(),
+            message: "english".into(),
+        }
+    }
+
+    /// Aperçus demandés au faux démon.
+    fn previews(asked: &Asked) -> Vec<v1::WorkspaceCreatePreview> {
+        let asked = asked.lock().unwrap();
+        let preview = |m: &Method| match m {
+            Method::WorkspaceCreatePreview(p) => Some(p.clone()),
+            _ => None,
+        };
+        asked.iter().filter_map(preview).collect()
+    }
+
+    /// Créations demandées au faux démon.
+    fn creations(asked: &Asked) -> Vec<v1::WorkspaceCreate> {
+        let asked = asked.lock().unwrap();
+        let create = |m: &Method| match m {
+            Method::WorkspaceCreate(c) => Some(c.clone()),
+            _ => None,
+        };
+        asked.iter().filter_map(create).collect()
+    }
+
+    /// Un aller-retour de plus sur `conn`, dont le faux démon sert les requêtes une à une : ce qui
+    /// était parti avant lui a sa réponse, prise en compte.
+    fn round_trip(cx: &mut VisualTestContext, conn: &Arc<Connection>, asked: &Asked) {
+        frame(cx);
+        let conn = conn.clone();
+        let done = Rc::new(std::cell::Cell::new(false));
+        let seen = done.clone();
+        cx.update(|_, cx| {
+            let ask = call(cx, async move { conn.workspace_delete_check("fin").await });
+            cx.spawn(async move |_| {
+                ask.await.ok();
+                seen.set(true);
+            })
+            .detach()
+        });
+        wait_for(cx, "aller-retour", |_| done.get());
+        asked
+            .lock()
+            .unwrap()
+            .retain(|m| !matches!(m, Method::WorkspaceDeleteCheck(_)));
+    }
+
+    /// Passe le délai de relecture.
+    fn debounce(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(DEBOUNCE);
+        frame(cx);
+    }
+
+    /// ⌘N sur `w2` : le dialogue ouvert.
+    fn open_by_keys(cx: &mut VisualTestContext) -> Entity<NewWorkspace> {
+        OPEN.with(|c| c.borrow_mut().take());
+        cx.simulate_keystrokes(new_keys());
+        wait_for(cx, "dialogue ouvert", dialog_open);
+        frame(cx);
+        OPEN.with(|c| c.borrow().clone()).expect("dialogue")
     }
 
     /// Coquille sur `conn`, instantané de la tâche 2, espace `space` affiché.
@@ -1281,22 +1536,22 @@ pub(crate) mod tests {
     }
 
     /// ⌘N sur `w2` (projet `orca`) : le dialogue s'ouvre sur `orca`, aperçu en indice ; un second
-    /// ⌘N sous le dialogue ne fait rien.
+    /// ⌘N sous le dialogue ne fait rien, pas même une requête.
     #[gpui::test]
     fn cmd_n_opens_dialog_with_current_project(cx: &mut TestAppContext) {
-        let (conn, _dir) = fake(cx, &WORKTREE);
-        let (_shell, cx) = shell_on(cx, conn, "w2");
-        OPEN.with(|c| c.borrow_mut().take());
-        cx.simulate_keystrokes(new_keys());
-        wait_for(cx, "dialogue ouvert", dialog_open);
-        let view = OPEN.with(|c| c.borrow().clone()).expect("dialogue");
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |_| None);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_by_keys(cx);
         view.read_with(cx, |v, _| {
             assert_eq!(v.project_id, "p-orca");
             assert_eq!(v.preview.name, "crabe");
         });
         OPEN.with(|c| c.borrow_mut().take());
         cx.simulate_keystrokes(new_keys());
-        frame(cx);
+        // La touche n'atteint pas la coquille sous un dialogue ; la commande, elle, le peut.
+        shell.update_in(cx, |s, window, cx| new_workspace(s, window, cx));
+        round_trip(cx, &conn, &asked);
+        assert_eq!(previews(&asked).len(), 1, "aucun autre aperçu demandé");
         assert!(
             OPEN.with(|c| c.borrow().is_none()),
             "pas de second dialogue"
@@ -1415,5 +1670,520 @@ pub(crate) mod tests {
         assert_eq!(current(cx), "w2", "parti de `lab` : pas affiché");
         run(cx, "api", "w2");
         wait_for(cx, "espace créé affiché", |cx| current(cx) == "api");
+    }
+
+    // Corrections de la revue de la tâche 10.
+
+    /// ⌘Entrée après un passage à l'onglet « Branche » : son champ a le focus, la frappe y va, et la
+    /// création part.
+    #[gpui::test]
+    fn cmd_enter_after_tab_switch(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (_, sent) = opened(cx, preview());
+        click(cx, "new-workspace-tab-branch");
+        cx.simulate_keystrokes("f e a t");
+        cx.simulate_keystrokes(submit_keys());
+        frame(cx);
+        let sent = sent.borrow();
+        assert_eq!(sent.len(), 1, "envoyée");
+        assert_eq!(sent[0].0.branch, "feat");
+    }
+
+    /// ⌘Entrée vaut pour tout le dialogue : liste « Projet » focalisée, ou clic à côté des boutons.
+    /// Liste ouverte, elle choisit d'abord l'entrée surlignée.
+    #[gpui::test]
+    fn cmd_enter_outside_text_fields(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (view, sent) = opened(cx, preview());
+        create_more(cx, &view);
+        let project = view.read_with(cx, |v, _| v.project.clone());
+        cx.update(|window, cx| project.update(cx, |p, cx| p.focus(window, cx)));
+        frame(cx);
+        cx.simulate_keystrokes(submit_keys());
+        frame(cx);
+        assert_eq!(sent.borrow().len(), 1, "liste focalisée");
+
+        let b = cx.debug_bounds("new-workspace-cancel").unwrap();
+        let beside = gpui::point(b.left() - px(80.), b.center().y);
+        cx.simulate_click(beside, Modifiers::none());
+        frame(cx);
+        assert!(dialog_open(cx));
+        cx.simulate_keystrokes(submit_keys());
+        frame(cx);
+        assert_eq!(sent.borrow().len(), 2, "clic dans le vide");
+
+        cx.update(|window, cx| project.update(cx, |p, cx| p.focus(window, cx)));
+        frame(cx);
+        cx.simulate_keystrokes("enter");
+        frame(cx);
+        cx.simulate_keystrokes("up");
+        cx.simulate_keystrokes(submit_keys());
+        frame(cx);
+        assert_eq!(sent.borrow().len(), 2, "liste ouverte : un choix");
+        let chosen = view.read_with(cx, |v, _| v.project_id.clone());
+        assert_ne!(chosen, "p-orca", "autre projet choisi");
+        cx.simulate_keystrokes(submit_keys());
+        frame(cx);
+        assert_eq!(sent.borrow().len(), 3, "projet choisi");
+        assert_eq!(sent.borrow()[2].0.project_id, chosen);
+    }
+
+    /// « Créer d'autres » : la branche, existante ou explicite, est vidée comme le nom, et le champ
+    /// de l'onglet montré reprend le focus.
+    #[gpui::test]
+    fn create_more_clears_branches(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (view, sent) = opened(cx, preview());
+        create_more(cx, &view);
+        click(cx, "new-workspace-advanced");
+        let branch = view.read_with(cx, |v, _| v.branch.clone());
+        type_in(cx, &branch, "f i x");
+        click(cx, "new-workspace-create");
+        assert_eq!(sent.borrow()[0].0.branch, "fix");
+        assert_eq!(view.read_with(cx, |v, _| v.request().branch), "");
+        assert_eq!(branch.read_with(cx, |i, _| i.value().to_string()), "");
+
+        click(cx, "new-workspace-tab-branch");
+        let existing = view.read_with(cx, |v, _| v.existing.clone());
+        type_in(cx, &existing, "a");
+        click(cx, "new-workspace-create");
+        assert_eq!(sent.borrow()[1].0.branch, "a");
+        cx.simulate_keystrokes("b");
+        frame(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.request().branch), "b");
+    }
+
+    /// Politique `ask` : la case est montrée sans ouvrir « Avancé » ; sinon elle y reste.
+    #[gpui::test]
+    fn ask_policy_shows_the_choice(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (view, _) = opened(cx, preview());
+        assert!(cx.debug_bounds("new-workspace-setup").is_none(), "repliée");
+        let mut ask = preview();
+        ask.setup.as_mut().unwrap().policy = "ask".into();
+        view.update_in(cx, |v, window, cx| v.set_preview(ask, window, cx));
+        frame(cx);
+        assert!(cx.debug_bounds("new-workspace-setup").is_some());
+    }
+
+    /// Script local et `orca.yaml` invalide : le fichier est ignoré, le script local se passe de
+    /// confiance (§5.8) et se lance.
+    #[gpui::test]
+    fn local_setup_needs_no_trust(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let mut p = preview();
+        let setup = p.setup.as_mut().unwrap();
+        setup.file = "orca.yaml".into();
+        setup.file_error = "ligne 3 : tabulation".into();
+        setup.trusted = false;
+        let (view, _) = opened(cx, p);
+        assert_eq!(view.read_with(cx, |v, _| v.request().setup), "run");
+        assert!(cx.debug_bounds("new-workspace-untrusted").is_none());
+    }
+
+    /// Autre projet : rien de l'aperçu du précédent ne reste, avant même le nouvel aperçu.
+    #[gpui::test]
+    fn project_change_forgets_old_preview(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (view, _) = opened(cx, preview());
+        view.update_in(cx, |v, window, cx| {
+            v.error = Some("ancienne erreur".into());
+            v.choose_project("p-api".into(), window, cx)
+        });
+        frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.request().setup, "", "politique du nouveau projet");
+            assert_eq!(v.request().name, "");
+            assert_eq!(v.preview.path, "");
+        });
+        assert!(cx.debug_bounds("new-workspace-error").is_none());
+    }
+
+    /// Recherche en route au changement de projet : abandonnée, ses références ne reviennent pas.
+    #[gpui::test]
+    fn project_change_drops_ref_search(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |_| None);
+        let (_shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_by_keys(cx);
+        let base = view.read_with(cx, |v, _| v.base.clone());
+        type_in(cx, &base, "m");
+        view.update_in(cx, |v, window, cx| {
+            v.choose_project("p-api".into(), window, cx)
+        });
+        debounce(cx);
+        round_trip(cx, &conn, &asked);
+        let searched = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| matches!(m, Method::RefSearch(_)));
+        assert!(!searched, "recherche de l'ancien projet");
+        assert!(view.read_with(cx, |v, _| v.refs.is_empty()));
+    }
+
+    /// Base à moitié tapée : son refus ne se montre pas sous la liste de résultats, et part quand
+    /// une base valable est choisie. Sans résultat, il se montre, puis part avec l'onglet.
+    #[gpui::test]
+    fn base_error_follows_the_field(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |m| match m {
+            Method::WorkspaceCreatePreview(p)
+                if !p.base_ref.is_empty() && p.base_ref != "origin/main" =>
+            {
+                Some(Reply::Error(refusal("invalid_argument")))
+            }
+            Method::RefSearch(q) if q.query.contains('z') => {
+                Some(Reply::RefList(Default::default()))
+            }
+            _ => None,
+        });
+        let (_shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_by_keys(cx);
+        let base = view.read_with(cx, |v, _| v.base.clone());
+        type_in(cx, &base, "m a i");
+        debounce(cx);
+        let asked_for = |base: &str| previews(&asked).last().unwrap().base_ref == base;
+        let shown = |cx: &mut VisualTestContext| cx.debug_bounds("new-workspace-error").is_some();
+        wait_for(cx, "références", |cx| {
+            asked_for("mai") && cx.debug_bounds("new-workspace-ref-0").is_some()
+        });
+        round_trip(cx, &conn, &asked);
+        assert!(!shown(cx), "pas sous la liste ouverte");
+        click(cx, "new-workspace-ref-0");
+        wait_for(cx, "aperçu relu", |_| asked_for("origin/main"));
+        round_trip(cx, &conn, &asked);
+        assert!(!shown(cx), "base valable");
+
+        type_in(cx, &base, "z");
+        debounce(cx);
+        wait_for(cx, "base introuvable", shown);
+        click(cx, "new-workspace-tab-branch");
+        wait_for(cx, "aperçu relu", |_| asked_for(""));
+        round_trip(cx, &conn, &asked);
+        assert!(!shown(cx), "sans base");
+    }
+
+    /// Fin d'une création sous un dialogue ouvert depuis : l'espace s'affiche, le clavier reste au
+    /// dialogue.
+    #[gpui::test]
+    fn end_of_creation_leaves_focus_to_dialog(cx: &mut TestAppContext) {
+        let (conn, _dir) = fake(cx, &WORKTREE);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let (view, _) = opened(cx, preview());
+        let name = view.read_with(cx, |v, _| v.name.clone());
+        let focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| name.read(cx).focus_handle(cx).is_focused(window))
+        };
+        assert!(focused(cx));
+        // `w2`, déjà affiché : `activate_workspace` ne fait que le focus, tout de suite.
+        let done = v1::OperationDone {
+            op_id: "op".into(),
+            outcome: Some(Outcome::Result(v1::OperationResult {
+                workspace_id: "w2".into(),
+                ..Default::default()
+            })),
+        };
+        cx.update(|window, cx| {
+            let handle = window.window_handle();
+            finish(shell.downgrade(), conn, handle, "w2".into(), true)(done, cx)
+        });
+        wait_for(cx, "instantané relu", |cx| {
+            shell.read_with(cx, |s, cx| {
+                s.projects.read(cx).snapshot().map(|s| s.revision) == Some(7)
+            })
+        });
+        assert!(focused(cx), "focus pris par le terminal");
+    }
+
+    /// Refus `setup_decision_required` alors que l'aperçu ne connaît aucun setup : dit, et le
+    /// « Créer » suivant saute le setup.
+    #[gpui::test]
+    fn refused_setup_is_skipped_next_time(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let noted = sent.clone();
+        let launch: Launch = Rc::new(move |req, _, _, _| {
+            noted.borrow_mut().push(req.setup);
+            Task::ready(Err(ClientError::Daemon(refusal("setup_decision_required"))))
+        });
+        let mut p = preview();
+        p.setup = None;
+        let view = opened_with(cx, p, launch);
+        click(cx, "new-workspace-create");
+        assert!(cx.debug_bounds("new-workspace-untrusted").is_some());
+        click(cx, "new-workspace-create");
+        assert_eq!(*sent.borrow(), ["", "skip"]);
+        // Un aperçu qui connaît le setup (demandé avant d'être lu : autre projet) rend le choix.
+        let mut ask = preview();
+        ask.setup.as_mut().unwrap().policy = "ask".into();
+        view.update_in(cx, |v, window, cx| v.set_preview(ask, window, cx));
+        frame(cx);
+        assert!(cx.debug_bounds("new-workspace-setup").is_some());
+        assert_eq!(view.read_with(cx, |v, _| v.request().setup), "run");
+    }
+
+    /// Issue d'une création, donnée par le test.
+    type Outcomes = Rc<RefCell<Option<async_channel::Sender<Result<(), ClientError>>>>>;
+
+    fn pending_launch() -> (Launch, Outcomes) {
+        let outcome = Outcomes::default();
+        let set = outcome.clone();
+        let launch: Launch = Rc::new(move |_, _, _, cx| {
+            let (tx, rx) = async_channel::bounded(1);
+            *set.borrow_mut() = Some(tx);
+            cx.background_spawn(async move { rx.recv().await.unwrap() })
+        });
+        (launch, outcome)
+    }
+
+    /// Échap pendant l'envoi : un refus se dit en toast.
+    #[gpui::test]
+    fn refusal_after_escape_is_told(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        for close in ["escape", "annuler"] {
+            let (launch, outcome) = pending_launch();
+            opened_with(cx, preview(), launch);
+            let before = toasts(cx);
+            cx.simulate_keystrokes(submit_keys());
+            match close {
+                "escape" => cx.simulate_keystrokes("escape"),
+                _ => click(cx, "new-workspace-cancel"),
+            }
+            frame(cx);
+            assert!(!dialog_open(cx));
+            let tx = outcome.borrow_mut().take().expect("envoyée");
+            tx.try_send(Err(ClientError::Daemon(refusal("branch_exists"))))
+                .unwrap();
+            frame(cx);
+            assert_eq!(toasts(cx), before + 1, "{close} : le refus");
+        }
+    }
+
+    /// Échap pendant l'envoi, autre dialogue ouvert depuis : la création acceptée ne le ferme pas.
+    #[gpui::test]
+    fn success_after_escape_closes_nothing(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (launch, outcome) = pending_launch();
+        // Gardée : la vue survit à la fermeture le temps de sa transition.
+        let _view = opened_with(cx, preview(), launch);
+        cx.simulate_keystrokes(submit_keys());
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        opened(cx, preview());
+        assert!(dialog_open(cx));
+        outcome
+            .borrow_mut()
+            .take()
+            .unwrap()
+            .try_send(Ok(()))
+            .unwrap();
+        frame(cx);
+        assert!(dialog_open(cx), "autre dialogue fermé");
+    }
+
+    /// Autre dialogue posé dessus : ⌘Entrée ne vaut que pour lui, et la création acceptée de celui de
+    /// dessous ne ferme que le sien.
+    #[gpui::test]
+    fn stacked_dialog_keeps_its_keys(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let (launch, outcome) = pending_launch();
+        let below = opened_with(cx, preview(), launch);
+        let (above, sent) = opened(cx, preview());
+        create_more(cx, &above);
+        cx.simulate_keystrokes(submit_keys());
+        frame(cx);
+        assert_eq!(sent.borrow().len(), 1);
+        assert!(outcome.borrow().is_none(), "envoyée par celui de dessous");
+        below.update_in(cx, |v, window, cx| v.submit(window, cx));
+        outcome
+            .borrow_mut()
+            .take()
+            .unwrap()
+            .try_send(Ok(()))
+            .unwrap();
+        frame(cx);
+        cx.simulate_keystrokes(submit_keys());
+        frame(cx);
+        assert_eq!(sent.borrow().len(), 2, "celui de dessus est resté");
+    }
+
+    /// Aperçu refusé à l'ouverture : le dialogue s'ouvre quand même, l'erreur dite ; un autre projet
+    /// se choisit, avec la politique de setup de son premier aperçu.
+    #[gpui::test]
+    fn failed_first_preview_still_opens(cx: &mut TestAppContext) {
+        let (conn, _dir, _) = fake_with(cx, &WORKTREE, |m| match m {
+            Method::WorkspaceCreatePreview(p) if p.project_id == "p-orca" => {
+                Some(Reply::Error(refusal("git_missing")))
+            }
+            Method::WorkspaceCreatePreview(_) => {
+                let mut p = preview();
+                p.setup.as_mut().unwrap().policy = "skip-by-default".into();
+                Some(Reply::CreatePreview(p))
+            }
+            _ => None,
+        });
+        let (_shell, cx) = shell_on(cx, conn, "w2");
+        let view = open_by_keys(cx);
+        assert!(cx.debug_bounds("new-workspace-error").is_some());
+        assert_eq!(toasts(cx), 0);
+        view.update_in(cx, |v, window, cx| {
+            v.choose_project("p-api".into(), window, cx)
+        });
+        wait_for(cx, "aperçu de l'autre projet", |cx| {
+            view.read_with(cx, |v, _| v.preview.name == "crabe")
+        });
+        assert!(cx.debug_bounds("new-workspace-error").is_none());
+        assert_eq!(view.read_with(cx, |v, _| v.request().setup), "skip");
+    }
+
+    /// Le nom proposé est le nom créé : gardé tant que « Nom » est vide, renvoyé au démon à chaque
+    /// aperçu ; un autre projet, ou « Créer d'autres », en demande un neuf.
+    #[gpui::test]
+    fn shown_name_is_the_created_one(cx: &mut TestAppContext) {
+        let drawn = std::sync::atomic::AtomicUsize::new(0);
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, move |m| match m {
+            Method::WorkspaceCreatePreview(p) => {
+                let name = match p.name.as_str() {
+                    "" => {
+                        let n = drawn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        format!("crabe-{n}")
+                    }
+                    name => name.to_owned(),
+                };
+                Some(Reply::CreatePreview(v1::CreatePreview {
+                    name,
+                    ..preview()
+                }))
+            }
+            Method::WorkspaceCreate(_) => Some(Reply::OperationStarted(v1::OperationStarted {
+                op_id: "op-new".into(),
+            })),
+            _ => None,
+        });
+        let (_shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_by_keys(cx);
+        // Nom envoyé, et nom montré en indice.
+        let names = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, cx| {
+                (
+                    v.request().name,
+                    v.name.read(cx).presentation().placeholder().to_string(),
+                )
+            })
+        };
+        let both = |n: &str| (n.to_owned(), n.to_owned());
+        assert_eq!(names(cx), both("crabe-0"));
+        let base = view.read_with(cx, |v, _| v.base.clone());
+        type_in(cx, &base, "m");
+        debounce(cx);
+        wait_for(cx, "aperçu relu", |_| previews(&asked).len() == 2);
+        assert_eq!(previews(&asked)[1].name, "crabe-0");
+        round_trip(cx, &conn, &asked);
+        assert_eq!(names(cx), both("crabe-0"));
+        // Un nom tapé puis effacé : le nom proposé revient, pas le nom tapé.
+        let name = view.read_with(cx, |v, _| v.name.clone());
+        type_in(cx, &name, "a");
+        debounce(cx);
+        wait_for(cx, "aperçu du nom tapé", |cx| {
+            view.read_with(cx, |v, _| v.preview.name == "a")
+        });
+        assert_eq!(names(cx).0, "a");
+        type_in(cx, &name, "backspace");
+        assert_eq!(names(cx), both("crabe-0"));
+        view.update_in(cx, |v, window, cx| {
+            v.choose_project("p-api".into(), window, cx)
+        });
+        assert_eq!(names(cx), both(""), "pas encore de nom");
+        wait_for(cx, "nom neuf", |cx| names(cx) == both("crabe-1"));
+        create_more(cx, &view);
+        cx.simulate_keystrokes(submit_keys());
+        wait_for(cx, "nom suivant", |cx| names(cx) == both("crabe-2"));
+        assert_eq!(creations(&asked)[0].name, "crabe-1");
+    }
+
+    /// Création par le dialogue, de bout en bout sur le faux démon : réponse, réclamation, fin
+    /// (l'espace s'affiche). Une création refusée garde le dialogue et ses champs.
+    #[gpui::test]
+    fn creation_round_trip_and_refusal(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |m| match m {
+            Method::WorkspaceCreate(c) if c.name == "pris" => {
+                Some(Reply::Error(refusal("branch_exists")))
+            }
+            Method::WorkspaceCreate(_) => Some(Reply::OperationStarted(v1::OperationStarted {
+                op_id: "op-new".into(),
+            })),
+            _ => None,
+        });
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_by_keys(cx);
+        cx.simulate_keystrokes("p r i s");
+        cx.simulate_keystrokes(submit_keys());
+        wait_for(cx, "refus montré", |cx| {
+            cx.debug_bounds("new-workspace-error").is_some()
+        });
+        assert!(dialog_open(cx));
+        assert_eq!(view.read_with(cx, |v, _| v.request().name), "pris");
+
+        cx.simulate_keystrokes("e");
+        cx.simulate_keystrokes(submit_keys());
+        wait_for(cx, "dialogue fermé", |cx| !dialog_open(cx));
+        let sent: Vec<String> = creations(&asked).into_iter().map(|c| c.name).collect();
+        assert_eq!(sent, ["pris", "prise"]);
+        let current = |cx: &mut VisualTestContext| shell.read_with(cx, |s, cx| s.current_space(cx));
+        assert_eq!(current(cx), "w2", "pas avant la fin");
+        let done = v1::Event {
+            kind: Some(v1::event::Kind::OperationDone(v1::OperationDone {
+                op_id: "op-new".into(),
+                outcome: Some(Outcome::Result(v1::OperationResult {
+                    workspace_id: "api".into(),
+                    ..Default::default()
+                })),
+            })),
+        };
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            m.on_event(&done, cx);
+        });
+        wait_for(cx, "espace créé affiché", |cx| current(cx) == "api");
+    }
+
+    /// Deux clics sur « Réessayer » : une seule création ; relance refusée : on peut réessayer.
+    #[gpui::test]
+    fn retry_twice_creates_once(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |m| match m {
+            Method::WorkspaceCreate(c) if c.name == "pris" => {
+                Some(Reply::Error(refusal("branch_exists")))
+            }
+            Method::WorkspaceCreate(_) => Some(Reply::OperationStarted(v1::OperationStarted {
+                op_id: "op-new".into(),
+            })),
+            _ => None,
+        });
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let retry = |cx: &mut VisualTestContext, name: &str, op: &str| {
+            let req = v1::WorkspaceCreate {
+                name: name.into(),
+                ..Default::default()
+            };
+            let action = pending::PendingAction::Retry(req, op.into());
+            shell.update_in(cx, |s, window, cx| pending::run(s, action, window, cx));
+        };
+        retry(cx, "libre", "op-a");
+        retry(cx, "libre", "op-a");
+        // L'ancienne est fermée une fois la nouvelle acceptée : un troisième clic, sa ligne encore là.
+        wait_for(cx, "ancienne fermée", |_| {
+            let asked = asked.lock().unwrap();
+            asked
+                .iter()
+                .any(|m| matches!(m, Method::OperationCancel(c) if c.op_id == "op-a"))
+        });
+        retry(cx, "libre", "op-a");
+        round_trip(cx, &conn, &asked);
+        assert_eq!(creations(&asked).len(), 1);
+        for n in 1..3 {
+            retry(cx, "pris", "op-b");
+            // Un toast par refus : la relance suivante est permise.
+            wait_for(cx, "refus", |cx| toasts(cx) == n);
+            assert_eq!(creations(&asked).len(), 1 + n, "relancée");
+        }
     }
 }

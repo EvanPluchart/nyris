@@ -101,8 +101,8 @@ struct Paint<'a> {
 }
 
 impl SidebarView {
-    pub fn new(model: Entity<ProjectsModel>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(&model, |v, _, cx| {
+    pub fn new(model: Entity<ProjectsModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let observe = cx.observe_in(&model, window, |v, _, window, cx| {
             let new = v.plan(cx);
             let key = v
                 .selected
@@ -116,7 +116,7 @@ impl SidebarView {
                 .as_ref()
                 .is_some_and(|m| nav::index(&new, &m.key).is_none())
             {
-                v.menu = None;
+                v.close_menu(window, cx);
             }
             if v.editing
                 .as_ref()
@@ -261,8 +261,8 @@ impl SidebarView {
         });
     }
 
-    /// Ouvre le menu de la ligne `key` (carte ou en-tête de projet ; rien sur une autre), ancré
-    /// sous elle, focus sur sa première entrée.
+    /// Ouvre le menu de la ligne `key` (carte, en-tête de projet ou ligne en attente ; rien sur une
+    /// autre), ancré sous elle, focus sur sa première entrée.
     fn open_menu(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
         let items = match (key.strip_prefix("ws:"), m.snapshot()) {
@@ -271,8 +271,11 @@ impl SidebarView {
                 None => return,
             },
             _ if key.starts_with("project:") => menu::project_items(),
-            _ => return,
+            (_, snap) => pending::menu_items(&key, snap),
         };
+        if items.is_empty() {
+            return;
+        }
         self.editing = None;
         self.options = None;
         let plan = self.plan(cx);
@@ -295,13 +298,21 @@ impl SidebarView {
     }
 
     /// Entrée `i` du menu : la commande « Projets » qui la fait, envoyée depuis la liste focalisée
-    /// sur sa ligne (elle vise donc cette ligne).
+    /// sur sa ligne (elle vise donc cette ligne) ; celle d'une ligne en attente, à la coquille.
     fn run_item(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.menu.as_ref().and_then(|m| m.items.get(i).copied()) else {
+        let Some((key, item)) = self
+            .menu
+            .as_ref()
+            .and_then(|m| Some((m.key.clone(), *m.items.get(i)?)))
+        else {
             return;
         };
         self.close_menu(window, cx);
         window.focus(&self.focus_handle, cx);
+        if let MenuItem::Pending(button) = item {
+            let action = pending::menu_action(&key, button, self.model.read(cx).snapshot());
+            return cx.emit(SidebarEvent::Pending(action));
+        }
         window.dispatch_action(item.command(), cx);
     }
 
@@ -2093,18 +2104,16 @@ mod tests {
         assert!(s.activated.borrow().is_empty());
     }
 
-    /// Lignes en attente (J3c) : une création à 40 % dans `api` (« Annuler »), une en échec dans
-    /// `orca` (« Réessayer », « Fermer ») ; les boutons émettent leur action, Entrée sur la ligne ne
-    /// fait rien, ⌘1–9 les sautent.
-    #[gpui::test]
-    fn pending_rows_paint_and_emit(cx: &mut TestAppContext) {
-        let mut s = setup(cx);
-        s.cx.simulate_accessibility_activation();
-        let mut snap = fixture();
-        let retry = v1::WorkspaceCreate {
+    fn retry() -> v1::WorkspaceCreate {
+        v1::WorkspaceCreate {
             project_id: "p-orca".into(),
             ..Default::default()
-        };
+        }
+    }
+
+    /// Instantané de la tâche 2, une création en cours (`a`) et une en échec (`b`).
+    fn with_operations() -> v1::ProjectSnapshot {
+        let mut snap = fixture();
         snap.operations = vec![
             v1::Operation {
                 op_id: "a".into(),
@@ -2124,12 +2133,15 @@ mod tests {
                     code: "branch_exists".into(),
                     message: String::new(),
                 }),
-                retry: Some(retry.clone()),
+                retry: Some(retry()),
                 ..Default::default()
             },
         ];
-        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
-        s.frame();
+        snap
+    }
+
+    /// Actions demandées par les lignes en attente.
+    fn pending_actions(s: &mut S) -> Rc<RefCell<Vec<PendingAction>>> {
         let actions = Rc::new(RefCell::new(Vec::new()));
         let seen = actions.clone();
         let view = s.view.clone();
@@ -2141,6 +2153,21 @@ mod tests {
             })
             .detach()
         });
+        actions
+    }
+
+    /// Lignes en attente (J3c) : une création à 40 % dans `api` (« Annuler »), une en échec dans
+    /// `orca` (« Réessayer », « Fermer ») ; les boutons émettent leur action, Entrée sur la ligne ne
+    /// fait rien, ⌘1–9 les sautent.
+    #[gpui::test]
+    fn pending_rows_paint_and_emit(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_accessibility_activation();
+        let retry = retry();
+        let snap = with_operations();
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
+        s.frame();
+        let actions = pending_actions(&mut s);
         assert!(s.bounds("op:a").is_some() && s.bounds("op:b").is_some());
         assert!(s.cx.debug_bounds("pending-retry-a").is_none());
         for selector in ["pending-cancel-a", "pending-retry-b", "pending-close-b"] {
@@ -2172,6 +2199,77 @@ mod tests {
             view.read_with(s.cx, |v, cx| v.plan(cx).jump(2).map(String::from)),
             Some("feat-a".into())
         );
+    }
+
+    /// Maj-F10 sur une ligne en attente : le menu de ses actions (les boutons sont hors de Tab),
+    /// lancées à Entrée. Ligne partie, menu ouvert : fermé, la liste reprend le focus.
+    #[gpui::test]
+    fn pending_row_menu(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.model
+            .update(s.cx, |m, cx| m.set_snapshot(with_operations(), cx));
+        s.frame();
+        let actions = pending_actions(&mut s);
+        s.focus_list();
+        let select = |s: &mut S, key: &str| {
+            let view = s.view.clone();
+            view.update(s.cx, |v, cx| {
+                let plan = v.plan(cx);
+                v.select(Some(key.into()), &plan, cx)
+            });
+            s.frame();
+        };
+        let labels = |s: &mut S| -> Vec<&'static str> {
+            s.view.read_with(s.cx, |v, _| {
+                let items = v.menu.as_ref().map(|m| m.items.clone());
+                items
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|i| i.label())
+                    .collect()
+            })
+        };
+        select(&mut s, "op:a");
+        s.keys("shift-f10");
+        assert_eq!(labels(&mut s), ["Annuler"]);
+        s.keys("enter");
+        assert!(list_focused(&mut s));
+        select(&mut s, "op:b");
+        s.keys("shift-f10");
+        assert_eq!(labels(&mut s), ["Réessayer", "Fermer"]);
+        s.keys("enter");
+        s.keys("shift-f10 down enter");
+        assert_eq!(
+            *actions.borrow(),
+            [
+                PendingAction::Cancel("a".into()),
+                PendingAction::Retry(retry(), "b".into()),
+                PendingAction::Cancel("b".into()),
+            ]
+        );
+        s.keys("shift-f10");
+        assert_eq!(menu_at(&mut s), Some(0));
+        s.model.update(s.cx, |m, cx| m.set_snapshot(fixture(), cx));
+        s.frame();
+        assert!(s.cx.debug_bounds("sidebar-menu").is_none());
+        assert!(list_focused(&mut s), "focus rendu à la liste");
+    }
+
+    /// Erreur coupée à une ligne : entière en infobulle.
+    #[gpui::test]
+    fn pending_error_tooltip(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.model
+            .update(s.cx, |m, cx| m.set_snapshot(with_operations(), cx));
+        s.frame();
+        let row = s.bounds("op:b").unwrap();
+        // Seconde ligne, à gauche des boutons.
+        let at = gpui::point(row.left() + px(60.), row.bottom() - px(14.));
+        s.cx.simulate_mouse_move(at, None, Modifiers::none());
+        s.cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        s.frame();
+        assert!(s.cx.debug_bounds("pending-error-tip").is_some());
     }
 }
 
