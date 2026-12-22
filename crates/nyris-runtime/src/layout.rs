@@ -31,16 +31,18 @@ pub fn layout_workspace_id(name: &str) -> Option<&str> {
     name.strip_prefix("ws:")
 }
 
-/// Terminaux que la disposition `name` peut garder, à passer à `reconcile` : tous pour la principale
-/// (qui n'adopte pas les `background`, ceux du flottant), seuls les `background` pour les autres, qui
-/// n'adoptent donc rien.
+/// Terminaux que la disposition `name` peut garder, à passer à `reconcile` : ceux sans espace pour la
+/// principale (qui n'adopte pas les `background`, ceux du flottant), les `background` sans espace pour
+/// le flottant (qui n'adopte donc rien), ceux de l'espace `id` pour `ws:<id>` ; aucun pour un autre nom.
 pub fn terminals_for<'a>(
     name: &'a str,
     terminals: &'a [v1::TerminalInfo],
 ) -> impl Iterator<Item = &'a v1::TerminalInfo> {
-    terminals
-        .iter()
-        .filter(move |t| name == MAIN || t.background)
+    let workspace = layout_workspace_id(name);
+    terminals.iter().filter(move |t| match workspace {
+        Some(id) => !id.is_empty() && t.workspace_id == id,
+        None => t.workspace_id.is_empty() && (name == MAIN || (name == FLOATING && t.background)),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -426,7 +428,8 @@ pub fn add_pane(tree: Option<Node>, id: &str) -> Node {
 
 /// Accorde `tree` à la liste des terminaux du démon : retire les panneaux absents de la liste ou sortis
 /// avec le code 0 ; garde les sortis avec un autre code ou un code inconnu (bandeau de relance) ; ajoute
-/// à droite de la racine les terminaux vivants, non `background`, absents de l'arbre ; laisse un seul
+/// à droite de la racine les terminaux vivants absents de l'arbre, non `background` ou d'un espace
+/// (créés `background` : un client J2 ne les adopte jamais) ; laisse un seul
 /// panneau actif (le premier si aucun). Rend aussi les terminaux sortis avec 0 retirés, que l'appelant
 /// fait oublier au démon.
 pub fn reconcile(
@@ -458,7 +461,10 @@ pub fn reconcile(
         .map(|t| t.panes().into_iter().map(str::to_owned).collect())
         .unwrap_or_default();
     for t in terminals {
-        if t.exited || t.background || present.contains(&t.terminal_id) {
+        if t.exited
+            || (t.background && t.workspace_id.is_empty())
+            || present.contains(&t.terminal_id)
+        {
             continue;
         }
         let pane = leaf(&t.terminal_id, false);
@@ -927,5 +933,52 @@ mod tests {
         ]}));
         let (floating, _) = reconcile(Some(both), &held);
         assert_eq!(floating.unwrap().panes(), ["f"]);
+    }
+
+    /// Terminal d'espace : créé `background` par le démon.
+    fn in_workspace(id: &str, workspace: &str) -> v1::TerminalInfo {
+        v1::TerminalInfo {
+            workspace_id: workspace.into(),
+            ..info(id, false, None, true)
+        }
+    }
+
+    fn mixed() -> [v1::TerminalInfo; 4] {
+        [
+            info("a", false, None, false),
+            info("f", false, None, true),
+            in_workspace("w1", "1"),
+            in_workspace("w2", "2"),
+        ]
+    }
+
+    fn adopted(name: &str, list: &[v1::TerminalInfo]) -> Vec<String> {
+        let held: Vec<_> = terminals_for(name, list).cloned().collect();
+        reconcile(None, &held)
+            .0
+            .map(|n| n.panes().into_iter().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn workspace_layout_adopts_only_its_terminals() {
+        let list = mixed();
+        assert_eq!(adopted(&workspace_layout("1"), &list), ["w1"]);
+        assert_eq!(adopted(&workspace_layout("2"), &list), ["w2"]);
+        assert!(adopted("ws:", &list).is_empty());
+        assert!(adopted("autre", &list).is_empty());
+    }
+
+    /// `main` adopte les terminaux sans espace, jamais ceux d'un espace ni le flottant ; un panneau
+    /// d'espace glissé dans son arbre en est retiré.
+    #[test]
+    fn main_adopts_terminals_without_workspace() {
+        let list = mixed();
+        assert_eq!(adopted(MAIN, &list), ["a"]);
+        let held: Vec<_> = terminals_for(MAIN, &list).cloned().collect();
+        let both = tree(json!({ "split": "h", "children": [
+            { "terminal": "a", "active": true }, { "terminal": "w1" },
+        ]}));
+        assert_eq!(reconcile(Some(both), &held).0.unwrap().panes(), ["a"]);
     }
 }

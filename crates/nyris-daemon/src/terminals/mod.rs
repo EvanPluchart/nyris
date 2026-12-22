@@ -601,6 +601,7 @@ impl Terminals {
                     meta.last_output = row.shell.last_output;
                     meta.last_truncated = row.shell.last_truncated;
                     meta.last_exit_code = row.shell.last_exit_code;
+                    meta.workspace_id = row.workspace_id;
                     drop(meta);
                     self.map().insert(row.id, term);
                 }
@@ -972,6 +973,25 @@ impl Terminals {
         self: &Arc<Self>,
         req: v1::TerminalCreate,
     ) -> Result<String, v1::Error> {
+        // Espace vérifié avant toute attente ou écriture : son dossier remplace `$HOME`.
+        let workspace = if req.workspace_id.is_empty() {
+            None
+        } else {
+            let row = match &self.persist {
+                Some(p) => p
+                    .db()
+                    .workspace(&req.workspace_id)
+                    .map_err(|e| error("db", e.to_string()))?,
+                None => None,
+            };
+            let row = row.ok_or_else(|| {
+                let message = format!("unknown workspace: {}", req.workspace_id);
+                error("unknown_workspace", message)
+            })?;
+            Some((req.workspace_id, row.path))
+        };
+        // Terminal d'espace toujours `background` : un client J2 ne l'adopte jamais dans sa principale.
+        let background = req.background || workspace.is_some();
         // Attentes d'abord : rien n'est encore créé si le demandeur part pendant l'une d'elles.
         // Restauration finie : le plafond compte les terminaux restaurés. Ensuite, ensemble : 5 s,
         // 10 s au pire (connexion tombée pendant l'attente), le délai du CLI.
@@ -988,14 +1008,15 @@ impl Terminals {
             if req.cols == 0 { 80 } else { req.cols },
             if req.rows == 0 { 24 } else { req.rows },
         );
-        let cwd = if req.cwd.is_empty() {
-            home_dir()
-        } else {
-            req.cwd
+        let cwd = match (req.cwd.is_empty(), &workspace) {
+            (false, _) => req.cwd,
+            (true, Some((_, path))) => path.clone(),
+            (true, None) => home_dir(),
         };
+        let workspace_id = workspace.map(|(id, _)| id);
         if let Some(p) = &self.persist {
             p.db()
-                .terminal_insert(&id, &cwd, req.background)
+                .terminal_insert_in(&id, &cwd, background, workspace_id.as_deref())
                 .map_err(|e| error("db", e.to_string()))?;
         }
         let emu = Emulator::with_options(cols, rows, &self.emulator_options());
@@ -1003,14 +1024,17 @@ impl Terminals {
         let started = Terminal::start(
             id.clone(),
             cwd.clone(),
-            req.background,
+            background,
             emu,
             0,
             store,
             self.out.clone(),
         );
         let term = match started {
-            Ok(term) => term,
+            Ok(term) => {
+                term.meta().workspace_id = workspace_id;
+                term
+            }
             Err(e) => {
                 if let Some(p) = &self.persist {
                     logged("oubli", &id, p.db().terminal_delete(&id));
@@ -1075,7 +1099,7 @@ impl Terminals {
                     exit_code: meta.exit.flatten(),
                     background: t.background,
                     shell_ready: meta.shell_ready,
-                    workspace_id: String::new(),
+                    workspace_id: meta.workspace_id.clone().unwrap_or_default(),
                 }
             })
             .collect();

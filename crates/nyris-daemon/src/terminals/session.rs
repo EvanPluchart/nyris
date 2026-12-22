@@ -100,6 +100,8 @@ pub(super) struct Meta {
     #[cfg(test)]
     pub rows_read: usize,
     pub title: Option<String>,
+    /// Espace de travail du terminal (`TerminalCreate.workspace_id`), `None` hors espace.
+    pub workspace_id: Option<String>,
     /// `Some(code)` une fois sorti ; `code` `None` : inconnu.
     pub exit: Option<Option<i32>>,
     pub cols: u16,
@@ -299,6 +301,7 @@ impl Terminal {
             #[cfg(test)]
             rows_read: 0,
             title: title.clone(),
+            workspace_id: None,
             exit: None,
             cols,
             rows,

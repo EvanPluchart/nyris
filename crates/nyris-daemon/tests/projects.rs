@@ -51,8 +51,8 @@ fn seed(paths: &Paths, f: impl FnOnce(&Db)) {
     f(&db::open(&paths.db_path).unwrap());
 }
 
-/// Un groupe `g` et son espace dossier `id`.
-fn seed_folder_workspace(db: &Db, id: &str) {
+/// Un groupe `g` et son espace dossier `id` au dossier `path`.
+fn seed_folder_workspace(db: &Db, id: &str, path: &str) {
     db.group_upsert(&GroupRow {
         id: "g".into(),
         name: "G".into(),
@@ -63,7 +63,7 @@ fn seed_folder_workspace(db: &Db, id: &str) {
     db.workspace_upsert(&WorkspaceRow {
         id: id.into(),
         group_id: Some("g".into()),
-        path: "/nulle-part/g".into(),
+        path: path.into(),
         kind: "folder".into(),
         instance_id: format!("{id}-i"),
         origin: "nyris".into(),
@@ -107,7 +107,7 @@ async fn project_list_on_fresh_daemon() {
 async fn workspace_layout_needs_existing_workspace() {
     let home = Home::new().await;
     seed(&home.paths, |db| {
-        seed_folder_workspace(db, "w1");
+        seed_folder_workspace(db, "w1", "/nulle-part/g");
         let mut gone = db.workspace("w1").unwrap().unwrap();
         gone.id = "w2".into();
         gone.instance_id = "w2-i".into();
@@ -145,7 +145,9 @@ async fn workspace_layout_needs_existing_workspace() {
 async fn old_client_never_sees_workspace_layouts() {
     use nyris_protocol::v1::{Envelope, envelope::Kind, hello::Auth};
     let home = Home::new().await;
-    seed(&home.paths, |db| seed_folder_workspace(db, "w1"));
+    seed(&home.paths, |db| {
+        seed_folder_workspace(db, "w1", "/nulle-part/g")
+    });
     let conn = home.desktop().await;
     let mut old = nyris_runtime::client::open(&home.paths.endpoint().unwrap())
         .await
@@ -185,4 +187,75 @@ async fn old_client_never_sees_workspace_layouts() {
         (changed.tree_json.as_str(), changed.name.as_str()),
         ("m", "main")
     );
+}
+
+/// Terminal de l'espace `workspace`, `cwd` vide.
+fn in_workspace(workspace: &str) -> v1::TerminalCreate {
+    let argv: &[&str] = if cfg!(windows) {
+        &["cmd", "/d"]
+    } else {
+        &["sh"]
+    };
+    v1::TerminalCreate {
+        argv: argv.iter().map(|&a| a.into()).collect(),
+        cols: 80,
+        rows: 24,
+        workspace_id: workspace.into(),
+        ..Default::default()
+    }
+}
+
+fn same_dir(a: &str, b: &std::path::Path) -> bool {
+    std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok()
+}
+
+/// Espace semé au dossier `P` : un terminal créé sans `cwd` y démarre, `background`, rattaché à
+/// l'espace (un client J2 ne l'adopte donc jamais dans sa principale).
+#[tokio::test]
+async fn workspace_terminal_is_background_in_workspace_dir() {
+    let home = Home::new().await;
+    let p = tempfile::tempdir().unwrap();
+    seed(&home.paths, |db| {
+        seed_folder_workspace(db, "w1", &p.path().to_string_lossy())
+    });
+    let conn = home.desktop().await;
+    let id = conn.terminal_create(in_workspace("w1")).await.unwrap();
+    let list = conn.terminal_list().await.unwrap();
+    let t = list.iter().find(|t| t.terminal_id == id).unwrap();
+    assert!(t.background);
+    assert_eq!(t.workspace_id, "w1");
+    assert!(
+        same_dir(&t.cwd, p.path()),
+        "{} ≠ {}",
+        t.cwd,
+        p.path().display()
+    );
+}
+
+#[tokio::test]
+async fn unknown_workspace_terminal_refused() {
+    let home = Home::new().await;
+    let conn = home.desktop().await;
+    assert_eq!(
+        code(conn.terminal_create(in_workspace("nope")).await),
+        "unknown_workspace"
+    );
+    assert!(conn.terminal_list().await.unwrap().is_empty());
+}
+
+/// Démon arrêté puis relancé (même pty-host) : le terminal garde son espace.
+#[tokio::test]
+async fn workspace_terminal_survives_daemon_restart() {
+    let home = Home::new().await;
+    let p = tempfile::tempdir().unwrap();
+    seed(&home.paths, |db| {
+        seed_folder_workspace(db, "w1", &p.path().to_string_lossy())
+    });
+    let conn = home.desktop().await;
+    let id = conn.terminal_create(in_workspace("w1")).await.unwrap();
+    conn.shutdown().await.unwrap();
+    let conn = home.desktop().await;
+    let list = conn.terminal_list().await.unwrap();
+    let t = list.iter().find(|t| t.terminal_id == id).unwrap();
+    assert_eq!((t.workspace_id.as_str(), t.background), ("w1", true));
 }

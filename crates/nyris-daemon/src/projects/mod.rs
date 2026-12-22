@@ -434,7 +434,7 @@ mod tests {
         );
     }
 
-    fn projects_in(dir: &Path) -> Arc<Projects> {
+    pub(super) fn projects_in(dir: &Path) -> Arc<Projects> {
         let db = crate::db::open(&dir.join("nyris.db")).unwrap();
         Projects::new(Arc::new(Mutex::new(db)), broadcast::channel(16).0)
     }
