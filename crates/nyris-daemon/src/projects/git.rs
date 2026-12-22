@@ -505,10 +505,21 @@ mod tests {
         set_env(isolated_env(dir.path()));
         sh_git(
             dir.path(),
-            &["init", "-q", "-b", "main", "--separate-git-dir", "sep.git", "work"],
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                "sep.git",
+                "work",
+            ],
         );
         let work = dir.path().join("work");
-        sh_git(&work, &["commit", "-q", "--allow-empty", "--no-verify", "-m", "i"]);
+        sh_git(
+            &work,
+            &["commit", "-q", "--allow-empty", "--no-verify", "-m", "i"],
+        );
         let list = worktrees(&work).await.unwrap();
         assert_eq!(list.len(), 1, "{list:?}");
         assert_eq!(path_key(&list[0].path), path_key(&work));
@@ -519,7 +530,15 @@ mod tests {
         let src = source.to_string_lossy().into_owned();
         sh_git(
             &outer,
-            &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &src, "sub"],
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &src,
+                "sub",
+            ],
         );
         let sub = outer.join("sub");
         let list = worktrees(&sub).await.unwrap();
@@ -529,7 +548,10 @@ mod tests {
         sh_git(dir.path(), &["init", "-q", "--bare", "nu.git"]);
         let bare = dir.path().join("nu.git");
         let list = worktrees(&bare).await.unwrap();
-        assert!(list[0].bare && path_key(&list[0].path) == path_key(&bare), "{list:?}");
+        assert!(
+            list[0].bare && path_key(&list[0].path) == path_key(&bare),
+            "{list:?}"
+        );
     }
 
     #[tokio::test]

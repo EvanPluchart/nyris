@@ -498,8 +498,8 @@ struct RepoPlan {
     checkout: Option<(String, String)>,
     /// Ses espaces sont importables.
     follow: bool,
-    /// Clé du chemin du dépôt (espace `main`).
-    key: String,
+    /// Projet `folder` : sa racine est un espace `folder`.
+    folder: bool,
 }
 
 /// Groupes à créer, parents d'abord.
@@ -626,6 +626,20 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
             ));
             continue;
         };
+        // `kind` absent : `git` ; inconnu : rien d'importé pour ce dépôt.
+        let kind = match &repo["kind"] {
+            Value::Null => "git",
+            Value::String(k) if k == "git" || k == "folder" => k.as_str(),
+            other => {
+                plan.items.push(error_item(
+                    "project",
+                    &id,
+                    &path,
+                    &format!("unknown repo kind {other}"),
+                ));
+                continue;
+            }
+        };
         let name = text(&repo["displayName"]).unwrap_or_else(|| {
             Path::new(&path)
                 .file_name()
@@ -667,7 +681,7 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
             let project = ProjectRow {
                 id: new_id(),
                 name,
-                kind: text(&repo["kind"]).unwrap_or_else(|| "git".into()),
+                kind: kind.into(),
                 badge_color: repo["badgeColor"]
                     .as_str()
                     .and_then(normalize_color)
@@ -721,6 +735,14 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
             (None, None)
         };
         let follow = project.is_some() && (!explicit || chosen(&id));
+        // Un projet connu garde son genre.
+        let folder = project.as_ref().map_or(kind == "folder", |p| {
+            nyris
+                .projects
+                .iter()
+                .chain(plan.projects.iter().map(|(p, _)| p))
+                .any(|r| &r.id == p && r.kind == "folder")
+        });
         if let Some(nyris_id) = &project {
             project_ids.insert(id.clone(), nyris_id.clone());
             if let Some(p) = orca_project_id {
@@ -732,7 +754,7 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
             RepoPlan {
                 checkout,
                 follow,
-                key,
+                folder,
             },
         );
     }
@@ -747,7 +769,8 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
     let mut live: HashMap<(String, String), &WorkspaceRow> = nyris
         .workspaces
         .iter()
-        .filter(|w| w.gone_at.is_none() && w.kind != "folder")
+        // Racines `folder` comprises (les espaces dossier des groupes n'ont pas d'emplacement).
+        .filter(|w| w.gone_at.is_none())
         .filter_map(|w| Some(((w.checkout_id.clone()?, path_key(Path::new(&w.path))), w)))
         .collect();
     let mut planned: HashSet<(String, String)> = HashSet::new();
@@ -797,7 +820,9 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
         let mut row = workspace_row(meta, key, now);
         row.checkout_id = Some(slot.0.clone());
         row.path = path.into();
-        row.kind = if wkey == repo.key { "main" } else { "worktree" }.into();
+        // Libellé provisoire d'un dépôt git : la relecture qui suit l'import le fixe d'après git
+        // (`main` seulement pour le checkout principal, comme `add`), jamais d'après le chemin d'Orca.
+        row.kind = if repo.folder { "folder" } else { "worktree" }.into();
         if let Some(w) = adopt {
             row.id = w.id.clone();
             row.path = w.path.clone();
@@ -810,6 +835,37 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
         }
         planned.insert(slot);
         plan.workspaces.push(row);
+    }
+
+    // Racine d'un projet dossier suivi qui n'en a pas (la relecture n'en crée jamais) : comme `add`.
+    for repo in repos.values().filter(|r| r.folder && r.follow) {
+        let Some((checkout, key)) = &repo.checkout else {
+            continue;
+        };
+        let slot = (checkout.clone(), key.clone());
+        if live.contains_key(&slot) || planned.contains(&slot) {
+            continue;
+        }
+        let path = nyris
+            .checkouts
+            .iter()
+            .chain(plan.projects.iter().map(|(_, c)| c))
+            .find(|c| &c.id == checkout)
+            .map(|c| c.path.clone())
+            .unwrap_or_default();
+        planned.insert(slot);
+        plan.workspaces.push(WorkspaceRow {
+            id: new_id(),
+            checkout_id: Some(checkout.clone()),
+            path,
+            kind: "folder".into(),
+            instance_id: new_id(),
+            origin: "orca".into(),
+            last_activity_at: now,
+            created_at: now,
+            imported_at: Some(now),
+            ..Default::default()
+        });
     }
 
     // Espaces dossier des groupes, connus par `orca_id` seulement.
@@ -1672,13 +1728,25 @@ mod tests {
         assert_eq!(ca.shown_external_paths_json, r#"["/p"]"#);
         let cb = cks.iter().find(|c| c.project_id == pb.id).unwrap();
         assert_eq!(cb.setup_method, "legacy-repo");
+        // Dossier sans `worktreeMeta` : son espace racine, comme `add`.
+        let rb_ws: Vec<_> = wss
+            .iter()
+            .filter(|w| w.checkout_id.as_deref() == Some(cb.id.as_str()))
+            .collect();
+        assert_eq!(rb_ws.len(), 1, "{rb_ws:?}");
+        assert_eq!(
+            (rb_ws[0].kind.as_str(), rb_ws[0].path.as_str()),
+            ("folder", b.as_str())
+        );
+        assert!(rb_ws[0].gone_at.is_none() && rb_ws[0].imported_at.is_some());
         assert!(checkouts.contains(&ca.id) && checkouts.contains(&cb.id));
 
         let main = ws_by_orca(&wss, &k_main);
         assert_eq!(main.checkout_id.as_deref(), Some(ca.id.as_str()));
+        // Libellé provisoire : la relecture git le fixe (`a` n'est pas un dépôt ici).
         assert_eq!(
             (main.kind.as_str(), main.origin.as_str()),
-            ("main", "external")
+            ("worktree", "external")
         );
         assert_eq!(main.instance_id, "inst-main");
         assert_eq!(
@@ -1813,6 +1881,128 @@ mod tests {
         );
         assert_eq!(db.workspaces().unwrap().len(), 3);
         assert_eq!(db.projects().unwrap().len(), 1);
+    }
+
+    /// `kind` hors de `git`/`folder` : élément en erreur, ni projet ni espace ; absent : `git`.
+    #[test]
+    fn unknown_repo_kind_is_an_error_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data = tmp.path().join("orca");
+        let a = dir(tmp.path(), "a");
+        let b = dir(tmp.path(), "b");
+        let profile = orca_profile(&user_data, "p");
+        profile.put_document(
+            "repos",
+            &json!([
+                { "id": "rx", "path": a, "kind": "svn" },
+                { "id": "ry", "path": b },
+            ]),
+            1,
+        );
+        profile.put_document(
+            "worktreeMeta",
+            &json!({ format!("rx::{a}"): { "displayName": "X" } }),
+            1,
+        );
+        let projects = nyris(tmp.path());
+        let (report, _, _) = run(&projects, &user_data, false, &[]);
+        assert_eq!(bucket(&report, "rx"), v1::OrcaImportBucket::Error);
+        let ps = projects.db().projects().unwrap();
+        assert_eq!(ps.len(), 1, "{ps:?}");
+        assert_eq!(project_by_orca(&ps, "ry").kind, "git");
+        assert!(projects.db().workspaces().unwrap().is_empty());
+    }
+
+    /// Dossier déjà déclaré dans Nyris, avec sa racine : la métadonnée d'Orca à ce chemin n'en fait
+    /// pas une seconde.
+    #[test]
+    fn known_folder_root_is_not_duplicated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data = tmp.path().join("orca");
+        let f = dir(tmp.path(), "f");
+        let projects = nyris(tmp.path());
+        declare(&projects, "pf", &f);
+        {
+            let db = projects.db();
+            let mut p = db.projects().unwrap().remove(0);
+            p.kind = "folder".into();
+            db.project_upsert(&p).unwrap();
+            db.workspace_upsert(&WorkspaceRow {
+                id: "root".into(),
+                checkout_id: Some("pf-c".into()),
+                path: f.clone(),
+                kind: "folder".into(),
+                instance_id: "i".into(),
+                origin: "nyris".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let profile = orca_profile(&user_data, "p");
+        profile.put_document(
+            "repos",
+            &json!([{ "id": "rf", "path": f, "kind": "folder" }]),
+            1,
+        );
+        profile.put_document(
+            "worktreeMeta",
+            &json!({ format!("rf::{f}"): { "displayName": "F" } }),
+            1,
+        );
+        run(&projects, &user_data, false, &[]);
+        let wss = projects.db().workspaces().unwrap();
+        assert_eq!(wss.len(), 1, "{wss:?}");
+        assert_eq!(wss[0].id, "root");
+    }
+
+    /// Libellés d'une racine importée, fixés par la relecture git (règle de la tâche 5) : `main`
+    /// seulement pour le checkout principal. Dépôt d'Orca sur un worktree lié : un seul `main`.
+    #[tokio::test]
+    async fn imported_roots_are_labelled_by_git() {
+        use crate::projects::discovery::refresh_checkout;
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo as git_repo, sh_git};
+        let tmp = tempfile::tempdir().unwrap();
+        let m = git_repo(tmp.path());
+        set_env(isolated_env(tmp.path()));
+        let l = tmp.path().join("wt");
+        sh_git(
+            &m,
+            &["worktree", "add", "-q", "-b", "feat", l.to_str().unwrap()],
+        );
+        let (m, l) = (m.display().to_string(), l.display().to_string());
+        for (i, (root, other)) in [(&m, &l), (&l, &m)].into_iter().enumerate() {
+            let user_data = tmp.path().join(format!("orca{i}"));
+            let profile = orca_profile(&user_data, "p");
+            profile.put_document("repos", &json!([repo("r", root)]), 1);
+            profile.put_document(
+                "worktreeMeta",
+                &json!({
+                    format!("r::{root}"): { "displayName": "Racine" },
+                    format!("r::{other}"): { "displayName": "Autre" },
+                }),
+                1,
+            );
+            let base = tempfile::tempdir().unwrap();
+            let projects = nyris(base.path());
+            let (_, checkouts, _) = run(&projects, &user_data, false, &[]);
+            refresh_checkout(&projects, &checkouts[0]).await.unwrap();
+            let wss = projects.db().workspaces().unwrap();
+            let kind_at = |path: &str| {
+                let at: Vec<_> = wss
+                    .iter()
+                    .filter(|w| path_key(Path::new(&w.path)) == path_key(Path::new(path)))
+                    .collect();
+                assert_eq!(at.len(), 1, "{path} : {wss:?}");
+                assert!(at[0].orca_id.is_some() && at[0].gone_at.is_none(), "{at:?}");
+                at[0].kind.clone()
+            };
+            assert_eq!(wss.len(), 2, "{wss:?}");
+            assert_eq!(
+                (kind_at(&m), kind_at(&l)),
+                ("main".into(), "worktree".into())
+            );
+        }
     }
 
     #[test]

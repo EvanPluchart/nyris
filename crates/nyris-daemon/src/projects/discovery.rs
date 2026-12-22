@@ -147,6 +147,13 @@ fn join(
         match listed.iter().position(|l| l.key == key) {
             Some(i) => {
                 matched.insert(i);
+                // Libellé de git (`main` seulement pour le checkout principal) : celui, provisoire,
+                // d'un espace importé est corrigé ; `add` donne déjà le même.
+                if w.kind != listed[i].kind {
+                    w.kind = listed[i].kind.to_owned();
+                    db.workspace_upsert(&w)?;
+                    changed = true;
+                }
                 facts.insert(w.id, listed[i].facts.clone());
             }
             // Écrite (ajoutée ou importée) après le début de la liste : la prochaine relecture en

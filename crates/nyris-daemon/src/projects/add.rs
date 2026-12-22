@@ -49,8 +49,8 @@ async fn register(
     } else {
         let root = toplevel(path).await?;
         let first = worktrees(&root).await?.into_iter().next();
-        // Le libellé que la relecture donnerait : `main` seulement pour le checkout principal non nu
-        // (elle ne réécrit jamais `kind`), sinon la racine est un worktree lié.
+        // Le libellé que la relecture donne (elle corrige tout autre) : `main` seulement pour le
+        // checkout principal non nu, sinon la racine est un worktree lié.
         let is_main = first
             .as_ref()
             .is_some_and(|e| !e.bare && path_key(&e.path) == path_key(&root));
@@ -267,18 +267,16 @@ pub(crate) async fn create(
 async fn init_repo(target: &Path) -> Result<(), v1::Error> {
     git(target, &["init"], &[], Mode::Write).await?;
     let commit = ["commit", "--allow-empty", "-m", "Initial commit"];
-    git(target, &commit, &[], Mode::Write)
-        .await
-        .map_err(|e| {
-            // Identité absente au commit (Orca `repository-git-init.ts:34`) : un parent dont le dépôt
-            // a la sienne passe `git var`, pas le dépôt neuf.
-            let identity = ["Please tell me who you are", "user.name", "user.email"];
-            if e.code == "git_failed" && identity.iter().any(|m| e.message.contains(m)) {
-                err("git_identity_missing", e.message)
-            } else {
-                e
-            }
-        })?;
+    git(target, &commit, &[], Mode::Write).await.map_err(|e| {
+        // Identité absente au commit (Orca `repository-git-init.ts:34`) : un parent dont le dépôt
+        // a la sienne passe `git var`, pas le dépôt neuf.
+        let identity = ["Please tell me who you are", "user.name", "user.email"];
+        if e.code == "git_failed" && identity.iter().any(|m| e.message.contains(m)) {
+            err("git_identity_missing", e.message)
+        } else {
+            e
+        }
+    })?;
     Ok(())
 }
 
@@ -483,16 +481,35 @@ mod tests {
         let source = repo(dir.path());
         sh_git(
             dir.path(),
-            &["init", "-q", "-b", "main", "--separate-git-dir", "sep.git", "work"],
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                "sep.git",
+                "work",
+            ],
         );
         let work = dir.path().join("work");
-        sh_git(&work, &["commit", "-q", "--allow-empty", "--no-verify", "-m", "i"]);
+        sh_git(
+            &work,
+            &["commit", "-q", "--allow-empty", "--no-verify", "-m", "i"],
+        );
         let outer = mkdir(dir.path(), "outer");
         sh_git(&outer, &["init", "-q", "-b", "main"]);
         let src = source.to_string_lossy().into_owned();
         sh_git(
             &outer,
-            &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &src, "sub"],
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &src,
+                "sub",
+            ],
         );
         for root in [work, outer.join("sub")] {
             let c = add(&p, &root, false).await.unwrap();
