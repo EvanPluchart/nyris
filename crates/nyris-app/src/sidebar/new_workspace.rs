@@ -300,27 +300,44 @@ pub(crate) fn finish(
         if !activate || result.workspace_id.is_empty() {
             return;
         }
-        cx.spawn(async move |cx| {
-            let listed = call(cx, async move { conn.project_list().await }).await;
-            window
-                .update(cx, |_, window, cx| {
-                    let Some(shell) = shell.upgrade() else {
-                        return;
-                    };
-                    shell.update(cx, |s, cx| {
-                        if let Ok(snapshot) = listed {
-                            s.projects.update(cx, |m, cx| m.take_snapshot(snapshot, cx));
-                        }
-                        if s.current_space(cx) == from {
-                            let focus = !window.has_active_dialog(cx);
-                            s.activate_workspace(&result.workspace_id, focus, window, cx);
-                        }
-                    })
-                })
-                .ok();
-        })
-        .detach();
+        let space = move |_: &v1::ProjectSnapshot| Some(result.workspace_id);
+        show_space(shell, conn, window, from, space, cx);
     })
+}
+
+/// Instantané relu, puis l'espace que `space` y trouve affiché, si l'utilisateur est resté sur `from`
+/// (C7).
+pub(crate) fn show_space(
+    shell: WeakEntity<Shell>,
+    conn: Arc<Connection>,
+    window: AnyWindowHandle,
+    from: String,
+    space: impl FnOnce(&v1::ProjectSnapshot) -> Option<String> + 'static,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        let listed = call(cx, async move { conn.project_list().await }).await;
+        window
+            .update(cx, |_, window, cx| {
+                let Some(shell) = shell.upgrade() else {
+                    return;
+                };
+                shell.update(cx, |s, cx| {
+                    if let Ok(snapshot) = listed {
+                        s.projects.update(cx, |m, cx| m.take_snapshot(snapshot, cx));
+                    }
+                    if s.current_space(cx) != from {
+                        return;
+                    }
+                    if let Some(id) = s.projects.read(cx).snapshot().and_then(space) {
+                        let focus = !window.has_active_dialog(cx);
+                        s.activate_workspace(&id, focus, window, cx);
+                    }
+                })
+            })
+            .ok();
+    })
+    .detach();
 }
 
 /// Ouvre le dialogue (C13 : de ses données ; `conn` absente, ni aperçu relu ni recherche).

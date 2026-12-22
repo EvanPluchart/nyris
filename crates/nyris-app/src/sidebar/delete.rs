@@ -1036,7 +1036,12 @@ pub(crate) mod tests {
     }
 
     /// Issue de `op_id`, comme le démon l'annonce.
-    fn finished(shell: &Entity<Shell>, cx: &mut VisualTestContext, op_id: &str, outcome: Outcome) {
+    pub(crate) fn finished(
+        shell: &Entity<Shell>,
+        cx: &mut VisualTestContext,
+        op_id: &str,
+        outcome: Outcome,
+    ) {
         let done = v1::Event {
             kind: Some(v1::event::Kind::OperationDone(v1::OperationDone {
                 op_id: op_id.into(),

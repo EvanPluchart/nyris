@@ -65,7 +65,7 @@ pub fn pending_rows(ops: &[v1::Operation]) -> Vec<Row> {
         .map(|op| Row::Pending {
             op_id: op.op_id.clone(),
             project_id: op.project_id.clone(),
-            label: op.label.clone(),
+            label: super::mask(&op.label),
             phase: op.phase.clone(),
             percent: op.percent,
             error: op.error.clone(),
@@ -445,6 +445,20 @@ mod tests {
             return;
         }
         assert_eq!(golden("pending"), dump);
+    }
+
+    /// Libellé et erreur d'un clonage : jamais le mot de passe de l'URL.
+    #[test]
+    fn clone_row_hides_the_password() {
+        let url = "https://evan:s3cret@h/r";
+        let mut clone = op("op", "clone", "", url);
+        let label = |op: &v1::Operation| read(&pending_rows(std::slice::from_ref(op))[0]);
+        assert_eq!(label(&clone), "https://***@h/r, Préparation");
+        clone.error = Some(v1::Error {
+            code: "git_failed".into(),
+            message: format!("bad {url}"),
+        });
+        assert!(!label(&clone).contains("s3cret"), "{}", label(&clone));
     }
 
     /// Les lignes en attente ne comptent ni dans ⌘1–9, ni dans les nombres des en-têtes : le plan

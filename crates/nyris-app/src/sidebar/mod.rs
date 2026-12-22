@@ -10,8 +10,10 @@ use crate::gpui_tokio::Tokio;
 
 pub mod add;
 pub mod card;
+pub mod clone;
 pub mod delete;
 pub mod empty;
+pub mod form;
 pub mod import;
 pub mod menu;
 pub mod model;
@@ -21,14 +23,49 @@ pub mod operations;
 pub mod options;
 pub mod pending;
 pub mod plan;
+pub mod project_settings;
+pub mod setup_invite;
 pub mod state;
 pub mod text_order;
 pub mod trust;
 pub mod view;
 
-/// Refus du démon en français. Son message anglais n'est repris que là où il dit la cause
+/// `text` sans les identifiants de ses URL (`https://***@hôte`) ni leurs paramètres : une URL de
+/// clonage tapée avec un mot de passe ou un jeton revient dans les messages de git et le libellé de
+/// l'opération.
+pub(crate) fn mask(text: &str) -> String {
+    let words = text.split_inclusive(char::is_whitespace);
+    words.map(mask_word).collect()
+}
+
+/// Un mot. Jusqu'au dernier `@`, quitte à trop masquer : un mot de passe mal encodé peut porter des
+/// `@`, `/` ou `:`. Sans schéma, il faut un `:` avant (`git@hôte:dépôt` n'a rien de secret).
+fn mask_word(word: &str) -> String {
+    let (scheme, rest) = word.split_at(word.find("://").map_or(0, |i| i + 3));
+    let secret = |user: &str| match scheme {
+        "" => user.contains(':'),
+        _ => user != "git",
+    };
+    let (user, host) = match rest.rsplit_once('@') {
+        Some((user, host)) if secret(user) => ("***@", host),
+        _ => ("", rest),
+    };
+    match host.split_once('?') {
+        Some((host, query)) if !scheme.is_empty() => {
+            let end = &query[query.trim_end().len()..];
+            format!("{scheme}{user}{host}?***{end}")
+        }
+        _ => format!("{scheme}{user}{host}"),
+    }
+}
+
+/// Refus du démon en français, identifiants d'URL masqués. Son message anglais n'est repris que là où il dit la cause
 /// (`dubious_ownership`, `git_failed`, code inconnu) ; une autre erreur (connexion…) telle quelle.
 pub fn error_text(e: &ClientError) -> String {
+    mask(&refusal_text(e))
+}
+
+fn refusal_text(e: &ClientError) -> String {
     let ClientError::Daemon(e) = e else {
         return e.to_string();
     };
@@ -75,7 +112,7 @@ pub fn error_text(e: &ClientError) -> String {
 pub fn warning_text(code: &str) -> String {
     match code {
         "archive_untrusted" => "Script d'archive non approuvé : il n'a pas été exécuté".into(),
-        _ => code.into(),
+        _ => mask(code),
     }
 }
 
@@ -125,6 +162,33 @@ mod tests {
             code: code.into(),
             message: message.into(),
         })
+    }
+
+    /// Identifiants d'URL jamais montrés, où qu'ils soient dans le texte ; une adresse scp sans mot
+    /// de passe reste lisible.
+    #[test]
+    fn urls_lose_their_credentials() {
+        for (text, masked) in [
+            ("https://user:pw@h/r", "https://***@h/r"),
+            ("https://TOKEN@h/r", "https://***@h/r"),
+            ("https://u:p@ss/w:x@h/r", "https://***@h/r"),
+            ("https://u:pw@h", "https://***@h"),
+            ("user:pw@h/r", "***@h/r"),
+            ("ssh://git@h/r", "ssh://git@h/r"),
+            ("git@github.com:org/repo", "git@github.com:org/repo"),
+            ("https://h/org/repo.git", "https://h/org/repo.git"),
+            ("https://h/r?access_token=X", "https://h/r?***"),
+            (
+                "fatal: unable to access 'https://u:pw@h/r/': 403\nhttps://T@h",
+                "fatal: unable to access 'https://***@h/r/': 403\nhttps://***@h",
+            ),
+            ("evan@example.com  a", "evan@example.com  a"),
+        ] {
+            assert_eq!(mask(text), masked, "{text}");
+        }
+        let git = refused("git_failed", "bad https://u:pw@h");
+        assert_eq!(error_text(&git), "git a échoué : bad https://***@h");
+        assert_eq!(warning_text("bad https://u:pw@h"), "bad https://***@h");
     }
 
     #[test]

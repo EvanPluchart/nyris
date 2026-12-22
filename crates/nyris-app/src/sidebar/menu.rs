@@ -51,6 +51,7 @@ pub enum MenuItem {
     Pending(super::pending::Button),
     RunSetup,
     DeleteWorkspace,
+    ProjectSettings,
 }
 
 impl MenuItem {
@@ -70,6 +71,7 @@ impl MenuItem {
             MenuItem::Pending(button) => button.label(),
             MenuItem::RunSetup => "Relancer le setup",
             MenuItem::DeleteWorkspace => "Supprimer l'espace…",
+            MenuItem::ProjectSettings => "Réglages du projet…",
         }
     }
 
@@ -89,6 +91,7 @@ impl MenuItem {
             MenuItem::Pending(_) => Box::new(gpui::NoAction),
             MenuItem::RunSetup => Box::new(cmd::RunSetup),
             MenuItem::DeleteWorkspace => Box::new(cmd::DeleteWorkspace),
+            MenuItem::ProjectSettings => Box::new(cmd::ProjectSettings),
         }
     }
 }
@@ -159,7 +162,13 @@ pub fn workspace_items(ws: &v1::Workspace, snapshot: &v1::ProjectSnapshot) -> Ve
 /// Entrées du menu d'un en-tête de projet.
 pub fn project_items() -> Vec<MenuItem> {
     use MenuItem::*;
-    vec![CopyPath, Reveal, HideProject, RemoveProject]
+    vec![
+        CopyPath,
+        Reveal,
+        HideProject,
+        RemoveProject,
+        ProjectSettings,
+    ]
 }
 
 /// Ce qu'une commande vise.
@@ -559,7 +568,13 @@ mod tests {
         );
         assert_eq!(
             project_items(),
-            [CopyPath, Reveal, HideProject, RemoveProject]
+            [
+                CopyPath,
+                Reveal,
+                HideProject,
+                RemoveProject,
+                ProjectSettings
+            ]
         );
     }
 

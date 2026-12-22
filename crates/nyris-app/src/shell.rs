@@ -24,17 +24,17 @@ use tokio::sync::broadcast;
 use tokio::time::timeout;
 
 use crate::commands::{
-    AddProject, ClearPaneTitle, ClosePane, CopyTerminalContext, CopyWorkspaceBranch,
-    CopyWorkspacePath, CreateRepository, DeleteWorkspace, FocusNextPane, FocusNextRegion,
-    FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset,
-    ForgetWorkspace, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
+    AddProject, ClearPaneTitle, CloneRepository, ClosePane, CopyTerminalContext,
+    CopyWorkspaceBranch, CopyWorkspacePath, CreateRepository, DeleteWorkspace, FocusNextPane,
+    FocusNextRegion, FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease,
+    FontSizeReset, ForgetWorkspace, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
     ImportFromOrca, ImportTerminalConfig, NewTerminal, NewWorkspace, NextWorkspace, OpenPalette,
-    OpenQuickCommands, OpenSettings, PrevWorkspace, RemoveProject, RenamePane, RenameWorkspace,
-    RetryDaemon, RevealWorkspace, RunSetup, SplitDown, SplitRight, TerminalClear, TerminalCopy,
-    TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset,
-    TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
-    TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
+    OpenQuickCommands, OpenSettings, PrevWorkspace, ProjectSettings, RemoveProject, RenamePane,
+    RenameWorkspace, RetryDaemon, RevealWorkspace, RunSetup, SplitDown, SplitRight, TerminalClear,
+    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
+    ToggleFloatingTerminal, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
 };
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive, status_label};
 use crate::floating::Floating;
@@ -47,7 +47,9 @@ use crate::sidebar::model::{self, ProjectsModel, ProjectsStatus};
 use crate::sidebar::plan::{Plan, Row};
 use crate::sidebar::state::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, clamp_width};
 use crate::sidebar::view::{SidebarEvent, SidebarView};
-use crate::sidebar::{add, delete, import, menu, new_workspace, pending, trust};
+use crate::sidebar::{
+    add, clone, delete, import, menu, new_workspace, pending, project_settings, setup_invite, trust,
+};
 use crate::terminal::view::offline_hint;
 use crate::workspace::{Emptied, SpaceGone, Workspace};
 
@@ -239,6 +241,8 @@ impl Shell {
                 SidebarEvent::Rename { id, name } => menu::commit_rename(shell, id, name, cx),
                 SidebarEvent::ShowProject(id) => menu::show_project(shell, id, cx),
                 SidebarEvent::Pending(action) => pending::run(shell, action.clone(), window, cx),
+                SidebarEvent::ReviewSetup(id) => setup_invite::review(shell, id, window, cx),
+                SidebarEvent::IgnoreSetup(id) => setup_invite::ignore(shell, id, cx),
                 SidebarEvent::Delete(id) => delete::delete_workspace(shell, id, true, window, cx),
             },
         );
@@ -1114,6 +1118,12 @@ impl Render for Shell {
             )
             .on_action(cx.listener(|s, _: &DeleteWorkspace, w, cx| delete::delete_target(s, w, cx)))
             .on_action(cx.listener(|s, _: &RunSetup, w, cx| trust::run_setup(s, w, cx)))
+            .on_action(
+                cx.listener(|s, _: &CloneRepository, w, cx| clone::clone_repository(s, w, cx)),
+            )
+            .on_action(cx.listener(|s, _: &ProjectSettings, w, cx| {
+                project_settings::project_settings(s, w, cx)
+            }))
             .child(title_bar(&hints, &title, cx))
             .child(
                 div().flex_1().min_h_0().child(
@@ -2677,8 +2687,13 @@ pub(crate) mod tests {
         let b = cx.debug_bounds("sidebar-add").expect("⊕");
         cx.simulate_click(b.center(), gpui::Modifiers::none());
         frame(cx);
+        cx.simulate_keystrokes("down enter");
+        frame(cx);
+        cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1, "par ⊕"));
         cx.dispatch_action(CreateRepository);
         cx.dispatch_action(ImportFromOrca);
+        cx.dispatch_action(CloneRepository);
+        cx.dispatch_action(ProjectSettings);
         frame(cx);
         assert!(!cx.did_prompt_for_paths());
         cx.update(|window, cx| {

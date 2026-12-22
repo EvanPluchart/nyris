@@ -342,27 +342,37 @@ impl CreateRepo {
 
     /// « Choisir… » : le dossier choisi remplace le parent.
     fn choose_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choisir".into()),
+        let parent = self.parent.clone();
+        choose_folder(window, cx, move |path, window, cx| {
+            parent.update(cx, |i, cx| i.set_value(path, window, cx))
         });
-        cx.spawn_in(window, async move |this, cx| {
+    }
+}
+
+/// Sélecteur de dossier ; `then` reçoit celui choisi.
+pub(crate) fn choose_folder(
+    window: &mut Window,
+    cx: &mut App,
+    then: impl FnOnce(String, &mut Window, &mut App) + 'static,
+) {
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Choisir".into()),
+    });
+    window
+        .spawn(cx, async move |cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
             };
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            this.update_in(cx, |v, window, cx| {
-                let path = path.display().to_string();
-                v.parent.update(cx, |i, cx| i.set_value(path, window, cx));
-            })
-            .ok();
+            cx.update(|window, cx| then(path.display().to_string(), window, cx))
+                .ok();
         })
         .detach();
-    }
 }
 
 impl Render for CreateRepo {

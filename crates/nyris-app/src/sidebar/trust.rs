@@ -26,7 +26,7 @@ use crate::terminal::hyperlink;
 
 /// Portée de « Toujours » : `is_trusted` du démon ne compare plus rien, de quelque nature que soit
 /// le script.
-const ALWAYS: &str = "« Toujours pour ce projet » approuve tous les scripts du projet (setup, \
+pub(crate) const ALWAYS: &str = "« Toujours pour ce projet » approuve tous les scripts du projet (setup, \
      archive et commandes), versions à venir comprises, sans plus les montrer.";
 
 /// Réponse à l'invite ; Échap ou ✕ n'en donnent aucune.
@@ -225,6 +225,15 @@ pub(crate) fn visible(text: &str) -> (String, usize) {
     (out, hidden)
 }
 
+/// Avertissement pour `n` caractères cachés échappés par `visible`.
+pub(crate) fn hidden_text(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("1 caractère caché, montré en \\u{…}".to_owned()),
+        n => Some(format!("{n} caractères cachés, montrés en \\u{{…}}")),
+    }
+}
+
 /// Caractère sans dessin que `hyperlink::hidden` ne compte pas : remplissages hangul, trait
 /// d'union conditionnel, blanc braille, sélecteurs de variante, étiquettes, annotations.
 fn blank(c: char) -> bool {
@@ -293,11 +302,6 @@ impl Render for Script {
         }
         let theme = cx.theme();
         let focused = self.focus.is_focused(window);
-        let hidden = match self.hidden {
-            0 => None,
-            1 => Some("1 caractère caché, montré en \\u{…}".to_owned()),
-            n => Some(format!("{n} caractères cachés, montrés en \\u{{…}}")),
-        };
         v_flex()
             .gap_2()
             .children(
@@ -305,7 +309,7 @@ impl Render for Script {
                     .clone()
                     .map(|s| div().text_sm().text_color(theme.muted_foreground).child(s)),
             )
-            .children(hidden.map(|h| {
+            .children(hidden_text(self.hidden).map(|h| {
                 div()
                     .debug_selector(|| "trust-hidden".into())
                     .text_sm()

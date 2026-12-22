@@ -8,12 +8,13 @@
 use std::path::{MAIN_SEPARATOR, Path};
 
 use gpui::{
-    Action as _, Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle,
-    FontWeight, Hsla, KeyDownEvent, MouseButton, Role, ScrollHandle, SharedString, Stateful,
-    Subscription, Window, anchored, deferred, div, prelude::*, px,
+    Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
+    KeyDownEvent, MouseButton, Role, ScrollHandle, SharedString, Stateful, Subscription, Window,
+    anchored, deferred, div, prelude::*, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, Theme, ThemeStyled as _, h_flex, v_flex,
@@ -33,18 +34,24 @@ use super::options::{self, Opt};
 use super::pending::{self, PendingAction};
 use super::plan::{HeaderKind, Plan, PlanInput, Row, label, plan};
 use super::state::{CardStyle, SidebarState, status_color};
-use crate::commands::AddProject;
+use crate::commands::{AddProject, CloneRepository, CreateRepository};
 use crate::keymap::shortcut_text;
 
 pub enum SidebarEvent {
     /// Espace à afficher (`""` : hors projet).
     Activate(String),
     /// Nom validé dans la carte (`""` : nom automatique).
-    Rename { id: String, name: String },
+    Rename {
+        id: String,
+        name: String,
+    },
     /// Projet masqué à remontrer (« Afficher », Entrée sur sa ligne).
     ShowProject(String),
     /// Bouton d'une ligne en attente, ou d'une suppression sur sa carte (J3c).
     Pending(PendingAction),
+    /// « Revoir » et « Ignorer » de l'invite de setup du projet (J3c).
+    ReviewSetup(String),
+    IgnoreSetup(String),
     /// Suppr (⌫ sous macOS) sur la carte de l'espace : un dialogue suit toujours (C11).
     Delete(String),
 }
@@ -962,13 +969,14 @@ impl Render for SidebarView {
             plan.empty,
             snap.is_some(),
             &self.model,
-            add_keys.clone(),
+            add_keys,
             cx,
         );
         let keyboard_focus =
             focused && window.is_window_active() && window.last_input_was_keyboard();
         let menu = self.menu_el(&plan, cx);
         let options = self.options_el(&state, cx);
+        let invite = super::setup_invite::card(self.model.read(cx), cx);
         let theme = cx.theme();
         // Largeur : celle du panneau de la coquille, que sa poignée règle.
         v_flex()
@@ -986,12 +994,11 @@ impl Render for SidebarView {
                                     .accessibility_label("Ajouter un projet")
                                     .ghost()
                                     .xsmall()
-                                    .tooltip(match add_keys {
-                                        Some(keys) => format!("Ajouter un projet ({keys})"),
-                                        None => "Ajouter un projet".into(),
-                                    })
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(AddProject.boxed_clone(), cx)
+                                    .tooltip("Ajouter un projet")
+                                    .dropdown_menu(|menu, _, _| {
+                                        menu.menu("Ajouter un projet…", Box::new(AddProject))
+                                            .menu("Créer un dépôt…", Box::new(CreateRepository))
+                                            .menu("Cloner un dépôt…", Box::new(CloneRepository))
                                     }),
                             ),
                         )
@@ -1092,6 +1099,7 @@ impl Render for SidebarView {
                             .children(empty),
                     ),
             )
+            .children(invite)
             .child(self.agents(cx))
             .children(menu)
     }
@@ -1752,7 +1760,7 @@ mod tests {
         s.model
             .update(s.cx, |m, cx| m.set_orca_profile(Some(true), cx));
         s.frame();
-        for selector in ["sidebar-empty-add", "sidebar-empty-orca", "sidebar-add"] {
+        for selector in ["sidebar-empty-add", "sidebar-empty-orca"] {
             let b = s.cx.debug_bounds(selector).expect(selector);
             // Le bouton est à gauche de sa ligne (le raccourci suit).
             s.cx.simulate_click(
@@ -1761,7 +1769,32 @@ mod tests {
             );
             s.frame();
         }
-        assert_eq!(*sent.borrow(), ["add", "orca", "add"]);
+        assert_eq!(*sent.borrow(), ["add", "orca"]);
+    }
+
+    /// ⊕ : un menu qui ajoute, crée ou clone.
+    #[gpui::test]
+    fn add_button_opens_menu(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let seen = sent.clone();
+        s.cx.update(|_, cx| {
+            let (add, create) = (seen.clone(), seen.clone());
+            cx.on_action(move |_: &AddProject, _| add.borrow_mut().push("add"));
+            cx.on_action(move |_: &CreateRepository, _| create.borrow_mut().push("create"));
+            cx.on_action(move |_: &CloneRepository, _| seen.borrow_mut().push("clone"));
+        });
+        for (n, name) in ["add", "create", "clone"].into_iter().enumerate() {
+            let b = s.cx.debug_bounds("sidebar-add").unwrap();
+            s.cx.simulate_click(b.center(), Modifiers::none());
+            s.frame();
+            assert!(sent.borrow().is_empty(), "le clic ouvre seulement");
+            for _ in 0..=n {
+                s.keys("down");
+            }
+            s.keys("enter");
+            assert_eq!(std::mem::take(&mut *sent.borrow_mut()), [name]);
+        }
     }
 
     /// Focus sur le bouton de l'état vide : Entrée le presse, la barre ne la prend pas.

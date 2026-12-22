@@ -7,7 +7,7 @@
 //! fenêtre), le document est relu et seules les clés que nous avons changées y sont reposées ; le
 //! reste, `orca` comprise, vient du démon.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use gpui::{App, Context, Task};
@@ -63,6 +63,10 @@ pub struct ProjectsModel {
     orca_probe: Task<()>,
     /// Progression et issues des opérations longues (J3c).
     pub(crate) ops: super::operations::Ops,
+    /// Réglages lus, par projet (C23) : celui de l'espace affiché, relu quand il change et à chaque
+    /// instantané.
+    settings: HashMap<String, v1::ProjectSettings>,
+    settings_read: Task<()>,
 }
 
 /// Terminaux vivants de « Hors projet » : ni d'un espace, ni du flottant (`background`).
@@ -115,6 +119,8 @@ impl ProjectsModel {
             orca_probed: false,
             orca_probe: Task::ready(()),
             ops: Default::default(),
+            settings: HashMap::new(),
+            settings_read: Task::ready(()),
         }
     }
 
@@ -148,8 +154,59 @@ impl ProjectsModel {
     pub fn set_active(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.active != id {
             self.active = id.to_owned();
+            self.refresh_settings(cx);
             cx.notify();
         }
+    }
+
+    /// Projet de l'espace affiché.
+    pub(crate) fn active_project(&self) -> Option<&v1::Project> {
+        let snap = self.snapshot.as_ref()?;
+        let ws = snap.workspaces.iter().find(|w| w.id == self.active)?;
+        snap.projects.iter().find(|p| p.id == ws.project_id)
+    }
+
+    /// Réglages du projet `id`, s'ils ont été lus sur cette connexion.
+    pub(crate) fn settings(&self, id: &str) -> Option<&v1::ProjectSettings> {
+        self.settings.get(id)
+    }
+
+    /// Réglages posés sans démon (tests de vue).
+    #[cfg(test)]
+    pub(crate) fn set_settings(
+        &mut self,
+        id: &str,
+        s: v1::ProjectSettings,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.insert(id.into(), s);
+        cx.notify();
+    }
+
+    /// Relit les réglages du projet affiché. Un refus se tait : les anciens restent.
+    pub(crate) fn refresh_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.active_project().map(|p| p.id.clone()) else {
+            return;
+        };
+        let Some(conn) = self.conn.clone().filter(|c| worktree_supported(c)) else {
+            return;
+        };
+        let read = {
+            let (conn, id) = (conn.clone(), id.clone());
+            super::call(cx, async move { conn.project_settings_get(&id).await })
+        };
+        self.settings_read = cx.spawn(async move |this, cx| {
+            let read = read.await;
+            this.update(cx, |m, cx| match read {
+                Ok(settings) if m.is_conn(&conn) => {
+                    m.settings.insert(id, settings);
+                    cx.notify();
+                }
+                Ok(_) => {}
+                Err(e) => tracing::debug!("réglages du projet non relus : {e}"),
+            })
+            .ok();
+        });
     }
 
     fn is_conn(&self, conn: &Arc<Connection>) -> bool {
@@ -197,6 +254,9 @@ impl ProjectsModel {
         self.orca_probed = false;
         self.orca_probe = Task::ready(());
         self.ops.forget_progress();
+        // Peut-être un autre démon.
+        self.settings.clear();
+        self.settings_read = Task::ready(());
     }
 
     /// Événements perdus : tout est relu ; les échos perdus avec eux ne reviendront pas.
@@ -274,8 +334,7 @@ impl ProjectsModel {
         self.adopt_snapshot(snapshot, cx);
     }
 
-    /// Document tel que l'app le voit, nos changements compris (tests).
-    #[cfg(test)]
+    /// Document tel que l'app le voit, nos changements compris.
     pub(crate) fn doc(&self) -> &SidebarDoc {
         &self.doc
     }
@@ -322,6 +381,7 @@ impl ProjectsModel {
         self.ops.reread(cx.background_executor().now());
         self.snapshot = Some(snapshot);
         cx.notify();
+        self.refresh_settings(cx);
         self.probe_orca(cx);
     }
 
