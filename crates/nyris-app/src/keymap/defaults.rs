@@ -3,18 +3,18 @@
 use gpui::{Action, NoAction};
 
 use crate::commands::{
-    AddProject, ClosePane, CloseWindow, FocusNextPane, FocusNextRegion, FocusPrevPane,
-    FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, GoToWorkspace1,
-    GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7,
-    GoToWorkspace8, GoToWorkspace9, NewTerminal, NewWorkspace, NextWorkspace, OpenKeybindings,
-    OpenPalette, OpenSettings, PrevWorkspace, Quit, RenameWorkspace, SplitDown, SplitRight,
-    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    AddProject, ClosePane, CloseWindow, DeleteWorkspace, FocusNextPane, FocusNextRegion,
+    FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset,
+    GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6,
+    GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, NewTerminal, NewWorkspace, NextWorkspace,
+    OpenKeybindings, OpenPalette, OpenSettings, PrevWorkspace, Quit, RenameWorkspace, SplitDown,
+    SplitRight, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
     TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
     ToggleSidebar,
 };
 use crate::sidebar::nav::{
-    CollapseOrParent, Confirm, ExpandOrChild, OpenMenu, SelectFirst, SelectLast, SelectNext,
-    SelectPageDown, SelectPageUp, SelectPrev, ToggleCollapse,
+    CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, OpenMenu, SelectFirst, SelectLast,
+    SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleCollapse,
 };
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
@@ -170,6 +170,11 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         ),
         // J3c : ⌘N n'est lié nulle part ailleurs (menus macOS, gpui-kit) ; Ctrl+Maj hors macOS.
         (pick("cmd-n", "ctrl-shift-n"), Box::new(NewWorkspace), None),
+        (
+            pick("cmd-shift-backspace", "ctrl-shift-backspace"),
+            Box::new(DeleteWorkspace),
+            None,
+        ),
         // Barre de gauche, liste focalisée (spec J3 §5.10, Orca `use-keyboard.ts`). Un champ ou un
         // menu posé dans la barre prend son propre contexte et y lie `NoAction` à ces touches.
         ("up", Box::new(SelectPrev), Some("Sidebar")),
@@ -186,7 +191,13 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         ("f2", Box::new(RenameWorkspace), Some("Sidebar")),
         ("shift-f10", Box::new(OpenMenu), Some("Sidebar")),
         ("menu", Box::new(OpenMenu), Some("Sidebar")),
+        // Suppression de la ligne sélectionnée : une action à part, un dialogue la suit toujours.
+        ("delete", Box::new(DeleteSelected), Some("Sidebar")),
     ];
+    if mac {
+        // La touche Suppr d'un clavier Mac ; fn-⌫ est `delete`.
+        bindings.push(("backspace", Box::new(DeleteSelected), Some("Sidebar")));
+    }
     // ⌘1–9 : Ctrl+chiffre hors macOS, que readline ne lie pas (spec J3 §5.10).
     let jumps: [(&str, &str, Box<dyn Action>); 9] = [
         ("cmd-1", "ctrl-1", Box::new(GoToWorkspace1)),
@@ -206,7 +217,18 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
     // menu garde Tab pour passer d'une entrée à l'autre sans en sortir.
     for context in ["SidebarEdit", "SidebarMenu"] {
         for keys in [
-            "up", "down", "home", "end", "pageup", "pagedown", "enter", "left", "right", "space",
+            "up",
+            "down",
+            "home",
+            "end",
+            "pageup",
+            "pagedown",
+            "enter",
+            "left",
+            "right",
+            "space",
+            "delete",
+            "backspace",
         ] {
             bindings.push((keys, Box::new(NoAction), Some(context)));
         }
@@ -636,6 +658,57 @@ mod tests {
             "ctrl-shift-n",
             "nyris::NewWorkspace",
             None,
+        ),
+        // J3c : supprimer l'espace, partout ; la touche seule dans la liste (⌫ sous macOS seulement),
+        // jamais dans un champ ou un menu de la barre.
+        (
+            "cmd-shift-backspace",
+            "ctrl-shift-backspace",
+            "ctrl-shift-backspace",
+            "nyris::DeleteWorkspace",
+            None,
+        ),
+        (
+            "delete",
+            "delete",
+            "delete",
+            "sidebar::DeleteSelected",
+            Some("Sidebar"),
+        ),
+        (
+            "backspace",
+            "",
+            "",
+            "sidebar::DeleteSelected",
+            Some("Sidebar"),
+        ),
+        (
+            "delete",
+            "delete",
+            "delete",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "backspace",
+            "backspace",
+            "backspace",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "delete",
+            "delete",
+            "delete",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        (
+            "backspace",
+            "backspace",
+            "backspace",
+            "zed::NoAction",
+            Some("SidebarMenu"),
         ),
     ];
 

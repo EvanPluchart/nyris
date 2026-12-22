@@ -26,8 +26,8 @@ use super::empty::empty_state;
 use super::menu::{self, MenuItem};
 use super::model::{ProjectsModel, ProjectsStatus};
 use super::nav::{
-    self, CollapseOrParent, Confirm, ExpandOrChild, Move, OpenMenu, SelectFirst, SelectLast,
-    SelectNext, SelectPageDown, SelectPageUp, SelectPrev, Side, ToggleCollapse,
+    self, CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, Move, OpenMenu, SelectFirst,
+    SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, Side, ToggleCollapse,
 };
 use super::options::{self, Opt};
 use super::pending::{self, PendingAction};
@@ -43,8 +43,10 @@ pub enum SidebarEvent {
     Rename { id: String, name: String },
     /// Projet masqué à remontrer (« Afficher », Entrée sur sa ligne).
     ShowProject(String),
-    /// Bouton d'une ligne en attente (J3c).
+    /// Bouton d'une ligne en attente, ou d'une suppression sur sa carte (J3c).
     Pending(PendingAction),
+    /// Suppr (⌫ sous macOS) sur la carte de l'espace : un dialogue suit toujours (C11).
+    Delete(String),
 }
 
 /// Menu contextuel ouvert sur la ligne `key` : ses entrées, un focus par entrée.
@@ -112,11 +114,12 @@ impl SidebarView {
                 v.select(key, &new, cx);
             }
             // Ligne du menu ou du champ partie (espace oublié, projet retiré) : fermés. Le menu d'une
-            // ligne en attente aussi quand ses boutons changent (l'opération échoue).
+            // opération aussi quand ses boutons changent (elle échoue).
             let snap = v.model.read(cx).snapshot();
             if v.menu.as_ref().is_some_and(|m| {
+                let buttons = m.items.iter().filter(|i| matches!(i, MenuItem::Pending(_)));
                 nav::index(&new, &m.key).is_none()
-                    || m.key.starts_with("op:") && m.items != pending::menu_items(&m.key, snap)
+                    || !buttons.eq(&pending::menu_items(&m.key, snap))
             }) {
                 v.close_menu(window, cx);
             }
@@ -144,6 +147,13 @@ impl SidebarView {
         };
         view.last = view.plan(cx);
         view
+    }
+
+    /// Texte du champ de renommage ouvert.
+    #[cfg(test)]
+    pub(crate) fn editing_text(&self, cx: &App) -> Option<String> {
+        let editing = self.editing.as_ref()?;
+        Some(editing.input.read(cx).value().to_string())
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -269,7 +279,11 @@ impl SidebarView {
         let m = self.model.read(cx);
         let items = match (key.strip_prefix("ws:"), m.snapshot()) {
             (Some(id), Some(snap)) => match snap.workspaces.iter().find(|w| w.id == id) {
-                Some(ws) => menu::workspace_items(ws, snap),
+                Some(ws) => {
+                    let mut items = menu::workspace_items(ws, snap);
+                    items.extend(pending::menu_items(&key, Some(snap)));
+                    items
+                }
                 None => return,
             },
             _ if key.starts_with("project:") => menu::project_items(),
@@ -758,6 +772,7 @@ impl SidebarView {
         let muted = theme.muted_foreground;
         let dot = card::dot(ws);
         let compact = p.state.card_style == CardStyle::Compact;
+        let deletion = pending::deletion(p.snap, &ws.id);
         let title_tip: SharedString = [label(ws), ws.path.clone(), ws.comment.trim().to_owned()]
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -805,17 +820,28 @@ impl SidebarView {
             });
         let line2 = (!compact).then(|| {
             let key = format!("card-line2-ws:{}", ws.id);
-            div()
-                .debug_selector(move || key)
-                .w_full()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(muted)
-                .child(line2(ws, p.snap, p.state))
+            let line = div().debug_selector(move || key).w_full().min_w_0();
+            match deletion {
+                Some(op) => line.child(pending::state_line(
+                    &op.op_id,
+                    &op.phase,
+                    op.error.as_ref(),
+                    cx,
+                )),
+                None => line
+                    .truncate()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(line2(ws, p.snap, p.state)),
+            }
         });
         let compact_tip: Option<SharedString> = compact
-            .then(|| compact_tip(ws, p.state))
+            .then(|| {
+                let place = compact_tip(ws, p.state);
+                deletion.map_or(place.clone(), |op| {
+                    format!("{}\n{place}", pending::read_deletion(op))
+                })
+            })
             .filter(|t| !t.is_empty())
             .map(Into::into);
         let id = ws.id.clone();
@@ -833,6 +859,11 @@ impl SidebarView {
                     .gap_0p5()
                     .child(line1)
                     .children(line2),
+            )
+            .children(
+                deletion
+                    .map(|op| pending::buttons_el(op, cx))
+                    .unwrap_or_default(),
             )
             .when_some(compact_tip, |c, tip| {
                 c.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -1044,6 +1075,16 @@ impl Render for SidebarView {
                                     v.open_menu(key, w, cx)
                                 }
                             }))
+                            // Liste focalisée elle-même et carte choisie : ⌫ sur un bouton de la
+                            // barre ne supprime rien (C12).
+                            .on_action(cx.listener(|v, _: &DeleteSelected, w, cx| {
+                                if v.mine(w, cx)
+                                    && let Some(id) =
+                                        v.selected.as_deref().and_then(|k| k.strip_prefix("ws:"))
+                                {
+                                    cx.emit(SidebarEvent::Delete(id.to_owned()))
+                                }
+                            }))
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
@@ -1248,6 +1289,9 @@ fn card_label(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> String {
         },
         ws.gone_at
             .map(|_| "dossier introuvable".into())
+            .unwrap_or_default(),
+        pending::deletion(snap, &ws.id)
+            .map(pending::read_deletion)
             .unwrap_or_default(),
     ]
     .into_iter()
@@ -2280,6 +2324,75 @@ mod tests {
         s.frame();
         assert!(s.cx.debug_bounds("sidebar-menu").is_none());
         assert!(list_focused(&mut s), "focus rendu à la liste");
+    }
+
+    /// Suppression (C26) : sa phase, puis son erreur, à la ligne 2 de la carte, sans autre ligne ;
+    /// « Réessayer » et « Fermer » au clic et dans le menu, sans activer l'espace ; lue par le
+    /// lecteur d'écran. Carte compacte : les boutons aussi.
+    #[gpui::test]
+    fn deletion_shows_on_its_card(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let actions = pending_actions(&mut s);
+        let rows = s.view.read_with(s.cx, |v, cx| v.plan(cx).rows.len());
+        let mut snap = fixture();
+        let mut op = v1::Operation {
+            op_id: "d".into(),
+            kind: "delete".into(),
+            project_id: "p-orca".into(),
+            workspace_id: "w10".into(),
+            phase: "Archive".into(),
+            ..Default::default()
+        };
+        snap.operations = vec![op.clone()];
+        s.model
+            .update(s.cx, |m, cx| m.set_snapshot(snap.clone(), cx));
+        s.cx.simulate_accessibility_activation();
+        s.focus_list();
+        assert_eq!(s.view.read_with(s.cx, |v, cx| v.plan(cx).rows.len()), rows);
+        let read = |s: &mut S| s.aria("ws:w10")["label"].to_string();
+        assert!(read(&mut s).contains("suppression : Archive"));
+        assert!(s.cx.debug_bounds("pending-cancel-d").is_none());
+
+        op.error = Some(v1::Error {
+            code: "conflict".into(),
+            ..Default::default()
+        });
+        // Un échec plus ancien ne cache pas la suppression en cours, et l'inverse non plus.
+        let mut running = op.clone();
+        (running.op_id, running.error) = ("e".into(), None);
+        snap.operations = vec![running, op.clone()];
+        assert_eq!(pending::deletion(&snap, "w10").unwrap().op_id, "e");
+        snap.operations = vec![op];
+        s.model
+            .update(s.cx, |m, cx| m.set_snapshot(snap.clone(), cx));
+        s.frame();
+        assert!(read(&mut s).contains("échec de la suppression : Changé ailleurs"));
+        for compact in [false, true] {
+            if compact {
+                s.update_doc(|d| d.set("cardStyle", Some(CardStyle::Compact)));
+            }
+            actions.borrow_mut().clear();
+            for button in ["pending-retry-d", "pending-close-d"] {
+                let b = s.cx.debug_bounds(button).expect(button);
+                s.cx.simulate_click(b.center(), Modifiers::none());
+                s.frame();
+            }
+            let asked = [
+                PendingAction::Delete("w10".into()),
+                PendingAction::Cancel("d".into()),
+            ];
+            assert_eq!(*actions.borrow(), asked);
+        }
+        assert!(s.activated.borrow().is_empty(), "espace pas activé");
+        // Au clavier : les deux dernières entrées du menu de la carte.
+        actions.borrow_mut().clear();
+        let view = s.view.clone();
+        view.update_in(s.cx, |v, window, cx| {
+            v.open_menu("ws:w10".into(), window, cx)
+        });
+        s.frame();
+        s.keys("end enter");
+        assert_eq!(*actions.borrow(), [PendingAction::Cancel("d".into())]);
     }
 
     /// Erreur coupée à une ligne : entière en infobulle.

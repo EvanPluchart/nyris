@@ -485,7 +485,7 @@ fn url_end(line: &str, body: usize) -> usize {
 
 /// Caractère qui ferait mentir une cible affichée : contrôle, contrôle de direction (Bidi_Control),
 /// format invisible (espaces sans chasse, jointures, U+FEFF).
-fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'

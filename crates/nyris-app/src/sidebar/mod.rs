@@ -10,6 +10,7 @@ use crate::gpui_tokio::Tokio;
 
 pub mod add;
 pub mod card;
+pub mod delete;
 pub mod empty;
 pub mod import;
 pub mod menu;
@@ -22,6 +23,7 @@ pub mod pending;
 pub mod plan;
 pub mod state;
 pub mod text_order;
+pub mod trust;
 pub mod view;
 
 /// Refus du démon en français. Son message anglais n'est repris que là où il dit la cause
@@ -59,6 +61,10 @@ pub fn error_text(e: &ClientError) -> String {
         "archive_hook_failed" => format!("Le script d'archive a échoué : {message}"),
         "cancelled" => "Annulé".into(),
         "conflict" => "Changé ailleurs entre-temps : réessayez".into(),
+        "setup_trust_mismatch" => {
+            "Le script de setup de cet espace n'est pas celui approuvé : il n'a pas été exécuté"
+                .into()
+        }
         _ if message.is_empty() => e.code.clone(),
         _ => message.clone(),
     }

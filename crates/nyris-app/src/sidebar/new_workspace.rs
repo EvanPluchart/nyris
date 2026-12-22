@@ -28,6 +28,7 @@ use nyris_runtime::client::{ClientError, Connection};
 
 use super::operations::{self, Claim};
 use super::text_order::compare_text;
+use super::trust::{self, TrustChoice};
 use super::{call, error_text, menu, model, plan, project_conn};
 use crate::commands::NewWorkspace as NewWorkspaceAction;
 use crate::keymap::shortcut_text;
@@ -258,12 +259,13 @@ pub(crate) fn create(
     cx: &mut App,
 ) -> Task<Result<(), ClientError>> {
     let handle = window.window_handle();
+    let approved = req.approved_setup_hash.clone();
     window.spawn(cx, async move |cx| {
         let op_id = {
             let conn = conn.clone();
             call(cx, async move { conn.workspace_create(req).await }).await?
         };
-        let then = finish(shell.clone(), conn, handle, from, activate);
+        let then = finish(shell.clone(), conn, handle, from, activate, approved);
         shell
             .update(cx, |s, cx| {
                 s.projects.update(cx, |m, cx| m.claim(&op_id, then, cx))
@@ -273,7 +275,8 @@ pub(crate) fn create(
     })
 }
 
-/// Issue d'une création lancée ici : ses avertissements en toast ; espace affiché si `activate` et
+/// Issue d'une création lancée ici : ses avertissements en toast, et le setup sauté si la branche
+/// porte un autre script que celui d'empreinte `approved` ; espace affiché si `activate` et
 /// que l'utilisateur est resté sur `from` (instantané relu d'abord : l'espace doit y être). Sous un
 /// dialogue ouvert depuis, le clavier reste au dialogue.
 pub(crate) fn finish(
@@ -282,6 +285,7 @@ pub(crate) fn finish(
     window: AnyWindowHandle,
     from: String,
     activate: bool,
+    approved: String,
 ) -> Claim {
     Box::new(move |done, cx| {
         let Some(Outcome::Result(result)) = done.outcome else {
@@ -289,6 +293,10 @@ pub(crate) fn finish(
             return;
         };
         operations::warnings_toast("Espace créé, avec des avertissements", &result.warnings, cx);
+        if result.setup_skipped == "setup_trust_mismatch" {
+            let id = result.workspace_id.clone();
+            trust::changed_toast(shell.clone(), conn.clone(), id, approved, cx);
+        }
         if !activate || result.workspace_id.is_empty() {
             return;
         }
@@ -585,7 +593,7 @@ impl NewWorkspace {
         }
     }
 
-    /// Non approuvé, ou refusé par le démon → sauté (la tâche 11 demandera l'approbation) ; aucun
+    /// Non approuvé, ou refusé par le démon → sauté, sauf si l'invite l'approuve (`submit`) ; aucun
     /// setup connu → la politique du projet (`""`) ; sinon la case.
     fn setup_choice(&self) -> &'static str {
         if self.untrusted() {
@@ -845,10 +853,48 @@ impl NewWorkspace {
         }
     }
 
+    /// « Créer » : script du dépôt non approuvé, l'invite le montre d'abord ; sinon la requête part.
+    pub(crate) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.closed {
+            return;
+        }
+        let req = self.request();
+        if !self.ask_trust(&req, window, cx) {
+            self.send(req, window, cx);
+        }
+    }
+
+    /// Script du dépôt non approuvé et connu : l'invite, dont le choix envoie `req` telle quelle,
+    /// avec l'empreinte du script montré ; Échap revient au dialogue. Faux : rien à demander.
+    fn ask_trust(
+        &mut self,
+        req: &v1::WorkspaceCreate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(setup) = self.preview.setup.clone().filter(trust::needs_trust) else {
+            return false;
+        };
+        let (view, req, hash) = (cx.weak_entity(), req.clone(), setup.hash.clone());
+        let on = move |choice, window: &mut Window, cx: &mut App| {
+            let mut req = req.clone();
+            if choice == TrustChoice::Skip {
+                req.setup = "skip".into();
+            } else {
+                req.setup = "run".into();
+                req.approved_setup_hash = hash.clone();
+                req.always_trust = choice == TrustChoice::Always;
+            }
+            view.update(cx, |v, cx| v.send(req, window, cx)).ok();
+        };
+        trust::prompt_setup(&setup, on, window, cx);
+        true
+    }
+
     /// Envoie la requête ; lancée : dialogue fermé, ou, « Créer d'autres » cochée, gardé ouvert,
     /// nom et branches vidés. Refusée : l'erreur sous les champs, ou en toast si le dialogue a été
-    /// fermé entre-temps.
-    pub(crate) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// fermé entre-temps ; refusée faute d'approbation : `ask_again`.
+    fn send(&mut self, req: v1::WorkspaceCreate, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.closed {
             return;
         }
@@ -856,13 +902,13 @@ impl NewWorkspace {
         self.error = None;
         cx.notify();
         // « Créer d'autres » : l'utilisateur reste dans le dialogue, l'espace ne s'affiche pas.
-        let sent = (self.launch)(self.request(), !self.create_more, window, cx);
+        let sent = (self.launch)(req.clone(), !self.create_more, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let sent = sent.await;
             let refused = sent.as_ref().err().map(error_text);
             let open = this.update_in(cx, |v, window, cx| {
                 if !v.closed {
-                    v.answered(sent, window, cx);
+                    v.answered(req, sent, window, cx);
                 }
                 !v.closed
             });
@@ -879,6 +925,7 @@ impl NewWorkspace {
     /// Réponse du démon, dialogue encore ouvert.
     fn answered(
         &mut self,
+        req: v1::WorkspaceCreate,
         sent: Result<(), ClientError>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -907,11 +954,52 @@ impl NewWorkspace {
             Err(e) => {
                 if matches!(&e, ClientError::Daemon(d) if d.code == "setup_decision_required") {
                     self.decision_required = true;
+                    self.ask_again(req, window, cx);
                 }
                 self.error = Some(error_text(&e));
             }
         }
         cx.notify();
+    }
+
+    /// Le démon veut une décision que l'aperçu ne laissait pas prévoir (script ajouté ou changé
+    /// depuis) : l'aperçu relu, l'invite montre ce script et relance `req`. Script approuvé
+    /// entre-temps, ou politique `ask` : la case, à cocher ou non avant « Créer ».
+    fn ask_again(&mut self, req: v1::WorkspaceCreate, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conn) = self.conn.clone() else {
+            return;
+        };
+        self.busy = true;
+        let ask = v1::WorkspaceCreatePreview {
+            project_id: req.project_id.clone(),
+            name: req.name.clone(),
+            branch: req.branch.clone(),
+            existing_branch: req.existing_branch,
+            base_ref: req.base_ref.clone(),
+            ..Default::default()
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let preview = call(cx, async move { conn.workspace_create_preview(ask).await }).await;
+            this.update_in(cx, |v, window, cx| {
+                v.busy = false;
+                cx.notify();
+                // Autre projet choisi, ou dialogue fermé entre-temps : la demande tombe.
+                if v.closed || v.project_id != req.project_id {
+                    return;
+                }
+                let Ok(preview) = preview else {
+                    return;
+                };
+                v.set_preview(preview, window, cx);
+                if v.ask_trust(&req, window, cx) {
+                    v.error = None;
+                } else if !v.untrusted() {
+                    v.error = Some("Ce projet demande s'il faut lancer le setup".into());
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn results(&self, field: Field, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -1126,7 +1214,7 @@ pub(crate) mod tests {
     use nyris_protocol::v1::response::Result as Reply;
 
     use super::*;
-    use crate::sidebar::pending;
+    use crate::sidebar::{pending, trust};
 
     thread_local! {
         /// Dernier dialogue « Nouvel espace » ouvert.
@@ -1134,7 +1222,7 @@ pub(crate) mod tests {
     }
 
     /// Requêtes envoyées par un dialogue de test, avec `activate`.
-    type Sent = Rc<RefCell<Vec<(v1::WorkspaceCreate, bool)>>>;
+    pub(crate) type Sent = Rc<RefCell<Vec<(v1::WorkspaceCreate, bool)>>>;
 
     pub(crate) fn preview() -> v1::CreatePreview {
         v1::CreatePreview {
@@ -1153,7 +1241,7 @@ pub(crate) mod tests {
     }
 
     /// Dialogue ouvert sur `orca` (instantané de la tâche 2), sans démon ; ce qu'il envoie est noté.
-    fn opened(
+    pub(crate) fn opened(
         cx: &mut VisualTestContext,
         preview: v1::CreatePreview,
     ) -> (Entity<NewWorkspace>, Sent) {
@@ -1167,7 +1255,7 @@ pub(crate) mod tests {
     }
 
     /// `opened`, dont la création est `launch`.
-    fn opened_with(
+    pub(crate) fn opened_with(
         cx: &mut VisualTestContext,
         preview: v1::CreatePreview,
         launch: Launch,
@@ -1180,20 +1268,20 @@ pub(crate) mod tests {
         OPEN.with(|c| c.borrow().clone()).expect("dialogue")
     }
 
-    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    pub(crate) fn click(cx: &mut VisualTestContext, selector: &'static str) {
         let b = cx.debug_bounds(selector).expect(selector);
         cx.simulate_click(b.center(), Modifiers::none());
         frame(cx);
     }
 
     /// Frappes dans `input`, focalisé d'abord : les champs ne relisent que les frappes.
-    fn type_in(cx: &mut VisualTestContext, input: &Entity<InputState>, keys: &str) {
+    pub(crate) fn type_in(cx: &mut VisualTestContext, input: &Entity<InputState>, keys: &str) {
         cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
         cx.simulate_keystrokes(keys);
         frame(cx);
     }
 
-    fn create_more(cx: &mut VisualTestContext, view: &Entity<NewWorkspace>) {
+    pub(crate) fn create_more(cx: &mut VisualTestContext, view: &Entity<NewWorkspace>) {
         view.update(cx, |v, cx| {
             v.create_more = true;
             cx.notify();
@@ -1201,16 +1289,32 @@ pub(crate) mod tests {
         frame(cx);
     }
 
-    fn frame(cx: &mut VisualTestContext) {
+    /// Frappe `key` et la relâche : gpui presse le bouton focalisé au relâchement.
+    pub(crate) fn press(cx: &mut VisualTestContext, key: &'static str) {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+        frame(cx);
+    }
+
+    /// Clic sur le bouton d'un toast, une fois son arrivée à l'écran finie.
+    pub(crate) fn click_toast(cx: &mut VisualTestContext, selector: &'static str) {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        frame(cx);
+        click(cx, selector);
+    }
+
+    pub(crate) fn frame(cx: &mut VisualTestContext) {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
     }
 
-    fn dialog_open(cx: &mut VisualTestContext) -> bool {
+    pub(crate) fn dialog_open(cx: &mut VisualTestContext) -> bool {
         cx.update(|window, cx| window.has_active_dialog(cx))
     }
 
-    fn submit_keys() -> &'static str {
+    pub(crate) fn submit_keys() -> &'static str {
         if cfg!(target_os = "macos") {
             "cmd-enter"
         } else {
@@ -1218,7 +1322,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn window(cx: &mut TestAppContext) -> &mut VisualTestContext {
+    pub(crate) fn window(cx: &mut TestAppContext) -> &mut VisualTestContext {
         crate::shell::tests::setup(cx, "[]").1
     }
 
@@ -1319,25 +1423,143 @@ pub(crate) mod tests {
         );
     }
 
-    /// Script du fichier non approuvé : le message, « Avancé » replié ou non, et « Créer » sans setup
-    /// (tâche 11 : invite).
+    fn untrusted_preview() -> v1::CreatePreview {
+        v1::CreatePreview {
+            setup: Some(v1::SetupInfo {
+                source: "file".into(),
+                file: "orca.yaml".into(),
+                script: "make".into(),
+                hash: trust::tests::HASH.into(),
+                policy: "run-by-default".into(),
+                ..Default::default()
+            }),
+            ..preview()
+        }
+    }
+
+    /// Script du fichier non approuvé : dit sans ouvrir « Avancé » ; « Créer » montre le script, et le
+    /// choix relance la création, la saisie intacte. Échap revient au dialogue, rien d'envoyé.
     #[gpui::test]
-    fn untrusted_setup_creates_without_it(cx: &mut TestAppContext) {
-        let cx = window(cx);
-        let mut p = preview();
-        p.setup = Some(v1::SetupInfo {
-            source: "file".into(),
-            file: "orca.yaml".into(),
-            script: "make".into(),
-            policy: "run-by-default".into(),
-            ..Default::default()
+    fn untrusted_setup_asks_first(cx: &mut TestAppContext) {
+        let (shell, cx) = crate::shell::tests::setup(cx, "[]");
+        let hash = trust::tests::HASH;
+        for (button, expected) in [
+            ("trust-run", ("run", hash, false)),
+            ("trust-skip", ("skip", "", false)),
+            ("trust-always", ("run", hash, true)),
+        ] {
+            let (view, sent) = opened(cx, untrusted_preview());
+            assert!(cx.debug_bounds("new-workspace-untrusted").is_some());
+            cx.simulate_keystrokes("h o m a r d");
+            cx.simulate_keystrokes(submit_keys());
+            frame(cx);
+            trust::tests::shown().read_with(cx, |v, _| assert_eq!(v.text.as_ref(), "make"));
+            // ⌘Entrée sur l'invite ne vaut pas « Créer ».
+            cx.simulate_keystrokes(submit_keys());
+            cx.simulate_keystrokes("escape");
+            frame(cx);
+            assert!(sent.borrow().is_empty() && dialog_open(cx), "Échap");
+            assert_eq!(view.read_with(cx, |v, _| v.request().name), "homard");
+            click(cx, "new-workspace-create");
+            // Un aperçu qui change dessous ne change ni la requête ni l'empreinte montrées.
+            view.update_in(cx, |v, window, cx| {
+                let mut other = untrusted_preview();
+                other.setup.as_mut().unwrap().hash = "autre".into();
+                v.set_preview(other, window, cx)
+            });
+            click(cx, button);
+            let sent = sent.borrow();
+            assert_eq!(sent.len(), 1, "{button}");
+            let req = &sent[0].0;
+            assert_eq!(
+                (
+                    req.setup.as_str(),
+                    req.approved_setup_hash.as_str(),
+                    req.always_trust
+                ),
+                expected
+            );
+            assert_eq!(req.name, "homard");
+            assert!(!dialog_open(cx));
+            // Deux dialogues fermés d'un coup : le clavier revient à la coquille.
+            cx.executor().advance_clock(Duration::from_secs(1));
+            frame(cx);
+            let root = shell.read_with(cx, |s, _| s.focus_handle.clone());
+            assert!(cx.update(|window, cx| root.contains_focused(window, cx)));
+        }
+    }
+
+    /// Le démon répond `setup_decision_required` à une création partie sans setup connu : l'aperçu
+    /// est relu, l'invite montre le script, et le choix relance la même création.
+    #[gpui::test]
+    fn required_decision_opens_the_prompt(cx: &mut TestAppContext) {
+        let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, move |m| match m {
+            Method::WorkspaceCreatePreview(_) => {
+                let mut p = untrusted_preview();
+                if !refused.load(std::sync::atomic::Ordering::Relaxed) {
+                    p.setup = None;
+                }
+                Some(Reply::CreatePreview(p))
+            }
+            Method::WorkspaceCreate(c) if c.setup.is_empty() => {
+                refused.store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(Reply::Error(refusal("setup_decision_required")))
+            }
+            Method::WorkspaceCreate(_) => Some(Reply::OperationStarted(v1::OperationStarted {
+                op_id: "op-new".into(),
+            })),
+            _ => None,
         });
-        let (view, _) = opened(cx, p);
-        assert!(
-            cx.debug_bounds("new-workspace-untrusted").is_some(),
-            "dit sans ouvrir « Avancé »"
+        let (_shell, cx) = shell_on(cx, conn, "w2");
+        open_by_keys(cx);
+        cx.simulate_keystrokes("a");
+        cx.simulate_keystrokes(submit_keys());
+        wait_for(cx, "invite", |cx| cx.debug_bounds("trust-run").is_some());
+        click(cx, "trust-run");
+        wait_for(cx, "créé", |cx| !dialog_open(cx));
+        let sent: Vec<_> = creations(&asked)
+            .into_iter()
+            .map(|c| (c.name, c.setup, c.approved_setup_hash))
+            .collect();
+        let hash = trust::tests::HASH.to_owned();
+        assert_eq!(
+            sent,
+            [
+                ("a".into(), "".into(), "".into()),
+                ("a".into(), "run".into(), hash)
+            ]
         );
-        assert_eq!(view.read_with(cx, |v, _| v.request().setup), "skip");
+    }
+
+    /// Setup sauté parce que la branche porte un autre script : un toast avec « Revoir ».
+    #[gpui::test]
+    fn changed_setup_toast(cx: &mut TestAppContext) {
+        let (conn, _dir) = fake(cx, &WORKTREE);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let done = v1::OperationDone {
+            op_id: "op".into(),
+            outcome: Some(Outcome::Result(v1::OperationResult {
+                workspace_id: "api".into(),
+                setup_skipped: "setup_trust_mismatch".into(),
+                ..Default::default()
+            })),
+        };
+        cx.update(|window, cx| {
+            let handle = window.window_handle();
+            let approved = String::new();
+            finish(
+                shell.downgrade(),
+                conn,
+                handle,
+                "w2".into(),
+                false,
+                approved,
+            )(done, cx)
+        });
+        frame(cx);
+        assert_eq!(toasts(cx), 1);
+        assert!(cx.debug_bounds("trust-review").is_some());
     }
 
     /// Autre projet : la case du setup reprend sa politique (ici `skip-by-default`).
@@ -1377,14 +1599,14 @@ pub(crate) mod tests {
     // Par la coquille, sur un faux démon (C13 : aucun vrai démon ; `unknown_method` du démon de la
     // voie B évité).
 
-    const WORKTREE: [&str; 3] = [
+    pub(crate) const WORKTREE: [&str; 3] = [
         nyris_protocol::CAP_PROJECT,
         nyris_protocol::CAP_LAYOUT_WORKSPACE,
         nyris_protocol::CAP_WORKTREE,
     ];
 
     /// Requêtes reçues par le faux démon, dans l'ordre.
-    type Asked = Arc<Mutex<Vec<Method>>>;
+    pub(crate) type Asked = Arc<Mutex<Vec<Method>>>;
 
     /// Faux démon qui annonce `caps` : aperçu `preview()`, instantané de la tâche 2 (révision 7),
     /// une référence ; le reste : `Ok`.
@@ -1394,7 +1616,7 @@ pub(crate) mod tests {
     }
 
     /// `fake`, dont `special` impose des réponses ; rend aussi les requêtes reçues.
-    fn fake_with(
+    pub(crate) fn fake_with(
         cx: &mut TestAppContext,
         caps: &[&str],
         special: impl Fn(&Method) -> Option<Reply> + Send + 'static,
@@ -1434,7 +1656,7 @@ pub(crate) mod tests {
         (Arc::new(conn), dir, asked)
     }
 
-    fn refusal(code: &str) -> v1::Error {
+    pub(crate) fn refusal(code: &str) -> v1::Error {
         v1::Error {
             code: code.into(),
             message: "english".into(),
@@ -1463,7 +1685,7 @@ pub(crate) mod tests {
 
     /// Un aller-retour de plus sur `conn`, dont le faux démon sert les requêtes une à une : ce qui
     /// était parti avant lui a sa réponse, prise en compte.
-    fn round_trip(cx: &mut VisualTestContext, conn: &Arc<Connection>, asked: &Asked) {
+    pub(crate) fn round_trip(cx: &mut VisualTestContext, conn: &Arc<Connection>, asked: &Asked) {
         frame(cx);
         let conn = conn.clone();
         let done = Rc::new(std::cell::Cell::new(false));
@@ -1490,7 +1712,7 @@ pub(crate) mod tests {
     }
 
     /// ⌘N sur `w2` : le dialogue ouvert.
-    fn open_by_keys(cx: &mut VisualTestContext) -> Entity<NewWorkspace> {
+    pub(crate) fn open_by_keys(cx: &mut VisualTestContext) -> Entity<NewWorkspace> {
         OPEN.with(|c| c.borrow_mut().take());
         cx.simulate_keystrokes(new_keys());
         wait_for(cx, "dialogue ouvert", dialog_open);
@@ -1499,7 +1721,7 @@ pub(crate) mod tests {
     }
 
     /// Coquille sur `conn`, instantané de la tâche 2, espace `space` affiché.
-    fn shell_on<'a>(
+    pub(crate) fn shell_on<'a>(
         cx: &'a mut TestAppContext,
         conn: Arc<Connection>,
         space: &str,
@@ -1517,7 +1739,7 @@ pub(crate) mod tests {
     }
 
     /// Attend `cond` (réponses du faux démon sur Tokio), 10 s au plus.
-    fn wait_for(
+    pub(crate) fn wait_for(
         cx: &mut VisualTestContext,
         what: &str,
         mut cond: impl FnMut(&mut VisualTestContext) -> bool,
@@ -1530,7 +1752,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn new_keys() -> &'static str {
+    pub(crate) fn new_keys() -> &'static str {
         if cfg!(target_os = "macos") {
             "cmd-n"
         } else {
@@ -1538,7 +1760,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn toasts(cx: &mut VisualTestContext) -> usize {
+    pub(crate) fn toasts(cx: &mut VisualTestContext) -> usize {
         cx.update(|window, cx| window.notifications(cx).len())
     }
 
@@ -1635,6 +1857,7 @@ pub(crate) mod tests {
                 window.window_handle(),
                 "w2".into(),
                 false,
+                String::new(),
             );
             then(done, cx);
         });
@@ -1663,7 +1886,8 @@ pub(crate) mod tests {
         let run = |cx: &mut VisualTestContext, ws: &str, from: &str| {
             let (shell, conn, done) = (shell.downgrade(), conn.clone(), done(ws));
             cx.update(|window, cx| {
-                finish(shell, conn, window.window_handle(), from.into(), true)(done, cx)
+                let handle = window.window_handle();
+                finish(shell, conn, handle, from.into(), true, String::new())(done, cx)
             });
         };
         let current = |cx: &mut VisualTestContext| shell.read_with(cx, |s, cx| s.current_space(cx));
@@ -1951,7 +2175,8 @@ pub(crate) mod tests {
         };
         cx.update(|window, cx| {
             let handle = window.window_handle();
-            finish(shell.downgrade(), conn, handle, "w2".into(), true)(done, cx)
+            let approved = String::new();
+            finish(shell.downgrade(), conn, handle, "w2".into(), true, approved)(done, cx)
         });
         wait_for(cx, "instantané relu", |cx| {
             shell.read_with(cx, |s, cx| {

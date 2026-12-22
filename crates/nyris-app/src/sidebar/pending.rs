@@ -2,7 +2,7 @@
 //! ou finie en erreur, en tête de son projet (C26). Une création dont le projet n'a pas d'en-tête
 //! déplié (regroupement par statut, projet replié, masqué ou filtré) et un clonage (sans projet)
 //! vont en tête de la racine, sous « Hors projet ». Une suppression n'a pas de ligne : elle se lit
-//! sur la carte de l'espace (tâche 11).
+//! sur la carte de l'espace (`deletion`, `card_line2`, `buttons_el`).
 
 use gpui::{AnyElement, Context, Div, SharedString, Stateful, Window, div, prelude::*, px};
 use gpui_kit::component::button::ButtonVariants as _;
@@ -52,6 +52,8 @@ pub enum PendingAction {
     Cancel(String),
     /// Relance la création, puis ferme l'ancienne.
     Retry(v1::WorkspaceCreate, String),
+    /// Redemande la suppression de l'espace, son état relu et confirmé de nouveau (C26).
+    Delete(String),
     /// Bouton sans effet dans cet état (Réessayer sans requête à relancer).
     Nothing,
 }
@@ -128,13 +130,16 @@ pub(crate) fn dump(row: &Row) -> String {
 /// création (l'espace s'affichera à la fin) puis fermer l'ancienne, une seule fois par ligne. Un
 /// refus : un toast.
 pub fn run(shell: &Shell, action: PendingAction, window: &mut Window, cx: &mut Context<Shell>) {
-    let Some(conn) = project_conn(shell, cx) else {
-        return;
-    };
     let (retry, old) = match action {
         PendingAction::Nothing => return,
+        PendingAction::Delete(id) => {
+            return super::delete::delete_workspace(shell, &id, true, window, cx);
+        }
         PendingAction::Cancel(id) => (None, id),
         PendingAction::Retry(req, id) => (Some(req), id),
+    };
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
     };
     let projects = shell.projects.clone();
     if retry.is_some() && !projects.update(cx, |m, _| m.ops.retry(&old)) {
@@ -176,8 +181,18 @@ fn buttons(op: &v1::Operation) -> Vec<Button> {
         .collect()
 }
 
-/// Opération de la ligne `key` (`op:<id>`).
+/// Suppression de l'espace `id` que montre sa carte : celle en cours, sinon le dernier échec.
+pub(crate) fn deletion<'a>(snap: &'a v1::ProjectSnapshot, id: &str) -> Option<&'a v1::Operation> {
+    let ops = snap.operations.iter();
+    ops.filter(|op| op.kind == "delete" && op.workspace_id == id)
+        .max_by_key(|op| op.error.is_none())
+}
+
+/// Opération de la ligne `key` : `op:<id>`, ou la suppression montrée par la carte `ws:<id>`.
 fn find<'a>(key: &str, snap: Option<&'a v1::ProjectSnapshot>) -> Option<&'a v1::Operation> {
+    if let Some(id) = key.strip_prefix("ws:") {
+        return deletion(snap?, id);
+    }
     let id = key.strip_prefix("op:")?;
     snap?.operations.iter().find(|op| op.op_id == id)
 }
@@ -220,31 +235,10 @@ pub(crate) fn paint(
     };
     let theme = cx.theme();
     let op = snap.operations.iter().find(|o| o.op_id == *op_id);
-    let button = |op: &v1::Operation, which: Button| {
-        let action = action(op, which);
-        let selector = format!("pending-{}-{op_id}", which.id());
-        gpui_kit::component::button::Button::new(SharedString::from(selector.clone()))
-            .debug_selector(move || selector)
-            .label(which.label())
-            .ghost()
-            .xsmall()
-            .tab_stop(false)
-            .on_click(
-                cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Pending(action.clone()))),
-            )
-    };
-    let buttons: Vec<_> = op
-        .map(|op| buttons(op).into_iter().map(|b| button(op, b)).collect())
-        .unwrap_or_default();
-    let tip: Option<SharedString> = error.as_ref().map(|e| error_text(e).into());
-    let (dot, dot_color, line2, color) = match error {
-        Some(e) => (Dot::SetupFailed, theme.danger, error_text(e), theme.danger),
-        None => (
-            Dot::SetupRunning,
-            theme.primary,
-            phase.clone(),
-            theme.muted_foreground,
-        ),
+    let buttons = op.map(|op| buttons_el(op, cx)).unwrap_or_default();
+    let (dot, dot_color) = match error {
+        Some(_) => (Dot::SetupFailed, theme.danger),
+        None => (Dot::SetupRunning, theme.primary),
     };
     let bar = percent.map(|n| {
         div().h(px(2.)).w_full().bg(theme.muted).child(
@@ -267,32 +261,82 @@ pub(crate) fn paint(
             .min_w_0()
             .gap_0p5()
             .child(div().truncate().child(label.clone()))
-            .child(
-                div()
-                    .id(SharedString::from(format!("pending-line2-{op_id}")))
-                    .w_full()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(color)
-                    .child(line2)
-                    .when_some(tip, |line, tip| {
-                        line.tooltip(move |window, cx| {
-                            let tip = tip.clone();
-                            Tooltip::element(move |_, _| {
-                                div()
-                                    .debug_selector(|| "pending-error-tip".into())
-                                    .max_w(px(480.))
-                                    .child(tip.clone())
-                            })
-                            .build(window, cx)
-                        })
-                    }),
-            )
+            .child(state_line(op_id, phase, error.as_ref(), cx))
             .children(bar),
     )
     .children(buttons)
     .into_any_element()
+}
+
+/// Boutons de `op`, hors de l'ordre de Tab (au clavier : le menu de la ligne).
+pub(crate) fn buttons_el(
+    op: &v1::Operation,
+    cx: &Context<SidebarView>,
+) -> Vec<gpui_kit::component::button::Button> {
+    let button = |which: Button| {
+        let action = action(op, which);
+        let selector = format!("pending-{}-{}", which.id(), op.op_id);
+        gpui_kit::component::button::Button::new(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .label(which.label())
+            .ghost()
+            .xsmall()
+            .tab_stop(false)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                // Sur une carte : le clic n'active pas l'espace.
+                cx.stop_propagation();
+                cx.emit(SidebarEvent::Pending(action.clone()))
+            }))
+    };
+    buttons(op).into_iter().map(button).collect()
+}
+
+/// Seconde ligne d'une opération : sa phase, ou son erreur en rouge (entière en infobulle).
+pub(crate) fn state_line(
+    op_id: &str,
+    phase: &str,
+    error: Option<&v1::Error>,
+    cx: &Context<SidebarView>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let tip: Option<SharedString> = error.map(|e| error_text(e).into());
+    let color = if error.is_some() {
+        theme.danger
+    } else {
+        theme.muted_foreground
+    };
+    div()
+        .id(SharedString::from(format!("pending-line2-{op_id}")))
+        .w_full()
+        .min_w_0()
+        .truncate()
+        .text_xs()
+        .text_color(color)
+        // Une seule ligne : la sortie d'un script en a plusieurs.
+        .child(match &tip {
+            Some(tip) => tip.replace('\n', " "),
+            None => phase.to_owned(),
+        })
+        .when_some(tip, |line, tip| {
+            line.tooltip(move |window, cx| {
+                let tip = tip.clone();
+                Tooltip::element(move |_, _| {
+                    div()
+                        .debug_selector(|| "pending-error-tip".into())
+                        .max_w(px(480.))
+                        .child(tip.clone())
+                })
+                .build(window, cx)
+            })
+        })
+}
+
+/// Ce que le lecteur d'écran lit de la suppression `op` d'un espace.
+pub(crate) fn read_deletion(op: &v1::Operation) -> String {
+    match &op.error {
+        Some(e) => format!("échec de la suppression : {}", error_text(e)),
+        None => format!("suppression : {}", op.phase),
+    }
 }
 
 /// Ce que le lecteur d'écran lit de la ligne.
@@ -321,6 +365,13 @@ pub fn error_text(e: &v1::Error) -> String {
 
 pub fn action(op: &v1::Operation, button: Button) -> PendingAction {
     let id = op.op_id.clone();
+    if op.kind == "delete" {
+        return match (button, &op.error) {
+            (Button::Retry, Some(_)) => PendingAction::Delete(op.workspace_id.clone()),
+            (Button::Close, Some(_)) => PendingAction::Cancel(id),
+            _ => PendingAction::Nothing,
+        };
+    }
     match (button, &op.error, &op.retry) {
         (Button::Cancel, None, _) | (Button::Close, Some(_), _) => PendingAction::Cancel(id),
         (Button::Retry, Some(_), Some(retry)) => PendingAction::Retry(retry.clone(), id),

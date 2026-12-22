@@ -25,16 +25,16 @@ use tokio::time::timeout;
 
 use crate::commands::{
     AddProject, ClearPaneTitle, ClosePane, CopyTerminalContext, CopyWorkspaceBranch,
-    CopyWorkspacePath, CreateRepository, FocusNextPane, FocusNextRegion, FocusPrevPane,
-    FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, ForgetWorkspace,
-    GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6,
-    GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject, ImportFromOrca,
-    ImportTerminalConfig, NewTerminal, NewWorkspace, NextWorkspace, OpenPalette, OpenQuickCommands,
-    OpenSettings, PrevWorkspace, RemoveProject, RenamePane, RenameWorkspace, RetryDaemon,
-    RevealWorkspace, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind,
-    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll,
-    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, TogglePinWorkspace,
-    ToggleSidebar, ToggleWorkspaceUnread,
+    CopyWorkspacePath, CreateRepository, DeleteWorkspace, FocusNextPane, FocusNextRegion,
+    FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset,
+    ForgetWorkspace, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
+    GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
+    ImportFromOrca, ImportTerminalConfig, NewTerminal, NewWorkspace, NextWorkspace, OpenPalette,
+    OpenQuickCommands, OpenSettings, PrevWorkspace, RemoveProject, RenamePane, RenameWorkspace,
+    RetryDaemon, RevealWorkspace, RunSetup, SplitDown, SplitRight, TerminalClear, TerminalCopy,
+    TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset,
+    TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
+    TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
 };
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive, status_label};
 use crate::floating::Floating;
@@ -47,7 +47,7 @@ use crate::sidebar::model::{self, ProjectsModel, ProjectsStatus};
 use crate::sidebar::plan::{Plan, Row};
 use crate::sidebar::state::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, clamp_width};
 use crate::sidebar::view::{SidebarEvent, SidebarView};
-use crate::sidebar::{add, import, menu, new_workspace, pending};
+use crate::sidebar::{add, delete, import, menu, new_workspace, pending, trust};
 use crate::terminal::view::offline_hint;
 use crate::workspace::{Emptied, SpaceGone, Workspace};
 
@@ -239,6 +239,7 @@ impl Shell {
                 SidebarEvent::Rename { id, name } => menu::commit_rename(shell, id, name, cx),
                 SidebarEvent::ShowProject(id) => menu::show_project(shell, id, cx),
                 SidebarEvent::Pending(action) => pending::run(shell, action.clone(), window, cx),
+                SidebarEvent::Delete(id) => delete::delete_workspace(shell, id, true, window, cx),
             },
         );
         let lost = cx.on_focus_lost(window, Self::focus_lost);
@@ -1111,6 +1112,8 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|s, _: &NewWorkspace, w, cx| new_workspace::new_workspace(s, w, cx)),
             )
+            .on_action(cx.listener(|s, _: &DeleteWorkspace, w, cx| delete::delete_target(s, w, cx)))
+            .on_action(cx.listener(|s, _: &RunSetup, w, cx| trust::run_setup(s, w, cx)))
             .child(title_bar(&hints, &title, cx))
             .child(
                 div().flex_1().min_h_0().child(
@@ -1353,6 +1356,7 @@ pub(crate) mod tests {
     use crate::keymap::{app_key, install_defaults, load_keymap};
     use crate::menus::AppSettings;
     use crate::settings::Settings;
+    use crate::sidebar::new_workspace::tests as spaces;
     use crate::terminal::link::{Inbound, Outbound};
     use crate::terminal::view::TerminalView;
     use nyris_runtime::client::TerminalUpdate;
@@ -2842,6 +2846,186 @@ pub(crate) mod tests {
         settle(cx);
         assert_eq!(focused_region(&shell, cx), None, "au dialogue");
         assert!(cx.update(|window, cx| window.focused(cx).is_some()));
+    }
+
+    fn delete_keys() -> (&'static str, &'static str) {
+        if cfg!(target_os = "macos") {
+            ("backspace", "cmd-shift-backspace")
+        } else {
+            ("delete", "ctrl-shift-backspace")
+        }
+    }
+
+    /// Faux démon de J3c qui dit chaque espace propre, et la coquille sur `w2`.
+    fn with_clean_spaces(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Shell>,
+        spaces::Asked,
+        tempfile::TempDir,
+        &mut VisualTestContext,
+    ) {
+        let (conn, dir, asked) = spaces::fake_with(cx, &spaces::WORKTREE, |m| match m {
+            Method::WorkspaceDeleteCheck(_) => {
+                Some(response::Result::DeleteCheck(v1::DeleteCheck {
+                    mode: "worktree".into(),
+                    ..Default::default()
+                }))
+            }
+            _ => None,
+        });
+        let (shell, cx) = spaces::shell_on(cx, conn, "w2");
+        (shell, asked, dir, cx)
+    }
+
+    fn select(shell: &Entity<Shell>, key: &str, cx: &mut VisualTestContext) {
+        let sidebar = shell.read_with(cx, |s, _| s.sidebar.clone());
+        cx.update(|window, cx| {
+            window.focus(&sidebar.read(cx).focus_handle().clone(), cx);
+            sidebar.update(cx, |v, _| v.selected = Some(key.into()));
+        });
+        frame(cx);
+    }
+
+    /// « Nouvel espace » ouvert, ⌘⇧⌫ et ⌘N dans « Nom » : ni suppression ni second dialogue, le texte
+    /// reste. Les commandes, dispatchées à la coquille, ne font rien non plus.
+    #[gpui::test]
+    fn shortcuts_inert_while_dialog_open(cx: &mut TestAppContext) {
+        let (shell, asked, _dir, cx) = with_clean_spaces(cx);
+        let view = spaces::open_by_keys(cx);
+        cx.simulate_keystrokes("a b");
+        cx.simulate_keystrokes(delete_keys().1);
+        cx.simulate_keystrokes(spaces::new_keys());
+        let root = shell.read_with(cx, |s, _| s.focus_handle.clone());
+        cx.update(|window, cx| {
+            for action in [
+                Box::new(DeleteWorkspace) as Box<dyn gpui::Action>,
+                Box::new(NewWorkspace),
+                Box::new(RunSetup),
+            ] {
+                root.dispatch_action(action.as_ref(), window, cx);
+            }
+        });
+        frame(cx);
+        let name = view.read_with(cx, |v, cx| v.name.read(cx).value().to_string());
+        assert_eq!(name, "ab");
+        assert!(cx.debug_bounds("delete-confirm").is_none());
+        let deletions = |m: &Method| {
+            matches!(
+                m,
+                Method::WorkspaceDeleteCheck(_) | Method::ProjectSettingsGet(_)
+            )
+        };
+        assert!(!asked.lock().unwrap().iter().any(deletions));
+        // Un seul dialogue : Échap une fois.
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        assert!(!spaces::dialog_open(cx));
+    }
+
+    /// Suppr (⌫ sous macOS) sur la carte sélectionnée : la suppression de cet espace, pas de celui
+    /// affiché. Sur un en-tête : rien.
+    #[gpui::test]
+    fn delete_key_in_sidebar_opens_delete(cx: &mut TestAppContext) {
+        let (shell, asked, _dir, cx) = with_clean_spaces(cx);
+        select(&shell, "project:p-orca", cx);
+        cx.simulate_keystrokes(delete_keys().0);
+        cx.simulate_keystrokes("delete");
+        frame(cx);
+        assert!(!spaces::dialog_open(cx), "en-tête");
+        select(&shell, "ws:w10", cx);
+        cx.simulate_keystrokes(delete_keys().0);
+        spaces::wait_for(cx, "dialogue", spaces::dialog_open);
+        let of_w10 =
+            |m: &Method| matches!(m, Method::WorkspaceDeleteCheck(c) if c.workspace_id == "w10");
+        spaces::wait_for(cx, "vérification", |_| {
+            asked.lock().unwrap().iter().any(of_w10)
+        });
+    }
+
+    /// `confirm_delete` à faux (C11) : la touche seule passe toujours par le dialogue ; ⌘⇧⌫, non.
+    #[gpui::test]
+    fn bare_delete_key_always_confirms(cx: &mut TestAppContext) {
+        let (shell, asked, _dir, cx) = with_clean_spaces(cx);
+        cx.update(|_, cx| {
+            let state = cx.global_mut::<AppSettings>();
+            let off = serde_json::json!({"confirm_delete": false});
+            state.settings.set_root_value("workspaces", off);
+        });
+        let deleted = || {
+            let asked = asked.lock().unwrap();
+            asked
+                .iter()
+                .any(|m| matches!(m, Method::WorkspaceDelete(_)))
+        };
+        select(&shell, "ws:w10", cx);
+        cx.simulate_keystrokes("delete");
+        spaces::wait_for(cx, "dialogue", |cx| {
+            cx.debug_bounds("delete-confirm").is_some()
+        });
+        assert!(!deleted());
+        cx.simulate_keystrokes("escape");
+        frame(cx);
+        select(&shell, "ws:w10", cx);
+        cx.simulate_keystrokes(delete_keys().1);
+        spaces::wait_for(cx, "supprimé", |cx| {
+            assert!(!spaces::dialog_open(cx));
+            deleted()
+        });
+    }
+
+    /// Champ de renommage : ⌫ efface un caractère ; menu de la ligne : rien. Aucun dialogue.
+    #[gpui::test]
+    fn delete_key_stops_at_edit_and_menu(cx: &mut TestAppContext) {
+        let (shell, asked, _dir, cx) = with_clean_spaces(cx);
+        select(&shell, "ws:w10", cx);
+        cx.simulate_keystrokes("f2");
+        frame(cx);
+        cx.simulate_keystrokes("end backspace home delete");
+        frame(cx);
+        let sidebar = shell.read_with(cx, |s, _| s.sidebar.clone());
+        let text = sidebar.read_with(cx, |v, cx| v.editing_text(cx));
+        assert_eq!(text.as_deref(), Some("1"), "`w10` moins ses deux bouts");
+        cx.simulate_keystrokes("escape shift-f10");
+        frame(cx);
+        assert!(cx.debug_bounds("sidebar-menu").is_some());
+        cx.simulate_keystrokes("backspace delete");
+        frame(cx);
+        assert!(!spaces::dialog_open(cx));
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    /// ⌫ avec le focus sur un bouton posé dans la liste : rien, même une carte sélectionnée (C12).
+    /// Ici celui de l'état vide, que Tab atteint ; « Annuler » d'une ligne en attente ne prend le
+    /// focus que d'un lecteur d'écran.
+    #[gpui::test]
+    fn delete_key_ignored_on_list_buttons(cx: &mut TestAppContext) {
+        let (shell, asked, _dir, cx) = with_clean_spaces(cx);
+        shell.update_in(cx, |s, window, cx| {
+            s.activate_workspace("", false, window, cx)
+        });
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            let only_empty = serde_json::json!({"projects": ["p-empty"]});
+            m.update_doc(cx, |d| d.set("filters", Some(only_empty)))
+        });
+        frame(cx);
+        select(&shell, "ws:w10", cx);
+        cx.update(|window, cx| window.focus_next(cx));
+        frame(cx);
+        let list = shell.read_with(cx, |s, cx| s.sidebar.read(cx).focus_handle().clone());
+        cx.update(|window, cx| {
+            assert!(!list.is_focused(window) && list.contains_focused(window, cx));
+        });
+        let selected = shell.read_with(cx, |s, cx| s.sidebar.read(cx).selected.clone());
+        assert_eq!(selected.as_deref(), Some("ws:w10"));
+        cx.simulate_keystrokes("backspace delete");
+        frame(cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        frame(cx);
+        assert!(!spaces::dialog_open(cx));
+        let check = |m: &Method| matches!(m, Method::WorkspaceDeleteCheck(_));
+        assert!(!asked.lock().unwrap().iter().any(check));
     }
 
     /// « Oublier » hors du menu (palette) suit la règle du menu : un worktree vivant ne s'oublie

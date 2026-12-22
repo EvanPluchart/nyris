@@ -66,7 +66,9 @@ actions!(
         GoToWorkspace8,
         GoToWorkspace9,
         ToggleAllProjects,
-        NewWorkspace
+        NewWorkspace,
+        DeleteWorkspace,
+        RunSetup
     ]
 );
 
@@ -461,6 +463,18 @@ pub fn commands() -> Vec<CommandInfo> {
             "Projets",
             &["créer", "worktree", "branche"],
         ),
+        command(
+            DeleteWorkspace,
+            "Supprimer l'espace",
+            "Projets",
+            &["effacer", "worktree", "branche"],
+        ),
+        command(
+            RunSetup,
+            "Relancer le setup",
+            "Projets",
+            &["script", "installer", "orca.yaml"],
+        ),
     ]
 }
 
@@ -497,9 +511,9 @@ mod tests {
         assert_eq!(terminal, 24);
         // Ajouter un projet, créer un dépôt, importer depuis Orca (3), les neuf des menus de la
         // barre (9), la navigation : suivant, précédent, aller à 1 à 9, tout replier (12), et
-        // « Nouvel espace » (J3c, 1).
+        // « Nouvel espace », « Supprimer l'espace », « Relancer le setup » (J3c, 3).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
-        assert_eq!(projets, 25);
+        assert_eq!(projets, 27);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

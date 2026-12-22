@@ -22,6 +22,7 @@ actions!(
         ExpandOrChild,
         ToggleCollapse,
         OpenMenu,
+        DeleteSelected,
     ]
 );
 

@@ -17,6 +17,7 @@ use gpui_kit::component::notification::Notification;
 use nyris_protocol::v1;
 use nyris_runtime::client::ClientError;
 
+use super::pending::deletion;
 use super::plan::label;
 use super::{call, error_text, project_conn, root_workspace};
 use crate::commands as cmd;
@@ -47,6 +48,8 @@ pub enum MenuItem {
     Forget,
     /// Bouton d'une ligne en attente (J3c), envoyé par la barre et non par une commande.
     Pending(super::pending::Button),
+    RunSetup,
+    DeleteWorkspace,
 }
 
 impl MenuItem {
@@ -64,6 +67,8 @@ impl MenuItem {
             MenuItem::RemoveProject => "Retirer le projet…",
             MenuItem::Forget => "Oublier…",
             MenuItem::Pending(button) => button.label(),
+            MenuItem::RunSetup => "Relancer le setup",
+            MenuItem::DeleteWorkspace => "Supprimer l'espace…",
         }
     }
 
@@ -81,6 +86,8 @@ impl MenuItem {
             MenuItem::RemoveProject => Box::new(cmd::RemoveProject),
             MenuItem::Forget => Box::new(cmd::ForgetWorkspace),
             MenuItem::Pending(_) => Box::new(gpui::NoAction),
+            MenuItem::RunSetup => Box::new(cmd::RunSetup),
+            MenuItem::DeleteWorkspace => Box::new(cmd::DeleteWorkspace),
         }
     }
 }
@@ -117,7 +124,8 @@ pub fn is_project_root(ws: &v1::Workspace, snapshot: &v1::ProjectSnapshot) -> bo
 }
 
 /// Entrées du menu d'un espace, dans l'ordre. Jamais « Oublier » sur une racine : le démon le
-/// refuse (`invalid_argument`), on y retire le projet.
+/// refuse (`invalid_argument`), on y retire le projet. « Relancer le setup » : là où un setup s'est
+/// déjà fini. « Supprimer l'espace » : un worktree encore là, qui n'est pas en train de partir.
 pub fn workspace_items(ws: &v1::Workspace, snapshot: &v1::ProjectSnapshot) -> Vec<MenuItem> {
     use MenuItem::*;
     let root = is_project_root(ws, snapshot);
@@ -132,6 +140,15 @@ pub fn workspace_items(ws: &v1::Workspace, snapshot: &v1::ProjectSnapshot) -> Ve
         (!ws.project_id.is_empty()).then_some(HideProject),
         root.then_some(RemoveProject),
         (!root && (gone || ws.kind == "folder")).then_some(Forget),
+        (!gone
+            && ws.kind == "worktree"
+            && matches!(ws.setup_state.as_str(), "succeeded" | "failed"))
+        .then_some(RunSetup),
+        (!root
+            && !gone
+            && ws.kind == "worktree"
+            && deletion(snapshot, &ws.id).is_none_or(|op| op.error.is_some()))
+        .then_some(DeleteWorkspace),
     ]
     .into_iter()
     .flatten()
@@ -145,14 +162,14 @@ pub fn project_items() -> Vec<MenuItem> {
 }
 
 /// Ce qu'une commande vise.
-enum Target {
+pub(crate) enum Target {
     Space(Box<v1::Workspace>),
     Project(Box<v1::Project>),
 }
 
 /// La ligne sélectionnée si le focus est dans la barre (espace, en-tête ou ligne masquée d'un
 /// projet), sinon l'espace affiché ; hors projet, ou ligne sans cible : rien.
-fn target(shell: &Shell, window: &Window, cx: &App) -> Option<Target> {
+pub(crate) fn target(shell: &Shell, window: &Window, cx: &App) -> Option<Target> {
     let snap = shell.projects.read(cx).snapshot()?;
     let sidebar = shell.sidebar.read(cx);
     let key = if sidebar.focus_handle().contains_focused(window, cx) {
@@ -171,7 +188,8 @@ fn target(shell: &Shell, window: &Window, cx: &App) -> Option<Target> {
     Some(Target::Project(Box::new(project.clone())))
 }
 
-fn space(shell: &Shell, window: &Window, cx: &App) -> Option<v1::Workspace> {
+/// L'espace visé ; rien sur un projet.
+pub(crate) fn space(shell: &Shell, window: &Window, cx: &App) -> Option<v1::Workspace> {
     match target(shell, window, cx)? {
         Target::Space(ws) => Some(*ws),
         Target::Project(_) => None,
@@ -216,7 +234,7 @@ fn live_terminals(shell: &Shell, cx: &App, keep: impl Fn(&v1::Workspace) -> bool
     })
 }
 
-fn terminals_closed(n: u32) -> Option<String> {
+pub(crate) fn terminals_closed(n: u32) -> Option<String> {
     match n {
         0 => None,
         1 => Some("1 terminal sera fermé.".into()),
@@ -225,7 +243,7 @@ fn terminals_closed(n: u32) -> Option<String> {
 }
 
 /// Requête au démon ; faite : `done`, refusée : un toast.
-fn request<R: Send + 'static>(
+pub(crate) fn request<R: Send + 'static>(
     cx: &mut App,
     req: impl Future<Output = Result<R, ClientError>> + Send + 'static,
     done: impl FnOnce(&mut App) + 'static,
@@ -385,7 +403,7 @@ fn hidden(project_id: String, hidden: bool) -> v1::ProjectUpdate {
 }
 
 /// Dialogue de confirmation : « Annuler » (Échap) ou `ok` (Entrée), qui lance `run`.
-fn confirm(
+pub(crate) fn confirm(
     window: &mut Window,
     cx: &mut App,
     title: String,
@@ -431,9 +449,13 @@ fn confirm(
 /// « Retirer le projet… » : après confirmation, le démon l'oublie et ferme ses terminaux ; le
 /// dossier reste sur le disque.
 pub fn remove_project(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
-    let Some(p) = project(shell, window, cx) else {
-        return;
-    };
+    if let Some(p) = project(shell, window, cx) {
+        remove(shell, p, window, cx);
+    }
+}
+
+/// « Retirer le projet… » de `p`.
+pub(crate) fn remove(shell: &Shell, p: v1::Project, window: &mut Window, cx: &mut Context<Shell>) {
     let Some(conn) = project_conn(shell, cx) else {
         return;
     };
@@ -453,9 +475,18 @@ pub fn remove_project(shell: &Shell, window: &mut Window, cx: &mut Context<Shell
 /// « Oublier l'espace… » : un espace disparu ou un dossier, après confirmation ; jamais la racine
 /// d'un projet (on retire le projet) ni un worktree encore là (refus local, comme le menu).
 pub fn forget(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
-    let Some(ws) = space(shell, window, cx) else {
-        return;
-    };
+    if let Some(ws) = space(shell, window, cx) {
+        forget_space(shell, ws, window, cx);
+    }
+}
+
+/// « Oublier l'espace… » de `ws`.
+pub(crate) fn forget_space(
+    shell: &Shell,
+    ws: v1::Workspace,
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+) {
     let Some(snap) = shell.projects.read(cx).snapshot() else {
         return;
     };
@@ -543,6 +574,33 @@ mod tests {
         let live = items("w10");
         assert!(!live.contains(&Forget), "ni disparu ni dossier : {live:?}");
         assert!(!live.contains(&CopyBranch), "HEAD détachée : {live:?}");
+    }
+
+    /// « Supprimer l'espace… » : un worktree encore là et qui ne part pas déjà ; « Relancer le
+    /// setup » : un setup déjà fini. Toujours à la fin du menu.
+    #[test]
+    fn delete_and_setup_entries() {
+        let mut snap = fixture();
+        let at = |snap: &v1::ProjectSnapshot, id: &str| {
+            let ws = snap.workspaces.iter().find(|w| w.id == id).unwrap();
+            workspace_items(ws, snap)
+        };
+        assert_eq!(at(&snap, "w10").last(), Some(&DeleteWorkspace));
+        for id in ["orca", "notes", "gone"] {
+            assert!(!at(&snap, id).contains(&DeleteWorkspace), "{id}");
+        }
+        assert!(!at(&snap, "w10").contains(&RunSetup), "sans setup");
+        let ws = snap.workspaces.iter_mut().find(|w| w.id == "w10").unwrap();
+        ws.setup_state = "failed".into();
+        assert!(at(&snap, "w10").ends_with(&[RunSetup, DeleteWorkspace]));
+        snap.operations = vec![v1::Operation {
+            kind: "delete".into(),
+            workspace_id: "w10".into(),
+            ..Default::default()
+        }];
+        assert!(!at(&snap, "w10").contains(&DeleteWorkspace), "en cours");
+        snap.operations[0].error = Some(v1::Error::default());
+        assert!(at(&snap, "w10").contains(&DeleteWorkspace), "échouée");
     }
 
     /// Espace dossier d'un groupe : ni projet à masquer ni à retirer, mais oubliable.
