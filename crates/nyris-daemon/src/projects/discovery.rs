@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use nyris_protocol::v1;
@@ -21,6 +21,19 @@ fn db_err(e: rusqlite::Error) -> v1::Error {
     err("db", e.to_string())
 }
 
+/// Verrou de relecture de l'emplacement `checkout_id` : deux relectures d'un même emplacement ne se
+/// croisent jamais (une liste plus ancienne validée après une plus récente retirerait un espace
+/// vivant) ; un dépôt lent ne bloque pas les autres.
+fn refresh_lock(checkout_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    // ponytail: la table ne se vide jamais, une entrée par emplacement relu ; élaguer si ça compte.
+    static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    lock(&LOCKS)
+        .entry(checkout_id.to_owned())
+        .or_default()
+        .clone()
+}
+
 /// Relit les worktrees de l'emplacement `checkout_id` et les joint, par `path_key`, à ses espaces
 /// vivants : nouvel espace `external` pour un worktree inconnu, `gone_at` pour un espace que git ne
 /// liste plus, faits git en mémoire pour les autres. Une erreur de git n'écrit rien. `true` (et
@@ -29,6 +42,8 @@ pub(crate) async fn refresh_checkout(
     projects: &Projects,
     checkout_id: &str,
 ) -> Result<bool, v1::Error> {
+    // Tenu de la liste de git jusqu'aux faits en mémoire.
+    let _serial = refresh_lock(checkout_id).lock_owned().await;
     let path = {
         let db = projects.db();
         let checkout = db
@@ -47,6 +62,8 @@ pub(crate) async fn refresh_checkout(
         }
         checkout.path
     };
+    // Avant la liste : une ligne écrite après (par `add`, tâche 5) n'est jamais jugée sur elle.
+    let started = now_ms();
     let listed: Vec<Listed> = worktrees(Path::new(&path))
         .await?
         .into_iter()
@@ -75,7 +92,7 @@ pub(crate) async fn refresh_checkout(
     // écrit entre-temps. `path_key` y fait quelques `canonicalize`, jamais d'appel git ni d'`await`.
     let (facts, dead, rows_changed) = projects
         .db()
-        .in_transaction(|db| join(db, checkout_id, &listed, now_ms()))
+        .in_transaction(|db| join(db, checkout_id, &listed, started))
         .map_err(db_err)?;
 
     // Après la validation : la révision ne précède jamais les lignes.
@@ -107,7 +124,8 @@ struct Listed {
 }
 
 /// Jointure des fiches `listed` avec les espaces de `checkout_id`. Rend les faits par espace vivant,
-/// les espaces qui ne le sont pas (ou plus) et si une ligne a été écrite.
+/// les espaces qui ne le sont pas (ou plus) et si une ligne a été écrite. `now` : début de la liste
+/// (`gone_at`, `created_at`).
 fn join(
     db: &crate::db::Db,
     checkout_id: &str,
@@ -132,6 +150,8 @@ fn join(
                 matched.insert(i);
                 facts.insert(w.id, listed[i].facts.clone());
             }
+            // Écrite après le début de la liste : la prochaine relecture en jugera.
+            None if w.created_at >= now => {}
             // Un `prunable` reste listé : seul un worktree absent de la liste disparaît.
             None => {
                 w.gone_at = Some(now);
@@ -599,6 +619,94 @@ mod tests {
             assert_eq!(*projects.git.lock().unwrap(), facts);
             assert!(no_event(&mut events));
         }
+    }
+
+    /// Une relecture lente (liste prise, validation retardée) et une seconde, lancée après un
+    /// `worktree add` : le nouveau worktree reste vivant. Le `git` du `PATH` de la première est une
+    /// enveloppe qui garde la sortie du vrai git, marque `listed`, puis attend 2 s.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_refreshes_keep_new_worktree() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _) = repo_and_wt(dir.path());
+        let projects = seeded(dir.path(), &repo);
+        let path = std::env::var_os("PATH").unwrap();
+        let real = std::env::split_paths(&path)
+            .map(|d| d.join("git"))
+            .find(|g| g.is_file())
+            .expect("git dans le PATH");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let listed = dir.path().join("listed");
+        let wrapper = bin.join("git");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n'{}' \"$@\" > '{out}' || exit $?\ntouch '{}'\nsleep 2\ncat '{out}'\n",
+                real.display(),
+                listed.display(),
+                out = dir.path().join("out").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut slow = isolated_env(dir.path());
+        let joined = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
+        slow.push((
+            "PATH".into(),
+            joined.unwrap().to_string_lossy().into_owned(),
+        ));
+        set_env(slow);
+
+        let first = tokio::spawn({
+            let projects = projects.clone();
+            async move { refresh_checkout(&projects, "c").await }
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !listed.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("première liste prise");
+        sh_git(&repo, &["worktree", "add", "-q", "-b", "x", "../x"]);
+        set_env(isolated_env(dir.path()));
+        refresh_checkout(&projects, "c").await.unwrap();
+        first.await.unwrap().unwrap();
+
+        let all = rows(&projects);
+        assert!(all.iter().all(|w| w.gone_at.is_none()), "{all:?}");
+        assert_eq!(all.len(), 3, "{all:?}");
+        row_at(&projects, &dir.path().join("x"));
+    }
+
+    /// Ligne écrite hors relecture (`add`, tâche 5) après le début de la liste qui l'ignore : jamais
+    /// retirée sur cette liste.
+    #[test]
+    fn row_newer_than_listing_is_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = seeded(dir.path(), dir.path());
+        let started = now_ms();
+        for (id, created_at) in [("neuf", started), ("ancien", started - 1)] {
+            projects
+                .db()
+                .workspace_upsert(&WorkspaceRow {
+                    id: id.into(),
+                    checkout_id: Some("c".into()),
+                    path: dir.path().join(id).display().to_string(),
+                    kind: "worktree".into(),
+                    instance_id: id.into(),
+                    origin: "nyris".into(),
+                    created_at,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let (_, dead, changed) = join(&projects.db(), "c", &[], started).unwrap();
+        assert_eq!((dead, changed), (vec!["ancien".to_owned()], true));
+        let neuf = projects.db().workspace("neuf").unwrap().unwrap();
+        assert_eq!(neuf.gone_at, None);
     }
 
     #[tokio::test]
