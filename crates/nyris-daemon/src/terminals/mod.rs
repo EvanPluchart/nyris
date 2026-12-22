@@ -53,7 +53,7 @@ const RECONNECT_MAX: Duration = Duration::from_secs(10);
 /// Attente du pty-host par `TerminalCreate` juste après le démarrage du démon.
 const HOST_WAIT: Duration = Duration::from_secs(5);
 /// Événements gardés pour une connexion lente avant `Lagged`.
-const EVENTS: usize = 256;
+pub(crate) const EVENTS: usize = 256;
 /// Taille d'un PTY découvert par ses octets avant la réponse à `List` : cas rare, l'hôte écrit ses
 /// réponses avant le rejeu, sauf la part déjà écrite quand la requête lui parvient.
 const ADOPTED_SIZE: (u16, u16) = (80, 24);
@@ -1055,6 +1055,11 @@ impl Terminals {
         client?;
         // Connexion du moment : celle d'avant l'attente a pu tomber entre-temps.
         let client = self.wait_host().await?;
+        shell::refuse_batch(
+            &argv,
+            cfg!(windows),
+            client.supports(crate::pty_host::BATCH),
+        )?;
         // Plus aucune attente d'ici l'inscription : la réservation ne survit pas à un demandeur parti.
         let reserved = self.reserve()?;
         let id = uuid::Uuid::now_v7().to_string();
@@ -1675,6 +1680,11 @@ pub(crate) mod tests {
     /// Terminal inscrit et vivant pour le démon, sans PTY (tests des autres modules).
     pub(crate) fn add_live(terminals: &Terminals, id: &str) {
         add(terminals, id);
+    }
+
+    /// Sortie notée du terminal `id`, sans évènement.
+    pub(crate) fn set_exit(terminals: &Terminals, id: &str, code: i32) {
+        terminals.get(id).unwrap().meta().exit = Some(Some(code));
     }
 
     fn add(terminals: &Terminals, id: &str) -> Arc<Terminal> {

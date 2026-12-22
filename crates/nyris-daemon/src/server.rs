@@ -128,6 +128,9 @@ pub(crate) async fn run_with(
         source,
     })?;
     let host_id = db.host_id();
+    if let Err(e) = db.setups_settle_exited() {
+        tracing::error!(error = %e, "base : setups finis avant l'arrêt");
+    }
     let db = Arc::new(Mutex::new(db));
     // En arrière-plan : ni le démarrage ni `GetStatus` n'attendent le pty-host. Les terminaux connus
     // sont restaurés (point de reprise et journal) avant la connexion au pty-host.

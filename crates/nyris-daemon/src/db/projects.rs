@@ -460,8 +460,8 @@ impl Db {
             .collect()
     }
 
-    /// Approuve `hash` à `at`, et ne garde que les `TRUST_KEPT` plus récentes de `(checkout_id, file,
-    /// kind)`. Celle-ci reste toujours, même datée d'avant les autres (horloge reculée).
+    /// Approuve `hash` à `at`, et ne garde avec elle que les plus récentes de `(checkout_id, file, kind)`,
+    /// `TRUST_KEPT` en tout. Elle reste toujours, même datée d'avant les autres (horloge reculée).
     pub fn trust_add(
         &self,
         checkout_id: &str,
@@ -480,8 +480,9 @@ impl Db {
             &format!(
                 "DELETE FROM hook_trust WHERE checkout_id = ?1 AND file = ?2 AND kind = ?3 \
                  AND hash <> ?4 AND rowid NOT IN (SELECT rowid FROM hook_trust \
-                 WHERE checkout_id = ?1 AND file = ?2 AND kind = ?3 \
-                 ORDER BY approved_at DESC, rowid DESC LIMIT {TRUST_KEPT})"
+                 WHERE checkout_id = ?1 AND file = ?2 AND kind = ?3 AND hash <> ?4 \
+                 ORDER BY approved_at DESC, rowid DESC LIMIT {})",
+                TRUST_KEPT - 1
             ),
             [checkout_id, file, kind, hash],
         )?;
@@ -530,6 +531,17 @@ impl Db {
             [terminal_id, state],
         )?;
         Ok(n > 0)
+    }
+
+    /// Setups `running` dont le terminal a une sortie notée (démon mort avant d'en tirer l'état) : code 0,
+    /// `succeeded`, sinon `failed`. Au démarrage, avant la restauration, qui oublie les terminaux sortis.
+    pub fn setups_settle_exited(&self) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE workspaces SET setup_state = iif(t.exit_code = 0, 'succeeded', 'failed') \
+             FROM terminals t WHERE t.id = setup_terminal_id AND t.exited_at IS NOT NULL \
+             AND setup_state = 'running'",
+            [],
+        )
     }
 
     pub fn group_upsert(&self, g: &GroupRow) -> rusqlite::Result<()> {
@@ -738,6 +750,7 @@ mod tests {
         db.trust_add("c", "orca.yaml", "setup", "vieux", -1)
             .unwrap();
         assert!(hashes().contains(&"vieux".to_owned()));
+        assert_eq!(hashes().len(), super::TRUST_KEPT);
         assert_eq!(
             db.trust_hashes("c", "nyris.yaml", "setup").unwrap(),
             ["autre"]

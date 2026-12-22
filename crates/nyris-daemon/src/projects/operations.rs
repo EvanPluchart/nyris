@@ -1,6 +1,7 @@
 //! Registre des opérations longues (création, suppression, clonage d'espaces) et contexte commun des
 //! requêtes de worktrees.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,7 +13,10 @@ use crate::server::WriteGate;
 use crate::terminals::Terminals;
 
 /// Ce qu'une requête de worktrees, ou une opération lancée par elle, touche. Une opération ne tient le
-/// `WriteGate` que pendant chaque écriture en base, jamais pendant git ou un script.
+/// `WriteGate` que pendant chaque écriture en base, jamais pendant git ou un script. Seule exception, le
+/// lancement d'un setup (`runner::start_setup`, `SetupRun` compris) : un `git rev-parse` et la création du
+/// terminal y passent sous la barrière, bornés, pour que `running` soit écrit dès que le script tourne.
+/// Le script lui-même tourne hors d'elle.
 #[derive(Clone)]
 #[allow(dead_code)] // ponytail: `writes` lu par la tâche 5
 pub(crate) struct OpCtx {
@@ -30,11 +34,30 @@ pub(crate) struct Operations {
     /// Arrêt commencé : plus aucune opération ne démarre (`db`), les cours sont annulés puis nettoyés
     /// avant la fermeture du `WriteGate`.
     closing: AtomicBool,
+    /// Espaces dont un setup est en cours de lancement (`starting`).
+    starting: Mutex<HashSet<String>>,
+}
+
+/// Lancement en cours d'un setup, jusqu'à sa destruction.
+pub(crate) struct Starting<'a>(&'a Operations, String);
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.starting).remove(&self.1);
+    }
 }
 
 impl Operations {
     pub(crate) fn list(&self) -> Vec<v1::Operation> {
         lock(&self.ops).clone()
+    }
+
+    /// Réserve le lancement du setup de l'espace ; `None` s'il est déjà en cours. N'attend jamais :
+    /// l'appelant tient la barrière d'écriture, que l'arrêt attend.
+    pub(crate) fn starting(&self, workspace_id: &str) -> Option<Starting<'_>> {
+        lock(&self.starting)
+            .insert(workspace_id.into())
+            .then(|| Starting(self, workspace_id.into()))
     }
 
     /// Annule l'opération `op_id` ; inconnue : `not_found`.

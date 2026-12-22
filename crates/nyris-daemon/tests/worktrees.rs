@@ -286,18 +286,6 @@ async fn changed_or_unapproved_setup_never_runs() {
     assert!(ran("lance-local") && !ran("lance-a") && !ran("lance-b"));
 }
 
-/// Script fini avant même que le démon note son terminal : jamais bloqué sur `running`.
-#[tokio::test]
-async fn fast_setup_settles() {
-    let mut home = Home::new().await;
-    let f = home.with_worktree("wt", &yaml("true")).await;
-    let hash = f.hash().await;
-    for _ in 0..5 {
-        f.conn.setup_run(&f.ws, &hash).await.unwrap();
-        f.setup("succeeded").await;
-    }
-}
-
 /// Première commande en échec : le reste ne tourne pas.
 #[tokio::test]
 async fn setup_failure_marks_failed() {
@@ -387,4 +375,28 @@ async fn setup_survives_daemon_restart() {
     assert_eq!(f.workspace(|_| true).await.setup_state, "running");
     release(fifo).await;
     f.setup("succeeded").await;
+}
+
+/// Démon mort entre la sortie notée et l'état du setup : au démarrage, le code connu fait foi.
+#[tokio::test]
+async fn exit_noted_before_restart_settles() {
+    let mut home = Home::new().await;
+    let (_fifo, script) = waits_for_release(&home);
+    let mut f = home.with_worktree("wt", &script).await;
+    let hash = f.hash().await;
+    for (code, state) in [
+        (Some(0), "succeeded"),
+        (Some(3), "failed"),
+        (None, "failed"),
+    ] {
+        f.conn.setup_run(&f.ws, &hash).await.unwrap();
+        let ws = f.setup("running").await;
+        home.stop(f.conn).await;
+        {
+            let db = nyris_daemon::db::open(&home.paths.db_path).unwrap();
+            db.terminal_exited(&ws.setup_terminal_id, code).unwrap();
+        }
+        f.conn = home.connect().await;
+        assert_eq!(f.setup(state).await.setup_terminal_id, ws.setup_terminal_id);
+    }
 }

@@ -390,6 +390,16 @@ pub(super) fn int(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
 }
 
+/// Dépôt de cette machine (Orca `isRepoOnCatalogHost`) : ni `connectionId` ni autre hôte. Valeur
+/// illisible : non.
+fn on_local_host(repo: &Value) -> bool {
+    let host = |key: &str| match &repo[key] {
+        Value::Null => Some(""),
+        v => v.as_str().map(str::trim),
+    };
+    host("connectionId") == Some("") && matches!(host("executionHostId"), Some("" | "local"))
+}
+
 fn array(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
@@ -742,13 +752,21 @@ pub(crate) fn plan(domains: &Domains, nyris: &Existing, selected: &[String]) -> 
             (None, None)
         };
         let follow = project.is_some() && (!explicit || chosen(&id));
-        // Confiances des scripts, dépôt déjà connu compris ; elles suivent leur dépôt.
-        if let Some((c, _)) = &checkout {
+        // Confiances des scripts, dépôt déjà connu compris ; elles suivent leur dépôt. Celles d'un autre
+        // hôte n'ont pas été données pour le checkout d'ici, même au même chemin.
+        if let Some((c, _)) = checkout.as_ref().filter(|_| on_local_host(repo)) {
             let mut same = array(domains.get("repos"))
                 .iter()
                 .filter(|r| r["id"] == id.as_str());
             let one_host = same.nth(1).is_none();
-            if let Some(import) = trusted.learn(c, &ui["trustedOrcaHooks"][&id], one_host) {
+            let entry = &ui["trustedOrcaHooks"][&id];
+            // Non choisi : montré sans être retenu, un autre dépôt au même chemin peut les apporter.
+            let import = if follow {
+                trusted.learn(c, entry, one_host)
+            } else {
+                trusted.clone().learn(c, entry, one_host)
+            };
+            if let Some(import) = import {
                 plan.items.push(item("trust", &id, &label, &path, NEW));
                 if follow {
                     plan.trusts.push(import);
@@ -1897,7 +1915,7 @@ mod tests {
         let profile = orca_profile(&user_data, "p");
         // `rb` : même identifiant sur deux hôtes.
         let mut remote = repo("rb", "/ailleurs/b");
-        remote["hostId"] = json!("ssh");
+        remote["executionHostId"] = json!("ssh:box");
         profile.put_document(
             "repos",
             &json!([repo("ra", &a), repo("rb", &b), remote, repo("rc", &c)]),
@@ -1945,6 +1963,103 @@ mod tests {
         // Tout est connu : plus rien à proposer.
         let (again, _, _) = run(&projects, &user_data, true, &[]);
         assert_eq!(trusts(&again), []);
+    }
+
+    /// Dépôt d'un autre hôte : rien n'est accordé au checkout local, même au même chemin, même quand il
+    /// est seul à le porter. L'aperçu n'en dit rien.
+    #[test]
+    fn remote_repos_grant_no_trust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data = tmp.path().join("orca");
+        let [a, b, c] = ["a", "b", "c"].map(|n| dir(tmp.path(), n));
+        let on = |id: &str, path: &str, connection: Value, host: Value| {
+            let mut r = repo(id, path);
+            r["connectionId"] = connection;
+            r["executionHostId"] = host;
+            r
+        };
+        let no = Value::Null;
+        let profile = orca_profile(&user_data, "p");
+        profile.put_document(
+            "repos",
+            &json!([
+                on("avant", &a, json!("box"), no.clone()),
+                on("local", &a, json!(" "), json!("local")),
+                on("ssh", &a, no.clone(), json!("ssh:box")),
+                on("runtime", &a, json!(""), json!("runtime:env")),
+                // Reste d'une connexion à côté de `local` : pas prouvé local.
+                on("reste", &a, json!("box"), json!("local")),
+                on("illisible", &a, no.clone(), json!(3)),
+                on("seul-connexion", &b, json!("box"), no.clone()),
+                on("seul-hote", &c, no, json!("ssh:box")),
+            ]),
+            1,
+        );
+        let entry = json!({ "all": { "approvedAt": 7 },
+                            "setup": { "contentHash": "h", "approvedAt": 5 } });
+        let ids = [
+            "avant",
+            "ssh",
+            "runtime",
+            "reste",
+            "illisible",
+            "seul-connexion",
+            "seul-hote",
+        ];
+        let hooks: Map<String, Value> = ids
+            .map(|id| (id.to_owned(), entry.clone()))
+            .into_iter()
+            .collect();
+        profile.put_document("ui", &json!({ "trustedOrcaHooks": hooks }), 1);
+        let projects = nyris(tmp.path());
+        // Import, puis relance sur des projets connus.
+        for _ in 0..2 {
+            for dry_run in [true, false] {
+                let (report, _, _) = run(&projects, &user_data, dry_run, &[]);
+                assert_eq!(trusts(&report), []);
+            }
+            let db = projects.db();
+            for c in db.checkouts().unwrap() {
+                assert_eq!(c.always_trusted_at, None, "{}", c.path);
+                assert!(
+                    db.trust_hashes(&c.id, "orca.yaml", "setup")
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+        // Le dépôt local du même chemin garde les siennes.
+        let hooks = json!({ "trustedOrcaHooks": { "avant": entry, "local": entry } });
+        profile.put_document("ui", &hooks, 1);
+        let (report, _, _) = run(&projects, &user_data, false, &[]);
+        assert_eq!(trusts(&report), [("local", New)]);
+    }
+
+    /// Deux dépôts locaux au même chemin : les confiances des deux arrivent, et celles du seul choisi ne
+    /// se perdent pas dans l'autre.
+    #[test]
+    fn two_repos_on_one_path_keep_both_trusts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data = tmp.path().join("orca");
+        let a = dir(tmp.path(), "a");
+        let profile = orca_profile(&user_data, "p");
+        profile.put_document("repos", &json!([repo("ra", &a), repo("rb", &a)]), 1);
+        let projects = nyris(tmp.path());
+        run(&projects, &user_data, false, &[]);
+        let entry = |own: &str| json!({ "setup": { "contentHash": "h", "approvedAt": 5, "previousContentHashes": [own] } });
+        let hooks = json!({ "trustedOrcaHooks": { "ra": entry("a"), "rb": entry("b") } });
+        profile.put_document("ui", &hooks, 1);
+        let hashes = || {
+            let db = projects.db();
+            let c = &db.checkouts().unwrap()[0].id;
+            let mut all = db.trust_hashes(c, "orca.yaml", "setup").unwrap();
+            all.sort();
+            all
+        };
+        run(&projects, &user_data, false, &["rb"]);
+        assert_eq!(hashes(), ["b", "h"]);
+        run(&projects, &user_data, false, &[]);
+        assert_eq!(hashes(), ["a", "b", "h"]);
     }
 
     /// Dépôt déjà connu de Nyris : ses confiances arrivent à la relance, en ajout seul, et seulement s'il

@@ -12,10 +12,12 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use nyris_protocol::v1;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 use super::config::LocalHooks;
 use super::discovery::db_err;
@@ -23,6 +25,10 @@ use super::operations::OpCtx;
 use super::trust::{Approved, Setup};
 use super::{Projects, cmd_runner, err, git};
 use crate::db::{CheckoutRow, WorkspaceRow};
+
+/// Attente du pty-host pour créer un terminal : au-delà des 10 s que `Terminals::create` passe au pire
+/// avant de lui demander.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Texte du lanceur : `.cmd` si `windows`, sinon bash. `title` : titre du terminal (OSC 0).
 pub(crate) fn runner_text(script: &str, title: &str, windows: bool) -> String {
@@ -196,7 +202,15 @@ async fn launch(
         workspace_id: ws.id.clone(),
         ..Default::default()
     };
-    ctx.terminals.create(create).await
+    // Borné : l'arrêt attend la barrière que tient l'appelant, un pty-host muet ne le retient pas.
+    timeout(LAUNCH_TIMEOUT, ctx.terminals.create(create))
+        .await
+        .unwrap_or_else(|_| {
+            Err(err(
+                "pty_host_unavailable",
+                "pty-host did not answer in time",
+            ))
+        })
 }
 
 /// Oublie le terminal, en le tuant s'il vit, sauf `only_if_exited`.
@@ -205,8 +219,14 @@ async fn forget(ctx: &OpCtx, terminal_id: &str, only_if_exited: bool) {
         terminal_id: terminal_id.into(),
         only_if_exited,
     };
-    if let Err(e) = ctx.terminals.kill(kill).await {
-        tracing::debug!(terminal_id, code = %e.code, "terminal de setup gardé");
+    // Borné comme `launch`.
+    match timeout(LAUNCH_TIMEOUT, ctx.terminals.kill(kill)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::debug!(terminal_id, code = %e.code, "terminal de setup gardé"),
+        Err(_) => tracing::warn!(
+            terminal_id,
+            "terminal de setup : pas de réponse du pty-host"
+        ),
     }
 }
 
@@ -218,23 +238,18 @@ pub(crate) async fn start_setup(
     ws: &WorkspaceRow,
     script: &Approved,
 ) -> Result<String, v1::Error> {
-    // ponytail: un verrou pour tous les espaces, tenu le temps de créer un terminal (10 s au pire) ; un par
-    // espace si des lancements se gênent.
-    static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _starting = STARTING.lock().await;
+    let conflict = || err("conflict", "setup is still running");
+    let starting = ctx.projects.operations.starting(&ws.id);
+    let _starting = starting.ok_or_else(conflict)?;
     ctx.terminals.wait_restored().await;
     let (ws, checkout) = target(ctx, &ws.id)?;
     let previous = ws.setup_terminal_id.clone();
     let alive = |t: &String| ctx.terminals.ended(t).is_none();
     if ws.setup_state == "running" && previous.as_ref().is_some_and(alive) {
-        return Err(err("conflict", "setup is still running"));
+        return Err(conflict());
     }
     let terminal = launch(ctx, &ws, &checkout, "Setup", script).await?;
-    let written = ctx
-        .projects
-        .db()
-        .workspace_set_setup(&ws.id, "running", Some(&terminal));
-    match written {
+    match track(ctx, &ws.id, &terminal) {
         Ok(true) => {}
         // Espace oublié entre-temps, ou base en échec : personne ne suivrait ce script.
         other => {
@@ -242,16 +257,26 @@ pub(crate) async fn start_setup(
             return Err(other.map_or_else(db_err, |_| unknown(&ws.id)));
         }
     }
-    // Fini avant d'être noté : `watch_setups` n'a rien reconnu.
-    if let Some(code) = ctx.terminals.ended(&terminal) {
-        settle(&ctx.projects, &terminal, code);
-    }
-    ctx.projects.changed();
     // Après le lancement : un refus garde la sortie du précédent. Relancé en simple shell : il reste.
     if let Some(previous) = previous {
         forget(ctx, &previous, true).await;
     }
     Ok(terminal)
+}
+
+/// Note le setup lancé dans `terminal`, et le publie ; faux si l'espace n'existe plus.
+fn track(ctx: &OpCtx, workspace_id: &str, terminal: &str) -> rusqlite::Result<bool> {
+    let db = ctx.projects.db();
+    let written = db.workspace_set_setup(workspace_id, "running", Some(terminal))?;
+    drop(db);
+    if written {
+        // Fini avant d'être noté : `watch_setups` n'a rien reconnu.
+        if let Some(code) = ctx.terminals.ended(terminal) {
+            settle(&ctx.projects, terminal, code);
+        }
+        ctx.projects.changed();
+    }
+    Ok(written)
 }
 
 /// `SetupRun` : lance ou relance le setup de l'espace, relu dans son worktree. Tenu par la barrière
@@ -335,12 +360,12 @@ fn reconcile(ctx: &OpCtx) -> rusqlite::Result<usize> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
     use super::*;
     use crate::projects::create::tests::{ctx, project};
     use crate::projects::test_git::{isolated_env, repo, sh_git};
-    use crate::terminals::tests::{add_live, bare};
+    use crate::terminals::EVENTS;
+    use crate::terminals::tests::{add_live, bare, set_exit};
 
     #[test]
     fn runner_text_posix_and_cmd() {
@@ -504,6 +529,76 @@ mod tests {
             .unwrap();
         assert_eq!(state(&ctx), "succeeded");
         watch.abort();
+    }
+
+    /// Script fini avant que son terminal soit noté : jamais bloqué sur `running`, sans évènement ni
+    /// veille.
+    #[tokio::test]
+    async fn fast_setup_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = with_workspace(dir.path(), dir.path(), "main", "", "");
+        let (terminals, _host) = bare();
+        for (id, code) in [("ok", 0), ("ko", 1)] {
+            add_live(&terminals, id);
+            set_exit(&terminals, id, code);
+        }
+        add_live(&terminals, "vif");
+        ctx.terminals = Arc::new(terminals);
+        for (id, want) in [("ok", "succeeded"), ("ko", "failed"), ("vif", "running")] {
+            assert!(track(&ctx, "w", id).unwrap());
+            assert_eq!(state(&ctx), want);
+        }
+        assert!(!track(&ctx, "oublié", "ok").unwrap());
+    }
+
+    /// Sortie perdue par une veille en retard : l'état est relu.
+    #[tokio::test]
+    async fn lagged_watcher_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = with_workspace(dir.path(), dir.path(), "main", "running", "perdu");
+        let (terminals, _host) = bare();
+        add_live(&terminals, "t");
+        ctx.terminals = Arc::new(terminals);
+        let mut changes = ctx.projects.events();
+        let watch = watch_setups(ctx.clone());
+        let changed = async |changes: &mut tokio::sync::broadcast::Receiver<_>| {
+            let event = timeout(Duration::from_secs(5), changes.recv()).await;
+            event.expect("ProjectsChanged attendu").unwrap();
+        };
+        // Première relecture faite : la veille attend un évènement.
+        changed(&mut changes).await;
+        assert_eq!(state(&ctx), "failed");
+        assert!(track(&ctx, "w", "t").unwrap());
+        changed(&mut changes).await;
+        set_exit(&ctx.terminals, "t", 0);
+        // Sans rendre la main : la sortie de `t` est la première perdue.
+        for i in 0..=EVENTS {
+            let exited = v1::TerminalExited {
+                terminal_id: if i == 0 { "t" } else { "autre" }.into(),
+                code: Some(0),
+            };
+            ctx.terminals
+                .publish(v1::event::Kind::TerminalExited(exited));
+        }
+        changed(&mut changes).await;
+        assert_eq!(state(&ctx), "succeeded");
+        watch.abort();
+    }
+
+    /// Lancement déjà en cours dans l'espace : `conflict` aussitôt, sans attendre ; ailleurs, rien.
+    #[tokio::test]
+    async fn concurrent_start_is_refused_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = with_workspace(dir.path(), dir.path(), "main", "", "");
+        let ws = ctx.projects.db().workspace("w").unwrap().unwrap();
+        let script = approved(&ctx, "make");
+        let operations = &ctx.projects.operations;
+        let first = operations.starting("w").unwrap();
+        assert!(operations.starting("autre").is_some());
+        let e = start_setup(&ctx, &ws, &script).await.unwrap_err();
+        assert_eq!(e.code, "conflict");
+        drop(first);
+        assert!(operations.starting("w").is_some());
     }
 
     /// Setup en cours : `conflict`, avant d'écrire le moindre lanceur. Projet dossier : pas de git, même

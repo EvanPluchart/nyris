@@ -26,10 +26,12 @@ pub(super) fn text(script: &str, title: &str) -> String {
         "call :nyris_script\r\nexit /b %errorlevel%\r\n:nyris_script\r\n"
     } else {
         // Le lanceur est en UTF-8, cmd le lit dans la page de codes de la console, rendue ensuite.
-        "for /f \"tokens=2 delims=:.\" %%c in ('chcp') do set /a nyris_code_page=%%c\r\n\
-         if defined nyris_code_page chcp 65001 >nul\r\n\
+        // `chcp` par son chemin : seul programme externe de ces lignes, cmd le prendrait d'abord dans le
+        // worktree.
+        "for /f \"tokens=2 delims=:.\" %%c in ('%SystemRoot%\\System32\\chcp.com') do set /a nyris_code_page=%%c\r\n\
+         if defined nyris_code_page %SystemRoot%\\System32\\chcp.com 65001 >nul\r\n\
          call :nyris_script\r\n\
-         chcp %nyris_code_page% >nul & exit /b %errorlevel%\r\n\
+         %SystemRoot%\\System32\\chcp.com %nyris_code_page% >nul & exit /b %errorlevel%\r\n\
          :nyris_script\r\n"
     };
     let mut state = State::default();
@@ -347,7 +349,11 @@ mod tests {
         assert!(refused.ends_with("exit /b 1\r\n"), "{refused}");
         assert!(!refused.contains("rm x"));
         let accents = text("echo é", "Setup");
-        assert!(accents.contains("chcp 65001 >nul"), "{accents}");
+        // `chcp` est un programme, que cmd cherche d'abord dans le dossier courant : le worktree.
+        let full = r"%SystemRoot%\System32\chcp.com";
+        assert!(accents.contains(&format!("{full} 65001 >nul")), "{accents}");
+        assert_eq!(accents.matches(full).count(), 3, "{accents}");
+        assert!(!accents.replace(full, "").contains("chcp"), "{accents}");
         assert!(accents.ends_with(&format!("call echo é\r\n{CHECK}\r\n")));
     }
 }
