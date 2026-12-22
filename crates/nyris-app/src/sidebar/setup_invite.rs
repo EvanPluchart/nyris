@@ -14,7 +14,7 @@ use nyris_runtime::client::Connection;
 
 use super::form::{self, Form, FormView};
 use super::model::{ProjectsModel, ProjectsStatus};
-use super::project_settings::refresh;
+use super::project_settings::{save, written};
 use super::view::{SidebarEvent, SidebarView};
 use super::{menu, project_conn, trust};
 use crate::shell::Shell;
@@ -111,11 +111,11 @@ pub(crate) fn ignore(shell: &Shell, project_id: &str, cx: &mut Context<Shell>) {
         setup_invite_dismissed: Some(true),
         ..Default::default()
     };
-    let shell = cx.weak_entity();
+    let (shell, id) = (cx.weak_entity(), project_id.to_owned());
     menu::request(
         cx,
         async move { conn.project_settings_set(set).await },
-        move |cx| refresh(&shell, cx),
+        move |cx| written(&shell, &id, cx),
     );
 }
 
@@ -129,17 +129,16 @@ pub(crate) fn review(
     if window.has_active_dialog(cx) {
         return;
     }
-    let settings = shell.projects.read(cx).settings(project_id);
-    let Some(detected) = settings.map(|s| s.detected_setup.clone()) else {
+    let Some(was) = shell.projects.read(cx).settings(project_id).cloned() else {
         return;
     };
     let Some(conn) = project_conn(shell, cx) else {
         return;
     };
     // Texte du dépôt : un caractère caché s'y montre échappé. Sans aucun, tel quel (tabulations).
-    let (escaped, hidden) = trust::visible(&detected);
+    let (escaped, hidden) = trust::visible(&was.detected_setup);
     let text = match hidden {
-        0 => detected.replace("\r\n", "\n"),
+        0 => was.detected_setup.replace("\r\n", "\n"),
         _ => escaped,
     };
     let shell = cx.weak_entity();
@@ -152,6 +151,7 @@ pub(crate) fn review(
         shell,
         conn,
         project_id: project_id.into(),
+        was,
         script,
         hidden,
         form: Form::default(),
@@ -171,6 +171,8 @@ struct Review {
     shell: WeakEntity<Shell>,
     conn: Arc<Connection>,
     project_id: String,
+    /// Réglages de la carte : un setup local écrit depuis n'est pas écrasé sans le dire.
+    was: v1::ProjectSettings,
     script: Entity<TextareaState>,
     /// Caractères cachés du script détecté, montrés échappés.
     hidden: usize,
@@ -197,10 +199,19 @@ impl FormView for Review {
             local_setup: Some(script),
             ..Default::default()
         };
-        let (conn, shell) = (self.conn.clone(), self.shell.clone());
-        let save = async move { conn.project_settings_set(set).await };
-        let saved = move |(), _: &mut Window, cx: &mut App| refresh(&shell, cx);
+        let (conn, shell, id) = (
+            self.conn.clone(),
+            self.shell.clone(),
+            self.project_id.clone(),
+        );
+        let was = self.was.clone();
+        let save = async move { save(&conn, set, was, None).await };
+        let saved = move |(), _: &mut Window, cx: &mut App| written(&shell, &id, cx);
         form::send(self, "Setup non enregistré", save, saved, window, cx);
+    }
+
+    fn told(&mut self, was: v1::ProjectSettings) {
+        self.was = was;
     }
 }
 
@@ -211,6 +222,9 @@ impl Render for Review {
         }
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
+        // Au-delà de la zone, le reste se fait défiler : sa longueur le dit.
+        let script = self.script.read(cx).value();
+        let count = script.lines().count();
         // Contexte à lui (C7) : les touches de la barre ne visent jamais ce champ.
         v_flex()
             .key_context("ProjectDialog")
@@ -225,6 +239,20 @@ impl Render for Review {
                     .text_color(danger)
                     .child(h)
             }))
+            .children((self.hidden > 0).then(|| {
+                div()
+                    .debug_selector(|| "setup-review-escaped".into())
+                    .text_sm()
+                    .text_color(danger)
+                    .child("Enregistré tel qu'affiché ici : il ne fera pas ce que fait celui du dépôt.")
+            }))
+            .child(
+                div()
+                    .debug_selector(move || format!("setup-review-lines-{count}"))
+                    .text_sm()
+                    .text_color(muted)
+                    .child(trust::lines(&script)),
+            )
             .child(Textarea::new(&self.script).aria_label("Script de setup"))
             .children(self.form.error_el("setup-review", cx))
     }
@@ -269,7 +297,11 @@ mod tests {
         tempfile::TempDir,
         &mut VisualTestContext,
     ) {
-        let (conn, dir, asked) = fake_with(cx, &WORKTREE, |_| None);
+        let now = s.clone();
+        let (conn, dir, asked) = fake_with(cx, &WORKTREE, move |m| match m {
+            Method::ProjectSettingsGet(_) => Some(Reply::ProjectSettings(now.clone())),
+            _ => None,
+        });
         let (shell, cx) = shell_on(cx, conn.clone(), "w2");
         put(&shell, s, cx);
         (shell, conn, asked, dir, cx)
@@ -351,6 +383,8 @@ mod tests {
         let script = view.read_with(cx, |v, _| v.script.clone());
         let text = script.read_with(cx, |i, _| i.value().to_string());
         assert_eq!(text, "pnpm install\n\tpnpm build", "tabulation gardée");
+        assert!(cx.debug_bounds("setup-review-lines-2").is_some());
+        assert!(cx.debug_bounds("setup-review-escaped").is_none());
         // Le script a le focus ; Entrée y ajoute une ligne et n'enregistre pas.
         cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("make");
@@ -368,6 +402,30 @@ mod tests {
         assert_eq!(saved(&asked), [expected]);
     }
 
+    /// Setup local écrit ailleurs depuis la carte : gardé, et dit ; enregistrer de nouveau l'écrase.
+    #[gpui::test]
+    fn setup_written_elsewhere_is_told(cx: &mut TestAppContext) {
+        let mut now = detected();
+        now.local_setup = "make".into();
+        let (shell, _conn, asked, _dir, cx) = with(cx, now);
+        put(&shell, detected(), cx);
+        click(cx, "setup-invite-review");
+        click(cx, "setup-review-submit");
+        wait_for(cx, "refusé", |cx| {
+            cx.debug_bounds("setup-review-error").is_some()
+        });
+        let view = OPEN.with(|c| c.borrow().clone()).unwrap();
+        let error = view.read_with(cx, |v, _| v.form.error.clone()).unwrap();
+        assert!(error.contains("« Script de setup »"), "{error}");
+        assert!(dialog_open(cx) && saved(&asked).is_empty());
+        click(cx, "setup-review-submit");
+        wait_for(cx, "enregistré", |cx| !dialog_open(cx));
+        assert_eq!(
+            saved(&asked)[0].local_setup.as_deref(),
+            Some("pnpm install")
+        );
+    }
+
     /// Script du dépôt aux caractères cachés : échappés dans la zone, et comptés. Vide : refusé.
     #[gpui::test]
     fn review_shows_hidden_characters(cx: &mut TestAppContext) {
@@ -376,6 +434,8 @@ mod tests {
         let (_shell, conn, asked, _dir, cx) = with(cx, s);
         click(cx, "setup-invite-review");
         assert!(cx.debug_bounds("trust-hidden").is_some());
+        assert!(cx.debug_bounds("setup-review-escaped").is_some());
+        assert!(cx.debug_bounds("setup-review-lines-1").is_some());
         let view = OPEN.with(|c| c.borrow().clone()).unwrap();
         let script = view.read_with(cx, |v, _| v.script.clone());
         assert_eq!(script.read_with(cx, |i, _| i.value()), "npm ci\\u{202e}");

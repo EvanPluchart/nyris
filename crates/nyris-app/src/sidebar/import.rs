@@ -16,7 +16,7 @@ use nyris_protocol::v1::OrcaImportBucket::{
 };
 use nyris_runtime::client::{ClientError, Connection};
 
-use super::trust::enter_runs;
+use super::trust::{enter_runs, first_focus};
 use super::{call, error_text, project_conn};
 use crate::menus::show_toast;
 use crate::shell::Shell;
@@ -183,7 +183,8 @@ impl ImportView {
     }
 }
 
-/// Le dialogue, « Vérification… » le temps de l'aperçu (profil par défaut, `user_data` vide).
+/// Le dialogue, « Vérification… » le temps de l'aperçu (profil par défaut, `user_data` vide). « Importer »
+/// a le focus dès l'ouverture, même encore désactivé : Entrée ne fait rien avant l'aperçu.
 pub(crate) fn open(conn: Arc<Connection>, window: &mut Window, cx: &mut App) -> Entity<ImportView> {
     let view = cx.new(|_| ImportView {
         conn: conn.clone(),
@@ -191,10 +192,12 @@ pub(crate) fn open(conn: Arc<Connection>, window: &mut Window, cx: &mut App) -> 
         importing: false,
         error: None,
     });
-    let cancel = cx.focus_handle();
+    let (cancel, import) = (cx.focus_handle(), cx.focus_handle());
+    let focus = first_focus(&import);
     window.open_dialog(cx, {
         let view = view.clone();
-        move |dialog, _, cx| {
+        move |dialog, window, cx| {
+            focus(window, cx);
             let (ok_view, button_view) = (view.clone(), view.clone());
             let v = view.read(cx);
             let ready = v.selection().and_then(|s| s.orca_ids()).is_some();
@@ -222,6 +225,7 @@ pub(crate) fn open(conn: Arc<Connection>, window: &mut Window, cx: &mut App) -> 
                                 .label(format!("Importer ({n})"))
                                 .primary()
                                 .disabled(!ready)
+                                .track_focus(&import)
                                 .loading(importing)
                                 .debug_selector(|| "orca-import-confirm".into())
                                 .on_click(move |_, window, cx| confirm(&button_view, window, cx)),
@@ -679,6 +683,32 @@ mod tests {
         cx.update(|window, cx| {
             assert_eq!(window.notifications(cx).len(), 2, "compte, avertissements")
         });
+    }
+
+    /// Entrée à l'ouverture importe la sélection proposée ; sur « Annuler » focalisé, rien.
+    #[gpui::test]
+    fn enter_imports_unless_on_cancel(cx: &mut TestAppContext) {
+        use crate::sidebar::new_workspace::tests::{press, wait_for};
+        let (cx, view, sent, _dir) = dialog(cx, report);
+        press(cx, "shift-tab");
+        press(cx, "enter");
+        assert!(!shown(cx), "annulé");
+        assert!(!view.read_with(cx, |v, _| v.importing));
+        assert!(sent.lock().unwrap().is_empty());
+        cx.executor().advance_clock(Duration::from_secs(1));
+
+        let conn = view.read_with(cx, |v, _| v.conn.clone());
+        let view = cx.update(|window, cx| open(conn, window, cx));
+        // Aperçu pas encore reçu : Entrée ne fait rien, et ne ferme pas.
+        view.update(cx, |v, _| v.stage = Stage::Checking);
+        press(cx, "enter");
+        assert!(shown(cx), "vérification");
+        wait_for(cx, "aperçu", |cx| {
+            view.read_with(cx, |v, _| v.selection().is_some())
+        });
+        press(cx, "enter");
+        wait_for(cx, "fermé", |cx| !shown(cx));
+        assert_eq!(*sent.lock().unwrap(), [Vec::<String>::new()]);
     }
 
     /// Ré-import où le seul nouveau est un worktree d'un dépôt connu.

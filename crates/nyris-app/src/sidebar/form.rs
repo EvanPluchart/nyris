@@ -9,6 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogFooter, DialogId};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use nyris_protocol::v1;
 use nyris_runtime::client::ClientError;
 
 use super::trust::enter_presses_the_button;
@@ -56,6 +57,27 @@ impl Form {
 pub(crate) trait FormView: Render {
     fn form(&mut self) -> &mut Form;
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>);
+    /// Refusé pour un changement fait ailleurs, et dit : `was` est le nouveau point de départ, d'où
+    /// le prochain envoi l'écrase.
+    fn told(&mut self, _was: v1::ProjectSettings) {}
+}
+
+/// Pourquoi rien n'est envoyé ou enregistré.
+pub(crate) struct Refusal {
+    pub text: String,
+    /// Des réglages ont changé ailleurs : ceux de départ, ces changements compris, et ce que fera un
+    /// nouvel envoi (dit dans le dialogue seulement).
+    pub elsewhere: Option<(Box<v1::ProjectSettings>, String)>,
+}
+
+impl From<ClientError> for Refusal {
+    fn from(e: ClientError) -> Self {
+        let text = error_text(&e);
+        Self {
+            text,
+            elsewhere: None,
+        }
+    }
 }
 
 pub(crate) fn show<V: FormView>(spec: Spec, view: Entity<V>, window: &mut Window, cx: &mut App) {
@@ -105,7 +127,7 @@ pub(crate) fn show<V: FormView>(spec: Spec, view: Entity<V>, window: &mut Window
 pub(crate) fn send<V: FormView, T: Send + 'static>(
     view: &mut V,
     refused: &'static str,
-    request: impl Future<Output = Result<T, ClientError>> + Send + 'static,
+    request: impl Future<Output = Result<T, Refusal>> + Send + 'static,
     done: impl FnOnce(T, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut Context<V>,
@@ -114,32 +136,40 @@ pub(crate) fn send<V: FormView, T: Send + 'static>(
     form.busy = true;
     form.error = None;
     cx.notify();
-    let sent = call(cx, request);
+    let sent = call(cx, async move { Ok(request.await) });
     cx.spawn_in(window, async move |this, cx| {
-        let sent = sent.await;
+        let sent = sent.await.unwrap_or_else(|e| Err(e.into()));
         cx.update(|window, cx| {
-            let refusal = sent.as_ref().err().map(error_text);
             let open = this.update(cx, |v, cx| {
                 cx.notify();
                 let form = v.form();
                 form.busy = false;
-                form.error = refusal.clone();
                 let open = form.dialog.filter(|_| !form.closed);
-                form.closed |= refusal.is_none();
+                form.closed |= sent.is_ok();
+                if let Err(refusal) = &sent {
+                    let mut text = refusal.text.clone();
+                    if let Some((_, again)) = &refusal.elsewhere {
+                        text.push_str(again);
+                    }
+                    form.error = Some(text);
+                    if let Some((was, _)) = &refusal.elsewhere {
+                        v.told((**was).clone());
+                    }
+                }
                 open
             });
             let open = open.ok().flatten();
-            match (sent, open, refusal) {
-                (Ok(answer), open, _) => {
+            match (sent, open) {
+                (Ok(answer), open) => {
                     if let Some(id) = open {
                         window.close_dialog_by_id(id, cx);
                     }
                     done(answer, window, cx);
                 }
-                (Err(_), None, Some(text)) => {
-                    show_toast(Notification::error(text).title(refused), cx)
+                (Err(refusal), None) => {
+                    show_toast(Notification::error(refusal.text).title(refused), cx)
                 }
-                _ => {}
+                (Err(_), Some(_)) => {}
             }
         })
         .ok();

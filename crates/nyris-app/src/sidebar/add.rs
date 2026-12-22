@@ -16,7 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use nyris_protocol::v1;
 use nyris_runtime::client::{ClientError, Connection};
 
-use super::trust::enter_runs;
+use super::trust::{enter_presses_the_button, enter_runs, first_focus};
 use super::{call, error_text, project_conn, root_workspace};
 use crate::menus::show_toast;
 use crate::shell::Shell;
@@ -87,8 +87,8 @@ async fn add_path(
     }
 }
 
-/// « <nom> n'est pas un dépôt git. » : « Ajouter comme dossier », ou « Annuler » (Échap), focalisé à
-/// l'ouverture : Entrée le presse.
+/// « <nom> n'est pas un dépôt git. » : « Ajouter comme dossier », focalisé à l'ouverture (Entrée le
+/// presse), ou « Annuler » (Échap).
 fn offer_folder(
     shell: WeakEntity<Shell>,
     conn: Arc<Connection>,
@@ -109,8 +109,10 @@ fn offer_folder(
             })
             .detach();
     });
-    let cancel = cx.focus_handle();
-    window.open_alert_dialog(cx, move |alert, _, _| {
+    let (cancel, confirm) = (cx.focus_handle(), cx.focus_handle());
+    let focus = first_focus(&confirm);
+    window.open_alert_dialog(cx, move |alert, window, cx| {
+        focus(window, cx);
         let (button, enter) = (add.clone(), add.clone());
         alert
             .title(format!("{name} n'est pas un dépôt git."))
@@ -129,6 +131,7 @@ fn offer_folder(
                         Button::new("add-folder-confirm")
                             .label("Ajouter comme dossier")
                             .primary()
+                            .track_focus(&confirm)
                             .debug_selector(|| "add-folder-confirm".into())
                             .on_click(move |_, window, cx| button(window, cx)),
                     ),
@@ -185,8 +188,8 @@ pub fn create_repository(shell: &Shell, window: &mut Window, cx: &mut Context<Sh
     open_create(cx.weak_entity(), conn, home, window, cx);
 }
 
-/// Dialogue « Créer un dépôt » : Entrée (sauf sur « Annuler ») et ⌘Entrée créent, Échap ferme ; une erreur s'affiche
-/// sous le nom, le dialogue reste ouvert.
+/// Dialogue « Créer un dépôt » : Entrée et ⌘Entrée dans un champ créent, sur un bouton elles le
+/// pressent, Échap ferme ; une erreur s'affiche sous le nom, le dialogue reste ouvert.
 fn open_create(
     shell: WeakEntity<Shell>,
     conn: Arc<Connection>,
@@ -198,25 +201,21 @@ fn open_create(
     #[cfg(test)]
     tests::CREATE.with(|c| *c.borrow_mut() = Some(view.clone()));
     let shown = view.clone();
-    let cancel = cx.focus_handle();
     window.open_dialog(cx, move |dialog, _, cx| {
         let view = shown.clone();
-        let (ok_view, button_view) = (view.clone(), view.clone());
+        let button_view = view.clone();
         let busy = view.read(cx).busy;
         dialog
             .title("Créer un dépôt")
             .keyboard(true)
             .w(px(480.))
             .child(view.clone())
-            .on_ok(enter_runs(&cancel, move |window, cx| {
-                ok_view.update(cx, |v, cx| v.submit(window, cx))
-            }))
+            .on_ok(enter_presses_the_button)
             .footer(
                 DialogFooter::new()
                     .child(
                         Button::new("create-repo-cancel")
                             .label("Annuler")
-                            .track_focus(&cancel)
                             .debug_selector(|| "create-repo-cancel".into())
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
@@ -258,8 +257,7 @@ impl CreateRepo {
     ) -> Self {
         let parent = cx.new(|cx| InputState::new(window, cx).default_value(parent));
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("mon-projet"));
-        // Entrée seule remonte au `Confirm` du dialogue (`on_ok`) ; ⌘Entrée n'y est pas liée :
-        // elle passe par l'événement du champ. `busy` écarte un second envoi.
+        // Entrée ou ⌘Entrée dans un champ ; sur un bouton, elle le presse (`on_ok`).
         fn on_input(
             v: &mut CreateRepo,
             _: &Entity<InputState>,
@@ -268,9 +266,7 @@ impl CreateRepo {
             cx: &mut Context<CreateRepo>,
         ) {
             match e {
-                InputEvent::PressEnter {
-                    secondary: true, ..
-                } => v.submit(window, cx),
+                InputEvent::PressEnter { .. } => v.submit(window, cx),
                 InputEvent::Change if v.error.is_some() => {
                     v.error = None;
                     cx.notify();
@@ -446,7 +442,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Entrée sur « Annuler » focalisé n'ajoute rien ; sur « Ajouter comme dossier », elle ajoute.
+    /// Entrée à l'ouverture ajoute ; sur « Annuler » focalisé, elle n'ajoute rien.
     #[gpui::test]
     fn enter_on_cancel_adds_no_folder(cx: &mut TestAppContext) {
         let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |_| None);
@@ -458,6 +454,7 @@ pub(crate) mod tests {
         };
         let added = |m: &Method| matches!(m, Method::ProjectAdd(a) if a.as_folder);
         open(cx);
+        press(cx, "shift-tab");
         press(cx, "enter");
         assert!(!dialog_open(cx));
         round_trip(cx, &conn, &asked);
@@ -465,9 +462,28 @@ pub(crate) mod tests {
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(1));
         open(cx);
-        press(cx, "tab");
         press(cx, "enter");
         wait_for(cx, "ajouté", |_| asked.lock().unwrap().iter().any(added));
+        round_trip(cx, &conn, &asked);
+        let sent = asked.lock().unwrap().iter().filter(|m| added(m)).count();
+        assert_eq!(sent, 1);
+    }
+
+    /// Entrée sur « Choisir… » ouvre le sélecteur de dossier, sans créer.
+    #[gpui::test]
+    fn enter_on_choose_picks_a_parent(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |_| None);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let (weak, link) = (shell.downgrade(), conn.clone());
+        cx.update(|window, cx| open_create(weak, link, "/r".into(), window, cx));
+        frame(cx);
+        cx.simulate_keystrokes("a");
+        press(cx, "shift-tab");
+        press(cx, "enter");
+        assert!(cx.did_prompt_for_paths());
+        round_trip(cx, &conn, &asked);
+        let created = |m: &Method| matches!(m, Method::ProjectCreate(_));
+        assert!(dialog_open(cx) && !asked.lock().unwrap().iter().any(created));
     }
 
     /// « Créer un dépôt » : Entrée dans « Nom » crée ; sur « Annuler » focalisé, elle ferme sans créer.

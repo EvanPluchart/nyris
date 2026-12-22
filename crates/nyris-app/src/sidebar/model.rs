@@ -183,8 +183,16 @@ impl ProjectsModel {
         cx.notify();
     }
 
+    /// Réglages de `id` écrits : ceux gardés ne valent plus, même si la relecture échoue.
+    pub(crate) fn settings_written(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.settings.remove(id);
+        self.settings_read = Task::ready(());
+        self.refresh_settings(cx);
+        cx.notify();
+    }
+
     /// Relit les réglages du projet affiché. Un refus se tait : les anciens restent.
-    pub(crate) fn refresh_settings(&mut self, cx: &mut Context<Self>) {
+    fn refresh_settings(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.active_project().map(|p| p.id.clone()) else {
             return;
         };

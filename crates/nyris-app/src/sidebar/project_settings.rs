@@ -1,6 +1,6 @@
 //! « Réglages du projet » (spec J3 §5.8) : base par défaut, scripts locaux, politiques et confiance.
 //! Le dialogue est construit de ses données (`ProjectSettings`, C13) et n'envoie que ce qui a changé :
-//! un réglage changé ailleurs pendant qu'il est ouvert n'est pas défait.
+//! un réglage changé ailleurs pendant qu'il est ouvert n'est pas défait, ou pas sans le dire.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,13 +109,108 @@ fn show(
     form::show(spec, view, window, cx);
 }
 
-/// Réglages du projet affiché relus, sans attendre l'événement du démon.
-pub(crate) fn refresh(shell: &WeakEntity<Shell>, cx: &mut App) {
+/// Réglages du projet `id` écrits : la barre les oublie ou les relit, sans attendre l'événement du
+/// démon.
+pub(crate) fn written(shell: &WeakEntity<Shell>, id: &str, cx: &mut App) {
     shell
         .update(cx, |s, cx| {
-            s.projects.update(cx, |m, cx| m.refresh_settings(cx))
+            s.projects.update(cx, |m, cx| m.settings_written(id, cx))
         })
         .ok();
+}
+
+/// Écrit `set` (vide : rien), sauf s'il écrasait un changement fait ailleurs depuis `was`, ou si
+/// `always`, la case de confiance montrée, ne dit plus vrai. Jamais redonnée ni retirée d'elle-même :
+/// au dialogue de la remettre à jour.
+// ponytail: relu juste avant l'envoi, le démon n'a pas d'écriture conditionnelle ; un changement
+// entre les deux requêtes est encore perdu.
+pub(crate) async fn save(
+    conn: &Connection,
+    set: v1::ProjectSettingsSet,
+    mut was: v1::ProjectSettings,
+    always: Option<bool>,
+) -> Result<(), form::Refusal> {
+    let now = conn.project_settings_get(&set.project_id).await?;
+    let mut changed = overwritten(&set, &mut was, &now);
+    let fields = changed.join(", ");
+    // Case changée ici aussi : elle vaut forcément la même chose des deux côtés.
+    let intact = set.always_trusted.is_none();
+    let trust = intact && always.is_some_and(|shown| shown != now.always_trusted);
+    was.always_trusted = now.always_trusted;
+    if trust {
+        changed.push("« Faire toujours confiance à ce projet »");
+    }
+    if !changed.is_empty() {
+        let text = format!(
+            "Changé ailleurs depuis l'ouverture : {}. Rien n'est enregistré.",
+            changed.join(", ")
+        );
+        let mut again = String::new();
+        if !fields.is_empty() {
+            again = format!(" Un second « Enregistrer » écrase {fields}.");
+        }
+        if trust {
+            again.push_str(" La case de confiance montre maintenant l'état actuel.");
+        }
+        let elsewhere = Some((Box::new(was), again));
+        return Err(form::Refusal { text, elsewhere });
+    }
+    let nothing = v1::ProjectSettingsSet {
+        project_id: set.project_id.clone(),
+        ..Default::default()
+    };
+    if set != nothing {
+        conn.project_settings_set(set).await?;
+    }
+    Ok(())
+}
+
+/// Textes de `set` que `now` a changés depuis `was`, sauf s'ils y valent déjà la même chose ; `was`
+/// les prend tels qu'ils sont maintenant.
+fn overwritten(
+    set: &v1::ProjectSettingsSet,
+    was: &mut v1::ProjectSettings,
+    now: &v1::ProjectSettings,
+) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    let mut field = |name, to: &Option<String>, was: &mut String, now: &String| {
+        let Some(to) = to else { return };
+        if was != now && to != now {
+            changed.push(name);
+        }
+        was.clone_from(now);
+    };
+    field(
+        "« Base par défaut »",
+        &set.base_ref,
+        &mut was.base_ref,
+        &now.base_ref,
+    );
+    field(
+        "« Script de setup »",
+        &set.local_setup,
+        &mut was.local_setup,
+        &now.local_setup,
+    );
+    field(
+        "« Script d'archive »",
+        &set.local_archive,
+        &mut was.local_archive,
+        &now.local_archive,
+    );
+    field(
+        "« Exécution du setup »",
+        &set.setup_run_policy,
+        &mut was.setup_run_policy,
+        &now.setup_run_policy,
+    );
+    field(
+        "« Source des scripts »",
+        &set.command_source,
+        &mut was.command_source,
+        &now.command_source,
+    );
+    changed
 }
 
 struct ProjectSettings {
@@ -124,7 +219,7 @@ struct ProjectSettings {
     project_id: String,
     /// Projet dossier : ni branche ni worktree, donc ni base ni scripts.
     folder: bool,
-    /// Réglages lus à l'ouverture.
+    /// Réglages lus à l'ouverture, avec les changements d'ailleurs déjà dits.
     was: v1::ProjectSettings,
     base: Entity<InputState>,
     setup: Entity<TextareaState>,
@@ -141,7 +236,7 @@ struct ProjectSettings {
 impl ProjectSettings {
     fn new(
         project: &v1::Project,
-        mut was: v1::ProjectSettings,
+        was: v1::ProjectSettings,
         conn: Arc<Connection>,
         shell: WeakEntity<Shell>,
         window: &mut Window,
@@ -159,10 +254,6 @@ impl ProjectSettings {
         };
         let setup = script(&was.local_setup, cx);
         let archive = script(&was.local_archive, cx);
-        // Tels que les champs les rendent (fins de ligne) : un champ intact n'est pas un changement.
-        was.base_ref = base.read(cx).value().to_string();
-        was.local_setup = setup.read(cx).value().to_string();
-        was.local_archive = archive.read(cx).value().to_string();
         let sub = cx.subscribe_in(&base, window, |v, input, e: &InputEvent, _, cx| {
             if matches!(e, InputEvent::Change) {
                 let query = input.read(cx).value().trim().to_owned();
@@ -188,14 +279,14 @@ impl ProjectSettings {
         }
     }
 
-    /// Champs changés depuis l'ouverture ; aucun : `None`. Une base vidée s'envoie vide (elle
-    /// redevient celle détectée).
-    fn request(&self, cx: &App) -> Option<v1::ProjectSettingsSet> {
+    /// Champs changés depuis l'ouverture, et eux seuls. Une base vidée s'envoie vide (elle redevient
+    /// celle détectée).
+    fn request(&self, cx: &App) -> v1::ProjectSettingsSet {
         fn changed(now: String, was: &str) -> Option<String> {
             (now != was).then_some(now)
         }
         let was = &self.was;
-        let set = v1::ProjectSettingsSet {
+        v1::ProjectSettingsSet {
             project_id: self.project_id.clone(),
             base_ref: changed(
                 self.base.read(cx).value().trim().into(),
@@ -207,12 +298,7 @@ impl ProjectSettings {
             command_source: changed(self.source.clone(), &was.command_source),
             setup_invite_dismissed: None,
             always_trusted: (self.always != was.always_trusted).then_some(self.always),
-        };
-        let nothing = v1::ProjectSettingsSet {
-            project_id: self.project_id.clone(),
-            ..Default::default()
-        };
-        (set != nothing).then_some(set)
+        }
     }
 
     /// Références du projet qui contiennent `query`, après `DEBOUNCE`.
@@ -300,16 +386,23 @@ impl FormView for ProjectSettings {
         if self.form.blocked() {
             return;
         }
-        let (conn, shell) = (self.conn.clone(), self.shell.clone());
-        let set = self.request(cx);
-        let save = async move {
-            match set {
-                Some(set) => conn.project_settings_set(set).await,
-                None => Ok(()),
-            }
-        };
-        let saved = move |(), _: &mut Window, cx: &mut App| refresh(&shell, cx);
+        let (conn, shell, id) = (
+            self.conn.clone(),
+            self.shell.clone(),
+            self.project_id.clone(),
+        );
+        let (set, was, always) = (self.request(cx), self.was.clone(), self.always);
+        let save = async move { save(&conn, set, was, Some(always)).await };
+        let saved = move |(), _: &mut Window, cx: &mut App| written(&shell, &id, cx);
         form::send(self, "Réglages non enregistrés", save, saved, window, cx);
+    }
+
+    fn told(&mut self, was: v1::ProjectSettings) {
+        // Changée ailleurs : la case suit, elle n'écrase pas une confiance donnée ou retirée.
+        if was.always_trusted != self.was.always_trusted {
+            self.always = was.always_trusted;
+        }
+        self.was = was;
     }
 }
 
@@ -386,6 +479,15 @@ impl Render for ProjectSettings {
                     .child(always),
             )
             .child(div().text_xs().text_color(muted).child(trust::ALWAYS))
+            .child(
+                div()
+                    .debug_selector(|| "project-settings-approved".into())
+                    .text_xs()
+                    .text_color(muted)
+                    .child(
+                        "Décochée : les scripts déjà approuvés le restent tant qu'ils ne changent pas.",
+                    ),
+            )
             .children(self.form.error_el("project-settings", cx))
     }
 }
@@ -393,6 +495,7 @@ impl Render for ProjectSettings {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::sync::Mutex;
 
     use gpui::{Focusable as _, TestAppContext, VisualTestContext};
     use nyris_protocol::v1::request::Method;
@@ -413,7 +516,7 @@ mod tests {
         v1::ProjectSettings {
             base_ref: "origin/dev".into(),
             detected_base: "origin/main".into(),
-            local_setup: "npm ci\nnpm run build".into(),
+            local_setup: "npm ci\r\nnpm run build".into(),
             setup_run_policy: "run-by-default".into(),
             ..Default::default()
         }
@@ -423,9 +526,17 @@ mod tests {
         cx: &mut TestAppContext,
         read: v1::ProjectSettings,
     ) -> (Arc<Connection>, tempfile::TempDir, Asked) {
+        daemon_on(cx, Arc::new(Mutex::new(read)))
+    }
+
+    /// Faux démon dont les réglages changent avec `now`.
+    fn daemon_on(
+        cx: &mut TestAppContext,
+        now: Arc<Mutex<v1::ProjectSettings>>,
+    ) -> (Arc<Connection>, tempfile::TempDir, Asked) {
         fake_with(cx, &WORKTREE, move |m| match m {
             Method::ProjectSettingsGet(g) if g.project_id == "p-orca" => {
-                Some(Reply::ProjectSettings(read.clone()))
+                Some(Reply::ProjectSettings(now.lock().unwrap().clone()))
             }
             _ => None,
         })
@@ -456,27 +567,156 @@ mod tests {
         frame(cx);
     }
 
+    fn click_always(cx: &mut VisualTestContext) {
+        let b = cx.debug_bounds("project-settings-always").unwrap();
+        let on_box = gpui::point(b.origin.x + gpui::px(8.), b.center().y);
+        cx.simulate_click(on_box, gpui::Modifiers::none());
+        frame(cx);
+    }
+
+    /// Réglage changé ailleurs, dialogue ouvert : un champ changé ici aussi n'est pas écrasé sans le
+    /// dire, le texte reste, et « Enregistrer » de nouveau l'écrase. Un champ intact ne compte pas.
+    #[gpui::test]
+    fn change_made_elsewhere_is_told(cx: &mut TestAppContext) {
+        let now = Arc::new(Mutex::new(read()));
+        let (conn, _dir, asked) = daemon_on(cx, now.clone());
+        let (_shell, cx) = shell_on(cx, conn, "w2");
+        type Change = fn(&mut v1::ProjectSettings);
+        let changes: [(Change, Option<&str>); 4] = [
+            (|s| s.local_archive = "ailleurs".into(), None),
+            // Le même texte qu'ici : rien à écraser.
+            (|s| s.local_setup = "make".into(), None),
+            (
+                |s| s.local_setup = "npm i".into(),
+                Some("« Script de setup »"),
+            ),
+            (|s| s.local_setup.clear(), Some("« Script de setup »")),
+        ];
+        for (n, (change, told)) in changes.into_iter().enumerate() {
+            *now.lock().unwrap() = read();
+            asked.lock().unwrap().clear();
+            let view = open_on(cx);
+            let setup = view.read_with(cx, |v, _| v.setup.clone());
+            cx.update(|window, cx| setup.update(cx, |i, cx| i.set_value("make", window, cx)));
+            change(&mut now.lock().unwrap());
+            let expected = v1::ProjectSettingsSet {
+                project_id: "p-orca".into(),
+                local_setup: Some("make".into()),
+                ..Default::default()
+            };
+            if let Some(told) = told {
+                click(cx, "project-settings-submit");
+                wait_for(cx, "refusé", |cx| {
+                    cx.debug_bounds("project-settings-error").is_some()
+                });
+                let error = view.read_with(cx, |v, _| v.form.error.clone()).unwrap();
+                assert!(error.contains(told), "{error}");
+                assert!(!error.contains("archive"), "{error}");
+                assert!(saved(&asked).is_empty() && dialog_open(cx));
+                assert_eq!(setup.read_with(cx, |i, _| i.value()), "make");
+            }
+            save(cx);
+            assert_eq!(saved(&asked), [expected], "cas {n}");
+        }
+    }
+
+    /// Confiance donnée ou retirée ailleurs, case intacte : c'est dit, la case montre l'état actuel, et
+    /// « Enregistrer » de nouveau n'y touche pas (jamais redonnée sans que l'utilisateur la coche).
+    #[gpui::test]
+    fn trust_changed_elsewhere_is_shown_not_undone(cx: &mut TestAppContext) {
+        let now = Arc::new(Mutex::new(read()));
+        let (conn, _dir, asked) = daemon_on(cx, now.clone());
+        let (_shell, cx) = shell_on(cx, conn, "w2");
+        for given in [true, false] {
+            asked.lock().unwrap().clear();
+            *now.lock().unwrap() = read();
+            now.lock().unwrap().always_trusted = !given;
+            let view = open_on(cx);
+            let setup = view.read_with(cx, |v, _| v.setup.clone());
+            cx.update(|window, cx| setup.update(cx, |i, cx| i.set_value("make", window, cx)));
+            now.lock().unwrap().always_trusted = given;
+            click(cx, "project-settings-submit");
+            wait_for(cx, "refusé", |cx| {
+                cx.debug_bounds("project-settings-error").is_some()
+            });
+            assert!(saved(&asked).is_empty());
+            let (error, always) = view.read_with(cx, |v, _| (v.form.error.clone(), v.always));
+            let error = error.unwrap();
+            assert!(error.contains("« Faire toujours"), "{error}");
+            save(cx);
+            let expected = v1::ProjectSettingsSet {
+                project_id: "p-orca".into(),
+                local_setup: Some("make".into()),
+                ..Default::default()
+            };
+            assert_eq!(saved(&asked), [expected], "donnée : {given}");
+            assert_eq!(always, given, "case à jour");
+            assert!(!error.contains("écrase"), "{error}");
+        }
+    }
+
+    /// Script remis comme à l'ouverture après un refus : c'est lui qui est enregistré, pas celui
+    /// d'ailleurs qui reste.
+    #[gpui::test]
+    fn opening_value_overwrites_too(cx: &mut TestAppContext) {
+        let now = Arc::new(Mutex::new(read()));
+        let (conn, _dir, asked) = daemon_on(cx, now.clone());
+        let (_shell, cx) = shell_on(cx, conn, "w2");
+        let view = open_on(cx);
+        let setup = view.read_with(cx, |v, _| v.setup.clone());
+        let write = |text: String, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| setup.update(cx, |i, cx| i.set_value(text, window, cx)))
+        };
+        write("make".into(), cx);
+        now.lock().unwrap().local_setup = "npm i".into();
+        click(cx, "project-settings-submit");
+        wait_for(cx, "refusé", |cx| {
+            cx.debug_bounds("project-settings-error").is_some()
+        });
+        write(read().local_setup, cx);
+        save(cx);
+        assert_eq!(saved(&asked)[0].local_setup, Some(read().local_setup));
+    }
+
+    /// Réglages d'un projet pas affiché enregistrés : ceux gardés pour lui ne servent plus.
+    #[gpui::test]
+    fn saved_settings_of_another_project_are_forgotten(cx: &mut TestAppContext) {
+        let (conn, _dir, _) = daemon(cx, read());
+        let (shell, cx) = shell_on(cx, conn.clone(), "api");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| m.set_settings("p-orca", read(), cx));
+        let project = projects.read_with(cx, |m, _| {
+            let all = &m.snapshot().unwrap().projects;
+            all.iter().find(|p| p.id == "p-orca").unwrap().clone()
+        });
+        let weak = shell.downgrade();
+        cx.update(|window, cx| show(&project, read(), conn, weak, window, cx));
+        frame(cx);
+        click(cx, "project-settings-policy-ask");
+        save(cx);
+        projects.read_with(cx, |m, _| assert!(m.settings("p-orca").is_none()));
+    }
+
     /// Champs remplis → requête exacte ; confiance cochée, puis décochée (C25) ; rien de changé →
     /// rien d'envoyé.
     #[gpui::test]
     fn settings_roundtrip(cx: &mut TestAppContext) {
-        let (conn, _dir, asked) = daemon(cx, read());
+        let now = Arc::new(Mutex::new(read()));
+        let (conn, _dir, asked) = daemon_on(cx, now.clone());
         let (_shell, cx) = shell_on(cx, conn, "w2");
         let view = open_on(cx);
         let (base, setup, archive) = view.read_with(cx, |v, _| {
             (v.base.clone(), v.setup.clone(), v.archive.clone())
         });
         cx.update(|window, cx| {
-            assert_eq!(setup.read(cx).value(), "npm ci\nnpm run build");
+            assert_eq!(setup.read(cx).value(), read().local_setup);
             base.update(cx, |i, cx| i.set_value("", window, cx));
             setup.update(cx, |i, cx| i.set_value("make\nmake test", window, cx));
             archive.update(cx, |i, cx| i.set_value("make clean", window, cx));
         });
         click(cx, "project-settings-policy-ask");
         click(cx, "project-settings-source-run-both");
-        let b = cx.debug_bounds("project-settings-always").unwrap();
-        let on_box = gpui::point(b.origin.x + gpui::px(8.), b.center().y);
-        cx.simulate_click(on_box, gpui::Modifiers::none());
+        click_always(cx);
         save(cx);
         let mut expected = v1::ProjectSettingsSet {
             project_id: "p-orca".into(),
@@ -490,11 +730,9 @@ mod tests {
         };
         assert_eq!(saved(&asked), [expected.clone()]);
 
-        let view = open_on(cx);
-        view.update(cx, |v, _| {
-            v.was.always_trusted = true;
-            v.always = false;
-        });
+        now.lock().unwrap().always_trusted = true;
+        open_on(cx);
+        click_always(cx);
         click(cx, "project-settings-policy-skip-by-default");
         save(cx);
         expected = v1::ProjectSettingsSet {
@@ -579,6 +817,7 @@ mod tests {
                 folder
             );
             assert!(cx.debug_bounds("project-settings-always").is_some());
+            assert!(cx.debug_bounds("project-settings-approved").is_some());
             click(cx, "project-settings-cancel");
             cx.executor().advance_clock(Duration::from_secs(1));
             frame(cx);

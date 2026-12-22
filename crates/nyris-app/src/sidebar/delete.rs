@@ -239,10 +239,7 @@ fn delete_checked(target: Target, again: Option<Order>, window: &mut Window, cx:
                 }
                 target.over(cx);
                 if again.as_ref().is_some_and(|order| order.always) {
-                    not_trusted(
-                        "L'état de l'espace a changé avant que l'archive ne tourne",
-                        cx,
-                    );
+                    not_trusted("La suppression n'a pas été relancée", cx);
                 }
                 match check {
                     // Un autre dialogue ouvert pendant la lecture : il garde la place.

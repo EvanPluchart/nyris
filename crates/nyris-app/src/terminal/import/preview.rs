@@ -30,7 +30,7 @@ use serde_json::Value;
 use super::{Env, Imported, ghostty, kitty, warp};
 use crate::menus::{AppSettings, save_settings, show_toast};
 use crate::settings::{CursorStyle, Loaded, Settings, TerminalSettings, write_atomic};
-use crate::sidebar::trust::enter_runs;
+use crate::sidebar::trust::{enter_runs, first_focus};
 use crate::terminal::external_palette::NAME as EXTERNAL;
 use crate::terminal::theme::{self, NamedTheme, TermPalette, TermThemes, to_json};
 
@@ -694,8 +694,8 @@ pub(crate) fn show_preview(
         .detach();
 }
 
-/// Dialogue de l'aperçu : rien n'est écrit avant « Appliquer » (Entrée, sauf sur « Annuler »
-/// focalisé) ; « Annuler » ou Échap ferment sans écrire.
+/// Dialogue de l'aperçu : rien n'est écrit avant « Appliquer », focalisé à l'ouverture (Entrée, sauf
+/// sur « Annuler » focalisé) ; « Annuler » ou Échap ferment sans écrire.
 pub(crate) fn open_preview(preview: Preview, target: Target, window: &mut Window, cx: &mut App) {
     #[cfg(test)]
     tests::OPENED.with(|o| *o.borrow_mut() = Some(preview.clone()));
@@ -705,8 +705,10 @@ pub(crate) fn open_preview(preview: Preview, target: Target, window: &mut Window
         checked,
         target,
     });
-    let cancel = cx.focus_handle();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let (cancel, apply) = (cx.focus_handle(), cx.focus_handle());
+    let focus = first_focus(&apply);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        focus(window, cx);
         let (apply_view, enter_view) = (view.clone(), view.clone());
         let any = view.read(cx).checked.iter().any(|c| *c);
         let title = format!("Importer depuis {}", view.read(cx).preview.source);
@@ -732,6 +734,7 @@ pub(crate) fn open_preview(preview: Preview, target: Target, window: &mut Window
                             .label("Appliquer")
                             .primary()
                             .disabled(!any)
+                            .track_focus(&apply)
                             .debug_selector(|| "import-apply".into())
                             .on_click(move |_, window, cx| confirm(&apply_view, window, cx)),
                     ),
@@ -1141,6 +1144,43 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
             assert_eq!(listing(&themes), ["Autre"]);
             assert_eq!(applied.get(), 0);
+        }
+    }
+
+    /// Entrée à l'ouverture applique ; sur « Annuler » focalisé, rien n'est écrit.
+    #[gpui::test]
+    fn enter_applies_unless_on_cancel(cx: &mut TestAppContext) {
+        use crate::sidebar::new_workspace::tests::press;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let themes = dir.path().join("terminal-themes");
+        std::fs::write(&file, "{}").unwrap();
+        let cx = window(cx, &file, &themes);
+        let applied = Rc::new(Cell::new(0));
+        let p = preview(
+            "Kitty (/x/kitty.conf)".into(),
+            kitty::NAME,
+            imported(None),
+            &load(&file),
+            &[],
+            &themes,
+            &[],
+        );
+        for cancel in [true, false] {
+            let t = target(&file, &themes, applied.clone());
+            cx.update(|window, cx| open_preview(p.clone(), t, window, cx));
+            assert!(dialog(cx));
+            if cancel {
+                press(cx, "shift-tab");
+            }
+            press(cx, "enter");
+            assert!(!dialog(cx));
+            assert_eq!(applied.get(), usize::from(!cancel));
+            let untouched = std::fs::read_to_string(&file).unwrap() == "{}";
+            assert_eq!(untouched, cancel);
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
         }
     }
 

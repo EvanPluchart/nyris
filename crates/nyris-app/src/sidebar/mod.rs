@@ -38,25 +38,52 @@ pub(crate) fn mask(text: &str) -> String {
     words.map(mask_word).collect()
 }
 
-/// Un mot. Jusqu'au dernier `@`, quitte à trop masquer : un mot de passe mal encodé peut porter des
-/// `@`, `/` ou `:`. Sans schéma, il faut un `:` avant (`git@hôte:dépôt` n'a rien de secret).
+/// Un mot, guillemets ouvrants à part. Jusqu'au dernier `@`, quitte à trop masquer : un mot de passe
+/// mal encodé peut porter des `@`, `/` ou `:`. Un chemin absolu reste tel quel.
 fn mask_word(word: &str) -> String {
-    let (scheme, rest) = word.split_at(word.find("://").map_or(0, |i| i + 3));
-    let secret = |user: &str| match scheme {
-        "" => user.contains(':'),
-        _ => user != "git",
+    let bare = word.trim_start_matches(['\'', '"', '`', '(', '«']);
+    if absolute_path(bare) {
+        return word.into();
+    }
+    let quote = &word[..word.len() - bare.len()];
+    let (scheme, rest) = bare.split_at(bare.find("://").map_or(0, |i| i + 3));
+    let secret = |user: &str, host: &str| {
+        user != "git" && (!scheme.is_empty() || user.contains(':') || token(user, host))
     };
     let (user, host) = match rest.rsplit_once('@') {
-        Some((user, host)) if secret(user) => ("***@", host),
+        Some((user, host)) if secret(user, host) => ("***@", host),
         _ => ("", rest),
     };
     match host.split_once('?') {
-        Some((host, query)) if !scheme.is_empty() => {
+        // Sans schéma, `h/r?access_token=X` se reconnaît à son chemin et à son `=`.
+        Some((host, query))
+            if !scheme.is_empty() || (host.contains('/') && query.contains('=')) =>
+        {
             let end = &query[query.trim_end().len()..];
-            format!("{scheme}{user}{host}?***{end}")
+            format!("{quote}{scheme}{user}{host}?***{end}")
         }
-        _ => format!("{scheme}{user}{host}"),
+        _ => format!("{quote}{scheme}{user}{host}"),
     }
+}
+
+/// `/r/x`, `C:\r\x` ou `C:/r/x` ; ni `//user:pw@h/r`, ni un mot qui porte une URL.
+fn absolute_path(word: &str) -> bool {
+    let rooted = match word.as_bytes() {
+        [b'/', b'/', ..] => false,
+        [b'/', ..] => true,
+        [drive, b':', b'/' | b'\\', ..] => drive.is_ascii_alphabetic(),
+        _ => false,
+    };
+    rooted && !word.contains("://")
+}
+
+/// `user@host…` sans schéma ni `:` dans `user` : un jeton, si un chemin suit l'hôte (`JETON@h/r`,
+/// `JETON@h:8443/r`). Pas une adresse SSH (`evan@h:dépôt`), ni un courriel, ni un paquet dans un
+/// chemin (`node_modules/@types/x`).
+fn token(user: &str, host: &str) -> bool {
+    let port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let url = |host: &str| host.split_once(':').is_none_or(|(_, p)| port(p));
+    !user.ends_with(['/', '\\']) && host.split_once('/').is_some_and(|(host, _)| url(host))
 }
 
 /// Refus du démon en français, identifiants d'URL masqués. Son message anglais n'est repris que là où il dit la cause
@@ -183,6 +210,25 @@ mod tests {
                 "fatal: unable to access 'https://***@h/r/': 403\nhttps://***@h",
             ),
             ("evan@example.com  a", "evan@example.com  a"),
+            // Sans schéma : un jeton est caché, un chemin et une adresse SSH restent.
+            ("TOKEN@h/r", "***@h/r"),
+            ("TOKEN@h:8443/r", "***@h:8443/r"),
+            ("TO/KEN@h/r", "***@h/r"),
+            ("user:p/w@h/r", "***@h/r"),
+            ("//user:pw@h/r", "***@h/r"),
+            ("h/r?access_token=X", "h/r?***"),
+            ("x://u:pw@h/r", "x://***@h/r"),
+            ("/r:https://u:pw@h/r", "/r:https://***@h/r"),
+            ("bad 'TOKEN@h/r'", "bad '***@h/r'"),
+            ("bad 'git@h/r'", "bad 'git@h/r'"),
+            ("git@h:org/repo", "git@h:org/repo"),
+            ("evan@h:org/repo", "evan@h:org/repo"),
+            (r"C:\r\node_modules\@types\x", r"C:\r\node_modules\@types\x"),
+            (r"'C:\r\@types\x'", r"'C:\r\@types\x'"),
+            ("C:/r/@types/x", "C:/r/@types/x"),
+            ("/r/node_modules/@types/x", "/r/node_modules/@types/x"),
+            ("node_modules/@types/x", "node_modules/@types/x"),
+            ("quoi ?", "quoi ?"),
         ] {
             assert_eq!(mask(text), masked, "{text}");
         }

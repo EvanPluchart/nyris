@@ -4,6 +4,7 @@
 //! L'utilisateur approuve ce qu'il lit : rien n'est coupé, un caractère caché est échappé, et
 //! l'empreinte rendue au démon est celle reçue avec le contenu montré.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -102,11 +103,7 @@ fn open(
 ) {
     let (file, _) = visible(file);
     let short: String = hash.chars().take(12).collect();
-    let lines = match content.lines().count() {
-        n @ (0 | 1) => format!("{n} ligne"),
-        n => format!("{n} lignes"),
-    };
-    let summary = format!("{file} · {lines} · empreinte {short}");
+    let summary = format!("{file} · {} · empreinte {short}", lines(content));
     let (title, run, skip) = (title(kind, &file), run_label(kind), skip_label(kind));
     let known = !content.trim().is_empty() && !hash.is_empty();
     let script = Script::view(Some(summary), content, cx);
@@ -161,10 +158,33 @@ fn open(
     });
 }
 
+/// « N lignes ».
+pub(crate) fn lines(script: &str) -> String {
+    match script.lines().count() {
+        n @ (0 | 1) => format!("{n} ligne"),
+        n => format!("{n} lignes"),
+    }
+}
+
+/// Focus à l'ouverture d'un dialogue, sur `target` (son bouton principal) ; à appeler dans son
+/// constructeur, exécuté à chaque image. Demandé après `open_dialog`, il se perd : le bouton n'est pas
+/// encore dans l'arbre, et le premier arrêt de tabulation (« Annuler ») le prend.
+pub(crate) fn first_focus(target: &FocusHandle) -> impl Fn(&mut Window, &mut App) + 'static {
+    let (target, first) = (target.clone(), Cell::new(true));
+    move |window, cx| {
+        if first.take() {
+            window.focus(&target, cx);
+        }
+    }
+}
+
 /// `on_ok` d'un dialogue où Entrée ne doit rien décider d'elle-même : elle va au bouton focalisé
-/// (la liaison de gpui-kit la prendrait avant lui), et à rien d'autre.
-pub(crate) fn enter_presses_the_button(_: &ClickEvent, _: &mut Window, cx: &mut App) -> bool {
-    cx.propagate();
+/// (la liaison de gpui-kit la prendrait avant lui), et à rien d'autre. Un champ focalisé l'a déjà
+/// reçue (`PressEnter`) : propagée, elle s'y taperait, et ce changement effacerait l'erreur affichée.
+pub(crate) fn enter_presses_the_button(_: &ClickEvent, window: &mut Window, cx: &mut App) -> bool {
+    if !window.has_focused_input(cx) {
+        cx.propagate();
+    }
     false
 }
 
@@ -471,18 +491,14 @@ async fn setup_of(conn: &Connection, ws: &v1::Workspace) -> Result<v1::SetupInfo
     Ok(preview.setup.unwrap_or_default())
 }
 
-/// Script de setup de `ws` à approuver. `approved` : l'empreinte que le démon vient de refuser pour
-/// cet espace ; `None` si le script reçu est celui-là, ou un script déjà approuvé : ce n'est pas
-/// celui de l'espace (démon qui a lu le checkout principal), le montrer comme tel mentirait.
-/// `setup_run` compare encore l'empreinte montrée à celle de l'espace, tant que le projet n'est pas
-/// « toujours » approuvé : d'où l'ordre de `start`.
-async fn script_of(
-    conn: Arc<Connection>,
-    ws: v1::Workspace,
-    approved: String,
-) -> Result<Option<v1::SetupInfo>, ClientError> {
-    let setup = setup_of(&conn, &ws).await?;
-    Ok(Some(setup).filter(|s| needs_trust(s) && s.hash != approved))
+/// Ce qu'on dit d'un setup qui n'est pas à approuver.
+fn not_to_review(s: &v1::SetupInfo) -> &'static str {
+    let read = matches!(s.source.as_str(), "file" | "both") && s.file_error.is_empty();
+    if read && s.trusted {
+        "Ce script est déjà approuvé : « Relancer le setup » le lance"
+    } else {
+        "Nyris n'a pas reçu le script de cet espace : lisez-le dans son dossier"
+    }
 }
 
 /// Script du dépôt pas encore approuvé, dont le contenu et l'empreinte sont connus.
@@ -493,8 +509,11 @@ pub(crate) fn needs_trust(s: &v1::SetupInfo) -> bool {
         && !s.hash.is_empty()
 }
 
-/// Montre le script de setup de l'espace `id`, puis le lance s'il est approuvé. `note` : le toast qui
-/// y mène, fermé une fois le script (ou l'avis qui en tient lieu) montré, pas avant.
+/// Montre le script de setup de l'espace `id`, puis le lance s'il est approuvé. `approved` :
+/// l'empreinte que le démon vient de refuser pour cet espace. S'il rend ce script-là, ou un script déjà
+/// approuvé, ce n'est pas celui de l'espace (démon qui a lu le checkout principal) : le montrer comme
+/// tel mentirait. `setup_run` compare encore l'empreinte montrée à celle de l'espace, tant que le
+/// projet n'est pas « toujours » approuvé : d'où l'ordre de `start`. `note` : le toast qui y mène, fermé une fois le script (ou l'avis qui en tient lieu) montré, pas avant.
 fn review(
     shell: WeakEntity<Shell>,
     conn: Arc<Connection>,
@@ -518,11 +537,14 @@ fn review(
     window
         .spawn(cx, async move |cx| {
             let project = ws.project_id.clone();
-            let found = call(cx, script_of(conn.clone(), ws, approved)).await;
+            let found = {
+                let conn = conn.clone();
+                call(cx, async move { setup_of(&conn, &ws).await }).await
+            };
             cx.update(|window, cx| match found {
                 // Un autre dialogue ouvert pendant la lecture : il garde la place.
                 Ok(_) if window.has_active_dialog(cx) => {}
-                Ok(Some(s)) => {
+                Ok(s) if needs_trust(&s) && s.hash != approved => {
                     let (file, hash) = (s.file.clone(), s.hash.clone());
                     let on = move |choice, _: &mut Window, cx: &mut App| {
                         let trust = v1::HookTrust {
@@ -541,12 +563,11 @@ fn review(
                     dismiss(window, cx);
                     prompt_setup(&s, on, window, cx);
                 }
-                Ok(None) => {
+                Ok(s) => {
                     struct Unread;
                     dismiss(window, cx);
-                    let text = "Lisez-le dans l'espace : Nyris ne peut pas encore montrer le script \
-                                d'une branche";
-                    let toast = Notification::warning(text).title("Script de setup non lancé");
+                    let toast =
+                        Notification::warning(not_to_review(&s)).title("Script de setup non lancé");
                     show_toast(toast.id::<Unread>(), cx)
                 }
                 Err(e) => not_started(&e, cx),
@@ -558,7 +579,7 @@ fn review(
 
 /// Lance le setup de l'espace `id` avec l'empreinte approuvée ; `always` : étend ensuite la confiance
 /// au projet. Jamais avant : elle ferait accepter le script de la branche sans comparer
-/// l'empreinte, alors que celui montré peut en être un autre (voir `script_of`).
+/// l'empreinte, alors que celui montré peut en être un autre (voir `review`).
 fn start(conn: Arc<Connection>, id: &str, trust: v1::HookTrust, always: bool, cx: &mut App) {
     let (id, hash) = (id.to_owned(), trust.hash.clone());
     let run = call(cx, async move {
@@ -1017,6 +1038,28 @@ pub(crate) mod tests {
         assert_eq!(toasts(cx), 1, "« Script de setup non lancé »");
         assert!(!dialog_open(cx));
         assert!(setup_runs(&asked).is_empty());
+    }
+
+    /// Rien à approuver : approuvé entre-temps, « Relancer le setup » ; sinon, lire le script.
+    #[test]
+    fn reviewed_script_already_approved() {
+        let trusted = v1::SetupInfo {
+            trusted: true,
+            ..branch_setup()
+        };
+        assert!(not_to_review(&trusted).contains("« Relancer le setup »"));
+        let unread = v1::SetupInfo {
+            script: String::new(),
+            ..branch_setup()
+        };
+        // Fichier invalide : le démon le dit `trusted`, mais rien n'en tournerait.
+        let invalid = v1::SetupInfo {
+            file_error: "ligne 3".into(),
+            ..trusted
+        };
+        for s in [Default::default(), branch_setup(), unread, invalid] {
+            assert!(!not_to_review(&s).contains("Relancer"), "{s:?}");
+        }
     }
 
     /// « Relancer le setup » lit le setup de l'espace, pas celui du checkout principal : approuvé, il

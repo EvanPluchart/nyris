@@ -58,7 +58,7 @@ fn open(
     let parent = last
         .as_ref()
         .and_then(|p| p.as_str())
-        .filter(|p| !p.is_empty())
+        .filter(|p| Path::new(p).is_dir())
         .map(str::to_owned)
         .or_else(|| Some(std::env::home_dir()?.join("projects").display().to_string()))
         .unwrap_or_default();
@@ -244,7 +244,7 @@ impl FormView for CloneRepo {
             async move {
                 match conn.project_clone(req).await? {
                     CloneReply::Started(op_id) => Ok(op_id),
-                    CloneReply::Plan(_) => Err(ClientError::Protocol("ClonePlan".into())),
+                    CloneReply::Plan(_) => Err(ClientError::Protocol("ClonePlan".into()).into()),
                 }
             }
         };
@@ -464,6 +464,17 @@ mod tests {
         assert_eq!(clones(&asked, true).len(), 1);
     }
 
+    /// Entrée dans un champ : le refus reste affiché (la touche n'est pas retapée dans le champ).
+    #[gpui::test]
+    fn enter_keeps_the_error_shown(cx: &mut TestAppContext) {
+        let (conn, _dir, _) = daemon(cx, started());
+        let (_shell, cx) = shell_on(cx, conn, "w2");
+        let view = open_on(cx, "projets");
+        type_url(cx, &view, "https://h/a");
+        press(cx, "enter");
+        assert!(cx.debug_bounds("clone-error").is_some());
+    }
+
     /// Ce que le démon ne pourrait pas prendre n'est pas envoyé, et c'est dit.
     #[gpui::test]
     fn bad_fields_are_refused_here(cx: &mut TestAppContext) {
@@ -520,6 +531,28 @@ mod tests {
         assert!(!dialog_open(cx));
         round_trip(cx, &conn, &asked);
         assert!(clones(&asked, false).is_empty());
+    }
+
+    /// Dossier parent retenu, puis supprimé : `~/projects`.
+    #[gpui::test]
+    fn gone_parent_is_not_offered(cx: &mut TestAppContext) {
+        let (conn, dir, _) = daemon(cx, started());
+        let (shell, cx) = shell_on(cx, conn, "w2");
+        let here = dir.path().display().to_string();
+        let gone = dir.path().join("parti").display().to_string();
+        let home = std::env::home_dir().unwrap().join("projects");
+        for (kept, offered) in [(here.clone(), here), (gone, home.display().to_string())] {
+            let projects = shell.read_with(cx, |s, _| s.projects.clone());
+            projects.update(cx, |m, cx| m.update_doc(cx, |d| d.set(PARENT, Some(kept))));
+            cx.dispatch_action(CloneRepository);
+            frame(cx);
+            let view = OPEN.with(|c| c.borrow().clone()).expect("dialogue ouvert");
+            let field = view.read_with(cx, |v, _| v.parent.clone());
+            assert_eq!(field.read_with(cx, |i, _| i.value()), offered);
+            click(cx, "clone-cancel");
+            cx.executor().advance_clock(Duration::from_secs(1));
+            frame(cx);
+        }
     }
 
     /// Clonage accepté : son parent est proposé la fois suivante, et l'URL n'est écrite nulle part.
