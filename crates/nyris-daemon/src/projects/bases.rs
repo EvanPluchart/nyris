@@ -18,6 +18,8 @@ use super::{err, lock};
 
 /// Durée de vie d'une base détectée.
 const DETECT_TTL: Duration = Duration::from_secs(5 * 60);
+/// Attente de l'avance d'un arbre extrait : un crochet peut ne jamais finir.
+const MERGE_WAIT: Duration = Duration::from_secs(60);
 /// Résultats rendus par `search`.
 const MAX_RESULTS: usize = 25;
 
@@ -287,7 +289,8 @@ pub(crate) async fn pin(root: &Path, base: &str) -> Result<Base, v1::Error> {
 }
 
 /// Récupère la branche distante de `base` ; rien si elle n'en est pas une. Sans délai (spec §5.3) : lâcher
-/// le futur l'annule. Échec : le message de git, `base` reste ce qu'elle était.
+/// le futur l'annule ; sans `write_lock` (`Mode::Fetch`). Échec : le message de git, `base` reste ce qu'elle
+/// était.
 pub(crate) async fn fetch_base(root: &Path, base: &Base) -> Result<(), String> {
     let Some((remote, branch)) = &base.remote else {
         return Ok(());
@@ -295,7 +298,7 @@ pub(crate) async fn fetch_base(root: &Path, base: &Base) -> Result<(), String> {
     // Nom complet : une étiquette du distant porte peut-être le même nom.
     let branch = format!("refs/heads/{branch}");
     let operands = [OsStr::new(remote), OsStr::new(&branch)];
-    git::git(root, &["fetch", "--quiet"], &operands, Mode::Long)
+    git::git(root, &["fetch", "--quiet"], &operands, Mode::Fetch)
         .await
         .map(drop)
         .map_err(|e| e.message)
@@ -312,8 +315,8 @@ pub(crate) enum Refresh {
 
 /// Avance la branche locale `<b>` jusqu'à la base `<distant>/<b>`, en avance rapide seulement ; `None` :
 /// rien à avancer (base locale, pas de branche `<b>`, déjà à jour). Extraite quelque part, elle avance
-/// avec son arbre, s'il n'a pas de fichier suivi modifié. Ne pas lâcher ce futur : git serait coupé au
-/// milieu de l'arbre de l'utilisateur.
+/// avec son arbre, s'il n'a pas de fichier suivi modifié. Attend l'arbre `MERGE_WAIT` au plus ; ensuite, ou
+/// si ce futur est lâché, git finit seul (`git::detached`).
 pub(crate) async fn refresh(root: &Path, base: &Base) -> Option<Refresh> {
     let (_, branch) = base.remote.as_ref()?;
     let result = advance(root, &format!("refs/heads/{branch}"), &base.rev).await;
@@ -350,9 +353,11 @@ async fn advance(root: &Path, local: &str, to: &str) -> Result<Option<Refresh>, 
     if !status.is_empty() {
         return Ok(Some(Refresh::SkippedDirtyWorktree));
     }
-    // Sans délai : tué à mi-chemin, il laisserait l'arbre à moitié avancé.
+    // Jamais tué : à mi-chemin, il laisserait l'arbre à moitié avancé.
     let args = ["merge", "--ff-only", "--quiet", &new];
-    git::git(&owner.path, &args, &[], Mode::Long).await?;
+    let merge = git::detached(&owner.path, &args);
+    let merged = tokio::time::timeout(MERGE_WAIT, merge).await;
+    merged.unwrap_or_else(|_| Err(err("git_timeout", "git merge still running")))?;
     Ok(Some(Refresh::Updated))
 }
 

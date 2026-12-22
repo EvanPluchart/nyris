@@ -364,19 +364,31 @@ async fn create_folder(
     })
 }
 
-/// Ce qu'une création a posé, et qu'elle seule a posé : `undo` ne touche à rien d'autre.
+/// Ce qu'une création a posé.
 struct Made {
-    /// Dossier créé par `claim`.
+    /// Dossier créé par `claim`, qu'un autre a pu remplir ou remplacer depuis : `ours` tranche.
     path: PathBuf,
-    /// Ce dossier-là, pas un autre mis à sa place depuis.
-    dir: DirId,
     key: String,
-    /// `git worktree add` a été lancé.
-    added: bool,
-    /// Branche absente juste avant, et le commit où git la crée.
-    branch: Option<(String, String)>,
+    /// Branche de l'espace.
+    branch: String,
+    /// Commit où `create_branch` a créé `branch`. Absent : elle n'est pas à nous.
+    created: Option<String>,
     /// Espaces connus avant `git worktree add`.
     known: HashSet<String>,
+}
+
+impl Made {
+    /// `entry`, au chemin de `self`, est notre worktree : il est sur notre branche.
+    fn ours(&self, entry: &WorktreeEntry) -> bool {
+        let branch = entry.branch.as_deref();
+        branch.and_then(|b| b.strip_prefix("refs/heads/")) == Some(&self.branch)
+    }
+
+    /// Ce que git liste au chemin de `self`.
+    async fn listed(&self, repo: &Path) -> Result<Option<WorktreeEntry>, v1::Error> {
+        let list = git::worktrees(repo).await?;
+        Ok(list.into_iter().find(|e| path_key(&e.path) == self.key))
+    }
 }
 
 async fn create_worktree(
@@ -390,19 +402,14 @@ async fn create_worktree(
     let mut warnings: Vec<String> = Vec::new();
 
     let origin = op.or_cancelled(origin(repo, req, checkout)).await??;
-    let (p, dir) = op.or_cancelled(claim(ctx, req)).await??;
-    let made = made.insert(Made {
-        key: path_key(&p.path),
-        path: p.path.clone(),
-        dir,
-        added: false,
-        branch: None,
-        known: HashSet::new(),
-    });
-    op.set_label(&p.display);
+    let (home, asked) = (home_dir(), asked(req));
+    let first = plan(&ctx.projects, &ctx.settings, Path::new(&home), &asked);
+    let first = op.or_cancelled(first).await??;
+    op.set_label(&first.display);
     let existing = origin.existing.as_ref();
-    let branch = existing.map_or(&p.branch, |e| &e.branch);
     if origin.from.is_some() {
+        // Avant la récupération, qui peut être longue ; `create_branch` a le dernier mot.
+        let branch = existing.map_or(&first.branch, |e| &e.branch);
         op.or_cancelled(absent(repo, branch)).await??;
     }
 
@@ -413,8 +420,11 @@ async fn create_worktree(
             warnings.push("base_fetch_failed".into());
         }
         if existing.is_none() && workspace_settings(&ctx.settings).refresh_base_on_create {
-            // Jamais lâché en route : il avance peut-être l'arbre de l'utilisateur.
-            warnings.extend(match bases::refresh(repo, from).await {
+            // Dans sa propre tâche : annulée, l'opération finit, et git n'est coupé nulle part.
+            let (root, base) = (repo.to_path_buf(), from.clone());
+            let refresh = tokio::spawn(async move { bases::refresh(&root, &base).await });
+            let refreshed = op.or_cancelled(refresh).await?;
+            warnings.extend(match refreshed.unwrap_or(Some(Refresh::SkippedError)) {
                 None | Some(Refresh::Updated) => None,
                 Some(Refresh::SkippedDirtyWorktree) => Some("base_refresh_dirty".into()),
                 Some(Refresh::SkippedNotFastForward) => Some("base_refresh_diverged".into()),
@@ -424,12 +434,24 @@ async fn create_worktree(
     }
 
     op.progress("Création", None, "");
-    op.check()?;
-    let entry = add(ctx, op, repo, &origin, branch, made, &mut warnings).await?;
+    let rows = ctx.projects.db().workspaces().map_err(db_err)?;
+    let p = op.or_cancelled(claim(ctx, repo, &asked, first)).await??;
+    let made = made.insert(Made {
+        key: path_key(&p.path),
+        path: p.path.clone(),
+        branch: existing.map_or(&p.branch, |e| &e.branch).clone(),
+        created: None,
+        known: rows.into_iter().map(|w| w.id).collect(),
+    });
+    op.set_label(&p.display);
+    if let Some(from) = &origin.from {
+        create_branch(op, repo, from, existing.is_some(), made).await?;
+    }
+    let entry = add(op, repo, made, &mut warnings).await?;
     if existing.is_none()
         && let Some(base) = &origin.base
     {
-        configure(repo, branch, &base.name).await;
+        configure(repo, &made.branch, &base.name).await;
     }
     op.check()?;
 
@@ -527,92 +549,88 @@ async fn absent(repo: &Path, branch: &str) -> Result<(), v1::Error> {
     }
 }
 
-/// Choisit le nom et crée le dossier, vide, que git remplira : preuve qu'il est à cette création. Pris
-/// entre le choix et la création (un autre projet du même nom) : on choisit de nouveau.
-async fn claim(ctx: &OpCtx, req: &v1::WorkspaceCreate) -> Result<(Planned, DirId), v1::Error> {
+/// Crée le dossier, vide, que git remplira : celui de `first` s'il est resté libre pendant la récupération,
+/// sinon le nom suivant.
+async fn claim(
+    ctx: &OpCtx,
+    repo: &Path,
+    asked: &v1::WorkspaceCreatePreview,
+    first: Planned,
+) -> Result<Planned, v1::Error> {
     let home = home_dir();
+    let auto_branch = !asked.existing_branch && asked.branch.trim().is_empty();
+    let mut next = Some(first);
     for _ in 0..10 {
-        let p = plan(&ctx.projects, &ctx.settings, Path::new(&home), &asked(req)).await?;
+        let p = match next.take() {
+            Some(p) if auto_branch && absent(repo, &p.branch).await.is_err() => continue,
+            Some(p) => p,
+            None => plan(&ctx.projects, &ctx.settings, Path::new(&home), asked).await?,
+        };
         // Aucune attente après : le dossier créé est toujours rendu à l'appelant.
-        if let Some(dir) = claim_dir(&p.path)? {
-            return Ok((p, dir));
+        if claim_dir(&p.path)? {
+            return Ok(p);
         }
     }
     Err(err("invalid_name", "no free workspace folder"))
 }
 
-/// Identité d'un dossier : numéro de fichier, ou date de création hors d'Unix.
-#[cfg(unix)]
-type DirId = (u64, u64);
-#[cfg(not(unix))]
-type DirId = std::time::SystemTime;
-
-fn dir_id(path: &Path) -> std::io::Result<DirId> {
-    let meta = path.symlink_metadata()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok((meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    meta.created()
-}
-
-/// Crée `path` et ses parents, et rend l'identité du dossier ; `None` s'il existe déjà.
-fn claim_dir(path: &Path) -> Result<Option<DirId>, v1::Error> {
+/// Crée `path` et ses parents ; faux s'il existe déjà.
+fn claim_dir(path: &Path) -> Result<bool, v1::Error> {
     let created = match path.parent() {
         Some(parent) => std::fs::create_dir_all(parent).and_then(|()| std::fs::create_dir(path)),
         None => std::fs::create_dir(path),
     };
-    match created.and_then(|()| dir_id(path)) {
-        Ok(dir) => Ok(Some(dir)),
+    match created {
+        Ok(()) => Ok(true),
         Err(e) if e.kind() == ErrorKind::AlreadyExists && path.symlink_metadata().is_ok() => {
-            Ok(None)
+            Ok(false)
         }
         Err(e) => Err(err("io", format!("cannot create {}: {e}", path.display()))),
     }
 }
 
-/// `git worktree add` dans le dossier réservé ; rend le worktree tel que git le liste.
-async fn add(
-    ctx: &OpCtx,
+/// Crée la branche de `made` depuis `from`, ou la suit (`track`). À part de `worktree add` : son issue dit
+/// si la branche est à nous. L'attente du verrou s'annule, jamais git : il est bref et borné.
+async fn create_branch(
     op: &OpHandle,
     repo: &Path,
-    origin: &Origin,
-    branch: &str,
+    from: &Base,
+    track: bool,
     made: &mut Made,
+) -> Result<(), v1::Error> {
+    let lock = op.or_cancelled(git::write_lock(repo)).await?;
+    let start = bases::commit(repo, &from.rev).await?;
+    let start = start.ok_or_else(|| err("invalid_argument", format!("{} is gone", from.name)))?;
+    let (track, rev) = match track {
+        true => ("--track", &from.rev),
+        false => ("--no-track", &start),
+    };
+    let operands = [OsStr::new(&made.branch), OsStr::new(rev)];
+    let args = ["branch", "--quiet", track];
+    match git::git_locked(Some(lock), repo, &args, &operands, Mode::Write).await {
+        Ok(_) => {
+            made.created = Some(start);
+            Ok(())
+        }
+        Err(e) if e.code == "git_failed" => absent(repo, &made.branch).await.and(Err(e)),
+        Err(e) => Err(e),
+    }
+}
+
+/// `git worktree add` dans le dossier réservé ; rend notre worktree tel que git le liste, jamais celui qu'un
+/// autre aurait mis là.
+async fn add(
+    op: &OpHandle,
+    repo: &Path,
+    made: &Made,
     warnings: &mut Vec<String>,
 ) -> Result<WorktreeEntry, v1::Error> {
-    let mut args = vec!["worktree", "add"];
-    let mut operands = vec![made.path.as_os_str()];
-    match &origin.from {
-        // Nom court : d'un nom complet, git détacherait la tête.
-        None => operands.push(OsStr::new(branch)),
-        Some(from) => {
-            let track = match origin.existing {
-                Some(_) => "--track",
-                None => "--no-track",
-            };
-            args.extend([track, "-b", branch]);
-            operands.push(OsStr::new(&from.rev));
-            // Encore absente après la récupération, juste avant git : `undo` ne retirera que la nôtre.
-            absent(repo, branch).await?;
-            let start = bases::commit(repo, &from.rev).await?;
-            let start =
-                start.ok_or_else(|| err("invalid_argument", format!("{} is gone", from.name)))?;
-            made.branch = Some((branch.to_owned(), start));
-        }
-    }
-    let rows = ctx.projects.db().workspaces().map_err(db_err)?;
-    made.known = rows.into_iter().map(|w| w.id).collect();
-    made.added = true;
-    let added = op
-        .or_cancelled(git::git(repo, &args, &operands, Mode::Long))
-        .await?;
-    let list = op.or_cancelled(git::worktrees(repo)).await??;
-    let mut list = list.into_iter();
-    let entry = list.find(|e| !e.locked && path_key(&e.path) == made.key);
-    match (added, entry) {
+    // Nom court : d'un nom complet, git détacherait la tête.
+    let operands = [made.path.as_os_str(), OsStr::new(&made.branch)];
+    let added = git::git(repo, &["worktree", "add"], &operands, Mode::Long);
+    let added = op.or_cancelled(added).await?;
+    let listed = op.or_cancelled(made.listed(repo)).await??;
+    match (added, listed.filter(|e| !e.locked && made.ours(e))) {
         (Ok(_), Some(entry)) => Ok(entry),
         (Ok(_), None) => Err(err("git_failed", "git does not list the new worktree")),
         // Un `add` raté ne laisse rien ; un worktree complet, c'est `post-checkout` qui a échoué.
@@ -621,13 +639,7 @@ async fn add(
             warnings.push("checkout_hook_failed".into());
             Ok(entry)
         }
-        (Err(e), _) => {
-            // Créée par un autre depuis `absent` : git a refusé avant de rien créer, elle n'est pas à nous.
-            if e.message.contains("already exists") {
-                made.branch = None;
-            }
-            Err(e)
-        }
+        (Err(e), _) => Err(e),
     }
 }
 
@@ -756,46 +768,65 @@ async fn run_setup(
 }
 
 /// Retire ce que la création a posé : worktree, branche, lignes. Au mieux : ce qui résiste est journalisé.
+/// Seul git efface un dossier plein, et seulement notre worktree ; le contenu d'un autre reste.
 async fn undo(ctx: &OpCtx, checkout: &CheckoutRow, made: Made) {
     let repo = Path::new(&checkout.path);
-    if made.added {
+    // Git annulé peut mourir encore : sa liste ne vaut qu'ensuite.
+    drop(git::write_lock(repo).await);
+    let listed = made.listed(repo).await.ok().flatten();
+    let foreign = listed.as_ref().is_some_and(|e| !made.ours(e));
+    if listed.is_some() && !foreign {
         // `--force` deux fois : interrompu, `add` laisse un worktree verrouillé.
         let args = ["worktree", "remove", "--force", "--force"];
-        let operands = [made.path.as_os_str()];
-        let remove = || git::git(repo, &args, &operands, Mode::Long);
-        if remove().await.is_err() {
-            // Sans `.git`, git refuse : dossier retiré d'abord, puis l'inscription qui reste. `prune` ne
-            // ferait rien, il saute les worktrees verrouillés. Git refuse aussi un dossier mis à la place du
-            // nôtre : celui-là reste.
-            let (path, dir) = (made.path.clone(), made.dir);
-            let _ = tokio::task::spawn_blocking(move || match dir_id(&path) {
-                Ok(there) if there == dir => std::fs::remove_dir_all(path),
-                _ => Ok(()),
-            })
-            .await;
-            let _ = remove().await;
-        }
-    } else if dir_id(&made.path).is_ok_and(|d| d == made.dir) {
-        // Encore vide.
-        let _ = std::fs::remove_dir(&made.path);
-    }
-    if made.path.symlink_metadata().is_ok() {
-        tracing::warn!("dossier non retiré : {}", made.path.display());
-    }
-    if let Some((branch, start)) = &made.branch {
-        let tip = bases::commit(repo, &format!("refs/heads/{branch}")).await;
-        // Ailleurs que là où git l'a créée : quelqu'un d'autre s'en sert.
-        if tip.is_ok_and(|tip| tip.as_ref() == Some(start)) {
-            let operands = [OsStr::new(branch)];
-            let deleted = git::git(repo, &["branch", "-D"], &operands, Mode::Write).await;
-            if let Err(e) = deleted {
-                tracing::warn!(branch, "branche non retirée : {}", e.message);
+        let removed = git::git(repo, &args, &[made.path.as_os_str()], Mode::Long).await;
+        if let Err(e) = removed {
+            // Le dossier ne mène pas à notre inscription : mis là par un autre, ou entamé sans `.git`.
+            tracing::warn!("worktree non retiré par git : {}", e.message);
+            if let Err(e) = unregister(repo, &made).await {
+                tracing::warn!("inscription non retirée : {e:?}");
             }
         }
     }
-    if made.added {
+    if !foreign {
+        // Vide, sinon il reste.
+        let _ = std::fs::remove_dir(&made.path);
+    }
+    if made.path.symlink_metadata().is_ok() {
+        tracing::warn!("dossier laissé : {}", made.path.display());
+    }
+    if let Some(start) = &made.created {
+        let tip = bases::commit(repo, &format!("refs/heads/{}", made.branch)).await;
+        // Ailleurs que là où nous l'avons créée : quelqu'un d'autre s'en sert. Extraite ailleurs : git refuse.
+        if tip.is_ok_and(|tip| tip.as_ref() == Some(start)) {
+            let operands = [OsStr::new(&made.branch)];
+            let deleted = git::git(repo, &["branch", "-D"], &operands, Mode::Write).await;
+            if let Err(e) = deleted {
+                tracing::warn!(made.branch, "branche non retirée : {}", e.message);
+            }
+        }
+    }
+    if !foreign {
         forget(ctx, checkout, &made).await;
     }
+}
+
+/// Efface de `.git/worktrees` l'inscription, peut-être verrouillée, du chemin de `made`. À la main : git ne
+/// sait la retirer que si le dossier a disparu, et `prune` toucherait celles des autres.
+async fn unregister(repo: &Path, made: &Made) -> Result<(), v1::Error> {
+    let io = |e: std::io::Error| err("io", e.to_string());
+    let entries = git::common_dir(repo).await?.join("worktrees");
+    for entry in std::fs::read_dir(entries).map_err(io)?.flatten() {
+        let entry = entry.path();
+        let Ok(link) = std::fs::read_to_string(entry.join("gitdir")) else {
+            continue;
+        };
+        // `<dossier>/.git`, relatif à l'inscription si `worktree.useRelativePaths`.
+        let link = entry.join(link.trim_end_matches(['\r', '\n']));
+        if link.parent().is_some_and(|dir| path_key(dir) == made.key) {
+            return std::fs::remove_dir_all(entry).map_err(io);
+        }
+    }
+    Ok(())
 }
 
 /// Efface les lignes parues au chemin de `made` depuis `git worktree add` : celle de la création, ou celle
@@ -1634,8 +1665,8 @@ pub(crate) mod tests {
         assert_eq!(traces(&ctx, &repo, dir.path()).await, before);
         assert!(mine.join("moi").exists());
         // Course entre le choix du nom et la création : jamais pris pour le nôtre.
-        assert_eq!(claim_dir(&mine).unwrap(), None);
-        assert!(claim_dir(&mine.with_file_name("y")).unwrap().is_some());
+        assert!(!claim_dir(&mine).unwrap());
+        assert!(claim_dir(&mine.with_file_name("y")).unwrap());
     }
 
     #[tokio::test]
@@ -1724,59 +1755,248 @@ pub(crate) mod tests {
         }
     }
 
-    /// Dossier d'un autre mis à la place du nôtre pendant la création : jamais retiré, vide ou non.
-    #[tokio::test]
-    async fn undo_spares_a_folder_put_in_place_of_ours() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_repo, ctx) = bench(dir.path());
-        let checkout = ctx.projects.db().checkouts().unwrap().remove(0);
-        for (name, added) in [("a", true), ("b", false)] {
-            let path = dir.path().join("wt").join(name);
-            let id = claim_dir(&path).unwrap().unwrap();
-            // Gardé à côté : supprimé, son numéro pourrait resservir.
-            std::fs::rename(&path, path.with_extension("nôtre")).unwrap();
-            std::fs::create_dir(&path).unwrap();
-            if added {
-                std::fs::write(path.join("moi"), "x").unwrap();
-            }
-            let made = Made {
-                key: path_key(&path),
-                path: path.clone(),
-                dir: id,
-                added,
-                branch: None,
-                known: HashSet::new(),
-            };
-            undo(&ctx, &checkout, made).await;
-            assert!(
-                path.exists() && path.join("moi").exists() == added,
-                "{name}"
-            );
+    /// Attend que la création ait réservé `path`.
+    async fn reserved(path: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < deadline, "dossier jamais créé");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
 
-    /// Branche du même nom créée par un autre juste avant git : l'échec ne la supprime pas.
-    #[cfg(unix)]
+    /// Fichier, puis worktree d'un autre, posés dans le dossier réservé avant que git ne le remplisse : ils
+    /// survivent à l'échec comme à l'annulation, avec leur ligne, et aucun n'est pris pour le nôtre. Notre
+    /// branche part, une branche locale choisie reste.
     #[tokio::test]
-    async fn branch_of_someone_else_survives_a_failure() {
+    async fn what_others_put_in_our_folder_survives() {
         let dir = tempfile::tempdir().unwrap();
         let (repo, ctx) = bench(dir.path());
-        let race = "'REAL' branch tester/x main\nexec 'REAL' worktree add \"$@\"";
-        let path = crate::projects::test_git::fake_worktree_add(&dir.path().join("bin"), race);
-        let mut env = isolated_env(dir.path());
-        env.push(("PATH".into(), path));
-        git::set_env(env);
-        assert_eq!(
-            made(&ctx, request("x")).await.unwrap_err().code,
-            "git_failed"
+        let exists = async |branch: &str| {
+            let found = bases::commit(&repo, &format!("refs/heads/{branch}")).await;
+            found.unwrap().is_some()
+        };
+        let mut n = 0;
+        for existing in [false, true] {
+            for worktree in [false, true] {
+                for cancel in [false, true] {
+                    n += 1;
+                    let case = format!("branche {existing}, worktree {worktree}, annulée {cancel}");
+                    let name = format!("x{n}");
+                    let branch = format!("tester/{name}");
+                    let mut req = request(&name);
+                    if existing {
+                        sh_git(&repo, &["branch", &branch]);
+                        req.branch = branch.clone();
+                        req.existing_branch = true;
+                    }
+                    // Git attend ce verrou une fois le dossier réservé.
+                    let lock = git::write_lock(&repo).await;
+                    let mut events = ctx.projects.events();
+                    let op = begin(&ctx, req).await.unwrap();
+                    let path = dir.path().join("wt").join("repo").join(&name);
+                    reserved(&path).await;
+                    let rows = ctx.projects.db().workspaces().unwrap().len();
+                    if worktree {
+                        let theirs = format!("autre-{n}");
+                        let add = ["worktree", "add", "-q", "-b", &theirs];
+                        sh_git(&repo, &[&add[..], &[path.to_str().unwrap()]].concat());
+                        workspace(&ctx.projects, &theirs, &path, "worktree", None);
+                    }
+                    std::fs::write(path.join("moi"), "x").unwrap();
+                    if cancel {
+                        operations::cancel(&ctx.projects, &op).unwrap();
+                    }
+                    drop(lock);
+                    let e = ended(&mut events).await.1.unwrap_err();
+                    let code = if cancel { "cancelled" } else { "git_failed" };
+                    assert_eq!(e.code, code, "{case}");
+                    assert!(path.join("moi").exists(), "{case}");
+                    assert_eq!(path.join(".git").exists(), worktree, "{case}");
+                    assert_eq!(exists(&branch).await, existing, "{case}");
+                    let left = ctx.projects.db().workspaces().unwrap();
+                    assert_eq!(left.len(), rows + usize::from(worktree), "{case}");
+                    assert!(left.iter().all(|w| w.setup_state.is_empty()), "{case}");
+                }
+            }
+        }
+    }
+
+    /// Branche du même nom créée par un autre une fois le nôtre choisi : refus, et elle reste.
+    #[tokio::test]
+    async fn branch_of_someone_else_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        for cancel in [false, true] {
+            let name = format!("x{}", u8::from(cancel));
+            let lock = git::write_lock(&repo).await;
+            let mut events = ctx.projects.events();
+            let op = begin(&ctx, request(&name)).await.unwrap();
+            let path = dir.path().join("wt").join("repo").join(&name);
+            reserved(&path).await;
+            sh_git(&repo, &["branch", &format!("tester/{name}")]);
+            if cancel {
+                operations::cancel(&ctx.projects, &op).unwrap();
+            }
+            drop(lock);
+            let e = ended(&mut events).await.1.unwrap_err();
+            assert_eq!(e.code, if cancel { "cancelled" } else { "branch_exists" });
+            let theirs = format!("refs/heads/tester/{name}");
+            assert!(bases::commit(&repo, &theirs).await.unwrap().is_some());
+            assert!(!path.exists());
+        }
+    }
+
+    /// Dossier plein mis à la place de notre worktree, encore inscrit et verrouillé : il reste ;
+    /// l'inscription et la branche partent, celles des autres non.
+    #[tokio::test]
+    async fn undo_spares_a_folder_put_in_place_of_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let checkout = ctx.projects.db().checkouts().unwrap().remove(0);
+        let root = dir.path().join("wt").join("repo");
+        let other = root.join("autre");
+        sh_git(
+            &repo,
+            &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
         );
-        assert!(
-            bases::commit(&repo, "refs/heads/tester/x")
-                .await
-                .unwrap()
-                .is_some()
+        // Inscrit, dossier disparu : `prune` l'effacerait.
+        std::fs::remove_dir_all(&other).unwrap();
+        let before = traces(&ctx, &repo, dir.path()).await;
+        for relative in ["false", "true"] {
+            sh_git(&repo, &["config", "worktree.useRelativePaths", relative]);
+            let path = root.join("x");
+            let add = ["worktree", "add", "-q", "--lock", "-b", "tester/x"];
+            sh_git(&repo, &[&add[..], &[path.to_str().unwrap()]].concat());
+            std::fs::remove_dir_all(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("moi"), "x").unwrap();
+            let made = Made {
+                key: path_key(&path),
+                path: path.clone(),
+                branch: "tester/x".into(),
+                created: bases::commit(&repo, "HEAD").await.unwrap(),
+                known: HashSet::new(),
+            };
+            undo(&ctx, &checkout, made).await;
+            assert!(path.join("moi").exists(), "{relative}");
+            std::fs::remove_dir_all(&path).unwrap();
+            assert_eq!(traces(&ctx, &repo, dir.path()).await, before, "{relative}");
+        }
+    }
+
+    /// Distant muet : annulée pendant la récupération, la création ne laisse rien, et le checkout n'est pas
+    /// bloqué. Le nom pris entre-temps : le suivant.
+    #[tokio::test]
+    async fn cancel_during_fetch_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("git://{}/repo", remote.local_addr().unwrap());
+        sh_git(&repo, &["config", "remote.origin.url", &url]);
+        sh_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let wait = std::time::Duration::from_secs(20);
+        let asked = async || {
+            let accepted = tokio::time::timeout(wait, remote.accept()).await;
+            accepted.expect("git jamais venu").unwrap().0
+        };
+        let before = traces(&ctx, &repo, dir.path()).await;
+        let mut events = ctx.projects.events();
+        let op = begin(&ctx, request("x")).await.unwrap();
+        let socket = asked().await;
+        let free = tokio::time::timeout(wait, git::write_lock(&repo)).await;
+        drop(free.expect("checkout bloqué par la récupération"));
+        // Dossier pas encore réservé.
+        assert_eq!(traces(&ctx, &repo, dir.path()).await, before);
+        operations::cancel(&ctx.projects, &op).unwrap();
+        assert_eq!(ended(&mut events).await.1.unwrap_err().code, "cancelled");
+        assert_eq!(traces(&ctx, &repo, dir.path()).await, before);
+        drop(socket);
+
+        begin(&ctx, request("x")).await.unwrap();
+        let socket = asked().await;
+        let mine = dir.path().join("wt").join("repo").join("x");
+        std::fs::create_dir_all(&mine).unwrap();
+        drop(socket);
+        let result = ended(&mut events).await.1.unwrap();
+        assert_eq!(result.warnings, ["base_fetch_failed"]);
+        let rows = ctx.projects.db().workspaces().unwrap();
+        assert!(rows[0].path.ends_with("x-2"), "{}", rows[0].path);
+        assert_eq!(std::fs::read_dir(&mine).unwrap().count(), 0);
+    }
+
+    /// Annulée une fois la carte écrite, avant le lancement du setup : tout part, la carte aussi ; une
+    /// branche locale choisie reste.
+    #[tokio::test]
+    async fn cancel_after_the_row_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        std::fs::write(repo.join("orca.yaml"), "scripts:\n  setup: echo A\n").unwrap();
+        sh_git(&repo, &["add", "orca.yaml"]);
+        sh_git(&repo, &["commit", "-q", "-m", "A"]);
+        sh_git(&repo, &["branch", "mienne"]);
+        let before = traces(&ctx, &repo, dir.path()).await;
+        for branch in ["", "mienne"] {
+            let req = v1::WorkspaceCreate {
+                branch: branch.into(),
+                existing_branch: !branch.is_empty(),
+                setup: "run".into(),
+                approved_setup_hash: crate::projects::trust::hash("echo A"),
+                ..request("x")
+            };
+            let mut events = ctx.projects.events();
+            let op = begin(&ctx, req).await.unwrap();
+            loop {
+                match events.recv().await.unwrap().kind {
+                    Some(v1::event::Kind::OperationProgress(p)) if p.phase == "Setup" => break,
+                    Some(v1::event::Kind::OperationDone(d)) => panic!("{d:?}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(ctx.projects.db().workspaces().unwrap().len(), 1);
+            operations::cancel(&ctx.projects, &op).unwrap();
+            let e = ended(&mut events).await.1.unwrap_err();
+            assert_eq!(e.code, "cancelled", "{branch:?}");
+            let after = traces(&ctx, &repo, dir.path()).await;
+            assert_eq!(after, before, "{branch:?}");
+        }
+    }
+
+    /// Crochet `post-merge` qui ne finit pas : l'annulation rend la main, git n'est pas coupé, et la
+    /// création suivante passe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_during_refresh_lets_the_merge_finish() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
+        let clone = dir.path().join("clone");
+        sh_git(&origin, &["commit", "-q", "--allow-empty", "-m", "deux"]);
+        let hook = clone.join(".git").join("hooks").join("post-merge");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let pid = dir.path().join("pid");
+        let text = format!(
+            "#!/bin/sh\necho $$ > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 60\n",
+            pid.display()
         );
-        assert!(!dir.path().join("wt").join("repo").join("x").exists());
+        std::fs::write(&hook, text).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
+        workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
+        let mut events = ctx.projects.events();
+        let op = begin(&ctx, request("x")).await.unwrap();
+        reserved(&pid).await;
+        operations::cancel(&ctx.projects, &op).unwrap();
+        assert_eq!(ended(&mut events).await.1.unwrap_err().code, "cancelled");
+        made(&ctx, request("y")).await.unwrap();
+        let hook: i32 = std::fs::read_to_string(&pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: `kill(2)` n'a pas de précondition mémoire ; le PID est celui du crochet de ce test.
+        assert_eq!(unsafe { libc::kill(hook, libc::SIGTERM) }, 0, "git coupé");
     }
 
     /// `post-checkout` en échec : git sort en erreur, le worktree est complet ; gardé, avec un avertissement.

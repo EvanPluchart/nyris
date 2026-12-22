@@ -20,7 +20,7 @@ use super::{err, path_key};
 /// Délai de tout appel git.
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Laissé à un git abandonné pour finir proprement (il retire ses verrous et ce qu'il a commencé), avant
+/// Laissé à un `Mode::Fetch` abandonné pour retirer ses verrous et ses fichiers temporaires, avant
 /// `SIGKILL`.
 #[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_secs(2);
@@ -29,18 +29,35 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 const PIPE_GRACE: Duration = Duration::from_secs(1);
 
 /// `Read` n'écrit rien (`GIT_OPTIONAL_LOCKS=0`) ; `Write` prend d'abord `write_lock`. `Long` : écriture
-/// sans délai ; sa sortie n'est là que pour un message (voir `PIPE_GRACE`).
+/// sans délai ; sa sortie n'est là que pour un message (voir `PIPE_GRACE`). `Fetch` : `Long` sans
+/// `write_lock`, git verrouille lui-même chaque référence ; un distant muet ne bloque pas le checkout.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
     Read,
     Write,
     Long,
+    Fetch,
 }
 
 /// `git <args> [-- <operands>]` dans `cwd` ; stdout si git réussit. `operands` : chemins ou URL
 /// venus de l'utilisateur, jamais lus comme options. Annuler = lâcher le futur (git est tué ; en
 /// `Long`, avec ses crochets, et `write_lock` n'est rendu qu'à sa mort).
 pub(crate) async fn git(
+    cwd: &Path,
+    args: &[&str],
+    operands: &[&OsStr],
+    mode: Mode,
+) -> Result<String, v1::Error> {
+    let lock = match mode {
+        Mode::Write | Mode::Long => Some(write_lock(cwd).await),
+        Mode::Read | Mode::Fetch => None,
+    };
+    git_locked(lock, cwd, args, operands, mode).await
+}
+
+/// `git`, sous le `write_lock` de `cwd` déjà pris : l'attente du verrou s'annule alors à part.
+pub(crate) async fn git_locked(
+    lock: Option<OwnedMutexGuard<()>>,
     cwd: &Path,
     args: &[&str],
     operands: &[&OsStr],
@@ -53,14 +70,10 @@ pub(crate) async fn git(
             format!("{} is not a directory", cwd.display()),
         ));
     }
-    let guard = match mode {
-        Mode::Write | Mode::Long => Some(write_lock(cwd).await),
-        Mode::Read => None,
-    };
     let cmd = command(cwd, args, operands, mode);
     let out = match mode {
-        Mode::Long => run_long(cmd, guard).await?,
-        // `guard` tenu jusqu'à la fin.
+        Mode::Long | Mode::Fetch => run_long(cmd, lock).await?,
+        // `lock` tenu jusqu'à la fin.
         Mode::Read | Mode::Write => run(cmd, GIT_TIMEOUT).await?,
     };
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -68,6 +81,22 @@ pub(crate) async fn git(
         return Err(err(failure_code(&stderr), stderr));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `git <args>` dans l'arbre de l'utilisateur `cwd`, jamais coupé : lâcher le futur, ou arrêter le démon,
+/// laisse git finir seul. Donc sans `write_lock`, et sans sorties (plus personne ne les lirait).
+pub(crate) async fn detached(cwd: &Path, args: &[&str]) -> Result<(), v1::Error> {
+    let mut cmd = command(cwd, args, &[], Mode::Write);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    match cmd.status().await {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(err("git_failed", format!("git {args:?}: {status}"))),
+        Err(e) => Err(err("git_failed", format!("cannot run git: {e}"))),
+    }
 }
 
 /// Variables qui désignent un dépôt ailleurs que `cwd` (héritées d'un crochet git, par exemple) :
@@ -155,8 +184,11 @@ async fn run(cmd: Command, limit: Duration) -> Result<Output, v1::Error> {
     }
 }
 
-/// Git en mode long, dans son propre groupe de processus sous Unix. Lâché avant sa fin : `SIGTERM` au
-/// groupe (crochets et filtres compris), `SIGKILL` après `TERM_GRACE`.
+/// Git en mode long, dans son propre groupe de processus sous Unix (crochets et filtres compris). Lâché
+/// avant sa fin : `SIGKILL` s'il tient `lock`. `worktree add`, prévenu, effacerait son inscription puis son
+/// dossier ; coupé entre les deux, il laisserait un dossier plein que git ne connaît plus. Tué net, il laisse
+/// un worktree inscrit, que `worktree remove` retire. Sans `lock` : `SIGTERM`, puis `SIGKILL` après
+/// `TERM_GRACE`.
 struct Running {
     child: Option<Child>,
     /// Rendu une fois git mort : qui nettoie après lui (`Mode::Write`) l'attend.
@@ -172,7 +204,16 @@ impl Drop for Running {
         #[cfg(unix)]
         let group = child.id().and_then(|pid| i32::try_from(pid).ok());
         #[cfg(unix)]
-        signal(group, libc::SIGTERM);
+        let grace = match lock {
+            Some(_) => {
+                signal(group, libc::SIGKILL);
+                Duration::ZERO
+            }
+            None => {
+                signal(group, libc::SIGTERM);
+                TERM_GRACE
+            }
+        };
         // Sans runtime (démon qui s'arrête) : `kill_on_drop`.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -180,7 +221,7 @@ impl Drop for Running {
         runtime.spawn(async move {
             #[cfg(unix)]
             {
-                let deadline = tokio::time::Instant::now() + TERM_GRACE;
+                let deadline = tokio::time::Instant::now() + grace;
                 while !group.is_none_or(exited) && tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -278,7 +319,8 @@ fn lock_of(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
 }
 
 /// Sérialise les écritures git d'un même checkout. Non réentrant : `git(.., Mode::Write)` le prend
-/// lui-même ; qui le tient n'appelle git sur le même chemin qu'en `Mode::Read`, sinon blocage.
+/// lui-même ; qui le tient n'appelle git sur le même chemin qu'en `Mode::Read` ou par `git_locked`, sinon
+/// blocage.
 pub(crate) async fn write_lock(checkout: &Path) -> OwnedMutexGuard<()> {
     lock_of(checkout).lock_owned().await
 }
@@ -563,12 +605,17 @@ mod tests {
         }
     }
 
-    /// Futur abandonné : git et l'enfant qu'il a lancé meurent, puis seulement le verrou est rendu ; même
-    /// si git ignore `SIGTERM`.
+    /// Futur abandonné : git et l'enfant qu'il a lancé meurent. `Long` : tout de suite, puis seulement le
+    /// verrou est rendu. `Fetch` : git a le temps de finir proprement, pas de s'obstiner.
     #[cfg(unix)]
     #[tokio::test]
     async fn long_mode_dropped_kills_git() {
-        for prelude in ["", "trap '' TERM"] {
+        let clean = "trap 'touch propre; exit' TERM";
+        for (mode, prelude) in [
+            (Mode::Long, clean),
+            (Mode::Fetch, clean),
+            (Mode::Fetch, "trap '' TERM"),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
             std::fs::create_dir(&bin).unwrap();
@@ -577,31 +624,55 @@ mod tests {
             set_env(vec![("PATH".into(), path)]);
             {
                 let args = ["fetch"];
-                let fetch = git(dir.path(), &args, &[], Mode::Long);
+                let fetch = git(dir.path(), &args, &[], mode);
                 let started = until("git lancé", || pids.exists());
                 tokio::select! {
                     r = fetch => panic!("{r:?}"),
                     () = started => {}
                 }
             }
-            assert!(
-                lock_of(dir.path()).try_lock().is_err(),
-                "verrou rendu trop tôt"
-            );
+            let long = mode == Mode::Long;
+            let held = lock_of(dir.path()).try_lock().is_err();
+            assert_eq!(held, long, "verrou rendu trop tôt");
             let pids: Vec<i32> = std::fs::read_to_string(&pids)
                 .unwrap()
                 .split_whitespace()
                 .map(|p| p.parse().unwrap())
                 .collect();
-            // Verrou rendu : git est mort.
-            tokio::time::timeout(Duration::from_secs(5), write_lock(dir.path()))
-                .await
-                .expect("verrou jamais rendu");
             // SAFETY: `kill(pid, 0)` ne fait que tester l'existence de processus lancés par ce test.
             let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
-            assert!(!alive(pids[0]), "git vivant ({prelude})");
+            if long {
+                // Verrou rendu : git est mort.
+                tokio::time::timeout(Duration::from_secs(5), write_lock(dir.path()))
+                    .await
+                    .expect("verrou jamais rendu");
+                assert!(!alive(pids[0]), "git vivant");
+            }
+            until("git vivant", || !alive(pids[0])).await;
             until("enfant vivant", || !alive(pids[1])).await;
+            let proper = dir.path().join("propre").exists();
+            assert_eq!(proper, mode == Mode::Fetch && prelude == clean, "{mode:?}");
         }
+    }
+
+    /// Futur abandonné : git continue, l'arbre de l'utilisateur n'est jamais laissé à moitié avancé.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detached_survives_a_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let wait = "touch lance; until [ -e suite ]; do sleep 0.05; done; touch fini; exit";
+        slow_git(&bin, wait);
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        set_env(vec![("PATH".into(), path)]);
+        let file = |name: &str| dir.path().join(name);
+        tokio::select! {
+            r = detached(dir.path(), &["merge"]) => panic!("{r:?}"),
+            () = until("git lancé", || file("lance").exists()) => {}
+        }
+        std::fs::write(file("suite"), "").unwrap();
+        until("git coupé", || file("fini").exists()).await;
     }
 
     /// Un crochet resté en arrière-plan garde les sorties ouvertes : git a fini, on ne l'attend pas.

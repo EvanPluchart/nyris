@@ -99,13 +99,16 @@ pub(crate) fn fake_worktree_add(bin: &Path, body: &str) -> String {
 }
 
 /// `git` qui s'arrête au milieu de `worktree add`, comme pendant une longue extraction : branche créée,
-/// inscription verrouillée, dossier entamé sans `.git`, un enfant en cours. Il écrit alors le PID de
+/// inscription verrouillée, dossier entamé, un enfant en cours. Il écrit alors le PID de
 /// l'enfant dans `<bin>/pid`.
 #[cfg(unix)]
 #[allow(dead_code)] // Idem.
 pub(crate) fn stuck_worktree_add(bin: &Path) -> String {
     let body = r#"'REAL' worktree add --lock --no-checkout "$@" || exit 1
-for a; do case $a in /*) rm "$a/.git"; echo x > "$a/moitie"; break;; esac; done
+for a; do case $a in /*) echo x > "$a/moitie"; break;; esac; done
+# Le vrai git, sur SIGTERM, efface d'abord l'inscription, puis le dossier, ce qui peut être long.
+admin=$(sed 's/^gitdir: //' "$a/.git")
+trap 'rm -rf "$admin"; sleep 30' TERM
 sleep 60 &
 echo $! > 'BIN/pid.tmp'
 mv 'BIN/pid.tmp' 'BIN/pid'
