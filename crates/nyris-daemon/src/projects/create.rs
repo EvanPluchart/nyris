@@ -5,9 +5,9 @@ use std::path::Path;
 
 use nyris_protocol::v1;
 
-use super::config::local_checkout;
+use super::bases;
+use super::config::checkout_kind;
 use super::discovery::db_err;
-use super::git::{self, Mode};
 use super::naming::{
     NamePlan, Planned, branch_prefix, generated_name, plan_name, random_index, validate_branch,
     workspace_settings, workspaces_root,
@@ -16,22 +16,43 @@ use super::operations::OpCtx;
 use super::{Projects, err, path_key};
 use crate::terminals::home_dir;
 
-// ponytail: base et setup vides jusqu'aux tâches 4 et 7.
+// ponytail: setup vide jusqu'à la tâche 7.
 pub(crate) async fn preview(
     ctx: &OpCtx,
     req: v1::WorkspaceCreatePreview,
 ) -> Result<v1::response::Result, v1::Error> {
     let p = plan(&ctx.projects, &ctx.settings, Path::new(&home_dir()), &req).await?;
+    let (checkout, folder) = checkout_kind(&ctx.projects.db(), &req.project_id)?;
+    let (mut branch, mut base_ref) = (p.branch, String::new());
+    if !folder {
+        let repo = Path::new(&checkout.path);
+        if req.existing_branch {
+            match bases::existing_branch(repo, &branch).await {
+                Ok(found) => branch = found.branch,
+                // Recherche en cours de frappe : le texte reste.
+                Err(e) if e.code == "invalid_argument" => {}
+                Err(e) => return Err(e),
+            }
+        }
+        base_ref = match bases::resolve(repo, &req.base_ref, checkout.base_ref.as_deref()).await {
+            // Base choisie mais inconnue ; ni une base introuvable (dépôt vide), ni celle dont une
+            // branche existante n'a pas besoin.
+            Err(e) if !req.existing_branch && !req.base_ref.trim().is_empty() => return Err(e),
+            base => base.unwrap_or_default(),
+        };
+    }
     Ok(v1::response::Result::CreatePreview(v1::CreatePreview {
         name: p.display,
-        branch: p.branch,
+        branch,
         path: p.path.display().to_string(),
+        base_ref,
         ..Default::default()
     }))
 }
 
 /// Nom, branche et chemin de l'espace demandé. Branche donnée (`branch`) : gardée telle quelle, à
-/// l'appelant de vérifier si elle existe. `existing_branch` : ni validée ni forcément choisie (vide).
+/// l'appelant de vérifier si elle existe. `existing_branch` : texte brut, à passer par
+/// `bases::existing_branch`.
 /// Projet dossier : son propre chemin, sans branche.
 pub(crate) async fn plan(
     projects: &Projects,
@@ -41,12 +62,7 @@ pub(crate) async fn plan(
 ) -> Result<Planned, v1::Error> {
     let (checkout, folder, workspaces, (retired, exhausted_tiers)) = {
         let db = projects.db();
-        let checkout = local_checkout(&db, &req.project_id)?;
-        let folder = db
-            .projects()
-            .map_err(db_err)?
-            .iter()
-            .any(|p| p.id == checkout.project_id && p.kind == "folder");
+        let (checkout, folder) = checkout_kind(&db, &req.project_id)?;
         let retired = db.retired(&checkout.id).map_err(db_err)?;
         (checkout, folder, db.workspaces().map_err(db_err)?, retired)
     };
@@ -127,26 +143,16 @@ struct Branches {
 }
 
 async fn branch_names(repo: &Path) -> Result<Branches, v1::Error> {
-    let args = [
-        "for-each-ref",
-        "--format=%(refname)",
-        "refs/heads",
-        "refs/remotes",
-    ];
-    let out = git::git(repo, &args, &[], Mode::Read).await?;
-    let mut branches = Branches::default();
-    for r in out.lines() {
-        if let Some(b) = r.strip_prefix("refs/heads/") {
-            branches.local.insert(b.to_lowercase());
-        // ponytail: un distant dont le nom contient `/` n'est pas reconnu ; lire `git remote` s'il en vient.
-        } else if let Some((_, b)) = r
-            .strip_prefix("refs/remotes/")
-            .and_then(|r| r.split_once('/'))
-        {
-            branches.remote.insert(b.to_lowercase());
-        }
+    let mut names = Branches::default();
+    for b in bases::branches(repo, "--sort=refname").await? {
+        let side = if b.remote {
+            &mut names.remote
+        } else {
+            &mut names.local
+        };
+        side.insert(b.branch.to_lowercase());
     }
-    Ok(branches)
+    Ok(names)
 }
 
 /// `<prefix>/`, chaque `/` précédé d'une branche locale devenant `-` : à côté d'une branche `evan`, git
@@ -179,17 +185,18 @@ pub(crate) async fn start(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use super::*;
     use crate::db::{CheckoutRow, ProjectRow, WorkspaceRow};
     use crate::projects::creatures::CREATURES;
+    use crate::projects::git;
     use crate::projects::test_git::{isolated_env, repo, sh_git};
     use crate::projects::tests::projects_in;
 
     /// Projet `p` (emplacement `c`) de type `kind` sur `path`.
-    fn project(dir: &Path, kind: &str, path: &Path) -> Arc<Projects> {
+    pub(crate) fn project(dir: &Path, kind: &str, path: &Path) -> Arc<Projects> {
         let projects = projects_in(dir);
         let db = projects.db();
         db.project_upsert(&ProjectRow {
@@ -209,6 +216,16 @@ mod tests {
         .unwrap();
         drop(db);
         projects
+    }
+
+    /// Contexte d'une requête : réglages dans `<dir>/settings.json`.
+    pub(crate) fn ctx(projects: &Arc<Projects>, dir: &Path) -> OpCtx {
+        OpCtx {
+            projects: projects.clone(),
+            terminals: Arc::new(crate::terminals::tests::bare().0),
+            writes: Default::default(),
+            settings: dir.join("settings.json"),
+        }
     }
 
     fn workspace(projects: &Projects, id: &str, path: &Path, kind: &str, name: Option<&str>) {
@@ -344,6 +361,64 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(e.code, "invalid_name", "{root} {home}");
+        }
+    }
+
+    /// Branche existante ramenée à son nom local, base résolue ; un texte en cours de frappe passe.
+    #[tokio::test]
+    async fn preview_fills_branch_and_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        sh_git(&origin, &["branch", "feat/x"]);
+        sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
+        let clone = dir.path().join("clone");
+        let projects = project(dir.path(), "git", &clone);
+        let ctx = ctx(&projects, dir.path());
+        // Jamais le vrai dossier personnel.
+        let settings = serde_json::json!({"workspaces": {"dir": dir.path().join("wt")}});
+        std::fs::write(&ctx.settings, settings.to_string()).unwrap();
+        let show = async |branch: &str, existing: bool, base: &str| {
+            let req = v1::WorkspaceCreatePreview {
+                base_ref: base.into(),
+                ..asked("x", branch, existing)
+            };
+            match preview(&ctx, req).await? {
+                v1::response::Result::CreatePreview(p) => Ok((p.branch, p.base_ref)),
+                other => panic!("{other:?}"),
+            }
+        };
+        let is = |branch: &str, base: &str| Ok::<_, v1::Error>((branch.into(), base.into()));
+
+        assert_eq!(show("", false, "").await, is("x", "origin/main"));
+        assert_eq!(show("", false, "main").await, is("x", "main"));
+        assert_eq!(
+            show("", false, "gone").await.unwrap_err().code,
+            "invalid_argument"
+        );
+        assert_eq!(
+            show("origin/feat/x", true, "").await,
+            is("feat/x", "origin/main")
+        );
+        for typing in ["", "origin/fe", "-x"] {
+            assert_eq!(show(typing, true, "gone").await, is(typing, ""), "{typing}");
+        }
+
+        let (dir2, empty) = (tempfile::tempdir().unwrap(), dir.path().join("vide"));
+        sh_git(dir.path(), &["init", "-q", "-b", "main", "vide"]);
+        for (kind, branch) in [("git", "x"), ("folder", "")] {
+            let sub = dir2.path().join(kind);
+            std::fs::create_dir(&sub).unwrap();
+            let ctx = OpCtx {
+                projects: project(&sub, kind, &empty),
+                ..ctx.clone()
+            };
+            match preview(&ctx, asked("x", "", false)).await.unwrap() {
+                v1::response::Result::CreatePreview(p) => {
+                    assert_eq!((p.branch.as_str(), p.base_ref.as_str()), (branch, ""));
+                }
+                other => panic!("{other:?}"),
+            }
         }
     }
 

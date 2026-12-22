@@ -16,6 +16,7 @@ use yaml_rust2::Yaml;
 use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::scanner::TScalarStyle;
 
+use super::bases;
 use super::discovery::db_err;
 use super::operations::OpCtx;
 use super::{Projects, err};
@@ -394,7 +395,7 @@ pub(crate) fn suggest_setup(root: &Path) -> Option<(String, String)> {
 }
 
 /// L'emplacement local du projet ; aucun : `unknown_project`.
-pub(crate) fn local_checkout(db: &Db, project_id: &str) -> Result<CheckoutRow, v1::Error> {
+fn local_checkout(db: &Db, project_id: &str) -> Result<CheckoutRow, v1::Error> {
     db.checkouts()
         .map_err(db_err)?
         .into_iter()
@@ -402,12 +403,23 @@ pub(crate) fn local_checkout(db: &Db, project_id: &str) -> Result<CheckoutRow, v
         .ok_or_else(|| err("unknown_project", format!("unknown project {project_id}")))
 }
 
-/// Réglages du projet (lit le disque : appelé hors du runtime).
+/// `local_checkout`, et vrai pour un projet dossier : pas de git, même si un dossier parent est un dépôt.
+pub(crate) fn checkout_kind(db: &Db, project_id: &str) -> Result<(CheckoutRow, bool), v1::Error> {
+    let checkout = local_checkout(db, project_id)?;
+    let folder = db
+        .projects()
+        .map_err(db_err)?
+        .iter()
+        .any(|p| p.id == project_id && p.kind == "folder");
+    Ok((checkout, folder))
+}
+
+/// Réglages du projet, sans `detected_base` (lit le disque : appelé hors du runtime).
 fn get(projects: &Projects, project_id: &str) -> Result<v1::ProjectSettings, v1::Error> {
     let c = local_checkout(&projects.db(), project_id)?;
     let root = Path::new(&c.path);
     let hooks = LocalHooks::from_json(&c.hook_settings_json);
-    // ponytail: `detected_base` vide jusqu'à la tâche 4 ; `commands_*` arrivent avec la tâche 7.
+    // ponytail: `commands_*` arrivent avec la tâche 7.
     let mut s = v1::ProjectSettings {
         base_ref: c.base_ref.unwrap_or_default(),
         local_setup: hooks.setup,
@@ -508,9 +520,13 @@ pub(crate) async fn settings_get(
     req: v1::ProjectSettingsGet,
 ) -> Result<v1::response::Result, v1::Error> {
     let projects = ctx.projects.clone();
-    let settings = tokio::task::spawn_blocking(move || get(&projects, &req.project_id))
+    let (checkout, folder) = checkout_kind(&projects.db(), &req.project_id)?;
+    let mut settings = tokio::task::spawn_blocking(move || get(&projects, &req.project_id))
         .await
         .map_err(|e| err("db", format!("lecture interrompue : {e}")))??;
+    if !folder {
+        settings.detected_base = bases::detect(Path::new(&checkout.path)).await;
+    }
     Ok(v1::response::Result::ProjectSettings(settings))
 }
 
@@ -796,6 +812,26 @@ commands:
         assert_eq!(case(&[pkg]), s("npm install", "lockfile"));
         assert_eq!(case(&[("package.json", "[1]"), ("yarn.lock", "")]), None);
         assert_eq!(case(&[("yarn.lock", "")]), None);
+    }
+
+    /// Un projet dossier n'a pas de base, même à l'intérieur d'un dépôt.
+    #[tokio::test]
+    async fn settings_get_detects_base() {
+        use crate::projects::create::tests::{ctx, project};
+        use crate::projects::{git, test_git};
+        for (kind, want) in [("git", "main"), ("folder", "")] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = test_git::repo(dir.path());
+            git::set_env(test_git::isolated_env(dir.path()));
+            let ctx = ctx(&project(dir.path(), kind, &repo), dir.path());
+            let req = v1::ProjectSettingsGet {
+                project_id: "p".into(),
+            };
+            match settings_get(&ctx, req).await.unwrap() {
+                v1::response::Result::ProjectSettings(s) => assert_eq!(s.detected_base, want),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

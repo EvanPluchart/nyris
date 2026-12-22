@@ -1428,7 +1428,7 @@ mod tests {
             .unwrap();
             let want = match id {
                 33 => "not_found",
-                35 | 41 | 42 => "unknown_project",
+                35 | 36 | 41 | 42 => "unknown_project",
                 _ => "unknown_method",
             };
             match answer(&mut client, id).await {
