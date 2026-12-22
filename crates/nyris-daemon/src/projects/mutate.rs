@@ -2,11 +2,12 @@
 //! écrit en une transaction, puis publie `ProjectsChanged`.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use nyris_protocol::v1;
 
 use super::discovery::db_err;
-use super::{MAX_ICON, Projects, err, icon_ok, lock, normalize_color};
+use super::{MAX_ICON, Projects, err, icon_ok, lock, normalize_color, path_key};
 use crate::db::{Db, GroupRow, WorkspaceRow, now_ms};
 
 /// Profondeur d'imbrication des groupes, groupe compris (spec §5.1).
@@ -93,7 +94,10 @@ pub(crate) fn project_update(projects: &Projects, req: v1::ProjectUpdate) -> Res
                     .into_iter()
                     .find(|c| c.project_id == p.id && c.host_id == "local");
                 let Some(mut c) = local else {
-                    return Ok(Err(err("unknown_project", "project has no local checkout")));
+                    return Ok(Err(err(
+                        "invalid_argument",
+                        "project has no local checkout",
+                    )));
                 };
                 c.shown_external_paths_json =
                     serde_json::to_string(&list.items).expect("liste de chaînes");
@@ -398,13 +402,25 @@ fn workspace_parent(
     Ok(Err(invalid()))
 }
 
-/// Oublie un espace disparu (`gone_at`) ou dossier : sa disposition, et l'espace actif s'il l'était.
-/// Ses terminaux sont à fermer.
+/// Oublie un espace disparu (`gone_at`) ou dossier, jamais la racine d'un projet : sa disposition, et
+/// l'espace actif s'il l'était. Ses terminaux sont à fermer.
 pub(crate) fn workspace_forget(projects: &Projects, id: &str) -> Result<(), v1::Error> {
     write(projects, |db| {
         let Some(w) = db.workspace(id)? else {
             return Ok(Err(unknown_workspace(id)));
         };
+        // La racine d'un projet (par son chemin : un worktree lié ajouté par chemin est libellé
+        // `worktree`) ne se recrée pas : elle part avec le projet, jamais seule.
+        let root = match (&w.group_id, &w.checkout_id) {
+            (None, Some(c)) => db.checkouts()?.into_iter().find(|k| &k.id == c),
+            _ => None,
+        };
+        if root.is_some_and(|c| path_key(Path::new(&c.path)) == path_key(Path::new(&w.path))) {
+            return Ok(Err(err(
+                "invalid_argument",
+                format!("workspace {id} is its project's root: remove the project instead"),
+            )));
+        }
         if w.gone_at.is_none() && w.kind != "folder" {
             return Ok(Err(err(
                 "not_gone",
@@ -931,5 +947,26 @@ mod tests {
         }
         workspace_forget(&p, &folder).unwrap();
         assert!(ws(&p, &folder).is_none());
+        // Racine d'un projet (chemin de son emplacement, sans groupe) : jamais oubliée, même disparue,
+        // même libellée `worktree` (worktree lié ajouté par chemin).
+        for (kind, gone) in [
+            ("folder", false),
+            ("main", false),
+            ("main", true),
+            ("worktree", false),
+        ] {
+            let (_, checkout) = seed_project(&p);
+            let root = seed_ws(&p, Some(&checkout), None, kind);
+            {
+                let db = p.db();
+                let mut w = db.workspace(&root).unwrap().unwrap();
+                w.path = format!("/nulle-part/{checkout}/");
+                w.gone_at = gone.then_some(1);
+                db.workspace_upsert(&w).unwrap();
+            }
+            let got = code(workspace_forget(&p, &root));
+            assert_eq!(got, "invalid_argument", "{kind}, disparu : {gone}");
+            assert!(ws(&p, &root).is_some());
+        }
     }
 }

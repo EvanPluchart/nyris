@@ -542,7 +542,7 @@ async fn activate_reaches_snapshot() {
     assert_eq!(snapshot(&conn).await.active_workspace_id, "");
 }
 
-/// `GroupRemove` et `WorkspaceForget` ferment aussi les terminaux des espaces retirés (C5).
+/// `GroupRemove` ferme aussi les terminaux de ses espaces dossier (C5).
 #[tokio::test]
 async fn group_remove_closes_folder_terminals() {
     let home = Home::new().await;
