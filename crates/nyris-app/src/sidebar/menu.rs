@@ -350,6 +350,19 @@ pub fn hide_project(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>)
     );
 }
 
+/// « Afficher » un projet masqué (ou Entrée sur sa ligne).
+pub fn show_project(shell: &Shell, id: &str, cx: &mut App) {
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    let id = id.to_owned();
+    request(
+        cx,
+        async move { conn.project_update(hidden(id, false)).await },
+        |_| {},
+    );
+}
+
 fn hidden(project_id: String, hidden: bool) -> v1::ProjectUpdate {
     v1::ProjectUpdate {
         project_id,

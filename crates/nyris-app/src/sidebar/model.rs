@@ -261,6 +261,12 @@ impl ProjectsModel {
         self.adopt_snapshot(snapshot, cx);
     }
 
+    /// Document tel que l'app le voit, nos changements compris (tests).
+    #[cfg(test)]
+    pub(crate) fn doc(&self) -> &SidebarDoc {
+        &self.doc
+    }
+
     /// Profil d'Orca posé sans démon (tests de vue).
     #[cfg(test)]
     pub(crate) fn set_orca_profile(&mut self, found: Option<bool>, cx: &mut Context<Self>) {

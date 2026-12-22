@@ -25,6 +25,7 @@ use super::nav::{
     self, CollapseOrParent, Confirm, ExpandOrChild, Move, OpenMenu, SelectFirst, SelectLast,
     SelectNext, SelectPageDown, SelectPageUp, SelectPrev, Side, ToggleCollapse,
 };
+use super::options::{self, Opt};
 use super::plan::{HeaderKind, Plan, PlanInput, Row, label, plan};
 use super::state::{CardStyle, SidebarState, status_color};
 use crate::commands::AddProject;
@@ -35,12 +36,20 @@ pub enum SidebarEvent {
     Activate(String),
     /// Nom validé dans la carte (`""` : nom automatique).
     Rename { id: String, name: String },
+    /// Projet masqué à remontrer (« Afficher », Entrée sur sa ligne).
+    ShowProject(String),
 }
 
 /// Menu contextuel ouvert sur la ligne `key` : ses entrées, un focus par entrée.
 struct Menu {
     key: String,
     items: Vec<MenuItem>,
+    focus: Vec<FocusHandle>,
+}
+
+/// Popover d'options ouvert : un focus par entrée de `options::all()`, montrée ou non (un choix
+/// peut en montrer ou en cacher sans que le focus se perde).
+struct OptionsMenu {
     focus: Vec<FocusHandle>,
 }
 
@@ -63,6 +72,9 @@ pub struct SidebarView {
     agents_open: bool,
     menu: Option<Menu>,
     editing: Option<Editing>,
+    options: Option<OptionsMenu>,
+    /// Bouton ⋯, qui reprend le focus quand le popover se ferme au clavier.
+    options_button: FocusHandle,
     _observe: Subscription,
 }
 
@@ -117,6 +129,8 @@ impl SidebarView {
             agents_open: false,
             menu: None,
             editing: None,
+            options: None,
+            options_button: cx.focus_handle(),
             _observe: observe,
         };
         view.last = view.plan(cx);
@@ -176,7 +190,7 @@ impl SidebarView {
     }
 
     /// Entrée : un espace s'active (le focus va ensuite à son panneau), un en-tête se replie ou se
-    /// déplie. Un projet masqué : rien avant la tâche 9.
+    /// déplie, un projet masqué se remontre.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.mine(window, cx) {
             return;
@@ -188,6 +202,7 @@ impl SidebarView {
         match nav::index(&plan, &key).map(|i| &plan.rows[i]) {
             Some(Row::OutOfProject) => cx.emit(SidebarEvent::Activate(String::new())),
             Some(Row::Workspace { id, .. }) => cx.emit(SidebarEvent::Activate(id.clone())),
+            Some(Row::HiddenProject { id }) => cx.emit(SidebarEvent::ShowProject(id.clone())),
             Some(row) if nav::folded(row).is_some() => self.toggle(&key, cx),
             _ => {}
         }
@@ -252,6 +267,7 @@ impl SidebarView {
             _ => return,
         };
         self.editing = None;
+        self.options = None;
         let plan = self.plan(cx);
         self.select(Some(key.clone()), &plan, cx);
         let focus: Vec<FocusHandle> = items.iter().map(|_| cx.focus_handle()).collect();
@@ -325,6 +341,7 @@ impl SidebarView {
             return false;
         }
         self.menu = None;
+        self.options = None;
         self.select(Some(key), &plan, cx);
         if self.editing.as_ref().is_some_and(|e| e.id == ws.id) {
             return true;
@@ -376,6 +393,134 @@ impl SidebarView {
             });
         }
         cx.notify();
+    }
+
+    /// Ouvre le popover d'options, focus sur sa première entrée.
+    fn open_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.editing = None;
+        let focus: Vec<FocusHandle> = options::all().map(|_| cx.focus_handle()).collect();
+        window.focus(&focus[0], cx);
+        self.options = Some(OptionsMenu { focus });
+        cx.notify();
+    }
+
+    /// Ferme le popover ; ⋯ reprend le focus s'il était dedans (Échap), pas après un clic ailleurs.
+    fn close_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.options.take()
+            && menu.focus.iter().any(|f| f.is_focused(window))
+        {
+            window.focus(&self.options_button, cx);
+        }
+        cx.notify();
+    }
+
+    /// Choix ou case : sa clé posée ; le popover reste ouvert.
+    fn choose(&mut self, opt: Opt, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| {
+            let state = m.state();
+            m.update_doc(cx, |d| opt.apply(&state, d));
+        });
+    }
+
+    /// Clavier du popover : ↑/↓ et Tab passent d'une entrée montrée à l'autre (en boucle),
+    /// Début/Fin aux bouts, Échap ferme. Entrée et Espace restent au bouton focalisé, qui se
+    /// clique au relâchement : le popover reste ouvert, les prendre ici choisirait deux fois.
+    fn options_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = &self.options else {
+            return;
+        };
+        let state = self.model.read(cx).state();
+        let shown: Vec<&FocusHandle> = options::sections(&state)
+            .flat_map(|(_, opts)| opts.iter())
+            .filter_map(|o| options::all().position(|a| a == *o))
+            .map(|i| &menu.focus[i])
+            .collect();
+        let len = shown.len();
+        let at = shown.iter().position(|f| f.is_focused(window));
+        let shift = e.keystroke.modifiers.shift;
+        let to = match e.keystroke.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                return self.close_options(window, cx);
+            }
+            "down" | "tab" if !shift => at.map_or(0, |i| (i + 1) % len),
+            "up" | "tab" => at.map_or(len - 1, |i| (i + len - 1) % len),
+            "home" | "pageup" => 0,
+            "end" | "pagedown" => len - 1,
+            _ => return,
+        };
+        cx.stop_propagation();
+        window.focus(shown[to], cx);
+        cx.notify();
+    }
+
+    /// Le popover ouvert, sous ⋯, son bord droit sur celui du bouton (même forme que le menu).
+    fn options_el(
+        &self,
+        state: &SidebarState,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let menu = self.options.as_ref()?;
+        let muted = cx.theme().muted_foreground;
+        let mut body = v_flex()
+            .id("sidebar-options-popover")
+            .debug_selector(|| "sidebar-options-popover".into())
+            // Contexte du menu (C7) : ses touches de liste y sont liées à `NoAction`.
+            .key_context("SidebarMenu")
+            .occlude()
+            .on_key_down(
+                cx.listener(|v, e: &KeyDownEvent, window, cx| v.options_key(e, window, cx)),
+            )
+            .on_mouse_down_out(cx.listener(|v, _, window, cx| v.close_options(window, cx)))
+            .popover_style(cx)
+            .p_1()
+            .gap_0p5()
+            .min_w(px(200.));
+        for (title, opts) in options::sections(state) {
+            body = body.child(
+                div()
+                    .px_2()
+                    .pt_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child(title),
+            );
+            for &opt in opts {
+                let i = options::all().position(|a| a == opt)?;
+                let checked = opt.checked(state);
+                let selector = format!("sidebar-option-{}", opt.id());
+                body = body.child(
+                    Button::new(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector)
+                        .accessibility_label(opt.label())
+                        .toggled(checked)
+                        .ghost()
+                        .xsmall()
+                        .w_full()
+                        .justify_start()
+                        .track_focus(&menu.focus[i])
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(div().w(px(10.)).child(if checked { "✓" } else { "" }))
+                                .child(opt.label()),
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| v.choose(opt, cx))),
+                );
+            }
+        }
+        let place = anchored()
+            .snap_to_window_with_margin(px(8.))
+            .anchor(Anchor::TopRight);
+        Some(
+            div()
+                .absolute()
+                .top_full()
+                .right_0()
+                .child(deferred(place.child(body))),
+        )
     }
 
     /// Le menu ouvert, sous sa ligne (même forme que celui du terminal).
@@ -528,6 +673,7 @@ impl SidebarView {
                 .on_click(cx.listener(|v, _, _, cx| v.toggle("hidden", cx))),
             Row::HiddenProject { id } => {
                 let project = p.snap.projects.iter().find(|pr| pr.id == *id)?;
+                let (selector, show) = (format!("sidebar-show-{id}"), id.clone());
                 self.base(row.key(), HEADER_HEIGHT, 1, p, cx)
                     .text_color(muted)
                     .child(mark_el(project, p.light))
@@ -537,6 +683,18 @@ impl SidebarView {
                             .min_w_0()
                             .truncate()
                             .child(project.name.clone()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector)
+                            .label("Afficher")
+                            .ghost()
+                            .xsmall()
+                            // Au clavier : Entrée sur la ligne (la liste est un seul arrêt de Tab).
+                            .tab_stop(false)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(SidebarEvent::ShowProject(show.clone()))
+                            })),
                     )
             }
         };
@@ -732,30 +890,49 @@ impl Render for SidebarView {
         let keyboard_focus =
             focused && window.is_window_active() && window.last_input_was_keyboard();
         let menu = self.menu_el(&plan, cx);
+        let options = self.options_el(&state, cx);
         let theme = cx.theme();
+        // Largeur : celle du panneau de la coquille, que sa poignée règle.
         v_flex()
-            .w(px(state.width))
-            .h_full()
-            .flex_shrink_0()
+            .size_full()
             .bg(theme.sidebar)
             .text_color(theme.sidebar_foreground)
-            .border_r_1()
-            .border_color(theme.sidebar_border)
             .child(
                 section("PROJETS", theme).justify_between().child(
-                    div().debug_selector(|| "sidebar-add".into()).child(
-                        Button::new("sidebar-add")
-                            .label("⊕")
-                            .ghost()
-                            .xsmall()
-                            .tooltip(match add_keys {
-                                Some(keys) => format!("Ajouter un projet ({keys})"),
-                                None => "Ajouter un projet".into(),
-                            })
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(AddProject.boxed_clone(), cx)
-                            }),
-                    ),
+                    h_flex()
+                        .child(
+                            div().debug_selector(|| "sidebar-add".into()).child(
+                                Button::new("sidebar-add")
+                                    .label("⊕")
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip(match add_keys {
+                                        Some(keys) => format!("Ajouter un projet ({keys})"),
+                                        None => "Ajouter un projet".into(),
+                                    })
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(AddProject.boxed_clone(), cx)
+                                    }),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .debug_selector(|| "sidebar-options".into())
+                                .child(
+                                    Button::new("sidebar-options-button")
+                                        .label("⋯")
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip("Options de la barre")
+                                        .accessibility_label("Options de la barre")
+                                        .track_focus(&self.options_button)
+                                        .on_click(cx.listener(|v, _, window, cx| {
+                                            v.open_options(window, cx)
+                                        })),
+                                )
+                                .children(options),
+                        ),
                 ),
             )
             .child(
@@ -988,8 +1165,9 @@ mod tests {
 
     use super::*;
     use crate::sidebar::empty::empty_text;
+    use crate::sidebar::options;
     use crate::sidebar::plan::{Empty, fixture};
-    use crate::sidebar::state::{CardStyle, Filters, SidebarDoc};
+    use crate::sidebar::state::{CardStyle, Filters, GroupBy, ProjectOrder, SidebarDoc};
 
     struct S<'a> {
         view: Entity<SidebarView>,
@@ -1516,6 +1694,205 @@ mod tests {
         right_click(&mut s, "group:g-work");
         assert_eq!(items(&mut s), None, "pas de menu de groupe");
     }
+
+    fn option(s: &mut S, id: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+        s.cx.debug_bounds(format!("sidebar-option-{id}").leak())
+    }
+
+    fn open_options(s: &mut S) {
+        let b = s.cx.debug_bounds("sidebar-options").expect("⋯");
+        s.cx.simulate_click(b.center(), Modifiers::none());
+        s.frame();
+        assert!(s.cx.debug_bounds("sidebar-options-popover").is_some());
+    }
+
+    fn choose(s: &mut S, id: &str) {
+        let b = option(s, id).unwrap_or_else(|| panic!("{id} absente"));
+        s.cx.simulate_click(b.center(), Modifiers::none());
+        s.frame();
+    }
+
+    /// Appui puis relâchement : le bouton focalisé se clique au relâchement.
+    fn press(s: &mut S, key: &'static str) {
+        s.keys(key);
+        s.cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+        s.frame();
+    }
+
+    /// Entrée focalisée du popover d'options.
+    fn option_at(s: &mut S) -> Option<&'static str> {
+        let view = s.view.clone();
+        s.cx.update(|window, cx| {
+            let v = view.read(cx);
+            let focus = &v.options.as_ref()?.focus;
+            options::all()
+                .zip(focus)
+                .find(|(_, f)| f.is_focused(window))
+                .map(|(o, _)| o.id())
+        })
+    }
+
+    /// « Statut » : `groupBy` posé à `status`, en-têtes de statut peints ; le popover reste ouvert.
+    #[gpui::test]
+    fn options_regroup_by_status(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        assert!(s.bounds("status:todo").is_none());
+        open_options(&mut s);
+        choose(&mut s, "group-status");
+        let doc = s
+            .model
+            .read_with(s.cx, |m, _| m.doc().raw.get("groupBy").cloned());
+        assert_eq!(doc, Some(serde_json::json!("status")));
+        assert!(s.bounds("status:todo").is_some(), "en-tête « À faire »");
+        assert!(s.cx.debug_bounds("sidebar-options-popover").is_some());
+    }
+
+    #[gpui::test]
+    fn project_order_hidden_unless_grouped_by_project(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        open_options(&mut s);
+        assert!(option(&mut s, "order-manual").is_some());
+        choose(&mut s, "group-none");
+        assert!(option(&mut s, "order-manual").is_none());
+        assert!(option(&mut s, "order-recent").is_none());
+        choose(&mut s, "group-status");
+        assert!(option(&mut s, "order-manual").is_none());
+        choose(&mut s, "group-project");
+        assert!(option(&mut s, "order-recent").is_some());
+        choose(&mut s, "order-recent");
+        let order = s.model.read_with(s.cx, |m, _| m.state().project_order);
+        assert_eq!(order, ProjectOrder::Recent);
+    }
+
+    #[gpui::test]
+    fn compact_cards_from_options(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        open_options(&mut s);
+        choose(&mut s, "cards-compact");
+        assert_eq!(s.bounds("ws:w2").unwrap().size.height, px(28.));
+        choose(&mut s, "cards-v2");
+        assert_eq!(s.bounds("ws:w2").unwrap().size.height, px(CARD_HEIGHT));
+    }
+
+    /// Case « Branche » décochée : la ligne 2 de `w2` perd sa branche, garde son statut.
+    #[gpui::test]
+    fn card_display_hides_branch(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let line = |s: &mut S| {
+            s.model.read_with(s.cx, |m, _| {
+                let snap = m.snapshot().unwrap();
+                let ws = snap.workspaces.iter().find(|w| w.id == "w2").unwrap();
+                line2(ws, snap, &m.state())
+            })
+        };
+        assert_eq!(line(&mut s), "w2 · En revue");
+        open_options(&mut s);
+        choose(&mut s, "show-branch");
+        assert!(!s.model.read_with(s.cx, |m, _| m.state().card.branch));
+        assert_eq!(line(&mut s), "En revue");
+        choose(&mut s, "show-branch");
+        assert_eq!(line(&mut s), "w2 · En revue");
+    }
+
+    /// Au clavier (C7) : Entrée sur ⋯ ouvre, focus sur la première entrée sans la choisir ;
+    /// ↓/↑, Tab, Début/Fin passent d'une entrée montrée à l'autre ; Entrée et Espace choisissent une
+    /// seule fois ; Échap ferme et rend le focus à ⋯. La liste n'a pas bougé.
+    #[gpui::test]
+    fn options_keyboard(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.focus_list();
+        s.keys("down");
+        let view = s.view.clone();
+        s.cx.update(|window, cx| window.focus(&view.read(cx).options_button.clone(), cx));
+        s.frame();
+        press(&mut s, "enter");
+        assert_eq!(option_at(&mut s), Some("group-project"));
+        assert!(
+            s.model
+                .read_with(s.cx, |m, _| !m.doc().raw.contains_key("groupBy")),
+            "rien choisi à l'ouverture"
+        );
+        s.keys("down");
+        assert_eq!(option_at(&mut s), Some("group-status"));
+        press(&mut s, "enter");
+        let group = s.model.read_with(s.cx, |m, _| m.state().group_by);
+        assert_eq!(group, GroupBy::Status);
+        assert_eq!(option_at(&mut s), Some("group-status"), "focus gardé");
+        // « Ordre des projets » masqué : ↓ passe de « Aucun » au tri.
+        s.keys("down down");
+        assert_eq!(option_at(&mut s), Some("sort-manual"));
+        for (key, at) in [
+            ("shift-tab", "group-none"),
+            ("tab", "sort-manual"),
+            ("end", "show-children"),
+            ("down", "group-project"),
+            ("up", "show-children"),
+            ("home", "group-project"),
+        ] {
+            s.keys(key);
+            assert_eq!(option_at(&mut s), Some(at), "{key}");
+        }
+        s.keys("end");
+        press(&mut s, "space");
+        let card = s.model.read_with(s.cx, |m, _| m.state().card);
+        assert!(!card.children, "Espace bascule une fois");
+        s.keys("escape");
+        assert!(s.cx.debug_bounds("sidebar-options-popover").is_none());
+        s.cx.update(|window, cx| {
+            assert!(
+                view.read(cx).options_button.is_focused(window),
+                "focus rendu à ⋯"
+            );
+        });
+        assert_eq!(s.selected().as_deref(), Some("out"), "liste immobile");
+        assert!(s.activated.borrow().is_empty());
+        assert!(s.collapsed().is_empty());
+    }
+
+    /// Projet masqué : ses espaces partent, même l'espace affiché.
+    #[gpui::test]
+    fn hidden_project_hides_active_space(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.model.update(s.cx, |m, cx| m.set_active("old", cx));
+        s.frame();
+        assert!(s.bounds("ws:old").is_none());
+        assert!(s.bounds("hidden:p-old").is_some());
+        let plan = s.view.read_with(s.cx, |v, cx| v.plan(cx));
+        assert!(
+            !plan
+                .rows
+                .iter()
+                .any(|r| matches!(r, Row::Workspace { id, .. } if id == "old"))
+        );
+    }
+
+    /// Ligne d'un projet masqué : « Afficher » et Entrée demandent à la coquille de le remontrer.
+    #[gpui::test]
+    fn hidden_row_show_and_enter(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let shown = Rc::new(RefCell::new(Vec::new()));
+        let seen = shown.clone();
+        let view = s.view.clone();
+        s.cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, e: &SidebarEvent, _| {
+                if let SidebarEvent::ShowProject(id) = e {
+                    seen.borrow_mut().push(id.clone());
+                }
+            })
+            .detach()
+        });
+        let b = s.cx.debug_bounds("sidebar-show-p-old").expect("Afficher");
+        s.cx.simulate_click(b.center(), Modifiers::none());
+        s.frame();
+        s.focus_list();
+        s.keys("end");
+        assert_eq!(s.selected().as_deref(), Some("hidden:p-old"));
+        s.keys("enter");
+        assert_eq!(*shown.borrow(), ["p-old", "p-old"]);
+        assert!(s.activated.borrow().is_empty());
+    }
 }
 
 /// Renommer, masquer, retirer, sur un vrai démon, par la coquille.
@@ -1818,5 +2195,121 @@ mod daemon_tests {
         });
         wait(&mut h, "terminal fermé", |h| !h.known(&terminal));
         assert!(dir.path().join("repo/.git").exists(), "dossier intact");
+    }
+
+    fn hide(h: &mut Harness, id: &str) {
+        let (conn, id) = (h.conn.clone(), id.to_owned());
+        h.block(async move {
+            conn.project_update(v1::ProjectUpdate {
+                project_id: id,
+                hidden: Some(true),
+                ..Default::default()
+            })
+            .await
+        })
+        .unwrap();
+    }
+
+    fn painted(h: &mut Harness, key: &str) -> bool {
+        h.cx.debug_bounds(format!("sidebar-row-{key}").leak())
+            .is_some()
+    }
+
+    /// Projet masqué par une autre connexion : « Projets masqués (1) », sa ligne, plus ses
+    /// espaces ; « Afficher » le remontre et la section part. Entrée sur sa ligne aussi.
+    #[gpui::test]
+    fn hidden_project_section_and_show(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, id, root)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let row = format!("hidden:{id}");
+        let sidebar = shell.read_with(h.cx, |s, _| s.sidebar.clone());
+        let section = |h: &mut Harness| {
+            sidebar.read_with(h.cx, |v, cx| {
+                v.plan(cx).rows.iter().find_map(|r| match r {
+                    Row::HiddenProjects { count, .. } => Some(*count),
+                    _ => None,
+                })
+            })
+        };
+        hide(&mut h, &id);
+        wait(&mut h, "section « Projets masqués (1) »", |h| {
+            section(h) == Some(1) && painted(h, "hidden") && painted(h, &row)
+        });
+        assert_eq!(project(&mut h, &shell, &id).unwrap().name, "repo");
+        assert!(!painted(&mut h, &format!("ws:{root}")), "espaces masqués");
+
+        let b =
+            h.cx.debug_bounds(format!("sidebar-show-{id}").leak())
+                .unwrap();
+        h.cx.simulate_click(b.center(), Modifiers::none());
+        wait(&mut h, "projet remontré", |h| {
+            project(h, &shell, &id).is_some_and(|p| p.hidden_at.is_none()) && !painted(h, "hidden")
+        });
+        assert_eq!(section(&mut h), None);
+
+        hide(&mut h, &id);
+        wait(&mut h, "remasqué", |h| painted(h, &row));
+        h.cx.update(|window, cx| {
+            window.focus(&sidebar.read(cx).focus_handle().clone(), cx);
+            sidebar.update(cx, |v, _| v.selected = Some(row.clone()));
+        });
+        wait(&mut h, "liste focalisée", |h| list_focused(h, &shell));
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "remontré par Entrée", |h| {
+            project(h, &shell, &id).is_some_and(|p| p.hidden_at.is_none())
+        });
+    }
+
+    /// Bord de la barre glissé à 320 px : `width` 320 dans le document du démon.
+    #[gpui::test]
+    fn width_saved_in_doc(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        let projects = shell.read_with(h.cx, |s, _| s.projects.clone());
+        wait(&mut h, "barre prête", |h| {
+            projects.read_with(h.cx, |m, _| m.status() == ProjectsStatus::Ready)
+        });
+        let bar = h.cx.debug_bounds("sidebar-panel").unwrap();
+        assert_eq!(bar.size.width, px(280.));
+        let at = |x: gpui::Pixels| gpui::point(x, bar.center().y);
+        let edge = bar.right();
+        // Appui sur la poignée, glissé à 320 px du bord gauche, relâché.
+        h.cx.simulate_event(gpui::MouseDownEvent {
+            position: at(edge - px(2.)),
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        });
+        h.cx.simulate_event(gpui::MouseMoveEvent {
+            position: at(bar.left() + px(320.)),
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        });
+        h.cx.simulate_event(gpui::MouseUpEvent {
+            position: at(bar.left() + px(320.)),
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        });
+        let conn = h.conn.clone();
+        let stored = move |h: &mut Harness| {
+            let conn = conn.clone();
+            let json = h.block(async move {
+                conn.layout_get_in(nyris_runtime::layout::SIDEBAR)
+                    .await
+                    .unwrap()
+                    .tree_json
+            });
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["width"].as_f64()
+        };
+        wait(&mut h, "largeur écrite", |h| stored(h) == Some(320.));
+        assert_eq!(
+            h.cx.debug_bounds("sidebar-panel").unwrap().size.width,
+            px(320.)
+        );
     }
 }

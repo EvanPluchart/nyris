@@ -19,6 +19,11 @@ pub const MIN_WIDTH: f32 = 220.;
 pub const MAX_WIDTH: f32 = 480.;
 pub const DEFAULT_WIDTH: f32 = 280.;
 
+/// Largeur ramenée à `MIN_WIDTH..=MAX_WIDTH`.
+pub fn clamp_width(w: f32) -> f32 {
+    w.clamp(MIN_WIDTH, MAX_WIDTH)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GroupBy {
@@ -288,7 +293,7 @@ impl SidebarDoc {
                 .unwrap_or_default(),
             width: read::<f32>(own("width"))
                 .filter(|w| w.is_finite())
-                .map_or(DEFAULT_WIDTH, |w| w.clamp(MIN_WIDTH, MAX_WIDTH)),
+                .map_or(DEFAULT_WIDTH, clamp_width),
             statuses: read(own("statuses"))
                 .or_else(|| orca_statuses(theirs("workspaceStatuses")?))
                 .unwrap_or_else(default_statuses),
@@ -460,6 +465,13 @@ mod tests {
             doc(serde_json::json!({"width": 300.5})).resolve().width,
             300.5
         );
+    }
+
+    #[test]
+    fn clamp_width_bounds() {
+        assert_eq!(clamp_width(100.), 220.);
+        assert_eq!(clamp_width(900.), 480.);
+        assert_eq!(clamp_width(300.), 300.);
     }
 
     #[test]

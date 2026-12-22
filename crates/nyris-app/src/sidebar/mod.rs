@@ -19,6 +19,7 @@ pub mod import;
 pub mod menu;
 pub mod model;
 pub mod nav;
+pub mod options;
 pub mod plan;
 pub mod state;
 pub mod text_order;

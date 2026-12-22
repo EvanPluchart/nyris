@@ -11,6 +11,7 @@ use gpui::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
@@ -44,6 +45,7 @@ use crate::palette::open_palette;
 use crate::regions::Region;
 use crate::sidebar::model::{self, ProjectsModel, ProjectsStatus};
 use crate::sidebar::plan::{Plan, Row};
+use crate::sidebar::state::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, clamp_width};
 use crate::sidebar::view::{SidebarEvent, SidebarView};
 use crate::sidebar::{add, import, menu};
 use crate::terminal::view::offline_hint;
@@ -152,6 +154,10 @@ pub struct Shell {
     pub(crate) projects: Entity<ProjectsModel>,
     /// Barre de projets, dans la région « Barre de gauche ».
     pub(crate) sidebar: Entity<SidebarView>,
+    /// Ligne barre | zone principale et sa poignée ; refaite quand la largeur du document change
+    /// (`sidebar_width`) : le panneau ne relit sa taille qu'à sa première image.
+    resizable: Entity<ResizableState>,
+    sidebar_width: f32,
     was_empty: bool,
     /// Titre posé sur la fenêtre, pour ne le reposer qu'à un changement.
     window_title: String,
@@ -191,7 +197,14 @@ impl Shell {
             |shell, _, _: &Emptied, window, cx| shell.hide_floating(window, cx),
         );
         // Instantané relu sans l'espace affiché (projet retiré, espace oublié) : retour à `main`.
+        // Largeur du document changée (chargée, glissée, venue d'ailleurs) : la barre la prend.
         let gone = cx.observe_in(&projects, window, |shell, projects, window, cx| {
+            let width = projects.read(cx).state().width;
+            if width != shell.sidebar_width {
+                shell.sidebar_width = width;
+                shell.resizable = cx.new(|_| ResizableState::default());
+                cx.notify();
+            }
             let current = shell.current_space(cx);
             let projects = projects.read(cx);
             let gone = !current.is_empty()
@@ -210,6 +223,7 @@ impl Shell {
             |shell, _, event, window, cx| match event {
                 SidebarEvent::Activate(id) => shell.activate_workspace(id, true, window, cx),
                 SidebarEvent::Rename { id, name } => menu::commit_rename(shell, id, name, cx),
+                SidebarEvent::ShowProject(id) => menu::show_project(shell, id, cx),
             },
         );
         let watch = Self::watch(&workspace, window, cx);
@@ -228,6 +242,8 @@ impl Shell {
             floating,
             projects,
             sidebar,
+            resizable: cx.new(|_| ResizableState::default()),
+            sidebar_width: DEFAULT_WIDTH,
             was_empty: true,
             window_title: String::new(),
             attached: false,
@@ -976,6 +992,7 @@ impl Render for Shell {
         // Espace neuf en cours de chargement : rien plutôt qu'un état vide qui clignote.
         let loading = self.workspace.read(cx).is_loading();
         let floating = self.floating.read(cx).visible;
+        let projects = self.projects.clone();
         // Le dispatch ne suit que le chemin vers le focus : chaque espace pose les actions des
         // panneaux sur sa zone (la principale, la racine du flottant), qui les reçoit d'abord quand le
         // focus est chez lui. Celles de la racine, focus dans une région (barre de gauche, barre
@@ -1032,27 +1049,59 @@ impl Render for Shell {
             .on_action(cx.listener(|s, _: &ToggleAllProjects, _, cx| s.toggle_all_projects(cx)))
             .child(title_bar(&hints, &title, cx))
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .when(self.sidebar_open, |row| {
-                        row.child(
-                            region(self.region(Region::Sidebar), "Barre de gauche", window, cx)
+                div().flex_1().min_h_0().child(
+                    h_resizable("shell-row")
+                        .with_state(&self.resizable)
+                        // Fin de glissement : largeur bornée, écrite au document.
+                        .on_resize(move |state, _, cx| {
+                            let Some(&w) = state.read(cx).sizes().first() else {
+                                return;
+                            };
+                            let w = clamp_width(w.as_f32().round());
+                            projects.update(cx, |m, cx| {
+                                if m.state().width != w {
+                                    m.update_doc(cx, |d| d.set("width", Some(w)));
+                                }
+                            });
+                        })
+                        .child(
+                            resizable_panel()
+                                .size(px(self.sidebar_width))
+                                .size_range(px(MIN_WIDTH)..px(MAX_WIDTH))
+                                .fixed()
+                                // ⌘B : panneau caché, sa largeur gardée pour son retour.
+                                .visible(self.sidebar_open)
+                                .child(
+                                    region(
+                                        self.region(Region::Sidebar),
+                                        "Barre de gauche",
+                                        window,
+                                        cx,
+                                    )
+                                    .debug_selector(|| "sidebar-panel".into())
+                                    .size_full()
+                                    .child(self.sidebar.clone()),
+                                ),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                pane_actions(
+                                    region(
+                                        self.region(Region::Main),
+                                        "Zone principale",
+                                        window,
+                                        cx,
+                                    ),
+                                    &self.workspace,
+                                )
+                                .flex_1()
                                 .h_full()
-                                .child(self.sidebar.clone()),
-                        )
-                    })
-                    .child(
-                        pane_actions(
-                            region(self.region(Region::Main), "Zone principale", window, cx),
-                            &self.workspace,
-                        )
-                        .flex_1()
-                        .h_full()
-                        .min_w_0()
-                        .when(empty && !loading, |main| main.child(empty_main(&hints, cx)))
-                        .when(!empty, |main| main.child(self.workspace.clone())),
-                    ),
+                                .min_w_0()
+                                .when(empty && !loading, |main| main.child(empty_main(&hints, cx)))
+                                .when(!empty, |main| main.child(self.workspace.clone())),
+                            ),
+                        ),
+                ),
             )
             .child(
                 region(self.region(Region::StatusBar), "Barre d'état", window, cx)
@@ -2419,6 +2468,30 @@ mod tests {
             frame(cx);
             assert_eq!(shell.read_with(cx, |s, cx| s.current_space(cx)), space);
         }
+    }
+
+    /// Largeur lue après la première image (document du démon chargé) : la barre la prend, la
+    /// garde après ⌘B, et la zone principale prend le reste.
+    #[gpui::test]
+    fn sidebar_width_follows_doc(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        let width =
+            |cx: &mut VisualTestContext| cx.debug_bounds("sidebar-panel").unwrap().size.width;
+        assert_eq!(width(cx), px(280.));
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| m.update_doc(cx, |d| d.set("width", Some(320))));
+        frame(cx);
+        assert_eq!(width(cx), px(320.));
+        cx.dispatch_action(ToggleSidebar);
+        frame(cx);
+        assert!(cx.debug_bounds("sidebar-panel").is_none());
+        cx.dispatch_action(ToggleSidebar);
+        frame(cx);
+        assert_eq!(width(cx), px(320.));
+        projects.update(cx, |m, cx| m.update_doc(cx, |d| d.set("width", Some(900))));
+        frame(cx);
+        assert_eq!(width(cx), px(480.), "bornée");
     }
 
     /// Hors ligne : ⊕ de la barre et les commandes « Projets » arrivent à la coquille, qui dit que
