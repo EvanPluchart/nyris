@@ -1,13 +1,14 @@
-//! Veille (J3d) : « Mettre en veille… » ferme, après confirmation, les terminaux vivants d'un espace
-//! qui n'est pas affiché. L'espace reste dans la barre (point « en veille ») ; affiché plus tard, il
-//! montre son état vide (disposition `ws:<id>` accordée à une liste sans terminal) et ⌘T y ouvre un
-//! terminal. Côté app seulement : le démon n'a rien de neuf.
+//! Veille (J3d) : « Mettre en veille… » ferme, après confirmation, les terminaux d'un espace qui
+//! n'est pas affiché. L'espace reste dans la barre (point « en veille ») ; affiché plus tard, il se
+//! réveille comme tout espace sans terminal vivant : un shell neuf (comme Orca). Côté app seulement :
+//! le démon n'a rien de neuf.
 
-use gpui::{Context, Window};
+use gpui::{App, Context, Entity, Window};
 use gpui_kit::component::notification::Notification;
 use nyris_protocol::v1;
 
-use super::menu::{self, confirm, request, terminals_closed};
+use super::menu::{self, confirm, terminals_closed};
+use super::model::ProjectsModel;
 use super::plan::label;
 use super::{call, error_text, project_conn};
 use crate::menus::show_toast;
@@ -27,16 +28,36 @@ pub(crate) fn can_sleep(ws: &v1::Workspace, shown: &str) -> Result<(), &'static 
     Ok(())
 }
 
+/// `can_sleep` sur l'espace `id` lu à l'instant ; refusé : le toast. Espace parti : refusé sans
+/// toast.
+fn allowed(model: &Entity<ProjectsModel>, id: &str, cx: &mut App) -> bool {
+    let m = model.read(cx);
+    let Some(ws) = m
+        .snapshot()
+        .and_then(|s| s.workspaces.iter().find(|w| w.id == id))
+    else {
+        return false;
+    };
+    match can_sleep(ws, m.active()) {
+        Ok(()) => true,
+        Err(text) => {
+            struct Refused;
+            show_toast(Notification::warning(text).id::<Refused>(), cx);
+            false
+        }
+    }
+}
+
 /// « Mettre l'espace en veille… » : l'espace visé ; refusé (`can_sleep`), un toast ; sinon, après
-/// confirmation, ses terminaux vivants relus au démon et tués un par un, un refus n'arrêtant pas
-/// les autres.
+/// confirmation (et `can_sleep` revu), ses terminaux relus au démon et tués un par un, sortis
+/// compris (aucun panneau mort ne revient) ; un refus n'arrête pas les autres, un seul toast le dit.
 pub(crate) fn sleep(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
     let Some(ws) = menu::space(shell, window, cx) else {
         return super::org::no_space(cx);
     };
-    if let Err(text) = can_sleep(&ws, shell.projects.read(cx).active()) {
-        struct Refused;
-        return show_toast(Notification::warning(text).id::<Refused>(), cx);
+    let model = shell.projects.clone();
+    if !allowed(&model, &ws.id, cx) {
+        return;
     }
     let Some(conn) = project_conn(shell, cx) else {
         return;
@@ -50,27 +71,29 @@ pub(crate) fn sleep(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>)
         description,
         "Mettre en veille",
         move |cx| {
+            // Affiché ou vidé entre l'ouverture du dialogue et la confirmation : rien de tué.
+            if !allowed(&model, &ws.id, cx) {
+                return;
+            }
             let (conn, id) = (conn.clone(), ws.id.clone());
-            let list = call(cx, {
-                let conn = conn.clone();
-                async move { conn.terminal_list().await }
-            });
-            cx.spawn(async move |cx| match list.await {
-                Ok(list) => cx.update(|cx| {
-                    let live = list
-                        .into_iter()
-                        .filter(|t| t.workspace_id == id && !t.exited);
-                    for t in live {
-                        let conn = conn.clone();
-                        // Un refus : son toast ; les autres terminaux sont tués quand même.
-                        request(
-                            cx,
-                            async move { conn.terminal_kill(&t.terminal_id).await },
-                            |_| {},
-                        );
+            let killed = call(cx, async move {
+                let mut refused = None;
+                let list = conn.terminal_list().await?;
+                for t in list.into_iter().filter(|t| t.workspace_id == id) {
+                    if let Err(e) = conn.terminal_kill(&t.terminal_id).await {
+                        refused.get_or_insert(e);
                     }
-                }),
-                Err(e) => cx.update(|cx| show_toast(Notification::error(error_text(&e)), cx)),
+                }
+                Ok(refused)
+            });
+            cx.spawn(async move |cx| {
+                let e = match killed.await {
+                    Ok(None) => return,
+                    Ok(Some(e)) | Err(e) => e,
+                };
+                struct NotSlept;
+                let toast = Notification::error(error_text(&e)).id::<NotSlept>();
+                cx.update(|cx| show_toast(toast, cx))
             })
             .detach();
         },
@@ -126,10 +149,11 @@ mod daemon_tests {
     use gpui::{Entity, TestAppContext};
 
     use super::*;
-    use crate::commands::{NewTerminal, SleepWorkspace};
+    use crate::commands::SleepWorkspace;
     use crate::sidebar::root_workspace;
     use crate::sidebar::view::daemon_tests::with_repo;
     use crate::test_support::{Harness, git_repo, wait};
+    use nyris_runtime::layout;
 
     /// Terminaux vivants de l'espace `id`, lus dans l'instantané de la barre.
     fn live(h: &mut Harness, shell: &Entity<Shell>, id: &str) -> Option<u32> {
@@ -216,10 +240,18 @@ mod daemon_tests {
         assert_eq!(live(&mut h, &shell, &other), Some(1));
     }
 
-    /// L'espace mis en veille, affiché ensuite : état vide, aucun panneau mort ; ⌘T y ouvre un
-    /// panneau.
+    /// Terminaux du démon dans l'espace `ws`.
+    fn in_space(h: &mut Harness, ws: &str) -> Vec<v1::TerminalInfo> {
+        h.list()
+            .into_iter()
+            .filter(|t| t.workspace_id == ws)
+            .collect()
+    }
+
+    /// L'espace mis en veille, affiché ensuite : il se réveille comme Orca, un seul shell neuf,
+    /// vivant, et aucun des anciens.
     #[gpui::test]
-    fn slept_space_reopens_empty(cx: &mut TestAppContext) {
+    fn slept_space_wakes_with_one_fresh_shell(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let Some((mut h, shell, _, root)) = with_repo(cx, dir.path()) else {
             return;
@@ -228,7 +260,7 @@ mod daemon_tests {
         show(&mut h, &shell, &root);
         wait(&mut h, "terminal du lancement", |h| h.panes().len() == 1);
         wait(&mut h, "disposition écrite", |h| h.settled());
-        let pane = h.panes()[0].clone();
+        let old = h.panes()[0].clone();
         show(&mut h, &shell, "");
         wait(&mut h, "terminal compté", |h| {
             live(h, &shell, &root) == Some(1)
@@ -238,19 +270,39 @@ mod daemon_tests {
         wait(&mut h, "compte relu à 0", |h| {
             live(h, &shell, &root) == Some(0)
         });
-        // Non affiché, la disposition garde le panneau du terminal tué.
-        let stored = h.stored(&format!("ws:{root}")).map(|t| t.panes().join(","));
-        assert_eq!(stored, Some(pane), "disposition après la veille");
         show(&mut h, &shell, &root);
-        wait(&mut h, "espace chargé", |h| {
-            !h.ws().read_with(h.cx, |ws, _| ws.is_loading())
+        wait(&mut h, "un shell neuf", |h| {
+            h.panes().len() == 1 && h.panes()[0] != old
         });
-        let (empty, creating) = h
-            .ws()
-            .read_with(h.cx, |ws, _| (ws.is_empty(), ws.creating()));
-        assert!(empty && !creating, "état vide, aucun terminal du lancement");
-        assert!(h.panes().is_empty(), "aucun panneau mort");
-        h.cx.dispatch_action(NewTerminal);
-        wait(&mut h, "panneau de ⌘T", |h| h.panes().len() == 1);
+        wait(&mut h, "disposition écrite", |h| h.settled());
+        let pane = h.panes()[0].clone();
+        let list = in_space(&mut h, &root);
+        assert_eq!(list.len(), 1, "{list:#?}");
+        assert_eq!(list[0].terminal_id, pane);
+        assert!(!list[0].exited, "{list:#?}");
+    }
+
+    /// Garde de J2 (§2, « jamais d'écran vide ») : un espace dont les panneaux enregistrés ont
+    /// tous perdu leur terminal, sans veille, s'affiche avec un terminal.
+    #[gpui::test]
+    fn lost_space_terminals_relaunch(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, _, root)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let (conn, name) = (h.conn.clone(), layout::workspace_layout(&root));
+        let tree = layout::to_json(&layout::add_pane(None, "terminal-perdu"));
+        h.block(async move { conn.layout_set_in(&name, &tree, None).await })
+            .unwrap();
+        show(&mut h, &shell, &root);
+        wait(&mut h, "un terminal", |h| {
+            h.panes().len() == 1 && h.panes()[0] != "terminal-perdu"
+        });
+        let pane = h.panes()[0].clone();
+        assert!(
+            in_space(&mut h, &root)
+                .iter()
+                .any(|t| t.terminal_id == pane)
+        );
     }
 }
