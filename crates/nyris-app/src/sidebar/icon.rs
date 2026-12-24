@@ -1386,6 +1386,28 @@ pub(crate) mod tests {
         assert_eq!(src(detect(root)), Some((want, "file".into())));
     }
 
+    /// 8 liens d'icône lus par page au plus (T12 M6) : un PNG valide en 9ᵉ n'est pas trouvé, en 8ᵉ
+    /// il l'est.
+    #[test]
+    fn detect_reads_at_most_eight_icon_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "logo.png", &PNG);
+        let page = |good_at: usize| {
+            let links: String = (1..=good_at)
+                .map(|i| match i == good_at {
+                    true => r#"<link rel="icon" href="logo.png">"#.to_owned(),
+                    false => format!(r#"<link rel="icon" href="absent-{i}.png">"#),
+                })
+                .collect();
+            write(root, "index.html", links.as_bytes());
+        };
+        page(9);
+        assert_eq!(detect(root), None);
+        page(8);
+        assert!(detect(root).is_some());
+    }
+
     #[test]
     fn detect_rejects_escaping_href() {
         let dir = tempfile::tempdir().unwrap();
