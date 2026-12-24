@@ -1264,9 +1264,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         crate::projects::git::set_env(crate::projects::test_git::isolated_env(dir.path()));
         let source = crate::projects::test_git::repo(dir.path());
+        // `file:///C:/…` sous Windows, comme `clone::tests::file_url`.
+        let source = source.to_str().unwrap().replace('\\', "/");
+        let url = format!("file:///{}", source.trim_start_matches('/'));
         let clone = |dry_run| {
             Method::ProjectClone(v1::ProjectClone {
-                url: format!("file://{}", source.display()),
+                url: url.clone(),
                 parent: dir.path().join("p").display().to_string(),
                 name: String::new(),
                 dry_run,

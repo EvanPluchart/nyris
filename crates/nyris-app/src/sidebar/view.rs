@@ -2238,29 +2238,44 @@ mod tests {
         assert!(s.dropped.borrow().is_empty(), "{:?}", s.dropped.borrow());
     }
 
-    /// Final I1 : une carte au bord haut de « Épinglés » : le contour, pas de ligne d'insertion
-    /// (l'épinglage n'a pas de place) ; le dépôt épingle.
+    /// Final I1 : une carte au bord bas de « Épinglés » ou d'un en-tête de statut : le contour, pas
+    /// de ligne d'insertion (ni l'épinglage ni le statut n'ont de place) ; le dépôt épingle ou pose
+    /// le statut.
     #[gpui::test]
-    fn drag_on_pinned_header_edge_shows_outline(cx: &mut TestAppContext) {
+    fn drag_on_pinned_or_status_header_edge_shows_outline(cx: &mut TestAppContext) {
         let mut s = setup(cx);
-        s.cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        // Assez haute pour que les en-têtes visés soient loin de la bande de défilement du bas.
+        s.cx.simulate_resize(gpui::size(px(320.), px(1400.)));
         s.frame();
-        let start = s.bounds("ws:w10").unwrap().center();
-        let header = s.bounds("pinned").unwrap();
-        let aim = point(header.center().x, header.bottom() - px(1.));
-        let none = Modifiers::none();
-        s.cx.simulate_mouse_down(start, MouseButton::Left, none);
-        s.cx.simulate_mouse_move(start + point(px(0.), px(4.)), MouseButton::Left, none);
-        s.frame();
-        s.cx.simulate_mouse_move(aim, MouseButton::Left, none);
-        s.frame();
-        assert_eq!(
-            s.view.read_with(s.cx, |v, _| v.drop_hint.clone()),
-            Some(("pinned".into(), Zone::Nest))
-        );
-        s.cx.simulate_mouse_up(aim, MouseButton::Left, none);
-        s.frame();
+        let aim = |s: &mut S, header: &str| {
+            let start = s.bounds("ws:w10").unwrap().center();
+            let b = s.bounds(header).unwrap();
+            let aim = point(b.center().x, b.bottom() - px(1.));
+            let none = Modifiers::none();
+            s.cx.simulate_mouse_down(start, MouseButton::Left, none);
+            s.cx.simulate_mouse_move(start + point(px(0.), px(4.)), MouseButton::Left, none);
+            s.frame();
+            s.cx.simulate_mouse_move(aim, MouseButton::Left, none);
+            s.frame();
+            let hint = s.view.read_with(s.cx, |v, _| v.drop_hint.clone());
+            s.cx.simulate_mouse_up(aim, MouseButton::Left, none);
+            s.frame();
+            hint
+        };
+        assert_eq!(aim(&mut s, "pinned"), Some(("pinned".into(), Zone::Nest)));
         assert_eq!(*s.dropped.borrow(), [DropEffect::Pin("w10".into())]);
+        s.dropped.borrow_mut().clear();
+        s.model.update(s.cx, |m, cx| {
+            m.update_doc(cx, |d| d.set("groupBy", Some("status")))
+        });
+        s.frame();
+        let header = "status:in-review";
+        assert_eq!(aim(&mut s, header), Some((header.into(), Zone::Nest)));
+        let status = DropEffect::Status {
+            workspace_id: "w10".into(),
+            status: "in-review".into(),
+        };
+        assert_eq!(*s.dropped.borrow(), [status]);
     }
 
     /// Lâchée sur elle-même : ni dépôt, ni activation, ni indice resté peint.
