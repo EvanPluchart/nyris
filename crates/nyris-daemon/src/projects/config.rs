@@ -74,6 +74,28 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<RepoConfig, String> {
     let root = root.as_ref();
     let scripts = field(root, "scripts");
     let mut names = HashSet::new();
+    let mut commands = Vec::new();
+    for (i, c) in list(field(root, "commands")).iter().enumerate() {
+        let (Some(name), Some(command)) = (
+            text_of(field(Some(c), "name")),
+            text_of(field(Some(c), "command")),
+        ) else {
+            continue;
+        };
+        // Envoyée au terminal telle qu'approuvée : un contrôle la ferait lire autrement qu'elle ne
+        // s'exécute (`\r` qui revient en début de ligne, ESC qui efface l'écran…).
+        if name.chars().any(char::is_control)
+            || command.chars().any(|c| c.is_control() && c != '\n')
+        {
+            return Err(format!(
+                "{file}: commands[{}] contains a control character",
+                i + 1
+            ));
+        }
+        if names.insert(name.clone()) {
+            commands.push((name, command));
+        }
+    }
     Ok(RepoConfig {
         file: file.to_owned(),
         setup: text_of(field(scripts, "setup")),
@@ -93,14 +115,7 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<RepoConfig, String> {
             .iter()
             .filter_map(|d| text_of(Some(d)))
             .collect(),
-        commands: list(field(root, "commands"))
-            .iter()
-            .filter_map(|c| {
-                let name = text_of(field(Some(c), "name"))?;
-                let command = text_of(field(Some(c), "command"))?;
-                names.insert(name.clone()).then_some((name, command))
-            })
-            .collect(),
+        commands,
     })
 }
 
@@ -718,6 +733,37 @@ commands:
         assert!(parse("orca.yaml", "a: 1\n---\nb: 2\n").is_err());
     }
 
+    /// Commande du dépôt envoyée au terminal telle qu'approuvée : aucun caractère de contrôle,
+    /// sauf `\n` dans la commande (ni `\r`, ni tabulation, ni ESC, ni C1), sinon le fichier est
+    /// refusé ; un fichier en CRLF reste lisible.
+    #[test]
+    fn command_controls_refused() {
+        for (command, refused) in [
+            ("\"a\\x1b[2Jb\"", true),
+            ("\"a\\rb\"", true),
+            ("\"a\\tb\"", true),
+            ("\"a\\0b\"", true),
+            ("\"a\\u0085b\"", true),
+            ("\"a\\nb\"", false),
+        ] {
+            let text = format!("commands:\n  - name: A\n    command: {command}\n");
+            let e = parse("orca.yaml", &text);
+            assert_eq!(e.is_err(), refused, "{command}: {e:?}");
+            if refused {
+                let e = e.unwrap_err();
+                assert!(e.starts_with("orca.yaml") && e.contains("control"), "{e}");
+            }
+        }
+        let name = parse(
+            "orca.yaml",
+            "commands:\n  - name: \"a\\nb\"\n    command: x\n",
+        );
+        assert!(name.is_err(), "saut de ligne dans un nom");
+        let crlf = "commands:\r\n  - name: A\r\n    command: |\r\n      a\r\n      b\r\n";
+        let c = parse("orca.yaml", crlf).unwrap();
+        assert_eq!(c.commands, [("A".to_owned(), "a\nb".to_owned())]);
+    }
+
     #[test]
     fn rejects_oversize() {
         let big = format!("# {}\n", "x".repeat(257 * 1024));
@@ -992,7 +1038,7 @@ commands:
         assert_eq!(s.setup_run_policy, "run-by-default");
         assert_eq!(s.commands.len(), 1);
         let command = &s.commands[0];
-        let content = format!("# commands[1] {}\n{}", command.name, command.command);
+        let content = format!("# commands[1] {}\n{}\n", command.name, command.command);
         assert_eq!(s.commands_content, content);
         assert_eq!(s.commands_hash, crate::projects::trust::hash(&content));
         assert!(!s.commands_trusted);

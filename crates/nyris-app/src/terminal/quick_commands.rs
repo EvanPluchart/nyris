@@ -22,6 +22,8 @@ pub struct QuickCommand {
     pub append_enter: bool,
     /// Projet de l'entrée (`"project"`) ; `None` : globale.
     pub project: Option<String>,
+    /// Commande du fichier du dépôt : envoyée octet pour octet telle qu'approuvée (voir `input_bytes`).
+    pub verbatim: bool,
 }
 
 /// Commandes du fichier du dépôt pas encore approuvées : l'invite de confiance qui les montre.
@@ -72,7 +74,7 @@ pub fn for_workspace(
     let file = file
         .iter()
         .filter(|_| trusted)
-        .filter_map(|c| checked(&c.name, &c.command, true, project.clone()).ok());
+        .filter_map(|c| from_file(c, project.clone()));
     globals.into_iter().chain(mine).chain(file).collect()
 }
 
@@ -171,6 +173,26 @@ fn parse(item: &Value) -> Result<QuickCommand, &'static str> {
     checked(label, command, append_enter, project)
 }
 
+/// Commande du dépôt, telle qu'approuvée : ni rognée ni jointe (`input_bytes`), refusée si elle porte
+/// un contrôle autre que `\n` (son nom, aucun) ou dépasse les bornes. Le démon refuse déjà un tel
+/// fichier ; refusée ici aussi, une commande approuvée ne s'exécute jamais autrement qu'elle ne se lit.
+fn from_file(c: &v1::FileCommand, project: Option<String>) -> Option<QuickCommand> {
+    let controls = c.name.chars().any(char::is_control)
+        || c.command.chars().any(|ch| ch.is_control() && ch != '\n');
+    if controls || c.command.trim().is_empty() || c.command.chars().count() > MAX_COMMAND {
+        return None;
+    }
+    let label = nyris_protocol::term::sanitize_title(&c.name);
+    let fits = !label.is_empty() && label.chars().count() <= MAX_LABEL;
+    fits.then(|| QuickCommand {
+        label,
+        command: c.command.clone(),
+        append_enter: true,
+        project,
+        verbatim: true,
+    })
+}
+
 /// Entrée bornée : libellé affiché sans contrôles ni bidi (`sanitize_title`), commande rognée en fin.
 fn checked(
     label: &str,
@@ -194,14 +216,20 @@ fn checked(
         command: command.to_owned(),
         append_enter,
         project,
+        verbatim: false,
     })
 }
 
-/// Octets envoyés : une seule ligne telle quelle (une espace en tête garde la commande hors de
+/// Octets envoyés. Commande du dépôt (`verbatim`) : elle-même, lignes comprises, puis `\n` qui
+/// l'exécute ; ce sont les octets que montre et hache le contenu approuvé (`commands_content` du
+/// démon). Sinon : une seule ligne telle quelle (une espace en tête garde la commande hors de
 /// l'historique du shell) ; plusieurs lignes coupées, vides retirées, jointes par `"; "` (une seule
 /// liste de commandes : un programme au premier plan ne lit pas les suivantes) ; puis `\r` si
 /// `append_enter`.
 pub fn input_bytes(cmd: &QuickCommand) -> Vec<u8> {
+    if cmd.verbatim {
+        return format!("{}\n", cmd.command).into_bytes();
+    }
     let mut text = if cmd.command.contains(['\r', '\n']) {
         cmd.command
             .split(['\r', '\n'])
@@ -238,6 +266,7 @@ mod tests {
             command: command.into(),
             append_enter,
             project: None,
+            verbatim: false,
         }
     }
 
@@ -277,11 +306,40 @@ mod tests {
         let list = for_workspace(&s, Some("p1"), &files, true);
         assert_eq!(labels(&list), ["G", "P1", "Lint", "ab"]);
         assert_eq!(list[1].project.as_deref(), Some("p1"));
-        assert!(list[2].append_enter, "commande du fichier : Entrée");
-        assert_eq!(input_bytes(&list[2]), b"pnpm lint\r");
+        assert_eq!(
+            input_bytes(&list[2]),
+            b"pnpm lint\n",
+            "telle qu'approuvée, puis \\n"
+        );
         assert_eq!(labels(&for_workspace(&s, None, &[], false)), ["G"]);
         let (_, warnings) = of(r#"{"quick_commands":[{"label":"L","command":"x","project":3}]}"#);
         assert_eq!(warnings.len(), 1, "project non textuel : {warnings:?}");
+    }
+
+    /// Commande du dépôt : les octets envoyés sont ceux montrés sous son en-tête dans le contenu
+    /// approuvé (`commands_content` du démon), lignes comprises, sans rien de rogné ni joint.
+    #[test]
+    fn file_command_sent_as_reviewed() {
+        let s = settings("{}");
+        let multi = file("Build", "make\n  make test");
+        let list = for_workspace(&s, Some("p1"), std::slice::from_ref(&multi), true);
+        let sent = String::from_utf8(input_bytes(&list[0])).unwrap();
+        assert_eq!(sent, "make\n  make test\n");
+        let content = "# commands[1] Build\nmake\n  make test\n";
+        assert_eq!(content, format!("# commands[1] {}\n{sent}", multi.name));
+    }
+
+    /// Contrôle autre que `\n` dans une commande du dépôt (`\r`, ESC, tabulation, C1) : jamais
+    /// envoyée, même approuvée (le démon refuse déjà le fichier).
+    #[test]
+    fn file_command_with_controls_refused() {
+        let s = settings("{}");
+        for command in ["a\u{1b}[2Jb", "a\rb", "a\tb", "a\u{85}b"] {
+            let list = for_workspace(&s, Some("p1"), &[file("A", command)], true);
+            assert!(list.is_empty(), "{command:?}");
+        }
+        let list = for_workspace(&s, Some("p1"), &[file("A\nB", "x")], true);
+        assert!(list.is_empty(), "contrôle dans le nom");
     }
 
     /// Fichier non approuvé : ses commandes n'apparaissent pas.

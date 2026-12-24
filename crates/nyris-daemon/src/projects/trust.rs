@@ -43,14 +43,15 @@ pub(crate) fn setup_content(setup: Option<&str>, tabs: &[Tab]) -> String {
     entries.join("\n\n")
 }
 
-/// Contenu approuvé des commandes du fichier.
+/// Contenu approuvé des commandes du fichier : sous l'en-tête de chacune, les octets mêmes que l'app
+/// envoie au terminal (la commande telle que lue, sans contrôle sauf `\n`, puis `\n` pour l'exécuter).
 pub(crate) fn commands_content(commands: &[(String, String)]) -> String {
     let entries: Vec<String> = commands
         .iter()
         .enumerate()
-        .map(|(i, (name, command))| format!("# commands[{}] {name}\n{}", i + 1, command.trim()))
+        .map(|(i, (name, command))| format!("# commands[{}] {name}\n{command}\n", i + 1))
         .collect();
-    entries.join("\n\n")
+    entries.join("\n")
 }
 
 /// Contenu approuvé d'une archive : le script rogné.
@@ -424,8 +425,8 @@ pub(crate) mod tests {
     fn commands_content_is_numbered() {
         let c = |n: &str, c: &str| (n.to_owned(), c.to_owned());
         assert_eq!(
-            commands_content(&[c("Lint", " pnpm lint\n"), c("Build", "make")]),
-            "# commands[1] Lint\npnpm lint\n\n# commands[2] Build\nmake"
+            commands_content(&[c("Lint", "pnpm lint"), c("Build", "make\nmake test")]),
+            "# commands[1] Lint\npnpm lint\n\n# commands[2] Build\nmake\nmake test\n"
         );
         assert_eq!(commands_content(&[]), "");
     }

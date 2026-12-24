@@ -3529,9 +3529,11 @@ mod daemon_tests {
         let repo = git_repo(dir.path());
         let gate = dir.path().join("gate");
         let hook = repo.join(".git/hooks/post-checkout");
+        // Borné au dossier du test : un échec avant `gate` ne laisse pas tourner le crochet.
         let script = format!(
-            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n",
-            gate.display()
+            "#!/bin/sh\nwhile [ ! -e '{}' ] && [ -d '{}' ]; do sleep 0.05; done\n",
+            gate.display(),
+            dir.path().display()
         );
         std::fs::write(&hook, script).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3594,6 +3596,40 @@ mod daemon_tests {
                 .is_some_and(|s| s.workspaces.iter().all(|w| w.id != id) && s.operations.is_empty())
         });
         assert!(!path.exists(), "worktree effacé");
+    }
+
+    /// Démon réel : une commande du dépôt avec un contrôle (ESC) fait refuser le fichier ; une
+    /// commande de plusieurs lignes s'envoie octet pour octet telle que l'invite la montre et que le
+    /// démon la hache (`commands_content`).
+    #[gpui::test]
+    fn file_command_sent_as_reviewed(cx: &mut TestAppContext) {
+        use crate::terminal::quick_commands::{for_workspace, input_bytes};
+        use crate::test_support::git_repo;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let Some((mut h, _shell, id)) = with_project(cx, dir.path(), &repo, false) else {
+            return;
+        };
+        let read = |h: &mut crate::test_support::Harness, yaml: &str| {
+            std::fs::write(repo.join("orca.yaml"), yaml).unwrap();
+            let (conn, id) = (h.conn.clone(), id.clone());
+            h.block(async move { conn.project_settings_get(&id).await })
+                .unwrap()
+        };
+        let escaped = read(
+            &mut h,
+            "commands:\n  - name: A\n    command: \"a\\x1b[2Jb\"\n",
+        );
+        assert!(escaped.file_error.contains("control"), "{escaped:?}");
+        assert!(escaped.commands.is_empty());
+        let s = read(
+            &mut h,
+            "commands:\n  - name: Build\n    command: |\n      make\n        make test\n",
+        );
+        let list = for_workspace(&Settings::default(), Some(&id), &s.commands, true);
+        let sent = String::from_utf8(input_bytes(&list[0])).unwrap();
+        assert_eq!(sent, "make\n  make test\n");
+        assert_eq!(s.commands_content, format!("# commands[1] Build\n{sent}"));
     }
 
     /// C8, démon réel : dans un projet dossier, la création finit au plus vite, `OperationDone` peut
