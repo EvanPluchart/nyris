@@ -1190,6 +1190,26 @@ mod tests {
             resolve(&p, &snap, &st, &zeta, orca, Zone::Before, NOW),
             None
         );
+        // Non adjacent, `[A, H, B]` = `[Zeta, w10, w2]` (`w10` détachée, masquée), `w2` déposée
+        // avant `Zeta` : seule `w2` bouge, `w10` garde sa place derrière `Zeta` (`[B, A, H]`, pas
+        // `[B, H, A]` comme la fusion d'Orca).
+        let mut st = state();
+        st.sort_by = SortBy::Recent;
+        st.filters.hide_detached = true;
+        let p = plan_of(&snap, &st);
+        assert!(nav::index(&p, "ws:w10").is_none(), "w10 filtrée");
+        let zeta = row(&p, "ws:Zeta");
+        let effect = resolve(&p, &snap, &st, &ws("w2"), zeta, Zone::Before, NOW);
+        assert_eq!(
+            ranks_of(effect),
+            [
+                w("w2", 0.),
+                w("Zeta", 1.),
+                w("w10", 2.),
+                w("orca", 3.),
+                w("gone", 4.)
+            ]
+        );
     }
 
     /// Review Important 2 : « après » un en-tête de groupe déplié, la ligne est au-dessus de son
