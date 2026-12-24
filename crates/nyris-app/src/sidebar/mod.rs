@@ -99,19 +99,21 @@ pub fn error_text(e: &ClientError) -> String {
 
 /// Refus d'une opération `kind` (`"clone"`, `"create"`, `"scan"`…) : `error_text`, sauf
 /// `invalid_parent` d'un clonage, qui vise son dossier parent et non un groupe ni un espace, et un
-/// parcours de dossier (J3d) : chemin refusé, ou avertissement sans message (`<chemin>\t<code>`),
-/// dit sans le « : » qui l'attendait.
+/// parcours de dossier (J3d) : chemin refusé, et les codes des avertissements (`<chemin>\t<code>`, sans
+/// message), dits ici sans lui.
 pub(crate) fn op_error_text(kind: &str, e: &ClientError) -> String {
     match e {
         ClientError::Daemon(d) if kind == "clone" && d.code == "invalid_parent" => {
             "Dossier parent invalide ou impossible à créer".into()
         }
-        ClientError::Daemon(d) if kind == "scan" && d.code == "invalid_argument" => {
-            "Chemin de dossier invalide".into()
-        }
-        ClientError::Daemon(d) if kind == "scan" && d.message.is_empty() => {
-            error_text(e).trim_end_matches(" : ").into()
-        }
+        ClientError::Daemon(d) if kind == "scan" => match d.code.as_str() {
+            "invalid_argument" => "Chemin de dossier invalide".into(),
+            "dubious_ownership" => "Git refuse ce dépôt (propriétaire différent)".into(),
+            "git_failed" => "git a échoué".into(),
+            "io" => "Erreur d'entrée-sortie".into(),
+            "db" => "Base du démon indisponible".into(),
+            _ => error_text(e),
+        },
         _ => error_text(e),
     }
 }

@@ -37,6 +37,18 @@ impl Home {
     /// Démon lancé par le test : git isolé (`<dossier du test>/gitconfig`, sans identité héritée),
     /// `HOME` et `USERPROFILE` au dossier du test, sans `XDG_CONFIG_HOME` (C11).
     async fn desktop_git(&mut self) -> Connection {
+        // Réveillé à chaque changement du dossier du démon (jeton, socket), pas à intervalle fixe.
+        let (tx, mut changed) = tokio::sync::mpsc::unbounded_channel();
+        let mut watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        notify::Watcher::watch(
+            &mut watcher,
+            &self.paths.runtime_dir,
+            notify::RecursiveMode::NonRecursive,
+        )
+        .unwrap();
         let mut cmd = Command::new(common::daemon_bin());
         for var in common::test_git::IDENTITY_VARS {
             cmd.env_remove(var);
@@ -60,7 +72,8 @@ impl Home {
                 return conn;
             }
             assert!(Instant::now() < deadline, "démon pas prêt");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Garde : l'écoute peut suivre le dernier changement vu.
+            let _ = tokio::time::timeout(Duration::from_millis(500), changed.recv()).await;
         }
     }
 }
@@ -105,6 +118,7 @@ async fn scan(
         path: path.into(),
         dry_run,
         as_group,
+        group_id: String::new(),
     };
     conn.scan_folder(req).await
 }
@@ -291,6 +305,49 @@ async fn rescan_reuses_imported_group() {
     let spaces = root_spaces(&s, &root);
     assert_eq!(spaces.len(), 1);
     assert_eq!(spaces[0].id, "w-orca");
+}
+
+/// « Réanalyser le dossier » sur un groupe rangé sous un autre, quand un groupe de la racine a le
+/// même dossier : les dépôts nouveaux vont dans le groupe visé (`group_id`). Groupe inconnu : refusé.
+#[tokio::test]
+async fn rescan_files_into_the_clicked_group() {
+    let mut home = Home::new().await;
+    let dir = repos();
+    let root = dir.path().join("travail");
+    repo(&root, "a");
+    let path = root.to_string_lossy().into_owned();
+    seed(&home.paths, |db| {
+        for (id, parent) in [
+            ("g-top", None),
+            ("g-parent", None),
+            ("g-nested", Some("g-parent")),
+        ] {
+            db.group_upsert(&GroupRow {
+                id: id.into(),
+                name: id.into(),
+                parent_group_id: parent.map(Into::into),
+                path: (id != "g-parent").then(|| path.clone()),
+                created_from: "folder-scan".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+    });
+    let conn = home.desktop_git().await;
+    let rescan = |group_id: &str| {
+        conn.scan_folder(v1::ScanFolder {
+            path: path.clone(),
+            dry_run: false,
+            as_group: true,
+            group_id: group_id.into(),
+        })
+    };
+    let done = rescan("g-nested").await.unwrap();
+    assert_eq!(done.group_id, "g-nested");
+    let s = snapshot(&conn).await;
+    assert_eq!(names(&s, "g-nested"), ["a"]);
+    assert!(names(&s, "g-top").is_empty());
+    assert_eq!(code(rescan("inconnu").await), "unknown_group");
 }
 
 /// Projet déjà déclaré et rangé ailleurs : ni déplacé ni dupliqué ; les autres entrent au groupe.

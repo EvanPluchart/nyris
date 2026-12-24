@@ -54,7 +54,7 @@ pub(crate) fn add_folder(shell: &Shell, window: &mut Window, cx: &mut Context<Sh
             let req = v1::ScanFolder {
                 path: root.to_string_lossy().into_owned(),
                 dry_run: true,
-                as_group: false,
+                ..Default::default()
             };
             let conn = conn.clone();
             call(cx, async move { conn.scan_folder(req).await }).await
@@ -120,7 +120,12 @@ fn confirm(
     let path = root.to_string_lossy().into_owned();
     let run = Arc::new(move |as_group: bool, window: &mut Window, cx: &mut App| {
         window.close_dialog(cx);
-        scan(conn.clone(), path.clone(), as_group, cx);
+        let req = v1::ScanFolder {
+            path: path.clone(),
+            as_group,
+            ..Default::default()
+        };
+        scan(conn.clone(), req, cx);
     });
     let grouped = cx.focus_handle();
     let focus = first_focus(&grouped);
@@ -165,7 +170,7 @@ fn confirm(
 }
 
 /// Lignes du dialogue : le compte, les 10 premiers chemins relatifs à `root`, « et N autres », la
-/// limite atteinte.
+/// limite atteinte, le parcours arrêté à temps.
 fn summary_text(root: &Path, found: &v1::FolderScan) -> Vec<String> {
     let n = found.repos.len();
     let head = match n {
@@ -187,20 +192,23 @@ fn summary_text(root: &Path, found: &v1::FolderScan) -> Vec<String> {
     let limit = found
         .truncated
         .then(|| "Limite de 100 dépôts atteinte".to_owned());
+    let late = found
+        .timed_out
+        .then(|| "Parcours interrompu après 10 s".to_owned());
     std::iter::once(head)
         .chain(listed)
         .chain(more)
         .chain(limit)
+        .chain(late)
         .collect()
 }
 
-/// Ajout des dépôts de `path` (`as_group` : dans le groupe adossé au dossier), puis un toast : le
-/// nombre de projets ajoutés et les refus.
-pub(crate) fn scan(conn: Arc<Connection>, path: String, as_group: bool, cx: &mut App) {
-    let req = v1::ScanFolder {
-        path,
-        dry_run: false,
-        as_group,
+/// Ajout des dépôts de `req.path` (`as_group` : dans le groupe adossé au dossier ; `group_id` : la
+/// réanalyse de ce groupe), puis un toast : le nombre de projets ajoutés et les refus.
+pub(crate) fn scan(conn: Arc<Connection>, req: v1::ScanFolder, cx: &mut App) {
+    let failed = match req.group_id.is_empty() {
+        true => "Dossier non ajouté",
+        false => "Dossier non réanalysé",
     };
     let task = call(cx, async move { conn.scan_folder(req).await });
     cx.spawn(async move |cx| {
@@ -213,7 +221,7 @@ pub(crate) fn scan(conn: Arc<Connection>, path: String, as_group: bool, cx: &mut
                     Notification::warning(warnings.join("\n")).title(title)
                 }
             }
-            Err(e) => Notification::error(op_error_text("scan", &e)).title("Dossier non ajouté"),
+            Err(e) => Notification::error(op_error_text("scan", &e)).title(failed),
         };
         cx.update(|cx| show_toast(toast, cx))
     })
@@ -254,15 +262,17 @@ mod tests {
         let found = v1::FolderScan {
             repos: (0..12).map(|i| format!("/r/travail/x/r{i:02}")).collect(),
             truncated: true,
+            timed_out: true,
             ..Default::default()
         };
         let lines = super::summary_text(root, &found);
         assert_eq!(lines[0], "12 dépôts trouvés");
-        assert_eq!(lines.len(), 1 + 10 + 2);
+        assert_eq!(lines.len(), 1 + 10 + 3);
         assert_eq!(lines[1], Path::new("x/r00").display().to_string());
         assert_eq!(lines[10], Path::new("x/r09").display().to_string());
         assert_eq!(lines[11], "et 2 autres");
         assert_eq!(lines[12], "Limite de 100 dépôts atteinte");
+        assert_eq!(lines[13], "Parcours interrompu après 10 s");
         let one = v1::FolderScan {
             repos: vec!["/r/travail/a".into()],
             ..Default::default()

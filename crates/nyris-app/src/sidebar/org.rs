@@ -233,7 +233,13 @@ fn rescan_folder(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
     let Some(conn) = project_conn(shell, cx) else {
         return;
     };
-    folder::scan(conn, g.path, true, cx);
+    let req = v1::ScanFolder {
+        path: g.path,
+        as_group: true,
+        group_id: g.id,
+        ..Default::default()
+    };
+    folder::scan(conn, req, cx);
 }
 
 /// « Nouveau groupe… » : sous le groupe sélectionné, sinon à la racine.

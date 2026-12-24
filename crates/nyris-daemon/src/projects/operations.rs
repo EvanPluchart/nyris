@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,8 +48,11 @@ pub(crate) struct Operations {
     serial: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Worktrees (`path_key`) dont un setup est en cours de lancement (`starting`).
     starting: Mutex<HashSet<String>>,
-    /// Lancements, menés à leur terme même quand leur appelant n'attend plus (`runner::launch`).
+    /// Lancements, menés à leur terme même quand leur appelant n'attend plus (`runner::launch`), et
+    /// ajouts d'un parcours de dossier (`scan`).
     pub(super) launches: Mutex<JoinSet<()>>,
+    /// Arrêt commencé (`shutdown`) : un parcours de dossier s'arrête au plus tôt (`scan`).
+    pub(super) stopping: AtomicBool,
 }
 
 #[derive(Default)]
@@ -276,6 +280,7 @@ impl Operations {
 /// opérations en cours annulées et attendues `SHUTDOWN_WAIT` au plus.
 pub(crate) async fn shutdown(ctx: &OpCtx) {
     let operations = &ctx.projects.operations;
+    operations.stopping.store(true, Ordering::SeqCst);
     {
         let mut ops = lock(&operations.ops);
         ops.closing = true;

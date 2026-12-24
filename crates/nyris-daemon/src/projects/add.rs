@@ -108,6 +108,16 @@ pub(crate) fn declare(
     found: &Found,
     setup_method: &str,
 ) -> Result<(String, Option<String>), v1::Error> {
+    declare_in(projects, found, setup_method, None)
+}
+
+/// `declare`, le projet nouveau rangé dans `group` dans la même transaction (parcours de dossier).
+pub(crate) fn declare_in(
+    projects: &Projects,
+    found: &Found,
+    setup_method: &str,
+    group: Option<&str>,
+) -> Result<(String, Option<String>), v1::Error> {
     projects
         .db()
         .in_transaction(|db| {
@@ -121,6 +131,7 @@ pub(crate) fn declare(
                 name: found.name.clone(),
                 kind: found.kind.to_owned(),
                 badge_color: auto_color(&existing).to_owned(),
+                group_id: group.map(Into::into),
                 external_visibility: "hide".to_owned(),
                 created_at: now,
                 updated_at: now,

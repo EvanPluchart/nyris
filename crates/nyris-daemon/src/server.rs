@@ -1232,22 +1232,48 @@ mod tests {
         assert!(state.projects.db().projects().unwrap().is_empty());
     }
 
-    /// `ScanFolder` tient la barrière à chaque écriture seulement (hors de `mutates()`, jamais pendant
-    /// le parcours) : arrêt commencé, refusé en `db`, rien d'ajouté (C11).
+    /// `ScanFolder` hors de `mutates()` : le parcours ne tient jamais la barrière d'écriture, l'ajout
+    /// la prend à chaque écriture et va au bout sans son client (règle du contrôleur, tour de
+    /// correction 1 de J3d T2, qui remplace ici l'assertion `mutates()` de C11). Arrêt commencé :
+    /// refusé en `db` avant tout parcours, rien d'ajouté.
     #[tokio::test]
     async fn scan_refused_during_shutdown() {
         let dir = tempfile::tempdir().unwrap();
         crate::projects::git::set_env(crate::projects::test_git::isolated_env(dir.path()));
         crate::projects::test_git::repo(dir.path());
-        let scan = Method::ScanFolder(v1::ScanFolder {
-            path: dir.path().display().to_string(),
-            dry_run: false,
-            as_group: true,
-        });
+        let scan = scan_method(dir.path());
         assert!(!mutates(Some(&scan)));
         let state = bare_state(dir.path());
         state.writes.close().await;
-        let (tx, mut rx) = mpsc::channel(4);
+        let (request, mut rx) = request_of(&state, scan).await;
+        request.await;
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::Error(e) => assert_eq!(e.code, "db"),
+            other => panic!("refus attendu : {other:?}"),
+        }
+        assert!(state.projects.db().projects().unwrap().is_empty());
+        assert!(state.projects.db().groups().unwrap().is_empty());
+    }
+
+    /// `ScanFolder` de `root`, en groupe.
+    fn scan_method(root: &Path) -> Method {
+        Method::ScanFolder(v1::ScanFolder {
+            path: root.display().to_string(),
+            dry_run: false,
+            as_group: true,
+            group_id: String::new(),
+        })
+    }
+
+    /// `method` traitée par `handle` ; sa réponse arrive sur le récepteur rendu.
+    async fn request_of(
+        state: &Arc<State>,
+        method: Method,
+    ) -> (
+        impl std::future::Future<Output = ()> + Send + 'static,
+        mpsc::Receiver<Envelope>,
+    ) {
+        let (tx, rx) = mpsc::channel(4);
         let conn = ConnHandle {
             tx,
             id: 1,
@@ -1256,15 +1282,110 @@ mod tests {
         let permit = conn.tx.clone().reserve_owned().await.unwrap();
         let request = v1::Request {
             id: 9,
-            method: Some(scan),
+            method: Some(method),
         };
-        handle(request, state.clone(), conn, permit).await;
+        (handle(request, state.clone(), conn, permit), rx)
+    }
+
+    /// Dépôts `root/a`, `root/b`, `root/c` ; le `git` des requêtes s'arrête dans `b` jusqu'à ce que
+    /// `<dir>/bin/go` existe (rendu).
+    #[cfg(unix)]
+    fn parked_scan(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut env = crate::projects::test_git::isolated_env(dir);
+        let root = dir.join("travail");
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            crate::projects::test_git::sh_git(&root.join(name), &["init", "-q"]);
+        }
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let real = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap();
+        let go = bin.join("go");
+        let script = format!(
+            "#!/bin/sh\ncase \"$(pwd -P)\" in */b) while [ ! -e '{}' ]; do sleep 0.05; done;; esac\nexec '{}' \"$@\"\n",
+            go.display(),
+            real.trim()
+        );
+        std::fs::write(bin.join("git"), script).unwrap();
+        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        env.push(("PATH".into(), path));
+        crate::projects::git::set_env(env);
+        (root, go)
+    }
+
+    /// Attend que les projets en base vérifient `ok` (relus à chaque `ProjectsChanged`).
+    #[cfg(unix)]
+    async fn until_projects(state: &State, what: &str, ok: impl Fn(&[db::ProjectRow]) -> bool) {
+        let mut events = state.projects.events();
+        let met = timeout(Duration::from_secs(20), async {
+            while !ok(&state.projects.db().projects().unwrap()) {
+                let _ = events.recv().await;
+            }
+        });
+        met.await.unwrap_or_else(|_| panic!("jamais : {what}"));
+    }
+
+    /// Le client part en plein ajout (`a` écrit, `b` en cours) : l'ajout va au bout, chaque projet
+    /// rangé dans le groupe du dossier (règle du contrôleur, tour de correction 1 de J3d T2).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_outlives_its_requester() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, go) = parked_scan(dir.path());
+        let state = bare_state(dir.path());
+        let (request, _rx) = request_of(&state, scan_method(&root)).await;
+        let requester = tokio::spawn(request);
+        until_projects(&state, "a ajouté", |p| p.len() == 1).await;
+        requester.abort();
+        let _ = requester.await;
+        std::fs::write(&go, "").unwrap();
+        until_projects(&state, "a, b et c ajoutés", |p| p.len() == 3).await;
+        let groups = state.projects.db().groups().unwrap();
+        assert_eq!(groups.len(), 1);
+        let projects = state.projects.db().projects().unwrap();
+        assert!(
+            projects
+                .iter()
+                .all(|p| p.group_id.as_deref() == Some(groups[0].id.as_str())),
+            "{projects:?}"
+        );
+    }
+
+    /// L'arrêt commence en plein ajout : l'étape 4 de `run` finit sans attendre le dépôt en cours,
+    /// aucun projet hors du groupe ; le client reçoit `db`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_mid_scan_stops_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, go) = parked_scan(dir.path());
+        let state = bare_state(dir.path());
+        let (request, mut rx) = request_of(&state, scan_method(&root)).await;
+        let requester = tokio::spawn(request);
+        until_projects(&state, "a ajouté", |p| p.len() == 1).await;
+        let ctx = state.op_ctx();
+        let stopped = timeout(Duration::from_secs(10), async {
+            operations::shutdown(&ctx).await;
+            state.writes.close().await;
+            operations::abandon_launches(&ctx).await;
+        })
+        .await;
+        // Le faux git rendu quoi qu'il arrive : aucun processus ne reste.
+        std::fs::write(&go, "").unwrap();
+        assert!(stopped.is_ok(), "arrêt retenu par le parcours");
+        requester.await.unwrap();
         match reply(rx.recv().await.unwrap()) {
             response::Result::Error(e) => assert_eq!(e.code, "db"),
             other => panic!("refus attendu : {other:?}"),
         }
-        assert!(state.projects.db().projects().unwrap().is_empty());
-        assert!(state.projects.db().groups().unwrap().is_empty());
+        let projects = state.projects.db().projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert!(projects[0].group_id.is_some(), "{projects:?}");
     }
 
     /// Le client part en pleine création : elle va au bout (dépôt et projet) et publie
