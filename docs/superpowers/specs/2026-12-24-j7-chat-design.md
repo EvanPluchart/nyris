@@ -1217,3 +1217,26 @@ corrige ces points. Sa table des numéros prime sur le §5.19.
   jusqu'au rejeu (§5.10).
 - **§5.5, §5.8 : le diff d'un `Edit` est calculé par l'app**, depuis `EditItem { path, old_text, new_text }`, avec le
   composant `diff` de gpui-component : le démon n'a pas de crate de diff et J7 n'en ajoute aucun.
+
+## Errata (pré-vol J7)
+
+Le pré-vol des six plans (`.superpowers/sdd/j7-preflight.md`, rulings C1 à C21) corrige ces points. Les plans portent
+les amendements « Amendement (pré-vol J7, Cn) ».
+
+- **§5.18 : `chat_queue` gagne `composed INTEGER NOT NULL DEFAULT 0` et `pasted TEXT`** (C1). Un message composé par
+  Nyris (surveillance de PR, « Envoyer à… », reprise) garde dans la file son origine et son texte non fiable à part :
+  la fusion de la file ne mêle jamais une ligne composée à une ligne tapée, et une ligne composée non confirmée au
+  redémarrage est abandonnée avec un avis, jamais remise dans le champ.
+- **§5.18 : `pr_watches.state` porte la raison** (C9) : `on`, `paused_cycles`, `paused_human`, `paused_full_access`,
+  `stopped_<raison>` ; `started_at` est le dernier geste humain (`humanAt` d'Orca).
+- **§5.17 : un fil de robot est reconnu au seul identifiant finissant par `[bot]`** (C14). `ReviewComment` de J5d ne
+  porte que `author` : ni le type `Bot` de GitHub ni `bot: true` de GitLab. Les fils de robots GitLab ne sont pas
+  repris (côté sûr : moins d'envois).
+- **§5.16, §7 J7f : le relais d'un chat ACP** (C8) résume les éléments du chat vivant ; sans élément en mémoire (ACP
+  n'a pas d'historique chez le fournisseur en J7), il est refusé avec « Historique indisponible pour <agent> : relais
+  impossible ».
+- **§5.15 : la liste des fichiers de confiance gagne `opencode.json`, `opencode.jsonc`, `.opencode/` et `.omp/`**
+  (C21), ajoutés à la fin : les dépôts qui les portent reposent la question une fois.
+- **§5.19, codes d'erreur stables** (C11, C19) : s'ajoutent `invalid_argument`, `unsupported`, `chat_agent_missing`,
+  `chat_card_closed`, `queue_entry_sent`, `chat_turn_failed`, `draft_conflict`, `draft_too_large`,
+  `chat_attachment_invalid`, `chat_attachment_too_many`.

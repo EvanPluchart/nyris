@@ -376,6 +376,13 @@ Repris de la spec, mot pour mot pour ce qui touche J7b.
       lancement déclenché par la requête 129 (`ChatSend` de l'utilisateur), par `QUEUE_OP_SEND` (clic « Envoyer »
       sur la file : geste de l'utilisateur dans ce chat) ou par la création. Toute autre relance (restauration,
       message composé par Nyris, bifurcation) le met à faux.
+    - **Amendement (pré-vol J7, C2)** : l'origine n'a qu'un porteur, `Outgoing.gesture: bool` (celui de J7c, tâche 2).
+      `full_access = (niveau == Full) && o.gesture`. Si J7b fusionne avant J7c, J7b pose `Outgoing.gesture` ici avec
+      ces valeurs ; le second fusionné de J7b et J7c retire tout autre porteur. Valeurs (spec §5.9, « envoi tapé ») :
+      - vrai : requête 129, première invite de `ChatCreate`, `QUEUE_OP_SEND`, et `flush_after_turn` d'une ligne
+        fusionnée dont aucune ligne n'est `composed` (tâche 5) ;
+      - faux : tout texte composé par Nyris (restauration, reprise, « Continue. », surveillance de PR, « Envoyer à… »,
+        bifurcation) et « Implement the plan. » après « Approuver le plan » (un clic n'est pas un texte tapé).
   - **`options.rs`** (démon) : `pub(crate) async fn apply(peer: &Peer, chat: &mut ChatRow, o: &v1::ChatSetOptions,
     launched_full: bool) -> Result<Applied, v1::Error>`, avec `pub(crate) struct Applied { pub relaunch_on_next_send:
     bool }`.
@@ -392,6 +399,12 @@ Repris de la spec, mot pour mot pour ce qui touche J7b.
     - Rangés dans `chats.{model, effort, permission_level}`.
   - **`Chats::set_options`** (bras 135) : pendant un tour, le niveau `Full` en attente ne relance qu'au prochain envoi
     tapé **une fois l'agent au repos** (`wait_dead` de J7a).
+    - **Amendement (pré-vol J7, C3)** : `ChatCmd` gagne `SetOptions { o: v1::ChatSetOptions, reply:
+      oneshot::Sender<Result<Applied, v1::Error>> }`. `Chats::set_options` écrit la ligne, puis envoie la variante à
+      l'adaptateur vivant et attend la réponse ; sans processus vivant, il n'écrit que la ligne. L'adaptateur Claude
+      appelle `options::apply(&peer, …)`. L'adaptateur Codex (branchement W3) répond `Ok(Applied::default())` :
+      J7c applique les options au `turn/start` suivant. J7e traite la variante dans `chat/acp/mod.rs`. Pourquoi : le
+      `Peer` appartient à la tâche de l'adaptateur, pas à `Chats`.
   - **Bandeau « Accès complet non rejoué »** : une relance automatique d'un chat au niveau `full` met
     `pending_permission` = `PERMISSION_FULL_ACCESS`.
   - **Capacités Claude** : `permission_levels`, `set_model`, `set_effort_live` vraies.
@@ -469,6 +482,9 @@ Repris de la spec, mot pour mot pour ce qui touche J7b.
       la ligne n'est plus `pending`) ;
     - `Db::queue_merge(&self, ids: &[String]) -> rusqlite::Result<QueueRow>` : dans une transaction, le texte des
       lignes est joint par `"\n\n"` dans la première, qui passe `sent_unconfirmed` ; les autres sont effacées.
+      - **Amendement (pré-vol J7, C1)** : seules les lignes `composed` = 0 **consécutives** depuis la tête de la file
+        sont fusionnées. Une ligne `composed` = 1 part seule, avec son `pasted` et `composed: true`, à sa propre fin
+        de tour ; elle n'est jamais jointe à une ligne tapée. Test `queue_merge_never_mixes_composed`.
   - **`chat/queue.rs`** :
     - `pub(crate) fn batch_text(rows: &[QueueRow]) -> String` ;
     - `Chats::queue_edit(&self, e: v1::ChatQueueEdit) -> Result<(), v1::Error>` (bras 137) : `EDIT`, `REMOVE`, `MOVE`
@@ -489,6 +505,8 @@ Repris de la spec, mot pour mot pour ce qui touche J7b.
       `pub(crate) async fn queue::flush_after_turn(chats: &Chats, chat_id: &str, interrupted: bool)` :
       - `interrupted` → rien ne part ;
       - sinon `queue_pending`, `queue_merge`, puis un seul `ChatCmd::Send` vers le chat vivant ;
+      - **Amendement (pré-vol J7, C1, C2)** : l'`Outgoing` envoyé porte `gesture = !composed`, `composed` et `pasted`
+        de la ligne envoyée (une ligne fusionnée n'est jamais composée) ;
       - aucun code propre à Claude : l'adaptateur Claude l'appelle à `result`, l'adaptateur Codex de J7c à
         `turn/completed` (`end_turn`, branchement W2 de J7c).
   - **Capacités Claude** : `steer`, `queue` vraies.

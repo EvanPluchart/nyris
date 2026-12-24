@@ -341,13 +341,17 @@ Repris de la spec, mot pour mot pour ce qui touche J7d.
     figée sur fixture ; `README` : « vérifier la clé des skills dans `system/init` »).
   - **Codex** : les skills lues par J7c → `insert` = `$nom` ; `/compact` (`insert` = `/compact`) ; un envoi dont le
     texte vaut exactement `/compact` passe par le compactage de J7c, pas par `turn/start`.
+    **Amendement (pré-vol J7, C13)** : J7c (tâche 7) route déjà `/compact` vers `thread/compact/start` et garde les
+    skills dans l'adaptateur. J7d n'ajoute **aucune** route ni test de routage : seulement les entrées `ChatCommand`
+    (`$nom` pour chaque skill de J7c, `/compact`) par `commands::set`.
   - **App** : `Trigger::Command` filtre `Chat.commands` avec `fuzzy::score` (aucune requête au démon) ; ligne : nom et
     description. Sans commande, la liste ne s'ouvre pas.
 - [ ] **Step 1 : tests rouges** :
   - `commands.rs` : `set_sorts_dedups_and_flags`.
   - `convert.rs` : `init_fills_commands`.
-  - `tests/chat_composer.rs` : `codex_compact_routed` (faux serveur d'app de J7c : `/compact` → requête de compactage,
-    aucun `turn/start`).
+  - `tests/chat_composer.rs` : `codex_commands_listed` (faux serveur d'app de J7c : skills en `$nom` et `/compact`
+    dans `Chat.commands`). **Amendement (pré-vol J7, C13)** : `codex_compact_routed` est retiré ; le routage est testé
+    par `compact_command` de J7c.
   - `menu.rs` : `commands_filtered_locally` ; `no_menu_without_commands`.
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « chat : commandes et skills des agents ».
@@ -382,8 +386,10 @@ Repris de la spec, mot pour mot pour ce qui touche J7d.
       importée** (`id` non vide) est retrouvée par son `id` seul. Le démon vérifie que c'est un uuid v7, cherche
       `<dir>/<id>.<ext>` (fichier ordinaire présent) et **ignore le `path` du client** : aucun `..`, aucun fichier d'un
       autre espace. Une pièce sans `id` passe par `import` ;
-      - erreurs `attachment_invalid` (« Seules les images PNG, JPEG, GIF et WebP peuvent être jointes ») et
-        `attachment_too_large` (« Image trop lourde : 7,2 Mo, 5 Mo au plus pour Claude ») ;
+      - erreurs `chat_attachment_invalid` (« Seules les images PNG, JPEG, GIF et WebP peuvent être jointes ») et
+        `chat_attachment_too_large` (« Image trop grande pour Claude (7,1 Mio) », forme de la spec §5.5, unités
+        binaires) ; **Amendement (pré-vol J7, C11)** : codes préfixés `chat_` comme la liste stable de la spec, et
+        `attachment_too_many` devient `chat_attachment_too_many` partout dans ce plan ;
     - `pub(crate) fn read_image(a: &v1::Attachment) -> std::io::Result<(String /*mime*/, Vec<u8>)>` (pour tout
       adaptateur, ACP compris).
   - **Bornes par agent** (`ChatCapabilities.image_max_bytes`, `image_max_count`) :
@@ -392,8 +398,11 @@ Repris de la spec, mot pour mot pour ce qui touche J7d.
     - ACP : posées au branchement (Task 9 ou J7e), 0 jusque-là.
 
     Valeurs choisies par le planificateur, vérifications manuelles du `README`.
+
+    **Amendement (pré-vol J7, C12)** : J7d met aussi `capabilities.images` = vrai pour Claude et Codex avec ces
+    bornes. Règle pour tout adaptateur : `images == (image_max_count > 0)`, vérifiée par le test `bounds_per_agent`.
   - **Envoi** :
-    - `Chats::send` passe chaque `ChatSend.attachments` par `resolve` ou `import` (plus que `image_max_count` → `attachment_too_many`) ;
+    - `Chats::send` passe chaque `ChatSend.attachments` par `resolve` ou `import` (plus que `image_max_count` → `chat_attachment_too_many`) ;
     - `Outgoing.attachments` est rempli ;
     - `QueueRow` gagne `attachments: Vec<v1::Attachment>` (colonne JSON de `0012`), et chaque constructeur est mis à
       jour (`grep -rn 'QueueRow {' crates`) ;
@@ -425,6 +434,8 @@ Repris de la spec, mot pour mot pour ce qui touche J7d.
     - `import_too_large_message_exact` ;
     - `import_copies_into_private_dir` (0700, nom v7).
   - `convert.rs` : `user_line_with_image_exact`.
+  - `chat/mod.rs` : `bounds_per_agent` (**Amendement (pré-vol J7, C12)** : Claude 5 Mio / 20 et Codex 20 Mio / 20,
+    `images` vrai ; `images == (image_max_count > 0)`).
   - `db/chats.rs` : `queue_merge_joins_attachments` ; `draft_append_keeps_attachments`.
   - `tests/chat_composer.rs` :
     - `claude_receives_base64_image` (`in.jsonl` du faux) ;
@@ -628,7 +639,9 @@ Repris de la spec, mot pour mot pour ce qui touche J7d.
   - puce `@chat` développée ;
   - ⌘↩ → second chat ouvert.
 - [ ] **Step 2 : branchement d'ACP** (seulement si J7e est fusionné avant J7d ; sinon J7e le fait, et cette étape est
-  notée sans objet dans le rapport) :
+  notée sans objet dans le rapport). **Amendement (pré-vol J7, C7)** : détection, comme J7b et J7c : juste avant de
+  fusionner J7d, fusionner `j3-projets` dans la branche, puis `grep -q "model_choices = 40" proto/nyris/v1/chat.proto`
+  (champ de J7e) : présent → faire ce branchement ; absent → sans objet, la tâche 8 Step 2 de J7e le fera :
   - `available_commands_update` → `commands::set` (`insert` = `/nom`) ;
   - `promptCapabilities.image` → `capabilities.images` vrai, bornes 5 Mio et 10 images ;
   - images envoyées en blocs `{"type":"image","mimeType","data"}` de `session/prompt` par `drafts::read_image`.

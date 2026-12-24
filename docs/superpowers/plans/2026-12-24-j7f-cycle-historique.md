@@ -352,6 +352,12 @@ Repris de la spec, mot pour mot pour ce qui touche J7f.
 - Produces :
   - **`Outgoing`** gagne `pasted: Option<String>`. Chaque constructeur est mis à jour (`grep -rn 'Outgoing {'
     crates`), et l'adaptateur Claude le passe à `user_line(…, pasted)`.
+    - **Amendement (pré-vol J7, C1)** : quand `Chats::send` range un envoi composé dans la file (chat occupé), la
+      ligne `chat_queue` porte `composed` = 1 et `pasted` (colonnes de `0012`, J7a) ; `queue::flush_after_turn` la
+      renvoie seule avec les deux. Une ligne composée non confirmée au redémarrage est abandonnée, jamais remise au
+      brouillon (J7a, `restore`) : la continuation ne compte que sur `turn_working` et `continuation_id`.
+    - **Amendement (pré-vol J7, C8)** : la ligne ACP est dans `chat/acp/mod.rs`, à l'envoi de `session/prompt` :
+      `Db::turn_start(chat_id, message_id)`. Celle de Codex est à `turn/start`.
   - **`db/chats.rs`** : `Db::turn_start(&self, chat_id, message_id)` range `turn_working` = 1, et retient le
     `message_id` qui ouvre le tour dans la mémoire du chat et dans `chats.continuation_id` (préfixé `turn:`).
   - `pub(crate) const RESUME_TEXT: &str = "Le tour précédent a été interrompu par un redémarrage. Reprends là où tu en
@@ -629,6 +635,10 @@ Repris de la spec, mot pour mot pour ce qui touche J7f.
     - brouillon : « Reprise d'une session de <agent> (<titre>) », une ligne vide, puis le résumé. **Il n'est pas
       envoyé** ;
     - `chats.handoff_from` = la source ; rend le nouveau `Chat`.
+    - **Amendement (pré-vol J7, C8)** : J7e ne lit pas d'historique ACP chez le fournisseur (`provider_history` rend
+      une liste vide pour `Acp`, bras écrit par J7c). Pour une source ACP, le relais résume les éléments du chat vivant
+      en mémoire (`ChatModel`) ; sans élément en mémoire, il est refusé avec `unsupported` et le texte « Historique
+      indisponible pour <agent> : relais impossible », et aucun chat n'est créé. Test `acp_handoff_needs_live_items`.
   - **App** :
     - « Passer à… » dans le menu du chat, le panneau Sessions et la puce de changement de compte (tâche 6) ;
     - dialogue agent et modèle ;
@@ -694,8 +704,13 @@ Repris de la spec, mot pour mot pour ce qui touche J7f.
     - `pub(crate) fn threads_block(threads: &[v1::ReviewThread]) -> (String, String)` : fils non résolus dont l'auteur
       est un robot (GitHub : `[bot]` ou type `Bot` ; GitLab : `bot: true`), 10 au plus, 2 000 caractères chacun, avec
       chemin et ligne ;
-    - chat Claude : `Outgoing { text: consigne, pasted: Some(non fiable), composed: true }` ;
-    - Codex et ACP : un seul texte, consigne puis bloc JSON passé par `neutralize` ;
+      **Amendement (pré-vol J7, C14)** : `ReviewComment` de J5d ne porte que `author` (ni type `Bot`, ni `bot:
+      true`) : un robot est reconnu au seul identifiant finissant par `[bot]`. Les fils de robots GitLab ne sont pas
+      repris (côté sûr). Écart noté dans l'Errata du pré-vol de la spec (§5.17) ;
+    - chat Claude : `Outgoing { text: consigne, pasted: Some(non fiable), composed: true, gesture: false }` ;
+    - Codex et ACP : un seul texte, consigne puis bloc JSON passé par `neutralize`, `composed: true`, `gesture: false` ;
+    - **Amendement (pré-vol J7, C1)** : chat occupé → la ligne de file garde `composed` = 1 et `pasted` ; elle part
+      seule, jamais fusionnée à une ligne tapée, et le contrôle « jamais vers l'accès complet » est refait à son envoi ;
     - terminal : `AgentSend { untrusted: true, when_idle: true, submit: true, kind: CHECKS ou COMMENTS }`.
   - **`watch/mod.rs`** : `pub(crate) struct Watches`.
     - `on_review(&self, ws: &str, old: Option<&CacheRow>, new: &CacheRow)` est appelée là où J5d écrit `review_cache`.
@@ -773,9 +788,10 @@ J7f part de `j3-projets` après J7a à J7e. Chaque implémenteur relit le fichie
 - **`agents/sessions.rs`** (J6b) : la marque `switched` et `closes` seulement.
 - **J5d et J5a** : une ligne d'appel chacun (`Watches::on_review`, `human_push_gesture`) ; aucune autre retouche.
 - **`diff/send.rs`** (J5b, J6e) : la liste des cibles gagne les chats ; l'envoi aux terminaux ne change pas.
-- **Plan J7e absent à l'écriture** : la tâche 4 ajoute une ligne à l'adaptateur ACP (identifiant du tour, pour
-  `turn_start`), et la tâche 12 lit l'historique d'ACP par `provider_history`. Les deux se relisent sur le code
-  fusionné de J7e.
+- **J7e** (**Amendement (pré-vol J7, C8)**, à la place de « Plan J7e absent à l'écriture ») : la tâche 4 ajoute
+  `Db::turn_start` dans `chat/acp/mod.rs`, à l'envoi de `session/prompt` ; la tâche 12 résume pour ACP les éléments
+  du chat vivant en mémoire, car `provider_history` rend une liste vide pour `Acp`, et refuse sans eux. Les deux se
+  relisent sur le code fusionné de J7e.
 
 ## Reports : où ils vont
 

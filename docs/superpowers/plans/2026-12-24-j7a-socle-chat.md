@@ -415,8 +415,10 @@ Repris de la spec, mot pour mot pour ce qui touche J7a.
     - Chaque méthode `chat_*` exige `CAP_CHAT` : erreur locale `unsupported`, aucune requête envoyée.
     - `pub struct ChatStream` (même forme que `TerminalStream`) :
       - lâché, il envoie `TerminalDetach` par le `Detacher` ;
-      - `pub async fn next(&mut self) -> Option<ChatUpdate>`, avec `pub enum ChatUpdate { Snapshot(Box<v1::ChatSnapshot>),
-        Delta(v1::ChatDelta), Page(v1::ChatPageItems), End(String) }` ;
+      - `pub async fn next(&mut self) -> Option<ChatStreamUpdate>`, avec `pub enum ChatStreamUpdate {
+        Snapshot(Box<v1::ChatSnapshot>), Delta(v1::ChatDelta), Page(v1::ChatPageItems), End(String) }` ;
+        **Amendement (pré-vol J7, C15)** : nom `ChatStreamUpdate`, et non `ChatUpdate`, que J7f prend pour sa requête
+        142 (`v1::ChatUpdate`) ;
       - morceaux recollés ; un trou de `seq` de trame, un morceau illisible ou la fin du canal rendent `None` (se
         réattacher avec le dernier `ChatDelta.seq`).
     - Le `Hello` de l'app **n'annonce pas encore** `CAP_CHAT` (tâche 10).
@@ -465,9 +467,13 @@ Repris de la spec, mot pour mot pour ce qui touche J7a.
     - `chat_queue` :
       - colonnes : `message_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
         position REAL NOT NULL, kind TEXT NOT NULL /* now | steer | queue */, state TEXT NOT NULL /* pending |
-        sent_unconfirmed */, text TEXT NOT NULL, attachments TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT
-        NULL` ;
+        sent_unconfirmed */, text TEXT NOT NULL, attachments TEXT NOT NULL DEFAULT '[]', composed INTEGER NOT NULL
+        DEFAULT 0, pasted TEXT, created_at INTEGER NOT NULL` ;
       - index `(chat_id, position)`.
+      - **Amendement (pré-vol J7, C1)** : `composed` (1 = texte composé par Nyris : surveillance de PR, « Envoyer à… »,
+        reprise) et `pasted` (texte non fiable gardé à part) — pourquoi : la spec §5.17 envoie la surveillance d'un
+        chat par sa file, et `0012` est la seule migration de J7 ; sans ces colonnes, la fusion de la file ou la
+        restauration ferait passer le texte non fiable pour un envoi tapé.
     - `chat_drafts (chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, text TEXT NOT NULL, attachments
       TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL)`.
     - `chat_stash (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, text
@@ -477,9 +483,12 @@ Repris de la spec, mot pour mot pour ce qui touche J7a.
       NULL, summary TEXT NOT NULL)`, index `(chat_id, at)`.
     - `pr_watches` :
       - colonnes : `target TEXT NOT NULL /* chat:<id> | terminal:<id> */, workspace_id TEXT NOT NULL REFERENCES
-        workspaces(id) ON DELETE CASCADE, pr_key TEXT NOT NULL, state TEXT NOT NULL /* on | paused | stopped */,
-        cycles INTEGER NOT NULL DEFAULT 0, started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL` ;
+        workspaces(id) ON DELETE CASCADE, pr_key TEXT NOT NULL, state TEXT NOT NULL /* on | paused_cycles |
+        paused_human | paused_full_access | stopped_<raison> */, cycles INTEGER NOT NULL DEFAULT 0, started_at
+        INTEGER NOT NULL /* dernier geste humain */, updated_at INTEGER NOT NULL` ;
       - clé primaire `(target, pr_key)`.
+      - **Amendement (pré-vol J7, C9)** : l'état porte la raison et `started_at` le repère humain, comme les écrit
+        J7f (tâche 13, décision 2).
     - `pr_watch_sends` :
       - colonnes : `workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, pr_key TEXT NOT NULL,
         head_sha TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, at INTEGER NOT NULL` ;
@@ -497,7 +506,8 @@ Repris de la spec, mot pour mot pour ce qui touche J7a.
       `Db::chats(&self, workspace_id: Option<&str>) -> rusqlite::Result<Vec<ChatRow>>` (hors `archived`) ;
       `Db::chat_update(&self, row: &ChatRow)` (ligne entière) ; `Db::chat_set_pid(&self, id: &str, pid: Option<(u32,
       i64)>)` ; `Db::chats_with_pid(&self) -> rusqlite::Result<Vec<(String, u32, i64)>>`.
-    - File : `pub(crate) struct QueueRow { message_id, chat_id, position: f64, kind, state, text, created_at: i64 }` ;
+    - File : `pub(crate) struct QueueRow { message_id, chat_id, position: f64, kind, state, text, composed: bool,
+      pasted: Option<String>, created_at: i64 }` (**Amendement (pré-vol J7, C1)** : `composed` et `pasted`) ;
       `Db::queue_put(&self, row: &QueueRow)` ; `Db::queue_remove(&self, message_id: &str) -> rusqlite::Result<bool>` ;
       `Db::queue_unconfirmed(&self) -> rusqlite::Result<Vec<QueueRow>>`.
     - Brouillons : `Db::draft(&self, chat_id) -> rusqlite::Result<Option<String>>` ; `Db::draft_append(&self, chat_id,
@@ -894,6 +904,10 @@ Repris de la spec, mot pour mot pour ce qui touche J7a.
     - `kill_orphan` puis `wait_dead` (5 s) pour chaque `chats_with_pid`, pid effacé ;
     - chaque `queue_unconfirmed` : `contains_uuid` → `queue_remove` ; sinon `draft_append` et notice « Message non
       confirmé avant l'arrêt de Nyris : remis dans le champ » ;
+    - **Amendement (pré-vol J7, C1)** : une ligne non confirmée dont `composed` vaut vrai n'est **jamais** remise dans
+      le champ : `queue_remove` et notice « Message de Nyris non confirmé avant l'arrêt : abandonné ». Même règle pour
+      les `uuid` non confirmés du reçu d'interruption (ci-dessus). Pourquoi : un texte composé (non fiable compris)
+      repartirait sinon comme un envoi tapé ;
     - chats `live` → `stopped`, relancés au prochain message (la reprise automatique est en J7f).
   - **`server.rs`** : `CAPABILITIES` gagne `CAP_CHAT`.
   - **`fake-claude.sh`** (POSIX `sh`, `sed` seulement) :
@@ -946,6 +960,8 @@ Repris de la spec, mot pour mot pour ce qui touche J7a.
     - `chat_unconfirmed_send_restored` : démon tué entre l'envoi et le rejeu (le faux ne rejoue pas) ; au redémarrage,
       la ligne absente de la transcription devient brouillon (`Chat.draft`) et rien n'est renvoyé ; une seconde ligne
       présente dans la transcription est effacée ;
+    - `composed_unconfirmed_not_drafted` (**Amendement (pré-vol J7, C1)**) : une ligne `composed` = 1 absente de la
+      transcription est retirée avec la notice exacte, le brouillon reste vide ;
     - `orphan_killed_on_restart` ;
     - `send_relaunches_dead_chat` (Review Focus 4 : `FAKE_CLAUDE_EXIT_AFTER=1` → `ErrorItem` avec « boom » ; message
       suivant → second lancement avec `--resume`) ;
@@ -1032,7 +1048,7 @@ Repris de la spec, mot pour mot pour ce qui touche J7a.
 - Test : `#[cfg(test)]` de `model.rs`, `rows.rs`, `text_cache.rs`, `view.rs`.
 
 **Interfaces :**
-- Consumes : `Connection::{chat_attach, chat_page, chat_list}`, `ChatStream`, `ChatUpdate` (tâche 1) ; J4b `Node::View`,
+- Consumes : `Connection::{chat_attach, chat_page, chat_list}`, `ChatStream`, `ChatStreamUpdate` (tâche 1 ; **Amendement (pré-vol J7, C15)**) ; J4b `Node::View`,
   `view_kind` ; J5b la fabrique `render_view_slot` et l'exemple `open_diff` ; J6a `agent_badge::badge` ; `NyrisTokens`.
 - Produces :
   - **`chat/model.rs`** (pur) :

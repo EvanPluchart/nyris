@@ -412,6 +412,10 @@ tests sans `sleep`, `ChatTiming`. S'y ajoutent, mot pour mot de la spec pour ce 
   - **`chat/mod.rs`** (J7a) :
     - `Outgoing` gagne `pub gesture: bool`. Il vaut vrai pour un envoi de la requête 129 et pour l'invite de
       `create` ; tout autre envoi le met à faux (J7b, décision 11 : l'origine, jamais `composed`).
+      **Amendement (pré-vol J7, C2)** : `Outgoing.gesture` est le **seul** porteur de l'origine pour tout J7 (le
+      `ClaudeLaunch.full_access` de J7b en dérive : `niveau == Full && gesture`). Vrai aussi pour `QUEUE_OP_SEND` et
+      pour `queue::flush_after_turn` d'une ligne non composée ; faux pour « Implement the plan. » (W3) et pour tout
+      texte composé par Nyris. Le second fusionné de J7b et J7c retire tout autre porteur.
     - `create` n'ouvre la ligne `agent_sessions` que si `session_id` est connu (Claude, ou `resume_session`) ;
     - `pub(crate) fn Chats::session_started(&self, chat_id: &str, session_id: &str) -> Result<(), v1::Error>` :
       `chats.session_id`, ligne `agent_sessions` (`chat_id`, `cwd`, `agent`, `account_id`), `live_owner` =
@@ -555,6 +559,10 @@ tests sans `sleep`, `ChatTiming`. S'y ajoutent, mot pour mot de la spec pour ce 
     - `async fn was_delivered(&self, chat: &ChatRow, message_id: &str) -> bool` : Claude → `contains_uuid` ; Codex →
       `read_thread` puis `delivered`, et faux sur erreur (le message redevient brouillon : le côté sûr).
       `restore` l'appelle à la place de `contains_uuid`.
+    - **Amendement (pré-vol J7, C4)** : `ChatProtocol` de J7a a déjà la variante `Acp`. Les deux `match` l'écrivent
+      en bras explicites, **sans joker** : `ChatProtocol::Acp => Ok(Vec::new())` dans `provider_history` (ACP n'a pas
+      d'historique chez le fournisseur en J7) et `ChatProtocol::Acp => false` dans `was_delivered` (la ligne revient
+      au brouillon : le côté sûr). J7e n'a donc pas à toucher ces `match`.
   - **App `rows.rs`** : un `edit` dont `patch` n'est pas vide est passé à `DiffFile::parse_with` puis rendu par `Diff`
     en mode unifié, sans barre d'outils (numéros de ligne vrais) ; sinon le diff de J7a.
   - `METHODS` gagne les notifications et `thread/read`.
@@ -820,19 +828,25 @@ tests sans `sleep`, `ChatTiming`. S'y ajoutent, mot pour mot de la spec pour ce 
       `Deny { message }` → `decline` (puis, si `message` n'est pas vide, un `turn/steer` avec ce texte, composé par
       Nyris), `Cancel` → `cancel`, `Questions(a)` → la carte de réponses, dans l'ordre des identifiants gardés ;
       réponse, puis `cards::close` ;
+    - **Amendement (pré-vol J7, C2)** : le texte du `Deny { message }` est celui de l'utilisateur, tapé dans la
+      carte : `composed` faux, quelle que soit l'amorce que Nyris y ajoute (cela remplace « composé par Nyris »
+      ci-dessus). `turn/steer` ne porte pas de politique ;
     - `serverRequest/resolved` d'une carte ouverte → `cards::close(…, CARD_STATE_EXPIRED, "")` ;
     - les refus provisoires et leurs avis « Cartes de permission : J7b » sont retirés, sauf l'élicitation ;
     - l'interruption répond déjà `Cancel` à chaque carte, par `Chats::interrupt` de J7b.
   - **W2** : capacité `queue` vraie ; `end_turn` appelle la fonction de fin de tour de la file de J7b.
   - **W3** :
     - `Chats::set_options` sur un chat Codex écrit la ligne et `Chat` sans appeler `claude::options::apply` ;
+      **Amendement (pré-vol J7, C3)** : l'adaptateur Codex gagne le bras `ChatCmd::SetOptions { reply, .. }` (variante
+      de J7b, tâche 3), qui répond `Ok(Applied::default())` : les options partent au `turn/start` suivant ;
     - `pending_permission` suit la règle de J7b ;
     - sonde `collaborationMode/list` → capacité `plan_mode` ;
     - `turn_params` ajoute à chaque tour `collaborationMode { mode: "plan" | "default", settings: { model,
       reasoning_effort, developer_instructions: null } }`, toujours rempli ;
     - à la fin d'un tour en mode Plan, l'élément `plan` → `PlanApproval { markdown, continue_as }` ;
-      `ApprovePlan` → `plan_mode` faux, niveau `continue_as`, puis un envoi composé par Nyris, porteur d'un geste
-      (le clic) : « Implement the plan. » (**non vérifié**, à figer sur une capture) ; `KeepPlanning { message }` →
+      `ApprovePlan` → `plan_mode` faux, niveau `continue_as`, puis un envoi composé par Nyris, **`gesture` faux**
+      (**Amendement (pré-vol J7, C2)** : un clic n'est pas un « envoi tapé » de la spec §5.9 ; ce tour part au niveau
+      Défaut même en accès complet) : « Implement the plan. » (**non vérifié**, à figer sur une capture) ; `KeepPlanning { message }` →
       envoi de `message` en mode Plan.
   - **W4** : `plan_steps` → `PlanSteps` (élément `plan:<turn>`) à la place du `ToolItem` `Plan` ; `diff_stats` →
     `TurnSummary` à la place de l'avis.
