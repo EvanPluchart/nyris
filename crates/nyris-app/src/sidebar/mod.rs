@@ -13,6 +13,7 @@ pub mod card;
 pub mod clone;
 pub mod delete;
 pub mod details;
+pub mod drag;
 pub mod empty;
 pub mod external;
 pub mod filters;

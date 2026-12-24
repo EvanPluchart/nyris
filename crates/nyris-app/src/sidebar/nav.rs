@@ -23,6 +23,8 @@ actions!(
         ToggleCollapse,
         OpenMenu,
         DeleteSelected,
+        MoveUp,
+        MoveDown,
     ]
 );
 

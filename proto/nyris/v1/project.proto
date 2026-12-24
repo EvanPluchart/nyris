@@ -190,6 +190,13 @@ message FolderScan {
   bool timed_out = 6;
 }
 
+// Rangs posés d'un coup (J3d, glisser-déposer et Alt-↑/↓) : `kind` `workspace` (`manual_order`), `project`
+// (`group_rank`) ou `group` (`rank`). Une transaction : un genre inconnu ou une valeur non finie
+// (`invalid_argument`), un identifiant absent (`unknown_workspace`, `unknown_project`, `unknown_group`) et
+// rien n'est écrit. Réponse `Ok`.
+message Rank { string kind = 1; string id = 2; double value = 3; }
+message RankUpdate { repeated Rank ranks = 1; }
+
 message Created { string id = 1; bool already_known = 2; }
 // Diffusé à chaque changement des projets (aux connexions `project.v1`) : relire `ProjectList`.
 message ProjectsChanged { uint64 revision = 1; }

@@ -674,6 +674,7 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::ProjectSettingsSet(_)
                 | Method::HookTrust(_)
                 | Method::SetupRun(_)
+                | Method::RankUpdate(_)
         )
     )
 }
@@ -839,6 +840,7 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ProjectSettingsSet(r)) => op(config::settings_set(&state.op_ctx(), r).await),
         Some(Method::HookTrust(r)) => op(trust::approve(&state.op_ctx(), r).await),
         Some(Method::SetupRun(r)) => op(runner::setup_run(&state.op_ctx(), r).await),
+        Some(Method::RankUpdate(r)) => ok(mutate::rank_update(&state.projects, r)),
         Some(Method::ScanFolder(r)) => scan::scan_folder(&state.op_ctx(), r)
             .await
             .map_or_else(Error, response::Result::FolderScan),
@@ -1253,6 +1255,42 @@ mod tests {
         }
         assert!(state.projects.db().projects().unwrap().is_empty());
         assert!(state.projects.db().groups().unwrap().is_empty());
+    }
+
+    /// `RankUpdate` dans `mutates()` (C11) : arrêt commencé, refusé en `db`, aucun rang posé.
+    #[tokio::test]
+    async fn rank_update_refused_during_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let project = uuid::Uuid::now_v7().to_string();
+        state
+            .projects
+            .db()
+            .project_upsert(&crate::db::ProjectRow {
+                id: project.clone(),
+                name: "P".into(),
+                kind: "git".into(),
+                badge_color: "#8b5cf6".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let method = Method::RankUpdate(v1::RankUpdate {
+            ranks: vec![v1::Rank {
+                kind: "project".into(),
+                id: project.clone(),
+                value: 5.,
+            }],
+        });
+        assert!(mutates(Some(&method)));
+        state.writes.close().await;
+        let (request, mut rx) = request_of(&state, method).await;
+        request.await;
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::Error(e) => assert_eq!(e.code, "db"),
+            other => panic!("refus attendu : {other:?}"),
+        }
+        let rows = state.projects.db().projects().unwrap();
+        assert_eq!(rows[0].group_rank, None);
     }
 
     /// `ScanFolder` de `root`, en groupe.

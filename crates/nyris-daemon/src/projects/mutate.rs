@@ -353,6 +353,69 @@ pub(crate) fn workspace_update(
     Ok(())
 }
 
+/// Rangs posés d'un coup (glisser-déposer, Alt-↑/↓) : tout ou rien, un seul `ProjectsChanged`.
+pub(crate) fn rank_update(projects: &Projects, req: v1::RankUpdate) -> Result<(), v1::Error> {
+    for r in &req.ranks {
+        if !matches!(r.kind.as_str(), "workspace" | "project" | "group") {
+            return Err(err(
+                "invalid_argument",
+                format!("unknown rank kind {:?}", r.kind),
+            ));
+        }
+        if !r.value.is_finite() {
+            return Err(err(
+                "invalid_argument",
+                format!("rank of {} is not finite", r.id),
+            ));
+        }
+    }
+    write(projects, |db| {
+        let (mut spaces, mut list, mut groups) = (Vec::new(), db.projects()?, db.groups()?);
+        // Tout vérifié avant la première écriture.
+        for r in &req.ranks {
+            let found = match r.kind.as_str() {
+                "workspace" => match db.workspace(&r.id)? {
+                    Some(w) => {
+                        spaces.push((w, r.value));
+                        true
+                    }
+                    None => return Ok(Err(unknown_workspace(&r.id))),
+                },
+                "project" => list.iter().any(|p| p.id == r.id),
+                _ => groups.iter().any(|g| g.id == r.id),
+            };
+            if !found {
+                let code = format!("unknown_{}", r.kind);
+                return Ok(Err(err(&code, format!("unknown {} {}", r.kind, r.id))));
+            }
+        }
+        let now = now_ms();
+        for (mut w, value) in spaces {
+            w.manual_order = Some(value);
+            db.workspace_upsert(&w)?;
+        }
+        for r in &req.ranks {
+            if let Some(p) = list
+                .iter_mut()
+                .find(|p| r.kind == "project" && p.id == r.id)
+            {
+                (p.group_rank, p.updated_at) = (Some(r.value), now);
+                db.project_upsert(p)?;
+            }
+            if let Some(g) = groups
+                .iter_mut()
+                .find(|g| r.kind == "group" && g.id == r.id)
+            {
+                (g.rank, g.updated_at) = (Some(r.value), now);
+                db.group_upsert(g)?;
+            }
+        }
+        Ok(Ok(()))
+    })?;
+    projects.changed();
+    Ok(())
+}
+
 fn unknown_workspace(id: &str) -> v1::Error {
     err("unknown_workspace", format!("unknown workspace {id}"))
 }
@@ -968,5 +1031,95 @@ mod tests {
             assert_eq!(got, "invalid_argument", "{kind}, disparu : {gone}");
             assert!(ws(&p, &root).is_some());
         }
+    }
+
+    fn rank(kind: &str, id: &str, value: f64) -> v1::Rank {
+        v1::Rank {
+            kind: kind.into(),
+            id: id.into(),
+            value,
+        }
+    }
+
+    /// Un identifiant inconnu au milieu : `unknown_workspace`, et aucun rang posé, pas même ceux
+    /// d'avant lui.
+    #[test]
+    fn rank_update_is_all_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = projects_in(dir.path());
+        let (project, checkout) = seed_project(&p);
+        let a = seed_ws(&p, Some(&checkout), None, "worktree");
+        let g = new_group(&p, "g", None).unwrap();
+        let mut events = p.events();
+        let ranks = vec![
+            rank("workspace", &a, 5000.),
+            rank("project", &project, 7.),
+            rank("workspace", "nope", 1.),
+            rank("group", &g, 3.),
+        ];
+        let got = rank_update(&p, v1::RankUpdate { ranks });
+        assert_eq!(code(got), "unknown_workspace");
+        assert_eq!(ws(&p, &a).unwrap().manual_order, None);
+        assert_eq!(self::project(&p, &project).group_rank, None);
+        assert_eq!(group(&p, &g).rank, None);
+        assert_eq!(changes(&mut events), 0);
+        for (kind, code_) in [("project", "unknown_project"), ("group", "unknown_group")] {
+            let ranks = vec![rank(kind, "nope", 1.)];
+            assert_eq!(code(rank_update(&p, v1::RankUpdate { ranks })), code_);
+        }
+        let ranks = vec![rank("carte", &a, 1.)];
+        assert_eq!(
+            code(rank_update(&p, v1::RankUpdate { ranks })),
+            "invalid_argument"
+        );
+        let ranks = vec![
+            rank("workspace", &a, 5000.),
+            rank("project", &project, 7.),
+            rank("group", &g, 3.),
+        ];
+        rank_update(&p, v1::RankUpdate { ranks }).unwrap();
+        assert_eq!(ws(&p, &a).unwrap().manual_order, Some(5000.));
+        assert_eq!(self::project(&p, &project).group_rank, Some(7.));
+        assert_eq!(group(&p, &g).rank, Some(3.));
+    }
+
+    #[test]
+    fn rank_update_rejects_nan() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = projects_in(dir.path());
+        let (_, checkout) = seed_project(&p);
+        let a = seed_ws(&p, Some(&checkout), None, "worktree");
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let ranks = vec![rank("workspace", &a, v)];
+            assert_eq!(
+                code(rank_update(&p, v1::RankUpdate { ranks })),
+                "invalid_argument"
+            );
+        }
+        assert_eq!(ws(&p, &a).unwrap().manual_order, None);
+    }
+
+    /// Trois rangs : un seul `ProjectsChanged`, abonné avant l'appel.
+    #[test]
+    fn rank_update_sends_one_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = projects_in(dir.path());
+        let (_, checkout) = seed_project(&p);
+        let ids: Vec<String> = (0..3)
+            .map(|_| seed_ws(&p, Some(&checkout), None, "worktree"))
+            .collect();
+        let mut events = p.events();
+        let ranks = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| rank("workspace", id, 3000. - i as f64 * 1000.))
+            .collect();
+        rank_update(&p, v1::RankUpdate { ranks }).unwrap();
+        assert!(matches!(
+            events.try_recv().map(|e| e.kind),
+            Ok(Some(v1::event::Kind::ProjectsChanged(_)))
+        ));
+        assert!(events.try_recv().is_err(), "un seul changement");
+        assert_eq!(ws(&p, &ids[2]).unwrap().manual_order, Some(1000.));
     }
 }

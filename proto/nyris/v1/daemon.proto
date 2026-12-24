@@ -99,6 +99,7 @@ message Request {
     HookTrust hook_trust = 43;
     SetupRun setup_run = 44;
     ScanFolder scan_folder = 45;
+    RankUpdate rank_update = 46;
   }
 }
 message GetStatus {}

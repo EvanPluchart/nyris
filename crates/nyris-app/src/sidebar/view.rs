@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use std::path::{MAIN_SEPARATOR, Path};
 
 use gpui::{
-    Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight,
-    KeyDownEvent, MouseButton, Role, ScrollHandle, SharedString, Stateful, Subscription, Window,
-    anchored, deferred, div, img, prelude::*, px, svg,
+    Anchor, AnyElement, App, Context, Div, DragMoveEvent, Entity, EventEmitter, FocusHandle,
+    FontWeight, KeyDownEvent, MouseButton, Pixels, Point, Role, ScrollHandle, SharedString,
+    Stateful, Subscription, Window, anchored, deferred, div, img, point, prelude::*, px, svg,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -23,14 +23,16 @@ use gpui_kit::component::{
 use nyris_protocol::v1;
 
 use super::card::{self, CARD_HEIGHT, COMPACT_HEIGHT, Dot, HEADER_HEIGHT, Mark};
+use super::drag::{self, Dragged, DropEffect, Ghost, Zone};
 use super::empty::empty_state;
 use super::icon;
 use super::lineage::{self, fold_key};
 use super::menu::{self, MenuItem};
 use super::model::{ProjectsModel, ProjectsStatus};
 use super::nav::{
-    self, CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, Move, OpenMenu, SelectFirst,
-    SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, Side, ToggleCollapse,
+    self, CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, Move, MoveDown, MoveUp,
+    OpenMenu, SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, Side,
+    ToggleCollapse,
 };
 use super::options::{self, Opt};
 use super::pending::{self, PendingAction};
@@ -57,6 +59,8 @@ pub enum SidebarEvent {
     IgnoreSetup(String),
     /// Suppr (⌫ sous macOS) sur la carte de l'espace : un dialogue suit toujours (C11).
     Delete(String),
+    /// Ligne lâchée sur une autre, ou Alt-↑/↓ (J3d) : l'effet à envoyer au démon.
+    Drop(DropEffect),
 }
 
 /// Menu contextuel ouvert sur la ligne `key` : ses entrées, un focus par entrée.
@@ -94,6 +98,8 @@ pub struct SidebarView {
     last: Plan,
     /// Défilement de la liste, une ligne du plan par enfant.
     scroll: ScrollHandle,
+    /// Ligne et zone visées par le glisser en cours, quand le dépôt y ferait quelque chose.
+    drop_hint: Option<(usize, Zone)>,
     agents_open: bool,
     menu: Option<Menu>,
     editing: Option<Editing>,
@@ -127,6 +133,8 @@ struct Paint<'a> {
     /// Démon injoignable : lignes estompées.
     offline: bool,
     marks: &'a HashMap<String, Mark>,
+    /// Ligne visée par le glisser en cours (clé) et sa zone.
+    hint: Option<(String, Zone)>,
 }
 
 impl SidebarView {
@@ -166,6 +174,7 @@ impl SidebarView {
             selected: None,
             last: Plan::default(),
             scroll: ScrollHandle::new(),
+            drop_hint: None,
             agents_open: false,
             menu: None,
             editing: None,
@@ -358,6 +367,79 @@ impl SidebarView {
             }
             m.update_doc(cx, |d| d.set(field, Some(set)));
         });
+    }
+
+    /// Effet de `dragged` lâché sur la ligne `row` dans `zone` (`drag::resolve`).
+    fn resolve(&self, dragged: &Dragged, row: usize, zone: Zone, cx: &App) -> Option<DropEffect> {
+        let plan = self.plan(cx);
+        let m = self.model.read(cx);
+        let snap = m.snapshot()?;
+        drag::resolve(&plan, snap, &m.state(), dragged, row, zone, drag::now())
+    }
+
+    /// Alt-↑/↓ : la ligne sélectionnée monte ou descend d'un rang parmi ses frères.
+    fn shift(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mine(window, cx) {
+            return;
+        }
+        let plan = self.plan(cx);
+        let m = self.model.read(cx);
+        let effect = self
+            .selected
+            .as_deref()
+            .and_then(|k| nav::index(&plan, k))
+            .zip(m.snapshot())
+            .and_then(|(i, snap)| drag::step(&plan, snap, &m.state(), i, delta, drag::now()));
+        if let Some(effect) = effect {
+            cx.emit(SidebarEvent::Drop(effect));
+        }
+    }
+
+    /// Ligne sous `pos` (bornes de la liste, défilement compris) et sa zone.
+    fn under(&self, pos: Point<Pixels>, rows: usize) -> Option<(usize, Zone)> {
+        let offset = self.scroll.offset();
+        (0..rows).find_map(|i| {
+            let mut b = self.scroll.bounds_for_item(i)?;
+            b.origin += offset;
+            let y = (pos.y - b.top()).as_f32();
+            b.contains(&pos)
+                .then(|| (i, drag::zone(y, b.size.height.as_f32())))
+        })
+    }
+
+    /// Glisser au-dessus de la liste : défilement près des bords, indice posé sur la ligne visée
+    /// si le dépôt y ferait quelque chose.
+    fn drag_move(&mut self, e: &DragMoveEvent<Dragged>, cx: &mut Context<Self>) {
+        let (pos, list) = (e.event.position, e.bounds);
+        let mut hint = None;
+        if list.contains(&pos) {
+            // Visée d'après les lignes peintes, avant de faire défiler.
+            let dragged = e.drag(cx).clone();
+            hint = self
+                .under(pos, self.plan(cx).rows.len())
+                .filter(|&(i, z)| self.resolve(&dragged, i, z, cx).is_some());
+            let dy = drag::autoscroll((pos.y - list.top()).as_f32(), list.size.height.as_f32());
+            let (o, max) = (self.scroll.offset(), self.scroll.max_offset());
+            let y = (o.y - px(dy)).clamp(-max.y, px(0.));
+            if y != o.y {
+                self.scroll.set_offset(point(o.x, y));
+                cx.notify();
+            }
+        }
+        if hint != self.drop_hint {
+            self.drop_hint = hint;
+            cx.notify();
+        }
+    }
+
+    /// Dépôt : l'effet de la ligne visée, s'il y en a un.
+    fn drop(&mut self, dragged: &Dragged, cx: &mut Context<Self>) {
+        if let Some((i, z)) = self.drop_hint.take()
+            && let Some(effect) = self.resolve(dragged, i, z, cx)
+        {
+            cx.emit(SidebarEvent::Drop(effect));
+        }
+        cx.notify();
     }
 
     /// Ouvre le menu de la ligne `key` (carte, en-tête de projet ou de groupe, ligne en attente,
@@ -955,6 +1037,7 @@ impl SidebarView {
         let ring = p.ring == Some(key.as_str());
         let active = p.active == key;
         let selected = self.selected.as_deref() == Some(key.as_str());
+        let hint = p.hint.as_ref().filter(|(k, _)| *k == key).map(|(_, z)| *z);
         div()
             .id(SharedString::from(key.clone()))
             .role(Role::TreeItem)
@@ -974,9 +1057,21 @@ impl SidebarView {
             .gap_1p5()
             .text_sm()
             .border_1()
-            .border_color(if ring { theme.ring } else { theme.transparent })
+            .border_color(if ring || hint == Some(Zone::Nest) {
+                theme.ring
+            } else {
+                theme.transparent
+            })
             .when(active, |row| row.bg(theme.sidebar_accent))
             .when(p.offline, |row| row.opacity(0.5))
+            // Ligne d'insertion de 2 px au-dessus ou au-dessous.
+            .when_some(hint.filter(|z| *z != Zone::Nest), |row, z| {
+                let line = div().absolute().left_0().right_0().h(px(2.)).bg(theme.ring);
+                row.relative().child(match z {
+                    Zone::Before => line.top_0(),
+                    _ => line.bottom_0(),
+                })
+            })
     }
 
     fn row(&self, plan: &Plan, i: usize, p: &Paint, cx: &Context<Self>) -> Option<AnyElement> {
@@ -1029,7 +1124,13 @@ impl SidebarView {
                     HeaderKind::Pinned | HeaderKind::All => None,
                 };
                 let (target, menu_key) = (key.clone(), key.clone());
+                let ghost = label.clone();
                 self.base(key.clone(), read, HEADER_HEIGHT, *depth, p, cx)
+                    .when_some(Dragged::of(row), |h, dragged| {
+                        h.on_drag(dragged, move |_, _, _, cx| {
+                            cx.new(|_| Ghost(ghost.clone().into()))
+                        })
+                    })
                     .aria_expanded(!collapsed)
                     .cursor_pointer()
                     .child(chevron(*collapsed, theme))
@@ -1320,11 +1421,15 @@ impl SidebarView {
             .when_some(compact_tip, |c, tip| {
                 c.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
-            // En édition, un clic dans le champ ne doit pas activer l'espace.
+            // En édition, un clic dans le champ ne doit pas activer l'espace, ni la carte glisser.
             .when(!is_editing, |c| {
+                let (dragged, ghost) = (Dragged::Workspace(ws.id.clone()), label(ws));
                 c.on_click(
                     cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Activate(id.clone()))),
                 )
+                .on_drag(dragged, move |_, _, _, cx| {
+                    cx.new(|_| Ghost(ghost.clone().into()))
+                })
             })
             .on_mouse_down(
                 MouseButton::Right,
@@ -1397,6 +1502,11 @@ impl Render for SidebarView {
                     light,
                     offline: status == ProjectsStatus::Offline,
                     marks: &self.marks,
+                    // Indice d'un glisser lâché hors de la liste : plus rien à montrer.
+                    hint: self
+                        .drop_hint
+                        .filter(|_| cx.has_active_drag())
+                        .and_then(|(i, z)| Some((plan.rows.get(i)?.key(), z))),
                 };
                 (0..plan.rows.len())
                     .map(|i| {
@@ -1540,6 +1650,12 @@ impl Render for SidebarView {
                                     cx.emit(SidebarEvent::Delete(id.to_owned()))
                                 }
                             }))
+                            .on_action(cx.listener(|v, _: &MoveUp, w, cx| v.shift(-1, w, cx)))
+                            .on_action(cx.listener(|v, _: &MoveDown, w, cx| v.shift(1, w, cx)))
+                            .on_drag_move(cx.listener(|v, e: &DragMoveEvent<Dragged>, _, cx| {
+                                v.drag_move(e, cx)
+                            }))
+                            .on_drop(cx.listener(|v, d: &Dragged, _, cx| v.drop(d, cx)))
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
@@ -1855,6 +1971,8 @@ mod tests {
         cx: &'a mut VisualTestContext,
         /// `Activate` reçus.
         activated: Rc<RefCell<Vec<String>>>,
+        /// `Drop` reçus.
+        dropped: Rc<RefCell<Vec<DropEffect>>>,
     }
 
     impl S<'_> {
@@ -1926,6 +2044,24 @@ mod tests {
         fn collapsed(&mut self) -> std::collections::BTreeSet<String> {
             self.model.read_with(self.cx, |m, _| m.state().collapsed)
         }
+
+        /// Glisser à la souris du centre de la ligne `from` jusqu'à `to`, bouton gauche tenu : un
+        /// premier mouvement passe le seuil (le glisser part), le second vise, puis on lâche.
+        fn drag(&mut self, from: &str, to: Point<Pixels>) {
+            let start = self
+                .bounds(from)
+                .unwrap_or_else(|| panic!("{from} absent"))
+                .center();
+            let none = Modifiers::none();
+            self.cx.simulate_mouse_down(start, MouseButton::Left, none);
+            let past = start + point(px(0.), px(4.));
+            self.cx.simulate_mouse_move(past, MouseButton::Left, none);
+            self.frame();
+            self.cx.simulate_mouse_move(to, MouseButton::Left, none);
+            self.frame();
+            self.cx.simulate_mouse_up(to, MouseButton::Left, none);
+            self.frame();
+        }
     }
 
     /// Barre seule dans une fenêtre, sans démon ; instantané de la tâche 2.
@@ -1940,12 +2076,13 @@ mod tests {
         let m = model.clone();
         let (view, cx) = cx.add_window_view(|window, cx| SidebarView::new(m, window, cx));
         let activated = Rc::new(RefCell::new(Vec::new()));
-        let seen = activated.clone();
+        let dropped = Rc::new(RefCell::new(Vec::new()));
+        let (seen, drops) = (activated.clone(), dropped.clone());
         cx.update(|_, cx| {
-            cx.subscribe(&view, move |_, e: &SidebarEvent, _| {
-                if let SidebarEvent::Activate(id) = e {
-                    seen.borrow_mut().push(id.clone());
-                }
+            cx.subscribe(&view, move |_, e: &SidebarEvent, _| match e {
+                SidebarEvent::Activate(id) => seen.borrow_mut().push(id.clone()),
+                SidebarEvent::Drop(effect) => drops.borrow_mut().push(effect.clone()),
+                _ => {}
             })
             .detach()
         });
@@ -1954,10 +2091,156 @@ mod tests {
             model,
             cx,
             activated,
+            dropped,
         };
         s.model.update(s.cx, |m, cx| m.set_snapshot(fixture(), cx));
         s.frame();
         s
+    }
+
+    /// Carte `w10` lâchée 3 px sous le haut de `w2` : `w10` passe avant `w2` (rang au-dessus du
+    /// sien), sans activer d'espace.
+    #[gpui::test]
+    fn drag_card_between_cards_emits_ranks(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        s.frame();
+        let w2 = s.bounds("ws:w2").unwrap();
+        s.drag("ws:w10", point(w2.center().x, w2.top() + px(3.)));
+        let dropped = s.dropped.borrow().clone();
+        let [DropEffect::Ranks { ranks, switch }] = &dropped[..] else {
+            panic!("un dépôt attendu : {dropped:?}");
+        };
+        assert_eq!(*switch, None, "tri déjà manuel");
+        assert_eq!(ranks.len(), 1, "{ranks:?}");
+        assert_eq!(
+            (ranks[0].kind.as_str(), ranks[0].id.as_str()),
+            ("workspace", "w10")
+        );
+        assert!(ranks[0].value > 1000., "au-dessus de w2 (1000)");
+        assert!(s.activated.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn drag_card_onto_pinned_header_emits_pin(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        s.frame();
+        let pinned = s.bounds("pinned").unwrap().center();
+        s.drag("ws:w2", pinned);
+        assert_eq!(*s.dropped.borrow(), [DropEffect::Pin("w2".into())]);
+    }
+
+    /// Lâchée sur elle-même : ni dépôt, ni activation, ni indice resté peint.
+    #[gpui::test]
+    fn drag_onto_self_emits_nothing(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        s.frame();
+        let w2 = s.bounds("ws:w2").unwrap();
+        s.drag("ws:w2", point(w2.center().x, w2.top() + px(2.)));
+        assert!(s.dropped.borrow().is_empty());
+        assert!(s.activated.borrow().is_empty());
+        assert_eq!(s.view.read_with(s.cx, |v, _| v.drop_hint), None);
+    }
+
+    /// Fenêtre plus courte que la liste (C20) : un glisser au bas de la liste la fait défiler.
+    #[gpui::test]
+    fn drag_near_bottom_scrolls(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_resize(gpui::size(px(320.), px(400.)));
+        s.frame();
+        let list = s.cx.debug_bounds("sidebar-list").unwrap();
+        let offset = |s: &mut S| s.view.read_with(s.cx, |v, _| v.scroll.offset().y);
+        assert_eq!(offset(&mut s), px(0.));
+        // Une carte peinte dans la partie visible (C20).
+        let start = s.bounds("ws:feat-a").unwrap().center();
+        assert!(start.y < list.bottom());
+        let none = Modifiers::none();
+        s.cx.simulate_mouse_down(start, MouseButton::Left, none);
+        s.cx.simulate_mouse_move(start + point(px(0.), px(4.)), MouseButton::Left, none);
+        s.frame();
+        let bottom = point(list.center().x, list.bottom() - px(2.));
+        s.cx.simulate_mouse_move(bottom, MouseButton::Left, none);
+        s.frame();
+        assert!(offset(&mut s) < px(0.), "défilé vers le bas");
+        for _ in 0..3 {
+            s.cx.simulate_mouse_move(bottom, MouseButton::Left, none);
+            s.frame();
+        }
+        // Défilée, la ligne visée est celle peinte sous la souris.
+        let target = s.bounds("ws:gitlab-mr").unwrap();
+        let aim = point(target.center().x, target.top() + px(3.));
+        s.cx.simulate_mouse_move(aim, MouseButton::Left, none);
+        s.frame();
+        let plan = s.view.read_with(s.cx, |v, cx| v.plan(cx));
+        let want = nav::index(&plan, "ws:gitlab-mr").map(|i| (i, Zone::Before));
+        assert!(offset(&mut s) < px(-30.));
+        assert_eq!(s.view.read_with(s.cx, |v, _| v.drop_hint), want);
+        s.cx.simulate_mouse_up(aim, MouseButton::Left, none);
+        s.frame();
+    }
+
+    /// Alt-↓ sur `w2` sélectionnée : un dépôt de rangs (elle passe sous `w10`).
+    #[gpui::test]
+    fn alt_down_emits_ranks(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.focus_list();
+        s.view
+            .update(s.cx, |v, _| v.selected = Some("ws:w2".into()));
+        s.keys("alt-down");
+        let dropped = s.dropped.borrow().clone();
+        let [DropEffect::Ranks { ranks, .. }] = &dropped[..] else {
+            panic!("un dépôt attendu : {dropped:?}");
+        };
+        let ids: Vec<&str> = ranks.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["w10", "w2", "gone", "orca", "Zeta"]);
+        // Premier de ses frères : Alt-↑ ne fait rien ; sur `w10`, il la remonte.
+        s.keys("alt-up");
+        assert_eq!(s.dropped.borrow().len(), 1, "au bord");
+        s.view
+            .update(s.cx, |v, _| v.selected = Some("ws:w10".into()));
+        s.keys("alt-up");
+        assert_eq!(s.dropped.borrow().len(), 2, "Alt-↑");
+    }
+
+    /// Review Focus 5 (C14) : Alt-↑/↓ dans le champ de renommage et dans le menu ne font rien ;
+    /// le champ garde son texte et sa sélection (tout), le menu reste ouvert.
+    #[gpui::test]
+    fn alt_arrows_inert_in_rename_and_menu(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.focus_list();
+        let ws = fixture()
+            .workspaces
+            .into_iter()
+            .find(|w| w.id == "w2")
+            .unwrap();
+        s.view.update_in(s.cx, |v, window, cx| {
+            assert!(v.start_rename(&ws, window, cx))
+        });
+        s.frame();
+        s.keys("alt-up alt-down");
+        assert!(s.dropped.borrow().is_empty());
+        let text = |s: &mut S| s.view.read_with(s.cx, |v, cx| v.editing_text(cx));
+        assert_eq!(
+            text(&mut s).as_deref(),
+            Some("w2"),
+            "champ ouvert, texte gardé"
+        );
+        s.cx.simulate_input("z");
+        s.frame();
+        assert_eq!(
+            text(&mut s).as_deref(),
+            Some("z"),
+            "tout encore sélectionné"
+        );
+        s.keys("escape");
+        assert_eq!(s.selected().as_deref(), Some("ws:w2"));
+        s.keys("shift-f10");
+        assert!(s.cx.debug_bounds("sidebar-menu").is_some());
+        s.keys("alt-down alt-up");
+        assert!(s.dropped.borrow().is_empty());
+        assert!(s.cx.debug_bounds("sidebar-menu").is_some(), "menu ouvert");
     }
 
     /// Lecteur d'écran : arbre « Projets », cartes et en-têtes nommés, niveaux, état replié, ligne

@@ -48,7 +48,8 @@ use crate::sidebar::plan::{Plan, Row};
 use crate::sidebar::state::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, clamp_width};
 use crate::sidebar::view::{SidebarEvent, SidebarView};
 use crate::sidebar::{
-    add, clone, delete, import, menu, new_workspace, pending, project_settings, setup_invite, trust,
+    add, clone, delete, drag, import, menu, new_workspace, pending, project_settings, setup_invite,
+    trust,
 };
 use crate::terminal::view::offline_hint;
 use crate::workspace::{Emptied, SpaceGone, Workspace};
@@ -246,6 +247,7 @@ impl Shell {
                 SidebarEvent::ReviewSetup(id) => setup_invite::review(shell, id, window, cx),
                 SidebarEvent::IgnoreSetup(id) => setup_invite::ignore(shell, id, cx),
                 SidebarEvent::Delete(id) => delete::delete_workspace(shell, id, true, window, cx),
+                SidebarEvent::Drop(e) => drag::apply(shell, e, cx),
             },
         );
         let lost = cx.on_focus_lost(window, Self::focus_lost);
@@ -3255,6 +3257,46 @@ pub(crate) mod tests {
         frame(cx);
         assert_eq!(focused_region(&shell, cx), Some(Region::Sidebar));
     }
+
+    /// « Tri passé en manuel » : clé posée, toast présent à 7,9 s, fermé à 8,1 s (C13 ; compté
+    /// parti à la fin de sa sortie animée).
+    #[gpui::test]
+    fn manual_sort_toast_lasts_eight_seconds(cx: &mut TestAppContext) {
+        use crate::sidebar::drag::{self, Switch};
+        use crate::sidebar::state::SortBy;
+        let (shell, cx) = setup(cx, "[]");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        cx.update(|_, cx| drag::to_manual(&projects, Switch::Sort(SortBy::Name), cx));
+        frame(cx);
+        let sort = |cx: &mut VisualTestContext| projects.read_with(cx, |m, _| m.state().sort_by);
+        assert_eq!(sort(cx), SortBy::Manual);
+        let count =
+            |cx: &mut VisualTestContext| cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(count(cx), 1);
+        cx.executor().advance_clock(Duration::from_millis(7900));
+        frame(cx);
+        assert_eq!(count(cx), 1, "à 7,9 s");
+        assert!(cx.debug_bounds("sidebar-sort-back").is_some());
+        // 8,1 s, puis la sortie animée de gpui-kit (200 ms).
+        cx.executor()
+            .advance_clock(Duration::from_millis(200 + 250));
+        frame(cx);
+        assert_eq!(count(cx), 0, "à 8,1 s");
+        // Un second toast n'est pas retiré par le minuteur du premier.
+        cx.update(|_, cx| drag::to_manual(&projects, Switch::Sort(SortBy::Name), cx));
+        frame(cx);
+        cx.executor().advance_clock(Duration::from_millis(4000));
+        cx.update(|_, cx| drag::to_manual(&projects, Switch::Sort(SortBy::Name), cx));
+        frame(cx);
+        cx.executor()
+            .advance_clock(Duration::from_millis(4100 + 250));
+        frame(cx);
+        assert_eq!(count(cx), 1, "le second reste");
+        let back = cx.debug_bounds("sidebar-sort-back").unwrap().center();
+        cx.simulate_click(back, gpui::Modifiers::none());
+        frame(cx);
+        assert_eq!(sort(cx), SortBy::Name, "Revenir à Nom");
+    }
 }
 
 #[cfg(test)]
@@ -3738,5 +3780,67 @@ mod daemon_tests {
     #[gpui::test]
     fn launch_pane_leaves_focus_to_sidebar(cx: &mut TestAppContext) {
         launch_race(cx, true);
+    }
+
+    /// Démon réel, tri « Récent » : un dépôt pose ses rangs et passe le tri en manuel ; « Revenir à
+    /// Récent » remet seulement la clé, les rangs restent.
+    #[gpui::test]
+    fn drop_switches_sort_and_offers_undo(cx: &mut TestAppContext) {
+        use crate::sidebar::drag::{self, DropEffect, Switch};
+        use crate::sidebar::state::SortBy;
+        use crate::test_support::{git_repo, wait};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let Some((mut h, shell, project)) = with_project(cx, dir.path(), &repo, false) else {
+            return;
+        };
+        let projects = shell.read_with(h.cx, |s, _| s.projects.clone());
+        projects.update(h.cx, |m, cx| {
+            m.update_doc(cx, |d| d.set("sortBy", Some(SortBy::Recent)))
+        });
+        let id = snapshot(&mut h, &shell)
+            .unwrap()
+            .workspaces
+            .iter()
+            .find(|w| w.project_id == project)
+            .unwrap()
+            .id
+            .clone();
+        let effect = DropEffect::Ranks {
+            ranks: vec![v1::Rank {
+                kind: "workspace".into(),
+                id: id.clone(),
+                value: 5000.,
+            }],
+            switch: Some(Switch::Sort(SortBy::Recent)),
+        };
+        shell.update(h.cx, |s, cx| drag::apply(s, &effect, cx));
+        let rank = |h: &mut crate::test_support::Harness| {
+            snapshot(h, &shell)
+                .and_then(|s| s.workspaces.into_iter().find(|w| w.id == id))
+                .and_then(|w| w.manual_order)
+        };
+        let sort = |h: &mut crate::test_support::Harness| {
+            projects.read_with(h.cx, |m, _| m.state().sort_by)
+        };
+        wait(&mut h, "rang posé, tri manuel", |h| {
+            rank(h) == Some(5000.) && sort(h) == SortBy::Manual
+        });
+        wait(&mut h, "« Revenir à Récent »", |h| {
+            h.cx.debug_bounds("sidebar-sort-back").is_some()
+        });
+        // Entrée animée du toast finie (400 ms d'horloge de test).
+        h.cx.executor().advance_clock(Duration::from_millis(500));
+        crate::test_support::frame(h.cx);
+        let back = h.cx.debug_bounds("sidebar-sort-back").unwrap().center();
+        h.cx.simulate_click(back, gpui::Modifiers::none());
+        wait(&mut h, "tri remis", |h| sort(h) == SortBy::Recent);
+        assert_eq!(rank(&mut h), Some(5000.), "rangs gardés");
+        h.cx.executor().advance_clock(Duration::from_millis(250));
+        crate::test_support::frame(h.cx);
+        assert!(
+            h.cx.debug_bounds("sidebar-sort-back").is_none(),
+            "toast fermé"
+        );
     }
 }

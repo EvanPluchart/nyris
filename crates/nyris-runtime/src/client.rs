@@ -554,6 +554,12 @@ impl Connection {
         }
     }
 
+    /// Rangs posés d'un coup (J3d) ; démon J3b : `unknown_method`.
+    pub async fn rank_update(&self, ranks: Vec<v1::Rank>) -> Result<(), ClientError> {
+        self.project_ok(Method::RankUpdate(v1::RankUpdate { ranks }))
+            .await
+    }
+
     /// Requête de worktrees : démon sans `CAP_WORKTREE` (J3b) → `unknown_method`, rien d'envoyé.
     async fn worktree_request(&self, method: Method) -> Result<Reply, ClientError> {
         self.require(nyris_protocol::CAP_WORKTREE)?;
