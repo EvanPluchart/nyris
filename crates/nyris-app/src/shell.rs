@@ -473,11 +473,13 @@ impl Shell {
         cx.notify();
     }
 
-    /// Réglages du terminal changés (police, import) : les panneaux des deux espaces les reprennent.
+    /// Réglages changés (police, import) : les panneaux des deux espaces les reprennent, la barre
+    /// relit ses statuts.
     pub(crate) fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for ws in [self.workspace.clone(), self.floating_ws(cx)] {
             ws.update(cx, |ws, cx| ws.reload_settings(window, cx));
         }
+        crate::sidebar::statuses::load(&self.projects, cx);
     }
 
     /// Raccourcis prioritaires vus depuis la racine (contexte `Workspace`), recalculés à chaque
@@ -2488,6 +2490,39 @@ pub(crate) mod tests {
         cx.update(|window, cx| shell.update(cx, |s, cx| s.reload_settings(window, cx)));
         let at_20 = resize(cx).expect("un Resize suit l'import");
         assert!(at_20.0 < at_15.0, "{at_20:?} après {at_15:?}");
+    }
+
+    /// Réglages relus (`reload_settings`) : les statuts de `settings.json` aussi, et les en-têtes de
+    /// la barre regroupée par statut suivent.
+    #[gpui::test]
+    fn settings_reload_updates_status_headers(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        cx.update(|_, cx| cx.set_global(crate::settings::SettingsPath(path.clone())));
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        cx.update(|_, cx| {
+            projects.update(cx, |m, cx| {
+                m.set_snapshot(crate::sidebar::plan::fixture(), cx);
+                m.update_doc(cx, |d| {
+                    d.set("groupBy", Some(crate::sidebar::state::GroupBy::Status))
+                });
+            })
+        });
+        frame(cx);
+        let painted = |cx: &mut VisualTestContext, key: &str| {
+            cx.debug_bounds(format!("sidebar-row-status:{key}").leak())
+                .is_some()
+        };
+        assert!(painted(cx, "todo"), "défauts d'abord");
+        let statuses = r##"{"workspaces": {"statuses": [
+            {"id": "doing", "label": "Doing", "color": "#112233"}
+        ]}}"##;
+        std::fs::write(&path, statuses).unwrap();
+        cx.update(|window, cx| shell.update(cx, |s, cx| s.reload_settings(window, cx)));
+        frame(cx);
+        assert!(painted(cx, "doing"), "statut réglé peint");
+        assert!(!painted(cx, "todo"), "défauts remplacés");
     }
 
     /// Effacer et réinitialiser partent à leur place parmi les frappes ; sans démon, un avis et

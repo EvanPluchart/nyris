@@ -214,6 +214,17 @@ mod tests {
         assert_eq!(warnings, ["workspaces.statuses vide : statuts par défaut"]);
     }
 
+    /// Pas une liste : un avertissement, les défauts.
+    #[test]
+    fn not_a_list_keeps_defaults() {
+        let (kept, warnings) = configured(&settings(json!({"statuses": {"id": "x"}})));
+        assert_eq!(kept, None);
+        assert_eq!(
+            warnings,
+            ["workspaces.statuses : liste attendue, statuts par défaut"]
+        );
+    }
+
     /// Ni `workspaces`, ni `statuses` dedans (d'autres clés, si) : rien à dire.
     #[test]
     fn absent_key_is_silent() {

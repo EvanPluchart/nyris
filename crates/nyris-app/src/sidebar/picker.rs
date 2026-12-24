@@ -10,8 +10,8 @@ use gpui::{
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex};
 
+use super::hex;
 use super::text_order::fold;
-use super::view::hex;
 
 /// Un choix : `id` rendu à `on_pick`, `label` montré et filtré, `detail` en gris, `checked` coché,
 /// `color` (`#rrggbb`) : une pastille devant le libellé.

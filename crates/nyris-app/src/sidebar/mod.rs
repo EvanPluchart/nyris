@@ -224,6 +224,13 @@ pub fn warning_text(code: &str) -> String {
     }
 }
 
+/// Couleur d'un `#rrggbb` (constante du code, statut validé) ; illisible : noir.
+pub(crate) fn hex(s: &str) -> gpui::Hsla {
+    nyris_ui::contrast::parse_hex(s).map_or(gpui::black(), |[r, g, b]| {
+        gpui::rgb(u32::from_be_bytes([0, r, g, b])).into()
+    })
+}
+
 /// Connexion pour une commande « Projets » : hors ligne, ou démon sans projets (le toast de la
 /// barre, comme le flottant de J2c2), rien n'est ouvert.
 pub(crate) fn project_conn(

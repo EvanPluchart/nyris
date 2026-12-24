@@ -582,7 +582,11 @@ mod tests {
         for rel in ["a", "b", "c"] {
             repo(dir.path(), rel);
         }
-        // Vrai dès le deuxième appel : après la racine, avant ses enfants.
+        // Vrai dès le deuxième appel. Stable quel que soit l'ordre interne d'`ignore` : la racine
+        // (profondeur 0) sort toujours la première, avant toute lecture de ses enfants, et la boucle
+        // appelle `stop` à sa sortie. Que le filtre voie aussi la racine ou non, l'appel suivant
+        // (boucle ou filtre) précède le premier enfant. Sans le contrôle dans le filtre, la boucle
+        // n'appelle `stop` qu'une fois (les trois dépôts sont refusés, jamais rendus) : trois trouvés.
         let calls = AtomicUsize::new(0);
         let f = super::walk(dir.path(), move || {
             calls.fetch_add(1, Ordering::SeqCst) >= 1

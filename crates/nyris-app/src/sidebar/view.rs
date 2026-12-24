@@ -8,7 +8,7 @@
 use std::path::{MAIN_SEPARATOR, Path};
 
 use gpui::{
-    Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
+    Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight,
     KeyDownEvent, MouseButton, Role, ScrollHandle, SharedString, Stateful, Subscription, Window,
     anchored, deferred, div, prelude::*, px,
 };
@@ -20,7 +20,6 @@ use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, Theme, ThemeStyled as _, h_flex, v_flex,
 };
 use nyris_protocol::v1;
-use nyris_ui::contrast::parse_hex;
 
 use super::card::{self, CARD_HEIGHT, COMPACT_HEIGHT, Dot, HEADER_HEIGHT, Mark};
 use super::empty::empty_state;
@@ -31,10 +30,10 @@ use super::nav::{
     SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, Side, ToggleCollapse,
 };
 use super::options::{self, Opt};
-use super::org;
 use super::pending::{self, PendingAction};
 use super::plan::{HeaderKind, Plan, PlanInput, Row, label, plan};
 use super::state::{CardStyle, SidebarState, status_color};
+use super::{hex, org};
 use crate::commands::{AddFolder, AddProject, CloneRepository, CreateRepository};
 use crate::keymap::shortcut_text;
 
@@ -1197,13 +1196,6 @@ fn mark_el(project: &v1::Project, light: bool) -> AnyElement {
                 .into_any_element()
         }
     }
-}
-
-/// Couleur d'une constante `#rrggbb` du code.
-pub(super) fn hex(s: &str) -> Hsla {
-    parse_hex(s).map_or(gpui::black(), |[r, g, b]| {
-        gpui::rgb(u32::from_be_bytes([0, r, g, b])).into()
-    })
 }
 
 /// Branche, « HEAD détachée », ou chemin d'un espace dossier (dossier personnel abrégé en `~`).
