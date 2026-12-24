@@ -348,6 +348,8 @@ pub(crate) async fn start_setup(
 pub(crate) enum ArchiveError {
     /// Annulée : tuée, et morte (ou `KILL_WAIT` passé).
     Cancelled,
+    /// Un setup part dans ce worktree : rien n'a été lancé.
+    Busy,
     /// `status` : code de sortie, délai ou refus, sans la sortie du script (journalisable) ; `message` :
     /// avec, pour le client seulement (elle peut porter un secret).
     Failed { status: String, message: String },
@@ -369,8 +371,7 @@ pub(crate) async fn run_archive(
     };
     tokio::pin!(cancel);
     // Tenue jusqu'à la fin : aucun setup ne part dans ce worktree pendant l'archive.
-    let starting = starting(&ctx.projects, Path::new(&ws.path))
-        .ok_or_else(|| refused("a setup is being started in this worktree".into()))?;
+    let starting = starting(&ctx.projects, Path::new(&ws.path)).ok_or(ArchiveError::Busy)?;
     tokio::select! {
         biased;
         () = &mut cancel => return Err(ArchiveError::Cancelled),
@@ -1031,6 +1032,19 @@ mod tests {
         let ok = approved(&ctx, "true");
         let done = run_archive(&ctx, &ws, &ok, ARCHIVE_TIMEOUT, never()).await;
         done.unwrap();
+    }
+
+    /// Un setup part dans le worktree : `Busy`, rien n'est lancé.
+    #[tokio::test]
+    async fn archive_refused_while_setup_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        git::set_env(isolated_env(dir.path()));
+        let ctx = with_workspace(dir.path(), &repo(dir.path()), "main", "", "");
+        let ws = ctx.projects.db().workspace("w").unwrap().unwrap();
+        let _held = starting(&ctx.projects, Path::new(&ws.path)).unwrap();
+        let script = approved(&ctx, "true");
+        let e = run_archive(&ctx, &ws, &script, ARCHIVE_TIMEOUT, std::future::pending()).await;
+        assert!(matches!(e, Err(ArchiveError::Busy)), "{e:?}");
     }
 
     /// Au délai, tout le groupe du script meurt, tâches de fond comprises.

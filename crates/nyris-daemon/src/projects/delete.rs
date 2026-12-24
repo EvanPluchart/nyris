@@ -276,7 +276,8 @@ async fn delete(
         return Err(err("invalid_argument", "not a worktree"));
     };
     let (repo, path) = (Path::new(&checkout.path), Path::new(&ws.path));
-    settled(&t, repo).await?;
+    // La branche de l'espace : celle d'avant l'archive, qui a pu en changer.
+    let original = settled(&t, repo).await?;
     let mut result = v1::OperationResult {
         project_id: checkout.project_id.clone(),
         workspace_id: ws.id.clone(),
@@ -289,6 +290,9 @@ async fn delete(
     // Dernière occasion d'annuler : ensuite, tout va au bout.
     op.progress("Suppression", None, "");
     op.check()?;
+    // Fermés encore (le terminal de l'archive, un shell ouvert entre-temps) avant de relire HEAD : plus
+    // rien ne commite ensuite.
+    close_terminals(ctx, &ws.id).await;
     // Relu après l'archive, qui a pu commiter, détacher HEAD ou changer de branche.
     let entry = settled(&t, repo).await?;
     let name = path.file_name().unwrap_or_default();
@@ -298,18 +302,26 @@ async fn delete(
         true => save_commits(repo, &entry.head, &name).await?,
         false => None,
     };
-    let removed = remove(ctx, req, repo, path, &ws.id).await;
-    if let Err(e) = removed {
+    // La sauvegarde reste, même en échec : `git worktree remove` a pu effacer `.git/worktrees/<id>`, et
+    // avec lui la seule référence à ces commits.
+    let saved_on = |mut e: v1::Error| {
         if let Some(saved) = &saved {
-            drop_branch(repo, saved, &entry.head).await;
+            e.message = format!("{} (commits saved on branch {saved})", e.message);
         }
-        return Err(e);
-    }
+        e
+    };
+    remove(req, repo, path).await.map_err(saved_on)?;
     let generated = generated(&name, &workspace_settings(&ctx.settings).naming);
-    forget(ctx, &checkout.id, ws, generated.then_some(name.as_str())).await?;
+    let retire = generated.then_some(name.as_str());
+    forget(ctx, &checkout.id, ws, retire)
+        .await
+        .map_err(saved_on)?;
 
-    match (saved, short(&entry)) {
-        (Some(saved), _) => result.saved_branch = saved,
+    match (saved, short(&original)) {
+        (Some(saved), branch) => {
+            result.saved_branch = saved;
+            result.branch_kept = branch.is_some();
+        }
         (None, Some(branch)) if ws.preserve_branch => {
             tracing::info!(branch, "branche choisie à la création : gardée");
             result.branch_kept = true;
@@ -373,6 +385,10 @@ async fn archive(
     match ran {
         Ok(()) => Ok(()),
         Err(ArchiveError::Cancelled) => Err(err("cancelled", "cancelled")),
+        // Pas un échec du script : `ignore_archive_failure` ne passe pas outre.
+        Err(ArchiveError::Busy) => {
+            Err(err("conflict", "a setup is being started in this worktree"))
+        }
         // La sortie reste hors du journal : elle peut porter un secret.
         Err(ArchiveError::Failed { status, .. }) if req.ignore_archive_failure => {
             tracing::warn!(workspace = %ws.id, status, "archive en échec, ignoré");
@@ -385,17 +401,10 @@ async fn archive(
     }
 }
 
-/// Terminaux fermés (l'archive en a ouvert un), liens partagés déliés, puis `git worktree remove`. Un
-/// lien qui reste : `shared_link_left`, et git n'est pas appelé. Échec : les liens sont remis.
-async fn remove(
-    ctx: &OpCtx,
-    req: &v1::WorkspaceDelete,
-    repo: &Path,
-    path: &Path,
-    workspace_id: &str,
-) -> Result<(), v1::Error> {
+/// Liens partagés déliés, puis `git worktree remove`. Un lien qui reste : `shared_link_left`, et git
+/// n'est pas appelé. Échec : les liens sont remis.
+async fn remove(req: &v1::WorkspaceDelete, repo: &Path, path: &Path) -> Result<(), v1::Error> {
     let shared = shared(repo);
-    close_terminals(ctx, workspace_id).await;
     // Nos liens d'abord : git n'a pas à décider s'il les suit (une jonction, sous Windows).
     shared_files::unlink_shared(repo, path, &shared);
     let removed = match shared_files::links_left(path, &shared) {
@@ -482,15 +491,6 @@ async fn save_commits(repo: &Path, head: &str, name: &str) -> Result<Option<Stri
     }
     let message = format!("no free name for a backup branch of {head}: nothing deleted");
     Err(err("conflict", message))
-}
-
-/// Retire `branch` si elle pointe encore sur `tip`.
-async fn drop_branch(repo: &Path, branch: &str, tip: &str) {
-    let at = bases::commit(repo, &format!("refs/heads/{branch}")).await;
-    if at.is_ok_and(|at| at.as_deref() == Some(tip)) {
-        let operands = [OsStr::new(branch)];
-        let _ = git::git(repo, &["branch", "-D"], &operands, Mode::Write).await;
-    }
 }
 
 /// `branch` est contenue dans la base de l'espace (rangée, sinon détectée, relue par `pin`), et n'est pas
@@ -607,7 +607,6 @@ pub(crate) async fn branch_delete(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::time::Duration;
 
     use nyris_protocol::v1;
@@ -975,6 +974,49 @@ mod tests {
         assert!(listed.unwrap().contains("detached"));
     }
 
+    /// `git worktree remove` en échec après avoir oublié le worktree (sous-dossier en lecture seule) : la
+    /// branche de sauvegarde reste, nommée dans l'erreur, et porte toujours les commits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn backup_branch_survives_failed_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture("wt", "b");
+        sh_git(&f.path, &["checkout", "-q", "--detach"]);
+        sh_git(
+            &f.path,
+            &["commit", "-q", "--allow-empty", "-m", "orphelin"],
+        );
+        let head = rev(&f.path, "HEAD").await.unwrap();
+        let ro = f.path.join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::write(ro.join("f"), "x").unwrap();
+        let mode = |m| std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(m));
+        mode(0o555).unwrap();
+        let e = deleted(&f.ctx, req(true)).await.unwrap_err();
+        mode(0o755).unwrap();
+        assert!(e.message.contains("nyris/sauvegarde-wt"), "{e:?}");
+        let saved = rev(&f.repo, "refs/heads/nyris/sauvegarde-wt").await;
+        assert_eq!(saved, Some(head.clone()));
+        let args = ["rev-list", "-n", "1", &head, "--not", "--branches"];
+        let alone = git::git(&f.repo, &args, &[], Mode::Read).await.unwrap();
+        assert!(alone.trim().is_empty(), "{alone}");
+    }
+
+    /// Un autre worktree logé dans le nôtre : refusé, les deux restent.
+    #[tokio::test]
+    async fn nested_worktree_refuses() {
+        let f = fixture("wt", "b");
+        let inner = f.path.join("dedans");
+        sh_git(
+            &f.repo,
+            &["worktree", "add", "-q", "-b", "c", inner.to_str().unwrap()],
+        );
+        let e = start(&f.ctx, req(true)).await.unwrap_err();
+        assert_eq!(e.code, "invalid_argument", "{e:?}");
+        assert!(f.ctx.projects.operations.list().is_empty());
+        assert!(f.path.join(".git").exists() && inner.join(".git").exists());
+    }
+
     #[tokio::test]
     async fn children_lifted_to_root() {
         let f = fixture("wt", "b");
@@ -1084,6 +1126,5 @@ mod tests {
             delete(branch).await.unwrap();
             assert_eq!(rev(&f.repo, &format!("refs/heads/{branch}")).await, None);
         }
-        let _ = (Arc::new(()), Mode::Read);
     }
 }
