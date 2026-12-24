@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -147,11 +147,15 @@ impl Walked {
 /// ponytail: parcours en profondeur trié là où Orca va en largeur ; la limite de 100 peut garder
 /// d'autres dépôts qu'Orca sur un très gros dossier. Le budget est vérifié entre deux entrées : un
 /// `readdir` bloqué (montage réseau figé) n'est pas borné, il ne tient pas la barrière d'écriture.
-pub(crate) fn walk(root: &Path, stop: &AtomicBool) -> Found {
+pub(crate) fn walk(root: &Path, stop: impl Fn() -> bool + Send + Sync + 'static) -> Found {
     walk_until(root, Instant::now() + WALK_BUDGET, stop)
 }
 
-fn walk_until(root: &Path, deadline: Instant, stop: &AtomicBool) -> Found {
+fn walk_until(
+    root: &Path,
+    deadline: Instant,
+    stop: impl Fn() -> bool + Send + Sync + 'static,
+) -> Found {
     if is_repo(root) {
         return Found {
             repos: vec![root.to_path_buf()],
@@ -160,6 +164,9 @@ fn walk_until(root: &Path, deadline: Instant, stop: &AtomicBool) -> Found {
     }
     let state = Arc::new(Mutex::new(Walked::default()));
     let (shared, top) = (state.clone(), root.to_path_buf());
+    // Vérifié aussi entre deux entrées refusées, que la boucle du bas ne voit jamais.
+    let stop = Arc::new(stop);
+    let stopped = stop.clone();
     // Filtres d'`ignore` coupés : il ouvrirait chaque `.gitignore` sans précaution (FIFO, `/dev/zero`).
     let mut builder = WalkBuilder::new(root);
     builder
@@ -170,6 +177,9 @@ fn walk_until(root: &Path, deadline: Instant, stop: &AtomicBool) -> Found {
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(move |e| {
             let mut walked = lock(&shared);
+            if stopped() {
+                return false;
+            }
             if Instant::now() >= deadline {
                 walked.timed_out = true;
                 return false;
@@ -194,7 +204,7 @@ fn walk_until(root: &Path, deadline: Instant, stop: &AtomicBool) -> Found {
             true
         });
     for _ in builder.build() {
-        if stop.load(Ordering::SeqCst) {
+        if stop() {
             break;
         }
     }
@@ -284,7 +294,8 @@ async fn preview(
 ) -> Result<(Vec<PathBuf>, v1::FolderScan), v1::Error> {
     let projects = ctx.projects.clone();
     let walked = real.clone();
-    let found = tokio::task::spawn_blocking(move || walk(&walked, &projects.operations.stopping))
+    let stop = move || projects.operations.stopping.load(Ordering::SeqCst);
+    let found = tokio::task::spawn_blocking(move || walk(&walked, stop))
         .await
         .map_err(|e| err("io", format!("parcours interrompu : {e}")))?;
     let repos: Vec<PathBuf> = found
@@ -454,11 +465,13 @@ fn ensure_group(projects: &Projects, root: &Path, group_id: &str) -> Result<Stri
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
     use crate::projects::test_git::{isolated_env, sh_git};
 
     fn walk(root: &Path) -> Found {
-        super::walk(root, &AtomicBool::new(false))
+        super::walk(root, || false)
     }
 
     /// Dossier de test, git isolé (son `gitconfig`).
@@ -554,11 +567,27 @@ mod tests {
     fn walk_stops_at_its_deadline() {
         let dir = root();
         repo(dir.path(), "x/a");
-        let f = walk_until(dir.path(), Instant::now(), &AtomicBool::new(false));
+        let f = walk_until(dir.path(), Instant::now(), || false);
         assert_eq!((f.repos.len(), f.truncated, f.timed_out), (0, false, true));
         // Arrêt du démon demandé : rien de plus n'est lu.
-        let f = super::walk(dir.path(), &AtomicBool::new(true));
+        let f = super::walk(dir.path(), || true);
         assert!(f.repos.is_empty());
+    }
+
+    /// Arrêt demandé pendant une suite d'entrées refusées (des dépôts, jamais rendus à la boucle) :
+    /// les suivantes ne sont plus lues.
+    #[test]
+    fn stop_checked_between_refused_entries() {
+        let dir = root();
+        for rel in ["a", "b", "c"] {
+            repo(dir.path(), rel);
+        }
+        // Vrai dès le deuxième appel : après la racine, avant ses enfants.
+        let calls = AtomicUsize::new(0);
+        let f = super::walk(dir.path(), move || {
+            calls.fetch_add(1, Ordering::SeqCst) >= 1
+        });
+        assert!(f.repos.is_empty(), "{:?}", f.repos);
     }
 
     /// `walk` sur un fil à part : un parcours qui bloque fait échouer le test au lieu de le figer.
