@@ -31,6 +31,7 @@ use super::nav::{
     SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, Side, ToggleCollapse,
 };
 use super::options::{self, Opt};
+use super::org;
 use super::pending::{self, PendingAction};
 use super::plan::{HeaderKind, Plan, PlanInput, Row, label, plan};
 use super::state::{CardStyle, SidebarState, status_color};
@@ -280,20 +281,45 @@ impl SidebarView {
         });
     }
 
-    /// Ouvre le menu de la ligne `key` (carte, en-tête de projet ou ligne en attente ; rien sur une
-    /// autre), ancré sous elle, focus sur sa première entrée.
+    /// Ouvre le menu de la ligne `key` (carte, en-tête de projet ou de groupe, ligne en attente ;
+    /// rien sur une autre), ancré sous elle, focus sur sa première entrée.
     fn open_menu(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
+        let as_menu = |items: Vec<org::Item>| items.into_iter().map(MenuItem::Org);
         let items = match (key.strip_prefix("ws:"), m.snapshot()) {
             (Some(id), Some(snap)) => match snap.workspaces.iter().find(|w| w.id == id) {
                 Some(ws) => {
                     let mut items = menu::workspace_items(ws, snap);
+                    items.extend(as_menu(org::workspace_items(ws, snap)));
                     items.extend(pending::menu_items(&key, Some(snap)));
                     items
                 }
                 None => return,
             },
-            _ if key.starts_with("project:") => menu::project_items(),
+            (_, Some(snap)) if key.starts_with("group:") => {
+                match snap
+                    .groups
+                    .iter()
+                    .find(|g| key == format!("group:{}", g.id))
+                {
+                    Some(g) => as_menu(org::group_items(g, snap)).collect(),
+                    None => return,
+                }
+            }
+            (_, snap) if key.starts_with("project:") => {
+                let mut items = menu::project_items();
+                let project = snap.and_then(|s| {
+                    let p = s
+                        .projects
+                        .iter()
+                        .find(|p| key == format!("project:{}", p.id))?;
+                    Some((p, s))
+                });
+                if let Some((p, snap)) = project {
+                    items.extend(as_menu(org::project_items(p, snap)));
+                }
+                items
+            }
             (_, snap) => pending::menu_items(&key, snap),
         };
         if items.is_empty() {
@@ -712,14 +738,17 @@ impl SidebarView {
                     .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                     .child(div().text_xs().text_color(muted).child(count.to_string()))
                     .on_click(cx.listener(move |v, _, _, cx| v.toggle(&target, cx)))
-                    .when(*kind == HeaderKind::Project, |h| {
-                        h.on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |v, _, window, cx| {
-                                v.open_menu(menu_key.clone(), window, cx)
-                            }),
-                        )
-                    })
+                    .when(
+                        matches!(kind, HeaderKind::Project | HeaderKind::Group),
+                        |h| {
+                            h.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |v, _, window, cx| {
+                                    v.open_menu(menu_key.clone(), window, cx)
+                                }),
+                            )
+                        },
+                    )
             }
             Row::Workspace { id, depth } => {
                 let ws = p.snap.workspaces.iter().find(|w| w.id == *id)?;
@@ -2000,15 +2029,73 @@ mod tests {
                 .read_with(s.cx, |v, _| v.menu.as_ref().map(|m| m.items.clone()))
         };
         right_click(&mut s, "project:p-orca");
-        assert_eq!(items(&mut s), Some(menu::project_items()));
+        let mut project = menu::project_items();
+        project.extend([
+            MenuItem::Org(org::Item::MoveToGroup),
+            MenuItem::Org(org::Item::NewGroupFromProject),
+            MenuItem::Org(org::Item::RemoveFromGroup),
+        ]);
+        assert_eq!(items(&mut s), Some(project));
         assert_eq!(s.selected().as_deref(), Some("project:p-orca"));
         s.keys("escape");
         right_click(&mut s, "ws:gone");
         assert!(items(&mut s).unwrap().contains(&MenuItem::Forget));
         assert_eq!(s.selected().as_deref(), Some("ws:gone"));
-        s.keys("escape");
+    }
+
+    /// Clic droit sur un en-tête de groupe peint : le menu du groupe, entrées dans l'ordre ;
+    /// Maj-F10 sur la ligne sélectionnée aussi.
+    #[gpui::test]
+    fn right_click_group_header_opens_group_menu(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.focus_list();
+        assert!(s.bounds("group:g-work").is_some(), "en-tête peint");
         right_click(&mut s, "group:g-work");
-        assert_eq!(items(&mut s), None, "pas de menu de groupe");
+        let labels = |s: &mut S| {
+            s.view.read_with(s.cx, |v, _| {
+                v.menu
+                    .as_ref()
+                    .map(|m| m.items.iter().map(|i| i.label()).collect::<Vec<_>>())
+            })
+        };
+        let expected = vec![
+            "Nouveau groupe…",
+            "Renommer le groupe…",
+            "Déplacer vers le groupe…",
+            "Supprimer le groupe…",
+        ];
+        assert_eq!(labels(&mut s), Some(expected.clone()));
+        assert_eq!(s.selected().as_deref(), Some("group:g-work"));
+        // Le clic droit laisse le focus à la liste (J3b) : Maj-F10 rouvre le menu, focalisé.
+        s.keys("shift-f10");
+        assert_eq!(labels(&mut s), Some(expected));
+        assert_eq!(menu_at(&mut s), Some(0));
+        s.keys("escape");
+        assert_eq!(labels(&mut s), None);
+    }
+
+    /// Replier un groupe n'écrit que `collapsed` de `ui.sidebar` (vert dès l'écriture, C4).
+    #[gpui::test]
+    fn toggle_collapse_on_group_writes_ui_sidebar_only(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.focus_list();
+        s.view
+            .update(s.cx, |v, _| v.selected = Some("group:g-work".into()));
+        s.keys("space");
+        assert!(
+            s.collapsed().contains("group:g-work"),
+            "{:?}",
+            s.collapsed()
+        );
+        let fixture_group = fixture().groups.into_iter().find(|g| g.id == "g-work");
+        let now = s.model.read_with(s.cx, |m, _| {
+            m.snapshot()
+                .and_then(|snap| snap.groups.iter().find(|g| g.id == "g-work").cloned())
+        });
+        assert_eq!(
+            now, fixture_group,
+            "instantané inchangé : rien envoyé au démon"
+        );
     }
 
     fn option(s: &mut S, id: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
@@ -2482,7 +2569,7 @@ mod daemon_tests {
     use gpui_kit::component::WindowExt as _;
 
     use super::*;
-    use crate::commands::{HideProject, RemoveProject};
+    use crate::commands::{HideProject, MoveToGroup, NewGroup, RemoveGroup, RemoveProject};
     use crate::shell::Shell;
     use crate::sidebar::root_workspace;
     use crate::test_support::{Harness, frame, git_repo, init, open_shell, wait};
@@ -2838,6 +2925,144 @@ mod daemon_tests {
         wait(&mut h, "remontré par Entrée", |h| {
             project(h, &shell, &id).is_some_and(|p| p.hidden_at.is_none())
         });
+    }
+
+    fn group_named(h: &mut Harness, shell: &Entity<Shell>, name: &str) -> Option<v1::ProjectGroup> {
+        shell.read_with(h.cx, |s, cx| {
+            let snap = s.projects.read(cx).snapshot()?;
+            snap.groups.iter().find(|g| g.name == name).cloned()
+        })
+    }
+
+    /// Liste focalisée, `key` sélectionnée.
+    fn select(h: &mut Harness, shell: &Entity<Shell>, key: &str) {
+        let sidebar = shell.read_with(h.cx, |s, _| s.sidebar.clone());
+        let key = key.to_owned();
+        h.cx.update(|window, cx| {
+            window.focus(&sidebar.read(cx).focus_handle().clone(), cx);
+            sidebar.update(cx, |v, _| v.selected = Some(key));
+        });
+        wait(h, "liste focalisée", |h| list_focused(h, shell));
+    }
+
+    /// « Nouveau groupe… » nommé `name` (Entrée dans le champ).
+    fn new_group(h: &mut Harness, shell: &Entity<Shell>, name: &str) -> v1::ProjectGroup {
+        h.cx.dispatch_action(NewGroup);
+        wait(h, "dialogue « Nouveau groupe »", |h| {
+            h.cx.debug_bounds("group-name-submit").is_some()
+        });
+        h.cx.simulate_input(name);
+        h.cx.simulate_keystrokes("enter");
+        wait(h, "groupe créé", |h| {
+            group_named(h, shell, name).is_some()
+        });
+        group_named(h, shell, name).unwrap()
+    }
+
+    /// « Nouveau groupe… » A, puis B sous A, le projet rangé dans B par le sélecteur ; A
+    /// supprimé : B remonte à la racine avec son projet. Replier B n'écrit que `ui.sidebar`.
+    #[gpui::test]
+    fn create_nest_and_remove_group(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, id, _)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let a = new_group(&mut h, &shell, "A");
+        assert!(a.parent_group_id.is_empty(), "A à la racine : {a:?}");
+        select(&mut h, &shell, &format!("group:{}", a.id));
+        let b = new_group(&mut h, &shell, "B");
+        assert_eq!(b.parent_group_id, a.id, "B sous A");
+
+        select(&mut h, &shell, &format!("project:{id}"));
+        let open_picker = |h: &mut Harness| {
+            h.cx.dispatch_action(MoveToGroup);
+            wait(h, "sélecteur", |h| {
+                h.cx.debug_bounds("sidebar-picker").is_some()
+            });
+        };
+        // Échap ferme le sélecteur et rend le focus à la liste.
+        open_picker(&mut h);
+        h.cx.simulate_keystrokes("escape");
+        wait(&mut h, "sélecteur fermé, liste focalisée", |h| {
+            h.cx.debug_bounds("sidebar-picker").is_none() && list_focused(h, &shell)
+        });
+        open_picker(&mut h);
+        h.cx.simulate_input("b");
+        frame(h.cx);
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "projet dans B", |h| {
+            project(h, &shell, &id).is_some_and(|p| p.group_id == b.id)
+        });
+
+        select(&mut h, &shell, &format!("group:{}", a.id));
+        h.cx.dispatch_action(RemoveGroup);
+        wait(&mut h, "confirmation", |h| {
+            h.cx.debug_bounds("sidebar-confirm-ok").is_some()
+        });
+        let ok = h.cx.debug_bounds("sidebar-confirm-ok").unwrap();
+        h.cx.simulate_click(ok.center(), Modifiers::none());
+        wait(&mut h, "A supprimé, B à la racine", |h| {
+            group_named(h, &shell, "A").is_none()
+                && group_named(h, &shell, "B").is_some_and(|g| g.parent_group_id.is_empty())
+        });
+        assert_eq!(project(&mut h, &shell, &id).unwrap().group_id, b.id);
+
+        let key = format!("group:{}", b.id);
+        wait(&mut h, "en-tête de B peint", |h| painted(h, &key));
+        let header =
+            h.cx.debug_bounds(format!("sidebar-row-{key}").leak())
+                .unwrap();
+        h.cx.simulate_click(header.center(), Modifiers::none());
+        let projects = shell.read_with(h.cx, |s, _| s.projects.clone());
+        wait(&mut h, "B replié dans ui.sidebar", |h| {
+            projects.read_with(h.cx, |m, _| m.state().collapsed.contains(&key))
+        });
+        let conn = h.conn.clone();
+        let snap = h.block(async move { conn.project_list().await }).unwrap();
+        let stored = snap.groups.iter().find(|g| g.id == b.id).unwrap();
+        assert!(!stored.collapsed, "GroupRow.collapsed intact : {stored:?}");
+    }
+
+    /// A sous B alors que B est sous A : refusé `invalid_parent`, dit en français.
+    #[gpui::test]
+    fn nesting_into_descendant_is_refused(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, _shell) = open_shell(cx, daemon, conn);
+        let conn = h.conn.clone();
+        let refused = h.block(async move {
+            let named = |name: &str, parent: &str| v1::GroupUpdate {
+                name: Some(name.into()),
+                parent_group_id: Some(parent.into()),
+                ..Default::default()
+            };
+            let a = conn.group_update(named("A", "")).await.unwrap();
+            conn.group_update(named("B", &a.id)).await.unwrap();
+            let list = conn.project_list().await.unwrap();
+            let b = list
+                .groups
+                .iter()
+                .find(|g| g.name == "B")
+                .unwrap()
+                .id
+                .clone();
+            conn.group_update(v1::GroupUpdate {
+                group_id: a.id,
+                parent_group_id: Some(b),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+        });
+        let nyris_runtime::client::ClientError::Daemon(e) = &refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(e.code, "invalid_parent");
+        assert_eq!(
+            crate::sidebar::error_text(&refused),
+            "Parent impossible (boucle, ou espace d'un autre projet)"
+        );
     }
 
     /// Bord de la barre glissé à 320 px : `width` 320 dans le document du démon.

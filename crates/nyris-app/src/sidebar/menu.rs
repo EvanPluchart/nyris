@@ -52,6 +52,8 @@ pub enum MenuItem {
     RunSetup,
     DeleteWorkspace,
     ProjectSettings,
+    /// Organisation (J3d).
+    Org(super::org::Item),
 }
 
 impl MenuItem {
@@ -72,6 +74,7 @@ impl MenuItem {
             MenuItem::RunSetup => "Relancer le setup",
             MenuItem::DeleteWorkspace => "Supprimer l'espace…",
             MenuItem::ProjectSettings => "Réglages du projet…",
+            MenuItem::Org(item) => item.label(),
         }
     }
 
@@ -92,6 +95,7 @@ impl MenuItem {
             MenuItem::RunSetup => Box::new(cmd::RunSetup),
             MenuItem::DeleteWorkspace => Box::new(cmd::DeleteWorkspace),
             MenuItem::ProjectSettings => Box::new(cmd::ProjectSettings),
+            MenuItem::Org(item) => item.command(),
         }
     }
 }

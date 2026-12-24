@@ -21,7 +21,9 @@ pub mod nav;
 pub mod new_workspace;
 pub mod operations;
 pub mod options;
+pub mod org;
 pub mod pending;
+pub mod picker;
 pub mod plan;
 pub mod project_settings;
 pub mod setup_invite;
@@ -139,10 +141,10 @@ fn refusal_text(e: &ClientError) -> String {
         "transport_not_allowed" => {
             "Protocole refusé : https, http, ssh, git ou file seulement".into()
         }
-        "invalid_parent" => "Dossier parent invalide ou impossible à créer".into(),
+        "invalid_parent" => "Parent impossible (boucle, ou espace d'un autre projet)".into(),
         "io" => format!("Erreur d'entrée-sortie : {message}"),
         "db" => format!("Base du démon indisponible : {message}"),
-        "group_too_deep" => "Groupes trop imbriqués".into(),
+        "group_too_deep" => "Six niveaux de groupes au plus".into(),
         // Terminaux.
         "bad_request" => "Requête refusée par le démon".into(),
         "too_large" => "Réponse du démon trop grosse".into(),
@@ -464,6 +466,15 @@ mod tests {
         assert_eq!(
             error_text(&refused("archive_hook_failed", "exit 1")),
             "Le script d'archive a échoué : exit 1"
+        );
+        // J3d : boucle de groupes ou de lignée, profondeur.
+        assert_eq!(
+            error_text(&refused("invalid_parent", "group a is b or under it")),
+            "Parent impossible (boucle, ou espace d'un autre projet)"
+        );
+        assert_eq!(
+            error_text(&refused("group_too_deep", "6 levels")),
+            "Six niveaux de groupes au plus"
         );
         assert_eq!(
             error_text(&refused("db_new", "shutting down")),

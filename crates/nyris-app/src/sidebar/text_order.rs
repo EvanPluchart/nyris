@@ -14,7 +14,7 @@ AaAaAaCcCcCcCcDdĐđEeEeEeEeEeGgGgGgGgHhĦħIiIiIiIiIıĲĳJjKkĸLlLlLlĿŀŁłN
 TtTtŦŧUuUuUuUuUuUuWwYyYZzZzZzſ";
 
 /// Clé primaire : minuscules, accents retirés.
-fn fold(s: &str) -> Vec<char> {
+pub(crate) fn fold(s: &str) -> Vec<char> {
     s.chars()
         .flat_map(char::to_lowercase)
         .filter(|c| !('\u{300}'..='\u{36f}').contains(c))

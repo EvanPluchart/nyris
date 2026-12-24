@@ -1,0 +1,537 @@
+//! Organisation de la barre (J3d) : groupes créés, renommés, imbriqués, supprimés ; projets rangés
+//! dans un groupe ou sortis. Entrées des menus de la barre et commandes « Projets » qui les font.
+
+use std::sync::Arc;
+
+use gpui::{
+    Action, App, AppContext as _, Context, Div, Entity, IntoElement, Render, Subscription, Window,
+    div, prelude::*,
+};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::v_flex;
+use nyris_protocol::v1;
+use nyris_runtime::client::Connection;
+
+use super::form::{self, Form, FormView};
+use super::menu::{self, confirm, request, terminals_closed};
+use super::picker::{PickItem, open_picker};
+use super::project_conn;
+use super::text_order::compare_text;
+use crate::commands as cmd;
+use crate::menus::show_toast;
+use crate::shell::Shell;
+
+/// Entrée d'organisation d'un menu de la barre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Item {
+    NewGroup,
+    RenameGroup,
+    RemoveGroup,
+    MoveToGroup,
+    NewGroupFromProject,
+    RemoveFromGroup,
+}
+
+impl Item {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Item::NewGroup => "Nouveau groupe…",
+            Item::RenameGroup => "Renommer le groupe…",
+            Item::RemoveGroup => "Supprimer le groupe…",
+            Item::MoveToGroup => "Déplacer vers le groupe…",
+            Item::NewGroupFromProject => "Nouveau groupe depuis le projet…",
+            Item::RemoveFromGroup => "Sortir du groupe",
+        }
+    }
+
+    /// La commande « Projets » qui fait la même chose, envoyée depuis la liste focalisée.
+    pub(crate) fn command(self) -> Box<dyn Action> {
+        match self {
+            Item::NewGroup => Box::new(cmd::NewGroup),
+            Item::RenameGroup => Box::new(cmd::RenameGroup),
+            Item::RemoveGroup => Box::new(cmd::RemoveGroup),
+            Item::MoveToGroup => Box::new(cmd::MoveToGroup),
+            Item::NewGroupFromProject => Box::new(cmd::NewGroupFromProject),
+            Item::RemoveFromGroup => Box::new(cmd::RemoveFromGroup),
+        }
+    }
+}
+
+/// Menu d'un en-tête de groupe : « Nouveau groupe… » y crée un sous-groupe.
+pub(crate) fn group_items(_group: &v1::ProjectGroup, _snap: &v1::ProjectSnapshot) -> Vec<Item> {
+    use Item::*;
+    vec![NewGroup, RenameGroup, MoveToGroup, RemoveGroup]
+}
+
+/// Entrées ajoutées au menu d'un en-tête de projet ; « Sortir du groupe » s'il est rangé.
+pub(crate) fn project_items(project: &v1::Project, _snap: &v1::ProjectSnapshot) -> Vec<Item> {
+    use Item::*;
+    let grouped = !project.group_id.is_empty();
+    [
+        Some(MoveToGroup),
+        Some(NewGroupFromProject),
+        grouped.then_some(RemoveFromGroup),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Entrées ajoutées au menu d'un espace (aucune encore).
+pub(crate) fn workspace_items(_ws: &v1::Workspace, _snap: &v1::ProjectSnapshot) -> Vec<Item> {
+    Vec::new()
+}
+
+/// Noms des groupes de la racine à `group_id`, joints par « › » (« Work › Nested »).
+pub(crate) fn group_path(snap: &v1::ProjectSnapshot, group_id: &str) -> String {
+    let mut names = Vec::new();
+    let mut cur = group_id;
+    // Borné : une boucle venue du démon ne bloque pas.
+    for _ in 0..snap.groups.len() {
+        let Some(g) = snap.groups.iter().find(|g| g.id == cur) else {
+            break;
+        };
+        names.push(g.name.as_str());
+        cur = &g.parent_group_id;
+    }
+    names.reverse();
+    names.join(" › ")
+}
+
+/// Ce qu'on déplace.
+#[derive(Clone, Debug)]
+pub(crate) enum Moving {
+    Project(String),
+    Group(String),
+}
+
+/// Destinations de « Déplacer vers le groupe… » : « Racine » (`""`) d'abord, puis les groupes
+/// par chemin. Un groupe ne va ni sous lui-même ni sous un descendant ; un projet, pas où il est.
+pub(crate) fn move_targets(snap: &v1::ProjectSnapshot, moving: Moving) -> Vec<PickItem> {
+    // `id` est `group` ou sous lui.
+    let under = |id: &str, group: &str| {
+        let mut cur = id;
+        for _ in 0..=snap.groups.len() {
+            if cur == group {
+                return true;
+            }
+            match snap.groups.iter().find(|g| g.id == cur) {
+                Some(g) if !g.parent_group_id.is_empty() => cur = &g.parent_group_id,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let (skip, current) = match &moving {
+        Moving::Project(id) => {
+            let at = snap.projects.iter().find(|p| p.id == *id);
+            (at.map(|p| p.group_id.clone()), None)
+        }
+        Moving::Group(id) => {
+            let at = snap.groups.iter().find(|g| g.id == *id);
+            (None, at.map(|g| g.parent_group_id.clone()))
+        }
+    };
+    let mut groups: Vec<PickItem> = snap
+        .groups
+        .iter()
+        .filter(|g| !matches!(&moving, Moving::Group(id) if under(&g.id, id)))
+        .map(|g| PickItem {
+            id: g.id.clone(),
+            label: group_path(snap, &g.id),
+            detail: String::new(),
+            checked: false,
+        })
+        .collect();
+    groups.sort_by(|a, b| compare_text(&a.label, &b.label).then_with(|| a.id.cmp(&b.id)));
+    let root = PickItem {
+        id: String::new(),
+        label: "Racine".into(),
+        detail: String::new(),
+        checked: false,
+    };
+    std::iter::once(root)
+        .chain(groups)
+        .filter(|i| skip.as_ref() != Some(&i.id))
+        .map(|i| PickItem {
+            checked: current.as_ref() == Some(&i.id),
+            ..i
+        })
+        .collect()
+}
+
+/// Groupe de la ligne sélectionnée, focus dans la barre ; sinon rien.
+fn group_target(shell: &Shell, window: &Window, cx: &App) -> Option<String> {
+    let sidebar = shell.sidebar.read(cx);
+    if !sidebar.focus_handle().contains_focused(window, cx) {
+        return None;
+    }
+    let id = sidebar.selected.as_deref()?.strip_prefix("group:")?;
+    let snap = shell.projects.read(cx).snapshot()?;
+    snap.groups
+        .iter()
+        .any(|g| g.id == id)
+        .then(|| id.to_owned())
+}
+
+fn group(shell: &Shell, id: &str, cx: &App) -> Option<v1::ProjectGroup> {
+    let snap = shell.projects.read(cx).snapshot()?;
+    snap.groups.iter().find(|g| g.id == id).cloned()
+}
+
+fn no_group(cx: &mut App) {
+    struct NoGroup;
+    show_toast(
+        Notification::warning("Sélectionnez un groupe dans la barre").id::<NoGroup>(),
+        cx,
+    );
+}
+
+fn no_project(cx: &mut App) {
+    struct NoProject;
+    show_toast(
+        Notification::warning("Aucun projet visé").id::<NoProject>(),
+        cx,
+    );
+}
+
+/// Gestionnaires racine de J3d, posés par la coquille.
+pub(crate) fn actions(el: Div, cx: &mut Context<Shell>) -> Div {
+    el.on_action(cx.listener(|s, _: &cmd::NewGroup, w, cx| new_group(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::RenameGroup, w, cx| rename_group(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::RemoveGroup, w, cx| remove_group(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::MoveToGroup, w, cx| move_to_group(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::NewGroupFromProject, w, cx| from_project(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::RemoveFromGroup, w, cx| leave_group(s, w, cx)))
+}
+
+/// « Nouveau groupe… » : sous le groupe sélectionné, sinon à la racine.
+fn new_group(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    let parent = group_target(shell, window, cx).unwrap_or_default();
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    let req = v1::GroupUpdate {
+        parent_group_id: Some(parent),
+        ..Default::default()
+    };
+    GroupName::open(
+        conn,
+        "Nouveau groupe",
+        "Créer",
+        String::new(),
+        req,
+        window,
+        cx,
+    );
+}
+
+fn rename_group(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    let Some(g) = group_target(shell, window, cx).and_then(|id| group(shell, &id, cx)) else {
+        return no_group(cx);
+    };
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    let req = v1::GroupUpdate {
+        group_id: g.id,
+        ..Default::default()
+    };
+    GroupName::open(
+        conn,
+        "Renommer le groupe",
+        "Renommer",
+        g.name,
+        req,
+        window,
+        cx,
+    );
+}
+
+/// « Supprimer le groupe… » : après confirmation ; ses projets et sous-groupes remontent, ses
+/// espaces dossier sont oubliés (et leurs terminaux fermés) par le démon.
+fn remove_group(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    let Some(g) = group_target(shell, window, cx).and_then(|id| group(shell, &id, cx)) else {
+        return no_group(cx);
+    };
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    let (mut folders, mut terminals) = (0, 0);
+    if let Some(snap) = shell.projects.read(cx).snapshot() {
+        for w in snap.workspaces.iter().filter(|w| w.group_id == g.id) {
+            folders += 1;
+            terminals += w.live_terminals;
+        }
+    }
+    let forgotten = match folders {
+        0 => None,
+        1 => Some("1 espace dossier sera oublié.".to_owned()),
+        n => Some(format!("{n} espaces dossier seront oubliés.")),
+    };
+    let description = ["Ses projets et sous-groupes remontent d'un niveau.".to_owned()]
+        .into_iter()
+        .chain(forgotten)
+        .chain(terminals_closed(terminals))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title = format!("Supprimer le groupe {} ?", g.name);
+    confirm(
+        window,
+        cx,
+        title,
+        Some(description),
+        "Supprimer",
+        move |cx| {
+            let (conn, id) = (conn.clone(), g.id.clone());
+            request(cx, async move { conn.group_remove(&id).await }, |_| {});
+        },
+    );
+}
+
+/// « Déplacer vers le groupe… » : le groupe sélectionné, sinon le projet visé.
+fn move_to_group(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    let moving = match group_target(shell, window, cx) {
+        Some(id) => Moving::Group(id),
+        None => match menu::project(shell, window, cx) {
+            Some(p) => Moving::Project(p.id),
+            None => return no_project(cx),
+        },
+    };
+    let Some(snap) = shell.projects.read(cx).snapshot() else {
+        return;
+    };
+    let items = move_targets(snap, moving.clone());
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    open_picker(window, cx, "Déplacer vers…", items, move |to, _, cx| {
+        let (conn, to) = (conn.clone(), to.to_owned());
+        match moving.clone() {
+            Moving::Project(project_id) => {
+                let update = v1::ProjectUpdate {
+                    project_id,
+                    group_id: Some(to),
+                    ..Default::default()
+                };
+                request(cx, async move { conn.project_update(update).await }, |_| {});
+            }
+            Moving::Group(group_id) => {
+                let update = v1::GroupUpdate {
+                    group_id,
+                    parent_group_id: Some(to),
+                    ..Default::default()
+                };
+                request(cx, async move { conn.group_update(update).await }, |_| {});
+            }
+        }
+    });
+}
+
+/// « Nouveau groupe depuis le projet… » : un groupe au nom du projet, là où il est, puis le
+/// projet dedans. Second refus : le toast, et le groupe vide reste (il se supprime).
+fn from_project(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    let Some(p) = menu::project(shell, window, cx) else {
+        return no_project(cx);
+    };
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    let group = v1::GroupUpdate {
+        name: Some(p.name),
+        parent_group_id: Some(p.group_id),
+        ..Default::default()
+    };
+    request(
+        cx,
+        async move {
+            let created = conn.group_update(group).await?;
+            let update = v1::ProjectUpdate {
+                project_id: p.id,
+                group_id: Some(created.id),
+                ..Default::default()
+            };
+            conn.project_update(update).await
+        },
+        |_| {},
+    );
+}
+
+/// « Sortir du groupe » : le projet passe au parent de son groupe (la racine en haut).
+fn leave_group(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    let Some(p) = menu::project(shell, window, cx) else {
+        return no_project(cx);
+    };
+    if p.group_id.is_empty() {
+        return;
+    }
+    let parent = group(shell, &p.group_id, cx)
+        .map(|g| g.parent_group_id)
+        .unwrap_or_default();
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    let update = v1::ProjectUpdate {
+        project_id: p.id,
+        group_id: Some(parent),
+        ..Default::default()
+    };
+    request(cx, async move { conn.project_update(update).await }, |_| {});
+}
+
+/// Dialogue « Nouveau groupe » / « Renommer le groupe » : un champ « Nom », vide refusé.
+struct GroupName {
+    conn: Arc<Connection>,
+    name: Entity<InputState>,
+    /// Requête envoyée, le nom en plus.
+    req: v1::GroupUpdate,
+    form: Form,
+    /// « Nom » prend le focus à la première image.
+    focus: bool,
+    _sub: Subscription,
+}
+
+impl GroupName {
+    fn open(
+        conn: Arc<Connection>,
+        title: &'static str,
+        submit: &'static str,
+        name: String,
+        req: v1::GroupUpdate,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let view = cx.new(|cx| {
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+            let sub = cx.subscribe_in(&input, window, |v: &mut Self, _, e, window, cx| match e {
+                InputEvent::PressEnter { .. } => v.submit(window, cx),
+                InputEvent::Change => {
+                    v.form.error = None;
+                    cx.notify();
+                }
+                _ => {}
+            });
+            Self {
+                conn,
+                name: input,
+                req,
+                form: Form::default(),
+                focus: true,
+                _sub: sub,
+            }
+        });
+        let spec = form::Spec {
+            id: "group-name",
+            title: title.into(),
+            submit,
+        };
+        form::show(spec, view, window, cx);
+    }
+}
+
+impl FormView for GroupName {
+    fn form(&mut self) -> &mut Form {
+        &mut self.form
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.blocked() {
+            return;
+        }
+        let name = self.name.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.form.error = Some("Nom requis".into());
+            return cx.notify();
+        }
+        let req = v1::GroupUpdate {
+            name: Some(name),
+            ..self.req.clone()
+        };
+        let conn = self.conn.clone();
+        let sent = async move { conn.group_update(req).await.map_err(form::Refusal::from) };
+        form::send(
+            self,
+            "Groupe non enregistré",
+            sent,
+            |_, _, _| {},
+            window,
+            cx,
+        );
+    }
+}
+
+impl Render for GroupName {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus) {
+            self.name.update(cx, |i, cx| i.focus(window, cx));
+        }
+        let muted = cx.theme().muted_foreground;
+        // Contexte à lui (C7) : les touches de la barre ne visent jamais ce champ.
+        v_flex()
+            .key_context("ProjectDialog")
+            .gap_2()
+            .child(div().text_sm().text_color(muted).child("Nom"))
+            .child(Input::new(&self.name).aria_label("Nom"))
+            .children(self.form.error_el("group-name", cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sidebar::plan::fixture;
+
+    #[test]
+    fn move_targets_exclude_self_and_descendants() {
+        let snap = fixture();
+        let ids: Vec<String> = move_targets(&snap, Moving::Group("g-work".into()))
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, ["", "g-folders"], "« Racine » d'abord");
+        let labels: Vec<String> = move_targets(&snap, Moving::Group("g-folders".into()))
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(labels, ["Racine", "Work", "Work › Nested"]);
+        // Un projet : partout sauf où il est.
+        let ids: Vec<String> = move_targets(&snap, Moving::Project("p-orca".into()))
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, ["", "g-folders", "g-nested"]);
+        let root = move_targets(&snap, Moving::Project("p-api".into()));
+        assert!(root.iter().all(|i| !i.id.is_empty()), "{root:?}");
+    }
+
+    #[test]
+    fn group_path_joins_with_chevron() {
+        let snap = fixture();
+        assert_eq!(group_path(&snap, "g-nested"), "Work › Nested");
+        assert_eq!(group_path(&snap, "g-work"), "Work");
+        assert_eq!(group_path(&snap, "inconnu"), "");
+    }
+
+    #[test]
+    fn project_items_offer_leave_only_when_grouped() {
+        let snap = fixture();
+        let items = |id: &str| {
+            let p = snap.projects.iter().find(|p| p.id == id).unwrap();
+            project_items(p, &snap)
+        };
+        assert_eq!(
+            items("p-orca"),
+            [
+                Item::MoveToGroup,
+                Item::NewGroupFromProject,
+                Item::RemoveFromGroup
+            ]
+        );
+        assert_eq!(
+            items("p-api"),
+            [Item::MoveToGroup, Item::NewGroupFromProject]
+        );
+    }
+}

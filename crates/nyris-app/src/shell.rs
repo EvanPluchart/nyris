@@ -1070,7 +1070,8 @@ impl Render for Shell {
         } else {
             self.workspace.clone()
         };
-        let root = jump_actions(pane_actions(v_flex(), &target), cx);
+        let root =
+            crate::sidebar::org::actions(jump_actions(pane_actions(v_flex(), &target), cx), cx);
         root.size_full()
             .relative()
             .key_context("Workspace")
