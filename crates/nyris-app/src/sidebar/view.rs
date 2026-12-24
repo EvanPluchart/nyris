@@ -414,8 +414,18 @@ impl SidebarView {
         })
     }
 
+    /// La ligne `i` est peinte en entier dans la partie visible de la liste.
+    fn shown(&self, i: usize) -> bool {
+        let list = self.scroll.bounds();
+        self.scroll.bounds_for_item(i).is_some_and(|mut b| {
+            b.origin += self.scroll.offset();
+            b.top() >= list.top() && b.bottom() <= list.bottom()
+        })
+    }
+
     /// Glisser au-dessus de la liste : défilement près des bords, indice posé sur la ligne visée
-    /// si le dépôt y ferait quelque chose.
+    /// si le dépôt y ferait quelque chose ; « après » un projet déplié dont la fin de section est
+    /// hors de vue, la liste défile aussi vers elle.
     fn drag_move(&mut self, e: &DragMoveEvent<Dragged>, cx: &mut Context<Self>) {
         let (pos, list) = (e.event.position, e.bounds);
         let mut hint = None;
@@ -426,7 +436,11 @@ impl SidebarView {
                 .under(pos, plan.rows.len())
                 .filter(|&at| self.resolve(&plan, &dragged, at, cx).is_some())
                 .map(|(i, z)| (plan.rows[i].key(), z));
-            let dy = drag::autoscroll((pos.y - list.top()).as_f32(), list.size.height.as_f32());
+            let mut dy = drag::autoscroll((pos.y - list.top()).as_f32(), list.size.height.as_f32());
+            let far = |h: &(String, Zone)| drag::painted(&plan, h.clone(), |i| self.shown(i)).1;
+            if hint.as_ref().is_some_and(far) {
+                dy = dy.max(drag::SCROLL);
+            }
             let (o, max) = (self.scroll.offset(), self.scroll.max_offset());
             let y = (o.y - px(dy)).clamp(-max.y, px(0.));
             if y != o.y {
@@ -1537,7 +1551,7 @@ impl Render for SidebarView {
                     // Indice d'un glisser lâché hors de la liste : plus rien à montrer.
                     hint: (self.drop_hint.clone())
                         .filter(|_| cx.has_active_drag())
-                        .map(|h| drag::painted(&plan, h)),
+                        .map(|h| drag::painted(&plan, h, |i| self.shown(i)).0),
                 };
                 (0..plan.rows.len())
                     .map(|i| {

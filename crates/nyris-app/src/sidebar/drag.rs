@@ -34,7 +34,7 @@ use crate::shell::Shell;
 const STRIDE: f64 = 1000.;
 /// Bande de défilement automatique en haut et en bas de la liste, et pas maximal par mouvement.
 const BAND: f32 = 32.;
-const SCROLL: f32 = 12.;
+pub(crate) const SCROLL: f32 = 12.;
 /// Durée du toast « Revenir à » (Orca : 8 s ; l'autohide de gpui-kit est fixé à 5 s, C13).
 pub(crate) const UNDO: Duration = Duration::from_secs(8);
 
@@ -267,8 +267,14 @@ fn section_end(plan: &Plan, i: usize) -> usize {
 }
 
 /// Ligne et zone où peindre l'indice `(key, zone)` : « après » un en-tête de projet déplié, sous la
-/// dernière ligne de sa section, là où le projet atterrit.
-pub(crate) fn painted(plan: &Plan, (key, zone): (String, Zone)) -> (String, Zone) {
+/// dernière ligne de sa section, là où le projet atterrit. Cette ligne hors de la liste visible
+/// (`visible`) : au bord bas de l'en-tête, et `true` (la liste défile vers elle) ; l'atterrissage
+/// ne change pas.
+pub(crate) fn painted(
+    plan: &Plan,
+    (key, zone): (String, Zone),
+    visible: impl Fn(usize) -> bool,
+) -> ((String, Zone), bool) {
     match nav::index(plan, &key) {
         Some(i)
             if zone == Zone::After
@@ -280,9 +286,13 @@ pub(crate) fn painted(plan: &Plan, (key, zone): (String, Zone)) -> (String, Zone
                     }
                 ) =>
         {
-            (plan.rows[section_end(plan, i)].key(), zone)
+            let end = section_end(plan, i);
+            match visible(end) {
+                true => ((plan.rows[end].key(), zone), false),
+                false => ((key, zone), end != i),
+            }
         }
-        _ => (key, zone),
+        _ => ((key, zone), false),
     }
 }
 
@@ -1422,10 +1432,16 @@ mod tests {
             })
         );
         let hint = ("project:p-shared".to_owned(), Zone::After);
-        assert_eq!(painted(&p, hint), ("ws:same".to_owned(), Zone::After));
+        let all = |_| true;
+        let line = (("ws:same".to_owned(), Zone::After), false);
+        assert_eq!(painted(&p, hint.clone(), all), line);
+        // Fin de section hors de la liste visible : au bord bas de l'en-tête, et la liste défile
+        // vers elle ; l'atterrissage ne change pas.
+        let end = row(&p, "ws:same");
+        assert_eq!(painted(&p, hint.clone(), |i| i != end), (hint, true));
         // Ailleurs, l'indice reste sur sa ligne.
         let hint = ("ws:same".to_owned(), Zone::After);
-        assert_eq!(painted(&p, hint.clone()), hint);
+        assert_eq!(painted(&p, hint.clone(), |_| false), (hint, false));
     }
 
     #[test]
