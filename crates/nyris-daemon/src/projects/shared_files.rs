@@ -446,8 +446,8 @@ fn leaves(source: &Path, rel: &str) -> std::io::Result<Vec<(String, PathBuf)>> {
 
 /// Ceux des chemins `rels` que git ignore dans `worktree`, en un seul `check-ignore --stdin -z`. Chacun
 /// commence par une entrée passée par `safe_relative` : jamais de `:` en tête, donc jamais de pathspec. Échec
-/// de git : aucun.
-async fn ignored_in(worktree: &Path, rels: &[&str]) -> HashSet<String> {
+/// de git : `Err`, rien ne sera copié (`include_copy_failed`, pas « non ignoré »).
+async fn ignored_in(worktree: &Path, rels: &[&str]) -> std::io::Result<HashSet<String>> {
     let input: Vec<u8> = rels
         .iter()
         .flat_map(|r| [r.as_bytes(), b"\0"])
@@ -455,23 +455,20 @@ async fn ignored_in(worktree: &Path, rels: &[&str]) -> HashSet<String> {
         .copied()
         .collect();
     let args = ["check-ignore", "--stdin", "-z"];
-    match git::git_stdin(worktree, &args, input).await {
-        // 1 : rien d'ignoré.
-        Ok(out) if matches!(out.status.code(), Some(0 | 1)) => String::from_utf8_lossy(&out.stdout)
-            .split('\0')
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            tracing::warn!("check-ignore dans le nouvel espace : {}", stderr.trim());
-            HashSet::new()
-        }
-        Err(e) => {
-            tracing::warn!("check-ignore dans le nouvel espace : {}", e.message);
-            HashSet::new()
-        }
+    let out = git::git_stdin(worktree, &args, input)
+        .await
+        .map_err(|e| std::io::Error::other(format!("check-ignore: {}", e.message)))?;
+    // 1 : rien d'ignoré.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let message = format!("check-ignore: {}", stderr.trim());
+        return Err(std::io::Error::other(message));
     }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Copie l'entrée `rel` (`source` → `target`), fichier par fichier ce que la branche du nouvel espace
@@ -487,7 +484,7 @@ async fn copy_entry(
 ) -> std::io::Result<bool> {
     let leaves = leaves(source, rel)?;
     let rels: Vec<&str> = leaves.iter().map(|(r, _)| r.as_str()).collect();
-    let ignored = ignored_in(worktree, &rels).await;
+    let ignored = ignored_in(worktree, &rels).await?;
     let (keep, skipped): (Vec<_>, Vec<_>) =
         leaves.into_iter().partition(|(r, _)| ignored.contains(r));
     for (r, _) in &skipped {
@@ -925,6 +922,20 @@ mod tests {
         assert!(!wt.join("secrets/config.env").exists());
         assert_eq!(read(&wt.join("secrets/a")), "A");
         assert_eq!(read(&wt.join("secrets/sous/b")), "B");
+    }
+
+    /// Git qui échoue dans le nouvel espace (ici, pas un dépôt) : rien de copié, et l'avertissement dit un
+    /// échec de copie, pas une entrée non ignorée.
+    #[tokio::test]
+    async fn copy_fails_closed_when_git_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _) = bench(dir.path(), ".env\n");
+        write(&repo.join(".worktreeinclude"), ".env\n");
+        write(&repo.join(".env"), "SECRET=1");
+        let plain = tempfile::tempdir().unwrap();
+        let warnings = copy_includes(&repo, plain.path(), BUDGET).await;
+        assert_eq!(warnings, ["include_copy_failed"]);
+        assert!(!plain.path().join(".env").exists());
     }
 
     #[tokio::test]
