@@ -279,7 +279,8 @@ pub(crate) fn request<R: Send + 'static>(
     .detach();
 }
 
-fn update_space(shell: &Shell, cx: &mut App, update: v1::WorkspaceUpdate) {
+/// `update` envoyé au démon ; un refus : un toast.
+pub(crate) fn update_space(shell: &Shell, cx: &mut App, update: v1::WorkspaceUpdate) {
     let Some(conn) = project_conn(shell, cx) else {
         return;
     };

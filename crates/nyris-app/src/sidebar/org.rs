@@ -360,24 +360,38 @@ fn set_parent(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
     let items = lineage::candidates(&ws, snap);
     if items.iter().all(|i| i.checked) {
         struct NoParent;
-        let text = "Aucun autre espace de ce projet ne peut être son parent";
+        let text = no_parent_text(&ws);
         return show_toast(Notification::warning(text).id::<NoParent>(), cx);
     }
-    let Some(conn) = project_conn(shell, cx) else {
+    if project_conn(shell, cx).is_none() {
         return;
-    };
+    }
+    let current = items.iter().find(|i| i.checked).map(|i| i.id.clone());
     shell.sidebar_open = true;
     cx.notify();
     let list = shell.sidebar.read(cx).focus_handle().clone();
     window.focus(&list, cx);
+    let shell = cx.entity();
     open_picker(window, cx, "Parent de l'espace", items, move |to, _, cx| {
-        let (conn, update) = (conn.clone(), parent_update(&ws.id, to));
-        request(
-            cx,
-            async move { conn.workspace_update(update).await },
-            |_| {},
-        );
+        if let Some(update) = parent_pick(&ws.id, current.as_deref(), to) {
+            shell.update(cx, |s, cx| menu::update_space(s, cx, update));
+        }
     });
+}
+
+/// Refus de « Définir le parent… » sans candidat ; un espace sans projet n'en parle pas.
+fn no_parent_text(ws: &v1::Workspace) -> &'static str {
+    if ws.project_id.is_empty() {
+        "Aucun autre espace ne peut être son parent"
+    } else {
+        "Aucun autre espace de ce projet ne peut être son parent"
+    }
+}
+
+/// Parent `to` choisi pour l'espace `id` dont le parent est `current` : la mise à jour, rien si
+/// c'est déjà lui.
+fn parent_pick(id: &str, current: Option<&str>, to: &str) -> Option<v1::WorkspaceUpdate> {
+    (current != Some(to)).then(|| parent_update(id, to))
 }
 
 /// « Retirer l'espace de son parent » : l'espace visé redevient racine.
@@ -390,15 +404,7 @@ fn remove_parent(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
         let text = "Cet espace n'a pas de parent";
         return show_toast(Notification::warning(text).id::<NoParent>(), cx);
     }
-    let Some(conn) = project_conn(shell, cx) else {
-        return;
-    };
-    let update = parent_update(&ws.id, "");
-    request(
-        cx,
-        async move { conn.workspace_update(update).await },
-        |_| {},
-    );
+    menu::update_space(shell, cx, parent_update(&ws.id, ""));
 }
 
 /// Parent `parent` (`""` : aucun) de l'espace `id` ; le démon pose l'instance du parent.
@@ -723,6 +729,25 @@ impl Render for GroupName {
 mod tests {
     use super::*;
     use crate::sidebar::plan::fixture;
+
+    /// Le parent actuel choisi : rien d'envoyé ; un autre : la mise à jour.
+    #[test]
+    fn picking_current_parent_sends_nothing() {
+        assert_eq!(parent_pick("w", Some("p"), "p"), None);
+        let update = parent_pick("w", Some("p"), "q").unwrap();
+        assert_eq!(update.parent_id.as_deref(), Some("q"));
+        assert!(parent_pick("w", None, "q").is_some());
+    }
+
+    /// Espace sans projet : le refus ne parle pas de projet.
+    #[test]
+    fn no_parent_text_names_project_only_when_there_is_one() {
+        let snap = fixture();
+        let in_project = snap.workspaces.iter().find(|w| !w.project_id.is_empty());
+        assert!(no_parent_text(in_project.unwrap()).contains("de ce projet"));
+        let folder = v1::Workspace::default();
+        assert!(!no_parent_text(&folder).contains("projet"));
+    }
 
     #[test]
     fn move_targets_exclude_self_and_descendants() {
