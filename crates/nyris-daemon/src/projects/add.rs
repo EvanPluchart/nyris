@@ -40,13 +40,31 @@ pub(crate) async fn register(
     as_folder: bool,
     setup_method: &str,
 ) -> Result<v1::Created, v1::Error> {
+    let found = inspect(path, as_folder).await?;
+    let written = declare(projects, &found, setup_method)?;
+    Ok(announce(projects, written).await)
+}
+
+/// Ce que git dit d'un dossier à déclarer, lu avant toute écriture.
+pub(crate) struct Found {
+    root: PathBuf,
+    /// `main`, `worktree` ou `folder` : l'espace racine.
+    root_kind: &'static str,
+    /// Chemin donné, racine, checkout principal.
+    keys: Vec<String>,
+    name: String,
+    /// `git` ou `folder`.
+    kind: &'static str,
+}
+
+/// Toute la git d'une déclaration : aucune écriture en base ne l'attend.
+pub(crate) async fn inspect(path: &Path, as_folder: bool) -> Result<Found, v1::Error> {
     if !path.is_absolute() || !path.is_dir() {
         return Err(err(
             "not_found",
             format!("{} is not an absolute directory", path.display()),
         ));
     }
-    // Toute la git d'abord : aucune écriture en base ne l'attend.
     let (root, main, root_kind) = if as_folder {
         // `components` retire les `.` intérieurs et le slash final.
         (path.components().collect::<PathBuf>(), None, "folder")
@@ -72,20 +90,36 @@ pub(crate) async fn register(
         |n| n.to_string_lossy().into_owned(),
     );
     let kind = if as_folder { "folder" } else { "git" };
-    // Une transaction : la veille ne voit jamais l'emplacement sans son espace racine, et un ajout
-    // concurrent du même dossier, terminé pendant la git, est retrouvé ici.
-    let written = projects
+    Ok(Found {
+        root,
+        root_kind,
+        keys,
+        name,
+        kind,
+    })
+}
+
+/// Projet et emplacement de `found` en une transaction, la seule part d'une déclaration à tenir sous la
+/// barrière d'écriture : la veille ne voit jamais l'emplacement sans son espace racine, et un ajout
+/// concurrent du même dossier, terminé pendant la git, est retrouvé ici. Rend l'identifiant du projet, et
+/// l'emplacement créé (aucun : projet déjà connu).
+pub(crate) fn declare(
+    projects: &Projects,
+    found: &Found,
+    setup_method: &str,
+) -> Result<(String, Option<String>), v1::Error> {
+    projects
         .db()
         .in_transaction(|db| {
-            if let Some(id) = known(db, &keys)? {
+            if let Some(id) = known(db, &found.keys)? {
                 return Ok((id, None));
             }
             let now = now_ms();
             let existing = db.projects()?;
             let project = ProjectRow {
                 id: uuid::Uuid::now_v7().to_string(),
-                name,
-                kind: kind.to_owned(),
+                name: found.name.clone(),
+                kind: found.kind.to_owned(),
                 badge_color: auto_color(&existing).to_owned(),
                 external_visibility: "hide".to_owned(),
                 created_at: now,
@@ -97,20 +131,27 @@ pub(crate) async fn register(
                 id: uuid::Uuid::now_v7().to_string(),
                 project_id: project.id.clone(),
                 host_id: LOCAL_HOST.to_owned(),
-                path: root.to_string_lossy().into_owned(),
+                path: found.root.to_string_lossy().into_owned(),
                 setup_method: setup_method.to_owned(),
                 ..Default::default()
             };
             db.checkout_upsert(&checkout)?;
-            write_root(db, &checkout, root_kind)?;
+            write_root(db, &checkout, found.root_kind)?;
             Ok((project.id, Some(checkout.id)))
         })
-        .map_err(db_err)?;
-    let (id, Some(checkout_id)) = written else {
-        return Ok(v1::Created {
-            id: written.0,
+        .map_err(db_err)
+}
+
+/// Fin d'une déclaration (`declare`) : l'emplacement neuf relu, comme le fait la veille, puis annoncé.
+pub(crate) async fn announce(
+    projects: &Projects,
+    (id, checkout_id): (String, Option<String>),
+) -> v1::Created {
+    let Some(checkout_id) = checkout_id else {
+        return v1::Created {
+            id,
             already_known: true,
-        });
+        };
     };
     // Lignes validées : un échec de la relecture n'annule pas l'ajout, la veille y reviendra.
     if let Err(e) = refresh_checkout(projects, &checkout_id).await {
@@ -121,10 +162,10 @@ pub(crate) async fn register(
         );
     }
     projects.changed();
-    Ok(v1::Created {
+    v1::Created {
         id,
         already_known: false,
-    })
+    }
 }
 
 /// Projet dont un emplacement local a l'une des `keys`, essayées dans l'ordre.

@@ -974,6 +974,12 @@ impl WriteGate {
         .map_err(|e| projects::err("db", format!("request interrupted: {e}")))
     }
 
+    /// Tests : la barrière tenue comme par une écriture en cours, sans la fermer.
+    #[cfg(test)]
+    pub(crate) async fn hold(&self) -> tokio::sync::OwnedRwLockWriteGuard<bool> {
+        self.0.clone().write_owned().await
+    }
+
     /// Attend les mutations en cours, puis ferme.
     async fn close(&self) {
         *self.0.write().await = true;

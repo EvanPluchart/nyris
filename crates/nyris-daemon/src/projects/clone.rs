@@ -16,7 +16,7 @@ use std::time::Duration;
 use nyris_protocol::v1;
 use regex::Regex;
 
-use super::add::{known, register};
+use super::add::{announce, declare, inspect, known};
 use super::discovery::db_err;
 use super::git::{self, Mode};
 use super::naming::{cut, sanitize};
@@ -310,19 +310,21 @@ async fn clone(
     })
 }
 
-/// Met le clone à sa place et le déclare, sous la barrière d'écriture comme `ProjectAdd` : l'arrêt attend la
-/// fin ou passe avant. Après le déplacement, plus d'annulation, et un échec garde le clone.
+/// Met le clone à sa place et le déclare. La barrière d'écriture n'est tenue que pour la transaction
+/// (contrat d'`OpCtx`) : `place`, le déplacement, la git de `inspect` et la relecture qui suit tournent hors
+/// d'elle, comme la veille. Après le déplacement, plus d'annulation, et un échec garde le clone, à sa
+/// place, non déclaré (un arrêt du démon entre le déplacement et la transaction aussi).
 async fn settle(
     ctx: &OpCtx,
     op: &OpHandle,
     asked: &Asked,
     staging: &Path,
 ) -> Result<String, v1::Error> {
-    let _gate = ctx.writes.enter().await?;
     let mut tries = 1;
     let target = loop {
         op.check()?;
-        // De nouveau : la cible a pu être prise, ou le même dépôt cloné, entre-temps.
+        // De nouveau : la cible a pu être prise, ou le même dépôt cloné, entre-temps. `rename` tranche :
+        // il échoue sur un dossier non vide.
         let target = match place(&ctx.projects, &asked.url, &asked.parent, &asked.name).await? {
             Place::Known(id, _) => return Ok(id),
             Place::Free(target) => target,
@@ -340,11 +342,16 @@ async fn settle(
             }
         }
     };
-    let registered = register(&ctx.projects, &target, false, "cloned").await;
-    registered.map(|project| project.id).map_err(|e| {
+    let not_added = |e: v1::Error| {
         let message = format!("cloned into {}, not added: {}", target.display(), e.message);
         err(&e.code, message)
-    })
+    };
+    let found = inspect(&target, false).await.map_err(not_added)?;
+    let written = {
+        let _gate = ctx.writes.enter().await.map_err(not_added)?;
+        declare(&ctx.projects, &found, "cloned").map_err(not_added)?
+    };
+    Ok(announce(&ctx.projects, written).await.id)
 }
 
 /// Déplace le dossier `from` vers `to`, absent ou vide. `remove_first` : Windows ne remplace pas un dossier ;
@@ -1256,6 +1263,33 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "enfant vivant");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// Barrière d'écriture tenue ailleurs : le clone est quand même déplacé et lu par git, seule
+    /// l'écriture en base l'attend (contrat d'`OpCtx`).
+    #[tokio::test]
+    async fn settle_takes_the_gate_only_to_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, ctx) = bench(dir.path());
+        let parent = dir.path().join("p");
+        let mut events = ctx.projects.events();
+        let held = ctx.writes.hold().await;
+        begin(&ctx, ask(&url, &parent, "")).await.unwrap();
+        let moved = async {
+            while !parent.join("repo").join(".git").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let moved = tokio::time::timeout(Duration::from_secs(10), moved).await;
+        let declared = ctx.projects.db().projects().unwrap().len();
+        drop(held);
+        assert!(moved.is_ok(), "déplacement attendu sans la barrière");
+        assert_eq!(declared, 0, "écrit sans la barrière");
+        let id = ended(&mut events).await.1.unwrap().project_id;
+        assert_eq!(
+            path_key(&path_of(&ctx, &id)),
+            path_key(&parent.join("repo"))
+        );
     }
 
     /// Cible remplie par un autre pendant le clonage : le nom libre suivant.
