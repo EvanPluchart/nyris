@@ -431,10 +431,14 @@ impl SidebarView {
         if list.contains(&pos) {
             // Visée d'après les lignes peintes, avant de faire défiler.
             let (dragged, plan) = (e.drag(cx).clone(), self.plan(cx));
+            // Épingler ou changer de statut n'a pas de place : le contour, jamais une ligne.
             hint = self
                 .under(pos, plan.rows.len())
-                .filter(|&at| self.resolve(&plan, &dragged, at, cx).is_some())
-                .map(|(i, z)| (plan.rows[i].key(), z));
+                .and_then(|at| Some((at, self.resolve(&plan, &dragged, at, cx)?)))
+                .map(|((i, z), e)| {
+                    let place = !matches!(e, DropEffect::Pin(_) | DropEffect::Status { .. });
+                    (plan.rows[i].key(), if place { z } else { Zone::Nest })
+                });
             let dy = drag::autoscroll((pos.y - list.top()).as_f32(), list.size.height.as_f32());
             let (o, max) = (self.scroll.offset(), self.scroll.max_offset());
             let y = (o.y - px(dy)).clamp(-max.y, px(0.));
@@ -2228,6 +2232,31 @@ mod tests {
         // w2 partie avant le lâcher : rien.
         aim_then(&mut s, &|snap| snap.workspaces.retain(|w| w.id != "w2"));
         assert!(s.dropped.borrow().is_empty(), "{:?}", s.dropped.borrow());
+    }
+
+    /// Final I1 : une carte au bord haut de « Épinglés » : le contour, pas de ligne d'insertion
+    /// (l'épinglage n'a pas de place) ; le dépôt épingle.
+    #[gpui::test]
+    fn drag_on_pinned_header_edge_shows_outline(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        s.frame();
+        let start = s.bounds("ws:w10").unwrap().center();
+        let header = s.bounds("pinned").unwrap();
+        let aim = point(header.center().x, header.bottom() - px(1.));
+        let none = Modifiers::none();
+        s.cx.simulate_mouse_down(start, MouseButton::Left, none);
+        s.cx.simulate_mouse_move(start + point(px(0.), px(4.)), MouseButton::Left, none);
+        s.frame();
+        s.cx.simulate_mouse_move(aim, MouseButton::Left, none);
+        s.frame();
+        assert_eq!(
+            s.view.read_with(s.cx, |v, _| v.drop_hint.clone()),
+            Some(("pinned".into(), Zone::Nest))
+        );
+        s.cx.simulate_mouse_up(aim, MouseButton::Left, none);
+        s.frame();
+        assert_eq!(*s.dropped.borrow(), [DropEffect::Pin("w10".into())]);
     }
 
     /// Lâchée sur elle-même : ni dépôt, ni activation, ni indice resté peint.

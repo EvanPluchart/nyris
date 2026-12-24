@@ -251,6 +251,22 @@ fn merge(known: Vec<String>, visible: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Cartes montrées ici mais rangées ailleurs dans l'ordre connu (enfant dont un filtre cache le
+/// parent, montré en racine, P38) insérées à leur place visible : juste après la carte montrée
+/// qui les précède, ou en tête. Vrai s'il y en a.
+fn promote(mut order: Vec<String>, visible: &[String]) -> (Vec<String>, bool) {
+    let mut promoted = false;
+    for (i, k) in visible.iter().enumerate() {
+        if !order.contains(k) {
+            let prev = i.checked_sub(1).map(|p| &visible[p]);
+            let at = prev.and_then(|p| order.iter().position(|o| o == p));
+            order.insert(at.map_or(0, |a| a + 1), k.clone());
+            promoted = true;
+        }
+    }
+    (order, promoted)
+}
+
 /// Dernière ligne de la section de la ligne `i` (elle-même et tout ce qui est peint sous elle).
 fn section_end(plan: &Plan, i: usize) -> usize {
     let within = |mut j: usize| loop {
@@ -444,15 +460,17 @@ fn effect(
             };
             let manual = state.sort_by == SortBy::Manual;
             let switch = (!manual).then_some(Switch::Sort(state.sort_by));
+            let from = nav::index(plan, &key)?;
+            // La lignée est par section : un parent pris dans une autre ne se verrait pas.
+            let same_section = section(plan, from) == section(plan, row);
             if zone == Zone::Nest {
-                return candidate().then(|| DropEffect::Parent {
+                return (same_section && candidate()).then(|| DropEffect::Parent {
                     workspace_id: id.clone(),
                     parent_id: tid.clone(),
                     ranks: Vec::new(),
                     switch: None,
                 });
             }
-            let from = nav::index(plan, &key)?;
             if opens {
                 // Enfants montrés dessous : en premier d'entre eux.
                 if plan.parent(from) == Some(row) {
@@ -466,7 +484,7 @@ fn effect(
                         open,
                     );
                 }
-                if section(plan, from) != section(plan, row) || !candidate() {
+                if !same_section || !candidate() {
                     return None;
                 }
                 let all = known(snap, state);
@@ -485,11 +503,17 @@ fn effect(
                 return None;
             }
             let all = known(snap, state);
-            let k = nav::index(&all, &key)?;
+            let container = match plan.parent(row) {
+                Some(p) => Some(nav::index(&all, &plan.rows[p].key())?),
+                None => None,
+            };
             let visible = children(plan, plan.parent(row), Class::Card);
-            let order = children(&all, all.parent(k), Class::Card);
+            let (order, promoted) = promote(children(&all, container, Class::Card), &visible);
             let anchor = Some((target.key(), after));
             let anchor = anchor.as_ref().map(|(k, a)| (k.as_str(), *a));
+            // Un enfant promu garde le rang de sa lignée, sans rapport avec ses voisins montrés : un
+            // milieu entre deux voisins ne dit rien de sa place, tous les frères sont réécrits.
+            let manual = manual && !promoted;
             let ranks = place(snap, (order, &visible), &key, anchor, manual, now, true)?;
             Some(DropEffect::Ranks { ranks, switch })
         }
@@ -994,6 +1018,32 @@ mod tests {
         assert_eq!(on("hidden:p-old", Zone::Nest), None);
     }
 
+    /// Final I2 : au milieu d'une carte d'une autre section (épinglées et projet, autre statut) :
+    /// le lien ne se verrait pas, rien ; dans la même section, le parent.
+    #[test]
+    fn nest_across_sections_is_none() {
+        let snap = fixture();
+        let mut st = state();
+        let p = plan_of(&snap, &st);
+        let nest = |p: &Plan, st: &SidebarState, from: &str, on: &str| {
+            resolve(p, &snap, st, &ws(from), row(p, on), Zone::Nest, NOW)
+        };
+        assert_eq!(
+            nest(&p, &st, "w10", "ws:feat-a"),
+            None,
+            "vers les épinglées"
+        );
+        assert_eq!(
+            nest(&p, &st, "feat-b", "ws:orca"),
+            None,
+            "depuis les épinglées"
+        );
+        assert!(nest(&p, &st, "feat-b", "ws:feat-a").is_some());
+        st.group_by = GroupBy::Status;
+        let p = plan_of(&snap, &st);
+        assert_eq!(nest(&p, &st, "w10", "ws:w2"), None, "autre statut");
+    }
+
     #[test]
     fn drop_on_pinned_header_pins() {
         let snap = fixture();
@@ -1218,6 +1268,97 @@ mod tests {
                 w("orca", 3.),
                 w("gone", 4.)
             ]
+        );
+    }
+
+    /// Section p-orca de la final I3 : `w2` enfant de `Zeta`, endormie et masquée, donc montrée en
+    /// racine (P38) ; `w10` réveillée.
+    fn promoted() -> (v1::ProjectSnapshot, SidebarState) {
+        let mut snap = fixture();
+        link(&mut snap, &[("w2", "Zeta")]);
+        let w10 = snap.workspaces.iter_mut().find(|w| w.id == "w10").unwrap();
+        w10.live_terminals = 1;
+        let mut st = state();
+        st.filters.hide_sleeping = true;
+        (snap, st)
+    }
+
+    /// Cartes racines montrées de p-orca, rangs de `effect` posés et tri passé en manuel.
+    fn roots_after(
+        mut snap: v1::ProjectSnapshot,
+        mut st: SidebarState,
+        effect: Option<DropEffect>,
+    ) -> Vec<String> {
+        for (_, id, v) in ranks_of(effect) {
+            let w = snap.workspaces.iter_mut().find(|w| w.id == id).unwrap();
+            w.manual_order = Some(v);
+        }
+        st.sort_by = SortBy::Manual;
+        let p = plan_of(&snap, &st);
+        children(&p, Some(row(&p, "project:p-orca")), Class::Card)
+    }
+
+    /// Final I3, tri manuel : `[S, C, X]` montrés (`C` = `w2` promue), `S` lâchée avant `X` atterrit
+    /// entre `C` et `X`, là où est la ligne, même si `P` (`Zeta`, cachée) est entre `S` et `X`.
+    #[test]
+    fn promoted_child_neighbours_land_on_the_line() {
+        let (mut snap, mut st) = promoted();
+        for (id, v) in [
+            ("w10", 5000.),
+            ("Zeta", 4000.),
+            ("w2", 3200.),
+            ("orca", 3000.),
+        ] {
+            let w = snap.workspaces.iter_mut().find(|w| w.id == id).unwrap();
+            w.manual_order = Some(v);
+        }
+        st.sort_by = SortBy::Manual;
+        let p = plan_of(&snap, &st);
+        let shown = children(&p, Some(row(&p, "project:p-orca")), Class::Card);
+        assert_eq!(shown, ["ws:w10", "ws:w2", "ws:orca"]);
+        let orca = row(&p, "ws:orca");
+        let effect = resolve(&p, &snap, &st, &ws("w10"), orca, Zone::Before, NOW);
+        assert_eq!(
+            roots_after(snap, st, effect),
+            ["ws:w2", "ws:w10", "ws:orca"]
+        );
+    }
+
+    /// Final I3, hors tri manuel : le tri passe en manuel, `C` (jamais touchée) garde sa place ;
+    /// visée elle-même et voisine d'Alt-↑/↓, elle reçoit aussi.
+    #[test]
+    fn promoted_child_keeps_its_place_on_switch() {
+        let (snap, mut st) = promoted();
+        st.sort_by = SortBy::Recent;
+        let p = plan_of(&snap, &st);
+        let shown = children(&p, Some(row(&p, "project:p-orca")), Class::Card);
+        assert_eq!(shown, ["ws:w10", "ws:w2", "ws:orca"]);
+        let orca = row(&p, "ws:orca");
+        let effect = resolve(&p, &snap, &st, &ws("w10"), orca, Zone::After, NOW);
+        assert!(matches!(
+            effect,
+            Some(DropEffect::Ranks {
+                switch: Some(Switch::Sort(SortBy::Recent)),
+                ..
+            })
+        ));
+        let after = roots_after(snap.clone(), st.clone(), effect);
+        assert_eq!(after, ["ws:w2", "ws:orca", "ws:w10"]);
+        let up = step(&p, &snap, &st, orca, -1, NOW);
+        assert_eq!(
+            roots_after(snap.clone(), st.clone(), up),
+            ["ws:w10", "ws:orca", "ws:w2"]
+        );
+        let w2 = row(&p, "ws:w2");
+        let effect = resolve(&p, &snap, &st, &ws("w2"), orca, Zone::After, NOW);
+        assert_eq!(
+            roots_after(snap.clone(), st.clone(), effect),
+            ["ws:w10", "ws:orca", "ws:w2"]
+        );
+        let effect = resolve(&p, &snap, &st, &ws("orca"), w2, Zone::Before, NOW);
+        assert_eq!(
+            roots_after(snap, st, effect),
+            ["ws:w10", "ws:orca", "ws:w2"]
         );
     }
 
