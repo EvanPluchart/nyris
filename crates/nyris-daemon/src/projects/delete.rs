@@ -523,7 +523,8 @@ async fn merged(repo: &Path, ws: &WorkspaceRow, branch: &str) -> bool {
 }
 
 /// Efface l'espace (et toute ligne parue à son chemin), sa disposition, et remonte ses enfants à la
-/// racine ; retire `retire` des noms de l'emplacement. Une seule transaction.
+/// racine ; retire `retire` des noms de l'emplacement. Une seule transaction, puis les terminaux de ces
+/// lignes fermés.
 async fn forget(
     ctx: &OpCtx,
     checkout_id: &str,
@@ -561,7 +562,11 @@ async fn forget(
         }
         Ok(ids)
     });
-    forgotten(&ctx.projects, &ids.map_err(db_err)?);
+    let ids = ids.map_err(db_err)?;
+    forgotten(&ctx.projects, &ids);
+    // Un terminal ouvert depuis la dernière fermeture (dans l'espace, ou une ligne au même chemin) ne
+    // survit pas à sa ligne.
+    let _ = close_workspaces(&ctx.terminals, Ok(ids)).await;
     Ok(())
 }
 
@@ -1066,6 +1071,31 @@ mod tests {
         deleted(&f.ctx, req(false)).await.unwrap();
         let child = row(&f.ctx, "enfant").unwrap();
         assert_eq!((child.parent_id, child.parent_instance_id), (None, None));
+    }
+
+    /// Terminal ouvert entre la dernière fermeture et `git worktree remove` (dans l'espace ou une autre
+    /// ligne au même chemin) : `forget` le ferme avec les lignes, il ne survit pas. Un autre espace garde
+    /// le sien.
+    #[tokio::test]
+    async fn forget_closes_late_terminals() {
+        use crate::terminals::tests::{add_live_in, bare, kill_requested};
+        let f = fixture("wt", "b");
+        // Même dossier écrit autrement : la contrainte d'unicité porte sur le texte du chemin.
+        space(&f.ctx, "w2", &f.path.join("."), "worktree");
+        let (terminals, host) = bare();
+        for (id, ws) in [("t", "w"), ("t2", "w2"), ("hors", "autre")] {
+            add_live_in(&terminals, &host, id, ws);
+        }
+        let ctx = OpCtx {
+            terminals: std::sync::Arc::new(terminals),
+            ..f.ctx.clone()
+        };
+        forget(&ctx, "c", &row(&ctx, "w").unwrap(), None)
+            .await
+            .unwrap();
+        assert!(row(&ctx, "w").is_none() && row(&ctx, "w2").is_none());
+        let closed = ["t", "t2", "hors"].map(|id| kill_requested(&ctx.terminals, id));
+        assert_eq!(closed, [true, true, false]);
     }
 
     /// Nom généré : retiré, la création suivante ne le reprend pas ; nom saisi : jamais retiré.

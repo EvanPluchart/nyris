@@ -1709,6 +1709,22 @@ pub(crate) mod tests {
         add(terminals, id);
     }
 
+    /// Terminal vivant de l'espace `workspace_id`, sans PTY, derrière un faux pty-host qui accepte tout
+    /// (`Kill` compris) : `kill_requested` dit ensuite s'il a été fermé.
+    pub(crate) fn add_live_in(
+        terminals: &Terminals,
+        host: &watch::Sender<Host>,
+        id: &str,
+        workspace_id: &str,
+    ) {
+        host.send_replace(Some(fake_host(Fake::Spawns).0));
+        add(terminals, id).meta().workspace_id = Some(workspace_id.into());
+    }
+
+    pub(crate) fn kill_requested(terminals: &Terminals, id: &str) -> bool {
+        terminals.get(id).unwrap().meta().kill_requested
+    }
+
     /// Sortie notée du terminal `id`, sans évènement.
     pub(crate) fn set_exit(terminals: &Terminals, id: &str, code: i32) {
         terminals.get(id).unwrap().meta().exit = Some(Some(code));
