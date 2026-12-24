@@ -1963,6 +1963,44 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "x");
     }
 
+    /// Dossier en lecture seule (`0o555`) copié par `.worktreeinclude` : l'annulation efface quand même tout
+    /// le worktree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn undo_removes_a_read_only_copied_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |m: u32| std::fs::Permissions::from_mode(m);
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let checkout = ctx.projects.db().checkouts().unwrap().remove(0);
+        std::fs::write(repo.join(".gitignore"), ".ro/\n").unwrap();
+        std::fs::write(repo.join(".worktreeinclude"), ".ro\n").unwrap();
+        std::fs::create_dir(repo.join(".ro")).unwrap();
+        std::fs::write(repo.join(".ro/f"), "F").unwrap();
+        std::fs::set_permissions(repo.join(".ro"), mode(0o555)).unwrap();
+        let path = dir.path().join("wt").join("repo").join("x");
+        let add = ["worktree", "add", "-q", "-b", "tester/x"];
+        sh_git(&repo, &[&add[..], &[path.to_str().unwrap()]].concat());
+        let warnings = shared_files::copy_includes(&repo, &path, shared_files::BUDGET).await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(std::fs::read_to_string(path.join(".ro/f")).unwrap(), "F");
+        let made = Made {
+            key: path_key(&path),
+            path: path.clone(),
+            branch: "tester/x".into(),
+            created: None,
+            known: HashSet::new(),
+            shared: Vec::new(),
+        };
+        undo(&ctx, &checkout, made).await;
+        let gone = !path.exists();
+        if !gone {
+            std::fs::set_permissions(path.join(".ro"), mode(0o755)).unwrap();
+        }
+        std::fs::set_permissions(repo.join(".ro"), mode(0o755)).unwrap();
+        assert!(gone, "worktree laissé");
+    }
+
     /// Distant muet : annulée pendant la récupération, la création ne laisse rien, et le checkout n'est pas
     /// bloqué. Le nom pris entre-temps : le suivant.
     #[tokio::test]

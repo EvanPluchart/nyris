@@ -285,10 +285,16 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir(path)
 }
 
-/// Donne à `target` les droits de `source` (Unix ; sous Windows, un dossier garde ceux qu'il hérite).
+/// Donne au dossier `target` les droits du dossier `source`, plus l'écriture pour son propriétaire : en lecture
+/// seule, l'annulation ou la suppression ne pourrait plus le vider (Unix ; sous Windows, il garde ceux qu'il
+/// hérite).
 fn same_mode(source: &Path, target: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    std::fs::set_permissions(target, source.metadata()?.permissions())?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = source.metadata()?.permissions().mode() | 0o200;
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode))?;
+    }
     let _ = (source, target);
     Ok(())
 }
@@ -655,10 +661,18 @@ mod tests {
         set(&repo.join(".secrets"), 0o700);
         set(&repo.join(".secrets/a"), 0o750);
         set(&repo.join("conf"), 0o711);
+        write(&repo.join(".secrets/ro/f"), "F");
+        set(&repo.join(".secrets/ro/f"), 0o444);
+        set(&repo.join(".secrets/ro"), 0o555);
         assert!(copy_includes(&repo, &wt, BUDGET).await.is_empty());
         assert_eq!(mode(&wt.join(".secrets")), 0o700);
         assert_eq!(mode(&wt.join(".secrets/a")), 0o750);
         assert_eq!(mode(&wt.join("conf")), 0o711);
+        // Dossier en lecture seule : copié inscriptible par son propriétaire, pour qu'il puisse partir ;
+        // un fichier garde ses droits exacts.
+        assert_eq!(mode(&wt.join(".secrets/ro")), 0o755);
+        assert_eq!(mode(&wt.join(".secrets/ro/f")), 0o444);
+        set(&repo.join(".secrets/ro"), 0o755);
         assert_eq!(read(&wt.join("conf/.env")), "E");
     }
 
