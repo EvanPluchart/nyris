@@ -1290,6 +1290,12 @@ fn card_label(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> String {
         } else {
             "en veille".into()
         },
+        // Ce que disent ◐ et ✕ (`card::dot`).
+        match ws.setup_state.as_str() {
+            "running" => "setup en cours".into(),
+            "failed" => "setup en échec".into(),
+            _ => String::new(),
+        },
         if ws.unread {
             "non lu".into()
         } else {
@@ -1346,6 +1352,27 @@ mod tests {
     use crate::sidebar::options;
     use crate::sidebar::plan::{Empty, fixture};
     use crate::sidebar::state::{CardStyle, Filters, GroupBy, ProjectOrder, SidebarDoc};
+
+    /// Setup en cours ou en échec (◐, ✕) : lu aussi, juste après l'état des terminaux.
+    #[test]
+    fn card_label_tells_the_setup_state() {
+        let snap = v1::ProjectSnapshot::default();
+        let ws = |setup: &str| v1::Workspace {
+            display_name: "x".into(),
+            branch: "b".into(),
+            live_terminals: 1,
+            setup_state: setup.into(),
+            ..Default::default()
+        };
+        for (setup, want) in [
+            ("running", "x, branche b, 1 terminal actif, setup en cours"),
+            ("failed", "x, branche b, 1 terminal actif, setup en échec"),
+            ("succeeded", "x, branche b, 1 terminal actif"),
+            ("", "x, branche b, 1 terminal actif"),
+        ] {
+            assert_eq!(card_label(&ws(setup), &snap), want);
+        }
+    }
 
     struct S<'a> {
         view: Entity<SidebarView>,
