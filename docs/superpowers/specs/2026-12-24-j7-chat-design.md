@@ -689,7 +689,9 @@ Un seul lecteur-écrivain pour les trois protocoles (Orca : `jsonl-rpc/`). Il g�
   contenu de chaque fichier de la liste, dans l'ordre, comme `projects/trust.rs` pour les scripts de J3) **et la
   question revient quand ils changent** — pourquoi : une réponse par racine couvrirait sinon un worktree où l'on a
   extrait la branche d'une PR externe avec des hooks nouveaux. L'empreinte est recalculée au lancement de chaque
-  processus de chat, dans le dossier de l'espace.
+  processus de chat, dans le dossier de l'espace. Exception (J8d décision 8, pré-vol J8 C9) : `.claude/settings.local.json`
+  lu comme objet JSON est haché sans sa clé `disabledMcpjsonServers`, que Nyris écrit lui-même ; un fichier illisible ou
+  qui n'est pas un objet garde l'empreinte de ses octets.
 - Décision : **avant le oui, aucun `thread/start` de Codex ni `--skip-trust` de Gemini** — pourquoi : Nyris n'écrit
   jamais une confiance que l'utilisateur n'a pas donnée.
 
