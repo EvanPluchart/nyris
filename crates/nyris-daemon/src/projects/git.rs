@@ -63,6 +63,19 @@ pub(crate) async fn git_locked(
     operands: &[&OsStr],
     mode: Mode,
 ) -> Result<String, v1::Error> {
+    let cmd = command(cwd, args, operands, mode);
+    exec(lock, cwd, cmd, mode, |_| {}).await
+}
+
+/// Lance `cmd`, git préparé par `command` pour `cwd` et `mode` ; stdout si git réussit. `on_line` : chaque
+/// ligne de stderr d'un git long (`Long`, `Fetch`).
+async fn exec(
+    lock: Option<OwnedMutexGuard<()>>,
+    cwd: &Path,
+    cmd: Command,
+    mode: Mode,
+    on_line: impl FnMut(&str),
+) -> Result<String, v1::Error> {
     // Un `current_dir` absent ferait `NotFound` au lancement, pris à tort pour git absent.
     if !cwd.is_dir() {
         return Err(err(
@@ -70,9 +83,8 @@ pub(crate) async fn git_locked(
             format!("{} is not a directory", cwd.display()),
         ));
     }
-    let cmd = command(cwd, args, operands, mode);
     let out = match mode {
-        Mode::Long | Mode::Fetch => run_long(cmd, lock).await?,
+        Mode::Long | Mode::Fetch => run_lines(cmd, lock, on_line).await?,
         // `lock` tenu jusqu'à la fin.
         Mode::Read | Mode::Write => run(cmd, GIT_TIMEOUT).await?,
     };
@@ -390,26 +402,12 @@ pub(crate) async fn git_progress(
     operands: &[&OsStr],
     on_line: impl FnMut(&str),
 ) -> Result<String, v1::Error> {
-    if !cwd.is_dir() {
-        return Err(err(
-            "not_found",
-            format!("{} is not a directory", cwd.display()),
-        ));
-    }
-    let guard = Some(write_lock(cwd).await);
+    // Le verrou, rendu à la mort de git, dit à qui nettoie après un clonage annulé qu'il peut le faire.
+    let lock = Some(write_lock(cwd).await);
     let mut cmd = command(cwd, args, operands, Mode::Long);
+    // La défense contre `insteadOf` → `ext::` : à garder.
     cmd.env("GIT_ALLOW_PROTOCOL", TRANSPORTS);
-    let out = run_lines(cmd, guard, on_line).await?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        return Err(err(failure_code(&stderr), stderr));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// `run_lines`, sans suivre les lignes.
-async fn run_long(cmd: Command, lock: Option<OwnedMutexGuard<()>>) -> Result<Output, v1::Error> {
-    run_lines(cmd, lock, |_| {}).await
+    exec(lock, cwd, cmd, Mode::Long, on_line).await
 }
 
 /// Fin de stderr gardée pour le message d'échec : un distant bavard ne remplit pas la mémoire du démon.
@@ -832,7 +830,7 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sleep 20 & echo fait; exit 3");
         let start = std::time::Instant::now();
-        let out = run_long(cmd, None).await.unwrap();
+        let out = run_lines(cmd, None, |_| {}).await.unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
         assert_eq!(
             (out.status.code(), out.stdout),
