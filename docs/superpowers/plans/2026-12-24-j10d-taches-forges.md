@@ -53,17 +53,23 @@ reprend une forme le dit dans son en-tête ; notices en tâche 9.
 
 ## Numéros de J10d (bloc fixé par J10a, repris tel quel)
 
+Nombres réels (Amendement (pré-vol J9/J10, C2)).
+
 | Message ou ressource | Bloc J10d | Pris par ce plan | Laissé libre |
 |---|---|---|---|
-| `Request` | `J9_END+45`…`J9_END+52` | +45 `task_items_list`, +46 `task_item_get`, +47 `task_item_update`, +48 `task_source_hide`, +49 `projects_v2_list`, +50 `projects_v2_get`, +51 `projects_v2_field_set` | +52 |
-| `Response` | `J9_END+16`…`J9_END+19` | +16 `task_items`, +17 `task_item`, +18 `projects_v2` | +19 |
+| `Request` | 260…267 | 260 `task_items_list`, 261 `task_item_get`, 262 `task_item_update`, 263 `task_source_hide`, 264 `projects_v2_list`, 265 `projects_v2_get`, 266 `projects_v2_field_set` | 267 |
+| `Response` | 124…127 | 124 `task_items`, 125 `task_item`, 126 `projects_v2` | 127 |
 | `Event`, `AppCommand` | aucun | page ouverte par `PageOpen { page: "tasks" }` (J8a) | — |
 | Messages de `tasks.proto` | champs 1–19 | les siens | 20–29 : J10e |
 | `WorkspaceUpdate.linked_issue` | — | aucun numéro : forme élargie déjà acceptée par J5d T1 | — |
 | Capacité | `tasks.v1` | `CAP_TASKS` | — |
 
 Règles de la table de J10a ; fichiers partagés avec J10b : `daemon.proto`, `crates/nyris-protocol/src/lib.rs`,
-`crates/nyris-cli/src/main.rs` (aucune sous-commande ici), `rail.rs` et `commands.rs` (J10c y ajoute « Activité »).
+`crates/nyris-cli/src/main.rs` (aucune sous-commande ici), `rail.rs` et `commands.rs` (J10c y ajoute « Activité »), et
+(Amendement (pré-vol J9/J10, C10)) `crates/nyris-runtime/src/client.rs`, `crates/nyris-daemon/src/server.rs`,
+`crates/nyris-daemon/src/projects/create.rs` (J10d T5 ; J10b T2) et `crates/nyris-daemon/src/agents/launch.rs` (J10d T5 ;
+J10b T6). Le second fusionné garde les lignes des deux et additionne les décomptes par catégorie de `commands.rs`
+(Amendement (pré-vol J9/J10, C12)).
 
 ## Global Constraints
 
@@ -138,7 +144,8 @@ forge.rs` (J5d).
     iteration | issue_type */; repeated ProjectV2Option options = 4; }` ; `ProjectV2Option { string id = 1; string
     name = 2; }` ; `ProjectV2View { string id = 1; string name = 2; string layout = 3 /* table | board | roadmap */;
     string group_by_field_id = 4; repeated string sort = 5; }` ; `ProjectV2Item { string id = 1; TaskItem item = 2;
-    map<string, string> values = 3; }` ; `ProjectV2 { string id = 1; string title = 2; string owner = 3; int32 number
+    map<string, string> values = 3; }` (Amendement (pré-vol J9/J10, C17) : `map<` admis ici, réponse seulement ; la règle
+    de J8 est « aucun `map<` dans un message atteint par une méthode confirmable », jamais dans une requête) ; `ProjectV2 { string id = 1; string title = 2; string owner = 3; int32 number
     = 4; repeated ProjectV2Field fields = 5; repeated ProjectV2View views = 6; repeated ProjectV2Item items = 7;
     string next_cursor = 8; }` ; `ProjectsV2 { repeated ProjectV2 projects = 1; }` ;
   - `ProjectsV2List { string host = 1; string owner = 2 /* vide : organisations et utilisateur du compte */; }` ;
@@ -418,6 +425,9 @@ settings_window/mod.rs` ; Test : `#[cfg(test)]` de `integrations.rs`.
 - [ ] **Step 5 :** commit « J10d : bout en bout, notices, features.md ».
 
 ## `docs/features.md` : lignes de J10d
+
+Chaque ligne est retrouvée **par son texte** : les numéros sont ceux de l'écriture du plan et peuvent avoir glissé
+(Amendement (pré-vol J9/J10, C15)).
 
 | Ligne | Après J10d | Tâche |
 |---|---|---|

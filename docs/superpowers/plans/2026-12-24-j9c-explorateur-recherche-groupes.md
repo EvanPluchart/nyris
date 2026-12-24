@@ -61,7 +61,11 @@ Ordre : **1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12
 
 - **Fichiers partagés avec J9b** : table « Fusion de J9b et J9c » de J9a. J9c écrit ses liaisons dans un bloc
   `// J9c` de `defaults.rs` et ses commandes dans un bloc `// J9c` de `commands.rs`. Le second fusionné rend l'onglet
-  d'aperçu et ⌘⇧T « par groupe » (`tab_bar::preview_title` et `reopen_closed` de J9b, appelés par groupe).
+  d'aperçu et ⌘⇧T « par groupe » (`tab_bar::preview_title` et `reopen_closed` de J9b, appelés par groupe). Table complétée par le pré-vol
+  (Amendement (pré-vol J9/J10, C10) : `nyris-protocol/src/lib.rs`, `client.rs`, CLI et app `main.rs`).
+- **Décomptes** (Amendement (pré-vol J9/J10, C12)) : Chaque tâche qui ajoute une commande de palette met à jour, dans la même tâche, le décompte de sa catégorie dans
+  les tests de `commands.rs` (convention de J3b à J5e ; `every_command_is_wired` de `shell.rs` reste vert) ; à la fusion avec J9b, le
+  second fusionné additionne les deux plans.
 
 ## Global Constraints
 

@@ -142,6 +142,11 @@ les lignes des deux (règle de J6) :
 | `crates/nyris-app/src/tab_bar.rs`, `tab_area.rs` | onglet d'aperçu, ⌘⇧T, titre modifié | barre par groupe ; le second fusionné rend l'aperçu et ⌘⇧T « par groupe » |
 | `crates/nyris-daemon/src/server.rs` | bras 208–214, `ClientCaps.editor`, `EditorBuffersDirty` | `ClientCaps.layout_groups`, `layout_level` 3 |
 | `crates/nyris-app/src/view_slot.rs` | sorte `editor` | aucune (J9c ouvre par `open_file`) |
+| `crates/nyris-protocol/src/lib.rs` (Amendement (pré-vol J9/J10, C10)) | `CAP_EDITOR` (T1) | `CAP_LAYOUT_GROUPS` (T12) |
+| `crates/nyris-runtime/src/client.rs` (C10) | méthodes `editor_*`, `git_blame`, `text_format` (T1) | `layout.groups.v1` annoncée (T12) |
+| `crates/nyris-cli/src/main.rs` (C10) | `file open` (T14) | Hello (T12) |
+| `crates/nyris-app/src/main.rs` (C10) | modules `editor` (T2, T6) | modules `files_panel`, `quick_open` (T1, T7) |
+| décomptes de `commands.rs` (Amendement (pré-vol J9/J10, C12)) | catégories de l'éditeur | catégories de l'explorateur, des groupes ; le second fusionné additionne |
 
 ## Carte du parallélisme
 

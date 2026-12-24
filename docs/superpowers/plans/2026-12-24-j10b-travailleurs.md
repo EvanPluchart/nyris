@@ -18,7 +18,7 @@ n'obtient l'accès complet, ni une permission d'outil, sans un geste de l'humain
 
 **Architecture :**
 - **Protocole** : section `// J10b` de `orchestration.proto` ; `Workspace.created_by_dispatch`,
-  `OperationResult.dispatch_id`, `CleanupRules.orchestration_worker_days` ; capacité `orchestration.workers.v1`
+  `OperationResult.dispatch_id`, `CleanupPolicy.orchestration_worker_days` (Amendement (pré-vol J9/J10, C9)) ; capacité `orchestration.workers.v1`
   (`CAP_ORCH_WORKERS`).
 - **Runtime** (pur) : `nyris-runtime/src/{preamble.rs,tmux.rs}`.
 - **Démon** : `orch/workers/{mod.rs,start.rs,launch.rs,item.rs,settle.rs,observe.rs,life.rs,limits.rs,permissions.rs}`,
@@ -57,18 +57,20 @@ denied.ts`, `src/cli/specs/agent-hooks.ts`, `src/cli/specs/core.ts` (`claude-tea
   de CLI, testés ensemble. La tâche 10 touche démon, CLI et app ; la tâche 7 touche `notify.rs` (contrôle Q10).
 - `OrchDispatch` de la spec §5.22 (noms indicatifs) n'est pas une requête : `dispatch --task --terminal [--inject]` est
   la forme basse de `WorkerStart { terminal_id }` ; `dispatch-show` lit `WorkerGet` ; `brief` est `OrchBrief`.
-- Ajouts : `OrchLimitsGet`/`OrchLimitsSet` (les bornes « écrites par l'app seule » ont besoin d'une requête ; aucune
+- Ajouts : `TeamRegister` (Amendement (pré-vol J9/J10, C6) : écrit `bypass_consented` de l'équipe) ; `OrchLimitsGet`/`OrchLimitsSet` (les bornes « écrites par l'app seule » ont besoin d'une requête ; aucune
   écriture générique de `daemon_settings` n'existe) ; `CodexPrepared`.
 
 ## Numéros de J10b (bloc fixé par J10a, repris tel quel)
 
+Nombres réels (Amendement (pré-vol J9/J10, C2)).
+
 | Message ou ressource | Bloc J10b | Pris par ce plan | Laissé libre |
 |---|---|---|---|
-| `Request` | `J9_END+21`…`J9_END+38` | +21 `worker_start`, +22 `worker_get`, +23 `worker_read`, +24 `worker_list`, +25 `worker_stop`, +26 `worker_abandon`, +27 `worker_release`, +28 `worker_keep_open`, +29 `worker_deny`, +30 `worker_approve`, +31 `orch_brief`, +32 `codex_prepare`, +33 `team_tmux`, +34 `orch_limits_get`, +35 `orch_limits_set` | +36…+38 |
-| `Response` | `J9_END+9`…`J9_END+13` | +9 `worker`, +10 `workers`, +11 `worker_output`, +12 `orch_limits`, +13 `codex_prepared` | — |
-| `Workspace` | `J9_END+1` | `created_by_dispatch` | — |
-| `OperationResult` | `J9_END+1` | `dispatch_id` | — |
-| `CleanupRules` (J5e) | premier libre | `orchestration_worker_days` | — |
+| `Request` | 236…253 | 236 `worker_start`, 237 `worker_get`, 238 `worker_read`, 239 `worker_list`, 240 `worker_stop`, 241 `worker_abandon`, 242 `worker_release`, 243 `worker_keep_open`, 244 `worker_deny`, 245 `worker_approve`, 246 `orch_brief`, 247 `codex_prepare`, 248 `team_tmux`, 249 `orch_limits_get`, 250 `orch_limits_set`, 251 `team_register` (Amendement (pré-vol J9/J10, C6)) | 252, 253 |
+| `Response` | 117…121 | 117 `worker`, 118 `workers`, 119 `worker_output`, 120 `orch_limits`, 121 `codex_prepared` | — |
+| `Workspace` | 54 | `created_by_dispatch` | — |
+| `OperationResult` | 11 | `dispatch_id` | — |
+| `CleanupPolicy` (J5e : 1–8) | 9 | `orchestration_worker_days` (Amendement (pré-vol J9/J10, C9)) | — |
 | Messages J10a (`orchestration.proto`) | champs 20–29 | `OrchChanged.pending_proposals = 20` (`uint32`), `OrchChanged.waiting_dispatches = 21` (`repeated string`, travailleurs qui attendent l'humain) | 22–29 |
 | Capacité | `orchestration.workers.v1` | `CAP_ORCH_WORKERS` | — |
 | `daemon_settings` | — | `orchestration.maxDepth`, `orchestration.maxLiveWorkers`, `orchestration.maxLiveWorkersPerRun` | — |
@@ -77,7 +79,12 @@ Règles de la table de J10a : un plan qui manque de place s'arrête et le signal
 tâche 1 renumérote dans le bloc J10b et met à jour la table **de J10a et celle-ci**.
 
 **Fichiers partagés avec J10d (parallèle) :** `daemon.proto` (oneofs, blocs disjoints), `crates/nyris-cli/src/main.rs`
-(sous-commandes), `crates/nyris-protocol/src/lib.rs` (constantes). Le second fusionné garde les lignes des deux.
+(sous-commandes), `crates/nyris-protocol/src/lib.rs` (constantes), et (Amendement (pré-vol J9/J10, C10))
+`crates/nyris-runtime/src/client.rs`, `crates/nyris-daemon/src/server.rs`, `crates/nyris-daemon/src/projects/create.rs`
+(J10b T2 : `created_by_dispatch` ; J10d T5 : espace depuis un élément), `crates/nyris-daemon/src/agents/launch.rs`
+(J10b T6 ; J10d T5), `rail.rs` et `commands.rs`. Le second fusionné garde les lignes des deux ; il additionne aussi les
+décomptes par catégorie de `commands.rs` (Amendement (pré-vol J9/J10, C12) : chaque tâche qui ajoute une commande de
+palette met à jour le décompte de sa catégorie dans la même tâche).
 
 ## Global Constraints
 
@@ -156,6 +163,8 @@ démon, `nice -n 10`, `-j 3`, `--test-threads=3`, pty-host construit avant les t
     caller = 1; string dispatch_id = 2; bool inject = 3; }` (réponse `Worker`) ;
   - `CodexPrepare { Caller caller = 1; string account_id = 2; }` ; `CodexPrepared { repeated string approved = 1; bool
     trusted = 2; }` ;
+  - `TeamRegister { Caller caller = 1; string team_id = 2; bool bypass_kept = 3; }` → `Empty ok` (Amendement (pré-vol
+    J9/J10, C6)) ;
   - `TeamTmux { Caller caller = 1; string team_id = 2; repeated string argv = 3; string pane = 4; }` (réponse
     `WorkerOutput`, `source` = `tmux`) ;
   - `OrchLimitsGet {}` ; `OrchLimitsSet { uint32 max_depth = 1; uint32 max_live_workers = 2; uint32
@@ -163,11 +172,11 @@ démon, `nice -n 10`, `-j 3`, `--test-threads=3`, pty-host construit avant les t
     max_live_workers_per_run = 3; uint32 live_workers = 4; }` ;
   - `OrchChanged` (J10a) gagne `uint32 pending_proposals = 20; repeated string waiting_dispatches = 21;` ;
   - `project.proto` : `Workspace.created_by_dispatch` ; `worktree.proto` : `OperationResult.dispatch_id` ;
-    `upkeep.proto` : `CleanupRules.orchestration_worker_days` (`uint32`, 0 → 1).
+    `upkeep.proto` : `CleanupPolicy.orchestration_worker_days = 9` (`uint32`, 0 → 1 ; Amendement (pré-vol J9/J10, C9)).
   - `lib.rs` : `pub const CAP_ORCH_WORKERS: &str = "orchestration.workers.v1";` ; `client.rs` : une méthode par
     requête, `require(CAP_ORCH_WORKERS)` ; `worker_start` rend `OperationStarted` (forme de `workspace_create`).
   - `server.rs` : capacité annoncée ; bras en `unsupported` jusqu'à leur tâche ; `mutates()` gagne les requêtes à
-    `request_id`, `CodexPrepare`, `TeamTmux`, `OrchLimitsSet`.
+    `request_id`, `CodexPrepare`, `TeamRegister`, `TeamTmux`, `OrchLimitsSet`.
 - [ ] **Step 0 :** numéros de la table libres (`grep -n` dans `daemon.proto`, `project.proto`, `worktree.proto`,
   `upkeep.proto`) ; sinon renuméroter dans le bloc et mettre à jour les deux tables.
 - [ ] **Step 1 : tests rouges** : `workers_messages_roundtrip` (`WorkerStart` complet ; `Worker` à `next` de deux
@@ -203,10 +212,14 @@ workers.rs` (neuf), `crates/nyris-cli/tests/orchestration.rs`.
       `base_branch` ; `setup` : `run`, `skip`, `inherit` = règle de J6b ; la CLI n'envoie jamais d'empreinte
       approuvée, J8b règle 9), `parent_id` = parent du placement ; `created_by_dispatch` posé sur l'espace créé ;
       `keep_open` vrai par défaut pour un espace neuf ; ligne `orch_dispatches` en `starting` (`depth` = profondeur de
-      l'appelant + 1) ; lancement (tâche 3) ; `OperationResult { workspace_id, dispatch_id }`.
+      l'appelant + 1) ; lancement (tâche 3) ; `OperationResult { workspace_id, dispatch_id }`. Amendement (pré-vol
+      J9/J10, C7) : `effect_started()` (J10a T5) est appelé avant `projects::create` ; un échec après (dont
+      `agent_readiness_timeout` de la tâche 3) est rangé dans le reçu, donc un `--retry-request` ne crée jamais un
+      second espace ni un second agent ; un refus avant (bornes, `task_not_ready`, `confirmation_required`) se relance.
     - setup non approuvé : affectation `starting`, `waiting = "repo_trust"`, `next: ["attend l'humain : confiance du
       dépôt"]` ; l'opération se termine avec ce reçu ; quand l'humain approuve dans l'app (J3c, `hook_trust`), le démon
-      reprend le lancement (`workers::resume_after_trust(workspace_id)`).
+      reprend le lancement (`workers::resume_after_trust(workspace_id)`) avec la surface et le préambule rangés dans
+      l'affectation (colonnes `surface`, `preamble` : Amendement (pré-vol J9/J10, C11)).
   - `db/projects.rs` : `created_by_dispatch` lu et écrit ; `Workspace.created_by_dispatch` rempli.
   - CLI `orch_workers.rs` : `WorkerStart` en arguments clap (`--task | --spec | --spec-file`, `--agent | --terminal`,
     `--worktree current|<sélecteur>|new-child|new-top-level`, `--project`, `--base-branch`, `--name`, `--model`,
@@ -272,7 +285,7 @@ start.rs,orch/runs.rs,confirm.rs,server.rs}`, `crates/nyris-cli/src/orch_workers
       sender }` ; terminal marqué ;
     - accès complet (`--full-access` → `PERMISSION_FULL_ACCESS`) : appelant non `Desktop` sans `human_gesture` →
       `confirmation_required`, rien créé ; `--yes` n'existe pas sur `worker-start` ;
-    - `OrchBrief { inject }` : rend le préambule ; `inject` → le renvoie par `Sender::send` (coordinateur, humain ou
+    - `OrchBrief { inject }` : rend le préambule rangé (`orch_dispatches.preamble`, écrit au lancement ; C11) ; `inject` → le renvoie par `Sender::send` (coordinateur, humain ou
       l'affectation elle-même).
   - `confirm.rs` : `lifts_permissions` (J8b) gagne `WorkerStart` en accès complet et `WorkerStart { terminal_id }`
     vers un agent en accès complet ; `describe(WorkerStart)` → « Lancer <Agent> en accès complet comme travailleur de
@@ -497,18 +510,19 @@ start.rs,server.rs}`, `crates/nyris-cli/src/agent.rs` (J8b) ; Test : `#[cfg(test
 
 ### Task 9 : nettoyage — règle « Travailleurs d'orchestration » et bloquant
 
-**Files :** Modify `crates/nyris-daemon/src/upkeep/{rules.rs,blockers.rs}` (J5e ; noms relevés au Step 0 dans le plan
-J5e), `crates/nyris-app/src/settings_window/` (page de nettoyage de J5e, champ de jours) ; Test : `#[cfg(test)]` des
+**Files :** Modify `crates/nyris-daemon/src/upkeep/{policy.rs,rules.rs}` (J5e ; Amendement (pré-vol J9/J10, C9) : il
+n'y a pas de `blockers.rs`), `crates/nyris-app/src/settings_window/` (page de nettoyage de J5e, champ de jours) ; Test : `#[cfg(test)]` des
 deux modules, `tests/upkeep.rs` (J5e).
 
 **Interfaces :**
-- Consumes : `Blocker` (20 valeurs d'Orca), `PROTECTIONS`, `Input`, règles `CleanupRules.orchestration_workers` (J5e,
-  posée « sans effet ») ; `created_by_dispatch`, `orch_dispatches`.
-- Produces : `Blocker::OrchestrationWorker` (chaîne `orchestration_worker`, « travailleur d'orchestration actif »),
-  rangé juste après `LiveAgent` ; posé quand une affectation non réglée vit dans l'espace ; la règle
+- Consumes : `Blocker` et `PROTECTIONS` (15) de `rules.rs`, `Input`, `Rules.orchestration_workers` de `policy.rs`
+  (`CleanupPolicy.orchestration_workers = 8`, J5e, posée « sans effet ») ; `created_by_dispatch`, `orch_dispatches`.
+- Produces : `Blocker::OrchestrationWorker` (id `orchestration-worker`, forme des ids de J5e, « travailleur
+  d'orchestration actif »), rangé juste après `LiveAgent` et inséré après `live-agent` dans `PROTECTIONS` (15 → 16) ;
+  `Rules` gagne `orchestration_worker_days: u32` (`normalize` : absent → 1, borné par `MIN_DAYS`/`MAX_DAYS`) ; posé quand une affectation non réglée vit dans l'espace ; la règle
   `orchestration_workers` (désactivée par défaut) retient un espace `created_by_dispatch` dont l'affectation est réglée
   **et** libérée depuis `orchestration_worker_days` jours (1 par défaut) ; champ « jours » dans la page de nettoyage.
-- [ ] **Step 0 :** relever dans le plan J5e (tâche « règles ») les noms exacts du module et de `Blocker`.
+- [ ] **Step 0 :** (noms relevés par le pré-vol, C9 : `policy.rs::Rules`, `rules.rs::{Blocker, PROTECTIONS}`.)
 - [ ] **Step 1 : tests rouges** : `cleanup_worker_blocker` (affectation non réglée → bloquant après `live-agent` ;
   réglée → absent) ; `worker_rule_disabled_by_default` ; `worker_rule_after_days` (libérée depuis 1 j + 1 ms → retenue ;
   non libérée → non).
@@ -539,7 +553,12 @@ server.rs`, `crates/nyris-cli/src/main.rs`, `crates/nyris-app/src/agents/launch_
     bool, … }`.
   - `orch/teams.rs` : équipe = `team_id` (uuid) lié au terminal de tête (jeton de J6 vérifié par `resolve`) ;
     `bypass_consented` rangé **à la création de l'équipe**, vrai seulement si `consent::human` tenait quand
-    `claude-teams` l'a enregistrée (jamais recalculé par appel : `nyris tmux` est lancé par `claude`, pas par un TTY) ;
+    `claude-teams` l'a enregistrée (jamais recalculé par appel : `nyris tmux` est lancé par `claude`, pas par un TTY).
+    Amendement (pré-vol J9/J10, C6) : la création est `TeamRegister` (Request 251), envoyée par `claude-teams` avant
+    l'`exec` ; `pub(crate) async fn register(state, conn, p, req: v1::TeamRegister) -> Result<(), v1::Error>` range
+    `bypass_consented = req.bypass_kept &&` le verdict **du démon** pour cette connexion (`caller_human_possible` de
+    J8a, jamais l'affirmation de la CLI) ; `team_id` déjà connu → `invalid_argument` ; `TeamTmux` d'un `team_id`
+    inconnu → `invalid_argument`, rien servi ;
     `pub(crate) fn strip_bypass(argv: &mut Vec<String>) -> bool` (partagé avec la CLI : les quatre formes) ;
     `pub(crate) async fn serve(state, p, req: v1::TeamTmux) -> v1::WorkerOutput` : la cible (`-t %<n>`) doit être un
     panneau de **cette** équipe, sinon sortie 1 « can't find pane » ; `split-window` et `respawn-pane` → `limits::admit`
@@ -556,7 +575,8 @@ server.rs`, `crates/nyris-cli/src/main.rs`, `crates/nyris-app/src/agents/launch_
     agent ne les accorde pas » ; Unix : dossier `<NYRIS_HOME>/run/teams/<team_id>/bin/` avec un `tmux` exécutable
     (`#!/bin/sh` + `exec '<chemin absolu de $NYRIS_CLI>' tmux "$@"`, chemin entre apostrophes échappées), puis `exec`
     de `claude` avec `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`, `PATH=<cales>:$PATH`, `TMUX=/tmp/nyris-teams-<id>,<pid>,0`,
-    `TMUX_PANE=%0`, `NYRIS_TEAM_ID=<id>` ; Windows : `claude --teammate-mode in-process`, sans cale ; `nyris tmux …`
+    `TMUX_PANE=%0`, `NYRIS_TEAM_ID=<id>`, après `TeamRegister { team_id, bypass_kept }` (`bypass_kept` vrai si aucune
+    option n'a été retirée ; C6) ; Windows : `claude --teammate-mode in-process`, sans cale ; `nyris tmux …`
     caché → `TeamTmux { team_id: $NYRIS_TEAM_ID, argv }`, stdout et code de sortie rendus tels quels.
   - App : entrée « Claude (équipes) » du menu « Nouvel agent » (J6b) → onglet dont la commande est `"$NYRIS_CLI"
     claude-teams`.
@@ -568,7 +588,9 @@ server.rs`, `crates/nyris-cli/src/main.rs`, `crates/nyris-app/src/agents/launch_
     send-keys -t %1 echo ok Enter` → un terminal marqué créé, il lit `echo ok` ; `send-keys -t <terminal de
     l'utilisateur>` → refusé, rien lu ; coéquipier compté dans `live_workers` ; équipe d'un appelant non humain :
     `split-window 'claude --dangerously-skip-permissions'` et `respawn-pane` de même → coéquipier lancé sans l'option ;
-    `send-keys` vers un coéquipier en `blocked{permission}` → `term_send_refused`, rien lu) ; `menu_entry_runs_claude_teams` (app,
+    `send-keys` vers un coéquipier en `blocked{permission}` → `term_send_refused`, rien lu ; C6 : `TeamRegister {
+    bypass_kept: true }` depuis un terminal marqué d'agent → `bypass_consented` faux, option retirée quand même ;
+    `TeamTmux` d'une équipe non enregistrée → `invalid_argument`) ; `menu_entry_runs_claude_teams` (app,
     faux démon : l'entrée crée un onglet de commande `"$NYRIS_CLI" claude-teams`).
 - [ ] **Step 2 :** `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-runtime -p nyris-daemon -p
   nyris-cli -p nyris-app -- --test-threads=3 parse_verbs teams_strip shim_calls claude_teams_tmux menu_entry_runs`
@@ -598,6 +620,9 @@ delegation}.md` (commandes de J10b citées en code), `crates/nyris-cli/tests/fix
 - [ ] **Step 5 :** commit « J10b : bout en bout, guides, notices, features.md ».
 
 ## `docs/features.md` : lignes de J10b
+
+Chaque ligne est retrouvée **par son texte** : les numéros sont ceux de l'écriture du plan et peuvent avoir glissé
+(Amendement (pré-vol J9/J10, C15)).
 
 | Ligne | Après J10b | Tâche |
 |---|---|---|

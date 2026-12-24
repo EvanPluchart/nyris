@@ -37,10 +37,15 @@ forcé par menu, lecture seule au-delà de 1 Mio). Valeurs créditées en tâche
 
 **Écarts du plan avec la spec (faits du code) :**
 1. **Front matter par `MarkdownExtensions::frontmatter()`** : gpui-base 1.0.0 n'a pas de `FrontmatterPlugin`
-   (`markdown_ext.rs`) ; l'extension est posée par `TextView::markdown_extensions`.
+   (`markdown_ext.rs`) ; l'extension est posée par `TextView::markdown_extensions`. Amendement (pré-vol J9/J10, C16) :
+   `frontmatter` est un constructeur (`fn frontmatter(mut self) -> Self`) : l'appel est
+   `MarkdownExtensions::default().frontmatter()` ; le nœud YAML se rend en bloc de code (`format/markdown.rs`).
 2. **`SourceHit` n'est lu que par l'API publique** : `TextViewState::selected_source_range() -> Option<Range<usize>>`
    (notes de revue) et `source_offset_for_point(point) -> Option<SourceHit>` puis `SourceHit::offset()` (défilement
-   lié) ; `source_hit` est `pub(super)`.
+   lié) ; `source_hit` est `pub(super)`. Amendement (pré-vol J9/J10, C16) : `source_offset_for_point` et
+   `bounds_for_source_offset(offset, affinity: CaretAffinity)` rendent `None` sans `hit_testable` (faux par défaut), et
+   `selected_source_range` exige `selectable` (faux par défaut dans l'état) ; `TextView::markdown(id, md)` garde son
+   propre état, donc l'aperçu tient un `Entity<TextViewState>` et se rend par `TextView::new(&state)`.
 3. **Les occurrences d'une expression régulière sont surlignées par `set_decorations`** (`TextDecoration { range, style
    }` de gpui-base) : la recherche de gpui-base ne connaît que le texte et le mot entier.
 4. **`languages` n'était pas une clé de contribution de J8e** : la tâche 7 l'ajoute, avec `iconThemes` et `newFiles`
@@ -59,6 +64,9 @@ Ordre : **1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12
 | 5 | éditeur | 8–10 | `nyris-app/src/editor/{next_match.rs,goto_line.rs,regex_search.rs,status.rs}`, `keymap/defaults.rs` |
 | 6 | réglages | 11 | `nyris-app/src/{settings_window/editor.rs,commands.rs}` |
 | 7 | seule | 12 | bout en bout, `THIRD_PARTY_NOTICES.md`, `docs/features.md` |
+
+- **Décomptes** (Amendement (pré-vol J9/J10, C12)) : Chaque tâche qui ajoute une commande de palette met à jour, dans la même tâche, le décompte de sa catégorie dans
+  les tests de `commands.rs` (convention de J3b à J5e ; `every_command_is_wired` de `shell.rs` reste vert).
 
 ## Global Constraints
 
@@ -149,16 +157,18 @@ titres ; cases à cocher comme cases », ligne et colonne annoncées à l'aller 
 keymap/defaults.rs,commands.rs}` ; Test : `#[cfg(test)]` de `markdown/mod.rs`, `keymap/defaults.rs`.
 
 **Interfaces :**
-- Consumes : `EditorView`, `Buffer`, `LeafState.mode` (J9b), `TextView::markdown(id, md)`, `markdown_extensions(
-  MarkdownExtensions::frontmatter())`, `TextViewState::{set_text, source_offset_for_point, bounds_for_source_offset}`,
-  `Settings`.
+- Consumes : `EditorView`, `Buffer`, `LeafState.mode` (J9b), `TextView::new(&state)`, `markdown_extensions(
+  MarkdownExtensions::default().frontmatter())`, `TextViewState::{markdown, hit_testable, selectable, set_text,
+  source_offset_for_point, bounds_for_source_offset}`, `CaretAffinity`, `Settings` (Amendement (pré-vol J9/J10, C16) :
+  état `cx.new(|cx| TextViewState::markdown(&texte, cx).hit_testable(true).selectable(true))`, relu par `set_text`).
 - Produces :
   - `pub(crate) enum MdMode { Preview, Source, Split }` ; `pub(crate) fn initial_mode(size: u64, setting: &str) ->
     MdMode` (pure : > 1 Mio → `Source` ; sinon `markdown.defaultView` : `preview` (défaut), `source`, `split`) ;
     gardé dans `state.mode` de la feuille ;
   - `EditorView` d'un `.md` / `.markdown` : barre « Aperçu · Source · Côte à côte » ; l'aperçu se rend depuis le
     **même tampon** (J9b), relu 150 ms après la dernière frappe ; ⌘E (Ctrl+E) bascule Aperçu ↔ Source ;
-  - défilement lié en Côte à côte : ligne source en haut de l'éditeur → `bounds_for_source_offset` dans l'aperçu ;
+  - défilement lié en Côte à côte : ligne source en haut de l'éditeur → `bounds_for_source_offset(offset,
+    CaretAffinity::Downstream)` dans l'aperçu (C16) ;
     défilement de l'aperçu → `source_offset_for_point(point)` puis `SourceHit::offset()` → ligne de l'éditeur ; une
     garde empêche la boucle (le côté qui défile mène, 100 ms) ;
   - bloc ` ```mermaid ` montré en source avec la légende « Aperçu Mermaid : J12 ».
@@ -212,7 +222,7 @@ keymap/defaults.rs,commands.rs}` ; Test : `#[cfg(test)]` de `markdown/mod.rs`, `
 diff/notes.rs}` ; Test : `#[cfg(test)]` de `review.rs`.
 
 **Interfaces :**
-- Consumes : `TextViewState::selected_source_range()` (écart 2), `DiffAddNote` (⌘⇧A, J5b `diff/notes.rs`),
+- Consumes : `TextViewState::selected_source_range()` (écart 2 ; l'état de la tâche 1, `selectable(true)` : C16), `DiffAddNote` (⌘⇧A, J5b `diff/notes.rs`),
   `ReviewNoteSet`, `nyris-runtime/src/review.rs` (J5b).
 - Produces :
   - `pub(crate) fn source_lines(md: &str, range: Range<usize>) -> (u32, u32)` (pure : offsets → lignes 1-based de début

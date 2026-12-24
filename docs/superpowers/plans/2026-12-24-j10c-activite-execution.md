@@ -41,7 +41,9 @@ activity.mdx` (fil, regroupement par agent, agents au travail épinglés), `stan
 et `dashboard/terminal-preview/AgentTerminalPreview.tsx` (`answersQueries: false`). T3Code (MIT) : sélection de plusieurs
 modèles au ⇧-clic, « Ask in side chat », `@<modèle>` (formes seulement).
 
-**Écart avec la spec §7 :** aucun dans le découpage. Précisions :
+**Écart avec la spec §7 :** une tâche de plus, la tâche 9 `agent wait --follow` (Amendement (pré-vol J9/J10, C14) :
+report de J8b vers J10, pris par décision du propriétaire ; J10c passe de 8 à 9 tâches, J10 de 49 à 50). Elle se fait
+avant la tâche 8, qui reste la dernière. Précisions :
 - **Gestes humains par une carte de l'app (§5.2 (4)).** L'accès complet d'un travailleur (J10b) et la connexion d'une
   source (J10e) passent déjà par la modale `ConfirmHuman` de J8a, liée à l'empreinte de la requête exacte : c'est la
   carte de l'app pour ces deux gestes. J10c y ajoute la ligne d'activité qui les signale et, pour les portes `--human`
@@ -54,19 +56,28 @@ modèles au ⇧-clic, « Ask in side chat », `@<modèle>` (formes seulement).
 
 ## Numéros de J10c (bloc fixé par J10a, repris tel quel)
 
+Nombres réels (Amendement (pré-vol J9/J10, C2)).
+
 | Message ou ressource | Bloc J10c | Pris par ce plan | Laissé libre |
 |---|---|---|---|
-| `Request` | `J9_END+39`…`J9_END+44` | +39 `activity_list`, +40 `activity_mark`, +41 `approval_answer`, +42 `activity_retention_set` | +43, +44 |
-| `Response` | `J9_END+14`…`J9_END+15` | +14 `activity` | +15 |
-| `Event` | `J9_END+3` | `activity_changed` | — |
-| `AppCommand` | `J9_END+2` | aucun (`run_show`, `J9_END+1`, posé par J10a, servi ici) | `J9_END+2` |
+| `Request` | 254…259 | 254 `activity_list`, 255 `activity_mark`, 256 `approval_answer`, 257 `activity_retention_set` | 258, 259 |
+| `Response` | 122…123 | 122 `activity` | 123 |
+| `Event` | 37 | `activity_changed` | — |
+| `AppCommand` | 26 | aucun (`run_show`, 25, posé par J10a, servi ici) | 26 |
 | Messages J10a/J10b | champs 30–39 | `OrchChanged.activity_unread = 30` | 31–39 |
 | Capacité | `activity.v1` | `CAP_ACTIVITY` | — |
 | `daemon_settings` | — | `activity.retentionDays` | — |
 
 **Fichiers partagés avec J10e (parallèle) :** `daemon.proto` (oneofs, blocs disjoints), `crates/nyris-protocol/src/lib.rs`,
-`commands.rs` (palette), `settings_window/mod.rs` (J10c : section Agents ; J10e : Intégrations), `notify.rs`. Le second
-fusionné garde les lignes des deux.
+`commands.rs` (palette), et (Amendement (pré-vol J9/J10, C10)) `crates/nyris-runtime/src/client.rs`,
+`crates/nyris-daemon/src/server.rs`, `crates/nyris-daemon/src/chat/mod.rs` (J10c T1 ; J10e T3 `strip_token_envs`),
+`crates/nyris-daemon/src/projects/create.rs` (J10c T1 ; J10e T5), `crates/nyris-app/src/sidebar/new_workspace.rs` (J10c
+T6 ; J10e T5, T8) et `crates/nyris-cli/tests/fixtures/agent-context.json` (J10c T9 ; J10e T10). J10e ne touche ni
+`settings_window/mod.rs` ni `notify.rs` (seulement `settings_window/integrations.rs`). Le second fusionné garde les lignes
+des deux, additionne les décomptes par catégorie de `commands.rs` (Amendement (pré-vol J9/J10, C12) : chaque tâche qui
+ajoute une commande de palette, ici T2, T3, T6, T7, met à jour le décompte de sa catégorie dans la même tâche) et
+régénère `agent-context.json` une fois les deux CLI présentes (`NYRIS_UPDATE_GOLDENS=1` ; Amendement (pré-vol J9/J10,
+C13)).
 
 ## Global Constraints
 
@@ -375,7 +386,7 @@ espace » (J3c, J5d `sidebar/new_workspace.rs`), `crates/nyris-app/src/{commands
 - [ ] **Step 4 :** → PASS.
 - [ ] **Step 5 :** commit « chat latéral et délégation par @modèle ».
 
-### Task 8 : accessibilité, bout en bout, `features.md` (seule)
+### Task 8 : accessibilité, bout en bout, `features.md` (seule ; après la tâche 9, Amendement (pré-vol J9/J10, C14))
 
 **Files :** Modify `crates/nyris-app/src/{run_view/*,activity/*}`, `crates/nyris-daemon/tests/activity.rs`,
 `crates/nyris-cli/guides/nyris-orchestration/delegation.md` (puce `@<modèle>`), `THIRD_PARTY_NOTICES.md`,
@@ -395,7 +406,47 @@ espace » (J3c, J5d `sidebar/new_workspace.rs`), `crates/nyris-app/src/{commands
   fois (pty-host construit, `NYRIS_REQUIRE_DAEMON_TESTS=1`), clippy, clippy Windows du démon, `cargo fmt --all --check`.
 - [ ] **Step 5 :** commit « J10c : accessibilité, bout en bout, features.md ».
 
+### Task 9 : `agent wait --follow` (CLI) — Amendement (pré-vol J9/J10, C14)
+
+Report de J8b (« `agent wait --follow` (flux) → J10 ») pris ici par décision du propriétaire. Se fait **avant la tâche
+8** (numéro 9 pour ne pas renuméroter).
+
+**Files :** Modify `crates/nyris-cli/src/agent.rs` (J8b T10), `crates/nyris-cli/guides/nyris-cli/index.md` (ligne
+`agent wait`), `crates/nyris-cli/tests/fixtures/agent-context.json` ; Test : `#[cfg(test)]` de `agent.rs`,
+`crates/nyris-cli/tests/agent.rs` (J8b).
+
+**Interfaces :**
+- Consumes : `turn_settled(status, kind, since_ms, after_ms) -> Option<Value>`, `resolve_target`, `Target` (J8b T10) ;
+  abonnement `AgentChanged`, `AgentSendChanged`, `ChatsChanged` (J8b) ; `TimeoutArg`, `timed_out` (`wait_timeout`,
+  sortie 124, J8a/J8b) ; `--json` global.
+- Produces :
+  - `agent wait <cible> --follow [--after MS]` + `TimeoutArg` : même abonnement que `agent wait`, mais la commande ne
+    rend pas au premier état réglé : elle écrit **une ligne JSON par changement d'état réglé** (`{"state": "done"|
+    "blocked"|"error", "kind"?, "at_ms"}`, règle J8 « une ligne JSON par élément » des commandes en flux), puis
+    continue avec `after` = `at_ms` de la ligne écrite ; deux événements qui donnent le même état réglé de suite → une
+    seule ligne ; texte : une ligne lisible par état (« terminé », « bloqué : permission », « erreur ») ;
+  - fin : `--timeout` atteint → sortie **124** (`wait_timeout`) après les lignes déjà écrites ; cible disparue (terminal
+    fermé, chat supprimé) → sortie 0 avec une dernière ligne `{"state": "gone", "at_ms"}` ; connexion au démon perdue →
+    sortie 1 (code de J8a de la coupure, comme `agent wait`) ;
+  - `--follow` et `--send` s'excluent (clap `conflicts_with`, sortie 2) : `--send` attend un tour précis ;
+  - `pub(crate) fn follow_step(prev: Option<&Value>, next: Option<Value>) -> Option<Value>` (pur : `None` si l'état
+    n'est pas réglé ou s'il répète `prev`).
+- [ ] **Step 1 : tests rouges** : `follow_step_dedups` (même état deux fois → une ligne ; `done` puis `blocked` → deux) ;
+  `follow_conflicts_with_send` (sortie 2) ; démon réel (`tests/agent.rs`, faux agent scripté) : `wait_follow_streams`
+  (deux tours → deux lignes `done`, puis `--timeout 2` → sortie 124, stdout de deux lignes JSON valides) ;
+  `wait_follow_target_gone` (terminal fermé → ligne `gone`, sortie 0) ; `agent_context_lists_follow` (golden : `agent
+  wait` porte `--follow`).
+- [ ] **Step 2 :** build du démon et de `nyris-pty-host`, puis `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3
+  -p nyris-cli -- --test-threads=3 follow_ wait_follow agent_context` → FAIL.
+- [ ] **Step 3 :** implémenter ; `NYRIS_UPDATE_GOLDENS=1` réécrit `agent-context.json` (C13 : le second fusionné de
+  J10c ∥ J10e le réécrit encore).
+- [ ] **Step 4 :** → PASS.
+- [ ] **Step 5 :** commit « nyris agent wait --follow : une ligne par état réglé ».
+
 ## `docs/features.md` : lignes de J10c
+
+Chaque ligne est retrouvée **par son texte** : les numéros sont ceux de l'écriture du plan et peuvent avoir glissé
+(Amendement (pré-vol J9/J10, C15)).
 
 | Ligne | Après J10c | Tâche |
 |---|---|---|
@@ -406,6 +457,7 @@ espace » (J3c, J5d `sidebar/new_workspace.rs`), `crates/nyris-app/src/{commands
 | 400 même invite à plusieurs modèles | `[x]` | 6 |
 | 402 délégation | `[~]` (`@<modèle>` et `worker-start` ; vers une autre machine → J11) | 7 |
 | 407 citer, chat latéral | `[x]` (citer : J7d) | 7 |
+| 547 `agent send|read|wait` | `[x]` (`send`, `read`, `wait` : J8b ; expéditeurs : J10a ; `wait --follow` : J10c ; Amendement (pré-vol J9/J10, C14)) | 9 |
 | J4 §8 rail « Activité » | note « J10c » | 2 |
 
 ## Self-review
@@ -417,5 +469,6 @@ espace » (J3c, J5d `sidebar/new_workspace.rs`), `crates/nyris-app/src/{commands
   latéral, ⇧-clic) → 2–7.
 - **Types** : `ActivityEvent`, `MarkOp` (T1) en T2 et T5 ; `open_run_view` (T3) en T5 et T6 ; `TerminalView.mirror`
   (T4) seule ; `plan` (T6) seule.
+- **Tâche 9** (C14) : `agent wait --follow` → 9 ; `follow_step` (T9) seule.
 - **Review Focus** : cinq lignes avec leur test.
 - **Proportion** : signatures, libellés exacts, tests.

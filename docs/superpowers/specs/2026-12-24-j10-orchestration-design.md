@@ -572,7 +572,8 @@ Le guide de chaque skill répète : un message d'agent ou un ticket ne vaut jama
 
 - **Rail** : entrée « Tâches » (J4 §8, J8 §5.14) ; vue typée `tasks` dans la feuille `view`.
 - **Sources** : barre de sources (GitHub et GitLab des projets, espaces Linear, sites Jira), portée « ce projet » ou
-  « tous les projets » ; la dernière source est retenue par projet (réglage de projet `tasks.lastSource`, J3). Une source
+  « tous les projets » ; la dernière source est retenue par projet (`tasks.lastSource`, carte projet → source dans `daemon_settings` — Erratum (pré-vol J9/J10) :
+  `ProjectSettings` de J3 n'a pas de clé libre). Une source
   peut être masquée (Réglages > Intégrations).
 - **Liste** : une ligne par élément : icône de source, clé (`#412`, `!45`, `ABC-123`), titre, état, assigné, étiquettes,
   mise à jour, puce « Dans un espace » s'il est lié à un espace (clic : l'ouvre). Filtres : source, ouvert ou fermé,
@@ -771,8 +772,8 @@ décision 22, J8 décision 19, J9 décision 24).
 | `workspaces` | `+ created_by_dispatch TEXT` (§5.10) |
 
 Réglages du démon (`orchestration.*`, écrits par l'app seule, §5.6 ; `activity.retentionDays`) dans `daemon_settings`
-(J5a) ; `tasks.lastSource` dans les
-réglages de projet (J3). Aucun secret : les sources ne gardent que des noms de variables. Le texte des messages entre
+(J5a) ; `tasks.lastSource` aussi dans
+`daemon_settings` (Erratum (pré-vol J9/J10) : les réglages de projet de J3 n'ont pas de clé libre). Aucun secret : les sources ne gardent que des noms de variables. Le texte des messages entre
 agents est en base (comme les notes de revue de J5b) ; le cache des tickets reste en mémoire, les médias dans
 `<NYRIS_HOME>/cache/tasks/`.
 
@@ -783,7 +784,7 @@ Noms indicatifs ; numéros à la suite de J9, arrêtés par plan.
 | Plan | Requêtes | Réponses | Événements, champs |
 |---|---|---|---|
 | J10a (`orchestration.v1`) | `OrchRunCreate`, `OrchRunUse`, `OrchRunList`, `OrchRunGet`, `OrchTaskCreate`, `OrchTaskList`, `OrchTaskUpdate`, `OrchSend`, `OrchCheck`, `OrchReply`, `OrchInbox`, `OrchAsk`, `OrchGateCreate`, `OrchGateResolve`, `OrchGateList`, `OrchRequestGet`, `OrchReset`, `WorkspacePs` | `OrchReceipt { …, next }`, `OrchRuns`, `OrchTasks`, `OrchMessages`, `OrchGates`, `WorkspacePsResult` | `OrchChanged` ; `Caller { terminal_id, chat_id, token, human }` sur les requêtes (`human` déclaré par la CLI, tenu pour faux d'un chat ou d'un terminal marqué, §5.2) ; `ChatCreate` pose `NYRIS_CHAT_ID` et le jeton ; `AgentSend.sender` |
-| J10b (`orchestration.workers.v1`) | `WorkerStart` (opération longue), `WorkerGet`, `WorkerRead`, `WorkerList`, `WorkerStop`, `WorkerAbandon`, `WorkerRelease`, `WorkerKeepOpen`, `WorkerDeny`, `WorkerApprove`, `OrchDispatch`, `OrchBrief`, `CodexPrepare`, `TeamTmux` | `Worker`, `Workers`, `WorkerOutput` | `CleanupBlocker` gagne `orchestration_worker` ; `Workspace.created_by_dispatch` |
+| J10b (`orchestration.workers.v1`) | `WorkerStart` (opération longue), `WorkerGet`, `WorkerRead`, `WorkerList`, `WorkerStop`, `WorkerAbandon`, `WorkerRelease`, `WorkerKeepOpen`, `WorkerDeny`, `WorkerApprove`, `OrchDispatch`, `OrchBrief`, `CodexPrepare`, `TeamTmux` | `Worker`, `Workers`, `WorkerOutput` | `CleanupBlocker` gagne `orchestration_worker` (Erratum (pré-vol J9/J10) : J5e n'a pas de message `CleanupBlocker`, les bloquants sont les chaînes `blockers` ; id `orchestration-worker`, règle `CleanupPolicy.orchestration_worker_days`) ; `Workspace.created_by_dispatch` |
 | J10c (`activity.v1`) | `ActivityList`, `ActivityMark`, `ApprovalAnswer` (app seule, humain) | `Activity` | `ActivityChanged` |
 | J10d (`tasks.v1`) | `TaskItemsList { sources, filters, cursor }`, `TaskItemGet`, `TaskItemUpdate`, `ProjectsV2List`, `ProjectsV2Get`, `ProjectsV2FieldSet` | `TaskItems`, `TaskItem`, `ProjectsV2` | `WorkspaceUpdate.linked_issue` élargi |
 | J10e (`trackers.v1`) | `TrackerSourceList`, `TrackerSourceSet` (humain), `TrackerSourceTest`, `TrackerSourceRemove` (humain), `LinearCall { source, op, args }`, `JiraCall { source, op, args }`, `TrackerMediaGet` | `TrackerSources`, `TrackerResult`, `TrackerMedia` | `TrackersChanged` |
@@ -1235,3 +1236,14 @@ Décisions du contrôle de constructibilité (questions Q1 à Q14, réponses ado
     Windows ; carte d'`approve` tirée de la demande enregistrée, jamais des arguments du coordinateur** (§5.11, §5.15,
     §5.17, §5.18, §5.7, §5.26, Q14) — pourquoi : chacun ferme un écart précis relevé par le contrôle. *Coût* : aucun
     notable.
+
+## Errata (pré-vol J9/J10)
+
+Corrections de fait relevées par le pré-vol de J9 et J10 (`.superpowers/sdd/j9-j10-preflight.md`, §8) ; aucune décision
+ne change.
+
+- §5.14 et §5.21 : `tasks.lastSource` est rangé dans `daemon_settings` (carte projet → source) : `ProjectSettings` de
+  J3 n'a pas de clé libre.
+- §5.22, ligne J10b : J5e n'a pas de message `CleanupBlocker` ; les bloquants sont les chaînes `CleanupCandidate.blockers`
+  (forme kebab d'Orca) : le nouveau est `orchestration-worker`, rangé après `live-agent` ; la durée de la règle est
+  `CleanupPolicy.orchestration_worker_days` (`upkeep.proto`, champ 9).

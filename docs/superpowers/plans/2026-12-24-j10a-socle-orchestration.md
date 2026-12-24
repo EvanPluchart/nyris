@@ -62,34 +62,33 @@ notices en tâche 11.
 
 ## Numéros de tout J10 (table fixe, reprise telle quelle par J10b à J10e)
 
-**Les numéros de J9 ne sont pas connus à l'écriture** (plans J9 écrits en même temps ; J9 part de `Request` 192,
-`Response` 93, `Event` 32, `AppCommand` 23, migration `0014` attendue). Chaque case donne un décalage depuis le dernier
-numéro pris par J9 pour ce message (`J9_END`). **Le pré-vol de J10 relève les vrais `J9_END` dans les plans J9 fusionnés
-et réécrit cette table en nombres**, puis la tâche 1 vérifie qu'aucun n'est pris (Step 0).
+**Numéros réels** (Amendement (pré-vol J9/J10, C2)) : relevés dans la colonne « Libre après J9 » de J9a (les blocs de J9
+finissent là, jamais repris) : `Request` 216, `Response` 109, `Event` 35, `AppCommand` 25, migration `0015`. La tâche 1
+vérifie qu'aucun n'est pris (Step 0).
 
 | Message ou ressource | J10a | J10b | J10c | J10d | J10e | Libre après J10 |
 |---|---|---|---|---|---|---|
-| `Request` (oneof de `daemon.proto`) | `J9_END+1`…`J9_END+20` | `J9_END+21`…`J9_END+38` | `J9_END+39`…`J9_END+44` | `J9_END+45`…`J9_END+52` | `J9_END+53`…`J9_END+60` | `J9_END+61` |
-| `Response` (oneof) | `J9_END+1`…`J9_END+8` | `J9_END+9`…`J9_END+13` | `J9_END+14`…`J9_END+15` | `J9_END+16`…`J9_END+19` | `J9_END+20`…`J9_END+23` | `J9_END+24` |
-| `Event` (oneof) | `J9_END+1` `orch_changed`, `J9_END+2` réserve | — | `J9_END+3` `activity_changed` | — | `J9_END+4` `trackers_changed` | `J9_END+5` |
-| `AppCommand` (`cli.proto`, variantes du `oneof kind`) | `J9_END+1` `run_show` | — | `J9_END+2` réserve | — (page `tasks` par `PageOpen` de J8a) | — | `J9_END+3` |
+| `Request` (oneof de `daemon.proto`) | 216…235 | 236…253 | 254…259 | 260…267 | 268…275 | 276 |
+| `Response` (oneof) | 109…116 | 117…121 | 122…123 | 124…127 | 128…131 | 132 |
+| `Event` (oneof) | 35 `orch_changed`, 36 réserve | — | 37 `activity_changed` | — | 38 `trackers_changed` | 39 |
+| `AppCommand` (`cli.proto`, variantes du `oneof kind`) | 25 `run_show` | — | 26 réserve | — (page `tasks` par `PageOpen` de J8a) | — | 27 |
 | `AgentSend` (`agent.proto`, J6e : 1–8) | 9 `sender` | — | — | — | — | 10 |
 | `ChatSend` (`chat.proto`, J7a : 1–4) | 5 `sender` | — | — | — | — | 6 |
-| `WorkspaceCreate` (`worktree.proto`) | `J9_END+1` `no_parent` (23 si J9 n'y touche pas) | — | — | — | — | `J9_END+2` |
-| `Workspace` (`project.proto`) | — | `J9_END+1` `created_by_dispatch` (54 si J9 n'y touche pas) | — | — | — | `J9_END+2` |
-| `OperationResult` (`worktree.proto`) | — | `J9_END+1` `dispatch_id` (11 si J9 n'y touche pas) | — | — | — | `J9_END+2` |
-| `CleanupRules` (`upkeep.proto`, J5e) | — | premier libre : `orchestration_worker_days` | — | — | — | suivant |
+| `WorkspaceCreate` (`worktree.proto`) | 23 `no_parent` | — | — | — | — | 24 |
+| `Workspace` (`project.proto`) | — | 54 `created_by_dispatch` | — | — | — | 55 |
+| `OperationResult` (`worktree.proto`) | — | 11 `dispatch_id` | — | — | — | 12 |
+| `CleanupPolicy` (`upkeep.proto`, J5e : 1–8) | — | 9 `orchestration_worker_days` (Amendement (pré-vol J9/J10, C9)) | — | — | — | 10 |
 | Messages de `orchestration.proto` | crée les siens, champs 1–19 | crée les siens ; champs 20–29 des messages J10a | crée les siens ; champs 30–39 des messages J10a/J10b | — | — | — |
 | Messages de `tasks.proto` | — | — | — | crée le fichier et les siens, champs 1–19 | crée les siens ; champs 20–29 des messages J10d | — |
-| Migration | `J9_MIG+1` : `crates/nyris-daemon/migrations/<J9_MIG+1>_orchestration.sql` (attendu `0015`), **toutes** les tables de J10 | aucune | aucune | aucune | aucune | `J9_MIG+2` |
+| Migration | `crates/nyris-daemon/migrations/0015_orchestration.sql`, **toutes** les tables de J10 | aucune | aucune | aucune | aucune | `0016` |
 | Capacité | `orchestration.v1` (`CAP_ORCHESTRATION`) | `orchestration.workers.v1` (`CAP_ORCH_WORKERS`) | `activity.v1` (`CAP_ACTIVITY`) | `tasks.v1` (`CAP_TASKS`) | `trackers.v1` (`CAP_TRACKERS`) | — |
 
-**Requêtes, réponses et événement de J10a** (ordre de la table, à partir de `J9_END+1`) : `Request` +1
-`orch_run_create`, +2 `orch_run_use`, +3 `orch_run_list`, +4 `orch_run_get`, +5 `orch_task_create`, +6
-`orch_task_list`, +7 `orch_task_update`, +8 `orch_send`, +9 `orch_check`, +10 `orch_reply`, +11 `orch_inbox`, +12
-`orch_ask`, +13 `orch_gate_create`, +14 `orch_gate_resolve`, +15 `orch_gate_list`, +16 `orch_request_get`, +17
-`orch_reset`, +18 `workspace_ps` (+19, +20 libres) ; `Response` +1 `orch_receipt`, +2 `orch_runs`, +3 `orch_tasks`,
-+4 `orch_messages`, +5 `orch_gates`, +6 `workspace_ps_result` (+7, +8 libres) ; `Event` +1 `orch_changed`.
+**Requêtes, réponses et événement de J10a** : `Request` 216 `orch_run_create`, 217 `orch_run_use`, 218 `orch_run_list`,
+219 `orch_run_get`, 220 `orch_task_create`, 221 `orch_task_list`, 222 `orch_task_update`, 223 `orch_send`, 224
+`orch_check`, 225 `orch_reply`, 226 `orch_inbox`, 227 `orch_ask`, 228 `orch_gate_create`, 229 `orch_gate_resolve`, 230
+`orch_gate_list`, 231 `orch_request_get`, 232 `orch_reset`, 233 `workspace_ps` (234, 235 libres) ; `Response` 109
+`orch_receipt`, 110 `orch_runs`, 111 `orch_tasks`, 112 `orch_messages`, 113 `orch_gates`, 114 `workspace_ps_result`
+(115, 116 libres) ; `Event` 35 `orch_changed`.
 
 **Règles de la table** (celles de J8a) : une case vide n'ajoute rien ; un plan qui manque de place s'arrête et le
 signale, il ne déborde jamais sur le bloc d'un autre ; chaque plan écrit ses messages dans sa section commentée ; si un
@@ -132,7 +131,7 @@ Ordre : **(1 → 2) → (voie D : 3 → 4 → 5 → 6 → 7 ∥ voie C : 8 → 9
 **Fichiers que J10a crée :** `proto/nyris/v1/orchestration.proto` ; `crates/nyris-runtime/src/orch.rs`,
 `crates/nyris-runtime/skills/nyris-orchestration/SKILL.md` ; `crates/nyris-daemon/src/orch/{mod.rs,caller.rs,runs.rs,
 mail.rs,wake.rs,gates.rs,authority.rs,receipts.rs,ps.rs}`, `crates/nyris-daemon/src/db/orch.rs`,
-`crates/nyris-daemon/migrations/<J9_MIG+1>_orchestration.sql`, `crates/nyris-daemon/tests/orch.rs` ;
+`crates/nyris-daemon/migrations/0015_orchestration.sql`, `crates/nyris-daemon/tests/orch.rs` ;
 `crates/nyris-cli/src/orchestration.rs`, `crates/nyris-cli/guides/nyris-orchestration/{index,coordinator,messaging,
 workers,recovery,teardown,delegation}.md`, `crates/nyris-cli/tests/orchestration.rs`.
 
@@ -264,10 +263,10 @@ worktree.proto,cli.proto}`, `crates/nyris-protocol/{build.rs,src/lib.rs}`, `crat
     rien envoyé). Un client `Cli` annonce la capacité (il s'abonne à `OrchChanged` pour les attentes).
   - `server.rs` : `CAPABILITIES` gagne `CAP_ORCHESTRATION` ; `mutates()` gagne les requêtes qui portent `request_id` ;
     bras du bloc J10a qui rendent `unsupported` (« not yet ») jusqu'aux tâches 3 à 9.
-- [ ] **Step 0 : numéros libres.** Dans les plans J9 fusionnés et `daemon.proto`, relever `J9_END` de chaque ligne
-  de la table ; `grep -n` de chaque numéro J10 dans `daemon.proto`, `agent.proto` (`AgentSend` 9), `chat.proto`
-  (`ChatSend` 5), `worktree.proto` (`WorkspaceCreate`), `cli.proto` (`AppCommand`) → aucun pris. Sinon : renuméroter,
-  réécrire la table de ce fichier en nombres, puis continuer.
+- [ ] **Step 0 : numéros libres.** (Amendement (pré-vol J9/J10, C2) : la table porte déjà les nombres.) `grep -n` de
+  chaque numéro J10 dans `daemon.proto`, `agent.proto` (`AgentSend` 9), `chat.proto` (`ChatSend` 5), `worktree.proto`
+  (`WorkspaceCreate` 23), `cli.proto` (`AppCommand` 25) → aucun pris. Sinon : renuméroter dans le bloc, réécrire la
+  table de ce fichier, puis continuer.
 - [ ] **Step 1 : tests rouges** :
   - `nyris-protocol` : `orch_messages_roundtrip` (`OrchSend` avec `files_modified` à deux chemins et `Caller {
     terminal_id: "t1", token: "x", human: false }` ; `OrchReceipt` à `next` de deux lignes ; `WorkspacePsResult` à
@@ -284,8 +283,8 @@ worktree.proto,cli.proto}`, `crates/nyris-protocol/{build.rs,src/lib.rs}`, `crat
 
 ### Task 2 : migration de J10 (toutes les tables) (seule)
 
-**Files :** Create `crates/nyris-daemon/migrations/<J9_MIG+1>_orchestration.sql` ; Modify `crates/nyris-daemon/src/db.rs`
-(`MIGRATIONS` gagne `(<J9_MIG+1>, include_str!(…))`) ; Test : `crates/nyris-daemon/tests/db.rs`.
+**Files :** Create `crates/nyris-daemon/migrations/0015_orchestration.sql` ; Modify `crates/nyris-daemon/src/db.rs`
+(`MIGRATIONS` gagne `(15, include_str!(…))`) ; Test : `crates/nyris-daemon/tests/db.rs`.
 
 **Interfaces :**
 - Consumes : `chats` (J7a), `workspaces` (J3a), `terminals` (J2a) ; `PRAGMA foreign_keys = ON`.
@@ -302,10 +301,11 @@ worktree.proto,cli.proto}`, `crates/nyris-protocol/{build.rs,src/lib.rs}`, `crat
   - `orch_dispatches (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES orch_tasks(id) ON DELETE CASCADE, run_id
     TEXT NOT NULL REFERENCES orch_runs(id) ON DELETE CASCADE, retry_of TEXT, chain_failures INTEGER NOT NULL DEFAULT 0,
     target_kind TEXT NOT NULL CHECK (target_kind IN ('terminal','chat')), target_id TEXT NOT NULL, workspace_id TEXT,
-    agent TEXT NOT NULL, model TEXT, effort TEXT, permission TEXT NOT NULL, depth INTEGER NOT NULL, keep_open INTEGER
+    agent TEXT NOT NULL, model TEXT, effort TEXT, permission TEXT NOT NULL, surface TEXT, preamble TEXT, depth INTEGER NOT NULL, keep_open INTEGER
     NOT NULL DEFAULT 0, state TEXT NOT NULL, stop_reason TEXT, outcome TEXT, report TEXT, report_path TEXT,
     files_modified TEXT, auto_release_at INTEGER, released_at INTEGER, started_at INTEGER NOT NULL, settled_at
-    INTEGER)` + index `(run_id, state)`, `(target_kind, target_id)` ;
+    INTEGER)` + index `(run_id, state)`, `(target_kind, target_id)` (`surface`, `preamble` : Amendement (pré-vol J9/J10,
+    C11), écrits par J10b T2/T3, lus par `OrchBrief` et `resume_after_trust`) ;
   - `orch_messages (id TEXT PRIMARY KEY, run_id TEXT REFERENCES orch_runs(id) ON DELETE CASCADE, from_kind TEXT NOT
     NULL, from_id TEXT NOT NULL, to_address TEXT NOT NULL, type TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
     thread_id TEXT, task_id TEXT, dispatch_id TEXT, files_modified TEXT, report_path TEXT, outcome TEXT, created_at
@@ -471,7 +471,11 @@ J7e), `crates/nyris-app/src/chat/` (puce d'expéditeur) ; Test : `#[cfg(test)]` 
   - `orch/receipts.rs` : `pub(crate) async fn once<F>(state, caller_key: &str, request_id: &str, command: &str, run: F)
     -> Result<v1::OrchReceipt, v1::Error>` : reçu `completed` → rejoué tel quel ; `pending` → `RECEIPT_PENDING`
     (rien relancé) ; absent → ligne `pending` posée **avant** l'effet, puis résultat JSON écrit ; même `request_id`
-    d'un autre appelant → `invalid_argument` ; `get(state, caller_key, request_id) -> v1::OrchReceipt` (`absent` si
+    d'un autre appelant → `invalid_argument` ; Amendement (pré-vol J9/J10, C7) : `run` reçoit un
+    marqueur `effect_started()` qu'il appelle juste avant son premier effet (écriture, réveil, création) ; `run` en `Err`
+    **avant** ce marqueur (refus, validation, bornes, `confirmation_required`) → la ligne `pending` est retirée et le même
+    `request_id` relance la commande ; `Err` **après** → l'échec est rangé comme résultat du reçu et rejoué tel quel
+    (jamais un second effet) ; `get(state, caller_key, request_id) -> v1::OrchReceipt` (`absent` si
     inconnu) ; au démarrage : `pending` → `outcome_unknown` ; purge des reçus de plus de 24 h au démarrage et chaque
     heure.
   - `orch/mail.rs` :
@@ -653,8 +657,9 @@ pointeur), `crates/nyris-daemon/src/{orch/{mod.rs,mail.rs},assist/send.rs,termin
     - `pub(crate) async fn run(conn, cmd: OrchCommand, json: bool) -> Result<(), Box<dyn Error>>`.
   - Règles : `need_cap(CAP_ORCHESTRATION)` ; `--spec-file -` lit stdin ; `--deps` JSON invalide → `invalid_argument`
     local ; `gate-resolve` : porte `--human` et un humain répond → `consent::confirm(conn, true, &Method::
-    OrchGateResolve(req), « Trancher … »)` (modale de l'app, empreinte liée) puis la requête ; `run-use` de même quand le
-    démon rend `confirmation_required` et qu'un humain répond (une relance) ; `reset` : destructif de J8
+    OrchGateResolve(req), « Trancher … », ask_stdin)` (modale de l'app, empreinte liée ; `ask_stdin` : Amendement
+    (pré-vol J9/J10, C8)) puis la requête ; `run-use` de même quand le démon rend `confirmation_required` et qu'un humain
+    répond (une relance de la requête **identique**, même `request_id` : Amendement (pré-vol J9/J10, C7)) ; `reset` : destructif de J8
     (`confirm_destructive`, puis `confirm` pour `--all`) ; `check --wait` et `ask --wait` : abonnement `OrchChanged`
     avant la lecture, puis `OrchCheck` (pour `ask`, le message de même `thread_id`) à chaque événement qui nomme sa
     boîte, jusqu'au délai → `wait_timeout` (124) ; `run-show --open` → `relay::send(RunShow)` ; `unsupported` de l'app →
@@ -811,13 +816,16 @@ ligne de renvoi) ; Test : `#[cfg(test)]` de `bundled_skills.rs`, `guide.rs` (J8a
 
 ## `docs/features.md` : lignes de J10a
 
+Chaque ligne est retrouvée **par son texte** : les numéros sont ceux de l'écriture du plan et peuvent avoir glissé
+(Amendement (pré-vol J9/J10, C15)).
+
 | Ligne | Après J10a | Tâche |
 |---|---|---|
 | 540 exécutions, tâches, travailleurs | `[~]` (exécutions et tâches ; travailleurs J10b) | 4 |
 | 542 courrier, réveil | `[x]` | 5, 6 |
 | 543 portes ; `approve`/`deny` | `[~]` (portes ; `approve`/`deny` J10b, J10c) | 7 |
 | 546 `worktree ps` | `[x]` (`nyris workspace ps`) | 9 |
-| 547 `agent send|read|wait` | note « fait par J8b, expéditeurs en J10a » | 3 |
+| 547 `agent send|read|wait` | note « fait par J8b, expéditeurs en J10a ; `wait --follow` en J10c » (Amendement (pré-vol J9/J10, C14)) | 3 |
 | 548 expéditeurs | `[x]` | 3 |
 | 549 `agent-context` | note « fait par J8a » | — |
 | 427 skills livrées | note : `nyris-orchestration` ajoutée | 10 |
@@ -836,7 +844,7 @@ ligne de renvoi) ; Test : `#[cfg(test)]` de `bundled_skills.rs`, `guide.rs` (J8a
 | Accès complet et adoption par `human_gesture` ; `describe` de `WorkerStart` | J10b |
 | Ligne d'activité des réveils plafonnés, des courriers pour l'humain ; vue `run` (`AppCommand.run_show`) | J10c |
 | `TrackerSourceSet`, `TrackerSourceRemove` par `human_gesture` | J10e |
-| `agent wait --follow` (report de J8b vers J10, absent de la spec J10) | non pris : à trancher par le propriétaire |
+| `agent wait --follow` (report de J8b vers J10, absent de la spec J10) | J10c T9 (Amendement (pré-vol J9/J10, C14) : décision du propriétaire) |
 
 ## Self-review
 

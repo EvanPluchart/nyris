@@ -401,8 +401,8 @@ Décision : **recherche dans le démon par `regex`, sur l'inventaire git dans un
   du focus** — pourquoi : les agents écrivent les mêmes fichiers ; un enregistrement voulu est plus sûr qu'un
   enregistrement qui part pendant qu'on hésite, et les brouillons (plus bas) gardent le texte sans enregistrer.
 - **Conflit avec le disque.** Un onglet **propre** se recharge seul quand `FilesChanged` annonce une autre base.
-  Décision : **recharger applique un diff `similar` entre l'ancien et le nouveau texte par `replace_text_in_ranges`,
-  jamais `set_value`** — pourquoi : `set_value` remet la sélection à 0..0, ramène le défilement en haut et vide
+  Décision : **recharger applique un diff `similar` entre l'ancien et le nouveau texte par `EditorState::apply_lsp_edits`
+  (Erratum (pré-vol J9/J10) : `replace_text_in_ranges` est `pub(crate)` dans gpui-base 1.0.0), jamais `set_value`** — pourquoi : `set_value` remet la sélection à 0..0, ramène le défilement en haut et vide
   l'annulation ; par le diff, curseur, défilement et ⌘Z restent. Un onglet **modifié** affiche le bandeau « Modifié
   sur le disque » avec « Comparer », « Recharger » (perd les modifications, confirmé), « Garder les miennes »
   (prend la nouvelle base sans recharger) et « Écraser » (confirmé). Un enregistrement refusé par `changed_on_disk`
@@ -550,8 +550,10 @@ Décision : **recherche dans le démon par `regex`, sur l'inventaire git dans un
 ### 5.11 Markdown (l. 508)
 
 - **Trois modes** par onglet : « Aperçu » (`TextView` Markdown GFM de gpui-base : tableaux, listes de tâches, blocs de
-  code colorés, liens, images de l'espace, front matter par `FrontmatterPlugin`), « Source » (l'éditeur) et « Côte à
-  côte » (défilement lié par `SourceHit`). Décision : **un `.md` s'ouvre en Aperçu, ⌘E bascule vers Source** (réglage
+  code colorés, liens, images de l'espace, front matter par `MarkdownExtensions::default().frontmatter()` — Erratum (pré-vol J9/J10) : gpui-base 1.0.0 n'a pas
+  de `FrontmatterPlugin`), « Source » (l'éditeur) et « Côte à
+  côte » (défilement lié par `SourceHit`, lu par l'API publique `source_offset_for_point` et `bounds_for_source_offset`
+  d'un `TextViewState` `hit_testable` — Erratum (pré-vol J9/J10)). Décision : **un `.md` s'ouvre en Aperçu, ⌘E bascule vers Source** (réglage
   `markdown.defaultView`) — pourquoi : le propriétaire lit chaque jour des specs et des comptes rendus d'agents, il les
   retouche moins souvent ; Orca ouvre aussi le rendu par défaut. Décision : **un `.md` de plus de 1 Mio s'ouvre en
   Source, l'Aperçu reste à un clic** — pourquoi : rien ne borne le rendu de `TextView` ; Orca garde la source au-delà
@@ -569,7 +571,8 @@ Décision : **recherche dans le démon par `regex`, sur l'inventaire git dans un
   la source ; liens selon les règles ci-dessus. Un bloc ` ```mermaid ` est montré en
   source, avec « Aperçu Mermaid : J12 ».
 - **Notes de revue sur l'aperçu** : sélectionner un passage rendu puis ⌘⇧A (raccourci de J5b) crée une note de J5b sur
-  les lignes source du passage (`SourceHit` → lignes). Décision : **les notes Markdown sont celles de J5b, envoyées à
+  les lignes source du passage (`TextViewState::selected_source_range()` → lignes ; Erratum (pré-vol J9/J10) : `SourceHit` n'est lu que par l'API
+  publique). Décision : **les notes Markdown sont celles de J5b, envoyées à
   l'agent de la même façon** — pourquoi : un seul circuit de revue ; le propriétaire relit des specs d'agent.
 - Décision : **l'éditeur WYSIWYG (menu `/`, tableaux à la souris, liens `[[`) n'est pas en J9 : backlog après J9, en
   J14** — pourquoi : c'est un éditeur de documents entier, à bâtir sur le `TextView` de gpui-base (qui a déjà un
@@ -652,7 +655,8 @@ Noms indicatifs ; numéros à la suite de J8e, arrêtés par plan.
 | Plan | Requêtes | Réponses | Événements, champs |
 |---|---|---|---|
 | J9a (`files.v1`) | `FileStat`, `FileRead { raw }`, `FileWrite { bom, overwrite_read_only }`, `DirList`, `FileWatch`, `FileUnwatch`, `FileOp`, `FileTrashList`, `FileTrashRestore`, `FileSearch`, `TextSearch` (opération longue), `ExternalEditorList`, `ExternalEditorOpen` | `FileInfo { launchable, read_only, disk_path }`, `FileContent { bom, had_errors, bytes? }`, `FileWritten`, `DirEntries`, `FileOpResult`, `TrashEntries`, `FileSearchResults`, `TextSearchResults` (flux), `ExternalEditors` | `FilesChanged` ; `FileRef { workspace_id, root, path, absolute }` ; `ChatMentionSearch` et `FileSearch` partagent l'inventaire ; capacité de client `files.write_outside` |
-| J9b (`editor.v1`) | `EditorDraftSet`, `EditorDraftGet`, `EditorDraftDrop`, `EditorBuffersDirty { workspace_id, count }` (en mémoire), `GitBlame`, `TextFormat` | `EditorDraft`, `Blame` (par bloc de lignes), `FormattedText` | `CleanupBlocker` gagne `unsaved_editor_buffer` (J5e) ; `AppCommand.open_file { ref, line, column, mode, preview }` (J8a) |
+| J9b (`editor.v1`) | `EditorDraftSet`, `EditorDraftGet`, `EditorDraftDrop`, `EditorBuffersDirty { workspace_id, count }` (en mémoire), `GitBlame`, `TextFormat` | `EditorDraft`, `Blame` (par bloc de lignes), `FormattedText` | `CleanupBlocker` gagne `unsaved_editor_buffer` (J5e ; Erratum (pré-vol J9/J10) : le bloquant existe déjà, id
+`dirty-editor-buffer`, `Blocker::DirtyEditorBuffer` de J5e) ; `AppCommand.open_file { ref, line, column, mode, preview }` (J8a) |
 | J9c (`layout.groups.v1`) | aucune | aucune | niveau de disposition 3 (`layout_level`, `forwards`) |
 
 - Écritures par la `WriteGate` de J3.
@@ -846,7 +850,7 @@ pas fusionné) et appelle les éditeurs externes de `files.v1` (J9a) ; le second
      grammaire non MIT ni Apache-2.0 est retirée), associations, `.editorconfig` (motifs traduits) ;
   5. enregistrer, tout enregistrer, enregistrement automatique, pause non UTF-8, `unmappable_character`, `read_only`
      et « Écraser » ;
-  6. conflits : rechargement par diff (`replace_text_in_ranges`), bandeau et ses gestes, « Comparer » en vue locale,
+  6. conflits : rechargement par diff (`apply_lsp_edits` ; Erratum (pré-vol J9/J10)), bandeau et ses gestes, « Comparer » en vue locale,
      fichier supprimé, octets invalides en lecture seule ;
   7. brouillons (démon et app), fichiers de secrets, bloquant du nettoyage de J5e, fermeture et ⌘Q (envoi immédiat) ;
   8. fins de ligne, ligne finale, encodage et BOM dans la barre d'état ;
@@ -1082,3 +1086,18 @@ Chaque décision porte son coût si elle est fausse.
     formateur, secrets, ⌘Q, `.editorconfig`, ignorés atténués, fichiers lançables, octets invalides, découpage) —
     pourquoi : chacune est tirée du code réel et des habitudes du propriétaire (Orca, VS Code), et le coordinateur les a
     validées. *Coût* : J9 passe de 45 à 52 tâches.
+
+## Errata (pré-vol J9/J10)
+
+Corrections de fait relevées par le pré-vol de J9 et J10 (`.superpowers/sdd/j9-j10-preflight.md`, §8) dans gpui-base
+1.0.0 (Apache-2.0) et le plan J5e ; aucune décision ne change.
+
+- §5 conflits et §7 tâche 6 : le rechargement par diff passe par `EditorState::apply_lsp_edits` (public,
+  `input/editor/lsp/mod.rs`), blocs appliqués du dernier au premier, curseur et défilement remis par
+  `set_selected_range` et `set_scroll_offset` ; `replace_text_in_ranges` est `pub(crate)`.
+- Markdown : le front matter est `MarkdownExtensions::default().frontmatter()` (constructeur ; nœud YAML rendu en bloc
+  de code) ; il n'y a pas de `FrontmatterPlugin`.
+- Markdown : `SourceHit` se lit par `TextViewState::{source_offset_for_point, bounds_for_source_offset (avec
+  CaretAffinity), selected_source_range}` ; ces lectures exigent `hit_testable(true)` et `selectable(true)` sur l'état.
+- §6 J9b : le bloquant de nettoyage est `dirty-editor-buffer` (`Blocker::DirtyEditorBuffer`, J5e), déjà présent ; les
+  bloquants sont les chaînes `blockers` de J5e, sans message `CleanupBlocker`.

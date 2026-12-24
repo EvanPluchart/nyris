@@ -175,7 +175,7 @@ mot dans la spec :
 - `--json` global, objets nus, « champs ajoutés seulement, jamais renommés ni retirés ; un changement de forme est une
   nouvelle commande ». Sans résultat → `{}`.
 - « Les commandes en flux (`search`, `agent wait --follow`) écrivent une ligne JSON par élément ». `--follow`
-  n'est pas livré : `agent wait` rend un seul objet.
+  n'est pas livré ici : `agent wait` rend un seul objet (`--follow` : J10c T9, Amendement (pré-vol J9/J10, C14)).
 - « 124 seulement pour le `--timeout` d'une commande `wait` » (`wait_timeout`). « `term wait --for exit` sort avec 0 et
   rend `{"exit_code": n}`, jamais le code du processus ». `--timeout <s>` : « défaut 60, 600 au plus » (clap :
   `value_parser = 1..=600`, au-delà sortie 2).
@@ -992,7 +992,7 @@ depuis `target/Nyris.app`.
 |---|---|
 | En-tête d'expéditeur dans `agents::message::deliver` (seul passage d'un texte d'agent à agent, bras 154, et 119/129 non `Desktop`) ; `not_in_run` reste au seul `orchestration send` (Amendement (J10)) | J10a |
 | Auteur `agent:chat:<id>` quand l'identité du pair connaîtra les chats | J10a |
-| `agent wait --follow` (flux) | J10 |
+| `agent wait --follow` (flux) | J10c T9 (Amendement (pré-vol J9/J10, C14)) |
 | `nyris claude-teams` : retrait des options de contournement pour un appelant non humain (spec 5 bis) | J10 |
 | `file open`, `--mode edit\|both` (`open_file`, `AppCommand` 23) | J9b |
 | Références `--reference skills\|mcp\|plugin` du guide | J8c, J8d, J8e |
