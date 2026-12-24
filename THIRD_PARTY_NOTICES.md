@@ -350,6 +350,11 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
     quelle que soit son origine, dans `scan.rs`, d'après
     `src/main/project-groups/folder-scan-group-reuse.ts` ; valeurs et règles seulement, code écrit pour
     Nyris.
+- Lignée des espaces (J3d), dans `crates/nyris-app/src/sidebar/lineage.rs` (même commit) : lien valide
+  seulement si les instances correspondent, espace pris dans une boucle laissé racine, d'après
+  `src/shared/worktree/lineage/resolved-worktree-lineage.ts` ; retrait de 18 px par niveau
+  (`SIDEBAR_TREE_INDENT`) de `src/renderer/src/components/sidebar/worktree-list/rows/indentation.ts` ;
+  valeurs et règles seulement, code écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

@@ -80,7 +80,9 @@ actions!(
         AddFolder,
         RescanFolder,
         SetWorkspaceStatus,
-        EditWorkspaceDetails
+        EditWorkspaceDetails,
+        SetWorkspaceParent,
+        RemoveWorkspaceParent
     ]
 );
 
@@ -564,6 +566,16 @@ fn organisation_commands() -> Vec<CommandInfo> {
             "Détails de l'espace…",
             &["nom", "note", "liens", "emoji", "espace"],
         ),
+        command(
+            Box::new(SetWorkspaceParent),
+            "Définir le parent de l'espace…",
+            &["lignée", "enfant", "parent", "espace"],
+        ),
+        command(
+            Box::new(RemoveWorkspaceParent),
+            "Retirer l'espace de son parent",
+            &["lignée", "enfant", "parent", "racine"],
+        ),
     ]
 }
 
@@ -602,10 +614,11 @@ mod tests {
         // barre (9), la navigation : suivant, précédent, aller à 1 à 9, tout replier (12), et
         // « Nouvel espace », « Supprimer l'espace », « Relancer le setup »,
         // « Cloner un dépôt », « Réglages du projet » (J3c, 5), les six des groupes, « Ajouter un
-        // dossier… », « Réanalyser le dossier », « Changer le statut de l'espace… » et « Détails de
-        // l'espace… » (J3d).
+        // dossier… », « Réanalyser le dossier », « Changer le statut de l'espace… », « Détails de
+        // l'espace… », « Définir le parent de l'espace… » et « Retirer l'espace de son parent »
+        // (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
-        assert_eq!(projets, 39);
+        assert_eq!(projets, 41);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

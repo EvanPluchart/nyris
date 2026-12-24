@@ -3214,6 +3214,29 @@ pub(crate) mod tests {
         assert!(collapsed(cx).is_empty());
     }
 
+    /// Tout replier puis tout déplier ne touche pas aux replis de lignée `children:` (C9 ; vert dès
+    /// l'écriture, C4).
+    #[gpui::test]
+    fn toggle_all_keeps_children_keys(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            m.update_doc(cx, |d| d.set("collapsed", Some(["children:w2"])))
+        });
+        frame(cx);
+        let collapsed =
+            |cx: &mut VisualTestContext| projects.read_with(cx, |m, _| m.state().collapsed);
+        cx.dispatch_action(ToggleAllProjects);
+        frame(cx);
+        assert!(collapsed(cx).contains("project:p-orca"));
+        assert!(collapsed(cx).contains("children:w2"), "repli");
+        cx.dispatch_action(ToggleAllProjects);
+        frame(cx);
+        let keys: Vec<String> = collapsed(cx).into_iter().collect();
+        assert_eq!(keys, ["children:w2"], "dépli");
+    }
+
     /// Barre de gauche masquée : F6 la saute ; la masquer quand elle a le focus le rend à la zone
     /// principale.
     #[gpui::test]

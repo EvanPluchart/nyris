@@ -130,7 +130,7 @@ impl Plan {
             .flatten()
     }
 
-    /// En-tête qui englobe la ligne `index`.
+    /// Ligne qui englobe la ligne `index` : un en-tête, ou la carte du parent d'un enfant.
     pub fn parent(&self, index: usize) -> Option<usize> {
         let depth = self.rows.get(index)?.depth();
         self.rows[..index].iter().rposition(|r| r.depth() < depth)
@@ -272,10 +272,12 @@ impl<'a> Planner<'a> {
 
     fn workspaces(&mut self, mut list: Vec<&'a v1::Workspace>, depth: usize) {
         list.sort_by(|a, b| compare_workspaces(self.snap, self.state.sort_by, a, b));
-        self.rows.extend(list.into_iter().map(|w| Row::Workspace {
-            id: w.id.clone(),
-            depth,
-        }));
+        let nested = super::lineage::nest(list, self.snap, &self.state.collapsed);
+        self.rows
+            .extend(nested.into_iter().map(|(w, level)| Row::Workspace {
+                id: w.id.clone(),
+                depth: depth + level,
+            }));
     }
 
     fn section(
@@ -673,6 +675,19 @@ pub(crate) fn fixture() -> v1::ProjectSnapshot {
     }
 }
 
+/// Chaque espace d'instance `i-<id>`, puis `(enfant, parent)` liés (lignée, tâche 5).
+#[cfg(test)]
+pub(crate) fn link(snap: &mut v1::ProjectSnapshot, links: &[(&str, &str)]) {
+    for w in &mut snap.workspaces {
+        w.instance_id = format!("i-{}", w.id);
+    }
+    for (child, parent) in links {
+        let w = snap.workspaces.iter_mut().find(|w| w.id == *child).unwrap();
+        w.parent_id = (*parent).into();
+        w.parent_instance_id = format!("i-{parent}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -739,6 +754,22 @@ mod tests {
         (
             "status-override",
             "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=w2 6=w10 7=api 8=api-y 9=ext",
+        ),
+        (
+            "lineage",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
+        ),
+        (
+            "lineage-collapsed",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
+        ),
+        (
+            "lineage-pinned",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
+        ),
+        (
+            "lineage-status",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=w10 6=api 7=ext 8=gone 9=lab",
         ),
     ];
 
@@ -839,6 +870,16 @@ mod tests {
                     })
                     .into();
             }
+            "lineage" => link(&mut snapshot, &[("w10", "w2"), ("Zeta", "w10")]),
+            "lineage-collapsed" => {
+                link(&mut snapshot, &[("w10", "w2"), ("Zeta", "w10")]);
+                s.collapsed = ["children:w2".to_owned()].into();
+            }
+            "lineage-pinned" => link(&mut snapshot, &[("feat-b", "feat-a"), ("w10", "feat-a")]),
+            "lineage-status" => {
+                link(&mut snapshot, &[("w10", "w2")]);
+                s.group_by = GroupBy::Status;
+            }
             _ => unreachable!("{name}"),
         }
         plan(&PlanInput {
@@ -923,6 +964,62 @@ mod tests {
             .map(|r| r.key())
             .collect();
         assert_eq!(headers, ["status:doing", "status:done"]);
+    }
+
+    /// Lignes consécutives `block` dans le dump du scénario `name`.
+    fn has_block(name: &str, block: &[&str]) {
+        let dump = scenario(name).dump();
+        let lines: Vec<&str> = dump.lines().collect();
+        assert!(
+            lines.windows(block.len()).any(|w| w == block),
+            "{name} : {block:#?}\n{dump}"
+        );
+    }
+
+    /// Lignée par section : enfant sous son parent, repli, épinglés, statuts (tâche 5).
+    #[test]
+    fn lineage_blocks() {
+        has_block(
+            "lineage",
+            &[
+                r#"  HEADER project:p-orca "orca" 5"#,
+                "    WS w2",
+                "      WS w10",
+                "        WS Zeta",
+                "    WS gone gone",
+                "    WS orca",
+            ],
+        );
+        has_block(
+            "lineage-collapsed",
+            &[
+                r#"  HEADER project:p-orca "orca" 5"#,
+                "    WS w2",
+                "    WS gone gone",
+                "    WS orca",
+            ],
+        );
+        has_block(
+            "lineage-pinned",
+            &[
+                r#"HEADER pinned "Épinglés" 3"#,
+                "  WS feat-a",
+                "    WS feat-b",
+                "  WS gitlab-mr",
+            ],
+        );
+        has_block(
+            "lineage-pinned",
+            &[
+                r#"  HEADER project:p-orca "orca" 5"#,
+                "    WS w2",
+                "    WS w10",
+            ],
+        );
+        assert_eq!(
+            scenario("lineage-status").dump(),
+            scenario("group-by-status").dump()
+        );
     }
 
     /// Faits du plan que la ligne `jump` ne couvre pas.

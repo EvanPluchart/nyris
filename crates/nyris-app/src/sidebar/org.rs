@@ -17,6 +17,7 @@ use nyris_runtime::client::Connection;
 use super::details;
 use super::folder;
 use super::form::{self, Form, FormView};
+use super::lineage;
 use super::menu::{self, confirm, request, terminals_closed};
 use super::picker::{PickItem, open_picker};
 use super::project_conn;
@@ -38,6 +39,8 @@ pub(crate) enum Item {
     RescanFolder,
     Status,
     Details,
+    SetParent,
+    RemoveParent,
 }
 
 impl Item {
@@ -52,6 +55,8 @@ impl Item {
             Item::RescanFolder => "Réanalyser le dossier",
             Item::Status => "Statut…",
             Item::Details => "Détails…",
+            Item::SetParent => "Définir le parent…",
+            Item::RemoveParent => "Retirer du parent",
         }
     }
 
@@ -67,6 +72,8 @@ impl Item {
             Item::RescanFolder => Box::new(cmd::RescanFolder),
             Item::Status => Box::new(cmd::SetWorkspaceStatus),
             Item::Details => Box::new(cmd::EditWorkspaceDetails),
+            Item::SetParent => Box::new(cmd::SetWorkspaceParent),
+            Item::RemoveParent => Box::new(cmd::RemoveWorkspaceParent),
         }
     }
 }
@@ -97,9 +104,18 @@ pub(crate) fn project_items(project: &v1::Project, _snap: &v1::ProjectSnapshot) 
     .collect()
 }
 
-/// Entrées ajoutées au menu d'un espace.
-pub(crate) fn workspace_items(_ws: &v1::Workspace, _snap: &v1::ProjectSnapshot) -> Vec<Item> {
-    vec![Item::Status, Item::Details]
+/// Entrées ajoutées au menu d'un espace ; « Retirer du parent » s'il en a un.
+pub(crate) fn workspace_items(ws: &v1::Workspace, _snap: &v1::ProjectSnapshot) -> Vec<Item> {
+    let parented = !ws.parent_id.is_empty();
+    [
+        Some(Item::Status),
+        Some(Item::Details),
+        Some(Item::SetParent),
+        parented.then_some(Item::RemoveParent),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Noms des groupes de la racine à `group_id`, joints par « › » (« Work › Nested »).
@@ -229,6 +245,8 @@ pub(crate) fn actions(el: Div, cx: &mut Context<Shell>) -> Div {
         .on_action(cx.listener(|s, _: &cmd::RescanFolder, w, cx| rescan_folder(s, w, cx)))
         .on_action(cx.listener(|s, _: &cmd::SetWorkspaceStatus, w, cx| set_status(s, w, cx)))
         .on_action(cx.listener(|s, _: &cmd::EditWorkspaceDetails, w, cx| edit_details(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::SetWorkspaceParent, w, cx| set_parent(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::RemoveWorkspaceParent, w, cx| remove_parent(s, w, cx)))
 }
 
 fn no_space(cx: &mut App) {
@@ -265,6 +283,68 @@ fn set_status(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
     window.focus(&list, cx);
     let model = shell.projects.clone();
     statuses::open(&model, &ws, window, cx);
+}
+
+/// « Définir le parent de l'espace… » : sélecteur des parents possibles de l'espace visé
+/// (`lineage::candidates`), ouvert depuis la liste de la barre (ouverte), qui reprend le focus.
+fn set_parent(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    let Some(ws) = menu::space(shell, window, cx) else {
+        return no_space(cx);
+    };
+    let Some(snap) = shell.projects.read(cx).snapshot() else {
+        return;
+    };
+    let items = lineage::candidates(&ws, snap);
+    if items.iter().all(|i| i.checked) {
+        struct NoParent;
+        let text = "Aucun autre espace de ce projet ne peut être son parent";
+        return show_toast(Notification::warning(text).id::<NoParent>(), cx);
+    }
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    shell.sidebar_open = true;
+    cx.notify();
+    let list = shell.sidebar.read(cx).focus_handle().clone();
+    window.focus(&list, cx);
+    open_picker(window, cx, "Parent de l'espace", items, move |to, _, cx| {
+        let (conn, update) = (conn.clone(), parent_update(&ws.id, to));
+        request(
+            cx,
+            async move { conn.workspace_update(update).await },
+            |_| {},
+        );
+    });
+}
+
+/// « Retirer l'espace de son parent » : l'espace visé redevient racine.
+fn remove_parent(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    let Some(ws) = menu::space(shell, window, cx) else {
+        return no_space(cx);
+    };
+    if ws.parent_id.is_empty() {
+        struct NoParent;
+        let text = "Cet espace n'a pas de parent";
+        return show_toast(Notification::warning(text).id::<NoParent>(), cx);
+    }
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    let update = parent_update(&ws.id, "");
+    request(
+        cx,
+        async move { conn.workspace_update(update).await },
+        |_| {},
+    );
+}
+
+/// Parent `parent` (`""` : aucun) de l'espace `id` ; le démon pose l'instance du parent.
+fn parent_update(id: &str, parent: &str) -> v1::WorkspaceUpdate {
+    v1::WorkspaceUpdate {
+        workspace_id: id.into(),
+        parent_id: Some(parent.into()),
+        ..Default::default()
+    }
 }
 
 /// « Réanalyser le dossier » : le dossier du groupe sélectionné reparcouru, ses dépôts nouveaux
@@ -655,6 +735,20 @@ mod tests {
                 Item::RemoveGroup
             ]
         );
+    }
+
+    /// « Définir le parent… » toujours, « Retirer du parent » seulement avec un parent.
+    #[test]
+    fn workspace_items_offer_remove_parent_only_when_linked() {
+        let mut snap = fixture();
+        crate::sidebar::plan::link(&mut snap, &[("w10", "w2")]);
+        let items = |id: &str| {
+            let ws = snap.workspaces.iter().find(|w| w.id == id).unwrap();
+            workspace_items(ws, &snap)
+        };
+        use Item::*;
+        assert_eq!(items("w2"), [Status, Details, SetParent]);
+        assert_eq!(items("w10"), [Status, Details, SetParent, RemoveParent]);
     }
 
     #[test]

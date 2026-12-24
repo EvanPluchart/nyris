@@ -23,6 +23,7 @@ use nyris_protocol::v1;
 
 use super::card::{self, CARD_HEIGHT, COMPACT_HEIGHT, Dot, HEADER_HEIGHT, Mark};
 use super::empty::empty_state;
+use super::lineage::{self, fold_key};
 use super::menu::{self, MenuItem};
 use super::model::{ProjectsModel, ProjectsStatus};
 use super::nav::{
@@ -243,19 +244,21 @@ impl SidebarView {
         let Some(key) = self.selected.as_deref() else {
             return;
         };
+        let card = self.card_folded(&plan, key, cx);
         let side = if right {
-            nav::right(&plan, key)
+            nav::right(&plan, key, card)
         } else {
-            nav::left(&plan, key)
+            nav::left(&plan, key, card)
         };
         match side {
-            Side::Collapse(k) | Side::Expand(k) => self.toggle(&k, cx),
+            Side::Collapse(k) | Side::Expand(k) => self.toggle(&toggle_key(&k), cx),
             Side::Select(k) => self.select(Some(k), &plan, cx),
             Side::Nothing => {}
         }
     }
 
-    /// Espace : replie ou déplie l'en-tête sélectionné ; rien sur une autre ligne.
+    /// Espace : replie ou déplie l'en-tête sélectionné, ou les enfants de la carte sélectionnée ;
+    /// rien sur une autre ligne.
     fn toggle_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.mine(window, cx) {
             return;
@@ -264,9 +267,17 @@ impl SidebarView {
         let Some(key) = self.selected.clone() else {
             return;
         };
-        if nav::index(&plan, &key).is_some_and(|i| nav::folded(&plan.rows[i]).is_some()) {
-            self.toggle(&key, cx);
+        let header = nav::index(&plan, &key).is_some_and(|i| nav::folded(&plan.rows[i]).is_some());
+        if header || self.card_folded(&plan, &key, cx).is_some() {
+            self.toggle(&toggle_key(&key), cx);
         }
+    }
+
+    /// Carte `key` repliable : `lineage::folded`.
+    fn card_folded(&self, plan: &Plan, key: &str, cx: &App) -> Option<bool> {
+        let m = self.model.read(cx);
+        let i = nav::index(plan, key)?;
+        lineage::folded(plan, i, m.snapshot()?, &m.state().collapsed)
     }
 
     /// Replie ou déplie l'en-tête `key` ; part des replis lus (ceux d'Orca compris).
@@ -674,7 +685,8 @@ impl SidebarView {
             .when(p.offline, |row| row.opacity(0.5))
     }
 
-    fn row(&self, row: &Row, p: &Paint, cx: &Context<Self>) -> Option<AnyElement> {
+    fn row(&self, plan: &Plan, i: usize, p: &Paint, cx: &Context<Self>) -> Option<AnyElement> {
+        let row = &plan.rows[i];
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let main_terminals = self.model.read(cx).main_terminals();
@@ -745,7 +757,9 @@ impl SidebarView {
             }
             Row::Workspace { id, depth } => {
                 let ws = p.snap.workspaces.iter().find(|w| w.id == *id)?;
-                return Some(self.card(ws, *depth, p, cx));
+                let level = lineage::level(plan, i);
+                let folded = lineage::folded(plan, i, p.snap, &p.state.collapsed);
+                return Some(self.card(ws, (*depth, level), folded, p, cx));
             }
             Row::Pending { depth, .. } => {
                 let base = self.base(row.key(), read, CARD_HEIGHT, *depth, p, cx);
@@ -795,8 +809,17 @@ impl SidebarView {
         Some(el.into_any_element())
     }
 
-    /// Carte v2 (deux lignes) ou compacte (une ligne, détails en infobulle).
-    fn card(&self, ws: &v1::Workspace, depth: usize, p: &Paint, cx: &Context<Self>) -> AnyElement {
+    /// Carte v2 (deux lignes) ou compacte (une ligne, détails en infobulle) ; `(depth, level)` :
+    /// profondeur dans le plan, dont `level` niveaux de lignée (18 px chacun) ; `folded` :
+    /// `lineage::folded`.
+    fn card(
+        &self,
+        ws: &v1::Workspace,
+        (depth, level): (usize, usize),
+        folded: Option<bool>,
+        p: &Paint,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let dot = card::dot(ws);
@@ -859,10 +882,37 @@ impl SidebarView {
                     cx,
                 )),
                 None => line
-                    .truncate()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
                     .text_xs()
                     .text_color(muted)
-                    .child(line2(ws, p.snap, p.state)),
+                    .child(div().min_w_0().truncate().child(line2(ws, p.snap, p.state)))
+                    .children(chip(ws, p.snap, p.state).map(|text| {
+                        let (sel, fold) = (format!("card-chip-ws:{}", ws.id), fold_key(&ws.id));
+                        let action = if folded == Some(true) {
+                            "déplier"
+                        } else {
+                            "replier"
+                        };
+                        div()
+                            .id(SharedString::from(sel.clone()))
+                            .debug_selector(move || sel)
+                            .role(Role::Button)
+                            .aria_label(format!("{text}, {action}"))
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .child(text)
+                            // La carte ne s'active pas.
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                cx.stop_propagation();
+                                v.toggle(&fold, cx);
+                            }))
+                    })),
             }
         });
         let compact_tip: Option<SharedString> = compact
@@ -880,6 +930,11 @@ impl SidebarView {
         let height = if compact { COMPACT_HEIGHT } else { CARD_HEIGHT };
         let read = card_label(ws, p.snap);
         self.base(format!("ws:{}", ws.id), read, height, depth, p, cx)
+            // Lignée : 18 px par niveau au lieu du pas des en-têtes.
+            .pl(px(
+                card::indent(depth - level) + lineage::INDENT * level as f32
+            ))
+            .when_some(folded, |c, folded| c.aria_expanded(!folded))
             .cursor_pointer()
             .when(ws.gone_at.is_some(), |c| c.opacity(0.5))
             .child(
@@ -975,10 +1030,9 @@ impl Render for SidebarView {
                     light,
                     offline: status == ProjectsStatus::Offline,
                 };
-                plan.rows
-                    .iter()
-                    .map(|row| {
-                        self.row(row, &p, cx)
+                (0..plan.rows.len())
+                    .map(|i| {
+                        self.row(&plan, i, &p, cx)
                             .unwrap_or_else(|| div().into_any_element())
                     })
                     .collect()
@@ -1331,29 +1385,34 @@ fn card_label(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> String {
     .join(", ")
 }
 
-/// Ligne 2 d'une carte v2 : lieu, note, statut, enfants (chacun masquable).
-fn line2(ws: &v1::Workspace, snap: &v1::ProjectSnapshot, state: &SidebarState) -> String {
+/// Ligne 2 d'une carte v2 : lieu, note, statut (chacun masquable) ; les enfants : `chip`.
+fn line2(ws: &v1::Workspace, _snap: &v1::ProjectSnapshot, state: &SidebarState) -> String {
     if ws.gone_at.is_some() {
         return "Dossier introuvable".into();
     }
     let show = &state.card;
-    let children = snap
-        .workspaces
-        .iter()
-        // Lien valide seulement si l'instance du parent correspond (Orca : lignée résolue).
-        .filter(|c| c.parent_id == ws.id && c.parent_instance_id == ws.instance_id)
-        .count();
     [
         show.branch.then(|| place(ws)),
         (show.note && !ws.comment.trim().is_empty()).then(|| "✎".into()),
         show.status.then(|| status_label(ws, state)).flatten(),
-        (show.children && children > 0).then(|| format!("{children} ↳")),
     ]
     .into_iter()
     .flatten()
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join(" · ")
+}
+
+/// Clé repliée pour la ligne `key` : les enfants d'une carte, sinon la ligne elle-même.
+fn toggle_key(key: &str) -> String {
+    key.strip_prefix("ws:")
+        .map_or_else(|| key.to_owned(), fold_key)
+}
+
+/// Puce de la ligne 2 : « 1 enfant », « N enfants » (`lineage::children`), masquable.
+fn chip(ws: &v1::Workspace, snap: &v1::ProjectSnapshot, state: &SidebarState) -> Option<String> {
+    let n = lineage::children(ws, snap);
+    (state.card.children && n > 0).then(|| count(n, "enfant", "enfants"))
 }
 
 #[cfg(test)]
@@ -1367,7 +1426,7 @@ mod tests {
     use super::*;
     use crate::sidebar::empty::empty_text;
     use crate::sidebar::options;
-    use crate::sidebar::plan::{Empty, fixture};
+    use crate::sidebar::plan::{Empty, fixture, link};
     use crate::sidebar::state::{CardStyle, Filters, GroupBy, ProjectOrder, SidebarDoc};
 
     /// Setup en cours ou en échec (◐, ✕) : lu aussi, juste après l'état des terminaux.
@@ -1609,8 +1668,9 @@ mod tests {
         assert_eq!(compact_tip(ws("w2"), &state), "w2\nEn revue");
     }
 
-    /// `N ↳` : enfants dont le lien vise l'instance courante du parent ; un lien périmé (parent
-    /// recréé, autre `instance_id`) ne compte pas.
+    /// Puce « N enfants » : enfants dont le lien vise l'instance courante du parent ; un lien
+    /// périmé (parent recréé, autre `instance_id`) ou deux instances vides ne comptent pas. La
+    /// ligne 2 n'en dit plus rien.
     #[test]
     fn children_need_matching_instance() {
         let mut snap = fixture();
@@ -1626,11 +1686,125 @@ mod tests {
                     w.parent_id = "api".into();
                     w.parent_instance_id = "i-old".into();
                 }
+                // Deux instances vides.
+                "w10" => w.parent_id = "Zeta".into(),
                 _ => {}
             }
         }
-        let api = snap.workspaces.iter().find(|w| w.id == "api").unwrap();
-        assert_eq!(line2(api, &snap, &state), "api · 1 ↳");
+        let ws = |id: &str| snap.workspaces.iter().find(|w| w.id == id).unwrap();
+        assert_eq!(line2(ws("api"), &snap, &state), "api");
+        assert_eq!(chip(ws("api"), &snap, &state).as_deref(), Some("1 enfant"));
+        assert_eq!(chip(ws("Zeta"), &snap, &state), None);
+        link(
+            &mut snap,
+            &[("api-y", "api"), ("w10", "w2"), ("Zeta", "w2")],
+        );
+        let ws = |id: &str| snap.workspaces.iter().find(|w| w.id == id).unwrap();
+        assert_eq!(chip(ws("w2"), &snap, &state).as_deref(), Some("2 enfants"));
+        let mut hidden = state.clone();
+        hidden.card.children = false;
+        assert_eq!(chip(ws("w2"), &snap, &hidden), None, "masquée par l'option");
+    }
+
+    /// Instantané lié : `w10` enfant de `w2`, `Zeta` enfant de `w10`.
+    fn lineage_setup(cx: &mut TestAppContext) -> S<'_> {
+        let mut s = setup(cx);
+        let mut snap = fixture();
+        link(&mut snap, &[("w10", "w2"), ("Zeta", "w10")]);
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
+        s.frame();
+        s
+    }
+
+    fn select_key(s: &mut S, key: &str) {
+        s.focus_list();
+        let key = key.to_owned();
+        s.view.update(s.cx, |v, _| v.selected = Some(key));
+        s.frame();
+    }
+
+    /// Retrait de la carte : 18 px par niveau de lignée (Orca, `SIDEBAR_TREE_INDENT`). Les lignes
+    /// prennent toute la largeur (`pl`) : l'écart se lit sur leur contenu.
+    #[gpui::test]
+    fn child_indent_is_18px_per_level(cx: &mut TestAppContext) {
+        let mut s = lineage_setup(cx);
+        let x = |s: &mut S, id: &str| {
+            s.cx.debug_bounds(format!("card-line2-ws:{id}").leak())
+                .unwrap_or_else(|| panic!("{id} absent"))
+                .origin
+                .x
+        };
+        assert_eq!(x(&mut s, "Zeta") - x(&mut s, "w2"), px(36.));
+        assert_eq!(x(&mut s, "w10") - x(&mut s, "w2"), px(18.));
+        assert_eq!(x(&mut s, "gone"), x(&mut s, "w2"));
+    }
+
+    #[gpui::test]
+    fn chip_counts_children(cx: &mut TestAppContext) {
+        let mut s = lineage_setup(cx);
+        let (snap, state) = s
+            .model
+            .read_with(s.cx, |m, _| (m.snapshot().cloned().unwrap(), m.state()));
+        let ws = |id: &str| snap.workspaces.iter().find(|w| w.id == id).unwrap();
+        assert_eq!(chip(ws("w2"), &snap, &state).as_deref(), Some("1 enfant"));
+        assert!(s.cx.debug_bounds("card-chip-ws:w2").is_some());
+        assert!(s.cx.debug_bounds("card-chip-ws:Zeta").is_none());
+        s.update_doc(|d| d.set("cardStyle", Some(CardStyle::Compact)));
+        assert!(
+            s.cx.debug_bounds("card-chip-ws:w2").is_none(),
+            "compacte : pas de puce"
+        );
+    }
+
+    /// Clic sur la puce : `children:w2` replié dans `ui.sidebar`, descendants ôtés, sans activer
+    /// l'espace ; second clic : dépliés.
+    #[gpui::test]
+    fn chip_click_collapses_children(cx: &mut TestAppContext) {
+        let mut s = lineage_setup(cx);
+        let click = |s: &mut S| {
+            let b = s.cx.debug_bounds("card-chip-ws:w2").expect("puce");
+            s.cx.simulate_click(b.center(), Modifiers::none());
+            s.frame();
+        };
+        click(&mut s);
+        assert!(s.collapsed().contains("children:w2"));
+        assert!(s.bounds("ws:w10").is_none() && s.bounds("ws:Zeta").is_none());
+        assert!(s.activated.borrow().is_empty(), "la carte ne s'active pas");
+        click(&mut s);
+        assert!(s.collapsed().is_empty());
+        assert!(s.bounds("ws:Zeta").is_some());
+    }
+
+    #[gpui::test]
+    fn left_on_child_selects_parent(cx: &mut TestAppContext) {
+        let mut s = lineage_setup(cx);
+        select_key(&mut s, "ws:Zeta");
+        s.keys("left");
+        assert_eq!(s.selected().as_deref(), Some("ws:w10"));
+    }
+
+    /// C15 : ← replie une carte aux enfants posés, puis va au parent ; → déplie, puis va au
+    /// premier enfant ; Espace bascule.
+    #[gpui::test]
+    fn left_folds_then_goes_to_parent(cx: &mut TestAppContext) {
+        let mut s = lineage_setup(cx);
+        select_key(&mut s, "ws:w10");
+        s.keys("left");
+        assert!(s.collapsed().contains("children:w10"), "← replie");
+        assert!(s.bounds("ws:Zeta").is_none());
+        assert_eq!(s.selected().as_deref(), Some("ws:w10"));
+        s.keys("left");
+        assert_eq!(s.selected().as_deref(), Some("ws:w2"), "← parent");
+        s.keys("down right");
+        assert!(s.collapsed().is_empty(), "→ déplie");
+        s.keys("right");
+        assert_eq!(s.selected().as_deref(), Some("ws:Zeta"), "→ premier enfant");
+        s.keys("left space");
+        assert_eq!(s.selected().as_deref(), Some("ws:w10"));
+        assert!(s.collapsed().contains("children:w10"), "Espace replie");
+        s.keys("space");
+        assert!(s.collapsed().is_empty(), "Espace déplie");
+        assert!(s.activated.borrow().is_empty());
     }
 
     #[gpui::test]
@@ -2609,11 +2783,11 @@ pub(super) mod daemon_tests {
     use super::*;
     use crate::commands::{
         HideProject, MoveToGroup, NewGroup, NewGroupFromProject, OpenPalette, RemoveFromGroup,
-        RemoveGroup, RemoveProject, SetWorkspaceStatus,
+        RemoveGroup, RemoveProject, RemoveWorkspaceParent, SetWorkspaceParent, SetWorkspaceStatus,
     };
     use crate::shell::Shell;
     use crate::sidebar::root_workspace;
-    use crate::test_support::{Harness, frame, git_repo, init, open_shell, wait};
+    use crate::test_support::{Harness, frame, git_repo, init, open_shell, sh_git, wait};
 
     /// Espace `id` de l'instantané de la barre.
     fn ws(h: &mut Harness, shell: &Entity<Shell>, id: &str) -> Option<v1::Workspace> {
@@ -3239,6 +3413,89 @@ pub(super) mod daemon_tests {
         let stored = snap.workspaces.iter().find(|w| w.id == root).unwrap();
         assert_eq!(stored.status, "in-review");
         assert!(list_focused(&mut h, &shell), "focus rendu à la liste");
+    }
+
+    /// Deux worktrees liés du même dépôt : « Définir le parent… » sur `enfant`, `parent` choisi
+    /// dans le sélecteur ; relu du démon, le lien porte l'instance du parent. « Retirer du
+    /// parent » : vide.
+    #[gpui::test]
+    fn set_and_remove_parent(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        for name in ["parent", "enfant"] {
+            let path = dir.path().join(name).display().to_string();
+            sh_git(&repo, &["worktree", "add", "-q", "-b", name, &path]);
+        }
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        let conn = h.conn.clone();
+        let path = repo.display().to_string();
+        // Worktrees externes montrés : leurs cartes dans la barre, sélectionnables.
+        let created = h
+            .block(async move {
+                let created = conn.project_add(&path, false).await?;
+                let show = v1::ProjectUpdate {
+                    project_id: created.id.clone(),
+                    external_visibility: Some("show".into()),
+                    ..Default::default()
+                };
+                conn.project_update(show).await?;
+                Ok::<_, nyris_runtime::client::ClientError>(created)
+            })
+            .unwrap();
+        let named = |h: &mut Harness, name: &str| {
+            shell.read_with(h.cx, |s, cx| {
+                let snap = s.projects.read(cx).snapshot()?;
+                snap.workspaces
+                    .iter()
+                    .find(|w| w.project_id == created.id && w.path.ends_with(name))
+                    .cloned()
+            })
+        };
+        let shown = |w: Option<v1::Workspace>| {
+            w.is_some_and(|w| w.visibility() == v1::WorkspaceVisibility::Visible)
+        };
+        wait(&mut h, "deux worktrees montrés", |h| {
+            shown(named(h, "parent")) && shown(named(h, "enfant"))
+        });
+        let (parent, child) = (
+            named(&mut h, "parent").unwrap(),
+            named(&mut h, "enfant").unwrap(),
+        );
+        assert!(!parent.instance_id.is_empty());
+        select(&mut h, &shell, &format!("ws:{}", child.id));
+        h.cx.dispatch_action(SetWorkspaceParent);
+        wait(&mut h, "sélecteur", |h| {
+            h.cx.debug_bounds("sidebar-picker").is_some()
+        });
+        h.cx.simulate_input("parent");
+        frame(h.cx);
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "parent posé", |h| {
+            ws(h, &shell, &child.id).is_some_and(|w| w.parent_id == parent.id)
+        });
+        let stored = |h: &mut Harness| {
+            let conn = h.conn.clone();
+            let snap = h.block(async move { conn.project_list().await }).unwrap();
+            snap.workspaces
+                .into_iter()
+                .find(|w| w.id == child.id)
+                .unwrap()
+        };
+        let linked = stored(&mut h);
+        assert_eq!(linked.parent_instance_id, parent.instance_id);
+        wait(&mut h, "liste focalisée", |h| list_focused(h, &shell));
+        h.cx.dispatch_action(RemoveWorkspaceParent);
+        wait(&mut h, "parent retiré", |h| {
+            ws(h, &shell, &child.id).is_some_and(|w| w.parent_id.is_empty())
+        });
+        let freed = stored(&mut h);
+        assert_eq!(
+            (freed.parent_id, freed.parent_instance_id),
+            (String::new(), String::new())
+        );
     }
 
     /// A sous B alors que B est sous A : refusé `invalid_parent`, dit en français.
