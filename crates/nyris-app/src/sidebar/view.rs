@@ -1513,7 +1513,9 @@ impl Render for SidebarView {
                     offline: status == ProjectsStatus::Offline,
                     marks: &self.marks,
                     // Indice d'un glisser lâché hors de la liste : plus rien à montrer.
-                    hint: self.drop_hint.clone().filter(|_| cx.has_active_drag()),
+                    hint: (self.drop_hint.clone())
+                        .filter(|_| cx.has_active_drag())
+                        .map(|h| drag::painted(&plan, h)),
                 };
                 (0..plan.rows.len())
                     .map(|i| {

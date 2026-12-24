@@ -235,6 +235,57 @@ fn known(snap: &v1::ProjectSnapshot, state: &SidebarState) -> Plan {
     })
 }
 
+/// Ordre visible fusionné dans l'ordre connu : les places des lignes visibles prennent l'ordre
+/// visible, les autres gardent la leur (Orca `mergeVisibleOrderIntoKnownOrder`). Pour les en-têtes :
+/// sous l'ordre « Récent », l'activité d'un projet ne compte que ses espaces montrés, et un filtre
+/// d'espaces change donc l'ordre visible des projets, qui n'est plus celui de l'ordre connu.
+fn merge(known: Vec<String>, visible: &[String]) -> Vec<String> {
+    let visible: Vec<&String> = visible.iter().filter(|k| known.contains(k)).collect();
+    let mut next = visible.iter();
+    known
+        .into_iter()
+        .map(|k| match visible.contains(&&k) {
+            true => next.next().map_or(k, |v| (*v).clone()),
+            false => k,
+        })
+        .collect()
+}
+
+/// Dernière ligne de la section de la ligne `i` (elle-même et tout ce qui est peint sous elle).
+fn section_end(plan: &Plan, i: usize) -> usize {
+    let within = |mut j: usize| loop {
+        match plan.parent(j) {
+            Some(p) if p == i => return true,
+            Some(p) => j = p,
+            None => return false,
+        }
+    };
+    (i + 1..plan.rows.len())
+        .take_while(|&j| within(j))
+        .last()
+        .unwrap_or(i)
+}
+
+/// Ligne et zone où peindre l'indice `(key, zone)` : « après » un en-tête de projet déplié, sous la
+/// dernière ligne de sa section, là où le projet atterrit.
+pub(crate) fn painted(plan: &Plan, (key, zone): (String, Zone)) -> (String, Zone) {
+    match nav::index(plan, &key) {
+        Some(i)
+            if zone == Zone::After
+                && matches!(
+                    plan.rows[i],
+                    Row::Header {
+                        kind: HeaderKind::Project,
+                        ..
+                    }
+                ) =>
+        {
+            (plan.rows[section_end(plan, i)].key(), zone)
+        }
+        _ => (key, zone),
+    }
+}
+
 /// Rang que le plan lit pour la ligne `key` ; sans rang, `None`.
 fn value(snap: &v1::ProjectSnapshot, key: &str) -> Option<f64> {
     if let Some(id) = key.strip_prefix("ws:") {
@@ -343,8 +394,8 @@ fn section(plan: &Plan, mut i: usize) -> Option<usize> {
 /// un en-tête de statut → `Status` ; en-tête de projet ou de groupe avant ou après un autre → dans le
 /// conteneur de celui-ci (`Ranks` s'il y est déjà) ; au milieu d'un en-tête de groupe → dedans, en
 /// dernier. Sous une ligne dépliée (groupe, carte aux enfants montrés), la ligne d'insertion est
-/// entre elle et son premier enfant : on y atterrit, en premier enfant ; sous un projet déplié,
-/// rien. Tout autre cas : `None`.
+/// entre elle et son premier enfant : on y atterrit, en premier enfant ; après un projet déplié, sa
+/// section entière passée (ligne peinte sous elle, [`painted`]). Tout autre cas : `None`.
 pub(crate) fn resolve(
     plan: &Plan,
     snap: &v1::ProjectSnapshot,
@@ -474,7 +525,8 @@ fn effect(
                 Zone::Nest if *kind == HeaderKind::Group => (Some(t), None, false),
                 Zone::Nest => return None,
                 _ if opens && *kind == HeaderKind::Group && next_is_header => (Some(t), None, true),
-                _ if opens => return None,
+                // Groupe déplié sur des cartes : pas de frère d'en-tête où atterrir.
+                _ if opens && *kind == HeaderKind::Group => return None,
                 _ => (all.parent(t), Some((header.as_str(), after)), false),
             };
             let container_key = container.map(|c| all.rows[c].key());
@@ -494,7 +546,7 @@ fn effect(
                 None => Some(None),
             };
             let visible = shown.map_or_else(Vec::new, |c| children(plan, c, Class::Container));
-            let order = children(&all, container, Class::Container);
+            let order = merge(children(&all, container, Class::Container), &visible);
             let same = order.contains(&key);
             let head = order.iter().find(|k| **k != key).cloned();
             let anchor = match first {
@@ -1163,9 +1215,6 @@ mod tests {
                 r("project", "p-orca", 3000.)
             ]
         );
-        // Sous un projet déplié : la ligne serait au-dessus de sa première carte, rien.
-        let orca = row(&p, "project:p-orca");
-        assert_eq!(resolve(&p, &snap, &st, &api, orca, Zone::After, NOW), None);
         // Alt-↓ sur `g-work` : après lui, parmi ses frères.
         assert!(matches!(
             step(&p, &snap, &st, work, 1, NOW),
@@ -1216,6 +1265,147 @@ mod tests {
             panic!("{effect:?}");
         };
         assert_eq!(switch, Some(Switch::Order(ProjectOrder::Recent)));
+    }
+
+    /// Ordre « Récent », espaces endormis cachés : l'ordre visible des projets n'est plus l'ordre
+    /// connu (activité des seuls espaces montrés).
+    fn recent_sleeping() -> SidebarState {
+        let mut st = state();
+        st.project_order = ProjectOrder::Recent;
+        st.filters.hide_sleeping = true;
+        st
+    }
+
+    /// Clés d'un effet rangées par rang croissant.
+    fn by_rank(effect: Option<DropEffect>) -> Vec<String> {
+        let mut ranks = ranks_of(effect);
+        ranks.sort_by(|a, b| a.2.total_cmp(&b.2));
+        ranks.into_iter().map(|(_, id, _)| id).collect()
+    }
+
+    /// Re-review 1 : visible `[shared, ext, api, empty]`, connu `[api, shared, ext, empty]`. Les
+    /// en-têtes glissés travaillent dans l'ordre visible fusionné à l'ordre connu.
+    #[test]
+    fn header_drag_under_recent_filter_keeps_visible_order() {
+        let snap = fixture();
+        let st = recent_sleeping();
+        let p = plan_of(&snap, &st);
+        let all = known(&snap, &st);
+        let projects = |plan: &Plan| -> Vec<String> {
+            let root = children(plan, None, Class::Container);
+            root.into_iter()
+                .filter(|k| k.starts_with("project:"))
+                .collect()
+        };
+        assert_eq!(
+            projects(&p),
+            [
+                "project:p-shared",
+                "project:p-ext",
+                "project:p-api",
+                "project:p-empty"
+            ]
+        );
+        assert_eq!(
+            projects(&all),
+            [
+                "project:p-api",
+                "project:p-shared",
+                "project:p-ext",
+                "project:p-empty"
+            ]
+        );
+        let drag = |id: &str, on: &str, zone| {
+            let d = Dragged::Project(id.into());
+            resolve(&p, &snap, &st, &d, row(&p, on), zone, NOW)
+        };
+        // `[B, A, P]` : `empty` avant `api`, `shared` reste en tête.
+        let order = [
+            "g-folders",
+            "g-work",
+            "p-shared",
+            "p-ext",
+            "p-empty",
+            "p-api",
+        ];
+        assert_eq!(
+            by_rank(drag("p-empty", "project:p-api", Zone::Before)),
+            order
+        );
+        // Refusé dans l'ordre connu (déjà juste après `api`), accepté dans l'ordre visible.
+        let order = [
+            "g-folders",
+            "g-work",
+            "p-ext",
+            "p-api",
+            "p-shared",
+            "p-empty",
+        ];
+        assert_eq!(
+            by_rank(drag("p-shared", "project:p-api", Zone::After)),
+            order
+        );
+    }
+
+    /// Re-review 1 : « après » un groupe déplié dont l'ordre visible diffère de l'ordre connu : on
+    /// atterrit sous la ligne, avant le premier enfant visible.
+    #[test]
+    fn after_open_group_under_recent_filter_lands_under_line() {
+        let mut snap = fixture();
+        for g in &mut snap.groups {
+            if g.id == "g-nested" {
+                g.parent_group_id.clear();
+            }
+        }
+        for proj in &mut snap.projects {
+            if proj.id == "p-ext" {
+                proj.group_id = "g-work".into();
+            }
+        }
+        for w in &mut snap.workspaces {
+            if w.id == "ext" {
+                (w.live_terminals, w.last_activity_at) = (1, 50);
+            }
+        }
+        let st = recent_sleeping();
+        let p = plan_of(&snap, &st);
+        let all = known(&snap, &st);
+        let kids = |plan: &Plan| {
+            let g = nav::index(plan, "group:g-work");
+            children(plan, g, Class::Container)
+        };
+        assert_eq!(kids(&p), ["project:p-ext", "project:p-orca"], "visible");
+        assert_eq!(kids(&all), ["project:p-orca", "project:p-ext"], "connu");
+        let api = Dragged::Project("p-api".into());
+        let work = row(&p, "group:g-work");
+        let effect = resolve(&p, &snap, &st, &api, work, Zone::After, NOW);
+        assert_eq!(by_rank(effect), ["p-api", "p-ext", "p-orca"]);
+    }
+
+    /// Re-review 1 : « après » le dernier projet de la racine, déplié : il atterrit après toute sa
+    /// section, et la ligne est peinte sous la dernière ligne de celle-ci.
+    #[test]
+    fn after_open_project_lands_after_its_section() {
+        let mut snap = fixture();
+        snap.projects.retain(|p| p.id != "p-empty");
+        let st = state();
+        let p = plan_of(&snap, &st);
+        let shared = row(&p, "project:p-shared");
+        assert_eq!(p.parent(shared + 1), Some(shared), "déplié");
+        let api = Dragged::Project("p-api".into());
+        let effect = resolve(&p, &snap, &st, &api, shared, Zone::After, NOW);
+        assert_eq!(
+            effect,
+            Some(DropEffect::Ranks {
+                ranks: vec![rank("project:p-api", 4000.)],
+                switch: None,
+            })
+        );
+        let hint = ("project:p-shared".to_owned(), Zone::After);
+        assert_eq!(painted(&p, hint), ("ws:same".to_owned(), Zone::After));
+        // Ailleurs, l'indice reste sur sa ligne.
+        let hint = ("ws:same".to_owned(), Zone::After);
+        assert_eq!(painted(&p, hint.clone()), hint);
     }
 
     #[test]
