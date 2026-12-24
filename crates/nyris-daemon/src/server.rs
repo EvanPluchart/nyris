@@ -24,7 +24,7 @@ use crate::endpoint::{self, PublishError, Stream};
 use crate::projects::operations::{self, OpCtx};
 use crate::projects::{
     self, Projects, activity, add, bases, clone, config, create, delete, discovery, mutate,
-    orca_import, runner, trust,
+    orca_import, runner, scan, trust,
 };
 use crate::terminals::{self, Terminals};
 
@@ -674,6 +674,7 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::ProjectSettingsSet(_)
                 | Method::HookTrust(_)
                 | Method::SetupRun(_)
+                | Method::ScanFolder(_)
         )
     )
 }
@@ -839,6 +840,9 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ProjectSettingsSet(r)) => op(config::settings_set(&state.op_ctx(), r).await),
         Some(Method::HookTrust(r)) => op(trust::approve(&state.op_ctx(), r).await),
         Some(Method::SetupRun(r)) => op(runner::setup_run(&state.op_ctx(), r).await),
+        Some(Method::ScanFolder(r)) => scan::scan_folder(&state.projects, r)
+            .await
+            .map_or_else(Error, response::Result::FolderScan),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1227,6 +1231,40 @@ mod tests {
         }
         assert!(!parent.join("neuf").exists());
         assert!(state.projects.db().projects().unwrap().is_empty());
+    }
+
+    /// `ScanFolder` est une mutation : arrêt commencé, refusé en `db`, rien d'ajouté (C11).
+    #[tokio::test]
+    async fn scan_refused_during_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::projects::git::set_env(crate::projects::test_git::isolated_env(dir.path()));
+        crate::projects::test_git::repo(dir.path());
+        let scan = Method::ScanFolder(v1::ScanFolder {
+            path: dir.path().display().to_string(),
+            dry_run: false,
+            as_group: true,
+        });
+        assert!(mutates(Some(&scan)));
+        let state = bare_state(dir.path());
+        state.writes.close().await;
+        let (tx, mut rx) = mpsc::channel(4);
+        let conn = ConnHandle {
+            tx,
+            id: 1,
+            kind: ClientKind::Cli,
+        };
+        let permit = conn.tx.clone().reserve_owned().await.unwrap();
+        let request = v1::Request {
+            id: 9,
+            method: Some(scan),
+        };
+        handle(request, state.clone(), conn, permit).await;
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::Error(e) => assert_eq!(e.code, "db"),
+            other => panic!("refus attendu : {other:?}"),
+        }
+        assert!(state.projects.db().projects().unwrap().is_empty());
+        assert!(state.projects.db().groups().unwrap().is_empty());
     }
 
     /// Le client part en pleine création : elle va au bout (dépôt et projet) et publie

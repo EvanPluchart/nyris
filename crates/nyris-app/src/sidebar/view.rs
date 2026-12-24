@@ -35,7 +35,7 @@ use super::org;
 use super::pending::{self, PendingAction};
 use super::plan::{HeaderKind, Plan, PlanInput, Row, label, plan};
 use super::state::{CardStyle, SidebarState, status_color};
-use crate::commands::{AddProject, CloneRepository, CreateRepository};
+use crate::commands::{AddFolder, AddProject, CloneRepository, CreateRepository};
 use crate::keymap::shortcut_text;
 
 pub enum SidebarEvent {
@@ -1023,6 +1023,7 @@ impl Render for SidebarView {
                                         menu.menu("Ajouter un projet…", Box::new(AddProject))
                                             .menu("Créer un dépôt…", Box::new(CreateRepository))
                                             .menu("Cloner un dépôt…", Box::new(CloneRepository))
+                                            .menu("Ajouter un dossier…", Box::new(AddFolder))
                                     }),
                             ),
                         )
@@ -1823,19 +1824,20 @@ mod tests {
         assert_eq!(*sent.borrow(), ["add", "orca"]);
     }
 
-    /// ⊕ : un menu qui ajoute, crée ou clone.
+    /// ⊕ : un menu qui ajoute, crée, clone ou parcourt un dossier.
     #[gpui::test]
     fn add_button_opens_menu(cx: &mut TestAppContext) {
         let mut s = setup(cx);
         let sent = Rc::new(RefCell::new(Vec::new()));
         let seen = sent.clone();
         s.cx.update(|_, cx| {
-            let (add, create) = (seen.clone(), seen.clone());
+            let (add, create, clone) = (seen.clone(), seen.clone(), seen.clone());
             cx.on_action(move |_: &AddProject, _| add.borrow_mut().push("add"));
             cx.on_action(move |_: &CreateRepository, _| create.borrow_mut().push("create"));
-            cx.on_action(move |_: &CloneRepository, _| seen.borrow_mut().push("clone"));
+            cx.on_action(move |_: &CloneRepository, _| clone.borrow_mut().push("clone"));
+            cx.on_action(move |_: &AddFolder, _| seen.borrow_mut().push("folder"));
         });
-        for (n, name) in ["add", "create", "clone"].into_iter().enumerate() {
+        for (n, name) in ["add", "create", "clone", "folder"].into_iter().enumerate() {
             let b = s.cx.debug_bounds("sidebar-add").unwrap();
             s.cx.simulate_click(b.center(), Modifiers::none());
             s.frame();

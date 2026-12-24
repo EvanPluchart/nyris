@@ -13,6 +13,7 @@ pub mod card;
 pub mod clone;
 pub mod delete;
 pub mod empty;
+pub mod folder;
 pub mod form;
 pub mod import;
 pub mod menu;
@@ -96,12 +97,20 @@ pub fn error_text(e: &ClientError) -> String {
     mask(&refusal_text(e))
 }
 
-/// Refus d'une opération `kind` (`"clone"`, `"create"`…) : `error_text`, sauf `invalid_parent`
-/// d'un clonage, qui vise son dossier parent et non un groupe ni un espace (J3d).
+/// Refus d'une opération `kind` (`"clone"`, `"create"`, `"scan"`…) : `error_text`, sauf
+/// `invalid_parent` d'un clonage, qui vise son dossier parent et non un groupe ni un espace, et un
+/// parcours de dossier (J3d) : chemin refusé, ou avertissement sans message (`<chemin>\t<code>`),
+/// dit sans le « : » qui l'attendait.
 pub(crate) fn op_error_text(kind: &str, e: &ClientError) -> String {
     match e {
         ClientError::Daemon(d) if kind == "clone" && d.code == "invalid_parent" => {
             "Dossier parent invalide ou impossible à créer".into()
+        }
+        ClientError::Daemon(d) if kind == "scan" && d.code == "invalid_argument" => {
+            "Chemin de dossier invalide".into()
+        }
+        ClientError::Daemon(d) if kind == "scan" && d.message.is_empty() => {
+            error_text(e).trim_end_matches(" : ").into()
         }
         _ => error_text(e),
     }

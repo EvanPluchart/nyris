@@ -342,6 +342,14 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
   `crates/nyris-app/src/sidebar/delete.rs`, d'après
   `src/renderer/src/components/sidebar/workspace-actions/deletion/delete-worktree-flow.ts` ; valeurs et
   règles seulement, code écrit pour Nyris.
+- Organisation (J3d), sous `crates/nyris-daemon/src/projects/` (même commit) :
+  - parcours de dossier (dossiers écartés, dossiers cachés, profondeur, `.gitignore` seulement, enfant de
+    la racine gardé même ignoré, dépôt relevé sans y descendre, limite de 100), dans `scan.rs`, d'après
+    `src/main/project-groups/nested-repo-scan-rules.ts` et
+    `src/main/project-groups/nested-repo-discovery.ts` ; groupe de la racine repris par sa clé de chemin
+    quelle que soit son origine, dans `scan.rs`, d'après
+    `src/main/project-groups/folder-scan-group-reuse.ts` ; valeurs et règles seulement, code écrit pour
+    Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

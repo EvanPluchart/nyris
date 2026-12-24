@@ -76,7 +76,9 @@ actions!(
         RemoveGroup,
         MoveToGroup,
         NewGroupFromProject,
-        RemoveFromGroup
+        RemoveFromGroup,
+        AddFolder,
+        RescanFolder
     ]
 );
 
@@ -540,6 +542,16 @@ fn organisation_commands() -> Vec<CommandInfo> {
             "Sortir du groupe",
             &["groupe", "remonter", "racine"],
         ),
+        command(
+            Box::new(AddFolder),
+            "Ajouter un dossier…",
+            &["dossier", "dépôts", "parcourir", "scan"],
+        ),
+        command(
+            Box::new(RescanFolder),
+            "Réanalyser le dossier",
+            &["groupe", "dossier", "dépôts", "scan"],
+        ),
     ]
 }
 
@@ -577,9 +589,10 @@ mod tests {
         // Ajouter un projet, créer un dépôt, importer depuis Orca (3), les neuf des menus de la
         // barre (9), la navigation : suivant, précédent, aller à 1 à 9, tout replier (12), et
         // « Nouvel espace », « Supprimer l'espace », « Relancer le setup »,
-        // « Cloner un dépôt », « Réglages du projet » (J3c, 5), et les six des groupes (J3d).
+        // « Cloner un dépôt », « Réglages du projet » (J3c, 5), les six des groupes, « Ajouter un
+        // dossier… » et « Réanalyser le dossier » (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
-        assert_eq!(projets, 35);
+        assert_eq!(projets, 37);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

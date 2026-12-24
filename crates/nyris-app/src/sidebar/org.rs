@@ -14,6 +14,7 @@ use gpui_kit::component::v_flex;
 use nyris_protocol::v1;
 use nyris_runtime::client::Connection;
 
+use super::folder;
 use super::form::{self, Form, FormView};
 use super::menu::{self, confirm, request, terminals_closed};
 use super::picker::{PickItem, open_picker};
@@ -32,6 +33,7 @@ pub(crate) enum Item {
     MoveToGroup,
     NewGroupFromProject,
     RemoveFromGroup,
+    RescanFolder,
 }
 
 impl Item {
@@ -43,6 +45,7 @@ impl Item {
             Item::MoveToGroup => "Déplacer vers le groupe…",
             Item::NewGroupFromProject => "Nouveau groupe depuis le projet…",
             Item::RemoveFromGroup => "Sortir du groupe",
+            Item::RescanFolder => "Réanalyser le dossier",
         }
     }
 
@@ -55,14 +58,21 @@ impl Item {
             Item::MoveToGroup => Box::new(cmd::MoveToGroup),
             Item::NewGroupFromProject => Box::new(cmd::NewGroupFromProject),
             Item::RemoveFromGroup => Box::new(cmd::RemoveFromGroup),
+            Item::RescanFolder => Box::new(cmd::RescanFolder),
         }
     }
 }
 
-/// Menu d'un en-tête de groupe : « Nouveau groupe… » y crée un sous-groupe.
-pub(crate) fn group_items(_group: &v1::ProjectGroup, _snap: &v1::ProjectSnapshot) -> Vec<Item> {
+/// Menu d'un en-tête de groupe : « Nouveau groupe… » y crée un sous-groupe ; « Réanalyser le
+/// dossier » pour un groupe adossé à un dossier, parcours ou import d'Orca (C10).
+pub(crate) fn group_items(group: &v1::ProjectGroup, _snap: &v1::ProjectSnapshot) -> Vec<Item> {
     use Item::*;
-    vec![NewGroup, RenameGroup, MoveToGroup, RemoveGroup]
+    let rescan = (!group.path.is_empty()).then_some(RescanFolder);
+    [NewGroup, RenameGroup, MoveToGroup]
+        .into_iter()
+        .chain(rescan)
+        .chain([RemoveGroup])
+        .collect()
 }
 
 /// Entrées ajoutées au menu d'un en-tête de projet ; « Sortir du groupe » s'il est rangé.
@@ -205,6 +215,25 @@ pub(crate) fn actions(el: Div, cx: &mut Context<Shell>) -> Div {
         .on_action(cx.listener(|s, _: &cmd::MoveToGroup, w, cx| move_to_group(s, w, cx)))
         .on_action(cx.listener(|s, _: &cmd::NewGroupFromProject, w, cx| from_project(s, w, cx)))
         .on_action(cx.listener(|s, _: &cmd::RemoveFromGroup, w, cx| leave_group(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::AddFolder, w, cx| folder::add_folder(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::RescanFolder, w, cx| rescan_folder(s, w, cx)))
+}
+
+/// « Réanalyser le dossier » : le dossier du groupe sélectionné reparcouru, ses dépôts nouveaux
+/// rangés dans ce groupe.
+fn rescan_folder(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    let Some(g) = group_target(shell, window, cx).and_then(|id| group(shell, &id, cx)) else {
+        return no_group(cx);
+    };
+    if g.path.is_empty() {
+        struct NoFolder;
+        let text = "Ce groupe n'est adossé à aucun dossier";
+        return show_toast(Notification::warning(text).id::<NoFolder>(), cx);
+    }
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    folder::scan(conn, g.path, true, cx);
 }
 
 /// « Nouveau groupe… » : sous le groupe sélectionné, sinon à la racine.
@@ -551,6 +580,27 @@ mod tests {
         assert_eq!(group_path(&snap, "g-nested"), "Work › Nested");
         assert_eq!(group_path(&snap, "g-work"), "Work");
         assert_eq!(group_path(&snap, "inconnu"), "");
+    }
+
+    /// « Réanalyser le dossier » seulement sur un groupe adossé à un dossier, quelle que soit son
+    /// origine (C10).
+    #[test]
+    fn group_items_offer_rescan_only_with_a_folder() {
+        let snap = fixture();
+        let mut g = snap.groups[0].clone();
+        assert!(!group_items(&g, &snap).contains(&Item::RescanFolder));
+        g.path = "/r/travail".into();
+        g.created_from = "orca".into();
+        assert_eq!(
+            group_items(&g, &snap),
+            [
+                Item::NewGroup,
+                Item::RenameGroup,
+                Item::MoveToGroup,
+                Item::RescanFolder,
+                Item::RemoveGroup
+            ]
+        );
     }
 
     #[test]

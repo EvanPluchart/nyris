@@ -545,6 +545,15 @@ impl Connection {
         }
     }
 
+    /// Parcourt un dossier (`dry_run` : ses dépôts seulement), puis ajoute ses dépôts (J3d). Démon
+    /// trop ancien : `unknown_method`.
+    pub async fn scan_folder(&self, req: v1::ScanFolder) -> Result<v1::FolderScan, ClientError> {
+        match self.project_request(Method::ScanFolder(req)).await? {
+            Reply::FolderScan(scan) => Ok(scan),
+            other => Err(unexpected("FolderScan", other)),
+        }
+    }
+
     /// Requête de worktrees : démon sans `CAP_WORKTREE` (J3b) → `unknown_method`, rien d'envoyé.
     async fn worktree_request(&self, method: Method) -> Result<Reply, ClientError> {
         self.require(nyris_protocol::CAP_WORKTREE)?;

@@ -171,6 +171,20 @@ message OrcaImportReport {
   repeated string warnings = 4;
 }
 
+// Parcours d'un dossier (J3d) : dépôts git sous `path` (absolu), 4 niveaux au plus, 100 au plus
+// (`truncated`). `dry_run` : `repos` seulement. Sinon chaque dépôt nouveau est ajouté (`added`, ses
+// chemins) ; un refus va dans `warnings` (« <chemin relatif>\t<code> »). `as_group` : projets ajoutés
+// rangés dans le groupe de la racine adossé à `path` (`group_id`), repris ou créé, avec l'espace dossier
+// de la racine.
+message ScanFolder { string path = 1; bool dry_run = 2; bool as_group = 3; }
+message FolderScan {
+  repeated string repos = 1;
+  bool truncated = 2;
+  string group_id = 3;
+  repeated string added = 4;
+  repeated string warnings = 5;
+}
+
 message Created { string id = 1; bool already_known = 2; }
 // Diffusé à chaque changement des projets (aux connexions `project.v1`) : relire `ProjectList`.
 message ProjectsChanged { uint64 revision = 1; }

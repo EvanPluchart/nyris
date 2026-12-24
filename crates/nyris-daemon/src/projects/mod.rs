@@ -21,6 +21,7 @@ pub(crate) mod naming;
 pub(crate) mod operations;
 pub(crate) mod orca_import;
 pub(crate) mod runner;
+pub(crate) mod scan;
 pub(crate) mod shared_files;
 #[cfg(test)]
 pub(crate) mod test_git;
