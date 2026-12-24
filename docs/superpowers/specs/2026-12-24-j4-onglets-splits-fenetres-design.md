@@ -39,7 +39,7 @@ en cas d'erreur. Le dépôt est public : aucune donnée du propriétaire n'appar
 5. plusieurs fenêtres : nouvelle fenêtre, espace déplacé vers une nouvelle fenêtre, onglet arraché vers une fenêtre
    d'onglets (glisser hors de la fenêtre ou menu), retour à la fenêtre d'origine ; positions et écrans gardés ;
 6. **reprise** : quitter, `nyris daemon stop`, `kill -9` du démon ou redémarrage de la machine rouvre les mêmes
-   fenêtres, espaces, onglets, splits, onglet et panneau actifs, historique des terminaux ;
+   fenêtres (positions et tailles à partir de J4c ; après J4a, la fenêtre unique rouvre à sa taille par défaut), espaces, onglets, splits, onglet et panneau actifs, historique des terminaux ;
 7. palette de saut ⌘J (espaces, projets, onglets ouverts, création d'un worktree, actions rapides) ;
 8. `defaultTabs` d'`orca.yaml` / `nyris.yaml` ouverts à la création d'un worktree (reporté de J3) ;
 9. titre de fenêtre avec indicateur d'attention, zoom de l'interface, menus Fichier / Affichage / Fenêtre ;
@@ -61,22 +61,35 @@ côte façon VS Code (J9) ; stationnement côté démon (J11).
 ## 3. Contraintes
 
 - **Numéros du protocole** : sur `j3-projets` HEAD, `Request` va jusqu'à 44, `Response` 21, `Event` 11, migration
-  `0007`. J3c et J3d prennent `Request` 45–46, `Response` 22 et aucun `Event` (plans `2026-12-22-j3c-…` et
-  `…-j3d-organisation.md`, tableaux des numéros). J4 démarre donc après J3d : premiers libres `Request` 47,
+  `0007`. Ces numéros sont ceux que J3c s'était réservés (`Request` 33–44, `Response` 16–21, `Event` 10–11), déjà sur
+  HEAD ; seul J3d prend encore `Request` 45–46 et `Response` 22, sans `Event` ni migration (plan
+  `2026-12-22-j3d-organisation.md`, tableau des numéros). Aucun report de J3c ne touche `TerminalCreate`,
+  `TerminalInfo`, `Status` ni `0008`. J4 démarre donc après J3d : premiers libres `Request` 47,
   `Response` 23, `Event` 12, `TerminalCreate` 8, `TerminalInfo` 10, `Status` 7, migration `0008`. **J4 n'ajoute aucune
   requête, réponse ni événement** (§5.3) ; il prend `TerminalCreate` 8–9, `TerminalInfo` 10–11, `Status` 7–8 et la
   migration `0008`. `Request` 47, `Response` 23 et `Event` 12 restent libres pour J5.
 - **Protocole additif** ; nouvelle capacité `layout.tabs.v1`, annoncée par le démon et par le client (§5.3).
-- **Le démon reste aveugle aux dispositions** (J2 §5.7 point 6) : il garde le JSON tel quel ; il ne regarde que la
-  présence de la clé `tabs` à la racine, pour protéger les vieux clients (§5.3).
-- **Aucune dépendance nouvelle** : gpui-kit fournit `TabBar` / `Tab` (rôles AccessKit `TabList` / `Tab`), `resizable`
-  (déjà employé par `workspace.rs`) et `split_placement_at` (fonction pure de `gpui-base` `dock/drag.rs:269`).
-  Le `PaneTree` du dock de gpui-kit n'est pas repris (§4).
-- **gpui 0.3.0** : un glisser typé ne traverse pas les fenêtres (`App.active_drag` reste à la fenêtre source ; seule
-  une charge de fichiers passe à l'OS) : l'arrachement d'onglet est fait à la main (§5.8). Pas d'événement de geste à
-  deux doigts sur macOS, seulement `MouseButton::Navigate` (balayage système, boutons 4/5) (§5.11).
-  `Window::window_bounds()`, `observe_window_bounds`, `PlatformDisplay::uuid()`, `WindowOptions.display_id`,
-  `set_rem_size`, `on_modifiers_changed` existent.
+- **Le démon reste aveugle aux dispositions** (J2 §5.7 point 6) : il garde le JSON tel quel ; il ne lit que la version
+  `v` de la racine, pour protéger les clients qui ne savent pas la lire (§5.3).
+- **Aucune dépendance nouvelle** : `TabBar` vit dans gpui-component (`tab/tab_bar.rs:52`) et enveloppe `gpui_base::Tabs`
+  (rôles AccessKit `TabList` / `Tab`) ; il s'atteint par `gpui_kit::component::…`, déjà employé (`shell.rs:14`).
+  `resizable` est déjà employé (`shell.rs`, et `workspace.rs` pour les splits de J2) ; `split_placement_at` est une
+  fonction pure de gpui-base (`dock/drag.rs:269`). Aucun crate du kit ne pose `Role::TabPanel` : Nyris le pose. Le
+  `PaneTree` du dock de gpui-kit n'est pas repris (§4).
+- **gpui 0.3.0, glisser** : `App.active_drag` est un champ unique de l'app, effacé à **tout** relâché de la souris
+  (`window.rs:6988-6997`) : `on_drop` ne se déclenche jamais hors d'une fenêtre, et l'arrachement d'onglet se fait à la
+  main, par un écouteur de relâché dans la fenêtre source (§5.8). Les déplacements et le relâché hors de la fenêtre
+  arrivent bien à la fenêtre source (AppKit sous macOS, `SetCapture` sous Windows). Le glisser d'onglet ne porte
+  **jamais** `.external_drag_payload` : sinon, en sortant de la fenêtre, il devient une session de glisser du système et
+  la fenêtre source ne suit plus le pointeur (`window.rs:6783-6808`). gpui n'a pas de position globale de la souris :
+  elle se calcule `window.bounds().origin + mouse_position()` ; que `bounds()` soit le cadre ou la zone de contenu sous
+  macOS est à établir en J4c T5.
+- **gpui 0.3.0, autres** : pas de geste à deux doigts sur macOS ; `MouseButton::Navigate` vient du balayage à **trois
+  doigts ou de la Magic Mouse** (`NSEventType::Swipe`) et des boutons 3/4 (`events.rs:223-248`) (§5.11).
+  `Window::window_bounds()`, `Context<T>::observe_window_bounds(window, cb)`, `PlatformDisplay::uuid()`,
+  `WindowOptions.display_id`, `set_rem_size`, `on_modifiers_changed` existent. Sous Wayland, `bounds()` a une origine
+  forcée à 0 et l'UUID d'écran vient du nom de sortie (`gpui_platform_linux wayland/window.rs:935,1183`,
+  `wayland/display.rs:33`) : ni position globale ni position restaurée (§5.8).
 - **Licences** : comportements et valeurs d'Orca crédités dans `THIRD_PARTY_NOTICES.md` (largeurs d'onglet,
   couleurs d'onglet, zones de dépôt, délais de stationnement, ordre des titres, règles de restauration des fenêtres) ;
   aucun fichier d'Orca repris tel quel.
@@ -107,8 +120,9 @@ un split, §5.2) : les ajouter en J9 ne demande ni migration ni nouveau nom.
 
 ### 5.1 Vocabulaire
 
-- **Fenêtre** : fenêtre système de Nyris. Deux sortes (Orca : `main | workspace` et `tab`,
-  `app-window-registry.ts:4-5`) : **fenêtre complète** (barre de gauche, barre d'onglets, zone, barre d'état ; montre
+- **Fenêtre** : fenêtre système de Nyris. Deux sortes chez nous (Orca en a davantage : `main | project | bot |
+  workspace | tab`, plus les fenêtres compagnes `dashboard | space`, `app-window-registry.ts:4-8` ; Nyris garde
+  l'équivalent de `main` / `workspace` et de `tab`) : **fenêtre complète** (barre de gauche, barre d'onglets, zone, barre d'état ; montre
   un espace ou aucun) et **fenêtre d'onglets** (sans barre de gauche ; montre les onglets d'un espace qui lui ont été
   confiés).
 - **Espace** : celui de J3 (worktree, dossier, ou « Hors projet » = `main`).
@@ -122,7 +136,7 @@ Format ouvert de J2a (`layout.rs`) étendu ; toujours du JSON opaque pour le dé
 (app et CLI partagent le code) :
 
 ```json
-{ "tabs": [
+{ "v": 2, "tabs": [
     { "id": "t-0193…", "tree": { "split": "h", "sizes": [640, 640], "children": [
         { "terminal": "8f…", "active": true }, { "terminal": "a1…" } ] },
       "title": "Serveur", "label": "Dev", "color": "green", "pinned": true,
@@ -132,7 +146,13 @@ Format ouvert de J2a (`layout.rs`) étendu ; toujours du JSON opaque pour le dé
   "active": "t-0193…", "mru": ["t-0194…", "t-0193…"] }
 ```
 
-- **Racine** : objet avec une clé `tabs` (liste non vide d'onglets) = document v2. Sinon, nœud J2/J3 nu : lu comme
+- **Version** : Décision : la racine porte `"v": 2` — pourquoi : les groupes de J9 (ou toute forme future) seront
+  protégés par la même garde, sans second dessin ; un entier coûte peu. Un client ne sait écrire qu'une version ≤ à
+  son niveau (`layout.tabs.v1` = « j'écris jusqu'à 2 »). Décision : l'app n'écrit jamais un document dont elle ne sait
+  pas lire la version — pourquoi : sinon J4 effacerait un document J9 exactement comme J3 effacerait un J4. Un tel
+  document (ou un document illisible) passe en **lecture seule** : aucune écriture, même au geste, et un toast « Ces
+  onglets viennent d'une version plus récente de Nyris ».
+- **Racine** : objet avec une clé `tabs` (liste non vide d'onglets) = document v2 (`v` absent vaut 2). Sinon, nœud J2/J3 nu : lu comme
   **un seul onglet** qui le porte. Décision : réécrit en v2 à la première modification — pourquoi : aucune migration de
   données, et les dispositions `ws:` de J3 deviennent l'onglet 1 sans geste.
 - **Onglet** : `id` (`t-` + UUIDv7, créé par l'app ou la CLI), `tree` (nœud J2/J3), `title` (titre choisi, 128
@@ -144,11 +164,13 @@ Format ouvert de J2a (`layout.rs`) étendu ; toujours du JSON opaque pour le dé
   par onglet).
 - **`active`** : onglet actif de la fenêtre complète ; **`mru`** : identifiants du plus ancien au plus récent, 30 au
   plus (Orca : `recentTabIds`, newest last).
-- **Bornes** : 200 onglets par document, 64 panneaux par onglet ; au-delà, l'app refuse le geste avec un toast. Un
-  document mal formé reste « illisible, laissé tel quel » (J2a).
+- **Bornes** : 200 onglets par document, 64 panneaux par onglet. Décision : seuls les gestes sont refusés (toast) ;
+  `parse` et `reconcile` acceptent toute taille — pourquoi : l'adoption et la CLI peuvent dépasser la borne, et un
+  document refusé à la lecture resterait en lecture seule pour toujours ; la vraie limite est la taille de trame. Un
+  document mal formé reste « illisible, laissé tel quel » (J2a), en lecture seule.
 - **Où** : `main` et `ws:<id>`. `floating` reste un arbre nu (ses onglets de navigateur et de Markdown sont J12 et J9).
 - **Groupes à venir** (J9) : un nœud `{"tabs": […], "active": …}` pourra apparaître dans un split ; J4 n'en écrit
-  pas et tient pour illisible un document qui en contient (jamais écrasé).
+  pas ; un tel document portera `"v": 3` et sera en lecture seule pour J4 (ci-dessus).
 
 **`reconcile` v2** (`layout.rs`, fonction pure). Décision : il accorde tous les onglets à la fois — pourquoi : par
 onglet, un terminal d'un onglet caché paraîtrait absent et serait adopté une seconde fois :
@@ -162,7 +184,10 @@ onglet, un terminal d'un onglet caché paraîtrait absent et serait adopté une 
 
 **CLI** : Décision : `nyris term new` ouvre désormais un **nouvel onglet** actif — pourquoi : même geste que ⌘T, ce
 qu'annonçait le plan J2b point 12 ; `--split right|down` garde l'ancien comportement (à droite ou sous le panneau
-actif de l'onglet actif) ; `--title <t>` pose `tab_title`. `--background` inchangé.
+actif de l'onglet actif) ; `--title <t>` pose `tab_title`. `--background` inchangé. Décision : face à un démon sans
+`layout.tabs.v1`, `term new` agit comme `--split right` et n'écrit jamais de document v2 — pourquoi : un démon J3 n'a
+pas de garde, et une app J3 branchée sur lui effacerait ensuite ce document. Document v2 déjà enregistré et démon
+sans la capacité : la CLI refuse, avec le même message que l'app (« Redémarrer le démon »).
 
 ### 5.3 Démon et protocole
 
@@ -170,11 +195,16 @@ actif de l'onglet actif) ; `--title <t>` pose `tab_title`. `--background` inchan
 - **Garde des vieux clients**. Décision : le démon refuse aux clients sans `layout.tabs.v1` d'écrire sur un document
   v2 — pourquoi : une app J3 lit un document v2 comme illisible, reconstruit un arbre depuis les terminaux et l'écrit
   à son premier geste, ce qui effacerait tous les onglets :
-  - `LayoutSet` sur `main` ou `ws:*` venant d'une connexion sans `layout.tabs.v1`, quand le document enregistré a
-    une racine objet avec la clé `tabs` : refusé, code `layout_too_new`, rien d'écrit ;
+  - le nom est d'abord normalisé par `layout_name` (`""` → `main`, ce qu'envoie la CLI) ; puis `expected_version`
+    est comparée (`conflict` d'abord) ; enfin, si le document enregistré a une racine objet dont la version (`v`, 2
+    si absente avec `tabs`, 1 pour un arbre nu) dépasse le niveau du client (1 sans `layout.tabs.v1`, 2 avec) :
+    refusé, code `layout_too_new`, rien d'écrit. Décision : `conflict` avant `layout_too_new` — pourquoi : une app J3
+    relit une fois, reçoit `layout_too_new` et s'arrête (son écrivain journalise et se pose, `workspace.rs:309-312`) :
+    aucune boucle ;
   - `LayoutChanged` d'un tel document n'est pas poussé à ces connexions.
   Une app J3 face à un démon J4 montre donc les terminaux de l'espace côte à côte (sa reconstruction), sans pouvoir
-  rien écrire : mode dégradé sûr, le temps de mettre l'app à jour. Une CLI J3 refuse déjà un document illisible avant
+  rien écrire : mode dégradé sûr, le temps de mettre l'app à jour. Dégradé seulement : sa reconstruction s'attache à
+  tous les terminaux de l'espace (onglets cachés compris) et les redimensionne à son split. Une CLI J3 refuse déjà un document illisible avant
   de créer un terminal (`nyris-cli` `layout::parse`).
 - **Nom de disposition `ui.windows`** ajouté à la liste blanche de `layout_name` (précédent : `ui.sidebar`), poussé
   seulement aux connexions `layout.tabs.v1` : document de l'app, opaque pour le démon (§5.8).
@@ -183,15 +213,25 @@ actif de l'onglet actif) ; `--title <t>` pose `tab_title`. `--background` inchan
   **`0008_tab_hints.sql`** : `ALTER TABLE terminals ADD COLUMN tab_title TEXT; ALTER TABLE terminals ADD COLUMN
   tab_color TEXT;` — pourquoi en base : un terminal de `defaultTabs` créé app fermée, puis un redémarrage avant toute
   adoption, doit encore arriver avec son titre.
-- **Ressources** : `Status.resident_bytes = 7` (mémoire résidente du démon, 0 = inconnue) et `Status.terminals_live =
-  8`. Lecture de la mémoire : `getrusage`/`proc_pidinfo` (macOS), `/proc/self/statm` (Linux),
-  `GetProcessMemoryInfo` (Windows) ; le plan réutilise `process_inspect` s'il l'expose déjà.
+- **Ressources** : `Status.resident_bytes = 7` (mémoire résidente actuelle du démon, 0 = inconnue) et
+  `Status.terminals_live = 8`. Lecture : `proc_pidinfo(PROC_PIDTASKINFO)` / `task_info` (macOS ; pas `getrusage`, qui
+  rend le pic), `/proc/self/statm` (Linux), `GetProcessMemoryInfo` (Windows). Rien à reprendre de `process_inspect`,
+  qui vit dans `nyris-pty-host` et ne donne que le groupe de premier plan et le dossier.
 - **Aucune requête nouvelle** : les onglets voyagent par `LayoutGet` / `LayoutSet` / `LayoutChanged`, les fenêtres
   aussi ; la palette ⌘J lit l'instantané de projets et les documents `ws:`.
-- **Démon J3 face à une app J4**. Décision : l'app n'écrit un document v2 que si le démon annonce `layout.tabs.v1`
-  — pourquoi : un démon J3 n'a pas la garde, et une app J3 branchée sur lui effacerait les onglets. Sans la capacité,
-  l'app reste sur un arbre nu (un seul onglet, barre d'onglets masquée, ⌘T scinde comme en J3), une seule fenêtre non
-  restaurée (`ui.windows` serait refusé), et un toast « Démon trop ancien : onglets et fenêtres indisponibles ».
+- **Démon J3 face à une app J4** : c'est **le premier lancement normal après une mise à jour**, pas un cas rare — le
+  démon est détaché et survit à l'app (`daemon_state.rs:29` ne fait qu'afficher l'écart de version). Décision : l'app
+  n'écrit un document v2 que si le démon annonce `layout.tabs.v1` — pourquoi : un démon J3 n'a pas la garde, et une
+  app J3 branchée sur lui effacerait les onglets. Sans la capacité :
+  - document enregistré **nu** : l'app reste sur un arbre nu (un seul onglet, barre d'onglets masquée, ⌘T scinde comme
+    en J3) ;
+  - document enregistré **v2** (démon rétrogradé, ou relancé par un binaire plus ancien) : Décision : le document
+    passe en lecture seule ; l'app n'écrit rien, jamais un arbre nu — pourquoi : son écrivain écrirait sinon l'arbre
+    reconstruit au premier geste (`workspace.rs:905-909`) et effacerait tous les onglets en silence ;
+  - dans les deux cas, une seule fenêtre non restaurée (`ui.windows` serait refusé) et un toast « Démon trop ancien :
+    onglets et fenêtres indisponibles » avec le bouton **« Redémarrer le démon »** (`nyris daemon stop` puis
+    relance ; les terminaux survivent par le pty-host, J2 §5.1). Décision : ce bouton plutôt qu'une consigne —
+    pourquoi : sans lui, J4 paraît cassé jusqu'à un `nyris daemon stop` tapé à la main.
 
 ### 5.4 Modèle de l'app
 
@@ -209,7 +249,9 @@ actif de l'onglet actif) ; `--title <t>` pose `tab_title`. `--background` inchan
   d'onglets : une seule mécanique d'écriture dans l'app.
 - **Écritures retenues** : changer d'onglet (Ctrl-Tab, clic, 1–9) met à jour `active` et `mru` localement et ne les
   écrit qu'après 300 ms sans autre changement (`ACTIVE_SAVE_DELAY` de J2c1) ; `unread` n'est écrit qu'en passant de
-  faux à vrai, et effacé avec l'activation dans la même écriture.
+  faux à vrai, et effacé avec l'activation dans la même écriture. Décision : les écritures retenues des `SpaceDoc` sont
+  vidées de façon synchrone dans `on_app_quit` et à la fermeture d'une fenêtre, avant que le drapeau « fermeture »
+  n'arrête les écritures d'`ui.windows` — pourquoi : sinon le dernier changement d'onglet avant ⌘Q est perdu.
 - `Shell::mount` (J3b) ne jette plus l'espace quitté : ses vues suivent la règle de stationnement (§5.5).
 
 ### 5.5 Stationnement des onglets cachés (reporté de J2 §8)
@@ -243,11 +285,11 @@ n'est perdue.
 - **Épinglés** : toujours en tête, jamais mêlés aux autres par un déplacement (Orca : `partitionPinnedTabOrder`) ;
   fermer un épinglé demande confirmation (défaut Orca `confirmClosePinnedTab`), « Fermer les autres / à droite » les
   épargne, le clic milieu ne les ferme pas.
-- **Titre automatique** (Orca : `tab-title-resolution.ts:133-150`, ramené à ce que J4 connaît) : `title` choisi, sinon
+- **Titre automatique** (Orca : `tab-title-resolution.ts:104-121`, ramené à ce que J4 connaît) : `title` choisi, sinon
   `label`, sinon titre OSC du panneau actif (`TerminalInfo.title`), sinon nom du dossier courant (« api · 2 » s'il y
   en a deux), sinon « Terminal N ». Le titre généré depuis la première invite d'un agent → J6.
 - **Carte au survol** (Orca : `TabHoverCard.tsx`) : seulement quand le titre est tronqué ; titre complet, dossier,
-  commande en cours (sonde de J2c1), nombre de panneaux ; délai 500 ms.
+  commande en cours (sonde de J2c1), nombre de panneaux ; délai 600 ms (Orca : `TabStripTooltipProvider.tsx:4`).
 - **Fermer** : bouton ✕ au survol et sur l'actif, clic milieu (ses actions par défaut annulées, Orca :
   `middle-button-default-guard.ts`, sinon X11 colle la sélection primaire), ⌘W. Un panneau qui exécute une commande
   : la confirmation de J2c1 liste toutes les commandes de l'onglet. Fermer un onglet ferme ses terminaux (comme fermer
@@ -267,9 +309,12 @@ n'est perdue.
 - Feuilles de toute sorte (§5.2) ; poignées de gpui-kit `resizable`, épaisseur de J2 ; taille minimale d'un panneau
   50 px (Orca : `pane-divider-drag.ts:17`).
 - **Glisser un onglet** (démarrage après 12 px, Orca `TAB_DRAG_ACTIVATION_DISTANCE_PX`) : sur la barre = réordonner ;
-  sur un panneau de l'onglet affiché = zones de `split_placement_at` (35 % / 65 % : gauche, droite, haut, bas ; centre
-  = rien), avec l'aperçu de gpui-kit. Déposé sur un bord, l'arbre de l'onglet tiré est inséré à côté de ce panneau et
-  l'onglet tiré disparaît. Survoler un onglet de la barre 600 ms l'active, pour viser un autre onglet.
+  sur un panneau de l'onglet affiché = zones de `split_placement_at` (35 % / 65 % : gauche, droite, haut, bas), avec
+  l'aperçu de gpui-kit. Décision : centre = rien — pourquoi : gpui-base y lit « fusionner dans le groupe d'onglets »,
+  et J4 n'a qu'une barre par espace (§4) ; à revoir avec les groupes de J9. Déposé sur un bord, l'arbre de l'onglet tiré est inséré à côté de ce panneau et
+  l'onglet tiré disparaît. Survoler un onglet de la barre 600 ms l'active, pour viser un autre onglet. Dès J4b, le
+  glisser suit les faits de gpui du §3 (relâché capté dans la fenêtre source, jamais `external_drag_payload`) : J4c
+  n'a pas à le reprendre.
 - **Glisser un panneau** (son en-tête, J2c1, à partir de deux panneaux) : sur un bord d'un autre panneau = déplacé ;
   sur la barre = devient un onglet.
 - **Équivalents clavier et menus** : « Déplacer vers un split › à droite / en bas / à gauche / en haut de l'onglet <N> »,
@@ -278,7 +323,9 @@ n'est perdue.
   bandeau discret « Panneau agrandi — ⌘⇧↩ pour revenir ». **Égaliser** (Orca `equalizePaneSizes`, sans raccourci) :
   tailles égales par axe.
 - **Séparateurs au clavier** (Orca : `PaneSplitResizeHandle.tsx`) : focusables (Tab dans la zone), rôle `Splitter`,
-  ←/→ ou ↑/↓ 2 %, avec Maj 10 %, Début / Fin aux bornes ; ajouté à gpui-kit chez nous s'il manque.
+  ←/→ ou ↑/↓ 2 %, avec Maj 10 %, Début / Fin aux bornes. Décision : une poignée focusable maison dans `nyris-ui`, qui
+  pilote `ResizableState` — pourquoi : la poignée de gpui-base n'est ni focusable ni `Splitter`, et la corriger
+  dans gpui-kit forcerait à forker un crate de crates.io.
 - Fermer le panneau actif rend le focus au voisin qui touche le bord libéré (Orca : `pane-close-focus-successor.ts`).
 
 ### 5.8 Fenêtres
@@ -291,7 +338,14 @@ n'est perdue.
 - **Restauration** : au lancement, l'app lit `ui.windows` avant d'ouvrir (300 ms au plus ; au-delà, une fenêtre par
   défaut puis les autres à la connexion — budget de démarrage de l'architecture). Écran retrouvé par son UUID
   (`cx.displays()`, `PlatformDisplay::uuid`) ; absent ou fenêtre visible sur moins de la moitié de sa taille minimale
-  : écran principal, centrée, ramenée à sa zone visible (Orca : même règle). Premier lancement : 1200×760 comme J1.
+  : écran principal, centrée, ramenée à sa zone visible (Orca : même règle). Ce recadrage est à écrire : gpui retombe
+  sans rien dire sur l'écran principal quand `display_id` est introuvable et ne recadre pas l'origine
+  (`gpui_platform_macos window.rs:1086-1099`). Premier lancement : 1200×760 comme J1.
+- **Wayland**. Décision : un onglet lâché hors de la fenêtre ouvre toujours une nouvelle fenêtre d'onglets ; le
+  déposer sur une autre fenêtre de Nyris passe par le menu ; seules la taille et l'état (agrandie, plein écran) sont
+  restaurés, pas la position — pourquoi : le protocole ne donne ni position globale de fenêtre ni position du
+  pointeur hors de la fenêtre (§3) ; c'est aussi la pratique de Zed sous Wayland. La CI le note « position non
+  restaurée ».
 - **Un espace, une fenêtre complète**. Décision : un espace n'est montré que par une fenêtre complète à la fois —
   pourquoi : deux fenêtres sur les mêmes terminaux se disputeraient le pilote et la taille (J2 §5.7 point 4) ; c'est
   le comportement de Zed et de VS Code pour un dossier déjà ouvert. Activer un espace montré ailleurs met cette fenêtre au premier plan ; sa carte dans la barre porte « Dans une autre
@@ -305,15 +359,18 @@ n'est perdue.
   fenêtre d'onglets — pourquoi : un onglet ne change jamais d'espace, ses terminaux ont leur `workspace_id` et leur
   dossier.
   gpui ne fait pas traverser un glisser typé : la fenêtre source suit le pointeur (`on_drag_move`, les événements
-  restent chez elle), et au relâché compare la position globale aux `bounds()` des fenêtres. Le menu « Déplacer vers
+  restent chez elle), capte le relâché par son propre écouteur (`on_drop` ne se déclenche pas hors fenêtre, §3) et
+  compare la position globale (`bounds().origin + mouse_position()`) aux `bounds()` des fenêtres. Le menu « Déplacer vers
   une nouvelle fenêtre / vers la fenêtre › » fait la même chose sans souris.
 - Le déplacement n'écrit que `window` dans l'onglet (une écriture du `SpaceDoc`) ; aucun terminal ne bouge. La barre
   de la fenêtre complète montre une puce par onglet parti ailleurs (Orca : `TabWindowStripChips.tsx`) qui met sa
   fenêtre au premier plan ; « Revenir à la fenêtre principale » retire `window`.
 - **Fermer une fenêtre d'onglets** : ses onglets reviennent dans la fenêtre complète de l'espace (la clé `window`
-  désigne une fenêtre disparue) ; rien ne meurt. **Fermer une fenêtre complète** : la fenêtre seule ; la dernière
-  fenêtre complète fermée quitte l'app (règle J1 étendue ; `QuitMode::Explicit` gardé, la décision est à nous).
-  Quitter garde toutes les fenêtres pour la prochaine ouverture (Orca).
+  désigne une fenêtre disparue) ; rien ne meurt. **Fermer une fenêtre complète qui n'est pas la dernière** : elle
+  sort d'`ui.windows` ; les fenêtres d'onglets de son espace restent et se rattachent à la prochaine fenêtre complète
+  qui montre cet espace. Décision : **fermer la dernière fenêtre complète quitte l'app**, même s'il reste des fenêtres
+  d'onglets, et **quitter garde toutes les fenêtres**, fenêtres d'onglets comprises, pour la prochaine ouverture —
+  pourquoi : règle J1 étendue et comportement d'Orca ; `QuitMode::Explicit` est gardé, la décision est à nous.
 - **macOS**. Décision : pas d'onglets natifs (`tabbing_identifier` absent : `setAllowsAutomaticWindowTabbing` NO) —
   pourquoi :
   ils dupliqueraient notre barre d'onglets et la commande « Fusionner toutes les fenêtres » mêlerait des espaces.
@@ -331,8 +388,9 @@ n'est perdue.
 - **Atelier** : barre d'onglets sur le jeton `sidebar` (`#121316` en sombre), onglet actif sur le fond de la zone
   (`#0e0f11`), survol `#1d1f23`, bordure `#22252a` ; équivalents du thème clair par les mêmes jetons. L'ambre
   `#e0a458` reste réservé au focus clavier et au non-lu.
-- **Couleurs d'onglet** : les 9 pastilles d'Orca (`TabColorPickerRow.tsx` : bleu, violet, rose, rouge, orange, jaune,
-  vert, sarcelle, gris) remappées en tons sourds, stockées par nom (pas en hexadécimal) pour qu'un thème les teinte ;
+- **Couleurs d'onglet** : « aucune » plus les 9 pastilles d'Orca (`TabColorPickerRow.tsx:20-82` : bleu, violet, rose,
+  rouge, orange, jaune, vert, sarcelle, gris), qu'Orca stocke en hexadécimal, remappées en tons sourds. Décision :
+  stockées par nom — pourquoi : un thème les teinte, ce qu'un hexadécimal figé empêche ;
   affichées en trait de 2 px en haut de l'onglet, jamais en fond : le texte garde son contraste. Chaque ton est
   vérifié à 3:1 contre le fond de la barre dans les deux thèmes (`nyris-ui` `contrast`).
 - Panneau inactif à 90 % d'opacité (J2), transition 140 ms (Orca) ; aperçu de dépôt aux couleurs de gpui-kit
@@ -352,13 +410,13 @@ Alt-←/→ déplace l'onglet, F2 renomme, Suppr ferme, Maj-F10 ou la touche men
 | Fermer l'onglet | `cmd-w` | `ctrl-shift-w` | dans un terminal, ferme le panneau, puis l'onglet avec son dernier ; sans onglet, la fenêtre |
 | Fermer la fenêtre | `cmd-shift-w` | Windows `alt-f4`, Linux aucun (gestionnaire de fenêtres) | §5.8 |
 | Quitter | `cmd-q` | Linux `ctrl-shift-q` ; Windows : palette, ou fermer la dernière fenêtre complète | `alt-f4` passe à Fermer la fenêtre |
-| Onglet suivant / précédent | `cmd-shift-]` / `cmd-shift-[`, `ctrl-pagedown` / `ctrl-pageup` | `ctrl-pagedown` / `ctrl-pageup` | Orca ; ⌘⇧[ ] par équivalents de touches |
+| Onglet suivant / précédent | `cmd-shift-]` / `cmd-shift-[`, `ctrl-pagedown` / `ctrl-pageup` | `ctrl-pagedown` / `ctrl-pageup` | Orca ; sous AZERTY, Ctrl-PgSuiv / PgPréc est le chemin qui marche toujours |
 | Même sorte suivant / précédent | `cmd-alt-]` / `cmd-alt-[` | aucun | Ctrl+Alt = AltGr sous Windows |
 | Onglet récent (Ctrl-Tab) | `ctrl-tab` / `ctrl-shift-tab` | idem | §5.11 |
-| Aller à l'onglet 1–9 | `ctrl-1`…`ctrl-9` | `alt-1`…`alt-9` | Orca ; ⌘1–9 reste aux espaces (J3) |
+| Aller à l'onglet 1–9 | `ctrl-1`…`ctrl-9` | `alt-1`…`alt-9` | Orca (`definitions-core-2.ts:247-258`) ; ⌘1–9 reste aux espaces (J3) |
 | Renommer l'onglet | `cmd-r`, `f2` (barre) | `f2` (barre) | Ctrl-R reste la recherche du shell |
 | Zoom du panneau | `cmd-shift-enter` | `ctrl-shift-enter` | Orca |
-| Panneau suivant / précédent | `cmd-]` / `cmd-[` en plus de J2 | J2 inchangé (`ctrl-alt-down/up`) | Ctrl-] et Ctrl-[ (Échap) restent au terminal |
+| Panneau suivant / précédent | `cmd-]` / `cmd-[` en plus de J2, contexte `Terminal` | J2 inchangé (`ctrl-alt-down/up`) | l'`Input` de gpui-base lie ⌘[ ⌘] (Outdent / Indent) ; Ctrl-] et Ctrl-[ (Échap) restent au terminal |
 | Palette de saut | `cmd-j` | `ctrl-shift-j` | Orca (raccourci historique ; ⌘K est notre palette) |
 | Nouvelle fenêtre | `cmd-shift-n` | aucun (menu, palette) | Ctrl-Maj-N est « Nouvel espace » (J3c) |
 | Zoom de l'interface + / − / 100 % | `cmd-=`, `cmd--`, `cmd-0` hors terminal | `ctrl-=`, `ctrl--`, `ctrl-0` hors terminal | les liaisons de police passent dans le contexte `Terminal` |
@@ -374,13 +432,25 @@ Alt-←/→ déplace l'onglet, F2 renomme, Suppr ferme, Maj-F10 ou la touche men
   test vérifie qu'aucun défaut ne masque une liaison du kit dans un contexte qui recoupe le sien (`alt-left/right`
   est lié dans `TabBar` seulement, jamais dans un champ).
 - **Génération du keymap d'Orca** : Orca a changé ses défauts (« Search everything » passé de ⌘J à ⌘K ; tous types
-  et même sorte permutés, `LEGACY_TAB_SWITCH_BINDINGS`). Le profil Orca du propriétaire est dans la cohorte
-  « ancienne » pour la recherche et « nouvelle » pour les onglets : ⌘J pour la palette de saut, ⌘⇧[ ] pour tous les
-  types et ⌘⌥[ ] pour la même sorte sont donc ses habitudes réelles. Orca lie aussi ⌘⇧N à « Nouvel espace » ; Nyris
-  le donne à « Nouvelle fenêtre » (convention macOS), ⌘N suffisant pour un espace.
+  et même sorte permutés pour les anciens profils, `LEGACY_TAB_SWITCH_BINDINGS`). Décision : les raccourcis suivent les
+  défauts actuels d'Orca pour les onglets (⌘⇧[ ] tous types, ⌘⌥[ ] même sorte) et gardent ⌘J pour la palette de saut
+  — pourquoi : ⌘K est déjà notre palette de commandes (J1), et en J4 tous les onglets sont des terminaux, donc « tous
+  types » et « même sorte » désignent le même ensemble : une permutation n'aurait aucun effet visible avant J5.
+  Orca lie aussi ⌘⇧N à « Nouvel espace » ; Nyris le donne à « Nouvelle fenêtre » (convention macOS), ⌘N suffisant
+  pour un espace.
 - **AZERTY** : `uses_key_equivalents` couvre aujourd'hui ⌘+chiffre sans Maj ; il s'étend à Ctrl+chiffre (macOS) et
-  aux crochets avec ⌘ (avec ou sans Maj, Alt), testé ; ⌘⇧] tombe alors sur la touche `$` physique. À vérifier à la
-  main (§6). Sous Linux, Alt+chiffre masque le `digit-argument` de readline, comme GNOME Terminal.
+  aux crochets avec ⌘ (avec ou sans Maj, Alt). Les tables françaises de gpui envoient `[` sur `^` (touche morte) et
+  `]` sur `$` (`gpui_platform_macos keyboard.rs:551-588`), et avec Maj macOS rapporte le caractère majuscule (`¨`,
+  `*`, `keymap/mod.rs:36-38`) : `cmd-shift-^` risque de ne jamais correspondre. Décision : avant J4a T11, un test
+  automatique rejoue des frappes françaises enregistrées (`Keystroke` tel que macOS le livre pour ⌘⇧ sur les touches
+  ^ et $) ; s'il montre qu'elles ne correspondent pas, la table dit que sous AZERTY le chemin est Ctrl-PgSuiv /
+  PgPréc et Ctrl-Tab — pourquoi : un raccourci affiché qui ne répond pas est pire qu'un raccourci absent, et ces
+  touches marchent sur toute disposition. Sous Linux, Alt+chiffre masque le `digit-argument` de readline, comme
+  GNOME Terminal.
+- **Ctrl-1–9 sous macOS**. Décision : gardé (Orca) — pourquoi : les doigts du propriétaire le connaissent. Il
+  entre en collision avec Mission Control « Passer au bureau N » quand le propriétaire a plusieurs bureaux et a
+  activé ces raccourcis : le système prend la frappe avant l'app. Vérification à la main (§6) et une ligne dans
+  l'aide des réglages.
 - **Commandes** (catégorie « Onglets », plus « Fenêtres ») : nouvel onglet, fermer, fermer les autres, fermer à
   droite, renommer, effacer le titre, épingler, couleur, suivant, précédent, même sorte, récent, aller à 1–9, déplacer
   à gauche / droite, zoom du panneau, égaliser, déplacer vers un split, panneau vers un nouvel onglet, nouvelle
@@ -415,7 +485,8 @@ Alt-←/→ déplace l'onglet, F2 renomme, Suppr ferme, Maj-F10 ou la touche men
   - Tab ouvre un filtre par projet (puces) ; Ctrl-N / Ctrl-P naviguent aussi ;
   - ligne « Créer l'espace « <saisie> » » quand aucun espace ne correspond : dialogue « Nouvel espace » de J3c
     prérempli (projet du filtre, sinon de l'espace actif) ;
-  - actions rapides : Nouvel onglet de terminal, Nouvel espace, Supprimer l'espace, Ouvrir dans une nouvelle fenêtre ;
+  - actions rapides : Nouvel onglet de terminal, Nouvel espace, Supprimer l'espace ; « Ouvrir dans une nouvelle
+    fenêtre » est ajoutée par J4c (pas de bouton mort avant les fenêtres) ;
   - les documents `ws:` non chargés sont lus à l'ouverture (une vingtaine de `LayoutGet` en parallèle, puis gardés et
     tenus à jour par `LayoutChanged`) ; liste figée pendant que la palette est ouverte (Orca).
 
@@ -449,9 +520,11 @@ Alt-←/→ déplace l'onglet, F2 renomme, Suppr ferme, Maj-F10 ou la touche men
 - À la création d'un worktree (pipeline J3c, après le lancement du setup), le démon crée un terminal par entrée de
   `defaultTabs`, dans l'ordre, `background`, `workspace_id` de l'espace, `tab_title` = `title`, `tab_color` = nom de
   la couleur la plus proche parmi les 9 (une couleur hexadécimale d'Orca est ramenée au plus proche) ; l'app les
-  adopte en onglets (§5.2, étape 2).
-- `command` est écrite dans le terminal suivie d'un retour chariot dès le premier repère OSC 133 A (shell prêt), sinon
-  après 2 s — comme les commandes rapides de J2c1, mais côté démon puisque l'app peut être fermée.
+  adopte en onglets (§5.2, étape 2). Le `config::Tab` de J3c ne garde que `{title, command}` : la couleur est validée
+  puis jetée (`config.rs:50-56,88`) ; J4b T7 étend ce lecteur et son test `normalizes_like_orca`.
+- Décision : `command` est écrite dans le terminal suivie d'un retour chariot dès le premier repère OSC 133 A
+  (`shell_ready`, `TerminalInfo` 8), sinon après 2 s — pourquoi : c'est le repère que notre intégration au shell pose
+  déjà ; Orca attend son propre marqueur `OSC 777;orca-shell-ready`. Côté démon, puisque l'app peut être fermée.
 - **Seulement un contenu approuvé** : ces commandes font déjà partie de l'empreinte de confiance de J3c
   (`# defaultTabs[i+1]`). Fichier non approuvé ou changé dans la branche : onglets ouverts sans commande et toast
   « Commandes des onglets par défaut non lancées » avec « Revoir ».
@@ -495,27 +568,39 @@ agents relancés sur leur session : J6.
   lâchées après 30 s, 4 chaudes 5 min, rattachement à l'instantané au retour, `TerminalDetach` envoyé) ; glisser un
   onglet sur un bord (simulation souris) → split en une seule écriture ; panneau → onglet ; deux fenêtres : un espace
   dans une seule, onglet déplacé par menu puis fenêtre fermée → onglet revenu ; `ui.windows` relu (bornes ramenées,
-  écran absent) ; démon sans `layout.tabs.v1` : arbre nu écrit, barre masquée, toast ; écritures d'`active` et de
+  écran absent) ; démon sans `layout.tabs.v1` : document nu → arbre nu écrit, barre masquée ; document v2 → aucune
+  écriture, même après un geste, toast avec « Redémarrer le démon » ; document `"v": 3` ou illisible → lecture seule ;
+  écritures retenues vidées par `on_app_quit` et à la fermeture d'une fenêtre ; glisser relâché hors fenêtre sans
+  `external_drag_payload` ; écritures d'`active` et de
   `mru` retenues 300 ms ; `every_command_is_wired`, comptes de catégories, rôles AccessKit.
 - **Clavier** : `defaults_cover_spec_table` (table du §5.10), `no_default_chord_shadows_a_single_key`,
-  `uses_key_equivalents` (Ctrl+chiffre et crochets sous macOS seulement).
+  `uses_key_equivalents` (Ctrl+chiffre et crochets sous macOS seulement), frappes françaises enregistrées pour ⌘⇧[ ⌘⇧]
+  et ⌘[ ⌘] (§5.10) ; ⌘[ ⌘] liés dans `Terminal` seulement.
+- **Garde du démon** : nom `""` normalisé en `main` avant la garde ; `conflict` rendu avant `layout_too_new` ; niveau
+  1 refusé sur `v` 2, niveau 2 refusé sur `v` 3. **CLI** : démon sans la capacité → `term new` en `--split right`,
+  document v2 jamais écrit ; document v2 déjà là → refus.
+- **Bornes** : `parse` et `reconcile` acceptent 250 onglets ; seul le geste est refusé.
 - **Reprise de bout en bout** (vrais démon et pty-host, comme J2a) : trois onglets dont un scindé, démon tué
   (`kill -9`) puis relancé : document identique, mêmes identifiants vivants ; pty-host tué (redémarrage simulé) :
   mêmes identifiants restaurés aux mêmes places avec leur séparateur.
 - **Budgets** : bancs du §5.12 (`cargo bench` ou test `#[ignore]` chronométré), chiffres au rapport final.
 - **Thèmes** : contraste des 9 couleurs d'onglet et des états (actif, survol, non-lu) dans les deux thèmes.
-- **3 OS** en CI ; le reste à la main.
+- **3 OS** en CI ; sous Wayland, la CI note « position non restaurée » ; le reste à la main.
 
 ### Vérification manuelle : non vérifiée, à faire par le propriétaire
 
 Mac AZERTY, `NYRIS_HOME` temporaire.
 
-- **Clavier** : ⌘T, ⌘W (terminal puis barre), ⌘⇧W, Ctrl-Tab tenu puis relâché, Ctrl-1–9 (Ctrl-& …), ⌘⇧[ ⌘⇧] et ⌘[
-  ⌘] sous AZERTY, ⌘J, ⌘⇧↩, ⌘= / ⌘- / ⌘0 dans et hors d'un terminal, F6 jusqu'aux onglets puis ←/→, Alt-←/→, F2.
+- **Clavier** : ⌘T, ⌘W (terminal puis barre), ⌘⇧W, Ctrl-Tab tenu puis relâché, Ctrl-1–9 (Ctrl-& …), avec Mission
+  Control réglé avec plusieurs bureaux et « Passer au bureau N » activé puis désactivé, ⌘⇧[ ⌘⇧] et ⌘[ ⌘] sous AZERTY
+  (sinon Ctrl-PgSuiv / PgPréc), ⌘J, ⌘⇧↩, ⌘= / ⌘- / ⌘0 dans et hors d'un terminal, F6 jusqu'aux onglets puis ←/→, Alt-←/→, F2.
 - **Glisser** : réordonner, fusionner en split sur les quatre bords, panneau vers la barre, arracher un onglet hors de
   la fenêtre, le déposer sur une autre fenêtre, le renvoyer.
-- **Fenêtres** : deux écrans, débrancher l'écran secondaire puis relancer ; plein écran ; fermer la dernière fenêtre.
-- **Reprise** : quitter et rouvrir ; `nyris daemon stop` ; redémarrage de la machine avec trois fenêtres.
+- **Fenêtres** : deux écrans, débrancher l'écran secondaire puis relancer ; plein écran ; fermer la dernière fenêtre
+  complète avec une fenêtre d'onglets ouverte, puis rouvrir : toutes reviennent ; positions et tailles retrouvées.
+- **Reprise** : changer d'onglet puis ⌘Q aussitôt : l'onglet rouvert est le dernier ; quitter et rouvrir ;
+  `nyris daemon stop` ; redémarrage de la machine avec trois fenêtres ; mise à jour avec un démon J3 encore lancé :
+  toast et « Redémarrer le démon ».
 - **Stationnement** : 30 onglets avec `yes | head -c 50M`, mémoire de l'app (Moniteur d'activité) avant et après 30 s.
 - **Menu** : touche morte (^ puis e) avec la barre de menus active, sous macOS 27.
 - **VoiceOver** : barre d'onglets, Ctrl-Tab, palette ⌘J ; thèmes clair et sombre.
@@ -527,18 +612,22 @@ Ordre : **J4a → (J4b ∥ J4d) → J4c**. Chaque plan se livre seul (app utilis
 (règle de la machine).
 
 - **J4a — Socle des onglets** (12 tâches) : 1. format v2, `reconcile` v2, `add_tab` dans `nyris-runtime` (contrat,
-  seul) ; 2. CLI `term new` (onglet, `--split`, `--title`) ; 3. démon : `CAP_LAYOUT_TABS`, garde `layout_too_new`,
-  filtrage de `LayoutChanged`, nom `ui.windows` ; 4. migration `0008`, `TerminalCreate` / `TerminalInfo` 8–11 ;
-  5. `Status` 7–8 ; 6. app : `Link` global (connexion, reconnexion, projets sortis de `Shell`) ; 7. `SpaceDoc` et son
-  registre (mécanique d'écriture de `Workspace` déplacée) ; 8. `TabArea` et barre d'onglets (créer, fermer, activer,
+  seul ; `"v": 2`, lecture seule, bornes aux gestes) ; 2. CLI `term new` (onglet, `--split`, `--title`, repli
+  `--split right` sans la capacité) ; 3. démon : `CAP_LAYOUT_TABS`, garde `layout_too_new`
+  (après `layout_name` et `conflict`, par version), filtrage de `LayoutChanged`, nom `ui.windows` ; 4. migration `0008`, `TerminalCreate` / `TerminalInfo` 8–11 ;
+  5. `Status` 7–8 ; 6. app : `Link` global (connexion, reconnexion, projets sortis de `Shell`, toast « Redémarrer le démon ») ; 7. `SpaceDoc` et son
+  registre (mécanique d'écriture de `Workspace` déplacée, lecture seule, vidage à la sortie) ; 8. `TabArea` et barre d'onglets (créer, fermer, activer,
   renommer, épingler, couleur, réordonner souris et clavier, région F6) ; 9. titres automatiques, carte au survol,
   non-lu d'onglet ; 10. stationnement (30 s, 4 chauds, 5 min) ; 11. raccourcis ⌘T / ⌘W / ⌘⇧W / suivant / précédent /
-  1–9, table J1, `uses_key_equivalents` ; 12. reprise de bout en bout, bancs, notices.
+  1–9, table J1, `uses_key_equivalents` et test des frappes françaises (avant le reste de la tâche) ; 12. reprise de
+  bout en bout, bancs, notices.
   **Voies** : 1 d'abord ; puis démon (3–5) ∥ app (6–7) ; 8–11 sur l'app ; 2 et 12 en dernier.
+  **Reprise vérifiée en J4a** : onglets, splits, onglet et panneau actifs, historique ; la fenêtre unique rouvre à sa
+  taille par défaut (`ui.windows` n'est lu qu'en J4c).
 - **J4b — Splits partout et navigation** (9 tâches) : 1. feuilles `view` et emplacement des vues typées ; 2. glisser
-  un onglet (zones, aperçu, une écriture) ; 3. glisser un panneau, panneau → onglet, menus « Déplacer vers un split » ;
-  4. zoom du panneau, égaliser, séparateurs au clavier ; 5. Ctrl-Tab (surcouche MRU, relâcher Ctrl) ; 6. même sorte,
-  ⌘[ ⌘], ⌘⇧↩ ; 7. `defaultTabs` (démon : création, commande, confiance) ; 8. accessibilité des onglets et
+  un onglet (zones, aperçu, une écriture ; relâché capté dans la fenêtre source, sans `external_drag_payload`) ; 3. glisser un panneau, panneau → onglet, menus « Déplacer vers un split » ;
+  4. zoom du panneau, égaliser, séparateurs au clavier (poignée de `nyris-ui`) ; 5. Ctrl-Tab (surcouche MRU, relâcher Ctrl) ; 6. même sorte,
+  ⌘[ ⌘], ⌘⇧↩ ; 7. `defaultTabs` (démon : lecteur J3c étendu à la couleur, création, commande, confiance) ; 8. accessibilité des onglets et
   séparateurs ; 9. couleurs et contrastes, revue des thèmes.
   **Voies** : démon (7) ∥ app (1–6, 8–9).
 - **J4d — Palette de saut, barre d'état, menus** (7 tâches) : 1. palette ⌘J (sections, tri, filtre, ligne de
@@ -547,11 +636,16 @@ Ordre : **J4a → (J4b ∥ J4d) → J4c**. Chaque plan se livre seul (app utilis
   liaisons de police dans `Terminal` ; 6. historique des espaces, `MouseButton::Navigate` ; 7. vérification de la
   touche morte et contournement si besoin.
   **Voies** : J4d ne touche ni `TabArea` ni le glisser : il part en parallèle de J4b dès la fin de J4a.
+- **À la fusion de J4b et J4d** : tous deux modifient `keymap/defaults.rs` (table `SPEC`, `defaults_cover_spec_table`)
+  et les comptes de catégories de `commands.rs`. J4b possède les lignes « Onglets » et « Panneaux » de la table et le
+  compte « Onglets » ; J4d possède « Palette », « Affichage » et la police dans `Terminal`, et le compte « Fenêtres »
+  hors entrées de J4c. Le second à fusionner garde les lignes des deux et additionne les comptes, comme J3c et J3d.
 - **J4c — Fenêtres** (8 tâches) : 1. `ui.windows` (lecture au lancement, écriture différée, écrans) ; 2. plusieurs
   fenêtres complètes, un espace par fenêtre, nouvelle fenêtre, fermeture et sortie ; 3. déplacer l'espace vers une
   nouvelle fenêtre ; 4. fenêtres d'onglets (clé `window`, puces, retour) ; 5. arrachement au glisser (suivi hors
-  fenêtre, cible par `bounds()`) ; 6. titre de fenêtre et indicateur ; 7. entrées de fenêtres des menus ;
-  8. reprise multi-fenêtres de bout en bout.
+  fenêtre, cible par `bounds()`) ; 6. titre de fenêtre et indicateur ; 7. entrées de fenêtres des menus et action « Ouvrir dans une nouvelle fenêtre »
+  de la palette ⌘J ; 8. reprise multi-fenêtres de bout en bout, **positions, tailles, états et écrans compris**
+  (Wayland : taille et état seulement).
   **Voies** : après J4b (il réutilise son glisser) ; 1–2 d'abord, puis 3–4 ∥ 5–6.
 
 J4 n'est fini qu'après les quatre plans ; la condition de reprise est vérifiée à la fin de J4a (une fenêtre) puis de
@@ -618,9 +712,10 @@ Chaque décision porte son coût si elle est fausse.
 2. Décision : **Un seul niveau (une barre par espace, splits dans l'onglet)**, groupes côte à côte en J9 — pourquoi : usage
    terminal du propriétaire, format prêt. *Coût* : en attendant J9, pas deux barres côte à côte ; le format n'a pas à
    changer.
-3. Décision : **Garde `layout_too_new`** dans le démon plutôt qu'un nouveau nom de disposition — pourquoi : une app J3 effacerait
-   sinon tous les onglets à son premier geste. *Coût* : le démon lit une clé de la racine ; une app J3 ne peut rien
-   écrire tant qu'elle n'est pas mise à jour.
+3. Décision : **Garde `layout_too_new` par version** (`"v": 2` à la racine, niveau annoncé par la capacité), appliquée
+   après `layout_name` et `conflict`, plutôt qu'un nouveau nom de disposition — pourquoi : une app J3 effacerait sinon
+   tous les onglets à son premier geste, et J9 réutilisera la même garde. *Coût* : le démon lit un entier de la racine ;
+   une app J3 ne peut rien écrire tant qu'elle n'est pas mise à jour.
 4. Décision : **Une liaison au démon par app et un `SpaceDoc` (seul écrivain) par document**, partagés par les fenêtres —
    pourquoi : deux écrivains sur un document se refusent en boucle. *Coût* : J4a déplace le code de connexion hors de
    `Shell` (la plus grosse tâche du jalon).
@@ -654,3 +749,26 @@ Chaque décision porte son coût si elle est fausse.
     aucune n'est nécessaire à la condition de reprise.
 16. Décision : **Découpage J4a → (J4b ∥ J4d) → J4c**, 36 tâches — pourquoi : J4a livre seul une app à onglets restaurée, J4d ne touche pas au glisser. *Coût* : les fenêtres arrivent en dernier ; J4a seul donne déjà
     une app à onglets qui se restaure.
+17. Décision : **Lecture seule plutôt qu'écriture d'un arbre nu** quand une app J4 trouve un document v2 sur un démon
+    sans `layout.tabs.v1`, ou un document d'une version qu'elle ne sait pas lire ; toast avec « Redémarrer le démon »
+    — pourquoi : c'est le premier lancement normal après une mise à jour, et l'écrivain effacerait sinon les onglets en
+    silence. *Coût* : pas de modification d'onglet tant que le démon n'est pas relancé (un clic).
+18. Décision : **la CLI J4 sans la capacité agit comme `--split right`** et n'écrit jamais de v2 — pourquoi : un démon
+    J3 n'a pas de garde. *Coût* : un `nyris term new` scinde au lieu d'ouvrir un onglet jusqu'au redémarrage du démon.
+19. Décision : **les bornes (200 onglets, 64 panneaux) ne refusent que les gestes** — pourquoi : un document refusé à la
+    lecture resterait en lecture seule pour toujours. *Coût* : un document géant reste possible, borné par la trame.
+20. Décision : **écritures retenues vidées à la sortie et à la fermeture d'une fenêtre** — pourquoi : le dernier
+    changement d'onglet avant ⌘Q ne doit pas se perdre. *Coût* : une écriture synchrone à la fermeture.
+21. Décision : **sous Wayland, lâcher hors de la fenêtre ouvre toujours une fenêtre d'onglets, et seules taille et
+    état sont restaurés** — pourquoi : le protocole ne donne aucune position globale. *Coût* : déposer sur une autre
+    fenêtre passe par le menu ; les fenêtres rouvrent où le compositeur les met.
+22. Décision : **⌘⇧[ ] vérifiés par des frappes AZERTY enregistrées, Ctrl-PgSuiv / PgPréc comme chemin sûr ; ⌘[ ⌘]
+    dans `Terminal` ; Ctrl-1–9 gardé malgré Mission Control** — pourquoi : un raccourci affiché doit répondre, l'`Input`
+    de gpui-base lie ⌘[ ⌘], et Ctrl-1–9 est le geste d'Orca. *Coût* : sous AZERTY, les crochets peuvent manquer ;
+    Ctrl-1–9 peut être pris par le système (vérification à la main).
+23. Décision : **poignée de séparateur au clavier écrite dans `nyris-ui`** plutôt qu'un fork de gpui-kit — pourquoi :
+    gpui-base n'a ni poignée focusable ni `Splitter`. *Coût* : un petit élément maison à suivre lors des montées de
+    gpui-kit.
+24. Décision : **fermer la dernière fenêtre complète quitte, et toutes les fenêtres, d'onglets comprises, reviennent
+    au lancement** — pourquoi : règle J1 étendue, comportement d'Orca. *Coût* : fermer une fenêtre complète ne
+    ferme pas seulement « la fenêtre » quand c'est la dernière.
