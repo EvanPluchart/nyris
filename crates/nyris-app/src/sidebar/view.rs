@@ -194,7 +194,7 @@ impl SidebarView {
     }
 
     /// Marques relues. Une image d'icône pas encore vue est normalisée une fois, sur l'exécuteur
-    /// d'arrière-plan ; ses lettres en attendant.
+    /// d'arrière-plan ; la marque d'avant en attendant (`icon::marks`).
     fn refresh_marks(&mut self, cx: &mut Context<Self>) {
         let wanted: std::collections::HashSet<(String, String)> = self
             .model
@@ -225,7 +225,7 @@ impl SidebarView {
         }
         let snap = self.model.read(cx).snapshot();
         self.marks = snap
-            .map(|s| icon::marks(s, &self.images))
+            .map(|s| icon::marks(s, &self.images, &self.marks))
             .unwrap_or_default();
     }
 
@@ -1752,7 +1752,8 @@ fn mark_el(project: &v1::Project, p: &Paint) -> AnyElement {
                 .into_any_element();
         }
         Some(Mark::Letters(letters)) => letters.clone(),
-        None => "?".into(),
+        // Image en attente, sans marque d'avant : la pastille seule.
+        None => String::new(),
     };
     div()
         .size(px(16.))

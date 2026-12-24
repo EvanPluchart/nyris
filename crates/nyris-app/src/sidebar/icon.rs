@@ -240,18 +240,27 @@ fn chosen(p: &v1::Project, images: &Images) -> Option<Mark> {
 
 /// Marque de chaque projet. Les lettres choisies sont réservées d'abord ; puis, du plus ancien au
 /// plus récent (`created_at`, puis `id`), un projet sans marque reçoit un monogramme libre : un
-/// projet ajouté ne change pas les lettres d'un ancien. Une image pas encore dans `images` : lettres
-/// en attendant.
-pub(crate) fn marks(snap: &v1::ProjectSnapshot, images: &Images) -> HashMap<String, Mark> {
+/// projet ajouté ne change pas les lettres d'un ancien. Une image pas encore dans `images` garde sa
+/// marque de `previous` (lettres réservées), sinon n'en a aucune et ne prend pas de lettres : rien
+/// ne bouge quand elle arrive ou est refusée.
+pub(crate) fn marks(
+    snap: &v1::ProjectSnapshot,
+    images: &Images,
+    previous: &HashMap<String, Mark>,
+) -> HashMap<String, Mark> {
     let mut projects: Vec<&v1::Project> = snap.projects.iter().collect();
     projects.sort_by(|a, b| {
         a.created_at
             .cmp(&b.created_at)
             .then_with(|| a.id.cmp(&b.id))
     });
+    let pending = |p: &v1::Project| image_key(p).is_some_and(|k| !images.contains_key(&k));
     let chosen: Vec<(&v1::Project, Option<Mark>)> = projects
         .into_iter()
-        .map(|p| (p, chosen(p, images)))
+        .filter_map(|p| match chosen(p, images) {
+            None if pending(p) => previous.get(&p.id).map(|m| (p, Some(m.clone()))),
+            m => Some((p, m)),
+        })
         .collect();
     let mut taken: HashSet<String> = chosen
         .iter()
@@ -462,19 +471,20 @@ pub(crate) fn detect(root: &Path) -> Option<String> {
     DETECTED.iter().find_map(|rel| image(rel)).or_else(|| {
         PAGES.iter().find_map(|page| {
             let html = read_capped(&inside(page)?).ok()?;
-            let href = icon_href(&String::from_utf8_lossy(&html))?;
-            href_candidates(&href, page)
+            icon_hrefs(&String::from_utf8_lossy(&html))
                 .iter()
-                .find_map(|rel| image(rel))
+                .flat_map(|href| href_candidates(href, page))
+                .find_map(|rel| image(&rel))
         })
     })
 }
 
-/// `href` du premier `<link>` dont le `rel` porte le mot `icon` (`icon`, `shortcut icon`, comme Orca ;
-/// pas `apple-touch-icon`).
-fn icon_href(html: &str) -> Option<String> {
+/// `href` de chaque `<link>` dont le `rel` porte le mot `icon` (`icon`, `shortcut icon`, comme Orca ;
+/// pas `apple-touch-icon`), dans l'ordre de la page : un `.ico` ou un `.svg` en tête n'arrête pas.
+fn icon_hrefs(html: &str) -> Vec<String> {
     // Minuscules ASCII : mêmes positions que `html`.
     let lower = html.to_ascii_lowercase();
+    let mut hrefs = Vec::new();
     let mut at = 0;
     while let Some(i) = lower[at..].find("<link") {
         let start = at + i;
@@ -484,11 +494,11 @@ fn icon_href(html: &str) -> Option<String> {
             .is_some_and(|rel| rel.split_ascii_whitespace().any(|w| w == "icon"))
             && let Some(href) = attr(tag, &html[start..end], "href")
         {
-            return Some(href.to_owned());
+            hrefs.push(href.to_owned());
         }
         at = end;
     }
-    None
+    hrefs
 }
 
 /// Valeur de l'attribut `name` de la balise `lower` (en minuscules), lue dans `orig`.
@@ -560,14 +570,16 @@ fn letters_icon(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| json!({"type": "letters", "text": text}).to_string())
 }
 
-/// Ce que « Enregistrer » envoie : l'icône et la couleur si elles changent.
-fn request(project: &v1::Project, icon: Option<&str>, color: &str) -> v1::ProjectUpdate {
-    v1::ProjectUpdate {
+/// Ce que « Enregistrer » envoie : l'icône et la couleur si elles changent ; rien de changé, rien.
+fn request(project: &v1::Project, icon: Option<&str>, color: &str) -> Option<v1::ProjectUpdate> {
+    let icon_json = icon.filter(|i| *i != project.icon_json).map(str::to_owned);
+    let badge_color = (!color.eq_ignore_ascii_case(&project.badge_color)).then(|| color.into());
+    (icon_json.is_some() || badge_color.is_some()).then(|| v1::ProjectUpdate {
         project_id: project.id.clone(),
-        icon_json: icon.filter(|i| *i != project.icon_json).map(str::to_owned),
-        badge_color: (!color.eq_ignore_ascii_case(&project.badge_color)).then(|| color.into()),
+        icon_json,
+        badge_color,
         ..Default::default()
-    }
+    })
 }
 
 /// Dialogue « Icône et couleur » du projet `project`, dont l'icône est cherchée dans `root`.
@@ -716,7 +728,9 @@ impl FormView for IconDialog {
         if self.form.blocked() {
             return;
         }
-        let req = request(&self.project, self.icon.as_deref(), &self.color);
+        let Some(req) = request(&self.project, self.icon.as_deref(), &self.color) else {
+            return self.form.close(window, cx);
+        };
         let conn = self.conn.clone();
         let sent = async move { conn.project_update(req).await.map_err(form::Refusal::from) };
         form::send(
@@ -899,7 +913,7 @@ pub(crate) mod tests {
                 (k, image)
             })
             .collect();
-        marks(snap, &images)
+        marks(snap, &images, &HashMap::new())
     }
 
     /// Vraie image de `w` × `h` (dégradé), par l'encodeur de la crate `image`.
@@ -983,6 +997,35 @@ pub(crate) mod tests {
         assert_eq!(
             (letters(&m, "y"), letters(&m, "z")),
             ("OR".into(), "OC".into())
+        );
+    }
+
+    /// Image en cours de normalisation : la marque d'avant reste (ses lettres réservées), sinon
+    /// aucune, sans lettres prises ; un projet plus récent garde les siennes avant et après.
+    #[test]
+    fn pending_image_keeps_previous_mark() {
+        let icon = image_icon(&PNG).unwrap();
+        let s = snap(vec![
+            project("a", "orca", 1, &icon),
+            project("b", "orchard", 2, ""),
+        ]);
+        let key = image_key(&s.projects[0]).unwrap();
+        let pending = Images::new();
+        let m = marks(&s, &pending, &HashMap::new());
+        assert!(!m.contains_key("a"), "aucune marque en attendant");
+        let before = letters(&m, "b");
+        let ready: Images = [(key.clone(), stored_image(&key.1))].into();
+        let m = marks(&s, &ready, &m);
+        assert!(matches!(m["a"], Mark::Image(_)));
+        assert_eq!(letters(&m, "b"), before, "pas de changement à l'arrivée");
+        let refused: Images = [(key, None)].into();
+        assert!(matches!(marks(&s, &refused, &m)["a"], Mark::Letters(_)));
+        // Icône changée : la marque d'avant reste, réservée, jusqu'à l'image.
+        let previous = [("a".to_owned(), Mark::Letters("OC".into()))].into();
+        let m = marks(&s, &pending, &previous);
+        assert_eq!(
+            (letters(&m, "a"), letters(&m, "b")),
+            ("OC".into(), "OR".into())
         );
     }
 
@@ -1325,6 +1368,21 @@ pub(crate) mod tests {
         assert_eq!(found, src(Some(image_icon(&other).unwrap())).unwrap().0);
     }
 
+    /// Premier `href` d'icône en `.ico` ou `.svg` : le suivant, un PNG, est essayé.
+    #[test]
+    fn detect_tries_every_icon_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let page = br#"<link rel="icon" href="favicon.ico"><link rel="icon" href="logo.svg">
+            <link rel="icon" type="image/png" href="logo.png">"#;
+        write(root, "index.html", page);
+        write(root, "favicon.ico", b"\0\0\x01\0");
+        write(root, "logo.svg", b"<svg/>");
+        write(root, "logo.png", &PNG);
+        let want = src(Some(image_icon(&PNG).unwrap())).unwrap().0;
+        assert_eq!(src(detect(root)), Some((want, "file".into())));
+    }
+
     #[test]
     fn detect_rejects_escaping_href() {
         let dir = tempfile::tempdir().unwrap();
@@ -1441,14 +1499,18 @@ pub(crate) mod tests {
             icon_json: r#"{"type":"lucide","name":"Bot"}"#.into(),
             ..Default::default()
         };
-        let req = request(&p, None, "#ef4444");
-        assert_eq!((req.icon_json, req.badge_color), (None, None));
-        let req = request(&p, Some(&p.icon_json), "#737373");
+        // Rien de changé : aucune requête.
+        assert_eq!(request(&p, None, "#ef4444"), None);
+        assert_eq!(request(&p, Some(&p.icon_json), "#EF4444"), None);
+        let req = request(&p, Some(&p.icon_json), "#737373").unwrap();
         assert_eq!(req.icon_json, None);
         assert_eq!(req.badge_color.as_deref(), Some("#737373"));
         // « Par défaut » : l'icône est effacée.
         assert_eq!(
-            request(&p, Some(""), "#ef4444").icon_json.as_deref(),
+            request(&p, Some(""), "#ef4444")
+                .unwrap()
+                .icon_json
+                .as_deref(),
             Some("")
         );
     }
@@ -1463,5 +1525,72 @@ pub(crate) mod tests {
             let svg = nyris_ui::NyrisAssets.load(&icon.path()).unwrap();
             assert!(svg.is_some_and(|s| !s.is_empty()), "{name} non servie");
         }
+    }
+}
+
+/// Le dialogue « Icône et couleur » branché, sur un vrai démon.
+#[cfg(all(test, unix))]
+mod daemon_tests {
+    use gpui::{Modifiers, TestAppContext};
+
+    use super::*;
+    use crate::commands::ChangeProjectIcon;
+    use crate::sidebar::view::daemon_tests::with_repo;
+    use crate::test_support::{Harness, frame, wait};
+
+    fn click(h: &mut Harness, selector: &'static str) {
+        let b = h.cx.debug_bounds(selector).expect(selector);
+        h.cx.simulate_click(b.center(), Modifiers::none());
+        frame(h.cx);
+    }
+
+    /// Icône cherchée dans l'espace racine du projet (« Icône détectée ») ; une tuile cliquée puis
+    /// « Enregistrer » : relue au démon. Rouvert et enregistré sans rien changer : fermé, l'icône
+    /// reste.
+    #[gpui::test]
+    fn icon_dialog_wiring(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, project, root)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let path = shell.read_with(h.cx, |s, cx| {
+            let snap = s.projects.read(cx).snapshot().unwrap();
+            snap.workspaces
+                .iter()
+                .find(|w| w.id == root)
+                .unwrap()
+                .path
+                .clone()
+        });
+        std::fs::write(Path::new(&path).join("favicon.png"), tests::PNG).unwrap();
+        let conn = h.conn.clone();
+        let stored = move |h: &mut Harness| {
+            let conn = conn.clone();
+            let snap = h.block(async move { conn.project_list().await }).unwrap();
+            let p = snap.projects.into_iter().find(|p| p.id == project);
+            p.unwrap().icon_json
+        };
+        let tile = json!({"type": "lucide", "name": ICONS[0].0}).to_string();
+
+        h.cx.dispatch_action(ChangeProjectIcon);
+        wait(&mut h, "icône détectée", |h| {
+            h.cx.debug_bounds("icon-detected").is_some()
+        });
+        click(&mut h, "icon-tile-0");
+        click(&mut h, "icon-submit");
+        wait(&mut h, "icône enregistrée", |h| stored(h) == tile);
+        wait(&mut h, "dialogue fermé", |h| {
+            h.cx.debug_bounds("icon-submit").is_none()
+        });
+
+        h.cx.dispatch_action(ChangeProjectIcon);
+        wait(&mut h, "rouvert", |h| {
+            h.cx.debug_bounds("icon-submit").is_some()
+        });
+        click(&mut h, "icon-submit");
+        wait(&mut h, "fermé sans changement", |h| {
+            h.cx.debug_bounds("icon-submit").is_none()
+        });
+        assert_eq!(stored(&mut h), tile);
     }
 }
