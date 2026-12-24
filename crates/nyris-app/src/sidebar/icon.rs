@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read as _;
+use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -272,94 +272,73 @@ const TOO_WIDE: &str = "Image trop grande (1024 px de côté au plus)";
 const ANIMATED: &str = "Image animée non prise en charge";
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
-fn u32_be(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(
-        b.get(at..at.checked_add(4)?)?.try_into().ok()?,
-    ))
-}
-
-fn u32_le(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        b.get(at..at.checked_add(4)?)?.try_into().ok()?,
-    ))
-}
-
-/// PNG ou WebP fixe d'au plus `MAX_SIDE` px de côté, lu dans son en-tête sans le décoder.
-fn header(bytes: &[u8]) -> Result<ImageFormat, &'static str> {
-    let (format, (w, h)) = if bytes.starts_with(&PNG_MAGIC) {
-        (ImageFormat::Png, png_size(bytes)?)
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        (ImageFormat::Webp, webp_size(bytes)?)
-    } else {
-        return Err(BAD_FORMAT);
-    };
-    match (w, h) {
-        (0, _) | (_, 0) => Err(UNREADABLE),
-        _ if w > MAX_SIDE || h > MAX_SIDE => Err(TOO_WIDE),
-        _ => Ok(format),
-    }
-}
-
-/// Taille d'un PNG (`IHDR`, premier bloc) ; un `acTL` avant `IDAT` en fait un APNG.
-fn png_size(b: &[u8]) -> Result<(u32, u32), &'static str> {
-    if b.get(12..16) != Some(b"IHDR") {
-        return Err(UNREADABLE);
-    }
-    let (Some(w), Some(h)) = (u32_be(b, 16), u32_be(b, 20)) else {
-        return Err(UNREADABLE);
-    };
-    let mut at = 8usize;
-    while let (Some(len), Some(kind)) = (u32_be(b, at), b.get(at + 4..at + 8)) {
-        match kind {
-            b"acTL" => return Err(ANIMATED),
-            b"IDAT" | b"IEND" => break,
-            _ => at = at.saturating_add(12).saturating_add(len as usize),
-        }
-    }
-    Ok((w, h))
-}
-
-/// Taille d'un WebP (blocs `VP8X`, `VP8L` et `VP8 `, qui doivent s'accorder) ; animé (drapeau de
-/// `VP8X`, bloc `ANIM` ou `ANMF`) ou bloc plus long que le fichier : refusé.
-fn webp_size(b: &[u8]) -> Result<(u32, u32), &'static str> {
-    let u24 = |d: &[u8]| u32::from_le_bytes([d[0], d[1], d[2], 0]);
+/// Chaque bloc d'image (`VP8 `, `VP8L`) annonce la taille `canvas`. `image-webp` 0.2.5 alloue une
+/// image `VP8 ` d'après son propre en-tête avant de le comparer au canevas d'un `VP8X`
+/// (`decoder.rs`, `InconsistentImageSizes`) : 1 × 1 annoncé, 16383² alloués sinon. En-tête lu dans
+/// la longueur annoncée du bloc ; illisible, ou bloc plus long que le fichier : refusé. Un bloc
+/// `ANIM` ou `ANMF`, même sans le drapeau d'animation : animée.
+fn frames_fit(b: &[u8], canvas: (u32, u32)) -> Result<(), &'static str> {
     let u14 = |d: &[u8]| u32::from(u16::from_le_bytes([d[0], d[1]]) & 0x3fff);
-    let mut size = None;
     let mut at = 12usize;
-    while let (Some(kind), Some(len)) = (b.get(at..at + 4), u32_le(b, at + 4)) {
-        // Le bloc tel qu'annoncé, ce que lira le décodeur ; plus long que le fichier : refusé.
-        let len = len as usize;
+    while let (Some(kind), Some(len)) = (b.get(at..at + 4), b.get(at + 4..at + 8)) {
+        let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        // Bloc plus long que le fichier : refusé.
         let data = b.get(at + 8..at + 8 + len).ok_or(UNREADABLE)?;
-        let found = match kind {
+        let size = match kind {
             b"ANIM" | b"ANMF" => return Err(ANIMATED),
-            b"VP8X" if data.first().is_some_and(|flags| flags & 0x02 != 0) => {
-                return Err(ANIMATED);
-            }
-            b"VP8X" => data.get(4..10).map(|d| (u24(d) + 1, u24(&d[3..]) + 1)),
-            b"VP8L" => data.get(..5).filter(|d| d[0] == 0x2f).map(|d| {
-                let v = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
-                ((v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1)
-            }),
             b"VP8 " => data
                 .get(..10)
                 .filter(|d| d[3..6] == [0x9d, 0x01, 0x2a])
                 .map(|d| (u14(&d[6..]), u14(&d[8..]))),
-            _ => None,
+            b"VP8L" => data.get(..5).filter(|d| d[0] == 0x2f).map(|d| {
+                let v = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
+                ((v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1)
+            }),
+            _ => Some(canvas),
         };
-        // Le décodeur alloue d'après le bloc d'image, pas d'après le canevas : chaque taille compte,
-        // et toutes doivent s'accorder.
-        match (size, found) {
-            (Some(a), Some(b)) if a != b => return Err(UNREADABLE),
-            (None, Some(_)) => size = found,
-            _ => {}
+        if size != Some(canvas) {
+            return Err(UNREADABLE);
         }
-        // Bloc complété à un nombre pair d'octets.
         at = at
             .saturating_add(8)
             .saturating_add(len)
             .saturating_add(len & 1);
     }
-    size.ok_or(UNREADABLE)
+    Ok(())
+}
+
+/// Même lecture que celle de GPUI (crate `image`, décodeurs PNG et WebP) : en-têtes seulement,
+/// aucun pixel. Les dimensions sont celles que le décodeur allouera, sans analyse à part qui
+/// pourrait en différer.
+fn header(bytes: &[u8]) -> Result<ImageFormat, &'static str> {
+    use image::ImageDecoder as _;
+    use image::codecs::{png::PngDecoder, webp::WebPDecoder};
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    let refused = |e: image::ImageError| match e {
+        image::ImageError::Limits(_) => TOO_WIDE,
+        _ => UNREADABLE,
+    };
+    let (format, (w, h), animated) = if bytes.starts_with(&PNG_MAGIC) {
+        let png = PngDecoder::with_limits(Cursor::new(bytes), limits).map_err(refused)?;
+        let animated = png.is_apng().map_err(refused)?;
+        (ImageFormat::Png, png.dimensions(), animated)
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        let mut webp = WebPDecoder::new(Cursor::new(bytes)).map_err(refused)?;
+        webp.set_limits(limits).map_err(refused)?;
+        frames_fit(bytes, webp.dimensions())?;
+        (ImageFormat::Webp, webp.dimensions(), webp.has_animation())
+    } else {
+        return Err(BAD_FORMAT);
+    };
+    match (w, h) {
+        _ if animated => Err(ANIMATED),
+        (0, _) | (_, 0) => Err(UNREADABLE),
+        _ if w > MAX_SIDE || h > MAX_SIDE => Err(TOO_WIDE),
+        _ => Ok(format),
+    }
 }
 
 /// `icon_json` d'une image venue de `source` (`upload`, `file`) : 256 Kio au plus, PNG ou WebP
@@ -991,6 +970,40 @@ pub(crate) mod tests {
         );
     }
 
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in data {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 == 1 {
+                    (c >> 1) ^ 0xedb8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+
+    /// PNG de `w` × `h` : `IHDR`, les blocs `extra`, puis l'`IDAT` et l'`IEND` de `PNG` (CRC justes,
+    /// le décodeur les vérifie).
+    fn png(w: u32, h: u32, extra: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut out = PNG[..8].to_vec();
+        let mut ihdr = w.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        for (kind, data) in std::iter::once((b"IHDR", ihdr.as_slice())).chain(extra.iter().copied())
+        {
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc32(&body).to_be_bytes());
+        }
+        out.extend_from_slice(&PNG[33..]);
+        out
+    }
+
     /// WebP fait de ces blocs.
     fn webp(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
         let mut body = b"WEBP".to_vec();
@@ -1047,16 +1060,15 @@ pub(crate) mod tests {
     #[test]
     fn image_header_refuses_huge_or_animated() {
         let too_wide = Err("Image trop grande (1024 px de côté au plus)");
-        let mut huge = PNG;
-        huge[16..20].copy_from_slice(&2000u32.to_be_bytes());
+        assert_eq!(png(1, 1, &[]), PNG);
+        let huge = png(2000, 1, &[]);
         assert_eq!(image_icon(&huge), too_wide);
-        let mut side = PNG;
-        side[16..20].copy_from_slice(&1024u32.to_be_bytes());
-        side[20..24].copy_from_slice(&1024u32.to_be_bytes());
-        assert!(image_icon(&side).is_ok(), "1024 px tout juste");
-        let mut tall = PNG;
-        tall[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert_eq!(image_icon(&tall), too_wide);
+        assert_eq!(image_icon(&png(1, 2000, &[])), too_wide);
+        assert!(
+            image_icon(&png(1024, 1024, &[])).is_ok(),
+            "1024 px tout juste"
+        );
+        assert!(image_icon(&png(1, u32::MAX, &[])).is_err());
         assert_eq!(
             image_icon(&PNG[..20]),
             Err("Image illisible"),
@@ -1064,11 +1076,7 @@ pub(crate) mod tests {
         );
 
         // APNG : `acTL` entre `IHDR` et `IDAT`.
-        let mut apng = PNG[..33].to_vec();
-        apng.extend_from_slice(&[0, 0, 0, 8]);
-        apng.extend_from_slice(b"acTL");
-        apng.extend_from_slice(&[0; 12]);
-        apng.extend_from_slice(&PNG[33..]);
+        let apng = png(1, 1, &[(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0])]);
         assert_eq!(image_icon(&apng), Err("Image animée non prise en charge"));
 
         let mut wide = vec![0x2f];
@@ -1081,7 +1089,25 @@ pub(crate) mod tests {
         lossy[8..10].copy_from_slice(&16u16.to_le_bytes());
         assert_eq!(image_icon(&webp(&[(b"VP8 ", &lossy)])), too_wide);
         assert_eq!(image_icon(&webp(&[])), Err("Image illisible"));
-        for animated in [
+        // Animée et bien formée (`VP8X` au drapeau d'animation, `ANIM`, une image `ANMF` de 1 × 1
+        // en `VP8L`) : refusée comme telle.
+        let mut frame = vec![0u8; 16];
+        frame.extend_from_slice(b"VP8L");
+        frame.extend_from_slice(&5u32.to_le_bytes());
+        frame.extend_from_slice(&VP8L);
+        frame.push(0);
+        let animated = webp(&[
+            (b"VP8X", &vp8x(0x02, 1, 1)),
+            (b"ANIM", &[0; 6]),
+            (b"ANMF", &frame),
+        ]);
+        assert_eq!(
+            image_icon(&animated),
+            Err("Image animée non prise en charge")
+        );
+        // Blocs d'animation sans le drapeau, ou drapeau sans `ANIM` : refusés aussi (animée, ou
+        // illisible pour le décodeur).
+        for odd in [
             webp(&[(b"VP8X", &vp8x(0x02, 1, 1))]),
             webp(&[
                 (b"VP8X", &vp8x(0, 1, 1)),
@@ -1090,10 +1116,7 @@ pub(crate) mod tests {
             ]),
             webp(&[(b"VP8L", &VP8L), (b"ANMF", &[0; 16])]),
         ] {
-            assert_eq!(
-                image_icon(&animated),
-                Err("Image animée non prise en charge")
-            );
+            assert!(image_icon(&odd).is_err());
         }
 
         // Icône gardée trop grande ou animée : lettres, jamais décodée.
@@ -1137,6 +1160,22 @@ pub(crate) mod tests {
         // Taille lue dans le bloc seulement, pas dans les octets qui le suivent.
         let cut = webp(&[(b"VP8L", &[0x2f, 0]), (b"XXXX", &[0, 0, 0])]);
         assert_eq!(image_icon(&cut), unreadable);
+        let cut = webp(&[
+            (b"VP8L", &[0x2f, 0]),
+            (b"XXXX", &[0, 0, 0]),
+            (b"VP8L", &VP8L),
+        ]);
+        assert!(
+            image_icon(&cut).is_err(),
+            "en-tête coupé suivi d'une image valide"
+        );
+        // Sonde de la relecture : `VP8X` vide, 64 Kio de remplissage, puis un `VP8L` de 1 × 1. Le
+        // décodeur lit son canevas (65536 × 65281, 17 Go) dans le remplissage.
+        let mut filler = vec![0u8; 0xffff];
+        filler[0] = 0xff;
+        let probe = webp(&[(b"VP8X", &[]), (b"PPPP", &filler), (b"VP8L", &VP8L)]);
+        assert!(probe.len() < 256 * 1024);
+        assert!(image_icon(&probe).is_err(), "sonde refusée");
     }
 
     /// « Choisir une image… » sur autre chose qu'un fichier : refusé sans l'ouvrir (une FIFO

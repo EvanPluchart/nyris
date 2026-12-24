@@ -4899,6 +4899,7 @@ dependencies = [
  "gpui-kit",
  "gpui_platform",
  "gpui_util",
+ "image",
  "notify",
  "nyris-protocol",
  "nyris-runtime",

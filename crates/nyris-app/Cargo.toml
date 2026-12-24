@@ -12,6 +12,8 @@ async-channel = "2"
 # Icônes d'image des projets (`data:` en base64) ; version déjà dans l'arbre (Cargo.lock).
 base64 = "0.22.1"
 gpui.workspace = true
+# En-têtes des icônes d'image lus par les décodeurs que GPUI emploie ; version déjà dans l'arbre.
+image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
 gpui-kit.workspace = true
 gpui_platform.workspace = true
 gpui_util.workspace = true
