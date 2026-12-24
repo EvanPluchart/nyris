@@ -1196,3 +1196,24 @@ Chaque décision porte son coût si elle est fausse.
     pages.
 26. Décision : **J7a choisit le champ et relance au message ; J7c refuse les approbations jusqu'à J7b** — pourquoi :
     chaque plan se livre seul. *Coût* : un Codex en J7c seul ne peut rien faire qui demande une approbation.
+
+## Errata (plan J7a)
+
+Le plan `docs/superpowers/plans/2026-12-24-j7a-socle-chat.md` (commit `bf05744`) fixe les numéros de tout J7 et
+corrige ces points. Sa table des numéros prime sur le §5.19.
+
+- **§5.19, ligne J7a.** Pas de `ChatDetach` : le `Detacher` du client envoie déjà `TerminalDetach { stream_id }` pour
+  tout flux, et le démon le passe aussi aux chats. Pas de `ChatAttached` : `ChatAttach { chat_id, stream_id, after_seq }`
+  porte le `stream_id` choisi par le client, comme `TerminalAttach`, et rend `Chat`. Numéros : 126 `ChatCreate`,
+  127 `ChatList`, 128 `ChatAttach`, 129 `ChatSend`, 130 `ChatInterrupt`, 131 `ChatStop`, 132 `ChatTrust`, 133 `ChatPage` ;
+  réponses 68 `Chat`, 69 `Chats`, 70 `ChatTrustState`. Les bornes de J7b à J7f ne changent pas.
+- **`ChatPage { chat_id, stream_id, before_index, count }`** (nouvelle) : les pages anciennes du §5.4 arrivent sur le
+  flux du chat (`ChatStreamItem.page`), en morceaux de 8 Mio au plus.
+- **`ChatTrust { workspace_id, accept_hash }` rend `ChatTrustState { trusted, hash, items, project_id, root }`** :
+  `accept_hash` vide lit la liste montrée par la question du §5.15 ; non vide, il doit égaler l'empreinte actuelle.
+- **§5.18 : table `pr_watches (target, workspace_id, pr_key, state, cycles, started_at, updated_at)`** au lieu de
+  `chats.watch_pr`, `watch_state` et `watch_cycles` : la surveillance du §5.17 vise aussi les terminaux d'agent, qui
+  n'ont pas de ligne `chats`. `chat_queue.kind` accepte aussi `now` : un envoi simple reste « envoyé, non confirmé »
+  jusqu'au rejeu (§5.10).
+- **§5.5, §5.8 : le diff d'un `Edit` est calculé par l'app**, depuis `EditItem { path, old_text, new_text }`, avec le
+  composant `diff` de gpui-component : le démon n'a pas de crate de diff et J7 n'en ajoute aucun.
