@@ -27,9 +27,11 @@ pub(crate) fn safe_relative(p: &str) -> Option<String> {
     let p = p.replace('\\', "/");
     let p = p.strip_prefix("./").unwrap_or(&p).trim_end_matches('/');
     let bad = |s: &str| {
-        let short = s.len() > 4
-            && s[..4].eq_ignore_ascii_case("git~")
-            && s[4..].bytes().all(|b| b.is_ascii_digit());
+        let b = s.as_bytes();
+        // En octets : `s[..4]` couperait un caractère (`abcé`) et paniquerait.
+        let short = b.len() > 4
+            && b[..4].eq_ignore_ascii_case(b"git~")
+            && b[4..].iter().all(u8::is_ascii_digit);
         matches!(s, "" | "." | "..")
             || s.eq_ignore_ascii_case(".git")
             || s.ends_with(['.', ' '])
@@ -459,6 +461,9 @@ mod tests {
             ("a/b//", "a/b"),
             (".venv", ".venv"),
             (".github", ".github"),
+            ("été", "été"),
+            ("abcé", "abcé"),
+            ("日本/x", "日本/x"),
         ];
         for (raw, want) in ok {
             assert_eq!(safe_relative(raw).as_deref(), Some(want), "{raw:?}");
@@ -493,6 +498,7 @@ mod tests {
             "a/.git ",
             "x./y",
             "GIT~1",
+            "git~1",
             "sub/git~2",
         ];
         for raw in refused {
