@@ -95,9 +95,12 @@ pub struct SidebarView {
     /// Bouton ⋯, qui reprend le focus quand le popover se ferme au clavier.
     options_button: FocusHandle,
     /// Marque de chaque projet (`icon::marks`), relue quand le modèle change.
-    // ponytail: images redécodées (base64, en-tête) à chaque notification du modèle ; cache par
-    // `(id, icon_json)` si des projets à image se comptent par dizaines.
     marks: HashMap<String, Mark>,
+    /// Images d'icône normalisées une fois par `(id, icon_json)`, hors du fil de l'interface ;
+    /// oubliées avec leur projet ou leur icône.
+    images: icon::Images,
+    /// Normalisations en cours.
+    normalizing: std::collections::HashSet<(String, String)>,
     _observe: Subscription,
 }
 
@@ -119,7 +122,6 @@ struct Paint<'a> {
 
 impl SidebarView {
     pub fn new(model: Entity<ProjectsModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let marks = model.read(cx).snapshot().map(icon::marks);
         let observe = cx.observe_in(&model, window, |v, _, window, cx| {
             let new = v.plan(cx);
             let key = v
@@ -131,8 +133,8 @@ impl SidebarView {
             }
             // Ligne du menu ou du champ partie (espace oublié, projet retiré) : fermés. Le menu d'une
             // opération aussi quand ses boutons changent (elle échoue).
+            v.refresh_marks(cx);
             let snap = v.model.read(cx).snapshot();
-            v.marks = snap.map(icon::marks).unwrap_or_default();
             if v.menu.as_ref().is_some_and(|m| {
                 let buttons = m.items.iter().filter(|i| matches!(i, MenuItem::Pending(_)));
                 nav::index(&new, &m.key).is_none()
@@ -160,11 +162,50 @@ impl SidebarView {
             editing: None,
             options: None,
             options_button: cx.focus_handle(),
-            marks: marks.unwrap_or_default(),
+            marks: HashMap::new(),
+            images: icon::Images::new(),
+            normalizing: Default::default(),
             _observe: observe,
         };
         view.last = view.plan(cx);
+        view.refresh_marks(cx);
         view
+    }
+
+    /// Marques relues. Une image d'icône pas encore vue est normalisée une fois, sur l'exécuteur
+    /// d'arrière-plan ; ses lettres en attendant.
+    fn refresh_marks(&mut self, cx: &mut Context<Self>) {
+        let wanted: std::collections::HashSet<(String, String)> = self
+            .model
+            .read(cx)
+            .snapshot()
+            .map(|s| s.projects.iter().filter_map(icon::image_key).collect())
+            .unwrap_or_default();
+        self.images.retain(|k, _| wanted.contains(k));
+        for key in wanted {
+            if self.images.contains_key(&key) || !self.normalizing.insert(key.clone()) {
+                continue;
+            }
+            let json = key.1.clone();
+            let image = cx
+                .background_executor()
+                .spawn(async move { icon::stored_image(&json) });
+            cx.spawn(async move |this, cx| {
+                let image = image.await;
+                this.update(cx, |v, cx| {
+                    v.normalizing.remove(&key);
+                    v.images.insert(key, image);
+                    v.refresh_marks(cx);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        let snap = self.model.read(cx).snapshot();
+        self.marks = snap
+            .map(|s| icon::marks(s, &self.images))
+            .unwrap_or_default();
     }
 
     /// Texte du champ de renommage ouvert.
@@ -2367,6 +2408,31 @@ mod tests {
                 .expect("image peinte");
         assert!(row.contains(&mark.center()), "{mark:?} hors de {row:?}");
         assert_eq!(mark.size, gpui::size(px(16.), px(16.)));
+        // Normalisée une fois : une autre notification du modèle reprend la même image.
+        let image = |s: &mut S| {
+            s.view.read_with(s.cx, |v, _| {
+                assert!(v.normalizing.is_empty());
+                assert_eq!(v.images.len(), 1);
+                v.images.values().next().cloned().flatten().expect("image")
+            })
+        };
+        let first = image(&mut s);
+        let again = s
+            .model
+            .read_with(s.cx, |m, _| m.snapshot().cloned().unwrap());
+        s.model.update(s.cx, |m, cx| m.set_snapshot(again, cx));
+        s.frame();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &image(&mut s)),
+            "cache par (id, icon_json)"
+        );
+        assert!(s.cx.debug_bounds("sidebar-mark-image-p-orca").is_some());
+        // Icône retirée : l'image est oubliée.
+        let mut plain = fixture();
+        plain.projects.retain(|p| p.id != "p-orca");
+        s.model.update(s.cx, |m, cx| m.set_snapshot(plain, cx));
+        s.frame();
+        assert!(s.view.read_with(s.cx, |v, _| v.images.is_empty()));
     }
 
     /// Clic droit sur un en-tête de projet ou une carte : le menu de la ligne, sélectionnée.

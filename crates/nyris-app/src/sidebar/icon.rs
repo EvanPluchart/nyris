@@ -194,24 +194,33 @@ pub(crate) fn monogram(name: &str, taken: &HashSet<String>) -> String {
         .unwrap_or_else(|| "?".into())
 }
 
-/// Image `data:` PNG ou WebP d'une icône ; autre chose (`https:`, base64 invalide) : rien.
-fn data_image(icon: &Value) -> Option<Arc<gpui::Image>> {
-    let src = icon["src"].as_str()?;
-    let data = match src.split_once(";base64,")? {
+/// Clé du cache des images d'icône (`id`, `icon_json`) d'un projet à image `data:`.
+pub(crate) fn image_key(p: &v1::Project) -> Option<(String, String)> {
+    let icon: Value = serde_json::from_str(&p.icon_json).ok()?;
+    let data = icon["type"] == "image" && icon["src"].as_str()?.starts_with("data:");
+    data.then(|| (p.id.clone(), p.icon_json.clone()))
+}
+
+/// Images normalisées, par `image_key` ; `None` : image refusée (lettres).
+pub(crate) type Images = HashMap<(String, String), Option<Arc<gpui::Image>>>;
+
+/// Image d'une icône gardée ou importée (`data:` PNG ou WebP), normalisée comme à l'envoi : GPUI ne
+/// décode jamais que notre PNG. Autre chose (`https:`, base64 invalide, image refusée) : rien.
+/// Coûteux (décodage) : hors du fil de l'interface, une fois par `image_key`.
+pub(crate) fn stored_image(icon_json: &str) -> Option<Arc<gpui::Image>> {
+    let icon: Value = serde_json::from_str(icon_json).ok()?;
+    let data = match icon["src"].as_str()?.split_once(";base64,")? {
         ("data:image/png" | "data:image/webp", data) => data,
         _ => return None,
     };
     let data: String = data.chars().filter(|c| !c.is_whitespace()).collect();
-    let bytes = STANDARD.decode(data).ok()?;
-    // Icône gardée ou importée : même en-tête exigé qu'à l'envoi (taille, pas d'animation), format
-    // pris des octets. Le démon borne déjà son poids (400 Kio).
-    let format = header(&bytes).ok()?;
-    Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
+    let png = normalize(&STANDARD.decode(data).ok()?).ok()?;
+    Some(Arc::new(gpui::Image::from_bytes(ImageFormat::Png, png)))
 }
 
 /// Marque choisie dans l'icône du projet : emoji ou lettres (`card::mark`), icône du jeu, image
-/// `data:` ; sinon rien.
-fn chosen(p: &v1::Project) -> Option<Mark> {
+/// `data:` déjà normalisée dans `images` ; sinon rien.
+fn chosen(p: &v1::Project, images: &Images) -> Option<Mark> {
     card::mark(p).or_else(|| {
         let icon: Value = serde_json::from_str(&p.icon_json).ok()?;
         match icon["type"].as_str()? {
@@ -220,7 +229,10 @@ fn chosen(p: &v1::Project) -> Option<Mark> {
                 let (_, glyph) = ICONS.iter().find(|(n, _)| *n == name)?;
                 Some(Mark::Icon(*glyph))
             }
-            "image" => data_image(&icon).map(Mark::Image),
+            "image" => {
+                let key = (p.id.clone(), p.icon_json.clone());
+                images.get(&key).cloned().flatten().map(Mark::Image)
+            }
             _ => None,
         }
     })
@@ -228,16 +240,19 @@ fn chosen(p: &v1::Project) -> Option<Mark> {
 
 /// Marque de chaque projet. Les lettres choisies sont réservées d'abord ; puis, du plus ancien au
 /// plus récent (`created_at`, puis `id`), un projet sans marque reçoit un monogramme libre : un
-/// projet ajouté ne change pas les lettres d'un ancien.
-pub(crate) fn marks(snap: &v1::ProjectSnapshot) -> HashMap<String, Mark> {
+/// projet ajouté ne change pas les lettres d'un ancien. Une image pas encore dans `images` : lettres
+/// en attendant.
+pub(crate) fn marks(snap: &v1::ProjectSnapshot, images: &Images) -> HashMap<String, Mark> {
     let mut projects: Vec<&v1::Project> = snap.projects.iter().collect();
     projects.sort_by(|a, b| {
         a.created_at
             .cmp(&b.created_at)
             .then_with(|| a.id.cmp(&b.id))
     });
-    let chosen: Vec<(&v1::Project, Option<Mark>)> =
-        projects.into_iter().map(|p| (p, chosen(p))).collect();
+    let chosen: Vec<(&v1::Project, Option<Mark>)> = projects
+        .into_iter()
+        .map(|p| (p, chosen(p, images)))
+        .collect();
     let mut taken: HashSet<String> = chosen
         .iter()
         .filter_map(|(_, m)| match m {
@@ -307,51 +322,76 @@ fn frames_fit(b: &[u8], canvas: (u32, u32)) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Même lecture que celle de GPUI (crate `image`, décodeurs PNG et WebP) : en-têtes seulement,
-/// aucun pixel. Les dimensions sont celles que le décodeur allouera, sans analyse à part qui
-/// pourrait en différer.
-fn header(bytes: &[u8]) -> Result<ImageFormat, &'static str> {
-    use image::ImageDecoder as _;
-    use image::codecs::{png::PngDecoder, webp::WebPDecoder};
+/// Plus grand côté d'une icône normalisée : la marque fait 16 px (32 en Retina, 4× de marge).
+const NORMALIZED: u32 = 128;
+
+/// L'image `bytes` (PNG ou WebP, fixe, 1024 px de côté au plus) décodée sous `Limits` par la crate
+/// `image`, réduite à 128 px de côté au plus, réécrite en PNG RGBA8 sans métadonnée (ni `iCCP`, ni
+/// texte, ni EXIF). GPUI ne décode jamais que ce PNG : aucun écart possible entre notre contrôle et
+/// son décodage (profil `iCCP` gonflé, bloc d'image qui contredit le canevas…).
+pub(crate) fn normalize(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    use image::codecs::png::{PngDecoder, PngEncoder};
+    use image::codecs::webp::WebPDecoder;
+    use image::error::LimitErrorKind;
+    use image::{DynamicImage, ImageDecoder as _, ImageEncoder as _};
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(64 * 1024 * 1024);
+    // Borne aussi le profil `iCCP` que `png` gonfle (et jette en silence au-delà).
+    limits.max_alloc = Some(8 * 1024 * 1024);
     let refused = |e: image::ImageError| match e {
-        image::ImageError::Limits(_) => TOO_WIDE,
+        image::ImageError::Limits(l) if matches!(l.kind(), LimitErrorKind::DimensionError) => {
+            TOO_WIDE
+        }
         _ => UNREADABLE,
     };
-    let (format, (w, h), animated) = if bytes.starts_with(&PNG_MAGIC) {
+    let fixed = |(w, h): (u32, u32), animated: bool| match (w, h) {
+        _ if animated => Err(ANIMATED),
+        (0, _) | (_, 0) => Err(UNREADABLE),
+        _ if w > MAX_SIDE || h > MAX_SIDE => Err(TOO_WIDE),
+        _ => Ok(()),
+    };
+    let image = if bytes.starts_with(&PNG_MAGIC) {
         let png = PngDecoder::with_limits(Cursor::new(bytes), limits).map_err(refused)?;
-        let animated = png.is_apng().map_err(refused)?;
-        (ImageFormat::Png, png.dimensions(), animated)
+        fixed(png.dimensions(), png.is_apng().map_err(refused)?)?;
+        DynamicImage::from_decoder(png).map_err(refused)?
     } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         let mut webp = WebPDecoder::new(Cursor::new(bytes)).map_err(refused)?;
         webp.set_limits(limits).map_err(refused)?;
         frames_fit(bytes, webp.dimensions())?;
-        (ImageFormat::Webp, webp.dimensions(), webp.has_animation())
+        fixed(webp.dimensions(), webp.has_animation())?;
+        DynamicImage::from_decoder(webp).map_err(refused)?
     } else {
         return Err(BAD_FORMAT);
     };
-    match (w, h) {
-        _ if animated => Err(ANIMATED),
-        (0, _) | (_, 0) => Err(UNREADABLE),
-        _ if w > MAX_SIDE || h > MAX_SIDE => Err(TOO_WIDE),
-        _ => Ok(format),
-    }
+    let image = if image.width() > NORMALIZED || image.height() > NORMALIZED {
+        image.thumbnail(NORMALIZED, NORMALIZED)
+    } else {
+        image
+    };
+    let rgba = image.into_rgba8();
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(
+            &rgba,
+            rgba.width(),
+            rgba.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|_| UNREADABLE)?;
+    Ok(png)
 }
 
-/// `icon_json` d'une image venue de `source` (`upload`, `file`) : 256 Kio au plus, PNG ou WebP
-/// reconnu à ses octets magiques (type MIME pris d'eux), fixe, 1024 px de côté au plus (`header`).
+/// `icon_json` d'une image venue de `source` (`upload`, `file`) : 256 Kio au plus, gardée telle que
+/// `normalize` la rend (PNG).
 fn encode(bytes: &[u8], source: &str) -> Result<String, &'static str> {
     if bytes.len() > MAX_IMAGE {
         return Err(TOO_BIG);
     }
-    let mime = match header(bytes)? {
-        ImageFormat::Png => "png",
-        _ => "webp",
-    };
-    let src = format!("data:image/{mime};base64,{}", STANDARD.encode(bytes));
+    let src = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(normalize(bytes)?)
+    );
     Ok(json!({"type": "image", "src": src, "source": source}).to_string())
 }
 
@@ -848,6 +888,48 @@ pub(crate) mod tests {
         }
     }
 
+    /// Marques, chaque image normalisée sur-le-champ (la vue le fait en arrière-plan).
+    fn all_marks(snap: &v1::ProjectSnapshot) -> HashMap<String, Mark> {
+        let images = snap
+            .projects
+            .iter()
+            .filter_map(image_key)
+            .map(|k| {
+                let image = stored_image(&k.1);
+                (k, image)
+            })
+            .collect();
+        marks(snap, &images)
+    }
+
+    /// Vraie image de `w` × `h` (dégradé), par l'encodeur de la crate `image`.
+    fn real(w: u32, h: u32, webp: bool) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let pixels: Vec<u8> = (0..w * h)
+            .flat_map(|i| [i as u8, (i >> 8) as u8, 7, 255])
+            .collect();
+        let mut out = Vec::new();
+        let kind = image::ExtendedColorType::Rgba8;
+        if webp {
+            image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+                .write_image(&pixels, w, h, kind)
+                .unwrap();
+        } else {
+            image::codecs::png::PngEncoder::new(&mut out)
+                .write_image(&pixels, w, h, kind)
+                .unwrap();
+        }
+        out
+    }
+
+    /// Dimensions d'un PNG rendu par `normalize`.
+    fn size_of(png: &[u8]) -> (u32, u32) {
+        (
+            u32::from_be_bytes(png[16..20].try_into().unwrap()),
+            u32::from_be_bytes(png[20..24].try_into().unwrap()),
+        )
+    }
+
     fn letters(marks: &HashMap<String, Mark>, id: &str) -> String {
         match &marks[id] {
             Mark::Letters(l) => l.clone(),
@@ -876,7 +958,7 @@ pub(crate) mod tests {
     /// Le plus ancien choisit d'abord ; l'ordre de l'instantané ne compte pas.
     #[test]
     fn marks_unique_oldest_first() {
-        let m = marks(&snap(vec![
+        let m = all_marks(&snap(vec![
             project("b", "orchard", 20, ""),
             project("a", "orca", 10, ""),
         ]));
@@ -885,7 +967,7 @@ pub(crate) mod tests {
             ("OR".into(), "OC".into())
         );
         // Un projet plus récent ne relabellise pas un ancien.
-        let m = marks(&snap(vec![
+        let m = all_marks(&snap(vec![
             project("b", "orchard", 20, ""),
             project("a", "orca", 10, ""),
             project("c", "orbit", 30, ""),
@@ -894,7 +976,7 @@ pub(crate) mod tests {
         assert_eq!(letters(&m, "b"), "OC");
         assert_eq!(letters(&m, "c"), "OB");
         // Même date : l'identifiant départage.
-        let m = marks(&snap(vec![
+        let m = all_marks(&snap(vec![
             project("z", "orca", 0, ""),
             project("y", "orca", 0, ""),
         ]));
@@ -909,7 +991,7 @@ pub(crate) mod tests {
     #[test]
     fn letters_icon_reserved() {
         let png = image_icon(&PNG).unwrap();
-        let m = marks(&snap(vec![
+        let m = all_marks(&snap(vec![
             project("old", "orca", 1, ""),
             project("new", "nyris", 2, r#"{"type":"letters","text":"or"}"#),
             project("emoji", "e", 3, r#"{"type":"emoji","emoji":"🦊"}"#),
@@ -937,7 +1019,8 @@ pub(crate) mod tests {
         match &m["png"] {
             Mark::Image(image) => {
                 assert_eq!(image.format, gpui::ImageFormat::Png);
-                assert_eq!(image.bytes, PNG);
+                assert_eq!(image.format, gpui::ImageFormat::Png);
+                assert_eq!(image.bytes, normalize(&PNG).unwrap());
             }
             other => panic!("{other:?}"),
         }
@@ -1032,27 +1115,33 @@ pub(crate) mod tests {
     /// WebP sans perte de 1 × 1 px (en-tête seulement).
     const VP8L: [u8; 5] = [0x2f, 0, 0, 0, 0];
 
+    /// Un WebP est gardé tel que `normalize` le rend : un PNG.
     #[test]
-    fn webp_is_labelled_webp() {
-        let webp = &webp(&[(b"VP8L", &VP8L)]);
+    fn webp_is_normalised_to_png() {
+        let webp = &real(3, 2, true);
         let json: serde_json::Value = serde_json::from_str(&image_icon(webp).unwrap()).unwrap();
-        assert!(
-            json["src"]
-                .as_str()
-                .unwrap()
-                .starts_with("data:image/webp;base64,")
-        );
+        let src = json["src"].as_str().unwrap();
+        let png = STANDARD
+            .decode(src.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        assert_eq!(size_of(&png), (3, 2));
         assert_eq!(
             image_icon(b"RIFF\x1a\x00\x00\x00WAVE"),
             Err("Format non pris en charge (PNG ou WebP)")
         );
-        let m = marks(&snap(vec![project(
+        let m = all_marks(&snap(vec![project(
             "w",
             "w",
             0,
             &image_icon(webp).unwrap(),
         )]));
-        assert!(matches!(&m["w"], Mark::Image(i) if i.format == gpui::ImageFormat::Webp));
+        assert!(matches!(&m["w"], Mark::Image(i) if i.format == gpui::ImageFormat::Png));
+        // Gardé en WebP (import d'Orca) : normalisé à l'affichage.
+        let src = format!("data:image/webp;base64,{}", STANDARD.encode(webp));
+        let stored = json!({"type": "image", "src": src, "source": "file"}).to_string();
+        let image = stored_image(&stored).expect("WebP gardé");
+        assert_eq!(image.format, gpui::ImageFormat::Png);
+        assert_eq!(size_of(&image.bytes), (3, 2));
     }
 
     /// Bombe de décompression : dimensions lues dans l'en-tête, 1024 px de côté au plus ; images
@@ -1064,10 +1153,8 @@ pub(crate) mod tests {
         let huge = png(2000, 1, &[]);
         assert_eq!(image_icon(&huge), too_wide);
         assert_eq!(image_icon(&png(1, 2000, &[])), too_wide);
-        assert!(
-            image_icon(&png(1024, 1024, &[])).is_ok(),
-            "1024 px tout juste"
-        );
+        let side = normalize(&real(1024, 1024, false)).expect("1024 px tout juste");
+        assert_eq!(size_of(&side), (128, 128));
         assert!(image_icon(&png(1, u32::MAX, &[])).is_err());
         assert_eq!(
             image_icon(&PNG[..20]),
@@ -1124,7 +1211,7 @@ pub(crate) mod tests {
             let src = format!("data:image/png;base64,{}", STANDARD.encode(bytes));
             json!({"type": "image", "src": src, "source": "upload"}).to_string()
         };
-        let m = marks(&snap(vec![
+        let m = all_marks(&snap(vec![
             project("huge", "huge", 1, &stored(&huge)),
             project("apng", "apng", 2, &stored(&apng)),
         ]));
@@ -1152,7 +1239,11 @@ pub(crate) mod tests {
         let lossless = webp(&[(b"VP8X", &vp8x(0, 1, 1)), (b"VP8L", &large)]);
         assert_eq!(image_icon(&lossless), unreadable);
         let same = webp(&[(b"VP8X", &vp8x(0, 1024, 1024)), (b"VP8L", &large)]);
-        assert!(image_icon(&same).is_ok(), "canevas et image d'accord");
+        assert_eq!(
+            frames_fit(&same, (1024, 1024)),
+            Ok(()),
+            "canevas et image d'accord"
+        );
         // Bloc annoncé plus long que le fichier.
         let mut short = webp(&[(b"VP8L", &VP8L)]);
         short[16..20].copy_from_slice(&100u32.to_le_bytes());
@@ -1220,8 +1311,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         assert_eq!(detect(root), None);
-        let mut other = PNG.to_vec();
-        other.push(0);
+        let other = real(2, 2, false);
         write(root, "index.html", br#"<link rel="icon" href="logo.png">"#);
         write(root, "logo.png", &other);
         write(root, "public/favicon.png", &PNG);
@@ -1288,6 +1378,48 @@ pub(crate) mod tests {
         std::fs::remove_file(root.join("index.html")).unwrap();
         write(&root, "favicon.png", &PNG);
         assert!(detect(&root).is_some(), "fichier ordinaire");
+    }
+
+    /// Bombe `iCCP` de la relecture 2 : PNG de 1 × 1 dont le profil se gonfle à 250 Mio, sous les
+    /// 256 Kio. Acceptée, mais `max_alloc` borne le gonflement et le PNG rendu n'a plus de profil.
+    #[test]
+    fn iccp_bomb_is_normalised() {
+        use image::ImageEncoder as _;
+        let mut bomb = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut bomb);
+        encoder.set_icc_profile(vec![0; 250 * 1024 * 1024]).unwrap();
+        encoder
+            .write_image(&[1, 2, 3, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        assert!(bomb.len() <= 256 * 1024, "{} octets", bomb.len());
+        assert!(bomb.windows(4).any(|w| w == b"iCCP"));
+        let png = normalize(&bomb).expect("profil gonflé : accepté, normalisé");
+        assert!(!png.windows(4).any(|w| w == b"iCCP"), "profil retiré");
+        assert_eq!(size_of(&png), (1, 1));
+        let json: serde_json::Value = serde_json::from_str(&image_icon(&bomb).unwrap()).unwrap();
+        assert!(
+            json["src"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+    }
+
+    /// Jamais plus de 128 px de côté, proportions gardées ; une petite image n'est pas agrandie.
+    #[test]
+    fn normalised_fits_128() {
+        for (w, h, want) in [
+            (1024, 256, (128, 32)),
+            (200, 1000, (26, 128)),
+            (128, 128, (128, 128)),
+            (3, 5, (3, 5)),
+        ] {
+            for webp in [false, true] {
+                let png = normalize(&real(w, h, webp)).unwrap();
+                assert!(png.starts_with(&PNG_MAGIC));
+                assert_eq!(size_of(&png), want, "{w} × {h}, WebP : {webp}");
+            }
+        }
     }
 
     /// Emoji et lettres tapés ; seuls l'icône et la couleur changées sont envoyées.
