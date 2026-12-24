@@ -854,7 +854,10 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let popover = self.filters_el(state, cx);
-        let count = filters::active_count(&state.filters);
+        let count = match self.model.read(cx).snapshot() {
+            Some(snap) => filters::active_count(&filters::effective(&state.filters, snap)),
+            None => filters::active_count(&state.filters),
+        };
         let name: SharedString = match count {
             0 => "Filtres".into(),
             n => format!("Filtres ({n})").into(),
@@ -865,8 +868,9 @@ impl SidebarView {
                 .debug_selector(|| "sidebar-filter-count".into())
                 .px_1()
                 .rounded_full()
-                .bg(theme.primary)
-                .text_color(theme.primary_foreground)
+                // Neutre : l'ambre (`primary`) est réservé au focus, au non-lu, au setup et au glisser.
+                .bg(theme.secondary)
+                .text_color(theme.secondary_foreground)
                 .text_xs()
                 .child(count.to_string())
         });
@@ -2986,17 +2990,23 @@ mod tests {
         assert!(s.cx.debug_bounds("sidebar-filter-count").is_none());
     }
 
-    /// Vert dès l'écriture (C4, règle de J3b) : l'espace affiché, une HEAD détachée, reste peint
-    /// sous « Masquer les HEAD détachées ».
+    /// Vert dès l'écriture (C4, règle de J3b) : sous « Masquer les HEAD détachées », l'espace
+    /// affiché (`w10`, détaché) reste peint, l'autre HEAD détachée (`Zeta`) part.
     #[gpui::test]
     fn active_space_survives_new_filters(cx: &mut TestAppContext) {
         let mut s = setup(cx);
+        let mut snap = fixture();
+        let zeta = snap.workspaces.iter_mut().find(|w| w.id == "Zeta").unwrap();
+        zeta.detached = true;
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
         s.model.update(s.cx, |m, cx| m.set_active("w10", cx));
         s.frame();
+        assert!(s.bounds("ws:Zeta").is_some());
         open_filters(&mut s);
         filter(&mut s, "hide-detached");
         assert!(filters_of(&mut s).hide_detached);
-        assert!(s.bounds("ws:w10").is_some());
+        assert!(s.bounds("ws:w10").is_some(), "espace affiché gardé");
+        assert!(s.bounds("ws:Zeta").is_none(), "autre HEAD détachée masquée");
     }
 
     /// Au clavier : Entrée sur le bouton ouvre, focus sur la première case ; ↓/↑ sautent la case
@@ -3011,7 +3021,7 @@ mod tests {
         });
         s.frame();
         press(&mut s, "enter");
-        assert_eq!(filter_at(&mut s).as_deref(), Some("project-p-orca"));
+        assert_eq!(filter_at(&mut s).as_deref(), Some("project-p-api"));
         s.keys("end");
         assert_eq!(filter_at(&mut s).as_deref(), Some("clear"));
         s.keys("up up up");

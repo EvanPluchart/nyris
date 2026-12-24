@@ -15,7 +15,8 @@ use std::path::Path;
 
 use nyris_protocol::v1;
 
-use super::state::{GroupBy, ProjectOrder, SidebarState, SortBy, default_statuses};
+use super::filters;
+use super::state::{Filters, GroupBy, ProjectOrder, SidebarState, SortBy, default_statuses};
 use super::text_order::compare_text;
 
 pub struct PlanInput<'a> {
@@ -267,6 +268,8 @@ enum Item<'a> {
 struct Planner<'a> {
     snap: &'a v1::ProjectSnapshot,
     state: &'a SidebarState,
+    /// Filtres en vigueur (`filters::effective`).
+    filters: Filters,
     rows: Vec<Row>,
     /// Espaces montrés hors épinglés, par projet et par groupe (espaces de groupe).
     by_project: HashMap<&'a str, Vec<&'a v1::Workspace>>,
@@ -324,7 +327,7 @@ impl<'a> Planner<'a> {
     }
 
     fn filtering_projects(&self) -> bool {
-        !self.state.filters.projects.is_empty()
+        !self.filters.projects.is_empty()
     }
 
     /// Contenu montré d'un groupe (`None` : racine) : ses espaces de groupe, puis ses sous-groupes
@@ -352,7 +355,7 @@ impl<'a> Planner<'a> {
                     .filter(|(_, p)| p.hidden_at.is_none() && inside(&p.group_id))
                     .filter(|(_, p)| {
                         !self.filtering_projects()
-                            || self.state.filters.projects.contains(&p.id)
+                            || self.filters.projects.contains(&p.id)
                             || self.activity.contains_key(p.id.as_str())
                     })
                     .map(|(i, p)| Item::Project(i, p)),
@@ -432,7 +435,7 @@ pub fn plan(input: &PlanInput) -> Plan {
         active,
         main_terminals,
     } = input;
-    let f = &state.filters;
+    let f = &filters::effective(&state.filters, snap);
     let group_known = |id: &str| snap.groups.iter().any(|g| g.id == id);
     let shown: Vec<&v1::Workspace> = snap
         .workspaces
@@ -460,6 +463,7 @@ pub fn plan(input: &PlanInput) -> Plan {
     let mut p = Planner {
         snap,
         state,
+        filters: f.clone(),
         rows: Vec::new(),
         by_project: HashMap::new(),
         by_group: HashMap::new(),
@@ -547,8 +551,7 @@ pub fn plan(input: &PlanInput) -> Plan {
         .workspaces
         .iter()
         .any(|w| w.project_id.is_empty() && group_known(&w.group_id));
-    let filtering =
-        !f.projects.is_empty() || f.hide_sleeping || f.hide_default_branch || f.hide_detached;
+    let filtering = filters::active_count(f) > 0;
     let empty = if snap.projects.is_empty() && !group_spaces {
         Some(Empty::NoProjects)
     } else if !group_spaces && snap.projects.iter().all(|p| p.hidden_at.is_some()) {
@@ -1225,6 +1228,36 @@ mod tests {
         let p = plan_with(&s, "Zeta", 1);
         assert!(p.dump().lines().any(|l| l.trim() == "WS Zeta"));
         assert!(!plan_with(&s, "w2", 1).workspaces().contains(&"Zeta"));
+    }
+
+    /// P38 : le parent masqué par un filtre (en veille), son enfant remonte en racine, au niveau
+    /// de ses frères.
+    #[test]
+    fn filtered_parent_leaves_child_as_root() {
+        let mut snap = fixture();
+        link(&mut snap, &[("w2", "Zeta")]);
+        let mut s = state();
+        let depth = |p: &Plan, id: &str| {
+            p.rows.iter().find_map(|r| match r {
+                Row::Workspace { id: w, depth } if w == id => Some(*depth),
+                _ => None,
+            })
+        };
+        let at = |s: &SidebarState| {
+            plan(&PlanInput {
+                snapshot: &snap,
+                state: s,
+                active: "feat-a",
+                main_terminals: 1,
+            })
+        };
+        let p = at(&s);
+        assert_eq!(depth(&p, "w2"), depth(&p, "Zeta").map(|d| d + 1));
+        s.filters.hide_sleeping = true;
+        let p = at(&s);
+        assert_eq!(depth(&p, "Zeta"), None);
+        assert!(depth(&p, "w2").is_some());
+        assert_eq!(depth(&p, "w2"), depth(&p, "orca"));
     }
 
     /// Des espaces filtrés existent sous des en-têtes repliés : pas d'état vide « filtré ».

@@ -7,8 +7,24 @@ use nyris_protocol::v1;
 
 use super::model::ProjectsModel;
 use super::state::Filters;
+use super::text_order::compare_text;
 
-/// Filtres actifs : la liste de projets compte un, « Sauf la branche par défaut » rien.
+/// Filtres en vigueur : la liste de projets réduite à ceux encore montrés (ni oubliés ni masqués).
+/// Le plan et le compte du bouton lisent ceux-là.
+pub(crate) fn effective(f: &Filters, snap: &v1::ProjectSnapshot) -> Filters {
+    let shown = |id: &&String| {
+        snap.projects
+            .iter()
+            .any(|p| &p.id == *id && p.hidden_at.is_none())
+    };
+    Filters {
+        projects: f.projects.iter().filter(shown).cloned().collect(),
+        ..f.clone()
+    }
+}
+
+/// Filtres actifs (de `effective`) : la liste de projets compte un, « Sauf la branche par défaut »
+/// rien. Le plan en tire aussi son état vide « filtré ».
 pub(crate) fn active_count(f: &Filters) -> usize {
     [
         !f.projects.is_empty(),
@@ -40,11 +56,16 @@ pub(crate) enum Entry {
     Clear,
 }
 
-/// Entrées dans l'ordre : un projet visible par case, puis les filtres fixes.
+/// Entrées dans l'ordre : un projet visible par case (par nom), puis les filtres fixes.
 pub(crate) fn entries(snap: Option<&v1::ProjectSnapshot>) -> Vec<Entry> {
-    let projects = snap.into_iter().flat_map(|s| &s.projects);
-    projects
+    let mut projects: Vec<&v1::Project> = snap
+        .into_iter()
+        .flat_map(|s| &s.projects)
         .filter(|p| p.hidden_at.is_none())
+        .collect();
+    projects.sort_by(|a, b| compare_text(&a.name, &b.name));
+    projects
+        .into_iter()
         .map(|p| Entry::Project(p.id.clone(), p.name.clone()))
         .chain([
             Entry::HideSleeping,
@@ -140,7 +161,8 @@ mod tests {
     }
 
     /// Barre fermée, « Filtrer la barre… » depuis la palette : la barre rouvre, le popover aussi,
-    /// focus sur sa première case (Espace la coche). « Effacer les filtres » : tous à leur défaut.
+    /// focus sur sa première case, `api` (Espace la coche). « Effacer les filtres » : tous à leur
+    /// défaut.
     #[gpui::test]
     fn palette_opens_filters_then_clears(cx: &mut gpui::TestAppContext) {
         use gpui::{KeyUpEvent, Keystroke};
@@ -174,10 +196,38 @@ mod tests {
         frame(cx);
         let filters =
             |cx: &mut gpui::VisualTestContext| projects.read_with(cx, |m, _| m.state().filters);
-        assert_eq!(filters(cx).projects, vec!["p-orca".to_owned()]);
+        assert_eq!(filters(cx).projects, vec!["p-api".to_owned()]);
         cx.dispatch_action(crate::commands::ClearFilters);
         frame(cx);
         assert_eq!(filters(cx), Filters::default());
+    }
+
+    /// Projet oublié ou masqué gardé dans `filters.projects` : ni compté ni filtrant.
+    #[test]
+    fn stale_projects_not_counted() {
+        let snap = super::super::plan::fixture();
+        let f = Filters {
+            projects: vec!["p-old".into(), "p-gone".into()],
+            ..Filters::default()
+        };
+        assert_eq!(active_count(&effective(&f, &snap)), 0);
+        let f = Filters {
+            projects: vec!["p-old".into(), "p-api".into()],
+            ..f
+        };
+        assert_eq!(effective(&f, &snap).projects, vec!["p-api".to_owned()]);
+    }
+
+    /// Cases de projets par nom (`compare_text`), pas dans l'ordre de l'instantané.
+    #[test]
+    fn project_entries_sorted_by_name() {
+        let snap = super::super::plan::fixture();
+        let names: Vec<String> = entries(Some(&snap))
+            .iter()
+            .filter(|e| matches!(e, Entry::Project(..)))
+            .map(|e| e.label().to_owned())
+            .collect();
+        assert_eq!(names, ["api", "empty", "ext", "lab", "orca", "shared"]);
     }
 
     /// Une case basculée deux fois revient ; « Effacer » retire la clé.
