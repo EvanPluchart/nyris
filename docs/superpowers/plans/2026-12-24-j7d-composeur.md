@@ -277,6 +277,11 @@ Repris de la spec, mot pour mot pour ce qui touche J7d.
 
 ### Task 2 : @ mentions (`ChatMentionSearch`)
 
+> **Amendement (J9)** : J9a (tâche 9) déplace l'inventaire et la recherche floue de `chat/mentions.rs` vers
+> `files/inventory.rs` et généralise `search` (`limit`, `recent`, `files_only` passés par l'appelant) pour `FileSearch`
+> (Quick Open) ; `ChatMentionSearch` garde exactement le comportement ci-dessous (dossiers compris, `recent` vide), et
+> ses tests déménagent sans changer. Rien à changer dans cette tâche si elle est construite avant J9a.
+
 **Files :**
 - Create : `crates/nyris-daemon/src/chat/mentions.rs`.
 - Modify : `crates/nyris-daemon/src/{server.rs,chat/mod.rs,scm/mod.rs}`, `crates/nyris-app/src/chat/{menu.rs,composer.rs}`.

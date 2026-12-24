@@ -90,6 +90,10 @@ Repris de la spec (mot pour mot pour ce qui touche J5b) :
   `Conflict` porte au plus 4 × 2 Mio.
 - « **Aucun crate nouveau**, ni dans le démon ni dans l'app. » Seules les features tree-sitter de gpui-kit. « Le décodage
   windows-1252 est une table de 32 entrées écrite dans le démon (§5.7), pas `encoding_rs`. »
+  **Amendement (J9)** : `encoding_rs` 0.8.44 est déjà dans `Cargo.lock` (tiré par `rust-i18n-support`), ce n'est donc
+  pas un crate nouveau ; J9a (tâche 4) le prend en dépendance directe du démon à la même version. La table de 32
+  entrées de J5b peut rester : J9a fait déléguer `scm/diff.rs::decode` à `files::encoding::decode`, avec le même
+  résultat (spec J9, « Écarts relevés »).
 - **Lectures toujours neutralisées** (spec §5.2) : `--no-ext-diff --no-textconv`, `--ignore-submodules=dirty` pour la
   liste, plus `background_args(classified, approved)` de J5a ; jamais `git_trust_required` sur une lecture. Une
   lecture (`GitDiffList`, `GitDiffFile`, `GitBlobGet`, `GitConflictGet`) relève la configuration **à chaque appel**
@@ -426,7 +430,10 @@ tab_area.rs,tab_title.rs,source_control/{mod.rs,list.rs},main.rs}` ; Test : `#[c
     - `too_large` → « Trop volumineux pour l'affichage (23 Mio) » avec « Ouvrir dans l'éditeur du système » et
       « Copier la commande git diff » (`command`) ; **aucun `DiffState` construit** ; `binary` → « Fichier binaire —
       12 Kio → 14 Kio » ; `encoding == "windows-1252"` → bandeau « Encodage supposé : windows-1252 » ; `binary` avec
-      `encoding` UTF-16/32 → « Fichier UTF-16 : affichage du texte en J9 » ;
+      `encoding` UTF-16/32 → « Fichier UTF-16 : affichage du texte en J9 » ; **Amendement (J9)** : J9a (tâche 4)
+      tient cette promesse dans `scm/diff.rs` et `diff/mod.rs` : un UTF-16 n'est plus `binary`, son patch est construit
+      en décodant les deux blobs (`similar`, déjà dans `Cargo.lock`) et s'affiche avec le bandeau « Encodage : UTF-16
+      LE » et sans boutons de bloc ; seul UTF-32 reste binaire ;
     - **bloc courant** : `DiffGutterMarker` « ± » à la première ligne de chaque bloc (clic → bloc courant) ; sinon le
       bloc qui contient la ligne cliquée (`on_line_click`) ou la première ligne visible (`top_visible_line`) ; barre
       « Bloc 3 sur 12 » avec, pour la source `unstaged`, « Indexer le bloc » et « Abandonner le bloc », pour `staged`,
@@ -780,7 +787,7 @@ tab_title.rs,source_control/{list.rs,banners.rs},main.rs}`, `crates/nyris-runtim
 | Source `review` du diff, notes `source: "forge"`, en-tête « Contenu non fiable », aperçu d'envoi d'une PR de fork | J5d |
 | Cible « agent » de l'envoi (catalogue, suivi de livraison) ; invites d'Orca pour résoudre un conflit | J6 |
 | CLI `nyris file open-changed`, réponses d'agent aux notes | J8 |
-| Détection fine d'encodage, choix manuel, texte UTF-16/32, langues tree-sitter de plus | J9 |
+| Détection fine d'encodage, choix manuel, texte UTF-16/32, langues tree-sitter de plus | J9 (Amendement (J9) : texte UTF-16 du diff → J9a tâche 4 ; UTF-32 reste binaire ; choix d'encodage → J9b tâche 8 ; langues → J9b tâche 4) |
 | Aperçu HTML | J12 |
 | `diff.font_size` séparé de la police du terminal (le kit lit un seul `mono_font_size`) | à placer avec le thème de J9 |
 | Boutons de bloc au survol de l'en-tête (le kit n'expose pas le rendu des en-têtes de bloc) | à placer si le kit l'expose |
@@ -810,7 +817,8 @@ tab_title.rs,source_control/{list.rs,banners.rs},main.rs}`, `crates/nyris-runtim
 8. **`ctrl-s` lié dans `Conflict`** hors macOS (la spec dit « Ctrl-S ailleurs » sans l'ajouter à l'exception
    Ctrl+lettre) : ce contexte ne contient jamais de terminal, comme `Diff` et `Graph`.
 9. **Non suivis montrés dans les sources `unstaged`, `head` et `branch`** (toutes contre le worktree) (patch d'ajout construit par le démon, pas `diff
-   --no-index`) ; **fichier UTF-16/32 = binaire avec son encodage** (git le voit binaire ; le texte arrive en J9) ;
+   --no-index`) ; **fichier UTF-16/32 = binaire avec son encodage** (git le voit binaire ; le texte arrive en J9 —
+   Amendement (J9) : J9a tâche 4 décode les deux blobs UTF-16 et construit le patch, `scm/diff.rs` et `diff/mod.rs`) ;
    **chemin en conflit → `conflicts`** dans `GitDiffFile` (l'app ouvre la vue de conflit).
 10. **Couleurs et taille du diff** : le kit lit `theme.success` / `danger` / `muted` et `mono_font_size` globaux, sans
     réglage par vue ; les jetons de diff sont donc ces couleurs composées, vérifiées en contraste, et `diff.font_size`
