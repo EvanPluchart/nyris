@@ -475,14 +475,15 @@ fn redact(text: &str, url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let credentials = rest.rsplit_once('@').filter(|_| !local(url));
     // Paramètres et fragment de l'adresse donnée, même là où un motif s'arrête trop tôt (`'` dans le mot de
-    // passe).
+    // passe). Comptés aussi depuis le début : un `@` dans les paramètres trompe `rsplit_once` ; trop masquer
+    // ne coûte rien.
     if !local(url) {
         let address = credentials.map_or(rest, |(_, address)| address);
-        for mark in ['?', '#'] {
-            if let Some((_, tail)) = address
-                .split_once(mark)
-                .filter(|(_, tail)| !tail.is_empty())
-            {
+        for (part, mark) in [address, rest]
+            .into_iter()
+            .flat_map(|part| [(part, '?'), (part, '#')])
+        {
+            if let Some((_, tail)) = part.split_once(mark).filter(|(_, tail)| !tail.is_empty()) {
                 find(tail, "");
             }
         }
@@ -874,6 +875,17 @@ mod tests {
                 "https://u:p/a'ss@h/r?access_token=X",
                 "fatal: unable to access 'https://u:p/a'ss@h/r?access_token=X/': 403",
                 "fatal: unable to access 'https://***@h/r?***/': 403",
+            ),
+            // `@` dans le fragment ou les paramètres : pris à tort pour la fin des identifiants.
+            (
+                "https://h/r#a@SECRET",
+                "fatal: unable to access 'https://h/r#a@SECRET/': 403",
+                "fatal: unable to access 'https://***/': 403",
+            ),
+            (
+                "https://u:p@h/r?email=o'x@corp.com&access_token=SECRET",
+                "fatal: unable to access 'https://u:p@h/r?email=o'x@corp.com&access_token=SECRET/': 403",
+                "fatal: unable to access 'https://***/': 403",
             ),
             // Jeton en nom, avec un mot de passe factice ou vide.
             (
