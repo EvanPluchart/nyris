@@ -397,16 +397,13 @@ async fn remove(
     let shared = shared(repo);
     close_terminals(ctx, workspace_id).await;
     // Nos liens d'abord : git n'a pas à décider s'il les suit (une jonction, sous Windows).
-    // ponytail: ancienne signature ; la version de T6 (854a39b) ne délie que les liens vers `repo` et rend
-    // `links_left`, qui remplacera `left` une fois appliquée.
-    shared_files::unlink_shared(path, &shared);
-    let left = shared.iter().find(|rel| link_at(path, repo, rel).is_some());
-    let removed = match left {
-        Some(rel) => {
-            let message = format!("a link stays at {rel}: nothing deleted");
+    shared_files::unlink_shared(repo, path, &shared);
+    let removed = match shared_files::links_left(path, &shared) {
+        true => {
+            let message = "a shared-folder link could not be removed: nothing deleted";
             Err(err("shared_link_left", message))
         }
-        None => {
+        false => {
             let mut args = vec!["worktree", "remove"];
             if req.force {
                 args.push("--force");
@@ -858,6 +855,33 @@ mod tests {
         assert!(!f.path.exists());
         let kept = std::fs::read_to_string(f.repo.join("node_modules").join("a"));
         assert_eq!(kept.unwrap(), "A");
+    }
+
+    /// Notre lien, qu'on ne peut pas délier (worktree en lecture seule) : `shared_link_left`, git n'est
+    /// pas appelé, rien n'est effacé.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stuck_shared_link_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture("wt", "b");
+        std::fs::write(f.repo.join(".gitignore"), "node_modules/\n").unwrap();
+        let yaml = "worktree:\n  sharedDirectories:\n    - node_modules\n";
+        std::fs::write(f.repo.join("orca.yaml"), yaml).unwrap();
+        std::fs::create_dir(f.repo.join("node_modules")).unwrap();
+        std::fs::write(f.repo.join("node_modules").join("a"), "A").unwrap();
+        let warnings = shared_files::link_shared(&f.repo, &f.path, &shared(&f.repo)).await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mode = |m| std::fs::set_permissions(&f.path, std::fs::Permissions::from_mode(m));
+        mode(0o555).unwrap();
+        let e = deleted(&f.ctx, req(true)).await.unwrap_err();
+        mode(0o755).unwrap();
+        assert_eq!(e.code, "shared_link_left", "{e:?}");
+        assert!(f.path.join("node_modules").symlink_metadata().is_ok());
+        assert!(f.path.join(".git").exists() && row(&f.ctx, "w").is_some());
+        let kept = std::fs::read_to_string(f.repo.join("node_modules").join("a"));
+        assert_eq!(kept.unwrap(), "A");
+        let listed = git::git(&f.repo, &["worktree", "list"], &[], Mode::Read).await;
+        assert!(listed.unwrap().contains("[b]"));
     }
 
     /// Branche sans commit à elle : contenue dans la base, supprimée.
