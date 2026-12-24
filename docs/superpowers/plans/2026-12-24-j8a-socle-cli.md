@@ -362,13 +362,15 @@ terminal.proto,pty_host.proto}`, `crates/nyris-protocol/{build.rs,src/lib.rs}`, 
     `workspace_resolve(&self, req: v1::WorkspaceResolve) -> Result<v1::WorkspaceResolved, ClientError>` ;
     `diagnostics(&self) -> Result<v1::Diagnostics, ClientError>` ; `human_prompt_hold(&self) -> Result<(), ClientError>` ;
     `terminal_input_from(&self, id: &str, data: &[u8], caller_human: bool)` ; `caller(&self) -> (Option<&str>,
-    bool)` (champs 5–6 du `HelloAck` ; démon sans la capacité → `(None, false)`). `handshake` : un client `ClientKind::Desktop` annonce `CAP_APP_COMMAND` (là où J6a et J7a ajoutent `agent.v1` et `chat.v1` pour
+    bool)` (champs 5–6 du `HelloAck` ; démon sans la capacité → `(None, false)`) ; `caller_tty_trusted(&self) -> bool` (champ 7 ;
+    démon d'avant J8a → faux ; lu par `ask_held` en tâche 5 et `confirm` en tâche 9 — Amendement (pré-vol J8, C2)). `handshake` : un client `ClientKind::Desktop` annonce `CAP_APP_COMMAND` (là où J6a et J7a ajoutent `agent.v1` et `chat.v1` pour
     l'app) ; `ClientKind::Cli` ne l'annonce jamais.
   - `server.rs` : `CAPABILITIES` gagne `CAP_APP_COMMAND` ; `ClientCaps.app_command: bool` lu du `Hello` ; bras de
     `dispatch` 146–151 qui rendent `unsupported` (« not yet ») jusqu'aux tâches 3, 6, 7, 9, 12.
 - [ ] **Step 0 : numéros libres.** `grep -nE "= (14[6-9]|15[01]);|= (7[3-6]);|= 2[45];" proto/nyris/v1/daemon.proto`
-  dans les oneofs, et `grep -n "= 9;\|= 27;\|= 7;\|= 5;" ` dans `Status`, `TerminalInfo`, `Hello`, `HostHello` → aucun
-  pris. Sinon : renuméroter, mettre à jour la table de ce fichier, puis continuer.
+  dans les oneofs ; puis, message par message, aucun des numéros à prendre : `Status` 9–11, `TerminalInfo` 27,
+  `TerminalInput` 3, `HelloAck` 5–7, `HostHello` 5–6 (Amendement (pré-vol J8, C10) : pas `Hello`, dont le 5 est
+  `local_token`) → aucun pris. Sinon : renuméroter, mettre à jour la table de ce fichier, puis continuer.
 - [ ] **Step 1 : tests rouges** :
   - `nyris-protocol` : `cli_messages_roundtrip` (`AppCommand { focus: true, diff_open: { source: { workspace_id: "w",
     kind: STAGED }, path: "README.md" } }` ; `WorkspaceResolved` à deux candidats ; `Diagnostics` à deux processus →
@@ -377,7 +379,7 @@ terminal.proto,pty_host.proto}`, `crates/nyris-protocol/{build.rs,src/lib.rs}`, 
   - `client.rs` : `app_command_methods_need_cap` (faux démon sans la capacité → les quatre méthodes rendent
     `unsupported`, aucune trame reçue par le faux) ; `hello_caps_by_kind` (`Desktop` → `Hello.capabilities` contient
     `app.command.v1` ; `Cli` → absent) ;
-    `caller_absent_is_not_human` (`HelloAck` d'un démon d'avant J8a → `caller() == (None, false)`).
+    `caller_absent_is_not_human` (`HelloAck` d'un démon d'avant J8a → `caller() == (None, false)` et `caller_tty_trusted() == false`, Amendement (pré-vol J8, C2)).
   - `server.rs` : `hello_ack_announces_app_command` ; `client_caps_reads_app_command`.
 - [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-protocol -p nyris-runtime -p nyris-daemon -- --test-threads=3
   cli_messages status_without hello_ app_command client_caps` → FAIL (types absents).
@@ -497,7 +499,7 @@ worktrees}.rs`) ; Create `crates/nyris-daemon/tests/peer.rs` ; Test : `#[cfg(tes
 **Interfaces :**
 - Consumes : `Listener::accept` (J1), `proc::parent_pid` (J6a), `agents::{CATALOG, by_process}` (J6a),
   `TerminalInfo.pid` (shell du PTY, J2a), `PeerIdentity`, `PromptHolds`, `human_possible`, `Terminals::is_marked`
-  (tâche 3), `HelloAck` 5–6 (tâche 1).
+  (tâche 3), `HelloAck` 5–7 (tâche 1 ; Amendement (pré-vol J8, C2)).
 - Produces :
   - `endpoint.rs` : `pub struct Peer { pub pid: Option<u32>, pub uid: Option<u32> }` ; `Listener::accept(&mut self)
     -> io::Result<(Box<dyn Stream>, Peer)>` : Unix par `tokio::net::UnixStream::peer_cred()` (tokio lit
@@ -928,6 +930,8 @@ chat/mod.rs,usage/stats_view.rs}`, `crates/nyris-runtime/src/lib.rs` ; Test : `#
       par le démon (exception à la règle « messages du démon en anglais » : ce texte est montré à l'humain) ; J8a :
       `ProjectRemove` → « Oublier le projet « <nom> » : <n> espaces, ses terminaux seront fermés » ; méthode inconnue
       → `None` → `unsupported` (jamais de oui en aveugle). J8b ajoute l'accès complet, J8c à J8e les installations.
+      Amendement (pré-vol J8, C16) : le commentaire de `describe` pose la règle « une méthode confirmable n'a aucun
+      champ `map` » ; J8e T12 la vérifie pour tout J8.
     - `pub(crate) struct Confirmations` : `grant(&self, conn_id: u64, digest: String)` (usage unique, 5 min) ;
       `take(&self, conn_id: u64, method: &request::Method) -> bool` (vrai seulement pour la même connexion et
       l'empreinte recalculée de cette méthode ; consommée) ; nettoyée à la fermeture de la connexion. Aucune requête
@@ -953,9 +957,17 @@ chat/mod.rs,usage/stats_view.rs}`, `crates/nyris-runtime/src/lib.rs` ; Test : `#
     `ask_stdin` hors test) : `human` faux → `confirmation_required` (sortie 3), rien d'envoyé ; `human_confirm(…,
     false)` → oui : `Ok` ; `cancelled` → sortie 1 ; `app_unavailable` → repli : `caller_tty_trusted` vrai, tenue
     `HumanPromptHold`, `ask(question)`, puis
-    `human_confirm(…, true)` (refusé par le démon → `confirmation_required`). `confirm_destructive`, `approve_plan` et
-    `grant_full_access` prennent ce chemin quand un humain doit répondre ; `--yes` et `--approve` gardent leurs règles
-    de la tâche 5. `project rm` passe par `confirm`.
+    `human_confirm(…, true)` (refusé par le démon → `confirmation_required`). Amendement (pré-vol J8, C1) : les
+    fonctions pures de la tâche 5 (`confirm_destructive`, `approve_plan`, `grant_full_access`) restent la décision des
+    branches `--yes`, `--approve` et « personne pour répondre », testées telles quelles ; elles ne joignent pas l'app
+    (ni connexion ni action). Tout chemin où un humain répond passe par `confirm` ou par :
+    `pub(crate) async fn approve(conn: &Connection, approve: Option<&str>, human: bool, action: &request::Method,
+    digest: &str, plan: &str, ask: impl FnOnce(&str) -> bool) -> Result<String, Failure>` : `Some(d)` → `Ok(d)` sans
+    question ; `None` et `human` → `confirm(conn, true, action, plan, ask)` → `Ok(digest)` ; `None` sans humain →
+    `plan_approval_required`, extra `"digest"` (même texte qu'`approve_plan`). `project rm` : `yes` → `Ok`, sinon
+    `confirm(conn, human, &Method::ProjectRemove(req), …)`. J8c et J8e passent par `approve` avec la requête exacte
+    (`SkillApply`, `PluginInstall`) ; test `approve_asks_app_with_action` (faux démon : `HumanConfirm.action` égale la
+    méthode passée ; sans humain → `plan_approval_required`, rien d'envoyé).
 - [ ] **Step 1 : tests rouges** :
   - `confirm.rs` : `digest_is_stable` (même `ProjectRemove` encodé deux fois → même empreinte ; autre identifiant →
     autre) ; `grant_is_single_use_and_bound` (`take` par une autre connexion → faux ; méthode différente → faux ;
@@ -975,7 +987,8 @@ chat/mod.rs,usage/stats_view.rs}`, `crates/nyris-runtime/src/lib.rs` ; Test : `#
     `ask` jamais appelé ; `app_unavailable`, confiance, `ask` oui, second `HumanConfirm` avec `tty_confirmed` →
     `Ok`).
 - [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-daemon -p nyris-app -p nyris-cli -- --test-threads=3 digest_
-  grant_ describe_ accepts_ modal_ confirm_ tty_fallback` → FAIL.
+  grant_ describe_ accepts_ modal_ confirm_ tty_fallback approve_asks` → FAIL (`approve_asks` : Amendement (pré-vol
+  J8, C1)).
 - [ ] **Step 3 :** implémenter ; `// ponytail:` en tête de `confirm_modal.rs` sur le code natif doté de
   l'Accessibilité (voir « Ce qui reste ouvert »).
 - [ ] **Step 4 :** → PASS.
@@ -1032,7 +1045,8 @@ de `open.rs`, `crates/nyris-cli/tests/cli.rs`, `crates/nyris-daemon/tests/{termi
   - `tests/terminals.rs` : `terminal_env_has_nyris_cli` (le shell écrit `env` : `NYRIS_CLI` absolu, fichier existant,
     égal à `NYRIS_HOOK`).
   - `tests/chat.rs` (J7a) : `chat_children_env` affirme en plus `NYRIS_CLI` présent et absolu. J7c `codex_env_and_home`
-    devient « aucune `NYRIS_*` hormis `NYRIS_CLI` » (même règle pour les chats, spec §5.2). Inchangés et verts : J7a
+    devient « aucune `NYRIS_*` hormis `NYRIS_CLI` » (même règle pour les chats, spec §5.2 ; Amendement (pré-vol J8,
+    C17) : J10a y ajoutera `NYRIS_CHAT_ID` et `NYRIS_AGENT_TOKEN`, déjà admis par J7a — report J10 du pré-vol J7). Inchangés et verts : J7a
     `child_env_has_no_nyris_vars`, J6d `no_nyris_env_in_server`, J6e `generation_cannot_act`.
 - [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-cli -p nyris-daemon -- --test-threads=3 status_ open_
   app_target nyris_cli chat_children_env codex_env` → FAIL.

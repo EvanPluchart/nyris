@@ -352,7 +352,8 @@ term}.rs`) ne bougent pas : J8c y travaille en parallèle.
     - `activate_focus_without_app` (`app_unavailable`, sortie 1).
 - [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-cli -p nyris-daemon -- --test-threads=3 project_by
   project_name describe_workspace workspace` → FAIL.
-- [ ] **Step 3 :** implémenter ; déplacer `Home` dans `common/mod.rs` sans changer les tests existants ; golden.
+- [ ] **Step 3 :** implémenter ; copier `Home` dans `common/mod.rs`, `tests/cli.rs` inchangé (Amendement (pré-vol J8, C15) : copie, comme
+  l'annonce l'interface) ; golden.
 - [ ] **Step 4 :** → PASS ; `tests/{cli,project,term}.rs` verts.
 - [ ] **Step 5 :** commit « cli : nyris workspace (worktree) ».
 

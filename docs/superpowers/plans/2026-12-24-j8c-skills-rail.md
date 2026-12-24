@@ -660,6 +660,9 @@ Test : `#[cfg(test)]` de `source.rs`, `plan.rs`, `swap.rs`, `tests/skills.rs`.
       `Local`) ;
     - `pub fn ls_remote(url: &str, reference: &str, origin: Origin) -> Result<GitCall, String>` ; `pub fn
       fetch_sha(sha: &str, origin: Origin) -> Result<GitCall, String>` (pour J8e ; `sha` de 40 ou 64 hexadécimaux).
+      Amendement (pré-vol J8, C3) : forme fixée, seule étape de fetch de J8e (`init_fetch` la reprend) : `args` = le
+      même préfixe `-c` que `clone` puis `fetch --depth 1 --no-tags --no-recurse-submodules` ; `operands` =
+      `["origin", sha]` ; même `env` ; `sha` mal formé → `Err` ; test `fetch_sha_shape`.
   - démon `git_source.rs` : `pub(crate) const SOURCE_TIMEOUT: Duration = Duration::from_secs(120);` ;
     `pub(crate) async fn run(cwd: &Path, call: GitCall) -> Result<String, v1::Error>` (`command(cwd, args, operands,
     Mode::Fetch)`, `env` posé après, `exec` ; délai ou échec → `git_source_failed` avec la première ligne de stderr) ;
@@ -683,6 +686,12 @@ Test : `#[cfg(test)]` de `source.rs`, `plan.rs`, `swap.rs`, `tests/skills.rs`.
     describe(a: &v1::SkillApply, project: Option<&str>) -> String` (pur) : « Installer « <noms> » depuis <source> pour
     <Claude et Codex> (<globale | projet « <nom> »>) ; empreinte <12 premiers signes> » ; « Mettre à jour … » ;
     « Supprimer … ».
+    Amendement (pré-vol J8, C6) : `SkillPlan.skills` vide veut dire « toutes les skills du dossier » et la requête ne
+    porte pas le résultat. `SkillsService` garde les résumés des 32 derniers plans par empreinte (10 min), posés par
+    `skill_plan` ; le bras lit `a.digest` et prend les noms, agents et portée du plan gardé ; absent → résumé tiré des
+    seuls champs de la requête (« toutes les skills du dossier » si `skills` est vide) et de l'empreinte ; jamais
+    `None`. L'application refait le plan et compare l'empreinte, donc un résumé gardé n'approuve rien d'autre ; test
+    `describe_uses_cached_plan` (plan fait → noms du plan ; empreinte inconnue → résumé de la requête).
 - [ ] **Step 1 : tests rouges** :
   - runtime : `url_refusals` (`-uevil`, `--upload-pack=x`, `ext::sh -c x`, `file:///tmp/r` et `/tmp/r` en `Remote`,
     `http://h/r`, `git://h/r`, `https://u:p@h/r`, `a::b` → `Err` ; `https://h/o/r`, `git@h:o/r`, `ssh://h/r` → `Ok` ;
@@ -702,7 +711,8 @@ Test : `#[cfg(test)]` de `source.rs`, `plan.rs`, `swap.rs`, `tests/skills.rs`.
     `remote_file_url_refused` (`file://…` sans `local_git` → `git_url_refused`) ; `rm_foreign_refused` ;
     `rm_removes_links_then_copy`.
 - [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-runtime -p nyris-daemon -- --test-threads=3 url_refusals
-  clone_call ref_rules remove_ describe_skill skills_git user_hook insteadof remote_file rm_` → FAIL.
+  clone_call ref_rules remove_ describe_skill skills_git user_hook insteadof remote_file rm_ fetch_sha_shape
+  describe_uses_cached` → FAIL (deux derniers filtres : Amendement (pré-vol J8, C3, C6)).
 - [ ] **Step 3 :** implémenter.
 - [ ] **Step 4 :** → PASS ; tests de `projects/git.rs` (J3c) verts.
 - [ ] **Step 5 :** commit « skills : sources git gardées, mise à jour, fraîcheur, suppression ».
@@ -715,8 +725,8 @@ Test : `#[cfg(test)]` de `source.rs`, `plan.rs`, `swap.rs`, `tests/skills.rs`.
 `#[cfg(test)]` de `skills_manage.rs`, `tests/skills_manage.rs`.
 
 **Interfaces :**
-- Consumes : `Failure`, `need_cap`, `within` (J8a T5), `consent::{human, approve_plan, confirm_destructive, YesArg,
-  ApproveArg}` (J8a T5, chemin `confirm` de J8a T9), `select::{WorkspaceArg, workspace}` (J8a T6), méthodes de la
+- Consumes : `Failure`, `need_cap`, `within` (J8a T5), `consent::{human, approve, confirm, YesArg,
+  ApproveArg}` (J8a T5, `approve` et `confirm` de J8a T9 — Amendement (pré-vol J8, C1)), `select::{WorkspaceArg, workspace}` (J8a T6), méthodes de la
   tâche 1, `guide::check_command` (J8a T11).
 - Produces :
   - `SkillsCommand`, bloc `// J8c` :
@@ -744,13 +754,16 @@ Test : `#[cfg(test)]` de `source.rs`, `plan.rs`, `swap.rs`, `tests/skills.rs`.
     - source livrée : `skill_plan` puis `skill_apply` avec son empreinte, sans question ;
     - dossier ou git : `--approve <e>` → `skill_apply(plan, e)` directement ; `plan_changed` → `skill_plan` refait et
       `Failure plan_changed` (sortie 3) avec `extra` `digest` (la nouvelle) et `ops` ; sans `--approve` →
-      `skill_plan`, puis `approve_plan(None, human, digest, plan_text, …)` : un humain répond → question (app d'abord,
-      action `SkillApply { plan, digest }`), oui → `skill_apply` ; personne → `plan_approval_required`, sortie 3,
+      `skill_plan`, puis `consent::approve(conn, None, human, &Method::SkillApply(SkillApply { plan, digest }), digest,
+      plan_text, ask_stdin)` (Amendement (pré-vol J8, C1)) : un humain répond → question (app d'abord, action
+      `SkillApply { plan, digest }`), oui → `skill_apply` ; personne → `plan_approval_required`, sortie 3,
       `extra` `digest` et `ops`, le plan dans le message texte.
     - `update` sans nom : plan `UPDATE` de chaque copie livrée `ancienne`, écrite ; puis une ligne « Mise à jour
       disponible : <nom> (nyris skills update <nom>) » par source git ou dossier dont `update_available` est vrai.
-    - `rm` : `confirm_destructive(yes, human, "Supprimer la skill <nom> et ses liens ?", …)`, puis plan `REMOVE` et
-      `skill_apply` avec son empreinte.
+    - `rm` (Amendement (pré-vol J8, C1) : le plan d'abord, pour que l'action confirmée existe) : plan `REMOVE` ;
+      `--yes` → `skill_apply` avec son empreinte ; sinon `consent::confirm(conn, human, &Method::SkillApply(SkillApply
+      { plan, digest }), "Supprimer la skill <nom> et ses liens ?", ask_stdin)` (personne → `confirmation_required`,
+      sortie 3), puis `skill_apply`.
     Sorties JSON : `installed` → `{"skills": [{"name", "description", "path", "agents", "scopes", "source_kind",
     "source", "bundled", "update_available", "unreadable", "codex_ignored", "plugin", "foreign", "unlinked"}]}` ;
     `install`, `update`, `rm` → `{"digest", "done": [{"action", "skill", "path", "reason"}], "backup_dir",
@@ -990,7 +1003,7 @@ essayé ; VoiceOver sur le rail, la page et le dialogue d'installation.
 | Sujet | Plan |
 |---|---|
 | `hide = true` de la sous-commande `skills`, `skills get|list`, golden `agent-context` régénéré par le second fusionné | J8b |
-| Test qui passe chaque commande citée par les `SKILL.md` livrés (`skills get nyris-cli`) à `check_command` : ajouté par le second fusionné de J8b et J8c | J8b ou J8c |
+| Test qui passe chaque commande citée par les `SKILL.md` livrés (`skills get nyris-cli`) à `check_command` : ajouté par le second fusionné de J8b et J8c | J8e T11 (Amendement (pré-vol J8, C11) : aucune tâche de J8b ni de J8c ne le portait ; J8e part après les deux) |
 | Bloc `# >>> nyris mcp` de `info/exclude` par `projects::exclude::set_block` (`/.claude/settings.local.json*`) | J8d |
 | Appel `git` gardé : `git_source::{clone, fetch_sha, ls_remote}` (runtime) et `git_source::run` (démon) pour plugins et catalogues | J8e |
 | Source `plugin` des skills : champs 20–29 de `SkillSource`, `SkillInstall`, `Skill` ; `source_kind = 'plugin'` | J8e T7 |
