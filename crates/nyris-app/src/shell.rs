@@ -3620,7 +3620,10 @@ mod daemon_tests {
             &mut h,
             "commands:\n  - name: A\n    command: \"a\\x1b[2Jb\"\n",
         );
-        assert!(escaped.file_error.contains("control"), "{escaped:?}");
+        assert!(
+            escaped.file_error.contains("caractère de contrôle"),
+            "{escaped:?}"
+        );
         assert!(escaped.commands.is_empty());
         let forged = read(
             &mut h,

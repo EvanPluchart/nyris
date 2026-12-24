@@ -27,7 +27,7 @@ pub(crate) const MAX_FIELD: usize = 64 * 1024;
 pub(crate) const MAX_LIST: usize = 256;
 /// Imbrication du fichier : borne explicite, plus serrée que celle de yaml-rust2 (environ 255 niveaux).
 const MAX_DEPTH: usize = 64;
-const TOO_BIG: &str = "file larger than 256 KiB";
+const TOO_BIG: &str = "fichier de plus de 256 Kio";
 const RUN_POLICIES: [&str; 3] = ["ask", "run-by-default", "skip-by-default"];
 const COMMAND_SOURCES: [&str; 4] = ["", "local-only", "shared-only", "run-both"];
 
@@ -68,9 +68,10 @@ enum Open {
     Map(Vec<(String, Node)>, HashSet<String>, Option<String>),
 }
 
-/// `text` lu comme le fichier `file` ; l'erreur commence par le nom du fichier.
+/// `text` lu comme le fichier `file`. L'erreur, montrée telle quelle par l'app (qui nomme le fichier à
+/// côté), est en français et ne nomme pas le fichier.
 pub(crate) fn parse(file: &str, text: &str) -> Result<RepoConfig, String> {
-    let root = tree(text).map_err(|e| format!("{file}: {e}"))?;
+    let root = tree(text)?;
     let root = root.as_ref();
     const HEADER: &str = "# commands[";
     let scripts = field(root, "scripts");
@@ -89,14 +90,14 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<RepoConfig, String> {
             || command.chars().any(|c| c.is_control() && c != '\n')
         {
             return Err(format!(
-                "{file}: commands[{}] contains a control character",
+                "commands[{}] contient un caractère de contrôle",
                 i + 1
             ));
         }
         // Une ligne qui imite l'en-tête du contenu approuvé ferait lire une commande comme deux.
         if name.starts_with(HEADER) || command.lines().any(|l| l.trim_start().starts_with(HEADER)) {
             return Err(format!(
-                "{file}: commands[{}] contains a line starting with `{HEADER}`",
+                "commands[{}] contient une ligne qui commence par `{HEADER}`",
                 i + 1
             ));
         }
@@ -138,15 +139,18 @@ fn tree(text: &str) -> Result<Option<Node>, String> {
     let mut root = None;
     let mut documents = 0;
     loop {
-        let (event, mark) = parser.next_token().map_err(|e| e.to_string())?;
-        let at = |what: &str| format!("{what} at line {}", mark.line());
+        // Le texte du lecteur YAML est anglais : seule sa ligne est gardée.
+        let (event, mark) = parser
+            .next_token()
+            .map_err(|e| format!("YAML illisible, ligne {}", e.marker().line()))?;
+        let at = |what: &str| format!("{what}, ligne {}", mark.line());
         let node = match event {
             Event::StreamEnd => return Ok(root),
             Event::Nothing | Event::StreamStart | Event::DocumentEnd => continue,
             Event::DocumentStart => {
                 documents += 1;
                 if documents > 1 {
-                    return Err(at("more than one document"));
+                    return Err(at("plus d'un document"));
                 }
                 continue;
             }
@@ -155,11 +159,11 @@ fn tree(text: &str) -> Result<Option<Node>, String> {
             | Event::Scalar(_, _, 1.., _)
             | Event::SequenceStart(1.., _)
             | Event::MappingStart(1.., _) => {
-                return Err(at("anchors and aliases are not supported"));
+                return Err(at("ancres et alias non pris en charge"));
             }
             Event::Scalar(value, style, _, _) => {
                 if value.len() > MAX_FIELD {
-                    return Err(at("value larger than 64 KiB"));
+                    return Err(at("valeur de plus de 64 Kio"));
                 }
                 let string = style != TScalarStyle::Plain
                     || matches!(Yaml::from_str(&value), Yaml::String(_));
@@ -167,7 +171,7 @@ fn tree(text: &str) -> Result<Option<Node>, String> {
             }
             Event::SequenceStart(..) | Event::MappingStart(..) => {
                 if open.len() >= MAX_DEPTH {
-                    return Err(at("nesting too deep"));
+                    return Err(at("imbrication trop profonde"));
                 }
                 open.push(match event {
                     Event::SequenceStart(..) => Open::List(Vec::new()),
@@ -186,17 +190,17 @@ fn tree(text: &str) -> Result<Option<Node>, String> {
             Some(Open::List(items)) => {
                 items.push(node);
                 if items.len() > MAX_LIST {
-                    return Err(at("list longer than 256 items"));
+                    return Err(at("liste de plus de 256 éléments"));
                 }
             }
             Some(Open::Map(entries, keys, pending)) => match pending.take() {
                 Some(key) => entries.push((key, node)),
                 None => {
                     let Node::Scalar(key, _) = node else {
-                        return Err(at("only scalar keys are supported"));
+                        return Err(at("clé qui n'est pas un texte"));
                     };
                     if !keys.insert(key.clone()) {
-                        return Err(at(&format!("duplicate key {key:?}")));
+                        return Err(at(&format!("clé {key:?} en double")));
                     }
                     *pending = Some(key);
                 }
@@ -247,30 +251,25 @@ pub(crate) fn config_file(root: &Path) -> Option<(&'static str, PathBuf)> {
 /// Le fichier du dépôt sous `root`, jamais les deux fusionnés ; aucun : `None`.
 pub(crate) fn read(root: &Path) -> Option<Result<RepoConfig, String>> {
     let (file, path) = config_file(root)?;
-    Some(
-        read_text(&path)
-            .map_err(|e| format!("{file}: {e}"))
-            .and_then(|text| parse(file, &text)),
-    )
+    Some(read_text(&path).and_then(|text| parse(file, &text)))
 }
 
 /// Texte UTF-8 d'un fichier du dépôt, `MAX_FILE` octets au plus, sans BOM. Fichier régulier seulement,
 /// vérifié avant l'ouverture : ouvrir un tube nommé bloquerait le démon.
 fn read_text(path: &Path) -> Result<String, String> {
-    if !std::fs::metadata(path)
-        .map_err(|e| e.to_string())?
-        .is_file()
-    {
-        return Err("not a regular file".into());
+    // Le texte du système est anglais (et peut nommer le chemin) : remplacé.
+    let unreadable = |_| "fichier illisible".to_owned();
+    if !std::fs::metadata(path).map_err(unreadable)?.is_file() {
+        return Err("pas un fichier ordinaire".into());
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|e| e.to_string())?;
+        .map_err(unreadable)?;
     if bytes.len() > MAX_FILE {
         return Err(TOO_BIG.into());
     }
-    let text = String::from_utf8(bytes).map_err(|_| "file is not UTF-8".to_owned())?;
+    let text = String::from_utf8(bytes).map_err(|_| "fichier qui n'est pas en UTF-8".to_owned())?;
     Ok(match text.strip_prefix('\u{feff}') {
         Some(rest) => rest.to_owned(),
         None => text,
@@ -729,14 +728,17 @@ commands:
         let alias = parse("orca.yaml", "a: &x 1\nb: *x\n").unwrap_err();
         assert!(alias.contains("alias"), "{alias}");
         let anchor = parse("orca.yaml", "scripts: &s\n  setup: x\n").unwrap_err();
-        assert!(anchor.contains("anchor"), "{anchor}");
+        assert!(anchor.contains("ancres"), "{anchor}");
         let dup = parse("orca.yaml", "scripts:\n  setup: a\n  setup: b\n").unwrap_err();
-        assert!(dup.contains("duplicate key"), "{dup}");
-        assert!(dup.starts_with("orca.yaml"), "{dup}");
+        assert!(dup.contains("en double"), "{dup}");
         let deep = parse("orca.yaml", "commands:\n  - {name: a, name: b}\n").unwrap_err();
-        assert!(deep.contains("duplicate key"), "{deep}");
+        assert!(deep.contains("en double"), "{deep}");
         let nested = format!("a: {}{}\n", "[".repeat(200), "]".repeat(200));
-        assert!(parse("orca.yaml", &nested).unwrap_err().contains("deep"));
+        assert!(
+            parse("orca.yaml", &nested)
+                .unwrap_err()
+                .contains("profonde")
+        );
         assert!(parse("orca.yaml", "a: [\n").is_err());
         assert!(parse("orca.yaml", "a: 1\n---\nb: 2\n").is_err());
     }
@@ -759,7 +761,7 @@ commands:
             assert_eq!(e.is_err(), refused, "{command}: {e:?}");
             if refused {
                 let e = e.unwrap_err();
-                assert!(e.starts_with("orca.yaml") && e.contains("control"), "{e}");
+                assert!(e.contains("caractère de contrôle"), "{e}");
             }
         }
         let name = parse(
@@ -774,10 +776,7 @@ commands:
             "commands:\n  - name: \"# commands[2] B\"\n    command: x\n",
         ] {
             let e = parse("orca.yaml", text).unwrap_err();
-            assert!(
-                e.starts_with("orca.yaml") && e.contains("# commands["),
-                "{e}"
-            );
+            assert!(e.contains("commence par `# commands[`"), "{e}");
         }
         assert!(
             parse(
@@ -791,12 +790,35 @@ commands:
         assert_eq!(c.commands, [("A".to_owned(), "a\nb".to_owned())]);
     }
 
+    /// Erreur montrée telle quelle dans l'app (`file_error`), qui nomme le fichier : en français, sans le
+    /// nom du fichier, ni le texte anglais du lecteur YAML ou du système.
+    #[test]
+    fn errors_are_french() {
+        let control = "commands:\n  - name: A\n    command: \"a\\x1bb\"\n";
+        for (text, want) in [
+            (
+                "a: &x 1\nb: *x\n",
+                "ancres et alias non pris en charge, ligne 1",
+            ),
+            ("a: [\n", "YAML illisible, ligne 2"),
+            ("a: 1\n---\nb: 2\n", "plus d'un document, ligne 2"),
+            ("a: 1\na: 2\n", "clé \"a\" en double, ligne 2"),
+            (control, "commands[1] contient un caractère de contrôle"),
+        ] {
+            assert_eq!(parse("orca.yaml", text).unwrap_err(), want, "{text:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("orca.yaml"), b"a: \xff\n").unwrap();
+        let e = read(dir.path()).unwrap().unwrap_err();
+        assert_eq!(e, "fichier qui n'est pas en UTF-8");
+    }
+
     #[test]
     fn rejects_oversize() {
         let big = format!("# {}\n", "x".repeat(257 * 1024));
-        assert!(parse("orca.yaml", &big).unwrap_err().contains("256 KiB"));
+        assert!(parse("orca.yaml", &big).unwrap_err().contains("256 Kio"));
         let field = format!("scripts:\n  setup: {}\n", "x".repeat(65 * 1024));
-        assert!(parse("orca.yaml", &field).unwrap_err().contains("64 KiB"));
+        assert!(parse("orca.yaml", &field).unwrap_err().contains("64 Kio"));
         let list = format!("commands:\n{}", "  - a\n".repeat(257));
         assert!(parse("orca.yaml", &list).unwrap_err().contains("256"));
         let ok = format!("commands:\n{}", "  - a\n".repeat(256));
@@ -820,7 +842,8 @@ commands:
         assert_eq!(c.archive, None);
         write(dir.path(), "nyris.yaml", "a: 1\na: 2\n");
         let e = read(dir.path()).unwrap().unwrap_err();
-        assert!(e.starts_with("nyris.yaml"), "{e}");
+        assert!(e.contains("en double"), "{e}");
+        assert_eq!(config_file(dir.path()).unwrap().0, "nyris.yaml");
     }
 
     #[test]
@@ -928,7 +951,7 @@ commands:
         std::os::unix::fs::symlink("/dev/zero", dir.path().join("conductor.json")).unwrap();
         for name in ["package.json", "conductor.json"] {
             let e = read_text(&dir.path().join(name)).unwrap_err();
-            assert!(e.contains("regular"), "{name} : {e}");
+            assert_eq!(e, "pas un fichier ordinaire", "{name}");
         }
         assert_eq!(suggest_setup(dir.path()), None);
         for name in FILES {
@@ -1169,7 +1192,7 @@ commands:
         write(&root, "nyris.yaml", "a: &x 1\n");
         let s = get(&projects, "p").unwrap();
         assert_eq!(s.file, "nyris.yaml");
-        assert!(s.file_error.contains("anchor"), "{}", s.file_error);
+        assert!(s.file_error.contains("ancres"), "{}", s.file_error);
         assert_eq!(s.file_setup, "");
     }
 }
