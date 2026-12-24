@@ -2600,7 +2600,7 @@ mod tests {
 
 /// Renommer, masquer, retirer, sur un vrai démon, par la coquille.
 #[cfg(all(test, unix))]
-mod daemon_tests {
+pub(super) mod daemon_tests {
     use std::path::Path;
 
     use gpui::{Modifiers, TestAppContext};
@@ -2643,7 +2643,7 @@ mod daemon_tests {
 
     /// Coquille au démon du test, dépôt `<dir>/repo` déclaré ; la liste focalisée sélectionne la
     /// carte de sa racine. Rend aussi le projet et sa racine.
-    fn with_repo<'a>(
+    pub(crate) fn with_repo<'a>(
         cx: &'a mut TestAppContext,
         dir: &Path,
     ) -> Option<(Harness<'a>, Entity<Shell>, String, String)> {

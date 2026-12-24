@@ -12,6 +12,7 @@ pub mod add;
 pub mod card;
 pub mod clone;
 pub mod delete;
+pub mod details;
 pub mod empty;
 pub mod folder;
 pub mod form;

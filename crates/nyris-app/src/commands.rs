@@ -79,7 +79,8 @@ actions!(
         RemoveFromGroup,
         AddFolder,
         RescanFolder,
-        SetWorkspaceStatus
+        SetWorkspaceStatus,
+        EditWorkspaceDetails
     ]
 );
 
@@ -558,6 +559,11 @@ fn organisation_commands() -> Vec<CommandInfo> {
             "Changer le statut de l'espace…",
             &["statut", "état", "status", "espace"],
         ),
+        command(
+            Box::new(EditWorkspaceDetails),
+            "Détails de l'espace…",
+            &["nom", "note", "liens", "emoji", "espace"],
+        ),
     ]
 }
 
@@ -596,9 +602,10 @@ mod tests {
         // barre (9), la navigation : suivant, précédent, aller à 1 à 9, tout replier (12), et
         // « Nouvel espace », « Supprimer l'espace », « Relancer le setup »,
         // « Cloner un dépôt », « Réglages du projet » (J3c, 5), les six des groupes, « Ajouter un
-        // dossier… », « Réanalyser le dossier » et « Changer le statut de l'espace… » (J3d).
+        // dossier… », « Réanalyser le dossier », « Changer le statut de l'espace… » et « Détails de
+        // l'espace… » (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
-        assert_eq!(projets, 38);
+        assert_eq!(projets, 39);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

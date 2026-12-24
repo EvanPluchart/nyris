@@ -1,0 +1,386 @@
+//! Dialogue « Détails de l'espace » (spec §5.11) : nom affiché (le dossier garde son nom), note,
+//! liens bruts (une ligne chacun, sans état ni requête réseau).
+
+use std::sync::Arc;
+
+use gpui::{App, AppContext as _, Context, Entity, IntoElement, Render, Window, div, prelude::*};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::{h_flex, v_flex};
+use nyris_protocol::v1;
+use nyris_runtime::client::Connection;
+
+use super::form::{self, Form, FormView};
+use super::plan;
+
+/// Liens tapés : une ligne par lien, espaces retirés, lignes vides écartées, doublons retirés (le
+/// premier gardé). Le texte reste brut.
+pub(crate) fn parse_links(text: &str) -> Vec<String> {
+    let mut links: Vec<String> = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !links.iter().any(|l| l == line) {
+            links.push(line.to_owned());
+        }
+    }
+    links
+}
+
+/// Lien qu'« Ouvrir » passe au navigateur : `http://` ou `https://` seulement.
+fn openable(link: &str) -> bool {
+    let link = link.to_ascii_lowercase();
+    link.starts_with("http://") || link.starts_with("https://")
+}
+
+/// Ce que « Enregistrer » envoie : les seuls champs changés. Nom vide : le nom redevient
+/// automatique ; la note perd ses espaces de fin.
+pub(crate) fn request(
+    ws: &v1::Workspace,
+    name: &str,
+    note: &str,
+    links: &str,
+) -> v1::WorkspaceUpdate {
+    let name = name.trim();
+    // Nom inchangé : rien, sauf un vide resté épinglé. Un nom non épinglé (import d'Orca) le reste.
+    let named = name != ws.display_name.trim() || (name.is_empty() && ws.display_name_pinned);
+    let note = note.trim_end();
+    let links = parse_links(links);
+    v1::WorkspaceUpdate {
+        workspace_id: ws.id.clone(),
+        display_name: named.then(|| name.to_owned()),
+        display_name_pinned: named.then_some(!name.is_empty()),
+        comment: (note != ws.comment.trim_end()).then(|| note.to_owned()),
+        links: (links != ws.links).then_some(v1::StringList { items: links }),
+        ..Default::default()
+    }
+}
+
+/// Le dialogue de l'espace `ws`.
+pub(crate) fn open(conn: Arc<Connection>, ws: &v1::Workspace, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| Details::new(conn, ws, window, cx));
+    #[cfg(test)]
+    tests::OPEN.with(|c| *c.borrow_mut() = Some(view.clone()));
+    let spec = form::Spec {
+        id: "details",
+        title: "Détails de l'espace".into(),
+        submit: "Enregistrer",
+    };
+    form::show(spec, view, window, cx);
+}
+
+struct Details {
+    conn: Arc<Connection>,
+    ws: v1::Workspace,
+    name: Entity<InputState>,
+    note: Entity<TextareaState>,
+    links: Entity<TextareaState>,
+    form: Form,
+    /// « Nom affiché » prend le focus à la première image.
+    focus: bool,
+    _subs: [gpui::Subscription; 3],
+}
+
+impl Details {
+    fn new(
+        conn: Arc<Connection>,
+        ws: &v1::Workspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(plan::label(&v1::Workspace {
+                    display_name: String::new(),
+                    ..ws.clone()
+                }))
+                .default_value(ws.display_name.clone())
+        });
+        let mut area = |text: String, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(3, 10)
+                    .default_value(text)
+            })
+        };
+        let note = area(ws.comment.clone(), cx);
+        let links = area(ws.links.join("\n"), cx);
+        // ⌘Entrée / ctrl-Entrée enregistre de chaque champ ; Entrée seule fait une ligne.
+        let on = |e: &InputEvent, v: &mut Self, window: &mut Window, cx: &mut Context<Self>| match e
+        {
+            InputEvent::PressEnter {
+                secondary: true, ..
+            } => v.submit(window, cx),
+            InputEvent::Change => {
+                v.form.error = None;
+                cx.notify();
+            }
+            _ => {}
+        };
+        let subs = [
+            cx.subscribe_in(&name, window, move |v, _, e, w, cx| on(e, v, w, cx)),
+            cx.subscribe_in(&note, window, move |v, _, e, w, cx| on(e, v, w, cx)),
+            cx.subscribe_in(&links, window, move |v, _, e, w, cx| on(e, v, w, cx)),
+        ];
+        Self {
+            conn,
+            ws: ws.clone(),
+            name,
+            note,
+            links,
+            form: Form::default(),
+            focus: true,
+            _subs: subs,
+        }
+    }
+}
+
+impl FormView for Details {
+    fn form(&mut self) -> &mut Form {
+        &mut self.form
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.blocked() {
+            return;
+        }
+        let req = request(
+            &self.ws,
+            &self.name.read(cx).value(),
+            &self.note.read(cx).value(),
+            &self.links.read(cx).value(),
+        );
+        let conn = self.conn.clone();
+        let sent = async move {
+            conn.workspace_update(req)
+                .await
+                .map_err(form::Refusal::from)
+        };
+        form::send(
+            self,
+            "Détails non enregistrés",
+            sent,
+            |_, _, _| {},
+            window,
+            cx,
+        );
+    }
+}
+
+impl Render for Details {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus) {
+            self.name.update(cx, |i, cx| i.focus(window, cx));
+        }
+        let muted = cx.theme().muted_foreground;
+        let label = |text: &'static str| div().text_sm().text_color(muted).child(text);
+        let help = |text: &'static str| div().text_xs().text_color(muted).child(text);
+        let name = self.name.clone();
+        let emoji = Button::new("details-emoji")
+            .label("Emoji…")
+            .ghost()
+            .debug_selector(|| "details-emoji".into())
+            .on_click(move |_, window, cx| {
+                name.update(cx, |i, cx| i.focus(window, cx));
+                // Le champ devient la cible du texte avant que la palette s'ouvre.
+                window.defer(cx, |window, _| window.show_character_palette());
+            });
+        let links = parse_links(&self.links.read(cx).value());
+        let open = links
+            .into_iter()
+            .filter(|l| openable(l))
+            .enumerate()
+            .map(|(i, link)| {
+                let url = link.clone();
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(link),
+                    )
+                    .child(
+                        Button::new(("details-open", i))
+                            .label("Ouvrir")
+                            .ghost()
+                            .debug_selector(move || format!("details-open-{i}"))
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    )
+            });
+        // Contexte à lui (C7) : les touches de la barre ne visent jamais ces champs.
+        v_flex()
+            .key_context("ProjectDialog")
+            .gap_2()
+            .child(label("Nom affiché"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.name).aria_label("Nom affiché")),
+                    )
+                    .child(emoji),
+            )
+            .child(help("Le dossier garde son nom."))
+            .child(label("Note"))
+            .child(Textarea::new(&self.note).aria_label("Note"))
+            .child(label("Liens"))
+            .child(Textarea::new(&self.links).aria_label("Liens"))
+            .child(help("Un lien par ligne."))
+            .children(open)
+            .children(self.form.error_el("details", cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    thread_local! {
+        /// Dernier dialogue « Détails de l'espace » ouvert.
+        pub(crate) static OPEN: RefCell<Option<Entity<Details>>> = const { RefCell::new(None) };
+    }
+
+    fn ws() -> v1::Workspace {
+        v1::Workspace {
+            id: "w1".into(),
+            path: "/r/api".into(),
+            display_name: "Ancien".into(),
+            display_name_pinned: true,
+            comment: "note".into(),
+            links: vec!["https://a.test".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parse_links_trims_and_dedupes() {
+        assert_eq!(parse_links("a\n\n b \na"), ["a", "b"]);
+        assert_eq!(
+            parse_links("x\r\ny\r\n"),
+            ["x", "y"],
+            "fins de ligne Windows"
+        );
+        assert!(parse_links(" \n").is_empty());
+        // « Ouvrir » : http(s) seulement, quelle que soit la casse.
+        assert!(openable("https://a.test") && openable("HTTP://a.test"));
+        assert!(!openable("file:///etc/passwd") && !openable("javascript:alert(1)"));
+        assert!(!openable("PROJ-42"));
+    }
+
+    #[test]
+    fn empty_name_returns_to_auto() {
+        let req = request(&ws(), "  ", "note", "https://a.test");
+        assert_eq!(req.display_name.as_deref(), Some(""));
+        assert_eq!(req.display_name_pinned, Some(false));
+        let req = request(&ws(), " 🚀 tâche ", "note", "https://a.test");
+        assert_eq!(req.display_name.as_deref(), Some("🚀 tâche"));
+        assert_eq!(req.display_name_pinned, Some(true));
+    }
+
+    #[test]
+    fn unchanged_fields_not_sent() {
+        let req = request(&ws(), "Ancien", "autre note\n\n", " https://a.test \n");
+        assert_eq!(req.workspace_id, "w1");
+        assert_eq!(req.display_name, None);
+        assert_eq!(req.display_name_pinned, None);
+        assert_eq!(req.comment.as_deref(), Some("autre note"));
+        assert_eq!(req.links, None);
+        assert_eq!(req.status, None);
+        // Note aux espaces de fin près, et liens tous effacés : envoyés vides, pas omis.
+        let req = request(&ws(), "Ancien", "note \n", "");
+        assert_eq!(req.comment, None);
+        assert_eq!(req.links, Some(v1::StringList { items: vec![] }));
+        // Nom importé non épinglé, seule la note change : il n'est pas épinglé en passant.
+        let unpinned = v1::Workspace {
+            display_name_pinned: false,
+            ..ws()
+        };
+        let req = request(&unpinned, "Ancien", "autre", "https://a.test");
+        assert_eq!((req.display_name, req.display_name_pinned), (None, None));
+    }
+}
+
+/// Nom, note et liens enregistrés par le dialogue, sur un vrai démon.
+#[cfg(all(test, unix))]
+mod daemon_tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::commands::EditWorkspaceDetails;
+    use crate::sidebar::view::daemon_tests::with_repo;
+    use crate::test_support::{frame, wait};
+
+    /// « 🚀 tâche », une note, deux liens (un seul s'ouvre), ⌘Entrée : l'instantané relu les porte
+    /// tels quels ; le dossier n'a pas bougé.
+    #[gpui::test]
+    fn details_saved(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, _shell, _, root)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let conn = h.conn.clone();
+        let before = h.block(async move { conn.project_list().await }).unwrap();
+        let before = before
+            .workspaces
+            .iter()
+            .find(|w| w.id == root)
+            .unwrap()
+            .clone();
+
+        tests::OPEN.with(|c| c.borrow_mut().take());
+        h.cx.dispatch_action(EditWorkspaceDetails);
+        wait(&mut h, "dialogue", |_| {
+            tests::OPEN.with(|c| c.borrow().is_some())
+        });
+        let view = tests::OPEN.with(|c| c.borrow().clone()).unwrap();
+        frame(h.cx);
+        // « Nom affiché » focalisé à l'ouverture.
+        h.cx.simulate_input("🚀 tâche");
+        let (note, links) = view.read_with(h.cx, |v, _| (v.note.clone(), v.links.clone()));
+        h.cx.update(|window, cx| note.update(cx, |i, cx| i.focus(window, cx)));
+        h.cx.simulate_input("Revoir l'API");
+        h.cx.update(|window, cx| links.update(cx, |i, cx| i.focus(window, cx)));
+        h.cx.simulate_input("https://example.com/pr/1");
+        h.cx.simulate_keystrokes("enter");
+        h.cx.simulate_input("PROJ-42");
+        frame(h.cx);
+        assert!(h.cx.debug_bounds("details-open-0").is_some());
+        assert!(
+            h.cx.debug_bounds("details-open-1").is_none(),
+            "PROJ-42 ne s'ouvre pas"
+        );
+        let save = if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        };
+        h.cx.simulate_keystrokes(save);
+
+        let conn = h.conn.clone();
+        let stored = move |h: &mut crate::test_support::Harness| {
+            let conn = conn.clone();
+            let snap = h.block(async move { conn.project_list().await }).unwrap();
+            snap.workspaces.into_iter().find(|w| w.id == root)
+        };
+        wait(&mut h, "détails enregistrés", |h| {
+            stored(h).is_some_and(|w| w.comment == "Revoir l'API")
+        });
+        let after = stored(&mut h).unwrap();
+        assert_eq!(after.display_name, "🚀 tâche");
+        assert!(after.display_name_pinned);
+        assert_eq!(after.comment, "Revoir l'API");
+        assert_eq!(after.links, ["https://example.com/pr/1", "PROJ-42"]);
+        assert_eq!(after.path, before.path, "le dossier garde son nom");
+        assert!(std::path::Path::new(&after.path).is_dir());
+        wait(&mut h, "dialogue fermé", |h| {
+            h.cx.debug_bounds("details-submit").is_none()
+        });
+    }
+}

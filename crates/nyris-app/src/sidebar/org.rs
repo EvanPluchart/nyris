@@ -14,6 +14,7 @@ use gpui_kit::component::v_flex;
 use nyris_protocol::v1;
 use nyris_runtime::client::Connection;
 
+use super::details;
 use super::folder;
 use super::form::{self, Form, FormView};
 use super::menu::{self, confirm, request, terminals_closed};
@@ -36,6 +37,7 @@ pub(crate) enum Item {
     RemoveFromGroup,
     RescanFolder,
     Status,
+    Details,
 }
 
 impl Item {
@@ -49,6 +51,7 @@ impl Item {
             Item::RemoveFromGroup => "Sortir du groupe",
             Item::RescanFolder => "Réanalyser le dossier",
             Item::Status => "Statut…",
+            Item::Details => "Détails…",
         }
     }
 
@@ -63,6 +66,7 @@ impl Item {
             Item::RemoveFromGroup => Box::new(cmd::RemoveFromGroup),
             Item::RescanFolder => Box::new(cmd::RescanFolder),
             Item::Status => Box::new(cmd::SetWorkspaceStatus),
+            Item::Details => Box::new(cmd::EditWorkspaceDetails),
         }
     }
 }
@@ -95,7 +99,7 @@ pub(crate) fn project_items(project: &v1::Project, _snap: &v1::ProjectSnapshot) 
 
 /// Entrées ajoutées au menu d'un espace.
 pub(crate) fn workspace_items(_ws: &v1::Workspace, _snap: &v1::ProjectSnapshot) -> Vec<Item> {
-    vec![Item::Status]
+    vec![Item::Status, Item::Details]
 }
 
 /// Noms des groupes de la racine à `group_id`, joints par « › » (« Work › Nested »).
@@ -224,15 +228,33 @@ pub(crate) fn actions(el: Div, cx: &mut Context<Shell>) -> Div {
         .on_action(cx.listener(|s, _: &cmd::AddFolder, w, cx| folder::add_folder(s, w, cx)))
         .on_action(cx.listener(|s, _: &cmd::RescanFolder, w, cx| rescan_folder(s, w, cx)))
         .on_action(cx.listener(|s, _: &cmd::SetWorkspaceStatus, w, cx| set_status(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::EditWorkspaceDetails, w, cx| edit_details(s, w, cx)))
+}
+
+fn no_space(cx: &mut App) {
+    struct NoSpace;
+    show_toast(
+        Notification::warning("Aucun espace visé").id::<NoSpace>(),
+        cx,
+    );
+}
+
+/// « Détails de l'espace… » : le dialogue de l'espace visé.
+fn edit_details(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    let Some(ws) = menu::space(shell, window, cx) else {
+        return no_space(cx);
+    };
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    details::open(conn, &ws, window, cx);
 }
 
 /// « Changer le statut de l'espace… » : l'espace visé ; le sélecteur s'ouvre depuis la liste de
 /// la barre (ouverte), qui reprend le focus à sa fermeture.
 fn set_status(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
     let Some(ws) = menu::space(shell, window, cx) else {
-        struct NoSpace;
-        let text = "Aucun espace visé";
-        return show_toast(Notification::warning(text).id::<NoSpace>(), cx);
+        return no_space(cx);
     };
     if project_conn(shell, cx).is_none() {
         return;
