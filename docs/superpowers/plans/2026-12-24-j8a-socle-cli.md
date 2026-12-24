@@ -135,6 +135,9 @@ J7 n'ajoute aucun champ, seulement des colonnes).
    l'encadré « Contenu non fiable » toujours posé vers un agent en accès complet ou en `bypassPermissions` ; d'un
    agent, il n'atteint que sa propre exécution (`not_in_run` sinon) à la fusion de J10a, qui porte cette règle. J8a
    ne livre pas `agent send`.
+   **Amendement (J10)** : la spec J10 (décision 26, *Coût* : « `agent send` reste ») borne par `not_in_run` le seul
+   courrier `orchestration send`, pas `agent send`. J10a n'ajoute à `agent send` que l'en-tête d'expéditeur ; l'encadré
+   vers un agent en accès complet et le refus `term_send_refused` restent ceux de J8b.
 
 4. **L'app confirme, pas le terminal.** Quand une fenêtre de l'app est ouverte, la CLI ne pose jamais la question dans
    le terminal : elle envoie l'action exacte au démon (`HumanConfirm { action }`, `Request` encodé), qui en calcule
@@ -1188,7 +1191,7 @@ n'est pas posée (sortie 3) ; `nyris term send` dans un terminal qui affiche une
 | Sujet | Plan |
 |---|---|
 | Commandes du §5.5 (`workspace`, `tab`, `window`, `file diff`, `term focus|split|wait`…) sur `select::workspace`, `relay::send`, `consent::*` | J8b |
-| `agent send` : règle 3 du coordinateur (`ConnHandle.peer`, `guard::input_refused`, cadre « Contenu non fiable », `not_in_run` avec J10) | J8b tâche 10 |
+| `agent send` : règle 3 du coordinateur (`ConnHandle.peer`, `guard::input_refused`, cadre « Contenu non fiable » ; en-tête d'expéditeur avec J10a, sans `not_in_run` : Amendement (J10)) | J8b tâche 10 |
 | Terminaux ouverts par `term split`, coéquipiers et travailleurs : marqués par le genre effectif de la tâche 4 | J8b, J10 |
 | Accès complet : `consent::confirm` puis `Confirmations::take` exigé par le démon ; `describe` de `AgentLaunch` | J8b tâche 10 |
 | `describe` des installations (skills, MCP, plugins) | J8c, J8d, J8e |

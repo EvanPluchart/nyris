@@ -120,6 +120,9 @@ Exécution par sous-agents, un implémenteur à la fois : l'ordre **1 → 13 en 
    - *Coût* : un humain qui écrit à ce chat par la CLI ne déclenche pas la relance ; il écrit dans l'app.
 6. **`not_in_run` n'est pas posé ici.** J10a ajoute la portée (`not_in_run`) et l'en-tête d'expéditeur dans
    `agents::message::deliver`, seul passage de tout texte d'agent à agent (règle 4). J8b ne pose aucune amorce.
+   **Amendement (J10)** : la spec J10 (décision 26, *Coût* : « `agent send` reste ») ne borne par `not_in_run` que le
+   courrier `orchestration send`. J10a n'ajoute dans `agents::message::deliver` que l'en-tête d'expéditeur ; `agent
+   send` d'un agent atteint toujours tout agent que J8b lui permet d'atteindre, encadré comme en règle 4.
 7. **Agent en accès complet** = `Db::session_current(terminal).permission_mode` parmi `bypassPermissions`,
    `danger-full-access` et la valeur que `agents/launch.rs` (J6b) range pour `PERMISSION_FULL_ACCESS`, relue dans son
    code. Pour un chat : `Chat.permission` ou `Chat.pending_permission` vaut `PERMISSION_FULL_ACCESS`.
@@ -751,7 +754,7 @@ Test : `#[cfg(test)]` de `message.rs`, `confirm.rs`, `review.rs`, `agent.rs`, `a
         kind: OTHER, workspace_id }, screened: !human)` ;
       - chat : `ChatSend { message_id: uuid v4, mode: QUEUE si when_idle et tour en cours, sinon NOW }`, `gesture`
         faux ;
-      - `at_ms` = heure de l'envoi. J10a ajoute ici `not_in_run` et l'en-tête d'expéditeur (règle 6).
+      - `at_ms` = heure de l'envoi. J10a ajoute ici l'en-tête d'expéditeur, pas `not_in_run` (règle 6, Amendement (J10)).
     - `pub(crate) fn screen(state: &State, conn: &ConnHandle, target: Target, text: &str, untrusted: bool) ->
       Result<(String, bool), v1::Error>` : même garde et même encadré avec `human` faux, appelée par les bras 119 et
       129 pour une connexion non `Desktop`.
@@ -987,7 +990,7 @@ depuis `target/Nyris.app`.
 
 | Sujet | Plan |
 |---|---|
-| `not_in_run` et en-tête d'expéditeur dans `agents::message::deliver` (seul passage d'un texte d'agent à agent, bras 154, et 119/129 non `Desktop`) | J10a |
+| En-tête d'expéditeur dans `agents::message::deliver` (seul passage d'un texte d'agent à agent, bras 154, et 119/129 non `Desktop`) ; `not_in_run` reste au seul `orchestration send` (Amendement (J10)) | J10a |
 | Auteur `agent:chat:<id>` quand l'identité du pair connaîtra les chats | J10a |
 | `agent wait --follow` (flux) | J10 |
 | `nyris claude-teams` : retrait des options de contournement pour un appelant non humain (spec 5 bis) | J10 |
@@ -1009,7 +1012,7 @@ depuis `target/Nyris.app`.
     10 ; marque de `term split` → 5 (test).
   - §5.4 : `--focus` et relais → 2, 5, 6, 7, 10. §5.8 (tronc, `skills get|list`) → 12. §5.16 ligne J8b → 1.
   - §5.17, §5.18 (réponses sous la note) → 9. §6 lignes CLI de J8b → 5, 9, 10, 13.
-  - Hors J8b et nommés : `not_in_run` et `claude-teams` → J10 ; `file open` → J9.
+  - Hors J8b et nommés : `not_in_run` (courrier d'orchestration seulement, Amendement (J10)) et `claude-teams` → J10 ; `file open` → J9.
 - **Types** :
   - `FakeApp`, `run_op`, `select::project` (T2) → T3, T4, T5, T6, T7, T10, T11, T13 ;
   - `TimeoutArg`, `timed_out`, `insert_tab(…, false)` (T5) → T10 ;
