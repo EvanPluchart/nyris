@@ -16,6 +16,7 @@ use nyris_runtime::client::Connection;
 
 use super::details;
 use super::external;
+use super::filters;
 use super::folder;
 use super::form::{self, Form, FormView};
 use super::icon;
@@ -284,6 +285,15 @@ pub(crate) fn actions(el: Div, cx: &mut Context<Shell>) -> Div {
         )
         .on_action(cx.listener(|s, _: &cmd::SleepWorkspace, w, cx| sleep::sleep(s, w, cx)))
         .on_action(cx.listener(|s, _: &cmd::ChangeProjectIcon, w, cx| change_icon(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::EditFilters, w, cx| edit_filters(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::ClearFilters, _, cx| filters::clear(&s.projects, cx)))
+}
+
+/// « Filtrer la barre… » : la barre ouverte, le popover de filtres ouvert, focus dedans.
+fn edit_filters(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    shell.sidebar_open = true;
+    cx.notify();
+    shell.sidebar.update(cx, |v, cx| v.open_filters(window, cx));
 }
 
 /// « Changer l'icône du projet… » : le dialogue du projet visé, dont l'icône est cherchée dans

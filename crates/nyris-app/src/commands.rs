@@ -86,7 +86,9 @@ actions!(
         ShowHiddenWorktrees,
         ToggleExternalWorktrees,
         SleepWorkspace,
-        ChangeProjectIcon
+        ChangeProjectIcon,
+        EditFilters,
+        ClearFilters
     ]
 );
 
@@ -600,6 +602,16 @@ fn organisation_commands() -> Vec<CommandInfo> {
             "Changer l'icône du projet…",
             &["icône", "couleur", "emoji", "lettres", "image", "projet"],
         ),
+        command(
+            Box::new(EditFilters),
+            "Filtrer la barre…",
+            &["filtre", "projets", "veille", "branche", "détachée"],
+        ),
+        command(
+            Box::new(ClearFilters),
+            "Effacer les filtres",
+            &["filtre", "réinitialiser", "tout montrer"],
+        ),
     ]
 }
 
@@ -643,7 +655,7 @@ mod tests {
         // « Afficher les worktrees masqués… », « Afficher ou masquer les worktrees externes du
         // projet », « Mettre l'espace en veille… » et « Changer l'icône du projet… » (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
-        assert_eq!(projets, 45);
+        assert_eq!(projets, 47);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

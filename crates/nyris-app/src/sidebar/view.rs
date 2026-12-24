@@ -18,7 +18,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, Theme, ThemeStyled as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeStyled as _, h_flex, v_flex,
 };
 use nyris_protocol::v1;
 
@@ -36,7 +36,7 @@ use super::options::{self, Opt};
 use super::pending::{self, PendingAction};
 use super::plan::{HeaderKind, Plan, PlanInput, Row, label, plan};
 use super::state::{CardStyle, SidebarState, status_color};
-use super::{external, hex, org};
+use super::{external, filters, hex, org};
 use crate::commands::{AddFolder, AddProject, CloneRepository, CreateRepository};
 use crate::keymap::shortcut_text;
 
@@ -72,6 +72,12 @@ struct OptionsMenu {
     focus: Vec<FocusHandle>,
 }
 
+/// Popover de filtres ouvert : un focus par entrée (`filters::Entry::id`), ajouté quand un projet
+/// apparaît.
+struct FiltersMenu {
+    focus: HashMap<String, FocusHandle>,
+}
+
 /// Renommage en place de l'espace `id` : la ligne 1 de sa carte devient ce champ.
 struct Editing {
     id: String,
@@ -94,6 +100,9 @@ pub struct SidebarView {
     options: Option<OptionsMenu>,
     /// Bouton ⋯, qui reprend le focus quand le popover se ferme au clavier.
     options_button: FocusHandle,
+    filters: Option<FiltersMenu>,
+    /// Bouton de filtre, qui reprend le focus quand son popover se ferme au clavier.
+    filter_button: FocusHandle,
     /// Marque de chaque projet (`icon::marks`), relue quand le modèle change.
     marks: HashMap<String, Mark>,
     /// Images d'icône normalisées une fois par `(id, icon_json)`, hors du fil de l'interface ;
@@ -162,6 +171,8 @@ impl SidebarView {
             editing: None,
             options: None,
             options_button: cx.focus_handle(),
+            filters: None,
+            filter_button: cx.focus_handle(),
             marks: HashMap::new(),
             images: icon::Images::new(),
             normalizing: Default::default(),
@@ -396,6 +407,7 @@ impl SidebarView {
         }
         self.editing = None;
         self.options = None;
+        self.filters = None;
         let plan = self.plan(cx);
         self.select(Some(key.clone()), &plan, cx);
         let focus: Vec<FocusHandle> = items.iter().map(|_| cx.focus_handle()).collect();
@@ -484,6 +496,7 @@ impl SidebarView {
         }
         self.menu = None;
         self.options = None;
+        self.filters = None;
         self.select(Some(key), &plan, cx);
         if self.editing.as_ref().is_some_and(|e| e.id == ws.id) {
             return true;
@@ -541,6 +554,7 @@ impl SidebarView {
     fn open_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.editing = None;
+        self.filters = None;
         let focus: Vec<FocusHandle> = options::all().map(|_| cx.focus_handle()).collect();
         window.focus(&focus[0], cx);
         self.options = Some(OptionsMenu { focus });
@@ -665,6 +679,211 @@ impl SidebarView {
                 .right_0()
                 .child(deferred(place.child(body))),
         )
+    }
+
+    /// Ouvre le popover de filtres, focus sur sa première entrée (bouton de la barre, commande
+    /// « Filtrer la barre… »).
+    pub(crate) fn open_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.editing = None;
+        self.options = None;
+        self.filters = Some(FiltersMenu {
+            focus: HashMap::new(),
+        });
+        if let Some((_, first)) = self.filter_entries(cx).into_iter().next() {
+            window.focus(&first, cx);
+        }
+        cx.notify();
+    }
+
+    /// Ferme le popover ; le bouton reprend le focus s'il était dedans (Échap), pas après un clic
+    /// ailleurs.
+    fn close_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.filters.take()
+            && menu.focus.values().any(|f| f.is_focused(window))
+        {
+            window.focus(&self.filter_button, cx);
+        }
+        cx.notify();
+    }
+
+    /// Entrées du popover ouvert et leur focus, créé pour un projet apparu depuis l'ouverture.
+    fn filter_entries(&mut self, cx: &mut Context<Self>) -> Vec<(filters::Entry, FocusHandle)> {
+        let entries = filters::entries(self.model.read(cx).snapshot());
+        let Some(menu) = self.filters.as_mut() else {
+            return Vec::new();
+        };
+        entries
+            .into_iter()
+            .map(|e| {
+                let focus = menu
+                    .focus
+                    .entry(e.id())
+                    .or_insert_with(|| cx.focus_handle());
+                let focus = focus.clone();
+                (e, focus)
+            })
+            .collect()
+    }
+
+    /// Case cliquée : `filters` réécrit (sauf case grisée) ; le popover reste ouvert.
+    fn pick_filter(&mut self, entry: &filters::Entry, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| {
+            let f = m.state().filters;
+            if !entry.disabled(&f) {
+                m.update_doc(cx, |d| d.set("filters", entry.apply(&f)));
+            }
+        });
+    }
+
+    /// Clavier du popover : comme celui des options, la case grisée sautée.
+    fn filters_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let f = self.model.read(cx).state().filters;
+        let shown: Vec<FocusHandle> = self
+            .filter_entries(cx)
+            .into_iter()
+            .filter(|(e, _)| !e.disabled(&f))
+            .map(|(_, focus)| focus)
+            .collect();
+        let len = shown.len();
+        let at = shown.iter().position(|f| f.is_focused(window));
+        let shift = e.keystroke.modifiers.shift;
+        let to = match e.keystroke.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                return self.close_filters(window, cx);
+            }
+            _ if len == 0 => return,
+            "down" | "tab" if !shift => at.map_or(0, |i| (i + 1) % len),
+            "up" | "tab" => at.map_or(len - 1, |i| (i + len - 1) % len),
+            "home" | "pageup" => 0,
+            "end" | "pagedown" => len - 1,
+            _ => return,
+        };
+        cx.stop_propagation();
+        window.focus(&shown[to], cx);
+        cx.notify();
+    }
+
+    /// Le popover de filtres ouvert, sous son bouton (même forme que celui des options) : les
+    /// projets visibles, puis veille, branche par défaut, HEAD détachée, « Effacer les filtres ».
+    fn filters_el(
+        &mut self,
+        state: &SidebarState,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        self.filters.as_ref()?;
+        let entries = self.filter_entries(cx);
+        let f = &state.filters;
+        let theme = cx.theme();
+        let (muted, border) = (theme.muted_foreground, theme.border);
+        let mut body = v_flex()
+            .id("sidebar-filter-popover")
+            .role(Role::Menu)
+            .aria_label("Filtres")
+            .debug_selector(|| "sidebar-filter-popover".into())
+            // Contexte du menu (C14) : ses touches de liste y sont liées à `NoAction`.
+            .key_context("SidebarMenu")
+            .occlude()
+            .on_key_down(
+                cx.listener(|v, e: &KeyDownEvent, window, cx| v.filters_key(e, window, cx)),
+            )
+            .on_mouse_down_out(cx.listener(|v, _, window, cx| v.close_filters(window, cx)))
+            .popover_style(cx)
+            .p_1()
+            .gap_0p5()
+            .min_w(px(220.))
+            .child(
+                div()
+                    .px_2()
+                    .pt_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child("Projets"),
+            );
+        for (entry, focus) in entries {
+            use filters::Entry;
+            if matches!(entry, Entry::HideSleeping | Entry::Clear) {
+                body = body.child(div().my_0p5().h(px(1.)).bg(border));
+            }
+            let checked = entry.checked(f);
+            let selector = format!("sidebar-filter-{}", entry.id());
+            let label = SharedString::from(entry.label().to_owned());
+            let tick = div().w(px(10.)).child(if checked { "✓" } else { "" });
+            let clear = entry == Entry::Clear;
+            let indent = entry == Entry::ExceptDefault;
+            body = body.child(
+                Button::new(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
+                    .accessibility_label(label.clone())
+                    .when(!clear, |b| b.toggled(checked))
+                    .disabled(entry.disabled(f))
+                    .ghost()
+                    .xsmall()
+                    .w_full()
+                    .justify_start()
+                    .track_focus(&focus)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .when(indent, |r| r.pl_4())
+                            .when(!clear, |r| r.child(tick))
+                            .child(label),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| v.pick_filter(&entry, cx))),
+            );
+        }
+        let place = anchored()
+            .snap_to_window_with_margin(px(8.))
+            .anchor(Anchor::TopRight);
+        Some(
+            div()
+                .absolute()
+                .top_full()
+                .right_0()
+                .child(deferred(place.child(body))),
+        )
+    }
+
+    /// Bouton de filtre de l'en-tête : « Filtres », ou « Filtres (N) » et la pastille du nombre de
+    /// filtres actifs ; son popover dessous.
+    fn filter_button_el(
+        &mut self,
+        state: &SidebarState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popover = self.filters_el(state, cx);
+        let count = filters::active_count(&state.filters);
+        let name: SharedString = match count {
+            0 => "Filtres".into(),
+            n => format!("Filtres ({n})").into(),
+        };
+        let theme = cx.theme();
+        let badge = (count > 0).then(|| {
+            div()
+                .debug_selector(|| "sidebar-filter-count".into())
+                .px_1()
+                .rounded_full()
+                .bg(theme.primary)
+                .text_color(theme.primary_foreground)
+                .text_xs()
+                .child(count.to_string())
+        });
+        div()
+            .relative()
+            .child(
+                Button::new("sidebar-filter")
+                    .debug_selector(|| "sidebar-filter".into())
+                    .ghost()
+                    .xsmall()
+                    .tooltip(name.clone())
+                    .accessibility_label(name)
+                    .track_focus(&self.filter_button)
+                    .child(h_flex().gap_0p5().child("▽").children(badge))
+                    .on_click(cx.listener(|v, _, window, cx| v.open_filters(window, cx))),
+            )
+            .children(popover)
     }
 
     /// Le menu ouvert, sous sa ligne (même forme que celui du terminal).
@@ -1198,6 +1417,7 @@ impl Render for SidebarView {
             focused && window.is_window_active() && window.last_input_was_keyboard();
         let menu = self.menu_el(&plan, cx);
         let options = self.options_el(&state, cx);
+        let filter = self.filter_button_el(&state, cx);
         let invite = super::setup_invite::card(self.model.read(cx), cx);
         let theme = cx.theme();
         // Largeur : celle du panneau de la coquille, que sa poignée règle.
@@ -1225,6 +1445,7 @@ impl Render for SidebarView {
                                     }),
                             ),
                         )
+                        .child(filter)
                         .child(
                             div()
                                 .relative()
@@ -2661,6 +2882,156 @@ mod tests {
         assert_eq!(s.selected().as_deref(), Some("out"), "liste immobile");
         assert!(s.activated.borrow().is_empty());
         assert!(s.collapsed().is_empty());
+    }
+
+    fn open_filters(s: &mut S) {
+        let b =
+            s.cx.debug_bounds("sidebar-filter")
+                .expect("bouton de filtre");
+        s.cx.simulate_click(b.center(), Modifiers::none());
+        s.frame();
+        assert!(s.cx.debug_bounds("sidebar-filter-popover").is_some());
+    }
+
+    fn filter(s: &mut S, id: &str) {
+        let b = s.cx.debug_bounds(format!("sidebar-filter-{id}").leak());
+        let b = b.unwrap_or_else(|| panic!("{id} absente"));
+        s.cx.simulate_click(b.center(), Modifiers::none());
+        s.frame();
+    }
+
+    fn filters_of(s: &mut S) -> Filters {
+        s.model.read_with(s.cx, |m, _| m.state().filters)
+    }
+
+    /// Entrée focalisée du popover de filtres.
+    fn filter_at(s: &mut S) -> Option<String> {
+        let view = s.view.clone();
+        s.cx.update(|window, cx| {
+            let menu = view.read(cx).filters.as_ref()?;
+            let (id, _) = menu.focus.iter().find(|(_, f)| f.is_focused(window))?;
+            Some(id.clone())
+        })
+    }
+
+    /// Projets (un) et HEAD détachée : « Filtres (2) » et sa pastille ; sans filtre, « Filtres ».
+    #[gpui::test]
+    fn filter_button_shows_count(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_accessibility_activation();
+        s.frame();
+        assert_eq!(s.aria("sidebar-filter")["label"], "Filtres");
+        assert!(s.cx.debug_bounds("sidebar-filter-count").is_none());
+        s.update_doc(|d| {
+            let f = serde_json::json!({"projects": ["p-api", "p-orca"], "hideDetached": true});
+            d.set("filters", Some(f))
+        });
+        assert_eq!(s.aria("sidebar-filter")["label"], "Filtres (2)");
+        assert!(s.cx.debug_bounds("sidebar-filter-count").is_some());
+    }
+
+    /// Case `p-api` : `filters.projects == ["p-api"]`, le popover reste ouvert ; une case par projet
+    /// visible (`p-old` masqué n'en a pas).
+    #[gpui::test]
+    fn project_checkbox_writes_doc(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        open_filters(&mut s);
+        assert!(s.cx.debug_bounds("sidebar-filter-project-p-orca").is_some());
+        assert!(s.cx.debug_bounds("sidebar-filter-project-p-old").is_none());
+        filter(&mut s, "project-p-api");
+        assert_eq!(filters_of(&mut s).projects, vec!["p-api".to_owned()]);
+        assert!(s.cx.debug_bounds("sidebar-filter-popover").is_some());
+        assert!(s.bounds("ws:api").is_some());
+        assert!(s.bounds("ws:lab").is_none(), "projet filtré");
+    }
+
+    /// « Sauf la branche par défaut » grisée tant que la veille n'est pas masquée : un clic n'y
+    /// change rien ; après « Masquer les espaces en veille », il la décoche.
+    #[gpui::test]
+    fn except_default_disabled_without_sleeping(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        open_filters(&mut s);
+        filter(&mut s, "except-default");
+        assert!(filters_of(&mut s).except_default_branch);
+        assert!(
+            !s.model
+                .read_with(s.cx, |m, _| m.doc().raw.contains_key("filters"))
+        );
+        filter(&mut s, "hide-sleeping");
+        assert!(filters_of(&mut s).hide_sleeping);
+        assert!(s.bounds("ws:lab").is_some(), "branche par défaut gardée");
+        assert!(s.bounds("ws:Zeta").is_none(), "en veille");
+        filter(&mut s, "except-default");
+        assert!(!filters_of(&mut s).except_default_branch);
+        assert!(s.bounds("ws:lab").is_none(), "branche par défaut en veille");
+    }
+
+    /// « Effacer les filtres » : la clé retirée, tous à leur défaut, compte à zéro.
+    #[gpui::test]
+    fn clear_filters_resets_all(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        open_filters(&mut s);
+        for id in ["project-p-api", "hide-sleeping", "except-default"] {
+            filter(&mut s, id);
+        }
+        filter(&mut s, "hide-default");
+        filter(&mut s, "hide-detached");
+        assert_eq!(filters::active_count(&filters_of(&mut s)), 4);
+        filter(&mut s, "clear");
+        assert_eq!(filters_of(&mut s), Filters::default());
+        assert!(
+            !s.model
+                .read_with(s.cx, |m, _| m.doc().raw.contains_key("filters"))
+        );
+        assert!(s.cx.debug_bounds("sidebar-filter-count").is_none());
+    }
+
+    /// Vert dès l'écriture (C4, règle de J3b) : l'espace affiché, une HEAD détachée, reste peint
+    /// sous « Masquer les HEAD détachées ».
+    #[gpui::test]
+    fn active_space_survives_new_filters(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.model.update(s.cx, |m, cx| m.set_active("w10", cx));
+        s.frame();
+        open_filters(&mut s);
+        filter(&mut s, "hide-detached");
+        assert!(filters_of(&mut s).hide_detached);
+        assert!(s.bounds("ws:w10").is_some());
+    }
+
+    /// Au clavier : Entrée sur le bouton ouvre, focus sur la première case ; ↓/↑ sautent la case
+    /// grisée ; Espace coche une fois ; Échap ferme et rend le focus au bouton.
+    #[gpui::test]
+    fn filters_keyboard(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let view = s.view.clone();
+        s.cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&view.read(cx).filter_button.clone(), cx)
+        });
+        s.frame();
+        press(&mut s, "enter");
+        assert_eq!(filter_at(&mut s).as_deref(), Some("project-p-orca"));
+        s.keys("end");
+        assert_eq!(filter_at(&mut s).as_deref(), Some("clear"));
+        s.keys("up up up");
+        assert_eq!(
+            filter_at(&mut s).as_deref(),
+            Some("hide-sleeping"),
+            "grisée sautée"
+        );
+        press(&mut s, "space");
+        assert!(filters_of(&mut s).hide_sleeping, "Espace coche une fois");
+        s.keys("down");
+        assert_eq!(filter_at(&mut s).as_deref(), Some("except-default"));
+        s.keys("escape");
+        assert!(s.cx.debug_bounds("sidebar-filter-popover").is_none());
+        s.cx.update(|window, cx| {
+            assert!(
+                view.read(cx).filter_button.is_focused(window),
+                "focus rendu"
+            );
+        });
     }
 
     /// Projet masqué : ses espaces partent, même l'espace affiché.

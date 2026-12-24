@@ -15,6 +15,7 @@ pub mod delete;
 pub mod details;
 pub mod empty;
 pub mod external;
+pub mod filters;
 pub mod folder;
 pub mod form;
 pub mod icon;

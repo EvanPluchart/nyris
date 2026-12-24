@@ -11,7 +11,6 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 
 use super::model::{ProjectsModel, ProjectsStatus};
 use super::plan::Empty;
-use super::state::Filters;
 use crate::commands::{AddProject, ImportFromOrca};
 
 /// Message à montrer sous les lignes ; `None` : rien. Sans instantané, seul l'état de la connexion
@@ -52,11 +51,7 @@ pub fn empty_state(
                                 .accessibility_label("Effacer les filtres")
                                 .outline()
                                 .xsmall()
-                                .on_click(move |_, _, cx| {
-                                    model.update(cx, |m, cx| {
-                                        m.update_doc(cx, |d| d.set::<Filters>("filters", None))
-                                    })
-                                }),
+                                .on_click(move |_, _, cx| super::filters::clear(&model, cx)),
                         ),
                 )
             })
