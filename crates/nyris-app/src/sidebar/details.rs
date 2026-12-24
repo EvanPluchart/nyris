@@ -32,27 +32,32 @@ fn openable(link: &str) -> bool {
     link.starts_with("http://") || link.starts_with("https://")
 }
 
-/// Ce que « Enregistrer » envoie : les seuls champs changés. Nom vide : le nom redevient
-/// automatique ; la note perd ses espaces de fin.
+/// Ce que « Enregistrer » envoie : les seuls champs changés ; rien de changé, rien. Nom vide : le
+/// nom redevient automatique ; la note perd ses espaces de fin.
 pub(crate) fn request(
     ws: &v1::Workspace,
     name: &str,
     note: &str,
     links: &str,
-) -> v1::WorkspaceUpdate {
+) -> Option<v1::WorkspaceUpdate> {
     let name = name.trim();
     // Nom inchangé : rien, sauf un vide resté épinglé. Un nom non épinglé (import d'Orca) le reste.
     let named = name != ws.display_name.trim() || (name.is_empty() && ws.display_name_pinned);
     let note = note.trim_end();
     let links = parse_links(links);
-    v1::WorkspaceUpdate {
+    let update = v1::WorkspaceUpdate {
         workspace_id: ws.id.clone(),
         display_name: named.then(|| name.to_owned()),
         display_name_pinned: named.then_some(!name.is_empty()),
         comment: (note != ws.comment.trim_end()).then(|| note.to_owned()),
         links: (links != ws.links).then_some(v1::StringList { items: links }),
         ..Default::default()
-    }
+    };
+    let unchanged = v1::WorkspaceUpdate {
+        workspace_id: ws.id.clone(),
+        ..Default::default()
+    };
+    (update != unchanged).then_some(update)
 }
 
 /// Le dialogue de l'espace `ws`.
@@ -104,7 +109,7 @@ impl Details {
         };
         let note = area(ws.comment.clone(), cx);
         let links = area(ws.links.join("\n"), cx);
-        // ⌘Entrée / ctrl-Entrée enregistre de chaque champ ; Entrée seule fait une ligne.
+        // ⌘Entrée / ctrl-Entrée enregistre de chaque champ ; Entrée seule fait une ligne (note, liens).
         let on = |e: &InputEvent, v: &mut Self, window: &mut Window, cx: &mut Context<Self>| match e
         {
             InputEvent::PressEnter {
@@ -116,8 +121,12 @@ impl Details {
             }
             _ => {}
         };
+        // Champ d'une ligne : Entrée seule y enregistre aussi.
         let subs = [
-            cx.subscribe_in(&name, window, move |v, _, e, w, cx| on(e, v, w, cx)),
+            cx.subscribe_in(&name, window, move |v, _, e, w, cx| match e {
+                InputEvent::PressEnter { .. } => v.submit(w, cx),
+                e => on(e, v, w, cx),
+            }),
             cx.subscribe_in(&note, window, move |v, _, e, w, cx| on(e, v, w, cx)),
             cx.subscribe_in(&links, window, move |v, _, e, w, cx| on(e, v, w, cx)),
         ];
@@ -149,6 +158,9 @@ impl FormView for Details {
             &self.note.read(cx).value(),
             &self.links.read(cx).value(),
         );
+        let Some(req) = req else {
+            return self.form.close(window, cx);
+        };
         let conn = self.conn.clone();
         let sent = async move {
             conn.workspace_update(req)
@@ -205,6 +217,7 @@ impl Render for Details {
                     .child(
                         Button::new(("details-open", i))
                             .label("Ouvrir")
+                            .accessibility_label(format!("Ouvrir {url}"))
                             .ghost()
                             .debug_selector(move || format!("details-open-{i}"))
                             .on_click(move |_, _, cx| cx.open_url(&url)),
@@ -276,17 +289,17 @@ mod tests {
 
     #[test]
     fn empty_name_returns_to_auto() {
-        let req = request(&ws(), "  ", "note", "https://a.test");
+        let req = request(&ws(), "  ", "note", "https://a.test").unwrap();
         assert_eq!(req.display_name.as_deref(), Some(""));
         assert_eq!(req.display_name_pinned, Some(false));
-        let req = request(&ws(), " 🚀 tâche ", "note", "https://a.test");
+        let req = request(&ws(), " 🚀 tâche ", "note", "https://a.test").unwrap();
         assert_eq!(req.display_name.as_deref(), Some("🚀 tâche"));
         assert_eq!(req.display_name_pinned, Some(true));
     }
 
     #[test]
     fn unchanged_fields_not_sent() {
-        let req = request(&ws(), "Ancien", "autre note\n\n", " https://a.test \n");
+        let req = request(&ws(), "Ancien", "autre note\n\n", " https://a.test \n").unwrap();
         assert_eq!(req.workspace_id, "w1");
         assert_eq!(req.display_name, None);
         assert_eq!(req.display_name_pinned, None);
@@ -294,7 +307,7 @@ mod tests {
         assert_eq!(req.links, None);
         assert_eq!(req.status, None);
         // Note aux espaces de fin près, et liens tous effacés : envoyés vides, pas omis.
-        let req = request(&ws(), "Ancien", "note \n", "");
+        let req = request(&ws(), "Ancien", "note \n", "").unwrap();
         assert_eq!(req.comment, None);
         assert_eq!(req.links, Some(v1::StringList { items: vec![] }));
         // Nom importé non épinglé, seule la note change : il n'est pas épinglé en passant.
@@ -302,8 +315,17 @@ mod tests {
             display_name_pinned: false,
             ..ws()
         };
-        let req = request(&unpinned, "Ancien", "autre", "https://a.test");
+        let req = request(&unpinned, "Ancien", "autre", "https://a.test").unwrap();
         assert_eq!((req.display_name, req.display_name_pinned), (None, None));
+    }
+
+    /// Rien de changé (aux espaces près) : aucune requête.
+    #[test]
+    fn nothing_changed_sends_nothing() {
+        assert_eq!(
+            request(&ws(), " Ancien ", "note \n", "https://a.test\n"),
+            None
+        );
     }
 }
 
@@ -356,6 +378,7 @@ mod daemon_tests {
             h.cx.debug_bounds("details-open-1").is_none(),
             "PROJ-42 ne s'ouvre pas"
         );
+        assert_eq!(open_label(h.cx), "Ouvrir https://example.com/pr/1");
         let save = if cfg!(target_os = "macos") {
             "cmd-enter"
         } else {
@@ -381,6 +404,69 @@ mod daemon_tests {
         assert!(std::path::Path::new(&after.path).is_dir());
         wait(&mut h, "dialogue fermé", |h| {
             h.cx.debug_bounds("details-submit").is_none()
+        });
+    }
+
+    /// Nom accessible du premier « Ouvrir ».
+    fn open_label(cx: &mut gpui::VisualTestContext) -> String {
+        fn find(v: &serde_json::Value) -> Option<&serde_json::Value> {
+            if v["element_id"]
+                .as_str()
+                .is_some_and(|id| id.contains("details-open"))
+            {
+                return Some(v);
+            }
+            match v {
+                serde_json::Value::Array(a) => a.iter().find_map(find),
+                serde_json::Value::Object(o) => o.values().find_map(find),
+                _ => None,
+            }
+        }
+        cx.simulate_accessibility_activation();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let open = find(&tree).expect("bouton « Ouvrir »");
+        open["aria"]["label"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Entrée dans « Nom affiché » : rien de changé, le dialogue se ferme sans requête ; un nom
+    /// tapé, il l'enregistre.
+    #[gpui::test]
+    fn enter_in_name_saves(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, _shell, _, root)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let conn = h.conn.clone();
+        let stored = move |h: &mut crate::test_support::Harness| {
+            let conn = conn.clone();
+            let snap = h.block(async move { conn.project_list().await }).unwrap();
+            snap.workspaces.into_iter().find(|w| w.id == root).unwrap()
+        };
+        for typed in ["", "Nommé"] {
+            tests::OPEN.with(|c| c.borrow_mut().take());
+            h.cx.dispatch_action(EditWorkspaceDetails);
+            wait(&mut h, "dialogue", |_| {
+                tests::OPEN.with(|c| c.borrow().is_some())
+            });
+            frame(h.cx);
+            if !typed.is_empty() {
+                h.cx.simulate_input(typed);
+            }
+            h.cx.simulate_keystrokes("enter");
+            wait(&mut h, "dialogue fermé", |h| {
+                h.cx.debug_bounds("details-submit").is_none()
+            });
+        }
+        wait(&mut h, "nom enregistré", |h| {
+            stored(h).display_name == "Nommé"
         });
     }
 }

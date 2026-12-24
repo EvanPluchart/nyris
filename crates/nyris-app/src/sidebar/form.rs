@@ -41,6 +41,14 @@ impl Form {
         self.busy || self.closed
     }
 
+    /// Ferme le dialogue sans rien envoyer (rien n'a changé).
+    pub(crate) fn close(&mut self, window: &mut Window, cx: &mut App) {
+        self.closed = true;
+        if let Some(id) = self.dialog {
+            window.close_dialog_by_id(id, cx);
+        }
+    }
+
     /// Refus, en rouge.
     pub(crate) fn error_el(&self, id: &'static str, cx: &App) -> Option<impl IntoElement + use<>> {
         let error = self.error.clone()?;
