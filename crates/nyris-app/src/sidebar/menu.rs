@@ -375,10 +375,15 @@ pub fn hide_project(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>)
         return;
     };
     let (req, id) = (conn.clone(), p.id.clone());
+    let model = shell.projects.clone();
     request(
         cx,
         async move { req.project_update(hidden(id, true)).await },
         move |cx| {
+            // Masqué, il quitte le filtre : remontré plus tard, il ne le réduit pas en silence.
+            model.update(cx, |m, cx| {
+                m.update_doc(cx, |d| super::filters::forget(d, &p.id))
+            });
             struct Hidden;
             let toast =
                 Notification::info("Projet masqué")

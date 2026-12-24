@@ -166,6 +166,7 @@ impl SidebarView {
             {
                 v.editing = None;
             }
+            v.prune_filters(window, cx);
             v.last = new;
             cx.notify();
         });
@@ -816,6 +817,27 @@ impl SidebarView {
                 (e, focus)
             })
             .collect()
+    }
+
+    /// Popover ouvert : la poignée d'une case partie (projet masqué, retiré) est oubliée ; si elle
+    /// avait le focus, la première entrée le prend (le clavier reste au popover).
+    fn prune_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: std::collections::HashSet<String> =
+            filters::entries(self.model.read(cx).snapshot())
+                .iter()
+                .map(filters::Entry::id)
+                .collect();
+        let Some(menu) = self.filters.as_mut() else {
+            return;
+        };
+        let lost = menu
+            .focus
+            .iter()
+            .any(|(id, f)| !ids.contains(id) && f.is_focused(window));
+        menu.focus.retain(|id, _| ids.contains(id));
+        if lost && let Some((_, first)) = self.filter_entries(cx).into_iter().next() {
+            window.focus(&first, cx);
+        }
     }
 
     /// Case cliquée : `filters` réécrit (sauf case grisée) ; le popover reste ouvert.
@@ -3388,6 +3410,36 @@ mod tests {
         });
     }
 
+    /// La case focalisée disparaît (projet retiré) popover ouvert : la première entrée reprend le
+    /// focus, le clavier y marche encore ; la poignée de la case partie est oubliée.
+    #[gpui::test]
+    fn filter_focus_survives_vanished_project(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let view = s.view.clone();
+        s.cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&view.read(cx).filter_button.clone(), cx)
+        });
+        s.frame();
+        press(&mut s, "enter");
+        assert_eq!(filter_at(&mut s).as_deref(), Some("project-p-api"));
+        let mut snap = fixture();
+        snap.projects.retain(|p| p.id != "p-api");
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
+        s.frame();
+        let first = filter_at(&mut s).expect("focus perdu");
+        assert_ne!(first, "project-p-api");
+        assert!(s.view.read_with(s.cx, |v, _| {
+            !v.filters
+                .as_ref()
+                .unwrap()
+                .focus
+                .contains_key("project-p-api")
+        }));
+        s.keys("down");
+        assert_ne!(filter_at(&mut s), Some(first), "le clavier suit");
+    }
+
     /// Projet masqué : ses espaces partent, même l'espace affiché.
     #[gpui::test]
     fn hidden_project_hides_active_space(cx: &mut TestAppContext) {
@@ -3996,13 +4048,30 @@ pub(super) mod daemon_tests {
         });
     }
 
-    /// « Masquer le projet » : `hidden_at` posé ; « Annuler » du toast : effacé.
+    /// « Masquer le projet » : `hidden_at` posé, le projet retiré du filtre (remontré, il ne le
+    /// réduit plus) ; « Annuler » du toast : effacé.
     #[gpui::test]
     fn hide_then_undo(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let Some((mut h, shell, id, _)) = with_repo(cx, dir.path()) else {
             return;
         };
+        let model = shell.read_with(h.cx, |s, _| s.projects.clone());
+        let filtered =
+            |h: &mut Harness| model.read_with(h.cx, |m, _| m.doc().resolve().filters.projects);
+        let only = vec![id.clone()];
+        h.cx.update(|_, cx| {
+            model.update(cx, |m, cx| {
+                m.update_doc(cx, |d| {
+                    let f = crate::sidebar::state::Filters {
+                        projects: only.clone(),
+                        ..Default::default()
+                    };
+                    d.set("filters", Some(f));
+                })
+            })
+        });
+        assert_eq!(filtered(&mut h), only);
         h.cx.dispatch_action(HideProject);
         wait(&mut h, "projet masqué", |h| {
             project(h, &shell, &id).is_some_and(|p| p.hidden_at.is_some())
@@ -4022,6 +4091,7 @@ pub(super) mod daemon_tests {
         wait(&mut h, "projet remontré", |h| {
             project(h, &shell, &id).is_some_and(|p| p.hidden_at.is_none())
         });
+        assert!(filtered(&mut h).is_empty(), "filtre ravivé");
     }
 
     /// « Retirer le projet… », confirmé : projet absent, terminal de sa racine fermé, dossier

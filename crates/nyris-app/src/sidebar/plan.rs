@@ -1260,6 +1260,27 @@ mod tests {
         assert_eq!(depth(&p, "w2"), depth(&p, "orca"));
     }
 
+    /// Filtre de projets fait seulement d'identifiants partis : aucun filtre, tout est montré, pas
+    /// d'état vide « filtré ».
+    #[test]
+    fn stale_only_project_filter_shows_everything() {
+        let snap = fixture();
+        let at = |s: &SidebarState| {
+            plan(&PlanInput {
+                snapshot: &snap,
+                state: s,
+                active: "feat-a",
+                main_terminals: 1,
+            })
+        };
+        let mut s = state();
+        let all = at(&s);
+        s.filters.projects = vec!["p-gone".into()];
+        let stale = at(&s);
+        assert_eq!(stale.rows, all.rows);
+        assert_eq!(stale.empty, None);
+    }
+
     /// Des espaces filtrés existent sous des en-têtes repliés : pas d'état vide « filtré ».
     #[test]
     fn collapsed_matches_are_not_filtered_empty() {

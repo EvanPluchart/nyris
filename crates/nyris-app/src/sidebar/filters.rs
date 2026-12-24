@@ -6,7 +6,7 @@ use gpui::{App, Entity};
 use nyris_protocol::v1;
 
 use super::model::ProjectsModel;
-use super::state::Filters;
+use super::state::{Filters, SidebarDoc};
 use super::text_order::compare_text;
 
 /// Filtres en vigueur : la liste de projets réduite à ceux encore montrés (ni oubliés ni masqués).
@@ -35,6 +35,15 @@ pub(crate) fn active_count(f: &Filters) -> usize {
     .into_iter()
     .filter(|on| *on)
     .count()
+}
+
+/// Projet `id` retiré de la liste de projets du filtre ; absent : rien.
+pub(crate) fn forget(doc: &mut SidebarDoc, id: &str) {
+    let mut f = doc.resolve().filters;
+    if f.projects.iter().any(|p| p == id) {
+        f.projects.retain(|p| p != id);
+        doc.set("filters", Some(f));
+    }
 }
 
 /// « Effacer les filtres » : la clé retirée, tous à leur défaut.
