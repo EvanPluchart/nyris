@@ -603,3 +603,7 @@ Chaque décision porte son coût si elle est fausse.
 - §5.8, empreinte de confiance : l'indice des `defaultTabs` part de 1 (`# defaultTabs[i+1]`), comme le calcule Orca (`orca-hook-setup-config.ts:18`). Sans cela, les confiances importées d'Orca ne seraient plus valides.
 - §5.7, normalisation NFC : elle est faite avec `icu_normalizer`, déjà présent dans `Cargo.lock`.
 - §5.3, récupération de la base : pas de délai, et elle peut être annulée. En cas d'échec, un avertissement s'affiche et la création continue.
+
+## Errata (revue finale de J3c, 2026-12-24)
+
+- §5.7 Supprimer, étape 3 : les terminaux de l'espace sont fermés *avant* le script d'archive, et non après. Pendant que l'archive tourne, plus rien d'autre ne change le worktree, et la HEAD relue ensuite (branche à garder, commits à sauver) est bien la sienne. Les terminaux sont fermés une seconde fois avant `git worktree remove`, puis une dernière fois avec les lignes oubliées. *Coût* : une archive en échec ou annulée a déjà fermé les shells de l'utilisateur (agents, serveurs de dev) alors que rien n'est supprimé.
