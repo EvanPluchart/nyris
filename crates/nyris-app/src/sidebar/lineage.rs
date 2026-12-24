@@ -152,8 +152,9 @@ fn under(c: &v1::Workspace, ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> b
     true
 }
 
-/// Parents possibles de `ws` : espaces du même projet, ni lui, ni ses descendants, ni disparus ;
-/// le parent actuel coché.
+/// Parents possibles de `ws` : espaces du même projet, ni lui, ni ses descendants, ni disparus, ni
+/// worktrees externes masqués (absents de la section, le lien ne se verrait pas) ; le parent
+/// actuel coché.
 pub(crate) fn candidates(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> Vec<PickItem> {
     if ws.project_id.is_empty() {
         return Vec::new();
@@ -163,6 +164,7 @@ pub(crate) fn candidates(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> Vec<
         .workspaces
         .iter()
         .filter(|c| c.project_id == ws.project_id && c.gone_at.is_none() && !under(c, ws, snap))
+        .filter(|c| c.visibility() != v1::WorkspaceVisibility::HiddenExternal)
         .map(|c| PickItem {
             id: c.id.clone(),
             label: label(c),
@@ -243,7 +245,8 @@ mod tests {
         assert_eq!(parent_of(&snap, "w2").as_deref(), Some("w10"));
     }
 
-    /// Ni lui, ni ses descendants (chaîne brute), ni disparus, ni d'un autre projet ; parent coché.
+    /// Ni lui, ni ses descendants (chaîne brute), ni disparus, ni d'un autre projet, ni worktree
+    /// externe masqué ; parent coché.
     #[test]
     fn candidates_skip_self_descendants_and_gone() {
         let snap = linked(&[("w10", "w2"), ("Zeta", "w10")]);
@@ -257,7 +260,6 @@ mod tests {
         assert_eq!(
             ids("w2"),
             [
-                s("ext-hidden", false),
                 s("feat-a", false),
                 s("feat-b", false),
                 s("orca", false),
@@ -267,7 +269,6 @@ mod tests {
         assert_eq!(
             ids("Zeta"),
             [
-                s("ext-hidden", false),
                 s("feat-a", false),
                 s("feat-b", false),
                 s("orca", false),
