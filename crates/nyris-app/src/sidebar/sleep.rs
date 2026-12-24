@@ -3,6 +3,9 @@
 //! réveille comme tout espace sans terminal vivant : un shell neuf (comme Orca). Côté app seulement :
 //! le démon n'a rien de neuf.
 
+use std::io;
+use std::time::Duration;
+
 use gpui::{App, Context, Entity, Window};
 use gpui_kit::component::notification::Notification;
 use nyris_protocol::v1;
@@ -13,6 +16,9 @@ use super::plan::label;
 use super::{call, error_text, project_conn};
 use crate::menus::show_toast;
 use crate::shell::Shell;
+
+/// Attente d'un kill : le démon n'en borne pas la requête (seul le retrait d'un espace le fait).
+const KILL_WAIT: Duration = Duration::from_secs(10);
 
 /// L'espace `ws` peut-il être mis en veille, `shown` étant l'espace affiché ? Le refus est le texte
 /// du toast.
@@ -49,7 +55,7 @@ fn allowed(model: &Entity<ProjectsModel>, id: &str, cx: &mut App) -> bool {
 }
 
 /// « Mettre l'espace en veille… » : l'espace visé ; refusé (`can_sleep`), un toast ; sinon, après
-/// confirmation (et `can_sleep` revu), ses terminaux relus au démon et tués un par un, sortis
+/// confirmation (et `can_sleep` revu), ses terminaux relus au démon et tués ensemble, sortis
 /// compris (aucun panneau mort ne revient) ; un refus n'arrête pas les autres, un seul toast le dit.
 pub(crate) fn sleep(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
     let Some(ws) = menu::space(shell, window, cx) else {
@@ -77,14 +83,20 @@ pub(crate) fn sleep(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>)
             }
             let (conn, id) = (conn.clone(), ws.id.clone());
             let killed = call(cx, async move {
-                let mut refused = None;
                 let list = conn.terminal_list().await?;
-                for t in list.into_iter().filter(|t| t.workspace_id == id) {
-                    if let Err(e) = conn.terminal_kill(&t.terminal_id).await {
-                        refused.get_or_insert(e);
+                let ids = list.into_iter().filter(|t| t.workspace_id == id);
+                let ids = ids.map(|t| t.terminal_id).collect();
+                Ok(kill_all(ids, move |t| {
+                    let conn = conn.clone();
+                    async move {
+                        let kill = tokio::time::timeout(KILL_WAIT, conn.terminal_kill(&t)).await;
+                        kill.unwrap_or_else(|_| {
+                            let text = "le terminal ne répond pas";
+                            Err(io::Error::new(io::ErrorKind::TimedOut, text).into())
+                        })
                     }
-                }
-                Ok(refused)
+                })
+                .await)
             });
             cx.spawn(async move |cx| {
                 let e = match killed.await {
@@ -100,6 +112,24 @@ pub(crate) fn sleep(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>)
     );
 }
 
+/// `kill` sur chaque terminal, tous en même temps (sur Tokio) : un pty-host bloqué ne retarde pas
+/// les autres. Attend la fin de tous (chacun borné par `KILL_WAIT` à l'appel) ; rend le premier
+/// refus.
+async fn kill_all<E, F>(ids: Vec<String>, kill: impl Fn(String) -> F) -> Option<E>
+where
+    F: Future<Output = Result<(), E>> + Send + 'static,
+    E: Send + 'static,
+{
+    let mut kills: tokio::task::JoinSet<_> = ids.into_iter().map(kill).collect();
+    let mut refused = None;
+    while let Some(done) = kills.join_next().await {
+        if let Ok(Err(e)) = done {
+            refused.get_or_insert(e);
+        }
+    }
+    refused
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +138,31 @@ mod tests {
 
     fn space(snap: &v1::ProjectSnapshot, id: &str) -> v1::Workspace {
         snap.workspaces.iter().find(|w| w.id == id).unwrap().clone()
+    }
+
+    /// `a` ne finit qu'une fois `b` tué : en série, jamais ; en même temps, tout de suite. Le refus de
+    /// `b` est rendu.
+    #[tokio::test]
+    async fn kills_run_concurrently() {
+        let b_done = std::sync::Arc::new(tokio::sync::Notify::new());
+        let kill = move |id: String| {
+            let b_done = b_done.clone();
+            async move {
+                if id == "a" {
+                    b_done.notified().await;
+                    Ok(())
+                } else {
+                    b_done.notify_one();
+                    Err(id)
+                }
+            }
+        };
+        let ids = vec!["a".to_string(), "b".to_string()];
+        let all = tokio::time::timeout(std::time::Duration::from_secs(10), kill_all(ids, kill));
+        assert_eq!(
+            all.await.expect("un kill bloqué retarde les autres"),
+            Some("b".into())
+        );
     }
 
     #[test]
