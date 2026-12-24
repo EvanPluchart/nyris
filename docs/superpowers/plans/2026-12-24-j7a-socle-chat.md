@@ -956,7 +956,9 @@ Repris de la spec, mot pour mot pour ce qui touche J7a.
       - `result` → `turn.working` faux ;
       - `ChatInterrupt` pendant un tour → `control_request` `interrupt` reçu ;
     - `chat_survives_app_close` : client lâché pendant un tour ; un second client avec `after_seq` reçoit la suite ;
-    - `chat_children_env` : aucune `NYRIS_*` dans l'environnement du faux, vu par `env > $FAKE_DIR/env` ;
+    - `chat_children_env` (**Amendement (spec J10)**) : dans l'environnement du faux (`env > $FAKE_DIR/env`), les seules
+      `NYRIS_*` sont `NYRIS_CLI` (J8), `NYRIS_CHAT_ID` et `NYRIS_AGENT_TOKEN` (J10a) ; `NYRIS_TERMINAL_ID`,
+      `NYRIS_WORKSPACE_ID` et les autres en sont absentes ; tant que J10a n'est pas livré, seule `NYRIS_CLI` y figure ;
     - `chat_unconfirmed_send_restored` : démon tué entre l'envoi et le rejeu (le faux ne rejoue pas) ; au redémarrage,
       la ligne absente de la transcription devient brouillon (`Chat.draft`) et rien n'est renvoyé ; une seconde ligne
       présente dans la transcription est effacée ;

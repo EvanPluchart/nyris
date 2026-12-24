@@ -220,7 +220,9 @@ accordée, envoi de surveillance, erreur) sont gardés en base sans contenu (§5
 - **Lancement** : environnement de connexion du démon (J2, `login_env.rs`) **sans les variables `NYRIS_*`** (J6 §5.3 :
   les hooks de Nyris restent muets dans un chat, l'état vient du flux), plus `CLAUDE_CONFIG_DIR` ou `CODEX_HOME` du
   compte (J6d) ; dossier = celui de l'espace ; stdin, stdout tubés ; stderr gardé dans un anneau de 64 Kio pour les
-  erreurs (§5.13).
+  erreurs (§5.13). **Amendement (spec J10)** : trois `NYRIS_*` passent quand même : `NYRIS_CLI` (J8), `NYRIS_CHAT_ID`
+  et `NYRIS_AGENT_TOKEN` (J10a, jeton propre au chat, seul son SHA-256 en base, `chats.agent_token_hash`) ; aucune ne
+  désigne un terminal, et `nyris hook` ignore un appel sans `NYRIS_TERMINAL_ID`, donc la règle garde son but.
 - **Arrêt** : fermer stdin (Claude, Codex et les agents ACP sortent sur fin d'entrée), attendre 3 s, puis SIGTERM au
   groupe, puis SIGKILL après 3 s.
 - **Orphelins.** Décision : **le démon note le pid et l'heure de démarrage de chaque processus de chat** (`chats.pid`,
@@ -882,7 +884,8 @@ section « Chat » de la fenêtre de réglages. Thèmes clair et sombre recalcul
     la transcription est effacé de la file, un message absent redevient un brouillon, aucun n'est renvoyé ;
   - `chat_interrupt_answers_cards` : interruption avec une carte ouverte → réponse `deny` / `cancel` / `cancelled`
     envoyée avant l'interruption ;
-  - `chat_children_env` : aucun `NYRIS_*` dans l'environnement du processus ;
+  - `chat_children_env` : aucun `NYRIS_*` dans l'environnement du processus, hormis `NYRIS_CLI`, `NYRIS_CHAT_ID` et
+    `NYRIS_AGENT_TOKEN` (**Amendement (spec J10)**) ;
   - `chat_idle_stop` : processus arrêté après le délai, relancé au message suivant ;
   - `chat_switch_terminal` : terminal d'un faux Claude au repos → `switched` noté, Ctrl-U puis `/exit` tapés, session
     non close, chat relancé ; retour vers le terminal avec la commande de reprise ; faux agent qui ne sort pas → bascule
