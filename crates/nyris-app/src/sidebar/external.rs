@@ -23,8 +23,9 @@ pub(crate) fn key(project_id: &str) -> String {
     format!("external:{project_id}")
 }
 
+/// Worktree externe masqué et encore là (un disparu n'est ni compté ni proposé).
 fn hidden_external(w: &v1::Workspace) -> bool {
-    w.visibility() == v1::WorkspaceVisibility::HiddenExternal
+    w.visibility() == v1::WorkspaceVisibility::HiddenExternal && w.gone_at.is_none()
 }
 
 /// Nom d'un worktree : sa branche, sinon son dossier (nom affiché d'abord).
@@ -251,5 +252,17 @@ mod tests {
         state.kept_hidden = ["/r/ext-hidden".to_owned()].into();
         assert!(rows(&snap, "p-orca", &state, 2).is_empty());
         assert_eq!(all_hidden(&snap), items);
+    }
+
+    /// Un worktree disparu (`gone_at`) n'est ni compté ni proposé.
+    #[test]
+    fn gone_worktree_neither_counted_nor_offered() {
+        let mut snap = fixture();
+        let state = SidebarDoc::default().resolve();
+        assert_eq!(rows(&snap, "p-orca", &state, 2).len(), 1);
+        let ext = snap.workspaces.iter_mut().find(|w| w.id == "ext-hidden");
+        ext.unwrap().gone_at = Some(1);
+        assert!(rows(&snap, "p-orca", &state, 2).is_empty());
+        assert!(all_hidden(&snap).is_empty());
     }
 }
