@@ -68,19 +68,21 @@ tête ; notices en tâche 9. Aucun code GPL lu (Zed, Kitty, Ghostty).
 
 ## Numéros de tout J11 (table fixe, reprise telle quelle par J11a2 à J11l)
 
-**Les numéros de J10 ne sont pas encore arrêtés à l'écriture** (un pré-vol les relève dans les plans J10 fusionnés).
-Chaque case donne un décalage depuis une base symbolique. **Le pré-vol de J11 remplace chaque base par son nombre réel
-et réécrit cette table en nombres, dans ce fichier, avant tout le reste** ; puis la tâche 1 vérifie qu'aucun n'est
+**Bases réelles** (pré-vol J9/J10, commit `1809899` : colonne « Libre après J10 » de J10a, colonne « Libre après J9 »
+de J9a pour `Error`, `ProjectSettings`, `ProjectSettingsSet`, qu'aucun plan J10 ne touche). Les symboles restent dans
+les plans pour la lecture ; **le nombre fait foi**. La tâche 1 de chaque plan vérifie qu'aucun numéro de son bloc n'est
 pris (Step 0).
 
-| Base | Valeur (premier numéro libre après J10) | Source |
-|---|---|---|
-| `J11_REQ` | variante libre du `oneof method` de `Request` (`daemon.proto`) | colonne « Libre après J10 » de J10a (`J9_END+61`) |
-| `J11_RESP` | variante libre du `oneof result` de `Response` | idem (`J9_END+24`) |
-| `J11_EVT` | variante libre du `oneof kind` d'`Event` | idem (`J9_END+5`) |
-| `J11_APPCMD` | variante libre du `oneof kind` d'`AppCommand` (`cli.proto`) | idem (`J9_END+3`) |
-| `J11_ERR` | champ libre du message `Error` (`worktree.proto` ; J9a a pris 3–5) | 6 si J10 n'y touche pas |
-| `J11_MIG` | numéro de migration suivant celle de J10 | `J9_MIG+2` |
+| Base | Nombre | Ce que c'est | Source |
+|---|---|---|---|
+| `J11_REQ` | **276** | variante libre du `oneof method` de `Request` (`daemon.proto`) | J10a, « Libre après J10 » |
+| `J11_RESP` | **132** | variante libre du `oneof result` de `Response` | idem |
+| `J11_EVT` | **39** | variante libre du `oneof kind` d'`Event` | idem |
+| `J11_APPCMD` | **27** | variante libre du `oneof kind` d'`AppCommand` (`cli.proto`) | idem |
+| `J11_ERR` | **6** | champ libre du message `Error` (`worktree.proto` ; J9a a pris 3–5, J10 n'y touche pas) | J9a, « Libre après J9 » |
+| `J11_PS` | **22** | champ libre de `ProjectSettings` (`worktree.proto` ; J9b a pris 20–21) | idem |
+| `J11_PSS` | **11** | champ libre de `ProjectSettingsSet` (`worktree.proto` ; J9b a pris 9–10) | idem |
+| `J11_MIG` | **0016** | migration suivant `0015_orchestration.sql` | J10a |
 
 Les décalages partent de `+0`. Une case « aucun » n'ajoute rien à ce message.
 
@@ -91,8 +93,30 @@ Les décalages partent de `+0`. Une case « aucun » n'ajoute rien à ce message
 | `Event` (oneof) | `+0`…`+5` | aucun bloc | `+6`…`+7` | `+8` | aucun | `+9`…`+14` | aucun | `+15`…`+19` | `+20`…`+21` | `+22`…`+25` | `+26`…`+27` | `+28` |
 | `AppCommand` (`cli.proto`, oneof) | aucun | aucun | aucun | aucun | aucun | `+0`…`+1` | aucun | `+2` | aucun | aucun | aucun | `+3` |
 | `Error` (`worktree.proto`, champs) | `+0` `retry_after_ms` | aucun | `+1` `trace_id` | aucun | aucun | `+2` `host_id` | aucun | `+3` `fingerprint`, `+4` réserve | aucun | aucun | aucun | `+5` |
-| Migration | `J11_MIG` : `crates/nyris-daemon/migrations/<J11_MIG>_link.sql`, **toutes** les tables de J11 | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | `J11_MIG+1` |
+| Migration | `J11_MIG` : `crates/nyris-daemon/migrations/0016_link.sql`, **toutes** les tables de J11 | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | aucune | `J11_MIG+1` |
 | Capacité | `link.v1` (`CAP_LINK`, sert aussi J11a2) | — | `link.relay.v1` (`CAP_LINK_RELAY`) | `notify.v1` (`CAP_NOTIFY`) | — (lues sur chaque hôte) | `hosts.v1` (`CAP_HOSTS`) | — | `ssh.v1` (`CAP_SSH`) | `federation.v1` (`CAP_FEDERATION`) | `load.v1` (`CAP_LOAD`) | `environments.v1` (`CAP_ENVIRONMENTS`) | — |
+| `ProjectSettings` (`worktree.proto`, champs) | aucun | aucun | aucun | aucun | aucun | `22`…`23` | aucun | `24`…`25` | `26`…`27` | `28`…`29` | `30`…`31` | `32` |
+| `ProjectSettingsSet` (`worktree.proto`, champs) | aucun | aucun | aucun | aucun | aucun | `11`…`12` | aucun | `13`…`14` | `15`…`16` | `17`…`18` | `19`…`20` | `21` |
+
+**La même table en nombres** (fait foi) :
+
+| Message ou ressource | J11a1 | J11b | J11c | J11f | J11i | J11j | J11k | J11l | Libre après J11 |
+|---|---|---|---|---|---|---|---|---|---|
+| `Request` | 276…295 (292 = champ `human`, hors du `oneof`) | 296…303 | 304…311 | 312…327 | 328…347 | 348…353 | 354…357 | 358…369 | 370 |
+| `Response` | 132…143 | 144…148 | 149…151 | 152…157 | 158…165 | 166…168 | 169…171 (169 `DoctorReport`, repris par J11l) | 172…175 | 176 |
+| `Event` | 39…44 | 45…46 | 47 | 48…53 | 54…58 | 59…60 | 61…64 | 65…66 | 67 |
+| `AppCommand` | — | — | — | 27…28 | 29 | — | — | — | 30 |
+| `Error` (champs) | 6 `retry_after_ms` | 7 `trace_id` | — | 8 `host_id` | 9 `fingerprint`, 10 réserve | — | — | — | 11 |
+| `ProjectSettings` | — | — | — | 22…23 | 24…25 | 26…27 | 28…29 | 30…31 | 32 |
+| `ProjectSettingsSet` | — | — | — | 11…12 | 13…14 | 15…16 | 17…18 | 19…20 | 21 |
+| Migration | `0016_link.sql` (toutes les tables de J11) | — | — | — | — | — | — | — | `0017` |
+
+J11a2, J11d, J11e, J11g, J11h : aucun numéro. Noms des cases de J11a1 en nombres : `Request` 276
+`link_settings_get` … 291 `remote_host_remove`, 292 `human`, 293–295 réserve ; `Response` 132 `link_settings` … 139
+`remote_hosts`, 140–143 réserve ; `Event` 39 `devices_changed`, 40 `pair_pending`, 41 `remote_hosts_changed`, 42
+`remote_host_status`, 43–44 réserve. J11b : `Request` 296 `relay_test` … 300 `link_trace_list`, `Response` 144
+`relay_status`, 145 `serve_info`, 146 `link_traces`, `Event` 45 `relay_status_changed`. J11c : `Request` 304
+`notify_register` … 309 `attention_set`, `Response` 149 `notify_registration`.
 
 **Détail des blocs connus à l'écriture** (noms de la spec §5.28 ; chaque plan arrête les siens à son contrat, dans son
 bloc) :
@@ -120,7 +144,7 @@ bloc) :
 | Message (fichier) | Champs de J11 | Plan |
 |---|---|---|
 | `ClientKind` (`daemon.proto`, enum, 0–3) | `CLIENT_KIND_PEER = 4` | J11a1 (servi par J11j) |
-| `RejectReason` (`daemon.proto`, enum, 0–3) | `REJECT_REASON_DEVICE_UNKNOWN = 4`, `REJECT_REASON_DEVICE_REVOKED = 5`, `REJECT_REASON_PROOF_INVALID = 6` ; 7 libre | J11a1 |
+| `RejectReason` (`daemon.proto`, enum, 0–3) | `REJECT_REASON_DEVICE_UNKNOWN = 4`, `REJECT_REASON_DEVICE_REVOKED = 5`, `REJECT_REASON_PROOF_INVALID = 6`, `REJECT_REASON_RATE_LIMITED = 7` ; 8 libre | J11a1 |
 | `Hello` (`daemon.proto`, 1–6) | 7 `Delegation delegation` | J11a1 |
 | `HelloAck` (`daemon.proto`, 1–7 avec J8a) | 8 `LinkInfo link` (réservé par la table de J8a) | J11a1 |
 | `Device` (`daemon.proto`, 1–6) | 7–19 (J11a1, J11a2) ; 20–24 (J11c, notifications) | J11a1, J11c |
