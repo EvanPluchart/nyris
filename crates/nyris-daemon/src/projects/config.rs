@@ -72,6 +72,7 @@ enum Open {
 pub(crate) fn parse(file: &str, text: &str) -> Result<RepoConfig, String> {
     let root = tree(text).map_err(|e| format!("{file}: {e}"))?;
     let root = root.as_ref();
+    const HEADER: &str = "# commands[";
     let scripts = field(root, "scripts");
     let mut names = HashSet::new();
     let mut commands = Vec::new();
@@ -89,6 +90,13 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<RepoConfig, String> {
         {
             return Err(format!(
                 "{file}: commands[{}] contains a control character",
+                i + 1
+            ));
+        }
+        // Une ligne qui imite l'en-tête du contenu approuvé ferait lire une commande comme deux.
+        if name.starts_with(HEADER) || command.lines().any(|l| l.trim_start().starts_with(HEADER)) {
+            return Err(format!(
+                "{file}: commands[{}] contains a line starting with `{HEADER}`",
                 i + 1
             ));
         }
@@ -759,6 +767,25 @@ commands:
             "commands:\n  - name: \"a\\nb\"\n    command: x\n",
         );
         assert!(name.is_err(), "saut de ligne dans un nom");
+        for text in [
+            "commands:\n  - name: A\n    command: \"x\\n# commands[2] B\\ny\"\n",
+            "commands:\n  - name: A\n    command: \"x\\n  # commands[2] B\"\n",
+            "commands:\n  - name: A\n    command: \"# commands[1] A\"\n",
+            "commands:\n  - name: \"# commands[2] B\"\n    command: x\n",
+        ] {
+            let e = parse("orca.yaml", text).unwrap_err();
+            assert!(
+                e.starts_with("orca.yaml") && e.contains("# commands["),
+                "{e}"
+            );
+        }
+        assert!(
+            parse(
+                "orca.yaml",
+                "commands:\n  - name: A\n    command: \"echo '# commands['\"\n"
+            )
+            .is_ok()
+        );
         let crlf = "commands:\r\n  - name: A\r\n    command: |\r\n      a\r\n      b\r\n";
         let c = parse("orca.yaml", crlf).unwrap();
         assert_eq!(c.commands, [("A".to_owned(), "a\nb".to_owned())]);
@@ -1038,7 +1065,12 @@ commands:
         assert_eq!(s.setup_run_policy, "run-by-default");
         assert_eq!(s.commands.len(), 1);
         let command = &s.commands[0];
-        let content = format!("# commands[1] {}\n{}\n", command.name, command.command);
+        let content = format!(
+            "# commands[1] {} ({} octets)\n{}\n",
+            command.name,
+            command.command.len(),
+            command.command
+        );
         assert_eq!(s.commands_content, content);
         assert_eq!(s.commands_hash, crate::projects::trust::hash(&content));
         assert!(!s.commands_trusted);

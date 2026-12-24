@@ -325,8 +325,13 @@ mod tests {
         let list = for_workspace(&s, Some("p1"), std::slice::from_ref(&multi), true);
         let sent = String::from_utf8(input_bytes(&list[0])).unwrap();
         assert_eq!(sent, "make\n  make test\n");
-        let content = "# commands[1] Build\nmake\n  make test\n";
-        assert_eq!(content, format!("# commands[1] {}\n{sent}", multi.name));
+        let content = "# commands[1] Build (16 octets)\nmake\n  make test\n";
+        let header = format!(
+            "# commands[1] {} ({} octets)",
+            multi.name,
+            multi.command.len()
+        );
+        assert_eq!(content, format!("{header}\n{sent}"));
     }
 
     /// Contrôle autre que `\n` dans une commande du dépôt (`\r`, ESC, tabulation, C1) : jamais

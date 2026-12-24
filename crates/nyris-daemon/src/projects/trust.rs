@@ -45,11 +45,19 @@ pub(crate) fn setup_content(setup: Option<&str>, tabs: &[Tab]) -> String {
 
 /// Contenu approuvé des commandes du fichier : sous l'en-tête de chacune, les octets mêmes que l'app
 /// envoie au terminal (la commande telle que lue, sans contrôle sauf `\n`, puis `\n` pour l'exécuter).
+/// L'en-tête porte la longueur exacte de la commande en octets : une commande qui contiendrait
+/// l'en-tête d'une autre ne peut pas donner le même texte que deux commandes.
 pub(crate) fn commands_content(commands: &[(String, String)]) -> String {
     let entries: Vec<String> = commands
         .iter()
         .enumerate()
-        .map(|(i, (name, command))| format!("# commands[{}] {name}\n{command}\n", i + 1))
+        .map(|(i, (name, command))| {
+            format!(
+                "# commands[{}] {name} ({} octets)\n{command}\n",
+                i + 1,
+                command.len()
+            )
+        })
         .collect();
     entries.join("\n")
 }
@@ -426,9 +434,41 @@ pub(crate) mod tests {
         let c = |n: &str, c: &str| (n.to_owned(), c.to_owned());
         assert_eq!(
             commands_content(&[c("Lint", "pnpm lint"), c("Build", "make\nmake test")]),
-            "# commands[1] Lint\npnpm lint\n\n# commands[2] Build\nmake\nmake test\n"
+            "# commands[1] Lint (9 octets)\npnpm lint\n\n# commands[2] Build (14 octets)\nmake\nmake test\n"
         );
         assert_eq!(commands_content(&[]), "");
+    }
+
+    #[test]
+    fn commands_content_is_unambiguous() {
+        let c = |n: &str, c: &str| (n.to_owned(), c.to_owned());
+        // Sans la longueur, une commande qui contient l'en-tête de la suivante donnait le même texte
+        // que deux commandes.
+        let one = commands_content(&[c("A", "x\n\n# commands[2] B\ny")]);
+        let two = commands_content(&[c("A", "x"), c("B", "y")]);
+        assert_ne!(one, two);
+        assert_ne!(hash(&one), hash(&two));
+    }
+
+    #[test]
+    fn old_commands_approval_asks_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = project(dir.path(), "git", dir.path());
+        let db = projects.db();
+        let commands = [("L".to_owned(), "lint".to_owned())];
+        // Empreinte approuvée avant l'en-tête à longueur : ne vaut plus pour le nouveau contenu.
+        db.trust_add(
+            "c",
+            "orca.yaml",
+            "commands",
+            &hash("# commands[1] L\nlint\n"),
+            1,
+        )
+        .unwrap();
+        let new = hash(&commands_content(&commands));
+        assert!(!is_trusted(&db, "c", "orca.yaml", "commands", &new));
+        db.trust_add("c", "orca.yaml", "commands", &new, 2).unwrap();
+        assert!(is_trusted(&db, "c", "orca.yaml", "commands", &new));
     }
 
     #[test]

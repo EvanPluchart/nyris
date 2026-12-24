@@ -3622,6 +3622,12 @@ mod daemon_tests {
         );
         assert!(escaped.file_error.contains("control"), "{escaped:?}");
         assert!(escaped.commands.is_empty());
+        let forged = read(
+            &mut h,
+            "commands:\n  - name: A\n    command: \"x\\n# commands[2] B\\ny\"\n",
+        );
+        assert!(forged.file_error.contains("# commands["), "{forged:?}");
+        assert!(forged.commands.is_empty());
         let s = read(
             &mut h,
             "commands:\n  - name: Build\n    command: |\n      make\n        make test\n",
@@ -3629,7 +3635,10 @@ mod daemon_tests {
         let list = for_workspace(&Settings::default(), Some(&id), &s.commands, true);
         let sent = String::from_utf8(input_bytes(&list[0])).unwrap();
         assert_eq!(sent, "make\n  make test\n");
-        assert_eq!(s.commands_content, format!("# commands[1] Build\n{sent}"));
+        assert_eq!(
+            s.commands_content,
+            format!("# commands[1] Build (16 octets)\n{sent}")
+        );
     }
 
     /// C8, démon réel : dans un projet dossier, la création finit au plus vite, `OperationDone` peut
