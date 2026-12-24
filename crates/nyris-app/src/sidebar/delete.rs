@@ -680,6 +680,25 @@ impl DeleteSpace {
                 .is_some_and(|c| !c.archive_script.trim().is_empty() && !c.archive_trusted)
     }
 
+    /// Terminaux ouverts de l'espace, que le démon ferme avant tout, script d'archive compris (un
+    /// échec de l'archive laisse donc l'espace sans eux).
+    fn terminals_text(&self) -> Option<String> {
+        let n = self.check.as_ref().map_or(0, |c| c.live_terminals);
+        let text = match n {
+            0 => return None,
+            1 => "Le terminal ouvert de cet espace sera fermé".to_owned(),
+            n => format!("Les {n} terminaux ouverts de cet espace seront fermés"),
+        };
+        let archive = self
+            .check
+            .as_ref()
+            .is_some_and(|c| !c.archive_script.trim().is_empty());
+        Some(match archive && !self.unapproved() {
+            true => format!("{text}, avant le script d'archive."),
+            false => format!("{text}."),
+        })
+    }
+
     fn archive_text(&self) -> Option<&'static str> {
         let c = self.check.as_ref()?;
         if c.archive_script.trim().is_empty() {
@@ -834,7 +853,6 @@ impl Render for DeleteSpace {
             _ => &ws.path,
         };
         let files = self.files();
-        let live = self.check.as_ref().map_or(0, |c| c.live_terminals);
         let clean = self.check.is_some() && !self.dirty();
         v_flex()
             .key_context("ProjectDialog")
@@ -861,7 +879,7 @@ impl Render for DeleteSpace {
                         .children(files.into_iter().map(|f| div().flex_shrink_0().child(f))),
                 )
             })
-            .children(menu::terminals_closed(live).map(|text| {
+            .children(self.terminals_text().map(|text| {
                 div()
                     .debug_selector(|| "delete-terminals".into())
                     .text_sm()
@@ -1092,6 +1110,46 @@ pub(crate) mod tests {
         assert_eq!(sent.len(), 1);
         assert!(sent[0].force && !sent[0].ignore_archive_failure);
         assert_eq!(sent[0].workspace_id, "w10");
+    }
+
+    /// Terminaux ouverts de l'espace : dits fermés, avant le script d'archive s'il tourne (le démon
+    /// les ferme d'abord) ; aucun : pas de ligne.
+    #[gpui::test]
+    fn live_terminals_said_closed(cx: &mut TestAppContext) {
+        let (conn, _dir, _) = daemon(cx, || v1::DeleteCheck {
+            live_terminals: 2,
+            ..untrusted_archive()
+        });
+        let (shell, cx) = shell_on(cx, conn, "w2");
+        let view = open_on(&shell, cx);
+        assert!(cx.debug_bounds("delete-terminals").is_some());
+        let text = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.terminals_text());
+        assert_eq!(
+            text(cx).as_deref(),
+            Some("Les 2 terminaux ouverts de cet espace seront fermés.")
+        );
+        view.update(cx, |v, _| v.approval = Some(false));
+        assert_eq!(
+            text(cx).as_deref(),
+            Some("Les 2 terminaux ouverts de cet espace seront fermés, avant le script d'archive.")
+        );
+        view.update(cx, |v, _| {
+            if let Some(c) = v.check.as_mut() {
+                c.live_terminals = 1;
+            }
+        });
+        assert_eq!(
+            text(cx).as_deref(),
+            Some("Le terminal ouvert de cet espace sera fermé, avant le script d'archive.")
+        );
+        view.update(cx, |v, _| {
+            if let Some(c) = v.check.as_mut() {
+                c.live_terminals = 0;
+            }
+        });
+        assert_eq!(text(cx), None);
+        frame(cx);
+        assert!(cx.debug_bounds("delete-terminals").is_none());
     }
 
     /// Cinquante fichiers, la borne du démon : la liste dit qu'elle peut être incomplète.

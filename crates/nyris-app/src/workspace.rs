@@ -968,7 +968,13 @@ impl Workspace {
             .try_global::<AppSettings>()
             .map(|s| s.settings.terminal().0)
             .unwrap_or_default();
-        let view = cx.new(|cx| TerminalView::new(id.clone(), link, &settings, window, cx));
+        let workspace_id = layout::layout_workspace_id(&self.layout).unwrap_or_default();
+        let workspace_id = workspace_id.to_owned();
+        let view = cx.new(|cx| {
+            let mut view = TerminalView::new(id.clone(), link, &settings, window, cx);
+            view.workspace_id = workspace_id;
+            view
+        });
         let pane = id.clone();
         let subscription = cx.subscribe_in(&view, window, move |ws, _, event, window, cx| {
             ws.view_event(&pane, event, window, cx)

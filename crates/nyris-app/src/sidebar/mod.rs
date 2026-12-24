@@ -83,7 +83,9 @@ fn absolute_path(word: &str) -> bool {
 fn token(user: &str, host: &str) -> bool {
     let port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     let url = |host: &str| host.split_once(':').is_none_or(|(_, p)| port(p));
-    !user.ends_with(['/', '\\']) && host.split_once('/').is_some_and(|(host, _)| url(host))
+    !user.is_empty()
+        && !user.ends_with(['/', '\\'])
+        && host.split_once('/').is_some_and(|(host, _)| url(host))
 }
 
 /// Refus du démon en français, identifiants d'URL masqués. Son message anglais n'est repris que là où il dit la cause
@@ -129,6 +131,35 @@ fn refusal_text(e: &ClientError) -> String {
             "Le script de setup de cet espace n'est pas celui approuvé : il n'a pas été exécuté"
                 .into()
         }
+        "shared_link_left" => {
+            "Un lien de dossier partagé mène ailleurs ou n'a pas pu être retiré : rien n'est supprimé"
+                .into()
+        }
+        "invalid_url" => "Adresse de dépôt invalide".into(),
+        "transport_not_allowed" => {
+            "Protocole refusé : https, http, ssh, git ou file seulement".into()
+        }
+        "invalid_parent" => "Dossier parent invalide ou impossible à créer".into(),
+        "io" => format!("Erreur d'entrée-sortie : {message}"),
+        "db" => format!("Base du démon indisponible : {message}"),
+        "group_too_deep" => "Groupes trop imbriqués".into(),
+        // Terminaux.
+        "bad_request" => "Requête refusée par le démon".into(),
+        "too_large" => "Réponse du démon trop grosse".into(),
+        "busy" => "Terminal occupé : réessayez".into(),
+        "starting" => "Terminal en cours de lancement".into(),
+        "exited" => "Ce terminal est sorti".into(),
+        "not_exited" => "Ce terminal tourne encore".into(),
+        "exists" => "Ce terminal existe déjà".into(),
+        "detached" => "Flux du terminal arrêté".into(),
+        "stream_in_use" => "Flux du terminal déjà ouvert".into(),
+        "limit" => "Trop de terminaux ouverts".into(),
+        "spawn_failed" => format!("Shell non lancé : {message}"),
+        "pty_host" => format!("Hôte des terminaux en erreur : {message}"),
+        "pty_host_unavailable" => "Hôte des terminaux injoignable".into(),
+        "unsupported" => {
+            "Hôte des terminaux trop ancien : fermez ses terminaux pour le remplacer".into()
+        }
         _ if message.is_empty() => e.code.clone(),
         _ => message.clone(),
     }
@@ -139,6 +170,27 @@ fn refusal_text(e: &ClientError) -> String {
 pub fn warning_text(code: &str) -> String {
     match code {
         "archive_untrusted" => "Script d'archive non approuvé : il n'a pas été exécuté".into(),
+        "base_fetch_failed" => {
+            "Base non récupérée : espace créé depuis son dernier état connu".into()
+        }
+        "base_refresh_dirty" => {
+            "Branche de base locale non avancée : fichiers modifiés là où elle est extraite".into()
+        }
+        "base_refresh_diverged" => {
+            "Branche de base locale non avancée : elle a ses propres commits".into()
+        }
+        "base_refresh_failed" => "Branche de base locale non avancée : git a échoué".into(),
+        "checkout_hook_failed" => "Le hook post-checkout a échoué ; l'espace est complet".into(),
+        "setup_file_invalid" => {
+            "nyris.yaml ou orca.yaml illisible dans le nouvel espace : setup ignoré".into()
+        }
+        "setup_start_failed" => "Le setup n'a pas pu être lancé".into(),
+        "shared_dir_not_ignored" => "Dossier partagé non ignoré par git : pas de lien".into(),
+        "shared_dir_link_failed" => "Dossier partagé non lié".into(),
+        "include_budget_exceeded" => {
+            "Copie de .worktreeinclude arrêtée : 2 Gio ou 50 000 entrées atteints".into()
+        }
+        "include_copy_failed" => "Une entrée de .worktreeinclude n'a pas été copiée".into(),
         _ => mask(code),
     }
 }
@@ -182,6 +234,8 @@ pub(crate) fn call<R: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     fn refused(code: &str, message: &str) -> ClientError {
@@ -229,12 +283,121 @@ mod tests {
             ("/r/node_modules/@types/x", "/r/node_modules/@types/x"),
             ("node_modules/@types/x", "node_modules/@types/x"),
             ("quoi ?", "quoi ?"),
+            // Sans utilisateur : un paquet, pas un jeton (`cannot find '@scope/pkg'`).
+            ("@types/node", "@types/node"),
+            ("cannot find '@scope/pkg'", "cannot find '@scope/pkg'"),
         ] {
             assert_eq!(mask(text), masked, "{text}");
         }
         let git = refused("git_failed", "bad https://u:pw@h");
         assert_eq!(error_text(&git), "git a échoué : bad https://***@h");
         assert_eq!(warning_text("bad https://u:pw@h"), "bad https://***@h");
+    }
+
+    /// Codes que le démon émet, relevés dans ses sources hors modules de test : erreurs
+    /// (`err("…"`, `error("…"`, `code: "…"`) et avertissements (`push("…"`, `push(&mut warnings,
+    /// "…"`, `Some("…".into())`, ces deux derniers avec un `_`). Un émetteur d'une autre forme
+    /// échappe au relevé.
+    fn daemon_codes() -> (BTreeSet<String>, BTreeSet<String>) {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    files(&path, out);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        /// Littéral `"code"` juste après `at` (espaces et `&mut warnings,` sautés).
+        fn literal(rest: &str) -> Option<&str> {
+            let rest = rest.trim_start();
+            let rest = rest
+                .strip_prefix("&mut warnings,")
+                .unwrap_or(rest)
+                .trim_start();
+            let body = rest.strip_prefix('"')?;
+            let code = &body[..body.find('"')?];
+            let ok = !code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+            ok.then_some(code)
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyris-daemon/src");
+        let mut list = Vec::new();
+        files(&src, &mut list);
+        let (mut errors, mut warnings) = (BTreeSet::new(), BTreeSet::new());
+        for path in list {
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "\n");
+            let end = ["\n#[cfg(test)]\nmod ", "\n#[cfg(all(test, unix))]\nmod "]
+                .iter()
+                .filter_map(|m| text.find(m))
+                .min()
+                .unwrap_or(text.len());
+            let text = &text[..end];
+            for (mark, warning) in [
+                ("err(", false),
+                ("error(", false),
+                ("code: ", false),
+                ("push(", true),
+                ("Some(", true),
+            ] {
+                for (i, _) in text.match_indices(mark) {
+                    let rest = &text[i + mark.len()..];
+                    let Some(code) = literal(rest) else { continue };
+                    if !warning {
+                        errors.insert(code.to_owned());
+                    } else if code.contains('_')
+                        && (mark == "push("
+                            || rest.trim_start()[code.len() + 2..].starts_with(".into())"))
+                    {
+                        warnings.insert(code.to_owned());
+                    }
+                }
+            }
+        }
+        (errors, warnings)
+    }
+
+    /// Tout code d'erreur ou d'avertissement du démon a son texte français : ni le message anglais
+    /// seul, ni le code brut.
+    #[test]
+    fn every_daemon_code_is_french() {
+        let (errors, warnings) = daemon_codes();
+        for code in [
+            "invalid_url",
+            "io",
+            "shared_link_left",
+            "setup_decision_required",
+        ] {
+            assert!(
+                errors.contains(code),
+                "relevé incomplet : {code} ; {errors:?}"
+            );
+        }
+        for code in [
+            "base_fetch_failed",
+            "base_refresh_dirty",
+            "include_copy_failed",
+        ] {
+            assert!(
+                warnings.contains(code),
+                "relevé incomplet : {code} ; {warnings:?}"
+            );
+        }
+        let english = "english message";
+        let untranslated: Vec<_> = errors
+            .iter()
+            .filter(|c| {
+                let text = error_text(&refused(c, english));
+                text == english || text == **c
+            })
+            .chain(warnings.iter().filter(|c| warning_text(c) == **c))
+            .collect();
+        assert!(
+            untranslated.is_empty(),
+            "sans texte français : {untranslated:?}"
+        );
     }
 
     #[test]
@@ -286,7 +449,7 @@ mod tests {
             "Le script d'archive a échoué : exit 1"
         );
         assert_eq!(
-            error_text(&refused("db", "shutting down")),
+            error_text(&refused("db_new", "shutting down")),
             "shutting down",
             "code inconnu : le message tel quel"
         );

@@ -1,8 +1,12 @@
-//! Commandes rapides : liste globale `quick_commands` de `settings.json`, envoyée au terminal depuis
-//! un menu. Bornes (libellé 80, commande 4000 caractères), défaut `[]`, lignes jointes par `"; "` et
+//! Commandes rapides : liste `quick_commands` de `settings.json`, envoyée au terminal depuis un
+//! menu. Bornes (libellé 80, commande 4000 caractères), défaut `[]`, lignes jointes par `"; "` et
 //! Entrée finale d'après Orca (`src/shared/terminal/quick-commands/terminal-quick-commands.ts`).
+//!
+//! Par projet (spec §5.11) : une entrée qui porte `"project": "<id>"` ne sert qu'aux panneaux des
+//! espaces de ce projet, et les `commands` du fichier du dépôt s'y ajoutent une fois approuvées.
 
 use gpui::{App, Global};
+use nyris_protocol::v1;
 use serde_json::Value;
 
 use crate::menus::AppSettings;
@@ -16,6 +20,17 @@ pub struct QuickCommand {
     pub label: String,
     pub command: String,
     pub append_enter: bool,
+    /// Projet de l'entrée (`"project"`) ; `None` : globale.
+    pub project: Option<String>,
+}
+
+/// Commandes du fichier du dépôt pas encore approuvées : l'invite de confiance qui les montre.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Review {
+    pub project_id: String,
+    pub file: String,
+    pub content: String,
+    pub hash: String,
 }
 
 /// Commandes valides et avertissements (une entrée invalide ou trop longue est ignorée).
@@ -40,10 +55,58 @@ pub fn quick_commands(settings: &Settings) -> (Vec<QuickCommand>, Vec<String>) {
     (out, warnings)
 }
 
-/// Dernière liste lue d'un `settings.json` valide, et derniers avertissements montrés.
+/// Commandes d'un panneau : globales, puis celles du projet `project_id`, puis celles du fichier du
+/// dépôt (`file`) si elles sont approuvées (`trusted`), bornées comme les autres.
+pub fn for_workspace(
+    settings: &Settings,
+    project_id: Option<&str>,
+    file: &[v1::FileCommand],
+    trusted: bool,
+) -> Vec<QuickCommand> {
+    let (list, _) = quick_commands(settings);
+    let (globals, projects): (Vec<_>, Vec<_>) = list.into_iter().partition(|c| c.project.is_none());
+    let mine = projects
+        .into_iter()
+        .filter(|c| project_id.is_some() && c.project.as_deref() == project_id);
+    let project = project_id.map(str::to_owned);
+    let file = file
+        .iter()
+        .filter(|_| trusted)
+        .filter_map(|c| checked(&c.name, &c.command, true, project.clone()).ok());
+    globals.into_iter().chain(mine).chain(file).collect()
+}
+
+/// Commandes du menu d'un panneau de l'espace `workspace_id` (`""` : hors projet ou flottant), et
+/// l'entrée « revoir » si le fichier du dépôt a des commandes non approuvées. Les réglages du projet
+/// sont ceux déjà lus ; l'ouverture les relit pour la suivante (C23).
+pub fn menu_commands(workspace_id: &str, cx: &mut App) -> (Vec<QuickCommand>, Option<Review>) {
+    let settings = configured_settings(cx);
+    let project = crate::sidebar::model::project_settings_of(workspace_id, cx);
+    let (project_id, s) = match project {
+        Some((id, s)) => (Some(id), s.unwrap_or_default()),
+        None => (None, v1::ProjectSettings::default()),
+    };
+    let list = for_workspace(
+        &settings,
+        project_id.as_deref(),
+        &s.commands,
+        s.commands_trusted,
+    );
+    let review = project_id
+        .filter(|_| !s.commands.is_empty() && !s.commands_trusted)
+        .map(|project_id| Review {
+            project_id,
+            file: s.file,
+            content: s.commands_content,
+            hash: s.commands_hash,
+        });
+    (list, review)
+}
+
+/// Derniers réglages lus d'un `settings.json` valide, et derniers avertissements montrés.
 #[derive(Default)]
 struct LastQuick {
-    list: Option<Vec<QuickCommand>>,
+    settings: Option<Settings>,
     warned: Vec<String>,
 }
 
@@ -55,49 +118,68 @@ pub(crate) fn warned(warnings: Vec<String>, cx: &mut App) {
     cx.default_global::<LastQuick>().warned = warnings;
 }
 
-/// Commandes valides, relues de `settings.json` à chaque ouverture d'un menu : une commande
-/// ajoutée sert sans redémarrer. Fichier illisible ou invalide : la dernière liste lue (sinon
-/// celle du lancement). Entrées ignorées : un toast, seulement si les avertissements ont changé.
-/// Sans `SettingsPath` (tests) : les réglages en mémoire.
+/// Réglages relus de `settings.json` à chaque ouverture d'un menu : une commande ajoutée sert sans
+/// redémarrer. Fichier illisible ou invalide : les derniers lus (sinon ceux du lancement). Entrées
+/// ignorées : un toast, seulement si les avertissements ont changé. Sans `SettingsPath` (tests) :
+/// les réglages en mémoire.
 // ponytail: lecture synchrone d'un petit fichier au clic ; à surveiller s'il devenait gros.
-pub fn configured_quick_commands(cx: &mut App) -> Vec<QuickCommand> {
+fn configured_settings(cx: &mut App) -> Settings {
     let read = match cx.try_global::<SettingsPath>() {
         Some(path) => match load(&path.0) {
-            Loaded::Ok(settings) => Some(quick_commands(&settings)),
-            Loaded::Missing => Some((Vec::new(), Vec::new())),
+            Loaded::Ok(settings) => Some(settings),
+            Loaded::Missing => Some(Settings::default()),
             Loaded::Invalid(_) => None,
         },
-        None => cx
-            .try_global::<AppSettings>()
-            .map(|s| quick_commands(&s.settings)),
+        None => cx.try_global::<AppSettings>().map(|s| s.settings.clone()),
     };
-    let Some((list, warnings)) = read else {
-        let last = cx.default_global::<LastQuick>().list.clone();
+    let Some(settings) = read else {
+        let last = cx.default_global::<LastQuick>().settings.clone();
         return last.unwrap_or_else(|| {
             cx.try_global::<AppSettings>()
-                .map(|s| quick_commands(&s.settings).0)
+                .map(|s| s.settings.clone())
                 .unwrap_or_default()
         });
     };
+    let warnings = quick_commands(&settings).1;
     let last = cx.default_global::<LastQuick>();
-    last.list = Some(list.clone());
+    last.settings = Some(settings.clone());
     if last.warned != warnings {
         last.warned = warnings.clone();
         let ignored = warnings.len();
         warnings_toast(warnings, ignored, cx);
     }
-    list
+    settings
 }
 
 fn parse(item: &Value) -> Result<QuickCommand, &'static str> {
     let text = |key| item.get(key).and_then(Value::as_str);
-    // Libellé affiché : sans contrôles ni bidi (`sanitize_title`).
-    let label = nyris_protocol::term::sanitize_title(text("label").ok_or("libellé manquant")?);
-    let command = text("command").ok_or("commande manquante")?.trim_end();
+    let label = text("label").ok_or("libellé manquant")?;
+    let command = text("command").ok_or("commande manquante")?;
     let append_enter = match item.get("append_enter") {
         None => true,
         Some(v) => v.as_bool().ok_or("append_enter doit être vrai ou faux")?,
     };
+    let project = match item.get("project") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|p| !p.is_empty())
+                .ok_or("project doit être l'identifiant d'un projet")?
+                .to_owned(),
+        ),
+    };
+    checked(label, command, append_enter, project)
+}
+
+/// Entrée bornée : libellé affiché sans contrôles ni bidi (`sanitize_title`), commande rognée en fin.
+fn checked(
+    label: &str,
+    command: &str,
+    append_enter: bool,
+    project: Option<String>,
+) -> Result<QuickCommand, &'static str> {
+    let label = nyris_protocol::term::sanitize_title(label);
+    let command = command.trim_end();
     if label.is_empty() || command.trim().is_empty() {
         return Err("libellé ou commande vide");
     }
@@ -111,6 +193,7 @@ fn parse(item: &Value) -> Result<QuickCommand, &'static str> {
         label,
         command: command.to_owned(),
         append_enter,
+        project,
     })
 }
 
@@ -154,7 +237,59 @@ mod tests {
             label: "x".into(),
             command: command.into(),
             append_enter,
+            project: None,
         }
+    }
+
+    fn settings(json: &str) -> Settings {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, json).unwrap();
+        let crate::settings::Loaded::Ok(settings) = crate::settings::load(&path) else {
+            panic!("réglages attendus");
+        };
+        settings
+    }
+
+    fn file(name: &str, command: &str) -> v1::FileCommand {
+        v1::FileCommand {
+            name: name.into(),
+            command: command.into(),
+        }
+    }
+
+    const LIST: &str = r#"{"quick_commands":[
+        {"label":"P1","command":"p1","project":"p1"},
+        {"label":"G","command":"g"},
+        {"label":"P2","command":"p2","project":"p2"}
+    ]}"#;
+
+    fn labels(list: &[QuickCommand]) -> Vec<&str> {
+        list.iter().map(|c| c.label.as_str()).collect()
+    }
+
+    /// Globales, puis celles du projet de l'espace, puis celles du fichier approuvé ; jamais celles
+    /// d'un autre projet. Hors projet : les globales seules.
+    #[test]
+    fn project_entries_follow_globals() {
+        let s = settings(LIST);
+        let files = [file("Lint", "pnpm lint"), file("a\u{202e}b", "make")];
+        let list = for_workspace(&s, Some("p1"), &files, true);
+        assert_eq!(labels(&list), ["G", "P1", "Lint", "ab"]);
+        assert_eq!(list[1].project.as_deref(), Some("p1"));
+        assert!(list[2].append_enter, "commande du fichier : Entrée");
+        assert_eq!(input_bytes(&list[2]), b"pnpm lint\r");
+        assert_eq!(labels(&for_workspace(&s, None, &[], false)), ["G"]);
+        let (_, warnings) = of(r#"{"quick_commands":[{"label":"L","command":"x","project":3}]}"#);
+        assert_eq!(warnings.len(), 1, "project non textuel : {warnings:?}");
+    }
+
+    /// Fichier non approuvé : ses commandes n'apparaissent pas.
+    #[test]
+    fn untrusted_file_commands_hidden() {
+        let s = settings(LIST);
+        let list = for_workspace(&s, Some("p1"), &[file("Lint", "pnpm lint")], false);
+        assert_eq!(labels(&list), ["G", "P1"]);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, v_flex};
 
 use super::hyperlink::LinkMenu;
-use super::quick_commands::{QuickCommand, configured_quick_commands, input_bytes};
+use super::quick_commands::{QuickCommand, Review, input_bytes, menu_commands};
 use super::view::TerminalView;
 use crate::commands::{ClearPaneTitle, RenamePane, SplitDown, SplitRight};
 use crate::settings_window::open_settings_file;
@@ -93,10 +93,12 @@ impl TerminalView {
 
     /// Menu des commandes rapides seul, en haut du panneau (`OpenQuickCommands`, palette).
     pub fn open_quick_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (quick, review) = menu_commands(&self.workspace_id, cx);
         let menu = LinkMenu {
             uri: None,
             context: false,
-            quick: Some(configured_quick_commands(cx)),
+            quick: Some(quick),
+            review,
             row: None,
         };
         self.open_link_menu(menu, window, cx);
@@ -119,10 +121,12 @@ impl TerminalView {
 
     /// Section des commandes rapides (libellés assainis à la lecture) ; liste vide : une entrée
     /// ouvre `settings.json` (menu de la palette ; le clic droit n'a alors pas de section).
-    /// `after` : sous d'autres entrées, séparée par un trait.
+    /// `review` : une entrée ouvre l'invite des commandes du dépôt non approuvées. `after` : sous
+    /// d'autres entrées, séparée par un trait.
     pub(super) fn quick_items(
         &self,
         list: &[QuickCommand],
+        review: Option<Review>,
         after: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -141,7 +145,20 @@ impl TerminalView {
                     v.run_quick_command(&cmd, window, cx);
                 }))
         });
-        let empty = list.is_empty().then(|| {
+        let review = review.map(|r| {
+            let label = format!("Commandes de {} non approuvées — revoir", r.file);
+            Button::new("menu-quick-review")
+                .debug_selector(|| "menu-quick-review".into())
+                .label(label.clone())
+                .accessibility_label(label)
+                .ghost()
+                .xsmall()
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    v.close_link_menu(window, cx);
+                    crate::sidebar::trust::review_commands(r.clone(), window, cx);
+                }))
+        });
+        let empty = (list.is_empty() && review.is_none()).then(|| {
             let label = "Aucune commande rapide — modifier les réglages";
             Button::new("menu-quick-empty")
                 .debug_selector(|| "menu-quick-empty".into())
@@ -169,6 +186,7 @@ impl TerminalView {
                     .child("Commandes rapides"),
             )
             .children(items)
+            .children(review)
             .children(empty);
         if after {
             list.border_t_1().border_color(border).pt_1()

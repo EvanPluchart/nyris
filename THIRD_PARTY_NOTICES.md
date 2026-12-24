@@ -10,7 +10,8 @@ Seules des licences permissives sont acceptées : MIT, Apache-2.0, BSD, 0BSD, IS
 Zlib, Unicode-3.0, BSL-1.0 (`xxhash-rust`, tirée par `notify`, texte dans
 `LICENSES/BSL-1.0.txt`) et CC0-1.0 (`tiny-keccak`, `notify`). Le MPL-2.0 est
 toléré pour des crates non modifiées (`option-ext`, `dwrote`, `cbindgen`, par
-exemple). Aucune dépendance GPL, LGPL ou AGPL.
+exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
+`nyris.yaml`/`orca.yaml` du démon (J3c), est sous MIT ou Apache-2.0 au choix.
 
 ## `alacritty_terminal` et `vte` (vendus et modifiés)
 
@@ -300,6 +301,47 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
     `src/shared/worktree/naming/worktree-name-suggestion.ts`, `src/main/git/repositories/git-username.ts`,
     `src/shared/git/branches/branch-prefix.ts` et `src/main/ipc/worktrees/paths/worktree-logic.ts` ; valeurs
     et règles seulement, code écrit pour Nyris.
+  - fichier du dépôt (clés, limites et normalisation de `orca.yaml`, réglages locaux des scripts et leurs
+    défauts, suggestion de setup d'après le gestionnaire de paquets ou Conductor), dans `config.rs`, d'après
+    `src/shared/workspace-setup/orca-yaml.ts`, `orca-yaml-project-fields.ts`, `orca-yaml-file-limit.ts`,
+    `orca-yaml-hook-types.ts`, `repo-hook-settings-defaults.ts`, `setup-script-import-conductor.ts` et
+    `setup-script-package-manager-suggestion.ts` ; valeurs et règles seulement, code écrit pour Nyris.
+  - base des nouveaux espaces (ordre de détection), dans `bases.rs`, d'après
+    `src/shared/git/refs/git-default-base-ref.ts` ; valeurs et règles seulement, code écrit pour Nyris.
+  - confiance des scripts (contenu approuvé d'un setup, `defaultTabs` numérotés à partir de 1, empreinte,
+    confiances enregistrées et leur import depuis le profil d'Orca), dans `trust.rs` et `orca_import.rs`,
+    d'après `src/shared/workspace-setup/hooks/orca-hook-setup-config.ts`,
+    `src/main/workspace-hooks/created-worktree-setup-trust.ts` et
+    `src/shared/workspace-setup/hooks/orca-hook-trust-entries.ts` ; valeurs et règles seulement, code
+    écrit pour Nyris.
+  - lanceur des scripts sous Unix (options reprises du shebang, variables `ORCA_*`), dans `runner.rs`,
+    d'après `src/main/workspace-hooks/setup-runner-script-text.ts`, `worktree-runner-script.ts`,
+    `src/shared/workspace-setup/setup-script-shebang.ts` et `src/main/workspace-hooks/setup-hook-env-vars.ts` ;
+    valeurs et règles seulement, code écrit pour Nyris.
+  - lanceur `.cmd` sous Windows, dans `cmd_runner.rs`, porté de
+    `src/main/workspace-hooks/setup-runner-script-text.ts` : `call` devant chaque commande et le contrôle
+    `if errorlevel 1 (exit /b) else if not errorlevel 0 exit /b` repris tel quel après chacune ; cas de
+    test de `setup-runner-script-text.test.ts`.
+  - étapes de création (base récupérée, branche, `git worktree add`, setup), dans `create.rs`, d'après
+    `src/main/runtime/workspaces/creation/runtime-local-worktree-create.ts` et
+    `src/main/git/worktrees/creation/worktree-add.ts` ; valeurs et règles seulement, code écrit pour Nyris.
+  - dossiers partagés et copie de `.worktreeinclude`, dans `shared_files.rs`, d'après
+    `src/main/ipc/worktrees/linked-paths/worktree-symlinks.ts` et
+    `src/main/git/worktrees/content-paths/worktree-include-file.ts` ; valeurs et règles seulement, code
+    écrit pour Nyris.
+  - étapes de suppression (archive, liens retirés, `git worktree remove`, branche), dans `delete.rs`, d'après
+    `src/main/ipc/worktrees/removal/execute-worktree-removal.ts` et
+    `src/renderer/src/components/sidebar/workspace-actions/deletion/delete-worktree-flow.ts` ; valeurs et
+    règles seulement, code écrit pour Nyris.
+  - clonage (étapes, noms de repli, phases, dossier cible), dans `clone.rs`, d'après
+    `src/main/ipc/repos/repo-clone-lifecycle.ts`, `repo-clone-progress.ts` et
+    `src/main/git/repositories/cloning/clone-target-check.ts` ; valeurs et règles seulement, code écrit
+    pour Nyris.
+- Worktrees (J3c), dans l'app (même commit) : enchaînement de la suppression (checkout principal et dossier
+  à part, vérification, confirmation passée si le réglage le dit et que rien n'est perdu), dans
+  `crates/nyris-app/src/sidebar/delete.rs`, d'après
+  `src/renderer/src/components/sidebar/workspace-actions/deletion/delete-worktree-flow.ts` ; valeurs et
+  règles seulement, code écrit pour Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

@@ -43,7 +43,7 @@ pub struct ImportSelection {
     checks: Vec<Check>,
     /// Groupes `NEW`.
     groups: usize,
-    /// Worktrees `NEW` : `orca_id` de leur dépôt, et s'il est déjà connu de Nyris.
+    /// Worktrees et confiances `NEW` : `orca_id` de leur dépôt, et s'il est déjà connu de Nyris.
     worktrees: Vec<(String, bool)>,
 }
 
@@ -70,7 +70,11 @@ impl ImportSelection {
             checks,
             groups: new.clone().filter(|i| i.kind == "group").count(),
             worktrees: new
-                .filter_map(|i| i.orca_id.split_once("::").map(|(repo, _)| repo))
+                .filter_map(|i| match i.kind.as_str() {
+                    // Confiance des scripts (C6) : `orca_id` du dépôt, elle le suit.
+                    "trust" => Some(i.orca_id.as_str()),
+                    _ => i.orca_id.split_once("::").map(|(repo, _)| repo),
+                })
                 .map(|repo| (repo.to_owned(), known(repo)))
                 .collect(),
         }
@@ -538,6 +542,26 @@ mod tests {
             ..report()
         };
         assert_eq!(ImportSelection::from_report(&known).orca_ids(), None);
+    }
+
+    /// Confiances d'Orca (C6) : celles d'un dépôt connu comptent et ouvrent l'import, celles d'un
+    /// dépôt nouveau suivent sa case.
+    #[test]
+    fn trusts_count_like_worktrees() {
+        let known = v1::OrcaImportReport {
+            items: vec![item("project", "r4", Known), item("trust", "r4", New)],
+            ..report()
+        };
+        let s = ImportSelection::from_report(&known);
+        assert_eq!(s.count(), 1);
+        assert_eq!(s.orca_ids(), Some(vec![]));
+        let mut s = ImportSelection::from_report(&v1::OrcaImportReport {
+            items: vec![item("project", "r1", New), item("trust", "r1", New)],
+            ..report()
+        });
+        assert_eq!(s.count(), 2);
+        s.toggle("r1");
+        assert_eq!(s.count(), 0, "la confiance suit son dépôt décoché");
     }
 
     /// `orca_ids` reçus par le faux démon, un par import réel.

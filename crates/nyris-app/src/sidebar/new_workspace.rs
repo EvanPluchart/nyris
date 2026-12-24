@@ -293,6 +293,9 @@ pub(crate) fn finish(
             return;
         };
         operations::warnings_toast("Espace créé, avec des avertissements", &result.warnings, cx);
+        // Connexion actuelle : celle du lancement est morte après une reconnexion.
+        let live = shell.upgrade().and_then(|s| s.read(cx).connection(cx));
+        let conn = live.unwrap_or(conn);
         if result.setup_skipped == "setup_trust_mismatch" {
             let id = result.workspace_id.clone();
             trust::changed_toast(shell.clone(), conn.clone(), id, approved, cx);
@@ -2137,6 +2140,30 @@ pub(crate) mod tests {
             assert_eq!(v.preview.path, "");
         });
         assert!(cx.debug_bounds("new-workspace-error").is_none());
+    }
+
+    /// Frappes rapprochées dans la base : une seule recherche part, sur le texte final.
+    #[gpui::test]
+    fn ref_search_is_debounced(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |_| None);
+        let (_shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let view = open_by_keys(cx);
+        let base = view.read_with(cx, |v, _| v.base.clone());
+        for text in ["m", "a", "i"] {
+            type_in(cx, &base, text);
+        }
+        debounce(cx);
+        round_trip(cx, &conn, &asked);
+        let queries: Vec<String> = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|m| match m {
+                Method::RefSearch(q) => Some(q.query.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(queries, ["mai"]);
     }
 
     /// Recherche en route au changement de projet : abandonnée, ses références ne reviennent pas.

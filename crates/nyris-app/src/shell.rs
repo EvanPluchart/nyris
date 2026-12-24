@@ -206,6 +206,7 @@ impl Shell {
         let workspace = cx.new(|_| Workspace::new().launch_focus(false));
         let floating = cx.new(Floating::new);
         let projects = cx.new(|_| ProjectsModel::new());
+        crate::sidebar::model::set_current(&projects, cx);
         // Dernier panneau du flottant fermé : il se cache.
         let emptied = cx.subscribe_in(
             &floating.read(cx).workspace.clone(),
@@ -3471,6 +3472,157 @@ mod daemon_tests {
         } else {
             assert!(h.dialog(), "palette fermée");
         }
+    }
+
+    /// Coquille au démon du test, `workspaces.dir` sous `dir` (jamais le vrai `~/nyris/workspaces`),
+    /// et le projet du dossier `path` déclaré (`folder` : en dossier) ; rend aussi son identifiant.
+    fn with_project<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &std::path::Path,
+        path: &std::path::Path,
+        folder: bool,
+    ) -> Option<(crate::test_support::Harness<'a>, Entity<Shell>, String)> {
+        use crate::test_support::{init, open_shell, wait};
+        let (daemon, conn) = init(cx)?;
+        let settings = serde_json::json!({ "workspaces": { "dir": dir.join("workspaces") } });
+        std::fs::write(daemon.paths.settings_path(), settings.to_string()).unwrap();
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        wait(&mut h, "premier panneau", |h| h.panes().len() == 1);
+        let conn = h.conn.clone();
+        let path = path.display().to_string();
+        let id = h
+            .block(async move { conn.project_add(&path, folder).await })
+            .unwrap()
+            .id;
+        wait(&mut h, "projet dans la barre", |h| {
+            snapshot(h, &shell).is_some_and(|s| s.projects.iter().any(|p| p.id == id))
+        });
+        Some((h, shell, id))
+    }
+
+    fn snapshot(
+        h: &mut crate::test_support::Harness,
+        shell: &Entity<Shell>,
+    ) -> Option<v1::ProjectSnapshot> {
+        shell.read_with(h.cx, |s, cx| s.projects.read(cx).snapshot().cloned())
+    }
+
+    /// ⌘N, `name` tapé, ⌘Entrée.
+    fn create_by_keys(h: &mut crate::test_support::Harness, name: &str) {
+        use crate::sidebar::new_workspace::tests::{new_keys, submit_keys};
+        use crate::test_support::wait;
+        h.cx.simulate_keystrokes(new_keys());
+        wait(h, "« Nouvel espace » ouvert", |h| h.dialog());
+        h.cx.simulate_input(name);
+        h.cx.simulate_keystrokes(submit_keys());
+    }
+
+    /// Bout en bout, démon réel et dépôt synthétique : ⌘N, nom tapé, ⌘Entrée → ligne en attente (un
+    /// crochet `post-checkout` la tient le temps de la voir), puis carte de l'espace, affiché, son
+    /// panneau focalisé ; ⌘⇧⌫ → dialogue, « Supprimer » → carte partie, dossier effacé.
+    #[gpui::test]
+    fn create_and_delete_end_to_end(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::test_support::{git_repo, wait};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let gate = dir.path().join("gate");
+        let hook = repo.join(".git/hooks/post-checkout");
+        let script = format!(
+            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n",
+            gate.display()
+        );
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let Some((mut h, shell, project)) = with_project(cx, dir.path(), &repo, false) else {
+            return;
+        };
+        create_by_keys(&mut h, "essai");
+        wait(&mut h, "ligne en attente", |h| {
+            snapshot(h, &shell).is_some_and(|s| {
+                s.operations
+                    .iter()
+                    .any(|o| o.kind == "create" && o.label == "essai")
+            })
+        });
+        assert!(!h.dialog(), "dialogue fermé à l'envoi");
+        std::fs::write(&gate, "").unwrap();
+        let path = dir.path().join("workspaces/repo/essai");
+        let created = |h: &mut crate::test_support::Harness| {
+            let s = snapshot(h, &shell)?;
+            let ws = s
+                .workspaces
+                .iter()
+                .find(|w| w.project_id == project && w.kind == "worktree")?;
+            s.operations.is_empty().then(|| ws.id.clone())
+        };
+        wait(&mut h, "carte de l'espace, affichée", |h| {
+            created(h).is_some_and(|id| shell.read_with(h.cx, |s, cx| s.current_space(cx)) == id)
+        });
+        let id = created(&mut h).unwrap();
+        let ws = snapshot(&mut h, &shell).unwrap();
+        let ws = ws.workspaces.iter().find(|w| w.id == id).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&ws.path).unwrap(),
+            std::fs::canonicalize(&path).unwrap()
+        );
+        // Le dialogue sous lequel la création a fini est parti : le clavier va au panneau de l'espace.
+        wait(&mut h, "panneau de l'espace focalisé", |h| {
+            h.active().is_some_and(|p| h.focused(&p))
+        });
+
+        h.cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-shift-backspace"
+        } else {
+            "ctrl-shift-backspace"
+        });
+        wait(&mut h, "dialogue de suppression", |h| {
+            h.cx.debug_bounds("delete-confirm").is_some()
+        });
+        // « Supprimer » s'arme après lecture de l'état et 500 ms : cliqué jusqu'à ce que la
+        // suppression parte.
+        wait(&mut h, "suppression lancée", |h| {
+            if let Some(b) = h.cx.debug_bounds("delete-confirm") {
+                h.cx.executor().advance_clock(Duration::from_millis(500));
+                h.cx.simulate_click(b.center(), gpui::Modifiers::none());
+            }
+            !h.dialog()
+        });
+        wait(&mut h, "carte partie", |h| {
+            snapshot(h, &shell)
+                .is_some_and(|s| s.workspaces.iter().all(|w| w.id != id) && s.operations.is_empty())
+        });
+        assert!(!path.exists(), "worktree effacé");
+    }
+
+    /// C8, démon réel : dans un projet dossier, la création finit au plus vite, `OperationDone` peut
+    /// précéder la réponse ; l'espace créé s'affiche quand même.
+    #[gpui::test]
+    fn folder_creation_activates(cx: &mut TestAppContext) {
+        use crate::test_support::wait;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("dossier");
+        std::fs::create_dir(&folder).unwrap();
+        let Some((mut h, shell, project)) = with_project(cx, dir.path(), &folder, true) else {
+            return;
+        };
+        let before: Vec<String> = snapshot(&mut h, &shell)
+            .unwrap()
+            .workspaces
+            .iter()
+            .map(|w| w.id.clone())
+            .collect();
+        create_by_keys(&mut h, "note");
+        wait(&mut h, "espace du dossier affiché", |h| {
+            let Some(s) = snapshot(h, &shell) else {
+                return false;
+            };
+            let current = shell.read_with(h.cx, |s, cx| s.current_space(cx));
+            s.workspaces
+                .iter()
+                .any(|w| w.project_id == project && !before.contains(&w.id) && w.id == current)
+        });
     }
 
     #[gpui::test]

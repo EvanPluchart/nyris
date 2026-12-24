@@ -33,7 +33,7 @@ use super::mouse::{
     MouseAction, MouseMode, ReportButton, ScrollAccumulator, autoscroll_lines, cell_at,
     encode_mouse, mouse_mode, side_at,
 };
-use super::quick_commands::configured_quick_commands;
+use super::quick_commands::menu_commands;
 use super::search::SearchBar;
 use super::selection::{GridPoint, MarkMove, Selection, SelectionKind, Side, mark_move};
 use super::theme::{Rgb, TermPalette, TermThemes, effective_cursor, term_palette};
@@ -74,6 +74,9 @@ const IGNORED_TOAST_EVERY: Duration = Duration::from_secs(10);
 
 pub struct TerminalView {
     pub terminal_id: String,
+    /// Espace du démon dont le panneau fait partie (`""` : hors projet, flottant) : ses commandes
+    /// rapides de projet.
+    pub workspace_id: String,
     pub model: ScreenModel,
     pub cwd: Option<String>,
     /// Titre choisi pour ce panneau (disposition), posé par l'espace de travail.
@@ -261,6 +264,7 @@ impl TerminalView {
         let inbound = listen(&link, cx);
         Self {
             terminal_id,
+            workspace_id: String::new(),
             model: ScreenModel::from_snapshot(&v1::TerminalSnapshot::default()),
             cwd: None,
             pane_title: None,
@@ -1276,11 +1280,13 @@ impl TerminalView {
                     self.paste(cx);
                 } else {
                     let uri = link_at(&self.model, at.line, at.col).map(|h| h.uri);
+                    let (quick, review) = menu_commands(&self.workspace_id, cx);
                     let menu = LinkMenu {
                         uri,
                         context: true,
-                        // Liste vide : pas de section (l'entrée « modifier » reste à la palette).
-                        quick: Some(configured_quick_commands(cx)).filter(|l| !l.is_empty()),
+                        // Rien à montrer : pas de section (l'entrée « modifier » reste à la palette).
+                        quick: Some(quick).filter(|l| !l.is_empty() || review.is_some()),
+                        review,
                         row: Some(row),
                     };
                     self.open_link_menu(menu, window, cx);
@@ -1444,6 +1450,7 @@ impl TerminalView {
                     uri: Some(uri),
                     context: false,
                     quick: None,
+                    review: None,
                     row: Some(row),
                 },
                 window,

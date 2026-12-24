@@ -10,7 +10,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use gpui::{App, Context, Task};
+use gpui::{App, Context, Entity, Global, Task, WeakEntity};
 use gpui_kit::component::notification::Notification;
 use nyris_protocol::v1;
 use nyris_protocol::v1::event::Kind;
@@ -67,6 +67,45 @@ pub struct ProjectsModel {
     /// instantané.
     settings: HashMap<String, v1::ProjectSettings>,
     settings_read: Task<()>,
+    /// Relecture demandée par un menu de terminal, à part : elle ne coupe pas celle de l'espace
+    /// affiché.
+    menu_read: Task<()>,
+}
+
+/// Modèle de la coquille, pour qui n'a pas de chemin vers elle : le menu d'un terminal (commandes
+/// rapides du projet).
+pub(crate) struct Current(WeakEntity<ProjectsModel>);
+
+impl Global for Current {}
+
+impl Current {
+    pub(crate) fn model(&self) -> Option<Entity<ProjectsModel>> {
+        self.0.upgrade()
+    }
+}
+
+/// `model` devient celui que lisent les menus des terminaux.
+pub(crate) fn set_current(model: &Entity<ProjectsModel>, cx: &mut App) {
+    cx.set_global(Current(model.downgrade()));
+}
+
+/// Projet de l'espace `workspace_id` et ses réglages déjà lus (`None` : pas encore) ; ils sont relus
+/// pour la fois suivante (C23). Espace inconnu, hors projet ou sans modèle : `None`.
+pub(crate) fn project_settings_of(
+    workspace_id: &str,
+    cx: &mut App,
+) -> Option<(String, Option<v1::ProjectSettings>)> {
+    if workspace_id.is_empty() {
+        return None;
+    }
+    let model = cx.try_global::<Current>()?.model()?;
+    model.update(cx, |m, cx| {
+        let snap = m.snapshot.as_ref()?;
+        let ws = snap.workspaces.iter().find(|w| w.id == workspace_id)?;
+        let id = ws.project_id.clone();
+        m.menu_read = m.read_settings(id.clone(), cx);
+        Some((id.clone(), m.settings.get(&id).cloned()))
+    })
 }
 
 /// Terminaux vivants de « Hors projet » : ni d'un espace, ni du flottant (`background`).
@@ -121,6 +160,7 @@ impl ProjectsModel {
             ops: Default::default(),
             settings: HashMap::new(),
             settings_read: Task::ready(()),
+            menu_read: Task::ready(()),
         }
     }
 
@@ -193,17 +233,26 @@ impl ProjectsModel {
 
     /// Relit les réglages du projet affiché. Un refus se tait : les anciens restent.
     fn refresh_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.active_project().map(|p| p.id.clone()) else {
-            return;
-        };
+        if let Some(id) = self.active_project().map(|p| p.id.clone()) {
+            self.settings_read = self.read_settings(id, cx);
+        }
+    }
+
+    /// Connexion du modèle (`None` : hors ligne).
+    pub(crate) fn conn(&self) -> Option<Arc<Connection>> {
+        self.conn.clone()
+    }
+
+    /// Relecture des réglages du projet `id`, à garder en vie ; sans démon qui les a : rien.
+    fn read_settings(&self, id: String, cx: &mut Context<Self>) -> Task<()> {
         let Some(conn) = self.conn.clone().filter(|c| worktree_supported(c)) else {
-            return;
+            return Task::ready(());
         };
         let read = {
             let (conn, id) = (conn.clone(), id.clone());
             super::call(cx, async move { conn.project_settings_get(&id).await })
         };
-        self.settings_read = cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let read = read.await;
             this.update(cx, |m, cx| match read {
                 Ok(settings) if m.is_conn(&conn) => {
@@ -214,7 +263,7 @@ impl ProjectsModel {
                 Err(e) => tracing::debug!("réglages du projet non relus : {e}"),
             })
             .ok();
-        });
+        })
     }
 
     fn is_conn(&self, conn: &Arc<Connection>) -> bool {

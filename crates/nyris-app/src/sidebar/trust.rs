@@ -24,6 +24,7 @@ use super::{call, error_text, menu, model, operations, project_conn};
 use crate::menus::show_toast;
 use crate::shell::Shell;
 use crate::terminal::hyperlink;
+use crate::terminal::quick_commands::Review;
 
 /// Portée de « Toujours » : `is_trusted` du démon ne compare plus rien, de quelque nature que soit
 /// le script.
@@ -40,8 +41,7 @@ pub enum TrustChoice {
 
 /// Invite sur `content`, d'empreinte `hash`, de nature `kind` (`setup`, `archive`, `commands`) dans
 /// le fichier `file` du dépôt ; `on` reçoit le choix, l'invite fermée. Contenu ou empreinte
-/// inconnus : rien ne s'approuve. Les commandes rapides du dépôt (T13) passent par elle.
-#[cfg_attr(not(test), expect(dead_code))]
+/// inconnus : rien ne s'approuve. Les commandes rapides du dépôt passent par elle (`review_commands`).
 pub fn prompt(
     file: &str,
     kind: &str,
@@ -52,6 +52,45 @@ pub fn prompt(
     cx: &mut App,
 ) {
     open(file, kind, content, hash, false, on, window, cx);
+}
+
+/// Invite sur les commandes non approuvées du fichier du dépôt (menu des commandes rapides) :
+/// « Faire confiance » enregistre leur empreinte, « Toujours » tout le projet ; les réglages sont
+/// relus ensuite, et le menu suivant les montre.
+pub(crate) fn review_commands(r: Review, window: &mut Window, cx: &mut App) {
+    let (file, content, hash) = (r.file.clone(), r.content.clone(), r.hash.clone());
+    let on = move |choice, _: &mut Window, cx: &mut App| {
+        let always = match choice {
+            TrustChoice::Skip => return,
+            TrustChoice::RunAndTrust => false,
+            TrustChoice::Always => true,
+        };
+        let model = cx.try_global::<model::Current>().and_then(|c| c.model());
+        let Some((model, conn)) = model.and_then(|m| Some((m.clone(), m.read(cx).conn()?))) else {
+            return crate::terminal::view::offline_hint(cx);
+        };
+        let trust = v1::HookTrust {
+            project_id: r.project_id.clone(),
+            file: r.file.clone(),
+            kind: "commands".into(),
+            hash: r.hash.clone(),
+            always,
+        };
+        let project = r.project_id.clone();
+        let sent = call(cx, async move { conn.hook_trust(trust).await });
+        cx.spawn(async move |cx| {
+            let sent = sent.await;
+            cx.update(|cx| match sent {
+                Ok(()) => model.update(cx, |m, cx| m.settings_written(&project, cx)),
+                Err(e) => show_toast(
+                    Notification::error(error_text(&e)).title("Commandes non approuvées"),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    };
+    prompt(&file, "commands", &content, &hash, on, window, cx);
 }
 
 /// `prompt` sur le script de setup `s`. Source `both` : `s.script` n'est que la part du fichier, et
@@ -996,6 +1035,89 @@ pub(crate) mod tests {
         // Un toast par identifiant : « Aucun script » s'ajoute à l'erreur au lieu de la remplacer.
         setup.lock().unwrap().file_error.clear();
         assert_eq!(run(cx), (2, 1), "« Aucun script », un autre toast");
+    }
+
+    /// Commandes du dépôt non approuvées (spec §5.11) : le menu d'un panneau de leur projet les tait
+    /// et propose « revoir », pas celui du flottant ; « Faire confiance » enregistre leur empreinte,
+    /// les réglages relus les montrent.
+    #[gpui::test]
+    fn file_commands_reviewed_from_quick_menu(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::terminal::quick_commands::menu_commands;
+
+        let trusted = Arc::new(AtomicBool::new(false));
+        let now = trusted.clone();
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, move |m| match m {
+            Method::ProjectSettingsGet(g) if g.project_id == "p-orca" => {
+                Some(Reply::ProjectSettings(v1::ProjectSettings {
+                    file: "orca.yaml".into(),
+                    commands: vec![v1::FileCommand {
+                        name: "Lint".into(),
+                        command: "pnpm lint".into(),
+                    }],
+                    commands_content: "# commands[1] Lint\npnpm lint".into(),
+                    commands_hash: HASH.into(),
+                    commands_trusted: now.load(Ordering::SeqCst),
+                    ..Default::default()
+                }))
+            }
+            Method::HookTrust(_) => {
+                now.store(true, Ordering::SeqCst);
+                None
+            }
+            _ => None,
+        });
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects
+            .update(cx, |m, cx| m.connected(conn.clone(), cx))
+            .detach();
+        let menu = |cx: &mut VisualTestContext, ws: &str| {
+            let ws = ws.to_owned();
+            cx.update(|_, cx| menu_commands(&ws, cx))
+        };
+        let labels = |list: &[crate::terminal::quick_commands::QuickCommand]| {
+            list.iter().any(|c| c.label == "Lint")
+        };
+        wait_for(cx, "réglages lus", |cx| menu(cx, "w2").1.is_some());
+        let (list, review) = menu(cx, "w2");
+        assert!(!labels(&list), "non approuvées : cachées");
+        let review = review.unwrap();
+        assert_eq!(
+            (review.file.as_str(), review.hash.as_str()),
+            ("orca.yaml", HASH)
+        );
+        assert_eq!(
+            menu(cx, ""),
+            (Vec::new(), None),
+            "flottant : rien du projet"
+        );
+        cx.update(|window, cx| review_commands(review, window, cx));
+        frame(cx);
+        assert!(cx.debug_bounds("trust-run").is_some(), "invite ouverte");
+        click(cx, "trust-run");
+        wait_for(cx, "commandes montrées", |cx| labels(&menu(cx, "w2").0));
+        assert_eq!(menu(cx, "w2").1, None);
+        let sent: Vec<_> = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|m| match m {
+                Method::HookTrust(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [v1::HookTrust {
+                project_id: "p-orca".into(),
+                file: "orca.yaml".into(),
+                kind: "commands".into(),
+                hash: HASH.into(),
+                always: false,
+            }]
+        );
     }
 
     /// « Toujours » : `always_trust`, et l'empreinte du script montré.
