@@ -1,6 +1,7 @@
 //! Commandes rapides : liste `quick_commands` de `settings.json`, envoyée au terminal depuis un
-//! menu. Bornes (libellé 80, commande 4000 caractères), défaut `[]`, lignes jointes par `"; "` et
-//! Entrée finale d'après Orca (`src/shared/terminal/quick-commands/terminal-quick-commands.ts`).
+//! menu. Bornes (libellé 80, commande 4000 caractères ; une commande du dépôt n'a que celle du démon),
+//! défaut `[]`, lignes jointes par `"; "` et Entrée finale d'après Orca
+//! (`src/shared/terminal/quick-commands/terminal-quick-commands.ts`).
 //!
 //! Par projet (spec §5.11) : une entrée qui porte `"project": "<id>"` ne sert qu'aux panneaux des
 //! espaces de ce projet, et les `commands` du fichier du dépôt s'y ajoutent une fois approuvées.
@@ -75,7 +76,8 @@ pub fn for_workspace(
     let file = file
         .iter()
         .filter(|_| trusted)
-        .filter_map(|c| from_file(c, project.clone()));
+        .enumerate()
+        .filter_map(|(i, c)| from_file(i + 1, c, project.clone()));
     globals.into_iter().chain(mine).chain(file).collect()
 }
 
@@ -174,18 +176,24 @@ fn parse(item: &Value) -> Result<QuickCommand, &'static str> {
     checked(label, command, append_enter, project)
 }
 
-/// Commande du dépôt, telle qu'approuvée : ni rognée ni jointe (`input_bytes`), refusée si elle porte
-/// un contrôle autre que `\n` (son nom, aucun) ou dépasse les bornes. Le démon refuse déjà un tel
-/// fichier ; refusée ici aussi, une commande approuvée ne s'exécute jamais autrement qu'elle ne se lit.
-fn from_file(c: &v1::FileCommand, project: Option<String>) -> Option<QuickCommand> {
+/// Commande du dépôt `n` (son numéro dans le contenu approuvé, `# commands[n]`), telle qu'approuvée : ni
+/// rognée ni jointe (`input_bytes`), sans borne de longueur ici (le démon borne le champ à 64 Kio), refusée
+/// si elle porte un contrôle autre que `\n` (son nom, aucun). Le démon refuse déjà un tel fichier ; refusée
+/// ici aussi, une commande approuvée ne s'exécute jamais autrement qu'elle ne se lit. Nom vide une fois
+/// nettoyé : « Commande n » ; trop long : coupé. Une commande approuvée n'est jamais perdue en silence.
+fn from_file(n: usize, c: &v1::FileCommand, project: Option<String>) -> Option<QuickCommand> {
     let controls = c.name.chars().any(char::is_control)
         || c.command.chars().any(|ch| ch.is_control() && ch != '\n');
-    if controls || c.command.trim().is_empty() || c.command.chars().count() > MAX_COMMAND {
+    if controls || c.command.trim().is_empty() {
         return None;
     }
-    let label = nyris_protocol::term::sanitize_title(&c.name);
-    let fits = !label.is_empty() && label.chars().count() <= MAX_LABEL;
-    fits.then(|| QuickCommand {
+    let mut label = nyris_protocol::term::sanitize_title(&c.name);
+    if label.is_empty() {
+        label = format!("Commande {n}");
+    } else if label.chars().count() > MAX_LABEL {
+        label = label.chars().take(MAX_LABEL - 1).chain(['…']).collect();
+    }
+    Some(QuickCommand {
         label,
         command: c.command.clone(),
         append_enter: true,
@@ -315,7 +323,7 @@ pub(crate) mod tests {
         assert_eq!(
             input_bytes(&list[2]),
             b"pnpm lint\r",
-            "telle qu'approuvée, puis \\n"
+            "telle qu'approuvée, puis \\r"
         );
         assert_eq!(labels(&for_workspace(&s, None, &[], false)), ["G"]);
         let (_, warnings) = of(r#"{"quick_commands":[{"label":"L","command":"x","project":3}]}"#);
@@ -363,6 +371,27 @@ pub(crate) mod tests {
         }
         let list = for_workspace(&s, Some("p1"), &[file("A\nB", "x")], true);
         assert!(list.is_empty(), "contrôle dans le nom");
+    }
+
+    /// Commande du dépôt approuvée : jamais perdue en silence. Plus de 4000 caractères : gardée entière
+    /// (le démon borne le champ à 64 Kio). Nom vide une fois nettoyé : « Commande N », N son numéro dans
+    /// le contenu approuvé (`# commands[N]`). Nom de plus de 80 caractères : coupé.
+    #[test]
+    fn file_commands_never_dropped() {
+        let s = settings("{}");
+        let long = "x".repeat(5000);
+        let files = [
+            file("Long", &long),
+            file("\u{202e}", "ls"),
+            file(&"é".repeat(100), "pwd"),
+        ];
+        let list = for_workspace(&s, Some("p1"), &files, true);
+        assert_eq!(labels(&list)[..2], ["Long", "Commande 2"]);
+        assert_eq!(list[0].command, long);
+        assert_eq!(input_bytes(&list[0]).len(), 5001);
+        assert_eq!(list[2].label.chars().count(), 80);
+        assert!(list[2].label.ends_with('…'), "{}", list[2].label);
+        assert_eq!(list[2].command, "pwd");
     }
 
     /// Fichier non approuvé : ses commandes n'apparaissent pas.
