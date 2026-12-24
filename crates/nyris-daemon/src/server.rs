@@ -674,7 +674,6 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::ProjectSettingsSet(_)
                 | Method::HookTrust(_)
                 | Method::SetupRun(_)
-                | Method::ScanFolder(_)
         )
     )
 }
@@ -840,7 +839,7 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ProjectSettingsSet(r)) => op(config::settings_set(&state.op_ctx(), r).await),
         Some(Method::HookTrust(r)) => op(trust::approve(&state.op_ctx(), r).await),
         Some(Method::SetupRun(r)) => op(runner::setup_run(&state.op_ctx(), r).await),
-        Some(Method::ScanFolder(r)) => scan::scan_folder(&state.projects, r)
+        Some(Method::ScanFolder(r)) => scan::scan_folder(&state.op_ctx(), r)
             .await
             .map_or_else(Error, response::Result::FolderScan),
         // Traités par `serve` avant d'arriver ici.
@@ -1233,7 +1232,8 @@ mod tests {
         assert!(state.projects.db().projects().unwrap().is_empty());
     }
 
-    /// `ScanFolder` est une mutation : arrêt commencé, refusé en `db`, rien d'ajouté (C11).
+    /// `ScanFolder` tient la barrière à chaque écriture seulement (hors de `mutates()`, jamais pendant
+    /// le parcours) : arrêt commencé, refusé en `db`, rien d'ajouté (C11).
     #[tokio::test]
     async fn scan_refused_during_shutdown() {
         let dir = tempfile::tempdir().unwrap();
@@ -1244,7 +1244,7 @@ mod tests {
             dry_run: false,
             as_group: true,
         });
-        assert!(mutates(Some(&scan)));
+        assert!(!mutates(Some(&scan)));
         let state = bare_state(dir.path());
         state.writes.close().await;
         let (tx, mut rx) = mpsc::channel(4);

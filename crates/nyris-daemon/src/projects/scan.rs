@@ -6,15 +6,21 @@
 //! `src/main/project-groups/nested-repo-discovery.ts`), groupe repris par sa clé de chemin
 //! (`src/main/project-groups/folder-scan-group-reuse.ts`).
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use nyris_protocol::v1;
 
+use super::add::{announce, declare, inspect};
 use super::discovery::db_err;
-use super::{Projects, add, err, lock, path_key};
+use super::operations::OpCtx;
+use super::{Projects, err, lock, path_key};
 use crate::db::{GroupRow, ProjectRow, WorkspaceRow, now_ms};
 
 /// Dossiers jamais parcourus (Orca) : outillage, VCS ; tout dossier caché aussi (`skipped`).
@@ -40,6 +46,10 @@ const SKIPPED: &[&str] = &[
 /// trouvé (Orca, C8).
 const MAX_DEPTH: usize = 4;
 const MAX_REPOS: usize = 100;
+/// Part d'un `.gitignore` lue au plus.
+const MAX_GITIGNORE: u64 = 256 * 1024;
+/// Durée d'un parcours au plus (disque lent, arbre immense) : au-delà, ce qui est trouvé, `truncated`.
+const WALK_BUDGET: Duration = Duration::from_secs(10);
 
 /// Dépôts trouvés sous un dossier, triés par chemin ; `truncated` : plus de 100.
 pub(crate) struct Found {
@@ -60,74 +70,135 @@ fn is_repo(dir: &Path) -> bool {
     dir.join(".git").symlink_metadata().is_ok()
 }
 
+/// Règles de `dir/.gitignore` : un fichier ordinaire seulement (ni FIFO, ni lien, ni périphérique,
+/// vérifié avant et après l'ouverture), 256 Kio lus au plus. Le dossier parcouru vient du client : ses
+/// fichiers ne doivent ni bloquer ni faire lire sans fin.
+fn gitignore(dir: &Path) -> Option<Gitignore> {
+    let path = dir.join(".gitignore");
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // Échangé contre une FIFO ou un lien entre le `stat` et l'ouverture : ni attente, ni lien suivi.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let file = open.open(&path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_GITIGNORE).read_to_end(&mut bytes).ok()?;
+    let mut rules = GitignoreBuilder::new(dir);
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        // Une ligne invalide est sautée, comme git.
+        let _ = rules.add_line(None, line);
+    }
+    rules.build().ok()
+}
+
+/// État du filtre du parcours.
+#[derive(Default)]
+struct Walked {
+    repos: Vec<PathBuf>,
+    /// Règles de chaque dossier lu (`None` : pas de `.gitignore` lisible).
+    rules: HashMap<PathBuf, Option<Gitignore>>,
+    timed_out: bool,
+}
+
+impl Walked {
+    /// `dir` (sous `root`) ignoré par le `.gitignore` le plus proche qui en dit quelque chose.
+    fn ignored(&mut self, root: &Path, dir: &Path) -> bool {
+        for parent in dir.ancestors().skip(1) {
+            let rules = self
+                .rules
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| gitignore(parent));
+            if let Some(rules) = rules {
+                let m = rules.matched(dir, true);
+                if m.is_ignore() || m.is_whitelist() {
+                    return m.is_ignore();
+                }
+            }
+            if parent == root {
+                break;
+            }
+        }
+        false
+    }
+}
+
 /// Dépôts sous `root` (parcouru tel quel) : la racine seule si elle en est un ; sinon les dossiers
 /// qui contiennent `.git`, relevés sans y descendre, jusqu'à `MAX_DEPTH`, sans suivre de lien, en
-/// respectant les `.gitignore` (pas `.ignore`, ni ceux de git global), 100 au plus.
+/// respectant les `.gitignore` (lus par `gitignore`, pas `.ignore` ni la configuration de git), 100 au
+/// plus, en `WALK_BUDGET` au plus.
 /// ponytail: parcours en profondeur trié là où Orca va en largeur ; la limite de 100 peut garder
-/// d'autres dépôts qu'Orca sur un très gros dossier.
+/// d'autres dépôts qu'Orca sur un très gros dossier. Le budget épuisé se dit `truncated` comme la
+/// limite (l'app dit « Limite de 100 dépôts atteinte ») ; un champ à part si cela trompe.
 pub(crate) fn walk(root: &Path) -> Found {
+    walk_until(root, Instant::now() + WALK_BUDGET)
+}
+
+fn walk_until(root: &Path, deadline: Instant) -> Found {
     if is_repo(root) {
         return Found {
             repos: vec![root.to_path_buf()],
             truncated: false,
         };
     }
-    // Enfants de la racine d'abord : un dépôt y est gardé même ignoré par son `.gitignore` (Orca),
-    // que le parcours, qui l'applique avant tout filtre, ne montrerait pas.
-    let mut repos: Vec<PathBuf> = std::fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !skipped(&e.file_name()))
-        .map(|e| e.path())
-        .filter(|p| is_repo(p))
-        .collect();
-    let found = Arc::new(Mutex::new(Vec::new()));
-    let record = found.clone();
+    let state = Arc::new(Mutex::new(Walked::default()));
+    let (shared, top) = (state.clone(), root.to_path_buf());
+    // Filtres d'`ignore` coupés : il ouvrirait chaque `.gitignore` sans précaution (FIFO, `/dev/zero`).
     let walker = WalkBuilder::new(root)
+        .standard_filters(false)
+        .require_git(false)
         .max_depth(Some(MAX_DEPTH))
         .follow_links(false)
-        .hidden(false)
-        .ignore(false)
-        .git_ignore(true)
-        .require_git(false)
-        .git_global(false)
-        .git_exclude(false)
-        .parents(false)
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(move |e| {
-            let mut found = lock(&record);
+            let mut walked = lock(&shared);
+            if Instant::now() >= deadline {
+                walked.timed_out = true;
+                return false;
+            }
             // Au-delà du 101e, plus rien n'est lu.
-            if found.len() > MAX_REPOS
+            if walked.repos.len() > MAX_REPOS
                 || !e.file_type().is_some_and(|t| t.is_dir())
                 || skipped(e.file_name())
             {
                 return false;
             }
-            if is_repo(e.path()) {
-                found.push(e.path().to_path_buf());
+            let path = e.path();
+            let repo = is_repo(path);
+            // Un enfant de la racine dépôt est gardé même ignoré par son `.gitignore` (Orca, C8).
+            if !(repo && e.depth() == 1) && walked.ignored(&top, path) {
+                return false;
+            }
+            if repo {
+                walked.repos.push(path.to_path_buf());
                 return false;
             }
             true
         })
         .build();
     walker.for_each(drop);
-    // Ordre du parcours (noms triés) = ordre des chemins : les 101 premiers suffisent à la fusion.
-    repos.append(&mut lock(&found));
-    repos.sort();
-    repos.dedup();
-    let truncated = repos.len() > MAX_REPOS;
+    let mut walked = lock(&state);
+    // Ordre du parcours (noms triés) = ordre des chemins.
+    let mut repos = std::mem::take(&mut walked.repos);
+    let truncated = repos.len() > MAX_REPOS || walked.timed_out;
     repos.truncate(MAX_REPOS);
     Found { repos, truncated }
 }
 
-/// `ScanFolder` (dans `mutates()`, sous la barrière d'écriture). Parcours hors du runtime ; puis,
-/// sauf `dry_run`, chaque dépôt ajouté par `add::add` (sa git, puis sa transaction et son
-/// `ProjectsChanged`) ; `as_group` : groupe, rangement et espace dossier en une transaction de plus.
-/// ponytail: l'arrêt du démon attend jusqu'à 100 ajouts, et les projets paraissent à la racine avant
-/// d'entrer dans le groupe ; un ajout groupé en une transaction si cela gêne.
+/// `ScanFolder`, hors de `mutates()` : la barrière d'écriture n'est tenue que pour chaque écriture en
+/// base (contrat d'`OpCtx`), jamais pendant le parcours ni la git. Arrêt commencé : refusé en `db`
+/// avant tout parcours. Sauf `dry_run`, chaque dépôt est déclaré comme `ProjectAdd` (git, puis sa
+/// transaction sous la barrière, puis sa relecture et son `ProjectsChanged`) ; `as_group` : groupe,
+/// rangement et espace dossier en une transaction de plus.
+/// ponytail: les projets paraissent à la racine avant d'entrer dans le groupe ; un ajout groupé en
+/// une transaction si cela gêne.
 pub(crate) async fn scan_folder(
-    projects: &Arc<Projects>,
+    ctx: &OpCtx,
     req: v1::ScanFolder,
 ) -> Result<v1::FolderScan, v1::Error> {
     let given = Path::new(&req.path);
@@ -149,6 +220,9 @@ pub(crate) async fn scan_folder(
             ));
         }
     };
+    if !req.dry_run {
+        drop(ctx.writes.enter().await?);
+    }
     let found = {
         let real = real.clone();
         tokio::task::spawn_blocking(move || walk(&real))
@@ -172,12 +246,21 @@ pub(crate) async fn scan_folder(
     }
     let mut added = Vec::new();
     for repo in &repos {
-        match add::add(projects, repo, false).await {
-            Ok(c) if !c.already_known => {
-                out.added.push(text(repo));
-                added.push(c.id);
+        let declared = match inspect(repo, false).await {
+            Ok(found) => {
+                let _gate = ctx.writes.enter().await?;
+                declare(&ctx.projects, &found, "imported-existing-folder")
             }
-            Ok(_) => {}
+            Err(e) => Err(e),
+        };
+        match declared {
+            Ok(written) => {
+                let created = announce(&ctx.projects, written).await;
+                if !created.already_known {
+                    out.added.push(text(repo));
+                    added.push(created.id);
+                }
+            }
             Err(e) => {
                 let rel = repo.strip_prefix(&root).unwrap_or(repo);
                 out.warnings.push(format!("{}\t{}", rel.display(), e.code));
@@ -185,8 +268,9 @@ pub(crate) async fn scan_folder(
         }
     }
     if req.as_group {
-        out.group_id = file_in_group(projects, &root, &added)?;
-        projects.changed();
+        let _gate = ctx.writes.enter().await?;
+        out.group_id = file_in_group(&ctx.projects, &root, &added)?;
+        ctx.projects.changed();
     }
     Ok(out)
 }
@@ -338,6 +422,69 @@ mod tests {
             repo(r, rel);
         }
         assert_eq!(found(r), ["kept", "plain/p"]);
+    }
+
+    /// `.gitignore` plus bas : le plus proche l'emporte (`!` réintègre), un ignoré pèse au-delà des
+    /// enfants de la racine.
+    #[test]
+    fn nested_gitignore_rules() {
+        let dir = root();
+        let r = dir.path();
+        std::fs::write(r.join(".gitignore"), "skip/\n").unwrap();
+        std::fs::create_dir_all(r.join("x")).unwrap();
+        std::fs::write(r.join("x/.gitignore"), "local/\n!skip/\n").unwrap();
+        for rel in ["x/local/l", "x/skip/s", "y/skip/t", "y/ok"] {
+            repo(r, rel);
+        }
+        assert_eq!(found(r), ["x/skip/s", "y/ok"]);
+    }
+
+    /// Budget épuisé : le parcours s'arrête, `truncated`.
+    #[test]
+    fn walk_stops_at_its_deadline() {
+        let dir = root();
+        repo(dir.path(), "x/a");
+        let f = walk_until(dir.path(), Instant::now());
+        assert_eq!((f.repos.len(), f.truncated), (0, true));
+    }
+
+    /// `walk` sur un fil à part : un parcours qui bloque fait échouer le test au lieu de le figer.
+    #[cfg(unix)]
+    fn found_in_time(root: &Path) -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = root.to_path_buf();
+        std::thread::spawn(move || tx.send(found(&dir)).unwrap());
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("parcours bloqué")
+    }
+
+    /// `.gitignore` en FIFO, à la racine et plus bas : jamais ouvert, le parcours finit et trouve
+    /// les dépôts d'à côté.
+    #[cfg(unix)]
+    #[test]
+    fn fifo_gitignore_does_not_hang() {
+        let dir = root();
+        let r = dir.path();
+        repo(r, "a");
+        repo(r, "x/b");
+        for at in [r.to_path_buf(), r.join("x")] {
+            let fifo = std::ffi::CString::new(at.join(".gitignore").to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        }
+        assert_eq!(found_in_time(r), ["a", "x/b"]);
+    }
+
+    /// `.gitignore` lien vers `/dev/zero` : jamais lu, le parcours finit.
+    #[cfg(unix)]
+    #[test]
+    fn device_gitignore_is_not_read() {
+        let dir = root();
+        let r = dir.path();
+        repo(r, "a");
+        repo(r, "x/b");
+        std::os::unix::fs::symlink("/dev/zero", r.join(".gitignore")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", r.join("x/.gitignore")).unwrap();
+        assert_eq!(found_in_time(r), ["a", "x/b"]);
     }
 
     #[test]
