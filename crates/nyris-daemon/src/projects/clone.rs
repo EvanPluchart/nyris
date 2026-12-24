@@ -446,49 +446,74 @@ fn message(text: &str, url: &str) -> String {
 }
 
 /// `text` sans les identifiants ni les paramètres de `url`, ni ceux d'une autre adresse (réécrite par
-/// `insteadOf`).
+/// `insteadOf`). Motifs et secrets sont cherchés dans `text` tel quel, puis leur union masquée d'un coup :
+/// l'un ne peut pas cacher l'autre.
 fn redact(text: &str, url: &str) -> String {
-    static RULES: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
+    // Le groupe `s` est masqué.
+    static RULES: LazyLock<[Regex; 3]> = LazyLock::new(|| {
         let re = |pattern| Regex::new(pattern).expect("motif constant");
         [
             // Un nom seul peut être un jeton.
-            (re(r#"(https?://)[^\s'"]*@"#), "$1***@"),
+            re(r#"https?://(?<s>[^\s'"]*)@"#),
             // `nom:secret@`, avec ou sans schéma ; pas `git@hôte:`.
-            (re(r#"[^\s'"/:]+:[^\s'"/][^\s'"]*@"#), "***@"),
-            (re(r#"(https?://[^\s'"?]*)\?[^\s'"]*"#), "$1?***"),
+            re(r#"(?<s>[^\s'"/:]+:[^\s'"/][^\s'"]*)@"#),
+            re(r#"https?://[^\s'"?]*\?(?<s>[^\s'"]*)"#),
         ]
     });
-    let mut text = text.to_owned();
-    let mut secrets = Vec::new();
-    // D'abord tel que donné : un secret mal encodé peut porter ce qui borne les motifs.
+    let mut spans: Vec<(usize, usize)> = RULES
+        .iter()
+        .flat_map(|rule| rule.captures_iter(text))
+        .filter_map(|c| c.name("s").map(|s| (s.start(), s.end())))
+        .collect();
+    let mut find = |needle: &str, after: &str| {
+        let found = text
+            .match_indices(needle)
+            .map(|(at, _)| (at, at + needle.len()));
+        let found = found.filter(|&(_, end)| text[end..].starts_with(after));
+        spans.extend(found);
+    };
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    if let Some((user, _)) = rest.rsplit_once('@').filter(|_| !local(url)) {
-        let password = user.split_once(':').map(|(_, password)| password);
-        if password.is_some() || url.starts_with("http") {
-            for secret in [Some(user), password].into_iter().flatten() {
-                text = text.replace(&format!("{secret}@"), "***@");
+    if let Some((userinfo, _)) = rest.rsplit_once('@').filter(|_| !local(url)) {
+        let (user, password) = match userinfo.split_once(':') {
+            Some((user, password)) => (user, Some(password)),
+            None => (userinfo, None),
+        };
+        let http = url.starts_with("http");
+        // Tel que donné, devant `@` : un secret mal encodé peut porter ce qui borne les motifs.
+        if password.is_some() || http {
+            find(userinfo, "@");
+            if let Some(password) = password {
+                find(password, "@");
             }
         }
-        // Répété seul, tel quel ou décodé : le mot de passe, ou le nom d'une adresse http(s) sans mot de
-        // passe (un jeton). ponytail: moins de 4 octets n'est pas masqué seul, cela effacerait n'importe
-        // quelles lettres du message.
-        let token = (password.is_none() && url.starts_with("http")).then_some(user);
-        secrets = [password, token]
-            .into_iter()
-            .flatten()
-            .flat_map(|secret| [secret.to_owned(), percent_decode(secret)])
-            .filter(|secret| secret.len() >= 4)
-            .collect();
-        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        // Répétés seuls, tels quels ou décodés : le mot de passe, et le nom d'une adresse http(s) (un jeton,
+        // même suivi d'un mot de passe factice). ponytail: moins de 4 octets n'est pas masqué seul, cela
+        // effacerait n'importe quelles lettres du message.
+        let secrets = [password, http.then_some(user)].into_iter().flatten();
+        for secret in secrets.flat_map(|secret| [secret.to_owned(), percent_decode(secret)]) {
+            if secret.len() >= 4 {
+                find(&secret, "");
+            }
+        }
     }
-    for (pattern, with) in RULES.iter() {
-        text = pattern.replace_all(&text, *with).into_owned();
+    spans.retain(|(start, end)| start < end);
+    spans.sort_unstable();
+    let mut union: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        match union.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => union.push((start, end)),
+        }
     }
-    // Après les motifs : un secret qui serait un de leurs mots (`https`) ne les empêche pas de jouer.
-    for secret in secrets {
-        text = text.replace(&secret, "***");
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end) in union {
+        out.push_str(&text[at..start]);
+        out.push_str("***");
+        at = end;
     }
-    text
+    out.push_str(&text[at..]);
+    out
 }
 
 /// `%XX` décodés ; le reste tel quel.
@@ -829,6 +854,23 @@ mod tests {
                 "https://u:https@h/r?token=x",
                 "'https://u:https@h/r?token=x/'",
                 "'***://***@h/r?***'",
+            ),
+            // Jeton en nom, avec un mot de passe factice ou vide.
+            (
+                "https://ghp_T0KEN:x-oauth-basic@h/r",
+                "remote: ghp_T0KEN refusé, 'https://ghp_T0KEN:x-oauth-basic@h/r/'",
+                "remote: *** refusé, 'https://***@h/r/'",
+            ),
+            (
+                "https://ghp_T0KEN:@h/r",
+                "remote: ghp_T0KEN refusé, 'https://ghp_T0KEN:@h/r/'",
+                "remote: *** refusé, 'https://***@h/r/'",
+            ),
+            // `:` et `@` dans le mot de passe, répété seul : un motif n'en masque pas qu'une partie.
+            (
+                "https://u:pa:ss@w0rd@h/r",
+                "remote: pa:ss@w0rd refusé",
+                "remote: *** refusé",
             ),
             // Git ajoute un `/` à l'URL.
             (
