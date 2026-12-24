@@ -195,13 +195,15 @@ pub(crate) fn monogram(name: &str, taken: &HashSet<String>) -> String {
 /// Image `data:` PNG ou WebP d'une icône ; autre chose (`https:`, base64 invalide) : rien.
 fn data_image(icon: &Value) -> Option<Arc<gpui::Image>> {
     let src = icon["src"].as_str()?;
-    let (format, data) = match src.split_once(";base64,")? {
-        ("data:image/png", data) => (ImageFormat::Png, data),
-        ("data:image/webp", data) => (ImageFormat::Webp, data),
+    let data = match src.split_once(";base64,")? {
+        ("data:image/png" | "data:image/webp", data) => data,
         _ => return None,
     };
     let data: String = data.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = STANDARD.decode(data).ok()?;
+    // Icône gardée ou importée : même en-tête exigé qu'à l'envoi (taille, pas d'animation), format
+    // pris des octets. Le démon borne déjà son poids (400 Kio).
+    let format = header(&bytes).ok()?;
     Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
 }
 
@@ -259,19 +261,106 @@ const MAX_IMAGE: usize = 256 * 1024;
 const TOO_BIG: &str = "Image trop lourde (256 Kio au plus)";
 const BAD_FORMAT: &str = "Format non pris en charge (PNG ou WebP)";
 const UNREADABLE: &str = "Image illisible";
+/// Plus grand côté accepté. La marque fait 16 px, et GPUI décode l'image entière : un petit fichier
+/// qui annonce des dimensions énormes, ou beaucoup d'images animées, serait une bombe de
+/// décompression.
+const MAX_SIDE: u32 = 1024;
+const TOO_WIDE: &str = "Image trop grande (1024 px de côté au plus)";
+const ANIMATED: &str = "Image animée non prise en charge";
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+fn u32_be(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        b.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+fn u32_le(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        b.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+/// PNG ou WebP fixe d'au plus `MAX_SIDE` px de côté, lu dans son en-tête sans le décoder.
+fn header(bytes: &[u8]) -> Result<ImageFormat, &'static str> {
+    let (format, (w, h)) = if bytes.starts_with(&PNG_MAGIC) {
+        (ImageFormat::Png, png_size(bytes)?)
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        (ImageFormat::Webp, webp_size(bytes)?)
+    } else {
+        return Err(BAD_FORMAT);
+    };
+    match (w, h) {
+        (0, _) | (_, 0) => Err(UNREADABLE),
+        _ if w > MAX_SIDE || h > MAX_SIDE => Err(TOO_WIDE),
+        _ => Ok(format),
+    }
+}
+
+/// Taille d'un PNG (`IHDR`, premier bloc) ; un `acTL` avant `IDAT` en fait un APNG.
+fn png_size(b: &[u8]) -> Result<(u32, u32), &'static str> {
+    if b.get(12..16) != Some(b"IHDR") {
+        return Err(UNREADABLE);
+    }
+    let (Some(w), Some(h)) = (u32_be(b, 16), u32_be(b, 20)) else {
+        return Err(UNREADABLE);
+    };
+    let mut at = 8usize;
+    while let (Some(len), Some(kind)) = (u32_be(b, at), b.get(at + 4..at + 8)) {
+        match kind {
+            b"acTL" => return Err(ANIMATED),
+            b"IDAT" | b"IEND" => break,
+            _ => at = at.saturating_add(12).saturating_add(len as usize),
+        }
+    }
+    Ok((w, h))
+}
+
+/// Taille d'un WebP (bloc `VP8X`, `VP8L` ou `VP8 `, le premier trouvé) ; animé (drapeau de `VP8X`,
+/// bloc `ANIM` ou `ANMF`) : refusé.
+fn webp_size(b: &[u8]) -> Result<(u32, u32), &'static str> {
+    let u24 = |d: &[u8]| u32::from_le_bytes([d[0], d[1], d[2], 0]);
+    let u14 = |d: &[u8]| u32::from(u16::from_le_bytes([d[0], d[1]]) & 0x3fff);
+    let mut size = None;
+    let mut at = 12usize;
+    while let (Some(kind), Some(len)) = (b.get(at..at + 4), u32_le(b, at + 4)) {
+        let data = b.get(at + 8..).unwrap_or_default();
+        let found = match kind {
+            b"ANIM" | b"ANMF" => return Err(ANIMATED),
+            b"VP8X" if data.first().is_some_and(|flags| flags & 0x02 != 0) => {
+                return Err(ANIMATED);
+            }
+            b"VP8X" => data.get(4..10).map(|d| (u24(d) + 1, u24(&d[3..]) + 1)),
+            b"VP8L" => data.get(..5).filter(|d| d[0] == 0x2f).map(|d| {
+                let v = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
+                ((v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1)
+            }),
+            b"VP8 " => data
+                .get(..10)
+                .filter(|d| d[3..6] == [0x9d, 0x01, 0x2a])
+                .map(|d| (u14(&d[6..]), u14(&d[8..]))),
+            _ => None,
+        };
+        size = size.or(found);
+        // Bloc complété à un nombre pair d'octets.
+        let len = len as usize;
+        at = at
+            .saturating_add(8)
+            .saturating_add(len)
+            .saturating_add(len & 1);
+    }
+    size.ok_or(UNREADABLE)
+}
 
 /// `icon_json` d'une image venue de `source` (`upload`, `file`) : 256 Kio au plus, PNG ou WebP
-/// reconnu à ses octets magiques, type MIME pris d'eux.
+/// reconnu à ses octets magiques (type MIME pris d'eux), fixe, 1024 px de côté au plus (`header`).
 fn encode(bytes: &[u8], source: &str) -> Result<String, &'static str> {
     if bytes.len() > MAX_IMAGE {
         return Err(TOO_BIG);
     }
-    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
-        "png"
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        "webp"
-    } else {
-        return Err(BAD_FORMAT);
+    let mime = match header(bytes)? {
+        ImageFormat::Png => "png",
+        _ => "webp",
     };
     let src = format!("data:image/{mime};base64,{}", STANDARD.encode(bytes));
     Ok(json!({"type": "image", "src": src, "source": source}).to_string())
@@ -448,7 +537,7 @@ pub(crate) fn open(
     let view = cx.new(|cx| IconDialog::new(conn, project, root, window, cx));
     let spec = form::Spec {
         id: "icon",
-        title: format!("Icône et couleur de {}", project.name).into(),
+        title: "Icône et couleur".into(),
         submit: "Enregistrer",
     };
     form::show(spec, view, window, cx);
@@ -877,9 +966,37 @@ pub(crate) mod tests {
         );
     }
 
+    /// WebP fait de ces blocs.
+    fn webp(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut body = b"WEBP".to_vec();
+        for (kind, data) in chunks {
+            body.extend_from_slice(*kind);
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                body.push(0);
+            }
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend(body);
+        out
+    }
+
+    /// `VP8X` : drapeaux, puis largeur et hauteur moins un sur 24 bits.
+    fn vp8x(flags: u8, w: u32, h: u32) -> Vec<u8> {
+        let mut d = vec![flags, 0, 0, 0];
+        d.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
+        d.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
+        d
+    }
+
+    /// WebP sans perte de 1 × 1 px (en-tête seulement).
+    const VP8L: [u8; 5] = [0x2f, 0, 0, 0, 0];
+
     #[test]
     fn webp_is_labelled_webp() {
-        let webp = b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00";
+        let webp = &webp(&[(b"VP8L", &VP8L)]);
         let json: serde_json::Value = serde_json::from_str(&image_icon(webp).unwrap()).unwrap();
         assert!(
             json["src"]
@@ -898,6 +1015,73 @@ pub(crate) mod tests {
             &image_icon(webp).unwrap(),
         )]));
         assert!(matches!(&m["w"], Mark::Image(i) if i.format == gpui::ImageFormat::Webp));
+    }
+
+    /// Bombe de décompression : dimensions lues dans l'en-tête, 1024 px de côté au plus ; images
+    /// animées refusées. À l'envoi comme pour une icône gardée (importée d'Orca).
+    #[test]
+    fn image_header_refuses_huge_or_animated() {
+        let too_wide = Err("Image trop grande (1024 px de côté au plus)");
+        let mut huge = PNG;
+        huge[16..20].copy_from_slice(&2000u32.to_be_bytes());
+        assert_eq!(image_icon(&huge), too_wide);
+        let mut side = PNG;
+        side[16..20].copy_from_slice(&1024u32.to_be_bytes());
+        side[20..24].copy_from_slice(&1024u32.to_be_bytes());
+        assert!(image_icon(&side).is_ok(), "1024 px tout juste");
+        let mut tall = PNG;
+        tall[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(image_icon(&tall), too_wide);
+        assert_eq!(
+            image_icon(&PNG[..20]),
+            Err("Image illisible"),
+            "en-tête coupé"
+        );
+
+        // APNG : `acTL` entre `IHDR` et `IDAT`.
+        let mut apng = PNG[..33].to_vec();
+        apng.extend_from_slice(&[0, 0, 0, 8]);
+        apng.extend_from_slice(b"acTL");
+        apng.extend_from_slice(&[0; 12]);
+        apng.extend_from_slice(&PNG[33..]);
+        assert_eq!(image_icon(&apng), Err("Image animée non prise en charge"));
+
+        let huge_webp = webp(&[(b"VP8X", &vp8x(0, 2000, 1)), (b"VP8L", &VP8L)]);
+        assert_eq!(image_icon(&huge_webp), too_wide);
+        let mut lossy = [0u8; 10];
+        lossy[3..6].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        lossy[6..8].copy_from_slice(&1500u16.to_le_bytes());
+        lossy[8..10].copy_from_slice(&16u16.to_le_bytes());
+        assert_eq!(image_icon(&webp(&[(b"VP8 ", &lossy)])), too_wide);
+        assert_eq!(image_icon(&webp(&[])), Err("Image illisible"));
+        for animated in [
+            webp(&[(b"VP8X", &vp8x(0x02, 1, 1))]),
+            webp(&[
+                (b"VP8X", &vp8x(0, 1, 1)),
+                (b"ANIM", &[0; 6]),
+                (b"VP8L", &VP8L),
+            ]),
+            webp(&[(b"VP8L", &VP8L), (b"ANMF", &[0; 16])]),
+        ] {
+            assert_eq!(
+                image_icon(&animated),
+                Err("Image animée non prise en charge")
+            );
+        }
+
+        // Icône gardée trop grande ou animée : lettres, jamais décodée.
+        let stored = |bytes: &[u8]| {
+            let src = format!("data:image/png;base64,{}", STANDARD.encode(bytes));
+            json!({"type": "image", "src": src, "source": "upload"}).to_string()
+        };
+        let m = marks(&snap(vec![
+            project("huge", "huge", 1, &stored(&huge)),
+            project("apng", "apng", 2, &stored(&apng)),
+        ]));
+        assert_eq!(
+            (letters(&m, "huge"), letters(&m, "apng")),
+            ("HU".into(), "AP".into())
+        );
     }
 
     fn write(root: &Path, rel: &str, bytes: &[u8]) {
