@@ -1358,7 +1358,8 @@ mod tests {
     }
 
     /// L'arrêt commence en plein ajout : l'étape 4 de `run` finit sans attendre le dépôt en cours,
-    /// aucun projet hors du groupe ; le client reçoit `db`.
+    /// aucun projet hors du groupe ; le client reçoit ce qui est fait (`a`), `b` et `c` dits non
+    /// ajoutés (règle du contrôleur, tour de correction 1 de J3d T2).
     #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_mid_scan_stops_promptly() {
@@ -1379,10 +1380,12 @@ mod tests {
         std::fs::write(&go, "").unwrap();
         assert!(stopped.is_ok(), "arrêt retenu par le parcours");
         requester.await.unwrap();
-        match reply(rx.recv().await.unwrap()) {
-            response::Result::Error(e) => assert_eq!(e.code, "db"),
-            other => panic!("refus attendu : {other:?}"),
-        }
+        let done = match reply(rx.recv().await.unwrap()) {
+            response::Result::FolderScan(done) => done,
+            other => panic!("ajout partiel attendu : {other:?}"),
+        };
+        assert_eq!(done.added, [root.join("a").display().to_string()]);
+        assert_eq!(done.warnings, ["b\tdb", "c\tdb"]);
         let projects = state.projects.db().projects().unwrap();
         assert_eq!(projects.len(), 1);
         assert!(projects[0].group_id.is_some(), "{projects:?}");

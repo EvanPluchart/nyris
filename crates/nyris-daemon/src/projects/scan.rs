@@ -242,18 +242,38 @@ pub(crate) async fn scan_folder(
         return preview(ctx, root, real).await.map(|(_, out)| out);
     }
     drop(ctx.writes.enter().await?);
+    let progress = Arc::new(Mutex::new(Progress::default()));
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
-        let task = ctx.clone();
+        let (task, shared, given) = (ctx.clone(), progress.clone(), root.clone());
         let mut launches = lock(&ctx.projects.operations.launches);
         while launches.try_join_next().is_some() {}
         launches.spawn(async move {
             // Personne n'attend plus (client parti) : l'ajout est fait quand même.
-            let _ = tx.send(add_all(&task, req, root, real).await);
+            let _ = tx.send(add_all(&task, req, given, real, &shared).await);
         });
     }
-    rx.await
-        .unwrap_or_else(|_| Err(err("db", "daemon shutting down")))
+    // Tâche finie, ou abandonnée par l'arrêt du démon (`rx` fermé) : ce qui est fait est rendu.
+    if let Ok(Err(e)) = rx.await {
+        return Err(e);
+    }
+    let Progress { mut out, done } = std::mem::take(&mut *lock(&progress));
+    let left: Vec<String> = out.repos.iter().skip(done).cloned().collect();
+    for repo in left {
+        let rel = Path::new(&repo)
+            .strip_prefix(&root)
+            .map_or(repo.clone(), text);
+        out.warnings.push(format!("{rel}\tdb"));
+    }
+    Ok(out)
+}
+
+/// Avancée d'un ajout : sa réponse, et le nombre de dépôts traités (les suivants n'ont pas été
+/// ajoutés).
+#[derive(Default)]
+struct Progress {
+    out: v1::FolderScan,
+    done: usize,
 }
 
 /// Parcours de `real` hors du runtime ; dépôts rendus sous `root`, et la réponse à blanc.
@@ -291,60 +311,72 @@ fn text(p: &Path) -> String {
 
 /// L'ajout : groupe (et espace dossier de la racine) d'abord, puis chaque dépôt déclaré et rangé dans
 /// ce groupe en une même transaction, sous la barrière ; sa git et sa relecture hors d'elle (contrat
-/// d'`OpCtx`). Interrompu (arrêt), jamais un projet hors de son groupe ; ce qui est fait est rendu,
-/// avec un avertissement.
+/// d'`OpCtx`). Avancée tenue dans `progress` à chaque dépôt : interrompu (arrêt), ce qui est fait est
+/// rendu, et jamais un projet hors de son groupe.
 async fn add_all(
     ctx: &OpCtx,
     req: v1::ScanFolder,
     root: PathBuf,
     real: PathBuf,
-) -> Result<v1::FolderScan, v1::Error> {
-    let (repos, mut out) = preview(ctx, root.clone(), real).await?;
+    progress: &Mutex<Progress>,
+) -> Result<(), v1::Error> {
+    let stopping = &ctx.projects.operations.stopping;
+    let (repos, out) = preview(ctx, root.clone(), real).await?;
+    // Arrêt commencé pendant le parcours : rien d'écrit, pas même un groupe vide.
+    if stopping.load(Ordering::SeqCst) {
+        return Err(err("db", "daemon shutting down"));
+    }
+    lock(progress).out = out;
     let group = if req.as_group || !req.group_id.is_empty() {
         let _gate = ctx.writes.enter().await?;
         let group = ensure_group(&ctx.projects, &root, &req.group_id)?;
         ctx.projects.changed();
-        out.group_id = group.clone();
+        lock(progress).out.group_id = group.clone();
         Some(group)
     } else {
         None
     };
-    let stopping = &ctx.projects.operations.stopping;
     for repo in &repos {
-        let refused = |code: &str| {
-            let rel = repo.strip_prefix(&root).unwrap_or(repo);
-            format!("{}\t{code}", rel.display())
-        };
         if stopping.load(Ordering::SeqCst) {
-            out.warnings.push(refused("db"));
             break;
         }
         let declared = match inspect(repo, false).await {
-            Ok(found) => match ctx.writes.enter().await {
-                Ok(_gate) => declare_in(
+            Ok(found) => {
+                // Refus : arrêt commencé ; ce dépôt et les suivants sont dits non ajoutés.
+                let Ok(_gate) = ctx.writes.enter().await else {
+                    break;
+                };
+                declare_in(
                     &ctx.projects,
                     &found,
                     "imported-existing-folder",
                     group.as_deref(),
-                ),
-                Err(e) => {
-                    out.warnings.push(refused(&e.code));
-                    break;
-                }
-            },
+                )
+            }
             Err(e) => Err(e),
         };
-        match declared {
-            Ok(written) => {
-                let created = announce(&ctx.projects, written).await;
-                if !created.already_known {
-                    out.added.push(text(repo));
+        let written = {
+            let mut p = lock(progress);
+            p.done += 1;
+            match declared {
+                Ok(written) => {
+                    if written.1.is_some() {
+                        p.out.added.push(text(repo));
+                    }
+                    written
+                }
+                Err(e) => {
+                    let rel = repo.strip_prefix(&root).unwrap_or(repo);
+                    p.out
+                        .warnings
+                        .push(format!("{}\t{}", rel.display(), e.code));
+                    continue;
                 }
             }
-            Err(e) => out.warnings.push(refused(&e.code)),
-        }
+        };
+        announce(&ctx.projects, written).await;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Groupe des projets ajoutés, avec son espace dossier au chemin de la racine (créé s'il n'en a pas de
