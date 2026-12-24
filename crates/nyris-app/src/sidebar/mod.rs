@@ -191,6 +191,10 @@ pub fn warning_text(code: &str) -> String {
             "Copie de .worktreeinclude arrêtée : 2 Gio ou 50 000 entrées atteints".into()
         }
         "include_copy_failed" => "Une entrée de .worktreeinclude n'a pas été copiée".into(),
+        "include_not_ignored" => {
+            "Entrée de .worktreeinclude non ignorée par la branche du nouvel espace : non copiée"
+                .into()
+        }
         _ => mask(code),
     }
 }
@@ -391,6 +395,7 @@ mod tests {
             "base_fetch_failed",
             "base_refresh_dirty",
             "include_copy_failed",
+            "include_not_ignored",
         ] {
             assert!(
                 warnings.contains(code),

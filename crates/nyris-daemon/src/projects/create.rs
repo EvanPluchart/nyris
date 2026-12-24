@@ -1975,6 +1975,9 @@ pub(crate) mod tests {
         let (repo, ctx) = bench(dir.path());
         let checkout = ctx.projects.db().checkouts().unwrap().remove(0);
         std::fs::write(repo.join(".gitignore"), ".ro/\n").unwrap();
+        // Commité : la branche du nouvel espace doit l'ignorer aussi.
+        sh_git(&repo, &["add", ".gitignore"]);
+        sh_git(&repo, &["commit", "-q", "--no-verify", "-m", "ignore"]);
         std::fs::write(repo.join(".worktreeinclude"), ".ro\n").unwrap();
         std::fs::create_dir(repo.join(".ro")).unwrap();
         std::fs::write(repo.join(".ro/f"), "F").unwrap();

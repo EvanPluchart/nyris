@@ -420,8 +420,8 @@ fn copy_link(source: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 /// Copie dans `worktree` les entrées de `.worktreeinclude` du checkout principal `primary` : existantes,
-/// ignorées par git, cible absente. Une entrée qui ne tient plus dans `budget` arrête tout avant d'être
-/// entamée. Rend les avertissements ; rien n'est bloquant.
+/// ignorées par git là et par la branche du nouvel espace, cible absente. Une entrée qui ne tient plus dans
+/// `budget` arrête tout avant d'être entamée. Rend les avertissements ; rien n'est bloquant.
 pub(crate) async fn copy_includes(primary: &Path, worktree: &Path, budget: Budget) -> Vec<String> {
     let mut warnings = Vec::new();
     let file = primary.join(INCLUDE_FILE);
@@ -450,6 +450,19 @@ pub(crate) async fn copy_includes(primary: &Path, worktree: &Path, budget: Budge
             continue;
         }
         if !ignored(primary, &rel).await {
+            continue;
+        }
+        // La branche du nouvel espace a sa propre `.gitignore` : ce qu'elle n'ignore pas y serait commité
+        // au prochain `git add -A`. Demandé avant d'écrire ; un dossier absent ne répond à un motif
+        // `dossier/` qu'avec la barre finale. À travers un lien : `include_copy_failed` plus bas.
+        let dir = source.symlink_metadata().is_ok_and(|m| m.is_dir());
+        let probe = if dir { format!("{rel}/") } else { rel.clone() };
+        if !through_link(worktree, &rel) && !ignored(worktree, &probe).await {
+            tracing::warn!(
+                rel,
+                "entrée non ignorée par la branche du nouvel espace : non copiée"
+            );
+            push(&mut warnings, "include_not_ignored");
             continue;
         }
         let copied = match measure(&source, left) {
@@ -485,14 +498,28 @@ mod tests {
     use crate::projects::git;
     use crate::projects::test_git::{isolated_env, repo, sh_git};
 
-    /// Dépôt `<dir>/repo` qui ignore `ignore` (lignes de `.gitignore`), et un worktree cible vide `<dir>/wt`.
+    /// Dépôt `<dir>/repo` qui ignore `ignore` (`.gitignore` commité), et son worktree lié `<dir>/wt`, qui
+    /// l'ignore aussi : une copie n'y va que si la branche du nouvel espace l'ignore.
     fn bench(dir: &Path, ignore: &str) -> (PathBuf, PathBuf) {
         let repo = repo(dir);
         git::set_env(isolated_env(dir));
         std::fs::write(repo.join(".gitignore"), ignore).unwrap();
+        sh_git(&repo, &["add", ".gitignore"]);
+        sh_git(&repo, &["commit", "-q", "--no-verify", "-m", "ignore"]);
         let wt = dir.join("wt");
-        std::fs::create_dir(&wt).unwrap();
+        sh_git(
+            &repo,
+            &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+        );
         (repo, wt)
+    }
+
+    /// Entrées de `wt` hors de ce que git y a mis (`.git`, `.gitignore`).
+    fn added(wt: &Path) -> usize {
+        let entries = std::fs::read_dir(wt)
+            .unwrap()
+            .map(|e| e.unwrap().file_name());
+        entries.filter(|n| n != ".git" && n != ".gitignore").count()
     }
 
     fn write(path: &Path, text: &str) {
@@ -647,7 +674,7 @@ mod tests {
         );
         let warnings = copy_includes(&repo, &wt, BUDGET).await;
         assert_eq!(warnings, ["include_copy_failed"]);
-        assert_eq!(std::fs::read_dir(&wt).unwrap().count(), 0);
+        assert_eq!(added(&wt), 0);
     }
 
     /// Jonction (repli sans droit de lien symbolique) : retirée sans suivre.
@@ -780,7 +807,7 @@ mod tests {
         };
         let warnings = copy_includes(&repo, &wt, small).await;
         assert_eq!(warnings, ["include_budget_exceeded"]);
-        assert_eq!(std::fs::read_dir(&wt).unwrap().count(), 0);
+        assert_eq!(added(&wt), 0);
 
         let two = Budget {
             bytes: 2 << 30,
@@ -790,6 +817,23 @@ mod tests {
         assert_eq!(warnings, ["include_budget_exceeded"]);
         let copied = [".a", ".b", ".c"].map(|f| wt.join(f).exists());
         assert_eq!(copied, [true, true, false]);
+    }
+
+    /// Ignoré par le checkout principal, pas par la branche du nouvel espace : jamais copié (un `git add -A`
+    /// l'y commiterait), `include_not_ignored`. Un dossier que la branche ignore (`.secrets/`, qui ne
+    /// vise qu'un dossier) est copié.
+    #[tokio::test]
+    async fn copy_needs_the_new_branch_to_ignore_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, wt) = bench(dir.path(), ".secrets/\n");
+        write(&repo.join(".gitignore"), ".secrets/\n.env\n");
+        write(&repo.join(".worktreeinclude"), ".env\n.secrets\n");
+        write(&repo.join(".env"), "SECRET=1");
+        write(&repo.join(".secrets/a"), "A");
+        let warnings = copy_includes(&repo, &wt, BUDGET).await;
+        assert_eq!(warnings, ["include_not_ignored"]);
+        assert!(!wt.join(".env").exists());
+        assert_eq!(read(&wt.join(".secrets/a")), "A");
     }
 
     #[tokio::test]
