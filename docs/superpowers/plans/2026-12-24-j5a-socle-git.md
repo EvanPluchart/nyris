@@ -188,10 +188,15 @@ Règles du dépôt et de la machine :
 **Interfaces :**
 - Produces :
   - `git.proto` (en-tête : capacité `git.v1`, chaînes vides = absent, feuille sans import) :
-    - Requêtes : `GitWatch { repeated string workspace_ids = 1; }` ; `GitStatusGet { string workspace_id = 1; }` ;
+    - Requêtes : `GitWatch { repeated string workspace_ids = 1; string selected = 2; repeated string visible = 3; }`
+      (`selected` : espace de la fenêtre active ; `visible` : espaces montrés par une fenêtre ; ignorés par J5a, remplis
+      par l'app et lus par la cadence des hébergeurs à partir de J5d) ; `GitStatusGet { string workspace_id = 1; }` ;
       `enum ConflictSide { CONFLICT_SIDE_NONE = 0; CONFLICT_SIDE_CURRENT = 1; CONFLICT_SIDE_INCOMING = 2; }` ;
-      `GitStage { string workspace_id = 1; repeated string paths = 2; bytes patch = 3; bool unstage = 4;
-      ConflictSide take = 5; }` ; `GitDiscard { string workspace_id = 1; repeated string paths = 2; bytes patch = 3;
+      `HunkRef { string old_blob = 1; string new_blob = 2; uint32 old_start = 3; uint32 old_lines = 4; uint32
+      new_start = 5; uint32 new_lines = 6; }` (un bloc d'un diff servi par J5b : blobs `--full-index` et en-tête `@@` ;
+      le diff relu est déduit du geste : indexer et abandonner → worktree contre index, `unstage` → index contre HEAD) ;
+      `GitStage { string workspace_id = 1; repeated string paths = 2; HunkRef hunk = 3; bool unstage = 4;
+      ConflictSide take = 5; }` ; `GitDiscard { string workspace_id = 1; repeated string paths = 2; HunkRef hunk = 3;
       bool allow_permanent = 4; }` ; `enum GitThen { GIT_THEN_NONE = 0; GIT_THEN_PUSH = 1; GIT_THEN_SYNC = 2; }` ;
       `GitCommit { string workspace_id = 1; string message = 2; bool amend = 3; GitThen then = 4; }` ;
       `enum GitRemoteKind { …_UNSPECIFIED = 0; FETCH = 1; PULL = 2; PUSH = 3; PUBLISH = 4; SYNC = 5; FAST_FORWARD = 6; }`
@@ -531,12 +536,12 @@ server.rs (bras, `WriteGate::closing`),projects/operations.rs}` ; Test : `#[cfg(
     - `pub(crate) fn has_markers(text: &[u8]) -> bool` : une ligne qui commence par `<<<<<<< ` ou `>>>>>>> `, ou qui
       vaut exactement `=======` (fin `\r` retirée) ; un fichier binaire (NUL dans les 8 192 premiers octets) n'en a
       jamais.
-    - `pub(crate) async fn stage(ctx, req: v1::GitStage) -> Result<(), v1::Error>` : `patch` non vide → `unsupported`
+    - `pub(crate) async fn stage(ctx, req: v1::GitStage) -> Result<(), v1::Error>` : `hunk` présent → `unsupported`
       (J5b) ; `unstage` → `reset -q --` (HEAD sans commit : `rm --cached -q --`) ; sinon `add --` ; au-delà de 50
       chemins, `--pathspec-from-file=- --pathspec-file-nul` sur stdin (Orca) ; un chemin en conflit sans `take` →
       `conflicts` « conflict markers left in <path> » s'il a des marqueurs ; `take` → `checkout --ours|--theirs --`
       puis `add` (côté absent de l'index : `rm -q --`) ; `Cadence::resume` (geste).
-    - `pub(crate) async fn discard(ctx, req: v1::GitDiscard) -> Result<(), v1::Error>` : `patch` non vide →
+    - `pub(crate) async fn discard(ctx, req: v1::GitDiscard) -> Result<(), v1::Error>` : `hunk` présent →
       `unsupported` ; chemins suivis → `restore --worktree --` ; non suivis → supprimés ; avant : taille des non suivis
       (`std::fs`, liens non suivis, arrêt dès 100 Mo) ; au-delà de 100 Mo sans `allow_permanent` → `too_large`
       « <N> bytes of untracked files » ; avec : suppression définitive, rien au journal ; sinon `snapshot::take`,
@@ -978,7 +983,7 @@ de `99d7a3b`).
 
 | Report (source) | Sort |
 |---|---|
-| `GitStage.patch` / `GitDiscard.patch` (par bloc), diff en onglet ; double-clic → diff | J5b T2–T4 ; J5a rend `unsupported` et ouvre l'éditeur du système |
+| `GitStage.hunk` / `GitDiscard.hunk` (par bloc, message `HunkRef` déjà au contrat), diff en onglet ; double-clic → diff | J5b T2–T4 ; J5a rend `unsupported` et ouvre l'éditeur du système |
 | Vue de conflit à 3 volets, `GitConflictResolve`, « Marquer quand même » | J5b T9 (remplace le repli de J5a ; `conflict_labels` déjà là) |
 | Commandes « ouvrir les modifications… », F7, ⌘⇧A, ⌥Z, ⌘F | J5b |
 | Graphe, ⌘⇧H, annulation depuis le graphe, aperçu de fusion en quarantaine | J5c |
