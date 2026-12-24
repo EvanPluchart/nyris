@@ -307,7 +307,8 @@ fn move_to_group(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>
         return;
     };
     let items = move_targets(snap, moving.clone());
-    if items.is_empty() {
+    // Rien, ou seulement là où il est déjà (« Racine » cochée d'un groupe sans voisin).
+    if items.iter().all(|i| i.checked) {
         struct Nowhere;
         let text = "Aucun groupe où le ranger : créez-en un avec « Nouveau groupe… »";
         return show_toast(Notification::warning(text).id::<Nowhere>(), cx);

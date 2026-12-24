@@ -3085,7 +3085,10 @@ mod daemon_tests {
         h.block(async move { conn.project_update(into_g).await })
             .unwrap();
         let key = format!("project:{id}");
-        wait(&mut h, "projet sous G", |h| painted(h, &key));
+        // L'instantané relu, pas l'en-tête (déjà peint à la racine).
+        wait(&mut h, "projet sous G", |h| {
+            project(h, &shell, &id).is_some_and(|p| p.group_id == g)
+        });
         select(&mut h, &shell, &key);
         h.cx.dispatch_action(NewGroupFromProject);
         wait(&mut h, "groupe « repo » sous G, projet dedans", |h| {
@@ -3128,8 +3131,25 @@ mod daemon_tests {
         });
         assert!(h.cx.debug_bounds("sidebar-picker").is_none());
 
-        make_group(&mut h, "G", "");
-        wait(&mut h, "G peint", |h| group_named(h, &shell, "G").is_some());
+        // Groupe seul à la racine : sa seule destination, « Racine », est là où il est.
+        let g = make_group(&mut h, "G", "");
+        let group_key = format!("group:{g}");
+        wait(&mut h, "G peint", |h| painted(h, &group_key));
+        select(&mut h, &shell, &group_key);
+        // Même identifiant que le toast précédent : un nouveau le remplace.
+        let shown = |h: &mut Harness| {
+            h.cx.update(|window, cx| {
+                let notes = window.notifications(cx);
+                notes.iter().map(|n| n.entity_id()).collect::<Vec<_>>()
+            })
+        };
+        let old = shown(&mut h);
+        h.cx.dispatch_action(MoveToGroup);
+        wait(&mut h, "toast pour G", |h| {
+            shown(h).iter().any(|n| !old.contains(n))
+        });
+        assert!(h.cx.debug_bounds("sidebar-picker").is_none());
+
         select(&mut h, &shell, &key);
         h.cx.dispatch_action(OpenPalette);
         frame(h.cx);
