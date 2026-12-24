@@ -110,6 +110,11 @@ const LOCATION_VARS: &[&str] = &[
     "GIT_COMMON_DIR",
     "GIT_NAMESPACE",
     "GIT_PREFIX",
+    // Pas un lieu, mais héritées elles feraient échouer `check-ignore` (128) ou changeraient le sens d'un chemin.
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
 ];
 
 fn command(cwd: &Path, args: &[&str], operands: &[&OsStr], mode: Mode) -> Command {

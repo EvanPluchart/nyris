@@ -20,16 +20,23 @@ pub(crate) const BUDGET: Budget = Budget {
     entries: 50_000,
 };
 
-/// `p` en chemin relatif sûr, séparé par `/` ; absolu, lettre de lecteur, `:` en tête, `..`, `.`, vide ou `.git` :
-/// `None`.
+/// `p` en chemin relatif sûr, séparé par `/`. Refusés : absolu, `..`, `.`, vide, `.git` ; `:` où que ce soit
+/// (lecteur, flux NTFS, magie de pathspec) ; et partout, pour les mêmes noms sous Windows, un segment qui finit
+/// par `.` ou une espace (Win32 les ôte) ou un nom court `git~N`.
 pub(crate) fn safe_relative(p: &str) -> Option<String> {
     let p = p.replace('\\', "/");
     let p = p.strip_prefix("./").unwrap_or(&p).trim_end_matches('/');
-    // `:` en tête : magie de pathspec pour git (`:(glob)`, `:!`).
-    let drive = p.as_bytes().get(1) == Some(&b':') || p.starts_with(':');
-    let bad = |s: &str| matches!(s, "" | "." | "..") || s.eq_ignore_ascii_case(".git");
+    let bad = |s: &str| {
+        let short = s.len() > 4
+            && s[..4].eq_ignore_ascii_case("git~")
+            && s[4..].bytes().all(|b| b.is_ascii_digit());
+        matches!(s, "" | "." | "..")
+            || s.eq_ignore_ascii_case(".git")
+            || s.ends_with(['.', ' '])
+            || short
+    };
     // Absolu (`/`, `//serveur` venu de `\\`) : un segment vide en tête.
-    (!drive && !p.split('/').any(bad)).then(|| p.to_owned())
+    (!p.contains(':') && !p.split('/').any(bad)).then(|| p.to_owned())
 }
 
 /// Les 100 premiers chemins sûrs de `list`, sans doublon.
@@ -58,9 +65,13 @@ async fn ignored(primary: &Path, rel: &str) -> bool {
 }
 
 /// `rel` (séparé par `/`) sous `root`, joint segment par segment : aucun `/` mêlé aux `\` de Windows.
-fn under(root: &Path, rel: &str) -> PathBuf {
-    rel.split('/')
-        .fold(root.to_path_buf(), |p, part| p.join(part))
+/// Hors de `root` (un segment `C:x` remplace tout le chemin sous Windows) : `None`, seconde garde après
+/// `safe_relative`.
+fn under(root: &Path, rel: &str) -> Option<PathBuf> {
+    let path = rel
+        .split('/')
+        .fold(root.to_path_buf(), |p, part| p.join(part));
+    path.starts_with(root).then_some(path)
 }
 
 /// `rel` sous `root` passe par un lien : écrire là irait ailleurs (dans le checkout principal, peut-être).
@@ -85,7 +96,9 @@ fn push(warnings: &mut Vec<String>, code: &str) {
 pub(crate) async fn link_shared(primary: &Path, worktree: &Path, dirs: &[String]) -> Vec<String> {
     let mut warnings = Vec::new();
     for rel in dirs {
-        let (source, target) = (under(primary, rel), under(worktree, rel));
+        let (Some(source), Some(target)) = (under(primary, rel), under(worktree, rel)) else {
+            continue;
+        };
         // Absente : normal dans un clone neuf.
         if !source.is_dir() {
             continue;
@@ -125,16 +138,20 @@ pub(crate) async fn link_shared(primary: &Path, worktree: &Path, dirs: &[String]
 }
 
 #[cfg(unix)]
-fn link_dir(source: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn link_dir(source: &Path, target: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(source, target)
 }
 
-/// Lien symbolique (droit de développeur), sinon jonction par `mklink /J`.
+/// Lien symbolique (droit de développeur), sinon jonction.
 #[cfg(windows)]
-fn link_dir(source: &Path, target: &Path) -> std::io::Result<()> {
-    if std::os::windows::fs::symlink_dir(source, target).is_ok() {
-        return Ok(());
-    }
+pub(crate) fn link_dir(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(source, target).or_else(|_| junction(source, target))
+}
+
+/// Jonction par `mklink /J` : std n'en crée pas, et `cmd` est la seule commande hors git permise (C20) ;
+/// `DeviceIoControl` demanderait `windows-sys` au démon.
+#[cfg(windows)]
+fn junction(source: &Path, target: &Path) -> std::io::Result<()> {
     let (s, t) = (source.to_string_lossy(), target.to_string_lossy());
     // `cmd` relit la ligne : un de ces caractères dans un chemin du dépôt y glisserait une commande.
     if [&s, &t]
@@ -143,8 +160,11 @@ fn link_dir(source: &Path, target: &Path) -> std::io::Result<()> {
     {
         return Err(std::io::Error::other("path unsafe for mklink"));
     }
-    let status = std::process::Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
+    // Celui du système, pas un `cmd.exe` posé à côté du démon ; `/d` : sans la commande `AutoRun`.
+    let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let cmd = Path::new(&system).join("System32").join("cmd.exe");
+    let status = std::process::Command::new(cmd)
+        .args(["/d", "/c", "mklink", "/J"])
         .args([target, source])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -157,20 +177,44 @@ fn link_dir(source: &Path, target: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Retire de `worktree` les liens `dirs`, sans jamais suivre : ce qui n'est pas un lien (une jonction en
-/// est un pour std) reste.
-pub(crate) fn unlink_shared(worktree: &Path, dirs: &[String]) {
+fn is_link(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Retire de `worktree` les liens `dirs` qui mènent à leur dossier du checkout principal `primary`, sans
+/// jamais suivre : un vrai dossier, ou un lien qui mène ailleurs, reste (`links_left` le dira).
+pub(crate) fn unlink_shared(primary: &Path, worktree: &Path, dirs: &[String]) {
     for rel in dirs {
-        let target = under(worktree, rel);
-        let link = target.symlink_metadata();
-        if link.is_ok_and(|m| m.file_type().is_symlink()) && !through_link(worktree, rel) {
-            // Sous Windows, un lien de dossier ou une jonction part par `remove_dir`, qui ne suit pas.
-            let removed = std::fs::remove_file(&target).or_else(|_| std::fs::remove_dir(&target));
-            if let Err(e) = removed {
-                tracing::warn!(rel, "lien partagé non retiré : {e}");
-            }
+        let (Some(source), Some(target)) = (under(primary, rel), under(worktree, rel)) else {
+            continue;
+        };
+        if !is_link(&target) || through_link(worktree, rel) {
+            continue;
+        }
+        // Même cible écrite autrement (`\\?\` de Windows, casse) : les deux chemins résolus.
+        let to = std::fs::read_link(&target);
+        let resolved = |p: &Path| std::fs::canonicalize(p).ok();
+        let ours = to.is_ok_and(|to| {
+            to == source || resolved(&to).is_some_and(|to| Some(to) == resolved(&source))
+        });
+        if !ours {
+            tracing::warn!(rel, "lien partagé qui mène ailleurs : laissé");
+            continue;
+        }
+        // Sous Windows, un lien de dossier ou une jonction part par `remove_dir`, qui ne suit pas.
+        let removed = std::fs::remove_file(&target).or_else(|_| std::fs::remove_dir(&target));
+        if let Err(e) = removed {
+            tracing::warn!(rel, "lien partagé non retiré : {e}");
         }
     }
+}
+
+/// Un lien reste au chemin d'un des `dirs` dans `worktree`.
+pub(crate) fn links_left(worktree: &Path, dirs: &[String]) -> bool {
+    dirs.iter()
+        .filter_map(|rel| under(worktree, rel))
+        .any(|p| is_link(&p))
 }
 
 const INCLUDE_FILE: &str = ".worktreeinclude";
@@ -181,6 +225,7 @@ const INCLUDE_MAX_ENTRIES: usize = 1000;
 /// et chemins non sûrs sautés ; 1000 au plus, sans doublon.
 pub(crate) fn include_entries(text: &str) -> Vec<String> {
     let mut entries: Vec<String> = Vec::new();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') || line.contains(['!', '*', '?']) {
             continue;
@@ -211,6 +256,13 @@ fn measure(path: &Path, limit: Budget) -> std::io::Result<Budget> {
         if meta.is_dir() {
             for e in std::fs::read_dir(&p)? {
                 todo.push(e?.path());
+                // Un dossier immense : arrêté sans tout lister.
+                if used.entries + todo.len() as u64 > limit.entries {
+                    return Ok(Budget {
+                        entries: limit.entries + 1,
+                        ..used
+                    });
+                }
             }
         } else if meta.is_file() {
             used.bytes += meta.len();
@@ -222,22 +274,45 @@ fn measure(path: &Path, limit: Budget) -> std::io::Result<Budget> {
     Ok(used)
 }
 
+/// Dossier créé privé (`0o700` sous Unix) : ses droits viennent une fois son contenu écrit.
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(path);
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)
+}
+
+/// Donne à `target` les droits de `source` (Unix ; sous Windows, un dossier garde ceux qu'il hérite).
+fn same_mode(source: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(target, source.metadata()?.permissions())?;
+    let _ = (source, target);
+    Ok(())
+}
+
 /// Copie `source` en `target`, liens recopiés tels quels, sans rien écraser. Rend la main entre deux
 /// entrées : annulée, la copie s'arrête là (jamais en tâche de fond, pour que l'annulation la trouve finie).
 // ponytail: un gros fichier bloque un fil du runtime le temps de sa copie (clone APFS : instantané).
 async fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
-    let mut todo = vec![(source.to_path_buf(), target.to_path_buf())];
-    while let Some((s, t)) = todo.pop() {
+    // `false` : droits du dossier à poser, une fois traité tout ce qui a été empilé au-dessus.
+    let mut todo = vec![(source.to_path_buf(), target.to_path_buf(), true)];
+    while let Some((s, t, copy)) = todo.pop() {
+        if !copy {
+            same_mode(&s, &t)?;
+            continue;
+        }
         tokio::task::yield_now().await;
         if t.symlink_metadata().is_ok() {
             continue;
         }
         let kind = s.symlink_metadata()?.file_type();
         if kind.is_dir() {
-            std::fs::create_dir(&t)?;
+            private_dir(&t)?;
+            todo.push((s.clone(), t.clone(), false));
             for e in std::fs::read_dir(&s)? {
                 let e = e?;
-                todo.push((e.path(), t.join(e.file_name())));
+                todo.push((e.path(), t.join(e.file_name()), true));
             }
         } else if kind.is_symlink() {
             copy_link(&s, &t)?;
@@ -247,6 +322,33 @@ async fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Crée les parents absents de `rel` sous `worktree`, privés, puis leur donne les droits de leurs pendants
+/// du checkout principal une fois `fill` fait.
+async fn with_parents(
+    primary: &Path,
+    worktree: &Path,
+    rel: &str,
+    fill: impl std::future::Future<Output = std::io::Result<()>>,
+) -> std::io::Result<()> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut made = Vec::new();
+    for n in 1..parts.len() {
+        let sub = parts[..n].join("/");
+        let (Some(s), Some(t)) = (under(primary, &sub), under(worktree, &sub)) else {
+            return Err(std::io::Error::other("path outside the worktree"));
+        };
+        if t.symlink_metadata().is_err() {
+            private_dir(&t)?;
+            made.push((s, t));
+        }
+    }
+    let filled = fill.await;
+    for (s, t) in made.iter().rev() {
+        same_mode(s, t)?;
+    }
+    filled
 }
 
 #[cfg(unix)]
@@ -278,7 +380,9 @@ pub(crate) async fn copy_includes(primary: &Path, worktree: &Path, budget: Budge
     };
     let mut left = budget;
     for rel in include_entries(&text) {
-        let (source, target) = (under(primary, &rel), under(worktree, &rel));
+        let (Some(source), Some(target)) = (under(primary, &rel), under(worktree, &rel)) else {
+            continue;
+        };
         if source.symlink_metadata().is_err() || target.symlink_metadata().is_ok() {
             continue;
         }
@@ -307,11 +411,7 @@ pub(crate) async fn copy_includes(primary: &Path, worktree: &Path, budget: Budge
                 if through_link(worktree, &rel) {
                     Err(std::io::Error::other("path goes through a link"))
                 } else {
-                    let parent = target.parent().unwrap_or(worktree);
-                    match std::fs::create_dir_all(parent) {
-                        Ok(()) => copy_tree(&source, &target).await,
-                        Err(e) => Err(e),
-                    }
+                    with_parents(primary, worktree, &rel, copy_tree(&source, &target)).await
                 }
             }
             Err(e) => Err(e),
@@ -351,11 +451,6 @@ mod tests {
         std::fs::read_to_string(path).unwrap_or_default()
     }
 
-    fn is_link(path: &Path) -> bool {
-        path.symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-    }
-
     #[test]
     fn safe_relative_cases() {
         let ok = [
@@ -386,10 +481,27 @@ mod tests {
             ":(glob)*",
             ":!x",
             ":x/y",
+            // Lecteur ou flux NTFS dans un segment suivant.
+            "a/C:x",
+            "a/c:",
+            "x:y",
+            ".git::$INDEX_ALLOCATION",
+            "xy::$INDEX_ALLOCATION",
+            ".env:s",
+            // Alias Win32 : points et espaces de fin ôtés, nom court 8.3.
+            ".git.",
+            "a/.git ",
+            "x./y",
+            "GIT~1",
+            "sub/git~2",
         ];
         for raw in refused {
             assert_eq!(safe_relative(raw), None, "{raw:?}");
         }
+        let root = Path::new("racine");
+        assert_eq!(under(root, "a/b"), Some(root.join("a").join("b")));
+        #[cfg(windows)]
+        assert_eq!(under(root, "a/C:x"), None);
         let list: Vec<String> = ["a", "./a", "/x", "b"]
             .iter()
             .map(|s| s.to_string())
@@ -421,9 +533,21 @@ mod tests {
         assert!(!is_link(&wt.join("kept")));
         assert_eq!(read(&wt.join("kept/k")), "worktree");
 
+        // Lien posé par un autre au nom d'un dossier partagé : il reste, et `links_left` le voit.
+        let other = dir.path().join("autre");
+        write(&other.join("o"), "O");
+        link_dir(&other, &wt.join("absent")).unwrap();
+        assert!(links_left(&wt, &dirs));
+
         // Retirés sans suivre : le contenu du checkout principal reste, un vrai dossier aussi.
-        unlink_shared(&wt, &dirs);
+        unlink_shared(&repo, &wt, &dirs);
         assert!(!wt.join("node_modules").exists() && !wt.join("deep/er").exists());
+        assert!(is_link(&wt.join("absent")) && links_left(&wt, &dirs));
+        assert_eq!(read(&other.join("o")), "O");
+        std::fs::remove_dir(wt.join("absent"))
+            .or_else(|_| std::fs::remove_file(wt.join("absent")))
+            .unwrap();
+        assert!(!links_left(&wt, &dirs));
         assert_eq!(read(&repo.join("node_modules/a")), "A");
         assert_eq!(read(&repo.join("deep/er/b")), "B");
         assert_eq!(read(&wt.join("kept/k")), "worktree");
@@ -469,6 +593,21 @@ mod tests {
         assert_eq!(std::fs::read_dir(&wt).unwrap().count(), 0);
     }
 
+    /// Jonction (repli sans droit de lien symbolique) : retirée sans suivre.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn junction_is_unlinked_without_following() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, wt) = bench(dir.path(), "node_modules/\n");
+        write(&repo.join("node_modules/a"), "A");
+        junction(&repo.join("node_modules"), &wt.join("node_modules")).unwrap();
+        assert_eq!(read(&wt.join("node_modules").join("a")), "A");
+        assert!(links_left(&wt, &["node_modules".into()]));
+        unlink_shared(&repo, &wt, &["node_modules".into()]);
+        assert!(!links_left(&wt, &["node_modules".into()]));
+        assert_eq!(read(&repo.join("node_modules/a")), "A");
+    }
+
     #[test]
     fn include_parsing() {
         let text =
@@ -477,6 +616,58 @@ mod tests {
         let many: String = (0..1001).map(|i| format!("f{i}\n")).collect();
         let entries = include_entries(&many);
         assert_eq!((entries.len(), entries[999].as_str()), (1000, "f999"));
+        assert_eq!(include_entries("\u{feff}.env\n"), [".env"]);
+    }
+
+    /// `.worktreeinclude` de plus de 256 Kio : ignoré.
+    #[tokio::test]
+    async fn include_file_too_big_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, wt) = bench(dir.path(), ".env\n");
+        write(&repo.join(".env"), "E");
+        let mut text = ".env\n".to_string();
+        text.push_str(&"#".repeat(256 * 1024));
+        write(&repo.join(".worktreeinclude"), &text);
+        assert!(copy_includes(&repo, &wt, BUDGET).await.is_empty());
+        assert!(!wt.join(".env").exists());
+    }
+
+    /// Dossiers copiés privés pendant la copie, puis aux droits de leur source ; parents créés de même.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copied_dirs_keep_their_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        let set = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, wt) = bench(dir.path(), ".secrets/\nconf/.env\n");
+        write(&repo.join(".worktreeinclude"), ".secrets\nconf/.env\n");
+        write(&repo.join(".secrets/a/b"), "B");
+        write(&repo.join("conf/.env"), "E");
+        set(&repo.join(".secrets"), 0o700);
+        set(&repo.join(".secrets/a"), 0o750);
+        set(&repo.join("conf"), 0o711);
+        assert!(copy_includes(&repo, &wt, BUDGET).await.is_empty());
+        assert_eq!(mode(&wt.join(".secrets")), 0o700);
+        assert_eq!(mode(&wt.join(".secrets/a")), 0o750);
+        assert_eq!(mode(&wt.join("conf")), 0o711);
+        assert_eq!(read(&wt.join("conf/.env")), "E");
+    }
+
+    /// Entrée qui est elle-même un lien : recopiée en lien, jamais suivie.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn included_link_is_copied_as_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, wt) = bench(dir.path(), ".env\n");
+        let outside = dir.path().join("partage.env");
+        write(&outside, "S");
+        std::os::unix::fs::symlink(&outside, repo.join(".env")).unwrap();
+        write(&repo.join(".worktreeinclude"), ".env\n");
+        assert!(copy_includes(&repo, &wt, BUDGET).await.is_empty());
+        assert_eq!(std::fs::read_link(wt.join(".env")).unwrap(), outside);
     }
 
     #[tokio::test]

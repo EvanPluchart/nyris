@@ -788,11 +788,20 @@ async fn undo(ctx: &OpCtx, checkout: &CheckoutRow, made: Made) {
     let listed = made.listed(repo).await.ok().flatten();
     let foreign = listed.as_ref().is_some_and(|e| !made.ours(e));
     if listed.is_some() && !foreign {
-        // Nos liens d'abord : git n'a pas à décider s'il les suit (une jonction, sous Windows).
-        shared_files::unlink_shared(&made.path, &made.shared);
-        // `--force` deux fois : interrompu, `add` laisse un worktree verrouillé.
-        let args = ["worktree", "remove", "--force", "--force"];
-        let removed = git::git(repo, &args, &[made.path.as_os_str()], Mode::Long).await;
+        // Nos liens d'abord : git n'a pas à décider s'il les suit (une jonction, sous Windows). Un lien qui
+        // reste (pas le nôtre, ou refus) : git n'efface rien, tout reste.
+        shared_files::unlink_shared(repo, &made.path, &made.shared);
+        let removed = if shared_files::links_left(&made.path, &made.shared) {
+            tracing::warn!(
+                "lien partagé resté dans {} : worktree laissé",
+                made.path.display()
+            );
+            Ok(String::new())
+        } else {
+            // `--force` deux fois : interrompu, `add` laisse un worktree verrouillé.
+            let args = ["worktree", "remove", "--force", "--force"];
+            git::git(repo, &args, &[made.path.as_os_str()], Mode::Long).await
+        };
         if let Err(e) = removed {
             // Le dossier ne mène pas à notre inscription : mis là par un autre, ou entamé sans `.git`.
             tracing::warn!("worktree non retiré par git : {}", e.message);
@@ -1897,6 +1906,61 @@ pub(crate) mod tests {
             std::fs::remove_dir_all(&path).unwrap();
             assert_eq!(traces(&ctx, &repo, dir.path()).await, before, "{relative}");
         }
+    }
+
+    /// Dossier partagé lié dans notre worktree : délié par nous avant git, le contenu du checkout principal
+    /// reste. Un lien au même nom qui mène ailleurs : git n'est pas appelé, tout reste. Sur les trois systèmes.
+    #[tokio::test]
+    async fn undo_unlinks_shared_dirs_before_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let checkout = ctx.projects.db().checkouts().unwrap().remove(0);
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::create_dir_all(repo.join("node_modules").join("pkg")).unwrap();
+        let kept = repo.join("node_modules").join("pkg").join("index.js");
+        std::fs::write(&kept, "x").unwrap();
+        let elsewhere = dir.path().join("ailleurs");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("f"), "F").unwrap();
+        let before = traces(&ctx, &repo, dir.path()).await;
+        let path = dir.path().join("wt").join("repo").join("x");
+        let shared = vec!["node_modules".to_string()];
+        let made = |path: &Path| Made {
+            key: path_key(path),
+            path: path.to_path_buf(),
+            branch: "tester/x".into(),
+            created: None,
+            known: HashSet::new(),
+            shared: shared.clone(),
+        };
+        let add = ["worktree", "add", "-q", "-b", "tester/x"];
+        sh_git(&repo, &[&add[..], &[path.to_str().unwrap()]].concat());
+
+        // Le nôtre.
+        let warnings = shared_files::link_shared(&repo, &path, &shared).await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(shared_files::links_left(&path, &shared));
+        undo(&ctx, &checkout, made(&path)).await;
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "x");
+        sh_git(&repo, &["branch", "-D", "tester/x"]);
+        assert_eq!(traces(&ctx, &repo, dir.path()).await, before);
+
+        // Un autre : rien n'est effacé, ni à travers lui, ni le worktree.
+        sh_git(&repo, &[&add[..], &[path.to_str().unwrap()]].concat());
+        let link = path.join("node_modules");
+        shared_files::link_dir(&elsewhere, &link).unwrap();
+        undo(&ctx, &checkout, made(&path)).await;
+        assert!(shared_files::links_left(&path, &shared));
+        assert_eq!(std::fs::read_to_string(elsewhere.join("f")).unwrap(), "F");
+        let listed = out(&repo, &["worktree", "list", "--porcelain"]).await;
+        assert!(listed.contains("tester/x"), "{listed}");
+        std::fs::remove_dir(&link)
+            .or_else(|_| std::fs::remove_file(&link))
+            .unwrap();
+        let remove = ["worktree", "remove", "--force"];
+        sh_git(&repo, &[&remove[..], &[path.to_str().unwrap()]].concat());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "x");
     }
 
     /// Distant muet : annulée pendant la récupération, la création ne laisse rien, et le checkout n'est pas
