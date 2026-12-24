@@ -22,7 +22,8 @@ pub struct QuickCommand {
     pub append_enter: bool,
     /// Projet de l'entrée (`"project"`) ; `None` : globale.
     pub project: Option<String>,
-    /// Commande du fichier du dépôt : envoyée octet pour octet telle qu'approuvée (voir `input_bytes`).
+    /// Commande du fichier du dépôt : envoyée telle qu'approuvée, fins de ligne en Entrée (voir
+    /// `input_bytes`).
     pub verbatim: bool,
 }
 
@@ -220,15 +221,20 @@ fn checked(
     })
 }
 
-/// Octets envoyés. Commande du dépôt (`verbatim`) : elle-même, lignes comprises, puis `\n` qui
-/// l'exécute ; ce sont les octets que montre et hache le contenu approuvé (`commands_content` du
-/// démon). Sinon : une seule ligne telle quelle (une espace en tête garde la commande hors de
+/// Octets envoyés. Commande du dépôt (`verbatim`) : elle-même, lignes comprises, puis une fin de
+/// ligne qui l'exécute ; chaque fin de ligne part comme Entrée (`\r`, comme le clavier : sous ConPTY
+/// un `\n` n'exécute pas la ligne). C'est, `\n` pour `\r` un à un, le corps que montre et hache le
+/// contenu approuvé (`commands_content` du démon) ; `\r` est refusé dans le fichier, donc rien ne se
+/// confond. Sinon : une seule ligne telle quelle (une espace en tête garde la commande hors de
 /// l'historique du shell) ; plusieurs lignes coupées, vides retirées, jointes par `"; "` (une seule
 /// liste de commandes : un programme au premier plan ne lit pas les suivantes) ; puis `\r` si
 /// `append_enter`.
 pub fn input_bytes(cmd: &QuickCommand) -> Vec<u8> {
     if cmd.verbatim {
-        return format!("{}\n", cmd.command).into_bytes();
+        // ponytail: les lignes après la première partent en frappe anticipée, lues par ce que la
+        // première lance (`ssh hôte` puis une commande) ; refuser les commandes multilignes du dépôt,
+        // ou montrer et hacher la forme jointe par `"; "`, si ce cas compte.
+        return format!("{}\r", cmd.command.replace('\n', "\r")).into_bytes();
     }
     let mut text = if cmd.command.contains(['\r', '\n']) {
         cmd.command
@@ -247,7 +253,7 @@ pub fn input_bytes(cmd: &QuickCommand) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn of(json: &str) -> (Vec<QuickCommand>, Vec<String>) {
@@ -308,7 +314,7 @@ mod tests {
         assert_eq!(list[1].project.as_deref(), Some("p1"));
         assert_eq!(
             input_bytes(&list[2]),
-            b"pnpm lint\n",
+            b"pnpm lint\r",
             "telle qu'approuvée, puis \\n"
         );
         assert_eq!(labels(&for_workspace(&s, None, &[], false)), ["G"]);
@@ -317,21 +323,33 @@ mod tests {
     }
 
     /// Commande du dépôt : les octets envoyés sont ceux montrés sous son en-tête dans le contenu
-    /// approuvé (`commands_content` du démon), lignes comprises, sans rien de rogné ni joint.
+    /// approuvé (`commands_content` du démon), chaque fin de ligne envoyée comme Entrée (`\r`), sans
+    /// rien de rogné ni joint.
     #[test]
     fn file_command_sent_as_reviewed() {
         let s = settings("{}");
         let multi = file("Build", "make\n  make test");
         let list = for_workspace(&s, Some("p1"), std::slice::from_ref(&multi), true);
-        let sent = String::from_utf8(input_bytes(&list[0])).unwrap();
-        assert_eq!(sent, "make\n  make test\n");
-        let content = "# commands[1] Build (16 octets)\nmake\n  make test\n";
-        let header = format!(
-            "# commands[1] {} ({} octets)",
-            multi.name,
-            multi.command.len()
+        let sent = input_bytes(&list[0]);
+        assert_eq!(sent, b"make\r  make test\r");
+        assert_sent_as_reviewed(
+            "# commands[1] Build (16 octets)\nmake\n  make test\n",
+            &sent,
         );
-        assert_eq!(content, format!("{header}\n{sent}"));
+    }
+
+    /// `sent` est le corps de la commande unique de `content` (après son en-tête), `\n` en `\r`,
+    /// autant d'octets que l'en-tête en annonce, plus l'Entrée finale.
+    pub(crate) fn assert_sent_as_reviewed(content: &str, sent: &[u8]) {
+        let (header, body) = content.split_once('\n').unwrap();
+        assert_eq!(sent, body.replace('\n', "\r").as_bytes(), "{content:?}");
+        let n: usize = header
+            .rsplit_once(" (")
+            .and_then(|(_, n)| n.strip_suffix(" octets)"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(sent.len(), n + 1, "{header}");
     }
 
     /// Contrôle autre que `\n` dans une commande du dépôt (`\r`, ESC, tabulation, C1) : jamais

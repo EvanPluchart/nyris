@@ -335,6 +335,16 @@ mod tests {
                 .min()
                 .unwrap_or(text.len());
             let text = &text[..end];
+            // Code rendu nu en fin de bloc (`git::failure_code`) : ligne faite du seul littéral.
+            for line in text.lines() {
+                let line = line.trim();
+                if line.ends_with('"')
+                    && let Some(code) =
+                        literal(line).filter(|c| c.contains('_') && c.len() + 2 == line.len())
+                {
+                    errors.insert(code.to_owned());
+                }
+            }
             for (mark, warning) in [
                 ("err(", false),
                 ("error(", false),
@@ -369,6 +379,8 @@ mod tests {
             "io",
             "shared_link_left",
             "setup_decision_required",
+            "dubious_ownership",
+            "git_failed",
         ] {
             assert!(
                 errors.contains(code),

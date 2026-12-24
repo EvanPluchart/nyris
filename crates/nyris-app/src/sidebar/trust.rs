@@ -1056,7 +1056,7 @@ pub(crate) mod tests {
                         name: "Lint".into(),
                         command: "pnpm lint".into(),
                     }],
-                    commands_content: "# commands[1] Lint\npnpm lint".into(),
+                    commands_content: "# commands[1] Lint (9 octets)\npnpm lint\n".into(),
                     commands_hash: HASH.into(),
                     commands_trusted: now.load(Ordering::SeqCst),
                     ..Default::default()

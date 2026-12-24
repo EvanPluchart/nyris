@@ -43,8 +43,9 @@ pub(crate) fn setup_content(setup: Option<&str>, tabs: &[Tab]) -> String {
     entries.join("\n\n")
 }
 
-/// Contenu approuvé des commandes du fichier : sous l'en-tête de chacune, les octets mêmes que l'app
-/// envoie au terminal (la commande telle que lue, sans contrôle sauf `\n`, puis `\n` pour l'exécuter).
+/// Contenu approuvé des commandes du fichier : sous l'en-tête de chacune, les octets que l'app envoie
+/// au terminal (la commande telle que lue, sans contrôle sauf `\n`, puis `\n` pour l'exécuter),
+/// chaque fin de ligne envoyée comme Entrée (`\r`).
 /// L'en-tête porte la longueur exacte de la commande en octets : une commande qui contiendrait
 /// l'en-tête d'une autre ne peut pas donner le même texte que deux commandes.
 pub(crate) fn commands_content(commands: &[(String, String)]) -> String {

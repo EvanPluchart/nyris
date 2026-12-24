@@ -3633,12 +3633,9 @@ mod daemon_tests {
             "commands:\n  - name: Build\n    command: |\n      make\n        make test\n",
         );
         let list = for_workspace(&Settings::default(), Some(&id), &s.commands, true);
-        let sent = String::from_utf8(input_bytes(&list[0])).unwrap();
-        assert_eq!(sent, "make\n  make test\n");
-        assert_eq!(
-            s.commands_content,
-            format!("# commands[1] Build (16 octets)\n{sent}")
-        );
+        let sent = input_bytes(&list[0]);
+        assert_eq!(sent, b"make\r  make test\r");
+        crate::terminal::quick_commands::tests::assert_sent_as_reviewed(&s.commands_content, &sent);
     }
 
     /// C8, démon réel : dans un projet dossier, la création finit au plus vite, `OperationDone` peut
