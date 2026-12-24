@@ -607,3 +607,10 @@ Chaque décision porte son coût si elle est fausse.
 ## Errata (revue finale de J3c, 2026-12-24)
 
 - §5.7 Supprimer, étape 3 : les terminaux de l'espace sont fermés *avant* le script d'archive, et non après. Pendant que l'archive tourne, plus rien d'autre ne change le worktree, et la HEAD relue ensuite (branche à garder, commits à sauver) est bien la sienne. Les terminaux sont fermés une seconde fois avant `git worktree remove`, puis une dernière fois avec les lignes oubliées. *Coût* : une archive en échec ou annulée a déjà fermé les shells de l'utilisateur (agents, serveurs de dev) alors que rien n'est supprimé.
+
+## Errata (pré-vol de J3d, 2026-12-22)
+
+- §5.11, statut : le menu ouvre un sélecteur filtrable « Statut… » au lieu d'un sous-menu « Statut › ». Les statuts se règlent dans `settings.json`, la liste est donc dynamique, et le même sélecteur sert le menu et la palette (comme « Déplacer vers le groupe… », « Définir le parent… » et « Afficher les worktrees masqués… »). Le menu de la barre est fait à la main : un vrai sous-menu demanderait un niveau de menu de plus.
+- §5.4, mutations : une requête `RankUpdate` (numéro 46 dans `daemon.proto`) s'ajoute à la liste et pose plusieurs rangs en une transaction. La matérialisation d'Orca écrit tous les frères d'un coup ; une suite de `WorkspaceUpdate` peindrait des ordres intermédiaires et laisserait un ordre à moitié écrit en cas de refus. Aucune capacité nouvelle : un démon J3b répond `unknown_method`, affiché « Démon trop ancien ».
+- §5.11, lignée : un enfant ne se pose sous son parent que dans la même section (épinglés, statut, projet) ; ailleurs, il est racine. Le lien exige deux `instance_id` non vides et égaux (le « N ↳ » de J3b acceptait deux vides), et « N enfants » remplace « N ↳ ». Sinon, un enfant épinglé tirerait son parent dans « Épinglés », ou l'inverse.
+- §5.11, worktrees externes : « Garder masqué » est rangé dans `ui.sidebar` sous la clé `keptHidden` (chemins), sans colonne ni migration `0008`. C'est un état de vue : il ne change que le compte de la ligne « N worktrees masqués », pas la visibilité du worktree.
