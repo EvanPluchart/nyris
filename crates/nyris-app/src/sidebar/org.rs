@@ -18,6 +18,7 @@ use super::details;
 use super::external;
 use super::folder;
 use super::form::{self, Form, FormView};
+use super::icon;
 use super::lineage;
 use super::menu::{self, confirm, request, terminals_closed};
 use super::picker::{PickItem, open_picker};
@@ -48,6 +49,7 @@ pub(crate) enum Item {
         shown: bool,
     },
     Sleep,
+    Icon,
 }
 
 impl Item {
@@ -67,6 +69,7 @@ impl Item {
             Item::ToggleExternal { shown: true } => "Masquer les worktrees externes",
             Item::ToggleExternal { shown: false } => "Afficher les worktrees externes",
             Item::Sleep => "Mettre en veille…",
+            Item::Icon => "Icône et couleur…",
         }
     }
 
@@ -86,6 +89,7 @@ impl Item {
             Item::RemoveParent => Box::new(cmd::RemoveWorkspaceParent),
             Item::ToggleExternal { .. } => Box::new(cmd::ToggleExternalWorktrees),
             Item::Sleep => Box::new(cmd::SleepWorkspace),
+            Item::Icon => Box::new(cmd::ChangeProjectIcon),
         }
     }
 }
@@ -103,7 +107,8 @@ pub(crate) fn group_items(group: &v1::ProjectGroup, _snap: &v1::ProjectSnapshot)
 }
 
 /// Entrées ajoutées au menu d'un en-tête de projet ; « Sortir du groupe » s'il est rangé ;
-/// montrer ou masquer ses worktrees externes, sauf pour un dossier (sans worktree).
+/// montrer ou masquer ses worktrees externes, sauf pour un dossier (sans worktree) ; son icône et
+/// sa couleur.
 pub(crate) fn project_items(project: &v1::Project, _snap: &v1::ProjectSnapshot) -> Vec<Item> {
     use Item::*;
     let grouped = !project.group_id.is_empty();
@@ -115,6 +120,7 @@ pub(crate) fn project_items(project: &v1::Project, _snap: &v1::ProjectSnapshot) 
         Some(NewGroupFromProject),
         grouped.then_some(RemoveFromGroup),
         external,
+        Some(Icon),
     ]
     .into_iter()
     .flatten()
@@ -277,6 +283,23 @@ pub(crate) fn actions(el: Div, cx: &mut Context<Shell>) -> Div {
             cx.listener(|s, _: &cmd::ToggleExternalWorktrees, w, cx| external::toggle(s, w, cx)),
         )
         .on_action(cx.listener(|s, _: &cmd::SleepWorkspace, w, cx| sleep::sleep(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::ChangeProjectIcon, w, cx| change_icon(s, w, cx)))
+}
+
+/// « Changer l'icône du projet… » : le dialogue du projet visé, dont l'icône est cherchée dans
+/// son espace racine (sinon son premier emplacement).
+fn change_icon(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    let Some(project) = menu::project(shell, window, cx) else {
+        return no_project(cx);
+    };
+    let Some(conn) = project_conn(shell, cx) else {
+        return;
+    };
+    let root = shell.projects.read(cx).snapshot().and_then(|snap| {
+        let root = super::root_workspace(snap, &project.id).map(|w| w.path.clone());
+        root.or_else(|| project.checkouts.first().map(|c| c.path.clone()))
+    });
+    icon::open(conn, &project, root.map(Into::into), window, cx);
 }
 
 pub(crate) fn no_space(cx: &mut App) {
@@ -795,12 +818,18 @@ mod tests {
                 Item::MoveToGroup,
                 Item::NewGroupFromProject,
                 Item::RemoveFromGroup,
-                hidden
+                hidden,
+                Item::Icon
             ]
         );
         assert_eq!(
             items("p-api"),
-            [Item::MoveToGroup, Item::NewGroupFromProject, hidden]
+            [
+                Item::MoveToGroup,
+                Item::NewGroupFromProject,
+                hidden,
+                Item::Icon
+            ]
         );
     }
 }

@@ -355,6 +355,15 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
   `src/shared/worktree/lineage/resolved-worktree-lineage.ts` ; retrait de 18 px par niveau
   (`SIDEBAR_TREE_INDENT`) de `src/renderer/src/components/sidebar/worktree-list/rows/indentation.ts` ;
   valeurs et règles seulement, code écrit pour Nyris.
+- Icônes des projets (J3d), dans `crates/nyris-app/src/sidebar/icon.rs` (même commit) : monogramme (mots,
+  mots vides, ordre des candidates, écritures non latines sur une lettre), d'après
+  `src/shared/repository/appearance/repo-monogram.ts` ; formes d'`icon_json` et plafond de 256 Kio, d'après
+  `src/shared/repository/appearance/repo-icon.ts` ; noms du jeu d'icônes, d'après
+  `src/renderer/src/components/repo/repo-icon.tsx` ; détection locale (fichiers essayés, `href` d'icône,
+  chemins candidats, 256 Kio par page lue), d'après `src/main/repository-icons/repo-icon-file-detection.ts`,
+  `src/main/repository-icons/repo-icon-source-href.ts` et
+  `src/main/repository-icons/repo-icon-href-candidates.ts` ; valeurs et règles seulement, code écrit pour
+  Nyris.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

@@ -17,6 +17,7 @@ pub mod empty;
 pub mod external;
 pub mod folder;
 pub mod form;
+pub mod icon;
 pub mod import;
 pub mod lineage;
 pub mod menu;

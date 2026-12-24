@@ -210,6 +210,7 @@ impl Projects {
                 external_visibility: p.external_visibility.clone(),
                 agent_trust: p.agent_trust.clone().unwrap_or_default(),
                 orca_id: p.orca_id.clone().unwrap_or_default(),
+                created_at: p.created_at,
                 checkouts: checkouts
                     .iter()
                     .filter(|c| c.project_id == p.id)
@@ -527,6 +528,7 @@ mod tests {
                 kind: "git".into(),
                 badge_color: "#8b5cf6".into(),
                 group_id: Some("g".into()),
+                created_at: 42,
                 ..Default::default()
             })
             .unwrap();
@@ -575,6 +577,10 @@ mod tests {
         assert_eq!(
             (p.group_id.as_str(), p.external_visibility.as_str()),
             ("g", "hide")
+        );
+        assert_eq!(
+            p.created_at, 42,
+            "date de création transmise (J3d, marques)"
         );
         assert_eq!(p.checkouts.len(), 2);
         assert!(p.checkouts[0].missing && !p.checkouts[1].missing);

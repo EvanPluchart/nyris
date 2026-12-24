@@ -41,6 +41,9 @@ message Project {
   string agent_trust = 10;
   string orca_id = 11;
   repeated Checkout checkouts = 12;
+  // Date de création, comme celle d'un espace : le projet le plus ancien garde ses lettres (J3d). 0 : démon
+  // plus ancien.
+  int64 created_at = 13;
 }
 message Checkout {
   string id = 1;

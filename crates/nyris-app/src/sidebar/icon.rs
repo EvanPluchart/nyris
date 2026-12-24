@@ -1,0 +1,1026 @@
+//! Icônes et couleurs des projets (spec §5.11) : marque de chaque projet (emoji, lettres, icône du
+//! jeu Nyris, image), deux lettres uniques sans icône, image choisie ou détectée dans le dossier
+//! (localement, aucun accès réseau), et le dialogue « Icône et couleur ».
+//!
+//! D'après Orca (MIT, « Copyright (c) 2026 Lovecast Inc. ») : monogramme de
+//! `src/shared/repository/appearance/repo-monogram.ts` (`suggestRepoMonogram`) ; formes d'`icon_json`
+//! et plafond de 256 Kio de `src/shared/repository/appearance/repo-icon.ts` ; noms du jeu d'icônes de
+//! `src/renderer/src/components/repo/repo-icon.tsx` ; détection de
+//! `src/main/repository-icons/repo-icon-file-detection.ts`, `repo-icon-href-candidates.ts` et
+//! `repo-icon-source-href.ts`. Valeurs et règles seulement, code écrit pour Nyris.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use gpui::{
+    App, AppContext as _, Context, Entity, ImageFormat, IntoElement, PathPromptOptions, Render,
+    Subscription, Window, div, prelude::*, px,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use nyris_protocol::v1;
+use nyris_runtime::client::Connection;
+use serde_json::{Value, json};
+
+use super::card::{self, BADGES, Mark};
+use super::form::{self, Form, FormView};
+use super::hex;
+
+/// Jeu d'icônes Nyris : nom gardé dans `icon_json` (celui d'Orca, pour les projets importés) et
+/// icône Lucide servie par `NyrisAssets`. `Code2` d'Orca s'appelle `CodeXml` dans Lucide aujourd'hui.
+pub(crate) const ICONS: [(&str, IconName); 16] = [
+    ("Folder", IconName::Folder),
+    ("Code2", IconName::CodeXml),
+    ("SquareTerminal", IconName::SquareTerminal),
+    ("Bot", IconName::Bot),
+    ("Package", IconName::Package),
+    ("Database", IconName::Database),
+    ("Globe", IconName::Globe),
+    ("Server", IconName::Server),
+    ("Cpu", IconName::Cpu),
+    ("Layers", IconName::Layers),
+    ("Braces", IconName::Braces),
+    ("Rocket", IconName::Rocket),
+    ("Wrench", IconName::Wrench),
+    ("Briefcase", IconName::Briefcase),
+    ("Palette", IconName::Palette),
+    ("Sparkles", IconName::Sparkles),
+];
+
+/// Nom lu par le lecteur d'écran, dans l'ordre d'`ICONS`.
+const ICON_LABELS: [&str; 16] = [
+    "Dossier",
+    "Code",
+    "Terminal",
+    "Robot",
+    "Paquet",
+    "Base de données",
+    "Globe",
+    "Serveur",
+    "Processeur",
+    "Couches",
+    "Accolades",
+    "Fusée",
+    "Clé",
+    "Mallette",
+    "Palette",
+    "Étincelles",
+];
+
+/// Nom des 8 couleurs, dans l'ordre de `BADGES`.
+const COLOR_NAMES: [&str; 8] = [
+    "Gris",
+    "Rouge",
+    "Orange",
+    "Jaune",
+    "Vert",
+    "Turquoise",
+    "Violet",
+    "Rose",
+];
+
+/// Mots qui ne disent pas quel projet c'est : ils ne donnent pas de lettre.
+const FILLER: [&str; 18] = [
+    "the", "a", "an", "of", "and", "js", "ts", "jsx", "tsx", "py", "rb", "rs", "io", "com", "org",
+    "net", "dev", "git",
+];
+
+/// Accent combinant (nom NFD de macOS) : reste dans son mot sans y être une lettre.
+fn combining(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}')
+}
+
+/// Mots du nom : coupés aux séparateurs, minuscule ou chiffre suivi d'une capitale, et passage
+/// lettre / chiffre ; sans les mots vides, sauf s'il ne reste qu'eux.
+fn words(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let (mut cur, mut prev) = (String::new(), None::<char>);
+    for c in name.chars() {
+        if combining(c) {
+            continue;
+        }
+        if !c.is_alphanumeric() {
+            words.extend((!cur.is_empty()).then(|| std::mem::take(&mut cur)));
+            prev = None;
+            continue;
+        }
+        let split = prev.is_some_and(|p| {
+            ((p.is_lowercase() || p.is_numeric()) && c.is_uppercase())
+                || (p.is_alphabetic() && c.is_numeric())
+                || (p.is_numeric() && c.is_alphabetic())
+        });
+        if split {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(c);
+        prev = Some(c);
+    }
+    words.extend((!cur.is_empty()).then_some(cur));
+    let meaningful: Vec<String> = words
+        .iter()
+        .filter(|w| !FILLER.contains(&w.to_lowercase().as_str()))
+        .cloned()
+        .collect();
+    if meaningful.is_empty() {
+        words
+    } else {
+        meaningful
+    }
+}
+
+fn latin(c: char) -> bool {
+    c.is_ascii_alphabetic()
+        || matches!(c, '\u{c0}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}' | '\u{2c60}'..='\u{2c7f}'
+            | '\u{a720}'..='\u{a7ff}' | '\u{ab30}'..='\u{ab6f}')
+}
+
+/// Lettre d'une écriture non latine, ou caractère pleine chasse : seule sur la marque.
+fn single_glyph(c: char) -> bool {
+    matches!(c, '\u{ff01}'..='\u{ff60}') || (c.is_alphabetic() && !latin(c))
+}
+
+/// Une ou deux lettres pour `name` (Orca `suggestRepoMonogram`), la première libre parmi les
+/// candidates : initiale + initiale de chaque mot suivant, deux premières lettres, initiale + chaque
+/// consonne, initiale + chaque lettre, deux premières lettres des mots suivants, initiale seule.
+/// Toutes prises : la première. Écriture non latine : la première lettre seule, prise ou non.
+// ponytail: caractère par caractère, ni NFC ni graphèmes ; `unicode-segmentation` si une écriture
+// à signes combinants (dévanagari, thaï) s'affiche coupée.
+pub(crate) fn monogram(name: &str, taken: &HashSet<String>) -> String {
+    let words: Vec<Vec<char>> = words(name)
+        .iter()
+        .map(|w| {
+            w.to_uppercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect()
+        })
+        .filter(|w: &Vec<char>| !w.is_empty())
+        .collect();
+    let Some((first, rest)) = words.split_first() else {
+        return "?".into();
+    };
+    let lead = first[0];
+    if single_glyph(lead) {
+        return lead.into();
+    }
+    let later = &first[1..];
+    let pair = |a: char, b: Option<char>| -> String { std::iter::once(a).chain(b).collect() };
+    let consonant = |c: &&char| c.is_alphabetic() && !"AEIOUY".contains(**c);
+    let candidates: Vec<String> = rest
+        .iter()
+        .map(|w| pair(lead, Some(w[0])))
+        .chain([pair(lead, later.first().copied())])
+        .chain(later.iter().filter(consonant).map(|c| pair(lead, Some(*c))))
+        .chain(later.iter().map(|c| pair(lead, Some(*c))))
+        .chain(rest.iter().map(|w| pair(w[0], w.get(1).copied())))
+        .chain([lead.into()])
+        .filter(|c: &String| c.chars().count() == 1 || !c.chars().any(single_glyph))
+        .collect();
+    let used: HashSet<String> = taken.iter().map(|t| t.to_uppercase()).collect();
+    candidates
+        .iter()
+        .find(|c| !used.contains(*c))
+        .or(candidates.first())
+        .cloned()
+        .unwrap_or_else(|| "?".into())
+}
+
+/// Image `data:` PNG ou WebP d'une icône ; autre chose (`https:`, base64 invalide) : rien.
+fn data_image(icon: &Value) -> Option<Arc<gpui::Image>> {
+    let src = icon["src"].as_str()?;
+    let (format, data) = match src.split_once(";base64,")? {
+        ("data:image/png", data) => (ImageFormat::Png, data),
+        ("data:image/webp", data) => (ImageFormat::Webp, data),
+        _ => return None,
+    };
+    let data: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = STANDARD.decode(data).ok()?;
+    Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
+}
+
+/// Marque choisie dans l'icône du projet : emoji ou lettres (`card::mark`), icône du jeu, image
+/// `data:` ; sinon rien.
+fn chosen(p: &v1::Project) -> Option<Mark> {
+    card::mark(p).or_else(|| {
+        let icon: Value = serde_json::from_str(&p.icon_json).ok()?;
+        match icon["type"].as_str()? {
+            "lucide" => {
+                let name = icon["name"].as_str()?;
+                let (_, glyph) = ICONS.iter().find(|(n, _)| *n == name)?;
+                Some(Mark::Icon(*glyph))
+            }
+            "image" => data_image(&icon).map(Mark::Image),
+            _ => None,
+        }
+    })
+}
+
+/// Marque de chaque projet. Les lettres choisies sont réservées d'abord ; puis, du plus ancien au
+/// plus récent (`created_at`, puis `id`), un projet sans marque reçoit un monogramme libre : un
+/// projet ajouté ne change pas les lettres d'un ancien.
+pub(crate) fn marks(snap: &v1::ProjectSnapshot) -> HashMap<String, Mark> {
+    let mut projects: Vec<&v1::Project> = snap.projects.iter().collect();
+    projects.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let chosen: Vec<(&v1::Project, Option<Mark>)> =
+        projects.into_iter().map(|p| (p, chosen(p))).collect();
+    let mut taken: HashSet<String> = chosen
+        .iter()
+        .filter_map(|(_, m)| match m {
+            Some(Mark::Letters(l)) => Some(l.to_uppercase()),
+            _ => None,
+        })
+        .collect();
+    chosen
+        .into_iter()
+        .map(|(p, m)| {
+            let m = m.unwrap_or_else(|| {
+                let letters = monogram(&p.name, &taken);
+                taken.insert(letters.clone());
+                Mark::Letters(letters)
+            });
+            (p.id.clone(), m)
+        })
+        .collect()
+}
+
+/// Orca `MAX_REPO_ICON_UPLOAD_BYTES`.
+const MAX_IMAGE: usize = 256 * 1024;
+const TOO_BIG: &str = "Image trop lourde (256 Kio au plus)";
+const BAD_FORMAT: &str = "Format non pris en charge (PNG ou WebP)";
+const UNREADABLE: &str = "Image illisible";
+
+/// `icon_json` d'une image venue de `source` (`upload`, `file`) : 256 Kio au plus, PNG ou WebP
+/// reconnu à ses octets magiques, type MIME pris d'eux.
+fn encode(bytes: &[u8], source: &str) -> Result<String, &'static str> {
+    if bytes.len() > MAX_IMAGE {
+        return Err(TOO_BIG);
+    }
+    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        "png"
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        return Err(BAD_FORMAT);
+    };
+    let src = format!("data:image/{mime};base64,{}", STANDARD.encode(bytes));
+    Ok(json!({"type": "image", "src": src, "source": source}).to_string())
+}
+
+/// Image choisie par l'utilisateur.
+pub(crate) fn image_icon(bytes: &[u8]) -> Result<String, &'static str> {
+    encode(bytes, "upload")
+}
+
+/// Le fichier `path`, taille vérifiée avant de lire, lecture bornée à `MAX_IMAGE + 1` octets
+/// (le fichier peut grossir entre-temps).
+fn read_capped(path: &Path) -> Result<Vec<u8>, &'static str> {
+    let file = File::open(path).map_err(|_| UNREADABLE)?;
+    if file.metadata().map_err(|_| UNREADABLE)?.len() > MAX_IMAGE as u64 {
+        return Err(TOO_BIG);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UNREADABLE)?;
+    Ok(bytes)
+}
+
+/// L'image du fichier choisi par « Choisir une image… ».
+fn read_image(path: &Path) -> Result<String, &'static str> {
+    image_icon(&read_capped(path)?)
+}
+
+/// Fichiers essayés d'abord, dans cet ordre.
+const DETECTED: [&str; 9] = [
+    "favicon.png",
+    "favicon.webp",
+    "public/favicon.png",
+    "public/favicon.webp",
+    "app/icon.png",
+    "app/icon.webp",
+    "src/app/icon.png",
+    "src/app/icon.webp",
+    "static/favicon.png",
+];
+
+/// Pages dont le `<link rel="…icon…">` est lu ensuite.
+const PAGES: [&str; 2] = ["index.html", "public/index.html"];
+
+/// Icône trouvée dans le dossier `root` : un fichier de `DETECTED`, sinon le `href` d'icône d'une
+/// page de `PAGES`. Seuls comptent un fichier ordinaire, sous `root` une fois les liens résolus,
+/// et une image valide (comme `image_icon`).
+// ponytail: dans l'app, sur un dossier local ; J11 (hôtes distants) la passe au démon.
+pub(crate) fn detect(root: &Path) -> Option<String> {
+    let root = root.canonicalize().ok()?;
+    let inside = |rel: &str| -> Option<PathBuf> {
+        let path = root.join(rel).canonicalize().ok()?;
+        (path.starts_with(&root) && path.is_file()).then_some(path)
+    };
+    let image = |rel: &str| encode(&read_capped(&inside(rel)?).ok()?, "file").ok();
+    DETECTED.iter().find_map(|rel| image(rel)).or_else(|| {
+        PAGES.iter().find_map(|page| {
+            let html = read_capped(&inside(page)?).ok()?;
+            let href = icon_href(&String::from_utf8_lossy(&html))?;
+            href_candidates(&href, page)
+                .iter()
+                .find_map(|rel| image(rel))
+        })
+    })
+}
+
+/// `href` du premier `<link>` dont le `rel` dit `icon`.
+fn icon_href(html: &str) -> Option<String> {
+    // Minuscules ASCII : mêmes positions que `html`.
+    let lower = html.to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(i) = lower[at..].find("<link") {
+        let start = at + i;
+        let end = lower[start..].find('>').map_or(lower.len(), |e| start + e);
+        let tag = &lower[start..end];
+        if attr(tag, tag, "rel").is_some_and(|rel| rel.contains("icon"))
+            && let Some(href) = attr(tag, &html[start..end], "href")
+        {
+            return Some(href.to_owned());
+        }
+        at = end;
+    }
+    None
+}
+
+/// Valeur de l'attribut `name` de la balise `lower` (en minuscules), lue dans `orig`.
+fn attr<'a>(lower: &str, orig: &'a str, name: &str) -> Option<&'a str> {
+    let mut from = 0;
+    loop {
+        let i = from + lower[from..].find(name)?;
+        from = i + name.len();
+        let rest = lower[from..].trim_start();
+        if !lower[..i].ends_with(|c: char| c.is_ascii_whitespace()) || !rest.starts_with('=') {
+            continue;
+        }
+        let start = lower.len() - rest[1..].trim_start().len();
+        let value = &orig[start..];
+        return match value.chars().next()? {
+            q @ ('"' | '\'') => value[1..].split(q).next(),
+            _ => value.split(|c: char| c.is_ascii_whitespace()).next(),
+        };
+    }
+}
+
+/// Chemins relatifs à la racine essayés pour `href`, lu dans la page `page` : à côté de la page
+/// (sauf `href` absolu), sous `public/`, puis à la racine. URL, `//hôte` et `..` : aucun.
+fn href_candidates(href: &str, page: &str) -> Vec<String> {
+    let href = href.trim();
+    let scheme = href.split_once(':').is_some_and(|(s, _)| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    });
+    if href.starts_with("//") || scheme {
+        return Vec::new();
+    }
+    let path = href.split(['?', '#']).next().unwrap_or_default();
+    let parts: Vec<&str> = path
+        .split(['/', '\\'])
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    if parts.is_empty() || parts.contains(&"..") {
+        return Vec::new();
+    }
+    let path = parts.join("/");
+    let beside = match page.rsplit_once('/') {
+        Some((dir, _)) if !href.starts_with('/') => Some(format!("{dir}/{path}")),
+        _ => None,
+    };
+    let mut out: Vec<String> = beside.into_iter().collect();
+    for rel in [format!("public/{path}"), path] {
+        if !out.contains(&rel) {
+            out.push(rel);
+        }
+    }
+    out
+}
+
+/// `icon_json` des emoji et lettres tapés ; vide : rien de choisi.
+fn emoji_icon(text: &str) -> Option<String> {
+    let emoji = text.trim();
+    (!emoji.is_empty()).then(|| json!({"type": "emoji", "emoji": emoji}).to_string())
+}
+
+/// Une ou deux lettres ou chiffres.
+fn letters_icon(text: &str) -> Option<String> {
+    let text: String = text
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .collect();
+    (!text.is_empty()).then(|| json!({"type": "letters", "text": text}).to_string())
+}
+
+/// Ce que « Enregistrer » envoie : l'icône et la couleur si elles changent.
+fn request(project: &v1::Project, icon: Option<&str>, color: &str) -> v1::ProjectUpdate {
+    v1::ProjectUpdate {
+        project_id: project.id.clone(),
+        icon_json: icon.filter(|i| *i != project.icon_json).map(str::to_owned),
+        badge_color: (!color.eq_ignore_ascii_case(&project.badge_color)).then(|| color.into()),
+        ..Default::default()
+    }
+}
+
+/// Dialogue « Icône et couleur » du projet `project`, dont l'icône est cherchée dans `root`.
+pub(crate) fn open(
+    conn: Arc<Connection>,
+    project: &v1::Project,
+    root: Option<PathBuf>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let view = cx.new(|cx| IconDialog::new(conn, project, root, window, cx));
+    let spec = form::Spec {
+        id: "icon",
+        title: format!("Icône et couleur de {}", project.name).into(),
+        submit: "Enregistrer",
+    };
+    form::show(spec, view, window, cx);
+}
+
+struct IconDialog {
+    conn: Arc<Connection>,
+    project: v1::Project,
+    emoji: Entity<InputState>,
+    letters: Entity<InputState>,
+    /// `icon_json` choisi (`""` : par défaut) ; rien : inchangé.
+    icon: Option<String>,
+    /// Couleur du projet, puis la pastille choisie (`BADGES`), en minuscules.
+    color: String,
+    /// Icône trouvée dans le dossier du projet.
+    detected: Option<String>,
+    form: Form,
+    focus: bool,
+    _subs: [Subscription; 2],
+}
+
+impl IconDialog {
+    fn new(
+        conn: Arc<Connection>,
+        project: &v1::Project,
+        root: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let current: Value = serde_json::from_str(&project.icon_json).unwrap_or_default();
+        let text = |kind: &str, field: &str| {
+            let value = current[field].as_str().filter(|_| current["type"] == kind);
+            value.unwrap_or_default().to_owned()
+        };
+        let emoji = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("🦊")
+                .default_value(text("emoji", "emoji"))
+        });
+        let letters = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("AB")
+                .default_value(text("letters", "text"))
+        });
+        let on = |pick: fn(&str) -> Option<String>| {
+            move |v: &mut Self,
+                  input: &Entity<InputState>,
+                  e: &InputEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Self>| {
+                if let InputEvent::Change = e {
+                    v.icon = pick(&input.read(cx).value());
+                    v.form.error = None;
+                    cx.notify();
+                }
+            }
+        };
+        let subs = [
+            cx.subscribe_in(&emoji, window, on(emoji_icon)),
+            cx.subscribe_in(&letters, window, on(letters_icon)),
+        ];
+        if let Some(root) = root {
+            let found = cx.background_executor().spawn(async move { detect(&root) });
+            cx.spawn(async move |this, cx| {
+                let found = found.await;
+                this.update(cx, |v, cx| {
+                    v.detected = found;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        Self {
+            conn,
+            project: project.clone(),
+            emoji,
+            letters,
+            icon: None,
+            color: project.badge_color.to_ascii_lowercase(),
+            detected: None,
+            form: Form::default(),
+            focus: true,
+            _subs: subs,
+        }
+    }
+
+    fn pick(&mut self, icon: String, cx: &mut Context<Self>) {
+        self.icon = Some(icon);
+        self.form.error = None;
+        cx.notify();
+    }
+
+    /// « Choisir une image… » : un PNG ou un WebP, lu hors du fil de l'interface.
+    fn choose_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choisir".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let read = cx
+                .background_executor()
+                .spawn(async move { read_image(&path) });
+            let read = read.await;
+            this.update(cx, |v, cx| match read {
+                Ok(icon) => v.pick(icon, cx),
+                Err(e) => {
+                    v.form.error = Some(e.into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+impl FormView for IconDialog {
+    fn form(&mut self) -> &mut Form {
+        &mut self.form
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.blocked() {
+            return;
+        }
+        let req = request(&self.project, self.icon.as_deref(), &self.color);
+        let conn = self.conn.clone();
+        let sent = async move { conn.project_update(req).await.map_err(form::Refusal::from) };
+        form::send(
+            self,
+            "Icône non enregistrée",
+            sent,
+            |_, _, _| {},
+            window,
+            cx,
+        );
+    }
+}
+
+impl Render for IconDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus) {
+            self.emoji.update(cx, |i, cx| i.focus(window, cx));
+        }
+        let theme = cx.theme();
+        let (muted, light) = (theme.muted_foreground, !theme.mode.is_dark());
+        let label = |text: &'static str| div().text_sm().text_color(muted).child(text);
+        let shown: Value =
+            serde_json::from_str(self.icon.as_deref().unwrap_or(&self.project.icon_json))
+                .unwrap_or_default();
+        let tone = |orca: &str| {
+            hex(if light {
+                card::badge_color_light(orca)
+            } else {
+                card::badge_color(orca)
+            })
+        };
+        let fill = tone(&self.color);
+        let emoji_input = self.emoji.clone();
+        let palette = Button::new("icon-emoji")
+            .label("Emoji…")
+            .ghost()
+            .debug_selector(|| "icon-emoji".into())
+            .on_click(move |_, window, cx| {
+                emoji_input.update(cx, |i, cx| i.focus(window, cx));
+                // Le champ devient la cible du texte avant que la palette s'ouvre.
+                window.defer(cx, |window, _| window.show_character_palette());
+            });
+        let tiles = ICONS
+            .iter()
+            .zip(ICON_LABELS)
+            .enumerate()
+            .map(|(i, ((name, glyph), label))| {
+                let on = shown["type"] == "lucide" && shown["name"] == *name;
+                let icon = json!({"type": "lucide", "name": name}).to_string();
+                Button::new(("icon-tile", i))
+                    .icon(*glyph)
+                    .ghost()
+                    .small()
+                    .text_color(fill)
+                    .selected(on)
+                    .toggled(on)
+                    .accessibility_label(label)
+                    .tooltip(label)
+                    .debug_selector(move || format!("icon-tile-{i}"))
+                    .on_click(cx.listener(move |v, _, _, cx| v.pick(icon.clone(), cx)))
+            });
+        let swatches = BADGES
+            .iter()
+            .zip(COLOR_NAMES)
+            .enumerate()
+            .map(|(i, ((orca, ..), name))| {
+                let on = self.color.eq_ignore_ascii_case(orca);
+                Button::new(("icon-color", i))
+                    .ghost()
+                    .small()
+                    .selected(on)
+                    .toggled(on)
+                    .accessibility_label(name)
+                    .tooltip(name)
+                    .debug_selector(move || format!("icon-color-{i}"))
+                    .child(div().size(px(14.)).rounded_full().bg(tone(orca)))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.color = (*orca).into();
+                        cx.notify();
+                    }))
+            });
+        let detected = self.detected.clone().map(|icon| {
+            let on = self.icon.as_deref() == Some(icon.as_str());
+            Button::new("icon-detected")
+                .label("Icône détectée")
+                .ghost()
+                .selected(on)
+                .debug_selector(|| "icon-detected".into())
+                .on_click(cx.listener(move |v, _, _, cx| v.pick(icon.clone(), cx)))
+        });
+        let default_on = self.icon.as_deref() == Some("");
+        // Contexte à lui (C7) : les touches de la barre ne visent jamais ces champs.
+        v_flex()
+            .key_context("ProjectDialog")
+            .gap_2()
+            .child(label("Emoji"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.emoji).aria_label("Emoji")),
+                    )
+                    .child(palette),
+            )
+            .child(label("Lettres"))
+            .child(Input::new(&self.letters).aria_label("Lettres (une ou deux)"))
+            .child(label("Icône"))
+            .child(h_flex().flex_wrap().gap_1().children(tiles))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("icon-image")
+                            .label("Choisir une image…")
+                            .ghost()
+                            .debug_selector(|| "icon-image".into())
+                            .on_click(cx.listener(|v, _, window, cx| v.choose_image(window, cx))),
+                    )
+                    .children(detected)
+                    .child(
+                        Button::new("icon-default")
+                            .label("Par défaut")
+                            .ghost()
+                            .selected(default_on)
+                            .debug_selector(|| "icon-default".into())
+                            .on_click(cx.listener(|v, _, _, cx| v.pick(String::new(), cx))),
+                    ),
+            )
+            .child(label("Couleur"))
+            .child(h_flex().flex_wrap().gap_1().children(swatches))
+            .children(self.form.error_el("icon", cx))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// PNG de 1 × 1 px.
+    pub(crate) const PNG: [u8; 70] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    fn taken(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn project(id: &str, name: &str, created_at: i64, icon: &str) -> v1::Project {
+        v1::Project {
+            id: id.into(),
+            name: name.into(),
+            created_at,
+            icon_json: icon.into(),
+            ..Default::default()
+        }
+    }
+
+    fn snap(projects: Vec<v1::Project>) -> v1::ProjectSnapshot {
+        v1::ProjectSnapshot {
+            projects,
+            ..Default::default()
+        }
+    }
+
+    fn letters(marks: &HashMap<String, Mark>, id: &str) -> String {
+        match &marks[id] {
+            Mark::Letters(l) => l.clone(),
+            other => panic!("{id} : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn monogram_rules() {
+        let none = HashSet::new();
+        assert_eq!(monogram("orca", &none), "OR");
+        assert_eq!(monogram("orca", &taken(&["OR"])), "OC");
+        assert_eq!(monogram("orca", &taken(&["or", "OC"])), "OA");
+        assert_eq!(monogram("my-app", &none), "MA");
+        assert_eq!(monogram("myApp", &none), "MA");
+        assert_eq!(monogram("web3", &none), "W3");
+        assert_eq!(monogram("the-platform", &none), "PL");
+        assert_eq!(monogram("dev", &none), "DE");
+        assert_eq!(monogram("日本", &none), "日");
+        assert_eq!(monogram("日本", &taken(&["日"])), "日");
+        assert_eq!(monogram("ＡＢＣ", &none), "Ａ");
+        assert_eq!(monogram("---", &none), "?");
+        assert_eq!(monogram("x", &none), "X");
+    }
+
+    /// Le plus ancien choisit d'abord ; l'ordre de l'instantané ne compte pas.
+    #[test]
+    fn marks_unique_oldest_first() {
+        let m = marks(&snap(vec![
+            project("b", "orchard", 20, ""),
+            project("a", "orca", 10, ""),
+        ]));
+        assert_eq!(
+            (letters(&m, "a"), letters(&m, "b")),
+            ("OR".into(), "OC".into())
+        );
+        // Un projet plus récent ne relabellise pas un ancien.
+        let m = marks(&snap(vec![
+            project("b", "orchard", 20, ""),
+            project("a", "orca", 10, ""),
+            project("c", "orbit", 30, ""),
+        ]));
+        assert_eq!(letters(&m, "a"), "OR");
+        assert_eq!(letters(&m, "b"), "OC");
+        assert_eq!(letters(&m, "c"), "OB");
+        // Même date : l'identifiant départage.
+        let m = marks(&snap(vec![
+            project("z", "orca", 0, ""),
+            project("y", "orca", 0, ""),
+        ]));
+        assert_eq!(
+            (letters(&m, "y"), letters(&m, "z")),
+            ("OR".into(), "OC".into())
+        );
+    }
+
+    /// Lettres choisies réservées avant tout monogramme, même par un projet plus récent ; emoji,
+    /// icône du jeu et image ; `https:` et icône inconnue : lettres.
+    #[test]
+    fn letters_icon_reserved() {
+        let png = image_icon(&PNG).unwrap();
+        let m = marks(&snap(vec![
+            project("old", "orca", 1, ""),
+            project("new", "nyris", 2, r#"{"type":"letters","text":"or"}"#),
+            project("emoji", "e", 3, r#"{"type":"emoji","emoji":"🦊"}"#),
+            project("lucide", "l", 4, r#"{"type":"lucide","name":"Code2"}"#),
+            project(
+                "unknown",
+                "unknown",
+                5,
+                r#"{"type":"lucide","name":"Nope"}"#,
+            ),
+            project(
+                "web",
+                "web",
+                6,
+                r#"{"type":"image","src":"https://x/y.png"}"#,
+            ),
+            project("png", "p", 7, &png),
+        ]));
+        assert_eq!(letters(&m, "new"), "or");
+        assert_eq!(letters(&m, "old"), "OC");
+        assert_eq!(m["emoji"], Mark::Emoji("🦊".into()));
+        assert_eq!(m["lucide"], Mark::Icon(IconName::CodeXml));
+        assert_eq!(letters(&m, "unknown"), "UN");
+        assert_eq!(letters(&m, "web"), "WE");
+        match &m["png"] {
+            Mark::Image(image) => {
+                assert_eq!(image.format, gpui::ImageFormat::Png);
+                assert_eq!(image.bytes, PNG);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_icon_checks_size_and_magic() {
+        let mut big = PNG.to_vec();
+        big.resize(256 * 1024 + 1, 0);
+        assert_eq!(image_icon(&big), Err("Image trop lourde (256 Kio au plus)"));
+        big.truncate(256 * 1024);
+        assert!(image_icon(&big).is_ok(), "256 Kio tout juste");
+        let gif = b"GIF89a\x01\x00\x01\x00";
+        assert_eq!(
+            image_icon(gif),
+            Err("Format non pris en charge (PNG ou WebP)")
+        );
+        assert_eq!(
+            image_icon(&[]),
+            Err("Format non pris en charge (PNG ou WebP)")
+        );
+        let json: serde_json::Value = serde_json::from_str(&image_icon(&PNG).unwrap()).unwrap();
+        assert_eq!(json["type"], "image");
+        assert_eq!(json["source"], "upload");
+        assert!(
+            json["src"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,iVBORw0KGgo")
+        );
+    }
+
+    #[test]
+    fn webp_is_labelled_webp() {
+        let webp = b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00";
+        let json: serde_json::Value = serde_json::from_str(&image_icon(webp).unwrap()).unwrap();
+        assert!(
+            json["src"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/webp;base64,")
+        );
+        assert_eq!(
+            image_icon(b"RIFF\x1a\x00\x00\x00WAVE"),
+            Err("Format non pris en charge (PNG ou WebP)")
+        );
+        let m = marks(&snap(vec![project(
+            "w",
+            "w",
+            0,
+            &image_icon(webp).unwrap(),
+        )]));
+        assert!(matches!(&m["w"], Mark::Image(i) if i.format == gpui::ImageFormat::Webp));
+    }
+
+    fn write(root: &Path, rel: &str, bytes: &[u8]) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn src(icon: Option<String>) -> Option<(String, String)> {
+        let json: serde_json::Value = serde_json::from_str(&icon?).unwrap();
+        Some((
+            json["src"].as_str()?.to_owned(),
+            json["source"].as_str()?.to_owned(),
+        ))
+    }
+
+    #[test]
+    fn detect_prefers_listed_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(detect(root), None);
+        let mut other = PNG.to_vec();
+        other.push(0);
+        write(root, "index.html", br#"<link rel="icon" href="logo.png">"#);
+        write(root, "logo.png", &other);
+        write(root, "public/favicon.png", &PNG);
+        let want = image_icon(&PNG).unwrap();
+        let want = src(Some(want)).unwrap().0;
+        assert_eq!(src(detect(root)), Some((want, "file".into())));
+        // Fichier listé absent ou invalide : le `href` d'`index.html`.
+        write(root, "public/favicon.png", b"GIF89a");
+        let (found, source) = src(detect(root)).unwrap();
+        assert_eq!(source, "file");
+        assert_eq!(found, src(Some(image_icon(&other).unwrap())).unwrap().0);
+    }
+
+    #[test]
+    fn detect_rejects_escaping_href() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("r");
+        write(dir.path(), "x.png", &PNG);
+        for href in [
+            "../x.png",
+            "/../x.png",
+            "https://a.test/x.png",
+            "//a.test/x.png",
+        ] {
+            write(
+                &root,
+                "index.html",
+                format!(r#"<link rel="icon" href="{href}">"#).as_bytes(),
+            );
+            assert_eq!(detect(&root), None, "{href}");
+        }
+        // `href` relatif à `public/index.html`, puis à la racine.
+        write(
+            &root,
+            "public/index.html",
+            br#"<link href="/img/i.png" rel="shortcut icon">"#,
+        );
+        std::fs::remove_file(root.join("index.html")).unwrap();
+        write(&root, "img/i.png", &PNG);
+        assert!(detect(&root).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_ignores_symlink_out_of_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("r");
+        write(dir.path(), "secret.png", &PNG);
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret.png"), root.join("favicon.png"))
+            .unwrap();
+        assert_eq!(detect(&root), None);
+        write(
+            &root,
+            "index.html",
+            br#"<link rel="icon" href="favicon.png">"#,
+        );
+        assert_eq!(detect(&root), None);
+    }
+
+    /// Emoji et lettres tapés ; seuls l'icône et la couleur changées sont envoyées.
+    #[test]
+    fn dialog_request() {
+        assert_eq!(emoji_icon("  "), None);
+        assert_eq!(
+            emoji_icon(" 🦊 ").as_deref(),
+            Some(r#"{"type":"emoji","emoji":"🦊"}"#)
+        );
+        assert_eq!(letters_icon("-"), None);
+        assert_eq!(
+            letters_icon("a-b-c").as_deref(),
+            Some(r#"{"type":"letters","text":"ab"}"#)
+        );
+        let p = v1::Project {
+            id: "p".into(),
+            badge_color: "#EF4444".into(),
+            icon_json: r#"{"type":"lucide","name":"Bot"}"#.into(),
+            ..Default::default()
+        };
+        let req = request(&p, None, "#ef4444");
+        assert_eq!((req.icon_json, req.badge_color), (None, None));
+        let req = request(&p, Some(&p.icon_json), "#737373");
+        assert_eq!(req.icon_json, None);
+        assert_eq!(req.badge_color.as_deref(), Some("#737373"));
+        // « Par défaut » : l'icône est effacée.
+        assert_eq!(
+            request(&p, Some(""), "#ef4444").icon_json.as_deref(),
+            Some("")
+        );
+    }
+
+    /// Chaque icône du jeu est servie par les assets de Nyris.
+    #[test]
+    fn icons_are_served() {
+        use gpui::AssetSource as _;
+        let names: HashSet<&str> = ICONS.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names.len(), ICONS.len(), "noms uniques");
+        for (name, icon) in ICONS {
+            let svg = nyris_ui::NyrisAssets.load(&icon.path()).unwrap();
+            assert!(svg.is_some_and(|s| !s.is_empty()), "{name} non servie");
+        }
+    }
+}

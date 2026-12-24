@@ -4894,6 +4894,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "gpui",
  "gpui-kit",
  "gpui_platform",

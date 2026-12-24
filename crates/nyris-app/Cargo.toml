@@ -9,6 +9,8 @@ anyhow.workspace = true
 # `async-channel` et `notify` : déjà dans l'arbre via gpui-kit (même version), pour la
 # surveillance de keybindings.json.
 async-channel = "2"
+# Icônes d'image des projets (`data:` en base64) ; version déjà dans l'arbre (Cargo.lock).
+base64 = "0.22.1"
 gpui.workspace = true
 gpui-kit.workspace = true
 gpui_platform.workspace = true

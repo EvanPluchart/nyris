@@ -4,6 +4,9 @@
 //! `src/shared/repository/appearance/repo-badge-color.ts:1-10` (remappées en tons sourds Atelier),
 //! hauteurs de `default-workspace-card.json`, forme de `icon_json` de `repo-icon.ts`.
 
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName;
 use nyris_protocol::v1;
 use serde_json::Value;
 
@@ -18,7 +21,7 @@ pub fn indent(depth: usize) -> f32 {
 
 /// Couleur d'Orca, ton sourd sur graphite, ton plus sombre sur le thème clair (lettres claires) :
 /// chacun ≥ 3:1 sur le fond de barre de son thème, ses lettres ≥ 4,5:1 dessus.
-const BADGES: [(&str, &str, &str); 8] = [
+pub(crate) const BADGES: [(&str, &str, &str); 8] = [
     ("#737373", "#9a9ea6", "#70757f"),
     ("#ef4444", "#d9827c", "#c84b43"),
     ("#f97316", "#d99a6c", "#ab622c"),
@@ -55,24 +58,21 @@ pub fn badge_letters(light: bool) -> &'static str {
 pub enum Mark {
     Emoji(String),
     Letters(String),
+    /// Icône du jeu Nyris (`icon::ICONS`), sur la couleur du projet.
+    Icon(IconName),
+    /// Image PNG ou WebP gardée en `data:`.
+    Image(Arc<gpui::Image>),
 }
 
-/// Emoji ou lettres de l'icône ; sinon (sans icône, image, `https:` : aucun accès réseau en J3) les
-/// deux premiers caractères alphanumériques du nom, le premier en capitale.
-pub fn mark(p: &v1::Project) -> Mark {
+/// Emoji ou lettres choisis dans l'icône du projet ; sinon rien (`icon::marks` complète).
+pub fn mark(p: &v1::Project) -> Option<Mark> {
     let icon: Value = serde_json::from_str(&p.icon_json).unwrap_or_default();
     let field = |k| icon[k].as_str().map(str::trim).filter(|s| !s.is_empty());
     match (icon["type"].as_str(), field("emoji"), field("text")) {
-        (Some("emoji"), Some(e), _) => return Mark::Emoji(e.into()),
-        (Some("letters"), _, Some(t)) => return Mark::Letters(t.chars().take(2).collect()),
-        _ => {}
+        (Some("emoji"), Some(e), _) => Some(Mark::Emoji(e.into())),
+        (Some("letters"), _, Some(t)) => Some(Mark::Letters(t.chars().take(2).collect())),
+        _ => None,
     }
-    let mut chars = p.name.chars().filter(|c| c.is_alphanumeric());
-    let letters = match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars.next()).collect(),
-        None => "?".into(),
-    };
-    Mark::Letters(letters)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,19 +143,20 @@ mod tests {
         };
         assert_eq!(
             mark(&project("nyris", r#"{"type":"emoji","emoji":"🦊"}"#)),
-            Mark::Emoji("🦊".into())
+            Some(Mark::Emoji("🦊".into()))
         );
         assert_eq!(
-            mark(&project("nyris", r#"{"type":"letters","text":"NY"}"#)),
-            Mark::Letters("NY".into())
+            mark(&project("nyris", r#"{"type":"letters","text":"NYX"}"#)),
+            Some(Mark::Letters("NY".into()))
         );
-        assert_eq!(mark(&project("nyris", "")), Mark::Letters("Ny".into()));
+        // Sans icône, ou une autre : `icon::marks` choisit.
+        assert_eq!(mark(&project("nyris", "")), None);
         assert_eq!(
             mark(&project(
                 "-api",
                 r#"{"type":"image","src":"https://x/y.png","source":"github"}"#
             )),
-            Mark::Letters("Ap".into())
+            None
         );
     }
 

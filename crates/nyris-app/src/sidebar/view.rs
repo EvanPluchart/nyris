@@ -5,12 +5,13 @@
 //! Lovecast Inc. ») :
 //! `src/renderer/src/components/sidebar/hidden-projects/HiddenProjectsSectionSurface.tsx`.
 
+use std::collections::HashMap;
 use std::path::{MAIN_SEPARATOR, Path};
 
 use gpui::{
     Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight,
     KeyDownEvent, MouseButton, Role, ScrollHandle, SharedString, Stateful, Subscription, Window,
-    anchored, deferred, div, prelude::*, px,
+    anchored, deferred, div, img, prelude::*, px, svg,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -23,6 +24,7 @@ use nyris_protocol::v1;
 
 use super::card::{self, CARD_HEIGHT, COMPACT_HEIGHT, Dot, HEADER_HEIGHT, Mark};
 use super::empty::empty_state;
+use super::icon;
 use super::lineage::{self, fold_key};
 use super::menu::{self, MenuItem};
 use super::model::{ProjectsModel, ProjectsStatus};
@@ -92,6 +94,10 @@ pub struct SidebarView {
     options: Option<OptionsMenu>,
     /// Bouton ⋯, qui reprend le focus quand le popover se ferme au clavier.
     options_button: FocusHandle,
+    /// Marque de chaque projet (`icon::marks`), relue quand le modèle change.
+    // ponytail: images redécodées à chaque instantané nouveau ; cache par `(id, icon_json)` si
+    // des projets à image se comptent par dizaines.
+    marks: HashMap<String, Mark>,
     _observe: Subscription,
 }
 
@@ -108,10 +114,12 @@ struct Paint<'a> {
     light: bool,
     /// Démon injoignable : lignes estompées.
     offline: bool,
+    marks: &'a HashMap<String, Mark>,
 }
 
 impl SidebarView {
     pub fn new(model: Entity<ProjectsModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let marks = model.read(cx).snapshot().map(icon::marks);
         let observe = cx.observe_in(&model, window, |v, _, window, cx| {
             let new = v.plan(cx);
             let key = v
@@ -124,6 +132,7 @@ impl SidebarView {
             // Ligne du menu ou du champ partie (espace oublié, projet retiré) : fermés. Le menu d'une
             // opération aussi quand ses boutons changent (elle échoue).
             let snap = v.model.read(cx).snapshot();
+            v.marks = snap.map(icon::marks).unwrap_or_default();
             if v.menu.as_ref().is_some_and(|m| {
                 let buttons = m.items.iter().filter(|i| matches!(i, MenuItem::Pending(_)));
                 nav::index(&new, &m.key).is_none()
@@ -151,6 +160,7 @@ impl SidebarView {
             editing: None,
             options: None,
             options_button: cx.focus_handle(),
+            marks: marks.unwrap_or_default(),
             _observe: observe,
         };
         view.last = view.plan(cx);
@@ -741,7 +751,7 @@ impl SidebarView {
                     HeaderKind::Project => key
                         .strip_prefix("project:")
                         .and_then(|id| p.snap.projects.iter().find(|pr| pr.id == id))
-                        .map(|pr| mark_el(pr, p.light)),
+                        .map(|pr| mark_el(pr, p)),
                     HeaderKind::Status => key
                         .strip_prefix("status:")
                         .and_then(|id| p.state.statuses.iter().find(|s| s.id == id))
@@ -803,7 +813,7 @@ impl SidebarView {
                 let (selector, show) = (format!("sidebar-show-{id}"), id.clone());
                 self.base(row.key(), read, HEADER_HEIGHT, 1, p, cx)
                     .text_color(muted)
-                    .child(mark_el(project, p.light))
+                    .child(mark_el(project, p))
                     .child(
                         div()
                             .flex_1()
@@ -1122,6 +1132,7 @@ impl Render for SidebarView {
                     ring,
                     light,
                     offline: status == ProjectsStatus::Offline,
+                    marks: &self.marks,
                 };
                 (0..plan.rows.len())
                     .map(|i| {
@@ -1313,36 +1324,56 @@ fn dot_el(dot: Dot, theme: &Theme) -> impl IntoElement {
         .child(dot.glyph())
 }
 
-/// Marque du projet : son emoji, ou ses lettres sur sa couleur.
-fn mark_el(project: &v1::Project, light: bool) -> AnyElement {
-    match card::mark(project) {
-        Mark::Emoji(emoji) => div()
-            .w(px(16.))
-            .flex_shrink_0()
-            .text_sm()
-            .child(emoji)
-            .into_any_element(),
-        Mark::Letters(letters) => {
-            let fill = if light {
-                card::badge_color_light(&project.badge_color)
-            } else {
-                card::badge_color(&project.badge_color)
-            };
-            div()
+/// Marque du projet : son emoji, son icône dans sa couleur, son image, ou ses lettres sur sa
+/// couleur.
+fn mark_el(project: &v1::Project, p: &Paint) -> AnyElement {
+    let fill = hex(if p.light {
+        card::badge_color_light(&project.badge_color)
+    } else {
+        card::badge_color(&project.badge_color)
+    });
+    let letters = match p.marks.get(&project.id) {
+        Some(Mark::Emoji(emoji)) => {
+            return div()
+                .w(px(16.))
+                .flex_shrink_0()
+                .text_sm()
+                .child(emoji.clone())
+                .into_any_element();
+        }
+        Some(Mark::Icon(icon)) => {
+            return svg()
+                .path(icon.path())
+                .size(px(16.))
+                .flex_shrink_0()
+                .text_color(fill)
+                .into_any_element();
+        }
+        Some(Mark::Image(image)) => {
+            let id = project.id.clone();
+            return img(image.clone())
+                .debug_selector(move || format!("sidebar-mark-image-{id}"))
                 .size(px(16.))
                 .flex_shrink_0()
                 .rounded_sm()
-                .bg(hex(fill))
-                .text_color(hex(card::badge_letters(light)))
-                .text_size(px(9.))
-                .font_weight(FontWeight::BOLD)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(letters)
-                .into_any_element()
+                .into_any_element();
         }
-    }
+        Some(Mark::Letters(letters)) => letters.clone(),
+        None => "?".into(),
+    };
+    div()
+        .size(px(16.))
+        .flex_shrink_0()
+        .rounded_sm()
+        .bg(fill)
+        .text_color(hex(card::badge_letters(p.light)))
+        .text_size(px(9.))
+        .font_weight(FontWeight::BOLD)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(letters)
+        .into_any_element()
 }
 
 /// Branche, « HEAD détachée », ou chemin d'un espace dossier (dossier personnel abrégé en `~`).
@@ -2318,6 +2349,24 @@ mod tests {
         s.frame();
     }
 
+    /// Projet à icône `data:` PNG : son image est peinte dans son en-tête, à la taille de la marque.
+    #[gpui::test]
+    fn image_mark_painted(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        assert!(s.cx.debug_bounds("sidebar-mark-image-p-orca").is_none());
+        let mut snap = fixture();
+        let orca = snap.projects.iter_mut().find(|p| p.id == "p-orca").unwrap();
+        orca.icon_json = icon::image_icon(&icon::tests::PNG).unwrap();
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
+        s.frame();
+        let row = s.bounds("project:p-orca").expect("en-tête peint");
+        let mark =
+            s.cx.debug_bounds("sidebar-mark-image-p-orca")
+                .expect("image peinte");
+        assert!(row.contains(&mark.center()), "{mark:?} hors de {row:?}");
+        assert_eq!(mark.size, gpui::size(px(16.), px(16.)));
+    }
+
     /// Clic droit sur un en-tête de projet ou une carte : le menu de la ligne, sélectionnée.
     #[gpui::test]
     fn right_click_opens_menu(cx: &mut TestAppContext) {
@@ -2333,6 +2382,7 @@ mod tests {
             MenuItem::Org(org::Item::NewGroupFromProject),
             MenuItem::Org(org::Item::RemoveFromGroup),
             MenuItem::Org(org::Item::ToggleExternal { shown: false }),
+            MenuItem::Org(org::Item::Icon),
         ]);
         assert_eq!(items(&mut s), Some(project));
         assert_eq!(s.selected().as_deref(), Some("project:p-orca"));
