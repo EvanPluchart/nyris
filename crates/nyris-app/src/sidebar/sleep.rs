@@ -9,6 +9,7 @@ use std::time::Duration;
 use gpui::{App, Context, Entity, Window};
 use gpui_kit::component::notification::Notification;
 use nyris_protocol::v1;
+use nyris_runtime::client::ClientError;
 
 use super::menu::{self, confirm, terminals_closed};
 use super::model::ProjectsModel;
@@ -90,10 +91,10 @@ pub(crate) fn sleep(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>)
                     let conn = conn.clone();
                     async move {
                         let kill = tokio::time::timeout(KILL_WAIT, conn.terminal_kill(&t)).await;
-                        kill.unwrap_or_else(|_| {
+                        killed(kill.unwrap_or_else(|_| {
                             let text = "le terminal ne répond pas";
                             Err(io::Error::new(io::ErrorKind::TimedOut, text).into())
-                        })
+                        }))
                     }
                 })
                 .await)
@@ -104,7 +105,9 @@ pub(crate) fn sleep(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>)
                     Ok(Some(e)) | Err(e) => e,
                 };
                 struct NotSlept;
-                let toast = Notification::error(error_text(&e)).id::<NotSlept>();
+                let toast = Notification::error(error_text(&e))
+                    .title("Espace non mis en veille")
+                    .id::<NotSlept>();
                 cx.update(|cx| show_toast(toast, cx))
             })
             .detach();
@@ -114,20 +117,31 @@ pub(crate) fn sleep(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>)
 
 /// `kill` sur chaque terminal, tous en même temps (sur Tokio) : un pty-host bloqué ne retarde pas
 /// les autres. Attend la fin de tous (chacun borné par `KILL_WAIT` à l'appel) ; rend le premier
-/// refus.
+/// refus, une tâche en panique ou annulée comprise (son terminal vit peut-être encore).
 async fn kill_all<E, F>(ids: Vec<String>, kill: impl Fn(String) -> F) -> Option<E>
 where
     F: Future<Output = Result<(), E>> + Send + 'static,
-    E: Send + 'static,
+    E: From<io::Error> + Send + 'static,
 {
     let mut kills: tokio::task::JoinSet<_> = ids.into_iter().map(kill).collect();
     let mut refused = None;
     while let Some(done) = kills.join_next().await {
-        if let Ok(Err(e)) = done {
-            refused.get_or_insert(e);
+        match done {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => _ = refused.get_or_insert(e),
+            Err(join) => _ = refused.get_or_insert(io::Error::from(join).into()),
         }
     }
     refused
+}
+
+/// Issue d'un kill : un terminal déjà parti (`not_found`, oublié entre la liste et le kill) est ce
+/// que la veille voulait.
+fn killed(r: Result<(), ClientError>) -> Result<(), ClientError> {
+    match r {
+        Err(ClientError::Daemon(e)) if e.code == "not_found" => Ok(()),
+        r => r,
+    }
 }
 
 #[cfg(test)]
@@ -153,16 +167,41 @@ mod tests {
                     Ok(())
                 } else {
                     b_done.notify_one();
-                    Err(id)
+                    Err(io::Error::other(id))
                 }
             }
         };
         let ids = vec!["a".to_string(), "b".to_string()];
         let all = tokio::time::timeout(std::time::Duration::from_secs(10), kill_all(ids, kill));
-        assert_eq!(
-            all.await.expect("un kill bloqué retarde les autres"),
-            Some("b".into())
-        );
+        let refused = all.await.expect("un kill bloqué retarde les autres");
+        assert_eq!(refused.map(|e| e.to_string()), Some("b".into()));
+    }
+
+    /// Une tâche de kill qui panique : son terminal vit peut-être encore, c'est un refus (T12 M4).
+    #[tokio::test]
+    async fn panicked_kill_is_a_refusal() {
+        let kill = |id: String| async move {
+            if id == "p" {
+                panic!("kill en panique");
+            }
+            Ok::<(), io::Error>(())
+        };
+        let refused = kill_all(vec!["a".into(), "p".into()], kill).await;
+        assert!(refused.is_some(), "panique tue");
+    }
+
+    /// Terminal parti entre la liste et le kill (`not_found`) : la veille voulait ça, pas d'erreur
+    /// (sinon « Dossier introuvable »). Un autre refus reste un refus.
+    #[test]
+    fn terminal_gone_counts_as_killed() {
+        let daemon = |code: &str| {
+            Err(nyris_runtime::client::ClientError::Daemon(v1::Error {
+                code: code.into(),
+                message: String::new(),
+            }))
+        };
+        assert!(killed(daemon("not_found")).is_ok());
+        assert!(killed(daemon("busy")).is_err());
     }
 
     #[test]
