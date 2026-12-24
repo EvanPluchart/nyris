@@ -192,7 +192,7 @@ pub fn warning_text(code: &str) -> String {
         }
         "include_copy_failed" => "Une entrée de .worktreeinclude n'a pas été copiée".into(),
         "include_not_ignored" => {
-            "Entrée de .worktreeinclude non ignorée par la branche du nouvel espace : non copiée"
+            "Fichier de .worktreeinclude non ignoré par la branche du nouvel espace : non copié"
                 .into()
         }
         _ => mask(code),

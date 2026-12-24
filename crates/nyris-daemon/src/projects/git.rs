@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use nyris_protocol::v1;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::OwnedMutexGuard;
 
@@ -158,6 +158,65 @@ fn command(cwd: &Path, args: &[&str], operands: &[&OsStr], mode: Mode) -> Comman
     cmd
 }
 
+/// `git <args>` en lecture dans `cwd`, `input` sur son entrée (`--stdin`) ; sa sortie brute, quel que soit
+/// son code (`check-ignore` sort en 1 quand rien n'est ignoré). Au plus `GIT_TIMEOUT`.
+pub(crate) async fn git_stdin(
+    cwd: &Path,
+    args: &[&str],
+    input: Vec<u8>,
+) -> Result<Output, v1::Error> {
+    if !cwd.is_dir() {
+        return Err(err(
+            "not_found",
+            format!("{} is not a directory", cwd.display()),
+        ));
+    }
+    let mut child = command(cwd, args, &[], Mode::Read)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(launch_error)?;
+    let mut stdin = child.stdin.take().expect("stdin en tube");
+    let mut stdout = child.stdout.take().expect("stdout en tube");
+    let mut stderr = child.stderr.take().expect("stderr en tube");
+    let ran = tokio::time::timeout(GIT_TIMEOUT, async {
+        // Écrite pendant la lecture des sorties : une longue liste ne bloque pas sur un tube plein.
+        let feed = async move {
+            stdin.write_all(&input).await?;
+            stdin.shutdown().await
+        };
+        let (mut out, mut errs) = (Vec::new(), Vec::new());
+        let ((), status, ..) = tokio::try_join!(
+            feed,
+            child.wait(),
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut errs),
+        )?;
+        Ok::<_, std::io::Error>(Output {
+            status,
+            stdout: out,
+            stderr: errs,
+        })
+    })
+    .await;
+    match ran {
+        Ok(out) => out.map_err(|e| err("git_failed", format!("git output: {e}"))),
+        Err(_) => Err(err(
+            "git_timeout",
+            format!("git timed out after {GIT_TIMEOUT:?}"),
+        )),
+    }
+}
+
+fn launch_error(e: std::io::Error) -> v1::Error {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => err("git_missing", format!("git not found: {e}")),
+        _ => err("git_failed", format!("cannot run git: {e}")),
+    }
+}
+
 /// Lance `cmd`, stdin nul et sorties en tube.
 fn spawn(mut cmd: Command) -> Result<(Child, ChildStdout, ChildStderr), v1::Error> {
     let mut child = cmd
@@ -166,10 +225,7 @@ fn spawn(mut cmd: Command) -> Result<(Child, ChildStdout, ChildStderr), v1::Erro
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => err("git_missing", format!("git not found: {e}")),
-            _ => err("git_failed", format!("cannot run git: {e}")),
-        })?;
+        .map_err(launch_error)?;
     let stdout = child.stdout.take().expect("stdout en tube");
     let stderr = child.stderr.take().expect("stderr en tube");
     Ok((child, stdout, stderr))

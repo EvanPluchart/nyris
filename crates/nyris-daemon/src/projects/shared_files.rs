@@ -3,6 +3,7 @@
 //! Règles d'Orca (MIT, commit `aa011193`, `src/main/ipc/worktrees/linked-paths/worktree-symlinks.ts` et
 //! `src/main/git/worktrees/content-paths/worktree-include-file.ts`), code écrit pour Nyris.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -344,10 +345,11 @@ fn same_mode(source: &Path, target: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Copie `source` en `target`, liens recopiés tels quels, sans rien écraser. Rend la main entre deux
-/// entrées : annulée, la copie s'arrête là (jamais en tâche de fond, pour que l'annulation la trouve finie).
+/// Copie `source` en `target`, liens recopiés tels quels, sans rien écraser ; un fichier ou un lien hors de
+/// `keep` (chemins sous `source`) est sauté. Rend la main entre deux entrées : annulée, la copie s'arrête là
+/// (jamais en tâche de fond, pour que l'annulation la trouve finie).
 // ponytail: un gros fichier bloque un fil du runtime le temps de sa copie (clone APFS : instantané).
-async fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
+async fn copy_tree(source: &Path, target: &Path, keep: &HashSet<PathBuf>) -> std::io::Result<()> {
     // `false` : droits du dossier à poser, une fois traité tout ce qui a été empilé au-dessus.
     let mut todo = vec![(source.to_path_buf(), target.to_path_buf(), true)];
     while let Some((s, t, copy)) = todo.pop() {
@@ -360,6 +362,9 @@ async fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
             continue;
         }
         let kind = s.symlink_metadata()?.file_type();
+        if !kind.is_dir() && !keep.contains(&s) {
+            continue;
+        }
         if kind.is_dir() {
             private_dir(&t)?;
             todo.push((s.clone(), t.clone(), false));
@@ -419,9 +424,86 @@ fn copy_link(source: &Path, target: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Fichiers et liens sous `source` (lui-même s'il n'est pas un dossier), liens jamais suivis, chacun avec son
+/// chemin dans le dépôt (`rel/…`, séparé par `/`).
+fn leaves(source: &Path, rel: &str) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    let mut todo = vec![(source.to_path_buf(), rel.to_owned())];
+    while let Some((path, rel)) = todo.pop() {
+        if !path.symlink_metadata()?.is_dir() {
+            found.push((rel, path));
+            continue;
+        }
+        for e in std::fs::read_dir(&path)? {
+            let e = e?;
+            // Nom non UTF-8 : écrit autrement pour git, jamais vu ignoré, donc jamais copié.
+            let name = e.file_name().to_string_lossy().into_owned();
+            todo.push((e.path(), format!("{rel}/{name}")));
+        }
+    }
+    Ok(found)
+}
+
+/// Ceux des chemins `rels` que git ignore dans `worktree`, en un seul `check-ignore --stdin -z`. Chacun
+/// commence par une entrée passée par `safe_relative` : jamais de `:` en tête, donc jamais de pathspec. Échec
+/// de git : aucun.
+async fn ignored_in(worktree: &Path, rels: &[&str]) -> HashSet<String> {
+    let input: Vec<u8> = rels
+        .iter()
+        .flat_map(|r| [r.as_bytes(), b"\0"])
+        .flatten()
+        .copied()
+        .collect();
+    let args = ["check-ignore", "--stdin", "-z"];
+    match git::git_stdin(worktree, &args, input).await {
+        // 1 : rien d'ignoré.
+        Ok(out) if matches!(out.status.code(), Some(0 | 1)) => String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            tracing::warn!("check-ignore dans le nouvel espace : {}", stderr.trim());
+            HashSet::new()
+        }
+        Err(e) => {
+            tracing::warn!("check-ignore dans le nouvel espace : {}", e.message);
+            HashSet::new()
+        }
+    }
+}
+
+/// Copie l'entrée `rel` (`source` → `target`), fichier par fichier ce que la branche du nouvel espace
+/// ignore : elle a sa propre `.gitignore`, et ce qu'elle n'ignore pas (un `!secrets/config.env` sous
+/// `secrets/*`) y serait commité au prochain `git add -A`. Demandé avant d'écrire. Rend vrai si un fichier
+/// a été sauté pour cela.
+async fn copy_entry(
+    primary: &Path,
+    worktree: &Path,
+    rel: &str,
+    source: &Path,
+    target: &Path,
+) -> std::io::Result<bool> {
+    let leaves = leaves(source, rel)?;
+    let rels: Vec<&str> = leaves.iter().map(|(r, _)| r.as_str()).collect();
+    let ignored = ignored_in(worktree, &rels).await;
+    let (keep, skipped): (Vec<_>, Vec<_>) =
+        leaves.into_iter().partition(|(r, _)| ignored.contains(r));
+    for (r, _) in &skipped {
+        tracing::warn!(rel = %r, "non ignoré par la branche du nouvel espace : non copié");
+    }
+    if !keep.is_empty() {
+        let keep: HashSet<PathBuf> = keep.into_iter().map(|(_, p)| p).collect();
+        with_parents(primary, worktree, rel, copy_tree(source, target, &keep)).await?;
+    }
+    Ok(!skipped.is_empty())
+}
+
 /// Copie dans `worktree` les entrées de `.worktreeinclude` du checkout principal `primary` : existantes,
-/// ignorées par git là et par la branche du nouvel espace, cible absente. Une entrée qui ne tient plus dans
-/// `budget` arrête tout avant d'être entamée. Rend les avertissements ; rien n'est bloquant.
+/// ignorées par git là, cible absente ; de chacune, les seuls fichiers que la branche du nouvel espace
+/// ignore (`include_not_ignored` sinon). Une entrée qui ne tient plus dans `budget` arrête tout avant
+/// d'être entamée. Rend les avertissements ; rien n'est bloquant.
 pub(crate) async fn copy_includes(primary: &Path, worktree: &Path, budget: Budget) -> Vec<String> {
     let mut warnings = Vec::new();
     let file = primary.join(INCLUDE_FILE);
@@ -452,19 +534,6 @@ pub(crate) async fn copy_includes(primary: &Path, worktree: &Path, budget: Budge
         if !ignored(primary, &rel).await {
             continue;
         }
-        // La branche du nouvel espace a sa propre `.gitignore` : ce qu'elle n'ignore pas y serait commité
-        // au prochain `git add -A`. Demandé avant d'écrire ; un dossier absent ne répond à un motif
-        // `dossier/` qu'avec la barre finale. À travers un lien : `include_copy_failed` plus bas.
-        let dir = source.symlink_metadata().is_ok_and(|m| m.is_dir());
-        let probe = if dir { format!("{rel}/") } else { rel.clone() };
-        if !through_link(worktree, &rel) && !ignored(worktree, &probe).await {
-            tracing::warn!(
-                rel,
-                "entrée non ignorée par la branche du nouvel espace : non copiée"
-            );
-            push(&mut warnings, "include_not_ignored");
-            continue;
-        }
         let copied = match measure(&source, left) {
             Ok(need) if need.bytes > left.bytes || need.entries > left.entries => {
                 tracing::warn!(rel, "copie arrêtée : budget dépassé");
@@ -477,14 +546,18 @@ pub(crate) async fn copy_includes(primary: &Path, worktree: &Path, budget: Budge
                 if through_link(worktree, &rel) {
                     Err(std::io::Error::other("path goes through a link"))
                 } else {
-                    with_parents(primary, worktree, &rel, copy_tree(&source, &target)).await
+                    copy_entry(primary, worktree, &rel, &source, &target).await
                 }
             }
             Err(e) => Err(e),
         };
-        if let Err(e) = copied {
-            tracing::warn!(rel, "copie non faite : {e}");
-            push(&mut warnings, "include_copy_failed");
+        match copied {
+            Ok(true) => push(&mut warnings, "include_not_ignored"),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(rel, "copie non faite : {e}");
+                push(&mut warnings, "include_copy_failed");
+            }
         }
     }
     warnings
@@ -834,6 +907,24 @@ mod tests {
         assert_eq!(warnings, ["include_not_ignored"]);
         assert!(!wt.join(".env").exists());
         assert_eq!(read(&wt.join(".secrets/a")), "A");
+    }
+
+    /// Dossier que le checkout principal ignore, mais dont la branche du nouvel espace ré-inclut un fichier
+    /// (`secrets/*` puis `!secrets/config.env`) : ce fichier-là n'est pas copié, les autres le sont.
+    #[tokio::test]
+    async fn copy_checks_each_file_in_the_new_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, wt) = bench(dir.path(), "secrets/*\n!secrets/config.env\n");
+        write(&repo.join(".gitignore"), "secrets/\n");
+        write(&repo.join(".worktreeinclude"), "secrets\n");
+        write(&repo.join("secrets/config.env"), "SECRET=1");
+        write(&repo.join("secrets/a"), "A");
+        write(&repo.join("secrets/sous/b"), "B");
+        let warnings = copy_includes(&repo, &wt, BUDGET).await;
+        assert_eq!(warnings, ["include_not_ignored"]);
+        assert!(!wt.join("secrets/config.env").exists());
+        assert_eq!(read(&wt.join("secrets/a")), "A");
+        assert_eq!(read(&wt.join("secrets/sous/b")), "B");
     }
 
     #[tokio::test]
