@@ -89,19 +89,16 @@ async fn listed(t: &Target) -> Result<(WorktreeEntry, Vec<WorktreeEntry>), v1::E
     Ok((entry, list))
 }
 
-/// Dossiers partagés déclarés par le fichier du checkout principal.
-fn shared(repo: &Path) -> Vec<String> {
-    let file = config::read(repo).and_then(Result::ok).unwrap_or_default();
-    shared_files::shared_dirs(&file.shared_directories)
-}
-
-/// Un lien est à `worktree/rel` ; `Some(true)` : le nôtre, qui mène au dossier du checkout principal.
-fn link_at(worktree: &Path, repo: &Path, rel: &str) -> Option<bool> {
-    let link = worktree.join(rel);
-    let meta = link.symlink_metadata().ok()?;
-    meta.file_type().is_symlink().then(|| {
-        std::fs::read_link(&link).is_ok_and(|to| path_key(&to) == path_key(&repo.join(rel)))
-    })
+/// Dossiers partagés de `ws` : ceux que sa création a retenus, et ceux que déclare aujourd'hui le fichier
+/// du checkout principal `repo` (qui a pu changer, ou devenir invalide, depuis).
+fn shared(repo: &Path, ws: &WorkspaceRow) -> Vec<String> {
+    let mut dirs = shared_files::remembered(&ws.extra_json);
+    for d in shared_files::declared(repo) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs
 }
 
 /// Chemins de `git status --porcelain -z` : `XY <chemin>`, suivi de l'ancien chemin pour un renommage ou
@@ -131,7 +128,7 @@ async fn dirty_files(
     let out = git::git(worktree, &["status", "--porcelain", "-z"], &[], Mode::Read).await?;
     let ours = |path: &str| {
         let rel = path.trim_end_matches('/');
-        shared.iter().any(|d| d == rel) && link_at(worktree, repo, rel) == Some(true)
+        shared.iter().any(|d| d == rel) && shared_files::our_link(repo, worktree, rel) == Some(true)
     };
     let paths = status_paths(&out).into_iter();
     Ok(paths.filter(|p| !ours(p)).collect())
@@ -160,7 +157,7 @@ pub(crate) async fn check(
     let (entry, _) = listed(&t).await?;
     let repo = Path::new(&checkout.path);
     c.branch = short(&entry).unwrap_or_default().into();
-    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo)).await?;
+    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo, &t.ws)).await?;
     c.dirty = !dirty.is_empty();
     c.dirty_files = dirty.into_iter().take(MAX_DIRTY).collect();
     // Script du checkout principal, comme Orca : celui du worktree vient d'une branche jamais relue.
@@ -194,7 +191,7 @@ pub(crate) async fn start(
     }
     let repo = Path::new(&checkout.path);
     settled(&t, repo).await?;
-    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo)).await?;
+    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo, &t.ws)).await?;
     if !dirty.is_empty() && !req.force {
         let message = format!("{} uncommitted change(s) would be lost", dirty.len());
         return Err(err("dirty_worktree", message));
@@ -246,10 +243,10 @@ async fn settled(t: &Target, repo: &Path) -> Result<WorktreeEntry, v1::Error> {
         let message = "another worktree lives inside this one";
         return Err(err("invalid_argument", message));
     }
-    let shared = shared(repo);
+    let shared = shared(repo, &t.ws);
     if let Some(rel) = shared
         .iter()
-        .find(|rel| link_at(path, repo, rel) == Some(false))
+        .find(|rel| shared_files::our_link(repo, path, rel) == Some(false))
     {
         let message = format!("{rel} links somewhere else: nothing deleted");
         return Err(err("shared_link_left", message));
@@ -310,7 +307,9 @@ async fn delete(
         }
         e
     };
-    remove(req, repo, path).await.map_err(saved_on)?;
+    remove(req, repo, path, &shared(repo, ws))
+        .await
+        .map_err(saved_on)?;
     let generated = generated(&name, &workspace_settings(&ctx.settings).naming);
     let retire = generated.then_some(name.as_str());
     forget(ctx, &checkout.id, ws, retire)
@@ -401,13 +400,17 @@ async fn archive(
     }
 }
 
-/// Liens partagés déliés, puis `git worktree remove`. Un lien qui reste : `shared_link_left`, et git
-/// n'est pas appelé. Échec : les liens sont remis.
-async fn remove(req: &v1::WorkspaceDelete, repo: &Path, path: &Path) -> Result<(), v1::Error> {
-    let shared = shared(repo);
+/// Liens partagés `shared` déliés, puis `git worktree remove`. Un lien qui reste : `shared_link_left`, et
+/// git n'est pas appelé. Échec : les liens déliés sont remis, eux seuls.
+async fn remove(
+    req: &v1::WorkspaceDelete,
+    repo: &Path,
+    path: &Path,
+    shared: &[String],
+) -> Result<(), v1::Error> {
     // Nos liens d'abord : git n'a pas à décider s'il les suit (une jonction, sous Windows).
-    shared_files::unlink_shared(repo, path, &shared);
-    let removed = match shared_files::links_left(path, &shared) {
+    let unlinked = shared_files::unlink_shared(repo, path, shared);
+    let removed = match shared_files::links_left(path, shared) {
         true => {
             let message = "a shared-folder link could not be removed: nothing deleted";
             Err(err("shared_link_left", message))
@@ -426,7 +429,7 @@ async fn remove(req: &v1::WorkspaceDelete, repo: &Path, path: &Path) -> Result<(
         }
     };
     if removed.is_err() {
-        shared_files::link_shared(repo, path, &shared).await;
+        shared_files::link_shared(repo, path, &unlinked).await;
     }
     removed.map(drop)
 }
@@ -845,7 +848,7 @@ mod tests {
         std::fs::write(f.repo.join("orca.yaml"), yaml).unwrap();
         std::fs::create_dir(f.repo.join("node_modules")).unwrap();
         std::fs::write(f.repo.join("node_modules").join("a"), "A").unwrap();
-        let shared = shared(&f.repo);
+        let shared = shared_files::declared(&f.repo);
         let warnings = shared_files::link_shared(&f.repo, &f.path, &shared).await;
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(f.path.join("node_modules").symlink_metadata().is_ok());
@@ -854,6 +857,35 @@ mod tests {
         assert!(!f.path.exists());
         let kept = std::fs::read_to_string(f.repo.join("node_modules").join("a"));
         assert_eq!(kept.unwrap(), "A");
+    }
+
+    /// Liens retenus sur la ligne à la création, puis le fichier du checkout principal change (clé
+    /// retirée) ou devient invalide : toujours les nôtres. Pas un changement, déliés sans « Forcer », le
+    /// worktree part, leur cible reste.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remembered_shared_links_outlive_the_file() {
+        for later in ["worktree:\n  sharedDirectories: []\n", "worktree: [\n"] {
+            let f = fixture("wt", "b");
+            std::fs::write(f.repo.join(".gitignore"), "node_modules/\n").unwrap();
+            let yaml = "worktree:\n  sharedDirectories:\n    - node_modules\n";
+            std::fs::write(f.repo.join("orca.yaml"), yaml).unwrap();
+            std::fs::create_dir(f.repo.join("node_modules")).unwrap();
+            std::fs::write(f.repo.join("node_modules").join("a"), "A").unwrap();
+            let linked = shared_files::declared(&f.repo);
+            let warnings = shared_files::link_shared(&f.repo, &f.path, &linked).await;
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let mut ws = row(&f.ctx, "w").unwrap();
+            ws.extra_json = shared_files::links_json(&linked);
+            f.ctx.projects.db().workspace_upsert(&ws).unwrap();
+            std::fs::write(f.repo.join("orca.yaml"), later).unwrap();
+            let c = checked(&f.ctx).await;
+            assert!(!c.dirty, "{later:?} : {:?}", c.dirty_files);
+            deleted(&f.ctx, req(false)).await.unwrap();
+            assert!(!f.path.exists(), "{later:?}");
+            let kept = std::fs::read_to_string(f.repo.join("node_modules").join("a"));
+            assert_eq!(kept.unwrap(), "A");
+        }
     }
 
     /// Notre lien, qu'on ne peut pas délier (worktree en lecture seule) : `shared_link_left`, git n'est
@@ -868,7 +900,8 @@ mod tests {
         std::fs::write(f.repo.join("orca.yaml"), yaml).unwrap();
         std::fs::create_dir(f.repo.join("node_modules")).unwrap();
         std::fs::write(f.repo.join("node_modules").join("a"), "A").unwrap();
-        let warnings = shared_files::link_shared(&f.repo, &f.path, &shared(&f.repo)).await;
+        let warnings =
+            shared_files::link_shared(&f.repo, &f.path, &shared_files::declared(&f.repo)).await;
         assert!(warnings.is_empty(), "{warnings:?}");
         let mode = |m| std::fs::set_permissions(&f.path, std::fs::Permissions::from_mode(m));
         mode(0o555).unwrap();

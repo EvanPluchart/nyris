@@ -6,6 +6,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use super::config;
 use super::git::{self, Mode};
 
 /// Plafond de ce que `copy_includes` copie : octets et entrées (fichiers, dossiers, liens).
@@ -53,6 +54,34 @@ pub(crate) fn shared_dirs(list: &[String]) -> Vec<String> {
         }
     }
     dirs
+}
+
+/// Dossiers partagés que déclare le fichier du checkout principal `repo` ; illisible ou invalide : aucun.
+pub(crate) fn declared(repo: &Path) -> Vec<String> {
+    let file = config::read(repo).and_then(Result::ok).unwrap_or_default();
+    shared_dirs(&file.shared_directories)
+}
+
+/// Clé d'`extra_json` où la création retient ses dossiers partagés : l'import d'Orca range là les clés
+/// qu'il ne consomme pas, et Orca n'a pas celle-ci.
+const LINKS_KEY: &str = "nyrisSharedLinks";
+
+/// `extra_json` d'un espace créé avec les dossiers partagés `dirs`.
+pub(crate) fn links_json(dirs: &[String]) -> String {
+    serde_json::json!({ LINKS_KEY: dirs }).to_string()
+}
+
+/// Dossiers partagés retenus par `extra_json`, chacun relu par `safe_relative` (la colonne vient aussi
+/// d'Orca).
+pub(crate) fn remembered(extra_json: &str) -> Vec<String> {
+    let extra: serde_json::Value = serde_json::from_str(extra_json).unwrap_or_default();
+    let list = extra[LINKS_KEY]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    list.iter()
+        .filter_map(|d| d.as_str().and_then(safe_relative))
+        .collect()
 }
 
 /// `rel` ignoré par git dans `primary`. Suivi, inconnu, ou au-delà d'un lien (git refuse) : non.
@@ -184,32 +213,48 @@ fn is_link(path: &Path) -> bool {
         .is_ok_and(|m| m.file_type().is_symlink())
 }
 
-/// Retire de `worktree` les liens `dirs` qui mènent à leur dossier du checkout principal `primary`, sans
-/// jamais suivre : un vrai dossier, ou un lien qui mène ailleurs, reste (`links_left` le dira).
-pub(crate) fn unlink_shared(primary: &Path, worktree: &Path, dirs: &[String]) {
+/// Le lien au chemin `rel` de `worktree`, seul juge de « ce lien est le nôtre » : `None` s'il n'y en a pas ;
+/// `Some(true)` s'il mène au dossier `rel` du checkout principal `primary` ; `Some(false)` s'il mène
+/// ailleurs ou s'il est atteint à travers un autre lien.
+pub(crate) fn our_link(primary: &Path, worktree: &Path, rel: &str) -> Option<bool> {
+    let (source, target) = (under(primary, rel)?, under(worktree, rel)?);
+    if !is_link(&target) {
+        return None;
+    }
+    if through_link(worktree, rel) {
+        return Some(false);
+    }
+    // Même cible écrite autrement (`\\?\` de Windows, casse) : les deux chemins résolus.
+    let to = std::fs::read_link(&target);
+    let resolved = |p: &Path| std::fs::canonicalize(p).ok();
+    Some(to.is_ok_and(|to| {
+        to == source || resolved(&to).is_some_and(|to| Some(to) == resolved(&source))
+    }))
+}
+
+/// Retire de `worktree` les liens `dirs` qui sont les nôtres (`our_link`), sans jamais suivre : un vrai
+/// dossier, ou un lien qui mène ailleurs, reste (`links_left` le dira). Rend ceux retirés.
+pub(crate) fn unlink_shared(primary: &Path, worktree: &Path, dirs: &[String]) -> Vec<String> {
+    let mut unlinked = Vec::new();
     for rel in dirs {
-        let (Some(source), Some(target)) = (under(primary, rel), under(worktree, rel)) else {
+        match our_link(primary, worktree, rel) {
+            None => continue,
+            Some(false) => {
+                tracing::warn!(rel, "lien partagé qui mène ailleurs : laissé");
+                continue;
+            }
+            Some(true) => {}
+        }
+        let Some(target) = under(worktree, rel) else {
             continue;
         };
-        if !is_link(&target) || through_link(worktree, rel) {
-            continue;
-        }
-        // Même cible écrite autrement (`\\?\` de Windows, casse) : les deux chemins résolus.
-        let to = std::fs::read_link(&target);
-        let resolved = |p: &Path| std::fs::canonicalize(p).ok();
-        let ours = to.is_ok_and(|to| {
-            to == source || resolved(&to).is_some_and(|to| Some(to) == resolved(&source))
-        });
-        if !ours {
-            tracing::warn!(rel, "lien partagé qui mène ailleurs : laissé");
-            continue;
-        }
         // Sous Windows, un lien de dossier ou une jonction part par `remove_dir`, qui ne suit pas.
-        let removed = std::fs::remove_file(&target).or_else(|_| std::fs::remove_dir(&target));
-        if let Err(e) = removed {
-            tracing::warn!(rel, "lien partagé non retiré : {e}");
+        match std::fs::remove_file(&target).or_else(|_| std::fs::remove_dir(&target)) {
+            Ok(()) => unlinked.push(rel.clone()),
+            Err(e) => tracing::warn!(rel, "lien partagé non retiré : {e}"),
         }
     }
+    unlinked
 }
 
 /// Un lien reste au chemin d'un des `dirs` dans `worktree`.

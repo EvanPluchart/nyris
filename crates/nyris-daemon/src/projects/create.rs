@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use nyris_protocol::v1;
 
 use super::bases::{self, Base, ExistingBranch, Refresh};
-use super::config::{self, LocalHooks, checkout_kind};
+use super::config::{LocalHooks, checkout_kind};
 use super::discovery::{db_err, refresh_lock};
 use super::git::{self, Mode, WorktreeEntry};
 use super::mutate::{forget_rows, forgotten, workspace_parent};
@@ -461,8 +461,7 @@ async fn create_worktree(
 
     // Fichier du checkout principal illisible : ni lien ni avertissement (`setup_file_invalid` ne parle que
     // de celui du nouvel espace).
-    let file = config::read(repo).and_then(Result::ok).unwrap_or_default();
-    made.shared = shared_files::shared_dirs(&file.shared_directories);
+    made.shared = shared_files::declared(repo);
     let shared = async {
         let mut found = shared_files::link_shared(repo, &entry.path, &made.shared).await;
         found.extend(shared_files::copy_includes(repo, &entry.path, shared_files::BUDGET).await);
@@ -477,6 +476,8 @@ async fn create_worktree(
         display_name: (p.display != p.dir).then_some(p.display),
         base_ref: origin.base.as_ref().map(|b| b.name.clone()),
         preserve_branch: existing.is_some(),
+        // Retenus pour la suppression : le fichier du checkout principal peut changer d'ici là.
+        extra_json: shared_files::links_json(&made.shared),
         ..new_row(req, checkout)
     };
     let ws = {
@@ -2126,6 +2127,20 @@ pub(crate) mod tests {
             std::fs::read_to_string(repo.join(".env")).unwrap(),
             "SECRET=1"
         );
+    }
+
+    /// Les dossiers partagés de la création sont retenus sur la ligne : la suppression les reconnaît même
+    /// si le fichier du checkout principal change d'ici là.
+    #[tokio::test]
+    async fn shared_dirs_remembered_on_the_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let yaml = "worktree:\n  sharedDirectories:\n    - node_modules\n";
+        std::fs::write(repo.join("orca.yaml"), yaml).unwrap();
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::create_dir(repo.join("node_modules")).unwrap();
+        let (ws, _) = made(&ctx, request("x")).await.unwrap();
+        assert_eq!(shared_files::remembered(&ws.extra_json), ["node_modules"]);
     }
 
     /// Crochet `post-merge` qui ne finit pas : l'annulation rend la main, git n'est pas coupé, et la
