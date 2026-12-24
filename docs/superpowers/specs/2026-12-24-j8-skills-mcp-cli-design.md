@@ -246,8 +246,8 @@ Décision : **relais `AppCommand`** ; `nyris term new` garde son chemin de J2a (
   l'agent bloque l'accès au démon Nyris : relancez la commande avec la permission élevée de l'agent » ; le guide
   `nyris-cli` donne la même consigne et interdit d'ajouter le socket à la liste blanche du bac à sable** — pourquoi :
   sinon le premier usage du §6 (« un Claude dans un terminal Nyris… ») échoue chez Codex sans explication ; et la seule
-  vraie barrière, le bac à sable de l'agent, doit rester celle de l'agent, car `term send`, `term new --command` et
-  `agent launch --full-access` en sortent par construction. Orca a la même règle (`runtime_access_denied`, « re-run it
+  vraie barrière, le bac à sable de l'agent, doit rester celle de l'agent, car `term send` et `term new --command` en
+  sortent par construction (bornés ci-dessous par la marque des terminaux et par `term_send_refused`). Orca a la même règle (`runtime_access_denied`, « re-run it
   with escalated permissions »).
 - **`nyris hook`** reste hors de ce socle : sous-commande cachée qui lit ses arguments elle-même et sort toujours avec
   0 (J6 §5.3). Le test `hook_never_fails` de J6a est une condition d'acceptation de J8a : aucune option globale ajoutée
@@ -275,17 +275,37 @@ Décision : **relais `AppCommand`** ; `nyris term new` garde son chemin de J2a (
 - **Qui répond à la question** (contrôle Q5). Le PTY de Codex (`exec_command` avec `tty: true`, réponses par
   `write_stdin`) montre qu'un terminal interactif ne prouve pas qu'un humain répond. Décision : **la question n'est
   posée que si stdin et stdout sont des terminaux, `--json` est absent, `CLAUDECODE` et les `CODEX_SANDBOX*` ne sont
-  pas posés, et J6 ne voit aucun agent actif dans le terminal `NYRIS_TERMINAL_ID` (`AgentStatesGet`) ; sinon sortie
-  3** — pourquoi : un humain ne tape pas de commande dans un terminal occupé par un agent ; le test ne coûte qu'une
-  requête déjà servie.
+  pas posés, J6 ne voit aucun agent actif dans le terminal `NYRIS_TERMINAL_ID` (`AgentStatesGet`), et ce terminal
+  n'est pas marqué (ci-dessous) ; sinon sortie 3** — pourquoi : un humain ne tape pas de commande dans un terminal
+  occupé par un agent ; le test ne coûte qu'une requête déjà servie.
+- **Terminaux marqués.** Un agent qui ouvre un terminal sans agent (`term new`, `term split`) puis y lance `nyris …`
+  passerait le test : stdin et stdout sont des terminaux, sans `CLAUDECODE`, et J6 n'y voit aucun agent. Décision :
+  **le test humain échoue toujours dans un terminal marqué ; le démon marque (`terminals.agent_marked`, jamais
+  effacé) tout terminal ouvert par une requête de la CLI plutôt que par l'app (`term new`, `term split`, et en J10 les
+  coéquipiers de `claude-teams` et les travailleurs), et tout terminal où J6 a vu un agent depuis son ouverture ;
+  `TerminalInfo.agent_marked` la porte, lue par la CLI avec l'état de J6** — pourquoi : un terminal ouvert par la CLI
+  l'est presque toujours par un agent (`NYRIS_AGENT_TOKEN` est posé dans chaque shell, il ne distingue pas
+  l'humain) ; un terminal qui a porté un agent peut garder ses processus. La marque ne coûte qu'une colonne ; seule l'app, que le démon distingue par sa
+  connexion (§5.4), ouvre des terminaux non marqués.
+- **Taper à la place de l'humain.** `term send` écrirait `y` dans un terminal qui attend une réponse. Décision :
+  **`term send` et `agent send` sont refusés (`term_send_refused`, sortie 1) à un appelant qui ne passe pas le test
+  humain quand le terminal visé attend une question de Nyris (la CLI qui pose une question le déclare au démon par
+  `HumanPromptHold { terminal_id }`, tenu le temps de sa connexion) ou que J6 y voit `blocked{permission}` ; le
+  résultat du test est déclaré par la CLI, et le démon le tient pour faux quand la requête vient d'un terminal marqué**
+  —
+  pourquoi : une question de Nyris et une demande de permission d'agent sont des consentements de l'humain ; un agent
+  qui y répond par une frappe les vide. Les autres frappes restent permises : c'est l'usage de `term send`.
 - **Accès complet** (`agent launch --full-access`, et tout lancement qui lève les permissions d'un agent :
   `bypassPermissions`, `--dangerously-bypass-approvals-and-sandbox`). Décision : **seul un humain l'accorde : la
   commande n'aboutit que si le test ci-dessus dit qu'un humain répond (stdin et stdout terminaux, sans `--json`, sans
-  `CLAUDECODE` ni `CODEX_SANDBOX*`, aucun agent actif vu par J6 dans le terminal `NYRIS_TERMINAL_ID`) et qu'il répond
-  oui à la question ; sinon sortie 3 et `confirmation_required` ; `--yes` n'accorde jamais l'accès complet, et
-  `--approve` non plus** — pourquoi : un agent sous injection qui écrit `--yes` lancerait un autre agent sans garde,
-  ce qui n'est pas une suppression qu'on peut regretter, mais une sortie du bac à sable ; J6 décision 10 veut que
-  l'accès complet soit un choix de l'utilisateur. J10 applique la même règle à ses travailleurs (spec J10 §5.7).
+  `CLAUDECODE` ni `CODEX_SANDBOX*`, aucun agent actif vu par J6 dans le terminal `NYRIS_TERMINAL_ID`, terminal non
+  marqué) et qu'il répond oui à la question ; sinon sortie 3 et `confirmation_required` ; `--yes` n'accorde jamais
+  l'accès complet, et `--approve` non plus ; `nyris claude-teams` (J10) lancé par un appelant qui ne passe pas le test
+  retire de ses arguments `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions` et
+  `--permission-mode bypassPermissions` et le dit sur stderr** — pourquoi : un agent sous injection qui écrit `--yes`
+  lancerait un autre agent sans garde, ce qui n'est pas une suppression qu'on peut regretter, mais une sortie du bac à
+  sable ; J6 décision 10 veut que l'accès complet soit un choix de l'utilisateur. J10 applique la même règle à ses
+  travailleurs (spec J10 §5.7).
 - **Sortie lisible.** Couleurs seulement sur un terminal, jamais avec `NO_COLOR` ; texte de l'appelant échappé
   (`printable`, déjà là) ; dates locales.
 - **`nyris open`** : lance l'app (`NYRIS_APP_BIN`, sinon `nyris-app` à côté de `nyris`, comme `daemon_binary` ; sous
@@ -375,7 +395,12 @@ Précisions :
   permission et accès complet suivent J6 décision 10 ; `--full-access` exige qu'un humain réponde (§5.2), `--yes` n'y
   suffit jamais.
 - **`agent send`** passe par `AgentSend` de J6e (attente du repos, livraison suivie) ou `ChatSend` de J7a ; `--untrusted`
-  pose l'en-tête « Contenu non fiable » de J5. **`agent wait`** attend la fin du tour qui a pris le message, sur les
+  pose l'en-tête « Contenu non fiable » de J5. Décision : **venu d'un appelant qui ne passe pas le test humain,
+  `agent send` vers un agent que J6 voit en accès complet ou en `bypassPermissions` pose toujours l'encadré « Contenu
+  non fiable », `--untrusted` ou non ; vers un terminal qui attend une question de Nyris ou une permission, il est
+  refusé (`term_send_refused`, §5.2)** — pourquoi : un agent sans garde ne doit pas prendre pour consigne de travail le
+  texte d'un autre agent, peut-être empoisonné par un dépôt ; J10 pose la même règle sur `orchestration send` (spec
+  J10 §5.4). **`agent wait`** attend la fin du tour qui a pris le message, sur les
   événements `AgentChanged` (abonnement avant la lecture d'état, comme `status`), et rend `done`, `blocked` ou délai.
   Décision : **J8 porte `agent send|read|wait` et `agent-context` ; J10 garde l'expéditeur (« principals ») et la
   messagerie entre agents** — pourquoi : J6 §2 envoie `nyris agent …` en J8 ; les lignes 547 et 549 de J10 se cochent
@@ -761,6 +786,7 @@ Décision : **une seule migration pour tout J8**, numéro suivant celle de J7 �
 | `mcp_project_choices` | `project_id`, `server`, `enabled`, `at` |
 | `plugins` | `key`, `version`, `previous_version?`, `source_kind`, `source`, `catalog_id?`, `enabled`, `dev`, `auto_update`, `granted` (JSON), `pending_version?`, `installed_at`, `updated_at` |
 | `plugin_catalogs` | `id`, `url`, `ref`, `commit?`, `builtin`, `added_at`, `refreshed_at?` |
+| `terminals` | `+ agent_marked INTEGER` (0 ou 1, §5.2 « Terminaux marqués ») |
 
 Réglages du démon (`plugins.enabled`, `plugins.autoUpdate`, `skills.autoUpdateBundled`) dans `daemon_settings` (J5a).
 Aucun secret : les serveurs MCP restent chez les agents.
@@ -771,7 +797,7 @@ Noms indicatifs ; numéros à la suite de J7f, arrêtés par plan.
 
 | Plan | Requêtes | Réponses | Événements, champs |
 |---|---|---|---|
-| J8a (`app.command.v1`) | `AppCommandSend { command, timeout_ms }`, `AppCommandDone { id, ok, focused, error }` (app → démon, accepté de la seule connexion visée), `WorkspaceResolve { selector, cwd, caller_workspace_id }`, `DiagnosticsGet` | `AppCommandResult`, `WorkspaceResolved { workspace_id, candidates }`, `Diagnostics` | `AppCommand { id, command }` ; `Status.app_connected`, `Status.pty_host_pid`, `Status.pty_host_version` |
+| J8a (`app.command.v1`) | `AppCommandSend { command, timeout_ms }`, `AppCommandDone { id, ok, focused, error }` (app → démon, accepté de la seule connexion visée), `WorkspaceResolve { selector, cwd, caller_workspace_id }`, `DiagnosticsGet`, `HumanPromptHold { terminal_id }` (§5.2) | `AppCommandResult`, `WorkspaceResolved { workspace_id, candidates }`, `Diagnostics` | `AppCommand { id, command }` ; `TerminalInfo.agent_marked` ; `Status.app_connected`, `Status.pty_host_pid`, `Status.pty_host_version` |
 | J8b (`cli.v1`) | `ReviewNoteReply { note_id, text }`, `ReferenceFind { query, project_id? }` | `References` | `ReviewNote.replies` ; `CleanupPlan.last_run_at`, `.next_run_at` |
 | J8c (`skills.v1`) | `SkillList { workspace_id? }`, `SkillPlan { op, skills, source, agents, scope, force }`, `SkillApply { digest }` | `Skills`, `SkillPlanResult { ops, digest }` | `SkillsChanged` |
 | J8d (`mcp.v1`) | `McpList { workspace_id? }`, `McpPaste { text }`, `McpApply { server, agents, accounts, scope, project_ids }`, `McpRemove { name, agents, scope }`, `McpRepoChoice { project_id, server, enabled }`, `McpCheck { name, agent }` (opération longue) | `McpServers`, `McpPasteResult` | `McpChanged` |
@@ -779,7 +805,7 @@ Noms indicatifs ; numéros à la suite de J7f, arrêtés par plan.
 
 - Écritures par la `WriteGate` de J3.
 - **Codes d'erreur stables** : `app_unavailable`, `selector_not_found`, `selector_ambiguous`,
-  `confirmation_required`, `plan_approval_required`, `daemon_not_running`, `daemon_start_timeout`,
+  `confirmation_required`, `plan_approval_required`, `term_send_refused`, `daemon_not_running`, `daemon_start_timeout`,
   `daemon_access_denied`, `daemon_version`, `daemon_timeout`, `note_not_found`, `skill_invalid`, `skill_conflict`,
   `skill_foreign`, `plan_changed`, `git_source_failed`, `git_url_refused`, `mcp_paste_empty`, `mcp_agent_failed`,
   `mcp_config_conflict`, `mcp_config_readonly`, `mcp_local_file_refused`, `mcp_check_failed`, `plugin_invalid`,
@@ -829,6 +855,9 @@ les thèmes de plugin passent par le même calcul.
     `--timeout` d'un `wait`, délai interne 1 et `daemon_timeout` ; `PermissionDenied` sur le socket ou le jeton →
     `daemon_access_denied` ; `nyris hook` toujours 0 (test de J6a gardé) ;
   - accès complet : `agent launch --full-access` avec `--yes` mais sans humain qui répond → 3, jamais accordé ;
+  - marque : terminal ouvert par `term new` ou `term split` de la CLI → marqué ; ouvert par l'app → non marqué ;
+    terminal où J6 a vu un agent → marqué, même après la sortie de l'agent ; test humain toujours faux s'il est marqué ;
+  - `claude-teams` venu d'un appelant non humain : options de contournement retirées des arguments, message sur stderr ;
   - humain ou agent : stdin et stdout terminaux, `--json`, `CLAUDECODE`, `CODEX_SANDBOX*`, agent actif dans le
     terminal → la question n'est posée que dans le premier cas ;
   - `agent-context` : goldens de l'arbre clap ; guide `nyris-cli` : tous les fichiers présents lus, chaque commande
@@ -882,7 +911,10 @@ les thèmes de plugin passent par le même calcul.
     → `catalog_failed`.
 - **CLI** (`assert_cmd`, comme `tests/{cli,term,project}.rs`) : chaque commande du §5.5 en texte et en JSON sur un
   démon de test ; destructive sans `--yes` hors terminal → 3 ; `agent launch --full-access --yes` hors terminal, avec
-  `CLAUDECODE` posé ou depuis un terminal où J6 voit un agent → 3, aucun agent lancé ; `term wait --for exit` sort avec 0 et `exit_code` ;
+  `CLAUDECODE` posé, depuis un terminal où J6 voit un agent ou depuis un terminal ouvert par `term new` → 3, aucun
+  agent lancé ; `term send` et `agent send` sans humain vers un terminal qui tient un `HumanPromptHold` ou que J6 voit
+  `blocked{permission}` → `term_send_refused`, rien d'écrit ; `agent send` sans humain vers un agent en
+  `bypassPermissions` → encadré « Contenu non fiable » présent sans `--untrusted` ; `term wait --for exit` sort avec 0 et `exit_code` ;
   `term send <id> -- --json` envoie le texte ; `note reply` visible dans `note list --json`.
 - **App** (fenêtres headless de gpui-kit) : rail au clavier, page Skills filtrée, dialogue d'installation avec plan,
   dialogue de permissions, thème de plugin appliqué, `AppCommand` qui ouvre un diff sans voler le focus, `--focus`
@@ -1129,8 +1161,13 @@ Chaque décision porte son coût si elle est fausse.
 5 bis. Décision : **accès complet (`agent launch --full-access`) seulement quand un humain répond, au même test ;
    `--yes` et `--approve` ne l'accordent jamais (sortie 3, `confirmation_required`)** — pourquoi : lever les
    permissions d'un agent est une sortie du bac à sable, pas une suppression ; un `--yes` écrit par un agent sous
-   injection ne doit pas y suffire (J6 décision 10). *Coût* : un agent ne peut jamais lancer un autre agent en accès
-   complet, même quand l'utilisateur le lui demande en toutes lettres : l'utilisateur le lance lui-même.
+   injection ne doit pas y suffire (J6 décision 10). Le test humain échoue toujours dans un terminal marqué (ouvert par
+   la CLI, ou qui a porté un agent) ; `term send` et `agent send` ne répondent jamais à une question de Nyris ni à une
+   permission d'agent (`term_send_refused`) ; `claude-teams` lancé par un agent perd ses options de contournement ;
+   `agent send` d'un agent vers un agent en accès complet est toujours encadré « Contenu non fiable ». *Coût* : un
+   agent ne peut jamais lancer un autre agent en accès complet, même quand l'utilisateur le lui demande en toutes
+   lettres : l'utilisateur le lance lui-même ; après la sortie d'un agent, son terminal ne pose plus de question (la
+   commande demande `--yes`, ou un terminal neuf ouvert depuis l'app).
 6. Décision : **commandes d'interface relayées par le démon à l'app, sans voler le focus sans `--focus` ; `--focus`
    ignoré si l'utilisateur a tapé dans la dernière seconde ; jamais de premier plan, une demande d'attention ;
    `AppCommandDone` accepté de la seule connexion visée** — pourquoi : l'app ouvre ses vues par son code ; règle d'Orca
