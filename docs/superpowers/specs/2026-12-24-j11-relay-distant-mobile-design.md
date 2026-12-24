@@ -34,7 +34,7 @@ J11 reprend et pour leurs reports vers J11 :
 (aucun crate réseau ni cryptographique direct ; `rustls 0.23.49`, `ring 0.17.14`, `hkdf`, `sha2`, `zeroize` présents au
 `Cargo.lock` par dépendances), et les champs `license` de crates du registre local (`rustls` « Apache-2.0 OR ISC OR
 MIT », `ring` « Apache-2.0 AND ISC », `ed25519-dalek` « BSD-3-Clause », `russh` « Apache-2.0 », `keyring` « MIT OR
-Apache-2.0 », `p256`). `snow`, `uniffi`, `tokio-tungstenite`, `qrcode`, `rcgen` ne sont pas dans le registre local :
+Apache-2.0 », `p256`). `snow`, `uniffi`, `tokio-tungstenite`, `qrcode` ne sont pas dans le registre local :
 **versions et licences à vérifier au plan**.
 
 Code lu :
@@ -151,12 +151,12 @@ jalon :
 
 ## 3. Contraintes
 
-- **Numéros du protocole et migration.** Ils **suivent ceux de J10** et sont arrêtés par J11a à son contrat. Cette spec
+- **Numéros du protocole et migration.** Ils **suivent ceux de J10** et sont arrêtés par J11a1 à son contrat. Cette spec
   ne donne que des noms.
 - **Protocole additif**, trois fichiers neufs importés par `daemon.proto` : `proto/nyris/v1/link.proto` (appareils,
   appairage, preuves, tunnels, hôtes connus), `proto/nyris/v1/hosts.proto` (SSH, environnements, pression, charge),
   `proto/nyris/v1/relay.proto` (le petit protocole de contrôle du relais). Une capacité par plan du démon :
-  `link.v1` (J11a), `link.relay.v1` (J11b), `notify.v1` (J11c), `hosts.v1` (J11f), `ssh.v1` (J11i),
+  `link.v1` (J11a1, J11a2), `link.relay.v1` (J11b), `notify.v1` (J11c), `hosts.v1` (J11f), `ssh.v1` (J11i),
   `federation.v1` (J11j), `load.v1` (J11k), `environments.v1` (J11l). Sans elles, l'app masque les pages et la CLI
   refuse avec la phrase de J8a (« Ce démon ne gère pas <capacité> … »). Les apps mobiles lisent les capacités de chaque
   hôte et masquent ce qu'il ne sert pas.
@@ -164,18 +164,24 @@ jalon :
   Les apps vivent dans `nyris-android` et `nyris-ios` (en-tête de `docs/features.md`) ; elles prennent `proto/` et
   `nyris-link` à une étiquette de ce dépôt (architecture §6).
 - **Crates neufs, nommés** (licences et versions à vérifier au plan, aucune autre entrée) :
-  - `snow` (Noise, attendu Apache-2.0 ou MIT) — poignée de main et chiffrement du lien ;
+  - `snow` **≥ 0.9.5** (RUSTSEC-2024-0011 ; « Apache-2.0 OR MIT », audit Trail of Bits 2024) — poignée de main et
+    chiffrement du lien ;
   - `tokio-tungstenite` (WebSocket, attendu MIT) avec `rustls` (déjà au lock) — lien et relais ;
   - `ring` (déjà au lock par `rustls`, « Apache-2.0 AND ISC ») — signatures ECDSA P-256 des appareils, aléa ;
   - `qrcode` (attendu MIT ou Apache-2.0) — QR dans l'app et dans le terminal ;
-  - `rcgen` (attendu MIT ou Apache-2.0) — certificat auto-signé du relais seulement ;
   - `chacha20poly1305` (attendu Apache-2.0 ou MIT, déjà tiré par `snow`) et `hkdf` (déjà au lock) en dépendances
     directes du démon — chiffrement des notifications et dérivations (§5.21, §5.12) ;
-  - `uniffi` (MPL-2.0, **non modifié** : admis par la règle de licences de J0, comme `cbindgen`) — liaisons Kotlin et
-    Swift de `nyris-link`, dans les seules cibles mobiles.
+  - `uniffi` (MPL-2.0, **non modifié**, décision ci-dessous) — liaisons Kotlin et Swift de `nyris-link` ; son runtime est
+    lié dans la bibliothèque mobile, dans les seules cibles mobiles.
   Côté apps : Wire (Kotlin) et swift-protobuf (architecture §6), connecteur UnifiedPush (Android, attendu Apache-2.0),
   le reste vient du système (Jetpack Compose, SwiftUI, Keystore, Secure Enclave). Aucun client HTTP dans le processus :
   ntfy passe par l'appel `curl` gardé de J10 (§5.21).
+- **Licence MPL-2.0.** Décision : **admettre la MPL-2.0 pour une dépendance utilisée sans modification (UniFFI) ;
+  Nyris ne modifie jamais un fichier sous MPL ; `THIRD_PARTY_NOTICES.md` liste chaque crate MPL avec sa licence et
+  l'adresse de sa source (crates.io)** — pourquoi : la MPL-2.0 est un copyleft par fichier ; le code MIT de Nyris
+  n'hérite d'aucune obligation, et l'obligation sur les fichiers MPL non modifiés (en donner la source) est tenue par
+  crates.io. La règle de J0 (architecture : « MIT, Apache-2.0, BSD ou équivalent ») ne le couvrait pas ; c'est un écart
+  relevé au §8. GPL, LGPL et AGPL restent refusées.
 - **Outils du système** : `ssh` (OpenSSH) comme `git`, `gh`, `glab` et `curl` (§4) ; `systemd-run` sous Linux pour les
   plafonds (§5.23) ; `tailscale` lu s'il est présent, jamais exigé (§5.14).
 - **Sortie de la CLI** : règles de J8 décision 4 (objets nus, codes 0, 1, 2, 3, 124). Tout geste humain demandé par
@@ -286,8 +292,9 @@ skills **entre ses propres machines** (l. 429) reste en J11 par le lien (§5.22)
 - **Genre de client** : `desktop` (l'app GPUI), `cli`, `mobile`, `peer` (un démon qui agit pour la fédération, §5.22).
   **Genre humain** : `desktop` et `mobile`.
 - **Geste humain** : ce que J8 et J10 réservent à un humain (§5.10).
-- **Verrou** : sur le téléphone, la clé d'appareil ne s'utilise qu'après un déverrouillage récent de l'utilisateur
-  (biométrie ou code, §5.25).
+- **Verrou** : sur le téléphone, l'écran de verrouillage de l'app, qui revient après 5 minutes en arrière-plan et
+  masque aussi le cache (derniers messages, brouillons) ; la biométrie le lève (§5.25). La clé humaine, elle, exige la
+  biométrie à chaque usage (§5.2).
 
 ### 5.2 Identités et clés
 
@@ -295,24 +302,37 @@ skills **entre ses propres machines** (l. 429) reste en J11 par le lien (§5.22)
   gardés dans `<NYRIS_HOME>/link/host.key` (0600, dossier 0700, règle 4 de l'architecture §5), jamais en base** —
   pourquoi : architecture §7 ; le jeton local de J0 vit déjà ainsi et donne déjà tout pouvoir à qui lit les fichiers de
   l'utilisateur. Le coffre du système viendra avec J14 (même report que J10 décision 19). Le secret sert à dériver, sans
-  rien stocker par appareil, les clés et sujets de notification (§5.21) et le secret de route du relais (§5.12).
-- **Clés d'appareil.** Décision : **ECDSA P-256 partout ; signatures et vérifications par `ring`** — pourquoi : le Secure
-  Enclave et le Keystore (StrongBox) ne font que du P-256 ; une seule courbe, un seul code ; `ring` est déjà au lock.
-  - **Téléphone** : deux clés non exportables. La **clé de lien** (preuve `auth`) s'utilise pendant 5 minutes après un
-    déverrouillage de l'utilisateur (iOS : `SecAccessControl` `.privateKeyUsage` + `.userPresence` avec un `LAContext`
-    à réutilisation de 300 s ; Android : `setUserAuthenticationParameters(300, BIOMETRIC_STRONG | DEVICE_CREDENTIAL)`,
-    StrongBox s'il existe). La **clé humaine** (preuve `human`) exige une vérification à chaque usage (iOS : contexte
-    neuf ; Android : délai 0, `BiometricPrompt` lié à l'objet cryptographique). Réglage « Verrou » (§5.25) : désactivé,
-    la clé de lien est utilisable dès le premier déverrouillage du téléphone ; la clé humaine garde toujours sa
-    vérification.
+  rien stocker par appareil, les clés et sujets de notification (§5.21) et les secrets de route du relais (§5.12).
+  Aucune requête ne lit ce dossier à travers un lien (§5.9, interdits de lecture).
+- **Clés d'appareil.** Décision : **ECDSA P-256 partout ; signatures et vérifications par `ring`
+  (`ECDSA_P256_SHA256_ASN1` : le Secure Enclave et le Keystore rendent une signature DER)** — pourquoi : le Secure
+  Enclave et StrongBox ne font que du P-256 (le Keystore TEE ferait de l'Ed25519 depuis l'API 33, *à vérifier*, sans
+  changer le choix) ; une seule courbe, un seul code ; `ring` est déjà au lock. Clé publique stockée en SEC1 non
+  compressée (`04‖X‖Y`) : iOS l'exporte ainsi (X9.63), l'app Android convertit le SubjectPublicKeyInfo DER du Keystore
+  avant l'envoi.
+  - **Téléphone : deux clés non exportables.** Décision : **la clé de lien (preuve `auth`) ne demande aucune
+    vérification par usage : utilisable après le premier déverrouillage du téléphone (iOS
+    `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` ; Android sans authentification de l'utilisateur, StrongBox s'il
+    existe) ; la clé humaine (preuve `human`) exige la biométrie à chaque usage (iOS `.biometryCurrentSet` avec un
+    contexte neuf ; Android `BIOMETRIC_STRONG` seul, délai 0, `BiometricPrompt` lié à l'objet cryptographique) ; le code
+    du téléphone n'est admis pour la clé humaine que si l'appareil n'a aucune biométrie enrôlée à l'appairage, ce que
+    `key_hw` note et que la liste des appareils affiche** — pourquoi : la clé de lien signe chaque session, bascules
+    de chemin comprises (§5.13) ; une invite à chaque passage Wi-Fi/4G rendrait le pilotage en 4G inutilisable, et
+    échouerait en arrière-plan ; Orca ne demande aucune biométrie pour le lien. La vraie barrière est la clé humaine ;
+    le code accepté par `.userPresence` ou `DEVICE_CREDENTIAL` se vole par-dessus l'épaule avec le téléphone. Une
+    biométrie changée invalide la clé humaine (`KeyPermanentlyInvalidatedException`, `.biometryCurrentSet`) : l'app le
+    dit et mène au réappairage.
+  - **Signature par rappel** : `nyris-link` demande la signature à l'app par une méthode `async` d'un trait étranger
+    UniFFI (Kotlin `suspend`, Swift `async`) : aucun fil Rust ne reste bloqué pendant l'invite biométrique.
   - **Machine** (le démon d'un ordinateur appairé à un autre) : une clé P-256 logicielle dans
     `<NYRIS_HOME>/link/client.key` (0600). Le Secure Enclave du Mac et Windows Hello → J14 (§8).
 - **Table `devices`** (J0) : `public_key` devient la clé de lien P-256 (SEC1 non compressée) ; colonnes ajoutées (§5.27) :
-  `kind` (`mobile`, `machine`), `human_key`, `key_hw` (matériel déclaré par l'app, affiché, non attesté), `last_seen_at_ms`,
-  `paired_via`, `app_control`, réglages de notification, filtres. Le commentaire « Ed25519 » de J0 est corrigé (§8).
+  `kind` (`mobile`, `machine`), `human_key`, `key_hw` (matériel et mode de vérification de la clé humaine, déclarés par
+  l'app, affichés, non attestés), `last_seen_at_ms`, `paired_via`, `revoked_by`, `app_control`, réglages de
+  notification, filtres. Le commentaire « Ed25519 » de J0 est corrigé (§8).
 - **Noms d'appareil** nettoyés (règle d'Orca `sanitizeDeviceLabel`) : caractères de contrôle, de format, bidi et
   séparateurs retirés, espaces réduits, 64 caractères au plus ; un nom vide devient « Appareil ». Un appareil ne peut
-  pas se faire passer pour un autre dans une liste.
+  pas se faire passer pour un autre dans une liste. Un nom n'entre jamais dans une ligne de commande (§5.20).
 - **Copies d'une image de machine** (Orca) : deux VM clonées partageraient clé d'hôte et appareils. `NYRIS_INSTANCE_ID`
   dans l'environnement du démon : une valeur différente de celle enregistrée tire une nouvelle identité et retire les
   appareils de cette copie (la première valeur vue est seulement enregistrée) ; `nyris serve reset-identity` (question,
@@ -322,15 +342,28 @@ skills **entre ses propres machines** (l. 429) reste en J11 par le lien (§5.22)
 ### 5.3 Le lien
 
 - **Transport** : WebSocket binaire (`tokio-tungstenite`) sur TCP, chemin `/v1/link` (session) ou `/v1/pair/<offer_id>`
-  (appairage). Décision : **pas de TLS sur un chemin direct ; TLS (`rustls`, clé épinglée) seulement vers un relais** —
-  pourquoi : Noise authentifie et chiffre ; une seconde poignée de main TLS n'ajoute rien qu'un certificat auto-signé à
-  gérer ; vers le relais, TLS cache au réseau l'identifiant de route.
+  (appairage). Décision : **pas de TLS sur un chemin direct ; TLS (`rustls`, clé brute épinglée) seulement vers un
+  relais** — pourquoi : Noise authentifie et chiffre ; une seconde poignée de main TLS n'ajoute rien qu'un certificat
+  auto-signé à gérer ; vers le relais, TLS cache au réseau l'identifiant de route.
+- **Navigateurs.** Décision : **toute mise à niveau WebSocket qui porte un en-tête `Origin` est refusée (`403`, sans
+  corps) avant la poignée de main ; toute autre requête HTTP reçoit `404` sans corps ; même règle dans `nyris-relay`**
+  — pourquoi : un WebSocket n'est pas soumis à la même origine, et NK n'authentifie pas l'initiateur : une page web
+  visitée sur le portable (ou par reliaison DNS) atteindrait sinon l'analyseur de `Hello` ; aucun client légitime
+  n'envoie `Origin` (tous passent par `nyris-link` et `tokio-tungstenite`) ; c'est l'anti-objectif « aucune surface
+  lisible par un navigateur », pour trois lignes.
 - **Poignée de main** : `Noise_NK_25519_ChaChaPoly_SHA256`, prologue `nyris-link/v1`, initiateur = l'appareil, qui
   connaît la clé statique de l'hôte depuis l'offre. Message 1 sans charge utile ; message 2 sans charge utile. Puis
   l'appareil envoie le `Hello` ordinaire de J0 dont `auth` = `DeviceProof { device_id, signature }`, signature P-256 de
-  `nyris-device-proof/v1\0auth\0<empreinte de la poignée de main>` (forme d'Orca `device-key-proof.ts`). Le démon
-  vérifie : appareil connu, non révoqué, signature juste sur **cette** empreinte ; sinon `HelloRejected` et
-  fermeture.
+  `nyris-device-proof/v1\0auth\0<empreinte de la poignée de main>` (forme d'Orca `device-key-proof.ts` ; l'empreinte
+  est `get_handshake_hash` de `snow`, faite pour lier un canal). Le démon vérifie : appareil connu, non révoqué,
+  signature juste sur **cette** empreinte ; sinon `HelloRejected` et fermeture. Ce que NK donne : l'hôte est
+  authentifié, l'appareil l'est par sa preuve ; une clé d'hôte volée permet de se faire passer pour l'hôte auprès des
+  appareils, jamais pour un appareil auprès de l'hôte (réparé par `reset-identity` et le réappairage) ; les sessions
+  passées restent secrètes (`ee`).
+- **Version.** Décision : **le nom du protocole et le prologue entrent dans l'empreinte ; aucune négociation ; une
+  future v2 n'acceptera jamais v1 en silence** — pourquoi : pas de repli de version possible.
+- **`snow` ≥ 0.9.5** (RUSTSEC-2024-0011, incrément de nonce non authentifié de `TransportState`) ; la fermeture sur
+  échec (§5.4) le rendait déjà sans effet, la version est fixée quand même.
 - **Jamais le jeton local sur le lien.** Décision : **un `Hello` portant `local_token` sur un lien est refusé
   (`REJECT_REASON_UNSUPPORTED_AUTH`) et compté comme échec** — pourquoi : un jeton local copié ailleurs ne doit ouvrir
   aucune porte réseau.
@@ -338,7 +371,7 @@ skills **entre ses propres machines** (l. 429) reste en J11 par le lien (§5.22)
   à bout forment le flux ordinaire du protocole, trames préfixées par leur longueur, 16 Mio au plus (architecture §6 :
   « même enveloppe et même tramage »).
 - **Durée** : une session vit 24 h au plus ; le client en rouvre une à la suite, comme une bascule de chemin (§5.13).
-  Pas de changement de clé en cours de session.
+  Pas de changement de clé en cours de session (nonces sur 64 bits, largement sous la limite en 24 h).
 - **Vie** : ping WebSocket toutes les 15 s, session morte sans réponse à 45 s (détection des sockets à moitié ouverts,
   architecture §13).
 - **`HelloAck`** gagne `link { device_id, kind, scope, host_name, os }` ; le client sait ce qu'il a le droit de faire et
@@ -352,14 +385,15 @@ réglage d'un crate.
    message 1 rejoué reçoit une réponse avec une éphémère neuve, et l'attaquant n'a aucune clé pour continuer.
 2. **Preuve liée à la session** : `DeviceProof` signe l'empreinte de **cette** poignée de main (qui contient
    l'éphémère du démon) ; une preuve capturée ne vaut pour aucune autre session.
-3. **Transport** : les nonces de Noise sont des compteurs stricts (`snow` en mode à états) sur un flux ordonné ; un
-   message dupliqué, perdu ou réordonné échoue au déchiffrement et ferme la session.
+3. **Transport** : les nonces de Noise sont des compteurs stricts (`TransportState` de `snow`) sur un flux ordonné ;
+   un message dupliqué, perdu ou réordonné échoue au déchiffrement et ferme la session. Chaque session a des éphémères
+   neuves : aucun nonce n'est réutilisé d'une reconnexion à l'autre.
 4. **Mutations** : aucune requête n'est renvoyée seule après une coupure (architecture §13). Les seules files du
    téléphone (envois de chat, marques d'attention) portent un identifiant client que le démon dédoublonne : `message_id`
    de `ChatSend` (J7), `client_op_id` des marques (reçus de 24 h, forme des reçus de J10 §5.3). Le reste remonte
    « résultat inconnu » à l'humain (§5.13).
-5. **Preuves humaines et notifications** : un défi à usage unique de 60 s lié à l'empreinte de l'action (§5.10) ; un
-   compteur strictement croissant dans chaque notification chiffrée (§5.21).
+5. **Preuves humaines et notifications** : un défi à usage unique de 60 s lié aux octets exacts de la requête (§5.10) ;
+   un compteur strictement croissant dans chaque notification chiffrée (§5.21).
 
 ### 5.5 Écoute et exposition
 
@@ -368,15 +402,24 @@ réglage d'un crate.
   besoin) ; la plupart des machines ne servent qu'en local.
 - **Adresses explicites, jamais de joker.** Le démon se lie à chaque adresse choisie, une par une : l'adresse Tailscale
   si elle existe (proposée en premier, §5.14), une adresse du réseau local seulement si l'utilisateur la coche (« Tout
-  appareil de ce réseau Wi-Fi pourra tenter de se connecter »), la boucle locale pour un tunnel. Décision : **`0.0.0.0`
-  et `::` sont refusés (`bind_wildcard_refused`), sauf `nyris serve --bind-any`, qui l'écrit au démarrage et dans
-  Réglages** — pourquoi : règle du propriétaire ; Orca lie `0.0.0.0` pour `--mobile-pairing`, Nyris diverge ici. Une
-  adresse qui disparaît (Tailscale coupé, DHCP) est relâchée ; le démon relit les interfaces toutes les 30 s et se relie.
-- **Pairs admis** (règle d'Orca) : boucle locale, RFC 1918, lien local, CGNAT `100.64.0.0/10` (Tailscale), ULA
-  `fc00::/7` et `fd7a:115c:a1e0::/48`, et une adresse du même préfixe qu'une interface de la machine **si ce préfixe est
-  privé** (sur un VPS à adresse publique, les voisins du centre de données ne sont pas admis). Une adresse
-  publique est refusée à l'acceptation (avant toute poignée de main), sauf `--allow-public` (écrit au démarrage) ; le
-  premier refus de chaque heure est journalisé. Ne jamais rediriger ce port vers Internet : la documentation le dit.
+  appareil de ce réseau Wi-Fi pourra tenter de se connecter »). Décision : **`0.0.0.0` et `::` sont refusés
+  (`bind_wildcard_refused`), sauf `nyris serve --bind-any`, qui l'écrit au démarrage et dans Réglages** — pourquoi :
+  règle du propriétaire ; Orca lie `0.0.0.0` pour `--mobile-pairing`, Nyris diverge ici. Une adresse qui disparaît
+  (Tailscale coupé, DHCP) est relâchée ; le démon relit les interfaces toutes les 30 s et se relie.
+- **Pas d'écoute sur la boucle locale.** Décision : **aucune socket TCP sur `127.0.0.1` ou `::1`, sauf `--bind
+  127.0.0.1` écrit (pour un `ssh -L` vers un serveur)** — pourquoi : les tunnels passent par le socket local de J0 et
+  le pont SSH par stdio (§5.11, §5.20) ; une écoute locale ne servirait qu'aux pages web du portable.
+- **Pairs admis, par écoute.** Décision : **chaque socket n'admet que les plages de son chemin : la socket Tailscale
+  admet `100.64.0.0/10` et `fd7a:115c:a1e0::/48` ; la socket du réseau local admet le préfixe privé de son interface
+  (RFC 1918, lien local, ULA `fc00::/7`) ; une adresse IPv4 dans IPv6 (`::ffff:a.b.c.d`) est normalisée
+  (`to_canonical`) avant tout test** — pourquoi : l'admission par adresse est une défense de plus et doit coller au
+  chemin réel ; sur l'écoute du réseau local, une adresse 100.64/10 peut être prise par n'importe quel voisin.
+  `fd7a:115c:a1e0::/48` est inclus dans `fc00::/7` : il n'est nommé que pour la socket Tailscale. **Écart avec Orca** :
+  Orca admet aussi une adresse publique du même préfixe qu'une interface (par exemple une IPv6 globale du même réseau,
+  `remote-servers.mdx`) ; Nyris ne l'admet pas (sur un VPS, les voisins du centre de données partagent ce préfixe). Une
+  adresse publique est refusée à l'acceptation (avant toute poignée de main), sauf `--allow-public` (écrit au
+  démarrage) ; le premier refus de chaque heure est journalisé. Ne jamais rediriger ce port vers Internet : la
+  documentation le dit.
 - **Port** : 6870 par défaut, réglable (`link.port`). 6768 reste à Orca, qui tourne encore sur la machine (cohabitation,
   architecture §5).
 - **Pare-feu** : sous Windows, la première écoute déclenche l'invite du pare-feu ; Réglages > Appareils rappelle de
@@ -393,11 +436,14 @@ connexion avant authentification coûte un échange Diffie-Hellman.
 | Délai pour finir poignée de main et `Hello` | 10 s, puis fermeture |
 | Poignées de main par adresse source | 10 par minute (rafale 5) ; au-delà, fermeture sans réponse |
 | Poignées de main en tout | 120 par minute ; 32 sockets non authentifiées à la fois |
-| Échecs d'appairage | 5 sur une offre : l'offre est brûlée ; 20 par heure en tout : appairage suspendu 1 h et alerte dans l'app |
+| Échecs d'appairage | par source : 5 échecs sur une offre vivante brûlent l'offre pour cette source ; un `offer_id` inconnu ne compte que dans le seau de la source ; suspension de tout appairage 1 h (alerte dans l'app) seulement après 20 échecs par heure sur des offres vivantes venus d'au moins 3 sources |
 | Sessions | 8 par appareil, 64 sessions distantes en tout |
 | Requêtes par appareil | 100 par seconde soutenues, rafale 400 ; au-delà `rate_limited` (la session reste) |
 | Transferts de fichiers par appareil | 20 Mio/s, 2 Gio par opération (§5.20) |
 | Défis humains | 10 par minute et par appareil |
+
+Décision : **brûlage et suspension comptés par source** — pourquoi : `offer_id` passe en clair sur un chemin direct ;
+un voisin du Wi-Fi brûlerait sinon l'offre en 5 essais, et n'importe quelle adresse admise suspendrait tout appairage.
 
 Les terminaux gardent la contre-pression de J0 (§6) : la lecture du PTY se met en pause, rien ne se perd.
 
@@ -410,27 +456,31 @@ Les terminaux gardent la contre-pression de J0 (§6) : la lecture du PTY se met 
   phones cannot create pairings ») ; un agent ne doit pas pouvoir ajouter un appareil.
 - **Contenu** (protobuf `PairOffer`, en base64url dans `nyris://pair?c=…` ; paramètre de requête et non fragment, que
   les intents de caméra Android perdent, architecture §13) : version, `host_id`, clé statique de l'hôte, `offer_id`
-  (128 bits, public), secret `psk` (256 bits), chemins (adresses directes, relais avec URL, empreinte de clé et
+  (128 bits, public), secret `psk` (256 bits), chemins (adresses directes, relais avec URL, clé épinglée et
   identifiant de route), nom de machine, OS, genre et portée offerts, échéance. Moins de 400 octets : un QR lisible
   sur un écran de téléphone.
-- **Durée** : 5 minutes (architecture §13), vérifiée à l'horloge du démon. Usage unique. Décision : **le `psk` ne vit
-  qu'en mémoire du démon ; une offre meurt avec lui, avec la fermeture de `nyris pair` (Ctrl-C) ou de la fenêtre** —
-  pourquoi : rien à protéger sur le disque. Le QR imprimé par `nyris pair` reste dans le journal du terminal (J2) : la
-  courte durée et l'usage unique le rendent inerte.
-- **Poignée de main** : `Noise_NKpsk0_25519_ChaChaPoly_SHA256` sur `/v1/pair/<offer_id>` ; un `psk` faux échoue au
-  premier message et compte un échec (§5.6). Puis `PairRequest { kind, name, public_key, human_key?, key_hw, proof }`,
-  `proof` signée `nyris-device-proof/v1\0register\0<empreinte>` par la clé de lien (et par la clé humaine pour
-  `human_key`).
-- **Confirmation.** Décision : **l'appairage n'aboutit qu'après un « Accepter » sur l'hôte : l'app (ou le terminal de
+- **Durée** : 5 minutes (architecture §13), vérifiée à l'horloge du démon. Décision : **le `psk` ne vit qu'en mémoire
+  du démon ; une offre meurt avec lui, avec la fermeture de `nyris pair` (Ctrl-C) ou de la fenêtre** — pourquoi : rien
+  à protéger sur le disque. Le QR imprimé par `nyris pair` reste dans le journal du terminal (J2) : la courte durée et
+  l'usage unique le rendent inerte.
+- **Poignée de main** : `Noise_NKpsk0_25519_ChaChaPoly_SHA256` sur `/v1/pair/<offer_id>` ; le `psk` entre avant
+  l'éphémère, et la charge vide du message 1 porte une étiquette : un `psk` faux échoue au premier message et compte un
+  échec pour la source (§5.6). Puis `PairRequest { kind, name, public_key, human_key?, key_hw, proof }`, `proof` signée
+  `nyris-device-proof/v1\0register\0<empreinte>` par la clé de lien (et par la clé humaine pour `human_key`).
+- **Consommation.** Décision : **l'offre est consommée à la première poignée de main valide ; une seconde poignée de
+  main valide sur la même offre la brûle et refuse les deux (« Deux appareils ont utilisé ce code : appairage
+  annulé », `pairing_contested`)** — pourquoi : si quelqu'un a photographié le QR et passe le premier, le vrai
+  téléphone voit l'échec au lieu d'attendre un code qui ne vient pas ; l'hôte voit deux demandes.
+- **Confirmation.** Décision : **l'appairage n'aboutit qu'après un « Accepter » : l'hôte (l'app ou le terminal de
   `nyris pair`) montre « Appairer « iPhone de … » (téléphone, contrôle) ? Code 482 913 », le même code à 6 chiffres
   s'affiche sur l'appareil ; refus ou 2 minutes sans réponse → `pairing_refused`** — pourquoi : un QR qui a fuité (photo,
   journal, capture) ne suffit pas ; le code, tiré de l'empreinte de la poignée de main (HKDF, `nyris-pair-sas/v1`),
-  prouve que les deux écrans parlent du même échange. Un téléphone déjà appairé peut aussi accepter, par une preuve
-  humaine (§5.10) : c'est « approuver un nouvel appareil depuis le téléphone » de T3Code (l. 683), sans qu'il puisse
-  créer l'offre.
+  prouve que les deux écrans parlent du même échange. L'empreinte dépend du `psk` et l'éphémère de l'hôte y entre après
+  celle de l'attaquant : on ne force pas le code par calcul, et un observateur ne le calcule pas. Six chiffres suffisent.
 - **Qui accepte** : l'hôte, ou un appareil appairé en `control` de genre humain (téléphone par preuve humaine, app
-  d'un autre ordinateur par son tunnel).
-- **Fin** : le démon enregistre l'appareil, rend `PairAccepted { device_id, host_name, routes }`, publie
+  d'un autre ordinateur par son tunnel) : c'est « approuver un nouvel appareil depuis le téléphone » de T3Code
+  (l. 683), sans pouvoir créer l'offre.
+- **Fin** : le démon enregistre l'appareil, rend `PairAccepted { device_id, host_name, routes, relay_route? }`, publie
   `DevicesChanged`, et affiche une notification « Nouvel appareil appairé : … — Révoquer ».
 - **Genres d'offre** (Orca `mobile` / `runtime`) : une offre « téléphone » refuse un ordinateur et inversement
   (`pairing_kind_mismatch`), pour qu'un lien d'ordinateur collé dans le téléphone échoue clairement.
@@ -441,17 +491,25 @@ Les terminaux gardent la contre-pression de J0 (§6) : la lecture du PTY se met 
 
 ### 5.8 Appareils et révocation (l. 447, 625)
 
-- **Liste** (Réglages > Appareils, `nyris pair devices`) : nom, genre, portée, clé matérielle déclarée, chemin du
-  dernier lien, dernière connexion, sessions ouvertes ; jamais de clé ni de secret affichés.
-- **Révoquer** (`nyris pair revoke <id>`, bouton) : `revoked_at_ms` posé, sessions de l'appareil fermées (≤ 1 s),
-  tunnels ouverts pour lui fermés, défis annulés, sa route sur le relais retirée (les routes sont par appareil, §5.12 :
-  les autres appareils ne sont pas touchés). Décision : **une ligne révoquée reste en base (pierre tombale) ; un appareil révoqué
-  qui revient est refusé (`device_revoked`) et doit être réappairé** — pourquoi : la liste dit ce qui s'est passé.
+- **Liste** (Réglages > Appareils, `nyris pair devices`) : nom, genre, portée, clé matérielle et mode de vérification
+  déclarés (« biométrie » ou « code »), chemin du dernier lien, dernière connexion, sessions ouvertes ; jamais de clé ni
+  de secret affichés.
+- **Révoquer** (`nyris pair revoke <id>`, bouton) : `revoked_at_ms` et `revoked_by` posés, sessions de l'appareil
+  fermées (≤ 1 s), tunnels ouverts pour lui fermés, défis annulés, sa route sur le relais retirée (les routes sont par
+  appareil, §5.12 : les autres appareils ne sont pas touchés), `notify_*` effacés et tout envoi de notification vers lui
+  arrêté (§5.21). Décision : **une ligne révoquée reste en base (pierre tombale) ; un appareil révoqué qui revient est
+  refusé (`device_revoked`) et doit être réappairé** — pourquoi : la liste dit ce qui s'est passé.
 - **Qui révoque** : l'hôte (app locale, `nyris pair revoke` si un humain répond), ou un appareil appairé en `control`
-  de genre humain : un téléphone par une preuve humaine, l'app d'un autre ordinateur par son tunnel (§5.10) — pourquoi : un portable volé se coupe depuis le téléphone quand on est loin
-  de l'hôte. Un appareil ne peut ni se donner plus de portée, ni changer celle d'un autre.
-- **Expiration** : un appareil sans connexion depuis 180 jours est révoqué au démarrage du démon, avec une ligne au
-  journal.
+  de genre humain : un téléphone par une preuve humaine, l'app d'un autre ordinateur par son tunnel (§5.10) —
+  pourquoi : un portable volé se coupe depuis le téléphone quand on est loin de l'hôte.
+- **Annuler une révocation.** Décision : **une révocation venue d'un autre appareil reste immédiate, mais l'hôte peut,
+  localement et par un humain, relever cette pierre tombale (« Annuler la révocation ») ; une révocation faite sur
+  l'hôte ne s'annule pas** — pourquoi : un voleur qui a le téléphone et sa biométrie pourrait révoquer tous les autres
+  appareils ; la coupure reste immédiate, la réparation ne demande pas de réappairer tout le monde.
+- **Portée figée.** Décision : **la portée d'un appareil ne change que par réappairage ; il n'y a pas de
+  `DeviceScopeSet`** — pourquoi : aucune question sur le sort des sessions ouvertes, aucun appareil qui s'élargit.
+- **Expiration** : un appareil sans connexion depuis 180 jours est révoqué ; vérifié au démarrage puis chaque jour
+  (un service qui tourne des mois expire aussi), avec une ligne au journal.
 - **Journal d'accès** (`link_audit`) : appareil, famille de requête, cible (espace, terminal), résultat, instant ; pour
   chaque mutation et chaque refus venus du lien, pas pour les lectures. 30 jours, 50 000 lignes. Vue Réglages >
   Appareils > Journal, `nyris pair log`.
@@ -461,33 +519,56 @@ Les terminaux gardent la contre-pression de J0 (§6) : la lecture du PTY se met 
 - **Portées** (énumération de J0) : `read` (observer), `control` (tout ce qu'on fait dans l'app), `admin` (réservé au
   local). Décision : **un appareil distant n'a jamais `admin` ; `admin` n'existe que pour le jeton local** — pourquoi :
   l'exposition réseau, la création d'offres, l'arrêt du démon et l'identité se règlent sur la machine.
-- **Table méthode → portée** (architecture §6 : « chaque méthode déclare la portée qu'elle exige, vérifiée côté
-  démon ») : J11a l'écrit pour toutes les requêtes de J0 à J10 par un `match` exhaustif (une requête nouvelle sans portée
-  ne compile pas), par familles :
+- **Déclaration.** Décision : **la portée se déclare à côté de chaque requête, par une option protobuf `(nyris.scope)`
+  lue par un test de génération ; le `match` du démon n'a aucun bras `_` ; une requête d'une capacité nouvelle est
+  `local_only` sur un lien tant que sa spec ne la classe pas** — pourquoi : un `match` exhaustif force un choix, pas un
+  bon choix ; par défaut, rien de nouveau n'est exposé (architecture §6 : « chaque méthode déclare la portée qu'elle
+  exige, vérifiée côté démon »). J11a1 classe toutes les requêtes de J0 à J10 (tâche relue contre J8 §5.2), par
+  familles :
 
   | Portée | Familles |
   |---|---|
-  | `read` | lectures d'état et listes (projets, espaces, onglets, agents, chats, activité, tâches, git, diff, fichiers), recherche, attache de terminal **en observateur** (J2 : jamais pilote, peut perdre des octets avec `DataGap`), attache de chat en lecture, pression |
-  | `control` | saisie dans un terminal, création et fermeture d'onglets et de terminaux, lancement et arrêt d'agents à la permission par défaut, envois de chat, réponses aux cartes de permission (« Oui », « Non »), courrier et portes de J10, réponses aux propositions de J10 (`ApprovalAnswer`), écriture de fichiers dans l'espace, git (indexer, committer, pousser, PR), création et suppression d'espaces (destructives confirmées dans l'interface), comptes d'agents, commandes rapides, marques d'attention |
-  | local seulement | `Shutdown`, réglages du lien et de l'exposition, création d'offres, identité, service, installation de démons sur d'autres hôtes depuis cette machine, réglages de sécurité de J8 (intégrations, catalogues), `files.write_outside` (J9 §5.2, déjà refusé à distance), toute capacité déclarée « locale » |
+  | `read` | lectures d'état et listes (projets, espaces, onglets, agents, chats, activité, tâches, git, diff, fichiers de l'espace), recherche, attache de terminal **en observateur** (J2 : jamais pilote, peut perdre des octets avec `DataGap`), attache de chat en lecture, pression, `NotifyRegister` (URL HTTPS seulement, sans adresse privée ni redirection, §5.21) |
+  | `control` | saisie dans un terminal, création et fermeture d'onglets et de terminaux, lancement et arrêt d'agents à la permission par défaut, envois de chat, réponses aux cartes de permission (« Oui », « Non »), courrier et portes de J10, réponses aux propositions de J10 (`ApprovalAnswer`), écriture de fichiers dans l'espace, git (indexer, committer, pousser, PR), création et suppression d'espaces (destructives confirmées dans l'interface), comptes d'agents, marques d'attention, `SshConnect` vers une cible existante, `HostTransfer`, `DeviceList`, `LinkAuditList` |
+  | `control`, genres humains seulement | `HumanChallenge`, commandes rapides (`QuickCommandSet`, `QuickCommandDelete`) |
+  | geste humain (§5.10) | mettre à jour, revenir, arrêter ou oublier un démon géré, `PortForwardOpen` (le téléphone ouvrirait sinon des ports sur le portable) |
+  | local seulement | `Shutdown`, réglages du lien et de l'exposition, création d'offres, identité, service, `RemoteHostAdd`, `RemoteHostRemove`, `SshTargetAdd`, `SshTargetImport`, `SshTargetRemove`, première installation d'un démon géré, réglages de sécurité de J8 (intégrations, catalogues), `files.write_outside` (J9 §5.2, déjà refusé à distance), toute capacité déclarée « locale » ou non classée ; pilotage CDP et computer use de J12 : local ou geste humain, classés par J12 |
 
+- **Portée `peer`.** Décision : **un démon pair (§5.22) n'a pas `control` : il a les lectures, le courrier et les
+  portes de **son** exécution (J10), `WorkerStart` et `WorkerStop` de son exécution, et la saisie dans les seuls
+  terminaux qu'il a ouverts** — pourquoi : c'est ce dont la fédération a besoin, rien de plus.
+- **Interdits de lecture.** Décision : **sur un lien ou un tunnel, `FileRef { absolute }` (fichiers libres de J9) est
+  refusé à `read` et à `peer` ; pour toute portée, une liste d'interdits s'applique après résolution des liens
+  symboliques : `<NYRIS_HOME>/link/`, le fichier du jeton local, `<NYRIS_HOME>/ssh/`, `~/.ssh/`, les trousseaux du
+  système, les dossiers d'identifiants des agents ; réponse `forbidden_path` ; même règle pour `TextSearch`,
+  `FileSearch`, les transferts (§5.20) et `skills copy` (§5.22)** — pourquoi : J9 lit un chemin absolu et « lire à
+  travers un lien est permis » ; sans cette règle, un appareil `read` lirait la clé d'hôte (et se ferait passer pour
+  l'hôte auprès de tous les appareils), le jeton local et `~/.ssh/id_*`, et un dépôt piégé y mènerait par un lien
+  symbolique. Pour `control`, qui a un shell, la liste reste une garde d'interface.
 - **Gestes humains** (§5.10) : permis à un appareil `control` de genre humain, avec ses conditions.
 - **Ce qu'un téléphone appairé ne peut pas faire** : créer une offre ; changer l'exposition (adresses, `--allow-public`,
-  relais) ; arrêter le démon, réinitialiser l'identité, installer ou désinstaller un service ; se donner ou donner une
-  portée ; écrire hors de l'espace à travers un lien (J9) ; piloter l'interface du bureau sans accord (§5.19) ; lire une
-  clé, un jeton local ou le secret d'hôte (aucune requête ne les sert) ; un geste humain sans preuve humaine fraîche.
+  relais) ; arrêter le démon, réinitialiser l'identité, installer ou désinstaller un service ; ajouter une machine ou
+  une cible SSH ; se donner ou donner une portée ; écrire hors de l'espace à travers un lien (J9) ; piloter l'interface
+  du bureau sans accord (§5.19) ; lire un chemin interdit (clé, jeton local, secret d'hôte, `~/.ssh`) ; un geste humain
+  sans preuve humaine fraîche.
 - **Ce qu'il peut faire** : tout le reste de `control`, et, avec une preuve humaine, les gestes humains, révoquer un
   autre appareil, accepter un nouvel appareil.
 - **Ce que `control` veut dire, honnêtement.** Taper dans un terminal, c'est lancer n'importe quelle commande sous le
   compte de l'utilisateur : un appareil `control` a donc le pouvoir de l'utilisateur sur cet hôte (Orca : « Pairing is
-  not … a sandbox »). La sécurité repose sur la clé d'appareil (non exportable, verrou), la révocation, l'exposition
-  fermée et le journal ; les gestes humains gardent leur sens de **consentement** : ils écartent un agent qui suit
-  les règles (CLI, pair), pas un programme qui lit les fichiers de l'utilisateur. Côté téléphone, la clé humaine est
-  matérielle et exige une biométrie : c'est une vraie barrière. Côté ordinateur, le genre `desktop` d'un tunnel est
-  une **garde d'interface, pas une frontière** (mot de J9 §5.2) : un programme local peut lire `link/client.key` (0600,
-  à l'utilisateur) et ouvrir un lien lui-même, ou lancer `nyris bridge --kind desktop` par `ssh`. J14 ferme ce trou
-  (clé de machine dans le Secure Enclave ou Windows Hello, délégations signées par elle). Un appareil `read` est, lui, une vraie frontière : aucune
-  saisie, aucune mutation.
+  not … a sandbox »). La sécurité repose sur la clé d'appareil (non exportable), le verrou de l'app, la révocation,
+  l'exposition fermée et le journal ; les gestes humains gardent leur sens de **consentement** : ils écartent un agent
+  qui suit les règles (CLI, pair), pas un programme qui lit les fichiers de l'utilisateur.
+  - Côté téléphone appairé **directement** à l'hôte, la clé humaine est matérielle et exige une biométrie : c'est une
+    vraie barrière.
+  - Une preuve humaine **déléguée** (téléphone → machine A → hôte B, §5.11) ne vaut que la clé de machine de A : B
+    vérifie la signature contre la `human_key` que A déclare. C'est une garde de consentement, comme le genre
+    `desktop`.
+  - Le genre `desktop` d'un tunnel est une **garde d'interface, pas une frontière** (mot de J9 §5.2) : un programme
+    local peut lire `link/client.key` (0600, à l'utilisateur) et ouvrir un lien lui-même.
+  - Une `cli` distante en `control` peut taper `claude --dangerously-skip-permissions` dans un shell qu'elle n'a pas
+    ouvert : garde d'interface, comme en local (J8).
+  - J14 ferme ces trous (clé de machine dans le Secure Enclave ou Windows Hello, délégations signées par elle).
+  - Un appareil `read` est une vraie frontière : aucune saisie, aucune mutation, aucun chemin absolu ni interdit.
 
 ### 5.10 Gestes humains à distance (règles de J8 et J10)
 
@@ -503,13 +584,26 @@ réseau : un agent d'une autre machine (CLI distante, travailleur fédéré) est
   (J3c `hook_trust`) et des chats (J7 `ChatTrust`) ; connexion, modification et retrait d'une source Linear ou Jira
   (J10 §5.15) ; approbation d'un plan de skill ou de plugin quand l'app la demande (J8 `--approve`) ; accepter un
   nouvel appareil, révoquer un appareil (§5.7, §5.8) ; accorder le pilotage de l'interface (§5.19) ; mettre à jour,
-  arrêter ou oublier un démon géré (§5.20).
-- **Preuve humaine du téléphone.** Le téléphone demande `HumanChallenge { action }` ; le démon rend un défi de 32 octets
-  (usage unique, 60 s, lié à l'appareil et à la session) et le texte de l'action qu'il exécutera, qu'il calcule lui-même
-  (« Lancer Claude en accès complet dans api-fix, sur mac-mini ») ; l'app montre ce texte, l'utilisateur valide par
-  biométrie ou code (clé humaine, §5.2) ; la requête part avec `HumanProof { challenge, signature }`, signature de
-  `nyris-device-proof/v1\0human\0<host_id>\0<challenge>\0<empreinte canonique de la requête>`. Le démon vérifie le défi,
-  la clé humaine de l'appareil et l'empreinte de **la requête reçue** : une preuve ne vaut que pour cette action.
+  revenir, arrêter ou oublier un démon géré (§5.20) ; ouvrir un port transféré (§5.20).
+- **Parité avec J8 sur le lien.** Décision : **les règles locales de J8 s'appliquent telles quelles à une demande venue
+  d'un lien `cli` ou `peer` : `term_send_refused` pour toute saisie vers un terminal `blocked{permission}` ou tenu par
+  `HumanPromptHold` ; les terminaux ouverts par `cli` ou `peer` sont marqués et le test humain y échoue toujours ;
+  « Oui » une fois sort avec 3, comme `ApprovalAnswer` ; `agent send` et `ChatSend` vers un agent en accès complet
+  portent l'encadré « Contenu non fiable » (J8 décision 5 bis) ; les commandes rapides ne s'écrivent que depuis un
+  genre humain** — pourquoi : sans cela, un agent d'une autre machine tape `y` dans une permission ou dépose une
+  commande rapide que l'humain cliquera plus tard ; une portée `read` par défaut pour la `cli` distante casserait
+  `nyris --host` et l'usage du propriétaire.
+- **Preuve humaine du téléphone.** Décision : **le téléphone envoie `HumanChallenge { request_bytes }`, les octets
+  exacts du corps de la requête qu'il exécutera ; le démon garde `sha256(request_bytes)` avec un défi de 32 octets
+  (usage unique, 60 s, lié à l'appareil et à la session) et calcule le texte à montrer depuis ces mêmes octets ; la
+  requête finale renvoie les mêmes octets, avec `HumanProof { challenge, signature }` hors du corps signé ; signature de
+  `nyris-device-proof/v1\0human\0<host_id>\0<device_id>\0<challenge>\0<sha256(request_bytes)>` ; le démon exige
+  l'égalité des empreintes avant de décoder ; les cibles y sont désignées par identifiants immuables** — pourquoi :
+  protobuf n'a pas d'encodage canonique (prost, Wire et swift-protobuf ordonnent les champs à leur façon) ; signer des
+  octets supprime la canonisation dans trois langages et ferme la fenêtre où l'action affichée (A) diffère de l'action
+  exécutée (B), ou où une cible nommée change entre le défi et l'exécution. L'app montre le texte du démon
+  (« Lancer Claude en accès complet dans api-fix, sur mac-mini ») et l'utilisateur valide par biométrie (clé humaine,
+  §5.2).
 - **Réponses ordinaires** (« Oui » une fois, « Non », courrier, portes `--human` de J10, `ApprovalAnswer`) : `control`
   de genre humain, sans preuve — pourquoi : c'est l'équivalent de taper la réponse dans le terminal de l'agent, ce que
   `control` permet déjà ; exiger une biométrie à chaque « Oui » rendrait le téléphone inutilisable pour ce qu'en fait
@@ -520,9 +614,13 @@ réseau : un agent d'une autre machine (CLI distante, travailleur fédéré) est
   |---|---|---|---|
   | accès complet, élargir une permission | preuve humaine | tunnel de l'app | sortie 3 |
   | confiance d'un dépôt, source de tickets, plan de skill ou plugin | preuve humaine | tunnel de l'app | sortie 3 (le plan `--approve` de J8 reste possible pour `cli`, comme en local) |
-  | « Oui » une fois, « Non », `ApprovalAnswer`, porte `--human` | oui | oui | sortie 3 pour `ApprovalAnswer` et `--human` ; « Non » permis (refuser est sûr, J10) |
+  | « Oui » une fois, `ApprovalAnswer`, porte `--human` | oui | oui | sortie 3 |
+  | « Non » | oui | oui | oui (refuser est sûr, J10) |
+  | saisie vers une permission ou une question de Nyris | oui | oui | `term_send_refused` |
+  | commandes rapides | oui | oui | non |
   | destructive (supprimer un espace, fermer un onglet…) | confirmée dans l'interface | confirmée | `--yes` exigé (J8) |
-  | créer une offre, exposition, arrêt, identité | non | non | non |
+  | démon géré (mettre à jour, revenir, arrêter, oublier), ouvrir un port | preuve humaine | tunnel de l'app | sortie 3 |
+  | créer une offre, exposition, arrêt, identité, ajouter une machine | non | non | non |
   | révoquer, accepter un appareil | preuve humaine | tunnel de l'app | non |
 
 ### 5.11 Tunnels du démon local et délégation
@@ -537,12 +635,17 @@ réseau : un agent d'une autre machine (CLI distante, travailleur fédéré) est
   démon ou au paquet `Nyris.app`) ; sinon le tunnel est de genre `cli`** — pourquoi : sans cela, un agent du portable
   ouvrirait un tunnel « app » par le chemin normal et accorderait l'accès complet sur le Mac mini ; c'est la garde de J8
   portée au réseau. Garde d'interface, pas frontière (§5.9) : un programme qui contourne le démon local en lisant la
-  clé de machine n'est pas arrêté avant J14. En
-  local, la règle de J9 §5.2 (« garde d'interface ») ne change pas.
-- **Délégation.** Le démon local signe ses tunnels de son identité de machine et déclare au démon distant, dans le
-  `Hello` du tunnel, `Delegation { client_kind, scope, origin_label, human_key? }` : le genre (vérifié ci-dessus),
-  une portée qui ne peut que baisser, le nom de l'appareil d'origine, et la clé humaine d'un téléphone qui passe à
-  travers lui. Le démon distant prend la plus petite des portées et vérifie lui-même les preuves humaines.
+  clé de machine n'est pas arrêté avant J14. En local, la règle de J9 §5.2 (« garde d'interface ») ne change pas.
+- **Délégation.** Le démon local déclare au démon distant, dans le `Hello` du tunnel (ou dans la première trame du pont
+  SSH, §5.20), `Delegation { client_kind, scope, origin_label, human_key? }` : le genre (vérifié ci-dessus), une portée
+  qui ne peut que baisser, le nom de l'appareil d'origine, et la clé humaine d'un téléphone qui passe à travers lui. Le
+  démon distant prend la plus petite des portées et vérifie lui-même les preuves humaines. Décision : **dire que la
+  `human_key` déléguée vaut la clé de machine de l'intermédiaire, sans l'exiger dans la table `devices` de l'hôte
+  final** — pourquoi : l'exiger ne protégerait pas d'un intermédiaire compromis, qui a déjà `control` (un shell) sur
+  l'hôte final, et tuerait les gestes humains vers les hôtes SSH, qui n'ont ni écoute ni humain pour créer une offre.
+- **Rebond depuis un appareil.** Décision : **sur un lien, `HostTunnelOpen` (rebond vers une machine que l'hôte joint)
+  n'est servi qu'aux genres `mobile` et `desktop` ; en local, l'app et la CLI l'ouvrent** — pourquoi : un agent d'une
+  autre machine n'a pas à traverser un hôte pour en atteindre un troisième.
 - **Téléphone → bureau → hôte SSH** : le téléphone ouvre un tunnel par le démon de son hôte vers une machine que cet
   hôte joint (Orca : « connected remote runtimes made available through it ») ; l'hôte SSH voit `mobile`, la portée du
   téléphone et sa clé humaine. Pas de rebond au-delà d'un intermédiaire (`tunnel_depth`).
@@ -550,38 +653,50 @@ réseau : un agent d'une autre machine (CLI distante, travailleur fédéré) est
 
 ### 5.12 Relais auto-hébergeable `nyris-relay` (l. 607, 622, 626, 691–693, 696)
 
-- **Rôle** : un binaire Rust (`crates/nyris-relay`, tokio, `tokio-tungstenite`, `rustls`, `rcgen`) qui recopie des
-  octets entre un appareil et un hôte qui ne peuvent pas se joindre directement (4G sans Tailscale). Il remplace le
-  relais d'Orca (directeur, cellules, edge Cloudflare, ingress, courtier de baux) par **une seule instance sans état** :
-  ni base, ni compte, ni journal de contenu.
+- **Rôle** : un binaire Rust (`crates/nyris-relay`, tokio, `tokio-tungstenite`, `rustls`) qui recopie des octets entre
+  un appareil et un hôte qui ne peuvent pas se joindre directement (4G sans Tailscale). Il remplace le relais d'Orca
+  (directeur, cellules, edge Cloudflare, ingress, courtier de baux) par **une seule instance sans état** : ni base, ni
+  compte, ni journal de contenu.
+- **Admission des hôtes.** Décision : **au premier lancement, `nyris-relay` tire un secret d'admission d'hôte ;
+  `nyris-relay pin` imprime `--relay-pin` (clé publique) et `--relay-key` (secret d'admission) ; l'hôte présente le
+  secret dans `HostHello` ; les appareils n'en ont pas besoin, leur route leur suffit** — pourquoi : sans lui,
+  n'importe qui sur Internet déclarerait des routes sur le VPS du propriétaire et s'en servirait comme relais gratuit
+  (bande passante, contenu relayé depuis son adresse) ; Orca le ferme par un compte, Nyris par un secret, sans compte.
 - **Routes, une par appareil.** Pour chaque appareil (et chaque offre en cours), l'hôte dérive un secret de route
   (HKDF du secret d'hôte, `nyris-route/v1`, identifiant d'appareil ou d'offre) ; `route_id` = SHA-256 de ce secret,
   tronqué à 128 bits, est donné à l'appareil (offre, puis `PairAccepted`). L'hôte tient une WebSocket de contrôle
-  `wss://<relais>/v1/host` sur laquelle il déclare ses routes en donnant leurs secrets (`RouteAdd`, `RouteRemove`) ; le
-  relais ne garde que l'empreinte et refuse une route déjà tenue par une autre socket. Un appareil ouvre
+  `wss://<relais>/v1/host` (secret d'admission) sur laquelle il déclare ses routes en donnant leurs secrets
+  (`RouteAdd`, `RouteRemove`) ; le relais ne garde que l'empreinte. Un appareil ouvre
   `wss://<relais>/v1/client?route=<route_id>` ; le relais prévient l'hôte (`Incoming { session }`), qui ouvre
   `…/v1/accept?session=…`, et le relais soude les deux sockets. Décision : **seul qui connaît le secret d'une route peut
-  la servir ; un appareil n'en connaît que l'empreinte ; révoquer retire la route de cet appareil seulement** —
-  pourquoi : un appareil révoqué ou un curieux ne peut pas se faire passer pour l'hôte ; au pire il frappe à la porte,
-  et Noise le refuse ; faire tourner une route commune couperait les téléphones qui ne joignent l'hôte que par le
-  relais, sans moyen de leur donner la nouvelle.
-- **TLS.** Le relais tire au premier lancement une clé et un certificat auto-signé (`rcgen`) et imprime l'empreinte
-  SHA-256 de sa clé publique (SPKI) ; l'hôte et les appareils la reçoivent dans l'offre et n'acceptent que cette clé
-  (vérificateur `rustls` à épinglage seul). Décision : **épinglage obligatoire, aucune autorité de certification** —
-  pourquoi : architecture §8 (« `rustls` avec clés épinglées à l'appairage ») ; aucune dépendance aux racines du
-  système. *Plafond* : un relais derrière un mandataire TLS doit le laisser passer en TCP brut.
+  la servir ; une socket qui prouve ce secret reprend la route à l'ancienne ; un appareil n'en connaît que
+  l'empreinte ; révoquer retire la route de cet appareil seulement** — pourquoi : un appareil révoqué ou un curieux ne
+  peut pas se faire passer pour l'hôte ; au pire il frappe à la porte, et Noise le refuse ; un démon qui se reconnecte
+  après une coupure ne perd pas ses routes derrière une socket à moitié ouverte ; faire tourner une route commune
+  couperait les téléphones qui ne joignent l'hôte que par le relais, sans moyen de leur donner la nouvelle.
+- **TLS par clé brute.** Décision : **le relais tire au premier lancement une clé et sert des clés publiques brutes
+  (RFC 7250, `AlwaysResolvesServerRawPublicKeys` de `rustls` 0.23) ; l'hôte et les appareils reçoivent la clé dans
+  l'offre et exigent `requires_raw_public_keys` contre elle, sans autorité de certification ni certificat** — pourquoi :
+  architecture §8 (« `rustls` avec clés épinglées à l'appairage ») ; `rustls` vérifie lui-même la signature du serveur
+  (`CertificateVerify`), alors qu'un vérificateur maison qui ne comparerait que le SPKI annulerait l'épinglage ; aucun
+  certificat à fabriquer, donc pas de `rcgen`. *Plafond* : un relais derrière un mandataire TLS doit le laisser passer
+  en TCP brut.
 - **Écoute** : `nyris-relay --bind <adresse> [--port 443] [--data <dossier>]`. Décision : **`--bind` n'a pas de valeur
-  par défaut** — pourquoi : un relais est fait pour Internet, mais personne ne doit l'exposer sans l'avoir écrit.
+  par défaut** — pourquoi : un relais est fait pour Internet, mais personne ne doit l'exposer sans l'avoir écrit. Refus
+  d'`Origin` et `404` comme le démon (§5.3).
 - **Limites** : 20 connexions par minute et par adresse source, 16 sessions par route, 10 Mio/s par session, messages de
   64 Kio, 10 s pour que l'hôte accepte, 120 s d'inactivité (pings), 1 000 sessions en tout par défaut. Journal :
   connexions et refus avec l'empreinte tronquée de la route, jamais les octets.
-- **Ce que voit le relais** : adresses IP, tailles et instants des messages, identifiant de route. Jamais un clair :
-  Noise est de bout en bout (§5.3). Documenté dans `docs/relay.md` (héberger son relais, service systemd, pare-feu).
-- **Contrat** : `proto/nyris/v1/relay.proto` (`HostHello`, `RouteAdd`, `RouteRemove`, `Incoming`, `Accept`, `Refused`) ; le flux soudé ne porte
-  que des messages WebSocket binaires opaques.
-- **Côté hôte** : réglage Réglages > Appareils > Relais (URL, empreinte, bouton « Tester »), `nyris serve --relay
-  <url> --relay-pin <empreinte>` ; le démon tient la socket de contrôle, se reconnecte avec un délai croissant (1 s à
-  60 s) et n'ouvre de session que pour une route à lui.
+- **Ce que voit le relais** : adresses IP, tailles et instants des messages, et un identifiant de route stable par
+  appareil, qui permet de suivre un appareil d'un réseau à l'autre. Il ne peut que couper ou retarder ; jamais un
+  clair : Noise est de bout en bout (§5.3). Documenté dans `docs/relay.md` (héberger son relais, service systemd,
+  pare-feu, ce que voit le relais).
+- **Contrat** : `proto/nyris/v1/relay.proto` (`HostHello`, `RouteAdd`, `RouteRemove`, `Incoming`, `Accept`,
+  `Refused`) ; le flux soudé ne porte que des messages WebSocket binaires opaques.
+- **Côté hôte** : réglage Réglages > Appareils > Relais (URL, clé, secret d'admission, bouton « Tester »), `nyris serve
+  --relay <url> --relay-pin <clé> --relay-key <secret>` ; le secret d'admission va dans `<NYRIS_HOME>/link/` (0600),
+  jamais en base ; le démon tient la socket de contrôle, se reconnecte avec un délai croissant (1 s à 60 s) et n'ouvre
+  de session que pour une route à lui.
 
 ### 5.13 Chemins et bascule (l. 604, 624)
 
@@ -614,10 +729,15 @@ réseau : un agent d'une autre machine (CLI distante, travailleur fédéré) est
   comme chez Orca. Le service n'imprime jamais d'offre dans ses journaux : `nyris pair` en crée une.
 - **Supervision** (`--supervise`, Orca) : relance avec délais croissants ; 6 échecs en 15 minutes → arrêt, jusqu'à un
   `nyris serve --supervise --force` sur la machine.
-- **Tailscale** (l. 588) : les adresses des interfaces dans `100.64.0.0/10` et `fd7a:115c:a1e0::/48` sont proposées en
-  premier ; si la commande `tailscale` existe, `tailscale status --json` (socket local de `tailscaled`, sans réseau)
-  donne le nom MagicDNS, ajouté aux chemins. Diagnostic dans Réglages > Appareils : « Tailscale non détecté », « adresse
-  Tailscale présente mais l'interface est arrêtée », rappel des ACL.
+- **Tailscale** (l. 588). Décision : **une adresse n'est « Tailscale » que si `tailscale status --json` la liste dans
+  `Self.TailscaleIPs`, ou si son interface est celle de Tailscale ; sinon elle s'affiche « réseau privé 100.64/10 »** —
+  pourquoi : `100.64.0.0/10` est aussi le CGNAT des opérateurs (RFC 6598), et d'autres VPN y prennent leurs adresses
+  (NetBird, Cloudflare WARP en 100.96/12, *à vérifier au plan*) ; proposer « Tailscale » lierait une autre interface.
+  Les adresses Tailscale sont proposées en premier ; `tailscale status --json` (socket local de `tailscaled`, sans
+  réseau) donne aussi le nom MagicDNS, ajouté aux chemins. La CLI est cherchée dans le `PATH` puis dans
+  `/Applications/Tailscale.app/Contents/MacOS/Tailscale` (l'app macOS ne la met pas dans le `PATH`, *à vérifier au
+  plan*). Diagnostic dans Réglages > Appareils : « Tailscale non détecté », « adresse Tailscale présente mais
+  l'interface est arrêtée », rappel des ACL.
 - **Versions** (l. 614) : un hôte trop ancien (capacité absente, version de protocole refusée) s'affiche « Démon trop
   ancien sur <machine> » avec l'action possible : mettre à jour un démon géré (§5.20) ou un serveur `--supervise`
   installé depuis une archive ; une app de bureau distante se met à jour elle-même → J14. Les fils continuent après un
@@ -665,7 +785,10 @@ réseau : un agent d'une autre machine (CLI distante, travailleur fédéré) est
   du téléphone avec une puce « Taille tenue par iPhone de … — Reprendre » ; quand le téléphone se détache ou passe en
   arrière-plan, la taille du dernier pilote de bureau revient après 3 s ; « Tout reprendre » rend tous les terminaux
   tenus** — pourquoi : forme d'Orca (« remote viewport held », « Take back all ») ; un agent qui écrit pour 50 colonnes
-  n'abîme pas le bureau plus que nécessaire. Réglage du téléphone « Adapter le terminal au téléphone » (oui par défaut) ;
+  n'abîme pas le bureau plus que nécessaire. Décision : **le retour automatique de la taille (3 s après le départ du
+  téléphone) est tenu par le démon dès J11a1 ; la puce et « Reprendre » viennent avec J11f** — pourquoi : les apps
+  (J11d, J11e) arrivent avant J11f ; sans ce retour, un téléphone laisserait le terminal du bureau étroit. Réglage du
+  téléphone « Adapter le terminal au téléphone » (oui par défaut) ;
   non : le téléphone affiche la grille rognée avec zoom. Un appareil `read` n'est jamais pilote.
 - **Écho prédictif** (l. 577, comme mosh) : dans l'app pour un terminal distant et sur le téléphone, réglage
   « Désactivé / Automatique / Toujours » (automatique : aller-retour mesuré au-delà de 30 ms) ; un caractère imprimable
@@ -716,38 +839,69 @@ l'hôte du terminal courant. Modifier depuis le téléphone ou le bureau écrit 
   de l'environnement de connexion de J2 ; arguments en tableau, jamais par un shell local ; options d'Orca :
   `-o BatchMode=yes` hors des connexions interactives, `ControlMaster=auto`, `ControlPath` dans
   `<NYRIS_HOME>/ssh/` (0700, noms courts hachés), `ControlPersist=300`, `ServerAliveInterval=15`,
-  `ServerAliveCountMax=3`. Le `~/.ssh/config` de l'utilisateur s'applique tel quel (rebonds `ProxyJump`,
-  `ProxyCommand`, clés, agent, GSSAPI, clés FIDO2 `-sk`) : Nyris ne le réécrit jamais.
+  `ServerAliveCountMax=3`. Le `~/.ssh/config` de l'utilisateur s'applique (rebonds `ProxyJump`, `ProxyCommand`, clés,
+  GSSAPI, clés FIDO2 `-sk`) : Nyris ne le réécrit jamais.
+- **Arguments fixes.** Décision : **la commande exécutée sur l'hôte ne contient que des jetons fixes
+  (`~/.nyris/server/current/nyris bridge --stdin-delegation`) ; toute donnée variable (genre, portée, nom de
+  l'appareil, clé humaine) part en première trame protobuf sur stdin ; la destination vient après `--`, une cible qui
+  commence par `-` est refusée (`ssh_destination_invalid`), et une destination donnée par l'utilisateur ou une recette
+  passe par `-o HostName=…`** — pourquoi : un tableau d'arguments local ne protège pas l'hôte : OpenSSH concatène la
+  commande distante en une chaîne que le shell de connexion de l'hôte interprète ; un téléphone nommé `x$(curl …|sh)`
+  exécuterait du code sur chaque hôte SSH qu'il traverse. Vaut pour `nyris host add`, les recettes (§5.24) et le pont.
+- **Rien ne passe du portable.** Décision : **chaque connexion de Nyris passe `-o ForwardAgent=no -o ForwardX11=no`
+  (la ligne de commande l'emporte sur la config, sans la réécrire) ; `nyris bridge` retire `SSH_AUTH_SOCK` de
+  l'environnement du démon ; un transfert de port se lie toujours à `127.0.0.1`** — pourquoi : avec `ForwardAgent yes`
+  (courant pour git), le démon lancé dans la session hériterait de l'agent, et chaque agent de l'hôte signerait avec
+  les clés du portable tant que le maître de connexion vit, c'est-à-dire en permanence ; règle d'Orca (§5.18) ; git sur
+  l'hôte se sert des identifiants de l'hôte.
 - **Cibles** (l. 569, 571) : Réglages > Machines > SSH et `nyris host add <alias|user@host[:port]>`. Import depuis
   `~/.ssh/config` : Décision : **les alias viennent des lignes `Host` (sans motif `*`, `?`, `!`), leur destination de
   `ssh -G <alias>` ; Nyris ne lit jamais les clés ni `known_hosts` lui-même** — pourquoi : règle d'Orca ; OpenSSH résout
   `Include`, `Match` et ses défauts mieux que tout analyseur. Un alias qui mène au même endroit qu'une cible existante
   est marqué « Déjà dans Nyris ». Gestion en lot : tester, retirer, « Restaurer les hôtes retirés » (un alias retiré
   n'est pas réimporté).
-- **Clé d'hôte.** Décision : **`StrictHostKeyChecking=ask` (ou la valeur de la config) : à la première connexion, la
-  question d'OpenSSH (empreinte) arrive dans l'app par l'aide `nyris askpass` et l'utilisateur répond ; une clé changée
-  est refusée par OpenSSH avant toute phrase de passe, et Nyris montre la commande `ssh-keygen -R <hôte>` sans jamais la
-  lancer** — pourquoi : `known_hosts` reste celui d'OpenSSH ; Nyris ne décide jamais à la place de l'utilisateur.
+- **Clé d'hôte.** Décision : **`StrictHostKeyChecking` vaut la valeur de la config, relevée à `ask` quand `ssh -G` rend
+  `no` ou `off` (`yes`, `ask` et `accept-new` sont gardés) : à la première connexion, la question d'OpenSSH (empreinte)
+  arrive dans l'app par l'aide `nyris askpass` et l'utilisateur répond ; une clé changée est alors refusée par OpenSSH
+  avant toute phrase de passe, et Nyris montre la commande `ssh-keygen -R <hôte>` sans jamais la lancer** — pourquoi :
+  avec `no` ou `off`, OpenSSH accepte une clé **changée** (`ssh_config(5)`), et Nyris installerait son démon chez un
+  intermédiaire ; `known_hosts` reste celui d'OpenSSH ; Nyris ne décide jamais à la place de l'utilisateur.
 - **Invites** (l. 570) : `SSH_ASKPASS=<nyris> askpass`, `SSH_ASKPASS_REQUIRE=force` ; l'aide transmet chaque invite au
   démon (socket local), qui la montre dans l'app (dialogue : phrase de passe masquée, code MFA, confirmation d'empreinte,
   « Touchez votre clé de sécurité ») ou sur le téléphone qui a demandé la connexion ; la réponse repart par le même
   chemin. Décision : **une phrase de passe n'est jamais gardée par Nyris : la réutilisation vient du maître de connexion
   (`ControlPersist`) et de `ssh-agent`** — pourquoi : aucun secret avant le coffre de J14 ; Orca la garde en mémoire, ce
   que le multiplexage rend inutile. Kerberos : un ticket valide (`kinit`) est à la charge de l'utilisateur.
+- **Démon déjà présent.** Décision : **le pont rejoint le démon existant de l'utilisateur (même `NYRIS_HOME`, son
+  socket et son jeton) si sa version de protocole est compatible, et n'installe un démon géré que s'il n'y en a pas** —
+  pourquoi : un démon par machine (architecture §5) ; le Mac mini du propriétaire, premier hôte SSH, fait déjà tourner
+  l'app et son démon. Le chemin fixe `~/.nyris/server/current` pointe alors vers les binaires déjà installés.
+- **Hôte macOS.** Décision : **sur un hôte macOS, le démon (géré ou non) démarre par le service `launchd` de J0, jamais
+  comme enfant de la session SSH ; `nyris doctor --host` reprend le diagnostic d'Orca « accès au réseau local perdu »**
+  — pourquoi : depuis macOS 15, un processus lancé depuis une session SSH perd l'accès au réseau local à la fin de la
+  session (Orca `ssh.mdx`, note technique Apple TN3179) : `kubectl`, `node` et les noms `.local` échouent.
 - **Démon géré sur l'hôte** (l. 572) : à la première connexion, Nyris détecte l'OS et l'architecture (`uname -sm`), puis
   installe `nyris-daemon`, `nyris-pty-host` et `nyris` de **la même version** dans `~/.nyris/server/<version>/` :
-  - téléchargement **sur l'hôte** par son `curl` (ou `wget`) depuis les publications GitHub du projet ; Décision : **la
-    somme SHA-256 attendue de chaque archive est compilée dans le client ; une archive qui ne correspond pas est
-    supprimée (`install_checksum`)** — pourquoi : l'hôte ne fait confiance ni au réseau ni à un fichier de sommes
-    téléchargé à côté ;
-  - repli : « Envoyer depuis cette machine » pousse une archive locale (même plateforme, ou `--from <archive>`) par
-    l'entrée standard de `ssh`, vérifiée de même ; une version de développement s'envoie toujours ainsi ;
+  - Décision : **chaque publication porte un manifeste `SHA256SUMS` signé par une clé de publication P-256, dont la clé
+    publique est compilée dans le client et vérifiée par `ring` ; la clé privée est un secret de la CI (comme la clé
+    Android, §5.25) ; la somme de l'archive se calcule sur l'hôte (`sha256sum` ou `shasum -a 256`) et se compare
+    localement au manifeste vérifié ; un écart supprime l'archive (`install_checksum`), une signature fausse arrête
+    tout (`install_signature`)** — pourquoi : une somme compilée dans le binaire est circulaire (le binaire `nyris` est
+    dans l'archive qu'il vérifie, et aucun binaire ne contient la somme d'une archive de sa propre version) ; un
+    manifeste signé est la forme standard et tient aussi les mises à jour ;
+  - même plateforme : « Envoyer depuis cette machine » d'abord, puisque les binaires locaux sont là ; il pousse une
+    archive locale (ou `--from <archive>`) par l'entrée standard de `ssh`, vérifiée de même ; une version de
+    développement s'envoie toujours ainsi ;
+  - autre plateforme : téléchargement **sur l'hôte** par son `curl` (ou `wget`) depuis les publications GitHub du
+    projet, manifeste signé compris ;
   - bascule atomique du lien `current`, version précédente gardée ; OS pris en charge : Linux x64 et arm64 (glibc
     récente, à arrêter au plan), macOS ; Windows en hôte SSH → J14 (avec WSL et les installateurs).
-- **Pont** : `ssh <alias> ~/.nyris/server/current/nyris bridge --kind <genre> --scope <portée> [--origin <nom>]
-  [--human-key <clé>]` ; `nyris bridge` lance le démon de l'hôte s'il est absent (`ensure_daemon` de J0), se connecte à
-  son socket local avec son jeton local, déclare la délégation (§5.11) et recopie stdin/stdout. Aucune écoute réseau sur
-  l'hôte. Décision : **le démon distant tient le pont pour un tunnel délégué : portée et genre ne peuvent que baisser**.
+- **Pont** : `ssh [options] -- <alias> ~/.nyris/server/current/nyris bridge --stdin-delegation` ; la première trame
+  sur stdin porte `Delegation { client_kind, scope, origin_label, human_key? }` (§5.11) ; `nyris bridge` démarre le
+  démon de l'hôte s'il est absent (`ensure_daemon` de J0, par `launchd` sous macOS), se connecte à son socket local avec
+  son jeton local, déclare la délégation et recopie stdin/stdout. Aucune écoute réseau sur l'hôte. Décision : **le
+  démon distant tient le pont pour un tunnel délégué : portée et genre ne peuvent que baisser**. Le genre déclaré par la
+  trame est une garde d'interface (§5.9) : qui a déjà un compte SSH sur l'hôte est déjà l'utilisateur.
 - **Cycle de vie** : « Mettre à jour » (nouvelle version installée à côté, puis le démon passe la main au pty-host par
   le *handover* de J0 : les terminaux survivent), « Revenir à la version précédente », « Réparer » (réinstaller la
   version courante), « Arrêter… » (`nyris daemon stop` sur l'hôte ; terminaux arrêtés, confirmé), « Oublier… » (retire
@@ -758,8 +912,10 @@ l'hôte du terminal courant. Modifier depuis le téléphone ou le bureau écrit 
   l'app montre les agents de chaque machine ; une CLI absente se dit « Installez <agent> sur <machine> ».
 - **Terminal SSH simple** (l. 576) : « Nouveau terminal SSH… » ouvre un terminal **local** qui lance `ssh <alias>` (pas
   de démon distant), titre « ssh <alias> ».
-- **Ports** (l. 575 ; J5 l. 156) : les ports d'écoute vus par J5e sur l'hôte gagnent « Ouvrir ici » : `ssh -O forward
-  -L <port local>:127.0.0.1:<port>` sur le maître de connexion (Windows : un `ssh -N -L` à part), puis l'URL locale dans
+- **Ports** (l. 575 ; J5 l. 156) : les ports d'écoute vus par J5e sur l'hôte gagnent « Ouvrir ici » (geste humain depuis un
+  appareil, §5.10) : `ssh -O forward -L 127.0.0.1:<port local>:127.0.0.1:<port>` sur le maître de connexion (Windows :
+  un `ssh -N -L` à part) ; l'adresse locale est toujours écrite, car `-L` sans elle se lie selon `GatewayPorts`, et
+  `GatewayPorts yes` exposerait le serveur de dev distant au réseau local du portable, puis l'URL locale dans
   le navigateur du système ; liste des transferts dans l'espace, « Arrêter ». Port local choisi égal au port distant
   s'il est libre.
 - **Fichiers** (l. 574, 522) : « Télécharger » un fichier ou un dossier d'un hôte vers la machine locale (dossiers : liste
@@ -780,18 +936,29 @@ l'hôte du terminal courant. Modifier depuis le téléphone ou le bureau écrit 
   nommée, gardée et testée ; la pile `rustls` de J11 ne sert qu'au relais.
 - **Android : UnifiedPush.** L'app s'enregistre auprès du distributeur installé (l'app ntfy, ou un autre) et donne au
   démon son point de livraison (`NotifyRegister { unifiedpush: endpoint }`). Le démon chiffre chaque notification pour
-  l'appareil : XChaCha20-Poly1305 (crate `chacha20poly1305`, déjà tiré par `snow`), clé dérivée du secret d'hôte et de
-  l'identifiant d'appareil (HKDF, `nyris-notify/v1`), donnée à l'appareil à l'enregistrement par le lien, gardée chiffrée par une clé AES du Keystore **sans
+  l'appareil : XChaCha20-Poly1305 (crate `chacha20poly1305`, déjà tiré par `snow`), nonce aléatoire de 24 octets, données
+  associées `host_id‖device_id`, clé dérivée du secret d'hôte et de l'identifiant d'appareil (HKDF, `nyris-notify/v1`),
+  donnée à l'appareil à l'enregistrement par le lien, gardée chiffrée par une clé AES du Keystore **sans
   authentification de l'utilisateur** (le récepteur UnifiedPush tourne sans lui ; *à préciser au plan*) ; le clair porte
-  `{host_id, compteur, instant, type, titre, corps, lien profond}`. L'app rejette un compteur déjà vu.
+  `{host_id, compteur, instant, type, titre, corps, lien profond}`. Le compteur ne sert qu'au rejeu : l'app rejette un
+  compteur déjà vu ; il ne sert jamais de nonce (une base restaurée le réutiliserait). Décision : **garder ce schéma si
+  le distributeur accepte un corps brut, sinon passer au chiffrement Web Push (RFC 8291), que le connecteur Android
+  déchiffre seul** — pourquoi : UnifiedPush recommande aujourd'hui RFC 8291 ; quels distributeurs refusent un corps
+  brut est *à vérifier au plan*.
 - **iOS : app ntfy.** Pas d'APNs sans compte Apple (architecture §12) : l'utilisateur installe l'app ntfy et s'abonne au
   sujet que Nyris lui donne (« S'abonner dans ntfy », lien `ntfy://`) ; le sujet, dérivé du secret d'hôte et de
   l'appareil (26 caractères base32, 130 bits), est gardé dans le trousseau du téléphone. Décision : **le texte envoyé à
-  ntfy est générique par défaut (« Un agent a fini sur <machine> », « Un agent attend une réponse ») ; le détail (agent,
-  espace, dernière phrase) est un choix explicite, avec l'avertissement « ce texte passe en clair par le serveur
-  ntfy »** — pourquoi : ntfy ne chiffre pas de bout en bout ; l'action de clic ouvre `nyris://h/<host>/…`, et l'app
-  Nyris lit le détail par le lien.
-- **Serveur** : `ntfy.sh` par défaut, ou une URL HTTPS auto-hébergée (`notify.ntfyServer`).
+  ntfy est générique par défaut, sans nom de machine (« Un agent a fini », « Un agent attend une réponse ») ; l'action
+  de clic est un lien opaque `nyris://n/<jeton>`, que l'app résout par le lien ; le détail (machine, agent, espace,
+  dernière phrase) est un choix explicite, avec l'avertissement « ce texte passe en clair par le serveur ntfy et par le
+  service de notification d'Apple »** — pourquoi : ntfy ne chiffre pas de bout en bout, et ntfy.sh transmet le message
+  à APNs (et à Firebase, *à vérifier au plan*) pour réveiller iOS ; sous iOS, rien de lisible ne sort par défaut, ni
+  `host_id` ni identifiant d'espace.
+- **Serveur** : `ntfy.sh` par défaut, ou une URL HTTPS auto-hébergée (`notify.ntfyServer`). Un serveur auto-hébergé ne
+  réveille iOS que s'il a `upstream-base-url` (vers ntfy.sh) : Réglages le dit ; seuls l'identifiant du message et le
+  SHA-256 de l'URL du sujet passent alors par ntfy.sh (documentation de ntfy).
+- **Révocation** : révoquer un appareil efface ses `notify_*` et arrête tout envoi vers lui (§5.8) ; le sujet ntfy d'un
+  téléphone révoqué ne reçoit plus rien.
 - **Quoi** : les événements de J6c et J10 (agent fini, agent bloqué, question, proposition d'`approve`, porte `--human`,
   courrier pour l'humain) ; regroupés par agent sur 30 s ; 20 par heure et par appareil au plus (le reste en résumé).
 - **Présence** (J6 l. 338). Décision : **l'app signale au démon local `present` ou `away` (pas de saisie depuis 2 min,
@@ -801,8 +968,9 @@ l'hôte du terminal courant. Modifier depuis le téléphone ou le bureau écrit 
 - **Filtres par machine** (J6 l. 339) : par appareil, cocher les machines dont il reçoit les notifications ; sourdine
   par espace de J6c respectée.
 - **Retrait synchronisé** : quand l'attention est levée (vue sur le bureau, marquée lue sur un appareil), le démon envoie
-  à Android une notification « effacer » (même chiffrement) ; ntfy sous iOS ne sait pas retirer : la notification reste
-  jusqu'à son ouverture (*à vérifier au plan* : l'API de suppression de ntfy récente).
+  à Android une notification « effacer » (même chiffrement) ; sous iOS, il retire le message par l'API de ntfy
+  (`DELETE /<sujet>/<identifiant de séquence>`, ou `…/clear`) ; la prise en charge du retrait par l'app ntfy d'iOS est
+  *à vérifier au plan* ; sans elle, la notification reste jusqu'à son ouverture.
 - **Régler, sonner, classer** (T3Code, l. 675, 676) : `activity_events` (J10) gagne `snoozed_until` et `settled_at` ;
   « Classer » (réglé) et « Plus tard » (1 h, ce soir, demain) depuis le téléphone ou le bureau, par `AttentionSet`
   idempotent (`client_op_id`, §5.4).
@@ -844,7 +1012,8 @@ l'hôte du terminal courant. Modifier depuis le téléphone ou le bureau écrit 
 
 - **Plafonds des terminaux sous Linux** (l. 564, J2 §8). Décision : **désactivés par défaut ; réglés, chaque shell
   part dans son propre scope systemd utilisateur : le démon préfixe la commande donnée au pty-host par `systemd-run
-  --user --scope --quiet -p MemoryMax=… -p MemorySwapMax=… -p TasksMax=… -p OOMScoreAdjust=300 --`** — pourquoi : forme
+  --user --scope --quiet -p MemoryMax=… -p MemorySwapMax=… -p TasksMax=… --`** (sans `OOMScoreAdjust`, propriété
+  d'exécution de `systemd.exec` qu'un scope refuse ; l'ajustement OOM passe par `/proc`, point suivant) — pourquoi : forme
   d'Orca (`ORCA_TERMINAL_MEMORY_MAX`) ; le pty-host ne change pas (architecture §5 : il « ne change presque jamais ») ;
   le noyau tue le plus gros processus du terminal, pas le démon. Il faut cgroup v2 et un gestionnaire utilisateur
   (*lingering*) : sinon le démon démarre le terminal sans plafond, le journal et `nyris doctor` le disent. Réglages
@@ -902,16 +1071,18 @@ l'hôte du terminal courant. Modifier depuis le téléphone ou le bureau écrit 
 **Socle commun.**
 - **Cœur `nyris-link`** (crate de ce dépôt) : Noise, WebSocket, TLS vers le relais, chemins et bascule, reconnexion,
   limites, tramage du protocole ; compilé pour Android (`cargo-ndk`, `arm64-v8a`, `x86_64` pour l'émulateur) et iOS
-  (XCFramework `aarch64-apple-ios` et simulateur), liaisons Kotlin et Swift générées par UniFFI. Les apps n'ont aucune
+  (XCFramework `aarch64-apple-ios` et simulateur), liaisons Kotlin et Swift générées par UniFFI (posées par la tâche 1 de J11d). Les apps n'ont aucune
   cryptographie à elles : le cœur leur demande seulement de **signer** une empreinte avec la clé du Secure Enclave ou du
-  Keystore (interface de rappel), et leur rend des trames en clair. Le protobuf est décodé natif (Wire, swift-protobuf,
+  Keystore (méthode `async` d'un trait étranger, §5.2), et leur rend des trames en clair. Le protobuf est décodé natif (Wire, swift-protobuf,
   architecture §6) depuis `proto/` à l'étiquette.
 - **Tests de contrat** (architecture §6) : les scénarios enregistrés du démon (`goldens`) sont rejoués par les tests
   Kotlin et Swift contre un faux hôte fourni par `nyris-link` (feature `test-host`) ; la CI de chaque app tourne sur
   chaque étiquette du protocole.
 - **Clés et verrou** (§5.2) : clés de lien et humaine tirées à l'appairage dans le Secure Enclave ou le Keystore
-  (StrongBox si présent) ; « Verrou » activé par défaut (Face ID, Touch ID, empreinte ou code toutes les 5 minutes
-  d'usage) ; réglable. Sous iOS, les éléments du trousseau suivent l'identifiant d'équipe de la signature SideStore :
+  (StrongBox si présent). Décision : **« Verrou » est l'écran de verrouillage de l'app, activé par défaut : après
+  5 minutes en arrière-plan, l'app se cache (cache des derniers messages et brouillons compris) jusqu'à une biométrie ;
+  la clé de lien ne demande rien par usage, la clé humaine demande la biométrie à chaque geste humain** — pourquoi :
+  protéger ce qu'un voleur verrait en ouvrant l'app, sans invite à chaque bascule de chemin (§5.2). Sous iOS, les éléments du trousseau suivent l'identifiant d'équipe de la signature SideStore :
   changer d'identifiant Apple impose de réappairer (écrit dans l'aide).
 - **Vie de l'app** : liens ouverts au premier plan seulement ; 30 s de grâce en arrière-plan, puis fermeture (aucun
   service au premier plan sous Android, aucune tâche de fond sous iOS) ; reprise immédiate au retour. Les notifications
@@ -956,7 +1127,7 @@ l'hôte du terminal courant. Modifier depuis le téléphone ou le bureau écrit 
   de terminal ne se met jamais en file : hors ligne, la rangée de saisie est grisée « hors ligne »** — pourquoi : des
   touches rejouées plus tard tomberaient dans un autre état de l'écran (architecture §13).
 - **Notifications** (l. 649, 657) : Android, UnifiedPush et notifications de l'app (canaux par type, retrait
-  synchronisé) ; iOS, assistant « S'abonner dans ntfy » ; un clic ouvre l'agent ou la carte visée (`nyris://h/…`).
+  synchronisé) ; iOS, assistant « S'abonner dans ntfy » ; un clic ouvre l'agent ou la carte visée (lien profond chiffré sous Android, `nyris://n/<jeton>` opaque sous iOS).
 - **Réglages et accueil** (l. 651, 652) : apparence (clair, sombre, système), langue, chat ou terminal par défaut,
   terminal (taille, touches, écho prédictif, autocorrection), notifications (filtres par machine, présence), verrou,
   à propos (versions de l'app, du cœur, protocole), journal de connexion, dépannage (pare-feu, Tailscale, relais). Écran
@@ -994,12 +1165,12 @@ l'hôte du terminal courant. Modifier depuis le téléphone ou le bureau écrit 
 
 | Commande | Verbes | Plan |
 |---|---|---|
-| `pair` | (sans verbe : offre et QR), `--mobile`, `--address`, `--relay`, `--read-only` ; `devices`, `revoke`, `rename`, `log` | J11a |
-| `auth` | `login <code>`, `logout <hôte>`, `status [--verbose]` | J11a |
-| options globales | `--host <sélecteur>` (alias `--environment`), `--pairing-code <code>` | J11a |
-| `bridge` (caché) | pont stdio vers le démon local, délégation | J11a |
-| `serve` | (sans verbe), `--bind`, `--port`, `--allow-public`, `--bind-any`, `--relay`, `--relay-pin`, `--pairing-address`, `--supervise`, `--no-pairing` ; `reset-identity`, `restore` (remet la dernière identité sauvegardée, local, humain) ; `service install|status|uninstall` | J11b |
-| `nyris-relay` (binaire) | `--bind`, `--port`, `--data`, `pin` | J11b |
+| `pair` | (sans verbe : offre et QR), `--mobile`, `--address`, `--relay`, `--read-only` ; `devices`, `revoke`, `unrevoke` (local, humain), `rename`, `log` | J11a2 |
+| `auth` | `login <code>`, `logout <hôte>`, `status [--verbose]` | J11a2 |
+| options globales | `--host <sélecteur>` (alias `--environment`), `--pairing-code <code>` | J11a2 |
+| `bridge` (caché) | `--stdin-delegation` : pont stdio vers le démon local, délégation en première trame | J11i |
+| `serve` | (sans verbe), `--bind`, `--port`, `--allow-public`, `--bind-any`, `--relay`, `--relay-pin`, `--relay-key`, `--pairing-address`, `--supervise`, `--no-pairing` ; `reset-identity`, `restore` (remet la dernière identité sauvegardée, local, humain) ; `service install|status|uninstall` | J11b |
+| `nyris-relay` (binaire) | `--bind`, `--port`, `--data`, `pin` (clé et secret d'admission) | J11b |
 | `host` | `add`, `import`, `list`, `name`, `test`, `rm`, `restore` ; `forward`, `unforward` ; `download`, `copy` | J11i |
 | `askpass` (caché) | invite d'OpenSSH transmise au démon | J11i |
 | `environment` | `list`, `show`, `status`, `stop`, `update`, `rollback`, `recover`, `forget` ; `create`, `suspend`, `resume`, `destroy` | J11i (hôtes gérés), J11l (recettes) |
@@ -1013,14 +1184,14 @@ l'hôte du terminal courant. Modifier depuis le téléphone ou le bureau écrit 
 Les gestes humains venus d'une CLI distante sortent avec 3 (§5.10) ; `pair`, `serve` (hors lecture), `pair revoke` et
 `serve reset-identity` exigent qu'un humain réponde (test de J8 §5.2), sinon 3.
 
-### 5.27 Données (migration de J11, posée par J11a)
+### 5.27 Données (migration de J11, posée par J11a1)
 
 Décision : **une seule migration pour tout J11**, numéro suivant celle de J10 — pourquoi : plans parallèles (J10
 décision 23).
 
 | Table | Colonnes |
 |---|---|
-| `devices` (J0) | `public_key` = clé de lien P-256 ; `+ kind`, `human_key?`, `key_hw`, `last_seen_at_ms?`, `paired_via`, `app_control`, `notify_kind?` (`unifiedpush`, `ntfy`), `notify_endpoint?`, `notify_presence` (`always`, `away`, `never`), `notify_hosts` (JSON), `last_notify_counter` |
+| `devices` (J0) | `public_key` = clé de lien P-256 ; `+ kind`, `human_key?`, `key_hw`, `last_seen_at_ms?`, `paired_via`, `app_control`, `notify_kind?` (`unifiedpush`, `ntfy`), `notify_endpoint?`, `notify_presence` (`always`, `away`, `never`), `notify_hosts` (JSON), `last_notify_counter`, `revoked_by?` |
 | `link_audit` | `id`, `device_id`, `method`, `target?`, `outcome`, `at_ms` (30 jours, 50 000 lignes) |
 | `remote_hosts` | `host_id`, `name`, `nickname?`, `kind` (`paired`, `ssh`, `environment`), `host_static_pub?`, `routes` (JSON), `device_id?`, `accent`, `reconnect_on_launch`, `app_control`, `snapshot` (JSON, 1 Mio), `last_connected_at?`, `removed_at?`, `ssh_target_id?`, `environment_id?` |
 | `ssh_targets` | `id`, `alias`, `destination` (JSON de `ssh -G` : hôte, port, utilisateur, rebond), `from_config`, `removed_from_config`, `created_at` |
@@ -1042,7 +1213,7 @@ Noms indicatifs ; numéros **à la suite de J10**, arrêtés par plan.
 
 | Plan | Requêtes | Réponses | Événements, champs |
 |---|---|---|---|
-| J11a (`link.v1`) | `LinkSettingsGet`, `LinkSettingsSet` (local), `PairOfferCreate` (local, humain), `PairOfferCancel`, `PairDecision` (humain), `DeviceList`, `DeviceRename`, `DeviceRevoke` (humain), `LinkAuditList`, `HumanChallenge`, `HostTunnelOpen`, `RemoteHostList`, `RemoteHostAdd { offer }`, `RemoteHostUpdate`, `RemoteHostRemove` ; sur le lien : `PairRequest` | `LinkSettings`, `PairOffer { url, qr, expires_at }`, `PairAccepted`, `Devices`, `LinkAudit`, `Challenge`, `TunnelOpened { stream_id }`, `RemoteHosts` | `DevicesChanged`, `PairPending { sas, label, kind }`, `RemoteHostsChanged`, `RemoteHostStatus` ; `Hello.auth.DeviceProof` servi ; `Hello.delegation` ; `HelloAck.link` ; `Request.human: HumanProof` |
+| J11a1, J11a2 (`link.v1`) | `LinkSettingsGet`, `LinkSettingsSet` (local), `PairOfferCreate` (local, humain), `PairOfferCancel`, `PairDecision` (humain), `DeviceList`, `DeviceRename`, `DeviceRevoke` (humain), `DeviceUnrevoke` (local, humain), `LinkAuditList`, `HumanChallenge { request_bytes }`, `HostTunnelOpen`, `RemoteHostList`, `RemoteHostAdd { offer }`, `RemoteHostUpdate`, `RemoteHostRemove` ; sur le lien : `PairRequest` | `LinkSettings`, `PairOffer { url, qr, expires_at }`, `PairAccepted`, `Devices`, `LinkAudit`, `Challenge`, `TunnelOpened { stream_id }`, `RemoteHosts` | `DevicesChanged`, `PairPending { sas, label, kind }`, `RemoteHostsChanged`, `RemoteHostStatus` ; `Hello.auth.DeviceProof` servi ; `Hello.delegation` ; `HelloAck.link` ; `Request.human: HumanProof` (hors du corps signé) ; option `(nyris.scope)` |
 | J11b (`link.relay.v1`) | `RelayTest`, `ServeStatus`, `IdentityReset` (local) | `RelayStatus`, `ServeInfo` | `PairAccepted.relay_route` ; `PairOffer.routes` avec relais ; `relay.proto` |
 | J11c (`notify.v1`) | `NotifyRegister`, `NotifyUnregister`, `NotifyTest`, `NotifySettingsSet`, `PresenceReport` (app locale), `AttentionSet { client_op_id }` | `NotifyRegistration { key?, topic? }` | `ActivityChanged` élargi (`snoozed_until`, `settled_at`) |
 | J11f (`hosts.v1`) | `HostPressureSubscribe`, `MachineNameSet` (local), `ProjectSetupCreate`, `ProjectSetupList`, `ProjectSetupUpdate`, `ProjectSetupDelete`, `QuickCommandList`, `QuickCommandSet`, `QuickCommandDelete`, `QuickCommandImport`, `TerminalTakeBack`, `AppControlSet` (local, humain) | `HostPressure`, `ProjectSetups`, `QuickCommands` | `HostPressureChanged`, `QuickCommandsChanged`, `TerminalPilot { label, client_kind }`, `AppControlBanner` |
@@ -1052,16 +1223,17 @@ Noms indicatifs ; numéros **à la suite de J10**, arrêtés par plan.
 | J11l (`environments.v1`) | `EnvironmentList`, `EnvironmentCreate` (opération longue), `EnvironmentSuspend`, `EnvironmentResume`, `EnvironmentDestroy` (destructive), `EnvironmentRecover`, `RecipeDoctor`, `EnvironmentDoctor` | `Environments`, `DoctorReport` | `EnvironmentChanged` |
 
 - Écritures par la `WriteGate` de J3.
-- **Portée de chaque requête** : J11a ajoute l'annotation à toutes les requêtes existantes (§5.9) ; chaque requête
-  nouvelle de cette table déclare la sienne ; « local » = refusée sur un lien ou un tunnel (`local_only`).
+- **Portée de chaque requête** : J11a1 pose l'option `(nyris.scope)` sur toutes les requêtes existantes (§5.9) ; chaque
+  requête nouvelle de cette table déclare la sienne, sinon elle est `local_only` ; « local » = refusée sur un lien ou un
+  tunnel (`local_only`).
 - **Codes d'erreur stables** : `link_disabled`, `bind_wildcard_refused`, `public_refused`, `pairing_expired`,
-  `pairing_used`, `pairing_refused`, `pairing_burned`, `pairing_kind_mismatch`, `pairing_suspended`, `device_unknown`,
-  `device_revoked`, `scope_denied`, `local_only`, `human_required`, `human_proof_invalid`, `challenge_expired`,
+  `pairing_used`, `pairing_refused`, `pairing_burned`, `pairing_contested`, `pairing_kind_mismatch`, `pairing_suspended`, `device_unknown`,
+  `device_revoked`, `scope_denied`, `local_only`, `forbidden_path`, `human_required`, `human_proof_invalid`, `challenge_expired`,
   `rate_limited`, `tunnel_refused`, `tunnel_depth`, `host_unknown`, `host_offline`, `host_version`, `relay_unreachable`,
-  `relay_pin_mismatch`, `route_unknown`, `ssh_missing`, `ssh_hostkey_changed`, `ssh_auth_failed`,
-  `ssh_unsupported_platform`, `install_checksum`, `install_failed`, `forward_failed`, `transfer_too_large`,
+  `relay_pin_mismatch`, `relay_admission_refused`, `route_unknown`, `ssh_missing`, `ssh_destination_invalid`, `ssh_hostkey_changed`, `ssh_auth_failed`,
+  `ssh_unsupported_platform`, `install_checksum`, `install_signature`, `install_failed`, `forward_failed`, `transfer_too_large`,
   `notify_failed`, `caps_unavailable`, `env_recipe_untrusted`, `env_failed`, `env_invalid_output`. Les codes de J8
-  (`confirmation_required`, sortie 3), de J9 (`outside_workspace`) et de J10 (`placement_unsupported`, retiré quand
+  (`confirmation_required`, sortie 3 ; `term_send_refused`), de J9 (`outside_workspace`) et de J10 (`placement_unsupported`, retiré quand
   `federation.v1` est là) sont réutilisés.
 
 ### 5.29 Clavier, commandes, menus
@@ -1115,15 +1287,30 @@ Compose et SwiftUI ; police du terminal identique au bureau ; aucune bulle de ch
     inversement, une preuve d'une autre session refusée ;
   - rejeu : message 1 rejoué sans effet ; message de transport dupliqué ou réordonné → session fermée ; `client_op_id`
     rejoué → même reçu ; défi humain réutilisé ou expiré → refusé ; compteur de notification rejoué → rejeté ;
-  - adresses : joker refusé, plages admises et refusées (IPv4, IPv6, même préfixe), `--allow-public` ;
+  - adresses : joker refusé, plages admises et refusées par écoute (Tailscale, réseau local), IPv4 dans IPv6
+    normalisée, préfixe public refusé, `--allow-public` ;
+  - navigateurs : mise à niveau avec `Origin` → `403`, autre requête HTTP → `404`, dans le démon et le relais ;
   - limites : seaux à jetons, message de 1 Kio avant authentification, 10 s, plafonds de sessions ;
-  - offres : encodage, durée, usage unique, brûlée après 5 échecs, genre refusé, code à 6 chiffres identique des deux
+  - offres : encodage, durée, consommée à la première poignée de main valide, seconde poignée de main valide →
+    `pairing_contested`, brûlée après 5 échecs d'une même source et pas pour les autres, `offer_id` inconnu compté
+    seulement à la source, suspension seulement depuis 3 sources, genre refusé, code à 6 chiffres identique des deux
     côtés ;
+  - preuve humaine : octets différents de ceux du défi → refusée avant décodage ; message signé avec `device_id` ;
+    signature DER vérifiée par `ECDSA_P256_SHA256_ASN1` ; clé Android SPKI convertie en SEC1 ;
   - noms d'appareil nettoyés (contrôle, bidi, longueur) ;
-  - table méthode → portée : chaque requête a une portée (test de compilation par `match` exhaustif) ; `read` refuse
-    toute mutation ; `local_only` refusé sur un tunnel ;
+  - table méthode → portée : test de génération qui lit `(nyris.scope)` sur chaque requête, aucun bras `_` ; une
+    requête sans option est `local_only` ; `read` refuse toute mutation ; `local_only` refusé sur un tunnel ; `peer`
+    n'atteint que son exécution ;
+  - interdits de lecture : chemins absolus refusés à `read` et `peer` ; liste d'interdits appliquée après résolution
+    des liens ;
   - chemins : ordre des candidats, relais à 1,5 s, retour au direct après 3 sondes et 30 s (horloge simulée) ;
-  - arguments de `ssh` (goldens), lignes `Host` importées (motifs exclus), délégation qui ne fait que baisser ;
+  - arguments de `ssh` (goldens) : `--` avant la destination, cible en `-` refusée, `-o HostName=…`,
+    `ForwardAgent=no`, `ForwardX11=no`, `StrictHostKeyChecking` relevé à `ask` depuis `no` et `off`, transferts liés à
+    `127.0.0.1`, commande distante sans aucune donnée variable ; lignes `Host` importées (motifs exclus) ; délégation en
+    première trame, qui ne fait que baisser ;
+  - manifeste de publication : signature juste, signature fausse → `install_signature`, somme différente →
+    `install_checksum` ;
+  - notifications : nonce aléatoire, données associées, texte iOS sans nom de machine, lien `nyris://n/<jeton>` ;
   - écho prédictif : confirmé, effacé, coupé en écran alternatif et sans écho ;
   - recettes : lecture d'`environmentRecipes`, limites, sortie JSON `ssh` et `exec`.
 - **Intégration démon** (`HOME`, `NYRIS_HOME` temporaires ; deux démons dans le même test, l'un « distant » sur la
@@ -1131,6 +1318,17 @@ Compose et SwiftUI ; police du terminal identique au bureau ; aucune bulle de ch
   - `link_pair_confirm` : offre, appairage, code affiché, « Accepter » → appareil enregistré ; sans réponse → refusé ;
     seconde utilisation de l'offre → `pairing_used` ;
   - `link_local_token_refused` : `Hello` avec jeton local sur le lien → refusé ;
+  - `link_read_secrets` : un appareil `read` lit `link/host.key`, le jeton local et `~/.ssh/id_*` directement, puis par
+    un lien symbolique posé dans un dépôt : tout est refusé (`forbidden_path`) ;
+  - `link_j8_parity` : par un tunnel `cli`, saisie vers un terminal `blocked{permission}` → `term_send_refused` ; « Oui »
+    une fois → 3 ; terminal ouvert par `cli` marqué ; `QuickCommandSet` refusé ; `agent send` vers un agent en accès
+    complet encadré ;
+  - `bridge_name_injection` : un téléphone nommé `x$(touch /tmp/pwned)` traverse un faux hôte SSH : la commande
+    distante enregistrée ne contient aucune donnée variable, rien n'est créé ;
+  - `relay_admission` : `/v1/host` sans secret d'admission → refusé ; route reprise par une socket qui prouve son
+    secret ;
+  - `revoke_undo` : révocation par un appareil, annulée localement ; révocation par l'hôte, non annulable ;
+    expiration vérifiée sans redémarrage (horloge simulée) ;
   - `link_revoke_closes` : révoquer pendant un flux de terminal → session fermée en ≤ 1 s, reconnexion refusée ;
   - `link_scope_read` : appareil `read` : attache en observateur, saisie refusée, aucune mutation ;
   - `link_human_rules` : `agent launch --full-access` par un tunnel `cli` → 3 ; par un tunnel ouvert par un faux
@@ -1186,7 +1384,13 @@ Compose et SwiftUI ; police du terminal identique au bureau ; aucune bulle de ch
 
 ## 7. Découpage en plans (décision)
 
-Ordre : **J11a → (J11b ∥ J11c) → (J11d ∥ J11e) → (J11f ∥ J11i) → (J11g ∥ J11h) → (J11j ∥ J11k) → J11l**, 115 tâches.
+Ordre : **J11a1 → J11a2 → (J11b ∥ J11c) → (J11d ∥ J11e) → (J11f ∥ J11i) → (J11g ∥ J11h) → (J11j ∥ J11k) → J11l**,
+119 tâches. Décision : **J11a est coupé en deux plans (lien et portées, puis appairage et tunnels), et une relecture
+adverse (skill `security-audit`) précède la fusion de J11a1, J11a2 et J11b** — pourquoi : J11a seul (Noise, écoute,
+table des portées de J0 à J10, gestes humains, tunnels, app, cœur mobile) ne se relisait pas tâche par tâche ; la règle
+de fusion autonome du propriétaire (jalon fini, relu, CI verte) ferait sinon passer l'écoute réseau et un relais
+exposé à Internet sur une relecture ordinaire. J11k ne dépend de rien d'autre dans J11 : il peut partir à côté de J11b
+ou J11c si un agent est libre, dans la limite de deux agents lourds.
 Les numéros de protocole et de migration suivent J10. Chaque plan se livre seul, coche ses lignes de `docs/features.md`,
 crédite Orca et se relit tâche par tâche puis en entier. Au plus deux agents lourds sur la machine ; deux plans
 parallèles ont chacun un seul agent lourd ; les plans mobiles se construisent en CI. **À la fusion de deux plans
@@ -1202,34 +1406,51 @@ de ces contrats. J11f et J11i, tous deux dans le dépôt principal, suivent la r
 L'ordre sert le propriétaire : le téléphone pilote ses agents (Tailscale ou relais, notifications) dès la fin de J11e,
 avant que le bureau apprenne les machines multiples.
 
-- **J11a — Lien chiffré, appairage et appareils** (12 tâches), seul :
-  1. contrat `link.proto` (blocs J11a), capacité `link.v1`, codes d'erreur, champs de `Hello` et `HelloAck` ;
+- **J11a1 — Lien chiffré et portées** (9 tâches), seul :
+  1. contrat `link.proto` (blocs J11a1 et J11a2), capacité `link.v1`, codes d'erreur, champs de `Hello` et `HelloAck`,
+     option `(nyris.scope)` ;
   2. migration de J11 (toutes les tables) ;
-  3. crate `nyris-link` : Noise `NK` et `NKpsk0` par `snow`, WebSocket, tramage, vecteurs de test ;
-  4. rejeu et limites : preuves liées, seaux à jetons, plafonds, délais, pings ;
-  5. écoute du démon : fermée par défaut, adresses explicites, pairs admis, `--allow-public`, relecture des interfaces ;
-  6. clés d'hôte et de machine (fichiers 0600), `NYRIS_INSTANCE_ID` ;
-  7. appareils : portées, table méthode → portée exhaustive, `local_only`, journal d'accès, expiration à 180 jours ;
-  8. appairage : offres en mémoire, QR (`qrcode`), confirmation à code, genres, `nyris pair`, `auth`, `--pairing-code` ;
-  9. révocation, gestes humains (§5.10), défis et preuves humaines ;
-  10. tunnels du démon local (`HostTunnelOpen`), genre prouvé par le processus pair, délégation, `bridge`, `--host` ;
-  11. app : Réglages > Appareils (partage, adresses, QR, confirmation, liste, révoquer, journal), rail « Appareils » ;
-      cœur mobile : liaisons UniFFI, XCFramework et bibliothèques Android en CI, faux hôte `test-host` ;
-  12. bout en bout, notices, `docs/security-link.md` (modèle de menace), `features.md`.
+  3. crate `nyris-link` : Noise `NK` et `NKpsk0` par `snow` ≥ 0.9.5, WebSocket, tramage, vecteurs de test, faux hôte
+     `test-host` ;
+  4. rejeu et limites : preuves liées, seaux à jetons par source, plafonds, délais, pings ; refus d'`Origin`, `404` ;
+  5. clés d'hôte et de machine (fichiers 0600), `NYRIS_INSTANCE_ID` ;
+  6. table des portées, seule : classement de toutes les requêtes de J0 à J10 et de J11, test de génération, portée
+     `peer`, `local_only` par défaut ; relue contre J8 §5.2 ;
+  7. interdits de lecture (chemins absolus, liste après résolution des liens, `forbidden_path`) ; parité avec J8 sur le
+     lien (`term_send_refused`, marquage, « Oui » une fois, encadré, commandes rapides) ; retour automatique de la
+     taille du terminal (§5.16) ;
+  8. écoute du démon, **après 4, 6 et 7** : fermée par défaut, adresses explicites, pas de boucle locale, plages par
+     écoute, `--allow-public`, relecture des interfaces ;
+  9. relecture adverse (`security-audit`) de tout le plan, corrections ; `docs/security-link.md` (modèle de menace).
 
-  **Voies** : 1–3 d'abord ; puis démon (4–9) ∥ client (10–11) ; 12. **Livré** : deux machines appairées, `nyris --host`
-  fonctionne, un appareil se révoque.
-- **J11b — Serveur, relais et chemins** (9 tâches) :
+  **Voies** : 1–3 d'abord ; puis 4–7 ; 8 ; 9. **Livré** : un démon qui écoute, refuse tout ce qui n'est pas un appareil
+  connu, et classe chaque requête ; testé avec des appareils enregistrés par les tests.
+- **J11a2 — Appairage, appareils et tunnels** (6 tâches), seul, après J11a1 :
+  1. appairage : offres en mémoire, QR (`qrcode`), consommation, `pairing_contested`, brûlage par source, confirmation
+     à code, genres, `nyris pair`, `auth`, `--pairing-code` ;
+  2. appareils : liste, révocation, annulation locale, expiration quotidienne, journal d'accès ;
+  3. gestes humains (§5.10) : défis sur les octets exacts, preuves humaines ;
+  4. tunnels du démon local (`HostTunnelOpen`, rebond pour `mobile` et `desktop` seulement), genre prouvé par le
+     processus pair, délégation, `--host` ;
+  5. app : Réglages > Appareils (partage, adresses, QR, confirmation, liste, révoquer, annuler, journal), rail
+     « Appareils » ;
+  6. relecture adverse (`security-audit`), bout en bout, notices, `features.md`.
+
+  **Livré** : deux machines appairées, `nyris --host` fonctionne, un appareil se révoque. `nyris bridge` va en J11i
+  (premier usage) ; les liaisons UniFFI, la XCFramework et la CI mobile vont en J11d et J11e (tâche 1).
+- **J11b — Serveur, relais et chemins** (10 tâches) :
   1. contrat (blocs J11b), capacité `link.relay.v1`, `relay.proto` ;
   2. `nyris serve`, QR dans le terminal, `--supervise`, `service install|status|uninstall`, *lingering* ;
   3. `serve reset-identity` et copies d'image ;
   4. détection et diagnostic de Tailscale ;
-  5. binaire `nyris-relay` : routes, épinglage, limites, `docs/relay.md` ;
+  5. binaire `nyris-relay` : secret d'admission, routes et reprise, clés brutes RFC 7250, refus d'`Origin`, limites,
+     `docs/relay.md` ;
   6. client du relais dans le démon : socket de contrôle, routes par appareil, acceptation ;
   7. chemins dans `nyris-link` : candidats, course, relais, retour au direct, bascule et rattachement, journal de
      connexion ;
   8. versions : hôte trop ancien, bannière ;
-  9. bout en bout, `features.md`.
+  9. relecture adverse (`security-audit`) du relais, du client du relais et de `serve`, corrections ;
+  10. bout en bout, `features.md`.
 
   **Voies** : 2–4 ∥ 5–7 dans le même agent ; un seul agent lourd, J11c à côté.
 - **J11c — Notifications et présence** (6 tâches) :
@@ -1239,10 +1460,17 @@ avant que le bureau apprenne les machines multiples.
   4. présence de l'app, routage, filtres par machine, sourdine ;
   5. retrait synchronisé, `AttentionSet` (classer, plus tard), activité de plusieurs machines ;
   6. bout en bout, `features.md`.
+
+  Décision : **J11c se livre vérifié seul avec le faux `curl` de J10 et `NotifyTest` (corps chiffrés déchiffrables par
+  la clé de l'appareil, textes iOS génériques, retraits envoyés) ; la vérification réelle (distributeur UnifiedPush,
+  app ntfy) se fait en J11d et J11e** — pourquoi : le point UnifiedPush vient de l'app Android.
 - **J11d — Android : piloter** (12 tâches, dépôt `nyris-android`) et **J11e — iOS : piloter** (12 tâches, dépôt
   `nyris-ios`), en parallèle, mêmes tâches :
-  1. projet, CI, cœur `nyris-link` et protobuf à l'étiquette, thème depuis les jetons ;
-  2. clés (Keystore / Secure Enclave), verrou, preuves `auth` et `human` ;
+  1. projet, CI, cœur `nyris-link` et protobuf à l'étiquette, thème depuis les jetons ; liaisons UniFFI (Kotlin et
+     Swift générés ensemble dans le dépôt principal par J11d, pris à l'étiquette par J11e), XCFramework et
+     bibliothèques Android en CI ;
+  2. clés (Keystore / Secure Enclave), biométrie seule pour la clé humaine, signature par trait `async`, écran
+     « Verrou », preuves `auth` et `human` ;
   3. appairage : caméra, collage, lien, confirmation ;
   4. machines : liste, modifier, retirer, états, journal de connexion ;
   5. accueil d'une machine : espaces par projet et groupe ;
@@ -1281,11 +1509,13 @@ avant que le bureau apprenne les machines multiples.
   9. accessibilité, bout en bout.
 - **J11i — Hôtes SSH** (12 tâches) :
   1. contrat (blocs J11i), capacité `ssh.v1` ;
-  2. appel `ssh` gardé, maître de connexion, Windows sans multiplexage ;
+  2. appel `ssh` gardé, maître de connexion, Windows sans multiplexage, `ForwardAgent=no`, `StrictHostKeyChecking`
+     relevé, `--` et `-o HostName` ;
   3. cibles : ajout, import par lignes `Host` et `ssh -G`, gestion en lot, restauration ;
   4. `nyris askpass`, invites dans l'app et sur le téléphone, empreinte à la première connexion, clé changée ;
-  5. installation du démon géré : plateforme, téléchargement vérifié, envoi depuis la machine ;
-  6. pont stdio, tunnel SSH dans le démon local, reconnexion au lancement ;
+  5. installation du démon géré : plateforme, manifeste `SHA256SUMS` signé, envoi depuis la machine d'abord ;
+  6. `nyris bridge --stdin-delegation`, arguments fixes, démon existant rejoint, `launchd` sur un hôte macOS, tunnel
+     SSH dans le démon local, reconnexion au lancement ;
   7. cycle de vie : mettre à jour (handover), revenir, réparer, arrêter, oublier ;
   8. terminal SSH simple ;
   9. ports transférés, « Ouvrir ici » ;
@@ -1318,11 +1548,12 @@ avant que le bureau apprenne les machines multiples.
   7. plugin livré Multipass, skill `nyris-per-workspace-env`, `nyris environment create|suspend|resume|destroy` ;
   8. bout en bout, `features.md`.
 
-J11 n'est fini qu'après les douze plans. Total : 12 + 9 + 6 + 12 + 12 + 12 + 9 + 9 + 12 + 7 + 7 + 8 = 115.
+J11 n'est fini qu'après les treize plans. Total : 9 + 6 + 10 + 6 + 12 + 12 + 12 + 12 + 9 + 9 + 7 + 7 + 8 = 119.
 
 ## 8. Backlog : ce que J11 déplace
 
 Numéros de `docs/features.md` sur `j3-projets`. Les lignes de T3Code sont conçues d'après leur texte seul (en-tête).
+Ici, « J11a » désigne J11a1 et J11a2 ensemble (§7).
 
 **Orca : machines distantes** :
 - l. 563 commandes rapides synchronisées vers le mobile → J11f (démon), J11g, J11h (lanceur).
@@ -1495,7 +1726,7 @@ de passe SSH gardée en mémoire.
 ### Écarts relevés dans les specs précédentes
 
 - **Architecture §6 et §8** : « WebSocket dans TLS (`tokio-tungstenite` + `rustls`), clés épinglées » ; J11 chiffre par
-  Noise sur un WebSocket sans TLS, et garde `rustls` (épinglé) pour le relais seulement (§4). L'enveloppe, le tramage,
+  Noise sur un WebSocket sans TLS, et garde `rustls` (clé brute épinglée, RFC 7250) pour le relais seulement (§4). L'enveloppe, le tramage,
   16 Mio et les portées par méthode ne changent pas.
 - **Architecture §13** : « chaque téléphone enregistre une clé publique Ed25519 » et le commentaire de `Device.public_key`
   et de `devices.public_key` (J0) : P-256, pour le Secure Enclave et le Keystore (§5.2). « X25519 + HKDF sur la
@@ -1506,6 +1737,10 @@ de passe SSH gardée en mémoire.
   défaut et liée à des adresses explicites (§5.5).
 - **J2c1** gardait les commandes rapides globales dans `settings.json` de l'app : elles passent dans le démon (§5.17) ;
   le plan J2c1 n'a rien à refaire, J11f importe.
+- **Architecture, règle de licences** (« MIT, Apache-2.0, BSD ou équivalent ») : J11 admet en plus la MPL-2.0 d'une
+  dépendance non modifiée (UniFFI, §3).
+- **J9 §5.1–5.2** (`FileRef { absolute }`, « lire à travers un lien est permis ») : sur un lien ou un tunnel, chemins
+  absolus refusés à `read` et `peer`, et liste d'interdits après résolution des liens pour toute portée (§5.9).
 - **J9 §8** envoyait « le routage WSL » à J11 : il va en J14, comme J6 et J10 (§8, l. 513, 581).
 - **J8 §8** prévoyait `skills share`, `artifacts` et le partage « servi par Nyris sur le LAN ou Tailscale » en J11 : ils
   vont en J14 avec le client web (§4) ; `mcp connect|env|exec` aussi.
@@ -1519,38 +1754,44 @@ de passe SSH gardée en mémoire.
 
 Chaque décision porte son coût si elle est fausse.
 
-1. Décision : **Noise `NK` (session) et `NKpsk0` (appairage) par `snow`, dans un crate `nyris-link` partagé par le
+1. Décision : **Noise `NK` (session) et `NKpsk0` (appairage) par `snow` ≥ 0.9.5, dans un crate `nyris-link` partagé par le
    démon, la CLI et les deux apps (UniFFI) ; l'appareil prouve son identité par une signature P-256 de l'empreinte de la
    poignée de main** — pourquoi : un protocole revu, une seule implémentation, des clés non exportables sur les
    téléphones. *Coût* : Rust dans la construction des apps ; un audit de `nyris-link` pèse sur trois plateformes.
-2. Décision : **TLS seulement vers le relais, avec une clé épinglée, sans autorité de certification** — pourquoi : Noise
-   chiffre déjà ; TLS cache la route au réseau. *Coût* : un relais derrière un mandataire TLS qui termine le chiffrement
+2. Décision : **TLS seulement vers le relais, par clé publique brute épinglée (RFC 7250, `rustls`), sans certificat ni
+   autorité** — pourquoi : Noise chiffre déjà ; TLS cache la route au réseau ; `rustls` vérifie la signature du
+   serveur, ce qu'un vérificateur maison oublierait. *Coût* : un relais derrière un mandataire TLS qui termine le chiffrement
    ne marche pas.
 3. Décision : **écoute fermée par défaut, adresses explicites (Tailscale d'abord), jamais `0.0.0.0` ni `::` sans
-   `--bind-any`, adresses publiques refusées sans `--allow-public`, port 6870** — pourquoi : règle du propriétaire ;
-   cohabitation avec Orca sur 6768. *Coût* : un réseau local qui change d'adresse demande 30 s avant la nouvelle
+   `--bind-any`, pas de boucle locale sans `--bind 127.0.0.1`, plages admises par écoute, adresses publiques (même du
+   préfixe de l'interface, écart avec Orca) refusées sans `--allow-public`, port 6870** — pourquoi : règle du
+   propriétaire ; cohabitation avec Orca sur 6768. *Coût* : un réseau local qui change d'adresse demande 30 s avant la nouvelle
    écoute.
-4. Décision : **une offre d'appairage à usage unique, 5 min, en mémoire, brûlée après 5 échecs, et confirmée sur l'hôte
-   par un code à 6 chiffres (ou sur un téléphone appairé avec preuve humaine)** — pourquoi : un QR qui fuit ne suffit
+4. Décision : **une offre d'appairage consommée à la première poignée de main valide (une seconde l'annule), 5 min, en
+   mémoire, brûlée après 5 échecs d'une même source, et confirmée sur l'hôte par un code à 6 chiffres (ou sur un
+   appareil appairé de genre humain)** — pourquoi : un QR qui fuit ne suffit
    pas. *Coût* : un geste de plus à chaque appairage, et appairer seul une machine sans écran exige `nyris pair` dans
    un terminal.
-5. Décision : **un appareil distant n'a que `read` ou `control` ; `admin` reste local ; une table méthode → portée
-   exhaustive** — pourquoi : l'exposition, l'identité et les offres se règlent sur la machine. *Coût* : changer le
+5. Décision : **un appareil distant n'a que `read` ou `control` (un pair, sa portée `peer`) ; `admin` reste local ; la
+   portée se déclare par `(nyris.scope)` sur chaque requête, sans bras `_` ; une requête non classée est `local_only`**
+   — pourquoi : l'exposition, l'identité et les offres se règlent sur la machine ; rien de nouveau n'est exposé par
+   défaut. *Coût* : changer le
    partage exige d'être devant la machine (ou en SSH).
 6. Décision : **dire que `control` donne le pouvoir de l'utilisateur (un terminal est un shell) ; la sécurité tient aux
-   clés, au verrou, à la révocation, à l'exposition fermée et au journal** — pourquoi : promettre une frontière qui
-   n'existe pas serait pire. *Coût* : un téléphone volé et déverrouillé pendant la fenêtre de 5 min a la main jusqu'à
-   sa révocation.
+   clés, au verrou de l'app, à la révocation, à l'exposition fermée et au journal ; la preuve humaine déléguée et le genre
+   `desktop` sont des gardes de consentement, pas des frontières** — pourquoi : promettre une frontière qui n'existe pas
+   serait pire. *Coût* : un téléphone volé, déverrouillé et dont l'app est ouverte a la main sur `control` jusqu'à sa
+   révocation ; les gestes humains lui restent fermés sans la biométrie.
 7. Décision : **les gestes humains de J8 et J10 à distance : téléphone par biométrie et clé humaine sur un défi lié à
    l'action ; app distante seulement si le tunnel vient de l'exécutable de l'app (processus pair) ; CLI distante et
    pairs jamais (sortie 3), `--yes` sans effet** — pourquoi : un agent d'une autre machine est un agent. *Coût* : un
    script lancé à distance par l'utilisateur lui-même ne peut pas lancer d'accès complet ; il passe par l'app ou le
-   téléphone. Le genre `desktop` d'un ordinateur reste une garde d'interface : un programme local qui lit la clé de
-   machine (fichier 0600) ou lance `nyris bridge --kind desktop` par `ssh` le contourne, jusqu'à la clé matérielle de
-   J14.
+   téléphone. Le genre `desktop` d'un ordinateur et la clé humaine déléguée restent des gardes d'interface : un
+   programme local qui lit la clé de machine (fichier 0600) les contourne, jusqu'à la clé matérielle de J14.
 8. Décision : **les réponses ordinaires (« Oui » une fois, « Non », `ApprovalAnswer`, portes `--human`) sans biométrie
-   depuis un appareil humain** — pourquoi : c'est l'usage quotidien du propriétaire au téléphone. *Coût* : un
-   téléphone ouvert répond à une permission sans nouvelle vérification ; le verrou de 5 min reste la barrière.
+   depuis un appareil humain ; « Oui » une fois sort avec 3 pour `cli` et `peer`** — pourquoi : c'est l'usage quotidien
+   du propriétaire au téléphone, et la règle de J8 pour un agent. *Coût* : un téléphone ouvert répond à une permission
+   sans nouvelle vérification ; l'écran « Verrou » de l'app reste la barrière.
 9. Décision : **clés P-256 partout, signatures par `ring` ; clé d'hôte et clé de machine en fichiers 0600** —
    pourquoi : Secure Enclave et Keystore ; `ring` est au lock ; règle du jeton local de J0. *Coût* : le coffre du
    système (et le Secure Enclave du Mac) attend J14.
@@ -1570,20 +1811,27 @@ Chaque décision porte son coût si elle est fausse.
     un Diffie-Hellman. *Coût* : un usage hors norme (beaucoup d'onglets sur un téléphone) peut toucher la limite ;
     les valeurs sont des constantes à ajuster au plan.
 15. Décision : **révocation immédiate (sessions fermées en ≤ 1 s, route de l'appareil retirée du relais ; une route par
-    appareil), pierres tombales, expiration à 180 jours** — pourquoi : un appareil perdu se coupe tout de suite. *Coût* : un téléphone oublié 6 mois doit se
-    réappairer.
-16. Décision : **notifications : UnifiedPush chiffré sous Android, ntfy générique sous iOS, envoyées par l'appel `curl`
-    gardé, seulement quand aucune app de bureau n'est présente** — pourquoi : pas d'APNs sans compte Apple, pas de client
-    HTTP. *Coût* : sous iOS, une notification ne se retire pas seule et son texte reste vague sans réglage.
-17. Décision : **SSH par le `ssh` du système, `nyris askpass`, pont stdio, aucune écoute sur l'hôte, démon téléchargé
-    par l'hôte et vérifié contre des sommes compilées** — pourquoi : toute la config OpenSSH gratuitement. *Coût* :
+    appareil ; notifications arrêtées), pierres tombales, expiration à 180 jours vérifiée chaque jour ; une révocation
+    venue d'un autre appareil s'annule localement ; portée figée jusqu'au réappairage** — pourquoi : un appareil perdu
+    se coupe tout de suite, et un voleur qui révoque les autres ne force pas à tout réappairer. *Coût* : un téléphone
+    oublié 6 mois doit se réappairer.
+16. Décision : **notifications : UnifiedPush chiffré sous Android (nonce aléatoire, données associées ; RFC 8291 si le
+    distributeur refuse un corps brut), ntfy générique sous iOS (sans nom de machine, lien de clic opaque), envoyées
+    par l'appel `curl` gardé, seulement quand aucune app de bureau n'est présente** — pourquoi : pas d'APNs sans compte
+    Apple, pas de client HTTP ; sous iOS, rien de lisible ne sort par défaut. *Coût* : sous iOS, le texte reste vague
+    sans réglage, et un ntfy auto-hébergé exige `upstream-base-url`.
+17. Décision : **SSH par le `ssh` du système, `nyris askpass`, pont stdio aux arguments fixes (délégation en première
+    trame), aucune écoute sur l'hôte, démon existant rejoint, démon géré vérifié contre un `SHA256SUMS` signé par une
+    clé de publication compilée** — pourquoi : toute la config OpenSSH gratuitement ; aucune donnée variable dans une
+    commande que le shell de l'hôte réinterprète. *Coût* :
     sous Windows, pas de multiplexage ; un hôte sans accès à GitHub passe par « Envoyer depuis cette machine ».
 18. Décision : **aucune phrase de passe SSH gardée par Nyris ; réutilisation par `ControlPersist` et `ssh-agent`** —
     pourquoi : aucun secret avant le coffre de J14. *Coût* : sous Windows, la phrase de passe se retape à chaque
     nouvelle connexion sans `ssh-agent`.
 19. Décision : **apps natives Kotlin et Swift dans leurs dépôts, cœur `nyris-link` par UniFFI, protobuf natif** —
     pourquoi : architecture §1 et §6 ; pas de JavaScript. *Coût* : deux interfaces à écrire et tenir.
-20. Décision : **la taille du terminal suit le téléphone qui pilote, avec la puce « Reprendre » et un retour à 3 s** —
+20. Décision : **la taille du terminal suit le téléphone qui pilote, avec la puce « Reprendre » (J11f) et un retour à
+    3 s tenu par le démon dès J11a1** —
     pourquoi : forme d'Orca, que le propriétaire connaît. *Coût* : un agent qui écrit pendant que le téléphone pilote
     produit des lignes étroites sur le bureau.
 21. Décision : **les commandes rapides globales passent de `settings.json` au démon, importées une fois** — pourquoi :
@@ -1607,9 +1855,58 @@ Chaque décision porte son coût si elle est fausse.
 28. Décision : **pilotage de l'interface par un autre hôte ou appareil désactivé par défaut, accordé localement,
     bannière visible** — pourquoi : règle d'Orca. *Coût* : un geste dans Réglages avant qu'un agent distant puisse
     ouvrir un onglet ici.
-29. Décision : **une seule migration pour tout J11, posée par J11a ; numéros à la suite de J10** — pourquoi : plans
-    parallèles. *Coût* : J11a porte des tables que d'autres plans remplissent plus tard.
-30. Décision : **ordre J11a → (J11b ∥ J11c) → (J11d ∥ J11e) → (J11f ∥ J11i) → (J11g ∥ J11h) → (J11j ∥ J11k) →
-    J11l** — pourquoi : le téléphone pilote ses agents dès la fin de J11e ; l'atelier mobile vient après les contrats de
-    J11f et J11i qu'il utilise. *Coût* : les machines multiples sur le bureau et SSH arrivent après le pilotage mobile,
-    et l'atelier mobile après eux.
+29. Décision : **une seule migration pour tout J11, posée par J11a1 ; numéros à la suite de J10** — pourquoi : plans
+    parallèles. *Coût* : J11a1 porte des tables que d'autres plans remplissent plus tard.
+30. Décision : **ordre J11a1 → J11a2 → (J11b ∥ J11c) → (J11d ∥ J11e) → (J11f ∥ J11i) → (J11g ∥ J11h) → (J11j ∥ J11k)
+    → J11l ; J11a coupé en deux ; relecture adverse avant la fusion de J11a1, J11a2 et J11b** — pourquoi :
+    le téléphone pilote ses agents dès la fin de J11e ; l'atelier mobile vient après les contrats de J11f et J11i qu'il
+    utilise ; l'écoute réseau et le relais exposé à Internet ne fusionnent pas sur une relecture
+    ordinaire. *Coût* : les machines multiples sur le bureau et SSH arrivent après le pilotage mobile, et l'atelier
+    mobile après eux ; trois tâches de relecture de plus.
+
+**Contrôle de constructibilité (`.superpowers/sdd/j11-spec-builder-check.md`), réponses adoptées** :
+
+31. Décision : **interdits de lecture sur un lien : chemins absolus refusés à `read` et `peer`, liste d'interdits après
+    résolution des liens pour toute portée (`forbidden_path`)** (§5.9) — pourquoi : sinon un appareil `read` lit la clé
+    d'hôte, le jeton local et `~/.ssh`. *Coût* : un appareil `read` ne voit plus les fichiers hors des espaces.
+32. Décision : **commande SSH distante à jetons fixes, délégation en première trame sur stdin, `--` avant la
+    destination, `-o HostName=…`** (§5.20) — pourquoi : le shell de l'hôte réinterprète la commande. *Coût* : aucun.
+33. Décision : **parité avec J8 sur le lien pour `cli` et `peer`** (`term_send_refused`, marquage, « Oui » une fois,
+    encadré, commandes rapides humaines) (§5.10) — pourquoi : un agent d'ailleurs est un agent. *Coût* : un script
+    distant de l'utilisateur ne répond pas à une permission.
+34. Décision : **preuve humaine sur les octets exacts de la requête, empreinte fixée au défi, `device_id` dans le
+    message signé, cibles par identifiants immuables** (§5.10) — pourquoi : pas d'encodage canonique de protobuf ;
+    l'action affichée est l'action exécutée. *Coût* : le client garde les octets de la requête entre défi et envoi.
+35. Décision : **`SHA256SUMS` signé par une clé de publication P-256 compilée dans le client, somme calculée sur l'hôte,
+    envoi depuis la machine d'abord sur la même plateforme** (§5.20) — pourquoi : des sommes compilées sont
+    circulaires. *Coût* : une clé de publication à garder dans la CI ; la perdre force une nouvelle clé dans une
+    version du client.
+36. Décision : **`ForwardAgent=no`, `ForwardX11=no`, `SSH_AUTH_SOCK` retiré, transferts liés à `127.0.0.1`,
+    `StrictHostKeyChecking` relevé à `ask` depuis `no` et `off`** (§5.20) — pourquoi : rien ne passe du portable ; une
+    clé changée n'est jamais acceptée. *Coût* : un dépôt qui comptait sur l'agent transféré se sert des identifiants
+    de l'hôte.
+37. Décision : **secret d'admission des hôtes sur le relais ; reprise d'une route par qui prouve son secret** (§5.12) —
+    pourquoi : un relais sans compte, mais pas ouvert. *Coût* : un secret de plus à copier sur chaque hôte.
+38. Décision : **`human_key` déléguée dite pour ce qu'elle vaut ; `HostTunnelOpen` sur un lien servi aux seuls genres
+    `mobile` et `desktop`** (§5.11) — pourquoi : ne pas promettre une frontière qui n'existe pas. *Coût* : un agent
+    distant ne rebondit pas par un hôte.
+39. Décision : **mise à niveau avec `Origin` refusée, `404` pour le reste, aucune écoute sur la boucle locale** (§5.3,
+    §5.5) — pourquoi : aucune surface lisible par un navigateur. *Coût* : un futur client web demandera une autre
+    porte (J14).
+40. Décision : **brûlage et suspension de l'appairage comptés par source** (§5.6) — pourquoi : pas de levier de déni de
+    service pour un voisin du Wi-Fi. *Coût* : un attaquant à plusieurs adresses garde 5 essais par adresse, sans
+    pouvoir forcer un `psk` de 256 bits.
+41. Décision : **biométrie seule pour la clé humaine (code admis seulement sans biométrie enrôlée, affiché), aucune
+    vérification par usage pour la clé de lien, « Verrou » = écran de verrouillage de l'app** (§5.2, §5.25) — pourquoi :
+    le code se vole par-dessus l'épaule ; une invite à chaque bascule de chemin tuerait la 4G. *Coût* : une biométrie
+    changée oblige à réappairer.
+42. Décision : **adresse « Tailscale » seulement si `tailscale status` la liste** (§5.14) — pourquoi : 100.64/10 est aussi
+    le CGNAT et d'autres VPN. *Coût* : sans la CLI de Tailscale, l'adresse s'affiche « réseau privé ».
+43. Décision : **le pont rejoint le démon existant ; un hôte macOS démarre son démon par `launchd`** (§5.20) — pourquoi :
+    un démon par machine ; TN3179. *Coût* : une version de protocole incompatible demande une mise à jour de l'app sur
+    l'hôte.
+44. Décision : **MPL-2.0 admise pour une dépendance non modifiée (UniFFI) ; jamais un fichier MPL modifié** (§3) —
+    pourquoi : copyleft par fichier, aucune obligation pour le code MIT. *Coût* : une règle de licences de plus à tenir
+    dans `THIRD_PARTY_NOTICES.md`.
+45. Décision : **J11c vérifié seul par le faux `curl` et `NotifyTest`, vérification réelle en J11d et J11e** (§7) —
+    pourquoi : le point UnifiedPush vient de l'app. *Coût* : un défaut réel de distributeur se voit tard.
