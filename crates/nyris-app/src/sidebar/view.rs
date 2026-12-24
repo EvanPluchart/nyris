@@ -307,7 +307,7 @@ impl SidebarView {
             (Some(id), Some(snap)) => match snap.workspaces.iter().find(|w| w.id == id) {
                 Some(ws) => {
                     let mut items = menu::workspace_items(ws, snap);
-                    items.extend(as_menu(org::workspace_items(ws, snap)));
+                    items.extend(as_menu(org::workspace_items(ws, snap, m.active())));
                     items.extend(pending::menu_items(&key, Some(snap)));
                     items
                 }

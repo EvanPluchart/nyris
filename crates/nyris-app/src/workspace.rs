@@ -239,6 +239,12 @@ impl Workspace {
         self.tree.is_none()
     }
 
+    /// Un terminal demandé au démon, pas encore arrivé.
+    #[cfg(all(test, unix))]
+    pub(crate) fn creating(&self) -> bool {
+        self.creating > 0
+    }
+
     /// Connecté, premier chargement pas encore fait : ni panneau ni état vide à montrer.
     pub fn is_loading(&self) -> bool {
         self.conn.is_some() && !self.launched && !self.parked
@@ -831,7 +837,11 @@ impl Workspace {
                 t
             })
             .collect();
+        // Espace dont tous les panneaux ont perdu leur terminal hors de l'écran (mis en veille, J3d) :
+        // son état vide, pas de terminal du lancement.
+        let slept = base.is_some() && layout::layout_workspace_id(&self.layout).is_some();
         let (mut tree, _) = layout::reconcile(base, &held);
+        let slept = slept && tree.is_none();
         // Panneau rendu actif à la souris, pas encore écrit : il le reste dans l'arbre relu (la
         // structure d'un autre client est gardée), écrit plus bas s'il diffère.
         if let (Some(tree), Some((id, _))) = (&mut tree, &self.active_save) {
@@ -912,7 +922,7 @@ impl Workspace {
             .as_ref()
             .is_none_or(|t| t.panes().iter().all(|p| finished.iter().any(|f| f == p)));
         // Un terminal déjà demandé (montré, caché, remontré avant sa création) : c'est lui qui arrive.
-        if launching && only_finished && self.creating == 0 {
+        if launching && only_finished && self.creating == 0 && !slept {
             // Au lancement, jamais d'écran vide : un terminal (spec §2, objectif 3), même si les
             // seuls panneaux, sortis avec 0, vont se fermer.
             self.create_terminal(Axis::H, focus || self.launch_focus, window, cx);

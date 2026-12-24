@@ -22,6 +22,7 @@ use super::lineage;
 use super::menu::{self, confirm, request, terminals_closed};
 use super::picker::{PickItem, open_picker};
 use super::project_conn;
+use super::sleep;
 use super::statuses;
 use super::text_order::compare_text;
 use crate::commands as cmd;
@@ -46,6 +47,7 @@ pub(crate) enum Item {
     ToggleExternal {
         shown: bool,
     },
+    Sleep,
 }
 
 impl Item {
@@ -64,6 +66,7 @@ impl Item {
             Item::RemoveParent => "Retirer du parent",
             Item::ToggleExternal { shown: true } => "Masquer les worktrees externes",
             Item::ToggleExternal { shown: false } => "Afficher les worktrees externes",
+            Item::Sleep => "Mettre en veille…",
         }
     }
 
@@ -82,6 +85,7 @@ impl Item {
             Item::SetParent => Box::new(cmd::SetWorkspaceParent),
             Item::RemoveParent => Box::new(cmd::RemoveWorkspaceParent),
             Item::ToggleExternal { .. } => Box::new(cmd::ToggleExternalWorktrees),
+            Item::Sleep => Box::new(cmd::SleepWorkspace),
         }
     }
 }
@@ -117,14 +121,20 @@ pub(crate) fn project_items(project: &v1::Project, _snap: &v1::ProjectSnapshot) 
     .collect()
 }
 
-/// Entrées ajoutées au menu d'un espace ; « Retirer du parent » s'il en a un.
-pub(crate) fn workspace_items(ws: &v1::Workspace, _snap: &v1::ProjectSnapshot) -> Vec<Item> {
+/// Entrées ajoutées au menu d'un espace ; « Retirer du parent » s'il en a un ; « Mettre en
+/// veille… » si `can_sleep` l'accepte, `shown` étant l'espace affiché.
+pub(crate) fn workspace_items(
+    ws: &v1::Workspace,
+    _snap: &v1::ProjectSnapshot,
+    shown: &str,
+) -> Vec<Item> {
     let parented = !ws.parent_id.is_empty();
     [
         Some(Item::Status),
         Some(Item::Details),
         Some(Item::SetParent),
         parented.then_some(Item::RemoveParent),
+        sleep::can_sleep(ws, shown).ok().map(|_| Item::Sleep),
     ]
     .into_iter()
     .flatten()
@@ -266,9 +276,10 @@ pub(crate) fn actions(el: Div, cx: &mut Context<Shell>) -> Div {
         .on_action(
             cx.listener(|s, _: &cmd::ToggleExternalWorktrees, w, cx| external::toggle(s, w, cx)),
         )
+        .on_action(cx.listener(|s, _: &cmd::SleepWorkspace, w, cx| sleep::sleep(s, w, cx)))
 }
 
-fn no_space(cx: &mut App) {
+pub(crate) fn no_space(cx: &mut App) {
     struct NoSpace;
     show_toast(
         Notification::warning("Aucun espace visé").id::<NoSpace>(),
@@ -763,7 +774,7 @@ mod tests {
         crate::sidebar::plan::link(&mut snap, &[("w10", "w2")]);
         let items = |id: &str| {
             let ws = snap.workspaces.iter().find(|w| w.id == id).unwrap();
-            workspace_items(ws, &snap)
+            workspace_items(ws, &snap, "w2")
         };
         use Item::*;
         assert_eq!(items("w2"), [Status, Details, SetParent]);

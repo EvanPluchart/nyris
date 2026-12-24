@@ -84,7 +84,8 @@ actions!(
         SetWorkspaceParent,
         RemoveWorkspaceParent,
         ShowHiddenWorktrees,
-        ToggleExternalWorktrees
+        ToggleExternalWorktrees,
+        SleepWorkspace
     ]
 );
 
@@ -588,6 +589,11 @@ fn organisation_commands() -> Vec<CommandInfo> {
             "Afficher ou masquer les worktrees externes du projet",
             &["worktree", "externe", "masqué", "projet"],
         ),
+        command(
+            Box::new(SleepWorkspace),
+            "Mettre l'espace en veille…",
+            &["veille", "dormir", "terminaux", "fermer", "espace"],
+        ),
     ]
 }
 
@@ -628,10 +634,10 @@ mod tests {
         // « Cloner un dépôt », « Réglages du projet » (J3c, 5), les six des groupes, « Ajouter un
         // dossier… », « Réanalyser le dossier », « Changer le statut de l'espace… », « Détails de
         // l'espace… », « Définir le parent de l'espace… », « Retirer l'espace de son parent »,
-        // « Afficher les worktrees masqués… » et « Afficher ou masquer les worktrees externes du
-        // projet » (J3d).
+        // « Afficher les worktrees masqués… », « Afficher ou masquer les worktrees externes du
+        // projet » et « Mettre l'espace en veille… » (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
-        assert_eq!(projets, 43);
+        assert_eq!(projets, 44);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {
