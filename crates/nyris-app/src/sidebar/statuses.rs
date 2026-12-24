@@ -117,6 +117,16 @@ pub(crate) fn items(statuses: &[Status], current: &str, light: bool) -> Vec<Pick
         .collect()
 }
 
+/// Statut `to` choisi pour l'espace `id` dont le statut est `current` : la mise à jour, rien si
+/// c'est déjà lui (vide ou inconnu, le premier choix le rend explicite).
+fn status_pick(id: &str, current: &str, to: &str) -> Option<v1::WorkspaceUpdate> {
+    (current != to).then(|| v1::WorkspaceUpdate {
+        workspace_id: id.to_owned(),
+        status: Some(to.to_owned()),
+        ..Default::default()
+    })
+}
+
 /// Sélecteur « Statut » de l'espace `ws`, statuts relus ; le choix part au démon (connexion lue
 /// au choix).
 pub(crate) fn open(
@@ -128,7 +138,7 @@ pub(crate) fn open(
     load(model, cx);
     let light = !cx.theme().mode.is_dark();
     let items = items(&model.read(cx).state().statuses, &ws.status, light);
-    let (model, workspace_id) = (model.clone(), ws.id.clone());
+    let (model, workspace_id, current) = (model.clone(), ws.id.clone(), ws.status.clone());
     open_picker(window, cx, "Statut", items, move |status, _, cx| {
         let Some(conn) = model.read(cx).conn() else {
             return crate::terminal::view::offline_hint(cx);
@@ -136,10 +146,8 @@ pub(crate) fn open(
         if !model::supported(&conn) {
             return model::unavailable(cx);
         }
-        let update = v1::WorkspaceUpdate {
-            workspace_id: workspace_id.clone(),
-            status: Some(status.to_owned()),
-            ..Default::default()
+        let Some(update) = status_pick(&workspace_id, &current, status) else {
+            return;
         };
         request(
             cx,
@@ -154,6 +162,21 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Le statut déjà posé choisi : rien d'envoyé ; un autre, ou un premier : la mise à jour.
+    #[test]
+    fn picking_current_status_sends_nothing() {
+        assert_eq!(status_pick("w", "in-review", "in-review"), None);
+        let update = status_pick("w", "in-review", "done").unwrap();
+        assert_eq!(
+            (update.workspace_id.as_str(), update.status.as_deref()),
+            ("w", Some("done"))
+        );
+        assert!(
+            status_pick("w", "", "todo").is_some(),
+            "premier statut explicite"
+        );
+    }
 
     fn settings(value: Value) -> Settings {
         let mut s = Settings::default();

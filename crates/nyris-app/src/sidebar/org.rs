@@ -539,6 +539,14 @@ fn move_to_group(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>
         return;
     };
     let items = move_targets(snap, moving.clone());
+    // Parent actuel d'un groupe déplacé (coché, il reste choisissable).
+    let parent = match &moving {
+        Moving::Group(id) => snap.groups.iter().find(|g| g.id == *id),
+        Moving::Project(_) => None,
+    };
+    let parent = parent
+        .map(|g| g.parent_group_id.clone())
+        .unwrap_or_default();
     // Rien, ou seulement là où il est déjà (« Racine » cochée d'un groupe sans voisin).
     if items.iter().all(|i| i.checked) {
         struct Nowhere;
@@ -564,15 +572,23 @@ fn move_to_group(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>
                 request(cx, async move { conn.project_update(update).await }, |_| {});
             }
             Moving::Group(group_id) => {
-                let update = v1::GroupUpdate {
-                    group_id,
-                    parent_group_id: Some(to),
-                    ..Default::default()
+                let Some(update) = group_move(&group_id, &parent, &to) else {
+                    return;
                 };
                 request(cx, async move { conn.group_update(update).await }, |_| {});
             }
         }
     });
+}
+
+/// Groupe `id` dont le parent est `current` (vide : la racine) déplacé sous `to` : la mise à jour,
+/// rien si c'est déjà lui.
+fn group_move(id: &str, current: &str, to: &str) -> Option<v1::GroupUpdate> {
+    (current != to).then(|| v1::GroupUpdate {
+        group_id: id.to_owned(),
+        parent_group_id: Some(to.to_owned()),
+        ..Default::default()
+    })
 }
 
 /// « Nouveau groupe depuis le projet… » : un groupe au nom du projet, là où il est, puis le
@@ -628,12 +644,31 @@ fn leave_group(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
     request(cx, async move { conn.project_update(update).await }, |_| {});
 }
 
+/// Nom tapé `typed` pour `req` (groupe nommé `current` ; `None` : nouveau) : la requête, rien si
+/// le nom n'a pas changé ; vide : refusé.
+fn named(
+    req: &v1::GroupUpdate,
+    current: Option<&str>,
+    typed: &str,
+) -> Result<Option<v1::GroupUpdate>, &'static str> {
+    let name = typed.trim();
+    if name.is_empty() {
+        return Err("Nom requis");
+    }
+    Ok((current != Some(name)).then(|| v1::GroupUpdate {
+        name: Some(name.to_owned()),
+        ..req.clone()
+    }))
+}
+
 /// Dialogue « Nouveau groupe » / « Renommer le groupe » : un champ « Nom », vide refusé.
 struct GroupName {
     conn: Arc<Connection>,
     name: Entity<InputState>,
     /// Requête envoyée, le nom en plus.
     req: v1::GroupUpdate,
+    /// Nom actuel du groupe renommé ; `None` : nouveau groupe.
+    current: Option<String>,
     form: Form,
     /// « Nom » prend le focus à la première image.
     focus: bool,
@@ -650,6 +685,7 @@ impl GroupName {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let current = (!req.group_id.is_empty()).then(|| name.clone());
         let view = cx.new(|cx| {
             let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
             let sub = cx.subscribe_in(&input, window, |v: &mut Self, _, e, window, cx| match e {
@@ -664,6 +700,7 @@ impl GroupName {
                 conn,
                 name: input,
                 req,
+                current,
                 form: Form::default(),
                 focus: true,
                 _sub: sub,
@@ -687,14 +724,14 @@ impl FormView for GroupName {
         if self.form.blocked() {
             return;
         }
-        let name = self.name.read(cx).value().trim().to_owned();
-        if name.is_empty() {
-            self.form.error = Some("Nom requis".into());
-            return cx.notify();
-        }
-        let req = v1::GroupUpdate {
-            name: Some(name),
-            ..self.req.clone()
+        let typed = self.name.read(cx).value().to_string();
+        let req = match named(&self.req, self.current.as_deref(), &typed) {
+            Ok(Some(req)) => req,
+            Ok(None) => return self.form.close(window, cx),
+            Err(error) => {
+                self.form.error = Some(error.into());
+                return cx.notify();
+            }
         };
         let conn = self.conn.clone();
         let sent = async move { conn.group_update(req).await.map_err(form::Refusal::from) };
@@ -729,6 +766,38 @@ impl Render for GroupName {
 mod tests {
     use super::*;
     use crate::sidebar::plan::fixture;
+
+    /// Groupe renommé à son nom (espaces autour compris) : rien d'envoyé ; vide : refusé ; nouveau
+    /// groupe : toujours envoyé.
+    #[test]
+    fn renaming_group_to_its_name_sends_nothing() {
+        let rename = v1::GroupUpdate {
+            group_id: "g".into(),
+            ..Default::default()
+        };
+        assert_eq!(named(&rename, Some("Travail"), " Travail "), Ok(None));
+        let sent = named(&rename, Some("Travail"), "Perso").unwrap().unwrap();
+        assert_eq!(
+            (sent.group_id.as_str(), sent.name.as_deref()),
+            ("g", Some("Perso"))
+        );
+        assert_eq!(named(&rename, Some("Travail"), "  "), Err("Nom requis"));
+        let new = v1::GroupUpdate::default();
+        assert!(named(&new, None, "Travail").unwrap().is_some());
+    }
+
+    /// Groupe déplacé sous son parent actuel : rien d'envoyé ; ailleurs, la racine comprise : la
+    /// mise à jour.
+    #[test]
+    fn moving_group_to_its_parent_sends_nothing() {
+        assert_eq!(group_move("g", "p", "p"), None);
+        assert_eq!(group_move("g", "", ""), None);
+        let update = group_move("g", "p", "").unwrap();
+        assert_eq!(
+            (update.group_id.as_str(), update.parent_group_id.as_deref()),
+            ("g", Some(""))
+        );
+    }
 
     /// Le parent actuel choisi : rien d'envoyé ; un autre : la mise à jour.
     #[test]
