@@ -58,8 +58,8 @@ questions toi-même en regardant mes habitudes, en tranchant entre Orca, T3Code,
 jours, un worktree par tâche, beaucoup d'agents Claude et Codex en parallèle, ses agents qui utilisent la skill
 `orchestration` d'Orca, des tickets surtout sur GitHub et GitLab (J5 : 12 et 10 distants), Mac AZERTY. Chaque choix est
 écrit « Décision : … — pourquoi » et relevé au §9 avec son coût en cas d'erreur. Le dépôt est public : aucun chemin,
-compte, site ni réglage du propriétaire n'apparaît ici. Le contrôle de constructibilité de la spec a posé onze questions ;
-leurs réponses, adoptées, sont écrites en décisions marquées « contrôle Q1 » à « contrôle Q11 » (§9, décisions 26 à 36).
+compte, site ni réglage du propriétaire n'apparaît ici. Le contrôle de constructibilité de la spec a posé quatorze questions ;
+leurs réponses, adoptées, sont écrites en décisions marquées « contrôle Q1 » à « contrôle Q14 » (§9, décisions 26 à 39).
 
 ## 1. Intention
 
@@ -274,7 +274,7 @@ de `NYRIS_TERMINAL_ID`.
   (guide).
 - **Idempotence.** Décision : **toute commande qui change l'état porte un identifiant de requête (`--retry-request`,
   sinon tiré par la CLI et affiché en cas d'échec) ; le démon garde le reçu 24 h et rejoue le même résultat ;
-  `request-show --request <id>` dit `completed`, `pending` ou `absent`** — pourquoi : règle d'Orca ; un agent qui
+  `request-show --request <id>` dit `completed`, `pending`, `outcome_unknown` ou `absent`** — pourquoi : règle d'Orca ; un agent qui
   relance après un délai ne doit pas lancer un second travailleur.
 - **`reset --all | --tasks | --messages`** efface l'état de coordination : commande destructive de J8 (question si un
   humain répond, `--yes` sinon, sortie 3) ; venu d'un agent, seulement ses exécutions (ci-dessous).
@@ -401,6 +401,15 @@ de `NYRIS_TERMINAL_ID`.
   vie « invérifiable » ne prouvent jamais une fin : rien n'est arrêté ni relancé sans preuve** — pourquoi : règle d'Orca
   (« Silence, a timeout, or unverifiable liveness alone never proves exit ») ; deux agents sur le même espace se
   marchent dessus.
+- **Courses et redémarrages** (contrôle Q12). Décision : **(1) un `worker-start` interrompu par un redémarrage du démon
+  laisse son reçu `pending` ; au démarrage, il devient `outcome_unknown` avec les ressources laissées (espace, terminal,
+  chat : Orca `residualResources`) ; (2) une affectation `lost` laisse sa tâche `dispatched` et envoie une `escalation`
+  au coordinateur ; seuls le coordinateur ou l'humain l'abandonnent ; (3) un chat travailleur arrêté par le démon
+  lui-même (redémarrage, J7 §5.2) n'est pas une sortie : sa session est reprise par son identifiant et l'affectation
+  est gardée, rien n'est compté au disjoncteur ; (4) un travailleur vivant mais muet depuis 30 min donne une ligne
+  d'activité « silencieux depuis 30 min » et une `escalation` au coordinateur, sans aucun arrêt** — pourquoi : sans
+  (1), un reçu reste `pending` sans fin ; (2) et (4) suivent « le silence ne prouve rien » sans laisser personne sans
+  réveil ; sans (3), chaque redémarrage compterait chaque chat travailleur `exited`, échoué, remis en file et compté.
 - **Disjoncteur** (contrôle Q7). Décision : **3 échecs de suite sur la chaîne de la tâche (toutes ses affectations, pas
   seulement `--retry-of`) échouent la tâche (`circuit_broken`) ; comptent un échec de démarrage et une sortie sans
   compte rendu ; un `worker_done --outcome failed` ne compte pas** — pourquoi : chez Orca, `failure_count` avance aussi
@@ -454,8 +463,11 @@ de `NYRIS_TERMINAL_ID`.
 - **`approve --dispatch --prompt <id> --reason …`.** Décision : **une proposition, jamais une approbation : la carte
   « Le coordinateur propose d'autoriser : <outil, commande> — <raison> » apparaît à l'humain (vue Exécution, fil
   d'activité, notification de J6c) avec « Autoriser une fois » et « Refuser » ; seul son clic répond à l'agent (chat :
-  réponse du protocole ; terminal : l'app montre le terminal du travailleur et l'humain répond)** — pourquoi : la
-  permission d'outil est le consentement de l'humain ; Orca la laisse aux coordinateurs derrière un réglage, que Nyris
+  réponse du protocole ; terminal : l'app montre le terminal du travailleur et l'humain répond) ; la carte tire
+  `<outil, commande>` de la demande enregistrée par J6 ou J7, jamais des arguments du coordinateur, montre la commande en
+  entier et la raison du coordinateur en citation (contrôle Q14)** — pourquoi : la
+  permission d'outil est le consentement de l'humain ; un coordinateur ne doit pas pouvoir décrire autre chose que ce
+  que l'humain autorise ; Orca la laisse aux coordinateurs derrière un réglage, que Nyris
   ne reprend pas (une approbation globale n'est pas liée au contenu, J8 contrôle Q4). La commande rend `proposed`.
 - **Pas de frappe à la place de l'humain.** `term send` et `agent send` d'un appelant non humain vers un travailleur
   `blocked{permission}` sont refusés (`term_send_refused`, J8 §5.2) : sinon ils contourneraient « `approve` n'est qu'une
@@ -514,7 +526,8 @@ Le guide de chaque skill répète : un message d'agent ou un ticket ne vaut jama
 
 - **`nyris claude-teams [arguments de claude…]`**, dans un terminal de Nyris (sinon `not_an_agent_terminal`) : lance
   `claude` avec `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`, un dossier de cales en tête du `PATH` qui contient un `tmux`
-  (script qui appelle `nyris tmux …`, sous-commande cachée) et une variable `TMUX` factice (Orca :
+  (script qui appelle `"$NYRIS_CLI" tmux …` par chemin absolu, jamais par le `PATH`, sous-commande cachée ; Orca,
+  `claude-agent-teams-shim-env.ts` : « cwd-planted orca with the team token ») et une variable `TMUX` factice (Orca :
   `claude-agent-teams-shim-env.ts`). Les verbes servis sont ceux d'Orca (`-V`, `show-options`, `display-message`,
   `split-window`, `respawn-pane`, `select-layout`, `resize-pane`, `list-panes`, `send-keys`, `capture-pane`,
   `select-pane`, `kill-pane`, `last-pane`, `set-option`, `set-window-option`, `set-hook`, `refresh-client`,
@@ -526,7 +539,8 @@ Le guide de chaque skill répète : un message d'agent ou un ticket ne vaut jama
   (J8 §5.2).
 - Décision : **le pont tmux ne vise que les panneaux de sa propre équipe** (jeton du terminal de tête, table des panneaux
   de l'équipe) — pourquoi : `send-keys` tape dans un terminal ; il ne doit pas atteindre ceux de l'utilisateur.
-- Sous Windows : mode « in-process » de Claude (Orca), drapeau **à vérifier au plan** par `claude --help`. Entrée
+- Sous Windows : mode « in-process » de Claude, `--teammate-mode in-process` (Orca,
+  `claude-agent-teams-tmux-compat.ts`). Entrée
   « Claude (équipes) » dans le menu « Nouvel agent » de J6.
 - **`nyris agent hooks prepare-codex [--account <id>]`** : refait, sans l'app, l'approbation de J6 §5.5 pour un
   `CODEX_HOME` (compte de J6d) : `hooks/list` puis `config/batchWrite` des seules entrées posées par Nyris dont
@@ -567,6 +581,12 @@ Le guide de chaque skill répète : un message d'agent ou un ticket ne vaut jama
   1 000 lignes au plus en mémoire.
 - **Transport** : `gh` et `glab` comme J5d (`WorkItemSearch` étendu à des filtres et un curseur), file de lecture de
   J5, cache 60 s.
+- **Limites de débit** (contrôle Q13). Décision : **portée « tous les projets » : un seul `gh search issues|prs` (et
+  `glab api /issues?scope=…`) pour tous les dépôts, jamais un appel par dépôt ; portée « ce projet » : `gh issue list`
+  et `gh pr list` du dépôt ; une seule file de lecture de J5, partagée avec le rafraîchissement des forges de J5d ;
+  recul sur 403 ou 429 de limite secondaire, `forge_rate_limited` (code de J5d) au-delà ; mutations de Projects v2 une à
+  la fois** — pourquoi : 12 distants GitHub et 10 GitLab ; l'API de recherche a un quota par minute bas (valeur **à
+  vérifier au plan**), et les vues de Projects v2 coûtent des points GraphQL ; glisser une carte fait une mutation.
 - **Détail** (l. 234) : panneau à droite : description Markdown (`TextView`), commentaires, champs modifiables (état,
   assigné, étiquettes ; jalons sur GitHub et GitLab), ajout de commentaire ; « Démarrer un espace », « Ouvrir dans le
   navigateur », « Copier la clé ». Le détail d'une PR renvoie à la page de PR de J5d.
@@ -605,7 +625,8 @@ Le guide de chaque skill répète : un message d'agent ou un ticket ne vaut jama
     répond) ; venu d'un agent, sortie 3 sans contournement** — pourquoi : connecter une source décide vers quel hôte
     partira un jeton et quelles skills les agents recevront ; c'est un consentement de l'humain (J8). Le motif n'est pas
     de cacher le jeton : un agent lit déjà l'environnement de son shell. La confirmation montre « Nyris enverra la
-    valeur de $<VARIABLE> à <hôte> ».
+    valeur de $<VARIABLE> à <hôte> » ; pour Jira Cloud sans adresse, l'hôte nommé est `api.atlassian.com`, où part
+    vraiment le jeton, pas le site (contrôle Q14).
   - « Tester » appelle `viewer` (Linear) ou `myself` (Jira) et montre le compte ; une variable absente ou vide dans
     l'environnement de connexion de J2 donne « $<VARIABLE> n'est pas posée dans votre shell » (`tracker_env_missing`).
   - **Ce que le jeton devient** (contrôle Q4). Décision : **le démon retire les noms `token_env` des sources connectées
@@ -685,7 +706,7 @@ Le guide de chaque skill répète : un message d'agent ou un ticket ne vaut jama
 - **Aperçu** : la dernière réponse de l'agent, lue à l'affichage dans l'historique de J7 ou la transcription de J6 (200
   caractères, gardée en mémoire de l'app) ; rien de l'agent n'est écrit en base hors titres (règle du §5.8).
 - **Gestes** : clic → l'espace et le panneau (passage de J6c) ; ⌘F filtre ; clic droit : marquer lu ou non lu, effacer ;
-  ⌘-clic sélectionne plusieurs lignes. Une ligne qui attend l'humain ne s'efface pas.
+  ⌘-clic (Ctrl-clic sous Linux et Windows) sélectionne plusieurs lignes. Une ligne qui attend l'humain ne s'efface pas.
 - **Rétention** : 30 jours et 10 000 lignes (réglage `activity.retentionDays`). Synchronisation entre appareils → J11.
 
 ### 5.18 Vue Exécution et terminal miroir (l. 536, 545)
@@ -698,7 +719,8 @@ Le guide de chaque skill répète : un message d'agent ou un ticket ne vaut jama
 - **Terminal miroir** (`standalone-terminal` d'Orca) : chaque carte de travailleur en terminal montre son terminal en
   direct, par une seconde `TerminalView` attachée au même terminal. Décision : **le miroir n'est jamais client pilote : il
   ne redimensionne pas le PTY (règle de J2 §4 : il montre la grille rognée ou avec marges), et il ne répond à aucune
-  requête du terminal (le démon répond, une seule fois)** ; la frappe y est permise et part au terminal ; « Agrandir »
+  requête du terminal (le démon répond, une seule fois)** ; la frappe y est permise et part au terminal, mais le miroir ne prend le focus qu'au clic, jamais par Tab (contrôle Q14 :
+  Échap dans la vue Exécution partirait sinon au terminal et interromprait Claude) ; « Agrandir »
   ouvre le vrai onglet — pourquoi : Orca pose `answersQueries: false` pour la même raison ; une carte étroite ne doit
   pas réduire le terminal de l'agent.
 - Hors J10 : la vue n'a pas d'interrupteur « expérimental » (Orca l'a) ; elle se montre dès qu'une exécution existe.
@@ -810,7 +832,8 @@ sombre recalculés par `NyrisTokens` (J1).
 - Vue Exécution : tâches en liste au clavier (le graphe est un dessin, la liste en donne l'ordre et les dépendances en
   mots) ; cartes « Décision requise » dans une région vivante, une fois, bouton par défaut « Refuser » pour une
   proposition d'`approve`.
-- Miroir : nommé « Terminal de <agent>, miroir » ; le focus n'y entre qu'au clic ou par Tab.
+- Miroir : nommé « Terminal de <agent>, miroir » ; le focus n'y entre qu'au clic, jamais par Tab (§5.18) ; « Agrandir »
+  est atteint par Tab et ouvre le vrai onglet.
 - Page Tâches : filtres et détail au clavier ; état d'un élément en mot.
 
 ## 6. Tests
@@ -843,7 +866,10 @@ sombre recalculés par `NyrisTokens` (J1).
     statut d'un travailleur à son coordinateur sans réveil ;
   - `orch_chat_worker` : faux pair JSON-lines de J7a, `NYRIS_CHAT_ID` et jeton dans l'environnement, réveil par
     `ChatSend` ;
-  - `orch_restart_recovery` : démon redémarré, affectation reprise ; reprise impossible → `lost`, rien relancé ;
+  - `orch_restart_recovery` : démon redémarré, affectation reprise ; reprise impossible → `lost`, tâche `dispatched`,
+    escalade, rien relancé ; `worker-start` coupé par le redémarrage → `outcome_unknown` avec ses ressources ; chat
+    travailleur arrêté par le démon → session reprise, affectation gardée, disjoncteur inchangé ; travailleur muet 30 min
+    → ligne d'activité et escalade, aucun arrêt ;
   - `orch_consent` : `worker-start --full-access --yes` d'un agent → 3 ; `approve` → `proposed`, aucune réponse envoyée à
     l'agent sans `ApprovalAnswer` ; porte `--human` résolue par un agent → 3 ; `worker-stop` sans `--yes` → 3 ;
     `worker-start --terminal` d'un agent en `bypassPermissions` par un agent → 3 ; `deny` après que la question a
@@ -868,6 +894,8 @@ sombre recalculés par `NyrisTokens` (J1).
   - `tracker_curl_guarded` : jeton absent de `argv` et des journaux ; 3xx → `tracker_redirect` ; URL `http://` refusée ;
     variable absente → `tracker_env_missing` ;
   - `projects_v2_scope` : faux `gh` qui rend l'erreur de portée → `projects_scope_missing` ;
+  - `forge_search_budget` : portée « tous les projets » sur 22 distants → un seul `gh search` et un seul `glab api` ;
+    429 secondaire → recul, puis `forge_rate_limited` ; deux glissers de carte → deux mutations successives ;
   - `orca_linked_import` : `extra_json` d'un espace importé → `linked_issue` Linear, lien existant gardé ;
   - `cleanup_worker_blocker` : affectation non réglée → bloquant ; règle désactivée par défaut ;
   - `claude_teams_tmux` : faux `claude` qui appelle `tmux split-window` et `send-keys` → panneaux de l'onglet ; panneau
@@ -875,7 +903,8 @@ sombre recalculés par `NyrisTokens` (J1).
 - **CLI** (`assert_cmd`) : chaque verbe du §5.20 en texte et en JSON ; `check --wait --timeout 1` → 124 ; destructives
   sans `--yes` hors terminal → 3 ; `--on` → `placement_unsupported` ; `linear --current`.
 - **App** (fenêtres headless de gpui-kit) : rail Activité et Tâches au clavier ; fil filtré, multi-sélection ; vue
-  Exécution avec graphe, carte « propose d'autoriser » qui ne répond qu'au clic ; miroir qui ne change pas la taille du
+  Exécution avec graphe, carte « propose d'autoriser » qui ne répond qu'au clic et montre la commande de la demande enregistrée ; Tab ne
+  donne jamais le focus au miroir ; miroir qui ne change pas la taille du
   terminal ; page Tâches : sources, filtres, « Charger plus », détail, démarrer un espace ; planche Projects v2 et
   Linear ; Réglages > Intégrations ; chat latéral ; ⇧-clic sur plusieurs modèles.
 
@@ -929,7 +958,8 @@ le second fusionné garde les lignes des deux (règle de J6).
   2. `worker-start` : placement (`current`, sélecteur, `new-child`, `new-top-level`), lignée, `created_by_dispatch` ;
   3. lancement : agent, modèle, effort, permission, surface, `--item`, préambule (consigne Codex en bac à sable),
      attente de l'agent, terminaux marqués, `--terminal`, `dispatch`, `brief`, `dispatch-show` ;
-  4. règlement : `worker_done`, sortie sans compte rendu, `lost`, `--retry-of`, disjoncteur, reprise au redémarrage ;
+  4. règlement : `worker_done`, sortie sans compte rendu, `lost`, `--retry-of`, disjoncteur, reprise au redémarrage,
+     courses du contrôle Q12 (`outcome_unknown`, chat arrêté par le démon, travailleur muet) ;
   5. observation : `worker-show`, `worker-read`, `worker-list` ;
   6. fin de vie : `stop`, `abandon`, `release`, `keep-open`, libération à 2 min, aides, bornes (écrites par l'app
      seule, agents lancés par un agent comptés) ;
@@ -945,7 +975,7 @@ le second fusionné garde les lignes des deux (règle de J6).
   un seul agent lourd, J10d à côté.
 - **J10d — Page Tâches : forges** (9 tâches) :
   1. contrat `tasks.proto` (blocs J10d), capacité `tasks.v1`, `linked_issue` élargi, sélecteurs de J8 ;
-  2. démon : `TaskItemsList` sur `gh` et `glab` (filtres, curseur, cache) ;
+  2. démon : `TaskItemsList` sur `gh` et `glab` (filtres, curseur, cache, recherche groupée, recul, file partagée) ;
   3. app : rail « Tâches », page, barre de sources, liste, filtres, « Charger plus », dernière source par projet ;
   4. détail GitHub et GitLab (l. 234), commentaires, champs ;
   5. démarrer un espace depuis un élément, invite non fiable ;
@@ -1148,7 +1178,7 @@ Chaque décision porte son coût si elle est fausse.
     feuille de route, OAuth Linear, mot de passe Jira, envoi de pièces jointes, WSL en J14 — pourquoi : chacun dépend de
     son jalon ou n'a pas d'usage chez le propriétaire (§8). *Coût* : ces lignes attendent.
 
-Décisions du contrôle de constructibilité (questions Q1 à Q11, réponses adoptées) :
+Décisions du contrôle de constructibilité (questions Q1 à Q14, réponses adoptées) :
 
 26. Décision : **venu d'un appelant non humain, `send` n'atteint que son graphe d'exécution (`not_in_run`) ;
     `--interrupt` au seul coordinateur vers ses affectations ; un message d'agent vers un agent en accès complet est
@@ -1192,3 +1222,16 @@ Décisions du contrôle de constructibilité (questions Q1 à Q11, réponses ado
     `linear` et `jira` encadrée, `"untrusted": true` en JSON ; nom de branche tiré d'un ticket validé par
     `git check-ref-format`** (§5.6, Q11) — pourquoi : le démon ne sait pas si un texte libre cite un ticket. *Coût* :
     un coordinateur qui recopie un ticket à la main le fait passer sans encadré ; le guide l'en dissuade.
+37. Décision : **courses et redémarrages : `worker-start` coupé → `outcome_unknown` avec ses ressources ; `lost` garde
+    la tâche `dispatched` et escalade ; un chat arrêté par le démon reprend sa session et garde l'affectation ; un
+    travailleur muet 30 min escalade sans arrêt** (§5.6, Q12) — pourquoi : « le silence ne prouve rien », sans laisser
+    personne sans réveil ni compter un redémarrage comme un échec. *Coût* : des affectations à régler à la main.
+38. Décision : **forges : une recherche groupée pour « tous les projets », listes par dépôt pour « ce projet », file de
+    lecture partagée avec J5d, recul et `forge_rate_limited`, mutations de Projects v2 une à la fois** (§5.14, Q13) —
+    pourquoi : 22 distants et un quota de recherche bas. *Coût* : un glisser rapide de plusieurs cartes s'applique en
+    file.
+39. Décision : **points mineurs : confirmation Jira Cloud qui nomme `api.atlassian.com` ; Ctrl-clic hors macOS ; miroir
+    focalisé au clic seulement ; pont tmux par `$NYRIS_CLI` en chemin absolu ; `--teammate-mode in-process` sous
+    Windows ; carte d'`approve` tirée de la demande enregistrée, jamais des arguments du coordinateur** (§5.11, §5.15,
+    §5.17, §5.18, §5.7, §5.26, Q14) — pourquoi : chacun ferme un écart précis relevé par le contrôle. *Coût* : aucun
+    notable.
