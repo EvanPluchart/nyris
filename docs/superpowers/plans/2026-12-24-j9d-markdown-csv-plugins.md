@@ -453,8 +453,9 @@ mod.rs,commands.rs,menus.rs}` ; Test : `#[cfg(test)]` de `settings_window/editor
     l. 517 `[~]` (« thèmes d'icônes, associations, modèles ; éditeurs personnalisés et grammaires neuves → J12 ») ;
   - reports écrits sur leur ligne, sans coche : l. 516 (« → J12 : vue web, noyaux ») ; l. 520 (« → J14 ») ; l. 521
     (« → J12 ») ; l. 526 (« → J12 et J11 ») ; l. 527, 528, 529, 530 (« → J12 »).
-  - Contrôle : `grep -nE "^\s*- \[ \]" docs/features.md | awk -F: '$1>=501 && $1<=530'` → chaque ligne restante porte
-    son jalon ; aucune ligne 501–530 sans tâche (table de J9a).
+  - Contrôle : chaque ligne de la table de J9a est retrouvée **par son texte** (les numéros 501–530 sont ceux de
+    `j3-projets` au lancement de J9 et peuvent avoir glissé si un plan J4 à J8 a inséré des lignes) ; chaque ligne
+    encore non cochée porte son jalon ; aucune ligne sans tâche.
 - [ ] **Step 4 :** suite complète une fois : build, `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3
   --workspace -- --test-threads=3`, clippy, fmt (porte Windows si le démon a changé) → verts.
 - [ ] **Step 5 :** commit « J9d : accessibilité, bout en bout, notices, features.md ».
