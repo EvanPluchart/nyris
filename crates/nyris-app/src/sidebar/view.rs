@@ -887,7 +887,7 @@ impl SidebarView {
                     .gap_1p5()
                     .text_xs()
                     .text_color(muted)
-                    .child(div().min_w_0().truncate().child(line2(ws, p.snap, p.state)))
+                    .child(div().min_w_0().truncate().child(line2(ws, p.state)))
                     .children(chip(ws, p.snap, p.state).map(|text| {
                         let (sel, fold) = (format!("card-chip-ws:{}", ws.id), fold_key(&ws.id));
                         let action = if folded == Some(true) {
@@ -1386,7 +1386,7 @@ fn card_label(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> String {
 }
 
 /// Ligne 2 d'une carte v2 : lieu, note, statut (chacun masquable) ; les enfants : `chip`.
-fn line2(ws: &v1::Workspace, _snap: &v1::ProjectSnapshot, state: &SidebarState) -> String {
+fn line2(ws: &v1::Workspace, state: &SidebarState) -> String {
     if ws.gone_at.is_some() {
         return "Dossier introuvable".into();
     }
@@ -1661,9 +1661,9 @@ mod tests {
         let snap = fixture();
         let state = SidebarDoc::default().resolve();
         let ws = |id: &str| snap.workspaces.iter().find(|w| w.id == id).unwrap();
-        assert_eq!(line2(ws("gone"), &snap, &state), "Dossier introuvable");
-        assert_eq!(line2(ws("w2"), &snap, &state), "w2 · En revue");
-        assert_eq!(line2(ws("w10"), &snap, &state), "HEAD détachée");
+        assert_eq!(line2(ws("gone"), &state), "Dossier introuvable");
+        assert_eq!(line2(ws("w2"), &state), "w2 · En revue");
+        assert_eq!(line2(ws("w10"), &state), "HEAD détachée");
         assert_eq!(compact_tip(ws("gone"), &state), "Dossier introuvable\ngone");
         assert_eq!(compact_tip(ws("w2"), &state), "w2\nEn revue");
     }
@@ -1692,7 +1692,7 @@ mod tests {
             }
         }
         let ws = |id: &str| snap.workspaces.iter().find(|w| w.id == id).unwrap();
-        assert_eq!(line2(ws("api"), &snap, &state), "api");
+        assert_eq!(line2(ws("api"), &state), "api");
         assert_eq!(chip(ws("api"), &snap, &state).as_deref(), Some("1 enfant"));
         assert_eq!(chip(ws("Zeta"), &snap, &state), None);
         link(
@@ -2342,7 +2342,7 @@ mod tests {
             s.model.read_with(s.cx, |m, _| {
                 let snap = m.snapshot().unwrap();
                 let ws = snap.workspaces.iter().find(|w| w.id == "w2").unwrap();
-                line2(ws, snap, &m.state())
+                line2(ws, &m.state())
             })
         };
         assert_eq!(line(&mut s), "w2 · En revue");
