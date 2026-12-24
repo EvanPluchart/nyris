@@ -523,6 +523,14 @@ impl SidebarView {
         cx.notify();
     }
 
+    /// Clic droit sur la ligne `key` : son menu, qui garde le focus. Sans `prevent_default`, la
+    /// liste (focalisable, parente de la ligne) le reprendrait sur le même clic, et Échap ou ↑/↓
+    /// n'atteindraient pas le menu.
+    fn menu_on_right_click(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        window.prevent_default();
+        self.open_menu(key, window, cx);
+    }
+
     /// Ferme le menu ; la liste reprend le focus s'il était dans le menu (Échap, entrée choisie),
     /// pas après un clic ailleurs.
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1190,7 +1198,7 @@ impl SidebarView {
                             h.on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |v, _, window, cx| {
-                                    v.open_menu(menu_key.clone(), window, cx)
+                                    v.menu_on_right_click(menu_key.clone(), window, cx)
                                 }),
                             )
                         },
@@ -1314,7 +1322,7 @@ impl SidebarView {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |v, _, window, cx| {
-                            v.open_menu(menu_key.clone(), window, cx)
+                            v.menu_on_right_click(menu_key.clone(), window, cx)
                         }),
                     )
             }
@@ -1479,7 +1487,7 @@ impl SidebarView {
             })
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |v, _, window, cx| v.open_menu(key.clone(), window, cx)),
+                cx.listener(move |v, _, window, cx| v.menu_on_right_click(key.clone(), window, cx)),
             )
             .into_any_element()
     }
@@ -3063,6 +3071,35 @@ mod tests {
         right_click(&mut s, "ws:gone");
         assert!(items(&mut s).unwrap().contains(&MenuItem::Forget));
         assert_eq!(s.selected().as_deref(), Some("ws:gone"));
+    }
+
+    /// Clic droit (carte, en-tête de projet, de groupe) : le menu prend le focus, Échap et ↑/↓ y
+    /// vont ; fermé par Échap ou par une entrée, le focus revient à la liste, sur la ligne.
+    #[gpui::test]
+    fn right_click_menu_takes_and_returns_focus(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.update(|window, _| window.activate_window());
+        for key in ["ws:feat-a", "project:p-orca", "group:g-work"] {
+            right_click(&mut s, key);
+            assert_eq!(menu_at(&mut s), Some(0), "{key} : menu focalisé");
+            s.keys("down");
+            assert_eq!(menu_at(&mut s), Some(1), "{key} : ↓ au menu");
+            s.keys("escape");
+            assert!(s.cx.debug_bounds("sidebar-menu").is_none(), "{key} : fermé");
+            assert!(list_focused(&mut s), "{key} : focus rendu");
+            assert_eq!(s.selected().as_deref(), Some(key));
+        }
+        let sent = Rc::new(RefCell::new(0));
+        let seen = sent.clone();
+        s.cx.update(|_, cx| {
+            cx.on_action(move |_: &crate::commands::TogglePinWorkspace, _| *seen.borrow_mut() += 1);
+        });
+        right_click(&mut s, "ws:feat-a");
+        s.keys("down enter");
+        assert_eq!(*sent.borrow(), 1, "entrée lancée");
+        assert!(s.cx.debug_bounds("sidebar-menu").is_none());
+        assert!(list_focused(&mut s), "focus rendu après l'entrée");
+        assert_eq!(s.selected().as_deref(), Some("ws:feat-a"));
     }
 
     /// Clic droit sur un en-tête de groupe peint : le menu du groupe, entrées dans l'ordre ;
