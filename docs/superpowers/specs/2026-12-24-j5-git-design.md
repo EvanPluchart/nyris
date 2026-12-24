@@ -423,7 +423,7 @@ porter chacun une migration, sinon l'ordre d'application dépend de l'ordre des 
 | Table | Colonnes |
 |---|---|
 | `review_cache` | `provider`, `host`, `repo`, `number`, `head_branch`, `head_sha`, `summary_json`, `etag?`, `fetched_at`, PK (`provider`, `host`, `repo`, `number`) |
-| `workspaces` | `+ linked_review TEXT` (`github:<n>` / `gitlab:<iid>`, autorité sur la recherche par branche, comme Orca), `+ linked_issue TEXT` |
+| `workspaces` | `+ linked_review TEXT` (`github:<n>` / `gitlab:<iid>`, autorité sur la recherche par branche, comme Orca), `+ linked_issue TEXT` (`github:<n>`, `gitlab:<iid>` ; `linear:<espace>/<CLÉ-n>` et `jira:<site>/<CLÉ-n>` acceptés dès J5d, posés et lus par J10, sautés par l'actualisation des forges) |
 
 Les liens d'Orca importés en J3 (`linkedIssue`, `linkedGitLabIssue`, `linkedPR` gardés dans `extra_json`) sont
 recopiés dans ces colonnes au premier démarrage J5d, par le démon et non en SQL : la promesse de J3 §5.2 (« repris sans

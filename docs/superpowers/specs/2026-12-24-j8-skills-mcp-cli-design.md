@@ -258,7 +258,7 @@ Décision : **relais `AppCommand`** ; `nyris term new` garde son chemin de J2a (
   §5.3 et J7 §5.2 vise les variables qui désignent un terminal (hooks), et `NYRIS_CLI` n'en désigne aucun. La commande
   « Installer `nyris` dans le PATH » → J14.
 - **Commandes destructives** (`workspace rm`, `workspace cleanup run`, `project rm`, `skills rm`, `mcp rm`,
-  `plugin uninstall`, `tab close`, `account rm`, `ports kill`, `agent launch --full-access`). Décision : **une question
+  `plugin uninstall`, `tab close`, `account rm`, `ports kill`). Décision : **une question
   si un humain répond (règle ci-dessous) ; sinon `--yes` est exigé et son absence sort avec 3**
   (`confirmation_required`) — pourquoi : un agent qui appelle `nyris` doit écrire son `--yes` ; c'est le geste de
   `claude plugin install -y` (« required when stdin or stdout is not a TTY », `--help`). `project rm`, déjà livré sans
@@ -278,6 +278,14 @@ Décision : **relais `AppCommand`** ; `nyris term new` garde son chemin de J2a (
   pas posés, et J6 ne voit aucun agent actif dans le terminal `NYRIS_TERMINAL_ID` (`AgentStatesGet`) ; sinon sortie
   3** — pourquoi : un humain ne tape pas de commande dans un terminal occupé par un agent ; le test ne coûte qu'une
   requête déjà servie.
+- **Accès complet** (`agent launch --full-access`, et tout lancement qui lève les permissions d'un agent :
+  `bypassPermissions`, `--dangerously-bypass-approvals-and-sandbox`). Décision : **seul un humain l'accorde : la
+  commande n'aboutit que si le test ci-dessus dit qu'un humain répond (stdin et stdout terminaux, sans `--json`, sans
+  `CLAUDECODE` ni `CODEX_SANDBOX*`, aucun agent actif vu par J6 dans le terminal `NYRIS_TERMINAL_ID`) et qu'il répond
+  oui à la question ; sinon sortie 3 et `confirmation_required` ; `--yes` n'accorde jamais l'accès complet, et
+  `--approve` non plus** — pourquoi : un agent sous injection qui écrit `--yes` lancerait un autre agent sans garde,
+  ce qui n'est pas une suppression qu'on peut regretter, mais une sortie du bac à sable ; J6 décision 10 veut que
+  l'accès complet soit un choix de l'utilisateur. J10 applique la même règle à ses travailleurs (spec J10 §5.7).
 - **Sortie lisible.** Couleurs seulement sur un terminal, jamais avec `NO_COLOR` ; texte de l'appelant échappé
   (`printable`, déjà là) ; dates locales.
 - **`nyris open`** : lance l'app (`NYRIS_APP_BIN`, sinon `nyris-app` à côté de `nyris`, comme `daemon_binary` ; sous
@@ -295,8 +303,10 @@ Décision : **relais `AppCommand`** ; `nyris term new` garde son chemin de J2a (
 ### 5.3 Sélecteurs d'espace (l. 495)
 
 Formes d'Orca (`workspace-selector.ts`) : `id:<uuid>`, `name:<nom affiché>`, `branch:<branche>`, `path:<chemin>`,
-`pr:<n>` et `issue:<n>` (au lieu de l'`issue:` seul d'Orca : J5d range `linked_review` et `linked_issue` à part),
-`active` (alias `current`). Une valeur nue est essayée comme `id`, puis `name`, puis `branch`.
+`pr:<n>` et `issue:<réf>` (au lieu de l'`issue:` seul d'Orca : J5d range `linked_review` et `linked_issue` à part),
+`active` (alias `current`). `issue:` prend un numéro (`issue:412`, GitHub ou GitLab), une clé de Linear ou de Jira
+(`issue:ABC-123`, à partir de J10) ou l'URL d'une issue ; il est comparé à `linked_issue` (`github:<n>`, `gitlab:<n>`,
+`linear:<espace>/<CLÉ-n>`, `jira:<site>/<CLÉ-n>`), une clé présente sous deux sources donnant `selector_ambiguous`. Une valeur nue est essayée comme `id`, puis `name`, puis `branch`.
 
 - **`active`** : l'espace de l'appelant. Décision : **`NYRIS_WORKSPACE_ID` d'abord, puis le dossier courant** —
   pourquoi : J6a pose la variable dans chaque terminal ; J7 la retire des chats (J7 §5.2), où le dossier courant est
@@ -362,7 +372,8 @@ Précisions :
   `{"exit_code": n}`, jamais le code du processus** — pourquoi : un 3 ou un 124 de l'enfant se confondrait avec ceux
   de Nyris.
 - **`agent launch`** : `--agent`, `--prompt`, `--model`, `--effort`, `--surface terminal|chat`, `--focus`, comme Orca ;
-  permission et accès complet suivent J6 décision 10 (`--full-access` exige `--yes`).
+  permission et accès complet suivent J6 décision 10 ; `--full-access` exige qu'un humain réponde (§5.2), `--yes` n'y
+  suffit jamais.
 - **`agent send`** passe par `AgentSend` de J6e (attente du repos, livraison suivie) ou `ChatSend` de J7a ; `--untrusted`
   pose l'en-tête « Contenu non fiable » de J5. **`agent wait`** attend la fin du tour qui a pris le message, sur les
   événements `AgentChanged` (abonnement avant la lecture d'état, comme `status`), et rend `done`, `blocked` ou délai.
@@ -373,8 +384,9 @@ Précisions :
   J5 §5.8 (« les réponses d'un agent passent par la CLI ») : la réponse s'affiche sous la note avec son auteur
   (« Claude · terminal 2 », tiré de `NYRIS_TERMINAL_ID` et de l'état d'agent de J6) ; `note list --json` utilise le
   format de J5 (`File:`, `Line:`), dont la fonction vit déjà dans `nyris-runtime`.
-- **`reference find`** (Orca : « Reads stored references only ») cherche les espaces dont `linked_review`,
-  `linked_issue` ou un lien de « Détails » pointe sur l'URL, le `#n` ou le `!n` donnés ; il ne lit que la base.
+- **`reference find <url|#n|!n|CLÉ-n>`** (Orca : « Reads stored references only ») cherche les espaces dont `linked_review`,
+  `linked_issue` ou un lien de « Détails » pointe sur l'URL (GitHub, GitLab, puis Linear et Jira à partir de J10), le
+  `#n`, le `!n` ou la clé `ABC-123` donnés ; il ne lit que la base.
 - **`search`** : balayage de J7f, résultats au fil de l'eau, une ligne JSON par résultat. `--index-status` d'Orca est
   gardé pour la parité et répond `{"index": "none"}` : il n'y a pas d'index (J7 décision 5).
 
@@ -812,10 +824,11 @@ les thèmes de plugin passent par le même calcul.
 ## 6. Tests
 
 - **Fonctions pures** (`nyris-runtime`) :
-  - sélecteurs : chaque forme, valeur nue, `active` par variable puis par dossier, espace le plus profond, ambiguïté ;
+  - sélecteurs : chaque forme (`issue:412`, `issue:ABC-123`, URL d'issue), valeur nue, `active` par variable puis par dossier, espace le plus profond, ambiguïté ;
   - codes de sortie : usage 2 (texte même avec `--json`), approbation ou confirmation 3, 124 seulement pour le
     `--timeout` d'un `wait`, délai interne 1 et `daemon_timeout` ; `PermissionDenied` sur le socket ou le jeton →
     `daemon_access_denied` ; `nyris hook` toujours 0 (test de J6a gardé) ;
+  - accès complet : `agent launch --full-access` avec `--yes` mais sans humain qui répond → 3, jamais accordé ;
   - humain ou agent : stdin et stdout terminaux, `--json`, `CLAUDECODE`, `CODEX_SANDBOX*`, agent actif dans le
     terminal → la question n'est posée que dans le premier cas ;
   - `agent-context` : goldens de l'arbre clap ; guide `nyris-cli` : tous les fichiers présents lus, chaque commande
@@ -868,7 +881,8 @@ les thèmes de plugin passent par le même calcul.
   - `plugin_catalog_git` : catalogue local (ajouté comme local, `protocol.file.allow`), rafraîchissement, installation par catalogue ; `sha` différent de `HEAD`
     → `catalog_failed`.
 - **CLI** (`assert_cmd`, comme `tests/{cli,term,project}.rs`) : chaque commande du §5.5 en texte et en JSON sur un
-  démon de test ; destructive sans `--yes` hors terminal → 3 ; `term wait --for exit` sort avec 0 et `exit_code` ;
+  démon de test ; destructive sans `--yes` hors terminal → 3 ; `agent launch --full-access --yes` hors terminal, avec
+  `CLAUDECODE` posé ou depuis un terminal où J6 voit un agent → 3, aucun agent lancé ; `term wait --for exit` sort avec 0 et `exit_code` ;
   `term send <id> -- --json` envoie le texte ; `note reply` visible dans `note list --json`.
 - **App** (fenêtres headless de gpui-kit) : rail au clavier, page Skills filtrée, dialogue d'installation avec plan,
   dialogue de permissions, thème de plugin appliqué, `AppCommand` qui ouvre un diff sans voler le focus, `--focus`
@@ -1097,9 +1111,10 @@ Chaque décision porte son coût si elle est fausse.
    pourquoi : le guide suit la CLI installée (Orca) ; chaque plan se livre seul (contrôle Q14). *Coût* : une commande de
    plus par session d'agent, deux pour une commande de skills, MCP ou plugin.
 3. Décision : **un nom par objet (`workspace`, `term`), alias d'Orca (`worktree`, `terminal`), sélecteurs d'Orca avec
-   `pr:` et `issue:` séparés ; `active` = `NYRIS_WORKSPACE_ID` puis dossier courant** — pourquoi : un mot de
+   `pr:` et `issue:` séparés, `issue:` prenant un numéro, une clé `ABC-123` ou une URL ; `active` = `NYRIS_WORKSPACE_ID`
+   puis dossier courant** — pourquoi : un mot de
    l'interface, la mémoire d'Orca gardée ; J6a pose la variable, J7 la retire des chats. *Coût* : deux noms pour une
-   même commande dans l'aide.
+   même commande dans l'aide ; une clé de Linear ou de Jira ne trouve rien avant J10.
 4. Décision : **`--json` global sans enveloppe, champs seulement ajoutés ; erreurs JSON sur stderr (clap en texte) ;
    codes 0, 1, 2, 3 (toute approbation), 124 (seulement `--timeout` d'un `wait`) ; délai interne 1 et
    `daemon_timeout` ; `term wait --for exit` sort avec 0 et `exit_code`** — pourquoi : sorties de J2a à J5 inchangées ;
@@ -1111,6 +1126,11 @@ Chaque décision porte son coût si elle est fausse.
    — pourquoi : le oui est lié au contenu exact, comme `claude plugin install --accept-command` et `--approve` d'Orca ;
    un PTY d'agent n'est pas un humain (contrôles Q4, Q5). *Coût* : deux appels pour un agent qui installe ; `project rm`
    gagne une question.
+5 bis. Décision : **accès complet (`agent launch --full-access`) seulement quand un humain répond, au même test ;
+   `--yes` et `--approve` ne l'accordent jamais (sortie 3, `confirmation_required`)** — pourquoi : lever les
+   permissions d'un agent est une sortie du bac à sable, pas une suppression ; un `--yes` écrit par un agent sous
+   injection ne doit pas y suffire (J6 décision 10). *Coût* : un agent ne peut jamais lancer un autre agent en accès
+   complet, même quand l'utilisateur le lui demande en toutes lettres : l'utilisateur le lance lui-même.
 6. Décision : **commandes d'interface relayées par le démon à l'app, sans voler le focus sans `--focus` ; `--focus`
    ignoré si l'utilisateur a tapé dans la dernière seconde ; jamais de premier plan, une demande d'attention ;
    `AppCommandDone` accepté de la seule connexion visée** — pourquoi : l'app ouvre ses vues par son code ; règle d'Orca

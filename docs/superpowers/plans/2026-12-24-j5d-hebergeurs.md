@@ -240,15 +240,20 @@ Règles du dépôt et de la machine (identiques à J5a) :
     `daemon_settings` clé `forge.orca_links_copied`), `extra_json` de chaque espace (`linkedPR` → `github:<n>`,
     `linkedIssue` → `github:<n>`, `linkedGitLabIssue` → `gitlab:<n>` ; numéro entier positif, sinon ignoré) vers les
     colonnes ; appelée au démarrage du démon.
-  - `mutate::workspace_update` : `linked_review` / `linked_issue` posés → validés (`^(github|gitlab):[1-9][0-9]{0,9}$`,
-    vide = délier), sinon `invalid_argument`. Instantané : `Workspace.linked_review` / `.linked_issue` lus de la base.
+  - `mutate::workspace_update` : `linked_review` posé → validé par `^(github|gitlab):[1-9][0-9]{0,9}$` ;
+    `linked_issue` posé → validé par
+    `^((github|gitlab):[1-9][0-9]{0,9}|(linear|jira):[a-z0-9][a-z0-9.-]{0,252}/[A-Z][A-Z0-9_]{0,31}-[1-9][0-9]{0,9})$`
+    (formes `linear:<espace>/<CLÉ-n>` et `jira:<site>/<CLÉ-n>`, posées et lues par J10d et J10e, spec J10 §5.14) ; vide = délier,
+    sinon `invalid_argument`. Instantané : `Workspace.linked_review` / `.linked_issue` lus de la base.
   - `server.rs` : bras 70–77 → `unsupported` ; `mutates()` gagne `ReviewAction`, `ReviewCreate` ; `CAPABILITIES`
     inchangé (la tâche 3 annonce `CAP_FORGE`) ; `WorkspaceCreate.from_review` / `from_issue` non vides →
     `unsupported` jusqu'à la tâche 11.
 - [ ] **Step 1 : tests rouges** : `client.rs` `forge_methods_need_forge_cap` ; `server.rs`
   `forge_requests_routed_but_unsupported` ; `db/forge.rs` `cache_round_trip`, `cache_by_branch` ; `tests/db.rs`
   `migration_0010_on_0009` ; `mutate.rs` `links_set_cleared_and_validated` (`github:412` ; `""` → délié ; `gh:1`,
-  `github:0`, `github:-1` → `invalid_argument`) ; `orca_import.rs` `orca_links_copied_once` (deuxième démarrage : rien
+  `github:0`, `github:-1` → `invalid_argument` ; `linked_issue` `linear:acme/ABC-12` et `jira:acme.atlassian.net/PROJ-7` acceptés,
+  `linear:ABC-12`, `jira:acme.atlassian.net/abc-1` → `invalid_argument` ; `linked_review` `linear:acme/ABC-12` →
+  `invalid_argument`) ; `orca_import.rs` `orca_links_copied_once` (deuxième démarrage : rien
   réécrit, un lien modifié depuis par l'utilisateur gardé).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « contrat forge.v1 : PR, vérifications, liens, cache ».
@@ -382,7 +387,7 @@ Modify `crates/nyris-daemon/src/{forge/mod.rs,server.rs,projects/mod.rs,scm/mod.
     de tête, donc `merge_requests/:iid` (`head_pipeline`) et `approvals` **pour les seules MR liées à un espace**, aux
     mêmes conditions ; PR fermées ou fusionnées d'une branche sans PR ouverte
     (`pulls?state=closed&head=<owner>:<branche>`) toutes les 15 min ; issue liée (`linked_issue`) relue au rythme de sa
-    PR, `issues/N` / `projects/:id/issues/:iid`. Une PR liée (`linked_review`) a autorité sur la recherche par branche
+    PR, `issues/N` / `projects/:id/issues/:iid` ; une issue `linear:` ou `jira:` est sautée (lue par J10e). Une PR liée (`linked_review`) a autorité sur la recherche par branche
     (Orca `get-pr-for-branch.ts`).
   - `Workspace.review` / `.issue` dans l'instantané, republiés par `ProjectsChanged` quand ils changent ; chaque changement
     d'état de vérifications → `GitChanged { kinds: ["checks"] }`, de PR → `["review"]`. `review_cache` écrit à chaque
