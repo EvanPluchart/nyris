@@ -376,7 +376,7 @@ Précisions :
 - **`reference find`** (Orca : « Reads stored references only ») cherche les espaces dont `linked_review`,
   `linked_issue` ou un lien de « Détails » pointe sur l'URL, le `#n` ou le `!n` donnés ; il ne lit que la base.
 - **`search`** : balayage de J7f, résultats au fil de l'eau, une ligne JSON par résultat. `--index-status` d'Orca est
-  écarté : il n'y a pas d'index (J7 décision 5).
+  gardé pour la parité et répond `{"index": "none"}` : il n'y a pas d'index (J7 décision 5).
 
 ### 5.6 Skills : où elles vivent (l. 425, 426)
 
@@ -703,8 +703,9 @@ tire pas ; l'app signale déjà un thème illisible (J1) et l'utilisateur le dit
   racine (`plugins: [{ id, repository, ref, version, sha }]`), ajouté par URL et référence (branche ou commit) avec
   `--approve` (§5.2), rafraîchi par `git fetch` à la demande et une fois par jour, toujours par l'appel gardé du §5.7. Un catalogue privé passe par les aides d'identification
   git de l'utilisateur (« Keep tokens and passwords out of the URL », Orca) : une URL qui contient un mot de passe est
-  refusée. Le catalogue officiel est le dossier `plugins/` du dépôt Nyris. Les catalogues gérés par une entreprise →
-  **écartés** (un seul utilisateur, aucune politique d'organisation).
+  refusée. Le catalogue officiel est le dossier `plugins/` du dépôt Nyris. Les catalogues gérés par une entreprise
+  (imposés par un fichier de politique de la machine) → **J14**, avec les profils de réglages : ils ne servent qu'à un
+  déploiement sur plusieurs postes.
 - **Plugins livrés** (l. 438 ; Orca : `bundled-plugins.json`) : « Thèmes VS Code par défaut » (Dark Modern, Light
   Modern) et « Thème GitHub » (Dark, Light), au profil `data`, convertis une fois au plan à partir des couleurs des
   thèmes MIT, sans convertisseur (celui des thèmes OpenVSX reste en J14, J2 §8). Installés désactivables, jamais
@@ -998,7 +999,8 @@ Numéros de `docs/features.md` sur `j3-projets`.
   (« runtime upload ») → **J11**.
 - l. 427 skills livrées : `orca-cli` → `nyris-cli` (J8b, J8c), `plugin-authoring` → `nyris-plugin` (J8e) ;
   `orchestration`, `linear`, `jira` → **J10** ; `per-workspace-env` → **J11** ; `computer-use`, `emulator` → **J12**.
-- l. 428 partage par lien non répertorié (`[cloud]`) → **écarté** (architecture §18 : pas de backend).
+- l. 428 partage par lien non répertorié (`[cloud]`) → **J11** : le lien est servi par le serveur de Nyris sur le
+  LAN ou Tailscale (relay), pas par un backend hébergé (architecture §18).
 - l. 429 partage de skills privées entre hôtes → **J11**.
 - l. 430 serveurs MCP → J8d, sans liste propre (§4) ; « une connexion » devient une par agent.
 - l. 431 skills servies par MCP (HTTP, SSE) → **J12** (pile réseau).
@@ -1008,7 +1010,7 @@ Numéros de `docs/features.md` sur `j3-projets`.
   paquets de langue → **J14** ; éditeurs personnalisés, coloration, nouveaux fichiers → **J9** ; recettes de VM →
   **J11**.
 - l. 435 cadres isolés et API d'hôte → **J12** (vue web).
-- l. 436 catalogues personnalisés et privés → J8e ; gérés par une entreprise → **écartés**.
+- l. 436 catalogues personnalisés et privés → J8e ; gérés par une entreprise → **J14** (§5.12).
 - l. 437 outils de développement : `create`, `validate`, `inspect`, `dev load|reload|unload` → J8e ; `check` → `validate`
   ; `types`, `test`, `shot`, `dev watch|emit|hook|request` → **J12** (workers).
 - l. 438 plugins livrés → J8e.
@@ -1016,13 +1018,14 @@ Numéros de `docs/features.md` sur `j3-projets`.
 
 **Orca : CLI** :
 - l. 445 `open | status` → J8a. l. 446 `serve` et service → **J11**. l. 447 `pair` → **J11**.
-- l. 448 `auth` (`[cloud]`) → **écarté**. l. 449 `diagnostics memory` → J8a. l. 450 `agent-context` → J8a.
-- l. 451 `reference` → J8b. l. 452 `search` → J8b (`--index-status` écarté). l. 453 `account` → J8b.
-- l. 454 `skills installed|list|get|install|update` → J8b (`get`, `list`), J8c (le reste) ; `share` → **écarté**.
-- l. 455 `artifacts` (`[cloud]`) → **écarté** (architecture §18). l. 456 `host` → **J11**. l. 457 `environment` →
+- l. 448 `auth` (`[cloud]`) → **J11** : `login|logout|status` portent sur l'appairage avec un serveur Nyris (jeton
+  d'appareil de J11), pas sur un compte hébergé. l. 449 `diagnostics memory` → J8a. l. 450 `agent-context` → J8a.
+- l. 451 `reference` → J8b. l. 452 `search` → J8b (`--index-status` répond « aucun index »). l. 453 `account` → J8b.
+- l. 454 `skills installed|list|get|install|update` → J8b (`get`, `list`), J8c (le reste) ; `share` → **J11** (avec l. 428).
+- l. 455 `artifacts` (`[cloud]`) → **J11** : partage servi par le serveur de Nyris (LAN, Tailscale), comme l. 428. l. 456 `host` → **J11**. l. 457 `environment` →
   **J11**.
-- l. 458 `mcp list` → J8d (`list`, `add`, `rm`, `check`) ; `connect`, `env`, `exec` → **écartés** (ils servent le relais
-  d'Orca, que Nyris n'a pas).
+- l. 458 `mcp list` → J8d (`list`, `add`, `rm`, `check`) ; `connect`, `env`, `exec` → **J11** : ils servent le relais
+  MCP vers une machine distante, que Nyris a en J11.
 - l. 459 `plugin …` → J8e (§5.13 pour la part reportée en J12).
 - l. 460 `vm recipe doctor | vm env doctor` → **J11**.
 - l. 461 `automations` → **J13**. l. 462 `webhooks` (`[cloud]`) → **J13**, qui tranche le `[cloud]`.
@@ -1034,8 +1037,9 @@ Numéros de `docs/features.md` sur `j3-projets`.
 - l. 475 `worktree list|show|activate|current|create|set|rm` → J8b (`nyris workspace`, alias `worktree`) ; `ps` →
   **J10** (l. 546).
 - l. 476 `ports` → J8b. l. 477 `workspace cleanup` → J8b.
-- l. 478 `agent …` et `agent hooks on|off|status` → J8b ; `prepare-codex` → **écarté** : l'approbation des hooks de
-  Codex se fait par `codex app-server` à l'activation (J6 §5.5).
+- l. 478 `agent …` et `agent hooks on|off|status` → J8b ; `prepare-codex` → **J10** : l'app approuve les hooks de Codex
+  par `codex app-server` à l'activation (J6 §5.5) ; la commande sert à préparer un Codex lancé sans l'app, ce que font
+  les workers de l'orchestration.
 - l. 479 `claude-teams` → **J10** (J6 §8).
 - l. 480 `chat rename` → J8b (avec `list`, `archive`, `unarchive`).
 - l. 481 `file diff`, `open-changed --mode diff` → J8b ; `file open`, `--mode edit|both` → **J9**.
@@ -1169,8 +1173,10 @@ Chaque décision porte son coût si elle est fausse.
     hôtes, environnements, VM, envoi de skills entre hôtes en J11 ; navigateur, computer use, émulateur, panneaux et
     workers de plugin, skills servies par MCP en J12 ; bots, automatisations, Slack, Google, webhooks en J13 ; langues,
     dictée, profils de réglages, redémarrage du pty-host, `nyris` dans le PATH en J14 ; `file open` et thèmes d'icônes en J9 ; `auth`,
-    `artifacts`, `skills share`, relais MCP d'Orca, catalogues d'entreprise écartés — pourquoi : chacun dépend de son
-    jalon, ou d'un backend que Nyris n'a pas (§8). *Coût* : ces lignes attendent.
+    `artifacts`, `skills share` et `mcp connect|env|exec` en J11 (servis par le serveur de Nyris, pas par un backend) ;
+    `agent hooks prepare-codex` en J10 ; catalogues d'entreprise en J14 ; rien n'est abandonné — pourquoi : chacun
+    dépend de son jalon ; les lignes `[cloud]` sont remplacées par le LAN ou Tailscale, comme le prévoit
+    `docs/features.md` (§8). *Coût* : ces lignes attendent.
 22. Décision : **code `daemon_access_denied` (sortie 1) quand le bac à sable de l'agent bloque le socket ; le guide dit
     de relancer avec la permission élevée de l'agent, jamais d'ouvrir le socket dans la liste blanche** — pourquoi :
     sans cela, un Codex en `workspace-write` échoue sans explication ; la barrière reste celle de l'agent (contrôle Q3).
