@@ -22,6 +22,7 @@ HEADER group:g-work "Work" 2
     WS gone gone
     WS orca
     WS Zeta
+    EXTERNAL p-orca 1
 HEADER project:p-ext "ext" 1
   WS ext
 HEADER project:p-shared "shared" 1

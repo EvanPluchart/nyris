@@ -19,6 +19,7 @@ HEADER group:g-work "Work" 2
     WS w2
     WS orca
     WS gone gone
+    EXTERNAL p-orca 1
 HEADER project:p-ext "ext" 1
   WS ext
 HEADER project:p-shared "shared" 1

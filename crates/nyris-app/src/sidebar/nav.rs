@@ -105,10 +105,11 @@ pub fn right(plan: &Plan, key: &str, card: Option<bool>) -> Side {
     }
 }
 
-/// En-tête repliable : `Some(replié)` ; autre ligne : `None`.
+/// En-tête repliable, ou ligne « N worktrees masqués » : `Some(replié)` ; autre ligne : `None`.
 pub fn folded(row: &Row) -> Option<bool> {
     match row {
         Row::Header { collapsed, .. } | Row::HiddenProjects { collapsed, .. } => Some(*collapsed),
+        Row::HiddenWorktrees { open, .. } => Some(!open),
         _ => None,
     }
 }

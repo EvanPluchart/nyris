@@ -82,7 +82,9 @@ actions!(
         SetWorkspaceStatus,
         EditWorkspaceDetails,
         SetWorkspaceParent,
-        RemoveWorkspaceParent
+        RemoveWorkspaceParent,
+        ShowHiddenWorktrees,
+        ToggleExternalWorktrees
     ]
 );
 
@@ -576,6 +578,16 @@ fn organisation_commands() -> Vec<CommandInfo> {
             "Retirer l'espace de son parent",
             &["lignée", "enfant", "parent", "racine"],
         ),
+        command(
+            Box::new(ShowHiddenWorktrees),
+            "Afficher les worktrees masqués…",
+            &["worktree", "externe", "masqué", "montrer"],
+        ),
+        command(
+            Box::new(ToggleExternalWorktrees),
+            "Afficher ou masquer les worktrees externes du projet",
+            &["worktree", "externe", "masqué", "projet"],
+        ),
     ]
 }
 
@@ -615,10 +627,11 @@ mod tests {
         // « Nouvel espace », « Supprimer l'espace », « Relancer le setup »,
         // « Cloner un dépôt », « Réglages du projet » (J3c, 5), les six des groupes, « Ajouter un
         // dossier… », « Réanalyser le dossier », « Changer le statut de l'espace… », « Détails de
-        // l'espace… », « Définir le parent de l'espace… » et « Retirer l'espace de son parent »
-        // (J3d).
+        // l'espace… », « Définir le parent de l'espace… », « Retirer l'espace de son parent »,
+        // « Afficher les worktrees masqués… » et « Afficher ou masquer les worktrees externes du
+        // projet » (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
-        assert_eq!(projets, 41);
+        assert_eq!(projets, 43);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

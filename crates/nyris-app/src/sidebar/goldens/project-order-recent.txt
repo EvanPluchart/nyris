@@ -16,6 +16,7 @@ HEADER group:g-work "Work" 2
     WS gone gone
     WS orca
     WS Zeta
+    EXTERNAL p-orca 1
 HEADER project:p-api "api" 2
   WS api
   WS api-y

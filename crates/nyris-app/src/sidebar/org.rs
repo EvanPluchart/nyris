@@ -15,6 +15,7 @@ use nyris_protocol::v1;
 use nyris_runtime::client::Connection;
 
 use super::details;
+use super::external;
 use super::folder;
 use super::form::{self, Form, FormView};
 use super::lineage;
@@ -41,6 +42,10 @@ pub(crate) enum Item {
     Details,
     SetParent,
     RemoveParent,
+    /// `shown` : le projet montre ses worktrees externes.
+    ToggleExternal {
+        shown: bool,
+    },
 }
 
 impl Item {
@@ -57,6 +62,8 @@ impl Item {
             Item::Details => "Détails…",
             Item::SetParent => "Définir le parent…",
             Item::RemoveParent => "Retirer du parent",
+            Item::ToggleExternal { shown: true } => "Masquer les worktrees externes",
+            Item::ToggleExternal { shown: false } => "Afficher les worktrees externes",
         }
     }
 
@@ -74,6 +81,7 @@ impl Item {
             Item::Details => Box::new(cmd::EditWorkspaceDetails),
             Item::SetParent => Box::new(cmd::SetWorkspaceParent),
             Item::RemoveParent => Box::new(cmd::RemoveWorkspaceParent),
+            Item::ToggleExternal { .. } => Box::new(cmd::ToggleExternalWorktrees),
         }
     }
 }
@@ -90,14 +98,19 @@ pub(crate) fn group_items(group: &v1::ProjectGroup, _snap: &v1::ProjectSnapshot)
         .collect()
 }
 
-/// Entrées ajoutées au menu d'un en-tête de projet ; « Sortir du groupe » s'il est rangé.
+/// Entrées ajoutées au menu d'un en-tête de projet ; « Sortir du groupe » s'il est rangé ;
+/// montrer ou masquer ses worktrees externes, sauf pour un dossier (sans worktree).
 pub(crate) fn project_items(project: &v1::Project, _snap: &v1::ProjectSnapshot) -> Vec<Item> {
     use Item::*;
     let grouped = !project.group_id.is_empty();
+    let external = (project.kind != "folder").then_some(ToggleExternal {
+        shown: project.external_visibility == "show",
+    });
     [
         Some(MoveToGroup),
         Some(NewGroupFromProject),
         grouped.then_some(RemoveFromGroup),
+        external,
     ]
     .into_iter()
     .flatten()
@@ -225,7 +238,7 @@ fn no_group(cx: &mut App) {
     );
 }
 
-fn no_project(cx: &mut App) {
+pub(crate) fn no_project(cx: &mut App) {
     struct NoProject;
     show_toast(
         Notification::warning("Aucun projet visé").id::<NoProject>(),
@@ -247,6 +260,12 @@ pub(crate) fn actions(el: Div, cx: &mut Context<Shell>) -> Div {
         .on_action(cx.listener(|s, _: &cmd::EditWorkspaceDetails, w, cx| edit_details(s, w, cx)))
         .on_action(cx.listener(|s, _: &cmd::SetWorkspaceParent, w, cx| set_parent(s, w, cx)))
         .on_action(cx.listener(|s, _: &cmd::RemoveWorkspaceParent, w, cx| remove_parent(s, w, cx)))
+        .on_action(
+            cx.listener(|s, _: &cmd::ShowHiddenWorktrees, w, cx| external::show_hidden(s, w, cx)),
+        )
+        .on_action(
+            cx.listener(|s, _: &cmd::ToggleExternalWorktrees, w, cx| external::toggle(s, w, cx)),
+        )
 }
 
 fn no_space(cx: &mut App) {
@@ -758,17 +777,19 @@ mod tests {
             let p = snap.projects.iter().find(|p| p.id == id).unwrap();
             project_items(p, &snap)
         };
+        let hidden = Item::ToggleExternal { shown: false };
         assert_eq!(
             items("p-orca"),
             [
                 Item::MoveToGroup,
                 Item::NewGroupFromProject,
-                Item::RemoveFromGroup
+                Item::RemoveFromGroup,
+                hidden
             ]
         );
         assert_eq!(
             items("p-api"),
-            [Item::MoveToGroup, Item::NewGroupFromProject]
+            [Item::MoveToGroup, Item::NewGroupFromProject, hidden]
         );
     }
 }

@@ -69,6 +69,19 @@ pub enum Row {
         error: Option<v1::Error>,
         depth: usize,
     },
+    /// « N worktrees masqués » en fin de section d'un projet (`external.rs`), à la profondeur de
+    /// ses cartes ; `open` : ses worktrees posés dessous.
+    HiddenWorktrees {
+        project_id: String,
+        count: usize,
+        open: bool,
+        depth: usize,
+    },
+    /// Un worktree externe masqué, sous sa ligne.
+    HiddenWorktree {
+        id: String,
+        depth: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +109,8 @@ impl Row {
             Row::HiddenProjects { .. } => "hidden".into(),
             Row::HiddenProject { id } => format!("hidden:{id}"),
             Row::Pending { op_id, .. } => format!("op:{op_id}"),
+            Row::HiddenWorktrees { project_id, .. } => super::external::key(project_id),
+            Row::HiddenWorktree { id, .. } => format!("ext:{id}"),
         }
     }
 
@@ -104,7 +119,9 @@ impl Row {
             Row::Header { depth, .. } | Row::Workspace { depth, .. } => *depth,
             Row::HiddenProject { .. } => 1,
             Row::OutOfProject | Row::HiddenProjects { .. } => 0,
-            Row::Pending { depth, .. } => *depth,
+            Row::Pending { depth, .. }
+            | Row::HiddenWorktrees { depth, .. }
+            | Row::HiddenWorktree { depth, .. } => *depth,
         }
     }
 }
@@ -165,6 +182,16 @@ impl Plan {
                 }
                 Row::HiddenProject { id } => write!(out, "PROJECT {id}"),
                 Row::Pending { .. } => write!(out, "{}", super::pending::dump(row)),
+                Row::HiddenWorktrees {
+                    project_id,
+                    count,
+                    open,
+                    ..
+                } => {
+                    let open = if *open { " open" } else { "" };
+                    write!(out, "EXTERNAL {project_id} {count}{open}")
+                }
+                Row::HiddenWorktree { id, .. } => write!(out, "EXTWS {id}"),
             };
             out.push('\n');
         }
@@ -280,6 +307,7 @@ impl<'a> Planner<'a> {
             }));
     }
 
+    /// Pose la section ; vrai si elle est dépliée.
     fn section(
         &mut self,
         key: String,
@@ -287,10 +315,12 @@ impl<'a> Planner<'a> {
         kind: HeaderKind,
         depth: usize,
         list: Vec<&'a v1::Workspace>,
-    ) {
-        if self.header(key, label, list.len(), depth, kind) {
+    ) -> bool {
+        let open = self.header(key, label, list.len(), depth, kind);
+        if open {
             self.workspaces(list, depth + 1);
         }
+        open
     }
 
     fn filtering_projects(&self) -> bool {
@@ -383,13 +413,12 @@ impl<'a> Planner<'a> {
                 Item::Project(_, p) => {
                     let list = self.by_project.get(p.id.as_str()).cloned();
                     let key = format!("project:{}", p.id);
-                    self.section(
-                        key,
-                        &p.name,
-                        HeaderKind::Project,
-                        depth,
-                        list.unwrap_or_default(),
-                    );
+                    let list = list.unwrap_or_default();
+                    if self.section(key, &p.name, HeaderKind::Project, depth, list) {
+                        let snap = self.snap;
+                        let rows = super::external::rows(snap, &p.id, self.state, depth + 1);
+                        self.rows.extend(rows);
+                    }
                 }
             }
         }
@@ -466,7 +495,9 @@ pub fn plan(input: &PlanInput) -> Plan {
     }
     match state.group_by {
         GroupBy::Project => p.tree(None, 0),
-        GroupBy::None => p.section("all".into(), "Espaces", HeaderKind::All, 0, rest),
+        GroupBy::None => {
+            p.section("all".into(), "Espaces", HeaderKind::All, 0, rest);
+        }
         GroupBy::Status => {
             let statuses = if state.statuses.is_empty() {
                 default_statuses()
@@ -771,6 +802,18 @@ mod tests {
             "lineage-status",
             "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=w10 6=api 7=ext 8=gone 9=lab",
         ),
+        (
+            "external",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
+        ),
+        (
+            "external-open",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
+        ),
+        (
+            "external-kept",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
+        ),
     ];
 
     fn state() -> SidebarState {
@@ -880,6 +923,9 @@ mod tests {
                 link(&mut snapshot, &[("w10", "w2")]);
                 s.group_by = GroupBy::Status;
             }
+            "external" => {}
+            "external-open" => s.expanded = ["external:p-orca".to_owned()].into(),
+            "external-kept" => s.kept_hidden = ["/r/ext-hidden".to_owned()].into(),
             _ => unreachable!("{name}"),
         }
         plan(&PlanInput {
@@ -1020,6 +1066,77 @@ mod tests {
             scenario("lineage-status").dump(),
             scenario("group-by-status").dump()
         );
+    }
+
+    /// Ligne « N worktrees masqués » en fin de section de `p-orca` (tâche 6) : fermée par défaut,
+    /// ouverte par `expanded`, absente si son seul worktree est gardé masqué.
+    #[test]
+    fn external_blocks() {
+        has_block("external", &["    WS Zeta", "    EXTERNAL p-orca 1"]);
+        has_block(
+            "external-open",
+            &[
+                "    WS Zeta",
+                "    EXTERNAL p-orca 1 open",
+                "      EXTWS ext-hidden",
+                r#"HEADER project:p-ext "ext" 1"#,
+            ],
+        );
+        let reference = scenario("group-by-project").dump();
+        assert_eq!(scenario("external").dump(), reference);
+        let without: String = reference
+            .lines()
+            .filter(|l| l.trim() != "EXTERNAL p-orca 1")
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_ne!(without, reference);
+        assert_eq!(scenario("external-kept").dump(), without);
+        // Hors de `workspaces()` : ⌘n et le compte de l'en-tête ne changent pas.
+        let open = scenario("external-open");
+        assert!(!open.workspaces().contains(&"ext-hidden"));
+        let at = |key: &str| open.rows.iter().position(|r| r.key() == key).unwrap();
+        let line = open.parent(at("ext:ext-hidden")).unwrap();
+        assert_eq!(open.rows[line].key(), "external:p-orca");
+        assert_eq!(
+            open.rows[open.parent(line).unwrap()].key(),
+            "project:p-orca"
+        );
+    }
+
+    /// Regroupé par statut ou sans regroupement : aucune ligne `EXTERNAL`.
+    #[test]
+    fn external_line_only_by_project() {
+        for name in ["group-by-status", "group-by-none"] {
+            let dump = scenario(name).dump();
+            assert!(!dump.contains("EXTERNAL"), "{name}\n{dump}");
+        }
+    }
+
+    #[test]
+    fn external_hidden_when_project_collapsed() {
+        let mut s = state();
+        s.expanded = ["external:p-orca".to_owned()].into();
+        s.collapsed = ["project:p-orca".to_owned()].into();
+        let dump = plan_with(&s, "w2", 1).dump();
+        assert!(
+            !dump.contains("EXTERNAL") && !dump.contains("EXTWS"),
+            "{dump}"
+        );
+    }
+
+    /// Une carte n'a jamais plus de niveaux de lignée que de profondeur (`view.rs` retire
+    /// `depth - level` pas des en-têtes), quelles que soient les lignes posées autour d'elle.
+    #[test]
+    fn lineage_level_within_depth() {
+        for (name, _) in SCENARIOS {
+            let p = scenario(name);
+            for (i, row) in p.rows.iter().enumerate() {
+                if let Row::Workspace { id, depth } = row {
+                    let level = crate::sidebar::lineage::level(&p, i);
+                    assert!(level <= *depth, "{name} : {id} niveau {level} > {depth}");
+                }
+            }
+        }
     }
 
     /// Faits du plan que la ligne `jump` ne couvre pas.

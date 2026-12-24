@@ -161,6 +161,10 @@ pub struct SidebarState {
     /// Bornée à `MIN_WIDTH..=MAX_WIDTH`.
     pub width: f32,
     pub statuses: Vec<Status>,
+    /// Lignes « N worktrees masqués » ouvertes (`external:<projet>`) ; fermées par défaut.
+    pub expanded: BTreeSet<String>,
+    /// Chemins des worktrees externes gardés masqués : hors du compte de leur ligne (errata J3d).
+    pub kept_hidden: BTreeSet<String>,
 }
 
 /// Document `ui.sidebar` entier, clés inconnues comprises.
@@ -297,6 +301,8 @@ impl SidebarDoc {
             statuses: read(own("statuses"))
                 .or_else(|| orca_statuses(theirs("workspaceStatuses")?))
                 .unwrap_or_else(default_statuses),
+            expanded: read(own("expanded")).unwrap_or_default(),
+            kept_hidden: read(own("keptHidden")).unwrap_or_default(),
         }
     }
 }

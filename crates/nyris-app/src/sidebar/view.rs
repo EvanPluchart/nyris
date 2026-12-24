@@ -34,7 +34,7 @@ use super::options::{self, Opt};
 use super::pending::{self, PendingAction};
 use super::plan::{HeaderKind, Plan, PlanInput, Row, label, plan};
 use super::state::{CardStyle, SidebarState, status_color};
-use super::{hex, org};
+use super::{external, hex, org};
 use crate::commands::{AddFolder, AddProject, CloneRepository, CreateRepository};
 use crate::keymap::shortcut_text;
 
@@ -230,6 +230,7 @@ impl SidebarView {
             Some(Row::OutOfProject) => cx.emit(SidebarEvent::Activate(String::new())),
             Some(Row::Workspace { id, .. }) => cx.emit(SidebarEvent::Activate(id.clone())),
             Some(Row::HiddenProject { id }) => cx.emit(SidebarEvent::ShowProject(id.clone())),
+            Some(Row::HiddenWorktree { id, .. }) => external::show_space(&self.model, id, cx),
             Some(row) if nav::folded(row).is_some() => self.toggle(&key, cx),
             _ => {}
         }
@@ -280,19 +281,25 @@ impl SidebarView {
         lineage::folded(plan, i, m.snapshot()?, &m.state().collapsed)
     }
 
-    /// Replie ou déplie l'en-tête `key` ; part des replis lus (ceux d'Orca compris).
+    /// Replie ou déplie l'en-tête `key` ; part des replis lus (ceux d'Orca compris). Une ligne
+    /// « N worktrees masqués », fermée par défaut, s'ouvre dans `expanded`.
     fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| {
-            let mut collapsed = m.state().collapsed;
-            if !collapsed.remove(key) {
-                collapsed.insert(key.to_owned());
+            let state = m.state();
+            let (field, mut set) = if key.starts_with("external:") {
+                ("expanded", state.expanded)
+            } else {
+                ("collapsed", state.collapsed)
+            };
+            if !set.remove(key) {
+                set.insert(key.to_owned());
             }
-            m.update_doc(cx, |d| d.set("collapsed", Some(collapsed)));
+            m.update_doc(cx, |d| d.set(field, Some(set)));
         });
     }
 
-    /// Ouvre le menu de la ligne `key` (carte, en-tête de projet ou de groupe, ligne en attente ;
-    /// rien sur une autre), ancré sous elle, focus sur sa première entrée.
+    /// Ouvre le menu de la ligne `key` (carte, en-tête de projet ou de groupe, ligne en attente,
+    /// worktree masqué ; rien sur une autre), ancré sous elle, focus sur sa première entrée.
     fn open_menu(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
         let as_menu = |items: Vec<org::Item>| items.into_iter().map(MenuItem::Org);
@@ -306,6 +313,13 @@ impl SidebarView {
                 }
                 None => return,
             },
+            (_, Some(snap)) if key.starts_with("ext:") => {
+                let id = key.strip_prefix("ext:").unwrap_or_default();
+                if !snap.workspaces.iter().any(|w| w.id == id) {
+                    return;
+                }
+                vec![MenuItem::ShowWorktree, MenuItem::KeepHidden]
+            }
             (_, Some(snap)) if key.starts_with("group:") => {
                 let id = key.strip_prefix("group:").unwrap_or_default();
                 match snap.groups.iter().find(|g| g.id == id) {
@@ -365,6 +379,12 @@ impl SidebarView {
         if let MenuItem::Pending(button) = item {
             let action = pending::menu_action(&key, button, self.model.read(cx).snapshot());
             return cx.emit(SidebarEvent::Pending(action));
+        }
+        if let Some(id) = key.strip_prefix("ext:") {
+            return match item {
+                MenuItem::ShowWorktree => external::show_space(&self.model, id, cx),
+                _ => external::keep_space(&self.model, id, cx),
+            };
         }
         window.dispatch_action(item.command(), cx);
     }
@@ -805,8 +825,81 @@ impl SidebarView {
                             })),
                     )
             }
+            Row::HiddenWorktrees { .. } | Row::HiddenWorktree { .. } => {
+                self.external_row(row, read, p, cx)?
+            }
         };
         Some(el.into_any_element())
+    }
+
+    /// Ligne « N worktrees masqués » (clic : ouvre ou ferme) ou worktree masqué, avec « Afficher »
+    /// et « Garder masqué ».
+    fn external_row(
+        &self,
+        row: &Row,
+        read: String,
+        p: &Paint,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let el = match row {
+            Row::HiddenWorktrees { open, depth, .. } => {
+                let key = row.key();
+                self.base(key.clone(), read.clone(), HEADER_HEIGHT, *depth, p, cx)
+                    .aria_expanded(*open)
+                    .cursor_pointer()
+                    .text_color(muted)
+                    .child(chevron(!open, theme))
+                    .child(div().flex_1().min_w_0().truncate().child(read))
+                    .on_click(cx.listener(move |v, _, _, cx| v.toggle(&key, cx)))
+            }
+            Row::HiddenWorktree { id, depth } => {
+                let ws = p.snap.workspaces.iter().find(|w| w.id == *id)?;
+                let name = external::name(ws);
+                let button = |kind: &str, text: &'static str, read: String| {
+                    let selector = format!("sidebar-{kind}-{id}");
+                    Button::new(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector)
+                        .label(text)
+                        .accessibility_label(read)
+                        .ghost()
+                        .xsmall()
+                        // Au clavier : Entrée (« Afficher ») ou Maj-F10 sur la ligne.
+                        .tab_stop(false)
+                };
+                let (show, keep, menu_key) = (id.clone(), id.clone(), row.key());
+                let show = button(
+                    "showext",
+                    "Afficher",
+                    format!("Afficher le worktree {name}"),
+                )
+                .on_click(
+                    cx.listener(move |v, _, _, cx| external::show_space(&v.model, &show, cx)),
+                );
+                let keep = button(
+                    "keephidden",
+                    "Garder masqué",
+                    format!("Garder masqué le worktree {name}"),
+                )
+                .on_click(
+                    cx.listener(move |v, _, _, cx| external::keep_space(&v.model, &keep, cx)),
+                );
+                self.base(row.key(), read, HEADER_HEIGHT, *depth, p, cx)
+                    .text_color(muted)
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(show)
+                    .child(keep)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |v, _, window, cx| {
+                            v.open_menu(menu_key.clone(), window, cx)
+                        }),
+                    )
+            }
+            _ => return None,
+        };
+        Some(el)
     }
 
     /// Carte v2 (deux lignes) ou compacte (une ligne, détails en infobulle) ; `(depth, level)` :
@@ -932,7 +1025,7 @@ impl SidebarView {
         self.base(format!("ws:{}", ws.id), read, height, depth, p, cx)
             // Lignée : 18 px par niveau au lieu du pas des en-têtes.
             .pl(px(
-                card::indent(depth - level) + lineage::INDENT * level as f32
+                card::indent(depth.saturating_sub(level)) + lineage::INDENT * level as f32
             ))
             .when_some(folded, |c, folded| c.aria_expanded(!folded))
             .cursor_pointer()
@@ -1332,6 +1425,13 @@ fn row_label(row: &Row, snap: &v1::ProjectSnapshot, main_terminals: usize) -> St
             .map(|p| format!("{}, masqué", p.name))
             .unwrap_or_default(),
         Row::Pending { .. } => pending::read(row),
+        Row::HiddenWorktrees { count: n, .. } => count(*n, "worktree masqué", "worktrees masqués"),
+        Row::HiddenWorktree { id, .. } => snap
+            .workspaces
+            .iter()
+            .find(|w| w.id == *id)
+            .map(|ws| format!("{}, worktree masqué", external::name(ws)))
+            .unwrap_or_default(),
     }
 }
 
@@ -2065,6 +2165,41 @@ mod tests {
         s.cx.update(|window, cx| view.read(cx).focus_handle().is_focused(window))
     }
 
+    /// « 1 worktree masqué » fermé ; Entrée l'ouvre (`expanded`), → va au worktree, Maj-F10 y
+    /// ouvre « Afficher » et « Garder masqué », ← revient à la ligne, ← la ferme.
+    #[gpui::test]
+    fn external_line_keyboard(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_accessibility_activation();
+        s.frame();
+        let line = "external:p-orca";
+        assert!(s.bounds(line).is_some());
+        assert_eq!(s.aria(line)["expanded"], false);
+        assert!(s.a11y().to_string().contains("1 worktree masqué"));
+        assert!(s.bounds("ext:ext-hidden").is_none(), "fermée par défaut");
+        select_key(&mut s, line);
+        s.keys("enter");
+        let expanded = |s: &mut S| s.model.read_with(s.cx, |m, _| m.state().expanded);
+        assert!(expanded(&mut s).contains(line));
+        assert!(s.bounds("ext:ext-hidden").is_some());
+        s.keys("right");
+        assert_eq!(s.selected().as_deref(), Some("ext:ext-hidden"));
+        s.keys("shift-f10");
+        let labels = s.view.read_with(s.cx, |v, _| {
+            v.menu
+                .as_ref()
+                .map(|m| m.items.iter().map(|i| i.label()).collect::<Vec<_>>())
+        });
+        assert_eq!(labels.unwrap(), ["Afficher", "Garder masqué"]);
+        s.keys("escape");
+        s.keys("left");
+        assert_eq!(s.selected().as_deref(), Some(line), "← parent");
+        s.keys("left");
+        assert!(expanded(&mut s).is_empty(), "← ferme");
+        assert!(s.collapsed().is_empty(), "jamais dans `collapsed`");
+        assert!(s.activated.borrow().is_empty());
+    }
+
     /// Maj-F10 (ou la touche menu) sur la ligne sélectionnée : le menu s'ouvre sous elle, focus
     /// sur sa première entrée ; Échap le ferme et rend le focus à la liste.
     #[gpui::test]
@@ -2197,6 +2332,7 @@ mod tests {
             MenuItem::Org(org::Item::MoveToGroup),
             MenuItem::Org(org::Item::NewGroupFromProject),
             MenuItem::Org(org::Item::RemoveFromGroup),
+            MenuItem::Org(org::Item::ToggleExternal { shown: false }),
         ]);
         assert_eq!(items(&mut s), Some(project));
         assert_eq!(s.selected().as_deref(), Some("project:p-orca"));
@@ -2784,6 +2920,7 @@ pub(super) mod daemon_tests {
     use crate::commands::{
         HideProject, MoveToGroup, NewGroup, NewGroupFromProject, OpenPalette, RemoveFromGroup,
         RemoveGroup, RemoveProject, RemoveWorkspaceParent, SetWorkspaceParent, SetWorkspaceStatus,
+        ShowHiddenWorktrees,
     };
     use crate::shell::Shell;
     use crate::sidebar::root_workspace;
@@ -3496,6 +3633,132 @@ pub(super) mod daemon_tests {
             (freed.parent_id, freed.parent_instance_id),
             (String::new(), String::new())
         );
+    }
+
+    /// Dépôt et worktree `dehors` ajouté par git hors de Nyris : déclaré, le projet le masque
+    /// (`hide`) ; rend la ligne du projet et l'espace masqué.
+    fn with_external<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &Path,
+    ) -> Option<(Harness<'a>, Entity<Shell>, String, v1::Workspace)> {
+        let repo = git_repo(dir);
+        let outside = dir.join("dehors").display().to_string();
+        sh_git(&repo, &["worktree", "add", "-q", "-b", "dehors", &outside]);
+        let (daemon, conn) = init(cx)?;
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        let conn = h.conn.clone();
+        let path = repo.display().to_string();
+        let created = h
+            .block(async move { conn.project_add(&path, false).await })
+            .unwrap();
+        let hidden = |h: &mut Harness| {
+            shell.read_with(h.cx, |s, cx| {
+                let snap = s.projects.read(cx).snapshot()?;
+                snap.workspaces
+                    .iter()
+                    .find(|w| {
+                        w.project_id == created.id
+                            && w.visibility() == v1::WorkspaceVisibility::HiddenExternal
+                    })
+                    .cloned()
+            })
+        };
+        wait(&mut h, "worktree externe masqué", |h| hidden(h).is_some());
+        let ws = hidden(&mut h).unwrap();
+        Some((h, shell, external::key(&created.id), ws))
+    }
+
+    fn a11y_has(h: &mut Harness, text: &str) -> bool {
+        h.cx.update(|window, _| window.debug_a11y_tree_json())
+            .is_some_and(|t| t.contains(text))
+    }
+
+    fn click_selector(h: &mut Harness, selector: String) {
+        let b = h.cx.debug_bounds(selector.leak()).unwrap();
+        h.cx.simulate_click(b.center(), Modifiers::none());
+    }
+
+    /// « 1 worktree masqué » peint ; ouverte d'un clic, « Afficher » sur le worktree : sa carte
+    /// arrive, la ligne part, son chemin est dans `shown_external_paths`.
+    #[gpui::test]
+    fn show_external_worktree(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, line, ws)) = with_external(cx, dir.path()) else {
+            return;
+        };
+        h.cx.simulate_accessibility_activation();
+        let row = format!("ext:{}", ws.id);
+        wait(&mut h, "« 1 worktree masqué » peint", |h| {
+            painted(h, &line) && a11y_has(h, "1 worktree masqué")
+        });
+        assert!(!painted(&mut h, &row), "fermée par défaut");
+        click_selector(&mut h, format!("sidebar-row-{line}"));
+        wait(&mut h, "worktree sous la ligne", |h| painted(h, &row));
+        click_selector(&mut h, format!("sidebar-showext-{}", ws.id));
+        wait(&mut h, "carte montrée, ligne partie", |h| {
+            painted(h, &format!("ws:{}", ws.id)) && !painted(h, &line) && !painted(h, &row)
+        });
+        let p = project(&mut h, &shell, &ws.project_id).unwrap();
+        assert_eq!(p.external_visibility, "hide");
+        assert_eq!(
+            p.checkouts[0].shown_external_paths,
+            std::slice::from_ref(&ws.path)
+        );
+    }
+
+    /// « Garder masqué » : chemin dans `keptHidden`, ligne partie, worktree toujours masqué et
+    /// toujours proposé par « Afficher les worktrees masqués… ».
+    #[gpui::test]
+    fn keep_hidden_removes_line(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, line, ws)) = with_external(cx, dir.path()) else {
+            return;
+        };
+        h.cx.simulate_accessibility_activation();
+        let row = format!("ext:{}", ws.id);
+        wait(&mut h, "ligne peinte", |h| painted(h, &line));
+        click_selector(&mut h, format!("sidebar-row-{line}"));
+        wait(&mut h, "worktree sous la ligne", |h| painted(h, &row));
+        click_selector(&mut h, format!("sidebar-keephidden-{}", ws.id));
+        let kept = |h: &mut Harness| {
+            shell.read_with(h.cx, |s, cx| s.projects.read(cx).state().kept_hidden)
+        };
+        wait(&mut h, "ligne partie", |h| {
+            kept(h).contains(&ws.path) && !painted(h, &line)
+        });
+        // Relu du démon : la clé est écrite dans `ui.sidebar`.
+        let conn = h.conn.clone();
+        let stored = move |h: &mut Harness| {
+            let conn = conn.clone();
+            let json = h.block(async move {
+                conn.layout_get_in(nyris_runtime::layout::SIDEBAR)
+                    .await
+                    .unwrap()
+                    .tree_json
+            });
+            serde_json::from_str::<serde_json::Value>(&json).ok()?["keptHidden"]
+                .as_array()
+                .cloned()
+        };
+        wait(&mut h, "keptHidden écrit au démon", |h| {
+            stored(h).is_some_and(|k| k == [serde_json::json!(ws.path)])
+        });
+        assert!(
+            !painted(&mut h, &format!("ws:{}", ws.id)),
+            "toujours masqué"
+        );
+        let root = shell.read_with(h.cx, |s, cx| {
+            let snap = s.projects.read(cx).snapshot()?;
+            root_workspace(snap, &ws.project_id).map(|w| w.id.clone())
+        });
+        select(&mut h, &shell, &format!("ws:{}", root.unwrap()));
+        h.cx.dispatch_action(ShowHiddenWorktrees);
+        wait(&mut h, "sélecteur", |h| {
+            h.cx.debug_bounds("sidebar-picker").is_some()
+        });
+        wait(&mut h, "worktree au sélecteur", |h| {
+            a11y_has(h, "repo › dehors")
+        });
     }
 
     /// A sous B alors que B est sous A : refusé `invalid_parent`, dit en français.
