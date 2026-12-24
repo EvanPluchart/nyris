@@ -263,9 +263,10 @@ fn exited(pid: i32) -> bool {
 }
 
 /// `run` sans délai, `lock` tenu jusqu'à la mort de git (voir `Running`).
-async fn run_long(
+async fn run_lines(
     #[cfg_attr(not(unix), allow(unused_mut))] mut cmd: Command,
     lock: Option<OwnedMutexGuard<()>>,
+    on_line: impl FnMut(&str),
 ) -> Result<Output, v1::Error> {
     #[cfg(unix)]
     cmd.process_group(0);
@@ -285,7 +286,7 @@ async fn run_long(
         },
         async {
             tokio::select! {
-                _ = async { tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut errs)) } => {}
+                _ = async { tokio::join!(stdout.read_to_end(&mut out), read_lines(&mut stderr, &mut errs, on_line)) } => {}
                 () = async {
                     let _ = ended.await;
                     tokio::time::sleep(PIPE_GRACE).await;
@@ -310,6 +311,62 @@ fn failure_code(stderr: &str) -> &'static str {
         "not_a_git_repository"
     } else {
         "git_failed"
+    }
+}
+
+/// Transports permis à `git_progress` (`GIT_ALLOW_PROTOCOL`) ; la forme `hôte:chemin` est `ssh`, un chemin
+/// local `file`. `ext::` et les autres assistants lancent une commande.
+pub(crate) const TRANSPORTS: &str = "https:http:ssh:git:file";
+
+/// `git` en `Mode::Long`, réservé à une URL donnée par l'utilisateur : `TRANSPORTS` seulement, quoi que
+/// permette ou réécrive (`insteadOf`) la configuration de git. `on_line` reçoit chaque ligne de stderr,
+/// coupée sur `\r` ou `\n` (`--progress`) ; un échec rend tout stderr, tel quel.
+pub(crate) async fn git_progress(
+    cwd: &Path,
+    args: &[&str],
+    operands: &[&OsStr],
+    on_line: impl FnMut(&str),
+) -> Result<String, v1::Error> {
+    if !cwd.is_dir() {
+        return Err(err(
+            "not_found",
+            format!("{} is not a directory", cwd.display()),
+        ));
+    }
+    let guard = Some(write_lock(cwd).await);
+    let mut cmd = command(cwd, args, operands, Mode::Long);
+    cmd.env("GIT_ALLOW_PROTOCOL", TRANSPORTS);
+    let out = run_lines(cmd, guard, on_line).await?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(err(failure_code(&stderr), stderr));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `run_lines`, sans suivre les lignes.
+async fn run_long(cmd: Command, lock: Option<OwnedMutexGuard<()>>) -> Result<Output, v1::Error> {
+    run_lines(cmd, lock, |_| {}).await
+}
+
+/// Lit `from` dans `all` jusqu'à sa fin, en donnant chaque ligne non vide à `on_line`.
+async fn read_lines(from: &mut ChildStderr, all: &mut Vec<u8>, mut on_line: impl FnMut(&str)) {
+    let mut start = 0;
+    loop {
+        all.reserve(4096);
+        let more = matches!(from.read_buf(all).await, Ok(n) if n > 0);
+        while let Some(len) = all[start..].iter().position(|b| matches!(b, b'\r' | b'\n')) {
+            if len > 0 {
+                on_line(&String::from_utf8_lossy(&all[start..start + len]));
+            }
+            start += len + 1;
+        }
+        if !more {
+            break;
+        }
+    }
+    if start < all.len() {
+        on_line(&String::from_utf8_lossy(&all[start..]));
     }
 }
 

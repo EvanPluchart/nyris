@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use nyris_protocol::v1::{self, ClientKind, request::Method, response};
 use nyris_runtime::Paths;
-use nyris_runtime::client::{ClientError, Connection, connect};
+use nyris_runtime::client::{ClientError, CloneReply, Connection, connect};
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -405,6 +405,81 @@ async fn exit_noted_before_restart_settles() {
         f.conn = home.connect().await;
         assert_eq!(f.setup(state).await.setup_terminal_id, ws.setup_terminal_id);
     }
+}
+
+/// Issue du clonage `req`.
+async fn cloned(conn: &Connection, req: v1::ProjectClone) -> v1::operation_done::Outcome {
+    let mut events = conn.events();
+    let op = match conn.project_clone(req).await.unwrap() {
+        CloneReply::Started(op) => op,
+        other => panic!("opération attendue : {other:?}"),
+    };
+    let done = timeout(WAIT, async {
+        loop {
+            match events.recv().await.unwrap().kind {
+                Some(v1::event::Kind::OperationDone(d)) if d.op_id == op => return d.outcome,
+                _ => {}
+            }
+        }
+    });
+    done.await.expect("clonage jamais fini").unwrap()
+}
+
+/// Dépôt cloné par le vrai démon, montré avec sa racine, rendu tel quel la fois suivante ; un échec ne
+/// laisse ni dossier, ni mot de passe dans le journal.
+#[tokio::test]
+async fn clone_through_the_daemon() {
+    use v1::operation_done::Outcome;
+    let mut home = Home::new().await;
+    let root = home.root();
+    let repo = common::git_repo(&root);
+    let conn = home.connect().await;
+    let parent = root.join("home").join("projects");
+    let req = |url: &str| v1::ProjectClone {
+        url: url.into(),
+        parent: parent.to_str().unwrap().into(),
+        ..Default::default()
+    };
+    // Port fermé de cette machine : échec aussitôt, sans réseau.
+    let secret = "http://user:s3cret@127.0.0.1:1/repo?token=s3cret";
+    match cloned(&conn, req(secret)).await {
+        Outcome::Error(e) => {
+            assert_eq!(e.code, "git_failed");
+            assert!(!e.message.contains("s3cret"), "{}", e.message);
+        }
+        other => panic!("échec attendu : {other:?}"),
+    }
+    assert!(!parent.exists());
+
+    let url = format!("file://{}", repo.display());
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        match cloned(&conn, req(&url)).await {
+            Outcome::Result(r) => ids.push(r.project_id),
+            other => panic!("projet attendu : {other:?}"),
+        }
+    }
+    assert_eq!(ids[0], ids[1]);
+    let s = snapshot_until(&conn, |s| s.workspaces.iter().any(|w| w.branch == "main")).await;
+    assert_eq!(s.projects.len(), 1);
+    assert_eq!(s.projects[0].checkouts[0].setup_method, "cloned");
+    let clone = parent.join("repo");
+    assert_eq!(Path::new(&s.workspaces[0].path), clone);
+    assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+
+    home.stop(conn).await;
+    let logs = Command::new("grep")
+        .args(["-rlF", "s3cret"])
+        .arg(&home.paths.data_dir)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(logs.stdout).unwrap(), "");
+    let traced = Command::new("grep")
+        .args(["-rqF", "clonage :"])
+        .arg(&home.paths.logs_dir)
+        .status()
+        .unwrap();
+    assert!(traced.success(), "l'échec est journalisé");
 }
 
 /// Relance le pty-host suspendu (`SIGSTOP`) à la sortie du test, même s'il échoue avant.

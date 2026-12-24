@@ -148,7 +148,7 @@ pub(crate) fn sanitize(input: &str, windows: bool) -> String {
 }
 
 /// Nom nettoyé, `MAX_NAME` octets au plus.
-fn cut(name: &str) -> &str {
+pub(crate) fn cut(name: &str) -> &str {
     name[..name.floor_char_boundary(MAX_NAME)].trim_end_matches(['.', '-'])
 }
 

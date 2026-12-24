@@ -12,6 +12,8 @@ fn main() {
     )
     .expect("compilation des schémas protobuf");
     prost_build::Config::new()
+        // Son URL peut porter un mot de passe : `Debug` écrit à la main (`lib.rs`).
+        .skip_debug([".nyris.v1.ProjectClone"])
         .compile_fds(fds)
         .expect("génération du code protobuf");
 }

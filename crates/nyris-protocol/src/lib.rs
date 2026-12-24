@@ -10,6 +10,17 @@ pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/nyris.v1.rs"));
 }
 
+/// Sans l'URL, qui peut porter un mot de passe : une requête affichée finit dans un journal.
+impl std::fmt::Debug for v1::ProjectClone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectClone")
+            .field("parent", &self.parent)
+            .field("name", &self.name)
+            .field("dry_run", &self.dry_run)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Version du protocole annoncée dans `Hello` / `HelloAck`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -42,3 +53,26 @@ pub const CAP_WORKTREE: &str = "project.worktree.v1";
 
 /// Taille maximale d'une trame (corps protobuf, préfixe exclu), en octets.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::v1;
+
+    #[test]
+    fn clone_url_is_not_in_debug() {
+        let clone = v1::ProjectClone {
+            url: "https://user:s3cret@h/r".into(),
+            name: "r".into(),
+            ..Default::default()
+        };
+        let request = v1::Request {
+            id: 1,
+            method: Some(v1::request::Method::ProjectClone(clone)),
+        };
+        let text = format!("{request:?}");
+        assert!(
+            text.contains("ProjectClone") && !text.contains("s3cret"),
+            "{text}"
+        );
+    }
+}

@@ -1396,8 +1396,8 @@ mod tests {
     }
 
     /// Chaque requête 33–44 a sa réponse (encore `unknown_method`, sauf l'annulation d'une opération
-    /// inconnue : `not_found`, et ce qui vise un projet ou un espace inconnu : `unknown_*`),
-    /// et la connexion sert encore.
+    /// inconnue : `not_found`, une URL vide : `invalid_url`, et ce qui vise un projet ou un espace inconnu :
+    /// `unknown_*`), et la connexion sert encore.
     #[tokio::test]
     async fn worktree_requests_are_routed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1434,6 +1434,7 @@ mod tests {
                 33 => "not_found",
                 34..=36 | 39 | 41..=43 => "unknown_project",
                 37 | 38 | 44 => "unknown_workspace",
+                40 => "invalid_url",
                 _ => "unknown_method",
             };
             match answer(&mut client, id).await {

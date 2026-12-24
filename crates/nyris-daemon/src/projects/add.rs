@@ -34,7 +34,7 @@ pub(crate) async fn add(
     register(projects, path, as_folder, "imported-existing-folder").await
 }
 
-async fn register(
+pub(crate) async fn register(
     projects: &Projects,
     path: &Path,
     as_folder: bool,
@@ -128,7 +128,7 @@ async fn register(
 }
 
 /// Projet dont un emplacement local a l'une des `keys`, essayées dans l'ordre.
-fn known(db: &Db, keys: &[String]) -> rusqlite::Result<Option<String>> {
+pub(crate) fn known(db: &Db, keys: &[String]) -> rusqlite::Result<Option<String>> {
     let checkouts: Vec<(String, String)> = db
         .checkouts()?
         .into_iter()
