@@ -531,9 +531,9 @@ async fn forget(
     ws: &WorkspaceRow,
     retire: Option<&str>,
 ) -> Result<(), v1::Error> {
-    let _gate = ctx.writes.enter().await?;
+    let gate = ctx.writes.enter().await?;
     // Une relecture commencée avant `worktree remove` écrirait encore la ligne : elle finit d'abord.
-    let _settled = refresh_lock(checkout_id).lock_owned().await;
+    let settled = refresh_lock(checkout_id).lock_owned().await;
     let key = path_key(Path::new(&ws.path));
     let ids = ctx.projects.db().in_transaction(|db| {
         let all = db.workspaces()?;
@@ -565,7 +565,9 @@ async fn forget(
     let ids = ids.map_err(db_err)?;
     forgotten(&ctx.projects, &ids);
     // Un terminal ouvert depuis la dernière fermeture (dans l'espace, ou une ligne au même chemin) ne
-    // survit pas à sa ligne.
+    // survit pas à sa ligne. Hors de la barrière et du verrou de relecture : la fermeture attend le
+    // pty-host.
+    drop((gate, settled));
     let _ = close_workspaces(&ctx.terminals, Ok(ids)).await;
     Ok(())
 }
