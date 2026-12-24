@@ -94,7 +94,10 @@ télémétrie sans accord explicite ; rapports de plantage nettoyés des secrets
 « Décision : … — pourquoi » et relevé au §9 avec son coût en cas d'erreur. Deux règles du coordinateur encadrent la
 spec : **aucune fonction retirée de la v1** (seules les cases `[cloud]` que `docs/features.md` permet de remplacer ou
 d'abandonner, et ce qui dépend de l'accord d'un tiers, restent après) ; **les comptes payants (Apple, signature
-Windows) sont une décision du propriétaire en attente** : J14 décrit les deux chemins (§4, §5.2). Le dépôt est public : aucun identifiant
+Windows) et le certificat auto-signé du chemin B sont des décisions du propriétaire en attente** : J14 décrit les
+chemins (§4, §5.2). La vérification du constructeur (`.superpowers/sdd/j14-spec-builder-check.md`) a été reprise en
+entier : ses seize réponses sont écrites ici en décisions (§9, 30 à 45) et ses erreurs de fait corrigées section par
+section. Le dépôt est public : aucun identifiant
 d'équipe, nom de certificat, adresse ni compte n'apparaît ici.
 
 ## 1. Intention
@@ -112,9 +115,10 @@ d'équipe, nom de certificat, adresse ni compte n'apparaît ici.
   un aperçu, puis l'import. Orca reste intact.
 - **Ne rien envoyer.** Aucune télémétrie ; des rapports de plantage locaux, nettoyés, que l'humain envoie lui-même s'il
   le veut.
-- **Un coffre pour les secrets.** Le trousseau du système, tenu par le démon signé, débloque ce que les jalons
-  précédents avaient laissé faute de stockage sûr : OAuth de Linear et de Google, clés d'API, relais MCP à secrets,
-  clé de machine matérielle.
+- **Un coffre pour les secrets.** Le trousseau du système, tenu par le démon, débloque ce que les jalons précédents
+  avaient laissé faute de stockage sûr : OAuth de Linear et de Google, clés d'API, relais MCP à secrets. Il protège les
+  secrets au repos et contre le protocole ; il ne les protège pas d'un code qui tourne sous le même utilisateur sous
+  Linux et Windows (§5.8), et la page Secrets le dit.
 - **Finir la parité.** Ce que J1 à J13 ont envoyé ici se fait dans des plans indépendants, après la chaîne de sortie.
 
 ## 2. Objectifs, non-objectifs, anti-objectifs
@@ -167,8 +171,10 @@ d'équipe, nom de certificat, adresse ni compte n'apparaît ici.
   réglages et décrite dans « Confidentialité ») ; un identifiant d'installation ; un envoi automatique de rapport ;
 - un rapport, un paquet de diagnostic ou une issue préremplie qui contient un chemin personnel, un nom d'utilisateur,
   une valeur de variable d'environnement, une requête d'URL ou un secret connu ou probable ;
-- une valeur de secret qui traverse le protocole vers un client, qui s'écrit en base, dans un réglage, un journal ou
-  `argv` ; un secret lu par un agent ; un repli en fichier clair quand le trousseau manque ;
+- une requête du protocole qui rend la valeur d'un secret ; une valeur écrite en base, dans un réglage, un journal ou
+  `argv` ; une valeur passée à `curl` par son environnement ; un repli en fichier clair quand le trousseau manque. (Un
+  secret que l'humain a choisi de poser dans l'environnement d'un agent ou d'un terminal est lisible par ce processus et
+  par ce qu'il affiche : c'est dit sur la page Secrets, pas promis autrement, §5.8.)
 - un geste de J14 qui écrit ou retire une entrée de configuration d'Orca (architecture §5, cohabitation) ; une
   écriture dans le dossier de données d'Orca ;
 - un lien `nyris://` qui déclenche une action sans geste humain ;
@@ -207,7 +213,6 @@ d'équipe, nom de certificat, adresse ni compte n'apparaît ici.
   - `zeromq` (pur Rust, MIT) — noyaux Jupyter (J14q), *à vérifier au plan* ; repli : les fichiers de connexion du
     `jupyter` de l'utilisateur ;
   - `reis` (`libei` en pur Rust, MIT, *à vérifier au plan*) — entrées du computer use sous Wayland (J14q) ;
-  - `tss-esapi` (Apache-2.0, lie `libtss2` du système, BSD) — clé de machine dans le TPM sous Linux (J14i) ;
   - `lsp-types` (MIT) — types du protocole des serveurs de langage (J14x) ;
   - `wasm-bindgen` (MIT/Apache-2.0) — le client du lien de J11 (`snow`, `prost`) compilé en WebAssembly pour le client
     web (J14z).
@@ -244,21 +249,35 @@ gratuit pour projets libres, selon ses conditions du moment) ; J14 ne les tranch
 | Windows | Authenticode par une clé tenue dans le module matériel d'un service, appelé depuis la CI | pas d'Authenticode (un certificat auto-signé n'apaise pas SmartScreen et demanderait d'installer une racine : refusé) |
 | Linux | clé OpenPGP du projet (gratuite) : `.rpm`, dépôts `apt` et `dnf` | identique |
 | Mises à jour | manifeste signé par la clé du projet **et** signature du système (équipe épinglée) | manifeste signé par la clé du projet ; `codesign --verify` de la signature ad hoc |
-| Premier lancement | rien à faire | étapes écrites au §5.2 (Gatekeeper, SmartScreen) |
+| Premier lancement | macOS : rien ; Windows : SmartScreen avertit tant que la réputation du certificat n'est pas acquise (un certificat EV ne la donne plus d'emblée depuis 2024) | étapes écrites au §5.2 (Gatekeeper, SmartScreen) ; **Smart App Control bloque l'installateur sans contournement** |
 | Autorisations macOS | TCC et trousseau gardés après une mise à jour | redemandés après chaque mise à jour (J12 §5.15 : accord ad hoc lié au cdhash) |
-| Secure Enclave, TestFlight | oui | non (clé de machine en fichier 0600 comme J11, sauf si le plan J14i trouve une voie sans droit de trousseau) ; iOS par SideStore seul |
+| Secure Enclave, TestFlight | clé de l'enclave non permanente (§5.8) ; TestFlight | clé de l'enclave non permanente (§5.8, aucun droit de trousseau requis) ; iOS par SideStore seul |
 | Règle de sécurité du coordinateur | tenue | notarisation et Authenticode absents : **écart à la règle**, accepté seulement par le propriétaire |
 
 Décision : **J14a sert les deux chemins ; les étapes de signature d'Apple et de Windows s'activent quand leurs secrets
 existent dans l'environnement protégé de la CI, et le manifeste dit pour chaque paquet comment il est signé
-(`signing: developer-id | adhoc | authenticode | none`)** — pourquoi : le choix d'argent revient au propriétaire ; aucun
+(`signing: developer-id | selfsigned | adhoc | authenticode | none`)** — pourquoi : le choix d'argent revient au propriétaire ; aucun
 plan n'attend sa réponse. Une fois le chemin A en service, l'équipe Apple et le sujet Authenticode sont compilés dans
 les binaires et un paquet moins signé est refusé par le programme de mise à jour (jamais de retour de A vers B). Passer
-de B à A coûte une seule redemande des autorisations macOS. Pour Windows au chemin A, trois voies, à comparer sur leurs
-conditions du moment au début de J14a : un programme de signature gratuit pour les projets libres, le service de
-signature en nuage de Microsoft s'il est ouvert aux particuliers du pays du propriétaire, un certificat OV avec stockage
-en nuage chez une autorité. Critères : clé jamais exportable, appel depuis GitHub Actions, coût annuel, nom d'éditeur
-affiché.
+de B à A coûte une seule redemande des autorisations macOS. Pour Windows au chemin A, deux voies ouvertes à un
+particulier en France, à comparer sur leurs conditions du moment au début de J14a : le programme de signature gratuit
+pour les projets libres de SignPath Foundation (*conditions à vérifier*), ou un certificat OV avec stockage en nuage chez
+une autorité. Le service de signature en nuage de Microsoft (Artifact Signing, ex-Trusted Signing) n'admet aujourd'hui
+les particuliers qu'aux États-Unis et au Canada (source secondaire) : il n'est pas une voie. Critères : clé jamais
+exportable, appel depuis GitHub Actions, coût annuel, nom d'éditeur affiché.
+
+**Certificat auto-signé du projet pour le chemin B sous macOS — Décision du propriétaire en attente**, à côté des
+comptes payants. Signer avec un certificat auto-signé du projet (clé privée dans l'environnement protégé seulement,
+`signing: selfsigned`) au lieu d'ad hoc rend l'exigence désignée stable d'une version à l'autre (identifiant et
+empreinte du certificat feuille) :
+- *gain* : les autorisations TCC (Accessibilité, Enregistrement de l'écran, Accès complet au disque, Microphone) et les
+  ACL du trousseau survivent aux mises à jour (*à vérifier au début de J14a*) ; rien à installer chez l'utilisateur ;
+- *risque* : celui qui vole ce certificat hérite de ces autorisations sur toutes les installations, alors que la remise
+  à zéro du chemin ad hoc limite aujourd'hui les dégâts par accident ; il ne vit donc jamais à portée des Nightly ;
+- *reste* : Gatekeeper à franchir une fois ; validation des bibliothèques livrées (`sherpa-onnx`, ONNX) sans identifiant
+  d'équipe *à vérifier*.
+J14a prépare les trois signatures (`developer-id`, `selfsigned`, `adhoc`) ; celle qui sert dépend des réponses du
+propriétaire.
 
 **Mécanisme de mise à jour** :
 
@@ -266,7 +285,7 @@ affiché.
 |---|---|---|
 | Sparkle (macOS) et WinSparkle (Windows) | éprouvés | deux cadres natifs à embarquer, un troisième chemin pour Linux ; leur clé EdDSA serait une seconde racine de confiance ; ils ne savent rien du démon ni du pty-host |
 | Un crate de mise à jour générique | peu de code | client HTTP embarqué ; même ignorance du démon |
-| **Mise à jour tenue par le démon, sur le manifeste signé de J11 et `net::fetch` de J12** (décision) | une seule racine de confiance (la clé de publication de J11) ; une seule sortie réseau ; le démon survit à l'app, donc il pose le paquet quand l'app quitte (rôle de ShipIt) ; il sait si des terminaux vivent | du code à écrire pour la pose par OS |
+| **Mise à jour tenue par le démon, sur le manifeste signé de J11 et `net::fetch` de J12** (décision) | des clés de publication de J11 aux rôles séparés (Stable, Nightly, fraîcheur, secours) ; une seule sortie réseau ; le démon survit à l'app, donc il pose le paquet quand l'app quitte (rôle de ShipIt) ; il sait si des terminaux vivent | du code à écrire pour la pose par OS |
 
 Décision : **le démon tient les mises à jour ; la confiance vient du manifeste signé de J11 ; le téléchargement de
 `net::fetch`** — pourquoi : J11 a déjà la clé, la vérification par `ring` et la bascule `current` avec version
@@ -279,7 +298,7 @@ et un client HTTP ; le démon est le seul processus qui vit pendant que l'app se
 |---|---|---|
 | Fichiers chiffrés à côté de la base | portable | une clé de chiffrement à garder… dans un fichier ; contraire à l'architecture §7 |
 | Coffre dans l'app | l'humain est là | l'app est fermée quand un bot, un rafraîchissement OAuth ou un relais MCP en a besoin |
-| **Trousseau du système, tenu par le démon signé, écrit par l'app seule, jamais relu par un client** (décision) | Keychain, Gestionnaire d'identifiants, Secret Service ; ACL liée à la signature, stable depuis J14a | sous Linux sans Secret Service (serveur sans session), pas de coffre |
+| **Trousseau du système, tenu par le démon, écrit par l'app seule, aucune requête ne rend une valeur** (décision) | Keychain, Gestionnaire d'identifiants, Secret Service ; ACL macOS liée à la signature (stable au chemin A ou au certificat auto-signé), aucune ACL par application sous Windows et GNOME Keyring (§5.8) | sous Linux sans Secret Service (serveur sans session), pas de coffre |
 
 Décision : **le démon tient le coffre par `keyring` ; aucune requête ne rend une valeur** — pourquoi : le démon possède
 l'état et lance les enfants qui en ont besoin (architecture §4) ; une valeur ne sort du démon que vers l'environnement
@@ -369,27 +388,52 @@ publication et le manifeste sont communs aux deux.
   - ou, dans un terminal, après avoir vérifié la somme du `.dmg` contre `SHA256SUMS` : `xattr -dr com.apple.quarantine
     /Applications/Nyris.app` ;
   - Windows : à l'alerte SmartScreen « Windows a protégé votre ordinateur », cliquer « Informations complémentaires »
-    (« More info ») puis « Exécuter quand même » ; vérifier d'abord la somme de l'installateur (`Get-FileHash`) ;
+    (« More info ») puis « Exécuter quand même » ; vérifier d'abord la somme de l'installateur (`Get-FileHash`). **Si
+    Smart App Control est actif** (fréquent sur un Windows 11 installé neuf), il bloque l'installateur non signé **sans
+    aucun contournement** : la seule voie est de désactiver Smart App Control (Sécurité Windows > Contrôle des
+    applications et du navigateur), ce qui est définitif ; la page le dit avant le téléchargement ;
+  - Homebrew : depuis Homebrew 5, `--no-quarantine` n'existe plus ; une app installée par le tap est en quarantaine, les
+    étapes macOS ci-dessus restent ;
   - Linux : rien de différent.
   **Conséquences** : les mises à jour, téléchargées par le démon avec `curl`, ne portent ni l'attribut de quarantaine ni
   la marque du web, donc Gatekeeper et SmartScreen ne se remontrent pas ; elles restent **vérifiées par le manifeste et
   la clé du projet** (§5.4), seule racine de confiance de ce chemin. En revanche, la signature ad hoc change à chaque
-  version : macOS **redemande les autorisations TCC** (Accessibilité, Enregistrement de l'écran, Automatisation : J12
-  §5.15, l'accord ad hoc est lié au cdhash) **et l'accès au trousseau** après chaque mise à jour ; la page Autorisations
-  (§5.13) le dit et rouvre chaque réglage. Pas de Secure Enclave par le trousseau (droit `keychain-access-groups`
-  absent : le plan J14i essaie une clé de l'enclave non permanente dont l'app garde le blob, sinon fichier 0600 comme
-  J11) ; pas de TestFlight (iOS par SideStore) ; pas de push APNs (§5.28). Le chemin B s'écarte de la règle de sécurité
-  du coordinateur (notarisation, Authenticode) : seul le propriétaire peut l'accepter.
-- **Clé de publication** (J11 décision 35) : P-256, privée dans les secrets de la CI, publique compilée dans `nyris`,
-  `nyris-daemon` et `nyris-app`. Décision : **une seconde clé publique, dite de secours, est compilée à côté ; sa partie
-  privée est hors ligne chez le propriétaire et ne signe qu'un manifeste de rotation** — pourquoi : J11 notait que
-  perdre la clé force une nouvelle clé « dans une version du client », ce qui ne se peut plus si la clé est volée (le
-  voleur signerait cette version). Un manifeste de rotation signé par la clé de secours retire la clé de la CI et en
-  nomme une nouvelle ; le client l'enregistre dans `<NYRIS_HOME>/update/keys.json` (liste des clés révoquées et de la
-  clé courante, elle-même signée par la clé de secours). Une rotation par la clé de la CI seule est refusée.
+  version : macOS **redemande les autorisations TCC** — Accessibilité, Enregistrement de l'écran, Automatisation (J12
+  §5.15, l'accord ad hoc est lié au cdhash), **Accès complet au disque de l'aide de J13** (le bot iMessage s'arrête sans
+  bruit après chaque mise à jour, en mode `auto` sans humain devant l'écran : J14b le signale dans « Besoin de vous »),
+  **Microphone** (dictée, J14s) — **et l'accès au trousseau** après chaque mise à jour. TCC garde l'ancienne entrée
+  cochée : l'humain doit la retirer (−) puis la rajouter ; la page Autorisations (§5.13) le dit et rouvre chaque
+  réglage. La clé de machine passe par l'enclave non permanente comme au chemin A (§5.8) ; pas de TestFlight (iOS par
+  SideStore) ; pas de push APNs (§5.28) ; la protection « Gestion des apps » de macOS repose sur l'identifiant
+  d'équipe : que le `rename` de `/Applications/Nyris.app` par le démon passe en ad hoc est *à vérifier au début de
+  J14a* (au chemin A, `NSUpdateSecurityPolicy` ou la même équipe sur le démon copié). Le chemin B s'écarte de la règle
+  de sécurité du coordinateur (notarisation, Authenticode) : seul le propriétaire peut l'accepter.
+- **Clés de publication** (J11 décision 35, P-256, publiques compilées dans `nyris`, `nyris-daemon` et `nyris-app`).
+  Décision : **quatre clés aux rôles séparés** — pourquoi : avec une seule clé, un flux compromis sur `main` signerait un
+  manifeste `channel: stable` et la validation manuelle ne protégerait rien (question 1 de la vérification) :
+  - **clé Stable** : signe les manifestes Stable et RC ; privée **seulement** dans l'environnement protégé à validation
+    manuelle ;
+  - **clé Nightly** : signe les Nightly, dans l'environnement automatique ; le client ne l'accepte que pour
+    `channel == nightly` ;
+  - **clé de fraîcheur** (rôle *timestamp* de TUF, §5.4) : signe chaque semaine un petit fichier de fraîcheur, dans
+    l'environnement automatique ; la voler permet un gel, jamais une pose ;
+  - **clé de secours** : hors ligne chez le propriétaire, ne signe que les rotations.
+  Les **identités de signature du système** (Developer ID, clé d'API de notarisation, accès Authenticode, certificat
+  auto-signé) ne vivent que dans l'environnement protégé ; les Nightly sont signées **ad hoc** (plancher `signing`
+  refusé par Stable et RC). Toutes les actions tierces des flux sont épinglées par SHA.
+- **Rotation et révocation.** Décision : **`keys.json` signé par la clé de secours, à une URL fixe de la publication
+  glissante (`channel-keys`), lu à chaque vérification ; champ `seq` croissant, le client garde le plus haut `seq` vu et
+  refuse un `keys.json` plus ancien ; chaque publication suivante compile la liste des clés révoquées** — pourquoi :
+  sans `seq` une ancienne rotation se rejoue ; sans liste compilée, supprimer `<NYRIS_HOME>/update/keys.json` (ou
+  réinstaller) ferait revenir une clé volée. Une rotation signée par une clé de publication seule est refusée.
+- **Urgence.** Décision : **forme d'Orca (`updater-emergency-policy`) dans le manifeste signé : `min_safe_version` et
+  `security: true`** — pourquoi : un correctif de sécurité ne doit pas attendre `update.delay_days`. `security: true`
+  passe outre le délai ; une version installée sous `min_safe_version` affiche un bandeau rouge « Mise à jour de
+  sécurité requise » et, en mode `off`, une notification une fois par jour.
 - **Séparation par usage** : la signature porte sur `nyris-release/v1\0<usage>\0` suivi des octets du fichier, où
-  `<usage>` vaut `manifest`, `sums` ou `rotation` ; même règle que les preuves de J11 §5.2. J11 vérifie `SHA256SUMS`
-  sous l'usage `sums` : J14a porte l'amendement dans J11i (§8, écarts).
+  `<usage>` vaut `manifest`, `freshness`, `sums` ou `rotation` ; même règle que les preuves de J11 §5.2. Décision :
+  **J11i passe au manifeste signé ; `SHA256SUMS` reste pour les humains** — pourquoi : sans version dans `SHA256SUMS`,
+  un vieux fichier valide ferait poser un ancien démon géré (amendement de J11i porté par J14a, §8.5).
 
 ### 5.3 Paquets par OS (J14a ; l. 785, 797, 805, 819, 821 ; J1 §5.3 ; J12 l. 527, 730 ; J2 §8)
 
@@ -403,7 +447,9 @@ publication et le manifeste sont communs aux deux.
   **NSIS par utilisateur, pas de MSI en v1** — pourquoi : la ligne accepte « .msi ou .exe » ; NSIS est sous licence
   zlib et c'est le chemin d'Orca ; une installation par utilisateur se met à jour sans UAC ; WiX demande des conditions
   de licence nouvelles pour son outil. Disposition : `app-<version>\` (binaires), `Nyris.exe` (lanceur stable minuscule
-  qui lit `current` et lance la version), `bin\nyris.cmd` ajouté au `PATH` de l'utilisateur
+  qui lit `current` et lance la version), `bin\nyris.exe` ajouté au `PATH` de l'utilisateur (petit lanceur `.exe`,
+  jamais un `.cmd` : les hooks d'agents lui passent des arguments, et l'échappement de `cmd` est la classe de failles
+  « BatBadBut ») ; `NYRIS_CLI` vise ce lanceur stable, jamais `app-<version>\` que le nettoyage supprime
   (`HKCU\Environment`, puis `WM_SETTINGCHANGE`). L'installateur pose : le schéma `nyris` et les associations
   (`HKCU\Software\Classes`), l'entrée de désinstallation (`HKCU\...\Uninstall\Nyris`), l'inscription « navigateur »
   facultative de J12 (`RegisteredApplications`, capacités `http`/`https`/`.html` ; l'utilisateur choisit dans les
@@ -412,7 +458,10 @@ publication et le manifeste sont communs aux deux.
   `OpenConsole.exe` (l. 780) dans `app-<version>\conpty\` ; le lanceur élevé `nyris-elevate.exe` (l. 779, §5.17).
 - **Linux** : AppImage (x86_64, aarch64), `.deb` et `.rpm` qui installent dans `/usr/lib/nyris/` avec `/usr/bin/nyris`
   et `/usr/bin/nyris-app` ; fichier `.desktop` (icônes PNG 16 à 512, `MimeType=x-scheme-handler/nyris;inode/directory;
-  text/plain;`) ; dépôts `apt` et `dnf` statiques publiés sur GitHub Pages par la CI, signés (§5.2). Les plafonds
+  text/plain;`) ; dépôts `apt` et `dnf` statiques publiés sur GitHub Pages par la CI, signés (§5.2), avec Stable et RC
+  seulement (pas de Nightly) et les deux dernières versions (retour arrière par `apt` ou `dnf` possible, taille de
+  Pages tenue) ; configuration côté client `Signed-By` (deb822), `gpgcheck=1` et `repo_gpgcheck=1`, clé RSA-4096 pour
+  les vieux `rpm`. Les plafonds
   systemd et le service utilisateur restent ceux de J0 et J11.
 - **Homebrew** (l. 821) : un tap du projet (`<org>/homebrew-nyris`) avec les casks `nyris` et `nyris@rc`
   (`auto_updates true`, `binary` qui expose `nyris`, `depends_on macos:`), mis à jour par la CI à chaque publication ;
@@ -438,23 +487,31 @@ publication et le manifeste sont communs aux deux.
 - `nyris-release.json` : `{ schema: 1, version, channel, published_at, expires_at, notes_url, min_os: { macos, windows,
   linux_glibc }, artifacts: [{ name, platform, arch, kind (dmg|zip|exe|appimage|deb|rpm|server-tar), size, sha256 }] }`.
   `SHA256SUMS` en est tiré (forme de J11). `expires_at` = `published_at` + 120 jours.
-- **Vérification** (fonction pure, `nyris-runtime`) : signature par une clé compilée non révoquée (§5.2) ; `schema`
-  connu ; `channel` égal au canal demandé ; `version` strictement plus grande que la version installée, sauf retour
-  arrière demandé par l'humain ; `published_at` ≤ maintenant + 1 jour ; manifeste expiré → la mise à jour reste
-  proposée mais l'avis « Aucune publication récente vérifiée » s'affiche (gel possible par un miroir) ; `size` ≤ 400 Mio.
+- **Vérification** (fonction pure, `nyris-runtime`) : signature par la clé du canal (Stable et RC : clé Stable ;
+  Nightly : clé Nightly), non révoquée (§5.2) ; `schema` connu ; `channel` égal au canal demandé ; `version`
+  strictement plus grande que la version installée, sauf retour arrière demandé par l'humain ; `published_at` ≤
+  maintenant + 1 jour et **≥ le plus haut `published_at` déjà vu pour ce canal** (gardé par le client) ; `size` ≤
+  400 Mio ; `signing` de chaque paquet ≥ celui de la version installée (A ne redescend jamais vers B).
+- **Fraîcheur.** Décision : **un fichier `freshness.json` `{ channel, version, sha256 du manifeste, expires_at = +14 j }`
+  signé chaque semaine par la clé de fraîcheur ; un manifeste sans fraîcheur valide n'est pas posé (avis « Aucune
+  publication récente vérifiée »)** — pourquoi : un miroir ou une autorité ajoutée (proxy d'entreprise, §5.23)
+  pourrait servir 120 jours un vieux manifeste valide ; re-signer le manifeste chaque semaine par la clé Stable
+  exigerait une validation manuelle hebdomadaire ou mettrait cette clé dans l'automatisation. `expires_at` du manifeste
+  reste 120 jours ; un manifeste expiré n'est pas posé non plus (`update_stale`, même avis).
 - **Hôtes par usage** (ajout à `net::fetch`) : l'usage `update` n'accepte que `github.com` (chemin
   `/<org>/nyris/releases/download/…`) et les hôtes de stockage vers lesquels GitHub redirige (liste au plan, *à
   vérifier*) ; toute autre destination → `net_host_refused`. `--max-filesize` = `size` du manifeste ; `--max-time` 30
   min pour un paquet, 10 s pour le manifeste.
-- **Après téléchargement** : taille, puis SHA-256, puis **signature du système** — macOS : `codesign --verify --deep
-  --strict` et `spctl --assess --type execute` sur le `.app` extrait, identifiant d'équipe lu par `codesign -dv` égal à
-  celui compilé ; Windows : `WinVerifyTrust` et sujet du certificat égal à celui compilé ; Linux : rien de plus que le
-  manifeste (l'AppImage n'a pas de vérification système). Au chemin B, macOS vérifie `codesign --verify --deep
-  --strict` de la signature ad hoc et Windows ne vérifie rien de plus que le manifeste ; le champ `signing` de chaque
-  paquet doit être au moins égal à celui de la version installée (A ne redescend jamais vers B). Un échec supprime le
-  téléchargement et le signale
-  (`update_signature`, `update_checksum`, `update_os_signature`) ; une signature fausse du manifeste arrête tout jusqu'à
-  la prochaine vérification.
+- **Après téléchargement** : taille, puis SHA-256, puis **signature du système** au chemin A — macOS : `codesign
+  --verify --deep --strict` et `spctl --assess --type execute` sur le `.app` extrait, identifiant d'équipe lu par
+  `codesign -dv` égal à celui compilé ; Windows : `WinVerifyTrust` et sujet du certificat égal à celui compilé, avec un
+  délai de 30 s et un message distinct (« Vérification Authenticode bloquée : révocation injoignable ou outil de
+  sécurité ») — elle peut caler sur la révocation ou un EDR (Orca le traite à part). Linux : rien de plus que le
+  manifeste. Au chemin B, `codesign --verify` d'une signature ad hoc **ne prouve aucune origine** (n'importe qui en
+  refait une) et ne compte pas comme contrôle : seul le manifeste fait foi ; au certificat auto-signé, l'empreinte du
+  certificat feuille est comparée à celle compilée. Un échec supprime le téléchargement et le signale
+  (`update_signature`, `update_checksum`, `update_os_signature`, `update_stale`) ; une signature fausse du manifeste
+  arrête tout jusqu'à la prochaine vérification.
 
 ### 5.5 Mises à jour : vérifier, télécharger, poser (J14b ; l. 786, 798, 802 ; J4 §8 ; J12 l. 729)
 
@@ -463,10 +520,13 @@ publication et le manifeste sont communs aux deux.
   (Orca) ; une publication dont la date est inconnue ou plus jeune que le délai n'est pas proposée. Cadence d'Orca :
   une vérification 2 min après le lancement du démon puis toutes les 24 h, nouvel essai à 1 h doublé jusqu'à 6 h.
   « Vérifier maintenant » dans les réglages, le menu de l'app et `nyris update check`.
-- **Téléchargement** dans `<NYRIS_HOME>/update/<version>/`, reprise après coupure, vérifié (§5.4), puis **préparé** :
-  macOS extrait par `ditto -x -k` dans `/Applications/.Nyris-<version>.app` (à côté de la cible, pour que la pose soit
-  un `rename` sur le même volume ; si `/Applications` n'est pas inscriptible par l'utilisateur, le mode devient
-  `notify` et « Installer » ouvre le `.dmg`) ; Windows garde l'installateur ; Linux AppImage écrit
+- **Téléchargement** dans `<NYRIS_HOME>/update/<version>/` (0700), reprise après coupure, vérifié (§5.4), puis
+  **préparé dans ce même dossier** : macOS extrait par `ditto -x -k` (le `.app` est agrafé **avant** d'être mis dans le
+  `.zip` par la CI) ; si `/Applications` n'est pas inscriptible par l'utilisateur, le mode devient `notify` et
+  « Installer » ouvre le `.dmg`. Décision : **revérifier juste avant la pose** (somme de l'archive, puis signature du
+  système au chemin A), **puis** déplacer dans `/Applications/.Nyris-<version>.app` et faire le `rename`** — pourquoi :
+  un `.app` préparé des heures dans un dossier inscriptible pourrait être remplacé entre la vérification et la pose.
+  Windows revérifie l'installateur juste avant de le lancer ; Linux AppImage écrit
   `<chemin>.nyris-<version>` à côté de l'AppImage ; `.deb` et `.rpm` : rien à préparer, la mise à jour passe par le
   gestionnaire de paquets (« Mettre à jour avec apt » montre la commande, Nyris ne demande jamais `sudo`).
 - **Pastille** (l. 798) : dans la barre de gauche et la barre d'état (J4 §8), « Mise à jour 1.2.0 » avec la progression,
@@ -474,13 +534,15 @@ publication et le manifeste sont communs aux deux.
   de J9). Notification « mise à jour disponible » (J6 l. 337), une fois par version.
 - **Pose sur macOS** (rôle de ShipIt) : l'app demande `UpdateApply` ; le démon répond, l'app ferme ses fenêtres et
   quitte (terminaux et agents vivent dans le pty-host) ; le démon attend la fin du processus de l'app (10 s), puis :
-  1. `VACUUM INTO <NYRIS_HOME>/update/previous/nyris.db` si la nouvelle version porte des migrations (§5.6) ;
+  1. revérifie le paquet préparé (§5.5, « Téléchargement ») ; la copie de la base, elle, est faite par l'exécuteur
+     de migrations de la nouvelle version à son premier démarrage (§5.6) ;
   2. `rename(/Applications/Nyris.app → <NYRIS_HOME>/update/previous/Nyris.app)` si le volume est le même, sinon
      `/Applications/.Nyris-previous.app`, puis `rename(.Nyris-<version>.app → Nyris.app)` ;
   3. copie des binaires du démon et du pty-host dans `<NYRIS_HOME>/bin/<version>/`, bascule atomique de `bin/current`
      (lien créé à côté puis `rename`, comme J11) ;
-  4. écrit `update/pending.json` (`{ from, to, started_at, daemon_starts: 0, app_launches: 0, daemon_ok: false, app_ok: false }`) ;
-  5. relance l'app (`open -a` par LaunchServices) et se retire proprement ; launchd ou l'app relance le démon depuis
+  4. écrit `update/pending.json` (`{ from, to, posed_at, daemon_starts: 0, app_launches: 0, daemon_ok: false, app_ok: false }`) ;
+  5. relance l'app **par son chemin absolu** (`/Applications/Nyris.app/Contents/MacOS/nyris-app` ; `open -a` peut
+     ouvrir une autre copie, J12 l'a écarté) et se retire proprement ; launchd ou l'app relance le démon depuis
      `bin/current`, qui reprend le pty-host par le *handover* de J2.
 - **Pose sur Windows** : l'installateur silencieux écrit `app-<version>\` et bascule `current` du lanceur ; aucune
   fenêtre n'a besoin de se fermer (la nouvelle version sert au prochain lancement) ; le démon se met à jour comme
@@ -495,10 +557,13 @@ publication et le manifeste sont communs aux deux.
   pourquoi : changer de pty-host ferme tous les shells ; J6 relance alors les agents sur leur session (reprise), mais un
   shell sans agent perd son état. Le geste dit combien de terminaux se fermeront et lesquels ont un agent relancé.
   `nyris daemon restart` sans option redémarre le démon seul (terminaux gardés), ce que faisait `terminal-daemon
-  restart` d'Orca pour son hôte de terminaux. **Règle de compatibilité** : le démon N parle la version de protocole du
-  pty-host de N et celle de N−1 (négociée à la poignée de main, comme les capacités) ; une publication qui ne la tient
-  pas est refusée par la CI (test de reprise du pty-host N−1 par le démon N). Sans elle, reporter le pty-host tuerait
-  les terminaux ou ferait boucler le démon.
+  restart` d'Orca pour son hôte de terminaux. Décision : **règle de retenue d'Orca (`updater-daemon-protocol-hold`) :
+  aucune pose ni aucun retour (automatique ou à la main) vers un démon dont le protocole est plus bas que celui du
+  pty-host qui tourne ; le geste dit alors « Redémarrer les terminaux d'abord »** — pourquoi : un pty-host N peut avoir
+  pris la main, puis le démon revenir en N−1 qui ne le parle pas : terminaux morts ou démon qui boucle. La compatibilité
+  s'exprime en **versions de protocole**, pas de publication : le démon parle toutes les versions depuis le plus vieux
+  pty-host encore admis (`min_pty_protocol` du manifeste), ce qui couvre un pty-host resté plusieurs versions derrière ;
+  la CI rejoue la reprise de chaque version admise.
 - **Mode `auto`** : la pose a lieu quand l'app quitte d'elle-même, ou après 10 min sans entrée clavier ni souris si
   aucune fenêtre n'a de saisie en cours (brouillon de composer non vide, fichier modifié non enregistré : Orca
   `automatic-install-blocking-work`) ; jamais pendant un appel `UpdateApply` d'un autre appareil en attente de preuve.
@@ -516,28 +581,41 @@ publication et le manifeste sont communs aux deux.
 
 ### 5.6 Santé et retour arrière (J14b)
 
-- **Migrations** : chaque publication déclare dans le manifeste si elle ajoute des migrations ; si oui, la base est
-  copiée par `VACUUM INTO` avant la pose (§5.5, étape 1) ; une seule copie gardée (`update/previous/`).
-- **États** (un seul jeu de noms) : `pending.json` porte `daemon_starts`, `app_launches`, `daemon_ok` et `app_ok` ;
-  la version est **saine** quand `daemon_ok` et `app_ok` sont vrais, et `pending.json` est alors **supprimé** (écriture
-  atomique du retrait, puis suppression de `update/previous/nyris.db` au bout de 7 jours).
+- **Copie avant migration.** Décision : **la copie `VACUUM INTO <NYRIS_HOME>/update/previous/nyris.db` est faite par
+  l'exécuteur de migrations lui-même, à chaque démarrage qui trouve un schéma plus ancien, quel que soit le chemin de la
+  mise à jour** — pourquoi : `apt`, `dnf`, `brew upgrade` ou un `.app` glissé à la main ne passent pas par le démon, et
+  l'anti-objectif « base migrée sans copie » doit tenir pour eux aussi. Une seule copie gardée.
+- **États** (un seul jeu de noms) : `pending.json` porte `posed_at`, `daemon_starts`, `app_launches`, `daemon_ok` et
+  `app_ok` ; la version est **saine** quand `daemon_ok` et `app_ok` sont vrais, et `pending.json` est alors **supprimé**.
+- **Fenêtre de santé.** Décision : **le retour automatique n'est possible que dans les 15 minutes après la pose, et ne
+  restaure la base que si la migration date de moins de 15 minutes ; passé ce délai, la décision revient à l'humain**
+  — pourquoi : `pending.json` est inscriptible par tout processus de l'utilisateur ; un agent qui réécrit les compteurs
+  ou tue le démon trois fois ne doit pas pouvoir faire revenir une version ni écraser des heures de données.
 - **Santé du démon** : au tout début de `main`, avant d'ouvrir la base, le démon lit `update/pending.json`, incrémente
-  `daemon_starts` (écriture atomique) ; s'il atteint 3 avec `daemon_ok` faux, il rebascule `bin/current` vers la
-  version précédente, restaure la base copiée si la nouvelle version l'a migrée, note la version comme « écartée » et
-  s'exécute en version précédente. Il passe `daemon_ok` après sa poignée de main avec le pty-host et ses migrations.
-- **Santé de l'app** : l'app passe `app_ok` quand elle a peint sa première image et fini sa poignée de main avec le
-  démon ; chaque lancement incrémente `app_launches`. Si `app_launches` atteint 2 avec `app_ok` faux (60 s par
-  lancement), le démon (ancien ou nouveau) repose le paquet précédent et relance l'app précédente. Si l'app ne lance
-  pas le démon (binaire illisible), le lanceur de J0 (`ensure_daemon`) voit 3 échecs et appelle `nyris update rollback
-  --automatic`. Ce chemin ne demande pas de preuve humaine mais **vérifie lui-même les compteurs**, quel que soit
-  l'appelant : il ne fait rien sans `pending.json`, ni tant que `daemon_starts < 3` et que l'app n'a pas atteint son
-  seuil ; appelé depuis un terminal marqué « agent », il sort avec 3. Un retour automatique ne revient jamais plus loin
-  que la version précédente gardée.
+  `daemon_starts` (écriture atomique) ; s'il atteint 3 avec `daemon_ok` faux dans la fenêtre, le **démon précédent**
+  reprend la main (voir « Qui exécute le retour ») ; il passe `daemon_ok` après sa poignée de main avec le pty-host et
+  ses migrations.
+- **Santé de l'app.** Décision : **le démon compte lui-même les lancements de l'app** — pourquoi : une app qui meurt à
+  `exec` (signature invalide, bibliothèque manquante, `min_os`) n'incrémenterait jamais un compteur qu'elle tient. Après
+  chaque lancement par le démon, sans poignée de main dans les 60 s, c'est un échec compté ; deux échecs dans la
+  fenêtre → retour du paquet.
+- **Qui exécute le retour.** Décision : **le code du retour vit dans le démon précédent (macOS, Linux) ou dans le
+  lanceur stable (Windows), jamais dans la version posée** — pourquoi : appeler `nyris update rollback --automatic`
+  ferait tourner le `nyris` de la version cassée, et macOS n'a pas de lanceur stable. Le démon précédent reste dans
+  `bin/<précédente>/` ; launchd, systemd ou la tâche planifiée le relancent par `bin/previous` quand `bin/current`
+  échoue trois fois ; il lit `pending.json`, rebascule `bin/current`, repose le paquet gardé, restaure la base si la
+  règle de fenêtre le permet, marque la version « écartée » et relance l'app précédente par son chemin absolu.
+- **Ce qu'un agent peut faire, dit franchement** : provoquer, dans la fenêtre, un retour vers la version précédente
+  gardée ; rien de plus ancien, rien après 15 minutes.
+- **Après une restauration de la base** : le coffre est réconcilié (entrées du trousseau sans ligne listées, à garder
+  ou supprimer), et l'avis du retour nomme les appareils appairés et les jetons OAuth MCP perdus depuis la pose.
 - **Retour à la main** : « Revenir à la version précédente » (Réglages > Mises à jour), `nyris update rollback` :
-  pose la version gardée ; si la base avait été migrée, le dialogue dit « Les changements faits depuis la mise à jour
-  (il y a 2 h) seront perdus : projets ajoutés, réglages, historique » et propose « Revenir sans restaurer la base »
-  seulement si la version précédente accepte un schéma plus récent (migrations additives, champ du manifeste
-  `reads_newer_schema`). Seul retour à une version plus ancienne permis.
+  pose la version gardée ; si la base avait été migrée et que sa copie existe, le dialogue dit « Les changements faits
+  depuis la mise à jour (il y a 2 h) seront perdus : projets ajoutés, réglages, historique » ; « Revenir sans restaurer
+  la base » n'est proposé que si la version précédente accepte un schéma plus récent (`reads_newer_schema` du
+  manifeste) ; **sans copie** (supprimée 7 jours après la santé), le retour n'est possible que si `reads_newer_schema`
+  est vrai, sinon refusé avec la raison. Seul retour à une version plus ancienne permis, et toujours soumis à la règle
+  de retenue du pty-host (§5.5).
 - **Nettoyage** : `bin/<version>/` d'une version que plus aucun processus n'exécute (pid enregistrés du démon et du
   pty-host) est supprimé, sauf la précédente ; les téléchargements de plus de 30 jours aussi.
 - **Version écartée** : n'est plus proposée ; la suivante l'est.
@@ -545,7 +623,7 @@ publication et le manifeste sont communs aux deux.
 ### 5.7 Canaux, systèmes, builds locales (J14b ; l. 614, 802–804)
 
 - **Canaux** : Stable (défaut), RC (avant chaque version mineure, et chaque plan fini pendant J14), Nightly (chaque nuit
-  depuis la branche principale si elle a changé ; signée comme les autres) — Nightly couvre le canal « Nightly » de
+  depuis la branche principale si elle a changé ; manifeste signé par la clé Nightly, paquets signés ad hoc, §5.2) — Nightly couvre le canal « Nightly » de
   T3Code et le canal « perf » d'Orca. Passer de RC à Stable ne fait jamais redescendre : Nyris attend que Stable
   dépasse la version installée (Orca). Les démons gérés de J11 suivent le canal de la machine qui les installe.
 - **Version minimale de l'OS** (l. 804) : si la publication demande un OS plus récent (`min_os`), elle n'est pas
@@ -567,8 +645,11 @@ publication et le manifeste sont communs aux deux.
 - **Stockage** : `keyring`, service `dev.nyris.app`, compte `<nom>` ; macOS : trousseau de session, ACL de l'exigence
   désignée du démon (Developer ID au chemin A ; au chemin B, cdhash ad hoc : accès redemandé après chaque mise à
   jour, §5.2) ; Windows : Gestionnaire d'identifiants (protégé par DPAPI) ; Linux : Secret Service
-  (GNOME Keyring, KWallet) par D-Bus (l. 816). Sans Secret Service (serveur sans session graphique), `vault.v1`
-  s'annonce `unavailable` : chaque page qui voudrait un secret dit « Aucun trousseau sur cette machine : posez la
+  (GNOME Keyring, KWallet) par D-Bus (l. 816). `keyring` 4.x en mode `v1` (trousseau fichier sous macOS,
+  Gestionnaire d'identifiants, Secret Service par `zbus`) ; jamais le magasin `protected`, qui exige un profil
+  d'approvisionnement ; une valeur du Gestionnaire d'identifiants est limitée à 2 560 octets : au-delà, refus avec la
+  raison. Sans Secret Service (serveur sans session graphique, démon géré lancé par SSH qui ne débloque pas le trousseau
+  de session : *à vérifier au plan*), `vault.v1` s'annonce `unavailable` et `VaultSet` y est refusé : chaque page qui voudrait un secret dit « Aucun trousseau sur cette machine : posez la
   variable dans le profil de votre shell » (la voie de J8 et J10 reste) ; jamais de fichier en clair. « Electron
   safeStorage » d'Orca : sans objet (l. 815).
 - **Table `vault_entries`** (noms seulement) : `name`, `kind` (`token`, `oauth`, `password`, `api_key`, `key`),
@@ -576,22 +657,39 @@ publication et le manifeste sont communs aux deux.
   valeur n'est que dans le trousseau.
 - **Protocole** : `VaultSet { name, value, kind, owner }` (app locale seulement, geste humain ; refusé sur un lien et
   depuis la CLI d'un agent), `VaultDelete`, `VaultList` (noms et états), `VaultTest { name }` (le propriétaire du secret
-  fait un appel d'essai). Aucune requête ne rend une valeur. La valeur arrive dans un message que le démon met à zéro
-  (`zeroize`, au lock) après l'écriture.
+  fait un appel d'essai). La valeur arrive dans un message que le démon met à zéro (`zeroize`, au lock) après
+  l'écriture.
+- **Ce que le coffre garantit.** Décision : **la promesse est « aucune requête du protocole ne rend une valeur », pas
+  davantage** — pourquoi : le Gestionnaire d'identifiants de Windows et GNOME Keyring n'ont pas d'ACL par application
+  (tout processus de l'utilisateur lit `dev.nyris.app/<nom>` par `CredRead` ou `secret-tool lookup`) ; un secret posé
+  dans l'environnement d'un agent ou d'un terminal est lisible par ce processus, et un `echo $X` dans un terminal part
+  dans le flux vers le téléphone et le client web. Le coffre protège au repos et contre le protocole, pas contre un code
+  du même utilisateur sous Linux et Windows (KWallet demande un accord par application : *à vérifier*), ni contre ce
+  qu'un enfant choisit d'afficher. La page Secrets l'écrit en tête.
+- **Un coffre par machine.** Décision : **une valeur ne traverse jamais le lien de J11 ; chaque machine a son coffre et
+  `mcp exec` s'exécute sur la machine qui tient le secret** — pourquoi : le lien sert des appareils de portées
+  différentes ; un secret qui voyage multiplie ses lieux de fuite.
 - **Usage** : une référence `vault:<nom>` remplace une variable d'environnement partout où J8, J10, J11 et J13 en
   prenaient une (`token_env`, `${NOM}` des serveurs MCP, sources de tickets, connecteurs). À l'appel, le démon lit le
-  secret et le met **dans l'environnement du seul enfant** qui en a besoin (`curl` gardé avec `--variable %NOM`, serveur
-  MCP lancé par `mcp exec`, agent lancé avec une variable déclarée) ; il est retiré des autres enfants (règle « contrôle
-  Q4 » de J10).
-- **Clé de machine matérielle** (J11 §5.2, décisions 7 et 9) : sous macOS, `link/client.key` et la clé d'hôte passent
-  dans le Secure Enclave (`SecKeyCreateRandomKey`, `kSecAttrTokenIDSecureEnclave`, non exportable ; le droit
-  `keychain-access-groups` et son profil d'approvisionnement Developer ID sont *à vérifier au plan*) ; sous Windows, dans
-  le fournisseur de clés de la plateforme (TPM) par CNG, avec Windows Hello pour la clé humaine si présent ; sous Linux,
-  dans le TPM 2.0 par `tss-esapi` (Apache-2.0, lie la `libtss2` du système, BSD) quand `/dev/tpmrm0` est accessible à
-  l'utilisateur (groupe `tss`) : clé P-256 non exportable sous la clé primaire de stockage, seul son blob chiffré est
-  dans `NYRIS_HOME` ; sans TPM accessible, fichier 0600 inchangé et `nyris doctor` le dit. Les délégations de J11 §5.11 sont alors signées par
-  cette clé : un programme qui lit les fichiers de l'utilisateur ne peut plus ouvrir un tunnel « app ». La clé X25519
-  du lien (Noise) reste une clé logicielle, chiffrée au repos par une clé du coffre.
+  secret et le donne **au seul enfant** qui en a besoin : à `curl` gardé **par son entrée standard** (`--variable
+  NOM@-` ou `-K -`), jamais par son environnement — Décision, pourquoi : l'environnement d'un processus se lit par `ps
+  eww` ou `/proc/<pid>/environ` (J10 §5.2) ; au serveur MCP lancé par `mcp exec` et à l'agent lancé avec une variable
+  déclarée, par leur environnement (dit sur la page Secrets) ; il est retiré des autres enfants (règle « contrôle Q4 »
+  de J10).
+- **Clé de machine matérielle** (J11 §5.2, décisions 7 et 9). Décision : **sous macOS, une clé du Secure Enclave non
+  permanente dont l'app garde le blob, dans les deux chemins ; jamais le droit `keychain-access-groups` sur le démon
+  nu** — pourquoi : ce droit et le trousseau à protection des données exigent un profil d'approvisionnement, qu'un
+  binaire copié dans `<NYRIS_HOME>/bin/<version>/` ne peut pas porter (AMFI le tuerait au lancement) ; la clé non
+  permanente ne demande aucun droit de trousseau. *À vérifier au début de J14i* : la création depuis un binaire sans
+  profil et la voie depuis Rust (CryptoKit est en Swift ; `SecKey` n'a peut-être pas d'équivalent de
+  `dataRepresentation`) ; repli : fichier 0600. Sous Windows, fournisseur de clés de la plateforme (TPM) par CNG en
+  ECDSA P-256 (J11 : « P-256 partout ») ; Windows Hello seulement si son algorithme est P-256 (`KeyCredentialManager`
+  crée peut-être des clés RSA-2048 : *à vérifier au début de J14i*), sinon CNG sans Hello. Sous Linux, **repli
+  logiciel** : fichier 0600 inchangé, comme J11 (TPM sous Linux coupé, §8.5). Les délégations de J11 §5.11 sont alors
+  signées par cette clé. **Ce que le matériel garantit** : la clé est **non copiable hors de la machine** ; un blob
+  sans politique d'autorisation reste **utilisable par tout processus de l'utilisateur sur la même machine** — il
+  protège contre l'exfiltration, pas contre un code local. La clé X25519 du lien (Noise) reste une clé logicielle,
+  chiffrée au repos par une clé du coffre.
 - **Avis de migration** (l. 817, « Legacy encryption notice ») : au premier lancement de J14i, les clés en fichiers de
   J11 sont déplacées dans le coffre ou l'enclave, l'ancien fichier écrasé puis supprimé, et un avis unique le dit avec
   la liste. « Install-dir ACL fixes » : sous Windows, Nyris vérifie au lancement que son dossier d'installation et
@@ -684,6 +782,11 @@ publication et le manifeste sont communs aux deux.
   de phrase de passe), à côté de l'import de `~/.ssh/config` par `ssh -G`.
 - **Comptes d'agents** : listés (« 2 comptes Claude dans Orca »), jamais copiés : leurs identifiants restent où les CLI
   les ont mis ; J6d les retrouve par leur dossier.
+- **Durcissement** (réponses de la vérification) : noms de thèmes assainis (ni `..` ni `/`) ; alias SSH commençant
+  par `-` refusés et `ssh --` partout ; la copie instantanée de `profile-state.db` va dans un dossier 0700 supprimé
+  après l'import (elle contient les secrets d'Orca) ; clés inconnues montrées par **nom** seulement ; une transaction par
+  domaine, `settings.json` écrit une seule fois ; provenance par clé (`imported_from_orca` avec l'empreinte de la
+  valeur) pour savoir ce qui a « changé dans Nyris ».
 - **Fin de la cohabitation** : la dernière page de l'assistant dit ce qui reste d'Orca (hooks d'Orca dans les
   configurations d'agents, CLI `orca`, service `orcad`) et propose « Ouvrir le désinstallateur d'Orca » ; Nyris n'y
   touche jamais (architecture §5).
@@ -738,7 +841,17 @@ publication et le manifeste sont communs aux deux.
   - motifs de secrets : le détecteur des messages sortants de J13 (préfixes connus : `ghp_`, `github_pat_`, `glpat-`,
     `sk-`, `xox[bp]-`, `AKIA`, clés PEM, JWT, chaînes à forte entropie de 32 caractères et plus) → `<secret>` ;
     valeurs du coffre connues du démon → `<secret>` ;
-  - adresses e-mail → `<email>` ; adresses IP privées → `<ip>`.
+  - adresses e-mail → `<email>` ; adresses IP (IPv4, IPv6, 100.64/10, publiques) → `<ip>` ; noms `*.ts.net` et alias
+    SSH → `<hôte>` ;
+  - chemins Windows (`C:\Users\x`, formes échappées `\\`, noms courts `X~1`), UNC `\\wsl.localhost\<distro>\home\x`,
+    `/mnt/c/Users/x`, `/Volumes/<nom>` ;
+  - noms de dépôts dans les URL distantes, noms de branches et d'espaces → `<dépôt>`, `<branche>`, `<espace>` ;
+  - préfixes ajoutés : `gho_`, `ghu_`, `ghs_`, `ghr_`, `sk_live_`, `AIza`, `hf_`, `npm_`, `xapp-`, jetons de bot
+    Telegram (`\d+:[A-Za-z0-9_-]{35}`) ; les SHA git de 40 caractères hexadécimaux sont exemptés de l'entropie ;
+  - URL à capacité : sujets ntfy, routes `/h/`, liens de gists secrets → `<lien>` ;
+  - rapports `.ips` : seulement l'exception et les cadres, jamais `crashReporterKey` ni les UUID de machine (ce serait
+    un identifiant d'installation) ;
+  - captures jointes à un avis : avertissement « vérifiez le contenu de l'image » (aucun nettoyage d'image).
 - **Plantages** (l. 810) : un crochet de panique Rust dans chaque binaire écrit `<NYRIS_HOME>/crashes/<horodatage>-
   <processus>.json` (version, OS, architecture, message, pile symbolisée, 50 dernières lignes de journal, dernières
   actions de l'app) ; les plantages natifs sont lus au lancement suivant dans les rapports du système (macOS :
@@ -756,12 +869,9 @@ publication et le manifeste sont communs aux deux.
   au-delà de 2 s, il note le début du gel, la dernière action en cours (nom de commande ou de requête) et les
   1 000 dernières entrées du journal de l'app ; s'il dure plus de 10 s et que l'app est tuée, le marqueur reste et le
   lancement suivant propose le rapport (« gel précédent, 34 s, pendant : ouvrir le graphe git »). Le démon fait de même
-  pour ses fils d'exécution bloquants. **Pile du fil gelé** : au-delà de 2 s, le fil de garde prend jusqu'à trois
-  échantillons de la pile du fil principal par la remontée des pointeurs de cadre (binaires publiés compilés avec
-  `-C force-frame-pointers=yes`, 128 cadres au plus) — macOS : `thread_suspend`, `thread_get_state`,
-  `mach_vm_read_overwrite`, `thread_resume` ; Windows : `SuspendThread`, `GetThreadContext`, `ResumeThread` ; Linux :
-  `pthread_kill` d'un signal temps réel dont le gestionnaire ne fait que remonter les cadres dans un tampon préalloué
-  (sûr dans un gestionnaire de signal) ; adresses symbolisées au lancement suivant par `backtrace` et jointes au rapport.
+  pour ses fils d'exécution bloquants. Décision : **pas d'échantillonnage de la pile du fil gelé** — pourquoi : l. 811
+  demande la garde et les rapports des gels précédents, que le marqueur, la durée et l'action en cours donnent ; la
+  coupe est demandée par la vérification (question 15).
 - **Paquet de diagnostic** (l. 809, envoi `[cloud]` remplacé) : « Créer un paquet de diagnostic… » écrit une archive
   `nyris-diagnostic-<date>.zip` choisie par l'humain : versions, OS, capacités, `nyris doctor`, réglages (sans secrets ;
   les références `vault:` restent des noms), journaux des 24 dernières heures, rapports de plantage et de gel, traces —
@@ -783,11 +893,9 @@ publication et le manifeste sont communs aux deux.
 - **Traces** (l. 827) : le démon écrit ses intervalles `tracing` (requêtes, opérations longues, git, appels réseau) dans
   `<NYRIS_HOME>/traces/` (JSONL, 7 jours, 200 Mio au plus) ; `nyris trace list|show <id>|export --otlp-json <fichier>`
   (format OTLP en JSON, qu'un collecteur lit par fichier) ; page Diagnostics : lenteurs récentes, requêtes au-delà de leur
-  budget, identifiants de trace cliquables (ceux que J11 montre sur le téléphone). **Envoi à un collecteur OTLP**
-  (désactivé par défaut) : adresse déclarée par l'humain (Réglages > Diagnostics), `POST` OTLP/HTTP en JSON sur
-  `/v1/traces` par l'appel `curl` gardé, par lots toutes les 60 s ; jeton éventuel par `vault:` ; la boucle locale est
-  admise par la même exception nommée que les sources de quotas (§5.18), puisque le collecteur est souvent local ;
-  traces nettoyées par `scrub` avant l'envoi, sauf si l'humain coche « collecteur local, chemins gardés ».
+  budget, identifiants de trace cliquables (ceux que J11 montre sur le téléphone). Décision : **l'export OTLP se fait
+  par fichier, sans envoi réseau** — pourquoi : l. 827 dit « OTLP export » ; un collecteur lit le fichier (coupe de la
+  question 15).
 - **Budgets de charge utile** (l. 828) : un test de la CI rejoue les scénarios golden du protocole (architecture §6) et
   vérifie la taille de chaque message type contre une table de budgets (`proto/budgets.toml` : instantané de terminal
   80×24, liste de 500 espaces, événement d'état d'agent, page de la page Tâches…) ; un dépassement de plus de 10 % fait
@@ -894,20 +1002,25 @@ publication et le manifeste sont communs aux deux.
 - **Notifications Windows** (J6c, J12 l. 730) : notifications toast par WinRT (`ToastNotificationManager`, crate
   `windows`), liées à l'AppUserModelID posé par l'installateur ; clic → ouvre l'espace (argument d'activation) ; badge
   de la barre des tâches (nombre d'agents qui ont besoin de vous) par `ITaskbarList3` superposition.
-- **Lanceur de la CLI** (J12 l. 730) : `bin\nyris.cmd` de l'installateur ; un hook appelé depuis un shell sans `PATH` à
+- **Lanceur de la CLI** (J12 l. 730) : `bin\nyris.exe` de l'installateur (§5.3) ; un hook appelé depuis un shell sans `PATH` à
   jour passe par `NYRIS_CLI`.
 - **Service sous Windows** (J11 §5.14) : `nyris serve service install|status|uninstall` crée une tâche planifiée « à
   l'ouverture de session » qui lance le démon en partage (même tâche que J0, avec l'option) ; pas de service Windows
   système (il tournerait hors de la session de l'utilisateur, sans son profil ni son coffre).
 - **Hôte SSH sous Windows** (J11i) : le démon géré se pose dans `%LOCALAPPDATA%\Nyris\server\<version>\` par `ssh` et
   PowerShell (`Expand-Archive`), vérifié contre le manifeste ; pont par `nyris.exe bridge` ; OpenSSH pour Windows.
-- **Mode administrateur** (l. 779 ; J2 §8) : « Nouveau terminal administrateur » (menu, palette ; jamais depuis la CLI
-  d'un agent : geste humain, J8) lance `nyris-elevate.exe` signé par `ShellExecuteExW` avec `runas` (invite UAC) ; il
-  démarre un second pty-host élevé (`nyris-pty-host --elevated --parent <pid du démon>`) qui publie un tube nommé dont
-  l'ACL n'admet que le SID de l'utilisateur au niveau d'intégrité élevé, et un jeton à usage unique transmis par le
-  lanceur ; le démon s'y connecte et y crée les terminaux marqués « Administrateur » (bandeau rouge, titre préfixé).
-  Aucun agent ne s'y lance par défaut ; `agent launch` vers un terminal administrateur est refusé. Le pty-host élevé
-  s'arrête avec son dernier terminal.
+- **Mode administrateur** (l. 779 ; J2 §8). Décision : **une fenêtre élevée séparée, que le démon en intégrité moyenne
+  lance sans jamais la piloter** — pourquoi : un tube réservé à l'intégrité élevée ne peut pas recevoir le démon en
+  intégrité moyenne, et un tube ouvert à l'intégrité moyenne laisserait tout processus de l'utilisateur qui pilote le
+  démon taper dans un shell administrateur (contournement d'UAC par construction) ; Windows Terminal refuse de mêler
+  onglets élevés et non élevés pour cette raison (*à vérifier*). « Nouveau terminal administrateur » (menu, palette ;
+  jamais depuis la CLI d'un agent : geste humain, J8) lance par `ShellExecuteExW` avec `runas` (invite UAC)
+  `nyris-elevate.exe`, qui ouvre **sa propre fenêtre** avec un ConPTY et le shell choisi : aucun tube que le démon
+  écrit, aucun agent, aucun relais vers le téléphone ni le client web, bandeau rouge « Administrateur ». Les fichiers
+  élevés sont lancés depuis `%LOCALAPPDATA%`, inscriptible par l'utilisateur : un code de l'utilisateur pourrait les
+  remplacer avant le clic UAC. La spec l'écrit donc : **le mode administrateur n'est pas une frontière de sécurité**
+  contre un code qui tourne déjà sous l'utilisateur ; au chemin B, la fenêtre dit en plus que le lanceur n'est pas
+  signé (l. 779 demande un lanceur signé).
 - **ConPTY de repli** (l. 780 ; J2c2) : réglage « ConPTY : système (défaut) | livré » ; « livré » charge `conpty.dll`
   du dossier `conpty\` (qui lance `OpenConsole.exe`) au lieu de `kernel32` ; proposé d'office sous Windows 10 avant
   22H2 (`RtlGetVersion`), où le ConPTY du système manque des corrections (sauts de ligne, souris).
@@ -937,7 +1050,7 @@ publication et le manifeste sont communs aux deux.
 
 - **Principe** : le catalogue de J6a lance déjà tous les agents (OSC 7501, titre, processus). J14k ajoute, agent par
   agent, ce qu'Orca a dans ses intégrations, dans l'ordre de l'usage public (Gemini, OpenCode, omp, Cursor, Copilot,
-  Grok, Droid, Kiro, Amp, puis les autres) et en lots de cinq agents par tâche : hooks d'état (forme de J6b : entrées
+  Grok, Droid, Kiro, Amp, puis les autres) et en six lots d'environ sept agents : hooks d'état (forme de J6b : entrées
   marquées « Nyris », retrait propre), transcriptions et reprise (`--resume` de chaque CLI), modèles et effort,
   racines de skills (J8 décision 9 : les racines des 40 autres agents d'Orca) et racines MCP (J8d, même liste), ACP et ses dialectes (Orca
   `acp-dialects/`, J7e : écarts propres à chaque agent ; mention `@chemin` en `resource_link` pour Gemini ; serveur
@@ -946,6 +1059,8 @@ publication et le manifeste sont communs aux deux.
   vérification de leur reprise en terminal). Chaque agent passe par sa fixture de sortie, comme J6 et J7.
 - **Sessions des autres agents** (l. 391–393) : panneau Sessions, recherche plein texte (même scan que J7f) et passage
   d'une session à un autre agent pour chaque agent ajouté.
+- **Vérification réelle** : un agent sans compte disponible (Cursor, Copilot, Grok…) est livré sur fixture publique et
+  marqué « non vérifié en réel » dans `docs/features.md` et sa page.
 - **Usages et comptes** (l. 310, 313–318, 322) : chaque usage `[undocumented]` d'Orca (Cursor, Grok, Antigravity,
   Copilot, ZCode, OpenCode Go) est fait (architecture §18), avec « Usage indisponible » quand le point d'accès casse ;
   les jetons lus là où la CLI de l'agent les range (trousseau ou fichier de l'agent), avec l'accord affiché une fois ;
@@ -970,8 +1085,9 @@ publication et le manifeste sont communs aux deux.
   apparaît dans le chat ; l'humain répond par une référence 1Password (`op://…`, résolue par `op read` au lancement,
   jamais par Nyris) ou par une valeur saisie qui va au coffre ; l'agent reçoit le nom de la variable posée dans son
   prochain processus, jamais la valeur dans la transcription.
-- **Usage OAuth de Claude** (l. 311 ; J6 décision 11) : maintenant que le démon est signé, il lit l'élément de
-  trousseau de Claude Code (accord du système une fois, « Toujours autoriser » gardé par l'identité stable) et appelle
+- **Usage OAuth de Claude** (l. 311 ; J6 décision 11) : le démon lit l'élément de trousseau de Claude Code (accord du
+  système ; « Toujours autoriser » gardé par l'identité stable au chemin A ou au certificat auto-signé, redemandé après
+  chaque mise à jour au chemin ad hoc) et appelle
   le point d'usage OAuth par `curl` gardé ; repli sur le `statusLine` de J6d.
 - **Historique partagé entre comptes de Codex et copie de conversation** (l. 320, 269 ; J6 décision 17) : « Continuer
   avec <compte> » copie la transcription de la session dans le dossier du compte cible (format de Codex inchangé) puis
@@ -994,7 +1110,8 @@ publication et le manifeste sont communs aux deux.
 
 - **Mode Vim** (l. 506) : un mode modal dans l'éditeur de J9 (normal, insertion, visuel ligne et caractère ; mouvements,
   opérateurs `d c y`, objets de texte courants, registres sans nom et `"+`, `.`, recherche `/ ? n N`, `:w :q :s`
-  limités) ; désactivé par défaut ; ⌘ garde les raccourcis de l'app. Valeurs de `monaco-vim` d'Orca non reprises
+  limités) ; désactivé par défaut ; ⌘ garde les raccourcis de l'app ; sous Windows et Linux, `Ctrl-W/V/R/D/U/O` vont à
+  Vim sauf une liste réservée de l'app. Valeurs de `monaco-vim` d'Orca non reprises
   (code), le comportement vient de Vim lui-même.
 - **Minimap** (l. 506) : désactivée par défaut (Orca) ; rendu par blocs de couleur des lignes (pas de texte), zone
   visible déplaçable.
@@ -1064,7 +1181,8 @@ publication et le manifeste sont communs aux deux.
   devient des mots dans la branche (`🐛 fix` → `bug-fix`).
 - **Variables et secrets de projet** (J3 §8 ; clé `secrets` d'`orca.yaml`) : page de réglages du projet ; `secrets:` liste
   des noms, valeurs au coffre (`vault:projet/<id>/<nom>`), posées dans l'environnement des scripts de setup et des
-  terminaux de l'espace si l'humain l'a choisi ; jamais dans `orca.yaml`.
+  terminaux de l'espace si l'humain l'a choisi (avec l'avertissement : ce que le terminal affiche part dans son flux,
+  vers le téléphone et le client web, §5.8) ; jamais dans `orca.yaml`.
 
 ### 5.23 Machines, profils, administration, réseau (J14p ; l. 436, 492, 573, 599, 606, 799, 807, 825 ; J11 l. 458)
 
@@ -1237,13 +1355,18 @@ publication et le manifeste sont communs aux deux.
   coffre. Décision : **APNs direct depuis le démon, sans passerelle** — pourquoi : la passerelle d'Orca est `[cloud]` ;
   le démon est déjà l'envoyeur de ntfy. Condition : la clé doit appartenir à l'équipe qui a signé l'app installée, donc
   au chemin A (le propriétaire, pour ses appareils) ou à un utilisateur qui signe sa propre build avec son propre compte
-  payant ; sans clé, les Live Activities se mettent à jour à chaque réveil de l'app et les notifications passent par
-  ntfy (J11c). Les notifications de fin (l. 649) profitent du même chemin quand la clé existe.
+  payant (une build SideStore signée par un Apple ID gratuit n'a pas le droit de push : *à vérifier*) ; sans clé, les
+  Live Activities se mettent à jour à chaque réveil de l'app et les notifications passent par ntfy (J11c). Les
+  notifications de fin (l. 649) profitent du même chemin quand la clé existe. **APNs n'existe qu'en HTTP/2** : au
+  démarrage, le démon vérifie `curl -V` (fonction `HTTP2`) sur les trois OS. Le `curl.exe` livré par Windows (Schannel),
+  que J10 prend en premier, n'a pas HTTP/2 : **sous Windows, l'envoi APNs passe par une machine macOS ou Linux appairée
+  (J11) qui tient la clé**, sinon il est désactivé avec la raison dite et ntfy prend le relais.
 
 ### 5.29 CLI
 
 Formes de J8 (objets nus, codes 0, 1, 2, 3, 124 ; « geste humain » = 3 depuis un agent ou une CLI distante) :
-- `nyris update status|check` ; `nyris update install|rollback [--to <version>]` (humain) ; `nyris update channel
+- `nyris update status|check` ; `nyris update install|rollback` (humain ; aucun `--to` : seul retour, la version
+  gardée, §5.6) ; `nyris update channel
   <stable|rc|nightly>` (humain) ;
 - `nyris daemon restart [--pty-host]` (l. 483 ; `--pty-host` humain, dit les terminaux qui se ferment) ;
 - `nyris import orca [--dry-run] [--only settings,keybindings,…]`, `nyris import conductor [--dry-run]` (humain hors
@@ -1313,10 +1436,20 @@ Une migration par plan qui en a besoin, numérotée à la suite de J13 à son co
   en-têtes `Content-Length` sur stdio, types de `lsp-types`, un serveur par (espace, langage), démarré à l'ouverture du
   premier fichier du langage, arrêté 10 min après le dernier, redémarré au plus 3 fois par 5 min puis « Serveur de
   langage arrêté — Relancer ». Sur un hôte distant (J11), le serveur tourne dans le démon de l'hôte.
-- **Serveurs** : ceux que l'utilisateur a installés, trouvés dans le `PATH` de connexion (J2) : `rust-analyzer`,
-  `typescript-language-server`, `basedpyright` ou `pyright-langserver`, `gopls`, `clangd`, `sourcekit-lsp`, `jdtls`,
-  `lua-language-server`, `yaml-language-server`, `json` et `css` de `vscode-langservers-extracted`, `marksman`, plus une
-  entrée par langage dans `settings.json` (commande, arguments, options d'initialisation). Nyris n'installe aucun
+- **Confiance du dépôt.** Décision : **un serveur ne démarre que pour un dépôt approuvé par la confiance de J7 §5.15,
+  aussi sur un hôte distant ; avant, une bannière « Activer les serveurs de langage pour ce dépôt »** — pourquoi :
+  plusieurs serveurs exécutent du code du dépôt (`rust-analyzer` lance `build.rs` et les macros procédurales,
+  `typescript-language-server` charge `node_modules/typescript` et les greffons du `tsconfig`, `jdtls` importe Gradle ou
+  Maven, `gopls` peut télécharger une chaîne d'outils) : sans garde, cloner suffirait à exécuter (Workspace Trust de VS
+  Code).
+- **Serveurs** : ceux que l'utilisateur a installés. Décision : **seules les commandes du `settings.json` utilisateur
+  (ou du catalogue compilé) sont admises, avec un chemin résolu hors de la racine du dépôt** — pourquoi : le `PATH` de
+  connexion peut contenir un `bin/` de projet (direnv, `node_modules/.bin`) et une entrée de réglage de projet est une
+  commande. Lignes de lancement du catalogue : `rust-analyzer`, `typescript-language-server --stdio`,
+  `basedpyright-langserver --stdio` ou `pyright-langserver --stdio`, `gopls`, `clangd`, `sourcekit-lsp`, `jdtls -data
+  <dossier par espace>`, `lua-language-server`, `yaml-language-server --stdio`, `vscode-json-language-server --stdio`,
+  `vscode-css-language-server --stdio`, `marksman server` ; plus une entrée par langage dans `settings.json` utilisateur
+  (commande, arguments, options d'initialisation). Rien n'est livré, donc aucune licence à tenir. Nyris n'installe aucun
   serveur ; un serveur absent donne « Installer rust-analyzer » qui ouvre un terminal avec la commande documentée
   (geste humain).
 - **Synchronisation** : le tampon de l'éditeur de J9 envoie ses changements incrémentaux (`didChange`), `didSave`,
@@ -1326,7 +1459,10 @@ Une migration par plan qui en a besoin, numérotée à la suite de J13 à son co
   et aide de signature ; complétion (liste sous le curseur, documentation à côté, extraits) ; aller à la définition, à
   l'implémentation, références (liste de J9c) ; renommer (aperçu des modifications par fichier, comme « Remplacer
   partout ») ; formater (document et sélection ; au choix à l'enregistrement) ; actions de code (ampoule, ⌘.) ; symboles
-  du document et de l'espace dans ⌘K. Aucun débogueur (non-objectif).
+  du document et de l'espace dans ⌘K. Aucun débogueur (non-objectif). Raccourcis : actions de code par `⌘.`
+  sous macOS (qui demande Maj sur un Mac AZERTY, *à vérifier dans la correspondance de gpui*) avec `⌥↩` en second ;
+  sous Linux, pas `Ctrl+.` (sélecteur d'emoji d'IBus, *à vérifier*) ; sous Windows, aucun `Ctrl+Alt+…` (AltGr en
+  AZERTY).
 - **Budgets** : réponse de complétion affichée si elle arrive en moins de 300 ms après la frappe, sinon à l'arrivée sans
   bloquer la saisie ; un serveur qui dépasse 4 Gio de mémoire résidente est signalé (gestionnaire de ressources de J14t).
 - **Agents** : `nyris lsp diagnostics <fichier>` et `nyris lsp definition <fichier>:<ligne>:<col>` donnent aux agents
@@ -1350,13 +1486,26 @@ Une migration par plan qui en a besoin, numérotée à la suite de J13 à son co
 
 ### 5.36 Surface HTTP auto-hébergée : client web appairé, coque web mobile, MCP avec OAuth (J14z ; l. 610, 613, 655, 656)
 
-- **Serveur** : l'écoute du lien de J11 gagne un mode web, **désactivé par défaut** (Réglages > Appareils > « Interface
-  web »). Il analyse les requêtes par `httparse` (J13), sert les fichiers du client web embarqués dans le démon (liste
-  fermée, sommes vérifiées au démarrage, en-têtes `Content-Security-Policy: default-src 'self'`, `X-Frame-Options:
-  DENY`) et accepte la mise à niveau WebSocket seulement si `Origin` est sa propre origine (la règle de J11 décision 39
-  reste pour toute autre origine). Interfaces : la boucle locale, l'interface Tailscale (chiffrée par WireGuard), ou
-  HTTPS par `tailscale serve` ou par le relais (`nyris-relay`, J11b, entrée HTTPS de J14r) ; **jamais en clair sur un
-  réseau local** (un script de page servi en clair pourrait être remplacé).
+- **Serveur.** Décision : **une socket du mode web, désactivée par défaut, qui ne sert que sur `localhost` et derrière
+  `tailscale serve` (HTTPS terminé sur la machine de l'utilisateur)** — pourquoi : seuls `localhost` et HTTPS avec un
+  nom sont des contextes sécurisés ; sur `http://100.x` (interface Tailscale nue) WebCrypto `subtle`, WebAuthn (qui
+  refuse aussi une IP comme identifiant de site), le service worker et Notification manquent. Réglages > Appareils >
+  « Interface web ». Elle analyse les requêtes par `httparse` (J13), sert les fichiers du client embarqués dans le
+  démon (liste fermée, sommes vérifiées au démarrage), avec `Content-Security-Policy: default-src 'self'; script-src
+  'self' 'wasm-unsafe-eval'` (le WebAssembly ne compile pas sans ; les `<style>` injectés par `@xterm/xterm` sont *à
+  vérifier*) et `X-Frame-Options: DENY`.
+- **`Host` et `Origin`.** Décision : **liste fermée de `Host` (`localhost:<port>`, `127.0.0.1:<port>`, le nom
+  `tailscale serve` de la machine) en plus du contrôle d'`Origin`** — pourquoi : une page rebindée vers `127.0.0.1`
+  (DNS rebinding) envoie `Origin == Host` ; la spec MCP impose la validation (MUST). La mise à niveau WebSocket n'est
+  acceptée que si `Origin` est sa propre origine.
+- **Le relais ne sert jamais le client web.** Décision : **`nyris-relay` ne transmet que `/mcp` et les points OAuth,
+  jamais de JavaScript** — pourquoi : le relais termine TLS ; s'il servait le client, un relais compromis le
+  remplacerait et le Noise de bout en bout ne protégerait plus rien (la liste de sommes du service worker viendrait du
+  même relais).
+- **Écart à J11 décision 39** (aucune écoute sur la boucle locale) : la socket du mode web écoute sur la boucle locale
+  (et `tailscale serve` y livre ses requêtes) ; toute autre écoute de J11 garde la règle. Derrière `tailscale serve`,
+  tous les pairs semblent venir de la boucle locale : le brûlage de l'appairage se compte **par appareil et par
+  fenêtre**, plus par adresse. Listé au §8.5.
 - **Client web** : TypeScript et Preact (§3), le client du lien de J11 compilé en WebAssembly (`snow` pour Noise,
   `prost` pour le protocole) : le navigateur parle le même protocole chiffré de bout en bout que les téléphones, à
   l'intérieur du WebSocket. **Appairage** par le code ou le lien de J11f ; le navigateur crée une clé d'appareil P-256
@@ -1373,23 +1522,31 @@ Une migration par plan qui en a besoin, numérotée à la suite de J13 à son co
   refusé) ; les apps natives gardent « Ouvrir l'interface web » pour un appareil sans l'app.
 - **Point MCP avec OAuth** (l. 610) : `/mcp` en transport HTTP « streamable » de MCP, outils de `nyris mcp serve`
   (§5.23). Serveur d'autorisation OAuth 2.1 intégré : métadonnées (`/.well-known/oauth-authorization-server` et de la
-  ressource protégée), enregistrement dynamique des clients, code d'autorisation avec PKCE (S256 seul), page de
-  consentement servie par le démon **et validée par un geste humain dans l'app** (« ChatGPT demande : lister et lancer
-  des agents sur Nyris-MacBook — Autoriser 30 jours / Refuser »), jeton d'accès de 1 h et jeton de rafraîchissement
-  liés à un client, gardés **hachés** en base, portée de la délégation de J11 §5.11, révocables dans Réglages > Appareils.
+  ressource protégée), code d'autorisation avec PKCE (S256 seul), jeton d'accès de 1 h et jeton de rafraîchissement
+  liés à un client, gardés **hachés** en base, portée de la délégation de J11 §5.11, révocables dans Réglages >
+  Appareils. Décision : **enregistrement des clients par Client ID Metadata Documents (CIMD) d'abord, enregistrement
+  dynamique en repli** — pourquoi : la spec MCP 2026-07-28 déprécie le DCR au profit des CIMD ; le démon va chercher le
+  document du client **par `net::fetch`** (garde de destination de J12, contre la SSRF). Décision : **consentement
+  seulement pendant une fenêtre que l'humain ouvre dans l'app (« Connecter un agent », 10 min), qui affiche l'hôte de
+  redirection et un code à recopier ; hors de cette fenêtre, `/authorize` répond « aucune connexion en attente »** —
+  pourquoi : sinon un inconnu qui joint `/authorize` par le relais ferait apparaître « ChatGPT demande… » dans l'app,
+  avec un `client_name` et une redirection de son choix (hameçonnage du consentement).
   Exposition à un agent hébergé : par l'entrée HTTPS de `nyris-relay` (J14r) ou `tailscale funnel`, choisie et activée
   par l'humain ; un agent local (Claude Code, Codex) peut aussi passer par la boucle locale.
 - **Relecture adverse** (skill `security-audit`) avant fusion, comme J11a : surface publique, OAuth, WebAssembly.
+- **Coque web mobile et `tailscale serve`** : un téléphone ouvre le client web par le nom `tailscale serve` de la
+  machine (contexte sécurisé) ; sans Tailscale, l'interface web n'est joignable que sur la machine elle-même.
 
 ## 6. Tests
 
 - **Fonctions pures** (`nyris-runtime`, démon, app) :
   - manifeste : signature juste ; fausse ; clé inconnue ; clé révoquée ; rotation signée par la clé de secours
-    acceptée, par la clé de la CI refusée ; mauvais usage (`sums` présenté comme `manifest`) ; canal différent ; version
-    égale ou plus basse ; `published_at` dans le futur ; expiré (avis) ; taille au-delà du plafond ;
+    acceptée, par une clé de publication refusée ; mauvais usage (`sums` présenté comme `manifest`) ; canal différent ; version
+    égale ou plus basse ; `published_at` dans le futur ; expiré → pas de pose, `update_stale` ; taille au-delà du plafond ;
   - choix de version : délai (date inconnue → refusée), passage RC → Stable sans descente, `min_os`, version écartée ;
   - machine d'états de santé : 3 démarrages du démon sans `daemon_ok` → retour arrière et base restaurée ; 2 lancements
-    de l'app sans `app_ok` → retour ; `rollback --automatic` sans `pending.json` ou sous les seuils → rien ;
+    de l'app sans poignée de main en 60 s, comptés par le démon → retour ; sans `pending.json`, sous les seuils ou après
+    15 min → rien ;
   - évaluation du PAC sous Linux : sortie de `proxy` analysée (`direct://`, `http://hôte:port`), commande absente ;
   - `scrub` : dossier personnel, nom d'utilisateur, machine, chemins de projets, requêtes d'URL, identifiants d'URL,
     chaque préfixe de jeton, PEM, JWT, chaîne à forte entropie, e-mail, IP privée, valeur connue du coffre ; texte
@@ -1412,14 +1569,22 @@ Une migration par plan qui en a besoin, numérotée à la suite de J13 à son co
   - `update_bad_signature`, `update_bad_checksum`, `update_os_signature` : rien de posé, téléchargement supprimé ;
   - `update_host_refused` : redirection vers un hôte hors liste → refus ;
   - `update_crash_loop_rollback` : nouveau démon qui panique au démarrage → au 3e, retour et base restaurée ;
-  - `update_auto_rollback_guarded` : `rollback --automatic` avec `daemon_starts` < 3 et l'app saine → rien ; depuis un
-    terminal marqué « agent » → 3 ; version saine → `pending.json` supprimé, `--automatic` ne fait plus rien ;
+  - `update_auto_rollback_guarded` : compteurs sous les seuils → rien ; compteurs forcés après 15 min → rien ; app qui
+    meurt à `exec` deux fois → retour (comptée par le démon) ; le retour est exécuté par le démon précédent, jamais par
+    le `nyris` posé ; version saine → `pending.json` supprimé ;
+  - `update_keys` : manifeste `stable` signé par la clé Nightly → refus ; `keys.json` de `seq` plus bas → refus ; clé
+    révoquée compilée → refus même sans `keys.json` ; `freshness.json` expiré → pas de pose ; `published_at` plus vieux
+    que le plus haut vu → refus ; `security: true` passe le délai ;
+  - `update_protocol_hold` : pty-host au protocole N vivant, retour vers un démon au protocole N−1 → refusé avec
+    « Redémarrer les terminaux d'abord » ;
+  - `migration_snapshot` : démarrage sur un schéma plus ancien sans passer par le démon → copie faite avant la migration ;
+  - `vault_curl_stdin` : faux `curl` : le secret arrive sur stdin, absent de l'environnement et d'`argv` ;
+  - `lsp_trust` : dépôt non approuvé → aucun serveur lancé ; commande pointant dans le dépôt → refus ;
+  - `web_host_allowlist` : `Host` hors liste → 421 ; CIMD vers une adresse privée → refusé par `net::fetch` ;
+    `/authorize` hors fenêtre de connexion → aucune demande dans l'app ;
   - `update_pty_host_deferred` : version de protocole du pty-host changée → posé, pas pris tant qu'un terminal vit ; le
     démon N reprend le pty-host N−1 et ses terminaux ;
-  - `hang_stack_sample` : boucle volontaire sur le fil principal 3 s → rapport avec au moins un cadre symbolisé de la
-    fonction fautive (trois OS en CI) ;
   - `mcp_serve` : `initialize`, `tools/list`, appel d'un outil qui lance un agent ; outil de geste humain → refus ;
-  - `otlp_push` : faux `curl` ; corps OTLP nettoyé ; hôte non déclaré → refus ;
   - `update_signing_floor` : installé en `developer-id`, publication en `adhoc` → refus ; `adhoc` → `developer-id`
     accepté ;
   - `lsp_roundtrip` : faux serveur de langage (fixture) : ouverture, changement, diagnostics, complétion, définition ;
@@ -1428,7 +1593,11 @@ Une migration par plan qui en a besoin, numérotée à la suite de J13 à son co
     refuse de servir ; écoute en clair sur une adresse de réseau local → refus ;
   - `mcp_oauth` : enregistrement, PKCE (plain refusé), consentement sans geste humain → aucun jeton, jeton haché en base,
     révocation, portée hors délégation → refus ;
-  - `apns_direct` : faux `curl`, jeton ES256 bien formé, aucune clé → repli ntfy ;
+  - `apns_direct` : faux `curl`, jeton ES256 bien formé, aucune clé → repli ntfy ; `curl` sans HTTP/2 → désactivé avec
+    la raison ;
+  - `scrub` étendu : chaque forme ajoutée au §5.13 (chemins Windows et UNC, IPv6, `*.ts.net`, nouveaux préfixes, jeton
+    Telegram, URL à capacité, champs `.ips`), SHA git gardé ;
+  - magasin de test : `keyring_core` `sample` (fonction activée en développement seulement) ;
   - `update_agent_refused` : `nyris update install` depuis un terminal marqué → 3 ;
   - `update_remote_proof` : `UpdateApply` sur un lien sans `HumanProof` → refusé ;
   - `journal_lock` : second démon sur le même `NYRIS_HOME` attend le verrou ;
@@ -1474,19 +1643,19 @@ Mac AZERTY, comptes et clés de test, machines virtuelles du §5.15.
 
 ## 7. Découpage en plans (décision)
 
-**26 plans, 254 tâches.** Trois voies, dans cet ordre de priorité :
+**26 plans, 252 tâches.** Trois voies, dans cet ordre de priorité :
 
 1. **Chaîne de sortie** (porte de la v1, 80 tâches) : **J14a → J14b → (J14c ∥ J14e) → (J14d ∥ J14f) → J14g → J14h**.
    Elle ne dépend d'aucun plan de parité. Dès que J14b est fusionné, chaque fusion sur la branche principale produit
    une Nightly et chaque plan fini une RC, posées par le vrai programme de mise à jour : la chaîne s'éprouve sur des
    dizaines de mises à jour réelles avant la 1.0. J14h se termine par `1.0.0-rc.1`.
-2. **Coffre** (10 tâches) : **J14i**, après J14a (il lui faut l'identité signée) ; il peut tourner à côté de la chaîne
+2. **Coffre** (9 tâches) : **J14i**, après J14a (il lui faut l'identité signée) ; il peut tourner à côté de la chaîne
    de sortie au second agent, sans jamais la retarder.
-3. **Parité** (157 tâches), après J14h, deux plans à la fois au plus : **(J14j ∥ J14k) → (J14l ∥ J14m) → (J14n ∥ J14o)
-   → (J14p ∥ J14t) → (J14q ∥ J14s) → (J14r ∥ J14u) → (J14v ∥ J14x) → (J14y ∥ J14z)**. Dépendances : J14l, J14n, J14o,
+3. **Parité** (156 tâches), après J14h, deux plans à la fois au plus : **(J14j ∥ J14k) → (J14l ∥ J14m) → (J14n ∥ J14o)
+   → (J14p ∥ J14t) → (J14q ∥ J14s) → (J14r ∥ J14u) → (J14v ∥ J14x) → J14y → J14z**. Dépendances : J14l, J14n, J14o,
    J14p, J14q exigent J14i ; J14r exige J14p (relais MCP à secrets) et J13 ; J14m exige J14g (correcteur) ; J14u et
    J14v exigent J14b et J14s ; J14x exige J14m ; J14y exige J14g ; J14z exige J14p (`mcp serve`), J14r (entrée HTTPS du
-   relais) et J14y (catalogues).
+   relais) et **J14y** (catalogues), d'où `J14y → J14z`.
    Chaque plan de parité finit par la grille UX et accessibilité de J14h sur ses propres écrans, et part en RC.
 4. **Fermeture** : **J14w** (7 tâches), après tous les autres ; il publie `v1.0.0`.
 
@@ -1500,11 +1669,12 @@ en CI. **À la fusion de deux plans parallèles** : blocs disjoints dans les `.p
 `crates/nyris-cli/src/main.rs`, entrées du registre des réglages et de `commands.rs` : le second fusionné garde les
 lignes des deux (règle de J6).
 
-- **J14a — Empaquetage, signature, publication** (12 tâches ; **chemins A et B**, décision du propriétaire en attente :
+- **J14a — Empaquetage, signature, publication** (13 tâches ; **chemins A et B**, décision du propriétaire en attente :
   chaque étape de signature d'Apple ou de Windows s'active quand ses secrets existent, sinon la CI signe ad hoc et le
   manifeste le dit) :
-  1. contrat : format du manifeste (champ `signing`), usages de signature, clés compilées (publication, secours ; clés
-     de test sous `cfg(test)`), équipe et sujet compilés seulement au chemin A, fichier `keys.json` — seule ;
+  1. contrat : format du manifeste (champs `signing`, `min_safe_version`, `security`, `min_pty_protocol`), fichier de
+     fraîcheur, `keys.json` à `seq`, usages de signature, quatre clés compilées (Stable, Nightly, fraîcheur, secours ;
+     clés de test sous `cfg(test)`), liste des clés révoquées, équipe et sujet compilés seulement au chemin A — seule ;
   2. `net::fetch` : mode téléchargement, reprise, liste d'hôtes par usage ;
   3. paquet macOS complet à partir de `scripts/macos-dev-app.sh` (universel, `Info.plist`, icônes, schéma, documents,
      droits) ;
@@ -1516,27 +1686,35 @@ lignes des deux (règle de J6).
      début du plan, §4) ; page « Premier lancement » du chemin B (macOS, Windows) ;
   7. AppImage, `.deb`, `.rpm`, `.desktop`, icônes Linux ;
   8. clé OpenPGP, dépôts `apt` et `dnf` signés sur GitHub Pages ;
-  9. flux de publication : étiquettes, Nightly, canaux glissants, environnement protégé, manifeste et `SHA256SUMS`
-     signés ; amendement de J11i (usage `sums`) ;
+  9. flux de publication : étiquettes, Nightly (clé Nightly, ad hoc), canaux glissants, environnement protégé (clé
+     Stable et identités du système seulement là), fraîcheur hebdomadaire, actions épinglées par SHA, manifeste et
+     `SHA256SUMS` signés ; amendement de J11i (le manifeste fait foi) ;
   10. tap Homebrew (`nyris`, `nyris@rc`) ;
   11. notices et licences vérifiées par la CI ; `openh264` de Cisco téléchargé sous Linux ;
-  12. bout en bout dans les deux chemins (publication de test sur un dépôt bac à sable, avec et sans secrets),
-      `features.md`.
+  12. bout en bout du chemin B réel (publication de test sur un dépôt bac à sable) ;
+  13. chemin A à blanc : `codesign` avec une identité de test, `signtool` avec un certificat de test, manifeste et
+      plancher `signing` ; `notarytool`, `stapler` et Authenticode réel restent en attente de la décision du
+      propriétaire ; `features.md`.
 
   **Voies** : 1–2 d'abord ; puis macOS (3–4) ∥ Windows (5–6) ∥ Linux (7–8) dans le même agent ; 9–12.
-- **J14b — Mises à jour et retour arrière** (12 tâches) :
+- **J14b — Mises à jour et retour arrière** (13 tâches) :
   1. contrat `update.proto`, capacité `update.v1`, migration (`update_state`) ;
-  2. vérification du manifeste et choix de version (délai, canaux, `min_os`, écartées) — fonctions pures ;
+  2. vérification du manifeste et choix de version (clé par canal, `seq` et révocations, fraîcheur, plus haut
+     `published_at`, délai, `security`, `min_safe_version`, `min_os`, écartées) — fonctions pures ;
   3. planification, téléchargement, vérifications de taille, de somme et du système ;
   4. pose sous macOS (préparation à côté, attente de l'app, `rename`, copie stable, `bin/current`, relance) ;
   5. pose sous Windows, AppImage ; `.deb` et `.rpm` en avis ;
-  6. santé, `pending.json`, retour arrière automatique, `VACUUM INTO` et restauration ;
-  7. retour à la main, versions écartées, nettoyage des versions ;
-  8. pty-host différé, `nyris daemon restart [--pty-host]` ;
-  9. verrou de journal ;
-  10. app : pastille, barre d'état, notification, notes, page Mises à jour, « paquet remplacé sur le disque » ;
-  11. canaux Stable, RC, Nightly ; build locale par ⌥-clic ; mise à jour à distance avec `HumanProof` ; CLI `update` ;
-  12. bout en bout, `features.md`.
+  6. santé : fenêtre de 15 min, lancements comptés par le démon, retour exécuté par le démon précédent ou le lanceur
+     stable, restauration et réconciliation du coffre ;
+  7. copie avant migration dans l'exécuteur de migrations (tous chemins de mise à jour) ; règle de retenue du
+     pty-host ;
+  8. retour à la main, versions écartées, nettoyage des versions ;
+  9. pty-host différé, `nyris daemon restart [--pty-host]` ;
+  10. verrou de journal ;
+  11. app : pastille, barre d'état, notification, bandeau de sécurité, notes, page Mises à jour, « paquet remplacé sur
+      le disque » ;
+  12. canaux Stable, RC, Nightly ; build locale par ⌥-clic ; mise à jour à distance avec `HumanProof` ; CLI `update` ;
+  13. bout en bout, `features.md`.
 
   **Voies** : 1–2 ; démon (3–9) puis app (10) ; 11 ; 12.
 - **J14c — Fenêtre Réglages, recherche, apparence** (11 tâches) :
@@ -1560,18 +1738,16 @@ lignes des deux (règle de J6).
   6. Conductor (worktrees adoptés, scripts) ;
   7. CLI `import orca|conductor` ;
   8. bout en bout, `features.md`.
-- **J14e — Confidentialité, journaux, plantages, gels, avis** (11 tâches) :
+- **J14e — Confidentialité, journaux, plantages, gels, avis** (9 tâches) :
   1. contrat `diagnostics.proto`, capacité, migration (`crash_reports`) ;
-  2. `scrub` et ses tests ;
-  3. crochet de panique, rapports du système, bandeau ;
+  2. `scrub` (liste étendue du §5.13) et ses tests ;
+  3. crochet de panique, rapports du système (champs `.ips` choisis), bandeau ;
   4. mode sans échec ;
-  5. gels de l'app et du démon ;
-  6. pile du fil gelé (trois OS), pointeurs de cadre dans les binaires publiés ;
-  7. journaux, paquet de diagnostic ;
-  8. « Envoyer un avis », pages Confidentialité et Autorisations ;
-  9. traces locales, export OTLP en fichier, page Diagnostics ; budgets de charge utile en CI ;
-  10. envoi à un collecteur OTLP ;
-  11. bout en bout, `features.md`.
+  5. gels de l'app et du démon (marqueur, durée, action en cours) ;
+  6. journaux, paquet de diagnostic ;
+  7. « Envoyer un avis », pages Confidentialité et Autorisations ;
+  8. traces locales, export OTLP en fichier, page Diagnostics ; budgets de charge utile en CI ;
+  9. bout en bout, `features.md`.
 - **J14f — Cycle de vie de l'app** (10 tâches) — **après J14b** :
   1. contrat, capacité `lifecycle.v1` ;
   2. `nyris` dans le `PATH` (macOS, Linux), `doctor` ;
@@ -1601,30 +1777,32 @@ lignes des deux (règle de J6).
   7. essais en machines virtuelles (macOS neuf, Windows 11, Ubuntu, Fedora ; presse-papiers Linux) ;
   8. banc de la recherche des sessions (J7f) ;
   9. `1.0.0-rc.1`, `features.md`.
-- **J14i — Coffre de secrets et clé matérielle** (10 tâches) — **après J14a** :
+- **J14i — Coffre de secrets et clé matérielle** (9 tâches) — **après J14a** :
   1. contrat `vault.proto`, capacité `vault.v1`, migration ;
   2. coffre par `keyring` (trois OS), état `unavailable` ;
   3. références `vault:` dans les sources de J8, J10, J11, J13 ; environnement du seul enfant ;
   4. page Secrets, CLI `vault` ;
-  5. Secure Enclave (macOS) ;
-  6. TPM et Windows Hello ;
+  5. Secure Enclave non permanent (macOS, deux chemins ; vérification d'entrée : binaire sans profil, voie depuis Rust) ;
+  6. CNG P-256 et Windows Hello (algorithme vérifié d'abord) ;
   7. migration des clés en fichiers, avis, délégations signées par la clé matérielle ;
-  8. TPM 2.0 sous Linux (`tss-esapi`) ;
-  9. ACL du dossier d'installation sous Windows ;
-  10. bout en bout, relecture adverse, `features.md`.
+  8. ACL du dossier d'installation sous Windows ; `curl` par stdin ; page Secrets et sa phrase de garantie ;
+  9. bout en bout, relecture adverse, `features.md`.
 - **J14j — Windows et WSL** (12 tâches) : contrat `wsl.v1` ; hooks sous Windows ; notifications toast et badge de la
-  barre des tâches ; service par tâche planifiée ; hôte SSH Windows ; lanceur élevé et pty-host élevé ; ConPTY livré ;
+  barre des tâches ; service par tâche planifiée ; hôte SSH Windows ; fenêtre administrateur séparée
+  (`nyris-elevate.exe`) ; ConPTY livré ;
   détection WSL, sélecteur, état ; démon géré et pont `wsl.exe` ; projets `\\wsl.localhost`, `/mnt/c`, aides invitées
   et CLI ; agents sous WSL (détection, Codex, `prepare-codex`, recherche) ; bout en bout.
 - **J14k — Autres agents** (12 tâches) : contrat `agents.extra.v1` ; six lots d'intégrations (hooks, transcriptions,
-  reprise, modèles, racines de skills, ACP et dialectes, environ sept agents par lot) ; omp (extension), Pi RPC, ⌘⇧J
+  reprise, modèles, racines de skills, ACP et dialectes, environ sept agents par lot ; sans compte disponible : fixture
+  publique et « non vérifié en réel ») ; omp (extension), Pi RPC, ⌘⇧J
   des agents ACP ; sessions des autres agents (l. 391–393) ; usages et comptes `[undocumented]` ; statistiques, carte
   d'usage, flux, sources de quotas ; bout en bout.
 - **J14l — Agents, chat et comptes avec le coffre** (10 tâches) : contrat ; variables par agent et par chat ; clés
   DeepSeek et MiniMax ; cartes de secret ; usage OAuth de Claude ; historique partagé, copie de conversation et bascule
   automatique ; mises à jour des CLI d'agents ; règles d'état locales et thème de Claude ; magasins étrangers ; bout en
   bout.
-- **J14m — Éditeur et terminal** (9 tâches) : Vim (noyau) ; Vim (ex, registres, visuel) ; minimap ; Markdown riche
+- **J14m — Éditeur et terminal** (8 tâches) : mode Vim (mouvements, opérateurs, visuel, registres, `:` limités) ;
+  minimap ; Markdown riche
   (édition) ; Markdown riche (tableaux, `/`, `[[`) ; remplacer partout ; sélection multiple et `.editorconfig` ;
   correcteur dans l'éditeur ; bout en bout.
 - **J14n — Git, forges et tickets** (10 tâches) : contrat `forges.extra.v1`, trait `Forge`, migration ; Bitbucket ;
@@ -1658,19 +1836,32 @@ lignes des deux (règle de J6).
   matériel ; dictée, `SpeechTranscriber`, audio, lecture ; widgets ; partage entrant et actions rapides ; Live
   Activities et APNs direct depuis le démon ; mises à jour à distance, outils de bot, réglages ; nouvelle version,
   fastlane, TestFlight (chemin A), source AltStore ; bout en bout.
-- **J14x — Serveurs de langage** (9 tâches) : contrat `lsp.v1` ; client JSON-RPC et cycle de vie des serveurs (local et
-  hôte distant) ; catalogue et détection, entrées de `settings.json` ; synchronisation du tampon ; diagnostics et panneau
+- **J14x — Serveurs de langage** (9 tâches) : contrat `lsp.v1` ; client JSON-RPC, cycle de vie des serveurs (local et
+  hôte distant) et garde de confiance de J7 §5.15 ; catalogue et détection, entrées de `settings.json` ; synchronisation du tampon ; diagnostics et panneau
   Problèmes ; survol et aide de signature ; complétion ; définition, références, renommer, formater, actions de code,
   symboles dans ⌘K ; CLI `lsp` et bout en bout.
-- **J14y — Langues supplémentaires** (6 tâches) : glossaire et procédé de traduction, fichiers `review.md` ; chinois
-  simplifié et traditionnel, japonais, coréen, polices de repli CJK ; espagnol et portugais du Brésil ; allemand et turc
-  (normalisation `İ`/`ı`) ; russe (pluriels) ; captures par langue, catalogues complets en CI, `features.md`.
-- **J14z — Surface HTTP auto-hébergée** (15 tâches) : contrats `web.v1` et `mcp.http.v1` ; mode web de l'écoute de J11
-  (`httparse`, fichiers embarqués, en-têtes, `Origin`, interfaces admises) ; client du lien en WebAssembly ; coquille du
-  client web (Preact, thème, langues) ; appairage et clé WebCrypto, WebAuthn ; espaces et fils ; chat et terminal ;
-  diff, revue, validations, « Besoin de vous » ; `nyris web serve` ; coque web mobile (application web, sommes) ;
-  point MCP HTTP ; serveur d'autorisation OAuth 2.1 et consentement par geste humain ; exposition par le relais ou
-  Tailscale ; relecture adverse et accessibilité ; bout en bout.
+- **J14y — Langues supplémentaires** (3 tâches, catalogues générés en lot) : glossaire, procédé et neuf catalogues
+  générés, fichiers `review.md` ; rendu (polices de repli CJK, coupure sans espaces) et recherche (turc `İ`/`ı`,
+  largeurs pleines) ; captures par langue, catalogues complets en CI, `features.md`.
+- **J14z — Surface HTTP auto-hébergée** (18 tâches) — **après J14y** :
+  1. contrats `web.v1` et `mcp.http.v1` ;
+  2. socket du mode web (`httparse`, fichiers embarqués, CSP avec `wasm-unsafe-eval`) ;
+  3. liste fermée de `Host`, contrôle d'`Origin`, `localhost` et `tailscale serve` seulement ;
+  4. écart J11 décision 39 : brûlage de l'appairage par appareil et par fenêtre ;
+  5. client du lien en WebAssembly (`snow`, `prost`) ;
+  6. coquille du client web (Preact, thème, langues) ;
+  7. appairage, clé WebCrypto non exportable, WebAuthn ;
+  8. espaces et fils ;
+  9. chat et terminal (`@xterm/xterm`) ;
+  10. diff, revue, validations, « Besoin de vous » ;
+  11. `nyris web serve` ; coque web mobile (application web, service worker à sommes) ;
+  12. point MCP HTTP (outils de `mcp serve`) ;
+  13. serveur d'autorisation OAuth 2.1, PKCE, jetons hachés, révocation ;
+  14. CIMD par `net::fetch`, DCR en repli ;
+  15. fenêtre « Connecter un agent » et consentement à code ;
+  16. exposition de `/mcp` par le relais (jamais le client) ou `tailscale funnel` ;
+  17. relecture adverse et accessibilité ;
+  18. bout en bout, `features.md`.
 - **J14w — Site, documentation, v1.0** (7 tâches) : `SECURITY.md`, `CONTRIBUTING.md`, modèles d'issue, empreintes ;
   site statique et GitHub Pages ; documentation française ; documentation anglaise ; pages générées (CLI, raccourcis),
   configuration gérée, sécurité, recettes de bots, thèmes ; relecture de `docs/features.md` et notes de la 1.0 ;
@@ -1728,7 +1919,8 @@ remplacer par un équivalent local ou auto-hébergeable, ou à abandonner » ; (
 - l. 808 télémétrie avec accord → **sans objet** : aucune télémétrie (§5.13, §8.3) ; la page Confidentialité (J14e) le dit.
 - l. 809 journaux et paquet de diagnostic → **J14e** ; envoi vers un service → **remplacé** (§8.3).
 - l. 810 rapports de plantage, récupération du rendu → **J14e** ; repli GPU → **remplacé** par le mode sans échec (§5.13).
-- l. 811 garde des gels et rapports des gels précédents → **J14e** (pile du fil gelé comprise).
+- l. 811 garde des gels et rapports des gels précédents → **J14e** (marqueur, durée, action en cours ; pas
+  d'échantillonnage de pile, coupé sans perdre la ligne).
 - l. 812 étoile GitHub → **J14f** (une ligne, pas d'invite ; §5.13).
 - l. 813 « Envoyer un avis » → **J14e** (issue GitHub préremplie).
 - l. 814 page des autorisations (développeur) → **J14e**.
@@ -1744,7 +1936,7 @@ remplacer par un équivalent local ou auto-hébergeable, ou à abandonner » ; (
 **T3Code : exploitation et admin**
 - l. 825 politique gérée → **J14p**.
 - l. 826 profils d'activité de fond → **J14t**.
-- l. 827 traces locales, page Diagnostics, export OTLP → **J14e** (fichier et envoi à un collecteur déclaré).
+- l. 827 traces locales, page Diagnostics, export OTLP → **J14e** (export OTLP par fichier).
 - l. 828 budgets de charge utile → **J14e** (test de la CI).
 
 **Annexes** (sans case) : notes d'architecture de T3Code, lues pour J14p et J14e ; notes de licence tenues (§3) ; liste
@@ -1753,7 +1945,7 @@ des modules d'infrastructure : rien à cocher.
 ### 8.2 Reports des jalons précédents
 
 - **Architecture** : §12 « payer ou non le compte Apple et un certificat Windows avant la sortie publique » → **J14a**
-  (décidé : oui, §4) ; §17 essais en machines virtuelles → **J14h** ; §18 langues → **J14g** et §8.4.
+  (**décision du propriétaire en attente**, §4 : J14a sert les chemins A et B) ; §17 essais en machines virtuelles → **J14h** ; §18 langues → **J14g** et §8.4.
 - **J1** : thème choisi par nom (§5.2) → **J14c** ; icône d'app dans les paquets (§5.3) → **J14a** ; l. 772–774 (§8.1).
 - **J2** : l. 778–781 (§8.1) ; section Terminal des réglages (J2b), éditeur des commandes rapides (J2c1), shell par
   défaut (J2c2) → **J14c**.
@@ -1799,7 +1991,9 @@ des modules d'infrastructure : rien à cocher.
   `worktree.include` → **J14o** ; l. 228 feuille de route de Projects v2 → **J14n** ; l. 478 `prepare-codex` sous WSL →
   **J14j** ; l. 554 OAuth de Linear et rafraîchissement → **J14n** ; l. 555 mot de passe de Jira Server, envoi de pièces
   jointes → **J14n**.
-- **J11** : clés en fichiers → coffre et clé matérielle (Secure Enclave, Windows Hello) → **J14i** ; service sous
+- **J11** : clés en fichiers → coffre et clé matérielle (Secure Enclave non permanent, CNG ou Windows Hello) →
+  **J14i** ; TPM sous Linux → **coupé**, repli logiciel (fichier 0600, comme J11 ; ce n'est pas une ligne de
+  `docs/features.md`, écart §8.5) ; service sous
   Windows, hôte SSH Windows → **J14j** ; l. 458 `mcp connect|env|exec` → **J14p** ; l. 428 et l. 454 `skills share`,
   l. 455 `artifacts`, l. 697 artefacts de `share.onorca.dev` → **J14q** (gists secrets) ; l. 568, l. 579, l. 581, l. 582,
   l. 583, l. 584, l. 598 hôtes WSL → **J14j** ; l. 573 profil servi et l. 599 profils, export et retour → **J14p** ;
@@ -1859,8 +2053,10 @@ Chaque ligne garde sa case ouverte dans `docs/features.md`, annotée « Reste ap
 - **Publication en production sur le Play Store** (l. 653, l. 657, l. 658, partie) — raison (d) : revue de Google ; le
   compte développeur Google Play (payant une fois) est aussi une décision du propriétaire ; l'APK des publications
   GitHub, le contrôle de présence du Play Store et l'outillage fastlane sont faits (J11d, J14u).
-- **Entrée dans le dépôt officiel `homebrew/cask`** (l. 821, partie) — raison (d) : critères de notoriété du dépôt ; le
-  tap du projet porte `nyris` et `nyris@rc`.
+- **Entrée dans le dépôt officiel `homebrew/cask`** (l. 821, partie) — raison (d), deux fois : ses critères de
+  notoriété ; et, depuis Homebrew 5, les casks qui échouent à Gatekeeper sont désactivés après le 1er septembre 2026,
+  ce qui ferme l'entrée au chemin B quelle que soit la notoriété. Le tap du projet porte `nyris` et `nyris@rc` (au
+  chemin B, l'app installée par le tap reste en quarantaine : étapes du §5.2).
 
 ### 8.5 Écarts aux specs précédentes
 
@@ -1871,8 +2067,14 @@ Chaque ligne garde sa case ouverte dans `docs/features.md`, annotée « Reste ap
 - **J9 décision 5** (« LSP en J14 ») : tenue, J14x.
 - **J11 décision 23** (« liens invités, client web, partages, MCP OAuth en J14 ») : partages par gists secrets (J14q) ;
   client web appairé, coque web mobile et MCP OAuth auto-hébergés (J14z) ; liens invités en « Reste » (`[cloud]`).
-- **J11 décision 39** (« aucune surface lisible par un navigateur ») : le mode web de J14z l'ouvre, désactivé par défaut,
-  limité à sa propre origine et aux interfaces chiffrées ; la règle reste pour toute autre origine.
+- **J11 décision 39** (« aucune surface lisible par un navigateur », « aucune écoute sur la boucle locale ») : la socket
+  du mode web de J14z écoute sur la boucle locale (et reçoit `tailscale serve`), désactivée par défaut, limitée à sa
+  propre origine et à une liste fermée de `Host` ; le brûlage de l'appairage se compte par appareil et par fenêtre,
+  plus par adresse. La règle reste pour toute autre écoute.
+- **J11 §5.2, décisions 7 et 9** : clé de machine — Secure Enclave non permanent dans les deux chemins (pas par
+  `keychain-access-groups`) ; TPM sous Linux coupé (repli 0600) ; la garantie est « non copiable hors de la machine »,
+  pas « inutilisable par un programme local ».
+- **J11i** (`SHA256SUMS` signé fait foi) : le manifeste signé fait foi, `SHA256SUMS` reste pour les humains.
 - **J11** « clé perdue → nouvelle clé dans une version du client » : complété par la clé de secours hors ligne et le
   manifeste de rotation (§5.2) ; J11i vérifie `SHA256SUMS` sous l'usage `sums` (amendement porté par J14a).
 - **J11 APNs** (« → J14 ») : envoi APNs direct par le démon, sans passerelle, quand une clé de l'équipe signataire
@@ -1884,17 +2086,19 @@ Chaque ligne garde sa case ouverte dans `docs/features.md`, annotée « Reste ap
 
 ## 9. Décisions
 
-1. **Décision du propriétaire en attente** : comptes payants (Apple, signature Windows). J14 décide seulement que
+1. **Décision du propriétaire en attente** : comptes payants (Apple, signature Windows) et certificat auto-signé du
+   chemin B sous macOS (§4 : les autorisations survivent aux mises à jour, mais qui vole le certificat en hérite). J14 décide seulement que
    **J14a sert les deux chemins** — A : Developer ID, notarisation, Authenticode sur clé matérielle ; B : signature ad
    hoc, premier lancement écrit, mises à jour vérifiées par la clé du projet — **et que Linux est signé par une clé
    OpenPGP du projet dans les deux** (§4, §5.2) — pourquoi : le choix d'argent n'est pas celui de J14. *Coût* : deux
-   chemins à tenir dans la CI ; au chemin B, autorisations macOS redemandées à chaque mise à jour, ni Secure Enclave
-   par le trousseau, ni TestFlight, ni APNs, et la règle de notarisation n'est pas tenue.
-2. Décision : **une seule racine de confiance pour les mises à jour, la clé de publication P-256 de J11, plus un
-   manifeste signé (`nyris-release.json`), l'anti-retour, l'expiration, une clé de secours hors ligne et la
-   vérification de la signature du système** (§5.2, §5.4) — pourquoi : J11 l'a déjà pour les démons gérés ; deux
-   signatures indépendantes (projet et OS). *Coût* : la CI garde une clé de plus en secret ; une rotation demande la
-   clé de secours.
+   chemins à tenir dans la CI ; au chemin B : Smart App Control bloque l'installateur sans contournement, autorisations
+   macOS redemandées à chaque mise à jour (dont l'Accès complet au disque : le bot iMessage s'arrête après chaque
+   mise à jour) sauf certificat auto-signé, cask en quarantaine, ni TestFlight ni APNs, et la règle de notarisation
+   n'est pas tenue ; au chemin A, SmartScreen avertit tant que la réputation n'est pas acquise.
+2. Décision : **les clés de publication P-256 de J11 aux rôles séparés (Stable, Nightly, fraîcheur, secours ; décision
+   30), un manifeste signé (`nyris-release.json`), l'anti-retour, l'expiration, la fraîcheur et la vérification de la
+   signature du système** (§5.2, §5.4) — pourquoi : J11 l'a déjà pour les démons gérés ; deux signatures indépendantes
+   (projet et OS). *Coût* : trois secrets dans la CI ; une rotation demande la clé de secours.
 3. Décision : **programme de mise à jour dans le démon, téléchargements par `net::fetch`, versions dans des dossiers et
    bascule atomique ; le démon change par reprise du pty-host, le pty-host seulement sans terminal vivant ou sur
    geste** (§5.5) — pourquoi : aucun crate HTTP, aucun service ; un shell ne meurt jamais à cause d'une mise à jour.
@@ -1909,13 +2113,13 @@ Chaque ligne garde sa case ouverte dans `docs/features.md`, annotée « Reste ap
    *Coût* : aucun chiffre d'usage ; les plantages ne remontent que si l'utilisateur le veut.
 7. Décision : **mode sans échec au lieu du repli GPU** (§5.13) — pourquoi : GPUI n'a pas de rendu logiciel. *Coût* :
    un pilote GPU défaillant n'a pas de contournement dans Nyris.
-8. Décision : **coffre dans le démon par `keyring` ; écrit par l'app seule, jamais rendu par le protocole ; références
-   `vault:` posées dans l'environnement du seul enfant ; aucun repli en clair ; clé de machine dans le Secure Enclave ou
-   le TPM de Windows** (§5.8) — pourquoi : architecture §7 ; ferme les trous de J11 §5.11. *Coût* : sans Secret Service
+8. Décision : **coffre dans le démon par `keyring` ; écrit par l'app seule ; aucune requête ne rend une valeur ;
+   secrets à `curl` par stdin ; un coffre par machine ; aucun repli en clair ; clé de machine non copiable (Secure
+   Enclave non permanent, CNG)** (§5.8) — pourquoi : architecture §7 ; ferme les trous de J11 §5.11. *Coût* : sans Secret Service
    (serveur Linux), pas de coffre : variables du shell comme avant.
 9. Décision : **la chaîne de sortie d'abord (J14a à J14h), puis le coffre, la parité, la fermeture ; la v1.0 attend tous
    les plans** (§7) — pourquoi : architecture §2 (pas de v1 réduite) et la sortie jamais bloquée par un extra. *Coût* :
-   la 1.0 arrive après 26 plans ; les RC servent d'ici là.
+   la 1.0 arrive après 26 plans (252 tâches) ; les RC servent d'ici là.
 10. Décision : **partages par gist secret ; client web appairé, coque web mobile et MCP avec OAuth servis par le démon
     de l'utilisateur, désactivés par défaut, jamais en clair sur un réseau local** (§4, §5.24, §5.36) — pourquoi :
     aucune fonction en moins, aucun service du projet. *Coût* : un client web entier à tenir (TypeScript,
@@ -1961,11 +2165,74 @@ Chaque ligne garde sa case ouverte dans `docs/features.md`, annotée « Reste ap
 27. Décision : **« Reste après v1 » réduit aux cases `[cloud]` (client web hébergé par un tiers, liens invités) et
     aux accords de tiers (fiches App Store et Play Store publiques, dépôt officiel `homebrew/cask`)** (§8.4) —
     pourquoi : règle du propriétaire, aucune fonction en moins ; LSP (J14x), neuf langues (J14y), client web appairé et
-    MCP OAuth (J14z), Live Activities par push (J14v), pile des gels, TPM sous Linux, envoi OTLP, PAC sous Linux sont
-    dans la v1. *Coût* : trois plans de plus (30 tâches) avant l'étiquette.
-28. Décision : **APNs envoyé directement par le démon avec la clé de l'équipe qui a signé l'app installée** (§5.28) —
-    pourquoi : pas de passerelle (`[cloud]`) ; le démon envoie déjà ntfy. *Coût* : sans compte payant (chemin B, ou
-    utilisateur d'une build signée par une autre équipe), pas de push APNs : ntfy et mises à jour au réveil de l'app.
+    MCP OAuth (J14z), Live Activities par push (J14v), PAC sous Linux sont dans la v1 ; pile des gels, envoi OTLP et
+    TPM sous Linux sont coupés sans perdre de ligne de `docs/features.md`. *Coût* : trois plans de plus (30 tâches)
+    avant l'étiquette.
+28. Décision : **APNs envoyé directement par le démon avec la clé de l'équipe qui a signé l'app installée ; sous
+    Windows, par une machine macOS ou Linux appairée** (§5.28) — pourquoi : pas de passerelle (`[cloud]`) ; le `curl.exe`
+    de Windows n'a pas HTTP/2. *Coût* : sans compte payant, ou sous Windows sans machine appairée, pas de push APNs :
+    ntfy et mises à jour au réveil de l'app.
 29. Décision : **serveurs de langage installés par l'utilisateur, jamais par Nyris, lancés par le démon** (§5.34) —
     pourquoi : aucun téléchargement de binaire tiers non vérifié ; le démon possède les enfants. *Coût* : un serveur à
     installer soi-même par langage.
+
+Réponses de la vérification du constructeur (`.superpowers/sdd/j14-spec-builder-check.md`), adoptées :
+
+30. Décision : **clés séparées : Stable (Stable et RC, environnement protégé seulement), Nightly (n'est acceptée que
+    pour `channel == nightly`), fraîcheur, secours ; identités de signature du système dans l'environnement protégé
+    seulement ; Nightly signées ad hoc ; actions épinglées par SHA** (§5.2, question 1) — pourquoi : sinon la validation
+    manuelle de Stable est décorative. *Coût* : deux secrets de plus.
+31. Décision : **rotation par `keys.json` à URL fixe, `seq` croissant gardé, révocations compilées ; urgence par
+    `min_safe_version` et `security: true`** (§5.2, question 2) — pourquoi : ce qu'Orca a ; sans `seq`, rejouable ; sans
+    liste compilée, une suppression de fichier ressuscite une clé volée. *Coût* : un fichier de plus lu à chaque
+    vérification.
+32. Décision : **règle de retenue du protocole entre démon et pty-host ; compatibilité en versions de protocole
+    (`min_pty_protocol`)** (§5.5, question 3) — pourquoi : un retour ne doit jamais tuer les terminaux. *Coût* : un
+    retour peut demander « Redémarrer les terminaux d'abord ».
+33. Décision : **fenêtre de santé de 15 min ; lancements de l'app comptés par le démon ; copie avant migration dans
+    l'exécuteur de migrations ; retour exécuté par le démon précédent ou le lanceur stable, jamais par le `nyris` de la
+    version cassée** (§5.6, question 4) — pourquoi : couvre `apt`, `dnf`, `brew` et une app qui meurt à `exec` ; borne ce
+    qu'un agent peut provoquer. *Coût* : un défaut apparu après 15 min se règle à la main.
+34. Décision : **la promesse du coffre est « aucune requête ne rend une valeur » ; secrets à `curl` par stdin ; un
+    coffre par machine ; `VaultSet` refusé sans session graphique** (§5.8, question 5) — pourquoi : Windows et GNOME
+    Keyring n'ont pas d'ACL par application ; promettre plus serait faux. *Coût* : la page Secrets avoue la limite.
+35. Décision : **Secure Enclave par clé non permanente dans les deux chemins ; jamais `keychain-access-groups` sur le
+    démon nu ; Windows Hello seulement en P-256 ; TPM sous Linux coupé, repli 0600** (§5.8, question 6) — pourquoi :
+    AMFI tuerait le démon copié ; `tss-esapi` lierait une bibliothèque absente des Linux nus ; aucune ligne de
+    `docs/features.md` n'exige le TPM sous Linux. *Coût* : sous Linux, la clé de machine reste un fichier.
+36. Décision : **serveurs de langage seulement pour un dépôt approuvé (J7 §5.15), commandes du `settings.json`
+    utilisateur seulement, hors de la racine du dépôt** (§5.34, question 7) — pourquoi : cloner ne doit pas suffire à
+    exécuter. *Coût* : un clic d'approbation par dépôt.
+37. Décision : **client web servi seulement sur `localhost` et `tailscale serve` ; liste fermée de `Host` ; CSP avec
+    `wasm-unsafe-eval` ; le relais ne sert jamais de JavaScript ; écart à J11 décision 39 nommé ; CIMD puis DCR ;
+    consentement seulement dans une fenêtre ouverte par l'humain** (§5.36, question 8) — pourquoi : faits de navigateur
+    et texte normatif MCP. *Coût* : sans Tailscale, l'interface web ne sert que la machine elle-même.
+38. Décision : **mode administrateur Windows par une fenêtre élevée séparée, lancée et jamais pilotée par le démon ;
+    lanceur `nyris.exe` au lieu de `.cmd` ; `NYRIS_CLI` vers le lanceur stable ; vérification Authenticode à 30 s ;
+    pages de premier lancement qui disent Smart App Control et la réputation SmartScreen** (§5.3, §5.17, question 9) —
+    pourquoi : un tube ouvert au démon en intégrité moyenne serait un contournement d'UAC. *Coût* : le terminal
+    administrateur n'est pas dans les onglets de Nyris ni sur le téléphone.
+39. Décision : **certificat auto-signé du chemin B sous macOS : décision du propriétaire en attente, J14a prêt pour les
+    trois signatures** (§4, question 10) — pourquoi : le compromis (autorisations gardées contre certificat à garder)
+    lui revient. *Coût* : sans réponse, l'ad hoc s'applique.
+40. Décision : **préparation dans `<NYRIS_HOME>/update/<version>/` (0700), revérification juste avant la pose,
+    agrafage avant le `.zip`, installateur Windows revérifié avant lancement** (§5.5, question 11) — pourquoi : le
+    contrôle couvre ce qui est posé. *Coût* : une seconde lecture de l'archive.
+41. Décision : **fichier de fraîcheur hebdomadaire (14 jours) signé par la clé de fraîcheur ; plus haut `published_at`
+    gardé par canal ; pas de `--to` ; le manifeste fait foi pour J11i** (§5.4, question 12) — pourquoi : bornes de type
+    TUF, sans TUF. *Coût* : une publication automatique par semaine.
+42. Décision : **dépôts Linux avec Stable et RC seulement, deux dernières versions, `Signed-By`, `gpgcheck`,
+    `repo_gpgcheck`, RSA-4096 ; §8.4 dit les deux raisons de `homebrew/cask`** (§5.3, §8.4, question 13) — pourquoi :
+    règles publiées de Homebrew 5 et de Pages. *Coût* : pas de Nightly par `apt` ni `dnf`.
+43. Décision : **APNs direct désactivé sous Windows (ou envoyé par une machine appairée) ; `curl -V` contrôlé au
+    démarrage** (§5.28, question 14) — pourquoi : le `curl.exe` de Windows n'a pas HTTP/2. *Coût* : un relais par une
+    autre machine.
+44. Décision : **J14a scinde « B réel » et « A à blanc » ; J14k marque « non vérifié en réel » les agents sans compte ;
+    coupes sans perdre de ligne : pile des gels, envoi OTLP, TPM sous Linux, une tâche Vim, J14y à 3 tâches ; J14z
+    porté à 18 tâches** (§7, question 15) — pourquoi : 252 tâches tenables, J14z était le plan le plus sous-dimensionné.
+    *Coût* : des agents livrés sur fixture seule.
+45. Décision : **réponses de moindre gravité toutes reprises** (question 16) : `scrub` étendu (§5.13), migration d'Orca
+    durcie (§5.11), raccourcis (`⌥↩` en second pour `⌘.`, pas `Ctrl+.` sous Linux, pas `Ctrl+Alt` sous Windows, réserve
+    Vim, §5.20, §5.34), relance par chemin absolu (§5.5), 2 560 octets sous Windows et magasin `sample` de
+    `keyring_core` pour les tests (§5.8, §6) — pourquoi : chacune est un fait ou une ligne de code. *Coût* : aucun
+    notable.
