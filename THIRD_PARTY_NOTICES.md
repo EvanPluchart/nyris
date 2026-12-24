@@ -352,17 +352,17 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
   - `src/shared/worktree/lineage/resolved-worktree-lineage.ts` : lien valide seulement si les instances
     correspondent, espace pris dans une boucle laissé racine, dans `crates/nyris-app/src/sidebar/lineage.rs` ;
   - `src/renderer/src/components/sidebar/worktree-list/rows/indentation.ts` : retrait de 18 px par niveau
-    (`SIDEBAR_TREE_INDENT`), dans `crates/nyris-app/src/sidebar/view.rs` ;
+    (`SIDEBAR_TREE_INDENT`), `lineage::INDENT` dans `crates/nyris-app/src/sidebar/lineage.rs` ;
   - `src/shared/repository/appearance/repo-monogram.ts` : monogramme (mots, mots vides, ordre des candidates,
     écritures non latines sur une lettre), dans `crates/nyris-app/src/sidebar/icon.rs` ;
   - `src/shared/repository/appearance/repo-icon.ts` : formes d'`icon_json` et plafond de 256 Kio, dans
     `crates/nyris-app/src/sidebar/icon.rs` ;
   - `src/renderer/src/components/repo/repo-icon.tsx` : noms du jeu d'icônes, dans
     `crates/nyris-app/src/sidebar/icon.rs` ;
-  - `src/main/repository-icons/repo-icon-file-detection.ts` : fichiers essayés par la détection locale, dans
+  - `src/main/repository-icons/repo-icon-file-detection.ts` : fichiers essayés par la détection locale, 256 Kio
+    lus par page (`MAX_REPO_ICON_SOURCE_BYTES`), dans `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/main/repository-icons/repo-icon-source-href.ts` : `href` d'icône lu dans une page, dans
     `crates/nyris-app/src/sidebar/icon.rs` ;
-  - `src/main/repository-icons/repo-icon-source-href.ts` : `href` d'icône lu dans une page, 256 Kio par page,
-    dans `crates/nyris-app/src/sidebar/icon.rs` ;
   - `src/main/repository-icons/repo-icon-href-candidates.ts` : chemins candidats d'un `href`, dans
     `crates/nyris-app/src/sidebar/icon.rs` ;
   - `src/renderer/src/components/sidebar/worktree-list/drag/worktree-manual-order-ranks.ts` : rangs espacés de

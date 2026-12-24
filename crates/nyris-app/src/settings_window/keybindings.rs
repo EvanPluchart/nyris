@@ -253,10 +253,14 @@ impl KeybindingsEditor {
         if keys.is_empty() {
             return;
         }
-        // `SidebarEdit`/`SidebarMenu` neutralisent les touches de liste, pas les caractères.
+        // `SidebarEdit`/`SidebarMenu` neutralisent les touches de liste, pas les caractères : une
+        // ligne `sidebar::` ou du contexte `Sidebar` (F2 « Renommer ») refuse une touche imprimable
+        // seule, ou en tête d'un accord (« j k » ; « ctrl-k j » passe).
         let first = &capture.keystrokes[0];
         let m = first.modifiers;
-        if capture.row.action.starts_with("sidebar::")
+        let sidebar = capture.row.action.starts_with("sidebar::")
+            || capture.row.context.as_deref() == Some("Sidebar");
+        if sidebar
             && first.key.chars().count() == 1
             && !(m.control || m.alt || m.platform || m.function)
         {
@@ -1398,6 +1402,30 @@ mod tests {
                 assert!(editor.capture.is_some(), "{key}");
             });
         }
+        // Toute ligne du contexte `Sidebar` (F2 « Renommer » compris), et la première frappe d'un
+        // accord.
+        let rename = cx.update(|_, cx| {
+            rows(cx).into_iter().find(|r| {
+                r.action == "nyris::RenameWorkspace" && r.context.as_deref() == Some("Sidebar")
+            })
+        });
+        let next = row(cx, "sidebar::SelectNext", Some(Source::Default));
+        for (target, keys) in [(rename.expect("F2 de la barre"), "r"), (next, "j k")] {
+            capture(&h, cx, target, keys);
+            cx.executor().advance_clock(CHORD_WAIT);
+            frame(cx);
+            validate(&h, cx);
+            assert_eq!(std::fs::read(&path).ok(), before, "{keys} écrit");
+            cx.update(|_, cx| assert!(h.editor.read(cx).error.is_some(), "{keys}"));
+        }
+        let target = row(cx, "sidebar::SelectNext", Some(Source::Default));
+        capture(&h, cx, target, "ctrl-k j");
+        validate(&h, cx);
+        cx.update(|_, cx| assert_eq!(h.editor.read(cx).error, None, "ctrl-k j"));
+        assert_eq!(
+            sidebar_entry(&path)["bindings"]["ctrl-k j"],
+            "sidebar::SelectNext"
+        );
         for (action, key) in [
             ("sidebar::SelectFirst", "ctrl-j"),
             ("sidebar::SelectLast", "pagedown"),
