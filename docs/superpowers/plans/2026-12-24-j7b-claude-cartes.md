@@ -485,6 +485,12 @@ Repris de la spec, mot pour mot pour ce qui touche J7b.
     - au démarrage, les lignes `pending` restent dans la file, montrées avec « Envoyer » (rien ne part seul).
     - un tour fini par interruption n'envoie pas la file : elle reste avec « Envoyer » (l'utilisateur vient d'arrêter
       l'agent).
+    - **Amendement (plan J7c)** : la règle de fin de tour ci-dessus vit dans une seule fonction neutre,
+      `pub(crate) async fn queue::flush_after_turn(chats: &Chats, chat_id: &str, interrupted: bool)` :
+      - `interrupted` → rien ne part ;
+      - sinon `queue_pending`, `queue_merge`, puis un seul `ChatCmd::Send` vers le chat vivant ;
+      - aucun code propre à Claude : l'adaptateur Claude l'appelle à `result`, l'adaptateur Codex de J7c à
+        `turn/completed` (`end_turn`, branchement W2 de J7c).
   - **Capacités Claude** : `steer`, `queue` vraies.
   - **App `queue.rs`** : liste au-dessus du champ ; chaque entrée est focalisable, éditable (Entrée valide), avec
     Suppr pour retirer, ⌥↑ / ⌥↓ (`alt-up`, `alt-down`) pour réordonner, et « Envoyer » au repos. Un `queue_entry_sent`
@@ -504,6 +510,8 @@ Repris de la spec, mot pour mot pour ce qui touche J7b.
     - `edit_after_send_refused` (Review Focus 4) ;
     - `pending_queue_survives_restart` (rien n'est envoyé au démarrage ; `SEND` l'envoie).
     - `interrupted_turn_keeps_queue`.
+    - **Amendement (plan J7c)** : `flush_after_turn_is_neutral` (appelée directement sur un chat dont la file a deux
+      lignes `pending` : un seul envoi, `batched` = 2 ; avec `interrupted` vrai : aucun envoi, lignes gardées).
   - App :
     - `enter_steers_tab_queues_during_turn` ;
     - `queue_reorder_keyboard` ;
@@ -713,7 +721,25 @@ Repris de la spec, mot pour mot pour ce qui touche J7b.
   - résumé de tour cliqué → diff ouvert ;
   - mode zen.
 - [ ] **Step 2 : branchement de Codex** (seulement si J7c est fusionné avant J7b ; sinon J7c le fait et cette étape est
-  sans objet, notée telle dans le rapport). Dans l'adaptateur Codex, les refus sont remplacés par `cards::open` :
+  sans objet, notée telle dans le rapport).
+
+  **Amendement (plan J7c)** :
+  - **Détection**, comme J7c détecte J7b : juste avant de fusionner J7b, fusionner `j3-projets` dans la branche, puis
+    `grep -q "string patch = 30" proto/nyris/v1/chat.proto` (le seul champ de J7c, `EditItem.patch`) :
+    - absent → étape sans objet ; J7c fera W1–W7 (sa tâche 10, Step 2) ;
+    - présent → faire **W1 à W7** de la table « Couture avec J7b » du plan J7c
+      (`docs/superpowers/plans/2026-12-24-j7c-codex-chat.md`), avec le détail de sa tâche 10, Step 2, et ses tests :
+      - W1 : cartes et questions (détail ci-dessous) ;
+      - W2 : capacité `queue`, `end_turn` → `queue::flush_after_turn` (tâche 5) ;
+      - W3 : options et mode Plan (`collaborationMode`, `PlanApproval`) ;
+      - W4 : `PlanSteps` et `TurnSummary` à la place du `ToolItem` « Plan » et de l'avis ;
+      - W5 : `Chat.suggestion` et `Chat.goal` ;
+      - W6 : `ChatFork` → `thread/fork { lastTurnId }`, jamais l'accès complet ;
+      - W7 : la ligne `STEER` de J7c dans `Chats::send` cède à la règle de la tâche 5, `UserItem.steered`.
+  - Les réponses JSON exactes sont celles de la table de la Couture de J7c. Après l'étape,
+    `grep -rn "Cartes de permission : J7b" crates/nyris-daemon/src/chat/codex` est vide.
+
+  W1 en détail : dans l'adaptateur Codex, les refus sont remplacés par `cards::open` :
   - `item/commandExecution/requestApproval` et l'approbation des modifications de fichiers → `PermissionCard`
     (`always_label` « Oui, et ne plus demander pour cette session » si le schéma offre `acceptForSession`) ;
   - `item/permissions/requestApproval` → `PermissionCard` ;
@@ -721,7 +747,9 @@ Repris de la spec, mot pour mot pour ce qui touche J7b.
   - `ChatCmd::Respond` : `Allow` → `accept`, `AllowAlways` → `acceptForSession`, `Deny` → `decline` (le message part en
     `turn/steer` s'il n'est pas vide), `Cancel` → `cancel`, `Questions` → réponse au format du schéma.
 
-  Tests : `codex_approval_card_round_trip`, `codex_interrupt_cancels_cards` (faux serveur d'app de J7c).
+  Tests : `codex_approval_card_round_trip`, `codex_interrupt_cancels_cards` (faux serveur d'app de J7c) ;
+  **Amendement (plan J7c)** : plus ceux de la tâche 10, Step 2 de J7c (`codex_question_card_answers`,
+  `codex_card_resolved_by_server_expires`, `codex_plan_mode_sends_collaboration_mode`, `codex_fork_at_turn`).
 - [ ] **Step 3 : `THIRD_PARTY_NOTICES.md`** : Orca (cartes, file groupée, options en direct, `resume-session-at`,
   journal d'objectifs) ; SDK Python et doc de Claude Agent (formes de `CanUseTool`, `PermissionUpdate`,
   `AskUserQuestion`, `ExitPlanMode`).
