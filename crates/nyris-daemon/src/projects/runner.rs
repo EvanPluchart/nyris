@@ -343,27 +343,52 @@ pub(crate) async fn start_setup(
     Ok(terminal)
 }
 
+/// Fin d'une archive qui n'a pas réussi.
+#[derive(Debug)]
+pub(crate) enum ArchiveError {
+    /// Annulée : tuée, et morte (ou `KILL_WAIT` passé).
+    Cancelled,
+    /// `status` : code de sortie, délai ou refus, sans la sortie du script (journalisable) ; `message` :
+    /// avec, pour le client seulement (elle peut porter un secret).
+    Failed { status: String, message: String },
+}
+
 /// Lance `script` dans un terminal « Archive » de l'espace, le worktree pour dossier courant, et attend
-/// sa fin. Échec : les `ARCHIVE_TAIL` dernières lignes de sa sortie ; au-delà de `limit`, tué (groupe de
-/// processus) et `timeout …`.
+/// sa fin. Échec : les `ARCHIVE_TAIL` dernières lignes de sa sortie ; au-delà de `limit`, ou à
+/// `cancel`, tué (groupe de processus) avant de rendre.
 pub(crate) async fn run_archive(
     ctx: &OpCtx,
     ws: &WorkspaceRow,
     script: &Approved,
     limit: Duration,
-) -> Result<(), String> {
+    cancel: impl Future<Output = ()>,
+) -> Result<(), ArchiveError> {
+    let refused = |status: String| ArchiveError::Failed {
+        message: status.clone(),
+        status,
+    };
+    tokio::pin!(cancel);
     // Tenue jusqu'à la fin : aucun setup ne part dans ce worktree pendant l'archive.
     let starting = starting(&ctx.projects, Path::new(&ws.path))
-        .ok_or("a setup is being started in this worktree")?;
-    ctx.terminals.wait_restored().await;
-    let (ws, checkout) = target(ctx, &ws.id).map_err(|e| e.message)?;
+        .ok_or_else(|| refused("a setup is being started in this worktree".into()))?;
+    tokio::select! {
+        biased;
+        () = &mut cancel => return Err(ArchiveError::Cancelled),
+        () = ctx.terminals.wait_restored() => {}
+    }
+    let (ws, checkout) = target(ctx, &ws.id).map_err(|e| refused(e.message))?;
     // Abonné avant le lancement : une sortie rapide n'est pas perdue (C3).
     let mut events = ctx.terminals.events();
     let launched = launch(ctx, &ws, &checkout, "Archive", script, starting).await;
-    let (terminal, _starting) = launched.map_err(|e| e.message)?;
-    let code = match timeout(limit, exited(&ctx.terminals, &mut events, &terminal)).await {
-        Ok(code) => code,
-        Err(_) => {
+    let (terminal, _starting) = launched.map_err(|e| refused(e.message))?;
+    let ended = tokio::select! {
+        biased;
+        () = &mut cancel => None,
+        ended = timeout(limit, exited(&ctx.terminals, &mut events, &terminal)) => Some(ended),
+    };
+    let code = match ended {
+        Some(Ok(code)) => code,
+        stopped => {
             let kill = v1::TerminalKill {
                 terminal_id: terminal.clone(),
                 only_if_exited: false,
@@ -375,8 +400,13 @@ pub(crate) async fn run_archive(
             if timeout(KILL_WAIT, dead).await.is_err() {
                 tracing::warn!(terminal, "archive tuée, toujours vivante");
             }
+            if stopped.is_none() {
+                return Err(ArchiveError::Cancelled);
+            }
+            let status = format!("timeout after {} s", limit.as_secs());
             let tail = output(ctx, &terminal).await;
-            return Err(format!("timeout after {} s\n{tail}", limit.as_secs()));
+            let message = format!("{status}\n{tail}").trim_end().to_owned();
+            return Err(ArchiveError::Failed { status, message });
         }
     };
     if code == Some(0) {
@@ -384,7 +414,9 @@ pub(crate) async fn run_archive(
     }
     let tail = output(ctx, &terminal).await;
     let code = code.map_or_else(|| "unknown".to_owned(), |c| c.to_string());
-    Err(format!("{tail}\nexit code {code}").trim_start().to_owned())
+    let status = format!("exit code {code}");
+    let message = format!("{tail}\n{status}").trim_start().to_owned();
+    Err(ArchiveError::Failed { status, message })
 }
 
 /// Code de sortie du terminal `id`, une fois fini (`None` : inconnu).
@@ -991,12 +1023,14 @@ mod tests {
         let ws = ctx.projects.db().workspace("w").unwrap().unwrap();
         let started = std::time::Instant::now();
         let script = approved(&ctx, "echo boum\nexit 3");
-        let e = run_archive(&ctx, &ws, &script, ARCHIVE_TIMEOUT).await;
-        let e = e.unwrap_err();
+        let e = run_archive(&ctx, &ws, &script, ARCHIVE_TIMEOUT, never()).await;
+        let (status, e) = failed(e);
         assert!(started.elapsed() < Duration::from_secs(5), "{e}");
         assert!(e.contains("boum") && e.ends_with("exit code 3"), "{e}");
+        assert_eq!(status, "exit code 3");
         let ok = approved(&ctx, "true");
-        run_archive(&ctx, &ws, &ok, ARCHIVE_TIMEOUT).await.unwrap();
+        let done = run_archive(&ctx, &ws, &ok, ARCHIVE_TIMEOUT, never()).await;
+        done.unwrap();
     }
 
     /// Au délai, tout le groupe du script meurt, tâches de fond comprises.
@@ -1010,19 +1044,64 @@ mod tests {
         let ws = ctx.projects.db().workspace("w").unwrap().unwrap();
         // Marque unique : d'autres tests lancent aussi `sleep`.
         let script = approved(&ctx, "sleep 61.37 & sleep 61.37");
-        let e = run_archive(&ctx, &ws, &script, Duration::from_secs(1)).await;
-        let e = e.unwrap_err();
-        assert!(e.starts_with("timeout"), "{e}");
-        let alive = || {
+        let e = run_archive(&ctx, &ws, &script, Duration::from_secs(1), never()).await;
+        let (status, e) = failed(e);
+        assert!(
+            e.starts_with("timeout") && status == "timeout after 1 s",
+            "{e}"
+        );
+        wait_for("sleep 61.37", false).await;
+    }
+
+    /// Annulée en cours : tout le groupe du script meurt avant le retour.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn archive_cancel_kills_group() {
+        let dir = tempfile::tempdir().unwrap();
+        git::set_env(isolated_env(dir.path()));
+        let mut ctx = with_workspace(dir.path(), &repo(dir.path()), "main", "", "");
+        let _host = real_host(dir.path(), &mut ctx).await;
+        let ws = ctx.projects.db().workspace("w").unwrap().unwrap();
+        // Marque propre à ce test : celui du délai attend la mort de la sienne.
+        let script = approved(&ctx, "sleep 61.39 & sleep 61.39");
+        let cancel = wait_for("sleep 61.39", true);
+        let e = run_archive(&ctx, &ws, &script, ARCHIVE_TIMEOUT, cancel).await;
+        assert!(matches!(e, Err(ArchiveError::Cancelled)), "{e:?}");
+        wait_for("sleep 61.39", false).await;
+        assert!(starting(&ctx.projects, Path::new(&ws.path)).is_some());
+    }
+
+    #[cfg(unix)]
+    fn never() -> std::future::Pending<()> {
+        std::future::pending()
+    }
+
+    #[cfg(unix)]
+    fn failed(e: Result<(), ArchiveError>) -> (String, String) {
+        match e {
+            Err(ArchiveError::Failed { status, message }) => (status, message),
+            other => panic!("échec attendu : {other:?}"),
+        }
+    }
+
+    /// Attend qu'un processus dont la commande contient `marker` soit (`alive`) ou ne soit plus là ;
+    /// 5 s au plus.
+    #[cfg(unix)]
+    async fn wait_for(marker: &str, alive: bool) {
+        let running = || {
             let out = std::process::Command::new("ps")
                 .args(["-A", "-o", "command="])
                 .output()
                 .unwrap();
-            String::from_utf8_lossy(&out.stdout).contains("sleep 61.37")
+            String::from_utf8_lossy(&out.stdout).contains(marker)
         };
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while alive() {
-            assert!(std::time::Instant::now() < deadline, "sleep 61.37 survit");
+        while running() != alive {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{marker} : vivant {}",
+                !alive
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }

@@ -807,3 +807,33 @@ async fn terminals_closed_on_delete() {
     exited.await.expect("TerminalExited attendu");
     assert!(!f.path.exists());
 }
+
+/// L'archive détache HEAD et commite : relu après elle, le commit est sauvé sur une branche, la branche
+/// d'avant reste.
+#[tokio::test]
+async fn archive_commit_on_detached_head_saved() {
+    let mut home = Home::new().await;
+    let script = "git checkout -q --detach\n\
+                  git -c user.name=t -c user.email=t@t commit -q --allow-empty -m archive\n\
+                  git rev-parse HEAD > \"$ORCA_ROOT_PATH/../sha\"";
+    let f = home.with_worktree("wt", &archive_yaml(script)).await;
+    let hash = f
+        .conn
+        .workspace_delete_check(&f.ws)
+        .await
+        .unwrap()
+        .archive_hash;
+    let approve = v1::WorkspaceDelete {
+        approved_archive_hash: hash,
+        ..Default::default()
+    };
+    let result = removed(delete(&f, approve).await);
+    assert_eq!(result.saved_branch, "nyris/sauvegarde-wt");
+    let sha = lines(&home.root().join("sha")).remove(0);
+    // Chacun ancêtre de l'autre : le même commit.
+    let saved = "refs/heads/nyris/sauvegarde-wt";
+    common::git(&f.repo, &["merge-base", "--is-ancestor", saved, &sha]);
+    common::git(&f.repo, &["merge-base", "--is-ancestor", &sha, saved]);
+    common::git(&f.repo, &["rev-parse", "--verify", "-q", "refs/heads/lie"]);
+    assert!(!f.path.exists());
+}
