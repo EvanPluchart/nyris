@@ -80,7 +80,8 @@ pub(crate) async fn start(
         op_id: op.op_id.clone(),
     };
     let ctx = ctx.clone();
-    // Hors de la requête, qui tient la barrière d'écriture : la tâche la prend elle-même.
+    // La requête ne tient pas la barrière d'écriture (ni git sous elle) : la tâche la prend pour chaque
+    // écriture (`adopt`).
     tokio::spawn(async move {
         let outcome = match place {
             Place::Known(id, _) => Ok(id),

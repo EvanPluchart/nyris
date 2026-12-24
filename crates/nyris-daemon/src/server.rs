@@ -670,7 +670,6 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::WorkspaceCreate(_)
                 | Method::WorkspaceDelete(_)
                 | Method::BranchDelete(_)
-                | Method::ProjectClone(_)
                 | Method::ProjectSettingsSet(_)
                 | Method::HookTrust(_)
                 | Method::SetupRun(_)
@@ -1255,6 +1254,42 @@ mod tests {
         }
         assert!(state.projects.db().projects().unwrap().is_empty());
         assert!(state.projects.db().groups().unwrap().is_empty());
+    }
+
+    /// `ProjectClone` hors de `mutates()` : `place()` lance git, jamais sous la barrière d'écriture.
+    /// Barrière tenue, un plan à blanc répond quand même ; arrêt des opérations commencé, un vrai
+    /// clonage est refusé en `db`.
+    #[tokio::test]
+    async fn clone_request_does_not_hold_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::projects::git::set_env(crate::projects::test_git::isolated_env(dir.path()));
+        let source = crate::projects::test_git::repo(dir.path());
+        let clone = |dry_run| {
+            Method::ProjectClone(v1::ProjectClone {
+                url: format!("file://{}", source.display()),
+                parent: dir.path().join("p").display().to_string(),
+                name: String::new(),
+                dry_run,
+            })
+        };
+        assert!(!mutates(Some(&clone(true))));
+        let state = bare_state(dir.path());
+        let held = state.writes.hold().await;
+        let (request, mut rx) = request_of(&state, clone(true)).await;
+        let answered = tokio::time::timeout(Duration::from_secs(10), request).await;
+        assert!(answered.is_ok(), "plan bloqué par la barrière");
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::ClonePlan(p) => assert_eq!(p.name, "repo"),
+            other => panic!("plan attendu : {other:?}"),
+        }
+        drop(held);
+        crate::projects::operations::shutdown(&state.op_ctx()).await;
+        let (request, mut rx) = request_of(&state, clone(false)).await;
+        request.await;
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::Error(e) => assert_eq!(e.code, "db"),
+            other => panic!("refus attendu : {other:?}"),
+        }
     }
 
     /// `RankUpdate` dans `mutates()` (C11) : arrêt commencé, refusé en `db`, aucun rang posé.
