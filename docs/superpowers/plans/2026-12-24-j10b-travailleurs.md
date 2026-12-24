@@ -111,9 +111,11 @@ démon, `nice -n 10`, `-j 3`, `--test-threads=3`, pty-host construit avant les t
    → `deny_stale`, aucune touche. → tâche 7 (`deny_stale_no_key`).
 4. **Un compte rendu usurpé** : `worker_done` d'un autre jeton, d'un travailleur réglé, d'un coordinateur pour son
    travailleur → refusé (`not_dispatch_owner`, `dispatch_settled`). → tâche 4 (`orch_worker_done_settles`).
-5. **Le pont tmux qui tape hors de l'équipe** : `send-keys -t <terminal de l'utilisateur>`, `kill-pane` d'un panneau
-   étranger, cale appelée par un `PATH` planté → refusé, et la cale n'appelle que le chemin absolu de `$NYRIS_CLI`. →
-   tâche 10 (`claude_teams_tmux`).
+5. **Le pont tmux qui tape hors de l'équipe ou s'arroge l'accès complet** : `send-keys -t <terminal de l'utilisateur>`,
+   `kill-pane` d'un panneau étranger, cale appelée par un `PATH` planté → refusé, et la cale n'appelle que le chemin
+   absolu de `$NYRIS_CLI` ; tête non humaine qui lance `split-window`/`respawn-pane` avec
+   `--dangerously-skip-permissions` → option retirée ; `send-keys` dans la question de permission d'un coéquipier →
+   `term_send_refused`. → tâche 10 (`claude_teams_tmux`, `teams_strip_bypass`).
 
 ---
 
@@ -536,10 +538,15 @@ server.rs`, `crates/nyris-cli/src/main.rs`, `crates/nyris-app/src/agents/launch_
     `Args { target: Option<String>, format: Option<String>, keys: Vec<String>, command: Option<String>, horizontal:
     bool, … }`.
   - `orch/teams.rs` : équipe = `team_id` (uuid) lié au terminal de tête (jeton de J6 vérifié par `resolve`) ;
+    `bypass_consented` rangé **à la création de l'équipe**, vrai seulement si `consent::human` tenait quand
+    `claude-teams` l'a enregistrée (jamais recalculé par appel : `nyris tmux` est lancé par `claude`, pas par un TTY) ;
+    `pub(crate) fn strip_bypass(argv: &mut Vec<String>) -> bool` (partagé avec la CLI : les quatre formes) ;
     `pub(crate) async fn serve(state, p, req: v1::TeamTmux) -> v1::WorkerOutput` : la cible (`-t %<n>`) doit être un
-    panneau de **cette** équipe, sinon sortie 1 « can't find pane » ; `split-window` → `limits::admit`, terminal neuf
-    **marqué** lancé avec la commande donnée, inséré dans l'onglet de tête par `PaneSplit` (app ouverte ; sinon
-    terminal hors disposition, toujours servi) ; `send-keys` → `TerminalInput` vers le panneau ; `capture-pane` →
+    panneau de **cette** équipe, sinon sortie 1 « can't find pane » ; `split-window` et `respawn-pane` → `limits::admit`
+    (`split-window`), commande passée par `strip_bypass` sauf si `bypass_consented`, terminal neuf **marqué** lancé avec
+    cette commande, inséré dans l'onglet de tête par `PaneSplit` (app ouverte ; sinon
+    terminal hors disposition, toujours servi) ; `send-keys` → `TerminalInput` vers le panneau, après `guard::input_refused` (J8a T3) : coéquipier tenu ou en
+    `blocked{permission}` → sortie 1, `term_send_refused`, rien écrit ; `capture-pane` →
     `TerminalRead` ; `list-panes`/`display-message` → formats `#{pane_id}`, `#{pane_index}`, `#{window_id}` ; verbes
     de réglage → succès vide ; `kill-pane` → ferme le panneau de l'équipe ;
   - CLI `claude_teams.rs` : `nyris claude-teams [arguments de claude…]` (`trailing_var_arg`) : hors terminal de Nyris
@@ -559,7 +566,9 @@ server.rs`, `crates/nyris-cli/src/main.rs`, `crates/nyris-app/src/agents/launch_
     gardées) ; `shim_calls_absolute_cli` (script écrit : `exec '/abs/nyris' tmux "$@"`, aucun mot `nyris` nu).
   - `tests/teams.rs` : `claude_teams_tmux` (faux `claude` en script qui appelle `tmux split-window` puis `tmux
     send-keys -t %1 echo ok Enter` → un terminal marqué créé, il lit `echo ok` ; `send-keys -t <terminal de
-    l'utilisateur>` → refusé, rien lu ; coéquipier compté dans `live_workers`) ; `menu_entry_runs_claude_teams` (app,
+    l'utilisateur>` → refusé, rien lu ; coéquipier compté dans `live_workers` ; équipe d'un appelant non humain :
+    `split-window 'claude --dangerously-skip-permissions'` et `respawn-pane` de même → coéquipier lancé sans l'option ;
+    `send-keys` vers un coéquipier en `blocked{permission}` → `term_send_refused`, rien lu) ; `menu_entry_runs_claude_teams` (app,
     faux démon : l'entrée crée un onglet de commande `"$NYRIS_CLI" claude-teams`).
 - [ ] **Step 2 :** `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-runtime -p nyris-daemon -p
   nyris-cli -p nyris-app -- --test-threads=3 parse_verbs teams_strip shim_calls claude_teams_tmux menu_entry_runs`
