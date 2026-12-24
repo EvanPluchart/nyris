@@ -602,3 +602,41 @@ async fn shutdown_cancels_running_creation() {
     let s = snapshot(&conn).await;
     assert_eq!((s.workspaces.len(), s.operations.len()), (2, 0));
 }
+
+/// Dossier partagé ignoré : lié dans le nouvel espace ; `.env` de `.worktreeinclude` : copié ; dossier
+/// partagé suivi par git : un avertissement, pas de lien.
+#[tokio::test]
+async fn create_links_and_copies() {
+    let mut home = Home::new().await;
+    let yaml = "worktree:\n  sharedDirectories:\n    - node_modules\n    - src\n";
+    let f = home.with_worktree("wt", yaml).await;
+    std::fs::write(f.repo.join(".gitignore"), "node_modules/\n.env\n").unwrap();
+    std::fs::write(f.repo.join(".worktreeinclude"), ".env\n").unwrap();
+    std::fs::create_dir(f.repo.join("src")).unwrap();
+    std::fs::write(f.repo.join("src/main.rs"), "").unwrap();
+    common::git(&f.repo, &["add", "."]);
+    common::git(&f.repo, &["commit", "-q", "-m", "partage"]);
+    std::fs::create_dir(f.repo.join("node_modules")).unwrap();
+    std::fs::write(f.repo.join("node_modules/a"), "A").unwrap();
+    std::fs::write(f.repo.join(".env"), "SECRET=1").unwrap();
+    let req = v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: "x".into(),
+        ..Default::default()
+    };
+    let result = created(&f.conn, req).await;
+    assert_eq!(result.warnings, ["shared_dir_not_ignored"]);
+    let path = home.root().join("workspaces/repo/x");
+    let link = path.join("node_modules").symlink_metadata().unwrap();
+    assert!(link.file_type().is_symlink());
+    assert_eq!(
+        std::fs::read_link(path.join("node_modules")).unwrap(),
+        f.repo.join("node_modules")
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join(".env")).unwrap(),
+        "SECRET=1"
+    );
+    let src = path.join("src").symlink_metadata().unwrap();
+    assert!(src.is_dir() && path.join("src/main.rs").exists());
+}

@@ -42,7 +42,6 @@ pub(crate) struct RepoConfig {
     pub setup_agent_startup_policy: Option<String>,
     pub default_tabs: Vec<Tab>,
     /// Chemins bruts : la tâche 6 (`safe_relative`) les filtre.
-    #[allow(dead_code)] // ponytail: lu par T6
     pub shared_directories: Vec<String>,
     /// `(name, command)`, premier de chaque nom.
     pub commands: Vec<(String, String)>,

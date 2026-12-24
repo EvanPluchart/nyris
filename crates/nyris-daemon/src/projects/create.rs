@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use nyris_protocol::v1;
 
 use super::bases::{self, Base, ExistingBranch, Refresh};
-use super::config::{LocalHooks, checkout_kind};
+use super::config::{self, LocalHooks, checkout_kind};
 use super::discovery::{db_err, refresh_lock};
 use super::git::{self, Mode, WorktreeEntry};
 use super::mutate::{forget_rows, forgotten, workspace_parent};
@@ -21,6 +21,7 @@ use super::naming::{
 };
 use super::operations::{self, OpCtx, OpHandle};
 use super::runner::{start_setup, target};
+use super::shared_files;
 use super::trust::Setup;
 use super::{GitFacts, Projects, err, lock, path_key};
 use crate::db::{CheckoutRow, Db, WorkspaceRow, now_ms};
@@ -375,6 +376,8 @@ struct Made {
     created: Option<String>,
     /// Espaces connus avant `git worktree add`.
     known: HashSet<String>,
+    /// Dossiers partagés, peut-être liés dans le worktree : déliés avant que git ne l'efface.
+    shared: Vec<String>,
 }
 
 impl Made {
@@ -442,6 +445,7 @@ async fn create_worktree(
         branch: existing.map_or(&p.branch, |e| &e.branch).clone(),
         created: None,
         known: rows.into_iter().map(|w| w.id).collect(),
+        shared: Vec::new(),
     });
     op.set_label(&p.display);
     if let Some(from) = &origin.from {
@@ -455,8 +459,16 @@ async fn create_worktree(
     }
     op.check()?;
 
-    // Tâche 6 : dossiers partagés et `.worktreeinclude`, ici, sous `op.or_cancelled` ; du checkout
-    // principal `repo` vers `entry.path`, avertissements dans `warnings`.
+    // Fichier du checkout principal illisible : ni lien ni avertissement (`setup_file_invalid` ne parle que
+    // de celui du nouvel espace).
+    let file = config::read(repo).and_then(Result::ok).unwrap_or_default();
+    made.shared = shared_files::shared_dirs(&file.shared_directories);
+    let shared = async {
+        let mut found = shared_files::link_shared(repo, &entry.path, &made.shared).await;
+        found.extend(shared_files::copy_includes(repo, &entry.path, shared_files::BUDGET).await);
+        found
+    };
+    warnings.extend(op.or_cancelled(shared).await?);
 
     let row = WorkspaceRow {
         path: entry.path.to_string_lossy().into_owned(),
@@ -776,6 +788,8 @@ async fn undo(ctx: &OpCtx, checkout: &CheckoutRow, made: Made) {
     let listed = made.listed(repo).await.ok().flatten();
     let foreign = listed.as_ref().is_some_and(|e| !made.ours(e));
     if listed.is_some() && !foreign {
+        // Nos liens d'abord : git n'a pas à décider s'il les suit (une jonction, sous Windows).
+        shared_files::unlink_shared(&made.path, &made.shared);
         // `--force` deux fois : interrompu, `add` laisse un worktree verrouillé.
         let args = ["worktree", "remove", "--force", "--force"];
         let removed = git::git(repo, &args, &[made.path.as_os_str()], Mode::Long).await;
@@ -1876,6 +1890,7 @@ pub(crate) mod tests {
                 branch: "tester/x".into(),
                 created: bases::commit(&repo, "HEAD").await.unwrap(),
                 known: HashSet::new(),
+                shared: Vec::new(),
             };
             undo(&ctx, &checkout, made).await;
             assert!(path.join("moi").exists(), "{relative}");
@@ -1959,6 +1974,56 @@ pub(crate) mod tests {
             let after = traces(&ctx, &repo, dir.path()).await;
             assert_eq!(after, before, "{branch:?}");
         }
+    }
+
+    /// Annulée une fois le dossier partagé lié et `.env` copié : le lien part sans être suivi, le contenu du
+    /// checkout principal reste, et rien d'autre ne traîne.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn undo_never_follows_a_shared_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let yaml =
+            "scripts:\n  setup: echo A\nworktree:\n  sharedDirectories:\n    - node_modules\n";
+        std::fs::write(repo.join("orca.yaml"), yaml).unwrap();
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n.env\n").unwrap();
+        std::fs::write(repo.join(".worktreeinclude"), ".env\n").unwrap();
+        sh_git(&repo, &["add", "."]);
+        sh_git(&repo, &["commit", "-q", "-m", "A"]);
+        std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        std::fs::write(repo.join("node_modules/pkg/index.js"), "x").unwrap();
+        std::fs::write(repo.join(".env"), "SECRET=1").unwrap();
+        let before = traces(&ctx, &repo, dir.path()).await;
+        let req = v1::WorkspaceCreate {
+            setup: "run".into(),
+            approved_setup_hash: crate::projects::trust::hash("echo A"),
+            ..request("x")
+        };
+        let mut events = ctx.projects.events();
+        let op = begin(&ctx, req).await.unwrap();
+        loop {
+            match events.recv().await.unwrap().kind {
+                Some(v1::event::Kind::OperationProgress(p)) if p.phase == "Setup" => break,
+                Some(v1::event::Kind::OperationDone(d)) => panic!("{d:?}"),
+                _ => {}
+            }
+        }
+        let wt = dir.path().join("wt/repo/x");
+        let link = wt.join("node_modules").symlink_metadata().unwrap();
+        assert!(link.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".env")).unwrap(),
+            "SECRET=1"
+        );
+        operations::cancel(&ctx.projects, &op).unwrap();
+        assert_eq!(ended(&mut events).await.1.unwrap_err().code, "cancelled");
+        assert_eq!(traces(&ctx, &repo, dir.path()).await, before);
+        let kept = std::fs::read_to_string(repo.join("node_modules/pkg/index.js"));
+        assert_eq!(kept.unwrap(), "x");
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".env")).unwrap(),
+            "SECRET=1"
+        );
     }
 
     /// Crochet `post-merge` qui ne finit pas : l'annulation rend la main, git n'est pas coupé, et la
