@@ -843,6 +843,10 @@ impl SidebarView {
     /// Popover ouvert : la poignée d'une case partie (projet masqué, retiré) est oubliée ; si elle
     /// avait le focus, la première entrée le prend (le clavier reste au popover).
     fn prune_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Popover fermé (le cas courant, à chaque notification du modèle) : rien à trier.
+        if self.filters.is_none() {
+            return;
+        }
         let ids: std::collections::HashSet<String> =
             filters::entries(self.model.read(cx).snapshot())
                 .iter()
