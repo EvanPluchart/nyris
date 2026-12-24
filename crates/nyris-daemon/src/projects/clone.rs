@@ -1133,6 +1133,21 @@ mod tests {
         assert_eq!(names(&parent), ["repo-2"]);
     }
 
+    /// Clone du même dépôt, non déclaré, à la place visée : occupé, comme tout autre dossier plein. Seul un
+    /// projet déclaré est repris.
+    #[tokio::test]
+    async fn undeclared_same_repo_folder_is_not_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, ctx) = bench(dir.path());
+        let parent = dir.path().join("p");
+        std::fs::create_dir(&parent).unwrap();
+        sh_git(&parent, &["clone", "-q", &url, "repo"]);
+        assert_eq!(dry(&ctx, ask(&url, &parent, "")).await.name, "repo-2");
+        let id = cloned(&ctx, ask(&url, &parent, "")).await.unwrap();
+        assert!(path_of(&ctx, &id).ends_with("repo-2"));
+        assert_eq!(ctx.projects.db().projects().unwrap().len(), 1);
+    }
+
     /// Projet dont le dossier a disparu : un autre dépôt n'y prend pas sa place, ni la confiance donnée à
     /// ses scripts.
     #[tokio::test]

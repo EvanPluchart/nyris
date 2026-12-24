@@ -358,7 +358,14 @@ pub(crate) fn rank_update(projects: &Projects, req: v1::RankUpdate) -> Result<()
     if req.ranks.is_empty() {
         return Ok(());
     }
+    let mut seen = std::collections::HashSet::new();
     for r in &req.ranks {
+        if !seen.insert((&r.kind, &r.id)) {
+            return Err(err(
+                "invalid_argument",
+                format!("{} {} ranked twice", r.kind, r.id),
+            ));
+        }
         if !matches!(r.kind.as_str(), "workspace" | "project" | "group") {
             return Err(err(
                 "invalid_argument",
@@ -1100,6 +1107,24 @@ mod tests {
             );
         }
         assert_eq!(ws(&p, &a).unwrap().manual_order, None);
+    }
+
+    /// Le même `(kind, id)` deux fois : refusé, rien d'écrit (pas de dernier gagnant).
+    #[test]
+    fn rank_update_refuses_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = projects_in(dir.path());
+        let (project, checkout) = seed_project(&p);
+        let a = seed_ws(&p, Some(&checkout), None, "worktree");
+        let ranks = vec![
+            rank("workspace", &a, 1.),
+            rank("project", &project, 2.),
+            rank("workspace", &a, 3.),
+        ];
+        let got = rank_update(&p, v1::RankUpdate { ranks });
+        assert_eq!(code(got), "invalid_argument");
+        assert_eq!(ws(&p, &a).unwrap().manual_order, None);
+        assert_eq!(self::project(&p, &project).group_rank, None);
     }
 
     /// Trois rangs : un seul `ProjectsChanged`, abonné avant l'appel.

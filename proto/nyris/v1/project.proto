@@ -191,8 +191,8 @@ message FolderScan {
 }
 
 // Rangs posés d'un coup (J3d, glisser-déposer et Alt-↑/↓) : `kind` `workspace` (`manual_order`), `project`
-// (`group_rank`) ou `group` (`rank`). Une transaction : un genre inconnu ou une valeur non finie
-// (`invalid_argument`), un identifiant absent (`unknown_workspace`, `unknown_project`, `unknown_group`) et
+// (`group_rank`) ou `group` (`rank`). Une transaction : un genre inconnu, une valeur non finie ou un même
+// `(kind, id)` deux fois (`invalid_argument`), un identifiant absent (`unknown_workspace`, `unknown_project`, `unknown_group`) et
 // rien n'est écrit. Réponse `Ok`.
 message Rank { string kind = 1; string id = 2; double value = 3; }
 message RankUpdate { repeated Rank ranks = 1; }
