@@ -11,13 +11,15 @@ après J5a, J5b et J5c (recoupé avec leurs plans : J5c prend `Request` 65–69,
 | `Response` (oneof) | 23–24, 25–29, 30–34 | **35–40** | 41 |
 | `Event` (oneof) | 12 `git_changed` | **aucun** (`GitChanged.kinds` : `"review"`, `"checks"`, déjà annoncées par J5a) | 13 |
 | `Workspace` (`project.proto`) | 34 `git` | **35 `review`, 36 `issue`, 37 `linked_review`, 38 `linked_issue`** | 39 |
-| `Project` | 12 | **13 `forge`** | 14 |
+| `Project` | 13 `created_at` (J3d) | **14 `forge`** | 15 |
 | `WorkspaceUpdate` | 11 `base_ref` | **12 `linked_review`, 13 `linked_issue`** | 14 |
 | `WorkspaceCreate` (`worktree.proto`) | 10 | **11 `from_review`, 12 `from_issue`** | 13 |
 | `Checkout`, `ProjectSnapshot`, `TerminalCreate` | — | aucun | — |
 | Migration | `0009_git.sql` | **`0010_forge.sql`** | `0011` (J5e n'en a pas besoin : `workspace_space` vient de `0009`) |
 | `GitWatch` (J5a, `git.proto`) | 2 `selected`, 3 `visible` posés au contrat de J5a, ignorés par J5a | **lus** | 4 |
 | Capacité | `git.v1` | **`forge.v1`** (`CAP_FORGE`) | `workspace.upkeep.v1` |
+
+(+1 pour `Project` : J3d a pris `Project` 13 `created_at` ; J5d prend 14 `forge`.)
 
 Nouveau fichier `proto/nyris/v1/forge.proto` (feuille sans import), importé par `daemon.proto` et `project.proto`.
 Messages : `ForgeRef`, `ForgeHost`, `ReviewSummary`, `IssueSummary`, `ForgeStatus`, `ForgeState`, `ReviewGet`,
@@ -223,7 +225,7 @@ Règles du dépôt et de la machine (identiques à J5a) :
     `checks_get`, 75 `check_log_get`, 76 `work_item_search`, 77 `forge_refresh` ; `Response` 35 `forge_state`, 36
     `review`, 37 `review_draft`, 38 `checks`, 39 `check_log`, 40 `work_items`. `project.proto` : `Workspace.review = 35`
     (`ReviewSummary`), `.issue = 36` (`IssueSummary`), `.linked_review = 37`, `.linked_issue = 38` (chaînes
-    `github:412`, `gitlab:45`) ; `Project.forge = 13` (`ForgeRef`) ; `WorkspaceUpdate.linked_review = 12`,
+    `github:412`, `gitlab:45`) ; `Project.forge = 14` (`ForgeRef`) ; `WorkspaceUpdate.linked_review = 12`,
     `.linked_issue = 13` (`optional string`). `worktree.proto` : `WorkspaceCreate.from_review = 11`, `.from_issue =
     12`. `build.rs` liste `forge.proto`.
   - `nyris-protocol` : `pub const CAP_FORGE: &str = "forge.v1";`.

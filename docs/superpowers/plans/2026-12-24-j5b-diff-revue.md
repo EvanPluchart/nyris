@@ -10,7 +10,7 @@
 | `Response` (oneof) | 23–24 | **25–29** | 30 (J5c) |
 | `Event` (oneof) | 12 `git_changed` | **aucun** (`GitChanged.kinds` gagne la valeur `"notes"`, sans numéro) | 13 (J5e) |
 | Champs ajoutés à des messages J5a | `GitStage.hunk` 3, `GitDiscard.hunk` 3 (`HunkRef`, posés par J5a) | **aucun** | — |
-| `Workspace`, `Checkout`, `WorkspaceUpdate`, `Project` | 34, 12, 11, — | **aucun** | 35 (J5d), 13, 12 (J5d), 13 (J5d) |
+| `Workspace`, `Checkout`, `WorkspaceUpdate`, `Project` | 34, 12, 11, — | **aucun** | 35 (J5d), 13, 12 (J5d), 14 (J5d ; +1 : J3d a pris `Project` 13 `created_at`) |
 | Migration | `0009_git.sql` (pose déjà `review_notes`) | **aucune** | `0010` (J5d) |
 | Capacité | `git.v1` | `git.v1` (inchangée, spec §5.5) | `forge.v1`, `workspace.upkeep.v1` |
 

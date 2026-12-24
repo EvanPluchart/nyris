@@ -92,7 +92,8 @@ est public : aucun nom de compte, d'hôte ni de dépôt du propriétaire n'appar
 - **Numéros du protocole.** Sur `j3-projets`, `Request` va jusqu'à 44, `Response` 21, `Event` 11, migration `0007`.
   J3d prend `Request` 45–46 et `Response` 22. J4 n'ajoute ni requête, ni réponse, ni événement ; il prend
   `TerminalCreate` 8–9, `TerminalInfo` 10–11, `Status` 7–8 et la migration `0008` (plans J3d et J4a, tableaux des
-  numéros). Les champs de `project.proto` ne bougent ni en J3d ni en J4. Premiers numéros libres pour J5 :
+  numéros). Les champs de `project.proto` ne bougent pas en J4 ; J3d n'y ajoute que `Project` 13 `created_at`.
+  Premiers numéros libres pour J5 :
 
   | Message | Premier libre | J5 prend |
   |---|---|---|
@@ -101,7 +102,7 @@ est public : aucun nom de compte, d'hôte ni de dépôt du propriétaire n'appar
   | `Event` (oneof) | 12 | 12–13 |
   | `Workspace` | 34 | 34–40 |
   | `Checkout` | 12 | 12 |
-  | `Project` | 13 | 13 |
+  | `Project` | 14 (+1 : J3d a pris `Project` 13 `created_at`) | 14 |
   | `WorkspaceUpdate` | 11 | 11–13 |
   | `WorkspaceCreate` (`worktree.proto`, J3c) | 11 | 11–12 |
   | `ProjectSnapshot`, `ProjectUpdate` | 7, 10 | aucun |
