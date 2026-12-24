@@ -45,6 +45,9 @@ struct Asked {
 enum Place {
     /// Projet déjà cloné de la même adresse, et son dossier.
     Known(String, PathBuf),
+    /// Clone de la même adresse, non déclaré (arrêt entre le déplacement et la déclaration, clonage
+    /// concurrent) : déclaré tel quel.
+    Cloned(PathBuf),
     /// Absent, ou dossier vide.
     Free(PathBuf),
 }
@@ -57,7 +60,7 @@ pub(crate) async fn start(
 ) -> Result<v1::response::Result, v1::Error> {
     let asked = check(&req)?;
     let place = place(&ctx.projects, &asked.url, &asked.parent, &asked.name).await?;
-    let (Place::Known(_, path) | Place::Free(path)) = &place;
+    let (Place::Known(_, path) | Place::Cloned(path) | Place::Free(path)) = &place;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     if req.dry_run {
         return Ok(v1::response::Result::ClonePlan(v1::ClonePlan {
@@ -81,6 +84,7 @@ pub(crate) async fn start(
     tokio::spawn(async move {
         let outcome = match place {
             Place::Known(id, _) => Ok(id),
+            Place::Cloned(target) => adopt(&ctx, &target).await,
             Place::Free(target) => clone(&ctx, &op, &asked, &target).await,
         };
         if let Err(e) = &outcome {
@@ -219,9 +223,10 @@ fn origin_key(url: &str) -> (String, &str) {
     (host.to_lowercase(), path)
 }
 
-/// Dossier de la suite `<nom>`, `<nom>-2`… déjà cloné de `url`, sinon le premier libre. Un chemin déclaré
-/// par un autre projet est pris, même absent du disque : le dépôt cloné y hériterait de ses réglages et de
-/// la confiance donnée à ses scripts.
+/// Dossier de la suite `<nom>`, `<nom>-2`… déjà cloné de `url` : déclaré d'abord, sinon non déclaré ; sinon
+/// le premier libre. Un chemin déclaré par un autre projet est pris, même absent du disque : le dépôt cloné
+/// y hériterait de ses réglages et de la confiance donnée à ses scripts. Un dossier plein d'un autre dépôt
+/// aussi.
 async fn place(
     projects: &Projects,
     url: &str,
@@ -239,6 +244,11 @@ async fn place(
             Some(id) if cloned_from(&path, url).await => return Ok(Place::Known(id, path)),
             Some(_) => {}
             None => undeclared.push(path),
+        }
+    }
+    for path in undeclared.iter().filter(|path| !is_free(path)) {
+        if cloned_from(path, url).await {
+            return Ok(Place::Cloned(path.clone()));
         }
     }
     if let Some(path) = undeclared.into_iter().find(|path| is_free(path)) {
@@ -327,6 +337,8 @@ async fn settle(
         // il échoue sur un dossier non vide.
         let target = match place(&ctx.projects, &asked.url, &asked.parent, &asked.name).await? {
             Place::Known(id, _) => return Ok(id),
+            // Un clonage concurrent l'a mis là : le nôtre, provisoire, est retiré.
+            Place::Cloned(target) => return adopt(ctx, &target).await,
             Place::Free(target) => target,
         };
         match move_dir(staging, &target, cfg!(windows)) {
@@ -342,11 +354,17 @@ async fn settle(
             }
         }
     };
+    adopt(ctx, &target).await
+}
+
+/// Déclare le clone `target` : `inspect` hors de la barrière d'écriture, la transaction sous elle. Déjà
+/// déclaré entre-temps (clonage concurrent) : ce projet.
+async fn adopt(ctx: &OpCtx, target: &Path) -> Result<String, v1::Error> {
     let not_added = |e: v1::Error| {
         let message = format!("cloned into {}, not added: {}", target.display(), e.message);
         err(&e.code, message)
     };
-    let found = inspect(&target, false).await.map_err(not_added)?;
+    let found = inspect(target, false).await.map_err(not_added)?;
     let written = {
         let _gate = ctx.writes.enter().await.map_err(not_added)?;
         declare(&ctx.projects, &found, "cloned").map_err(not_added)?
@@ -974,7 +992,7 @@ mod tests {
         let parent = dir.path().join("p");
         let pick = async || match place(&ctx.projects, &url, &parent, "repo").await {
             Ok(Place::Free(path)) => Ok(path.file_name().unwrap().to_str().unwrap().to_owned()),
-            Ok(Place::Known(..)) => panic!("rien n'est déclaré"),
+            Ok(Place::Known(..) | Place::Cloned(_)) => panic!("rien n'est cloné"),
             Err(e) => Err(e.code),
         };
         assert_eq!(pick().await.unwrap(), "repo", "parent absent");
@@ -1133,19 +1151,60 @@ mod tests {
         assert_eq!(names(&parent), ["repo-2"]);
     }
 
-    /// Clone du même dépôt, non déclaré, à la place visée : occupé, comme tout autre dossier plein. Seul un
-    /// projet déclaré est repris.
+    /// Clone du même dépôt resté non déclaré à la place visée (arrêt entre le déplacement et la
+    /// déclaration) : un nouveau clonage le déclare, sans rien télécharger. Un dossier plein d'un autre
+    /// dépôt, lui, reste pris.
     #[tokio::test]
-    async fn undeclared_same_repo_folder_is_not_reused() {
+    async fn undeclared_clone_is_declared() {
         let dir = tempfile::tempdir().unwrap();
         let (url, ctx) = bench(dir.path());
         let parent = dir.path().join("p");
         std::fs::create_dir(&parent).unwrap();
         sh_git(&parent, &["clone", "-q", &url, "repo"]);
-        assert_eq!(dry(&ctx, ask(&url, &parent, "")).await.name, "repo-2");
+        assert_eq!(dry(&ctx, ask(&url, &parent, "")).await.name, "repo");
         let id = cloned(&ctx, ask(&url, &parent, "")).await.unwrap();
-        assert!(path_of(&ctx, &id).ends_with("repo-2"));
+        assert_eq!(
+            path_key(&path_of(&ctx, &id)),
+            path_key(&parent.join("repo"))
+        );
+        assert_eq!(names(&parent), ["repo"]);
         assert_eq!(ctx.projects.db().projects().unwrap().len(), 1);
+
+        // Un autre dépôt sous `autre` : `cloned_from` échoue, le nom suivant est pris.
+        let elsewhere = dir.path().join("ailleurs");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let other = file_url(&repo(&elsewhere));
+        set_env(isolated_env(dir.path()));
+        sh_git(&parent, &["clone", "-q", &other, "autre"]);
+        assert_eq!(dry(&ctx, ask(&url, &parent, "autre")).await.name, "autre-2");
+    }
+
+    /// Deux clonages de la même adresse en même temps (chaque git attend que l'autre ait fini) : un
+    /// seul projet, un seul dossier.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn overlapping_clones_give_one_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, ctx) = bench(dir.path());
+        let marks = dir.path().join("marks");
+        std::fs::create_dir(&marks).unwrap();
+        let body = format!(
+            "'REAL' \"$@\" || exit 1\ntouch '{0}/'$$\nn=0\n\
+             until [ \"$(ls '{0}' | wc -l)\" -ge 2 ]; do\n\
+             n=$((n+1)); [ $n -gt 400 ] && exit 1; sleep 0.05\ndone",
+            marks.display()
+        );
+        fake_clone(dir.path(), &body);
+        let parent = dir.path().join("p");
+        let mut events = ctx.projects.events();
+        for _ in 0..2 {
+            begin(&ctx, ask(&url, &parent, "")).await.unwrap();
+        }
+        let first = ended(&mut events).await.1.unwrap().project_id;
+        let second = ended(&mut events).await.1.unwrap().project_id;
+        assert_eq!(first, second);
+        assert_eq!(ctx.projects.db().projects().unwrap().len(), 1);
+        assert_eq!(names(&parent), ["repo"]);
     }
 
     /// Projet dont le dossier a disparu : un autre dépôt n'y prend pas sa place, ni la confiance donnée à
