@@ -112,8 +112,9 @@ Repris de la spec (mot pour mot pour ce qui touche J6b) :
   « Ouvrez Codex : il proposera d'approuver les hooks de Nyris ». Confiance de projet (`agent_trust = pre-trust`) :
   `keyPath: "projects"`, valeur objet `{ "<racine du checkout principal>": { "trust_level": "trusted" } }`.
 - **Fonction `codex`** (zsh, bash, fish) : définie seulement sans fonction `codex` existante ; ajoute `--no-daemon`
-  sauf avec `agents`, `queue`, `--remote` ou un `--no-daemon` déjà là ; teste une fois par shell que `command codex
-  --help` contient `--no-daemon`.
+  à la TUI seulement (pas de sous-commande, ou `resume` / `fork`, dont le `--help` montre ce drapeau) ; jamais devant
+  une autre sous-commande (`app-server`, `exec`, `agents`, `queue`…), ni avec `--remote` ou un `--no-daemon` déjà là ;
+  teste une fois par shell que `command codex --help` contient `--no-daemon`.
 - **Fin d'une session** : `SessionEnd` avec `reason` ∈ {`prompt_input_exit`, `logout`, `clear`, `resume`} ; OSC 133 A
   avec sonde `IDLE`, PTY vivant ; fermeture du terminal par l'utilisateur. `other` suivi de la mort du PTY =
   interrompue, reprenable. Une session close n'est jamais relancée.
@@ -334,16 +335,17 @@ mod.rs,projects/create.rs}` ; Test : `#[cfg(test)]` de `codex.rs`, `codex_rpc.rs
 - Produces : dans chaque fichier, un bloc commenté « d'après Orca `codex-shell-function.ts` (MIT) » :
   - définie seulement si `NYRIS_HOOK` est posé et qu'aucune fonction `codex` n'existe (`typeset -f codex` /
     `declare -F codex` / `functions -q codex`) ;
-  - au premier appel, `command codex --help 2>/dev/null` contient-il `--no-daemon` ? résultat gardé dans
-    `__nyris_codex_nd` pour la vie du shell ;
-  - ajoute `--no-daemon` en tête des arguments sauf si le premier argument est `agents` ou `queue`, ou si `--remote`
-    ou `--no-daemon` figure déjà ; puis `command codex "$@"`.
+  - au premier appel, `command codex --help 2>/dev/null` est lu une fois : contient-il `--no-daemon` (gardé dans
+    `__nyris_codex_nd`) et quelles sous-commandes liste sa section `Commands:` (gardées dans `__nyris_codex_cmds`) ;
+  - ajoute `--no-daemon` en tête des arguments seulement si le premier argument est absent, n'est pas une
+    sous-commande listée, ou est `resume` ou `fork` ; jamais si `--remote` ou `--no-daemon` figure déjà ; puis
+    `command codex "$@"`. `codex app-server` passe donc inchangé (`codex app-server --help` n'a pas ce drapeau).
   - `AgentIntegration.shell_function` : `POSED` si l'intégration au shell est active (J2 `integration_enabled`), sinon
     `ABSENT` avec le détail « Intégration au shell désactivée : Codex sans état par hook ».
 - [ ] **Step 1 : tests rouges** (`tests/integrations.rs`, un faux `codex` qui écrit ses arguments ; chaque shell
   présent sur la machine, sinon ignoré avec un message) : `codex_function_adds_no_daemon` (`codex fix` → `--no-daemon
-  fix`) ; `codex_function_exceptions` (`codex agents`, `codex queue x`, `codex --remote h`, `codex --no-daemon x` →
-  inchangés) ; `codex_function_old_cli` (faux `--help` sans `--no-daemon` → inchangé) ; `user_function_wins`
+  fix`) ; `codex_function_exceptions` (`codex agents`, `codex queue x`, `codex app-server --listen stdio://`, `codex exec x`,
+  `codex --remote h`, `codex --no-daemon x` → inchangés ; `codex resume <id>` → `--no-daemon resume <id>`) ; `codex_function_old_cli` (faux `--help` sans `--no-daemon` → inchangé) ; `user_function_wins`
   (fonction `codex` définie avant → la nôtre absente) ; `outside_nyris_absent` (`NYRIS_HOOK` vide → aucune fonction).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « shell : fonction codex sans démon partagé (d'après Orca) ».

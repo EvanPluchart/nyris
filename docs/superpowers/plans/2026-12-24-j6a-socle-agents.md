@@ -206,7 +206,8 @@ Règles du dépôt et de la machine :
       transcript_path = 8; string cwd = 9; string permission_mode = 10; string model = 11; string source = 12; string
       reason = 13; string notification_type = 14; string message = 15; string session_title = 16; string tool_name =
       17; string agent_id = 18; bytes prompt_hash = 19; string prompt_title = 20; string effort = 21; string
-      config_dir = 22; string version = 23; repeated LineHashes lines = 24; }` (`event` : nom de l'agent tel quel, ou
+      config_dir = 22; string version = 23; repeated LineHashes lines = 24; /* 25 réservé à J6d : StatusLineUsage
+      usage */ }` (`event` : nom de l'agent tel quel, ou
       `StatusLine` pour `nyris hook <agent> statusline` ; `prompt_hash` : SHA-256 de l'invite normalisée ;
       `config_dir` : `CLAUDE_CONFIG_DIR` ou `CODEX_HOME`).
     - Réponses : `TerminalAgent { string terminal_id = 1; AgentState state = 2; }` ; `AgentStates { repeated
@@ -243,7 +244,7 @@ Règles du dépôt et de la machine :
 **Interfaces :**
 - Produces :
   - `0011_agents.sql` (spec §5.17, mot pour mot pour les colonnes) : `agent_sessions (id TEXT PRIMARY KEY, terminal_id
-    TEXT NOT NULL, workspace_id TEXT, agent TEXT NOT NULL, session_id TEXT NOT NULL, transcript_path TEXT, cwd TEXT NOT
+    TEXT /* NULL : session de chat de J7, sans terminal */, workspace_id TEXT, agent TEXT NOT NULL, session_id TEXT NOT NULL, transcript_path TEXT, cwd TEXT NOT
     NULL, account_id TEXT, model TEXT, effort TEXT, permission_mode TEXT, title TEXT, state TEXT NOT NULL, started_at
     INTEGER NOT NULL, last_event_at INTEGER NOT NULL, last_session_end_reason TEXT, ended_at INTEGER, end_reason TEXT,
     resumed_at INTEGER, resume_count INTEGER NOT NULL DEFAULT 0)` + index `(terminal_id, ended_at)` ; `agent_lines
@@ -254,7 +255,11 @@ Règles du dépôt et de la machine :
     DEFAULT 0, is_default INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)` ; `usage_readings (provider,
     account_id, window, used_percent REAL, resets_at INTEGER, observed_at INTEGER NOT NULL, source TEXT NOT NULL,
     PRIMARY KEY (provider, account_id, window))` ; `usage_scan (path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER,
-    offset INTEGER, bad_lines INTEGER NOT NULL DEFAULT 0)` ; `usage_daily (day TEXT, provider TEXT, account_id TEXT,
+    offset INTEGER, bad_lines INTEGER NOT NULL DEFAULT 0, provider TEXT, account_id TEXT, session_id TEXT, cwd TEXT,
+    started_at INTEGER, title TEXT)` + index `(cwd)` (colonnes de session : amendement de J6d, découverte des sessions
+    pour J6e) ; `usage_keys (provider TEXT, account_id TEXT, key TEXT, path TEXT, day TEXT, model TEXT, input INTEGER,
+    output INTEGER, cache_read INTEGER, cache_write INTEGER, PRIMARY KEY (provider, account_id, key))` (amendement de
+    J6d : dédoublonnage de Claude entre fichiers, comme Orca `claude-usage/scanner.ts`) ; `usage_daily (day TEXT, provider TEXT, account_id TEXT,
     model TEXT, input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER, cost_micros INTEGER, PRIMARY
     KEY (day, provider, account_id, model))` ; `ALTER TABLE workspaces ADD COLUMN muted INTEGER NOT NULL DEFAULT 0` ;
     `ALTER TABLE terminals ADD COLUMN agent_token_hash BLOB`. Ajoutée à `MIGRATIONS` en `(11, …)`.
@@ -264,7 +269,11 @@ Règles du dépôt et de la machine :
     rusqlite::Result<()>` (insert or replace, puis garde les 200 000 lignes les plus récentes de l'espace). Les autres
     tables n'ont pas de code en J6a.
 - [ ] **Step 1 : tests rouges** : `tests/db.rs` `migration_0011_applies_on_j5_base` (une base au schéma `0010` avec un
-  terminal et un espace → `0011` appliquée, colonnes `muted` = 0 et `agent_token_hash` NULL, les huit tables présentes) ;
+  terminal et un espace → `0011` appliquée, colonnes `muted` = 0 et `agent_token_hash` NULL ; `agent_sessions`, `agent_lines`, `agent_generated`,
+  `agent_accounts`, `usage_readings`, `usage_scan`, `usage_daily` et `usage_keys` présentes ; une ligne
+  `agent_sessions` sans `terminal_id` acceptée (chat de J7) ; `usage_scan` porte `provider`, `account_id`,
+  `session_id`, `cwd`, `started_at`, `title` et l'index `(cwd)` ; `usage_keys` refuse un second `(provider,
+  account_id, key)`) ;
   `db/agents.rs` `token_hash_roundtrip`, `agent_lines_capped` (200 001 empreintes en deux appels → 200 000 gardées, la
   plus ancienne partie ; même `(path, hash)` remplacé, pas doublé).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
