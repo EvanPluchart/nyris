@@ -866,8 +866,9 @@ pub(crate) mod tests {
             let t = std::time::Instant::now();
             let found = find_urls(&line);
             let took = t.elapsed();
+            // ponytail: borne large (debug, CI partagée) ; un parcours quadratique sur 25 000 caractères prend des secondes.
             assert!(
-                took < std::time::Duration::from_millis(50),
+                took < std::time::Duration::from_millis(500),
                 "{took:?} sur {:?}…",
                 &line[..20]
             );
