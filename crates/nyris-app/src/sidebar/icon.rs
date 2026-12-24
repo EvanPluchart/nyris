@@ -471,8 +471,11 @@ pub(crate) fn detect(root: &Path) -> Option<String> {
     DETECTED.iter().find_map(|rel| image(rel)).or_else(|| {
         PAGES.iter().find_map(|page| {
             let html = read_capped(&inside(page)?).ok()?;
+            // ponytail: 8 liens d'icône par page au plus (une page de 256 Kio en tient des
+            // milliers, chacun lu jusqu'à 256 Kio) ; relever le plafond si un vrai dépôt en a plus.
             icon_hrefs(&String::from_utf8_lossy(&html))
                 .iter()
+                .take(8)
                 .flat_map(|href| href_candidates(href, page))
                 .find_map(|rel| image(&rel))
         })
