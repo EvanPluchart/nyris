@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -247,6 +247,12 @@ pub(crate) async fn scan_folder(
                 format!("{} is not a directory", root.display()),
             ));
         }
+    };
+    // `..` résolu : la racine réelle (un `..` après un lien ne se résout pas à la lettre).
+    let root = if root.components().any(|c| c == Component::ParentDir) {
+        real.clone()
+    } else {
+        root
     };
     if req.dry_run {
         return preview(ctx, root, real).await.map(|(_, out)| out);
@@ -499,6 +505,32 @@ mod tests {
                 rel.to_string_lossy().replace('\\', "/")
             })
             .collect()
+    }
+
+    /// Racine donnée avec `..` : résolue avant le parcours, les chemins rendus n'en gardent pas.
+    #[tokio::test]
+    async fn parent_dir_in_root_is_resolved() {
+        let dir = root();
+        let base = dir.path().join("travail");
+        repo(&base, "a");
+        std::fs::create_dir_all(base.join("x")).unwrap();
+        let ctx = crate::projects::create::tests::ctx(
+            &crate::projects::tests::projects_in(dir.path()),
+            dir.path(),
+        );
+        let ask = v1::ScanFolder {
+            path: base.join("x").join("..").display().to_string(),
+            dry_run: true,
+            ..Default::default()
+        };
+        let out = scan_folder(&ctx, ask).await.unwrap();
+        assert_eq!(out.repos.len(), 1);
+        let got = Path::new(&out.repos[0]);
+        assert!(
+            !got.components().any(|c| c == Component::ParentDir),
+            "{got:?}"
+        );
+        assert_eq!(path_key(got), path_key(&base.join("a")));
     }
 
     /// Comme Orca : un dépôt à 4 niveaux (`x/y/z/d`) est trouvé, pas à 5 (C8).

@@ -247,7 +247,14 @@ async fn place(
             None => undeclared.push(path),
         }
     }
-    for path in undeclared.iter().filter(|path| !is_free(path)) {
+    // Un vrai dossier seulement : un lien (vers un clone de la même adresse ailleurs) n'est jamais
+    // déclaré à travers lui, comme `detect` (app) refuse tout lien.
+    let real_dir = |path: &&PathBuf| path.symlink_metadata().is_ok_and(|m| m.is_dir());
+    for path in undeclared
+        .iter()
+        .filter(real_dir)
+        .filter(|path| !is_free(path))
+    {
         if cloned_from(path, url).await {
             return Ok(Place::Cloned(path.clone()));
         }
@@ -1178,6 +1185,22 @@ mod tests {
         set_env(isolated_env(dir.path()));
         sh_git(&parent, &["clone", "-q", &other, "autre"]);
         assert_eq!(dry(&ctx, ask(&url, &parent, "autre")).await.name, "autre-2");
+    }
+
+    /// Lien vers un clone de la même adresse ailleurs : jamais déclaré à travers le lien, la place
+    /// reste prise.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_clone_is_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, ctx) = bench(dir.path());
+        let elsewhere = dir.path().join("ailleurs");
+        std::fs::create_dir(&elsewhere).unwrap();
+        sh_git(&elsewhere, &["clone", "-q", &url, "repo"]);
+        let parent = dir.path().join("p");
+        std::fs::create_dir(&parent).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("repo"), parent.join("repo")).unwrap();
+        assert_eq!(dry(&ctx, ask(&url, &parent, "")).await.name, "repo-2");
     }
 
     /// Deux clonages de la même adresse en même temps (chaque git attend que l'autre ait fini) : un
