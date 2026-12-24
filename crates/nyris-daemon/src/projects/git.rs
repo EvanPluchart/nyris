@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use nyris_protocol::v1;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::OwnedMutexGuard;
 
@@ -189,22 +189,32 @@ async fn run(cmd: Command, limit: Duration) -> Result<Output, v1::Error> {
     }
 }
 
-/// Git en mode long, dans son propre groupe de processus sous Unix (crochets et filtres compris). Lâché
-/// avant sa fin : `SIGKILL` s'il tient `lock`. `worktree add`, prévenu, effacerait son inscription puis son
-/// dossier ; coupé entre les deux, il laisserait un dossier plein que git ne connaît plus. Tué net, il laisse
-/// un worktree inscrit, que `worktree remove` retire. Sans `lock` : `SIGTERM`, puis `SIGKILL` après
-/// `TERM_GRACE`.
+/// Git en mode long, dans son propre groupe de processus sous Unix (crochets et filtres compris), dans son
+/// job sous Windows. Lâché avant sa fin : `SIGKILL` s'il tient `lock`. `worktree add`, prévenu, effacerait son
+/// inscription puis son dossier ; coupé entre les deux, il laisserait un dossier plein que git ne connaît plus.
+/// Tué net, il laisse un worktree inscrit, que `worktree remove` retire. Sans `lock` : `SIGTERM`, puis
+/// `SIGKILL` après `TERM_GRACE`. Sous Windows, le job fermé tue git et tout ce qu'il a lancé
+/// (`git-remote-https`, `index-pack`, `ssh`).
 struct Running {
     child: Option<Child>,
     /// Rendu une fois git mort : qui nettoie après lui (`Mode::Write`) l'attend.
     lock: Option<OwnedMutexGuard<()>>,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         let Some(mut child) = self.child.take() else {
+            // Fini seul : ce qu'il laisse en arrière-plan vit, comme sous Unix.
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                job::limit(job, 0);
+            }
             return;
         };
+        #[cfg(windows)]
+        drop(self.job.take());
         let lock = self.lock.take();
         #[cfg(unix)]
         let group = child.id().and_then(|pid| i32::try_from(pid).ok());
@@ -250,6 +260,53 @@ fn signal(group: Option<i32>, signal: i32) {
     }
 }
 
+/// Job Windows anonyme qui tue ses processus à la fermeture de sa dernière poignée, la nôtre.
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    /// Job neuf `KILL_ON_JOB_CLOSE` où est mis `process` ; `None` s'il n'a pu l'être (git est alors tué
+    /// seul, comme avant).
+    pub(super) fn contain(process: RawHandle) -> Option<OwnedHandle> {
+        // SAFETY: attributs et nom nuls : job anonyme, poignée non héritable.
+        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if job.is_null() {
+            return None;
+        }
+        // SAFETY: poignée neuve, à nous seuls.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        // SAFETY: `job` est ouvert, `process` est la poignée de l'enfant vivant que tient `Child`.
+        let assigned = limit(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+            && unsafe {
+                AssignProcessToJobObject(job.as_raw_handle() as HANDLE, process as HANDLE)
+            } != 0;
+        assigned.then_some(job)
+    }
+
+    /// Pose les limites `flags` du job ; `0` le relâche (le fermer ne tue plus rien).
+    pub(super) fn limit(job: &OwnedHandle, flags: u32) -> bool {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = flags;
+        // SAFETY: `info` est la structure de cette classe, de la taille passée ; `job` est ouvert.
+        unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle() as HANDLE,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            ) != 0
+        }
+    }
+}
+
 /// L'enfant `pid` est mort ; il reste à ramasser (`WNOWAIT`).
 #[cfg(unix)]
 fn exited(pid: i32) -> bool {
@@ -271,9 +328,15 @@ async fn run_lines(
     #[cfg(unix)]
     cmd.process_group(0);
     let (child, mut stdout, mut stderr) = spawn(cmd)?;
+    // ponytail: mis dans le job juste après son lancement, pas suspendu : un enfant lancé par git dans ce
+    // court instant y échapperait. Lancer suspendu (`CREATE_SUSPENDED` + `ResumeThread`) si ça se voit.
+    #[cfg(windows)]
+    let job = child.raw_handle().and_then(job::contain);
     let mut running = Running {
         child: Some(child),
         lock,
+        #[cfg(windows)]
+        job,
     };
     let (mut out, mut errs) = (Vec::new(), Vec::new());
     let (over, ended) = tokio::sync::oneshot::channel::<()>();
@@ -349,8 +412,16 @@ async fn run_long(cmd: Command, lock: Option<OwnedMutexGuard<()>>) -> Result<Out
     run_lines(cmd, lock, |_| {}).await
 }
 
-/// Lit `from` dans `all` jusqu'à sa fin, en donnant chaque ligne non vide à `on_line`.
-async fn read_lines(from: &mut ChildStderr, all: &mut Vec<u8>, mut on_line: impl FnMut(&str)) {
+/// Fin de stderr gardée pour le message d'échec : un distant bavard ne remplit pas la mémoire du démon.
+const KEEP_STDERR: usize = 64 * 1024;
+
+/// Lit `from` jusqu'à sa fin, en donnant chaque ligne non vide à `on_line` ; `all` en garde les
+/// `KEEP_STDERR` derniers octets.
+async fn read_lines(
+    from: &mut (impl AsyncRead + Unpin),
+    all: &mut Vec<u8>,
+    mut on_line: impl FnMut(&str),
+) {
     let mut start = 0;
     loop {
         all.reserve(4096);
@@ -360,6 +431,11 @@ async fn read_lines(from: &mut ChildStderr, all: &mut Vec<u8>, mut on_line: impl
                 on_line(&String::from_utf8_lossy(&all[start..start + len]));
             }
             start += len + 1;
+        }
+        if all.len() > KEEP_STDERR {
+            let cut = all.len() - KEEP_STDERR;
+            all.drain(..cut);
+            start = start.saturating_sub(cut);
         }
         if !more {
             break;
@@ -507,6 +583,18 @@ mod tests {
 
     use super::*;
     use crate::projects::path_key;
+
+    /// Lignes coupées sur `\r` et `\n` ; seule la fin reste en mémoire.
+    #[tokio::test]
+    async fn stderr_lines_and_bounded_tail() {
+        let text = format!("a\rb\n\nc{}fin", "x\n".repeat(KEEP_STDERR));
+        let (mut lines, mut all) = (Vec::new(), Vec::new());
+        read_lines(&mut text.as_bytes(), &mut all, |l| lines.push(l.to_owned())).await;
+        assert_eq!(lines[..3], ["a", "b", "cx"]);
+        assert_eq!(lines.len(), KEEP_STDERR + 3);
+        assert_eq!(lines.last().unwrap(), "fin");
+        assert!(all.len() <= KEEP_STDERR && all.ends_with(b"x\nfin"));
+    }
     use crate::projects::test_git::{IDENTITY_VARS, isolated_env, repo, sh_git};
 
     fn entry(path: &str) -> WorktreeEntry {

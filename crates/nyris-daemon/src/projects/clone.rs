@@ -110,8 +110,9 @@ fn check(req: &v1::ProjectClone) -> Result<Asked, v1::Error> {
         return Err(err("invalid_name", "invalid folder name"));
     }
     let parent = PathBuf::from(&req.parent);
-    if !parent.is_absolute() {
-        let message = "the parent folder must be an absolute path";
+    // `..` : sous un dossier absent, `path_key` ne le résoudrait pas, et un chemin déclaré passerait pour libre.
+    if !parent.is_absolute() || parent.components().any(|c| c == Component::ParentDir) {
+        let message = "the parent folder must be an absolute path, without ..";
         return Err(err("invalid_parent", message));
     }
     // Absent, il sera créé dans son plus proche ancêtre, qui doit être un dossier.
@@ -218,26 +219,30 @@ fn origin_key(url: &str) -> (String, &str) {
     (host.to_lowercase(), path)
 }
 
-/// Premier dossier de la suite `<nom>`, `<nom>-2`… où cloner, ou déjà cloné de `url`. Un chemin déclaré par
-/// un autre projet est pris, même absent du disque : le dépôt cloné y hériterait de ses réglages et de la
-/// confiance donnée à ses scripts.
+/// Dossier de la suite `<nom>`, `<nom>-2`… déjà cloné de `url`, sinon le premier libre. Un chemin déclaré
+/// par un autre projet est pris, même absent du disque : le dépôt cloné y hériterait de ses réglages et de
+/// la confiance donnée à ses scripts.
 async fn place(
     projects: &Projects,
     url: &str,
     parent: &Path,
     name: &str,
 ) -> Result<Place, v1::Error> {
-    for n in 1..=MAX_TRIES {
-        let path = match n {
-            1 => parent.join(name),
-            n => parent.join(format!("{name}-{n}")),
-        };
+    let candidates = (1..=MAX_TRIES).map(|n| match n {
+        1 => parent.join(name),
+        n => parent.join(format!("{name}-{n}")),
+    });
+    let mut undeclared = Vec::new();
+    for path in candidates {
         let declared = known(&projects.db(), &[path_key(&path)]).map_err(db_err)?;
         match declared {
             Some(id) if cloned_from(&path, url).await => return Ok(Place::Known(id, path)),
-            None if is_free(&path) => return Ok(Place::Free(path)),
-            _ => {}
+            Some(_) => {}
+            None => undeclared.push(path),
         }
+    }
+    if let Some(path) = undeclared.into_iter().find(|path| is_free(path)) {
+        return Ok(Place::Free(path));
     }
     let message = format!("no free folder for {name} in {}", parent.display());
     Err(err("target_not_empty", message))
@@ -297,7 +302,10 @@ async fn clone(
     outcome.map_err(|e| {
         let text = message(&e.message, &asked.url);
         // Le dossier provisoire ne dirait rien à personne.
-        let text = text.replace(&*staging.to_string_lossy(), &target.to_string_lossy());
+        let (staging, target) = (staging.to_string_lossy(), target.to_string_lossy());
+        // Git pour Windows écrit `C:/…`.
+        let text = text.replace(&*staging, &target);
+        let text = text.replace(&staging.replace('\\', "/"), &target);
         err(&e.code, tail(&text))
     })
 }
@@ -360,7 +368,6 @@ impl Made {
         let missing = parent.ancestors().take_while(|dir| !dir.exists());
         let mut dirs: Vec<PathBuf> = missing.map(Path::to_path_buf).collect();
         dirs.reverse();
-        dirs.push(staging);
         let mut made = Vec::new();
         for dir in dirs {
             match std::fs::create_dir(&dir) {
@@ -373,6 +380,12 @@ impl Made {
                 }
             }
         }
+        // Jamais un dossier qui existait : seul celui-ci est retiré avec son contenu.
+        if let Err(e) = std::fs::create_dir(&staging) {
+            remove_empty(&made);
+            return Err(bad_parent(parent, &e));
+        }
+        made.push(staging);
         Ok(Made(made))
     }
 
@@ -454,6 +467,11 @@ fn redact(text: &str, url: &str) -> String {
             for secret in [Some(user), password].into_iter().flatten() {
                 text = text.replace(&format!("{secret}@"), "***@");
             }
+        }
+        // Répété seul par un serveur. ponytail: un mot de passe de moins de 4 octets n'est pas masqué seul,
+        // il effacerait n'importe quelles lettres du message.
+        if let Some(password) = password.filter(|p| p.len() >= 4) {
+            text = text.replace(password, "***");
         }
     }
     for (pattern, with) in RULES.iter() {
@@ -746,6 +764,12 @@ mod tests {
                 "could not read Password for 'https://TOKEN@h': no",
                 "could not read Password for 'https://***@h': no",
             ),
+            // Répété seul par le serveur.
+            (
+                "https://user:s3cret@h/r",
+                "remote: mot de passe s3cret refusé",
+                "remote: mot de passe *** refusé",
+            ),
             // Git ajoute un `/` à l'URL.
             (
                 "http://h/r?access_token=X",
@@ -952,6 +976,22 @@ mod tests {
         assert_eq!(names(&parent), ["repo", "repo-2"]);
     }
 
+    /// Clone reconnu en `repo-2`, `repo` libéré depuis : le clone existant passe avant le nom libre.
+    #[tokio::test]
+    async fn known_clone_beats_an_earlier_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, ctx) = bench(dir.path());
+        let parent = dir.path().join("p");
+        std::fs::create_dir_all(parent.join("repo")).unwrap();
+        std::fs::write(parent.join("repo").join("autre"), "x").unwrap();
+        let id = cloned(&ctx, ask(&url, &parent, "")).await.unwrap();
+        assert!(path_of(&ctx, &id).ends_with("repo-2"));
+        std::fs::remove_dir_all(parent.join("repo")).unwrap();
+        assert_eq!(dry(&ctx, ask(&url, &parent, "")).await.name, "repo-2");
+        assert_eq!(cloned(&ctx, ask(&url, &parent, "")).await.unwrap(), id);
+        assert_eq!(names(&parent), ["repo-2"]);
+    }
+
     /// Projet dont le dossier a disparu : un autre dépôt n'y prend pas sa place, ni la confiance donnée à
     /// ses scripts.
     #[tokio::test]
@@ -996,6 +1036,7 @@ mod tests {
                 (url.as_str(), file.clone(), "", "invalid_parent"),
                 (&url, file.join("a"), "", "invalid_parent"),
                 (&url, "projets".into(), "", "invalid_parent"),
+                (&url, dir.path().join("x/../p"), "", "invalid_parent"),
                 (&url, dir.path().into(), "a/b", "invalid_name"),
                 (&url, dir.path().into(), "..", "invalid_name"),
                 (&url, dir.path().into(), r"a\b", "invalid_name"),

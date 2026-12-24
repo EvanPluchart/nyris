@@ -57,6 +57,17 @@ impl Home {
         for var in common::test_git::IDENTITY_VARS {
             cmd.env_remove(var);
         }
+        // Aucun mandataire hérité ne reçoit les adresses (et faux secrets) des tests.
+        for var in [
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+        ] {
+            cmd.env_remove(var);
+        }
         if let Some(path) = &self.path {
             cmd.env("PATH", path);
         }
