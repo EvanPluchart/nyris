@@ -297,11 +297,8 @@ impl SidebarView {
                 None => return,
             },
             (_, Some(snap)) if key.starts_with("group:") => {
-                match snap
-                    .groups
-                    .iter()
-                    .find(|g| key == format!("group:{}", g.id))
-                {
+                let id = key.strip_prefix("group:").unwrap_or_default();
+                match snap.groups.iter().find(|g| g.id == id) {
                     Some(g) => as_menu(org::group_items(g, snap)).collect(),
                     None => return,
                 }
@@ -309,11 +306,8 @@ impl SidebarView {
             (_, snap) if key.starts_with("project:") => {
                 let mut items = menu::project_items();
                 let project = snap.and_then(|s| {
-                    let p = s
-                        .projects
-                        .iter()
-                        .find(|p| key == format!("project:{}", p.id))?;
-                    Some((p, s))
+                    let id = key.strip_prefix("project:")?;
+                    Some((s.projects.iter().find(|p| p.id == id)?, s))
                 });
                 if let Some((p, snap)) = project {
                     items.extend(as_menu(org::project_items(p, snap)));
@@ -860,6 +854,7 @@ impl SidebarView {
             match deletion {
                 Some(op) => line.child(pending::state_line(
                     &op.op_id,
+                    &op.kind,
                     &op.phase,
                     op.error.as_ref(),
                     cx,
@@ -2087,15 +2082,7 @@ mod tests {
             "{:?}",
             s.collapsed()
         );
-        let fixture_group = fixture().groups.into_iter().find(|g| g.id == "g-work");
-        let now = s.model.read_with(s.cx, |m, _| {
-            m.snapshot()
-                .and_then(|snap| snap.groups.iter().find(|g| g.id == "g-work").cloned())
-        });
-        assert_eq!(
-            now, fixture_group,
-            "instantané inchangé : rien envoyé au démon"
-        );
+        // `GroupRow.collapsed` intact : vérifié au vrai démon (`create_nest_and_remove_group`).
     }
 
     fn option(s: &mut S, id: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
@@ -2569,7 +2556,10 @@ mod daemon_tests {
     use gpui_kit::component::WindowExt as _;
 
     use super::*;
-    use crate::commands::{HideProject, MoveToGroup, NewGroup, RemoveGroup, RemoveProject};
+    use crate::commands::{
+        HideProject, MoveToGroup, NewGroup, NewGroupFromProject, OpenPalette, RemoveFromGroup,
+        RemoveGroup, RemoveProject,
+    };
     use crate::shell::Shell;
     use crate::sidebar::root_workspace;
     use crate::test_support::{Harness, frame, git_repo, init, open_shell, wait};
@@ -3021,6 +3011,138 @@ mod daemon_tests {
         let snap = h.block(async move { conn.project_list().await }).unwrap();
         let stored = snap.groups.iter().find(|g| g.id == b.id).unwrap();
         assert!(!stored.collapsed, "GroupRow.collapsed intact : {stored:?}");
+    }
+
+    /// Groupe créé par le démon, à la racine ou sous `parent`.
+    fn make_group(h: &mut Harness, name: &str, parent: &str) -> String {
+        let conn = h.conn.clone();
+        let update = v1::GroupUpdate {
+            name: Some(name.into()),
+            parent_group_id: Some(parent.into()),
+            ..Default::default()
+        };
+        h.block(async move { conn.group_update(update).await })
+            .unwrap()
+            .id
+    }
+
+    /// Toasts ouverts.
+    fn toasts(h: &mut Harness) -> usize {
+        h.cx.update(|window, cx| window.notifications(cx).len())
+    }
+
+    /// Depuis la palette, focus dans la barre sur un en-tête de groupe : « Renommer le groupe… »
+    /// vise ce groupe. Nom vidé : « Nom requis », rien d'envoyé ; « Neuf » : renommé.
+    #[gpui::test]
+    fn rename_group_from_palette(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, _, _)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let id = make_group(&mut h, "A", "");
+        let key = format!("group:{id}");
+        wait(&mut h, "en-tête de A peint", |h| painted(h, &key));
+        select(&mut h, &shell, &key);
+        h.cx.dispatch_action(OpenPalette);
+        frame(h.cx);
+        h.cx.simulate_input("renommer le groupe");
+        frame(h.cx);
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "dialogue « Renommer le groupe »", |h| {
+            h.cx.debug_bounds("group-name-submit").is_some()
+        });
+        h.cx.simulate_keystrokes("end backspace enter");
+        wait(&mut h, "« Nom requis »", |h| {
+            h.cx.debug_bounds("group-name-error").is_some()
+        });
+        assert_eq!(
+            group_named(&mut h, &shell, "A").map(|g| g.id),
+            Some(id.clone())
+        );
+        h.cx.simulate_input("Neuf");
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "groupe renommé", |h| {
+            group_named(h, &shell, "Neuf").is_some_and(|g| g.id == id)
+        });
+    }
+
+    /// « Nouveau groupe depuis le projet… » : un groupe « repo » où était le projet (sous G), le
+    /// projet dedans. « Sortir du groupe » le remonte sous G, puis à la racine ; une fois à la
+    /// racine, un toast et rien d'envoyé.
+    #[gpui::test]
+    fn group_from_project_then_leave(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, id, _)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let g = make_group(&mut h, "G", "");
+        let conn = h.conn.clone();
+        let into_g = v1::ProjectUpdate {
+            project_id: id.clone(),
+            group_id: Some(g.clone()),
+            ..Default::default()
+        };
+        h.block(async move { conn.project_update(into_g).await })
+            .unwrap();
+        let key = format!("project:{id}");
+        wait(&mut h, "projet sous G", |h| painted(h, &key));
+        select(&mut h, &shell, &key);
+        h.cx.dispatch_action(NewGroupFromProject);
+        wait(&mut h, "groupe « repo » sous G, projet dedans", |h| {
+            let made = group_named(h, &shell, "repo");
+            made.as_ref().is_some_and(|m| m.parent_group_id == g)
+                && project(h, &shell, &id).map(|p| p.group_id) == made.map(|m| m.id)
+        });
+        h.cx.dispatch_action(RemoveFromGroup);
+        wait(&mut h, "projet remonté sous G", |h| {
+            project(h, &shell, &id).is_some_and(|p| p.group_id == g)
+        });
+        select(&mut h, &shell, &key);
+        h.cx.dispatch_action(RemoveFromGroup);
+        wait(&mut h, "projet à la racine", |h| {
+            project(h, &shell, &id).is_some_and(|p| p.group_id.is_empty())
+        });
+        select(&mut h, &shell, &key);
+        let before = toasts(&mut h);
+        h.cx.dispatch_action(RemoveFromGroup);
+        wait(&mut h, "toast « dans aucun groupe »", |h| {
+            toasts(h) == before + 1
+        });
+    }
+
+    /// Projet à la racine, aucun groupe : « Déplacer vers le groupe… » le dit par un toast, sans
+    /// sélecteur vide. Depuis la palette, avec un groupe : le sélecteur s'ouvre, Échap rend le focus
+    /// à la liste.
+    #[gpui::test]
+    fn move_without_groups_explains(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, id, _)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let key = format!("project:{id}");
+        select(&mut h, &shell, &key);
+        let before = toasts(&mut h);
+        h.cx.dispatch_action(MoveToGroup);
+        wait(&mut h, "toast « aucun groupe »", |h| {
+            toasts(h) == before + 1
+        });
+        assert!(h.cx.debug_bounds("sidebar-picker").is_none());
+
+        make_group(&mut h, "G", "");
+        wait(&mut h, "G peint", |h| group_named(h, &shell, "G").is_some());
+        select(&mut h, &shell, &key);
+        h.cx.dispatch_action(OpenPalette);
+        frame(h.cx);
+        h.cx.simulate_input("deplacer vers le groupe");
+        frame(h.cx);
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "sélecteur", |h| {
+            h.cx.debug_bounds("sidebar-picker").is_some()
+        });
+        h.cx.simulate_keystrokes("escape");
+        wait(&mut h, "sélecteur fermé, liste focalisée", |h| {
+            h.cx.debug_bounds("sidebar-picker").is_none() && list_focused(h, &shell)
+        });
     }
 
     /// A sous B alors que B est sous A : refusé `invalid_parent`, dit en français.

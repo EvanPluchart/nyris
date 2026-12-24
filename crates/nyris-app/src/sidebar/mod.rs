@@ -96,6 +96,17 @@ pub fn error_text(e: &ClientError) -> String {
     mask(&refusal_text(e))
 }
 
+/// Refus d'une opération `kind` (`"clone"`, `"create"`…) : `error_text`, sauf `invalid_parent`
+/// d'un clonage, qui vise son dossier parent et non un groupe ni un espace (J3d).
+pub(crate) fn op_error_text(kind: &str, e: &ClientError) -> String {
+    match e {
+        ClientError::Daemon(d) if kind == "clone" && d.code == "invalid_parent" => {
+            "Dossier parent invalide ou impossible à créer".into()
+        }
+        _ => error_text(e),
+    }
+}
+
 fn refusal_text(e: &ClientError) -> String {
     let ClientError::Daemon(e) = e else {
         return e.to_string();

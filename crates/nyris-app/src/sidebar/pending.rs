@@ -64,6 +64,7 @@ pub fn pending_rows(ops: &[v1::Operation]) -> Vec<Row> {
         .filter(|op| op.kind != "delete")
         .map(|op| Row::Pending {
             op_id: op.op_id.clone(),
+            kind: op.kind.clone(),
             project_id: op.project_id.clone(),
             label: super::mask(&op.label),
             phase: op.phase.clone(),
@@ -224,6 +225,7 @@ pub(crate) fn paint(
 ) -> AnyElement {
     let Row::Pending {
         op_id,
+        kind,
         label,
         phase,
         percent,
@@ -261,7 +263,7 @@ pub(crate) fn paint(
             .min_w_0()
             .gap_0p5()
             .child(div().truncate().child(label.clone()))
-            .child(state_line(op_id, phase, error.as_ref(), cx))
+            .child(state_line(op_id, kind, phase, error.as_ref(), cx))
             .children(bar),
     )
     .children(buttons)
@@ -294,12 +296,13 @@ pub(crate) fn buttons_el(
 /// Seconde ligne d'une opération : sa phase, ou son erreur en rouge (entière en infobulle).
 pub(crate) fn state_line(
     op_id: &str,
+    kind: &str,
     phase: &str,
     error: Option<&v1::Error>,
     cx: &Context<SidebarView>,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let tip: Option<SharedString> = error.map(|e| error_text(e).into());
+    let tip: Option<SharedString> = error.map(|e| error_text(kind, e).into());
     let color = if error.is_some() {
         theme.danger
     } else {
@@ -334,7 +337,7 @@ pub(crate) fn state_line(
 /// Ce que le lecteur d'écran lit de la suppression `op` d'un espace.
 pub(crate) fn read_deletion(op: &v1::Operation) -> String {
     match &op.error {
-        Some(e) => format!("échec de la suppression : {}", error_text(e)),
+        Some(e) => format!("échec de la suppression : {}", error_text(&op.kind, e)),
         None => format!("suppression : {}", op.phase),
     }
 }
@@ -342,6 +345,7 @@ pub(crate) fn read_deletion(op: &v1::Operation) -> String {
 /// Ce que le lecteur d'écran lit de la ligne.
 pub fn read(row: &Row) -> String {
     let Row::Pending {
+        kind,
         label,
         phase,
         percent,
@@ -352,15 +356,15 @@ pub fn read(row: &Row) -> String {
         return String::new();
     };
     match (error, percent) {
-        (Some(e), _) => format!("{label}, échec : {}", error_text(e)),
+        (Some(e), _) => format!("{label}, échec : {}", error_text(kind, e)),
         (None, Some(n)) => format!("{label}, {phase}, {n} %"),
         (None, None) => format!("{label}, {phase}"),
     }
 }
 
-/// Erreur d'une opération en français (`error_text`).
-pub fn error_text(e: &v1::Error) -> String {
-    super::error_text(&nyris_runtime::client::ClientError::Daemon(e.clone()))
+/// Erreur d'une opération `kind` en français (`op_error_text`).
+pub fn error_text(kind: &str, e: &v1::Error) -> String {
+    super::op_error_text(kind, &nyris_runtime::client::ClientError::Daemon(e.clone()))
 }
 
 pub fn action(op: &v1::Operation, button: Button) -> PendingAction {
@@ -447,6 +451,24 @@ mod tests {
         assert_eq!(golden("pending"), dump);
     }
 
+    /// Clonage échoué en route sur son dossier parent (`invalid_parent`) : la ligne parle du
+    /// dossier, pas d'une boucle de groupes ; une autre opération garde le texte des boucles.
+    #[test]
+    fn clone_failed_on_parent_names_the_folder() {
+        let mut clone = op("op-3", "clone", "", "repo");
+        clone.error = Some(failed("invalid_parent"));
+        let row = pending_rows(&[clone]).remove(0);
+        assert_eq!(
+            read(&row),
+            "repo, échec : Dossier parent invalide ou impossible à créer"
+        );
+        let e = failed("invalid_parent");
+        assert_eq!(
+            error_text("create", &e),
+            "Parent impossible (boucle, ou espace d'un autre projet)"
+        );
+    }
+
     /// Libellé et erreur d'un clonage : jamais le mot de passe de l'URL.
     #[test]
     fn clone_row_hides_the_password() {
@@ -509,6 +531,7 @@ mod tests {
             rows[0],
             Row::Pending {
                 op_id: "op-1".into(),
+                kind: "create".into(),
                 project_id: "p-api".into(),
                 label: "crabe".into(),
                 phase: "Création".into(),

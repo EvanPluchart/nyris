@@ -259,40 +259,43 @@ fn remove_group(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
     let Some(conn) = project_conn(shell, cx) else {
         return;
     };
+    let description = shell
+        .projects
+        .read(cx)
+        .snapshot()
+        .map(|snap| remove_description(snap, &g.id));
+    let title = format!("Supprimer le groupe {} ?", g.name);
+    confirm(window, cx, title, description, "Supprimer", move |cx| {
+        let (conn, id) = (conn.clone(), g.id.clone());
+        request(cx, async move { conn.group_remove(&id).await }, |_| {});
+    });
+}
+
+/// Ce que dit la confirmation de « Supprimer le groupe… » : les espaces dossier du groupe, que le
+/// démon oublie, et leurs terminaux.
+fn remove_description(snap: &v1::ProjectSnapshot, group_id: &str) -> String {
     let (mut folders, mut terminals) = (0, 0);
-    if let Some(snap) = shell.projects.read(cx).snapshot() {
-        for w in snap.workspaces.iter().filter(|w| w.group_id == g.id) {
-            folders += 1;
-            terminals += w.live_terminals;
-        }
+    for w in snap.workspaces.iter().filter(|w| w.group_id == group_id) {
+        folders += 1;
+        terminals += w.live_terminals;
     }
     let forgotten = match folders {
         0 => None,
         1 => Some("1 espace dossier sera oublié.".to_owned()),
         n => Some(format!("{n} espaces dossier seront oubliés.")),
     };
-    let description = ["Ses projets et sous-groupes remontent d'un niveau.".to_owned()]
+    ["Ses projets et sous-groupes remontent d'un niveau.".to_owned()]
         .into_iter()
         .chain(forgotten)
         .chain(terminals_closed(terminals))
         .collect::<Vec<_>>()
-        .join(" ");
-    let title = format!("Supprimer le groupe {} ?", g.name);
-    confirm(
-        window,
-        cx,
-        title,
-        Some(description),
-        "Supprimer",
-        move |cx| {
-            let (conn, id) = (conn.clone(), g.id.clone());
-            request(cx, async move { conn.group_remove(&id).await }, |_| {});
-        },
-    );
+        .join(" ")
 }
 
-/// « Déplacer vers le groupe… » : le groupe sélectionné, sinon le projet visé.
-fn move_to_group(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
+/// « Déplacer vers le groupe… » : le groupe sélectionné, sinon le projet visé. Sans destination,
+/// un toast le dit ; sinon le sélecteur s'ouvre depuis la liste de la barre (ouverte), qui reprend
+/// le focus à sa fermeture.
+fn move_to_group(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
     let moving = match group_target(shell, window, cx) {
         Some(id) => Moving::Group(id),
         None => match menu::project(shell, window, cx) {
@@ -304,9 +307,18 @@ fn move_to_group(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
         return;
     };
     let items = move_targets(snap, moving.clone());
+    if items.is_empty() {
+        struct Nowhere;
+        let text = "Aucun groupe où le ranger : créez-en un avec « Nouveau groupe… »";
+        return show_toast(Notification::warning(text).id::<Nowhere>(), cx);
+    }
     let Some(conn) = project_conn(shell, cx) else {
         return;
     };
+    shell.sidebar_open = true;
+    cx.notify();
+    let list = shell.sidebar.read(cx).focus_handle().clone();
+    window.focus(&list, cx);
     open_picker(window, cx, "Déplacer vers…", items, move |to, _, cx| {
         let (conn, to) = (conn.clone(), to.to_owned());
         match moving.clone() {
@@ -365,7 +377,9 @@ fn leave_group(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) {
         return no_project(cx);
     };
     if p.group_id.is_empty() {
-        return;
+        struct NotGrouped;
+        let text = "Ce projet n'est dans aucun groupe";
+        return show_toast(Notification::warning(text).id::<NotGrouped>(), cx);
     }
     let parent = group(shell, &p.group_id, cx)
         .map(|g| g.parent_group_id)
@@ -504,6 +518,30 @@ mod tests {
         assert_eq!(ids, ["", "g-folders", "g-nested"]);
         let root = move_targets(&snap, Moving::Project("p-api".into()));
         assert!(root.iter().all(|i| !i.id.is_empty()), "{root:?}");
+    }
+
+    /// Confirmation de suppression : espaces dossier du groupe et leurs terminaux comptés, rien
+    /// à zéro.
+    #[test]
+    fn remove_text_counts_folders_and_terminals() {
+        let mut snap = fixture();
+        let first = "Ses projets et sous-groupes remontent d'un niveau.";
+        assert_eq!(remove_description(&snap, "g-work"), first);
+        assert_eq!(
+            remove_description(&snap, "g-folders"),
+            format!("{first} 2 espaces dossier seront oubliés.")
+        );
+        let notes = snap
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == "notes")
+            .unwrap();
+        notes.live_terminals = 1;
+        snap.workspaces.retain(|w| w.id != "review");
+        assert_eq!(
+            remove_description(&snap, "g-folders"),
+            format!("{first} 1 espace dossier sera oublié. 1 terminal sera fermé.")
+        );
     }
 
     #[test]

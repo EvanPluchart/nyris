@@ -60,6 +60,8 @@ pub enum Row {
     /// Opération en cours ou en échec (J3c, `pending.rs`).
     Pending {
         op_id: String,
+        /// Sorte de l'opération (`"clone"`, `"create"`…) : le texte de son erreur en dépend.
+        kind: String,
         project_id: String,
         label: String,
         phase: String,

@@ -21,13 +21,13 @@ pub(crate) struct PickItem {
     pub checked: bool,
 }
 
-/// Indices des choix dont le libellé ou le détail contient `query`, casse et accents ignorés, dans
-/// leur ordre.
+/// Indices des choix dont le libellé contient `query`, casse et accents ignorés, dans leur ordre.
 pub(crate) fn filter(items: &[PickItem], query: &str) -> Vec<usize> {
     let text = |s: &str| fold(s).into_iter().collect::<String>();
     let query = text(query);
-    let hit = |i: &PickItem| text(&i.label).contains(&query) || text(&i.detail).contains(&query);
-    (0..items.len()).filter(|&i| hit(&items[i])).collect()
+    (0..items.len())
+        .filter(|&i| text(&items[i].label).contains(&query))
+        .collect()
 }
 
 /// Ouvre le sélecteur `title` sur `items` ; Entrée lance `on_pick` avec l'`id` choisi, après la
@@ -98,6 +98,13 @@ impl Render for Picker {
             .aria_label("Filtrer les choix")
             .bordered(false)
             .items(rows)
+            .empty(move |_, _, _| {
+                div()
+                    .p_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Aucun choix ne correspond au filtre")
+            })
             .on_query(move |query, _, cx| {
                 this.update(cx, |picker, cx| {
                     picker.query = query.to_owned();

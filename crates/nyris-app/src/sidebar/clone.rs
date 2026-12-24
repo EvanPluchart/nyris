@@ -263,14 +263,11 @@ impl FormView for CloneRepo {
     }
 }
 
-/// Refus du démon ; `invalid_parent` y vise le dossier parent, pas un groupe ni un espace (J3d).
+/// Refus du démon, dit comme celui d'un clonage (`op_error_text`).
 fn clone_refusal(e: ClientError) -> form::Refusal {
-    match &e {
-        ClientError::Daemon(d) if d.code == "invalid_parent" => form::Refusal {
-            text: "Dossier parent invalide ou impossible à créer".into(),
-            elsewhere: None,
-        },
-        _ => e.into(),
+    form::Refusal {
+        text: super::op_error_text("clone", &e),
+        elsewhere: None,
     }
 }
 
