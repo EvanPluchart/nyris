@@ -3,11 +3,12 @@
 //!
 //! Règles reprises d'Orca (MIT, « Copyright (c) 2026 Lovecast Inc. ») :
 //! `src/renderer/src/components/sidebar/worktree-list/drag/worktree-manual-order-ranks.ts` (rangs
-//! espacés de 1000, milieu entre deux voisins rangés, sinon tous les frères réécrits dans l'ordre
-//! visible fusionné dans l'ordre connu, lignes filtrées et repliées comprises),
+//! espacés de 1000, milieu entre deux voisins rangés, sinon tous les frères réécrits),
 //! `src/renderer/src/components/sidebar/worktree-list/listing/manual-sort-switch-toast.ts` (tri passé
 //! en manuel, « Revenir à » pendant 8 s, sans effet si le tri a changé depuis). La bande de
-//! défilement automatique (32 px, 12 px par mouvement) est une valeur de Nyris.
+//! défilement automatique (32 px, 12 px par mouvement) est une valeur de Nyris, comme la règle des
+//! frères (C12) : tous ceux de l'instantané, lignes filtrées et repliées comprises, dans leur ordre
+//! connu, où seule la ligne glissée change de place ; les autres gardent leur ordre entre elles.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -26,7 +27,7 @@ use super::options::Opt;
 use super::plan::{HeaderKind, Plan, PlanInput, Row, plan};
 use super::project_conn;
 use super::state::{Filters, ProjectOrder, SidebarState, SortBy};
-use crate::menus::{show_toast, toast_window};
+use crate::menus::toast_window;
 use crate::shell::Shell;
 
 /// Écart entre deux rangs posés.
@@ -107,19 +108,24 @@ pub(crate) enum DropEffect {
         workspace_id: String,
         status: String,
     },
+    /// Nouveau parent ; `ranks` (vide au milieu de la carte) la pose en premier de ses enfants.
     Parent {
         workspace_id: String,
         parent_id: String,
+        ranks: Vec<v1::Rank>,
+        switch: Option<Switch>,
     },
     MoveProject {
         project_id: String,
         group_id: String,
         ranks: Vec<v1::Rank>,
+        switch: Option<Switch>,
     },
     MoveGroup {
         group_id: String,
         parent_group_id: String,
         ranks: Vec<v1::Rank>,
+        switch: Option<Switch>,
     },
 }
 
@@ -229,20 +235,6 @@ fn known(snap: &v1::ProjectSnapshot, state: &SidebarState) -> Plan {
     })
 }
 
-/// Ordre visible fusionné dans l'ordre connu : les places des lignes visibles prennent l'ordre
-/// visible, les autres gardent la leur (Orca `mergeVisibleOrderIntoKnownOrder`).
-fn merge(known: Vec<String>, visible: &[String]) -> Vec<String> {
-    let visible: Vec<&String> = visible.iter().filter(|k| known.contains(k)).collect();
-    let mut next = visible.iter();
-    known
-        .into_iter()
-        .map(|k| match visible.contains(&&k) {
-            true => next.next().map_or(k, |v| (*v).clone()),
-            false => k,
-        })
-        .collect()
-}
-
 /// Rang que le plan lit pour la ligne `key` ; sans rang, `None`.
 fn value(snap: &v1::ProjectSnapshot, key: &str) -> Option<f64> {
     if let Some(id) = key.strip_prefix("ws:") {
@@ -272,10 +264,10 @@ fn rank(key: &str, value: f64) -> v1::Rank {
 }
 
 /// `dragged` posé avant (ou après, `after`) la ligne `anchor` de `order`, ou en dernier sans elle ;
-/// `None` s'il était déjà là.
+/// `None` si l'ordre des lignes `visible` n'en change pas (frère caché dans l'écart compris).
 fn place(
     snap: &v1::ProjectSnapshot,
-    mut order: Vec<String>,
+    (mut order, visible): (Vec<String>, &[String]),
     dragged: &str,
     anchor: Option<(&str, bool)>,
     manual: bool,
@@ -295,6 +287,17 @@ fn place(
     };
     if present == Some(to) {
         return None;
+    }
+    if present.is_some() {
+        let mut new = rest;
+        new.insert(to, dragged.to_owned());
+        if new
+            .iter()
+            .filter(|k| visible.contains(k))
+            .eq(visible.iter())
+        {
+            return None;
+        }
     }
     let siblings: Vec<(String, Option<f64>)> = order
         .into_iter()
@@ -323,12 +326,25 @@ fn within(snap: &v1::ProjectSnapshot, group: &str, ancestor: &str) -> bool {
     true
 }
 
+/// En-tête de section de la ligne `i` (le premier en-tête au-dessus d'elle dans l'arbre).
+fn section(plan: &Plan, mut i: usize) -> Option<usize> {
+    while let Some(p) = plan.parent(i) {
+        if matches!(plan.rows[p], Row::Header { .. }) {
+            return Some(p);
+        }
+        i = p;
+    }
+    None
+}
+
 /// Effet de `dragged` lâché sur la ligne `row`, dans sa `zone` ; `now` : millisecondes depuis
 /// l'époque Unix (l'unité d'Orca). Carte entre cartes sœurs → `Ranks` ; carte au milieu d'une
 /// carte du même projet, ni elle ni un descendant → `Parent` ; carte sur « Épinglés » → `Pin`, sur
 /// un en-tête de statut → `Status` ; en-tête de projet ou de groupe avant ou après un autre → dans le
 /// conteneur de celui-ci (`Ranks` s'il y est déjà) ; au milieu d'un en-tête de groupe → dedans, en
-/// dernier. Tout autre cas : `None`.
+/// dernier. Sous une ligne dépliée (groupe, carte aux enfants montrés), la ligne d'insertion est
+/// entre elle et son premier enfant : on y atterrit, en premier enfant ; sous un projet déplié,
+/// rien. Tout autre cas : `None`.
 pub(crate) fn resolve(
     plan: &Plan,
     snap: &v1::ProjectSnapshot,
@@ -338,6 +354,20 @@ pub(crate) fn resolve(
     zone: Zone,
     now: f64,
 ) -> Option<DropEffect> {
+    effect(plan, snap, state, dragged, (row, zone), now, true)
+}
+
+/// [`resolve`] ; `open` faux (Alt-↓), « après » une ligne dépliée reste après elle, parmi ses frères.
+fn effect(
+    plan: &Plan,
+    snap: &v1::ProjectSnapshot,
+    state: &SidebarState,
+    dragged: &Dragged,
+    (row, zone): (usize, Zone),
+    now: f64,
+    open: bool,
+) -> Option<DropEffect> {
+    let opens = open && zone == Zone::After && plan.parent(row + 1) == Some(row);
     let target = plan.rows.get(row)?;
     let key = dragged.key();
     if target.key() == key {
@@ -346,32 +376,62 @@ pub(crate) fn resolve(
     let after = zone == Zone::After;
     match (dragged, target) {
         (Dragged::Workspace(id), Row::Workspace { id: tid, .. }) => {
-            if zone == Zone::Nest {
-                let ws = snap.workspaces.iter().find(|w| w.id == *id)?;
-                let ok = lineage::candidates(ws, snap)
+            let ws = snap.workspaces.iter().find(|w| w.id == *id)?;
+            let candidate = || {
+                lineage::candidates(ws, snap)
                     .iter()
-                    .any(|c| c.id == *tid && !c.checked);
-                return ok.then(|| DropEffect::Parent {
+                    .any(|c| c.id == *tid && !c.checked)
+            };
+            let manual = state.sort_by == SortBy::Manual;
+            let switch = (!manual).then_some(Switch::Sort(state.sort_by));
+            if zone == Zone::Nest {
+                return candidate().then(|| DropEffect::Parent {
                     workspace_id: id.clone(),
                     parent_id: tid.clone(),
+                    ranks: Vec::new(),
+                    switch: None,
                 });
             }
             let from = nav::index(plan, &key)?;
+            if opens {
+                // Enfants montrés dessous : en premier d'entre eux.
+                if plan.parent(from) == Some(row) {
+                    return effect(
+                        plan,
+                        snap,
+                        state,
+                        dragged,
+                        (row + 1, Zone::Before),
+                        now,
+                        open,
+                    );
+                }
+                if section(plan, from) != section(plan, row) || !candidate() {
+                    return None;
+                }
+                let all = known(snap, state);
+                let kids = children(&all, Some(nav::index(&all, &target.key())?), Class::Card);
+                let first = kids.first().cloned();
+                let anchor = first.as_deref().map(|k| (k, false));
+                let ranks = place(snap, (kids, &[]), &key, anchor, manual, now, true)?;
+                return Some(DropEffect::Parent {
+                    workspace_id: id.clone(),
+                    parent_id: tid.clone(),
+                    ranks,
+                    switch,
+                });
+            }
             if plan.parent(from) != plan.parent(row) {
                 return None;
             }
             let all = known(snap, state);
             let k = nav::index(&all, &key)?;
             let visible = children(plan, plan.parent(row), Class::Card);
-            let order = merge(children(&all, all.parent(k), Class::Card), &visible);
-            let manual = state.sort_by == SortBy::Manual;
+            let order = children(&all, all.parent(k), Class::Card);
             let anchor = Some((target.key(), after));
             let anchor = anchor.as_ref().map(|(k, a)| (k.as_str(), *a));
-            let ranks = place(snap, order, &key, anchor, manual, now, true)?;
-            Some(DropEffect::Ranks {
-                ranks,
-                switch: (!manual).then_some(Switch::Sort(state.sort_by)),
-            })
+            let ranks = place(snap, (order, &visible), &key, anchor, manual, now, true)?;
+            Some(DropEffect::Ranks { ranks, switch })
         }
         (
             Dragged::Workspace(id),
@@ -408,10 +468,14 @@ pub(crate) fn resolve(
         ) => {
             let all = known(snap, state);
             let t = nav::index(&all, header)?;
-            let (container, anchor) = match zone {
-                Zone::Nest if *kind == HeaderKind::Group => (Some(t), None),
+            // Déplié : la ligne d'insertion « après » est au-dessus de son premier enfant.
+            let next_is_header = plan.rows.get(row + 1).and_then(class) == Some(Class::Container);
+            let (container, anchor, first) = match zone {
+                Zone::Nest if *kind == HeaderKind::Group => (Some(t), None, false),
                 Zone::Nest => return None,
-                _ => (all.parent(t), Some((header.as_str(), after))),
+                _ if opens && *kind == HeaderKind::Group && next_is_header => (Some(t), None, true),
+                _ if opens => return None,
+                _ => (all.parent(t), Some((header.as_str(), after)), false),
             };
             let container_key = container.map(|c| all.rows[c].key());
             let group_id = container_key
@@ -430,24 +494,31 @@ pub(crate) fn resolve(
                 None => Some(None),
             };
             let visible = shown.map_or_else(Vec::new, |c| children(plan, c, Class::Container));
-            let order = merge(children(&all, container, Class::Container), &visible);
+            let order = children(&all, container, Class::Container);
             let same = order.contains(&key);
+            let head = order.iter().find(|k| **k != key).cloned();
+            let anchor = match first {
+                true => head.as_deref().map(|k| (k, false)),
+                false => anchor,
+            };
             let manual = state.project_order == ProjectOrder::Manual;
-            let ranks = place(snap, order, &key, anchor, manual, now, false)?;
+            let ranks = place(snap, (order, &visible), &key, anchor, manual, now, false)?;
+            // Hors du tri manuel, un déplacement d'un groupe à l'autre y passe aussi : l'ordre du
+            // conteneur d'arrivée n'est jamais réécrit en silence.
+            let switch = (!manual).then_some(Switch::Order(state.project_order));
             match dragged {
-                _ if same => Some(DropEffect::Ranks {
-                    ranks,
-                    switch: (!manual).then_some(Switch::Order(state.project_order)),
-                }),
+                _ if same => Some(DropEffect::Ranks { ranks, switch }),
                 Dragged::Project(id) => Some(DropEffect::MoveProject {
                     project_id: id.clone(),
                     group_id,
                     ranks,
+                    switch,
                 }),
                 Dragged::Group(id) => Some(DropEffect::MoveGroup {
                     group_id: id.clone(),
                     parent_group_id: group_id,
                     ranks,
+                    switch,
                 }),
                 Dragged::Workspace(_) => None,
             }
@@ -472,15 +543,8 @@ pub(crate) fn step(
     let at = siblings.iter().position(|k| *k == r.key())?;
     let to = siblings.get(at.checked_add_signed(delta as isize)?)?;
     let zone = if delta < 0 { Zone::Before } else { Zone::After };
-    resolve(
-        plan,
-        snap,
-        state,
-        &dragged,
-        nav::index(plan, to)?,
-        zone,
-        now,
-    )
+    let at = (nav::index(plan, to)?, zone);
+    effect(plan, snap, state, &dragged, at, now, false)
 }
 
 /// Défilement à appliquer pendant un glisser à `y` du haut d'une liste haute de `height` : jusqu'à
@@ -515,7 +579,8 @@ impl Render for Ghost {
             .py_1()
             .rounded_md()
             .border_1()
-            .border_color(theme.ring)
+            // Neutre : l'ambre est réservé à la ligne d'insertion.
+            .border_color(theme.border)
             .bg(theme.popover)
             .text_color(theme.popover_foreground)
             .text_sm()
@@ -523,101 +588,99 @@ impl Render for Ghost {
     }
 }
 
-/// Envoie l'effet au démon. `Ranks` posés et `switch` donné : le tri passe en manuel, avec le toast
-/// « Revenir à ».
+/// Mise à jour qui précède les rangs d'un effet.
+enum Update {
+    Space(v1::WorkspaceUpdate),
+    Project(v1::ProjectUpdate),
+    Group(v1::GroupUpdate),
+}
+
+/// Envoie l'effet au démon : sa mise à jour, puis ses rangs ; fait et `switch` donné, le tri passe en
+/// manuel avec le toast « Revenir à ».
 pub(crate) fn apply(shell: &Shell, effect: &DropEffect, cx: &mut App) {
     let Some(conn) = project_conn(shell, cx) else {
         return;
     };
-    let space = |id: &str| v1::WorkspaceUpdate {
-        workspace_id: id.into(),
+    let space = |id: String| v1::WorkspaceUpdate {
+        workspace_id: id,
         ..Default::default()
     };
-    match effect.clone() {
-        DropEffect::Ranks { ranks, switch } => {
-            let model = shell.projects.clone();
-            request(
-                cx,
-                async move { conn.rank_update(ranks).await },
-                move |cx| {
-                    if let Some(switch) = switch {
-                        to_manual(&model, switch, cx);
-                    }
-                },
-            );
-        }
+    let (update, ranks, switch) = match effect.clone() {
+        DropEffect::Ranks { ranks, switch } => (None, ranks, switch),
         DropEffect::Pin(id) => {
-            let update = v1::WorkspaceUpdate {
+            let u = v1::WorkspaceUpdate {
                 pinned: Some(true),
-                ..space(&id)
+                ..space(id)
             };
-            request(
-                cx,
-                async move { conn.workspace_update(update).await },
-                |_| {},
-            );
+            (Some(Update::Space(u)), Vec::new(), None)
         }
         DropEffect::Status {
             workspace_id,
             status,
         } => {
-            let update = v1::WorkspaceUpdate {
+            let u = v1::WorkspaceUpdate {
                 status: Some(status),
-                ..space(&workspace_id)
+                ..space(workspace_id)
             };
-            request(
-                cx,
-                async move { conn.workspace_update(update).await },
-                |_| {},
-            );
+            (Some(Update::Space(u)), Vec::new(), None)
         }
         DropEffect::Parent {
             workspace_id,
             parent_id,
+            ranks,
+            switch,
         } => {
-            let update = v1::WorkspaceUpdate {
+            let u = v1::WorkspaceUpdate {
                 parent_id: Some(parent_id),
-                ..space(&workspace_id)
+                ..space(workspace_id)
             };
-            request(
-                cx,
-                async move { conn.workspace_update(update).await },
-                |_| {},
-            );
+            (Some(Update::Space(u)), ranks, switch)
         }
         DropEffect::MoveProject {
             project_id,
             group_id,
             ranks,
+            switch,
         } => {
-            let update = v1::ProjectUpdate {
+            let u = v1::ProjectUpdate {
                 project_id,
                 group_id: Some(group_id),
                 ..Default::default()
             };
-            let sent = async move {
-                conn.project_update(update).await?;
-                conn.rank_update(ranks).await
-            };
-            request(cx, sent, |_| {});
+            (Some(Update::Project(u)), ranks, switch)
         }
         DropEffect::MoveGroup {
             group_id,
             parent_group_id,
             ranks,
+            switch,
         } => {
-            let update = v1::GroupUpdate {
+            let u = v1::GroupUpdate {
                 group_id,
                 parent_group_id: Some(parent_group_id),
                 ..Default::default()
             };
-            let sent = async move {
-                conn.group_update(update).await?;
-                conn.rank_update(ranks).await
-            };
-            request(cx, sent, |_| {});
+            (Some(Update::Group(u)), ranks, switch)
         }
-    }
+    };
+    let sent = async move {
+        match update {
+            Some(Update::Space(u)) => conn.workspace_update(u).await?,
+            Some(Update::Project(u)) => conn.project_update(u).await?,
+            Some(Update::Group(u)) => drop(conn.group_update(u).await?),
+            None => {}
+        }
+        if !ranks.is_empty() {
+            conn.rank_update(ranks).await?;
+        }
+        Ok(())
+    };
+    let model = shell.projects.clone();
+    request(cx, sent, move |cx| {
+        if let Some(switch) = switch {
+            to_manual(&model, switch, cx);
+        }
+    });
 }
 
 /// Toast « Revenir à » ; chaque toast a sa clé, que seul son minuteur retire.
@@ -663,21 +726,29 @@ pub(crate) fn to_manual(model: &Entity<ProjectsModel>, switch: Switch, cx: &mut 
                     note.update(cx, |n, cx| n.dismiss(window, cx)).ok();
                 })
         });
-    show_toast(toast, cx);
-    let timer = cx.background_executor().timer(UNDO);
-    cx.spawn(async move |cx| {
-        timer.await;
-        cx.update(|cx| {
-            if let Some(window) = toast_window(cx) {
+    // Différé comme `show_toast` (l'appelant met souvent à jour la fenêtre même) ; la fenêtre est
+    // choisie une fois, et le minuteur retire le toast de celle qui l'a reçu, même si une autre est
+    // devenue active entre-temps.
+    cx.defer(move |cx| {
+        let Some(window) = toast_window(cx) else {
+            return;
+        };
+        window
+            .update(cx, |_, window, cx| window.push_notification(toast, cx))
+            .ok();
+        let timer = cx.background_executor().timer(UNDO);
+        cx.spawn(async move |cx| {
+            timer.await;
+            cx.update(|cx| {
                 window
                     .update(cx, |_, window, cx| {
                         window.remove_notification1::<ManualToast>(key, cx)
                     })
                     .ok();
-            }
+            })
         })
-    })
-    .detach();
+        .detach();
+    });
 }
 
 #[cfg(test)]
@@ -720,6 +791,7 @@ mod tests {
     fn ranks_of(effect: Option<DropEffect>) -> Vec<(String, String, f64)> {
         let ranks = match effect {
             Some(DropEffect::Ranks { ranks, .. })
+            | Some(DropEffect::Parent { ranks, .. })
             | Some(DropEffect::MoveProject { ranks, .. })
             | Some(DropEffect::MoveGroup { ranks, .. }) => ranks,
             other => panic!("rangs attendus : {other:?}"),
@@ -850,7 +922,9 @@ mod tests {
             on("ws:orca", Zone::Nest),
             Some(DropEffect::Parent {
                 workspace_id: "w2".into(),
-                parent_id: "orca".into()
+                parent_id: "orca".into(),
+                ranks: Vec::new(),
+                switch: None,
             })
         );
         // Lignes qui ne reçoivent rien (P44).
@@ -918,6 +992,7 @@ mod tests {
                 group_id: "g-work".into(),
                 // Après `p-orca` (100), le dernier.
                 ranks: vec![rank("project:p-api", 1100.)],
+                switch: None,
             })
         );
         // Avant `p-lab` : dans le groupe de `p-lab`.
@@ -1055,6 +1130,92 @@ mod tests {
                 w("gone", 4.)
             ]
         );
+        // `Zeta` avant `orca`, `w10` cachée entre les deux : l'ordre visible ne change pas, rien
+        // n'est écrit.
+        let zeta = ws("Zeta");
+        let orca = row(&p, "ws:orca");
+        assert_eq!(
+            resolve(&p, &snap, &st, &zeta, orca, Zone::Before, NOW),
+            None
+        );
+    }
+
+    /// Review Important 2 : « après » un en-tête de groupe déplié, la ligne est au-dessus de son
+    /// premier enfant ; on y atterrit, en premier du groupe. Pas pour Alt-↓, qui reste parmi les
+    /// frères.
+    #[test]
+    fn after_open_group_lands_first_inside() {
+        let snap = fixture();
+        let st = state();
+        let p = plan_of(&snap, &st);
+        let api = Dragged::Project("p-api".into());
+        let work = row(&p, "group:g-work");
+        let effect = resolve(&p, &snap, &st, &api, work, Zone::After, NOW);
+        let Some(DropEffect::MoveProject { ref group_id, .. }) = effect else {
+            panic!("{effect:?}");
+        };
+        assert_eq!(group_id, "g-work");
+        assert_eq!(
+            ranks_of(effect),
+            [
+                r("project", "p-api", 1000.),
+                r("group", "g-nested", 2000.),
+                r("project", "p-orca", 3000.)
+            ]
+        );
+        // Sous un projet déplié : la ligne serait au-dessus de sa première carte, rien.
+        let orca = row(&p, "project:p-orca");
+        assert_eq!(resolve(&p, &snap, &st, &api, orca, Zone::After, NOW), None);
+        // Alt-↓ sur `g-work` : après lui, parmi ses frères.
+        assert!(matches!(
+            step(&p, &snap, &st, work, 1, NOW),
+            Some(DropEffect::Ranks { .. })
+        ));
+    }
+
+    /// Review Important 2 : « après » une carte aux enfants montrés : en premier de ses enfants.
+    #[test]
+    fn after_open_parent_card_lands_first_child() {
+        let mut snap = fixture();
+        link(&mut snap, &[("w10", "w2")]);
+        let st = state();
+        let p = plan_of(&snap, &st);
+        let w2 = row(&p, "ws:w2");
+        assert_eq!(p.parent(w2 + 1), Some(w2), "w10 sous w2");
+        let effect = resolve(&p, &snap, &st, &ws("Zeta"), w2, Zone::After, NOW);
+        assert_eq!(
+            effect,
+            Some(DropEffect::Parent {
+                workspace_id: "Zeta".into(),
+                parent_id: "w2".into(),
+                // Au-dessus de w10, le premier enfant.
+                ranks: vec![rank("ws:Zeta", NOW)],
+                switch: None,
+            })
+        );
+    }
+
+    /// Review Important 4 : sous « Récent », passer d'un groupe à l'autre bascule aussi en manuel.
+    #[test]
+    fn cross_group_move_under_recent_switches() {
+        let snap = fixture();
+        let mut st = state();
+        st.project_order = ProjectOrder::Recent;
+        let p = plan_of(&snap, &st);
+        let api = Dragged::Project("p-api".into());
+        let effect = resolve(
+            &p,
+            &snap,
+            &st,
+            &api,
+            row(&p, "group:g-work"),
+            Zone::Nest,
+            NOW,
+        );
+        let Some(DropEffect::MoveProject { switch, .. }) = effect else {
+            panic!("{effect:?}");
+        };
+        assert_eq!(switch, Some(Switch::Order(ProjectOrder::Recent)));
     }
 
     #[test]

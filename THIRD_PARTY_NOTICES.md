@@ -365,12 +365,13 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
   `src/main/repository-icons/repo-icon-href-candidates.ts` ; valeurs et règles seulement, code écrit pour
   Nyris.
 - Glisser-déposer et Alt-↑/↓ (J3d), dans `crates/nyris-app/src/sidebar/drag.rs` (même commit) : rangs
-  espacés de 1000, milieu entre deux voisins rangés, sinon tous les frères réécrits dans l'ordre visible
-  fusionné dans l'ordre connu, d'après
+  espacés de 1000, milieu entre deux voisins rangés, sinon tous les frères réécrits, d'après
   `src/renderer/src/components/sidebar/worktree-list/drag/worktree-manual-order-ranks.ts` ; tri passé en
   manuel et « Revenir à » pendant 8 s, d'après
   `src/renderer/src/components/sidebar/worktree-list/listing/manual-sort-switch-toast.ts` ; valeurs et
-  règles seulement, code écrit pour Nyris.
+  règles seulement, code écrit pour Nyris. La règle des frères est propre à Nyris : tous ceux de
+  l'instantané, lignes filtrées et repliées comprises, dans leur ordre connu, où seule la ligne glissée
+  change de place.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

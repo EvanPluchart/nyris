@@ -3297,6 +3297,37 @@ pub(crate) mod tests {
         frame(cx);
         assert_eq!(sort(cx), SortBy::Name, "Revenir à Nom");
     }
+
+    /// Review Important 3 : une autre fenêtre devient active pendant les 8 s ; le minuteur retire
+    /// quand même le toast de la fenêtre qui l'a reçu.
+    #[gpui::test]
+    fn manual_toast_expires_in_its_own_window(cx: &mut TestAppContext) {
+        use crate::sidebar::drag::{self, Switch};
+        use crate::sidebar::state::SortBy;
+        let (shell, cx) = setup(cx, "[]");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        cx.update(|_, cx| drag::to_manual(&projects, Switch::Sort(SortBy::Name), cx));
+        frame(cx);
+        let count =
+            |cx: &mut VisualTestContext| cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(count(cx), 1);
+        let other = cx.add_window(|window, cx| {
+            gpui_kit::component::Root::new(cx.new(|_| gpui::EmptyView), window, cx)
+        });
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| crate::menus::toast_window(cx)),
+            Some(other.into()),
+            "l'autre fenêtre est active"
+        );
+        cx.executor()
+            .advance_clock(Duration::from_millis(8000 + 450));
+        frame(cx);
+        assert_eq!(count(cx), 0, "retiré de la fenêtre d'origine");
+    }
 }
 
 #[cfg(test)]

@@ -355,6 +355,9 @@ pub(crate) fn workspace_update(
 
 /// Rangs posés d'un coup (glisser-déposer, Alt-↑/↓) : tout ou rien, un seul `ProjectsChanged`.
 pub(crate) fn rank_update(projects: &Projects, req: v1::RankUpdate) -> Result<(), v1::Error> {
+    if req.ranks.is_empty() {
+        return Ok(());
+    }
     for r in &req.ranks {
         if !matches!(r.kind.as_str(), "workspace" | "project" | "group") {
             return Err(err(
@@ -1121,5 +1124,8 @@ mod tests {
         ));
         assert!(events.try_recv().is_err(), "un seul changement");
         assert_eq!(ws(&p, &ids[2]).unwrap().manual_order, Some(1000.));
+        // Sans rang : ni écriture ni changement annoncé.
+        rank_update(&p, v1::RankUpdate { ranks: Vec::new() }).unwrap();
+        assert!(events.try_recv().is_err(), "liste vide : rien");
     }
 }
