@@ -459,6 +459,7 @@ fn redact(text: &str, url: &str) -> String {
         ]
     });
     let mut text = text.to_owned();
+    let mut secrets = Vec::new();
     // D'abord tel que donné : un secret mal encodé peut porter ce qui borne les motifs.
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     if let Some((user, _)) = rest.rsplit_once('@').filter(|_| !local(url)) {
@@ -468,16 +469,51 @@ fn redact(text: &str, url: &str) -> String {
                 text = text.replace(&format!("{secret}@"), "***@");
             }
         }
-        // Répété seul par un serveur. ponytail: un mot de passe de moins de 4 octets n'est pas masqué seul,
-        // il effacerait n'importe quelles lettres du message.
-        if let Some(password) = password.filter(|p| p.len() >= 4) {
-            text = text.replace(password, "***");
-        }
+        // Répété seul, tel quel ou décodé : le mot de passe, ou le nom d'une adresse http(s) sans mot de
+        // passe (un jeton). ponytail: moins de 4 octets n'est pas masqué seul, cela effacerait n'importe
+        // quelles lettres du message.
+        let token = (password.is_none() && url.starts_with("http")).then_some(user);
+        secrets = [password, token]
+            .into_iter()
+            .flatten()
+            .flat_map(|secret| [secret.to_owned(), percent_decode(secret)])
+            .filter(|secret| secret.len() >= 4)
+            .collect();
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
     }
     for (pattern, with) in RULES.iter() {
         text = pattern.replace_all(&text, *with).into_owned();
     }
+    // Après les motifs : un secret qui serait un de leurs mots (`https`) ne les empêche pas de jouer.
+    for secret in secrets {
+        text = text.replace(&secret, "***");
+    }
     text
+}
+
+/// `%XX` décodés ; le reste tel quel.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        // `from_str_radix` accepterait un `+` en tête.
+        let hex = bytes
+            .get(at + 1..at + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| std::str::from_utf8(h).ok());
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(byte) if bytes[at] == b'%' => {
+                out.push(byte);
+                at += 3;
+            }
+            _ => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Fin de `text`, `MAX_MESSAGE` octets au plus, coupée entre deux mots : jamais dans une URL.
@@ -751,6 +787,12 @@ mod tests {
     }
 
     #[test]
+    fn percent_decoding() {
+        assert_eq!(percent_decode("p%40w%2Fx%+1%4%zz%"), "p@w/x%+1%4%zz%");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+    }
+
+    #[test]
     fn redacts_credentials() {
         let none = "https://h/r";
         for (url, text, want) in [
@@ -769,6 +811,24 @@ mod tests {
                 "https://user:s3cret@h/r",
                 "remote: mot de passe s3cret refusé",
                 "remote: mot de passe *** refusé",
+            ),
+            // Encodé dans l'URL, répété décodé.
+            (
+                "https://user:p%40ssw0rd@h/r",
+                "remote: p@ssw0rd refusé",
+                "remote: *** refusé",
+            ),
+            // Jeton donné comme nom seul, répété seul.
+            (
+                "https://ghp_T0KEN@h/r",
+                "remote: jeton ghp_T0KEN révoqué",
+                "remote: jeton *** révoqué",
+            ),
+            // Mot de passe qui est un mot des motifs : masqué après eux, il ne les empêche pas de jouer.
+            (
+                "https://u:https@h/r?token=x",
+                "'https://u:https@h/r?token=x/'",
+                "'***://***@h/r?***'",
             ),
             // Git ajoute un `/` à l'URL.
             (

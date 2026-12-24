@@ -583,6 +583,7 @@ mod tests {
 
     use super::*;
     use crate::projects::path_key;
+    use crate::projects::test_git::{IDENTITY_VARS, isolated_env, repo, sh_git};
 
     /// Lignes coupées sur `\r` et `\n` ; seule la fin reste en mémoire.
     #[tokio::test]
@@ -595,7 +596,6 @@ mod tests {
         assert_eq!(lines.last().unwrap(), "fin");
         assert!(all.len() <= KEEP_STDERR && all.ends_with(b"x\nfin"));
     }
-    use crate::projects::test_git::{IDENTITY_VARS, isolated_env, repo, sh_git};
 
     fn entry(path: &str) -> WorktreeEntry {
         WorktreeEntry {
