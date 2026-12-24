@@ -47,6 +47,19 @@ et des serveurs MCP installés chez Claude Code, les skills d'Orca (`orca-cli`, 
 agents, Mac AZERTY. Chaque choix est écrit « Décision : … — pourquoi » et relevé au §9 avec son coût en cas d'erreur.
 Le dépôt est public : aucun chemin, compte ni réglage du propriétaire n'apparaît ici.
 
+**Révision du 2026-12-24.** Un contrôle de constructibilité (`.superpowers/sdd/j8-spec-builder-check.md`) a posé
+15 questions et relevé des erreurs de fait. Ses 15 réponses sont adoptées et écrites ci-dessous en « Décision : … —
+pourquoi » (renvois « contrôle Qn »), reprises au §9. Les erreurs de fait sont corrigées à leur section. Sources ajoutées
+par le contrôle :
+- documentation de Claude Code : settings (fichier local d'un worktree), worktrees, mcp (expansion, variables lues
+  vides), changelog ;
+- code de Codex : `app-server/src/config_manager_service.rs`, `app-server-protocol/src/protocol/v2/config.rs`,
+  `core/src/config/edit.rs`, `ext/skills/src/loader/discovery.rs`, `skills/src/parser.rs`,
+  `sandboxing/src/seatbelt.rs` ;
+- Orca : `bundled-skill-folder-swap`, `bundled-skill-swap-recovery`, `claude-plugin-skill-sources.ts`,
+  `claude-folder-trust-file-async.ts`, `plugin-install.ts` ;
+- Nyris : `crates/nyris-app/src/keymap/defaults.rs`.
+
 ## 1. Intention
 
 - **Tout Nyris en ligne de commande, pour l'humain et pour ses agents.** Ce que l'interface fait sur un espace, un
@@ -98,6 +111,12 @@ Le dépôt est public : aucun chemin, compte ni réglage du propriétaire n'appa
 - un serveur MCP lancé sans que l'utilisateur l'ait demandé (la vérification de santé démarre le serveur), ou un
   serveur de `.mcp.json` lancé avant que le dépôt soit approuvé ;
 - une commande destructive exécutée par un agent sans `--yes` écrit ;
+- une skill, un plugin ou un catalogue installé, ou mis à jour automatiquement, sans un oui lié à son contenu exact
+  (`--approve <empreinte>`, contrôle Q4) ;
+- une approbation de serveur `.mcp.json` écrite par Nyris (`enabledMcpjsonServers`, contrôle Q2) ;
+- un `git` lancé sur une source tierce qui peut exécuter une commande (crochets, transport `ext::`, filtre LFS,
+  contrôle Q8) ;
+- le focus clavier déplacé par un agent pendant que l'utilisateur tape (contrôle Q6) ;
 - un client HTTP, un crate nouveau, un Node.js ;
 - du code GPL lu ou repris.
 
@@ -200,14 +219,36 @@ Décision : **relais `AppCommand`** ; `nyris term new` garde son chemin de J2a (
 - **`--json` global** (`#[arg(global = true)]` de clap), accepté partout ; les sorties JSON actuelles
   (`{"terminal_id": …}`, `{"project_id": …, "already_known": …}`) ne changent pas. Décision : **pas d'enveloppe
   `result`** (Orca l'a) — pourquoi : les sorties de J2a à J5 sont déjà des objets nus, et des scripts les lisent. Les
-  commandes en flux (`search`, `agent wait --follow`) écrivent une ligne JSON par élément.
+  commandes en flux (`search`, `agent wait --follow`) écrivent une ligne JSON par élément. Les champs `json: bool` de
+  chaque sous-commande de `main.rs` disparaissent au profit de l'option globale. Conséquence notée dans l'aide de
+  `term send` : `nyris term send <id> --json` est lu comme l'option ; pour envoyer le texte littéral `--json`, on écrit
+  `nyris term send <id> -- --json`.
+- **Évolution du JSON** (contrôle Q13). Décision : **champs ajoutés seulement, jamais renommés ni retirés ; un
+  changement de forme est une nouvelle commande ; règle écrite dans le guide et dans `agent-context`** — pourquoi : les
+  scripts et les agents lisent ces objets sans version.
 - **Erreurs.** Texte français sur stderr (existant). Avec `--json`, stderr reçoit
   `{"error": {"code": "workspace_ambiguous", "message": "…", "candidates": […]}}` ; stdout reste vide. Les codes sont
   ceux du démon (stables, J3 à J7), plus ceux de la CLI (`app_unavailable`, `selector_not_found`,
-  `selector_ambiguous`, `confirmation_required`, `capability_missing`).
-- **Codes de sortie.** Décision : **0 réussi, 1 échec, 2 usage (clap), 3 confirmation humaine requise, 124 délai
-  dépassé** — pourquoi : clap sort déjà avec 2 sur une erreur d'arguments ; Orca rend 3 quand il faut une approbation
-  (`cli-exit-code.ts`) ; 124 est le code de `timeout(1)`, là où Orca rend 2 pour `agent wait` (pris par clap ici).
+  `selector_ambiguous`, `confirmation_required`, `plan_approval_required`, `capability_missing`) et ceux de la
+  connexion (`daemon_not_running`, `daemon_start_timeout`, `daemon_access_denied`, `daemon_version`,
+  `daemon_timeout`). Les erreurs d'usage de clap (sortie 2) restent en texte, même avec `--json`.
+- **Codes de sortie** (contrôle Q13). Décision : **0 réussi, 1 échec, 2 usage (clap), 3 approbation ou confirmation
+  humaine requise (toute forme), 124 seulement pour le `--timeout` d'une commande `wait` ; un délai interne de la CLI
+  (`REQUEST_TIMEOUT`, 5 s) sort avec 1 et `daemon_timeout`** — pourquoi : clap sort déjà avec 2 sur une erreur
+  d'arguments ; Orca rend 3 quand il faut une approbation (`cli-exit-code.ts`) ; 124 est le code de `timeout(1)`, là
+  où Orca rend 2 pour `agent wait` (pris par clap ici) ; un script doit distinguer « la chose attendue n'est pas
+  arrivée » de « le démon n'a pas répondu ».
+- **Agent en bac à sable** (contrôle Q3). Le profil `workspace-write` de Codex coupe le réseau, et seatbelt n'émet alors
+  aucune règle `unix-socket` (`sandboxing/src/seatbelt.rs`) : le `connect()` au socket du démon échoue avec EPERM. Le
+  bac à sable Bash de Claude a la même limite (`allowUnixSockets`). `client.rs` ne confond pas EPERM avec
+  `NotRunning`, donc aucun second démon ne part, mais l'erreur sort aujourd'hui en texte brut. Décision : **code
+  `daemon_access_denied` (`PermissionDenied` sur le socket ou sur le jeton), sortie 1, message « Le bac à sable de
+  l'agent bloque l'accès au démon Nyris : relancez la commande avec la permission élevée de l'agent » ; le guide
+  `nyris-cli` donne la même consigne et interdit d'ajouter le socket à la liste blanche du bac à sable** — pourquoi :
+  sinon le premier usage du §6 (« un Claude dans un terminal Nyris… ») échoue chez Codex sans explication ; et la seule
+  vraie barrière, le bac à sable de l'agent, doit rester celle de l'agent, car `term send`, `term new --command` et
+  `agent launch --full-access` en sortent par construction. Orca a la même règle (`runtime_access_denied`, « re-run it
+  with escalated permissions »).
 - **`nyris hook`** reste hors de ce socle : sous-commande cachée qui lit ses arguments elle-même et sort toujours avec
   0 (J6 §5.3). Le test `hook_never_fails` de J6a est une condition d'acceptation de J8a : aucune option globale ajoutée
   ne doit le faire échouer.
@@ -216,12 +257,27 @@ Décision : **relais `AppCommand`** ; `nyris term new` garde son chemin de J2a (
   `nyris` n'est pas dans le `PATH` avant l'installateur (J14) ; Orca exporte de même `ORCA_CLI_COMMAND` ; la règle de J6
   §5.3 et J7 §5.2 vise les variables qui désignent un terminal (hooks), et `NYRIS_CLI` n'en désigne aucun. La commande
   « Installer `nyris` dans le PATH » → J14.
-- **Commandes destructives ou qui lancent du code tiers** (`workspace rm`, `workspace cleanup run`, `project rm`,
-  `skills rm`, `skills install --force`, `mcp rm`, `plugin install`, `plugin uninstall`, `ports kill`, `agent launch
-  --full-access`). Décision : **sur un terminal interactif,
-  une question ; sinon `--yes` est exigé et son absence sort avec 3** (`confirmation_required`) — pourquoi : un agent
-  qui appelle `nyris` n'a pas de terminal interactif ; c'est le geste de `claude plugin install` (« -y … required when
-  stdin or stdout is not a TTY », `--help`). `project rm`, déjà livré sans question, la gagne sur un terminal.
+- **Commandes destructives** (`workspace rm`, `workspace cleanup run`, `project rm`, `skills rm`, `mcp rm`,
+  `plugin uninstall`, `tab close`, `account rm`, `ports kill`, `agent launch --full-access`). Décision : **une question
+  si un humain répond (règle ci-dessous) ; sinon `--yes` est exigé et son absence sort avec 3**
+  (`confirmation_required`) — pourquoi : un agent qui appelle `nyris` doit écrire son `--yes` ; c'est le geste de
+  `claude plugin install -y` (« required when stdin or stdout is not a TTY », `--help`). `project rm`, déjà livré sans
+  question, la gagne quand un humain répond.
+- **Installer du contenu qui pilote les agents** (contrôle Q4) : `skills install` (sources dossier et git, `--force`
+  compris), `skills update` d'une source git, `plugin install`, `plugin update`, `plugin catalog add`. Décision :
+  **sans `--approve <empreinte>`, la commande montre le plan et sort avec 3 et `plan_approval_required`, l'empreinte
+  du plan (`SkillPlan` ou `PluginPlan`) dans l'erreur ; on relance avec `--approve <empreinte>`, qui n'écrit que si le
+  plan refait a la même empreinte (sinon `plan_changed`) ; `--yes` ne vaut jamais pour ces commandes, il reste aux
+  seules suppressions ; quand un humain répond, la question montre le plan et vaut approbation** — pourquoi : le oui
+  est lié au contenu exact, comme `claude plugin install --accept-command <sha256>` (Claude 2.1.357, « counts as -y
+  for exactly that command ») et `--approve <fingerprint>` d'Orca (`approval_required`, sortie 3) ; un agent sous
+  injection ne pose pas une skill globale à scripts d'un seul `--yes` ; l'empreinte existe déjà.
+- **Qui répond à la question** (contrôle Q5). Le PTY de Codex (`exec_command` avec `tty: true`, réponses par
+  `write_stdin`) montre qu'un terminal interactif ne prouve pas qu'un humain répond. Décision : **la question n'est
+  posée que si stdin et stdout sont des terminaux, `--json` est absent, `CLAUDECODE` et les `CODEX_SANDBOX*` ne sont
+  pas posés, et J6 ne voit aucun agent actif dans le terminal `NYRIS_TERMINAL_ID` (`AgentStatesGet`) ; sinon sortie
+  3** — pourquoi : un humain ne tape pas de commande dans un terminal occupé par un agent ; le test ne coûte qu'une
+  requête déjà servie.
 - **Sortie lisible.** Couleurs seulement sur un terminal, jamais avec `NO_COLOR` ; texte de l'appelant échappé
   (`printable`, déjà là) ; dates locales.
 - **`nyris open`** : lance l'app (`NYRIS_APP_BIN`, sinon `nyris-app` à côté de `nyris`, comme `daemon_binary` ; sous
@@ -265,6 +321,14 @@ Formes d'Orca (`workspace-selector.ts`) : `id:<uuid>`, `name:<nom affiché>`, `b
 - Décision : **sans `--focus`, l'app ouvre l'onglet sans changer la vue de l'utilisateur** — pourquoi : règle d'Orca
   (`file.ts` : « without changing what you are looking at … agents should pass --focus only when the user asked ») ;
   un agent qui ouvre un diff ne doit pas voler l'écran.
+- **Garde du focus** (contrôle Q6). `term focus`, `tab focus` et `workspace activate --focus` déplacent le focus
+  clavier : si l'agent le fait pendant que l'utilisateur tape, sa frappe part ailleurs, par exemple un « y⏎ » dans la
+  question d'approbation d'un autre agent. Décision : **l'app n'applique `--focus` que si l'utilisateur n'a rien tapé
+  depuis 1 s ; sinon elle ouvre sans changer le focus et rend `focused: false` ; Nyris en arrière-plan ne passe jamais
+  au premier plan, il fait une demande d'attention du système à la place ; le démon n'accepte `AppCommandDone` que de
+  la connexion à laquelle il a envoyé la commande** — pourquoi : J7 §5.9 a la même garde pour ses cartes ; c'est la
+  seule voie par laquelle un agent agit sur la frappe de l'humain ; `ClientKind` est déclaré par le client, donc
+  n'importe quel processus de l'utilisateur pourrait se dire app de bureau et répondre à sa place.
 - **Lectures sans l'app** : la liste des onglets vient des dispositions `ws:<id>` (`LayoutGet`) et celle des fenêtres
   du document `ui.windows` ; `windows/doc.rs` passe de l'app à `nyris-runtime` (J4c, « ce jour-là »), comme
   `layout.rs`.
@@ -293,8 +357,10 @@ Chaque commande passe par une requête qui existe déjà, sauf les trois marqué
 Précisions :
 - **`file diff`** remplace le `nyris diff` annoncé par J5 §2 : c'est la forme d'Orca. `--mode edit|both` et `file open`
   → J9 (il faut l'éditeur).
-- **`term wait`** : `exit` (code rendu) ou `idle` (invite du shell revenue, sonde `IDLE` de J6 ; agent au repos) ;
-  `--timeout <s>` (défaut 60, 600 au plus), 124 au-delà.
+- **`term wait`** : `exit` ou `idle` (invite du shell revenue, sonde `IDLE` de J6 ; agent au repos) ; `--timeout <s>`
+  (défaut 60, 600 au plus), 124 au-delà. Décision (contrôle Q13) : **`term wait --for exit` sort avec 0 et rend
+  `{"exit_code": n}`, jamais le code du processus** — pourquoi : un 3 ou un 124 de l'enfant se confondrait avec ceux
+  de Nyris.
 - **`agent launch`** : `--agent`, `--prompt`, `--model`, `--effort`, `--surface terminal|chat`, `--focus`, comme Orca ;
   permission et accès complet suivent J6 décision 10 (`--full-access` exige `--yes`).
 - **`agent send`** passe par `AgentSend` de J6e (attente du repos, livraison suivie) ou `ChatSend` de J7a ; `--untrusted`
@@ -320,48 +386,96 @@ Précisions :
   | Racine | Lue par | Portée |
   |---|---|---|
   | `~/.claude/skills`, `$CLAUDE_CONFIG_DIR/skills` de chaque compte (J6d) | Claude | utilisateur |
-  | `<dossier>/.claude/skills` et ceux des parents jusqu'à la racine du dépôt | Claude | dépôt |
-  | skills des plugins de Claude (`~/.claude/plugins/installed_plugins.json`, `<plugin>/skills`) | Claude | plugin, lecture seule |
+  | `.claude/skills` du dossier de départ, de ses parents jusqu'à la racine du dépôt, et des sous-dossiers imbriqués sous le dossier de départ | Claude | dépôt |
+  | skills des plugins de Claude : `<dossier de config>/plugins` de chaque compte (`~/.claude/plugins` ou `$CLAUDE_CONFIG_DIR/plugins`), filtrées par `enabledPlugins` (Orca : `claude-plugin-skill-sources.ts`) | Claude | plugin, lecture seule |
   | `~/.agents/skills` | Codex, Gemini, Droid et d'autres (Orca) | utilisateur |
   | `$CODEX_HOME/skills` (déprécié par Codex, encore lu) | Codex | utilisateur |
-  | `<dépôt>/.agents/skills`, `<dépôt>/.codex/skills` | Codex | dépôt |
+  | `.agents/skills` de **chaque dossier** du dossier courant jusqu'à la racine du projet (`host_roots.rs`) | Codex | dépôt |
+  | `.codex/skills`, par la couche projet, chargée seulement pour un projet approuvé | Codex | dépôt |
   | racines d'Orca pour les 40 autres agents | eux | → J14 |
 
-  Décision : **Claude et Codex en J8, les racines propres des autres agents en J14** — pourquoi : ce sont les agents du
-  propriétaire (J6, J7) ; `~/.agents/skills`, lue par plusieurs autres, est couverte d'office.
+  Codex parcourt chaque racine **récursivement** (`MAX_SCAN_DEPTH`, `loader/discovery.rs`) en suivant les liens de
+  dossier : Nyris fait de même, à la même profondeur, en évitant les boucles. Décision : **Claude et Codex en J8, les
+  racines propres des autres agents en J14** — pourquoi : ce sont les agents du propriétaire (J6, J7) ;
+  `~/.agents/skills`, lue par plusieurs autres, est couverte d'office.
+- **Racines imbriquées d'un espace.** Décision : **Nyris lit les racines à la racine de l'espace, et les racines
+  imbriquées suivies par git (`git ls-files` des chemins `*/.claude/skills/*` et `*/.agents/skills/*`)** — pourquoi :
+  un parcours complet du dossier lirait `node_modules` et `target` ; `git`, déjà requis, donne la liste en une
+  commande. Une skill imbriquée est montrée avec son sous-dossier (« lue par Claude et Codex depuis `apps/web` »).
 - **Lecture** : `SKILL.md` de 64 Kio au plus (Orca), frontmatter YAML par `yaml-rust2` (`name`, `description`,
   `when_to_use`, `argument-hint`, `disable-model-invocation`, `user-invocable`) ; une skill illisible apparaît en
-  « illisible » avec la raison, sans bloquer les autres. Liens symboliques suivis pour la lecture, jamais pour
-  l'écriture hors de la racine.
+  « illisible » avec la raison, sans bloquer les autres. Une skill sans `description` est marquée « Ignorée par Codex »
+  (`skills/src/parser.rs` la refuse). Liens symboliques suivis pour la lecture, jamais pour l'écriture hors de la
+  racine.
 - **Surveillance** : `notify` sur les racines utilisateur, relecture regroupée (500 ms) ; racines de dépôt lues à
   l'ouverture de la page ou à la demande. `SkillsChanged` prévient les clients.
 
 ### 5.7 Skills : installer, mettre à jour, supprimer (l. 425, 426, 454)
 
 - **Copie canonique et liens.** Décision : **comme Orca, la skill est écrite une fois dans `~/.agents/skills/<nom>`
-  (portée globale) ou `<espace>/.agents/skills/<nom>` (portée de l'espace, `--local`), puis un lien symbolique est posé
-  dans la racine de chaque agent choisi qui ne lit pas la canonique** (Claude : `~/.claude/skills/<nom>` et la racine
-  de chaque compte ; `.claude/skills/<nom>` pour `--local`, seulement si le dépôt a déjà `.claude/`, règle d'Orca) —
-  pourquoi : une seule copie à mettre à jour ; Codex lit la canonique nativement. Windows : copie au lieu du lien
-  (lien symbolique soumis au mode développeur), notée dans `skill_installs`.
+  (portée globale), puis un lien symbolique est posé dans la racine de chaque agent choisi qui ne lit pas la
+  canonique** (Claude : `~/.claude/skills/<nom>` et la racine de chaque compte) — pourquoi : une seule copie à mettre à
+  jour ; Codex lit la canonique nativement. Windows : copie au lieu du lien (lien symbolique soumis au mode
+  développeur), notée dans `skill_installs`.
+- **Portée du projet, `--local`** (contrôle Q15). Un `<espace>/.agents/skills/<nom>` disparaîtrait avec le worktree
+  de la tâche, et apparaîtrait dans `git status`, où un agent peut le commiter. Décision : **`--local` écrit la copie
+  canonique au checkout principal du projet (`<checkout principal>/.agents/skills/<nom>`), ajoutée à `info/exclude`
+  du dépôt commun ; une skill à partager avec l'équipe s'écrit et se commite à la main, pas par Nyris** — pourquoi :
+  même règle que les réglages locaux de Claude, qui vivent au checkout principal (§5.11). Claude et Codex ne lisent
+  pourtant les skills de dépôt qu'en remontant depuis le dossier de l'agent (§5.6), jamais au checkout principal :
+  chaque autre espace du projet reçoit donc un lien `.agents/skills/<nom>` vers la canonique (et `.claude/skills/<nom>`
+  si l'espace a déjà `.claude/`, règle d'Orca), couvert par la même ligne d'`info/exclude` (le fichier est commun à
+  tous les worktrees), et posé à la création d'un espace (J3c). Le lien meurt avec le worktree ; la canonique reste.
+  Décision : **ces liens n'apparaissent jamais dans `git status` et ne sont jamais commités : leurs chemins
+  (`/.agents/skills/<nom>`, `/.claude/skills/<nom>`) et celui de la canonique sont écrits dans
+  `$GIT_COMMON_DIR/info/exclude` (commun à tous les worktrees), dans un bloc marqué `# >>> nyris skills` /
+  `# <<< nyris skills` réécrit en entier à chaque changement, de façon idempotente, sans toucher au reste du fichier ;
+  aucun lien n'est posé là où un fichier suivi ou non suivi existe déjà (l'espace est alors marqué « Skill locale non
+  liée : <chemin> occupé ») ; les liens posés sont relevés sur la ligne `skill_installs` (`links`), et la suppression
+  d'un espace les retire avant `git worktree remove`, comme les liens partagés de J3c** — pourquoi : un agent qui fait
+  `git add -A` ne doit pas commiter une skill de l'utilisateur ; un bloc marqué se réécrit sans doublon ni dérive ; ne
+  jamais écraser un fichier existant garde le travail de l'utilisateur ; retirer les liens d'abord laisse
+  `git worktree remove` trouver un dossier propre.
 - **Plan puis écriture** (Orca : `--dry-run` et « plan digest ; a real run plans again and writes only if the plan
   still matches ») : `SkillPlan` rend la liste des opérations (créer, lier, remplacer, sauter, sauvegarder) et une
-  empreinte ; `SkillApply { digest }` refait le plan et n'écrit que s'il est identique, sinon `plan_changed`. L'écriture
-  passe par un dossier voisin puis `rename` ; un lien existant qui pointe ailleurs n'est jamais remplacé sans
-  `--force`.
+  empreinte ; `SkillApply { digest }` refait le plan et n'écrit que s'il est identique, sinon `plan_changed`. Un lien
+  existant qui pointe ailleurs n'est jamais remplacé sans `--force`.
+- **Remplacer un dossier** (contrôle Q9). `rename(2)` d'un dossier sur un dossier non vide échoue (ENOTEMPTY ; sous
+  Windows, la cible ne doit pas exister) : la mise à jour demande deux renommages, avec une fenêtre de crash entre les
+  deux. Décision : **nouveau dossier préparé en voisin `.<nom>.nyris-stage-<ts>`, ancien renommé en
+  `.<nom>.nyris-old-<ts>`, nouveau mis en place, ancien supprimé ; au démarrage, le démon finit ou défait ce qui reste
+  (voisin prêt sans cible : mis en place ; ancien sans nouveau : remis) ; un verrou par chemin, pris dans l'ordre trié ;
+  une entrée `<nom>` qui est un lien (posé par `npx skills` ou un autre gestionnaire) est classée `autre`, jamais
+  écrite à travers, remplacée seulement avec `--force` ; une racine qui est elle-même un lien (dépôt de dotfiles) est
+  résolue une fois puis traitée comme réelle ; les voisins `.orca-*` sont ignorés** — pourquoi : c'est la seule
+  écriture de J8 dans un dossier partagé avec Orca et avec les agents ; Orca a les mêmes gardes
+  (`bundled-skill-folder-swap`, `bundled-skill-swap-recovery`, `bundled-skill-external-link.test.ts`).
 - **Classification des copies** (Orca : `bundled-skill-classification.ts`) : pour les skills livrées par Nyris,
   `absente`, `à jour`, `ancienne` (empreinte d'une version livrée connue, `SKILL.md` seul), `modifiée`, `autre` ;
   empreinte SHA-256 du texte aux fins de ligne normalisées. Seules `ancienne` se mettent à jour en place ; `modifiée` et
   `autre` sont sautées, ou remplacées avec `--force` après sauvegarde dans `~/.agents/.nyris-skill-backups/<horodatage>`
-  (chemin affiché). Décision : **une skill posée par Orca (dossier `orca-*` ou empreinte d'Orca) n'est jamais touchée**
+  (chemin affiché ; si la sauvegarde est sur un autre volume, EXDEV : copie puis suppression). Décision : **une skill posée par Orca (dossier `orca-*` ou empreinte d'Orca) n'est jamais touchée**
   — pourquoi : même règle que les hooks d'Orca en J6 ; le propriétaire garde Orca à côté pendant la migration.
-- **Sources** : skills livrées (embarquées dans `nyris-runtime`), dossier local, dépôt git (`git clone --depth 1
-  --no-recurse-submodules` dans un dossier temporaire privé, `GIT_TERMINAL_PROMPT=0` ; dépôt privé = aides
-  d'identification git de l'utilisateur, comme les catalogues d'Orca), plugin (§5.12). Une source git garde son URL et
-  son commit dans `skill_installs` : « Mettre à jour » refait le clone et montre les fichiers changés avant d'écrire.
-- **Contrôles d'une source** : `SKILL.md` présent et nom valide (`[a-z0-9-]`, 64 caractères), aucun lien qui sort du
-  dossier, aucun fichier spécial, 10 Mio au plus ; les scripts (fichiers exécutables, `scripts/`) sont listés en
-  « Cette skill contient des scripts que l'agent pourra lancer » dans l'aperçu.
+- **Sources** : skills livrées (embarquées dans `nyris-runtime`), dossier local, dépôt git (dans un dossier temporaire
+  privé ; dépôt privé = aides d'identification git de l'utilisateur, comme les catalogues d'Orca), plugin (§5.12). Une
+  source git garde son URL et son commit dans `skill_installs` : « Mettre à jour » refait le clone et montre les
+  fichiers changés avant d'écrire ; l'écriture demande `--approve` (§5.2).
+- **Lancer `git` sur une source tierce** (contrôle Q8). L'URL et la référence viennent d'un tiers (un
+  `nyris-catalog.json`, un collage) : `--upload-pack=…` en position d'URL, le transport `ext::`, les crochets de
+  l'utilisateur (`core.hooksPath`, `post-checkout`) et le filtre LFS peuvent lancer une commande au clone. Décision :
+  **toujours `git -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.https.allow=always -c
+  protocol.ssh.allow=always clone --depth 1 --no-recurse-submodules -- <url> <dossier>`, avec
+  `GIT_LFS_SKIP_SMUDGE=1` et `GIT_TERMINAL_PROMPT=0` ; URL `https` ou `ssh` seulement, `file://` et chemin local
+  refusés (`git_url_refused`) sauf pour un catalogue ou une source que l'utilisateur a ajouté comme local, seul cas
+  où l'appel ajoute `-c protocol.file.allow=always` ; une entrée qui porte un `sha`
+  (catalogue) est récupérée par `git fetch --depth 1 origin <sha>`, puis `HEAD` doit valoir ce `sha`, sinon
+  `catalog_failed`** — pourquoi : aucun clone ne doit pouvoir lancer de commande ; `--depth 1` sur une branche peut
+  ramener un autre commit que celui du catalogue, et le `sha` est la seule ancre du catalogue. Le même appel sert aux
+  sources de skills, aux plugins et aux catalogues (§5.12), dans une seule fonction de `nyris-runtime`.
+- **Contrôles d'une source** : `SKILL.md` présent, nom valide (`[a-z0-9-]`, 64 caractères) et `description` présente
+  (Codex refuse une skill sans elle, `skills/src/parser.rs`), aucun lien qui sort du dossier, aucun fichier spécial,
+  10 Mio au plus ; les scripts (fichiers exécutables, `scripts/`) sont listés en « Cette skill contient des scripts que
+  l'agent pourra lancer » dans l'aperçu.
 - **Supprimer** : retire les liens posés par Nyris puis la copie canonique ; une skill que Nyris n'a pas posée se
   supprime seulement sur confirmation, avec sauvegarde. Les skills de plugin de Claude sont en lecture seule (« Gérée
   par le plugin <nom> de Claude Code »).
@@ -386,8 +500,15 @@ Précisions :
   l'app (J1 §5) ; il demande d'écrire un fichier par thème, clair et sombre.
 - **`nyris-plugin`** (Orca : `plugin-authoring`) : format du manifeste, profils, `nyris plugin create|validate|dev
   load` (§5.13). Livrée par J8e, pas par J8c : elle cite des commandes qui n'existent qu'après J8e.
-- **Guide tenu par chaque plan** : J8b écrit le guide `nyris-cli` et son test (chaque commande citée existe dans clap) ;
-  J8c, J8d et J8e y ajoutent leurs commandes (`skills`, `mcp`, `plugin`), le test les couvre alors.
+- **Un fichier de guide par plan** (contrôle Q14). J8b et J8c avancent en parallèle : si J8c fusionne le premier, il
+  n'a pas de guide où écrire ; de même, J8b crée `skills get|list` et J8c `skills installed|install|update|rm`.
+  Décision : **le guide est découpé en un fichier par plan, servi par `nyris skills get nyris-cli` (le tronc, J8b) et
+  `nyris skills get nyris-cli --reference <skills|mcp|plugin>` (J8c, J8d, J8e), forme d'Orca ; J8a crée la
+  sous-commande `skills` vide, le chargeur des fichiers embarqués et le test, qui lit tous les fichiers présents et
+  vérifie que chaque commande citée existe dans l'arbre clap** — pourquoi : chaque plan se livre alors seul, sans ordre
+  de fusion imposé. Le tronc porte les règles communes : `$NYRIS_CLI`, `--json` et son évolution, codes de sortie,
+  `--yes` et `--approve`, `daemon_access_denied` et la permission élevée (§5.2), `--focus` seulement à la demande de
+  l'utilisateur (§5.4).
 - **Les autres skills d'Orca** partent avec leur jalon : `orchestration`, `linear`, `jira` → J10 ;
   `per-workspace-env` → J11 ; `computer-use`, `emulator` → J12.
 
@@ -404,61 +525,112 @@ tire pas ; l'app signale déjà un thème illisible (J1) et l'utilisateur le dit
 ### 5.10 Serveurs MCP : lire (l. 430, 432, 458)
 
 - **Sources lues** :
-  - Claude : `~/.claude.json` et celui de chaque compte (`$CLAUDE_CONFIG_DIR/.claude.json`, J6d), **en lecture
-    seule**, clés `mcpServers` (portée utilisateur) et `projects.<dossier>.mcpServers` (portée locale) ; documentation
-    « MCP installation scopes ». Plugins de Claude : leurs serveurs, en lecture seule.
+  - Claude : le fichier global de chaque compte (dossier `~` ou `$CLAUDE_CONFIG_DIR`, J6d), **en lecture seule**, clés
+    `mcpServers` (portée utilisateur) et `projects.<dossier>.mcpServers` (portée locale) ; documentation « MCP
+    installation scopes ». Ce fichier n'est pas toujours `.claude.json` : un `<dossier>/.config.json` hérité valide
+    passe avant, et `CLAUDE_CODE_CUSTOM_OAUTH_URL` donne `.claude-custom-oauth.json` ; Nyris reprend l'ordre du
+    résolveur d'Orca (`agent-mcp-config-locations.ts`). Plugins de Claude (`<dossier de config>/plugins`, §5.6) : leurs
+    serveurs, en lecture seule. Les connecteurs claude.ai (`--web`) ne sont pas dans ce fichier : hors J8.
   - Dépôt : `.mcp.json` à la racine de chaque espace (portée dépôt, fichier suivi par git).
   - Codex : `config/read` par le client `codex app-server` de J6b (même processus que les approbations de hooks),
     `mcp_servers.*` avec l'origine de chaque valeur (couche utilisateur ou projet), par `CODEX_HOME`.
-- **Ce qui est gardé** : nom, transport (`stdio`, `http`, `sse`), commande et arguments, URL sans requête ni
-  identifiants, **noms** des variables et des en-têtes, `enabled` (Codex), portée, origine. Décision : **aucune valeur
-  de variable ni d'en-tête ne sort du lecteur** — pourquoi : J6 décision 18 (« souvent des clés en clair ») ; la page
-  montre `GITHUB_TOKEN = •••`.
+- **Transports** (contrôle Q12). Claude : `stdio`, `http`, `sse` et WebSocket (`claude mcp add-json`). Codex : `stdio`
+  et HTTP streamable seulement, pas de SSE (`codex mcp add --help`, `mcp_types.rs`). Le lecteur accepte `ws` et un
+  `type` inconnu sans échouer : la ligne s'affiche « Transport non reconnu », en lecture seule.
+- **Ce qui est gardé** : nom, transport, commande et arguments, URL sans requête ni identifiants, **noms** des
+  variables et des en-têtes, `enabled` (Codex), portée, origine. Décision : **aucune valeur de variable ni d'en-tête
+  ne sort du lecteur** — pourquoi : J6 décision 18 (« souvent des clés en clair ») ; la page montre
+  `GITHUB_TOKEN = •••`. Chez Codex, `http_headers` et `env` gardent aussi des valeurs en clair : masquées comme les
+  autres ; `http_headers_helper` désigne un programme : montré comme une commande, au même titre que `command`. La
+  réponse de `config/read` ne passe jamais par un `Debug` ni un journal, et `McpPaste.text` reçoit la même exception
+  de `Debug` que `ProjectClone` dans `nyris-protocol/src/lib.rs`.
 - **Ligne de la page** : un nom de serveur, ses agents (Claude, Codex) et ses portées ; deux définitions différentes
   sous le même nom sont signalées « Définitions différentes ».
 
 ### 5.11 Serveurs MCP : écrire, santé, connexion (l. 430, 432)
 
 - **Écrire par le code de l'agent.** Décision : **Claude par `claude mcp add-json -s user|local <nom> -` (JSON sur
-  stdin) et `claude mcp remove -s <portée> <nom>` ; Codex par `config/batchWrite` du serveur d'app, `keyPath:
-  "mcp_servers"` et une valeur objet, `expectedVersion` (J6 §5.5), un conflit fait relire et recommencer une fois** —
-  pourquoi : Nyris ne doit pas écrire `~/.claude.json` (J6 décision 6) ; `add-json` lit stdin (`--help` : « or - to read
-  it from stdin »), donc rien ne passe par les arguments visibles dans `ps` ; `codex mcp add --env KEY=VALUE` mettrait la
-  valeur en argument. Portée locale : `claude` lancé dans le dossier de l'espace. Une fois par compte
-  (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`). Après écriture, Codex reçoit `config/mcpServer/reload`.
+  stdin) et `claude mcp remove -s <portée> <nom>`** — pourquoi : Nyris ne doit pas écrire `~/.claude.json` (J6
+  décision 6) ; `add-json` lit stdin (`--help` : « or - to read it from stdin »), donc rien ne passe par les arguments
+  visibles dans `ps` ; `codex mcp add --env KEY=VALUE` mettrait la valeur en argument. Une fois par compte
+  (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
+- **Forme du `config/batchWrite` de Codex** (contrôle Q10). `mergeStrategy` est obligatoire (`replace` ou `upsert`) ;
+  `keyPath: "mcp_servers"` avec `replace` effacerait tous les autres serveurs ; avec `upsert`, les tables sont
+  fusionnées, et un serveur qui passe de stdio à HTTP garderait `command` à côté de `url`, configuration invalide.
+  Décision : **une écriture par serveur : `keyPath: "mcp_servers.<nom>"`, `mergeStrategy: "replace"`, la table
+  complète en valeur, `value: null` pour retirer ; `expectedVersion` (une chaîne, J6 §5.5) ; `reloadUserConfig: true`
+  dans la même requête, sans `config/mcpServer/reload` séparé ; un conflit fait relire et recommencer une fois ; un
+  `OkOverridden` (une couche plus haute masque la valeur) est montré à l'utilisateur ; noms de serveur limités à
+  `[A-Za-z0-9_-]`, valables pour les deux agents** — pourquoi : c'est le seul chemin d'écriture de J8 dans
+  `config.toml`, et une entrée qu'on remplace ne se fusionne pas (la forme `hooks.state` + `upsert` de la TUI de Codex
+  ne convient pas ici). La couche projet de Codex (`.codex/config.toml`) **n'est pas écrivable** par cette voie
+  (`ConfigLayerReadonly`, « Only writes to the user config are allowed », `config_manager_service.rs`) : ses serveurs
+  sont montrés en lecture seule, « Défini dans .codex/config.toml du dépôt », et une écriture visée sur eux rend
+  `mcp_config_readonly`.
 - **Secrets en références.** Décision : **le formulaire et le collage n'écrivent que des références : `${NOM}` chez
-  Claude (développé dans `command`, `args`, `env`, `url`, `headers`, documentation), `env_vars = ["NOM"]`,
-  `bearer_token_env_var` et `env_http_headers` chez Codex (aucun `${}` chez Codex, `mcp_types.rs`)** ; une valeur
+  Claude (développé dans `command`, `args`, `env`, `url`, `headers`, pour les portées utilisateur, locale et dépôt,
+  documentation), `env_vars = ["NOM"]`, `bearer_token_env_var` et `env_http_headers` chez Codex (aucun `${}` chez
+  Codex, `mcp_types.rs` ; jamais `http_headers` ni `env` en clair, jamais `http_headers_helper`)** ; une valeur
   littérale collée devient une référence, avec « Posez NOM dans votre profil de shell » — pourquoi : la valeur vit
-  dans l'environnement de connexion que J2 transmet aux terminaux ; Nyris n'a pas de coffre avant J14.
+  dans l'environnement de connexion que J2 transmet aux terminaux ; Nyris n'a pas de coffre avant J14. Deux règles de
+  Claude à respecter :
+  - une variable absente **ne fait pas échouer** la configuration : Claude avertit et garde le texte `${NOM}` tel
+    quel ; la page le signale donc elle-même (« NOM n'est pas posée dans l'environnement de connexion ») ;
+  - dans `url` et `headers` d'un serveur distant, Claude lit **vides** les variables aux noms d'identifiants
+    (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, `NPM_TOKEN`, `HTTPS_PROXY` et les autres
+    de la liste de la documentation) : le collage ne produit jamais une référence à l'un d'eux et propose un nom propre
+    au serveur (`<SERVEUR>_TOKEN`).
 - **Ajout une fois** : « Ajouter un serveur » demande nom, transport, commande ou URL, variables (noms), agents
-  (Claude, Codex, cochés s'ils sont installés) et portée (tous les projets, ou des projets choisis). Un serveur limité
-  à un projet est écrit en portée locale de Claude dans chaque espace du projet, gardé dans `mcp_project_choices` et
-  rejoué à la création d'un espace — un worktree par tâche rendrait sinon le choix inutile. Codex n'a pas de portée
-  locale : un tel serveur n'est écrit que pour Claude, et la page le dit (« Codex : global seulement »). **Non
-  vérifié** : que Claude range la portée locale par dossier de worktree plutôt que par checkout principal (fixé au plan
-  sur un `HOME` de test) ; l'écriture de la couche projet de Codex (`.codex/config.toml`) par `config/batchWrite`.
+  (Claude, Codex, cochés s'ils sont installés) et portée (tous les projets, ou des projets choisis). Codex n'a pas de
+  portée locale : un serveur limité à des projets n'est écrit que pour Claude, et la page le dit (« Codex : global
+  seulement »). Décision (contrôle Q12) : **un serveur SSE ou WebSocket n'est écrit que pour Claude, avec « Codex :
+  transport non géré », même forme que « Codex : global seulement »** — pourquoi : « ajouter une fois » doit dire
+  d'avance ce qui ne sera pas écrit.
+- **Portée locale de Claude dans un worktree** (contrôle Q1). Documentation « settings » : « In a worktree, it uses
+  the file at the main checkout's root » ; la page « worktrees » le confirme ; Windows fait exception, le fichier y
+  reste dans chaque worktree (le changelog annonce que les worktrees « now use the main checkout's trust, auto memory
+  and MCP servers » sous Windows, ce qui était donc déjà le cas ailleurs). Décision : **sous macOS et Linux, une seule
+  écriture par projet et par compte, au checkout principal : `claude mcp add-json -s local` lancé une fois dans ce
+  dossier, et `<checkout principal>/.claude/settings.local.json` pour le choix des serveurs du dépôt ; aucun rejeu à la
+  création d'un espace, sauf sous Windows, où l'écriture va dans chaque espace et se rejoue à sa création ;
+  `mcp_project_choices` reste, par projet** — pourquoi : c'est ce que fait Claude lui-même ; écrire dans chaque
+  worktree ne servirait qu'à Windows. **À vérifier au plan** sur un `HOME` de test : que la portée locale de
+  `~/.claude.json` (`projects.<dossier>`) suit la même règle que le fichier de réglages.
 - **Collage** (Orca : `mcp-server-paste.ts`) : une URL, une commande de lancement, un bloc `mcpServers` (JSON), ou
   des lignes `claude mcp add …` / `codex mcp add …` ; fonction pure dans `nyris-runtime`. Un collage qui ne nomme aucun
   serveur est refusé avec la raison.
 - **Serveurs du dépôt et choix par projet** (l. 432) : une section « Du dépôt » liste les `.mcp.json` des projets avec
-  leur état chez Claude (approuvé, refusé, en attente). Un interrupteur par projet écrit `enabledMcpjsonServers` ou
-  `disabledMcpjsonServers` dans `.claude/settings.local.json` de chaque espace du projet, par l'écriture sûre de J6b
-  (lien résolu, octets comparés, sauvegarde 0600) ; Claude écrit lui-même ce fichier quand on approuve dans son dialogue
-  (documentation « settings-reference »). Le choix est gardé (`mcp_project_choices`) et rejoué à la création d'un
-  espace (J3c). `.claude/settings.local.json` est ajouté à `info/exclude` du dépôt commun s'il n'est pas déjà ignoré.
-  Décision : **Nyris n'écrit jamais `.mcp.json`** (Orca : « A repo's own file is shared with the team ») ; le refus
-  l'emporte sur l'approbation chez Claude, donc couper suffit. Codex ne lit pas `.mcp.json`.
+  leur état chez Claude (approuvé, refusé, en attente). Un interrupteur par projet coupe ou rétablit un serveur ;
+  Claude écrit lui-même ce fichier quand on approuve dans son dialogue (documentation « settings-reference »). Le
+  choix est gardé (`mcp_project_choices`). Décision : **Nyris n'écrit jamais `.mcp.json`** (Orca : « A repo's own file
+  is shared with the team ») ; Codex ne lit pas `.mcp.json`.
+- **Ce que l'interrupteur écrit** (contrôle Q2). L'approbation se fait par **nom** : écrire `enabledMcpjsonServers`
+  approuverait la commande que n'importe quelle branche future placera sous ce nom. Le fichier visé peut aussi être
+  suivi par git, ou être un lien posé par le dépôt : l'écrivain de J6b résout les liens (`fs::canonicalize`), et un
+  `.claude/settings.local.json` commité comme lien vers les réglages utilisateur ferait écrire dans ceux-ci, que
+  Claude applique même dans un dossier non approuvé. Enfin, la sauvegarde `<cible>.nyris-bak` de J6b atterrit dans
+  `.claude/` du dépôt, hors de la ligne d'`info/exclude`, et un agent qui fait `git add -A` la commiterait. Décision :
+  **Nyris n'écrit que `disabledMcpjsonServers` (couper, ou retirer le nom pour rétablir) ; approuver reste le dialogue
+  de Claude ; l'écriture, au checkout principal (Q1), est refusée (`mcp_local_file_refused`) si le fichier est suivi
+  par git, si `.claude` ou le fichier est un lien, ou si le chemin résolu sort du checkout ; la ligne
+  `/.claude/settings.local.json*` est ajoutée à `info/exclude` du dépôt commun, sauvegarde comprise** — pourquoi :
+  couper suffit (le refus l'emporte sur l'approbation chez Claude), et Nyris n'approuve jamais un programme venu d'un
+  dépôt.
 - **Santé.** Décision : **à la demande seulement, jamais sur une minuterie** — pourquoi : vérifier démarre le serveur
   (`claude mcp list --help` : les serveurs approuvés sont « health-checked » ; un serveur stdio est lancé). Selon le
   serveur :
   - présent chez Codex : `mcpServerStatus/list { serverName, detail: "toolsAndAuthOnly" }` (outils, `authStatus`) ;
+    sans `threadId`, la requête « creates a connection for the selected server » (`mcp_processor.rs`) : elle démarre
+    bien le serveur, d'où la même règle « à la demande » ;
   - stdio chez Claude seul : Nyris le lance par la supervision de J7a avec l'environnement de connexion et les
     références développées, envoie `initialize` puis `tools/list` par le pair JSON-lines de J7a, et l'arrête (délai
     10 s). Décision : **un serveur de `.mcp.json` n'est vérifié que s'il est approuvé dans un fichier de réglages non
-    suivi par git, ou si le projet a répondu oui à la question de confiance de J7 §5.15 (`chat_trusted_at`) ; sinon
-    « Approuvez d'abord ce serveur dans Claude »** — pourquoi : sa commande vient du dépôt, et Claude lui-même ne lance
-    pas un serveur en attente d'approbation (« ⏸ Pending approval and not connected to », `claude mcp list --help`) ;
+    suivi par git, ou si le projet a répondu oui à la question de confiance de J7 §5.15 et que l'empreinte recalculée
+    dans le dossier de l'espace vérifié est égale à `chat_trust_hash` (contrôle Q11) ; sinon « Approuvez d'abord ce
+    serveur dans Claude »** — pourquoi : sa commande vient du dépôt, et Claude lui-même ne lance pas un serveur en
+    attente d'approbation (« ⏸ Pending approval and not connected to », `claude mcp list --help`) ; J7 lie la
+    confiance à cette empreinte, et une branche de PR qui change la commande de `.mcp.json` ne doit pas être lancée
+    par « Vérifier » ;
   - HTTP chez Claude seul : « Vérifier dans un terminal » ouvre un onglet avec `claude mcp get <nom>`. Nyris n'a pas de
     client HTTP.
 
@@ -480,36 +652,56 @@ tire pas ; l'app signale déjà un thème illisible (J1) et l'utilisateur le dit
   something a plugin relies on ») ; chemins relatifs, sans `..`, sans lien qui sort du dossier. La clé d'installation
   est `<éditeur>.<id>`, l'éditeur tiré du propriétaire du dépôt (`local` pour un dossier), comme Orca. Les plugins
   d'Orca (`orca-plugin.json`) ne sont pas lus : leurs jetons CSS ne sont pas ceux de Nyris.
+- **Éditeurs réservés.** Orca réserve des éditeurs (`stablyai`, `official`, `anthropic`, `openai`, `github`, `orca*`)
+  et les ids `orca-` à son catalogue officiel. Décision : **les éditeurs `nyris*` et `local` et les ids `nyris-` sont
+  réservés au catalogue officiel et aux plugins livrés ; une clé déjà installée depuis une autre source (même
+  propriétaire sur `github.com` et sur `gitlab.com`) est refusée avec `plugin_conflict`, « Déjà installé depuis
+  <source> »** — pourquoi : un plugin tiers ne doit pas se faire passer pour un plugin de Nyris, et la clé tirée du
+  seul propriétaire ne distingue pas deux hébergeurs ; un seul utilisateur rencontre rarement le cas, un refus suffit.
 - **Contributions** :
 
   | Point | Profil | Effet |
   |---|---|---|
   | `themes` | `data` | thèmes d'app au format `ThemeSet` de J1, chargés par l'app comme les thèmes utilisateur |
   | `terminalThemes` | `data` | palettes ANSI proposées à côté de One Dark et Tango (J2) |
-  | `fonts` | `data` | familles ajoutées par `add_fonts` (J1), proposées dans les choix de police |
-  | `keybindings` | `declarative` | raccourcis vers des commandes intégrées ou du plugin, sous le keymap de l'utilisateur (J1) |
-  | `commands` | `declarative` | entrées de palette qui lancent une action intégrée (liste fermée, comme Orca) |
+  | `fonts` | `data` | familles ajoutées par `add_fonts` (J1), proposées dans les choix de police ; GPUI n'a pas de retrait : désactiver, désinstaller ou revenir en arrière ne prend effet qu'au redémarrage de l'app, et l'interface le dit (« Prend effet au redémarrage de Nyris ») |
+  | `keybindings` | `declarative` | raccourcis vers les **seules commandes du plugin**, sous le keymap de l'utilisateur (J1) |
+  | `commands` | `declarative` | entrées de palette qui lancent une action intégrée (liste fermée, comme Orca, sans aucune action qui supprime ou lance du code : agent, script, `term send`) |
   | `skills` | `declarative` | dossiers de skills, installés par le plan du §5.7 (source `plugin`) |
   | `mcpServers` | `declarative` | serveurs proposés dans la page MCP sous « Des plugins », ajoutés seulement sur clic (§5.11) |
 
   Hors J8 : `panels`, `events`, `hooks`, `statusBarItems`, `settings` → J12 (§4) ; `languagePacks` → J14 (l'interface
   n'est qu'en français avant la sortie, architecture §18) ; `iconThemes`, `syntaxes`, `customEditors`, `newFiles` → J9 ;
   `vmRecipes` → J11.
+- **Raccourcis contribués** (contrôle Q7). Nyris traduit `cmd-X` (macOS) en `ctrl-shift-X` (Linux et Windows,
+  `keymap/defaults.rs`) : un plugin qui déclare `Mod+Shift+K` à la manière d'Orca tomberait sur `ctrl-shift-k` =
+  `OpenPalette` sous Linux et Windows, et sur rien sous macOS. En AZERTY, chiffres et ponctuation demandent Maj ou
+  AltGr, et AltGr vaut Ctrl+Alt sous Windows. Décision : **raccourcis limités aux commandes du plugin, écrits dans la
+  forme d'Orca (`Mod+…`) et traduits par OS comme `pick()` ; le plan refuse (`plugin_conflict`) tout accord déjà pris
+  par un défaut ou par l'utilisateur sur l'un des trois OS, `ctrl-<lettre>` sans Maj sous Linux et Windows (le
+  terminal en a besoin), `ctrl-alt-…` sous Windows (AltGr), `alt-…` sans Cmd sous macOS (caractères AZERTY), et toute
+  touche chiffre ou ponctuation** — pourquoi : sans ces règles, le contrôle de conflits du plan ne vérifierait que
+  l'OS courant ; Orca ne lie lui aussi les raccourcis qu'aux commandes du plugin.
 - **Permissions** (Orca : `capabilities`, accordées à l'installation) : en J8, une seule a un effet, `mcp:offer` (un
   serveur MCP proposé peut lancer un programme) ; les skills contribuées sont montrées fichier par fichier. Décision :
   **revue à l'installation, et de nouveau à toute mise à jour qui demande plus** (Orca : « permissions review ») ; une
   mise à jour qui en demande plus reste en attente avec la pastille « Approbation requise ».
-- **Installation** depuis un dossier, un dépôt git (`git clone --depth 1`, même garde qu'au §5.7) ou un catalogue :
-  copie dans `<NYRIS_HOME>/plugins/<clé>/<version>`, validation, plan (contributions, permissions, conflits de nom de
-  commande ou de raccourci), puis bascule atomique du lien `current`. La version précédente reste sur le disque.
+- **Installation** depuis un dossier, un dépôt git (même appel `git` gardé qu'au §5.7, contrôle Q8) ou un catalogue
+  (`sha` récupéré et vérifié) : copie dans `<NYRIS_HOME>/plugins/<clé>/<version>`, validation, plan (contributions,
+  permissions, conflits de nom de commande ou de raccourci) et son empreinte, puis bascule atomique du lien `current`
+  sur `--approve <empreinte>` ou le oui de l'humain (§5.2). La version précédente reste sur le disque.
 - **Activer, désactiver, désinstaller** ; interrupteur global « Plugins » (Orca : `plugin system on|off`) qui coupe
   tout sans rien désinstaller.
 - **Mises à jour automatiques et retour arrière.** Décision : **mise à jour automatique depuis le catalogue d'origine,
-  active par défaut comme Orca, sauf si les permissions augmentent ; « Revenir à <version> » rebascule `current` sur la
-  version gardée** — pourquoi : un thème cassé se répare d'un clic. Une seule version précédente est gardée.
+  active par défaut comme Orca ; « Revenir à <version> » rebascule `current` sur la version gardée** — pourquoi : un
+  thème cassé se répare d'un clic. Une seule version précédente est gardée. Décision (contrôle Q4) : **la mise à jour
+  automatique est bloquée, pastille « Approbation requise », dès que changent les permissions, les fichiers d'une
+  skill contribuée, la commande d'un serveur MCP proposé, les commandes ou les raccourcis, ou le dépôt d'origine ;
+  ne passent sans question que les mises à jour qui ne touchent que des contributions `data`** — pourquoi : un catalogue
+  compromis pourrait sinon changer le texte ou les `scripts/` d'une skill sans question.
 - **Catalogues** (l. 436 ; Orca : un dépôt git avec `orca-catalog.json`) : un dépôt git avec `nyris-catalog.json` à sa
-  racine (`plugins: [{ id, repository, ref, version, sha }]`), ajouté par URL et référence (branche ou commit),
-  rafraîchi par `git fetch` à la demande et une fois par jour. Un catalogue privé passe par les aides d'identification
+  racine (`plugins: [{ id, repository, ref, version, sha }]`), ajouté par URL et référence (branche ou commit) avec
+  `--approve` (§5.2), rafraîchi par `git fetch` à la demande et une fois par jour, toujours par l'appel gardé du §5.7. Un catalogue privé passe par les aides d'identification
   git de l'utilisateur (« Keep tokens and passwords out of the URL », Orca) : une URL qui contient un mot de passe est
   refusée. Le catalogue officiel est le dossier `plugins/` du dépôt Nyris. Les catalogues gérés par une entreprise →
   **écartés** (un seul utilisateur, aucune politique d'organisation).
@@ -552,7 +744,7 @@ Décision : **une seule migration pour tout J8**, numéro suivant celle de J7 �
 | Table | Colonnes |
 |---|---|
 | `review_note_replies` | `id`, `note_id`, `author` (`agent:<terminal ou chat>`, `cli`), `text`, `at` |
-| `skill_installs` | `name`, `scope` (`global`, `workspace`), `workspace_id?`, `source_kind` (`bundled`, `folder`, `git`, `plugin`), `source`, `rev?`, `digest`, `canonical_path`, `links` (JSON : racine, agent, compte, lien ou copie), `installed_at`, `updated_at` |
+| `skill_installs` | `name`, `scope` (`global`, `project`), `project_id?` (copie au checkout principal, liens dans les espaces), `source_kind` (`bundled`, `folder`, `git`, `plugin`), `source`, `rev?`, `digest`, `canonical_path`, `links` (JSON : racine, agent, compte, lien ou copie), `installed_at`, `updated_at` |
 | `mcp_project_choices` | `project_id`, `server`, `enabled`, `at` |
 | `plugins` | `key`, `version`, `previous_version?`, `source_kind`, `source`, `catalog_id?`, `enabled`, `dev`, `auto_update`, `granted` (JSON), `pending_version?`, `installed_at`, `updated_at` |
 | `plugin_catalogs` | `id`, `url`, `ref`, `commit?`, `builtin`, `added_at`, `refreshed_at?` |
@@ -566,18 +758,20 @@ Noms indicatifs ; numéros à la suite de J7f, arrêtés par plan.
 
 | Plan | Requêtes | Réponses | Événements, champs |
 |---|---|---|---|
-| J8a (`app.command.v1`) | `AppCommandSend { command, timeout_ms }`, `AppCommandDone { id, ok, error }` (app → démon), `WorkspaceResolve { selector, cwd, caller_workspace_id }`, `DiagnosticsGet` | `AppCommandResult`, `WorkspaceResolved { workspace_id, candidates }`, `Diagnostics` | `AppCommand { id, command }` ; `Status.app_connected`, `Status.pty_host_pid`, `Status.pty_host_version` |
+| J8a (`app.command.v1`) | `AppCommandSend { command, timeout_ms }`, `AppCommandDone { id, ok, focused, error }` (app → démon, accepté de la seule connexion visée), `WorkspaceResolve { selector, cwd, caller_workspace_id }`, `DiagnosticsGet` | `AppCommandResult`, `WorkspaceResolved { workspace_id, candidates }`, `Diagnostics` | `AppCommand { id, command }` ; `Status.app_connected`, `Status.pty_host_pid`, `Status.pty_host_version` |
 | J8b (`cli.v1`) | `ReviewNoteReply { note_id, text }`, `ReferenceFind { query, project_id? }` | `References` | `ReviewNote.replies` ; `CleanupPlan.last_run_at`, `.next_run_at` |
 | J8c (`skills.v1`) | `SkillList { workspace_id? }`, `SkillPlan { op, skills, source, agents, scope, force }`, `SkillApply { digest }` | `Skills`, `SkillPlanResult { ops, digest }` | `SkillsChanged` |
-| J8d (`mcp.v1`) | `McpList { workspace_id? }`, `McpPaste { text }`, `McpApply { server, agents, accounts, scope, workspace_ids }`, `McpRemove { name, agents, scope }`, `McpRepoChoice { project_id, server, enabled }`, `McpCheck { name, agent }` (opération longue) | `McpServers`, `McpPasteResult` | `McpChanged` |
+| J8d (`mcp.v1`) | `McpList { workspace_id? }`, `McpPaste { text }`, `McpApply { server, agents, accounts, scope, project_ids }`, `McpRemove { name, agents, scope }`, `McpRepoChoice { project_id, server, enabled }`, `McpCheck { name, agent }` (opération longue) | `McpServers`, `McpPasteResult` | `McpChanged` |
 | J8e (`plugin.v1`) | `PluginList`, `PluginPlan { source }`, `PluginInstall { digest, grant }`, `PluginUpdate`, `PluginRollback`, `PluginSetEnabled`, `PluginSystemSet`, `PluginUninstall`, `PluginCatalogEdit`, `PluginCatalogRefresh`, `PluginDevLoad { path }` | `Plugins`, `PluginPlanResult`, `PluginCatalog` | `PluginsChanged` |
 
 - Écritures par la `WriteGate` de J3.
 - **Codes d'erreur stables** : `app_unavailable`, `selector_not_found`, `selector_ambiguous`,
-  `confirmation_required`, `note_not_found`, `skill_invalid`, `skill_conflict`, `skill_foreign`, `plan_changed`,
-  `git_source_failed`, `mcp_paste_empty`, `mcp_agent_failed`, `mcp_config_conflict`, `mcp_check_failed`,
-  `plugin_invalid`, `plugin_needs_newer_nyris`, `plugin_profile_unsupported`, `plugin_approval_required`,
-  `plugin_conflict`, `catalog_failed`, `catalog_url_has_credentials`.
+  `confirmation_required`, `plan_approval_required`, `daemon_not_running`, `daemon_start_timeout`,
+  `daemon_access_denied`, `daemon_version`, `daemon_timeout`, `note_not_found`, `skill_invalid`, `skill_conflict`,
+  `skill_foreign`, `plan_changed`, `git_source_failed`, `git_url_refused`, `mcp_paste_empty`, `mcp_agent_failed`,
+  `mcp_config_conflict`, `mcp_config_readonly`, `mcp_local_file_refused`, `mcp_check_failed`, `plugin_invalid`,
+  `plugin_needs_newer_nyris`, `plugin_profile_unsupported`, `plugin_approval_required` (mise à jour automatique en attente, §5.12), `plugin_conflict`,
+  `catalog_failed`, `catalog_url_has_credentials`. Toute approbation requise sort avec 3 (§5.2).
 
 ### 5.17 Clavier, commandes, menus
 
@@ -618,45 +812,78 @@ les thèmes de plugin passent par le même calcul.
 
 - **Fonctions pures** (`nyris-runtime`) :
   - sélecteurs : chaque forme, valeur nue, `active` par variable puis par dossier, espace le plus profond, ambiguïté ;
-  - codes de sortie : usage 2, confirmation 3, délai 124 ; `nyris hook` toujours 0 (test de J6a gardé) ;
-  - `agent-context` : goldens de l'arbre clap ; guide `nyris-cli` : chaque commande citée existe ;
-  - frontmatter de skill : champs, YAML cassé, 64 Kio, nom invalide ;
-  - classification des copies livrées : fins de ligne CRLF, `ancienne`, `modifiée`, `autre`, dossier d'Orca ;
-  - plan de skills : empreinte stable, plan changé, lien existant ailleurs, Windows en copie ;
+  - codes de sortie : usage 2 (texte même avec `--json`), approbation ou confirmation 3, 124 seulement pour le
+    `--timeout` d'un `wait`, délai interne 1 et `daemon_timeout` ; `PermissionDenied` sur le socket ou le jeton →
+    `daemon_access_denied` ; `nyris hook` toujours 0 (test de J6a gardé) ;
+  - humain ou agent : stdin et stdout terminaux, `--json`, `CLAUDECODE`, `CODEX_SANDBOX*`, agent actif dans le
+    terminal → la question n'est posée que dans le premier cas ;
+  - `agent-context` : goldens de l'arbre clap ; guide `nyris-cli` : tous les fichiers présents lus, chaque commande
+    citée existe ;
+  - frontmatter de skill : champs, YAML cassé, 64 Kio, nom invalide, `description` absente (« Ignorée par Codex ») ;
+  - classification des copies livrées : fins de ligne CRLF, `ancienne`, `modifiée`, `autre`, dossier d'Orca, entrée
+    qui est un lien → `autre` ;
+  - plan de skills : empreinte stable, plan changé, lien existant ailleurs, Windows en copie, voisins `.orca-*` ignorés ;
+  - appel `git` gardé : URL qui commence par `-`, `ext::`, `file://` non choisi, `http://` refusés ; options
+    `core.hooksPath`, `protocol.*`, `--` et variables présentes ;
   - collage MCP : URL, commande, bloc `mcpServers`, `claude mcp add` avec `-e`, `codex mcp add --env`, valeur littérale
-    changée en référence ; aucun secret dans la sortie ;
-  - manifeste de plugin : clé inconnue, `..`, lien sortant, profil `process` refusé, `engines.nyris` trop récent ;
+    changée en référence, jamais une référence à un nom d'identifiant que Claude lit vide ; aucun secret dans la
+    sortie ;
+  - lecteurs MCP : résolution du fichier global de Claude (`.config.json` hérité, `.claude-custom-oauth.json`),
+    transports `ws` et inconnu acceptés, `http_headers` et `env` de Codex masqués, `http_headers_helper` montré comme
+    commande ;
+  - manifeste de plugin : clé inconnue, `..`, lien sortant, profil `process` refusé, `engines.nyris` trop récent,
+    éditeur `nyris*` ou `local` réservé ;
+  - raccourcis de plugin : accord pris sur un autre OS, `ctrl-<lettre>`, `ctrl-alt-…` sous Windows, `alt-…` sans Cmd
+    sous macOS, chiffre, ponctuation, commande intégrée visée → refus ;
   - catalogue : URL avec mot de passe refusée, entrée sans `sha`.
 - **Intégration démon** (faux agents en script, `HOME`, `CLAUDE_CONFIG_DIR` et `CODEX_HOME` temporaires) :
-  - `app_command_relay` : client de bureau factice qui répond ; sans client, `app_unavailable` ;
+  - `app_command_relay` : client de bureau factice qui répond ; sans client, `app_unavailable` ; `AppCommandDone`
+    venu d'une autre connexion ignoré ;
   - `skills_install_links` : canonique et liens dans deux comptes Claude ; mise à jour d'une `ancienne` ; `modifiée`
     sautée ; `--force` sauvegarde ; dossier `orca-*` jamais touché ;
-  - `skills_git_source` : dépôt git local cloné, mise à jour qui montre les fichiers changés ;
+  - `skills_swap_recovery` : crash simulé entre les deux renommages, reprise au démarrage du démon dans les deux sens ;
+    sauvegarde sur un autre volume (EXDEV) ;
+  - `skills_local_main_checkout` : `--local` écrit au checkout principal ; bloc `nyris skills` de
+    `$GIT_COMMON_DIR/info/exclude` identique après deux écritures ; lien posé dans un espace créé ensuite et absent de
+    `git status` ; aucun lien là où un fichier suivi ou non suivi existe ; liens retirés avant `git worktree remove` ;
+  - `skills_git_source` : dépôt git local cloné (source ajoutée comme locale, `protocol.file.allow`), mise à jour qui montre les fichiers changés ; crochet `post-checkout`
+    de l'utilisateur jamais lancé ;
+  - `install_needs_approve` : `skills install` et `plugin install` sans `--approve` → 3 et empreinte ; `--yes` seul
+    n'installe rien ; empreinte d'un autre plan → `plan_changed` ;
   - `mcp_claude_add_json` : faux `claude` qui enregistre ses arguments et son stdin ; aucune valeur dans `argv` ;
-  - `mcp_codex_batch_write` : faux serveur d'app ; `expectedVersion`, conflit puis nouvel essai ;
-  - `mcp_repo_choice` : `.claude/settings.local.json` écrit par l'écrivain de J6b, rejoué à la création d'un espace,
-    `info/exclude` complété ;
+  - `mcp_codex_batch_write` : faux serveur d'app ; `keyPath: "mcp_servers.<nom>"`, `mergeStrategy: "replace"`,
+    `value: null` pour retirer, `expectedVersion`, conflit puis nouvel essai, `OkOverridden` montré, couche projet
+    refusée en lecture seule ;
+  - `mcp_transport_codex` : serveur SSE ajouté pour Claude et Codex → écrit pour Claude seul, « Codex : transport non
+    géré » ;
+  - `mcp_repo_choice` : `disabledMcpjsonServers` seul, écrit une fois au checkout principal par l'écrivain de J6b,
+    aucun rejeu à la création d'un espace hors Windows ; refus si le fichier est suivi, si `.claude` ou le fichier est un
+    lien, si le chemin résolu sort du checkout ; `info/exclude` couvre la sauvegarde ;
   - `mcp_stdio_check` : faux serveur MCP stdio (`initialize`, `tools/list`) ; délai dépassé ;
-  - `mcp_check_refuses_untrusted_repo` : serveur de `.mcp.json` d'un dépôt ni approuvé ni de confiance → refus, aucun
-    processus lancé ;
-  - `plugin_install_rollback` : installation d'un dossier, mise à jour, retour arrière ; mise à jour à permissions
-    augmentées mise en attente ;
-  - `plugin_catalog_git` : catalogue local, rafraîchissement, installation par catalogue.
+  - `mcp_check_refuses_untrusted_repo` : serveur de `.mcp.json` d'un dépôt ni approuvé ni de confiance, ou de
+    confiance mais d'empreinte différente de `chat_trust_hash` dans l'espace vérifié → refus, aucun processus lancé ;
+  - `plugin_install_rollback` : installation d'un dossier, mise à jour, retour arrière ; mise à jour automatique mise en
+    attente quand les permissions, une skill, une commande MCP, une commande, un raccourci ou le dépôt changent ;
+  - `plugin_catalog_git` : catalogue local (ajouté comme local, `protocol.file.allow`), rafraîchissement, installation par catalogue ; `sha` différent de `HEAD`
+    → `catalog_failed`.
 - **CLI** (`assert_cmd`, comme `tests/{cli,term,project}.rs`) : chaque commande du §5.5 en texte et en JSON sur un
-  démon de test ; destructive sans `--yes` hors terminal → 3 ; `term wait --for exit` ; `note reply` visible dans
-  `note list --json`.
+  démon de test ; destructive sans `--yes` hors terminal → 3 ; `term wait --for exit` sort avec 0 et `exit_code` ;
+  `term send <id> -- --json` envoie le texte ; `note reply` visible dans `note list --json`.
 - **App** (fenêtres headless de gpui-kit) : rail au clavier, page Skills filtrée, dialogue d'installation avec plan,
-  dialogue de permissions, thème de plugin appliqué, `AppCommand` qui ouvre un diff sans voler le focus.
+  dialogue de permissions, thème de plugin appliqué, `AppCommand` qui ouvre un diff sans voler le focus, `--focus`
+  moins d'1 s après une frappe → `focused: false`, plugin de polices désactivé → « Prend effet au redémarrage ».
 
 ### Vérification manuelle : non vérifiée, à faire par le propriétaire
 
 Mac AZERTY, `NYRIS_HOME`, `HOME` de test, `CLAUDE_CONFIG_DIR` et `CODEX_HOME` temporaires (un compte de test connecté
 dans chacun), jamais les vrais dossiers de configuration ; Nyris lancé depuis `target/Nyris.app` (J6c).
 - Un Claude dans un terminal Nyris reçoit « liste les espaces et ouvre le diff de README.md » : il trouve la skill
-  `nyris-cli`, lit le guide, ouvre l'onglet sans voler le focus.
+  `nyris-cli`, lit le guide, ouvre l'onglet sans voler le focus. Même demande à un Codex en `workspace-write` :
+  `daemon_access_denied`, puis la commande relancée avec la permission élevée.
 - Skills : installer `nyris-cli` pour Claude et Codex ; `/skills` de Claude et `$nyris-cli` de Codex la voient.
 - MCP : ajouter un serveur stdio pour Claude et Codex ; `claude mcp list` et `codex mcp list` le montrent ; couper un
-  serveur `.mcp.json` pour un projet ; « Se connecter » à un serveur HTTP de test.
+  serveur `.mcp.json` pour un projet et constater que le `claude` d'un worktree du projet le voit coupé (Q1) ;
+  « Se connecter » à un serveur HTTP de test.
 - Plugins : installer le plugin GitHub, l'activer, revenir en arrière ; ajouter un catalogue git local.
 - « Demander à un agent de faire un thème » de bout en bout.
 - VoiceOver sur le rail, les pages et le dialogue de permissions.
@@ -674,12 +901,16 @@ second fusionné garde les lignes des deux et additionne les comptes (règle de 
   1. contrat `cli.proto` (blocs J8a), capacité `app.command.v1`, codes d'erreur, champs de `Status` — seule ;
   2. migration de J8 (toutes les tables) ;
   3. sélecteurs dans `nyris-runtime`, `WorkspaceResolve` côté démon ;
-  4. options globales : `--json` global, erreurs JSON, codes de sortie, confirmation et `--yes` ; `hook_never_fails`
-     gardé vert ;
-  5. relais `AppCommand` côté démon (client le plus récemment actif, délai, `app_unavailable`) ;
-  6. app : exécuteur des commandes d'interface ; `windows/doc.rs` déplacé dans `nyris-runtime` ;
+  4. options globales : `--json` global (champs `json` des sous-commandes retirés), erreurs JSON, codes de sortie
+     (124, `daemon_timeout`, erreurs de connexion dont `daemon_access_denied`), confirmation, `--yes`, `--approve`,
+     test « humain ou agent » ; `hook_never_fails` gardé vert ;
+  5. relais `AppCommand` côté démon (client le plus récemment actif, délai, `app_unavailable`, `AppCommandDone` de la
+     seule connexion visée) ;
+  6. app : exécuteur des commandes d'interface, garde du focus (1 s, demande d'attention) ; `windows/doc.rs` déplacé
+     dans `nyris-runtime` ;
   7. `nyris open`, `nyris status` enrichi, `NYRIS_CLI` dans les terminaux et les chats ;
-  8. `nyris agent-context` tiré de clap, goldens ;
+  8. `nyris agent-context` tiré de clap, goldens ; sous-commande `skills` vide, chargeur des fichiers de guide et son
+     test (Q14) ;
   9. `nyris diagnostics memory` (`DiagnosticsGet`) ;
   10. bout en bout, notices, `features.md`.
 
@@ -697,19 +928,20 @@ second fusionné garde les lignes des deux et additionne les comptes (règle de 
   9. `note list|reply|resolve` (démon, CLI, réponses affichées sous la note dans le diff de J5b) ;
   10. `agent launch|installed|models|list|show|read|send|wait`, `agent hooks status|on|off` ;
   11. `chat list|rename|archive|unarchive`, `search`, `account list|add|select|rm` ;
-  12. guide `nyris-cli` et `nyris skills get|list` (locaux), test guide ↔ clap ;
+  12. tronc du guide `nyris-cli` (règles communes du §5.8) et `nyris skills get|list` (locaux) ;
   13. bout en bout, `features.md`.
 
   **Voies** : CLI (2–8, 10–12) et démon (1, 9) ; un seul agent lourd, J8c à côté.
 - **J8c — Skills et rail** (11 tâches) :
   1. contrat `skills.v1` ;
-  2. découverte : racines de Claude (comptes compris), `~/.agents/skills`, Codex, dépôt, plugins de Claude ; frontmatter ;
-     `notify` ;
+  2. découverte : racines de Claude (comptes compris), `~/.agents/skills`, Codex (parents, récursion), dépôt
+     (imbriquées par `git ls-files`), plugins de Claude par compte ; frontmatter, `description` ; `notify` ;
   3. classification des copies livrées, empreintes des versions ;
-  4. plan et écriture : canonique, liens, `--local`, sauvegardes, `--force`, copie sous Windows, empreinte du plan ;
-  5. sources dossier et git, mise à jour d'une source git, suppression ;
+  4. plan et écriture : canonique, liens, remplacement en deux renommages et reprise, entrées liens, `--local` au
+     checkout principal et liens des espaces, sauvegardes (EXDEV), `--force`, copie sous Windows, empreinte du plan ;
+  5. sources dossier et git (appel `git` gardé, partagé avec J8e), mise à jour d'une source git, suppression ;
   6. skills livrées (`nyris-cli`, `nyris-theme`), mise à jour au démarrage ; `nyris skills installed|install|update|rm`
-     et leur part du guide `nyris-cli` ;
+     avec `--approve`, et le fichier `--reference skills` du guide ;
   7. app : rail d'icônes ;
   8. app : page Skills (liste, filtres, fiche, fraîcheur, exemples) ;
   9. app : dialogue « Ajouter une skill » et « Installer pour… » avec aperçu du plan ;
@@ -719,31 +951,34 @@ second fusionné garde les lignes des deux et additionne les comptes (règle de 
   **Voies** : démon (1–6) puis app (7–10) ; 11. Un seul agent lourd, J8b à côté.
 - **J8d — Serveurs MCP** (10 tâches) :
   1. contrat `mcp.v1` ;
-  2. lecteurs : `~/.claude.json` et ceux des comptes (lecture seule, noms seulement), `.mcp.json`, Codex par
-     `config/read`, plugins de Claude ;
-  3. collage (fonction pure), secrets changés en références ;
-  4. écriture chez Claude (`add-json` sur stdin, `remove`, portées, comptes) ;
-  5. écriture chez Codex (`config/batchWrite`, `expectedVersion`, `config/mcpServer/reload`) ;
-  6. serveurs du dépôt : état, choix par projet, `.claude/settings.local.json`, rejeu à la création d'un espace,
-     `info/exclude` ;
-  7. santé à la demande (Codex, stdio par le pair de J7a, terminal pour HTTP) et connexion dans un terminal ;
+  2. lecteurs : fichier global de Claude par compte (résolveur, lecture seule, noms seulement), `.mcp.json`, Codex
+     par `config/read` (`http_headers` masqués, `http_headers_helper` en commande), plugins de Claude, transports ;
+  3. collage (fonction pure), secrets changés en références, noms d'identifiants lus vides évités ;
+  4. écriture chez Claude (`add-json` sur stdin, `remove`, portées, comptes, portée locale au checkout principal) ;
+  5. écriture chez Codex (`config/batchWrite` par serveur, `mergeStrategy: "replace"`, `expectedVersion`,
+     `reloadUserConfig`, `OkOverridden`) ;
+  6. serveurs du dépôt : état, `disabledMcpjsonServers` au checkout principal, refus (suivi, lien, hors checkout),
+     `info/exclude` sauvegarde comprise, rejeu sous Windows seulement ;
+  7. santé à la demande (Codex, stdio par le pair de J7a, terminal pour HTTP ; confiance J7 avec son empreinte) et
+     connexion dans un terminal ;
   8. app : Réglages > Serveurs MCP ;
-  9. `nyris mcp list|add|rm|check` et leur part du guide `nyris-cli` ;
+  9. `nyris mcp list|add|rm|check` et le fichier `--reference mcp` du guide ;
   10. bout en bout, `features.md`.
 
   **Voies** : démon (1–7) puis app (8) et CLI (9) ; 10. Un seul agent lourd, J8e à côté.
 - **J8e — Plugins** (12 tâches) :
   1. contrat `plugin.v1` ;
   2. manifeste et validation (fonction pure, profils, `process` réservé) ;
-  3. installation dossier et git, versions, bascule `current`, retour arrière ;
-  4. catalogues git (ajout, retrait, rafraîchissement, catalogue officiel) ;
-  5. permissions, activation, interrupteur global, mises à jour automatiques ;
-  6. contributions `data` : thèmes d'app, palettes de terminal, polices ;
-  7. contributions `declarative` : commandes, raccourcis, skills (plan de J8c) ;
+  3. installation dossier et git (appel `git` gardé de J8c), versions, bascule `current`, retour arrière, éditeurs
+     réservés, `--approve` ;
+  4. catalogues git (ajout, retrait, rafraîchissement, `sha` vérifié, catalogue officiel) ;
+  5. permissions, activation, interrupteur global, mises à jour automatiques bloquées au moindre changement non `data` ;
+  6. contributions `data` : thèmes d'app, palettes de terminal, polices (redémarrage au retrait) ;
+  7. contributions `declarative` : commandes (liste fermée), raccourcis (règles des trois OS), skills (plan de J8c) ;
   8. contribution `mcpServers` (section « Des plugins » de la page MCP) — **après la fusion de J8d** ;
   9. plugins livrés (thèmes VS Code par défaut, GitHub) ;
   10. app : page Plugins, dialogue de permissions, sources de catalogue ;
-  11. skill livrée `nyris-plugin`, part du guide `nyris-cli` ; CLI `nyris plugin create|validate|inspect|release-entry|list|install|update|uninstall|enable|disable|rollback|
+  11. skill livrée `nyris-plugin`, fichier `--reference plugin` du guide ; CLI `nyris plugin create|validate|inspect|release-entry|list|install|update|uninstall|enable|disable|rollback|
       open|catalog add|list|rm|system on|off|dev load|reload|unload` ;
   12. bout en bout, `features.md`.
 
@@ -854,40 +1089,62 @@ Chaque décision porte son coût si elle est fausse.
    pourquoi : choix d'Orca, déjà dans les habitudes des agents du propriétaire ; rien à déclarer par agent. *Coût* :
    l'agent doit lire le guide avant sa première commande.
 2. Décision : **la skill `nyris-cli` n'est qu'un renvoi vers `nyris skills get nyris-cli`, guide embarqué dans le
-   binaire** — pourquoi : le guide suit la CLI installée (Orca). *Coût* : une commande de plus par session d'agent.
+   binaire, un fichier par plan servi par `--reference <skills|mcp|plugin>`, chargeur et test posés par J8a** —
+   pourquoi : le guide suit la CLI installée (Orca) ; chaque plan se livre seul (contrôle Q14). *Coût* : une commande de
+   plus par session d'agent, deux pour une commande de skills, MCP ou plugin.
 3. Décision : **un nom par objet (`workspace`, `term`), alias d'Orca (`worktree`, `terminal`), sélecteurs d'Orca avec
    `pr:` et `issue:` séparés ; `active` = `NYRIS_WORKSPACE_ID` puis dossier courant** — pourquoi : un mot de
    l'interface, la mémoire d'Orca gardée ; J6a pose la variable, J7 la retire des chats. *Coût* : deux noms pour une
    même commande dans l'aide.
-4. Décision : **`--json` global sans enveloppe, erreurs JSON sur stderr, codes 0, 1, 2, 3, 124** — pourquoi : sorties de
-   J2a à J5 inchangées ; 2 est pris par clap. *Coût* : scripts écrits pour Orca à adapter (`.result`, code 2).
-5. Décision : **commandes destructives : question sur un terminal, `--yes` exigé sinon (sortie 3)** — pourquoi : geste de
-   `claude plugin install -y` ; un agent doit l'écrire. *Coût* : un mot de plus dans les scripts ; `project rm` gagne
-   une question.
-6. Décision : **commandes d'interface relayées par le démon à l'app, sans voler le focus sans `--focus`** — pourquoi :
-   l'app ouvre ses vues par son code ; règle d'Orca. *Coût* : rien sans app ouverte (`app_unavailable`).
+4. Décision : **`--json` global sans enveloppe, champs seulement ajoutés ; erreurs JSON sur stderr (clap en texte) ;
+   codes 0, 1, 2, 3 (toute approbation), 124 (seulement `--timeout` d'un `wait`) ; délai interne 1 et
+   `daemon_timeout` ; `term wait --for exit` sort avec 0 et `exit_code`** — pourquoi : sorties de J2a à J5 inchangées ;
+   2 est pris par clap ; un code de l'enfant ne doit pas se confondre avec ceux de Nyris (contrôle Q13). *Coût* :
+   scripts écrits pour Orca à adapter (`.result`, code 2).
+5. Décision : **suppressions : question si un humain répond, `--yes` exigé sinon (sortie 3) ; installations de skills,
+   de plugins et de catalogues : `--approve <empreinte du plan>`, `--yes` n'y vaut jamais ; « un humain répond » =
+   stdin et stdout terminaux, sans `--json`, sans `CLAUDECODE` ni `CODEX_SANDBOX*`, sans agent actif dans le terminal**
+   — pourquoi : le oui est lié au contenu exact, comme `claude plugin install --accept-command` et `--approve` d'Orca ;
+   un PTY d'agent n'est pas un humain (contrôles Q4, Q5). *Coût* : deux appels pour un agent qui installe ; `project rm`
+   gagne une question.
+6. Décision : **commandes d'interface relayées par le démon à l'app, sans voler le focus sans `--focus` ; `--focus`
+   ignoré si l'utilisateur a tapé dans la dernière seconde ; jamais de premier plan, une demande d'attention ;
+   `AppCommandDone` accepté de la seule connexion visée** — pourquoi : l'app ouvre ses vues par son code ; règle d'Orca
+   et garde des cartes de J7 §5.9 ; la frappe de l'humain ne doit pas partir dans un autre terminal (contrôle Q6).
+   *Coût* : rien sans app ouverte (`app_unavailable`) ; un `--focus` parfois sans effet (`focused: false`).
 7. Décision : **`agent-context` tiré de l'arbre clap** — pourquoi : un seul endroit à tenir. *Coût* : les notes et
    exemples d'Orca n'y sont pas ; elles vivent dans le guide.
 8. Décision : **skills : copie canonique dans `~/.agents/skills`, liens vers les racines de Claude et de chaque compte,
-   plan à empreinte, mise à jour en place seulement d'une copie intacte, sauvegarde avant `--force`, rien d'Orca touché**
-   — pourquoi : modèle d'Orca, Codex lit la canonique ; J6 ne touche jamais à ce qu'Orca a posé. *Coût* : copies sous
+   plan à empreinte, mise à jour en place seulement d'une copie intacte, sauvegarde avant `--force`, rien d'Orca touché ;
+   remplacement en deux renommages avec reprise au démarrage, verrous par chemin, entrée-lien classée `autre`, racine-lien
+   résolue une fois, voisins `.orca-*` ignorés** — pourquoi : modèle d'Orca, Codex lit la canonique ; J6 ne touche
+   jamais à ce qu'Orca a posé ; `rename` ne remplace pas un dossier non vide (contrôle Q9). *Coût* : copies sous
    Windows ; un lien cassé si l'utilisateur déplace `~/.agents`.
 9. Décision : **racines de Claude et de Codex en J8, celles des 40 autres agents en J14** — pourquoi : agents du
    propriétaire. *Coût* : une skill d'un autre agent n'apparaît que si elle est dans `~/.agents/skills`.
 10. Décision : **MCP sans liste propre : la configuration de chaque agent est la source, Nyris l'écrit par le code de
-    l'agent (`claude mcp add-json` sur stdin, `config/batchWrite` de Codex), jamais `~/.claude.json` lui-même** —
-    pourquoi : marche pour un `claude` tapé à la main ; J6 décision 6. *Coût* : un processus d'agent par écriture ;
-    deux formats à lire.
+    l'agent (`claude mcp add-json` sur stdin ; `config/batchWrite` de Codex avec `keyPath: "mcp_servers.<nom>"`,
+    `mergeStrategy: "replace"`, `value: null` pour retirer, `reloadUserConfig: true`), jamais `~/.claude.json`
+    lui-même ; la couche projet de Codex reste en lecture seule** — pourquoi : marche pour un `claude` tapé à la main ;
+    J6 décision 6 ; `upsert` mélangerait deux transports et `keyPath: "mcp_servers"` en `replace` effacerait les autres
+    serveurs (contrôle Q10). *Coût* : un processus d'agent par écriture ; deux formats à lire.
 11. Décision : **aucun secret chez Nyris : références `${NOM}` (Claude) et `env_vars` / `bearer_token_env_var`
     (Codex), valeurs dans le profil du shell ; connexion OAuth dans un terminal, une par agent et par compte** —
     pourquoi : J6 décision 18, pas de coffre avant J14, pas de client HTTP. *Coût* : l'utilisateur pose ses variables
     lui-même ; plusieurs connexions au même serveur.
 12. Décision : **santé MCP à la demande seulement ; Codex par `mcpServerStatus/list`, stdio par le pair de J7a, HTTP de
-    Claude dans un terminal** — pourquoi : vérifier lance le serveur ; aucun client HTTP. *Coût* : pas d'état « en
-    panne » sans clic ; un serveur HTTP de Claude seul se vérifie hors de la page.
-13. Décision : **`.mcp.json` jamais écrit ; le choix par projet passe par `disabledMcpjsonServers` dans
-    `.claude/settings.local.json` de chaque espace, rejoué à la création, fichier exclu de git** — pourquoi : fichier de
-    l'équipe (Orca) ; le refus l'emporte chez Claude. *Coût* : un fichier local de plus par espace ; Codex non concerné.
+    Claude dans un terminal ; un serveur de `.mcp.json` vérifié seulement s'il est approuvé, ou si la confiance de J7
+    vaut pour l'empreinte recalculée dans l'espace vérifié** — pourquoi : vérifier lance le serveur ; aucun client
+    HTTP ; règle d'empreinte de J7 §5.15 (contrôle Q11). *Coût* : pas d'état « en panne » sans clic ; un serveur HTTP de
+    Claude seul se vérifie hors de la page.
+13. Décision : **`.mcp.json` jamais écrit ; le choix par projet n'écrit que `disabledMcpjsonServers`, jamais
+    `enabledMcpjsonServers`, une fois par projet dans `<checkout principal>/.claude/settings.local.json` (dans chaque
+    espace et rejoué sous Windows seulement) ; portée locale de Claude au checkout principal de même ; écriture refusée
+    si le fichier est suivi, si `.claude` ou le fichier est un lien, ou si le chemin sort du checkout ;
+    `/.claude/settings.local.json*` exclu de git, sauvegarde comprise** — pourquoi : un worktree utilise le fichier du
+    checkout principal (documentation « settings ») ; le refus l'emporte chez Claude, et Nyris n'approuve jamais un
+    programme venu d'un dépôt (contrôles Q1, Q2). *Coût* : un serveur coupé l'est dans tous les espaces du projet ;
+    Codex non concerné.
 14. Décision : **plugins aux profils `data` et `declarative` en J8 ; workers, événements, hooks, panneaux et cadres
     HTML en J12 ; profil `process` réservé** — pourquoi : pas de JS ni de vue web avant J12 ; les seuls plugins qu'Orca
     livre sont des thèmes. *Coût* : pas de panneau de plugin dans la barre de droite avant J12 (promis par J4 et J5 pour
@@ -895,7 +1152,7 @@ Chaque décision porte son coût si elle est fausse.
 15. Décision : **manifeste `nyris-plugin.json` calqué sur le format 2 d'Orca, validation stricte ; les plugins d'Orca
     ne sont pas lus** — pourquoi : leurs thèmes sont des jetons CSS ; un champ inconnu ne doit pas être ignoré. *Coût* :
     le catalogue d'Orca ne sert pas.
-16. Décision : **catalogues = dépôts git par la CLI `git`, mise à jour automatique sauf permissions augmentées, une
+16. Décision : **catalogues = dépôts git par la CLI `git`, mise à jour automatique sauf changement autre que `data` (décision 28), une
     version précédente gardée pour revenir** — pourquoi : forme d'Orca, sans client HTTP ni backend. *Coût* : un clone
     par plugin ; une seule version de retour.
 17. Décision : **thèmes livrés VS Code et GitHub convertis une fois au plan, sans convertisseur** — pourquoi : le
@@ -914,3 +1171,33 @@ Chaque décision porte son coût si elle est fausse.
     dictée, profils de réglages, redémarrage du pty-host, `nyris` dans le PATH en J14 ; `file open` et thèmes d'icônes en J9 ; `auth`,
     `artifacts`, `skills share`, relais MCP d'Orca, catalogues d'entreprise écartés — pourquoi : chacun dépend de son
     jalon, ou d'un backend que Nyris n'a pas (§8). *Coût* : ces lignes attendent.
+22. Décision : **code `daemon_access_denied` (sortie 1) quand le bac à sable de l'agent bloque le socket ; le guide dit
+    de relancer avec la permission élevée de l'agent, jamais d'ouvrir le socket dans la liste blanche** — pourquoi :
+    sans cela, un Codex en `workspace-write` échoue sans explication ; la barrière reste celle de l'agent (contrôle Q3).
+    *Coût* : une approbation de l'agent par commande `nyris` dans un bac à sable.
+23. Décision : **raccourcis de plugin limités à ses propres commandes, forme `Mod+…` traduite par OS ; refus d'un accord
+    pris sur l'un des trois OS, de `ctrl-<lettre>` sans Maj (Linux, Windows), de `ctrl-alt-…` (Windows), de `alt-…`
+    sans Cmd (macOS), des chiffres et de la ponctuation ; commandes contribuées sans action qui supprime ou lance du
+    code** — pourquoi : `cmd-X` devient `ctrl-shift-X` hors macOS, et l'AZERTY prend AltGr et Maj (contrôle Q7).
+    *Coût* : peu d'accords libres pour un plugin.
+24. Décision : **un seul appel `git` gardé pour toute source tierce : crochets coupés, protocoles `https` et `ssh`
+    seuls, `--` avant l'URL, LFS coupé, pas d'invite ; le `sha` d'un catalogue est récupéré directement et vérifié** —
+    pourquoi : aucun clone ne doit lancer de commande ; le `sha` est la seule ancre (contrôle Q8). *Coût* : pas de
+    source `git://` ni `http://` ; un dépôt qui exige LFS n'installe pas ses gros fichiers.
+25. Décision : **transports : SSE et WebSocket écrits pour Claude seul, « Codex : transport non géré » ; le lecteur
+    accepte `ws` et un `type` inconnu ; connecteurs claude.ai hors J8** — pourquoi : Codex n'a que stdio et HTTP
+    streamable, et « ajouter une fois » doit dire d'avance ce qui ne sera pas écrit (contrôle Q12). *Coût* : une ligne
+    à deux états dans la page.
+26. Décision : **`--local` écrit la copie canonique au checkout principal, exclue par `info/exclude` ; chaque espace du
+    projet reçoit un lien, exclu aussi, posé à sa création ; une skill d'équipe se commite à la main** — pourquoi : un
+    worktree de tâche disparaît et un agent commiterait la skill (contrôle Q15) ; Claude et Codex ne lisent les skills de
+    dépôt qu'en remontant depuis le dossier de l'agent, d'où le lien ; liens exclus par un bloc marqué de
+    `$GIT_COMMON_DIR/info/exclude`, jamais posés sur un fichier existant, retirés avant `git worktree remove`. *Coût* :
+    un lien par espace, rejoué à la création ; une skill locale n'est pas partagée par git.
+27. Décision : **éditeurs `nyris*` et `local` et ids `nyris-` réservés ; une clé déjà installée depuis une autre source
+    refusée (`plugin_conflict`)** — pourquoi : règle d'Orca pour ses éditeurs ; la clé tirée du propriétaire confond
+    deux hébergeurs. *Coût* : un plugin homonyme d'un autre hébergeur ne s'installe pas à côté.
+28. Décision : **mise à jour automatique d'un plugin bloquée dès que changent ses permissions, une skill contribuée, la
+    commande d'un serveur MCP proposé, ses commandes, ses raccourcis ou son dépôt** — pourquoi : un catalogue compromis
+    ne doit rien changer de ce qui pilote un agent sans question (contrôle Q4). *Coût* : plus de pastilles « Approbation
+    requise » que chez Orca.
