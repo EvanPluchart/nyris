@@ -1200,7 +1200,7 @@ fn mark_el(project: &v1::Project, light: bool) -> AnyElement {
 }
 
 /// Couleur d'une constante `#rrggbb` du code.
-fn hex(s: &str) -> Hsla {
+pub(super) fn hex(s: &str) -> Hsla {
     parse_hex(s).map_or(gpui::black(), |[r, g, b]| {
         gpui::rgb(u32::from_be_bytes([0, r, g, b])).into()
     })
@@ -2547,6 +2547,63 @@ mod tests {
         s.frame();
         assert!(s.cx.debug_bounds("pending-error-tip").is_some());
     }
+
+    /// Statuts de `settings.json` relus à l'ouverture du sélecteur : fichier réécrit après le
+    /// montage, le sélecteur montre les nouveaux libellés.
+    #[gpui::test]
+    fn picker_rereads_settings(cx: &mut TestAppContext) {
+        use gpui::EmptyView;
+        use gpui_kit::component::Root;
+
+        use crate::sidebar::statuses;
+
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| nyris_ui::init(cx, ThemeChoice::System, &dir.path().join("themes")));
+        let path = dir.path().join("settings.json");
+        let write = |label: &str| {
+            let statuses = serde_json::json!([{"id": "x", "label": label, "color": "#112233"}]);
+            let json = serde_json::json!({"workspaces": {"statuses": statuses}});
+            std::fs::write(&path, json.to_string()).unwrap();
+        };
+        write("Avant");
+        let model = cx.new(|_| ProjectsModel::new());
+        cx.update(|cx| {
+            cx.set_global(crate::settings::SettingsPath(path.clone()));
+            statuses::load(&model, cx);
+        });
+        let labels = |cx: &mut TestAppContext| -> Vec<String> {
+            model.read_with(cx, |m, _| {
+                m.state().statuses.into_iter().map(|s| s.label).collect()
+            })
+        };
+        assert_eq!(labels(cx), ["Avant"], "lu au montage");
+
+        write("Après");
+        let ws = fixture()
+            .workspaces
+            .into_iter()
+            .find(|w| w.id == "w2")
+            .unwrap();
+        let (_, vcx) =
+            cx.add_window_view(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        vcx.update(|window, cx| statuses::open(&model, &ws, window, cx));
+        vcx.simulate_accessibility_activation();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("sidebar-picker").is_some(),
+            "sélecteur ouvert"
+        );
+        let tree = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        assert!(
+            tree.contains("Après") && !tree.contains("Avant"),
+            "nouveaux libellés : {tree}"
+        );
+        assert_eq!(labels(cx), ["Après"]);
+    }
 }
 
 /// Renommer, masquer, retirer, sur un vrai démon, par la coquille.
@@ -2560,7 +2617,7 @@ mod daemon_tests {
     use super::*;
     use crate::commands::{
         HideProject, MoveToGroup, NewGroup, NewGroupFromProject, OpenPalette, RemoveFromGroup,
-        RemoveGroup, RemoveProject,
+        RemoveGroup, RemoveProject, SetWorkspaceStatus,
     };
     use crate::shell::Shell;
     use crate::sidebar::root_workspace;
@@ -3165,6 +3222,31 @@ mod daemon_tests {
         wait(&mut h, "sélecteur fermé, liste focalisée", |h| {
             h.cx.debug_bounds("sidebar-picker").is_none() && list_focused(h, &shell)
         });
+    }
+
+    /// « Changer le statut de l'espace… » sur la carte sélectionnée : « En revue » choisi dans le
+    /// sélecteur, relu du démon.
+    #[gpui::test]
+    fn status_picker_sets_status(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, _, root)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        h.cx.dispatch_action(SetWorkspaceStatus);
+        wait(&mut h, "sélecteur", |h| {
+            h.cx.debug_bounds("sidebar-picker").is_some()
+        });
+        h.cx.simulate_input("revue");
+        frame(h.cx);
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "statut posé", |h| {
+            ws(h, &shell, &root).is_some_and(|w| w.status == "in-review")
+        });
+        let conn = h.conn.clone();
+        let snap = h.block(async move { conn.project_list().await }).unwrap();
+        let stored = snap.workspaces.iter().find(|w| w.id == root).unwrap();
+        assert_eq!(stored.status, "in-review");
+        assert!(list_focused(&mut h, &shell), "focus rendu à la liste");
     }
 
     /// A sous B alors que B est sous A : refusé `invalid_parent`, dit en français.

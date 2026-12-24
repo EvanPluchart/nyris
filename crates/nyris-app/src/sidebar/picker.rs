@@ -11,14 +11,17 @@ use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex};
 
 use super::text_order::fold;
+use super::view::hex;
 
-/// Un choix : `id` rendu à `on_pick`, `label` montré et filtré, `detail` en gris, `checked` coché.
+/// Un choix : `id` rendu à `on_pick`, `label` montré et filtré, `detail` en gris, `checked` coché,
+/// `color` (`#rrggbb`) : une pastille devant le libellé.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PickItem {
     pub id: String,
     pub label: String,
     pub detail: String,
     pub checked: bool,
+    pub color: Option<String>,
 }
 
 /// Indices des choix dont le libellé contient `query`, casse et accents ignorés, dans leur ordre.
@@ -80,6 +83,11 @@ impl Render for Picker {
                         .flex_1()
                         .min_w_0()
                         .gap_3()
+                        .children(
+                            item.color
+                                .as_deref()
+                                .map(|c| div().text_xs().text_color(hex(c)).child("●")),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -137,6 +145,7 @@ mod tests {
                 label: l.to_string(),
                 detail: String::new(),
                 checked: false,
+                color: None,
             })
             .collect()
     }

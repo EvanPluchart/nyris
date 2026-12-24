@@ -19,6 +19,7 @@ use super::form::{self, Form, FormView};
 use super::menu::{self, confirm, request, terminals_closed};
 use super::picker::{PickItem, open_picker};
 use super::project_conn;
+use super::statuses;
 use super::text_order::compare_text;
 use crate::commands as cmd;
 use crate::menus::show_toast;
@@ -34,6 +35,7 @@ pub(crate) enum Item {
     NewGroupFromProject,
     RemoveFromGroup,
     RescanFolder,
+    Status,
 }
 
 impl Item {
@@ -46,6 +48,7 @@ impl Item {
             Item::NewGroupFromProject => "Nouveau groupe depuis le projet…",
             Item::RemoveFromGroup => "Sortir du groupe",
             Item::RescanFolder => "Réanalyser le dossier",
+            Item::Status => "Statut…",
         }
     }
 
@@ -59,6 +62,7 @@ impl Item {
             Item::NewGroupFromProject => Box::new(cmd::NewGroupFromProject),
             Item::RemoveFromGroup => Box::new(cmd::RemoveFromGroup),
             Item::RescanFolder => Box::new(cmd::RescanFolder),
+            Item::Status => Box::new(cmd::SetWorkspaceStatus),
         }
     }
 }
@@ -89,9 +93,9 @@ pub(crate) fn project_items(project: &v1::Project, _snap: &v1::ProjectSnapshot) 
     .collect()
 }
 
-/// Entrées ajoutées au menu d'un espace (aucune encore).
+/// Entrées ajoutées au menu d'un espace.
 pub(crate) fn workspace_items(_ws: &v1::Workspace, _snap: &v1::ProjectSnapshot) -> Vec<Item> {
-    Vec::new()
+    vec![Item::Status]
 }
 
 /// Noms des groupes de la racine à `group_id`, joints par « › » (« Work › Nested »).
@@ -153,6 +157,7 @@ pub(crate) fn move_targets(snap: &v1::ProjectSnapshot, moving: Moving) -> Vec<Pi
             label: group_path(snap, &g.id),
             detail: String::new(),
             checked: false,
+            color: None,
         })
         .collect();
     groups.sort_by(|a, b| compare_text(&a.label, &b.label).then_with(|| a.id.cmp(&b.id)));
@@ -161,6 +166,7 @@ pub(crate) fn move_targets(snap: &v1::ProjectSnapshot, moving: Moving) -> Vec<Pi
         label: "Racine".into(),
         detail: String::new(),
         checked: false,
+        color: None,
     };
     std::iter::once(root)
         .chain(groups)
@@ -217,6 +223,26 @@ pub(crate) fn actions(el: Div, cx: &mut Context<Shell>) -> Div {
         .on_action(cx.listener(|s, _: &cmd::RemoveFromGroup, w, cx| leave_group(s, w, cx)))
         .on_action(cx.listener(|s, _: &cmd::AddFolder, w, cx| folder::add_folder(s, w, cx)))
         .on_action(cx.listener(|s, _: &cmd::RescanFolder, w, cx| rescan_folder(s, w, cx)))
+        .on_action(cx.listener(|s, _: &cmd::SetWorkspaceStatus, w, cx| set_status(s, w, cx)))
+}
+
+/// « Changer le statut de l'espace… » : l'espace visé ; le sélecteur s'ouvre depuis la liste de
+/// la barre (ouverte), qui reprend le focus à sa fermeture.
+fn set_status(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
+    let Some(ws) = menu::space(shell, window, cx) else {
+        struct NoSpace;
+        let text = "Aucun espace visé";
+        return show_toast(Notification::warning(text).id::<NoSpace>(), cx);
+    };
+    if project_conn(shell, cx).is_none() {
+        return;
+    }
+    shell.sidebar_open = true;
+    cx.notify();
+    let list = shell.sidebar.read(cx).focus_handle().clone();
+    window.focus(&list, cx);
+    let model = shell.projects.clone();
+    statuses::open(&model, &ws, window, cx);
 }
 
 /// « Réanalyser le dossier » : le dossier du groupe sélectionné reparcouru, ses dépôts nouveaux

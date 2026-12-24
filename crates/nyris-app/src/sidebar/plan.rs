@@ -678,11 +678,11 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::sidebar::state::{GroupBy, ProjectOrder, SidebarDoc, SortBy};
+    use crate::sidebar::state::{GroupBy, ProjectOrder, SidebarDoc, SortBy, Status};
 
     /// Scénario → ligne `jump` attendue (le plan de la tâche 2 la donne ; un golden régénéré ne
     /// peut pas la changer en silence).
-    const SCENARIOS: [(&str, &str); 17] = [
+    const SCENARIOS: &[(&str, &str)] = &[
         (
             "group-by-project",
             "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
@@ -735,6 +735,10 @@ mod tests {
         (
             "name-order",
             "1=angstrom 2=ångström 3=Eclair 4=eclair 5=éclair 6=W2 7=w2 8=w10 9=zebra",
+        ),
+        (
+            "status-override",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=w2 6=w10 7=api 8=api-y 9=ext",
         ),
     ];
 
@@ -825,6 +829,16 @@ mod tests {
                 active = "angstrom";
                 main_terminals = 0;
             }
+            "status-override" => {
+                s.group_by = GroupBy::Status;
+                s.statuses = [("doing", "Doing"), ("done", "Done")]
+                    .map(|(id, label)| Status {
+                        id: id.into(),
+                        label: label.into(),
+                        color: "#8a9099".into(),
+                    })
+                    .into();
+            }
             _ => unreachable!("{name}"),
         }
         plan(&PlanInput {
@@ -886,6 +900,31 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// Statut retiré du réglage (`w2` en revue, `api-y` en cours) : l'espace va sous le premier ;
+    /// pas d'en-tête pour le statut disparu.
+    #[test]
+    fn removed_status_counts_as_first() {
+        let p = scenario("status-override");
+        let doing = under(&p, "status:doing");
+        assert!(doing.iter().any(|w| w == "w2"), "{doing:?}");
+        assert!(doing.iter().any(|w| w == "api-y"), "{doing:?}");
+        let headers: Vec<String> = p
+            .rows
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Row::Header {
+                        kind: HeaderKind::Status,
+                        ..
+                    }
+                )
+            })
+            .map(|r| r.key())
+            .collect();
+        assert_eq!(headers, ["status:doing", "status:done"]);
+    }
+
     /// Faits du plan que la ligne `jump` ne couvre pas.
     #[test]
     fn golden_facts() {
@@ -908,6 +947,8 @@ mod tests {
         has("no-projects", "EMPTY no-projects");
         has("all-hidden", "HIDDEN 1");
         has("all-hidden", "EMPTY all-hidden");
+        has("status-override", r#"HEADER status:doing "Doing" 12"#);
+        has("status-override", r#"HEADER status:done "Done" 0"#);
 
         let status = scenario("group-by-status");
         assert_eq!(under(&status, "status:in-progress"), ["api-y"]);

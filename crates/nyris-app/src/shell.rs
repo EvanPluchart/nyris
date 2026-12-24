@@ -207,6 +207,7 @@ impl Shell {
         let floating = cx.new(Floating::new);
         let projects = cx.new(|_| ProjectsModel::new());
         crate::sidebar::model::set_current(&projects, cx);
+        crate::sidebar::statuses::load(&projects, cx);
         // Dernier panneau du flottant fermé : il se cache.
         let emptied = cx.subscribe_in(
             &floating.read(cx).workspace.clone(),
