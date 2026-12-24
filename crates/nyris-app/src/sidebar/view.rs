@@ -95,8 +95,8 @@ pub struct SidebarView {
     /// Bouton ⋯, qui reprend le focus quand le popover se ferme au clavier.
     options_button: FocusHandle,
     /// Marque de chaque projet (`icon::marks`), relue quand le modèle change.
-    // ponytail: images redécodées à chaque instantané nouveau ; cache par `(id, icon_json)` si
-    // des projets à image se comptent par dizaines.
+    // ponytail: images redécodées (base64, en-tête) à chaque notification du modèle ; cache par
+    // `(id, icon_json)` si des projets à image se comptent par dizaines.
     marks: HashMap<String, Mark>,
     _observe: Subscription,
 }
@@ -1337,6 +1337,8 @@ fn mark_el(project: &v1::Project, p: &Paint) -> AnyElement {
             return div()
                 .w(px(16.))
                 .flex_shrink_0()
+                // Texte long tapé dans « Emoji » : coupé à la marque.
+                .overflow_hidden()
                 .text_sm()
                 .child(emoji.clone())
                 .into_any_element();

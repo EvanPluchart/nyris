@@ -6,8 +6,10 @@
 //! `src/shared/repository/appearance/repo-monogram.ts` (`suggestRepoMonogram`) ; formes d'`icon_json`
 //! et plafond de 256 Kio de `src/shared/repository/appearance/repo-icon.ts` ; noms du jeu d'icônes de
 //! `src/renderer/src/components/repo/repo-icon.tsx` ; détection de
-//! `src/main/repository-icons/repo-icon-file-detection.ts`, `repo-icon-href-candidates.ts` et
-//! `repo-icon-source-href.ts`. Valeurs et règles seulement, code écrit pour Nyris.
+//! `src/main/repository-icons/repo-icon-file-detection.ts`,
+//! `src/main/repository-icons/repo-icon-source-href.ts` et
+//! `src/main/repository-icons/repo-icon-href-candidates.ts`. Valeurs et règles seulement, code écrit
+//! pour Nyris.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -261,6 +263,7 @@ const MAX_IMAGE: usize = 256 * 1024;
 const TOO_BIG: &str = "Image trop lourde (256 Kio au plus)";
 const BAD_FORMAT: &str = "Format non pris en charge (PNG ou WebP)";
 const UNREADABLE: &str = "Image illisible";
+const NOT_FILE: &str = "Pas un fichier ordinaire";
 /// Plus grand côté accepté. La marque fait 16 px, et GPUI décode l'image entière : un petit fichier
 /// qui annonce des dimensions énormes, ou beaucoup d'images animées, serait une bombe de
 /// décompression.
@@ -316,15 +319,17 @@ fn png_size(b: &[u8]) -> Result<(u32, u32), &'static str> {
     Ok((w, h))
 }
 
-/// Taille d'un WebP (bloc `VP8X`, `VP8L` ou `VP8 `, le premier trouvé) ; animé (drapeau de `VP8X`,
-/// bloc `ANIM` ou `ANMF`) : refusé.
+/// Taille d'un WebP (blocs `VP8X`, `VP8L` et `VP8 `, qui doivent s'accorder) ; animé (drapeau de
+/// `VP8X`, bloc `ANIM` ou `ANMF`) ou bloc plus long que le fichier : refusé.
 fn webp_size(b: &[u8]) -> Result<(u32, u32), &'static str> {
     let u24 = |d: &[u8]| u32::from_le_bytes([d[0], d[1], d[2], 0]);
     let u14 = |d: &[u8]| u32::from(u16::from_le_bytes([d[0], d[1]]) & 0x3fff);
     let mut size = None;
     let mut at = 12usize;
     while let (Some(kind), Some(len)) = (b.get(at..at + 4), u32_le(b, at + 4)) {
-        let data = b.get(at + 8..).unwrap_or_default();
+        // Le bloc tel qu'annoncé, ce que lira le décodeur ; plus long que le fichier : refusé.
+        let len = len as usize;
+        let data = b.get(at + 8..at + 8 + len).ok_or(UNREADABLE)?;
         let found = match kind {
             b"ANIM" | b"ANMF" => return Err(ANIMATED),
             b"VP8X" if data.first().is_some_and(|flags| flags & 0x02 != 0) => {
@@ -341,9 +346,14 @@ fn webp_size(b: &[u8]) -> Result<(u32, u32), &'static str> {
                 .map(|d| (u14(&d[6..]), u14(&d[8..]))),
             _ => None,
         };
-        size = size.or(found);
+        // Le décodeur alloue d'après le bloc d'image, pas d'après le canevas : chaque taille compte,
+        // et toutes doivent s'accorder.
+        match (size, found) {
+            (Some(a), Some(b)) if a != b => return Err(UNREADABLE),
+            (None, Some(_)) => size = found,
+            _ => {}
+        }
         // Bloc complété à un nombre pair d'octets.
-        let len = len as usize;
         at = at
             .saturating_add(8)
             .saturating_add(len)
@@ -374,6 +384,10 @@ pub(crate) fn image_icon(bytes: &[u8]) -> Result<String, &'static str> {
 /// Le fichier `path`, taille vérifiée avant de lire, lecture bornée à `MAX_IMAGE + 1` octets
 /// (le fichier peut grossir entre-temps).
 fn read_capped(path: &Path) -> Result<Vec<u8>, &'static str> {
+    // Avant d'ouvrir : une FIFO bloquerait `open`.
+    if !std::fs::metadata(path).map_err(|_| UNREADABLE)?.is_file() {
+        return Err(NOT_FILE);
+    }
     let file = File::open(path).map_err(|_| UNREADABLE)?;
     if file.metadata().map_err(|_| UNREADABLE)?.len() > MAX_IMAGE as u64 {
         return Err(TOO_BIG);
@@ -407,14 +421,23 @@ const DETECTED: [&str; 9] = [
 const PAGES: [&str; 2] = ["index.html", "public/index.html"];
 
 /// Icône trouvée dans le dossier `root` : un fichier de `DETECTED`, sinon le `href` d'icône d'une
-/// page de `PAGES`. Seuls comptent un fichier ordinaire, sous `root` une fois les liens résolus,
-/// et une image valide (comme `image_icon`).
+/// page de `PAGES`. Seuls comptent un fichier ordinaire sous `root`, atteint sans aucun lien
+/// symbolique, et une image valide (comme `image_icon`).
 // ponytail: dans l'app, sur un dossier local ; J11 (hôtes distants) la passe au démon.
 pub(crate) fn detect(root: &Path) -> Option<String> {
     let root = root.canonicalize().ok()?;
+    // Aucun lien suivi, même vers le dépôt : chaque composant vu sans le résoudre (pas d'accès hors
+    // du dossier, réseau compris), puis le fichier ordinaire au bout.
     let inside = |rel: &str| -> Option<PathBuf> {
-        let path = root.join(rel).canonicalize().ok()?;
-        (path.starts_with(&root) && path.is_file()).then_some(path)
+        let mut path = root.clone();
+        for part in rel.split('/') {
+            path.push(part);
+            if path.symlink_metadata().ok()?.file_type().is_symlink() {
+                return None;
+            }
+        }
+        let canonical = path.canonicalize().ok()?;
+        (canonical.starts_with(&root) && path.symlink_metadata().ok()?.is_file()).then_some(path)
     };
     let image = |rel: &str| encode(&read_capped(&inside(rel)?).ok()?, "file").ok();
     DETECTED.iter().find_map(|rel| image(rel)).or_else(|| {
@@ -428,7 +451,8 @@ pub(crate) fn detect(root: &Path) -> Option<String> {
     })
 }
 
-/// `href` du premier `<link>` dont le `rel` dit `icon`.
+/// `href` du premier `<link>` dont le `rel` porte le mot `icon` (`icon`, `shortcut icon`, comme Orca ;
+/// pas `apple-touch-icon`).
 fn icon_href(html: &str) -> Option<String> {
     // Minuscules ASCII : mêmes positions que `html`.
     let lower = html.to_ascii_lowercase();
@@ -437,7 +461,8 @@ fn icon_href(html: &str) -> Option<String> {
         let start = at + i;
         let end = lower[start..].find('>').map_or(lower.len(), |e| start + e);
         let tag = &lower[start..end];
-        if attr(tag, tag, "rel").is_some_and(|rel| rel.contains("icon"))
+        if attr(tag, tag, "rel")
+            .is_some_and(|rel| rel.split_ascii_whitespace().any(|w| w == "icon"))
             && let Some(href) = attr(tag, &html[start..end], "href")
         {
             return Some(href.to_owned());
@@ -1046,7 +1071,9 @@ pub(crate) mod tests {
         apng.extend_from_slice(&PNG[33..]);
         assert_eq!(image_icon(&apng), Err("Image animée non prise en charge"));
 
-        let huge_webp = webp(&[(b"VP8X", &vp8x(0, 2000, 1)), (b"VP8L", &VP8L)]);
+        let mut wide = vec![0x2f];
+        wide.extend_from_slice(&1999u32.to_le_bytes());
+        let huge_webp = webp(&[(b"VP8X", &vp8x(0, 2000, 1)), (b"VP8L", &wide)]);
         assert_eq!(image_icon(&huge_webp), too_wide);
         let mut lossy = [0u8; 10];
         lossy[3..6].copy_from_slice(&[0x9d, 0x01, 0x2a]);
@@ -1082,6 +1109,57 @@ pub(crate) mod tests {
             (letters(&m, "huge"), letters(&m, "apng")),
             ("HU".into(), "AP".into())
         );
+    }
+
+    /// Chaque taille d'un WebP compte (le décodeur lit celle du bloc d'image, pas celle du canevas) :
+    /// deux tailles différentes, ou un bloc qui dépasse le fichier, sont refusés.
+    #[test]
+    fn webp_sizes_must_agree() {
+        let unreadable = Err("Image illisible");
+        let mut lossy = [0u8; 10];
+        lossy[3..6].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        lossy[6..8].copy_from_slice(&16383u16.to_le_bytes());
+        lossy[8..10].copy_from_slice(&16383u16.to_le_bytes());
+        let lossy = webp(&[(b"VP8X", &vp8x(0, 1, 1)), (b"VP8 ", &lossy)]);
+        assert_eq!(image_icon(&lossy), unreadable);
+        // VP8L de 1024 × 1024 (largeur et hauteur moins un sur 14 bits).
+        let v: u32 = 1023 | (1023 << 14);
+        let mut large = vec![0x2f];
+        large.extend_from_slice(&v.to_le_bytes());
+        let lossless = webp(&[(b"VP8X", &vp8x(0, 1, 1)), (b"VP8L", &large)]);
+        assert_eq!(image_icon(&lossless), unreadable);
+        let same = webp(&[(b"VP8X", &vp8x(0, 1024, 1024)), (b"VP8L", &large)]);
+        assert!(image_icon(&same).is_ok(), "canevas et image d'accord");
+        // Bloc annoncé plus long que le fichier.
+        let mut short = webp(&[(b"VP8L", &VP8L)]);
+        short[16..20].copy_from_slice(&100u32.to_le_bytes());
+        assert_eq!(image_icon(&short), unreadable);
+        // Taille lue dans le bloc seulement, pas dans les octets qui le suivent.
+        let cut = webp(&[(b"VP8L", &[0x2f, 0]), (b"XXXX", &[0, 0, 0])]);
+        assert_eq!(image_icon(&cut), unreadable);
+    }
+
+    /// « Choisir une image… » sur autre chose qu'un fichier : refusé sans l'ouvrir (une FIFO
+    /// bloquerait la lecture).
+    #[test]
+    fn read_image_refuses_non_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_image(dir.path()), Err("Pas un fichier ordinaire"));
+        assert_eq!(
+            read_image(&dir.path().join("absent.png")),
+            Err("Image illisible")
+        );
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("fifo.png");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if made.is_ok_and(|s| s.success()) {
+                assert_eq!(read_image(&fifo), Err("Pas un fichier ordinaire"));
+            }
+        }
+        let png = dir.path().join("i.png");
+        std::fs::write(&png, PNG).unwrap();
+        assert!(read_image(&png).is_ok());
     }
 
     fn write(root: &Path, rel: &str, bytes: &[u8]) {
@@ -1163,6 +1241,14 @@ pub(crate) mod tests {
             br#"<link rel="icon" href="favicon.png">"#,
         );
         assert_eq!(detect(&root), None);
+        // Lien qui reste dans le dépôt : refusé aussi, aucun lien n'est suivi.
+        std::fs::remove_file(root.join("favicon.png")).unwrap();
+        write(&root, "real/favicon.png", &PNG);
+        std::os::unix::fs::symlink(root.join("real"), root.join("public")).unwrap();
+        assert_eq!(detect(&root), None);
+        std::fs::remove_file(root.join("index.html")).unwrap();
+        write(&root, "favicon.png", &PNG);
+        assert!(detect(&root).is_some(), "fichier ordinaire");
     }
 
     /// Emoji et lettres tapés ; seuls l'icône et la couleur changées sont envoyées.

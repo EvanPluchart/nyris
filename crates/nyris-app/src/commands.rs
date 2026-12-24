@@ -641,7 +641,7 @@ mod tests {
         // dossier… », « Réanalyser le dossier », « Changer le statut de l'espace… », « Détails de
         // l'espace… », « Définir le parent de l'espace… », « Retirer l'espace de son parent »,
         // « Afficher les worktrees masqués… », « Afficher ou masquer les worktrees externes du
-        // projet » et « Mettre l'espace en veille… » (J3d).
+        // projet », « Mettre l'espace en veille… » et « Changer l'icône du projet… » (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
         assert_eq!(projets, 45);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
