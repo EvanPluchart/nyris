@@ -342,36 +342,37 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
   `crates/nyris-app/src/sidebar/delete.rs`, d'après
   `src/renderer/src/components/sidebar/workspace-actions/deletion/delete-worktree-flow.ts` ; valeurs et
   règles seulement, code écrit pour Nyris.
-- Organisation (J3d), sous `crates/nyris-daemon/src/projects/` (même commit) :
-  - parcours de dossier (dossiers écartés, dossiers cachés, profondeur, `.gitignore` seulement, enfant de
-    la racine gardé même ignoré, dépôt relevé sans y descendre, limite de 100), dans `scan.rs`, d'après
-    `src/main/project-groups/nested-repo-scan-rules.ts` et
-    `src/main/project-groups/nested-repo-discovery.ts` ; groupe de la racine repris par sa clé de chemin
-    quelle que soit son origine, dans `scan.rs`, d'après
-    `src/main/project-groups/folder-scan-group-reuse.ts` ; valeurs et règles seulement, code écrit pour
-    Nyris.
-- Lignée des espaces (J3d), dans `crates/nyris-app/src/sidebar/lineage.rs` (même commit) : lien valide
-  seulement si les instances correspondent, espace pris dans une boucle laissé racine, d'après
-  `src/shared/worktree/lineage/resolved-worktree-lineage.ts` ; retrait de 18 px par niveau
-  (`SIDEBAR_TREE_INDENT`) de `src/renderer/src/components/sidebar/worktree-list/rows/indentation.ts` ;
-  valeurs et règles seulement, code écrit pour Nyris.
-- Icônes des projets (J3d), dans `crates/nyris-app/src/sidebar/icon.rs` (même commit) : monogramme (mots,
-  mots vides, ordre des candidates, écritures non latines sur une lettre), d'après
-  `src/shared/repository/appearance/repo-monogram.ts` ; formes d'`icon_json` et plafond de 256 Kio, d'après
-  `src/shared/repository/appearance/repo-icon.ts` ; noms du jeu d'icônes, d'après
-  `src/renderer/src/components/repo/repo-icon.tsx` ; détection locale (fichiers essayés, `href` d'icône,
-  chemins candidats, 256 Kio par page lue), d'après `src/main/repository-icons/repo-icon-file-detection.ts`,
-  `src/main/repository-icons/repo-icon-source-href.ts` et
-  `src/main/repository-icons/repo-icon-href-candidates.ts` ; valeurs et règles seulement, code écrit pour
-  Nyris.
-- Glisser-déposer et Alt-↑/↓ (J3d), dans `crates/nyris-app/src/sidebar/drag.rs` (même commit) : rangs
-  espacés de 1000, milieu entre deux voisins rangés, sinon tous les frères réécrits, d'après
-  `src/renderer/src/components/sidebar/worktree-list/drag/worktree-manual-order-ranks.ts` ; tri passé en
-  manuel et « Revenir à » pendant 8 s, d'après
-  `src/renderer/src/components/sidebar/worktree-list/listing/manual-sort-switch-toast.ts` ; valeurs et
-  règles seulement, code écrit pour Nyris. La règle des frères est propre à Nyris : tous ceux de
-  l'instantané, lignes filtrées et repliées comprises, dans leur ordre connu, où seule la ligne glissée
-  change de place.
+- Organisation de la barre (J3d), même commit ; valeurs et règles seulement, code écrit pour Nyris :
+  - `src/main/project-groups/nested-repo-scan-rules.ts` : dossiers écartés, dossiers cachés, profondeur,
+    `.gitignore` seulement, enfant de la racine gardé même ignoré, dans `crates/nyris-daemon/src/projects/scan.rs` ;
+  - `src/main/project-groups/nested-repo-discovery.ts` : dépôt relevé sans y descendre, limite de 100, dans
+    `crates/nyris-daemon/src/projects/scan.rs` ;
+  - `src/main/project-groups/folder-scan-group-reuse.ts` : groupe de la racine repris par sa clé de chemin quelle
+    que soit son origine, dans `crates/nyris-daemon/src/projects/scan.rs` ;
+  - `src/shared/worktree/lineage/resolved-worktree-lineage.ts` : lien valide seulement si les instances
+    correspondent, espace pris dans une boucle laissé racine, dans `crates/nyris-app/src/sidebar/lineage.rs` ;
+  - `src/renderer/src/components/sidebar/worktree-list/rows/indentation.ts` : retrait de 18 px par niveau
+    (`SIDEBAR_TREE_INDENT`), dans `crates/nyris-app/src/sidebar/view.rs` ;
+  - `src/shared/repository/appearance/repo-monogram.ts` : monogramme (mots, mots vides, ordre des candidates,
+    écritures non latines sur une lettre), dans `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/shared/repository/appearance/repo-icon.ts` : formes d'`icon_json` et plafond de 256 Kio, dans
+    `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/renderer/src/components/repo/repo-icon.tsx` : noms du jeu d'icônes, dans
+    `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/main/repository-icons/repo-icon-file-detection.ts` : fichiers essayés par la détection locale, dans
+    `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/main/repository-icons/repo-icon-source-href.ts` : `href` d'icône lu dans une page, 256 Kio par page,
+    dans `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/main/repository-icons/repo-icon-href-candidates.ts` : chemins candidats d'un `href`, dans
+    `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/renderer/src/components/sidebar/worktree-list/drag/worktree-manual-order-ranks.ts` : rangs espacés de
+    1000, milieu entre deux voisins rangés, sinon tous les frères réécrits, ordre visible fusionné dans l'ordre
+    connu, dans `crates/nyris-app/src/sidebar/drag.rs` ;
+  - `src/renderer/src/components/sidebar/worktree-list/listing/manual-sort-switch-toast.ts` : tri passé en
+    manuel et « Revenir à » pendant 8 s, dans `crates/nyris-app/src/sidebar/drag.rs`.
+
+  La règle des frères du glisser-déposer est propre à Nyris : tous ceux de l'instantané, lignes filtrées et
+  repliées comprises, dans leur ordre connu, où seule la ligne glissée change de place.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

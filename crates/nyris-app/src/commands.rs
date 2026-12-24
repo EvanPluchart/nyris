@@ -615,6 +615,41 @@ fn organisation_commands() -> Vec<CommandInfo> {
     ]
 }
 
+/// Clavier de la liste de la barre (`sidebar::`, contexte `Sidebar`) : rangé dans l'éditeur des
+/// raccourcis, jamais dans la palette (une ligne de liste n'a de sens que la liste focalisée).
+pub fn sidebar_commands() -> Vec<CommandInfo> {
+    use crate::sidebar::nav::{
+        CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, MoveDown, MoveUp, OpenMenu,
+        SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev,
+        ToggleCollapse,
+    };
+    let command = |action: Box<dyn Action>, label| CommandInfo {
+        action,
+        label,
+        category: "Barre de gauche",
+        keywords: &[],
+    };
+    vec![
+        command(Box::new(SelectPrev), "Ligne précédente"),
+        command(Box::new(SelectNext), "Ligne suivante"),
+        command(Box::new(SelectFirst), "Première ligne"),
+        command(Box::new(SelectLast), "Dernière ligne"),
+        command(Box::new(SelectPageUp), "Page précédente"),
+        command(Box::new(SelectPageDown), "Page suivante"),
+        command(Box::new(Confirm), "Ouvrir la ligne"),
+        command(Box::new(CollapseOrParent), "Replier ou aller au parent"),
+        command(
+            Box::new(ExpandOrChild),
+            "Déplier ou aller au premier enfant",
+        ),
+        command(Box::new(ToggleCollapse), "Replier ou déplier"),
+        command(Box::new(OpenMenu), "Menu de la ligne"),
+        command(Box::new(DeleteSelected), "Supprimer l'espace sélectionné"),
+        command(Box::new(MoveUp), "Monter l'élément"),
+        command(Box::new(MoveDown), "Descendre l'élément"),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
