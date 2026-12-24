@@ -29,12 +29,17 @@ auto-rename-branch-from-work-settings.ts`, `src/shared/notifications/notificatio
 `src/shared/keybindings/definitions-core-{1,2}.ts`, `docs/site/content/docs/review/attribution.mdx`. gpui 0.3.0
 (Apache-2.0) lu pour `show_system_notification` (`gpui_platform_macos/src/system_notifications.rs`) ; gpui-component
 1.0.0 pour `chart::BarChart`. CLI installées consultées par leur seul `--help` (`claude`, `claude auth`, `claude agents`,
-`codex`, `codex resume`, `codex exec`, `codex login`) ; aucune commande réseau, aucune lecture d'identifiants ni de
+`codex`, `codex resume`, `codex exec`, `codex login`, `omp`) ; aucune commande réseau, aucune lecture d'identifiants ni de
 données d'usage. Formats des hooks, du `statusLine` et du serveur d'app de Codex lus dans la documentation publique
 (code.claude.com/docs : hooks, statusline, settings, permissions ; github.com/openai/codex : `codex-rs/hooks/src/
 schema.rs`, `app-server-protocol/…/v2/account.rs`, `HookMetadata.ts`, `tui/src/hooks_rpc.rs`). T3Code n'est pas dans
 `.refs/` : ses lignes sont conçues depuis le backlog seul, sans comportement inventé. Aucun code GPL lu (crates
 `terminal`, `terminal_view`, `settings`, `workspace`, `pane`, `git`, `git_ui` et crates d'agent de Zed, Kitty, Ghostty).
+
+**Révision.** Spec revue après le contrôle de constructibilité du 2026-12-24 (`.superpowers/sdd/j6-spec-builder-check.md`)
+: ses réponses sont adoptées et écrites ici comme décisions (démon partagé de Codex, fin de session, commande de hook
+figée, `statusLine` autonome, approbations de Codex, contrefaçon d'OSC, écriture des réglages, ordre et livraison), et
+ses erreurs factuelles sont corrigées.
 
 **Mode de décision.** Le propriétaire est absent et a délégué toutes les décisions de J6. Elles sont tranchées depuis
 ses habitudes et en choisissant entre Orca, T3Code, Claude Code et Codex. Ses habitudes : Orca tous les jours, un
@@ -69,7 +74,7 @@ propriétaire n'apparaît ici.
 2. un **état par terminal** (`idle`, `working`, `blocked`, `done`, `error`) tiré, par ordre de priorité, des hooks,
    du protocole OSC 7501, du titre et du processus au premier plan ;
 3. les **intégrations** Claude Code et Codex (hooks globaux, à interrupteur, coexistant avec ceux d'Orca) et omp
-   (extension), qui donnent l'identifiant de session ;
+   (`--session-id` au lancement), qui donnent l'identifiant de session ;
 4. la **reprise** : sessions gardées par le démon, agents relancés au redémarrage, badge « relancé » ;
 5. le **lancement** : ⌘⌥T, dialogue « Nouvel agent », agent et invite dans « Nouvel espace », commandes rapides
    d'invite, agent dans `issueCommand`, `wait-for-setup` ;
@@ -146,15 +151,16 @@ propriétaire n'apparaît ici.
 - **Pas de serveur HTTP, pas de client HTTP** (J5 §3). Les hooks passent par la socket locale du démon via la CLI ;
   les limites passent par `statusLine` (local) et par `codex app-server` (la CLI de Codex fait l'appel réseau).
 - **Dépendances.** Aucun crate nouveau. On active ou on importe ce qui est déjà dans l'arbre : `objc2-app-kit`
-  (badge du Dock, déjà tiré par `gpui_platform_macos`), `chart` de gpui-component (statistiques), `uuid` (déjà là,
-  identifiants de session de Claude), `sha2` (déjà là, empreintes de lignes).
+  (badge du Dock, déjà tiré par `gpui_platform_macos`), `chart` de gpui-component (statistiques), `uuid` (déjà là ;
+  J6a active sa fonction `v4`, le workspace n'activant que `v7`, §5.6), `sha2` (déjà là, empreintes de lignes),
+  `serde_json` avec `preserve_order` dans le crate qui fusionne les réglages des agents (§5.5).
 - **Notifications système.** `cx.show_system_notification` (gpui 0.3.0) passe par `UNUserNotificationCenter`, qui
   abandonne hors d'un paquet `.app` ; gpui ne fait alors rien et l'écrit au journal (`system_notifications.rs`).
   Nyris tourne aujourd'hui en binaire nu (aucun paquet avant J14). Voir §5.8.
 - **Licences.** Les valeurs et règles d'Orca sont créditées dans `THIRD_PARTY_NOTICES.md` : catalogue, événements de
   hooks, correspondances d'états, arguments de reprise, budgets de génération (200 000 octets de diff), réglages par
-  défaut des notifications, arguments de `caffeinate`, règle de renommage de branche. Le texte de l'extension omp est
-  écrit pour Nyris d'après le gestionnaire d'Orca. Les CLI d'agents ne sont jamais embarquées (recherche de pile, «
+  défaut des notifications, arguments de `caffeinate`, règle de renommage de branche. Le gabarit de la fonction `codex`
+  et la règle de déplacement des approbations de Codex sont repris d'Orca. Les CLI d'agents ne sont jamais embarquées (recherche de pile, «
   never bundle ») : Nyris lance ce que l'utilisateur a installé.
 - **Machine du propriétaire.** macOS 27, AZERTY. Le scan des statistiques tourne en file `background` (J5a), à faible
   priorité ; au plus un `codex app-server` vivant pour les limites.
@@ -217,7 +223,7 @@ règle de l'architecture §18 (« les cases `[undocumented]` sont faites ») est
   L'architecture §14 disait `waiting` : c'est `blocked{question}`.
 - **A besoin de vous** : `blocked`, ou `done` non vu. **Relancé** : terminal dont l'agent a été repris par Nyris
   après un redémarrage, jusqu'à ce que l'utilisateur le regarde.
-- **Intégration** : ce que Nyris pose dans la configuration d'un agent (hooks, `statusLine`, extension).
+- **Intégration** : ce que Nyris pose dans la configuration d'un agent (hooks, `statusLine`, fonction `codex` du shell).
 
 ### 5.2 Catalogue, détection, surcharges
 
@@ -244,7 +250,7 @@ règle de l'architecture §18 (« les cases `[undocumented]` sont faites ») est
 
 - **Environnement de chaque terminal** (chemin `command` de `terminals/mod.rs` et `restore.rs`, pas seulement les
   scripts de `runner.rs`) :
-  - `NYRIS_TERMINAL_ID` : identifiant du terminal (stable à travers un redémarrage, J2) ;
+  - `NYRIS_TERMINAL_ID` : identifiant du terminal (UUID, stable à travers un redémarrage, J2) ;
   - `NYRIS_AGENT_TOKEN` : 128 bits aléatoires, renouvelés à chaque lancement du shell du terminal ;
   - `NYRIS_HOOK` : chemin absolu du binaire `nyris` livré avec le démon ;
   - `NYRIS_WORKSPACE_ID` comme les scripts.
@@ -254,26 +260,46 @@ règle de l'architecture §18 (« les cases `[undocumented]` sont faites ») est
   événements au mauvais terminal ; le démon garde l'empreinte SHA-256 du jeton par terminal (`terminals.agent_token_hash`,
   migration `0011`) et rejette tout événement dont le jeton n'est pas celui du shell vivant. L'empreinte en base fait
   survivre l'acceptation à un redémarrage du démon seul (le pty-host et les agents vivent, J2), dossier d'attente compris.
+- **Enfants du démon.** Décision : **le démon retire toutes les variables `NYRIS_*` de l'environnement de chaque
+  processus qu'il lance hors d'un terminal** (exécuteur de génération, `codex app-server`, scripts de J5) — pourquoi :
+  un démon lancé depuis un terminal Nyris (développement) les transmettrait, et les hooks de ces enfants parleraient
+  au nom de ce terminal.
 - **`nyris hook <agent> [statusline]`** (sous-commande cachée de la CLI) :
-  1. sort aussitôt avec 0 si `NYRIS_TERMINAL_ID` est vide (agent lancé hors de Nyris) ;
-  2. lit l'événement JSON sur stdin (8 Mio au plus) et le **réduit** : nom de l'événement, `session_id`,
-     `transcript_path`, `cwd`, `permission_mode`, `effort.level`, `model`, `source`, `notification_type`, `message`
-     (512 caractères), `session_title`, `tool_name`, l'empreinte des 200 premiers caractères de l'invite (livraison,
-     §5.13), le titre tiré de l'invite (48 caractères, §5.6), et pour un outil d'écriture les empreintes des lignes
-     ajoutées (§5.14). Ni l'invite, ni le code ne quittent le processus du hook ;
-  3. ajoute `stamp_ms` (horloge au lancement du hook), `CLAUDE_CONFIG_DIR` ou `CODEX_HOME` s'ils sont posés ;
-  4. envoie `AgentHookEvent` par la socket avec le jeton local de la CLI (jamais en argument), délai 300 ms ;
-  5. sinon ajoute la ligne à `$NYRIS_HOME/agents/spool/<terminal>.jsonl` (0600, 1 Mio au plus par terminal), que le
-     démon vide à son démarrage ;
-  6. sort toujours avec 0 et n'écrit rien sur stdout (une sortie de hook peut être lue par l'agent comme une
+  1. lit ses arguments sans jamais échouer : un argument inconnu est ignoré (un `nyris` plus ancien ou plus récent que
+     l'entrée posée ne doit jamais sortir avec 2, §5.5) ;
+  2. sort aussitôt avec 0 si `NYRIS_TERMINAL_ID` est vide ou n'est pas un UUID (agent lancé hors de Nyris) ;
+  3. lit l'événement JSON sur stdin (8 Mio au plus) et le **réduit** : nom de l'événement, `session_id`,
+     `transcript_path`, `cwd`, `permission_mode`, `model`, `source`, `reason`, `notification_type`, `message` (512
+     caractères), `session_title`, `tool_name`, `agent_id`, l'empreinte de l'invite **entière** normalisée (CRLF → LF,
+     espaces de fin de ligne retirés ; livraison, §5.13), le titre tiré de l'invite (48 caractères, §5.6), et pour un
+     outil d'écriture les empreintes des lignes ajoutées (§5.14). `effort.level` n'est gardé que pour l'affichage :
+     il n'existe que sur les événements d'outil et peut être celui d'une skill, d'un agent secondaire ou
+     d'`ultrathink` (§5.7). Ni l'invite, ni le code ne quittent le processus du hook ;
+  4. ajoute `stamp_ms` (horloge au lancement du hook), le pid de l'agent (parent du `sh -c` qui l'a lancé),
+     `CLAUDE_CONFIG_DIR` ou `CODEX_HOME` s'ils sont posés ;
+  5. envoie `AgentHookEvent` par `client::connect` (jamais `ensure_daemon` : un hook ne démarre pas de démon), avec le
+     jeton local de la CLI (jamais en argument), délai 300 ms ;
+  6. sinon ajoute la ligne à `$NYRIS_HOME/agents/spool/<terminal>.jsonl` (nom validé comme UUID, 0600, ouvert avec
+     `O_NOFOLLOW`, 1 Mio au plus par terminal, 16 Mio pour le dossier) ;
+  7. sort toujours avec 0 et n'écrit rien sur stdout (une sortie de hook peut être lue par l'agent comme une
      décision).
-- **Ordre.** Décision : **hooks synchrones, `PreToolUse` et `PostToolUse` asynchrones** (`async: true` de Claude,
-  `async` de Codex) ; le démon applique les événements d'une session par `stamp_ms` croissant et ignore un événement
-  d'outil arrivé après un `Stop` du même tour — pourquoi : les deux événements d'outil tombent à chaque appel d'outil
-  et ne doivent pas ralentir l'agent ; les autres portent les transitions et doivent arriver dans l'ordre. `async` est
-  documenté pour Claude ; sa prise en charge par Codex est **à vérifier au plan** (sinon ces deux hooks restent
-  synchrones chez Codex, coût ~5 ms par outil). Délai de
-  chaque hook : 5 s (le hook finit en moins de 20 ms).
+- **Dossier d'attente.** Décision : **le démon le vide à son démarrage, à chaque `AgentHookEvent` reçu du même
+  terminal, et toutes les 5 s tant qu'il n'est pas vide** — pourquoi : le délai de 300 ms se produit surtout quand le
+  démon est vivant mais occupé ; vidé au seul démarrage, l'état resterait faux jusqu'au prochain. Les lignes de plus de
+  24 h sont jetées ; `transcript_path` n'est accepté que sous le dossier de configuration du compte (`~/.claude`,
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
+- **Ordre.** Décision : **`UserPromptSubmit`, `PreToolUse` et `PostToolUse` asynchrones** (`"async": true` de Claude ;
+  Codex le gère aussi, `schedule_async_hook` de `dispatcher.rs`), **les autres synchrones** ; **par session, tout
+  événement dont `stamp_ms` est inférieur au dernier appliqué est jeté** — pourquoi : les événements d'outil tombent à
+  chaque appel d'outil et ne doivent pas ralentir l'agent ; Claude retient la requête au modèle pendant un hook
+  d'invite bloquant (Orca rend `UserPromptSubmit` asynchrone pour cette raison) ; sans la règle du `stamp_ms`, un
+  `PreToolUse` asynchrone arrivé après un `PermissionRequest` repasserait `blocked` en `working`. Délai de chaque hook
+  : 5 s (le hook finit en moins de 20 ms).
+- **Agents imbriqués.** Un `claude -p` ou un `codex exec` lancé par l'outil Bash d'un agent hérite de
+  `NYRIS_TERMINAL_ID` et du jeton. Décision : **le démon n'accepte un changement de session (`SessionStart`,
+  `SessionEnd`) que si le pid joint est le groupe au premier plan du terminal** ; les autres événements de ce pid sont
+  ignorés — pourquoi : sinon le `SessionStart` de l'enfant remplace la session du terminal et la reprise relance la
+  mauvaise conversation.
 
 ### 5.4 États
 
@@ -281,35 +307,52 @@ Le démon tient un `AgentState` par terminal (`TerminalInfo.agent`, champ 12) : 
 (`msg` d'OSC 7501 ou message de notification), session, titre, `resumed_at`, `seen`, source de l'état, compte
 d'agents secondaires. Il publie `AgentChanged { terminal_ids }` (événement 14), regroupé toutes les 100 ms.
 
-**Hooks → états** (Orca : `server-claude-status-rules.ts`, ramené à cinq états) :
+**Hooks → états** (Orca : `server-claude-status-rules.ts`, ramené à cinq états). Claude et Codex n'ont pas les mêmes
+événements : Codex n'a ni `Notification`, ni `StopFailure`, ni `Elicitation`, et a en plus `Interrupt`, `PreCompact`,
+`PreModelRequest` et `PostModelRequest`.
 
-| Événement (Claude ; Codex a les mêmes noms) | État |
-|---|---|
-| `SessionStart` | `idle` ; enregistre la session (`source` : `startup`, `resume`, `clear`, `compact`, `fork`) |
-| `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `SubagentStart` | `working` |
-| `PermissionRequest`, `Notification{permission_prompt}`, `Elicitation` | `blocked{permission}` ou `{question}` |
-| `Notification{idle_prompt}` | `done` s'il n'est pas vu, sinon `idle` |
-| `Stop`, `PostCompact` (Orca : un `/compact` manuel peut omettre `Stop`) | `done` |
-| `StopFailure` | `error` |
-| `SessionEnd` | `idle`, session close |
+| Événement | Claude | Codex | État |
+|---|---|---|---|
+| `SessionStart` | oui | oui | `idle` ; enregistre la session (`source` : `startup`, `resume`, `clear`, `compact`, `fork`) |
+| `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `SubagentStart` | oui | oui | `working` |
+| `PostToolBatch`, `ElicitationResult` | oui | — | `working` (libère un `blocked` : Claude a refusé lui-même la permission, ou la question a sa réponse) |
+| `PermissionRequest` | oui | oui | `blocked{permission}` |
+| `Notification{permission_prompt}`, `Elicitation` | oui | — | `blocked{permission}` ou `{question}` |
+| `Notification{idle_prompt}` | oui | — | `done` s'il n'est pas vu, sinon `idle` |
+| `Stop`, `PostCompact` (Orca : un `/compact` manuel peut omettre `Stop`) | oui | oui | `done` |
+| `StopFailure` | oui | — | `error` |
+| `Interrupt` | oui | oui | `idle` |
+| `SessionEnd` | oui | oui | `idle` ; raison enregistrée ; la session n'est close que sur une fin choisie (§5.7) |
 
 - **OSC 7501** (Orca : `program-status/protocol.ts`) : le scanner OSC du démon (`terminals/osc.rs`, qui lit déjà OSC 7
-  et 133) lit aussi `7501`. À la sonde `OSC 7501 ; ?`, le démon écrit dans le PTY la réponse d'Orca
-  (`ESC]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth ESC\`, sans espace ; `ESC` =
-  0x1b, `ESC\` = ST), jamais pendant
-  le rejeu d'une restauration. Les rapports (`state`, `kind`, `progress`, `app`, `msg`) suivent les bornes d'Orca
+  et 133) lit aussi `7501`. Les rapports (`state`, `kind`, `progress`, `app`, `msg`) suivent les bornes d'Orca
   (4 096 octets, `msg` décodé ≤ 2 048, contrôles C0 refusés). `app=claude-code` → `claude`, comme
-  `APP_TO_AGENT_TYPE`. Décision : **Nyris répond à la sonde** — pourquoi : c'est le seul repli qui donne
-  `blocked{permission}` quand les hooks sont coupés ; Claude retire alors son glyphe du titre, ce qui ne gêne pas
-  puisque la source titre ne sert qu'à défaut.
+  `APP_TO_AGENT_TYPE`. À la sonde `OSC 7501 ; ?`, le démon répond par
+  `ESC]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth ESC\` (sans espace ; `ESC` =
+  0x1b, `ESC\` = ST), jamais pendant le rejeu d'une restauration. Décision : **Nyris répond à la sonde** — pourquoi :
+  c'est le seul repli qui donne `blocked{permission}` quand les hooks sont coupés ; Claude retire alors son glyphe du
+  titre, ce qui ne gêne pas puisque la source titre ne sert qu'à défaut.
+- **Contrefaçon.** Le scanner lit les octets bruts du PTY : un `cat` ou un journal de compilation peut forger un
+  rapport 7501 (fausse pastille, fausse notification au texte choisi) ou un OSC 133 A (session close au milieu d'un
+  travail). Décision : **(a) la sonde n'est répondue et les rapports 7501 ne sont acceptés que si le processus au
+  premier plan (`InspectOk.name`) est un agent du catalogue ; (b) un OSC 133 A ne clôt une session que si la sonde
+  dit `IDLE` (le shell est revenu au premier plan) ; (c) la réponse 7501 est insérée dans la file des réponses de
+  l'émulateur à la position de l'octet qui termine la sonde, l'avance de l'émulateur étant coupée à ce point comme
+  pour OSC 133, donc avant la réponse à DA1** — pourquoi : (a) et (b) ferment les deux contrefaçons, et une réponse
+  déclenchée dans un simple shell n'atterrit pas dans la ligne de commande ; (c) Claude, comme chez Orca
+  (`query-responder.ts`), conclut que le terminal ignore le protocole si la réponse arrive après DA1, et les réponses
+  de l'émulateur partent aujourd'hui par `emu.take_replies()`, à part du scanner (`session.rs::apply`). Un pty-host
+  d'avant J6 ne rend pas `InspectOk.name` : le nom est tenu pour inconnu, sans erreur, et 7501 est alors ignoré.
 - **OSC 9 et 777** (reportés de J3) : `OSC 9 ; <texte>` (hors `9;4` de progression) et `OSC 777 ; notify ; <titre> ;
-  <texte>` deviennent une notification du terminal (§5.8), bornée à 256 caractères.
+  <texte>` deviennent une notification du terminal (§5.8), bornée à 256 caractères. Tout texte qui va dans une
+  notification (ces deux OSC, `msg` de 7501, message de hook) perd ses contrôles C0 et C1 et ses caractères de
+  direction (bidi).
 - **Titre** : pour un agent sans hook ni 7501, un titre qui commence par un glyphe tournant (`⠁`–`⣿`) = `working`, `✳`
   = `idle` (Orca : `agent-title-status.ts`). Règles fixes dans le catalogue. Décision : **pas de fichier de règles
   téléchargé** (Orca met à jour ses règles par le réseau) — pourquoi : elles arrivent avec les mises à jour de Nyris ;
   la surcharge locale (`agent-state-rules.json`) va en J14 avec les réglages.
-- **Fin** : quand l'invite du shell revient (OSC 133 A) ou que le processus de l'agent n'est plus au premier plan,
-  l'état disparaît ; un `done` non vu reste affiché sur l'onglet jusqu'à ce qu'il soit vu.
+- **Fin de l'état** : quand l'invite du shell revient (OSC 133 A, sonde `IDLE`) ou que le processus de l'agent n'est
+  plus au premier plan, l'état disparaît ; un `done` non vu reste affiché sur l'onglet jusqu'à ce qu'il soit vu.
 - **Vu** : un `done` devient `idle` quand un client montre le terminal à l'écran (onglet actif d'une fenêtre au
   premier plan) ; l'app l'annonce par `AgentSeen { terminal_ids }` (requête 91, J6c) pour que tous les clients
   s'accordent.
@@ -320,64 +363,122 @@ Chaque intégration a un interrupteur dans Réglages > Agents (`AgentIntegration
 installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et retire les entrées ; l'app montre l'état
 (`posé`, `absent`, `illisible`, `à approuver`).
 
-- **Commande des hooks** (même texte pour tous les événements, POSIX) :
-  `[ -z "$NYRIS_HOOK" ] || "$NYRIS_HOOK" hook claude # nyris-agent-hook`.
+- **Commande des hooks**, figée dès cette spec (même texte pour tous les événements, POSIX ; `codex` à la place de
+  `claude` pour Codex) :
+
+  ```sh
+  [ -z "$NYRIS_HOOK" ] || "$NYRIS_HOOK" hook claude >/dev/null 2>&1 || : # nyris-agent-hook
+  ```
+
   Hors d'un terminal Nyris, `NYRIS_HOOK` est vide : le test réussit, rien n'est lancé. Le commentaire final est la
-  **marque** de Nyris. Décision : **la commande passe par une variable, pas par un chemin absolu** — pourquoi : le
-  binaire change de place d'une construction à l'autre ; la commande reste la même, donc l'approbation de Codex (liée
-  à l'empreinte de la commande) survit aux mises à jour. Windows : les intégrations sont désactivées avec « Hooks sous
-  Windows : J14 ».
+  **marque** de Nyris. Décision : **la commande passe par une variable, sort toujours avec 0 (`|| :`) et son texte ne
+  change plus** — pourquoi :
+  - pour Claude, un hook qui sort avec 2 bloque `PreToolUse` et `UserPromptSubmit` et empêche `Stop` d'arrêter ; clap
+    sort avec 2 sur une erreur d'arguments, et le propriétaire reconstruit Nyris d'une branche à l'autre ;
+  - le binaire change de place d'une construction à l'autre ; la variable garde la commande identique ;
+  - Codex hache le texte de la commande avec `timeout`, `async`, `statusMessage` et le matcher : tout changement
+    redemande l'approbation. Le texte et ces champs sont donc définitifs avant J6b ; l'approbation survit aux mises à
+    jour de Nyris tant qu'eux et la position de l'entrée (voir Codex) ne bougent pas.
+
+  Windows : les intégrations sont désactivées avec « Hooks sous Windows : J14 ».
 - **Écriture sûre** de `~/.claude/settings.json` (ou `$CLAUDE_CONFIG_DIR/settings.json` par compte, §5.10) et de
-  `$CODEX_HOME/hooks.json` :
+  `$CODEX_HOME/hooks.json`. Décision : **lien résolu, mode gardé, octets comparés, sauvegarde 0600, égalité JSON** —
+  pourquoi : un `rename` remplacerait par un fichier ordinaire un lien de dotfiles (stow, chezmoi) ; un contrôle par
+  taille et date rate une réécriture de même taille dans la même seconde ; la sauvegarde copie aussi `env`, qui porte
+  souvent une clé d'API ; « au caractère près » n'est pas tenable avec `serde_json` (espaces, `1.0`, échappements).
   - lecture, analyse JSON ; un fichier illisible n'est jamais réécrit (état `illisible`, message avec le chemin) ;
-  - seules les entrées qui portent la marque sont ajoutées, mises à jour ou retirées ; les entrées d'Orca (marque
-    `ORCA_…`) et de l'utilisateur ne sont jamais touchées ;
-  - copie `settings.json.nyris-bak` à la première écriture ; écriture dans un fichier voisin puis `rename` ; si le
-    fichier a changé entre la lecture et l'écriture (taille et date), on recommence une fois puis on abandonne ;
+  - seules les entrées qui portent la marque sont ajoutées, mises à jour ou retirées ; les entrées d'Orca (reconnues au
+    chemin `~/.orca/agent-hooks/<script>.sh` de leur commande, `managed-hook-command-ownership.ts`) et de
+    l'utilisateur ne sont jamais touchées ;
+  - un lien symbolique est résolu et l'écriture se fait à côté de la cible ; le mode du fichier est recopié ;
+  - copie `<fichier>.nyris-bak` en 0600 à la première écriture ;
+  - écriture dans un fichier voisin puis `rename` ; juste avant, les octets du fichier sont relus et comparés aux
+    octets lus ; s'ils diffèrent, on recommence une fois puis on abandonne ;
+  - `serde_json` avec `preserve_order` dans le crate qui fusionne (aujourd'hui seul `nyris-app` l'active) ; garantie :
+    égalité JSON des entrées tierces, ordre des clés gardé ;
   - vérifiée au démarrage du démon et à chaque `AgentDetect` : une entrée retirée par l'utilisateur alors que
     l'interrupteur est actif est remise, comme Orca.
-- **Claude** : événements d'Orca (`claude-managed-hook-events.ts`) — `SessionStart`, `UserPromptSubmit`, `Stop`,
-  `StopFailure`, `SubagentStart`, `SubagentStop`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
-  `PermissionRequest`, `PostCompact`, `Notification`, `SessionEnd`, `Elicitation`.
+- **Claude** : événements posés comme Orca (`claude-managed-hook-events.ts`), selon la version de Claude —
+  `SessionStart`, `UserPromptSubmit`, `Stop`, `StopFailure`, `SubagentStart`, `SubagentStop`, `TeammateIdle`,
+  `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PermissionRequest`, `PostCompact`,
+  `Notification`, `SessionEnd`, `Elicitation`, `ElicitationResult`, plus `Interrupt`. Décision : **ne poser que les
+  événements connus de la version installée**, table de versions reprise d'Orca (ex. `SessionEnd` à partir de 2.1.261)
+  ; la version est lue sans lancer le binaire, par la cible du lien de `claude` (`…/versions/…/<version>@…`) ou par le
+  champ `version` du `statusLine` ; inconnue → la liste la plus courte d'Orca — pourquoi : un événement inconnu fait
+  refuser le fichier de réglages à un Claude ancien ; sans `PostToolBatch` ni `ElicitationResult`, « a besoin de vous
+  » reste allumé après un refus.
   - **Confiance du dossier.** Claude retient les hooks et le `statusLine` de tout fichier de réglages tant que le
     dossier n'est pas approuvé ; dans un dépôt, l'approbation porte sur la racine du dépôt, et un worktree reprend
     celle du checkout principal (documentation « permissions »). Décision : **Nyris n'écrit pas la confiance de
     Claude** (Orca pré-écrit `~/.claude.json`) — pourquoi : une approbation par dépôt couvre tous ses worktrees, ce qui
     suffit à « un worktree par tâche » ; et `~/.claude.json` est réécrit en continu par chaque Claude vivant, toute
     écriture concurrente risque de perdre l'état de l'utilisateur. Le réglage `agent_trust` importé d'Orca (J3a) reste
-    sans effet pour Claude et l'interface le dit.
-  - **`statusLine`** (limites, titre, cache d'invite, §5.9) : une seule place. Décision : **Nyris enchaîne le
-    `statusLine` existant au lieu de le remplacer** — pourquoi : celui de l'utilisateur ou d'Orca continue de
-    s'afficher et de recevoir ses données, et Nyris reçoit les siennes. Mécanique :
-    - Nyris écrit `$NYRIS_HOME/agents/claude-statusline.sh` (POSIX, 0700) : il lit stdin ; si `NYRIS_HOOK` est posé,
-      il passe une copie à `"$NYRIS_HOOK" hook claude statusline` en arrière-plan (qui n'envoie qu'une fois toutes les
-      15 s par terminal, plancher d'Orca) ; puis il exécute la commande d'origine, gardée dans
-      `claude-statusline.original`, avec la même entrée, et rend sa sortie telle quelle ;
-    - `statusLine.command` pointe sur ce script (chemin absolu : il doit marcher hors de Nyris aussi, ce que la
-      variable ne permet pas) ; place vide : le script n'affiche rien de plus ;
-    - retirer l'intégration remet la commande d'origine au caractère près ; si l'utilisateur a changé `statusLine`
-      depuis, Nyris n'y touche plus et oublie son original.
+    sans effet pour Claude et l'interface le dit. Avec `CLAUDE_CONFIG_DIR`, la confiance vit dans le `.claude.json` du
+    compte : un compte neuf la redemande par dépôt (§5.10).
+  - **`statusLine`** (limites, titre, cache d'invite, session, §5.9) : une seule place. Décision : **Nyris enchaîne le
+    `statusLine` existant, et la commande posée porte l'original en elle-même** — pourquoi : celui de l'utilisateur ou
+    d'Orca continue de s'afficher ; la commande marche seule hors de Nyris, même si `NYRIS_HOME` a été effacé ou si
+    Nyris a été supprimé sans couper l'intégration ; un original gardé dans un fichier de `NYRIS_HOME` serait perdu
+    avec lui, et un seul fichier ne servirait pas plusieurs `CLAUDE_CONFIG_DIR`. Mécanique :
+    - Nyris écrit `$NYRIS_HOME/agents/nyris-claude-statusline.sh` (POSIX, 0700 ; nom distinct du
+      `claude-statusline.sh` d'Orca) : il lit stdin, en passe une copie à `"$NYRIS_HOOK" hook claude statusline` en
+      arrière-plan (qui n'envoie qu'une fois toutes les 15 s par terminal, plancher d'Orca), puis exécute l'original
+      reçu en argument avec la même entrée et rend sa sortie telle quelle ;
+    - `statusLine.command` devient, chemin cité (le dossier par défaut de `NYRIS_HOME` contient une espace) :
+      `f='<script>'; if [ -n "$NYRIS_HOOK" ] && [ -x "$f" ]; then exec "$f" '<original cité>'; else <original>; fi` ;
+      place vide : la branche `else` n'affiche rien ;
+    - retirer l'intégration remet l'original lu dans la commande elle-même ; si l'utilisateur a changé `statusLine`
+      depuis (la commande ne suit plus ce gabarit), Nyris n'y touche plus ;
+    - `session_id` et `transcript_path` du `statusLine` sont une **seconde source de session** : la reprise suit un
+      `/clear` même hooks coupés.
 - **Codex** : `$CODEX_HOME/hooks.json` (défaut `~/.codex`), événements `SessionStart`, `UserPromptSubmit`,
   `PreToolUse`, `PermissionRequest`, `PostToolUse`, `Stop`, `SessionEnd`, `PostCompact`, `SubagentStart`,
-  `SubagentStop`.
+  `SubagentStop`, `Interrupt`.
+  - **Démon partagé de Codex.** Depuis 0.156, la TUI démarre un serveur d'app partagé (`daemon_auto_start`, stable,
+    actif par défaut) qui exécute `UserPromptSubmit` et `Stop` avec l'environnement du terminal qui l'a démarré ; le
+    README du démon dit qu'il n'isole pas l'environnement par client. Les événements de tous les Codex iraient à un
+    seul terminal. Décision : **comme Orca (`codex-shell-function.ts`), `--no-daemon` dans l'`argv` de lancement et de
+    reprise du catalogue, et une fonction `codex` dans l'intégration au shell de Nyris (zsh, bash, fish ;
+    `shell.rs`)** — pourquoi : c'est la seule façon de donner à chaque Codex son propre environnement, donc ses hooks.
+    La fonction :
+    - n'est définie que si l'utilisateur n'a pas déjà une fonction `codex` ;
+    - ajoute `--no-daemon` sauf avec `agents`, `queue`, `--remote` ou un `--no-daemon` déjà présent ;
+    - teste d'abord, une fois par shell, que `command codex --help` contient `--no-daemon` (les versions 0.155 et
+      plus anciennes sortent avec 2 sur ce drapeau ; `--help` reste local).
+
+    Sans elle (fonction de l'utilisateur, autre shell), Codex n'a pas d'état par hook dans Nyris et passe en OSC 7501
+    seul.
   - **Approbation des hooks.** Codex n'exécute un hook de `hooks.json` qu'approuvé (`hooks.state.<clé>.trusted_hash`
-    dans `config.toml`) ; le seul contournement est `--dangerously-bypass-hook-trust`. Orca calcule l'empreinte et
-    édite `config.toml` à la main (`codex/trust/`, avec un correctif de tables dupliquées). Décision : **Nyris passe par
-    le serveur d'app de Codex** — `codex app-server` en stdio, `hooks/list` (rend `key`, `currentHash`, `trustStatus`)
-    puis `config/batchWrite` sur `hooks.state` avec `trusted_hash` = `currentHash`, pour les seules entrées qui
-    portent la marque, exactement comme l'écran de revue de la TUI (`hooks_rpc.rs`) — pourquoi : l'empreinte et
-    l'écriture du TOML restent le code de Codex, aucun format interne recopié. Échec (Codex trop ancien,
-    `-32601`) : état `à approuver` et « Ouvrez Codex : il proposera d'approuver les hooks de Nyris ».
+    dans `config.toml`) ; le seul contournement est `--dangerously-bypass-hook-trust`. La clé est
+    `file:<chemin de hooks.json>:<événement>:<index de groupe>:<index de handler>` : insérer ou retirer un groupe
+    décale les clés suivantes, et une entrée décalée n'est plus exécutée. Orca calcule l'empreinte et édite
+    `config.toml` à la main. Décision : **Nyris passe par le serveur d'app de Codex, en ajout seul, et déplace les
+    approbations décalées** :
+    - `codex app-server --no-daemon` en stdio ; `hooks/list` (rend `key`, `currentHash`, `trustStatus`) puis
+      `config/batchWrite` sur `hooks.state` avec `trusted_hash` = `currentHash` pour les seules entrées marquées,
+      comme l'écran de revue de la TUI (`hooks_rpc.rs`) ;
+    - les groupes de Nyris sont ajoutés **en fin** de chaque tableau d'événement ;
+    - au retrait, et chaque fois que Nyris réécrit le fichier, l'approbation de chaque entrée tierce décalée dont
+      l'empreinte est inchangée passe de l'ancienne clé à la nouvelle (même `trusted_hash`), dans le même
+      `config/batchWrite`, avant d'écrire les approbations de Nyris (Orca : `codex-user-hook-trust-moves.ts`) ;
+    - `config/batchWrite` reçoit toujours `expectedVersion` (Orca édite `config.toml` en parallèle) ; un conflit fait
+      relire et recommencer une fois.
+
+    Pourquoi : l'empreinte et l'écriture du TOML restent le code de Codex ; sans le déplacement, un hook d'Orca ou de
+    l'utilisateur serait neutralisé. Échec (Codex trop ancien, `-32601`) : état `à approuver` et « Ouvrez Codex : il
+    proposera d'approuver les hooks de Nyris ».
   - **Confiance du dossier** (report J3 §8) : pour un projet dont `agent_trust` vaut `pre-trust` (importé d'Orca), le
-    même `config/batchWrite` pose `projects.<chemin>.trust_level = "trusted"` sur la racine du checkout et sur chaque
-    worktree créé par Nyris. La clé exacte que Codex lit pour un worktree est vérifiée au plan sur un vrai worktree.
-- **omp** (nommé par la condition de reprise). omp envoie OSC 7501 sans sonde (état sans hook) ; son identifiant de
-  session vient d'une extension, comme chez Orca (`titlebar-extension-service.ts` : fichier géré, marqué, écrit dans
-  le dossier `extensions/` du dossier d'agent d'omp, jamais par-dessus un fichier de l'utilisateur). Décision :
-  **une extension Nyris de quelques lignes**, inerte sans `NYRIS_HOOK`, qui envoie `session_start` (`session_id`,
-  `session_file`) et la fin de tour à `nyris hook omp` — pourquoi : c'est la seule voie qu'Orca a trouvée ; le dossier
-  d'agent et l'API d'extension sont relus au plan dans `pi-agent-kind.ts` et `agent-status-handler-source.ts` d'Orca
-  (MIT), et le drapeau `--resume` d'omp vérifié par `omp --help`.
+    même `config/batchWrite` pose `trust_level = "trusted"` sur la **racine du checkout principal** seulement : Codex
+    résout la confiance d'un worktree sur elle (`git-utils/src/trust.rs`). L'écriture passe par `keyPath: "projects"`
+    et une valeur objet `{ "<chemin>": { "trust_level": "trusted" } }`, jamais par un chemin pointé (un `.` dans le
+    chemin casserait la clé).
+- **omp** (nommé par la condition de reprise). `omp --help` montre `--session-id` (« Open the session with this ID (a
+  lowercase UUID), or start one under it »), `-r/--resume` (« by ID prefix, path ») et `-e/--extension`. Décision :
+  **en J6, aucune extension et aucun fichier écrit chez omp : Nyris lance omp avec `--session-id <uuid>` qu'il
+  choisit, et l'état vient d'OSC 7501** — pourquoi : l'aide confirme le drapeau, la reprise n'a besoin de rien d'autre,
+  et l'API d'extension d'omp n'est connue que par le code d'Orca. **Non vérifié** : qu'omp envoie OSC 7501 sans sonde
+  (tableau d'Orca), et qu'il garde l'identifiant après `/new`. Un omp tapé à la main a l'état mais pas la reprise ;
+  l'extension (session d'un omp tapé à la main) → J14 avec les hooks des autres agents.
 - **Les 44 autres agents** : lancement, état par OSC 7501 (Grok, pi, Kimi, Kiro, Qoder l'envoient), titre et
   processus. Leurs hooks → J14.
 
@@ -389,14 +490,18 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
   emprunte le même chemin. La commande est citée pour le shell du terminal (règle de J2c1).
 - **`AgentLaunch`** (`TerminalCreate.agent`, champ 10 ; `WorkspaceCreate.agent`, champ 13) : agent, invite, modèle,
   effort, permission, compte (J6d). Le démon construit `argv` depuis le catalogue ; jamais depuis un texte libre
-  sauf la surcharge `agents.<id>.command` de l'utilisateur.
+  sauf la surcharge `agents.<id>.command` de l'utilisateur. Modèle, effort et permission choisis sont gardés dans
+  `agent_sessions` pour la reprise (§5.7).
   - Claude : `claude --session-id <uuid v4> [--model m] [--effort e] [--permission-mode p] -- "<invite>"`.
     Décision : **Nyris choisit l'identifiant de session des Claude qu'il lance** (`--session-id`) — pourquoi : la
-    reprise marche même hooks coupés ; les hooks restent nécessaires pour un `claude` tapé à la main et pour `/clear`
-    (nouvelle session).
-  - Codex : `codex [-m model] [-c model_reasoning_effort=e] [-s sandbox] -- "<invite>"`. `-c` est marqué déprécié par
-    `codex --help` ; c'est ce qu'Orca passe pour l'effort, faute de drapeau dédié ; s'il disparaît, le champ effort se
-    masque pour Codex.
+    reprise marche même hooks coupés ; les hooks et le `statusLine` restent nécessaires pour un `claude` tapé à la main
+    et pour `/clear` (nouvelle session). Décision : **J6a active la fonction `v4` de `uuid`** (le workspace n'active
+    que `v7`) — pourquoi : un drapeau sur un crate déjà là ; Claude accepterait sans doute un v7, mais l'aide dit
+    seulement « UUID valide » et omp exige un UUID en minuscules.
+  - Codex : `codex --no-daemon [-m model] [-c model_reasoning_effort=e] [-s sandbox] -- "<invite>"`. `-c` est marqué
+    déprécié par `codex --help` ; c'est ce qu'Orca passe pour l'effort, faute de drapeau dédié ; s'il disparaît, le
+    champ effort se masque pour Codex.
+  - omp : `omp --session-id <uuid v4> [--model m] [--thinking e]` et l'invite selon le mode du catalogue.
   - Autres : selon `promptInjectionMode` du catalogue ; `stdin-after-start` colle l'invite au premier état `idle`.
 - **Permission.** Décision : **défaut = celui de la CLI** (ni `--dangerously-skip-permissions` ni `bypassPermissions`)
   ; le dialogue propose « Défaut », « Modifications acceptées » (`acceptEdits` / `-s workspace-write`) et « Accès
@@ -426,20 +531,42 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
 
 ### 5.7 Sessions et reprise (condition de J6)
 
-- **`agent_sessions`** (§5.17) : une ligne par session vue (hook, lancement ou extension), avec terminal, espace,
-  agent, identifiant, transcription, dossier, compte, modèle, effort, permission, titre, état, dates et motif de fin.
-  Un `SessionStart{source: clear|fork}` ouvre une nouvelle ligne pour le même terminal.
-- **Fin d'une session** : `SessionEnd`, ou retour de l'invite du shell après l'agent, ou fermeture du terminal. Une
-  session finie n'est jamais relancée ; elle reste dans le panneau Sessions (§5.16).
+- **`agent_sessions`** (§5.17) : une ligne par session vue (hook, `statusLine` ou lancement), avec terminal, espace,
+  agent, identifiant, transcription, dossier, compte, modèle, effort et permission **choisis au lancement par Nyris**,
+  titre, état, dates, dernière raison de `SessionEnd` et motif de fin. Un `SessionStart{source: clear|fork}` ouvre une
+  nouvelle ligne pour le même terminal.
+- **Fin d'une session.** Au SIGTERM, Claude lance ses hooks `SessionEnd` (`reason: "other"`) avant de quitter : à
+  l'extinction du Mac, chaque Claude envoie donc `SessionEnd`. Décision : **seule une fin choisie par l'utilisateur
+  clôt une session**, comme Orca (`server-pane-exit.ts` : la reprise n'est retirée que pour une sortie choisie par
+  l'utilisateur, jamais pendant l'arrêt du système). Une session est close sur :
+  - `SessionEnd` avec `reason` ∈ {`prompt_input_exit`, `logout`, `clear`, `resume`} ;
+  - le retour de l'invite du shell (OSC 133 A) pendant que le PTY vit et que la sonde dit `IDLE` (shell au premier
+    plan) ;
+  - la fermeture du terminal par l'utilisateur.
+
+  Un `SessionEnd` d'une autre raison (`other`) suivi de la mort du PTY (SIGTERM, redémarrage) veut dire « interrompue
+  » : la session reste reprenable. Même règle pour Codex ; ses raisons sont capturées en fixture au plan — pourquoi :
+  sinon la condition de reprise et la vérification « redémarrer le Mac » échouent toutes les deux. Une session close
+  n'est jamais relancée ; elle reste dans le panneau Sessions (§5.16).
 - **Reprise.** Au redémarrage de la machine ou du pty-host, J2 restaure chaque terminal avec un shell neuf. Pour
-  chaque terminal dont la dernière session n'était pas finie, le démon écrit au premier OSC 133 A :
+  chaque terminal dont la dernière session n'était pas close, le démon écrit au premier OSC 133 A :
   `cd -- '<dossier de la session>' && <commande de reprise>` (le `cd` seulement si le dossier diffère).
-  - Commandes (Orca : `agent-resume-argv.ts`) : `claude [--effort e] [--permission-mode p] --resume <id>` (effort et
-    permission relus du dernier hook, parce que Claude ne les restaure pas) ; `codex resume <id>` ; omp
-    `omp --resume <fichier de session ou id>` ; les 44 autres : pas de reprise en J6 (J14).
-  - **Validation** : l'identifiant est un UUID (Claude, Codex) ou un chemin de fichier existant sous le dossier d'agent
-    d'omp ; le dossier existe et appartient à l'espace ou à son dépôt ; sinon pas de reprise et le bandeau «
-    Session non reprise : <raison> ». Le compte de la session (J6d) repose `CLAUDE_CONFIG_DIR` ou `CODEX_HOME`.
+  - Commandes. Décision : **comme Orca (`agent-resume-argv.ts`), on rejoue `--model` et `--effort`, jamais le mode de
+    permission rapporté par les hooks** :
+    - `claude [--model m] [--effort e] [--permission-mode p] --resume <id>` : modèle et effort pris du lancement par
+      Nyris (ou de `effort` du `statusLine`), jamais d'un événement qui porte `agent_id` ; `--permission-mode`
+      seulement si l'utilisateur l'a choisi dans le dialogue de lancement, et jamais `default` (les hooks rapportent
+      `default` pour le mode « Manual », que `--permission-mode` n'accepte pas) ; `bypassPermissions` n'est jamais
+      rejoué : l'agent repart en mode par défaut avec le bandeau « Accès complet non rejoué » ;
+    - `codex resume --no-daemon <id>` (drapeau présent dans `codex resume --help`) ;
+    - omp : `omp --resume <id>` ;
+    - les 44 autres : pas de reprise en J6 (J14).
+
+    Pourquoi : `claude --permission-mode default --resume X` échoue, ce qui ferait échouer la reprise dans le cas le
+    plus courant ; et relancer en silence un agent en accès complet est un anti-objectif.
+  - **Validation** : l'identifiant est un UUID ; le dossier existe et appartient à l'espace ou à son dépôt ; sinon pas
+    de reprise et le bandeau « Session non reprise : <raison> ». Le compte de la session (J6d) repose
+    `CLAUDE_CONFIG_DIR` ou `CODEX_HOME`.
   - **Interruption vs reprise** : un démon redémarré sans perte du pty-host ne relance rien (l'agent n'a jamais été
     interrompu). `AgentState.resumed_at` marque un agent relancé : l'onglet et la carte prennent le style « relancé
     » de J1 (fond ambre sourd, texte ambre) et l'infobulle « Relancé après le redémarrage du <date> », jusqu'à ce que
@@ -472,13 +599,16 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
     terminal (une nouvelle remplace l'ancienne) ; clic = fenêtre au premier plan, espace et onglet montrés ;
   - **sourdine par espace** (`Workspace.muted`, champ 41, `WorkspaceUpdate.muted`, 14) : aucune notification, pastille
     gardée ;
-  - son : celui du système, coupable ; sons personnalisés → J14.
+  - son : aucun. Décision : **notifications muettes en J6** — pourquoi : dans gpui 0.3.0, `SystemNotification` n'a
+    pas de son, `show()` n'appelle jamais `setSound` et la présentation est `Banner | List` ; ajouter un son demande un
+    correctif de gpui. Sons → J14.
   - Décision : **J6c ajoute `scripts/macos-dev-app.sh`**, qui assemble `target/Nyris.app` (Info.plist, identifiant
     `dev.nyris.app`, binaires de l'app, du démon, du pty-host et de la CLI, signature ad hoc) ; lancée hors d'un
     paquet, l'app montre une fois le toast « Notifications système : lancez Nyris.app » et garde les pastilles —
     pourquoi : gpui n'en envoie aucune hors d'un paquet ; `osascript` les attribuerait à Script Editor, dont le clic
-    ouvre Script Editor ; l'empaquetage complet reste en J14. Sous Linux, gpui passe par son propre chemin
-    (non vérifié faute de machine) ; Windows → J14.
+    ouvre Script Editor ; l'empaquetage complet reste en J14. Sous Linux, gpui passe par D-Bus (notifications
+    XDG, `notify-rust`) ; non vérifié faute de machine ; Windows → J14. Que macOS redemande l'autorisation après chaque
+    reconstruction signée ad hoc n'est pas établi (l'autorisation suit l'identifiant du paquet) : **à observer**.
   - **App fermée** : aucune notification ; les terminaux et l'état vivent dans le démon. Les notifications sans app
     arrivent avec ntfy en J11.
 - **Badge du Dock** (macOS, Orca `dockUnreadBadge: false`) : réglage désactivé par défaut ; le nombre de terminaux qui
@@ -499,10 +629,14 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
   min pour le compte actif et toutes les 30 min pour les autres, plus après chaque `Stop` d'un agent Codex (au plus une
   fois par minute) ; recul doublé jusqu'à 30 min sur échec, `ordinaryUsageAllowed = false` affiché tel quel. Les
   `token_count` des transcriptions servent de lecture entre deux appels. Le serveur est lancé pour l'appel puis
-  arrêté après 60 s d'inutilité ; un seul à la fois.
+  arrêté après 60 s d'inutilité ; un seul à la fois ; toujours avec `--no-daemon` et sans les variables `NYRIS_*`.
   - **Crédits de remise à zéro** (« Use reset » d'Orca) : `rateLimitResetCredits.availableCount` affiché ; «
     Utiliser une remise à zéro » appelle `account/rateLimitResetCredit/consume` après une confirmation qui dit qu'un
-    crédit sera dépensé ; méthode absente (`-32601`) → bouton masqué.
+    crédit sera dépensé ; méthode absente (`-32601`) → bouton masqué. Décision : **l'`idempotencyKey` exigé par
+    `consume` est tiré à la confirmation et réutilisé à chaque nouvel essai** — pourquoi : un nouvel essai avec une
+    autre clé peut dépenser deux crédits.
+  - L'unité de `resetsAt` (secondes ou millisecondes : les sources de Codex se contredisent) est fixée sur une fixture
+    capturée au plan.
 - **Barre d'état** (élément « Limites », reporté de J4 §8 ; Orca : roster compact) : `C 42 % · 5h` `X 18 %` — le plus
   haut pourcentage de chaque fournisseur, avec sa fenêtre ; ambre au-delà de 80 %, danger à 100 %. Clic : popover avec
   chaque compte, chaque fenêtre (barre, pourcentage, « remise dans 2 h 14 »), la date de lecture (« lu il y a 3 min »)
@@ -518,7 +652,8 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
 - **Ajouter** : Nyris crée le dossier et ouvre un onglet de terminal avec la variable posée et `claude auth login` ou
   `codex login` ; l'utilisateur se connecte dans la CLI. Nyris ne voit jamais l'identifiant ; « connecté » se lit à la
   première session ou lecture de limites réussie. Les hooks et le `statusLine` de Nyris sont posés dans le
-  `settings.json` du dossier, avec les règles du §5.5.
+  `settings.json` du dossier, avec les règles du §5.5. La page Comptes dit qu'un compte Claude neuf redemande la
+  confiance par dépôt (elle vit dans le `.claude.json` du compte) : hooks et `statusLine` restent muets jusque-là.
 - **Choisir** : un compte par défaut par fournisseur ; les nouveaux lancements le prennent ; les agents vivants
   gardent le leur. Pause (exclu des choix), libellé, ordre, retrait (le dossier part à la corbeille après confirmation).
 - **Page Réglages > Comptes** (Orca : `provider-accounts`) : liste par fournisseur, badge « par défaut », limites
@@ -532,8 +667,9 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
 
 - **Sources locales, lecture seule** (Orca : `claude-usage`, `codex-usage`) : transcriptions de Claude
   (`<dossier>/projects/*/*.jsonl` : `message.model` et `message.usage`) de chaque compte, transcriptions de Codex
-  (`<CODEX_HOME>/sessions/**/rollout-*.jsonl` : `token_count`). Le format des transcriptions de Claude n'est pas
-  documenté : une ligne illisible est comptée et signalée (« 12 lignes ignorées »), jamais bloquante.
+  (`<CODEX_HOME>/sessions/**/rollout-*.jsonl` : `token_count`). `codex migrate-rollouts` laisse penser que
+  `sessions/**/rollout-*.jsonl` est un format ancien : le format courant de Codex est vérifié avant J6d. Le format
+  des transcriptions de Claude n'est pas documenté : une ligne illisible est comptée et signalée (« 12 lignes ignorées »), jamais bloquante.
 - **Scan** incrémental en file `background` : par fichier, taille, date et décalage lu (`usage_scan`) ; on ne relit que
   la fin ajoutée. Agrégats par jour, fournisseur, compte et modèle (`usage_daily`). Rien d'autre n'est gardé : ni
   invite, ni réponse.
@@ -550,21 +686,21 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
     --settings '{"disableAllHooks":true}'` ;
   - Codex : `codex exec --ephemeral --skip-git-repo-check -s read-only [--model m]`.
 
-  Que `--tools ""` coupe bien tous les outils (`--help` montre le drapeau, pas l'effet d'une valeur vide) est **à
-  vérifier au plan** ; repli : `--disallowedTools` avec la liste des outils intégrés.
+  `claude --help` dit de `--tools` : `"" for none`.
 
   Décision : **sans outils, sans hooks, sans session** — pourquoi : `claude -p` traite le dossier comme approuvé et
   lancerait les hooks d'un `.claude/settings.json` venu du dépôt (documentation « hooks ») ; un diff peut contenir
   des instructions ; sans outil, le pire est un mauvais texte, que l'utilisateur relit toujours avant de l'employer.
-  L'environnement de l'exécuteur n'a pas `NYRIS_TERMINAL_ID` : les hooks de Nyris restent muets.
+  L'exécuteur ne reçoit aucune variable `NYRIS_*` (§5.3) : les hooks de Nyris restent muets.
 - **`TextGenerate { kind, workspace_id, source, instructions }`** (requête 97) → `OperationStarted`, puis
   `OperationDone` avec `OperationResult.generated` (champ 8 : `text`, `title`, `body`, `items`).
   - **Message de commit** (J5a) : bouton ✨ du champ du message ; diff indexé, budget de 200 000 octets réparti
     équitablement entre fichiers (Orca : `STAGED_DIFF_BYTE_BUDGET`, `allocateBudgetFairly`) ; le texte remplace le champ
     s'il est vide, sinon s'ajoute après une ligne vide.
   - **Titre et corps de PR** (J5d, le champ existait sans bouton) : diff de branche contre sa base, liste des
-    commits, modèle de PR du dépôt en gabarit ; sortie JSON `{title, body}` (`--json-schema` de Claude,
-    `--output-schema` de Codex).
+    commits, modèle de PR du dépôt en gabarit ; sortie JSON `{title, body}` (`--json-schema` de Claude, en
+    ligne ; `--output-schema` de Codex, qui prend un **chemin de fichier** : le démon écrit le schéma dans un fichier
+    temporaire 0600, effacé après l'appel).
   - **Nom de branche** : depuis la première invite (≤ 4 mots, règles de nommage de J3c).
   - **Recettes par dépôt** (Orca : `source-control-ai-repo-settings`) : par projet, agent, modèle et consignes ajoutées
     à l'invite pour chaque sorte (« messages en anglais, style Conventional Commits »).
@@ -588,8 +724,10 @@ installé, comme `agentStatusHooksEnabled` d'Orca. Le démon pose, vérifie et r
     après 1,2 s si l'invite n'a pas été prise (Orca : `submitRetryDelayMs`) ;
   - agent `working` ou `blocked` : avec `when_idle`, l'envoi attend `idle` ou `done` (30 min au plus, un envoi en
     attente par terminal, annulable ; l'onglet montre « Envoi en attente ») ; sans, refus `agent_busy`.
-- **Livraison** : le prochain `UserPromptSubmit` du terminal dont l'empreinte des 200 premiers caractères correspond
-  au texte envoyé, dans les 60 s, marque l'envoi « livré » ; les notes de J5b passent de « envoyée » à « livrée ».
+- **Livraison** : décision : **empreinte de l'invite entière normalisée** (CRLF → LF, espaces de fin de ligne
+  retirés), comparée par le démon à celle du texte composé exact (amorce, en-tête, collage) — pourquoi : les 200
+  premiers caractères sont l'amorce et l'en-tête, identiques pour tous les envois. Le prochain `UserPromptSubmit` du
+  terminal dont l'empreinte correspond, dans les 60 s, marque l'envoi « livré » ; les notes de J5b passent de « envoyée » à « livrée ».
   Sans hook, elles restent « envoyée ».
 - **Sources** : notes de revue (J5b), vérifications en échec (J5d, toujours `untrusted`), conflits (J5b : « Demander
   à un agent » envoie le chemin, les étages et la consigne de résoudre puis de `git add`, invites d'Orca reprises) ;
@@ -623,8 +761,12 @@ clé = source + sha de tête) et refait sur demande.
 ### 5.16 Panneau Sessions (coffre, reporté de J4 §8)
 
 Quatrième panneau de la barre de droite (J5a), après Ports. `AgentSessionList { workspace_id, query }` (requête 99) :
-sessions de l'espace connues de Nyris, plus celles trouvées dans les transcriptions locales dont le dossier est celui
-de l'espace (en-tête de chaque fichier lu par le scan du §5.11 : dossier, date, premier titre). Rangs : titre, agent,
+sessions de l'espace connues de Nyris (`agent_sessions`), plus celles trouvées dans les transcriptions locales dont le
+dossier est celui de l'espace (en-tête de chaque fichier lu par le scan du §5.11 : dossier, date, premier titre).
+Décision : **J6e livre le panneau sur `agent_sessions` seul ; les sessions des transcriptions sont sa dernière tâche,
+faite après la fusion de J6d** (J6e fusionne déjà en second) — pourquoi : le scan appartient à J6d et tourne en
+parallèle ; le déplacer en J6a alourdirait le socle d'un scan dont seul ce panneau a besoin avant J6d. J6e reste
+livrable seul (sans la découverte), et une seule tâche attend. Rangs : titre, agent,
 date, état ; « Reprendre » ouvre un onglet avec la commande de reprise (§5.7), « Copier l'identifiant ». Recherche
 sur les titres seulement.
 
@@ -635,7 +777,7 @@ parallèle, et deux plans parallèles ne portent jamais chacun une migration (J5
 
 | Table | Colonnes |
 |---|---|
-| `agent_sessions` | `id`, `terminal_id`, `workspace_id?`, `agent`, `session_id`, `transcript_path?`, `cwd`, `account_id?`, `model?`, `effort?`, `permission_mode?`, `title?`, `state`, `started_at`, `last_event_at`, `ended_at?`, `end_reason?`, `resumed_at?`, `resume_count` |
+| `agent_sessions` | `id`, `terminal_id`, `workspace_id?`, `agent`, `session_id`, `transcript_path?`, `cwd`, `account_id?`, `model?`, `effort?`, `permission_mode?` (choisis au lancement par Nyris), `title?`, `state`, `started_at`, `last_event_at`, `last_session_end_reason?`, `ended_at?`, `end_reason?`, `resumed_at?`, `resume_count` |
 | `agent_lines` | `workspace_id`, `path`, `hash`, `agent`, `at` ; clé (`workspace_id`, `path`, `hash`) |
 | `agent_generated` | `key`, `kind`, `text`, `created_at` |
 | `agent_accounts` | `id`, `provider`, `label`, `home`, `position`, `paused`, `is_default`, `created_at` |
@@ -728,13 +870,27 @@ couleur nouvelle. Thèmes clair et sombre recalculés par `NyrisTokens` (J1).
   - réduction d'un événement de hook : payloads de la documentation de Claude (`SessionStart`, `Notification`,
     `PreToolUse` avec un `Write` de 5 Mio → ≤ 64 Kio, aucun contenu) et du schéma de Codex ;
   - empreintes de lignes : `Edit`, `MultiEdit`, `Write`, patch de Codex ; lignes courtes ignorées ;
-  - machine d'état : table du §5.4, ordre par `stamp_ms`, outil après `Stop` ignoré, repli 7501 après 2 min de
+  - machine d'état : table du §5.4, événement plus ancien que le dernier appliqué jeté (`PreToolUse` après
+    `PermissionRequest`), `SessionStart` d'un pid hors premier plan ignoré, repli 7501 après 2 min de
     silence des hooks, titre seulement sans les deux autres ;
-  - OSC 7501 : grammaire, bornes, sonde, aucune réponse pendant un rejeu ; OSC 9, `9;4` ignoré, 777 ;
-  - fusion JSON des réglages de Claude : entrées d'Orca et de l'utilisateur intactes au caractère près, idempotence,
-    retrait exact, fichier illisible jamais réécrit, `statusLine` enchaîné puis rendu ;
+  - OSC 7501 : grammaire, bornes, sonde, aucune réponse pendant un rejeu ; sonde et rapport ignorés quand le premier
+    plan est le shell (`cat` d'un fichier forgé) ; réponse placée avant celle à DA1 ; OSC 133 A forgé pendant que
+    l'agent est au premier plan → session gardée ; OSC 9, `9;4` ignoré, 777 ; contrôles C1 et bidi retirés ;
+  - fusion JSON des réglages de Claude : égalité JSON des entrées d'Orca et de l'utilisateur, ordre des clés gardé,
+    idempotence, retrait exact, fichier illisible jamais réécrit, lien symbolique gardé, mode gardé, sauvegarde 0600,
+    octets changés entre lecture et écriture → abandon ; `statusLine` enchaîné, lancé seul sans `NYRIS_HOOK` ni script,
+    puis rendu ; événements posés selon la version de Claude ;
+  - `hooks.json` de Codex : ajout en fin de tableau ; approbations tierces décalées déplacées au retrait ;
+    `expectedVersion` passé ; confiance de projet en valeur objet ;
+  - `nyris hook` : argument inconnu, stdin vide, JSON invalide, démon absent → sortie 0, rien sur stdout ; nom de
+    terminal non UUID refusé pour le dossier d'attente ;
   - commande de reprise : citation selon le shell, UUID invalide refusé, dossier hors espace refusé, `cd` seulement
-    si nécessaire ;
+    si nécessaire ; `--model` et `--effort` du lancement ; jamais `--permission-mode default`, jamais
+    `bypassPermissions` ; `--no-daemon` pour Codex ;
+  - fin de session : `SessionEnd{other}` puis mort du PTY → reprenable ; `prompt_input_exit`, `logout`, `clear`,
+    `resume` → close ;
+  - fonction `codex` : ajoute `--no-daemon` sauf `agents`, `queue`, `--remote`, drapeau déjà là ; absente si une
+    fonction `codex` existe (zsh, bash, fish) ;
   - budget de diff de génération (répartition équitable d'Orca) ;
   - limites : `rate_limits` absent, fenêtre passée effacée, `utilization` accepté à la place de `used_percentage`
     (dérive tolérée par Orca) ; réponse `account/rateLimits/read` ; agrégats de statistiques.
@@ -742,14 +898,18 @@ couleur nouvelle. Thèmes clair et sombre recalculés par `NyrisTokens` (J1).
   - `hook_end_to_end` : un faux agent (script) lancé dans un terminal appelle `nyris hook` avec des événements de
     fixture ; états publiés dans l'ordre ; jeton d'un autre terminal refusé ;
   - `spool_when_daemon_down` : démon arrêté, événements écrits au dossier d'attente puis appliqués au démarrage ;
+    démon occupé, dossier vidé au prochain événement du terminal ;
   - `token_survives_daemon_restart` : démon redémarré, pty-host gardé ; les hooks d'un agent vivant sont acceptés ;
   - `resume_after_restore` : terminal restauré (chemin de J2), session ouverte → commande de reprise écrite au premier
     OSC 133 A ; session close → rien ; démon redémarré sans perte du pty-host → rien ;
   - `osc7501_probe_reply` : un programme envoie la sonde, reçoit la réponse exacte ;
   - `codex_trust_via_app_server` : faux `codex app-server` (script JSON-RPC) ; `hooks/list` puis `config/batchWrite`
-    sur nos seules clés ;
+    sur nos seules clés, avec `expectedVersion` et déplacement des approbations décalées ;
+  - `daemon_children_env` : l'exécuteur et `codex app-server` ne reçoivent aucune variable `NYRIS_*` ;
   - `agent_send_when_idle` : envoi en attente pendant `working`, parti au `Stop`, livré au `UserPromptSubmit` ;
   - `generation_has_no_tools` : la ligne de commande construite contient `--tools ""` et `disableAllHooks`.
+  - `resume_after_sigterm` : un faux Claude qui envoie `SessionEnd{other}` au SIGTERM puis meurt avec le PTY est
+    relancé à la restauration.
 - **App** (fenêtres headless de gpui-kit) : pastilles et libellés, `◌` du titre, section Agents triée, ⌘J en tête,
   dialogue « Nouvel agent » au clavier, ⌘⌥T sous AZERTY, popover des limites périmées grisées, marqueurs
   d'attribution dans le diff, notification supprimée quand le terminal est visible (plateforme de test).
@@ -757,21 +917,25 @@ couleur nouvelle. Thèmes clair et sombre recalculés par `NyrisTokens` (J1).
 
 ### Vérification manuelle : non vérifiée, à faire par le propriétaire
 
-Mac AZERTY, `NYRIS_HOME` temporaire, Nyris lancé depuis `target/Nyris.app` (`scripts/macos-dev-app.sh`).
+Mac AZERTY, `NYRIS_HOME`, `CLAUDE_CONFIG_DIR` et `CODEX_HOME` temporaires (un compte de test connecté dans chacun),
+jamais les vrais `~/.claude` ni `~/.codex` ; Nyris lancé depuis `target/Nyris.app` (`scripts/macos-dev-app.sh`).
+Les variables sont aussi posées dans le terminal hors de Nyris qui sert de témoin.
 
-- **Intégrations** : activer Claude et Codex ; relire `~/.claude/settings.json` et `~/.codex/hooks.json` : entrées
-  d'Orca intactes, entrées Nyris marquées ; ouvrir Codex : aucune demande d'approbation ; `claude` dans iTerm : rien
+- **Intégrations** : y copier d'abord un `settings.json` avec une entrée de type Orca et un `statusLine`, et un
+  `hooks.json` avec une entrée approuvée ; activer Claude et Codex ; relire les deux fichiers : entrées tierces
+  intactes (égalité JSON), entrées Nyris marquées en fin, entrée tierce de Codex toujours approuvée ; ouvrir Codex : aucune demande d'approbation ; `claude` dans iTerm : rien
   de changé, `statusLine` d'origine affiché.
 - **États** : `claude` tapé à la main dans un terminal Nyris ; une invite → ambre ; une commande à permission →
   danger + notification (fenêtre au second plan) ; fin → succès, non-lu sur la carte, `◌` puis `●` dans le titre.
-- **Reprise** : trois agents (deux Claude, un Codex) en cours, redémarrer le Mac ; au retour, chacun repart sur sa
+- **Reprise** : trois agents (deux Claude, un Codex) en cours, et un omp lancé par Nyris, redémarrer le Mac ; au retour, chacun repart sur sa
   session sans clic, badge « relancé » ; un agent fini avant l'arrêt ne repart pas.
 - **Lancement** : ⌘⌥T ; « Nouvel espace » avec agent et invite et `wait-for-setup` ; commande rapide d'invite.
 - **Limites** : élément Claude après une réponse, élément Codex ; compte secondaire ajouté et connecté dans le
   terminal.
 - **Revue** : message de commit généré ; notes envoyées à Claude pendant qu'il travaille (en attente puis livrées) ;
   lignes d'agent marquées dans le diff ; guide de lecture d'une PR.
-- **Retrait** : couper chaque intégration ; fichiers revenus à l'état d'avant (diff avec la copie `.nyris-bak`).
+- **Retrait** : couper chaque intégration ; fichiers revenus à l'état d'avant (égalité JSON avec la copie
+  `.nyris-bak`) ; effacer le `NYRIS_HOME` temporaire avant de couper : le `statusLine` d'origine s'affiche encore.
 - **VoiceOver** : section Agents, pastille d'onglet, élément Limites.
 
 ## 7. Découpage en plans (décision)
@@ -800,13 +964,15 @@ J5).
   **Voies** : 1–2 d'abord ; puis démon (3–11) ∥ app (12 sur faux démon). **Livré** : chaque terminal Nyris montre si
   un agent y travaille (par OSC 7501, titre ou hooks posés à la main), sans encore rien installer.
 - **J6b — Intégrations, lancement, reprise** (12 tâches) :
-  1. écriture sûre des réglages JSON (fusion, marque, sauvegarde, `rename`) ;
-  2. intégration Claude (hooks, `statusLine` enchaîné), `AgentIntegrationGet/Set` ;
-  3. intégration Codex (`hooks.json`, approbation par `codex app-server`, confiance des dossiers `pre-trust`) ;
-  4. extension omp ;
-  5. sessions (`agent_sessions`, ouverture, fin, `clear`, `fork`) ;
+  1. écriture sûre des réglages JSON (fusion, marque, lien résolu, mode, octets comparés, sauvegarde 0600, `rename`) ;
+  2. intégration Claude (hooks selon la version, `statusLine` autonome), `AgentIntegrationGet/Set` ;
+  3. intégration Codex (`hooks.json` en ajout seul, approbation et déplacements par `codex app-server`,
+     `expectedVersion`, confiance du checkout principal) ;
+  4. démon partagé de Codex : `--no-daemon` dans le catalogue, fonction `codex` gardée dans `shell.rs` (zsh, bash,
+     fish) ;
+  5. sessions (`agent_sessions`, ouverture, fin choisie, `clear`, `fork`, seconde source `statusLine`) ;
   6. reprise après restauration, validation, garde-fou, `resumed_at` ;
-  7. `AgentLaunch` côté démon (shell puis commande, `--session-id`, permission) ;
+  7. `AgentLaunch` côté démon (shell puis commande, `--session-id` pour Claude et omp, permission) ;
   8. `wait-for-setup` (agents et `defaultTabs`) ;
   9. app : ⌘⌥T, menu ▾, dialogue « Nouvel agent… » ;
   10. app : section Agent de « Nouvel espace », agent dans `issueCommand` ;
@@ -851,10 +1017,12 @@ J5).
   7. attribution : `agent_lines`, `AttributionGet` ;
   8. app : marqueurs d'attribution dans le diff ;
   9. guides de lecture (démon et colonne du diff) ;
-  10. panneau Sessions (`AgentSessionList`, reprise depuis le panneau) ;
+  10. panneau Sessions (`AgentSessionList` sur `agent_sessions`, reprise depuis le panneau), puis, après la fusion
+      de J6d, les sessions trouvées par son scan (§5.16) ;
   11. bout en bout, notices, `features.md`.
 
-  **Voies** : démon (1–7, partie démon de 9–10) puis app (8, parties app de 9–10) ; 11. Un seul agent lourd, J6d à
+  **Voies** : démon (1–7, partie démon de 9–10) puis app (8, parties app de 9–10) ; 11. La fin de la tâche 10
+  attend la fusion de J6d ; tout le reste de J6e se livre sans J6d. Un seul agent lourd, J6d à
   côté. **À la fusion de J6d et J6e** : même règle ; J6e fusionne en second (il touche les vues de J5b et J5d).
 
 J6 n'est fini qu'après les cinq plans ; la condition de reprise est vérifiée à la fin de J6b.
@@ -889,7 +1057,7 @@ Numéros de `docs/features.md` sur `j3-projets`.
   environnement géré **écarté** (pas d'agent embarqué).
 - l. 270 enveloppe de Codex (WSL, Windows) → **J14** ; verrou de `CODEX_HOME` avec les comptes en J6d.
 - l. 271–302 intégrations dédiées : lancement et état (OSC 7501, titre, processus) en J6a pour tous ; omp (l. 296) en
-  J6b (extension, reprise) ; hooks, ACP, transcriptions et modèles des autres → **J14** (hooks) et **J7** (ACP) ;
+  J6b (`--session-id`, reprise ; extension d'omp → **J14**) ; hooks, ACP, transcriptions et modèles des autres → **J14** (hooks) et **J7** (ACP) ;
   l. 284 clés DeepSeek et l. 294 MiniMax (`[undocumented]`) → **J14** avec le stockage sûr.
 - l. 303 agents du catalogue seul → J6a.
 - l. 304 machine éveillée → J6c (macOS) ; Linux et Windows → **J14**.
@@ -951,22 +1119,29 @@ Chaque décision porte son coût si elle est fausse.
    terminal** — pourquoi : aucun serveur HTTP ; l'événement est réduit avant de quitter le hook. *Coût* : un
    lancement de binaire par événement (~5 ms) ; les événements d'outil sont asynchrones et peuvent arriver en retard.
 3. Décision : **hooks dans la configuration globale, inertes hors de Nyris, marqués, jamais par-dessus Orca** —
-   pourquoi : le propriétaire tape `claude` à la main. *Coût* : un shell de plus par événement hors de Nyris ; un
-   fichier de l'utilisateur modifié (sauvegarde, retrait exact).
-4. Décision : **`statusLine` enchaîné, pas remplacé** — pourquoi : celui d'Orca ou de l'utilisateur continue de marcher
-   et Nyris reçoit les limites. *Coût* : un script de plus à chaque rafraîchissement de la ligne de Claude, même hors
+   pourquoi : le propriétaire tape `claude` à la main. Le texte de la commande est figé et finit par `|| :` : il ne
+   sort jamais avec 2, ce qui bloquerait Claude. *Coût* : un shell de plus par événement hors de Nyris ; un fichier de
+   l'utilisateur modifié (lien résolu, mode gardé, sauvegarde 0600, retrait exact) ; changer la commande plus tard
+   redemande l'approbation de Codex.
+4. Décision : **`statusLine` enchaîné, l'original porté dans la commande elle-même** — pourquoi : celui d'Orca ou de
+   l'utilisateur continue de marcher, même si `NYRIS_HOME` disparaît, et Nyris reçoit les limites et la session. *Coût* : un script de plus à chaque rafraîchissement de la ligne de Claude, même hors
    de Nyris.
 5. Décision : **approbation des hooks et confiance de Codex par `codex app-server` (`hooks/list`,
-   `config/batchWrite`)**, pas de TOML édité à la main — pourquoi : le code de Codex calcule et écrit. *Coût* : dépend
+   `config/batchWrite` avec `expectedVersion`)**, entrées de Nyris ajoutées en fin, approbations tierces décalées
+   déplacées comme Orca, confiance sur le checkout principal seul — pourquoi : le code de Codex calcule et écrit, et
+   aucun hook tiers n'est neutralisé. *Coût* : dépend
    d'une API dite expérimentale ; repli : Codex demande lui-même l'approbation.
 6. Décision : **aucune écriture de la confiance de Claude** (`~/.claude.json`) — pourquoi : l'approbation par dépôt
    couvre ses worktrees ; le fichier est réécrit en continu. *Coût* : une question de Claude par dépôt jamais ouvert.
-7. Décision : **Nyris fixe `--session-id` des Claude qu'il lance, et relance chaque session non finie au premier
-   OSC 133 A après une restauration**, effort et permission rejoués, identifiant et dossier validés — pourquoi :
-   condition de reprise ; la reprise marche même hooks coupés pour ce que Nyris lance. *Coût* : un agent lancé à la
+7. Décision : **Nyris fixe `--session-id` des Claude et omp qu'il lance, et relance chaque session non close au
+   premier OSC 133 A après une restauration**, `--model` et `--effort` rejoués comme Orca, jamais le mode de
+   permission des hooks (`default` refusé, `bypassPermissions` jamais rejoué) ; seule une fin choisie clôt une session
+   (raisons `prompt_input_exit`, `logout`, `clear`, `resume`, invite du shell revenue, terminal fermé), un SIGTERM ou
+   un redémarrage la laisse reprenable — pourquoi : condition de reprise ; Claude envoie `SessionEnd` au SIGTERM. *Coût* : un agent lancé à la
    main avec hooks coupés n'est pas repris ; les 44 autres agents ne sont pas repris avant J14.
-8. Décision : **omp par une extension Nyris**, comme Orca — pourquoi : seule voie vers son identifiant de session.
-   *Coût* : une API d'extension relue chez Orca, à vérifier sur `omp --help` au plan.
+8. Décision : **omp lancé avec `--session-id` choisi par Nyris, état par OSC 7501, aucune extension en J6** —
+   pourquoi : `omp --help` confirme `--session-id` et `--resume` ; l'API d'extension n'est connue que par Orca.
+   *Coût* : un omp tapé à la main n'est pas repris ; l'envoi d'OSC 7501 par omp n'est pas vérifié.
 9. Décision : **l'agent démarre dans un shell** (commande écrite au premier OSC 133 A) — pourquoi : Orca ; shell
    retrouvé à la sortie ; même chemin que la reprise. *Coût* : 0,1 à 2 s de plus avant l'agent.
 10. Décision : **permission par défaut = celle de la CLI**, accès complet seulement sur choix — pourquoi : habitude du
@@ -976,8 +1151,8 @@ Chaque décision porte son coût si elle est fausse.
     ni pour un compte non abonné.
 12. Décision : **notifications par gpui depuis un `Nyris.app` de développement** (`scripts/macos-dev-app.sh`) —
     pourquoi : `UNUserNotificationCenter` exige un paquet ; `osascript` attribue la notification à Script Editor.
-    *Coût* : lancer Nyris depuis le paquet pour les avoir ; signature ad hoc : l'autorisation est redemandée à chaque
-    reconstruction (architecture §12) ; rien quand l'app est fermée (ntfy en J11).
+    *Coût* : lancer Nyris depuis le paquet pour les avoir ; notifications muettes (gpui n'a pas de son) ;
+    qu'une signature ad hoc fasse redemander l'autorisation à chaque reconstruction est à observer ; rien quand l'app est fermée (ntfy en J11).
 13. Décision : **réglages de notification, badge et machine éveillée aux défauts d'Orca** (fin et besoin activés,
     sonnerie, badge et éveil désactivés, supprimées sous les yeux) — pourquoi : défauts éprouvés. *Coût* : l'éveil est
     à activer pour les longues nuits d'agents.
@@ -985,7 +1160,7 @@ Chaque décision porte son coût si elle est fausse.
     pourquoi : `-p` approuve le dossier et lancerait les hooks du dépôt. *Coût* : l'agent ne peut pas lire de fichier
     hors du diff fourni.
 15. Décision : **envoi à un agent côté démon, attente du repos, amorce tapée pour Claude, livraison par empreinte
-    de l'invite** — pourquoi : l'app peut fermer ; Claude suit un collage seulement si une ligne tapée le demande
+    de l'invite entière composée** — pourquoi : l'app peut fermer ; Claude suit un collage seulement si une ligne tapée le demande
     (Orca). *Coût* : sans hooks, la livraison n'est jamais confirmée.
 16. Décision : **attribution par empreinte des lignes ajoutées, calculée dans le hook** — pourquoi : rien de code en
     base ; une retouche humaine rend la ligne humaine. *Coût* : écritures par shell non vues ; faux positifs sur une
@@ -1007,3 +1182,17 @@ Chaque décision porte son coût si elle est fausse.
 22. Décision : **découpage J6a → (J6b ∥ J6c) → (J6d ∥ J6e)**, 54 tâches — pourquoi : J6a livre les états seul ;
     intégrations et attention ne se touchent pas ; limites et revue dépendent des intégrations de J6b. *Coût* : la
     condition de reprise n'est vérifiable qu'à la fin de J6b.
+23. Décision : **Codex lancé avec `--no-daemon`, et fonction `codex` gardée dans l'intégration au shell**, comme Orca
+    — pourquoi : le serveur partagé de Codex exécute les hooks avec l'environnement du premier terminal. *Coût* : une
+    fonction de plus dans le shell de l'utilisateur ; sans elle, Codex retombe sur OSC 7501.
+24. Décision : **OSC 7501 et OSC 133 A tenus pour forgeables** : sonde et rapports seulement avec un agent au premier
+    plan, clôture sur 133 A seulement avec la sonde `IDLE`, réponse 7501 avant celle à DA1 — pourquoi : n'importe
+    quelle sortie passe par le scanner. *Coût* : un agent hors du catalogue n'a pas d'état 7501 ; un pty-host d'avant J6
+    non plus, tant qu'il n'est pas redémarré.
+25. Décision : **ordre par `stamp_ms` (plus ancien jeté), `UserPromptSubmit` et outils asynchrones, pid de l'agent
+    vérifié, `NYRIS_*` retirées des enfants du démon, dossier d'attente vidé en marche** — pourquoi : un événement en
+    retard ou un agent imbriqué ne doit ni rallumer un état ni remplacer la session. *Coût* : un événement légitime
+    arrivé avec un `stamp_ms` plus ancien est perdu ; l'événement suivant corrige l'état.
+26. Décision : **le panneau Sessions de J6e part sur `agent_sessions` ; la découverte par le scan de J6d est sa
+    dernière tâche, après la fusion de J6d** — pourquoi : J6e reste livrable seul, sans alourdir J6a. *Coût* : une
+    tâche de J6e attend J6d.
