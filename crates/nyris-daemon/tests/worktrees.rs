@@ -640,3 +640,170 @@ async fn create_links_and_copies() {
     let src = path.join("src").symlink_metadata().unwrap();
     assert!(src.is_dir() && path.join("src/main.rs").exists());
 }
+
+/// Archive `script` dans un `orca.yaml`.
+fn archive_yaml(script: &str) -> String {
+    format!(
+        "scripts:\n  archive: |\n    {}\n",
+        script.replace('\n', "\n    ")
+    )
+}
+
+/// Supprime l'espace de `f` et attend la fin de l'opération.
+async fn delete(f: &Fixture, req: v1::WorkspaceDelete) -> v1::operation_done::Outcome {
+    let mut events = f.conn.events();
+    let req = v1::WorkspaceDelete {
+        workspace_id: f.ws.clone(),
+        ..req
+    };
+    let op = f.conn.workspace_delete(req).await.unwrap();
+    let done = timeout(WAIT, async {
+        loop {
+            match events.recv().await.unwrap().kind {
+                Some(v1::event::Kind::OperationDone(d)) if d.op_id == op => return d.outcome,
+                _ => {}
+            }
+        }
+    });
+    done.await.expect("suppression jamais finie").unwrap()
+}
+
+fn removed(outcome: v1::operation_done::Outcome) -> v1::OperationResult {
+    match outcome {
+        v1::operation_done::Outcome::Result(r) => r,
+        other => panic!("suppression attendue : {other:?}"),
+    }
+}
+
+/// Archive en échec : la suppression s'arrête aussitôt (C3), sortie dans l'erreur, worktree présent ;
+/// « Supprimer quand même » : supprimé, l'archive a tourné de nouveau.
+#[tokio::test]
+async fn archive_failure_blocks() {
+    let mut home = Home::new().await;
+    let script = "echo boum >> \"$ORCA_ROOT_PATH/../trace\"\necho boum\nexit 1";
+    let f = home.with_worktree("wt", &archive_yaml(script)).await;
+    let check = f.conn.workspace_delete_check(&f.ws).await.unwrap();
+    assert_eq!(
+        (check.archive_source.as_str(), check.archive_trusted),
+        ("file", false)
+    );
+    assert_eq!(check.archive_script, script);
+    let approve = v1::WorkspaceDelete {
+        approved_archive_hash: check.archive_hash.clone(),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    match delete(&f, approve.clone()).await {
+        v1::operation_done::Outcome::Error(e) => {
+            assert_eq!(e.code, "archive_hook_failed");
+            assert!(e.message.contains("boum"), "{}", e.message);
+        }
+        other => panic!("échec attendu : {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(f.path.join(".git").exists());
+    assert!(
+        f.conn
+            .workspace_delete_check(&f.ws)
+            .await
+            .unwrap()
+            .archive_trusted
+    );
+
+    let anyway = v1::WorkspaceDelete {
+        ignore_archive_failure: true,
+        ..approve
+    };
+    let result = removed(delete(&f, anyway).await);
+    assert_eq!(result.archive_hash, check.archive_hash);
+    assert!(!f.path.exists());
+    assert_eq!(lines(&home.root().join("trace")), ["boum", "boum"]);
+}
+
+/// Script du fichier jamais approuvé : pas lancé, averti, worktree supprimé quand même.
+#[tokio::test]
+async fn untrusted_archive_skipped() {
+    let mut home = Home::new().await;
+    let f = home
+        .with_worktree("wt", &archive_yaml("touch \"$ORCA_ROOT_PATH/lance\""))
+        .await;
+    let result = removed(delete(&f, Default::default()).await);
+    assert_eq!(result.warnings, ["archive_untrusted"]);
+    assert_eq!(result.archive_hash, "");
+    assert!(!f.repo.join("lance").exists());
+    assert!(!f.path.exists());
+}
+
+/// Empreinte approuvée dans la demande : le script tourne dans le worktree, terminal « Archive » de
+/// l'espace ; l'empreinte est rendue et retenue.
+#[tokio::test]
+async fn approved_archive_runs() {
+    let mut home = Home::new().await;
+    let script = "pwd > \"$ORCA_ROOT_PATH/lance\"";
+    let f = home.with_worktree("wt", &archive_yaml(script)).await;
+    let hash = f
+        .conn
+        .workspace_delete_check(&f.ws)
+        .await
+        .unwrap()
+        .archive_hash;
+    let approve = v1::WorkspaceDelete {
+        approved_archive_hash: hash.clone(),
+        ..Default::default()
+    };
+    let result = removed(delete(&f, approve).await);
+    assert_eq!((result.archive_hash, result.warnings.len()), (hash, 0));
+    assert_eq!(lines(&f.repo.join("lance")), [f.path.to_str().unwrap()]);
+    assert!(!f.path.exists());
+}
+
+/// Après la suppression, une relecture des worktrees ne fait reparaître aucune carte « disparu ».
+#[tokio::test]
+async fn delete_leaves_no_gone_card() {
+    let mut home = Home::new().await;
+    let f = home.with_worktree("wt", "").await;
+    removed(delete(&f, Default::default()).await);
+    f.conn.project_refresh(&f.project).await.unwrap();
+    let s = snapshot(&f.conn).await;
+    let path = f.path.to_str().unwrap();
+    assert!(
+        s.workspaces.iter().all(|w| w.id != f.ws && w.path != path),
+        "{:?}",
+        s.workspaces
+    );
+    assert!(s.operations.is_empty(), "{:?}", s.operations);
+}
+
+/// Terminal vivant de l'espace : fermé par la suppression.
+#[tokio::test]
+async fn terminals_closed_on_delete() {
+    let mut home = Home::new().await;
+    let f = home.with_worktree("wt", "").await;
+    let mut events = f.conn.events();
+    let create = v1::TerminalCreate {
+        workspace_id: f.ws.clone(),
+        cwd: f.path.to_str().unwrap().into(),
+        ..Default::default()
+    };
+    let terminal = f.conn.terminal_create(create).await.unwrap();
+    assert_eq!(
+        f.conn
+            .workspace_delete_check(&f.ws)
+            .await
+            .unwrap()
+            .live_terminals,
+        1
+    );
+    removed(delete(&f, Default::default()).await);
+    let exited = timeout(WAIT, async {
+        loop {
+            if let Some(v1::event::Kind::TerminalExited(e)) = events.recv().await.unwrap().kind
+                && e.terminal_id == terminal
+            {
+                return;
+            }
+        }
+    });
+    exited.await.expect("TerminalExited attendu");
+    assert!(!f.path.exists());
+}

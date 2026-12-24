@@ -346,10 +346,21 @@ pub(crate) enum ScriptSource {
 
 /// Setup à lancer selon `commandSourcePolicy`. Script local fait d'espaces : absent.
 pub(crate) fn effective_setup(local: &LocalHooks, file: Option<&RepoConfig>) -> ScriptSource {
+    let file = file.and_then(|f| f.setup.as_deref());
+    effective(&local.setup, file, &local.command_source)
+}
+
+/// Archive à lancer, selon la même politique que le setup.
+pub(crate) fn effective_archive(local: &LocalHooks, file: Option<&RepoConfig>) -> ScriptSource {
+    let file = file.and_then(|f| f.archive.as_deref());
+    effective(&local.archive, file, &local.command_source)
+}
+
+fn effective(local: &str, file: Option<&str>, policy: &str) -> ScriptSource {
     let some = |s: &str| Some(s.trim().to_owned()).filter(|s| !s.is_empty());
-    let local_script = some(&local.setup);
-    let file_script = file.and_then(|f| f.setup.as_deref()).and_then(some);
-    let (local, file) = match local.command_source.as_str() {
+    let local_script = some(local);
+    let file_script = file.and_then(some);
+    let (local, file) = match policy {
         "local-only" => (local_script, None),
         "shared-only" => (None, file_script),
         "run-both" => (local_script, file_script),
@@ -820,6 +831,16 @@ commands:
             }
             assert_eq!(&got("l", Some("f")), two, "{policy} les deux");
             assert_eq!(&effective_setup(&hooks(policy, "l"), None), only_local);
+            // L'archive suit la même politique, sur ses propres clés.
+            let archive = LocalHooks {
+                archive: "l".into(),
+                ..hooks(policy, "autre")
+            };
+            let config = RepoConfig {
+                archive: Some("f".into()),
+                ..file(Some("autre"))
+            };
+            assert_eq!(&effective_archive(&archive, Some(&config)), two);
         }
     }
 

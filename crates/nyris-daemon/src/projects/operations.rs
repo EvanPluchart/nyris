@@ -75,7 +75,7 @@ pub(crate) struct OpHandle {
 }
 
 /// Inscrit une opération et l'annonce. `op` : `kind`, `project_id`, `workspace_id`, `label` et `retry` ;
-/// `op_id` est posé ici. Arrêt commencé : `db`.
+/// `op_id` est posé ici. Arrêt commencé : `db` ; une autre en cours sur le même espace : `conflict`.
 pub(crate) fn start(projects: &Arc<Projects>, op: v1::Operation) -> Result<OpHandle, v1::Error> {
     let op_id = uuid::Uuid::now_v7().to_string();
     let (cancel, cancelled) = watch::channel(false);
@@ -84,6 +84,12 @@ pub(crate) fn start(projects: &Arc<Projects>, op: v1::Operation) -> Result<OpHan
         // Sous le même verrou que `shutdown` : aucune opération ne lui échappe.
         if ops.closing {
             return Err(err("db", "daemon shutting down"));
+        }
+        // Une seule en cours par espace (suppression) : vérifié et inscrit sous le même verrou.
+        let running = |e: &Entry| e.op.workspace_id == op.workspace_id && e.op.error.is_none();
+        if !op.workspace_id.is_empty() && ops.list.iter().any(running) {
+            let message = format!("workspace {} is already being changed", op.workspace_id);
+            return Err(err("conflict", message));
         }
         let op = v1::Operation {
             op_id: op_id.clone(),
@@ -398,6 +404,30 @@ mod tests {
         op.progress("Réception", Some(1), "c");
         op.progress("Résolution", Some(1), "d");
         assert_eq!(count(&mut events), [2, 0, 0]);
+    }
+
+    /// Une opération en cours sur un espace : une seconde est refusée (`conflict`) ; finie en erreur, elle
+    /// ne bloque plus. Sans espace (création, clonage), aucune limite.
+    #[test]
+    fn one_running_operation_per_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let delete = |ws: &str| v1::Operation {
+            kind: "delete".into(),
+            workspace_id: ws.into(),
+            ..op("x")
+        };
+        let first = start(&projects, delete("w")).unwrap();
+        assert_eq!(
+            start(&projects, delete("w")).err().unwrap().code,
+            "conflict"
+        );
+        let other = start(&projects, delete("v")).unwrap();
+        let (a, b) = (start(&projects, op("a")), start(&projects, op("b")));
+        assert!(a.is_ok() && b.is_ok());
+        first.done(Err(err("archive_hook_failed", "boom")));
+        let again = start(&projects, delete("w")).unwrap();
+        drop((other, again, a, b));
     }
 
     /// Arrêt : opération annulée et attendue, les suivantes refusées.

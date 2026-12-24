@@ -444,6 +444,26 @@ impl Db {
         }))
     }
 
+    /// Retire `name` de l'emplacement : un nom généré n'est jamais repris. Déjà retiré (casse ignorée) :
+    /// rien.
+    pub fn retire(&self, checkout_id: &str, name: &str) -> rusqlite::Result<()> {
+        let (mut names, _) = self.retired(checkout_id)?;
+        if names
+            .iter()
+            .any(|n| n.to_lowercase() == name.to_lowercase())
+        {
+            return Ok(());
+        }
+        names.push(name.to_owned());
+        let json = serde_json::to_string(&names).unwrap_or_else(|_| "[]".into());
+        self.conn.execute(
+            "INSERT INTO retired_names (checkout_id, names_json) VALUES (?1, ?2) \
+             ON CONFLICT(checkout_id) DO UPDATE SET names_json = excluded.names_json",
+            [checkout_id, &json],
+        )?;
+        Ok(())
+    }
+
     /// Empreintes approuvées des scripts `kind` du fichier `file`, plus récente d'abord.
     pub fn trust_hashes(
         &self,
@@ -755,5 +775,24 @@ mod tests {
             db.trust_hashes("c", "nyris.yaml", "setup").unwrap(),
             ["autre"]
         );
+    }
+
+    #[test]
+    fn retire_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("nyris.db")).unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO projects (id, name, kind, badge_color, created_at, updated_at)
+                   VALUES ('p', 'p', 'git', '', 1, 1);
+                 INSERT INTO checkouts (id, project_id, host_id, path, setup_method)
+                   VALUES ('c', 'p', 'local', '/r/p', '');",
+            )
+            .unwrap();
+        for name in ["nautilus", "Nautilus", "coral-2", "nautilus"] {
+            db.retire("c", name).unwrap();
+        }
+        let want = (vec!["nautilus".to_owned(), "coral-2".to_owned()], 0);
+        assert_eq!(db.retired("c").unwrap(), want);
     }
 }

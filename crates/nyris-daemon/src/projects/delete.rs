@@ -1,27 +1,1004 @@
-//! Suppression d'un espace et de sa branche : vérification et opération.
+//! Suppression d'un espace (worktree) et de sa branche : vérification et opération.
+//!
+//! Étapes d'Orca (MIT, commit `aa011193`, `src/main/ipc/worktrees/removal/execute-worktree-removal.ts` et
+//! `src/renderer/src/components/sidebar/workspace-actions/deletion/delete-worktree-flow.ts`), code écrit
+//! pour Nyris. Rien n'est effacé ici que git ne liste comme worktree lié de l'emplacement : ni le checkout
+//! principal, ni un autre worktree, ni la cible d'un lien partagé (délié avant, et seulement s'il est le
+//! nôtre).
+
+use std::ffi::OsStr;
+use std::path::Path;
+use std::time::Duration;
 
 use nyris_protocol::v1;
 
-use super::err;
-use super::operations::OpCtx;
+use super::config::{self, LocalHooks};
+use super::creatures::CREATURES;
+use super::discovery::{db_err, refresh_lock};
+use super::git::{self, Mode, WorktreeEntry};
+use super::mutate::{forget_rows, forgotten};
+use super::naming::{Naming, branch_segment, workspace_settings};
+use super::operations::{self, OpCtx, OpHandle};
+use super::runner::{ARCHIVE_TIMEOUT, run_archive};
+use super::trust::Setup;
+use super::{bases, err, path_key, shared_files};
+use crate::db::{CheckoutRow, WorkspaceRow};
+use crate::server::close_workspaces;
 
+/// Fichiers modifiés listés au plus.
+const MAX_DIRTY: usize = 50;
+/// Attente de la mort des terminaux fermés avant que git efface le dossier.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// Noms essayés pour une branche de sauvegarde.
+const MAX_TRIES: u32 = 100;
+
+/// L'espace visé. `checkout` : absent pour un espace hors emplacement.
+struct Target {
+    ws: WorkspaceRow,
+    checkout: Option<CheckoutRow>,
+    /// `main`, `folder` ou `worktree`.
+    mode: &'static str,
+}
+
+fn target(ctx: &OpCtx, workspace_id: &str) -> Result<Target, v1::Error> {
+    let db = ctx.projects.db();
+    let ws = db.workspace(workspace_id).map_err(db_err)?;
+    let unknown = || {
+        err(
+            "unknown_workspace",
+            format!("unknown workspace {workspace_id}"),
+        )
+    };
+    let ws = ws.ok_or_else(unknown)?;
+    let checkouts = db.checkouts().map_err(db_err)?;
+    let projects = db.projects().map_err(db_err)?;
+    // Avant `path_key`, qui lit le disque.
+    drop(db);
+    let checkout = checkouts
+        .into_iter()
+        .find(|c| Some(&c.id) == ws.checkout_id.as_ref());
+    let folder = checkout.as_ref().is_some_and(|c| {
+        projects
+            .iter()
+            .any(|p| p.id == c.project_id && p.kind == "folder")
+    });
+    let root = |c: &CheckoutRow| path_key(Path::new(&c.path)) == path_key(Path::new(&ws.path));
+    let mode = match &checkout {
+        None => "folder",
+        _ if folder || ws.kind == "folder" => "folder",
+        Some(c) if ws.kind == "main" || root(c) => "main",
+        Some(_) => "worktree",
+    };
+    Ok(Target { ws, checkout, mode })
+}
+
+/// Worktree lié de `t` tel que git le liste, et les autres ; dossier disparu ou inconnu de git :
+/// `not_found`. Le premier de la liste, le checkout principal, n'est jamais rendu.
+async fn listed(t: &Target) -> Result<(WorktreeEntry, Vec<WorktreeEntry>), v1::Error> {
+    let gone = || err("not_found", format!("the worktree is gone: {}", t.ws.path));
+    let Some(checkout) = t.checkout.as_ref().filter(|_| t.mode == "worktree") else {
+        return Err(err("invalid_argument", "not a worktree"));
+    };
+    if t.ws.gone_at.is_some() || !Path::new(&t.ws.path).is_dir() {
+        return Err(gone());
+    }
+    let mut list = git::worktrees(Path::new(&checkout.path)).await?;
+    let key = path_key(Path::new(&t.ws.path));
+    let at = list.iter().skip(1).position(|e| path_key(&e.path) == key);
+    let entry = list.remove(at.ok_or_else(gone)? + 1);
+    Ok((entry, list))
+}
+
+/// Dossiers partagés déclarés par le fichier du checkout principal.
+fn shared(repo: &Path) -> Vec<String> {
+    let file = config::read(repo).and_then(Result::ok).unwrap_or_default();
+    shared_files::shared_dirs(&file.shared_directories)
+}
+
+/// Un lien est à `worktree/rel` ; `Some(true)` : le nôtre, qui mène au dossier du checkout principal.
+fn link_at(worktree: &Path, repo: &Path, rel: &str) -> Option<bool> {
+    let link = worktree.join(rel);
+    let meta = link.symlink_metadata().ok()?;
+    meta.file_type().is_symlink().then(|| {
+        std::fs::read_link(&link).is_ok_and(|to| path_key(&to) == path_key(&repo.join(rel)))
+    })
+}
+
+/// Chemins de `git status --porcelain -z` : `XY <chemin>`, suivi de l'ancien chemin pour un renommage ou
+/// une copie.
+fn status_paths(out: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut fields = out.split('\0');
+    while let Some(field) = fields.next() {
+        let Some(path) = field.get(3..).filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        if field.starts_with(['R', 'C']) {
+            fields.next();
+        }
+        paths.push(path.to_owned());
+    }
+    paths
+}
+
+/// Changements non commités de `worktree`, sans nos liens partagés (git les voit comme des fichiers non
+/// suivis : `node_modules/` ne désigne qu'un dossier).
+async fn dirty_files(
+    worktree: &Path,
+    repo: &Path,
+    shared: &[String],
+) -> Result<Vec<String>, v1::Error> {
+    let out = git::git(worktree, &["status", "--porcelain", "-z"], &[], Mode::Read).await?;
+    let ours = |path: &str| {
+        let rel = path.trim_end_matches('/');
+        shared.iter().any(|d| d == rel) && link_at(worktree, repo, rel) == Some(true)
+    };
+    let paths = status_paths(&out).into_iter();
+    Ok(paths.filter(|p| !ours(p)).collect())
+}
+
+fn short(entry: &WorktreeEntry) -> Option<&str> {
+    entry.branch.as_deref()?.strip_prefix("refs/heads/")
+}
+
+/// `WorkspaceDeleteCheck` : ce que la suppression emporterait. Lit seulement.
 pub(crate) async fn check(
-    _ctx: &OpCtx,
-    _req: v1::WorkspaceDeleteCheck,
+    ctx: &OpCtx,
+    req: v1::WorkspaceDeleteCheck,
 ) -> Result<v1::response::Result, v1::Error> {
-    Err(err("unknown_method", "not implemented yet"))
+    let t = target(ctx, &req.workspace_id)?;
+    let live = ctx.terminals.live_by_workspace();
+    let mut c = v1::DeleteCheck {
+        mode: t.mode.into(),
+        path: t.ws.path.clone(),
+        live_terminals: live.get(&t.ws.id).copied().unwrap_or(0),
+        ..Default::default()
+    };
+    let (Some(checkout), "worktree") = (&t.checkout, t.mode) else {
+        return Ok(v1::response::Result::DeleteCheck(c));
+    };
+    let (entry, _) = listed(&t).await?;
+    let repo = Path::new(&checkout.path);
+    c.branch = short(&entry).unwrap_or_default().into();
+    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo)).await?;
+    c.dirty = !dirty.is_empty();
+    c.dirty_files = dirty.into_iter().take(MAX_DIRTY).collect();
+    // Script du checkout principal, comme Orca : celui du worktree vient d'une branche jamais relue.
+    let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
+    let archive = Setup::load_archive(repo, hooks).await?;
+    let info = archive.info(&ctx.projects.db(), &checkout.id, String::new());
+    c.archive_script = info.script;
+    c.archive_hash = info.hash;
+    c.archive_trusted = info.trusted;
+    c.archive_file = info.file;
+    c.archive_source = info.source;
+    Ok(v1::response::Result::DeleteCheck(c))
 }
 
+/// `WorkspaceDelete` : refus immédiats (dont `dirty_worktree`), puis l'opération, dans sa propre tâche.
 pub(crate) async fn start(
-    _ctx: &OpCtx,
-    _req: v1::WorkspaceDelete,
+    ctx: &OpCtx,
+    req: v1::WorkspaceDelete,
 ) -> Result<v1::response::Result, v1::Error> {
-    Err(err("unknown_method", "not implemented yet"))
+    let t = target(ctx, &req.workspace_id)?;
+    let Some(checkout) = t.checkout.clone().filter(|_| t.mode == "worktree") else {
+        let message = "the main checkout and folder spaces are removed from Nyris, never deleted";
+        return Err(err("invalid_argument", message));
+    };
+    // Avant git : le worktree d'une suppression en cours peut être à moitié effacé. `operations::start`
+    // tranche les demandes simultanées.
+    let running = |op: &v1::Operation| op.workspace_id == t.ws.id && op.error.is_none();
+    if ctx.projects.operations.list().iter().any(running) {
+        return Err(err("conflict", "this workspace is already being deleted"));
+    }
+    listed(&t).await?;
+    let repo = Path::new(&checkout.path);
+    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo)).await?;
+    if !dirty.is_empty() && !req.force {
+        let message = format!("{} uncommitted change(s) would be lost", dirty.len());
+        return Err(err("dirty_worktree", message));
+    }
+    let name = Path::new(&t.ws.path).file_name().unwrap_or_default();
+    let label = t.ws.display_name.clone();
+    let op = operations::start(
+        &ctx.projects,
+        v1::Operation {
+            kind: "delete".into(),
+            project_id: checkout.project_id.clone(),
+            workspace_id: t.ws.id.clone(),
+            label: label.unwrap_or_else(|| name.to_string_lossy().into()),
+            ..Default::default()
+        },
+    )?;
+    let started = v1::OperationStarted {
+        op_id: op.op_id.clone(),
+    };
+    let ctx = ctx.clone();
+    // Hors de la requête, qui tient la barrière d'écriture : la tâche la prend à chaque écriture.
+    tokio::spawn(async move {
+        let outcome = delete(&ctx, &op, &req).await;
+        if let Err(e) = &outcome {
+            tracing::warn!(op = %op.op_id, code = %e.code, "suppression d'espace : {}", e.message);
+        }
+        op.done(outcome);
+    });
+    Ok(v1::response::Result::OperationStarted(started))
 }
 
+/// Archive, terminaux, worktree, lignes et nom, branche.
+async fn delete(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    req: &v1::WorkspaceDelete,
+) -> Result<v1::OperationResult, v1::Error> {
+    op.progress("Préparation", None, "");
+    let checkout = target(ctx, &req.workspace_id)?.checkout;
+    let checkout_id = checkout.map(|c| c.id).unwrap_or_default();
+    let _serial = op
+        .or_cancelled(ctx.projects.operations.serial(&checkout_id))
+        .await?;
+    // Relu : l'attente a pu être longue.
+    let t = target(ctx, &req.workspace_id)?;
+    let (entry, others) = listed(&t).await?;
+    let ws = &t.ws;
+    let Some(checkout) = &t.checkout else {
+        return Err(err("invalid_argument", "not a worktree"));
+    };
+    let (repo, path) = (Path::new(&checkout.path), Path::new(&ws.path));
+    // `git worktree remove` effacerait aussi un worktree logé dans le nôtre.
+    let inside = format!("{}/", path_key(path));
+    if others
+        .iter()
+        .any(|o| path_key(&o.path).starts_with(&inside))
+    {
+        return Err(err(
+            "invalid_argument",
+            "another worktree lives inside this one",
+        ));
+    }
+    let mut result = v1::OperationResult {
+        project_id: checkout.project_id.clone(),
+        workspace_id: ws.id.clone(),
+        ..Default::default()
+    };
+    archive(ctx, op, req, checkout, ws, &mut result).await?;
+
+    // Dernière occasion d'annuler : ensuite, tout va au bout.
+    op.progress("Suppression", None, "");
+    op.check()?;
+    let name = path.file_name().unwrap_or_default();
+    let name = name.to_string_lossy().into_owned();
+    // Avant que git oublie la HEAD du worktree.
+    let saved = match entry.detached {
+        true => save_commits(repo, &entry.head, &name).await,
+        false => None,
+    };
+    let removed = remove(ctx, req, repo, path, &ws.id).await;
+    if let Err(e) = removed {
+        if let Some(saved) = &saved {
+            drop_branch(repo, saved, &entry.head).await;
+        }
+        return Err(e);
+    }
+    let generated = generated(&name, &workspace_settings(&ctx.settings).naming);
+    forget(ctx, &checkout.id, ws, generated.then_some(name.as_str())).await?;
+
+    match (saved, short(&entry)) {
+        (Some(saved), _) => result.saved_branch = saved,
+        (None, Some(branch)) if ws.preserve_branch => {
+            tracing::info!(branch, "branche choisie à la création : gardée");
+            result.branch_kept = true;
+        }
+        (None, Some(branch)) if merged(repo, ws, branch).await => {
+            let operands = [OsStr::new(branch)];
+            let deleted = git::git(repo, &["branch", "-D"], &operands, Mode::Write).await;
+            if let Err(e) = deleted {
+                tracing::warn!(branch, "branche gardée : {}", e.message);
+                result.branch_kept = true;
+            }
+        }
+        (None, Some(_)) => result.branch_kept = true,
+        (None, None) => {}
+    }
+    Ok(result)
+}
+
+/// Script d'archive du checkout principal, avant tout le reste : local, approuvé, ou approuvé par
+/// `approved_archive_hash` (retenu). Part du fichier non approuvée : sautée, `archive_untrusted` ; la
+/// part locale, écrite dans Nyris, tourne quand même. Un échec bloque, sauf `ignore_archive_failure`.
+async fn archive(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    req: &v1::WorkspaceDelete,
+    checkout: &CheckoutRow,
+    ws: &WorkspaceRow,
+    result: &mut v1::OperationResult,
+) -> Result<(), v1::Error> {
+    let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
+    let archive = Setup::load_archive(Path::new(&checkout.path), hooks).await?;
+    if archive.is_empty() {
+        return Ok(());
+    }
+    let info = archive.info(&ctx.projects.db(), &checkout.id, String::new());
+    let local = archive.local();
+    let approved = {
+        let _gate = ctx.writes.enter().await?;
+        op.check()?;
+        let db = ctx.projects.db();
+        archive.approve(&db, &checkout.id, &req.approved_archive_hash, false)
+    };
+    let script = match approved {
+        Ok(script) => {
+            // Vide pour un script seulement local.
+            result.archive_hash = info.hash;
+            script
+        }
+        Err(e) if e.code == "setup_trust_mismatch" => {
+            result.warnings.push("archive_untrusted".into());
+            match local {
+                Some(local) => local,
+                None => return Ok(()),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    op.progress("Archive", None, "");
+    let ran = run_archive(ctx, ws, &script, ARCHIVE_TIMEOUT);
+    match op.or_cancelled(ran).await? {
+        Ok(()) => Ok(()),
+        Err(output) if req.ignore_archive_failure => {
+            tracing::warn!(workspace = %ws.id, "archive en échec, ignoré : {output}");
+            Ok(())
+        }
+        Err(output) => Err(err("archive_hook_failed", output)),
+    }
+}
+
+/// Terminaux fermés, liens partagés déliés, puis `git worktree remove`. Un lien partagé qui n'est pas le
+/// nôtre, ou qui reste : `shared_link_left`, et git n'est pas appelé. Échec : les liens sont remis.
+async fn remove(
+    ctx: &OpCtx,
+    req: &v1::WorkspaceDelete,
+    repo: &Path,
+    path: &Path,
+    workspace_id: &str,
+) -> Result<(), v1::Error> {
+    let shared = shared(repo);
+    let left = || {
+        let left = shared.iter().find(|rel| link_at(path, repo, rel).is_some());
+        left.map(|rel| {
+            err(
+                "shared_link_left",
+                format!("a link stays at {rel}: nothing deleted"),
+            )
+        })
+    };
+    // ponytail: vérifié ici, avant `unlink_shared` qui délie tout lien ; la version de T6 (854a39b) le fait
+    // elle-même et rend `links_left` : à reprendre une fois appliquée.
+    if let Some(rel) = shared
+        .iter()
+        .find(|rel| link_at(path, repo, rel) == Some(false))
+    {
+        let message = format!("{rel} links somewhere else: nothing deleted");
+        return Err(err("shared_link_left", message));
+    }
+    close_terminals(ctx, workspace_id).await;
+    // Nos liens d'abord : git n'a pas à décider s'il les suit (une jonction, sous Windows).
+    shared_files::unlink_shared(path, &shared);
+    let removed = match left() {
+        Some(e) => Err(e),
+        None => {
+            let mut args = vec!["worktree", "remove"];
+            if req.force {
+                args.push("--force");
+            }
+            let removed = git::git(repo, &args, &[path.as_os_str()], Mode::Long).await;
+            // Sali depuis la vérification (par l'archive, par exemple).
+            removed.map_err(|e| match e.message.contains("--force") && !req.force {
+                true => err("dirty_worktree", e.message),
+                false => e,
+            })
+        }
+    };
+    if removed.is_err() {
+        shared_files::link_shared(repo, path, &shared).await;
+    }
+    removed.map(drop)
+}
+
+/// Ferme les terminaux de l'espace et attend leur mort, `CLOSE_WAIT` au plus.
+async fn close_terminals(ctx: &OpCtx, workspace_id: &str) {
+    let mut events = ctx.terminals.events();
+    let _ = close_workspaces(&ctx.terminals, Ok(vec![workspace_id.to_owned()])).await;
+    let dead = async {
+        while ctx.terminals.live_by_workspace().contains_key(workspace_id) {
+            if let Err(tokio::sync::broadcast::error::RecvError::Closed) = events.recv().await {
+                return;
+            }
+        }
+    };
+    if tokio::time::timeout(CLOSE_WAIT, dead).await.is_err() {
+        tracing::warn!(workspace_id, "terminaux encore vivants à la suppression");
+    }
+}
+
+/// HEAD détachée sur `head` : s'il porte des commits qu'aucune branche (locale ou distante) n'a, branche
+/// `nyris/sauvegarde-<nom>` (`-2`, `-3`… si prise) créée dessus, et rendue.
+async fn save_commits(repo: &Path, head: &str, name: &str) -> Option<String> {
+    let args = [
+        "rev-list",
+        "-n",
+        "1",
+        head,
+        "--not",
+        "--branches",
+        "--remotes",
+    ];
+    let alone = git::git(repo, &args, &[], Mode::Read).await;
+    if !alone.is_ok_and(|out| !out.trim().is_empty()) {
+        return None;
+    }
+    let segment = branch_segment(name, cfg!(windows));
+    let segment = if segment.is_empty() {
+        "espace"
+    } else {
+        &segment
+    };
+    let stem = format!("nyris/sauvegarde-{segment}");
+    for n in 1..=MAX_TRIES {
+        let branch = match n {
+            1 => stem.clone(),
+            n => format!("{stem}-{n}"),
+        };
+        let taken = bases::commit(repo, &format!("refs/heads/{branch}")).await;
+        if taken.ok()?.is_some() {
+            continue;
+        }
+        let operands = [OsStr::new(&branch), OsStr::new(head)];
+        return match git::git(repo, &["branch"], &operands, Mode::Write).await {
+            Ok(_) => Some(branch),
+            Err(e) => {
+                tracing::error!(head, "commits non sauvés : {}", e.message);
+                None
+            }
+        };
+    }
+    None
+}
+
+/// Retire `branch` si elle pointe encore sur `tip`.
+async fn drop_branch(repo: &Path, branch: &str, tip: &str) {
+    let at = bases::commit(repo, &format!("refs/heads/{branch}")).await;
+    if at.is_ok_and(|at| at.as_deref() == Some(tip)) {
+        let operands = [OsStr::new(branch)];
+        let _ = git::git(repo, &["branch", "-D"], &operands, Mode::Write).await;
+    }
+}
+
+/// `branch` est contenue dans la base de l'espace (rangée, sinon détectée, relue par `pin`), et n'est pas
+/// la branche par défaut. Base introuvable : non.
+async fn merged(repo: &Path, ws: &WorkspaceRow, branch: &str) -> bool {
+    let detected = match bases::detect(repo).await.as_str() {
+        "" => None,
+        d => bases::pin(repo, d).await.ok(),
+    };
+    let default = detected
+        .as_ref()
+        .map(|d| d.remote.as_ref().map_or(&d.name, |(_, b)| b));
+    if default.is_some_and(|d| d == branch) {
+        return false;
+    }
+    // Rangée, elle a pu disparaître depuis.
+    let stored = match ws.base_ref.as_deref().filter(|b| !b.is_empty()) {
+        Some(b) => bases::pin(repo, b).await.ok(),
+        None => None,
+    };
+    let Some(base) = stored.or(detected) else {
+        return false;
+    };
+    let tip = format!("refs/heads/{branch}");
+    let args = ["merge-base", "--is-ancestor", &tip, &base.rev];
+    git::git(repo, &args, &[], Mode::Read).await.is_ok()
+}
+
+/// Efface l'espace (et toute ligne parue à son chemin), sa disposition, et remonte ses enfants à la
+/// racine ; retire `retire` des noms de l'emplacement. Une seule transaction.
+async fn forget(
+    ctx: &OpCtx,
+    checkout_id: &str,
+    ws: &WorkspaceRow,
+    retire: Option<&str>,
+) -> Result<(), v1::Error> {
+    let _gate = ctx.writes.enter().await?;
+    // Une relecture commencée avant `worktree remove` écrirait encore la ligne : elle finit d'abord.
+    let _settled = refresh_lock(checkout_id).lock_owned().await;
+    let key = path_key(Path::new(&ws.path));
+    let ids = ctx.projects.db().in_transaction(|db| {
+        let all = db.workspaces()?;
+        let at_path = |w: &WorkspaceRow| {
+            w.checkout_id == ws.checkout_id && path_key(Path::new(&w.path)) == key
+        };
+        let ids: Vec<String> = all
+            .iter()
+            .filter(|w| w.id == ws.id || at_path(w))
+            .map(|w| w.id.clone())
+            .collect();
+        let orphan = |w: &&WorkspaceRow| {
+            !ids.contains(&w.id) && w.parent_id.as_ref().is_some_and(|p| ids.contains(p))
+        };
+        for child in all.iter().filter(orphan) {
+            let mut child = child.clone();
+            (child.parent_id, child.parent_instance_id) = (None, None);
+            db.workspace_upsert(&child)?;
+        }
+        forget_rows(db, &ids)?;
+        for id in &ids {
+            db.workspace_delete(id)?;
+        }
+        if let Some(name) = retire {
+            db.retire(checkout_id, name)?;
+        }
+        Ok(ids)
+    });
+    forgotten(&ctx.projects, &ids.map_err(db_err)?);
+    Ok(())
+}
+
+/// Nom donné par Nyris (règle : décidé sur le nom seul) : une créature (`-n` admis), ou `<préfixe>-n`
+/// du réglage `prefix`.
+fn generated(dir: &str, naming: &Naming) -> bool {
+    let lower = dir.to_lowercase();
+    let numbered = lower
+        .rsplit_once('-')
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(stem, _)| stem);
+    let creature = |name: &str| CREATURES.iter().any(|c| c.to_lowercase() == name);
+    let prefixed =
+        matches!(naming, Naming::Prefix(p) if numbered == Some(p.to_lowercase().as_str()));
+    creature(&lower) || numbered.is_some_and(creature) || prefixed
+}
+
+/// `BranchDelete` : `git branch -D`, sous le verrou d'écriture du dépôt. Extraite dans un worktree :
+/// `conflict` ; absente : `not_found`.
 pub(crate) async fn branch_delete(
-    _ctx: &OpCtx,
-    _req: v1::BranchDelete,
+    ctx: &OpCtx,
+    req: v1::BranchDelete,
 ) -> Result<v1::response::Result, v1::Error> {
-    Err(err("unknown_method", "not implemented yet"))
+    let (checkout, folder) = config::checkout_kind(&ctx.projects.db(), &req.project_id)?;
+    let branch = req.branch.as_str();
+    if folder || branch.is_empty() || branch.starts_with('-') {
+        let message = format!("cannot delete branch {branch:?}");
+        return Err(err("invalid_argument", message));
+    }
+    let repo = Path::new(&checkout.path);
+    let lock = git::write_lock(repo).await;
+    let full = format!("refs/heads/{branch}");
+    if bases::commit(repo, &full).await?.is_none() {
+        return Err(err("not_found", format!("no branch {branch}")));
+    }
+    let list = git::worktrees(repo).await?;
+    if let Some(e) = list.iter().find(|e| e.branch.as_deref() == Some(&full)) {
+        let message = format!("branch {branch} is checked out at {}", e.path.display());
+        return Err(err("conflict", message));
+    }
+    let operands = [OsStr::new(branch)];
+    git::git_locked(Some(lock), repo, &["branch", "-D"], &operands, Mode::Write).await?;
+    Ok(v1::response::Result::Ok(v1::Empty {}))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use nyris_protocol::v1;
+
+    use super::*;
+    use crate::db::WorkspaceRow;
+    use crate::projects::create::tests::{ctx, project};
+    use crate::projects::creatures::CREATURES;
+    use crate::projects::git::{self, Mode};
+    use crate::projects::naming::Naming;
+    use crate::projects::operations::{self, OpCtx};
+    use crate::projects::test_git::{isolated_env, repo, sh_git};
+
+    /// Dépôt `<dir>/repo` déclaré (projet `p`, emplacement `c`), worktree lié `<dir>/<name>` sur la branche
+    /// `branch`, espace `w`.
+    struct Fixture {
+        ctx: OpCtx,
+        repo: PathBuf,
+        path: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    fn fixture(name: &str, branch: &str) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let path = dir.path().join(name);
+        let arg = path.to_str().unwrap();
+        sh_git(&repo, &["worktree", "add", "-q", "-b", branch, arg]);
+        let projects = project(dir.path(), "git", &repo);
+        let ctx = ctx(&projects, dir.path());
+        space(&ctx, "w", &path, "worktree");
+        Fixture {
+            ctx,
+            repo,
+            path,
+            _dir: dir,
+        }
+    }
+
+    fn space(ctx: &OpCtx, id: &str, path: &Path, kind: &str) {
+        let row = WorkspaceRow {
+            id: id.into(),
+            checkout_id: Some("c".into()),
+            path: path.display().to_string(),
+            kind: kind.into(),
+            instance_id: format!("{id}-i"),
+            origin: "nyris".into(),
+            ..Default::default()
+        };
+        ctx.projects.db().workspace_upsert(&row).unwrap();
+    }
+
+    fn req(force: bool) -> v1::WorkspaceDelete {
+        v1::WorkspaceDelete {
+            workspace_id: "w".into(),
+            force,
+            ..Default::default()
+        }
+    }
+
+    /// Supprime et attend la fin de l'opération.
+    async fn deleted(
+        ctx: &OpCtx,
+        req: v1::WorkspaceDelete,
+    ) -> Result<v1::OperationResult, v1::Error> {
+        let mut events = ctx.projects.events();
+        let op_id = match start(ctx, req).await? {
+            v1::response::Result::OperationStarted(s) => s.op_id,
+            other => panic!("OperationStarted attendu : {other:?}"),
+        };
+        let done = async {
+            loop {
+                if let Some(v1::event::Kind::OperationDone(d)) = events.recv().await.unwrap().kind
+                    && d.op_id == op_id
+                {
+                    return d.outcome;
+                }
+            }
+        };
+        match tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .unwrap()
+        {
+            Some(v1::operation_done::Outcome::Result(r)) => Ok(r),
+            Some(v1::operation_done::Outcome::Error(e)) => Err(e),
+            None => panic!("issue vide"),
+        }
+    }
+
+    async fn checked(ctx: &OpCtx) -> v1::DeleteCheck {
+        let req = v1::WorkspaceDeleteCheck {
+            workspace_id: "w".into(),
+        };
+        match check(ctx, req).await.unwrap() {
+            v1::response::Result::DeleteCheck(c) => c,
+            other => panic!("DeleteCheck attendu : {other:?}"),
+        }
+    }
+
+    async fn rev(repo: &Path, rev: &str) -> Option<String> {
+        crate::projects::bases::commit(repo, rev).await.unwrap()
+    }
+
+    fn row(ctx: &OpCtx, id: &str) -> Option<WorkspaceRow> {
+        ctx.projects.db().workspace(id).unwrap()
+    }
+
+    #[test]
+    fn status_paths_skip_rename_sources() {
+        let out = " M a.rs\0R  neuf.rs\0vieux.rs\0?? dossier/\0C  copie\0source\0A  b c\0";
+        assert_eq!(
+            status_paths(out),
+            ["a.rs", "neuf.rs", "dossier/", "copie", "b c"]
+        );
+        assert!(status_paths("").is_empty());
+    }
+
+    #[test]
+    fn generated_names() {
+        let prefix = Naming::Prefix("tache".into());
+        for (name, naming, want) in [
+            ("nautilus", &Naming::Creatures, true),
+            ("Nautilus-12", &Naming::Creatures, true),
+            ("coral", &prefix, true),
+            ("tache-3", &prefix, true),
+            ("tache", &prefix, false),
+            ("tache-3", &Naming::Creatures, false),
+            ("nautilus-x", &Naming::Creatures, false),
+            ("mon-espace", &Naming::Creatures, false),
+        ] {
+            assert_eq!(generated(name, naming), want, "{name}");
+        }
+    }
+
+    /// Sale : `dirty_worktree` sans rien toucher, fichiers listés ; un lien partagé n'est pas un
+    /// changement.
+    #[tokio::test]
+    async fn dirty_refused_without_force() {
+        let f = fixture("wt", "b");
+        let c = checked(&f.ctx).await;
+        assert_eq!(
+            (c.mode.as_str(), c.dirty, c.branch.as_str()),
+            ("worktree", false, "b")
+        );
+        #[cfg(unix)]
+        {
+            std::fs::write(f.repo.join(".gitignore"), "node_modules/\n").unwrap();
+            let yaml = "worktree:\n  sharedDirectories:\n    - node_modules\n";
+            std::fs::write(f.repo.join("orca.yaml"), yaml).unwrap();
+            std::fs::create_dir(f.repo.join("node_modules")).unwrap();
+            let link = f.path.join("node_modules");
+            std::os::unix::fs::symlink(f.repo.join("node_modules"), link).unwrap();
+            assert!(!checked(&f.ctx).await.dirty, "lien partagé compté");
+        }
+        std::fs::write(f.path.join("brouillon.txt"), "x").unwrap();
+        let c = checked(&f.ctx).await;
+        assert!(c.dirty);
+        assert_eq!(c.dirty_files, ["brouillon.txt"]);
+        let e = start(&f.ctx, req(false)).await.unwrap_err();
+        assert_eq!(e.code, "dirty_worktree");
+        assert!(f.path.join("brouillon.txt").exists() && row(&f.ctx, "w").is_some());
+        assert!(f.ctx.projects.operations.list().is_empty());
+    }
+
+    /// Forcé : le worktree part avec ses fichiers ; le checkout principal, un autre worktree et la cible
+    /// d'un lien partagé restent.
+    #[tokio::test]
+    async fn force_removes_dirty() {
+        let f = fixture("wt", "b");
+        let other = f.path.with_file_name("autre");
+        sh_git(
+            &f.repo,
+            &["worktree", "add", "-q", "-b", "o", other.to_str().unwrap()],
+        );
+        std::fs::write(other.join("garde.txt"), "x").unwrap();
+        std::fs::write(f.repo.join("garde.txt"), "x").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(f.repo.join(".gitignore"), "node_modules/\n").unwrap();
+            let yaml = "worktree:\n  sharedDirectories:\n    - node_modules\n";
+            std::fs::write(f.repo.join("orca.yaml"), yaml).unwrap();
+            std::fs::create_dir(f.repo.join("node_modules")).unwrap();
+            std::fs::write(f.repo.join("node_modules/a"), "A").unwrap();
+            let link = f.path.join("node_modules");
+            std::os::unix::fs::symlink(f.repo.join("node_modules"), link).unwrap();
+        }
+        std::fs::write(f.path.join("brouillon.txt"), "x").unwrap();
+        f.ctx
+            .projects
+            .db()
+            .layout_set("ws:w", "{}", None)
+            .unwrap()
+            .unwrap();
+        let result = deleted(&f.ctx, req(true)).await.unwrap();
+        assert_eq!(result.workspace_id, "w");
+        assert!(!f.path.exists());
+        assert!(row(&f.ctx, "w").is_none());
+        assert_eq!(f.ctx.projects.db().layout_get("ws:w").unwrap().1, 0);
+        assert!(f.repo.join("garde.txt").exists() && other.join("garde.txt").exists());
+        #[cfg(unix)]
+        assert!(f.repo.join("node_modules/a").exists());
+        let listed = git::worktrees(&f.repo).await.unwrap();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+    }
+
+    /// Lien au nom d'un dossier partagé qui mène ailleurs : rien n'est effacé, ni lui, ni à travers lui, ni
+    /// le worktree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreign_shared_link_refuses() {
+        let f = fixture("wt", "b");
+        let yaml = "worktree:\n  sharedDirectories:\n    - node_modules\n";
+        std::fs::write(f.repo.join("orca.yaml"), yaml).unwrap();
+        let elsewhere = f.repo.with_file_name("ailleurs");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("f"), "F").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, f.path.join("node_modules")).unwrap();
+        let e = deleted(&f.ctx, req(true)).await.unwrap_err();
+        assert_eq!(e.code, "shared_link_left");
+        assert_eq!(std::fs::read_to_string(elsewhere.join("f")).unwrap(), "F");
+        assert!(f.path.join("node_modules").symlink_metadata().is_ok());
+        assert!(f.path.join(".git").exists() && row(&f.ctx, "w").is_some());
+        assert!(rev(&f.repo, "refs/heads/b").await.is_some());
+    }
+
+    /// Branche sans commit à elle : contenue dans la base, supprimée.
+    #[tokio::test]
+    async fn merged_branch_deleted() {
+        let f = fixture("wt", "b");
+        let result = deleted(&f.ctx, req(false)).await.unwrap();
+        assert!(
+            !result.branch_kept && result.saved_branch.is_empty(),
+            "{result:?}"
+        );
+        assert_eq!(rev(&f.repo, "refs/heads/b").await, None);
+        assert!(rev(&f.repo, "refs/heads/main").await.is_some());
+    }
+
+    /// Commit propre à la branche : gardée ; branche choisie à la création (`preserve_branch`) : gardée
+    /// même contenue dans la base.
+    #[tokio::test]
+    async fn unmerged_branch_kept() {
+        let f = fixture("wt", "b");
+        sh_git(&f.path, &["commit", "-q", "--allow-empty", "-m", "à moi"]);
+        let result = deleted(&f.ctx, req(false)).await.unwrap();
+        assert!(result.branch_kept, "{result:?}");
+        assert!(rev(&f.repo, "refs/heads/b").await.is_some());
+
+        let f = fixture("wt", "c");
+        let mut ws = row(&f.ctx, "w").unwrap();
+        ws.preserve_branch = true;
+        f.ctx.projects.db().workspace_upsert(&ws).unwrap();
+        assert!(deleted(&f.ctx, req(false)).await.unwrap().branch_kept);
+        assert!(rev(&f.repo, "refs/heads/c").await.is_some());
+    }
+
+    /// Base rangée disparue : la base détectée la remplace ; la branche par défaut n'est jamais supprimée.
+    #[tokio::test]
+    async fn stale_base_and_default_branch() {
+        let f = fixture("wt", "b");
+        let mut ws = row(&f.ctx, "w").unwrap();
+        ws.base_ref = Some("disparue".into());
+        f.ctx.projects.db().workspace_upsert(&ws).unwrap();
+        assert!(!deleted(&f.ctx, req(false)).await.unwrap().branch_kept);
+        assert_eq!(rev(&f.repo, "refs/heads/b").await, None);
+
+        // `main` extrait dans l'espace, le checkout principal détaché.
+        let f = fixture("wt", "b");
+        sh_git(&f.repo, &["checkout", "-q", "--detach"]);
+        sh_git(&f.path, &["checkout", "-q", "main"]);
+        assert!(deleted(&f.ctx, req(false)).await.unwrap().branch_kept);
+        assert!(rev(&f.repo, "refs/heads/main").await.is_some());
+    }
+
+    /// HEAD détachée sur des commits qu'aucune branche ne porte : sauvés dans une branche.
+    #[tokio::test]
+    async fn detached_commits_saved() {
+        let f = fixture("Nautilus", "b");
+        sh_git(&f.path, &["checkout", "-q", "--detach"]);
+        sh_git(
+            &f.path,
+            &["commit", "-q", "--allow-empty", "-m", "orphelin"],
+        );
+        let head = rev(&f.path, "HEAD").await.unwrap();
+        // Nom déjà pris : le suivant.
+        sh_git(&f.repo, &["branch", "nyris/sauvegarde-Nautilus"]);
+        let result = deleted(&f.ctx, req(false)).await.unwrap();
+        assert_eq!(result.saved_branch, "nyris/sauvegarde-Nautilus-2");
+        let saved = rev(&f.repo, "refs/heads/nyris/sauvegarde-Nautilus-2").await;
+        assert_eq!(saved, Some(head));
+        assert!(!result.branch_kept);
+
+        // Détachée sur un commit d'une branche : rien à sauver.
+        let f = fixture("wt", "b");
+        sh_git(&f.path, &["checkout", "-q", "--detach"]);
+        let result = deleted(&f.ctx, req(false)).await.unwrap();
+        assert!(result.saved_branch.is_empty(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn children_lifted_to_root() {
+        let f = fixture("wt", "b");
+        space(
+            &f.ctx,
+            "enfant",
+            &f.path.with_file_name("ailleurs"),
+            "worktree",
+        );
+        let mut child = row(&f.ctx, "enfant").unwrap();
+        child.parent_id = Some("w".into());
+        child.parent_instance_id = Some("w-i".into());
+        f.ctx.projects.db().workspace_upsert(&child).unwrap();
+        deleted(&f.ctx, req(false)).await.unwrap();
+        let child = row(&f.ctx, "enfant").unwrap();
+        assert_eq!((child.parent_id, child.parent_instance_id), (None, None));
+    }
+
+    /// Nom généré : retiré, la création suivante ne le reprend pas ; nom saisi : jamais retiré.
+    #[tokio::test]
+    async fn name_retired_after_delete() {
+        let f = fixture("nautilus", "b");
+        deleted(&f.ctx, req(false)).await.unwrap();
+        let retired = f.ctx.projects.db().retired("c").unwrap().0;
+        assert_eq!(retired, ["nautilus"]);
+        // Toutes les autres créatures retirées : seule `nautilus`, retirée elle aussi, restait au premier
+        // palier.
+        let others: Vec<String> = CREATURES[1..].iter().map(|c| c.to_lowercase()).collect();
+        for name in &others {
+            f.ctx.projects.db().retire("c", name).unwrap();
+        }
+        let asked = v1::WorkspaceCreatePreview {
+            project_id: "p".into(),
+            ..Default::default()
+        };
+        let home = f.repo.with_file_name("home");
+        let settings = f.repo.with_file_name("settings.json");
+        let p = crate::projects::create::plan(&f.ctx.projects, &settings, &home, &asked);
+        // Palier 1 épuisé : une créature du palier 2, jamais `nautilus`.
+        let dir = p.await.unwrap().dir;
+        assert!(dir.ends_with("-2"), "{dir}");
+
+        let f = fixture("mon-espace", "b");
+        deleted(&f.ctx, req(false)).await.unwrap();
+        assert!(f.ctx.projects.db().retired("c").unwrap().0.is_empty());
+    }
+
+    /// Checkout principal et espace dossier : jamais supprimés ici, le dossier reste.
+    #[tokio::test]
+    async fn main_and_folder_refused() {
+        let f = fixture("wt", "b");
+        for kind in ["main", "folder"] {
+            space(&f.ctx, "w", &f.repo, kind);
+            assert_eq!(checked(&f.ctx).await.mode, kind);
+            let e = start(&f.ctx, req(true)).await.unwrap_err();
+            assert_eq!(e.code, "invalid_argument");
+        }
+        assert!(f.repo.join(".git").exists());
+        let e = start(&f.ctx, v1::WorkspaceDelete::default())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "unknown_workspace");
+    }
+
+    /// Une suppression déjà en cours sur l'espace : `conflict`, rien ne bouge.
+    #[tokio::test]
+    async fn second_delete_conflicts() {
+        let f = fixture("wt", "b");
+        let running = operations::start(
+            &f.ctx.projects,
+            v1::Operation {
+                kind: "delete".into(),
+                workspace_id: "w".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(start(&f.ctx, req(true)).await.unwrap_err().code, "conflict");
+        assert!(f.path.exists());
+        drop(running);
+    }
+
+    #[tokio::test]
+    async fn branch_delete_refuses_checked_out() {
+        let f = fixture("wt", "b");
+        sh_git(&f.repo, &["branch", "libre"]);
+        sh_git(&f.repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        sh_git(&f.repo, &["checkout", "-q", "-b", "pas-fusionnee"]);
+        sh_git(&f.repo, &["commit", "-q", "--allow-empty", "-m", "y"]);
+        sh_git(&f.repo, &["checkout", "-q", "main"]);
+        let delete = |branch: &str| {
+            let req = v1::BranchDelete {
+                project_id: "p".into(),
+                branch: branch.into(),
+            };
+            branch_delete(&f.ctx, req)
+        };
+        for (branch, code) in [
+            ("b", "conflict"),
+            ("main", "conflict"),
+            ("absente", "not_found"),
+            ("-x", "invalid_argument"),
+        ] {
+            assert_eq!(delete(branch).await.unwrap_err().code, code, "{branch}");
+        }
+        for branch in ["libre", "pas-fusionnee"] {
+            delete(branch).await.unwrap();
+            assert_eq!(rev(&f.repo, &format!("refs/heads/{branch}")).await, None);
+        }
+        let _ = (Arc::new(()), Mode::Read);
+    }
 }

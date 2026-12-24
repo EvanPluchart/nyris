@@ -1,4 +1,4 @@
-//! Scripts de setup (et d'archive, tâche 8) lancés dans un terminal de l'espace.
+//! Scripts de setup et d'archive lancés dans un terminal de l'espace.
 //!
 //! Le script passe par un lanceur écrit dans le dossier git du worktree, jamais dans l'arbre de
 //! travail. Rien du dépôt n'est interprété par les lignes propres au lanceur : son titre est filtré,
@@ -31,6 +31,12 @@ use crate::terminals::Terminals;
 /// Attente du pty-host pour créer un terminal : au-delà des 10 s que `Terminals::create` passe au pire
 /// avant de lui demander. Plus court dans les tests.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+/// Délai d'un script d'archive : au-delà, son groupe de processus est tué.
+pub(crate) const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Lignes de sortie rendues avec l'échec d'une archive.
+const ARCHIVE_TAIL: usize = 40;
+/// Attente de la mort d'une archive tuée : le pty-host passe à `SIGKILL` au bout de 2 s.
+const KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// Texte du lanceur : `.cmd` si `windows`, sinon bash. `title` : titre du terminal (OSC 0).
 pub(crate) fn runner_text(script: &str, title: &str, windows: bool) -> String {
@@ -335,6 +341,73 @@ pub(crate) async fn start_setup(
         forget(ctx, &previous, true).await;
     }
     Ok(terminal)
+}
+
+/// Lance `script` dans un terminal « Archive » de l'espace, le worktree pour dossier courant, et attend
+/// sa fin. Échec : les `ARCHIVE_TAIL` dernières lignes de sa sortie ; au-delà de `limit`, tué (groupe de
+/// processus) et `timeout …`.
+pub(crate) async fn run_archive(
+    ctx: &OpCtx,
+    ws: &WorkspaceRow,
+    script: &Approved,
+    limit: Duration,
+) -> Result<(), String> {
+    // Tenue jusqu'à la fin : aucun setup ne part dans ce worktree pendant l'archive.
+    let starting = starting(&ctx.projects, Path::new(&ws.path))
+        .ok_or("a setup is being started in this worktree")?;
+    ctx.terminals.wait_restored().await;
+    let (ws, checkout) = target(ctx, &ws.id).map_err(|e| e.message)?;
+    // Abonné avant le lancement : une sortie rapide n'est pas perdue (C3).
+    let mut events = ctx.terminals.events();
+    let launched = launch(ctx, &ws, &checkout, "Archive", script, starting).await;
+    let (terminal, _starting) = launched.map_err(|e| e.message)?;
+    let code = match timeout(limit, exited(&ctx.terminals, &mut events, &terminal)).await {
+        Ok(code) => code,
+        Err(_) => {
+            let kill = v1::TerminalKill {
+                terminal_id: terminal.clone(),
+                only_if_exited: false,
+            };
+            if let Err(e) = ctx.terminals.kill(kill).await {
+                tracing::warn!(terminal, code = %e.code, "archive : {}", e.message);
+            }
+            let dead = exited(&ctx.terminals, &mut events, &terminal);
+            if timeout(KILL_WAIT, dead).await.is_err() {
+                tracing::warn!(terminal, "archive tuée, toujours vivante");
+            }
+            let tail = output(ctx, &terminal).await;
+            return Err(format!("timeout after {} s\n{tail}", limit.as_secs()));
+        }
+    };
+    if code == Some(0) {
+        return Ok(());
+    }
+    let tail = output(ctx, &terminal).await;
+    let code = code.map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+    Err(format!("{tail}\nexit code {code}").trim_start().to_owned())
+}
+
+/// Code de sortie du terminal `id`, une fois fini (`None` : inconnu).
+async fn exited(
+    terminals: &Terminals,
+    events: &mut tokio::sync::broadcast::Receiver<v1::Event>,
+    id: &str,
+) -> Option<i32> {
+    loop {
+        if let Some(code) = terminals.ended(id) {
+            return code;
+        }
+        // Un évènement perdu (`Lagged`) : `ended` est relu.
+        if let Err(RecvError::Closed) = events.recv().await {
+            return None;
+        }
+    }
+}
+
+/// Fin de la sortie du terminal `id`.
+async fn output(ctx: &OpCtx, id: &str) -> String {
+    let lines = ctx.terminals.tail(id, ARCHIVE_TAIL).await;
+    lines.unwrap_or_default().join("\n")
 }
 
 /// Note le setup lancé dans `terminal`, et le publie ; faux si l'espace n'existe plus.
@@ -848,6 +921,110 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(unknown.code, "unknown_workspace");
+    }
+
+    /// Vrai pty-host lancé par le test (`cargo build -p nyris-pty-host` d'abord), tué à la fin.
+    #[cfg(unix)]
+    struct RealHost(std::process::Child);
+
+    #[cfg(unix)]
+    impl Drop for RealHost {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Branche `ctx` sur des terminaux servis par un vrai pty-host, dossier personnel sous `dir`.
+    #[cfg(unix)]
+    async fn real_host(dir: &Path, ctx: &mut OpCtx) -> RealHost {
+        use nyris_runtime::endpoint::{Liveness, probe};
+        use std::process::{Command, Stdio};
+        let paths = nyris_runtime::Paths::from_home(dir.join("data")).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // Dans `target/<profil>`, quelques dossiers au-dessus du test.
+        let exe = std::env::current_exe().unwrap();
+        let bin = exe
+            .ancestors()
+            .map(|a| a.join("nyris-pty-host"))
+            .find(|b| b.is_file());
+        let bin = bin.expect("nyris-pty-host absent : cargo build -p nyris-pty-host");
+        let child = Command::new(&bin)
+            .env("NYRIS_HOME", &paths.data_dir)
+            .env("NYRIS_PTY_HOST_IDLE_MS", "30000")
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let host = RealHost(child);
+        // Prêt avant que les terminaux s'y connectent : sinon ils en lanceraient un autre.
+        let endpoint = paths.pty_host_endpoint().unwrap();
+        let ready = async {
+            while nyris_runtime::token::read(&paths.pty_host_token_path()).is_err()
+                || probe(&endpoint).await != Liveness::Connected
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(10), ready)
+            .await
+            .expect("pty-host pas prêt");
+        let alive = tokio::sync::watch::channel(false).0;
+        let db = ctx.projects.db.clone();
+        ctx.terminals = crate::terminals::start(paths, bin, alive, db, |_| {}).0;
+        host
+    }
+
+    /// Archive en échec : sa sortie, sans attendre (C3) ; réussie : `Ok`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn archive_failure_returns_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        git::set_env(isolated_env(dir.path()));
+        let mut ctx = with_workspace(dir.path(), &repo(dir.path()), "main", "", "");
+        let _host = real_host(dir.path(), &mut ctx).await;
+        let ws = ctx.projects.db().workspace("w").unwrap().unwrap();
+        let started = std::time::Instant::now();
+        let script = approved(&ctx, "echo boum\nexit 3");
+        let e = run_archive(&ctx, &ws, &script, ARCHIVE_TIMEOUT).await;
+        let e = e.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "{e}");
+        assert!(e.contains("boum") && e.ends_with("exit code 3"), "{e}");
+        let ok = approved(&ctx, "true");
+        run_archive(&ctx, &ws, &ok, ARCHIVE_TIMEOUT).await.unwrap();
+    }
+
+    /// Au délai, tout le groupe du script meurt, tâches de fond comprises.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn archive_timeout_kills_group() {
+        let dir = tempfile::tempdir().unwrap();
+        git::set_env(isolated_env(dir.path()));
+        let mut ctx = with_workspace(dir.path(), &repo(dir.path()), "main", "", "");
+        let _host = real_host(dir.path(), &mut ctx).await;
+        let ws = ctx.projects.db().workspace("w").unwrap().unwrap();
+        // Marque unique : d'autres tests lancent aussi `sleep`.
+        let script = approved(&ctx, "sleep 61.37 & sleep 61.37");
+        let e = run_archive(&ctx, &ws, &script, Duration::from_secs(1)).await;
+        let e = e.unwrap_err();
+        assert!(e.starts_with("timeout"), "{e}");
+        let alive = || {
+            let out = std::process::Command::new("ps")
+                .args(["-A", "-o", "command="])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).contains("sleep 61.37")
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while alive() {
+            assert!(std::time::Instant::now() < deadline, "sleep 61.37 survit");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// Lanceur dans le dossier git du worktree, arbre de travail intact, texte approuvé tel quel.

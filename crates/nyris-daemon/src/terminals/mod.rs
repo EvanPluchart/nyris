@@ -420,6 +420,33 @@ impl Terminals {
         if meta.reborn { Some(None) } else { meta.exit }
     }
 
+    /// Les `n` dernières lignes de texte du terminal `id`, historique puis écran : lignes repliées
+    /// rejointes, blancs de fin ôtés. `None` : terminal inconnu ou fermé.
+    pub(crate) async fn tail(&self, id: &str, n: usize) -> Option<Vec<String>> {
+        let term = self.get(id)?;
+        let history = term.scrollback(0..n.min(MAX_SCROLLBACK_ROWS)).await?;
+        let view = term.view().await?;
+        // L'historique vient du plus récent au plus ancien.
+        let rows = history.rows.iter().rev().chain(&view.rows);
+        let mut lines: Vec<String> = Vec::new();
+        let mut continued = false;
+        for row in rows {
+            let text = row.runs.iter().map(|r| r.text.as_str());
+            match lines.last_mut() {
+                Some(last) if continued => last.extend(text),
+                _ => lines.push(text.collect()),
+            }
+            continued = row.wrapped;
+        }
+        for line in &mut lines {
+            line.truncate(line.trim_end().len());
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        Some(lines.split_off(lines.len().saturating_sub(n)))
+    }
+
     /// `settings.json` du démon.
     pub(crate) fn settings_path(&self) -> &Path {
         &self.settings
@@ -1947,6 +1974,24 @@ pub(crate) mod tests {
             .map(|r| r.runs.iter().map(|r| r.text.as_str()).collect())
             .collect();
         rows.join("\n")
+    }
+
+    /// Fin d'un terminal : historique puis écran, dans l'ordre, sans les lignes vides du bas.
+    #[tokio::test]
+    async fn tail_reads_history_then_screen() {
+        let home = tempfile::tempdir().unwrap();
+        let (terminals, db, dir) = persisted(home.path());
+        let lines: String = (1..=60).map(|i| format!("ligne {i}\r\n")).collect();
+        let id = seed(&db, &dir, lines.as_bytes());
+        terminals.restore_all();
+        let tail = terminals.tail(&id, 40).await.unwrap();
+        let want: Vec<String> = (21..=60).map(|i| format!("ligne {i}")).collect();
+        assert_eq!(tail, want);
+        assert_eq!(
+            terminals.tail(&id, 2).await.unwrap(),
+            ["ligne 59", "ligne 60"]
+        );
+        assert!(terminals.tail("inconnu", 2).await.is_none());
     }
 
     /// Contenu de chaque fichier de `dir`, par nom.

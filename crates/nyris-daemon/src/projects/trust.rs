@@ -15,7 +15,7 @@ use std::path::Path;
 use nyris_protocol::v1;
 use serde_json::Value;
 
-use super::config::{self, LocalHooks, ScriptSource, Tab, effective_setup};
+use super::config::{self, LocalHooks, ScriptSource, Tab, effective_archive, effective_setup};
 use super::discovery::db_err;
 use super::err;
 use super::operations::OpCtx;
@@ -53,6 +53,11 @@ pub(crate) fn commands_content(commands: &[(String, String)]) -> String {
     entries.join("\n\n")
 }
 
+/// Contenu approuvé d'une archive : le script rogné.
+pub(crate) fn archive_content(archive: &str) -> String {
+    archive.trim().to_owned()
+}
+
 /// Empreinte d'un contenu : SHA-256 du texte rogné, en hexadécimal.
 pub(crate) fn hash(content: &str) -> String {
     sha256_hex(content.trim())
@@ -82,9 +87,11 @@ impl Approved {
     }
 }
 
-/// Setup effectif d'un checkout ou d'un worktree, lu une fois.
+/// Setup (ou archive, `read_archive`) effectif d'un checkout ou d'un worktree, lu une fois.
 #[derive(Debug)]
 pub(crate) struct Setup {
+    /// `setup` ou `archive` : sorte des confiances lues et écrites.
+    kind: &'static str,
     source: ScriptSource,
     /// Fichier dont le script tourne, ou fichier refusé (`file_error`) ; sinon vide.
     file: String,
@@ -96,15 +103,31 @@ pub(crate) struct Setup {
 impl Setup {
     /// Lit le fichier de `root` (bloquant).
     pub(crate) fn read(root: &Path, hooks: &LocalHooks) -> Setup {
+        Setup::read_kind("setup", root, hooks)
+    }
+
+    /// Archive de `root` (bloquant).
+    pub(crate) fn read_archive(root: &Path, hooks: &LocalHooks) -> Setup {
+        Setup::read_kind("archive", root, hooks)
+    }
+
+    fn read_kind(kind: &'static str, root: &Path, hooks: &LocalHooks) -> Setup {
         let (config, invalid) = match config::read(root) {
             Some(Ok(config)) => (Some(config), None),
             Some(Err(e)) => (None, Some(e)),
             None => (None, None),
         };
-        let source = effective_setup(hooks, config.as_ref());
+        let archive = kind == "archive";
+        let source = match archive {
+            true => effective_archive(hooks, config.as_ref()),
+            false => effective_setup(hooks, config.as_ref()),
+        };
         let (file, content) = match (&source, config) {
             (ScriptSource::File(_) | ScriptSource::Both { .. }, Some(c)) => {
-                let content = setup_content(c.setup.as_deref(), &c.default_tabs);
+                let content = match archive {
+                    true => archive_content(c.archive.as_deref().unwrap_or_default()),
+                    false => setup_content(c.setup.as_deref(), &c.default_tabs),
+                };
                 (c.file, content)
             }
             _ if invalid.is_some() => {
@@ -114,6 +137,7 @@ impl Setup {
             _ => Default::default(),
         };
         Setup {
+            kind,
             source,
             file,
             file_error: invalid.unwrap_or_default(),
@@ -121,10 +145,33 @@ impl Setup {
         }
     }
 
+    /// La part locale seule, écrite dans Nyris : sans approbation.
+    pub(crate) fn local(&self) -> Option<Approved> {
+        match &self.source {
+            ScriptSource::Local(local) | ScriptSource::Both { local, .. } => {
+                Some(Approved(local.clone()))
+            }
+            _ => None,
+        }
+    }
+
     /// `read`, hors du runtime.
     pub(crate) async fn load(root: &Path, hooks: LocalHooks) -> Result<Setup, v1::Error> {
+        Setup::off_runtime(root, hooks, Setup::read).await
+    }
+
+    /// `read_archive`, hors du runtime.
+    pub(crate) async fn load_archive(root: &Path, hooks: LocalHooks) -> Result<Setup, v1::Error> {
+        Setup::off_runtime(root, hooks, Setup::read_archive).await
+    }
+
+    async fn off_runtime(
+        root: &Path,
+        hooks: LocalHooks,
+        read: fn(&Path, &LocalHooks) -> Setup,
+    ) -> Result<Setup, v1::Error> {
         let root = root.to_path_buf();
-        tokio::task::spawn_blocking(move || Setup::read(&root, &hooks))
+        tokio::task::spawn_blocking(move || read(&root, &hooks))
             .await
             .map_err(|e| err("db", format!("lecture interrompue : {e}")))
     }
@@ -151,7 +198,10 @@ impl Setup {
         always: bool,
     ) -> Result<Approved, v1::Error> {
         let (file, local) = match self.source {
-            ScriptSource::None => return Err(err("invalid_argument", "no setup script")),
+            ScriptSource::None => {
+                let message = format!("no {} script", self.kind);
+                return Err(err("invalid_argument", message));
+            }
             ScriptSource::Local(local) => return Ok(Approved(local)),
             ScriptSource::File(file) => (file, None),
             ScriptSource::Both { file, local } => (file, Some(local)),
@@ -160,7 +210,7 @@ impl Setup {
         if approved_hash == hash {
             db.in_transaction(|db| {
                 let now = now_ms();
-                db.trust_add(checkout_id, &self.file, "setup", &hash, now)?;
+                db.trust_add(checkout_id, &self.file, self.kind, &hash, now)?;
                 let set = |c: CheckoutRow| c.id == checkout_id && c.always_trusted_at.is_some();
                 if always && !db.checkouts()?.into_iter().any(set) {
                     db.set_always_trusted(checkout_id, Some(now))?;
@@ -168,10 +218,10 @@ impl Setup {
                 Ok(())
             })
             .map_err(db_err)?;
-        } else if !is_trusted(db, checkout_id, &self.file, "setup", &hash) {
+        } else if !is_trusted(db, checkout_id, &self.file, self.kind, &hash) {
             return Err(err(
                 "setup_trust_mismatch",
-                format!("setup script of {} is not approved", self.file),
+                format!("{} script of {} is not approved", self.kind, self.file),
             ));
         }
         Ok(Approved(match local {
@@ -197,7 +247,7 @@ impl Setup {
             source: source.into(),
             file: self.file.clone(),
             script: script.into(),
-            trusted: hash.is_empty() || is_trusted(db, checkout_id, &self.file, "setup", &hash),
+            trusted: hash.is_empty() || is_trusted(db, checkout_id, &self.file, self.kind, &hash),
             hash,
             policy,
             file_error: self.file_error.clone(),
