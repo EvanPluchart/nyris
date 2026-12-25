@@ -3,8 +3,9 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use nyris_protocol::v1::{self, Envelope, envelope::Kind, hello::Auth, request::Method};
@@ -25,8 +26,11 @@ pub type LocalStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 /// Durée maximale d'une poignée de main, et de l'attente de l'EOF après `Shutdown`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Délai accordé au démon lancé pour répondre.
+/// Délai accordé au démon pour répondre quand rien ne dit qu'il démarre encore.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
+/// Délai accordé au démon lancé par l'appel tant qu'il démarre (vivant, ou effacé devant un autre) :
+/// sur une machine lente ou chargée, son démarrage dépasse `START_TIMEOUT`.
+const START_LIMIT: Duration = Duration::from_secs(30);
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 
 #[derive(Debug, thiserror::Error)]
@@ -39,10 +43,10 @@ pub enum ClientError {
     Rejected(v1::RejectReason),
     #[error(
         "le démon lancé ne répond pas après {} s (voir {})",
-        START_TIMEOUT.as_secs(),
+        .secs,
         .logs_dir.join("daemon.log.*").display()
     )]
-    StartTimeout { logs_dir: PathBuf },
+    StartTimeout { secs: u64, logs_dir: PathBuf },
     #[error("réponse inattendue du démon : {0}")]
     Protocol(String),
     /// Requête refusée par le démon (`not_found`, `busy`, `exited`…).
@@ -838,39 +842,39 @@ pub async fn ensure_daemon_with(
     kind: v1::ClientKind,
     daemon_bin: &Path,
 ) -> Result<Connection, ClientError> {
-    let mut spawned = false;
+    let mut spawned = None;
     match connect(paths, kind).await {
-        Err(ClientError::NotRunning) => {
-            spawn_daemon(paths, daemon_bin)?;
-            spawned = true;
-        }
+        Err(ClientError::NotRunning) => spawned = Some(spawn_daemon(paths, daemon_bin)?),
         Err(e) if not_ready(&e) => {}
         done => return done,
     }
-    // Plusieurs clients peuvent lancer chacun un démon : un seul publie, les
-    // autres sortent aussitôt (« daemon déjà lancé »). On réessaie jusqu'au délai.
-    let deadline = Instant::now() + START_TIMEOUT;
+    // Plusieurs clients peuvent lancer chacun un démon : un seul publie, les autres sortent aussitôt
+    // (« daemon déjà lancé », sortie 0). Le délai suit un signal réel, pas l'horloge seule : tant que
+    // le démon lancé ici démarre, `START_LIMIT` ; sorti en échec, ou rien lancé, `START_TIMEOUT`.
+    let started = Instant::now();
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let limit = match spawned.as_ref().map(|exit| exit.get()) {
+            Some(None) => START_LIMIT,
+            Some(Some(status)) if status.success() => START_LIMIT,
+            _ => START_TIMEOUT,
+        };
+        let left = limit.saturating_sub(started.elapsed());
         if left.is_zero() {
             return Err(ClientError::StartTimeout {
+                secs: started.elapsed().as_secs(),
                 logs_dir: paths.logs_dir.clone(),
             });
         }
         match connect_within(paths, kind, left.min(HANDSHAKE_TIMEOUT)).await {
             // Premier essai tombé sur un démon en train de s'arrêter : il est
             // parti depuis, on lance le nôtre (une fois par appel).
-            Err(ClientError::NotRunning) if !spawned => {
-                spawn_daemon(paths, daemon_bin)?;
-                spawned = true;
+            Err(ClientError::NotRunning) if spawned.is_none() => {
+                spawned = Some(spawn_daemon(paths, daemon_bin)?);
             }
             Err(e) if not_ready(&e) => sleep(RETRY_EVERY).await,
-            // Le délai de la poignée de main est borné par `left` : il a expiré.
-            Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::TimedOut => {
-                return Err(ClientError::StartTimeout {
-                    logs_dir: paths.logs_dir.clone(),
-                });
-            }
+            // Publié, pas encore à l'écoute (base qui s'ouvre) : on réessaie dans le délai, que le
+            // tour suivant vérifie.
+            Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::TimedOut => {}
             done => return done,
         }
     }
@@ -1012,8 +1016,11 @@ pub async fn open(endpoint: &Endpoint) -> Result<LocalStream, ClientError> {
     Ok(stream)
 }
 
-/// Lance le démon ; binaire absent → `DaemonBinaryMissing`.
-fn spawn_daemon(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
+/// Lance le démon ; binaire absent → `DaemonBinaryMissing`. Rend sa sortie, remplie quand il sort.
+fn spawn_daemon(
+    paths: &Paths,
+    daemon_bin: &Path,
+) -> Result<Arc<OnceLock<ExitStatus>>, ClientError> {
     spawn_detached(paths, daemon_bin).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => ClientError::DaemonBinaryMissing(daemon_bin.to_path_buf()),
         _ => e.into(),
@@ -1023,8 +1030,8 @@ fn spawn_daemon(paths: &Paths, daemon_bin: &Path) -> Result<(), ClientError> {
 /// Lance `bin` (démon ou pty-host) détaché de ce processus (nouvelle session,
 /// ou `DETACHED_PROCESS` sous Windows), sans entrée ni sortie, dans le dossier
 /// de données de `paths` et avec `NYRIS_HOME` ; le reste de l'environnement
-/// est hérité. Binaire absent : `NotFound`.
-pub fn spawn_detached(paths: &Paths, bin: &Path) -> io::Result<()> {
+/// est hérité. Binaire absent : `NotFound`. Rend la sortie du processus, remplie quand il sort.
+pub fn spawn_detached(paths: &Paths, bin: &Path) -> io::Result<Arc<OnceLock<ExitStatus>>> {
     if !bin.is_file() {
         return Err(io::ErrorKind::NotFound.into());
     }
@@ -1079,12 +1086,16 @@ pub fn spawn_detached(paths: &Paths, bin: &Path) -> io::Result<()> {
         }
     }
     let mut child = command.spawn()?;
+    let exit = Arc::new(OnceLock::new());
     // Récolte le processus à sa sortie (sinon zombie sous Unix tant que ce
     // processus vit) ; le fil dort jusque-là.
+    let seen = exit.clone();
     std::thread::spawn(move || {
-        let _ = child.wait();
+        if let Ok(status) = child.wait() {
+            let _ = seen.set(status);
+        }
     });
-    Ok(())
+    Ok(exit)
 }
 
 #[cfg(test)]
