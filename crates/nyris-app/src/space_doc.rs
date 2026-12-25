@@ -532,6 +532,14 @@ impl SpaceDoc {
             let terminals: Vec<_> = layout::terminals_for(&name, &list).cloned().collect();
             let doc = match format {
                 Format::V2 => tabs::reconcile_doc(None, &terminals).0,
+                // `reconcile` n'adopte jamais les terminaux du flottant (`background`, sans espace) :
+                // un panneau par terminal vivant, posé ici, sinon ils deviendraient inatteignables.
+                Format::Bare if name == layout::FLOATING => bare(
+                    terminals
+                        .iter()
+                        .filter(|t| !t.exited)
+                        .fold(None, |tree, t| Some(layout::add_pane(tree, &t.terminal_id))),
+                ),
                 Format::Bare => bare(layout::reconcile(None, &terminals).0),
             };
             conn.layout_set_in(&name, &doc_json(format, &doc), Some(version))
@@ -551,6 +559,8 @@ impl SpaceDoc {
                     doc.version.fetch_max(written, Ordering::SeqCst);
                     doc.read_only = None;
                     doc.warned = false;
+                    // Relu comme au lancement : plus aucun terminal vivant, un shell neuf.
+                    doc.relaunch = true;
                     doc.load(None, false, cx)
                 })
                 .map_err(|e| e.to_string())?;
@@ -2444,6 +2454,99 @@ mod doc_tests {
         assert_eq!(doc.tabs.len(), 2, "{json}");
         assert_eq!(panes, ["x", "y"]);
         assert_eq!(b.read_with(cx, |d, _| d.read_only()), None);
+    }
+
+    /// Flottant illisible, deux terminaux `background` sans espace : un panneau chacun, aucun tué.
+    #[gpui::test]
+    fn reset_floating_keeps_its_terminals(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::{Fake, in_space, until, wait};
+        let terminals = vec![in_space("f1", ""), in_space("f2", ""), in_space("x", "b")];
+        let fake = Fake::new(cx, &[(layout::FLOATING, "{")], terminals);
+        let link = fake.link(cx);
+        let floating = link.update(cx, |l, cx| l.doc(layout::FLOATING, "", false, cx));
+        until(cx, "flottant lu", |cx| {
+            floating.read_with(cx, |d, _| d.read_only().is_some())
+        });
+        let reset = floating.update(cx, |d, cx| d.reset(cx));
+        assert_eq!(wait(cx, reset), Ok(()));
+        let (json, _) = fake.docs.lock().unwrap()[layout::FLOATING].clone();
+        let tree = layout::parse(&json).unwrap().unwrap();
+        assert_eq!(tree.panes(), ["f1", "f2"]);
+        assert_eq!(fake.asked("TerminalKill"), 0);
+        assert_eq!(floating.read_with(cx, |d, _| d.read_only()), None);
+        assert_eq!(t_panes(&floating, cx), ["f1", "f2"]);
+    }
+
+    fn t_panes(doc: &Entity<SpaceDoc>, cx: &mut TestAppContext) -> Vec<String> {
+        doc.read_with(cx, |d, _| {
+            d.tree()
+                .map(|t| t.panes().into_iter().map(str::to_owned).collect())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Espace illisible sans terminal vivant : réinitialisé, il en ouvre un (jamais d'écran vide).
+    #[gpui::test]
+    fn reset_without_terminals_relaunches(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::{Fake, until, wait};
+        let fake = Fake::new(cx, &[("ws:b", "{")], Vec::new());
+        let link = fake.link(cx);
+        let b = link.update(cx, |l, cx| l.doc("ws:b", "/r/b", false, cx));
+        until(cx, "b lu", |cx| {
+            b.read_with(cx, |d, _| d.read_only().is_some())
+        });
+        assert_eq!(fake.asked("TerminalCreate"), 0, "lecture seule : aucun");
+        let reset = b.update(cx, |d, cx| d.reset(cx));
+        assert_eq!(wait(cx, reset), Ok(()));
+        until(cx, "terminal demandé", |_| {
+            fake.asked("TerminalCreate") == 1
+        });
+    }
+
+    /// Écrite ailleurs depuis la lecture : `conflict`, rien d'écrit, toujours en lecture seule.
+    #[gpui::test]
+    fn reset_conflict_writes_nothing(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::{Fake, in_space, registered, spaces, wait};
+        let fake = Fake::new(cx, &[("ws:b", "{")], vec![in_space("x", "b")]);
+        let link = fake.link(cx);
+        let load = link.update(cx, |l, cx| l.load_docs(&spaces(&["ws:b"]), cx));
+        wait(cx, load);
+        let b = registered(&link, "ws:b", cx);
+        fake.docs.lock().unwrap().get_mut("ws:b").unwrap().1 += 1;
+        let reset = b.update(cx, |d, cx| d.reset(cx));
+        assert_eq!(
+            wait(cx, reset),
+            Err("La disposition a changé : réessayez".to_owned())
+        );
+        assert_eq!(fake.docs.lock().unwrap()["ws:b"].0, "{");
+        assert_eq!(
+            b.read_with(cx, |d, _| d.read_only()),
+            Some(ReadOnly::Unreadable)
+        );
+        assert_eq!(fake.asked("TerminalKill"), 0);
+    }
+
+    /// Hors ligne, ou démon trop ancien : refusé, rien d'écrit.
+    #[gpui::test]
+    fn reset_refused_offline_or_old_daemon(cx: &mut TestAppContext) {
+        for (format, json, error) in [
+            (
+                Format::V2,
+                "{",
+                "Démon déconnecté : la disposition n'a pas été réinitialisée",
+            ),
+            (
+                Format::Bare,
+                TABS,
+                "Démon trop ancien : redémarrez le démon",
+            ),
+        ] {
+            let mut t = load(cx, format, json, &["a", "b", "c", "d"]);
+            let reset = t.doc.update(cx, |d, cx| d.reset(cx));
+            let result = crate::daemon_link::tests::wait(cx, reset);
+            assert_eq!(result, Err(error.to_owned()));
+            assert_eq!(t.sent(), Vec::<String>::new());
+        }
     }
 
     /// Lisible, ou plus récent : refusé, rien d'écrit.
