@@ -880,6 +880,7 @@ impl SpaceDoc {
         self.creating += 1;
         // Son dossier, jusqu'au prochain chargement : le démon n'annonce que ses changements.
         let asked = cwd.clone();
+        let lister = conn.clone();
         let create = Tokio::spawn(cx, async move {
             conn.terminal_create(v1::TerminalCreate {
                 cwd,
@@ -897,11 +898,33 @@ impl SpaceDoc {
                     this.update(cx, |doc, cx| {
                         doc.creating -= 1;
                         if !asked.is_empty() {
-                            doc.infos.entry(id.clone()).or_default().cwd = asked;
+                            doc.infos
+                                .entry(id.clone())
+                                .or_default()
+                                .cwd
+                                .clone_from(&asked);
                         }
-                        doc.insert(id, placement, focus, cx)
+                        doc.insert(id.clone(), placement, focus, cx)
                     })
                     .ok();
+                    // Sans dossier demandé, le démon prend le sien (`$HOME`) sans l'annoncer : relu
+                    // une fois, posé après `insert` (avant, `set_info` l'ignorerait). Échec : rien,
+                    // le prochain chargement le donne.
+                    if asked.is_empty() {
+                        let list = cx.update(|cx| {
+                            Tokio::spawn(cx, async move { lister.terminal_list().await })
+                        });
+                        let found = match list.await {
+                            Ok(Ok(list)) => list.into_iter().find(|t| t.terminal_id == id),
+                            _ => None,
+                        };
+                        if let Some(info) = found.filter(|t| !t.cwd.is_empty()) {
+                            this.update(cx, |doc, cx| {
+                                doc.set_info(&id, |i| &mut i.cwd, info.cwd, cx);
+                            })
+                            .ok();
+                        }
+                    }
                     return;
                 }
                 Ok(Err(e)) => {

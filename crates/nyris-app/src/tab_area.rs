@@ -5610,11 +5610,10 @@ mod bar_tests {
             .cwd;
         let folder = crate::tab_title::folder(&cwd).unwrap();
         let first = tabs(&mut h)[0].clone();
-        // Créé sans dossier demandé, le premier terminal prend celui du démon, qui n'annonce que
-        // ses changements : l'app le lit au prochain chargement (sous macOS, une inspection qui
-        // résout `/var` en `/private/var` l'annonce plus tôt).
-        h.ws().update(h.cx, |ws, cx| ws.resync(cx)).detach();
-        wait(&mut h, "dossiers relus", |h| {
+        // Créé sans dossier demandé, le premier terminal prend celui du démon, qui ne l'annonce pas
+        // (rien n'a changé) : l'app le relit après la création. Sous macOS, un `$HOME` temporaire
+        // sous `/var` l'aurait fait annoncer (`/private/var`) : `TMPDIR` sans lien pour le voir.
+        wait(&mut h, "dossier du premier onglet", |h| {
             shown_title(h, &first) == folder
         });
         assert_eq!(
