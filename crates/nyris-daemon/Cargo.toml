@@ -8,6 +8,8 @@ license.workspace = true
 nyris-protocol.workspace = true
 nyris-runtime.workspace = true
 nyris-term = { path = "../nyris-term" }
+# `canonicalize` sans le préfixe `\\?\` de Windows : jamais dans un chemin rangé.
+dunce = "1.0.5"
 ignore = "0.4.35"
 icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 jiff = "0.2"

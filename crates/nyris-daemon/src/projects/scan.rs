@@ -239,7 +239,8 @@ pub(crate) async fn scan_folder(
     // `components` retire les `.` intérieurs et le slash final.
     let root: PathBuf = given.components().collect();
     // Racine réelle parcourue (un lien n'est suivi que là) ; chemins rendus sous la racine donnée.
-    let real = match std::fs::canonicalize(&root) {
+    // Sans `\\?\` (Windows) : `real` devient la racine rangée quand la donnée a un `..`.
+    let real = match dunce::canonicalize(&root) {
         Ok(real) if real.is_dir() => real,
         _ => {
             return Err(err(
