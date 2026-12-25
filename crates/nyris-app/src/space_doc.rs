@@ -620,6 +620,7 @@ impl SpaceDoc {
             .map(|(t, name)| TitleInput {
                 title: t.title.as_deref(),
                 label: t.label.as_deref(),
+                view: t.tree.active_leaf().and_then(|l| t.tree.view_kind(l)),
                 osc: name.as_deref(),
                 cwd: t
                     .tree
@@ -764,7 +765,7 @@ impl SpaceDoc {
         else {
             return;
         };
-        if tree.active() == Some(id) || !tree.set_active(id) {
+        if tree.active_leaf() == Some(id) || !tree.set_active(id) {
             return;
         }
         let held = self.held.take().unwrap_or_default();
@@ -816,7 +817,7 @@ impl SpaceDoc {
         else {
             return;
         };
-        if tree.active() == Some(id) || !tree.set_active(id) {
+        if tree.active_leaf() == Some(id) || !tree.set_active(id) {
             return;
         }
         self.save();
@@ -830,7 +831,7 @@ impl SpaceDoc {
 
     /// Après le panneau actif de l'onglet montré, le long de `axis` ; sans panneau, un onglet neuf.
     pub(crate) fn after_active(&self, axis: Axis) -> Placement {
-        match (self.shown(), self.tree().and_then(Node::active)) {
+        match (self.shown(), self.tree().and_then(Node::active_leaf)) {
             (Some(tab), Some(target)) => Placement::Split {
                 tab: tab.id.clone(),
                 target: target.to_owned(),
@@ -1270,9 +1271,10 @@ impl SpaceDoc {
         if changed {
             self.save();
         }
+        // Une vue n'est jamais finie : un onglet de vues seules n'ouvre pas de terminal.
         let only_finished = self.doc.iter().flat_map(|d| &d.tabs).all(|t| {
             t.tree
-                .panes()
+                .leaf_ids()
                 .iter()
                 .all(|p| finished.iter().any(|f| f == p))
         });
@@ -1323,11 +1325,11 @@ impl SpaceDoc {
                 Some(mut tree) => {
                     let (target, axis) = match &placement {
                         Placement::Split { target, axis, .. }
-                            if tree.panes().contains(&target.as_str()) =>
+                            if tree.leaf_ids().contains(&target.as_str()) =>
                         {
                             (Some(target.clone()), *axis)
                         }
-                        _ => (tree.active().map(str::to_owned), Axis::H),
+                        _ => (tree.active_leaf().map(str::to_owned), Axis::H),
                     };
                     match target {
                         Some(target) => {
@@ -1342,15 +1344,18 @@ impl SpaceDoc {
             self.doc = bare(Some(tree));
         } else {
             let mut doc = self.doc.take().unwrap_or_default();
+            let before = doc.active.clone();
             match (doc.tab_of(&id).map(str::to_owned), &placement) {
                 // Adopté seul dans un onglet par une relecture venue entre-temps : remis dans sa
                 // scission.
                 (Some(orphan), Placement::Split { tab, target, .. })
                     if orphan != *tab
-                        && doc.tab(&orphan).is_some_and(|t| t.tree.panes().len() == 1)
+                        && doc
+                            .tab(&orphan)
+                            .is_some_and(|t| t.tree.leaf_ids().len() == 1)
                         && doc
                             .tab(tab)
-                            .is_some_and(|t| t.tree.panes().contains(&target.as_str())) =>
+                            .is_some_and(|t| t.tree.leaf_ids().contains(&target.as_str())) =>
                 {
                     doc.remove_tab(&orphan);
                     split_into(&mut doc, &id, &placement);
@@ -1369,6 +1374,18 @@ impl SpaceDoc {
                 }
                 // Onglet neuf, ou onglet visé fermé entre-temps.
                 _ => doc = tabs::add_tab(Some(doc), &id, None, None),
+            }
+            // Onglet rendu actif (⌘T) : retenu comme une activation, rejoué sur un document relu
+            // jusqu'à l'accusé ; l'actif d'avant reste celui déjà retenu, s'il y en a un.
+            if doc.active != before
+                && let Some(tab) = doc.active.clone()
+            {
+                let held = self.held.take().unwrap_or_default();
+                let before = held.tab.clone().map_or(before, |(_, b)| b);
+                self.held = Some(Held {
+                    tab: Some((tab, before)),
+                    ..held
+                });
             }
             self.doc = Some(doc);
             if matches!(placement, Placement::Split { .. }) {
@@ -1603,7 +1620,7 @@ fn split_into(doc: &mut Doc, id: &str, placement: &Placement) {
     let Some(t) = doc.tab_mut(tab) else {
         return;
     };
-    if t.tree.panes().contains(&target.as_str()) {
+    if t.tree.leaf_ids().contains(&target.as_str()) {
         t.tree.insert(target, id, *axis);
     } else {
         t.tree = layout::add_pane(Some(t.tree.clone()), id);
@@ -1614,7 +1631,7 @@ fn split_into(doc: &mut Doc, id: &str, placement: &Placement) {
 fn bare(tree: Option<Node>) -> Option<Doc> {
     let tree = tree?;
     let mut doc = Doc::default();
-    doc.insert_tab(Tab::new(tabs::tab_id_for(tree.panes()[0]), tree), true);
+    doc.insert_tab(Tab::new(tabs::tab_id_for(tree.leaf_ids()[0]), tree), true);
     Some(doc)
 }
 
@@ -1673,7 +1690,7 @@ fn node_at<'a>(node: &'a mut Node, path: &[usize]) -> Option<&'a mut Node> {
         None => Some(node),
         Some((i, rest)) => match node {
             Node::Split { children, .. } => node_at(children.get_mut(*i)?, rest),
-            Node::Pane { .. } => None,
+            Node::Pane { .. } | Node::View { .. } => None,
         },
     }
 }
@@ -2287,6 +2304,36 @@ mod doc_tests {
             assert_eq!(d.active.as_deref(), Some("t-a"), "activé ici");
             assert!(!d.tab("t-a").unwrap().pinned);
         });
+    }
+
+    /// ⌘T écrit puis refusé (`conflict`) : le document relu adopte le terminal en fin de barre, et
+    /// l'onglet neuf reste l'actif (rejoué jusqu'à l'accusé) ; accusé, il n'est plus rejoué.
+    #[gpui::test]
+    fn new_tab_activation_survives_conflict(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        t.doc.update(cx, |doc, cx| {
+            doc.insert("n".into(), Placement::Tab, true, cx)
+        });
+        assert_eq!(t.sent().len(), 1);
+        let list: Vec<_> = ["a", "b", "c", "d", "n"]
+            .iter()
+            .map(|id| alive(id))
+            .collect();
+        let reload = |t: &Doc1, cx: &mut TestAppContext| {
+            t.doc.update(cx, |doc, cx| {
+                lock(&doc.written).clear();
+                doc.apply(TABS, &list, false, cx)
+            })
+        };
+        reload(&t, cx);
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1, "réécrit");
+        assert_eq!(parsed(&sent[0]).active.as_deref(), Some("t-n"));
+        assert_eq!(t.panes(cx), ["n"]);
+        t.doc
+            .update(cx, |doc, _| doc.acked.store(doc.sent, Ordering::SeqCst));
+        reload(&t, cx);
+        assert_eq!(t.panes(cx), ["b", "c"], "accusé : plus rejoué");
     }
 
     /// Un titre (OSC) reçu pendant un chargement, dont la liste a été lue avant lui : la liste,

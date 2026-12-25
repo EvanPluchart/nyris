@@ -4,7 +4,10 @@
 //! `{"split": "h"|"v", "children": [≥ 1 nœud]}` (`h` = côte à côte) ; au plus un panneau actif ;
 //! les autres clés sont conservées. L'app ajoute `"sizes": [f32…]` sur une scission (pixels
 //! logiques par enfant), ignoré s'il ne correspond pas aux enfants, et `"title"` sur un panneau (titre
-//! choisi par l'utilisateur, `MAX_PANE_TITLE` caractères au plus).
+//! choisi par l'utilisateur, `MAX_PANE_TITLE` caractères au plus). Feuille de vue (J4b) :
+//! `{"view": "<sorte>", "id": "<id>", "active"?: bool, …}` (éditeur, diff, chat…), réécrite telle
+//! quelle ; elle compte comme une feuille partout (actif, insertion, retrait), jamais comme un
+//! terminal (`panes`).
 
 use nyris_protocol::term::sanitize_title;
 use nyris_protocol::v1;
@@ -68,6 +71,13 @@ pub enum Node {
         sizes: Option<Vec<f32>>,
         extra: Map<String, Value>,
     },
+    /// Vue non terminal : sa sorte (`editor`, `chat`…) et son identifiant, non vides.
+    View {
+        view: String,
+        id: String,
+        active: bool,
+        extra: Map<String, Value>,
+    },
 }
 
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -113,7 +123,13 @@ pub fn parse(json: &str) -> Result<Option<Node>, LayoutError> {
 pub(crate) fn tree_from(value: Value) -> Result<Node, LayoutError> {
     let node =
         from_value(value).ok_or_else(|| LayoutError::Unreadable("forme inattendue".into()))?;
-    if node.leaves().iter().filter(|(_, active)| *active).count() > 1 {
+    if node
+        .leaves()
+        .iter()
+        .filter(|(_, active, _)| *active)
+        .count()
+        > 1
+    {
         return Err(LayoutError::Unreadable("plusieurs panneaux actifs".into()));
     }
     Ok(node)
@@ -125,20 +141,36 @@ fn from_value(value: Value) -> Option<Node> {
     let Value::Object(mut extra) = value else {
         return None;
     };
+    let active = |extra: &mut Map<String, Value>| match extra.remove("active") {
+        None => Some(false),
+        Some(Value::Bool(active)) => Some(active),
+        Some(_) => None,
+    };
     if let Some(terminal) = extra.remove("terminal") {
         let Value::String(terminal) = terminal else {
             return None;
         };
-        if extra.contains_key("split") {
+        if extra.contains_key("split") || extra.contains_key("view") {
             return None;
         }
-        let active = match extra.remove("active") {
-            None => false,
-            Some(Value::Bool(active)) => active,
-            Some(_) => return None,
-        };
+        let active = active(&mut extra)?;
         return Some(Node::Pane {
             terminal,
+            active,
+            extra,
+        });
+    }
+    if let Some(view) = extra.remove("view") {
+        let (Value::String(view), Some(Value::String(id))) = (view, extra.remove("id")) else {
+            return None;
+        };
+        if view.is_empty() || id.is_empty() || extra.contains_key("split") {
+            return None;
+        }
+        let active = active(&mut extra)?;
+        return Some(Node::View {
+            view,
+            id,
             active,
             extra,
         });
@@ -214,6 +246,19 @@ pub(crate) fn to_value(node: &Node) -> Value {
             }
             extra
         }
+        Node::View {
+            view,
+            id,
+            active,
+            extra,
+        } => {
+            object.insert("view".into(), view.as_str().into());
+            object.insert("id".into(), id.as_str().into());
+            if *active {
+                object.insert("active".into(), true.into());
+            }
+            extra
+        }
     };
     // Les clés connues l'emportent : des tailles mal formées gardées dans `extra` ne masquent pas
     // celles posées depuis.
@@ -249,21 +294,57 @@ fn row(children: Vec<Node>) -> Node {
 }
 
 impl Node {
-    /// Terminaux des panneaux, en profondeur.
+    /// Terminaux des panneaux, en profondeur (sans les vues).
     pub fn panes(&self) -> Vec<&str> {
-        self.leaves().into_iter().map(|(id, _)| id).collect()
+        self.leaves()
+            .into_iter()
+            .filter(|(.., terminal)| *terminal)
+            .map(|(id, ..)| id)
+            .collect()
     }
 
+    /// Toutes les feuilles, terminaux et vues, en profondeur.
+    pub fn leaf_ids(&self) -> Vec<&str> {
+        self.leaves().into_iter().map(|(id, ..)| id).collect()
+    }
+
+    /// Terminal actif ; `None` si la feuille active est une vue.
     pub fn active(&self) -> Option<&str> {
         self.leaves()
             .into_iter()
-            .find(|(_, active)| *active)
-            .map(|(id, _)| id)
+            .find(|(_, active, terminal)| *active && *terminal)
+            .map(|(id, ..)| id)
     }
 
-    /// Rend `id` seul panneau actif ; faux (et rien ne change) s'il est absent.
+    /// Feuille active, de toute sorte.
+    pub fn active_leaf(&self) -> Option<&str> {
+        self.leaves()
+            .into_iter()
+            .find(|(_, active, _)| *active)
+            .map(|(id, ..)| id)
+    }
+
+    /// Sorte de la vue `id` ; `None` pour un terminal ou une feuille absente.
+    pub fn view_kind(&self, id: &str) -> Option<&str> {
+        match self {
+            Node::View { view, id: own, .. } => (own == id).then_some(view.as_str()),
+            Node::Pane { .. } => None,
+            Node::Split { children, .. } => children.iter().find_map(|c| c.view_kind(id)),
+        }
+    }
+
+    /// Identifiant de la feuille `self` (terminal ou vue) ; `None` pour une scission.
+    pub(crate) fn leaf_id(&self) -> Option<&str> {
+        match self {
+            Node::Pane { terminal, .. } => Some(terminal),
+            Node::View { id, .. } => Some(id),
+            Node::Split { .. } => None,
+        }
+    }
+
+    /// Rend `id` seule feuille active ; faux (et rien ne change) s'il est absent.
     pub fn set_active(&mut self, id: &str) -> bool {
-        if !self.panes().contains(&id) {
+        if !self.leaf_ids().contains(&id) {
             return false;
         }
         self.mark_active(Some(id));
@@ -274,26 +355,26 @@ impl Node {
     /// `target` va déjà dans ce sens (ses tailles sont alors oubliées), sinon scission imbriquée à la
     /// place de `target`. Cible absente : rien ne change.
     pub fn insert(&mut self, target: &str, new_id: &str, axis: Axis) {
-        if !self.panes().contains(&target) {
+        if !self.leaf_ids().contains(&target) {
             return;
         }
         self.mark_active(None);
-        self.insert_after(target, new_id, axis);
+        self.insert_at(target, leaf(new_id, true), axis, false);
     }
 
-    /// Retire le panneau `id` : `None` s'il est absent, `Some(None)` si l'arbre est alors vide, sinon
-    /// `Some(Some(actif))`. Retiré actif (ou aucun actif) : le précédent dans l'ordre prend la main,
-    /// sinon le suivant. Une scission à un enfant est remplacée par cet enfant.
+    /// Retire la feuille `id` : `None` si elle est absente, `Some(None)` si l'arbre est alors vide,
+    /// sinon `Some(Some(active))`. Retirée active (ou aucune active) : la précédente dans l'ordre prend
+    /// la main, sinon la suivante. Une scission à un enfant est remplacée par cet enfant.
     pub fn remove(&mut self, id: &str) -> Option<Option<String>> {
-        let order: Vec<String> = self.panes().into_iter().map(str::to_owned).collect();
+        let order: Vec<String> = self.leaf_ids().into_iter().map(str::to_owned).collect();
         let at = order.iter().position(|p| p == id)?;
         if self.prune(id) {
             return Some(None);
         }
-        if let Some(active) = self.active() {
+        if let Some(active) = self.active_leaf() {
             return Some(Some(active.to_owned()));
         }
-        let remaining = self.panes();
+        let remaining = self.leaf_ids();
         let next = order[..at]
             .iter()
             .rev()
@@ -304,17 +385,17 @@ impl Node {
         Some(Some(next))
     }
 
-    /// Titre choisi pour le panneau `terminal`, s'il en a un : nettoyé et coupé comme à l'écriture, la
+    /// Titre choisi pour la feuille `terminal`, s'il en a un : nettoyé et coupé comme à l'écriture, la
     /// disposition pouvant venir de n'importe quel client.
     pub fn pane_title(&self, terminal: &str) -> Option<String> {
         match self {
-            Node::Pane {
-                terminal: id,
-                extra,
-                ..
-            } if id == terminal => clean_title(extra.get("title")?.as_str()?),
-            Node::Pane { .. } => None,
             Node::Split { children, .. } => children.iter().find_map(|c| c.pane_title(terminal)),
+            Node::Pane { extra, .. } | Node::View { extra, .. } => {
+                if self.leaf_id() != Some(terminal) {
+                    return None;
+                }
+                clean_title(extra.get("title")?.as_str()?)
+            }
         }
     }
 
@@ -337,14 +418,15 @@ impl Node {
         true
     }
 
-    /// Clés libres du (premier) panneau `terminal`.
+    /// Clés libres de la (première) feuille `terminal`.
     fn pane_extra(&mut self, terminal: &str) -> Option<&mut Map<String, Value>> {
         match self {
             Node::Pane {
                 terminal: id,
                 extra,
                 ..
-            } => (id == terminal).then_some(extra),
+            }
+            | Node::View { id, extra, .. } => (id == terminal).then_some(extra),
             Node::Split { children, .. } => {
                 children.iter_mut().find_map(|c| c.pane_extra(terminal))
             }
@@ -365,41 +447,53 @@ impl Node {
             .then_some(sizes.as_slice())
     }
 
-    /// Aucun panneau actif : le premier le devient.
+    /// Aucune feuille active : la première le devient.
     pub(crate) fn ensure_active(&mut self) {
-        if self.active().is_none() {
-            let first = self.panes()[0].to_owned();
+        if self.active_leaf().is_none() {
+            let first = self.leaf_ids()[0].to_owned();
             self.mark_active(Some(&first));
         }
     }
 
-    fn leaves(&self) -> Vec<(&str, bool)> {
+    /// Feuilles en profondeur : (identifiant, active, terminal).
+    fn leaves(&self) -> Vec<(&str, bool, bool)> {
         match self {
             Node::Pane {
                 terminal, active, ..
-            } => vec![(terminal.as_str(), *active)],
+            } => vec![(terminal.as_str(), *active, true)],
+            Node::View { id, active, .. } => vec![(id.as_str(), *active, false)],
             Node::Split { children, .. } => children.iter().flat_map(Node::leaves).collect(),
         }
     }
 
-    /// Seul `id` reste actif ; aucun si `id` est `None` ou absent.
-    fn mark_active(&mut self, id: Option<&str>) {
+    /// Seule la feuille `id` reste active ; aucune si `id` est `None` ou absent.
+    pub(crate) fn mark_active(&mut self, id: Option<&str>) {
         match self {
             Node::Pane {
-                terminal, active, ..
-            } => *active = id == Some(terminal.as_str()),
+                terminal: own,
+                active,
+                ..
+            }
+            | Node::View {
+                id: own, active, ..
+            } => *active = id == Some(own.as_str()),
             Node::Split { children, .. } => children.iter_mut().for_each(|c| c.mark_active(id)),
         }
     }
 
-    /// Voir `insert` ; vrai une fois le panneau placé.
-    fn insert_after(&mut self, target: &str, new_id: &str, axis: Axis) -> bool {
-        let is_target =
-            |node: &Node| matches!(node, Node::Pane { terminal, .. } if terminal == target);
+    /// Place `new` à côté de la feuille `target` le long de `axis`, avant elle si `before` : frère si
+    /// le parent va déjà dans ce sens (ses tailles oubliées), sinon scission imbriquée à la place de
+    /// `target`. Vrai une fois placé ; les feuilles actives ne sont pas touchées.
+    pub(crate) fn insert_at(&mut self, target: &str, new: Node, axis: Axis, before: bool) -> bool {
+        let is_target = |node: &Node| node.leaf_id() == Some(target);
+        let pair = |old: Node, new: Node| match before {
+            true => vec![new, old],
+            false => vec![old, new],
+        };
         if is_target(self) {
             *self = Node::Split {
                 axis,
-                children: vec![self.clone(), leaf(new_id, true)],
+                children: pair(self.clone(), new),
                 sizes: None,
                 extra: Map::new(),
             };
@@ -416,24 +510,24 @@ impl Node {
         };
         for i in 0..children.len() {
             if *own == axis && is_target(&children[i]) {
-                children.insert(i + 1, leaf(new_id, true));
+                children.insert(if before { i } else { i + 1 }, new);
                 *sizes = None;
                 return true;
             }
-            if children[i].insert_after(target, new_id, axis) {
+            if children[i].insert_at(target, new.clone(), axis, before) {
                 return true;
             }
         }
         false
     }
 
-    /// Retire les panneaux `id` ; vrai si `self` est alors vide.
+    /// Retire les feuilles `id` ; vrai si `self` est alors vide.
     fn prune(&mut self, id: &str) -> bool {
         let Node::Split {
             children, sizes, ..
         } = self
         else {
-            return self.panes() == [id];
+            return self.leaf_id() == Some(id);
         };
         let before = children.len();
         children.retain_mut(|c| !c.prune(id));
@@ -457,7 +551,7 @@ pub fn add_pane(tree: Option<Node>, id: &str) -> Node {
     let Some(mut root) = tree else {
         return leaf(id, true);
     };
-    match root.active().map(str::to_owned) {
+    match root.active_leaf().map(str::to_owned) {
         Some(active) => root.insert(&active, id, Axis::H),
         None => root = row(vec![root, leaf(id, true)]),
     }
@@ -1024,6 +1118,69 @@ mod tests {
             { "terminal": "a", "active": true }, { "terminal": "w1" },
         ]}));
         assert_eq!(reconcile(Some(both), &held).0.unwrap().panes(), ["a"]);
+    }
+
+    #[test]
+    fn view_leaf_round_trips() {
+        let raw = json!({ "view": "editor", "id": "v-1", "state": { "x": 1 } });
+        let node = tree(raw.clone());
+        assert_eq!(written(&node), raw);
+        assert_eq!(node.view_kind("v-1"), Some("editor"));
+        let active = json!({ "view": "chat", "id": "c", "active": true });
+        assert_eq!(written(&tree(active.clone())), active);
+    }
+
+    #[test]
+    fn view_leaf_needs_kind_and_id() {
+        for raw in [
+            json!({ "view": "" }),
+            json!({ "view": "chat" }),
+            json!({ "view": "chat", "id": "" }),
+            json!({ "view": 1, "id": "v" }),
+            json!({ "view": "chat", "id": 2 }),
+            json!({ "view": "chat", "id": "v", "active": "oui" }),
+            json!({ "view": "chat", "id": "v", "terminal": "a" }),
+            json!({ "view": "chat", "id": "v", "split": "h", "children": [{ "terminal": "a" }] }),
+        ] {
+            let err = parse(&raw.to_string()).expect_err(&raw.to_string());
+            assert_eq!(
+                err,
+                LayoutError::Unreadable("forme inattendue".into()),
+                "{raw}"
+            );
+        }
+        // Une vue active et un terminal actif : deux feuilles actives.
+        let two = json!({ "split": "h", "children": [
+            { "terminal": "a", "active": true }, { "view": "chat", "id": "v", "active": true },
+        ]});
+        assert!(parse(&two.to_string()).is_err());
+    }
+
+    #[test]
+    fn panes_lists_terminals_only() {
+        let mut node = tree(json!({ "split": "h", "children": [
+            { "terminal": "a" }, { "view": "editor", "id": "v-1", "active": true },
+        ]}));
+        assert_eq!(node.panes(), ["a"]);
+        assert_eq!(node.leaf_ids(), ["a", "v-1"]);
+        assert_eq!(node.active(), None);
+        assert_eq!(node.active_leaf(), Some("v-1"));
+        assert_eq!(node.view_kind("a"), None);
+        // Toute feuille : titre, activation, insertion à côté d'une vue, retrait.
+        assert!(node.set_pane_title("v-1", Some("Notes".into())));
+        assert_eq!(node.pane_title("v-1").as_deref(), Some("Notes"));
+        let mut added = add_pane(Some(node.clone()), "b");
+        assert_eq!(added.leaf_ids(), ["a", "v-1", "b"]);
+        assert_eq!(added.active(), Some("b"));
+        assert_eq!(parse(&to_json(&added)).unwrap(), Some(added.clone()));
+        // Terminal inactif retiré : la vue reste active.
+        assert!(node.set_active("v-1"));
+        assert_eq!(node.remove("a"), Some(Some("v-1".into())));
+        assert_eq!(node.leaf_ids(), ["v-1"]);
+        assert_eq!(added.remove("b"), Some(Some("v-1".into())));
+        // Vue seule : jamais vide pour `reconcile`, qui ne la retire pas ; active.
+        let (kept, _) = reconcile(Some(tree(json!({ "view": "chat", "id": "c" }))), &[]);
+        assert_eq!(kept.unwrap().active_leaf(), Some("c"));
     }
 
     /// `ui.windows` : document de l'app, ni espace ni terminaux.

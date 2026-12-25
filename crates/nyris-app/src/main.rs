@@ -21,6 +21,7 @@ mod tab_title;
 mod terminal;
 #[cfg(test)]
 mod test_support;
+mod view_slot;
 
 use std::process::ExitCode;
 

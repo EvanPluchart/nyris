@@ -516,7 +516,7 @@ pub(crate) fn render_bar(
             pinned: t.pinned,
             unread: t.unread,
             color: t.color,
-            panes: t.tree.panes().len(),
+            panes: t.tree.leaf_ids().len(),
             folder: t
                 .tree
                 .active()

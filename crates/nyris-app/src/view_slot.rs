@@ -1,0 +1,274 @@
+//! Feuille de vue non terminal (`{"view": "<sorte>", "id"}` : éditeur, diff, chat…) écrite par une
+//! version plus récente : la zone la nomme et propose de la fermer, jamais un écran vide. Fermer
+//! retire la feuille du document ; aucun terminal n'est en jeu.
+
+use gpui::{
+    App, InteractiveElement as _, IntoElement, ParentElement, SharedString, Styled, Window, div,
+};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::v_flex;
+
+/// Nom montré de la sorte `kind` ; inconnue : la sorte, première lettre capitale.
+pub(crate) fn kind_label(kind: &str) -> String {
+    let known = match kind {
+        "chat" => "Chat",
+        "editor" => "Éditeur",
+        "diff" => "Diff",
+        "pr" => "PR",
+        "browser" => "Navigateur",
+        "plugin" => "Plugin",
+        other => {
+            let mut chars = other.chars();
+            return chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect())
+                .unwrap_or_default();
+        }
+    };
+    known.to_owned()
+}
+
+/// Texte de la place d'une vue de sorte `kind`.
+pub(crate) fn slot_text(kind: &str) -> String {
+    format!(
+        "{} — disponible dans une version plus récente de Nyris",
+        kind_label(kind)
+    )
+}
+
+/// Place de la vue `id` : son texte et « Fermer », qui appelle `on_close`.
+pub(crate) fn render_view_slot(
+    kind: &str,
+    id: &str,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    let slot = format!("view-slot-{id}");
+    let close = format!("view-slot-close-{id}");
+    v_flex()
+        .debug_selector(move || slot)
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(div().child(slot_text(kind)))
+        .child(
+            Button::new(SharedString::from(close.clone()))
+                .label("Fermer")
+                .debug_selector(move || close)
+                .on_click(move |_, window, cx| on_close(window, cx)),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_labels() {
+        assert_eq!(kind_label("editor"), "Éditeur");
+        assert_eq!(kind_label("notes"), "Notes");
+        assert_eq!(kind_label("pr"), "PR");
+        assert_eq!(kind_label("éditions"), "Éditions");
+        assert_eq!(
+            slot_text("editor"),
+            "Éditeur — disponible dans une version plus récente de Nyris"
+        );
+    }
+}
+
+/// La coquille sur un faux démon à onglets : la disposition qu'il rend, ses écritures et ses
+/// terminaux tués relevés.
+#[cfg(test)]
+mod daemon_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use nyris_protocol::v1;
+    use nyris_protocol::v1::request::Method;
+    use nyris_protocol::v1::response;
+    use nyris_runtime::Paths;
+    use nyris_runtime::tabs::{self, Doc};
+
+    use crate::commands::FocusNextPane;
+    use crate::gpui_tokio::Tokio;
+    use crate::shell::Shell;
+    use crate::tab_area::TabArea;
+
+    /// A{a | v-1} (`a` actif), B{v-2} : vues seules.
+    const DOC: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+            {"view":"editor","id":"v-1","state":{"x":1}}]}},
+        {"id":"B","tree":{"view":"chat","id":"v-2","active":true}}
+    ],"active":"A","mru":["B","A"]}"#;
+
+    /// Requêtes notées : `set <json>` (disposition écrite), `kill <terminal>`.
+    type Noted = Arc<Mutex<Vec<String>>>;
+
+    struct Fake<'a> {
+        area: Entity<TabArea>,
+        noted: Noted,
+        cx: &'a mut VisualTestContext,
+        _dir: tempfile::TempDir,
+    }
+
+    fn setup(cx: &mut TestAppContext) -> Fake<'_> {
+        cx.update(crate::gpui_tokio::init);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let noted = Noted::default();
+        let log = noted.clone();
+        let caps = ["mux.v1", nyris_protocol::CAP_LAYOUT_TABS];
+        let conn =
+            cx.update(|cx| Tokio::handle(cx))
+                .block_on(crate::test_support::fake_daemon_answering(
+                    paths,
+                    &caps,
+                    move |method| {
+                        let layout = |json: &str, version| {
+                            response::Result::Layout(v1::Layout {
+                                tree_json: json.into(),
+                                version,
+                                name: String::new(),
+                            })
+                        };
+                        match method {
+                            Some(Method::LayoutGet(_)) => layout(DOC, 1),
+                            Some(Method::LayoutSet(set)) => {
+                                let mut log = log.lock().unwrap();
+                                log.push(format!("set {}", set.tree_json));
+                                layout("", 1 + log.len() as u64)
+                            }
+                            Some(Method::TerminalList(_)) => {
+                                response::Result::Terminals(v1::Terminals {
+                                    items: vec![v1::TerminalInfo {
+                                        terminal_id: "a".into(),
+                                        pid: 1,
+                                        ..Default::default()
+                                    }],
+                                })
+                            }
+                            Some(Method::TerminalAttach(a)) => {
+                                response::Result::TerminalAttached(v1::TerminalAttached {
+                                    stream_id: a.stream_id,
+                                })
+                            }
+                            Some(Method::TerminalKill(k)) => {
+                                log.lock().unwrap().push(format!("kill {}", k.terminal_id));
+                                response::Result::Ok(v1::Empty {})
+                            }
+                            _ => response::Result::Ok(v1::Empty {}),
+                        }
+                    },
+                ));
+        let conn = Arc::new(conn);
+        let (shell, cx): (Entity<Shell>, _) = crate::shell::tests::setup(cx, "[]");
+        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let load = area.update(cx, |a, cx| {
+            a.set_connection(conn.clone(), cx);
+            a.doc.update(cx, |doc, cx| doc.connected(conn, true, cx))
+        });
+        let mut fake = Fake {
+            area,
+            noted,
+            cx,
+            _dir: dir,
+        };
+        load.detach();
+        fake.wait("document chargé", |f| {
+            f.cx.debug_bounds("view-slot-v-1").is_some()
+        });
+        fake
+    }
+
+    impl Fake<'_> {
+        fn frame(&mut self) {
+            self.cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.refresh();
+            });
+            self.cx.run_until_parked();
+        }
+
+        /// Attend `cond` (E/S réelles du faux démon), 10 s au plus.
+        fn wait(&mut self, what: &str, mut cond: impl FnMut(&mut Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                self.frame();
+                if cond(self) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "jamais : {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn noted(&self) -> Vec<String> {
+            self.noted.lock().unwrap().clone()
+        }
+
+        fn doc(&mut self) -> Doc {
+            self.area
+                .read_with(self.cx, |a, cx| a.doc.read(cx).doc.clone().unwrap())
+        }
+    }
+
+    /// « Fermer » d'une vue : une écriture, A{a} ; aucun terminal tué.
+    #[gpui::test]
+    fn view_slot_close_removes_leaf_only(cx: &mut TestAppContext) {
+        let mut f = setup(cx);
+        assert_eq!(
+            super::slot_text("editor"),
+            "Éditeur — disponible dans une version plus récente de Nyris"
+        );
+        assert!(
+            f.noted().is_empty(),
+            "rien d'écrit au chargement : {:?}",
+            f.noted()
+        );
+        let close = f.cx.debug_bounds("view-slot-close-v-1").unwrap();
+        f.cx.simulate_click(close.center(), gpui::Modifiers::default());
+        f.wait("disposition écrite", |f| !f.noted().is_empty());
+        let noted = f.noted();
+        assert_eq!(noted.len(), 1, "{noted:?}");
+        let written = tabs::parse_doc(noted[0].strip_prefix("set ").unwrap())
+            .unwrap()
+            .unwrap();
+        let a = &written.tab("A").unwrap().tree;
+        assert_eq!((a.leaf_ids(), a.active()), (vec!["a"], Some("a")));
+        assert_eq!(written.tab("B").unwrap().tree.leaf_ids(), ["v-2"]);
+        assert!(f.cx.debug_bounds("view-slot-v-1").is_none());
+    }
+
+    /// Onglet mixte : en-tête du terminal montré (deux feuilles) ; ⌘] atteint la vue, l'onglet
+    /// s'appelle alors « Éditeur ». Onglet de vues seules : montré, nommé, sans panique.
+    #[gpui::test]
+    fn mixed_tab_headers_focus_title(cx: &mut TestAppContext) {
+        let mut f = setup(cx);
+        let area = f.area.clone();
+        let view = area.read_with(f.cx, |a, _| a.views["a"].clone());
+        assert!(view.read_with(f.cx, |v, _| v.multi_pane), "en-tête de a");
+        f.cx.update(|window, cx| {
+            let handle = view.read(cx).focus_handle().clone();
+            window.focus(&handle, cx);
+        });
+        f.cx.dispatch_action(FocusNextPane);
+        f.frame();
+        let d = f.doc();
+        assert_eq!(d.tab("A").unwrap().tree.active_leaf(), Some("v-1"));
+        assert_eq!(
+            area.read_with(f.cx, |a, cx| a.tab_title("A", cx)),
+            "Éditeur"
+        );
+        assert_eq!(d.tab("A").unwrap().kind(), "editor");
+        area.update_in(f.cx, |a, window, cx| a.activate("B".into(), window, cx));
+        f.frame();
+        assert!(f.cx.debug_bounds("view-slot-v-2").is_some());
+        assert_eq!(area.read_with(f.cx, |a, cx| a.tab_title("B", cx)), "Chat");
+        assert!(f.noted().iter().all(|n| !n.starts_with("kill")));
+    }
+}

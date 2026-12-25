@@ -852,7 +852,8 @@ fn split_pane(tree: Option<layout::Node>, id: &str, split: Option<Split>) -> lay
     if root.set_active(id) {
         return root;
     }
-    match (split, root.active().map(str::to_owned)) {
+    // Feuille active de toute sorte : une vue active n'en laisse pas deux.
+    match (split, root.active_leaf().map(str::to_owned)) {
         (Some(Split::Down), Some(active)) => {
             root.insert(&active, id, Axis::V);
             root

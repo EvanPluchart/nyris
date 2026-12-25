@@ -38,6 +38,7 @@ use crate::terminal::close_guard;
 use crate::terminal::link::{Link, Started, spawn_link, started};
 use crate::terminal::model::sanitize_title;
 use crate::terminal::view::{TerminalEvent, TerminalView, offline_hint};
+use crate::view_slot::render_view_slot;
 
 /// Panneau qui n'a pas le focus (habitude Orca).
 const INACTIVE_OPACITY: f32 = 0.9;
@@ -81,7 +82,8 @@ pub struct TabArea {
     linked: Option<Arc<Connection>>,
     /// Dernier chargement du document accordé aux vues.
     seen_loads: u64,
-    /// Panneaux montrés, dans l'ordre de l'arbre : un autre ensemble jette les états des scissions.
+    /// Feuilles montrées (terminaux et vues), dans l'ordre de l'arbre : un autre ensemble jette les
+    /// états des scissions.
     shown: Vec<String>,
     _doc: [Subscription; 2],
 }
@@ -851,6 +853,12 @@ impl TabArea {
         .detach();
     }
 
+    /// « Fermer » d'une vue : sa feuille retirée du document, une écriture ; aucun terminal en jeu.
+    fn close_view(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.doc
+            .update(cx, |doc, cx| doc.update(cx, |d| d.take_leaf(id).is_some()));
+    }
+
     /// Tue le terminal `id` et retire son panneau. Sans démon, le terminal survivrait au panneau : rien
     /// n'est fermé.
     fn close_pane(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -861,15 +869,15 @@ impl TabArea {
         self.doc.update(cx, |doc, cx| doc.close_pane(id, cx));
     }
 
-    /// Panneau suivant ou précédent, dans l'ordre de l'arbre, en boucle.
+    /// Feuille suivante ou précédente (terminal ou vue), dans l'ordre de l'arbre, en boucle.
     pub fn focus_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tree) = self.tree(cx) else {
             return;
         };
-        let order: Vec<String> = tree.panes().into_iter().map(str::to_owned).collect();
+        let order: Vec<String> = tree.leaf_ids().into_iter().map(str::to_owned).collect();
         let n = order.len();
         let at = tree
-            .active()
+            .active_leaf()
             .and_then(|a| order.iter().position(|p| p == a))
             .unwrap_or(0);
         let next = if forward {
@@ -920,12 +928,12 @@ impl TabArea {
         }
     }
 
-    /// Titre choisi et en-tête (au moins deux panneaux) de chaque vue, depuis l'arbre.
+    /// Titre choisi et en-tête (au moins deux feuilles, vues comprises) de chaque vue, depuis l'arbre.
     fn sync_headers(&self, cx: &mut App) {
         let Some(tree) = self.tree(cx).cloned() else {
             return;
         };
-        let multi = tree.panes().len() >= 2;
+        let multi = tree.leaf_ids().len() >= 2;
         // Panneaux montrés seulement : une vue chaude d'un onglet caché garde son en-tête.
         let shown = tree.panes();
         for (id, view) in self
@@ -1098,13 +1106,18 @@ impl TabArea {
             }
             self.linked = conn.clone();
         }
-        // Panneaux montrés : ceux de l'onglet montré, aucun si l'espace est quitté.
-        let ids: Vec<String> = match self.away {
+        // Feuilles montrées : celles de l'onglet montré, aucune si l'espace est quitté ; ses
+        // terminaux ont une vue.
+        let leaves: Vec<String> = match self.away {
             true => Vec::new(),
             false => self
                 .tree(cx)
-                .map(|t| t.panes().into_iter().map(str::to_owned).collect())
+                .map(|t| t.leaf_ids().into_iter().map(str::to_owned).collect())
                 .unwrap_or_default(),
+        };
+        let ids: Vec<String> = match self.tree(cx) {
+            Some(tree) if !self.away => tree.panes().into_iter().map(str::to_owned).collect(),
+            _ => Vec::new(),
         };
         // L'onglet qui cesse d'être montré devient caché, ses vues gardées (§5.5).
         let shown_tab = match self.away {
@@ -1160,9 +1173,9 @@ impl TabArea {
                 }
             }
         }
-        if reload || ids != self.shown {
+        if reload || leaves != self.shown {
             self.splits.clear();
-            self.shown = ids;
+            self.shown = leaves;
         }
         // Onglet actif changé : ramené en vue dans la barre.
         let active = self.doc.read(cx).doc.as_ref().and_then(|d| {
@@ -1394,7 +1407,7 @@ impl TabArea {
             self.add_view(id.to_owned(), link, window, cx);
             ends.insert(id.to_owned(), (out, inbound));
         }
-        self.shown = tree.panes().into_iter().map(str::to_owned).collect();
+        self.shown = tree.leaf_ids().into_iter().map(str::to_owned).collect();
         self.doc.update(cx, |doc, _| doc.set_tree(Some(tree)));
         self.sync_headers(cx);
         cx.notify();
@@ -1503,6 +1516,19 @@ fn render_node(
                 .when(!active, |d| d.opacity(INACTIVE_OPACITY))
                 .children(view)
                 .children(missing)
+                .into_any_element()
+        }
+        Node::View {
+            view, id, active, ..
+        } => {
+            let (owner, leaf) = (weak.clone(), id.clone());
+            let close = move |_: &mut Window, cx: &mut App| {
+                owner.update(cx, |area, cx| area.close_view(&leaf, cx)).ok();
+            };
+            div()
+                .size_full()
+                .when(!active, |d| d.opacity(INACTIVE_OPACITY))
+                .child(render_view_slot(view, id, close, cx))
                 .into_any_element()
         }
         Node::Split { axis, children, .. } => {
