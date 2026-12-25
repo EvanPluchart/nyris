@@ -272,7 +272,7 @@ pub(crate) fn spawn_watch(projects: Arc<Projects>) -> JoinHandle<()> {
                                 Change::Worktrees => debounce.push(id, Instant::now()),
                                 Change::Refs => refs.push(id, Instant::now()),
                                 Change::Status(name) => {
-                                    if let Some(ws) = watch.space_of(&projects, &id, &name) {
+                                    if let Some(ws) = watch.space_of(&projects, &id, &name).await {
                                         projects.scm.poke(&ws);
                                     }
                                 }
@@ -504,14 +504,19 @@ impl Watch {
 
     /// Espace vivant du worktree `name` (vide : checkout principal) de l'emplacement `checkout_id` : son
     /// arbre est le dossier qui porte le `.git` que nomme `<common>/worktrees/<nom>/gitdir`.
-    fn space_of(&self, projects: &Projects, checkout_id: &str, name: &str) -> Option<String> {
+    /// `gitdir` lu borné, sans bloquer (FIFO), hors de la boucle de veille.
+    async fn space_of(&self, projects: &Projects, checkout_id: &str, name: &str) -> Option<String> {
         let (path, common) = self.commons.get(checkout_id)?;
         let tree = if name.is_empty() {
             PathBuf::from(path)
         } else {
-            let gitdir =
-                std::fs::read_to_string(common.join("worktrees").join(name).join("gitdir"));
-            PathBuf::from(gitdir.ok()?.trim()).parent()?.to_path_buf()
+            let file = common.join("worktrees").join(name).join("gitdir");
+            let read = move || crate::scm::status::read_small(&file, 4096);
+            let gitdir = tokio::task::spawn_blocking(read).await.ok()??;
+            let gitdir = String::from_utf8_lossy(&gitdir);
+            PathBuf::from(gitdir.lines().next()?.trim())
+                .parent()?
+                .to_path_buf()
         };
         let key = path_key(&tree);
         let workspaces = projects.db().workspaces().ok()?;
@@ -858,6 +863,33 @@ mod tests {
         assert!(!refresh_checkout(&projects, "c").await.unwrap());
         assert!(no_event(&mut events));
         assert_eq!(projects.revision(), 1);
+    }
+
+    /// `worktrees/<n>/gitdir` en FIFO (planté par un dépôt ou un agent) : la veille ne s'y bloque pas.
+    #[cfg(unix)]
+    #[test]
+    fn fifo_gitdir_never_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join(".git");
+        let fifo = common.join("worktrees").join("a").join("gitdir");
+        std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let projects = seeded(dir.path(), dir.path());
+        let watch = Watch {
+            commons: HashMap::from([("c".to_owned(), ("/r".to_owned(), common))]),
+            watched: HashMap::new(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = tx.send(rt.block_on(watch.space_of(&projects, "c", "a")));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(got.expect("veille bloquée sur une FIFO"), None);
     }
 
     #[test]

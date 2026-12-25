@@ -225,6 +225,28 @@ struct Tracked {
     running: bool,
 }
 
+/// Relectures en vol au plus : la capacité de la file `Status`. Plus, elles y vieilliraient et passeraient
+/// devant les gestes (`admission`).
+const READS_MAX: usize = 2;
+/// Récupérations en vol au plus : une place réseau reste aux gestes (`NET_CAP` vaut 3).
+const FETCHES_MAX: usize = 2;
+
+/// Relectures à lancer : dues, pas en vol, au plus `READS_MAX` en vol en tout ; espaces montrés d'abord,
+/// puis les plus en retard.
+fn due_reads(spaces: &HashMap<String, Tracked>, now: Instant) -> Vec<String> {
+    let running = spaces.values().filter(|t| t.running).count();
+    let mut due: Vec<(&String, &Tracked)> = spaces
+        .iter()
+        .filter(|(_, t)| !t.running && t.cadence.next_due() <= now)
+        .collect();
+    due.sort_by_key(|(_, t)| (!t.cadence.shown, t.cadence.next_due()));
+    let free = READS_MAX.saturating_sub(running);
+    due.into_iter()
+        .take(free)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 /// Fin d'une tâche de fond.
 pub(super) enum Done {
     Read {
@@ -239,7 +261,8 @@ pub(super) enum Done {
 async fn reread(projects: Arc<Projects>, id: String, path: PathBuf, checkout_id: String) -> Done {
     let start = Instant::now();
     let read = async {
-        let r = super::read_location(&projects, path.clone(), checkout_id.clone()).await?;
+        let r = super::read_location(&projects, path.clone(), checkout_id.clone(), Queue::Status)
+            .await?;
         let prev = projects.scm.status_of(&id);
         let status = read_status(&path, true, &r.neutral, prev.as_ref()).await?;
         Ok::<_, nyris_protocol::v1::Error>(projects.scm.record(
@@ -268,7 +291,8 @@ async fn reread(projects: Arc<Projects>, id: String, path: PathBuf, checkout_id:
 /// silencieux. Aucune `Operation` : elle ne touche pas l'arbre.
 pub(super) async fn fetch(projects: Arc<Projects>, checkout_id: String, path: PathBuf) -> Done {
     let fetched = async {
-        let r = super::read_location(&projects, path.clone(), checkout_id.clone()).await?;
+        let r = super::read_location(&projects, path.clone(), checkout_id.clone(), Queue::Status)
+            .await?;
         // Approuvé seulement : sa configuration de transport (mandataire, TLS) est celle qu'on a approuvée.
         if !r.approved {
             return Ok(());
@@ -380,12 +404,11 @@ pub(crate) fn spawn(
                     }
                 }
             }
-            for (id, t) in &mut spaces {
-                if !t.running && t.cadence.next_due() <= now {
-                    t.running = true;
-                    let (p, path, c) = (projects.clone(), t.path.clone(), t.checkout_id.clone());
-                    tasks.spawn(reread(p, id.clone(), path, c));
-                }
+            for id in due_reads(&spaces, now) {
+                let t = spaces.get_mut(&id).expect("espace suivi");
+                t.running = true;
+                let (p, path, c) = (projects.clone(), t.path.clone(), t.checkout_id.clone());
+                tasks.spawn(reread(p, id, path, c));
             }
             // Résumé : au plus une fois par `SUMMARY_GAP`, le dernier changement jamais perdu.
             if projects.scm.take_summary_dirty() && summary_due.is_none() {
@@ -410,16 +433,23 @@ pub(crate) fn spawn(
                 let paths = checkout_paths(&projects);
                 for (id, _) in checkouts {
                     // Celle d'avant vit encore (un git réseau n'est jamais tué) : ce tour est sauté.
+                    // ponytail: au-delà de `FETCHES_MAX`, un emplacement attend le tour suivant, sans
+                    // rotation ; une file d'attente si des emplacements montrés restent sans récupération.
                     let Some(path) = paths.get(&id).filter(|_| !fetching.contains(&id)) else {
                         continue;
                     };
+                    if fetching.len() >= FETCHES_MAX {
+                        break;
+                    }
                     fetching.insert(id.clone());
                     tasks.spawn(fetch(projects.clone(), id, path.clone()));
                 }
             }
+            // Plein : la fin d'une relecture réveille la boucle, pas l'échéance (déjà passée) des suivantes.
+            let reads_open = spaces.values().filter(|t| t.running).count() < READS_MAX;
             let deadline = spaces
                 .values()
-                .filter(|t| !t.running)
+                .filter(|t| reads_open && !t.running)
                 .map(|t| t.cadence.next_due())
                 .chain(summary_due)
                 .chain(every.filter(|_| !shown.is_empty()).map(|e| last_fetch + e))
@@ -477,6 +507,34 @@ async fn sleep_until(deadline: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dix espaces dus, trois montrés : deux relectures au plus, les montrées d'abord ; aucune si deux volent.
+    #[test]
+    fn reads_capped_shown_first() {
+        let now = Instant::now();
+        let mut spaces = HashMap::new();
+        for i in 0..10 {
+            let mut cadence = Cadence::new(now - Duration::from_secs(1));
+            cadence.shown = i % 4 == 3;
+            let t = Tracked {
+                path: PathBuf::new(),
+                checkout_id: String::new(),
+                cadence,
+                running: false,
+            };
+            spaces.insert(format!("e{i}"), t);
+        }
+        let picked = due_reads(&spaces, now);
+        assert_eq!(picked.len(), 2, "{picked:?}");
+        assert!(
+            picked.iter().all(|id| spaces[id].cadence.shown),
+            "{picked:?}"
+        );
+        for id in &picked {
+            spaces.get_mut(id).unwrap().running = true;
+        }
+        assert!(due_reads(&spaces, now).is_empty());
+    }
 
     #[test]
     fn cadence_rules() {

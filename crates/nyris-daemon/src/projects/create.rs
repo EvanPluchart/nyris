@@ -26,6 +26,7 @@ use super::{GitFacts, Projects, err, lock, path_key};
 use super::{default_tabs, shared_files};
 use crate::db::{CheckoutRow, Db, WorkspaceRow, now_ms};
 use crate::scm;
+use crate::scm::admission::Queue;
 use crate::terminals::home_dir;
 
 pub(crate) async fn preview(
@@ -414,7 +415,12 @@ async fn create_worktree(
 
     // Avant tout git du dépôt : configuration exécutable neutralisée tant que l'emplacement n'est pas
     // approuvé ; illisible, ou une clé que Nyris ne sait pas neutraliser : refus, aucun git ne tourne.
-    let location = scm::read_location(&ctx.projects, repo.to_path_buf(), checkout.id.clone());
+    let location = scm::read_location(
+        &ctx.projects,
+        repo.to_path_buf(),
+        checkout.id.clone(),
+        Queue::Interactive,
+    );
     let location = op.or_cancelled(location).await??;
     let env_of = |l: &scm::Reader| {
         if l.approved {
@@ -454,19 +460,36 @@ async fn create_worktree(
             let (projects, id) = (ctx.projects.clone(), checkout.id.clone());
             let refresh =
                 tokio::spawn(async move { bases::refresh(&projects, &id, &root, &base).await });
+            // Tâche perdue : peut-être au milieu du `merge`, comme un `merge` encore en cours.
             let refreshed = op.or_cancelled(refresh).await?;
-            warnings.extend(match refreshed.unwrap_or(Some(Refresh::SkippedError)) {
+            let refreshed = refreshed.unwrap_or(Some(Refresh::MergeStillRunning));
+            warnings.extend(match refreshed {
                 None | Some(Refresh::Updated) => None,
                 Some(Refresh::SkippedDirtyWorktree) => Some("base_refresh_dirty".into()),
                 Some(Refresh::SkippedNotFastForward) => Some("base_refresh_diverged".into()),
-                Some(Refresh::SkippedError) => Some("base_refresh_failed".into()),
+                Some(Refresh::SkippedError | Refresh::MergeStillRunning) => {
+                    Some("base_refresh_failed".into())
+                }
                 // L'espace part de la dernière base locale.
                 Some(Refresh::SkippedUntrusted) => Some("base_refresh_untrusted".into()),
             });
             // L'avance a pu changer l'arbre (crochets suivis, cibles d'inclusion) : l'approbation prise
             // avant ne vaut peut-être plus. Relue ; un refus arrête la création.
-            let again = scm::read_location(&ctx.projects, repo.to_path_buf(), checkout.id.clone());
-            env = env_of(&op.or_cancelled(again).await??);
+            let again = scm::read_location(
+                &ctx.projects,
+                repo.to_path_buf(),
+                checkout.id.clone(),
+                Queue::Interactive,
+            );
+            let again = op.or_cancelled(again).await??;
+            env = if refreshed == Some(Refresh::MergeStillRunning) {
+                // L'arbre change peut-être encore : neutralisé, approuvé ou non.
+                let mut n = scm::config::neutralize(&again.classified);
+                n.config.extend(scm::config::hooks_off(&again.classified));
+                n.env()
+            } else {
+                env_of(&again)
+            };
         }
     }
 
@@ -2291,7 +2314,9 @@ pub(crate) mod tests {
 
     /// Approuve l'emplacement de `repo` tel qu'il est.
     async fn approve(ctx: &OpCtx, repo: &Path) {
-        let c = crate::scm::config::classify(repo).await.unwrap();
+        let c = crate::scm::config::classify(repo, Queue::Status)
+            .await
+            .unwrap();
         let checkouts = ctx.projects.db().checkouts().unwrap();
         let ck = checkouts
             .iter()
@@ -2387,6 +2412,43 @@ pub(crate) mod tests {
         assert!(!marker.exists(), "crochet apporté par l'avance lancé");
     }
 
+    /// L'avance de la base dépasse `MERGE_WAIT` (filtre lent) et git continue seul : l'arbre change peut-être
+    /// encore, la création finit neutralisée. Le `post-checkout` approuvé ne tourne pas.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn merge_still_running_neutralizes_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
+        let clone = dir.path().join("clone");
+        let (started, release) = (dir.path().join("parti"), dir.path().join("libre"));
+        let slow = format!(
+            "if [ -e '{0}' ]; then exec cat; fi; touch '{0}'; while [ ! -e '{1}' ]; do sleep 0.1; done; exec cat",
+            started.display(),
+            release.display()
+        );
+        sh_git(&clone, &["config", "filter.lent.smudge", &slow]);
+        let marker = dir.path().join("pc");
+        let hook = clone.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(origin.join(".gitattributes"), "lent filter=lent\n").unwrap();
+        std::fs::write(origin.join("lent"), "x\n").unwrap();
+        sh_git(&origin, &["add", "-A"]);
+        sh_git(&origin, &["commit", "-q", "--no-verify", "-m", "lent"]);
+        let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
+        workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
+        approve(&ctx, &clone).await;
+        let made = made(&ctx, request("a")).await;
+        std::fs::write(&release, "").unwrap();
+        let (_, result) = made.unwrap();
+        assert!(started.exists(), "avance jamais lancée");
+        assert_eq!(result.warnings, ["base_refresh_failed"]);
+        assert!(!marker.exists(), "création non neutralisée");
+    }
+
     /// `includeIf "gitdir:**/worktrees/**"` : inactif au relevé (fait dans le checkout principal), actif dans
     /// le nouvel espace. Non approuvé : refusé avant tout git, et le relevé le montre.
     #[cfg(unix)]
@@ -2407,7 +2469,10 @@ pub(crate) mod tests {
         std::fs::write(repo.join("f"), "x\n").unwrap();
         sh_git(&repo, &["add", "-A"]);
         sh_git(&repo, &["commit", "-q", "--no-verify", "-m", "f"]);
-        let keys = crate::scm::config::classify(&repo).await.unwrap().keys;
+        let keys = crate::scm::config::classify(&repo, Queue::Status)
+            .await
+            .unwrap()
+            .keys;
         assert!(
             keys.iter().any(|e| e.key.starts_with("includeif.")),
             "relevé muet : {keys:?}"

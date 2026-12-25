@@ -24,6 +24,7 @@ use super::trust::Setup;
 use super::{bases, err, path_key, shared_files};
 use crate::db::{CheckoutRow, WorkspaceRow};
 use crate::scm;
+use crate::scm::admission::Queue;
 use crate::server::close_workspaces;
 
 /// Fichiers modifiés listés au plus.
@@ -127,7 +128,7 @@ async fn location_env(
     checkout: &CheckoutRow,
 ) -> Result<Vec<(String, String)>, v1::Error> {
     let paths = [Path::new(&checkout.path), Path::new(&t.ws.path)];
-    scm::neutral_env(&ctx.projects, &paths, &checkout.id).await
+    scm::neutral_env(&ctx.projects, &paths, &checkout.id, Queue::Interactive).await
 }
 
 /// Changements non commités de `worktree`, sans nos liens partagés (git les voit comme des fichiers non
@@ -624,7 +625,7 @@ pub(crate) async fn branch_delete(
     }
     let repo = Path::new(&checkout.path);
     // Avant le verrou : le relevé lance git.
-    let env = scm::neutral_env(&ctx.projects, &[repo], &checkout.id).await?;
+    let env = scm::neutral_env(&ctx.projects, &[repo], &checkout.id, Queue::Interactive).await?;
     let lock = git::write_lock(repo).await;
     let full = format!("refs/heads/{branch}");
     if bases::commit(repo, &full).await?.is_none() {
@@ -815,7 +816,9 @@ mod tests {
         let dir = f._dir.path();
         let touch = |m: &str| format!("touch '{}'", dir.join(m).display());
         sh_git(&f.repo, &["config", "core.fsmonitor", &touch("FSM")]);
-        let c = crate::scm::config::classify(&f.repo).await.unwrap();
+        let c = crate::scm::config::classify(&f.repo, Queue::Status)
+            .await
+            .unwrap();
         crate::scm::approve_created(&f.ctx.projects, "c", &c);
         checked(&f.ctx).await;
         assert!(dir.join("FSM").exists(), "approuvé : fsmonitor attendu");

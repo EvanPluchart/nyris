@@ -22,7 +22,7 @@ use crate::scm::exec::{GitCmd, Kind};
 /// Durée de vie d'une base détectée.
 const DETECT_TTL: Duration = Duration::from_secs(5 * 60);
 /// Attente de l'avance d'un arbre extrait : un crochet peut ne jamais finir.
-const MERGE_WAIT: Duration = Duration::from_secs(60);
+const MERGE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 /// Résultats rendus par `search`.
 const MAX_RESULTS: usize = 25;
 
@@ -316,6 +316,8 @@ pub(crate) enum Refresh {
     SkippedError,
     /// Emplacement non approuvé dont la configuration lance des commandes : rien n'est avancé.
     SkippedUntrusted,
+    /// `merge` encore en cours après `MERGE_WAIT` : il change peut-être encore l'arbre.
+    MergeStillRunning,
 }
 
 /// Avance la branche locale `<b>` jusqu'à la base `<distant>/<b>`, en avance rapide seulement ; `None` :
@@ -363,7 +365,13 @@ async fn advance(
         Err(e) if e.code == "git_failed" => return Ok(Some(Refresh::SkippedNotFastForward)),
         Err(e) => return Err(e),
     }
-    let location = scm::read_location(projects, root.to_path_buf(), checkout_id.into()).await?;
+    let location = scm::read_location(
+        projects,
+        root.to_path_buf(),
+        checkout_id.into(),
+        Queue::Interactive,
+    )
+    .await?;
     if !location.approved && !location.classified.is_empty() {
         return Ok(Some(Refresh::SkippedUntrusted));
     }
@@ -386,7 +394,15 @@ async fn advance(
     // `worktree` : neutralisé tant que lui et le principal ne sont pas tous deux approuvés.
     let linked = list.first().is_some_and(|main| main.path != owner.path);
     let neutral = match linked {
-        true => scm::neutral_of(projects, &[root, &owner.path], checkout_id).await?,
+        true => {
+            scm::neutral_of(
+                projects,
+                &[root, &owner.path],
+                checkout_id,
+                Queue::Interactive,
+            )
+            .await?
+        }
         false => neutral,
     };
     let env = neutral.as_ref().map(Neutral::env).unwrap_or_default();
@@ -399,9 +415,10 @@ async fn advance(
     let args = ["merge", "--ff-only", "--quiet", &new];
     let write_env = writing(&neutral);
     let merge = git::detached(&owner.path, &args, &write_env);
-    let merged = tokio::time::timeout(MERGE_WAIT, merge).await;
-    merged.unwrap_or_else(|_| Err(err("git_timeout", "git merge still running")))?;
-    Ok(Some(Refresh::Updated))
+    match tokio::time::timeout(MERGE_WAIT, merge).await {
+        Ok(merged) => merged.map(|_| Some(Refresh::Updated)),
+        Err(_) => Ok(Some(Refresh::MergeStillRunning)),
+    }
 }
 
 /// Branche existante choisie pour un espace.
@@ -805,7 +822,9 @@ mod tests {
         sh_git(&clone, &["config", "extensions.worktreeConfig", "true"]);
         let projects = project(dir.path(), "git", &clone);
         let approve = async |at: &Path| {
-            let c = crate::scm::config::classify(at).await.unwrap();
+            let c = crate::scm::config::classify(at, Queue::Status)
+                .await
+                .unwrap();
             crate::scm::approve_created(&projects, "c", &c);
         };
         // Racine approuvée telle quelle, avant la clé de l'arbre lié.
@@ -1006,12 +1025,14 @@ mod tests {
                 let _ = std::fs::remove_file(marker(n));
             }
             if approve {
-                let c = crate::scm::config::classify(&clone).await.unwrap();
+                let c = crate::scm::config::classify(&clone, Queue::Status)
+                    .await
+                    .unwrap();
                 let db = projects.db();
                 db.trust_add("c", "c", crate::scm::GIT_CHECKOUT, &c.hash(), 1)
                     .unwrap();
             }
-            let r = crate::scm::read_location(&projects, clone.clone(), "c".into());
+            let r = crate::scm::read_location(&projects, clone.clone(), "c".into(), Queue::Status);
             let r = r.await.unwrap();
             fetch_base(&clone, &base, &r.neutral).await.unwrap();
             for n in ["RT", "FS", "UP"] {

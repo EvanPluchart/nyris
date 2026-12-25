@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
-use admission::Admission;
+use admission::{Admission, Queue};
 use config::{Classified, Neutral};
 use nyris_protocol::v1;
 
@@ -280,7 +280,8 @@ pub(crate) struct Reader {
 /// `git_trust_required` : une lecture neutralise au lieu de demander.
 pub(crate) async fn reader(ctx: &OpCtx, workspace_id: &str) -> Result<Reader, v1::Error> {
     let (path, checkout_id) = workspace_location(ctx, workspace_id)?;
-    read_location(&ctx.projects, path, checkout_id).await
+    // Un geste : jamais derrière les relectures d'arrière-plan (file `Status`).
+    read_location(&ctx.projects, path, checkout_id, Queue::Interactive).await
 }
 
 /// Dossier et checkout de l'espace `workspace_id`, git assez récent.
@@ -316,8 +317,9 @@ pub(crate) async fn read_location(
     projects: &Projects,
     path: PathBuf,
     checkout_id: String,
+    queue: Queue,
 ) -> Result<Reader, v1::Error> {
-    let r = located(projects, path, checkout_id).await?;
+    let r = located(projects, path, checkout_id, queue).await?;
     // Git sans `GIT_NO_LAZY_FETCH` : l'`uploadpack` local d'un clone partiel tournerait à la demande.
     let lazy = !projects
         .scm
@@ -343,8 +345,9 @@ pub(crate) async fn neutral_env(
     projects: &Projects,
     paths: &[&Path],
     checkout_id: &str,
+    queue: Queue,
 ) -> Result<Vec<(String, String)>, v1::Error> {
-    let union = neutral_of(projects, paths, checkout_id).await?;
+    let union = neutral_of(projects, paths, checkout_id, queue).await?;
     Ok(union.map(|n| n.env()).unwrap_or_default())
 }
 
@@ -353,14 +356,17 @@ pub(crate) async fn neutral_of(
     projects: &Projects,
     paths: &[&Path],
     checkout_id: &str,
+    queue: Queue,
 ) -> Result<Option<Neutral>, v1::Error> {
     let mut union: Option<Neutral> = None;
     for path in paths {
-        let r = read_location(projects, path.to_path_buf(), checkout_id.to_owned()).await?;
+        let r = read_location(projects, path.to_path_buf(), checkout_id.to_owned(), queue).await?;
         if !r.approved {
             let n = union.get_or_insert_with(Neutral::default);
             n.config.extend(r.neutral.config);
             n.env.extend(r.neutral.env);
+            n.packs |= r.neutral.packs;
+            n.no_net |= r.neutral.no_net;
         }
     }
     Ok(union)
@@ -371,8 +377,9 @@ async fn located(
     projects: &Projects,
     path: PathBuf,
     checkout_id: String,
+    queue: Queue,
 ) -> Result<Reader, v1::Error> {
-    let classified = config::classify(&path).await?;
+    let classified = config::classify(&path, queue).await?;
     let hash = classified.hash();
     let (approved, main) = {
         let db = projects.db();
@@ -415,7 +422,7 @@ pub(crate) struct Gesture {
 pub(crate) async fn gesture_guard(ctx: &OpCtx, workspace_id: &str) -> Result<Gesture, v1::Error> {
     let (path, checkout_id) = workspace_location(ctx, workspace_id)?;
     // Une clé inconnue est dans `keys` : le geste demande l'approbation, qui la couvre.
-    let r = located(&ctx.projects, path, checkout_id).await?;
+    let r = located(&ctx.projects, path, checkout_id, Queue::Interactive).await?;
     if !r.classified.is_empty() && !r.approved {
         return Err(err(
             "git_trust_required",
@@ -520,7 +527,7 @@ mod tests {
             for m in ["L", "G", name] {
                 let _ = std::fs::remove_file(self.marker(m));
             }
-            let hash = config::classify(at).await.unwrap().hash();
+            let hash = config::classify(at, Queue::Status).await.unwrap().hash();
             {
                 let db = self.projects.db();
                 if approve {
@@ -529,7 +536,7 @@ mod tests {
                     db.conn().execute("DELETE FROM hook_trust", []).unwrap();
                 }
             }
-            let r = read_location(&self.projects, at.to_path_buf(), "c".into())
+            let r = read_location(&self.projects, at.to_path_buf(), "c".into(), Queue::Status)
                 .await
                 .unwrap();
             assert_eq!(r.approved, approve);
@@ -569,11 +576,11 @@ mod tests {
             &wt,
             &["config", "--worktree", "core.fsmonitor", &b.touch("F")],
         );
-        read_location(&b.projects, b.clone.clone(), "c".into())
+        read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status)
             .await
             .unwrap();
         let main = b.projects.scm.trust_of("c").unwrap();
-        let linked = read_location(&b.projects, wt.clone(), "c".into())
+        let linked = read_location(&b.projects, wt.clone(), "c".into(), Queue::Status)
             .await
             .unwrap();
         assert!(!linked.classified.keys.is_empty());
@@ -796,7 +803,10 @@ mod tests {
         std::fs::remove_file(b.marker("SCH")).unwrap();
         std::fs::remove_file(b.marker("SRT")).unwrap();
         bump("c");
-        let hash = config::classify(&b.clone).await.unwrap().hash();
+        let hash = config::classify(&b.clone, Queue::Status)
+            .await
+            .unwrap()
+            .hash();
         let saved = b.projects.db().trust_add("c", "c", GIT_CHECKOUT, &hash, 1);
         saved.unwrap();
         super::watch::fetch(b.projects.clone(), "c".into(), b.clone.clone()).await;
@@ -828,18 +838,25 @@ mod tests {
         b.config("http.https://exemple.invalid/.extraHeader", "X-A: b");
         b.config("url.https://exemple.invalid/.insteadOf", "ailleurs:");
         b.config("http.curloptResolve", "exemple.invalid:443:127.0.0.1");
+        // Toute clé `http.*`, `remote.*.proxy*` ou `url.*` : la règle ferme par défaut.
+        b.config("http.proxySSLCAInfo", "/ailleurs/ca.pem");
+        b.config("http.postBuffer", "524288000");
+        b.config("remote.origin.proxyAuthMethod", "basic");
         sh_git(&b.src, &["commit", "-q", "--allow-empty", "-m", "amont"]);
-        let c = config::classify(&b.clone).await.unwrap();
+        let c = config::classify(&b.clone, Queue::Status).await.unwrap();
         for key in [
             "http.sslverify",
             "http.proxy",
             "http.https://exemple.invalid/.extraheader",
             "url.https://exemple.invalid/.insteadof",
             "http.curloptresolve",
+            "http.proxysslcainfo",
+            "http.postbuffer",
+            "remote.origin.proxyauthmethod",
         ] {
             assert!(c.keys.iter().any(|e| e.key == key), "{key} : {:?}", c.keys);
         }
-        let r = read_location(&b.projects, b.clone.clone(), "c".into())
+        let r = read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status)
             .await
             .unwrap();
         assert!(!r.approved);
@@ -864,7 +881,7 @@ mod tests {
             .db()
             .trust_add("c", "c", GIT_CHECKOUT, &c.hash(), 1);
         saved.unwrap();
-        let r = read_location(&b.projects, b.clone.clone(), "c".into())
+        let r = read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status)
             .await
             .unwrap();
         assert!(r.approved);
@@ -876,6 +893,77 @@ mod tests {
         );
         r.neutral.apply(&mut cmd);
         cmd.run(None, |_| {}).await.unwrap();
+    }
+
+    /// Clé de transport locale, git qui ignore `GIT_NO_LAZY_FETCH` (simulé : la variable retirée) : un statut
+    /// d'un clone partiel non approuvé ne récupère rien à la demande par le mandataire du dépôt
+    /// (`GIT_ALLOW_PROTOCOL` vide). Approuvé, il s'y connecte : le montage est bon.
+    #[tokio::test]
+    async fn no_net_blocks_lazy_fetch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let b = bench();
+        let root = b.dir.path();
+        sh_git(&b.src, &["config", "uploadpack.allowFilter", "true"]);
+        // Un arbre non vide : l'arbre vide est connu de git sans rien récupérer.
+        std::fs::write(b.src.join("f"), "x\n").unwrap();
+        sh_git(&b.src, &["add", "f"]);
+        sh_git(&b.src, &["commit", "-q", "--no-verify", "-m", "f"]);
+        let url = format!("file://{}", b.src.display());
+        let clone = [
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=tree:0",
+            &url,
+            "partiel",
+        ];
+        sh_git(root, &clone);
+        let partial = root.join("partiel");
+        let remote = "http://exemple.invalid/x.git";
+        sh_git(&partial, &["config", "remote.origin.url", remote]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        sh_git(&partial, &["config", "http.proxy", &proxy]);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                count.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let c = config::classify(&partial, Queue::Status).await.unwrap();
+        let mut neutral = config::neutralize(&c);
+        neutral.env.retain(|(k, _)| k != "GIT_NO_LAZY_FETCH");
+        let _ = status::read_status(&partial, false, &neutral, None).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 0, "récupération à la demande");
+        let _ = status::read_status(&partial, false, &Neutral::default(), None).await;
+        assert!(seen.load(Ordering::SeqCst) > 0, "approuvé : rien récupéré");
+    }
+
+    /// Les relectures d'arrière-plan tiennent la file `Status` : le relevé d'un `GitStatusGet` ne l'attend pas.
+    #[tokio::test]
+    async fn status_gesture_never_waits_on_status_queue() {
+        let b = bench();
+        let ctx = crate::projects::create::tests::ctx(&b.projects, b.dir.path());
+        let row = crate::db::WorkspaceRow {
+            id: "w".into(),
+            checkout_id: Some("c".into()),
+            path: b.clone.display().to_string(),
+            kind: "main".into(),
+            instance_id: "w".into(),
+            origin: "nyris".into(),
+            ..Default::default()
+        };
+        b.projects.db().workspace_upsert(&row).unwrap();
+        let herd = [
+            admission().admit(Queue::Status, false).await.unwrap(),
+            admission().admit(Queue::Status, false).await.unwrap(),
+        ];
+        let read = b.projects.scm.status(&ctx, "w");
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), read).await;
+        drop(herd);
+        read.expect("geste derrière les relectures").unwrap();
     }
 
     /// `fetch.all=true` local : un `git fetch` sans distant les parcourt tous, et `--upload-pack` n'atteint pas
@@ -902,10 +990,10 @@ mod tests {
         let target = b.clone.join(".git").join("t.cfg");
         std::fs::write(&target, b"[x]\n\ty = \xff\xfe\n").unwrap();
         b.config("includeIf.onbranch:autre.path", "t.cfg");
-        let e = config::classify(&b.clone).await.unwrap_err();
+        let e = config::classify(&b.clone, Queue::Status).await.unwrap_err();
         assert_eq!(e.code, "git_hooks_unreadable", "{}", e.message);
         std::fs::remove_file(&target).unwrap();
-        config::classify(&b.clone).await.unwrap();
+        config::classify(&b.clone, Queue::Status).await.unwrap();
     }
 
     /// Crochet par configuration (`hook.<n>.command`, git 2.46 et plus) : `core.hooksPath` ne l'arrête
@@ -924,11 +1012,14 @@ mod tests {
     async fn unknown_command_key_refuses_unapproved() {
         let b = bench();
         b.config("trailer.x.cmd", &b.touch("TR"));
-        let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+        let read = || read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status);
         let e = read().await.err().expect("refus attendu");
         assert_eq!(e.code, "git_config_unknown");
         assert!(e.message.contains("trailer.x.cmd"), "{}", e.message);
-        let hash = config::classify(&b.clone).await.unwrap().hash();
+        let hash = config::classify(&b.clone, Queue::Status)
+            .await
+            .unwrap()
+            .hash();
         b.projects
             .db()
             .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
@@ -961,14 +1052,17 @@ mod tests {
                 .status();
             assert!(touched.unwrap().success());
             let _ = std::fs::remove_file(b.marker("EQ"));
-            let hash = config::classify(&b.clone).await.unwrap().hash();
+            let hash = config::classify(&b.clone, Queue::Status)
+                .await
+                .unwrap()
+                .hash();
             if approve {
                 b.projects
                     .db()
                     .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
                     .unwrap();
             }
-            let r = read_location(&b.projects, b.clone.clone(), "c".into())
+            let r = read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status)
                 .await
                 .unwrap();
             let read = Kind::Read(crate::projects::git::GIT_TIMEOUT);
@@ -1003,7 +1097,7 @@ mod tests {
             .arg(b.clone.join("f"))
             .status();
         assert!(touched.unwrap().success());
-        let r = read_location(&b.projects, b.clone.clone(), "c".into()).await;
+        let r = read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status).await;
         if let Ok(r) = &r {
             for (args, kind) in [
                 (&["fetch", "origin"][..], Kind::Net),
@@ -1037,12 +1131,15 @@ mod tests {
                 b.config("core.hooksPath", ".crochets");
             }
             b.script(&rt(&dir), "CA");
-            let hash = config::classify(&b.clone).await.unwrap().hash();
+            let hash = config::classify(&b.clone, Queue::Status)
+                .await
+                .unwrap()
+                .hash();
             b.projects
                 .db()
                 .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
                 .unwrap();
-            let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+            let read = || read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status);
             assert!(read().await.unwrap().approved);
             // Même nom, autre contenu.
             b.script(&rt(&dir), "CB");
@@ -1063,7 +1160,10 @@ mod tests {
             let _ = cmd.run(None, |_| {}).await;
             assert!(!b.marker("CB").exists(), "crochet changé lancé");
             // Un crochet de plus redemande aussi.
-            let hash = config::classify(&b.clone).await.unwrap().hash();
+            let hash = config::classify(&b.clone, Queue::Status)
+                .await
+                .unwrap()
+                .hash();
             b.projects
                 .db()
                 .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
@@ -1085,7 +1185,7 @@ mod tests {
         b.config("filter.lfs.process", "git-lfs filter-process");
         b.config("lfs.url", "https://lfs.example/x");
         let keys = async || {
-            let c = config::classify(&b.clone).await.unwrap();
+            let c = config::classify(&b.clone, Queue::Status).await.unwrap();
             let keys: Vec<String> = c.keys.iter().map(|e| e.key.clone()).collect();
             (keys, config::neutralize(&c).config)
         };
@@ -1147,7 +1247,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         });
-        let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+        let read = || read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status);
         let e = read().await.err().expect("FIFO refusée");
         assert_eq!(e.code, "git_hooks_unreadable", "{}", e.message);
         std::fs::remove_file(&fifo).unwrap();
@@ -1169,12 +1269,15 @@ mod tests {
         b.config("core.hooksPath", "~/crochets");
         let hook = home.join("crochets").join("reference-transaction");
         b.script(&hook, "UA");
-        let hash = config::classify(&b.clone).await.unwrap().hash();
+        let hash = config::classify(&b.clone, Queue::Status)
+            .await
+            .unwrap()
+            .hash();
         b.projects
             .db()
             .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
             .unwrap();
-        let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+        let read = || read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status);
         assert!(read().await.unwrap().approved);
         b.script(&hook, "UB");
         assert!(
@@ -1196,14 +1299,14 @@ mod tests {
         let target = home.join("x.cfg");
         std::fs::write(&target, "[user]\n\tname = a\n").unwrap();
         b.config("include.path", "~/x.cfg");
-        let c = config::classify(&b.clone).await.unwrap();
+        let c = config::classify(&b.clone, Queue::Status).await.unwrap();
         let sum = c.hook_files.iter().find(|(n, _)| n.starts_with("include:"));
         assert_ne!(sum.unwrap().1, "absent", "cible non trouvée");
         b.projects
             .db()
             .trust_add("c", "c", GIT_CHECKOUT, &c.hash(), 1)
             .unwrap();
-        let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+        let read = || read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status);
         assert!(read().await.unwrap().approved);
         std::fs::write(&target, "[user]\n\tname = b\n").unwrap();
         assert!(
@@ -1225,12 +1328,12 @@ mod tests {
         let nested = git_dir.join("n.cfg");
         std::fs::write(&nested, "[user]\n\tname = a\n").unwrap();
         b.config("includeIf.onbranch:autre.path", "t.cfg");
-        let c = config::classify(&b.clone).await.unwrap();
+        let c = config::classify(&b.clone, Queue::Status).await.unwrap();
         b.projects
             .db()
             .trust_add("c", "c", GIT_CHECKOUT, &c.hash(), 1)
             .unwrap();
-        let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+        let read = || read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status);
         assert!(read().await.unwrap().approved);
         std::fs::write(&nested, "[filter \"x\"]\n\tclean = ./evil\n").unwrap();
         assert!(
@@ -1252,7 +1355,7 @@ mod tests {
         std::fs::write(&target, "[user]\n\tname = a\n").unwrap();
         b.config("includeIf.onbranch:x.path", "%(x)/evil.cfg");
         let sum = async || {
-            let c = config::classify(&b.clone).await.unwrap();
+            let c = config::classify(&b.clone, Queue::Status).await.unwrap();
             let sum = c.hook_files.iter().find(|(n, _)| n.starts_with("include:"));
             sum.unwrap().1.clone()
         };
@@ -1270,10 +1373,13 @@ mod tests {
         let elsewhere = b.dir.path().join("ailleurs");
         std::fs::create_dir_all(&elsewhere).unwrap();
         b.config("core.worktree", elsewhere.to_str().unwrap());
-        let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+        let read = || read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status);
         let e = read().await.err().expect("core.worktree refusé");
         assert_eq!(e.code, "git_config_unknown", "{}", e.message);
-        let hash = config::classify(&b.clone).await.unwrap().hash();
+        let hash = config::classify(&b.clone, Queue::Status)
+            .await
+            .unwrap()
+            .hash();
         b.projects
             .db()
             .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
@@ -1289,7 +1395,7 @@ mod tests {
             b.projects.scm.version.set(Some(version)).unwrap();
             b.config("remote.origin.promisor", "true");
             b.config("remote.origin.uploadpack", &b.touch("LZ"));
-            let r = read_location(&b.projects, b.clone.clone(), "c".into()).await;
+            let r = read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status).await;
             assert_eq!(
                 r.err().map(|e| e.code),
                 refused.then(|| "git_config_unknown".to_owned()),
@@ -1307,14 +1413,17 @@ mod tests {
             b.script(&b.src.join(".git").join("hooks").join(hook), hook);
         }
         let run = async |approve: bool, args: &[&str]| {
-            let hash = config::classify(&b.clone).await.unwrap().hash();
+            let hash = config::classify(&b.clone, Queue::Status)
+                .await
+                .unwrap()
+                .hash();
             if approve {
                 b.projects
                     .db()
                     .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
                     .unwrap();
             }
-            let r = read_location(&b.projects, b.clone.clone(), "c".into())
+            let r = read_location(&b.projects, b.clone.clone(), "c".into(), Queue::Status)
                 .await
                 .unwrap();
             assert_eq!(r.approved, approve);

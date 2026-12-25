@@ -375,7 +375,7 @@ async fn adopt(ctx: &OpCtx, target: &Path, ours: bool) -> Result<String, v1::Err
     };
     let found = inspect(target, false).await.map_err(not_added)?;
     let classified = if ours {
-        let c = scm::config::classify(target).await;
+        let c = scm::config::classify(target, crate::scm::admission::Queue::Interactive).await;
         c.inspect_err(|e| tracing::warn!(code = %e.code, "clone not approved: {}", e.message))
             .ok()
     } else {

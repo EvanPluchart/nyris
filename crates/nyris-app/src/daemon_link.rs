@@ -1008,11 +1008,12 @@ pub(crate) mod tests {
     }
 
     /// Capacités d'un démon J4.
-    pub(crate) const J4: [&str; 4] = [
+    pub(crate) const J4: [&str; 5] = [
         nyris_protocol::CAP_PROJECT,
         nyris_protocol::CAP_LAYOUT_NAMED,
         nyris_protocol::CAP_LAYOUT_WORKSPACE,
         nyris_protocol::CAP_LAYOUT_TABS,
+        nyris_protocol::CAP_GIT,
     ];
 
     /// Faux démon J4 qui garde ses dispositions (version comprise, `conflict` sur une version

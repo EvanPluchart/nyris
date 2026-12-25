@@ -252,8 +252,8 @@ impl Classified {
 }
 
 /// `git <args>` en lecture dans `cwd` (file `Status`) ; stdout.
-async fn read(cwd: &Path, args: Vec<OsString>) -> Result<Vec<u8>, v1::Error> {
-    let mut cmd = GitCmd::new(cwd, Queue::Status, Kind::Read(GIT_TIMEOUT), &[]);
+async fn read(cwd: &Path, queue: Queue, args: Vec<OsString>) -> Result<Vec<u8>, v1::Error> {
+    let mut cmd = GitCmd::new(cwd, queue, Kind::Read(GIT_TIMEOUT), &[]);
     cmd.args = args;
     Ok(cmd.run(None, |_| {}).await?.stdout)
 }
@@ -270,19 +270,19 @@ fn unreadable(what: &Path) -> v1::Error {
 /// (`<common>/modules/**/config`, par `--file`, inclusions suivies). Crochets illisibles, pas des fichiers
 /// ordinaires, trop gros ou trop lents à lire : `git_hooks_unreadable`, l'emplacement ne peut pas être
 /// approuvé.
-pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> {
+pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classified, v1::Error> {
     let list = ["config", "--list", "--show-origin", "--show-scope", "-z"];
-    let out = read(workspace, list.iter().map(OsString::from).collect()).await?;
+    let out = read(workspace, queue, list.iter().map(OsString::from).collect()).await?;
     let mut entries = parse_config_list(&out).ok_or_else(|| unreadable(workspace))?;
     let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let common = read_path(workspace, &common).await?;
+    let common = read_path(workspace, queue, &common).await?;
     let mut dirs = vec![HookDir::named(common.join("hooks"), String::new())];
     // `core.hooksPath` gagnant non de confiance : son dossier tel que git le résout (`~user`, `%(prefix)`,
     // relatif à l'arbre de travail).
     let winner = entries.iter().rfind(|e| is_hooks_path(&e.key));
     if let Some(e) = winner.filter(|e| matches!(e.scope.as_str(), "local" | "worktree")) {
         let args = ["rev-parse", "--path-format=absolute", "--git-path", "hooks"];
-        let dir = read_path(workspace, &args).await?;
+        let dir = read_path(workspace, queue, &args).await?;
         dirs.push(HookDir::files(dir, format!("core.hooksPath={}/", e.value)));
     }
     let mut modules = Vec::new();
@@ -297,6 +297,7 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
         };
         let out = read(
             workspace,
+            queue,
             file(&["--list", "--show-origin", "--show-scope", "-z"]),
         )
         .await?;
@@ -311,7 +312,8 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
         if let Some(e) = sub.iter().rfind(|e| is_hooks_path(&e.key)) {
             // Développé par git ; relatif : depuis l'arbre du sous-module (`core.worktree`, relatif à son
             // dossier git).
-            let out = read(workspace, file(&["--type=path", "--get", "core.hooksPath"])).await?;
+            let args = file(&["--type=path", "--get", "core.hooksPath"]);
+            let out = read(workspace, queue, args).await?;
             let value = String::from_utf8(out).map_err(|_| unreadable(&dir))?;
             let tree = sub
                 .iter()
@@ -361,11 +363,12 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
             }
         }
     }
-    let mut queue = std::collections::VecDeque::new();
+    let mut pending = std::collections::VecDeque::new();
     for (label, from, value) in includes {
-        queue.push_back((label, include_target(workspace, &from, &value).await?, 1));
+        let target = include_target(workspace, queue, &from, &value).await?;
+        pending.push_back((label, target, 1));
     }
-    let targets = nested_includes(workspace, queue).await?;
+    let targets = nested_includes(workspace, queue, pending).await?;
     hash_hooks(&mut c, dirs, targets).await?;
     c.hooks.extend(hooks_paths);
     Ok(c)
@@ -382,11 +385,12 @@ const INCLUDES_MAX: usize = 64;
 /// `git_hooks_unreadable`.
 async fn nested_includes(
     workspace: &Path,
-    mut queue: std::collections::VecDeque<(String, PathBuf, usize)>,
+    queue: Queue,
+    mut pending: std::collections::VecDeque<(String, PathBuf, usize)>,
 ) -> Result<Vec<(String, PathBuf)>, v1::Error> {
     let mut targets: Vec<(String, PathBuf)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    while let Some((label, path, depth)) = queue.pop_front() {
+    while let Some((label, path, depth)) = pending.pop_front() {
         if targets.len() == INCLUDES_MAX {
             let message = format!("more than {INCLUDES_MAX} config includes");
             return Err(err("git_hooks_unreadable", message));
@@ -411,38 +415,26 @@ async fn nested_includes(
             let message = format!("unreadable config include {}", path.display());
             err("git_hooks_unreadable", message)
         };
-        let out = read(workspace, args).await.map_err(|_| refused())?;
+        let out = read(workspace, queue, args).await.map_err(|_| refused())?;
         let entries = parse_config_list(&out).ok_or_else(refused)?;
         for e in entries.into_iter().filter(|e| is_include(&e.key)) {
             let nested = format!("{label}>{}={}", e.key, e.value);
-            let target = include_target(workspace, &path, &e.value).await?;
-            queue.push_back((nested, target, depth + 1));
+            let target = include_target(workspace, queue, &path, &e.value).await?;
+            pending.push_back((nested, target, depth + 1));
         }
     }
     Ok(targets)
 }
 
-/// Clé de transport : où et comment git se connecte (mandataire, vérification TLS, en-têtes, cookies,
-/// réécriture d'URL). Locale et non approuvée, un tiers lirait le jeton d'une aide d'identifiants de
-/// confiance : aucun git réseau (`Neutral::no_net`).
+/// Clé de transport : toute `http.*` (et `http.<url>.*`), `remote.<n>.proxy*` et `url.*`. Fermée par
+/// défaut : git ajoute des clés `http.*` avec le temps. Locale et non approuvée, un tiers lirait le jeton
+/// d'une aide d'identifiants de confiance : aucun git réseau (`Neutral::no_net`).
 fn is_transport(key: &str) -> bool {
     let (section, sub, name) = parts(key);
     match section.as_str() {
-        "http" => matches!(
-            name.as_str(),
-            "proxy"
-                | "sslverify"
-                | "sslcainfo"
-                | "sslcapath"
-                | "sslcert"
-                | "sslkey"
-                | "cookiefile"
-                | "savecookies"
-                | "extraheader"
-                | "curloptresolve"
-        ),
-        "remote" => sub.is_some() && name == "proxy",
-        "url" => sub.is_some() && matches!(name.as_str(), "insteadof" | "pushinsteadof"),
+        "http" => true,
+        "remote" => sub.is_some() && name.starts_with("proxy"),
+        "url" => sub.is_some(),
         _ => false,
     }
 }
@@ -462,7 +454,12 @@ fn is_core_worktree(key: &str) -> bool {
 /// `~…` et `%(prefix)/…` développés par git lui-même (`--type=path`, sur un fichier absent : une clé du
 /// dépôt ne passe pas devant `--default`) ; relatif (rendu ou non par git), depuis le dossier de `from`. Échec de git : refus
 /// (`git_hooks_unreadable`), l'emplacement ne peut pas être approuvé.
-async fn include_target(workspace: &Path, from: &Path, value: &str) -> Result<PathBuf, v1::Error> {
+async fn include_target(
+    workspace: &Path,
+    queue: Queue,
+    from: &Path,
+    value: &str,
+) -> Result<PathBuf, v1::Error> {
     let beside = |path: &Path| from.parent().unwrap_or(workspace).join(path);
     // Git ne développe que ceux-là ; tout autre `%(…)` reste relatif au fichier qui l'inclut.
     if !value.starts_with('~') && !value.starts_with("%(prefix)/") {
@@ -483,14 +480,14 @@ async fn include_target(workspace: &Path, from: &Path, value: &str) -> Result<Pa
         let message = format!("cannot resolve include path {value}");
         err("git_hooks_unreadable", message)
     };
-    let out = read(workspace, args).await.map_err(unresolved)?;
+    let out = read(workspace, queue, args).await.map_err(unresolved)?;
     let out = String::from_utf8(out).map_err(|_| unreadable(workspace))?;
     Ok(beside(&git::line(out)?))
 }
 
 /// Chemin d'une ligne rendue par `git <args>` dans `cwd`, refusé hors UTF-8.
-async fn read_path(cwd: &Path, args: &[&str]) -> Result<PathBuf, v1::Error> {
-    let out = read(cwd, args.iter().map(OsString::from).collect()).await?;
+async fn read_path(cwd: &Path, queue: Queue, args: &[&str]) -> Result<PathBuf, v1::Error> {
+    let out = read(cwd, queue, args.iter().map(OsString::from).collect()).await?;
     let out = String::from_utf8(out).map_err(|_| unreadable(cwd))?;
     git::line(out)
 }
@@ -700,6 +697,10 @@ impl Neutral {
     pub(crate) fn env(&self) -> Vec<(String, String)> {
         let mut env = super::exec::config_env(&self.env, &self.config);
         env.extend(self.env.iter().cloned());
+        // Posé après `git::command` : aucun transport, même une récupération à la demande.
+        if self.no_net {
+            env.push(("GIT_ALLOW_PROTOCOL".to_owned(), String::new()));
+        }
         env
     }
 }
@@ -1074,9 +1075,13 @@ local\0file:.git/config\0y.flag\0";
             &["config", "--global", "credential.helper", "osxkeychain"],
         );
         let list = ["config", "--list", "--show-origin", "--show-scope", "-z"];
-        let out = read(&repo, list.iter().map(OsString::from).collect())
-            .await
-            .unwrap();
+        let out = read(
+            &repo,
+            Queue::Status,
+            list.iter().map(OsString::from).collect(),
+        )
+        .await
+        .unwrap();
         let all = parse_config_list(&out).unwrap();
         let inc = all.iter().find(|e| e.key == "diff.a.textconv").unwrap();
         assert_eq!((inc.scope.as_str(), inc.value.as_str()), ("local", "cat"));
@@ -1084,7 +1089,7 @@ local\0file:.git/config\0y.flag\0";
             inc.origin.starts_with("file:") && inc.origin.ends_with("inclus"),
             "{inc:?}"
         );
-        let c = classify(&repo).await.unwrap();
+        let c = classify(&repo, Queue::Status).await.unwrap();
         let keys: Vec<&str> = c.keys.iter().map(|e| e.key.as_str()).collect();
         // L'inclusion elle-même est relevée (refusée non approuvée), sa cible hachée.
         assert_eq!(keys, ["include.path", "diff.a.textconv"], "{c:?}");
@@ -1125,7 +1130,7 @@ local\0file:.git/config\0y.flag\0";
         let hooks = outer.join(".git/modules/a/sub/hooks");
         std::fs::write(hooks.join("post-checkout"), "#!/bin/sh\n").unwrap();
         sh_git(&sub, &["config", "core.hooksPath", ".husky"]);
-        let c = classify(&outer).await.unwrap();
+        let c = classify(&outer, Queue::Status).await.unwrap();
         let keys: Vec<_> = c
             .keys
             .iter()

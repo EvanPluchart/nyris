@@ -152,7 +152,11 @@ impl GitCmd {
         cmd.envs(config);
         // Tout genre : une lecture d'un clone partiel peut récupérer un objet manquant chez son distant.
         let no_local = self.no_local_push;
-        let allowed = TRANSPORTS.split(':').filter(|t| !no_local || *t != "file");
+        // `no_net` : aucun transport, une récupération à la demande d'un clone partiel comprise (un git sans
+        // `GIT_NO_LAZY_FETCH` passerait sinon par le mandataire du dépôt).
+        let allowed = TRANSPORTS
+            .split(':')
+            .filter(|t| !self.no_net && (!no_local || *t != "file"));
         cmd.env("GIT_ALLOW_PROTOCOL", allowed.collect::<Vec<_>>().join(":"));
         let permit = super::admission()
             .admit(self.queue, self.kind == Kind::Net)
