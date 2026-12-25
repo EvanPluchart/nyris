@@ -108,9 +108,17 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<RepoConfig, String> {
             commands.push((name, command));
         }
     }
+    let setup = text_of(field(scripts, "setup"));
+    // Approuvé devant les commandes d'onglet (`trust::setup_content`) : une ligne qui imite leur
+    // en-tête donnerait le même contenu, donc la même empreinte, qu'un setup suivi d'onglets.
+    if setup.as_deref().is_some_and(forges_tab_header) {
+        return Err(format!(
+            "scripts.setup contient une ligne qui commence par `{TAB_HEADER}`"
+        ));
+    }
     Ok(RepoConfig {
         file: file.to_owned(),
-        setup: text_of(field(scripts, "setup")),
+        setup,
         archive: text_of(field(scripts, "archive")),
         setup_agent_startup_policy: text_of(field(root, "setupAgentStartupPolicy"))
             .filter(|p| p == "start-immediately" || p == "wait-for-setup"),
@@ -123,11 +131,18 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<RepoConfig, String> {
     })
 }
 
+/// En-tête d'une commande d'onglet dans le contenu approuvé (`trust::setup_content`).
+const TAB_HEADER: &str = "# defaultTabs[";
+
+/// Une ligne de `text` imite l'en-tête d'une commande d'onglet.
+fn forges_tab_header(text: &str) -> bool {
+    text.lines().any(|l| l.trim_start().starts_with(TAB_HEADER))
+}
+
 /// `defaultTabs`, chaque commande lancée telle qu'approuvée (`trust::setup_content`) : comme pour
 /// `commands:`, un titre avec un caractère de contrôle, une commande avec un contrôle autre que `\n` ou
 /// une ligne qui imite l'en-tête du contenu approuvé refusent le fichier.
 fn default_tabs(root: Option<&Node>) -> Result<Vec<Tab>, String> {
-    const HEADER: &str = "# defaultTabs[";
     let mut tabs = Vec::new();
     for (i, t) in list(field(root, "defaultTabs")).iter().enumerate() {
         let title = text_of(field(Some(t), "title"));
@@ -142,9 +157,9 @@ fn default_tabs(root: Option<&Node>) -> Result<Vec<Tab>, String> {
                 i + 1
             ));
         }
-        if run.lines().any(|l| l.trim_start().starts_with(HEADER)) {
+        if forges_tab_header(run) {
             return Err(format!(
-                "defaultTabs[{}] contient une ligne qui commence par `{HEADER}`",
+                "defaultTabs[{}] contient une ligne qui commence par `{TAB_HEADER}`",
                 i + 1
             ));
         }
@@ -866,6 +881,32 @@ commands:
             Some("make\nmake test")
         );
         assert!(tab("command: \"echo '# defaultTabs['\"").is_ok());
+    }
+
+    /// Setup qui imite l'en-tête d'un onglet : refusé, sans quoi il partagerait le contenu approuvé
+    /// (et l'empreinte) d'un setup suivi de `defaultTabs`, et ferait lancer des commandes d'onglet
+    /// sous cette approbation.
+    #[test]
+    fn setup_forging_tab_header_refused() {
+        let forged = "scripts:\n  setup: |\n    make\n\n      # defaultTabs[1] Dev\n    rm -rf x\n";
+        let e = parse("orca.yaml", forged).unwrap_err();
+        assert_eq!(
+            e,
+            "scripts.setup contient une ligne qui commence par `# defaultTabs[`"
+        );
+        let tabs = "scripts:\n  setup: make\ndefaultTabs:\n  - title: Dev\n    command: rm -rf x\n";
+        let tabs = parse("orca.yaml", tabs).unwrap();
+        let with_tabs = trust::setup_content(tabs.setup.as_deref(), &tabs.default_tabs);
+        // Le texte que le setup imitait : la même empreinte, d'où le refus.
+        let imitated = "make\n\n# defaultTabs[1] Dev\nrm -rf x";
+        assert_eq!(trust::hash(&with_tabs), trust::hash(imitated));
+        assert!(
+            parse(
+                "orca.yaml",
+                "scripts:\n  setup: \"echo '# defaultTabs['\"\n"
+            )
+            .is_ok()
+        );
     }
 
     /// Erreur montrée telle quelle dans l'app (`file_error`), qui nomme le fichier : en français, sans le
