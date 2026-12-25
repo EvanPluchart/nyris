@@ -320,8 +320,9 @@ pub(crate) struct SpaceDoc {
     /// Espace réaffiché (`reshow`) : le chargement suivant le traite comme un lancement (plus de
     /// terminal : un shell neuf), sans le cacher pendant ce chargement.
     relaunch: bool,
-    /// Espace quitté avant son premier chargement : celui-ci, arrivé pendant l'absence, n'ouvre pas
-    /// de terminal ; le retour (`reshow`) le fera.
+    /// Lancement retenu (espace quitté avant son premier chargement, ou chargé par une fenêtre
+    /// d'onglets seule) : aucun chargement ne lance l'espace ni n'ouvre de terminal ; le prochain
+    /// affichage (`unhide`, `reshow`) le fera.
     hold_launch: bool,
     /// Lu sans être montré (palette ⌘J, `Link::load_docs`) : aucun chargement n'y lance l'espace
     /// (aucun terminal ouvert, `launched` gardé pour le premier affichage) ni n'annonce sa lecture
@@ -554,6 +555,7 @@ impl SpaceDoc {
     pub(crate) fn unhide(&mut self, focus: bool) {
         self.parked = false;
         self.quiet = false;
+        self.hold_launch = false;
         self.launch_focus = focus;
     }
 
@@ -564,8 +566,8 @@ impl SpaceDoc {
         self.hold_launch = false;
     }
 
-    /// Espace quitté : pas encore lancé (ou relancé, `reshow`), aucun terminal ne s'y ouvre avant
-    /// son retour.
+    /// Espace quitté, ou montré par une fenêtre d'onglets seule : pas encore lancé (ou relancé,
+    /// `reshow`), aucun terminal ne s'y ouvre avant son affichage suivant (`unhide`, `reshow`).
     pub(crate) fn hold_launch(&mut self) {
         self.hold_launch = !self.launched || self.relaunch;
     }
@@ -1658,8 +1660,9 @@ impl SpaceDoc {
             self.forget_exited(id.clone(), cx).detach();
         }
         // Lu sans être montré : le lancement attend le premier affichage.
-        let launching = !self.quiet && (!self.launched || std::mem::take(&mut self.relaunch));
-        self.launched |= !self.quiet;
+        let shown = !self.quiet && !self.hold_launch;
+        let launching = shown && (!self.launched || std::mem::take(&mut self.relaunch));
+        self.launched |= shown;
         // Ce qui s'écrit : le document accordé ; un arbre nu lu n'est réécrit en v2 qu'à une vraie
         // modification (documents comparés, pas leur texte) ; l'actif d'un champ
         // (`set_active_local`) n'y est pas.
@@ -1710,11 +1713,7 @@ impl SpaceDoc {
         let focus = focus || (launching && self.launch_focus);
         // Un terminal déjà demandé (montré, caché, remontré avant sa création) : c'est lui qui arrive.
         // Lecture seule : aucun.
-        let create = launching
-            && only_finished
-            && self.creating == 0
-            && read_only.is_none()
-            && !self.hold_launch;
+        let create = launching && only_finished && self.creating == 0 && read_only.is_none();
         self.loaded = Loaded {
             count: self.loaded.count + 1,
             focus,

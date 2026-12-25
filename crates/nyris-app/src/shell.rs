@@ -390,7 +390,11 @@ impl Shell {
         let doc = self.link.update(cx, |link, cx| {
             let doc = link.doc_entry(&name, &dir, false, cx);
             if !shown && doc.read(cx).loaded.count == 0 {
-                link.doc(&name, &dir, false, cx)
+                // Lu sans lancer l'espace : un terminal neuf (« jamais d'écran vide ») irait dans la
+                // complète, qu'aucune fenêtre ne montre ; la première complète qui le montre le fera.
+                let doc = link.doc(&name, &dir, false, cx);
+                doc.update(cx, |d, _| d.hold_launch());
+                doc
             } else {
                 doc
             }

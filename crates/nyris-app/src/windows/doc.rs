@@ -29,7 +29,8 @@ pub(crate) enum WinState {
 pub(crate) struct WinRecord {
     pub id: String,
     pub kind: WinKind,
-    /// `Some("")` : « Hors projet » ; `None` : aucun espace. Toujours `Some` pour `Tabs`.
+    /// `Some("")` : « Hors projet » ; `None` : aucun espace. Toujours `Some` pour `Tabs` (sans espace :
+    /// dans `others`).
     pub space: Option<String>,
     /// Bornes de la fenêtre non agrandie (gardées en plein écran ou agrandie).
     pub bounds: Bounds<Pixels>,
@@ -114,6 +115,11 @@ pub(crate) fn parse_windows(json: &str) -> Result<WindowsDoc, LayoutError> {
             }
             _ => return Err(unreadable("kind")),
         };
+        // Fenêtre d'onglets sans espace : rien à montrer, gardée comme une sorte inconnue.
+        if kind == WinKind::Tabs && matches!(record.get("space"), None | Some(Value::Null)) {
+            doc.others.push(record);
+            continue;
+        }
         doc.windows.push(record_from(record, kind)?);
     }
     Ok(doc)
@@ -212,23 +218,27 @@ fn record_json(rec: &WinRecord) -> Value {
 mod tests {
     use super::*;
 
-    /// Deux enregistrements (`full`, `tabs`), espaces `""` et `null`, clés inconnues à la racine et
-    /// dans un enregistrement, une sorte inconnue : relu à l'identique, la sorte inconnue gardée.
+    /// Trois enregistrements (`full`, `tabs`, `full`), espaces `""`, `lab` et `null`, clés inconnues
+    /// à la racine et dans un enregistrement, une sorte inconnue : relu à l'identique, la sorte
+    /// inconnue gardée.
     #[test]
     fn windows_doc_round_trip() {
         let json = r#"{"windows":[
             {"id":"w-1","kind":"full","space":"","bounds":{"x":10,"y":20,"w":1200,"h":760},
              "state":"maximized","display":"D-1","later":[1,2]},
-            {"id":"w-2","kind":"tabs","space":null,"bounds":{"x":0.5,"y":0,"w":800,"h":600},
+            {"id":"w-2","kind":"tabs","space":"lab","bounds":{"x":0.5,"y":0,"w":800,"h":600},
              "state":"windowed","active_tab":"t-a"},
+            {"id":"w-4","kind":"full","space":null,"bounds":{"x":0,"y":0,"w":900,"h":600},
+             "state":"windowed"},
             {"id":"w-3","kind":"dashboard","whatever":true}
         ],"focused":"w-2","theme":"x"}"#;
         let doc = parse_windows(json).unwrap();
-        assert_eq!(doc.windows.len(), 2);
+        assert_eq!(doc.windows.len(), 3);
         assert_eq!(doc.windows[0].space.as_deref(), Some(""));
         assert_eq!(doc.windows[0].state, WinState::Maximized);
         assert_eq!(doc.windows[1].kind, WinKind::Tabs);
-        assert_eq!(doc.windows[1].space, None);
+        assert_eq!(doc.windows[1].space.as_deref(), Some("lab"));
+        assert_eq!(doc.windows[2].space, None);
         assert_eq!(doc.windows[1].active_tab.as_deref(), Some("t-a"));
         assert_eq!(doc.focused.as_deref(), Some("w-2"));
         assert_eq!(doc.others.len(), 1);
@@ -241,7 +251,26 @@ mod tests {
         assert_eq!(value["windows"][0]["later"], json!([1, 2]));
         assert!(value["windows"][1].get("display").is_none());
         assert!(value["windows"][0].get("active_tab").is_none());
-        assert_eq!(value["windows"][2]["kind"], "dashboard");
+        assert_eq!(value["windows"][3]["kind"], "dashboard");
+    }
+
+    /// Une fenêtre d'onglets sans espace (`null` ou absent) n'a rien à montrer : gardée telle quelle
+    /// comme une sorte inconnue, jamais ouverte.
+    #[test]
+    fn tab_window_without_space_is_kept_unopened() {
+        let json = r#"{"windows":[
+            {"id":"w-2","kind":"tabs","space":null,"bounds":{"x":0,"y":0,"w":800,"h":600},
+             "state":"windowed","active_tab":"t-a"},
+            {"id":"w-5","kind":"tabs","bounds":{"x":0,"y":0,"w":800,"h":600},"state":"windowed"}
+        ]}"#;
+        let doc = parse_windows(json).unwrap();
+        assert!(doc.windows.is_empty(), "{doc:?}");
+        assert_eq!(doc.others.len(), 2);
+        let written = to_json_windows(&doc);
+        let value: Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(value["windows"][0]["id"], "w-2");
+        assert_eq!(value["windows"][0]["active_tab"], "t-a");
+        assert_eq!(parse_windows(&written).unwrap(), doc);
     }
 
     #[test]

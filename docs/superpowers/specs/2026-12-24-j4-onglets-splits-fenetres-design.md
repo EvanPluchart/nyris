@@ -833,3 +833,7 @@ Chaque décision porte son coût si elle est fausse.
   lu tenu seulement par elle allume le « ● » des fenêtres complètes, comme la barre de gauche le signale. Coût
   accepté : après une sonnerie dans un onglet que la fenêtre d'onglets montre, le « ● » reste jusqu'à ce que
   l'espace soit activé dans une complète. Une fenêtre d'onglets ne porte jamais le « ● » d'un espace.
+- **§5.8, Wayland (revue finale J4c, Minor 5)** : « La CI le note "position non restaurée" » est faux. Sur la
+  plateforme de test de gpui, `compositor_name()` rend `""` : la branche Wayland n'y passe jamais, et la CI ne
+  vérifie rien de Wayland. La règle (taille et état restaurés, pas la position) se vérifie à la main, listée dans
+  le coffre (« Nyris - J4 vérifications manuelles »).

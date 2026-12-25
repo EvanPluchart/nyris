@@ -18,9 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, Entity, FutureExt as _,
-    SharedString, Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowId,
-    WindowOptions,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, DisplayId, Entity,
+    FutureExt as _, SharedString, Subscription, Task, TitlebarOptions, WeakEntity, Window,
+    WindowBounds, WindowId, WindowOptions,
 };
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::notification::Notification;
@@ -167,7 +167,7 @@ impl Link {
     pub(crate) fn load_windows(&mut self, cx: &mut Context<Self>) -> Task<Option<WindowsDoc>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self.ready() {
-            self.read_windows(tx, cx);
+            self.read_windows(tx, true, cx);
         } else {
             self.windows.waiting = Some(tx);
         }
@@ -175,20 +175,23 @@ impl Link {
     }
 
     /// La liaison vient d'être prête : la lecture demandée part.
-    /// Pas encore lu (lecture en échec, démon trop ancien redémarré) : relu à chaque connexion. Une
-    /// version plus récente reste en lecture seule (décision 6).
+    /// Pas encore lu (lecture en échec, démon trop ancien redémarré) : relu à chaque connexion, sans
+    /// rien ouvrir (le lancement est fini). Une version plus récente reste en lecture seule
+    /// (décision 6).
     pub(crate) fn windows_ready(&mut self, cx: &mut Context<Self>) {
         if let Some(tx) = self.windows.waiting.take() {
-            self.read_windows(tx, cx);
+            self.read_windows(tx, true, cx);
         } else if !self.windows.loaded && self.windows.read_only != Some(ReadOnly::TooNew) {
             self.windows.read_only = None;
-            self.read_windows(tokio::sync::oneshot::channel().0, cx);
+            self.read_windows(tokio::sync::oneshot::channel().0, false, cx);
         }
     }
 
+    /// `launch` : la lecture du lancement, qui ouvre ensuite les fenêtres du document.
     fn read_windows(
         &mut self,
         tx: tokio::sync::oneshot::Sender<Option<WindowsDoc>>,
+        launch: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(conn) = self.connection() else {
@@ -200,7 +203,7 @@ impl Link {
         self.windows.load = cx.spawn(async move |this, cx| {
             let read = read.await;
             let doc = this
-                .update(cx, |link, cx| link.windows_read(read, cx))
+                .update(cx, |link, cx| link.windows_read(read, launch, cx))
                 .ok()
                 .flatten();
             let _ = tx.send(doc);
@@ -210,6 +213,7 @@ impl Link {
     fn windows_read(
         &mut self,
         read: Result<Result<nyris_protocol::v1::Layout, ClientError>, tokio::task::JoinError>,
+        launch: bool,
         cx: &mut Context<Self>,
     ) -> Option<WindowsDoc> {
         let ws = &mut self.windows;
@@ -249,8 +253,13 @@ impl Link {
         ws.loaded = true;
         let mut doc = parsed.clone().unwrap_or_default();
         // Fenêtres d'onglets enregistrées : vivantes pour leur document dès maintenant, avant
-        // l'ouverture de toute fenêtre complète (leurs onglets n'y sont jamais montrés).
-        for rec in doc.windows.iter().filter(|r| r.kind == WinKind::Tabs) {
+        // l'ouverture de toute fenêtre complète (leurs onglets n'y sont jamais montrés). Relu à une
+        // reconnexion : rien ne les ouvrirait, leurs onglets restent à la complète.
+        let tabs = doc
+            .windows
+            .iter()
+            .filter(|r| launch && r.kind == WinKind::Tabs);
+        for rec in tabs {
             let Some(space) = &rec.space else {
                 continue;
             };
@@ -1236,9 +1245,48 @@ fn open_shell(
     })
 }
 
+/// Ouvre, dans l'ordre de `doc`, ses fenêtres complètes pas encore ouvertes, puis ses fenêtres
+/// d'onglets (déjà vivantes pour leur document, `windows_read`) ; une fenêtre d'onglets qui ne
+/// s'ouvre pas rend ses onglets à la complète, toujours montrés quelque part. Un espace déjà montré
+/// par une précédente la laisse vide (`Shell::attach`). S'arrête si l'app quitte. Rend les fenêtres
+/// ouvertes.
+async fn open_pending(
+    link: &Entity<Link>,
+    doc: &WindowsDoc,
+    cx: &mut AsyncApp,
+) -> Vec<(String, AnyWindowHandle)> {
+    let mut handles = Vec::new();
+    let full = doc.windows.iter().filter(|r| r.kind == WinKind::Full);
+    let tabs = doc.windows.iter().filter(|r| r.kind == WinKind::Tabs);
+    for rec in full.chain(tabs) {
+        let (quitting, open) = link.update(cx, |l, _| {
+            (l.windows.quitting, l.windows.open.contains_key(&rec.id))
+        });
+        if quitting {
+            break;
+        }
+        if open {
+            continue;
+        }
+        let (id, kind, space) = (rec.id.clone(), rec.kind, rec.space.clone());
+        let rec = rec.clone();
+        match cx.update(|cx| open_window(rec, cx)).await {
+            Some(handle) => handles.push((id, handle)),
+            None if kind == WinKind::Tabs => cx.update(|cx| {
+                if let Some(doc) = space.and_then(|s| space_doc(&s, cx)) {
+                    doc.update(cx, |d, cx| d.detach_window(&id, cx));
+                }
+            }),
+            None => {}
+        }
+    }
+    handles
+}
+
 /// Lancement : connexion au démon (une seule), `ui.windows` attendu `LAUNCH_WAIT` au plus, puis les
-/// fenêtres complètes du document, dans son ordre (ou une par défaut) ; deux sur le même espace : la
-/// seconde s'ouvre vide. La fenêtre au premier plan enregistrée est ramenée devant. `opened` : ce qui
+/// fenêtres complètes du document, dans son ordre (ou une par défaut), et ses fenêtres d'onglets
+/// (`open_pending`) ; deux sur le même espace : la seconde s'ouvre vide. Document arrivé plus tard :
+/// la fenêtre par défaut reprend le premier enregistrement complet, les autres s'ouvrent ensuite. La fenêtre au premier plan enregistrée est ramenée devant. `opened` : ce qui
 /// suit la première ouverture (toasts du keymap et des réglages). Aucune fenêtre : l'app quitte.
 pub(crate) fn launch(cx: &mut App, opened: impl FnOnce(AnyWindowHandle, &mut App) + 'static) {
     let link = Link::global(cx).expect("liaison installée avant la première fenêtre");
@@ -1269,28 +1317,8 @@ pub(crate) fn launch(cx: &mut App, opened: impl FnOnce(AnyWindowHandle, &mut App
             cx.activate(true);
         });
         if let Some(doc) = &doc {
-            // Les autres fenêtres complètes, dans l'ordre ; un espace déjà montré par une précédente
-            // la laisse vide (`Shell::attach`).
             let mut handles = vec![(id.clone(), handle)];
-            for rec in doc
-                .windows
-                .iter()
-                .filter(|r| r.kind == WinKind::Full && r.id != id)
-            {
-                let rec = rec.clone();
-                let rec_id = rec.id.clone();
-                if let Some(handle) = cx.update(|cx| open_window(rec, cx)).await {
-                    handles.push((rec_id, handle));
-                }
-            }
-            // Les fenêtres d'onglets après les complètes (déjà vivantes pour leur document).
-            for rec in doc.windows.iter().filter(|r| r.kind == WinKind::Tabs) {
-                let rec = rec.clone();
-                let rec_id = rec.id.clone();
-                if let Some(handle) = cx.update(|cx| open_window(rec, cx)).await {
-                    handles.push((rec_id, handle));
-                }
-            }
+            handles.extend(open_pending(&link, doc, cx).await);
             let focused = doc
                 .focused
                 .as_ref()
@@ -1305,8 +1333,8 @@ pub(crate) fn launch(cx: &mut App, opened: impl FnOnce(AnyWindowHandle, &mut App
             link.update(cx, |l, cx| l.windows_notice(cx));
             return;
         };
-        // ponytail: document arrivé tard, seule la fenêtre par défaut le reprend ; les autres
-        // complètes attendent le lancement suivant (gardées, jamais écrasées).
+        // Document arrivé tard : la fenêtre par défaut reprend le premier enregistrement complet, les
+        // autres s'ouvrent ensuite.
         let adopted = link.update(cx, |l, cx| l.adopt(&id, cx));
         if let Some((id, space)) = adopted {
             handle
@@ -1315,23 +1343,7 @@ pub(crate) fn launch(cx: &mut App, opened: impl FnOnce(AnyWindowHandle, &mut App
                 })
                 .ok();
         }
-        // Les fenêtres d'onglets, elles, sont déjà vivantes pour leur document (`windows_read`) :
-        // ouvertes aussi, ou rendues à la complète si l'ouverture échoue. Leurs onglets sont
-        // toujours montrés quelque part.
-        for rec in late_doc
-            .windows
-            .into_iter()
-            .filter(|r| r.kind == WinKind::Tabs)
-        {
-            let (rec_id, space) = (rec.id.clone(), rec.space.clone());
-            if cx.update(|cx| open_window(rec, cx)).await.is_none() {
-                cx.update(|cx| {
-                    if let Some(doc) = space.and_then(|s| space_doc(&s, cx)) {
-                        doc.update(cx, |d, cx| d.detach_window(&rec_id, cx));
-                    }
-                });
-            }
-        }
+        open_pending(&link, &late_doc, cx).await;
     })
     .detach();
 }
@@ -3784,11 +3796,7 @@ pub(crate) mod tests {
     /// son onglet est montré.
     #[gpui::test]
     fn late_doc_opens_recorded_tab_window(cx: &mut TestAppContext) {
-        const DOC: &str = r#"{"windows":[{"id":"w-1","kind":"full","space":"lab",
-            "bounds":{"x":40,"y":60,"w":1000,"h":700},"state":"windowed"},
-            {"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l2",
-            "bounds":{"x":80,"y":90,"w":700,"h":500},"state":"windowed"}]}"#;
-        let fake = tabs_fake(cx, r#","window":"w-2""#, Some(DOC));
+        let fake = tabs_fake(cx, r#","window":"w-2""#, Some(TAB_WINDOW_DOC));
         fake.windows_get.store(HOLD, SeqCst);
         let link = launched(cx, &fake);
         until(cx, "ui.windows demandé", |_| {
@@ -3803,6 +3811,158 @@ pub(crate) mod tests {
         let b = wins(cx, &link).into_iter().find(|w| w.0 == "w-2").unwrap();
         until(cx, "B montré", |cx| {
             area_of(cx, &b).is_some() && shown_tab(cx, &b).as_deref() == Some("t-l2")
+        });
+    }
+
+    /// Complète `w-1` sur `lab`, fenêtre d'onglets `w-2` sur `lab` qui montre `t-l2`.
+    const TAB_WINDOW_DOC: &str = r#"{"windows":[{"id":"w-1","kind":"full","space":"lab",
+        "bounds":{"x":40,"y":60,"w":1000,"h":700},"state":"windowed"},
+        {"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l2",
+        "bounds":{"x":80,"y":90,"w":700,"h":500},"state":"windowed"}]}"#;
+
+    fn win_of(cx: &mut TestAppContext, link: &Entity<Link>, id: &str) -> Win {
+        wins(cx, link).into_iter().find(|w| w.0 == id).unwrap()
+    }
+
+    /// Vague finale I1 : `ui.windows` arrivé après 300 ms avec trois complètes et une fenêtre
+    /// d'onglets : les quatre s'ouvrent, chacune sur son espace.
+    #[gpui::test]
+    fn late_doc_opens_other_full_windows(cx: &mut TestAppContext) {
+        const DOC: &str = r#"{"windows":[{"id":"w-1","kind":"full","space":"lab",
+            "bounds":{"x":40,"y":60,"w":1000,"h":700},"state":"windowed"},
+            {"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l2",
+            "bounds":{"x":80,"y":90,"w":700,"h":500},"state":"windowed"},
+            {"id":"w-3","kind":"full","space":"api",
+            "bounds":{"x":120,"y":130,"w":1000,"h":700},"state":"windowed"},
+            {"id":"w-4","kind":"full","space":null,
+            "bounds":{"x":160,"y":170,"w":1000,"h":700},"state":"windowed"}]}"#;
+        let fake = tabs_fake(cx, r#","window":"w-2""#, Some(DOC));
+        fake.windows_get.store(HOLD, SeqCst);
+        let link = launched(cx, &fake);
+        until(cx, "ui.windows demandé", |_| {
+            fake.asked("LayoutGet:ui.windows") == 1
+        });
+        cx.executor().advance_clock(LAUNCH_WAIT);
+        opened(cx, &link);
+        fake.windows_get.store(ANSWER, SeqCst);
+        until(cx, "quatre fenêtres", |cx| wins(cx, &link).len() == 4);
+        let ids: Vec<String> = wins(cx, &link).into_iter().map(|w| w.0).collect();
+        for id in ["w-1", "w-2", "w-3", "w-4"] {
+            assert!(ids.iter().any(|i| i == id), "{id} : {ids:?}");
+        }
+        let a = win_of(cx, &link, "w-1");
+        until(cx, "lab sur la première", |cx| {
+            shown(cx, &a).as_deref() == Some("lab")
+        });
+        let c = win_of(cx, &link, "w-3");
+        until(cx, "api sur la seconde", |cx| {
+            shown(cx, &c).as_deref() == Some("api")
+        });
+        let b = win_of(cx, &link, "w-2");
+        until(cx, "B montré", |cx| {
+            area_of(cx, &b).is_some() && shown_tab(cx, &b).as_deref() == Some("t-l2")
+        });
+    }
+
+    /// Reconnexion : `ui.windows` relu, puis tout posé.
+    fn reconnect(cx: &mut TestAppContext, link: &Entity<Link>, fake: &Fake) {
+        link.update(cx, |l, cx| {
+            for load in l.connected(fake.conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        until(cx, "relu", |cx| link.read_with(cx, |l, _| l.windows.loaded));
+        settled(cx, link);
+        cx.run_until_parked();
+    }
+
+    /// `t-l2` montré quelque part : dans la portée de la complète `a`, ou par une fenêtre `w-2`
+    /// ouverte.
+    fn t_l2_shown(cx: &mut TestAppContext, link: &Entity<Link>, a: &Win) -> bool {
+        in_scope(cx, a).iter().any(|t| t == "t-l2") || wins(cx, link).iter().any(|w| w.0 == "w-2")
+    }
+
+    /// Vague finale I2 : lecture d'`ui.windows` du lancement sans réponse, relue à la reconnexion
+    /// avec une fenêtre d'onglets enregistrée : son onglet reste montré.
+    #[gpui::test]
+    fn reread_after_failed_read_keeps_tab_window_tabs_shown(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, r#","window":"w-2""#, Some(TAB_WINDOW_DOC));
+        fake.windows_get.store(NEVER, SeqCst);
+        let link = launched(cx, &fake);
+        cx.update(install);
+        until(cx, "ui.windows demandé", |_| {
+            fake.asked("LayoutGet:ui.windows") == 1
+        });
+        cx.executor().advance_clock(LAUNCH_WAIT);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        until(cx, "lab chargé", |cx| t_l2_shown(cx, &link, &a));
+        fake.windows_get.store(ANSWER, SeqCst);
+        reconnect(cx, &link, &fake);
+        assert!(t_l2_shown(cx, &link, &a), "t-l2 montré après la relecture");
+    }
+
+    /// Vague finale I2 : démon trop ancien au lancement (`OldDaemon`), puis « Redémarrer le démon »
+    /// sur un document écrit plus tôt par un démon J4c, avec une fenêtre d'onglets : son onglet
+    /// reste montré.
+    #[gpui::test]
+    fn restart_after_old_daemon_keeps_tab_window_tabs_shown(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, r#","window":"w-2""#, None);
+        let (link, a) = on_lab(cx, &fake);
+        assert!(t_l2_shown(cx, &link, &a));
+        link.update(cx, |l, _| {
+            l.windows.read_only = Some(ReadOnly::OldDaemon);
+            l.windows.loaded = false;
+        });
+        {
+            let mut docs = fake.docs.lock().unwrap();
+            let version = docs.get("ui.windows").map_or(0, |d| d.1) + 1;
+            docs.insert("ui.windows".into(), (TAB_WINDOW_DOC.into(), version));
+        }
+        reconnect(cx, &link, &fake);
+        assert!(t_l2_shown(cx, &link, &a), "t-l2 montré après la relecture");
+    }
+
+    /// Vague finale I4 : une fenêtre d'onglets restaurée seule sur son espace, dont l'unique panneau
+    /// est fini : aucun terminal lancé derrière l'utilisateur ; la complète qui monte l'espace
+    /// ensuite en ouvre un.
+    #[gpui::test]
+    fn lone_tab_window_launches_no_terminal(cx: &mut TestAppContext) {
+        const DOC: &str = r#"{"windows":[{"id":"w-1","kind":"full","space":"api",
+            "bounds":{"x":40,"y":60,"w":1000,"h":700},"state":"windowed"},
+            {"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l1",
+            "bounds":{"x":80,"y":90,"w":700,"h":500},"state":"windowed"}]}"#;
+        const LAB: &str = r#"{"v":2,"tabs":[{"id":"t-l1","window":"w-2",
+            "tree":{"terminal":"l1","active":true}}],"active":"t-l1"}"#;
+        let api = tabs_json(&["a1"]);
+        let finished = v1::TerminalInfo {
+            exited: true,
+            exit_code: Some(0),
+            ..in_space("l1", "lab")
+        };
+        let fake = Fake::new(
+            cx,
+            &[("ws:lab", LAB), ("ws:api", &api), ("ui.windows", DOC)],
+            vec![finished, in_space("a1", "api")],
+        );
+        let link = launched(cx, &fake);
+        cx.update(install);
+        let a = first(cx, &link);
+        assert_eq!(a.0, "w-1");
+        until(cx, "lab lu par la fenêtre d'onglets", |cx| {
+            cx.update(|cx| space_doc("lab", cx))
+                .is_some_and(|d| d.read_with(cx, |d, _| d.loaded.count >= 1))
+        });
+        settled(cx, &link);
+        cx.run_until_parked();
+        assert_eq!(
+            fake.asked("TerminalCreate"),
+            0,
+            "aucun terminal derrière l'utilisateur"
+        );
+        show(cx, &a, "lab");
+        until(cx, "la complète lance l'espace", |_| {
+            fake.asked("TerminalCreate") == 1
         });
     }
 

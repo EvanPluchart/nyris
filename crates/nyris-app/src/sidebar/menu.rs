@@ -3,7 +3,8 @@
 //!
 //! Masquer un projet, avec « Annuler » dans le toast, et le remontrer : règles reprises d'Orca (MIT,
 //! « Copyright (c) 2026 Lovecast Inc. »),
-//! `src/renderer/src/components/sidebar/hidden-projects/set-project-hidden.ts`.
+//! `src/renderer/src/components/sidebar/hidden-projects/set-project-hidden.ts`. Entrées « Fenêtres »
+//! du menu d'un espace : d'après `WorktreeWindowMenuItems.tsx` (Orca, même licence).
 
 use std::future::Future;
 use std::path::Path;

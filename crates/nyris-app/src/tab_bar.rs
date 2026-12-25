@@ -6,8 +6,8 @@
 //! 220 px, les plus larges rétrécissent d'abord), couleurs dans l'ordre de `TabColorPickerRow.tsx`,
 //! carte au survol d'un titre coupé (`TabHoverCard.tsx`) après 600 ms
 //! (`TabStripTooltipProvider.tsx`), bouton du milieu sans action par défaut à l'appui ni au
-//! relâchement (`middle-button-default-guard.ts`). Valeurs et comportement seulement, code écrit
-//! pour Nyris.
+//! relâchement (`middle-button-default-guard.ts`), puces des fenêtres d'onglets de la complète
+//! (`TabWindowStripChips.tsx`). Valeurs et comportement seulement, code écrit pour Nyris.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
