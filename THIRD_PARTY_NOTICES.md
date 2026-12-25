@@ -12,6 +12,7 @@ Zlib, Unicode-3.0, BSL-1.0 (`xxhash-rust`, tirée par `notify`, texte dans
 toléré pour des crates non modifiées (`option-ext`, `dwrote`, `cbindgen`, par
 exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
 `nyris.yaml`/`orca.yaml` du démon (J3c), est sous MIT ou Apache-2.0 au choix.
+`objc2` 0.6.5, liaison au runtime Objective-C de l'app sous macOS (J4d), est sous MIT.
 
 ## `alacritty_terminal` et `vte` (vendus et modifiés)
 
@@ -411,6 +412,12 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
     éléments de la barre d'état, puis « Masquer la barre d'état », dans `crates/nyris-app/src/status_bar.rs` ;
   - `src/main/menu/app-menu-window.ts` et `src/main/menu/register-app-menu.ts` : ordre des menus « Fenêtre »
     et « Affichage », ⌘M sous macOS seulement, dans `crates/nyris-app/src/menus.rs`.
+- Touche morte du menu macOS (J4d), même commit ; code adapté (Objective-C réécrit en Rust avec `objc2`) :
+  - `native/macos-menu-dead-key/menu-dead-key.m` : remplacement de `-[NSMenu performKeyEquivalent:]` qui
+    écarte une frappe du pavé numérique sans caractères, dans `crates/nyris-app/src/dead_key.rs` (sans
+    condition de version) ;
+  - `native/macos-menu-dead-key/probe-menu-dead-key.m` : sonde en sous-processus, ⌘C et ⌘1 du pavé, dans
+    `crates/nyris-app/tests/menu_dead_key.rs`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

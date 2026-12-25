@@ -3,6 +3,7 @@
 mod commands;
 mod daemon_link;
 mod daemon_state;
+mod dead_key;
 mod floating;
 mod gpui_tokio;
 mod history;
@@ -102,6 +103,11 @@ fn main() -> ExitCode {
             // fenêtre pour s'afficher en toast.
             let keymap_errors = keymap::load_keymap(&keybindings_path, cx);
             keymap::watch_layout(cx);
+            // Avant les menus : une frappe morte ne doit pas faire planter `NSMenu` (macOS 27).
+            #[cfg(target_os = "macos")]
+            if !dead_key::install() {
+                tracing::warn!("garde de la touche morte du menu non posée");
+            }
             menus::init(cx);
             // Fermer la fenêtre principale quitte l'app (et ferme Réglages) ; fermer Réglages, non.
             // Le démon, détaché, continue.
