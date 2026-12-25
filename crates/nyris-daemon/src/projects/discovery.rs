@@ -341,7 +341,7 @@ impl Watch {
             }
             // Échec (dépôt absent…) : réessayé au prochain `ProjectsChanged`.
             if let Ok(common) = common_dir(Path::new(&path)).await
-                && let Ok(common) = std::fs::canonicalize(common)
+                && let Ok(common) = dunce::canonicalize(common)
             {
                 self.commons.insert(id, (path, common));
             }

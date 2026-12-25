@@ -227,7 +227,7 @@ pub(crate) fn our_link(primary: &Path, worktree: &Path, rel: &str) -> Option<boo
     }
     // Même cible écrite autrement (`\\?\` de Windows, casse) : les deux chemins résolus.
     let to = std::fs::read_link(&target);
-    let resolved = |p: &Path| std::fs::canonicalize(p).ok();
+    let resolved = |p: &Path| dunce::canonicalize(p).ok();
     Some(to.is_ok_and(|to| {
         to == source || resolved(&to).is_some_and(|to| Some(to) == resolved(&source))
     }))

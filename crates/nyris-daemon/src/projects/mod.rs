@@ -269,7 +269,7 @@ pub(crate) fn path_key(path: &Path) -> String {
     let mut tail = Vec::new();
     let mut base = path.as_path();
     let path = loop {
-        if let Ok(real) = std::fs::canonicalize(base) {
+        if let Ok(real) = dunce::canonicalize(base) {
             break tail.iter().rev().fold(real, |p, name| p.join(name));
         }
         match (base.parent(), base.file_name()) {
