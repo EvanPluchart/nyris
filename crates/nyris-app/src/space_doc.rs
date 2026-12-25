@@ -2498,9 +2498,15 @@ mod doc_tests {
         assert_eq!(fake.asked("TerminalCreate"), 0, "lecture seule : aucun");
         let reset = b.update(cx, |d, cx| d.reset(cx));
         assert_eq!(wait(cx, reset), Ok(()));
-        until(cx, "terminal demandé", |_| {
-            fake.asked("TerminalCreate") == 1
+        // Relu pendant la création (reconnexion, événement) : relance consommée, terminal en
+        // cours compté ; aucun second.
+        let load = b.update(cx, |d, cx| d.load(None, false, cx));
+        until(cx, "terminal demandé et placé", |cx| {
+            fake.asked("TerminalCreate") >= 1 && b.read_with(cx, |d, _| d.creating) == 0
         });
+        wait(cx, load);
+        cx.run_until_parked();
+        assert_eq!(fake.asked("TerminalCreate"), 1, "un seul");
     }
 
     /// Écrite ailleurs depuis la lecture : `conflict`, rien d'écrit, toujours en lecture seule.
@@ -2526,26 +2532,35 @@ mod doc_tests {
         assert_eq!(fake.asked("TerminalKill"), 0);
     }
 
-    /// Hors ligne, ou démon trop ancien : refusé, rien d'écrit.
+    /// Hors ligne, ou démon trop ancien (connecté) : refusé, rien demandé au démon, lecture seule
+    /// gardée.
     #[gpui::test]
     fn reset_refused_offline_or_old_daemon(cx: &mut TestAppContext) {
-        for (format, json, error) in [
+        use crate::daemon_link::tests::{Fake, wait};
+        let fake = Fake::new(cx, &[], Vec::new());
+        for (format, json, conn, error) in [
             (
                 Format::V2,
                 "{",
+                None,
                 "Démon déconnecté : la disposition n'a pas été réinitialisée",
             ),
             (
                 Format::Bare,
                 TABS,
+                Some(fake.conn.clone()),
                 "Démon trop ancien : redémarrez le démon",
             ),
         ] {
-            let mut t = load(cx, format, json, &["a", "b", "c", "d"]);
+            let t = load(cx, format, json, &["a", "b", "c", "d"]);
+            t.doc.update(cx, |d, _| d.conn = conn);
+            let before = t.doc.read_with(cx, |d, _| d.read_only());
+            assert!(before.is_some());
             let reset = t.doc.update(cx, |d, cx| d.reset(cx));
-            let result = crate::daemon_link::tests::wait(cx, reset);
-            assert_eq!(result, Err(error.to_owned()));
-            assert_eq!(t.sent(), Vec::<String>::new());
+            assert_eq!(wait(cx, reset), Err(error.to_owned()));
+            cx.run_until_parked();
+            assert_eq!(*fake.asked.lock().unwrap(), Vec::<String>::new());
+            assert_eq!(t.doc.read_with(cx, |d, _| d.read_only()), before);
         }
     }
 

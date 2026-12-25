@@ -8,11 +8,13 @@ use crate::commands::{
     GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1,
     GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7,
     GoToWorkspace8, GoToWorkspace9, MoveTabLeft, MoveTabRight, NewTerminal, NewWorkspace, NextTab,
-    NextWorkspace, OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevWorkspace, Quit,
-    RenameTab, RenameWorkspace, SplitDown, SplitRight, TerminalCopy, TerminalFind,
-    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
-    ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+    NextWorkspace, OpenJumpPalette, OpenKeybindings, OpenPalette, OpenSettings, PrevTab,
+    PrevWorkspace, Quit, RenameTab, RenameWorkspace, SplitDown, SplitRight, TerminalCopy,
+    TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll,
+    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar, ZoomIn, ZoomOut,
+    ZoomReset,
 };
+use crate::jump::{NextFilter, PrevFilter, SelectNext as JumpNext, SelectPrev as JumpPrev};
 use crate::sidebar::nav::{
     CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, MoveDown, MoveUp, OpenMenu,
     SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleCollapse,
@@ -59,6 +61,11 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             None,
         ),
         (pick("cmd-k", "ctrl-shift-k"), Box::new(OpenPalette), None),
+        (
+            pick("cmd-j", "ctrl-shift-j"),
+            Box::new(OpenJumpPalette),
+            None,
+        ),
         (pick("cmd-,", "ctrl-,"), Box::new(OpenSettings), None),
         (
             pick("cmd-shift-,", "ctrl-shift-,"),
@@ -238,6 +245,11 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         bindings.push(("cmd-r", Box::new(RenameTab), None));
         bindings.push(("backspace", Box::new(CloseTab), Some("TabBar")));
     }
+    // Palette de saut (J4d) : mêmes frappes partout, hors terminal (son champ a le focus).
+    bindings.push(("ctrl-n", Box::new(JumpNext), Some("JumpPalette")));
+    bindings.push(("ctrl-p", Box::new(JumpPrev), Some("JumpPalette")));
+    bindings.push(("tab", Box::new(NextFilter), Some("JumpPalette")));
+    bindings.push(("shift-tab", Box::new(PrevFilter), Some("JumpPalette")));
     // Barre d'onglets focalisée (spec J4 §5.10).
     bindings.push(("f2", Box::new(RenameTab), Some("TabBar")));
     bindings.push(("alt-left", Box::new(MoveTabLeft), Some("TabBar")));
@@ -410,6 +422,36 @@ mod tests {
             "ctrl-shift-w",
             "nyris::CloseTab",
             None,
+        ),
+        // J4d : palette de saut ⌘J ; dans la palette, Ctrl-N / Ctrl-P et Tab / Maj-Tab (filtre).
+        (
+            "cmd-j",
+            "ctrl-shift-j",
+            "ctrl-shift-j",
+            "nyris::OpenJumpPalette",
+            None,
+        ),
+        (
+            "ctrl-n",
+            "ctrl-n",
+            "ctrl-n",
+            "jump::SelectNext",
+            Some("JumpPalette"),
+        ),
+        (
+            "ctrl-p",
+            "ctrl-p",
+            "ctrl-p",
+            "jump::SelectPrev",
+            Some("JumpPalette"),
+        ),
+        ("tab", "tab", "tab", "jump::NextFilter", Some("JumpPalette")),
+        (
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "jump::PrevFilter",
+            Some("JumpPalette"),
         ),
         ("cmd-shift-w", "", "alt-f4", "nyris::CloseWindow", None),
         ("cmd-q", "ctrl-shift-q", "", "nyris::Quit", None),

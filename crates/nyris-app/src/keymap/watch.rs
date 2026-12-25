@@ -414,13 +414,13 @@ mod tests {
             setup(cx);
             let text = with_app_k(
                 r#"[
-                { "bindings": { "secondary-j": "nyris::Inexistant", "secondary-k": "nyris::Quit" } },
+                { "bindings": { "secondary-u": "nyris::Inexistant", "secondary-k": "nyris::Quit" } },
                 { "context": "a &&", "bindings": { "secondary-l": "nyris::Quit" } }
             ]"#,
             );
             let errors = apply_user_keymap(Some(text.as_str()), cx);
             assert_eq!(errors.len(), 2, "{errors:?}");
-            assert_eq!(resolve(cx, "secondary-j"), [] as [&str; 0]);
+            assert_eq!(resolve(cx, "secondary-u"), [] as [&str; 0]);
             assert_eq!(resolve(cx, &app_key("k"))[0], "nyris::Quit");
             assert_eq!(resolve(cx, &app_key("b")), ["nyris::ToggleSidebar"]);
         });
@@ -521,9 +521,9 @@ mod tests {
     fn file_level_error_keeps_the_previous_keymap(cx: &mut TestAppContext) {
         cx.update(|cx| {
             setup(cx);
-            // Un utilisateur a lié `secondary-j` et désactivé le défaut `secondary-k`.
+            // Un utilisateur a lié `secondary-u` et désactivé le défaut `secondary-k`.
             let text = with_app_k(
-                r#"[{ "bindings": { "secondary-j": "nyris::Quit", "secondary-k": null } }]"#,
+                r#"[{ "bindings": { "secondary-u": "nyris::Quit", "secondary-k": null } }]"#,
             );
             assert_eq!(apply_user_keymap(Some(text.as_str()), cx), []);
             let total = cx.key_bindings().borrow().bindings().len();
@@ -533,7 +533,7 @@ mod tests {
                 assert_eq!(errors.len(), 1, "{broken:?} : {errors:?}");
                 assert_eq!(errors[0].entry, None);
                 assert_eq!(cx.key_bindings().borrow().bindings().len(), total);
-                assert_eq!(resolve(cx, "secondary-j")[0], "nyris::Quit");
+                assert_eq!(resolve(cx, "secondary-u")[0], "nyris::Quit");
                 assert_eq!(resolve(cx, &app_key("k")), [] as [&str; 0]);
             }
         });
@@ -717,7 +717,7 @@ mod tests {
         });
         let window = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
         let first =
-            |cx: &mut TestAppContext| cx.update(|cx| resolve(cx, "secondary-j").first().cloned());
+            |cx: &mut TestAppContext| cx.update(|cx| resolve(cx, "secondary-u").first().cloned());
         let toast_ids = |cx: &mut TestAppContext| {
             window
                 .update(cx, |_, window, cx| {
@@ -730,7 +730,7 @@ mod tests {
 
         // Trois erreurs d'entrée (dont une de bloc) et une entrée valide.
         let partial = r#"[
-            { "bindings": { "secondary-j": "nyris::Quit", "secondary-x": "nyris::Inexistant" } },
+            { "bindings": { "secondary-u": "nyris::Quit", "secondary-x": "nyris::Inexistant" } },
             { "context": "a &&", "bindings": { "secondary-y": "nyris::Quit", "secondary-z": "nyris::Quit" } },
             42
         ]"#;
@@ -741,10 +741,10 @@ mod tests {
         .await;
         assert_eq!(toasts(cx), 1);
 
-        // JSON coupé en pleine frappe : le keymap précédent reste en place (ici `secondary-j`
+        // JSON coupé en pleine frappe : le keymap précédent reste en place (ici `secondary-u`
         // appliqué par l'enregistrement d'avant), toujours un seul toast, remplacé.
         let before = toast_ids(cx);
-        std::fs::write(&path, "[{ \"bindings\": { \"secondary-j\": ").unwrap();
+        std::fs::write(&path, "[{ \"bindings\": { \"secondary-u\": ").unwrap();
         wait_for(cx, "JSON invalide", |cx| toast_ids(cx) != before).await;
         assert_eq!(toasts(cx), 1);
         assert_eq!(first(cx).as_deref(), Some("nyris::Quit"));
@@ -754,7 +754,7 @@ mod tests {
         );
 
         // Le fichier se répare : appliqué normalement.
-        let fixed = r#"[{ "bindings": { "secondary-j": "nyris::ThemeDark" } }]"#;
+        let fixed = r#"[{ "bindings": { "secondary-u": "nyris::ThemeDark" } }]"#;
         std::fs::write(&path, fixed).unwrap();
         wait_for(cx, "réparation", |cx| {
             first(cx).as_deref() == Some("nyris::ThemeDark")
@@ -788,7 +788,7 @@ mod tests {
             .unwrap();
         std::fs::write(
             &path,
-            r#"[{ "bindings": { "secondary-j": "nyris::Inexistant" } }]"#,
+            r#"[{ "bindings": { "secondary-u": "nyris::Inexistant" } }]"#,
         )
         .unwrap();
         wait_for(cx, "toast dans l'active", |cx| counts(cx) == [0, 1]).await;
@@ -853,7 +853,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            r#"[{ "bindings": { "secondary-j": "nyris::Inexistant" } }]"#,
+            r#"[{ "bindings": { "secondary-u": "nyris::Inexistant" } }]"#,
         )
         .unwrap();
         cx.update(|cx| reload_and_report(&path, cx));
@@ -920,11 +920,11 @@ mod tests {
             watch_keymap(path.clone(), cx);
         });
         let first =
-            |cx: &mut TestAppContext| cx.update(|cx| resolve(cx, "secondary-j").first().cloned());
+            |cx: &mut TestAppContext| cx.update(|cx| resolve(cx, "secondary-u").first().cloned());
 
         std::fs::write(
             &path,
-            r#"[{ "bindings": { "secondary-j": "nyris::Quit" } }]"#,
+            r#"[{ "bindings": { "secondary-u": "nyris::Quit" } }]"#,
         )
         .unwrap();
         wait_for(cx, "création", |cx| {
@@ -939,7 +939,7 @@ mod tests {
         );
 
         // Un éditeur remplace le fichier par renommage : le dossier est surveillé, pas le fichier.
-        let next = br#"[{ "bindings": { "secondary-j": "nyris::ThemeDark" } }]"#;
+        let next = br#"[{ "bindings": { "secondary-u": "nyris::ThemeDark" } }]"#;
         crate::settings::write_atomic(&path, next).unwrap();
         wait_for(cx, "remplacement", |cx| {
             first(cx).as_deref() == Some("nyris::ThemeDark")
@@ -951,7 +951,7 @@ mod tests {
         wait_for(cx, "suppression", |cx| first(cx).is_none()).await;
         std::fs::write(
             &path,
-            r#"[{ "bindings": { "secondary-j": "nyris::Quit" } }]"#,
+            r#"[{ "bindings": { "secondary-u": "nyris::Quit" } }]"#,
         )
         .unwrap();
         wait_for(cx, "recréation", |cx| {

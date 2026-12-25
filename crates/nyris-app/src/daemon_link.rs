@@ -29,7 +29,6 @@ use crate::sidebar::model::{self, ProjectsModel};
 use crate::space_doc::SpaceDoc;
 
 /// Attente des documents lus pour la palette ⌘J (`Link::load_docs`) avant de la montrer.
-#[expect(dead_code, reason = "lu par ⌘J (J4d tâche 1)")]
 pub(crate) const PALETTE_LOAD_WAIT: Duration = Duration::from_millis(300);
 /// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire. Aussi l'attente des
 /// projets à la connexion.
@@ -237,7 +236,6 @@ impl Link {
     }
 
     /// Documents du registre, par disposition (palette ⌘J), en lecture seule.
-    #[cfg_attr(not(test), expect(dead_code, reason = "lu par ⌘J (J4d tâche 1)"))]
     pub(crate) fn docs(&self) -> impl Iterator<Item = (&SharedString, &Entity<SpaceDoc>)> {
         self.docs.iter()
     }
@@ -247,7 +245,6 @@ impl Link {
     /// chargements lancés ensemble, la tâche finie quand tous ont fini. Déjà présents : rien (ni
     /// réaffichés, ni relus). Hors ligne : finie tout de suite, la connexion les chargera. Ils restent
     /// ensuite au registre et suivent le démon comme les autres.
-    #[cfg_attr(not(test), expect(dead_code, reason = "lu par ⌘J (J4d tâche 1)"))]
     pub(crate) fn load_docs(
         &mut self,
         spaces: &[(String, String)],

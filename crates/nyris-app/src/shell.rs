@@ -30,18 +30,20 @@ use crate::commands::{
     GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
     HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig, MoveTabLeft, MoveTabRight,
-    NewTerminal, NewWorkspace, NextTab, NextWorkspace, OpenPalette, OpenQuickCommands,
-    OpenSettings, PrevTab, PrevWorkspace, ProjectSettings, RemoveProject, RenamePane, RenameTab,
-    RenameWorkspace, ResetLayout, RetryDaemon, RevealWorkspace, RunSetup, SplitDown, SplitRight,
-    TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
-    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
-    ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
+    NewTerminal, NewWorkspace, NextTab, NextWorkspace, OpenJumpPalette, OpenPalette,
+    OpenQuickCommands, OpenSettings, PrevTab, PrevWorkspace, ProjectSettings, RemoveProject,
+    RenamePane, RenameTab, RenameWorkspace, ResetLayout, RetryDaemon, RevealWorkspace, RunSetup,
+    SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext,
+    TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode,
+    ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar,
+    ToggleWorkspaceUnread,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::{DaemonState, status_label};
 use crate::floating::Floating;
 use crate::gpui_tokio::Tokio;
 use crate::history::History;
+use crate::jump::open_jump_palette;
 use crate::keymap::shortcut_text;
 use crate::menus::{AppSettings, show_toast};
 use crate::palette::open_palette;
@@ -397,7 +399,6 @@ impl Shell {
 
     /// Espaces récents de la fenêtre (⌘J), par activation, sans l'affiché ni un espace oublié ou
     /// disparu.
-    #[cfg_attr(not(test), expect(dead_code, reason = "lu par ⌘J (J4d tâche 1)"))]
     pub(crate) fn recent_spaces(&self, cx: &App) -> Vec<String> {
         let mut recent = self.history.recent(&self.current_space(cx));
         recent.retain(|id| space_alive(self.projects.read(cx), id));
@@ -1076,6 +1077,7 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|shell, _: &RetryDaemon, window, cx| shell.retry(window, cx)))
             .on_action(cx.listener(|_, _: &OpenPalette, window, cx| open_palette(window, cx)))
+            .on_action(cx.listener(|s, _: &OpenJumpPalette, w, cx| open_jump_palette(s, w, cx)))
             .on_action(
                 cx.listener(|shell, _: &ToggleSidebar, window, cx| {
                     shell.toggle_sidebar(window, cx)
@@ -1465,7 +1467,7 @@ pub(crate) mod tests {
         (shell.unwrap(), cx)
     }
 
-    fn frame(cx: &mut VisualTestContext) {
+    pub(crate) fn frame(cx: &mut VisualTestContext) {
         // Rappels « image suivante » compris : la liste d'onglets y règle son arrêt de tabulation.
         cx.update(|window, cx| {
             window.simulate_next_frame(cx);
@@ -2156,7 +2158,7 @@ pub(crate) mod tests {
     }
 
     /// Un panneau « a » sans démon, focalisé, qui affiche `lines` ; ses bouts de lien.
-    fn offline_pane(
+    pub(crate) fn offline_pane(
         shell: &Entity<Shell>,
         lines: &[&str],
         cx: &mut VisualTestContext,
@@ -2206,11 +2208,11 @@ pub(crate) mod tests {
         (view, ends.remove("a").unwrap())
     }
 
-    fn sent(ends: &mut crate::tab_area::TestLinkEnds) -> Vec<Outbound> {
+    pub(crate) fn sent(ends: &mut crate::tab_area::TestLinkEnds) -> Vec<Outbound> {
         std::iter::from_fn(|| ends.0.try_recv().ok()).collect()
     }
 
-    fn inputs(ends: &mut crate::tab_area::TestLinkEnds) -> Vec<Vec<u8>> {
+    pub(crate) fn inputs(ends: &mut crate::tab_area::TestLinkEnds) -> Vec<Vec<u8>> {
         sent(ends)
             .into_iter()
             .filter_map(|m| match m {

@@ -6,6 +6,7 @@ actions!(
     nyris,
     [
         OpenPalette,
+        OpenJumpPalette,
         OpenSettings,
         OpenKeybindings,
         OpenKeybindingsFile,
@@ -164,6 +165,12 @@ pub fn commands() -> Vec<CommandInfo> {
             "Ouvrir le fichier des raccourcis (keybindings.json)",
             "Général",
             &["raccourcis", "json", "éditer"],
+        ),
+        command(
+            OpenJumpPalette,
+            "Palette de saut",
+            "Général",
+            &["espace", "onglet", "aller", "worktree"],
         ),
         command(
             RetryDaemon,

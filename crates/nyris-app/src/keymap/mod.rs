@@ -238,6 +238,9 @@ mod tests {
         assert!(fires("ctrl-&", "ctrl-1", &fr));
         assert!(fires("cmd-^", "cmd-[", &fr));
         assert!(fires("cmd-$", "cmd-]", &fr));
+        // ⌘J (J4d) : une lettre, même touche en AZERTY.
+        assert!(fires("cmd-j", "cmd-j", &fr));
+        assert!(fires("ctrl-n", "ctrl-n", &fr));
         assert!(!fires("cmd-*", "cmd-shift-]", &fr));
         let us = gpui::DummyKeyboardMapper;
         assert!(!fires("cmd-}", "cmd-shift-]", &us));

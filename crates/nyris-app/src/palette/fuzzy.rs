@@ -47,14 +47,27 @@ pub fn score(query: &str, candidate: &str) -> Option<u32> {
 /// Commandes qui correspondent à `query`, la meilleure d'abord : le libellé compte avant les
 /// mots-clés ; à égalité, l'ordre du registre est gardé.
 pub fn rank<'a>(query: &str, items: &'a [CommandInfo]) -> Vec<&'a CommandInfo> {
+    rank_by(query, items, |c| c.label, |c| c.keywords.to_vec())
+}
+
+/// `rank` sur des éléments quelconques : `label` et `keywords` en disent le texte.
+pub fn rank_by<'a, T, L: AsRef<str>, K: AsRef<str>>(
+    query: &str,
+    items: &'a [T],
+    label: impl Fn(&T) -> L,
+    keywords: impl Fn(&T) -> Vec<K>,
+) -> Vec<&'a T> {
     let mut found: Vec<_> = items
         .iter()
         .filter_map(|item| {
-            let key = match score(query, item.label) {
+            let key = match score(query, label(item).as_ref()) {
                 Some(s) => (true, s),
                 None => (
                     false,
-                    item.keywords.iter().filter_map(|k| score(query, k)).max()?,
+                    keywords(item)
+                        .iter()
+                        .filter_map(|k| score(query, k.as_ref()))
+                        .max()?,
                 ),
             };
             Some((key, item))
