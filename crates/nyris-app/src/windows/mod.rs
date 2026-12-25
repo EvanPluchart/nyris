@@ -85,8 +85,12 @@ impl Default for WindowSet {
 const TOO_NEW: &str = "Fenêtres enregistrées par une version plus récente de Nyris : leur place n'est pas enregistrée";
 const UNREADABLE: &str = "Place des fenêtres illisible : fenêtres ouvertes à leur place par défaut";
 
+/// Code de l'erreur de `set_windows` quand le document relu vient d'une version plus récente.
+const NEWER: &str = "ui.windows:newer";
+
 /// `ui.windows` écrit ; `conflict` (un autre écrivain entre-temps) : version relue, même contenu
-/// réécrit, `WINDOWS_TRIES` fois en tout.
+/// réécrit, `WINDOWS_TRIES` fois en tout. Document relu d'une version plus récente : rien
+/// d'écrit, erreur `NEWER`.
 async fn set_windows(
     conn: Arc<Connection>,
     json: String,
@@ -97,7 +101,14 @@ async fn set_windows(
         match conn.layout_set_in(layout::WINDOWS, &json, expected).await {
             Err(ClientError::Daemon(e)) if e.code == "conflict" && tries < WINDOWS_TRIES => {
                 tries += 1;
-                expected = Some(conn.layout_get_in(layout::WINDOWS).await?.version);
+                let seen = conn.layout_get_in(layout::WINDOWS).await?;
+                if layout::doc_version(&seen.tree_json) > 1 {
+                    return Err(ClientError::Daemon(nyris_protocol::v1::Error {
+                        code: NEWER.into(),
+                        message: "ui.windows écrit par une version plus récente".into(),
+                    }));
+                }
+                expected = Some(seen.version);
             }
             other => return other,
         }
@@ -357,6 +368,14 @@ impl Link {
             let set = Tokio::spawn(cx, set_windows(conn, json, expected));
             let version = match set.await {
                 Ok(Ok(version)) => version,
+                Ok(Err(ClientError::Daemon(e))) if e.code == NEWER => {
+                    tracing::warn!("ui.windows d'une version plus récente : plus écrit");
+                    this.update(cx, |link, _| {
+                        link.windows.read_only = Some(ReadOnly::TooNew)
+                    })
+                    .ok();
+                    return;
+                }
                 Ok(Err(e)) => return tracing::warn!("ui.windows non enregistré : {e}"),
                 Err(e) => return tracing::warn!("ui.windows non enregistré : {e}"),
             };
@@ -804,6 +823,58 @@ pub(crate) mod tests {
         let mine = link.read_with(cx, |l, _| l.windows.doc.clone());
         assert_eq!(stored(&fake), mine);
         assert_eq!(mine.windows[0].bounds.size, size(px(900.), px(600.)));
+    }
+
+    /// `conflict` sur un document qu'une version plus récente vient d'écrire : rien d'écrit par-dessus,
+    /// plus aucune écriture.
+    #[gpui::test]
+    fn conflict_with_newer_doc_stops_writes(cx: &mut TestAppContext) {
+        const NEWER_DOC: &str = r#"{"v":2,"windows":[]}"#;
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (link, handle) = default_written(cx, &fake);
+        {
+            let mut docs = fake.docs.lock().unwrap();
+            let entry = docs.get_mut("ui.windows").unwrap();
+            *entry = (NEWER_DOC.into(), entry.1 + 1);
+        }
+        cx.simulate_window_resize(handle, size(px(900.), px(600.)));
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        until(cx, "lecture seule", |cx| {
+            link.read_with(cx, |l, _| l.windows.read_only == Some(ReadOnly::TooNew))
+        });
+        cx.simulate_window_resize(handle, size(px(800.), px(500.)));
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(sets(&fake), 2, "la première, puis celle refusée");
+        assert_eq!(fake.docs.lock().unwrap()["ui.windows"].0, NEWER_DOC);
+    }
+
+    /// `flush_windows` attend les écritures des documents : rien d'envoyé tant que l'une d'elles
+    /// n'a pas fini.
+    #[gpui::test]
+    fn windows_flush_waits_for_docs(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let link = fake.link(cx);
+        link.update(cx, |l, cx| {
+            for load in l.connected(fake.conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        until(cx, "prête", |cx| link.read_with(cx, |l, _| l.ready()));
+        let load = link.update(cx, |l, cx| l.load_windows(cx));
+        wait(cx, load);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let held = cx.update(|cx| {
+            Tokio::handle(cx).spawn(async move {
+                rx.await.ok();
+            })
+        });
+        drop(link.update(cx, |l, cx| l.flush_windows(vec![held], cx)));
+        barrier(cx, &fake.conn);
+        assert_eq!(sets(&fake), 0, "le document d'abord");
+        tx.send(()).unwrap();
+        until(cx, "ui.windows écrit", |_| sets(&fake) == 1);
     }
 
     /// Sortie : la disposition `main` retenue part avant `ui.windows`.
