@@ -326,6 +326,18 @@ pub(crate) fn finish(
             let text = "Commandes des onglets par défaut non lancées";
             trust::review_toast(text, true, shell.clone(), conn.clone(), id, approved, cx);
         }
+        // Carte du nouvel espace ouverte avant la fin : son document, déjà chargé, n'a pas vu les
+        // terminaux des onglets par défaut, créés après ; relu une fois, il les adopte.
+        let name = nyris_runtime::layout::workspace_layout(&result.workspace_id);
+        let loaded = crate::daemon_link::Link::global(cx).and_then(|link| {
+            let link = link.read(cx);
+            let mut docs = link.docs();
+            docs.find(|(n, _)| n.as_ref() == name)
+                .map(|(_, d)| d.clone())
+        });
+        if let Some(doc) = loaded.filter(|_| !result.workspace_id.is_empty()) {
+            doc.update(cx, |doc, cx| doc.load(None, false, cx)).detach();
+        }
         if !activate || result.workspace_id.is_empty() {
             return;
         }
@@ -2057,6 +2069,36 @@ pub(crate) mod tests {
             "w2",
             "pas affiché"
         );
+    }
+
+    /// Carte du nouvel espace ouverte avant la fin de sa création : son document, déjà chargé, est
+    /// relu une fois à la fin, pour adopter les onglets par défaut créés entre-temps.
+    #[gpui::test]
+    fn created_space_doc_reloaded_once(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |_| None);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let name = nyris_runtime::layout::workspace_layout("w2");
+        let reads = |asked: &Asked| {
+            let asked = asked.lock().unwrap();
+            let of_w2 = |m: &&Method| matches!(m, Method::LayoutGet(g) if g.name == name);
+            asked.iter().filter(of_w2).count()
+        };
+        round_trip(cx, &conn, &asked);
+        let before = reads(&asked);
+        let done = v1::OperationDone {
+            op_id: "op".into(),
+            outcome: Some(Outcome::Result(v1::OperationResult {
+                workspace_id: "w2".into(),
+                ..Default::default()
+            })),
+        };
+        cx.update(|window, cx| {
+            let handle = window.window_handle();
+            let (shell, conn) = (shell.downgrade(), conn.clone());
+            finish(shell, conn, handle, "w2".into(), false, String::new())(done, cx)
+        });
+        round_trip(cx, &conn, &asked);
+        assert_eq!(reads(&asked), before + 1);
     }
 
     /// Fin d'une création lancée depuis `w2` (C7) : affichée si l'utilisateur y est resté, pas s'il
