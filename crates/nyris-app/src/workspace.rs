@@ -370,22 +370,23 @@ impl Workspace {
 
     /// Panneau suivant ou précédent, dans l'ordre de l'arbre, en boucle.
     pub fn focus_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.doc.update(cx, |doc, cx| {
-            doc.update_shown(cx, |tree| {
-                let order: Vec<String> = tree.panes().into_iter().map(str::to_owned).collect();
-                let n = order.len();
-                let at = tree
-                    .active()
-                    .and_then(|a| order.iter().position(|p| p == a))
-                    .unwrap_or(0);
-                let next = if forward {
-                    (at + 1) % n
-                } else {
-                    (at + n - 1) % n
-                };
-                tree.active() != Some(order[next].as_str()) && tree.set_active(&order[next])
-            })
-        });
+        let Some(tree) = self.tree(cx) else {
+            return;
+        };
+        let order: Vec<String> = tree.panes().into_iter().map(str::to_owned).collect();
+        let n = order.len();
+        let at = tree
+            .active()
+            .and_then(|a| order.iter().position(|p| p == a))
+            .unwrap_or(0);
+        let next = if forward {
+            (at + 1) % n
+        } else {
+            (at + n - 1) % n
+        };
+        let next = order[next].clone();
+        self.doc
+            .update(cx, |doc, cx| doc.set_active_pane(&next, cx));
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -2111,17 +2112,12 @@ mod tests {
                 }
             });
         });
-        // J4 : `b`, placé par une écriture refusée, n'est plus dans aucun onglet relu ; adopté comme
-        // tout terminal sans panneau, il devient un onglet caché en fin de barre.
-        wait(&mut h, "deux panneaux, écrits", |h| {
-            h.panes() == [a.clone(), x.clone()] && h.settled()
+        // Scission de l'app rejouée sur le document relu : `b` reste après sa cible `a`.
+        wait(&mut h, "trois panneaux, écrits", |h| {
+            h.panes() == [a.clone(), b.clone(), x.clone()] && h.settled()
         });
-        let doc = h.stored_doc(layout::MAIN).unwrap();
-        assert_eq!(
-            doc.tabs.last().unwrap().id,
-            nyris_runtime::tabs::tab_id_for(&b)
-        );
-        assert_eq!(doc.active.as_ref(), Some(&doc.tabs[0].id), "actif inchangé");
+        let tabs = h.stored_doc(layout::MAIN).unwrap().tabs.len();
+        assert_eq!(tabs, 1, "aucun onglet caché");
     }
 
     /// `TerminalExited` 0 reçu alors qu'un autre client a déjà relancé le shell : rien de tué, le
@@ -2317,17 +2313,12 @@ mod tests {
             })
         });
         assert_eq!(stored, foreign, "écriture de l'app refusée");
-        // J4 : `b`, placé par une écriture refusée, n'est plus dans aucun onglet relu ; adopté comme
-        // tout terminal sans panneau, il devient un onglet caché en fin de barre.
-        wait(&mut h, "deux panneaux, écrits", |h| {
-            h.panes() == [a.clone(), x.clone()] && h.settled()
+        // Scission de l'app rejouée sur le document relu : `b` reste après sa cible `a`.
+        wait(&mut h, "trois panneaux, écrits", |h| {
+            h.panes() == [a.clone(), b.clone(), x.clone()] && h.settled()
         });
-        let doc = h.stored_doc(layout::MAIN).unwrap();
-        assert_eq!(
-            doc.tabs.last().unwrap().id,
-            nyris_runtime::tabs::tab_id_for(&b)
-        );
-        assert_eq!(doc.active.as_ref(), Some(&doc.tabs[0].id), "actif inchangé");
+        let tabs = h.stored_doc(layout::MAIN).unwrap().tabs.len();
+        assert_eq!(tabs, 1, "aucun onglet caché");
     }
 
     /// Comme `nyris term new` : un terminal neuf dans un onglet actif en fin de barre, écrit par la
@@ -3073,6 +3064,27 @@ pub(crate) mod close_tests {
             ends,
             _dir: dir,
         }
+    }
+
+    /// Document en lecture seule : la vue l'annonce par un toast, un seul même si le geste refusé le
+    /// répète.
+    #[gpui::test]
+    fn read_only_doc_shows_toast(cx: &mut TestAppContext) {
+        let s = setup(cx, None);
+        s.ws.update(s.cx, |ws, cx| {
+            ws.doc.update(cx, |doc, cx| doc.apply("{", &[], false, cx))
+        });
+        s.cx.run_until_parked();
+        s.cx.update(|window, cx| {
+            assert_eq!(
+                window.notifications(cx).len(),
+                1,
+                "« Disposition illisible »"
+            )
+        });
+        s.ws.update(s.cx, |ws, cx| ws.close_pane("a", cx));
+        s.cx.run_until_parked();
+        s.cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1));
     }
 
     impl Setup<'_> {
