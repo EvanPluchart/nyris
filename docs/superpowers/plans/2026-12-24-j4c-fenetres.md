@@ -704,8 +704,12 @@ Test : `#[cfg(test)]` de `shell.rs`, `sidebar/menu.rs`, `commands.rs`.
   - `move_space_without_history_leaves_empty` : A sur `y` seulement → A vide, « Choisir un espace ».
   - `moved_space_forward_skipped_then_back` : après le déplacement, suivant dans A → rien. Nouvelle fenêtre fermée
     (A n'est pas la dernière) → suivant dans A → `y`.
-  - `moved_space_detached_before_attach` : dans le journal du faux démon, pour chaque terminal de `y`,
-    `TerminalDetach` vient avant le `TerminalAttach` de la nouvelle fenêtre ; jamais deux vues sur un terminal.
+  - `moved_space_detached_before_attach` : A n'a plus de zone pour `y` (ni affichée ni chaude) avant le montage de
+    la nouvelle fenêtre, et un `TerminalDetach` (A) arrive ensuite (ordre avec l'attache libre) ; jamais deux vues
+    sur un terminal.
+    **Décision (revue T2) :** l'ordre `TerminalDetach` (A) / `TerminalAttach` (nouvelle) n'est pas exigé : le démon
+    tient chaque flux par `(connexion, stream_id)`, les ids ne se répètent pas, et un détachement ne touche ni vues
+    ni pilote.
   - `move_out_of_project_by_command` : A sur « Hors projet », focus hors de la barre → `MoveSpaceToNewWindow` →
     nouvelle fenêtre sur `""`.
   - `menu.rs` : `window_menu_items` : `window_items(ws, true, false)` == `[MoveToNewWindow]` ;
@@ -1013,8 +1017,10 @@ complète » (§5.2), et une fenêtre d'onglets a le sien dans `ui.windows` (`ac
       `cx.windows()` +1, **un** `LayoutSet` de `main` où B porte la clé, aucun `TerminalCreate` ni `TerminalKill`,
       et la barre de la complète montre A et une puce « B ».
     - `warm_tab_moved_away_detached_first` : B montré puis caché (chaud) dans la complète, puis déplacé par menu →
-      `TerminalDetach(b)` avant `TerminalAttach(b)` ; la complète n'a plus B dans `hidden`, et `Link` ne compte pas
+      la complète n'a plus les vues de B avant le montage de la fenêtre d'onglets, et un `TerminalDetach(b)` arrive
+      ensuite (ordre avec `TerminalAttach(b)` libre) ; la complète n'a plus B dans `hidden`, et `Link` ne compte pas
       B pour elle. Cela couvre `moved_tab_detached_before_attach`.
+      **Décision (revue T2) :** l'ordre `TerminalDetach` / `TerminalAttach` n'est pas exigé (voir la tâche 2).
     - `restored_tab_window_never_attached_in_full` : `ui.windows` avec une complète sur `main` et un `Tabs` qui tient
       B → un seul `TerminalAttach(b)` en tout, aucun `TerminalDetach(b)`.
     - `click_pane_in_tab_window_keeps_full_active` : clic dans un panneau de B dans la fenêtre d'onglets →
