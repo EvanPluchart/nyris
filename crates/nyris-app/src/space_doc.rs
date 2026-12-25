@@ -258,6 +258,9 @@ pub(crate) struct SpaceDoc {
     /// Terminaux du démon au dernier chargement : les vues y lisent sortie, relance, dossier et shell
     /// attendu.
     pub(crate) list: Vec<v1::TerminalInfo>,
+    /// Terminaux créés par ce client et placés depuis la dernière synchronisation de la vue (⌘T,
+    /// scission) : leur vue ne relit pas leur sortie.
+    pub(crate) fresh: HashSet<String>,
     /// Titre et dossier de chaque terminal du document, onglets cachés compris : relus à chaque
     /// chargement, suivis aux événements `TerminalTitle` / `TerminalCwd` que la liaison passe à tous
     /// les documents.
@@ -314,6 +317,7 @@ impl SpaceDoc {
             hold_launch: false,
             creating: 0,
             list: Vec::new(),
+            fresh: HashSet::new(),
             infos: HashMap::new(),
             info_clock: 0,
             touched: HashMap::new(),
@@ -1247,6 +1251,7 @@ impl SpaceDoc {
         focus: bool,
         cx: &mut Context<Self>,
     ) {
+        self.fresh.insert(id.clone());
         if self.format == Format::Bare {
             let tree = self.doc.take().and_then(|d| d.tabs.into_iter().next());
             let tree = match tree.map(|t| t.tree) {

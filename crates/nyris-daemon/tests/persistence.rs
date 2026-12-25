@@ -496,7 +496,8 @@ async fn tabs_survive_reboot() {
 
 /// Banc (spec J4 §5.12) : coût marginal d'un terminal plein dans le démon. `Status.resident_bytes`
 /// relu une fois un premier terminal vide lancé (coûts fixes du premier terminal hors mesure), puis
-/// après un second, 200 × 50, rempli de 5 000 lignes de 200 caractères ; budget 20 Mio.
+/// après un second, 200 × 50, rempli de 5 000 lignes de 200 caractères ; budget 28 Mio
+/// (erratum du contrôleur, J4a T12 : 20 Mio dans la spec).
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "banc : chiffres au rapport, jamais en CI"]
@@ -529,11 +530,11 @@ async fn bench_daemon_memory_per_terminal() {
     let cells = (5000 + 50) * 200;
     eprintln!(
         "BANC mémoire du démon, second terminal : {before} → {after} octets, +{:.1} Mio, \
-         {:.1} o par cellule ({cells} cellules) (budget 20 Mio)",
+         {:.1} o par cellule ({cells} cellules) (budget 28 Mio)",
         delta as f64 / f64::from(1 << 20),
         delta as f64 / f64::from(cells)
     );
-    assert!(delta <= 20 << 20);
+    assert!(delta <= 28 << 20);
 }
 
 /// `Status.resident_bytes`, relu toutes les 500 ms jusqu'à ce qu'il ne bouge plus (30 s au plus).

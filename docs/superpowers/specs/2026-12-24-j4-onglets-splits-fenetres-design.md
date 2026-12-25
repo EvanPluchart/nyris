@@ -792,3 +792,12 @@ Chaque décision porte son coût si elle est fausse.
   terminal a pour identifiant `t-<identifiant du terminal>` (un UUIDv7 du démon), et non `t-` suivi d'un
   UUIDv7 neuf : deux clients qui adoptent le même orphelin convergent. Identifiant déjà pris : suffixe `-2`,
   `-3`… Les vues sans terminal (J4b T8 et suivantes) prennent `t-` suivi d'un UUIDv7 neuf.
+- **§5.12, barre de 200 onglets (Erratum (contrôleur, J4a T12))** : budget porté de 4 ms à **≤ 8 ms**. Mesuré
+  (`bench_paint_200_tabs`, fenêtre entière redessinée sans cache, `--release`) : ≈ 7,1 ms avec le
+  `NoopTextSystem`, ≈ 6,9 ms sous CoreText. Les largeurs de titre sont déjà en cache ; la construction des
+  éléments de la barre prend ≈ 1,4 ms, le reste est la mise en page et la peinture de gpui, ≈ 27 µs par onglet.
+  Le fenêtrage reste interdit (§5.6).
+- **§5.12, mémoire du démon par terminal plein (Erratum (contrôleur, J4a T12))** : budget porté de 20 Mio à
+  **≤ 28 Mio** pour un terminal de 5 000 lignes × 200 colonnes. Mesuré (`bench_daemon_memory_per_terminal`, coût
+  marginal d'un second terminal) : + 26,2 Mio, soit 27,3 o par cellule ; la cellule d'alacritty fait 24 o
+  (1,01 million de cellules ≈ 23,1 Mio). Un historique compact est inscrit à la passe de performance J14h.

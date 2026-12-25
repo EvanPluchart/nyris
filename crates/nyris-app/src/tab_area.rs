@@ -55,9 +55,6 @@ pub struct TabArea {
     /// Onglets cachés qui gardent des vues, et depuis quand (horloge de gpui) : la coquille les
     /// stationne selon `parking`.
     pub(crate) hidden: HashMap<String, Instant>,
-    /// Panneaux du document dont la vue a été lâchée (onglet stationné, espace quitté) : une vue
-    /// recréée hors chargement relit leur sortie (`exit_states`).
-    released: HashSet<String>,
     /// Onglet montré à la dernière synchronisation ; `None` si l'espace est quitté.
     shown_tab: Option<String>,
     /// Espace quitté (`leave`) : tous ses onglets sont cachés ; son document reste suivi.
@@ -128,7 +125,6 @@ impl TabArea {
             layout,
             views: HashMap::new(),
             hidden: HashMap::new(),
-            released: HashSet::new(),
             shown_tab: None,
             away: false,
             splits: HashMap::new(),
@@ -198,7 +194,6 @@ impl TabArea {
             .cloned()
             .collect();
         for id in &gone {
-            self.released.insert(id.clone());
             self.views.remove(id);
             self.subscriptions.remove(id);
             self.waiting.remove(id);
@@ -1129,35 +1124,27 @@ impl TabArea {
                 .collect()
         };
         let mut refocus = false;
-        let (hidden, released) = (&self.hidden, &mut self.released);
+        let hidden = &self.hidden;
         self.views.retain(|id, view| {
             let shown = ids.contains(id);
             if !shown {
                 refocus |= view.read(cx).focus_handle().is_focused(window);
             }
-            let keep = shown || tabs.get(id).is_some_and(|t| hidden.contains_key(t));
-            if !keep {
-                released.insert(id.clone());
-            }
-            keep
+            shown || tabs.get(id).is_some_and(|t| hidden.contains_key(t))
         });
-        // Panneaux fermés depuis : oubliés.
-        {
-            let doc = self.doc.read(cx).doc.as_ref();
-            self.released
-                .retain(|id| doc.is_some_and(|d| d.tab_of(id).is_some()));
-        }
         let views = &self.views;
         self.subscriptions.retain(|id, _| views.contains_key(id));
         let kept: HashSet<&String> = views.keys().filter_map(|id| tabs.get(id)).collect();
         self.hidden.retain(|t, _| kept.contains(t));
+        // Terminaux que ce client vient de créer (⌘T, scission) : vivants, rien à relire.
+        let fresh = self.doc.update(cx, |doc, _| std::mem::take(&mut doc.fresh));
         let mut created = Vec::new();
         if let Some(conn) = &conn {
             for id in &ids {
                 if !self.views.contains_key(id) {
                     let link = spawn_link(conn.clone(), id.clone(), cx);
                     self.add_view(id.clone(), link, window, cx);
-                    if self.released.remove(id) {
+                    if !fresh.contains(id) {
                         created.push(id.clone());
                     }
                 }
@@ -1234,9 +1221,9 @@ impl TabArea {
         }
     }
 
-    /// Vues lâchées puis recréées hors chargement (onglet stationné réaffiché, espace repris) : le
-    /// flux rattaché ne dit pas qu'un terminal est sorti en erreur pendant ce temps, la liste du
-    /// démon si. Jamais pour un terminal qui vient d'être créé (⌘T, scission).
+    /// Vues créées hors chargement (onglet stationné ou jamais montré, espace repris) : le flux
+    /// rattaché ne dit pas qu'un terminal est sorti en erreur, la liste du démon si. Jamais pour un
+    /// terminal que ce client vient de créer (⌘T, scission : `SpaceDoc::fresh`).
     fn exit_states(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         let Some(conn) = self.connection(cx) else {
             return;
@@ -3391,6 +3378,55 @@ mod tests {
             })
         });
         assert_eq!(tabs(&mut h).0, [a, b], "onglet gardé");
+    }
+
+    /// Relance de l'app : l'onglet B, restauré mais jamais montré (aucune vue), voit son shell sortir
+    /// avec 3 ; montré pour la première fois, son panneau a le bandeau de sortie.
+    #[gpui::test]
+    fn exit_error_in_never_shown_tab_shows_banner(cx: &mut TestAppContext) {
+        use nyris_runtime::tabs;
+
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (a, b) = block(cx, {
+            let conn = conn.clone();
+            async move {
+                let a = conn.terminal_create(Default::default()).await.unwrap();
+                let b = conn.terminal_create(Default::default()).await.unwrap();
+                let mut doc = tabs::add_tab(None, &a, None, None);
+                doc = tabs::add_tab(Some(doc), &b, None, None);
+                let first = doc.tabs[0].id.clone();
+                doc.activate(&first);
+                conn.layout_set(&tabs::to_json_doc(&doc), None)
+                    .await
+                    .unwrap();
+                (a, b)
+            }
+        });
+        let mut h = open(cx, daemon, conn);
+        wait(&mut h, "onglet A montré", |h| h.panes() == [a.clone()]);
+        let ws = h.ws();
+        assert!(
+            !ws.read_with(h.cx, |ws, _| ws.views.contains_key(&b)),
+            "B sans vue"
+        );
+        h.send(&b, b"exit 3\r");
+        wait(&mut h, "B sorti avec 3", |h| {
+            h.list()
+                .iter()
+                .any(|t| t.terminal_id == b && t.exited && t.exit_code == Some(3))
+        });
+        let tab_b = tabs::tab_id_for(&b);
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.activate(tab_b, w, cx));
+        wait(&mut h, "bandeau de sortie", |h| {
+            h.ws().read_with(h.cx, |ws, cx| {
+                ws.views
+                    .get(&b)
+                    .is_some_and(|v| v.read(cx).model.exited == Some(Some(3)))
+            })
+        });
     }
 }
 
@@ -6245,7 +6281,8 @@ mod parking_tests {
     }
 
     /// Banc (spec J4 §5.12) : fenêtre entière redessinée avec 1 puis 200 onglets (barre comprise,
-    /// rien en cache) ; budget de la barre 4 ms. Médianes sur 21 images.
+    /// rien en cache) ; budget de la barre 8 ms (erratum du contrôleur, J4a T12 : 4 ms dans la
+    /// spec). Médianes sur 21 images.
     /// `#[gpui::test]` met le texte en forme avec le `NoopTextSystem` de gpui (rien n'est mis en
     /// forme) : chiffres planchers ; la variante `_coretext` (macOS) passe par CoreText.
     #[gpui::test]
@@ -6285,7 +6322,7 @@ mod parking_tests {
         let all = median(&mut p, 200);
         let bar = all.saturating_sub(one);
         eprintln!(
-            "BANC 200 onglets : fenêtre {all:?}, 1 onglet {one:?}, barre ≈ {bar:?} (budget 4 ms)"
+            "BANC 200 onglets : fenêtre {all:?}, 1 onglet {one:?}, barre ≈ {bar:?} (budget 8 ms)"
         );
         // Pour l'estimation de la mémoire de l'app (rapport) : tailles en place, tas non compté.
         eprintln!(
@@ -6297,6 +6334,6 @@ mod parking_tests {
             std::mem::size_of::<v1::Row>(),
             std::mem::size_of::<v1::StyleRun>(),
         );
-        assert!(bar <= Duration::from_millis(4));
+        assert!(bar <= Duration::from_millis(8));
     }
 }
