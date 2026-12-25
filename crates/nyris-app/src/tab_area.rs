@@ -2093,13 +2093,15 @@ pub(crate) mod harness {
         daemon: Daemon,
         conn: Arc<Connection>,
     ) -> (Harness<'_>, Entity<Shell>) {
-        let paths = daemon.paths.clone();
+        let link = cx.update(|cx| crate::daemon_link::Link::install(daemon.paths.clone(), cx));
         let mut shell = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Shell::new(paths, window, cx));
+            let view = cx.new(|cx| Shell::new(crate::shell::WindowInit::first(), window, cx));
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
+        // La coquille ne se connecte plus : `windows::launch` le fait dans l'app.
+        link.update(cx, |l, cx| l.connect(true, cx));
         cx.simulate_resize(size(px(1200.), px(800.)));
         cx.update(|window, _| window.activate_window());
         let shell = shell.unwrap();
@@ -4194,6 +4196,9 @@ mod space_tests {
         h.cx.update(|window, _| window.remove_window());
         h.cx.run_until_parked();
         let Harness { daemon, conn, .. } = h;
+        // Relance : une liaison neuve, comme dans un nouveau processus (celle d'avant garde
+        // l'espace rendu à sa connexion).
+        cx.update(|cx| cx.remove_global::<crate::daemon_link::LinkHandle>());
         let (mut h, _) = open_shell(cx, daemon, conn);
         wait(&mut h, "W rouvert", |h| space(h) == w && h.panes() == panes);
         // Lancement dans un espace de projet : son premier panneau prend le focus resté libre.

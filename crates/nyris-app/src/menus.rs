@@ -36,7 +36,13 @@ impl Global for MainWindow {}
 
 /// Actions globales, puis menus (qui lisent les raccourcis déjà liés par `keymap::install_defaults`).
 pub fn init(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| {
+        // Avant `quit` : les fenêtres gardent leur enregistrement, seule la dernière écriture part.
+        if let Some(link) = crate::daemon_link::Link::global(cx) {
+            link.update(cx, |l, _| l.begin_quit());
+        }
+        cx.quit();
+    });
     cx.on_action(|_: &CloseWindow, cx| on_active_window(cx, |w| w.remove_window()));
     // ⌘W sans onglet visé (aucun, barre masquée, fenêtre sans onglets : réglages) : la fenêtre,
     // comme en J3 (`shell::tab_actions` laisse remonter l'action).

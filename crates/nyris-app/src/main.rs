@@ -28,17 +28,16 @@ mod terminal;
 #[cfg(test)]
 mod test_support;
 mod view_slot;
+mod windows;
 
 use std::process::ExitCode;
 
-use gpui::{App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use gpui_kit::component::TitleBar;
+use gpui::{App, QuitMode};
 use nyris_runtime::Paths;
 use nyris_ui::NyrisAssets;
 
 use crate::menus::{AppSettings, MainWindow};
 use crate::settings::{Loaded, Settings};
-use crate::shell::Shell;
 
 fn main() -> ExitCode {
     let paths = match Paths::resolve() {
@@ -83,7 +82,10 @@ fn main() -> ExitCode {
         }
     };
 
+    // Quitter est à Nyris (QuitMode::Default ferait quitter gpui à la dernière fenêtre fermée sous
+    // Linux et Windows, sans `begin_quit`) : fermer la dernière fenêtre complète quitte, ⌘Q aussi.
     gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
         .with_assets(NyrisAssets)
         .run(move |cx: &mut App| {
             gpui_tokio::init(cx);
@@ -119,6 +121,9 @@ fn main() -> ExitCode {
                     .try_global::<MainWindow>()
                     .is_some_and(|main| main.0.window_id() == closed);
                 if main_closed || cx.windows().is_empty() {
+                    if let Some(link) = daemon_link::Link::global(cx) {
+                        link.update(cx, |l, _| l.begin_quit());
+                    }
                     cx.quit();
                 }
             })
@@ -127,42 +132,21 @@ fn main() -> ExitCode {
             // leurs écritures retenues.
             daemon_link::Link::install(paths.clone(), cx);
 
-            let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(640.), px(400.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Nyris".into()),
-                    ..TitleBar::title_bar_options()
-                }),
-                ..TitleBar::window_options()
-            };
-            let window = gpui_kit::open_window(options, cx, move |window, cx| {
-                nyris_ui::follow_system_appearance(window, cx);
-                cx.set_global(MainWindow(window.window_handle()));
-                cx.new(|cx| Shell::new(paths, window, cx))
-            });
-            cx.spawn(async move |cx| match window.await {
-                Ok((window, _)) => cx.update(|cx| {
-                    if !keymap_errors.is_empty() {
-                        keymap::show_errors(&keymap_errors, window, cx);
-                    }
-                    if !watching {
-                        keymap::show_watch_off(window, cx);
-                    }
-                    // Réglages hors bornes ou invalides : ramenés ou ignorés, l'utilisateur le sait.
-                    let settings = cx.global::<AppSettings>().settings.clone();
-                    settings::show_warnings(&settings, cx);
-                    // Fichiers de thème ignorés, thème choisi inconnu.
-                    terminal::theme::report(cx);
-                }),
-                Err(e) => {
-                    tracing::error!("ouverture de la fenêtre : {e:#}");
-                    cx.update(|cx| cx.quit());
+            // Une connexion, `ui.windows` lu (300 ms au plus), puis la fenêtre ; ce qui suit sa
+            // première ouverture.
+            windows::launch(cx, move |window, cx| {
+                if !keymap_errors.is_empty() {
+                    keymap::show_errors(&keymap_errors, window, cx);
                 }
-            })
-            .detach();
-            cx.activate(true);
+                if !watching {
+                    keymap::show_watch_off(window, cx);
+                }
+                // Réglages hors bornes ou invalides : ramenés ou ignorés, l'utilisateur le sait.
+                let settings = cx.global::<AppSettings>().settings.clone();
+                settings::show_warnings(&settings, cx);
+                // Fichiers de thème ignorés, thème choisi inconnu.
+                terminal::theme::report(cx);
+            });
         });
     ExitCode::SUCCESS
 }

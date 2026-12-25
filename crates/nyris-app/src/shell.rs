@@ -13,7 +13,6 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _, h_flex, v_flex};
-use nyris_runtime::Paths;
 use nyris_runtime::client::{ClientError, Connection};
 use nyris_runtime::layout::{self, Axis};
 
@@ -59,6 +58,7 @@ use crate::tab_area::{Emptied, SpaceGone, TabArea};
 use crate::tab_bar::OpenMenu as OpenTabMenu;
 use crate::tab_switcher::{self, RecentTabBack, TabSwitcher};
 use crate::terminal::view::offline_hint;
+use crate::windows::doc::WinKind;
 
 /// Hauteur de la barre d'état à 100 % (le terminal flottant ne la couvre jamais) ; peinte au zoom
 /// de l'interface (`nyris_ui::zoom::scaled`).
@@ -93,8 +93,45 @@ struct Hints {
     new_terminal: Option<String>,
 }
 
+/// Espace qu'une fenêtre montre à son premier branchement.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum StartSpace {
+    /// Celui que rend le démon (J3).
+    LastActive,
+    /// Aucun (J4c T2 : nouvelle fenêtre).
+    #[allow(dead_code)] // J4c T2 (état vide).
+    Empty,
+    /// Celui-ci (`""` : hors projet), fenêtre restaurée.
+    Space(String),
+}
+
+/// Ce qu'une fenêtre reçoit à son ouverture.
+pub(crate) struct WindowInit {
+    /// Identifiant de son enregistrement dans `ui.windows`.
+    pub id: String,
+    pub kind: WinKind,
+    pub space: StartSpace,
+}
+
+#[cfg(test)]
+impl WindowInit {
+    /// La première fenêtre d'un test, sur l'espace que rend le démon.
+    pub(crate) fn first() -> Self {
+        WindowInit {
+            id: "w-test".into(),
+            kind: WinKind::Full,
+            space: StartSpace::LastActive,
+        }
+    }
+}
+
 pub struct Shell {
-    paths: Paths,
+    /// Identifiant de la fenêtre dans `ui.windows`.
+    pub(crate) window_id: String,
+    #[allow(dead_code)] // J4c T4 (fenêtres d'onglets).
+    kind: WinKind,
+    /// Espace du premier branchement, pris par lui.
+    start: Option<StartSpace>,
     /// Liaison au démon de l'app : connexion, état, projets, documents des espaces.
     link: Entity<Link>,
     /// Racine (contexte `Workspace`), qui porte les actions de la fenêtre.
@@ -157,22 +194,30 @@ const FOCUS_LOST: Duration = Duration::from_millis(300);
 const A11Y_PROBE_EVERY: Duration = Duration::from_secs(2);
 
 impl Shell {
-    pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut shell = Self::build(paths, window, cx);
-        shell.launch(cx);
+    /// `build` puis `launch`. L'ouverture des fenêtres de l'app suit sa fenêtre entre les deux
+    /// (`windows::open_window`).
+    #[cfg(test)]
+    pub fn new(init: WindowInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut shell = Self::build(&init, window, cx);
+        shell.launch(window, cx);
         shell
     }
 
-    /// Lancement : connexion au démon ; le premier panneau prendra le focus s'il est encore libre.
-    fn launch(&mut self, cx: &mut Context<Self>) {
+    /// Lancement : le premier panneau prendra le focus s'il est encore libre. La liaison déjà prête
+    /// (son `Connected` passé) : la fenêtre se branche tout de suite ; sinon à l'événement. Jamais
+    /// de connexion ici : `windows::launch` la fait, une fois.
+    pub(crate) fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.launch_focus = true;
-        self.link.update(cx, |link, cx| link.connect(true, cx));
+        if self.link.read(cx).ready() {
+            self.connected(true, window, cx);
+        }
     }
 
     /// La coquille sans connexion au démon (les tests s'arrêtent là). Focus sur la racine : aucune
-    /// région n'a d'anneau tant que F6 n'en a pas choisi une.
-    fn build(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let link = Link::install(paths.clone(), cx);
+    /// région n'a d'anneau tant que F6 n'en a pas choisi une. La liaison de l'app doit exister
+    /// (`main.rs` l'installe avant toute fenêtre).
+    pub(crate) fn build(init: &WindowInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let link = Link::global(cx).expect("liaison installée avant la fenêtre");
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         // Les indications de raccourcis se lisent dans l'arbre de la dernière image, vide à la
@@ -180,9 +225,16 @@ impl Shell {
         let this = cx.entity_id();
         window.on_next_frame(move |_, cx| cx.notify(this));
         // Son premier panneau ne prend pas le focus lui-même : `watch` le lui donne s'il est libre.
+        // Liaison prête : le branchement, tout de suite, monte et lit l'espace de départ ; `main`
+        // n'est lue que si c'est lui.
+        let ready = link.read(cx).ready();
         let (main, floating, projects) = link.update(cx, |link, cx| {
             (
-                link.doc(layout::MAIN, "", false, cx),
+                if ready {
+                    link.doc_entry(layout::MAIN, "", false, cx)
+                } else {
+                    link.doc(layout::MAIN, "", false, cx)
+                },
                 link.doc(layout::FLOATING, "", false, cx),
                 link.projects.clone(),
             )
@@ -263,7 +315,9 @@ impl Shell {
         let watch = Self::watch(&workspace, window, cx);
         let observe_main = cx.observe(&workspace, |shell, _, cx| shell.schedule_parking(cx));
         Self {
-            paths,
+            window_id: init.id.clone(),
+            kind: init.kind,
+            start: Some(init.space.clone()),
             link,
             focus_handle,
             regions,
@@ -440,7 +494,32 @@ impl Shell {
             self.tell_daemon(conn, id, cx);
         }
         self.projects.update(cx, |m, cx| m.set_active(id, cx));
+        self.record_space(id, cx);
         true
+    }
+
+    /// `ui.windows` note l'espace de la fenêtre.
+    fn record_space(&self, id: &str, cx: &mut Context<Self>) {
+        let window = self.window_id.clone();
+        self.link.update(cx, |link, cx| {
+            link.update_record(&window, cx, |r| r.space = Some(id.to_owned()))
+        });
+    }
+
+    /// Document `ui.windows` arrivé après l'ouverture : la fenêtre par défaut devient l'enregistrement
+    /// `id` et monte son espace (`None` : aucun, rien à monter).
+    pub(crate) fn adopt(
+        &mut self,
+        id: String,
+        space: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.window_id = id;
+        match space {
+            Some(space) => self.activate_workspace(&space, false, window, cx),
+            None => self.record_space(&self.current_space(cx), cx),
+        }
     }
 
     /// Monte l'espace `id` à la place de l'affiché, dont les onglets deviennent cachés (leurs vues
@@ -893,7 +972,7 @@ impl Shell {
     fn import_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.weak_entity();
         crate::terminal::import::preview::open(
-            self.paths.terminal_themes_dir(),
+            self.link.read(cx).paths().terminal_themes_dir(),
             move |window, cx| {
                 shell
                     .update(cx, |shell, cx| shell.reload_settings(window, cx))
@@ -957,6 +1036,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let first = !std::mem::replace(&mut self.attached, true);
+        // Premier branchement : l'espace de départ de la fenêtre (restaurée : le sien).
+        let wanted = match self.start.take() {
+            Some(StartSpace::Space(id)) => Some(id),
+            Some(StartSpace::Empty) => Some(String::new()),
+            Some(StartSpace::LastActive) | None => offered.clone().ok().flatten(),
+        };
         let current = self.current_space(cx);
         // Démon sans projets (rétrogradé) : l'instantané gardé ne compte plus, il refuserait les
         // dispositions `ws:` ; retour à `main`, comme en J2.
@@ -966,12 +1051,7 @@ impl Shell {
             .snapshot()
             .filter(|_| model::supported(&conn));
         let exists = |id: &str| snapshot.is_some_and(|s| s.workspaces.iter().any(|w| w.id == id));
-        let space = space_on_connect(
-            first,
-            &current,
-            offered.as_ref().ok().and_then(Option::as_deref),
-            exists,
-        );
+        let space = space_on_connect(first, &current, wanted.as_deref(), exists);
         // Premier branchement : c'est le lancement, dont le premier panneau prend le focus par
         // `watch`, s'il est encore libre.
         let focus = focus && !first;
@@ -986,6 +1066,7 @@ impl Shell {
             self.tell_daemon(conn, &space, cx);
         }
         self.projects.update(cx, |m, cx| m.set_active(&space, cx));
+        self.record_space(&space, cx);
     }
 }
 
@@ -1408,6 +1489,8 @@ pub(crate) mod tests {
     use nyris_protocol::v1;
     use nyris_protocol::v1::{request::Method, response};
 
+    use nyris_runtime::Paths;
+
     use super::*;
     use crate::commands::commands;
     use crate::keymap::{app_key, install_defaults, load_keymap};
@@ -1443,15 +1526,56 @@ pub(crate) mod tests {
             if cx.has_global::<crate::daemon_link::LinkHandle>() {
                 cx.remove_global::<crate::daemon_link::LinkHandle>();
             }
+            Link::install(paths, cx);
         });
         let mut shell = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Shell::build(paths, window, cx));
+            let view = cx.new(|cx| Shell::build(&WindowInit::first(), window, cx));
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
         frame(cx);
         (shell.unwrap(), cx)
+    }
+
+    /// Liaison déjà prête (son `Connected` passé), puis une coquille sur l'espace `lab` : montré
+    /// tout de suite, sans nouvel événement de la liaison ; `main` jamais lue.
+    #[gpui::test]
+    fn shell_built_after_ready_attaches_at_once(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::{Fake, barrier, until};
+        let fake = Fake::new(cx, &[], Vec::new());
+        crate::windows::tests::app(cx, fake.paths());
+        let link = fake.link(cx);
+        link.update(cx, |l, cx| {
+            for load in l.connected(fake.conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        until(cx, "prête", |cx| link.read_with(cx, |l, _| l.ready()));
+        let events = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&link, move |_, _, _| seen.set(seen.get() + 1))
+                .detach()
+        });
+        let mut shell = None;
+        cx.add_window(|window, cx| {
+            let init = WindowInit {
+                id: "w-a".into(),
+                kind: WinKind::Full,
+                space: StartSpace::Space("lab".into()),
+            };
+            let view = cx.new(|cx| Shell::new(init, window, cx));
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.unwrap();
+        assert_eq!(shell.read_with(cx, |s, cx| s.current_space(cx)), "lab");
+        cx.run_until_parked();
+        barrier(cx, &fake.conn);
+        assert_eq!(events.get(), 0, "aucun événement de la liaison");
+        assert_eq!(fake.asked("LayoutGet:main"), 0, "main jamais lue");
+        assert_eq!(fake.asked("LayoutGet:ws:lab"), 1);
     }
 
     pub(crate) fn frame(cx: &mut VisualTestContext) {
@@ -4520,13 +4644,14 @@ mod daemon_tests {
         let daemon = cx
             .update(|cx| Tokio::handle(cx))
             .block_on(Daemon::start())?;
-        let paths = daemon.paths.clone();
+        let link = cx.update(|cx| Link::install(daemon.paths.clone(), cx));
         let mut shell = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Shell::new(paths, window, cx));
+            let view = cx.new(|cx| Shell::new(WindowInit::first(), window, cx));
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
+        link.update(cx, |l, cx| l.connect(true, cx));
         Some((daemon, shell.unwrap(), cx))
     }
 
@@ -4691,10 +4816,15 @@ mod daemon_tests {
         let Some((daemon, conn)) = init(cx) else {
             return;
         };
-        let paths = daemon.paths.clone();
+        let link = cx.update(|cx| {
+            if cx.has_global::<crate::daemon_link::LinkHandle>() {
+                cx.remove_global::<crate::daemon_link::LinkHandle>();
+            }
+            Link::install(daemon.paths.clone(), cx)
+        });
         let mut shell = None;
         let (_, vcx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Shell::build(paths, window, cx));
+            let view = cx.new(|cx| Shell::build(&WindowInit::first(), window, cx));
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -4719,7 +4849,8 @@ mod daemon_tests {
             }
         });
         frame(h.cx);
-        h.cx.update(|_, cx| shell.update(cx, |s, cx| s.launch(cx)));
+        h.cx.update(|window, cx| shell.update(cx, |s, cx| s.launch(window, cx)));
+        link.update(h.cx, |l, cx| l.connect(true, cx));
         wait_for(&mut h, "premier panneau", |h| h.panes().len() == 1);
         let first = h.panes()[0].clone();
         // Quelques images de plus : un focus en retard aurait le temps d'arriver.
