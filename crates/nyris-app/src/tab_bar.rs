@@ -13,10 +13,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Hsla, InteractiveElement,
-    IntoElement, KeyContext, KeyDownEvent, MouseButton, ParentElement, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled, Subscription, TextRun,
-    Window, actions, anchored, deferred, div, prelude::*, px, rems,
+    Anchor, AnyElement, App, ClipboardItem, Context, DragMoveEvent, Entity, FocusHandle, Hsla,
+    InteractiveElement, IntoElement, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    StyleRefinement, Styled, Subscription, TextRun, Window, actions, anchored, deferred, div,
+    prelude::*, px, rems,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -27,9 +28,11 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, ThemeStyled as _, h_flex, v_flex};
 use nyris_protocol::v1;
 use nyris_runtime::layout::Axis;
+use nyris_runtime::tabs::Side;
 
 use crate::commands::{NewTerminal, OpenQuickCommands};
-use crate::tab_area::TabArea;
+use crate::tab_area::{TabArea, zoomed_leaf};
+use crate::tab_drag::{DraggedPane, DraggedTab, Preview, started};
 use crate::terminal::close_guard;
 use crate::terminal::model::sanitize_title;
 
@@ -114,18 +117,29 @@ impl BarState {
     }
 }
 
-/// Menu de l'onglet `tab` : ses entrées, un focus par entrée, et le focus d'avant, rendu à la
-/// fermeture.
+/// Menu de l'onglet `tab` : son niveau, ses entrées, un focus par entrée, et le focus d'avant,
+/// rendu à la fermeture.
 pub(crate) struct Menu {
     tab: String,
+    level: MenuLevel,
     items: Vec<Item>,
     focus: Vec<FocusHandle>,
     back: Option<FocusHandle>,
 }
 
-/// Entrées du menu d'un onglet (J4a seulement : les déplacements vers un split ou une fenêtre
-/// arrivent avec leur plan).
-#[derive(Clone, Copy, PartialEq)]
+/// Niveau du menu d'un onglet. Le menu maison n'a pas de sous-menu : un niveau en remplace le
+/// contenu ; ← ou Échap remonte d'un niveau.
+#[derive(Clone, PartialEq)]
+pub(crate) enum MenuLevel {
+    Root,
+    /// « Déplacer vers un split › » : les autres onglets, par leur titre.
+    Tabs,
+    /// Les côtés de l'onglet choisi.
+    Sides(String),
+}
+
+/// Entrées du menu d'un onglet (le déplacement vers une fenêtre arrive avec son plan).
+#[derive(Clone, PartialEq)]
 enum Item {
     Rename,
     /// Vrai : l'onglet est épinglé (« Désépingler »).
@@ -136,30 +150,43 @@ enum Item {
     CloseRight,
     SplitRight,
     SplitDown,
+    /// « Déplacer vers un split › » : niveau `Tabs`.
+    MoveToSplit,
+    /// Onglet visé (niveau `Tabs`) : son identifiant, son titre.
+    ToTab(String, String),
+    /// Côté de l'onglet visé (niveau `Sides`).
+    Side(Side),
     CopyId,
 }
 
 impl Item {
-    fn label(self) -> &'static str {
+    fn label(&self) -> &str {
         match self {
             Item::Rename => "Renommer",
             Item::Pin(false) => "Épingler",
             Item::Pin(true) => "Désépingler",
             Item::Color(None) => "Aucune",
-            Item::Color(Some(name)) => COLORS.iter().find(|c| c.0 == name).map_or(name, |c| c.1),
+            Item::Color(Some(name)) => COLORS.iter().find(|c| c.0 == *name).map_or(name, |c| c.1),
             Item::Close => "Fermer",
             Item::CloseOthers => "Fermer les autres",
             Item::CloseRight => "Fermer à droite",
             Item::SplitRight => "Scinder à droite",
             Item::SplitDown => "Scinder en bas",
+            Item::MoveToSplit => "Déplacer vers un split ›",
+            Item::ToTab(_, title) => title,
+            Item::Side(Side::Right) => "À droite",
+            Item::Side(Side::Bottom) => "En bas",
+            Item::Side(Side::Left) => "À gauche",
+            Item::Side(Side::Top) => "En haut",
             Item::CopyId => "Copier l'identifiant",
         }
     }
 
-    /// Sélecteur des tests : `tab-color-green`, `tab-menu-Renommer`…
-    fn selector(self) -> String {
+    /// Sélecteur des tests : `tab-color-green`, `tab-split-<onglet>`, `tab-menu-Renommer`…
+    fn selector(&self) -> String {
         match self {
             Item::Color(c) => format!("tab-color-{}", c.unwrap_or("none")),
+            Item::ToTab(tab, _) => format!("tab-split-{tab}"),
             other => format!("tab-menu-{}", other.label()),
         }
     }
@@ -187,8 +214,8 @@ pub(crate) fn tab_widths(natural: &[f32], available: f32, zoom: f32) -> Vec<f32>
 }
 
 /// Libellé lu de l'onglet : « Serveur, épinglé, non lu, 2 panneaux, dossier /code/api, commande en
-/// cours » (le nombre de panneaux à partir de deux). Tout ce que montre sa carte y est aussi (spec
-/// §5.14).
+/// cours, panneau agrandi » (le nombre de panneaux à partir de deux). Tout ce que montre sa carte y
+/// est aussi (spec §5.14).
 fn bar_label(t: &Shown) -> String {
     let mut label = t.title.clone();
     if t.pinned {
@@ -206,30 +233,10 @@ fn bar_label(t: &Shown) -> String {
     if t.busy {
         label.push_str(", commande en cours");
     }
-    label
-}
-
-/// Onglet glissé dans la barre ; son aperçu suit la souris.
-#[derive(Clone)]
-pub(crate) struct Dragged {
-    id: String,
-    ix: usize,
-    title: SharedString,
-}
-
-impl Render for Dragged {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py_1()
-            .text_sm()
-            .rounded_md()
-            .bg(cx.theme().tab_active)
-            .text_color(cx.theme().tab_active_foreground)
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(self.title.clone())
+    if t.zoomed {
+        label.push_str(", panneau agrandi");
     }
+    label
 }
 
 impl TabArea {
@@ -242,44 +249,162 @@ impl TabArea {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let doc = self.doc.read(cx).doc.as_ref();
+        let color = doc.and_then(|d| d.tab(&tab)).and_then(|t| t.color);
+        self.show_menu(
+            tab,
+            MenuLevel::Root,
+            |items| match colors {
+                true => items.iter().position(|i| *i == Item::Color(color)),
+                false => None,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// « Déplacer l'onglet vers un split… » : menu de `tab` au niveau des autres onglets ; rien
+    /// sous deux onglets.
+    pub(crate) fn open_split_menu(
+        &mut self,
+        tab: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_menu(tab, MenuLevel::Tabs, |_| None, window, cx);
+    }
+
+    /// Entrées du niveau `level` du menu de `tab` ; `None` s'il n'existe plus.
+    fn menu_items(&self, tab: &str, level: &MenuLevel, cx: &App) -> Option<Vec<Item>> {
         let doc = self.doc.read(cx);
-        let Some(d) = doc.doc.as_ref() else {
-            return;
-        };
-        let Some(at) = d.tabs.iter().position(|t| t.id == tab) else {
-            return;
-        };
-        let this = &d.tabs[at];
-        let mut items = vec![Item::Rename, Item::Pin(this.pinned), Item::Color(None)];
-        items.extend(COLORS.iter().map(|c| Item::Color(Some(c.0))));
-        items.push(Item::Close);
-        if d.tabs.iter().any(|t| t.id != tab && !t.pinned) {
-            items.push(Item::CloseOthers);
-        }
-        if d.tabs[at + 1..].iter().any(|t| !t.pinned) {
-            items.push(Item::CloseRight);
-        }
-        items.extend([Item::SplitRight, Item::SplitDown, Item::CopyId]);
-        let first = if colors {
-            items
+        let d = doc.doc.as_ref()?;
+        let at = d.tabs.iter().position(|t| t.id == tab)?;
+        let items = match level {
+            MenuLevel::Root => {
+                let this = &d.tabs[at];
+                let mut items = vec![Item::Rename, Item::Pin(this.pinned), Item::Color(None)];
+                items.extend(COLORS.iter().map(|c| Item::Color(Some(c.0))));
+                items.push(Item::Close);
+                if d.tabs.iter().any(|t| t.id != tab && !t.pinned) {
+                    items.push(Item::CloseOthers);
+                }
+                if d.tabs[at + 1..].iter().any(|t| !t.pinned) {
+                    items.push(Item::CloseRight);
+                }
+                items.extend([Item::SplitRight, Item::SplitDown]);
+                if d.tabs.len() > 1 {
+                    items.push(Item::MoveToSplit);
+                }
+                items.push(Item::CopyId);
+                items
+            }
+            MenuLevel::Tabs => d
+                .tabs
                 .iter()
-                .position(|i| *i == Item::Color(this.color))
-                .unwrap_or(0)
-        } else {
-            0
+                .zip(doc.tab_titles())
+                .filter(|(t, _)| t.id != tab)
+                .map(|(t, title)| Item::ToTab(t.id.clone(), title))
+                .collect(),
+            MenuLevel::Sides(_) => [Side::Right, Side::Bottom, Side::Left, Side::Top]
+                .map(Item::Side)
+                .into(),
         };
+        Some(items)
+    }
+
+    /// Menu de `tab` montré au niveau `level` (ouvert, ou son contenu remplacé : le focus d'avant
+    /// est gardé) ; focus sur l'entrée que `first` choisit, sinon la première. Niveau vide : rien.
+    fn show_menu(
+        &mut self,
+        tab: String,
+        level: MenuLevel,
+        first: impl FnOnce(&[Item]) -> Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(items) = self.menu_items(&tab, &level, cx).filter(|i| !i.is_empty()) else {
+            return;
+        };
+        let first = first(&items).unwrap_or(0);
         self.bar.renaming = None;
         self.bar.rename_events = None;
         let focus: Vec<FocusHandle> = items.iter().map(|_| cx.focus_handle()).collect();
-        let back = window.focused(cx);
+        let back = match self.bar.menu.take() {
+            Some(menu) => menu.back,
+            None => window.focused(cx),
+        };
         window.focus(&focus[first], cx);
         self.bar.menu = Some(Menu {
             tab,
+            level,
             items,
             focus,
             back,
         });
         cx.notify();
+    }
+
+    /// ← ou Échap : le niveau d'avant, l'entrée qui y a mené focalisée ; à la racine, Échap ferme.
+    fn menu_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = &self.bar.menu else {
+            return;
+        };
+        let (tab, level) = (menu.tab.clone(), menu.level.clone());
+        match level {
+            MenuLevel::Root => self.close_menu(window, cx),
+            MenuLevel::Tabs => self.show_menu(
+                tab,
+                MenuLevel::Root,
+                |items| items.iter().position(|i| *i == Item::MoveToSplit),
+                window,
+                cx,
+            ),
+            MenuLevel::Sides(into) => self.show_menu(
+                tab,
+                MenuLevel::Tabs,
+                |items| {
+                    items
+                        .iter()
+                        .position(|i| matches!(i, Item::ToTab(t, _) if *t == into))
+                },
+                window,
+                cx,
+            ),
+        }
+    }
+
+    /// Onglet `from` fondu au côté `side` de la feuille active de `into` (menu) : une écriture,
+    /// `into` montré, son panneau actif focalisé.
+    fn merge_from_menu(
+        &mut self,
+        from: String,
+        into: String,
+        side: Side,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .doc
+            .read(cx)
+            .doc
+            .as_ref()
+            .and_then(|d| d.tab(&into))
+            .and_then(|t| {
+                t.tree
+                    .active_leaf()
+                    .or_else(|| t.tree.leaf_ids().first().copied())
+            })
+            .map(str::to_owned);
+        let Some(target) = target else {
+            return;
+        };
+        if self
+            .doc
+            .update(cx, |doc, cx| doc.merge_tab(&from, &into, &target, side, cx))
+        {
+            self.sync(window, cx);
+            self.focus_active(window, cx);
+        }
     }
 
     /// Carte de l'onglet `tab` ouverte : il est sondé (`probe_tabs`).
@@ -375,16 +500,24 @@ impl TabArea {
         cx.notify();
     }
 
-    /// Entrée `i` du menu, sur son onglet.
+    /// Entrée `i` du menu, sur son onglet ; « Déplacer vers un split › » et un onglet visé ouvrent
+    /// le niveau suivant.
     fn run_item(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((tab, item)) = self
+        let Some((tab, level, item)) = self
             .bar
             .menu
             .as_ref()
-            .and_then(|m| Some((m.tab.clone(), *m.items.get(i)?)))
+            .and_then(|m| Some((m.tab.clone(), m.level.clone(), m.items.get(i)?.clone())))
         else {
             return;
         };
+        match item {
+            Item::MoveToSplit => return self.show_menu(tab, MenuLevel::Tabs, |_| None, window, cx),
+            Item::ToTab(into, _) => {
+                return self.show_menu(tab, MenuLevel::Sides(into), |_| None, window, cx);
+            }
+            _ => {}
+        }
         self.close_menu(window, cx);
         match item {
             Item::Rename => self.rename_tab(tab, window, cx),
@@ -402,23 +535,35 @@ impl TabArea {
                 };
                 self.new_terminal(axis, cx);
             }
+            Item::Side(side) => {
+                if let MenuLevel::Sides(into) = level {
+                    self.merge_from_menu(tab, into, side, window, cx);
+                }
+            }
+            Item::MoveToSplit | Item::ToTab(..) => {}
             Item::CopyId => cx.write_to_clipboard(ClipboardItem::new_string(tab)),
         }
     }
 
     /// Clavier du menu : ↑/↓, ←/→ et Tab passent d'une entrée à l'autre (en boucle), Début/Fin aux
-    /// bouts, Entrée ou Espace lance l'entrée focalisée, Échap ferme.
+    /// bouts, Entrée ou Espace lance l'entrée focalisée, Échap ferme. Sous la racine, ← et Échap
+    /// remontent d'un niveau.
     fn menu_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = &self.bar.menu else {
             return;
         };
         let len = menu.focus.len();
         let at = menu.focus.iter().position(|f| f.is_focused(window));
+        let nested = menu.level != MenuLevel::Root;
         let shift = e.keystroke.modifiers.shift;
         let to = match (e.keystroke.key.as_str(), at) {
             ("escape", _) => {
                 cx.stop_propagation();
-                return self.close_menu(window, cx);
+                return self.menu_up(window, cx);
+            }
+            ("left", _) if nested => {
+                cx.stop_propagation();
+                return self.menu_up(window, cx);
             }
             ("enter" | "space", Some(i)) => {
                 cx.stop_propagation();
@@ -448,6 +593,8 @@ struct Shown {
     folder: Option<String>,
     /// La dernière sonde y a trouvé une commande en cours.
     busy: bool,
+    /// Un panneau y est agrandi (et montré seul).
+    zoomed: bool,
     /// Titre coupé : la carte au survol le montre en entier.
     truncated: bool,
 }
@@ -524,7 +671,7 @@ pub(crate) fn render_bar(
             pinned: t.pinned,
             unread: t.unread,
             color: t.color,
-            panes: t.tree.panes().len(),
+            panes: t.tree.leaf_ids().len(),
             folder: t
                 .tree
                 .active()
@@ -532,6 +679,7 @@ pub(crate) fn render_bar(
                 .map(|i| sanitize_title(&i.cwd))
                 .filter(|c| !c.is_empty()),
             busy: area.bar.busy.contains(&t.id),
+            zoomed: zoomed_leaf(t).is_some(),
             truncated: false,
         })
         .collect();
@@ -602,6 +750,7 @@ pub(crate) fn render_bar(
         );
     div()
         .id("tab-bar-region")
+        .debug_selector(|| "tab-bar-region".into())
         .key_context("TabBar")
         .when_some(area.region.as_ref(), |d, region| d.track_focus(region))
         .relative()
@@ -698,11 +847,14 @@ fn tab(
     };
     let (menu_id, middle_id) = (t.id.clone(), t.id.clone());
     let pinned = t.pinned;
-    let dragged = Dragged {
-        id: t.id.clone(),
-        ix,
-        title: t.title.clone().into(),
-    };
+    // Dernier appui : origine du glisser, et son rang place le trait de dépôt des autres. Lu au
+    // glisser, pas au rendu : il peut partir avant l'image qui suit l'appui.
+    let pressed = area.drag.pressed.clone();
+    let dragged = DraggedTab { tab: t.id.clone() };
+    let (line, pane_line) = (pressed.clone(), pressed.clone());
+    let doc = area.doc.clone();
+    let title: SharedString = t.title.clone().into();
+    let (press_id, hover_tab, hover_pane) = (t.id.clone(), t.id.clone(), t.id.clone());
     Tab::new()
         .aria_label(bar_label(&t))
         .key_context(context)
@@ -742,18 +894,64 @@ fn tab(
                 }
             }),
         )
-        .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-        .drag_over::<Dragged>(move |style, dragged, _, _| {
+        // Capture : le `Tab` de gpui-base arrête l'appui gauche à la remontée.
+        .capture_any_mouse_down(cx.listener(move |area, e: &MouseDownEvent, _, cx| {
+            if e.button == MouseButton::Left {
+                area.press_tab(press_id.clone(), ix, e.position, cx);
+            }
+        }))
+        .on_drag(dragged, move |_, _, _, cx| {
+            let (title, pressed) = (title.clone(), pressed.clone());
+            cx.new(|_| Preview { title, pressed })
+        })
+        .drag_over::<DraggedTab>(move |style, _, window, _| {
+            let (from, origin) = line.get();
+            if !started(origin, window.mouse_position()) {
+                return style;
+            }
             // Trait de dépôt ambre, du côté où l'onglet glissé se placera.
-            if dragged.ix < ix {
+            if from < ix {
                 style.border_r_2().border_color(ring)
             } else {
                 style.border_l_2().border_color(ring)
             }
         })
-        .on_drop(cx.listener(move |area, dragged: &Dragged, _, cx| {
-            area.move_tab_to(&dragged.id, ix, cx);
+        .on_drop(cx.listener(move |area, dragged: &DraggedTab, window, cx| {
+            if started(area.press_origin(), window.mouse_position()) {
+                area.move_tab_to(&dragged.tab, ix, cx);
+            }
         }))
+        // Panneau lâché sur un onglet : un onglet neuf avant lui (trait ambre à sa gauche). Un
+        // panneau d'un autre document (le flottant) n'y vise rien.
+        .drag_over::<DraggedPane>(move |style, dragged, window, cx| {
+            let ours = dragged.in_doc(doc.read(cx));
+            match ours && started(pane_line.get().1, window.mouse_position()) {
+                true => style.border_l_2().border_color(ring),
+                false => style,
+            }
+        })
+        .on_drop(cx.listener(move |area, dragged: &DraggedPane, window, cx| {
+            area.drop_pane_on_bar(dragged, ix, window, cx);
+        }))
+        // Survolé pendant un glisser d'onglet (pas le sien) ou de panneau : montré après
+        // `HOVER_ACTIVATE`.
+        .on_drag_move(
+            cx.listener(move |area, e: &DragMoveEvent<DraggedTab>, window, cx| {
+                let d = e.drag(cx);
+                let over = d.tab != hover_tab
+                    && started(area.press_origin(), e.event.position)
+                    && e.bounds.contains(&e.event.position);
+                area.hover_tab(&hover_tab, over, window, cx);
+            }),
+        )
+        .on_drag_move(
+            cx.listener(move |area, e: &DragMoveEvent<DraggedPane>, window, cx| {
+                let over = e.drag(cx).in_doc(area.doc.read(cx))
+                    && started(area.press_origin(), e.event.position)
+                    && e.bounds.contains(&e.event.position);
+                area.hover_tab(&hover_pane, over, window, cx);
+            }),
+        )
 }
 
 /// Titre `text` de l'onglet `t` dans sa carte au survol (`TAB_CARD_DELAY`) : titre entier, dossier,
@@ -816,11 +1014,11 @@ fn menu_el(area: &TabArea, cx: &mut Context<TabArea>) -> Option<AnyElement> {
         .iter()
         .position(|t| t.id == menu.tab)?;
     let at = area.bar.scroll.bounds_for_item(ix)?;
-    let button = |i: usize, item: Item, focus: &FocusHandle, cx: &mut Context<TabArea>| {
+    let button = |i: usize, item: &Item, focus: &FocusHandle, cx: &mut Context<TabArea>| {
         let selector = item.selector();
         Button::new(SharedString::from(selector.clone()))
             .debug_selector(move || selector)
-            .accessibility_label(item.label())
+            .accessibility_label(item.label().to_owned())
             .ghost()
             .xsmall()
             .track_focus(focus)
@@ -843,8 +1041,8 @@ fn menu_el(area: &TabArea, cx: &mut Context<TabArea>) -> Option<AnyElement> {
     for (i, (item, focus)) in menu.items.iter().zip(&menu.focus).enumerate() {
         let Item::Color(name) = *item else {
             body = body.child(
-                button(i, *item, focus, cx)
-                    .label(item.label())
+                button(i, item, focus, cx)
+                    .label(item.label().to_owned())
                     .w_full()
                     .justify_start(),
             );
@@ -855,7 +1053,7 @@ fn menu_el(area: &TabArea, cx: &mut Context<TabArea>) -> Option<AnyElement> {
             Some(color) => swatch.bg(color),
             None => swatch.border_1().border_color(cx.theme().muted_foreground),
         };
-        swatches.push(button(i, *item, focus, cx).child(swatch));
+        swatches.push(button(i, item, focus, cx).child(swatch));
         // Dernière pastille : la rangée « Couleur » entière.
         if name == Some(COLORS[COLORS.len() - 1].0) {
             body = body
@@ -927,6 +1125,8 @@ mod tests {
             panes: if pinned { 2 } else { 1 },
             folder: folder.map(str::to_owned),
             busy,
+            // Agrandi avec la commande en cours : dit en dernier.
+            zoomed: busy,
             truncated: false,
         };
         assert_eq!(
@@ -936,7 +1136,7 @@ mod tests {
         assert_eq!(bar_label(&shown(false, None, false)), "Serveur");
         assert_eq!(
             bar_label(&shown(false, Some("/code/api"), true)),
-            "Serveur, dossier /code/api, commande en cours"
+            "Serveur, dossier /code/api, commande en cours, panneau agrandi"
         );
     }
 
@@ -960,5 +1160,137 @@ mod tests {
             nyris_runtime::tabs::TAB_COLORS,
             "mêmes noms, même ordre"
         );
+    }
+
+    /// Les neuf tons sur l'onglet actif et sur l'onglet survolé (fond translucide composé sur
+    /// `background`), 3:1 au moins, thèmes clair et sombre.
+    #[test]
+    fn tab_colors_contrast_on_states() {
+        use nyris_ui::contrast::{blend, parse_hex, parse_hex_alpha, ratio};
+        let set: serde_json::Value = serde_json::from_str(nyris_ui::ATELIER_THEMES).unwrap();
+        for theme in set["themes"].as_array().unwrap() {
+            let dark = theme["mode"] == "dark";
+            let color = |key: &str| theme["colors"][key].as_str().unwrap();
+            let base = parse_hex(color("background")).unwrap();
+            for state in ["tab.active.background", "list.hover.background"] {
+                let bg = blend(parse_hex_alpha(color(state)).unwrap(), base);
+                for (name, _, on_dark, on_light) in COLORS {
+                    let tone = parse_hex(if dark { on_dark } else { on_light }).unwrap();
+                    let r = ratio(tone, bg);
+                    assert!(r >= 3.0, "{name} sur {state} de {} : {r:.2}", theme["name"]);
+                }
+            }
+        }
+    }
+}
+
+/// Menu de l'onglet, « Déplacer vers un split › », sur un faux démon.
+#[cfg(test)]
+mod menu_tests {
+    use gpui::{Modifiers, MouseButton, TestAppContext};
+    use nyris_runtime::tabs;
+
+    use crate::view_slot::daemon_tests::{Fake, fake};
+
+    /// A{a} (actif), B{b}, C{c}.
+    const ABC: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"terminal":"a","active":true}},
+        {"id":"B","tree":{"terminal":"b","active":true}},
+        {"id":"C","tree":{"terminal":"c","active":true}}
+    ],"active":"A","mru":["A","B","C"]}"#;
+
+    /// `doc` sur les terminaux `a`, `b`, `c` (tous dans le document : aucun orphelin adopté),
+    /// `tabs` onglets montrés.
+    fn setup<'a>(cx: &'a mut TestAppContext, doc: &'static str, tabs: usize) -> Fake<'a> {
+        let mut f = fake(cx, doc, &["a", "b", "c"]);
+        let last: &'static str = ["tab-0", "tab-1", "tab-2"][tabs - 1];
+        f.wait("onglets montrés", |f| {
+            f.cx.debug_bounds(last).is_some() && f.area.read_with(f.cx, |a, _| !a.views.is_empty())
+        });
+        f
+    }
+
+    fn shown(f: &mut Fake, selector: &'static str) -> bool {
+        f.frame();
+        f.cx.debug_bounds(selector).is_some()
+    }
+
+    fn click(f: &mut Fake, selector: &'static str) {
+        f.frame();
+        let at =
+            f.cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} absent"))
+                .center();
+        f.cx.simulate_click(at, Modifiers::default());
+        f.frame();
+    }
+
+    fn right_click(f: &mut Fake, selector: &'static str) {
+        f.frame();
+        let at = f.cx.debug_bounds(selector).unwrap().center();
+        f.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+        f.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+        f.frame();
+    }
+
+    const MOVE: &str = "tab-menu-Déplacer vers un split ›";
+
+    /// Menu de C, « Déplacer vers un split › » : A et B à sa place ; Échap revient à la racine.
+    /// A, puis « En bas » (← remonte d'abord d'un niveau) : une écriture A{a / c}, sans C.
+    #[gpui::test]
+    fn menu_move_to_split_levels(cx: &mut TestAppContext) {
+        let mut f = setup(cx, ABC, 3);
+        right_click(&mut f, "tab-2");
+        click(&mut f, MOVE);
+        assert!(shown(&mut f, "tab-split-A") && shown(&mut f, "tab-split-B"));
+        assert!(!shown(&mut f, "tab-split-C"), "pas lui-même");
+        assert!(!shown(&mut f, "tab-menu-Renommer"), "contenu remplacé");
+        f.cx.simulate_keystrokes("escape");
+        assert!(shown(&mut f, "tab-menu-Renommer"), "Échap : la racine");
+        assert!(!shown(&mut f, "tab-split-A"));
+        click(&mut f, MOVE);
+        click(&mut f, "tab-split-A");
+        assert!(shown(&mut f, "tab-menu-En bas") && shown(&mut f, "tab-menu-À gauche"));
+        f.cx.simulate_keystrokes("left");
+        assert!(shown(&mut f, "tab-split-A"), "← : les onglets");
+        click(&mut f, "tab-split-A");
+        assert!(f.noted().is_empty(), "rien d'écrit avant le côté");
+        click(&mut f, "tab-menu-En bas");
+        f.wait("écrit", |f| !f.noted().is_empty());
+        let noted = f.noted();
+        assert_eq!(noted.len(), 1, "une écriture : {noted:?}");
+        let doc = tabs::parse_doc(noted[0].strip_prefix("set ").unwrap())
+            .unwrap()
+            .unwrap();
+        let ids: Vec<&str> = doc.tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["A", "B"]);
+        let a = &doc.tab("A").unwrap().tree;
+        assert_eq!(a.leaf_ids(), ["a", "c"]);
+        assert!(
+            matches!(a, nyris_runtime::layout::Node::Split { axis, .. } if *axis == nyris_runtime::layout::Axis::V),
+            "en bas : {a:?}"
+        );
+        assert_eq!(doc.active.as_deref(), Some("A"));
+        assert!(!shown(&mut f, "tab-menu"), "menu fermé");
+    }
+
+    /// Un seul onglet : pas d'entrée « Déplacer vers un split › » ; la commande n'ouvre rien.
+    #[gpui::test]
+    fn menu_entry_absent_with_one_tab(cx: &mut TestAppContext) {
+        const ONE: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"terminal":"b"},{"terminal":"c"}]}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup(cx, ONE, 1);
+        right_click(&mut f, "tab-0");
+        assert!(shown(&mut f, "tab-menu-Renommer"));
+        assert!(!shown(&mut f, MOVE));
+        f.cx.simulate_keystrokes("escape");
+        assert!(!shown(&mut f, "tab-menu"));
+        let area = f.area.clone();
+        area.update_in(f.cx, |a, window, cx| {
+            a.open_split_menu("A".into(), window, cx)
+        });
+        assert!(!shown(&mut f, "tab-menu"), "rien sous deux onglets");
     }
 }

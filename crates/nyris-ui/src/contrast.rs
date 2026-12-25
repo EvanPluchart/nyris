@@ -84,6 +84,11 @@ mod tests {
         ),
         ("tab.foreground", "tab_bar.background", 4.5),
         ("tab.active.foreground", "tab.active.background", 4.5),
+        // Onglet survolé (J4b).
+        ("tab.foreground", "list.hover.background", 4.5),
+        // Pastille non lue, sur la barre et sur l'onglet actif : élément graphique.
+        ("primary.background", "tab_bar.background", 3.0),
+        ("primary.background", "tab.active.background", 3.0),
         // L'ambre sert de texte (liens, statut « travaille ») : il doit passer sur le fond et le panneau.
         ("primary.background", "background", 4.5),
         ("primary.background", "sidebar.background", 4.5),
@@ -98,6 +103,9 @@ mod tests {
         ("warning.foreground", "warning.background", 4.5),
         // Anneau de focus : élément graphique, 3.0 suffit.
         ("ring", "background", 3.0),
+        // Focus dans la barre d'onglets, sur un séparateur, dans le bandeau du panneau agrandi.
+        ("ring", "tab_bar.background", 3.0),
+        ("ring", "title_bar.background", 3.0),
         ("popover.foreground", "popover.background", 4.5),
     ];
 
@@ -204,6 +212,28 @@ mod tests {
             "contrastes insuffisants :\n{}",
             failures.join("\n")
         );
+    }
+
+    /// L'ambre est réservé au focus et au non-lu (spec J4 §5.9) : l'aperçu de dépôt, sans son
+    /// alpha, n'est ni `ring` ni `primary.background`, dans les deux thèmes.
+    #[test]
+    fn drop_target_is_not_amber() {
+        for name in [DARK_THEME, LIGHT_THEME] {
+            let colors = &theme(name)["colors"];
+            let rgb_of = |key: &str| {
+                let c = colors[key].as_str().and_then(parse_hex_alpha);
+                c.unwrap_or_else(|| panic!("{name} : {key} absent ou illisible"))
+                    .0
+            };
+            let drop = rgb_of("drop_target.background");
+            for amber in ["ring", "primary.background"] {
+                assert_ne!(
+                    drop,
+                    rgb_of(amber),
+                    "{name} : drop_target.background = {amber}"
+                );
+            }
+        }
     }
 
     #[test]

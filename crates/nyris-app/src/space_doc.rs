@@ -698,6 +698,7 @@ impl SpaceDoc {
             .map(|(t, name)| TitleInput {
                 title: t.title.as_deref(),
                 label: t.label.as_deref(),
+                view: t.tree.active_leaf().and_then(|l| t.tree.view_kind(l)),
                 osc: name.as_deref(),
                 cwd: t
                     .tree
@@ -784,6 +785,16 @@ impl SpaceDoc {
         self.doc = bare(tree);
     }
 
+    /// Hors ligne : rien ne s'écrirait et la reconnexion déferait le geste ; il n'est pas fait, le
+    /// toast hors ligne le dit (gestes de disposition, comme `close_pane` et `new_tab`).
+    pub(crate) fn offline(&self, cx: &mut App) -> bool {
+        let offline = self.conn.is_none();
+        if offline {
+            crate::terminal::view::offline_hint(cx);
+        }
+        offline
+    }
+
     /// Lecture seule : le geste est refusé et l'annonce revient.
     pub(crate) fn refused(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(kind) = self.read_only else {
@@ -807,18 +818,26 @@ impl SpaceDoc {
         // Lu : son non-lu en attente n'est plus rejoué.
         self.edits
             .retain(|(t, e, _)| t != tab || *e != TabEdit::Unread);
+        let held = self.held_tab(tab.to_owned(), before);
+        self.hold(held, cx);
+    }
+
+    /// Activation retenue de l'onglet `tab`, `before` étant l'actif d'avant ce geste. Une activation
+    /// déjà retenue garde son `before` : c'est l'actif que le démon connaît, celui qu'un document
+    /// relu montre encore sans être pour autant un changement venu d'ailleurs.
+    fn held_tab(&mut self, tab: String, before: Option<String>) -> Held {
+        // Accusée, l'activation retenue n'a plus de `before` à transmettre : le démon a la sienne.
+        self.prune();
         let held = self.held.take().unwrap_or_default();
-        self.hold(
-            Held {
-                tab: Some((tab.to_owned(), before)),
-                ..held
-            },
-            cx,
-        );
+        let before = held.tab.clone().map_or(before, |(_, b)| b);
+        Held {
+            tab: Some((tab, before)),
+            ..held
+        }
     }
 
     /// Panneau `id` rendu actif à la souris (son onglet aussi) : écrit après `ACTIVE_SAVE_DELAY` sans
-    /// autre changement.
+    /// autre changement ; le zoom d'un autre panneau tombe avec.
     pub(crate) fn activate_pane(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(tab) = self.tab_of(id) else {
             return;
@@ -834,17 +853,13 @@ impl SpaceDoc {
             self.activate(&tab, cx);
         }
         self.local_tab = None;
-        let Some(tree) = self
-            .doc
-            .as_mut()
-            .and_then(|d| d.tab_mut(&tab))
-            .map(|t| &mut t.tree)
-        else {
+        let Some(t) = self.doc.as_mut().and_then(|d| d.tab_mut(&tab)) else {
             return;
         };
-        if tree.active() == Some(id) || !tree.set_active(id) {
+        if t.tree.active_leaf() == Some(id) || !t.tree.set_active(id) {
             return;
         }
+        unzoom(t, id);
         let held = self.held.take().unwrap_or_default();
         self.hold(
             Held {
@@ -880,23 +895,20 @@ impl SpaceDoc {
         self.local_tab = (doc.active.as_deref() != Some(tab)).then(|| tab.to_owned());
     }
 
-    /// Panneau `id` de l'onglet montré rendu actif au clavier (⌘] / ⌘[), écrit aussitôt. Lecture
-    /// seule : local, sans toast, comme à la souris.
+    /// Panneau `id` de l'onglet montré rendu actif au clavier (⌘] / ⌘[), écrit aussitôt ; le zoom
+    /// d'un autre panneau tombe dans la même écriture. Lecture seule : local, sans toast, comme à la
+    /// souris.
     pub(crate) fn set_active_pane(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(tab) = self.shown().map(|t| t.id.clone()) else {
             return;
         };
-        let Some(tree) = self
-            .doc
-            .as_mut()
-            .and_then(|d| d.tab_mut(&tab))
-            .map(|t| &mut t.tree)
-        else {
+        let Some(t) = self.doc.as_mut().and_then(|d| d.tab_mut(&tab)) else {
             return;
         };
-        if tree.active() == Some(id) || !tree.set_active(id) {
+        if t.tree.active_leaf() == Some(id) || !t.tree.set_active(id) {
             return;
         }
+        unzoom(t, id);
         self.save();
         cx.notify();
     }
@@ -908,7 +920,7 @@ impl SpaceDoc {
 
     /// Après le panneau actif de l'onglet montré, le long de `axis` ; sans panneau, un onglet neuf.
     pub(crate) fn after_active(&self, axis: Axis) -> Placement {
-        match (self.shown(), self.tree().and_then(Node::active)) {
+        match (self.shown(), self.tree().and_then(Node::active_leaf)) {
             (Some(tab), Some(target)) => Placement::Split {
                 tab: tab.id.clone(),
                 target: target.to_owned(),
@@ -938,17 +950,16 @@ impl SpaceDoc {
         };
         let full = match (&placement, &self.doc) {
             (Placement::Tab, Some(doc)) => {
-                (self.format == Format::V2 && !doc.can_add_tab()).then_some("200 onglets au plus")
+                (self.format == Format::V2 && !doc.can_add_tab()).then_some(TABS_FULL)
             }
             (Placement::Split { tab, .. }, Some(doc)) => doc
                 .tab(tab)
                 .is_some_and(|t| !t.can_split())
-                .then_some("64 panneaux au plus"),
+                .then_some(PANES_FULL),
             _ => None,
         };
         if let Some(full) = full {
-            struct Full;
-            show_toast(Notification::warning(full).id::<Full>(), cx);
+            full_toast(full, cx);
             return;
         }
         let cwd = cwd
@@ -1042,13 +1053,48 @@ impl SpaceDoc {
         .detach();
     }
 
-    /// Tue le terminal `id` et retire son panneau, une écriture. Lecture seule : refusé.
+    /// Tue le terminal `id` et retire son panneau, une écriture ; actif, il passe la main au voisin
+    /// du bord libéré (`Node::close_successor`). Lecture seule : refusé.
     pub(crate) fn close_pane(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.refused(cx) {
             return;
         }
         self.kill(id, cx);
-        self.remove_pane(id, cx);
+        self.remove_leaf(id, true, cx);
+    }
+
+    /// « Fermer » d'une vue (bouton, ⌘W) : sa feuille retirée, une écriture, comme `close_pane` ;
+    /// aucun terminal en jeu. Lecture seule : refusé.
+    pub(crate) fn close_view(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.refused(cx) || self.offline(cx) {
+            return;
+        }
+        self.remove_leaf(id, true, cx);
+    }
+
+    /// Zoom du panneau actif de l'onglet montré posé ou retiré (`Doc::toggle_zoom`) : une écriture.
+    /// Refusé : lecture seule (son toast). Rien dans un arbre nu (flottant, vieux démon) : `zoomed`
+    /// ne s'y écrit pas.
+    pub(crate) fn toggle_zoom(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.refused(cx) || self.format != Format::V2 || self.offline(cx) {
+            return false;
+        }
+        let Some((tab, leaf)) = self
+            .shown()
+            .and_then(|t| Some((t.id.clone(), t.tree.active_leaf()?.to_owned())))
+        else {
+            return false;
+        };
+        self.update(cx, |d| d.toggle_zoom(&tab, &leaf))
+    }
+
+    /// Tailles de toutes les scissions de l'onglet montré retirées (`Node::equalize`) : une écriture
+    /// s'il en avait. Lecture seule : refusé.
+    pub(crate) fn equalize(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.refused(cx) || self.offline(cx) {
+            return false;
+        }
+        self.update_shown(cx, Node::equalize)
     }
 
     /// Ferme les onglets `tabs` : leurs terminaux tués, une écriture. Lecture seule : refusé.
@@ -1059,20 +1105,16 @@ impl SpaceDoc {
         let Some(doc) = &mut self.doc else {
             return;
         };
-        let killed: Vec<String> = tabs
-            .iter()
-            .filter_map(|tab| doc.remove_tab(tab))
-            .flat_map(|t| {
-                t.tree
-                    .panes()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        if killed.is_empty() {
+        let removed: Vec<Tab> = tabs.iter().filter_map(|tab| doc.remove_tab(tab)).collect();
+        if removed.is_empty() {
             return;
         }
+        // Terminaux seuls : les vues n'ont rien à tuer.
+        let killed: Vec<String> = removed
+            .iter()
+            .flat_map(|t| t.tree.panes())
+            .map(str::to_owned)
+            .collect();
         let emptied = doc.tabs.is_empty();
         self.placed.retain(|(p, ..)| !killed.contains(p));
         self.born.retain(|(p, _)| !killed.contains(p));
@@ -1089,10 +1131,82 @@ impl SpaceDoc {
         }
     }
 
+    /// Onglet `from` fondu à côté de la feuille `target` de `into` (`Doc::merge_tab`) : une écriture.
+    /// Refusé : lecture seule (son toast), plus de `MAX_PANES` feuilles (« 64 panneaux au plus »).
+    pub(crate) fn merge_tab(
+        &mut self,
+        from: &str,
+        into: &str,
+        target: &str,
+        side: tabs::Side,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.refused(cx) || self.offline(cx) {
+            return false;
+        }
+        if self.doc.as_ref().is_some_and(|d| !d.can_merge(from, into)) {
+            full_toast(PANES_FULL, cx);
+            return false;
+        }
+        self.update(cx, |d| d.merge_tab(from, into, target, side))
+    }
+
+    /// Feuille `leaf` déplacée au côté `side` de la feuille `target` de `into` (`Doc::move_leaf`) :
+    /// une écriture. Refusé : lecture seule (son toast), `into` plein (« 64 panneaux au plus »).
+    pub(crate) fn move_leaf(
+        &mut self,
+        leaf: &str,
+        into: &str,
+        target: &str,
+        side: tabs::Side,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.refused(cx) || self.offline(cx) {
+            return false;
+        }
+        if let Some(d) = &self.doc
+            && d.tab_of(leaf) != Some(into)
+            && d.tab(into).is_some_and(|t| !t.can_split())
+        {
+            full_toast(PANES_FULL, cx);
+            return false;
+        }
+        self.update(cx, |d| d.move_leaf(leaf, into, target, side))
+    }
+
+    /// Feuille `leaf` sortie dans un onglet neuf, actif, à la place `at` (`Doc::leaf_to_tab`) : une
+    /// écriture ; rien si elle est seule. Refusé : lecture seule, barre pleine (« 200 onglets au
+    /// plus »).
+    pub(crate) fn leaf_to_tab(
+        &mut self,
+        leaf: &str,
+        at: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.refused(cx) || self.offline(cx) {
+            return false;
+        }
+        // Seule dans son onglet, ou d'un autre document : rien à sortir, pas de toast.
+        let Some(d) = &self.doc else {
+            return false;
+        };
+        if d.tab_of(leaf)
+            .and_then(|t| d.tab(t))
+            .is_none_or(|t| t.tree.leaf_ids().len() < 2)
+        {
+            return false;
+        }
+        if !d.can_add_tab() {
+            full_toast(TABS_FULL, cx);
+            return false;
+        }
+        self.update(cx, |d| d.leaf_to_tab(leaf, at).is_some())
+    }
+
     /// Onglet `tab` déplacé à la place `to`, dans sa partition (épinglés ou non) ; écrit s'il a bougé.
     /// Lecture seule : refusé, avec le toast.
     pub(crate) fn move_tab(&mut self, tab: &str, to: usize, cx: &mut Context<Self>) {
-        if self.refused(cx) {
+        if self.refused(cx) || self.offline(cx) {
             return;
         }
         let Some(doc) = &mut self.doc else {
@@ -1288,6 +1402,7 @@ impl SpaceDoc {
                 && let Some(tab) = doc.tab_mut(&tab)
             {
                 tab.tree.set_active(pane);
+                unzoom(tab, pane);
             }
             if let Some((tab, before)) = &held.tab {
                 let foreign = doc.active.clone();
@@ -1350,9 +1465,10 @@ impl SpaceDoc {
         if changed {
             self.save();
         }
+        // Une vue n'est jamais finie : un onglet de vues seules n'ouvre pas de terminal.
         let only_finished = self.doc.iter().flat_map(|d| &d.tabs).all(|t| {
             t.tree
-                .panes()
+                .leaf_ids()
                 .iter()
                 .all(|p| finished.iter().any(|f| f == p))
         });
@@ -1403,11 +1519,11 @@ impl SpaceDoc {
                 Some(mut tree) => {
                     let (target, axis) = match &placement {
                         Placement::Split { target, axis, .. }
-                            if tree.panes().contains(&target.as_str()) =>
+                            if tree.leaf_ids().contains(&target.as_str()) =>
                         {
                             (Some(target.clone()), *axis)
                         }
-                        _ => (tree.active().map(str::to_owned), Axis::H),
+                        _ => (tree.active_leaf().map(str::to_owned), Axis::H),
                     };
                     match target {
                         Some(target) => {
@@ -1422,15 +1538,18 @@ impl SpaceDoc {
             self.doc = bare(Some(tree));
         } else {
             let mut doc = self.doc.take().unwrap_or_default();
+            let before = doc.active.clone();
             match (doc.tab_of(&id).map(str::to_owned), &placement) {
                 // Adopté seul dans un onglet par une relecture venue entre-temps : remis dans sa
                 // scission.
                 (Some(orphan), Placement::Split { tab, target, .. })
                     if orphan != *tab
-                        && doc.tab(&orphan).is_some_and(|t| t.tree.panes().len() == 1)
+                        && doc
+                            .tab(&orphan)
+                            .is_some_and(|t| t.tree.leaf_ids().len() == 1)
                         && doc
                             .tab(tab)
-                            .is_some_and(|t| t.tree.panes().contains(&target.as_str())) =>
+                            .is_some_and(|t| t.tree.leaf_ids().contains(&target.as_str())) =>
                 {
                     doc.remove_tab(&orphan);
                     split_into(&mut doc, &id, &placement);
@@ -1450,6 +1569,13 @@ impl SpaceDoc {
                 // Onglet neuf, ou onglet visé fermé entre-temps.
                 _ => doc = tabs::add_tab(Some(doc), &id, None, None),
             }
+            // Onglet rendu actif (⌘T) : retenu comme une activation, rejoué sur un document relu
+            // jusqu'à l'accusé.
+            if doc.active != before
+                && let Some(tab) = doc.active.clone()
+            {
+                self.held = Some(self.held_tab(tab, before));
+            }
             self.doc = Some(doc);
             if matches!(placement, Placement::Split { .. }) {
                 self.placed.push((id.clone(), placement, None));
@@ -1465,6 +1591,14 @@ impl SpaceDoc {
 
     /// Retire le panneau `id` (rien s'il est absent) ; son onglet vidé disparaît.
     pub(crate) fn remove_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.remove_leaf(id, false, cx);
+    }
+
+    /// Retire la feuille `id` (rien si elle est absente) ; son onglet vidé disparaît, son zoom sur
+    /// elle tombe. `successor` (fermeture par l'utilisateur) : active, elle passe la main au voisin
+    /// du bord libéré, calculé avant le retrait (Orca) ; sinon au précédent (`Node::remove`, comme
+    /// la CLI et `reconcile`).
+    fn remove_leaf(&mut self, id: &str, successor: bool, cx: &mut Context<Self>) {
         // Fermé avant que sa scission ne soit accusée : une relecture ne la rejoue pas.
         self.placed.retain(|(p, ..)| p != id);
         self.born.retain(|(p, _)| p != id);
@@ -1474,11 +1608,15 @@ impl SpaceDoc {
         let Some(doc) = &mut self.doc else {
             return;
         };
-        let Some(t) = doc.tab_mut(&tab) else {
-            return;
-        };
-        if t.tree.remove(id) == Some(None) {
-            doc.remove_tab(&tab);
+        let next = doc
+            .tab(&tab)
+            .map(|t| &t.tree)
+            .filter(|tree| successor && tree.active_leaf() == Some(id))
+            .and_then(|tree| tree.close_successor(id))
+            .map(str::to_owned);
+        doc.take_leaf(id);
+        if let (Some(next), Some(t)) = (next, doc.tab_mut(&tab)) {
+            t.tree.set_active(&next);
         }
         let emptied = doc.tabs.is_empty();
         // Arbre nu vidé : rien d'écrit à sa place ; document v2 vidé : sa racine reste (clés
@@ -1680,10 +1818,19 @@ fn split_into(doc: &mut Doc, id: &str, placement: &Placement) {
     let Some(t) = doc.tab_mut(tab) else {
         return;
     };
-    if t.tree.panes().contains(&target.as_str()) {
+    // Le panneau neuf, actif, doit se voir : le zoom de l'onglet tombe.
+    t.zoomed = None;
+    if t.tree.leaf_ids().contains(&target.as_str()) {
         t.tree.insert(target, id, *axis);
     } else {
         t.tree = layout::add_pane(Some(t.tree.clone()), id);
+    }
+}
+
+/// Feuille `leaf` rendue active dans `tab` : le zoom d'une autre feuille tombe (spec J4 §5.7).
+fn unzoom(tab: &mut Tab, leaf: &str) {
+    if tab.zoomed.as_deref().is_some_and(|z| z != leaf) {
+        tab.zoomed = None;
     }
 }
 
@@ -1691,7 +1838,7 @@ fn split_into(doc: &mut Doc, id: &str, placement: &Placement) {
 fn bare(tree: Option<Node>) -> Option<Doc> {
     let tree = tree?;
     let mut doc = Doc::default();
-    doc.insert_tab(Tab::new(tabs::tab_id_for(tree.panes()[0]), tree), true);
+    doc.insert_tab(Tab::new(tabs::tab_id_for(tree.leaf_ids()[0]), tree), true);
     Some(doc)
 }
 
@@ -1737,6 +1884,17 @@ fn settle(written: &Written, json: &str, ok: bool) {
     }
 }
 
+/// Texte du refus d'un 65e panneau dans un onglet.
+const PANES_FULL: &str = "64 panneaux au plus";
+/// Texte du refus d'un 201e onglet.
+const TABS_FULL: &str = "200 onglets au plus";
+
+/// Toast d'un onglet ou d'une barre pleins (`PANES_FULL`, 200 onglets) : un seul à la fois.
+fn full_toast(text: &'static str, cx: &mut App) {
+    struct Full;
+    show_toast(Notification::warning(text).id::<Full>(), cx);
+}
+
 pub(crate) fn exited_zero(t: &v1::TerminalInfo) -> bool {
     t.exited && t.exit_code == Some(0)
 }
@@ -1758,7 +1916,7 @@ fn node_at<'a>(node: &'a mut Node, path: &[usize]) -> Option<&'a mut Node> {
         None => Some(node),
         Some((i, rest)) => match node {
             Node::Split { children, .. } => node_at(children.get_mut(*i)?, rest),
-            Node::Pane { .. } => None,
+            Node::Pane { .. } | Node::View { .. } => None,
         },
     }
 }
@@ -2372,6 +2530,116 @@ mod doc_tests {
             assert_eq!(d.active.as_deref(), Some("t-a"), "activé ici");
             assert!(!d.tab("t-a").unwrap().pinned);
         });
+    }
+
+    /// ⌘T écrit puis refusé (`conflict`) : le document relu adopte le terminal en fin de barre, et
+    /// l'onglet neuf reste l'actif (rejoué jusqu'à l'accusé) ; accusé, il n'est plus rejoué.
+    #[gpui::test]
+    fn new_tab_activation_survives_conflict(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        t.doc.update(cx, |doc, cx| {
+            doc.insert("n".into(), Placement::Tab, true, cx)
+        });
+        assert_eq!(t.sent().len(), 1);
+        let list: Vec<_> = ["a", "b", "c", "d", "n"]
+            .iter()
+            .map(|id| alive(id))
+            .collect();
+        let reload = |t: &Doc1, cx: &mut TestAppContext| {
+            t.doc.update(cx, |doc, cx| {
+                lock(&doc.written).clear();
+                doc.apply(TABS, &list, false, cx)
+            })
+        };
+        reload(&t, cx);
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1, "réécrit");
+        assert_eq!(parsed(&sent[0]).active.as_deref(), Some("t-n"));
+        assert_eq!(t.panes(cx), ["n"]);
+        t.doc
+            .update(cx, |doc, _| doc.acked.store(doc.sent, Ordering::SeqCst));
+        reload(&t, cx);
+        assert_eq!(t.panes(cx), ["b", "c"], "accusé : plus rejoué");
+    }
+
+    /// Deux clics rapides (t-a puis t-d) écrits puis refusés (`conflict`) : le document relu montre
+    /// encore t-b, l'actif connu du démon, pas un changement d'ailleurs ; t-d reste l'actif.
+    #[gpui::test]
+    fn two_quick_clicks_survive_conflict(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        t.doc.update(cx, |doc, cx| {
+            doc.activate("t-a", cx);
+            doc.activate("t-d", cx);
+        });
+        cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(t.sent().len(), 1);
+        reload_after_conflict(&t, TABS, cx);
+        assert_eq!(parsed(&t.sent()[0]).active.as_deref(), Some("t-d"));
+        assert_eq!(t.panes(cx), ["d"]);
+    }
+
+    /// Clic sur t-a écrit et accusé, puis clic sur t-d : le document relu (actif t-a, celui que le
+    /// démon a accusé) n'est pas un changement d'ailleurs ; t-d reste l'actif.
+    #[gpui::test]
+    fn click_after_acked_click_survives_reload(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        t.doc.update(cx, |doc, cx| doc.activate("t-a", cx));
+        cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(t.sent().len(), 1);
+        t.doc
+            .update(cx, |doc, _| doc.acked.store(doc.sent, Ordering::SeqCst));
+        t.doc.update(cx, |doc, cx| doc.activate("t-d", cx));
+        let acked = TABS.replace(r#""active":"t-b""#, r#""active":"t-a""#);
+        reload_after_conflict(&t, &acked, cx);
+        assert_eq!(t.panes(cx), ["d"]);
+    }
+
+    /// ⌘T puis un clic avant l'accusé, refusés (`conflict`) : le clic reste l'actif.
+    #[gpui::test]
+    fn click_after_new_tab_survives_conflict(cx: &mut TestAppContext) {
+        let t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        t.doc.update(cx, |doc, cx| {
+            doc.insert("n".into(), Placement::Tab, true, cx);
+            doc.activate("t-a", cx);
+        });
+        let list: Vec<_> = ["a", "b", "c", "d", "n"]
+            .iter()
+            .map(|id| alive(id))
+            .collect();
+        t.doc.update(cx, |doc, cx| {
+            lock(&doc.written).clear();
+            doc.apply(TABS, &list, false, cx)
+        });
+        let active = t
+            .doc
+            .read_with(cx, |doc, _| doc.doc.as_ref().unwrap().active.clone());
+        assert_eq!(active.as_deref(), Some("t-a"));
+    }
+
+    /// Dernier onglet, de vues seules, fermé : écrit (sans lui), vide annoncé.
+    #[gpui::test]
+    fn closing_last_views_tab_writes_and_empties(cx: &mut TestAppContext) {
+        const VIEWS: &str = r#"{"v":2,"tabs":[{"id":"V","tree":{"view":"chat","id":"v","active":true}}],
+            "active":"V"}"#;
+        let mut t = load(cx, Format::V2, VIEWS, &[]);
+        assert!(t.sent().is_empty());
+        let emptied = Rc::new(RefCell::new(false));
+        let seen = emptied.clone();
+        let _events = cx.update(|cx| {
+            cx.subscribe(&t.doc, move |_, event, _| {
+                if let DocEvent::Emptied = event {
+                    *seen.borrow_mut() = true;
+                }
+            })
+        });
+        t.doc
+            .update(cx, |doc, cx| doc.close_tabs(&["V".into()], cx));
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(parsed(&sent[0]).tabs.is_empty());
+        assert!(*emptied.borrow(), "vide annoncé");
     }
 
     /// Un titre (OSC) reçu pendant un chargement, dont la liste a été lue avant lui : la liste,

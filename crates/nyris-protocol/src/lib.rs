@@ -56,6 +56,9 @@ pub const CAP_WORKTREE: &str = "project.worktree.v1";
 /// lui refuse d'écrire sur un document v2 et ne lui en pousse pas.
 pub const CAP_LAYOUT_TABS: &str = "layout.tabs.v1";
 
+/// Capacité du démon (`HelloAck`) : `SetupRun.trust_only` retient la confiance sans lancer le setup.
+pub const CAP_SETUP_TRUST_ONLY: &str = "project.setup_trust_only.v1";
+
 /// Taille maximale d'une trame (corps protobuf, préfixe exclu), en octets.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 

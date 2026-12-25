@@ -703,6 +703,29 @@ impl Connection {
         let run = v1::SetupRun {
             workspace_id: workspace_id.into(),
             approved_hash: approved_hash.into(),
+            trust_only: false,
+        };
+        self.worktree_ok(Method::SetupRun(run)).await
+    }
+
+    /// Retient la confiance du contenu d'empreinte `approved_hash` de l'espace, sans lancer son setup.
+    /// Démon sans `CAP_SETUP_TRUST_ONLY` : refusé sur place (`unknown_method`), rien d'envoyé ; il
+    /// ignorerait `trust_only` et lancerait le setup.
+    pub async fn setup_trust(
+        &self,
+        workspace_id: &str,
+        approved_hash: &str,
+    ) -> Result<(), ClientError> {
+        if !self.supports(nyris_protocol::CAP_SETUP_TRUST_ONLY) {
+            return Err(ClientError::Daemon(v1::Error {
+                code: "unknown_method".into(),
+                message: "approbation sans lancement non prise en charge par ce démon".into(),
+            }));
+        }
+        let run = v1::SetupRun {
+            workspace_id: workspace_id.into(),
+            approved_hash: approved_hash.into(),
+            trust_only: true,
         };
         self.worktree_ok(Method::SetupRun(run)).await
     }
@@ -1121,6 +1144,42 @@ mod tests {
         let mut sent = Vec::new();
         daemon.read_to_end(&mut sent).await.unwrap();
         assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+    }
+
+    /// Démon à worktrees sans `CAP_SETUP_TRUST_ONLY` : `setup_trust` refusé sur place, rien
+    /// d'envoyé ; jamais un `SetupRun` que ce démon lancerait.
+    #[test]
+    fn setup_trust_needs_capability() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use std::task::{Context, Poll, Waker};
+                let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+                let conn = Connection {
+                    ack: v1::HelloAck {
+                        capabilities: vec![
+                            nyris_protocol::CAP_PROJECT.into(),
+                            nyris_protocol::CAP_WORKTREE.into(),
+                        ],
+                        ..Default::default()
+                    },
+                    mux: Mux::start(ours),
+                    next_stream: AtomicU64::new(0),
+                };
+                let mut cx = Context::from_waker(Waker::noop());
+                match std::pin::pin!(conn.setup_trust("w", "h")).poll(&mut cx) {
+                    Poll::Ready(Err(ClientError::Daemon(e))) => {
+                        assert_eq!(e.code, "unknown_method")
+                    }
+                    other => panic!("refus sur place attendu : {other:?}"),
+                }
+                drop(conn);
+                let mut sent = Vec::new();
+                daemon.read_to_end(&mut sent).await.unwrap();
+                assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+            });
     }
 
     /// Démon sans `layout.tabs.v1` (J3) : `ui.windows` refusé sur place, `unknown_method` (« Démon trop

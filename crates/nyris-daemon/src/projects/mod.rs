@@ -13,6 +13,7 @@ mod cmd_runner;
 pub(crate) mod config;
 pub(crate) mod create;
 pub(crate) mod creatures;
+pub(crate) mod default_tabs;
 pub(crate) mod delete;
 pub(crate) mod discovery;
 pub(crate) mod git;

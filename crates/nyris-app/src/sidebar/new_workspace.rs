@@ -40,6 +40,12 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 /// Références montrées par « Partir de » et l'onglet « Branche ».
 const REFS: usize = 25;
 
+/// Script local à côté des seules commandes d'onglet du dépôt : le contenu à approuver n'a aucun
+/// script du fichier (le démon refuse un setup qui imite l'en-tête).
+fn local_with_tabs(s: &v1::SetupInfo) -> bool {
+    s.source == "both" && s.script.starts_with("# defaultTabs[")
+}
+
 /// Lance la création : `activate` si l'espace doit s'afficher à la fin. Rend l'issue de la
 /// requête (l'opération lancée, ou le refus du démon).
 pub(crate) type Launch =
@@ -306,13 +312,31 @@ pub(crate) fn finish(
             // Échec : la ligne en attente le montre, avec Réessayer et Fermer.
             return;
         };
-        operations::warnings_toast("Espace créé, avec des avertissements", &result.warnings, cx);
+        // Commandes d'onglet non lancées : leur propre toast, avec « Revoir », ou celui du setup sauté.
+        let (tabs_not_run, warnings): (Vec<String>, Vec<String>) =
+            (result.warnings.iter().cloned()).partition(|w| w == "default_tabs_not_run");
+        operations::warnings_toast("Espace créé, avec des avertissements", &warnings, cx);
         // Connexion actuelle : celle du lancement est morte après une reconnexion.
         let live = shell.upgrade().and_then(|s| s.read(cx).connection(cx));
         let conn = live.unwrap_or(conn);
+        let id = result.workspace_id.clone();
         if result.setup_skipped == "setup_trust_mismatch" {
-            let id = result.workspace_id.clone();
             trust::changed_toast(shell.clone(), conn.clone(), id, approved, cx);
+        } else if !tabs_not_run.is_empty() && result.setup_skipped.is_empty() {
+            let text = "Commandes des onglets par défaut non lancées";
+            trust::review_toast(text, true, shell.clone(), conn.clone(), id, approved, cx);
+        }
+        // Carte du nouvel espace ouverte avant la fin : son document, déjà chargé, n'a pas vu les
+        // terminaux des onglets par défaut, créés après ; relu une fois, il les adopte.
+        let name = nyris_runtime::layout::workspace_layout(&result.workspace_id);
+        let loaded = crate::daemon_link::Link::global(cx).and_then(|link| {
+            let link = link.read(cx);
+            let mut docs = link.docs();
+            docs.find(|(n, _)| n.as_ref() == name)
+                .map(|(_, d)| d.clone())
+        });
+        if let Some(doc) = loaded.filter(|_| !result.workspace_id.is_empty()) {
+            doc.update(cx, |doc, cx| doc.load(None, false, cx)).detach();
         }
         if !activate || result.workspace_id.is_empty() {
             return;
@@ -652,14 +676,12 @@ impl NewWorkspace {
     }
 
     /// Script de setup du fichier du dépôt pas encore approuvé. Un script local n'a pas à l'être
-    /// (§5.8), même à côté d'un fichier (ignoré ou invalide).
+    /// (§5.8), même à côté d'un fichier (ignoré ou invalide) ou des commandes d'onglet du dépôt.
     pub(crate) fn untrusted(&self) -> bool {
         self.decision_required
-            || self
-                .preview
-                .setup
-                .as_ref()
-                .is_some_and(|s| matches!(s.source.as_str(), "file" | "both") && !s.trusted)
+            || self.preview.setup.as_ref().is_some_and(|s| {
+                matches!(s.source.as_str(), "file" | "both") && !s.trusted && !local_with_tabs(s)
+            })
     }
 
     fn input(&self, field: Field) -> &Entity<InputState> {
@@ -916,18 +938,29 @@ impl NewWorkspace {
             return false;
         };
         let (view, req, hash) = (cx.weak_entity(), req.clone(), setup.hash.clone());
+        let local_only = local_with_tabs(&setup);
         let on = move |choice, window: &mut Window, cx: &mut App| {
             let mut req = req.clone();
-            if choice == TrustChoice::Skip {
-                req.setup = "skip".into();
-            } else {
-                req.setup = "run".into();
+            if choice != TrustChoice::Skip {
                 req.approved_setup_hash = hash.clone();
                 req.always_trust = choice == TrustChoice::Always;
             }
-            view.update(cx, |v, cx| v.send(req, window, cx)).ok();
+            view.update(cx, |v, cx| {
+                // Script local à côté des commandes d'onglet : la case décide du setup, l'invite
+                // des seules commandes (J3c).
+                req.setup = match (local_only, choice) {
+                    (true, _) if v.run_setup => "run",
+                    (true, _) | (false, TrustChoice::Skip) => "skip",
+                    (false, _) => "run",
+                }
+                .into();
+                v.send(req, window, cx)
+            })
+            .ok();
         };
-        trust::prompt_setup(&setup, on, window, cx);
+        // Script local seul à côté des commandes : il ne part que case cochée.
+        let local_runs = !local_only || self.run_setup;
+        trust::prompt_setup(&setup, false, local_runs, on, window, cx);
         true
     }
 
@@ -1529,6 +1562,91 @@ pub(crate) mod tests {
         }
     }
 
+    /// Script local à côté des seules commandes d'onglet du dépôt, politique `policy`.
+    fn local_tabs_preview(policy: &str) -> v1::CreatePreview {
+        let mut p = untrusted_preview();
+        if let Some(s) = p.setup.as_mut() {
+            s.source = "both".into();
+            s.script = "# defaultTabs[1] Dev\nmake dev".into();
+            s.policy = policy.into();
+        }
+        p
+    }
+
+    /// Requêtes envoyées par chaque bouton de l'invite des onglets, la case « Lancer le setup »
+    /// (sous « Avancé », présente) cochée ou décochée au clic selon `run` (`None` : laissée à la
+    /// politique), et si l'invite annonce le script local.
+    fn local_tabs_sent(
+        cx: &mut TestAppContext,
+        policy: &str,
+        run: Option<bool>,
+    ) -> Vec<(String, String, bool)> {
+        let (_shell, cx) = crate::shell::tests::setup(cx, "[]");
+        let mut out = Vec::new();
+        for button in ["trust-skip", "trust-run"] {
+            let (view, sent) = opened(cx, local_tabs_preview(policy));
+            assert!(cx.debug_bounds("new-workspace-untrusted").is_none());
+            click(cx, "new-workspace-advanced");
+            assert!(cx.debug_bounds("new-workspace-setup").is_some(), "la case");
+            if let Some(run) = run
+                && view.read_with(cx, |v, _| v.run_setup) != run
+            {
+                click(cx, "new-workspace-setup");
+                assert_eq!(view.read_with(cx, |v, _| v.run_setup), run, "cliquée");
+            }
+            cx.simulate_keystrokes("h o m a r d");
+            click(cx, "new-workspace-create");
+            frame(cx);
+            let local = cx.debug_bounds("trust-local").is_some();
+            click(cx, button);
+            let sent = sent.borrow();
+            let req = &sent[0].0;
+            out.push((req.setup.clone(), req.approved_setup_hash.clone(), local));
+        }
+        out
+    }
+
+    /// Script local et commandes d'onglet du dépôt : la case « Lancer le setup » reste, et décide du
+    /// setup local quel que soit le choix sur les commandes (J3c).
+    #[gpui::test]
+    fn skipping_repo_tabs_keeps_local_setup(cx: &mut TestAppContext) {
+        let hash = trust::tests::HASH.to_owned();
+        assert_eq!(
+            local_tabs_sent(cx, "run-by-default", None),
+            [
+                ("run".into(), String::new(), true),
+                ("run".into(), hash, true)
+            ]
+        );
+    }
+
+    /// Case décochée : le script local ne part pas, et l'invite ne l'annonce pas ; les commandes
+    /// s'approuvent quand même.
+    #[gpui::test]
+    fn unchecked_local_setup_not_run(cx: &mut TestAppContext) {
+        let hash = trust::tests::HASH.to_owned();
+        assert_eq!(
+            local_tabs_sent(cx, "run-by-default", Some(false)),
+            [
+                ("skip".into(), String::new(), false),
+                ("skip".into(), hash, false)
+            ]
+        );
+    }
+
+    /// `skip-by-default` : la case part décochée, le script local ne part pas.
+    #[gpui::test]
+    fn local_setup_skip_by_default_respected(cx: &mut TestAppContext) {
+        let hash = trust::tests::HASH.to_owned();
+        assert_eq!(
+            local_tabs_sent(cx, "skip-by-default", None),
+            [
+                ("skip".into(), String::new(), false),
+                ("skip".into(), hash, false)
+            ]
+        );
+    }
+
     /// Le démon répond `setup_decision_required` à une création partie sans setup connu : l'aperçu
     /// est relu, l'invite montre le script, et le choix relance la même création.
     #[gpui::test]
@@ -1600,6 +1718,48 @@ pub(crate) mod tests {
         frame(cx);
         assert_eq!(toasts(cx), 1);
         assert!(cx.debug_bounds("trust-review").is_some());
+    }
+
+    /// `OperationDone` d'une création dont les commandes d'onglet ne sont pas parties : un seul toast,
+    /// avec « Revoir », jamais le code dans celui des avertissements.
+    fn tabs_not_run(cx: &mut TestAppContext, skipped: &str) {
+        let (conn, _dir) = fake(cx, &WORKTREE);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let done = v1::OperationDone {
+            op_id: "op".into(),
+            outcome: Some(Outcome::Result(v1::OperationResult {
+                workspace_id: "api".into(),
+                warnings: vec!["default_tabs_not_run".into()],
+                setup_skipped: skipped.into(),
+                ..Default::default()
+            })),
+        };
+        cx.update(|window, cx| {
+            let handle = window.window_handle();
+            finish(
+                shell.downgrade(),
+                conn,
+                handle,
+                "w2".into(),
+                false,
+                String::new(),
+            )(done, cx)
+        });
+        frame(cx);
+        assert_eq!(toasts(cx), 1);
+        assert!(cx.debug_bounds("trust-review").is_some());
+    }
+
+    /// Commandes des onglets par défaut non lancées : leur toast, avec « Revoir ».
+    #[gpui::test]
+    fn default_tabs_not_run_toast(cx: &mut TestAppContext) {
+        tabs_not_run(cx, "");
+    }
+
+    /// Setup sauté en plus : le toast du setup suffit.
+    #[gpui::test]
+    fn default_tabs_not_run_with_skipped_setup(cx: &mut TestAppContext) {
+        tabs_not_run(cx, "setup_trust_mismatch");
     }
 
     /// Autre projet : la case du setup reprend sa politique (ici `skip-by-default`).
@@ -1928,6 +2088,36 @@ pub(crate) mod tests {
             "w2",
             "pas affiché"
         );
+    }
+
+    /// Carte du nouvel espace ouverte avant la fin de sa création : son document, déjà chargé, est
+    /// relu une fois à la fin, pour adopter les onglets par défaut créés entre-temps.
+    #[gpui::test]
+    fn created_space_doc_reloaded_once(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |_| None);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let name = nyris_runtime::layout::workspace_layout("w2");
+        let reads = |asked: &Asked| {
+            let asked = asked.lock().unwrap();
+            let of_w2 = |m: &&Method| matches!(m, Method::LayoutGet(g) if g.name == name);
+            asked.iter().filter(of_w2).count()
+        };
+        round_trip(cx, &conn, &asked);
+        let before = reads(&asked);
+        let done = v1::OperationDone {
+            op_id: "op".into(),
+            outcome: Some(Outcome::Result(v1::OperationResult {
+                workspace_id: "w2".into(),
+                ..Default::default()
+            })),
+        };
+        cx.update(|window, cx| {
+            let handle = window.window_handle();
+            let (shell, conn) = (shell.downgrade(), conn.clone());
+            finish(shell, conn, handle, "w2".into(), false, String::new())(done, cx)
+        });
+        round_trip(cx, &conn, &asked);
+        assert_eq!(reads(&asked), before + 1);
     }
 
     /// Fin d'une création lancée depuis `w2` (C7) : affichée si l'utilisateur y est resté, pas s'il

@@ -51,7 +51,8 @@ pub fn prompt(
     window: &mut Window,
     cx: &mut App,
 ) {
-    open(file, kind, content, hash, false, on, window, cx);
+    let labels = (title(kind, file), run_label(kind), skip_label(kind));
+    open(file, labels, content, hash, false, on, window, cx);
 }
 
 /// Invite sur les commandes non approuvées du fichier du dépôt (menu des commandes rapides) :
@@ -94,15 +95,54 @@ pub(crate) fn review_commands(r: Review, window: &mut Window, cx: &mut App) {
 }
 
 /// `prompt` sur le script de setup `s`. Source `both` : `s.script` n'est que la part du fichier, et
-/// l'invite dit que le script local, jamais soumis à approbation, tourne après elle.
+/// l'invite dit que le script local, jamais soumis à approbation, tourne après elle, si `local_runs`
+/// (faux : case « Lancer le setup » décochée, ou rien ne part). `trust_only` : l'approbation ne lance
+/// rien (« Revoir » des commandes d'onglet).
 pub(crate) fn prompt_setup(
     s: &v1::SetupInfo,
+    trust_only: bool,
+    local_runs: bool,
     on: impl Fn(TrustChoice, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let local = s.source == "both";
-    open(&s.file, "setup", &s.script, &s.hash, local, on, window, cx);
+    let local = s.source == "both" && local_runs;
+    let labels = setup_labels(&s.script, trust_only);
+    open(&s.file, labels, &s.script, &s.hash, local, on, window, cx);
+}
+
+/// Titre et boutons de l'invite d'un contenu de setup : le script, les commandes des onglets par
+/// défaut (`# defaultTabs[i]`, qu'aucun script ne peut imiter), ou les deux ; `trust_only` : rien ne
+/// part à l'approbation.
+fn setup_labels(content: &str, trust_only: bool) -> (String, &'static str, &'static str) {
+    const TABS: &str = "# defaultTabs[";
+    let mixed = !content.starts_with(TABS) && content.contains(&format!("\n{TABS}"));
+    let what = if content.starts_with(TABS) {
+        "les commandes des onglets par défaut"
+    } else if mixed {
+        "le script de setup et les commandes des onglets par défaut"
+    } else {
+        "le script de setup"
+    };
+    match trust_only {
+        // Les onglets déjà ouverts ne relancent pas leurs commandes : seul le setup est exécuté.
+        false if mixed => (
+            "Exécuter le script de setup et approuver les commandes des onglets par défaut ?"
+                .into(),
+            "Exécuter et faire confiance",
+            "Ne pas exécuter",
+        ),
+        true => (
+            format!("Approuver {what} ?"),
+            "Faire confiance",
+            "Ne pas approuver",
+        ),
+        false => (
+            format!("Exécuter {what} ?"),
+            "Exécuter et faire confiance",
+            "Ne pas exécuter",
+        ),
+    }
 }
 
 /// `prompt` sur le script d'archive de `c`, source `both` dite comme celle d'un setup.
@@ -119,7 +159,11 @@ pub(crate) fn prompt_archive(
     );
     open(
         file,
-        "archive",
+        (
+            title("archive", file),
+            run_label("archive"),
+            skip_label("archive"),
+        ),
         script,
         &c.archive_hash,
         local,
@@ -132,7 +176,7 @@ pub(crate) fn prompt_archive(
 #[allow(clippy::too_many_arguments)]
 fn open(
     file: &str,
-    kind: &str,
+    (title, run, skip): (String, &'static str, &'static str),
     content: &str,
     hash: &str,
     local: bool,
@@ -143,8 +187,9 @@ fn open(
     let (file, _) = visible(file);
     let short: String = hash.chars().take(12).collect();
     let summary = format!("{file} · {} · empreinte {short}", lines(content));
-    let (title, run, skip) = (title(kind, &file), run_label(kind), skip_label(kind));
     let known = !content.trim().is_empty() && !hash.is_empty();
+    #[cfg(test)]
+    tests::RUN_LABEL.with(|c| c.set(Some(run)));
     let script = Script::view(Some(summary), content, cx);
     let on = Rc::new(on);
     window.open_dialog(cx, move |dialog, _, _| {
@@ -458,7 +503,7 @@ pub(crate) fn run_setup(shell: &Shell, window: &mut Window, cx: &mut Context<She
                     show_toast(Notification::info(text).id::<NoSetup>(), cx)
                 }
                 Some(Err(e)) if code(&e) == "setup_trust_mismatch" => {
-                    review(shell, conn, ws.id, String::new(), None, window, cx)
+                    review(shell, conn, ws.id, String::new(), None, false, window, cx)
                 }
                 Some(Err(e)) => not_started(&e, cx),
             }
@@ -493,8 +538,24 @@ pub(crate) fn changed_toast(
     approved: String,
     cx: &mut App,
 ) {
+    let text = "Setup sauté : le script a changé dans la branche";
+    review_toast(text, false, shell, conn, workspace_id, approved, cx);
+}
+
+/// Toast `text` d'un contenu du dépôt non lancé à la création (setup, commandes des onglets par
+/// défaut), avec « Revoir » : le contenu de l'espace, puis `setup_run`, qui retient la confiance.
+/// `trust_only` : seulement la confiance, aucun setup lancé (« Relancer le setup » le fera).
+pub(crate) fn review_toast(
+    text: &'static str,
+    trust_only: bool,
+    shell: WeakEntity<Shell>,
+    conn: Arc<Connection>,
+    workspace_id: String,
+    approved: String,
+    cx: &mut App,
+) {
     struct Changed;
-    let toast = Notification::warning("Setup sauté : le script a changé dans la branche")
+    let toast = Notification::warning(text)
         .id1::<Changed>(SharedString::from(workspace_id.clone()))
         .action(move |_, _, cx| {
             let (shell, conn) = (shell.clone(), conn.clone());
@@ -510,7 +571,8 @@ pub(crate) fn changed_toast(
                     }
                     let (id, approved) = (id.clone(), approved.clone());
                     let (shell, conn, note) = (shell.clone(), conn.clone(), note.clone());
-                    review(shell, conn, id, approved, Some(note), window, cx);
+                    let note = Some(note);
+                    review(shell, conn, id, approved, note, trust_only, window, cx);
                 })
         });
     show_toast(toast, cx);
@@ -553,15 +615,20 @@ pub(crate) fn needs_trust(s: &v1::SetupInfo) -> bool {
 /// approuvé, ce n'est pas celui de l'espace (démon qui a lu le checkout principal) : le montrer comme
 /// tel mentirait. `setup_run` compare encore l'empreinte montrée à celle de l'espace, tant que le
 /// projet n'est pas « toujours » approuvé : d'où l'ordre de `start`. `note` : le toast qui y mène, fermé une fois le script (ou l'avis qui en tient lieu) montré, pas avant.
+#[allow(clippy::too_many_arguments)]
 fn review(
     shell: WeakEntity<Shell>,
     conn: Arc<Connection>,
     id: String,
     approved: String,
     note: Option<WeakEntity<Notification>>,
+    trust_only: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
+    // Résolu une fois, pour l'invite et pour l'action : un ancien démon (sans `trust_only`) lance le
+    // setup, son invite le dit. Jamais « approuver seulement » suivi d'un lancement.
+    let trust_only = trust_only && conn.supports(nyris_protocol::CAP_SETUP_TRUST_ONLY);
     let dismiss = move |window: &mut Window, cx: &mut App| {
         if let Some(note) = note {
             note.update(cx, |n, cx| n.dismiss(window, cx)).ok();
@@ -595,12 +662,16 @@ fn review(
                         };
                         match choice {
                             TrustChoice::Skip => {}
-                            TrustChoice::RunAndTrust => start(conn.clone(), &id, trust, false, cx),
-                            TrustChoice::Always => start(conn.clone(), &id, trust, true, cx),
+                            TrustChoice::RunAndTrust => {
+                                start(conn.clone(), &id, trust, false, trust_only, cx)
+                            }
+                            TrustChoice::Always => {
+                                start(conn.clone(), &id, trust, true, trust_only, cx)
+                            }
                         }
                     };
                     dismiss(window, cx);
-                    prompt_setup(&s, on, window, cx);
+                    prompt_setup(&s, trust_only, !trust_only, on, window, cx);
                 }
                 Ok(s) => {
                     struct Unread;
@@ -619,10 +690,22 @@ fn review(
 /// Lance le setup de l'espace `id` avec l'empreinte approuvée ; `always` : étend ensuite la confiance
 /// au projet. Jamais avant : elle ferait accepter le script de la branche sans comparer
 /// l'empreinte, alors que celui montré peut en être un autre (voir `review`).
-fn start(conn: Arc<Connection>, id: &str, trust: v1::HookTrust, always: bool, cx: &mut App) {
+/// `trust_only` : seulement la confiance (`setup_trust`), déjà accordé à la capacité du démon par
+/// `review`, comme l'invite qui l'a promis.
+fn start(
+    conn: Arc<Connection>,
+    id: &str,
+    trust: v1::HookTrust,
+    always: bool,
+    trust_only: bool,
+    cx: &mut App,
+) {
     let (id, hash) = (id.to_owned(), trust.hash.clone());
     let run = call(cx, async move {
-        conn.setup_run(&id, &hash).await?;
+        match trust_only {
+            true => conn.setup_trust(&id, &hash).await?,
+            false => conn.setup_run(&id, &hash).await?,
+        }
         Ok(match always {
             true => conn.hook_trust(trust).await.err(),
             false => None,
@@ -630,12 +713,19 @@ fn start(conn: Arc<Connection>, id: &str, trust: v1::HookTrust, always: bool, cx
     });
     cx.spawn(async move |cx| {
         let done = run.await;
+        let (partial, refused) = match trust_only {
+            true => (
+                "Confiance retenue pour ce contenu, pas pour tout le projet",
+                "Confiance non enregistrée",
+            ),
+            false => ("Setup lancé, confiance non enregistrée", ""),
+        };
         cx.update(|cx| match done {
             Ok(None) => {}
-            Ok(Some(e)) => show_toast(
-                Notification::error(error_text(&e)).title("Setup lancé, confiance non enregistrée"),
-                cx,
-            ),
+            Ok(Some(e)) => show_toast(Notification::error(error_text(&e)).title(partial), cx),
+            Err(e) if trust_only => {
+                show_toast(Notification::error(error_text(&e)).title(refused), cx)
+            }
             Err(e) => not_started(&e, cx),
         });
     })
@@ -659,6 +749,8 @@ pub(crate) mod tests {
     thread_local! {
         /// Dernier script montré.
         pub(crate) static OPEN: RefCell<Option<Entity<Script>>> = const { RefCell::new(None) };
+        /// Bouton d'approbation de la dernière invite.
+        pub(crate) static RUN_LABEL: Cell<Option<&'static str>> = const { Cell::new(None) };
     }
 
     pub(crate) const HASH: &str = "0123456789abcdef0123456789abcdef";
@@ -873,6 +965,90 @@ pub(crate) mod tests {
         }
     }
 
+    /// Invite d'un contenu de setup : nomme ce qu'elle approuve (script, commandes des onglets, les
+    /// deux), et ne promet aucune exécution quand rien ne part (`trust_only`).
+    #[test]
+    fn setup_prompt_names_tab_commands() {
+        let tabs = "# defaultTabs[1] Dev\nmake dev";
+        let both = "make\n\n# defaultTabs[1] Dev\nmake dev";
+        let run = ("Exécuter et faire confiance", "Ne pas exécuter");
+        let trust = ("Faire confiance", "Ne pas approuver");
+        for (content, trust_only, title, (ok, skip)) in [
+            ("make", false, "Exécuter le script de setup ?", run),
+            (
+                tabs,
+                false,
+                "Exécuter les commandes des onglets par défaut ?",
+                run,
+            ),
+            (
+                both,
+                false,
+                "Exécuter le script de setup et approuver les commandes des onglets par défaut ?",
+                run,
+            ),
+            (
+                tabs,
+                true,
+                "Approuver les commandes des onglets par défaut ?",
+                trust,
+            ),
+        ] {
+            assert_eq!(
+                setup_labels(content, trust_only),
+                (title.to_owned(), ok, skip),
+                "{content:?}"
+            );
+        }
+    }
+
+    /// « Revoir » des commandes d'onglet : démon qui sait (`CAP_SETUP_TRUST_ONLY`), la confiance seule
+    /// (`trust_only`) ; ancien démon, `setup_run` comme avant.
+    fn tabs_reviewed(cx: &mut TestAppContext, caps: &[&str]) -> (Option<&'static str>, Vec<bool>) {
+        let tabs = v1::SetupInfo {
+            script: "# defaultTabs[1] Dev\nmake dev".into(),
+            ..branch_setup()
+        };
+        let (conn, _dir, asked) = fake_with(cx, caps, move |m| match m {
+            Method::WorkspaceCreatePreview(_) => Some(preview_of(tabs.clone())),
+            _ => None,
+        });
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let (weak, link) = (shell.downgrade(), conn.clone());
+        let text = "Commandes des onglets par défaut non lancées";
+        cx.update(|_, cx| review_toast(text, true, weak, link, "w2".into(), String::new(), cx));
+        frame(cx);
+        click_toast(cx, "trust-review");
+        wait_for(cx, "invite", dialog_open);
+        frame(cx);
+        let label = RUN_LABEL.with(Cell::take);
+        click(cx, "trust-run");
+        wait_for(cx, "confiance demandée", |_| {
+            !setup_runs(&asked).is_empty()
+        });
+        let asked = asked.lock().unwrap();
+        let only = |m: &Method| match m {
+            Method::SetupRun(r) => Some(r.trust_only),
+            _ => None,
+        };
+        (label, asked.iter().filter_map(only).collect())
+    }
+
+    #[gpui::test]
+    fn tabs_review_trusts_only(cx: &mut TestAppContext) {
+        let mut caps = WORKTREE.to_vec();
+        caps.push(nyris_protocol::CAP_SETUP_TRUST_ONLY);
+        let sent = tabs_reviewed(cx, &caps);
+        assert_eq!(sent, (Some("Faire confiance"), vec![true]));
+    }
+
+    /// Ancien démon : l'invite annonce le lancement qui suivra, jamais « approuver seulement ».
+    #[gpui::test]
+    fn tabs_review_on_old_daemon_runs_setup(cx: &mut TestAppContext) {
+        let sent = tabs_reviewed(cx, &WORKTREE);
+        assert_eq!(sent, (Some("Exécuter et faire confiance"), vec![false]));
+    }
+
     /// « Toujours » sur un script que le démon refuse pour cet espace (celui de la branche est un
     /// autre) : la confiance n'est pas étendue au projet, sinon le script jamais montré tournerait.
     #[gpui::test]
@@ -884,7 +1060,18 @@ pub(crate) mod tests {
         });
         let (shell, cx) = shell_on(cx, conn.clone(), "w2");
         let (weak, link) = (shell.downgrade(), conn.clone());
-        cx.update(|window, cx| review(weak, link, "w2".into(), String::new(), None, window, cx));
+        cx.update(|window, cx| {
+            review(
+                weak,
+                link,
+                "w2".into(),
+                String::new(),
+                None,
+                false,
+                window,
+                cx,
+            )
+        });
         wait_for(cx, "invite", dialog_open);
         frame(cx);
         click(cx, "trust-always");
