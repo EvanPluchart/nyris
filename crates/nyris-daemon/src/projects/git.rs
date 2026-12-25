@@ -182,6 +182,9 @@ pub(crate) fn command(
     if mode == Mode::Read {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
     }
+    // Tout mode : une récupération à la demande d'un clone partiel suivrait l'URL du dépôt (`ext::`). Un
+    // appelant plus strict pose la sienne ensuite.
+    cmd.env("GIT_ALLOW_PROTOCOL", TRANSPORTS);
     #[cfg(test)]
     {
         for var in super::test_git::IDENTITY_VARS {

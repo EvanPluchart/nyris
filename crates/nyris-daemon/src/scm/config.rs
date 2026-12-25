@@ -184,7 +184,12 @@ pub(crate) struct Classified {
     pub hooks: Vec<String>,
     /// `(crochet, SHA-256 de son contenu)` de chaque fichier de ces dossiers, et de ceux des `core.hooksPath`
     /// non de confiance résolus : un crochet ajouté ou changé redemande l'approbation.
+    /// ... et `(include:<clé>=<valeur>, SHA-256 de la cible)` de chaque inclusion non de confiance (`absent`
+    /// si la cible n'existe pas), quelle que soit sa condition.
     pub hook_files: Vec<(String, String)>,
+    /// Clone partiel (`extensions.partialClone`, `remote.<n>.promisor`) : git y récupère des objets à la
+    /// demande, hors de `--upload-pack`.
+    pub partial: bool,
     /// Clés exécutables de confiance (`system`, `global`, et `command` : l'environnement du démon), dans
     /// l'ordre de git.
     pub global: Vec<ConfigEntry>,
@@ -221,11 +226,23 @@ impl Classified {
         hex(&Sha256::digest(&buf))
     }
 
-    /// Première clé que Nyris ne sait pas neutraliser (`is_unknown_command`).
+    /// Première clé que Nyris ne sait pas neutraliser : `is_unknown_command`, une inclusion (sa cible, ou sa
+    /// condition, peut changer pendant une opération : un nouvel espace, une branche avancée) ou un
+    /// `core.worktree` local (git écrirait ailleurs que dans le dépôt).
     pub(crate) fn unknown(&self) -> Option<&ConfigEntry> {
-        self.keys
-            .iter()
-            .find(|e| is_unknown_command(&e.key, &e.value))
+        self.keys.iter().find(|e| {
+            is_unknown_command(&e.key, &e.value) || is_include(&e.key) || is_core_worktree(&e.key)
+        })
+    }
+
+    /// `remote.<n>.uploadpack` d'un clone partiel : une récupération à la demande le lancerait, et seul
+    /// `GIT_NO_LAZY_FETCH` (`version::honours_no_lazy_fetch`) l'empêche.
+    pub(crate) fn lazy_uploadpack(&self) -> Option<&ConfigEntry> {
+        let uploadpack = |e: &&ConfigEntry| {
+            let (section, sub, name) = parts(&e.key);
+            section == "remote" && sub.is_some() && name == "uploadpack"
+        };
+        self.keys.iter().find(uploadpack).filter(|_| self.partial)
     }
 
     /// Rien à approuver : ni clé exécutable, ni crochet.
@@ -306,7 +323,7 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
         entries.extend(sub);
     }
     let mut c = Classified::default();
-    hash_hooks(&mut c, dirs).await?;
+    let mut includes = Vec::new();
     let untrusted =
         |e: &ConfigEntry| matches!(e.scope.as_str(), "local" | "worktree" | "submodule");
     let lfs_tainted = entries
@@ -315,10 +332,23 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
     let mut hooks_paths = Vec::new();
     for e in entries {
         let untrusted = untrusted(&e);
+        let (section, sub, name) = parts(&e.key);
+        let promisor = section == "remote" && sub.is_some() && name == "promisor";
+        if section == "extensions" && name == "partialclone" || promisor && e.value != "false" {
+            c.partial = true;
+        }
         if untrusted && is_hooks_path(&e.key) {
             hooks_paths.push(format!("core.hooksPath={}", e.value));
+        } else if untrusted && is_include(&e.key) {
+            if let Some(target) = include_target(&e, workspace) {
+                includes.push((format!("include:{}={}", e.key, e.value), target));
+            }
+            c.keys.push(e);
         } else if untrusted
-            && (is_unknown_command(&e.key, &e.value) || lfs_tainted && is_lfs_filter(&e.key))
+            && (is_unknown_command(&e.key, &e.value)
+                || lfs_tainted && is_lfs_filter(&e.key)
+                // Un sous-module en règle un : seul un `core.worktree` local ou de worktree est refusé.
+                || e.scope != "submodule" && is_core_worktree(&e.key))
         {
             c.keys.push(e);
         } else if is_executable(&e.key, &e.value) {
@@ -329,8 +359,34 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
             }
         }
     }
+    hash_hooks(&mut c, dirs, includes).await?;
     c.hooks.extend(hooks_paths);
     Ok(c)
+}
+
+/// `include.path`, `includeIf.<condition>.path`.
+fn is_include(key: &str) -> bool {
+    let (section, sub, name) = parts(key);
+    name == "path"
+        && (section == "include" && sub.is_none() || section == "includeif" && sub.is_some())
+}
+
+fn is_core_worktree(key: &str) -> bool {
+    key.eq_ignore_ascii_case("core.worktree")
+}
+
+/// Fichier que `e`, une inclusion, désigne, comme git le résout : `~/` depuis le `HOME` de git, relatif
+/// depuis le fichier qui l'inclut (`origin`, relatif à `workspace`). `None` : origine qui n'est pas un
+/// fichier.
+// ponytail: `~<utilisateur>/` et `%(prefix)/` lus comme relatifs (cible absente, empreinte `absent`) ;
+// l'inclusion reste refusée non approuvée, seule la détection d'un changement après approbation manque.
+fn include_target(e: &ConfigEntry, workspace: &Path) -> Option<PathBuf> {
+    let from = workspace.join(e.origin.strip_prefix("file:")?);
+    let home = super::exec::lookup(&[], "HOME").map(PathBuf::from);
+    Some(match (e.value.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => from.parent().unwrap_or(workspace).join(&e.value),
+    })
 }
 
 /// Chemin d'une ligne rendue par `git <args>` dans `cwd`, refusé hors UTF-8.
@@ -374,13 +430,33 @@ impl HookDir {
     }
 }
 
-/// Lit et hache les crochets de `dirs` hors du runtime, `HOOKS_WAIT` au plus.
-async fn hash_hooks(c: &mut Classified, dirs: Vec<HookDir>) -> Result<(), v1::Error> {
+/// Lit et hache les crochets de `dirs` et les cibles d'inclusion `includes` (`(étiquette, fichier)`) hors
+/// du runtime, `HOOKS_WAIT` au plus, sous les mêmes plafonds.
+async fn hash_hooks(
+    c: &mut Classified,
+    dirs: Vec<HookDir>,
+    includes: Vec<(String, PathBuf)>,
+) -> Result<(), v1::Error> {
     let task = tokio::task::spawn_blocking(move || {
         let mut budget = HOOKS_MAX;
-        dirs.into_iter()
-            .map(|d| Ok((d.named, hook_files(&d.dir, &d.prefix, &mut budget)?)))
-            .collect::<Result<Vec<_>, String>>()
+        let mut hashed = Vec::new();
+        for d in dirs {
+            hashed.push((d.named, hook_files(&d.dir, &d.prefix, &mut budget)?));
+        }
+        let mut targets = Vec::new();
+        for (label, path) in includes {
+            let sum = match std::fs::metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent".to_owned(),
+                Err(e) => return Err(format!("cannot read include {}: {e}", path.display())),
+                Ok(m) if !m.is_file() => {
+                    return Err(format!("include {} is not a regular file", path.display()));
+                }
+                Ok(_) => hash_file(&path, &mut budget)?,
+            };
+            targets.push((label, sum));
+        }
+        hashed.push((false, targets));
+        Ok(hashed)
     });
     let hashed = match tokio::time::timeout(HOOKS_WAIT, task).await {
         Ok(Ok(hashed)) => hashed,
@@ -551,7 +627,8 @@ pub(crate) fn neutralize(c: &Classified) -> Neutral {
         pair("gc.auto", "0"),
         pair("maintenance.auto", "false"),
     ];
-    let mut env = Vec::new();
+    // Une récupération à la demande d'un clone partiel ne passe ni par `--upload-pack` ni par le relevé.
+    let mut env = vec![("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned())];
     let kind = |e: &ConfigEntry| {
         let (section, _, name) = parts(&e.key);
         format!("{section}.{name}")
@@ -576,6 +653,10 @@ pub(crate) fn neutralize(c: &Classified) -> Neutral {
         let (section, sub, name) = parts(&e.key);
         match (section.as_str(), sub, name.as_str()) {
             ("credential", _, "helper") | ("remote", Some(_), "uploadpack" | "receivepack") => {}
+            // Refusées non approuvées (`Classified::unknown`) : jamais surchargées.
+            ("include", None, "path")
+            | ("includeif", Some(_), "path")
+            | ("core", None, "worktree") => {}
             ("core", None, "sshcommand") => {
                 let trusted = c.global.iter().rfind(|g| kind(g) == "core.sshcommand");
                 let ssh = trusted.map_or_else(|| SSH_COMMAND.to_owned(), |g| g.value.clone());
@@ -723,6 +804,7 @@ local\0file:.git/config\0y.flag\0";
             keys: vec![entry("local", "credential.helper", "evil")],
             hooks: Vec::new(),
             hook_files: Vec::new(),
+            partial: false,
             global: vec![
                 entry("system", "credential.helper", "manager"),
                 entry("global", "credential.helper", "osxkeychain"),
@@ -749,6 +831,7 @@ local\0file:.git/config\0y.flag\0";
             keys: vec![entry("local", "credential.https://h.com.helper", "evil")],
             hooks: Vec::new(),
             hook_files: Vec::new(),
+            partial: false,
             global: vec![
                 entry("global", "credential.helper", "osxkeychain"),
                 entry("global", "credential.https://github.com.helper", ""),
@@ -774,9 +857,12 @@ local\0file:.git/config\0y.flag\0";
                 keys: vec![entry("local", "core.sshcommand", "evil")],
                 hooks: Vec::new(),
                 hook_files: Vec::new(),
+                partial: false,
                 global,
             };
-            neutralize(&c).env
+            let env = neutralize(&c).env;
+            assert_eq!(env[0], ("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned()));
+            env[1..].to_vec()
         };
         let global = vec![entry("global", "core.sshcommand", "ssh -i k")];
         assert_eq!(
@@ -804,12 +890,16 @@ local\0file:.git/config\0y.flag\0";
             ],
             hooks: vec!["pre-commit".into()],
             hook_files: Vec::new(),
+            partial: false,
             global: Vec::new(),
         };
         let n = neutralize(&c);
         let config = flat(&n);
         assert!(n.packs);
-        assert_eq!(n.env, [("GIT_PROXY_COMMAND".to_owned(), String::new())]);
+        assert_eq!(
+            n.env[1..],
+            [("GIT_PROXY_COMMAND".to_owned(), String::new())]
+        );
         for pair in [
             "core.fsmonitor=false",
             "filter.Crypt.clean=",
@@ -876,8 +966,13 @@ local\0file:.git/config\0y.flag\0";
             "{inc:?}"
         );
         let c = classify(&repo).await.unwrap();
-        assert_eq!(c.keys.len(), 1, "{c:?}");
-        assert_eq!(c.keys[0].key, "diff.a.textconv");
+        let keys: Vec<&str> = c.keys.iter().map(|e| e.key.as_str()).collect();
+        // L'inclusion elle-même est relevée (refusée non approuvée), sa cible hachée.
+        assert_eq!(keys, ["include.path", "diff.a.textconv"], "{c:?}");
+        assert_eq!(c.unknown().unwrap().key, "include.path");
+        let target = &c.hook_files[0];
+        assert_eq!(target.0, "include:include.path=../inclus");
+        assert_ne!(target.1, "absent");
         assert_eq!(c.global[0].value, "osxkeychain");
         assert!(c.hooks.is_empty(), "{:?}", c.hooks);
     }
@@ -919,7 +1014,11 @@ local\0file:.git/config\0y.flag\0";
             .collect();
         assert_eq!(
             keys,
-            [("submodule", "core.editor"), ("submodule", "gpg.program")]
+            [
+                ("submodule", "core.editor"),
+                ("submodule", "include.path"),
+                ("submodule", "gpg.program")
+            ]
         );
         assert!(
             c.hooks

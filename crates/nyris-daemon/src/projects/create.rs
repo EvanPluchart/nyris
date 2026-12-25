@@ -384,6 +384,8 @@ struct Made {
     known: HashSet<String>,
     /// Dossiers partagés, peut-être liés dans le worktree : déliés avant que git ne l'efface.
     shared: Vec<String>,
+    /// `Neutral::env` de l'emplacement non approuvé (vide : approuvé), pour la défaite aussi.
+    env: Vec<(String, String)>,
 }
 
 impl Made {
@@ -462,6 +464,7 @@ async fn create_worktree(
         created: None,
         known: rows.into_iter().map(|w| w.id).collect(),
         shared: Vec::new(),
+        env: env.clone(),
     });
     op.set_label(&p.display);
     if let Some(from) = &origin.from {
@@ -882,7 +885,7 @@ async fn undo(ctx: &OpCtx, checkout: &CheckoutRow, made: Made) {
         } else {
             // `--force` deux fois : interrompu, `add` laisse un worktree verrouillé.
             let args = ["worktree", "remove", "--force", "--force"];
-            git::git(repo, &args, &[made.path.as_os_str()], Mode::Long).await
+            git::git_with(repo, &args, &[made.path.as_os_str()], Mode::Long, &made.env).await
         };
         if let Err(e) = removed {
             // Le dossier ne mène pas à notre inscription : mis là par un autre, ou entamé sans `.git`.
@@ -904,8 +907,8 @@ async fn undo(ctx: &OpCtx, checkout: &CheckoutRow, made: Made) {
         // Ailleurs que là où nous l'avons créée : quelqu'un d'autre s'en sert. Extraite ailleurs : git refuse.
         if tip.is_ok_and(|tip| tip.as_ref() == Some(start)) {
             let operands = [OsStr::new(&made.branch)];
-            let deleted = git::git(repo, &["branch", "-D"], &operands, Mode::Write).await;
-            if let Err(e) = deleted {
+            let deleted = git::git_with(repo, &["branch", "-D"], &operands, Mode::Write, &made.env);
+            if let Err(e) = deleted.await {
                 tracing::warn!(made.branch, "branche non retirée : {}", e.message);
             }
         }
@@ -1982,6 +1985,7 @@ pub(crate) mod tests {
                 created: bases::commit(&repo, "HEAD").await.unwrap(),
                 known: HashSet::new(),
                 shared: Vec::new(),
+                env: Vec::new(),
             };
             undo(&ctx, &checkout, made).await;
             assert!(path.join("moi").exists(), "{relative}");
@@ -2014,6 +2018,7 @@ pub(crate) mod tests {
             created: None,
             known: HashSet::new(),
             shared: shared.clone(),
+            env: Vec::new(),
         };
         let add = ["worktree", "add", "-q", "-b", "tester/x"];
         sh_git(&repo, &[&add[..], &[path.to_str().unwrap()]].concat());
@@ -2076,6 +2081,7 @@ pub(crate) mod tests {
             created: None,
             known: HashSet::new(),
             shared: Vec::new(),
+            env: Vec::new(),
         };
         undo(&ctx, &checkout, made).await;
         let gone = !path.exists();
@@ -2327,6 +2333,114 @@ pub(crate) mod tests {
         assert_eq!(e.code, "git_config_unknown", "{}", e.message);
         assert_eq!(fired(), [false; 3]);
         assert!(!dir.path().join("wt/repo/c").exists());
+    }
+
+    /// `includeIf "gitdir:**/worktrees/**"` : inactif au relevé (fait dans le checkout principal), actif dans
+    /// le nouvel espace. Non approuvé : refusé avant tout git, et le relevé le montre.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn conditional_include_refuses_unapproved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let marker = dir.path().join("smudge");
+        let included = dir.path().join("inclus");
+        let text = format!(
+            "[filter \"x\"]\n\tsmudge = touch '{}'; cat\n",
+            marker.display()
+        );
+        std::fs::write(&included, text).unwrap();
+        let key = "includeIf.gitdir:**/worktrees/**.path";
+        sh_git(&repo, &["config", key, included.to_str().unwrap()]);
+        std::fs::write(repo.join(".gitattributes"), "f filter=x\n").unwrap();
+        std::fs::write(repo.join("f"), "x\n").unwrap();
+        sh_git(&repo, &["add", "-A"]);
+        sh_git(&repo, &["commit", "-q", "--no-verify", "-m", "f"]);
+        let keys = crate::scm::config::classify(&repo).await.unwrap().keys;
+        assert!(
+            keys.iter().any(|e| e.key.starts_with("includeif.")),
+            "relevé muet : {keys:?}"
+        );
+        let e = made(&ctx, request("a")).await.unwrap_err();
+        assert_eq!(e.code, "git_config_unknown", "{}", e.message);
+        assert!(!marker.exists(), "filtre de l'inclusion lancé");
+    }
+
+    /// Clone partiel : `worktree add` récupère à la demande les objets manquants. Non approuvé, ni un distant
+    /// `ext::` ni un `uploadpack` local ne tournent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lazy_fetch_never_runs_unapproved() {
+        for variant in ["ext", "uploadpack"] {
+            let dir = tempfile::tempdir().unwrap();
+            let origin = repo(dir.path());
+            git::set_env(isolated_env(dir.path()));
+            sh_git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+            let url = format!("file://{}", origin.display());
+            let args = ["clone", "-q", "--filter=blob:none", &url, "clone"];
+            sh_git(dir.path(), &args);
+            let clone = dir.path().join("clone");
+            std::fs::write(origin.join("lourd"), "contenu").unwrap();
+            sh_git(&origin, &["add", "lourd"]);
+            sh_git(&origin, &["commit", "-q", "-m", "lourd"]);
+            sh_git(&clone, &["fetch", "-q", "origin"]);
+            let marker = dir.path().join("paresseux");
+            let touch = format!("touch '{}'", marker.display());
+            match variant {
+                "ext" => {
+                    sh_git(&clone, &["config", "protocol.ext.allow", "always"]);
+                    let ext = format!("ext::touch {}", marker.display());
+                    sh_git(&clone, &["config", "remote.origin.url", &ext]);
+                }
+                _ => {
+                    let pack = format!("{touch}; git-upload-pack");
+                    sh_git(&clone, &["config", "remote.origin.uploadpack", &pack]);
+                }
+            }
+            let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
+            workspaces(&ctx, dir.path(), "{}");
+            let _ = made(&ctx, request("a")).await;
+            assert!(
+                !marker.exists(),
+                "{variant} : récupération paresseuse lancée"
+            );
+        }
+    }
+
+    /// Création annulée : la défaite (`worktree remove`, `branch -D`) reste neutralisée.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_create_undoes_neutralized() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, ctx) = bench(dir.path());
+        let marker = dir.path().join("rt");
+        let hook = repo
+            .join(".git")
+            .join("hooks")
+            .join("reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = dir.path().join("bin");
+        let path = crate::projects::test_git::stuck_worktree_add(&bin);
+        let mut env = isolated_env(dir.path());
+        env.push(("PATH".into(), path));
+        git::set_env(env);
+        let mut events = ctx.projects.events();
+        let op = begin(&ctx, request("x")).await.unwrap();
+        let pid = bin.join("pid");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !pid.exists() {
+            assert!(std::time::Instant::now() < deadline, "git jamais lancé");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        operations::cancel(&ctx.projects, &op).unwrap();
+        assert_eq!(ended(&mut events).await.1.unwrap_err().code, "cancelled");
+        assert!(
+            !marker.exists(),
+            "reference-transaction lancé par la défaite"
+        );
     }
 
     /// `post-checkout` en échec : git sort en erreur, le worktree est complet ; gardé, avec un avertissement.

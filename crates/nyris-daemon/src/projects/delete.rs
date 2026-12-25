@@ -23,6 +23,7 @@ use super::runner::{ARCHIVE_TIMEOUT, ArchiveError, run_archive};
 use super::trust::Setup;
 use super::{bases, err, path_key, shared_files};
 use crate::db::{CheckoutRow, WorkspaceRow};
+use crate::scm;
 use crate::server::close_workspaces;
 
 /// Fichiers modifiés listés au plus.
@@ -118,14 +119,27 @@ fn status_paths(out: &str) -> Vec<String> {
     paths
 }
 
+/// Environnement de tout git de la suppression de `t` : `scm::neutral_env` du checkout principal et du
+/// worktree ; `git_config_unknown` et les autres refus du relevé arrêtent tout.
+async fn location_env(
+    ctx: &OpCtx,
+    t: &Target,
+    checkout: &CheckoutRow,
+) -> Result<Vec<(String, String)>, v1::Error> {
+    let paths = [Path::new(&checkout.path), Path::new(&t.ws.path)];
+    scm::neutral_env(&ctx.projects, &paths, &checkout.id).await
+}
+
 /// Changements non commités de `worktree`, sans nos liens partagés (git les voit comme des fichiers non
 /// suivis : `node_modules/` ne désigne qu'un dossier).
 async fn dirty_files(
     worktree: &Path,
     repo: &Path,
     shared: &[String],
+    env: &[(String, String)],
 ) -> Result<Vec<String>, v1::Error> {
-    let out = git::git(worktree, &["status", "--porcelain", "-z"], &[], Mode::Read).await?;
+    let args = ["status", "--porcelain", "-z"];
+    let out = git::git_with(worktree, &args, &[], Mode::Read, env).await?;
     let ours = |path: &str| {
         let rel = path.trim_end_matches('/');
         shared.iter().any(|d| d == rel) && shared_files::our_link(repo, worktree, rel) == Some(true)
@@ -154,10 +168,11 @@ pub(crate) async fn check(
     let (Some(checkout), "worktree") = (&t.checkout, t.mode) else {
         return Ok(v1::response::Result::DeleteCheck(c));
     };
+    let env = location_env(ctx, &t, checkout).await?;
     let (entry, _) = listed(&t).await?;
     let repo = Path::new(&checkout.path);
     c.branch = short(&entry).unwrap_or_default().into();
-    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo, &t.ws)).await?;
+    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo, &t.ws), &env).await?;
     c.dirty = !dirty.is_empty();
     c.dirty_files = dirty.into_iter().take(MAX_DIRTY).collect();
     // Script du checkout principal, comme Orca : celui du worktree vient d'une branche jamais relue.
@@ -190,8 +205,9 @@ pub(crate) async fn start(
         return Err(err("conflict", "this workspace is already being deleted"));
     }
     let repo = Path::new(&checkout.path);
+    let env = location_env(ctx, &t, &checkout).await?;
     settled(&t, repo).await?;
-    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo, &t.ws)).await?;
+    let dirty = dirty_files(Path::new(&t.ws.path), repo, &shared(repo, &t.ws), &env).await?;
     if !dirty.is_empty() && !req.force {
         let message = format!("{} uncommitted change(s) would be lost", dirty.len());
         return Err(err("dirty_worktree", message));
@@ -273,6 +289,7 @@ async fn delete(
         return Err(err("invalid_argument", "not a worktree"));
     };
     let (repo, path) = (Path::new(&checkout.path), Path::new(&ws.path));
+    let env = location_env(ctx, &t, checkout).await?;
     // La branche de l'espace : celle d'avant l'archive, qui a pu en changer.
     let original = settled(&t, repo).await?;
     let mut result = v1::OperationResult {
@@ -296,7 +313,7 @@ async fn delete(
     let name = name.to_string_lossy().into_owned();
     // Avant que git oublie la HEAD du worktree ; sans sauvegarde possible, rien n'est effacé.
     let saved = match entry.detached {
-        true => save_commits(repo, &entry.head, &name).await?,
+        true => save_commits(repo, &entry.head, &name, &env).await?,
         false => None,
     };
     // La sauvegarde reste, même en échec : `git worktree remove` a pu effacer `.git/worktrees/<id>`, et
@@ -307,7 +324,7 @@ async fn delete(
         }
         e
     };
-    remove(req, repo, path, &shared(repo, ws))
+    remove(req, repo, path, &shared(repo, ws), &env)
         .await
         .map_err(saved_on)?;
     let generated = generated(&name, &workspace_settings(&ctx.settings).naming);
@@ -327,7 +344,8 @@ async fn delete(
         }
         (None, Some(branch)) if merged(repo, ws, branch).await => {
             let operands = [OsStr::new(branch)];
-            let deleted = git::git(repo, &["branch", "-D"], &operands, Mode::Write).await;
+            let deleted = git::git_with(repo, &["branch", "-D"], &operands, Mode::Write, &env);
+            let deleted = deleted.await;
             if let Err(e) = deleted {
                 tracing::warn!(branch, "branche gardée : {}", e.message);
                 result.branch_kept = true;
@@ -407,6 +425,7 @@ async fn remove(
     repo: &Path,
     path: &Path,
     shared: &[String],
+    env: &[(String, String)],
 ) -> Result<(), v1::Error> {
     // Nos liens d'abord : git n'a pas à décider s'il les suit (une jonction, sous Windows).
     let unlinked = shared_files::unlink_shared(repo, path, shared);
@@ -420,7 +439,7 @@ async fn remove(
             if req.force {
                 args.push("--force");
             }
-            let removed = git::git(repo, &args, &[path.as_os_str()], Mode::Long).await;
+            let removed = git::git_with(repo, &args, &[path.as_os_str()], Mode::Long, env).await;
             // Sali depuis la vérification (par l'archive, par exemple).
             removed.map_err(|e| match e.message.contains("--force") && !req.force {
                 true => err("dirty_worktree", e.message),
@@ -453,7 +472,12 @@ async fn close_terminals(ctx: &OpCtx, workspace_id: &str) {
 /// HEAD détachée sur `head` : s'il porte des commits qu'aucune branche (locale ou distante) n'a, branche
 /// `nyris/sauvegarde-<nom>` (`-2`, `-3`… si prise) créée dessus, et rendue. Toute erreur, ou plus aucun
 /// nom libre : `Err`, et la suppression s'arrête.
-async fn save_commits(repo: &Path, head: &str, name: &str) -> Result<Option<String>, v1::Error> {
+async fn save_commits(
+    repo: &Path,
+    head: &str,
+    name: &str,
+    env: &[(String, String)],
+) -> Result<Option<String>, v1::Error> {
     let args = [
         "rev-list",
         "-n",
@@ -489,7 +513,7 @@ async fn save_commits(repo: &Path, head: &str, name: &str) -> Result<Option<Stri
             continue;
         }
         let operands = [OsStr::new(&branch), OsStr::new(head)];
-        git::git(repo, &["branch"], &operands, Mode::Write).await?;
+        git::git_with(repo, &["branch"], &operands, Mode::Write, env).await?;
         return Ok(Some(branch));
     }
     let message = format!("no free name for a backup branch of {head}: nothing deleted");
@@ -599,6 +623,8 @@ pub(crate) async fn branch_delete(
         return Err(err("invalid_argument", message));
     }
     let repo = Path::new(&checkout.path);
+    // Avant le verrou : le relevé lance git.
+    let env = scm::neutral_env(&ctx.projects, &[repo], &checkout.id).await?;
     let lock = git::write_lock(repo).await;
     let full = format!("refs/heads/{branch}");
     if bases::commit(repo, &full).await?.is_none() {
@@ -616,7 +642,7 @@ pub(crate) async fn branch_delete(
         &["branch", "-D"],
         &operands,
         Mode::Write,
-        &[],
+        &env,
     )
     .await?;
     Ok(v1::response::Result::Ok(v1::Empty {}))
@@ -731,6 +757,68 @@ mod tests {
 
     fn row(ctx: &OpCtx, id: &str) -> Option<WorkspaceRow> {
         ctx.projects.db().workspace(id).unwrap()
+    }
+
+    /// Dépôt non approuvé : `status` (relevé, suppression), `branch -D` et `worktree remove` ne lancent ni
+    /// `fsmonitor`, ni filtre `clean`, ni `reference-transaction` ; approuvé, `status` les lance.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_in_unapproved_repo_runs_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture("x", "tester/x");
+        let dir = f._dir.path();
+        std::fs::write(f.path.join(".gitattributes"), "f filter=x\n").unwrap();
+        std::fs::write(f.path.join("f"), "x\n").unwrap();
+        sh_git(&f.path, &["add", "-A"]);
+        sh_git(&f.path, &["commit", "-q", "--no-verify", "-m", "f"]);
+        sh_git(&f.repo, &["branch", "autre"]);
+        let marker = |m: &str| dir.join(m);
+        let touch = |m: &str| format!("touch '{}'", marker(m).display());
+        let hook = f
+            .repo
+            .join(".git")
+            .join("hooks")
+            .join("reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\n{}\n", touch("RT"))).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        sh_git(&f.repo, &["config", "core.fsmonitor", &touch("FSM")]);
+        sh_git(
+            &f.repo,
+            &[
+                "config",
+                "filter.x.clean",
+                &format!("{}; cat", touch("CLEAN")),
+            ],
+        );
+        let fired = || ["RT", "FSM", "CLEAN"].map(|m| marker(m).exists());
+        let stale = || {
+            let at = f.path.join("f");
+            let stamp = std::process::Command::new("touch")
+                .args(["-m", "-t", "202001010000"])
+                .arg(&at)
+                .status();
+            assert!(stamp.unwrap().success());
+        };
+        stale();
+        checked(&f.ctx).await;
+        let req = v1::BranchDelete {
+            project_id: "p".into(),
+            branch: "autre".into(),
+        };
+        branch_delete(&f.ctx, req).await.unwrap();
+        stale();
+        deleted(&f.ctx, super::tests::req(true)).await.unwrap();
+        assert_eq!(fired(), [false; 3], "non approuvé");
+        // Approuvé : les témoins tournent bien pour `status`.
+        let f = fixture("y", "tester/y");
+        let dir = f._dir.path();
+        let touch = |m: &str| format!("touch '{}'", dir.join(m).display());
+        sh_git(&f.repo, &["config", "core.fsmonitor", &touch("FSM")]);
+        let c = crate::scm::config::classify(&f.repo).await.unwrap();
+        crate::scm::approve_created(&f.ctx.projects, "c", &c);
+        checked(&f.ctx).await;
+        assert!(dir.join("FSM").exists(), "approuvé : fsmonitor attendu");
     }
 
     #[test]

@@ -328,10 +328,9 @@ pub(crate) async fn refresh(root: &Path, base: &Base, env: &[(String, String)]) 
     })
 }
 
-/// `env` : `Neutral::env` de l'emplacement, sur chaque git qui peut lancer un crochet, un filtre ou
-/// `fsmonitor`.
-// ponytail: `env` vient du relevé de `root` ; la configuration de portée `worktree` de l'arbre qui porte la
-// branche n'y est pas relevée (ses crochets et clés partagées, si).
+/// `env` : `Neutral::env` de l'emplacement non approuvé (vide : approuvé), sur chaque git qui peut lancer
+/// un crochet, un filtre ou `fsmonitor`. Non approuvé, une branche extraite dans un worktree lié n'avance
+/// pas : sa configuration de portée `worktree` n'est pas dans le relevé de `root`.
 async fn advance(
     root: &Path,
     local: &str,
@@ -353,7 +352,14 @@ async fn advance(
         Err(e) => return Err(e),
     }
     let list = git::worktrees(root).await?;
-    let Some(owner) = list.iter().find(|w| w.branch.as_deref() == Some(local)) else {
+    let owner = list.iter().find(|w| w.branch.as_deref() == Some(local));
+    // Le premier de la liste est le checkout principal.
+    let linked = owner.is_some_and(|o| list.first().is_some_and(|main| main.path != o.path));
+    if linked && !env.is_empty() {
+        let message = "base branch checked out in a linked worktree of an unapproved repository";
+        return Err(err("git_trust_required", message));
+    }
+    let Some(owner) = owner else {
         // `old` : une branche avancée entre-temps n'est pas écrasée.
         let args = ["update-ref", local, &new, &old];
         git::git_with(root, &args, &[], Mode::Write, env).await?;
@@ -752,6 +758,42 @@ mod tests {
         assert_eq!(resolve(&repo, "", None).await.unwrap(), "main");
         sh_git(&repo, &["branch", "-m", "main", "master"]);
         assert_eq!(resolve(&repo, "", None).await.unwrap(), "master");
+    }
+
+    /// L'arbre qui porte la branche de base est un worktree lié, à configuration de portée `worktree` jamais
+    /// relevée : non approuvé, il n'avance pas (et rien n'y tourne) ; approuvé, si.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_owner_not_advanced_unapproved() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let clone = clone(dir.path(), "clone");
+        sh_git(&clone, &["checkout", "-q", "-b", "autre"]);
+        let owner = dir.path().join("porteur");
+        sh_git(
+            &clone,
+            &["worktree", "add", "-q", owner.to_str().unwrap(), "main"],
+        );
+        sh_git(&clone, &["config", "extensions.worktreeConfig", "true"]);
+        let marker = dir.path().join("FSM");
+        let touch = format!("touch '{}'", marker.display());
+        sh_git(&owner, &["config", "--worktree", "core.fsmonitor", &touch]);
+        let base = pin(&clone, "origin/main").await.unwrap();
+        let unapproved = crate::scm::config::neutralize(&Default::default()).env();
+        for (env, want, ran) in [
+            (unapproved, Some(Refresh::SkippedError), false),
+            (Vec::new(), Some(Refresh::Updated), true),
+        ] {
+            sh_git(&origin, &["commit", "-q", "--allow-empty", "-m", "amont"]);
+            let _ = std::fs::remove_file(&marker);
+            fetch_base(&clone, &base, &Neutral::default())
+                .await
+                .unwrap();
+            let base = pin(&clone, "origin/main").await.unwrap();
+            assert_eq!(refresh(&clone, &base, &env).await, want);
+            assert_eq!(marker.exists(), ran);
+        }
     }
 
     #[tokio::test]

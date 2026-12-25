@@ -10,7 +10,7 @@ pub(crate) mod exec;
 pub(crate) mod version;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use admission::Admission;
@@ -147,7 +147,13 @@ pub(crate) async fn read_location(
     checkout_id: String,
 ) -> Result<Reader, v1::Error> {
     let r = located(projects, path, checkout_id).await?;
-    if let Some(e) = r.classified.unknown().filter(|_| !r.approved) {
+    // Git sans `GIT_NO_LAZY_FETCH` : l'`uploadpack` local d'un clone partiel tournerait à la demande.
+    let lazy = !projects
+        .scm
+        .git_version()
+        .is_some_and(version::honours_no_lazy_fetch);
+    let lazy = r.classified.lazy_uploadpack().filter(|_| lazy);
+    if let Some(e) = r.classified.unknown().or(lazy).filter(|_| !r.approved) {
         return Err(err(
             "git_config_unknown",
             format!(
@@ -157,6 +163,26 @@ pub(crate) async fn read_location(
         ));
     }
     Ok(r)
+}
+
+/// `Neutral::env` des emplacements `paths` du checkout `checkout_id` réunis (le checkout principal et un
+/// worktree lié, qui a sa configuration de portée `worktree`) ; vide si tous sont approuvés. Un refus de
+/// `read_location` refuse tout.
+pub(crate) async fn neutral_env(
+    projects: &Projects,
+    paths: &[&Path],
+    checkout_id: &str,
+) -> Result<Vec<(String, String)>, v1::Error> {
+    let mut union: Option<Neutral> = None;
+    for path in paths {
+        let r = read_location(projects, path.to_path_buf(), checkout_id.to_owned()).await?;
+        if !r.approved {
+            let n = union.get_or_insert_with(Neutral::default);
+            n.config.extend(r.neutral.config);
+            n.env.extend(r.neutral.env);
+        }
+    }
+    Ok(union.map(|n| n.env()).unwrap_or_default())
 }
 
 /// Relevé, approbation et neutralisation de `path`, sans refus.
@@ -746,29 +772,18 @@ mod tests {
         assert_eq!(e.code, "git_hooks_unreadable", "{}", e.message);
     }
 
-    /// `core.hooksPath=~<utilisateur>/…` : dossier résolu par git (son `HOME` de passwd), pas par Nyris ; un
-    /// crochet changé là redemande.
+    /// `core.hooksPath=~/…` : dossier résolu par git (avec le `HOME` de git, ici celui du test), pas par
+    /// Nyris ; un crochet changé là redemande. Le `HOME` réel n'est jamais touché.
     #[tokio::test]
     async fn hooks_path_is_resolved_by_git() {
         let b = bench();
-        let user = std::process::Command::new("id")
-            .arg("-un")
-            .output()
-            .unwrap();
-        let user = String::from_utf8(user.stdout).unwrap().trim().to_owned();
-        let home = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("eval echo ~{user}"))
-            .output()
-            .unwrap();
-        let home = std::path::PathBuf::from(String::from_utf8(home.stdout).unwrap().trim());
-        let there = tempfile::Builder::new()
-            .prefix(".nyris-test-")
-            .tempdir_in(&home)
-            .unwrap();
-        let name = there.path().file_name().unwrap().to_str().unwrap();
-        b.config("core.hooksPath", &format!("~{user}/{name}"));
-        b.script(&there.path().join("reference-transaction"), "UA");
+        let home = b.dir.path().join("maison");
+        let mut env = crate::projects::test_git::isolated_env(b.dir.path());
+        env.push(("HOME".into(), home.to_string_lossy().into_owned()));
+        crate::projects::git::set_env(env);
+        b.config("core.hooksPath", "~/crochets");
+        let hook = home.join("crochets").join("reference-transaction");
+        b.script(&hook, "UA");
         let hash = config::classify(&b.clone).await.unwrap().hash();
         b.projects
             .db()
@@ -776,11 +791,47 @@ mod tests {
             .unwrap();
         let read = || read_location(&b.projects, b.clone.clone(), "c".into());
         assert!(read().await.unwrap().approved);
-        b.script(&there.path().join("reference-transaction"), "UB");
+        b.script(&hook, "UB");
         assert!(
             !read().await.unwrap().approved,
             "crochet changé encore approuvé"
         );
+    }
+
+    /// `core.worktree` local : git écrirait l'arbre ailleurs que dans le dépôt ; refusé tant que
+    /// l'emplacement n'est pas approuvé.
+    #[tokio::test]
+    async fn local_core_worktree_refuses_unapproved() {
+        let b = bench();
+        let elsewhere = b.dir.path().join("ailleurs");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        b.config("core.worktree", elsewhere.to_str().unwrap());
+        let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+        let e = read().await.err().expect("core.worktree refusé");
+        assert_eq!(e.code, "git_config_unknown", "{}", e.message);
+        let hash = config::classify(&b.clone).await.unwrap().hash();
+        b.projects
+            .db()
+            .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
+            .unwrap();
+        assert!(read().await.unwrap().approved);
+    }
+
+    /// Clone partiel à `uploadpack` local, sur un git qui ignore `GIT_NO_LAZY_FETCH` : refusé non approuvé.
+    #[tokio::test]
+    async fn promisor_uploadpack_refuses_without_no_lazy_fetch() {
+        for (version, refused) in [((2, 44, 0), true), ((2, 43, 4), false), ((2, 44, 1), false)] {
+            let b = bench();
+            b.projects.scm.version.set(Some(version)).unwrap();
+            b.config("remote.origin.promisor", "true");
+            b.config("remote.origin.uploadpack", &b.touch("LZ"));
+            let r = read_location(&b.projects, b.clone.clone(), "c".into()).await;
+            assert_eq!(
+                r.err().map(|e| e.code),
+                refused.then(|| "git_config_unknown".to_owned()),
+                "{version:?}"
+            );
+        }
     }
 
     /// Pousser vers un dépôt local lance ses crochets de réception : refusé tant que l'emplacement n'est

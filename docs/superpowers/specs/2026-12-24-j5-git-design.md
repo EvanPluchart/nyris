@@ -325,16 +325,43 @@ d'arrière-plan avec `-c core.fsmonitor=`, valeur vide) :
       le statut des gros dépôts en dépend (Orca vide la clé partout, mais Orca ne classe pas la configuration) ;
     - filtres : `-c filter.<n>.clean= -c filter.<n>.smudge= -c filter.<n>.process= -c filter.<n>.required=false` ;
     - les autres clés : `-c <clé>=`.
-    - **Erratum (J5a, tâche 3, vérifié sur git 2.54) : `-c` ne passe pas toujours devant la valeur locale.** Pour
-      `remote.<n>.uploadpack`, `remote.<n>.receivepack` et `core.gitProxy`, git garde la **première** valeur lue, et
-      la configuration locale est lue avant la ligne de commande. Mécanismes retenus pour tout emplacement non
-      approuvé : `--upload-pack=git-upload-pack` (fetch, pull, ls-remote) et `--receive-pack=git-receive-pack`
-      (push) sur la ligne de commande ; `GIT_PROXY_COMMAND=` vide dès qu'un `core.gitProxy` local est vu (il coupe
-      aussi un `core.gitProxy` global) ; `-c submodule.recurse=false -c fetch.recurseSubmodules=false
-      -c push.recurseSubmodules=no`, car `--upload-pack` n'atteint pas un sous-module ; les crochets, toujours, par
-      `-c core.hooksPath=<dossier vide de Nyris>`. Aides d'identifiants : un `-c credential.<url>.helper=` vide toute
-      la liste, aides générales de confiance comprises ; donc un seul `-c credential.helper=` d'abord, puis chaque
-      aide `system` ou `global`, générale ou par URL, dans son ordre.
+    - **Erratum (J5a, tâche 3, vérifié sur git 2.54) : ni `-c` ni la liste du dessus ne suffisent.**
+      - **Surcharges.** Elles passent par `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`,
+        numérotées après un compte hérité, jamais en `-c` : `-c k=v` coupe au premier `=`, et une clé peut en
+        contenir (`filter.a=b.clean`).
+      - **Première valeur gardée.** Pour `remote.<n>.uploadpack`, `remote.<n>.receivepack` et `core.gitProxy`,
+        git garde la première valeur lue, et la configuration locale passe avant toute surcharge. D'où
+        `--upload-pack=git-upload-pack` (fetch, pull, ls-remote) et `--receive-pack=git-receive-pack` (push) sur la
+        ligne de commande, et `GIT_PROXY_COMMAND=` vide dès qu'un `core.gitProxy` local est vu (il coupe aussi un
+        `core.gitProxy` global).
+      - **Toujours, pour un emplacement non approuvé :** `core.hooksPath=<dossier vide de Nyris>` ;
+        `submodule.recurse=false`, `fetch.recurseSubmodules=false`, `push.recurseSubmodules=no` (`--upload-pack`
+        n'atteint pas un sous-module) ; `gc.auto=0`, `maintenance.auto=false` ; `GIT_NO_LAZY_FETCH=1` (une
+        récupération à la demande d'un clone partiel lance l'`uploadpack` local). `GIT_ALLOW_PROTOCOL` est posé sur
+        tout git, approuvé ou non.
+      - **Aides d'identifiants.** `credential.<url>.helper=` vide toute la liste, aides générales de confiance
+        comprises : donc une seule remise à zéro `credential.helper=` d'abord, puis chaque aide de confiance,
+        générale ou par URL, dans son ordre.
+      - **Clés ajoutées à la liste :** `hook.<n>.command` (neutralisé par `hook.<n>.enabled=false` et une commande
+        vide ; `core.hooksPath` ne l'arrête pas), `gc.recentObjectsHook`, `gpg.<f>.defaultKeyCommand`,
+        `lfs.extension.<x>.clean|smudge`, `lfs.customtransfer.<t>.path|args`, `lfs.standaloneTransferAgent`.
+        Une clé `lfs.*` non de confiance hors d'une courte liste inoffensive retire au filtre `lfs` son exemption.
+      - **Refus (fail closed), emplacement non approuvé.** Le code est `git_config_unknown` pour :
+        - une clé locale dont le dernier mot finit par `command`, `cmd`, `hook`, `program`, `helper` ou `driver`,
+          hors liste ;
+        - `include.path` et `includeIf.<condition>.path` (une condition inactive au relevé s'active dans un nouvel
+          espace ou sur une branche ; une cible suivie change pendant l'opération) ;
+        - un `core.worktree` local ;
+        - sur un git qui ignore `GIT_NO_LAZY_FETCH` (avant 2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4, et 2.44.0) : un
+          clone partiel à `uploadpack` local.
+
+        Le relevé est refusé (`git_failed`) pour une clé ou une valeur hors UTF-8. Il l'est aussi
+        (`git_hooks_unreadable`) pour un crochet qui n'est pas un fichier ordinaire, trop gros ou trop lent à
+        lire. Un push vers un dépôt local (il lance les crochets de réception du dépôt distant) rend
+        `git_trust_required`.
+      - **Empreinte approuvée.** Elle couvre, avec les clés, les noms et le contenu des crochets, chaque
+        `core.hooksPath` (dossier résolu par git) et la cible de chaque inclusion, en champs préfixés de leur
+        longueur.
   - **Aperçu de fusion** (`merge-tree`, §5.11) : il lance `merge.<n>.driver` et les filtres. Décision : traité comme
     `core.fsmonitor` — pourquoi : c'est une lecture sans geste d'écriture. Avec un pilote ou un filtre non approuvé,
     l'aperçu dit « Aperçu indisponible : configuration locale non approuvée » au lieu de le neutraliser (un pilote
