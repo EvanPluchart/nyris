@@ -958,7 +958,9 @@ impl NewWorkspace {
             })
             .ok();
         };
-        trust::prompt_setup(&setup, false, on, window, cx);
+        // Script local seul à côté des commandes : il ne part que case cochée.
+        let local_runs = !local_only || self.run_setup;
+        trust::prompt_setup(&setup, false, local_runs, on, window, cx);
         true
     }
 
@@ -1572,27 +1574,34 @@ pub(crate) mod tests {
     }
 
     /// Requêtes envoyées par chaque bouton de l'invite des onglets, la case « Lancer le setup »
-    /// réglée à `run` (`None` : laissée à la politique).
+    /// (sous « Avancé », présente) cochée ou décochée au clic selon `run` (`None` : laissée à la
+    /// politique), et si l'invite annonce le script local.
     fn local_tabs_sent(
         cx: &mut TestAppContext,
         policy: &str,
         run: Option<bool>,
-    ) -> Vec<(String, String)> {
+    ) -> Vec<(String, String, bool)> {
         let (_shell, cx) = crate::shell::tests::setup(cx, "[]");
         let mut out = Vec::new();
         for button in ["trust-skip", "trust-run"] {
             let (view, sent) = opened(cx, local_tabs_preview(policy));
             assert!(cx.debug_bounds("new-workspace-untrusted").is_none());
-            if let Some(run) = run {
-                view.update(cx, |v, _| v.run_setup = run);
+            click(cx, "new-workspace-advanced");
+            assert!(cx.debug_bounds("new-workspace-setup").is_some(), "la case");
+            if let Some(run) = run
+                && view.read_with(cx, |v, _| v.run_setup) != run
+            {
+                click(cx, "new-workspace-setup");
+                assert_eq!(view.read_with(cx, |v, _| v.run_setup), run, "cliquée");
             }
             cx.simulate_keystrokes("h o m a r d");
             click(cx, "new-workspace-create");
             frame(cx);
+            let local = cx.debug_bounds("trust-local").is_some();
             click(cx, button);
             let sent = sent.borrow();
             let req = &sent[0].0;
-            out.push((req.setup.clone(), req.approved_setup_hash.clone()));
+            out.push((req.setup.clone(), req.approved_setup_hash.clone(), local));
         }
         out
     }
@@ -1604,17 +1613,24 @@ pub(crate) mod tests {
         let hash = trust::tests::HASH.to_owned();
         assert_eq!(
             local_tabs_sent(cx, "run-by-default", None),
-            [("run".into(), String::new()), ("run".into(), hash)]
+            [
+                ("run".into(), String::new(), true),
+                ("run".into(), hash, true)
+            ]
         );
     }
 
-    /// Case décochée : le script local ne part pas, les commandes s'approuvent quand même.
+    /// Case décochée : le script local ne part pas, et l'invite ne l'annonce pas ; les commandes
+    /// s'approuvent quand même.
     #[gpui::test]
     fn unchecked_local_setup_not_run(cx: &mut TestAppContext) {
         let hash = trust::tests::HASH.to_owned();
         assert_eq!(
             local_tabs_sent(cx, "run-by-default", Some(false)),
-            [("skip".into(), String::new()), ("skip".into(), hash)]
+            [
+                ("skip".into(), String::new(), false),
+                ("skip".into(), hash, false)
+            ]
         );
     }
 
@@ -1624,7 +1640,10 @@ pub(crate) mod tests {
         let hash = trust::tests::HASH.to_owned();
         assert_eq!(
             local_tabs_sent(cx, "skip-by-default", None),
-            [("skip".into(), String::new()), ("skip".into(), hash)]
+            [
+                ("skip".into(), String::new(), false),
+                ("skip".into(), hash, false)
+            ]
         );
     }
 

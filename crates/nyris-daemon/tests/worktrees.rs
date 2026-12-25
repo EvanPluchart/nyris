@@ -1312,3 +1312,30 @@ async fn approved_tabs_with_local_setup_skipped() {
     assert_eq!(ws.setup_state, "");
     assert!(!Path::new(&ws.path).join("local-lance").exists());
 }
+
+/// Même chemin (`skip` avec une empreinte), empreinte fausse et « toujours » : rien n'est retenu,
+/// ni pour ce contenu ni pour le projet ; les commandes attendent, à cette création comme à la
+/// suivante.
+#[tokio::test]
+async fn wrong_hash_on_skip_records_nothing() {
+    let mut home = Home::new().await;
+    let f = home.with_worktree("wt", TABS).await;
+    let settings = v1::ProjectSettingsSet {
+        project_id: f.project.clone(),
+        local_setup: Some("touch local-lance".into()),
+        ..Default::default()
+    };
+    f.conn.project_settings_set(settings).await.unwrap();
+    let req = |name: &str, hash: &str| v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: name.into(),
+        setup: "skip".into(),
+        approved_setup_hash: hash.into(),
+        always_trust: true,
+        ..Default::default()
+    };
+    let result = created(&f.conn, req("a", "faux")).await;
+    assert_eq!(result.warnings, ["default_tabs_not_run"], "{result:?}");
+    let result = created(&f.conn, req("b", "")).await;
+    assert_eq!(result.warnings, ["default_tabs_not_run"], "{result:?}");
+}

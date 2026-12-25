@@ -95,16 +95,18 @@ pub(crate) fn review_commands(r: Review, window: &mut Window, cx: &mut App) {
 }
 
 /// `prompt` sur le script de setup `s`. Source `both` : `s.script` n'est que la part du fichier, et
-/// l'invite dit que le script local, jamais soumis à approbation, tourne après elle.
-/// `trust_only` : l'approbation ne lance rien (« Revoir » des commandes d'onglet).
+/// l'invite dit que le script local, jamais soumis à approbation, tourne après elle, si `local_runs`
+/// (faux : case « Lancer le setup » décochée, ou rien ne part). `trust_only` : l'approbation ne lance
+/// rien (« Revoir » des commandes d'onglet).
 pub(crate) fn prompt_setup(
     s: &v1::SetupInfo,
     trust_only: bool,
+    local_runs: bool,
     on: impl Fn(TrustChoice, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let local = s.source == "both";
+    let local = s.source == "both" && local_runs;
     let labels = setup_labels(&s.script, trust_only);
     open(&s.file, labels, &s.script, &s.hash, local, on, window, cx);
 }
@@ -669,7 +671,7 @@ fn review(
                         }
                     };
                     dismiss(window, cx);
-                    prompt_setup(&s, trust_only, on, window, cx);
+                    prompt_setup(&s, trust_only, !trust_only, on, window, cx);
                 }
                 Ok(s) => {
                     struct Unread;
