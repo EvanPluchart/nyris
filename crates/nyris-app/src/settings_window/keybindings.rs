@@ -796,7 +796,14 @@ fn rows(cx: &App) -> Vec<Row> {
                 keys: Vec::new(),
                 display: Vec::new(),
                 // Une action de la liste reliée sans contexte serait globale.
-                context: name.starts_with("sidebar::").then(|| "Sidebar".to_owned()),
+                context: [
+                    ("sidebar::", "Sidebar"),
+                    ("jump::", "JumpPalette"),
+                    ("status_bar::", "StatusBar"),
+                ]
+                .into_iter()
+                .find(|(prefix, _)| name.starts_with(prefix))
+                .map(|(_, context)| context.to_owned()),
                 source: None,
             });
         }
@@ -1409,6 +1416,33 @@ mod tests {
         let doc = read(&path);
         assert_eq!(doc.as_array().unwrap().len(), 1, "{doc}");
         assert_eq!(doc[0]["bindings"]["ctrl-j"], "sidebar::SelectNext", "{doc}");
+    }
+
+    /// Même règle pour la palette de saut et la barre d'état : une ligne désactivée par `null` garde
+    /// son contexte, et la relier y écrit (jamais une liaison globale, qui prendrait Ctrl-N ou Maj-F10
+    /// au terminal).
+    #[gpui::test]
+    fn unbound_jump_and_status_rows_keep_context(cx: &mut TestAppContext) {
+        let file = r#"[{"context":"JumpPalette","bindings":{"ctrl-n":null}},
+            {"context":"StatusBar","bindings":{"shift-f10":null,"menu":null}}]"#;
+        let (h, path, cx) = setup(cx, Some(file), false);
+        for (action, context, key) in [
+            ("jump::SelectNext", "JumpPalette", "ctrl-j"),
+            ("status_bar::OpenMenu", "StatusBar", "ctrl-shift-m"),
+        ] {
+            let unbound = row(cx, action, None);
+            assert_eq!(unbound.context.as_deref(), Some(context), "{action}");
+            capture_one(&h, cx, unbound, key);
+            validate(&h, cx);
+            let doc = read(&path);
+            let entry = doc
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["bindings"][key] == action)
+                .unwrap_or_else(|| panic!("{action} non écrit : {doc}"));
+            assert_eq!(entry["context"], context, "{doc}");
+        }
     }
 
     /// Relier une ligne par défaut de la liste : la nouvelle clé va dans le contexte `Sidebar`,

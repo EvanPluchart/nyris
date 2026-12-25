@@ -380,8 +380,8 @@ impl Shell {
         }
     }
 
-    /// Précédent (`back`) ou suivant de l'historique : le premier espace encore là (« Hors projet »,
-    /// ou un espace de l'instantané qui n'a pas disparu), sans nouvelle visite. Rien : rien.
+    /// Précédent (`back`) ou suivant de l'historique : le premier espace encore là (`space_alive`),
+    /// sans nouvelle visite. Rien : rien.
     pub(crate) fn history_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.current_space(cx);
         let projects = self.projects.read(cx);
@@ -1156,14 +1156,13 @@ impl Render for Shell {
     }
 }
 
-/// « Hors projet », ou un espace de l'instantané qui n'a pas disparu (`gone_at`).
+/// « Hors projet », ou un espace de l'instantané ni disparu ni d'un projet masqué (même règle que la
+/// palette).
 fn space_alive(projects: &ProjectsModel, id: &str) -> bool {
     id.is_empty()
-        || projects.snapshot().is_some_and(|s| {
-            s.workspaces
-                .iter()
-                .any(|w| w.id == id && w.gone_at.is_none())
-        })
+        || projects
+            .snapshot()
+            .is_some_and(|s| crate::jump::model::live(s, id))
 }
 
 /// ⌘1–9 : `GoToWorkspace1`…`9` vers `Shell::go_to_workspace`.
@@ -1303,6 +1302,8 @@ pub(crate) fn region(
         })
 }
 
+// ponytail: texte agrandi par le zoom dans la hauteur fixe de la barre de titre de gpui-kit
+// (`TITLE_BAR_HEIGHT`), à revoir si la vérification à 200 % la montre coupée.
 fn title_bar(hints: &Hints, title: &str, cx: &mut Context<Shell>) -> impl IntoElement {
     TitleBar::new().child(
         h_flex()
@@ -4158,6 +4159,30 @@ pub(crate) mod tests {
         // Les récents ne rendent jamais un espace oublié.
         let recent = shell.read_with(cx, |s, cx| s.recent_spaces(cx));
         assert_eq!(recent, ["lab", ""]);
+    }
+
+    /// A → B → C, le projet de B masqué entre-temps : précédent depuis C va à A, et B sort des
+    /// récents, comme dans la palette (`jump::model::live`).
+    #[gpui::test]
+    fn navigate_skips_space_of_hidden_project(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        activate(&shell, "api", cx);
+        activate(&shell, "w2", cx);
+        activate(&shell, "lab", cx);
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            let mut snap = m.snapshot().unwrap().clone();
+            let orca = snap.projects.iter_mut().find(|p| p.id == "p-orca").unwrap();
+            orca.hidden_at = Some(1);
+            m.set_snapshot(snap, cx);
+        });
+        frame(cx);
+        let recent = shell.read_with(cx, |s, cx| s.recent_spaces(cx));
+        assert!(!recent.iter().any(|id| id == "w2"), "{recent:?}");
+        cx.update(|window, cx| shell.update(cx, |s, cx| s.history_step(true, window, cx)));
+        frame(cx);
+        assert_eq!(space(&shell, cx), "api");
     }
 
     /// Un en-tête de projet ou de groupe déplié : tout se replie (« Épinglés » non) ; sinon tout se

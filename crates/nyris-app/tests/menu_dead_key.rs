@@ -27,6 +27,8 @@ mod probe {
     use std::ffi::CStr;
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, ExitStatus};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use objc2::encode::{Encode, Encoding};
     use objc2::rc::{Retained, autoreleasepool};
@@ -60,6 +62,9 @@ mod probe {
     const MISMOUNTED: i32 = 2;
     const NOT_COPIED: i32 = 3;
     const NOT_INSTALLED: i32 = 4;
+    /// Au-delà, l'enfant est tenu pour bloqué : il est tué et le test échoue (la CI ne reste pas
+    /// suspendue).
+    const CHILD_TIMEOUT: Duration = Duration::from_secs(20);
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -98,10 +103,22 @@ mod probe {
 
     fn run(mode: &str) -> ExitStatus {
         let exe = std::env::current_exe().expect("chemin du binaire de la sonde");
-        let status = Command::new(exe)
+        let mut child = Command::new(exe)
             .env(MODE, mode)
-            .status()
+            .spawn()
             .expect("lancement de la sonde");
+        let pid = child.id();
+        let (done, wait) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(child.wait());
+        });
+        let status = match wait.recv_timeout(CHILD_TIMEOUT) {
+            Ok(status) => status.expect("attente de la sonde"),
+            Err(_) => {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+                panic!("sonde bloquée ({mode}) : tuée après {CHILD_TIMEOUT:?}");
+            }
+        };
         assert_ne!(
             status.code(),
             Some(MISMOUNTED),
