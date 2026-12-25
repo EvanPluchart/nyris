@@ -118,8 +118,47 @@ pub(crate) fn is_executable(key: &str, value: &str) -> bool {
         | ("hook", Some(_), "command")
         | ("gc", None, "recentobjectshook") => true,
         ("submodule", Some(_), "update") => value.starts_with('!'),
+        // Lancés par `git-lfs` (revue de sécurité).
+        ("lfs", Some(sub), "clean" | "smudge") => has_prefix(sub, "extension."),
+        ("lfs", Some(sub), "path" | "args") => has_prefix(sub, "customtransfer."),
+        ("lfs", None, "standalonetransferagent") => true,
         _ => false,
     }
+}
+
+fn has_prefix(sub: &str, prefix: &str) -> bool {
+    sub.get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+/// Clé `lfs.*` que `git-lfs` lit sans rien lancer. Une autre, non de confiance, retire au filtre `lfs` son
+/// exemption (`plain_lfs`) : `git-lfs` lancé lirait sa configuration.
+fn harmless_lfs(key: &str) -> bool {
+    let (_, sub, name) = parts(key);
+    let plain =
+        sub.is_none_or(|s| !has_prefix(s, "extension.") && !has_prefix(s, "customtransfer."));
+    plain
+        && matches!(
+            name.as_str(),
+            "url"
+                | "pushurl"
+                | "access"
+                | "locksverify"
+                | "repositoryformatversion"
+                | "fetchinclude"
+                | "fetchexclude"
+                | "concurrenttransfers"
+                | "allowincompletepush"
+                | "basictransfersonly"
+        )
+}
+
+/// `filter.lfs.clean|smudge|process`.
+fn is_lfs_filter(key: &str) -> bool {
+    let (section, sub, name) = parts(key);
+    section == "filter"
+        && sub.is_some_and(|s| s.eq_ignore_ascii_case("lfs"))
+        && matches!(name.as_str(), "clean" | "smudge" | "process")
 }
 
 /// Derniers mots d'un nom de clé qui lance probablement une commande.
@@ -211,31 +250,39 @@ fn unreadable(what: &Path) -> v1::Error {
 
 /// Relève la configuration exécutable et les crochets de l'espace `workspace` : `git config --list
 /// --show-origin --show-scope -z` dans l'espace, puis la configuration de chaque sous-module
-/// (`<common>/modules/**/config`, par `--file`, inclusions suivies).
+/// (`<common>/modules/**/config`, par `--file`, inclusions suivies). Crochets illisibles, pas des fichiers
+/// ordinaires, trop gros ou trop lents à lire : `git_hooks_unreadable`, l'emplacement ne peut pas être
+/// approuvé.
 pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> {
     let list = ["config", "--list", "--show-origin", "--show-scope", "-z"];
     let out = read(workspace, list.iter().map(OsString::from).collect()).await?;
     let mut entries = parse_config_list(&out).ok_or_else(|| unreadable(workspace))?;
     let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let common = read(workspace, common.iter().map(OsString::from).collect()).await?;
-    let common = String::from_utf8(common).map_err(|_| unreadable(workspace))?;
-    let common = git::line(common)?;
-    let mut c = Classified::default();
-    c.add_hooks(&common.join("hooks"), "");
+    let common = read_path(workspace, &common).await?;
+    let mut dirs = vec![HookDir::named(common.join("hooks"), String::new())];
+    // `core.hooksPath` gagnant non de confiance : son dossier tel que git le résout (`~user`, `%(prefix)`,
+    // relatif à l'arbre de travail).
+    let winner = entries.iter().rfind(|e| is_hooks_path(&e.key));
+    if let Some(e) = winner.filter(|e| matches!(e.scope.as_str(), "local" | "worktree")) {
+        let args = ["rev-parse", "--path-format=absolute", "--git-path", "hooks"];
+        let dir = read_path(workspace, &args).await?;
+        dirs.push(HookDir::files(dir, format!("core.hooksPath={}/", e.value)));
+    }
     let mut modules = Vec::new();
     module_dirs(&common.join("modules"), &mut modules);
     for dir in modules {
         let config = dir.join("config");
-        let mut args: Vec<OsString> = vec!["config".into(), "--file".into(), config.into()];
-        let rest = [
-            "--includes",
-            "--list",
-            "--show-origin",
-            "--show-scope",
-            "-z",
-        ];
-        args.extend(rest.iter().map(OsString::from));
-        let out = read(workspace, args).await?;
+        let file = |rest: &[&str]| {
+            let mut args: Vec<OsString> = vec!["config".into(), "--file".into(), (&config).into()];
+            args.push("--includes".into());
+            args.extend(rest.iter().map(OsString::from));
+            args
+        };
+        let out = read(
+            workspace,
+            file(&["--list", "--show-origin", "--show-scope", "-z"]),
+        )
+        .await?;
         let mut sub = parse_config_list(&out).ok_or_else(|| unreadable(&dir))?;
         // `--file` rend la portée `command` : ici, la configuration locale d'un sous-module.
         for e in &mut sub {
@@ -243,31 +290,36 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
         }
         let rel = dir.strip_prefix(&common).unwrap_or(&dir);
         let rel = rel.to_string_lossy().replace('\\', "/");
-        c.add_hooks(&dir.join("hooks"), &format!("{rel}/hooks/"));
-        // `core.hooksPath` relatif : depuis l'arbre du sous-module (`core.worktree`, relatif à son dossier git).
-        let tree = sub
-            .iter()
-            .rfind(|e| e.key.eq_ignore_ascii_case("core.worktree"));
-        let tree = tree.map_or_else(|| dir.clone(), |e| dir.join(&e.value));
-        for e in sub.iter().filter(|e| is_hooks_path(&e.key)) {
-            c.add_files(
-                &hooks_dir(&e.value, &tree),
-                &format!("{rel}:core.hooksPath={}/", e.value),
-            );
+        dirs.push(HookDir::named(dir.join("hooks"), format!("{rel}/hooks/")));
+        if let Some(e) = sub.iter().rfind(|e| is_hooks_path(&e.key)) {
+            // Développé par git ; relatif : depuis l'arbre du sous-module (`core.worktree`, relatif à son
+            // dossier git).
+            let out = read(workspace, file(&["--type=path", "--get", "core.hooksPath"])).await?;
+            let value = String::from_utf8(out).map_err(|_| unreadable(&dir))?;
+            let tree = sub
+                .iter()
+                .rfind(|e| e.key.eq_ignore_ascii_case("core.worktree"));
+            let tree = tree.map_or_else(|| dir.clone(), |e| dir.join(&e.value));
+            let prefix = format!("{rel}:core.hooksPath={}/", e.value);
+            dirs.push(HookDir::files(tree.join(git::line(value)?), prefix));
         }
         entries.extend(sub);
     }
+    let mut c = Classified::default();
+    hash_hooks(&mut c, dirs).await?;
+    let untrusted =
+        |e: &ConfigEntry| matches!(e.scope.as_str(), "local" | "worktree" | "submodule");
+    let lfs_tainted = entries
+        .iter()
+        .any(|e| untrusted(e) && parts(&e.key).0 == "lfs" && !harmless_lfs(&e.key));
     let mut hooks_paths = Vec::new();
     for e in entries {
-        let untrusted = matches!(e.scope.as_str(), "local" | "worktree" | "submodule");
+        let untrusted = untrusted(&e);
         if untrusted && is_hooks_path(&e.key) {
-            if e.scope != "submodule" {
-                // Relatif : depuis l'arbre de travail, où git lance les crochets.
-                let dir = hooks_dir(&e.value, workspace);
-                c.add_files(&dir, &format!("core.hooksPath={}/", e.value));
-            }
             hooks_paths.push(format!("core.hooksPath={}", e.value));
-        } else if untrusted && is_unknown_command(&e.key, &e.value) {
+        } else if untrusted
+            && (is_unknown_command(&e.key, &e.value) || lfs_tainted && is_lfs_filter(&e.key))
+        {
             c.keys.push(e);
         } else if is_executable(&e.key, &e.value) {
             if untrusted {
@@ -281,50 +333,129 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
     Ok(c)
 }
 
-impl Classified {
-    /// Crochets de `dir` : noms (`hooks`) et contenus (`hook_files`).
-    fn add_hooks(&mut self, dir: &Path, prefix: &str) {
-        let files = hook_files(dir, prefix);
-        self.hooks.extend(files.iter().map(|(n, _)| n.clone()));
-        self.hook_files.extend(files);
-    }
-
-    /// Contenus seuls (`hook_files`) : le dossier d'un `core.hooksPath`, affiché par sa valeur.
-    fn add_files(&mut self, dir: &Path, prefix: &str) {
-        self.hook_files.extend(hook_files(dir, prefix));
-    }
+/// Chemin d'une ligne rendue par `git <args>` dans `cwd`, refusé hors UTF-8.
+async fn read_path(cwd: &Path, args: &[&str]) -> Result<PathBuf, v1::Error> {
+    let out = read(cwd, args.iter().map(OsString::from).collect()).await?;
+    let out = String::from_utf8(out).map_err(|_| unreadable(cwd))?;
+    git::line(out)
 }
 
 fn is_hooks_path(key: &str) -> bool {
     key.eq_ignore_ascii_case("core.hookspath")
 }
 
-/// Dossier d'un `core.hooksPath` : `~/` depuis `HOME`, relatif depuis `base`.
-fn hooks_dir(value: &str, base: &Path) -> PathBuf {
-    match (value.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
-        _ => base.join(value),
+/// Plafonds de lecture des crochets : par fichier, en tout, en temps.
+const HOOK_MAX: u64 = 1 << 20;
+const HOOKS_MAX: u64 = 16 << 20;
+const HOOKS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Dossier de crochets à lire ; `named` : ses noms vont aussi dans `hooks` (affichage).
+struct HookDir {
+    dir: PathBuf,
+    prefix: String,
+    named: bool,
+}
+
+impl HookDir {
+    fn named(dir: PathBuf, prefix: String) -> Self {
+        HookDir {
+            dir,
+            prefix,
+            named: true,
+        }
+    }
+
+    fn files(dir: PathBuf, prefix: String) -> Self {
+        HookDir {
+            dir,
+            prefix,
+            named: false,
+        }
     }
 }
 
-/// `(préfixe + nom, SHA-256 du contenu)` des crochets de `dir` (fichiers hors `*.sample`, liens suivis pour
-/// le contenu), triés. Un fichier illisible a l'empreinte `unreadable`.
-fn hook_files(dir: &Path, prefix: &str) -> Vec<(String, String)> {
-    let mut files: Vec<(String, String)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
-        .filter(|e| !e.file_name().to_string_lossy().ends_with(".sample"))
-        .map(|e| {
-            let name = format!("{prefix}{}", e.file_name().to_string_lossy());
-            let sum = std::fs::read(e.path())
-                .map_or_else(|_| "unreadable".to_owned(), |b| hex(&Sha256::digest(&b)));
-            (name, sum)
-        })
-        .collect();
+/// Lit et hache les crochets de `dirs` hors du runtime, `HOOKS_WAIT` au plus.
+async fn hash_hooks(c: &mut Classified, dirs: Vec<HookDir>) -> Result<(), v1::Error> {
+    let task = tokio::task::spawn_blocking(move || {
+        let mut budget = HOOKS_MAX;
+        dirs.into_iter()
+            .map(|d| Ok((d.named, hook_files(&d.dir, &d.prefix, &mut budget)?)))
+            .collect::<Result<Vec<_>, String>>()
+    });
+    let hashed = match tokio::time::timeout(HOOKS_WAIT, task).await {
+        Ok(Ok(hashed)) => hashed,
+        Ok(Err(e)) => Err(format!("hook reading failed: {e}")),
+        Err(_) => Err("hooks took too long to read".to_owned()),
+    };
+    for (named, files) in hashed.map_err(|m| err("git_hooks_unreadable", m))? {
+        if named {
+            c.hooks.extend(files.iter().map(|(n, _)| n.clone()));
+        }
+        c.hook_files.extend(files);
+    }
+    Ok(())
+}
+
+/// `(préfixe + nom, SHA-256 du contenu)` des crochets de `dir` (hors `*.sample` et dossiers ; liens
+/// suivis), triés. Dossier absent : aucun crochet. Dossier illisible, crochet qui n'est pas un fichier
+/// ordinaire, illisible, ou plafond dépassé (`budget`, décompté) : refus.
+fn hook_files(dir: &Path, prefix: &str, budget: &mut u64) -> Result<Vec<(String, String)>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot list {}: {e}", dir.display())),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".sample") {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::metadata(&path);
+        let meta = meta.map_err(|e| format!("cannot read hook {}: {e}", path.display()))?;
+        if meta.is_dir() {
+            continue;
+        }
+        files.push((format!("{prefix}{name}"), hash_file(&path, budget)?));
+    }
     files.sort();
-    files
+    Ok(files)
+}
+
+/// SHA-256 de `path`, fichier ordinaire (vérifié une fois ouvert, sans attendre une FIFO), lu au plus
+/// `HOOK_MAX` et `budget` octets.
+fn hash_file(path: &Path, budget: &mut u64) -> Result<String, String> {
+    use std::io::Read;
+    let failed = |e: std::io::Error| format!("cannot read hook {}: {e}", path.display());
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = open.open(path).map_err(failed)?;
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(format!("hook {} is not a regular file", path.display()));
+    }
+    let cap = HOOK_MAX.min(*budget);
+    let mut sha = Sha256::new();
+    let (mut read, mut chunk, mut file) = (0u64, [0u8; 8192], file.take(cap + 1));
+    loop {
+        let n = file.read(&mut chunk).map_err(failed)?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&chunk[..n]);
+        read += n as u64;
+    }
+    if read > cap {
+        return Err(format!("hook {} is too large to check", path.display()));
+    }
+    *budget -= read;
+    Ok(hex(&sha.finalize()))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -380,6 +511,18 @@ impl Neutral {
         if let Some(option) = option {
             cmd.args.insert(1, option.into());
         }
+        // Pousser vers un dépôt local lance ses crochets de réception, hors de toute neutralisation.
+        if self.packs && option == Some("--receive-pack=git-receive-pack") {
+            cmd.no_local_push = true;
+        }
+    }
+
+    /// Environnement d'un git de J3 (`git::git_with`) : `config` par `GIT_CONFIG_*`, puis `env`. Sans
+    /// `packs` : ces git ne vont pas au réseau.
+    pub(crate) fn env(&self) -> Vec<(String, String)> {
+        let mut env = super::exec::config_env(&self.env, &self.config);
+        env.extend(self.env.iter().cloned());
+        env
     }
 }
 

@@ -181,6 +181,9 @@ fn refusal_text(e: &ClientError) -> String {
             format!("Git 2.38 ou plus récent requis (trouvé : {})", found.trim_end_matches(')'))
         }
         "git_trust_required" => "Ce dépôt lance des commandes : approuvez-le d'abord".into(),
+        "git_hooks_unreadable" => {
+            "Crochets git illisibles, trop gros ou spéciaux : ce dépôt ne peut pas être approuvé".into()
+        }
         "git_config_unknown" => {
             "Ce dépôt règle une commande que Nyris ne sait pas neutraliser : approuvez-le d'abord"
                 .into()

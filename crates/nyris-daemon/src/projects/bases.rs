@@ -319,16 +319,25 @@ pub(crate) enum Refresh {
 /// rien à avancer (base locale, pas de branche `<b>`, déjà à jour). Extraite quelque part, elle avance
 /// avec son arbre, s'il n'a pas de fichier suivi modifié. Attend l'arbre `MERGE_WAIT` au plus ; ensuite, ou
 /// si ce futur est lâché, git finit seul (`git::detached`).
-pub(crate) async fn refresh(root: &Path, base: &Base) -> Option<Refresh> {
+pub(crate) async fn refresh(root: &Path, base: &Base, env: &[(String, String)]) -> Option<Refresh> {
     let (_, branch) = base.remote.as_ref()?;
-    let result = advance(root, &format!("refs/heads/{branch}"), &base.rev).await;
+    let result = advance(root, &format!("refs/heads/{branch}"), &base.rev, env).await;
     result.unwrap_or_else(|e| {
         tracing::warn!(branch, code = %e.code, "branche locale non avancée : {}", e.message);
         Some(Refresh::SkippedError)
     })
 }
 
-async fn advance(root: &Path, local: &str, to: &str) -> Result<Option<Refresh>, v1::Error> {
+/// `env` : `Neutral::env` de l'emplacement, sur chaque git qui peut lancer un crochet, un filtre ou
+/// `fsmonitor`.
+// ponytail: `env` vient du relevé de `root` ; la configuration de portée `worktree` de l'arbre qui porte la
+// branche n'y est pas relevée (ses crochets et clés partagées, si).
+async fn advance(
+    root: &Path,
+    local: &str,
+    to: &str,
+    env: &[(String, String)],
+) -> Result<Option<Refresh>, v1::Error> {
     let Some(old) = commit(root, local).await? else {
         return Ok(None);
     };
@@ -347,17 +356,17 @@ async fn advance(root: &Path, local: &str, to: &str) -> Result<Option<Refresh>, 
     let Some(owner) = list.iter().find(|w| w.branch.as_deref() == Some(local)) else {
         // `old` : une branche avancée entre-temps n'est pas écrasée.
         let args = ["update-ref", local, &new, &old];
-        git::git(root, &args, &[], Mode::Write).await?;
+        git::git_with(root, &args, &[], Mode::Write, env).await?;
         return Ok(Some(Refresh::Updated));
     };
     let args = ["status", "--porcelain", "--untracked-files=no"];
-    let status = git::git(&owner.path, &args, &[], Mode::Read).await?;
+    let status = git::git_with(&owner.path, &args, &[], Mode::Read, env).await?;
     if !status.is_empty() {
         return Ok(Some(Refresh::SkippedDirtyWorktree));
     }
     // Jamais tué : à mi-chemin, il laisserait l'arbre à moitié avancé.
     let args = ["merge", "--ff-only", "--quiet", &new];
-    let merge = git::detached(&owner.path, &args);
+    let merge = git::detached(&owner.path, &args, env);
     let merged = tokio::time::timeout(MERGE_WAIT, merge).await;
     merged.unwrap_or_else(|_| Err(err("git_timeout", "git merge still running")))?;
     Ok(Some(Refresh::Updated))
@@ -762,7 +771,7 @@ mod tests {
             fetch_base(&clone, &base, &Neutral::default())
                 .await
                 .unwrap();
-            refresh(&clone, &base).await
+            refresh(&clone, &base, &[]).await
         };
         let at = async |rev: &str| commit(&clone, rev).await.unwrap().unwrap();
         assert_eq!(next().await, None);
@@ -810,13 +819,16 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(refresh(&clone, &never).await, Some(Refresh::SkippedError));
+        assert_eq!(
+            refresh(&clone, &never, &[]).await,
+            Some(Refresh::SkippedError)
+        );
         // Base locale : ni récupérée, ni avancée.
         let main = pin(&clone, "main").await.unwrap();
         fetch_base(&clone, &main, &Neutral::default())
             .await
             .unwrap();
-        assert_eq!(refresh(&clone, &main).await, None);
+        assert_eq!(refresh(&clone, &main, &[]).await, None);
     }
 
     /// Configuration locale qui permet `ext::` (dépôt non approuvé) : la récupération de la base le refuse,

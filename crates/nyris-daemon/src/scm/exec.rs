@@ -86,6 +86,8 @@ pub(crate) struct GitCmd {
     pub stdin: Option<Vec<u8>>,
     pub queue: Queue,
     pub kind: Kind,
+    /// Transport `file` refusé (`Neutral::apply` d'un push non approuvé) : `git_trust_required`.
+    pub no_local_push: bool,
 }
 
 impl GitCmd {
@@ -99,6 +101,7 @@ impl GitCmd {
             stdin: None,
             queue,
             kind,
+            no_local_push: false,
         }
     }
 
@@ -141,7 +144,9 @@ impl GitCmd {
         // Après `env` de l'appelant : un `GIT_CONFIG_COUNT` posé là est compté, jamais écrasant.
         cmd.envs(config);
         // Tout genre : une lecture d'un clone partiel peut récupérer un objet manquant chez son distant.
-        cmd.env("GIT_ALLOW_PROTOCOL", TRANSPORTS);
+        let no_local = self.no_local_push;
+        let allowed = TRANSPORTS.split(':').filter(|t| !no_local || *t != "file");
+        cmd.env("GIT_ALLOW_PROTOCOL", allowed.collect::<Vec<_>>().join(":"));
         let permit = super::admission()
             .admit(self.queue, self.kind == Kind::Net)
             .await?;
@@ -155,6 +160,11 @@ impl GitCmd {
         }?;
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {
+            if no_local && stderr.contains("transport 'file' not allowed") {
+                let message =
+                    "pushing to a local repository runs its hooks: approve this repository first";
+                return Err(err("git_trust_required", message));
+            }
             return Err(err(git::failure_code(&stderr), redact(&stderr, None)));
         }
         let stderr = redact(&stderr, None).into_bytes();
@@ -164,7 +174,10 @@ impl GitCmd {
 
 /// `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>` de `config`, numérotées après celles
 /// héritées (`lookup`) ; rien si `config` est vide. Un compte hérité illisible est remplacé.
-fn config_env(extra: &[(String, String)], config: &[(String, String)]) -> Vec<(String, String)> {
+pub(super) fn config_env(
+    extra: &[(String, String)],
+    config: &[(String, String)],
+) -> Vec<(String, String)> {
     if config.is_empty() {
         return Vec::new();
     }

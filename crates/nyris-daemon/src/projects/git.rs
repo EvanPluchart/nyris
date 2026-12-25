@@ -51,22 +51,35 @@ pub(crate) async fn git(
     operands: &[&OsStr],
     mode: Mode,
 ) -> Result<String, v1::Error> {
+    git_with(cwd, args, operands, mode, &[]).await
+}
+
+/// `git`, `env` en plus (`Neutral::env` d'un emplacement non approuvé).
+pub(crate) async fn git_with(
+    cwd: &Path,
+    args: &[&str],
+    operands: &[&OsStr],
+    mode: Mode,
+    env: &[(String, String)],
+) -> Result<String, v1::Error> {
     let lock = match mode {
         Mode::Write | Mode::Long => Some(write_lock(cwd).await),
         Mode::Read | Mode::Net => None,
     };
-    git_locked(lock, cwd, args, operands, mode).await
+    git_locked(lock, cwd, args, operands, mode, env).await
 }
 
-/// `git`, sous le `write_lock` de `cwd` déjà pris : l'attente du verrou s'annule alors à part.
+/// `git_with`, sous le `write_lock` de `cwd` déjà pris : l'attente du verrou s'annule alors à part.
 pub(crate) async fn git_locked(
     lock: Option<OwnedMutexGuard<()>>,
     cwd: &Path,
     args: &[&str],
     operands: &[&OsStr],
     mode: Mode,
+    env: &[(String, String)],
 ) -> Result<String, v1::Error> {
-    let cmd = command(cwd, args, operands, mode);
+    let mut cmd = command(cwd, args, operands, mode);
+    cmd.envs(env.iter().cloned());
     exec(lock, cwd, cmd, mode, |_| {}).await
 }
 
@@ -115,8 +128,13 @@ async fn exec(
 
 /// `git <args>` dans l'arbre de l'utilisateur `cwd`, jamais coupé : lâcher le futur, ou arrêter le démon,
 /// laisse git finir seul. Donc sans `write_lock`, et sans sorties (plus personne ne les lirait).
-pub(crate) async fn detached(cwd: &Path, args: &[&str]) -> Result<(), v1::Error> {
+pub(crate) async fn detached(
+    cwd: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+) -> Result<(), v1::Error> {
     let mut cmd = command(cwd, args, &[], Mode::Write);
+    cmd.envs(env.iter().cloned());
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1426,7 +1444,7 @@ mod tests {
         set_env(vec![("PATH".into(), path)]);
         let file = |name: &str| dir.path().join(name);
         tokio::select! {
-            r = detached(dir.path(), &["merge"]) => panic!("{r:?}"),
+            r = detached(dir.path(), &["merge"], &[]) => panic!("{r:?}"),
             () = until("git lancé", || file("lance").exists()) => {}
         }
         std::fs::write(file("suite"), "").unwrap();

@@ -610,7 +610,15 @@ pub(crate) async fn branch_delete(
         return Err(err("conflict", message));
     }
     let operands = [OsStr::new(branch)];
-    git::git_locked(Some(lock), repo, &["branch", "-D"], &operands, Mode::Write).await?;
+    git::git_locked(
+        Some(lock),
+        repo,
+        &["branch", "-D"],
+        &operands,
+        Mode::Write,
+        &[],
+    )
+    .await?;
     Ok(v1::response::Result::Ok(v1::Empty {}))
 }
 

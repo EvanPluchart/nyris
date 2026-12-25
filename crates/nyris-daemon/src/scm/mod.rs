@@ -665,6 +665,164 @@ mod tests {
         }
     }
 
+    /// `lfs.extension.<x>.clean` (lancé par `git-lfs clean`) : exécutable, et le filtre `lfs` posé par
+    /// `git lfs install --local` n'est plus exempté ; une clé `lfs` inoffensive le laisse exempté.
+    #[tokio::test]
+    async fn lfs_command_keys_taint_the_lfs_filter() {
+        let b = bench();
+        b.config("filter.lfs.clean", "git-lfs clean -- %f");
+        b.config("filter.lfs.process", "git-lfs filter-process");
+        b.config("lfs.url", "https://lfs.example/x");
+        let keys = async || {
+            let c = config::classify(&b.clone).await.unwrap();
+            let keys: Vec<String> = c.keys.iter().map(|e| e.key.clone()).collect();
+            (keys, config::neutralize(&c).config)
+        };
+        assert_eq!(keys().await.0, Vec::<String>::new());
+        b.config("lfs.extension.x.clean", &b.touch("LX"));
+        let (keys, neutral) = keys().await;
+        for key in [
+            "lfs.extension.x.clean",
+            "filter.lfs.clean",
+            "filter.lfs.process",
+        ] {
+            assert!(keys.contains(&key.to_owned()), "{key} : {keys:?}");
+        }
+        for key in [
+            "filter.lfs.clean",
+            "filter.lfs.process",
+            "lfs.extension.x.clean",
+        ] {
+            assert!(neutral.contains(&(key.to_owned(), String::new())), "{key}");
+        }
+        for (key, value) in [
+            ("lfs.customtransfer.t.path", "x"),
+            ("lfs.customtransfer.t.args", "x"),
+            ("lfs.standalonetransferagent", "t"),
+        ] {
+            assert!(config::is_executable(key, value), "{key}");
+        }
+    }
+
+    /// Crochet qui n'est pas un fichier ordinaire (FIFO), ou trop gros : l'emplacement ne peut pas être
+    /// approuvé (`git_hooks_unreadable`), sans jamais bloquer le relevé.
+    #[tokio::test]
+    async fn unhashable_hooks_refuse_the_location() {
+        let b = bench();
+        let hooks = b.clone.join(".git").join("hooks");
+        let fifo = hooks.join("pre-commit");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Un lecteur bloqué sur la FIFO finit par lire « x » (sans quoi l'ancien code bloquerait le test).
+        let writer = fifo.clone();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            for _ in 0..100 {
+                let mut open = std::fs::OpenOptions::new();
+                let opened = open
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&writer);
+                if let Ok(mut f) = opened {
+                    let _ = f.write_all(b"x");
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+        let e = read().await.err().expect("FIFO refusée");
+        assert_eq!(e.code, "git_hooks_unreadable", "{}", e.message);
+        std::fs::remove_file(&fifo).unwrap();
+        assert!(read().await.is_ok());
+        std::fs::write(&fifo, vec![b'#'; 2 << 20]).unwrap();
+        let e = read().await.err().expect("crochet trop gros refusé");
+        assert_eq!(e.code, "git_hooks_unreadable", "{}", e.message);
+    }
+
+    /// `core.hooksPath=~<utilisateur>/…` : dossier résolu par git (son `HOME` de passwd), pas par Nyris ; un
+    /// crochet changé là redemande.
+    #[tokio::test]
+    async fn hooks_path_is_resolved_by_git() {
+        let b = bench();
+        let user = std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        let user = String::from_utf8(user.stdout).unwrap().trim().to_owned();
+        let home = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("eval echo ~{user}"))
+            .output()
+            .unwrap();
+        let home = std::path::PathBuf::from(String::from_utf8(home.stdout).unwrap().trim());
+        let there = tempfile::Builder::new()
+            .prefix(".nyris-test-")
+            .tempdir_in(&home)
+            .unwrap();
+        let name = there.path().file_name().unwrap().to_str().unwrap();
+        b.config("core.hooksPath", &format!("~{user}/{name}"));
+        b.script(&there.path().join("reference-transaction"), "UA");
+        let hash = config::classify(&b.clone).await.unwrap().hash();
+        b.projects
+            .db()
+            .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
+            .unwrap();
+        let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+        assert!(read().await.unwrap().approved);
+        b.script(&there.path().join("reference-transaction"), "UB");
+        assert!(
+            !read().await.unwrap().approved,
+            "crochet changé encore approuvé"
+        );
+    }
+
+    /// Pousser vers un dépôt local lance ses crochets de réception : refusé tant que l'emplacement n'est
+    /// pas approuvé (`git_trust_required`) ; récupérer n'en lance aucun.
+    #[tokio::test]
+    async fn push_to_a_local_remote_needs_approval() {
+        let b = bench();
+        for hook in ["pre-receive", "update", "post-receive"] {
+            b.script(&b.src.join(".git").join("hooks").join(hook), hook);
+        }
+        let run = async |approve: bool, args: &[&str]| {
+            let hash = config::classify(&b.clone).await.unwrap().hash();
+            if approve {
+                b.projects
+                    .db()
+                    .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
+                    .unwrap();
+            }
+            let r = read_location(&b.projects, b.clone.clone(), "c".into())
+                .await
+                .unwrap();
+            assert_eq!(r.approved, approve);
+            let mut cmd = GitCmd::new(&b.clone, Queue::Interactive, Kind::Net, args);
+            r.neutral.apply(&mut cmd);
+            cmd.run(None, |_| {}).await.map(|_| ())
+        };
+        let fired = || ["pre-receive", "update", "post-receive"].map(|h| b.marker(h).exists());
+        sh_git(&b.src, &["commit", "-q", "--allow-empty", "-m", "amont"]);
+        run(false, &["fetch", "origin"]).await.unwrap();
+        assert_eq!(fired(), [false; 3], "fetch : aucun crochet distant");
+        let push = ["push", "origin", "HEAD:refs/heads/pousse"];
+        let e = run(false, &push).await.unwrap_err();
+        assert_eq!(e.code, "git_trust_required", "{}", e.message);
+        assert_eq!(fired(), [false; 3]);
+        run(true, &push).await.unwrap();
+        assert_eq!(
+            fired(),
+            [true; 3],
+            "approuvé : les crochets distants tournent"
+        );
+    }
+
     /// Relevé, empreinte et approbation suivent l'emplacement : `Checkout.git_trust` reflète le dernier
     /// relevé, une clé modifiée redemande, `gesture_guard` refuse tant que ce n'est pas approuvé.
     #[tokio::test]
