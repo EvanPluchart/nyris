@@ -17,6 +17,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (5, include_str!("../migrations/0005_named_layouts.sql")),
     (6, include_str!("../migrations/0006_projects.sql")),
     (7, include_str!("../migrations/0007_worktrees.sql")),
+    (8, include_str!("../migrations/0008_tab_hints.sql")),
 ];
 
 pub struct Db {
@@ -35,6 +36,9 @@ pub struct TerminalRow {
     pub shell: ShellState,
     /// Espace de travail du terminal, `None` hors espace.
     pub workspace_id: Option<String>,
+    /// Titre et couleur de l'onglet qui l'adoptera (`TerminalCreate`), déjà nettoyés.
+    pub tab_title: Option<String>,
+    pub tab_color: Option<String>,
 }
 
 /// Repères de l'intégration au shell d'un terminal, gardés en base.
@@ -156,6 +160,20 @@ impl Db {
         Ok(())
     }
 
+    /// Titre et couleur d'onglet, posés à la création.
+    pub fn terminal_set_tab_hints(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        color: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE terminals SET tab_title = ?2, tab_color = ?3 WHERE id = ?1",
+            (id, title, color),
+        )?;
+        Ok(())
+    }
+
     /// Dossier courant suivi (OSC 7 ou inspection) : un shell relancé après un redémarrage y repart.
     pub fn terminal_set_cwd(&self, id: &str, cwd: &str) -> rusqlite::Result<()> {
         self.conn
@@ -201,7 +219,7 @@ impl Db {
     pub fn terminals(&self) -> rusqlite::Result<Vec<TerminalRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, cwd, background, exited_at IS NOT NULL, shell_ready, last_output, \
-             last_exit_code, last_phase, last_truncated, workspace_id FROM terminals \
+             last_exit_code, last_phase, last_truncated, workspace_id, tab_title, tab_color FROM terminals \
              ORDER BY created_at, id",
         )?;
         stmt.query_map([], |r| {
@@ -218,6 +236,8 @@ impl Db {
                     last_truncated: r.get(8)?,
                 },
                 workspace_id: r.get(9)?,
+                tab_title: r.get(10)?,
+                tab_color: r.get(11)?,
             })
         })?
         .collect()
@@ -302,5 +322,50 @@ impl Db {
         let value = f(self)?;
         tx.commit()?;
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    /// Base de J3 (migrations 1 à 7) avec un terminal : la 8 s'applique, ni titre ni couleur d'onglet.
+    #[test]
+    fn migration_0008_applies_on_0007_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nyris.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+            .unwrap();
+        for &(version, sql) in super::MIGRATIONS.iter().filter(|(v, _)| *v <= 7) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version) VALUES (?1)",
+                [version],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO terminals (id, cwd, background, created_at) VALUES ('t', '/tmp', 0, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = super::open(&path).unwrap();
+        let rows = db.terminals().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].tab_title.as_deref(), rows[0].tab_color.as_deref()),
+            (None, None)
+        );
+        // Écrits par `terminal_set_tab_hints`, relus.
+        db.terminal_set_tab_hints("t", Some("Serveur"), Some("green"))
+            .unwrap();
+        let row = db.terminals().unwrap().remove(0);
+        assert_eq!(
+            (row.tab_title.as_deref(), row.tab_color.as_deref()),
+            (Some("Serveur"), Some("green"))
+        );
     }
 }

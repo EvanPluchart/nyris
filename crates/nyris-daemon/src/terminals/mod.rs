@@ -681,6 +681,8 @@ impl Terminals {
                     meta.last_truncated = row.shell.last_truncated;
                     meta.last_exit_code = row.shell.last_exit_code;
                     meta.workspace_id = row.workspace_id;
+                    meta.tab_title = row.tab_title;
+                    meta.tab_color = row.tab_color;
                     drop(meta);
                     self.map().insert(row.id, term);
                 }
@@ -1106,9 +1108,18 @@ impl Terminals {
             (true, _) => home_dir(),
         };
         let workspace_id = workspace.map(|(id, _)| id);
+        // Titre et couleur d'onglet nettoyés : hors des noms connus, la couleur est jetée, sans erreur.
+        let tab_title = nyris_runtime::layout::clean_title(&req.tab_title);
+        let tab_color = nyris_runtime::tabs::clean_color(&req.tab_color).map(str::to_owned);
         if let Some(p) = &self.persist {
             p.db()
-                .terminal_insert_in(&id, &cwd, background, workspace_id.as_deref())
+                .in_transaction(|db| {
+                    db.terminal_insert_in(&id, &cwd, background, workspace_id.as_deref())?;
+                    if tab_title.is_some() || tab_color.is_some() {
+                        db.terminal_set_tab_hints(&id, tab_title.as_deref(), tab_color.as_deref())?;
+                    }
+                    Ok(())
+                })
                 .map_err(|e| error("db", e.to_string()))?;
         }
         let emu = Emulator::with_options(cols, rows, &self.emulator_options());
@@ -1124,7 +1135,11 @@ impl Terminals {
         );
         let term = match started {
             Ok(term) => {
-                term.meta().workspace_id = workspace_id.clone();
+                let mut meta = term.meta();
+                meta.workspace_id = workspace_id.clone();
+                meta.tab_title = tab_title;
+                meta.tab_color = tab_color;
+                drop(meta);
                 term
             }
             Err(e) => {
@@ -1197,8 +1212,8 @@ impl Terminals {
                     background: t.background,
                     shell_ready: meta.shell_ready,
                     workspace_id: meta.workspace_id.clone().unwrap_or_default(),
-                    // Titre et couleur d'onglet : pas encore gardés (vides = aucun).
-                    ..Default::default()
+                    tab_title: meta.tab_title.clone().unwrap_or_default(),
+                    tab_color: meta.tab_color.clone().unwrap_or_default(),
                 }
             })
             .collect();
