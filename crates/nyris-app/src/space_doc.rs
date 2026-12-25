@@ -738,6 +738,8 @@ impl SpaceDoc {
     /// déjà retenue garde son `before` : c'est l'actif que le démon connaît, celui qu'un document
     /// relu montre encore sans être pour autant un changement venu d'ailleurs.
     fn held_tab(&mut self, tab: String, before: Option<String>) -> Held {
+        // Accusée, l'activation retenue n'a plus de `before` à transmettre : le démon a la sienne.
+        self.prune();
         let held = self.held.take().unwrap_or_default();
         let before = held.tab.clone().map_or(before, |(_, b)| b);
         Held {
@@ -2347,6 +2349,23 @@ mod doc_tests {
         assert_eq!(t.sent().len(), 1);
         reload_after_conflict(&t, TABS, cx);
         assert_eq!(parsed(&t.sent()[0]).active.as_deref(), Some("t-d"));
+        assert_eq!(t.panes(cx), ["d"]);
+    }
+
+    /// Clic sur t-a écrit et accusé, puis clic sur t-d : le document relu (actif t-a, celui que le
+    /// démon a accusé) n'est pas un changement d'ailleurs ; t-d reste l'actif.
+    #[gpui::test]
+    fn click_after_acked_click_survives_reload(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        t.doc.update(cx, |doc, cx| doc.activate("t-a", cx));
+        cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(t.sent().len(), 1);
+        t.doc
+            .update(cx, |doc, _| doc.acked.store(doc.sent, Ordering::SeqCst));
+        t.doc.update(cx, |doc, cx| doc.activate("t-d", cx));
+        let acked = TABS.replace(r#""active":"t-b""#, r#""active":"t-a""#);
+        reload_after_conflict(&t, &acked, cx);
         assert_eq!(t.panes(cx), ["d"]);
     }
 
