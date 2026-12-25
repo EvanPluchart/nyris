@@ -122,7 +122,9 @@ message Layout { string tree_json = 1; uint64 version = 2; string name = 3; }
 // Diffusé après chaque `LayoutSet` réussi : l'arbre enregistré, `name` jamais vide. Une disposition
 // autre que `main` ne part qu'aux connexions qui annoncent `layout.named.v1` dans `Hello` (un ancien
 // client la prendrait pour la principale) ; `ws:*` et `ui.sidebar`, qu'à celles qui annoncent
-// `layout.workspace.v1`.
+// `layout.workspace.v1` ; `ui.windows`, qu'à celles qui annoncent `layout.tabs.v1`. Un document dont la
+// version (`v` de la racine, 2 à côté de `tabs`, 1 pour un arbre nu) dépasse le niveau de la connexion
+// (2 avec `layout.tabs.v1`, sinon 1) ne lui est jamais poussé.
 message LayoutChanged { string tree_json = 1; uint64 version = 2; string name = 3; }
 
 message Response {

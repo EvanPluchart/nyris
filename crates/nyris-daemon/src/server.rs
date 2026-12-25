@@ -1954,6 +1954,40 @@ mod tests {
         );
     }
 
+    /// `"v": null` vaut absent : un arbre nu qui le porte reste écrivable et poussé, même sans
+    /// `layout.tabs.v1`.
+    #[tokio::test]
+    async fn null_version_stays_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (mut writer, _, _writer_phase) = accepted(&state, J3_CAPS).await;
+        let (mut reader, _, _reader_phase) = accepted(&state, J3_CAPS).await;
+        let mut reader_seen = Vec::new();
+        // Abonné avant l'écriture (voir `level_one_client_cannot_overwrite_tabs`).
+        layout_set(
+            &mut reader,
+            0,
+            set("floating", "{}", None),
+            &mut reader_seen,
+        )
+        .await;
+        let null = r#"{"v":null,"terminal":"a"}"#;
+        let mut seen = Vec::new();
+        for (id, expected) in [(1, None), (2, Some(1))] {
+            let written = layout_set(&mut writer, id, set("main", null, expected), &mut seen).await;
+            assert!(
+                matches!(written, response::Result::Layout(_)),
+                "{written:?}"
+            );
+        }
+        until_changed(&mut reader, MAIN, &mut reader_seen).await;
+        assert!(
+            reader_seen
+                .iter()
+                .any(|l| l.name == MAIN && l.tree_json == null)
+        );
+    }
+
     /// `ui.windows` est un nom accepté, et son `LayoutChanged` ne part qu'aux clients `layout.tabs.v1`.
     #[tokio::test]
     async fn windows_layout_accepted_and_filtered() {

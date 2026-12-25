@@ -584,6 +584,9 @@ mod tests {
         // Avec `tabs`, jamais sous 2 ; `v` qui n'est pas un entier : trop récent.
         assert_eq!(doc_version(r#"{"v":1,"tabs":[]}"#), 2);
         assert_eq!(doc_version(r#"{"v":"3","tabs":[]}"#), u32::MAX);
+        // `"v": null` vaut absent : arbre nu 1, à côté de `tabs` 2.
+        assert_eq!(doc_version(r#"{"v":null,"terminal":"a"}"#), 1);
+        assert_eq!(doc_version(r#"{"v":null,"tabs":[]}"#), 2);
         assert!(matches!(
             parse_doc(r#"{"v":3.0,"tabs":[]}"#),
             Err(LayoutError::TooNew(_))

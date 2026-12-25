@@ -79,8 +79,8 @@ pub enum LayoutError {
     TooNew(u32),
 }
 
-/// Version du document `json` : `v` de la racine (2 au moins à côté de `tabs`, la plus haute s'il
-/// n'est pas un entier) ; arbre nu, vide ou illisible : 1.
+/// Version du document `json` : `v` de la racine (2 au moins à côté de `tabs`, `null` comme absent, la
+/// plus haute s'il n'est pas un entier) ; arbre nu, vide ou illisible : 1.
 pub fn doc_version(json: &str) -> u32 {
     serde_json::from_str(json).map_or(1, |value| version_of(&value))
 }
@@ -91,7 +91,7 @@ pub(crate) fn version_of(value: &Value) -> u32 {
         return 1;
     };
     let least = if object.contains_key("tabs") { 2 } else { 1 };
-    object.get("v").map_or(least, |v| {
+    object.get("v").filter(|v| !v.is_null()).map_or(least, |v| {
         v.as_u64()
             .map_or(u32::MAX, |v| u32::try_from(v).unwrap_or(u32::MAX))
             .max(least)
