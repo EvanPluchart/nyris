@@ -1987,6 +1987,20 @@ mod doc_tests {
         });
     }
 
+    /// Premier chargement en échec : montré comme lancé (jamais d'écran vide) ; le chargement
+    /// réussi suivant lance encore l'espace (un terminal, l'espace étant vide).
+    #[gpui::test]
+    fn failed_load_still_launches_next_time(cx: &mut TestAppContext) {
+        let doc = cx.new(|_| SpaceDoc::main());
+        doc.update(cx, |doc, cx| {
+            doc.format = Format::V2;
+            doc.load_failed(cx);
+            assert!(doc.launched, "état vide montré");
+            doc.apply("", &[], false, cx);
+            assert!(doc.loaded.created, "le chargement suivant lance l'espace");
+        });
+    }
+
     /// Terminal adopté seul dans un onglet par une relecture venue avant sa scission : remis dans
     /// celle-ci.
     #[gpui::test]

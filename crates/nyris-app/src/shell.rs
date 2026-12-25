@@ -1514,6 +1514,46 @@ pub(crate) mod tests {
         frame(cx);
     }
 
+    /// Menu ▾ « Nouveau… » ouvert, posé dans la barre d'onglets : Suppr, ⌫, F2 et Alt-←/→ n'y
+    /// atteignent pas les gestes de la barre (M3) ; sans démon ici, `CloseTab` reçue laisserait
+    /// l'avis « Démon déconnecté ».
+    #[gpui::test]
+    fn bar_keys_stay_out_of_new_menu(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        area.update(cx, |a, cx| a.doc.update(cx, |d, _| d.launched = true));
+        with_tabs(&area, TWO_TABS, cx);
+        cx.update(|window, _| window.activate_window());
+        let at = cx.debug_bounds("tab-new-more").unwrap().center();
+        cx.simulate_click(at, gpui::Modifiers::default());
+        frame(cx);
+        let in_menu = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                window
+                    .context_stack()
+                    .iter()
+                    .any(|c| c.contains("PopupMenu"))
+            })
+        };
+        assert!(in_menu(cx), "menu ▾ ouvert et focalisé");
+        for keys in ["delete", "backspace", "f2", "alt-left", "alt-right"] {
+            cx.simulate_keystrokes(keys);
+            frame(cx);
+            cx.update(|window, cx| {
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    0,
+                    "{keys} : geste de la barre"
+                );
+            });
+            assert!(
+                area.read_with(cx, |a, _| a.bar.renaming.is_none()),
+                "{keys}"
+            );
+        }
+        assert!(in_menu(cx), "menu toujours ouvert");
+    }
+
     /// F6 parcourt barre de gauche → onglets → zone → barre d'état ; la barre d'onglets cachée
     /// (arbre nu, aucun onglet) est sautée.
     #[gpui::test]

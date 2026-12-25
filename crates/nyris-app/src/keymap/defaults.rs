@@ -223,9 +223,9 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
     bindings.push(("delete", Box::new(CloseTab), Some("TabBar")));
     bindings.push(("shift-f10", Box::new(OpenTabMenu), Some("TabBar")));
     bindings.push(("menu", Box::new(OpenTabMenu), Some("TabBar")));
-    // Champ de renommage et menu de l'onglet, posés dans la barre : ses touches n'y vont pas (M3) ;
-    // celles de l'`Input`, plus profond, l'emportent toujours.
-    for context in ["TabRename", "TabMenu"] {
+    // Champ de renommage, menu de l'onglet et menu ▾ « Nouveau… » (`PopupMenu` du kit), posés dans
+    // la barre : ses touches n'y vont pas (M3) ; celles de l'`Input`, plus profond, l'emportent.
+    for context in ["TabRename", "TabMenu", "TabBar > PopupMenu"] {
         for keys in ["delete", "backspace", "alt-left", "alt-right", "f2"] {
             bindings.push((keys, Box::new(NoAction), Some(context)));
         }
@@ -501,6 +501,42 @@ mod tests {
             Some("TabMenu"),
         ),
         ("f2", "f2", "f2", "zed::NoAction", Some("TabMenu")),
+        // Menu ▾ « Nouveau… » (`PopupMenu` du kit), posé dans la barre : de même.
+        (
+            "delete",
+            "delete",
+            "delete",
+            "zed::NoAction",
+            Some("TabBar > PopupMenu"),
+        ),
+        (
+            "backspace",
+            "backspace",
+            "backspace",
+            "zed::NoAction",
+            Some("TabBar > PopupMenu"),
+        ),
+        (
+            "alt-left",
+            "alt-left",
+            "alt-left",
+            "zed::NoAction",
+            Some("TabBar > PopupMenu"),
+        ),
+        (
+            "alt-right",
+            "alt-right",
+            "alt-right",
+            "zed::NoAction",
+            Some("TabBar > PopupMenu"),
+        ),
+        (
+            "f2",
+            "f2",
+            "f2",
+            "zed::NoAction",
+            Some("TabBar > PopupMenu"),
+        ),
         (
             "cmd-t",
             "ctrl-shift-t",
@@ -1014,9 +1050,11 @@ mod tests {
                 found,
                 [
                     ("alt-left", "nyris::MoveTabLeft", Some("TabBar")),
+                    ("alt-left", "zed::NoAction", Some("TabBar > PopupMenu")),
                     ("alt-left", "zed::NoAction", Some("TabMenu")),
                     ("alt-left", "zed::NoAction", Some("TabRename")),
                     ("alt-right", "nyris::MoveTabRight", Some("TabBar")),
+                    ("alt-right", "zed::NoAction", Some("TabBar > PopupMenu")),
                     ("alt-right", "zed::NoAction", Some("TabMenu")),
                     ("alt-right", "zed::NoAction", Some("TabRename")),
                 ],
