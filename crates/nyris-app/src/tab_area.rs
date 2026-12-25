@@ -5186,8 +5186,15 @@ mod bar_tests {
         wait(&mut h, "commande en cours", |h| {
             h.cx.debug_bounds("tab-hover-busy").is_some()
         });
-        let width = h.cx.debug_bounds("tab-1").unwrap().size.width;
-        assert!(width <= px(220.), "l'onglet reste borné : {width:?}");
+        // Titre coupé dans son onglet, ✕ compris : la carte n'élargit rien.
+        let tab = h.cx.debug_bounds("tab-1").unwrap();
+        for inner in ["tab-title-1", "tab-close-1"] {
+            let b = h.cx.debug_bounds(inner).unwrap();
+            assert!(
+                b.right() <= tab.right() && b.left() >= tab.left(),
+                "{inner} {b:?} hors de l'onglet {tab:?}"
+            );
+        }
     }
 
     /// « Fermer les autres » : les panneaux occupés des onglets cachés (sans vue) sont nommés par
