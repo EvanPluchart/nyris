@@ -3923,6 +3923,44 @@ pub(crate) mod tests {
         assert!(t_l2_shown(cx, &link, &a), "t-l2 montré après la relecture");
     }
 
+    /// Résiduel I4 : une fenêtre d'onglets restaurée seule sur son espace, terminal vivant : son
+    /// lancement retenu ne la laisse pas blanche, sa zone est peinte avec la vue du terminal.
+    #[gpui::test]
+    fn lone_tab_window_shows_its_tabs(cx: &mut TestAppContext) {
+        const DOC: &str = r#"{"windows":[{"id":"w-1","kind":"full","space":"api",
+            "bounds":{"x":40,"y":60,"w":1000,"h":700},"state":"windowed"},
+            {"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l1",
+            "bounds":{"x":80,"y":90,"w":700,"h":500},"state":"windowed"}]}"#;
+        const LAB: &str = r#"{"v":2,"tabs":[{"id":"t-l1","window":"w-2",
+            "tree":{"terminal":"l1","active":true}}],"active":"t-l1"}"#;
+        let api = tabs_json(&["a1"]);
+        let fake = Fake::new(
+            cx,
+            &[("ws:lab", LAB), ("ws:api", &api), ("ui.windows", DOC)],
+            vec![in_space("l1", "lab"), in_space("a1", "api")],
+        );
+        let link = launched(cx, &fake);
+        cx.update(install);
+        first(cx, &link);
+        until(cx, "fenêtre d'onglets ouverte", |cx| {
+            wins(cx, &link).iter().any(|w| w.0 == "w-2")
+        });
+        let b = win_of(cx, &link, "w-2");
+        until(cx, "lab lu par la fenêtre d'onglets", |cx| {
+            cx.update(|cx| space_doc("lab", cx))
+                .is_some_and(|d| d.read_with(cx, |d, _| d.loaded.count >= 1))
+        });
+        settled(cx, &link);
+        cx.run_until_parked();
+        let area = area_of(cx, &b).unwrap();
+        assert!(
+            !area.read_with(cx, |a, cx| a.is_loading(cx)),
+            "zone peinte, pas en chargement"
+        );
+        assert_eq!(views(cx, &b, &Shell::layout_of("lab")), Some(1));
+        assert_eq!(fake.asked("TerminalCreate"), 0);
+    }
+
     /// Vague finale I4 : une fenêtre d'onglets restaurée seule sur son espace, dont l'unique panneau
     /// est fini : aucun terminal lancé derrière l'utilisateur ; la complète qui monte l'espace
     /// ensuite en ouvre un.

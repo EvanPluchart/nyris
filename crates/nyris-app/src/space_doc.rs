@@ -1660,9 +1660,15 @@ impl SpaceDoc {
             self.forget_exited(id.clone(), cx).detach();
         }
         // Lu sans être montré : le lancement attend le premier affichage.
-        let shown = !self.quiet && !self.hold_launch;
-        let launching = shown && (!self.launched || std::mem::take(&mut self.relaunch));
-        self.launched |= shown;
+        // Retenu : montré (la zone se peint), le lancement reporté au prochain affichage (`unhide`,
+        // `reshow`), comme après un premier chargement en échec.
+        let on_hold = !self.quiet && self.hold_launch;
+        let launching =
+            !self.quiet && !on_hold && (!self.launched || std::mem::take(&mut self.relaunch));
+        if on_hold && !self.launched {
+            self.relaunch = true;
+        }
+        self.launched |= !self.quiet;
         // Ce qui s'écrit : le document accordé ; un arbre nu lu n'est réécrit en v2 qu'à une vraie
         // modification (documents comparés, pas leur texte) ; l'actif d'un champ
         // (`set_active_local`) n'y est pas.
