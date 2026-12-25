@@ -387,16 +387,11 @@ impl Connection {
     }
 
     /// `name` est la principale, ou le démon connaît les dispositions nommées ; une disposition d'espace
-    /// ou la barre exige en plus `CAP_LAYOUT_WORKSPACE`, `ui.windows` exige `CAP_LAYOUT_TABS`
-    /// (`unsupported` sinon).
+    /// ou la barre exige en plus `CAP_LAYOUT_WORKSPACE`, `ui.windows` `CAP_LAYOUT_TABS`.
     fn named_layouts(&self, name: &str) -> Result<(), ClientError> {
-        if name == layout::WINDOWS && !self.supports(nyris_protocol::CAP_LAYOUT_TABS) {
-            return Err(ClientError::Daemon(v1::Error {
-                code: "unsupported".into(),
-                message: format!("disposition {name} non prise en charge par ce démon"),
-            }));
-        }
-        let cap = if name == layout::SIDEBAR || layout::layout_workspace_id(name).is_some() {
+        let cap = if name == layout::WINDOWS {
+            nyris_protocol::CAP_LAYOUT_TABS
+        } else if name == layout::SIDEBAR || layout::layout_workspace_id(name).is_some() {
             nyris_protocol::CAP_LAYOUT_WORKSPACE
         } else {
             nyris_protocol::CAP_LAYOUT_NAMED
@@ -1127,7 +1122,8 @@ mod tests {
         assert!(sent.is_empty(), "{} octets envoyés", sent.len());
     }
 
-    /// Démon sans `layout.tabs.v1` (J3) : `ui.windows` refusé sur place, `unsupported`, rien d'envoyé.
+    /// Démon sans `layout.tabs.v1` (J3) : `ui.windows` refusé sur place, `unknown_method` (« Démon trop
+    /// ancien » dans l'app), rien d'envoyé.
     #[test]
     fn windows_layout_needs_tabs_cap() {
         tokio::runtime::Builder::new_current_thread()
@@ -1156,12 +1152,12 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let code = |r| match r {
             Poll::Ready(Err(ClientError::Daemon(e))) => e.code,
-            other => panic!("unsupported attendu : {other:?}"),
+            other => panic!("unknown_method attendu : {other:?}"),
         };
         let get = std::pin::pin!(conn.layout_get_in(layout::WINDOWS)).poll(&mut cx);
-        assert_eq!(code(get.map(|r| r.map(drop))), "unsupported");
+        assert_eq!(code(get.map(|r| r.map(drop))), "unknown_method");
         let set = std::pin::pin!(conn.layout_set_in(layout::WINDOWS, "{}", None)).poll(&mut cx);
-        assert_eq!(code(set.map(|r| r.map(drop))), "unsupported");
+        assert_eq!(code(set.map(|r| r.map(drop))), "unknown_method");
         drop(conn);
         let mut sent = Vec::new();
         daemon.read_to_end(&mut sent).await.unwrap();

@@ -46,7 +46,7 @@ message HelloAck {
   // "project.worktree.v1" : worktrees et scripts (`WorkspaceCreate`…, `OperationProgress`,
   // `OperationDone`).
   // "layout.tabs.v1" : documents de disposition v2 (onglets, `"v": 2`) et `ui.windows` ; sans elle
-  // côté client, le démon lui refuse d'écrire un document v2 et ne lui pousse ni ce document ni
+  // côté client, le démon lui refuse d'écrire sur un document v2 et ne lui pousse ni ce document ni
   // `ui.windows`.
   // Les cinq dernières sont annoncées aussi par le client dans `Hello` : sans elles, le démon ne lui
   // pousse pas les événements correspondants.

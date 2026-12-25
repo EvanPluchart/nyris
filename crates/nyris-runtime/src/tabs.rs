@@ -117,16 +117,20 @@ pub fn parse_doc(json: &str) -> Result<Option<Doc>, LayoutError> {
         Value::Array(tabs) => Some(tabs),
         _ => None,
     })?
-    .unwrap_or_default()
-    .into_iter()
-    .map(tab_from)
-    .collect::<Result<_, _>>()?;
-    Ok(Some(Doc {
-        tabs,
+    .unwrap_or_default();
+    let mut doc = Doc {
+        tabs: Vec::with_capacity(tabs.len()),
         active: take(&mut root, "active", string)?,
         mru: take(&mut root, "mru", |v| serde_json::from_value(v).ok())?.unwrap_or_default(),
         extra: root,
-    }))
+    };
+    for tab in tabs {
+        let mut tab = tab_from(tab)?;
+        // Identifiant en double : le premier le garde, les suivants sont renommés.
+        tab.id = doc.free_id(&tab.id);
+        doc.tabs.push(tab);
+    }
+    Ok(Some(doc))
 }
 
 fn tab_from(value: Value) -> Result<Tab, LayoutError> {
@@ -135,13 +139,18 @@ fn tab_from(value: Value) -> Result<Tab, LayoutError> {
     };
     let id = take(&mut object, "id", string)?.ok_or_else(|| malformed("id"))?;
     let tree = tree_from(object.remove("tree").ok_or_else(|| malformed("tree"))?)?;
+    let stored = take(&mut object, "color", string)?;
+    let color = stored.as_deref().and_then(clean_color);
+    if let (None, Some(stored)) = (color, stored) {
+        // Nom inconnu (couleur d'une version future) : aucune ici, mais gardé tel quel à l'écriture.
+        object.insert("color".into(), stored.into());
+    }
     Ok(Tab {
         id,
         tree,
         title: take(&mut object, "title", string)?,
         label: take(&mut object, "label", string)?,
-        // Nom inconnu (couleur d'une version future, hexadécimal) : aucune.
-        color: take(&mut object, "color", string)?.and_then(|c| clean_color(&c)),
+        color,
         pinned: take(&mut object, "pinned", |v| v.as_bool())?.unwrap_or(false),
         zoomed: take(&mut object, "zoomed", string)?,
         window: take(&mut object, "window", string)?,
@@ -165,7 +174,7 @@ fn tree_from(value: Value) -> Result<Node, LayoutError> {
     layout::tree_from(value)
 }
 
-/// Clé connue `key`, retirée de `object` ; de mauvais type : illisible.
+/// Clé connue `key`, retirée de `object` ; `null` vaut absente ; de mauvais type : illisible.
 fn take<T>(
     object: &mut Map<String, Value>,
     key: &str,
@@ -173,6 +182,7 @@ fn take<T>(
 ) -> Result<Option<T>, LayoutError> {
     object
         .remove(key)
+        .filter(|v| !v.is_null())
         .map(|v| read(v).ok_or_else(|| malformed(key)))
         .transpose()
 }
@@ -262,8 +272,9 @@ pub fn reconcile_doc(
         {
             continue;
         }
+        let id = doc.free_id(&tab_id_for(&t.terminal_id));
         doc.insert_tab(
-            new_tab(&t.terminal_id, Some(&t.tab_title), Some(&t.tab_color)),
+            new_tab(id, &t.terminal_id, Some(&t.tab_title), Some(&t.tab_color)),
             false,
         );
         present.push(t.terminal_id.clone());
@@ -278,9 +289,9 @@ pub fn reconcile_doc(
     (Some(doc), finished)
 }
 
-/// Onglet du seul terminal `terminal`, actif ; titre et couleur nettoyés.
-fn new_tab(terminal: &str, label: Option<&str>, color: Option<&str>) -> Tab {
-    let mut tab = Tab::new(tab_id_for(terminal), layout::add_pane(None, terminal));
+/// Onglet `id` du seul terminal `terminal`, actif ; titre et couleur nettoyés.
+fn new_tab(id: String, terminal: &str, label: Option<&str>, color: Option<&str>) -> Tab {
+    let mut tab = Tab::new(id, layout::add_pane(None, terminal));
     tab.label = label.and_then(layout::clean_title);
     tab.color = color.and_then(clean_color);
     tab
@@ -317,6 +328,17 @@ impl Doc {
             .iter()
             .position(|t| !t.pinned)
             .unwrap_or(self.tabs.len())
+    }
+
+    /// `base` s'il est libre, sinon le premier libre de `base-2`, `base-3`…
+    fn free_id(&self, base: &str) -> String {
+        (1..)
+            .map(|n| match n {
+                1 => base.to_owned(),
+                n => format!("{base}-{n}"),
+            })
+            .find(|id| self.tab(id).is_none())
+            .expect("un identifiant libre")
     }
 
     fn position(&self, id: &str) -> Option<usize> {
@@ -401,6 +423,7 @@ impl Doc {
     pub fn set_color(&mut self, id: &str, color: Option<&str>) {
         if let Some(tab) = self.tab_mut(id) {
             tab.color = color.and_then(clean_color);
+            tab.extra.remove("color");
         }
     }
 
@@ -433,11 +456,17 @@ impl Doc {
     }
 }
 
-/// Onglet `tab_id_for(terminal)` du seul terminal `terminal`, en fin de barre, actif (⌘T et `nyris
-/// term new`).
+/// Onglet `tab_id_for(terminal)` (suffixé s'il est pris) du seul terminal `terminal`, en fin de barre,
+/// actif (⌘T et `nyris term new`). Terminal déjà dans un onglet (nouvel essai après `conflict`, autre
+/// client) : cet onglet est seulement activé.
 pub fn add_tab(doc: Option<Doc>, terminal: &str, label: Option<&str>, color: Option<&str>) -> Doc {
     let mut doc = doc.unwrap_or_default();
-    doc.insert_tab(new_tab(terminal, label, color), true);
+    if let Some(id) = doc.tab_of(terminal).map(str::to_owned) {
+        doc.activate(&id);
+        return doc;
+    }
+    let id = doc.free_id(&tab_id_for(terminal));
+    doc.insert_tab(new_tab(id, terminal, label, color), true);
     doc
 }
 
@@ -511,6 +540,19 @@ mod tests {
         assert_eq!(written["tabs"][0]["x"], json!([2]));
         assert_eq!(written["tabs"][1], tab("t-b", "b"));
         assert_eq!(parse_doc(&json).unwrap(), Some(d));
+        // Couleur inconnue (version future) : aucune ici, gardée à l'écriture ; un geste la remplace.
+        let mut d = doc(json!({ "tabs": [
+            { "id": "t-a", "tree": { "terminal": "a" }, "color": "mauve", "title": null },
+        ], "active": null }));
+        assert_eq!(
+            (d.tabs[0].color, &d.tabs[0].title, &d.active),
+            (None, &None, &None)
+        );
+        let written: Value = serde_json::from_str(&to_json_doc(&d)).unwrap();
+        assert_eq!(written["tabs"][0]["color"], "mauve");
+        d.set_color("t-a", None);
+        let written: Value = serde_json::from_str(&to_json_doc(&d)).unwrap();
+        assert!(written["tabs"][0].get("color").is_none());
     }
 
     #[test]
@@ -539,6 +581,13 @@ mod tests {
         );
         assert_eq!(doc_version(r#"{"v":7,"tabs":[]}"#), 7);
         assert_eq!(doc_version("]"), 1);
+        // Avec `tabs`, jamais sous 2 ; `v` qui n'est pas un entier : trop récent.
+        assert_eq!(doc_version(r#"{"v":1,"tabs":[]}"#), 2);
+        assert_eq!(doc_version(r#"{"v":"3","tabs":[]}"#), u32::MAX);
+        assert!(matches!(
+            parse_doc(r#"{"v":3.0,"tabs":[]}"#),
+            Err(LayoutError::TooNew(_))
+        ));
     }
 
     #[test]
@@ -610,6 +659,43 @@ mod tests {
         );
         assert_eq!(after, Some(before));
         assert!(finished.is_empty());
+    }
+
+    /// Terminal sorti avec 0 puis relancé par le démon sous le même identifiant, alors que son onglet
+    /// `t-c` vit encore (il porte `d`) : le nouvel onglet est `t-c-2`.
+    #[test]
+    fn relaunched_orphan_gets_a_free_id() {
+        let before = doc(
+            json!({ "tabs": [{ "id": "t-c", "tree": { "split": "h", "children": [
+                { "terminal": "c", "active": true }, { "terminal": "d" },
+            ]}}]}),
+        );
+        let (after, finished) = reconcile_doc(Some(before), &[exited("c", 0), info("d")]);
+        assert_eq!(finished, ["c"]);
+        let (after, _) = reconcile_doc(after, &[info("c"), info("d")]);
+        let after = after.unwrap();
+        assert_eq!(ids(&after), ["t-c", "t-c-2"]);
+        assert_eq!(after.tab("t-c-2").unwrap().tree.panes(), ["c"]);
+        // Même règle à la lecture : le premier garde l'identifiant.
+        let twice = doc(json!({ "tabs": [tab("t-a", "a"), tab("t-a", "b"), tab("t-a", "c")] }));
+        assert_eq!(ids(&twice), ["t-a", "t-a-2", "t-a-3"]);
+    }
+
+    /// Nouvel essai de `nyris term new` après `conflict` : un autre client a déjà adopté `x`.
+    #[test]
+    fn add_tab_is_idempotent() {
+        let adopted = add_tab(add_tab(None, "x", None, None).into(), "y", None, None);
+        let again = add_tab(Some(adopted.clone()), "x", Some("Dev"), None);
+        assert_eq!(ids(&again), ["t-x", "t-y"]);
+        assert_eq!(again.active.as_deref(), Some("t-x"));
+        assert_eq!(again.tab("t-x"), adopted.tab("t-x"));
+        // Identifiant pris par un onglet qui ne montre plus `x` : suffixé.
+        let mut moved = adopted;
+        moved.tab_mut("t-x").unwrap().tree = layout::add_pane(None, "z");
+        assert_eq!(
+            ids(&add_tab(Some(moved), "x", None, None)),
+            ["t-x", "t-y", "t-x-2"]
+        );
     }
 
     #[test]
