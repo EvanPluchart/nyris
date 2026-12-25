@@ -177,6 +177,20 @@ des fichiers de J9.
 - J14g, J14h : aucun ;
 - J14i : `vault_unavailable`, `vault_locked`, `vault_app_only`, `vault_not_found`, `vault_name_invalid`,
   `vault_value_too_large`, `vault_test_unsupported`, `hw_key_unavailable`, `acl_repair_failed`, `key_rotate_refused` ;
+- J14j : `wsl_unavailable`, `wsl_distro_unknown`, `wsl_version_1`, `wsl_stopped`, `elevate_refused`,
+  `toast_unavailable` ;
+- J14k : `usage_source_invalid`, `usage_source_refused`, `foreign_store_busy`, `handoff_target_missing`,
+  `endpoint_shape_changed` ;
+- J14l : `env_literal_secret`, `env_name_invalid`, `secret_request_expired`, `op_missing`, `claude_keychain_denied`,
+  `agent_cli_update_unknown`, `state_rules_invalid` ;
+- J14m : `replace_stale`, `charset_unsupported` ;
+- J14n : `forge_token_missing`, `forge_unsupported`, `oauth_timeout`, `oauth_state_mismatch`, `rebase_in_progress`,
+  `patch_not_applicable`, `attachment_too_large` ;
+- J14o : `member_not_repo`, `task_folder_partial`, `sparse_unsupported`, `include_outside_repo`,
+  `setup_import_unsafe` ;
+- J14p : `profile_name_invalid`, `profile_exists`, `profile_mismatch`, `profile_in_use`, `snapshot_unknown`,
+  `policy_locked`, `policy_file_unsafe`, `proxy_pac_unavailable`, `proxy_unreachable`, `ca_invalid`,
+  `mcp_server_unknown` ;
 - les autres plans arrêtent les leurs à leur tâche 1 et les ajoutent ici par amendement.
 
 Réutilisés : `confirmation_required` (3, J8a), `human_required` (J11a1), `capability_missing` (J8a), `orca_not_found`,
@@ -191,7 +205,8 @@ Réutilisés : `confirmation_required` (3, J8a), `human_required` (J11a1), `capa
   `Desktop` de J8a T4, jamais par le seul `Hello`).
   `human_gesture` de J11a1 est vrai pour une machine de bureau liée, qui ne doit ni désinstaller Nyris ni écrire dans
   le coffre d'une autre machine (amendement de J14f et J14i, 2026-12-25) ;
-- réglages de sécurité et lecture des données d'un autre logiciel de la machine (Orca, Conductor) →
+- réglages de sécurité et lecture des données d'un autre logiciel de la machine (Orca, Conductor, et pour J14k et
+  J14l : jetons et bases des autres agents, élément de trousseau de Claude Code, magasins étrangers) →
   `SCOPE_LOCAL_ONLY`.
 
 La tâche 1 de chaque plan ajoute une ligne par variante neuve au test `sensitive_requests_classified` (J11a1), et lance

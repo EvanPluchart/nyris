@@ -66,7 +66,8 @@ Toutes celles de J14a, et en plus :
   reste un repli. Les codes sont stables (J8 décision 4).
 - **Après J14g, tout plan écrit ses chaînes au catalogue** (règle pour J14h à J14z). J14i, s'il fusionne après J14g,
   écrit les siennes. S'il fusionne avant J14g T3, J14g les extrait.
-- **Correcteur** : aucun dictionnaire livré. Jamais dans le terminal ni dans le code. Désactivable. La page le dit
+- **Correcteur** : aucun dictionnaire livré. Jamais dans le terminal ni dans le code. Les fichiers Markdown ouverts dans
+  l'éditeur reçoivent le correcteur par J14m (variante `SpellField::EditorMarkdown`, amendement de J14m). Désactivable. La page le dit
   quand aucun dictionnaire n'est trouvé.
 - **Paquets de langue** : des données seulement (aucun code), de 1 Mio au plus par fichier. Le code de langue est
   validé (`[a-z]{2,3}(-[A-Za-z0-9]{2,8})*`). Une clé inconnue de l'anglais est ignorée et listée. Une clé manquante

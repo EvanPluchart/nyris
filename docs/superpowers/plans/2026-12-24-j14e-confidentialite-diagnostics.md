@@ -402,8 +402,9 @@ menus.rs,commands.rs}`, `crates/nyris-pty-host/src/main.rs`, `crates/nyris-cli/s
     - `nyris diagnostics bundle <fichier> [--yes]` (aperçu dans le terminal, `Écrire ? [o/N]` hors `--yes` ; JSON : la
       liste des fichiers et le résultat).
 - [ ] **Step 0 :** confirmer que `tracing-appender` 0.2.6 ne tourne que par date (`Rotation::{MINUTELY, HOURLY, DAILY,
-  NEVER}` et `max_log_files`), sinon l'utiliser au lieu de `SizeRolling` ; nom de la feature d'écriture de `zip` à la
-  version du lock ; `nyris doctor --json` existe (J11k, `crates/nyris-cli/src/doctor.rs`) ; chemin de la CLI connu du
+  NEVER}` et `max_log_files`), sinon l'utiliser au lieu de `SizeRolling` ; `zip` est au `Cargo.lock` (ajouté par
+  J14c) : **si J14c n'est pas encore fusionné, T6 l'attend** (décision du coordinateur : `zip` écrit le paquet s'il est
+  déjà au lock) ; nom de la feature d'écriture à cette version ; `nyris doctor --json` existe (J11k, `crates/nyris-cli/src/doctor.rs`) ; chemin de la CLI connu du
   démon (`NYRIS_CLI`, J8a).
 - [ ] **Step 1 : tests rouges** : `log_rotation_bounds` (écrire 120 Mio → 10 fichiers de 10 Mio au plus) ;
   `old_dated_logs_purged` ; `diagnostic_bundle_scrubbed` (journal, rapport et réglages semés de secrets du Review
