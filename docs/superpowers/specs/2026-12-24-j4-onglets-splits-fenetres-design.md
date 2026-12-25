@@ -806,3 +806,8 @@ Chaque décision porte son coût si elle est fausse.
   **≤ 28 Mio** pour un terminal de 5 000 lignes × 200 colonnes. Mesuré (`bench_daemon_memory_per_terminal`, coût
   marginal d'un second terminal) : + 26,2 Mio, soit 27,3 o par cellule ; la cellule d'alacritty fait 24 o
   (1,01 million de cellules ≈ 23,1 Mio). Un historique compact est inscrit à J14h Task 8.
+- **§5.10 « Fermer l'onglet » et « Panneau suivant / précédent », §6 « Clavier » (J4b T8)** : ⌘W (`ClosePane`),
+  ⌘] ⌘[ et ⌘⌥↓ ⌘⌥↑ (`FocusNextPane`, `FocusPrevPane`) marchent aussi dans la place focalisée d'une vue non
+  terminal (contexte `ViewSlot`), pas dans `Terminal` seulement : ⌘W y ferme cette vue, sans confirmation même
+  dans un onglet épinglé, comme le dernier panneau d'un terminal. La place ne contient aucun `Input`, la raison
+  du contexte `Terminal` (Outdent / Indent du kit sur ⌘[ ⌘]) ne s'y applique pas.

@@ -514,10 +514,10 @@ impl Doc {
         true
     }
 
-    /// Onglet suivant (ou précédent) de la sorte de l'actif, dans l'ordre de la barre, en boucle ;
-    /// `None` s'il est seul de sa sorte (Orca `tab-type-cycle.ts:112`).
-    pub fn next_same_kind(&self, forward: bool) -> Option<&str> {
-        let active = self.active_tab()?;
+    /// Onglet suivant (ou précédent) de la sorte de l'onglet `from` (le montré), dans l'ordre de la
+    /// barre, en boucle ; `None` s'il est seul de sa sorte ou absent (Orca `tab-type-cycle.ts:112`).
+    pub fn next_same_kind(&self, from: &str, forward: bool) -> Option<&str> {
+        let active = self.tab(from)?;
         let same: Vec<&Tab> = self
             .tabs
             .iter()
@@ -1405,17 +1405,16 @@ mod tests {
     #[test]
     fn same_kind_cycles() {
         let editor = |id: &str| json!({ "id": id, "tree": { "view": "editor", "id": id } });
-        let mut d = doc(json!({ "tabs": [
+        let d = doc(json!({ "tabs": [
             tab("A", "a"), editor("E"), tab("B", "b"), tab("C", "c"),
         ], "active": "E" }));
         assert_eq!(d.tab("E").unwrap().kind(), "editor");
         assert_eq!(d.tab("A").unwrap().kind(), "terminal");
-        assert_eq!(d.next_same_kind(true), None, "seul éditeur");
-        d.activate("C");
-        assert_eq!(d.next_same_kind(true), Some("A"), "en boucle");
-        d.activate("A");
-        assert_eq!(d.next_same_kind(true), Some("B"), "éditeur sauté");
-        assert_eq!(d.next_same_kind(false), Some("C"));
+        assert_eq!(d.next_same_kind("E", true), None, "seul éditeur");
+        assert_eq!(d.next_same_kind("C", true), Some("A"), "en boucle");
+        assert_eq!(d.next_same_kind("A", true), Some("B"), "éditeur sauté");
+        assert_eq!(d.next_same_kind("A", false), Some("C"));
+        assert_eq!(d.next_same_kind("Z", true), None, "onglet absent");
     }
 
     #[test]

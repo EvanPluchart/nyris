@@ -571,17 +571,7 @@ impl TabArea {
         let tab = space
             .shown()
             .zip(space.doc.as_ref())
-            .and_then(|(shown, doc)| {
-                let same: Vec<&str> = doc
-                    .tabs
-                    .iter()
-                    .filter(|t| t.kind() == shown.kind())
-                    .map(|t| t.id.as_str())
-                    .collect();
-                let n = same.len();
-                let at = same.iter().position(|t| *t == shown.id)?;
-                (n > 1).then(|| same[(if forward { at + 1 } else { at + n - 1 }) % n].to_owned())
-            });
+            .and_then(|(shown, doc)| doc.next_same_kind(&shown.id, forward).map(str::to_owned));
         if let Some(tab) = tab {
             self.activate(tab, window, cx);
         }
@@ -8121,8 +8111,9 @@ mod drag_tests {
 
     /// Chaque glisser a son chemin au clavier, sans souris, une écriture chacun, les documents des
     /// tests de glisser : redimensionner (→ sur le séparateur), panneau → onglet
-    /// (`MovePaneToNewTab`), fusion (`MoveTabToSplit`, niveaux du menu au clavier), réordonner
-    /// (Alt-→ dans la barre).
+    /// (`MovePaneToNewTab`), fusion (`MoveTabToSplit`, niveaux du menu au clavier), panneau sur un
+    /// panneau d'un autre onglet (les deux à la suite, deux écritures), réordonner (Alt-← dans la
+    /// barre).
     #[gpui::test]
     fn every_drag_has_keyboard_path(cx: &mut TestAppContext) {
         const ABC: &str = r#"{"v":2,"tabs":[
@@ -8205,10 +8196,29 @@ mod drag_tests {
         let a = &doc.tab("A").unwrap().tree;
         assert_eq!((a.leaf_ids(), a.active_leaf()), (vec!["a", "b"], Some("b")));
         assert_eq!(doc.active.as_deref(), Some("A"));
-        // Réordonner : Alt-→ sur l'onglet focalisé de la barre.
+        // Panneau sur un panneau d'un autre onglet : en deux écritures, `b` vers un onglet puis à
+        // gauche de `c` (C{b|c}, A{a}, comme le glisser au survol de la tâche 3).
+        focus_active(&mut f);
+        let before = sets(&f).len();
+        f.cx.dispatch_action(crate::commands::MovePaneToNewTab);
+        one_write(&mut f, before, "b vers un onglet");
+        f.cx.dispatch_action(crate::commands::MoveTabToSplit);
+        f.frame();
+        f.cx.simulate_keystrokes("down enter");
+        f.frame();
+        assert!(
+            f.cx.debug_bounds("tab-menu-À gauche").is_some(),
+            "côtés de C"
+        );
+        f.cx.simulate_keystrokes("down down enter");
+        let doc = one_write(&mut f, before + 1, "b à gauche de c");
+        assert_eq!(ids(&doc), ["A", "C"]);
+        assert_eq!(shape(&doc.tab("C").unwrap().tree), "h(b,c)");
+        assert_eq!(doc.tab("A").unwrap().tree.leaf_ids(), ["a"]);
+        // Réordonner : Alt-← sur l'onglet focalisé de la barre (C, actif après la fusion).
         to_bar(&mut f);
         let before = sets(&f).len();
-        f.cx.simulate_keystrokes("alt-right");
+        f.cx.simulate_keystrokes("alt-left");
         let doc = one_write(&mut f, before, "réordonné");
         assert_eq!(ids(&doc), ["C", "A"]);
         assert!(
