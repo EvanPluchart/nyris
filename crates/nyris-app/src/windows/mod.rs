@@ -40,6 +40,8 @@ const WINDOWS_TRIES: usize = 3;
 /// Fenêtre ouverte et suivie.
 struct Open {
     handle: AnyWindowHandle,
+    /// Déplacée, redimensionnée ou passée en plein écran depuis son ouverture.
+    moved: bool,
     #[allow(dead_code)] // J4c T2 (fermeture, activation d'une autre fenêtre).
     shell: WeakEntity<Shell>,
     _observe: [Subscription; 2],
@@ -148,9 +150,14 @@ impl Link {
     }
 
     /// La liaison vient d'être prête : la lecture demandée part.
+    /// Pas encore lu (lecture en échec, démon trop ancien redémarré) : relu à chaque connexion. Une
+    /// version plus récente reste en lecture seule (décision 6).
     pub(crate) fn windows_ready(&mut self, cx: &mut Context<Self>) {
         if let Some(tx) = self.windows.waiting.take() {
             self.read_windows(tx, cx);
+        } else if !self.windows.loaded && self.windows.read_only != Some(ReadOnly::TooNew) {
+            self.windows.read_only = None;
+            self.read_windows(tokio::sync::oneshot::channel().0, cx);
         }
     }
 
@@ -215,12 +222,11 @@ impl Link {
         ws.version = Some(layout.version);
         ws.loaded = true;
         let mut doc = parsed.clone().unwrap_or_default();
-        // Fenêtres déjà ouvertes (document arrivé après l'échéance) : gardées, une écriture suit.
-        for rec in ws.doc.windows.drain(..) {
-            if !doc.windows.iter().any(|r| r.id == rec.id) {
-                doc.windows.push(rec);
-            }
-        }
+        // Fenêtres déjà ouvertes (document arrivé après l'échéance, ou relu à une reconnexion) :
+        // gardées en tête, une écriture suit.
+        let mut open = std::mem::take(&mut ws.doc.windows);
+        open.retain(|rec| !doc.windows.iter().any(|r| r.id == rec.id));
+        doc.windows.splice(0..0, open);
         doc.focused = ws.doc.focused.take().or(doc.focused);
         ws.doc = doc;
         if !ws.open.is_empty() {
@@ -248,9 +254,12 @@ impl Link {
         let first = first - usize::from(mine < first);
         let mine = ws.doc.windows.remove(mine);
         let first = &mut ws.doc.windows[first];
-        first.bounds = mine.bounds;
-        first.state = mine.state;
-        first.display = mine.display;
+        // Fenêtre jamais touchée : la place enregistrée reste (gpui ne déplace pas une fenêtre).
+        if ws.open.get(id).is_some_and(|open| open.moved) {
+            first.bounds = mine.bounds;
+            first.state = mine.state;
+            first.display = mine.display;
+        }
         let adopted = (first.id.clone(), first.space.clone());
         if ws.doc.focused.as_deref() == Some(id) {
             ws.doc.focused = Some(adopted.0.clone());
@@ -285,6 +294,9 @@ impl Link {
                     let before = rec.clone();
                     record_bounds(window, cx, rec);
                     if *rec != before {
+                        if let Some(open) = ws.open.get_mut(&id) {
+                            open.moved = true;
+                        }
                         link.schedule_save(cx);
                     }
                 }
@@ -317,6 +329,7 @@ impl Link {
             id,
             Open {
                 handle,
+                moved: false,
                 shell,
                 _observe: [moved, activated],
             },
@@ -370,8 +383,9 @@ impl Link {
                 Ok(Ok(version)) => version,
                 Ok(Err(ClientError::Daemon(e))) if e.code == NEWER => {
                     tracing::warn!("ui.windows d'une version plus récente : plus écrit");
-                    this.update(cx, |link, _| {
-                        link.windows.read_only = Some(ReadOnly::TooNew)
+                    this.update(cx, |link, cx| {
+                        link.windows.read_only = Some(ReadOnly::TooNew);
+                        show_toast(Notification::warning(TOO_NEW), cx);
                     })
                     .ok();
                     return;
@@ -805,6 +819,71 @@ pub(crate) mod tests {
         assert_eq!(doc.windows[0].bounds.size, size(px(900.), px(600.)));
         assert_eq!(doc.windows[1].id, "w-2");
         assert_eq!(doc.windows[1].bounds, b(500., 300., 800., 500.));
+    }
+
+    /// Document arrivé après l'échéance, fenêtre par défaut jamais touchée : la place enregistrée
+    /// reste ; la fenêtre prend son identifiant et son espace.
+    #[gpui::test]
+    fn late_doc_keeps_saved_placement_when_unmoved(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[("ui.windows", ONE)], Vec::new());
+        fake.windows_get.store(HOLD, SeqCst);
+        let link = launched(cx, &fake);
+        until(cx, "ui.windows demandé", |_| {
+            fake.asked("LayoutGet:ui.windows") == 1
+        });
+        cx.executor().advance_clock(LAUNCH_WAIT);
+        let (_, shell) = opened(cx, &link);
+        fake.windows_get.store(ANSWER, SeqCst);
+        until(cx, "fenêtre reprise sur lab", |cx| {
+            shell.read_with(cx, |s, _| s.window_id == "w-1") && space(cx, &shell) == "lab"
+        });
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        let mine = link.read_with(cx, |l, _| l.windows.doc.clone());
+        assert_eq!(mine.windows.len(), 1);
+        assert_eq!(mine.windows[0].bounds, b(40., 60., 1000., 700.));
+        assert_eq!(stored(&fake).windows[0].bounds, b(40., 60., 1000., 700.));
+    }
+
+    /// Lecture d'`ui.windows` sans réponse : fenêtre par défaut, rien d'écrit ; à la reconnexion,
+    /// relu, et les changements s'écrivent de nouveau.
+    #[gpui::test]
+    fn reconnect_rereads_windows_after_failed_read(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[("ui.windows", ONE)], Vec::new());
+        fake.windows_get.store(NEVER, SeqCst);
+        let link = launched(cx, &fake);
+        until(cx, "ui.windows demandé", |_| {
+            fake.asked("LayoutGet:ui.windows") == 1
+        });
+        cx.executor().advance_clock(LAUNCH_WAIT);
+        let (handle, _) = opened(cx, &link);
+        cx.simulate_window_resize(handle, size(px(900.), px(600.)));
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        assert!(!link.read_with(cx, |l, _| l.windows.loaded));
+        fake.windows_get.store(ANSWER, SeqCst);
+        link.update(cx, |l, cx| {
+            for load in l.connected(fake.conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        until(cx, "relu", |cx| link.read_with(cx, |l, _| l.windows.loaded));
+        // Le branchement de la coquille, encore en route, relance le délai : le temps passe à chaque
+        // tour.
+        until(cx, "écrit", |cx| {
+            cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+            sets(&fake) >= 1
+        });
+        assert_eq!(fake.asked("LayoutGet:ui.windows"), 2);
+        let doc = stored(&fake);
+        assert_eq!(doc.windows.len(), 2, "{doc:?}");
+        assert_eq!(
+            doc.windows[0].bounds.size,
+            size(px(900.), px(600.)),
+            "ouverte en tête"
+        );
+        assert_eq!(doc.windows[1].id, "w-1");
     }
 
     /// `conflict` à la première écriture : version relue, état en mémoire réécrit.
