@@ -1,14 +1,28 @@
 # J5a — Socle git, barre de droite, Modifications : plan d'implémentation
 
+> **Amendement (dérive J4, 2026-12-25)** : plan recalé sur le code de `main` (`30e9210` : J3, J4a, J4b, J4d) et de
+> `j4c-fenetres` (`3038792`) d'après `.superpowers/sdd/2026-12-24-j5a-socle-git/drift.md` (31 dérives) et le
+> registre `progress.md`. Changements : base = `main` après la fusion de J4c ; règle des opérations `git-*` posée dans
+> `operations::start` (tâche 6) et arrêt du démon qui n'attend pas une opération abandonnée (tâches 6 et 7) ; capacité
+> absente = `unknown_method` (comme `Connection::require`) ; cartes « en attente » filtrées dans
+> `sidebar/pending.rs::pending_rows` ; types de fenêtre de J4c consommés en tâches 9 et 12 ; `Region` à 4 variantes ;
+> `menu_tree_matches_spec` mis à jour par chaque menu ajouté ; toute taille nouvelle par `zoom::scaled` ; vrais noms
+> (`Watch`, `fetch_base`, `Home::desktop_git` d'`organisation.rs`…) ; reports C1, C6, C7, C14 de la pré-vol
+> (`.superpowers/sdd/j5-preflight.md`) repliés dans les tâches 3, 4, 5, 8 et 10. Les numéros de ligne cités sont ceux de
+> `30e9210` : chercher par nom.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Découpage :** J5 compte cinq plans, **J5a → (J5b ∥ J5c) → (J5d ∥ J5e)** (spec §7). **J5a** (ce plan, 14 tâches) donne
 la boucle « voir, indexer, valider, pousser, tirer, annuler » sans diff ni graphe : couche git du démon (environnement,
 files d'admission, réseau jamais tué), approbation par emplacement et neutralisation de la configuration locale,
 statut vivant, journal d'annulation, barre de droite avec le panneau Modifications, repli des conflits sur l'éditeur du
-système, historique du shell par espace. J5a démarre **après la fusion de J3d et des quatre plans J4** sur
-`j3-projets` ; il est écrit contre `99d7a3b` plus ce que J3d et J4 annoncent : chaque implémenteur relit les fichiers
-partagés avant de les toucher (section « Merge notes »).
+système, historique du shell par espace. J5a part de **`main` après la fusion de J4c** (voies A et B de
+`j4c-fenetres`) ; `main` (`30e9210`) porte déjà J3 (J3d compris), J4a, J4b et J4d. Les tâches 9 et 12 consomment les
+types de fenêtre de J4c, absents de `main` : `WinRecord`, `WinKind`, `WindowsDoc` (`windows/doc.rs`), `WindowSet`,
+`Link::update_record`, `Link::shells`, `Link::shown_spaces`, `WINDOWS_SAVE_DELAY` (`windows/mod.rs`) ; les tâches 10
+et 11 aussi (`Link::shells`, `status_bar::resources` par fenêtre). Chaque implémenteur relit les fichiers partagés
+avant de les toucher (section « Merge notes »).
 
 **Goal :** dans un espace, le panneau Modifications (⌘L, ⌘⇧G) montre le statut vivant ; on indexe, abandonne (puis
 annule), valide (⌘↩, modification du dernier commit), pousse, force, tire, récupère, publie, synchronise ; un tirer qui
@@ -56,9 +70,9 @@ Ordre : **1 → (voie D : 2 → 3 → 4 → 5 → 6 → 7 → 8 → 13 ∥ voie 
 
 | Phase | Voie | Tâches | Fichiers touchés |
 |---|---|---|---|
-| 1 | seule | 1 | `proto/nyris/v1/{git.proto,daemon.proto,project.proto}`, `nyris-protocol/{build.rs,src/lib.rs}`, `nyris-runtime/src/client.rs`, `nyris-daemon/src/{server.rs,projects/mutate.rs}` |
-| 2 | **D** (démon) | 2–8, 13 | `nyris-daemon/src/{scm/*,projects/{git.rs,redact.rs,clone.rs,trust.rs,add.rs,bases.rs,discovery.rs,mod.rs,operations.rs},db.rs,db/scm.rs,server.rs,terminals/{mod.rs,history.rs,shell.rs}}`, `migrations/0009_git.sql`, `shell-integration/zsh/.zshrc`, `nyris-daemon/tests/{git.rs,shell.rs,db.rs}` |
-| 2 | **A** (app) | 9–12 | `nyris-app/src/{right_bar.rs,source_control/*,status_bar.rs,sidebar/operations.rs,windows/doc.rs,regions.rs,shell.rs,daemon_link.rs,commands.rs,keymap/defaults.rs,menus.rs,settings.rs,main.rs}`, `nyris-runtime/src/client.rs` (une ligne du `Hello`, tâche 10) |
+| 1 | seule | 1 | `proto/nyris/v1/{git.proto,daemon.proto,project.proto,worktree.proto}`, `nyris-protocol/{build.rs,src/lib.rs}`, `nyris-runtime/src/client.rs`, `nyris-daemon/src/{server.rs,projects/{mutate.rs,mod.rs}}`, tout littéral prost exhaustif relevé par `cargo check --workspace --tests` |
+| 2 | **D** (démon) | 2–8, 13 | `nyris-daemon/src/{scm/*,projects/{git.rs,redact.rs,clone.rs,trust.rs,add.rs,bases.rs,create.rs,delete.rs,discovery.rs,mod.rs,operations.rs,orca_import.rs},db.rs,db/scm.rs,server.rs,terminals/{mod.rs,history.rs,shell.rs}}`, `migrations/0009_git.sql`, `shell-integration/zsh/.zshrc`, `nyris-daemon/tests/{git.rs,shell.rs,db.rs,common/mod.rs,projects.rs,organisation.rs}` |
+| 2 | **A** (app) | 9–12 | `nyris-app/src/{right_bar.rs,source_control/*,status_bar.rs,sidebar/{pending.rs,mod.rs},windows/doc.rs,regions.rs,shell.rs,daemon_link.rs,tab_area.rs,commands.rs,keymap/defaults.rs,menus.rs,settings.rs,main.rs}`, `nyris-runtime/src/client.rs` (une ligne du `Hello`, tâche 10) |
 | 3 | seule | 14 | tests de bout en bout, `docs/features.md`, `THIRD_PARTY_NOTICES.md` |
 
 - **Plafond machine** : J5a tourne seul (spec §7), les voies D et A vont donc ensemble, chacune dans son worktree git et
@@ -68,8 +82,10 @@ Ordre : **1 → (voie D : 2 → 3 → 4 → 5 → 6 → 7 → 8 → 13 ∥ voie 
 - **Voie D : 13 en dernier** (spec : « 12 », indépendante) ; elle ne touche que `terminals/`, et la placer après 8 évite
   deux implémenteurs sur `server.rs`.
 
-**Numéros** (spec §3 et §5.5, recoupés avec les plans J3d et J4a : J3d prend `Request` 45–46, `Response` 22 ; J4 aucun
-message, `TerminalCreate` 8–9, `TerminalInfo` 10–11, `Status` 7–8, `0008`) :
+**Numéros** (spec §3 et §5.5, recoupés sur `30e9210` et `j4c-fenetres` : `Request` finit à 46 `rank_update`,
+`Response` à 22 `folder_scan`, `Event` à 11 `operation_done` ; `Workspace` à 33, `Checkout` à 11, `WorkspaceUpdate` à
+10, `Workspace.base_ref = 19` existe déjà ; `TerminalCreate` à 9, `TerminalInfo` à 11, `Status` à 8 ; `MIGRATIONS`
+(`db.rs`) finit à `(8, 0008_tab_hints)` ; J4c n'ajoute ni message ni migration) :
 
 | Message | J5a | Libre après J5a |
 |---|---|---|
@@ -108,6 +124,20 @@ Repris de la spec (mot pour mot pour ce qui touche J5a) :
 - **Codes d'erreur stables** de J5a : `git_too_old`, `git_trust_required`, `protocol_blocked`, `nothing_to_undo`,
   `undo_stale`, `dirty_worktree` (J3), `conflicts`, `rejected_non_fast_forward`, `hook_failed`, `signing_failed`,
   `too_large`, `unsupported`, `invalid_argument`. Messages anglais (convention du démon), passés par `redact`.
+  Codes déjà pris, à ne pas confondre :
+  - capacité `git.v1` absente → **`unknown_method`**, rendu par le client sans requête (`Connection::require`,
+    `client.rs:416`), comme toute capacité manquante ;
+  - `unsupported` (démon) : seulement un bras pas encore câblé (« not implemented yet ») et `hunk` avant J5b ;
+  - `too_large` : déjà émis par `server.rs` pour une réponse au-delà de la trame ; J5a l'émet en plus pour l'abandon
+    de plus de 100 Mo ;
+  - `transport_not_allowed` (`clone.rs`, URL validée avant git) et `protocol_blocked` (git refuse par
+    `GIT_ALLOW_PROTOCOL`) : deux couches, deux codes ;
+  - `conflict` (J3 : « Changé ailleurs entre-temps », registre des opérations) et `conflicts` (J5a : fusion) : une
+    lettre d'écart ;
+  - espace de genre dossier : `not_a_git_repository` (J3, `git::failure_code`), pas de code nouveau.
+  `sidebar::refusal_text` traduit déjà `unknown_method` « Démon trop ancien », `too_large` « Réponse du démon trop
+  grosse » et `unsupported` « Hôte des terminaux trop ancien… » : `source_control::error_text` (tâche 10) traite ces
+  trois codes **avant** de retomber sur `sidebar::error_text`.
 - « **Une opération réseau n'est jamais tuée**. Fetch, pull, push […] : à l'échéance ou sur « Annuler », Nyris cesse
   d'attendre, jette le résultat et marque l'opération « abandonnée », mais laisse le processus finir seul […] il
   n'envoie jamais SIGKILL ni `TerminateProcess`. […] Un processus abandonné garde sa place dans le plafond réseau (3)
@@ -149,6 +179,10 @@ Règles du dépôt et de la machine :
   les délais. Exception permise : un faux `ssh` ou faux crochet **dans le processus enfant** peut dormir.
 - **Interface en français**, libellés exacts donnés par chaque tâche ; couleurs par `cx.theme()`, ambre `#e0a458`
   réservé au focus clavier, au non-lu et à « ici ». L'état ne passe jamais par la seule couleur (lettre et icône).
+- **Zoom de l'interface** : toute taille fixe nouvelle (bande, largeurs, hauteurs de ligne, marges, icônes) est peinte
+  par `nyris_ui::zoom::scaled(px, cx)`, comme `STATUS_BAR_HEIGHT` (`shell.rs`) ; seule la police suit le thème seule
+  (`font_size` déjà multiplié). Chaque tâche d'app a un test à `set_ui_zoom(2.0, cx)` sur le modèle de
+  `pane_header_height_scales` (`shell.rs`).
 - **Raccourcis** par `pick(mac, other)` ; chaque liaison a sa ligne `SPEC` ; hors macOS, jamais de Ctrl+lettre nu en
   global ni dans `Terminal`.
 - **Machine** : `uptime` avant un build complet ; `nice -n 10 cargo … -j 3`, tests `-- --test-threads=3` ; les
@@ -180,10 +214,13 @@ Règles du dépôt et de la machine :
 
 ### Task 1 : contrat — `git.proto`, capacité, méthodes du client, `base_ref` (seule)
 
-**Files :** Create `proto/nyris/v1/git.proto` ; Modify `proto/nyris/v1/{daemon.proto,project.proto}`,
+**Files :** Create `proto/nyris/v1/git.proto` ; Modify `proto/nyris/v1/{daemon.proto,project.proto,worktree.proto}`,
 `crates/nyris-protocol/{build.rs,src/lib.rs}`, `crates/nyris-runtime/src/client.rs`,
-`crates/nyris-daemon/src/{server.rs,projects/mutate.rs}` ; Test : `#[cfg(test)]` de `client.rs`, `server.rs`,
-`mutate.rs`.
+`crates/nyris-daemon/src/{server.rs,projects/{mutate.rs,mod.rs}}`, et chaque littéral prost exhaustif que
+`nice -n 10 cargo check -j 3 --workspace --tests` signale (connus : `projects/mod.rs:163` `v1::Workspace` et `:218`
+`v1::Checkout` de l'instantané, test `workspace_update_fields` de `mutate.rs` ~l. 906 ; ceux de `nyris-cli`
+`main.rs:1250-1276` ont déjà `..Default::default()`), corrigés au même commit ; Test : `#[cfg(test)]` de `client.rs`,
+`server.rs`, `mutate.rs`.
 
 **Interfaces :**
 - Produces :
@@ -224,24 +261,29 @@ Règles du dépôt et de la machine :
       `status`, `refs` ; `review`, `checks` en J5d).
   - `daemon.proto` : `import "nyris/v1/git.proto";` ; oneofs aux numéros de la table ; `reserved 55, 56, 57;` dans
     `Request`. `project.proto` : `import "nyris/v1/git.proto";`, `Workspace.git = 34`, `Checkout.git_trust = 12`,
-    `WorkspaceUpdate.base_ref = 11` (`optional string`). `build.rs` liste `git.proto`.
+    `WorkspaceUpdate.base_ref = 11` (`optional string`). `build.rs` liste `git.proto`. `worktree.proto` : le
+    commentaire de `Operation.kind` dit « `create`, `delete`, `clone`, ou une opération git : `git-commit`,
+    `git-fetch`, `git-pull`, `git-push`, `git-publish`, `git-sync`, `git-fast-forward`, `git-ref` » (commentaire
+    seul).
   - `nyris-protocol` : `pub const CAP_GIT: &str = "git.v1";`.
   - `client.rs` : `git_watch(&self, ids: Vec<String>) -> Result<(), ClientError>`, `git_status_get(&self, ws: &str)
     -> Result<v1::GitStatus, _>`, `git_stage(&self, req: v1::GitStage) -> Result<(), _>`, `git_discard(&self, req:
     v1::GitDiscard) -> Result<(), _>`, `git_commit(&self, req: v1::GitCommit) -> Result<String /* op_id */, _>`,
     `git_remote_op(&self, req) -> Result<String, _>`, `git_ref_op(&self, req) -> Result<String, _>`, `git_undo(&self,
-    req: v1::GitUndo) -> Result<v1::UndoPlan, _>` ; chacune exige `CAP_GIT` (erreur locale `unsupported`, aucune
-    requête envoyée, comme `require` de `CAP_LAYOUT_WORKSPACE`). Le `Hello` **n'annonce pas encore** `CAP_GIT`
-    (tâche 10).
+    req: v1::GitUndo) -> Result<v1::UndoPlan, _>` ; toutes passent par `async fn git_request(&self, method: Method) ->
+    Result<Reply, ClientError>` (privée), calquée sur `worktree_request` : `self.require(CAP_GIT)?` puis la requête.
+    Sans `git.v1` : erreur locale **`unknown_method`** (« git.v1 non pris en charge par ce démon »), aucune requête
+    envoyée. Le `Hello` **n'annonce pas encore** `CAP_GIT` (tâche 10).
   - `server.rs` : bras 47–54 → erreur `unsupported` (« not implemented yet »), remplacés tâche par tâche ; `mutates()`
-    gagne `GitStage`, `GitDiscard`, `GitCommit`, `GitRemoteOp`, `GitRefOp`, `GitUndo` (pas `GitWatch` ni
-    `GitStatusGet`) ; `CAPABILITIES` **inchangé** (la tâche 4 annonce `CAP_GIT`).
+    (finit aujourd'hui à `RankUpdate`) gagne `GitStage`, `GitDiscard`, `GitCommit`, `GitRemoteOp`, `GitRefOp`,
+    `GitUndo` (pas `GitWatch` ni `GitStatusGet`) ; `CAPABILITIES` (9 entrées, `server.rs:43`) **inchangé** (la tâche 4
+    annonce `CAP_GIT`).
   - `mutate::workspace_update` : `base_ref` posé → rogné, vide = retour au défaut du projet (`NULL`), refusé
     `invalid_argument` s'il commence par `-`, contient un contrôle ou dépasse 256 octets ; aucun appel git (la
     référence est vérifiée là où elle sert, J5b).
 - [ ] **Step 1 : tests rouges** :
-  - `client.rs` : `git_methods_need_git_cap` (faux démon sans `git.v1` → `git_status_get` en `unsupported` local,
-    aucune requête reçue ; avec la capacité → la requête 48 part).
+  - `client.rs` : `git_methods_need_git_cap` (faux démon sans `git.v1` → `git_status_get` rend
+    `ClientError::Daemon` de code `unknown_method`, aucune requête reçue ; avec la capacité → la requête 48 part).
   - `server.rs` : `git_requests_routed_but_unsupported` (chaque méthode 47–54 → `unsupported` ; `GitStage` passe par
     `mutates`, `GitWatch` non) ; `capabilities_unchanged_before_status` (pas de `git.v1` annoncé).
   - `mutate.rs` : `base_ref_set_and_cleared` (`"origin/dev "` → `origin/dev` ; `""` → `None` ; `"-x"` →
@@ -257,12 +299,14 @@ redact.rs` ; Modify `crates/nyris-daemon/src/{lib.rs (mod scm),projects/{git.rs,
 
 **Interfaces :**
 - Consumes : `git::{command, run, run_lines, read_lines, write_lock, launch_error, failure_code, TRANSPORTS}`
-  (`command` et les exécuteurs deviennent `pub(crate)`), `test_git::*`.
+  (`fn command(cwd: &Path, args: &[&str], operands: &[&OsStr], mode: Mode) -> Command`, privée, `git.rs:132` ; elle
+  et les exécuteurs deviennent `pub(crate)`), `test_git::*`.
 - Produces :
-  - `redact.rs` : `pub(crate) fn redact(text: &str, url: Option<&str>) -> String` (corps de `clone.rs` déplacé ; avec
-    une URL, comportement J3 inchangé) + motifs `gh[pousr]_[A-Za-z0-9]{20,}`, `github_pat_[A-Za-z0-9_]{20,}`,
+  - `redact.rs` : `pub(crate) fn redact(text: &str, url: Option<&str>) -> String`. Corps déplacé de `clone.rs`, où il
+    est aujourd'hui `fn redact(text: &str, url: &str)` privée (`clone.rs:484`) ; son seul appelant (`clone.rs:478`)
+    passe `Some(url)` : avec une URL, comportement J3 inchangé. Motifs ajoutés : `gh[pousr]_[A-Za-z0-9]{20,}`, `github_pat_[A-Za-z0-9_]{20,}`,
     `glpat-[A-Za-z0-9_-]{20,}`, `Bearer \S+`, `Authorization: \S+( \S+)?`, `PRIVATE-TOKEN: \S+` → `***` (sans crate
-    `regex` : balayage à la main). Les tests J3 de `clone.rs` (`redacts_credentials`) déménagent sous leur nom.
+    `regex` : balayage à la main). Le test J3 `redacts_credentials` (`clone.rs:869`) déménage sous son nom.
   - `admission.rs` (en-tête : Orca `git-admission-state.ts`) : `pub(crate) enum Queue { Interactive, Status,
     Background }` ; `pub(crate) struct Admission` (plafonds 4 / 2 / 2, réseau 3) ; `Admission::acquire(&self, queue:
     Queue, net: bool) -> Permit` (une attente de plus de 15 s passe à la file au-dessus : `Background` → `Status` →
@@ -281,15 +325,21 @@ redact.rs` ; Modify `crates/nyris-daemon/src/{lib.rs (mod scm),projects/{git.rs,
       `GitCmd::new(cwd, queue, kind, args)` ; `GitCmd::run(self, lock: Option<OwnedMutexGuard<()>>, on_line: impl
       FnMut(&str)) -> Result<Output, v1::Error>` : permis d'admission, `-c core.quotePath=false`, `base_env`,
       `GIT_ALLOW_PROTOCOL=TRANSPORTS` en `Net`, stderr de chaque ligne passé par `redact(_, None)` avant `on_line`,
-      échec → `v1::Error` au message masqué.
+      échec → `v1::Error` au message masqué. `GitCmd` reprend **tel quel** le traitement `#[cfg(test)]` de
+      `git::command` (retrait des `test_git::IDENTITY_VARS`, puis `TEST_ENV`, un `thread_local!` lu sur le fil
+      appelant avant tout `spawn`) ; sans lui, les tests lisent la configuration git de la machine.
   - `git.rs` : **`Mode::Fetch` devient `Mode::Net`** (décision 3) ; `pub(crate) async fn run_net(cmd: Command, lock:
     Option<OwnedMutexGuard<()>>, permit: Permit, on_line) -> Result<Output, v1::Error>` : `kill_on_drop(false)`, groupe
     de processus à part sous Unix, **aucun job** `KILL_ON_JOB_CLOSE` sous Windows, stdin nul, **stdout et stderr
     dans un fichier** `<données>/git/net/<uuid>.log` (0600) relu à mesure pour `on_line` (relecture toutes les 100 ms
     tant que git vit) : aucun tube, donc ni SIGPIPE quand l'attente est lâchée, ni quand le démon s'arrête (décision
-    23). Lâché avant la fin, une tâche détachée attend `wait()`, puis rend `lock` et `permit` et efface le fichier ;
-    les fichiers orphelins sont effacés au démarrage. Jamais `kill`, `SIGTERM`, `SIGKILL` ni `TerminateProcess`. `bases::fetch` passe en `Mode::Net`.
-    Le test J3 `(Mode::Fetch, …)` (vers `git.rs:820`) est réécrit en `net_is_never_signalled`.
+    23). Lâché avant la fin, une tâche `tokio::spawn` détachée (hors de `Operations.launches`) attend
+    `tokio::process::Child::wait` (jamais `spawn_blocking`, que l'arrêt du runtime attendrait), puis rend `lock` et
+    `permit` et efface le fichier ; les fichiers orphelins sont effacés au démarrage. Jamais `kill`, `SIGTERM`,
+    `SIGKILL` ni `TerminateProcess`. **Seul `Mode::Net` échappe** au groupe tué et au job `KILL_ON_JOB_CLOSE`
+    (`git.rs:338+`) : `Mode::Long` (clone) et les lectures gardent leur mort propre de J3c. `bases::fetch_base`
+    (`bases.rs:294`, seul appelant de `Mode::Fetch`) passe en `Mode::Net`. Les lignes `(Mode::Fetch, …)` du test J3
+    `long_mode_dropped_kills_git` (vers `git.rs:820`) sont réécrites en `net_is_never_signalled`.
   - `pub(crate) fn failure_code` gagne `protocol_blocked` (« transport '…' not allowed »).
 - [ ] **Step 1 : tests rouges** :
   - `redact.rs` : `redacts_credentials` (cas J3 inchangés, URL fournie) ; `redacts_forge_tokens` (`ghp_` + 36
@@ -299,8 +349,12 @@ redact.rs` ; Modify `crates/nyris-daemon/src/{lib.rs (mod scm),projects/{git.rs,
     `Background` → 2 ; une `Background` qui attend 15 s passe devant une `Status` arrivée après ; 4 `net` → 3).
   - `exec.rs` : `env_from_orca` (rien posé → `GCM_INTERACTIVE`, `GIT_ASKPASS=`, `BatchMode` ; `GIT_SSH_COMMAND` hérité
     gardé ; `ssh_configured` → pas de `GIT_SSH_COMMAND` ; `background` → `GIT_NO_LAZY_FETCH=1`) ;
-    `stderr_lines_are_redacted` (git dont le stderr contient `ghp_…` → `on_line` et l'erreur ne le contiennent pas).
-  - `git.rs` : `abandoned_net_is_never_signalled` (`git ls-remote ssh://faux/x` avec un faux `ssh` qui pose
+    `stderr_lines_are_redacted` (git dont le stderr contient `ghp_…` → `on_line` et l'erreur ne le contiennent pas) ;
+    `gitcmd_uses_test_env` (identité posée par `git::set_env` : `GitCmd` de `git config user.name` rend celle du test,
+    jamais celle de la machine).
+  - `projects/git.rs` (`#[cfg(test)]` ; `tests/git.rs` n'existe pas encore, la tâche 3 le crée) :
+    `long_mode_dropped_kills_git` (J3c, `git.rs` ~l. 816) garde sa ligne `Mode::Long` inchangée, ses deux lignes
+    `Mode::Fetch` partent dans `net_is_never_signalled` ; `abandoned_net_is_never_signalled` (`git ls-remote ssh://faux/x` avec un faux `ssh` qui pose
     `trap 'echo signal > témoin' TERM INT HUP` puis dort 60 s ; futur lâché après son lancement → retour immédiat ;
     le créneau réseau reste pris (`Admission` : 2 places libres) ; le faux `ssh` tué par le test à la fin, **aucun**
     `témoin` écrit avant) ; `net_holds_lock_until_exit` (même faux `ssh`, `write_lock` passé ; `write_lock(cwd)` ne
@@ -312,17 +366,22 @@ redact.rs` ; Modify `crates/nyris-daemon/src/{lib.rs (mod scm),projects/{git.rs,
 ### Task 3 : approbation par emplacement, configuration exécutable, garde de version (voie D)
 
 **Files :** Create `crates/nyris-daemon/src/scm/{config.rs,version.rs}` ; Modify `crates/nyris-daemon/src/{scm/mod.rs,
-projects/{trust.rs,clone.rs,add.rs,mod.rs},server.rs,main.rs}` ; Test : `#[cfg(test)]` de `config.rs`, `version.rs`,
-`trust.rs`, `crates/nyris-daemon/tests/git.rs` (créé ; `Home::desktop_git()` de `tests/projects.rs` déplacé dans
-`tests/common`).
+projects/{trust.rs,clone.rs,add.rs,mod.rs,orca_import.rs},server.rs,main.rs}`,
+`crates/nyris-daemon/tests/{common/mod.rs,projects.rs,organisation.rs}` ; Test : `#[cfg(test)]` de `config.rs`,
+`version.rs`, `trust.rs`, `crates/nyris-daemon/tests/git.rs` (créé). `Home::desktop_git()` existe en deux copies
+divergentes : `tests/projects.rs:50` (simple) et `tests/organisation.rs:39` (veille `notify` sur `runtime_dir`, pose
+`HOME`/`USERPROFILE`, retire `XDG_CONFIG_HOME`) ; **celle d'`organisation.rs`** va dans `tests/common/mod.rs` (l'isolation
+de `HOME` compte pour `git config --list --show-scope`), les deux copies partent.
 
 **Interfaces :**
-- Consumes : `GitCmd`, `Queue`, `Kind` (tâche 2), `trust::{is_trusted, approve, KINDS}`, `orca_import::sha256_hex`,
-  `git::common_dir`.
+- Consumes : `GitCmd`, `Queue`, `Kind` (tâche 2), `trust::{is_trusted(db, checkout_id, file, kind, hash), approve,
+  KINDS}` (`const KINDS: [&str; 3]`, privée, `trust.rs:26`), `config::{checkout_kind, FILES}`,
+  `Db::trust_add(checkout_id, file, kind, hash, now)`, `orca_import::sha256_hex(text: &str) -> String` (`pub(super)`,
+  `orca_import.rs:238` : passe `pub(crate)`, aucune seconde copie), `git::common_dir`.
 - Produces :
   - `version.rs` : `pub(crate) fn parse_version(out: &str) -> Option<(u32, u32, u32)>` (`git version 2.39.5 (Apple
     Git-154)`, `2.45.1.windows.1`) ; `pub(crate) const MIN_GIT: (u32, u32, u32) = (2, 38, 0)` ; lu une fois au
-    démarrage (`State.git_version`) ; `pub(crate) fn require_git(found: Option<(u32,u32,u32)>) -> Result<(),
+    démarrage (`State.git_version: Option<(u32, u32, u32)>`, champ ajouté : `State` n'en a pas) ; `pub(crate) fn require_git(found: Option<(u32,u32,u32)>) -> Result<(),
     v1::Error>` → `git_too_old` « Git 2.38 or newer required (found: 2.37.1) » ; appelé en tête de chaque bras J5 de
     `dispatch`. Sous 2.44 : une ligne `tracing::warn!` au démarrage (`GIT_NO_LAZY_FETCH` ignoré).
   - `config.rs` (en-tête : rien d'Orca, garde-fou de Nyris) :
@@ -348,18 +407,27 @@ projects/{trust.rs,clone.rs,add.rs,mod.rs},server.rs,main.rs}` ; Test : `#[cfg(t
       globale, sinon `ssh -o BatchMode=yes` ; `core.fsmonitor` commande → `core.fsmonitor=false` ; filtre `x` →
       `filter.x.clean=`, `filter.x.smudge=`, `filter.x.process=`, `filter.x.required=false` ; autres → `<clé>=`.
     - `pub(crate) fn ssh_configured(c: &Classified) -> bool` (pour `base_env`).
-  - `trust.rs` (J3c) : `KINDS` gagne `"git-checkout"` ; `approve` : pour ce `kind`, `file` doit valoir l'identifiant
-    du checkout du projet, `always == true` → `invalid_argument` ; `is_trusted` **ignore `always_trusted_at`** pour ce
-    `kind` (décision de la spec : « Toujours pour ce projet » ne couvre pas `git-checkout`).
+  - `trust.rs` (J3c) : `KINDS` gagne `"git-checkout"` (`[&str; 4]` ; l'import d'Orca, `Known::read` ~l. 380 et
+    `learn` ~l. 408, boucle sur `KINDS` : sans rangée Orca de ce genre, sans effet). `approve` (`trust.rs:319`) résout
+    le checkout par `config::checkout_kind(&db, &req.project_id)` puis rejette tout `file` hors `config::FILES` : pour
+    `kind == "git-checkout"`, ce contrôle de `FILES` est **court-circuité avant**, et `file` doit valoir l'identifiant
+    du checkout résolu depuis `req.project_id` (champ 1 de `HookTrust`, exigé : vide → `invalid_argument`) ;
+    `always == true` → `invalid_argument`. `is_trusted` **ignore `always_trusted_at`** pour ce `kind` (décision de la
+    spec : « Toujours pour ce projet » ne couvre pas `git-checkout`).
   - `scm/mod.rs` : `pub(crate) struct Scm` (champ `Projects.scm`) ; `Scm::trust_of(&self, checkout_id) ->
     Option<v1::GitTrust>` (cache rempli par chaque `classify`, jamais par la construction de l'instantané) ;
-    `pub(crate) async fn gesture_guard(ctx: &OpCtx, workspace_id: &str) -> Result<Gesture, v1::Error>` : version,
-    `classify`, puis `git_trust_required` si `!is_empty()` et l'empreinte n'est pas approuvée ; rend `Gesture { path,
-    checkout_id, classified }`. `pub(crate) fn background_args(c: &Classified, approved: bool) -> Neutral` (non approuvé
-    → `neutralize` ; approuvé → rien).
+    `pub(crate) fn background_args(c: &Classified, approved: bool) -> Neutral` (non approuvé → `neutralize` ; approuvé
+    → rien) ; lecteur partagé (C6 de la pré-vol, consommé par J5b T2 et J5c T2/T3) : `pub(crate) struct Reader { pub
+    path: PathBuf, pub checkout_id: String, pub classified: Classified, pub approved: bool, pub neutral: Neutral }` et
+    `pub(crate) async fn reader(ctx: &OpCtx, workspace_id: &str) -> Result<Reader, v1::Error>` : version
+    (`require_git`), `classify`, `background_args` ; **jamais** `git_trust_required`.
+    `pub(crate) async fn gesture_guard(ctx: &OpCtx, workspace_id: &str) -> Result<Gesture, v1::Error>` = `reader`, puis
+    `git_trust_required` si `!classified.is_empty()` et `!approved` ; rend `Gesture { path, checkout_id, classified }`
+    (`reader` a ainsi son appelant hors test dès cette tâche).
   - Snapshot : `Checkout.git_trust` lu de `Scm::trust_of` (absent tant qu'aucun relevé).
-  - Création par Nyris = approuvée : `clone.rs` (clone réussi) et `add::create` (`git init`) appellent
-    `trust_add(checkout, checkout_id, "git-checkout", classify(..).hash())`.
+  - Création par Nyris = approuvée : `clone.rs` (clone réussi) et `add::create` (`git init` par `init_repo`, ~l. 241)
+    appellent `db.trust_add(&checkout_id, &checkout_id, "git-checkout", &classify(..).hash(), now)` avec
+    l'**identifiant de checkout** rendu par `register(...)`, jamais `req.path`.
 - [ ] **Step 1 : tests rouges** :
   - `version.rs` : `parses_versions` (Apple, Windows, `2.38.0` accepté, `2.37.9` refusé avec « found: 2.37.9 »).
   - `config.rs` : `classifies_scopes_and_origins` (entrées locales, globales, d'inclusion ; `filter.lfs.clean=git-lfs
@@ -369,7 +437,10 @@ projects/{trust.rs,clone.rs,add.rs,mod.rs},server.rs,main.rs}` ; Test : `#[cfg(t
     dans l'ordre système puis global ; `core.sshCommand` local + global `ssh -i k` → env `GIT_SSH_COMMAND=ssh -i k`,
     sans global → `ssh -o BatchMode=yes`) ; `hash_ignores_hooks`.
   - `trust.rs` : `always_does_not_cover_git_checkout` (checkout « toujours » → `is_trusted(git-checkout)` faux) ;
-    `git_checkout_trust_validates_file`.
+    `git_checkout_trust_validates_file` (`file` = id du checkout du projet → retenu ; `file` = `"nyris.yaml"` ou id
+    d'un autre checkout → `invalid_argument` ; `project_id` vide → `invalid_argument` ; `always: true` →
+    `invalid_argument`) ; `orca_import_never_yields_git_checkout` (import d'un profil Orca de test : aucune rangée
+    `git-checkout`).
   - `tests/git.rs` (vrai git) : `parse_real_config_list` (dépôt avec `include.path` vers `./inclus` dans le worktree
     → l'entrée porte l'origine `file:…/inclus` et la portée `local`) ; `submodule_config_is_read` ;
     `nyris_clone_is_trusted` (clone par `ProjectClone` → `Checkout.git_trust.approved`) ; `git_too_old_blocks_j5_only`
@@ -381,12 +452,14 @@ projects/{trust.rs,clone.rs,add.rs,mod.rs},server.rs,main.rs}` ; Test : `#[cfg(t
 ### Task 4 : statut, résumé, `GitChanged`, veille, `GitWatch`, cadence, récupération périodique (voie D)
 
 **Files :** Create `crates/nyris-daemon/src/scm/{status.rs,watch.rs}` ; Modify `crates/nyris-daemon/src/{scm/mod.rs,
-projects/{discovery.rs,mod.rs},server.rs}` ; Test : `#[cfg(test)]` de `status.rs`, `watch.rs`, `discovery.rs`,
-`server.rs`, `tests/git.rs`.
+projects/{discovery.rs,mod.rs,bases.rs,create.rs,delete.rs},server.rs}` ; Test : `#[cfg(test)]` de `status.rs`,
+`watch.rs`, `discovery.rs`, `bases.rs`, `server.rs`, `tests/git.rs`.
 
 **Interfaces :**
-- Consumes : `GitCmd`, `Admission`, `gesture_guard`, `background_args`, `classify`, `git::{write_lock, common_dir,
-  Mode::Net}`, `discovery::{Watcher, DEBOUNCE}`, `shell::settings_object`.
+- Consumes : `GitCmd`, `Admission`, `reader`, `Reader`, `background_args`, `classify`, `git::{write_lock, common_dir,
+  Mode::Net}`, `discovery::{Watch, Debounce, DEBOUNCE}` (`Watch` est privée, `discovery.rs:308` : elle ne devient
+  `pub(crate)` que si `watch.rs` la nomme ; `DEBOUNCE` = 300 ms, `pub(crate)`), `shell::settings_object`
+  (`terminals/shell.rs:444`), `Projects::disconnected(conn)`.
 - Produces :
   - `status.rs` (en-tête : Orca `git-status-limit.ts`, `git-conflict-operation.ts:34-53`,
     `status-index-lock-wait.ts`) :
@@ -409,7 +482,7 @@ projects/{discovery.rs,mod.rs},server.rs}` ; Test : `#[cfg(test)]` de `status.rs
       --path commit.template`, fichier ≤ 64 Kio) relus seulement quand `head` change ; `fetched_at` = mtime de
       `FETCH_HEAD` ; `revision` croissant par espace.
   - `scm/mod.rs` — état par espace : `Scm::status(&self, ctx, workspace_id) -> Result<v1::GitStatus, v1::Error>`
-    (bras `GitStatusGet`, file `Interactive`, toujours relu) ; `Scm::summary(&self, id) -> Option<v1::GitSummary>`
+    (bras `GitStatusGet`, file `Interactive`, toujours relu, configuration par `reader`, jamais `gesture_guard`) ; `Scm::summary(&self, id) -> Option<v1::GitSummary>`
     (instantané : `Workspace.git`) ; un résumé changé → `projects.changed()` au plus une fois par 2 s ; chaque relecture
     → `GitChanged { kinds: ["status"] }` si le statut a changé.
   - Cadence (`watch.rs`, en-tête : Orca `use-worktree-git-status-observation.ts:42-51`,
@@ -417,10 +490,18 @@ projects/{discovery.rs,mod.rs},server.rs}` ; Test : `#[cfg(test)]` de `status.rs
     125 ms), `next_due(&self) -> Instant` (≥ 3 s après la dernière relecture ; sûreté 60 s si montré ; 2 min si
     terminal vivant ; 15 min sinon), `finished(now, took: Duration)` (intervalle suivant `max(min, min(took, 5 min))`) ;
     `truncated` → relecture automatique suspendue jusqu'au prochain geste (`Cadence::resume`).
-  - Veille : `discovery::Watcher::concerned` rend `Vec<(String /*checkout*/, Change)>` avec `pub(crate) enum Change {
-    Worktrees, Refs, Status }` ; il arme en plus `<common>/refs` récursif, `packed-refs`, `FETCH_HEAD`, et pour chaque
-    espace `index`, `HEAD`, `MERGE_HEAD`, `REBASE_*` (principal : `<common>/` ; lié : `<common>/worktrees/<nom>/`). `Refs`
-    → `GitChanged{refs}` + relecture du statut. `watch.rs` : `pub(crate) struct TreeWatch` : veille récursive de
+  - Veille (`discovery.rs`) : aujourd'hui `Watch::concerned(&self, event: &notify::Event) -> Vec<String>` ne réagit
+    qu'à `HEAD`, `worktrees` et `worktrees/<x>`, et `Watch::arm(&mut self, watcher) -> Vec<String>` surveille `<common>`
+    en `NonRecursive` et `<common>/worktrees` en `Recursive` : rien de `refs/**`, ni du contenu de `rebase-merge/` ou
+    `rebase-apply/`, n'arrive. Après la tâche : `Watch::concerned(&self, event) -> Vec<(String /*checkout*/, Change)>`
+    avec `pub(crate) enum Change { Worktrees, Refs, Status }` (enum neuve ; appelants dans la boucle de `Watch`) ;
+    `arm` surveille en plus `<common>/refs` en `Recursive`, et `<gitdir>/rebase-merge`, `<gitdir>/rebase-apply` en
+    `Recursive` tant qu'ils existent (réarmés quand le `NonRecursive` du gitdir voit leur création). Fichiers vus par le
+    `NonRecursive` du gitdir : `index`, `HEAD`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `REBASE_HEAD`,
+    `packed-refs`, `FETCH_HEAD` (gitdir principal : `<common>/` ; lié : `<common>/worktrees/<nom>/`, déjà récursif).
+    Dossiers `rebase-merge/`, `rebase-apply/` (création, retrait, contenu) → `Status` ; `refs/**`, `packed-refs`,
+    `FETCH_HEAD` → `Refs` ; `worktrees`, `worktrees/<x>` → `Worktrees` (comportement J3 gardé). `Refs` →
+    `GitChanged{refs}` + relecture du statut. `watch.rs` : `pub(crate) struct TreeWatch` : veille récursive de
     l'arbre des espaces montrés **ou** à terminal vivant sous macOS et Windows, montrés seulement sous Linux ; un
     événement dans `.git/` ignoré (déjà couvert) ; chaque événement → `Cadence::on_event`.
   - `GitWatch` : `Scm::watch(&self, conn: u64, ids: Vec<String>)` remplace l'ensemble montré de cette connexion ;
@@ -428,9 +509,25 @@ projects/{discovery.rs,mod.rs},server.rs}` ; Test : `#[cfg(test)]` de `status.rs
   - Récupération périodique : toutes les `git.auto_fetch_min` minutes (lu dans `settings.json`, défaut 10, 0 =
     jamais), pour chaque emplacement qui a un espace montré, tant qu'au moins une connexion montre un espace :
     `fetch --prune --quiet`, file `Background`, `Kind::Net`, `-c core.hooksPath=<données>/git/empty-hooks` (dossier vide
-    créé au démarrage), plus `background_args` ; échec silencieux (une ligne `tracing::debug!`).
-  - `server.rs` : bras 47–48 ; `CAPABILITIES` gagne `CAP_GIT` ; `ClientCaps.git` (lu du `Hello`) ;
-    `ClientCaps::forwards` : `GitChanged` aux seuls clients `git.v1`.
+    créé au démarrage), plus `background_args` ; échec silencieux (une ligne `tracing::debug!`). Elle n'entre pas au
+    registre des opérations (aucune `Operation`, donc aucun `workspace_id` vide) : elle ne touche pas l'arbre.
+  - `server.rs` : bras 47–48 ; `CAPABILITIES` (`server.rs:43`) gagne `CAP_GIT` (10 entrées) ; `ClientCaps.git: bool`
+    lu par `ClientCaps::from_hello` (`server.rs:268-330`) ; `ClientCaps::forwards` : `GitChanged` aux seuls clients
+    `git.v1`. Les tests de `server.rs` qui figent la liste (~l. 1887–1915, `J3_CAPS`, `tabs_caps`) sont mis à jour.
+    `CAP_SETUP_TRUST_ONLY` (démon seul) reste tel quel.
+  - Neutralisation des appels git de J3 (report C1 de la pré-vol, `progress.md` ; aucun `gesture_guard` sur `create`
+    ni `delete`, qui ne demandent jamais d'approbation git) :
+    - lectures : `status --porcelain` d'`advance` (`bases.rs:352`) et `dirty_files` (`delete.rs:123`, appel ~l. 128)
+      passent `background_args` (un filtre coupé peut faire paraître un fichier sale : la suppression est alors refusée
+      en `dirty_worktree`, sens sûr) ;
+    - écritures d'arrière-plan : `fetch_base` (`bases.rs:294`) et le `merge --ff-only` / `update-ref` d'`advance` (par
+      `git::detached`, ~l. 358) tournent avec `-c core.hooksPath=<données>/git/empty-hooks` et `background_args` ;
+      checkout non approuvé à configuration non vide → `advance` sauté, rendu `Refresh::SkippedUntrusted` (variante
+      neuve de `enum Refresh`, `bases.rs:309`) ;
+    - `create.rs` (~l. 435-439, `match` sur `Refresh::*`) : bras `Some(Refresh::SkippedUntrusted) =>
+      Some("base_refresh_untrusted".into())` ; un espace créé pendant ce saut part de la dernière base locale. Le texte
+      français de `base_refresh_untrusted` entre dans `sidebar::warning_text` en tâche 10 (la voie D ne touche pas
+      l'app).
 - [ ] **Step 1 : tests rouges** :
   - `status.rs` : `porcelain_v2_cases` (renommage avec ancien chemin, copie, chacun des 7 types de conflit,
     sous-module, non suivi, `branch.ab +2 -1`, `(detached)`, `(initial)` → `unborn`, `# stash 3`) ;
@@ -440,8 +537,11 @@ projects/{discovery.rs,mod.rs},server.rs}` ; Test : `#[cfg(test)]` de `status.rs
   - `watch.rs` (horloge passée) : `cadence_rules` (100 événements en 2 s → une relecture à +125 ms, la suivante ≥ 3 s
     après ; une relecture de 4 s → suivante ≥ 4 s ; montré sans événement → 60 s ; terminal vivant → 2 min ; sinon
     15 min) ; `linux_watches_shown_only` (fonction pure `wants_tree_watch(os, shown, live)`).
-  - `discovery.rs` : `concerned_classifies_paths` (`refs/heads/x` → `Refs`, `worktrees/a/index` → `Status` de
-    l'espace `a`, `worktrees/a` → `Worktrees`).
+  - `discovery.rs` : `concerned_classifies_paths` (`refs/heads/x` → `Refs`, `packed-refs` → `Refs`, `index` du
+    principal → `Status`, `worktrees/a/index` → `Status` de l'espace `a`, `rebase-merge/msgnum` → `Status`,
+    `worktrees/a` → `Worktrees`).
+  - `bases.rs` : `refresh_statuses` étendu (checkout non approuvé à `filter.x.clean` local → `SkippedUntrusted`, base
+    locale inchangée).
   - `server.rs` : `git_changed_only_to_git_clients` ; `capabilities_unchanged_before_status` (tâche 1) devient
     `hello_announces_git_cap`.
   - `tests/git.rs` : `file_change_in_shown_space_emits_status` (`GitWatch` de l'espace, fichier écrit →
@@ -450,7 +550,9 @@ projects/{discovery.rs,mod.rs},server.rs}` ; Test : `#[cfg(test)]` de `status.rs
     copié avec `core.fsmonitor=./fsm`, `diff.x.textconv=./tc`, `filter.x.clean=./cl` posé par un `include.path` vers
     `./inclus` dans le worktree, un `includeIf "onbranch:autre"` qui pose `filter.y.clean=./cl2` puis `checkout autre`,
     et un sous-module à `filter.z.clean=./cl3` ; chaque script écrit un témoin ; `GitStatusGet` et une relecture
-    d'arrière-plan → **aucun** témoin) ; `background_fetch_skips_hooks` (`reference-transaction` témoin, récupération
+    d'arrière-plan → **aucun** témoin ; report C1 : les quatre appels J3 aussi, comptés par un faux fsmonitor et un
+    crochet `post-merge` témoins — `WorkspaceCreate` qui rafraîchit la base (`fetch_base` puis `advance`) et
+    `WorkspaceDelete` (`dirty_files`) → aucun témoin, avertissement `base_refresh_untrusted` rendu) ; `background_fetch_skips_hooks` (`reference-transaction` témoin, récupération
     périodique forcée par un réglage de test → aucun témoin, `FETCH_HEAD` mis à jour).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « démon : statut git vivant, veille, cadence et récupération périodique ».
@@ -469,11 +571,17 @@ scm/mod.rs,server.rs}` ; Test : `#[cfg(test)]` de `db/scm.rs`, `snapshot.rs`, `u
     created_at INTEGER NOT NULL)` + index `(workspace_id, id)` ; `review_notes (id TEXT PRIMARY KEY, workspace_id,
     path, side, line_start, line_end, body, source, state, created_at, updated_at, sent_at)` ; `daemon_settings (key
     TEXT PRIMARY KEY, json TEXT NOT NULL)` ; `workspace_space (workspace_id TEXT PRIMARY KEY, bytes INTEGER,
-    reclaimable_bytes INTEGER, scanned_at INTEGER)`. Ajoutée à `MIGRATIONS`. Seule `git_undo` a du code en J5a.
-  - `db/scm.rs` : `pub struct UndoRow { id, workspace_id, op, label, refs: Vec<RefMove>, head_before, head_after,
-    snapshot: Vec<PathSnap>, created_at }` (`RefMove { name, before: Option<String>, after: Option<String> }`) ;
-    `Db::undo_push(&self, row) -> rusqlite::Result<i64>` (garde les 20 dernières de l'espace) ; `undo_last(&self, ws)
-    -> Option<UndoRow>` ; `undo_delete(&self, id)`.
+    reclaimable_bytes INTEGER, scanned_at INTEGER)`. Ajoutée à `MIGRATIONS` (`db.rs`, seul tableau à étendre : `(9,
+    "0009_git")` après `(8, "0008_tab_hints")`). `git_undo` et `daemon_settings` ont du code en J5a.
+  - `db/scm.rs` (`db/` n'a aujourd'hui que `projects.rs`) : `pub struct UndoRow { id, workspace_id, op, label, refs:
+    Vec<RefMove>, head_before, head_after, snapshot: Vec<PathSnap>, created_at }` (`RefMove { name, before:
+    Option<String>, after: Option<String> }`) ; `Db::undo_push(&self, row) -> rusqlite::Result<i64>` (garde les 20
+    dernières de l'espace) ; `undo_last(&self, ws) -> Option<UndoRow>` ; `undo_delete(&self, id)`. Réglages du démon
+    (report C7, consommés par J5d T1 et J5e T4) : `Db::setting_get(&self, key: &str) ->
+    rusqlite::Result<Option<serde_json::Value>>` et `Db::setting_put(&self, key: &str, v: &serde_json::Value) ->
+    rusqlite::Result<()>` sur `daemon_settings` ; jamais dans la table `meta` (`Db::meta_get/meta_set`, texte J3).
+    Méthodes `pub` de `Db` (module `pub mod db` du crate, comme `meta_get` et `trust_add`) : hors de la règle C6, leur
+    premier appelant est J5d.
   - `catfile.rs` (en-tête : Orca `git-cat-file-batch-pool.ts`) : `pub(crate) async fn read_blob(checkout: &Path, sha:
     &str, max: usize) -> Result<Vec<u8>, v1::Error>` ; un processus `git --no-optional-locks -c core.fsmonitor=false
     cat-file --batch` par emplacement, fermé après 5 s d'inactivité ; **refuse tout ce qui n'est pas un sha** (40 ou
@@ -486,7 +594,14 @@ scm/mod.rs,server.rs}` ; Test : `#[cfg(test)]` de `db/scm.rs`, `snapshot.rs`, `u
     fn restore(ws: &Path, checkout: &Path, snaps: &[PathSnap]) -> Result<Vec<String> /* refusés */, v1::Error>`
     (chemin dont l'empreinte actuelle ≠ `disk_hash` → refusé, les autres remis : contenu par `read_blob`, mode, lien
     symbolique ; entrée d'index par `update-index --index-info`).
-  - `journal.rs` : `pub(crate) struct Pending` ; `pub(crate) async fn begin(ws: &Path, ws_id: &str, op: &str, label:
+  - `journal.rs` : constantes des sortes d'opération (report C14, consommées par la tâche 8 et J5e T5), une par ligne
+    du tableau §5.12 : `pub(crate) const OP_COMMIT: &str = "commit"`, `OP_AMEND = "amend"`, `OP_DISCARD = "discard"`,
+    `OP_CHECKOUT = "checkout"`, `OP_BRANCH_CREATE = "branch_create"`, `OP_BRANCH_DELETE = "branch_delete"`,
+    `OP_BRANCH_RENAME = "branch_rename"`, `OP_TAG_CREATE = "tag_create"`, `OP_TAG_DELETE = "tag_delete"`,
+    `OP_STASH_PUSH = "stash_push"`, `OP_STASH_APPLY = "stash_apply"`, `OP_STASH_POP = "stash_pop"`, `OP_STASH_DROP =
+    "stash_drop"`, `OP_RESET = "reset"`, `OP_RESET_HARD = "reset_hard"`, `OP_MERGE = "merge"`, `OP_REBASE = "rebase"`,
+    `OP_CHERRY_PICK = "cherry_pick"`, `OP_REVERT = "revert"`, `OP_PULL = "pull"`, `OP_UNDO = "undo"` ; `plan` et
+    `label` ne matchent que sur elles. `pub(crate) struct Pending` ; `pub(crate) async fn begin(ws: &Path, ws_id: &str, op: &str, label:
     String, refs: &[&str]) -> Result<Pending, v1::Error>` (`rev-parse` de HEAD symbolique et de chaque référence) ;
     `Pending::with_snapshot(self, Vec<PathSnap>) -> Pending` ; `Pending::finish(self, ctx: &OpCtx) ->
     Result<(), v1::Error>` (valeurs d'après, `undo_push`) ; `pub(crate) fn label(op: &str, detail: &str) -> String`
@@ -507,7 +622,9 @@ scm/mod.rs,server.rs}` ; Test : `#[cfg(test)]` de `db/scm.rs`, `snapshot.rs`, `u
     qu'elle réécrit), rend `done = true` et `refused_paths`. Bras 54.
 - [ ] **Step 1 : tests rouges** :
   - `tests/db.rs` : `migration_0009_applies_on_0008_base` (base `0008` avec un terminal → quatre tables, terminal
-    intact) ; `db/scm.rs` : `undo_keeps_twenty` (22 lignes → 20, les deux plus anciennes parties).
+    intact ; même motif que le test de `0008` de `tests/db.rs`) ; `db/scm.rs` : `undo_keeps_twenty` (22 lignes → 20,
+    les deux plus anciennes parties) ; `settings_round_trip` (`setting_put("forge.x", {"a":1})` puis `setting_get` →
+    même valeur ; clé absente → `None`).
   - `undo.rs` : `plan_per_operation` (une ligne par entrée du tableau §5.12 : commit et amend → `ResetSoft(before)` ;
     premier commit (`head_before` vide) → `DeleteHead` ; fusion, rebase, cherry-pick, revert, tirer, réinitialisation →
     `ResetKeep` ; dure → `ResetKeep` + `Restore` ; extraction → `Checkout(avant)` ; branche créée → `DeleteRef` si
@@ -526,7 +643,8 @@ scm/mod.rs,server.rs}` ; Test : `#[cfg(test)]` de `db/scm.rs`, `snapshot.rs`, `u
 ### Task 6 : indexer, marquer résolu, abandonner, valider, modifier le dernier commit (voie D)
 
 **Files :** Create `crates/nyris-daemon/src/scm/{stage.rs,commit.rs}` ; Modify `crates/nyris-daemon/src/{scm/mod.rs,
-server.rs (bras, `WriteGate::closing`),projects/operations.rs}` ; Test : `#[cfg(test)]` de `stage.rs`, `commit.rs`, `tests/git.rs`.
+server.rs (bras, `WriteGate::closing`),projects/operations.rs}` ; Test : `#[cfg(test)]` de `operations.rs`,
+`stage.rs`, `commit.rs`, `tests/git.rs`.
 
 **Interfaces :**
 - Consumes : `gesture_guard`, `GitCmd`, `snapshot::{take, seal}`, `journal::{begin, label}`, `operations::{start,
@@ -555,13 +673,35 @@ server.rs (bras, `WriteGate::closing`),projects/operations.rs}` ; Test : `#[cfg(
     `pre-commit` ou `commit-msg` présent et échec sans autre motif connu) ; message = fin masquée du stderr (4 Kio).
     Journal `commit` / `amend` (premier commit : `head_before` vide).
   - Attente du `write_lock` dans un gestionnaire tenu par `WriteGate::run` (`GitStage`, `GitDiscard`, `GitUndo`) :
-    `select!` avec `WriteGate::closing()` (ajouté s'il n'existe pas : futur prêt dès que `close()` commence) → refus
-    `db` comme J3 ; un push abandonné qui tient le verrou ne bloque donc jamais l'arrêt du démon.
-  - `operations.rs` : une opération de sorte `git-*` finie en erreur **n'est pas gardée** dans
-    `ProjectSnapshot.operations` (l'erreur part dans `OperationDone`, le panneau l'affiche) : la barre de gauche ne se
-    remplit pas de cartes d'échec de push.
+    `select!` avec `pub(crate) fn WriteGate::closing(&self) -> impl Future<Output = ()>` (**à ajouter** : `WriteGate`
+    n'a que `enter`, `run`, `hold`, `close` ; futur prêt dès que `close()` commence) → refus `db` comme J3 ; un push
+    abandonné qui tient le verrou ne bloque donc jamais la fermeture de la barrière. Dans une opération (`GitCommit`,
+    tâches 7 et 8), l'attente du `write_lock` passe par `OpHandle::or_cancelled` : l'annulation que `shutdown` envoie
+    la libère (`cancelled`).
+  - `operations.rs` — règle des opérations git (décision du propriétaire, `progress.md`), posée dans `start` sous le
+    même verrou qu'aujourd'hui :
+    - `fn is_git(kind: &str) -> bool { kind.starts_with("git-") }` ; deux opérations du même `workspace_id` non vide
+      sont en conflit (`conflict` « workspace X is already being changed ») **sauf si toutes deux sont `git-*`** :
+      un `git-*` ignore les autres `git-*` (le `write_lock` les sérialise), alors que `create`, `clone` et `delete`
+      restent en conflit avec un `git-*` en cours, et un `git-*` avec eux, dans les deux sens ;
+    - un `git-*` à `workspace_id` vide → `invalid_argument` (jamais de `workspace_id` vide : `start` ne vérifierait
+      plus rien et `WorkspaceDelete` pourrait supprimer l'arbre sous un push) ;
+    - une entrée en cours = `error.is_none()`, **abandonnée comprise** (tâche 7) : une suppression reste refusée tant
+      que git vit. Le refus anticipé de `delete.rs` (~l. 188, `operations.list()` lu avant `dirty_files`, `conflict`
+      « this workspace is already being deleted ») voit déjà toute opération du même espace, `git-*` comprises : il
+      passe avant le contrôle `dirty_worktree` et reste tel quel (l'app affiche le texte de `conflict`, pas le
+      message).
+  - `operations.rs` : une opération de sorte `git-*` finie en erreur **n'est pas gardée** (`OpHandle::finish`, qui
+    garde aujourd'hui toute erreur jusqu'à `cancel`, la retire de la liste pour `is_git(kind)`), mais `OperationDone`
+    part quand même (le panneau l'affiche) : la barre de gauche ne se remplit pas de cartes d'échec de push.
   - Bras 49, 50, 51.
 - [ ] **Step 1 : tests rouges** :
+  - `operations.rs` (écrits **en premier** : les tâches 7 et 8 en dépendent) : `git_ops_ignore_each_other`
+    (`git-push` en cours, `start(git-commit)` du même espace → `Ok`) ; `delete_refused_while_git_runs` (`git-fetch`
+    en cours → `start(delete)` du même espace → `conflict`) ; `git_refused_while_delete_runs` (`delete` en cours →
+    `start(git-commit)` → `conflict`) ; `git_op_needs_workspace` (`git-commit` à `workspace_id` vide →
+    `invalid_argument`) ; `failed_git_op_dropped` (`done(Err)` d'un `git-push` → liste vide, `OperationDone` publié ;
+    `done(Err)` d'un `create` → gardé comme en J3c).
   - `stage.rs` : `markers_detected` (`<<<<<<< HEAD` → vrai ; `========` seul → faux ; `=======\r` → vrai ; texte avec
     NUL → faux).
   - `tests/git.rs` :
@@ -589,10 +729,11 @@ server.rs (bras, `WriteGate::closing`),projects/operations.rs}` ; Test : `#[cfg(
 ### Task 7 : pousser, forcer, tirer, récupérer, publier, synchroniser (voie D)
 
 **Files :** Create `crates/nyris-daemon/src/scm/remote.rs` ; Modify `crates/nyris-daemon/src/{scm/{mod.rs,commit.rs},
-projects/operations.rs,server.rs}` ; Test : `#[cfg(test)]` de `remote.rs`, `tests/git.rs`.
+projects/operations.rs,server.rs}` ; Test : `#[cfg(test)]` de `remote.rs`, `operations.rs`, `tests/git.rs`.
 
 **Interfaces :**
-- Consumes : `GitCmd` (`Kind::Net`), `git::run_net`, `gesture_guard`, `journal`, `operations::{start, cancel}`.
+- Consumes : `GitCmd` (`Kind::Net`), `git::run_net`, `gesture_guard`, `journal` (`OP_PULL`), `operations::{start,
+  cancel, shutdown}`, `OpHandle::{cancelled, or_cancelled, progress, done}`, règle `is_git` de la tâche 6.
 - Produces :
   - `remote.rs` (en-tête : Orca `git-remote-error.ts:219-237`) :
     - `pub(crate) fn classify_remote_error(stderr: &str) -> RemoteError` (pure) : `Divergent` (« Need to specify how to
@@ -607,11 +748,24 @@ projects/operations.rs,server.rs}` ; Test : `#[cfg(test)]` de `remote.rs`, `test
       → `--force-with-lease --force-if-includes`, `NonFastForward` / `StaleLease` → `rejected_non_fast_forward` ;
       publish = push avec `--set-upstream` ; sync = pull puis push. Pull et push prennent le `write_lock` ; tout passe
       par `run_net`. `remote` vide → amont de la branche, sinon `origin`, sinon le seul distant.
-    - Journal de la partie locale du tirer (`op = "pull"`, HEAD et la branche).
+    - Journal de la partie locale du tirer (`op = OP_PULL`, HEAD et la branche).
   - `-c merge.conflictStyle=diff3` sur le tirer (décision 8).
-  - Annulation d'une opération réseau (`operations::cancel`) : l'attente cesse tout de suite, `Operation.phase =
-    "abandoning"` (affiché « abandonnée, en cours de fin ») tant que git vit, puis `OperationDone` en erreur
-    `cancelled` à la vraie fin ; résultat jeté.
+  - Annulation d'une opération réseau : `operations::cancel` (`operations.rs:228-240`) ne fait que basculer le
+    `watch` d'annulation et rend `Ok` tout de suite ; c'est la tâche git qui pose l'abandon. Dans `remote_op`, le futur
+    de `run_net` est épinglé et couru en `select!` contre `OpHandle::cancelled()` ; à l'annulation :
+    `handle.abandon()`, puis la tâche **continue d'attendre le même futur** (le `write_lock` et le créneau réseau
+    restent tenus par lui jusqu'à la vraie fin), jette le résultat et finit par `handle.done(Err(cancelled))`.
+  - `operations.rs` : `Entry` gagne `abandoned: bool` (état interne, hors proto) ; `pub(crate) fn
+    OpHandle::abandon(&self)` : `abandoned = true`, `progress("abandoning", None, "")` (instantané et
+    `OperationProgress` ; l'app affiche « abandonnée, en cours de fin »), puis `ended.notify_waiters()`. L'entrée reste
+    dans la liste avec `error == None` : une suppression de l'espace reste refusée (`conflict`, tâche 6) tant que git
+    vit, un `git-*` suivant démarre et attend le verrou.
+  - Arrêt : `operations::shutdown` (`operations.rs:279-300`) annule tout puis attend `SHUTDOWN_WAIT` (5 s) ; sa
+    condition de fin, lue **sous le verrou `ops`** (`list()` rend des `v1::Operation` et perd le drapeau), devient
+    « chaque entrée a `error.is_some() || abandoned` ». Une opération réseau en cours reçoit l'annulation, s'abandonne
+    aussitôt et ne retient plus l'arrêt ; un `GitCommit` qui attend le verrou sort en `cancelled` (`or_cancelled`), un
+    `GitStage` en `db` (`WriteGate::closing`). À la fin du runtime, la tâche abandonnée est lâchée sans tuer git
+    (`kill_on_drop(false)`, groupe à part, sortie dans un fichier) ; le `.log` orphelin part au démarrage suivant.
   - `commit.rs` : `then = PUSH | SYNC` enchaîne `remote_op` dans la même opération.
   - Bras 52.
 - [ ] **Step 1 : tests rouges** :
@@ -625,14 +779,21 @@ projects/operations.rs,server.rs}` ; Test : `#[cfg(test)]` de `remote.rs`, `test
     - `dirty_rebase_pull_offers_autostash` (`pull.rebase=true`, fichier sale suivi → `dirty_worktree`, aucune
       remise faite (`stash list` vide) ; `autostash: true` → tiré, fichier sale gardé).
     - `cancelled_push_holds_lock_until_exit` (distant `ssh://faux/x`, faux `ssh` du test qui dort ; `OperationCancel`
-      → `OperationProgress` « abandoning » sans attente ; un `GitCommit` lancé ensuite reste en attente du verrou
-      jusqu'à la sortie du faux `ssh` ; aucun signal reçu par lui, vérifié par son témoin).
+      → `Ok` et `OperationProgress` de phase `abandoning` sans attente ; un `GitCommit` lancé ensuite rend
+      `OperationStarted` (pas `conflict`) et son `OperationDone` n'arrive qu'après la sortie du faux `ssh` ;
+      `WorkspaceDelete` de l'espace pendant ce temps → `conflict` ; à la sortie, `OperationDone` du push en
+      `cancelled` ; aucun signal reçu par le faux `ssh`, vérifié par son témoin).
+    - `operations.rs` : `abandoned_op_does_not_hold_shutdown` (`tokio::time::pause` ; un `git-push` qui s'abandonne à
+      l'annulation sans finir → `shutdown` rend avant `SHUTDOWN_WAIT`, aucun avertissement « opérations encore en
+      cours ») ; `abandon_publishes_phase` (`abandon()` → `OperationProgress { phase: "abandoning" }`, entrée gardée
+      avec `error == None`).
     - `insteadof_ext_is_blocked` (`url.ext::sh -c x.insteadOf=file://` local approuvé → `protocol_blocked`).
     - `background_https_fetch_keeps_global_helper` (petit serveur HTTP du test sur `127.0.0.1:0` qui répond 401 ;
       `credential.helper` local non approuvé + helper global témoin → récupération d'arrière-plan : le témoin global
       est appelé, le local non).
     - `shutdown_not_blocked_by_abandoned_push` (push abandonné sur le faux `ssh`, un `GitStage` en attente du verrou,
-      `Shutdown` → le démon sort, `GitStage` refusé en `db`, le faux `ssh` toujours vivant et sans signal).
+      `Shutdown` → le démon sort en moins de `SHUTDOWN_WAIT` (échéance `harness::wait` de 4 s), `GitStage` refusé en
+      `db`, le faux `ssh` toujours vivant et sans signal).
     - `commit_then_push` (`then = PUSH` → une seule opération, distant à jour).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « démon : pousser, tirer, récupérer, synchroniser ».
@@ -643,7 +804,9 @@ projects/operations.rs,server.rs}` ; Test : `#[cfg(test)]` de `remote.rs`, `test
 Test : `#[cfg(test)]` de `refs.rs`, `tests/git.rs`.
 
 **Interfaces :**
-- Consumes : `gesture_guard`, `GitCmd`, `journal`, `snapshot::take`, `operations::start`, `status::detect_operation`.
+- Consumes : `gesture_guard`, `GitCmd`, `journal` (constantes `OP_*` de la tâche 5, report C14 : jamais de chaîne
+  littérale), `snapshot::take`, `operations::start` (règle `is_git` de la tâche 6 ; `write_lock` attendu par
+  `OpHandle::or_cancelled`), `status::detect_operation`.
 - Produces :
   - `pub(crate) fn ref_args(req: &v1::GitRefOp) -> Result<Vec<OsString>, v1::Error>` (pure ; nom vide ou commençant
     par `-` → `invalid_argument`, noms passés après `--` quand git l'accepte) : checkout `switch` (branche) ou
@@ -674,68 +837,114 @@ Test : `#[cfg(test)]` de `refs.rs`, `tests/git.rs`.
 ### Task 9 : app — barre de droite (bande, largeur, `ui.windows`, F6) (voie A)
 
 **Files :** Create `crates/nyris-app/src/right_bar.rs` ; Modify `crates/nyris-app/src/{shell.rs,regions.rs,
-windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_bar.rs`, `regions.rs`, `doc.rs`,
-`shell.rs`.
+windows/doc.rs,daemon_link.rs,tab_area.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_bar.rs`, `regions.rs`,
+`windows/doc.rs`, `daemon_link.rs`, `shell.rs`.
+
+**Dépendance :** J4c fusionné (voies A et B). Sur `main` (`30e9210`) il n'y a pas de dossier `windows/` ; les types
+ci-dessous sont ceux de `j4c-fenetres` (`3038792`), à relire sur `main` après la fusion.
 
 **Interfaces :**
-- Consumes (J4) : `WinRecord`, `Link::update_record`, `WinKind`, `Region` et le saut de région, `Link::connection`,
-  `LinkEvent::Connected`, toast « Démon trop ancien » de `Link` (J4a T6), motif de poignée de `resizable` (gpui-kit).
+- Consumes (J4c) : `windows::doc::{WinRecord, WinKind { Full, Tabs }, WindowsDoc, record_from, record_json}`,
+  `Link::update_record(&mut self, id: &str, cx: &mut Context<Self>, f: impl FnOnce(&mut WinRecord))` (écrit
+  `WINDOWS_SAVE_DELAY` = 500 ms après le dernier changement), `Link::shells() -> Vec<(String, AnyWindowHandle,
+  Entity<Shell>)>`, `Shell.window_id` ; (J4a, J4d) `Region` (`regions.rs`), `Shell.regions`, `Link::connection`,
+  `LinkEvent::Connected`, `daemon_link::old_daemon_toast` (`daemon_link.rs:94`), `nyris_ui::zoom::{scaled,
+  ui_zoom, set_ui_zoom}`, motif de poignée de `resizable` (gpui-kit, comme la barre de gauche dans `shell.rs`).
 - Produces :
-  - `windows/doc.rs` : `pub(crate) struct RightState { pub open: bool, pub panel: String, pub width: f32 }` ;
-    `WinRecord.right: Option<RightState>` (clé `right`, omise si `None`, illisible → `None`, autres clés gardées dans
-    `extra`).
+  - `windows/doc.rs` : `#[derive(Clone, Debug, PartialEq)] pub(crate) struct RightState { pub open: bool, pub panel:
+    String, pub width: f32 }` (mêmes dérivations que `WinRecord`) ; `WinRecord.right: Option<RightState>` : lu par
+    `record_from`, qui **retire la clé `right` d'`extra`** (sinon elle serait écrite deux fois), écrit par
+    `record_json` (omise si `None`) ; illisible → `None`, autres clés gardées dans `extra` ; `WinRecord::new` la pose
+    à `None`.
   - `right_bar.rs` (en-tête : Orca `right-sidebar-width.ts`) : `pub(crate) const BAND: f32 = 40.; DEFAULT_WIDTH: f32 =
-    320.; MIN_WIDTH: f32 = 220.;` ; `pub(crate) fn clamp_width(w: f32, window: f32, left: f32) -> f32` (`max(MIN,
-    min(w, window − 320 − left))`) ; `pub(crate) enum Panel { Changes }` (`id()` `"changes"`, `label()`
-    « Modifications ») ; `pub(crate) struct RightBar { open, panel, width, focus }` (entité par fenêtre **complète**,
-    aucune dans une fenêtre d'onglets) ; `RightBar::{toggle(cx), show(panel, window, cx)}` ; rendu : bande verticale
-    (`TabList`, un `Tab` par panneau, icône + libellé AccessKit), zone du panneau (`TabPanel` nommé), poignée de
-    largeur (une écriture d'`ui.windows` au relâché, via `update_record`).
+    320.; MIN_WIDTH: f32 = 220.;` (px à 100 %) ; `pub(crate) fn clamp_width(w: f32, window: f32, left: f32) -> f32`
+    (`max(MIN, min(w, window − 320 − left))`, toutes valeurs à 100 % : l'appelant divise la largeur de la fenêtre et
+    celle de la barre de gauche par `ui_zoom(cx)`) ; `pub(crate) enum Panel { Changes }` (`id()` `"changes"`,
+    `label()` « Modifications ») ; `pub(crate) struct RightBar { open, panel, width, focus }` (entité par fenêtre
+    `WinKind::Full`, aucune dans une fenêtre `WinKind::Tabs`) ; `RightBar::{toggle(cx), show(panel, window, cx)}` ;
+    rendu : bande verticale (`TabList`, un `Tab` par panneau, icône + libellé AccessKit), zone du panneau (`TabPanel`
+    nommé), poignée de largeur (une écriture d'`ui.windows` au relâché, via `Link::update_record(shell.window_id, …)`).
+    **Tailles au zoom** : bande `scaled(BAND, cx)`, largeur peinte `scaled(width, cx)` ; `width` est enregistrée à
+    100 % (largeur relâchée ÷ `ui_zoom(cx)`), de sorte qu'un changement de zoom ne réécrit pas `ui.windows`.
   - Bande à **une seule icône** en J5a (Modifications) : Revue (J5d) et Ports (J5e) arrivent avec leur plan, le menu
     de réordonnancement aussi (décision 12).
-  - `Region::RightBar` entre `Main` et `StatusBar`, sautée quand la barre est fermée.
-  - Démon sans `git.v1` : barre non rendue. La condition du toast de `Link` (J4a T6 : capacité `layout.tabs.v1`
-    absente) s'étend à `git.v1` absente : un démon J4 a la première mais pas la seconde. Texte « Démon trop ancien : git
-    indisponible » (celui de J4a gardé si les deux manquent), même bouton « Redémarrer le démon », un seul toast par
-    connexion.
+  - `regions.rs` : `Region` passe de 4 à 5 variantes, `Region::RightBar` entre `Main` et `StatusBar` ;
+    `Region::ALL: [Region; 5]`, `next`/`prev` suivent. `shell.rs` : `regions: [FocusHandle; 5]` (et
+    `std::array::from_fn` ~l. 192) ; le saut F6 (lectures de `Region::ALL` ~l. 657 et ~l. 709) saute `RightBar` quand
+    la barre est fermée ou absente (démon sans `git.v1`, fenêtre d'onglets), comme `Tabs` quand la barre d'onglets est
+    masquée.
+  - Démon sans `git.v1` : barre non rendue. Toast : `old_daemon_toast(cx)` devient `pub(crate) fn
+    old_daemon_toast(text: &str, cx: &mut App)`, **même identifiant** `OldDaemon` (un seul toast à l'écran), même
+    bouton « Redémarrer le démon ». Appelants : `Link::connected` (~l. 504) — sans `CAP_LAYOUT_TABS` →
+    `ReadOnly::OldDaemon.text()` (texte J4, prioritaire), sinon sans `CAP_GIT` → « Démon trop ancien : git
+    indisponible » ; `tab_area.rs:219` → `ReadOnly::OldDaemon.text()`. `daemon_link::tests` gagne `pub(crate) const
+    J5: [&str; 5]` (`J4` + `CAP_GIT`) pour les tests de panneau ; `J4` reste pour ce test-ci.
 - [ ] **Step 1 : tests rouges** :
   - `right_bar.rs` : `width_bounds` (`clamp_width(500., 1000., 260.)` → 420 ; `(100., 1400., 0.)` → 220).
-  - `doc.rs` : `right_round_trip` (`{"right":{"open":true,"panel":"changes","width":300},"x":1}` → relu égal, `x`
-    gardé ; `right: 5` → `None`, document lisible).
-  - `regions.rs` : `region_cycle` réécrit (Barre de gauche → Onglets → Zone → Barre de droite → Barre d'état).
-  - `shell.rs` (faux démon) : `right_bar_closed_by_default` ; `toggle_persists_in_windows_doc` (ouverte, largeur
-    300 → `ui.windows` porte `right` après 500 ms ; relance du harnais → ouverte à 300) ;
-    `f6_reaches_right_bar_when_open` ; `no_right_bar_in_tab_window` ; `old_daemon_hides_right_bar` (faux démon qui
-    annonce `layout.tabs.v1` mais pas `git.v1` → barre absente, un toast « Démon trop ancien : git indisponible » avec
+  - `windows/doc.rs` : `right_round_trip` (`{"right":{"open":true,"panel":"changes","width":300},"x":1}` → relu égal,
+    `x` gardé, `right` absent d'`extra` et écrit une seule fois ; `right: 5` → `None`, document lisible).
+  - `regions.rs` : `region_cycle` réécrit (boucle `0..5` ; Barre de gauche → Onglets → Zone → Barre de droite → Barre
+    d'état ; `RightBar.prev() == Main`, `StatusBar.prev() == RightBar`). `shell.rs` : les tests qui bouclent `0..4`
+    sur les régions (~l. 1470, ~l. 3362, ~l. 3455) repris pour 5 régions, barre fermée sautée.
+  - `shell.rs` (faux démon `J5`) : `right_bar_closed_by_default` ; `toggle_persists_in_windows_doc` (ouverte, largeur
+    300 → `ui.windows` porte `right` après `WINDOWS_SAVE_DELAY`, `advance_clock` ; relance du harnais → ouverte à
+    300) ; `f6_reaches_right_bar_when_open` (fermée : F6 de Zone → Barre d'état ; ouverte : → Barre de droite) ;
+    `no_right_bar_in_tab_window` (fenêtre `WinKind::Tabs` de J4c, tâche 4 de J4c : aucune entité `RightBar`, `cmd-l`
+    sans effet) ; `right_bar_scales_with_zoom` (`set_ui_zoom(2.0, cx)` : bande peinte 80 px, largeur enregistrée 320
+    peinte 640, `ui.windows` non réécrit) ; `old_daemon_hides_right_bar` (faux démon `J4`, qui annonce
+    `layout.tabs.v1` mais pas `git.v1` → barre absente, un toast « Démon trop ancien : git indisponible » avec
     « Redémarrer le démon »).
+  - `daemon_link.rs` : `old_daemon_toast_once_per_connection` (:873) gardé (démon sans `layout.tabs.v1` : texte J4,
+    un seul toast même si `git.v1` manque aussi).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « app : barre de droite ».
 
 ### Task 10 : app — panneau Modifications : liste, gestes, message, valider (voie A)
 
 **Files :** Create `crates/nyris-app/src/source_control/{mod.rs,model.rs,list.rs,commit_box.rs}` ; Modify
-`crates/nyris-app/src/{right_bar.rs,daemon_link.rs,settings.rs,main.rs (mod),sidebar/operations.rs}`,
-`crates/nyris-runtime/src/client.rs` (le `Hello` annonce `CAP_GIT`) ; Test : `#[cfg(test)]` de `model.rs`, `list.rs`, `commit_box.rs`.
+`crates/nyris-app/src/{right_bar.rs,daemon_link.rs,settings.rs,main.rs (mod),sidebar/{pending.rs,mod.rs}}`,
+`crates/nyris-runtime/src/client.rs` (le `Hello` annonce `CAP_GIT`, liste de `client.rs` ~l. 943) ; Test :
+`#[cfg(test)]` de `model.rs`, `list.rs`, `commit_box.rs`, `source_control/mod.rs`, `sidebar/pending.rs`,
+`sidebar/mod.rs`.
 
 **Interfaces :**
 - Consumes : méthodes `git_*` du client (tâche 1), `LinkEvent::Event(GitChanged)`, `RightBar` (tâche 9),
-  `Shell::current_space`, `menus::show_toast`, `cx.open_with_system`, `gpui_base` `Input` multiligne et
-  `InputEvent::PressEnter { secondary }`.
+  `Link::shells()` (J4c), `Shell::current_space`, `menus::show_toast`, `cx.open_with_system(path)`,
+  `sidebar::{error_text, warning_text}`, `ProjectsModel::claim(&mut self, op_id: &str, then: Claim, cx)` et
+  `sidebar::operations::Ops` (issue d'une opération gardée `KEEP` = 60 s en attendant sa réclamation),
+  `gpui_kit::component::input::{Textarea, TextareaState}` (`TextareaState::auto_grow`), `InputEvent::PressEnter {
+  secondary: bool, shift: bool }` (gpui-base 1.0.0 ; modèle d'abonnement : `sidebar/details.rs:113-127`),
+  `nyris_ui::zoom::scaled`.
 - Produces :
-  - `model.rs` : `pub(crate) struct ScModel` (entité par espace montré) : `status: Option<v1::GitStatus>`,
-    `selection`, `view: View { Tree, List }` (réglage `scm.view`, arbre par défaut) ; relit par `git_status_get` sur
-    `GitChanged{status|refs}` de son espace (réponse de `revision` plus ancienne jetée) ; `Link` envoie `GitWatch` avec
-    l'union des espaces dont le panneau est ouvert, à chaque changement et **à chaque connexion, même vide** (sa
-    réponse `git_too_old` sert au toast de la tâche 11).
-  - `source_control/mod.rs` : `pub(crate) fn error_text(e: &ClientError) -> String` (modèle : `sidebar::error_text` de
-    J3d) : un texte français par code J5a — `git_too_old` « Git 2.38 ou plus récent requis (trouvé : <v>) »,
+  - `model.rs` : `pub(crate) struct ScModel` (entité **par espace montré**, pas par `Shell` : `Link` tient
+    `HashMap<String /*espace*/, Entity<ScModel>>`) : `status: Option<v1::GitStatus>`, `selection`, `view: View { Tree,
+    List }` (réglage `scm.view` par `Settings::{root_value, set_root_value}`, arbre par défaut) ; relit par
+    `git_status_get` sur `GitChanged{status|refs}` de son espace (réponse de `revision` plus ancienne jetée).
+    `GitWatch` remplace l'ensemble de la connexion (`Scm::watch(conn, ids)`) : `Link` calcule donc l'union sur
+    **toutes** ses fenêtres (`Link::shells()`), un espace y entrant quand la `RightBar` de la fenêtre qui le montre est
+    ouverte sur Modifications (`Link::shown_spaces` dit « montré », pas « panneau ouvert ») ; envoyée à chaque
+    changement de cette union et **à chaque connexion, même vide** (sa réponse `git_too_old` sert au toast de la
+    tâche 11). Le résultat d'une opération (`git_commit`, `git_remote_op`, `git_ref_op` rendent un `op_id`) se
+    réclame par `ProjectsModel::claim`, jamais par une seconde file d'attente.
+  - `sidebar/pending.rs::pending_rows` (l. 62-64, `.filter(|op| op.kind != "delete")`) : filtre aussi
+    `op.kind.starts_with("git-")` — les opérations git ne font jamais de carte « en attente » dans la barre de gauche.
+  - `sidebar::warning_text` gagne `base_refresh_untrusted` « Branche de base locale non avancée : dépôt non
+    approuvé » (report C1, code émis par la tâche 4).
+  - `source_control/mod.rs` : `pub(crate) fn error_text(e: &ClientError) -> String` (modèle : `sidebar::error_text`) :
+    les codes de J5a d'abord, puis repli sur `sidebar::error_text`. Trois codes y ont déjà un texte qui ne convient pas
+    au panneau et sont donc traduits ici : `unknown_method` (capacité `git.v1` absente, `Connection::require`) « Démon
+    trop ancien : git indisponible » (texte du toast de la tâche 9) ; `unsupported` « Pas encore pris en charge par ce
+    démon » (au lieu de « Hôte des terminaux trop ancien… ») ; `too_large` « Trop volumineux » (au lieu de « Réponse
+    du démon trop grosse »). Les autres : `not_a_git_repository` « Pas un dépôt git » (code J3 réutilisé) ;
+    `conflict` (J3, une lettre de moins que `conflicts`) garde « Changé ailleurs entre-temps : réessayez » ;
+    `git_too_old` « Git 2.38 ou plus récent requis (trouvé : <v>) »,
     `git_trust_required` « Ce dépôt lance des commandes : approuvez-le d'abord », `protocol_blocked` « Transport refusé
     par Nyris (seuls https, http, ssh, git et file sont permis) », `nothing_to_undo` « Rien à annuler », `undo_stale`
     « L'historique a bougé depuis : commit fait dans le terminal ? », `conflicts` « Conflits à résoudre d'abord »
     (« Abandonnez d'abord l'opération en cours » quand le message dit `abort`), `dirty_worktree` « Modifications
     locales non validées », `rejected_non_fast_forward` « Le distant a des commits que vous n'avez pas »,
     `hook_failed` « Un crochet git a refusé le commit », `signing_failed` « Signature du commit impossible »,
-    `too_large` « Trop volumineux », `dubious_ownership` (J3) ; seul `git_failed` montre le stderr masqué de git.
+    `dubious_ownership` (J3, par le repli) ; seul `git_failed` montre le stderr masqué de git.
   - Annuler (⌘Z, toast, palette) : `git_undo { dry_run: true }` → dialogue « Annuler : <libellé> » avec la liste
     `steps`, et « Ce commit est déjà poussé : l'annuler demandera de forcer » si `already_pushed` ; confirmer →
     `dry_run: false` ; `refused_paths` non vide → toast « Non remis, modifiés depuis : a.rs, b.rs ».
@@ -744,7 +953,7 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
     `pub(crate) fn tree_rows(entries: &[Row], collapsed: &HashSet<String>) -> Vec<TreeRow>` (dossiers compactés
     `a/b/c` ; renommé `ancien → nouveau`) ; `pub(crate) fn status_letter(e: &v1::GitEntry, section) -> char` (M, A, D,
     R, C, U, T, ?).
-  - `list.rs` : `uniform_list` (lignes de 26 px), contexte `SourceControlList` (jamais le `List` de gpui-component) ;
+  - `list.rs` : `uniform_list` (lignes de `scaled(26., cx)`), contexte `SourceControlList` (jamais le `List` de gpui-component) ;
     actions `ToggleStage` (Espace), `OpenEntry` (Entrée : éditeur du système en J5a), `OpenInSystemEditor`
     (Alt-Entrée), `DiscardEntry`, `OpenEntryMenu`, `SelectNext` / `SelectPrev` / `SelectPageDown` / `SelectPageUp` /
     `SelectFirst` / `SelectLast` (liaisons en tâche 12) ; boutons de section [+] [−] [↶] avec libellés complets
@@ -756,8 +965,10 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
     lu par `git_undo { dry_run }`).
   - `commit_box.rs` : `Input` multiligne de gpui-base (contexte `Input`, dans un conteneur `CommitMessage`), texte
     indicatif « Message du commit (⌘↩ pour valider) » (« Ctrl-Entrée » hors macOS), prérempli par `status.template` ;
-    règle discrète à 72 colonnes sur la première ligne ; `subscribe` à `InputEvent::PressEnter { secondary: true }` →
-    valider (**aucune liaison** `cmd-enter`) ; case « Modifier le dernier commit » (recharge `head_message` ; `head_pushed`
+    règle discrète à 72 colonnes sur la première ligne (72 × largeur d'une colonne de la police du thème, qui suit déjà
+    le zoom : pas de `scaled`) ; `subscribe` au motif `InputEvent::PressEnter { secondary: true, .. }` (le champ
+    `shift` existe : sans `..` le motif ne compile pas) → valider (**aucune liaison** `cmd-enter` : le kit lie déjà
+    `cmd-enter` / `ctrl-enter` en `Enter { secondary: true }`) ; case « Modifier le dernier commit » (recharge `head_message` ; `head_pushed`
     → note « Déjà poussé : il faudra forcer ») ; bouton « Valider ▾ » (menu : « Valider et pousser », « Valider et
     synchroniser ») ; message vide → bouton désactivé.
   - Boutons de pied : « Pousser ↑N », « Tirer ↓N », bascule « Arbre / Liste » ; ⋯ : « Récupérer », « Forcer la
@@ -766,7 +977,7 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
     pousser » ; `dirty_worktree` sur un tirer → toast avec « Remiser et tirer » (`autostash: true`) ; autres → message
     du démon. Opération en cours (`ProjectSnapshot.operations` de l'espace) : bouton occupé, « Annuler » ; phase
     `abandoning` → « abandonnée, en cours de fin ».
-  - Barre de gauche : les opérations de sorte `git-*` ne font jamais de carte (`sidebar/operations.rs` les ignore) ;
+  - Barre de gauche : les opérations de sorte `git-*` ne font jamais de carte (filtre de `pending_rows` ci-dessus) ;
     elles s'affichent dans le panneau.
 - [ ] **Step 1 : tests rouges** :
   - `model.rs` : `sections_split` (MM dans Indexés et Modifiés ; `?` dans Non suivis ; UU dans Conflits seulement) ;
@@ -778,11 +989,22 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
   - `commit_box.rs` : `secondary_enter_commits` (frappe `cmd-enter` / `ctrl-enter` envoyée au champ → `GitCommit`
     avec le message, `amend` faux) ; `typing_in_message_never_stages` (« a b » puis Entrée dans le message → aucun
     `GitStage`, saut de ligne inséré) ; `amend_reloads_message` ; `pushed_amend_warns`.
-  - `mod.rs` : `error_texts_are_french` (chaque code ci-dessus → son texte ; `git_failed` → stderr).
+  - `source_control/mod.rs` : `error_texts_are_french` (chaque code ci-dessus → son texte ; `git_failed` → stderr) ;
+    `shared_codes_use_panel_text` (`unknown_method` → « Démon trop ancien : git indisponible », `unsupported` → « Pas
+    encore pris en charge par ce démon », `too_large` → « Trop volumineux », jamais les textes de
+    `sidebar::refusal_text` ; `conflict` ≠ `conflicts` ; `not_a_git_repository` → « Pas un dépôt git »).
+  - `sidebar/pending.rs` : `pending_rows_skip_git_ops` (`git-push`, `git-commit` en cours ou en échec → aucune ligne ;
+    `create` gardé) ; `pending_rows_skip_deletions` et `pending_rows_change_nothing_else` inchangés et verts.
+  - `sidebar/mod.rs` : `error_texts_are_french` (l. ~469) gagne `base_refresh_untrusted` dans sa liste
+    d'avertissements (l. ~444).
+  - `list.rs` : `rows_scale_with_zoom` (`set_ui_zoom(2.0, cx)` → ligne de 52 px).
   - `model.rs` : `undo_confirms_with_plan` (⌘Z → dialogue avec deux étapes → confirmer → second `GitUndo` en
     `dry_run: false` ; `already_pushed` → phrase « déjà poussé » ; `refused_paths` → toast) ;
     `watch_sent_on_connect_even_empty` ; `pull_dirty_offers_autostash` (faux démon : `dirty_worktree` → toast « Remiser et tirer » → second
-    `GitRemoteOp` avec `autostash`) ; `push_rejected_offers_pull_then_push` ; `watch_follows_open_panels`.
+    `GitRemoteOp` avec `autostash`) ; `push_rejected_offers_pull_then_push` ; `watch_follows_open_panels` (deux
+    fenêtres complètes : panneau ouvert dans l'une seulement → `GitWatch` porte son seul espace ; ouvert dans les deux
+    → les deux espaces ; fermé partout → `GitWatch` vide) ; `op_result_claimed_once` (`OperationDone` arrivé avant la
+    réponse `OperationStarted` → réclamé par `claim`, l'erreur affichée dans le panneau, aucune carte à gauche).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « app : panneau Modifications ».
 
@@ -794,7 +1016,9 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
 
 **Interfaces :**
 - Consumes : `ScModel`, `Checkout.git_trust`, `Workspace.git`, `Connection::{ref_search, workspace_update,
-  hook_trust, project_create}`, `status_bar::{Item, Prefs}` (J4d), `RightBar::show`.
+  hook_trust, project_create}`, `status_bar::{Item, Prefs, entries, available}` (J4d : `Item::ALL: [Item; 2]` =
+  `Daemon`, `Resources` ; `entries()` boucle sur `ALL` ; `available(entry, shell, cx)` traite `Resources` à part),
+  `RightBar::show`, `nyris_ui::zoom::scaled`.
 - Produces :
   - `header.rs` : ligne « main ↑2 ↓1 · origin/main » avec [Récupérer] et [⋯] ; HEAD détachée : badge « Détachée à
     a1b2c3d » (Orca `DetachedHeadBadge.tsx`) et l'action « Créer une branche ici » (dialogue de nom → `GitRefOp
@@ -818,11 +1042,17 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
       (le premier `GitWatch` rend `git_too_old` ; version lue dans le message).
   - `trust_dialog.rs` : sur `git_trust_required` de **n'importe quel** geste, dialogue « Ce dépôt lance des
     commandes » : liste des crochets (noms, et `core.hooksPath` avec sa valeur), puis chaque clé exécutable avec sa
-    valeur exacte et son fichier d'origine (`Checkout.git_trust`) ; « Approuver » → `HookTrust { kind: "git-checkout",
-    file: <checkout_id>, hash, always: false }` puis **le geste est relancé** ; « Annuler le geste » ; aucune case
-    « Toujours pour ce projet ».
-  - `status_bar.rs` : `Item::Branch` (`"branch"`, « Branche ») : `main ↑2 ↓1` depuis `Workspace.git`, ou la pastille
-    d'opération (« Rebase 3/7 ») ; clic → `RightBar::show(Changes)` ; libellé AccessKit « Branche main, 2 en avance, 1 en
+    valeur exacte et son fichier d'origine (`Checkout.git_trust`) ; « Approuver » → `HookTrust { project_id:
+    <projet de l'espace>, kind: "git-checkout", file: <checkout_id>, hash, always: false }` (`project_id` exigé par
+    `approve`, tâche 3) puis **le geste est relancé** ; « Annuler le geste » ; aucune case « Toujours pour ce projet ».
+  - Tailles fixes de l'en-tête, des bandeaux et du dialogue par `scaled(px, cx)`.
+  - `status_bar.rs` : `Item::Branch` (`"branch"`, « Branche ») : `Item::ALL: [Item; 3]` (`Daemon`, `Resources`,
+    `Branch` : ajoutée en fin, J5d et J5e ajoutent `Forge` puis `Disk` derrière, pré-vol A4), une entrée de plus dans
+    `entries()` et le menu de la barre d'état ; `available()` gagne un cas : `Branch` indisponible quand l'espace de
+    cette fenêtre (`shell`, J4c : une barre par fenêtre, comme `resources(shell, cx)`) n'a pas de `Workspace.git`
+    (dossier, git inconnu) ; placée à gauche après `Daemon` par `render` (la place vient du rendu, pas de l'ordre de
+    `ALL` ; `Resources` reste à droite par `bar.right(...)`). Contenu : `main ↑2 ↓1` depuis `Workspace.git`, ou la pastille d'opération (« Rebase
+    3/7 ») ; clic → `RightBar::show(Changes)` de la fenêtre ; libellé AccessKit « Branche main, 2 en avance, 1 en
     retard ».
 - [ ] **Step 1 : tests rouges** :
   - `header.rs` : `detached_badge_and_branch_here` ; `base_picker_writes_base_ref`.
@@ -830,10 +1060,14 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
     `conflict_fallback_actions` (Ouvrir → `open_with_system` ; « Marquer résolu » refusé → toast ; « Garder
     l'entrant » → `GitStage { take: INCOMING }`) ; `empty_states` (les quatre textes) ; `git_too_old_toast_and_state`.
   - `trust_dialog.rs` : `trust_dialog_lists_and_retries` (`GitCommit` → `git_trust_required` → dialogue avec le crochet
-    et `diff.x.textconv=./tc (file:.git/config)` ; « Approuver » → `HookTrust` puis le même `GitCommit` renvoyé) ;
+    et `diff.x.textconv=./tc (file:.git/config)` ; « Approuver » → `HookTrust` avec `project_id` du projet, `file` =
+    id du checkout, `always == false`, puis le même `GitCommit` renvoyé) ;
     `cancel_drops_gesture` ; `untrusted_banner_shown` (`git_trust.approved == false` et non vide → bandeau « Dépôt non
     approuvé »).
-  - `status_bar.rs` : `branch_item_label_and_click` ; `branch_item_hideable` (menu de la barre d'état de J4d).
+  - `status_bar.rs` : `branch_item_label_and_click` ; `branch_item_hideable` (menu de la barre d'état de J4d) ;
+    `branch_item_unavailable_without_git` (espace dossier → entrée indisponible) ; `branch_item_per_window` (deux
+    fenêtres sur deux espaces → chacune sa branche).
+  - `header.rs` : `header_scales_with_zoom` (`set_ui_zoom(2.0, cx)` → hauteur de l'en-tête doublée).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « app : en-tête, bandeaux, conflits sans vue, approbation, élément Branche ».
 
@@ -841,9 +1075,16 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
 
 **Files :** Modify `crates/nyris-app/src/{keymap/defaults.rs,commands.rs,shell.rs,menus.rs,source_control/mod.rs}`,
 `docs/superpowers/specs/2026-12-18-j1-design.md` (table §5.5) ; Test : `#[cfg(test)]` de `keymap/defaults.rs`,
-`commands.rs`, `shell.rs`.
+`commands.rs`, `menus.rs`, `shell.rs`.
+
+**Dépendance :** J4c fusionné : l'arbre des menus et le compte « Fenêtres » de départ sont ceux de `main` après J4c
+(« Fenêtres » : 12 sur `30e9210`, 14 sur `j4c-fenetres`, 16 après ses deux voies ; J5a n'en asserte aucun).
 
 **Interfaces :**
+- Consumes : `keymap::defaults::{default_bindings(os), SPEC}` (`defaults.rs:57`, table `SPEC` du module de test
+  ~l. 421 : chaque liaison a sa ligne dans les deux, report C17), `commands::{commands, tab_bar_commands}`,
+  `menus::set_menus`, tests `every_command_is_wired` (`shell.rs:1566`), `every_command_has_label_and_category`
+  (`commands.rs:971`), `menu_tree_matches_spec` (`menus.rs:373`).
 - Produces :
   - Liaisons J5a (frappes exactes) :
 
@@ -868,18 +1109,33 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
     branche », `GitCommit` « Valider », `GitCommitAndPush` « Valider et pousser », `GitAmend` « Modifier le dernier
     commit », `GitStash` « Remiser », `GitStashPop` « Restaurer le dernier stash », `GitUndo` « Annuler la dernière
     opération git », `GitContinue` « Continuer l'opération », `GitAbort` « Abandonner l'opération », `GitSkip`
-    « Passer le commit ». Actions de liste (`ToggleStage`…) hors palette, comme `sidebar::…`. Les gestes s'appliquent
-    à l'espace de la fenêtre ; sans espace git, la commande ouvre le panneau sur son état vide.
-  - `menus.rs` : Affichage gagne « Barre de droite » et « Modifications » ; menu « Git » (macOS seulement) :
-    « Récupérer », « Tirer », « Pousser », « Valider », —, « Annuler la dernière opération git », avec les raccourcis
-    du keymap.
+    « Passer le commit ». `ToggleRightSidebar` reste dans « Git » (spec §5.19 : « ouvrir … la barre de droite »),
+    alors que `ToggleSidebar` est dans « Fenêtres ». Les 17 ont un gestionnaire **sur la racine du `Shell`**
+    (`every_command_is_wired` vérifie `window.is_action_available_in` sur elle pour chaque entrée de `commands()` et
+    `tab_bar_commands()`) ; les gestes s'appliquent à l'espace de la fenêtre ; sans espace git, la commande ouvre le
+    panneau sur son état vide.
+  - Actions de liste (`ToggleStage`, `OpenEntry`, `OpenInSystemEditor`, `DiscardEntry`, `OpenEntryMenu`,
+    `SelectNext`, `SelectPrev`, `SelectPageDown`, `SelectPageUp`, `SelectFirst`, `SelectLast`) déclarées dans
+    l'espace de noms **`source_control`** (`actions!(source_control, [...])`, comme `sidebar::…` et le
+    `FocusWindow` de J4c), hors de `commands()` et de la palette : `every_command_has_label_and_category` exige que
+    toute action `nyris::*` enregistrée soit au registre.
+  - `menus.rs` (`set_menus`) : Affichage gagne « Barre de droite » (`ToggleRightSidebar`) et « Modifications »
+    (`ShowSourceControl`) après « Afficher la barre d'état » ; menu « Git » ajouté après « Affichage » **sous macOS
+    seulement** (`cfg!(target_os = "macos")`) : « Récupérer », « Tirer », « Pousser », « Valider », —, « Annuler la
+    dernière opération git », avec les raccourcis du keymap. `menu_tree_matches_spec` fige tout l'arbre : il est mis à
+    jour au même commit, sur l'arbre de `main` après J4c (entrées de fenêtre de J4c comprises).
   - Table J1 §5.5 complétée des lignes ci-dessus.
 - [ ] **Step 1 : tests rouges** :
-  - `keymap/defaults.rs` : `defaults_cover_spec_table` (lignes ci-dessus) ; `no_default_chord_shadows_a_single_key` ;
-    `no_dead_keys_in_defaults` ; `no_j5_ctrl_letter_global_or_terminal` (aucune liaison J5 Ctrl+lettre hors macOS en
-    global ni dans `Terminal` ; `ctrl-z` seulement dans `SourceControl`) ; `list_keys_only_in_list` (Espace et Entrée
-    liés dans `SourceControlList`, jamais `SourceControl`).
-  - `commands.rs` : décompte « Git » == 17 ; `shell.rs` `every_command_is_wired` couvre les 17.
+  - `keymap/defaults.rs` : `defaults_cover_spec_table` (lignes ci-dessus ajoutées à `default_bindings` **et** à
+    `SPEC` ; la ligne `cmd-shift-g` → `TerminalFindPrevious` de `TerminalSearch` gardée) ;
+    `no_default_chord_shadows_a_single_key` ; `no_dead_keys_in_defaults` ; `font_bindings_only_in_terminal` inchangé ;
+    `no_j5_ctrl_letter_global_or_terminal` (nouveau : aucune liaison J5 Ctrl+lettre hors macOS en global ni dans
+    `Terminal` ; `ctrl-z` seulement dans `SourceControl`) ; `list_keys_only_in_list` (Espace et Entrée liés dans
+    `SourceControlList`, jamais `SourceControl`).
+  - `commands.rs` : décompte « Git » == 17 (aucun autre décompte asserté) ; `every_command_has_label_and_category`
+    vert avec les actions `source_control::` hors registre ; `shell.rs` `every_command_is_wired` couvre les 17.
+  - `menus.rs` : `menu_tree_matches_spec` mis à jour (Affichage avec « Barre de droite » et « Modifications » ;
+    menu « Git » et ses six entrées présent sous macOS, absent ailleurs).
   - `shell.rs` (faux démon) : `cmd_l_toggles_right_bar` ; `cmd_z_undoes_in_panel_but_not_in_message` (⌘Z dans la
     liste → `GitUndo { dry_run }` ; dans le message → annulation de texte, aucune requête).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
@@ -892,8 +1148,11 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
 (ménage au démarrage) ; Test : `#[cfg(test)]` de `history.rs`, `crates/nyris-daemon/tests/shell.rs`.
 
 **Interfaces :**
-- Consumes : `Terminals::command` (`terminals/mod.rs:489`, appelé à la création vers `:1081` et à la relance vers
-  `:739`), `TerminalRow.workspace_id`, `shell::settings_object`, `Db::workspaces`.
+- Consumes : `Terminals::command(&self, argv: Vec<String>, env: Vec<String>) -> impl Future<Output = (Vec<String>,
+  Vec<String>, Option<String>)>` (privée, `terminals/mod.rs:489`) et ses **deux seuls** appelants : relance
+  (`reborn`, ~l. 741, `self.command(Vec::new(), Vec::new())`) et création (~l. 1113, `tokio::join!(self.command(req.argv,
+  req.env), self.wait_host())`) ; `shell::command(argv, env, login_env, integration, settings, batch_ok)`
+  (`terminals/shell.rs:464`) ; `TerminalRow.workspace_id`, `shell::settings_object`, `Db::workspaces`.
 - Produces :
   - `history.rs` (en-tête : Orca `terminal-history.ts`, `worktree-history-file-path.ts`, `terminal-history-id.ts`) :
     `pub(crate) enum Scope { Workspace, Global }` (`terminal.history_scope`, défaut `workspace`) ; `pub(crate) fn
@@ -905,11 +1164,13 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
     - espace et `Workspace` : zsh et bash → `HISTFILE=<root>/<workspace_id>/<shell>_history` et `NYRIS_HISTFILE` même
       valeur (dossier créé, 0700) ; fish → `fish_history=nyris_<id sans tirets>` ; autres (pwsh, cmd, sh) → rien ;
     - hors espace ou `Global` → rien.
-  - `Terminals::command(argv, env, workspace_id: Option<String>)` : `apply` après `shell::command`, sur **chaque**
-    chemin qui lance un shell (création vers `:1081`, relance `Cmd::Reborn` vers `:739`, restauration après un
-    redémarrage ; l'implémenteur relève tous les `self.command(`) : même `workspace_id` → même fichier.
-  - `.zshrc` : la première ligne devient « si `HISTFILE` vaut celui de notre `ZDOTDIR`, le remettre à
-    `${NYRIS_HISTFILE:-${__nyris_user:-$HOME}/.zsh_history}` » (une ligne remplacée).
+  - `Terminals::command(&self, argv: Vec<String>, env: Vec<String>, workspace_id: Option<String>)` : `apply` après
+    `shell::command` ; l'espace est passé une seule fois, par ses deux appelants (création, et `reborn`, qui sert
+    aussi la restauration après un redémarrage) : même `workspace_id` → même fichier.
+  - `shell-integration/zsh/.zshrc` : la ligne 6 (première ligne de code, après les commentaires d'en-tête et de
+    `/etc/zshrc`), `[[ ${HISTFILE-} != "$__nyris_zdotdir/.zsh_history" ]] || HISTFILE=${__nyris_user:-$HOME}/.zsh_history`,
+    garde sa condition et prend pour valeur `${NYRIS_HISTFILE:-${__nyris_user:-$HOME}/.zsh_history}` (une ligne
+    remplacée, commentaire au-dessus mis à jour).
   - `pub(crate) fn prune(root: &Path, db: &Db, now: i64)` : dossier d'un espace absent de la base, ou dont `gone_at` a
     plus de 30 jours, effacé ; au démarrage du démon puis toutes les 24 h.
 - [ ] **Step 1 : tests rouges** :
@@ -917,8 +1178,9 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
     `pwsh` → rien) ; `user_histfile_respected` ; `nested_nyris_histfile_removed` (`HISTFILE` = `NYRIS_HISTFILE` hérités
     d'un autre espace → remplacés par ceux de cet espace ; hors projet → retirés, rien d'ajouté) ; `global_scope` ;
     `prune_after_30_days`.
-  - `tests/shell.rs` : `user_rc_still_loaded` étendu (terminal d'un espace : `/etc/zshrc` simulé → l'historique est
-    celui de l'espace ; terminal hors projet → celui de l'utilisateur, comme avant) ; `bash_and_fish_per_workspace`
+  - `tests/shell.rs` : `user_rc_still_loaded` étendu avec le harnais existant (`REPORT`, qui affiche `${HISTFILE-}`,
+    et la simulation de `/etc/zshrc`, ~l. 33 et 343–353 ; pas de second harnais) : terminal d'un espace → l'historique
+    est celui de l'espace ; terminal hors projet → celui de l'utilisateur, comme avant ; `bash_and_fish_per_workspace`
     (si présents dans le `PATH`, sinon ignorés comme les tests existants) ; `restored_terminal_keeps_history` (redémarrage
     simulé, démon **et** pty-host arrêtés comme `simulated_reboot_restores_with_separator` : le shell relancé a le
     même `HISTFILE`).
@@ -955,27 +1217,33 @@ windows/doc.rs,daemon_link.rs,main.rs (mod)}` ; Test : `#[cfg(test)]` de `right_
 
 ## Merge notes
 
-J5a commence sur `j3-projets` **après** la fusion de J3d et des quatre plans J4 ; ces notes disent ce qu'ils auront
-changé dans les fichiers que J5a touche (relevé : plans J3d et J4a–J4d, pré-vol J4). Chaque implémenteur relit le
-fichier avant d'y toucher et ne vise que des fonctions nommées, jamais des numéros de ligne (ceux cités ici sont ceux
-de `99d7a3b`).
+J5a part de `main` **après** la fusion de J4c. État relevé (amendement du 2026-12-25) : `main` `30e9210` porte J3
+(J3d compris), J4a, J4b et J4d ; `j4c-fenetres` `3038792` (voie B : `j4c-voie-b`, même commit). Chaque implémenteur
+relit le fichier sur la base réelle avant d'y toucher et ne vise que des fonctions nommées ; les numéros de ligne cités
+dans ce plan sont ceux de `30e9210` et ont pu glisser.
 
-- **`daemon.proto`** : J3d prend `Request` 45–46, `Response` 22 ; J4a `Status` 7–8. `project.proto` : J3d y ajoute des
-  messages (tâche de glisser), jamais de champ de `Workspace`, `Checkout` ni `WorkspaceUpdate` ; J5a prend 34, 12, 11.
-- **`server.rs`** : J3d ajoute les bras 45–46 de `dispatch` et de `mutates` ; J4a `CAPABILITIES` (`layout.tabs.v1`),
-  `ClientCaps.layout_tabs`, `ConnHandle.caps`, le bras `LayoutSet` ; J4a T5 `status()`. J5a n'ajoute que des bras,
-  `CAP_GIT`, `ClientCaps.git` et une condition dans `forwards`.
-- **`projects/discovery.rs`** : J3d (C2 du pré-vol J4) touche la veille des espaces. La tâche 4 ne change que
-  `concerned` (signature, appelants dans `Watcher::run`) et `arm`.
-- **`projects/git.rs`** : J3c a posé `Mode::Fetch` et son test ; la tâche 2 le remplace par `Mode::Net` (unique
-  appelant : `bases.rs`).
-- **`terminals/mod.rs`** : J4a T4 ajoute `Meta.{tab_title, tab_color}` et `terminal_set_tab_hints` dans `create` ; la
-  tâche 13 ne touche que `command` et ses deux appelants.
-- **App** : `regions.rs` (J4a : `Tabs`), `daemon_link.rs` (J4a ; J4c `windows` ; J4d relevé de `GetStatus`),
-  `windows/doc.rs` (J4c), `status_bar.rs` (J4d : `Item { Daemon, Resources }`), `menus.rs` (J4d : menus complets),
-  `shell.rs` (J3c, J3d, J4a–J4d), `keymap/defaults.rs` et `commands.rs`. Décomptes après J4 (pré-vol P70) :
-  « Projets » 47, « Terminal » 23, « Onglets » 28, « Fenêtres » 16 ; J5a ajoute « Git » 17 et ne change aucun autre.
-  `every_command_is_wired` vit dans `shell.rs`.
+- **Protocole** : `Request` finit à 46, `Response` à 22, `Event` à 11 ; `Workspace` à 33, `Checkout` à 11,
+  `WorkspaceUpdate` à 10 ; J4c n'en ajoute aucun. J5a prend `Request` 47–54 (55–57 réservés), `Response` 23–24,
+  `Event` 12, `Workspace` 34, `Checkout` 12, `WorkspaceUpdate` 11. `Project` 13 est pris par J3d (`created_at`), sans
+  effet sur J5a.
+- **`server.rs`** : `CAPABILITIES` a 9 entrées, `ClientCaps` 5 champs, `mutates()` finit à `RankUpdate`. J5a n'ajoute
+  que des bras, `CAP_GIT`, `ClientCaps.git`, une condition dans `forwards` et `WriteGate::closing`.
+- **`projects/discovery.rs`** : la tâche 4 change `Watch::concerned` (signature, appelants dans la boucle de `Watch`),
+  `Watch::arm` et ajoute `enum Change`.
+- **`projects/git.rs`** : J3c a posé `Mode::Fetch` et le test `long_mode_dropped_kills_git` ; la tâche 2 le remplace
+  par `Mode::Net` (unique appelant : `bases::fetch_base`).
+- **`projects/operations.rs`** : la tâche 6 change la règle de conflit de `start` et `finish` pour les `git-*` ; la
+  tâche 7 ajoute `Entry.abandoned`, `OpHandle::abandon` et la condition de `shutdown`.
+- **`terminals/mod.rs`** : la tâche 13 ne touche que `command` et ses deux appelants.
+- **App, fichiers partagés avec J4c** : `windows/{doc.rs,mod.rs}` (J4c, absents de `main`), `daemon_link.rs` (J4c :
+  +104 lignes), `shell.rs`, `menus.rs`, `status_bar.rs` (J4c : `resources` par fenêtre), `commands.rs`. Partir de la
+  base fusionnée évite les conflits dans `menu_tree_matches_spec` et dans le compte « Fenêtres ». `regions.rs` :
+  `Region` à 4 variantes (`Sidebar`, `Tabs`, `Main`, `StatusBar`), identique sur `j4c-fenetres`.
+- **Décomptes de commandes** : `main` « Terminal » 23, « Onglets » 28, « Projets » 47, « Fenêtres » 12 ;
+  `j4c-fenetres` « Fenêtres » 14 (+ `NewWindow`, `MoveSpaceToNewWindow`), 16 après les voies A et B de J4c. J5a ajoute
+  « Git » 17 et n'asserte aucun autre compte. `every_command_is_wired` vit dans `shell.rs`.
+- **Touches** : `cmd-l`, `ctrl-shift-l`, `ctrl-shift-g`, `cmd-z`, `ctrl-z` (contexte `SourceControl`) libres ;
+  `cmd-shift-g` n'est lié que dans `TerminalSearch` ; J4c n'ajoute que `cmd-shift-n` (`NewWindow`, macOS).
 - **À la fusion de J5b et J5c** (après J5a) : tous deux ajoutent des blocs à `git.proto`, des lignes `SPEC` et des
   commandes « Git » ; le second additionne (spec §7).
 
@@ -990,6 +1258,7 @@ de `99d7a3b`).
 | Panneaux Revue et Ports, menu de réordonnancement de la bande, ⌘⇧I | J5d, J5e |
 | Tables `review_notes`, `daemon_settings`, `workspace_space` (créées en J5a) | J5b, J5d/J5e |
 | « Initialiser un dépôt git » sur un espace dossier (décision 24) | à placer ; demande un `git init` dans un dossier existant et le passage du projet en dépôt |
+| `no_right_bar_in_tab_window` si la tâche 4 de J4c (fenêtres d'onglets) n'est pas fusionnée au départ de J5a | test écrit à l'arrivée des fenêtres `WinKind::Tabs` ; la barre n'est construite que pour `WinKind::Full` dès J5a |
 | `Workspace.git` sur les cartes de la barre de gauche | non demandé par la spec en J5a ; à décider avec les pastilles de J5d |
 
 ## Décisions du planificateur
@@ -1050,6 +1319,16 @@ de `99d7a3b`).
     avec la conversion dossier → dépôt (à placer par le propriétaire).
 25. **Un échec d'opération `git-*` n'est pas gardé dans `ProjectSnapshot.operations`** : J3c garde les échecs pour
     ses cartes de la barre de gauche ; un push refusé n'y a pas sa place.
+
+26. **Opérations git entre elles (amendement, décision du propriétaire)** : un `git-*` ignore les autres `git-*` du
+    même espace (le `write_lock` sérialise) ; `create`, `clone` et `delete` restent en conflit avec eux dans les deux
+    sens ; jamais de `workspace_id` vide. Une opération abandonnée reste dans la liste (une suppression reste refusée
+    tant que git vit) mais ne retient pas l'arrêt (`Entry.abandoned`).
+27. **Capacité absente = `unknown_method`** (amendement) : c'est ce que `Connection::require` rend pour toute capacité ;
+    `unsupported` est déjà le texte « Hôte des terminaux trop ancien » de la barre de gauche. Le panneau traduit
+    `unknown_method`, `unsupported` et `too_large` lui-même.
+28. **Largeur de la barre de droite enregistrée à 100 %, peinte par `scaled`** (amendement) : la barre de gauche,
+    elle, peint sa largeur en `px` bruts ; la droite suit la règle « toute taille nouvelle au zoom ».
 
 ## Vérification manuelle : non vérifiée, à faire par le propriétaire
 
