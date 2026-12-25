@@ -2265,6 +2265,58 @@ pub(crate) mod tests {
         assert_ne!(shown(cx, &a).as_deref(), Some(""));
     }
 
+    /// A sur `lab`, focus dans la barre sur la ligne « Hors projet » : la commande ouvre B sur `""`,
+    /// A garde `lab` (jamais l'espace affiché à la place de la ligne choisie).
+    #[gpui::test]
+    fn move_selected_out_of_project_row(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let mut vcx = frame(cx, a.1);
+        let sidebar = a.2.read_with(&vcx, |s, _| s.sidebar.clone());
+        vcx.update(|window, cx| {
+            sidebar.update(cx, |v, cx| {
+                v.selected = Some("out".into());
+                window.focus(v.focus_handle(), cx);
+            })
+        });
+        vcx.dispatch_action(crate::commands::MoveSpaceToNewWindow);
+        cx.run_until_parked();
+        let b = moved_win(cx, &link);
+        cx.run_until_parked();
+        assert_eq!(shown(cx, &b).as_deref(), Some(""));
+        assert_eq!(shown(cx, &a).as_deref(), Some("lab"));
+    }
+
+    /// « Afficher la fenêtre » choisie au clavier dans le menu de `api` (montré par B) : B passe
+    /// devant, A garde `lab`.
+    #[gpui::test]
+    fn show_window_entry_activates_other(cx: &mut TestAppContext) {
+        use crate::sidebar::menu::MenuItem::ShowWindow;
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let b = new_win(cx, &link);
+        show(cx, &b, "api");
+        let items = in_win(cx, &a, |s, w, cx| {
+            s.sidebar
+                .update(cx, |v, cx| v.menu_items("ws:api".into(), w, cx))
+        });
+        let at = items.iter().position(|i| *i == ShowWindow).unwrap();
+        let activated = ACTIVATED.with(|n| n.get());
+        let mut vcx = frame(cx, a.1);
+        for _ in 0..at {
+            vcx.simulate_keystrokes("down");
+        }
+        vcx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(ACTIVATED.with(|n| n.get()), activated + 1);
+        assert_eq!(shown(cx, &a).as_deref(), Some("lab"));
+        assert_eq!(shown(cx, &b).as_deref(), Some("api"));
+    }
+
     /// Démon sans `layout.tabs.v1` : refusé, A garde son espace, aucune fenêtre.
     #[gpui::test]
     fn old_daemon_refuses_move(cx: &mut TestAppContext) {

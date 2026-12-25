@@ -524,10 +524,15 @@ impl Shell {
     /// est dans la barre, sinon l'espace affiché (« Hors projet » compris) ; un projet, ou l'état
     /// vide : rien.
     fn move_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let space = match crate::sidebar::menu::target(self, window, cx) {
-            Some(crate::sidebar::menu::Target::Space(ws)) => Some(ws.id),
-            Some(crate::sidebar::menu::Target::Project(_)) => None,
-            // « Hors projet » n'est pas dans l'instantané : l'espace affiché.
+        use crate::sidebar::menu::{Target, target};
+        let sidebar = self.sidebar.read(cx);
+        let in_bar = sidebar.focus_handle().contains_focused(window, cx);
+        let out_row = sidebar.selected.as_deref() == Some("out");
+        // « Hors projet » n'est pas dans l'instantané : `target` ne le rend jamais.
+        let space = match target(self, window, cx) {
+            Some(Target::Space(ws)) => Some(ws.id),
+            Some(Target::Project(_)) => None,
+            None if in_bar => out_row.then(String::new),
             None => self.shown_space(cx),
         };
         if let Some(space) = space {
