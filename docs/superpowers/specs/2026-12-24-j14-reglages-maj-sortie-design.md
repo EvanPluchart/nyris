@@ -54,6 +54,12 @@ transcriptions d'omp), `j7f` (bascule ⌘⇧J des agents ACP, index de recherche
 **Numéros du protocole et de migration** : ils **suivent ceux de J13** et sont arrêtés par chaque plan de J14 à son
 contrat. Cette spec ne donne que des noms.
 
+> **Erratum (pré-vol J14, E5)** : J14v prend la queue libre : `Request` 832–833, champ 640 (`NotifyRegister.apns`),
+> migration `0028_live_activities.sql`, capacité `notify.apns.v1`. Libre après J14 : `Request` 834, `Response` 400,
+> `Event` 157, `AppCommand` 42, `ProjectSettings` / `…Set` 40 / 29, migration `0029`, champs 641. La table de J14a
+> fait foi.
+
+
 Code lu :
 - Orca, commit `aa011193` (MIT, « Copyright (c) 2026 Lovecast Inc. ») :
   - mises à jour : `src/main/updater/` (liste), `lifecycle/{updater-scheduling,automatic-install-blocking-work,
@@ -207,9 +213,19 @@ d'équipe, nom de certificat, adresse ni compte n'apparaît ici.
     MIT), *à vérifier au plan* ;
   - `zip` (MIT, lecture seule, inflate par `flate2` déjà au lock) — paquets `.vsix` d'OpenVSX (J2 §8 : aucun lecteur
     d'archive au lock) ;
+
+> **Erratum (pré-vol J14, E2)** : `zip` n'est pas en lecture seule : J14e écrit le paquet de diagnostic et J14p
+> l'export d'un profil avec le même crate (deflate par `flate2`), sans crate de plus. Le premier plan qui en a besoin
+> l'ajoute ; ni J14e ni J14p n'attend J14c.
+
   - `spellbook` (MPL-2.0, non modifié, règle de J11 §3) — correcteur sous Linux seulement ;
   - `sherpa-onnx` par sa liaison C (Apache-2.0, runtime ONNX sous MIT) — dictée sur l'appareil (J14s), *à vérifier au
     plan* ; `cpal` (Apache-2.0) — micro ;
+
+> **Erratum (pré-vol J14, E3)** : `sherpa-onnx` en version ≥ v2.0.0 seulement : les bibliothèques 1.x, construites
+> avec la synthèse vocale, lient espeak-ng (GPL-3.0), retiré par la PR #4055 (2026-10-20) avant la v2.0.0. Licence
+> vérifiée : Apache-2.0 ; `zeromq` 0.7.0 et `reis` 0.7.1 : MIT.
+
   - `zeromq` (pur Rust, MIT) — noyaux Jupyter (J14q), *à vérifier au plan* ; repli : les fichiers de connexion du
     `jupyter` de l'utilisateur ;
   - `reis` (`libei` en pur Rust, MIT, *à vérifier au plan*) — entrées du computer use sous Wayland (J14q) ;
@@ -435,6 +451,11 @@ publication et le manifeste sont communs aux deux.
   **J11i passe au manifeste signé ; `SHA256SUMS` reste pour les humains** — pourquoi : sans version dans `SHA256SUMS`,
   un vieux fichier valide ferait poser un ancien démon géré (amendement de J11i porté par J14a, §8.5).
 
+> **Erratum (pré-vol J14, E4)** : un cinquième usage, `mobile-version`, signe `mobile/<plateforme>.json` (version des
+> apps Android et iOS). Il n'est signé que par l'environnement protégé du dépôt principal (flux `mobile-version.yml`,
+> posé par J14u T1) et publié sur les Pages du projet ; aucune clé Stable dans un dépôt d'app.
+
+
 ### 5.3 Paquets par OS (J14a ; l. 785, 797, 805, 819, 821 ; J1 §5.3 ; J12 l. 527, 730 ; J2 §8)
 
 - **macOS** : `Nyris.app` universel (arm64 et x86_64) ; `Info.plist` complet (icône `.icns` d'`assets/brand/`,
@@ -581,6 +602,12 @@ publication et le manifeste sont communs aux deux.
 
 ### 5.6 Santé et retour arrière (J14b)
 
+> **Erratum (pré-vol J14, E7)** : « schéma plus récent » se décide par ensemble : une base qui contient une migration
+> inconnue du binaire (`applied − MIGRATIONS` non vide) n'est pas ouverte, sauf binaire compilé pour lire un schéma
+> plus récent. Les plans fusionnent leurs migrations dans le désordre (0022 avant 0019, 0025 avant 0024, 0028 avant
+> 0027) : deux versions peuvent avoir le même maximum et des ensembles différents. `db_schema` du manifeste est
+> informatif.
+
 - **Copie avant migration.** Décision : **la copie `VACUUM INTO <NYRIS_HOME>/update/previous/nyris.db` est faite par
   l'exécuteur de migrations lui-même, à chaque démarrage qui trouve un schéma plus ancien, quel que soit le chemin de la
   mise à jour** — pourquoi : `apt`, `dnf`, `brew upgrade` ou un `.app` glissé à la main ne passent pas par le démon, et
@@ -641,6 +668,12 @@ publication et le manifeste sont communs aux deux.
   certificat à un autre ; Nyris n'a pas d'installation antérieure (§8).
 
 ### 5.8 Coffre de secrets (J14i ; l. 815–817 ; J11 §5.2)
+
+> **Erratum (pré-vol J14, E6)** : les entrées que Nyris écrit lui-même (`owner = "nyris"`, préfixes `nyris.`,
+> `forge/`, `proxy/`, `navigateur/`, `connecteur/`, `voix/`, `notify/`) ne sont jamais résolues par une référence
+> `vault:<nom>` (réponse `vault_not_found`, comme un nom absent) : une source de tickets ou de quotas pointe vers une
+> URL arbitraire. Une requête autre que `VaultSet` qui porte une valeur (705 branche `value`, 714, 736, 750) suit la
+> garde de `VaultSet` (app locale, geste humain local) et n'apparaît jamais dans un `Debug`.
 
 - **Stockage** : `keyring`, service `dev.nyris.app`, compte `<nom>` ; macOS : trousseau de session, ACL de l'exigence
   désignée du démon (Developer ID au chemin A ; au chemin B, cdhash ad hoc : accès redemandé après chaque mise à
@@ -1144,7 +1177,7 @@ publication et le manifeste sont communs aux deux.
 - **Feuille de route de Projects v2** (l. 228) : vue calendrier des éléments par champs de date (début, fin, ou
   itération), zoom mois et trimestre, glisser pour changer les dates (mutation GraphQL par `gh api`).
 - **OAuth de Linear** (l. 554 ; J10 §8) : connexion par OAuth 2 avec PKCE et redirection vers la boucle locale (RFC
-  8252 : écoute à usage unique sur `127.0.0.1:<port libre>`, `httparse`, 120 s) ; jeton et jeton de rafraîchissement
+  8252 : écoute à usage unique sur `127.0.0.1:<port libre>`, `httparse`, 5 min ; §8.5) ; jeton et jeton de rafraîchissement
   au coffre ; rafraîchi par le démon. Décision : **une application OAuth publique du projet (identifiant compilé, aucun
   secret client) si Linear accepte un client public avec PKCE, sinon l'application de l'utilisateur** — *à vérifier au
   plan*. La clé d'API de J10e reste possible.
@@ -1282,6 +1315,11 @@ publication et le manifeste sont communs aux deux.
   (J11 l. 644) : J14u, J14v.
 
 ### 5.26 Voix (J14s ; J6 l. 343–345 ; J7 l. 409 ; J8 l. 494)
+
+> **Erratum (pré-vol J14, E1)** : les lignes de `docs/features.md` sont l. 343 (dictée sur l'appareil, modes), l. 344
+> (transcription en ligne **et nettoyage du texte dicté par une IA**) et l. 345 (pastille). Le nettoyage fait partie
+> de J14 (J14s T5) : même point compatible OpenAI et même clé, facultatif, désactivé par défaut, le texte n'allant
+> nulle part ailleurs.
 
 - **Dictée sur l'appareil** (l. 343) : `sherpa-onnx` (Apache-2.0) avec les familles de modèles d'Orca (Parakeet,
   Nemotron, Zipformer, SenseVoice, Whisper), téléchargées à la demande depuis leurs publications (usage `speech` de
@@ -1469,6 +1507,10 @@ Une migration par plan qui en a besoin, numérotée à la suite de J13 à son co
   les mêmes réponses (lecture seule).
 
 ### 5.35 Langues supplémentaires (J14y ; l. 794)
+
+> **Erratum (pré-vol J14, E9)** : les apps Android et iOS reçoivent aussi les neuf langues (J14y T1 et T3), comme
+> l'app mobile d'Orca (`mobile/locales/`, onze langues) ; ni la raison (c) ni la raison (d) du §8 ne permet de les
+> reporter.
 
 - **Neuf langues** d'Orca après le français et l'anglais : chinois simplifié et traditionnel, coréen, japonais,
   espagnol, portugais du Brésil, russe, turc, allemand, dans les catalogues de J14g.
@@ -2011,6 +2053,11 @@ des modules d'infrastructure : rien à cocher.
   Activities → **J14v** (mise à jour locale) et §8.4 (par push) ; l. 663 widgets, l. 664 lecture à voix haute, l. 665
   feuille de partage, l. 666 raccourcis → **J14u**, **J14v** ; l. 681 transcription sur l'appareil → **J14v** (et
   J14u pour Android) ; publication en boutique → **J14u** (Play Store), App Store → §8.4.
+
+> **Erratum (pré-vol J14, E8)** : Live Activities, mise à jour locale **et** par push (APNs envoyé par le démon de
+> l'utilisateur), sont toutes deux dans J14v ; rien des Live Activities ne reste au §8.4 (voir §8.4, l. « MCP OAuth
+> (J14z), Live Activities par push (J14v) … sont dans la v1 »).
+
 - **J12** : l. 491 commandes `cookie` → **J14q** ; l. 516 noyaux Jupyter → **J14q** ; l. 527 navigateur par défaut sous
   Windows → **J14a** (inscription) ; l. 709 import de cookies, l. 710 historique et extensions, l. 711 gestionnaire de
   mots de passe, l. 712 DPAPI → **J14q** ; l. 718 partage d'une page → **J14q** ; l. 720 et l. 727 entrées du computer
@@ -2070,7 +2117,10 @@ Chaque ligne garde sa case ouverte dans `docs/features.md`, annotée « Reste ap
 - **J11 décision 39** (« aucune surface lisible par un navigateur », « aucune écoute sur la boucle locale ») : la socket
   du mode web de J14z écoute sur la boucle locale (et reçoit `tailscale serve`), désactivée par défaut, limitée à sa
   propre origine et à une liste fermée de `Host` ; le brûlage de l'appairage se compte par appareil et par fenêtre,
-  plus par adresse. La règle reste pour toute autre écoute.
+  plus par adresse. La règle reste pour toute autre écoute, sauf l'exception suivante. **Décision (contrôleur)** : l'OAuth
+  de Linear (J14n) ouvre une écoute à usage unique sur la boucle locale (RFC 8252) : `127.0.0.1` seulement, port
+  aléatoire ; un seul rappel, qui doit correspondre au `state` et au vérificateur PKCE ; fermeture après ce rappel ou
+  au bout de 5 minutes ; ouverte seulement par un geste humain dans l'app ; la clé d'API reste le repli.
 - **J11 §5.2, décisions 7 et 9** : clé de machine — Secure Enclave non permanent dans les deux chemins (pas par
   `keychain-access-groups`) ; TPM sous Linux coupé (repli 0600) ; la garantie est « non copiable hors de la machine »,
   pas « inutilisable par un programme local ».

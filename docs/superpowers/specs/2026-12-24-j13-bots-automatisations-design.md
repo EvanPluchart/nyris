@@ -31,6 +31,9 @@ client mince ; §5 `nyris` « pour l'humain et pour les agents » ; §7 aucun se
 
 Aucun plan de J12 n'est écrit : **les numéros du protocole et de la migration de J13 suivent ceux de J12** et sont
 arrêtés par J13a à son contrat ; cette spec ne donne que des noms.
+**Erratum (pré-vol J13)** : les plans de J12 sont écrits ; les numéros de J13 suivent « Libre après J12 » de J12a et
+sont fixés par la table de J13a : `Request` 514–631, `Response` 248–297, `Event` 102–121, migration `0018`, champs
+320–399.
 
 Code lu :
 - Orca, commit `aa011193` (MIT, « Copyright (c) 2026 Lovecast Inc. ») :
@@ -743,6 +746,10 @@ revue, pas une boucle ; 80 % de la fenêtre garde de quoi travailler à la main 
   ces commandes, aucun programme par chemin. Lectures de fichiers par les outils de lecture de l'agent. Tout le reste :
   « Le tour d'horizon ne fait que lire : proposez-le en suggestion ». Codex tourne en bac à sable `read-only` ; le jeton
   du chat porte le rôle `look_around` (§5.3).
+  **Erratum (pré-vol J13)** : en `read-only` avec `approval_policy=never`, le bac à sable de Codex coupe le socket du
+  démon (J10 §5.6, Q9) et ne peut pas demander d'élévation : les verbes `"$NYRIS_CLI"` de la liste ne servent qu'à
+  Claude ; les suggestions se lisent dans la réponse finale du chat (pré-vol J13, C3). À confirmer avec le faux Codex en
+  J13e T2.
 - **Entretien de la mémoire** (Orca, « Memory upkeep ») : après une journée avec de nouvelles conversations, la nuit
   après 3 h, si le bot n'est ni en pause ni occupé (ou une fois par semaine, ou jamais). Chat `reply_only` : il reçoit
   `MEMORY.md` et les titres et résumés de tour du jour, et rend la nouvelle mémoire entière dans sa réponse. Nyris
@@ -1101,6 +1108,9 @@ méthode du démon ; ce test empêche qu'une capacité nouvelle échappe aux age
   réglée ou élément `in_progress` lié), « espace de bot partagé » (`bot-shared-workspace` : lié à plusieurs éléments ou
   bots), « stockage de bot non vérifié » (`bot-storage-unverified` : dossier du bot illisible ou éléments non chargés) ;
   `bot_associated` vaut vrai pour un espace qui porte `bot_id`.
+  **Erratum (pré-vol J13)** : les identifiants sont ceux de J5e (repris d'Orca) : `bot-work-active`,
+  `bot-workspace-shared`, `bot-storage-unverified`, dans l'énumération Rust `Blocker` de J5e ; il n'y a pas de
+  `CleanupBlocker` dans le protocole.
 - **Règle « Exécutions d'automatisation »** (J10 §8, désactivée par défaut comme chez Orca) : un espace créé par une
   exécution `--per-run`, exécution finie depuis N jours (1).
 
@@ -1184,14 +1194,14 @@ décision 23).
 | `automation_runs` | `id`, `automation_id`, `number`, `trigger` (`scheduled`, `event`, `webhook`, `manual`, `once`), `event_key?`, `scheduled_for?`, `status`, `waiting_on?`, `chat_id?`, `workspace_id?`, `precheck_exit?`, `precheck_output?`, `tokens_in?`, `tokens_out?`, `cost_usd?`, `title?`, `error_code?`, `created_at`, `started_at?`, `ended_at?` |
 | `automation_event_cursors` | `source`, `key`, `etag?`, `cursor`, `polled_at` |
 | `automation_counters` | `scope` (automatisation, bot, demandeur, webhook, sortie), `scope_id`, `window`, `count`, `cost_usd` |
-| `webhooks` | `id`, `automation_id`, `key_hash`, `hmac_env?`, `created_at`, `rotated_at?` |
+| `webhooks` | `id`, `automation_id`, `key_hash`, `hmac_env?`, `created_at`, `rotated_at?` — **Erratum (pré-vol J13)** : `hmac_source?` (fichier ou variable, J13a, accepté) au lieu de `hmac_env?` |
 | `webhook_calls` | `id`, `webhook_id`, `received_at`, `delivery_id?`, `status`, `size`, `headers` (JSON réduit), `body?` (7 jours), `run_id?` |
 | `bots` | `id`, `name`, `handle`, `folder`, `host_id`, `agent`, `model?`, `effort?`, `permission`, `paused`, `look_around` (JSON), `memory_upkeep` (JSON), `digest`, `grant_digest?`, `granted_at?`, `granted_by?`, `grant_snapshot?`, `created_at` |
 | `bot_items` | `id`, `bot_id`, `number`, `title`, `body`, `status`, `waiting_reason?`, `assignee_kind`, `assignee_id?`, `created_by`, `created_at`, `updated_at` |
 | `bot_item_comments` | `id`, `item_id`, `author_kind`, `author_id`, `body`, `created_at` |
 | `bot_item_links` | `item_id`, `kind` (`dispatch`, `pr`, `workspace`, `conversation`, `run`), `target` |
 | `bot_access` | `bot_id`, `connector_id`, `identity`, `display`, `added_at`, `added_by` |
-| `bot_groups`, `bot_group_members`, `bot_group_posts` | salle ; membres ; posts (`author`, `body`, `mentions`, `reply_to?`, `created_at`) |
+| `bot_groups`, `bot_group_members`, `bot_group_posts` | salle ; membres ; posts (`author`, `body`, `mentions`, `reply_to?`, `created_at`) — **Erratum (pré-vol J13)** : `bot_group_members` porte `chat_id?` (chat de salle du bot) |
 | `bot_suggestions` | `id`, `bot_id`, `title`, `reason`, `action`, `state`, `created_at` |
 | `bot_routine_runs` | `id`, `bot_id`, `kind` (`look_around`, `memory_upkeep`, `avatar`), `slot?`, `status`, `chat_id?`, `started_at`, `ended_at?` |
 | `connectors` | `id`, `bot_id`, `kind` (`telegram`, `slack`, `github`, `linear`, `imessage`), `config` (JSON : chemins de fichiers de jetons ou noms de variables, dépôts, équipes, discussion), `state`, `last_error?`, `owner_identity?`, `cursor?`, `last_contact_at?` |
@@ -1219,9 +1229,9 @@ Noms indicatifs ; numéros à la suite de J12, arrêtés par plan.
 |---|---|---|---|
 | J13a (`automations.v1`) | `AutomationList`, `AutomationGet`, `AutomationCreate`, `AutomationUpdate`, `AutomationRemove`, `AutomationGrant { id, digest }` (humain), `AutomationPause`, `AutomationRunNow`, `AutomationRunCancel`, `AutomationRunsList`, `NeedsYouList`, `NeedsYouAnswer`, `OutboundHoldAnswer` | `Automations`, `Automation { spec, digest, grant }`, `AutomationRuns`, `NeedsYou` | `AutomationsChanged` ; `ConfirmHuman` gagne le résumé d'une définition ; `ChatCreate.role` ; `CleanupRule` « exécutions d'automatisation » |
 | J13c (`automations.triggers.v1`) | `TriggerOptions`, `WebhookList`, `WebhookCreate`, `WebhookRotate`, `WebhookRemove`, `WebhookCalls`, `WebhookCheck`, `WebhookListenSet` (local) | `Webhooks`, `WebhookCreated { url }` (une fois), `WebhookCallsResult` | `TriggerEvent` (fil des événements externes) |
-| J13d (`bots.v1`) | `BotList`, `BotGet`, `BotCreate`, `BotUpdate`, `BotGrant { id, digest }` (humain), `BotPause`, `BotRemove`, `BotChatsList`, `BotChatOpen`, `BotItem{Add,List,Get,Update,Comment,Link,Reassign}`, `AvatarGet` | `Bots`, `Bot`, `BotItems` | `BotsChanged` ; `Workspace.bot_id` ; `CleanupBlocker` gagne `bot_active_work`, `bot_shared_workspace`, `bot_storage_unverified` |
+| J13d (`bots.v1`) | `BotList`, `BotGet`, `BotCreate`, `BotUpdate`, `BotGrant { id, digest }` (humain), `BotPause`, `BotRemove`, `BotChatsList`, `BotChatOpen`, `BotItem{Add,List,Get,Update,Comment,Link,Reassign}`, `AvatarGet` | `Bots`, `Bot`, `BotItems` | `BotsChanged` ; `Workspace.bot_id` ; `CleanupBlocker` gagne `bot_active_work`, `bot_shared_workspace`, `bot_storage_unverified` (**Erratum (pré-vol J13)** : pas de `CleanupBlocker` au protocole ; `Blocker` de J5e, identifiants `bot-work-active`, `bot-workspace-shared`, `bot-storage-unverified`) |
 | J13e (`bots.routines.v1`) | `BotLookAroundSet`, `BotSuggestions`, `BotMemoryForget`, `BotMemoryUndo`, `BotGroup{Create,List,Add,Remove,Post}`, `BotImport{Sources,Read,Plan,Done}` | `Suggestions`, `BotGroups`, `ImportPlan` | `BotGroupChanged` |
-| J13f (`connectors.v1`) | `ConnectorList`, `ConnectorSet` (humain), `ConnectorTest`, `ConnectorRemove` (humain), `BotAccessAdd` (humain), `BotAccessRemove`, `TelegramPairCode` | `Connectors`, `ConnectorTestResult` | `ConnectorsChanged`, `ConversationChanged` |
+| J13f (`connectors.v1`) | `ConnectorList`, `ConnectorSet` (humain), `ConnectorTest`, `ConnectorRemove` (humain), `BotAccessAdd` (humain), `BotAccessRemove`, `TelegramPairCode` (**Erratum (pré-vol J13)** : `ConnectorPairCode`, Telegram et Slack, accepté) | `Connectors`, `ConnectorTestResult` | `ConnectorsChanged`, `ConversationChanged` |
 | J13g (`connectors.slack.v1`, `connectors.imessage.v1`) | `SlackManifest`, `SlackCall { bot, op, args }`, `IMessageSetup`, `IMessageStatus` | `SlackResult`, `IMessageState` | — |
 | J13h (`workflows.v1`, `triage.v1`) | `WorkflowList`, `WorkflowGet`, `WorkflowCheck`, `WorkflowRun`, `WorkflowGrant { id, digest }` (humain), `TriageStart`, `TriageList`, `TriageGet`, `TriageUpdate`, `TriageFile` (humain) | `Workflows`, `WorkflowCheckResult`, `TriageDrafts` | `WorkflowsChanged` |
 
@@ -1766,7 +1776,8 @@ Chaque décision porte son coût si elle est fausse.
     désactivée** (§5.28) — pourquoi : défauts d'Orca, posés en J5. *Coût* : aucun notable.
 33. Décision : **une migration pour J13, posée par J13a ; numéros à la suite de J12 ; deux fichiers `automations.proto`
     et `bots.proto`** (§5.32) — pourquoi : plans parallèles ; plans de J12 pas écrits. *Coût* : tables créées avant leur
-    plan.
+    plan. **Erratum (pré-vol J13)** : les plans de J12 sont écrits ; les numéros sont ceux de la table de J13a (voir
+    l'en-tête).
 34. Décision : **découpage J13a → (J13b ∥ J13c) → J13d → (J13e ∥ J13f) → (J13g ∥ J13h) → (J13i ∥ J13j), 103 tâches**
     (§7) — pourquoi : le socle des automatisations sert les bots ; les bots servent les connecteurs ; Slack et iMessage
     reprennent le moteur ; les workflows reprennent les déclencheurs et la lecture seule ; le mobile vient en dernier.

@@ -119,6 +119,12 @@ Ordre : **1 → 2 → 3 → 4 → 5 → 6**, une voie (un agent lourd ; J11b tou
 
 ### Task 1 : contrat, capacité `notify.v1`, enregistrement des appareils, dérivation des clés et sujets
 
+> **Amendement (pré-vol J14, C10)** : demandé par J14u T5 : `NotifySettingsSet` gagne `bool follow_running = 4;` («
+> Suivre les agents en cours », faux par défaut) ; `Device` gagne `bool notify_follow_running = 24;` (sa réserve) ; la
+> colonne `devices.notify_follow_running INTEGER NOT NULL DEFAULT 0` s'ajoute à `0016_link.sql` (aucune version
+> portant 0016 n'est distribuée avant la première Nightly de J14b ; même place que `notify_detailed`, pré-vol J11 C4).
+> Test : `notify_settings_follow_running_stored`.
+
 **Files :** Create `crates/nyris-daemon/src/notify/{mod.rs,register.rs}` ; Modify `proto/nyris/v1/{link.proto,
 daemon.proto}` et le fichier de J10c qui porte `ActivityEvent`, `crates/nyris-protocol/src/lib.rs`,
 `crates/nyris-runtime/src/client.rs`, `crates/nyris-daemon/src/{server.rs,lib.rs,link/scope.rs}` ; Test :
@@ -146,12 +152,17 @@ daemon.proto}` et le fichier de J10c qui porte `ActivityEvent`, `crates/nyris-pr
     - `pub(crate) fn check_endpoint(url: &str) -> Result<(), v1::Error>` (pur : `https://` seulement ; hôte qui n'est
       ni une IP privée, de bouclage, de lien local, CGNAT, ni `localhost`, ni un nom sans point ; port libre ; sinon
       `invalid_argument` « adresse de livraison refusée ») ;
+      **Amendement (pré-vol J11, C5)** : à chaque envoi, le nom est résolu (résolveur injectable) ; une adresse résolue privée, de
+      bouclage, de lien local, CGNAT ou ULA → envoi refusé ; l'adresse vérifiée est passée à `curl --resolve
+      <hôte>:<port>:<ip>` (aucune seconde résolution) ; test `endpoint_resolving_private_refused` ;
     - bras `notify_register` (lien seulement, appareil de la connexion) : UnifiedPush → `check_endpoint`, `notify_kind =
       'unifiedpush'`, `notify_endpoint`, rend `key` ; ntfy → `notify_kind = 'ntfy'`, `notify_endpoint = <serveur>/<sujet>`,
       rend `topic`, `server` ; `notify_unregister` (efface) ; `notify_settings_set` ; `notify_test` (une notification
       « Test de Nyris » par la file, tâche 2) ; en local → `local_only`.
-  - `NotifyResolve` est déjà classé `SCOPE_READ` par la table de J11a1 T6 ; la tâche vérifie seulement que la variante
-    neuve compile dans `scope_of` (aucun bras `_`).
+  - **Amendement (pré-vol J11, C3)** : la table de J11a1 T6 donne la valeur (`Notify*` en `SCOPE_READ`, `AttentionSet` en `SCOPE_CONTROL`,
+    `PresenceReport` en `SCOPE_LOCAL_ONLY`), mais J11a1 ne peut pas annoter des variantes encore absentes : cette tâche
+    écrit l'option `(nyris.scope)` de chacune de ses variantes, ajoute ses lignes à `sensitive_requests_classified` et
+    `every_request_has_explicit_scope` au Step 1 ; la variante neuve compile dans `scope_of` (aucun bras `_`).
 - [ ] **Step 0 : numéros libres** : 304–311, 149–151, 47 dans `daemon.proto` ; `Device` 20–24 ; `ActivityEvent`
   120–121 → aucun pris.
 - [ ] **Step 1 : tests rouges** : `notify_messages_roundtrip` ; `device_key_label_separated` (clé et sujet d'un même
@@ -297,7 +308,8 @@ ntfy.rs,queue.rs},server.rs}` et les requêtes d'activité de J10c, `crates/nyri
     - bras `attention_set` : `client_op_id` déjà vu pour cet appareil → même reçu rendu (`client_ops`, purge à 24 h) ;
       sinon `settle` → `settled_at = now` ; `snooze_until_ms` → `snoozed_until` (au plus 7 jours ; passé → refus) ;
       `unsettle` → `settled_at = NULL` ; `read` → `read_at` ; `ActivityChanged` publié ; une marque venue d'une connexion
-      locale passe aussi (l'app de bureau classe) ;
+      locale passe aussi (l'app de bureau classe) ; **Amendement (pré-vol J11, C8)** : son reçu va dans `client_ops` avec `device_id =
+      'local'` (colonne `NOT NULL` ; aucun appareil n'a cet identifiant) ;
     - réveil : quand `snoozed_until` passe, la ligne redevient visible, `ActivityChanged`, et une notification repart
       (une fois) ;
     - retrait : quand une ligne qui a donné une notification passe lue, classée ou effacée (sur le bureau ou un

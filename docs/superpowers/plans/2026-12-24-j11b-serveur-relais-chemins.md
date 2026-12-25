@@ -160,8 +160,9 @@ distincts).
     host_id = 1; uint32 limit = 2; }` ; `LinkTrace { string trace_id = 1; string host_id = 2; string path = 3; string
     step = 4; uint32 duration_ms = 5; string error = 6; int64 at_ms = 7; }` ; `LinkTraces { repeated LinkTrace traces
     = 1; }` ; `RelayStatusChanged { RelayStatus status = 1; }`.
-  - `daemon.proto` : variantes 296–300, 144–146, 45 aux noms de la table, toutes `SCOPE_LOCAL_ONLY` (J11a1 T6 les
-    classe déjà) ; `worktree.proto` : `Error.trace_id = 7` (`string`).
+  - `daemon.proto` : variantes 296–300, 144–146, 45 aux noms de la table, toutes `SCOPE_LOCAL_ONLY`, option écrite ici
+    (**Amendement (pré-vol J11, C3)** : valeur de la table de J11a1 T6, qui ne peut pas annoter des variantes encore absentes ; lignes
+    ajoutées à `sensitive_requests_classified`, et `every_request_has_explicit_scope` au Step 1) ; `worktree.proto` : `Error.trace_id = 7` (`string`).
   - `lib.rs` : `CAP_LINK_RELAY = "link.relay.v1"` ; `client.rs` : `relay_test`, `relay_set`, `serve_status`,
     `identity_reset(&self, restore: bool)`, `link_trace_list`, chacune `require(CAP_LINK_RELAY)`.
   - `server.rs` : capacité annoncée ; bras `unsupported` (« not yet ») jusqu'aux tâches 2–7 ; `mutates()` gagne
