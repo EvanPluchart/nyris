@@ -60,16 +60,15 @@ Documentation publique des API de Bitbucket, Azure DevOps, Gitea, Linear (OAuth)
 code GPL n'est lu.
 
 **Écart avec la spec, à signaler au coordinateur :**
-- **Écoute sur la boucle locale pour Linear.** Elle contredit la décision 39 de J11, que §9 ne lève que pour le mode web
-  de J14z (« la règle reste pour toute autre écoute »). §5.21 décrit pourtant cette écoute. Le plan la garde comme
-  **seconde exception nommée**, bornée :
+- **Écoute sur la boucle locale pour Linear. Décision (contrôleur), 2026-12-25** : seconde exception à la décision 39
+  de J11 (spec §8.5), selon le modèle de RFC 8252. Conditions :
   - `127.0.0.1` seulement, port libre tiré par le système ;
-  - une seule requête acceptée ;
-  - `state` et PKCE vérifiés ;
-  - fermeture après la réponse ou au bout de 120 s ;
+  - un seul rappel accepté, qui doit correspondre au `state` et au vérificateur PKCE ;
+  - fermeture après ce rappel ou au bout de 5 minutes ;
+  - ouverte seulement par un geste humain dans l'app (721 : connexion locale, genre effectif `Desktop` de J8a T4 et
+    `human_gesture`) ;
   - aucune page servie au-delà d'un texte « Vous pouvez fermer cet onglet ».
-  Si le coordinateur refuse, le repli est le flux « copier le code » de Linear, si Linear l'offre (T8 Step 0), sinon
-  la clé d'API de J10e seule.
+  La clé d'API de J10e reste le repli.
 - **Application OAuth de Linear.** Une application publique du projet, sans secret client, si Linear accepte un client
   public avec PKCE ; sinon l'application de l'utilisateur. Vérifié au Step 0 de T8 dans la documentation de Linear. La
   création de l'application publique est une **action du propriétaire**.
@@ -120,7 +119,7 @@ Toutes celles de J14a, et en plus :
    `gh_token_scoped_to_gh`).
 2. **Une injection par le nom d'une pièce jointe.** `a;type=text/html.png`, `x",file=@/etc/passwd` → envoyés tels
    quels comme nom, contenu = le fichier choisi. → T8 (`jira_attachment_name_injection`).
-3. **Un rappel OAuth volé ou rejoué.** `state` faux → refus ; seconde requête → port fermé ; 120 s → fermé ; écoute sur
+3. **Un rappel OAuth volé ou rejoué.** `state` faux → refus ; seconde requête → port fermé ; 5 min → fermé ; ouverture hors de l'app → refus ; écoute sur
    `127.0.0.1` seulement. → T8 (`oauth_state_mismatch`, `oauth_single_shot`, `oauth_timeout`, `oauth_loopback_only`).
 4. **Un rebase lancé par un éditeur qui exécute autre chose.** La liste écrite est validée (verbes connus, hachages de
    la plage) avant `git rebase -i`. L'éditeur de séquence copie un fichier de Nyris et rien d'autre. → T9
@@ -320,8 +319,8 @@ vues de Projects v2 de J10d ou J5d (relevées au Step 0) ; Test : `#[cfg(test)]`
 - Produces :
   - `oauth_loopback.rs` : `pub(crate) async fn one_shot(state: &str, timeout: Duration) -> Result<String /*code*/,
     v1::Error>` : `TcpListener::bind("127.0.0.1:0")`, une connexion, `httparse` sur la première requête, `GET
-    /callback?code=…&state=…`, `state` comparé en temps constant, réponse texte fixe, fermeture ; 120 s →
-    `oauth_timeout` ;
+    /callback?code=…&state=…`, `state` comparé en temps constant, réponse texte fixe, fermeture ; 5 min →
+    `oauth_timeout` ; appelée seulement depuis le bras 721, après le contrôle de l'app locale et du geste humain ;
   - `linear_oauth.rs` (721) : vérificateur PKCE (32 octets aléatoires, `S256`), URL d'autorisation ouverte par le
     navigateur, échange du code par `curl` gardé (corps par stdin), jetons au coffre (`forge/linear/<espace>/access`,
     `…/refresh`) ; rafraîchissement par le démon avant expiration ; `LinearOauthDone` ;
@@ -335,7 +334,8 @@ vues de Projects v2 de J10d ou J5d (relevées au Step 0) ; Test : `#[cfg(test)]`
 - [ ] **Step 0 :** documentation OAuth de Linear : client public avec PKCE accepté ? Redirection vers
   `http://127.0.0.1:<port>` admise ? Flux « copier le code » ? (Décision écrite en tête du fichier, et dite au
   rapport.) Échappement d'un `filename=` dans un `form` de config curl (manuel de curl, section `-F`).
-- [ ] **Step 1 : tests rouges** : `oauth_state_mismatch` ; `oauth_single_shot` ; `oauth_timeout` ;
+- [ ] **Step 1 : tests rouges** : `oauth_state_mismatch` ; `oauth_single_shot` ; `oauth_timeout` (5 min, horloge simulée) ;
+  `oauth_start_app_gesture_only` (CLI, agent, lien → refus) ;
   `oauth_loopback_only` (rien sur `0.0.0.0` ni `::`) ; `pkce_s256_vector` (vecteur de RFC 7636) ;
   `linear_refresh_before_expiry` ; `jira_basic_not_in_argv` ; `jira_attachment_name_injection` (`a;type=text/html.png`, `x",file=@/etc/passwd`, et un nom avec `\noutput =
   ~/.zshrc` : aucun fichier écrit, une seule pièce envoyée) ;
@@ -419,7 +419,6 @@ T9 » ; J9 « rebase interactif, indexation par ligne » → « J14n T9 ».
 |---|---|
 | Revues multi-dépôts d'un dossier de tâche (sur le trait `Forge`) | J14o |
 | Rafraîchissement OAuth de Google (même `oauth_loopback::one_shot`) | J14r |
-| Exception d'écoute de Linear à confirmer ou à refuser | coordinateur |
 | Application OAuth publique de Linear | action du propriétaire |
 
 ## Self-review

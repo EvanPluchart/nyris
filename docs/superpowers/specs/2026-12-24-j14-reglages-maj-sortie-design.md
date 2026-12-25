@@ -1144,7 +1144,7 @@ publication et le manifeste sont communs aux deux.
 - **Feuille de route de Projects v2** (l. 228) : vue calendrier des éléments par champs de date (début, fin, ou
   itération), zoom mois et trimestre, glisser pour changer les dates (mutation GraphQL par `gh api`).
 - **OAuth de Linear** (l. 554 ; J10 §8) : connexion par OAuth 2 avec PKCE et redirection vers la boucle locale (RFC
-  8252 : écoute à usage unique sur `127.0.0.1:<port libre>`, `httparse`, 120 s) ; jeton et jeton de rafraîchissement
+  8252 : écoute à usage unique sur `127.0.0.1:<port libre>`, `httparse`, 5 min ; §8.5) ; jeton et jeton de rafraîchissement
   au coffre ; rafraîchi par le démon. Décision : **une application OAuth publique du projet (identifiant compilé, aucun
   secret client) si Linear accepte un client public avec PKCE, sinon l'application de l'utilisateur** — *à vérifier au
   plan*. La clé d'API de J10e reste possible.
@@ -2070,7 +2070,10 @@ Chaque ligne garde sa case ouverte dans `docs/features.md`, annotée « Reste ap
 - **J11 décision 39** (« aucune surface lisible par un navigateur », « aucune écoute sur la boucle locale ») : la socket
   du mode web de J14z écoute sur la boucle locale (et reçoit `tailscale serve`), désactivée par défaut, limitée à sa
   propre origine et à une liste fermée de `Host` ; le brûlage de l'appairage se compte par appareil et par fenêtre,
-  plus par adresse. La règle reste pour toute autre écoute.
+  plus par adresse. La règle reste pour toute autre écoute, sauf l'exception suivante. **Décision (contrôleur)** : l'OAuth
+  de Linear (J14n) ouvre une écoute à usage unique sur la boucle locale (RFC 8252) : `127.0.0.1` seulement, port
+  aléatoire ; un seul rappel, qui doit correspondre au `state` et au vérificateur PKCE ; fermeture après ce rappel ou
+  au bout de 5 minutes ; ouverte seulement par un geste humain dans l'app ; la clé d'API reste le repli.
 - **J11 §5.2, décisions 7 et 9** : clé de machine — Secure Enclave non permanent dans les deux chemins (pas par
   `keychain-access-groups`) ; TPM sous Linux coupé (repli 0600) ; la garantie est « non copiable hors de la machine »,
   pas « inutilisable par un programme local ».
