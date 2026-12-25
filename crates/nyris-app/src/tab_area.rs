@@ -7053,10 +7053,17 @@ mod drag_tests {
 
     /// Démon perdu : B glissé sur le bord de A n'est pas fusionné ; le toast hors ligne, rien d'écrit,
     /// le document inchangé (la reconnexion ne déferait rien en silence). Zoom, égaliser et panneau →
-    /// onglet passent par la même garde.
+    /// onglet passent par la même garde : A a deux panneaux de tailles inégales, chacun des trois
+    /// gestes aurait un effet en ligne.
     #[gpui::test]
     fn offline_gestures_refused(cx: &mut TestAppContext) {
-        let mut f = setup(cx, DOC, &["a", "b", "c"]);
+        const TWO: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","sizes":[300,100],"children":[
+                {"terminal":"a","active":true},{"terminal":"b"}]}},
+            {"id":"B","tree":{"terminal":"c","active":true}},
+            {"id":"C","tree":{"terminal":"d","active":true}}
+        ],"active":"A","mru":["A","B","C"]}"#;
+        let mut f = setup(cx, TWO, &["a", "b", "c", "d"]);
         f.area
             .update(f.cx, |a, cx| a.doc.update(cx, |d, cx| d.disconnected(cx)));
         f.cx.update(|window, cx| window.clear_notifications(cx));
