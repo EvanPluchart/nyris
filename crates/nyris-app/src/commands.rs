@@ -28,6 +28,7 @@ actions!(
         ToggleFullScreen,
         BringAllToFront,
         NewWindow,
+        MoveSpaceToNewWindow,
         HistoryBack,
         HistoryForward,
         Quit,
@@ -258,6 +259,13 @@ pub fn commands() -> Vec<CommandInfo> {
             "Nouvelle fenêtre",
             "Fenêtres",
             &["fenêtre", "ouvrir", "new window"],
+        ),
+        // Sans raccourci : la carte de l'espace (menu) et la palette.
+        command(
+            MoveSpaceToNewWindow,
+            "Déplacer l'espace vers une nouvelle fenêtre",
+            "Fenêtres",
+            &["fenêtre", "espace", "détacher", "move to new window"],
         ),
         command(
             BringAllToFront,
@@ -1018,9 +1026,9 @@ mod tests {
         assert_eq!(projets, 47);
         // Barre de gauche, barre d'état, fermer la fenêtre, zoom avant, arrière, taille réelle,
         // réduire, zoom de la fenêtre, plein écran, tout ramener au premier plan, historique des
-        // espaces (2), nouvelle fenêtre.
+        // espaces (2), nouvelle fenêtre, déplacer l'espace vers une nouvelle fenêtre.
         let fenetres = list.iter().filter(|c| c.category == "Fenêtres").count();
-        assert_eq!(fenetres, 13);
+        assert_eq!(fenetres, 14);
         assert!(list.iter().all(|c| c.category != "Fenêtre"));
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {

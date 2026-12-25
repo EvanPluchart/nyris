@@ -26,14 +26,14 @@ use crate::commands::{
     GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
     HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig, MovePaneToNewTab,
-    MoveTabLeft, MoveTabRight, MoveTabToSplit, NewTerminal, NewWindow, NewWorkspace, NextTab,
-    NextTabSameKind, NextWorkspace, OpenJumpPalette, OpenPalette, OpenQuickCommands, OpenSettings,
-    PrevTab, PrevTabSameKind, PrevWorkspace, ProjectSettings, RecentTab, RemoveProject, RenamePane,
-    RenameTab, RenameWorkspace, ResetLayout, RetryDaemon, RevealWorkspace, RunSetup, SplitDown,
-    SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
-    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
-    ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
-    ToggleZoomPane,
+    MoveSpaceToNewWindow, MoveTabLeft, MoveTabRight, MoveTabToSplit, NewTerminal, NewWindow,
+    NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenJumpPalette, OpenPalette,
+    OpenQuickCommands, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace, ProjectSettings,
+    RecentTab, RemoveProject, RenamePane, RenameTab, RenameWorkspace, ResetLayout, RetryDaemon,
+    RevealWorkspace, RunSetup, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind,
+    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll,
+    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab,
+    TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread, ToggleZoomPane,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::DaemonState;
@@ -500,20 +500,71 @@ impl Shell {
     /// et pas montré par une autre fenêtre (sauté, gardé), sans nouvelle visite. Rien : rien.
     pub(crate) fn history_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.shown_space(cx);
-        let from = current.as_deref().unwrap_or(NO_SPACE);
+        if let Some(id) = self.history_target(back, current.as_deref(), cx) {
+            self.show_space(current.as_deref(), &id, true, window, cx);
+        }
+    }
+
+    /// Le pas d'historique depuis `current` (`None` : l'état vide), sans rien monter.
+    fn history_target(&mut self, back: bool, current: Option<&str>, cx: &App) -> Option<String> {
+        let from = current.unwrap_or(NO_SPACE);
         let projects = self.projects.read(cx);
         let alive = |id: &str| space_alive(projects, id);
         let link = self.link.read(cx);
         let me = self.window_id.as_str();
         let skip = |id: &str| link.window_showing(id).is_some_and(|(w, _)| w != me);
-        let to = if back {
+        if back {
             self.history.back(from, alive, skip)
         } else {
             self.history.forward(from, alive, skip)
-        };
-        if let Some(id) = to {
-            self.show_space(current.as_deref(), &id, true, window, cx);
         }
+    }
+
+    /// « Déplacer l'espace vers une nouvelle fenêtre » : la ligne d'espace sélectionnée si le focus
+    /// est dans la barre, sinon l'espace affiché (« Hors projet » compris) ; un projet, ou l'état
+    /// vide : rien.
+    fn move_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let space = match crate::sidebar::menu::target(self, window, cx) {
+            Some(crate::sidebar::menu::Target::Space(ws)) => Some(ws.id),
+            Some(crate::sidebar::menu::Target::Project(_)) => None,
+            // « Hors projet » n'est pas dans l'instantané : l'espace affiché.
+            None => self.shown_space(cx),
+        };
+        if let Some(space) = space {
+            self.move_space_to_new_window(&space, window, cx);
+        }
+    }
+
+    /// L'espace `space` dans une nouvelle fenêtre complète (spec J4 §5.8, voie A). Montré ici : la
+    /// fenêtre lâche ses vues (directement : elle est en cours de mise à jour, `claim_space` la
+    /// saute), revient à l'espace précédent de son historique (`space` passe sur « suivant », sauté
+    /// tant qu'une autre fenêtre le montre), sinon à l'état vide ; la nouvelle s'ouvre à ses bornes
+    /// décalées de (28, 28). Montré par une autre fenêtre : elle passe devant. Aucun terminal tué ni
+    /// relancé : les vues se rattachent. Démon trop ancien : refusé.
+    pub(crate) fn move_space_to_new_window(
+        &mut self,
+        space: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(other) = self.shown_elsewhere(space, cx) {
+            crate::windows::activate(other, cx);
+            return;
+        }
+        if crate::windows::refuse_new_window(cx) {
+            return;
+        }
+        let back = if self.shown_space(cx).as_deref() == Some(space) {
+            self.history_target(true, Some(space), cx)
+        } else {
+            None
+        };
+        // Gardé chaud ici sans être affiché : lâché aussi (un espace par fenêtre).
+        self.release_space(space, window, cx);
+        if let Some(back) = back {
+            self.show_space(None, &back, true, window, cx);
+        }
+        crate::windows::open_beside(space, &self.window_id, cx);
     }
 
     /// Espaces récents de la fenêtre (⌘J), par activation, sans l'affiché ni un espace oublié ou
@@ -1287,6 +1338,7 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| crate::windows::new_window(cx)))
+            .on_action(cx.listener(|s, _: &MoveSpaceToNewWindow, w, cx| s.move_target(w, cx)))
             .on_action(cx.listener(|shell, _: &RetryDaemon, window, cx| shell.retry(window, cx)))
             .on_action(cx.listener(|_, _: &OpenPalette, window, cx| open_palette(window, cx)))
             .on_action(cx.listener(|s, _: &OpenJumpPalette, w, cx| open_jump_palette(s, w, cx)))

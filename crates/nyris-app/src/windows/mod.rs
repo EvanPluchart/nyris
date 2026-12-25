@@ -741,21 +741,48 @@ pub(crate) fn install(cx: &mut App) {
     .detach();
 }
 
-/// « Nouvelle fenêtre » : une fenêtre complète vide, placée par gpui (cascade). Démon sans
-/// `layout.tabs.v1` : refusée, le toast « Démon trop ancien » (spec §5.3).
-pub(crate) fn new_window(cx: &mut App) {
-    let Some(link) = Link::global(cx) else {
-        return;
-    };
-    let old = link
-        .read(cx)
-        .connection()
-        .is_some_and(|c| !c.supports(nyris_protocol::CAP_LAYOUT_TABS));
+/// Démon sans `layout.tabs.v1` : une fenêtre de plus est refusée, avec le toast « Démon trop
+/// ancien » (spec §5.3). Vrai si refusée.
+pub(crate) fn refuse_new_window(cx: &mut App) -> bool {
+    let old = Link::global(cx).is_some_and(|link| {
+        link.read(cx)
+            .connection()
+            .is_some_and(|c| !c.supports(nyris_protocol::CAP_LAYOUT_TABS))
+    });
     if old {
         old_daemon_toast(cx);
+    }
+    old
+}
+
+/// « Nouvelle fenêtre » : une fenêtre complète vide, placée par gpui (cascade). Démon trop ancien :
+/// refusée (`refuse_new_window`).
+pub(crate) fn new_window(cx: &mut App) {
+    if Link::global(cx).is_none() || refuse_new_window(cx) {
         return;
     }
     let rec = WinRecord::new(new_window_id(), WinKind::Full, Bounds::default());
+    open_window(rec, cx).detach();
+}
+
+/// Décalage d'une fenêtre ouverte depuis une autre (Orca).
+const BESIDE: f32 = 28.;
+
+/// Une fenêtre complète sur `space`, sur l'écran de la fenêtre `from`, à ses bornes non agrandies
+/// décalées de (+28, +28), même taille ; `from` hors registre : en cascade.
+pub(crate) fn open_beside(space: &str, from: &str, cx: &mut App) {
+    let origin = Link::global(cx).and_then(|link| {
+        let doc = &link.read(cx).windows.doc;
+        let r = doc.windows.iter().find(|r| r.id == from)?;
+        Some((r.bounds, r.display.clone()))
+    });
+    let mut rec = WinRecord::new(new_window_id(), WinKind::Full, Bounds::default());
+    if let Some((bounds, display)) = origin {
+        let shift = gpui::point(gpui::px(BESIDE), gpui::px(BESIDE));
+        rec.bounds = Bounds::new(bounds.origin + shift, bounds.size);
+        rec.display = display;
+    }
+    rec.space = Some(space.to_owned());
     open_window(rec, cx).detach();
 }
 
@@ -1722,10 +1749,7 @@ pub(crate) mod tests {
         for (win, id) in [(&a, "w2"), (&a, "feat-a"), (&b, "w2"), (&b, "feat-a")] {
             let key = format!("ws:{id}");
             let items = in_win(cx, win, move |s, w, cx| {
-                s.sidebar.update(cx, |v, cx| {
-                    v.open_menu(key, w, cx);
-                    v.menu_items()
-                })
+                s.sidebar.update(cx, |v, cx| v.menu_items(key, w, cx))
             });
             assert!(!items.is_empty(), "menu de {id}");
             let sleep = crate::sidebar::menu::MenuItem::Org(crate::sidebar::org::Item::Sleep);
@@ -2085,5 +2109,208 @@ pub(crate) mod tests {
             sets(&fake) > written
         });
         assert_eq!(link.read_with(cx, |l, _| l.windows.read_only), None);
+    }
+
+    /// Fenêtre ouverte par un déplacement, attendue (la dernière du registre).
+    fn moved_win(cx: &mut TestAppContext, link: &Entity<Link>) -> Win {
+        until(cx, "fenêtre du déplacement", |cx| {
+            wins(cx, link).len() == 2
+        });
+        wins(cx, link).pop().unwrap()
+    }
+
+    /// `MoveSpaceToNewWindow` lancée dans la fenêtre, focus dans la zone principale.
+    fn move_by_command(cx: &mut TestAppContext, win: &Win) {
+        let mut vcx = frame(cx, win.1);
+        let focused = win
+            .2
+            .read_with(&vcx, |s, _| s.region(crate::regions::Region::Main).clone());
+        vcx.update(|window, cx| window.focus(&focused, cx));
+        vcx.dispatch_action(crate::commands::MoveSpaceToNewWindow);
+        cx.run_until_parked();
+    }
+
+    /// A va de `lab` à `api` ; la commande ouvre B sur `api`, A revient sur `lab`, sans terminal
+    /// créé ni tué ; `ui.windows` a deux enregistrements, B aux bornes de A décalées de (28, 28).
+    #[gpui::test]
+    fn move_space_opens_window_and_origin_goes_back(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        show(cx, &a, "api");
+        until(cx, "vues de api", |cx| views(cx, &a, "ws:api") == Some(1));
+        settled(cx, &link);
+        let (created, killed) = (fake.asked("TerminalCreate"), fake.asked("TerminalKill"));
+        move_by_command(cx, &a);
+        let b = moved_win(cx, &link);
+        until(cx, "vues de api dans B", |cx| {
+            views(cx, &b, "ws:api") == Some(1)
+        });
+        assert_eq!(shown(cx, &b).as_deref(), Some("api"));
+        assert_eq!(shown(cx, &a).as_deref(), Some("lab"));
+        assert_eq!(views(cx, &a, "ws:api"), None, "A n'a plus api");
+        let written = sets(&fake);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        until(cx, "écrit", |_| sets(&fake) > written);
+        settled(cx, &link);
+        assert_eq!(fake.asked("TerminalCreate"), created, "aucun terminal créé");
+        assert_eq!(fake.asked("TerminalKill"), killed, "aucun terminal tué");
+        let doc = stored(&fake);
+        assert_eq!(doc.windows.len(), 2, "{doc:?}");
+        let rec = |id: &str| doc.windows.iter().find(|r| r.id == id).unwrap().clone();
+        assert_eq!(rec(&a.0).space.as_deref(), Some("lab"));
+        assert_eq!(rec(&b.0).space.as_deref(), Some("api"));
+        let from = bounds_of(cx, a.1);
+        let to = Bounds::new(from.origin + point(px(28.), px(28.)), from.size);
+        assert_eq!(rec(&b.0).bounds, to);
+        assert_eq!(bounds_of(cx, b.1), to);
+    }
+
+    /// A sur son seul espace : A passe à l'état vide, « Choisir un espace ».
+    #[gpui::test]
+    fn move_space_without_history_leaves_empty(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        let only = shown(cx, &a).unwrap();
+        let id = only.clone();
+        in_win(cx, &a, move |s, w, cx| {
+            s.move_space_to_new_window(&id, w, cx)
+        });
+        let b = moved_win(cx, &link);
+        cx.run_until_parked();
+        assert_eq!(shown(cx, &a), None);
+        assert_eq!(shown(cx, &b), Some(only));
+        let mut vcx = frame(cx, a.1);
+        assert!(
+            vcx.debug_bounds("choose-space").is_some(),
+            "Choisir un espace"
+        );
+    }
+
+    /// Après le déplacement, « suivant » dans A ne fait rien (`api` est dans B) ; B fermée,
+    /// « suivant » ramène `api` dans A.
+    #[gpui::test]
+    fn moved_space_forward_skipped_then_back(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        cx.update(install);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        show(cx, &a, "api");
+        in_win(cx, &a, |s, w, cx| s.move_space_to_new_window("api", w, cx));
+        let b = moved_win(cx, &link);
+        cx.run_until_parked();
+        assert_eq!(shown(cx, &a).as_deref(), Some("lab"));
+        in_win(cx, &a, |s, w, cx| s.history_step(false, w, cx));
+        cx.run_until_parked();
+        assert_eq!(shown(cx, &a).as_deref(), Some("lab"), "api sauté");
+        assert_eq!(shown(cx, &b).as_deref(), Some("api"));
+        cx.update(|cx| b.1.update(cx, |_, window, _| window.remove_window()))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(wins(cx, &link).len(), 1);
+        in_win(cx, &a, |s, w, cx| s.history_step(false, w, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            shown(cx, &a).as_deref(),
+            Some("api"),
+            "api gardé, jamais jeté"
+        );
+    }
+
+    /// Le déplacement lâche la zone de `api` dans A (affichée) avant que B ne monte la sienne, et
+    /// le flux de A se détache (ordre avec l'attache de B libre, décision de la revue T2) ; jamais
+    /// deux vues sur `a1`.
+    #[gpui::test]
+    fn moved_space_detached_before_attach(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        show(cx, &a, "api");
+        until(cx, "vues de api", |cx| views(cx, &a, "ws:api") == Some(1));
+        settled(cx, &link);
+        let detached = fake.asked("TerminalDetach");
+        let (gone, alone) = in_win(cx, &a, move |s, w, cx| {
+            s.move_space_to_new_window("api", w, cx);
+            // Dans la même mise à jour : B n'est pas encore montée, A n'a plus de zone `api`.
+            let gone = !s.areas.contains_key("ws:api");
+            let alone = Link::global(cx).unwrap().read(cx).shells().len() == 1;
+            (gone, alone)
+        });
+        assert!(gone, "zone de api partie de A");
+        assert!(alone, "B pas encore ouverte");
+        let b = moved_win(cx, &link);
+        until(cx, "vues de api dans B", |cx| {
+            views(cx, &b, "ws:api") == Some(1)
+        });
+        until(cx, "détaché", |_| fake.asked("TerminalDetach") > detached);
+        assert_eq!(views(cx, &a, "ws:api"), None, "une seule vue sur a1");
+    }
+
+    /// A sur « Hors projet », focus dans la zone : la commande ouvre B sur `""`.
+    #[gpui::test]
+    fn move_out_of_project_by_command(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "");
+        assert_eq!(shown(cx, &a).as_deref(), Some(""));
+        move_by_command(cx, &a);
+        let b = moved_win(cx, &link);
+        cx.run_until_parked();
+        assert_eq!(shown(cx, &b).as_deref(), Some(""));
+        assert_ne!(shown(cx, &a).as_deref(), Some(""));
+    }
+
+    /// Démon sans `layout.tabs.v1` : refusé, A garde son espace, aucune fenêtre.
+    #[gpui::test]
+    fn old_daemon_refuses_move(cx: &mut TestAppContext) {
+        let caps = [
+            nyris_protocol::CAP_PROJECT,
+            nyris_protocol::CAP_LAYOUT_NAMED,
+            nyris_protocol::CAP_LAYOUT_WORKSPACE,
+        ];
+        let fake = Fake::with(cx, &caps, &[], Vec::new());
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        let before = shown(cx, &a);
+        let id = before.clone().unwrap();
+        in_win(cx, &a, move |s, w, cx| {
+            s.move_space_to_new_window(&id, w, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(wins(cx, &link).len(), 1);
+        assert_eq!(shown(cx, &a), before);
+    }
+
+    /// Menu de carte dans A (sur `lab`), B sur `api` : `api` offre « Afficher la fenêtre », `lab`
+    /// (ici) et `w2` (nulle part) « Ouvrir dans une nouvelle fenêtre ».
+    #[gpui::test]
+    fn card_menu_window_entries(cx: &mut TestAppContext) {
+        use crate::sidebar::menu::MenuItem::{MoveToNewWindow, ShowWindow};
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let b = new_win(cx, &link);
+        show(cx, &b, "api");
+        for (id, want) in [
+            ("api", ShowWindow),
+            ("lab", MoveToNewWindow),
+            ("w2", MoveToNewWindow),
+        ] {
+            let key = format!("ws:{id}");
+            let items = in_win(cx, &a, move |s, w, cx| {
+                s.sidebar.update(cx, |v, cx| v.menu_items(key, w, cx))
+            });
+            let window: Vec<_> = items
+                .into_iter()
+                .filter(|i| matches!(i, MoveToNewWindow | ShowWindow))
+                .collect();
+            assert_eq!(window, [want], "{id}");
+        }
     }
 }

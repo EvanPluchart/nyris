@@ -484,25 +484,38 @@ impl SidebarView {
         cx.notify();
     }
 
-    /// Ouvre le menu de la ligne `key` (carte, en-tête de projet ou de groupe, ligne en attente,
-    /// worktree masqué ; rien sur une autre), ancré sous elle, focus sur sa première entrée.
-    /// Entrées du menu ouvert (tests).
+    /// Ouvre le menu de la ligne `key` puis rend ses entrées (tests).
     #[cfg(test)]
-    pub(crate) fn menu_items(&self) -> Vec<MenuItem> {
+    pub(crate) fn menu_items(
+        &mut self,
+        key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<MenuItem> {
+        self.open_menu(key, window, cx);
         self.menu
             .as_ref()
             .map(|m| m.items.clone())
             .unwrap_or_default()
     }
 
-    pub(crate) fn open_menu(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ouvre le menu de la ligne `key` (carte, en-tête de projet ou de groupe, ligne en attente,
+    /// worktree masqué ; rien sur une autre), ancré sous elle, focus sur sa première entrée.
+    fn open_menu(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
         let as_menu = |items: Vec<org::Item>| items.into_iter().map(MenuItem::Org);
         let items = match (key.strip_prefix("ws:"), m.snapshot()) {
             (Some(id), Some(snap)) => match snap.workspaces.iter().find(|w| w.id == id) {
                 Some(ws) => {
                     let mut items = menu::workspace_items(ws, snap);
-                    let shown = crate::daemon_link::Link::global(cx)
+                    let link = crate::daemon_link::Link::global(cx);
+                    let elsewhere = link.as_ref().is_some_and(|link| {
+                        link.read(cx).spaces_elsewhere(&self.window_id).contains(id)
+                    });
+                    let here = self.active.as_deref() == Some(id);
+                    items.extend(menu::window_items(ws, here, elsewhere));
+                    let shown = link
+                        .as_ref()
                         .map(|link| link.read(cx).shown_spaces())
                         .unwrap_or_default();
                     items.extend(as_menu(org::workspace_items(ws, snap, &shown)));
@@ -592,6 +605,10 @@ impl SidebarView {
                 MenuItem::ShowWorktree => external::show_space(&self.model, id, cx),
                 _ => external::keep_space(&self.model, id, cx),
             };
+        }
+        // La fenêtre qui montre l'espace passe devant (`activate_workspace`).
+        if let (MenuItem::ShowWindow, Some(id)) = (item, key.strip_prefix("ws:")) {
+            return cx.emit(SidebarEvent::Activate(id.to_owned()));
         }
         window.dispatch_action(item.command(), cx);
     }
