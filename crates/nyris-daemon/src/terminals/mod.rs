@@ -1197,6 +1197,8 @@ impl Terminals {
                     background: t.background,
                     shell_ready: meta.shell_ready,
                     workspace_id: meta.workspace_id.clone().unwrap_or_default(),
+                    // Titre et couleur d'onglet : pas encore gardés (vides = aucun).
+                    ..Default::default()
                 }
             })
             .collect();

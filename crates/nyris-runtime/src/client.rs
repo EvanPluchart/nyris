@@ -387,8 +387,15 @@ impl Connection {
     }
 
     /// `name` est la principale, ou le démon connaît les dispositions nommées ; une disposition d'espace
-    /// ou la barre exige en plus `CAP_LAYOUT_WORKSPACE`.
+    /// ou la barre exige en plus `CAP_LAYOUT_WORKSPACE`, `ui.windows` exige `CAP_LAYOUT_TABS`
+    /// (`unsupported` sinon).
     fn named_layouts(&self, name: &str) -> Result<(), ClientError> {
+        if name == layout::WINDOWS && !self.supports(nyris_protocol::CAP_LAYOUT_TABS) {
+            return Err(ClientError::Daemon(v1::Error {
+                code: "unsupported".into(),
+                message: format!("disposition {name} non prise en charge par ce démon"),
+            }));
+        }
         let cap = if name == layout::SIDEBAR || layout::layout_workspace_id(name).is_some() {
             nyris_protocol::CAP_LAYOUT_WORKSPACE
         } else {
@@ -1114,6 +1121,47 @@ mod tests {
             code(conn.setup_run("w", "h").await),
         ];
         assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
+        drop(conn);
+        let mut sent = Vec::new();
+        daemon.read_to_end(&mut sent).await.unwrap();
+        assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+    }
+
+    /// Démon sans `layout.tabs.v1` (J3) : `ui.windows` refusé sur place, `unsupported`, rien d'envoyé.
+    #[test]
+    fn windows_layout_needs_tabs_cap() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(windows_layout_unsent());
+    }
+
+    async fn windows_layout_unsent() {
+        use std::task::{Context, Poll, Waker};
+        let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+        let conn = Connection {
+            ack: v1::HelloAck {
+                capabilities: vec![
+                    nyris_protocol::CAP_LAYOUT_NAMED.into(),
+                    nyris_protocol::CAP_PROJECT.into(),
+                    nyris_protocol::CAP_LAYOUT_WORKSPACE.into(),
+                ],
+                ..Default::default()
+            },
+            mux: Mux::start(ours),
+            next_stream: AtomicU64::new(0),
+        };
+        // Un seul tour : la réponse locale est immédiate, une requête envoyée attendrait le démon.
+        let mut cx = Context::from_waker(Waker::noop());
+        let code = |r| match r {
+            Poll::Ready(Err(ClientError::Daemon(e))) => e.code,
+            other => panic!("unsupported attendu : {other:?}"),
+        };
+        let get = std::pin::pin!(conn.layout_get_in(layout::WINDOWS)).poll(&mut cx);
+        assert_eq!(code(get.map(|r| r.map(drop))), "unsupported");
+        let set = std::pin::pin!(conn.layout_set_in(layout::WINDOWS, "{}", None)).poll(&mut cx);
+        assert_eq!(code(set.map(|r| r.map(drop))), "unsupported");
         drop(conn);
         let mut sent = Vec::new();
         daemon.read_to_end(&mut sent).await.unwrap();

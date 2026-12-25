@@ -1026,6 +1026,8 @@ fn status(state: &State) -> v1::Status {
         host_id: state.host_id.clone(),
         started_at_ms: state.started_at_ms,
         pty_host_alive: *state.pty_host_alive.borrow(),
+        // Ressources : pas encore lues (0 = inconnu).
+        ..Default::default()
     }
 }
 

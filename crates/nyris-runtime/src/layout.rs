@@ -20,6 +20,8 @@ pub const MAIN: &str = "main";
 pub const FLOATING: &str = "floating";
 /// Disposition de la barre de projets (document de l'app, `layout.workspace.v1`).
 pub const SIDEBAR: &str = "ui.sidebar";
+/// Fenêtres de l'app et leurs onglets (document de l'app, `layout.tabs.v1`).
+pub const WINDOWS: &str = "ui.windows";
 
 /// Nom de la disposition de l'espace `id` (`layout.workspace.v1`).
 pub fn workspace_layout(id: &str) -> String {
@@ -72,6 +74,27 @@ pub enum Node {
 pub enum LayoutError {
     #[error("disposition illisible, laissée telle quelle : {0}")]
     Unreadable(String),
+    /// Document d'une version que ce client ne sait pas écrire : lu seulement.
+    #[error("version {0} plus récente")]
+    TooNew(u32),
+}
+
+/// Version du document `json` : `v` de la racine (2 si absente à côté de `tabs`) ; arbre nu, vide ou
+/// illisible : 1.
+pub fn doc_version(json: &str) -> u32 {
+    serde_json::from_str(json).map_or(1, |value| version_of(&value))
+}
+
+/// `doc_version` d'un document déjà lu.
+pub(crate) fn version_of(value: &Value) -> u32 {
+    let Value::Object(object) = value else {
+        return 1;
+    };
+    let bare = if object.contains_key("tabs") { 2 } else { 1 };
+    object
+        .get("v")
+        .and_then(Value::as_u64)
+        .map_or(bare, |v| u32::try_from(v).unwrap_or(u32::MAX))
 }
 
 /// Disposition enregistrée ; `None` si vide. Illisible ou de forme inconnue : erreur, pour ne jamais
@@ -82,12 +105,17 @@ pub fn parse(json: &str) -> Result<Option<Node>, LayoutError> {
     }
     let value: Value =
         serde_json::from_str(json).map_err(|e| LayoutError::Unreadable(e.to_string()))?;
+    tree_from(value).map(Some)
+}
+
+/// Arbre lu depuis `value` : forme d'arbre, au plus un panneau actif.
+pub(crate) fn tree_from(value: Value) -> Result<Node, LayoutError> {
     let node =
         from_value(value).ok_or_else(|| LayoutError::Unreadable("forme inattendue".into()))?;
     if node.leaves().iter().filter(|(_, active)| *active).count() > 1 {
         return Err(LayoutError::Unreadable("plusieurs panneaux actifs".into()));
     }
-    Ok(Some(node))
+    Ok(node)
 }
 
 /// Nœud lu depuis `value` ; `None` s'il n'a pas la forme d'un arbre de disposition. Une scission vide
@@ -151,7 +179,7 @@ pub fn to_json(node: &Node) -> String {
     to_value(node).to_string()
 }
 
-fn to_value(node: &Node) -> Value {
+pub(crate) fn to_value(node: &Node) -> Value {
     let mut object = Map::new();
     let extra = match node {
         Node::Pane {
@@ -194,8 +222,9 @@ fn to_value(node: &Node) -> Value {
     Value::Object(object)
 }
 
-/// Titre de panneau affichable : `sanitize_title`, `MAX_PANE_TITLE` caractères au plus ; vide → aucun.
-fn clean_title(raw: &str) -> Option<String> {
+/// Titre de panneau (ou d'onglet) affichable : `sanitize_title`, `MAX_PANE_TITLE` caractères au plus ;
+/// vide → aucun.
+pub fn clean_title(raw: &str) -> Option<String> {
     let cut: String = sanitize_title(raw).chars().take(MAX_PANE_TITLE).collect();
     let cut = cut.trim_end();
     (!cut.is_empty()).then(|| cut.to_owned())
@@ -335,6 +364,14 @@ impl Node {
             .then_some(sizes.as_slice())
     }
 
+    /// Aucun panneau actif : le premier le devient.
+    pub(crate) fn ensure_active(&mut self) {
+        if self.active().is_none() {
+            let first = self.panes()[0].to_owned();
+            self.mark_active(Some(&first));
+        }
+    }
+
     fn leaves(&self) -> Vec<(&str, bool)> {
         match self {
             Node::Pane {
@@ -438,23 +475,10 @@ pub fn reconcile(
 ) -> (Option<Node>, Vec<String>) {
     let mut tree = tree;
     let mut finished = Vec::new();
-    let panes: Vec<String> = tree
-        .as_ref()
-        .map(|t| t.panes().into_iter().map(str::to_owned).collect())
-        .unwrap_or_default();
-    for id in &panes {
-        match terminals.iter().find(|t| &t.terminal_id == id) {
-            Some(t) if !(t.exited && t.exit_code == Some(0)) => continue,
-            // Identifiant en double dans l'arbre : rendu une seule fois.
-            Some(_) if finished.contains(id) => continue,
-            Some(_) => finished.push(id.clone()),
-            None => {}
-        }
-        if let Some(root) = &mut tree
-            && root.remove(id) == Some(None)
-        {
-            tree = None;
-        }
+    if let Some(root) = &mut tree
+        && drop_gone(root, terminals, &mut finished)
+    {
+        tree = None;
     }
     let mut present: Vec<String> = tree
         .as_ref()
@@ -488,13 +512,32 @@ pub fn reconcile(
         });
         present.push(t.terminal_id.clone());
     }
-    if let Some(root) = &mut tree
-        && root.active().is_none()
-    {
-        let first = root.panes()[0].to_owned();
-        root.mark_active(Some(&first));
+    if let Some(root) = &mut tree {
+        root.ensure_active();
     }
     (tree, finished)
+}
+
+/// Étape 1 de `reconcile` : retire de `tree` les panneaux absents de `terminals` ou sortis avec 0, et
+/// ajoute ces derniers à `finished` (une seule fois chacun). Vrai si `tree` est alors vide.
+pub(crate) fn drop_gone(
+    tree: &mut Node,
+    terminals: &[v1::TerminalInfo],
+    finished: &mut Vec<String>,
+) -> bool {
+    let panes: Vec<String> = tree.panes().into_iter().map(str::to_owned).collect();
+    for id in &panes {
+        match terminals.iter().find(|t| &t.terminal_id == id) {
+            Some(t) if !(t.exited && t.exit_code == Some(0)) => continue,
+            // Identifiant en double (arbre ou autre onglet) : rendu une seule fois.
+            Some(_) if !finished.contains(id) => finished.push(id.clone()),
+            _ => {}
+        }
+        if tree.remove(id) == Some(None) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -980,5 +1023,12 @@ mod tests {
             { "terminal": "a", "active": true }, { "terminal": "w1" },
         ]}));
         assert_eq!(reconcile(Some(both), &held).0.unwrap().panes(), ["a"]);
+    }
+
+    /// `ui.windows` : document de l'app, ni espace ni terminaux.
+    #[test]
+    fn windows_name_is_not_a_workspace() {
+        assert_eq!(layout_workspace_id(WINDOWS), None);
+        assert!(adopted(WINDOWS, &mixed()).is_empty());
     }
 }

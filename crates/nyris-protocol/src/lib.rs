@@ -51,6 +51,11 @@ pub const CAP_LAYOUT_WORKSPACE: &str = "layout.workspace.v1";
 /// `OperationDone`.
 pub const CAP_WORKTREE: &str = "project.worktree.v1";
 
+/// Capacité annoncée par le démon (`HelloAck`) et par le client (`Hello`) : documents de disposition
+/// v2 (onglets) et `ui.windows`. Côté client, « j'écris jusqu'à la version 2 » ; sans elle, le démon
+/// lui refuse d'écrire un document v2 et ne lui en pousse pas.
+pub const CAP_LAYOUT_TABS: &str = "layout.tabs.v1";
+
 /// Taille maximale d'une trame (corps protobuf, préfixe exclu), en octets.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
