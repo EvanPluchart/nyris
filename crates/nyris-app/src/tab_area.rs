@@ -8022,6 +8022,41 @@ mod drag_tests {
             1,
             "{options:?}"
         );
+        // Le lecteur d'écran suit l'option choisie (`aria_active_descendant`, focus sur la liste).
+        let json =
+            f.cx.update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let chosen = node_key(&nodes, |a| {
+            a["role"] == "ListBoxOption" && a["selected"] == true
+        });
+        assert_eq!(
+            tree["active_descendant_focus"].as_str(),
+            chosen.as_deref(),
+            "descendant actif"
+        );
+    }
+
+    /// « Fermer » cliqué sur une vue qui n'est pas active, fenêtre active : le focus entré dans la
+    /// place la rend active (écriture retenue), puis la ferme ; **une** écriture au total, A{a}.
+    #[gpui::test]
+    fn close_click_on_inactive_view_writes_once(cx: &mut TestAppContext) {
+        const AV: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"view":"editor","id":"v-1"}]}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_one(cx, AV, &["a"]);
+        focus_active(&mut f);
+        let close = bounds(&mut f, "view-slot-close-v-1");
+        f.cx.simulate_click(close.center(), Modifiers::default());
+        f.wait("écrit", |f| !sets(f).is_empty());
+        settle(&mut f);
+        f.cx.executor().advance_clock(Duration::from_secs(1));
+        f.frame();
+        assert_eq!(sets(&f).len(), 1, "une écriture : {:?}", sets(&f));
+        let doc = last_doc(&f);
+        let a = &doc.tab("A").unwrap().tree;
+        assert_eq!((a.leaf_ids(), a.active_leaf()), (vec!["a"], Some("a")));
     }
 
     /// A{a | v-1} : ⌘] met le focus dans la vue (le `Group`), ⌘] encore revient à `a`, puis Tab
