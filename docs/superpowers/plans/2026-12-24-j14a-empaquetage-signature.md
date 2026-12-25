@@ -172,6 +172,11 @@ des fichiers de J9.
   `update_schema_newer`, `update_os_too_old`, `update_local_refused`, `update_bundle_unwritable`, `update_blocked` ;
 - J14c : `theme_refused`, `vsix_refused`, `accent_contrast` ;
 - J14d : `import_partial`, `import_needs_app` ;
+- J14e : `crash_not_found`, `trace_not_found`, `bundle_unwritable`, `network_test_failed` ;
+- J14f : `deep_link_invalid`, `deep_link_unknown_path`, `open_target_refused`, `uninstall_partial`, `path_link_failed` ;
+- J14g, J14h : aucun ;
+- J14i : `vault_unavailable`, `vault_locked`, `vault_app_only`, `vault_not_found`, `vault_name_invalid`,
+  `vault_value_too_large`, `vault_test_unsupported`, `hw_key_unavailable`, `acl_repair_failed`, `key_rotate_refused` ;
 - les autres plans arrêtent les leurs à leur tâche 1 et les ajoutent ici par amendement.
 
 Réutilisés : `confirmation_required` (3, J8a), `human_required` (J11a1), `capability_missing` (J8a), `orca_not_found`,
@@ -179,8 +184,12 @@ Réutilisés : `confirmation_required` (3, J8a), `human_required` (J11a1), `capa
 
 **Portées** (`(nyris.scope)` de J11a1, posée par chaque plan sur chacune de ses variantes) :
 - lectures → `SCOPE_READ` ;
-- gestes qui posent, défont ou retirent quelque chose sur la machine (installer, revenir en arrière, désinstaller,
-  écrire un secret, importer, changer de canal) → `SCOPE_HUMAN_GESTURE` ;
+- gestes qui posent, défont ou retirent quelque chose sur la machine (installer, revenir en arrière, importer, changer
+  de canal) → `SCOPE_HUMAN_GESTURE` ;
+- **désinstaller et écrire un secret** → `SCOPE_LOCAL_ONLY`, et le bras exige en plus le geste humain **local**
+  (`confirm::human_gesture` sur une connexion locale ; `VaultSet` exige l'app locale, `CLIENT_KIND_DESKTOP`).
+  `human_gesture` de J11a1 est vrai pour une machine de bureau liée, qui ne doit ni désinstaller Nyris ni écrire dans
+  le coffre d'une autre machine (amendement de J14f et J14i, 2026-12-25) ;
 - réglages de sécurité et lecture des données d'un autre logiciel de la machine (Orca, Conductor) →
   `SCOPE_LOCAL_ONLY`.
 
@@ -191,7 +200,8 @@ La tâche 1 de chaque plan ajoute une ligne par variante neuve au test `sensitiv
 - Un plan qui manque de place dans son bloc s'arrête et le signale ; il ne déborde jamais.
 - Si un plan amont a pris l'un de ces numéros, la tâche 1 du plan renumérote dans son bloc et met à jour **cette**
   table avant tout le reste.
-- **À la fusion de deux plans parallèles** (J14c ∥ J14e, J14d ∥ J14f, puis les paires de parité), le second fusionné
+- **À la fusion de deux plans parallèles** (J14c ∥ J14e, J14d ∥ J14f, J14i avec chaque plan de la chaîne qui fusionne
+  près de lui, puis les paires de parité), le second fusionné
   garde les lignes des deux dans les fichiers suivants :
   - `daemon.proto`, `cli.proto`, `crates/nyris-cli/src/main.rs`, `crates/nyris-cli/src/output.rs` (`exit_for`) ;
   - `server.rs` (`CAPABILITIES`, `dispatch`, `mutates`), `crates/nyris-daemon/src/db.rs` (`MIGRATIONS`) ;
@@ -1021,9 +1031,10 @@ pas d'écran).
     la feature `libloading` et de l'API de chargement ;
   - **décompression `.bz2`**. Linux : la commande `bzip2 -dc` du système ; absente → message « Installez le paquet
     bzip2 pour la vidéo des émulateurs ». Windows : vérifier que `tar.exe` du système décompresse un `.bz2` brut. Si
-    non, **arrêter la partie Windows et le signaler au coordinateur** : un crate de décompression n'est pas dans la
-    liste du §3, et le propriétaire tranche (crate pur Rust ajouté à la liste, ou décodeur Media Foundation). Linux
-    est livré sans attendre.
+    non, décision du coordinateur (2026-12-25) : le crate `bzip2` s'il est déjà au `Cargo.lock` (`grep -i
+    '^name = ".*bz' Cargo.lock`) ; sinon **arrêter la partie Windows et la renvoyer au propriétaire** comme décision
+    (crate pur Rust ajouté à la liste du §3, ou décodeur Media Foundation). Au 2026-12-25, aucun crate `bz*` n'est au
+    lock. Linux est livré sans attendre.
 - [ ] **Step 1 : tests rouges** :
   - `license_expressions` : `MIT OR Apache-2.0` admis ; `GPL-3.0 OR MIT` **refusé** ; `MIT AND Apache-2.0` admis ;
     `LGPL-2.1` refusé ; vide refusé ;
@@ -1151,7 +1162,7 @@ signatures) ; `openh264` (J12) → T11.
 | Crate `nyris-elevate` (le script NSIS l'emballe dès qu'il existe) | J14j |
 | `nyris` dans le `PATH` sous macOS et Linux, routage des liens `nyris://` et des fichiers ouverts | J14f |
 | Site et page de téléchargement qui reprennent `docs/install/premier-lancement.md` | J14w |
-| Décompression `.bz2` d'OpenH264 sous Windows si `tar.exe` ne suffit pas (décision du propriétaire) | coordinateur |
+| Décompression `.bz2` d'OpenH264 sous Windows si `tar.exe` ne suffit pas et que `bzip2` n'est pas au lock | décision du propriétaire |
 
 ## Actions du propriétaire (hors plan, dites dans `docs/release/README.md`)
 
