@@ -9,7 +9,6 @@ use gpui::{
     Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
     ModifiersChangedEvent, ParentElement as _, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, actions, div, prelude::*,
-    px,
 };
 use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _, h_flex, v_flex};
 use nyris_runtime::tabs::Doc;
@@ -32,7 +31,8 @@ actions!(
     ]
 );
 
-/// Largeur de la surcouche.
+/// Largeur de la surcouche. Ces tailles valent à 100 % : peintes au zoom de l'interface
+/// (`nyris_ui::zoom::scaled`).
 pub(crate) const SWITCHER_WIDTH: f32 = 420.;
 /// Distance du haut de la fenêtre.
 pub(crate) const SWITCHER_TOP: f32 = 72.;
@@ -243,6 +243,16 @@ pub(crate) fn overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<impl Int
         let selected = info[s.selected].0.clone();
         (info, selected)
     };
+    // Tailles à 100 %, peintes au zoom de l'interface.
+    let [row_height, dot_size, width, max_height, padding, top] = [
+        SWITCHER_ROW_HEIGHT,
+        SWITCHER_DOT,
+        SWITCHER_WIDTH,
+        SWITCHER_MAX_HEIGHT,
+        SWITCHER_PADDING,
+        SWITCHER_TOP,
+    ]
+    .map(|v| nyris_ui::zoom::scaled(v, cx));
     let theme = cx.theme();
     let (active_bg, active_border, muted, dot) = (
         theme.list_active,
@@ -275,7 +285,7 @@ pub(crate) fn overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<impl Int
                 .when(selected, |row| row.aria_active_descendant())
                 .debug_selector(move || format!("tab-switcher-row-{ix}"))
                 .flex_shrink_0()
-                .h(px(SWITCHER_ROW_HEIGHT))
+                .h(row_height)
                 .px_2()
                 .gap_2()
                 .rounded_md()
@@ -286,13 +296,7 @@ pub(crate) fn overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<impl Int
                 })
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .when(unread, |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .size(px(SWITCHER_DOT))
-                            .rounded_full()
-                            .bg(dot),
-                    )
+                    row.child(div().flex_shrink_0().size(dot_size).rounded_full().bg(dot))
                 })
                 .child(
                     div()
@@ -311,12 +315,12 @@ pub(crate) fn overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<impl Int
         .role(Role::ListBox)
         .aria_label(SharedString::from(format!("Onglets récents : {selected}")))
         .occlude()
-        .w(px(SWITCHER_WIDTH))
-        .max_h(px(SWITCHER_MAX_HEIGHT))
+        .w(width)
+        .max_h(max_height)
         .overflow_y_scroll()
         .track_scroll(&s.scroll)
         .popover_style(cx)
-        .p(px(SWITCHER_PADDING))
+        .p(padding)
         .on_action(cx.listener(|s, _: &SwitcherNext, _, cx| step(s, true, cx)))
         .on_action(cx.listener(|s, _: &SwitcherPrev, _, cx| step(s, false, cx)))
         .on_action(cx.listener(|s, _: &SwitcherConfirm, w, cx| close(s, true, w, cx)))
@@ -343,7 +347,7 @@ pub(crate) fn overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<impl Int
     Some(
         div()
             .absolute()
-            .top(px(SWITCHER_TOP))
+            .top(top)
             .left_0()
             .right_0()
             .flex()

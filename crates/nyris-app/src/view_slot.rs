@@ -7,7 +7,7 @@ use std::rc::Rc;
 use gpui::{
     App, AppContext as _, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, Role, SharedString, StatefulInteractiveElement as _, Styled,
-    Window, div, prelude::FluentBuilder as _, px,
+    Window, div, prelude::FluentBuilder as _,
 };
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::Button;
@@ -61,6 +61,7 @@ pub(crate) fn render_view_slot(
     let on_close = Rc::new(on_close);
     let on_key = on_close.clone();
     let ring = cx.theme().ring;
+    let ring_px = nyris_ui::zoom::scaled(RING, cx);
     v_flex()
         .id(SharedString::from(slot.clone()))
         .debug_selector(move || slot)
@@ -68,7 +69,7 @@ pub(crate) fn render_view_slot(
         .when_some(focus, |el, focus| {
             el.track_focus(&focus)
                 .tab_index(0)
-                .focus(move |s| s.border(px(RING)).border_color(ring))
+                .focus(move |s| s.border(ring_px).border_color(ring))
         })
         .role(Role::Group)
         .aria_label(slot_text(kind))
@@ -98,7 +99,7 @@ pub(crate) fn view_header(kind: &str, id: &str, pressed: &Pressed, cx: &App) -> 
     h_flex()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector)
-        .h(px(HEADER_HEIGHT))
+        .h(nyris_ui::zoom::scaled(HEADER_HEIGHT, cx))
         .flex_shrink_0()
         .px_2()
         .text_xs()

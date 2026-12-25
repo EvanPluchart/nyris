@@ -1720,7 +1720,7 @@ impl Render for TabArea {
                     .aria_label(text.clone())
                     .debug_selector(|| "zoom-banner".into())
                     .flex_shrink_0()
-                    .h(px(HEADER_HEIGHT))
+                    .h(nyris_ui::zoom::scaled(HEADER_HEIGHT, cx))
                     .px_2()
                     .flex()
                     .items_center()

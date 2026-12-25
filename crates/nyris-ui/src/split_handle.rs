@@ -144,15 +144,17 @@ impl RenderOnce for SplitHandle {
         let (first, second) = pair(state.read(cx)).unwrap_or_default();
         let total = first + second;
         let ring = cx.theme().ring;
+        // `BAND` et `RING` valent à 100 % : peints au zoom de l'interface.
+        let (band_px, ring_px) = (crate::zoom::scaled(BAND, cx), crate::zoom::scaled(RING, cx));
         let band = div()
             .id(id)
             .track_focus(&focus)
             .tab_index(0)
             .absolute()
-            .focus(move |s| s.border(px(RING)).border_color(ring));
+            .focus(move |s| s.border(ring_px).border_color(ring));
         let band = match axis {
-            Axis::Horizontal => band.top_0().bottom_0().right(px(-BAND / 2.)).w(px(BAND)),
-            Axis::Vertical => band.left_0().right_0().bottom(px(-BAND / 2.)).h(px(BAND)),
+            Axis::Horizontal => band.top_0().bottom_0().right(-band_px / 2.).w(band_px),
+            Axis::Vertical => band.left_0().right_0().bottom(-band_px / 2.).h(band_px),
         };
         let value = percent(first, total);
         band.role(Role::Splitter)
