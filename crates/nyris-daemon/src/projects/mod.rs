@@ -75,6 +75,8 @@ pub(crate) struct Projects {
     pub(crate) active: Mutex<HashMap<u64, String>>,
     /// Opérations longues (worktrees).
     pub(crate) operations: operations::Operations,
+    /// Git de J5 : relevés des emplacements, version.
+    pub(crate) scm: crate::scm::Scm,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -91,6 +93,7 @@ impl Projects {
             git: Mutex::default(),
             active: Mutex::default(),
             operations: operations::Operations::default(),
+            scm: crate::scm::Scm::default(),
         })
     }
 
@@ -229,7 +232,7 @@ impl Projects {
                         shown_external_paths: json_list(&c.shown_external_paths_json),
                         missing: !Path::new(&c.path).is_dir(),
                         always_trusted: c.always_trusted_at.is_some(),
-                        git_trust: None,
+                        git_trust: self.scm.trust_of(&c.id),
                     })
                     .collect(),
             })

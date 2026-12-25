@@ -4,80 +4,18 @@
 mod common;
 
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nyris_daemon::db::{self, CheckoutRow, Db, GroupRow, ProjectRow, WorkspaceRow};
 use nyris_protocol::v1::{self, ClientKind, request::Method, response};
 use nyris_runtime::Paths;
-use nyris_runtime::client::{ClientError, Connection, connect, ensure_daemon_with};
+use nyris_runtime::client::{ClientError, Connection};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(15);
 
-/// Dossier temporaire, pty-host lancé par le test et démon ; démon arrêté, puis pty-host tué par son
-/// PID, à la destruction.
-struct Home {
-    /// Démon lancé par `desktop_git`, s'il y en a un.
-    daemon: Option<common::Proc>,
-    paths: Paths,
-    _host: common::Proc,
-    _dir: tempfile::TempDir,
-}
-
-impl Home {
-    async fn new() -> Home {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::from_home(dir.path().to_path_buf()).unwrap();
-        let host = common::launch_host(&paths).await;
-        Home {
-            daemon: None,
-            paths,
-            _host: host,
-            _dir: dir,
-        }
-    }
-
-    async fn desktop(&self) -> Connection {
-        ensure_daemon_with(&self.paths, ClientKind::Desktop, common::daemon_bin())
-            .await
-            .unwrap()
-    }
-
-    /// Démon lancé par le test avec l'environnement git isolé (`<dossier du test>/gitconfig`, sans
-    /// identité héritée) : ses appels à git ne lisent rien de la configuration du propriétaire.
-    async fn desktop_git(&mut self) -> Connection {
-        let mut cmd = Command::new(common::daemon_bin());
-        for var in common::test_git::IDENTITY_VARS {
-            cmd.env_remove(var);
-        }
-        let child = cmd
-            .envs(common::test_git::isolated_env(self._dir.path()))
-            .env("NYRIS_HOME", &self.paths.data_dir)
-            .current_dir(&self.paths.data_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        self.daemon = Some(common::Proc(child));
-        let deadline = Instant::now() + common::GUARD;
-        loop {
-            if let Ok(conn) = connect(&self.paths, ClientKind::Desktop).await {
-                return conn;
-            }
-            assert!(Instant::now() < deadline, "démon pas prêt");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        common::stop_daemons(&self.paths);
-    }
-}
+use common::Home;
 
 /// Écrit dans la base de `paths` avant le lancement du démon.
 fn seed(paths: &Paths, f: impl FnOnce(&Db)) {

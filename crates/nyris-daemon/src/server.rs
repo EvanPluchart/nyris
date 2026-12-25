@@ -142,6 +142,8 @@ pub(crate) async fn run_with(
     let (terminals, supervisor) =
         terminals::start(paths.clone(), pty_host_bin, alive, db.clone(), hold);
     let projects = Projects::new(db.clone(), terminals.event_sender());
+    // Lue une fois : toute requête J5 la vérifie.
+    projects.scm.git_version();
     // Veille git (relecture de tout au lancement) et activité des espaces, jusqu'à l'étape 4.
     let watch = discovery::spawn_watch(projects.clone());
     let activity = {
@@ -888,7 +890,7 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ScanFolder(r)) => scan::scan_folder(&state.op_ctx(), r)
             .await
             .map_or_else(Error, response::Result::FolderScan),
-        // `git.v1` : contrat posé, servi tâche par tâche.
+        // `git.v1` : contrat posé, servi tâche par tâche ; git trop ancien, refusé d'abord.
         Some(
             Method::GitWatch(_)
             | Method::GitStatusGet(_)
@@ -898,10 +900,13 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             | Method::GitRemoteOp(_)
             | Method::GitRefOp(_)
             | Method::GitUndo(_),
-        ) => response::Result::Error(v1::Error {
-            code: "unsupported".into(),
-            message: "not implemented yet".into(),
-        }),
+        ) => match crate::scm::version::require_git(state.projects.scm.git_version()) {
+            Err(e) => Error(e),
+            Ok(()) => Error(v1::Error {
+                code: "unsupported".into(),
+                message: "not implemented yet".into(),
+            }),
+        },
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {

@@ -16,7 +16,7 @@ use crate::db::{WorkspaceRow, now_ms};
 /// Anti-rebond des événements de fichiers : relecture 300 ms après le dernier.
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(300);
 
-pub(super) fn db_err(e: rusqlite::Error) -> v1::Error {
+pub(crate) fn db_err(e: rusqlite::Error) -> v1::Error {
     err("db", e.to_string())
 }
 

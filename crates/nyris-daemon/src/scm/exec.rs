@@ -19,7 +19,7 @@ use crate::projects::redact::redact;
 pub(crate) const STATUS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `ssh` sans question, qui abandonne un hôte muet.
-const SSH_COMMAND: &str =
+pub(crate) const SSH_COMMAND: &str =
     "ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4";
 
 /// Environnement ajouté à tout git de J5, d'après `lookup` (environnement du démon, et de test) : aucune

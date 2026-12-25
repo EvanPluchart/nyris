@@ -515,6 +515,13 @@ fn clear_net_logs(dir: &Path) {
     }
 }
 
+/// Dossier de crochets vide de Nyris (`<données>/git/nyris-no-hooks`, jamais créé : absent, git n'y trouve
+/// aucun crochet, et aucun dépôt n'écrit dans les données du démon). `core.hooksPath` d'un git qui ne doit
+/// lancer aucun crochet.
+pub(crate) fn no_hooks_dir() -> PathBuf {
+    net_dir().with_file_name("nyris-no-hooks")
+}
+
 fn net_dir() -> PathBuf {
     let dir = NET_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // Hors du démon (tests) : le dossier temporaire.
@@ -894,7 +901,7 @@ pub(crate) async fn common_dir(path: &Path) -> Result<PathBuf, v1::Error> {
 
 /// Chemin d'une sortie d'une ligne : seul le saut de ligne final est retiré (un chemin peut finir
 /// par une espace).
-pub(super) fn line(out: String) -> Result<PathBuf, v1::Error> {
+pub(crate) fn line(out: String) -> Result<PathBuf, v1::Error> {
     let path = out.strip_suffix('\n').unwrap_or(&out);
     Ok(path.strip_suffix('\r').unwrap_or(path).into())
 }

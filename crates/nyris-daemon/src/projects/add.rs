@@ -14,6 +14,7 @@ use super::git::{Mode, git, toplevel, worktrees};
 use super::mutate::{forget_rows, forgotten};
 use super::{Projects, err, path_key};
 use crate::db::{CheckoutRow, Db, ProjectRow, WorkspaceRow, now_ms};
+use crate::scm;
 
 /// Couleurs automatiques des projets ajoutés (Orca `repo-badge-color.ts`), jamais le neutre.
 pub(crate) const AUTO_COLORS: [&str; 7] = [
@@ -317,7 +318,20 @@ pub(crate) async fn create(
         };
         return Err(e);
     }
-    register(projects, &target, as_folder, "provisioned").await
+    // `git init` de Nyris : emplacement approuvé dès sa déclaration (spec §5.2).
+    let classified = if as_folder {
+        None
+    } else {
+        let c = scm::config::classify(&target).await;
+        c.inspect_err(|e| tracing::warn!(code = %e.code, "new repo not approved: {}", e.message))
+            .ok()
+    };
+    let found = inspect(&target, as_folder).await?;
+    let written = declare(projects, &found, "provisioned")?;
+    if let (Some(checkout_id), Some(c)) = (&written.1, &classified) {
+        scm::approve_created(projects, checkout_id, c);
+    }
+    Ok(announce(projects, written).await)
 }
 
 async fn init_repo(target: &Path) -> Result<(), v1::Error> {
@@ -633,6 +647,13 @@ mod tests {
         let ck = checkout_of(&p, &c.id);
         assert_eq!(ck.setup_method, "provisioned");
         assert_eq!(path_key(Path::new(&ck.path)), path_key(&target));
+        // `git init` de Nyris : approuvé dès sa création (spec J5 §5.2).
+        let trust = p.scm.trust_of(&ck.id).expect("relevé à la création");
+        assert!(trust.approved);
+        let hashes = p
+            .db()
+            .trust_hashes(&ck.id, &ck.id, crate::scm::GIT_CHECKOUT);
+        assert_eq!(hashes.unwrap(), [trust.hash]);
         let c = create(&p, &parent, "dossier", "folder").await.unwrap();
         assert_eq!(project(&p, &c.id).kind, "folder");
         assert!(!parent.join("dossier/.git").exists());

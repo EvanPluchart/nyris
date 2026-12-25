@@ -4,7 +4,6 @@
 //! écrit pour Nyris.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +14,9 @@ use super::config::checkout_kind;
 use super::git::{self, Mode};
 use super::operations::OpCtx;
 use super::{err, lock};
+use crate::scm::admission::Queue;
+use crate::scm::config::Neutral;
+use crate::scm::exec::{GitCmd, Kind};
 
 /// Durée de vie d'une base détectée.
 const DETECT_TTL: Duration = Duration::from_secs(5 * 60);
@@ -289,21 +291,19 @@ pub(crate) async fn pin(root: &Path, base: &str) -> Result<Base, v1::Error> {
 }
 
 /// Récupère la branche distante de `base` ; rien si elle n'en est pas une. Sans délai (spec §5.3) : lâcher
-/// le futur laisse git finir seul ; sans `write_lock` (`Mode::Net`). Échec : le message de git, `base` reste ce qu'elle
+/// le futur laisse git finir seul ; sans `write_lock` (`Kind::Net`). Échec : le message de git, `base` reste ce qu'elle
 /// était.
-pub(crate) async fn fetch_base(root: &Path, base: &Base) -> Result<(), String> {
+pub(crate) async fn fetch_base(root: &Path, base: &Base, neutral: &Neutral) -> Result<(), String> {
     let Some((remote, branch)) = &base.remote else {
         return Ok(());
     };
     // Nom complet : une étiquette du distant porte peut-être le même nom.
     let branch = format!("refs/heads/{branch}");
-    let operands = [OsStr::new(remote), OsStr::new(&branch)];
-    // ponytail: `credential.helper`, crochets (`reference-transaction`), `uploadpack` et `gitProxy` locaux
-    // tournent encore ici, comme en J3 : la tâche 3 les neutralise selon l'approbation de l'emplacement.
-    git::git(root, &["fetch", "--quiet"], &operands, Mode::Net)
-        .await
-        .map(drop)
-        .map_err(|e| e.message)
+    // Configuration exécutable de l'emplacement neutralisée s'il n'est pas approuvé (`scm::read_location`).
+    let mut cmd = GitCmd::new(root, Queue::Interactive, Kind::Net, &["fetch", "--quiet"]);
+    cmd.operands = vec![remote.into(), branch.into()];
+    neutral.apply(&mut cmd);
+    cmd.run(None, |_| {}).await.map(drop).map_err(|e| e.message)
 }
 
 /// Sort de la branche locale d'une base distante.
@@ -759,7 +759,9 @@ mod tests {
         let clone = clone(dir.path(), "clone");
         let base = pin(&clone, "origin/main").await.unwrap();
         let next = async || {
-            fetch_base(&clone, &base).await.unwrap();
+            fetch_base(&clone, &base, &Neutral::default())
+                .await
+                .unwrap();
             refresh(&clone, &base).await
         };
         let at = async |rev: &str| commit(&clone, rev).await.unwrap().unwrap();
@@ -792,23 +794,80 @@ mod tests {
         // Distant injoignable : le message de git, et la référence d'avant ; jamais récupéré : `SkippedError`.
         sh_git(&clone, &["config", "remote.origin.url", "../absent"]);
         let seen = at("origin/main").await;
-        assert!(fetch_base(&clone, &base).await.is_err());
+        assert!(
+            fetch_base(&clone, &base, &Neutral::default())
+                .await
+                .is_err()
+        );
         assert_eq!(at("origin/main").await, seen);
         let never = Base {
             rev: "refs/remotes/loin/main".into(),
             remote: Some(("loin".into(), "main".into())),
             ..base.clone()
         };
-        assert!(fetch_base(&clone, &never).await.is_err());
+        assert!(
+            fetch_base(&clone, &never, &Neutral::default())
+                .await
+                .is_err()
+        );
         assert_eq!(refresh(&clone, &never).await, Some(Refresh::SkippedError));
         // Base locale : ni récupérée, ni avancée.
         let main = pin(&clone, "main").await.unwrap();
-        fetch_base(&clone, &main).await.unwrap();
+        fetch_base(&clone, &main, &Neutral::default())
+            .await
+            .unwrap();
         assert_eq!(refresh(&clone, &main).await, None);
     }
 
     /// Configuration locale qui permet `ext::` (dépôt non approuvé) : la récupération de la base le refuse,
     /// aucune commande ne tourne.
+    /// La récupération de la base d'un emplacement non approuvé ne lance ni crochet, ni `uploadpack`, ni
+    /// `fsmonitor` locaux ; approuvé, si (spec §5.2, I3 de J5a).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_base_neutralizes_unapproved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let src = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let clone = clone(dir.path(), "clone");
+        let projects = crate::projects::create::tests::project(dir.path(), "git", &clone);
+        let marker = |n: &str| dir.path().join(n);
+        let script = |path: &Path, n: &str| {
+            let body = format!("#!/bin/sh\ntouch '{}'\n", marker(n).display());
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script(&clone.join(".git/hooks/reference-transaction"), "RT");
+        script(&dir.path().join("fsmonitor"), "FS");
+        let monitor = dir.path().join("fsmonitor");
+        sh_git(
+            &clone,
+            &["config", "core.fsmonitor", monitor.to_str().unwrap()],
+        );
+        let upload = format!("touch '{}'; git-upload-pack", marker("UP").display());
+        sh_git(&clone, &["config", "remote.origin.uploadpack", &upload]);
+        let base = pin(&clone, "origin/main").await.unwrap();
+        for approve in [false, true] {
+            sh_git(&src, &["commit", "-q", "--allow-empty", "-m", "amont"]);
+            for n in ["RT", "FS", "UP"] {
+                let _ = std::fs::remove_file(marker(n));
+            }
+            if approve {
+                let c = crate::scm::config::classify(&clone).await.unwrap();
+                let db = projects.db();
+                db.trust_add("c", "c", crate::scm::GIT_CHECKOUT, &c.hash(), 1)
+                    .unwrap();
+            }
+            let r = crate::scm::read_location(&projects, clone.clone(), "c".into());
+            let r = r.await.unwrap();
+            fetch_base(&clone, &base, &r.neutral).await.unwrap();
+            for n in ["RT", "FS", "UP"] {
+                assert_eq!(marker(n).exists(), approve, "{n}, approuvé : {approve}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn fetch_base_refuses_ext_remote() {
         let dir = tempfile::tempdir().unwrap();
@@ -820,7 +879,9 @@ mod tests {
         sh_git(&clone, &["config", "protocol.ext.allow", "always"]);
         sh_git(&clone, &["config", "remote.origin.url", &url]);
         let base = pin(&clone, "origin/main").await.unwrap();
-        let e = fetch_base(&clone, &base).await.unwrap_err();
+        let e = fetch_base(&clone, &base, &Neutral::default())
+            .await
+            .unwrap_err();
         assert!(e.contains("not allowed"), "{e}");
         assert!(!marker.exists(), "commande ext:: lancée");
     }

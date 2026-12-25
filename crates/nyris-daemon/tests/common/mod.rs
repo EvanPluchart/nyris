@@ -1,13 +1,14 @@
 //! Aides partagées par les tests qui lancent de vrais processus.
 #![allow(dead_code)]
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nyris_daemon::endpoint::{Liveness, probe};
 use nyris_protocol::v1::ClientKind;
-use nyris_runtime::client::connect;
+use nyris_runtime::client::{Connection, connect, ensure_daemon_with};
 use nyris_runtime::{Paths, token};
 
 /// Aides git du démon (C8) : environnement isolé, dépôts temporaires. `#![allow(dead_code)]` ci-dessus
@@ -122,4 +123,91 @@ pub fn stop_daemons(paths: &Paths) {
             });
     })
     .join();
+}
+
+/// Dossier temporaire, pty-host lancé par le test et démon ; démon arrêté, puis pty-host tué par son
+/// PID, à la destruction.
+pub struct Home {
+    /// Démon lancé par `desktop_git`, s'il y en a un.
+    pub daemon: Option<Proc>,
+    pub paths: Paths,
+    _host: Proc,
+    pub dir: tempfile::TempDir,
+}
+
+impl Home {
+    pub async fn new() -> Home {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().to_path_buf()).unwrap();
+        let host = launch_host(&paths).await;
+        Home {
+            daemon: None,
+            paths,
+            _host: host,
+            dir,
+        }
+    }
+
+    /// Démon lancé par `ensure_daemon`, environnement du test.
+    pub async fn desktop(&self) -> Connection {
+        ensure_daemon_with(&self.paths, ClientKind::Desktop, daemon_bin())
+            .await
+            .unwrap()
+    }
+
+    /// Démon lancé par le test : git isolé (`<dossier du test>/gitconfig`, sans identité héritée),
+    /// `HOME` et `USERPROFILE` au dossier du test, sans `XDG_CONFIG_HOME` (C11) : `git config --list
+    /// --show-scope` n'y lit rien du propriétaire.
+    pub async fn desktop_git(&mut self) -> Connection {
+        self.desktop_git_with(&[]).await
+    }
+
+    /// `desktop_git`, `extra` en plus dans l'environnement du démon (un `PATH`, par exemple).
+    pub async fn desktop_git_with(&mut self, extra: &[(&str, &OsStr)]) -> Connection {
+        // Réveillé à chaque changement du dossier du démon (jeton, socket), pas à intervalle fixe.
+        let (tx, mut changed) = tokio::sync::mpsc::unbounded_channel();
+        let mut watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        notify::Watcher::watch(
+            &mut watcher,
+            &self.paths.runtime_dir,
+            notify::RecursiveMode::NonRecursive,
+        )
+        .unwrap();
+        let mut cmd = Command::new(daemon_bin());
+        for var in test_git::IDENTITY_VARS {
+            cmd.env_remove(var);
+        }
+        let child = cmd
+            .envs(test_git::isolated_env(self.dir.path()))
+            .env("NYRIS_HOME", &self.paths.data_dir)
+            .env("HOME", self.dir.path())
+            .env("USERPROFILE", self.dir.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .envs(extra.iter().copied())
+            .current_dir(&self.paths.data_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.daemon = Some(Proc(child));
+        let deadline = Instant::now() + GUARD;
+        loop {
+            if let Ok(conn) = connect(&self.paths, ClientKind::Desktop).await {
+                return conn;
+            }
+            assert!(Instant::now() < deadline, "démon pas prêt");
+            // Garde : l'écoute peut suivre le dernier changement vu.
+            let _ = tokio::time::timeout(Duration::from_millis(500), changed.recv()).await;
+        }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        stop_daemons(&self.paths);
+    }
 }

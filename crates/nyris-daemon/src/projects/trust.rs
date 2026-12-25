@@ -22,7 +22,10 @@ use super::operations::OpCtx;
 use super::orca_import::{int, sha256_hex};
 use crate::db::projects::TRUST_KEPT;
 use crate::db::{CheckoutRow, Db, now_ms};
+use crate::scm::GIT_CHECKOUT;
 
+/// Sortes des scripts du fichier du dépôt, les seules qu'Orca connaît (son import ne voit qu'elles) ;
+/// `HookTrust` accepte aussi `git-checkout`.
 const KINDS: [&str; 3] = ["setup", "archive", "commands"];
 
 /// Contenu approuvé d'un setup : le script, puis chaque commande de `defaultTabs`. Même texte
@@ -73,13 +76,18 @@ pub(crate) fn hash(content: &str) -> String {
     sha256_hex(content.trim())
 }
 
-/// `hash` approuvée pour ce fichier et cette sorte, ou « toujours pour ce projet ». Base illisible :
-/// non.
+/// `hash` approuvée pour ce fichier et cette sorte, ou « toujours pour ce projet » (sauf pour
+/// `git-checkout`). Base illisible : non.
 pub(crate) fn is_trusted(db: &Db, checkout_id: &str, file: &str, kind: &str, hash: &str) -> bool {
     let read = || -> rusqlite::Result<bool> {
         let hashes = db.trust_hashes(checkout_id, file, kind)?;
+        if hashes.iter().any(|h| h == hash) {
+            return Ok(true);
+        }
+        // « Toujours pour ce projet » ne couvre pas l'emplacement git : une configuration écrite après
+        // coup (par un agent) redemande (spec §5.2).
         let always = |c: CheckoutRow| c.id == checkout_id && c.always_trusted_at.is_some();
-        Ok(hashes.iter().any(|h| h == hash) || db.checkouts()?.into_iter().any(always))
+        Ok(kind != GIT_CHECKOUT && db.checkouts()?.into_iter().any(always))
     };
     read().unwrap_or_else(|e| {
         tracing::error!(checkout_id, error = %e, "base : confiances illisibles");
@@ -321,6 +329,9 @@ pub(crate) async fn approve(
     req: v1::HookTrust,
 ) -> Result<v1::response::Result, v1::Error> {
     let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    if req.kind == GIT_CHECKOUT {
+        return approve_location(ctx, req);
+    }
     let (checkout, _) = config::checkout_kind(&ctx.projects.db(), &req.project_id)?;
     if !config::FILES.contains(&req.file.as_str())
         || !KINDS.contains(&req.kind.as_str())
@@ -338,6 +349,30 @@ pub(crate) async fn approve(
         Ok(())
     });
     saved.map_err(db_err)?;
+    ctx.projects.changed();
+    Ok(v1::response::Result::Ok(v1::Empty {}))
+}
+
+/// `HookTrust` de sorte `git-checkout` : `file` est l'emplacement du projet `project_id` (exigé), jamais
+/// « toujours ». Tenu par la barrière d'écriture.
+fn approve_location(ctx: &OpCtx, req: v1::HookTrust) -> Result<v1::response::Result, v1::Error> {
+    let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    if req.project_id.is_empty() || req.always {
+        return Err(err("invalid_argument", "project required, never always"));
+    }
+    let (checkout, folder) = config::checkout_kind(&ctx.projects.db(), &req.project_id)?;
+    if folder || req.file != checkout.id || req.hash.len() != 64 || !req.hash.bytes().all(hex) {
+        return Err(err("invalid_argument", "invalid location or hash"));
+    }
+    let saved = ctx.projects.db().trust_add(
+        &checkout.id,
+        &checkout.id,
+        GIT_CHECKOUT,
+        &req.hash,
+        now_ms(),
+    );
+    saved.map_err(db_err)?;
+    ctx.projects.scm.approved(&checkout.id, &req.hash);
     ctx.projects.changed();
     Ok(v1::response::Result::Ok(v1::Empty {}))
 }
@@ -730,6 +765,92 @@ pub(crate) mod tests {
         assert_eq!(ok.text(), "du fichier\nlocal");
         let none = read(&dir.path().join("vide"), "{}").approve(&db, "c", "", false);
         assert_eq!(none.unwrap_err().code, "invalid_argument");
+    }
+
+    #[test]
+    fn always_does_not_cover_git_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = project(dir.path(), "git", dir.path());
+        let db = projects.db();
+        db.set_always_trusted("c", Some(1)).unwrap();
+        assert!(is_trusted(&db, "c", "orca.yaml", "setup", "x"));
+        assert!(!is_trusted(&db, "c", "c", GIT_CHECKOUT, "x"));
+        db.trust_add("c", "c", GIT_CHECKOUT, "x", 1).unwrap();
+        assert!(is_trusted(&db, "c", "c", GIT_CHECKOUT, "x"));
+        assert!(!is_trusted(&db, "c", "c", GIT_CHECKOUT, "y"));
+    }
+
+    #[tokio::test]
+    async fn git_checkout_trust_validates_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = project(dir.path(), "git", dir.path());
+        let other = crate::db::ProjectRow {
+            id: "q".into(),
+            name: "Q".into(),
+            kind: "git".into(),
+            ..Default::default()
+        };
+        projects.db().project_upsert(&other).unwrap();
+        projects
+            .db()
+            .checkout_upsert(&CheckoutRow {
+                id: "autre".into(),
+                project_id: "q".into(),
+                host_id: "local".into(),
+                path: "/ailleurs".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ctx = ctx(&projects, dir.path());
+        let h = hash("x");
+        let req = |project: &str, file: &str, always| v1::HookTrust {
+            project_id: project.into(),
+            file: file.into(),
+            kind: GIT_CHECKOUT.into(),
+            hash: h.clone(),
+            always,
+        };
+        for (r, why) in [
+            (req("p", "nyris.yaml", false), "fichier"),
+            (req("p", "autre", false), "checkout d'un autre projet"),
+            (req("", "c", false), "projet vide"),
+            (req("p", "c", true), "toujours"),
+        ] {
+            let e = approve(&ctx, r).await.unwrap_err();
+            assert_eq!(e.code, "invalid_argument", "{why}");
+        }
+        assert!(
+            projects
+                .db()
+                .trust_hashes("c", "c", GIT_CHECKOUT)
+                .unwrap()
+                .is_empty()
+        );
+        approve(&ctx, req("p", "c", false)).await.unwrap();
+        assert!(is_trusted(&projects.db(), "c", "c", GIT_CHECKOUT, &h));
+        assert_eq!(
+            projects.db().checkouts().unwrap()[0].always_trusted_at,
+            None
+        );
+    }
+
+    /// Une entrée d'Orca qui porterait une sorte `git-checkout` n'apprend rien à Nyris.
+    #[test]
+    fn orca_import_never_yields_git_checkout() {
+        let entry = serde_json::json!({
+            "git-checkout": { "contentHash": "g1", "approvedAt": 5 },
+            "setup": { "contentHash": "s1", "approvedAt": 5 },
+        });
+        let import = Known::default().learn("c", &entry, true).unwrap();
+        assert!(
+            import
+                .hashes
+                .iter()
+                .all(|(kind, _, _)| *kind != GIT_CHECKOUT)
+        );
+        assert_eq!(import.hashes.len(), 1);
+        let only = serde_json::json!({ "git-checkout": { "contentHash": "g1", "approvedAt": 5 } });
+        assert!(Known::default().learn("c", &only, true).is_none());
     }
 
     #[tokio::test]

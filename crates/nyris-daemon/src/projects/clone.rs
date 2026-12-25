@@ -21,6 +21,7 @@ use super::naming::{cut, sanitize};
 use super::operations::{self, OpCtx, OpHandle};
 use super::redact::redact;
 use super::{Projects, err, path_key};
+use crate::scm;
 
 /// Dossier où git clone, à côté de la cible : son nom unique prouve qu'il est à nous.
 const STAGING: &str = ".nyris-clone-";
@@ -84,7 +85,7 @@ pub(crate) async fn start(
     tokio::spawn(async move {
         let outcome = match place {
             Place::Known(id, _) => Ok(id),
-            Place::Cloned(target) => adopt(&ctx, &target).await,
+            Place::Cloned(target) => adopt(&ctx, &target, false).await,
             Place::Free(target) => clone(&ctx, &op, &asked, &target).await,
         };
         if let Err(e) = &outcome {
@@ -345,7 +346,7 @@ async fn settle(
         let target = match place(&ctx.projects, &asked.url, &asked.parent, &asked.name).await? {
             Place::Known(id, _) => return Ok(id),
             // Un clonage concurrent l'a mis là : le nôtre, provisoire, est retiré.
-            Place::Cloned(target) => return adopt(ctx, &target).await,
+            Place::Cloned(target) => return adopt(ctx, &target, false).await,
             Place::Free(target) => target,
         };
         match move_dir(staging, &target, cfg!(windows)) {
@@ -361,20 +362,32 @@ async fn settle(
             }
         }
     };
-    adopt(ctx, &target).await
+    adopt(ctx, &target, true).await
 }
 
 /// Déclare le clone `target` : `inspect` hors de la barrière d'écriture, la transaction sous elle. Déjà
-/// déclaré entre-temps (clonage concurrent) : ce projet.
-async fn adopt(ctx: &OpCtx, target: &Path) -> Result<String, v1::Error> {
+/// déclaré entre-temps (clonage concurrent) : ce projet. `ours` : cloné par cette opération, donc approuvé
+/// dès sa déclaration (spec §5.2) ; relevé hors de la barrière, lui aussi.
+async fn adopt(ctx: &OpCtx, target: &Path, ours: bool) -> Result<String, v1::Error> {
     let not_added = |e: v1::Error| {
         let message = format!("cloned into {}, not added: {}", target.display(), e.message);
         err(&e.code, message)
     };
     let found = inspect(target, false).await.map_err(not_added)?;
+    let classified = if ours {
+        let c = scm::config::classify(target).await;
+        c.inspect_err(|e| tracing::warn!(code = %e.code, "clone not approved: {}", e.message))
+            .ok()
+    } else {
+        None
+    };
     let written = {
         let _gate = ctx.writes.enter().await.map_err(not_added)?;
-        declare(&ctx.projects, &found, "cloned").map_err(not_added)?
+        let written = declare(&ctx.projects, &found, "cloned").map_err(not_added)?;
+        if let (Some(checkout_id), Some(c)) = (&written.1, &classified) {
+            scm::approve_created(&ctx.projects, checkout_id, c);
+        }
+        written
     };
     Ok(announce(&ctx.projects, written).await.id)
 }

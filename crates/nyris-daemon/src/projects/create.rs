@@ -25,6 +25,7 @@ use super::trust::Setup;
 use super::{GitFacts, Projects, err, lock, path_key};
 use super::{default_tabs, shared_files};
 use crate::db::{CheckoutRow, Db, WorkspaceRow, now_ms};
+use crate::scm;
 use crate::terminals::home_dir;
 
 pub(crate) async fn preview(
@@ -423,7 +424,16 @@ async fn create_worktree(
 
     op.progress("Récupération de la base", None, "");
     if let Some(from) = &origin.from {
-        if let Err(message) = op.or_cancelled(bases::fetch_base(repo, from)).await? {
+        // Configuration exécutable de l'emplacement neutralisée tant qu'il n'est pas approuvé.
+        let location = scm::read_location(&ctx.projects, repo.to_path_buf(), checkout.id.clone());
+        let fetched = match op.or_cancelled(location).await? {
+            Ok(r) => {
+                op.or_cancelled(bases::fetch_base(repo, from, &r.neutral))
+                    .await?
+            }
+            Err(e) => Err(e.message),
+        };
+        if let Err(message) = fetched {
             tracing::warn!(base = %from.name, "base non récupérée : {message}");
             warnings.push("base_fetch_failed".into());
         }
