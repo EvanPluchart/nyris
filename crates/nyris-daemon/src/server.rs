@@ -1903,6 +1903,9 @@ mod tests {
         let v2 = r#"{"v":2,"tabs":[{"id":"t-1","tree":{"terminal":"a"}}],"active":"t-1"}"#;
         let bare = r#"{"terminal":"a"}"#;
         let (mut new_seen, mut old_seen) = (Vec::new(), Vec::new());
+        // Une réponse d'abord : `serve` est abonné aux événements avant de lire une requête, l'absence
+        // vérifiée plus bas n'est donc pas due à un abonnement tardif.
+        layout_set(&mut old, 0, set("floating", bare, None), &mut old_seen).await;
         let v = match layout_set(&mut new, 1, set("main", v2, None), &mut new_seen).await {
             response::Result::Layout(l) => l.version,
             other => panic!("écriture attendue : {other:?}"),
@@ -1967,6 +1970,8 @@ mod tests {
         let (mut ws, _, _ws_phase) =
             accepted(&state, &[nyris_protocol::CAP_LAYOUT_WORKSPACE]).await;
         let (mut tabs_seen, mut ws_seen) = (Vec::new(), Vec::new());
+        // Abonné avant l'écriture (voir `level_one_client_cannot_overwrite_tabs`).
+        layout_set(&mut ws, 0, set("floating", "{}", None), &mut ws_seen).await;
         let doc = r#"{"windows":[]}"#;
         match layout_set(&mut tabs, 1, set("ui.windows", doc, None), &mut tabs_seen).await {
             response::Result::Layout(l) => assert_eq!(l.name, "ui.windows"),
