@@ -939,7 +939,7 @@ pub(crate) fn open_tab_window(
 
 /// Onglet `tab` de `space` lâché hors de sa fenêtre `from` (bornes `bounds`, écran `display`), au
 /// point `at` (espace de `Window::bounds()`) : `tear_target` décide. Une fenêtre du même espace :
-/// **une** écriture (sa clé, retirée pour la complète), puis elle passe devant et le montre ; une
+/// **une** écriture (sa clé, retirée pour la complète), qui l'y montre, puis elle passe devant ; une
 /// fenêtre d'onglets neuve, ramenée sur l'écran de la source ; dans la marge ou sur des fenêtres
 /// qui se recouvrent, rien. Aucun terminal ne bouge. Lecture seule : le toast, rien d'autre.
 pub(crate) fn tear_off(
@@ -965,17 +965,26 @@ pub(crate) fn tear_off(
     let Some(mut source) = source.into_iter().next() else {
         return;
     };
-    // Bornes réelles : l'enregistrement d'une fenêtre agrandie garde ses bornes normales.
+    // Bornes et écran réels : l'enregistrement d'une fenêtre agrandie garde ses bornes normales,
+    // celui d'une fenêtre restaurée sur un autre écran, l'ancien.
     source.bounds = bounds;
+    if let Some(screen) = displays(cx).into_iter().find(|d| Some(d.id) == display) {
+        source.display = screen.uuid;
+    }
     match tear_target(at, &source, &others, space, positions_supported(cx)) {
         TearTarget::Window(to) => {
             let Some(doc) = space_doc(space, cx) else {
                 return;
             };
             let full = others.iter().any(|g| g.id == to && g.kind == WinKind::Full);
-            let to = (!full).then_some(to.as_str());
-            if doc.update(cx, |d, cx| d.set_window(tab, to, cx)) {
-                reveal(space, Some(tab), cx);
+            let key = (!full).then_some(to.as_str());
+            // La clé seule le montre là-bas (préférence de la fenêtre d'onglets, ou l'actif de la
+            // complète) : pas de `reveal`, dont l'activation retenue ferait une seconde écriture.
+            let handle = link.read(cx).windows.open.get(&to).map(|o| o.handle);
+            if doc.update(cx, |d, cx| d.set_window(tab, key, cx))
+                && let Some(handle) = handle
+            {
+                activate(handle, cx);
             }
         }
         TearTarget::NewWindow(at) => open_tab_window(space, tab, at, display, cx).detach(),
@@ -3443,7 +3452,9 @@ pub(crate) mod tests {
         assert_eq!(t.2.read_with(cx, |s, _| s.kind), WinKind::Tabs);
         assert_eq!(in_scope(cx, &t), ["t-l2"]);
         assert_eq!(in_scope(cx, a), ["t-l1", "t-l3"]);
-        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY + WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
         settled(cx, &link);
         let now = tear_counts(&fake);
         assert_eq!(now[0], before[0] + 1, "une écriture de lab");
@@ -3452,7 +3463,7 @@ pub(crate) mod tests {
         assert!(!dragging(cx));
     }
 
-    /// B lâché sur une fenêtre d'onglets de `lab` : il y passe (une écriture), elle passe devant ;
+    /// C lâché sur une fenêtre d'onglets de `lab` : il y passe (une écriture), elle passe devant ;
     /// aucune fenêtre neuve.
     #[gpui::test]
     fn tear_off_onto_same_space_tab_window_moves_there(cx: &mut TestAppContext) {
@@ -3471,6 +3482,9 @@ pub(crate) mod tests {
         until(cx, "C montré", |cx| {
             shown_tab(cx, t).as_deref() == Some("t-l3")
         });
+        cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY + WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
         settled(cx, &link);
         assert_eq!(in_scope(cx, a), ["t-l1"]);
         assert_eq!(wins(cx, &link).len(), 2, "aucune fenêtre neuve");
