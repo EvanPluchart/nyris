@@ -662,13 +662,11 @@ fn tab(
     };
     let (menu_id, middle_id) = (t.id.clone(), t.id.clone());
     let pinned = t.pinned;
-    // Onglet pressé : origine de son glisser ; son rang place le trait de dépôt des autres.
-    let press = area.drag.press.as_ref();
-    let dragged = DraggedTab {
-        tab: t.id.clone(),
-        origin: press.map_or_else(Default::default, |p| p.2),
-    };
-    let from = press.map(|p| p.1);
+    // Dernier appui : origine du glisser, et son rang place le trait de dépôt des autres. Lu au
+    // glisser, pas au rendu : il peut partir avant l'image qui suit l'appui.
+    let pressed = area.drag.pressed.clone();
+    let dragged = DraggedTab { tab: t.id.clone() };
+    let line = pressed.clone();
     let title: SharedString = t.title.clone().into();
     let (press_id, hover_tab, hover_pane) = (t.id.clone(), t.id.clone(), t.id.clone());
     Tab::new()
@@ -716,23 +714,24 @@ fn tab(
                 area.press_tab(press_id.clone(), ix, e.position, cx);
             }
         }))
-        .on_drag(dragged, move |dragged, _, _, cx| {
-            let (title, origin) = (title.clone(), dragged.origin);
-            cx.new(|_| Preview { title, origin })
+        .on_drag(dragged, move |_, _, _, cx| {
+            let (title, pressed) = (title.clone(), pressed.clone());
+            cx.new(|_| Preview { title, pressed })
         })
-        .drag_over::<DraggedTab>(move |style, dragged, window, _| {
-            if !started(dragged.origin, window.mouse_position()) {
+        .drag_over::<DraggedTab>(move |style, _, window, _| {
+            let (from, origin) = line.get();
+            if !started(origin, window.mouse_position()) {
                 return style;
             }
             // Trait de dépôt ambre, du côté où l'onglet glissé se placera.
-            if from.is_some_and(|from| from < ix) {
+            if from < ix {
                 style.border_r_2().border_color(ring)
             } else {
                 style.border_l_2().border_color(ring)
             }
         })
         .on_drop(cx.listener(move |area, dragged: &DraggedTab, window, cx| {
-            if started(dragged.origin, window.mouse_position()) {
+            if started(area.press_origin(), window.mouse_position()) {
                 area.move_tab_to(&dragged.tab, ix, cx);
             }
         }))
@@ -742,7 +741,7 @@ fn tab(
             cx.listener(move |area, e: &DragMoveEvent<DraggedTab>, window, cx| {
                 let d = e.drag(cx);
                 let over = d.tab != hover_tab
-                    && started(d.origin, e.event.position)
+                    && started(area.press_origin(), e.event.position)
                     && e.bounds.contains(&e.event.position);
                 area.hover_tab(&hover_tab, over, window, cx);
             }),

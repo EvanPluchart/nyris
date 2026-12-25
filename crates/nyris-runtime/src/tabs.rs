@@ -405,18 +405,21 @@ impl Doc {
         Some(node)
     }
 
+    /// `from` et `into` tiennent ensemble en `MAX_PANES` feuilles (un onglet absent : aucune).
+    pub fn can_merge(&self, from: &str, into: &str) -> bool {
+        let leaves = |t: &str| self.tab(t).map_or(0, |t| t.tree.leaf_ids().len());
+        leaves(from) + leaves(into) <= MAX_PANES
+    }
+
     /// Onglet `from` fondu dans `into` : son arbre, tel quel, à côté de la feuille `target` ; sa
     /// feuille active devient celle de `into`, qui devient l'actif ; `from` purgé de `mru`, `zoomed`
     /// de `into` effacé. Faux (rien ne change) si `from == into`, si l'un manque, si `target` n'est
     /// pas dans `into` ou si le total dépasse `MAX_PANES`.
     pub fn merge_tab(&mut self, from: &str, into: &str, target: &str, side: Side) -> bool {
-        let (Some(source), Some(dest)) = (self.tab(from), self.tab(into)) else {
+        let Some(dest) = self.tab(into) else {
             return false;
         };
-        if from == into
-            || !dest.tree.leaf_ids().contains(&target)
-            || source.tree.leaf_ids().len() + dest.tree.leaf_ids().len() > MAX_PANES
-        {
+        if from == into || !dest.tree.leaf_ids().contains(&target) || !self.can_merge(from, into) {
             return false;
         }
         let Some(source) = self.remove_tab(from) else {

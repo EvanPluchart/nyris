@@ -5,6 +5,8 @@
 //! ici : gpui-base ne les exporte pas. Départ à 12 px d'Orca (MIT, commit `aa011193`,
 //! `useTabDragSplit.ts:33`). Valeurs seulement, code écrit pour Nyris.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
@@ -14,10 +16,8 @@ use gpui::{
 use gpui_kit::base::Placement;
 use gpui_kit::base::dock::DropPlaceholderBounds;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::notification::Notification;
-use nyris_runtime::tabs::{MAX_PANES, Side};
+use nyris_runtime::tabs::Side;
 
-use crate::menus::show_toast;
 use crate::tab_area::TabArea;
 
 /// Distance avant qu'un glisser compte : en deçà, un relâché vaut un clic (gpui démarre à 2 px).
@@ -25,12 +25,11 @@ pub(crate) const DRAG_START: Pixels = px(12.);
 /// Survol d'un onglet pendant un glisser avant qu'il soit montré.
 pub(crate) const HOVER_ACTIVATE: Duration = Duration::from_millis(600);
 
-/// Onglet glissé (barre) : la charge du glisser d'onglet, réordonner comme scinder.
+/// Onglet glissé (barre) : la charge du glisser d'onglet, réordonner comme scinder. Sans origine :
+/// gpui la figerait au rendu, avant l'appui ; `TabArea::press_origin` la donne.
 #[derive(Clone)]
 pub(crate) struct DraggedTab {
     pub tab: String,
-    /// Où le bouton a été pressé.
-    pub origin: Point<Pixels>,
 }
 
 /// Panneau glissé (en-tête) ; posé par Task 3.
@@ -51,11 +50,12 @@ pub(crate) struct DropHint {
 /// État de glisser d'une `TabArea`, hors de l'aperçu de dépôt.
 #[derive(Default)]
 pub(crate) struct DragState {
-    /// Onglet pressé (bouton gauche), son rang et où : l'origine de son glisser. gpui fige la charge du
-    /// glisser au rendu ; l'appui en demande un autre (`press_tab`), qui la porte.
-    // ponytail: un déplacement de plus de 2 px traité avant l'image suivante garderait l'origine
-    // d'un appui précédent ; poser la charge au départ du glisser si gpui l'expose un jour.
-    pub(crate) press: Option<(String, usize, Point<Pixels>)>,
+    /// Onglet pressé (bouton gauche), jusqu'au relâché.
+    pub(crate) press: Option<String>,
+    /// Rang et point du dernier appui sur un onglet, partagés avec ce que le rendu a construit
+    /// (aperçu, trait de dépôt) : gpui fige la charge du glisser au rendu, et un glisser peut partir
+    /// avant l'image qui suit l'appui. Toute mesure de `DRAG_START` part de ce point.
+    pub(crate) pressed: Rc<Cell<(usize, Point<Pixels>)>>,
     /// Bornes de la feuille visée par `TabArea::drop` : taille de l'aperçu, dépôt sur elle.
     pub(crate) target: Bounds<Pixels>,
     /// Onglet survolé pendant un glisser, et sa minuterie (`HOVER_ACTIVATE`) ; la lâcher l'annule.
@@ -145,9 +145,15 @@ impl TabArea {
         at: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.drag.press = Some((tab, ix, at));
-        // Rendu à nouveau : la charge du glisser porte cette origine.
+        self.drag.press = Some(tab);
+        self.drag.pressed.set((ix, at));
+        // Rendu à nouveau : la charge du glisser porte aussi cette origine.
         cx.notify();
+    }
+
+    /// Point du dernier appui sur un onglet de cette zone.
+    pub(crate) fn press_origin(&self) -> Point<Pixels> {
+        self.drag.pressed.get().1
     }
 
     /// Onglet `dragged` glissé à `position` : aperçu au bord de la feuille `leaf` (bornes
@@ -168,7 +174,7 @@ impl TabArea {
                 .doc
                 .as_ref()
                 .is_none_or(|d| d.tab(&dragged.tab).is_none());
-        let side = (!skip && bounds.contains(&position) && started(dragged.origin, position))
+        let side = (!skip && bounds.contains(&position) && started(self.press_origin(), position))
             .then(|| drop_zone(bounds, position))
             .flatten();
         match side {
@@ -193,7 +199,7 @@ impl TabArea {
 
     /// Onglet `dragged` lâché sur la feuille `leaf` : avec un aperçu sur elle, l'onglet est fondu à
     /// son côté dans l'onglet montré, **une** écriture, et son panneau actif prend le focus.
-    /// Refusé (lecture seule, plus de `MAX_PANES` feuilles) : le toast, rien d'autre.
+    /// Refusé (lecture seule, plus de 64 feuilles) : le toast, rien d'autre (`SpaceDoc::merge_tab`).
     pub(crate) fn drop_on_leaf(
         &mut self,
         leaf: &str,
@@ -202,31 +208,21 @@ impl TabArea {
         cx: &mut Context<Self>,
     ) {
         let hint = self.drop.take().filter(|h| h.leaf == leaf);
-        self.drag = DragState::default();
+        // Champ à champ : `pressed` reste partagé avec le dernier rendu.
+        self.drag.press = None;
+        self.drag.hover = None;
         cx.notify();
         let Some(hint) = hint else {
             return;
         };
-        if !started(dragged.origin, window.mouse_position()) {
+        if !started(self.press_origin(), window.mouse_position()) {
             return;
         }
-        let doc = self.doc.read(cx);
-        let (Some(d), Some(into)) = (doc.doc.as_ref(), doc.shown().map(|t| t.id.clone())) else {
+        let Some(into) = self.doc.read(cx).shown().map(|t| t.id.clone()) else {
             return;
         };
-        let leaves = |t: &str| d.tab(t).map_or(0, |t| t.tree.leaf_ids().len());
-        if doc.read_only().is_none() && leaves(&dragged.tab) + leaves(&into) > MAX_PANES {
-            struct TooManyPanes;
-            show_toast(
-                Notification::warning("64 panneaux au plus").id::<TooManyPanes>(),
-                cx,
-            );
-            return;
-        }
         let merged = self.doc.update(cx, |doc, cx| {
-            doc.update(cx, |d| {
-                d.merge_tab(&dragged.tab, &into, &hint.leaf, hint.side)
-            })
+            doc.merge_tab(&dragged.tab, &into, &hint.leaf, hint.side, cx)
         });
         if merged {
             self.sync(window, cx);
@@ -277,9 +273,9 @@ impl TabArea {
     ) {
         let press = self.drag.press.take();
         self.drag.hover = None;
-        if let Some((tab, _, origin)) = press
+        if let Some(tab) = press
             && cx.has_active_drag()
-            && !started(origin, position)
+            && !started(self.press_origin(), position)
         {
             cx.stop_active_drag(window);
             self.drop = None;
@@ -296,12 +292,13 @@ impl TabArea {
 /// Aperçu d'un onglet glissé, sous la souris : vide jusqu'à `DRAG_START`.
 pub(crate) struct Preview {
     pub(crate) title: SharedString,
-    pub(crate) origin: Point<Pixels>,
+    /// `DragState::pressed` de sa zone.
+    pub(crate) pressed: Rc<Cell<(usize, Point<Pixels>)>>,
 }
 
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !started(self.origin, window.mouse_position()) {
+        if !started(self.pressed.get().1, window.mouse_position()) {
             return div();
         }
         div()

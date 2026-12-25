@@ -6585,10 +6585,7 @@ mod drag_tests {
         // Onglet d'un autre document (flottant sous la barre principale) : aucun aperçu.
         let pane = bounds(&mut f, "terminal-a");
         f.area.update(f.cx, |a, cx| {
-            let stranger = crate::tab_drag::DraggedTab {
-                tab: "Z".into(),
-                origin: pane.origin,
-            };
+            let stranger = crate::tab_drag::DraggedTab { tab: "Z".into() };
             a.drag_over_leaf("a", pane, edge, &stranger, cx);
             assert_eq!(a.drop, None, "onglet étranger");
         });
@@ -6614,6 +6611,80 @@ mod drag_tests {
         assert_eq!(doc.active.as_deref(), Some("B"), "un clic");
         assert_eq!(doc.tabs.len(), 3, "aucune fusion");
         assert_eq!(doc.tab("A").unwrap().tree.leaf_ids(), ["a"]);
+    }
+
+    /// B pressé près de son bord droit puis glissé de 8 px dans C avant l'image suivante (la
+    /// charge du glisser n'a pas encore l'appui), tenu 600 ms : sous `DRAG_START` depuis l'appui
+    /// réel, C n'est pas montré ; relâché, un clic sur B.
+    #[gpui::test]
+    fn hover_before_12px_does_nothing(cx: &mut TestAppContext) {
+        use gpui::{InputEvent as _, MouseDownEvent, MouseMoveEvent};
+        let mut f = setup(cx, DOC, &["a", "b", "c"]);
+        let b = bounds(&mut f, "tab-1");
+        let from = point(b.right() - px(3.), b.center().y);
+        let to = point(from.x + px(8.), from.y);
+        assert!(bounds(&mut f, "tab-2").contains(&to), "dans C");
+        f.cx.update(|window, cx| {
+            let down = MouseDownEvent {
+                button: MouseButton::Left,
+                position: from,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            let moved = MouseMoveEvent {
+                position: to,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            };
+            window.dispatch_event(down.to_platform_input(), cx);
+            window.dispatch_event(moved.clone().to_platform_input(), cx);
+            window.dispatch_event(moved.to_platform_input(), cx);
+        });
+        assert!(dragging(&mut f), "gpui glisse dès 2 px");
+        f.cx.executor().advance_clock(HOVER_ACTIVATE);
+        f.frame();
+        assert_eq!(f.doc().active.as_deref(), Some("A"), "C pas montré");
+        release(&mut f, to);
+        assert_eq!(f.doc().active.as_deref(), Some("B"), "un clic sur B");
+    }
+
+    /// A{33 panneaux} (actif), B{32} : glisser B sur un bord de A dépasserait 64 panneaux ; un
+    /// toast, rien d'écrit.
+    #[gpui::test]
+    fn merge_over_64_panes_refused(cx: &mut TestAppContext) {
+        let ids = |p: &str, n: usize| (0..n).map(|i| format!("{p}{i}")).collect::<Vec<_>>();
+        let tree = |ids: &[String]| {
+            let panes: Vec<String> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| format!(r#"{{"terminal":"{id}","active":{}}}"#, i == 0))
+                .collect();
+            format!(r#"{{"split":"h","children":[{}]}}"#, panes.join(","))
+        };
+        let (a, b) = (ids("a", 33), ids("b", 32));
+        let doc = format!(
+            r#"{{"v":2,"tabs":[{{"id":"A","tree":{}}},{{"id":"B","tree":{}}}],"active":"A","mru":["A","B"]}}"#,
+            tree(&a),
+            tree(&b)
+        );
+        let terminals: Vec<&'static str> = a
+            .into_iter()
+            .chain(b)
+            .map(|id| &*Box::leak(id.into_boxed_str()))
+            .collect();
+        let mut f = setup(cx, Box::leak(doc.into_boxed_str()), terminals.leak());
+        assert_eq!(f.doc().tab("A").unwrap().tree.leaf_ids().len(), 33);
+        f.cx.update(|window, cx| window.clear_notifications(cx));
+        f.frame();
+        let edge = right_edge(&mut f, "terminal-a0");
+        drag_to(&mut f, "tab-1", edge);
+        assert!(hint(&mut f).is_some(), "aperçu montré");
+        release(&mut f, edge);
+        settle(&mut f);
+        f.cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1, "toast"));
+        assert!(sets(&f).is_empty(), "rien d'écrit");
+        assert_eq!(f.doc().tabs.len(), 2);
     }
 
     /// Document d'une version plus récente : glisser un onglet sur un bord montre le toast, rien

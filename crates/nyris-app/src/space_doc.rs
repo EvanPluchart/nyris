@@ -874,12 +874,11 @@ impl SpaceDoc {
             (Placement::Split { tab, .. }, Some(doc)) => doc
                 .tab(tab)
                 .is_some_and(|t| !t.can_split())
-                .then_some("64 panneaux au plus"),
+                .then_some(PANES_FULL),
             _ => None,
         };
         if let Some(full) = full {
-            struct Full;
-            show_toast(Notification::warning(full).id::<Full>(), cx);
+            full_toast(full, cx);
             return;
         }
         let cwd = cwd
@@ -1014,6 +1013,26 @@ impl SpaceDoc {
         if emptied && self.creating == 0 {
             cx.emit(DocEvent::Emptied);
         }
+    }
+
+    /// Onglet `from` fondu à côté de la feuille `target` de `into` (`Doc::merge_tab`) : une écriture.
+    /// Refusé : lecture seule (son toast), plus de `MAX_PANES` feuilles (« 64 panneaux au plus »).
+    pub(crate) fn merge_tab(
+        &mut self,
+        from: &str,
+        into: &str,
+        target: &str,
+        side: tabs::Side,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.refused(cx) {
+            return false;
+        }
+        if self.doc.as_ref().is_some_and(|d| !d.can_merge(from, into)) {
+            full_toast(PANES_FULL, cx);
+            return false;
+        }
+        self.update(cx, |d| d.merge_tab(from, into, target, side))
     }
 
     /// Onglet `tab` déplacé à la place `to`, dans sa partition (épinglés ou non) ; écrit s'il a bougé.
@@ -1666,6 +1685,15 @@ fn settle(written: &Written, json: &str, ok: bool) {
     } else {
         written.remove(at);
     }
+}
+
+/// Texte du refus d'un 65e panneau dans un onglet.
+const PANES_FULL: &str = "64 panneaux au plus";
+
+/// Toast d'un onglet ou d'une barre pleins (`PANES_FULL`, 200 onglets) : un seul à la fois.
+fn full_toast(text: &'static str, cx: &mut App) {
+    struct Full;
+    show_toast(Notification::warning(text).id::<Full>(), cx);
 }
 
 pub(crate) fn exited_zero(t: &v1::TerminalInfo) -> bool {
