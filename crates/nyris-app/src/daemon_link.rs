@@ -1,0 +1,993 @@
+//! Liaison unique de l'app au démon (`Link`, entité globale sans fenêtre) : connexion, reconnexion,
+//! état du démon, projets et documents des espaces (`SpaceDoc`), toast « Démon trop ancien » et
+//! « Redémarrer le démon ». Les vues (coquille, espaces de travail) s'y abonnent (`LinkEvent`).
+//!
+//! (Nom distinct de `terminal::link`, le flux d'un terminal.)
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FutureExt as _, Global,
+    InteractiveElement as _, SharedString, Subscription, Task, WeakEntity,
+};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::notification::Notification;
+use nyris_protocol::v1;
+use nyris_runtime::Paths;
+use nyris_runtime::client::{ClientError, ClosedReason, Connection};
+use nyris_runtime::layout;
+use tokio::sync::broadcast;
+use tokio::time::timeout;
+
+use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive};
+use crate::gpui_tokio::Tokio;
+use crate::menus::show_toast;
+use crate::sidebar::model::{self, ProjectsModel};
+use crate::space_doc::SpaceDoc;
+
+/// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire. Aussi l'attente des
+/// projets à la connexion.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Reconnexion automatique : premier essai après 500 ms, délai doublé jusqu'à 10 s (valeurs du
+/// démon envers le pty-host).
+const RECONNECT_EVERY: Duration = Duration::from_millis(500);
+const RECONNECT_MAX: Duration = Duration::from_secs(10);
+/// Connexion restée ouverte ce temps : le délai repart de 500 ms. Un démon qui tombe juste après la
+/// poignée de main ne fait pas boucler les essais toutes les 500 ms.
+pub(crate) const RECONNECT_STABLE: Duration = Duration::from_secs(10);
+
+/// Délai avant le prochain essai de reconnexion, `prev` étant celui du précédent.
+pub(crate) fn next_delay(prev: Option<Duration>) -> Duration {
+    prev.map_or(RECONNECT_EVERY, |d| (d * 2).min(RECONNECT_MAX))
+}
+
+/// Ce que la boucle de la connexion relaie.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Pumped {
+    Event(v1::Event),
+    /// Événements perdus (abonné en retard) : état, terminaux et disposition relus.
+    Resync,
+}
+
+/// `None` : connexion fermée.
+pub(crate) async fn next_event(rx: &mut broadcast::Receiver<v1::Event>) -> Option<Pumped> {
+    Some(match rx.recv().await {
+        Ok(event) => Pumped::Event(event),
+        Err(broadcast::error::RecvError::Lagged(n)) => {
+            tracing::warn!("{n} événements du démon perdus : resynchronisation");
+            Pumped::Resync
+        }
+        Err(broadcast::error::RecvError::Closed) => return None,
+    })
+}
+
+/// Connexion au démon. L'app le lance au besoin ; les tests, jamais (`test_support` lance le sien,
+/// aucun démon détaché ne doit leur survivre).
+async fn open_connection(paths: &Paths) -> Result<Connection, ClientError> {
+    #[cfg(not(test))]
+    return nyris_runtime::client::ensure_daemon(paths, v1::ClientKind::Desktop).await;
+    #[cfg(test)]
+    return nyris_runtime::client::connect(paths, v1::ClientKind::Desktop).await;
+}
+
+/// La disposition `name` existe chez ce démon : `main` toujours, le flottant avec les dispositions
+/// nommées, celle d'un espace avec les projets. Un ancien démon lirait et écrirait `main` à la place
+/// des autres.
+fn serves(conn: &Connection, name: &str) -> bool {
+    if name == layout::MAIN {
+        true
+    } else if name == layout::FLOATING {
+        conn.supports(nyris_protocol::CAP_LAYOUT_NAMED)
+    } else {
+        model::supported(conn)
+    }
+}
+
+/// Toast « Démon trop ancien », avec « Redémarrer le démon » : à chaque connexion à un démon sans
+/// `layout.tabs.v1`, et à chaque geste qu'il fait refuser. Un seul à la fois (même identifiant).
+pub(crate) fn old_daemon_toast(cx: &mut App) {
+    struct OldDaemon;
+    let text = crate::space_doc::ReadOnly::OldDaemon.text();
+    let toast = Notification::warning(text)
+        .id::<OldDaemon>()
+        .action(|_, _, cx| {
+            let note = cx.entity().downgrade();
+            Button::new("restart-daemon")
+                .label("Redémarrer le démon")
+                .debug_selector(|| "restart-daemon".into())
+                .on_click(move |_, window, cx| {
+                    if let Some(link) = Link::global(cx) {
+                        link.update(cx, |l, cx| l.restart_daemon(cx));
+                    }
+                    note.update(cx, |n, cx| n.dismiss(window, cx)).ok();
+                })
+        });
+    show_toast(toast, cx);
+}
+
+/// `Link` de l'app.
+pub(crate) struct LinkHandle(Entity<Link>);
+
+impl Global for LinkHandle {}
+
+/// Ce que la liaison annonce aux vues.
+pub(crate) enum LinkEvent {
+    /// Connexion faite, projets relus (ou leur délai passé) : la coquille branche l'espace à montrer
+    /// (`Link::offered`), puis les autres documents se connectent. `focus` : son panneau actif prend
+    /// le focus (lancement, « Réessayer »).
+    Connected {
+        focus: bool,
+    },
+    Disconnected,
+    /// Événement du démon, déjà passé aux documents et aux projets : la part des vues.
+    Event(v1::Event),
+}
+
+impl EventEmitter<LinkEvent> for Link {}
+
+pub(crate) struct Link {
+    paths: Paths,
+    pub(crate) daemon: DaemonState,
+    conn: Option<Arc<Connection>>,
+    /// Connexion en cours, gardée jusqu'à sa fermeture ; la remplacer annule la précédente.
+    connecting: Task<()>,
+    /// Prochain essai de reconnexion (minuteur) ; le remplacer l'annule.
+    reconnect: Task<()>,
+    /// Connexion perdue sans arrêt annoncé : chaque essai en échec en programme un autre.
+    reconnecting: bool,
+    /// Délai du dernier essai programmé ; `None` après 10 s de connexion ou « Réessayer ».
+    pub(crate) delay: Option<Duration>,
+    /// Remet `delay` à zéro après 10 s de connexion ; annulé à la fermeture.
+    stable: Task<()>,
+    /// « Redémarrer le démon » : l'arrêt annoncé qui suit est suivi d'une reconnexion.
+    restarting: bool,
+    pub(crate) projects: Entity<ProjectsModel>,
+    /// Documents des espaces, par disposition, gardés une fois créés.
+    docs: HashMap<SharedString, Entity<SpaceDoc>>,
+    /// Chargements lancés hors de la boucle (document demandé, connecté), attendus avant l'événement
+    /// suivant.
+    pending: Vec<Task<()>>,
+    /// Espace que rend le démon à la connexion ; `Err` : projets pas relus à temps.
+    pub(crate) offered: Result<Option<String>, ()>,
+    _quit: Subscription,
+}
+
+impl Link {
+    /// La liaison de l'app, créée au premier appel.
+    pub(crate) fn install(paths: Paths, cx: &mut App) -> Entity<Link> {
+        if let Some(link) = cx.try_global::<LinkHandle>() {
+            return link.0.clone();
+        }
+        let link = cx.new(|cx| {
+            let projects = cx.new(|_| ProjectsModel::new());
+            model::set_current(&projects, cx);
+            Link {
+                paths,
+                daemon: DaemonState::Connecting,
+                conn: None,
+                connecting: Task::ready(()),
+                reconnect: Task::ready(()),
+                reconnecting: false,
+                delay: None,
+                stable: Task::ready(()),
+                restarting: false,
+                projects,
+                docs: HashMap::new(),
+                pending: Vec::new(),
+                offered: Ok(None),
+                // Sortie de l'app : les écritures retenues partent, attendues dans le délai de gpui.
+                _quit: cx.on_app_quit(Self::flush_all),
+            }
+        });
+        cx.set_global(LinkHandle(link.clone()));
+        link
+    }
+
+    /// La liaison de l'app ; `None` avant `install` (tests sans coquille).
+    pub(crate) fn global(cx: &App) -> Option<Entity<Link>> {
+        cx.try_global::<LinkHandle>().map(|link| link.0.clone())
+    }
+
+    pub(crate) fn connection(&self) -> Option<Arc<Connection>> {
+        self.conn.clone()
+    }
+
+    /// Connexion posée sans rien charger (tests : faux démon).
+    #[cfg(test)]
+    pub(crate) fn set_connection(&mut self, conn: Arc<Connection>) {
+        self.conn = Some(conn);
+    }
+
+    /// Hors ligne sans rien fermer (tests).
+    #[cfg(test)]
+    pub(crate) fn drop_connection(&mut self) {
+        self.conn = None;
+    }
+
+    /// Document `name` à montrer (créé dans `dir`, puis gardé ; réaffiché s'il était caché) ;
+    /// connecté : relu (connecté d'abord s'il ne l'est pas encore), `focus` à son panneau actif une
+    /// fois chargé.
+    pub(crate) fn doc(
+        &mut self,
+        name: &str,
+        dir: &str,
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<SpaceDoc> {
+        let doc = self
+            .docs
+            .entry(SharedString::from(name.to_owned()))
+            .or_insert_with(|| {
+                cx.new(|_| {
+                    SpaceDoc::new(name.to_owned().into(), dir.to_owned()).launch_focus(focus)
+                })
+            })
+            .clone();
+        doc.update(cx, |doc, _| doc.unhide(focus));
+        if let Some(conn) = self.conn.clone() {
+            self.attach(&doc, &conn, focus, cx);
+        }
+        doc
+    }
+
+    /// `doc` sur `conn` : relu s'il y est déjà, connecté sinon ; disposition inconnue de ce démon :
+    /// déconnecté. Le chargement est attendu avant l'événement suivant.
+    fn attach(
+        &mut self,
+        doc: &Entity<SpaceDoc>,
+        conn: &Arc<Connection>,
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (served, same) = {
+            let doc = doc.read(cx);
+            let same = doc.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn));
+            (serves(conn, &doc.name), same)
+        };
+        if !served {
+            doc.update(cx, |d, cx| d.disconnected(cx));
+            return;
+        }
+        let load = doc.update(cx, |d, cx| {
+            if same {
+                d.load(None, focus, cx)
+            } else {
+                d.connected(conn.clone(), focus, cx)
+            }
+        });
+        self.pending.push(load);
+    }
+
+    /// Sortie de l'app : écritures retenues de tous les documents, envoyées et attendues.
+    pub(crate) fn flush_all(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        let flushes: Vec<_> = self
+            .docs
+            .values()
+            .filter_map(|doc| doc.update(cx, |doc, cx| doc.flush(cx)))
+            .collect();
+        async move {
+            for flush in flushes {
+                flush.await.ok();
+            }
+        }
+    }
+
+    /// « Réessayer » : essai tout de suite, délai remis à 500 ms.
+    pub(crate) fn retry(&mut self, cx: &mut Context<Self>) {
+        self.reconnect = Task::ready(());
+        self.delay = None;
+        self.connect(true, cx);
+    }
+
+    /// « Redémarrer le démon » : arrêt demandé sur une connexion à part (`shutdown` la consomme) ; la
+    /// connexion de l'app, fermée par l'arrêt, se refait (le démon relancé par `ensure_daemon`).
+    pub(crate) fn restart_daemon(&mut self, cx: &mut Context<Self>) {
+        self.restarting = true;
+        let paths = self.paths.clone();
+        let stop = Tokio::spawn(cx, async move {
+            let conn = nyris_runtime::client::connect(&paths, v1::ClientKind::Desktop).await?;
+            conn.shutdown().await
+        });
+        cx.spawn(async move |this, cx| {
+            let error = match stop.await {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            tracing::error!("démon non arrêté : {error}");
+            this.update(cx, |link, _| link.restarting = false).ok();
+            cx.update(|cx| show_toast(Notification::error(error).title("Démon non redémarré"), cx));
+        })
+        .detach();
+    }
+
+    /// Prochain essai dans un délai doublé à chaque échec (minuteur GPUI) ; `error` : la cause,
+    /// affichée.
+    fn schedule_reconnect(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        let delay = next_delay(self.delay);
+        self.delay = Some(delay);
+        self.daemon = DaemonState::Retrying { delay, error };
+        cx.notify();
+        self.reconnect = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |link, cx| link.connect(false, cx)).ok();
+        });
+    }
+
+    /// Essai en échec : un autre est programmé pendant une reconnexion ; au lancement, ou après un
+    /// arrêt annoncé, l'échec reste affiché avec « Réessayer ».
+    fn failed(&mut self, error: String, cx: &mut Context<Self>) {
+        if self.reconnecting {
+            self.schedule_reconnect(Some(error), cx);
+        } else {
+            self.daemon = DaemonState::Failed(error);
+            cx.notify();
+        }
+    }
+
+    /// Démarre le démon au besoin, lit son état, branche projets et documents, puis garde la
+    /// connexion jusqu'à sa fermeture en relayant les événements du démon. `focus` : le panneau actif
+    /// prend le focus une fois connecté (lancement, « Réessayer »), pas sur une reconnexion
+    /// automatique.
+    pub(crate) fn connect(&mut self, focus: bool, cx: &mut Context<Self>) {
+        self.daemon = DaemonState::Connecting;
+        cx.notify();
+        let paths = self.paths.clone();
+        let open = Tokio::spawn(cx, async move {
+            let conn = open_connection(&paths).await.map_err(|e| e.to_string())?;
+            // Abonné avant `status()` : aucun événement n'échappe (pty-host, disposition…).
+            let events = conn.events();
+            match timeout(REQUEST_TIMEOUT, conn.status()).await {
+                Ok(status) => status
+                    .map(|s| (s, Arc::new(conn), events))
+                    .map_err(|e| e.to_string()),
+                Err(_) => Err(format!(
+                    "le démon ne répond pas après {} s",
+                    REQUEST_TIMEOUT.as_secs()
+                )),
+            }
+        });
+        self.connecting = cx.spawn(async move |this, cx| {
+            let error = match open.await {
+                Ok(Ok((status, conn, events))) => {
+                    tracing::info!(pid = status.pid, "connecté au démon");
+                    this.update(cx, |link, cx| {
+                        link.reconnecting = false;
+                        link.daemon = DaemonState::Connected(status);
+                        link.stable = cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(RECONNECT_STABLE).await;
+                            this.update(cx, |link, _| link.delay = None).ok();
+                        });
+                        cx.notify();
+                    })
+                    .ok();
+                    run_connection(this, conn, events, focus, cx).await;
+                    return;
+                }
+                Ok(Err(e)) => {
+                    tracing::error!("connexion au démon : {e}");
+                    e
+                }
+                Err(e) => {
+                    tracing::error!("tâche de connexion : {e}");
+                    e.to_string()
+                }
+            };
+            this.update(cx, |link, cx| link.failed(error, cx)).ok();
+        });
+    }
+
+    /// Connexion faite : projets relus d'abord (5 s au plus), pour que la coquille sache quel espace
+    /// brancher (`LinkEvent::Connected`) ; puis les autres documents s'y rattachent. Démon sans
+    /// `layout.tabs.v1` : le toast « Démon trop ancien ». Rend les chargements, que la boucle attend.
+    pub(crate) fn connected(
+        &mut self,
+        conn: Arc<Connection>,
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<Task<()>> {
+        self.conn = Some(conn.clone());
+        self.restarting = false;
+        if !conn.supports(nyris_protocol::CAP_LAYOUT_TABS) {
+            old_daemon_toast(cx);
+        }
+        // Leur relecture continue au-delà du délai : seule l'attente s'arrête.
+        let projects = self
+            .projects
+            .update(cx, |m, cx| m.connected(conn.clone(), cx));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        cx.spawn(async move |_, _| {
+            let _ = tx.send(projects.await);
+        })
+        .detach();
+        let executor = cx.background_executor().clone();
+        vec![cx.spawn(async move |this, cx| {
+            // `Err` : projets pas relus à temps.
+            let offered = match rx.with_timeout(REQUEST_TIMEOUT, &executor).await {
+                Ok(offered) => Ok(offered.ok().flatten()),
+                Err(_) => {
+                    tracing::warn!("projets non relus après {} s", REQUEST_TIMEOUT.as_secs());
+                    Err(())
+                }
+            };
+            // Deux mises à jour : la coquille reçoit l'événement à la fin de la première, et a
+            // branché son espace avant la seconde.
+            let emitted = this.update(cx, |link, cx| {
+                link.offered = offered;
+                cx.emit(LinkEvent::Connected { focus });
+            });
+            if emitted.is_err() {
+                return;
+            }
+            let Ok(loads) = this.update(cx, |link, cx| {
+                let docs: Vec<_> = link.docs.values().cloned().collect();
+                for doc in docs {
+                    let on = doc
+                        .read(cx)
+                        .conn
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, &conn));
+                    if !on {
+                        link.attach(&doc, &conn, false, cx);
+                    }
+                }
+                std::mem::take(&mut link.pending)
+            }) else {
+                return;
+            };
+            for load in loads {
+                load.await;
+            }
+        })]
+    }
+
+    /// Un événement relayé, aux documents et aux projets, puis aux vues ; rend les chargements qu'il
+    /// lance, que la boucle attend.
+    fn pumped(
+        &mut self,
+        pumped: Pumped,
+        conn: &Arc<Connection>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Task<()>> {
+        let docs: Vec<_> = self.docs.values().cloned().collect();
+        match pumped {
+            Pumped::Event(v1::Event {
+                kind: Some(v1::event::Kind::PtyHostState(state)),
+            }) => {
+                if set_pty_host_alive(&mut self.daemon, state.alive) {
+                    cx.notify();
+                }
+                Vec::new()
+            }
+            Pumped::Event(event) => {
+                let mut loads: Vec<Task<()>> = docs
+                    .iter()
+                    .filter_map(|doc| doc.update(cx, |doc, cx| doc.on_event(&event, cx)))
+                    .collect();
+                loads.extend(self.projects.update(cx, |m, cx| m.on_event(&event, cx)));
+                cx.emit(LinkEvent::Event(event));
+                loads
+            }
+            Pumped::Resync => {
+                let mut loads: Vec<Task<()>> = docs
+                    .iter()
+                    .map(|doc| doc.update(cx, |doc, cx| doc.resync(cx)))
+                    .collect();
+                loads.push(self.projects.update(cx, |m, cx| m.resync(cx)));
+                let conn = conn.clone();
+                let status = Tokio::spawn(cx, async move { conn.status().await });
+                vec![cx.spawn(async move |this, cx| {
+                    match status.await {
+                        Ok(Ok(status)) => {
+                            this.update(cx, |link, cx| {
+                                link.daemon = DaemonState::Connected(status);
+                                cx.notify();
+                            })
+                            .ok();
+                        }
+                        Ok(Err(e)) => tracing::warn!("état du démon : {e}"),
+                        Err(e) => tracing::warn!("état du démon : {e}"),
+                    }
+                    for load in loads {
+                        load.await;
+                    }
+                })]
+            }
+        }
+    }
+
+    /// Connexion fermée : documents et projets hors ligne (écrans gardés) ; nouvel essai, sauf après
+    /// un arrêt annoncé (hors « Redémarrer le démon »).
+    fn closed(&mut self, reconnect: bool, error: Option<String>, cx: &mut Context<Self>) {
+        self.conn = None;
+        self.pending.clear();
+        for doc in self.docs.values() {
+            doc.update(cx, |doc, cx| doc.disconnected(cx));
+        }
+        self.projects.update(cx, |m, cx| m.disconnected(cx));
+        self.stable = Task::ready(());
+        let reconnect = reconnect || std::mem::take(&mut self.restarting);
+        self.reconnecting = reconnect;
+        if reconnect {
+            self.schedule_reconnect(error, cx);
+        } else {
+            self.daemon = DaemonState::Stopped;
+            cx.notify();
+        }
+        cx.emit(LinkEvent::Disconnected);
+    }
+}
+
+/// Branche projets et documents sur `conn`, puis relaie les événements jusqu'à la fermeture. Chaque
+/// chargement (ouverture, resynchronisation, disposition venue d'ailleurs, document demandé) finit
+/// avant que l'événement suivant ne s'applique ; ceux qui arrivent entre-temps attendent dans le
+/// canal.
+async fn run_connection(
+    this: WeakEntity<Link>,
+    conn: Arc<Connection>,
+    mut events: broadcast::Receiver<v1::Event>,
+    focus: bool,
+    cx: &mut AsyncApp,
+) {
+    // Une tâche Tokio relaie les événements jusqu'à la fermeture ; annuler cette tâche-ci
+    // l'abandonne. La connexion se ferme avec sa dernière référence (documents et vues, lâchés à la
+    // connexion suivante).
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let watched = conn.clone();
+    let watch = Tokio::spawn(cx, async move {
+        loop {
+            tokio::select! {
+                reason = watched.closed() => return reason,
+                pumped = next_event(&mut events) => match pumped {
+                    None => return watched.closed().await,
+                    Some(pumped) => {
+                        let _ = tx.send(pumped);
+                    }
+                },
+            }
+        }
+    });
+    let loads = this.update(cx, |link, cx| link.connected(conn.clone(), focus, cx));
+    for load in loads.unwrap_or_default() {
+        load.await;
+    }
+    // Fin du relais (l'émetteur part avec la tâche Tokio) : la connexion est fermée.
+    while let Some(pumped) = rx.recv().await {
+        let Ok(loads) = this.update(cx, |link, cx| {
+            let mut loads = std::mem::take(&mut link.pending);
+            loads.extend(link.pumped(pumped, &conn, cx));
+            loads
+        }) else {
+            return;
+        };
+        for load in loads {
+            load.await;
+        }
+    }
+    let (reconnect, error) = match watch.await {
+        Ok(reason) => {
+            tracing::info!("connexion au démon fermée ({reason:?})");
+            let reconnect = reconnects_after(&reason);
+            let error = match reason {
+                ClosedReason::Error(e) => Some(e),
+                _ => None,
+            };
+            (reconnect, error)
+        }
+        Err(e) => {
+            tracing::error!("tâche de surveillance de la connexion : {e}");
+            (true, Some(e.to_string()))
+        }
+    };
+    this.update(cx, |link, cx| link.closed(reconnect, error, cx))
+        .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use gpui::TestAppContext;
+    use gpui_kit::component::WindowExt as _;
+    use nyris_protocol::v1::request::Method;
+    use nyris_protocol::v1::response;
+    use nyris_runtime::layout;
+    use tokio::sync::broadcast;
+
+    use super::*;
+    use crate::gpui_tokio::Tokio;
+    use crate::space_doc::ReadOnly;
+
+    /// Attend `cond`, E/S réelles, sans avancer l'horloge.
+    fn until(
+        cx: &mut TestAppContext,
+        what: &str,
+        mut cond: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            cx.run_until_parked();
+            if cond(cx) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "jamais : {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn same(a: &Option<Arc<Connection>>, b: &Arc<Connection>) -> bool {
+        a.as_ref().is_some_and(|a| Arc::ptr_eq(a, b))
+    }
+
+    /// Faux démon qui annonce `capabilities` et répond `answer` ; son dossier, à garder.
+    fn fake(
+        cx: &mut TestAppContext,
+        capabilities: &[&str],
+        answer: impl Fn(Option<&Method>) -> response::Result + Send + 'static,
+    ) -> (Arc<Connection>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let conn =
+            cx.update(|cx| Tokio::handle(cx))
+                .block_on(crate::test_support::fake_daemon_answering(
+                    paths,
+                    capabilities,
+                    answer,
+                ));
+        (Arc::new(conn), dir)
+    }
+
+    fn layout_reply(name: &str, json: &str) -> response::Result {
+        response::Result::Layout(v1::Layout {
+            tree_json: json.into(),
+            version: 1,
+            name: name.into(),
+        })
+    }
+
+    /// Un abonné en retard (file du `broadcast` débordée) : resynchronisation, puis la suite.
+    #[tokio::test]
+    async fn lagged_becomes_resync() {
+        let (tx, mut rx) = broadcast::channel(1);
+        let event = |alive| v1::Event {
+            kind: Some(v1::event::Kind::PtyHostState(v1::PtyHostState { alive })),
+        };
+        tx.send(event(false)).unwrap();
+        tx.send(event(true)).unwrap();
+        assert_eq!(next_event(&mut rx).await, Some(Pumped::Resync));
+        assert_eq!(next_event(&mut rx).await, Some(Pumped::Event(event(true))));
+        drop(tx);
+        assert_eq!(next_event(&mut rx).await, None);
+    }
+
+    #[test]
+    fn reconnect_delay_doubles_to_ten_seconds() {
+        let mut delay = None;
+        let seen: Vec<u64> = (0..7)
+            .map(|_| {
+                let d = next_delay(delay);
+                delay = Some(d);
+                d.as_millis() as u64
+            })
+            .collect();
+        assert_eq!(seen, [500, 1000, 2000, 4000, 8000, 10_000, 10_000]);
+    }
+
+    /// Projets et documents passent par la même connexion ; un document demandé deux fois est la
+    /// même entité.
+    #[gpui::test]
+    fn one_connection_for_projects_and_docs(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::gpui_tokio::init);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let caps = [
+            nyris_protocol::CAP_PROJECT,
+            nyris_protocol::CAP_LAYOUT_NAMED,
+            nyris_protocol::CAP_LAYOUT_WORKSPACE,
+            nyris_protocol::CAP_LAYOUT_TABS,
+        ];
+        let (conn, dir) = fake(cx, &caps, move |method| {
+            let mut log = log.lock().unwrap();
+            match method {
+                Some(Method::ProjectList(_)) => {
+                    log.push("ProjectList".into());
+                    response::Result::ProjectSnapshot(Default::default())
+                }
+                Some(Method::LayoutGet(get)) if get.name == layout::SIDEBAR => {
+                    layout_reply(&get.name, r#"{"version":1}"#)
+                }
+                Some(Method::LayoutGet(get)) => {
+                    log.push(format!("LayoutGet:{}", get.name));
+                    layout_reply(&get.name, "")
+                }
+                Some(Method::TerminalList(_)) => response::Result::Terminals(Default::default()),
+                _ => response::Result::Error(v1::Error {
+                    code: "unknown_method".into(),
+                    message: String::new(),
+                }),
+            }
+        });
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let link = cx.update(|cx| Link::install(paths, cx));
+        let (a, b) = link.update(cx, |l, cx| {
+            (
+                l.doc(layout::MAIN, "", false, cx),
+                l.doc(layout::MAIN, "", false, cx),
+            )
+        });
+        assert_eq!(a.entity_id(), b.entity_id(), "même document");
+        link.update(cx, |l, cx| {
+            for load in l.connected(conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        until(cx, "projets et main relus", |_| {
+            let seen = seen.lock().unwrap();
+            seen.iter().any(|s| s == "ProjectList")
+                && seen
+                    .iter()
+                    .any(|s| s == &format!("LayoutGet:{}", layout::MAIN))
+        });
+        assert!(link.read_with(cx, |l, _| same(&l.connection(), &conn)));
+        let projects = link.read_with(cx, |l, _| l.projects.clone());
+        assert!(projects.read_with(cx, |m, _| same(&m.conn(), &conn)));
+        assert!(a.read_with(cx, |d, _| same(&d.conn, &conn)));
+    }
+
+    /// Document v2 sur un démon sans `layout.tabs.v1` : un seul toast à la connexion (celui de la
+    /// liaison, avec « Redémarrer le démon »), aucun de plus au `LayoutChanged` suivant ; un geste
+    /// refusé le remontre.
+    #[gpui::test]
+    fn old_daemon_toast_once_per_connection(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::gpui_tokio::init);
+        const V2: &str =
+            r#"{"v":2,"tabs":[{"id":"t-a","tree":{"terminal":"a","active":true}}],"active":"t-a"}"#;
+        let caps = [
+            nyris_protocol::CAP_PROJECT,
+            nyris_protocol::CAP_LAYOUT_NAMED,
+            nyris_protocol::CAP_LAYOUT_WORKSPACE,
+        ];
+        let (conn, _dir) = fake(cx, &caps, |method| match method {
+            Some(Method::ProjectList(_)) => response::Result::ProjectSnapshot(Default::default()),
+            Some(Method::LayoutGet(get)) if get.name == layout::SIDEBAR => {
+                layout_reply(&get.name, r#"{"version":1}"#)
+            }
+            Some(Method::LayoutGet(get)) => layout_reply(&get.name, V2),
+            Some(Method::WorkspaceActivate(_)) => response::Result::Ok(v1::Empty {}),
+            Some(Method::TerminalList(_)) => response::Result::Terminals(v1::Terminals {
+                items: vec![v1::TerminalInfo {
+                    terminal_id: "a".into(),
+                    pid: 1,
+                    ..Default::default()
+                }],
+            }),
+            _ => response::Result::Error(v1::Error {
+                code: "unknown_method".into(),
+                message: String::new(),
+            }),
+        });
+        let (shell, cx) = crate::shell::tests::setup(cx, "[]");
+        let link = cx.update(|_, cx| Link::global(cx)).unwrap();
+        let space = link.update(cx, |l, cx| l.doc("ws:w1", "/tmp", false, cx));
+        link.update(cx, |l, cx| {
+            for load in l.connected(conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        let main = shell.read_with(cx, |s, cx| s.workspace.read(cx).doc.clone());
+        let read_only = |doc: &Entity<SpaceDoc>, cx: &mut gpui::VisualTestContext| {
+            doc.read_with(cx, |d, _| d.read_only())
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while read_only(&main, cx).is_none() || read_only(&space, cx).is_none() {
+            assert!(Instant::now() < deadline, "jamais : documents chargés");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(read_only(&main, cx), Some(ReadOnly::OldDaemon));
+        cx.run_until_parked();
+        let toasts = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.notifications(cx).len())
+        };
+        assert_eq!(toasts(cx), 1, "un seul toast à la connexion");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("restart-daemon").is_some(),
+            "celui de la liaison, avec « Redémarrer le démon »"
+        );
+        // Disposition venue d'ailleurs : relue, sans nouveau toast.
+        let loads = main.read_with(cx, |d, _| d.loaded.count);
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::LayoutChanged(v1::LayoutChanged {
+                name: layout::MAIN.into(),
+                tree_json: V2.replace("t-a", "t-b"),
+                version: 2,
+            })),
+        };
+        if let Some(load) = main.update(cx, |d, cx| d.on_event(&changed, cx)) {
+            load.detach();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while main.read_with(cx, |d, _| d.loaded.count) == loads {
+            assert!(Instant::now() < deadline, "jamais : relu");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cx.run_until_parked();
+        assert_eq!(toasts(cx), 1, "aucun toast de plus");
+        // Geste refusé : le toast revient.
+        cx.update(|window, cx| window.clear_notifications(cx));
+        // Fin de la transition de sortie.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(toasts(cx), 0);
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        ws.update(cx, |ws, cx| ws.new_terminal(layout::Axis::H, cx));
+        cx.run_until_parked();
+        assert_eq!(toasts(cx), 1, "geste refusé");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("restart-daemon").is_some());
+    }
+
+    /// Arbre nu sur un démon sans `layout.tabs.v1` : rien en lecture seule, mais le toast de la
+    /// liaison paraît quand même à la connexion, avec « Redémarrer le démon ».
+    #[gpui::test]
+    fn old_daemon_toast_on_bare_layout(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::gpui_tokio::init);
+        let (conn, _dir) = fake(cx, &["mux.v1"], |method| match method {
+            Some(Method::LayoutGet(get)) => {
+                layout_reply(&get.name, r#"{"terminal":"a","active":true}"#)
+            }
+            Some(Method::TerminalList(_)) => response::Result::Terminals(v1::Terminals {
+                items: vec![v1::TerminalInfo {
+                    terminal_id: "a".into(),
+                    pid: 1,
+                    ..Default::default()
+                }],
+            }),
+            _ => response::Result::Error(v1::Error {
+                code: "unknown_method".into(),
+                message: String::new(),
+            }),
+        });
+        let (shell, cx) = crate::shell::tests::setup(cx, "[]");
+        let link = cx.update(|_, cx| Link::global(cx)).unwrap();
+        link.update(cx, |l, cx| {
+            for load in l.connected(conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        let main = shell.read_with(cx, |s, cx| s.workspace.read(cx).doc.clone());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while main.read_with(cx, |d, _| d.loaded.count) == 0 {
+            assert!(Instant::now() < deadline, "jamais : main chargée");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(main.read_with(cx, |d, _| d.read_only()), None);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        // D'autres toasts peuvent paraître (démon sans projets) : seul celui-ci compte.
+        assert!(cx.debug_bounds("restart-daemon").is_some());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod daemon_tests {
+    use std::time::{Duration, Instant};
+
+    use gpui::TestAppContext;
+    use nyris_runtime::layout;
+
+    use super::*;
+    use crate::gpui_tokio::Tokio;
+    use crate::test_support::init;
+
+    fn until(
+        cx: &mut TestAppContext,
+        what: &str,
+        mut cond: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            cx.run_until_parked();
+            if cond(cx) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "jamais : {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn connected(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
+        link.read_with(cx, |l, _| matches!(l.daemon, DaemonState::Connected(_)))
+    }
+
+    fn retrying(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
+        link.read_with(cx, |l, _| matches!(l.daemon, DaemonState::Retrying { .. }))
+    }
+
+    /// Connexion perdue puis refaite (premier essai après `RECONNECT_EVERY`) : chaque document du
+    /// registre est relu sur la nouvelle connexion.
+    #[gpui::test]
+    fn reconnect_reloads_every_doc(cx: &mut TestAppContext) {
+        let Some((mut daemon, _conn)) = init(cx) else {
+            return;
+        };
+        let link = cx.update(|cx| Link::install(daemon.paths.clone(), cx));
+        let docs = link.update(cx, |l, cx| {
+            [
+                l.doc(layout::MAIN, "", false, cx),
+                l.doc(layout::FLOATING, "", false, cx),
+            ]
+        });
+        docs[1].update(cx, |d, cx| d.unpark(cx)).detach();
+        link.update(cx, |l, cx| l.connect(false, cx));
+        let loaded = |cx: &mut TestAppContext| {
+            docs.iter()
+                .map(|d| d.read_with(cx, |d, _| d.loaded.count))
+                .collect::<Vec<_>>()
+        };
+        until(cx, "connecté, documents chargés", |cx| {
+            connected(&link, cx) && loaded(cx).iter().all(|n| *n > 0)
+        });
+        let before = loaded(cx);
+        daemon.stop_daemon();
+        until(cx, "connexion perdue", |cx| retrying(&link, cx));
+        let rt = cx.update(|cx| Tokio::handle(cx));
+        rt.block_on(daemon.start_daemon());
+        cx.executor().advance_clock(Duration::from_millis(500));
+        until(cx, "reconnecté, chaque document relu", |cx| {
+            connected(&link, cx) && loaded(cx).iter().zip(&before).all(|(now, was)| now > was)
+        });
+        let conn = link.read_with(cx, |l, _| l.connection()).unwrap();
+        for doc in &docs {
+            assert!(doc.read_with(cx, |d, _| {
+                d.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn))
+            }));
+        }
+    }
+
+    /// « Redémarrer le démon » : le démon reçoit `Shutdown` et sort ; relancé, la liaison se
+    /// reconnecte d'elle-même (sans « Réessayer »), et les terminaux vivants sont les mêmes.
+    #[gpui::test]
+    fn restart_button_relaunches_daemon(cx: &mut TestAppContext) {
+        let Some((mut daemon, conn)) = init(cx) else {
+            return;
+        };
+        let rt = cx.update(|cx| Tokio::handle(cx));
+        let id = rt
+            .block_on(conn.terminal_create(Default::default()))
+            .unwrap();
+        let link = cx.update(|cx| Link::install(daemon.paths.clone(), cx));
+        link.update(cx, |l, cx| l.connect(false, cx));
+        until(cx, "connecté", |cx| connected(&link, cx));
+        link.update(cx, |l, cx| l.restart_daemon(cx));
+        let reason = rt.block_on(conn.closed());
+        assert!(
+            !crate::daemon_state::reconnects_after(&reason),
+            "arrêt annoncé : {reason:?}"
+        );
+        until(cx, "nouvel essai programmé", |cx| retrying(&link, cx));
+        // `ensure_daemon` est coupé sous test : le test relance le démon à sa place.
+        daemon.stop_daemon();
+        rt.block_on(daemon.start_daemon());
+        cx.executor().advance_clock(Duration::from_millis(500));
+        until(cx, "reconnecté", |cx| connected(&link, cx));
+        let now = link.read_with(cx, |l, _| l.connection()).unwrap();
+        let list = rt.block_on(now.terminal_list()).unwrap();
+        assert!(
+            list.iter().any(|t| t.terminal_id == id && !t.exited),
+            "{list:#?}"
+        );
+    }
+}

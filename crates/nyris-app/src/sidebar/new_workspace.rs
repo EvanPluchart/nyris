@@ -1671,7 +1671,7 @@ pub(crate) mod tests {
         };
         let conn = cx
             .update(|cx| crate::gpui_tokio::Tokio::handle(cx))
-            .block_on(crate::workspace::close_tests::fake_daemon_answering(
+            .block_on(crate::test_support::fake_daemon_answering(
                 paths, caps, answer,
             ));
         (Arc::new(conn), dir, asked)
@@ -1754,7 +1754,7 @@ pub(crate) mod tests {
             s.activate_workspace(space, false, window, cx)
         });
         let main = shell.read_with(cx, |s, _| s.workspace.clone());
-        main.update(cx, |ws, _| ws.set_connection(conn));
+        main.update(cx, |ws, cx| ws.set_connection(conn, cx));
         frame(cx);
         (shell, cx)
     }

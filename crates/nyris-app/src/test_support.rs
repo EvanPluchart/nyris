@@ -8,26 +8,37 @@
 //! (`ensure_daemon` jamais appelé). Le démon lance git dans un environnement isolé (`test_git`, celui
 //! des tests du démon) : ni la configuration ni l'identité du propriétaire.
 
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use nyris_protocol::v1;
 use nyris_runtime::Paths;
+#[cfg(unix)]
 use nyris_runtime::client::{Connection, connect};
+#[cfg(unix)]
 use nyris_runtime::endpoint::{Liveness, probe};
+#[cfg(unix)]
 use nyris_runtime::token;
 
+#[cfg(unix)]
 #[path = "../../nyris-daemon/src/projects/test_git.rs"]
 mod test_git;
 
 // La fenêtre réelle sur ce démon, et git isolé, pour les tests des autres modules.
-pub(crate) use crate::workspace::harness::{Harness, block, frame, init, open_shell, wait};
+#[cfg(unix)]
+pub(crate) use crate::tab_area::harness::{Harness, block, frame, init, open_shell, wait};
+#[cfg(unix)]
 pub(crate) use test_git::sh_git;
 
+#[cfg(unix)]
 const WAIT: Duration = Duration::from_secs(10);
 
+#[cfg(unix)]
 /// Attend `cond` sans fenêtre (modèle seul), en laissant tourner l'app et passer le temps (E/S
 /// du démon) ; échec après 20 s. Avec une fenêtre : `wait`.
 pub(crate) fn until(
@@ -46,14 +57,17 @@ pub(crate) fn until(
     }
 }
 
+#[cfg(unix)]
 /// Dépôt git `<dir>/repo` (branche `main`, un commit vide), configuration isolée dans `<dir>`.
 pub fn git_repo(dir: &Path) -> PathBuf {
     test_git::repo(dir)
 }
 
+#[cfg(unix)]
 /// Processus lancé par le test ; tué par son PID à la destruction.
 struct Proc(Child);
 
+#[cfg(unix)]
 impl Drop for Proc {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -61,6 +75,7 @@ impl Drop for Proc {
     }
 }
 
+#[cfg(unix)]
 /// Démon et pty-host d'un dossier temporaire (champs détruits dans l'ordre : démon, pty-host,
 /// dossier).
 pub struct Daemon {
@@ -72,6 +87,7 @@ pub struct Daemon {
     _dir: tempfile::TempDir,
 }
 
+#[cfg(unix)]
 /// Premier dossier parent de l'exécutable de test qui contient `name` : `target/<profil>/` est le
 /// parent de `deps/` (ancienne disposition de cargo) ou de `build/nyris-app/<hash>/out/` (`build-dir`).
 fn bin(name: &str) -> Option<PathBuf> {
@@ -84,6 +100,7 @@ fn bin(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+#[cfg(unix)]
 impl Daemon {
     /// `None` (message affiché) si les binaires manquent et que la CI ne les exige pas.
     pub async fn start() -> Option<Daemon> {
@@ -147,6 +164,7 @@ impl Daemon {
     }
 }
 
+#[cfg(unix)]
 /// Lance `bin` dans le `NYRIS_HOME` de `paths`, shells en `sh` sans la configuration de
 /// l'utilisateur ; git isolé par `<dir>/gitconfig`, sans identité héritée. Sans `XDG_CONFIG_HOME`,
 /// l'import d'Orca sous Linux cherche son profil sous `HOME` (le dossier du test), jamais dans celui
@@ -170,4 +188,102 @@ fn spawn(bin: &PathBuf, host_bin: &PathBuf, paths: &Paths, dir: &Path) -> Proc {
         .spawn()
         .unwrap();
     Proc(child)
+}
+
+/// Terminaux que le faux démon a reçu l'ordre de tuer.
+pub(crate) type Killed = Arc<Mutex<Vec<String>>>;
+
+/// Faux démon : une connexion, poignée de main, puis `Ok` à toute requête (terminaux tués notés).
+pub(crate) async fn fake_daemon(paths: Paths, killed: Killed) -> nyris_runtime::client::Connection {
+    fake_daemon_with(paths, killed, &["mux.v1"]).await
+}
+
+/// `fake_daemon` qui annonce `capabilities`.
+pub(crate) async fn fake_daemon_with(
+    paths: Paths,
+    killed: Killed,
+    capabilities: &[&str],
+) -> nyris_runtime::client::Connection {
+    use v1::request::Method;
+    fake_daemon_answering(paths, capabilities, move |method| {
+        if let Some(Method::TerminalKill(kill)) = method {
+            killed.lock().unwrap().push(kill.terminal_id.clone());
+        }
+        v1::response::Result::Ok(v1::Empty {})
+    })
+    .await
+}
+
+/// Faux démon qui annonce `capabilities`, puis répond `answer(méthode)` à chaque requête.
+pub(crate) async fn fake_daemon_answering(
+    paths: Paths,
+    capabilities: &[&str],
+    answer: impl Fn(Option<&v1::request::Method>) -> v1::response::Result + Send + 'static,
+) -> nyris_runtime::client::Connection {
+    use nyris_protocol::v1::Envelope;
+    use nyris_protocol::v1::envelope::Kind as Frame;
+    use nyris_protocol::{PROTOCOL_VERSION, read_frame, write_frame};
+
+    let capabilities: Vec<String> = capabilities.iter().map(|c| (*c).into()).collect();
+    let mut listener =
+        nyris_runtime::endpoint::publish(&paths.endpoint().unwrap(), &paths.lock_path())
+            .await
+            .unwrap();
+    nyris_runtime::token::create(&paths.token_path()).unwrap();
+    tokio::spawn(async move {
+        let mut s = listener.accept().await.unwrap();
+        let _hello = read_frame::<_, Envelope>(&mut s).await;
+        let ack = Frame::HelloAck(v1::HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            capabilities,
+            ..Default::default()
+        });
+        write_frame(&mut s, &Envelope { kind: Some(ack) })
+            .await
+            .unwrap();
+        while let Ok(Some(Envelope {
+            kind: Some(Frame::Request(req)),
+        })) = read_frame::<_, Envelope>(&mut s).await
+        {
+            let reply = Frame::Response(v1::Response {
+                id: req.id,
+                result: Some(answer(req.method.as_ref())),
+            });
+            if write_frame(&mut s, &Envelope { kind: Some(reply) })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    nyris_runtime::client::connect(&paths, v1::ClientKind::Desktop)
+        .await
+        .unwrap()
+}
+
+/// `bench` sur un contexte de test dont le texte est mis en forme par la plateforme (CoreText) au
+/// lieu du `NoopTextSystem` de `#[gpui::test]` : même montage et même démontage que la macro.
+#[cfg(target_os = "macos")]
+pub(crate) fn with_platform_text(bench: fn(&mut gpui::TestAppContext)) {
+    gpui::run_test(
+        1,
+        &[0],
+        0,
+        &mut |dispatcher, _| {
+            let text = std::sync::Arc::new(gpui_platform_apple::AppleTextSystem::new());
+            let mut cx =
+                gpui::TestAppContext::build_with_text_system(dispatcher.clone(), None, text);
+            bench(&mut cx);
+            cx.run_until_parked();
+            cx.update(|cx| {
+                cx.background_executor().forbid_parking();
+                cx.quit();
+            });
+            cx.run_until_parked();
+            drop(cx);
+            dispatcher.drain_tasks();
+        },
+        None,
+    );
 }

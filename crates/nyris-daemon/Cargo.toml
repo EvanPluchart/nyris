@@ -31,12 +31,14 @@ yaml-rust2 = { version = "0.13.2", default-features = false }
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
-# Git long tué avec tout ce qu'il a lancé (job `KILL_ON_JOB_CLOSE`).
+# Git long tué avec tout ce qu'il a lancé (job `KILL_ON_JOB_CLOSE`) ; mémoire résidente du démon.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
 ] }
 
 [dev-dependencies]

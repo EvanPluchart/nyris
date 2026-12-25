@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Découpage :** J4 compte quatre plans, **J4a → (J4b ∥ J4d) → J4c** (spec §7). **J4c** (ce plan, 8 tâches) part de
+**Découpage :** J4 compte quatre plans, **J4a → (J4b ∥ J4d) → J4c** (spec §7). **J4c** (ce plan, 9 tâches) part de
 `j3-projets` **après la fusion de J4a, J4b et J4d** : document `ui.windows` lu au lancement et écrit en différé,
 plusieurs fenêtres complètes (un espace par fenêtre), espace déplacé vers une nouvelle fenêtre, fenêtres d'onglets
 (clé `window`, puces, retour), arrachement d'un onglet au glisser, titre de fenêtre avec indicateur, entrées de
@@ -53,7 +53,8 @@ dit dans son en-tête ; notices en tâche 8.
 
 ## Carte du parallélisme
 
-Ordre : **1 → 2 → (voie A : 3 → 6 ∥ voie B : 4 → 5) → fusion A, B → 7 → 8.**
+Ordre : **1 → 2 → (voie A : 3 → 6 ∥ voie B : 4 → 5) → fusion A, B → 7 → 8 → 9** (Amendement (relecture finale J4a) : tâche 9,
+passe Windows de J4).
 
 | Phase | Voie | Tâches | Fichiers touchés |
 |---|---|---|---|
@@ -62,6 +63,7 @@ Ordre : **1 → 2 → (voie A : 3 → 6 ∥ voie B : 4 → 5) → fusion A, B �
 | 2 | **B** | 4, 5 | `nyris-runtime/src/tabs.rs`, `tab_area.rs`, `tab_bar.rs`, `space_doc.rs`, `tab_drag.rs`, `tab_switcher.rs`, `jump/mod.rs`, `commands.rs`, `windows/mod.rs` |
 | 3 | seule | 7 | `menus.rs`, `jump/{model.rs,mod.rs}`, `commands.rs`, `keymap/defaults.rs` |
 | 4 | seule | 8 | `windows/mod.rs` (tests), `nyris-daemon/tests/persistence.rs`, `docs/features.md`, `THIRD_PARTY_NOTICES.md` |
+| 5 | seule | 9 | `nyris-daemon/src/projects/{mod.rs,discovery.rs,shared_files.rs}` |
 
 - **Voies 3–6 et 4–5, pas « 3–4 ∥ 5–6 » (spec §7)** : l'arrachement (5) ouvre une fenêtre d'onglets et a besoin de
   l'ouvreur de la tâche 4 ; le titre (6) n'a besoin que des fenêtres de la tâche 2. Décision 1.
@@ -286,7 +288,8 @@ Test : `#[cfg(test)]` de `windows/mod.rs`,
 `shell.rs`, `sidebar/view.rs`, `keymap/defaults.rs`, `commands.rs`.
 
 **Interfaces :**
-- Consumes : tâche 1 ; J4a `Shell::{activate_workspace, mount, current_space}`, `Shell.areas`, `Link::doc`,
+- Consumes : tâche 1 ; J4a `Shell::{activate_workspace, mount, current_space}` (Amendement (relecture finale J4a) : `fn mount` est
+  privée en J4a ; cette tâche la passe en `pub(crate)`, `shell.rs` est déjà dans ses fichiers), `Shell.areas`, `Link::doc`,
   `SpaceDoc::flush` ; J4d `History`, `Shell::history_step`, `jump::open_jump_palette`, `OpenJumpPalette`,
   `keymap::shortcut_text`.
 - Produces :
@@ -600,6 +603,36 @@ jamais une fenêtre ; la reprise automatique vérifie donc **le contenu de `ui.w
 - [ ] **Step 3 :** portes, CI verte sur les trois OS.
 - [ ] **Step 4 :** commit « fenêtres : reprise de bout en bout, notices ».
 
+### Task 9 : passe Windows de J4 (seule, dernière)
+
+Amendement (relecture finale J4a) : J3d a laissé trois `std::fs::canonicalize` qui, sous Windows, rendent des chemins `\\?\` (forme
+verbatim) gardés ou comparés tels quels ; elles sont parquées « → passe Windows de J4 », que cette tâche ferme. J4
+finit avec elle.
+
+**Files :** Modify `crates/nyris-daemon/src/projects/{mod.rs,discovery.rs,shared_files.rs}` ; Test : `#[cfg(test)]` de ces
+trois fichiers.
+
+**Interfaces :** aucune API nouvelle. `dunce` est déjà une dépendance du démon (`projects/scan.rs`, J3d) : aucun crate
+nouveau dans `Cargo.lock`.
+
+- [ ] **Step 1 : tests**, `#[cfg(windows)]` (la CI Windows les lance). Amendement (relecture finale J4a) : seul le test de
+  `discovery.rs` (l. 344) peut être rouge avant l'étape 2 : `path_key` retire déjà `\\?\` (`fold`, `mod.rs`), et
+  `resolved` de `shared_files.rs` canonicalise les deux opérandes de la même façon. Les deux autres tests verrouillent
+  ce comportement (verts dès l'écriture, à dire au rapport) :
+  - `mod.rs` `path_key_has_no_verbatim_prefix` : `path_key` d'un dossier temporaire existant et d'un chemin dont seul
+    le parent existe → ni l'un ni l'autre ne commence par `\\?\` ; égal à la clé du même dossier écrit `C:\…`.
+  - `discovery.rs` `common_dir_is_not_verbatim` : dépôt git temporaire, le dossier commun gardé dans `commons` ne
+    commence pas par `\\?\`.
+  - `shared_files.rs` `our_link_matches_plain_and_verbatim` : lien de dossier dont la cible est écrite sans `\\?\`,
+    source passée avec `\\?\` et l'inverse → reconnu comme le nôtre dans les deux cas.
+- [ ] **Step 2 :** `std::fs::canonicalize` → `dunce::canonicalize` dans `path_key` (`projects/mod.rs`), dans la mise à
+  jour de `commons` (`discovery.rs`) et dans `resolved` (`shared_files.rs`), comme J3d l'a fait dans `scan.rs`.
+  `dunce` rend le chemin sans `\\?\` quand il est représentable, verbatim sinon (chemin de plus de 260 caractères,
+  nom réservé) ; le repli de `path_key` sur l'orthographe reste pour ce cas.
+- [ ] **Step 3 :** portes, plus `cargo clippy --target x86_64-pc-windows-msvc -p nyris-daemon --all-targets -- -D
+  warnings` (compilateur de remplacement du coffre) ; CI verte sur les trois OS.
+- [ ] **Step 4 :** commit « démon : chemins sans préfixe \\?\ sous Windows ».
+
 ## Merge notes
 
 J4c commence après la fusion de J4a, J4b et J4d, **aucun encore codé au moment d'écrire** : chaque implémenteur
@@ -719,6 +752,8 @@ rapport.
   fenêtre, avant l'arrêt des écritures d'`ui.windows` → T1 (`flush_all`), T2. §6 lignes J4c (deux fenêtres : un
   espace dans une seule, onglet déplacé par menu puis fenêtre fermée → onglet revenu, `ui.windows` relu, bornes
   ramenées, écran absent) → T1, T2, T4, T8. Zoom de l'interface : J4d.
+- **Passe Windows de J4** (Amendement (relecture finale J4a)) : les `\\?\` parqués par J3d (`path_key`,
+  `discovery.rs`, `shared_files.rs`) → T9, dernière tâche de J4.
 - **Étapes** : chaque test nommé avec ses valeurs ; aucun corps de fonction ; les seules règles écrites en détail sont
   celles que les signatures ne fixent pas (`place`, `drop_target`, attention du titre).
 - **Types** : `WinRecord`, `WinKind`, `WinState`, `WindowsDoc`, `DisplayInfo`, `WinPlacement` (nommé ainsi : J4a a
@@ -727,4 +762,4 @@ rapport.
   open_tab_window, update_record, claim_space, window_showing, spaces_elsewhere, flush_windows, begin_quit}`
   consommés sous ces noms.
 - **Review Focus** : chaque ligne a son test dans la tâche qui possède le code (T2, T1/T8, T2, T5, T4).
-- **Proportion** : huit tâches, aucun corps de fonction ; tableaux limités aux fichiers et aux comptes.
+- **Proportion** : neuf tâches, aucun corps de fonction ; tableaux limités aux fichiers et aux comptes.

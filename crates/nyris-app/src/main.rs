@@ -1,21 +1,26 @@
 //! `nyris-app` : fenêtre de bureau de Nyris, connectée au démon.
 
 mod commands;
+mod daemon_link;
 mod daemon_state;
 mod floating;
 mod gpui_tokio;
 mod keymap;
 mod menus;
 mod palette;
+mod parking;
 mod regions;
 mod settings;
 mod settings_window;
 mod shell;
 mod sidebar;
+mod space_doc;
+mod tab_area;
+mod tab_bar;
+mod tab_title;
 mod terminal;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod test_support;
-mod workspace;
 
 use std::process::ExitCode;
 
@@ -102,6 +107,9 @@ fn main() -> ExitCode {
                 }
             })
             .detach();
+            // Liaison au démon, sans fenêtre : ses documents vivent avec l'app, et sa sortie vide
+            // leurs écritures retenues.
+            daemon_link::Link::install(paths.clone(), cx);
 
             let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
             let options = WindowOptions {

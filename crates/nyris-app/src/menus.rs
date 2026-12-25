@@ -8,8 +8,8 @@ use gpui_kit::component::{Root, WindowExt as _};
 use nyris_ui::ThemeChoice;
 
 use crate::commands::{
-    CloseWindow, OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit, ThemeDark, ThemeLight,
-    ThemeSystem,
+    CloseTab, CloseWindow, NewTerminal, OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit,
+    ThemeDark, ThemeLight, ThemeSystem,
 };
 use crate::settings::{self, Loaded, Settings};
 use crate::settings_window::{Section, open_keymap_file, open_settings};
@@ -30,17 +30,10 @@ impl Global for MainWindow {}
 /// Actions globales, puis menus (qui lisent les raccourcis déjà liés par `keymap::install_defaults`).
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
-    // Différé : l'action arrive pendant la mise à jour de la fenêtre (frappe, palette), qui ne
-    // peut pas être reprise avant la fin de celle-ci.
-    cx.on_action(|_: &CloseWindow, cx| {
-        cx.defer(|cx| {
-            if let Some(window) = cx.active_window() {
-                window
-                    .update(cx, |_, window, _| window.remove_window())
-                    .ok();
-            }
-        })
-    });
+    cx.on_action(|_: &CloseWindow, cx| close_active_window(cx));
+    // ⌘W sans onglet visé (aucun, barre masquée, fenêtre sans onglets : réglages) : la fenêtre,
+    // comme en J3 (`shell::tab_actions` laisse remonter l'action).
+    cx.on_action(|_: &CloseTab, cx| close_active_window(cx));
     cx.on_action(|_: &OpenSettings, cx| open_settings(Section::Appearance, cx));
     cx.on_action(|_: &OpenKeybindings, cx| open_settings(Section::Keybindings, cx));
     cx.on_action(|_: &OpenKeybindingsFile, cx| open_keymap_file(cx));
@@ -49,6 +42,18 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ThemeDark, cx| choose_theme(ThemeChoice::Dark, cx));
 
     set_menus(cx);
+}
+
+/// Ferme la fenêtre active. Différé : l'action arrive pendant la mise à jour de la fenêtre
+/// (frappe, palette), qui ne peut pas être reprise avant la fin de celle-ci.
+fn close_active_window(cx: &mut App) {
+    cx.defer(|cx| {
+        if let Some(window) = cx.active_window() {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .ok();
+        }
+    })
 }
 
 /// (Re)pose la barre de menus. macOS y fige le raccourci affiché, et actif, de chaque entrée au
@@ -62,7 +67,12 @@ pub(crate) fn set_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Quitter", Quit),
         ]),
-        Menu::new("Fichier").items([MenuItem::action("Fermer la fenêtre", CloseWindow)]),
+        // Le reste des menus de la spec J4 §5.10 vient en J4d.
+        Menu::new("Fichier").items([
+            MenuItem::action("Nouvel onglet", NewTerminal),
+            MenuItem::action("Fermer l'onglet", CloseTab),
+            MenuItem::action("Fermer la fenêtre", CloseWindow),
+        ]),
         Menu::new("Affichage").items([MenuItem::submenu(Menu::new("Thème").items([
             MenuItem::action("Système", ThemeSystem).checked(choice == ThemeChoice::System),
             MenuItem::action("Clair", ThemeLight).checked(choice == ThemeChoice::Light),

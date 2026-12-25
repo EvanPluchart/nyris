@@ -159,6 +159,7 @@ fn refusal_text(e: &ClientError) -> String {
         "archive_hook_failed" => format!("Le script d'archive a échoué : {message}"),
         "cancelled" => "Annulé".into(),
         "conflict" => "Changé ailleurs entre-temps : réessayez".into(),
+        "layout_too_new" => "Disposition d'une version plus récente : mettez Nyris à jour".into(),
         "setup_trust_mismatch" => {
             "Le script de setup de cet espace n'est pas celui approuvé : il n'a pas été exécuté"
                 .into()

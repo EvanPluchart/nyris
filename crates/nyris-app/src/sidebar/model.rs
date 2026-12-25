@@ -870,7 +870,7 @@ mod daemon_tests {
     use super::*;
     use crate::sidebar::state::{DEFAULT_WIDTH, SortBy};
     use crate::test_support::{Daemon, block, git_repo, init, open_shell, until, wait};
-    use crate::workspace::close_tests::{fake_daemon_answering, fake_daemon_with};
+    use crate::test_support::{fake_daemon_answering, fake_daemon_with};
 
     const CAPS: [&str; 2] = [
         nyris_protocol::CAP_PROJECT,

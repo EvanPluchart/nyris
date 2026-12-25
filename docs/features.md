@@ -111,7 +111,7 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [~] Quick Commands: saved terminal commands and agent-prompt presets, global or per project, synced to mobile — orca:src/renderer/src/components/terminal-quick-commands — J2c1 : liste globale dans `settings.json`, relue à chaque ouverture du menu (palette et clic droit) ; liste vide : l'entrée « Aucune commande rapide — modifier les réglages » ouvre `settings.json` ; type « invite d'agent » → J6, synchronisation vers le mobile → J11 (spec J2 §8) ; par projet fait en J3c (voir « Quick Commands par projet »)
 - [~] Floating terminal / Floating Workspace (global terminal, browser, markdown tabs not tied to a repo) — orca:src/renderer/src/components/floating-terminal — J2c2 : terminal flottant superposé à la fenêtre principale (comme Orca), ⌘⌥A / Ctrl+Alt+A ou la palette, ses panneaux dans la disposition `floating`, position non gardée d'un lancement à l'autre ; sous Windows, avec une disposition de clavier où AltGr+A tape un caractère (« ą » en polonais), Ctrl+Alt+A ne fait rien tant qu'un terminal a le focus : passer par la palette ou changer le raccourci ; onglets navigateur et Markdown du « Floating Workspace » → J12 et J9 (spec J2 §8)
 - [~] Shell history scoped per worktree — orca:src/renderer/src/components/terminal-pane — déplacé en J5 (spec J2 §8)
-- [~] Hidden-terminal parking (save memory from inactive tabs), hidden output replay — orca:src/renderer/src/components/terminal-pane — J2c2 : le terminal flottant caché lâche ses vues (rien n'est peint ni gardé côté app), son écran revient de l'instantané du démon ; stationnement des onglets cachés → J4, avec les onglets (spec J2 §8)
+- [x] Hidden-terminal parking (save memory from inactive tabs), hidden output replay — orca:src/renderer/src/components/terminal-pane — J2c2 : le terminal flottant caché lâche ses vues (rien n'est peint ni gardé côté app), son écran revient de l'instantané du démon ; J4a : stationnement des onglets cachés (voir J4, « Stationnement des terminaux des onglets cachés »)
 - [~] Standalone terminal window — orca:src/renderer/src/components/standalone-terminal — déplacé en J10 : chez Orca, `standalone-terminal` est un terminal miroir pour les cartes du tableau de bord (`open-standalone-terminal.ts`), pas une fenêtre ; la vue de terminal est déjà autonome ; une vraie fenêtre système de terminal, si elle est demandée, viendra avec les fenêtres (J4) (spec J2 §8)
 - [~] Terminal process caps on Linux servers (process ceiling, memory/swap max) — orca:src/main/server [platform] — déplacé en J11 : Orca les range sous `src/main/server`, pour les machines distantes qui font tourner beaucoup d'agents ; le poste de bureau n'en a pas besoin (spec J2 §8)
 - [~] Close-terminal-with-running-process confirmation; quit and stop all sessions dialog — orca:src/renderer/src/components/terminal-pane — J2c1 : confirmation avant de fermer un panneau occupé (groupe au premier plan ≠ shell ou dernier repère OSC 133 C ; sonde de 4 s, inconnu → on demande), activée par défaut, « Ne plus demander » ; dialogue « quitter et arrêter toutes les sessions » écarté : les terminaux survivent à l'app par conception, `nyris daemon stop` reste (spec J2 §8)
@@ -166,23 +166,23 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 
 ### Reporté de J2 (spec J2 §8)
 
-- [ ] Stationnement des terminaux des onglets cachés (mémoire libérée, sortie rejouée au retour)
+- [x] Stationnement des terminaux des onglets cachés (mémoire libérée, sortie rejouée au retour) — J4a : un onglet caché lâche ses vues après 30 s, les 4 onglets cachés les plus récents restent chauds 5 min ; au retour, l'écran revient de l'instantané du démon, et un terminal sorti en erreur entre-temps montre son bandeau
 
 ### Orca : onglets, panneaux, navigation, fenêtres
 
-- [ ] Tab bar per worktree (terminal, chat, editor, diff, browser, PR, plugin tabs), pinned tabs, tab hover card, auto-generated tab titles — orca:src/renderer/src/components/tab-bar
+- [~] Tab bar per worktree (terminal, chat, editor, diff, browser, PR, plugin tabs), pinned tabs, tab hover card, auto-generated tab titles — orca:src/renderer/src/components/tab-bar — J4a : onglets de terminaux, épinglés, carte au survol, titres automatiques ; les autres sortes d'onglets → J4b, J5–J12
 - [ ] Tab groups across worktrees and pinned boundaries — orca:src/renderer/src/components/tab-group
 - [ ] Split anything: drag tabs into splits with agents, terminals, browsers, diffs — orca:src/renderer/src/components/pane-resize
 - [ ] Multiple windows; move/tear a tab into another window — orca:src/main/window
 - [ ] Workspace "space" window (pop a workspace into its own window) — orca:src/renderer/space.html
-- [ ] Session restore on relaunch: worktrees, splits, scrollback, focused tab — orca:src/main/persistence
+- [~] Session restore on relaunch: worktrees, splits, scrollback, focused tab — orca:src/main/persistence — J4a : une fenêtre (onglets, splits, onglet et panneau actifs, historique des terminaux), après un arrêt du démon comme après un redémarrage de la machine ; plusieurs fenêtres → J4c
 - [ ] Quick Open (Cmd-P) files — orca:src/renderer/src/components/editor
 - [ ] Worktree Jump Palette (Cmd-J) across all repos and hosts, filters, quick actions, create-worktree row — orca:src/renderer/src/components/cmd-j
 - [ ] New-tab omnibox (tabs, history, URLs, search engine) — orca:src/renderer/src/components/browser-pane
 - [ ] App rail (left icon rail) with customize, overflow, auto-hide — orca:src/renderer/src/components/app-rail
 - [ ] Right sidebar: file explorer, source control, checks, hosted review, ports, AI vault (session history), plugin panels — orca:src/renderer/src/components/right-sidebar
 - [ ] Status bar: accounts/usage roster, git blame, caffeinate, host connections, resources, workspace storage, updates, plugins — orca:src/renderer/src/components/status-bar
-- [ ] Ctrl-Tab recent-tab order, next/prev tab across all types / same type — orca:src/main/keybindings
+- [~] Ctrl-Tab recent-tab order, next/prev tab across all types / same type — orca:src/main/keybindings — J4a : onglet suivant / précédent (⌘⇧] ⌘⇧[ sous macOS, Ctrl-PgSuiv / PgPréc partout) ; Ctrl-Tab et même sorte → J4b
 - [ ] Application menu (macOS dead-key handling, reload/devtools items, GPU acceleration about panel) — orca:src/main/menu
 - [ ] macOS two-finger history swipe — orca:native/macos-history-swipe [platform]
 - [ ] Per-window title status (needs-you indicator in window title) — orca:src/main/window
@@ -479,7 +479,7 @@ Source of truth: `src/cli/specs` (461 command paths). `(hidden)` = present in sp
 - [ ] `orca claude-teams` — Claude Agent Teams with native splits — orca:src/cli/agents
 - [ ] `orca chat rename` — orca:src/cli/agents
 - [ ] `orca file open|diff|open-changed` — orca:src/cli/files
-- [~] `orca terminal list|show|read|send|wait|create|rename|set-pane-title|split|switch|focus|close` — orca:src/cli/terminals — en J2a : `nyris term new|list|send|read|kill` ; le reste en J8
+- [~] `orca terminal list|show|read|send|wait|create|rename|set-pane-title|split|switch|focus|close` — orca:src/cli/terminals — en J2a : `nyris term new|list|send|read|kill` ; J4a : `nyris term new --split right|down` (à côté du panneau actif) et `--title` (titre du nouvel onglet) ; le reste en J8
 - [ ] `orca terminal-daemon status|restart` (hidden) — orca:src/cli/specs/terminal-daemon.ts
 - [ ] `orca orchestration run-create|run-use|run-current|run-list|run-show|send|check|ask|reply|inbox|task-create|task-list|task-update|dispatch|dispatch-show|brief|worker-*|gate-*|reset` (+ `approve|deny|request-show|worker-retain` (hidden)) — orca:src/cli/orchestration
 - [ ] `orca computer capabilities|permissions|list-apps|launch-app|list-windows|get-app-state|wait|click|perform-secondary-action|scroll|drag|type-text|press-key|hotkey|paste-text|set-value` — orca:src/cli/computer

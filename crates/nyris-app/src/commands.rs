@@ -19,6 +19,26 @@ actions!(
         CloseWindow,
         Quit,
         NewTerminal,
+        CloseTab,
+        CloseOtherTabs,
+        CloseTabsToRight,
+        RenameTab,
+        ClearTabTitle,
+        TogglePinTab,
+        ChooseTabColor,
+        MoveTabLeft,
+        MoveTabRight,
+        NextTab,
+        PrevTab,
+        GoToTab1,
+        GoToTab2,
+        GoToTab3,
+        GoToTab4,
+        GoToTab5,
+        GoToTab6,
+        GoToTab7,
+        GoToTab8,
+        GoToTab9,
         SplitRight,
         SplitDown,
         ClosePane,
@@ -183,11 +203,132 @@ pub fn commands() -> Vec<CommandInfo> {
         ),
         command(ThemeLight, "Thème : clair", "Apparence", &["jour", "light"]),
         command(ThemeDark, "Thème : sombre", "Apparence", &["nuit", "dark"]),
+        // Onglets de l'espace affiché : l'onglet focalisé dans la barre, sinon l'actif.
         command(
             NewTerminal,
-            "Nouveau terminal",
-            "Terminal",
-            &["shell", "console", "ouvrir"],
+            "Nouvel onglet",
+            "Onglets",
+            &["terminal", "shell", "console", "ouvrir"],
+        ),
+        command(
+            CloseTab,
+            "Fermer l'onglet",
+            "Onglets",
+            &["onglet", "fermer", "close"],
+        ),
+        command(
+            CloseOtherTabs,
+            "Fermer les autres onglets",
+            "Onglets",
+            &["onglets", "fermer", "autres"],
+        ),
+        command(
+            CloseTabsToRight,
+            "Fermer les onglets à droite",
+            "Onglets",
+            &["onglets", "fermer", "droite"],
+        ),
+        command(
+            RenameTab,
+            "Renommer l'onglet…",
+            "Onglets",
+            &["titre", "nom", "rename"],
+        ),
+        command(
+            ClearTabTitle,
+            "Effacer le titre de l'onglet",
+            "Onglets",
+            &["titre", "nom", "retirer"],
+        ),
+        command(
+            TogglePinTab,
+            "Épingler / désépingler l'onglet",
+            "Onglets",
+            &["épingle", "pin", "garder"],
+        ),
+        command(
+            ChooseTabColor,
+            "Couleur de l'onglet…",
+            "Onglets",
+            &["couleur", "teinte", "color"],
+        ),
+        command(
+            MoveTabLeft,
+            "Déplacer l'onglet à gauche",
+            "Onglets",
+            &["déplacer", "ordre", "gauche"],
+        ),
+        command(
+            MoveTabRight,
+            "Déplacer l'onglet à droite",
+            "Onglets",
+            &["déplacer", "ordre", "droite"],
+        ),
+        command(
+            NextTab,
+            "Onglet suivant",
+            "Onglets",
+            &["aller", "suivant", "next"],
+        ),
+        command(
+            PrevTab,
+            "Onglet précédent",
+            "Onglets",
+            &["aller", "précédent", "previous"],
+        ),
+        command(
+            GoToTab1,
+            "Aller à l'onglet 1",
+            "Onglets",
+            &["aller", "onglet", "numéro"],
+        ),
+        command(
+            GoToTab2,
+            "Aller à l'onglet 2",
+            "Onglets",
+            &["aller", "onglet", "numéro"],
+        ),
+        command(
+            GoToTab3,
+            "Aller à l'onglet 3",
+            "Onglets",
+            &["aller", "onglet", "numéro"],
+        ),
+        command(
+            GoToTab4,
+            "Aller à l'onglet 4",
+            "Onglets",
+            &["aller", "onglet", "numéro"],
+        ),
+        command(
+            GoToTab5,
+            "Aller à l'onglet 5",
+            "Onglets",
+            &["aller", "onglet", "numéro"],
+        ),
+        command(
+            GoToTab6,
+            "Aller à l'onglet 6",
+            "Onglets",
+            &["aller", "onglet", "numéro"],
+        ),
+        command(
+            GoToTab7,
+            "Aller à l'onglet 7",
+            "Onglets",
+            &["aller", "onglet", "numéro"],
+        ),
+        command(
+            GoToTab8,
+            "Aller à l'onglet 8",
+            "Onglets",
+            &["aller", "onglet", "numéro"],
+        ),
+        command(
+            GoToTab9,
+            "Aller à l'onglet 9",
+            "Onglets",
+            &["aller", "onglet", "numéro"],
         ),
         command(
             SplitRight,
@@ -650,6 +791,17 @@ pub fn sidebar_commands() -> Vec<CommandInfo> {
     ]
 }
 
+/// Clavier de la barre d'onglets (`tab_bar::`, contexte `TabBar`) : rangé dans l'éditeur des
+/// raccourcis, jamais dans la palette.
+pub fn tab_bar_commands() -> Vec<CommandInfo> {
+    vec![CommandInfo {
+        action: Box::new(crate::tab_bar::OpenMenu),
+        label: "Menu de l'onglet",
+        category: "Onglets",
+        keywords: &[],
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -677,10 +829,15 @@ mod tests {
                 c.action.name()
             );
         }
-        // Six commandes de panneaux, dix de presse-papiers, de sélection, d'écran et de police, trois
+        // Cinq commandes de panneaux, dix de presse-papiers, de sélection, d'écran et de police, trois
         // de recherche, deux de titre, une de commandes rapides, une d'import, une de terminal flottant.
+        // « Nouveau terminal » est passé aux onglets (« Nouvel onglet »).
         let terminal = list.iter().filter(|c| c.category == "Terminal").count();
-        assert_eq!(terminal, 24);
+        assert_eq!(terminal, 23);
+        // Nouvel onglet, fermer (3), renommer, effacer le titre, épingler, couleur, déplacer (2),
+        // suivant, précédent, aller à 1 à 9.
+        let onglets = list.iter().filter(|c| c.category == "Onglets").count();
+        assert_eq!(onglets, 21);
         // Ajouter un projet, créer un dépôt, importer depuis Orca (3), les neuf des menus de la
         // barre (9), la navigation : suivant, précédent, aller à 1 à 9, tout replier (12), et
         // « Nouvel espace », « Supprimer l'espace », « Relancer le setup »,

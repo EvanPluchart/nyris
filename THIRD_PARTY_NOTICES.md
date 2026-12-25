@@ -46,6 +46,15 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
 - Licence : Apache-2.0, texte complet dans `LICENSES/Apache-2.0.txt`
 - Modifications : en-tête de licence et `#![allow(dead_code)]` ajoutés ; code inchangé.
 
+## gpui (Zed Industries)
+
+- Valeurs reprises dans un test : entrées de la disposition `com.apple.keylayout.French` (crochets,
+  accolades, chiffres) de la table d'équivalents de touches de `gpui_platform_macos` 0.3.0 (crates.io),
+  `src/keyboard.rs:551-588`, et la règle de son `map_key_equivalent`, reproduites dans le test
+  `FrenchMapper` de `crates/nyris-app/src/keymap/mod.rs` (`french_keystrokes_replay`).
+- Copyright 2022 - 2025 Zed Industries, Inc.
+- Licence : Apache-2.0, texte complet dans `LICENSES/Apache-2.0.txt`
+
 ## Orca (`orca-terminal-host`, Lovecast Inc.)
 
 - Fichiers repris, depuis le dépôt Orca, commit `aa011193` :
@@ -373,6 +382,26 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
 
   La règle des frères du glisser-déposer est propre à Nyris : tous ceux de l'instantané, lignes filtrées et
   repliées comprises, dans leur ordre connu, où seule la ligne glissée change de place.
+- Onglets (J4a), même commit ; valeurs et règles seulement, code écrit pour Nyris :
+  - `src/shared/workspace-layout/tab-groups/tab-order.ts` : onglet inséré en fin de sa partition
+    (`insertTabIdIntoOrder` sans ancre), partition des épinglés (`partitionPinnedTabOrder`, `pinnedRunEnd`),
+    dans `crates/nyris-runtime/src/tabs.rs` ;
+  - `src/renderer/src/components/tab-bar/strip/tab-width-rules.ts` : largeur d'un onglet de 88 à 220 px,
+    les plus larges rétrécissent d'abord, dans `crates/nyris-app/src/tab_bar.rs` ;
+  - `src/shared/workspace-layout/tab-groups/tab-title-resolution.ts:104-121` : ordre des sources du titre
+    automatique d'un onglet, dans `crates/nyris-app/src/tab_title.rs` ;
+  - `src/renderer/src/components/tab-bar/strip/TabHoverCard.tsx` : carte au survol d'un onglet au titre
+    coupé, qui le montre en entier, dans `crates/nyris-app/src/tab_bar.rs` ;
+  - `src/renderer/src/components/tab-bar/strip/TabStripTooltipProvider.tsx:4` : 600 ms de survol avant la
+    carte, à chaque onglet, dans `crates/nyris-app/src/tab_bar.rs` (`TAB_CARD_DELAY`) ;
+  - `src/renderer/src/components/terminal-pane/parking/retention/terminal-hidden-view-parking.ts:11-17` :
+    onglet caché stationné après 30 s, onglets chauds gardés 5 min (Orca en garde 6, Nyris 4), dans
+    `crates/nyris-app/src/parking.rs` ;
+  - `src/renderer/src/components/tab-bar/terminal-tabs/TabColorPickerRow.tsx` : couleurs d'onglet et leur
+    ordre, dans `crates/nyris-runtime/src/tabs.rs` (`TAB_COLORS`) et `crates/nyris-app/src/tab_bar.rs` ;
+  - `src/renderer/src/components/tab-bar/strip/middle-button-default-guard.ts` : bouton du milieu sur un
+    onglet, action par défaut annulée à l'appui comme au relâchement (sous Linux, pas de collage de la
+    sélection primaire dans le terminal suivant), dans `crates/nyris-app/src/tab_bar.rs`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

@@ -620,6 +620,47 @@ mod unix {
         assert_eq!(fresh.screen, va.screen);
     }
 
+    /// Titre et couleur d'onglet de `TerminalCreate` : rendus par `TerminalList`, gardés après un
+    /// redémarrage du démon (pty-host gardé) ; couleur inconnue jetée, titre coupé à 128 caractères.
+    #[tokio::test]
+    async fn tab_hints_survive_restart() {
+        let home = Home::new().await;
+        let conn = home.desktop().await;
+        let hinted = |title: &str, color: &str| v1::TerminalCreate {
+            tab_title: title.into(),
+            tab_color: color.into(),
+            ..shell()
+        };
+        let serveur = conn
+            .terminal_create(hinted("Serveur", "green"))
+            .await
+            .unwrap();
+        let long = "a".repeat(300);
+        let other = conn
+            .terminal_create(hinted(&long, "chartreuse"))
+            .await
+            .unwrap();
+        let hints = |items: Vec<v1::TerminalInfo>| -> Vec<(String, String, String)> {
+            items
+                .into_iter()
+                .map(|t| (t.terminal_id, t.tab_title, t.tab_color))
+                .collect()
+        };
+        let want = vec![
+            (serveur.clone(), "Serveur".to_owned(), "green".to_owned()),
+            (other.clone(), "a".repeat(128), String::new()),
+        ];
+        assert_eq!(hints(conn.terminal_list().await.unwrap()), want);
+        drop(conn);
+
+        common::stop_daemons(&home.paths);
+        let conn = home.desktop().await;
+        assert_eq!(hints(conn.terminal_list().await.unwrap()), want);
+        for id in [serveur, other] {
+            conn.terminal_kill(&id).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn only_pilot_resizes() {
         let home = Home::new().await;

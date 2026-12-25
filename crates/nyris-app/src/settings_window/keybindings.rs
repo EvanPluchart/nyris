@@ -21,7 +21,7 @@ use gpui_kit::component::{
 use serde_json::Value;
 
 use super::open_keymap_file;
-use crate::commands::{commands, sidebar_commands};
+use crate::commands::{commands, sidebar_commands, tab_bar_commands};
 use crate::keymap::conflicts::{BindingRef, Source, conflicts, normalize_keys};
 use crate::keymap::edit::{
     EditError, disable_binding, read_doc, remove_binding, set_binding, write_keymap,
@@ -738,7 +738,11 @@ fn rows(cx: &App) -> Vec<Row> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
     let mut rows = Vec::new();
-    for command in commands().into_iter().chain(sidebar_commands()) {
+    for command in commands()
+        .into_iter()
+        .chain(sidebar_commands())
+        .chain(tab_bar_commands())
+    {
         let first = rows.len();
         for binding in keymap.bindings_for_action(command.action.as_ref()) {
             let sig = signature(binding, os);
@@ -852,7 +856,7 @@ mod tests {
     use nyris_ui::ThemeChoice;
 
     use super::*;
-    use crate::commands::{OpenSettings, Quit};
+    use crate::commands::{CloseWindow, OpenSettings, Quit};
     use crate::keymap::{app_key, install_defaults, load_keymap, watch_keymap};
     use crate::menus::AppSettings;
     use crate::settings::Settings;
@@ -989,6 +993,8 @@ mod tests {
         })
     }
 
+    /// Touche de sortie de l'OS : Quitter, ou Fermer la fenêtre sous Windows, qui n'a pas de touche
+    /// Quitter (`alt-f4`, spec J4 §5.10).
     fn quit_key() -> &'static str {
         match Os::current() {
             Os::MacOs => "cmd-q",
@@ -997,15 +1003,17 @@ mod tests {
         }
     }
 
-    /// En capture, la touche Quitter et Entrée sont des frappes comme les autres : rien ne quitte
-    /// ni ne valide. Échap annule la capture et n'est jamais capturé.
+    /// En capture, la touche de sortie et Entrée sont des frappes comme les autres : rien ne quitte,
+    /// ne ferme ni ne valide. Échap annule la capture et n'est jamais capturé.
     #[gpui::test]
     fn capture_swallows_quit(cx: &mut TestAppContext) {
         let (h, _, cx) = setup(cx, None, false);
         let quits = Rc::new(Cell::new(0));
         let counter = quits.clone();
         cx.update(|_, cx| {
+            let other = counter.clone();
             cx.on_action(move |_: &Quit, _| counter.set(counter.get() + 1));
+            cx.on_action(move |_: &CloseWindow, _| other.set(other.get() + 1));
         });
         // Hors capture, la touche quitte (ici : compte).
         cx.simulate_keystrokes(quit_key());
@@ -1319,6 +1327,8 @@ mod tests {
         for c in &sidebar {
             assert!(!palette.contains(c.action.name()), "{}", c.action.name());
         }
+        assert!(palette.iter().all(|name| !name.starts_with("tab_bar::")));
+        assert_eq!(tab_bar_commands().len(), 1);
     }
 
     /// Le dernier objet de `keybindings.json` dont le contexte est `Sidebar`.

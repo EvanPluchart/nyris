@@ -45,7 +45,10 @@ message HelloAck {
   // "layout.workspace.v1" : dispositions `ws:<workspace_id>` et `ui.sidebar`.
   // "project.worktree.v1" : worktrees et scripts (`WorkspaceCreate`…, `OperationProgress`,
   // `OperationDone`).
-  // Les quatre dernières sont annoncées aussi par le client dans `Hello` : sans elles, le démon ne lui
+  // "layout.tabs.v1" : documents de disposition v2 (onglets, `"v": 2`) et `ui.windows` ; sans elle
+  // côté client, le démon lui refuse d'écrire sur un document v2 et ne lui pousse ni ce document ni
+  // `ui.windows`.
+  // Les cinq dernières sont annoncées aussi par le client dans `Hello` : sans elles, le démon ne lui
   // pousse pas les événements correspondants.
   repeated string capabilities = 4;
 }
@@ -119,7 +122,9 @@ message Layout { string tree_json = 1; uint64 version = 2; string name = 3; }
 // Diffusé après chaque `LayoutSet` réussi : l'arbre enregistré, `name` jamais vide. Une disposition
 // autre que `main` ne part qu'aux connexions qui annoncent `layout.named.v1` dans `Hello` (un ancien
 // client la prendrait pour la principale) ; `ws:*` et `ui.sidebar`, qu'à celles qui annoncent
-// `layout.workspace.v1`.
+// `layout.workspace.v1` ; `ui.windows`, qu'à celles qui annoncent `layout.tabs.v1`. Un document dont la
+// version (`v` de la racine, 2 à côté de `tabs`, 1 pour un arbre nu) dépasse le niveau de la connexion
+// (2 avec `layout.tabs.v1`, sinon 1) ne lui est jamais poussé.
 message LayoutChanged { string tree_json = 1; uint64 version = 2; string name = 3; }
 
 message Response {
@@ -158,6 +163,10 @@ message Status {
   string host_id = 4;
   int64 started_at_ms = 5;
   bool pty_host_alive = 6;
+  // Mémoire résidente actuelle du démon, en octets ; 0 : inconnue.
+  uint64 resident_bytes = 7;
+  // Terminaux vivants. Un démon sans `layout.tabs.v1` ne le remplit pas : son 0 est inconnu.
+  uint32 terminals_live = 8;
 }
 
 message Event {

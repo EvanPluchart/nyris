@@ -40,3 +40,8 @@ uuid.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 # `test-util` : horloge suspendue (`start_paused`) pour les échéances du lien.
 tokio = { workspace = true, features = ["test-util"] }
+
+# Bancs : texte mis en forme par CoreText (`test_support::with_platform_text`), déjà dans l'arbre
+# par `gpui_platform`.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_platform_apple = { version = "=0.3.0", features = ["font-kit"] }

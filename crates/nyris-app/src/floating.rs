@@ -15,7 +15,8 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, TITLE_BAR_HEIGHT, h_fl
 
 use crate::commands::ToggleFloatingTerminal;
 use crate::shell::{STATUS_BAR_HEIGHT, pane_actions};
-use crate::workspace::Workspace;
+use crate::space_doc::SpaceDoc;
+use crate::tab_area::TabArea;
 
 const DEFAULT_SIZE: (f32, f32) = (920., 560.);
 const MIN_SIZE: (f32, f32) = (420., 280.);
@@ -30,7 +31,7 @@ const GRIP: f32 = 12.;
 const REGION_BORDERS: f32 = 4.;
 
 pub struct Floating {
-    pub(crate) workspace: Entity<Workspace>,
+    pub(crate) workspace: Entity<TabArea>,
     /// Racine du panneau : focalisée dès qu'il paraît, avant que ses panneaux n'existent.
     focus_handle: FocusHandle,
     pub(crate) visible: bool,
@@ -56,10 +57,11 @@ impl Render for Grab {
 }
 
 impl Floating {
-    /// Caché : son espace de travail ne relit rien tant qu'il n'est pas montré.
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    /// Caché : son espace de travail (sur `doc`, la disposition `floating` de la liaison) ne relit
+    /// rien tant qu'il n'est pas montré.
+    pub fn new(doc: Entity<SpaceDoc>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace = cx.new(|cx| {
-            let mut ws = Workspace::floating();
+            let mut ws = TabArea::for_doc(doc, window, cx);
             ws.park(cx);
             ws
         });
@@ -79,9 +81,7 @@ impl Floating {
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = true;
         window.focus(&self.focus_handle, cx);
-        self.workspace
-            .update(cx, |ws, cx| ws.unpark(window, cx))
-            .detach();
+        self.workspace.update(cx, |ws, cx| ws.unpark(cx)).detach();
         cx.notify();
     }
 

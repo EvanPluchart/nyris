@@ -253,7 +253,10 @@ commands.rs}` ; Test : `#[cfg(test)]` de `history.rs`, `shell.rs`, `commands.rs`
 de `daemon_link.rs`, `space_doc.rs`.
 
 **Interfaces :**
-- Consumes (J4a) : `Link::{doc, connection}`, registre `Link.docs`, `SpaceDoc::{connected, doc, format, read_only}`,
+- Consumes (J4a) : `Link::{doc, connection}`, registre `Link.docs` (Amendement (relecture finale J4a) : champ privé ; cette
+  tâche ajoute `pub(crate) fn docs(&self) -> impl Iterator<Item = (&SharedString, &Entity<SpaceDoc>)>`, en lecture
+  seule, que la palette de la tâche 1 lit ; `load_docs`, dans `daemon_link.rs`, lit le champ directement et
+  n'appelle pas `Link::doc`, qui réaffiche le document et le rattache), `SpaceDoc::{connected, doc, format, read_only}`,
   `ReadOnly::{TooNew, Unreadable, OldDaemon}`, `Format::{Bare, V2}`, `DocEvent::ReadOnly`, `tabs::{reconcile_doc,
   to_json_doc}`, `layout::{reconcile, to_json, workspace_layout}`, `Connection::{terminal_list, layout_set_in}`,
   `menus::show_toast`, `test_support::fake_daemon_answering`.
@@ -299,7 +302,8 @@ shell.rs,commands.rs,keymap/defaults.rs,sidebar/new_workspace.rs,sidebar/view.rs
 `sidebar/new_workspace.rs`, `keymap/defaults.rs`, `commands.rs`.
 
 **Interfaces :**
-- Consumes : tâche 2 `Link::load_docs`, `PALETTE_LOAD_WAIT` ; tâche 6 `History::recent` ; J4a `SpaceDoc::{doc,
+- Consumes : tâche 2 `Link::load_docs`, `Link::docs` (Amendement (relecture finale J4a) : accesseur ajouté par la
+  tâche 2, `Link.docs` étant privé), `PALETTE_LOAD_WAIT` ; tâche 6 `History::recent` ; J4a `SpaceDoc::{doc,
   activate, infos}`, `tabs::{Doc, Tab}`, `tab_title::{TitleInput, titles}`, `TabArea::activate`,
   `Shell::{activate_workspace, current_space}` ; J3b `sidebar::plan::label` ; J3c `new_workspace::open`,
   `delete::delete_workspace`, `NewWorkspace` ; `palette::fuzzy::score` ; gpui-kit `Command`, `CommandGroup`, `CommandItem`,

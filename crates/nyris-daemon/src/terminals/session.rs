@@ -102,6 +102,9 @@ pub(super) struct Meta {
     pub title: Option<String>,
     /// Espace de travail du terminal (`TerminalCreate.workspace_id`), `None` hors espace.
     pub workspace_id: Option<String>,
+    /// Titre et couleur de l'onglet qui l'adoptera (`TerminalCreate.tab_title`, `.tab_color`), nettoyés.
+    pub tab_title: Option<String>,
+    pub tab_color: Option<String>,
     /// `Some(code)` une fois sorti ; `code` `None` : inconnu.
     pub exit: Option<Option<i32>>,
     pub cols: u16,
@@ -304,6 +307,8 @@ impl Terminal {
             rows_read: 0,
             title: title.clone(),
             workspace_id: None,
+            tab_title: None,
+            tab_color: None,
             exit: None,
             cols,
             rows,

@@ -446,7 +446,11 @@ Alt-←/→ déplace l'onglet, F2 renomme, Suppr ferme, Maj-F10 ou la touche men
   ^ et $) ; s'il montre qu'elles ne correspondent pas, la table dit que sous AZERTY le chemin est Ctrl-PgSuiv /
   PgPréc et Ctrl-Tab — pourquoi : un raccourci affiché qui ne répond pas est pire qu'un raccourci absent, et ces
   touches marchent sur toute disposition. Sous Linux, Alt+chiffre masque le `digit-argument` de readline, comme
-  GNOME Terminal.
+  GNOME Terminal. *Erratum (pré-vol J4, J4a) : règle remplacée par les errata C15 et C16 (fin du document) : sous
+  macOS, onglet suivant / précédent sont liés à `cmd-}` / `cmd-{` (forme livrée de ⌘⇧] / ⌘⇧[), et le test rejoue des
+  frappes françaises dérivées des règles de gpui, non enregistrées ; d'après elles, ⌘⇧ sur $ et ^ correspondent, la
+  table ne renvoie donc pas à Ctrl-PgSuiv / PgPréc sous AZERTY. Ctrl-Tab arrive avec J4b ; la vérification à la main
+  sous AZERTY reste (§6).*
 - **Ctrl-1–9 sous macOS**. Décision : gardé (Orca) — pourquoi : les doigts du propriétaire le connaissent. Il
   entre en collision avec Mission Control « Passer au bureau N » quand le propriétaire a plusieurs bureaux et a
   activé ces raccourcis : le système prend la frappe avant l'app. Vérification à la main (§6) et une ligne dans
@@ -772,3 +776,33 @@ Chaque décision porte son coût si elle est fausse.
 24. Décision : **fermer la dernière fenêtre complète quitte, et toutes les fenêtres, d'onglets comprises, reviennent
     au lancement** — pourquoi : règle J1 étendue, comportement d'Orca. *Coût* : fermer une fenêtre complète ne
     ferme pas seulement « la fenêtre » quand c'est la dernière.
+
+## Errata (pré-vol J4, J4a, 2026-12-25)
+
+- **§5.10, onglet suivant / précédent (C15, J4a T11)** : sous macOS, les liaisons sont `cmd-}` / `cmd-{`, et
+  non `cmd-shift-]` / `cmd-shift-[`. macOS livre ⌘⇧] comme `cmd-}` (Maj retirée, caractère majuscule) :
+  `cmd-shift-]` ne correspondrait jamais. `defaults_cover_spec_table` vérifie la forme livrée. Avec C16, cet erratum
+  remplace la règle du paragraphe « AZERTY » du §5.10.
+- **§5.10, AZERTY (C16, J4a T11)** : le test automatique `french_keystrokes_replay` rejoue des frappes
+  **dérivées** des règles de `parse_keystroke` de gpui (aucun enregistreur n'existe), pas enregistrées. D'après
+  ces règles, sous AZERTY (`com.apple.keylayout.French`), ⌘⇧ sur $ et ^ arriveraient comme `cmd-*` et `cmd-¨`,
+  que `uses_key_equivalents` fait correspondre à `cmd-}` et `cmd-{`, et Ctrl sur & comme `ctrl-&`, qui
+  correspond à `ctrl-1` ; aucune frappe réelle ne l'a confirmé. La vérification à la main « ⌘⇧[ ] sous
+  AZERTY » reste (§6).
+- **§5.2, document illisible (C14, J4a décision 8)** : un document illisible (JSON abîmé, forme inconnue)
+  passe en lecture seule comme un document trop récent, mais avec son propre toast : « Disposition illisible :
+  laissée telle quelle, rien n'est enregistré ». Le toast « Ces onglets viennent d'une version plus récente de
+  Nyris » reste celui d'un document trop récent : pour un document abîmé, il serait faux.
+- **§5.2, identifiant d'onglet (C18, J4a décision 11, J4b décision 6)** : un onglet adopté ou créé avec son
+  terminal a pour identifiant `t-<identifiant du terminal>` (un UUIDv7 du démon), et non `t-` suivi d'un
+  UUIDv7 neuf : deux clients qui adoptent le même orphelin convergent. Identifiant déjà pris : suffixe `-2`,
+  `-3`… Les vues sans terminal (J4b T8 et suivantes) prennent `t-` suivi d'un UUIDv7 neuf.
+- **§5.12, barre de 200 onglets (Erratum (contrôleur, J4a T12))** : budget porté de 4 ms à **≤ 8 ms**. Mesuré
+  (`bench_paint_200_tabs`, fenêtre entière redessinée sans cache, `--release`) : ≈ 7,1 ms avec le
+  `NoopTextSystem`, ≈ 6,9 ms sous CoreText. Les largeurs de titre sont déjà en cache ; la construction des
+  éléments de la barre prend ≈ 1,4 ms, le reste est la mise en page et la peinture de gpui, ≈ 27 µs par onglet.
+  Le fenêtrage reste interdit (§5.6).
+- **§5.12, mémoire du démon par terminal plein (Erratum (contrôleur, J4a T12))** : budget porté de 20 Mio à
+  **≤ 28 Mio** pour un terminal de 5 000 lignes × 200 colonnes. Mesuré (`bench_daemon_memory_per_terminal`, coût
+  marginal d'un second terminal) : + 26,2 Mio, soit 27,3 o par cellule ; la cellule d'alacritty fait 24 o
+  (1,01 million de cellules ≈ 23,1 Mio). Un historique compact est inscrit à J14h Task 8.

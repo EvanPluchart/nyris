@@ -97,8 +97,33 @@ pub(crate) fn confirm(
     cx: &mut App,
     close: impl Fn(&mut Window, &mut App) + 'static,
 ) {
+    confirm_with(
+        heading,
+        "Le fermer l'arrêtera.".into(),
+        true,
+        window,
+        cx,
+        close,
+    );
+}
+
+/// [`confirm`] avec son texte (`description`) ; `dont_ask_box` : un programme tourne, la case « Ne
+/// plus demander » et le bouton « Fermer quand même » (sinon : pas de case, « Fermer »). Le focus
+/// part sur ce bouton : Entrée confirme, Échap annule, quelle que soit la case (on a demandé à
+/// fermer ; le dialogue garde d'un clic égaré).
+pub(crate) fn confirm_with(
+    heading: String,
+    description: String,
+    dont_ask_box: bool,
+    window: &mut Window,
+    cx: &mut App,
+    close: impl Fn(&mut Window, &mut App) + 'static,
+) {
     #[cfg(test)]
-    tests::ASKED.with(|a| *a.borrow_mut() = Some(heading.clone()));
+    {
+        tests::ASKED.with(|a| *a.borrow_mut() = Some(heading.clone()));
+        tests::DESCRIBED.with(|a| *a.borrow_mut() = Some(description.clone()));
+    }
     let dont_ask = cx.new(|_| DontAsk(false));
     let close = {
         let dont_ask = dont_ask.clone();
@@ -112,13 +137,24 @@ pub(crate) fn confirm(
         })
     };
     let cancel = cx.focus_handle();
-    window.open_alert_dialog(cx, move |alert, _, _| {
+    let confirm = cx.focus_handle();
+    let initial = std::cell::Cell::new(true);
+    let label = if dont_ask_box {
+        "Fermer quand même"
+    } else {
+        "Fermer"
+    };
+    window.open_alert_dialog(cx, move |alert, window, cx| {
+        // Focus posé à l'ouverture : gpui-kit le garde au lieu de prendre le premier contrôle.
+        if initial.replace(false) {
+            window.focus(&confirm, cx);
+        }
         let (button, enter) = (close.clone(), close.clone());
         alert
             .title(heading.clone())
-            .description("Le fermer l'arrêtera.")
+            .description(description.clone())
             .keyboard(true)
-            .child(dont_ask.clone())
+            .when(dont_ask_box, |alert| alert.child(dont_ask.clone()))
             .footer(
                 DialogFooter::new()
                     .child(
@@ -130,8 +166,9 @@ pub(crate) fn confirm(
                     )
                     .child(
                         Button::new("close-running-confirm")
-                            .label("Fermer quand même")
+                            .label(label)
                             .danger()
+                            .track_focus(&confirm)
                             .debug_selector(|| "close-running-confirm".into())
                             .on_click(move |_, window, cx| button(window, cx)),
                     ),
@@ -193,6 +230,8 @@ pub(crate) mod tests {
         pub(crate) static PROBES: Cell<usize> = const { Cell::new(0) };
         /// Titre du dernier dialogue ouvert.
         pub(crate) static ASKED: RefCell<Option<String>> = const { RefCell::new(None) };
+        /// Texte du dernier dialogue ouvert.
+        pub(crate) static DESCRIBED: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
     /// Terminal déjà oublié du démon (`not_found`) : rien à arrêter, fermé sans demander ; toute

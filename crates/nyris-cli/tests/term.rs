@@ -16,7 +16,7 @@ use nyris_protocol::v1::ClientKind;
 use nyris_runtime::Paths;
 use nyris_runtime::client::connect;
 use nyris_runtime::endpoint::{Liveness, probe};
-use nyris_runtime::token;
+use nyris_runtime::{layout, tabs, token};
 
 const WAIT: Duration = Duration::from_secs(20);
 const SEPARATOR: &str = "── Session précédente — ";
@@ -234,12 +234,12 @@ impl Home {
         assert!(!separator, "{what} : restauration à froid\n{lines:#?}");
     }
 
-    fn layout(&self) -> serde_json::Value {
-        let tree = block_on(async {
+    /// Document enregistré de la disposition principale.
+    fn layout(&self) -> String {
+        block_on(async {
             let conn = connect(&self.paths, ClientKind::Cli).await.unwrap();
             conn.layout_get().await.unwrap().tree_json
-        });
-        serde_json::from_str(&tree).unwrap()
+        })
     }
 
     /// Un dossier de travail à nous, nommé `name`.
@@ -258,6 +258,18 @@ impl Drop for Home {
 
 fn has(lines: &[String], text: &str) -> bool {
     lines.iter().any(|l| l == text)
+}
+
+/// Document enregistré, lu comme l'app le lit.
+fn doc(json: &str) -> tabs::Doc {
+    tabs::parse_doc(json).unwrap().unwrap()
+}
+
+/// Arbre de l'onglet actif du document `json`.
+fn active_tree(json: &str) -> serde_json::Value {
+    let doc = doc(json);
+    let tree = layout::to_json(&doc.active_tab().expect("un onglet actif").tree);
+    serde_json::from_str(&tree).unwrap()
 }
 
 #[test]
@@ -378,28 +390,84 @@ fn cli_kill() {
     assert_eq!(home.list(), Vec::<serde_json::Value>::new());
 }
 
+/// `--split right` : à droite du panneau actif de l'onglet actif, sans nouvel onglet.
 #[test]
 fn new_adds_pane_to_layout() {
     let home = Home::start();
     let cwd = home.workdir("panneaux");
     let a = home.new_terminal(&[&cwd]);
-    // Arbre vide : le premier terminal en devient la racine.
+    // Disposition vide : le premier terminal ouvre le premier onglet, de lui seul.
+    let json = home.layout();
+    assert_eq!(layout::doc_version(&json), 2);
     assert_eq!(
-        home.layout(),
+        active_tree(&json),
         serde_json::json!({"terminal": a, "active": true})
     );
-    let b = home.new_terminal(&[&cwd]);
-    let c = home.new_terminal(&[&cwd]);
+    let b = home.new_terminal(&[&cwd, "--split", "right"]);
+    let c = home.new_terminal(&[&cwd, "--split", "right"]);
     // Hors disposition.
     home.new_terminal(&[&cwd, "--background"]);
+    let json = home.layout();
+    assert_eq!(doc(&json).tabs.len(), 1);
     assert_eq!(
-        home.layout(),
+        active_tree(&json),
         serde_json::json!({"split": "h", "children": [
             {"terminal": a},
             {"terminal": b},
             {"terminal": c, "active": true},
         ]})
     );
+}
+
+/// Sans option : un nouvel onglet, actif, qui porte le titre demandé.
+#[test]
+fn term_new_adds_tab() {
+    let home = Home::start();
+    let cwd = home.workdir("onglets");
+    let a = home.new_terminal(&[&cwd]);
+    let b = home.new_terminal(&[&cwd, "--title", "Dev"]);
+    let doc = doc(&home.layout());
+    assert_eq!(doc.tabs.len(), 2, "{doc:?}");
+    assert_eq!(doc.tabs[0].tree.panes(), [a.as_str()]);
+    assert_eq!(doc.tabs[0].label, None);
+    assert_eq!(doc.tabs[1].tree.panes(), [b.as_str()]);
+    assert_eq!(doc.tabs[1].label.as_deref(), Some("Dev"));
+    assert_eq!(doc.active.as_deref(), Some(doc.tabs[1].id.as_str()));
+}
+
+/// `--split down` : sous le panneau actif de l'onglet actif ; les autres onglets ne bougent pas.
+#[test]
+fn term_new_split_down() {
+    let home = Home::start();
+    let cwd = home.workdir("dessous");
+    let a = home.new_terminal(&[&cwd]);
+    let b = home.new_terminal(&[&cwd]);
+    let c = home.new_terminal(&[&cwd, "--split", "down"]);
+    let json = home.layout();
+    assert_eq!(doc(&json).tabs.len(), 2);
+    assert_eq!(
+        active_tree(&json),
+        serde_json::json!({"split": "v", "children": [
+            {"terminal": b},
+            {"terminal": c, "active": true},
+        ]})
+    );
+    assert_eq!(doc(&json).tabs[0].tree.panes(), [a.as_str()]);
+}
+
+/// Un document plus récent que ce client est refusé avant toute création : aucun terminal orphelin.
+#[test]
+fn term_new_refuses_newer_document_before_creating() {
+    let home = Home::start();
+    let newer = r#"{"v":3,"tabs":[]}"#;
+    block_on(async {
+        let conn = connect(&home.paths, ClientKind::Cli).await.unwrap();
+        conn.layout_set(newer, None).await.unwrap();
+    });
+    let err = home.term_fails(&["new", &home.workdir("refus")]);
+    assert!(err.contains("plus récente"), "{err}");
+    assert_eq!(home.list(), Vec::<serde_json::Value>::new());
+    assert_eq!(home.layout(), newer);
 }
 
 /// Acceptation J2a : deux terminaux avec leur sortie survivent à la fermeture de l'app, à la relance du

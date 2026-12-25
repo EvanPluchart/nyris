@@ -121,6 +121,10 @@ message TerminalCreate {
   bool background = 6;
   // Espace de travail du terminal ; vide : hors espace.
   string workspace_id = 7;
+  // Titre et couleur (nom, `tabs::TAB_COLORS`) de l'onglet qui l'adoptera (`layout.tabs.v1`) ;
+  // vides : aucun.
+  string tab_title = 8;
+  string tab_color = 9;
 }
 message TerminalCreated { string terminal_id = 1; }
 
@@ -138,6 +142,9 @@ message TerminalInfo {
   bool shell_ready = 8;
   // Vide : hors espace.
   string workspace_id = 9;
+  // Ceux de `TerminalCreate` ; vides : aucun.
+  string tab_title = 10;
+  string tab_color = 11;
 }
 message Terminals { repeated TerminalInfo items = 1; }
 

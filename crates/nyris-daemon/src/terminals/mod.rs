@@ -681,6 +681,8 @@ impl Terminals {
                     meta.last_truncated = row.shell.last_truncated;
                     meta.last_exit_code = row.shell.last_exit_code;
                     meta.workspace_id = row.workspace_id;
+                    meta.tab_title = row.tab_title;
+                    meta.tab_color = row.tab_color;
                     drop(meta);
                     self.map().insert(row.id, term);
                 }
@@ -1026,6 +1028,16 @@ impl Terminals {
         true
     }
 
+    /// Terminaux non sortis (`Status.terminals_live`).
+    pub(crate) fn live_count(&self) -> u32 {
+        let live = self
+            .map()
+            .values()
+            .filter(|t| t.meta().exit.is_none())
+            .count();
+        u32::try_from(live).unwrap_or(u32::MAX)
+    }
+
     /// Une place sous le plafond, comptée et réservée sous le verrou de la carte : de créations
     /// simultanées, celles au-delà sont refusées (`limit`). Comptés : les terminaux non sortis et les
     /// créations en cours ; la restauration et la relance n'y passent jamais.
@@ -1106,9 +1118,18 @@ impl Terminals {
             (true, _) => home_dir(),
         };
         let workspace_id = workspace.map(|(id, _)| id);
+        // Titre et couleur d'onglet nettoyés : hors des noms connus, la couleur est jetée, sans erreur.
+        let tab_title = nyris_runtime::layout::clean_title(&req.tab_title);
+        let tab_color = nyris_runtime::tabs::clean_color(&req.tab_color).map(str::to_owned);
         if let Some(p) = &self.persist {
             p.db()
-                .terminal_insert_in(&id, &cwd, background, workspace_id.as_deref())
+                .in_transaction(|db| {
+                    db.terminal_insert_in(&id, &cwd, background, workspace_id.as_deref())?;
+                    if tab_title.is_some() || tab_color.is_some() {
+                        db.terminal_set_tab_hints(&id, tab_title.as_deref(), tab_color.as_deref())?;
+                    }
+                    Ok(())
+                })
                 .map_err(|e| error("db", e.to_string()))?;
         }
         let emu = Emulator::with_options(cols, rows, &self.emulator_options());
@@ -1124,7 +1145,11 @@ impl Terminals {
         );
         let term = match started {
             Ok(term) => {
-                term.meta().workspace_id = workspace_id.clone();
+                let mut meta = term.meta();
+                meta.workspace_id = workspace_id.clone();
+                meta.tab_title = tab_title;
+                meta.tab_color = tab_color;
+                drop(meta);
                 term
             }
             Err(e) => {
@@ -1197,6 +1222,8 @@ impl Terminals {
                     background: t.background,
                     shell_ready: meta.shell_ready,
                     workspace_id: meta.workspace_id.clone().unwrap_or_default(),
+                    tab_title: meta.tab_title.clone().unwrap_or_default(),
+                    tab_color: meta.tab_color.clone().unwrap_or_default(),
                 }
             })
             .collect();
@@ -1779,6 +1806,7 @@ pub(crate) mod tests {
             tx: tx.clone(),
             id: 1,
             kind: v1::ClientKind::Desktop,
+            caps: crate::server::ClientCaps::default(),
         };
         for (id, accepted) in [("fini", false), ("t", true), ("hors", true)] {
             let req = v1::TerminalInput {
@@ -2230,6 +2258,7 @@ pub(crate) mod tests {
             tx,
             id: 1,
             kind: v1::ClientKind::Desktop,
+            caps: crate::server::ClientCaps::default(),
         };
         let home = tempfile::tempdir().unwrap();
         let db = crate::db::open(&home.path().join("nyris.db")).unwrap();
@@ -2299,6 +2328,7 @@ pub(crate) mod tests {
                 tx,
                 id: 1,
                 kind: v1::ClientKind::Desktop,
+                caps: crate::server::ClientCaps::default(),
             };
             let caps = crate::server::ClientCaps {
                 project,
@@ -2993,6 +3023,7 @@ pub(crate) mod tests {
             tx: mpsc::channel(4).0,
             id: 1,
             kind: v1::ClientKind::Desktop,
+            caps: crate::server::ClientCaps::default(),
         };
         let absent = || "absent".to_string();
         let mut ready = Vec::new();
@@ -3317,6 +3348,7 @@ pub(crate) mod tests {
             tx,
             id: 1,
             kind: ClientKind::Desktop,
+            caps: crate::server::ClientCaps::default(),
         };
         for stream_id in 1..=10 {
             if stream_id > 1 {
@@ -3357,7 +3389,15 @@ pub(crate) mod tests {
     /// Connexion de test `id`, de type `kind`, et ce que le démon lui envoie.
     fn test_conn(id: u64, kind: ClientKind) -> (ConnHandle, mpsc::Receiver<Envelope>) {
         let (tx, rx) = mpsc::channel(256);
-        (ConnHandle { tx, id, kind }, rx)
+        (
+            ConnHandle {
+                tx,
+                id,
+                kind,
+                caps: crate::server::ClientCaps::default(),
+            },
+            rx,
+        )
     }
 
     async fn attach_to(terminals: &Terminals, conn: &ConnHandle, id: &str) {

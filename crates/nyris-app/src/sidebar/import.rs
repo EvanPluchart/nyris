@@ -467,7 +467,7 @@ mod tests {
 
     use super::*;
     use crate::gpui_tokio::Tokio;
-    use crate::workspace::close_tests::fake_daemon_answering;
+    use crate::test_support::fake_daemon_answering;
 
     fn item(kind: &str, id: &str, bucket: v1::OrcaImportBucket) -> v1::OrcaImportItem {
         v1::OrcaImportItem {

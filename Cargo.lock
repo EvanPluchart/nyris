@@ -4898,6 +4898,7 @@ dependencies = [
  "gpui",
  "gpui-kit",
  "gpui_platform",
+ "gpui_platform_apple",
  "gpui_util",
  "image",
  "notify",
