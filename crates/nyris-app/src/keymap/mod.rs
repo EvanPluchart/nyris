@@ -312,6 +312,27 @@ mod tests {
         assert_eq!(mapped(Os::Windows), Vec::<&str>::new());
     }
 
+    /// Raccourci montré (palette, menus) : le dernier lié l'emporte. Sous macOS ⌘} ⌘{, ailleurs
+    /// Ctrl-PgSuiv / PgPréc.
+    #[test]
+    fn next_tab_shows_cmd_braces_on_mac() {
+        for (os, next, prev) in [
+            (Os::MacOs, "cmd-}", "cmd-{"),
+            (Os::Linux, "ctrl-pagedown", "ctrl-pageup"),
+            (Os::Windows, "ctrl-pagedown", "ctrl-pageup"),
+        ] {
+            let shown = |name: &str| {
+                default_bindings(os)
+                    .into_iter()
+                    .filter(|(_, action, context)| context.is_none() && action.name() == name)
+                    .map(|(keys, ..)| keys)
+                    .next_back()
+            };
+            assert_eq!(shown("nyris::NextTab"), Some(next), "{os:?}");
+            assert_eq!(shown("nyris::PrevTab"), Some(prev), "{os:?}");
+        }
+    }
+
     #[gpui::test]
     fn defaults_install_without_panic(cx: &mut TestAppContext) {
         cx.update(|cx| {

@@ -3,8 +3,11 @@
 //! La barre ne fait que lire le document : chaque geste passe par `TabArea`, puis `SpaceDoc`.
 //!
 //! D'après Orca (MIT, commit `aa011193`) : largeurs de `tab-bar/strip/tab-width-rules.ts` (88 à
-//! 220 px, les plus larges rétrécissent d'abord), couleurs dans l'ordre de `TabColorPickerRow.tsx`.
-//! Valeurs et comportement seulement, code écrit pour Nyris.
+//! 220 px, les plus larges rétrécissent d'abord), couleurs dans l'ordre de `TabColorPickerRow.tsx`,
+//! carte au survol d'un titre coupé (`TabHoverCard.tsx`) après 600 ms
+//! (`TabStripTooltipProvider.tsx`), bouton du milieu sans action par défaut à l'appui ni au
+//! relâchement (`middle-button-default-guard.ts`). Valeurs et comportement seulement, code écrit
+//! pour Nyris.
 
 use std::collections::HashSet;
 
@@ -548,7 +551,7 @@ pub(crate) fn render_bar(
                         .ghost()
                         .xsmall()
                         .dropdown_menu(|menu, _, _| {
-                            menu.menu("Nouveau terminal", Box::new(NewTerminal))
+                            menu.menu("Nouvel onglet", Box::new(NewTerminal))
                                 .menu("Commandes rapides…", Box::new(OpenQuickCommands))
                         }),
                 ),

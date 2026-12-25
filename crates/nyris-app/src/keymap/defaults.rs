@@ -203,6 +203,10 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         Os::Linux => bindings.push(("ctrl-shift-q", Box::new(Quit), None)),
         Os::Windows => bindings.push(("alt-f4", Box::new(CloseWindow), None)),
     }
+    // Onglet suivant, précédent : le chemin qui marche sur toute disposition. Lié avant ⌘} ⌘{ :
+    // sous macOS, la palette et les menus montrent ceux-là (le dernier lié l'emporte).
+    bindings.push(("ctrl-pagedown", Box::new(NextTab), None));
+    bindings.push(("ctrl-pageup", Box::new(PrevTab), None));
     if mac {
         // La touche Suppr d'un clavier Mac ; fn-⌫ est `delete`.
         bindings.push(("backspace", Box::new(DeleteSelected), Some("Sidebar")));
@@ -213,9 +217,6 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         bindings.push(("cmd-r", Box::new(RenameTab), None));
         bindings.push(("backspace", Box::new(CloseTab), Some("TabBar")));
     }
-    // Onglet suivant, précédent : le chemin qui marche sur toute disposition.
-    bindings.push(("ctrl-pagedown", Box::new(NextTab), None));
-    bindings.push(("ctrl-pageup", Box::new(PrevTab), None));
     // Barre d'onglets focalisée (spec J4 §5.10).
     bindings.push(("f2", Box::new(RenameTab), Some("TabBar")));
     bindings.push(("alt-left", Box::new(MoveTabLeft), Some("TabBar")));

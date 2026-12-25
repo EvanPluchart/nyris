@@ -437,6 +437,104 @@ async fn simulated_reboot_restores_with_separator() {
     assert_eq!(listed.len(), 1, "{listed:?}");
 }
 
+/// Redémarrage simulé avec un document v2 de trois onglets (le 2e scindé, actif, titré ; le 1er
+/// épinglé ; le 3e coloré) : disposition rendue telle quelle, mêmes terminaux, réconciliation sans
+/// effet, séparateur dans chaque terminal.
+#[tokio::test]
+async fn tabs_survive_reboot() {
+    use nyris_runtime::{layout, tabs};
+
+    let mut home = Home::start().await;
+    let conn = home.conn().await;
+    let cwd = home.workdir("onglets");
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let id = conn.terminal_create(create(shell(), &cwd)).await.unwrap();
+        ready(&conn, &id).await;
+        ids.push(id);
+    }
+    let mut doc = tabs::add_tab(None, &ids[0], None, None);
+    doc = tabs::add_tab(Some(doc), &ids[1], None, None);
+    doc = tabs::add_tab(Some(doc), &ids[3], None, Some("teal"));
+    let (first, second) = (doc.tabs[0].id.clone(), doc.tabs[1].id.clone());
+    let tab = doc.tab_mut(&second).unwrap();
+    tab.tree = layout::add_pane(Some(tab.tree.clone()), &ids[2]);
+    doc.set_title(&second, Some("serveur"));
+    doc.set_pinned(&first, true);
+    doc.activate(&second);
+    let json = tabs::to_json_doc(&doc);
+    let version = conn.layout_set(&json, None).await.unwrap();
+    home.kill_all();
+
+    home.launch_host().await;
+    home.launch_daemon().await;
+    let conn = home.conn().await;
+    for id in &ids {
+        until_alive(&conn, id).await;
+    }
+    let saved = conn.layout_get().await.unwrap();
+    assert_eq!(
+        (saved.tree_json.as_str(), saved.version),
+        (json.as_str(), version)
+    );
+    let list = conn.terminal_list().await.unwrap();
+    let mut listed: Vec<String> = list.iter().map(|t| t.terminal_id.clone()).collect();
+    listed.sort();
+    let mut expected = ids.clone();
+    expected.sort();
+    assert_eq!(listed, expected);
+    let parsed = tabs::parse_doc(&saved.tree_json).unwrap();
+    assert_eq!(parsed.as_ref(), Some(&doc));
+    assert_eq!(tabs::reconcile_doc(parsed, &list), (Some(doc), Vec::new()));
+    for id in &ids {
+        until(&conn, id, "séparateur", |l| {
+            l.iter().any(|l| l.starts_with(SEPARATOR))
+        })
+        .await;
+    }
+}
+
+/// Banc (spec J4 §5.12) : `Status.resident_bytes` du démon avant et après un terminal plein
+/// (200 colonnes, 5 000 lignes d'historique) ; budget 20 Mio.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "banc : chiffres au rapport, jamais en CI"]
+async fn bench_daemon_memory_per_terminal() {
+    let home = Home::start().await;
+    let conn = home.conn().await;
+    let before = conn.status().await.unwrap().resident_bytes;
+    let dir = home.workdir("plein");
+    let mut full = create(shell(), &dir);
+    full.cols = 200;
+    full.rows = 50;
+    let id = conn.terminal_create(full).await.unwrap();
+    ready(&conn, &id).await;
+    // Fin signalée par un fichier, puis mémoire relue jusqu'à ce qu'elle ne bouge plus : aucun
+    // instantané demandé pendant le remplissage (son encodage compterait dans la mesure).
+    let fill = "i=0; while [ $i -lt 5000 ]; do printf '%0200d\\n' $i; i=$((i+1)); done; : > fini";
+    conn.terminal_input(&id, &line(fill)).await.unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !dir.join("fini").exists() {
+        assert!(Instant::now() < deadline, "jamais rempli");
+        sleep(Duration::from_millis(100)).await;
+    }
+    let mut after = conn.status().await.unwrap().resident_bytes;
+    loop {
+        sleep(Duration::from_millis(500)).await;
+        let now = conn.status().await.unwrap().resident_bytes;
+        if now == after || Instant::now() >= deadline {
+            break;
+        }
+        after = now;
+    }
+    let delta = after.saturating_sub(before);
+    eprintln!(
+        "BANC mémoire du démon : {before} → {after} octets, +{:.1} Mio (budget 20 Mio)",
+        delta as f64 / f64::from(1 << 20)
+    );
+    assert!(delta <= 20 << 20);
+}
+
 /// Redémarrage simulé : le shell relancé, aussitôt la réponse à `List` reçue, attend l'environnement de
 /// connexion (ici lent : `.profile` dort 1 s) et le reçoit, jamais celui du démon (`NYRIS_TEST_LEAK`).
 #[cfg(unix)]

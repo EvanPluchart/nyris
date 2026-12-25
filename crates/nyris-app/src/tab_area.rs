@@ -1136,11 +1136,13 @@ impl TabArea {
         self.subscriptions.retain(|id, _| views.contains_key(id));
         let kept: HashSet<&String> = views.keys().filter_map(|id| tabs.get(id)).collect();
         self.hidden.retain(|t, _| kept.contains(t));
+        let mut created = Vec::new();
         if let Some(conn) = &conn {
             for id in &ids {
                 if !self.views.contains_key(id) {
                     let link = spawn_link(conn.clone(), id.clone(), cx);
                     self.add_view(id.clone(), link, window, cx);
+                    created.push(id.clone());
                 }
             }
             // Montrées ou chaudes : toutes rattachées à la connexion neuve.
@@ -1169,6 +1171,8 @@ impl TabArea {
         self.sync_headers(cx);
         if reload {
             self.reloaded(cx);
+        } else if !created.is_empty() {
+            self.exit_states(created, cx);
         }
         // Espace quitté : le focus n'y revient jamais (la coquille le tient).
         if !self.away && (refocus || follow) {
@@ -1211,6 +1215,36 @@ impl TabArea {
                 }
             });
         }
+    }
+
+    /// Vues recréées hors chargement (onglet stationné réaffiché, espace repris) : le flux rattaché
+    /// ne dit pas qu'un terminal est sorti en erreur pendant ce temps, la liste du démon si.
+    fn exit_states(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let Some(conn) = self.connection(cx) else {
+            return;
+        };
+        let list = Tokio::spawn(cx, async move { conn.terminal_list().await });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(list)) = list.await else {
+                return;
+            };
+            this.update(cx, |ws, cx| {
+                for info in list.iter().filter(|t| ids.contains(&t.terminal_id)) {
+                    if let Some(view) = ws.views.get(&info.terminal_id)
+                        && info.exited
+                        && !exited_zero(info)
+                    {
+                        view.update(cx, |v, cx| {
+                            if v.model.exited != Some(info.exit_code) {
+                                v.set_exited(info.exit_code, cx);
+                            }
+                        });
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn add_view(&mut self, id: String, link: Link, window: &mut Window, cx: &mut Context<Self>) {
@@ -2562,7 +2596,7 @@ mod tests {
     }
 
     /// Démon tué : la coquille attend la reconnexion (bandeau « Reconnexion… »).
-    fn go_offline(h: &mut Harness) {
+    pub(super) fn go_offline(h: &mut Harness) {
         h.daemon.stop_daemon();
         wait(h, "déconnecté", |h| {
             h.ws().read_with(h.cx, |ws, cx| ws.connection(cx).is_none())
@@ -2570,7 +2604,7 @@ mod tests {
     }
 
     /// Démon relancé : la coquille se reconnecte seule (minuteur, sans « Réessayer »).
-    fn come_back(h: &mut Harness) {
+    pub(super) fn come_back(h: &mut Harness) {
         let rt = h.cx.update(|_, cx| Tokio::handle(cx));
         rt.block_on(h.daemon.start_daemon());
         h.conn = rt.block_on(h.daemon.connect());
@@ -3283,6 +3317,60 @@ mod tests {
                 && !mru.contains(&b)
                 && !h.known(&pane)
         });
+    }
+
+    /// Sortie en erreur d'un onglet stationné : au réaffichage (sans chargement), le panneau montre
+    /// son bandeau de sortie ; le flux rattaché ne le dit pas, la liste du démon si.
+    #[gpui::test]
+    fn exit_error_in_parked_tab_shows_banner(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        shell.update(h.cx, |s, _| s.park_policy.warm = 0);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        h.ws().update_in(h.cx, |ws, w, cx| ws.new_tab(w, cx));
+        let doc = h.doc();
+        let tabs = move |h: &mut Harness| {
+            doc.read_with(h.cx, |d, _| {
+                let d = d.doc.as_ref().unwrap();
+                let ids = d.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+                (ids, d.active.clone())
+            })
+        };
+        wait(&mut h, "B montré", |h| {
+            let (ids, active) = tabs(h);
+            ids.len() == 2 && active.as_ref() == Some(&ids[1]) && h.panes().len() == 1
+        });
+        let (ids, _) = tabs(&mut h);
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        let pane = h.pane_of(&b);
+        h.ready(&pane);
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.activate(a.clone(), w, cx));
+        h.cx.executor().advance_clock(Duration::from_secs(31));
+        frame(h.cx);
+        let ws = h.ws();
+        assert!(
+            !ws.read_with(h.cx, |ws, _| ws.views.contains_key(&pane)),
+            "B stationné"
+        );
+        h.send(&pane, b"exit 3\r");
+        wait(&mut h, "sorti avec 3", |h| {
+            h.list()
+                .iter()
+                .any(|t| t.terminal_id == pane && t.exited && t.exit_code == Some(3))
+        });
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.activate(b.clone(), w, cx));
+        wait(&mut h, "bandeau de sortie", |h| {
+            h.ws().read_with(h.cx, |ws, cx| {
+                ws.views
+                    .get(&pane)
+                    .is_some_and(|v| v.read(cx).model.exited == Some(Some(3)))
+            })
+        });
+        assert_eq!(tabs(&mut h).0, [a, b], "onglet gardé");
     }
 }
 
@@ -5525,6 +5613,208 @@ mod bar_tests {
             doc.tab(&tab).and_then(|t| t.title.clone()).as_deref() == Some("api")
         });
     }
+
+    /// Trois onglets (un titre, une couleur, un épinglé), le 2e scindé, actif, son panneau droit
+    /// actif ; démon tué puis relancé : après la reconnexion, même document au démon, mêmes
+    /// terminaux vivants, même onglet et panneau actifs, texte d'avant visible.
+    #[gpui::test]
+    fn tabs_resume_after_daemon_kill(cx: &mut TestAppContext) {
+        use super::tests::{come_back, go_offline};
+
+        let Some(mut h) = with_tabs(cx, 3) else {
+            return;
+        };
+        let ids = tabs(&mut h);
+        let (first, second, third) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.activate(second.clone(), w, cx));
+        h.ws().update(h.cx, |ws, cx| ws.new_terminal(Axis::H, cx));
+        wait(&mut h, "onglet 2 scindé", |h| h.panes().len() == 2);
+        let right = h.panes()[1].clone();
+        assert_eq!(h.active(), Some(right.clone()), "panneau droit actif");
+        // Épingler le premier le garde en tête : l'ordre ne bouge pas.
+        h.ws().update(h.cx, |ws, cx| {
+            ws.toggle_pin(first.clone(), cx);
+            ws.set_color(third.clone(), Some("teal"), cx);
+        });
+        h.doc().update(h.cx, |doc, cx| {
+            doc.update(cx, |d| {
+                d.set_title(&second, Some("serveur"));
+                true
+            })
+        });
+        h.ready(&right);
+        h.type_in(&right, b"echo re\"\"prise\r");
+        wait(&mut h, "sortie", |h| {
+            h.text(&right).iter().any(|l| l.ends_with("reprise"))
+        });
+        h.cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
+        wait(&mut h, "écrit", |h| {
+            h.settled() && h.stored_doc(layout::MAIN).unwrap().active.as_ref() == Some(&second)
+        });
+        let before = h.stored_doc(layout::MAIN).unwrap();
+        assert_eq!(
+            stored_tabs(&mut h),
+            [first.clone(), second.clone(), third.clone()]
+        );
+        assert!(before.tab(&first).unwrap().pinned);
+        assert_eq!(
+            before.tab(&second).unwrap().title.as_deref(),
+            Some("serveur")
+        );
+        assert_eq!(before.tab(&third).unwrap().color, Some("teal"));
+        let live = |h: &mut Harness| {
+            let mut ids: Vec<String> = h
+                .list()
+                .into_iter()
+                .filter(|t| !t.exited)
+                .map(|t| t.terminal_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        let terminals = live(&mut h);
+        assert_eq!(terminals.len(), 4, "{terminals:?}");
+
+        go_offline(&mut h);
+        // Écran vidé pendant la coupure : le texte revient de l'instantané du démon.
+        h.view(&right).update(h.cx, |v, _| {
+            v.model = crate::terminal::model::ScreenModel::from_snapshot(&Default::default())
+        });
+        come_back(&mut h);
+        wait(&mut h, "écran rendu", |h| {
+            h.text(&right).iter().any(|l| l.ends_with("reprise"))
+        });
+        wait(&mut h, "rien en route", |h| h.settled());
+        assert_eq!(h.stored_doc(layout::MAIN).unwrap(), before);
+        assert_eq!(live(&mut h), terminals);
+        assert_eq!(active_tab(&mut h), Some(second.clone()));
+        assert_eq!(h.pane_of(&second), right);
+        assert_eq!(h.active(), Some(right));
+    }
+
+    /// Médiane et maximum.
+    fn median_max(
+        mut times: Vec<std::time::Duration>,
+    ) -> (std::time::Duration, std::time::Duration) {
+        times.sort();
+        (times[times.len() / 2], times[times.len() - 1])
+    }
+
+    /// Banc (spec J4 §5.12) : passage à un onglet chaud (vues gardées, écrans pleins), jusqu'à
+    /// l'image dessinée ; budget 16 ms.
+    #[gpui::test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    fn bench_warm_tab_switch(cx: &mut TestAppContext) {
+        let Some(mut h) = with_tabs(cx, 2) else {
+            return;
+        };
+        let ids = tabs(&mut h);
+        for tab in &ids {
+            h.ws()
+                .update_in(h.cx, |ws, w, cx| ws.activate(tab.clone(), w, cx));
+            let pane = h.pane_of(tab);
+            h.ready(&pane);
+            h.type_in(&pane, b"seq 1 300\r");
+            wait(&mut h, "écran plein", |h| {
+                h.text(&pane).iter().any(|l| l == "300")
+            });
+        }
+        let panes: Vec<String> = ids.iter().map(|t| h.pane_of(t)).collect();
+        let mut times = Vec::new();
+        for i in 0..21 {
+            let tab = ids[i % 2].clone();
+            let start = std::time::Instant::now();
+            h.ws().update_in(h.cx, |ws, w, cx| ws.activate(tab, w, cx));
+            h.cx.update(|window, cx| window.draw(cx).clear(cx));
+            times.push(start.elapsed());
+            frame(h.cx);
+            let ws = h.ws();
+            let warm = ws.read_with(h.cx, |ws, _| panes.iter().all(|p| ws.views.contains_key(p)));
+            assert!(warm, "les deux onglets chauds");
+        }
+        let (median, max) = median_max(times);
+        eprintln!("BANC onglet chaud : médiane {median:?}, max {max:?} (budget 16 ms)");
+        assert!(median <= std::time::Duration::from_millis(16));
+    }
+
+    /// Banc (spec J4 §5.12) : onglet stationné (120 × 40, 5 000 lignes d'historique) réaffiché,
+    /// jusqu'à la première image qui montre son écran ; budget 100 ms.
+    #[gpui::test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    fn bench_parked_tab_first_frame(cx: &mut TestAppContext) {
+        let Some(mut h) = with_tabs(cx, 2) else {
+            return;
+        };
+        let shell = h.shell.clone().unwrap();
+        shell.update(h.cx, |s, _| s.park_policy.warm = 0);
+        let ids = tabs(&mut h);
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.activate(b.clone(), w, cx));
+        let pane = h.pane_of(&b);
+        h.ready(&pane);
+        // Fenêtre taillée pour une grille de 120 × 40 : taille d'une cellule tirée de deux mesures.
+        let grid_at = |h: &mut Harness, w: f32, ht: f32| {
+            h.cx.simulate_resize(gpui::size(px(w), px(ht)));
+            frame(h.cx);
+            h.view(&pane).read_with(h.cx, |v, _| v.grid_size())
+        };
+        let (c1, r1) = grid_at(&mut h, 1200., 800.);
+        let (c2, r2) = grid_at(&mut h, 1600., 1100.);
+        let (cw, ch) = (400. / f32::from(c2 - c1), 300. / f32::from(r2 - r1));
+        let mut w = 1200. + (120. - f32::from(c1) + 0.5) * cw;
+        let mut ht = 800. + (40. - f32::from(r1) + 0.5) * ch;
+        let mut grid = grid_at(&mut h, w, ht);
+        // Arrondi de la grille : quelques demi-cellules de correction.
+        for _ in 0..4 {
+            if grid == (120, 40) {
+                break;
+            }
+            w -= (f32::from(grid.0) - 120.) * cw / 2.;
+            ht -= (f32::from(grid.1) - 40.) * ch / 2.;
+            grid = grid_at(&mut h, w, ht);
+        }
+        assert_eq!(grid, (120, 40), "fenêtre {w} × {ht}");
+        h.type_in(&pane, b"seq 1 5000\r");
+        wait(&mut h, "5 000 lignes", |h| {
+            h.text(&pane).iter().any(|l| l == "5000")
+        });
+        h.ready(&pane);
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.activate(a.clone(), w, cx));
+        h.cx.executor()
+            .advance_clock(std::time::Duration::from_secs(31));
+        frame(h.cx);
+        let ws = h.ws();
+        assert!(
+            !ws.read_with(h.cx, |ws, _| ws.views.contains_key(&pane)),
+            "B stationné"
+        );
+        let start = std::time::Instant::now();
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.activate(b.clone(), w, cx));
+        let deadline = start + std::time::Duration::from_secs(10);
+        loop {
+            h.cx.update(|window, cx| window.draw(cx).clear(cx));
+            h.cx.run_until_parked();
+            let shown = h.ws().read_with(h.cx, |ws, _| ws.views.get(&pane).cloned());
+            if shown.is_some_and(|v| {
+                v.read_with(h.cx, |v, _| {
+                    v.model.visible_text().iter().any(|l| l == "5000")
+                })
+            }) {
+                h.cx.update(|window, cx| window.draw(cx).clear(cx));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "écran jamais rendu");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let first = start.elapsed();
+        eprintln!("BANC onglet stationné, première image : {first:?} ({grid:?}, budget 100 ms)");
+        assert!(first <= std::time::Duration::from_millis(100));
+    }
 }
 
 /// Stationnement des onglets cachés (spec J4 §5.5) sur un faux démon qui note les flux ouverts et
@@ -5863,5 +6153,47 @@ mod parking_tests {
             p.cx.debug_bounds("terminal-a").is_some(),
             "montré une fois chargé"
         );
+    }
+
+    /// Banc (spec J4 §5.12) : fenêtre entière redessinée avec 1 puis 200 onglets (barre comprise,
+    /// rien en cache) ; budget de la barre 4 ms. Médianes sur 21 images.
+    #[gpui::test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    fn bench_paint_200_tabs(cx: &mut TestAppContext) {
+        let mut p = setup(cx, Policy::default());
+        let median = |p: &mut Park, n: usize| {
+            let ids: Vec<String> = (0..n).map(|i| format!("x{i}")).collect();
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            p.tabs(&ids);
+            let mut times: Vec<Duration> = (0..21)
+                .map(|_| {
+                    p.cx.update(|window, cx| {
+                        window.refresh();
+                        let start = std::time::Instant::now();
+                        window.draw(cx).clear(cx);
+                        start.elapsed()
+                    })
+                })
+                .collect();
+            times.sort();
+            times[times.len() / 2]
+        };
+        let one = median(&mut p, 1);
+        let all = median(&mut p, 200);
+        let bar = all.saturating_sub(one);
+        eprintln!(
+            "BANC 200 onglets : fenêtre {all:?}, 1 onglet {one:?}, barre ≈ {bar:?} (budget 4 ms)"
+        );
+        // Pour l'estimation de la mémoire de l'app (rapport) : tailles en place, tas non compté.
+        eprintln!(
+            "TAILLES : Tab {} o, Node {} o, TerminalInfo {} o, Info {} o, Row {} o, StyleRun {} o",
+            std::mem::size_of::<Tab>(),
+            std::mem::size_of::<Node>(),
+            std::mem::size_of::<v1::TerminalInfo>(),
+            std::mem::size_of::<crate::space_doc::Info>(),
+            std::mem::size_of::<v1::Row>(),
+            std::mem::size_of::<v1::StyleRun>(),
+        );
+        assert!(bar <= Duration::from_millis(4));
     }
 }
