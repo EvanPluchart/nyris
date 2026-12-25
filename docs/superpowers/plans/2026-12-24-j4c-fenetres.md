@@ -501,9 +501,12 @@ Règles du dépôt et de la machine (reprises de J4a) :
     Réglages n'est jamais dans le registre : ni compté, ni cible, ni écrit.
   - **`pub(crate) fn windows::claim_space(space: &str, by: &str, cx: &mut App)`**. Avant tout montage, elle appelle
     **directement** `Shell::release_space(space)` sur toute **autre** fenêtre, que l'espace y soit affiché ou
-    seulement gardé chaud dans `areas`. Les vues sont lâchées tout de suite et `TerminalDetach` est envoyé, pour que
-    le détachement précède le rattachement (pas d'événement différé). Elle saute `by` : la fenêtre en cours de mise
-    à jour n'est pas joignable par son handle. L'appelant lâche lui-même ses propres vues.
+    seulement gardé chaud dans `areas`. Les vues sont lâchées tout de suite (pas d'événement différé) ; leurs
+    `TerminalDetach` partent ensuite, de leurs tâches Tokio. Elle saute `by` : la fenêtre en cours de mise à jour
+    n'est pas joignable par son handle. L'appelant lâche lui-même ses propres vues.
+    **Décision (revue T2) :** l'ordre `TerminalDetach` (A) / `TerminalAttach` (B) n'est pas exigé : le démon tient
+    chaque flux par `(connexion, stream_id)`, les ids ne se répètent pas, et un détachement ne touche ni vues ni
+    pilote.
   - **`Shell::activate_workspace`.** Espace montré par une autre fenêtre complète : `activate_window` de celle-ci, et
     rien d'autre. Sinon, comme avant, via `claim_space`.
     `jump::activate_tab` (onglet d'un autre espace) passe par le même refus avant tout `doc.activate`.
@@ -614,8 +617,8 @@ Règles du dépôt et de la machine (reprises de J4a) :
   - `activating_space_shown_elsewhere_focuses_it` : fenêtre A sur `a`, B sur `b`. Dans B, activer `a` → B montre
     toujours `b`, A toujours `a`, aucun `TerminalAttach` neuf, et `cx.active_window() == A`. La plateforme de test ne
     suit `activate_window` que si le test l'appelle : compter les appels, et le dire au rapport.
-  - `claim_drops_warm_views_first` : A a visité `x` puis `y` (vues de `x` chaudes dans `areas`) ; B active `x` → pour
-    chaque terminal de `x`, le journal note `TerminalDetach` (A) avant `TerminalAttach` (B) ; `A.areas` n'a plus `x`.
+  - `claim_drops_warm_views_first` : A a visité `x` puis `y` (vues de `x` chaudes dans `areas`) ; B active `x` →
+    `A.areas` n'a plus `x` avant le montage de B, et un `TerminalDetach` (A) arrive (ordre avec l'attache libre).
   - `duplicate_space_records_restore_once` : deux enregistrements `Full` sur `a` → la seconde fenêtre est vide.
   - `sidebar_marks_space_in_other_window` : deux fenêtres ; chaque barre surligne son espace ; la carte de l'autre
     porte « Dans une autre fenêtre », aussi dans son libellé AccessKit (`a11y_tree`, `a11y_role` de

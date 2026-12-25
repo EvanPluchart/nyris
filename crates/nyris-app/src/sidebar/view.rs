@@ -486,7 +486,16 @@ impl SidebarView {
 
     /// Ouvre le menu de la ligne `key` (carte, en-tête de projet ou de groupe, ligne en attente,
     /// worktree masqué ; rien sur une autre), ancré sous elle, focus sur sa première entrée.
-    fn open_menu(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Entrées du menu ouvert (tests).
+    #[cfg(test)]
+    pub(crate) fn menu_items(&self) -> Vec<MenuItem> {
+        self.menu
+            .as_ref()
+            .map(|m| m.items.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn open_menu(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
         let as_menu = |items: Vec<org::Item>| items.into_iter().map(MenuItem::Org);
         let items = match (key.strip_prefix("ws:"), m.snapshot()) {
@@ -1634,7 +1643,10 @@ impl Render for SidebarView {
         let menu = self.menu_el(&plan, cx);
         let options = self.options_el(&state, cx);
         let filter = self.filter_button_el(&state, cx);
-        let invite = super::setup_invite::card(self.model.read(cx), cx);
+        let invite = self
+            .active
+            .as_deref()
+            .and_then(|space| super::setup_invite::card(self.model.read(cx), space, cx));
         let theme = cx.theme();
         // Largeur : celle du panneau de la coquille, que sa poignée règle.
         v_flex()
@@ -3587,7 +3599,8 @@ mod tests {
     #[gpui::test]
     fn hidden_project_hides_active_space(cx: &mut TestAppContext) {
         let mut s = setup(cx);
-        s.model.update(s.cx, |m, cx| m.set_active("old", cx));
+        s.view
+            .update(s.cx, |v, cx| v.set_active(Some("old".into()), cx));
         s.frame();
         assert!(s.bounds("ws:old").is_none());
         assert!(s.bounds("hidden:p-old").is_some());

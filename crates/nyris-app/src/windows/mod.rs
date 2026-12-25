@@ -292,6 +292,12 @@ impl Link {
         if let Some(open) = ws.open.remove(id) {
             ws.open.insert(adopted.0.clone(), open);
         }
+        if let Some(hidden) = self.hidden.remove(id) {
+            self.hidden.insert(adopted.0.clone(), hidden);
+        }
+        if self.floating_in.as_deref() == Some(id) {
+            self.floating_in = Some(adopted.0.clone());
+        }
         self.schedule_save(cx);
         Some(adopted)
     }
@@ -648,7 +654,8 @@ pub(crate) fn park_due(cx: &mut App) {
 }
 
 /// Avant que `by` monte `space` : toute autre fenêtre le lâche, affiché ou gardé chaud (vues
-/// lâchées, flux détachés avant le rattachement de `by`). `by` est sautée : c'est elle qu'on met à
+/// lâchées ; leurs flux se détachent ensuite, sans ordre avec le rattachement de `by` : le démon
+/// tient chaque flux à part). `by` est sautée : c'est elle qu'on met à
 /// jour, l'appelant lâche lui-même ses vues.
 pub(crate) fn claim_space(space: &str, by: &str, cx: &mut App) {
     let Some(link) = Link::global(cx) else {
@@ -1700,6 +1707,30 @@ pub(crate) mod tests {
                 .iter()
                 .any(|l| l.starts_with("api") && l.contains("autre fenêtre"))
         );
+    }
+
+    /// C2 par le menu : A montre `w2`, B `feat-a` (deux espaces avec terminaux) ; dans chaque
+    /// fenêtre, ni l'un ni l'autre n'offre « Mettre en veille… ».
+    #[gpui::test]
+    fn sleep_menu_refused_for_space_in_any_window(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        let b = new_win(cx, &link);
+        show(cx, &b, "feat-a");
+        assert_eq!(shown(cx, &a).as_deref(), Some("w2"));
+        for (win, id) in [(&a, "w2"), (&a, "feat-a"), (&b, "w2"), (&b, "feat-a")] {
+            let key = format!("ws:{id}");
+            let items = in_win(cx, win, move |s, w, cx| {
+                s.sidebar.update(cx, |v, cx| {
+                    v.open_menu(key, w, cx);
+                    v.menu_items()
+                })
+            });
+            assert!(!items.is_empty(), "menu de {id}");
+            let sleep = crate::sidebar::menu::MenuItem::Org(crate::sidebar::org::Item::Sleep);
+            assert!(!items.contains(&sleep), "{id} montré : pas de veille");
+        }
     }
 
     /// B fermée : `ui.windows` sans elle après 500 ms, l'app vit.

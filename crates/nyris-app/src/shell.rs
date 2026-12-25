@@ -574,8 +574,9 @@ impl Shell {
     }
 
     /// Une autre fenêtre prend `space` : sa zone, affichée ou gardée chaude, lâche ses vues tout
-    /// de suite (flux détachés avant le rattachement de l'autre) et part ; affichée, la fenêtre
-    /// passe à l'état vide. Le focus qui y était revient à la racine.
+    /// de suite et part (ses flux se détachent ensuite, dans leurs tâches ; l'ordre avec le
+    /// rattachement de l'autre est sans effet : flux distincts) ; affichée, la fenêtre passe à
+    /// l'état vide. Le focus qui y était revient à la racine.
     pub(crate) fn release_space(
         &mut self,
         space: &str,
@@ -645,8 +646,8 @@ impl Shell {
             };
             (layout::workspace_layout(id), path)
         };
-        // Un espace par fenêtre : les autres lâchent le leur (gardé chaud compris) avant tout
-        // rattachement ici.
+        // Un espace par fenêtre : les autres lâchent leurs vues (gardé chaud compris) avant le
+        // montage ici.
         crate::windows::claim_space(id, &self.window_id, cx);
         let focus = focus || self.region(Region::Main).contains_focused(window, cx);
         // L'espace quitté garde ses vues selon la règle de stationnement (spec J4 §5.5), son
