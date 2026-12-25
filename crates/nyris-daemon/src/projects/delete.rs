@@ -138,7 +138,7 @@ async fn dirty_files(
     shared: &[String],
     env: &[(String, String)],
 ) -> Result<Vec<String>, v1::Error> {
-    let args = ["status", "--porcelain", "-z"];
+    let args = git::status_args(&["status", "--porcelain", "-z"], env);
     let out = git::git_with(worktree, &args, &[], Mode::Read, env).await?;
     let ours = |path: &str| {
         let rel = path.trim_end_matches('/');
@@ -826,37 +826,53 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn embedded_submodule_stays_silent_unapproved() {
-        let f = fixture("x", "tester/x");
-        let dir = f._dir.path();
-        let inner = f.path.join("dedans");
-        sh_git(&f.path, &["init", "-q", "dedans"]);
-        std::fs::write(inner.join(".gitattributes"), "g filter=e\n").unwrap();
-        std::fs::write(inner.join("g"), "x\n").unwrap();
-        sh_git(&inner, &["add", "-A"]);
-        sh_git(&inner, &["commit", "-q", "--no-verify", "-m", "g"]);
-        sh_git(&f.path, &["add", "dedans"]);
-        sh_git(
-            &f.path,
-            &["commit", "-q", "--no-verify", "-m", "sous-module"],
-        );
-        let touch = |m: &str| format!("touch '{}'", dir.join(m).display());
-        sh_git(&inner, &["config", "core.fsmonitor", &touch("SFSM")]);
-        sh_git(
-            &inner,
-            &[
-                "config",
-                "filter.e.clean",
-                &format!("{}; cat", touch("SCLEAN")),
-            ],
-        );
-        let stamp = std::process::Command::new("touch")
-            .args(["-m", "-t", "202001010000"])
-            .arg(inner.join("g"))
-            .status();
-        assert!(stamp.unwrap().success());
-        checked(&f.ctx).await;
-        assert!(!dir.join("SFSM").exists(), "fsmonitor du sous-module lancé");
-        assert!(!dir.join("SCLEAN").exists(), "filtre du sous-module lancé");
+        // Dépôt embarqué seul ; `ignore = none` dans `.gitmodules` (suivi) ; `submodule.<n>.ignore=none` local :
+        // les deux derniers passent devant `diff.ignoreSubmodules=all`, pas devant `--ignore-submodules=all`.
+        for variant in ["embarqué", "gitmodules", "local"] {
+            let f = fixture("x", "tester/x");
+            let dir = f._dir.path();
+            let inner = f.path.join("dedans");
+            sh_git(&f.path, &["init", "-q", "dedans"]);
+            std::fs::write(inner.join(".gitattributes"), "g filter=e\n").unwrap();
+            std::fs::write(inner.join("g"), "x\n").unwrap();
+            sh_git(&inner, &["add", "-A"]);
+            sh_git(&inner, &["commit", "-q", "--no-verify", "-m", "g"]);
+            if variant != "embarqué" {
+                let ignore = if variant == "gitmodules" {
+                    "\tignore = none\n"
+                } else {
+                    ""
+                };
+                let modules =
+                    format!("[submodule \"dedans\"]\n\tpath = dedans\n\turl = ./dedans\n{ignore}");
+                std::fs::write(f.path.join(".gitmodules"), modules).unwrap();
+                sh_git(&f.path, &["add", ".gitmodules"]);
+            }
+            if variant == "local" {
+                sh_git(&f.repo, &["config", "submodule.dedans.ignore", "none"]);
+            }
+            sh_git(&f.path, &["add", "dedans"]);
+            let commit = ["commit", "-q", "--no-verify", "-m", "sous-module"];
+            sh_git(&f.path, &commit);
+            let touch = |m: &str| format!("touch '{}'", dir.join(m).display());
+            sh_git(&inner, &["config", "core.fsmonitor", &touch("SFSM")]);
+            let clean = format!("{}; cat", touch("SCLEAN"));
+            sh_git(&inner, &["config", "filter.e.clean", &clean]);
+            let stamp = std::process::Command::new("touch")
+                .args(["-m", "-t", "202001010000"])
+                .arg(inner.join("g"))
+                .status();
+            assert!(stamp.unwrap().success());
+            checked(&f.ctx).await;
+            assert!(
+                !dir.join("SFSM").exists(),
+                "{variant} : fsmonitor du sous-module lancé"
+            );
+            assert!(
+                !dir.join("SCLEAN").exists(),
+                "{variant} : filtre du sous-module lancé"
+            );
+        }
     }
 
     #[test]

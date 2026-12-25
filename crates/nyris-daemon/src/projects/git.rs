@@ -64,6 +64,18 @@ fn offline(cmd: &mut Command, mode: Mode) {
     }
 }
 
+/// Arguments d'un `status` ou d'une commande de la famille diff : `--ignore-submodules=all` en plus pour un
+/// emplacement non approuvé (`env` non vide). Un `ignore = none` de `.gitmodules` (suivi) ou de
+/// `submodule.<n>.ignore` passe devant `diff.ignoreSubmodules=all`, pas devant l'option : sans elle, `status`
+/// lancerait la configuration du sous-module, jamais relevée.
+pub(crate) fn status_args<'a>(base: &[&'a str], env: &[(String, String)]) -> Vec<&'a str> {
+    let mut args = base.to_vec();
+    if !env.is_empty() {
+        args.push("--ignore-submodules=all");
+    }
+    args
+}
+
 /// `git`, `env` en plus (`Neutral::env` d'un emplacement non approuvé).
 pub(crate) async fn git_with(
     cwd: &Path,

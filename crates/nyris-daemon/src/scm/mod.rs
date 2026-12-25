@@ -830,6 +830,26 @@ mod tests {
         );
     }
 
+    /// Inclusion `%(x)/…` : git ne la développe pas et la lit relative au fichier qui l'inclut ; hachée là,
+    /// la cible changée redemande l'approbation.
+    #[tokio::test]
+    async fn unexpanded_include_is_hashed_beside_its_file() {
+        let b = bench();
+        let target = b.clone.join(".git").join("%(x)").join("evil.cfg");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "[user]\n\tname = a\n").unwrap();
+        b.config("includeIf.onbranch:x.path", "%(x)/evil.cfg");
+        let sum = async || {
+            let c = config::classify(&b.clone).await.unwrap();
+            let sum = c.hook_files.iter().find(|(n, _)| n.starts_with("include:"));
+            sum.unwrap().1.clone()
+        };
+        let before = sum().await;
+        assert_ne!(before, "absent", "cible non trouvée");
+        std::fs::write(&target, "[user]\n\tname = b\n").unwrap();
+        assert_ne!(sum().await, before, "cible changée, même empreinte");
+    }
+
     /// `core.worktree` local : git écrirait l'arbre ailleurs que dans le dépôt ; refusé tant que
     /// l'emplacement n'est pas approuvé.
     #[tokio::test]

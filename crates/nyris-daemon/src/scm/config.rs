@@ -381,15 +381,17 @@ fn is_core_worktree(key: &str) -> bool {
 }
 
 /// Fichier qu'une inclusion de valeur `value`, lue dans le fichier `from`, désigne, comme git le résout :
-/// `~…` et `%(prefix)…` développés par git lui-même (`--type=path`, sur un fichier vide : une clé du dépôt
-/// ne passe pas devant `--default`) ; relatif, depuis le dossier de `from`. Échec de git : refus
+/// `~…` et `%(prefix)/…` développés par git lui-même (`--type=path`, sur un fichier absent : une clé du
+/// dépôt ne passe pas devant `--default`) ; relatif (rendu ou non par git), depuis le dossier de `from`. Échec de git : refus
 /// (`git_hooks_unreadable`), l'emplacement ne peut pas être approuvé.
 async fn include_target(workspace: &Path, from: &Path, value: &str) -> Result<PathBuf, v1::Error> {
-    if !value.starts_with('~') && !value.starts_with("%(") {
-        return Ok(from.parent().unwrap_or(workspace).join(value));
+    let beside = |path: &Path| from.parent().unwrap_or(workspace).join(path);
+    // Git ne développe que ceux-là ; tout autre `%(…)` reste relatif au fichier qui l'inclut.
+    if !value.starts_with('~') && !value.starts_with("%(prefix)/") {
+        return Ok(beside(Path::new(value)));
     }
-    // ponytail: `NUL` sous Windows, non essayé (tests unix seulement).
-    let empty = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    // Fichier qui n'existe jamais (`--default` rend la valeur, code 0), sur tout système.
+    let empty = git::no_hooks_dir().join("empty.cfg");
     let args: Vec<OsString> = vec![
         "config".into(),
         "--file".into(),
@@ -405,7 +407,7 @@ async fn include_target(workspace: &Path, from: &Path, value: &str) -> Result<Pa
     };
     let out = read(workspace, args).await.map_err(unresolved)?;
     let out = String::from_utf8(out).map_err(|_| unreadable(workspace))?;
-    git::line(out)
+    Ok(beside(&git::line(out)?))
 }
 
 /// Chemin d'une ligne rendue par `git <args>` dans `cwd`, refusé hors UTF-8.

@@ -375,7 +375,7 @@ async fn advance(
         false => env.to_vec(),
     };
     let env = env.as_slice();
-    let args = ["status", "--porcelain", "--untracked-files=no"];
+    let args = git::status_args(&["status", "--porcelain", "--untracked-files=no"], env);
     let status = git::git_with(&owner.path, &args, &[], Mode::Read, env).await?;
     if !status.is_empty() {
         return Ok(Some(Refresh::SkippedDirtyWorktree));
