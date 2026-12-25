@@ -54,7 +54,8 @@ shell-recipe-driver.ts}` (une machine créée mais rejetée est détruite, pas l
 - **Portées** : la spec (§5.9) ne classe pas les requêtes `Environment*`. Elles sont classées par famille (J11a1 T6) :
   créer, suspendre, reprendre et réparer un environnement exécutent seulement des scripts **déjà approuvés**, comme
   `SetupRun` (`control`) ; détruire est destructif (geste humain) ; les listes et le docteur d'environnement sont des
-  lectures.
+  lectures. **Amendement (pré-vol J11, C6)** : créer → `SCOPE_LOCAL_ONLY` (première installation d'un démon
+  géré, spec §5.9 l. 535), réparer → `SCOPE_HUMAN_GESTURE` (table ci-dessous).
 
 ## Numéros
 
@@ -78,7 +79,9 @@ Table de J11a1, ligne J11l (nombres réels) :
 | Requête | Portée |
 |---|---|
 | `EnvironmentList`, `RecipeList`, `EnvironmentDoctor` | `SCOPE_READ` |
-| `EnvironmentCreate`, `EnvironmentSuspend`, `EnvironmentResume`, `EnvironmentRecover`, `RecipeDoctor` | `SCOPE_CONTROL` (scripts approuvés seulement) |
+| `EnvironmentSuspend`, `EnvironmentResume`, `RecipeDoctor` | `SCOPE_CONTROL` (scripts approuvés seulement) |
+| `EnvironmentCreate` | `SCOPE_LOCAL_ONLY` — **Amendement (pré-vol J11, C6)** : première installation d'un démon géré (spec §5.9) |
+| `EnvironmentRecover` | `SCOPE_HUMAN_GESTURE` — **Amendement (pré-vol J11, C6)** : comme `MANAGED_RECOVER` de J11i |
 | `EnvironmentDestroy` | `SCOPE_HUMAN_GESTURE` |
 
 ## Règles du coordinateur

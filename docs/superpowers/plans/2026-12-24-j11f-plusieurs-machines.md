@@ -80,7 +80,7 @@ Table de J11a1, ligne J11f (nombres réels) :
 - `Error` (`worktree.proto`) **8** `host_id`.
 - `ProjectSettings` **22** `new_workspaces_on`, 23 réserve ; `ProjectSettingsSet` **11** `new_workspaces_on`, 12
   réserve.
-- Champs de messages existants (**140–149**) : `Status` 140 `machine_name` ; `Device` 140 `app_control` ;
+- Champs de messages existants (**140–149**) : `Status` 140 `machine_name` ; `Device.app_control` : **Amendement (pré-vol J11, C1)** champ 13 de J11a1, repris tel quel, rien déclaré ici ;
   `TerminalInfo` 140 `pilot_label`, 141 `pilot_kind`.
 - `RemoteHost` (`link.proto`, créé par J11a1) : **50** `snapshot_at_ms`.
 - Aucune migration (colonnes de `0016_link.sql`). Capacité `hosts.v1`.
@@ -204,7 +204,7 @@ link.proto,cli.proto,worktree.proto,terminal.proto}`, `crates/nyris-protocol/src
       `HostSnapshot { string host_id = 1; bytes snapshot = 2; int64 at_ms = 3; }`.
   - `daemon.proto` : variantes `Request` 312–325, `Response` 152–155, `Event` 48–51 (noms ci-dessus), chaque requête
     avec son option `(nyris.scope)` (table « Portées ») ; `AppCommandSend` passe à `SCOPE_CONTROL` ; `Status`
-    `string machine_name = 140;` ; `Device` `bool app_control = 140;`.
+    `string machine_name = 140;` ; rien sur `Device` (**Amendement (pré-vol J11, C1)** : `bool app_control = 13` existe depuis J11a1).
   - `terminal.proto` : `TerminalInfo` `string pilot_label = 140; string pilot_kind = 141;`.
   - `worktree.proto` : `Error` `string host_id = 8;` ; `ProjectSettings` `string new_workspaces_on = 22;` ;
     `ProjectSettingsSet` `optional string new_workspaces_on = 11;` (`""` : locale ; `auto` ; ou un `host_id`).
@@ -601,7 +601,9 @@ review/panel.rs,main.rs}`, le `Info.plist` du paquet `Nyris.app` (J6c, `CFBundle
   `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 --workspace -- --test-threads=3`, `nice -n 10 cargo clippy
   -j 3 --workspace --all-targets -- -D warnings`, clippy Windows du démon, `cargo fmt --all --check`.
 - [ ] **Step 5 :** commit « J11f : bout en bout, goldens de l'atelier, features.md ».
-- [ ] **Step 6 : étiquette du cœur** (règle de J11b T10) : après la fusion de J11f, si J11i est **déjà** fusionné, poser
+- [ ] **Step 6 : étiquette du cœur** (règle de J11b T10) — **Amendement (pré-vol J11, C2)** : J11i est toujours fusionné après J11f
+  (ses tâches 10–12 attendent la fusion de J11f) : J11f ne pose aucune étiquette, J11i T12 pose `link-v1.2`. Texte
+  d'origine : après la fusion de J11f, si J11i est **déjà** fusionné, poser
   l'étiquette annotée `link-v1.2` sur le commit de fusion et la pousser ; sinon J11i la pose. J11g et J11h partent de
   `link-v1.2`.
 

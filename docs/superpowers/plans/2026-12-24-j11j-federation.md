@@ -59,7 +59,7 @@ Table de J11a1, ligne J11j (nombres réels) :
 - `Event` **59…60** : réserve.
 - `ProjectSettings` 26–27, `ProjectSettingsSet` 15–16 : réserve.
 - Champs de messages de J10 (**160–169**) : `WorkerStart` 160 `on` ; `Worker` 160 `host_id` ; message de courrier de
-  J10a (`OrchMessage`, nom relevé dans `orch.proto`) 160 `from_host`, 161 `to_host` ; `ActivityEvent` 160 `host_id`.
+  J10a (`OrchMessage`, nom relevé dans `orchestration.proto` ; **Amendement (pré-vol J11, C9)** : fichier réel de J10a) 160 `from_host`, 161 `to_host` ; `ActivityEvent` 160 `host_id`.
 - `Delegation` (`link.proto`) : **70** `run_id`, **71** `dispatch_id`.
 - Aucune migration (`orch_dispatches.host_id`, `coordinator_host` de `0016_link.sql`). Capacité `federation.v1`.
 - Codes : `caps_unavailable` (hôte sans `federation.v1`) ; `placement_unsupported` retiré.
@@ -92,7 +92,7 @@ Ordre : **1 → 2 → 3 → 4 → 5 → 6 → 7**, une voie (un agent lourd ; J1
 
 | Tâche | Fichiers touchés |
 |---|---|
-| 1 | `proto/nyris/v1/{hosts.proto,daemon.proto,link.proto,orch.proto}`, `nyris-protocol/src/lib.rs`, `nyris-daemon/src/{orch/federation/{mod.rs,peer.rs},link/scope.rs,server.rs}` |
+| 1 | `proto/nyris/v1/{hosts.proto,daemon.proto,link.proto,orchestration.proto}` (Amendement (pré-vol J11, C9)), `nyris-protocol/src/lib.rs`, `nyris-daemon/src/{orch/federation/{mod.rs,peer.rs},link/scope.rs,server.rs}` |
 | 2 | `nyris-daemon/src/{orch/federation/mail.rs,orch/mail.rs,orch/workers/start.rs,orch/workers/launch.rs}` |
 | 3 | `nyris-daemon/src/{orch/federation/remote.rs,orch/workers/{item.rs,settle.rs}}` |
 | 4 | `nyris-app/src/orch/*`, activité de J10c, `nyris-cli/src/orch_workers.rs` |

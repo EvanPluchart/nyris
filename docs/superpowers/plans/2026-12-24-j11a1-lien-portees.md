@@ -489,6 +489,10 @@ Repris de la spec, mot pour mot pour ce qui touche J11a1.
   - `activity_events` : `ADD COLUMN snoozed_until INTEGER`, `ADD COLUMN settled_at INTEGER` ;
   - `terminals` : `ADD COLUMN opened_by TEXT` (`<device_id>:<genre>` pour un terminal ouvert par le lien, `NULL` en
     local ; ajout de ce plan, pour la règle `peer` de la tâche 6).
+  - **Amendement (pré-vol J11, C4)** : `devices` : `ADD COLUMN notify_detailed INTEGER NOT NULL DEFAULT 0` (J11c) ; `managed_servers`
+    gagne `joined_existing INTEGER NOT NULL DEFAULT 0` après `last_error` (J11i T6, T7 : un démon rejoint refuse mise à
+    jour, retour, réparation, oubli avec désinstallation) ; `remote_hosts` gagne `snapshot_at_ms INTEGER` après
+    `snapshot` (J11f T3) ; `migration_j11_tables` attend ces colonnes.
   - Aucune ligne de `daemon_settings` : les clés `link.*`, `relay.*`, `notify.*`, `machine.name`, `terminal.linux.*`,
     `agents.hibernateAfterHours` sont lues par leur plan, absentes = défaut.
 - [ ] **Step 1 : tests rouges** (`tests/db.rs`) : `migration_j11_tables` (`PRAGMA table_info` de chaque table neuve →
@@ -760,7 +764,10 @@ sites de J8b et J10 qui rendent `confirmation_required` ; Test : `#[cfg(test)]` 
     `LocalOnly`), `pub fn peer_allowed(m: &request::Method) -> bool` (idem, sans `_`), `pub fn method_name(m:
     &request::Method) -> &'static str` (nom protobuf du champ, pour le journal d'accès), `pub const UNANNOTATED:
     &[&str]`. `lib.rs` : `pub mod scope { include!(concat!(env!("OUT_DIR"), "/scopes.rs")); }`.
-  - `daemon.proto` : toutes les variantes de J0 à J11c annotées par familles (spec §5.9), table ci-dessous. Une variante
+  - `daemon.proto` : toutes les variantes **existantes** (J0 à J10 et le contrat J11a1/J11a2 de la tâche 1) annotées par familles (spec
+    §5.9), table ci-dessous (**Amendement (pré-vol J11, C3)** : les noms de J11b, J11c et J11f dans la table sont la valeur que **leur**
+    plan écrit, avec ses lignes de `sensitive_requests_classified` ; ici, ce test ne cite que des variantes qui
+    existent). Une variante
     ajoutée plus tard (J11f et suivants, J12…) porte son option dans son plan ; `SCOPE_LOCAL_ONLY` écrit est le défaut
     d'une capacité que sa spec ne classe pas.
 
