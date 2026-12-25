@@ -54,6 +54,22 @@ Aucun code GPL lu.
   au courtier) : un chat sans humain de J13a (`Chats::create_unattended`, rôle `Worker`, profil fermé, courtier), inscrit
   comme affectation de J10 (`target_kind 'chat'`) pour la reprise et la vue ; niveau par étape (`permission`, défaut
   « Défaut »), « Accès complet » refusé à l'analyse si le workflow a un déclencheur d'entrée de tiers.
+  **Amendement (pré-vol J13, C2)** : rôle **`Run`**, pas `Worker` : J13a T7 laisse `Worker` hors du courtier (chemin
+  de J7) et ne donne l'accès complet qu'à `Run` sans `bot_id`. Une étape `agent` est donc
+  `Chats::create_unattended(UnattendedLaunch { role: Run, run_id: Some(<ligne automation_runs de l'exécution>),
+  bot_id: None, … })`, toujours inscrite comme affectation de J10 (`target_kind 'chat'`) ; courtier, profil fermé,
+  liste `role_read_only` de `Run`, attente de 24 h et règle d'accès complet de J13a s'appliquent sans changement.
+  Partout où ce plan écrit « rôle `Worker` », lire `Run`. Plusieurs chats d'étape partagent le `run_id` d'une même
+  exécution (et tournent en parallèle sous `max_parallel`) : les écritures de cycle de vie de J13a sur
+  `automation_runs` (fin → `completed`/`failed`, `waiting{permission}` → `waiting`, 24 h → `expired`, reprise au
+  redémarrage ou `lost`, `reuse_session`) **sautent** tout chat inscrit comme affectation de J10 (ce plan modifie
+  `runner.rs` pour cela) ; seul `run.rs` écrit l'état de la ligne de l'exécution ; seule la reprise de J10b
+  (`orch_restart_recovery`) reprend un chat d'étape ; la carte de permission s'ouvre par chat (`chat_id`) ; le niveau
+  de `LaunchGrant` vient du `permission` de l'étape, sous l'accord du workflow. Test `step_chats_share_run_row`
+  (deux étapes `agent` parallèles : la fin de l'une ne clôt pas la ligne ; redémarrage : une seule reprise par chat).
+- **Amendement (pré-vol J13, C7)** : pas de `workflows.proto` ; les messages de J13h vont dans `automations.proto`,
+  section `// J13h` (créée par J13a T1), mêmes numéros (messages créés ici : 1–29) ; `nyris-protocol/build.rs` ne
+  gagne aucun fichier. Partout où ce plan écrit `workflows.proto`, lire cette section.
 - **Échéance d'une attente** : événement avant l'échéance → tâche `completed` avec son résumé ; échéance sans événement
   → tâche `failed` (« échéance dépassée sans événement ») et ses dépendantes ne partent pas (J13c lance à l'échéance ;
   une étape de workflow attend un fait, pas une heure).
@@ -245,7 +261,8 @@ orch/workers/start.rs,server.rs}` ; Test : `#[cfg(test)]` de ces fichiers, `crat
 - [ ] **Step 0 :** relire les sorties des Steps 0 de J13a T8 (`--setting-sources ""`), de J13d T3 (consignes de Codex
   avec `developer_instructions: null`) et de J13c T2 (`ready_for_review`) dans leurs ledgers : la tâche les applique telles
   qu'elles sont (aucune nouvelle décision) ; un `wait` sur `pr_ready` n'est admis par l'analyse (tâche 2) que si J13c
-  l'a ajouté.
+  l'a ajouté. **Amendement (pré-vol J13, C16)** : `pr_ready` est toujours admis : J13c le tire de l'état des PR
+  (`isDraft` vrai → faux) ; son Step 0 n'ajoute que la voie de l'API d'événements (latence), même clé.
 - [ ] **Step 1 : tests rouges** : runtime : `compile_tasks_deps` ; `tests/workflows.rs` : `workflow_runs_steps` (faux
   `claude`, commande `true`, porte résolue par l'app, attente réglée par un faux événement) ; `max_parallel_bounded`
   (cinq étapes sans dépendance, `max_parallel = 2` → deux vivantes au plus) ; `event_data_by_file_only` (corps de webhook
@@ -287,6 +304,10 @@ fichiers, `tests/workflows.rs`.
     différent → `grant_stale` ; un agent → sortie 3) ; `workflow_run` (`control` ; version accordée seulement ; si une
     étape est en « Accès complet » : geste humain, comme « Exécuter maintenant » de J13a) ;
   - `digest::skip` et `grant::review` : une ligne `automations` à `workflow_id` est jugée par l'accord de son workflow.
+  - **Amendement (pré-vol J13, C5)** : le démon filtre ces lignes pour tous les clients : `automation_list` les omet
+    (`automation_get` les rend encore) ; `automation_grant` et `automation_grant_review` sur une telle ligne →
+    `invalid_argument` (« accordez le workflow ») ; aucune carte « Besoin de vous » ne les vise. Le filtre de l'app
+    (tâche 6) reste en second. Test `workflow_rows_hidden_from_list_daemon` (liste, accord direct refusé).
 - [ ] **Step 1 : tests rouges** : `hot_reload_picks_new_file` ; `edit_drops_grant` ; `project_file_listed_not_run`
   (fichier de projet avec planning : listé, jamais lancé avant l'accord) ; `workflow_grant_human_only` ;
   `waits_follow_workflow_grant` (attente créée par une exécution : partie sans carte d'accord propre) ;
@@ -408,6 +429,13 @@ Modify `crates/nyris-cli/src/main.rs` (exposition de l'arbre `clap`), `crates/ny
   - remplissage initial : J0–J13 (variantes de J13g comprises si J13g est fusionné ; sinon J13g les ajoute, règle de sa
     tâche 5) ; raisons types : « geste local de l'app », « flux d'images de l'app », « réglage local seulement »,
     « assistant de connexion humain ».
+  - **Amendement (pré-vol J13, C9)** : décisions arrêtées pour les variantes de J13a, J13c et J13d sans verbe :
+    `VERB_OF` : 520 → `automations grant`, 551 → `bot show` (ajouté par J13d T13), 555 → `bot grant` ; `APP_ONLY` :
+    525 « file « Besoin de vous » de l'app et du téléphone », 526 « réponse humaine à une carte », 527 « décision
+    humaine sur un message retenu », 528 et 529 « plafonds : réglage local de l'app », 537 « journal des événements de
+    la page Automatisations », 545 et 546 « écoute des webhooks : réglage local seulement », 553 « clic humain « Créer
+    le bot » », 573 « flux d'images de l'app », 574 « image choisie dans l'app », 575 « interrupteur des bots : réglage
+    local seulement ».
 - [ ] **Step 1 : test rouge** `cli_covers_requests` (échoue en listant chaque variante non couverte).
 - [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-cli -- --test-threads=3 cli_covers_requests` → FAIL.
 - [ ] **Step 3 :** remplir `VERB_OF` et `APP_ONLY` (une raison par ligne) ; aucun verbe neuf ici : une variante sans
@@ -434,6 +462,9 @@ Modify `crates/nyris-cli/src/main.rs` (exposition de l'arbre `clap`), `crates/ny
   - table ci-dessous.
 - [ ] **Step 0 :** `git tag -l 'link-v*'` : `link-v1.4` libre (sinon la suivante, notée dans J13i et J13j par un
   amendement) ; J13g fusionné ou non.
+  **Amendement (pré-vol J13, C8)** : la deuxième puce se décide **à la fusion** : après le rebasage sur `j3-projets`
+  et avant de fusionner, relire `git log` ; si J13g est fusionné et que les goldens de J13 manquent, les écrire (liste
+  de J13g T10), relancer leur test, puis fusionner et poser `link-v1.4`.
 - [ ] **Step 1 :** tests rouges `workflow_end_to_end`, `triage_end_to_end` (et goldens, relus par `git diff
   --exit-code` en CI, si la deuxième puce s'applique).
 - [ ] **Step 2 :** implémenter les manques ; `features.md`.

@@ -60,7 +60,12 @@ app ; noms de dossiers et ligne `Name` d'`IDENTITY.md` seulement), `src/cli/spec
   écrit une ligne dans le chat d'accueil (Orca : « the chat shows what changed »).
 - **Chat d'une salle par bot** : aucune table de J13a ne lie un bot et une salle à un chat ; la paire est tenue dans
   `daemon_settings` (`bots.groupChats`, JSON `{groupe: {bot: chat}}`), sans migration (règle de J13a). Point ouvert :
-  une colonne si J14 en fait autre chose.
+  une colonne si J14 en fait autre chose. **Amendement (pré-vol J13, C6)** : écart refusé ; la paire est
+  `bot_group_members.chat_id` (colonne ajoutée à 0018 par J13a T2) ; aucune clé `bots.groupChats`.
+- **Amendement (pré-vol J13, C10)** : il n'existe ni `automations/scheduler.rs` ni tic de chaque minute. `timer::run`
+  de J13a (`automations/timer.rs`) appelle `bots::routines::tick(state, now)` à chaque réveil et compte
+  `bots::routines::next_deadline(state)` (prochain créneau de tour d'horizon, prochaine vérification d'entretien) dans
+  son attente ; partout où ce plan écrit `scheduler.rs` ou « chaque minute », lire `timer.rs` et cette règle.
 - **Provenance d'un import** (pour « Mettre à jour ») : `<NYRIS_HOME>/imports/<bot_id>.json` (source, chemins,
   empreintes de ce qui a été écrit), **hors** du dossier du bot pour ne pas toucher son empreinte.
 - **Mémoire du tour d'horizon** : le chat `look_around` ne reçoit pas `MEMORY.md` (ce n'est ni l'accueil ni un lieu
@@ -78,6 +83,9 @@ app ; noms de dossiers et ligne `Name` d'`IDENTITY.md` seulement), `src/cli/spec
 
 Portées : `SCOPE_READ` 579, 581, 585, 588, 592, 593, 594 ; `SCOPE_CONTROL` 578, 580, 583, 586, 587, 589–591, 595,
 596, 597 ; `SCOPE_CONTROL_HUMAN_KIND` 582, 584 (éditeur et « Annuler » de la carte). Aucun code d'erreur neuf :
+[**Amendement (pré-vol J13, C12)** : J13e emploie `access_denied` directement, sans `invalid_argument` d'attente ; le
+premier fusionné de J13e et J13f ajoute `"access_denied" => 1` à `exit_for`, le second garde une seule ligne ; le
+texte qui suit est remplacé par cette règle.]
 `bot_relay_depth`, `bot_not_found`, `access_denied` (J13f le déclare ; ici `invalid_argument` tant que J13f n'est pas
 fusionné, relevé en tâche 1), `plan_approval_required` et `plan_changed` (J8).
 
@@ -177,7 +185,8 @@ Toutes celles de J13a et de J13d (reprises par renvoi, mot pour mot), plus :
     → `role_read_only` (règle de J13a T7, sans exception neuve).
 - [ ] **Step 0 :** numéros 578–597, 274–281, 112–114 ; champ 360 d'`OrchSend` ; champs 60–63 de `Bot` libres ;
   `grep -n access_denied crates/nyris-cli/src/output.rs` : présent si J13f est fusionné (sinon `invalid_argument` dans
-  les tâches 5 et 6, remplacé par `access_denied` au rebasage, noté dans le ledger).
+  les tâches 5 et 6, remplacé par `access_denied` au rebasage, noté dans le ledger). **Amendement (pré-vol J13,
+  C12)** : absent → J13e ajoute lui-même `"access_denied" => 1` à `exit_for` et l'emploie dès les tâches 5 et 6.
 - [ ] **Step 1 : tests rouges** : `routines_messages_roundtrip` ; `j13e_requests_scoped` (582, 584 →
   `SCOPE_CONTROL_HUMAN_KIND` ; 579 → `SCOPE_READ`) ; `hello_ack_announces_bot_routines` ;
   `look_around_role_cannot_write_j13e` (jeton `look_around` → `bot_group_post` → `role_read_only`).
@@ -227,6 +236,8 @@ Test : `#[cfg(test)]` de ces fichiers, `crates/nyris-daemon/tests/bots.rs`.
   - démon `look_around.rs` :
     - `pub(crate) fn tick(state, now)` (appelé par le planificateur de J13a chaque minute) : pour chaque bot actif,
       accordé (`digest::skip` de J13d faux), non en pause, `look_around.on`, `due_slot` → `start(state, bot, slot)` ;
+      **Amendement (pré-vol J13, C10, C11)** : `tick` est appelé par `timer::run` de J13a (pas de tic de chaque
+      minute) ; « accordé » se lit `bots.grant_digest == bot_digest(bot)` (J13d T4) ;
     - `pub(crate) async fn start(state, bot, slot: Option<Timestamp>) -> Result<String, v1::Error>` : ligne
       `bot_routine_runs (kind 'look_around', slot)` ; `Chats::create_unattended(UnattendedLaunch { role: LookAround,
       cwd: dossier du bot, bot_id, prompt: consigne fixe en français + `focus` encadré, … })` ; préambule **sans**
@@ -239,6 +250,14 @@ Test : `#[cfg(test)]` de ces fichiers, `crates/nyris-daemon/tests/bots.rs`.
     - `bot_suggestions` (ouvertes, 3 montrées par l'app, `all` les autres) ; `bot_suggestion_take` (`take` → élément
       `planned` créé par `bot_item_add` avec titre et action, suggestion `taken` ; sinon `dismissed`) ; `bot_suggest`
       (J13d) borné à 5 par tour, titre 80, raison 400, action 2 000 signes ; `BotRoutinesChanged`.
+    - **Amendement (pré-vol J13, C3)** : le chat `look_around` n'appelle pas `bot suggest` (`role_read_only`, sans
+      exception) : sa consigne lui fait rendre, en fin de réponse, un bloc ` ```nyris-suggestions ` (liste JSON de
+      `{title, reason, action}`) ; à la fin du chat, `look_around.rs` lit ce bloc, garde les 5 premières, coupe à 80,
+      400 et 2 000 signes, passe `Filter::scan` et range les lignes `bot_suggestions` (`open`) ; bloc absent ou
+      illisible → aucune suggestion et une ligne dans le chat d'accueil. Vaut pour Claude et Codex (le bac à sable
+      `read-only` coupe le socket, J10 §5.6 Q9). Test `auto_role_read_only_look_around` : `bot_suggest` →
+      `role_read_only` ; test neuf `look_around_suggestions_from_reply` (faux `claude` qui rend le bloc → 5 lignes au
+      plus, bornées).
 - [ ] **Step 1 : tests rouges** :
   - runtime : `look_around_whitelist` (table : chaque commande admise ; refus de `gh api repos/x`, `gh pr view 1 --web`,
     `gh issue list -X POST`, `gh pr list -R gitlab.com/x/y`, `git -c core.pager=x log`, `git branch -D x`, `git branch
@@ -330,7 +349,9 @@ bots.rs` ; Test : `#[cfg(test)]` de ces fichiers, `tests/bots.rs`.
 
 **Interfaces :**
 - Consumes : `mail::admit` (J13d : `question`, profondeur ≤ 3, `bot_relay_depth`, carte) ; `OrchSend.relay_depth`,
-  `bot_chat` (J13d) ; `Chats::create` rôle `Conversation` avec `bot_id` ; `preamble::build` avec `Place { private:
+  `bot_chat` (J13d) ; `Chats::create` rôle `Conversation` avec `bot_id` [**Amendement (pré-vol J13, C4)** :
+  `Chats::create_unattended(UnattendedLaunch { role: Conversation, bot_id, cwd: dossier du bot, … })` (profil fermé,
+  courtier), comme le moteur de J13f ; jamais `Chats::create`] ; `preamble::build` avec `Place { private:
   false, label: "Salle <nom>" }` ; `outbound::guard` ; tables `bot_groups`, `bot_group_members`, `bot_group_posts` ;
   `daemon_settings` ; fin de tour de J7a (dernière réponse).
 - Produces :
@@ -342,7 +363,8 @@ bots.rs` ; Test : `#[cfg(test)]` de ces fichiers, `tests/bots.rs`.
     - `bot_group_create` (2 bots au moins, même hôte que le démon, noms distincts → sinon `invalid_argument`) ;
       `bot_group_list` ; `bot_group_add` (même règle) ; `bot_group_remove` ; `BotGroupChanged` ;
     - `pub(crate) fn chat_of(state, group, bot) -> String` : chat de salle du bot (rôle `conversation`, lieu partagé,
-      sans `MEMORY.md`), créé au premier post, tenu dans `daemon_settings` `bots.groupChats` ;
+      sans `MEMORY.md`), créé au premier post, tenu dans `daemon_settings` `bots.groupChats` ; **Amendement (pré-vol
+      J13, C6)** : tenu dans `bot_group_members.chat_id` ;
     - `bot_group_post` : humain → profondeur 0 ; bot (jeton d'un chat de salle) → profondeur du post auquel il répond
       + 1 ; insère le post (`bot_group_posts`), puis pour chaque destinataire de `route` : courrier `question` par
       `mail::admit` avec `relay_depth`, `bot_chat = chat_of(…)`, `group_post` = id ; corps sous l'en-tête d'expéditeur
@@ -396,6 +418,8 @@ sources.rs}` ; Modify `crates/nyris-daemon/src/{bots/mod.rs,server.rs}` ; Test :
 `tests/bots.rs`.
 
 **Interfaces :**
+- **Amendement (pré-vol J13, C11)** : l'environnement réduit est `profile::env_allowlist` (J13a T8) ;
+  `automations::env::reduced` n'existe pas.
 - Consumes : `Filter::build`, `Filter::redact_exact`, couche 2 (J13a) ; `automations::env::reduced` (J13a T6 :
   environnement réduit) ; exécuteur de commandes de J3c.
 - Produces :
@@ -533,7 +557,8 @@ déjà présentes : fichiers ajoutés) ; Test : `tests/bots.rs`.
 **Interfaces :**
 - Consumes : tout ce qui précède.
 - Produces : `bot_routines_end_to_end` (bot accordé ; tour d'horizon au créneau, faux `claude` qui appelle `nyris bot
-  suggest` puis tente `gh api` → refus ; suggestion prise → élément ; nuit : entretien, « Annuler » ; salle à deux bots,
+  suggest` puis tente `gh api` → refus [**Amendement (pré-vol J13, C3)** : le faux `claude` tente `nyris bot suggest`
+  → `role_read_only`, puis rend le bloc `nyris-suggestions` → suggestions rangées] ; suggestion prise → élément ; nuit : entretien, « Annuler » ; salle à deux bots,
   mention routée, profondeur 4 refusée ; import d'un dossier exporté → bot et automatisation en pause, sans accord ;
   accord par l'app → l'automatisation reste en pause jusqu'à « Reprendre ») ; table ci-dessous.
 - [ ] **Step 1 :** test rouge `bot_routines_end_to_end`.

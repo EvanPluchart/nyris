@@ -274,7 +274,11 @@ grant.rs,watch.rs,spec.rs,runner.rs},bots/mod.rs,confirm.rs}` ; Test : `#[cfg(te
   `snapshots::{copy_granted, file_diffs}`, `GrantWatch`, `spec::hidden_characters` (J13a T4, T5, T9).
 - Produces :
   - `bots/digest.rs` : `pub(crate) fn skip(rel: &Path) -> bool` (`MEMORY.md`, `memory-history/`, `avatar.*`,
-    `.claude/`, `.agents/`) ; `pub(crate) fn bot_digest(state, bot: &BotRow) -> Result<String, v1::Error>` : SHA-256 de
+    `.claude/`, `.agents/`) [**Amendement (pré-vol J13, C1)** : `skip` ne saute que `MEMORY.md`, `memory-history/`,
+    `avatar.*` et les deux entrées de lien `.claude/skills` et `.agents/skills` (leur cible `skills/` est dans
+    l'empreinte) ; le reste de `.claude/` et de `.agents/` (dont `.claude/settings.json`, lu par `--setting-sources
+    project`) est dans l'empreinte et dans la surveillance ; `bot_digest_changes` ajoute `.claude/settings.json` →
+    change (spec §5.2, §5.3)] ; `pub(crate) fn bot_digest(state, bot: &BotRow) -> Result<String, v1::Error>` : SHA-256 de
     `b"nyris-bot/v1\0"`, réglages (agent, modèle, effort, niveau) en JSON trié, `tree_digest(dossier, skip)` (un lien qui
     sort du dossier → `invalid_argument`), puis connecteurs, lieux, qui peut demander (vides en J13d ; J13f les remplit,
     proto3 : vide = encodage inchangé) ; `hidden_characters` sur `SOUL.md` et chaque `SKILL.md` ;
@@ -415,6 +419,9 @@ activity_feed.rs,server.rs}` ; Test : `#[cfg(test)]` de `items.rs`, `tests/bots.
   - bras `bot_suggest` : depuis un chat du bot, range une ligne `bot_suggestions` (`open`) ; **seule exception nommée
     de `role_read_only`** (J13a T7) : `server.rs` le laisse passer pour le rôle `look_around` (jamais `reply_only`) ; un
     chat sans `bot_id` → `invalid_argument` ; l'affichage des suggestions vient avec J13e ;
+    **Amendement (pré-vol J13, C3)** : pas d'exception ; `bot_suggest` d'un chat `look_around` ou `reply_only` →
+    `role_read_only` (spec décision 6) ; le verbe sert l'accueil et les conversations ; le test
+    `bot_suggest_from_look_around` s'inverse (`look_around` → `role_read_only`, chat d'accueil → ligne rangée) ;
   - fil d'activité : `KINDS` gagne `bot_item_needs_you`, `bot_item_done`, `bot_item_reassigned` (`needs_human` vrai pour
     le premier) ; titres : poignée, numéro, titre de l'élément, regroupés par bot (champ `agent` = poignée).
 - [ ] **Step 1 : tests rouges** : `bot_suggest_from_look_around` (jeton d'un chat `look_around` du bot →
@@ -552,7 +559,8 @@ ces fichiers.
 - Produces :
   - `nyris bot create --name <n> [--handle h] [--description d] [--agent a] [--model m] [--effort e] [--host h]` (d'un
     agent : « Proposé : Scout. Il sera créé quand vous cliquerez « Créer le bot » dans Nyris », sortie 3), `list`, `set
-    [--bot] [--agent|--model|--effort|--description]`, `grant [--bot]` (humain, sans `--yes` ; un agent sort avec 3),
+    [--bot] [--agent|--model|--effort|--description]`, **Amendement (pré-vol J13, C9)** : `show [--bot]` (551,
+    `bot_get`), `grant [--bot]` (humain, sans `--yes` ; un agent sort avec 3),
     `reply <texte>`, `connectors`, `suggest --title t --reason r --action a`, `asks`, `chats [--all]`, `chats open
     <chat-id> [--focus]`, `new-chat`, `pause`, `resume`, `rm [--yes]` (destructive) ;
   - `nyris bot item add <titre> [--body b] [--status s] [--assign owner|bot:<h>]`, `list [--all] [--status s]`, `show

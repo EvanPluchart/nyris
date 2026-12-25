@@ -151,7 +151,8 @@ Toutes celles de J13a (reprises par renvoi, mot pour mot), plus :
     - `WebhookCall { string id = 1; int64 received_at_ms = 2; string delivery_id = 3; string status = 4; uint32 size =
       5; string content_type = 6; string user_agent = 7; string run_id = 8; bytes body = 9 /* acceptés seulement */; }` ;
       `WebhookCalls { string id = 1; uint32 limit = 2; }` ; `WebhookCallsResult { repeated WebhookCall calls = 1; }` ;
-      `WebhookCheck { string id = 1; }` (rend `WebhookCall`) ;
+      `WebhookCheck { string id = 1; }` (rend `WebhookCall`) ; **Amendement (pré-vol J13, C14)** : rend
+      `WebhookCallsResult` (Response 261) avec un seul appel ; 263 reste en réserve ;
     - `WebhookListen { bool enabled = 1; repeated BindAddr binds = 2; uint32 port = 3; bool allow_public = 4; repeated
       BoundAddr bound = 5; }` ; `WebhookListenGet {}` ; `WebhookListenSet { WebhookListen settings = 1; }` ;
     - `WebhooksChanged { repeated string ids = 1; }`.

@@ -9,6 +9,8 @@ s'ajoute alors dans ce bloc par la tâche qui le découvre. **La tâche 5** lit 
 `WebhookCalls`, `TriggerEvent`, `automations.triggers.v1`) : elle attend la fusion de **J13c tâche 1** (contrat) ; si
 J13c n'est pas fusionné quand J13b y arrive, elle s'écrit contre le faux démon de l'app avec ces messages et se
 fusionne après J13c tâche 1. Un seul agent lourd ; J13c tourne à côté.
+**Amendement (pré-vol J13, C18)** : J13b fusionne **après** J13c (sa tâche 5 a besoin des types de J13c T1 pour
+compiler) ; si J13c n'est pas fusionné, J13b attend avant sa fusion, jamais l'inverse.
 
 **Goal :** l'humain voit, écrit, accorde et suit ses automatisations dans une page de l'app, et répond aux cartes de
 leurs exécutions sans quitter Nyris.
@@ -338,6 +340,10 @@ suite complète.
 | 758 page Automatisations | `[x]` « liste, éditeur avec aperçu, modale d'accord et différence, détail, exécutions, événements externes, registre des webhooks (J13b) » (événements : avec J13c) | 1–5, 8 |
 | 743 « Besoin de vous » | `[~]` « cartes des exécutions dans l'app (J13b) ; bots : J13d ; accès : J13f » | 6 |
 | 756 automatisations | note « page : J13b » | 8 |
+
+> **Amendement (pré-vol J13, C18)** : la ligne 756 passe à `[x]` « planning, cible, prévérification, grâce, reprise, à la
+> demande, historique, annulation, accord par empreinte (J13a) ; page (J13b) ; déclencheurs : l. 759 » (aucun autre plan
+> ne la ferme).
 
 ## Reports
 

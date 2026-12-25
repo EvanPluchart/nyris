@@ -19,6 +19,9 @@ signale un problème de Nyris dont on relit le brouillon avant de créer l'issue
   Bots,Groups,Workflows,Triage}/` (modèles Observation).
 - Requêtes par `LinkClient.request` (J11e) en octets swift-protobuf ; gestes humains par `HumanGesture.run` (J11e :
   résumé composé par le démon, Face ID ou Touch ID) ; envois hors ligne par `Outbox` (J11e) seulement à `client_op_id`.
+- **Amendement (pré-vol J13, C17)** : comme J13i : `Capabilities` gagne `automationTriggers`
+  (`automations.triggers.v1`, sans elle pas de « Déclencheurs » ni de `TriggerOptions`) ; « Connecter » Slack exige
+  `connectors.slack.v1` ; `testJ13ScreensHiddenWithoutCapability` couvre ces deux cas.
 - Écran masqué quand l'hôte n'annonce pas sa capacité ; tests de contrat qui rejouent les goldens de
   `core/crates/nyris-link/goldens/` dans `NyrisLink/Tests/NyrisLinkTests/ContractTests.swift`.
 

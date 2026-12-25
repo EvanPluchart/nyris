@@ -26,6 +26,9 @@ et on signale un problème de Nyris dont on relit le brouillon avant de créer l
   seulement pour les requêtes à `client_op_id`.
 - Un écran dont la capacité manque (`automations.v1`, `bots.v1`, `bots.routines.v1`, `connectors.v1`, `workflows.v1`,
   `triage.v1`) reste **masqué** ; ses tests rejouent les goldens de `core/crates/nyris-link/goldens/`.
+- **Amendement (pré-vol J13, C17)** : `Capabilities` gagne aussi `automationTriggers` (`automations.triggers.v1`,
+  J13c) : sans elle, l'éditeur (tâche 2) masque « Déclencheurs » et n'envoie pas `TriggerOptions` ; « Connecter »
+  Slack (tâche 4) exige `connectors.slack.v1` (J13g). `j13_screens_hidden_without_capability` couvre ces deux cas.
 
 **Tech Stack :** celle de J11d et J12m (Kotlin, Jetpack Compose, Wire, `androidx.biometric`). **Aucune dépendance
 neuve.**
@@ -313,6 +316,9 @@ Une ligne partagée avec J13j reste `[~]` « Android (J13i) ; iOS : J13j » ; **
 | 672 chronologie d'un workflow, validations | `[~]` → `[x]` idem (bureau : J13h) | 6 |
 | 684 triage depuis le téléphone | note réécrite « triage d'un problème de Nyris (J13i, J13j) ; « Trier avec un agent » des tickets : J11g, J11h » ; `[x]` au dernier de J13i, J13j | 6 |
 | 765 triage | `[x]` au dernier de J13i, J13j (« depuis le téléphone ») | 6 |
+
+> **Amendement (pré-vol J13, C17)** : la note de la l. 684 n'est réécrite que si J13j ne l'a pas déjà fait (même règle
+> que J13j).
 
 ## Reports
 

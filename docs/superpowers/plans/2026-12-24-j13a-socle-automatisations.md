@@ -181,6 +181,11 @@ valeur par défaut non vide.
 `bots.proto` (créé ici, en-tête seul ; sections `// J13d`, `// J13e`, `// J13f`, `// J13g`) ; sections `// J13a` de
 `chat.proto` (énumération `ChatRole`).
 
+> **Amendement (pré-vol J13, C7)** : ces deux fichiers sont les seuls fichiers de contrat neufs de J13 (spec décision
+> 33). Les messages de J13f et de J13g vont dans `bots.proto`, sections `// J13f` et `// J13g` ; ceux de J13h dans
+> `automations.proto`, section `// J13h`. Là où J13f, J13g ou J13h écrivent `connectors.proto` ou `workflows.proto`,
+> lire ces sections. La règle de numérotation ne change pas (un message créé par J13f prend 1–29).
+
 **Capacités** (spec §3) : `automations.v1` J13a (`CAP_AUTOMATIONS`), `automations.triggers.v1` J13c
 (`CAP_AUTOMATION_TRIGGERS`), `bots.v1` J13d (`CAP_BOTS`), `bots.routines.v1` J13e (`CAP_BOT_ROUTINES`), `connectors.v1`
 J13f (`CAP_CONNECTORS`), `connectors.slack.v1` et `connectors.imessage.v1` J13g (`CAP_CONNECTORS_SLACK`,
@@ -246,6 +251,11 @@ plafonds → `SCOPE_LOCAL_ONLY`.
 7. **Répondre à une carte est humain**, en local aussi : `NeedsYouAnswer` et `OutboundHoldAnswer` d'une connexion locale
    non `Desktop` → `confirmation_required` (forme de `approvals::answer` de J10c) ; sur le lien, la portée
    `SCOPE_CONTROL_HUMAN_KIND`. Un agent ne répond jamais à sa propre carte. Propriétaire : **tâche 12**.
+
+> **Amendement (pré-vol J13, C19)** : dans J13e ∥ J13f et J13g ∥ J13h, le second fusionné garde les lignes des deux
+> dans `daemon.proto`, `bots.proto`, `automations.proto`, `server.rs`, `crates/nyris-cli/src/{main.rs,bot.rs,output.rs}`
+> (`exit_for`), `crates/nyris-runtime/src/lib.rs`, `bots/{needs_you.rs,preamble.rs}`, `THIRD_PARTY_NOTICES.md` et
+> `docs/features.md` (l. 738 : les deux notes), et ajoute les deux écarts aux comptes de `every_command_is_wired` (J8c).
 
 ## Carte du parallélisme
 
@@ -571,6 +581,9 @@ cli.proto,project.proto}`, `crates/nyris-protocol/{build.rs,src/lib.rs}`, `crate
     role TEXT NOT NULL DEFAULT 'human'` ; `ADD COLUMN bot_id TEXT` ; `ADD COLUMN run_id TEXT` (index `chats(run_id)`).
   - Réglages lus dans `daemon_settings` (absents = défaut) : `automations.limits` (JSON d'`AutomationLimits`),
     `bots.enabled` (vrai), `webhooks.listen`, `webhooks.allowPublic`.
+  - **Amendement (pré-vol J13, C6)** : `bot_group_members` gagne `chat_id TEXT` après `bot_id` (chat de salle du bot,
+    nul jusqu'au premier post, J13e T5) ; `migration_j13_tables` le vérifie. Aucune clé `bots.groupChats` dans
+    `daemon_settings` (les clés `bots.*` sont écrites par l'app seule).
 - [ ] **Step 1 : tests rouges** (`tests/db.rs`) : `migration_j13_tables` (`PRAGMA table_info` de chaque table → colonnes
   exactement celles ci-dessus, dans l'ordre) ; `migration_from_j12_upgrades` (base à la version 17 avec un espace et un
   chat → 18, lignes intactes, `chats.role = 'human'`) ; `j13_checks` (`grant_level = 'x'`, `trigger = 'x'`, `kind =
@@ -833,7 +846,8 @@ cards.rs,chat/codex/requests.rs,chat/acp/cards.rs,chat/claude/launch.rs,chat/cod
     réponse → `ChatInterrupt`, exécution `expired` ;
   - `pub(crate) fn role_of(state, conn) -> Option<ChatRole>` (rôle du chat du pair, `chats.role`) ; `server.rs` : avant
     `dispatch`, `mutates(method)` et rôle `LookAround` ou `ReplyOnly` → `role_read_only` (seule exception nommée :
-    `bot_suggest` pour `LookAround`, J13d T8) ; rôle `Run` ou `Conversation` :
+    `bot_suggest` pour `LookAround`, J13d T8) ; **Amendement (pré-vol J13, C3)** : aucune exception, `bot_suggest`
+    compris ; le tour d'horizon rend ses suggestions dans sa réponse finale, lue par le démon (J13e T2) ; rôle `Run` ou `Conversation` :
     accorder, ajouter à « qui peut demander », connecter → `role_read_only` (liste de méthodes nommées, complétée par
     J13d et J13f) ;
   - porteur de l'accès complet : `LaunchGrant` (défini en tâche 6, porté par `UnattendedLaunch`) ; Claude : `ClaudeLaunch.full_access = grant.level == FULL_ACCESS` pour un

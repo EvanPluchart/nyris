@@ -23,6 +23,13 @@ le débit ; le jeton reste dans un fichier `0600` que seul `curl` lit.
   `avatars.rs`) ; touche `net/curl.rs` (J12h), `secret_file.rs`, `triggers/{github.rs,linear.rs,self_writes.rs,
   mod.rs}` (J13c), `automations/{filter.rs,outbound.rs,needs_you.rs}` (J13a), `bots/{digest.rs,preamble.rs,
   needs_you.rs}` (J13d), `process/env.rs` (J13c `secret_env_names`), `server.rs`.
+- **Amendement (pré-vol J13, C13)** : chemins de J13a et J13c : `automations/filter.rs` → `outbound/filter.rs` ;
+  `automations/outbound.rs` → `outbound/{mod.rs,holds.rs}` ; `process/env.rs` → `process.rs` (`secret_env_names`, J13c
+  T9). Vaut pour les listes **Files** des tâches 2 et 6.
+- **Amendement (pré-vol J13, C7)** : pas de `connectors.proto` ; les messages de J13f vont dans `bots.proto`, section
+  `// J13f` (créée par J13a T1), avec la même numérotation (messages créés ici : 1–29) ; `nyris-protocol/build.rs` ne
+  gagne aucun fichier. Partout où ce plan écrit `connectors.proto`, lire cette section.
+- **Amendement (pré-vol J13, C12)** : `access_denied` : si J13e l'a déjà ajouté à `exit_for`, ne pas doubler la ligne.
 - **CLI** : `crates/nyris-cli/src/telegram.rs`, guide `crates/nyris-cli/guides/nyris-cli/telegram.md`.
 - **App** : `crates/nyris-app/src/bots/{connectors.rs,access.rs,security.rs}`, `crates/nyris-app/src/chat/mirror.rs`.
 
@@ -574,7 +581,7 @@ access.rs,security.rs}`, `crates/nyris-app/src/chat/mirror.rs`, `crates/nyris-cl
 | 753 moteur des conversations | `[x]` « lieux, tours, file, accusé, miroir, échec (J13f) » | 5, 6 |
 | 754 avatars des connecteurs | `[x]` « cache local, `AvatarGet` (J13f ; Slack : J13g) » | 11 |
 | 305 avatars | `[x]` « avatars des demandeurs (J13f) » (avec J13d) | 11 |
-| 696 contrats des connecteurs | `[~]` « `connectors.proto` (J13f) ; Slack, iMessage : J13g » | 1 |
+| 696 contrats des connecteurs | `[~]` « `connectors.proto` (J13f) ; Slack, iMessage : J13g » (**Amendement (pré-vol J13, C7)** : « `bots.proto`, section J13f » au lieu de `connectors.proto`) | 1 |
 | 738 bots | note « connecteurs Telegram, GitHub, Linear (J13f) » (reste `[~]` : J13g) | 12 |
 
 ## Reports

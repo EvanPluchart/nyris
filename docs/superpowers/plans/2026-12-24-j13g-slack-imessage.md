@@ -16,6 +16,9 @@ J13d, J13e (liste blanche `slack find|read|check`), J13f (`Wire`, `inbound`, `de
 aide `Nyris Messages.app` qui seule reçoit l'accès complet au disque.
 
 **Architecture :**
+- **Amendement (pré-vol J13, C7)** : pas de `connectors.proto` ; la section `// J13g` est celle de `bots.proto`
+  (créée par J13a T1) ; `ConnectorConfig` 80–83 inchangés. Partout où ce plan écrit `connectors.proto`, lire
+  `bots.proto`.
 - **Protocole** : section `// J13g` de `connectors.proto` ; `ConnectorConfig` gagne 80–89 ; capacités
   `connectors.slack.v1` (`CAP_CONNECTORS_SLACK`) et `connectors.imessage.v1` (`CAP_CONNECTORS_IMESSAGE`, macOS
   seulement, et seulement si l'aide est dans le paquet) ; état iMessage publié par `ConnectorsChanged` (J13f) ; Event 118
@@ -285,7 +288,9 @@ main.rs` ; Test : `#[cfg(test)]` de `call.rs`, `crates/nyris-cli/tests/slack.rs`
   --test-threads=3 slack_read slack_delete slack_verbs slack_post slack_attach` → FAIL.
 - [ ] **Step 3 :** implémenter ; si `cli_covers_requests` existe déjà (J13h fusionné avant), y inscrire 612 et 614–615
   dans la liste « app seulement » (raisons : « assistant de connexion humain », « réglage d'une aide macOS par
-  l'humain », « état montré par Réglages > Autorisations ») et 613 sous `nyris slack`.
+  l'humain », « état montré par Réglages > Autorisations ») et 613 sous `nyris slack`. **Amendement (pré-vol J13,
+  C9)** : les trois lignes vont dans `APP_ONLY` de `coverage.rs` **et** dans `crates/nyris-cli/tests/app_only.txt` (la
+  liste figée que le test compare).
 - [ ] **Step 4 :** → PASS ; clippy Windows du démon.
 - [ ] **Step 5 :** commit « CLI : nyris slack ».
 
@@ -413,6 +418,11 @@ mod.rs`, `crates/nyris-app/src/settings_window/computer.rs` (J12i T3), `crates/n
     au disque n'est demandé que pour Nyris Messages, si vous connectez iMessage » ; `setup_guide.rs` : mêmes lignes ;
   - `refused` : `com.apple.MobileSMS` ajouté (`dev.nyris.*` couvre déjà l'aide) ; version de la liste incrémentée,
     instantané de `refused_list_frozen` mis à jour.
+    **Amendement (pré-vol J13, C15)** : `refused.rs` de J12i compare l'identifiant, le nom d'exécutable et le nom
+    affiché : ajouter `com.apple.MobileSMS` avec l'exécutable `Messages` et le nom « Messages » (raison `messages`),
+    et pour l'aide l'exécutable `nyris-messages` et le nom « Nyris Messages » (raison `nyris`) ; `messages_always_refused`
+    couvre une copie renommée ou ré-identifiée ; J12i n'a pas de numéro de version de la liste : seul l'instantané
+    change. La raison neuve `messages` reçoit son libellé français (« Messages ») là où J12i traduit les raisons.
 - [ ] **Step 1 : tests rouges** : `messages_always_refused` (`com.apple.MobileSMS` et `dev.nyris.messages` →
   `app_denied`) ; `refused_list_frozen` (nouvel instantané, version + 1) ; `imessage_setup_human_only` ;
   `imessage_setup_lists_candidates` (fausse aide) ; app : `permissions_page_messages_lines`,
@@ -446,7 +456,8 @@ mod.rs`, `crates/nyris-app/src/settings_window/computer.rs` (J12i T3), `crates/n
 - [ ] **Step 2 :** `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-app -p nyris-daemon --
   --test-threads=3 slack_card imessage_card imessage_wizard bot_connectors_lists` → FAIL.
 - [ ] **Step 3 :** implémenter.
-- [ ] **Step 4 :** → PASS ; clippy Windows du démon.
+- [ ] **Step 4 :** → PASS ; clippy Windows du démon. **Amendement (pré-vol J13, C19)** : `every_command_is_wired`
+  (J8c) recompté pour les commandes neuves de `commands.rs`.
 - [ ] **Step 5 :** commit « app : cartes Slack et iMessage ».
 
 ### Task 10 : bout en bout ; goldens de J13 et étiquette pour les téléphones si J13h est déjà fusionné
@@ -473,6 +484,10 @@ si J13h est fusionné : `crates/nyris-daemon/tests/goldens.rs` (J11f), `crates/n
   - table ci-dessous.
 - [ ] **Step 0 :** `git tag -l 'link-v*'` : `link-v1.4` libre (sinon la suivante, notée dans J13i et J13j par un
   amendement) ; J13h fusionné ou non (décide de la deuxième puce).
+  **Amendement (pré-vol J13, C8)** : la deuxième puce se décide **à la fusion**, pas seulement ici : après le rebasage
+  sur `j3-projets` et avant de fusionner, relire `git log` ; si J13h est fusionné et que les goldens de J13 manquent,
+  les écrire (liste ci-dessus), relancer leur test, puis fusionner et poser `link-v1.4`. Les deux plans peuvent
+  atteindre leur dernière tâche avant que l'autre fusionne.
 - [ ] **Step 1 :** tests rouges `slack_end_to_end`, `imessage_end_to_end` (et goldens écrits par le test, relus par
   `git diff --exit-code` en CI, si la deuxième puce s'applique).
 - [ ] **Step 2 :** implémenter les manques ; `features.md` ; notices (Orca : fichiers iMessage et Slack ajoutés).
@@ -490,7 +505,7 @@ si J13h est fusionné : `crates/nyris-daemon/tests/goldens.rs` (J11f), `crates/n
 | 752 iMessage | `[x]` « discussion avec soi-même, aide `Nyris Messages.app`, prédicat d'Orca, échos appariés (J13g) » | 6–9 |
 | 468 `slack …` | `[x]` « `find|check|read|post|attach|react|pin|canvas|list|scheduled|edit|delete` (J13g) » | 5 |
 | 722 autorisations macOS | `[x]` « accès complet au disque donné à la seule aide `Nyris Messages.app`, Automatisation de Messages, surveillance de TCC (J13g) » (avec J12i) | 8 |
-| 696 contrats des connecteurs | `[x]` « `connectors.proto` : Slack, iMessage (J13g) » (avec J13f) | 1 |
+| 696 contrats des connecteurs | `[x]` « `connectors.proto` : Slack, iMessage (J13g) » (avec J13f) (**Amendement (pré-vol J13, C7)** : « `bots.proto`, sections J13f et J13g ») | 1 |
 | 738 bots | `[x]` « connecteurs Slack et iMessage (J13g) » (avec J13d, J13e, J13f) | 10 |
 
 ## Reports
