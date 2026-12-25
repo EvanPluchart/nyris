@@ -63,6 +63,15 @@ impl From<FrameError> for ClientError {
     }
 }
 
+/// Réponse à [`Connection::project_clone`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum CloneReply {
+    /// `dry_run` : nom et chemin que prendrait le clone.
+    Plan(v1::ClonePlan),
+    /// Clonage lancé : identifiant de l'opération.
+    Started(String),
+}
+
 /// Pourquoi une connexion s'est fermée, selon [`Connection::closed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClosedReason {
@@ -120,8 +129,13 @@ impl Connection {
         self.mux.subscribe(stream_id)
     }
 
-    /// Crée un terminal ; rend son identifiant.
+    /// Crée un terminal ; rend son identifiant. Avec un `workspace_id`, démon sans
+    /// `CAP_LAYOUT_WORKSPACE` (J2 ignorerait le champ et mettrait le terminal dans `main`) : erreur
+    /// `unknown_method`, sans rien envoyer.
     pub async fn terminal_create(&self, create: v1::TerminalCreate) -> Result<String, ClientError> {
+        if !create.workspace_id.is_empty() {
+            self.require(nyris_protocol::CAP_LAYOUT_WORKSPACE)?;
+        }
         match self.request(Method::TerminalCreate(create)).await? {
             Reply::TerminalCreated(created) => Ok(created.terminal_id),
             other => Err(unexpected("TerminalCreated", other)),
@@ -372,17 +386,20 @@ impl Connection {
         }
     }
 
-    /// `name` est la principale, ou le démon connaît les dispositions nommées.
+    /// `name` est la principale, ou le démon connaît les dispositions nommées ; une disposition d'espace
+    /// ou la barre exige en plus `CAP_LAYOUT_WORKSPACE`.
     fn named_layouts(&self, name: &str) -> Result<(), ClientError> {
-        if name.is_empty()
-            || name == layout::MAIN
-            || self.supports(nyris_protocol::CAP_LAYOUT_NAMED)
-        {
+        let cap = if name == layout::SIDEBAR || layout::layout_workspace_id(name).is_some() {
+            nyris_protocol::CAP_LAYOUT_WORKSPACE
+        } else {
+            nyris_protocol::CAP_LAYOUT_NAMED
+        };
+        if name.is_empty() || name == layout::MAIN || self.supports(cap) {
             return Ok(());
         }
         Err(ClientError::Daemon(v1::Error {
             code: "unknown_method".into(),
-            message: "dispositions nommées non prises en charge par ce démon".into(),
+            message: format!("disposition {name} non prise en charge par ce démon"),
         }))
     }
 
@@ -391,6 +408,301 @@ impl Connection {
             Reply::Ok(_) => Ok(()),
             other => Err(unexpected("Ok", other)),
         }
+    }
+
+    /// Le démon annonce `capability` ; sinon erreur `unknown_method`, comme celle qu'il répondrait.
+    fn require(&self, capability: &str) -> Result<(), ClientError> {
+        if self.supports(capability) {
+            return Ok(());
+        }
+        Err(ClientError::Daemon(v1::Error {
+            code: "unknown_method".into(),
+            message: format!("{capability} non pris en charge par ce démon"),
+        }))
+    }
+
+    /// Requête de projets : démon sans `CAP_PROJECT` (J2) → `unknown_method`, rien d'envoyé.
+    async fn project_request(&self, method: Method) -> Result<Reply, ClientError> {
+        self.require(nyris_protocol::CAP_PROJECT)?;
+        self.request(method).await
+    }
+
+    async fn project_ok(&self, method: Method) -> Result<(), ClientError> {
+        match self.project_request(method).await? {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
+        }
+    }
+
+    async fn project_created(&self, method: Method) -> Result<v1::Created, ClientError> {
+        match self.project_request(method).await? {
+            Reply::Created(created) => Ok(created),
+            other => Err(unexpected("Created", other)),
+        }
+    }
+
+    /// Instantané des groupes, projets et espaces. Les méthodes de projets qui suivent échouent toutes
+    /// en `unknown_method`, sans rien envoyer, face à un démon sans `CAP_PROJECT`.
+    pub async fn project_list(&self) -> Result<v1::ProjectSnapshot, ClientError> {
+        match self
+            .project_request(Method::ProjectList(v1::ProjectList {}))
+            .await?
+        {
+            Reply::ProjectSnapshot(snapshot) => Ok(snapshot),
+            other => Err(unexpected("ProjectSnapshot", other)),
+        }
+    }
+
+    /// Déclare le dépôt (ou, `as_folder`, le dossier) `path` ; déjà déclaré : son identifiant et
+    /// `already_known`.
+    pub async fn project_add(
+        &self,
+        path: &str,
+        as_folder: bool,
+    ) -> Result<v1::Created, ClientError> {
+        let add = v1::ProjectAdd {
+            path: path.into(),
+            as_folder,
+        };
+        self.project_created(Method::ProjectAdd(add)).await
+    }
+
+    /// Crée le dossier `parent/name` et le déclare (`kind` vide : dépôt git).
+    pub async fn project_create(
+        &self,
+        parent: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<v1::Created, ClientError> {
+        let create = v1::ProjectCreate {
+            parent: parent.into(),
+            name: name.into(),
+            kind: kind.into(),
+        };
+        self.project_created(Method::ProjectCreate(create)).await
+    }
+
+    /// Oublie le projet (rien n'est effacé du disque) ; ses terminaux sont fermés.
+    pub async fn project_remove(&self, project_id: &str) -> Result<(), ClientError> {
+        let remove = v1::ProjectRemove {
+            project_id: project_id.into(),
+        };
+        self.project_ok(Method::ProjectRemove(remove)).await
+    }
+
+    pub async fn project_update(&self, update: v1::ProjectUpdate) -> Result<(), ClientError> {
+        self.project_ok(Method::ProjectUpdate(update)).await
+    }
+
+    /// Modifie un groupe, ou le crée (`group_id` vide) ; rend son identifiant.
+    pub async fn group_update(&self, update: v1::GroupUpdate) -> Result<v1::Created, ClientError> {
+        self.project_created(Method::GroupUpdate(update)).await
+    }
+
+    pub async fn group_remove(&self, group_id: &str) -> Result<(), ClientError> {
+        let remove = v1::GroupRemove {
+            group_id: group_id.into(),
+        };
+        self.project_ok(Method::GroupRemove(remove)).await
+    }
+
+    pub async fn workspace_update(&self, update: v1::WorkspaceUpdate) -> Result<(), ClientError> {
+        self.project_ok(Method::WorkspaceUpdate(update)).await
+    }
+
+    /// Oublie un espace disparu (`not_gone` s'il est encore là) ou un espace de groupe.
+    pub async fn workspace_forget(&self, workspace_id: &str) -> Result<(), ClientError> {
+        let forget = v1::WorkspaceForget {
+            workspace_id: workspace_id.into(),
+        };
+        self.project_ok(Method::WorkspaceForget(forget)).await
+    }
+
+    /// Espace actif de ce client (`""` : hors projet).
+    pub async fn workspace_activate(&self, workspace_id: &str) -> Result<(), ClientError> {
+        let activate = v1::WorkspaceActivate {
+            workspace_id: workspace_id.into(),
+        };
+        self.project_ok(Method::WorkspaceActivate(activate)).await
+    }
+
+    /// Relit git pour le projet (`""` : tous).
+    pub async fn project_refresh(&self, project_id: &str) -> Result<(), ClientError> {
+        let refresh = v1::ProjectRefresh {
+            project_id: project_id.into(),
+        };
+        self.project_ok(Method::ProjectRefresh(refresh)).await
+    }
+
+    /// Importe (ou, `dry_run`, simule l'import de) l'état d'Orca.
+    pub async fn import_orca(
+        &self,
+        import: v1::ImportOrca,
+    ) -> Result<v1::OrcaImportReport, ClientError> {
+        match self.project_request(Method::ImportOrca(import)).await? {
+            Reply::OrcaImportReport(report) => Ok(report),
+            other => Err(unexpected("OrcaImportReport", other)),
+        }
+    }
+
+    /// Parcourt un dossier (`dry_run` : ses dépôts seulement), puis ajoute ses dépôts (J3d). Démon
+    /// trop ancien : `unknown_method`.
+    pub async fn scan_folder(&self, req: v1::ScanFolder) -> Result<v1::FolderScan, ClientError> {
+        match self.project_request(Method::ScanFolder(req)).await? {
+            Reply::FolderScan(scan) => Ok(scan),
+            other => Err(unexpected("FolderScan", other)),
+        }
+    }
+
+    /// Rangs posés d'un coup (J3d) ; démon J3b : `unknown_method`.
+    pub async fn rank_update(&self, ranks: Vec<v1::Rank>) -> Result<(), ClientError> {
+        self.project_ok(Method::RankUpdate(v1::RankUpdate { ranks }))
+            .await
+    }
+
+    /// Requête de worktrees : démon sans `CAP_WORKTREE` (J3b) → `unknown_method`, rien d'envoyé.
+    async fn worktree_request(&self, method: Method) -> Result<Reply, ClientError> {
+        self.require(nyris_protocol::CAP_WORKTREE)?;
+        self.request(method).await
+    }
+
+    async fn worktree_ok(&self, method: Method) -> Result<(), ClientError> {
+        match self.worktree_request(method).await? {
+            Reply::Ok(_) => Ok(()),
+            other => Err(unexpected("Ok", other)),
+        }
+    }
+
+    /// Opération lancée : son identifiant (son issue arrive par `OperationDone`).
+    async fn worktree_started(&self, method: Method) -> Result<String, ClientError> {
+        match self.worktree_request(method).await? {
+            Reply::OperationStarted(started) => Ok(started.op_id),
+            other => Err(unexpected("OperationStarted", other)),
+        }
+    }
+
+    /// Annule une opération en cours. Les méthodes de worktrees qui suivent échouent toutes en
+    /// `unknown_method`, sans rien envoyer, face à un démon sans `CAP_WORKTREE`.
+    pub async fn operation_cancel(&self, op_id: &str) -> Result<(), ClientError> {
+        let cancel = v1::OperationCancel {
+            op_id: op_id.into(),
+        };
+        self.worktree_ok(Method::OperationCancel(cancel)).await
+    }
+
+    /// Lance la création d'un espace ; rend l'identifiant de l'opération.
+    pub async fn workspace_create(&self, req: v1::WorkspaceCreate) -> Result<String, ClientError> {
+        self.worktree_started(Method::WorkspaceCreate(req)).await
+    }
+
+    /// Nom, branche, chemin, base et setup que prendrait l'espace.
+    pub async fn workspace_create_preview(
+        &self,
+        req: v1::WorkspaceCreatePreview,
+    ) -> Result<v1::CreatePreview, ClientError> {
+        match self
+            .worktree_request(Method::WorkspaceCreatePreview(req))
+            .await?
+        {
+            Reply::CreatePreview(preview) => Ok(preview),
+            other => Err(unexpected("CreatePreview", other)),
+        }
+    }
+
+    /// Références du projet qui correspondent à `query`.
+    pub async fn ref_search(
+        &self,
+        project_id: &str,
+        query: &str,
+    ) -> Result<Vec<v1::Ref>, ClientError> {
+        let search = v1::RefSearch {
+            project_id: project_id.into(),
+            query: query.into(),
+        };
+        match self.worktree_request(Method::RefSearch(search)).await? {
+            Reply::RefList(list) => Ok(list.refs),
+            other => Err(unexpected("RefList", other)),
+        }
+    }
+
+    /// Ce que la suppression de l'espace emporterait.
+    pub async fn workspace_delete_check(
+        &self,
+        workspace_id: &str,
+    ) -> Result<v1::DeleteCheck, ClientError> {
+        let check = v1::WorkspaceDeleteCheck {
+            workspace_id: workspace_id.into(),
+        };
+        match self
+            .worktree_request(Method::WorkspaceDeleteCheck(check))
+            .await?
+        {
+            Reply::DeleteCheck(check) => Ok(check),
+            other => Err(unexpected("DeleteCheck", other)),
+        }
+    }
+
+    /// Lance la suppression d'un espace ; rend l'identifiant de l'opération.
+    pub async fn workspace_delete(&self, req: v1::WorkspaceDelete) -> Result<String, ClientError> {
+        self.worktree_started(Method::WorkspaceDelete(req)).await
+    }
+
+    pub async fn branch_delete(&self, project_id: &str, branch: &str) -> Result<(), ClientError> {
+        let delete = v1::BranchDelete {
+            project_id: project_id.into(),
+            branch: branch.into(),
+        };
+        self.worktree_ok(Method::BranchDelete(delete)).await
+    }
+
+    /// Clone un dépôt en nouveau projet, ou (`dry_run`) rend le plan du clone.
+    pub async fn project_clone(&self, req: v1::ProjectClone) -> Result<CloneReply, ClientError> {
+        match self.worktree_request(Method::ProjectClone(req)).await? {
+            Reply::ClonePlan(plan) => Ok(CloneReply::Plan(plan)),
+            Reply::OperationStarted(started) => Ok(CloneReply::Started(started.op_id)),
+            other => Err(unexpected("ClonePlan ou OperationStarted", other)),
+        }
+    }
+
+    pub async fn project_settings_get(
+        &self,
+        project_id: &str,
+    ) -> Result<v1::ProjectSettings, ClientError> {
+        let get = v1::ProjectSettingsGet {
+            project_id: project_id.into(),
+        };
+        match self
+            .worktree_request(Method::ProjectSettingsGet(get))
+            .await?
+        {
+            Reply::ProjectSettings(settings) => Ok(settings),
+            other => Err(unexpected("ProjectSettings", other)),
+        }
+    }
+
+    pub async fn project_settings_set(
+        &self,
+        req: v1::ProjectSettingsSet,
+    ) -> Result<(), ClientError> {
+        self.worktree_ok(Method::ProjectSettingsSet(req)).await
+    }
+
+    /// Approuve un script du dépôt (son empreinte, ou `always` : tous ceux du projet).
+    pub async fn hook_trust(&self, req: v1::HookTrust) -> Result<(), ClientError> {
+        self.worktree_ok(Method::HookTrust(req)).await
+    }
+
+    /// Relance le setup de l'espace.
+    pub async fn setup_run(
+        &self,
+        workspace_id: &str,
+        approved_hash: &str,
+    ) -> Result<(), ClientError> {
+        let run = v1::SetupRun {
+            workspace_id: workspace_id.into(),
+            approved_hash: approved_hash.into(),
+        };
+        self.worktree_ok(Method::SetupRun(run)).await
     }
 
     /// Demande l'arrêt et attend que le démon ferme la connexion : il le fait
@@ -603,7 +915,12 @@ async fn handshake(
         protocol_version: PROTOCOL_VERSION,
         client_kind: kind as i32,
         client_version: env!("CARGO_PKG_VERSION").into(),
-        capabilities: vec![nyris_protocol::CAP_LAYOUT_NAMED.into()],
+        capabilities: vec![
+            nyris_protocol::CAP_LAYOUT_NAMED.into(),
+            nyris_protocol::CAP_PROJECT.into(),
+            nyris_protocol::CAP_LAYOUT_WORKSPACE.into(),
+            nyris_protocol::CAP_WORKTREE.into(),
+        ],
         auth: Some(Auth::LocalToken(token.to_vec())),
     });
     write_frame(&mut stream, &Envelope { kind: Some(hello) }).await?;
@@ -742,4 +1059,64 @@ pub fn spawn_detached(paths: &Paths, bin: &Path) -> io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    /// Démon sans `project.worktree.v1` (J3b) : chaque appel échoue en `unknown_method` sans rien
+    /// envoyer.
+    #[test]
+    fn worktree_calls_need_capability() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(worktree_calls_unsent());
+    }
+
+    async fn worktree_calls_unsent() {
+        let (ours, mut daemon) = tokio::io::duplex(1 << 16);
+        let conn = Connection {
+            ack: v1::HelloAck {
+                capabilities: vec![
+                    nyris_protocol::CAP_PROJECT.into(),
+                    nyris_protocol::CAP_LAYOUT_WORKSPACE.into(),
+                ],
+                ..Default::default()
+            },
+            mux: Mux::start(ours),
+            next_stream: AtomicU64::new(0),
+        };
+        let code = |r: Result<(), ClientError>| match r {
+            Err(ClientError::Daemon(e)) => e.code,
+            other => panic!("unknown_method attendu : {other:?}"),
+        };
+        let codes = [
+            code(conn.operation_cancel("o").await),
+            code(conn.workspace_create(Default::default()).await.map(drop)),
+            code(
+                conn.workspace_create_preview(Default::default())
+                    .await
+                    .map(drop),
+            ),
+            code(conn.ref_search("p", "q").await.map(drop)),
+            code(conn.workspace_delete_check("w").await.map(drop)),
+            code(conn.workspace_delete(Default::default()).await.map(drop)),
+            code(conn.branch_delete("p", "b").await),
+            code(conn.project_clone(Default::default()).await.map(drop)),
+            code(conn.project_settings_get("p").await.map(drop)),
+            code(conn.project_settings_set(Default::default()).await),
+            code(conn.hook_trust(Default::default()).await),
+            code(conn.setup_run("w", "h").await),
+        ];
+        assert!(codes.iter().all(|c| c == "unknown_method"), "{codes:?}");
+        drop(conn);
+        let mut sent = Vec::new();
+        daemon.read_to_end(&mut sent).await.unwrap();
+        assert!(sent.is_empty(), "{} octets envoyés", sent.len());
+    }
 }

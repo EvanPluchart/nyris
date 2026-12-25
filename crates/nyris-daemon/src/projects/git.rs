@@ -1,0 +1,1077 @@
+//! Appels à git (tâche 2) : tout passe par `git()` (CLI, jamais libgit2 ni `gix`).
+//!
+//! Valeurs et règles d'Orca (MIT), code écrit pour Nyris : checkout principal d'un sous-module ou d'un
+//! `--separate-git-dir` rendu à sa racine (`worktree-list-reader.ts:159-190`).
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use nyris_protocol::v1;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::sync::OwnedMutexGuard;
+
+use super::{err, path_key};
+
+/// Délai de tout appel git.
+pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Laissé à un `Mode::Fetch` abandonné pour retirer ses verrous et ses fichiers temporaires, avant
+/// `SIGKILL`.
+#[cfg(unix)]
+const TERM_GRACE: Duration = Duration::from_secs(2);
+/// Attente de la fin des sorties d'un git long déjà fini : un crochet laissé en arrière-plan les garde
+/// ouvertes.
+const PIPE_GRACE: Duration = Duration::from_secs(1);
+
+/// `Read` n'écrit rien (`GIT_OPTIONAL_LOCKS=0`) ; `Write` prend d'abord `write_lock`. `Long` : écriture
+/// sans délai ; sa sortie n'est là que pour un message (voir `PIPE_GRACE`). `Fetch` : `Long` sans
+/// `write_lock`, git verrouille lui-même chaque référence ; un distant muet ne bloque pas le checkout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Mode {
+    Read,
+    Write,
+    Long,
+    Fetch,
+}
+
+/// `git <args> [-- <operands>]` dans `cwd` ; stdout si git réussit. `operands` : chemins ou URL
+/// venus de l'utilisateur, jamais lus comme options. Annuler = lâcher le futur (git est tué ; en
+/// `Long`, avec ses crochets, et `write_lock` n'est rendu qu'à sa mort).
+pub(crate) async fn git(
+    cwd: &Path,
+    args: &[&str],
+    operands: &[&OsStr],
+    mode: Mode,
+) -> Result<String, v1::Error> {
+    let lock = match mode {
+        Mode::Write | Mode::Long => Some(write_lock(cwd).await),
+        Mode::Read | Mode::Fetch => None,
+    };
+    git_locked(lock, cwd, args, operands, mode).await
+}
+
+/// `git`, sous le `write_lock` de `cwd` déjà pris : l'attente du verrou s'annule alors à part.
+pub(crate) async fn git_locked(
+    lock: Option<OwnedMutexGuard<()>>,
+    cwd: &Path,
+    args: &[&str],
+    operands: &[&OsStr],
+    mode: Mode,
+) -> Result<String, v1::Error> {
+    let cmd = command(cwd, args, operands, mode);
+    exec(lock, cwd, cmd, mode, |_| {}).await
+}
+
+/// Lance `cmd`, git préparé par `command` pour `cwd` et `mode` ; stdout si git réussit. `on_line` : chaque
+/// ligne de stderr d'un git long (`Long`, `Fetch`).
+async fn exec(
+    lock: Option<OwnedMutexGuard<()>>,
+    cwd: &Path,
+    cmd: Command,
+    mode: Mode,
+    on_line: impl FnMut(&str),
+) -> Result<String, v1::Error> {
+    // Un `current_dir` absent ferait `NotFound` au lancement, pris à tort pour git absent.
+    if !cwd.is_dir() {
+        return Err(err(
+            "not_found",
+            format!("{} is not a directory", cwd.display()),
+        ));
+    }
+    let out = match mode {
+        Mode::Long | Mode::Fetch => run_lines(cmd, lock, on_line).await?,
+        // `lock` tenu jusqu'à la fin.
+        Mode::Read | Mode::Write => run(cmd, GIT_TIMEOUT).await?,
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(err(failure_code(&stderr), stderr));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `git <args>` dans l'arbre de l'utilisateur `cwd`, jamais coupé : lâcher le futur, ou arrêter le démon,
+/// laisse git finir seul. Donc sans `write_lock`, et sans sorties (plus personne ne les lirait).
+pub(crate) async fn detached(cwd: &Path, args: &[&str]) -> Result<(), v1::Error> {
+    let mut cmd = command(cwd, args, &[], Mode::Write);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    match cmd.status().await {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(err("git_failed", format!("git {args:?}: {status}"))),
+        Err(e) => Err(err("git_failed", format!("cannot run git: {e}"))),
+    }
+}
+
+/// Variables qui désignent un dépôt ailleurs que `cwd` (héritées d'un crochet git, par exemple) :
+/// toujours retirées, sinon git lirait et écrirait dans un autre dépôt.
+const LOCATION_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    // Pas un lieu, mais héritées elles feraient échouer `check-ignore` (128) ou changeraient le sens d'un chemin.
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
+
+fn command(cwd: &Path, args: &[&str], operands: &[&OsStr], mode: Mode) -> Command {
+    let mut cmd = Command::new("git");
+    // Messages anglais pour `failure_code`, sans toucher la locale des crochets : `LANGUAGE` passe
+    // avant `LC_ALL` dès que la locale n'est pas `C` (et en `C`, git parle déjà anglais).
+    cmd.current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LANGUAGE", "C")
+        .env("LC_MESSAGES", "C");
+    if mode == Mode::Read {
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    #[cfg(test)]
+    {
+        for var in super::test_git::IDENTITY_VARS {
+            cmd.env_remove(var);
+        }
+        TEST_ENV.with(|e| cmd.envs(e.borrow().iter().cloned()));
+    }
+    // Après l'environnement de test : il ne peut pas les remettre.
+    for var in LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.args(args);
+    if !operands.is_empty() {
+        cmd.arg("--").args(operands);
+    }
+    cmd
+}
+
+/// `git <args>` en lecture dans `cwd`, `input` sur son entrée (`--stdin`) ; sa sortie brute, quel que soit
+/// son code (`check-ignore` sort en 1 quand rien n'est ignoré). Au plus `GIT_TIMEOUT`.
+pub(crate) async fn git_stdin(
+    cwd: &Path,
+    args: &[&str],
+    input: Vec<u8>,
+) -> Result<Output, v1::Error> {
+    if !cwd.is_dir() {
+        return Err(err(
+            "not_found",
+            format!("{} is not a directory", cwd.display()),
+        ));
+    }
+    let mut child = command(cwd, args, &[], Mode::Read)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(launch_error)?;
+    let mut stdin = child.stdin.take().expect("stdin en tube");
+    let mut stdout = child.stdout.take().expect("stdout en tube");
+    let mut stderr = child.stderr.take().expect("stderr en tube");
+    let ran = tokio::time::timeout(GIT_TIMEOUT, async {
+        // Écrite pendant la lecture des sorties : une longue liste ne bloque pas sur un tube plein.
+        let feed = async move {
+            stdin.write_all(&input).await?;
+            stdin.shutdown().await
+        };
+        let (mut out, mut errs) = (Vec::new(), Vec::new());
+        let ((), status, ..) = tokio::try_join!(
+            feed,
+            child.wait(),
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut errs),
+        )?;
+        Ok::<_, std::io::Error>(Output {
+            status,
+            stdout: out,
+            stderr: errs,
+        })
+    })
+    .await;
+    match ran {
+        Ok(out) => out.map_err(|e| err("git_failed", format!("git output: {e}"))),
+        Err(_) => Err(err(
+            "git_timeout",
+            format!("git timed out after {GIT_TIMEOUT:?}"),
+        )),
+    }
+}
+
+fn launch_error(e: std::io::Error) -> v1::Error {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => err("git_missing", format!("git not found: {e}")),
+        _ => err("git_failed", format!("cannot run git: {e}")),
+    }
+}
+
+/// Lance `cmd`, stdin nul et sorties en tube.
+fn spawn(mut cmd: Command) -> Result<(Child, ChildStdout, ChildStderr), v1::Error> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(launch_error)?;
+    let stdout = child.stdout.take().expect("stdout en tube");
+    let stderr = child.stderr.take().expect("stderr en tube");
+    Ok((child, stdout, stderr))
+}
+
+/// Lance `cmd` et attend sa sortie au plus `limit` ; au-delà, il est tué et ramassé.
+async fn run(cmd: Command, limit: Duration) -> Result<Output, v1::Error> {
+    let (mut child, mut stdout, mut stderr) = spawn(cmd)?;
+    let waited = tokio::time::timeout(limit, async {
+        let (mut out, mut errs) = (Vec::new(), Vec::new());
+        let (status, ..) = tokio::try_join!(
+            child.wait(),
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut errs),
+        )?;
+        Ok::<_, std::io::Error>(Output {
+            status,
+            stdout: out,
+            stderr: errs,
+        })
+    })
+    .await;
+    match waited {
+        Ok(out) => out.map_err(|e| err("git_failed", format!("git output: {e}"))),
+        Err(_) => {
+            let _ = child.kill().await;
+            Err(err("git_timeout", format!("git timed out after {limit:?}")))
+        }
+    }
+}
+
+/// Git en mode long, dans son propre groupe de processus sous Unix (crochets et filtres compris), dans son
+/// job sous Windows. Lâché avant sa fin : `SIGKILL` s'il tient `lock`. `worktree add`, prévenu, effacerait son
+/// inscription puis son dossier ; coupé entre les deux, il laisserait un dossier plein que git ne connaît plus.
+/// Tué net, il laisse un worktree inscrit, que `worktree remove` retire. Sans `lock` : `SIGTERM`, puis
+/// `SIGKILL` après `TERM_GRACE`. Sous Windows, le job fermé tue git et tout ce qu'il a lancé
+/// (`git-remote-https`, `index-pack`, `ssh`).
+struct Running {
+    child: Option<Child>,
+    /// Rendu une fois git mort : qui nettoie après lui (`Mode::Write`) l'attend.
+    lock: Option<OwnedMutexGuard<()>>,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            // Fini seul : ce qu'il laisse en arrière-plan vit, comme sous Unix.
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                job::limit(job, 0);
+            }
+            return;
+        };
+        #[cfg(windows)]
+        drop(self.job.take());
+        let lock = self.lock.take();
+        #[cfg(unix)]
+        let group = child.id().and_then(|pid| i32::try_from(pid).ok());
+        #[cfg(unix)]
+        let grace = match lock {
+            Some(_) => {
+                signal(group, libc::SIGKILL);
+                Duration::ZERO
+            }
+            None => {
+                signal(group, libc::SIGTERM);
+                TERM_GRACE
+            }
+        };
+        // Sans runtime (démon qui s'arrête) : `kill_on_drop`.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            #[cfg(unix)]
+            {
+                let deadline = tokio::time::Instant::now() + grace;
+                while !group.is_none_or(exited) && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                // Git, ou un crochet qui lui survit. Avant `wait` : git pas encore ramassé, le numéro de son
+                // groupe n'a pas pu être réattribué.
+                signal(group, libc::SIGKILL);
+                let _ = child.wait().await;
+            }
+            #[cfg(not(unix))]
+            let _ = child.kill().await;
+            drop(lock);
+        });
+    }
+}
+
+#[cfg(unix)]
+fn signal(group: Option<i32>, signal: i32) {
+    if let Some(group) = group {
+        // SAFETY: `kill(2)` n'a pas de précondition mémoire ; le groupe est celui créé pour cet enfant.
+        unsafe { libc::kill(-group, signal) };
+    }
+}
+
+/// Job Windows anonyme qui tue ses processus à la fermeture de sa dernière poignée, la nôtre.
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    /// Job neuf `KILL_ON_JOB_CLOSE` où est mis `process` ; `None` s'il n'a pu l'être (git est alors tué
+    /// seul, comme avant).
+    pub(super) fn contain(process: RawHandle) -> Option<OwnedHandle> {
+        // SAFETY: attributs et nom nuls : job anonyme, poignée non héritable.
+        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if job.is_null() {
+            return None;
+        }
+        // SAFETY: poignée neuve, à nous seuls.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        // SAFETY: `job` est ouvert, `process` est la poignée de l'enfant vivant que tient `Child`.
+        let assigned = limit(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+            && unsafe {
+                AssignProcessToJobObject(job.as_raw_handle() as HANDLE, process as HANDLE)
+            } != 0;
+        assigned.then_some(job)
+    }
+
+    /// Pose les limites `flags` du job ; `0` le relâche (le fermer ne tue plus rien).
+    pub(super) fn limit(job: &OwnedHandle, flags: u32) -> bool {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = flags;
+        // SAFETY: `info` est la structure de cette classe, de la taille passée ; `job` est ouvert.
+        unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle() as HANDLE,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            ) != 0
+        }
+    }
+}
+
+/// L'enfant `pid` est mort ; il reste à ramasser (`WNOWAIT`).
+#[cfg(unix)]
+fn exited(pid: i32) -> bool {
+    // SAFETY: `siginfo_t` est une structure C dont tous les octets nuls sont valides, et `waitid` n'écrit
+    // qu'elle.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) != 0 || info.si_signo != 0
+    }
+}
+
+/// `run` sans délai, `lock` tenu jusqu'à la mort de git (voir `Running`).
+async fn run_lines(
+    #[cfg_attr(not(unix), allow(unused_mut))] mut cmd: Command,
+    lock: Option<OwnedMutexGuard<()>>,
+    on_line: impl FnMut(&str),
+) -> Result<Output, v1::Error> {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let (child, mut stdout, mut stderr) = spawn(cmd)?;
+    // ponytail: mis dans le job juste après son lancement, pas suspendu : un enfant lancé par git dans ce
+    // court instant y échapperait. Lancer suspendu (`CREATE_SUSPENDED` + `ResumeThread`) si ça se voit.
+    #[cfg(windows)]
+    let job = child.raw_handle().and_then(job::contain);
+    let mut running = Running {
+        child: Some(child),
+        lock,
+        #[cfg(windows)]
+        job,
+    };
+    let (mut out, mut errs) = (Vec::new(), Vec::new());
+    let (over, ended) = tokio::sync::oneshot::channel::<()>();
+    let child = running.child.as_mut().expect("git lancé");
+    let (status, ()) = tokio::join!(
+        async {
+            let status = child.wait().await;
+            drop(over);
+            status
+        },
+        async {
+            tokio::select! {
+                _ = async { tokio::join!(stdout.read_to_end(&mut out), read_lines(&mut stderr, &mut errs, on_line)) } => {}
+                () = async {
+                    let _ = ended.await;
+                    tokio::time::sleep(PIPE_GRACE).await;
+                } => {}
+            }
+        }
+    );
+    let status = status.map_err(|e| err("git_failed", format!("git: {e}")))?;
+    running.child = None;
+    Ok(Output {
+        status,
+        stdout: out,
+        stderr: errs,
+    })
+}
+
+/// Code d'erreur d'un échec de git, d'après son stderr.
+fn failure_code(stderr: &str) -> &'static str {
+    if stderr.contains("dubious ownership") {
+        "dubious_ownership"
+    } else if stderr.contains("not a git repository") {
+        "not_a_git_repository"
+    } else {
+        "git_failed"
+    }
+}
+
+/// Transports permis à `git_progress` (`GIT_ALLOW_PROTOCOL`) ; la forme `hôte:chemin` est `ssh`, un chemin
+/// local `file`. `ext::` et les autres assistants lancent une commande.
+pub(crate) const TRANSPORTS: &str = "https:http:ssh:git:file";
+
+/// `git` en `Mode::Long`, réservé à une URL donnée par l'utilisateur : `TRANSPORTS` seulement, quoi que
+/// permette ou réécrive (`insteadOf`) la configuration de git. `on_line` reçoit chaque ligne de stderr,
+/// coupée sur `\r` ou `\n` (`--progress`) ; un échec rend tout stderr, tel quel.
+pub(crate) async fn git_progress(
+    cwd: &Path,
+    args: &[&str],
+    operands: &[&OsStr],
+    on_line: impl FnMut(&str),
+) -> Result<String, v1::Error> {
+    // Le verrou, rendu à la mort de git, dit à qui nettoie après un clonage annulé qu'il peut le faire.
+    let lock = Some(write_lock(cwd).await);
+    let mut cmd = command(cwd, args, operands, Mode::Long);
+    // La défense contre `insteadOf` → `ext::` : à garder.
+    cmd.env("GIT_ALLOW_PROTOCOL", TRANSPORTS);
+    exec(lock, cwd, cmd, Mode::Long, on_line).await
+}
+
+/// Fin de stderr gardée pour le message d'échec : un distant bavard ne remplit pas la mémoire du démon.
+const KEEP_STDERR: usize = 64 * 1024;
+
+/// Lit `from` jusqu'à sa fin, en donnant chaque ligne non vide à `on_line` ; `all` en garde les
+/// `KEEP_STDERR` derniers octets.
+async fn read_lines(
+    from: &mut (impl AsyncRead + Unpin),
+    all: &mut Vec<u8>,
+    mut on_line: impl FnMut(&str),
+) {
+    let mut start = 0;
+    loop {
+        all.reserve(4096);
+        let more = matches!(from.read_buf(all).await, Ok(n) if n > 0);
+        while let Some(len) = all[start..].iter().position(|b| matches!(b, b'\r' | b'\n')) {
+            if len > 0 {
+                on_line(&String::from_utf8_lossy(&all[start..start + len]));
+            }
+            start += len + 1;
+        }
+        if all.len() > KEEP_STDERR {
+            let cut = all.len() - KEEP_STDERR;
+            all.drain(..cut);
+            start = start.saturating_sub(cut);
+        }
+        if !more {
+            break;
+        }
+    }
+    if start < all.len() {
+        on_line(&String::from_utf8_lossy(&all[start..]));
+    }
+}
+
+/// Verrou d'écriture du checkout `path`, un par `path_key`.
+fn lock_of(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    // ponytail: la table ne se vide jamais, une entrée par checkout écrit ; élaguer si ça compte.
+    static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let key = path_key(path);
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.entry(key).or_default().clone()
+}
+
+/// Sérialise les écritures git d'un même checkout. Non réentrant : `git(.., Mode::Write)` le prend
+/// lui-même ; qui le tient n'appelle git sur le même chemin qu'en `Mode::Read` ou par `git_locked`, sinon
+/// blocage.
+pub(crate) async fn write_lock(checkout: &Path) -> OwnedMutexGuard<()> {
+    lock_of(checkout).lock_owned().await
+}
+
+/// Fiche de `git worktree list --porcelain -z`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct WorktreeEntry {
+    pub path: PathBuf,
+    pub head: String,
+    /// `refs/heads/…`.
+    pub branch: Option<String>,
+    pub bare: bool,
+    pub detached: bool,
+    pub locked: bool,
+    pub prunable: bool,
+}
+
+/// Attributs séparés par NUL, fiches par un NUL vide ; attribut inconnu ignoré. La première fiche
+/// est le checkout principal.
+pub(crate) fn parse_worktree_list(z: &[u8]) -> Vec<WorktreeEntry> {
+    let mut list = Vec::new();
+    let mut cur: Option<WorktreeEntry> = None;
+    for field in z.split(|&b| b == 0) {
+        let field = String::from_utf8_lossy(field);
+        let (key, value) = field.split_once(' ').unwrap_or((&field, ""));
+        if key.is_empty() || key == "worktree" {
+            list.extend(cur.take());
+        }
+        if key == "worktree" {
+            cur = Some(WorktreeEntry {
+                path: value.into(),
+                ..Default::default()
+            });
+        }
+        let Some(e) = cur.as_mut() else { continue };
+        match key {
+            "HEAD" => e.head = value.into(),
+            "branch" => e.branch = Some(value.into()),
+            "bare" => e.bare = true,
+            "detached" => e.detached = true,
+            "locked" => e.locked = true,
+            "prunable" => e.prunable = true,
+            _ => {}
+        }
+    }
+    list.extend(cur);
+    list
+}
+
+/// Worktrees du dépôt de `checkout`, principal d'abord. Sous-module ou `--separate-git-dir` : git
+/// liste le principal à son dossier git, rendu ici à sa racine (Orca `normalizeMainWorktreePath`,
+/// `worktree-list-reader.ts:159-190`), seulement relu depuis le principal lui-même (un worktree lié
+/// prendrait sa propre racine pour celle du principal).
+pub(crate) async fn worktrees(checkout: &Path) -> Result<Vec<WorktreeEntry>, v1::Error> {
+    let out = git(
+        checkout,
+        &["worktree", "list", "--porcelain", "-z"],
+        &[],
+        Mode::Read,
+    )
+    .await?;
+    let mut list = parse_worktree_list(out.as_bytes());
+    let Some(main) = list.first_mut().filter(|m| !m.bare) else {
+        return Ok(list);
+    };
+    if path_key(&main.path) == path_key(checkout) {
+        return Ok(list);
+    }
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+        "--show-toplevel",
+    ];
+    // Échec (dépôt nu…) : la liste telle quelle.
+    let Ok(out) = git(checkout, &args, &[], Mode::Read).await else {
+        return Ok(list);
+    };
+    let lines: Vec<&str> = out.lines().collect();
+    if let [git_dir, common, top] = lines[..] {
+        let common = path_key(Path::new(common));
+        if path_key(&main.path) == common && path_key(Path::new(git_dir)) == common {
+            main.path = top.into();
+        }
+    }
+    Ok(list)
+}
+
+/// Racine du worktree qui contient `path`.
+pub(crate) async fn toplevel(path: &Path) -> Result<PathBuf, v1::Error> {
+    line(git(path, &["rev-parse", "--show-toplevel"], &[], Mode::Read).await?)
+}
+
+/// Dossier git commun (`.git` du checkout principal), absolu.
+pub(crate) async fn common_dir(path: &Path) -> Result<PathBuf, v1::Error> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    line(git(path, &args, &[], Mode::Read).await?)
+}
+
+/// Chemin d'une sortie d'une ligne : seul le saut de ligne final est retiré (un chemin peut finir
+/// par une espace).
+pub(super) fn line(out: String) -> Result<PathBuf, v1::Error> {
+    let path = out.strip_suffix('\n').unwrap_or(&out);
+    Ok(path.strip_suffix('\r').unwrap_or(path).into())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ENV: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Environnement ajouté par `git()` sur ce fil (tests `#[tokio::test]` sur un seul fil).
+#[cfg(test)]
+pub(crate) fn set_env(vars: Vec<(String, String)>) {
+    TEST_ENV.with(|e| *e.borrow_mut() = vars);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use super::*;
+    use crate::projects::path_key;
+    use crate::projects::test_git::{IDENTITY_VARS, isolated_env, repo, sh_git};
+
+    /// Lignes coupées sur `\r` et `\n` ; seule la fin reste en mémoire.
+    #[tokio::test]
+    async fn stderr_lines_and_bounded_tail() {
+        let text = format!("a\rb\n\nc{}fin", "x\n".repeat(KEEP_STDERR));
+        let (mut lines, mut all) = (Vec::new(), Vec::new());
+        read_lines(&mut text.as_bytes(), &mut all, |l| lines.push(l.to_owned())).await;
+        assert_eq!(lines[..3], ["a", "b", "cx"]);
+        assert_eq!(lines.len(), KEEP_STDERR + 3);
+        assert_eq!(lines.last().unwrap(), "fin");
+        assert!(all.len() <= KEEP_STDERR && all.ends_with(b"x\nfin"));
+    }
+
+    fn entry(path: &str) -> WorktreeEntry {
+        WorktreeEntry {
+            path: path.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn porcelain_main_and_linked() {
+        let z = b"worktree /r/main\0HEAD 1111\0branch refs/heads/main\0\0\
+                  worktree /r/wt\0HEAD 2222\0branch refs/heads/feat\0\0";
+        let got = parse_worktree_list(z);
+        assert_eq!(
+            got,
+            vec![
+                WorktreeEntry {
+                    head: "1111".into(),
+                    branch: Some("refs/heads/main".into()),
+                    ..entry("/r/main")
+                },
+                WorktreeEntry {
+                    head: "2222".into(),
+                    branch: Some("refs/heads/feat".into()),
+                    ..entry("/r/wt")
+                },
+            ]
+        );
+        assert_eq!(got[0].path, Path::new("/r/main"));
+    }
+
+    #[test]
+    fn porcelain_detached_locked_prunable() {
+        let z = b"worktree /r/main\0HEAD 1111\0branch refs/heads/main\0\0\
+                  worktree /r/a\0HEAD 2222\0detached\0locked raison\0\0\
+                  worktree /r/b\0HEAD 3333\0branch refs/heads/b\0locked\0\
+                  prunable gitdir file points to non-existent location\0\0";
+        let got = parse_worktree_list(z);
+        assert_eq!(got.len(), 3);
+        let a = &got[1];
+        assert_eq!(a.path, Path::new("/r/a"));
+        assert_eq!(a.head, "2222");
+        assert_eq!(a.branch, None);
+        assert!(a.detached && a.locked && !a.prunable && !a.bare);
+        let b = &got[2];
+        assert_eq!(b.branch.as_deref(), Some("refs/heads/b"));
+        assert!(b.locked && b.prunable && !b.detached);
+    }
+
+    #[test]
+    fn porcelain_bare() {
+        let z = b"worktree /r/bare.git\0bare\0\0worktree /r/wt\0HEAD 2222\0detached\0\0";
+        let got = parse_worktree_list(z);
+        assert_eq!(
+            got,
+            vec![
+                WorktreeEntry {
+                    bare: true,
+                    ..entry("/r/bare.git")
+                },
+                WorktreeEntry {
+                    head: "2222".into(),
+                    detached: true,
+                    ..entry("/r/wt")
+                },
+            ]
+        );
+        assert!(got[0].bare && got[0].head.is_empty());
+    }
+
+    #[test]
+    fn porcelain_ignores_unknown_attributes() {
+        let z = b"worktree /r/main\0HEAD 1111\0futur x y\0branch refs/heads/main\0nouveau\0\0";
+        assert_eq!(
+            parse_worktree_list(z),
+            vec![WorktreeEntry {
+                head: "1111".into(),
+                branch: Some("refs/heads/main".into()),
+                ..entry("/r/main")
+            }]
+        );
+    }
+
+    #[test]
+    fn porcelain_path_with_newline() {
+        let z = b"worktree /r/a\nb c\0HEAD 1111\0detached\0\0";
+        let got = parse_worktree_list(z);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, Path::new("/r/a\nb c"));
+        assert!(got[0].detached);
+    }
+
+    #[test]
+    fn failure_code_maps_git_messages() {
+        assert_eq!(
+            failure_code(
+                "fatal: detected dubious ownership in repository at '/r'\nTo add an exception…"
+            ),
+            "dubious_ownership"
+        );
+        assert_eq!(
+            failure_code("fatal: not a git repository (or any of the parent directories): .git"),
+            "not_a_git_repository"
+        );
+        assert_eq!(failure_code("fatal: invalid reference: nope"), "git_failed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_command_times_out_and_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(r#"echo $$ > "$0"; exec sleep 30"#)
+            .arg(&pid_file);
+        let start = std::time::Instant::now();
+        let e = run(cmd, Duration::from_millis(50)).await.unwrap_err();
+        assert_eq!(e.code, "git_timeout");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: `kill(pid, 0)` ne fait que tester l'existence du processus que ce test a lancé.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "sleep {pid} toujours vivant");
+    }
+
+    /// Sous `dir` : script `git` qui lance un enfant, note leurs deux PID dans `pids` et attend.
+    #[cfg(unix)]
+    fn slow_git(dir: &Path, prelude: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let pids = dir.join("pids");
+        let text = format!(
+            "#!/bin/sh\n{prelude}\nsleep 30 &\necho \"$$ $!\" > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nwait\nwait\n",
+            pids.display()
+        );
+        let git = dir.join("git");
+        std::fs::write(&git, text).unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        pids
+    }
+
+    /// `done` vrai avant 5 s.
+    #[cfg(unix)]
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Futur abandonné : git et l'enfant qu'il a lancé meurent. `Long` : tout de suite, puis seulement le
+    /// verrou est rendu. `Fetch` : git a le temps de finir proprement, pas de s'obstiner.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_mode_dropped_kills_git() {
+        let clean = "trap 'touch propre; exit' TERM";
+        for (mode, prelude) in [
+            (Mode::Long, clean),
+            (Mode::Fetch, clean),
+            (Mode::Fetch, "trap '' TERM"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let pids = slow_git(&bin, prelude);
+            let path = format!("{}:/usr/bin:/bin", bin.display());
+            set_env(vec![("PATH".into(), path)]);
+            {
+                let args = ["fetch"];
+                let fetch = git(dir.path(), &args, &[], mode);
+                let started = until("git lancé", || pids.exists());
+                tokio::select! {
+                    r = fetch => panic!("{r:?}"),
+                    () = started => {}
+                }
+            }
+            let long = mode == Mode::Long;
+            let held = lock_of(dir.path()).try_lock().is_err();
+            assert_eq!(held, long, "verrou rendu trop tôt");
+            let pids: Vec<i32> = std::fs::read_to_string(&pids)
+                .unwrap()
+                .split_whitespace()
+                .map(|p| p.parse().unwrap())
+                .collect();
+            // SAFETY: `kill(pid, 0)` ne fait que tester l'existence de processus lancés par ce test.
+            let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+            if long {
+                // Verrou rendu : git est mort.
+                tokio::time::timeout(Duration::from_secs(5), write_lock(dir.path()))
+                    .await
+                    .expect("verrou jamais rendu");
+                assert!(!alive(pids[0]), "git vivant");
+            }
+            until("git vivant", || !alive(pids[0])).await;
+            until("enfant vivant", || !alive(pids[1])).await;
+            let proper = dir.path().join("propre").exists();
+            assert_eq!(proper, mode == Mode::Fetch && prelude == clean, "{mode:?}");
+        }
+    }
+
+    /// Futur abandonné : git continue, l'arbre de l'utilisateur n'est jamais laissé à moitié avancé.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detached_survives_a_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let wait = "touch lance; until [ -e suite ]; do sleep 0.05; done; touch fini; exit";
+        slow_git(&bin, wait);
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        set_env(vec![("PATH".into(), path)]);
+        let file = |name: &str| dir.path().join(name);
+        tokio::select! {
+            r = detached(dir.path(), &["merge"]) => panic!("{r:?}"),
+            () = until("git lancé", || file("lance").exists()) => {}
+        }
+        std::fs::write(file("suite"), "").unwrap();
+        until("git coupé", || file("fini").exists()).await;
+    }
+
+    /// Un crochet resté en arrière-plan garde les sorties ouvertes : git a fini, on ne l'attend pas.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_mode_does_not_wait_for_background_children() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 20 & echo fait; exit 3");
+        let start = std::time::Instant::now();
+        let out = run_lines(cmd, None, |_| {}).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            (out.status.code(), out.stdout),
+            (Some(3), b"fait\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn command_env_and_separator() {
+        let env = |cmd: &Command, key: &str| {
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.map(OsStr::to_owned))
+        };
+        let operand = OsString::from("-x évil");
+        let read = command(
+            Path::new("."),
+            &["worktree", "add"],
+            &[&operand],
+            Mode::Read,
+        );
+        assert_eq!(env(&read, "GIT_TERMINAL_PROMPT"), Some(Some("0".into())));
+        assert_eq!(env(&read, "GIT_OPTIONAL_LOCKS"), Some(Some("0".into())));
+        assert_eq!(env(&read, "LANGUAGE"), Some(Some("C".into())));
+        assert_eq!(env(&read, "LC_MESSAGES"), Some(Some("C".into())));
+        assert_eq!(env(&read, "LC_ALL"), None);
+        for var in LOCATION_VARS {
+            assert_eq!(env(&read, var), Some(None), "{var} retiré");
+        }
+        for var in IDENTITY_VARS {
+            assert_eq!(env(&read, var), Some(None), "{var} retiré");
+        }
+        let args: Vec<_> = read.as_std().get_args().collect();
+        assert_eq!(
+            args,
+            [
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("--"),
+                &operand
+            ]
+        );
+        let write = command(Path::new("."), &["status"], &[], Mode::Write);
+        assert_eq!(env(&write, "GIT_TERMINAL_PROMPT"), Some(Some("0".into())));
+        assert_eq!(env(&write, "GIT_OPTIONAL_LOCKS"), None);
+        assert_eq!(
+            write.as_std().get_args().collect::<Vec<_>>(),
+            [OsStr::new("status")]
+        );
+    }
+
+    #[tokio::test]
+    async fn write_lock_serializes_same_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        std::fs::create_dir(&a).unwrap();
+        let other = dir.path().join("b");
+        std::fs::create_dir(&other).unwrap();
+        let first = write_lock(&a).await;
+        // Même dossier, écrit autrement.
+        let same = lock_of(&a.join("..").join("a").join(""));
+        assert!(same.try_lock().is_err());
+        assert!(lock_of(&other).try_lock().is_ok());
+        drop(first);
+        assert!(same.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn worktrees_lists_real_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        // `Write` et opérande après `--`.
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "feat"],
+            &[OsStr::new("../wt")],
+            Mode::Write,
+        )
+        .await
+        .unwrap();
+        let list = worktrees(&repo).await.unwrap();
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(path_key(&list[0].path), path_key(&repo));
+        assert_eq!(list[0].branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(path_key(&list[1].path), path_key(&dir.path().join("wt")));
+        assert_eq!(list[1].branch.as_deref(), Some("refs/heads/feat"));
+        let common = common_dir(&dir.path().join("wt")).await.unwrap();
+        assert_eq!(path_key(&common), path_key(&repo.join(".git")));
+    }
+
+    /// `--separate-git-dir` et sous-module : git liste le principal au dossier git ; `worktrees` le
+    /// rend à sa racine (Orca `normalizeMainWorktreePath`). Un dépôt nu garde le sien.
+    #[tokio::test]
+    async fn main_worktree_is_toplevel_for_separate_git_dir_and_submodule() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        sh_git(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                "sep.git",
+                "work",
+            ],
+        );
+        let work = dir.path().join("work");
+        sh_git(
+            &work,
+            &["commit", "-q", "--allow-empty", "--no-verify", "-m", "i"],
+        );
+        let list = worktrees(&work).await.unwrap();
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(path_key(&list[0].path), path_key(&work));
+
+        let outer = dir.path().join("outer");
+        std::fs::create_dir(&outer).unwrap();
+        sh_git(&outer, &["init", "-q", "-b", "main"]);
+        let src = source.to_string_lossy().into_owned();
+        sh_git(
+            &outer,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &src,
+                "sub",
+            ],
+        );
+        let sub = outer.join("sub");
+        let list = worktrees(&sub).await.unwrap();
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(path_key(&list[0].path), path_key(&sub));
+
+        sh_git(dir.path(), &["init", "-q", "--bare", "nu.git"]);
+        let bare = dir.path().join("nu.git");
+        let list = worktrees(&bare).await.unwrap();
+        assert!(
+            list[0].bare && path_key(&list[0].path) == path_key(&bare),
+            "{list:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inherited_git_dir_is_ignored() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let (repo_a, repo_b) = (repo(a.path()), repo(b.path()));
+        let mut env = isolated_env(a.path());
+        env.push((
+            "GIT_DIR".into(),
+            repo_b.join(".git").to_string_lossy().into_owned(),
+        ));
+        set_env(env);
+        let common = common_dir(&repo_a).await.unwrap();
+        assert_eq!(path_key(&common), path_key(&repo_a.join(".git")));
+        assert_eq!(
+            path_key(&toplevel(&repo_a).await.unwrap()),
+            path_key(&repo_a)
+        );
+    }
+
+    #[tokio::test]
+    async fn toplevel_from_subdir_and_not_a_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let sub = repo.join("src").join("deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        let top = toplevel(&sub).await.unwrap();
+        assert_eq!(path_key(&top), path_key(&repo));
+        let plain = dir.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(
+            toplevel(&plain).await.unwrap_err().code,
+            "not_a_git_repository"
+        );
+        let missing = dir.path().join("absent");
+        assert_eq!(toplevel(&missing).await.unwrap_err().code, "not_found");
+    }
+}

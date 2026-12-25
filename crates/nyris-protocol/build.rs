@@ -3,13 +3,17 @@ fn main() {
     let fds = protox::compile(
         [
             "nyris/v1/daemon.proto",
+            "nyris/v1/project.proto",
             "nyris/v1/pty_host.proto",
             "nyris/v1/terminal.proto",
+            "nyris/v1/worktree.proto",
         ],
         ["../../proto"],
     )
     .expect("compilation des schémas protobuf");
     prost_build::Config::new()
+        // Son URL peut porter un mot de passe : `Debug` écrit à la main (`lib.rs`).
+        .skip_debug([".nyris.v1.ProjectClone"])
         .compile_fds(fds)
         .expect("génération du code protobuf");
 }

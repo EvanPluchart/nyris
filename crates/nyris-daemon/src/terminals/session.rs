@@ -100,6 +100,8 @@ pub(super) struct Meta {
     #[cfg(test)]
     pub rows_read: usize,
     pub title: Option<String>,
+    /// Espace de travail du terminal (`TerminalCreate.workspace_id`), `None` hors espace.
+    pub workspace_id: Option<String>,
     /// `Some(code)` une fois sorti ; `code` `None` : inconnu.
     pub exit: Option<Option<i32>>,
     pub cols: u16,
@@ -121,6 +123,8 @@ pub(super) struct Meta {
     /// Shell relancé après un redémarrage (`reborn`), `Spawn` pas encore abouti : `kill` passe par
     /// la tâche de relance.
     pub reborning: bool,
+    /// Son processus d'origine est perdu : ce qui y tourne depuis est un shell neuf (`reborn`).
+    pub reborn: bool,
     /// Relance différée (`Spawn` refusé, pty-host injoignable) : aucun shell, aucun `Spawn` en vol.
     /// Seul cet état se relance tout de suite (`relaunch`) ; un pid 0 sans lui est une création ou une
     /// restauration en cours.
@@ -299,6 +303,7 @@ impl Terminal {
             #[cfg(test)]
             rows_read: 0,
             title: title.clone(),
+            workspace_id: None,
             exit: None,
             cols,
             rows,
@@ -309,6 +314,7 @@ impl Terminal {
             restored: false,
             kill_requested: false,
             reborning: false,
+            reborn: false,
             spawn_deferred: false,
         }));
         let pending = Arc::new(AtomicUsize::new(0));

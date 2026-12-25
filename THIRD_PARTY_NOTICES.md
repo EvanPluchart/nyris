@@ -10,7 +10,8 @@ Seules des licences permissives sont acceptées : MIT, Apache-2.0, BSD, 0BSD, IS
 Zlib, Unicode-3.0, BSL-1.0 (`xxhash-rust`, tirée par `notify`, texte dans
 `LICENSES/BSL-1.0.txt`) et CC0-1.0 (`tiny-keccak`, `notify`). Le MPL-2.0 est
 toléré pour des crates non modifiées (`option-ext`, `dwrote`, `cbindgen`, par
-exemple). Aucune dépendance GPL, LGPL ou AGPL.
+exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
+`nyris.yaml`/`orca.yaml` du démon (J3c), est sous MIT ou Apache-2.0 au choix.
 
 ## `alacritty_terminal` et `vte` (vendus et modifiés)
 
@@ -218,6 +219,160 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL.
   `src/renderer/src/components/floating-terminal/geometry/floating-terminal-panel-bounds.ts`, et raccourci
   Mod+Alt+A (`src/shared/keybindings/definitions-core-1.ts`, `floatingTerminal.toggle`) (même commit) ; valeurs
   seulement, code écrit pour Nyris.
+- Projets (J3a), sous `crates/nyris-daemon/src/projects/` (même commit) :
+  - doublons d'ajout (un chemin déjà déclaré rend son projet), dans `add.rs`, d'après
+    `src/main/ipc/repos/local-repo-registration.ts` ; valeurs et règles seulement, code écrit pour Nyris.
+  - création d'un dépôt (dossier créé, `git init` et commit vide, retrait en cas d'échec), dans `add.rs`,
+    d'après `src/main/ipc/repos/repo-creation-handlers.ts`, et identité git absente au commit
+    (`git_identity_missing`) d'après `src/main/runtime/repositories/repository-git-init.ts:34` ; valeurs et
+    règles seulement, code écrit pour Nyris.
+  - checkout principal d'un sous-module ou d'un `--separate-git-dir` rendu à sa racine (git le liste à son
+    dossier git), dans `git.rs` (`worktrees`), d'après
+    `src/main/git/worktrees/catalog/worktree-list-reader.ts:159-190` (`normalizeMainWorktreePath`) ; valeurs
+    et règles seulement, code écrit pour Nyris.
+  - couleurs automatiques (violet d'abord, puis le tour de la roue, jamais le neutre), dans `add.rs`
+    (`AUTO_COLORS`), d'après `src/shared/repository/appearance/repo-badge-color.ts:1-21` ; valeurs et
+    règles seulement, code écrit pour Nyris.
+  - comparaison de chemins (sous Windows, `/` et minuscules ; Linux exact), dans `mod.rs` (`path_key`),
+    d'après `src/shared/file-access/cross-platform-path.ts` ; Nyris ignore aussi la casse sous macOS, sans
+    la normalisation NFC d'Orca ; valeurs et règles seulement, code écrit pour Nyris.
+  - icônes importées (image gardée seulement en `data:` PNG ou WebP, ou en `https:`, 400 Kio au plus),
+    dans `mod.rs` (`icon_ok`), d'après `src/shared/repository/appearance/repo-icon.ts`
+    (`MAX_REPO_ICON_DATA_URL_LENGTH`) ; valeurs et règles seulement, code écrit pour Nyris.
+  - classement des worktrees et brouillons d'agents (métadonnées fortes d'Orca, `.claude/worktrees/` et
+    `.gsd-workspaces/` à la racine), dans `mod.rs` (`classify`) et `orca_import.rs`, d'après
+    `src/shared/worktree/visibility/ownership.ts:227-238` et `agent-scratch-worktrees.ts:9-12` ; valeurs et
+    règles seulement, code écrit pour Nyris.
+  - visibilité externe (champ du dépôt, puis `worktreeVisibilityDefaults.external`, puis le booléen
+    hérité), dans `orca_import.rs`, d'après `src/shared/worktree/visibility/external-worktree-visibility.ts:59-85` ;
+    valeurs et règles seulement, code écrit pour Nyris.
+  - format du profil et recomposition des parties (tables de `profile-state.db`, texte d'un domaine
+    recomposé et son SHA-256, parties retenues seulement si `legacy_revision` suit le document), dans
+    `orca_import.rs` et `crates/nyris-daemon/tests/fixtures/` (`orca_schema.sql`, `orca_profile.rs`),
+    d'après `src/main/persistence/profile-state/database/profile-state-database-schema.ts`,
+    `document-parts/profile-state-document-parts.ts:98-146` et
+    `document-parts/profile-state-document-parts-storage.ts:85-154` ; emplacement du profil : dossier
+    `userData` d'Electron pour le paquet `orca` (macOS `~/Library/Application Support/orca`, Linux
+    `$XDG_CONFIG_HOME/orca` ou `~/.config/orca`, Windows `%APPDATA%\orca`), dans `orca_import.rs`
+    (`default_user_data`) ; valeurs et règles seulement, code écrit pour Nyris.
+  - ordre des rangs (`projectGroupOrder` s'il est fini, sinon rang du dépôt × 1000), dans `orca_import.rs`,
+    d'après `src/shared/project/groups/project-groups.ts:163-183`, et ordre des entrées racine d'après
+    `src/shared/sidebar-list/sections/root-project-order.ts:15-40` ; valeurs et règles seulement, code
+    écrit pour Nyris.
+  - activité (frappe datée au plus toutes les 10 s par espace), dans `activity.rs`, d'après
+    `src/shared/sidebar-list/sorting/sort-stamps.ts` ; valeurs et règles seulement, code écrit pour Nyris.
+- Barre de projets (J3b), sous `crates/nyris-app/src/sidebar/` (même commit) :
+  - ordre des libellés (clé pliée, casse et accents ignorés, ordre naturel, puis points de code), dans
+    `text_order.rs`, d'après `src/shared/sidebar-list/sorting/text-order.ts` ; valeurs et règles seulement,
+    code écrit pour Nyris.
+  - ordre de la racine (rang des projets et des groupes), dans `plan.rs`, d'après
+    `src/shared/sidebar-list/sections/root-project-order.ts:15-40` ; valeurs et règles seulement, code écrit
+    pour Nyris.
+  - tri des espaces et rang manuel (`manualOrder`, sinon `sortOrder`), dans `plan.rs`, d'après
+    `src/shared/workspace-view/workspace-row-sort.ts` et `src/shared/sidebar-list/sorting/smart-sort.ts:105-106` ;
+    valeurs et règles seulement, code écrit pour Nyris.
+  - scénarios et format des goldens du planificateur, dans `plan.rs` et `goldens/`, d'après
+    `src/renderer/src/components/sidebar/__goldens__/sidebar-list-stamp-order/` (jeu sans horloge, fixture
+    écrite pour Nyris) ; valeurs et règles seulement, code écrit pour Nyris.
+  - clavier de la liste (flèches, Début, Fin, pages, Entrée, ←/→ qui replient ou vont au parent), dans
+    `nav.rs` et `crates/nyris-app/src/keymap/defaults.rs`, d'après
+    `src/renderer/src/components/sidebar/worktree-list/navigation/use-keyboard.ts` ; valeurs et règles
+    seulement, code écrit pour Nyris.
+  - 8 couleurs de projet, remappées en tons sourds lisibles sur les fonds Atelier sombre et clair, dans
+    `card.rs`, d'après `src/shared/repository/appearance/repo-badge-color.ts:1-10` ; valeurs seulement, code
+    écrit pour Nyris.
+  - statuts par défaut (identifiants et couleurs, libellés traduits), dans `state.rs`, d'après
+    `src/shared/workspace-status/workspace-status-defaults.ts` ; valeurs et règles seulement, code écrit pour
+    Nyris.
+  - états vides (aucun espace, tous les projets masqués, « Effacer les filtres »), dans `empty.rs`, d'après
+    `src/renderer/src/components/sidebar/worktree-list/listing/EmptyState.tsx` ; valeurs et règles seulement,
+    code écrit pour Nyris.
+  - projets masqués (section « Projets masqués (N) », « Afficher », masquer avec « Annuler »), dans `plan.rs`,
+    `view.rs` et `menu.rs`, d'après
+    `src/renderer/src/components/sidebar/hidden-projects/HiddenProjectsSectionSurface.tsx` et
+    `src/renderer/src/components/sidebar/hidden-projects/set-project-hidden.ts` ; valeurs et règles seulement,
+    code écrit pour Nyris.
+- Worktrees (J3c), sous `crates/nyris-daemon/src/projects/` (même commit) :
+  - listes de créatures marines (552 noms), dans `creatures.rs`, recopiées telles quelles de
+    `src/shared/worktree/naming/marine-creature-names-primary.ts` et `marine-creature-names-secondary.ts`.
+  - noms des espaces (nettoyage, plafond de 64 marques, tirage par paliers, ordre et forme du préfixe de
+    branche, chemin `<racine>/<dépôt>/<nom>`), dans `naming.rs`, d'après
+    `src/main/ipc/worktrees/paths/worktree-name-sanitization.ts`,
+    `src/shared/worktree/naming/worktree-name-suggestion.ts`, `src/main/git/repositories/git-username.ts`,
+    `src/shared/git/branches/branch-prefix.ts` et `src/main/ipc/worktrees/paths/worktree-logic.ts` ; valeurs
+    et règles seulement, code écrit pour Nyris.
+  - fichier du dépôt (clés, limites et normalisation de `orca.yaml`, réglages locaux des scripts et leurs
+    défauts, suggestion de setup d'après le gestionnaire de paquets ou Conductor), dans `config.rs`, d'après
+    `src/shared/workspace-setup/orca-yaml.ts`, `orca-yaml-project-fields.ts`, `orca-yaml-file-limit.ts`,
+    `orca-yaml-hook-types.ts`, `repo-hook-settings-defaults.ts`, `setup-script-import-conductor.ts` et
+    `setup-script-package-manager-suggestion.ts` ; valeurs et règles seulement, code écrit pour Nyris.
+  - base des nouveaux espaces (ordre de détection), dans `bases.rs`, d'après
+    `src/shared/git/refs/git-default-base-ref.ts` ; valeurs et règles seulement, code écrit pour Nyris.
+  - confiance des scripts (contenu approuvé d'un setup, `defaultTabs` numérotés à partir de 1, empreinte,
+    confiances enregistrées et leur import depuis le profil d'Orca), dans `trust.rs` et `orca_import.rs`,
+    d'après `src/shared/workspace-setup/hooks/orca-hook-setup-config.ts`,
+    `src/main/workspace-hooks/created-worktree-setup-trust.ts` et
+    `src/shared/workspace-setup/hooks/orca-hook-trust-entries.ts` ; valeurs et règles seulement, code
+    écrit pour Nyris.
+  - lanceur des scripts sous Unix (options reprises du shebang, variables `ORCA_*`), dans `runner.rs`,
+    d'après `src/main/workspace-hooks/setup-runner-script-text.ts`, `worktree-runner-script.ts`,
+    `src/shared/workspace-setup/setup-script-shebang.ts` et `src/main/workspace-hooks/setup-hook-env-vars.ts` ;
+    valeurs et règles seulement, code écrit pour Nyris.
+  - lanceur `.cmd` sous Windows, dans `cmd_runner.rs`, porté de
+    `src/main/workspace-hooks/setup-runner-script-text.ts` : `call` devant chaque commande et le contrôle
+    `if errorlevel 1 (exit /b) else if not errorlevel 0 exit /b` repris tel quel après chacune ; cas de
+    test de `setup-runner-script-text.test.ts`.
+  - étapes de création (base récupérée, branche, `git worktree add`, setup), dans `create.rs`, d'après
+    `src/main/runtime/workspaces/creation/runtime-local-worktree-create.ts` et
+    `src/main/git/worktrees/creation/worktree-add.ts` ; valeurs et règles seulement, code écrit pour Nyris.
+  - dossiers partagés et copie de `.worktreeinclude`, dans `shared_files.rs`, d'après
+    `src/main/ipc/worktrees/linked-paths/worktree-symlinks.ts` et
+    `src/main/git/worktrees/content-paths/worktree-include-file.ts` ; valeurs et règles seulement, code
+    écrit pour Nyris.
+  - étapes de suppression (archive, liens retirés, `git worktree remove`, branche), dans `delete.rs`, d'après
+    `src/main/ipc/worktrees/removal/execute-worktree-removal.ts` et
+    `src/renderer/src/components/sidebar/workspace-actions/deletion/delete-worktree-flow.ts` ; valeurs et
+    règles seulement, code écrit pour Nyris.
+  - clonage (étapes, noms de repli, phases, dossier cible), dans `clone.rs`, d'après
+    `src/main/ipc/repos/repo-clone-lifecycle.ts`, `repo-clone-progress.ts` et
+    `src/main/git/repositories/cloning/clone-target-check.ts` ; valeurs et règles seulement, code écrit
+    pour Nyris.
+- Worktrees (J3c), dans l'app (même commit) : enchaînement de la suppression (checkout principal et dossier
+  à part, vérification, confirmation passée si le réglage le dit et que rien n'est perdu), dans
+  `crates/nyris-app/src/sidebar/delete.rs`, d'après
+  `src/renderer/src/components/sidebar/workspace-actions/deletion/delete-worktree-flow.ts` ; valeurs et
+  règles seulement, code écrit pour Nyris.
+- Organisation de la barre (J3d), même commit ; valeurs et règles seulement, code écrit pour Nyris :
+  - `src/main/project-groups/nested-repo-scan-rules.ts` : dossiers écartés, dossiers cachés, profondeur,
+    `.gitignore` seulement, enfant de la racine gardé même ignoré, dans `crates/nyris-daemon/src/projects/scan.rs` ;
+  - `src/main/project-groups/nested-repo-discovery.ts` : dépôt relevé sans y descendre, limite de 100, dans
+    `crates/nyris-daemon/src/projects/scan.rs` ;
+  - `src/main/project-groups/folder-scan-group-reuse.ts` : groupe de la racine repris par sa clé de chemin quelle
+    que soit son origine, dans `crates/nyris-daemon/src/projects/scan.rs` ;
+  - `src/shared/worktree/lineage/resolved-worktree-lineage.ts` : lien valide seulement si les instances
+    correspondent, espace pris dans une boucle laissé racine, dans `crates/nyris-app/src/sidebar/lineage.rs` ;
+  - `src/renderer/src/components/sidebar/worktree-list/rows/indentation.ts` : retrait de 18 px par niveau
+    (`SIDEBAR_TREE_INDENT`), `lineage::INDENT` dans `crates/nyris-app/src/sidebar/lineage.rs` ;
+  - `src/shared/repository/appearance/repo-monogram.ts` : monogramme (mots, mots vides, ordre des candidates,
+    écritures non latines sur une lettre), dans `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/shared/repository/appearance/repo-icon.ts` : formes d'`icon_json` et plafond de 256 Kio, dans
+    `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/renderer/src/components/repo/repo-icon.tsx` : noms du jeu d'icônes, dans
+    `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/main/repository-icons/repo-icon-file-detection.ts` : fichiers essayés par la détection locale, 256 Kio
+    lus par page (`MAX_REPO_ICON_SOURCE_BYTES`), dans `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/main/repository-icons/repo-icon-source-href.ts` : `href` d'icône lu dans une page, dans
+    `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/main/repository-icons/repo-icon-href-candidates.ts` : chemins candidats d'un `href`, dans
+    `crates/nyris-app/src/sidebar/icon.rs` ;
+  - `src/renderer/src/components/sidebar/worktree-list/drag/worktree-manual-order-ranks.ts` : rangs espacés de
+    1000, milieu entre deux voisins rangés, sinon tous les frères réécrits, ordre visible fusionné dans l'ordre
+    connu, dans `crates/nyris-app/src/sidebar/drag.rs` ;
+  - `src/renderer/src/components/sidebar/worktree-list/listing/manual-sort-switch-toast.ts` : tri passé en
+    manuel et « Revenir à » pendant 8 s, dans `crates/nyris-app/src/sidebar/drag.rs`.
+
+  La règle des frères du glisser-déposer est propre à Nyris : tous ceux de l'instantané, lignes filtrées et
+  repliées comprises, dans leur ordre connu, où seule la ligne glissée change de place.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)

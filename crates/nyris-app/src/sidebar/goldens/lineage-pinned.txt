@@ -1,0 +1,30 @@
+OUT
+HEADER pinned "Épinglés" 3
+  WS feat-a
+    WS feat-b
+  WS gitlab-mr
+HEADER group:g-folders "Folders" 2
+  WS notes
+  WS review
+HEADER project:p-api "api" 2
+  WS api
+  WS api-y
+HEADER group:g-work "Work" 2
+  HEADER group:g-nested "Nested" 1
+    HEADER project:p-lab "lab" 1
+      WS lab
+  HEADER project:p-orca "orca" 5
+    WS w2
+    WS w10
+    WS gone gone
+    WS orca
+    WS Zeta
+    EXTERNAL p-orca 1
+HEADER project:p-ext "ext" 1
+  WS ext
+HEADER project:p-shared "shared" 1
+  WS same
+HEADER project:p-empty "empty" 0
+HIDDEN 1
+  PROJECT p-old
+jump: 1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab

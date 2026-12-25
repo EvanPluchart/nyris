@@ -1,4 +1,4 @@
-use nyris_daemon::db;
+use nyris_daemon::db::{self, CheckoutRow, GroupRow, ProjectRow, WorkspaceRow};
 
 #[test]
 fn migrations_create_tables_and_are_idempotent() {
@@ -15,8 +15,19 @@ fn migrations_create_tables_and_are_idempotent() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(versions, [1, 2, 3, 4, 5]);
-    for table in ["meta", "devices", "terminals", "layouts"] {
+    assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
+    for table in [
+        "meta",
+        "devices",
+        "terminals",
+        "layouts",
+        "project_groups",
+        "projects",
+        "checkouts",
+        "workspaces",
+        "hook_trust",
+        "retired_names",
+    ] {
         let n: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -135,4 +146,322 @@ fn migration_0005_moves_layout_to_main() {
     assert_eq!(old, 1, "table layout gardée");
     let name_null = conn.execute("INSERT INTO layouts (name, tree) VALUES (NULL, 'x')", []);
     assert!(name_null.is_err(), "nom NULL refusé");
+}
+
+/// Base de J2 (migrations 1 à 5) : la 6 s'applique, terminal et disposition gardés.
+#[test]
+fn migration_0006_on_0005_database_keeps_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nyris.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+        .unwrap();
+    for (version, sql) in [
+        (1, include_str!("../migrations/0001_init.sql")),
+        (2, include_str!("../migrations/0002_terminals.sql")),
+        (3, include_str!("../migrations/0003_terminal_marks.sql")),
+        (4, include_str!("../migrations/0004_layout_version.sql")),
+        (5, include_str!("../migrations/0005_named_layouts.sql")),
+    ] {
+        conn.execute_batch(sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            [version],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO terminals (id, cwd, background, created_at) VALUES ('a', '/tmp', 0, 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO layouts (name, tree, version) VALUES ('main', 'm', 1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let db = db::open(&path).unwrap();
+    let rows = db.terminals().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "a");
+    assert_eq!(rows[0].workspace_id, None);
+    assert_eq!(db.layout_get("main").unwrap(), ("m".to_owned(), 1));
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let six: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 6)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(six, "version 6 appliquée");
+}
+
+fn group(id: &str, parent: Option<&str>) -> GroupRow {
+    GroupRow {
+        id: id.to_owned(),
+        name: format!("groupe {id}"),
+        parent_group_id: parent.map(str::to_owned),
+        path: Some(format!("/src/{id}")),
+        created_from: "manual".to_owned(),
+        rank: Some(1.5),
+        tab_order: 2,
+        collapsed: true,
+        color: Some("#ff0000".to_owned()),
+        hook_settings_json: Some("{}".to_owned()),
+        orca_id: None,
+        imported_at: None,
+        created_at: 10,
+        updated_at: 11,
+    }
+}
+
+fn project(id: &str, group_id: Option<&str>) -> ProjectRow {
+    ProjectRow {
+        id: id.to_owned(),
+        name: format!("projet {id}"),
+        kind: "git".to_owned(),
+        badge_color: "#8b5cf6".to_owned(),
+        icon_json: Some(r#"{"emoji":"x"}"#.to_owned()),
+        group_id: group_id.map(str::to_owned),
+        group_rank: Some(0.5),
+        hidden_at: None,
+        external_visibility: "hide".to_owned(),
+        agent_trust: None,
+        orca_id: None,
+        orca_project_id: Some("git:abc".to_owned()),
+        imported_at: Some(12),
+        created_at: 10,
+        updated_at: 11,
+    }
+}
+
+fn checkout(id: &str, project_id: &str, host_id: &str, path: &str) -> CheckoutRow {
+    CheckoutRow {
+        id: id.to_owned(),
+        project_id: project_id.to_owned(),
+        host_id: host_id.to_owned(),
+        path: path.to_owned(),
+        setup_method: "existing".to_owned(),
+        base_ref: Some("origin/main".to_owned()),
+        ..CheckoutRow::default()
+    }
+}
+
+fn workspace(id: &str, checkout_id: &str, kind: &str, path: &str) -> WorkspaceRow {
+    WorkspaceRow {
+        id: id.to_owned(),
+        checkout_id: Some(checkout_id.to_owned()),
+        path: path.to_owned(),
+        kind: kind.to_owned(),
+        instance_id: format!("i-{id}"),
+        origin: "nyris".to_owned(),
+        last_activity_at: 20,
+        created_at: 10,
+        ..WorkspaceRow::default()
+    }
+}
+
+/// Une base ouverte avec un groupe, un projet `p`, son emplacement `c` et deux espaces.
+fn seeded(path: &std::path::Path) -> db::Db {
+    let db = db::open(path).unwrap();
+    let host = db.host_id();
+    db.project_upsert(&project("p", None)).unwrap();
+    db.checkout_upsert(&checkout("c", "p", &host, "/src/p"))
+        .unwrap();
+    db.workspace_upsert(&workspace("w1", "c", "main", "/src/p"))
+        .unwrap();
+    db.workspace_upsert(&workspace("w2", "c", "worktree", "/src/p-wt"))
+        .unwrap();
+    db
+}
+
+/// Chaque colonne écrite est relue telle quelle après réouverture ; une ligne par défaut porte du
+/// JSON valide.
+#[test]
+fn project_rows_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nyris.db");
+    let db = db::open(&path).unwrap();
+    let host = db.host_id();
+    let outer = group("g1", None);
+    let inner = group("g2", Some("g1"));
+    let proj = project("p", Some("g2"));
+    let co = CheckoutRow {
+        setup_state: "pending".to_owned(),
+        worktree_root: Some("/wt".to_owned()),
+        git_username: Some("me".to_owned()),
+        hook_settings_json: r#"{"a":1}"#.to_owned(),
+        shown_external_paths_json: r#"["/x"]"#.to_owned(),
+        ..checkout("c", "p", &host, "/src/p")
+    };
+    let main = WorkspaceRow {
+        display_name: Some("principal".to_owned()),
+        pinned: true,
+        status: Some("review".to_owned()),
+        manual_order: Some(3.25),
+        sort_order: 4,
+        ..workspace("w1", "c", "main", "/src/p")
+    };
+    let wt = WorkspaceRow {
+        display_name_pinned: true,
+        comment: "note".to_owned(),
+        unread: true,
+        base_ref: Some("main".to_owned()),
+        preserve_branch: true,
+        parent_id: Some("w1".to_owned()),
+        parent_instance_id: Some("i-w1".to_owned()),
+        links_json: r#"[{"url":"u"}]"#.to_owned(),
+        gone_at: Some(30),
+        extra_json: r#"{"k":true}"#.to_owned(),
+        orca_id: Some("o-w2".to_owned()),
+        imported_at: Some(5),
+        ..workspace("w2", "c", "worktree", "/src/p-wt")
+    };
+    db.group_upsert(&outer).unwrap();
+    db.group_upsert(&inner).unwrap();
+    db.project_upsert(&proj).unwrap();
+    db.checkout_upsert(&co).unwrap();
+    db.workspace_upsert(&main).unwrap();
+    db.workspace_upsert(&wt).unwrap();
+    drop(db);
+
+    let db = db::open(&path).unwrap();
+    assert_eq!(db.groups().unwrap(), [outer, inner]);
+    assert_eq!(db.projects().unwrap(), [proj]);
+    assert_eq!(db.checkouts().unwrap(), [co]);
+    assert_eq!(db.workspaces().unwrap(), [main, wt.clone()]);
+    assert_eq!(db.workspace("w2").unwrap(), Some(wt));
+    assert_eq!(db.workspace("absent").unwrap(), None);
+
+    assert_eq!(ProjectRow::default().external_visibility, "hide");
+    let defaults = CheckoutRow::default();
+    assert_eq!(defaults.setup_state, "ready");
+    assert_eq!(defaults.hook_settings_json, "{}");
+    assert_eq!(defaults.shown_external_paths_json, "[]");
+    let defaults = WorkspaceRow::default();
+    assert_eq!(defaults.links_json, "[]");
+    assert_eq!(defaults.extra_json, "{}");
+}
+
+/// L'upsert met la ligne à jour sans la remplacer : ses enfants restent.
+#[test]
+fn upsert_keeps_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = seeded(&dir.path().join("nyris.db"));
+    let renamed = ProjectRow {
+        name: "autre nom".to_owned(),
+        ..project("p", None)
+    };
+    db.project_upsert(&renamed).unwrap();
+    assert_eq!(db.projects().unwrap(), [renamed]);
+    assert_eq!(db.checkouts().unwrap().len(), 1);
+    assert_eq!(db.workspaces().unwrap().len(), 2);
+}
+
+/// Groupe supprimé : ses projets reviennent à la racine. Projet supprimé : emplacements et espaces
+/// partent avec lui.
+#[test]
+fn deletes_cascade_and_ungroup() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = seeded(&dir.path().join("nyris.db"));
+    db.group_upsert(&group("g", None)).unwrap();
+    db.group_upsert(&group("child", Some("g"))).unwrap();
+    db.project_upsert(&project("p", Some("g"))).unwrap();
+    let folder = WorkspaceRow {
+        checkout_id: None,
+        group_id: Some("g".to_owned()),
+        ..workspace("f", "", "folder", "/src/g")
+    };
+    db.workspace_upsert(&folder).unwrap();
+    db.group_delete("g").unwrap();
+    let projects = db.projects().unwrap();
+    assert_eq!(projects[0].group_id, None);
+    let groups = db.groups().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].id, "child");
+    assert_eq!(groups[0].parent_group_id, None);
+    assert_eq!(db.workspace("f").unwrap(), None);
+
+    db.workspace_delete("w2").unwrap();
+    assert_eq!(db.workspaces().unwrap().len(), 1);
+    db.project_delete("p").unwrap();
+    assert!(db.projects().unwrap().is_empty());
+    assert!(db.checkouts().unwrap().is_empty());
+    assert!(db.workspaces().unwrap().is_empty());
+}
+
+#[test]
+fn orca_id_unique_when_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db::open(&dir.path().join("nyris.db")).unwrap();
+    db.project_upsert(&project("a", None)).unwrap();
+    db.project_upsert(&project("b", None)).unwrap();
+    let orca = |id: &str| ProjectRow {
+        orca_id: Some("r1".to_owned()),
+        ..project(id, None)
+    };
+    db.project_upsert(&orca("c")).unwrap();
+    let err = db.project_upsert(&orca("d")).unwrap_err();
+    assert_eq!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation),
+        "{err}"
+    );
+}
+
+/// Un seul espace vivant par chemin et par emplacement ; un espace disparu libère son chemin ; les
+/// dossiers ne sont pas concernés.
+#[test]
+fn live_path_unique_but_gone_reusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = seeded(&dir.path().join("nyris.db"));
+    let twin = workspace("w3", "c", "worktree", "/src/p-wt");
+    let err = db.workspace_upsert(&twin).unwrap_err();
+    assert_eq!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation),
+        "{err}"
+    );
+    let mut first = db.workspace("w2").unwrap().unwrap();
+    first.gone_at = Some(40);
+    db.workspace_upsert(&first).unwrap();
+    db.workspace_upsert(&twin).unwrap();
+
+    db.workspace_upsert(&workspace("f1", "c", "folder", "/src/dossier"))
+        .unwrap();
+    db.workspace_upsert(&workspace("f2", "c", "folder", "/src/dossier"))
+        .unwrap();
+    assert_eq!(db.workspaces().unwrap().len(), 5);
+}
+
+#[test]
+fn meta_and_layout_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db::open(&dir.path().join("nyris.db")).unwrap();
+    assert_eq!(db.meta_get("active_workspace").unwrap(), None);
+    db.meta_set("active_workspace", Some("w")).unwrap();
+    assert_eq!(
+        db.meta_get("active_workspace").unwrap().as_deref(),
+        Some("w")
+    );
+    db.meta_set("active_workspace", None).unwrap();
+    assert_eq!(db.meta_get("active_workspace").unwrap(), None);
+
+    // Transaction en échec : rien d'écrit.
+    let failed: rusqlite::Result<()> = db.in_transaction(|db| {
+        db.meta_set("k", Some("v"))?;
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    });
+    assert!(failed.is_err());
+    assert_eq!(db.meta_get("k").unwrap(), None);
+    db.in_transaction(|db| db.meta_set("k", Some("v"))).unwrap();
+    assert_eq!(db.meta_get("k").unwrap().as_deref(), Some("v"));
+
+    db.layout_set("ws:x", "t", None).unwrap().unwrap();
+    db.layout_delete("ws:x").unwrap();
+    assert_eq!(db.layout_get("ws:x").unwrap(), (String::new(), 0));
 }

@@ -10,6 +10,22 @@ use nyris_protocol::v1::ClientKind;
 use nyris_runtime::client::connect;
 use nyris_runtime::{Paths, token};
 
+/// Aides git du démon (C8) : environnement isolé, dépôts temporaires. `#![allow(dead_code)]` ci-dessus
+/// couvre celles qu'un test n'emploie pas.
+#[path = "../../src/projects/test_git.rs"]
+pub mod test_git;
+
+/// Dépôt `<dir>/repo` (branche `main`, un commit vide), configuration git isolée dans
+/// `<dir>/gitconfig`.
+pub fn git_repo(dir: &Path) -> PathBuf {
+    test_git::repo(dir)
+}
+
+/// `git <args>` dans `dir`, même environnement isolé ; échec = panique.
+pub fn git(dir: &Path, args: &[&str]) {
+    test_git::sh_git(dir, args);
+}
+
 /// Délai de retrait injecté au pty-host qu'un démon lance : il sort 300 ms
 /// après le départ du démon s'il n'a plus de PTY, au lieu de 60 s.
 pub const HOST_IDLE_MS: &str = "300";

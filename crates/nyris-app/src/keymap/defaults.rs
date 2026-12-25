@@ -3,11 +3,18 @@
 use gpui::{Action, NoAction};
 
 use crate::commands::{
-    ClosePane, CloseWindow, FocusNextPane, FocusNextRegion, FocusPrevPane, FocusPrevRegion,
-    FontSizeDecrease, FontSizeIncrease, FontSizeReset, NewTerminal, OpenKeybindings, OpenPalette,
-    OpenSettings, Quit, SplitDown, SplitRight, TerminalCopy, TerminalFind, TerminalFindNext,
-    TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
-    ToggleFloatingTerminal, ToggleSidebar,
+    AddProject, ClosePane, CloseWindow, DeleteWorkspace, FocusNextPane, FocusNextRegion,
+    FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset,
+    GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6,
+    GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, NewTerminal, NewWorkspace, NextWorkspace,
+    OpenKeybindings, OpenPalette, OpenSettings, PrevWorkspace, Quit, RenameWorkspace, SplitDown,
+    SplitRight, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
+    ToggleSidebar,
+};
+use crate::sidebar::nav::{
+    CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, MoveDown, MoveUp, OpenMenu,
+    SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleCollapse,
 };
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
@@ -144,7 +151,95 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             Box::new(ToggleFloatingTerminal),
             None,
         ),
+        // Projets, partout (spec J3 §5.10).
+        (pick("cmd-o", "ctrl-shift-o"), Box::new(AddProject), None),
+        (
+            pick("cmd-shift-down", "ctrl-shift-down"),
+            Box::new(NextWorkspace),
+            None,
+        ),
+        (
+            pick("cmd-shift-up", "ctrl-shift-up"),
+            Box::new(PrevWorkspace),
+            None,
+        ),
+        (
+            pick("cmd-alt-p", "ctrl-shift-h"),
+            Box::new(ToggleAllProjects),
+            None,
+        ),
+        // J3c : ⌘N n'est lié nulle part ailleurs (menus macOS, gpui-kit) ; Ctrl+Maj hors macOS.
+        (pick("cmd-n", "ctrl-shift-n"), Box::new(NewWorkspace), None),
+        (
+            pick("cmd-shift-backspace", "ctrl-shift-backspace"),
+            Box::new(DeleteWorkspace),
+            None,
+        ),
+        // Barre de gauche, liste focalisée (spec J3 §5.10, Orca `use-keyboard.ts`). Un champ ou un
+        // menu posé dans la barre prend son propre contexte et y lie `NoAction` à ces touches.
+        ("up", Box::new(SelectPrev), Some("Sidebar")),
+        ("down", Box::new(SelectNext), Some("Sidebar")),
+        ("home", Box::new(SelectFirst), Some("Sidebar")),
+        ("end", Box::new(SelectLast), Some("Sidebar")),
+        ("pageup", Box::new(SelectPageUp), Some("Sidebar")),
+        ("pagedown", Box::new(SelectPageDown), Some("Sidebar")),
+        ("enter", Box::new(Confirm), Some("Sidebar")),
+        ("left", Box::new(CollapseOrParent), Some("Sidebar")),
+        ("right", Box::new(ExpandOrChild), Some("Sidebar")),
+        ("space", Box::new(ToggleCollapse), Some("Sidebar")),
+        // Menus de la barre (spec J3 §5.10) ; la touche menu de Windows (`VK_APPS`) aussi.
+        ("f2", Box::new(RenameWorkspace), Some("Sidebar")),
+        ("shift-f10", Box::new(OpenMenu), Some("Sidebar")),
+        ("menu", Box::new(OpenMenu), Some("Sidebar")),
+        // Suppression de la ligne sélectionnée : une action à part, un dialogue la suit toujours.
+        ("delete", Box::new(DeleteSelected), Some("Sidebar")),
+        // J3d : déplacer la carte ou l'en-tête sélectionné d'un rang (spec J3 §5.10).
+        ("alt-up", Box::new(MoveUp), Some("Sidebar")),
+        ("alt-down", Box::new(MoveDown), Some("Sidebar")),
     ];
+    if mac {
+        // La touche Suppr d'un clavier Mac ; fn-⌫ est `delete`.
+        bindings.push(("backspace", Box::new(DeleteSelected), Some("Sidebar")));
+    }
+    // ⌘1–9 : Ctrl+chiffre hors macOS, que readline ne lie pas (spec J3 §5.10).
+    let jumps: [(&str, &str, Box<dyn Action>); 9] = [
+        ("cmd-1", "ctrl-1", Box::new(GoToWorkspace1)),
+        ("cmd-2", "ctrl-2", Box::new(GoToWorkspace2)),
+        ("cmd-3", "ctrl-3", Box::new(GoToWorkspace3)),
+        ("cmd-4", "ctrl-4", Box::new(GoToWorkspace4)),
+        ("cmd-5", "ctrl-5", Box::new(GoToWorkspace5)),
+        ("cmd-6", "ctrl-6", Box::new(GoToWorkspace6)),
+        ("cmd-7", "ctrl-7", Box::new(GoToWorkspace7)),
+        ("cmd-8", "ctrl-8", Box::new(GoToWorkspace8)),
+        ("cmd-9", "ctrl-9", Box::new(GoToWorkspace9)),
+    ];
+    for (mac_keys, other_keys, action) in jumps {
+        bindings.push((pick(mac_keys, other_keys), action, None));
+    }
+    // Champ de renommage et menu posés dans la barre : ses touches de liste n'y vont pas (C7) ; le
+    // menu garde Tab pour passer d'une entrée à l'autre sans en sortir.
+    for context in ["SidebarEdit", "SidebarMenu"] {
+        for keys in [
+            "up",
+            "down",
+            "home",
+            "end",
+            "pageup",
+            "pagedown",
+            "enter",
+            "left",
+            "right",
+            "space",
+            "delete",
+            "backspace",
+            "alt-up",
+            "alt-down",
+        ] {
+            bindings.push((keys, Box::new(NoAction), Some(context)));
+        }
+    }
+    bindings.push(("tab", Box::new(NoAction), Some("SidebarMenu")));
+    bindings.push(("shift-tab", Box::new(NoAction), Some("SidebarMenu")));
     if mac {
         bindings.push(("cmd-g", Box::new(TerminalFindNext), Some("TerminalSearch")));
         bindings.push((
@@ -364,6 +459,305 @@ mod tests {
             None,
         ),
         // `TerminalClear`, `TerminalReset`, `CopyTerminalContext` : sans raccourci (Orca).
+        // Projets (spec J3 §5.10).
+        (
+            "cmd-o",
+            "ctrl-shift-o",
+            "ctrl-shift-o",
+            "nyris::AddProject",
+            None,
+        ),
+        (
+            "cmd-shift-down",
+            "ctrl-shift-down",
+            "ctrl-shift-down",
+            "nyris::NextWorkspace",
+            None,
+        ),
+        (
+            "cmd-shift-up",
+            "ctrl-shift-up",
+            "ctrl-shift-up",
+            "nyris::PrevWorkspace",
+            None,
+        ),
+        ("cmd-1", "ctrl-1", "ctrl-1", "nyris::GoToWorkspace1", None),
+        ("cmd-2", "ctrl-2", "ctrl-2", "nyris::GoToWorkspace2", None),
+        ("cmd-3", "ctrl-3", "ctrl-3", "nyris::GoToWorkspace3", None),
+        ("cmd-4", "ctrl-4", "ctrl-4", "nyris::GoToWorkspace4", None),
+        ("cmd-5", "ctrl-5", "ctrl-5", "nyris::GoToWorkspace5", None),
+        ("cmd-6", "ctrl-6", "ctrl-6", "nyris::GoToWorkspace6", None),
+        ("cmd-7", "ctrl-7", "ctrl-7", "nyris::GoToWorkspace7", None),
+        ("cmd-8", "ctrl-8", "ctrl-8", "nyris::GoToWorkspace8", None),
+        ("cmd-9", "ctrl-9", "ctrl-9", "nyris::GoToWorkspace9", None),
+        (
+            "cmd-alt-p",
+            "ctrl-shift-h",
+            "ctrl-shift-h",
+            "nyris::ToggleAllProjects",
+            None,
+        ),
+        // Barre de gauche, liste focalisée (spec J3 §5.10) : mêmes touches partout.
+        ("up", "up", "up", "sidebar::SelectPrev", Some("Sidebar")),
+        (
+            "down",
+            "down",
+            "down",
+            "sidebar::SelectNext",
+            Some("Sidebar"),
+        ),
+        (
+            "home",
+            "home",
+            "home",
+            "sidebar::SelectFirst",
+            Some("Sidebar"),
+        ),
+        ("end", "end", "end", "sidebar::SelectLast", Some("Sidebar")),
+        (
+            "pageup",
+            "pageup",
+            "pageup",
+            "sidebar::SelectPageUp",
+            Some("Sidebar"),
+        ),
+        (
+            "pagedown",
+            "pagedown",
+            "pagedown",
+            "sidebar::SelectPageDown",
+            Some("Sidebar"),
+        ),
+        (
+            "enter",
+            "enter",
+            "enter",
+            "sidebar::Confirm",
+            Some("Sidebar"),
+        ),
+        (
+            "left",
+            "left",
+            "left",
+            "sidebar::CollapseOrParent",
+            Some("Sidebar"),
+        ),
+        (
+            "right",
+            "right",
+            "right",
+            "sidebar::ExpandOrChild",
+            Some("Sidebar"),
+        ),
+        (
+            "space",
+            "space",
+            "space",
+            "sidebar::ToggleCollapse",
+            Some("Sidebar"),
+        ),
+        // Menus de la barre (tâche 8) ; la touche menu (`VK_APPS`) aussi, inerte sans elle.
+        ("f2", "f2", "f2", "nyris::RenameWorkspace", Some("Sidebar")),
+        (
+            "shift-f10",
+            "shift-f10",
+            "shift-f10",
+            "sidebar::OpenMenu",
+            Some("Sidebar"),
+        ),
+        ("menu", "menu", "menu", "sidebar::OpenMenu", Some("Sidebar")),
+        // Champ de renommage et menu posés dans la barre : ses touches n'y vont pas (C7) ; le menu
+        // garde Tab pour lui.
+        ("up", "up", "up", "zed::NoAction", Some("SidebarEdit")),
+        ("down", "down", "down", "zed::NoAction", Some("SidebarEdit")),
+        ("home", "home", "home", "zed::NoAction", Some("SidebarEdit")),
+        ("end", "end", "end", "zed::NoAction", Some("SidebarEdit")),
+        (
+            "pageup",
+            "pageup",
+            "pageup",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "pagedown",
+            "pagedown",
+            "pagedown",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "enter",
+            "enter",
+            "enter",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        ("left", "left", "left", "zed::NoAction", Some("SidebarEdit")),
+        (
+            "right",
+            "right",
+            "right",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "space",
+            "space",
+            "space",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        ("up", "up", "up", "zed::NoAction", Some("SidebarMenu")),
+        ("down", "down", "down", "zed::NoAction", Some("SidebarMenu")),
+        ("home", "home", "home", "zed::NoAction", Some("SidebarMenu")),
+        ("end", "end", "end", "zed::NoAction", Some("SidebarMenu")),
+        (
+            "pageup",
+            "pageup",
+            "pageup",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        (
+            "pagedown",
+            "pagedown",
+            "pagedown",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        (
+            "enter",
+            "enter",
+            "enter",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        ("left", "left", "left", "zed::NoAction", Some("SidebarMenu")),
+        (
+            "right",
+            "right",
+            "right",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        (
+            "space",
+            "space",
+            "space",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        ("tab", "tab", "tab", "zed::NoAction", Some("SidebarMenu")),
+        (
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        // J3c : nouvel espace, partout (spec J3 §5.10).
+        (
+            "cmd-n",
+            "ctrl-shift-n",
+            "ctrl-shift-n",
+            "nyris::NewWorkspace",
+            None,
+        ),
+        // J3c : supprimer l'espace, partout ; la touche seule dans la liste (⌫ sous macOS seulement),
+        // jamais dans un champ ou un menu de la barre.
+        (
+            "cmd-shift-backspace",
+            "ctrl-shift-backspace",
+            "ctrl-shift-backspace",
+            "nyris::DeleteWorkspace",
+            None,
+        ),
+        (
+            "delete",
+            "delete",
+            "delete",
+            "sidebar::DeleteSelected",
+            Some("Sidebar"),
+        ),
+        (
+            "backspace",
+            "",
+            "",
+            "sidebar::DeleteSelected",
+            Some("Sidebar"),
+        ),
+        (
+            "delete",
+            "delete",
+            "delete",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "backspace",
+            "backspace",
+            "backspace",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "delete",
+            "delete",
+            "delete",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        (
+            "backspace",
+            "backspace",
+            "backspace",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        // J3d : Alt-↑/↓ déplacent la ligne sélectionnée ; inertes dans le champ et le menu (C14).
+        (
+            "alt-up",
+            "alt-up",
+            "alt-up",
+            "sidebar::MoveUp",
+            Some("Sidebar"),
+        ),
+        (
+            "alt-down",
+            "alt-down",
+            "alt-down",
+            "sidebar::MoveDown",
+            Some("Sidebar"),
+        ),
+        (
+            "alt-up",
+            "alt-up",
+            "alt-up",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "alt-down",
+            "alt-down",
+            "alt-down",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "alt-up",
+            "alt-up",
+            "alt-up",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        (
+            "alt-down",
+            "alt-down",
+            "alt-down",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
     ];
 
     #[test]

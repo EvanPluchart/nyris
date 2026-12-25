@@ -1,0 +1,522 @@
+//! Barre de projets : groupes, projets et espaces du démon (J3b).
+
+use std::future::Future;
+
+use gpui::{AppContext, Task};
+use nyris_protocol::v1;
+use nyris_runtime::client::ClientError;
+
+use crate::gpui_tokio::Tokio;
+
+pub mod add;
+pub mod card;
+pub mod clone;
+pub mod delete;
+pub mod details;
+pub mod drag;
+pub mod empty;
+pub mod external;
+pub mod filters;
+pub mod folder;
+pub mod form;
+pub mod icon;
+pub mod import;
+pub mod lineage;
+pub mod menu;
+pub mod model;
+pub mod nav;
+pub mod new_workspace;
+pub mod operations;
+pub mod options;
+pub mod org;
+pub mod pending;
+pub mod picker;
+pub mod plan;
+pub mod project_settings;
+pub mod setup_invite;
+pub mod sleep;
+pub mod state;
+pub mod statuses;
+pub mod text_order;
+pub mod trust;
+pub mod view;
+
+/// `text` sans les identifiants de ses URL (`https://***@hôte`) ni leurs paramètres : une URL de
+/// clonage tapée avec un mot de passe ou un jeton revient dans les messages de git et le libellé de
+/// l'opération.
+pub(crate) fn mask(text: &str) -> String {
+    let words = text.split_inclusive(char::is_whitespace);
+    words.map(mask_word).collect()
+}
+
+/// Un mot, guillemets ouvrants à part. Jusqu'au dernier `@`, quitte à trop masquer : un mot de passe
+/// mal encodé peut porter des `@`, `/` ou `:`. Un chemin absolu reste tel quel.
+fn mask_word(word: &str) -> String {
+    let bare = word.trim_start_matches(['\'', '"', '`', '(', '«']);
+    if absolute_path(bare) {
+        return word.into();
+    }
+    let quote = &word[..word.len() - bare.len()];
+    let (scheme, rest) = bare.split_at(bare.find("://").map_or(0, |i| i + 3));
+    let secret = |user: &str, host: &str| {
+        user != "git" && (!scheme.is_empty() || user.contains(':') || token(user, host))
+    };
+    let (user, host) = match rest.rsplit_once('@') {
+        Some((user, host)) if secret(user, host) => ("***@", host),
+        _ => ("", rest),
+    };
+    match host.split_once('?') {
+        // Sans schéma, `h/r?access_token=X` se reconnaît à son chemin et à son `=`.
+        Some((host, query))
+            if !scheme.is_empty() || (host.contains('/') && query.contains('=')) =>
+        {
+            let end = &query[query.trim_end().len()..];
+            format!("{quote}{scheme}{user}{host}?***{end}")
+        }
+        _ => format!("{quote}{scheme}{user}{host}"),
+    }
+}
+
+/// `/r/x`, `C:\r\x` ou `C:/r/x` ; ni `//user:pw@h/r`, ni un mot qui porte une URL.
+fn absolute_path(word: &str) -> bool {
+    let rooted = match word.as_bytes() {
+        [b'/', b'/', ..] => false,
+        [b'/', ..] => true,
+        [drive, b':', b'/' | b'\\', ..] => drive.is_ascii_alphabetic(),
+        _ => false,
+    };
+    rooted && !word.contains("://")
+}
+
+/// `user@host…` sans schéma ni `:` dans `user` : un jeton, si un chemin suit l'hôte (`JETON@h/r`,
+/// `JETON@h:8443/r`). Pas une adresse SSH (`evan@h:dépôt`), ni un courriel, ni un paquet dans un
+/// chemin (`node_modules/@types/x`).
+fn token(user: &str, host: &str) -> bool {
+    let port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let url = |host: &str| host.split_once(':').is_none_or(|(_, p)| port(p));
+    !user.is_empty()
+        && !user.ends_with(['/', '\\'])
+        && host.split_once('/').is_some_and(|(host, _)| url(host))
+}
+
+/// Refus du démon en français, identifiants d'URL masqués. Son message anglais n'est repris que là où il dit la cause
+/// (`dubious_ownership`, `git_failed`, code inconnu) ; une autre erreur (connexion…) telle quelle.
+pub fn error_text(e: &ClientError) -> String {
+    mask(&refusal_text(e))
+}
+
+/// Refus d'une opération `kind` (`"clone"`, `"create"`, `"scan"`…) : `error_text`, sauf
+/// `invalid_parent` d'un clonage, qui vise son dossier parent et non un groupe ni un espace, et un
+/// parcours de dossier (J3d) : chemin refusé, et les codes des avertissements (`<chemin>\t<code>`, sans
+/// message), dits ici sans lui.
+pub(crate) fn op_error_text(kind: &str, e: &ClientError) -> String {
+    match e {
+        ClientError::Daemon(d) if kind == "clone" && d.code == "invalid_parent" => {
+            "Dossier parent invalide ou impossible à créer".into()
+        }
+        ClientError::Daemon(d) if kind == "scan" => match d.code.as_str() {
+            "invalid_argument" => "Chemin de dossier invalide".into(),
+            "dubious_ownership" => "Git refuse ce dépôt (propriétaire différent)".into(),
+            "git_failed" => "git a échoué".into(),
+            "io" => "Erreur d'entrée-sortie".into(),
+            "db" => "Base du démon indisponible".into(),
+            _ => error_text(e),
+        },
+        _ => error_text(e),
+    }
+}
+
+fn refusal_text(e: &ClientError) -> String {
+    let ClientError::Daemon(e) = e else {
+        return e.to_string();
+    };
+    let message = &e.message;
+    match e.code.as_str() {
+        "not_found" => "Dossier introuvable".into(),
+        "not_a_git_repository" => "Ce dossier n'est pas un dépôt git".into(),
+        "dubious_ownership" => format!("Git refuse ce dépôt (propriétaire différent) : {message}"),
+        "git_missing" => "git est introuvable".into(),
+        "git_timeout" => "git ne répond pas".into(),
+        "git_failed" => format!("git a échoué : {message}"),
+        "invalid_name" => "Nom invalide".into(),
+        "target_not_empty" => "Le dossier existe et n'est pas vide".into(),
+        "git_identity_missing" => {
+            "Identité git absente : renseignez user.name et user.email".into()
+        }
+        "unknown_project" | "unknown_workspace" | "unknown_group" => {
+            "Introuvable : la liste a changé".into()
+        }
+        "invalid_argument" => "Action refusée par le démon".into(),
+        "not_gone" => "Cet espace existe encore : seul un espace disparu s'oublie".into(),
+        "orca_not_found" => "Aucun profil Orca sur cette machine".into(),
+        "orca_busy" => "Orca écrit en ce moment : réessayez".into(),
+        "orca_unreadable" => "Profil Orca illisible".into(),
+        "unknown_method" => "Démon trop ancien".into(),
+        // J3c (C22).
+        "setup_decision_required" => "Script de setup non approuvé".into(),
+        "branch_exists" => "Cette branche existe déjà ou est extraite ailleurs".into(),
+        "dirty_worktree" => "L'espace a des changements non commités".into(),
+        "archive_hook_failed" => format!("Le script d'archive a échoué : {message}"),
+        "cancelled" => "Annulé".into(),
+        "conflict" => "Changé ailleurs entre-temps : réessayez".into(),
+        "setup_trust_mismatch" => {
+            "Le script de setup de cet espace n'est pas celui approuvé : il n'a pas été exécuté"
+                .into()
+        }
+        "shared_link_left" => {
+            "Un lien de dossier partagé mène ailleurs ou n'a pas pu être retiré : rien n'est supprimé"
+                .into()
+        }
+        "invalid_url" => "Adresse de dépôt invalide".into(),
+        "transport_not_allowed" => {
+            "Protocole refusé : https, http, ssh, git ou file seulement".into()
+        }
+        "invalid_parent" => "Parent impossible (boucle, ou espace d'un autre projet)".into(),
+        "io" => format!("Erreur d'entrée-sortie : {message}"),
+        "db" => format!("Base du démon indisponible : {message}"),
+        "group_too_deep" => "Six niveaux de groupes au plus".into(),
+        // Terminaux.
+        "bad_request" => "Requête refusée par le démon".into(),
+        "too_large" => "Réponse du démon trop grosse".into(),
+        "busy" => "Terminal occupé : réessayez".into(),
+        "starting" => "Terminal en cours de lancement".into(),
+        "exited" => "Ce terminal est sorti".into(),
+        "not_exited" => "Ce terminal tourne encore".into(),
+        "exists" => "Ce terminal existe déjà".into(),
+        "detached" => "Flux du terminal arrêté".into(),
+        "stream_in_use" => "Flux du terminal déjà ouvert".into(),
+        "limit" => "Trop de terminaux ouverts".into(),
+        "spawn_failed" => format!("Shell non lancé : {message}"),
+        "pty_host" => format!("Hôte des terminaux en erreur : {message}"),
+        "pty_host_unavailable" => "Hôte des terminaux injoignable".into(),
+        "unsupported" => {
+            "Hôte des terminaux trop ancien : fermez ses terminaux pour le remplacer".into()
+        }
+        _ if message.is_empty() => e.code.clone(),
+        _ => message.clone(),
+    }
+}
+
+/// Avertissement d'une opération (`OperationResult.warnings`) en français ; un code inconnu (ou un
+/// message du démon) tel quel (C29).
+pub fn warning_text(code: &str) -> String {
+    match code {
+        "archive_untrusted" => "Script d'archive non approuvé : il n'a pas été exécuté".into(),
+        "base_fetch_failed" => {
+            "Base non récupérée : espace créé depuis son dernier état connu".into()
+        }
+        "base_refresh_dirty" => {
+            "Branche de base locale non avancée : fichiers modifiés là où elle est extraite".into()
+        }
+        "base_refresh_diverged" => {
+            "Branche de base locale non avancée : elle a ses propres commits".into()
+        }
+        "base_refresh_failed" => "Branche de base locale non avancée : git a échoué".into(),
+        "checkout_hook_failed" => "Le hook post-checkout a échoué ; l'espace est complet".into(),
+        "setup_file_invalid" => {
+            "nyris.yaml ou orca.yaml illisible dans le nouvel espace : setup ignoré".into()
+        }
+        "setup_start_failed" => "Le setup n'a pas pu être lancé".into(),
+        "shared_dir_not_ignored" => "Dossier partagé non ignoré par git : pas de lien".into(),
+        "shared_dir_link_failed" => "Dossier partagé non lié".into(),
+        "include_budget_exceeded" => {
+            "Copie de .worktreeinclude arrêtée : 2 Gio ou 50 000 entrées atteints".into()
+        }
+        "include_copy_failed" => "Une entrée de .worktreeinclude n'a pas été copiée".into(),
+        "include_not_ignored" => {
+            "Fichier de .worktreeinclude non ignoré par la branche du nouvel espace : non copié"
+                .into()
+        }
+        _ => mask(code),
+    }
+}
+
+/// Couleur d'un `#rrggbb` (constante du code, statut validé) ; illisible : noir.
+pub(crate) fn hex(s: &str) -> gpui::Hsla {
+    nyris_ui::contrast::parse_hex(s).map_or(gpui::black(), |[r, g, b]| {
+        gpui::rgb(u32::from_be_bytes([0, r, g, b])).into()
+    })
+}
+
+/// Connexion pour une commande « Projets » : hors ligne, ou démon sans projets (le toast de la
+/// barre, comme le flottant de J2c2), rien n'est ouvert.
+pub(crate) fn project_conn(
+    shell: &crate::shell::Shell,
+    cx: &mut gpui::App,
+) -> Option<std::sync::Arc<nyris_runtime::client::Connection>> {
+    let Some(conn) = shell.connection(cx) else {
+        crate::terminal::view::offline_hint(cx);
+        return None;
+    };
+    if !model::supported(&conn) {
+        model::unavailable(cx);
+        return None;
+    }
+    Some(conn)
+}
+
+/// Espace racine du projet `id` : celui au chemin de son emplacement (décision 8 du plan ; un
+/// worktree lié ajouté par son chemin est sa propre racine).
+pub fn root_workspace<'a>(snap: &'a v1::ProjectSnapshot, id: &str) -> Option<&'a v1::Workspace> {
+    snap.workspaces
+        .iter()
+        .find(|w| w.project_id == id && menu::is_project_root(w, snap))
+}
+
+/// Requête au démon sur Tokio, rendue au thread de l'app ; tâche perdue : erreur d'E/S.
+pub(crate) fn call<R: Send + 'static>(
+    cx: &impl AppContext,
+    request: impl Future<Output = Result<R, ClientError>> + Send + 'static,
+) -> Task<Result<R, ClientError>> {
+    let task = Tokio::spawn(cx, request);
+    cx.background_spawn(async move {
+        task.await
+            .unwrap_or_else(|e| Err(ClientError::Io(std::io::Error::other(e))))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn refused(code: &str, message: &str) -> ClientError {
+        ClientError::Daemon(v1::Error {
+            code: code.into(),
+            message: message.into(),
+        })
+    }
+
+    /// Identifiants d'URL jamais montrés, où qu'ils soient dans le texte ; une adresse scp sans mot
+    /// de passe reste lisible.
+    #[test]
+    fn urls_lose_their_credentials() {
+        for (text, masked) in [
+            ("https://user:pw@h/r", "https://***@h/r"),
+            ("https://TOKEN@h/r", "https://***@h/r"),
+            ("https://u:p@ss/w:x@h/r", "https://***@h/r"),
+            ("https://u:pw@h", "https://***@h"),
+            ("user:pw@h/r", "***@h/r"),
+            ("ssh://git@h/r", "ssh://git@h/r"),
+            ("git@github.com:org/repo", "git@github.com:org/repo"),
+            ("https://h/org/repo.git", "https://h/org/repo.git"),
+            ("https://h/r?access_token=X", "https://h/r?***"),
+            (
+                "fatal: unable to access 'https://u:pw@h/r/': 403\nhttps://T@h",
+                "fatal: unable to access 'https://***@h/r/': 403\nhttps://***@h",
+            ),
+            ("evan@example.com  a", "evan@example.com  a"),
+            // Sans schéma : un jeton est caché, un chemin et une adresse SSH restent.
+            ("TOKEN@h/r", "***@h/r"),
+            ("TOKEN@h:8443/r", "***@h:8443/r"),
+            ("TO/KEN@h/r", "***@h/r"),
+            ("user:p/w@h/r", "***@h/r"),
+            ("//user:pw@h/r", "***@h/r"),
+            ("h/r?access_token=X", "h/r?***"),
+            ("x://u:pw@h/r", "x://***@h/r"),
+            ("/r:https://u:pw@h/r", "/r:https://***@h/r"),
+            ("bad 'TOKEN@h/r'", "bad '***@h/r'"),
+            ("bad 'git@h/r'", "bad 'git@h/r'"),
+            ("git@h:org/repo", "git@h:org/repo"),
+            ("evan@h:org/repo", "evan@h:org/repo"),
+            (r"C:\r\node_modules\@types\x", r"C:\r\node_modules\@types\x"),
+            (r"'C:\r\@types\x'", r"'C:\r\@types\x'"),
+            ("C:/r/@types/x", "C:/r/@types/x"),
+            ("/r/node_modules/@types/x", "/r/node_modules/@types/x"),
+            ("node_modules/@types/x", "node_modules/@types/x"),
+            ("quoi ?", "quoi ?"),
+            // Sans utilisateur : un paquet, pas un jeton (`cannot find '@scope/pkg'`).
+            ("@types/node", "@types/node"),
+            ("cannot find '@scope/pkg'", "cannot find '@scope/pkg'"),
+        ] {
+            assert_eq!(mask(text), masked, "{text}");
+        }
+        let git = refused("git_failed", "bad https://u:pw@h");
+        assert_eq!(error_text(&git), "git a échoué : bad https://***@h");
+        assert_eq!(warning_text("bad https://u:pw@h"), "bad https://***@h");
+    }
+
+    /// Codes que le démon émet, relevés dans ses sources hors modules de test : erreurs
+    /// (`err("…"`, `error("…"`, `code: "…"`) et avertissements (`push("…"`, `push(&mut warnings,
+    /// "…"`, `Some("…".into())`, ces deux derniers avec un `_`). Un émetteur d'une autre forme
+    /// échappe au relevé.
+    fn daemon_codes() -> (BTreeSet<String>, BTreeSet<String>) {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    files(&path, out);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        /// Littéral `"code"` juste après `at` (espaces et `&mut warnings,` sautés).
+        fn literal(rest: &str) -> Option<&str> {
+            let rest = rest.trim_start();
+            let rest = rest
+                .strip_prefix("&mut warnings,")
+                .unwrap_or(rest)
+                .trim_start();
+            let body = rest.strip_prefix('"')?;
+            let code = &body[..body.find('"')?];
+            let ok = !code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+            ok.then_some(code)
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyris-daemon/src");
+        let mut list = Vec::new();
+        files(&src, &mut list);
+        let (mut errors, mut warnings) = (BTreeSet::new(), BTreeSet::new());
+        for path in list {
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "\n");
+            let end = ["\n#[cfg(test)]\nmod ", "\n#[cfg(all(test, unix))]\nmod "]
+                .iter()
+                .filter_map(|m| text.find(m))
+                .min()
+                .unwrap_or(text.len());
+            let text = &text[..end];
+            // Code rendu nu en fin de bloc (`git::failure_code`) : ligne faite du seul littéral.
+            for line in text.lines() {
+                let line = line.trim();
+                if line.ends_with('"')
+                    && let Some(code) =
+                        literal(line).filter(|c| c.contains('_') && c.len() + 2 == line.len())
+                {
+                    errors.insert(code.to_owned());
+                }
+            }
+            for (mark, warning) in [
+                ("err(", false),
+                ("error(", false),
+                ("code: ", false),
+                ("push(", true),
+                ("Some(", true),
+            ] {
+                for (i, _) in text.match_indices(mark) {
+                    let rest = &text[i + mark.len()..];
+                    let Some(code) = literal(rest) else { continue };
+                    if !warning {
+                        errors.insert(code.to_owned());
+                    } else if code.contains('_')
+                        && (mark == "push("
+                            || rest.trim_start()[code.len() + 2..].starts_with(".into())"))
+                    {
+                        warnings.insert(code.to_owned());
+                    }
+                }
+            }
+        }
+        (errors, warnings)
+    }
+
+    /// Tout code d'erreur ou d'avertissement du démon a son texte français : ni le message anglais
+    /// seul, ni le code brut.
+    #[test]
+    fn every_daemon_code_is_french() {
+        let (errors, warnings) = daemon_codes();
+        for code in [
+            "invalid_url",
+            "io",
+            "shared_link_left",
+            "setup_decision_required",
+            "dubious_ownership",
+            "git_failed",
+        ] {
+            assert!(
+                errors.contains(code),
+                "relevé incomplet : {code} ; {errors:?}"
+            );
+        }
+        for code in [
+            "base_fetch_failed",
+            "base_refresh_dirty",
+            "include_copy_failed",
+            "include_not_ignored",
+        ] {
+            assert!(
+                warnings.contains(code),
+                "relevé incomplet : {code} ; {warnings:?}"
+            );
+        }
+        let english = "english message";
+        let untranslated: Vec<_> = errors
+            .iter()
+            .filter(|c| {
+                let text = error_text(&refused(c, english));
+                text == english || text == **c
+            })
+            .chain(warnings.iter().filter(|c| warning_text(c) == **c))
+            .collect();
+        assert!(
+            untranslated.is_empty(),
+            "sans texte français : {untranslated:?}"
+        );
+    }
+
+    #[test]
+    fn error_texts_are_french() {
+        assert_eq!(
+            error_text(&refused("not_a_git_repository", "not a git repository")),
+            "Ce dossier n'est pas un dépôt git"
+        );
+        assert_eq!(
+            error_text(&refused("git_identity_missing", "user.name unset")),
+            "Identité git absente : renseignez user.name et user.email"
+        );
+        assert_eq!(
+            error_text(&refused("orca_not_found", "no profile")),
+            "Aucun profil Orca sur cette machine"
+        );
+        assert_eq!(
+            error_text(&refused("dubious_ownership", "owned by someone else")),
+            "Git refuse ce dépôt (propriétaire différent) : owned by someone else"
+        );
+        assert_eq!(
+            error_text(&refused("git_failed", "fatal: bad object")),
+            "git a échoué : fatal: bad object"
+        );
+        assert_eq!(
+            error_text(&refused("not_gone", "workspace still exists")),
+            "Cet espace existe encore : seul un espace disparu s'oublie"
+        );
+        assert_eq!(
+            error_text(&refused("mystery", "")),
+            "mystery",
+            "message vide : le code"
+        );
+        // J3c (C22).
+        for (code, french) in [
+            ("setup_decision_required", "Script de setup non approuvé"),
+            (
+                "branch_exists",
+                "Cette branche existe déjà ou est extraite ailleurs",
+            ),
+            ("dirty_worktree", "L'espace a des changements non commités"),
+            ("cancelled", "Annulé"),
+            ("conflict", "Changé ailleurs entre-temps : réessayez"),
+        ] {
+            assert_eq!(error_text(&refused(code, "english")), french, "{code}");
+        }
+        assert_eq!(
+            error_text(&refused("archive_hook_failed", "exit 1")),
+            "Le script d'archive a échoué : exit 1"
+        );
+        // J3d : boucle de groupes ou de lignée, profondeur.
+        assert_eq!(
+            error_text(&refused("invalid_parent", "group a is b or under it")),
+            "Parent impossible (boucle, ou espace d'un autre projet)"
+        );
+        assert_eq!(
+            error_text(&refused("group_too_deep", "6 levels")),
+            "Six niveaux de groupes au plus"
+        );
+        assert_eq!(
+            error_text(&refused("db_new", "shutting down")),
+            "shutting down",
+            "code inconnu : le message tel quel"
+        );
+    }
+}

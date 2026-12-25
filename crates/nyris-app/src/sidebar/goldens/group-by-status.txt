@@ -1,0 +1,24 @@
+OUT
+HEADER pinned "Épinglés" 3
+  WS feat-a
+  WS feat-b
+  WS gitlab-mr
+HEADER status:todo "À faire" 10
+  WS w10
+  WS api
+  WS ext
+  WS gone gone
+  WS lab
+  WS notes
+  WS orca
+  WS review
+  WS same
+  WS Zeta
+HEADER status:in-progress "En cours" 1
+  WS api-y
+HEADER status:in-review "En revue" 1
+  WS w2
+HEADER status:completed "Terminé" 0
+HIDDEN 1
+  PROJECT p-old
+jump: 1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=w10 6=api 7=ext 8=gone 9=lab

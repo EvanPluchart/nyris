@@ -2,7 +2,7 @@
 //! ordonné.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,7 +12,7 @@ use nyris_protocol::v1::{
     response,
 };
 use nyris_protocol::{FrameError, MAX_FRAME_LEN, PROTOCOL_VERSION, read_frame, write_frame};
-use nyris_runtime::layout::{FLOATING, MAIN};
+use nyris_runtime::layout::{self, FLOATING, MAIN, SIDEBAR};
 use nyris_runtime::{Paths, PathsError, token};
 use prost::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -21,6 +21,11 @@ use tokio::time::timeout;
 
 use crate::db;
 use crate::endpoint::{self, PublishError, Stream};
+use crate::projects::operations::{self, OpCtx};
+use crate::projects::{
+    self, Projects, activity, add, bases, clone, config, create, delete, discovery, mutate,
+    orca_import, runner, scan, trust,
+};
 use crate::terminals::{self, Terminals};
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -30,6 +35,8 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Délai laissé aux connexions pour se fermer avant d'être interrompues.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Délai de chaque `kill` des terminaux d'un espace retiré.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Trames en attente d'écriture, par connexion.
 const OUTBOX: usize = 64;
 /// Capacités annoncées dans `HelloAck`.
@@ -38,6 +45,9 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_TERMINAL_SEARCH,
     nyris_protocol::CAP_TERMINAL_PROBE,
     nyris_protocol::CAP_LAYOUT_NAMED,
+    nyris_protocol::CAP_PROJECT,
+    nyris_protocol::CAP_LAYOUT_WORKSPACE,
+    nyris_protocol::CAP_WORKTREE,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -78,9 +88,11 @@ struct State {
     /// Connexion au pty-host établie, tenue par les terminaux.
     pty_host_alive: watch::Receiver<bool>,
     terminals: Arc<Terminals>,
-    /// Base : disposition ici, terminaux connus par `Terminals`.
+    projects: Arc<Projects>,
+    /// Base : disposition ici, terminaux connus par `Terminals`, projets par `Projects`.
     db: Arc<Mutex<db::Db>>,
     shutdown: mpsc::Sender<ShutdownRequest>,
+    writes: WriteGate,
     /// Identifiant de la prochaine connexion acceptée.
     next_conn_id: AtomicU64,
 }
@@ -116,12 +128,27 @@ pub(crate) async fn run_with(
         source,
     })?;
     let host_id = db.host_id();
+    if let Err(e) = db.setups_settle_exited() {
+        tracing::error!(error = %e, "base : setups finis avant l'arrêt");
+    }
     let db = Arc::new(Mutex::new(db));
     // En arrière-plan : ni le démarrage ni `GetStatus` n'attendent le pty-host. Les terminaux connus
     // sont restaurés (point de reprise et journal) avant la connexion au pty-host.
     let (alive, pty_host_alive) = watch::channel(false);
     let (terminals, supervisor) =
         terminals::start(paths.clone(), pty_host_bin, alive, db.clone(), hold);
+    let projects = Projects::new(db.clone(), terminals.event_sender());
+    // Veille git (relecture de tout au lancement) et activité des espaces, jusqu'à l'étape 4.
+    let watch = discovery::spawn_watch(projects.clone());
+    let activity = {
+        let terminals = terminals.clone();
+        tokio::spawn(activity::run(
+            projects.clone(),
+            terminals.events(),
+            terminals.activity(),
+            move |t| terminals.workspace_of(t),
+        ))
+    };
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
@@ -132,10 +159,14 @@ pub(crate) async fn run_with(
         started_at_ms,
         pty_host_alive,
         terminals,
+        projects,
         db: db.clone(),
         shutdown,
+        writes: WriteGate::default(),
         next_conn_id: AtomicU64::new(1),
     });
+    let ctx = state.op_ctx();
+    let setups = runner::watch_setups(ctx.clone());
     let (phase, phase_rx) = watch::channel(Phase::Running);
     tracing::info!(pid = std::process::id(), ?endpoint, "démon prêt");
 
@@ -170,12 +201,21 @@ pub(crate) async fn run_with(
     }
     // 3. `ShuttingDown` aux autres connexions.
     phase.send_replace(Phase::ShuttingDown);
-    // 4. Restauration finie (elle écrit en base et sous `terminals_dir()`, et ne s'interrompt pas) :
+    // 4. Opérations de worktrees annulées et nettoyées d'abord : leur nettoyage écrit en base, sous
+    // la barrière. Puis mutations des projets (imports d'Orca compris) refusées désormais, celles en
+    // cours attendues :
+    // aucune n'écrit après l'étape 6. Restauration finie (elle écrit en base et sous `terminals_dir()`, et ne s'interrompt pas) :
     // pas de second démon sur ses fichiers avant. Puis connexion au pty-host fermée ; lui et ses PTY
     // continuent.
+    // Veille, activité et suivi des setups aussi, avant de lâcher la base.
+    operations::shutdown(&ctx).await;
+    state.writes.close().await;
+    operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
-    supervisor.abort();
-    let _ = supervisor.await;
+    for task in [supervisor, watch, activity, setups] {
+        task.abort();
+        let _ = task.await;
+    }
     // 5. Base.
     drop(db);
     // 6. Écoute fermée et verrou de vie rendu ; le socket reste en place.
@@ -216,16 +256,56 @@ async fn connection(
         },
         () = closed(&mut phase) => None,
     };
-    if let Some((kind, named)) = accepted {
-        serve(stream, state, phase, kind, named).await;
+    if let Some((kind, caps)) = accepted {
+        serve(stream, state, phase, kind, caps).await;
     }
 }
 
-/// Genre du client s'il est accepté, et s'il annonce `CAP_LAYOUT_NAMED` ; sinon la connexion se ferme.
+/// Capacités annoncées par le client dans `Hello` : elles règlent les événements qu'il reçoit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ClientCaps {
+    pub(crate) layout_named: bool,
+    pub(crate) layout_workspace: bool,
+    pub(crate) project: bool,
+    pub(crate) worktree: bool,
+}
+
+impl ClientCaps {
+    fn from_hello(capabilities: &[String]) -> ClientCaps {
+        let has = |cap: &str| capabilities.iter().any(|c| c == cap);
+        ClientCaps {
+            layout_named: has(nyris_protocol::CAP_LAYOUT_NAMED),
+            layout_workspace: has(nyris_protocol::CAP_LAYOUT_WORKSPACE),
+            project: has(nyris_protocol::CAP_PROJECT),
+            worktree: has(nyris_protocol::CAP_WORKTREE),
+        }
+    }
+
+    /// `event` part vers ce client : il ne reçoit que ce qu'il sait lire. Un client sans
+    /// `layout.named.v1` prendrait une autre disposition pour la principale.
+    pub(crate) fn forwards(&self, event: &v1::Event) -> bool {
+        match &event.kind {
+            Some(v1::event::Kind::ProjectsChanged(_)) => self.project,
+            Some(v1::event::Kind::OperationProgress(_) | v1::event::Kind::OperationDone(_)) => {
+                self.worktree
+            }
+            Some(v1::event::Kind::LayoutChanged(l)) => {
+                if l.name == SIDEBAR || layout::layout_workspace_id(&l.name).is_some() {
+                    self.layout_workspace
+                } else {
+                    l.name == MAIN || self.layout_named
+                }
+            }
+            _ => true,
+        }
+    }
+}
+
+/// Genre et capacités du client s'il est accepté ; sinon la connexion se ferme.
 async fn handshake(
     stream: &mut Box<dyn Stream>,
     state: &State,
-) -> Result<Option<(ClientKind, bool)>, FrameError> {
+) -> Result<Option<(ClientKind, ClientCaps)>, FrameError> {
     let hello = match read_frame::<_, Envelope>(stream).await? {
         Some(Envelope {
             kind: Some(Kind::Hello(hello)),
@@ -264,11 +344,7 @@ async fn handshake(
     write_frame(stream, &Envelope { kind: Some(reply) }).await?;
     Ok(rejected.is_none().then(|| {
         let kind = ClientKind::try_from(hello.client_kind).unwrap_or(ClientKind::Unspecified);
-        let named = hello
-            .capabilities
-            .iter()
-            .any(|c| c == nyris_protocol::CAP_LAYOUT_NAMED);
-        (kind, named)
+        (kind, ClientCaps::from_hello(&hello.capabilities))
     }))
 }
 
@@ -288,7 +364,7 @@ async fn serve(
     state: Arc<State>,
     mut phase: watch::Receiver<Phase>,
     kind: ClientKind,
-    named: bool,
+    caps: ClientCaps,
 ) {
     let (mut reader, writer) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel(OUTBOX);
@@ -305,10 +381,12 @@ async fn serve(
         conn.clone(),
         state.terminals.events(),
         state.terminals.clone(),
-        named,
+        caps,
+        state.projects.clone(),
     ));
     let conn_id = conn.id;
     let terminals = state.terminals.clone();
+    let projects = state.projects.clone();
     let (read_done, read_done_rx) = oneshot::channel::<()>();
     let read = async move {
         // Lâchées à la sortie : les requêtes en cours sont interrompues.
@@ -379,18 +457,21 @@ async fn serve(
     };
     tokio::join!(read, write_loop(writer, rx, read_done_rx));
     terminals.disconnected(conn_id);
+    projects.disconnected(conn_id);
 }
 
 /// Relaie au client les événements des terminaux, jusqu'à la fermeture de la connexion. N'attend
 /// que la file de cette connexion ; un client trop lent perd des événements (`Lagged`), sauf les
 /// sorties : renvoyées alors pour chaque terminal sorti encore connu (le client les reçoit au plus
-/// deux fois, sans effet la seconde). Sans `named` (client qui n'annonce pas `CAP_LAYOUT_NAMED`),
-/// seuls les `LayoutChanged` de `main` partent : il prendrait les autres pour la principale.
+/// deux fois, sans effet la seconde), puis, à un client `project.v1`, `ProjectsChanged` à la révision
+/// courante : une rafale d'événements de terminaux ne laisse jamais sa barre périmée. Seuls partent
+/// les événements que le client sait lire (`ClientCaps::forwards`).
 pub(crate) async fn push_events(
     conn: ConnHandle,
     mut events: broadcast::Receiver<v1::Event>,
     terminals: Arc<Terminals>,
-    named: bool,
+    caps: ClientCaps,
+    projects: Arc<Projects>,
 ) {
     loop {
         let event = tokio::select! {
@@ -401,7 +482,12 @@ pub(crate) async fn push_events(
             Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 tracing::warn!(conn = conn.id, n, "événements de terminal perdus");
-                for event in terminals.exits() {
+                let changed = caps.project.then(|| v1::Event {
+                    kind: Some(v1::event::Kind::ProjectsChanged(v1::ProjectsChanged {
+                        revision: projects.revision(),
+                    })),
+                });
+                for event in terminals.exits().into_iter().chain(changed) {
                     let envelope = Envelope {
                         kind: Some(Kind::Event(event)),
                     };
@@ -413,10 +499,7 @@ pub(crate) async fn push_events(
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
-        if let Some(v1::event::Kind::LayoutChanged(l)) = &event.kind
-            && !named
-            && l.name != MAIN
-        {
+        if !caps.forwards(&event) {
             continue;
         }
         let envelope = Envelope {
@@ -516,16 +599,27 @@ fn lock_db(db: &Mutex<db::Db>) -> std::sync::MutexGuard<'_, db::Db> {
     db.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Nom canonique d'une disposition : vide (ancien client) = `main` ; `layout.named.v1` ne connaît
-/// que `main` et `floating`, un autre nom est refusé (`invalid_name`) au lieu d'ajouter une ligne.
-fn layout_name(name: String) -> Result<String, v1::Error> {
+/// Nom canonique d'une disposition : vide (ancien client) = `main` ; `main`, `floating`, `ui.sidebar`,
+/// et `ws:<id>` si l'espace `id` existe (disparu compris), sinon `unknown_workspace`. Un autre nom est
+/// refusé (`invalid_name`) au lieu d'ajouter une ligne.
+fn layout_name(name: String, db: &db::Db) -> Result<String, v1::Error> {
+    if let Some(id) = layout::layout_workspace_id(&name) {
+        return match db.workspace(id) {
+            Ok(Some(_)) => Ok(name),
+            Ok(None) => Err(projects::err(
+                "unknown_workspace",
+                format!("unknown workspace: {id}"),
+            )),
+            Err(e) => Err(db_error(e)),
+        };
+    }
     match name.as_str() {
         "" => Ok(MAIN.into()),
-        MAIN | FLOATING => Ok(name),
-        _ => Err(v1::Error {
-            code: "invalid_name".into(),
-            message: format!("disposition inconnue : {name}"),
-        }),
+        MAIN | FLOATING | SIDEBAR => Ok(name),
+        _ => Err(projects::err(
+            "invalid_name",
+            format!("disposition inconnue : {name}"),
+        )),
     }
 }
 
@@ -536,23 +630,74 @@ fn db_error(e: rusqlite::Error) -> v1::Error {
     }
 }
 
-/// Une requête, traitée dans sa propre tâche.
+/// Une requête, traitée dans sa propre tâche. Une mutation des projets passe par la barrière
+/// d'écriture (`WriteGate::run`).
 async fn handle(
     request: v1::Request,
     state: Arc<State>,
     conn: ConnHandle,
     permit: mpsc::OwnedPermit<Envelope>,
 ) {
+    let result = if mutates(request.method.as_ref()) {
+        let body = dispatch(request.method, state.clone(), conn);
+        state
+            .writes
+            .run(body)
+            .await
+            .unwrap_or_else(response::Result::Error)
+    } else {
+        dispatch(request.method, state, conn).await
+    };
+    permit.send(response(request.id, result));
+}
+
+/// Requête qui écrit la base ou le disque (projets, groupes, espaces, import d'Orca).
+fn mutates(method: Option<&Method>) -> bool {
+    matches!(
+        method,
+        Some(
+            Method::ProjectAdd(_)
+                | Method::ProjectCreate(_)
+                | Method::ProjectRemove(_)
+                | Method::ProjectUpdate(_)
+                | Method::ProjectRefresh(_)
+                | Method::GroupUpdate(_)
+                | Method::GroupRemove(_)
+                | Method::WorkspaceUpdate(_)
+                | Method::WorkspaceForget(_)
+                | Method::WorkspaceActivate(_)
+                | Method::ImportOrca(_)
+                | Method::WorkspaceCreate(_)
+                | Method::WorkspaceDelete(_)
+                | Method::BranchDelete(_)
+                | Method::ProjectSettingsSet(_)
+                | Method::HookTrust(_)
+                | Method::SetupRun(_)
+                | Method::RankUpdate(_)
+        )
+    )
+}
+
+/// Résultat de la requête `method`.
+async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -> response::Result {
     use response::Result::{Error, Ok as Done};
     let terminals = &state.terminals;
     let ok = |r: Result<(), v1::Error>| r.map_or_else(Error, |()| Done(v1::Empty {}));
+    let op = |r: Result<response::Result, v1::Error>| r.unwrap_or_else(Error);
     // Après la restauration, comme les requêtes de terminaux qui l'attendent dans `terminals`.
-    if let Some(Method::LayoutGet(_) | Method::LayoutSet(_) | Method::TerminalRelaunch(_)) =
-        request.method
+    if let Some(
+        Method::LayoutGet(_)
+        | Method::LayoutSet(_)
+        | Method::TerminalRelaunch(_)
+        | Method::ProjectList(_)
+        | Method::ProjectRemove(_)
+        | Method::GroupRemove(_)
+        | Method::WorkspaceForget(_),
+    ) = method
     {
         terminals.wait_restored().await;
     }
-    let result = match request.method {
+    match method {
         Some(Method::GetStatus(_)) => response::Result::Status(status(&state)),
         Some(Method::TerminalCreate(create)) => terminals
             .create(create)
@@ -594,24 +739,27 @@ async fn handle(
             terminals.detach(&conn, detach);
             Done(v1::Empty {})
         }
-        Some(Method::LayoutGet(get)) => match layout_name(get.name) {
-            Err(e) => Error(e),
-            Ok(name) => match lock_db(&state.db).layout_get(&name) {
-                Ok((tree_json, version)) => response::Result::Layout(v1::Layout {
-                    tree_json,
-                    version,
-                    name,
-                }),
-                Err(e) => Error(db_error(e)),
-            },
-        },
-        Some(Method::LayoutSet(set)) => match layout_name(set.name) {
-            Err(e) => Error(e),
-            // Verrou gardé jusqu'à la diffusion : version vérifiée et écrite d'un tenant, et les
+        Some(Method::LayoutGet(get)) => {
+            let db = lock_db(&state.db);
+            match layout_name(get.name, &db) {
+                Err(e) => Error(e),
+                Ok(name) => match db.layout_get(&name) {
+                    Ok((tree_json, version)) => response::Result::Layout(v1::Layout {
+                        tree_json,
+                        version,
+                        name,
+                    }),
+                    Err(e) => Error(db_error(e)),
+                },
+            }
+        }
+        Some(Method::LayoutSet(set)) => {
+            // Verrou gardé jusqu'à la diffusion : nom et version vérifiés et écrits d'un tenant, et les
             // `LayoutChanged` partent dans l'ordre des écritures.
-            Ok(name) => {
-                let db = lock_db(&state.db);
-                let result = match db.layout_set(&name, &set.tree_json, set.expected_version) {
+            let db = lock_db(&state.db);
+            match layout_name(set.name, &db) {
+                Err(e) => Error(e),
+                Ok(name) => match db.layout_set(&name, &set.tree_json, set.expected_version) {
                     Ok(Ok(version)) => {
                         let changed = v1::LayoutChanged {
                             tree_json: set.tree_json,
@@ -631,17 +779,70 @@ async fn handle(
                         message: "disposition modifiée entre-temps".into(),
                     }),
                     Err(e) => Error(db_error(e)),
-                };
-                drop(db);
-                result
+                },
             }
-        },
+        }
         Some(Method::TerminalRelaunch(r)) => ok(terminals.relaunch(&r.terminal_id)),
         Some(Method::TerminalClear(c)) => ok(terminals.clear(&c.terminal_id)),
         Some(Method::TerminalReset(r)) => ok(terminals.reset(&r.terminal_id)),
         Some(Method::TerminalLastOutput(r)) => terminals
             .last_output(&r.terminal_id)
             .map_or_else(Error, response::Result::LastOutput),
+        Some(Method::ProjectList(_)) => state
+            .projects
+            .snapshot(&terminals.live_by_workspace())
+            .map_or_else(|e| Error(db_error(e)), response::Result::ProjectSnapshot),
+        Some(Method::ProjectAdd(a)) => add::add(&state.projects, Path::new(&a.path), a.as_folder)
+            .await
+            .map_or_else(Error, response::Result::Created),
+        Some(Method::ProjectCreate(c)) => {
+            add::create(&state.projects, Path::new(&c.parent), &c.name, &c.kind)
+                .await
+                .map_or_else(Error, response::Result::Created)
+        }
+        Some(Method::ProjectRemove(r)) => {
+            let removed = add::remove(&state.projects, &r.project_id);
+            ok(close_workspaces(terminals, removed).await)
+        }
+        Some(Method::ProjectUpdate(u)) => ok(mutate::project_update(&state.projects, u)),
+        Some(Method::GroupUpdate(u)) => {
+            mutate::group_update(&state.projects, u).map_or_else(Error, response::Result::Created)
+        }
+        Some(Method::GroupRemove(r)) => {
+            let removed = mutate::group_remove(&state.projects, &r.group_id);
+            ok(close_workspaces(terminals, removed).await)
+        }
+        Some(Method::WorkspaceUpdate(u)) => ok(mutate::workspace_update(&state.projects, u)),
+        Some(Method::WorkspaceForget(f)) => {
+            let removed = mutate::workspace_forget(&state.projects, &f.workspace_id)
+                .map(|()| vec![f.workspace_id]);
+            ok(close_workspaces(terminals, removed).await)
+        }
+        Some(Method::WorkspaceActivate(a)) => {
+            ok(state
+                .projects
+                .activate(conn.id, &a.workspace_id, || !conn.tx.is_closed()))
+        }
+        Some(Method::ProjectRefresh(r)) => ok(refresh(&state.projects, &r.project_id).await),
+        Some(Method::ImportOrca(req)) => import_orca(&state, req)
+            .await
+            .map_or_else(Error, response::Result::OrcaImportReport),
+        Some(Method::OperationCancel(c)) => ok(operations::cancel(&state.projects, &c.op_id)),
+        Some(Method::WorkspaceCreate(r)) => op(create::start(&state.op_ctx(), r).await),
+        Some(Method::WorkspaceCreatePreview(r)) => op(create::preview(&state.op_ctx(), r).await),
+        Some(Method::RefSearch(r)) => op(bases::search(&state.op_ctx(), r).await),
+        Some(Method::WorkspaceDeleteCheck(r)) => op(delete::check(&state.op_ctx(), r).await),
+        Some(Method::WorkspaceDelete(r)) => op(delete::start(&state.op_ctx(), r).await),
+        Some(Method::BranchDelete(r)) => op(delete::branch_delete(&state.op_ctx(), r).await),
+        Some(Method::ProjectClone(r)) => op(clone::start(&state.op_ctx(), r).await),
+        Some(Method::ProjectSettingsGet(r)) => op(config::settings_get(&state.op_ctx(), r).await),
+        Some(Method::ProjectSettingsSet(r)) => op(config::settings_set(&state.op_ctx(), r).await),
+        Some(Method::HookTrust(r)) => op(trust::approve(&state.op_ctx(), r).await),
+        Some(Method::SetupRun(r)) => op(runner::setup_run(&state.op_ctx(), r).await),
+        Some(Method::RankUpdate(r)) => ok(mutate::rank_update(&state.projects, r)),
+        Some(Method::ScanFolder(r)) => scan::scan_folder(&state.op_ctx(), r)
+            .await
+            .map_or_else(Error, response::Result::FolderScan),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -649,8 +850,144 @@ async fn handle(
                 message: "méthode inconnue".into(),
             })
         }
-    };
-    permit.send(response(request.id, result));
+    }
+}
+
+/// Après le retrait d'espaces (`removed` : leurs identifiants), ferme leurs terminaux. Un terminal qui
+/// refuse de mourir est journalisé : le retrait est fait.
+pub(crate) async fn close_workspaces(
+    terminals: &Terminals,
+    removed: Result<Vec<String>, v1::Error>,
+) -> Result<(), v1::Error> {
+    let ids = removed?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    for t in terminals.list().await {
+        if !ids.contains(&t.workspace_id) {
+            continue;
+        }
+        let kill = v1::TerminalKill {
+            terminal_id: t.terminal_id.clone(),
+            only_if_exited: false,
+        };
+        // Borné : l'arrêt (étape 4) attend cette mutation, un pty-host muet ne le retient pas.
+        match timeout(KILL_TIMEOUT, terminals.kill(kill)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(terminal = %t.terminal_id, code = %e.code, "terminal d'un espace retiré : {}", e.message);
+            }
+            Err(_) => {
+                tracing::warn!(terminal = %t.terminal_id, "terminal d'un espace retiré : pas de réponse du pty-host en {KILL_TIMEOUT:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `ProjectRefresh` : `""` relit tous les emplacements (erreurs journalisées) ; sinon l'emplacement
+/// local du projet, dont l'erreur est rendue.
+async fn refresh(projects: &Projects, project_id: &str) -> Result<(), v1::Error> {
+    if project_id.is_empty() {
+        discovery::refresh_all(projects).await;
+        return Ok(());
+    }
+    let checkout = projects
+        .db()
+        .checkouts()
+        .map_err(db_error)?
+        .into_iter()
+        .find(|c| c.project_id == project_id && c.host_id == "local");
+    let checkout = checkout
+        .ok_or_else(|| projects::err("unknown_project", format!("unknown project {project_id}")))?;
+    let id = checkout.id;
+    discovery::refresh_checkout(projects, &id)
+        .await
+        .inspect_err(|e| {
+            tracing::warn!("relecture de l'emplacement {id} : {} {}", e.code, e.message);
+        })?;
+    Ok(())
+}
+
+/// `ImportOrca` : import (bloquant) hors du runtime, relecture des emplacements écrits, puis
+/// `ProjectsChanged`, et `LayoutChanged` si `ui.sidebar` a été écrite (C21). Tenu par la barrière
+/// d'écriture (`handle`).
+async fn import_orca(
+    state: &State,
+    req: v1::ImportOrca,
+) -> Result<v1::OrcaImportReport, v1::Error> {
+    let projects = state.projects.clone();
+    let (report, checkouts, sidebar) =
+        tokio::task::spawn_blocking(move || orca_import::import(&projects, req))
+            .await
+            .map_err(|e| projects::err("db", format!("import interrompu : {e}")))??;
+    if report.dry_run {
+        return Ok(report);
+    }
+    for id in &checkouts {
+        if let Err(e) = discovery::refresh_checkout(&state.projects, id).await {
+            tracing::warn!("relecture de l'emplacement {id} : {} {}", e.code, e.message);
+        }
+    }
+    state.projects.changed();
+    if sidebar {
+        // Verrou tenu jusqu'à la diffusion, comme `LayoutSet` : les `LayoutChanged` dans l'ordre.
+        let db = lock_db(&state.db);
+        let (tree_json, version) = db.layout_get(SIDEBAR).map_err(db_error)?;
+        let changed = v1::LayoutChanged {
+            tree_json,
+            version,
+            name: SIDEBAR.into(),
+        };
+        state
+            .terminals
+            .publish(v1::event::Kind::LayoutChanged(changed));
+    }
+    Ok(report)
+}
+
+/// Mutations en cours (`mutates`) et écritures des opérations : chacune tient une lecture ; l'arrêt
+/// prend l'écriture, qui attend celles en cours, et ferme. Les entrées suivantes, et celles qui
+/// attendaient derrière, sont refusées.
+#[derive(Default, Clone)]
+pub(crate) struct WriteGate(Arc<tokio::sync::RwLock<bool>>);
+
+impl WriteGate {
+    /// Entre : la barrière est tenue tant que la garde vit. Arrêt commencé : `db` (le démon lâche sa
+    /// base ; aucun code stable ne nomme l'arrêt).
+    pub(crate) async fn enter(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<bool>, v1::Error> {
+        let entered = self.0.clone().read_owned().await;
+        if *entered {
+            return Err(projects::err("db", "daemon shutting down"));
+        }
+        Ok(entered)
+    }
+
+    /// `body` dans sa propre tâche, la barrière tenue jusqu'à sa fin : un client parti (sa requête
+    /// interrompue) ne la coupe pas, et ce qu'elle publie part quand même.
+    async fn run<T: Send + 'static>(
+        &self,
+        body: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T, v1::Error> {
+        let entered = self.enter().await?;
+        tokio::spawn(async move {
+            let _entered = entered;
+            body.await
+        })
+        .await
+        .map_err(|e| projects::err("db", format!("request interrupted: {e}")))
+    }
+
+    /// Tests : la barrière tenue comme par une écriture en cours, sans la fermer.
+    #[cfg(test)]
+    pub(crate) async fn hold(&self) -> tokio::sync::OwnedRwLockWriteGuard<bool> {
+        self.0.clone().write_owned().await
+    }
+
+    /// Attend les mutations en cours, puis ferme.
+    async fn close(&self) {
+        *self.0.write().await = true;
+    }
 }
 
 /// Demande l'arrêt à `run` et répond `Ok` une fois l'écoute arrêtée. Si un
@@ -666,6 +1003,18 @@ async fn shutdown(conn: &ConnHandle, state: &State, id: u64) {
     let _ = timeout(SHUTDOWN_WRITE_TIMEOUT, conn.tx.send(ok)).await;
     if let Some(sent) = sent {
         let _ = sent.send(());
+    }
+}
+
+impl State {
+    /// Contexte des requêtes de worktrees ; même barrière d'écriture que les mutations.
+    fn op_ctx(&self) -> OpCtx {
+        OpCtx {
+            projects: self.projects.clone(),
+            terminals: self.terminals.clone(),
+            writes: self.writes.clone(),
+            settings: self.terminals.settings_path().to_path_buf(),
+        }
     }
 }
 
@@ -697,6 +1046,689 @@ async fn closed(phase: &mut watch::Receiver<Phase>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caps_filter_events() {
+        let layout = |name: &str| v1::Event {
+            kind: Some(v1::event::Kind::LayoutChanged(v1::LayoutChanged {
+                name: name.into(),
+                ..Default::default()
+            })),
+        };
+        let projects = v1::Event {
+            kind: Some(v1::event::Kind::ProjectsChanged(v1::ProjectsChanged {
+                revision: 1,
+            })),
+        };
+        let progress = v1::Event {
+            kind: Some(v1::event::Kind::OperationProgress(
+                v1::OperationProgress::default(),
+            )),
+        };
+        let done = v1::Event {
+            kind: Some(v1::event::Kind::OperationDone(v1::OperationDone::default())),
+        };
+        let all = ClientCaps {
+            layout_named: true,
+            layout_workspace: true,
+            project: true,
+            worktree: true,
+        };
+        let none = ClientCaps::default();
+        for event in [
+            &projects,
+            &layout("ws:x"),
+            &layout("ui.sidebar"),
+            &layout("floating"),
+            &progress,
+            &done,
+        ] {
+            assert!(all.forwards(event), "{event:?}");
+            assert!(!none.forwards(event), "{event:?}");
+        }
+        let named = ClientCaps {
+            layout_named: true,
+            ..none
+        };
+        assert!(named.forwards(&layout("floating")));
+        assert!(!named.forwards(&layout("ws:x")) && !named.forwards(&layout("ui.sidebar")));
+        assert!(!named.forwards(&projects));
+        let project = ClientCaps {
+            project: true,
+            layout_workspace: true,
+            ..none
+        };
+        assert!(!project.forwards(&progress) && !project.forwards(&done));
+        for caps in [all, none, named] {
+            assert!(caps.forwards(&layout("main")));
+        }
+        let title = v1::Event {
+            kind: Some(v1::event::Kind::TerminalTitle(v1::TerminalTitle::default())),
+        };
+        assert!(none.forwards(&title));
+    }
+
+    /// Une mutation en cours retient l'arrêt ; une entrée qui arrive pendant l'attente, ou après, est
+    /// refusée en `db`.
+    #[tokio::test]
+    async fn shutdown_waits_running_mutation_then_refuses() {
+        let gate = Arc::new(WriteGate::default());
+        let (release, released) = oneshot::channel::<()>();
+        let running = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.run(async { released.await.ok() }).await }
+        });
+        tokio::task::yield_now().await;
+        let close = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.close().await }
+        });
+        // Fil unique : la fermeture s'inscrit (écriture en attente) avant la reprise de ce test.
+        tokio::task::yield_now().await;
+        let late = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.run(async {}).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!close.is_finished(), "l'arrêt attend la mutation en cours");
+        release.send(()).unwrap();
+        assert_eq!(running.await.unwrap().unwrap(), Some(()));
+        close.await.unwrap();
+        assert_eq!(late.await.unwrap().unwrap_err().code, "db");
+        assert_eq!(gate.run(async {}).await.unwrap_err().code, "db");
+    }
+
+    /// État du démon sans pty-host ni écoute, base sous `dir`.
+    fn bare_state(dir: &Path) -> Arc<State> {
+        let db = Arc::new(Mutex::new(db::open(&dir.join("nyris.db")).unwrap()));
+        let terminals = Arc::new(crate::terminals::tests::bare().0);
+        let projects = Projects::new(db.clone(), terminals.event_sender());
+        Arc::new(State {
+            token: [0; 32],
+            host_id: "h".into(),
+            started_at_ms: 0,
+            pty_host_alive: watch::channel(false).1,
+            terminals,
+            projects,
+            db,
+            shutdown: mpsc::channel(1).0,
+            writes: WriteGate::default(),
+            next_conn_id: AtomicU64::new(1),
+        })
+    }
+
+    /// `ProjectCreate` de `parent/neuf` traité par `handle` ; sa réponse arrive sur le récepteur rendu.
+    async fn create_request(
+        state: &Arc<State>,
+        parent: &Path,
+    ) -> (
+        impl std::future::Future<Output = ()> + Send + 'static,
+        mpsc::Receiver<Envelope>,
+    ) {
+        let (tx, rx) = mpsc::channel(4);
+        let conn = ConnHandle {
+            tx,
+            id: 1,
+            kind: ClientKind::Cli,
+        };
+        let permit = conn.tx.clone().reserve_owned().await.unwrap();
+        let request = v1::Request {
+            id: 9,
+            method: Some(Method::ProjectCreate(v1::ProjectCreate {
+                parent: parent.display().to_string(),
+                name: "neuf".into(),
+                kind: String::new(),
+            })),
+        };
+        (handle(request, state.clone(), conn, permit), rx)
+    }
+
+    fn reply(envelope: Envelope) -> response::Result {
+        match envelope.kind {
+            Some(Kind::Response(v1::Response {
+                id: 9,
+                result: Some(r),
+            })) => r,
+            other => panic!("réponse attendue : {other:?}"),
+        }
+    }
+
+    /// Laisse tourner les autres tâches jusqu'à ce qu'une requête tienne la barrière d'écriture.
+    async fn until_gate_held(state: &State) -> bool {
+        for _ in 0..1000 {
+            if state.writes.0.try_write().is_err() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        false
+    }
+
+    /// Dossier `parent/neuf` vide (clé de chemin stable) et son verrou d'écriture git, tenu : le
+    /// `git init` de la création attend qu'on le lâche.
+    async fn parked_target(dir: &Path) -> (PathBuf, tokio::sync::OwnedMutexGuard<()>) {
+        crate::projects::git::set_env(crate::projects::test_git::isolated_env(dir));
+        let parent = dir.join("parent");
+        std::fs::create_dir_all(parent.join("neuf")).unwrap();
+        let lock = crate::projects::git::write_lock(&parent.join("neuf")).await;
+        (parent, lock)
+    }
+
+    /// Arrêt commencé : une mutation est refusée en `db`, sans rien créer.
+    #[tokio::test]
+    async fn mutation_refused_once_shutdown_started() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::projects::git::set_env(crate::projects::test_git::isolated_env(dir.path()));
+        let state = bare_state(dir.path());
+        let parent = dir.path().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        state.writes.close().await;
+        let (request, mut rx) = create_request(&state, &parent).await;
+        request.await;
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::Error(e) => assert_eq!(e.code, "db"),
+            other => panic!("refus attendu : {other:?}"),
+        }
+        assert!(!parent.join("neuf").exists());
+        assert!(state.projects.db().projects().unwrap().is_empty());
+    }
+
+    /// `ScanFolder` hors de `mutates()` : le parcours ne tient jamais la barrière d'écriture, l'ajout
+    /// la prend à chaque écriture et va au bout sans son client (règle du contrôleur, tour de
+    /// correction 1 de J3d T2, qui remplace ici l'assertion `mutates()` de C11). Arrêt commencé :
+    /// refusé en `db` avant tout parcours, rien d'ajouté.
+    #[tokio::test]
+    async fn scan_refused_during_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::projects::git::set_env(crate::projects::test_git::isolated_env(dir.path()));
+        crate::projects::test_git::repo(dir.path());
+        let scan = scan_method(dir.path());
+        assert!(!mutates(Some(&scan)));
+        let state = bare_state(dir.path());
+        state.writes.close().await;
+        let (request, mut rx) = request_of(&state, scan).await;
+        request.await;
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::Error(e) => assert_eq!(e.code, "db"),
+            other => panic!("refus attendu : {other:?}"),
+        }
+        assert!(state.projects.db().projects().unwrap().is_empty());
+        assert!(state.projects.db().groups().unwrap().is_empty());
+    }
+
+    /// `ProjectClone` hors de `mutates()` : `place()` lance git, jamais sous la barrière d'écriture.
+    /// Barrière tenue, un plan à blanc répond quand même ; arrêt des opérations commencé, un vrai
+    /// clonage est refusé en `db`.
+    #[tokio::test]
+    async fn clone_request_does_not_hold_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::projects::git::set_env(crate::projects::test_git::isolated_env(dir.path()));
+        let source = crate::projects::test_git::repo(dir.path());
+        // `file:///C:/…` sous Windows, comme `clone::tests::file_url`.
+        let source = source.to_str().unwrap().replace('\\', "/");
+        let url = format!("file:///{}", source.trim_start_matches('/'));
+        let clone = |dry_run| {
+            Method::ProjectClone(v1::ProjectClone {
+                url: url.clone(),
+                parent: dir.path().join("p").display().to_string(),
+                name: String::new(),
+                dry_run,
+            })
+        };
+        assert!(!mutates(Some(&clone(true))));
+        let state = bare_state(dir.path());
+        let held = state.writes.hold().await;
+        let (request, mut rx) = request_of(&state, clone(true)).await;
+        let answered = tokio::time::timeout(Duration::from_secs(10), request).await;
+        assert!(answered.is_ok(), "plan bloqué par la barrière");
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::ClonePlan(p) => assert_eq!(p.name, "repo"),
+            other => panic!("plan attendu : {other:?}"),
+        }
+        drop(held);
+        crate::projects::operations::shutdown(&state.op_ctx()).await;
+        let (request, mut rx) = request_of(&state, clone(false)).await;
+        request.await;
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::Error(e) => assert_eq!(e.code, "db"),
+            other => panic!("refus attendu : {other:?}"),
+        }
+    }
+
+    /// `RankUpdate` dans `mutates()` (C11) : arrêt commencé, refusé en `db`, aucun rang posé.
+    #[tokio::test]
+    async fn rank_update_refused_during_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let project = uuid::Uuid::now_v7().to_string();
+        state
+            .projects
+            .db()
+            .project_upsert(&crate::db::ProjectRow {
+                id: project.clone(),
+                name: "P".into(),
+                kind: "git".into(),
+                badge_color: "#8b5cf6".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let method = Method::RankUpdate(v1::RankUpdate {
+            ranks: vec![v1::Rank {
+                kind: "project".into(),
+                id: project.clone(),
+                value: 5.,
+            }],
+        });
+        assert!(mutates(Some(&method)));
+        state.writes.close().await;
+        let (request, mut rx) = request_of(&state, method).await;
+        request.await;
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::Error(e) => assert_eq!(e.code, "db"),
+            other => panic!("refus attendu : {other:?}"),
+        }
+        let rows = state.projects.db().projects().unwrap();
+        assert_eq!(rows[0].group_rank, None);
+    }
+
+    /// `ScanFolder` de `root`, en groupe.
+    fn scan_method(root: &Path) -> Method {
+        Method::ScanFolder(v1::ScanFolder {
+            path: root.display().to_string(),
+            dry_run: false,
+            as_group: true,
+            group_id: String::new(),
+        })
+    }
+
+    /// `method` traitée par `handle` ; sa réponse arrive sur le récepteur rendu.
+    async fn request_of(
+        state: &Arc<State>,
+        method: Method,
+    ) -> (
+        impl std::future::Future<Output = ()> + Send + 'static,
+        mpsc::Receiver<Envelope>,
+    ) {
+        let (tx, rx) = mpsc::channel(4);
+        let conn = ConnHandle {
+            tx,
+            id: 1,
+            kind: ClientKind::Cli,
+        };
+        let permit = conn.tx.clone().reserve_owned().await.unwrap();
+        let request = v1::Request {
+            id: 9,
+            method: Some(method),
+        };
+        (handle(request, state.clone(), conn, permit), rx)
+    }
+
+    /// Dépôts `root/a`, `root/b`, `root/c` ; le `git` des requêtes s'arrête dans `b` jusqu'à ce que
+    /// `<dir>/bin/go` existe (rendu).
+    #[cfg(unix)]
+    fn parked_scan(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut env = crate::projects::test_git::isolated_env(dir);
+        let root = dir.join("travail");
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            crate::projects::test_git::sh_git(&root.join(name), &["init", "-q"]);
+        }
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let real = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap();
+        let go = bin.join("go");
+        let script = format!(
+            "#!/bin/sh\ncase \"$(pwd -P)\" in */b) while [ ! -e '{}' ]; do sleep 0.05; done;; esac\nexec '{}' \"$@\"\n",
+            go.display(),
+            real.trim()
+        );
+        std::fs::write(bin.join("git"), script).unwrap();
+        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        env.push(("PATH".into(), path));
+        crate::projects::git::set_env(env);
+        (root, go)
+    }
+
+    /// Attend que les projets en base vérifient `ok` (relus à chaque `ProjectsChanged`).
+    #[cfg(unix)]
+    async fn until_projects(state: &State, what: &str, ok: impl Fn(&[db::ProjectRow]) -> bool) {
+        let mut events = state.projects.events();
+        let met = timeout(Duration::from_secs(20), async {
+            while !ok(&state.projects.db().projects().unwrap()) {
+                let _ = events.recv().await;
+            }
+        });
+        met.await.unwrap_or_else(|_| panic!("jamais : {what}"));
+    }
+
+    /// Le client part en plein ajout (`a` écrit, `b` en cours) : l'ajout va au bout, chaque projet
+    /// rangé dans le groupe du dossier (règle du contrôleur, tour de correction 1 de J3d T2).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_outlives_its_requester() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, go) = parked_scan(dir.path());
+        let state = bare_state(dir.path());
+        let (request, _rx) = request_of(&state, scan_method(&root)).await;
+        let requester = tokio::spawn(request);
+        until_projects(&state, "a ajouté", |p| p.len() == 1).await;
+        requester.abort();
+        let _ = requester.await;
+        std::fs::write(&go, "").unwrap();
+        until_projects(&state, "a, b et c ajoutés", |p| p.len() == 3).await;
+        let groups = state.projects.db().groups().unwrap();
+        assert_eq!(groups.len(), 1);
+        let projects = state.projects.db().projects().unwrap();
+        assert!(
+            projects
+                .iter()
+                .all(|p| p.group_id.as_deref() == Some(groups[0].id.as_str())),
+            "{projects:?}"
+        );
+    }
+
+    /// L'arrêt commence en plein ajout : l'étape 4 de `run` finit sans attendre le dépôt en cours,
+    /// aucun projet hors du groupe ; le client reçoit ce qui est fait (`a`), `b` et `c` dits non
+    /// ajoutés (règle du contrôleur, tour de correction 1 de J3d T2).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_mid_scan_stops_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, go) = parked_scan(dir.path());
+        let state = bare_state(dir.path());
+        let (request, mut rx) = request_of(&state, scan_method(&root)).await;
+        let requester = tokio::spawn(request);
+        until_projects(&state, "a ajouté", |p| p.len() == 1).await;
+        let ctx = state.op_ctx();
+        let stopped = timeout(Duration::from_secs(10), async {
+            operations::shutdown(&ctx).await;
+            state.writes.close().await;
+            operations::abandon_launches(&ctx).await;
+        })
+        .await;
+        // Le faux git rendu quoi qu'il arrive : aucun processus ne reste.
+        std::fs::write(&go, "").unwrap();
+        assert!(stopped.is_ok(), "arrêt retenu par le parcours");
+        requester.await.unwrap();
+        let done = match reply(rx.recv().await.unwrap()) {
+            response::Result::FolderScan(done) => done,
+            other => panic!("ajout partiel attendu : {other:?}"),
+        };
+        assert_eq!(done.added, [root.join("a").display().to_string()]);
+        assert_eq!(done.warnings, ["b\tdb", "c\tdb"]);
+        let projects = state.projects.db().projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert!(projects[0].group_id.is_some(), "{projects:?}");
+    }
+
+    /// Le client part en pleine création : elle va au bout (dépôt et projet) et publie
+    /// `ProjectsChanged`.
+    #[tokio::test]
+    async fn mutation_outlives_its_requester() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (parent, lock) = parked_target(dir.path()).await;
+        let mut events = state.projects.events();
+        let (request, _rx) = create_request(&state, &parent).await;
+        let requester = tokio::spawn(request);
+        until_gate_held(&state).await;
+        requester.abort();
+        let _ = requester.await;
+        drop(lock);
+        let published = timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(v1::Event {
+                    kind: Some(v1::event::Kind::ProjectsChanged(_)),
+                }) = events.recv().await
+                {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(published.is_ok(), "création interrompue avec son client");
+        assert_eq!(state.projects.db().projects().unwrap().len(), 1);
+        crate::projects::test_git::sh_git(&parent.join("neuf"), &["rev-parse", "HEAD"]);
+    }
+
+    /// L'arrêt (sa barrière, étape 4) attend la mutation en cours, qui répond.
+    #[tokio::test]
+    async fn shutdown_waits_for_running_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (parent, lock) = parked_target(dir.path()).await;
+        let (request, mut rx) = create_request(&state, &parent).await;
+        let requester = tokio::spawn(request);
+        assert!(
+            until_gate_held(&state).await,
+            "mutation hors de la barrière"
+        );
+        let close = tokio::spawn({
+            let state = state.clone();
+            async move { state.writes.close().await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!close.is_finished(), "l'arrêt n'attend pas la mutation");
+        drop(lock);
+        close.await.unwrap();
+        assert!(requester.is_finished() || requester.await.is_ok());
+        match reply(rx.recv().await.unwrap()) {
+            response::Result::Created(c) => assert!(!c.already_known),
+            other => panic!("création attendue : {other:?}"),
+        }
+    }
+
+    /// `WorkspaceActivate` achevé après le départ de son client : la connexion n'est pas inscrite
+    /// active (elle ne le serait plus jamais retirée, et l'espace ne deviendrait plus non lu).
+    #[tokio::test]
+    async fn activate_after_disconnect_leaves_no_active_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        {
+            let db = state.projects.db();
+            db.project_upsert(&db::ProjectRow {
+                id: "p".into(),
+                name: "p".into(),
+                kind: "folder".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.checkout_upsert(&db::CheckoutRow {
+                id: "c".into(),
+                project_id: "p".into(),
+                host_id: "local".into(),
+                path: dir.path().display().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.workspace_upsert(&db::WorkspaceRow {
+                id: "w".into(),
+                checkout_id: Some("c".into()),
+                path: dir.path().display().to_string(),
+                kind: "folder".into(),
+                instance_id: "i".into(),
+                origin: "nyris".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let (tx, rx) = mpsc::channel(4);
+        let conn = ConnHandle {
+            tx,
+            id: 5,
+            kind: ClientKind::Cli,
+        };
+        let permit = conn.tx.clone().reserve_owned().await.unwrap();
+        // Client parti : l'écrivain a fermé sa file, puis `disconnected` est passé.
+        drop(rx);
+        state.projects.disconnected(5);
+        let request = v1::Request {
+            id: 9,
+            method: Some(Method::WorkspaceActivate(v1::WorkspaceActivate {
+                workspace_id: "w".into(),
+            })),
+        };
+        handle(request, state.clone(), conn, permit).await;
+        assert!(!state.projects.active.lock().unwrap().contains_key(&5));
+    }
+
+    /// Client accepté par `connection` sur `state`, avec les capacités `caps`, et son `HelloAck`. La
+    /// phase rendue doit vivre autant que le client.
+    async fn accepted(
+        state: &Arc<State>,
+        caps: &[&str],
+    ) -> (tokio::io::DuplexStream, v1::HelloAck, watch::Sender<Phase>) {
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let (phase, phase_rx) = watch::channel(Phase::Running);
+        tokio::spawn(connection(Box::new(server), state.clone(), phase_rx));
+        let hello = Kind::Hello(v1::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: caps.iter().map(|&c| c.into()).collect(),
+            auth: Some(Auth::LocalToken(state.token.to_vec())),
+            ..Default::default()
+        });
+        write_frame(&mut client, &Envelope { kind: Some(hello) })
+            .await
+            .unwrap();
+        match read_frame::<_, Envelope>(&mut client).await.unwrap() {
+            Some(Envelope {
+                kind: Some(Kind::HelloAck(ack)),
+            }) => (client, ack, phase),
+            other => panic!("HelloAck attendu : {other:?}"),
+        }
+    }
+
+    /// Réponse à la requête `id` (les événements intercalés sont sautés).
+    async fn answer(client: &mut tokio::io::DuplexStream, id: u64) -> response::Result {
+        loop {
+            match read_frame::<_, Envelope>(client).await.unwrap() {
+                Some(Envelope {
+                    kind:
+                        Some(Kind::Response(v1::Response {
+                            id: got,
+                            result: Some(r),
+                        })),
+                }) if got == id => return r,
+                Some(Envelope {
+                    kind: Some(Kind::Event(_)),
+                }) => {}
+                other => panic!("réponse {id} attendue : {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_announces_worktree_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (_client, ack, _phase) = accepted(&state, &[]).await;
+        assert!(
+            ack.capabilities
+                .iter()
+                .any(|c| c == nyris_protocol::CAP_WORKTREE),
+            "{:?}",
+            ack.capabilities
+        );
+    }
+
+    /// Chaque requête 33–44 a sa réponse (encore `unknown_method`, sauf l'annulation d'une opération
+    /// inconnue : `not_found`, une URL vide : `invalid_url`, et ce qui vise un projet ou un espace inconnu :
+    /// `unknown_*`), et la connexion sert encore.
+    #[tokio::test]
+    async fn worktree_requests_are_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (mut client, _ack, _phase) = accepted(&state, &[nyris_protocol::CAP_WORKTREE]).await;
+        let methods = [
+            Method::OperationCancel(v1::OperationCancel::default()),
+            Method::WorkspaceCreate(v1::WorkspaceCreate::default()),
+            Method::WorkspaceCreatePreview(v1::WorkspaceCreatePreview::default()),
+            Method::RefSearch(v1::RefSearch::default()),
+            Method::WorkspaceDeleteCheck(v1::WorkspaceDeleteCheck::default()),
+            Method::WorkspaceDelete(v1::WorkspaceDelete::default()),
+            Method::BranchDelete(v1::BranchDelete::default()),
+            Method::ProjectClone(v1::ProjectClone::default()),
+            Method::ProjectSettingsGet(v1::ProjectSettingsGet::default()),
+            Method::ProjectSettingsSet(v1::ProjectSettingsSet::default()),
+            Method::HookTrust(v1::HookTrust::default()),
+            Method::SetupRun(v1::SetupRun::default()),
+        ];
+        for (id, method) in (33..).zip(methods) {
+            let request = Kind::Request(v1::Request {
+                id,
+                method: Some(method),
+            });
+            write_frame(
+                &mut client,
+                &Envelope {
+                    kind: Some(request),
+                },
+            )
+            .await
+            .unwrap();
+            let want = match id {
+                33 => "not_found",
+                34..=36 | 39 | 41..=43 => "unknown_project",
+                37 | 38 | 44 => "unknown_workspace",
+                40 => "invalid_url",
+                _ => "unknown_method",
+            };
+            match answer(&mut client, id).await {
+                response::Result::Error(e) => assert_eq!(e.code, want, "requête {id}"),
+                other => panic!("requête {id} : erreur attendue, {other:?}"),
+            }
+        }
+        let status = Kind::Request(v1::Request {
+            id: 99,
+            method: Some(Method::GetStatus(v1::GetStatus {})),
+        });
+        write_frame(&mut client, &Envelope { kind: Some(status) })
+            .await
+            .unwrap();
+        assert!(matches!(
+            answer(&mut client, 99).await,
+            response::Result::Status(_)
+        ));
+    }
+
+    /// Progression et fin d'une opération : seulement au client qui annonce les worktrees.
+    #[tokio::test]
+    async fn operation_events_need_worktree_cap() {
+        use nyris_protocol::{CAP_PROJECT, CAP_WORKTREE};
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (mut old, _, _old_phase) = accepted(&state, &[CAP_PROJECT]).await;
+        let (mut new, _, _new_phase) = accepted(&state, &[CAP_PROJECT, CAP_WORKTREE]).await;
+        let op = projects::operations::start(&state.projects, v1::Operation::default()).unwrap();
+        op.progress("Création", None, "");
+        op.done(Ok(v1::OperationResult::default()));
+        for (client, want) in [(&mut old, [0, 0]), (&mut new, [1, 1])] {
+            let (mut seen, mut changes) = ([0, 0], 0);
+            // Début et fin : la seconde annonce suit `OperationDone`.
+            while changes < 2 {
+                match read_frame::<_, Envelope>(client).await.unwrap() {
+                    Some(Envelope {
+                        kind: Some(Kind::Event(event)),
+                    }) => match event.kind {
+                        Some(v1::event::Kind::OperationProgress(_)) => seen[0] += 1,
+                        Some(v1::event::Kind::OperationDone(_)) => seen[1] += 1,
+                        Some(v1::event::Kind::ProjectsChanged(_)) => changes += 1,
+                        _ => {}
+                    },
+                    other => panic!("évènement attendu : {other:?}"),
+                }
+            }
+            assert_eq!(seen, want);
+        }
+    }
 
     #[test]
     fn oversized_envelopes_never_reach_the_socket() {

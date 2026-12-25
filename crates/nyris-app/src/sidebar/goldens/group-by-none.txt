@@ -1,0 +1,21 @@
+OUT
+HEADER pinned "Épinglés" 3
+  WS feat-a
+  WS feat-b
+  WS gitlab-mr
+HEADER all "Espaces" 12
+  WS w2
+  WS w10
+  WS api
+  WS api-y
+  WS ext
+  WS gone gone
+  WS lab
+  WS notes
+  WS orca
+  WS review
+  WS same
+  WS Zeta
+HIDDEN 1
+  PROJECT p-old
+jump: 1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=w2 6=w10 7=api 8=api-y 9=ext

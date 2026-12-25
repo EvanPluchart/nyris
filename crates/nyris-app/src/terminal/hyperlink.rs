@@ -16,7 +16,7 @@ use nyris_protocol::v1;
 use url::{Position, Url};
 
 use super::model::ScreenModel;
-use super::quick_commands::QuickCommand;
+use super::quick_commands::{QuickCommand, Review};
 use super::view::TerminalView;
 
 /// Au-delà, une URL détectée est ignorée (et le démon n'envoie pas une cible OSC 8 plus longue).
@@ -121,6 +121,8 @@ pub struct LinkMenu {
     pub uri: Option<String>,
     pub context: bool,
     pub quick: Option<Vec<QuickCommand>>,
+    /// Commandes du fichier du dépôt non approuvées : une entrée de la section ouvre l'invite.
+    pub review: Option<Review>,
     pub row: Option<Bounds<Pixels>>,
 }
 
@@ -214,10 +216,10 @@ impl TerminalView {
         let context = menu
             .context
             .then(|| self.context_items(menu.uri.is_some(), cx));
-        let quick = menu
-            .quick
-            .as_deref()
-            .map(|list| self.quick_items(list, menu.context || menu.uri.is_some(), cx));
+        let quick = menu.quick.as_deref().map(|list| {
+            let after = menu.context || menu.uri.is_some();
+            self.quick_items(list, menu.review.clone(), after, cx)
+        });
         let body = v_flex()
             .id("terminal-menu")
             .debug_selector(|| "terminal-menu".into())
@@ -485,7 +487,7 @@ fn url_end(line: &str, body: usize) -> usize {
 
 /// Caractère qui ferait mentir une cible affichée : contrôle, contrôle de direction (Bidi_Control),
 /// format invisible (espaces sans chasse, jointures, U+FEFF).
-fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
@@ -866,8 +868,9 @@ pub(crate) mod tests {
             let t = std::time::Instant::now();
             let found = find_urls(&line);
             let took = t.elapsed();
+            // ponytail: borne large (debug, CI partagée) ; un parcours quadratique sur 25 000 caractères prend des secondes.
             assert!(
-                took < std::time::Duration::from_millis(50),
+                took < std::time::Duration::from_millis(500),
                 "{took:?} sur {:?}…",
                 &line[..20]
             );

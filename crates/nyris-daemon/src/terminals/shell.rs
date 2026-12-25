@@ -15,6 +15,8 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use nyris_protocol::v1;
+
 /// Scripts d'intégration, écrits sous `data_dir/shell-integration` (dossiers 0700, fichiers 0600).
 const FILES: &[(&str, &str)] = &[
     (
@@ -171,6 +173,23 @@ fn is_batch(path: &Path) -> bool {
         .trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '.')
         .to_ascii_lowercase();
     name.ends_with(".cmd") || name.ends_with(".bat")
+}
+
+/// Script `.cmd`/`.bat` demandé en `argv` à un pty-host d'avant `pty.batch.v1`, qui ne sait pas le lancer
+/// (chemin mal cité) : refusé. `windows` : paramètre pour les tests.
+pub(super) fn refuse_batch(
+    argv: &[String],
+    windows: bool,
+    batch_ok: bool,
+) -> Result<(), v1::Error> {
+    let batch = argv.first().is_some_and(|file| is_batch(Path::new(file)));
+    if !windows || batch_ok || !batch {
+        return Ok(());
+    }
+    Err(super::error(
+        "unsupported",
+        "the running pty-host is too old to run .cmd/.bat scripts; close its terminals to replace it",
+    ))
 }
 
 fn pick(
@@ -417,13 +436,20 @@ fn terminal_setting(settings: &Path, key: &str) -> Option<serde_json::Value> {
     terminal_settings(settings)?.remove(key)
 }
 
-/// Objet `terminal` de `settings.json`, lu en une fois.
 fn terminal_settings(settings: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    settings_object(settings, "terminal")
+}
+
+/// Objet `key` de `settings.json`, lu en une fois.
+pub(crate) fn settings_object(
+    settings: &Path,
+    key: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     let text = std::fs::read_to_string(settings).ok()?;
     // Certains éditeurs écrivent un BOM UTF-8, que `serde_json` refuse.
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut value = serde_json::from_str::<serde_json::Value>(text).ok()?;
-    match value.get_mut("terminal")?.take() {
+    match value.get_mut(key)?.take() {
         serde_json::Value::Object(map) => Some(map),
         _ => None,
     }
@@ -608,6 +634,18 @@ impl Integration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_host_refuses_batch_argv() {
+        let refused = |argv: &[&str], windows, batch_ok| {
+            let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            refuse_batch(&argv, windows, batch_ok).is_err()
+        };
+        let runner = [r"C:\a & b\nyris\setup-runner.CMD"];
+        assert!(refused(&runner, true, false));
+        assert!(!refused(&runner, true, true) && !refused(&runner, false, false));
+        assert!(!refused(&["bash", "x.cmd"], true, false) && !refused(&[], true, false));
+    }
 
     /// Les scripts sont privés, et réécrits quand leur contenu change.
     #[test]

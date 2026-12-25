@@ -1,0 +1,18 @@
+OUT
+HEADER pinned "Épinglés" 1
+  WS feat-a
+HEADER group:g-folders "Folders" 0
+HEADER project:p-api "api" 0
+HEADER group:g-work "Work" 2
+  HEADER group:g-nested "Nested" 1
+    HEADER project:p-lab "lab" 0
+  HEADER project:p-orca "orca" 2
+    WS w2
+    WS orca
+    EXTERNAL p-orca 1
+HEADER project:p-ext "ext" 0
+HEADER project:p-shared "shared" 0
+HEADER project:p-empty "empty" 0
+HIDDEN 1
+  PROJECT p-old
+jump: 1=- 2=feat-a 3=w2 4=orca

@@ -79,6 +79,11 @@ impl Fake {
 
     /// Connexion cliente et côté serveur, poignée de main faite.
     async fn pair(&mut self) -> (Connection, Box<dyn Stream>) {
+        self.pair_with(&[]).await
+    }
+
+    /// `pair`, le démon annonçant aussi `caps`.
+    async fn pair_with(&mut self, caps: &[&str]) -> (Connection, Box<dyn Stream>) {
         let paths = self.paths.clone();
         let client = tokio::spawn(async move { connect(&paths, v1::ClientKind::Cli).await });
         let mut server = self.listener.accept().await.unwrap();
@@ -90,7 +95,7 @@ impl Fake {
             protocol_version: PROTOCOL_VERSION,
             daemon_version: "faux".into(),
             host_id: "faux".into(),
-            capabilities: vec!["mux.v1".into()],
+            capabilities: ["mux.v1"].iter().chain(caps).map(|&c| c.into()).collect(),
         });
         send(&mut server, ack).await;
         (client.await.unwrap().unwrap(), server)
@@ -455,4 +460,97 @@ async fn named_layout_without_capability_fails_unsent() {
     });
     send(&mut server, reply).await;
     assert_eq!(main.await.unwrap().unwrap(), 4);
+}
+
+/// Démon sans `layout.workspace.v1` (J2) : il refuserait le nom ou, plus ancien, écrirait la principale.
+/// `ws:*` et `ui.sidebar` échouent aussitôt, rien n'est envoyé ; `floating` passe.
+#[tokio::test]
+async fn workspace_layout_without_capability_fails_unsent() {
+    let mut fake = Fake::new().await;
+    let (conn, mut server) = fake.pair_with(&[nyris_protocol::CAP_LAYOUT_NAMED]).await;
+    assert!(!conn.supports(nyris_protocol::CAP_LAYOUT_WORKSPACE));
+    let set = timeout(WAIT, conn.layout_set_in("ws:x", "w", None))
+        .await
+        .unwrap();
+    let get = timeout(WAIT, conn.layout_get_in("ui.sidebar"))
+        .await
+        .unwrap();
+    for code in [set.map(drop), get.map(drop)].map(|r| match r {
+        Err(ClientError::Daemon(e)) => e.code,
+        other => panic!("unknown_method attendu : {other:?}"),
+    }) {
+        assert_eq!(code, "unknown_method");
+    }
+    // Première requête reçue par le faux démon : la lecture du flottant qui suit.
+    let conn = Arc::new(conn);
+    let floating = tokio::spawn({
+        let conn = conn.clone();
+        async move { conn.layout_get_in("floating").await }
+    });
+    let id = match recv(&mut server).await {
+        Kind::Request(v1::Request {
+            id,
+            method: Some(Method::LayoutGet(get)),
+        }) if get.name == "floating" => id,
+        other => panic!("LayoutGet du flottant attendu : {other:?}"),
+    };
+    let layout = v1::Layout {
+        version: 2,
+        ..Default::default()
+    };
+    let reply = Kind::Response(v1::Response {
+        id,
+        result: Some(response::Result::Layout(layout)),
+    });
+    send(&mut server, reply).await;
+    assert_eq!(floating.await.unwrap().unwrap().version, 2);
+}
+
+/// Démon sans `project.v1` ni `layout.workspace.v1` (J2) : les méthodes de projets échouent aussitôt,
+/// rien n'est envoyé ; un terminal d'espace aussi (J2 ignorerait `workspace_id` et le mettrait dans
+/// `main`).
+#[tokio::test]
+async fn project_methods_without_capability_fail_unsent() {
+    let mut fake = Fake::new().await;
+    let (conn, mut server) = fake.pair_with(&[nyris_protocol::CAP_LAYOUT_NAMED]).await;
+    assert!(!conn.supports(nyris_protocol::CAP_PROJECT));
+    let create = v1::TerminalCreate {
+        workspace_id: "w".into(),
+        ..Default::default()
+    };
+    let codes = [
+        timeout(WAIT, conn.project_list()).await.unwrap().map(drop),
+        timeout(WAIT, conn.project_add("/x", false))
+            .await
+            .unwrap()
+            .map(drop),
+        timeout(WAIT, conn.import_orca(v1::ImportOrca::default()))
+            .await
+            .unwrap()
+            .map(drop),
+        timeout(WAIT, conn.terminal_create(create))
+            .await
+            .unwrap()
+            .map(drop),
+    ]
+    .map(|r| match r {
+        Err(ClientError::Daemon(e)) => e.code,
+        other => panic!("unknown_method attendu : {other:?}"),
+    });
+    assert_eq!(codes, ["unknown_method"; 4]);
+    // Première requête reçue par le faux démon : le `GetStatus` qui suit.
+    let conn = Arc::new(conn);
+    let status = tokio::spawn({
+        let conn = conn.clone();
+        async move { conn.status().await }
+    });
+    let id = match recv(&mut server).await {
+        Kind::Request(v1::Request {
+            id,
+            method: Some(Method::GetStatus(_)),
+        }) => id,
+        other => panic!("GetStatus attendu : {other:?}"),
+    };
+    send(&mut server, status_response(id, 1)).await;
+    assert_eq!(status.await.unwrap().unwrap().pid, 1);
 }

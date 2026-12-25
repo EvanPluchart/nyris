@@ -5,6 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
+pub mod projects;
+pub use projects::{CheckoutRow, GroupRow, ProjectRow, WorkspaceRow};
+
 /// Migrations dans l'ordre ; une version appliquée ne change plus jamais.
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
@@ -12,6 +15,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, include_str!("../migrations/0003_terminal_marks.sql")),
     (4, include_str!("../migrations/0004_layout_version.sql")),
     (5, include_str!("../migrations/0005_named_layouts.sql")),
+    (6, include_str!("../migrations/0006_projects.sql")),
+    (7, include_str!("../migrations/0007_worktrees.sql")),
 ];
 
 pub struct Db {
@@ -28,6 +33,8 @@ pub struct TerminalRow {
     /// `exited_at` renseigné : ni restauré ni relancé.
     pub exited: bool,
     pub shell: ShellState,
+    /// Espace de travail du terminal, `None` hors espace.
+    pub workspace_id: Option<String>,
 }
 
 /// Repères de l'intégration au shell d'un terminal, gardés en base.
@@ -42,7 +49,7 @@ pub struct ShellState {
     pub last_phase: Option<i32>,
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -72,6 +79,8 @@ pub fn open(path: &Path) -> rusqlite::Result<Db> {
         )
     })?;
     let mut conn = Connection::open(path)?;
+    // Hors transaction : SQLite ignore ce réglage dans une transaction.
+    conn.execute_batch("PRAGMA foreign_keys = ON")?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)",
     )?;
@@ -109,10 +118,21 @@ impl Db {
     }
 
     pub fn terminal_insert(&self, id: &str, cwd: &str, background: bool) -> rusqlite::Result<()> {
+        self.terminal_insert_in(id, cwd, background, None)
+    }
+
+    /// Comme `terminal_insert`, rattaché à l'espace `workspace_id`.
+    pub fn terminal_insert_in(
+        &self,
+        id: &str,
+        cwd: &str,
+        background: bool,
+        workspace_id: Option<&str>,
+    ) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO terminals (id, cwd, background, created_at) \
-             VALUES (?1, ?2, ?3, ?4)",
-            (id, cwd, background, now_ms()),
+            "INSERT OR REPLACE INTO terminals (id, cwd, background, created_at, workspace_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (id, cwd, background, now_ms(), workspace_id),
         )?;
         Ok(())
     }
@@ -181,7 +201,8 @@ impl Db {
     pub fn terminals(&self) -> rusqlite::Result<Vec<TerminalRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, cwd, background, exited_at IS NOT NULL, shell_ready, last_output, \
-             last_exit_code, last_phase, last_truncated FROM terminals ORDER BY created_at, id",
+             last_exit_code, last_phase, last_truncated, workspace_id FROM terminals \
+             ORDER BY created_at, id",
         )?;
         stmt.query_map([], |r| {
             Ok(TerminalRow {
@@ -196,6 +217,7 @@ impl Db {
                     last_phase: r.get(7)?,
                     last_truncated: r.get(8)?,
                 },
+                workspace_id: r.get(9)?,
             })
         })?
         .collect()
@@ -242,5 +264,43 @@ impl Db {
             (name, tree, i64::try_from(next).unwrap_or(i64::MAX)),
         )?;
         Ok(Ok(next))
+    }
+
+    pub fn layout_delete(&self, name: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM layouts WHERE name = ?1", [name])?;
+        Ok(())
+    }
+
+    pub fn meta_get(&self, key: &str) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+    }
+
+    /// `None` supprime la clé.
+    pub fn meta_set(&self, key: &str, value: Option<&str>) -> rusqlite::Result<()> {
+        match value {
+            Some(value) => self.conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM meta WHERE key = ?1", [key])?,
+        };
+        Ok(())
+    }
+
+    /// `f` dans une transaction, validée si elle rend `Ok`, annulée sinon.
+    pub fn in_transaction<T>(
+        &self,
+        f: impl FnOnce(&Db) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let tx = self.conn.unchecked_transaction()?;
+        let value = f(self)?;
+        tx.commit()?;
+        Ok(value)
     }
 }

@@ -176,7 +176,8 @@ fn build_one(
             )
         }
     };
-    KeyBinding::load(&entry.keys, action, context, false, input, cx)
+    let equivalents = super::uses_key_equivalents(super::Os::current(), &entry.keys);
+    KeyBinding::load(&entry.keys, action, context, equivalents, input, cx)
         .map_err(|e| bad_stroke(&e.keystroke))
 }
 

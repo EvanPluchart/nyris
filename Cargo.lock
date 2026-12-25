@@ -4894,10 +4894,12 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "gpui",
  "gpui-kit",
  "gpui_platform",
  "gpui_util",
+ "image",
  "notify",
  "nyris-protocol",
  "nyris-runtime",
@@ -4922,7 +4924,9 @@ dependencies = [
  "clap",
  "nyris-protocol",
  "nyris-runtime",
+ "rusqlite",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]
@@ -4931,9 +4935,13 @@ dependencies = [
 name = "nyris-daemon"
 version = "0.0.1"
 dependencies = [
+ "dunce",
  "getrandom 0.4.4",
+ "icu_normalizer",
+ "ignore",
  "jiff 0.2.46",
  "libc",
+ "notify",
  "nyris-protocol",
  "nyris-runtime",
  "nyris-term",
@@ -4941,13 +4949,17 @@ dependencies = [
  "regex",
  "rusqlite",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
+ "yaml-rust2",
 ]
 
 [[package]]
@@ -9420,6 +9432,16 @@ name = "y4m"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
+
+[[package]]
+name = "yaml-rust2"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a8af4469040402b7fe43c26575bab9a3069f0717c4a2931ecf4fb8728ee4cec"
+dependencies = [
+ "arraydeque",
+ "hashlink",
+]
 
 [[package]]
 name = "yazi"

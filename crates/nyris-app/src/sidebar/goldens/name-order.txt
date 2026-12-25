@@ -1,0 +1,11 @@
+HEADER all "Espaces" 9
+  WS angstrom
+  WS ångström
+  WS Eclair
+  WS eclair
+  WS éclair
+  WS W2
+  WS w2
+  WS w10
+  WS zebra
+jump: 1=angstrom 2=ångström 3=Eclair 4=eclair 5=éclair 6=W2 7=w2 8=w10 9=zebra

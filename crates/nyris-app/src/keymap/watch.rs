@@ -267,6 +267,21 @@ pub(crate) fn reload_and_report(path: &Path, cx: &mut App) {
     }
 }
 
+/// Disposition du clavier changée : copie de base refaite (⌘0–9 suivent la nouvelle), puis le
+/// fichier réappliqué même inchangé, menus compris. Sans fichier connu : la base seule.
+pub(crate) fn relayout(cx: &mut App) {
+    super::rebuild_base(cx);
+    match cx.try_global::<super::KeymapPath>().map(|p| p.0.clone()) {
+        Some(path) => {
+            cx.default_global::<LastText>().0 = None;
+            reload_and_report(&path, cx);
+        }
+        None => {
+            apply_user_keymap(None, cx);
+        }
+    }
+}
+
 /// L'événement touche-t-il `name` ? Un rescan (événements perdus) ou un événement sans chemin
 /// comptent aussi : un rechargement de trop coûte moins qu'un raccourci resté périmé.
 fn concerns(event: &notify::Event, name: &std::ffi::OsStr) -> bool {
@@ -789,6 +804,37 @@ mod tests {
 
         std::fs::write(&path, "[]").unwrap();
         wait_for(cx, "toast retiré", |cx| counts(cx) == [0, 0]).await;
+    }
+
+    /// Disposition du clavier changée : la base est refaite à l'identique (composants, défauts de
+    /// chaque OS lié) et le fichier réappliqué, même inchangé.
+    #[gpui::test]
+    fn relayout_reinstalls_base_and_user_file(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keybindings.json");
+        std::fs::write(&path, with_app_k(QUIT_ON_K)).unwrap();
+        cx.update(|cx| {
+            setup(cx);
+            crate::keymap::install_defaults_for(crate::keymap::Os::Linux, cx);
+            cx.set_global(crate::keymap::KeymapPath(path.clone()));
+            assert_eq!(load_keymap(&path, cx), []);
+            let base = cx.global::<KeymapBase>().0.len();
+            let total = cx.key_bindings().borrow().bindings().len();
+            let internal = count_prefix(cx, "input::");
+            relayout(cx);
+            assert_eq!(cx.global::<KeymapBase>().0.len(), base);
+            assert_eq!(cx.key_bindings().borrow().bindings().len(), total);
+            assert_eq!(
+                resolve(cx, &app_key("k"))[0],
+                "nyris::Quit",
+                "fichier gardé"
+            );
+            assert_eq!(count_prefix(cx, "input::"), internal, "composants gardés");
+            assert!(
+                resolve(cx, "ctrl-shift-t").contains(&"nyris::NewTerminal".to_owned()),
+                "défauts Linux gardés"
+            );
+        });
     }
 
     /// Une fenêtre sans `Root` (un toast y paniquerait) est laissée de côté, même active : le

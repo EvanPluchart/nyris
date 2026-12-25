@@ -21,7 +21,7 @@ use gpui_kit::component::{
 use serde_json::Value;
 
 use super::open_keymap_file;
-use crate::commands::commands;
+use crate::commands::{commands, sidebar_commands};
 use crate::keymap::conflicts::{BindingRef, Source, conflicts, normalize_keys};
 use crate::keymap::edit::{
     EditError, disable_binding, read_doc, remove_binding, set_binding, write_keymap,
@@ -251,6 +251,24 @@ impl KeybindingsEditor {
             keys.push(text);
         }
         if keys.is_empty() {
+            return;
+        }
+        // `SidebarEdit`/`SidebarMenu` neutralisent les touches de liste, pas les caractères : une
+        // ligne `sidebar::` ou du contexte `Sidebar` (F2 « Renommer ») refuse une touche imprimable
+        // seule, ou en tête d'un accord (« j k » ; « ctrl-k j » passe).
+        let first = &capture.keystrokes[0];
+        let m = first.modifiers;
+        let sidebar = capture.row.action.starts_with("sidebar::")
+            || capture.row.context.as_deref() == Some("Sidebar");
+        if sidebar
+            && first.key.chars().count() == 1
+            && !(m.control || m.alt || m.platform || m.function)
+        {
+            self.error = Some(
+                "Une touche seule taperait dans le champ de renommage : ajoutez un modificateur"
+                    .to_owned(),
+            );
+            cx.notify();
             return;
         }
         let new_keys = keys.join(" ");
@@ -720,7 +738,7 @@ fn rows(cx: &App) -> Vec<Row> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
     let mut rows = Vec::new();
-    for command in commands() {
+    for command in commands().into_iter().chain(sidebar_commands()) {
         let first = rows.len();
         for binding in keymap.bindings_for_action(command.action.as_ref()) {
             let sig = signature(binding, os);
@@ -753,13 +771,15 @@ fn rows(cx: &App) -> Vec<Row> {
             });
         }
         if rows.len() == first {
+            let name = command.action.name();
             rows.push(Row {
-                action: command.action.name(),
+                action: name,
                 label: command.label,
                 category: command.category,
                 keys: Vec::new(),
                 display: Vec::new(),
-                context: None,
+                // Une action de la liste reliée sans contexte serait globale.
+                context: name.starts_with("sidebar::").then(|| "Sidebar".to_owned()),
                 source: None,
             });
         }
@@ -1265,5 +1285,156 @@ mod tests {
             assert_eq!(palette.len(), 2);
             assert!(palette.iter().all(|r| r.source == Some(Source::Default)));
         });
+    }
+
+    /// Toute action `sidebar::` enregistrée a sa ligne, rangée sous « Barre de gauche ».
+    #[gpui::test]
+    fn every_sidebar_action_has_a_row(cx: &mut TestAppContext) {
+        let (_h, _, cx) = setup(cx, None, false);
+        cx.update(|_, cx| {
+            let all = rows(cx);
+            let registered: Vec<_> = gpui::generate_list_of_all_registered_actions()
+                .filter(|a| a.name.starts_with("sidebar::"))
+                .map(|a| a.name)
+                .collect();
+            assert_eq!(registered.len(), 14, "{registered:?}");
+            for name in registered {
+                let row = all.iter().find(|r| r.action == name);
+                assert_eq!(
+                    row.map(|r| r.category),
+                    Some("Barre de gauche"),
+                    "{name} sans ligne"
+                );
+            }
+        });
+    }
+
+    /// Les actions de la liste ne sont pas dans la palette, et réciproquement.
+    #[test]
+    fn sidebar_rows_not_in_palette() {
+        let palette: HashSet<&str> = commands().iter().map(|c| c.action.name()).collect();
+        assert!(palette.iter().all(|name| !name.starts_with("sidebar::")));
+        let sidebar = sidebar_commands();
+        assert_eq!(sidebar.len(), 14);
+        for c in &sidebar {
+            assert!(!palette.contains(c.action.name()), "{}", c.action.name());
+        }
+    }
+
+    /// Le dernier objet de `keybindings.json` dont le contexte est `Sidebar`.
+    fn sidebar_entry(path: &Path) -> Value {
+        read(path)
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|e| e["context"] == "Sidebar")
+            .cloned()
+            .unwrap_or_else(|| panic!("pas d'entrée Sidebar : {}", read(path)))
+    }
+
+    /// Défaut retiré par `null` : la ligne reste, en contexte `Sidebar` (jamais `None`, qui
+    /// écrirait une liaison globale), et la relier écrit dans ce contexte.
+    #[gpui::test]
+    fn unbound_sidebar_row_uses_sidebar_context(cx: &mut TestAppContext) {
+        let file = r#"[{"context":"Sidebar","bindings":{"down":null}}]"#;
+        let (h, path, cx) = setup(cx, Some(file), false);
+        let next = row(cx, "sidebar::SelectNext", None);
+        assert_eq!(next.context.as_deref(), Some("Sidebar"));
+        assert_eq!(next.label, "Ligne suivante");
+        capture_one(&h, cx, next, "ctrl-j");
+        validate(&h, cx);
+        let doc = read(&path);
+        assert_eq!(doc.as_array().unwrap().len(), 1, "{doc}");
+        assert_eq!(doc[0]["bindings"]["ctrl-j"], "sidebar::SelectNext", "{doc}");
+    }
+
+    /// Relier une ligne par défaut de la liste : la nouvelle clé va dans le contexte `Sidebar`,
+    /// l'ancienne y est désactivée.
+    #[gpui::test]
+    fn rebinding_sidebar_row_writes_context(cx: &mut TestAppContext) {
+        let (h, path, cx) = setup(cx, None, false);
+        let next = row(cx, "sidebar::SelectNext", Some(Source::Default));
+        assert_eq!(next.keys, ["down"]);
+        capture_one(&h, cx, next, "ctrl-j");
+        validate(&h, cx);
+        let entry = sidebar_entry(&path);
+        assert_eq!(
+            entry["bindings"]["ctrl-j"], "sidebar::SelectNext",
+            "{entry}"
+        );
+        assert_eq!(entry["bindings"]["down"], Value::Null, "{entry}");
+    }
+
+    /// Les conflits se cherchent dans le contexte de la ligne : Alt-↑ y est déjà « Monter ».
+    #[gpui::test]
+    fn sidebar_rebind_conflicts_in_context(cx: &mut TestAppContext) {
+        let (h, _, cx) = setup(cx, None, false);
+        let prev = row(cx, "sidebar::SelectPrev", Some(Source::Default));
+        capture_one(&h, cx, prev, "alt-up");
+        cx.update(|_, cx| {
+            let all = rows(cx);
+            let found = h.editor.read(cx).capture_conflicts(&all, cx);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("Monter l'élément"), "{found:?}");
+        });
+    }
+
+    /// Une touche imprimable seule, même avec Maj, taperait dans le champ de renommage : refusée,
+    /// rien n'est écrit, la capture reste ouverte. Un modificateur ou une touche de liste passe.
+    #[gpui::test]
+    fn sidebar_row_refuses_bare_printable_key(cx: &mut TestAppContext) {
+        let (h, path, cx) = setup(cx, None, false);
+        let before = std::fs::read(&path).ok();
+        for key in ["j", "shift-j"] {
+            let next = row(cx, "sidebar::SelectNext", Some(Source::Default));
+            capture_one(&h, cx, next, key);
+            validate(&h, cx);
+            assert_eq!(std::fs::read(&path).ok(), before, "{key} écrit");
+            cx.update(|_, cx| {
+                let editor = h.editor.read(cx);
+                assert_eq!(
+                    editor.error.as_deref(),
+                    Some(
+                        "Une touche seule taperait dans le champ de renommage : ajoutez un modificateur"
+                    ),
+                    "{key}"
+                );
+                assert!(editor.capture.is_some(), "{key}");
+            });
+        }
+        // Toute ligne du contexte `Sidebar` (F2 « Renommer » compris), et la première frappe d'un
+        // accord.
+        let rename = cx.update(|_, cx| {
+            rows(cx).into_iter().find(|r| {
+                r.action == "nyris::RenameWorkspace" && r.context.as_deref() == Some("Sidebar")
+            })
+        });
+        let next = row(cx, "sidebar::SelectNext", Some(Source::Default));
+        for (target, keys) in [(rename.expect("F2 de la barre"), "r"), (next, "j k")] {
+            capture(&h, cx, target, keys);
+            cx.executor().advance_clock(CHORD_WAIT);
+            frame(cx);
+            validate(&h, cx);
+            assert_eq!(std::fs::read(&path).ok(), before, "{keys} écrit");
+            cx.update(|_, cx| assert!(h.editor.read(cx).error.is_some(), "{keys}"));
+        }
+        let target = row(cx, "sidebar::SelectNext", Some(Source::Default));
+        capture(&h, cx, target, "ctrl-k j");
+        validate(&h, cx);
+        cx.update(|_, cx| assert_eq!(h.editor.read(cx).error, None, "ctrl-k j"));
+        assert_eq!(
+            sidebar_entry(&path)["bindings"]["ctrl-k j"],
+            "sidebar::SelectNext"
+        );
+        for (action, key) in [
+            ("sidebar::SelectFirst", "ctrl-j"),
+            ("sidebar::SelectLast", "pagedown"),
+        ] {
+            let target = row(cx, action, Some(Source::Default));
+            capture_one(&h, cx, target, key);
+            validate(&h, cx);
+            cx.update(|_, cx| assert_eq!(h.editor.read(cx).error, None, "{key}"));
+            assert_eq!(sidebar_entry(&path)["bindings"][key], action, "{key}");
+        }
     }
 }

@@ -98,6 +98,11 @@ impl Settings {
         self.rest.get(key)
     }
 
+    /// Écrit la clé `key` de la racine (hors `theme`) ; les autres restent.
+    pub fn set_root_value(&mut self, key: &str, value: Value) {
+        self.rest.insert(key.into(), value);
+    }
+
     /// Réglages du terminal. Une valeur invalide garde le défaut et ajoute un avertissement (en
     /// français, nommant la clé) ; le reste du fichier reste valide. Les nombres hors bornes sont
     /// ramenés dans leurs bornes, avec un avertissement (`bounded`, pour toute clé bornée).

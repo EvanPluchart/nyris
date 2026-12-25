@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -30,6 +30,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BUSY_WAIT: Duration = Duration::from_secs(5);
 /// Écritures de la disposition par `term new`, une autre écriture venue entre la lecture et chacune.
 const LAYOUT_TRIES: usize = 3;
+/// `project add` : au-dessus des 15 s que le démon accorde à git.
+const ADD_TIMEOUT: Duration = Duration::from_secs(20);
+/// `project import-orca` : copie et lecture de l'état d'Orca, puis relecture git des dépôts importés.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Parser)]
 #[command(
@@ -60,6 +64,46 @@ enum Command {
         #[command(subcommand)]
         action: TermCommand,
     },
+    /// Gère les projets déclarés au démon
+    Project {
+        #[command(subcommand)]
+        action: ProjectCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+    /// Liste les projets et leurs espaces de travail
+    List {
+        /// Sortie lisible par une machine (JSON)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Déclare le dépôt git CHEMIN (ou le dossier, avec `--folder`) et affiche son identifiant
+    Add {
+        #[arg(value_name = "CHEMIN")]
+        path: PathBuf,
+        /// Simple dossier, sans git
+        #[arg(long)]
+        folder: bool,
+        /// Sortie lisible par une machine (JSON)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Oublie le projet ; ses fichiers restent sur le disque, ses terminaux sont fermés
+    Rm { id: String },
+    /// Importe les projets, groupes et espaces d'Orca
+    ImportOrca {
+        /// Montre ce qui serait importé, sans rien écrire
+        #[arg(long)]
+        dry_run: bool,
+        /// Dossier de données d'Orca (celui du système par défaut)
+        #[arg(long, value_name = "DOSSIER")]
+        from: Option<PathBuf>,
+        /// Sortie lisible par une machine (JSON)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -71,6 +115,9 @@ enum TermCommand {
         /// Hors disposition : visible par `nyris term list` seulement
         #[arg(long)]
         background: bool,
+        /// Dans l'espace de travail ID (dossier de l'espace par défaut), ajouté à sa disposition
+        #[arg(long, value_name = "ID", conflicts_with = "background")]
+        workspace: Option<String>,
         /// Sortie lisible par une machine (JSON)
         #[arg(long)]
         json: bool,
@@ -117,7 +164,7 @@ async fn main() -> ExitCode {
     match run(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("nyris : {}", printable(&e.to_string()));
+            eprintln!("nyris : {}", printable(&in_french(e.as_ref())));
             ExitCode::FAILURE
         }
     }
@@ -131,6 +178,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             action: DaemonCommand::Stop,
         } => stop(&paths).await,
         Command::Term { action } => term(&paths, action).await,
+        Command::Project { action } => project(&paths, action).await,
     }
 }
 
@@ -202,39 +250,55 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
         TermCommand::New {
             dir,
             background,
+            workspace,
             json,
         } => {
-            // Chemin absolu : le démon et le pty-host ne partagent pas le dossier courant de la CLI.
-            let dir = std::path::absolute(match dir {
-                Some(dir) => dir,
-                None => std::env::current_dir()?,
-            })?;
-            if !dir.is_dir() {
-                return Err(format!("dossier introuvable : {}", dir.display()).into());
+            if workspace.is_some() && !conn.supports(nyris_protocol::CAP_LAYOUT_WORKSPACE) {
+                return Err(
+                    "ce démon ne gère pas les espaces de travail (layout.workspace.v1) : \
+                            l'arrêter (nyris daemon stop) pour lancer la version installée"
+                        .into(),
+                );
             }
-            let cwd = dir
-                .to_str()
-                .ok_or("chemin du dossier non UTF-8")?
-                .to_owned();
-            // Lue avant la création : une disposition illisible n'est jamais écrasée.
+            // Dans un espace, sans DOSSIER : `cwd` vide, le démon prend le dossier de l'espace.
+            let dir = match dir {
+                Some(dir) => Some(dir),
+                None if workspace.is_some() => None,
+                None => Some(std::env::current_dir()?),
+            };
+            let cwd = match dir {
+                Some(dir) => existing_dir(dir)?,
+                None => String::new(),
+            };
+            // Disposition principale (sans nom, comme avant), ou celle de l'espace.
+            let name = workspace
+                .as_deref()
+                .map_or_else(String::new, layout::workspace_layout);
+            // Lue avant la création : une disposition illisible n'est jamais écrasée (ni un espace
+            // inconnu doté d'un terminal orphelin).
             let layout = if background {
                 None
             } else {
-                let layout = within(REQUEST_TIMEOUT, conn.layout_get()).await?;
+                let layout = within(REQUEST_TIMEOUT, conn.layout_get_in(&name)).await?;
                 layout::parse(&layout.tree_json)?;
                 Some(layout)
             };
             let create = v1::TerminalCreate {
                 cwd,
                 background,
+                workspace_id: workspace.unwrap_or_default(),
                 ..Default::default()
             };
             let id = within(CREATE_TIMEOUT, conn.terminal_create(create)).await?;
             if let Some(layout) = layout {
-                let conn = &conn;
-                let get = || within(REQUEST_TIMEOUT, conn.layout_get());
+                let (conn, name) = (&conn, name.as_str());
+                let get = || within(REQUEST_TIMEOUT, conn.layout_get_in(name));
                 let set = |tree: String, version| async move {
-                    within(REQUEST_TIMEOUT, conn.layout_set(&tree, Some(version))).await
+                    within(
+                        REQUEST_TIMEOUT,
+                        conn.layout_set_in(name, &tree, Some(version)),
+                    )
+                    .await
                 };
                 if let Err(e) = add_to_layout(&id, layout, get, set).await {
                     // Le terminal existe : son identifiant permet de le retrouver (ou de le tuer).
@@ -265,6 +329,7 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
                             "exit_code": t.exit_code,
                             "background": t.background,
                             "shell_ready": t.shell_ready,
+                            "workspace_id": t.workspace_id,
                         })
                     })
                     .collect();
@@ -311,6 +376,272 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
         TermCommand::Kill { id } => within(REQUEST_TIMEOUT, conn.terminal_kill(&id)).await?,
     }
     Ok(())
+}
+
+/// `dir` rendu absolu (le démon et le pty-host ne partagent pas le dossier courant de la CLI) ; il
+/// doit exister.
+fn existing_dir(dir: PathBuf) -> Result<String, Box<dyn Error>> {
+    let dir = std::path::absolute(dir)?;
+    if !dir.is_dir() {
+        return Err(format!("dossier introuvable : {}", dir.display()).into());
+    }
+    Ok(dir
+        .to_str()
+        .ok_or("chemin du dossier non UTF-8")?
+        .to_owned())
+}
+
+async fn project(paths: &Paths, action: ProjectCommand) -> Result<(), Box<dyn Error>> {
+    let conn = ensure_daemon(paths, ClientKind::Cli).await?;
+    match action {
+        ProjectCommand::List { json } => {
+            let snapshot = within(REQUEST_TIMEOUT, conn.project_list()).await?;
+            if json {
+                println!("{}", snapshot_json(&snapshot));
+            } else {
+                for line in snapshot_lines(&snapshot) {
+                    println!("{line}");
+                }
+            }
+        }
+        ProjectCommand::Add { path, folder, json } => {
+            let path = existing_dir(path)?;
+            let created = within(ADD_TIMEOUT, conn.project_add(&path, folder)).await?;
+            if json {
+                let out =
+                    json!({ "project_id": created.id, "already_known": created.already_known });
+                println!("{out}");
+            } else if created.already_known {
+                println!("{} (déjà déclaré)", printable(&created.id));
+            } else {
+                println!("{}", printable(&created.id));
+            }
+        }
+        ProjectCommand::Rm { id } => {
+            // Ses terminaux sont fermés avant la réponse.
+            within(CREATE_TIMEOUT, conn.project_remove(&id)).await?;
+        }
+        ProjectCommand::ImportOrca {
+            dry_run,
+            from,
+            json,
+        } => {
+            let user_data = match from {
+                Some(from) => std::path::absolute(from)?
+                    .to_str()
+                    .ok_or("chemin du dossier non UTF-8")?
+                    .to_owned(),
+                None => String::new(),
+            };
+            let import = v1::ImportOrca {
+                dry_run,
+                user_data,
+                ..Default::default()
+            };
+            let report = within(IMPORT_TIMEOUT, conn.import_orca(import)).await?;
+            if json {
+                println!("{}", report_json(&report));
+            } else {
+                for line in report_lines(&report) {
+                    println!("{line}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Chemin du projet : son emplacement sur cette machine (le premier à défaut).
+fn project_path(p: &v1::Project) -> &str {
+    p.checkouts
+        .iter()
+        .find(|c| c.host_id == "local")
+        .or(p.checkouts.first())
+        .map_or("", |c| c.path.as_str())
+}
+
+fn workspace_json(w: &v1::Workspace) -> Value {
+    json!({
+        "id": w.id,
+        "path": w.path,
+        "kind": w.kind,
+        "branch": w.branch,
+        "live_terminals": w.live_terminals,
+        "unread": w.unread,
+        "gone": w.gone_at.is_some(),
+    })
+}
+
+/// `project list --json`. Les espaces de groupe (sans projet) sont rangés sous leur groupe.
+fn snapshot_json(s: &v1::ProjectSnapshot) -> Value {
+    let workspaces = |owner: &dyn Fn(&v1::Workspace) -> bool| -> Vec<Value> {
+        s.workspaces
+            .iter()
+            .filter(|w| owner(w))
+            .map(workspace_json)
+            .collect()
+    };
+    let groups: Vec<Value> = s
+        .groups
+        .iter()
+        .map(|g| {
+            json!({
+                "id": g.id,
+                "name": g.name,
+                "parent_group_id": g.parent_group_id,
+                "workspaces": workspaces(&|w| w.project_id.is_empty() && w.group_id == g.id),
+            })
+        })
+        .collect();
+    let projects: Vec<Value> = s
+        .projects
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "kind": p.kind,
+                "path": project_path(p),
+                "group_id": p.group_id,
+                "workspaces": workspaces(&|w| w.project_id == p.id),
+            })
+        })
+        .collect();
+    json!({
+        "groups": groups,
+        "projects": projects,
+        "active_workspace_id": s.active_workspace_id,
+    })
+}
+
+/// `project list` : une ligne par projet (`nom  kind  chemin  id`), puis une par espace
+/// (`  ●|○|✕ nom  branche  id` : terminal vivant, en veille, disparu).
+fn snapshot_lines(s: &v1::ProjectSnapshot) -> Vec<String> {
+    let mut lines = Vec::new();
+    for p in &s.projects {
+        lines.push(printable(&format!(
+            "{}  {}  {}  {}",
+            p.name,
+            p.kind,
+            project_path(p),
+            p.id
+        )));
+        for w in s.workspaces.iter().filter(|w| w.project_id == p.id) {
+            let mark = match (w.gone_at, w.live_terminals) {
+                (Some(_), _) => '✕',
+                (None, 0) => '○',
+                (None, _) => '●',
+            };
+            let name = if w.display_name.is_empty() {
+                Path::new(&w.path)
+                    .file_name()
+                    .map_or(w.path.clone(), |n| n.to_string_lossy().into_owned())
+            } else {
+                w.display_name.clone()
+            };
+            lines.push(printable(&format!(
+                "  {mark} {name}  {}  {}",
+                w.branch, w.id
+            )));
+        }
+    }
+    lines
+}
+
+fn bucket_name(b: v1::OrcaImportBucket) -> &'static str {
+    match b {
+        v1::OrcaImportBucket::New => "new",
+        v1::OrcaImportBucket::Known => "known",
+        v1::OrcaImportBucket::Missing => "missing",
+        v1::OrcaImportBucket::Error => "error",
+        v1::OrcaImportBucket::Unspecified => "",
+    }
+}
+
+fn report_json(r: &v1::OrcaImportReport) -> Value {
+    let items: Vec<Value> = r
+        .items
+        .iter()
+        .map(|i| {
+            json!({
+                "orca_id": i.orca_id,
+                "kind": i.kind,
+                "name": i.name,
+                "path": i.path,
+                "bucket": bucket_name(i.bucket()),
+                "error": i.error,
+            })
+        })
+        .collect();
+    json!({
+        "dry_run": r.dry_run,
+        "profile_id": r.profile_id,
+        "items": items,
+        "warnings": r.warnings,
+    })
+}
+
+/// `project import-orca` : comptes par seau, puis les absents et les erreurs nommés, puis les
+/// avertissements.
+fn report_lines(r: &v1::OrcaImportReport) -> Vec<String> {
+    use v1::OrcaImportBucket::{Error as Failed, Known, Missing, New};
+    let in_bucket = |b| r.items.iter().filter(move |i| i.bucket() == b);
+    let mut lines = vec![format!("Profil Orca : {}", r.profile_id)];
+    let new = if r.dry_run {
+        "À importer"
+    } else {
+        "Importés"
+    };
+    for (label, b) in [
+        (new, New),
+        ("Déjà connus", Known),
+        ("Absents du disque", Missing),
+        ("En erreur", Failed),
+    ] {
+        lines.push(format!("{label} : {}", in_bucket(b).count()));
+    }
+    for i in in_bucket(Missing) {
+        lines.push(format!("absent : {} ({})  {}", i.name, i.kind, i.path));
+    }
+    for i in in_bucket(Failed) {
+        lines.push(format!("erreur : {} ({}) : {}", i.name, i.kind, i.error));
+    }
+    for w in &r.warnings {
+        lines.push(format!("avertissement : {w}"));
+    }
+    if r.dry_run {
+        lines.push("Simulation : rien n'a été écrit.".into());
+    }
+    lines.iter().map(|l| printable(l)).collect()
+}
+
+/// Erreur du démon traduite (codes stables, messages anglais des projets) : le texte français, le
+/// détail du démon et le code. Codes inconnus : telle quelle.
+fn in_french(e: &(dyn Error + 'static)) -> String {
+    let Some(ClientError::Daemon(d)) = e.downcast_ref() else {
+        return e.to_string();
+    };
+    let text = match d.code.as_str() {
+        "invalid_argument" => "argument refusé",
+        "already_known" => "déjà déclaré",
+        "target_not_empty" => "le dossier cible n'est pas vide",
+        "unknown_project" => "projet inconnu",
+        "unknown_workspace" => "espace de travail inconnu",
+        "unknown_group" => "groupe inconnu",
+        "invalid_name" => "nom invalide",
+        "not_gone" => "l'espace existe encore sur le disque",
+        "not_a_git_repository" => "pas un dépôt git (--folder pour un simple dossier)",
+        "git_missing" => "git introuvable",
+        "git_timeout" => "git ne répond pas",
+        "git_failed" => "échec de git",
+        "git_identity_missing" => "identité git manquante (user.name, user.email)",
+        "orca_busy" => "Orca est en train d'écrire son état : réessayer",
+        "orca_unreadable" => "état d'Orca illisible",
+        "orca_not_found" => "aucun dossier de données d'Orca (--from pour l'indiquer)",
+        "db" => "base du démon indisponible (arrêt en cours ?)",
+        _ => return e.to_string(),
+    };
+    format!("{text} : {} ({})", d.message, d.code)
 }
 
 /// Ligne de `term list` : identifiant, état, dossier, séparés par des tabulations.
@@ -528,6 +859,55 @@ mod tests {
             "{line:?}"
         );
         assert_eq!(line.matches('\t').count(), 2);
+    }
+
+    /// Projet puis ses espaces : `●` vivant, `○` en veille, `✕` disparu ; nom de l'espace, ou son
+    /// dossier ; caractères de contrôle échappés ; un espace de groupe n'a pas de ligne.
+    #[test]
+    fn snapshot_lines_mark_workspaces() {
+        let ws = |id: &str, name: &str, live, gone_at| v1::Workspace {
+            id: id.into(),
+            project_id: "p".into(),
+            path: format!("/src/{id}"),
+            display_name: name.into(),
+            branch: "main".into(),
+            live_terminals: live,
+            gone_at,
+            ..Default::default()
+        };
+        let snapshot = v1::ProjectSnapshot {
+            projects: vec![v1::Project {
+                id: "p".into(),
+                name: "nyris\x1b".into(),
+                kind: "git".into(),
+                checkouts: vec![v1::Checkout {
+                    host_id: "local".into(),
+                    path: "/src/w1".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            workspaces: vec![
+                ws("w1", "", 2, None),
+                ws("w2", "essai", 0, None),
+                ws("w3", "", 0, Some(1)),
+                v1::Workspace {
+                    id: "g1".into(),
+                    group_id: "g".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            snapshot_lines(&snapshot),
+            [
+                "nyris\\u{1b}  git  /src/w1  p",
+                "  ● w1  main  w1",
+                "  ○ essai  main  w2",
+                "  ✕ w3  main  w3",
+            ]
+        );
     }
 
     fn run(text: &str, widths: &[u8]) -> v1::StyleRun {

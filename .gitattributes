@@ -1,0 +1,4 @@
+crates/nyris-app/src/sidebar/goldens/*.txt text eol=lf
+crates/nyris-daemon/shell-integration/bash/** text eol=lf
+crates/nyris-daemon/shell-integration/zsh/** text eol=lf
+crates/nyris-daemon/shell-integration/fish/** text eol=lf
