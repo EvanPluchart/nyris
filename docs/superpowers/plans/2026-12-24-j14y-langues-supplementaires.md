@@ -42,6 +42,10 @@ phrases de Nyris diffèrent). Règles de pluriel CLDR (Unicode, licence Unicode)
 - **Normalisation** : NFKD (compatibilité) remplace NFD dans `normalize`, ce qui ramène les largeurs pleines ; `ı` est
   ramené à `i` ; `İ` se décompose déjà en `i` + point retiré.
 
+> **Amendement (pré-vol J14, C18)** : les apps mobiles ne sont pas hors de J14y : l'app mobile d'Orca porte les mêmes
+> onze langues (`mobile/locales/`), et ni la raison (c) ni la raison (d) ne s'applique. T1 et T3 couvrent aussi
+> `nyris-android` et `nyris-ios` ; la ligne « après v1 » des Reports est retirée.
+
 ## Numéros
 
 Aucun numéro pris (réserve de J14y : `Request` 814…815, `Response` 391, champs 620…629, inchangée).
@@ -76,6 +80,10 @@ Toutes celles de J14a, et en plus :
 ---
 
 ### Task 1 : glossaire, procédé, neuf catalogues, `review.md`
+
+> **Amendement (pré-vol J14, C18)** : même procédé et même glossaire pour les catalogues des téléphones :
+> `nyris-android/app/src/main/res/values-<code>/strings.xml`, `nyris-ios` `<code>.lproj` (ou le catalogue de chaînes
+> que le dépôt utilise), chacun avec son `review.md`.
 
 **Files :** Create `locales/glossaire.md`, `locales/{zh-Hans,zh-Hant,ko,ja,es,pt-BR,ru,tr,de}.review.md`,
 `scripts/i18n/{extract.py,check.py}`, `crates/{nyris-app,nyris-ui,nyris-cli}/locales/{zh-Hans,zh-Hant,ko,ja,es,pt-BR,
@@ -149,6 +157,9 @@ tests/text_cjk.rs` (neuf) ; Test : `text_cjk.rs`, `#[cfg(test)]` de `search.rs`,
 
 ### Task 3 : captures par langue, catalogues complets en CI, `features.md`
 
+> **Amendement (pré-vol J14, C18)** : le contrôle « catalogue complet » entre aussi dans la CI de `nyris-android` et
+> de `nyris-ios`.
+
 **Files :** Create `scripts/i18n/screenshots.sh` ; Modify `.github/workflows/ci.yml` (job `catalogs` sur onze langues,
 job `screenshots-i18n` manuel), `docs/ux-pass.md`, `docs/features.md`, `CONTRIBUTING.md` s'il existe (sinon report à
 J14w) ; Test : la suite complète.
@@ -176,7 +187,7 @@ J14w) ; Test : la suite complète.
 |---|---|
 | Toute chaîne neuve dans les onze catalogues (CI bloquante) | J14z, J14w |
 | Section « Traductions » de `CONTRIBUTING.md` (procédé, `review.md`, glossaire) | J14w |
-| Textes des apps Android et iOS dans les neuf langues | après v1 (hors §7) ; noté dans `docs/features.md` sous l. 794 |
+| Textes des apps Android et iOS dans les neuf langues | J14y T1, T3 (Amendement (pré-vol J14, C18) : la ligne « après v1 » est retirée) |
 
 ## Self-review
 

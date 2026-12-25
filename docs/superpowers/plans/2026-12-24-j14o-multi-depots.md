@@ -113,6 +113,13 @@ Toutes celles de J14a, et en plus :
 
 ### Task 1 : contrat `projects.multi.v1`, migration
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14o T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14o' crates/nyris-cli/tests/app_only.txt` vaut 0.
+
 **Files :** Create `proto/nyris/v1/projects_multi.proto`, `crates/nyris-daemon/migrations/0025_projects_multi.sql` ;
 Modify `proto/nyris/v1/{project.proto,daemon.proto}`, `crates/nyris-daemon/src/{server.rs,projects/mod.rs}`,
 `crates/nyris-cli/src/output.rs` ; Test : tests de `nyris-protocol`, `#[cfg(test)]`.
@@ -287,6 +294,13 @@ dialogue de nouvel espace ; Test : `#[cfg(test)]`, dépôts temporaires.
 
 ### Task 8 : variables et secrets de projet
 
+> **Amendement (pré-vol J14, C4)** : `ProjectEnvSet` (736), pour une valeur de secret, porte une valeur de secret : il
+> suit les règles de `VaultSet` — garde du bras `vault::require_local_app(conn)` (connexion locale, genre effectif
+> `Desktop` de J8a T4, geste humain local ; sinon `vault_app_only`), message ajouté à `skip_debug` dans
+> `crates/nyris-protocol/build.rs` avec un `Debug` écrit à la main qui imprime `<secret>`, tampon `zeroize`. Ni le
+> téléphone ni la CLI n'envoient de valeur (la CLI ouvre `VaultPrompt`). Tests : `<requête>_value_app_only`,
+> `<requête>_debug_redacted`.
+
 **Files :** Create `crates/nyris-daemon/src/projects/env.rs` ; Modify les réglages du projet dans l'app, le lancement
 des scripts de setup (J3c) et des terminaux de l'espace ; Test : `#[cfg(test)]`.
 
@@ -341,6 +355,9 @@ des scripts de setup (J3c) et des terminaux de l'espace ; Test : `#[cfg(test)]`.
 
 Reports annotés (spec §8.2 J3) : sources de worktrees, visibilité, éditeur des statuts, emoji, détecteurs de setup,
 `worktree.include`, variables et secrets → « J14o ».
+
+> **Amendement (pré-vol J14, C17)** : ligne 220 : le second fusionné de J14n et J14o la passe à `[x]` avec les deux
+> notes (piles natives : J14n ; revues multi-dépôts : J14o).
 
 ## Reports et règles pour les plans suivants
 

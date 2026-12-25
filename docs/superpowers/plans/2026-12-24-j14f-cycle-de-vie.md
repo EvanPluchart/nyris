@@ -122,6 +122,13 @@ Toutes celles de J14a, et en plus :
 
 ### Task 1 : contrat, capacité `lifecycle.v1`
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14f T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14f' crates/nyris-cli/tests/app_only.txt` vaut 0.
+
 **Files :** Modify `proto/nyris/v1/{daemon.proto,cli.proto,files.proto}` (fichier de `FileRef` relevé au Step 0),
 `crates/nyris-daemon/src/server.rs`, `crates/nyris-cli/src/output.rs` ; Create `crates/nyris-daemon/src/lifecycle/
 mod.rs` ; Test : tests de `nyris-protocol`.
@@ -269,6 +276,10 @@ Test : `#[cfg(test)]` de `open_route.rs`, `TestAppContext`, `tests/lifecycle.rs`
 - [ ] **Step 5 :** commit « cycle de vie : dossiers et fichiers ouverts depuis l'OS ».
 
 ### Task 5 : liens `nyris://` (analyse pure, routage)
+
+> **Amendement (pré-vol J14, C17)** : cette tâche porte la ligne 609 de `docs/features.md` (liens de brouillon) :
+> `DeepLink::Prompt` gagne `agent`, `model` et `pr` facultatifs, qui préremplissent le brouillon seulement (jamais
+> envoyé ; valeur inconnue ignorée, avec une note dans le brouillon). Test `prompt_link_prefills_agent_model_pr`.
 
 **Files :** Create `crates/nyris-runtime/src/deep_link.rs` ; Modify `crates/nyris-app/src/lifecycle/open_route.rs`,
 `crates/nyris-daemon/src/lifecycle/open.rs` ; Test : `#[cfg(test)]` de `deep_link.rs`, `tests/lifecycle.rs`.
@@ -485,6 +496,9 @@ d'Orca : liste des apps, plan de désinstallation) ; Test : `tests/lifecycle.rs`
 | 819 | Liens `nyris://`, redirection d'un lancement de la CLI | T3, T5 | `[x]` |
 
 « À propos » (J4 §8) n'a pas de ligne propre : la case de J4 qui le renvoie est annotée « J14f T9 ».
+
+> **Amendement (pré-vol J14, C17)** : ligne 609 « Prompt links » ajoutée à ce tableau : T5, `[x]` « `nyris://prompt` :
+> texte, projet, espace, agent, modèle, PR ; jamais envoyé (J14f) ».
 
 ## Reports et règles pour les plans suivants
 

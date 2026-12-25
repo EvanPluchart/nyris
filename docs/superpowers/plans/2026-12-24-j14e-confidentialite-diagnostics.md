@@ -133,6 +133,13 @@ Toutes celles de J14a, et en plus :
 
 ### Task 1 : contrat `diagnostics.proto`, capacité `diagnostics.v1`, migration `0021_crash_reports.sql`
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14e T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14e' crates/nyris-cli/tests/app_only.txt` vaut 0.
+
 **Files :** Create `proto/nyris/v1/diagnostics.proto`, `crates/nyris-daemon/migrations/0021_crash_reports.sql` (dossier
 relevé au Step 0) ; Modify `proto/nyris/v1/{daemon.proto}`, `crates/nyris-protocol/build.rs` (si la liste des fichiers
 y est écrite), `crates/nyris-daemon/src/{server.rs,db.rs}`, `crates/nyris-cli/src/output.rs` ; Test : tests de
@@ -303,6 +310,11 @@ Test : `#[cfg(test)]` de chaque fichier créé, `TestAppContext` du bandeau.
 
 ### Task 4 : mode sans échec
 
+> **Amendement (pré-vol J14, C15)** : le chemin du marqueur vit dans `nyris-runtime` (`Paths::launch_marker()`) ;
+> `safe_mode::reset` l'utilise, et cette tâche ajoute à l'étape 8 de `crates/nyris-daemon/src/update/rollback.rs`
+> (J14b T6) `remove_file(paths.launch_marker())` (`NotFound` ignoré). Le démon précédent ne peut pas appeler
+> `nyris-app`.
+
 **Files :** Create `crates/nyris-app/src/diagnostics/safe_mode.rs` ; Modify `crates/nyris-app/src/main.rs`, les
 chargeurs relevés au Step 0 (thème de J14c, plugins de J8e et J12g, restauration des fenêtres de J4, image de fond de
 J14c) ; Test : `#[cfg(test)]` de `safe_mode.rs`, `TestAppContext`.
@@ -373,6 +385,10 @@ cours), `crates/nyris-daemon/src/{main.rs,server.rs}` ; Test : `#[cfg(test)]` de
 - [ ] **Step 5 :** commit « diagnostics : garde des gels de l'app et du démon ».
 
 ### Task 6 : journaux, paquet de diagnostic
+
+> **Amendement (pré-vol J14, C13)** : T6 n'attend pas J14c. Si `zip` n'est pas au `[workspace.dependencies]`, cette
+> tâche l'ajoute (`default-features = false`, feature deflate par `flate2` ; `ZipWriter` n'exige rien de plus) ; le
+> second fusionné de J14c et J14e garde une ligne, la version la plus haute et l'union des features.
 
 **Files :** Create `crates/nyris-runtime/src/log_files.rs`, `crates/nyris-daemon/src/diagnostics/bundle.rs`,
 `crates/nyris-cli/src/diagnostics.rs` ; Modify `crates/nyris-daemon/src/logging.rs`, `crates/nyris-app/src/{main.rs,

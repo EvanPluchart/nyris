@@ -132,12 +132,13 @@ contrat prévu (J14g, J14h, J14w, J14y) gardent une petite réserve ; J14a garde
 | J14r | 772…783 | 369…374 | 145…146 | — | — | — | 570…579 |
 | J14s | 784…791 | 375…378 | 147…149 | 41 | — | — | 580…589 |
 | J14t | 792…797 | 379…381 | 150…151 | — | — | — | 590…599 |
-| J14u, J14v | aucun | aucun | aucun | aucun | aucun | aucune | aucun |
+| J14u | aucun | aucun | aucun | aucun | aucun | aucune | aucun |
+| J14v (queue libre, Amendement (pré-vol J14, C8)) | 832…833 | aucun | aucun | aucun | aucun | `0028_live_activities.sql` | 640 |
 | J14w | 798…799 (réserve) | 382 (réserve) | — | — | — | — | 600…609 |
 | J14x | 800…813 | 383…390 | 152…154 | — | — | — | 610…619 |
 | J14y | 814…815 (réserve) | 391 (réserve) | — | — | — | — | 620…629 |
 | J14z | 816…831 | 392…399 | 155…156 | — | — | `0027_mcp_oauth.sql` | 630…639 |
-| **Libre après J14** | **832** | **400** | **157** | **42** | **40 / 29** | **`0028`** | **640** |
+| **Libre après J14** (Amendement (pré-vol J14, C8)) | **834** | **400** | **157** | **42** | **40 / 29** | **`0029`** | **641** |
 
 `Error` (champs) : aucun plan de J14 n'en ajoute ; libre après J14 : 11.
 
@@ -224,6 +225,35 @@ La tâche 1 de chaque plan ajoute une ligne par variante neuve au test `sensitiv
   - `settings_window/mod.rs` et `settings_registry.rs` (J14c) ;
   - `status_bar.rs`, les `members` du `Cargo.toml` racine, `.github/workflows/{ci.yml,release.yml}` ;
   - `THIRD_PARTY_NOTICES.md` (régénéré, T11), `docs/features.md`.
+
+> **Amendement (pré-vol J14, C8)** : la table suit les plans. Ligne **J14v** : `Request` 832…833
+> (`live_activity_register`, `apns_relay`), champ 640 (`NotifyRegister.apns`), migration `0028_live_activities.sql`,
+> prises dans la queue libre. Ligne **« Libre après J14 »** : `Request` **834**, `Response` 400, `Event` 157,
+> `AppCommand` 42, `ProjectSettings` / `…Set` 40 / 29, migration **`0029`**, champs **641**. La réserve `0023` de J14j
+> est prise par `0023_wsl_hosts.sql`. Capacités : `notify.apns.v1` (J14v) s'ajoute. Codes : ceux de J14q à J14z sont
+> ceux de la section « Numéros » de chaque plan ; `oauth_timeout` et `oauth_state_mismatch` appartiennent à J14n, J14r
+> les reprend sans ligne de plus dans `exit_for`. Cette ligne fait foi sur les deux tableaux ci-dessus.
+>
+> **Amendement (pré-vol J14, C1)** : toute variante de `Request` ajoutée par un plan de J14 entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le commit qui l'ajoute (test `cli_covers_requests` de J13h T8) : `VERB_OF`
+> si le verbe existe, sinon `APP_ONLY` avec la raison « verbe : J14x T<n> » recopiée dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne ; la dernière tâche de chaque
+> plan vérifie qu'aucune raison « verbe : J14x » ne reste.
+>
+> **Amendement (pré-vol J14, C2)** : une seule table de portées : `sensitive_requests_classified`. Un test
+> `j14x_requests_classified` d'un plan n'est que le filtre `cargo test` de ses lignes ; chaque tâche qui ajoute une
+> variante lance aussi `every_request_has_explicit_scope`.
+>
+> **Amendement (pré-vol J14, C19)** : la tâche qui ajoute une clé de `settings.json` ou de `daemon_settings` l'ajoute
+> à `known_keys()` ou à `DAEMON_SETTING_KEYS` et lui donne une entrée (`registry.rs` ou `DAEMON_ENTRIES` de J14c :
+> page, mots-clés français et anglais) dans le même commit ; une clé qu'une organisation doit pouvoir verrouiller
+> (sécurité, réseau, accès distant) entre aussi dans `docs/policy-schema.json` une fois J14p fusionné.
+>
+> **Amendement (pré-vol J14, C21)** : la règle « le second fusionné garde les lignes des deux » couvre aussi
+> `crates/nyris-cli/src/coverage.rs`, `crates/nyris-cli/tests/app_only.txt`, la table `sensitive_requests_classified`,
+> `known_keys()`, `DAEMON_SETTING_KEYS` et `registry.rs`, `docs/policy-schema.json`, `[workspace.dependencies]`,
+> `docs/ux-pass.md` et la liste `skip_debug` de `build.rs`. `THIRD_PARTY_NOTICES.md` est régénéré par l'outil de T11
+> après la fusion, jamais fusionné à la main.
 
 ## Amendements aux plans amont (portés par J14a)
 
@@ -328,6 +358,12 @@ pas d'écran).
 ---
 
 ### Task 1 : contrat de publication dans `nyris-runtime` (seule)
+
+> **Amendement (pré-vol J14, C9)** : usage de signature `mobile-version` ajouté à `manifest`, `freshness`, `sums`,
+> `rotation` (code écrit par J14u T1 dans `nyris-runtime`). Il n'est signé que par l'environnement protégé de ce dépôt
+> : flux `.github/workflows/mobile-version.yml` (environnement `release-stable`, validation manuelle,
+> `workflow_dispatch` avec `platform` et `tag`) posé par J14u T1, qui publie `mobile/<platform>.json` et sa signature
+> sur les Pages du projet (T8). Aucune clé Stable dans un dépôt d'app.
 
 **Files :**
 - Create `crates/nyris-runtime/src/release/{mod.rs,version.rs,keys.rs,verify.rs}` ;
@@ -990,6 +1026,10 @@ pas d'écran).
 - [ ] **Step 4 :** commit « Homebrew : tap nyris et nyris@rc ».
 
 ### Task 11 : notices et licences vérifiées par la CI ; `openh264` de Cisco téléchargé (Linux et Windows)
+
+> **Amendement (pré-vol J14, C23)** : la décompression `.bz2` d'OpenH264 sous Windows n'est pas une décision du
+> propriétaire : le coordinateur tranche au Step 0, dans cet ordre : `tar.exe` (libarchive) sur le `.bz2` brut s'il
+> l'extrait ; sinon un décodeur `bzip2` déjà au `Cargo.lock` ; sinon arrêt et rapport.
 
 **Files :**
 - Create `packaging/notices/manual.md` (sections écrites à la main, reprises du `THIRD_PARTY_NOTICES.md` actuel),

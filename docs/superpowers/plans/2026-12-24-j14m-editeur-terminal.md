@@ -197,6 +197,16 @@ Test : `#[cfg(test)]`, goldens.
 
 ### Task 5 : remplacer dans tous les fichiers
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14m T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14m' crates/nyris-cli/tests/app_only.txt` vaut 0.
+>
+> **Amendement (pré-vol J14, C2)** : 710 et 711 ont leurs lignes dans `sensitive_requests_classified` ; Step 4 lance
+> aussi `every_request_has_explicit_scope`.
+
 **Files :** Create `crates/nyris-daemon/src/files/replace.rs`, `crates/nyris-app/src/search/replace.rs` ; Modify
 `proto/nyris/v1/files.proto` (section `// J14m`), `crates/nyris-daemon/src/server.rs`, la vue Rechercher (J9c),
 `crates/nyris-cli/src/output.rs` ; Test : `#[cfg(test)]`, `tests/files.rs`.
@@ -227,6 +237,16 @@ Test : `#[cfg(test)]`, goldens.
 - [ ] **Step 5 :** commit « recherche : remplacer dans tous les fichiers ».
 
 ### Task 6 : sélection multiple et `.editorconfig`
+
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14m T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14m' crates/nyris-cli/tests/app_only.txt` vaut 0.
+>
+> **Amendement (pré-vol J14, C2)** : 712 (`files_batch`) a sa ligne dans `sensitive_requests_classified` ; Step 4
+> lance aussi `every_request_has_explicit_scope`.
 
 **Files :** Create `crates/nyris-daemon/src/files/batch.rs` ; Modify `crates/nyris-daemon/src/files/editorconfig.rs`
 (J9b), l'enregistrement de J9b, l'arbre de J9c, `proto/nyris/v1/files.proto` ; Test : `#[cfg(test)]`,

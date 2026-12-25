@@ -114,6 +114,19 @@ Toutes celles de J14a, et en plus :
 
 ### Task 1 : contrat `power.v1`
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14t T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14t' crates/nyris-cli/tests/app_only.txt` vaut 0.
+>
+> **Amendement (pré-vol J14, C2)** : les lignes de portée vont dans la table unique `sensitive_requests_classified`
+> (J11a1, règle de J14a) ; le nom `j14x_requests_classified` du plan n'est que le filtre `cargo test` de ces lignes.
+>
+> **Amendement (pré-vol J14, C14)** : règle symétrique écrite aussi dans J14p : le second fusionné branche les clés
+> sur `policy::load()`.
+
 **Files :** Modify `proto/nyris/v1/{agent.proto,daemon.proto}`, `crates/nyris-daemon/src/server.rs`,
 `crates/nyris-cli/src/output.rs` ; Test : tests de `nyris-protocol`.
 

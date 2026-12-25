@@ -219,6 +219,9 @@ plugins.md,confidentialite.md}` ; Test : liens vérifiés (T2 : `check_links.py`
 
 ### Task 6 : relecture de `docs/features.md` et notes de la 1.0
 
+> **Amendement (pré-vol J14, C17)** : les notes du §8.3 des lignes 800 et 801 (et 694 si J14v ne l'a pas fait) sont
+> écrites ici avant `features_all_resolved`.
+
 **Files :** Create `scripts/check-features.py`, `scripts/tests/test_check_features.py`,
 `docs/site/content/{fr,en}/notes/1.0.0.md`, `docs/release/notes-1.0.0.md` ; Modify `docs/features.md`,
 `.github/workflows/ci.yml` (job `features`) ; Test : `test_check_features.py`, job `features`.

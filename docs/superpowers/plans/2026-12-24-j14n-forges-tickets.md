@@ -131,6 +131,23 @@ Toutes celles de J14a, et en plus :
 
 ### Task 1 : contrat `forges.extra.v1`, trait `Forge`, migration
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14n T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14n' crates/nyris-cli/tests/app_only.txt` vaut 0.
+>
+> **Amendement (pré-vol J14, C4)** : `ForgeConnect` (714), s'il porte un jeton, porte une valeur de secret : il suit
+> les règles de `VaultSet` — garde du bras `vault::require_local_app(conn)` (connexion locale, genre effectif
+> `Desktop` de J8a T4, geste humain local ; sinon `vault_app_only`), message ajouté à `skip_debug` dans
+> `crates/nyris-protocol/build.rs` avec un `Debug` écrit à la main qui imprime `<secret>`, tampon `zeroize`. Ni le
+> téléphone ni la CLI n'envoient de valeur (la CLI ouvre `VaultPrompt`). Tests : `<requête>_value_app_only`,
+> `<requête>_debug_redacted`.
+>
+> **Amendement (pré-vol J14, C8)** : `oauth_timeout` et `oauth_state_mismatch` appartiennent à J14n ; J14r les
+> reprend.
+
 **Files :** Create `proto/nyris/v1/forge_extra.proto`, `crates/nyris-daemon/migrations/0024_forges.sql`,
 `crates/nyris-daemon/src/forge/{trait.rs,accounts.rs}` ; Modify `proto/nyris/v1/{forge.proto,daemon.proto,
 project.proto,git.proto}`, `crates/nyris-daemon/src/forge/{mod.rs,github.rs,gitlab.rs,detect.rs}`,
@@ -412,6 +429,9 @@ lignes), la vue de conflits de J5a ; Test : `#[cfg(test)]`, dépôts temporaires
 
 Reports annotés : J5d « plusieurs comptes par hôte → J14 » → « J14n T5 » ; J6e « export de l'attribution » → « J14n
 T9 » ; J9 « rebase interactif, indexation par ligne » → « J14n T9 ».
+
+> **Amendement (pré-vol J14, C17)** : ligne 220 : le second fusionné de J14n et J14o la passe à `[x]` avec les deux
+> notes (piles natives : J14n ; revues multi-dépôts : J14o).
 
 ## Reports et règles pour les plans suivants
 

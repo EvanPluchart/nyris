@@ -506,6 +506,15 @@ mot de la spec :
 
 ### Task 6 : santé — fenêtre de 15 min, lancements comptés, retour exécuté par le démon précédent, restauration et réconciliation
 
+> **Amendement (pré-vol J14, C7)** : `Lost.vault_orphans` est rempli par J14i T7 et `Lost.mcp_tokens` par J14z T13
+> (amendements posés dans ces plans). Avec les profils nommés (J14p), l'étape 6 restaure la copie de **chaque** profil
+> dont la copie est dans la fenêtre, verrou de journal de ce profil pris avant le `rename` (extension écrite par J14p
+> T2) ; avant J14p, le seul profil par défaut.
+>
+> **Amendement (pré-vol J14, C15)** : l'étape 8 supprime aussi le marqueur de lancement du mode sans échec
+> (`remove_file(paths.launch_marker())`, `NotFound` ignoré) ; ligne ajoutée par J14e T4. Le retour ne dépend jamais de
+> `nyris-app`.
+
 **Files :**
 - Create `crates/nyris-daemon/src/update/{health.rs,sentinel.rs,rollback.rs,after_restore.rs}` ;
 - Modify `crates/nyris-daemon/src/{main.rs,server.rs}` ;
@@ -587,6 +596,14 @@ mot de la spec :
 - [ ] **Step 5 :** commit « mises à jour : santé, sentinelle, retour par le démon précédent ».
 
 ### Task 7 : copie avant migration dans l'exécuteur de migrations ; règle de retenue du pty-host
+
+> **Amendement (pré-vol J14, C6)** : les schémas se comparent par ensemble, jamais par maximum. `db::open` calcule
+> `unknown = applied − MIGRATIONS` : non vide → la base n'est pas ouverte (journal « base plus récente que cette
+> version », sortie 1, `update_schema_newer` au client), sauf si le binaire est compilé avec `READS_NEWER_SCHEMA =
+> true`, la constante que J14a T9 écrit en `reads_newer_schema`. `nyris.db.json` gagne les listes `applied` et
+> `pending` (`schema_from`/`schema_to` restent, pour l'affichage). `db_schema` du manifeste est informatif : aucun
+> code ne le compare. Tests ajoutés : `unknown_migration_refuses_open`, `out_of_order_pending_snapshotted` (base qui a
+> 0022 sans 0019 → copie faite, 0019 appliquée).
 
 **Files :** Modify `crates/nyris-daemon/src/db.rs`, `crates/nyris-daemon/src/update/{mod.rs,rollback.rs}` ; Test :
 `#[cfg(test)]` de `db.rs`, `crates/nyris-daemon/tests/update.rs`.

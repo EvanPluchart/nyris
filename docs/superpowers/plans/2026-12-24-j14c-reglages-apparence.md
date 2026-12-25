@@ -108,6 +108,13 @@ Toutes celles de J14a, et en plus :
 
 ### Task 1 : registre des réglages (app et `SettingsRegistry` du démon), test de couverture des clés (seule)
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14c T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14c' crates/nyris-cli/tests/app_only.txt` vaut 0.
+
 **Files :**
 - Create `crates/nyris-app/src/settings_window/registry.rs`, `crates/nyris-daemon/src/settings_registry.rs` ;
 - Modify `proto/nyris/v1/daemon.proto`, `proto/nyris/v1/cli.proto`, `proto/nyris/v1/terminal.proto` (`ShellKind`,
@@ -416,6 +423,10 @@ Modify `crates/nyris-app/src/settings_window/{mod.rs,registry.rs}`, `crates/nyri
 - [ ] **Step 5 :** commit « apparence : exporter un thème en plugin, proposer au catalogue ».
 
 ### Task 8 : thèmes VS Code d'OpenVSX (`zip`, JSONC, conversion)
+
+> **Amendement (pré-vol J14, C13)** : `zip` entre au `[workspace.dependencies]` (`default-features = false`, la
+> feature deflate par `flate2`, lecture et écriture). Si J14e l'a déjà ajouté, garder une seule ligne : la version la
+> plus haute, l'union des features ; notices régénérées.
 
 **Files :**
 - Create `crates/nyris-daemon/src/openvsx/{mod.rs,vsix.rs,jsonc.rs,convert.rs,scopes.rs}`,

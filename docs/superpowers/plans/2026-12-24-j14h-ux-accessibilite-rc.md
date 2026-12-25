@@ -265,6 +265,10 @@ fedora.sh,clipboard.sh}`, `crates/nyris-app/examples/clipboard_probe.rs` ; Modif
 
 ### Task 8 : banc de la recherche des sessions (J7f)
 
+> **Amendement (pré-vol J14, C17)** : la ligne 392 ne reste jamais ouverte. Sous 3 s : T9 la passe à `[x]` « recherche
+> plein texte sans index : médiane <m> s sur 1 Gio ». À 3 s ou plus : le coordinateur écrit la tâche d'index dans J14l
+> avant que J14l parte (amendement de plan, pas décision du propriétaire), et J14l coche la ligne.
+
 **Files :** Modify `docs/ux-pass.md` (section « Recherche des sessions »), `docs/features.md` (seulement au-delà de
 3 s) ; Test : `benches/chat_search.rs` (J7f), lancé tel quel.
 

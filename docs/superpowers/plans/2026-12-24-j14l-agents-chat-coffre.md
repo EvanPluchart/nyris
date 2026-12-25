@@ -116,6 +116,13 @@ Toutes celles de J14a, et en plus :
 
 ### Task 1 : contrat
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14l T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14l' crates/nyris-cli/tests/app_only.txt` vaut 0.
+
 **Files :** Modify `proto/nyris/v1/agents.proto` (section `// J14l`), `proto/nyris/v1/vault.proto` (section `// J14l`),
 `proto/nyris/v1/chat.proto` (champs 510, 511), `crates/nyris-daemon/src/server.rs`, `crates/nyris-cli/src/output.rs` ;
 Test : tests de `nyris-protocol`.
@@ -148,6 +155,9 @@ Test : tests de `nyris-protocol`.
 - [ ] **Step 5 :** commit « agents : contrat des variables, cartes de secret et CLI d'agents ».
 
 ### Task 2 : variables par agent et par chat
+
+> **Amendement (pré-vol J14, C3)** : `env::resolve` résout chaque `vault:<nom>` par `refs::resolve` de J14i : un nom
+> interne répond `vault_not_found`. Test : `env_internal_vault_refused`.
 
 **Files :** Create `crates/nyris-daemon/src/agents/env.rs` ; Modify le lancement des agents (J6a `launch_argv`, J7a
 création d'un chat), la page Agents et le panneau du chat dans l'app ; Test : `#[cfg(test)]` de `env.rs`.
@@ -205,6 +215,16 @@ création d'un chat), la page Agents et le panneau du chat dans l'app ; Test : `
 - [ ] **Step 5 :** commit « agents : clés DeepSeek et MiniMax au coffre ».
 
 ### Task 4 : cartes de secret
+
+> **Amendement (pré-vol J14, C4)** : `SecretAnswer` (705), branche `value`, porte une valeur de secret : il suit les
+> règles de `VaultSet` — garde du bras `vault::require_local_app(conn)` (connexion locale, genre effectif `Desktop` de
+> J8a T4, geste humain local ; sinon `vault_app_only`), message ajouté à `skip_debug` dans
+> `crates/nyris-protocol/build.rs` avec un `Debug` écrit à la main qui imprime `<secret>`, tampon `zeroize`. Ni le
+> téléphone ni la CLI n'envoient de valeur (la CLI ouvre `VaultPrompt`). Tests : `<requête>_value_app_only`,
+> `<requête>_debug_redacted`.
+>
+> **Amendement (pré-vol J14, C4)** : les branches `op_ref` et `refuse` gardent `SCOPE_HUMAN_GESTURE` (un téléphone
+> peut y répondre) ; le téléphone montre « Saisissez la valeur sur l'ordinateur » pour la branche `value`.
 
 **Files :** Create `crates/nyris-daemon/src/secrets/request.rs`, `crates/nyris-cli/src/secret.rs`,
 `crates/nyris-app/src/chat/secret_card.rs` ; Modify `crates/nyris-cli/src/main.rs` ; Test : `#[cfg(test)]`,

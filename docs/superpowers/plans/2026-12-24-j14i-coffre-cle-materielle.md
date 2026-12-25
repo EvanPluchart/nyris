@@ -152,6 +152,17 @@ Et en plus :
 
 ### Task 1 : contrat `vault.proto`, capacité `vault.v1`, migration `0022_vault.sql`
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14i T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14i' crates/nyris-cli/tests/app_only.txt` vaut 0.
+>
+> **Amendement (pré-vol J14, C4)** : la liste `skip_debug` de `build.rs` est partagée : J14l (705), J14n (714), J14o
+> (736) et J14p (750) y ajoutent leurs messages porteurs de valeur, et réutilisent la garde de `VaultSet`, exposée ici
+> sous le nom `vault::require_local_app(conn)`.
+
 **Files :** Create `proto/nyris/v1/vault.proto`, `crates/nyris-daemon/migrations/0022_vault.sql` (dossier relevé au
 Step 0), `crates/nyris-daemon/src/vault/mod.rs` ; Modify `proto/nyris/v1/{daemon.proto,cli.proto,link.proto}`,
 `crates/nyris-protocol/build.rs` (`skip_debug` de `VaultSet`), `crates/nyris-protocol/src/lib.rs` (`Debug` écrit à la
@@ -223,6 +234,13 @@ main), `crates/nyris-daemon/src/{server.rs,db.rs}`, `crates/nyris-cli/src/output
 
 ### Task 2 : coffre par `keyring` (trois OS), état `unavailable`
 
+> **Amendement (pré-vol J14, C3)** : la convention gagne `connecteur/` (J14r), `voix/` (J14s) et `notify/apns/`
+> (J14v). `vault::names::is_internal(name)` est vrai pour les préfixes `nyris.`, `forge/`, `proxy/`, `navigateur/`,
+> `connecteur/`, `voix/`, `notify/` et pour toute ligne dont `owner` vaut `"nyris"` (valeur posée par chaque écriture
+> interne du démon). `VaultSet` sous un nom interne n'est admis qu'en réponse à un `AppVaultPrompt` en attente, ouvert
+> par le démon pour ce nom exact (10 min) ; sinon `vault_name_invalid`. `agent/`, `chat/` et `projet/` restent des
+> noms de l'utilisateur. Test : `vault_set_internal_needs_prompt`.
+
 **Files :** Create `crates/nyris-daemon/src/vault/store.rs` ; Modify `crates/nyris-daemon/{Cargo.toml,src/vault/
 mod.rs,src/server.rs,src/main.rs}`, `Cargo.toml` racine (`keyring` au `[workspace.dependencies]`),
 `crates/nyris-daemon/src/diagnostics/mod.rs` (J14e, si fusionné : `known_values`), `crates/nyris-daemon/src/outbound/
@@ -285,6 +303,11 @@ filter.rs` (J13a : valeurs du cache) ; Test : `#[cfg(test)]` de `store.rs` et `m
 - [ ] **Step 5 :** commit « coffre : magasin keyring injecté, cache, état unavailable ».
 
 ### Task 3 : références `vault:` dans les sources de J8, J10, J11, J13 ; environnement du seul enfant ; `curl` par stdin
+
+> **Amendement (pré-vol J14, C3)** : `refs::resolve` est la seule porte des résolutions venues d'une configuration
+> (sources de tickets de J10e, définitions et `check` de J8d, variables de J11 et J13f, puis J14k T11, J14l T2, J14p
+> T8) : un nom interne (`vault::names::is_internal`) répond `vault_not_found`, exactement comme un nom absent. Test :
+> `internal_name_never_resolves` (chaque préfixe, `owner = "nyris"`, chaque site).
 
 **Files :** Create `crates/nyris-daemon/src/vault/{refs.rs,curl_stdin.rs}` ; Modify `crates/nyris-daemon/src/net/
 curl.rs` (J12h), `crates/nyris-daemon/src/trackers/` (J10e), `crates/nyris-daemon/src/mcp/check.rs` (J8d), les sites de
@@ -468,6 +491,10 @@ J11 et de J13f relevés au Step 0, `crates/nyris-runtime/src/mcp.rs` (référenc
 - [ ] **Step 5 :** commit « clé de machine : CNG P-256 (TPM ou logiciel), Hello selon l'algorithme ».
 
 ### Task 7 : migration des clés en fichiers, avis, délégations signées par la clé matérielle
+
+> **Amendement (pré-vol J14, C7)** : cette tâche remplit `Lost.vault_orphans` d'`after_restore::diff` (J14b T6) : noms
+> présents dans `vault_entries` de la base vivante et absents de la copie ; l'élément du trousseau reste, la page
+> Secrets les liste sous « Secrets sans ligne après le retour », supprimables. Test : `rollback_lists_vault_orphans`.
 
 **Files :** Create `crates/nyris-daemon/src/vault/migrate.rs` ; Modify `crates/nyris-daemon/src/link/keys.rs`
 (J11a1), les sites qui construisent le `Signer` des tunnels (J11a2, J11f), `crates/nyris-daemon/src/server.rs`

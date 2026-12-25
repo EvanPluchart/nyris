@@ -134,6 +134,19 @@ Toutes celles de J14a, et en plus :
 
 ### Task 1 : contrats `browser.import.v1` et `shares.v1`, migration `0026_shares.sql`
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14q T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14q' crates/nyris-cli/tests/app_only.txt` vaut 0.
+>
+> **Amendement (pré-vol J14, C3)** : les entrées internes (préfixes `nyris.`, `forge/`, `proxy/`, `navigateur/`,
+> `connecteur/`, `voix/`, `notify/`, ou `owner = "nyris"`) ne sont jamais résolues par une référence `vault:<nom>` :
+> `refs::resolve` de J14i répond `vault_not_found` comme pour un nom absent ; le code interne les lit par
+> `Vault::read` avec un nom littéral ; leur saisie passe par `VaultPrompt` (un `VaultSet` sous un nom interne n'est
+> admis qu'en réponse à une invite ouverte par le démon pour ce nom).
+
 **Files :** Create `crates/nyris-daemon/migrations/0026_shares.sql` (dossier relevé au Step 0) ; Modify
 `proto/nyris/v1/{browser.proto,files.proto,computer.proto,daemon.proto}`, la source d'installation de skill de J8c
 (fichier relevé au Step 0), `crates/nyris-daemon/src/{server.rs,db.rs}`, `crates/nyris-cli/src/output.rs` ; Test :
@@ -597,6 +610,10 @@ T11), `crates/nyris-cli/guides/nyris-cli/{browser.md,skills.md}` ; Test : les te
 | 718 « Share browser page as artifact » `[cloud]` | T7 | `[x]` (« instantané HTML en gist secret ») |
 | 720, 727 computer use (partie Wayland) | T9 | `[x]` |
 | 760 artefacts publics (partie artefacts) | T7 | partie notée ; le partage d'un bot : J14r |
+
+> **Amendement (pré-vol J14, C17)** : ligne 730 (Windows : binaire de hooks, lanceur de la CLI, notifications,
+> registre, DPAPI/ACL) : J14q, dernier de J14a T5, J14i T8 (ACL), J14j T3 et J14q T3, la passe à `[x]` avec les quatre
+> notes.
 
 ## Reports et règles pour les plans suivants
 

@@ -74,6 +74,11 @@ Aucun code GPL ni LGPL n'est lu ni lié.
   (curl de Windows), si `--cacert` n'accepte pas le paquet fusionné, la page dit d'ajouter l'autorité au magasin de
   Windows. C'est un **écart à trancher par le propriétaire**.
 
+> **Amendement (pré-vol J14, C14)** : J14p ∥ J14t, règle symétrique : si J14p fusionne second, il ajoute les clés
+> verrouillables de J14t (noms de J14t T1 : activité de fond, capot fermé, réduire dans la barre des menus, sons,
+> compagnon) à `Policy` et à `docs/policy-schema.json`, fait répondre `PowerOp` par `policy_locked`, lit les chemins
+> de J14t par `profiles::home_for` et retire `#[ignore]` de `power_setting_locked`.
+
 ## Numéros (bloc de J14p dans la table de J14a)
 
 | Message | Numéros pris | Réserve |
@@ -142,6 +147,13 @@ Toutes celles de J14a, et en plus :
 
 ### Task 1 : contrats `profiles.v1` et `policy.v1`
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14p T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14p' crates/nyris-cli/tests/app_only.txt` vaut 0.
+
 **Files :** Create `proto/nyris/v1/{profiles.proto,policy.proto}` ; Modify `proto/nyris/v1/{daemon.proto,app.proto}`,
 `crates/nyris-daemon/src/server.rs`, `crates/nyris-cli/src/output.rs` ; Test : tests de `nyris-protocol`.
 
@@ -171,6 +183,10 @@ Toutes celles de J14a, et en plus :
 - [ ] **Step 5 :** commit « profils et politique : contrats profiles.v1 et policy.v1 ».
 
 ### Task 2 : profils nommés et profil servi
+
+> **Amendement (pré-vol J14, C7)** : cette tâche étend l'étape 6 du retour de J14b (`update/rollback.rs`) à chaque
+> profil : la copie de chaque `profiles::home_for(p)` dans la fenêtre est restaurée, verrou de journal de ce profil
+> pris avant le `rename`. Test : `rollback_restores_named_profiles`.
 
 **Files :** Create `crates/nyris-runtime/src/profiles.rs` ; Modify `crates/nyris-runtime/src/{paths.rs,endpoint.rs}`,
 `crates/nyris-daemon/src/vault/` (J14i : service par profil), `crates/nyris-app/src/{main.rs,menus.rs}`,
@@ -202,6 +218,13 @@ Toutes celles de J14a, et en plus :
 
 ### Task 3 : état d'un profil (export, import, retour)
 
+> **Amendement (pré-vol J14, C13)** : l'export écrit par `zip` (écriture, même crate que J14c ; aucune feature de
+> plus).
+>
+> **Amendement (pré-vol J14, C20)** : 745 refuse un instantané dont `schema_migrations` contient une version inconnue
+> du binaire (`update_schema_newer`, règle d'ensemble de J14b T7) et remplace la base sous le verrou de journal du
+> profil, démon arrêté. Test : `rollback_refuses_newer_snapshot`.
+
 **Files :** Create `crates/nyris-daemon/src/profiles/state.rs`, `crates/nyris-cli/src/profile.rs` ; Modify
 `crates/nyris-daemon/src/db.rs` (instantané quotidien) ; Test : `#[cfg(test)]`, `assert_cmd`.
 
@@ -229,6 +252,9 @@ Toutes celles de J14a, et en plus :
 - [ ] **Step 5 :** commit « profils : export, import et retour à un instantané ».
 
 ### Task 4 : politique gérée sur trois OS et verrous
+
+> **Amendement (pré-vol J14, C14)** : si J14t est déjà fusionné : ses clés entrent dans `Policy` et le schéma ici, et
+> `power_setting_locked` perd son `#[ignore]` (voir l'amendement C14 en tête).
 
 **Files :** Create `crates/nyris-runtime/src/policy/{mod.rs,macos.rs,windows.rs,linux.rs}`,
 `docs/policy-schema.json` ; Modify l'écriture des réglages (démon : `daemon_settings` ; app : registre de J14c ; CLI),
@@ -313,6 +339,12 @@ la page Mises à jour de J14b (`update.mode` forcé) ; Test : `#[cfg(test)]`, fi
 
 ### Task 7 : identifiants du proxy et autorité ajoutée
 
+> **Amendement (pré-vol J14, C4)** : `ProxyCredentialsSet` (750) porte une valeur de secret : il suit les règles de
+> `VaultSet` — garde du bras `vault::require_local_app(conn)` (connexion locale, genre effectif `Desktop` de J8a T4,
+> geste humain local ; sinon `vault_app_only`), message ajouté à `skip_debug` dans `crates/nyris-protocol/build.rs`
+> avec un `Debug` écrit à la main qui imprime `<secret>`, tampon `zeroize`. Ni le téléphone ni la CLI n'envoient de
+> valeur (la CLI ouvre `VaultPrompt`). Tests : `<requête>_value_app_only`, `<requête>_debug_redacted`.
+
 **Files :** Create `crates/nyris-daemon/src/net/proxy/ca.rs` ; Modify `net/proxy/mod.rs`, la page Réseau ; Test :
 `#[cfg(test)]`, CI des trois OS.
 
@@ -341,6 +373,9 @@ la page Mises à jour de J14b (`update.mode` forcé) ; Test : `#[cfg(test)]`, fi
 - [ ] **Step 5 :** commit « réseau : identifiants du proxy au coffre, autorité ajoutée ».
 
 ### Task 8 : `mcp exec|env`
+
+> **Amendement (pré-vol J14, C3)** : les variables `vault:` d'un serveur lancé par `mcp exec` passent par
+> `refs::resolve` de J14i : un nom interne répond `vault_not_found`. Test : `mcp_exec_internal_vault_refused`.
 
 **Files :** Create `crates/nyris-daemon/src/mcp/relay.rs`, `crates/nyris-cli/src/mcp_relay.rs` ; Modify
 `crates/nyris-cli/src/mcp.rs` (J8d), l'écriture des fichiers MCP des agents (J8d) ; Test : `#[cfg(test)]`,
@@ -393,6 +428,11 @@ la page Mises à jour de J14b (`update.mode` forcé) ; Test : `#[cfg(test)]`, fi
 - [ ] **Step 5 :** commit « MCP : mcp connect par le tunnel ».
 
 ### Task 10 : `mcp serve`
+
+> **Amendement (pré-vol J14, C12)** : les outils vivent dès cette tâche dans `crates/nyris-runtime/src/mcp_tools.rs`
+> (`tools()`, `call(name, args, &dyn ToolClient)`, trait tel que J14z T12 le définit) ;
+> `crates/nyris-cli/src/mcp_serve/mod.rs` implémente `ToolClient`. `mcp_serve/tools.rs` n'est pas créé ; J14z T12 ne
+> déplace rien.
 
 **Files :** Create `crates/nyris-cli/src/mcp_serve/{mod.rs,tools.rs}` ; Test : `#[cfg(test)]`, `tests/mcp_serve.rs`
 (client MCP de test en JSON-RPC sur stdio).

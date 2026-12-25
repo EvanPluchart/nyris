@@ -130,6 +130,25 @@ Toutes celles de J14a, et en plus :
 
 ### Task 1 : contrat `connectors.extra.v1`
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14r T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14r' crates/nyris-cli/tests/app_only.txt` vaut 0.
+>
+> **Amendement (pré-vol J14, C2)** : les lignes de portée vont dans la table unique `sensitive_requests_classified`
+> (J11a1, règle de J14a) ; le nom `j14x_requests_classified` du plan n'est que le filtre `cargo test` de ces lignes.
+>
+> **Amendement (pré-vol J14, C3)** : les entrées internes (préfixes `nyris.`, `forge/`, `proxy/`, `navigateur/`,
+> `connecteur/`, `voix/`, `notify/`, ou `owner = "nyris"`) ne sont jamais résolues par une référence `vault:<nom>` :
+> `refs::resolve` de J14i répond `vault_not_found` comme pour un nom absent ; le code interne les lit par
+> `Vault::read` avec un nom littéral ; leur saisie passe par `VaultPrompt` (un `VaultSet` sous un nom interne n'est
+> admis qu'en réponse à une invite ouverte par le démon pour ce nom).
+>
+> **Amendement (pré-vol J14, C8)** : `oauth_timeout` et `oauth_state_mismatch` sont ceux de J14n : aucune ligne de
+> plus dans `exit_for`.
+
 **Files :** Modify `proto/nyris/v1/{connectors.proto,automations.proto,bots.proto,relay.proto,daemon.proto}`,
 `crates/nyris-daemon/src/server.rs`, `crates/nyris-cli/src/output.rs` ; Test : tests de `nyris-protocol`.
 
@@ -187,6 +206,10 @@ Toutes celles de J14a, et en plus :
 - [ ] **Step 5 :** commit « connecteurs : contrat connectors.extra.v1 ».
 
 ### Task 2 : `google-setup`, client de l'utilisateur, OAuth de Google
+
+> **Amendement (pré-vol J14, C5)** : pas d'export du `client_secret` : la page dit « Gardez le fichier JSON téléchargé
+> depuis Google Cloud ; il se télécharge de nouveau depuis la console ». Aucune valeur du coffre dans un fichier en
+> clair (J14i).
 
 **Files :** Create `crates/nyris-daemon/src/google/{mod.rs,client.rs,setup.rs,oauth.rs}`,
 `crates/nyris-app/src/bots/google_setup.rs`, `crates/nyris-daemon/tests/google.rs`, `crates/nyris-cli/src/google.rs`

@@ -119,6 +119,12 @@ Ordre : **1 → 2 → 3 → 4 → 5 → 6**, une voie (un agent lourd ; J11b tou
 
 ### Task 1 : contrat, capacité `notify.v1`, enregistrement des appareils, dérivation des clés et sujets
 
+> **Amendement (pré-vol J14, C10)** : demandé par J14u T5 : `NotifySettingsSet` gagne `bool follow_running = 4;` («
+> Suivre les agents en cours », faux par défaut) ; `Device` gagne `bool notify_follow_running = 24;` (sa réserve) ; la
+> colonne `devices.notify_follow_running INTEGER NOT NULL DEFAULT 0` s'ajoute à `0016_link.sql` (aucune version
+> portant 0016 n'est distribuée avant la première Nightly de J14b ; même place que `notify_detailed`, pré-vol J11 C4).
+> Test : `notify_settings_follow_running_stored`.
+
 **Files :** Create `crates/nyris-daemon/src/notify/{mod.rs,register.rs}` ; Modify `proto/nyris/v1/{link.proto,
 daemon.proto}` et le fichier de J10c qui porte `ActivityEvent`, `crates/nyris-protocol/src/lib.rs`,
 `crates/nyris-runtime/src/client.rs`, `crates/nyris-daemon/src/{server.rs,lib.rs,link/scope.rs}` ; Test :

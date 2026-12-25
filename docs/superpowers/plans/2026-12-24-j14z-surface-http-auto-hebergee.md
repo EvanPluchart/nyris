@@ -140,6 +140,16 @@ Toutes celles de J14a, et en plus (spec, mot pour mot pour les décisions) :
 
 ### Task 1 : contrats `web.v1` et `mcp.http.v1`
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14z T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14z' crates/nyris-cli/tests/app_only.txt` vaut 0.
+>
+> **Amendement (pré-vol J14, C2)** : les lignes de portée vont dans la table unique `sensitive_requests_classified`
+> (J11a1, règle de J14a) ; le nom `j14x_requests_classified` du plan n'est que le filtre `cargo test` de ces lignes.
+
 **Files :** Create `proto/nyris/v1/web.proto`, `crates/nyris-daemon/migrations/0027_mcp_oauth.sql`,
 `crates/nyris-daemon/src/{web/mod.rs,mcp_http/mod.rs}` ; Modify `proto/nyris/v1/{daemon.proto,link.proto,
 relay.proto}`, `crates/nyris-daemon/src/{server.rs,db.rs}`, `crates/nyris-cli/src/output.rs` ; Test : `nyris-protocol`,
@@ -411,6 +421,9 @@ Test : `web/test/{chat,terminal}.test.ts`.
 
 ### Task 11 : `nyris web serve`, coque web mobile (application web, service worker à sommes)
 
+> **Amendement (pré-vol J14, C11)** : aucune entrée « Ouvrir l'interface web » dans les apps natives : l'amendement de
+> J11d et J11e est refusé. Le client web se rejoint depuis l'ordinateur (`nyris web serve`, Réglages > Interface web).
+
 **Files :** Create `crates/nyris-cli/src/web.rs`, `web/src/sw.ts`, `web/manifest.webmanifest`, `web/icons/` ; Modify
 `crates/nyris-cli/src/main.rs`, `crates/nyris-daemon/src/web/{settings.rs,assets.rs}` (`/sums.json` servi),
 `web/build.mjs`, écrans des apps natives (rapport : « Ouvrir l'interface web » → J11d, J11e, amendement léger noté) ;
@@ -438,6 +451,9 @@ Test : CLI, `tests/web.rs`, `web/test/sw.test.ts`.
 - [ ] **Step 5 :** commit « web : nyris web serve, application web installable ».
 
 ### Task 12 : point MCP HTTP (outils de `mcp serve`)
+
+> **Amendement (pré-vol J14, C12)** : `mcp_tools.rs` existe déjà dans `nyris-runtime` (J14p T10) : cette tâche ajoute
+> le `ToolClient` du démon et ne déplace rien.
 
 **Files :** Create `crates/nyris-runtime/src/mcp_tools.rs`, `crates/nyris-daemon/src/mcp_http/{listen.rs,
 transport.rs}`, `crates/nyris-daemon/tests/mcp_http.rs` ; Modify `crates/nyris-cli/src/mcp_serve/{mod.rs,tools.rs}`
@@ -471,6 +487,10 @@ changement d'attendu.
 - [ ] **Step 5 :** commit « MCP : point HTTP streamable, outils partagés avec mcp serve ».
 
 ### Task 13 : serveur d'autorisation OAuth 2.1 (PKCE, jetons hachés, révocation)
+
+> **Amendement (pré-vol J14, C7)** : cette tâche remplit `Lost.mcp_tokens` d'`after_restore::diff` (J14b T6) : clients
+> présents dans la base vivante et absents de la copie, listés « Agents à reconnecter ». Test :
+> `rollback_lists_mcp_clients`.
 
 **Files :** Create `crates/nyris-daemon/src/mcp_http/oauth/{mod.rs,metadata.rs,authorize.rs,token.rs,store.rs,
 pages.rs}`, `crates/nyris-app/src/settings_window/mcp_clients.rs` ; Modify `crates/nyris-daemon/src/mcp_http/
@@ -646,7 +666,7 @@ tests/{web.rs,mcp_http.rs}`, `crates/nyris-cli/guides/nyris-cli/{web.md,mcp.md}`
 | Sujet | Plan |
 |---|---|
 | Documentation « Interface web », « Connecter un agent (OAuth) », exposition et ce que voit le relais | J14w |
-| « Ouvrir l'interface web » dans les apps natives pour un appareil sans l'app | amendement léger de J11d, J11e (rapport) |
+| « Ouvrir l'interface web » dans les apps natives pour un appareil sans l'app | refusé (Amendement (pré-vol J14, C11)) |
 | Client web hébergé par un tiers, liens d'invité | §8.4, après v1 |
 
 ## Self-review

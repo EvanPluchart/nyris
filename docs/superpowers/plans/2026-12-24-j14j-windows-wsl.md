@@ -120,6 +120,13 @@ Toutes celles de J14a, et en plus :
 
 ### Task 1 : contrat `wsl.v1`, migration `0023_wsl_hosts.sql`
 
+> **Amendement (pré-vol J14, C1)** : chaque variante de `Request` ajoutée par cette tâche entre dans
+> `crates/nyris-cli/src/coverage.rs` dans le même commit (test `cli_covers_requests` de J13h T8) : `VERB_OF` si le
+> verbe existe déjà, sinon `APP_ONLY` avec la raison « verbe : J14j T<n> », recopiée ligne pour ligne dans
+> `crates/nyris-cli/tests/app_only.txt` ; la tâche qui crée le verbe déplace la ligne dans `VERB_OF` et la retire
+> d'`app_only.txt` ; une variante sans verbe par conception garde une vraie raison. La dernière tâche du plan vérifie
+> que `grep -c 'verbe : J14j' crates/nyris-cli/tests/app_only.txt` vaut 0.
+
 **Files :** Create `proto/nyris/v1/wsl.proto`, `crates/nyris-daemon/migrations/0023_wsl_hosts.sql`,
 `crates/nyris-daemon/src/wsl/mod.rs` ; Modify `proto/nyris/v1/daemon.proto`, `crates/nyris-daemon/src/{server.rs,
 db.rs}`, `crates/nyris-cli/src/output.rs` ; Test : tests de `nyris-protocol`, `#[cfg(test)]` de `db.rs`.
