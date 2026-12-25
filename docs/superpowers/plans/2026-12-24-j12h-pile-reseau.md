@@ -184,6 +184,9 @@ mod.rs`, `crates/nyris-cli/src/output.rs` ; Test : `#[cfg(test)]` de `guard.rs`,
     l'URL ; `RLIMIT_CORE` 0) ; `trackers::curl::call` (J10e) devient une enveloppe de `run` avec `token`, `proxies:
     true`, `max_time_s: 20` ; **ses tests J10e restent verts sans changement d'attendu** sauf le `-w` (relevé dans le
     test `args_order_and_no_token`, mis à jour).
+  - **Amendement (pré-vol J12, C4)** : les adresses IPv4 embarquées et la multidiffusion sont classées par `access::range_of`
+    (J12a T8 amendé) ; `routable` = `range_of(ip) == Range::Public` hors plages de documentation et d'essais, sans
+    seconde lecture des formes embarquées.
   - `net/guard.rs` (pur) : `pub(crate) fn routable(ip: IpAddr) -> bool` (`access::range_of(ip) == Range::Public` et
     hors : multidiffusion `224/4` et `ff00::/8`, diffusion `255.255.255.255`, documentation `192.0.2/24`,
     `198.51.100/24`, `203.0.113/24`, `2001:db8::/32`, essais `198.18/15`, réservé `240/4`, `0/8`, et adresses IPv4

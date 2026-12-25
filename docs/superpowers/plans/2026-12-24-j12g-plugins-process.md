@@ -130,6 +130,8 @@ plugins/process-*.json`.
     PluginCustomEditor custom_editors = 263; string settings_schema_json = 264; string last_error = 265;` ;
   - `daemon.proto` : `CLIENT_KIND_PLUGIN = 5;` ; variantes et portées de la table ; `CAP_PLUGIN_PROCESS =
     "plugin.process.v1"` ;
+  - **Amendement (pré-vol J12, C17)** : `crates/nyris-cli/src/output.rs` (Files) : `plugin_caller_refused`, `plugin_hook_refused` → 1
+    dans `exit_for`, test `plugin_exit_codes`.
   - `plugin_manifest.rs` : `Execution::Process` ; `Manifest` gagne `main: Option<RelPath>`, `events: Vec<String>`,
     `hooks: Vec<HookDef { action: HookAction, when: When }>`, `worker_commands: Vec<WorkerCommandDef { id, title,
     method }>`, `status_bar_items: Vec<StatusDef { id, text, icon, tooltip, command }>`, `settings: Option<serde_json::
@@ -165,6 +167,8 @@ plugins/mod.rs,server.rs,lib.rs}` ; Test : `#[cfg(test)]` de `rpc.rs`, `logs.rs`
     au-delà de 1 Mio : ligne jetée jusqu'au saut de ligne, erreur JSON-RPC `-32600` au worker, journalisé) ;
     `pub(crate) struct Rpc` : `call(method, params) -> Result<Value, RpcError>` (identifiants croissants, délai 30 s),
     `notify(method, params)`, requêtes entrantes du worker → `api::handle` (tâche 3) ;
+  - **Amendement (pré-vol J12, C5)** : « stdin/stdout en tubes, stderr vers `logs` » = `DurableSpec { stdin: Pipe, stdout: Pipe,
+    stderr: Pipe }` (J12a T4 amendé), tubes pris par `Supervised::take_stdio` ; stderr lu par une tâche vers `logs`.
   - `mod.rs` : `pub(crate) struct Workers` : `get(key) -> Result<Arc<Worker>, v1::Error>` (lance à la première
     contribution utilisée : `spawn_durable { program: <dossier>/<main>, cwd: <dossier>, env: [PATH, HOME, LANG, LC_ALL]
     du démon, rien d'autre, stdin/stdout en tubes, stderr vers `logs` }`) ; arrêt après 5 min sans appel

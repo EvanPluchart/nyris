@@ -220,6 +220,8 @@ Modify `crates/nyris-daemon/src/{browser/screencast.rs,server.rs}`, `crates/nyri
 - Consumes : `Screencast::subscribe` (J12a T10 : un abonné de plus, sans vue), `PRESETS` (J12b T10), `process::spawn`
   (J7a), PATH de connexion (J6a), garde de J9 (`write_allowed`).
 - Produces :
+  - **Amendement (pré-vol J12, C13)** : l'émulation au préréglage passe par l'entrée `metrics.emulation` de `TabCdpState` (J12a
+    T7) et `apply_metrics`, jamais par `setDeviceMetricsOverride` ; `stop` rend l'entrée précédente.
   - `recordings.rs` (démon) : `start(tab, preset)` (émulation au préréglage s'il est donné ; abonné de diffusion ; images
     écrites `<NYRIS_HOME>/browser/recordings/<id>/<index>.jpg` avec `index.json` des instants ; ligne
     `browser_recordings`) ; `pub(crate) const MAX_DURATION: Duration = 600 s; pub(crate) const MAX_BYTES: u64 = 500 <<

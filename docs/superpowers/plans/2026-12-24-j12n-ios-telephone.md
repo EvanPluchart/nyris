@@ -250,6 +250,9 @@ liste des Réglages de J11e, `Nyris/Store/` (préférences locales de J11e).
 | 612 navigateur distant diffusé | `[x]` « bureau (J12l) et téléphone (J12m, J12n) » | 1 |
 | 526 appareils sur des hôtes | `[x]` « baux, hôtes, flux vers le bureau et le téléphone (J12k, J12l, J12m, J12n) » | 2 |
 
+> **Amendement (pré-vol J12, C20)** : la ligne 667 prend le texte de J12m : `[x]` « flux H.264 et MJPEG, gestes, secouer (iOS :
+> menu du Simulateur si aucun verbe public, J12k) (J12m, J12n) ».
+
 ## Self-review
 
 - **Couverture** : §5.18 « Téléphone » : session diffusée et vues (1), appareil et secousse (2), aperçu flottant sans

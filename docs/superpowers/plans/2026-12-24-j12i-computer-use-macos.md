@@ -97,6 +97,12 @@ utilisé) ; champs ajoutés aux messages créés par un autre plan J12 : 90–99
 | `Response` 227–235 | `computer_capabilities`, `computer_permissions`, `computer_apps`, `computer_windows`, `computer_app_state`, `computer_action_result`, `computer_grants`, `computer_audit`, `computer_snapshot` ; 236 réserve | — |
 | `Event` 92–95 | `computer_state_changed`, `computer_grants_changed`, `computer_permissions_changed`, `computer_audit_changed` | — |
 
+> **Amendement (pré-vol J12, C1)** : les dix-sept variantes 472–488 sont `SCOPE_LOCAL_ONLY` (règle du coordinateur : le computer
+> use n'est pas ouvert sur le lien ; spec §5.18 « il n'a pas de vue de computer use »). Les tests humains restent dans
+> les bras (`computer_enable`, `computer_grant_set`, `computer_snapshot_*`). Le téléphone n'atteint que la carte
+> `computer_app`, par `approval_card_answer` (`SCOPE_HUMAN_GESTURE`). La colonne « Portée » ci-dessus est remplacée
+> par cette règle ; `sensitive_requests_classified` reçoit les dix-sept lignes (C2).
+
 `mutates()` : `computer_enable`, `computer_grant_set`, `computer_grant_revoke`, `computer_stop`,
 `computer_settings_set`, `computer_action` (journal). Les requêtes sans résultat propre rendent la réponse vide
 existante (`ok`, J0).
@@ -309,6 +315,8 @@ src/dispatch.rs,src/abort.rs}`, `crates/nyris-fake-computer/{Cargo.toml,src/main
 - [ ] **Step 0 :** `scripts/macos-dev-app.sh` présent (J6c) et `check-tcc-symbols.sh` présent (J12a T12) ; sinon la
   tâche s'arrête. Avant d'ajouter `CGWindowListCopyWindowInfo` au script : `nm -u target/debug/nyris-app | grep
   CGWindowList` ; si gpui l'importe, la ligne va dans `scripts/tcc-symbols-baseline.txt` avec sa raison.
+  **Amendement (pré-vol J12, C9)** : le script de J12a T12 compare après avoir retiré le `_` Mach-O et `_OBJC_CLASS_$_` ; vérifier
+  que `helper_has_tcc_symbols` trouve bien `AXUIElementCreateApplication` sous cette forme.
 - [ ] **Step 1 : tests rouges** :
   - `bundle.rs` : `nyris_app_from_exe` (forme du paquet → `Some` ; `target/debug/nyris-computer` → `None` ; lien
     symbolique vers le paquet canonisé) ; `home_from_plist` (clé vide → défaut ; clé posée → elle).
@@ -806,6 +814,10 @@ en `--test-threads=1`).
 | 729 aides macOS | `[~]` « disposition du clavier par Carbon (J12i) ; barre des menus, notifications, geste d'historique, ShipIt : J14 » | 9 |
 | 427 skills livrées d'Orca | `[~]` « `nyris-computer-use` (J12i) ; `nyris-emulator` : J12k » | 14 |
 | 529 SnapShot | `[~]` « macOS (J12i) ; Windows, KDE, Hyprland, Sway : J12j » | 14 |
+
+> **Amendement (pré-vol J12, C20)** : la ligne 729 garde le texte de J12a et y ajoute la disposition du clavier : `[~]` « empreinte
+> mémoire (`ri_phys_footprint`), propriétaire du socket, touche morte : vérifiés et complétés (J12a) ; disposition du
+> clavier par Carbon (J12i) ; barre des menus, état des notifications, geste d'historique, ShipIt : J14 ».
 
 ## Reports et règles pour les plans suivants
 

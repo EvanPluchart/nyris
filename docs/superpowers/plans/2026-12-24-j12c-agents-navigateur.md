@@ -182,6 +182,10 @@ Celles de J12a valent toutes, plus :
     un agent qui envoie un accord de collage → `dispatch_key(…, Some(tab_clipboard.written))` → `Input.insertText` ;
     ⌘C/Ctrl+C et ⌘X d'agent → lecture de la sélection (expression fixe) vers `TabClipboard.copied`, jamais
     `commands: copy` ;
+  - **Amendement (pré-vol J12, C3)** (texte identique dans J12b T4) : `is_paste_chord` est vrai pour `KeyV` avec Méta **ou** Ctrl
+    sur tous les OS, quels que soient les autres modificateurs, et pour Maj+Inser ; `strip_clipboard_commands` retire
+    toute commande dont le nom en minuscules commence par `copy`, `cut` ou `paste` ; un collage d'agent n'insère que
+    `TabClipboard.written`.
   - `act.rs` : `click`, `dblclick`, `hover`, `focus`, `fill` (efface puis `Input.insertText`), `type` (touche par touche
     par `dispatch_key`), `inserttext`, `clear`, `select`, `check`, `uncheck`, `drag`, `upload` (`upload_paths` puis
     `DOM.setFileInputFiles`), `scroll`, `scrollintoview`, `keypress <accord>` (parseur `Mod+Shift+K`, `Mod` = Méta sous
@@ -227,6 +231,8 @@ Celles de J12a valent toutes, plus :
 **Interfaces :**
 - Consumes : `Tabs::{navigate, move_to, create}` (J12a T7), dialogues en attente (J12b T7, ou `Page.javascriptDialogOpening`
   gardé par onglet ici si J12b n'est pas fusionné).
+- **Amendement (pré-vol J12, C11)** : ce magasin est le champ `pending_dialog` par onglet de `Tabs`, rempli par l'unique écouteur
+  `Page.javascriptDialogOpening` ; si J12b est fusionné avant, cette tâche reprend le sien.
 - Produces : `goto` (déjà J12a) passe par `run` ; `back`, `forward`, `reload` ; `tab move <id> --to <espace>` (règle de
   profil sur l'espace cible) ; `open-url <url>` (nouvel onglet de l'espace) ; `select-all` (`dispatch_key` avec
   `commands: ["selectAll"]` sous macOS, Ctrl+A ailleurs) ; `dialog accept [--text <t>] | dismiss` (dialogue courant de
@@ -276,6 +282,9 @@ Test : `#[cfg(test)]` de `devtools.rs`.
     `addVirtualAuthenticator` (l. 709) ; identifiants HTTP de test : réponse à `Fetch.authRequired` de l'onglet, en
     mémoire, jamais journalisés ; `geolocation` → `Emulation.setGeolocationOverride` et permission `geolocation`
     accordée à l'origine pour l'onglet, profil `allow` seulement).
+  - **Amendement (pré-vol J12, C10)** : `set credentials http` pose `fetch.handle_auth = true` et appelle `apply_fetch` tant que des
+    identifiants de test existent pour l'onglet ; ordre du répartiteur : identifiants de test, puis dialogue de la vue
+    (J12b), sinon `continueWithAuth { CancelAuth }`. Test ajouté : `credentials_enable_auth`.
 - [ ] **Step 1 : tests rouges** : `intercept_keeps_blocked_patterns` (après `intercept enable`, le `Fetch.enable`
   envoyé porte toujours les motifs de `169.254` et `metadata.google.internal`) ; `network_headers_masked` ;
   `show_secrets_needs_allow` ; `intercept_never_redirects`
@@ -360,6 +369,8 @@ approval_cards.rs,browser/agent/mod.rs,browser/access.rs}` ; Test : `#[cfg(test)
     moins de 3 s → `browser_human_active` « L'utilisateur tape dans cet onglet : réessayez dans 3 s », sortie 1) ;
   - app : curseur de l'agent dessiné sur l'image (flèche aux couleurs de l'agent, nom à côté, fondu après 2 s sans
     mouvement) ; badge « Claude pilote » dans la barre ; onglet de la barre d'onglets marqué de la couleur de l'agent.
+  - **Amendement (pré-vol J12, C12)** : si J12b est fusionné, cette tâche branche `presence::human_input` dans son bras
+    `browser_input` et dessine le curseur ; sinon J12b T15 le fera à sa fusion (et cochera 713 et 715).
 - [ ] **Step 1 : tests rouges** : `human_input_suspends_3s` (horloge simulée : 2 999 ms → refus ; 3 000 ms → passe) ;
   `activity_rate_limited` ; `agent_label_expires_10s` ; app `agent_cursor_drawn` ; `badge_shown`.
 - [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-daemon -p nyris-app -- --test-threads=3 human_input_suspends

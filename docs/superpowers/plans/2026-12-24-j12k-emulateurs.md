@@ -107,6 +107,8 @@ Celles de J12a valent toutes, plus :
 - Enfants durables (`idb_companion`, `idb video-stream`, `emulator -avd`, `adb shell … app_process`, `adb logcat`) par
   `spawn_durable` seulement (règle 4) ; commandes courtes (`simctl list`, `adb devices`) par `process::spawn` (J7a),
   environnement réduit.
+- **Amendement (pré-vol J12, C5)** : `idb video-stream` et `adb logcat` lisent stdout (`DurableSpec { stdout: Pipe }`), `adb push -`
+  écrit stdin (`stdin: Pipe`) par `Supervised::take_stdio` (J12a T4 amendé).
 - Tests : faux outils (`nyris-fake-emulator`) partout ; simulateurs et AVD réels seulement sous la feature
   `live-engines` (CI macOS, `--test-threads=1`).
 

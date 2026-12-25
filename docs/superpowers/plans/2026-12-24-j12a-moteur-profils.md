@@ -166,12 +166,21 @@ J12k (`CAP_EMULATOR`), `browser.remote.v1` J12l (`CAP_BROWSER_REMOTE`).
 `remote_control_not_granted`. Réutilisés : `wait_timeout` (124, J8a), `confirmation_required` (3, J8a),
 `human_required` (J11a1), `outside_workspace` (J9a), `capability_missing` (J8a).
 
+> **Amendement (pré-vol J12, C17)** : la liste gagne J12g `plugin_caller_refused`, `plugin_hook_refused` et J12h `net_failed`,
+> `net_redirect_refused` (sortie 1 pour les quatre), codes acceptés par le coordinateur ; chaque plan propriétaire les
+> porte dans `exit_for`.
+
 **Portées** (`(nyris.scope)` de J11a1, posée par chaque plan sur chacune de ses variantes ; sans elle,
 `every_request_has_explicit_scope` échoue). Règle de J12 : lectures (`*List`, `*Get`, `*Read` d'une capture déjà faite)
 → `SCOPE_READ` ; réponses aux cartes et gestes « humain seulement » → `SCOPE_HUMAN_GESTURE` ; réglages de sécurité (chemin
 de Chromium, interrupteur du computer use) → `SCOPE_LOCAL_ONLY` ; **toute autre requête du navigateur, du computer use
 et des émulateurs → `SCOPE_LOCAL_ONLY` jusqu'à J12l**, qui ouvre `control` sous l'accord de pilotage de J11 §5.19 et
 la règle de la spec §5.18 (regarder = `read`, toucher et taper = `control`).
+
+> **Amendement (pré-vol J12, C2)** : la tâche 1 de chaque plan qui ajoute des variantes (J12a à J12i, J12k, J12l) ajoute aussi
+> une ligne par variante neuve, avec sa portée, au test `sensitive_requests_classified` de J11a1 (règle C3 du pré-vol
+> J11) et le lance avec `every_request_has_explicit_scope` au Step 4 ; J12l T1 réécrit la ligne de chaque variante
+> dont il change la portée.
 
 **Règles de la table** (celles de J8a, J10a, J11a1) :
 - Un plan qui manque de place dans son bloc s'arrête et le signale ; il ne déborde jamais sur le bloc d'un autre.
@@ -182,6 +191,15 @@ la règle de la spec §5.18 (regarder = `read`, toucher et taper = `control`).
 - À la fusion de deux plans parallèles, le second fusionné garde les lignes des deux dans `daemon.proto`,
   `browser.proto`, `crates/nyris-cli/src/main.rs`, `crates/nyris-cli/src/output.rs` (`exit_for`), `commands.rs`,
   `keymap/defaults.rs`, `server.rs` (`dispatch`, `mutates`) et la page « Mise en place » (règle de J6, spec §7).
+
+> **Amendement (pré-vol J12, C19)** : la liste gagne `status_bar.rs`, `settings_window/mod.rs`, `chat/rows.rs`, `setup_guide.rs`,
+> les `members` du `Cargo.toml` racine, `.github/workflows/ci.yml`, `THIRD_PARTY_NOTICES.md` et `docs/features.md`
+> (paires J12f ∥ J12h, J12g ∥ J12i, J12j ∥ J12k).
+>
+> **Amendement (pré-vol J12, C18)** : toute tâche qui ajoute une commande de palette ou de menu (J12b T15, J12i T11 et T14, J12k T8,
+> J12l T6) met à jour dans la même tâche les décomptes de `every_command_is_wired` (J8c) ; dans J12g ∥ J12i, le second
+> fusionné additionne les deux écarts. Les commandes de worker de J12g passent par `RunPluginCommand` (dynamiques) et
+> ne changent aucun décompte statique.
 
 ## Règles du coordinateur (consentement, valables pour tout J12)
 
@@ -585,6 +603,12 @@ server.rs}` (bras `browser_settings_get`, `browser_settings_set`) ; Test : `#[cf
     `Handle` nommés et les trois poignées standard, `CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT`, job
     `KILL_ON_JOB_CLOSE` (celui de J7a) ; toujours `scrub_nyris_env`. **Seule voie** de lancement des enfants durables de
     J12 (règle 4).
+  - **Amendement (pré-vol J12, C5)** : `DurableSpec` remplace `stdin_null` et `stderr_ring` par `stdin: StdIn::{Pipe, Null}`,
+    `stdout: StdOut::{Pipe, Null}`, `stderr: StdErr::{Null, Ring, Pipe}` ; `Supervised::take_stdio` (J7a) marche aussi
+    sur le chemin `CreateProcessW` (tubes par `CreatePipe`, bouts de l'enfant dans `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) ;
+    Chrome : `Null`, `Null`, `Ring` (un stdout en tube jamais lu bloquerait Chrome). Consommateurs : J12g T2 (worker
+    `Pipe`, `Pipe`, `Pipe` → journaux), J12i T2 (fausse aide en stdio sous Linux et Windows), J12k T3, T5, T9
+    (`idb video-stream`, `adb push -`, `adb logcat`). Test ajouté au Step 1 : `durable_stdio_modes` (Unix et Windows).
   - `launch.rs` :
     - `pub(crate) enum PipeArgs { Fds, Handles { read: usize, write: usize } }` ; `pub(crate) fn args(os: Os, profile:
       &Path, pipe: &PipeArgs, headless: bool) -> Vec<OsString>` (pur ; liste de la spec §5.2, dans cet ordre ;
@@ -691,6 +715,10 @@ Modify `crates/nyris-daemon/src/{browser/mod.rs,browser/launch.rs,server.rs,proj
     demande l'accord de l'utilisateur ») ; `deny` → `profile_denied` ; `External` sur `ask` → `profile_approval_required`
     sans carte. `pub(crate) struct SessionGrants` (mémoire : `(session, profile_id)` ; vidé à la sortie de l'agent,
     signal J6 « agent sorti » ou fermeture du terminal ou du chat) — rempli par J12c T9.
+  - **Amendement (pré-vol J12, C8)** : `actor()` rend `Human` pour une connexion effective `Desktop` **ou `Mobile`** sans `Caller`
+    (le téléphone de J12m et J12n touche et tape en humain ; la portée `CONTROL_HUMAN_KIND` prouve déjà le genre), `Mobile`
+    seulement s'il arrive par le lien (appareil appairé de J11a1) ; une connexion `Mobile` sur le socket local, ou qui
+    envoie un `Caller` → `invalid_argument`. Test : `mobile_is_human` (lien → `Human` ; socket local → refus).
   - `db/browser.rs` : `BrowserProfileRow { id, name, agent_access, user_agent, builtin, created_by, created_at_ms }` et
     `Db::profile_*` (lister, lire, insérer, mettre à jour, supprimer), `Db::tab_*`, `Db::history_add`,
     `Db::history_search(profile, query, limit)` (`LIKE` sur `url` et `title`, plus récent d'abord ; `// ponytail:`
@@ -770,6 +798,12 @@ server.rs,db/browser.rs}`, le point de mise en veille de J3d (`projects/` : « M
     J12b T10 */ }` et `apply_metrics(&self)` qui calcule une seule surcharge (émulation, sinon panneau ; puis zoom) ; un
     seul répartiteur de `Fetch.requestPaused` et `Fetch.authRequired` : accès (T8), puis interceptions (J12c), puis
     authentification (J12b). Un plan suivant **ajoute une entrée et rappelle `apply_*`**, jamais la méthode CDP.
+  - **Amendement (pré-vol J12, C6)** : cette tâche définit dans `tabs.rs` les types de ses entrées, vides par défaut :
+    `pub(crate) struct ViewSize { pub width: u32, pub height: u32, pub scale: f64 }`, `pub(crate) struct DeviceEmulation {
+    pub width: u32, pub height: u32, pub scale: f64, pub mobile: bool, pub touch: bool }`, `pub(crate) struct Intercept {
+    pub pattern: String, pub action: InterceptAction }` (`Block`, `Respond { status: u16, body: Option<String> }`) ; la
+    tâche 10, J12b T5, T10 et J12c T7 les remplissent sans les redéfinir. Le répartiteur `Fetch.authRequired` finit par
+    `continueWithAuth { CancelAuth }` quand aucune entrée ne répond (C10).
 - [ ] **Step 1 : tests rouges** :
   - `tabs.rs` (faux Chrome) : `create_uses_new_window` (journal : `Target.createTarget` avec `newWindow: true`, puis
     `setFocusEmulationEnabled`) ; `expect_url_mismatch_refused` ; `history_back_forward` ; `restored_unloaded` (démon
@@ -804,6 +838,11 @@ browser/tabs.rs,server.rs}` ; Test : `#[cfg(test)]` de `access.rs`, `approval_ca
       range_of(ip: IpAddr) -> Range` (`to_canonical` d'abord ; `127/8`, `::1` → `Loopback` ; `10/8`, `172.16/12`,
       `192.168/16`, `100.64/10`, `fc00::/7` → `Private` ; `169.254/16`, `fe80::/10`, `fd00:ec2::254` →
       `LinkLocalOrMetadata` ; `0.0.0.0`, `::` → `Unspecified`, traité comme `Loopback`) ;
+    - **Amendement (pré-vol J12, C4)** : `range_of` classe comme l'IPv4 qu'elles portent les adresses de `::ffff:0:0/96`
+      (`to_canonical`), `64:ff9b::/96` (NAT64), `2002::/16` (6to4) et `::a.b.c.d` (IPv4 compatible, hors `::` et `::1`) ;
+      `64:ff9b:1::/48` (NAT64 local, position de l'IPv4 selon le préfixe de l'opérateur) → `Private` en entier ; multidiffusion (`224/4`, `ff00::/8`), `255.255.255.255`, `240/4` et `0/8` → `Private` ;
+      `blocked_patterns` couvre ces littéraux ; J12h `routable` et J12l `prefilter_patterns` réutilisent cette
+      fonction. Test : `embedded_ipv4_ranges` (`[64:ff9b::a9fe:a9fe]`, `[2002:a9fe:a9fe::]`, `[::ffff:7f00:1]` refusés).
     - `pub(crate) fn host_ip(host: &str) -> Option<IpAddr>` : littéraux IPv4 sous toutes leurs formes WHATWG (décimal
       `2130706433`, hexadécimal `0x7f000001`, octal `0177.0.0.1`, court `127.1`) par `url::Url::parse`, IPv6 entre
       crochets ; `metadata.google.internal` → `169.254.169.254` ; `localhost`, `*.localhost` → `127.0.0.1` ;
@@ -1023,6 +1062,12 @@ tcc-symbols-baseline.txt}` ; Modify `crates/nyris-daemon/src/memory.rs` (J4a), l
     d'aujourd'hui (attendue vide ; un symbole importé par gpui y est écrit avec sa raison, et la feature gpui
     `screen-capture` reste coupée : `cargo tree -e features -i gpui` le montre). J12b et J12e relancent le script ;
     J12i T2 en fait le test `no_tcc_outside_helper`.
+  - **Amendement (pré-vol J12, C9)** : le script retire le `_` de tête des symboles Mach-O et le préfixe `_OBJC_CLASS_$_` avant de
+    comparer (`nm -u` écrit `_AXIsProcessTrusted`) ; la liste gagne `CGPreflightPostEventAccess`,
+    `CGRequestPostEventAccess`, `CGPreflightScreenCaptureAccess`, `SCScreenshotManager`, `SCStream`, et
+    `CGWindowListCopyWindowInfo` après la base gpui (J12i T2 Step 0) ; il échoue aussi si `otool -L` montre
+    `ScreenCaptureKit.framework` lié à l'app, au démon ou à `nyris-pty-host`. Le test rouge vérifie aussi un binaire
+    lié à `SCShareableContent` (classe ObjC).
 - [ ] **Step 1 : tests rouges** : `phys_footprint_plausible` (macOS : entre 1 Mio et 64 Gio, et ≤ `resident_bytes` × 4) ;
   `children_inherit_no_fds` ; `pipe_and_data_dir_acl` (Windows) ; `./scripts/check-tcc-symbols.sh` sur un binaire de
   test lié à `AXIsProcessTrusted` (créé par le test dans un dossier temporaire) → sortie 1.

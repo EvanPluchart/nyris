@@ -229,6 +229,9 @@ launch.rs,browser/mod.rs,server.rs}` ; Test : `#[cfg(test)]` de `preview.rs`, `c
     `https://<jeton>.nyris-preview.invalid/` est servi par `Fetch.fulfillRequest` avec la CSP, tout le reste
     `Fetch.failRequest`) ; `close` ; bras `preview_open`, `preview_close` ; les onglets du moteur « Aperçu »
     n'apparaissent dans aucune `BrowserTabList` ;
+  - **Amendement (pré-vol J12, C14)** : `Screencast::subscribe` et le bras `browser_view` résolvent l'onglet par une seule
+    recherche qui couvre `Tabs` et le moteur « Aperçu » (`PreviewEngine::tab`), sans `Tabs::ensure_live` pour un onglet
+    d'aperçu. Test ajouté : `preview_tab_viewable`.
   - app `linux.rs` : la feuille d'aperçu sous Linux est une `BrowserLeaf` (J12b) sur le `tab_id` rendu, sans barre ;
     audio et vidéo : « Ouvrir avec le système » proposé (pas de son par la diffusion).
 - [ ] **Step 1 : tests rouges** : `preview_engine_flags` (faux Chrome : drapeaux présents) ; `only_scheme_served`

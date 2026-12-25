@@ -267,6 +267,11 @@ server.rs}` ; Test : `#[cfg(test)]` des deux `input.rs`, `tests/browser.rs`.
     `browser_input` pour l'humain : `paste_text = None` (l'app envoie le texte collé par `BrowserTextInsert`) ;
     `BrowserIme` → `Input.imeSetComposition`, `commit` → `Input.insertText` ; `BrowserDropFiles` → `upload_paths` du
     `Human` (chemins du Finder permis à l'humain) puis `Input.dispatchDragEvent` ;
+  - **Amendement (pré-vol J12, C3)** (texte identique dans J12c T3) : `is_paste_chord` est vrai pour `KeyV` avec Méta **ou** Ctrl
+    sur tous les OS, quels que soient les autres modificateurs (Ctrl+Maj+V, ⌘⌥⇧V), et pour Maj+Inser ;
+    `strip_clipboard_commands` retire toute commande dont le nom en minuscules commence par `copy`, `cut` ou `paste`
+    (`pasteAndMatchStyle`, `pasteGlobalSelection`). Le test de cette tâche garde ses trois cas et ajoute Ctrl+Maj+V et
+    `pasteAndMatchStyle`. Le bras `browser_input` appelle `presence::human_input` (C12) dès que J12c est fusionné.
   - app `input.rs` : `pub(crate) fn key_event(ev: &KeyDownEvent, platform: Platform) -> Option<v1::BrowserKey>` (pur :
     texte produit pour AZERTY, `windows_vk` pour Entrée, flèches, Retour arrière, Tab, Échap, F1–F12, Suppr, Début,
     Fin, Page ; sous macOS, ⌘A → `commands: ["selectAll"]`, ⌘Z → `undo`, ⌘⇧Z → `redo` ; ⌘C, ⌘X, ⌘V → `None`, gérés
@@ -365,6 +370,12 @@ server.rs}` ; Test : `#[cfg(test)]` des deux `input.rs`, `tests/browser.rs`.
     `DOM.setFileInputFiles` avec les chemins de l'humain, `Fetch.continueWithAuth` (identifiants jamais gardés ni
     journalisés) ; `browser_hit_test` (`DOM.getNodeForLocation`, lien parent, éditable, sélection) ;
     `browser_copy_selection` (expression fixe `getSelection().toString()`, `cut` → `Input.dispatchKeyEvent` Suppr) ;
+  - **Amendement (pré-vol J12, C11)** : un seul magasin de dialogues en attente, `Tabs` (champ `pending_dialog` par onglet), rempli
+    par l'unique écouteur `Page.javascriptDialogOpening` ; si J12c est fusionné avant, cette tâche reprend le sien et
+    n'ajoute aucun second écouteur.
+  - **Amendement (pré-vol J12, C10)** : répartiteur de `Fetch.authRequired` : identifiants de test de J12c, puis dialogue de la vue
+    (une vue ouverte), sinon `Fetch.continueWithAuth { CancelAuth }` (aucune requête ne reste suspendue sans vue) ;
+    `handle_auth` reste vrai tant qu'une vue ou des identifiants de test existent.
   - app `natives.rs` : menu GPUI d'un `<select>` à la position rendue (groupes, désactivés, choisi), dialogue de Nyris
     (alerte, confirmation, saisie, « Quitter la page ? »), dialogue d'identifiants (« Nyris ne garde pas ces
     identifiants »), sélecteur de fichier du système (`cx.prompt_for_paths`), menu contextuel : Copier, Coller, Ouvrir
@@ -623,6 +634,10 @@ daemon_link.rs,shell.rs,browser/bar.rs}` ; Test : `#[cfg(test)]` des deux.
 | 717 routage des liens | `[x]` | 13 |
 | 723 guide de mise en place | `[~]` « page et ligne du navigateur (J12b) ; aperçu : J12e ; computer use : J12i, J12j ; émulateurs : J12k » | 14 |
 | 793 réglages | note « volet Navigateur (J12b) » | 13 |
+
+> **Amendement (pré-vol J12, C12)** : si J12c est fusionné avant, la tâche 15 branche `presence::human_input` dans le bras
+> `browser_input` et dessine le curseur de l'agent depuis `BrowserAgentActivity` (événement 79), puis coche 715 `[x]`
+> et 713 `[x]` ; si J12c vient après, il le fait (J12c T10).
 
 ## Reports et règles pour les plans suivants
 
