@@ -169,9 +169,10 @@ pub(crate) fn tear_target(
     }
     let beyond = !source.bounds.dilate(TEAR_MARGIN).contains(&point);
     if !positions {
-        return match beyond {
-            true => TearTarget::NewWindow(None),
-            false => TearTarget::Cancel,
+        return if beyond {
+            TearTarget::NewWindow(None)
+        } else {
+            TearTarget::Cancel
         };
     }
     let hits: Vec<&WinGeom> = others
@@ -402,9 +403,10 @@ mod tests {
         );
     }
 
-    /// Wayland : une fenêtre d'onglets neuve (sans position sûre) est centrée, à sa taille.
+    /// Garde, sans code neuf : l'arrachement sous Wayland (`NewWindow(None)`) compte sur `place`
+    /// pour centrer une fenêtre d'onglets à sa taille de 1120×740.
     #[test]
-    fn wayland_tab_window_centred() {
+    fn place_centres_tab_window_on_wayland_guard() {
         let mut r = WinRecord::new("w-t".into(), WinKind::Tabs, b(28., 28., 1120., 740.));
         r.display = None;
         let p = place(&r, &screens(), MIN_TABS, false);

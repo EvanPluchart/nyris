@@ -495,8 +495,9 @@ impl SpaceDoc {
     }
 
     /// Clé `window` de l'onglet `tab` posée (`Some`) ou retirée : une écriture. Vers une fenêtre,
-    /// l'onglet y devient la préférence ; vers la complète, il en devient l'actif. Lecture seule :
-    /// refusé, avec son toast. Vrai si la clé a changé.
+    /// l'onglet y devient la préférence, en tête de `mru` dans la même écriture (montré ensuite,
+    /// aucune retenue de plus) ; vers la complète, il en devient l'actif. Lecture seule : refusé,
+    /// avec son toast. Vrai si la clé a changé.
     pub(crate) fn set_window(
         &mut self,
         tab: &str,
@@ -505,7 +506,14 @@ impl SpaceDoc {
     ) -> bool {
         let live = self.live();
         let live = |w: &str| live.contains(w);
-        if !self.update(cx, |d| d.set_window(tab, window, &live)) {
+        let moved = self.update(cx, |d| {
+            let moved = d.set_window(tab, window, &live);
+            if moved && window.is_some() {
+                d.touch(tab);
+            }
+            moved
+        });
+        if !moved {
             return false;
         }
         if let Some(w) = window {

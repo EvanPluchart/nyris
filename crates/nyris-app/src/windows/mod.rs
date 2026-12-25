@@ -965,6 +965,33 @@ pub(crate) fn tear_off(
     let Some(mut source) = source.into_iter().next() else {
         return;
     };
+    // Bornes réelles des autres (une fenêtre agrandie couvre plus que ses bornes normales
+    // enregistrées) ; en plein écran, jamais visée (son propre Space sous macOS).
+    let handles: Vec<Option<AnyWindowHandle>> = {
+        let ws = &link.read(cx).windows;
+        others
+            .iter()
+            .map(|g| {
+                let fullscreen = ws
+                    .doc
+                    .windows
+                    .iter()
+                    .any(|r| r.id == g.id && r.state == WinState::Fullscreen);
+                if fullscreen {
+                    return None;
+                }
+                ws.open.get(&g.id).map(|o| o.handle)
+            })
+            .collect()
+    };
+    let others: Vec<WinGeom> = others
+        .into_iter()
+        .zip(handles)
+        .filter_map(|(mut g, handle)| {
+            g.bounds = handle?.update(cx, |_, w, _| w.bounds()).ok()?;
+            Some(g)
+        })
+        .collect();
     // Bornes et écran réels : l'enregistrement d'une fenêtre agrandie garde ses bornes normales,
     // celui d'une fenêtre restaurée sur un autre écran, l'ancien.
     source.bounds = bounds;
@@ -3015,6 +3042,35 @@ pub(crate) mod tests {
         assert_eq!(ids, ["", c.0.as_str()]);
     }
 
+    /// « Déplacer vers la fenêtre › » d'un onglet non actif vers une fenêtre d'onglets : **une**
+    /// écriture de `lab`, même après le délai d'une activation retenue (`mru` touché par
+    /// `set_window`, pas par une retenue de `reveal`).
+    #[gpui::test]
+    fn move_to_tab_window_writes_once(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (link, a) = on_lab(cx, &fake);
+        let b = to_new_window(cx, &link, "t-l3");
+        cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY + WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        let sets = fake.asked("LayoutSet:ws:lab");
+        let area = area_of(cx, &a).unwrap();
+        let to = b.0.clone();
+        area.update(cx, |ar, cx| ar.move_to_window("t-l2".into(), to, cx));
+        until(cx, "B passé", |cx| in_scope(cx, &b) == ["t-l2", "t-l3"]);
+        cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY + WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(fake.asked("LayoutSet:ws:lab"), sets + 1, "une écriture");
+        assert_eq!(shown_tab(cx, &b).as_deref(), Some("t-l2"));
+        assert_eq!(
+            lab_written(&fake).mru.last().map(String::as_str),
+            Some("t-l2")
+        );
+    }
+
     /// Dernier onglet de la fenêtre d'onglets fermé : la fenêtre se ferme.
     #[gpui::test]
     fn last_tab_leaving_closes_tab_window(cx: &mut TestAppContext) {
@@ -3492,6 +3548,40 @@ pub(crate) mod tests {
         let now = tear_counts(&fake);
         assert_eq!(now[0], before[0] + 1, "une écriture de lab");
         assert_eq!(now[2..], before[2..], "ni terminal créé ni tué");
+    }
+
+    /// Fenêtre cible agrandie (ses bornes réelles couvrent plus que l'enregistrement, qui garde les
+    /// normales) : le lâcher dans ses bornes réelles l'y dépose. La plateforme de test n'agrandit
+    /// pas : l'enregistrement de `w-2` est désaccordé à la main. Une fenêtre en plein écran (son
+    /// propre Space sous macOS) n'est jamais visée : une fenêtre neuve.
+    #[gpui::test]
+    fn tear_off_targets_real_bounds_not_fullscreen(cx: &mut TestAppContext) {
+        let doc = tear_doc(
+            r#",{"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l2",
+            "bounds":{"x":1300,"y":100,"w":600,"h":500},"state":"windowed"}"#,
+        );
+        let fake = tabs_fake(cx, r#","window":"w-2""#, Some(&doc));
+        let (link, ws) = torn(cx, &fake, 2);
+        let (a, t) = (&ws[0], &ws[1]);
+        let record = |cx: &mut TestAppContext, id: &str, f: &dyn Fn(&mut WinRecord)| {
+            link.update(cx, |l, _| {
+                f(l.windows
+                    .doc
+                    .windows
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                    .unwrap())
+            })
+        };
+        record(cx, "w-2", &|r| r.bounds = b(1300., 700., 100., 100.));
+        drag_out(cx, a, "tab-1", at(1500., 300.));
+        until(cx, "C passé", |cx| in_scope(cx, t) == ["t-l2", "t-l3"]);
+        assert_eq!(wins(cx, &link).len(), 2, "aucune fenêtre neuve");
+        // B lâché de `w-2` (origine 1300,100) au milieu de la complète, marquée plein écran.
+        record(cx, "w-1", &|r| r.state = WinState::Fullscreen);
+        drag_out(cx, t, "tab-0", at(-700., 200.));
+        until(cx, "fenêtre neuve", |cx| wins(cx, &link).len() == 3);
+        assert_eq!(in_scope(cx, a), ["t-l1"], "la complète n'est pas visée");
     }
 
     /// B lâché sur la complète d'`api` : une fenêtre d'onglets neuve sur `lab` (un onglet ne change
