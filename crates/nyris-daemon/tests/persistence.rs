@@ -663,6 +663,33 @@ async fn layout_survives_restart() {
     assert_eq!((saved.tree_json.as_str(), saved.version), (tree, version));
 }
 
+/// `ui.windows` écrit par un client `layout.tabs.v1` (celui de l'app) survit à un redémarrage de la
+/// machine (démon et pty-host tués puis relancés) : `LayoutGet` le rend tel quel, même version.
+#[tokio::test]
+async fn windows_doc_survives_reboot() {
+    use nyris_runtime::layout;
+
+    let mut home = Home::start().await;
+    let conn = home.conn().await;
+    assert!(conn.supports(nyris_protocol::CAP_LAYOUT_TABS));
+    let json = r#"{"windows":[{"id":"w-1","kind":"full","space":"","bounds":{"x":0,"y":0,"w":1200,"h":760},"state":"windowed"},{"id":"w-2","kind":"tabs","space":"","active_tab":"t-b","bounds":{"x":80,"y":90,"w":700,"h":500},"state":"fullscreen"}],"focused":"w-2"}"#;
+    let version = conn
+        .layout_set_in(layout::WINDOWS, json, None)
+        .await
+        .unwrap();
+    home.kill_all();
+
+    home.launch_host().await;
+    home.launch_daemon().await;
+    let saved = home
+        .conn()
+        .await
+        .layout_get_in(layout::WINDOWS)
+        .await
+        .unwrap();
+    assert_eq!((saved.tree_json.as_str(), saved.version), (json, version));
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;

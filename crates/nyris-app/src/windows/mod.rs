@@ -1,5 +1,12 @@
 //! Fenêtres de l'app (spec J4 §5.8) : document `ui.windows` lu au lancement, tenu par `Link` (un
 //! écrivain) et écrit 500 ms après le dernier changement ; placement des fenêtres restaurées.
+//!
+//! D'après Orca (MIT, commit `aa011193`), valeurs et règles seulement : écriture 500 ms après le
+//! dernier changement, bornes non agrandies gardées en plein écran
+//! (`window/presentation/remembered-window-bounds.ts`) ; ordre de reprise, la principale d'abord,
+//! puis les complètes avant les fenêtres d'onglets (`window/window-list/window-list-restore-plan.ts`) ;
+//! décalage de 28 px d'une fenêtre ouverte depuis une autre
+//! (`window/ownership/secondary-window-initial-bounds.ts`).
 
 pub(crate) mod doc;
 pub(crate) mod place;
@@ -2790,6 +2797,16 @@ pub(crate) mod tests {
 
     /// `lab` : `t-l1` (actif), `t-l2`, `t-l3` ; `api` : `t-a1`. `extra` : clés ajoutées à `t-l2`.
     fn tabs_fake(cx: &mut TestAppContext, l2: &str, windows: Option<&str>) -> Fake {
+        tabs_fake_with(cx, &crate::daemon_link::tests::J4, l2, windows)
+    }
+
+    /// `tabs_fake`, capacités `caps`.
+    fn tabs_fake_with(
+        cx: &mut TestAppContext,
+        caps: &[&str],
+        l2: &str,
+        windows: Option<&str>,
+    ) -> Fake {
         let lab = format!(
             r#"{{"v":2,"tabs":[{{"id":"t-l1","tree":{{"terminal":"l1","active":true}}}},
             {{"id":"t-l2"{l2},"tree":{{"terminal":"l2","active":true}}}},
@@ -2800,8 +2817,9 @@ pub(crate) mod tests {
         if let Some(w) = windows {
             docs.push(("ui.windows", w));
         }
-        Fake::new(
+        Fake::with(
             cx,
+            caps,
             &docs,
             vec![
                 in_space("l1", "lab"),
@@ -3388,6 +3406,68 @@ pub(crate) mod tests {
         cx.run_until_parked();
         let copied = cx.read_from_clipboard().and_then(|c| c.text());
         assert_eq!(copied.as_deref(), Some("/r/lab"));
+    }
+
+    /// Complète A sur `lab`, barre focalisée sur la ligne `api` ; fenêtre d'onglets B sur t-l3, focus
+    /// à sa racine (`fake` : `tabs_fake`).
+    fn row_on_api(
+        cx: &mut TestAppContext,
+        fake: &Fake,
+    ) -> (Win, Win, Entity<crate::sidebar::view::SidebarView>) {
+        let (link, a) = on_lab(cx, fake);
+        let b = to_new_window(cx, &link, "t-l3");
+        let mut vcx = frame(cx, a.1);
+        let sidebar = a.2.read_with(&vcx, |s, _| s.sidebar.clone());
+        vcx.update(|window, cx| {
+            sidebar.update(cx, |v, cx| {
+                v.selected = Some("ws:api".into());
+                window.focus(v.focus_handle(), cx);
+            })
+        });
+        frame(cx, b.1);
+        in_win(cx, &b, |s, w, cx| w.focus(&s.focus_handle.clone(), cx));
+        (a, b, sidebar)
+    }
+
+    /// M2 : une action transmise depuis la fenêtre d'onglets vise l'espace de B, mais la ligne
+    /// choisie dans la barre de la complète reste `api` après coup.
+    #[gpui::test]
+    fn forwarded_action_keeps_full_window_row(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (_, b, sidebar) = row_on_api(cx, &fake);
+        in_win(cx, &b, |_, w, cx| {
+            w.dispatch_action(Box::new(crate::commands::CopyWorkspacePath), cx)
+        });
+        cx.run_until_parked();
+        let copied = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some("/r/lab"), "l'espace de B visé");
+        let row = sidebar.read_with(cx, |v, _| v.selected.clone());
+        assert_eq!(row.as_deref(), Some("ws:api"), "ligne de A gardée");
+    }
+
+    /// M2 : ⌘N depuis la fenêtre d'onglets (sur `lab`) crée dans le projet de `lab`, pas dans celui
+    /// de la ligne `api` choisie dans la barre de A ; la ligne reste `api`.
+    #[gpui::test]
+    fn cmd_n_from_tab_window_uses_its_project(cx: &mut TestAppContext) {
+        use crate::sidebar::new_workspace::tests::OPEN;
+        let mut caps = crate::daemon_link::tests::J4.to_vec();
+        caps.push(nyris_protocol::CAP_WORKTREE);
+        let fake = tabs_fake_with(cx, &caps, "", None);
+        let (a, b, sidebar) = row_on_api(cx, &fake);
+        OPEN.with(|c| c.borrow_mut().take());
+        in_win(cx, &b, |_, w, cx| {
+            w.dispatch_action(Box::new(crate::commands::NewWorkspace), cx)
+        });
+        until(cx, "dialogue « Nouvel espace » dans A", |cx| {
+            OPEN.with(|c| c.borrow().is_some())
+                && cx
+                    .update(|cx| a.1.update(cx, |_, w, cx| w.has_active_dialog(cx)))
+                    .unwrap()
+        });
+        let view = OPEN.with(|c| c.borrow().clone()).unwrap();
+        assert_eq!(view.read_with(cx, |v, _| v.project_id.clone()), "p-lab");
+        let row = sidebar.read_with(cx, |v, _| v.selected.clone());
+        assert_eq!(row.as_deref(), Some("ws:api"), "ligne de A gardée");
     }
 
     /// Déplacer `lab` alors que t-l3 vit dans la fenêtre d'onglets B : la nouvelle complète C montre
@@ -4113,5 +4193,273 @@ pub(crate) mod tests {
         assert_eq!(wins(cx, &link).len(), 2, "rien d'ouvert");
         assert_eq!(in_scope(cx, &ws[0]), ["t-l1"]);
         assert_eq!(tear_counts(&fake)[0], before[0], "rien d'écrit");
+    }
+
+    // --- Tâche 8 : reprise de bout en bout ---
+
+    /// Un enregistrement sur un écran ajouté puis débranché : `place`, sur les écrans que rend gpui,
+    /// l'ouvre sur l'écran principal, centrée (spec §5.8). Branché, il y restait.
+    #[gpui::test]
+    fn unplugged_display_restores_on_primary(cx: &mut TestAppContext) {
+        cx.simulate_display_added(DisplayId::new(2), None);
+        let screens = cx.update(|cx| displays(cx));
+        let second = screens.iter().find(|d| d.id == DisplayId::new(2)).unwrap();
+        let primary = screens.iter().find(|d| d.primary).unwrap().id;
+        assert_ne!(primary, second.id);
+        let mut rec = WinRecord::new("w-1".into(), WinKind::Full, b(100., 80., 1000., 700.));
+        rec.display = second.uuid.clone();
+        let p = place(&rec, &screens, MIN_FULL, true);
+        assert_eq!(
+            (p.display, p.bounds),
+            (Some(second.id), rec.bounds),
+            "branché : gardé"
+        );
+        cx.simulate_display_removed(DisplayId::new(2));
+        let screens = cx.update(|cx| displays(cx));
+        let p = place(&rec, &screens, MIN_FULL, true);
+        let area = screens.iter().find(|d| d.primary).unwrap().visible;
+        let centred = Bounds::new(
+            point(
+                area.origin.x + (area.size.width - px(1000.)) / 2.,
+                area.origin.y + (area.size.height - px(700.)) / 2.,
+            ),
+            size(px(1000.), px(700.)),
+        );
+        assert_eq!((p.display, p.bounds), (Some(primary), centred));
+        assert_eq!(p.state, WinState::Windowed);
+    }
+
+    /// Démon réel, plateforme de test (qui ouvre tout sur un écran et ne déplace jamais une
+    /// fenêtre : les vrais écrans restent à vérifier à la main). Départ : complètes `w-m` (« Hors
+    /// projet », disposition `main`, onglets A et B) et `w-a` (espace du projet, plein écran), et
+    /// la fenêtre d'onglets `w-t` de `main` qui porte B, au premier plan.
+    /// Démon tué puis relancé : reconnexion, `ui.windows` identique, mêmes fenêtres. Puis relance
+    /// simulée (sortie, fenêtres fermées, liaison neuve, `launch`) : trois fenêtres, mêmes
+    /// identifiants, sortes, espaces, bornes et plein écran ; B dans `w-t`, son onglet montré
+    /// gardé ; mêmes terminaux vivants, aucun lancé ni tué ; une seule vue de B (un attachement).
+    #[cfg(unix)]
+    #[gpui::test]
+    fn windows_resume_after_daemon_kill(cx: &mut TestAppContext) {
+        use crate::daemon_link::LinkHandle;
+        use crate::daemon_link::daemon_tests::{connected, retrying};
+        use crate::tab_area::harness::{block, init};
+        use nyris_runtime::tabs;
+
+        let Some((mut daemon, conn)) = init(cx) else {
+            return;
+        };
+        // Départ écrit au démon avant toute connexion de l'app.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = crate::test_support::git_repo(dir.path());
+        let cwd = dir.path().to_str().unwrap().to_owned();
+        let seeded = {
+            let (conn, repo, cwd) = (conn.clone(), repo.to_str().unwrap().to_owned(), cwd);
+            block(cx, async move {
+                let project = conn.project_add(&repo, false).await.unwrap().id;
+                let snap = conn.project_list().await.unwrap();
+                let ws = snap
+                    .workspaces
+                    .iter()
+                    .find(|w| w.project_id == project)
+                    .unwrap();
+                let create = |ws: &str, cwd: &str| v1::TerminalCreate {
+                    cwd: cwd.into(),
+                    workspace_id: ws.into(),
+                    ..Default::default()
+                };
+                let ta = conn.terminal_create(create("", &cwd)).await.unwrap();
+                let tb = conn.terminal_create(create("", &cwd)).await.unwrap();
+                let tc = conn
+                    .terminal_create(create(&ws.id, &ws.path))
+                    .await
+                    .unwrap();
+                let mut main = tabs::add_tab(None, &ta, None, None);
+                main = tabs::add_tab(Some(main), &tb, None, None);
+                let tab_a = main.tab_of(&ta).unwrap().to_owned();
+                let tab_b = main.tab_of(&tb).unwrap().to_owned();
+                main.tab_mut(&tab_b).unwrap().window = Some("w-t".into());
+                main.activate(&tab_a);
+                conn.layout_set_in(layout::MAIN, &tabs::to_json_doc(&main), None)
+                    .await
+                    .unwrap();
+                let other = tabs::add_tab(None, &tc, None, None);
+                let name = layout::workspace_layout(&ws.id);
+                conn.layout_set_in(&name, &tabs::to_json_doc(&other), None)
+                    .await
+                    .unwrap();
+                (ws.id.clone(), [ta, tb, tc], tab_a, tab_b)
+            })
+        };
+        let (space_a, terminals, tab_a, tab_b) = seeded;
+        let mut m = WinRecord::new("w-m".into(), WinKind::Full, b(0., 0., 1200., 760.));
+        m.space = Some(String::new());
+        let mut a = WinRecord::new("w-a".into(), WinKind::Full, b(300., 200., 1000., 700.));
+        a.space = Some(space_a.clone());
+        a.state = WinState::Fullscreen;
+        let mut t = WinRecord::new("w-t".into(), WinKind::Tabs, b(80., 90., 700., 500.));
+        t.space = Some(String::new());
+        t.active_tab = Some(tab_b.clone());
+        let mut start = WindowsDoc::default();
+        start.windows = vec![m, a, t];
+        start.focused = Some("w-t".into());
+        {
+            let (conn, json) = (conn.clone(), to_json_windows(&start));
+            block(cx, async move {
+                conn.layout_set_in(layout::WINDOWS, &json, None)
+                    .await
+                    .unwrap()
+            });
+        }
+
+        let alive = |cx: &mut TestAppContext, daemon: &crate::test_support::Daemon| {
+            let conn = block(cx, daemon.connect());
+            let list = block(cx, async move { conn.terminal_list().await.unwrap() });
+            let mut ids: Vec<String> = list
+                .iter()
+                .filter(|t| !t.exited)
+                .map(|t| t.terminal_id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let mut expected_alive = terminals.to_vec();
+        expected_alive.sort();
+        assert_eq!(alive(cx, &daemon), expected_alive);
+        let stored = |cx: &mut TestAppContext, daemon: &crate::test_support::Daemon| {
+            let conn = block(cx, daemon.connect());
+            let json = block(cx, async move {
+                conn.layout_get_in(layout::WINDOWS).await.unwrap().tree_json
+            });
+            parse_windows(&json).unwrap()
+        };
+        // Écrit au démon, rien en route : le démon tient ce que l'app a en mémoire.
+        let written =
+            |cx: &mut TestAppContext, link: &Entity<Link>, daemon: &crate::test_support::Daemon| {
+                cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+                until(cx, "ui.windows écrit", |cx| {
+                    let mine = link.read_with(cx, |l, _| l.windows.doc.clone());
+                    stored(cx, daemon) == mine
+                });
+            };
+        // Les trois fenêtres, montées, telles que le départ les décrit.
+        let restored = |cx: &mut TestAppContext, link: &Entity<Link>| {
+            until(cx, "trois fenêtres montées, B montré dans w-t", |cx| {
+                let ws = wins(cx, link);
+                ws.len() == 3
+                    && ws.iter().all(|w| area_of(cx, w).is_some())
+                    && shown_tab(cx, &ws[2]).as_deref() == Some(tab_b.as_str())
+            });
+            let ws = wins(cx, link);
+            let ids: Vec<&str> = ws.iter().map(|w| w.0.as_str()).collect();
+            assert_eq!(ids, ["w-m", "w-a", "w-t"]);
+            let kinds: Vec<WinKind> = ws
+                .iter()
+                .map(|w| w.2.read_with(cx, |s, _| s.kind))
+                .collect();
+            assert_eq!(kinds, [WinKind::Full, WinKind::Full, WinKind::Tabs]);
+            let spaces: Vec<Option<String>> = ws.iter().map(|w| shown(cx, w)).collect();
+            assert_eq!(
+                spaces,
+                [
+                    Some(String::new()),
+                    Some(space_a.clone()),
+                    Some(String::new())
+                ]
+            );
+            let positions = cx.update(|cx| positions_supported(cx));
+            for (w, want, full) in [
+                (&ws[0], b(0., 0., 1200., 760.), false),
+                (&ws[1], b(300., 200., 1000., 700.), true),
+                (&ws[2], b(80., 90., 700., 500.), false),
+            ] {
+                let got = bounds_of(cx, w.1);
+                assert_eq!(got.size, want.size, "{}", w.0);
+                if positions {
+                    assert_eq!(got.origin, want.origin, "{}", w.0);
+                } else {
+                    // Spec §5.8 : sous Wayland, le compositeur place ; la CI le note.
+                    eprintln!("{} : position non restaurée (Wayland)", w.0);
+                }
+                let fullscreen = cx.update(|cx| w.1.update(cx, |_, w, _| w.is_fullscreen()));
+                assert_eq!(fullscreen.unwrap(), full, "{}", w.0);
+            }
+            // B dans la fenêtre d'onglets, son onglet montré gardé ; A seul dans la complète.
+            assert_eq!(in_scope(cx, &ws[2]), std::slice::from_ref(&tab_b));
+            assert_eq!(in_scope(cx, &ws[0]), std::slice::from_ref(&tab_a));
+            assert_eq!(shown_tab(cx, &ws[0]).as_deref(), Some(tab_a.as_str()));
+            let rec = link.read_with(cx, |l, _| {
+                l.windows
+                    .doc
+                    .windows
+                    .iter()
+                    .find(|r| r.id == "w-t")
+                    .cloned()
+            });
+            assert_eq!(rec.unwrap().active_tab.as_deref(), Some(tab_b.as_str()));
+            // Une seule vue de B dans toute l'app : un seul attachement de son terminal.
+            let views_of_b: usize = ws
+                .iter()
+                .map(|w| {
+                    w.2.read_with(cx, |s, cx| {
+                        s.areas
+                            .values()
+                            .filter(|a| a.read(cx).views.contains_key(terminals[1].as_str()))
+                            .count()
+                    })
+                })
+                .sum();
+            assert_eq!(views_of_b, 1, "une vue de B");
+        };
+
+        let link = cx.update(|cx| {
+            crate::menus::init(cx);
+            Link::install(daemon.paths.clone(), cx)
+        });
+        // Horloge figée jusqu'à l'ouverture : `LAUNCH_WAIT` n'échoit pas, le document arrive à temps.
+        cx.update(|cx| launch(cx, |_, _| {}));
+        restored(cx, &link);
+        written(cx, &link, &daemon);
+        let before = stored(cx, &daemon);
+        assert_eq!(before.focused.as_deref(), Some("w-t"));
+
+        // Démon tué puis relancé (pty-host gardé) : reconnexion, rien de changé.
+        daemon.stop_daemon();
+        until(cx, "connexion perdue", |cx| retrying(&link, cx));
+        let rt = cx.update(|cx| Tokio::handle(cx));
+        rt.block_on(daemon.start_daemon());
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(cx, "reconnecté", |cx| connected(&link, cx));
+        restored(cx, &link);
+        written(cx, &link, &daemon);
+        assert_eq!(stored(cx, &daemon), before, "ui.windows identique");
+        assert_eq!(
+            alive(cx, &daemon),
+            expected_alive,
+            "aucun terminal lancé ni tué"
+        );
+
+        // Relance simulée : sortie (écritures vidées), fenêtres fermées, liaison neuve, `launch`.
+        link.update(cx, |l, _| l.begin_quit());
+        let flush = link.update(cx, |l, cx| l.flush_all(cx));
+        let flush = cx.update(|cx| cx.foreground_executor().spawn(flush));
+        wait(cx, flush);
+        for (_, handle, _) in wins(cx, &link) {
+            cx.update(|cx| handle.update(cx, |_, w, _| w.remove_window()))
+                .unwrap();
+        }
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+        drop(link);
+        cx.update(|cx| drop(cx.remove_global::<LinkHandle>()));
+        let link = cx.update(|cx| Link::install(daemon.paths.clone(), cx));
+        cx.update(|cx| launch(cx, |_, _| {}));
+        restored(cx, &link);
+        assert_eq!(
+            alive(cx, &daemon),
+            expected_alive,
+            "aucun terminal lancé ni tué"
+        );
+        written(cx, &link, &daemon);
+        assert_eq!(stored(cx, &daemon).windows, before.windows);
     }
 }

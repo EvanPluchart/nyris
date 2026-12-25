@@ -1184,9 +1184,11 @@ complète » (§5.2), et une fenêtre d'onglets a le sien dans `ui.windows` (`ac
       ferait, `action.rs:69-90`), et `every_command_has_label_and_category` exige que tout `nyris::*` soit dans
       `commands()`.
     - `FocusWindow` n'est ni dans `commands()` ni dans le keymap.
-  - `Link` repose les menus par `cx.defer(menus::set_menus)` à l'ouverture et à la fermeture d'une fenêtre, à son
-    activation (`observe_window_activation` de `track`) et au changement d'un `Shell.window_title`. Jamais depuis un
-    `render`, et jamais sous `Link::update` : `set_menus` lit le registre.
+  - `Link` repose les menus par `cx.defer(menus::set_menus)` à l'ouverture et à la fermeture d'une fenêtre et à son
+    activation (`observe_window_activation` de `track`), jamais sous `Link::update` : `set_menus` lit le registre.
+    Le changement d'un `Shell.window_title` est vu côté rendu (le titre n'est calculé que dans `Shell::render`) :
+    `menus::title_changed` y lève un drapeau, et la repose part différée, au plus une fois par 400 ms
+    (`TITLE_MENUS_DELAY`), jamais depuis le rendu lui-même (amendement T7/T8).
   - **Palette** (`jump/model.rs`) :
     - `QuickAction::OpenInNewWindow`, libellé « Ouvrir dans une nouvelle fenêtre… » ;
     - `pub(crate) enum Mode { Jump, NewWindow }`, que J4d n'a pas livré et que cette tâche crée ;

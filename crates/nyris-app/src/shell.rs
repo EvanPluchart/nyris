@@ -452,21 +452,32 @@ impl Shell {
                         {
                             window.focus(&shell.read(cx).focus_handle.clone(), cx);
                         }
-                        // Barre focalisée : les actions de carte viseraient sa ligne sélectionnée ;
-                        // elle passe sur l'espace de la fenêtre d'onglets (N4).
-                        if let Some((.., shell)) = &shell {
-                            let sidebar = shell.read(cx).sidebar.clone();
-                            if sidebar.read(cx).focus_handle().contains_focused(window, cx) {
-                                let key = if space.is_empty() {
-                                    crate::sidebar::plan::OUT_OF_PROJECT.to_owned()
-                                } else {
-                                    format!("ws:{space}")
-                                };
-                                sidebar.update(cx, |v, cx| {
-                                    v.selected = Some(key);
-                                    cx.notify();
-                                });
-                            }
+                        // Barre focalisée : les actions de carte viseraient sa ligne sélectionnée.
+                        // Le temps de l'action, elle passe sur l'espace de la fenêtre d'onglets (N4),
+                        // puis revient : la ligne de l'utilisateur ne bouge pas derrière lui (M2).
+                        let sidebar = shell.as_ref().map(|(.., s)| s.read(cx).sidebar.clone());
+                        let focused = window.focused(cx);
+                        if let (Some(sidebar), Some(focused)) = (sidebar, focused)
+                            && sidebar.read(cx).focus_handle().contains_focused(window, cx)
+                        {
+                            let key = if space.is_empty() {
+                                crate::sidebar::plan::OUT_OF_PROJECT.to_owned()
+                            } else {
+                                format!("ws:{space}")
+                            };
+                            let mine = Some(key.clone());
+                            let before = sidebar.update(cx, |v, _| v.selected.replace(key));
+                            // Synchrone : `Window::dispatch_action` différerait l'action après le
+                            // retour de la ligne.
+                            focused.dispatch_action(action.as_ref(), window, cx);
+                            sidebar.update(cx, |v, cx| {
+                                // L'action a pu choisir une autre ligne (espace oublié) : gardée.
+                                if v.selected == mine {
+                                    v.selected = before;
+                                }
+                                cx.notify();
+                            });
+                            return;
                         }
                         window.dispatch_action(action, cx)
                     })

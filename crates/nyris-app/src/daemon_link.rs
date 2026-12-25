@@ -1564,7 +1564,7 @@ pub(crate) mod tests {
 }
 
 #[cfg(all(test, unix))]
-mod daemon_tests {
+pub(crate) mod daemon_tests {
     use std::time::{Duration, Instant};
 
     use gpui::TestAppContext;
@@ -1590,11 +1590,11 @@ mod daemon_tests {
         }
     }
 
-    fn connected(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
+    pub(crate) fn connected(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
         link.read_with(cx, |l, _| matches!(l.daemon, DaemonState::Connected(_)))
     }
 
-    fn retrying(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
+    pub(crate) fn retrying(link: &Entity<Link>, cx: &mut TestAppContext) -> bool {
         link.read_with(cx, |l, _| matches!(l.daemon, DaemonState::Retrying { .. }))
     }
 
