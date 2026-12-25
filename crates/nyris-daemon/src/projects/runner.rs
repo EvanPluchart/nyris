@@ -458,8 +458,8 @@ fn track(ctx: &OpCtx, workspace_id: &str, terminal: &str) -> rusqlite::Result<bo
     Ok(written)
 }
 
-/// `SetupRun` : lance ou relance le setup de l'espace, relu dans son worktree ; sans script, retient
-/// seulement la confiance des commandes d'onglet (« Revoir »). Tenu par la barrière
+/// `SetupRun` : lance ou relance le setup de l'espace, relu dans son worktree ; `trust_only` ou sans
+/// script, retient seulement la confiance (« Revoir »). Tenu par la barrière
 /// d'écriture (`mutates`).
 pub(crate) async fn setup_run(
     ctx: &OpCtx,
@@ -469,8 +469,9 @@ pub(crate) async fn setup_run(
     let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
     let setup = Setup::load(Path::new(&ws.path), hooks).await?;
     let script = setup.approve(&ctx.projects.db(), &checkout.id, &req.approved_hash, false)?;
-    // Commandes d'onglet seules (« Revoir ») : la confiance est retenue, aucun setup ne part.
-    if !script.text().is_empty() {
+    // « Revoir » (`trust_only`), ou commandes d'onglet seules : la confiance est retenue, aucun setup
+    // ne part.
+    if !req.trust_only && !script.text().is_empty() {
         start_setup(ctx, &ws, &script).await?;
     }
     Ok(v1::response::Result::Ok(v1::Empty {}))
@@ -799,6 +800,7 @@ mod tests {
             let run = v1::SetupRun {
                 workspace_id: "w".into(),
                 approved_hash: crate::projects::trust::hash("make"),
+                ..Default::default()
             };
             assert_eq!(setup_run(&ctx, run).await.unwrap_err().code, "not_found");
             let script = approved(&ctx, "make");

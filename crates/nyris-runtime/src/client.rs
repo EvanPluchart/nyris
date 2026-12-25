@@ -703,6 +703,22 @@ impl Connection {
         let run = v1::SetupRun {
             workspace_id: workspace_id.into(),
             approved_hash: approved_hash.into(),
+            trust_only: false,
+        };
+        self.worktree_ok(Method::SetupRun(run)).await
+    }
+
+    /// Retient la confiance du contenu d'empreinte `approved_hash` de l'espace, sans lancer son setup
+    /// (démon qui annonce `CAP_SETUP_TRUST_ONLY`).
+    pub async fn setup_trust(
+        &self,
+        workspace_id: &str,
+        approved_hash: &str,
+    ) -> Result<(), ClientError> {
+        let run = v1::SetupRun {
+            workspace_id: workspace_id.into(),
+            approved_hash: approved_hash.into(),
+            trust_only: true,
         };
         self.worktree_ok(Method::SetupRun(run)).await
     }

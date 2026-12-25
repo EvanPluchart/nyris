@@ -772,9 +772,12 @@ async fn run_setup(
     }
     let skipped = if skip || (setup.is_empty() && !setup.needs_trust()) {
         String::new()
-    } else if ask {
+    } else if ask && !setup.is_empty() {
         // Le checkout principal n'a pas de setup, la branche si : la question n'a pas été posée.
         "setup_trust_mismatch".to_owned()
+    } else if ask {
+        // Commandes d'onglet seules : aucun setup sauté, `default_tabs_not_run` le dit.
+        String::new()
     } else {
         approve_and_start(ctx, op, req, checkout, ws, &setup, warnings).await?
     };
@@ -813,6 +816,8 @@ async fn approve_and_start(
     );
     let script = match approved {
         Ok(script) => script,
+        // Sans script, aucun setup sauté : `default_tabs_not_run` dit ce qui ne part pas.
+        Err(e) if e.code == "setup_trust_mismatch" && setup.is_empty() => return Ok(String::new()),
         Err(e) if e.code == "setup_trust_mismatch" => return Ok(e.code),
         Err(e) => return failed(e, warnings),
     };

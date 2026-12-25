@@ -1064,7 +1064,8 @@ async fn changed_default_tabs_in_branch_not_run() {
     };
     let result = created(&f.conn, req).await;
     assert_eq!(result.warnings, ["default_tabs_not_run"], "{result:?}");
-    assert_eq!(result.setup_skipped, "setup_trust_mismatch");
+    // Aucun script de setup : rien de sauté à dire, l'app parle des onglets.
+    assert_eq!(result.setup_skipped, "");
     let tabs = tab_terminals(&f.conn, &result.workspace_id).await;
     assert_eq!(tabs.len(), 2, "{tabs:?}");
     let screen = typed_marker(&f.conn, &tabs[0].terminal_id).await;
@@ -1154,4 +1155,70 @@ async fn skip_with_trusted_tabs_runs_commands() {
     let ws = ws.unwrap();
     assert_eq!(ws.setup_state, "");
     assert!(!Path::new(&ws.path).join("setup-lance").exists());
+}
+
+/// Empreinte du contenu de l'espace `ws`, telle que « Revoir » la montre.
+async fn hash_of(f: &Fixture, ws: &str) -> String {
+    let req = v1::WorkspaceCreatePreview {
+        project_id: f.project.clone(),
+        workspace_id: ws.into(),
+        ..Default::default()
+    };
+    let preview = f.conn.workspace_create_preview(req).await.unwrap();
+    preview.setup.unwrap().hash
+}
+
+/// « Revoir » après un `skip` (`trust_only`) : la confiance est retenue, rien ne part ; « Relancer le
+/// setup » lance ensuite le setup sans redemander. Un ancien client (`setup_run` avec l'empreinte)
+/// garde le comportement d'avant : le setup part.
+#[tokio::test]
+async fn revoir_after_skip_runs_nothing() {
+    let mut home = Home::new().await;
+    let f = home
+        .with_worktree("wt", &format!("{}{TABS}", yaml("touch setup-lance")))
+        .await;
+    let skipped = |name: &str| v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: name.into(),
+        setup: "skip".into(),
+        ..Default::default()
+    };
+    let result = created(&f.conn, skipped("a")).await;
+    assert_eq!(result.warnings, ["default_tabs_not_run"], "{result:?}");
+    let ws = result.workspace_id;
+    let hash = hash_of(&f, &ws).await;
+    assert_eq!(
+        code(f.conn.setup_trust(&ws, "faux").await),
+        "setup_trust_mismatch"
+    );
+    f.conn.setup_trust(&ws, &hash).await.unwrap();
+    let s = snapshot(&f.conn).await;
+    let row = s.workspaces.iter().find(|w| w.id == ws).unwrap();
+    assert_eq!(row.setup_state, "", "aucun setup lancé");
+    assert!(!Path::new(&row.path).join("setup-lance").exists());
+    let list = f.conn.terminal_list().await.unwrap();
+    let setup = list
+        .iter()
+        .filter(|t| t.workspace_id == ws && t.tab_title.is_empty());
+    assert_eq!(setup.count(), 0, "aucun terminal « Setup »");
+    // « Relancer le setup » : la confiance retenue suffit.
+    f.conn.setup_run(&ws, "").await.unwrap();
+    let path = set_up(&f.conn, &ws).await;
+    assert!(path.join("setup-lance").exists());
+
+    // Ancien client : l'empreinte passée à `setup_run` lance aussi le setup.
+    std::fs::write(
+        f.repo.join("orca.yaml"),
+        format!("{}{TABS}", yaml("touch autre")),
+    )
+    .unwrap();
+    common::git(&f.repo, &["commit", "-q", "-a", "-m", "autre"]);
+    let result = created(&f.conn, skipped("b")).await;
+    let ws = result.workspace_id;
+    f.conn
+        .setup_run(&ws, &hash_of(&f, &ws).await)
+        .await
+        .unwrap();
+    let path = set_up(&f.conn, &ws).await;
+    assert!(path.join("autre").exists());
 }

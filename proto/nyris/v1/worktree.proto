@@ -153,4 +153,7 @@ message ProjectSettingsSet {
 }
 // `kind` : `setup`, `archive` ou `commands`.
 message HookTrust { string project_id = 1; string file = 2; string kind = 3; string hash = 4; bool always = 5; }
-message SetupRun { string workspace_id = 1; string approved_hash = 2; }
+// `trust_only` (`CAP_SETUP_TRUST_ONLY`) : retient seulement la confiance du contenu approuvé, sans lancer
+// le setup (« Revoir » des commandes d'onglet). Un ancien démon l'ignore : l'app ne l'envoie qu'à un
+// démon qui l'annonce.
+message SetupRun { string workspace_id = 1; string approved_hash = 2; bool trust_only = 3; }

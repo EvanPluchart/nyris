@@ -318,7 +318,7 @@ pub(crate) fn finish(
             trust::changed_toast(shell.clone(), conn.clone(), id, approved, cx);
         } else if !tabs_not_run.is_empty() && result.setup_skipped.is_empty() {
             let text = "Commandes des onglets par défaut non lancées";
-            trust::review_toast(text, shell.clone(), conn.clone(), id, approved, cx);
+            trust::review_toast(text, true, shell.clone(), conn.clone(), id, approved, cx);
         }
         if !activate || result.workspace_id.is_empty() {
             return;
@@ -933,7 +933,7 @@ impl NewWorkspace {
             }
             view.update(cx, |v, cx| v.send(req, window, cx)).ok();
         };
-        trust::prompt_setup(&setup, on, window, cx);
+        trust::prompt_setup(&setup, false, on, window, cx);
         true
     }
 
