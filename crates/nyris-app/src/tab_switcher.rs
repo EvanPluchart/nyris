@@ -6,17 +6,18 @@
 //! commande active directement l'onglet d'avant.
 
 use gpui::{
-    Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
+    App, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
     ModifiersChangedEvent, ParentElement as _, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, actions, div, prelude::*,
 };
 use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _, h_flex, v_flex};
-use nyris_runtime::tabs::Doc;
+use nyris_runtime::tabs::{Doc, Tab};
 use serde_json::Value;
 
 use crate::menus::AppSettings;
 use crate::settings::Settings;
 use crate::shell::Shell;
+use crate::space_doc::Scope;
 use crate::tab_area::TabArea;
 
 // Hors de la palette : Ctrl-Maj-Tab et les touches de la surcouche ouverte.
@@ -68,12 +69,24 @@ impl CtrlTabOrder {
     }
 }
 
-/// Onglets de `doc` dans l'ordre de Ctrl-Tab, l'actif d'abord. `Mru` : puis `mru` du plus récent au
-/// plus ancien (les absents du document sautés), puis les onglets jamais vus, dans l'ordre de la
-/// barre. `Sequential` : l'ordre de la barre à partir de l'actif.
-pub(crate) fn switch_order(doc: &Doc, order: CtrlTabOrder) -> Vec<String> {
-    let bar: Vec<&str> = doc.tabs.iter().map(|t| t.id.as_str()).collect();
-    let active = doc.active.as_deref().filter(|a| bar.contains(a));
+/// Onglets de `doc` gardés par `keep`, dans l'ordre de Ctrl-Tab, `current` d'abord (le montré de la
+/// fenêtre qui ouvre la surcouche). `Mru` : puis `mru` du plus récent au plus ancien (les absents
+/// sautés), puis les onglets jamais vus, dans l'ordre de la barre. `Sequential` : l'ordre de la
+/// barre à partir de `current`. Fenêtre complète : tous les onglets de l'espace (spec §5.11) ;
+/// fenêtre d'onglets : les siens (décision 21).
+pub(crate) fn switch_order(
+    doc: &Doc,
+    order: CtrlTabOrder,
+    current: Option<&str>,
+    keep: impl Fn(&Tab) -> bool,
+) -> Vec<String> {
+    let bar: Vec<&str> = doc
+        .tabs
+        .iter()
+        .filter(|t| keep(t))
+        .map(|t| t.id.as_str())
+        .collect();
+    let active = current.filter(|a| bar.contains(a));
     let ids: Vec<&str> = match order {
         CtrlTabOrder::Sequential => {
             let at = active
@@ -136,14 +149,20 @@ pub(crate) fn recent_tab(
         .map_or(CtrlTabOrder::Mru, |s| {
             CtrlTabOrder::from_settings(&s.settings)
         });
-    let tabs = area
-        .read(cx)
-        .doc
-        .read(cx)
-        .doc
-        .as_ref()
-        .map(|d| switch_order(d, order))
-        .unwrap_or_default();
+    let tabs = {
+        let area = area.read(cx);
+        let space = area.doc.read(cx);
+        let current = space.shown(&area.scope).map(|t| t.id.as_str());
+        let keep = |t: &Tab| match &area.scope {
+            Scope::Full => true,
+            scope => space.scope_of(&t.id) == *scope,
+        };
+        space
+            .doc
+            .as_ref()
+            .map(|d| switch_order(d, order, current, keep))
+            .unwrap_or_default()
+    };
     let n = tabs.len();
     if n < 2 {
         return;
@@ -152,7 +171,7 @@ pub(crate) fn recent_tab(
     // Ctrl non tenu : palette, menu ; l'onglet visé, tout de suite.
     if !window.modifiers().control {
         let tab = tabs[selected].clone();
-        area.update(cx, |a, cx| a.activate(tab, window, cx));
+        go(&area, tab, window, cx);
         return;
     }
     let focus = cx.focus_handle();
@@ -201,7 +220,7 @@ pub(crate) fn close(shell: &mut Shell, commit: bool, window: &mut Window, cx: &m
     cx.notify();
     if commit {
         let tab = s.tabs[s.selected].clone();
-        s.area.update(cx, |a, cx| a.activate(tab, window, cx));
+        go(&s.area, tab, window, cx);
         // Onglet sans panneau focalisable : la racine plutôt qu'un focus hors de l'arbre.
         if s.focus.is_focused(window) {
             window.focus(&shell.focus_handle, cx);
@@ -209,6 +228,20 @@ pub(crate) fn close(shell: &mut Shell, commit: bool, window: &mut Window, cx: &m
     } else if s.focus.is_focused(window) {
         // Focus parti ailleurs (clic) : il y reste.
         window.focus(s.restore.as_ref().unwrap_or(&shell.focus_handle), cx);
+    }
+}
+
+/// L'onglet validé : dans la portée de `area`, activé là ; sinon sa fenêtre au premier plan.
+fn go(area: &Entity<TabArea>, tab: String, window: &mut Window, cx: &mut App) {
+    let (mine, space) = {
+        let area = area.read(cx);
+        (
+            area.doc.read(cx).scope_of(&tab) == area.scope,
+            area.space(cx),
+        )
+    };
+    if mine || !crate::windows::reveal(&space, Some(&tab), cx) {
+        area.update(cx, |a, cx| a.activate(tab, window, cx));
     }
 }
 
@@ -382,14 +415,17 @@ mod tests {
     #[test]
     fn switch_order_mru() {
         let d = doc(&["A", "B", "C", "D"], "C", &["A", "D", "C"]);
-        assert_eq!(switch_order(&d, CtrlTabOrder::Mru), ["C", "D", "A", "B"]);
+        assert_eq!(
+            switch_order(&d, CtrlTabOrder::Mru, d.active.as_deref(), |_| true),
+            ["C", "D", "A", "B"]
+        );
     }
 
     #[test]
     fn switch_order_sequential() {
         let d = doc(&["B", "D", "A", "C"], "A", &["C", "B"]);
         assert_eq!(
-            switch_order(&d, CtrlTabOrder::Sequential),
+            switch_order(&d, CtrlTabOrder::Sequential, d.active.as_deref(), |_| true),
             ["A", "C", "B", "D"]
         );
     }
@@ -397,12 +433,43 @@ mod tests {
     #[test]
     fn switch_order_handles_stale_mru() {
         let d = doc(&["A", "B", "C"], "B", &[]);
-        assert_eq!(switch_order(&d, CtrlTabOrder::Mru), ["B", "A", "C"]);
+        assert_eq!(
+            switch_order(&d, CtrlTabOrder::Mru, d.active.as_deref(), |_| true),
+            ["B", "A", "C"]
+        );
         let d = doc(&["A", "B", "C"], "C", &["X", "B"]);
-        assert_eq!(switch_order(&d, CtrlTabOrder::Mru), ["C", "B", "A"]);
+        assert_eq!(
+            switch_order(&d, CtrlTabOrder::Mru, d.active.as_deref(), |_| true),
+            ["C", "B", "A"]
+        );
         let d = doc(&["A"], "A", &["A"]);
-        assert_eq!(switch_order(&d, CtrlTabOrder::Mru), ["A"]);
-        assert_eq!(switch_order(&d, CtrlTabOrder::Sequential), ["A"]);
+        assert_eq!(
+            switch_order(&d, CtrlTabOrder::Mru, d.active.as_deref(), |_| true),
+            ["A"]
+        );
+        assert_eq!(
+            switch_order(&d, CtrlTabOrder::Sequential, d.active.as_deref(), |_| true),
+            ["A"]
+        );
+    }
+
+    #[test]
+    fn switch_order_puts_current_first() {
+        let d = doc(&["A", "B", "C"], "A", &["A", "B", "C"]);
+        assert_eq!(
+            switch_order(&d, CtrlTabOrder::Mru, Some("B"), |_| true),
+            ["B", "C", "A"]
+        );
+    }
+
+    #[test]
+    fn switch_order_in_tab_window_lists_its_tabs() {
+        let d = doc(&["A", "B", "C", "D"], "A", &["A", "B", "C", "D"]);
+        let keep = |t: &Tab| t.id == "B" || t.id == "D";
+        assert_eq!(
+            switch_order(&d, CtrlTabOrder::Mru, Some("B"), keep),
+            ["B", "D"]
+        );
     }
 
     #[test]

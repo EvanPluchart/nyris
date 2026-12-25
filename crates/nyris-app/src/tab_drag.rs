@@ -18,7 +18,7 @@ use gpui_kit::base::dock::DropPlaceholderBounds;
 use gpui_kit::component::ActiveTheme as _;
 use nyris_runtime::tabs::Side;
 
-use crate::space_doc::SpaceDoc;
+use crate::space_doc::{Scope, SpaceDoc};
 use crate::tab_area::TabArea;
 
 /// Distance avant qu'un glisser compte : en deçà, un relâché vaut un clic (gpui démarre à 2 px).
@@ -50,8 +50,8 @@ pub(crate) fn press_pane(pressed: &Pressed, at: Point<Pixels>) {
 
 /// Ce qu'un glisser dépose sur une feuille : un onglet (fondu) ou un panneau (déplacé).
 pub(crate) trait Dropped: Clone + 'static {
-    /// Rien à déposer sur la feuille `leaf` de `doc`.
-    fn skip(&self, leaf: &str, doc: &SpaceDoc) -> bool;
+    /// Rien à déposer sur la feuille `leaf` de la portée `scope` de `doc`.
+    fn skip(&self, leaf: &str, doc: &SpaceDoc, scope: &Scope) -> bool;
     /// Déposé au côté `hint` de l'onglet montré `into` : une écriture, ou un refus (toast).
     fn drop_in(
         &self,
@@ -65,8 +65,8 @@ pub(crate) trait Dropped: Clone + 'static {
 impl Dropped for DraggedTab {
     /// L'onglet montré lui-même, ou un onglet d'un autre document (le flottant sous la barre
     /// principale).
-    fn skip(&self, _: &str, doc: &SpaceDoc) -> bool {
-        doc.shown().is_some_and(|t| t.id == self.tab)
+    fn skip(&self, _: &str, doc: &SpaceDoc, scope: &Scope) -> bool {
+        doc.shown(scope).is_some_and(|t| t.id == self.tab)
             || doc.doc.as_ref().is_none_or(|d| d.tab(&self.tab).is_none())
     }
 
@@ -93,7 +93,7 @@ impl DraggedPane {
 
 impl Dropped for DraggedPane {
     /// Sa propre feuille, ou un panneau d'un autre document.
-    fn skip(&self, leaf: &str, doc: &SpaceDoc) -> bool {
+    fn skip(&self, leaf: &str, doc: &SpaceDoc, _: &Scope) -> bool {
         leaf == self.leaf || !self.in_doc(doc)
     }
 
@@ -242,7 +242,7 @@ impl TabArea {
         dragged: &D,
         cx: &mut Context<Self>,
     ) {
-        let skip = dragged.skip(leaf, self.doc.read(cx));
+        let skip = dragged.skip(leaf, self.doc.read(cx), &self.scope);
         let side = (!skip && bounds.contains(&position) && started(self.press_origin(), position))
             .then(|| drop_zone(bounds, position))
             .flatten();
@@ -288,7 +288,7 @@ impl TabArea {
         if !started(self.press_origin(), window.mouse_position()) {
             return;
         }
-        let Some(into) = self.doc.read(cx).shown().map(|t| t.id.clone()) else {
+        let Some(into) = self.shown_id(cx) else {
             return;
         };
         let merged = self

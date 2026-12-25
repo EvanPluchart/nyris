@@ -22,6 +22,7 @@ use crate::menus::show_toast;
 use crate::shell::Shell;
 use crate::sidebar::{delete, model as projects, new_workspace, project_conn};
 use crate::tab_title::folder;
+use crate::windows::doc::WinKind;
 use model::{Candidates, Filter, Kind, MORE_STEP, QuickAction, SECTION_CAP, Target};
 
 // Hors registre (comme `sidebar::`) : clavier de la palette, contexte `JumpPalette`.
@@ -130,6 +131,13 @@ impl JumpPalette {
             .unwrap_or_default();
         let current = shell.current_space(cx);
         let history = shell.recent_spaces(cx);
+        // Onglet montré par cette fenêtre (sa portée), omis des « Onglets récents ».
+        let shown_here = shell.workspace.as_ref().and_then(|area| {
+            let area = area.read(cx);
+            Some(area.doc.read(cx).shown(&area.scope)?.id.clone())
+        });
+        // Fenêtre d'onglets de chaque onglet, par espace.
+        let mut windows: HashMap<String, HashMap<String, String>> = HashMap::new();
         // Les documents des espaces supprimés restent à la liaison : `candidates` les écarte.
         let docs: Vec<_> = Link::global(cx)
             .map(|link| {
@@ -143,6 +151,15 @@ impl JumpPalette {
                         };
                         let doc = doc.read(cx);
                         let tabs = doc.doc.clone()?;
+                        let held: HashMap<String, String> = tabs
+                            .tabs
+                            .iter()
+                            .filter_map(|t| match doc.scope_of(&t.id) {
+                                crate::space_doc::Scope::Window(w) => Some((t.id.clone(), w)),
+                                crate::space_doc::Scope::Full => None,
+                            })
+                            .collect();
+                        windows.insert(space.clone(), held);
                         let dirs = tabs
                             .tabs
                             .iter()
@@ -159,7 +176,12 @@ impl JumpPalette {
                     .collect()
             })
             .unwrap_or_default();
-        self.candidates = Some(model::candidates(&snap, &docs, &history, &current));
+        let mut c = model::candidates(&snap, &docs, &history, &current);
+        for t in &mut c.tabs {
+            t.window = windows.get(&t.space).and_then(|w| w.get(&t.tab)).cloned();
+        }
+        c.current_tab = shown_here.map(|t| (current.clone(), t));
+        self.candidates = Some(c);
         cx.notify();
     }
 
@@ -201,7 +223,24 @@ impl JumpPalette {
         match target {
             Target::Space(id) => {
                 window.close_dialog(cx);
-                shell.update(cx, |s, cx| s.activate_workspace(&id, true, window, cx));
+                shell.update(cx, |s, cx| {
+                    // Fenêtre d'onglets : la complète de son espace change d'espace, elle non (C5).
+                    if s.kind == WinKind::Tabs {
+                        let full = crate::windows::full_window_of(&s.current_space(cx), cx);
+                        cx.spawn(async move |_, cx| {
+                            let Some(handle) = full.await else {
+                                return;
+                            };
+                            cx.update(|cx| {
+                                crate::windows::activate(handle, cx);
+                                crate::windows::show_space(handle, &id, cx);
+                            });
+                        })
+                        .detach();
+                    } else {
+                        s.activate_workspace(&id, true, window, cx)
+                    }
+                });
             }
             Target::Tab { space, tab } => {
                 window.close_dialog(cx);
@@ -325,17 +364,43 @@ impl JumpPalette {
 
 /// Onglet `tab` de l'espace `space` : dans l'affiché, activé ; ailleurs, retenu actif dans son
 /// document puis l'espace affiché.
-fn activate_tab(
+pub(crate) fn activate_tab(
     shell: &mut Shell,
     space: &str,
     tab: String,
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
+    // Dans la portée de cette fenêtre : activé ici. Tenu par une autre (fenêtre d'onglets, ou la
+    // complète vue d'une fenêtre d'onglets) : elle passe devant et le montre.
     if shell.shown_space(cx).as_deref() == Some(space)
-        && let Some(ws) = &shell.workspace
+        && let Some(ws) = shell.workspace.clone()
     {
-        ws.update(cx, |ws, cx| ws.activate(tab, window, cx));
+        let mine = {
+            let ws = ws.read(cx);
+            ws.doc.read(cx).scope_of(&tab) == ws.scope
+        };
+        if mine {
+            ws.update(cx, |ws, cx| ws.activate(tab, window, cx));
+            return;
+        }
+    }
+    if crate::windows::reveal(space, Some(&tab), cx) {
+        return;
+    }
+    // Fenêtre d'onglets : jamais d'autre espace chez elle ; la complète de l'espace s'ouvre sur
+    // l'onglet.
+    if shell.kind == WinKind::Tabs {
+        if let Some(doc) = crate::windows::space_doc(space, cx) {
+            doc.update(cx, |d, cx| d.activate(&tab, cx));
+        }
+        let full = crate::windows::full_window_of(space, cx);
+        cx.spawn(async move |_, cx| {
+            if let Some(handle) = full.await {
+                cx.update(|cx| crate::windows::activate(handle, cx));
+            }
+        })
+        .detach();
         return;
     }
     // Montré par une autre fenêtre : elle passe devant, son onglet actif ne change pas (un espace

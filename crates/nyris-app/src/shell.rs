@@ -26,14 +26,15 @@ use crate::commands::{
     GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
     HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig, MovePaneToNewTab,
-    MoveSpaceToNewWindow, MoveTabLeft, MoveTabRight, MoveTabToSplit, NewTerminal, NewWindow,
-    NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenJumpPalette, OpenPalette,
-    OpenQuickCommands, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace, ProjectSettings,
-    RecentTab, RemoveProject, RenamePane, RenameTab, RenameWorkspace, ResetLayout, RetryDaemon,
-    RevealWorkspace, RunSetup, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind,
-    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll,
-    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab,
-    TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread, ToggleZoomPane,
+    MoveSpaceToNewWindow, MoveTabLeft, MoveTabRight, MoveTabToNewWindow, MoveTabToSplit,
+    NewTerminal, NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenJumpPalette,
+    OpenPalette, OpenQuickCommands, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace,
+    ProjectSettings, RecentTab, RemoveProject, RenamePane, RenameTab, RenameWorkspace, ResetLayout,
+    RetryDaemon, ReturnTabToMainWindow, RevealWorkspace, RunSetup, SplitDown, SplitRight,
+    TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
+    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
+    ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
+    ToggleZoomPane,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::DaemonState;
@@ -54,7 +55,7 @@ use crate::sidebar::{
     add, clone, delete, drag, import, menu, new_workspace, pending, project_settings, setup_invite,
     trust,
 };
-use crate::space_doc::SpaceDoc;
+use crate::space_doc::{Scope, SpaceDoc};
 use crate::tab_area::{Emptied, SpaceGone, TabArea};
 use crate::tab_bar::OpenMenu as OpenTabMenu;
 use crate::tab_switcher::{self, RecentTabBack, TabSwitcher};
@@ -128,7 +129,8 @@ impl WindowInit {
 pub struct Shell {
     /// Identifiant de la fenêtre dans `ui.windows`.
     pub(crate) window_id: String,
-    #[allow(dead_code)] // J4c T4 (fenêtres d'onglets).
+    /// Complète, ou fenêtre d'onglets : sans barre de gauche, sa zone ne montre que ses onglets
+    /// (`Scope::Window`), les actions d'espace vont à la fenêtre complète de l'espace (C5).
     pub(crate) kind: WinKind,
     /// Espace du premier branchement, pris par lui.
     start: Option<StartSpace>,
@@ -178,6 +180,8 @@ pub struct Shell {
     _areas: HashMap<SharedString, Subscription>,
     /// Observateur « vide » et abonnement `SpaceGone` de l'espace affiché, refaits à chaque changement.
     _watch: Option<[Subscription; 2]>,
+    /// Fenêtre d'onglets : sa zone vidée (`Emptied`), la fenêtre se ferme.
+    _emptied: Option<Subscription>,
     /// Flottant vidé ; instantané relu ; espace choisi dans la barre ; focus perdu ; état et
     /// événements de la liaison ; focus entré dans la barre d'onglets.
     _observe: [Subscription; 7],
@@ -226,7 +230,8 @@ impl Shell {
         // Le flottant est partagé : branché par la première fenêtre, jamais relu par les suivantes
         // (C4).
         let ready = link.read(cx).ready();
-        let empty = init.space == StartSpace::Empty;
+        // Fenêtre d'onglets : jamais `main` en attendant, sa zone est montée plus bas.
+        let empty = init.space == StartSpace::Empty || init.kind == WinKind::Tabs;
         let (main, floating, projects) = link.update(cx, |link, cx| {
             let floating = if link.docs().any(|(name, _)| name == layout::FLOATING) {
                 link.doc_entry(layout::FLOATING, "", false, cx)
@@ -244,7 +249,7 @@ impl Shell {
         let regions: [FocusHandle; 4] = std::array::from_fn(|_| cx.focus_handle());
         let workspace = main.map(|main| {
             let name = main.read(cx).name.clone();
-            (name, Self::area(main, &regions, window, cx))
+            (name, Self::area(main, &regions, Scope::Full, window, cx))
         });
         let floating = cx.new(|cx| Floating::new(floating, window, cx));
         // État du démon : la barre d'état le montre.
@@ -284,6 +289,9 @@ impl Shell {
                 .collect();
             if gone {
                 shell.fall_back(window, cx);
+                if shell.kind == WinKind::Tabs {
+                    return;
+                }
             }
             if !dropped.is_empty() {
                 for name in &dropped {
@@ -330,14 +338,14 @@ impl Shell {
             let observe = cx.observe(ws, |shell, _, cx| shell.schedule_parking(cx));
             (name.clone(), observe)
         });
-        Self {
+        let mut shell = Self {
             window_id: init.id.clone(),
             kind: init.kind,
             start: Some(init.space.clone()),
             link,
             focus_handle,
             regions,
-            sidebar_open: true,
+            sidebar_open: init.kind == WinKind::Full,
             areas: workspace.iter().cloned().collect(),
             workspace: workspace.map(|(_, ws)| ws),
             floating,
@@ -356,20 +364,113 @@ impl Shell {
             status_menu: None,
             _areas: observe.into_iter().collect(),
             _watch: watch,
+            _emptied: None,
             _observe: [emptied, gone, activate, lost, state, events, bar],
+        };
+        if let (WinKind::Tabs, StartSpace::Space(space)) = (init.kind, &init.space) {
+            shell.mount_tabs(space, window, cx);
         }
+        shell
     }
 
-    /// Zone d'onglets de `doc`, sa barre dans la région « Onglets ».
+    /// Fenêtre d'onglets : la zone de ses onglets dans le document de `space` (celui de la liaison).
+    /// Relu seulement si aucune fenêtre complète ne montre l'espace et qu'il n'a jamais été chargé :
+    /// sinon une relecture chevaucherait l'écriture de la clé ou un chargement en cours.
+    fn mount_tabs(&mut self, space: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let name = Self::layout_of(space);
+        let dir = self
+            .projects
+            .read(cx)
+            .snapshot()
+            .and_then(|s| s.workspaces.iter().find(|w| w.id == space))
+            .map(|w| w.path.clone())
+            .unwrap_or_default();
+        let shown = self.link.read(cx).window_showing(space).is_some();
+        let doc = self.link.update(cx, |link, cx| {
+            let doc = link.doc_entry(&name, &dir, false, cx);
+            if !shown && doc.read(cx).loaded.count == 0 {
+                link.doc(&name, &dir, false, cx)
+            } else {
+                doc
+            }
+        });
+        // Ouverte hors de `load_windows` et d'`open_tab_window` (enregistrement posé à la main) :
+        // vivante pour son document dès maintenant. Sans écriture.
+        let id = self.window_id.clone();
+        if !doc.read(cx).windows.contains_key(&id) {
+            doc.update(cx, |d, cx| d.attach_window(id, None, cx));
+        }
+        let scope = Scope::Window(self.window_id.clone());
+        let area = Self::area(doc, &self.regions, scope, window, cx);
+        let name = SharedString::from(name);
+        let observe = cx.observe(&area, |shell, _, cx| shell.schedule_parking(cx));
+        self._areas.insert(name.clone(), observe);
+        self.areas.insert(name, area.clone());
+        self._watch = Some(Self::watch(&area, window, cx));
+        self._emptied = Some(
+            cx.subscribe_in(&area, window, |_, _, _: &Emptied, window, _| {
+                window.remove_window()
+            }),
+        );
+        // Document déjà chargé (montré par la complète, restauré) : ses vues tout de suite.
+        area.update(cx, |a, cx| a.sync(window, cx));
+        self.workspace = Some(area);
+        self.sidebar
+            .update(cx, |v, _| v.active = Some(space.to_owned()));
+    }
+
+    /// Fenêtre d'onglets : `action` (une action d'espace) envoyée à la fenêtre complète de son
+    /// espace, ouverte au besoin et mise au premier plan (C5) ; vrai. Ailleurs : faux, rien.
+    pub(crate) fn forward_to_full(
+        &mut self,
+        action: Box<dyn gpui::Action>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.kind != WinKind::Tabs {
+            return false;
+        }
+        let space = self.current_space(cx);
+        let full = crate::windows::full_window_of(&space, cx);
+        cx.spawn(async move |_, cx| {
+            let Some(handle) = full.await else {
+                return;
+            };
+            cx.update(|cx| {
+                crate::windows::activate(handle, cx);
+                let shell = Link::global(cx).and_then(|l| {
+                    let l = l.read(cx);
+                    l.shells().into_iter().find(|(_, h, _)| *h == handle)
+                });
+                handle
+                    .update(cx, |_, window, cx| {
+                        // Sans focus (fenêtre neuve), l'action partirait de la racine de gpui,
+                        // au-dessus des écouteurs de la coquille.
+                        if window.focused(cx).is_none()
+                            && let Some((.., shell)) = &shell
+                        {
+                            window.focus(&shell.read(cx).focus_handle.clone(), cx);
+                        }
+                        window.dispatch_action(action, cx)
+                    })
+                    .ok();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// Zone d'onglets de la portée `scope` de `doc`, sa barre dans la région « Onglets ».
     fn area(
         doc: Entity<SpaceDoc>,
         regions: &[FocusHandle; 4],
+        scope: Scope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TabArea> {
         let region = regions[Region::Tabs as usize].clone();
         cx.new(|cx| {
-            let mut area = TabArea::for_doc(doc, window, cx);
+            let mut area = TabArea::for_doc(doc, scope, window, cx);
             area.region = Some(region);
             area
         })
@@ -463,6 +564,11 @@ impl Shell {
     /// Repli de l'espace affiché disparu : « Hors projet », ou l'état vide s'il est montré ailleurs
     /// (jamais le focus volé par l'autre fenêtre).
     fn fall_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Fenêtre d'onglets : son espace parti, elle se ferme.
+        if self.kind == WinKind::Tabs {
+            window.remove_window();
+            return;
+        }
         if self.shown_elsewhere("", cx).is_some() {
             if let Some(shown) = self.shown_space(cx) {
                 self.release_space(&shown, window, cx);
@@ -725,7 +831,7 @@ impl Shell {
                 area.clone()
             }
             None => {
-                let area = Self::area(doc, &self.regions, window, cx);
+                let area = Self::area(doc, &self.regions, Scope::Full, window, cx);
                 let observe = cx.observe(&area, |shell, _, cx| shell.schedule_parking(cx));
                 self._areas.insert(name.clone(), observe);
                 self.areas.insert(name, area.clone());
@@ -1129,6 +1235,10 @@ impl Shell {
 
     /// Masquer la barre de gauche qui a le focus le rend à la zone principale.
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Fenêtre d'onglets : pas de barre de gauche.
+        if self.kind == WinKind::Tabs {
+            return;
+        }
         if self.sidebar_open && self.region(Region::Sidebar).contains_focused(window, cx) {
             self.focus_main(window, cx);
         }
@@ -1209,6 +1319,12 @@ impl Shell {
         } else if focus && shown {
             self.link
                 .update(cx, |link, cx| link.doc(layout::FLOATING, "", true, cx));
+        }
+        // Fenêtre d'onglets : son espace est fixe, sa zone montée à l'ouverture ; la liaison relit
+        // les documents à la connexion.
+        if self.kind == WinKind::Tabs {
+            self.attached = true;
+            return;
         }
         self.attach(conn, offered, focus && !shown, window, cx);
     }
@@ -1334,8 +1450,16 @@ impl Render for Shell {
                 s.history_step(dir == NavigationDirection::Back, window, cx);
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|s, _: &HistoryBack, w, cx| s.history_step(true, w, cx)))
-            .on_action(cx.listener(|s, _: &HistoryForward, w, cx| s.history_step(false, w, cx)))
+            .on_action(cx.listener(|s, a: &HistoryBack, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    s.history_step(true, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &HistoryForward, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    s.history_step(false, w, cx);
+                }
+            }))
             // L'espace affiché, même sous le flottant (C13 : le bouton du toast vise son document).
             .on_action(cx.listener(|s, _: &ResetLayout, w, cx| {
                 if let Some(ws) = &s.workspace {
@@ -1343,7 +1467,11 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| crate::windows::new_window(cx)))
-            .on_action(cx.listener(|s, _: &MoveSpaceToNewWindow, w, cx| s.move_target(w, cx)))
+            .on_action(cx.listener(|s, a: &MoveSpaceToNewWindow, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    s.move_target(w, cx);
+                }
+            }))
             .on_action(cx.listener(|shell, _: &RetryDaemon, window, cx| shell.retry(window, cx)))
             .on_action(cx.listener(|_, _: &OpenPalette, window, cx| open_palette(window, cx)))
             .on_action(cx.listener(|s, _: &OpenJumpPalette, w, cx| open_jump_palette(s, w, cx)))
@@ -1378,30 +1506,84 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|s, _: &ImportFromOrca, w, cx| import::import_from_orca(s, w, cx)),
             )
-            .on_action(cx.listener(|s, _: &RenameWorkspace, w, cx| menu::rename(s, w, cx)))
-            .on_action(cx.listener(|s, _: &TogglePinWorkspace, w, cx| menu::toggle_pin(s, w, cx)))
+            .on_action(cx.listener(|s, a: &RenameWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::rename(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &TogglePinWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::toggle_pin(s, w, cx);
+                }
+            }))
             .on_action(
                 cx.listener(|s, _: &ToggleWorkspaceUnread, w, cx| menu::toggle_unread(s, w, cx)),
             )
-            .on_action(cx.listener(|s, _: &CopyWorkspacePath, w, cx| menu::copy_path(s, w, cx)))
-            .on_action(cx.listener(|s, _: &CopyWorkspaceBranch, w, cx| menu::copy_branch(s, w, cx)))
-            .on_action(cx.listener(|s, _: &RevealWorkspace, w, cx| menu::reveal(s, w, cx)))
-            .on_action(cx.listener(|s, _: &HideProject, w, cx| menu::hide_project(s, w, cx)))
-            .on_action(cx.listener(|s, _: &RemoveProject, w, cx| menu::remove_project(s, w, cx)))
-            .on_action(cx.listener(|s, _: &ForgetWorkspace, w, cx| menu::forget(s, w, cx)))
-            .on_action(cx.listener(|s, _: &NextWorkspace, w, cx| s.step_workspace(true, w, cx)))
-            .on_action(cx.listener(|s, _: &PrevWorkspace, w, cx| s.step_workspace(false, w, cx)))
-            .on_action(cx.listener(|s, _: &ToggleAllProjects, _, cx| s.toggle_all_projects(cx)))
+            .on_action(cx.listener(|s, a: &CopyWorkspacePath, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::copy_path(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &CopyWorkspaceBranch, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::copy_branch(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &RevealWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::reveal(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &HideProject, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::hide_project(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &RemoveProject, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::remove_project(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &ForgetWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::forget(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &NextWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    s.step_workspace(true, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &PrevWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    s.step_workspace(false, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &ToggleAllProjects, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    s.toggle_all_projects(cx);
+                }
+            }))
             .on_action(
                 cx.listener(|s, _: &NewWorkspace, w, cx| new_workspace::new_workspace(s, w, cx)),
             )
-            .on_action(cx.listener(|s, _: &DeleteWorkspace, w, cx| delete::delete_target(s, w, cx)))
-            .on_action(cx.listener(|s, _: &RunSetup, w, cx| trust::run_setup(s, w, cx)))
+            .on_action(cx.listener(|s, a: &DeleteWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    delete::delete_target(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &RunSetup, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    trust::run_setup(s, w, cx);
+                }
+            }))
             .on_action(
                 cx.listener(|s, _: &CloneRepository, w, cx| clone::clone_repository(s, w, cx)),
             )
-            .on_action(cx.listener(|s, _: &ProjectSettings, w, cx| {
-                project_settings::project_settings(s, w, cx)
+            .on_action(cx.listener(|s, a: &ProjectSettings, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    project_settings::project_settings(s, w, cx);
+                }
             }))
             .child(title_bar(&hints, &title, cx))
             .child(
@@ -1483,7 +1665,11 @@ fn space_alive(projects: &ProjectsModel, id: &str) -> bool {
 /// ⌘1–9 : `GoToWorkspace1`…`9` vers `Shell::go_to_workspace`.
 fn jump_actions(el: Div, cx: &mut Context<Shell>) -> Div {
     fn on<A: gpui::Action>(el: Div, n: usize, cx: &mut Context<Shell>) -> Div {
-        el.on_action(cx.listener(move |s, _: &A, w, cx| s.go_to_workspace(n, w, cx)))
+        el.on_action(cx.listener(move |s, a: &A, w, cx| {
+            if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                s.go_to_workspace(n, w, cx)
+            }
+        }))
     }
     let el = on::<GoToWorkspace1>(el, 1, cx);
     let el = on::<GoToWorkspace2>(el, 2, cx);
@@ -1537,6 +1723,8 @@ pub(crate) fn tab_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) ->
     let el = on_tab::<MoveTabRight, _>(el, ws, |ws, t, w, cx| ws.move_tab(t, 1, w, cx));
     let el = on_tab::<OpenTabMenu, _>(el, ws, |ws, t, w, cx| ws.open_menu(t, false, w, cx));
     let el = on_tab::<MoveTabToSplit, _>(el, ws, |ws, t, w, cx| ws.open_split_menu(t, w, cx));
+    let el = on_tab::<MoveTabToNewWindow, _>(el, ws, |ws, t, _, cx| ws.move_to_new_window(t, cx));
+    let el = on::<ReturnTabToMainWindow, _>(el, ws, |ws, _, cx| ws.return_to_main(cx));
     let el = on::<MovePaneToNewTab, _>(el, ws, |ws, w, cx| ws.active_pane_to_tab(w, cx));
     let el = on::<NextTab, _>(el, ws, |ws, w, cx| ws.step_tab(true, w, cx));
     let el = on::<PrevTab, _>(el, ws, |ws, w, cx| ws.step_tab(false, w, cx));

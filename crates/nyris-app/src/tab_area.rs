@@ -35,7 +35,7 @@ use crate::keymap::shortcut_text;
 use crate::menus::{AppSettings, save_settings, show_toast};
 use crate::settings::TerminalSettings;
 use crate::space_doc::{
-    DEFAULT_SIZE, DocEvent, Format, Placement, ReadOnly, SpaceDoc, exited_zero, unstarted,
+    DEFAULT_SIZE, DocEvent, Format, Placement, ReadOnly, Scope, SpaceDoc, exited_zero, unstarted,
 };
 use crate::tab_bar::{self, BarState};
 use crate::tab_drag::{DragState, DraggedPane, DropHint, Pressed, drop_target};
@@ -60,6 +60,12 @@ const DISCONNECTED_OPACITY: f32 = 0.5;
 pub struct TabArea {
     /// Document montré, seul écrivain de la disposition.
     pub(crate) doc: Entity<SpaceDoc>,
+    /// Portée montrée : la fenêtre complète, ou une fenêtre d'onglets (ses onglets seulement).
+    pub(crate) scope: Scope,
+    /// Fenêtre d'onglets : onglet montré déjà recopié dans `WinRecord.active_tab`, et `Emptied`
+    /// déjà émis.
+    recorded: Option<String>,
+    emptied: bool,
     /// Son nom (`layout::MAIN`, `layout::FLOATING`, `ws:<id>`), fixe.
     layout: SharedString,
     /// Vues des terminaux de l'onglet montré et des onglets cachés encore chauds (spec J4 §5.5 :
@@ -200,9 +206,23 @@ pub(crate) fn reset_layout(doc: Entity<SpaceDoc>, window: &mut Window, cx: &mut 
 }
 
 impl TabArea {
-    /// Vue de `doc`, qu'elle observe.
-    pub fn for_doc(doc: Entity<SpaceDoc>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe_in(&doc, window, |ws, _, window, cx| ws.sync(window, cx));
+    /// Vue de la portée `scope` de `doc`, qu'elle observe. Avec des fenêtres d'onglets, les vues
+    /// s'accordent en deux temps : celles qui sortent de la portée lâchées tout de suite, le reste
+    /// différé ; deux vues du même document se réaccordent dans un ordre que gpui ne garantit pas,
+    /// tout détachement précède ainsi tout rattachement.
+    pub fn for_doc(
+        doc: Entity<SpaceDoc>,
+        scope: Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let observe = cx.observe_in(&doc, window, |ws, doc, window, cx| {
+            if doc.read(cx).windows.is_empty() {
+                return ws.sync(window, cx);
+            }
+            ws.drop_outside(cx);
+            cx.defer_in(window, |ws, window, cx| ws.sync(window, cx));
+        });
         let events = cx.subscribe_in(&doc, window, |ws, _, event, window, cx| match event {
             DocEvent::Inserted { pane, focus } => {
                 ws.sync(window, cx);
@@ -241,6 +261,9 @@ impl TabArea {
         let layout = doc.read(cx).name.clone();
         Self {
             doc,
+            scope,
+            recorded: None,
+            emptied: false,
             layout,
             views: HashMap::new(),
             hidden: HashMap::new(),
@@ -340,7 +363,69 @@ impl TabArea {
     }
 
     fn tree<'a>(&self, cx: &'a App) -> Option<&'a Node> {
-        self.doc.read(cx).tree()
+        self.doc.read(cx).tree(&self.scope)
+    }
+
+    /// Onglets de la portée, dans l'ordre de la barre.
+    pub(crate) fn tab_ids_in_scope(&self, cx: &App) -> Vec<String> {
+        self.doc
+            .read(cx)
+            .tabs_in(&self.scope)
+            .iter()
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    /// Onglet montré par la portée.
+    pub(crate) fn shown_id(&self, cx: &App) -> Option<String> {
+        self.doc.read(cx).shown(&self.scope).map(|t| t.id.clone())
+    }
+
+    /// Place dans le document entier de l'onglet de rang `at` de la portée ; au-delà, la fin.
+    fn global_at(&self, at: usize, cx: &App) -> usize {
+        let doc = self.doc.read(cx);
+        let Some(d) = doc.doc.as_ref() else {
+            return 0;
+        };
+        doc.tabs_in(&self.scope)
+            .get(at)
+            .and_then(|t| d.tabs.iter().position(|x| x.id == t.id))
+            .unwrap_or(d.tabs.len())
+    }
+
+    /// Vues des onglets sortis de la portée lâchées tout de suite (leurs flux se détachent),
+    /// jamais gardées chaudes : une autre fenêtre les montre.
+    fn drop_outside(&mut self, cx: &mut Context<Self>) {
+        let doc = self.doc.read(cx);
+        let gone: Vec<String> = self
+            .views
+            .keys()
+            .filter(|id| {
+                doc.doc
+                    .as_ref()
+                    .and_then(|d| d.tab_of(id))
+                    .is_some_and(|t| doc.scope_of(t) != self.scope)
+            })
+            .cloned()
+            .collect();
+        let hidden: Vec<String> = self
+            .hidden
+            .keys()
+            .filter(|t| doc.scope_of(t) != self.scope)
+            .cloned()
+            .collect();
+        if gone.is_empty() && hidden.is_empty() {
+            return;
+        }
+        for id in &gone {
+            self.views.remove(id);
+            self.subscriptions.remove(id);
+            self.waiting.remove(id);
+        }
+        for tab in &hidden {
+            self.hidden.remove(tab);
+        }
+        cx.notify();
     }
 
     fn active_id(&self, cx: &App) -> Option<String> {
@@ -508,8 +593,9 @@ impl TabArea {
             }
             None => (None, DEFAULT_SIZE),
         };
+        let scope = self.scope.clone();
         self.doc.update(cx, |doc, cx| {
-            let placement = doc.after_active(axis);
+            let placement = doc.after_active(&scope, axis);
             doc.create(placement, true, cwd, size, cx)
         });
     }
@@ -519,9 +605,7 @@ impl TabArea {
     /// pour le flottant ni pour un arbre nu, où les gestes d'onglet ne font rien.
     pub fn show_bar(&self, cx: &App) -> bool {
         let doc = self.doc.read(cx);
-        doc.name != layout::FLOATING
-            && Self::tabbed(doc)
-            && doc.doc.as_ref().is_some_and(|d| !d.tabs.is_empty())
+        doc.name != layout::FLOATING && Self::tabbed(doc) && !doc.tabs_in(&self.scope).is_empty()
     }
 
     /// Document à onglets : v2, ou v2 gardé par un vieux démon (lecture seule).
@@ -539,21 +623,22 @@ impl TabArea {
             .unwrap_or_default()
     }
 
-    /// Onglet visé par une commande d'onglet : celui qui a le focus dans la barre, sinon l'actif.
-    /// Sans barre (flottant, arbre nu) : aucun.
+    /// Onglet visé par une commande d'onglet : celui qui a le focus dans la barre, sinon le montré
+    /// de la portée. Sans barre (flottant, arbre nu) : aucun.
     pub fn bar_target(&self, window: &Window, cx: &App) -> Option<String> {
         if !self.show_bar(cx) {
             return None;
         }
-        let doc = self.doc.read(cx).doc.as_ref()?;
+        let doc = self.doc.read(cx);
         window
             .context_stack()
             .iter()
             .rev()
             .find_map(|c| c.get("tab"))
             .map(|t| t.to_string())
-            .filter(|t| doc.tab(t).is_some())
-            .or_else(|| doc.active.clone())
+            .filter(|t| doc.doc.as_ref().is_some_and(|d| d.tab(t).is_some()))
+            .filter(|t| doc.scope_of(t) == self.scope)
+            .or_else(|| self.shown_id(cx))
     }
 
     /// « + », ⌘T : un onglet neuf en fin de barre, actif et focalisé, dans le dossier du panneau
@@ -573,8 +658,9 @@ impl TabArea {
         let size = self
             .active_view(cx)
             .map_or(DEFAULT_SIZE, |v| v.read(cx).grid_size());
+        let window = self.scope.window().map(str::to_owned);
         self.doc.update(cx, |doc, cx| {
-            doc.create(Placement::Tab, true, cwd, size, cx)
+            doc.create(Placement::Tab { window }, true, cwd, size, cx)
         });
     }
 
@@ -591,6 +677,8 @@ impl TabArea {
         if !self.show_bar(cx) {
             return;
         }
+        // Rang dans la barre de la portée : place dans le document entier.
+        let at = at.map(|at| self.global_at(at, cx));
         if self.doc.update(cx, |doc, cx| doc.leaf_to_tab(leaf, at, cx)) {
             self.sync(window, cx);
             self.focus_active(window, cx);
@@ -642,10 +730,14 @@ impl TabArea {
             return cx.propagate();
         }
         let space = self.doc.read(cx);
+        let live = |w: &str| space.windows.contains_key(w);
         let tab = space
-            .shown()
+            .shown(&self.scope)
             .zip(space.doc.as_ref())
-            .and_then(|(shown, doc)| doc.next_same_kind(&shown.id, forward).map(str::to_owned));
+            .and_then(|(shown, doc)| {
+                doc.next_same_kind(&shown.id, forward, &live)
+                    .map(str::to_owned)
+            });
         if let Some(tab) = tab {
             self.activate(tab, window, cx);
         }
@@ -669,11 +761,10 @@ impl TabArea {
         if !self.show_bar(cx) {
             return None;
         }
-        let doc = self.doc.read(cx);
-        let tabs = &doc.doc.as_ref()?.tabs;
-        let shown = doc.shown().map(|t| t.id.as_str());
-        let at = tabs.iter().position(|t| Some(t.id.as_str()) == shown);
-        tabs.get(pick(tabs.len(), at)?).map(|t| t.id.clone())
+        let tabs = self.tab_ids_in_scope(cx);
+        let shown = self.shown_id(cx);
+        let at = tabs.iter().position(|t| Some(t) == shown.as_ref());
+        tabs.get(pick(tabs.len(), at)?).cloned()
     }
 
     /// Ferme l'onglet `tab` (voir `close_tabs`).
@@ -693,21 +784,19 @@ impl TabArea {
         self.close_tabs(right, window, cx);
     }
 
-    /// Onglets retenus par `keep(rang, onglet, rang de tab)`.
-    fn tab_ids(
+    /// Onglets de la portée retenus par `keep(rang, onglet, rang de tab)`.
+    pub(crate) fn tab_ids(
         &self,
         cx: &App,
         keep: impl Fn(usize, &Tab, usize) -> bool,
         tab: &str,
     ) -> Vec<String> {
-        let Some(doc) = self.doc.read(cx).doc.as_ref() else {
+        let doc = self.doc.read(cx);
+        let tabs = doc.tabs_in(&self.scope);
+        let Some(at) = tabs.iter().position(|t| t.id == tab) else {
             return Vec::new();
         };
-        let Some(at) = doc.tabs.iter().position(|t| t.id == tab) else {
-            return Vec::new();
-        };
-        doc.tabs
-            .iter()
+        tabs.into_iter()
             .enumerate()
             .filter(|(ix, t)| keep(*ix, t, at))
             .map(|(_, t)| t.id.clone())
@@ -933,13 +1022,7 @@ impl TabArea {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let at = |area: &Self, cx: &App| {
-            area.doc
-                .read(cx)
-                .doc
-                .as_ref()
-                .and_then(|d| d.tabs.iter().position(|t| t.id == tab))
-        };
+        let at = |area: &Self, cx: &App| area.tab_ids_in_scope(cx).iter().position(|t| *t == tab);
         let Some(from) = at(self, cx) else {
             return;
         };
@@ -964,8 +1047,10 @@ impl TabArea {
         }
     }
 
-    /// Onglet `tab` à la place `to` (glisser, Alt-←/→), dans sa partition ; une écriture s'il bouge.
+    /// Onglet `tab` au rang `to` de la barre de la portée (glisser, Alt-←/→), dans sa partition ;
+    /// une écriture s'il bouge.
     pub(crate) fn move_tab_to(&mut self, tab: &str, to: usize, cx: &mut Context<Self>) {
+        let to = self.global_at(to, cx);
         self.doc.update(cx, |doc, cx| doc.move_tab(tab, to, cx));
     }
 
@@ -1051,7 +1136,8 @@ impl TabArea {
     /// panneau actif.
     pub fn toggle_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let divider = self.divider_focused(window);
-        if self.doc.update(cx, |doc, cx| doc.toggle_zoom(cx)) && divider {
+        let scope = self.scope.clone();
+        if self.doc.update(cx, |doc, cx| doc.toggle_zoom(&scope, cx)) && divider {
             self.focus_active(window, cx);
         }
     }
@@ -1060,9 +1146,10 @@ impl TabArea {
     /// oublient les leurs (le kit répartit à parts égales), focus de séparateur compris : il va au
     /// panneau actif.
     pub fn equalize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = self.doc.read(cx).shown().map(|t| t.id.clone());
+        let tab = self.shown_id(cx);
         let divider = self.divider_focused(window);
-        if self.doc.update(cx, |doc, cx| doc.equalize(cx))
+        let scope = self.scope.clone();
+        if self.doc.update(cx, |doc, cx| doc.equalize(&scope, cx))
             && let Some(tab) = tab
         {
             self.splits.forget(&tab);
@@ -1105,8 +1192,9 @@ impl TabArea {
             (at + n - 1) % n
         };
         let next = order[next].clone();
+        let scope = self.scope.clone();
         self.doc
-            .update(cx, |doc, cx| doc.set_active_pane(&next, cx));
+            .update(cx, |doc, cx| doc.set_active_pane(&scope, &next, cx));
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -1138,8 +1226,9 @@ impl TabArea {
 
     /// Titre choisi du panneau `id` posé (ou retiré) et la disposition écrite, s'il change.
     fn set_title(&mut self, id: &str, title: Option<String>, cx: &mut Context<Self>) {
+        let scope = self.scope.clone();
         let changed = self.doc.update(cx, |doc, cx| {
-            doc.update_shown(cx, |tree| tree.set_pane_title(id, title))
+            doc.update_shown(&scope, cx, |tree| tree.set_pane_title(id, title))
         });
         if changed {
             self.sync_headers(cx);
@@ -1157,7 +1246,7 @@ impl TabArea {
         let zoomed = self
             .doc
             .read(cx)
-            .shown()
+            .shown(&self.scope)
             .and_then(zoomed_leaf)
             .map(str::to_owned);
         // Panneaux montrés seulement : une vue chaude d'un onglet caché garde son en-tête.
@@ -1296,10 +1385,11 @@ impl TabArea {
             let handle = v.read(cx).focus_handle();
             (handle.contains_focused(window, cx) && !handle.is_focused(window)).then(|| id.clone())
         });
+        let scope = self.scope.clone();
         let hidden = |id: &str, cx: &App| {
             self.doc
                 .read(cx)
-                .tree()
+                .tree(&scope)
                 .is_none_or(|t| !t.panes().contains(&id))
         };
         match field {
@@ -1309,12 +1399,13 @@ impl TabArea {
                     .as_ref()
                     .and_then(|d| d.tab_of(&id))
                     .map(str::to_owned)
+                    .filter(|t| doc.scope_of(t) == scope)
                 {
-                    doc.set_active_local(&tab, &id);
+                    doc.set_active_local(&scope, &tab, &id);
                 }
             }),
             Some(_) => {}
-            None => self.doc.update(cx, |doc, _| doc.clear_local()),
+            None => self.doc.update(cx, |doc, _| doc.clear_local(&scope)),
         }
         if reload {
             follow = !loaded.created
@@ -1353,18 +1444,31 @@ impl TabArea {
             Some(tree) if !self.away => tree.panes().into_iter().map(str::to_owned).collect(),
             _ => Vec::new(),
         };
-        // L'onglet qui cesse d'être montré devient caché, ses vues gardées (§5.5).
+        // L'onglet qui cesse d'être montré devient caché, ses vues gardées (§5.5) ; sorti de la
+        // portée (une autre fenêtre le montre), il est lâché tout de suite.
         let shown_tab = match self.away {
             true => None,
-            false => self.doc.read(cx).shown().map(|t| t.id.clone()),
+            false => self.shown_id(cx),
         };
         if shown_tab != self.shown_tab
             && let Some(old) = std::mem::replace(&mut self.shown_tab, shown_tab)
+            && self.doc.read(cx).scope_of(&old) == self.scope
         {
             self.hidden.insert(old, cx.background_executor().now());
         }
         if let Some(tab) = &self.shown_tab {
             self.hidden.remove(tab);
+        }
+        let outside: Vec<String> = {
+            let doc = self.doc.read(cx);
+            self.hidden
+                .keys()
+                .filter(|t| doc.scope_of(t) != self.scope)
+                .cloned()
+                .collect()
+        };
+        for tab in outside {
+            self.hidden.remove(&tab);
         }
         let tabs: HashMap<String, String> = {
             let doc = self.doc.read(cx).doc.as_ref();
@@ -1432,10 +1536,10 @@ impl TabArea {
             self.splits.clear();
             self.shown = shown;
         }
-        // Onglet actif changé : ramené en vue dans la barre.
-        let active = self.doc.read(cx).doc.as_ref().and_then(|d| {
-            let id = d.active.clone()?;
-            Some((d.tabs.iter().position(|t| t.id == id)?, id))
+        // Onglet montré changé : ramené en vue dans la barre (rang dans la portée).
+        let active = self.shown_id(cx).and_then(|id| {
+            let at = self.tab_ids_in_scope(cx).iter().position(|t| *t == id)?;
+            Some((at, id))
         });
         if let Some((ix, id)) = active
             && self.revealed.as_ref() != Some(&id)
@@ -1453,7 +1557,33 @@ impl TabArea {
         if !self.away && (refocus || follow) {
             self.focus_active(window, cx);
         }
+        self.window_scope(cx);
         cx.notify();
+    }
+
+    /// Fenêtre d'onglets : son onglet montré recopié dans `WinRecord.active_tab` ; plus aucun
+    /// onglet après un chargement : `Emptied` (la fenêtre se ferme), une fois.
+    fn window_scope(&mut self, cx: &mut Context<Self>) {
+        let Scope::Window(id) = &self.scope else {
+            return;
+        };
+        let id = id.clone();
+        let doc = self.doc.read(cx);
+        let loaded = doc.loaded.count > 0;
+        let empty = doc.tabs_in(&self.scope).is_empty();
+        let shown = self.shown_id(cx);
+        if shown.is_some() && shown != self.recorded {
+            self.recorded = shown.clone();
+            if let Some(link) = crate::daemon_link::Link::global(cx) {
+                link.update(cx, |l, cx| {
+                    l.update_record(&id, cx, |r| r.active_tab = shown)
+                });
+            }
+        }
+        if loaded && empty && !self.emptied {
+            self.emptied = true;
+            cx.emit(Emptied);
+        }
     }
 
     /// Après un chargement : shells attendus, sorties et relances de la liste du démon.
@@ -1718,10 +1848,15 @@ impl Render for TabArea {
         });
         let doc = self.doc.read(cx);
         let offline = doc.conn.is_none();
-        let shown = doc.shown().map(|t| (t.id.clone(), t.tree.clone()));
-        let zoomed = doc.shown().and_then(zoomed_leaf).map(str::to_owned);
+        let shown = doc
+            .shown(&self.scope)
+            .map(|t| (t.id.clone(), t.tree.clone()));
+        let zoomed = doc
+            .shown(&self.scope)
+            .and_then(zoomed_leaf)
+            .map(str::to_owned);
         let title = doc
-            .shown()
+            .shown(&self.scope)
             .map(|t| self.tab_title(&t.id, cx))
             .unwrap_or_default();
         // Aperçu de dépôt : seulement pendant un glisser (un relâché qu'aucune feuille n'a reçu ne
@@ -2169,7 +2304,8 @@ pub(crate) mod harness {
 
         /// Arbre de l'espace visé.
         pub(crate) fn tree(&mut self) -> Option<Node> {
-            self.doc().read_with(self.cx, |doc, _| doc.tree().cloned())
+            self.doc()
+                .read_with(self.cx, |doc, _| doc.tree(&Scope::Full).cloned())
         }
 
         pub(crate) fn panes(&mut self) -> Vec<String> {
@@ -2249,7 +2385,7 @@ pub(crate) mod harness {
         pub(crate) fn settled(&mut self) -> bool {
             let (tree, idle, name) = self.doc().read_with(self.cx, |doc, _| {
                 (
-                    doc.tree().cloned(),
+                    doc.tree(&Scope::Full).cloned(),
                     lock(&doc.written).is_empty(),
                     doc.name.clone(),
                 )
@@ -2496,7 +2632,7 @@ pub(crate) mod tests {
         // Oublié par l'app, relu au démon.
         h.ws().update(h.cx, |ws, cx| {
             ws.doc.update(cx, |doc, _| {
-                let tab = doc.shown().unwrap().id.clone();
+                let tab = doc.shown(&Scope::Full).unwrap().id.clone();
                 let tree = &mut doc.doc.as_mut().unwrap().tab_mut(&tab).unwrap().tree;
                 tree.set_pane_title(&a, None);
             });
@@ -2691,7 +2827,7 @@ pub(crate) mod tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| {
                 let doc = cx.new(|_| SpaceDoc::floating());
-                TabArea::for_doc(doc, window, cx)
+                TabArea::for_doc(doc, Scope::Full, window, cx)
             });
             ws = Some(view.clone());
             Root::new(view, window, cx)
@@ -3224,7 +3360,7 @@ pub(crate) mod tests {
             let _ = window;
             let doc = ws.read(cx).doc.clone();
             doc.update(cx, |doc, cx| {
-                let placement = doc.after_active(Axis::H);
+                let placement = doc.after_active(&Scope::Full, Axis::H);
                 doc.insert(id, placement, true, cx)
             });
             let written = doc.read(cx).written.clone();
@@ -3314,7 +3450,10 @@ pub(crate) mod tests {
             doc.update(cx, |doc, cx| {
                 let json = doc.json();
                 doc.apply(&json, &list, false, cx);
-                (doc.tree().cloned(), !lock(&doc.written).is_empty())
+                (
+                    doc.tree(&Scope::Full).cloned(),
+                    !lock(&doc.written).is_empty(),
+                )
             })
         });
         assert_eq!(tree, before, "panneau gardé à sa place");
@@ -3423,7 +3562,7 @@ pub(crate) mod tests {
                 if let Some(load) = doc.on_event(&changed, cx) {
                     load.detach();
                 }
-                let placement = doc.after_active(Axis::H);
+                let placement = doc.after_active(&Scope::Full, Axis::H);
                 doc.insert(id, placement, true, cx);
             });
             let written = doc.read(cx).written.clone();
@@ -3490,7 +3629,7 @@ pub(crate) mod tests {
         crate::test_support::until(cx, "un terminal au lancement, écrit", |cx| {
             // Pas de boucle d'événements : les échos ne reviennent pas, les écritures restent faites.
             doc.read_with(cx, |d, _| {
-                d.tree().is_some() && lock(&d.written).iter().all(|p| p.done)
+                d.tree(&Scope::Full).is_some() && lock(&d.written).iter().all(|p| p.done)
             })
         });
         let creator = conn.clone();
@@ -4476,7 +4615,7 @@ pub(crate) mod close_tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| {
                 let doc = cx.new(|_| SpaceDoc::main());
-                TabArea::for_doc(doc, window, cx)
+                TabArea::for_doc(doc, Scope::Full, window, cx)
             });
             ws = Some(view.clone());
             Root::new(view, window, cx)
@@ -7095,8 +7234,8 @@ mod drag_tests {
         let gestures = f.area.update(f.cx, |a, cx| {
             a.doc.update(cx, |d, cx| {
                 [
-                    d.toggle_zoom(cx),
-                    d.equalize(cx),
+                    d.toggle_zoom(&Scope::Full, cx),
+                    d.equalize(&Scope::Full, cx),
                     d.leaf_to_tab("a", None, cx),
                 ]
             })
@@ -7457,7 +7596,8 @@ mod drag_tests {
             let doc = a.doc.read(cx);
             (
                 doc.read_only(),
-                doc.shown().map(|t| t.tree.leaf_ids()[0].to_owned()),
+                doc.shown(&Scope::Full)
+                    .map(|t| t.tree.leaf_ids()[0].to_owned()),
             )
         });
         assert_eq!(read_only, Some(crate::space_doc::ReadOnly::TooNew));
@@ -8148,7 +8288,8 @@ mod drag_tests {
         // `v-1` actif, agrandi.
         let area = f.area.clone();
         area.update(f.cx, |a, cx| {
-            a.doc.update(cx, |d, cx| d.set_active_pane("v-1", cx))
+            a.doc
+                .update(cx, |d, cx| d.set_active_pane(&Scope::Full, "v-1", cx))
         });
         area.update_in(f.cx, |a, window, cx| a.toggle_zoom(window, cx));
         f.frame();
@@ -8271,7 +8412,8 @@ mod drag_tests {
         );
         // `a` actif, le focus reste dans la vue.
         f.area.update(f.cx, |a, cx| {
-            a.doc.update(cx, |d, cx| d.set_active_pane("a", cx))
+            a.doc
+                .update(cx, |d, cx| d.set_active_pane(&Scope::Full, "a", cx))
         });
         settle(&mut f);
         let before = sets(&f).len();
@@ -8422,12 +8564,18 @@ mod drag_tests {
         let area = f.area.clone();
         // Sans image entre les deux : `sync` oublierait l'onglet local.
         area.update_in(f.cx, |a, window, cx| {
-            a.doc.update(cx, |d, _| d.set_active_local("C", "c"));
-            assert_eq!(a.doc.read(cx).shown().map(|t| t.id.as_str()), Some("C"));
+            a.doc
+                .update(cx, |d, _| d.set_active_local(&Scope::Full, "C", "c"));
+            assert_eq!(
+                a.doc.read(cx).shown(&Scope::Full).map(|t| t.id.as_str()),
+                Some("C")
+            );
             a.step_same_kind(true, window, cx);
         });
         assert_eq!(f.doc().active.as_deref(), Some("A"));
-        let shown = area.read_with(f.cx, |a, cx| a.doc.read(cx).shown().map(|t| t.id.clone()));
+        let shown = area.read_with(f.cx, |a, cx| {
+            a.doc.read(cx).shown(&Scope::Full).map(|t| t.id.clone())
+        });
         assert_eq!(shown.as_deref(), Some("A"));
     }
 }

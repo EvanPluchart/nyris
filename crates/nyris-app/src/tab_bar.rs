@@ -23,14 +23,15 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, ThemeStyled as _, h_flex, v_flex};
 use nyris_protocol::v1;
-use nyris_runtime::layout::Axis;
+use nyris_runtime::layout::{self, Axis};
 use nyris_runtime::tabs::Side;
 
 use crate::commands::{NewTerminal, OpenQuickCommands};
+use crate::space_doc::Scope;
 use crate::tab_area::{TabArea, zoomed_leaf};
 use crate::tab_drag::{DraggedPane, DraggedTab, Preview, started};
 use crate::terminal::close_guard;
@@ -136,11 +137,14 @@ pub(crate) enum MenuLevel {
     Tabs,
     /// Les côtés de l'onglet choisi.
     Sides(String),
+    /// « Déplacer vers la fenêtre › » : la fenêtre principale et les autres fenêtres d'onglets de
+    /// l'espace.
+    Windows,
 }
 
-/// Entrées du menu d'un onglet (le déplacement vers une fenêtre arrive avec son plan).
+/// Entrées du menu d'un onglet.
 #[derive(Clone, PartialEq)]
-enum Item {
+pub(crate) enum Item {
     Rename,
     /// Vrai : l'onglet est épinglé (« Désépingler »).
     Pin(bool),
@@ -156,6 +160,14 @@ enum Item {
     ToTab(String, String),
     /// Côté de l'onglet visé (niveau `Sides`).
     Side(Side),
+    /// « Déplacer vers une nouvelle fenêtre » : une fenêtre d'onglets.
+    MoveToNewWindow,
+    /// « Déplacer vers la fenêtre › » : niveau `Windows`.
+    MoveToWindow,
+    /// Fenêtre visée (niveau `Windows`) : son identifiant (vide : la fenêtre principale), son titre.
+    ToWindow(String, String),
+    /// Fenêtre d'onglets : « Revenir à la fenêtre principale ».
+    ReturnToMain,
     CopyId,
 }
 
@@ -178,6 +190,10 @@ impl Item {
             Item::Side(Side::Bottom) => "En bas",
             Item::Side(Side::Left) => "À gauche",
             Item::Side(Side::Top) => "En haut",
+            Item::MoveToNewWindow => "Déplacer vers une nouvelle fenêtre",
+            Item::MoveToWindow => "Déplacer vers la fenêtre ›",
+            Item::ToWindow(_, title) => title,
+            Item::ReturnToMain => "Revenir à la fenêtre principale",
             Item::CopyId => "Copier l'identifiant",
         }
     }
@@ -187,6 +203,7 @@ impl Item {
         match self {
             Item::Color(c) => format!("tab-color-{}", c.unwrap_or("none")),
             Item::ToTab(tab, _) => format!("tab-split-{tab}"),
+            Item::ToWindow(w, _) => format!("tab-window-{}", if w.is_empty() { "main" } else { w }),
             other => format!("tab-menu-{}", other.label()),
         }
     }
@@ -274,40 +291,90 @@ impl TabArea {
         self.show_menu(tab, MenuLevel::Tabs, |_| None, window, cx);
     }
 
-    /// Entrées du niveau `level` du menu de `tab` ; `None` s'il n'existe plus.
-    fn menu_items(&self, tab: &str, level: &MenuLevel, cx: &App) -> Option<Vec<Item>> {
+    /// Fenêtres où `tab` peut aller (niveau `Windows`) : la fenêtre principale (une fenêtre
+    /// complète montre l'espace) depuis une fenêtre d'onglets, puis les autres fenêtres d'onglets
+    /// de l'espace, par le titre de leur onglet montré.
+    fn window_items(&self, cx: &App) -> Vec<Item> {
         let doc = self.doc.read(cx);
-        let d = doc.doc.as_ref()?;
-        let at = d.tabs.iter().position(|t| t.id == tab)?;
+        let mut items = Vec::new();
+        let space = layout::layout_workspace_id(&doc.name).unwrap_or_default();
+        let main = crate::daemon_link::Link::global(cx)
+            .is_some_and(|l| l.read(cx).window_showing(space).is_some());
+        if main && self.scope != Scope::Full {
+            items.push(Item::ToWindow(String::new(), "Fenêtre principale".into()));
+        }
+        let titles = doc.tab_titles();
+        let mut others: Vec<&String> = doc
+            .windows
+            .keys()
+            .filter(|w| self.scope.window() != Some(w.as_str()))
+            .collect();
+        others.sort();
+        for w in others {
+            let title = doc
+                .shown(&Scope::Window(w.clone()))
+                .and_then(|t| {
+                    let at = doc.doc.as_ref()?.tabs.iter().position(|x| x.id == t.id)?;
+                    titles.get(at).cloned()
+                })
+                .unwrap_or_else(|| "Fenêtre d'onglets".into());
+            items.push(Item::ToWindow(w.clone(), title));
+        }
+        items
+    }
+
+    /// Entrées du niveau `level` du menu de `tab` ; `None` s'il n'existe plus ou n'est pas de la
+    /// portée.
+    pub(crate) fn menu_items(&self, tab: &str, level: &MenuLevel, cx: &App) -> Option<Vec<Item>> {
+        let doc = self.doc.read(cx);
+        let tabs = doc.tabs_in(&self.scope);
+        let at = tabs.iter().position(|t| t.id == tab)?;
         let items = match level {
             MenuLevel::Root => {
-                let this = &d.tabs[at];
+                let this = tabs[at];
                 let mut items = vec![Item::Rename, Item::Pin(this.pinned), Item::Color(None)];
                 items.extend(COLORS.iter().map(|c| Item::Color(Some(c.0))));
                 items.push(Item::Close);
-                if d.tabs.iter().any(|t| t.id != tab && !t.pinned) {
+                if tabs.iter().any(|t| t.id != tab && !t.pinned) {
                     items.push(Item::CloseOthers);
                 }
-                if d.tabs[at + 1..].iter().any(|t| !t.pinned) {
+                if tabs[at + 1..].iter().any(|t| !t.pinned) {
                     items.push(Item::CloseRight);
                 }
                 items.extend([Item::SplitRight, Item::SplitDown]);
-                if d.tabs.len() > 1 {
+                if tabs.len() > 1 {
                     items.push(Item::MoveToSplit);
+                }
+                // Le dernier onglet de la fenêtre complète y reste : jamais d'écran vide.
+                let full_last = self.scope == Scope::Full && tabs.len() < 2;
+                if !full_last {
+                    items.push(Item::MoveToNewWindow);
+                    if !self.window_items(cx).is_empty() {
+                        items.push(Item::MoveToWindow);
+                    }
+                }
+                if self.scope != Scope::Full {
+                    items.push(Item::ReturnToMain);
                 }
                 items.push(Item::CopyId);
                 items
             }
-            MenuLevel::Tabs => d
-                .tabs
-                .iter()
-                .zip(doc.tab_titles())
-                .filter(|(t, _)| t.id != tab)
-                .map(|(t, title)| Item::ToTab(t.id.clone(), title))
-                .collect(),
+            MenuLevel::Tabs => {
+                let titles = doc.tab_titles();
+                let d = doc.doc.as_ref()?;
+                tabs.iter()
+                    .filter(|t| t.id != tab)
+                    .map(|t| {
+                        let at = d.tabs.iter().position(|x| x.id == t.id);
+                        let title = at.and_then(|at| titles.get(at)).cloned();
+                        Item::ToTab(t.id.clone(), title.unwrap_or_default())
+                    })
+                    .collect()
+            }
             MenuLevel::Sides(_) => [Side::Right, Side::Bottom, Side::Left, Side::Top]
                 .map(Item::Side)
                 .into(),
+            MenuLevel::Windows => self.window_items(cx),
         };
         Some(items)
     }
@@ -356,6 +423,13 @@ impl TabArea {
                 tab,
                 MenuLevel::Root,
                 |items| items.iter().position(|i| *i == Item::MoveToSplit),
+                window,
+                cx,
+            ),
+            MenuLevel::Windows => self.show_menu(
+                tab,
+                MenuLevel::Root,
+                |items| items.iter().position(|i| *i == Item::MoveToWindow),
                 window,
                 cx,
             ),
@@ -420,13 +494,8 @@ impl TabArea {
         if self.away || self.parked || !self.show_bar(cx) {
             return;
         }
-        let tabs = self
-            .doc
-            .read(cx)
-            .doc
-            .as_ref()
-            .map(|d| d.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
-        self.probe_tabs(tabs.unwrap_or_default(), cx);
+        let tabs = self.tab_ids_in_scope(cx);
+        self.probe_tabs(tabs, cx);
     }
 
     /// Panneaux vivants des onglets `tabs` sondés (`close_guard`) : un « occupé » les marque
@@ -513,6 +582,9 @@ impl TabArea {
         };
         match item {
             Item::MoveToSplit => return self.show_menu(tab, MenuLevel::Tabs, |_| None, window, cx),
+            Item::MoveToWindow => {
+                return self.show_menu(tab, MenuLevel::Windows, |_| None, window, cx);
+            }
             Item::ToTab(into, _) => {
                 return self.show_menu(tab, MenuLevel::Sides(into), |_| None, window, cx);
             }
@@ -540,8 +612,58 @@ impl TabArea {
                     self.merge_from_menu(tab, into, side, window, cx);
                 }
             }
-            Item::MoveToSplit | Item::ToTab(..) => {}
+            Item::MoveToNewWindow => self.move_to_new_window(tab, cx),
+            Item::ToWindow(to, _) => self.move_to_window(tab, to, cx),
+            Item::ReturnToMain => {
+                self.doc
+                    .update(cx, |doc, cx| doc.set_window(&tab, None, cx));
+            }
+            Item::MoveToSplit | Item::ToTab(..) | Item::MoveToWindow => {}
             Item::CopyId => cx.write_to_clipboard(ClipboardItem::new_string(tab)),
+        }
+    }
+
+    /// Espace de la zone (`""` : « Hors projet »).
+    pub(crate) fn space(&self, cx: &App) -> String {
+        layout::layout_workspace_id(&self.doc.read(cx).name)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// « Déplacer vers une nouvelle fenêtre » : `tab` dans une fenêtre d'onglets, à côté de
+    /// celle-ci.
+    /// Dernier onglet de la complète : rien (jamais d'écran vide).
+    pub(crate) fn move_to_new_window(&mut self, tab: String, cx: &mut Context<Self>) {
+        if self.scope == Scope::Full && self.doc.read(cx).tabs_in(&Scope::Full).len() < 2 {
+            return;
+        }
+        let space = self.space(cx);
+        crate::windows::open_tab_window(&space, &tab, None, None, cx).detach();
+    }
+
+    /// « Revenir à la fenêtre principale » (commande) : l'onglet montré d'une fenêtre d'onglets ;
+    /// rien ailleurs.
+    pub(crate) fn return_to_main(&mut self, cx: &mut Context<Self>) {
+        if self.scope == Scope::Full {
+            return;
+        }
+        let Some(tab) = self.shown_id(cx) else {
+            return;
+        };
+        self.move_to_window(tab, String::new(), cx);
+    }
+
+    /// `tab` vers la fenêtre `to` (vide : la principale), mise au premier plan.
+    fn move_to_window(&mut self, tab: String, to: String, cx: &mut Context<Self>) {
+        let window = (!to.is_empty()).then_some(to.as_str());
+        if self
+            .doc
+            .update(cx, |doc, cx| doc.set_window(&tab, window, cx))
+        {
+            let space = self.space(cx);
+            cx.defer(move |cx| {
+                crate::windows::reveal(&space, Some(&tab), cx);
+            });
         }
     }
 
@@ -657,14 +779,18 @@ pub(crate) fn render_bar(
     window: &mut Window,
     cx: &mut Context<TabArea>,
 ) -> AnyElement {
+    let (chips, chip_focus) = chips(area, window, cx);
     let doc = area.doc.read(cx);
     let Some(d) = doc.doc.as_ref() else {
         return div().into_any_element();
     };
+    // Le document entier d'abord (titres dédupliqués sur lui, même longueur), puis la portée.
+    let titles = doc.tab_titles();
     let tabs: Vec<Shown> = d
         .tabs
         .iter()
-        .zip(doc.tab_titles())
+        .zip(titles)
+        .filter(|(t, _)| doc.scope_of(&t.id) == area.scope)
         .map(|(t, title)| Shown {
             id: t.id.clone(),
             title,
@@ -683,9 +809,10 @@ pub(crate) fn render_bar(
             truncated: false,
         })
         .collect();
+    let shown = doc.shown(&area.scope).map(|t| t.id.clone());
     let selected = tabs
         .iter()
-        .position(|t| d.active.as_ref() == Some(&t.id))
+        .position(|t| shown.as_ref() == Some(&t.id))
         .unwrap_or(0);
     let titles: Vec<&str> = tabs.iter().map(|t| t.title.as_str()).collect();
     // Épingle et pastille non lu prennent aussi leur place.
@@ -706,6 +833,7 @@ pub(crate) fn render_bar(
     );
     let ring = cx.theme().ring;
     let ids: Vec<String> = tabs.iter().map(|t| t.id.clone()).collect();
+    let last = ids.last().cloned();
     let mut children = Vec::with_capacity(tabs.len());
     for (ix, ((mut t, w), natural)) in tabs.into_iter().zip(widths).zip(natural).enumerate() {
         t.truncated = natural > w + 0.5;
@@ -726,6 +854,7 @@ pub(crate) fn render_bar(
                 .flex_shrink_0()
                 .px_1()
                 .gap_0p5()
+                .children(chips)
                 .child(
                     Button::new("tab-new")
                         .debug_selector(|| "tab-new".into())
@@ -748,10 +877,28 @@ pub(crate) fn render_bar(
                         }),
                 ),
         );
+    // → sur le dernier onglet : la première puce (le `TabBar` reboucle sinon).
+    let first_chip = chip_focus.first().cloned();
     div()
         .id("tab-bar-region")
         .debug_selector(|| "tab-bar-region".into())
         .key_context("TabBar")
+        .capture_key_down(move |e: &KeyDownEvent, window, cx| {
+            let on_last = last.as_ref().is_some_and(|last| {
+                window
+                    .context_stack()
+                    .iter()
+                    .any(|c| c.get("tab").is_some_and(|t| t == last))
+            });
+            if e.keystroke.key == "right"
+                && !e.keystroke.modifiers.modified()
+                && on_last
+                && let Some(chip) = &first_chip
+            {
+                cx.stop_propagation();
+                window.focus(chip, cx);
+            }
+        })
         .when_some(area.region.as_ref(), |d, region| d.track_focus(region))
         .relative()
         .flex_shrink_0()
@@ -760,6 +907,146 @@ pub(crate) fn render_bar(
         .child(bar.h(nyris_ui::zoom::scaled(BAR_HEIGHT, cx)))
         .children(menu_el(area, cx))
         .into_any_element()
+}
+
+/// Puces de la fenêtre complète (Orca `TabWindowStripChips.tsx`) : une par fenêtre d'onglets vivante
+/// de l'espace, pour l'onglet qu'elle montre. Dans le suffixe de la barre, avant « + » : les rangs
+/// des onglets (`on_click`, focus ←/→ du `TabBar`) ne bougent pas. Clic, Entrée : sa fenêtre au
+/// premier plan ; clic droit : « Afficher la fenêtre », « Revenir à la fenêtre principale ». ←/→
+/// passent d'une puce à l'autre ; ← sur la première rend le focus à la liste d'onglets. Rend les
+/// puces et leurs focus.
+fn chips(
+    area: &TabArea,
+    window: &mut Window,
+    cx: &mut Context<TabArea>,
+) -> (Vec<AnyElement>, Vec<FocusHandle>) {
+    let doc = area.doc.read(cx);
+    let Some(d) = doc.doc.as_ref().filter(|_| area.scope == Scope::Full) else {
+        return (Vec::new(), Vec::new());
+    };
+    let titles = doc.tab_titles();
+    let mut windows: Vec<&String> = doc.windows.keys().collect();
+    windows.sort();
+    let shown: Vec<(String, String, String)> = windows
+        .into_iter()
+        .filter_map(|w| {
+            let tab = doc.shown(&Scope::Window(w.clone()))?;
+            let at = d.tabs.iter().position(|t| t.id == tab.id)?;
+            Some((
+                w.clone(),
+                tab.id.clone(),
+                titles.get(at).cloned().unwrap_or_default(),
+            ))
+        })
+        .collect();
+    if shown.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let space = area.space(cx);
+    let zoom = nyris_ui::zoom::ui_zoom(cx);
+    let names: Vec<&str> = shown.iter().map(|(_, _, t)| t.as_str()).collect();
+    // L'icône de fenêtre prend la place de la pastille ✕ d'un onglet.
+    let natural = natural_widths(&names, &area.bar.widths, zoom, window);
+    let widths = tab_widths(&natural, f32::MAX, zoom);
+    let focus: Vec<FocusHandle> = shown
+        .iter()
+        .map(|(w, ..)| {
+            let key = SharedString::from(format!("tab-chip-{w}"));
+            window
+                .use_keyed_state(key, cx, |_, cx| cx.focus_handle())
+                .read(cx)
+                .clone()
+        })
+        .collect();
+    let height = nyris_ui::zoom::scaled(BAR_HEIGHT, cx);
+    let muted = cx.theme().muted_foreground;
+    let mut out = Vec::new();
+    for (ix, ((_, tab, title), width)) in shown.into_iter().zip(widths).enumerate() {
+        let (prev, next) = (
+            ix.checked_sub(1).map(|i| focus[i].clone()),
+            focus.get(ix + 1).cloned(),
+        );
+        let (click_space, click_tab) = (space.clone(), tab.clone());
+        let (show_space, show_tab) = (space.clone(), tab.clone());
+        let back = cx.entity().downgrade();
+        let back_tab = tab.clone();
+        let chip = div()
+            .id(SharedString::from(format!("tab-chip-{ix}")))
+            .debug_selector(move || format!("tab-chip-{ix}"))
+            .track_focus(&focus[ix].clone().tab_stop(true))
+            .role(Role::Button)
+            .aria_label(format!("{title}, dans une autre fenêtre"))
+            .flex_shrink_0()
+            .w(px(width))
+            .h(height)
+            .px_2()
+            .gap_1()
+            .flex()
+            .items_center()
+            .rounded_md()
+            .text_sm()
+            .text_color(muted)
+            .cursor_pointer()
+            .hover(|s| s.bg(cx.theme().secondary_hover))
+            .child(Icon::new(IconName::AppWindow).xsmall())
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(title),
+            )
+            .on_click(move |_, _, cx| {
+                crate::windows::reveal(&click_space, Some(&click_tab), cx);
+            })
+            .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                if e.keystroke.modifiers.modified() {
+                    return;
+                }
+                match e.keystroke.key.as_str() {
+                    "enter" | "space" => {
+                        crate::windows::reveal(&show_space, Some(&show_tab), cx);
+                    }
+                    "right" => {
+                        if let Some(next) = &next {
+                            window.focus(next, cx);
+                        }
+                    }
+                    "left" => match &prev {
+                        Some(prev) => window.focus(prev, cx),
+                        None => window.focus_prev(cx),
+                    },
+                    _ => return,
+                }
+                cx.stop_propagation();
+            })
+            .context_menu({
+                let space = space.clone();
+                move |menu, _, _| {
+                    let (space, tab) = (space.clone(), tab.clone());
+                    let (back, back_tab) = (back.clone(), back_tab.clone());
+                    menu.item(PopupMenuItem::new("Afficher la fenêtre").on_click(
+                        move |_, _, cx| {
+                            crate::windows::reveal(&space, Some(&tab), cx);
+                        },
+                    ))
+                    .item(
+                        PopupMenuItem::new("Revenir à la fenêtre principale").on_click(
+                            move |_, _, cx| {
+                                back.update(cx, |area, cx| {
+                                    area.doc
+                                        .update(cx, |doc, cx| doc.set_window(&back_tab, None, cx));
+                                })
+                                .ok();
+                            },
+                        ),
+                    )
+                }
+            });
+        out.push(chip.into_any_element());
+    }
+    (out, focus)
 }
 
 /// L'onglet `t`, de rang `ix`, large de `width`.
@@ -1006,13 +1293,9 @@ fn card(t: &Shown, text: gpui::Div, cx: &mut Context<TabArea>) -> AnyElement {
 fn menu_el(area: &TabArea, cx: &mut Context<TabArea>) -> Option<AnyElement> {
     let menu = area.bar.menu.as_ref()?;
     let ix = area
-        .doc
-        .read(cx)
-        .doc
-        .as_ref()?
-        .tabs
+        .tab_ids_in_scope(cx)
         .iter()
-        .position(|t| t.id == menu.tab)?;
+        .position(|t| *t == menu.tab)?;
     let at = area.bar.scroll.bounds_for_item(ix)?;
     let button = |i: usize, item: &Item, focus: &FocusHandle, cx: &mut Context<TabArea>| {
         let selector = item.selector();
@@ -1292,5 +1575,67 @@ mod menu_tests {
             a.open_split_menu("A".into(), window, cx)
         });
         assert!(!shown(&mut f, "tab-menu"), "rien sous deux onglets");
+    }
+
+    /// A{a} (actif), B{b} tenu par la fenêtre d'onglets `w1`, C{c}.
+    const ABC_W1: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"terminal":"a","active":true}},
+        {"id":"B","window":"w1","tree":{"terminal":"b","active":true}},
+        {"id":"C","tree":{"terminal":"c","active":true}}
+    ],"active":"A","mru":["A","B","C"]}"#;
+
+    /// `ABC_W1`, `w1` vivante : la complète montre A et C, et la puce de B.
+    fn with_chip(cx: &mut TestAppContext) -> Fake<'_> {
+        let mut f = fake(cx, ABC_W1, &["a", "b", "c"]);
+        f.wait("chargé", |f| {
+            f.area
+                .read_with(f.cx, |a, cx| a.doc.read(cx).loaded.count > 0)
+        });
+        f.area.update(f.cx, |a, cx| {
+            a.doc.update(cx, |d, cx| {
+                d.attach_window("w1".into(), Some("B".into()), cx)
+            })
+        });
+        f.wait("puce montrée", |f| {
+            f.frame();
+            f.cx.debug_bounds("tab-chip-0").is_some() && f.cx.debug_bounds("tab-1").is_some()
+        });
+        f
+    }
+
+    /// La puce est un bouton « <titre de B>, dans une autre fenêtre ».
+    #[gpui::test]
+    fn chip_roles(cx: &mut TestAppContext) {
+        use crate::test_support::{a11y_role, a11y_tree};
+        let mut f = with_chip(cx);
+        let title = f
+            .area
+            .read_with(f.cx, |a, cx| a.doc.read(cx).tab_titles()[1].clone());
+        f.cx.simulate_accessibility_activation();
+        f.frame();
+        f.frame();
+        let (nodes, _) = a11y_tree(f.cx);
+        let want = format!("{title}, dans une autre fenêtre");
+        let chips: Vec<_> = a11y_role(&nodes, "Button")
+            .into_iter()
+            .filter(|b| b["label"].as_str() == Some(want.as_str()))
+            .collect();
+        assert_eq!(chips.len(), 1, "{want}");
+        assert!(f.cx.debug_bounds("tab-2").is_none(), "B hors de la barre");
+    }
+
+    /// Avec une puce, un clic sur l'onglet de rang 1 (C) active toujours C.
+    #[gpui::test]
+    fn chips_keep_click_index(cx: &mut TestAppContext) {
+        let mut f = with_chip(cx);
+        click(&mut f, "tab-1");
+        f.wait("C actif", |f| {
+            f.area
+                .read_with(f.cx, |a, cx| {
+                    a.doc.read(cx).doc.as_ref().unwrap().active.clone()
+                })
+                .as_deref()
+                == Some("C")
+        });
     }
 }

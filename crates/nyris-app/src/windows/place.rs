@@ -14,7 +14,6 @@ use super::doc::{WinRecord, WinState};
 /// Premier lancement, ou rien à restaurer (J1).
 pub(crate) const DEFAULT_SIZE: Size<Pixels> = size(px(1200.), px(760.));
 /// Fenêtre d'onglets neuve (Orca ; tâche 4).
-#[allow(dead_code)] // J4c T4 (fenêtres d'onglets).
 pub(crate) const TAB_WINDOW_SIZE: Size<Pixels> = size(px(1120.), px(740.));
 /// Taille minimale d'une fenêtre complète.
 pub(crate) const MIN_FULL: Size<Pixels> = size(px(640.), px(400.));

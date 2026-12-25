@@ -234,7 +234,8 @@ pub(crate) fn resources(shell: &Shell, cx: &App) -> Option<Resources> {
     }
     // Un panneau agrandi est seul peint : 1 s'il est un terminal, 0 pour une vue.
     let panes = |area: &Entity<TabArea>| {
-        area.read(cx).doc.read(cx).shown().map_or(0, |tab| {
+        let area = area.read(cx);
+        area.doc.read(cx).shown(&area.scope).map_or(0, |tab| {
             let panes = tab.tree.panes();
             match zoomed_leaf(tab) {
                 Some(zoomed) => usize::from(panes.contains(&zoomed)),

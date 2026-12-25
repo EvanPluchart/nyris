@@ -29,6 +29,8 @@ actions!(
         BringAllToFront,
         NewWindow,
         MoveSpaceToNewWindow,
+        MoveTabToNewWindow,
+        ReturnTabToMainWindow,
         HistoryBack,
         HistoryForward,
         Quit,
@@ -266,6 +268,19 @@ pub fn commands() -> Vec<CommandInfo> {
             "Déplacer l'espace vers une nouvelle fenêtre",
             "Fenêtres",
             &["fenêtre", "espace", "détacher", "move to new window"],
+        ),
+        // Sans raccourci : le menu de l'onglet et la palette.
+        command(
+            MoveTabToNewWindow,
+            "Déplacer l'onglet vers une nouvelle fenêtre",
+            "Fenêtres",
+            &["fenêtre", "onglet", "détacher", "move tab to new window"],
+        ),
+        command(
+            ReturnTabToMainWindow,
+            "Revenir à la fenêtre principale",
+            "Fenêtres",
+            &["fenêtre", "onglet", "principale", "return to main window"],
         ),
         command(
             BringAllToFront,
@@ -1026,9 +1041,10 @@ mod tests {
         assert_eq!(projets, 47);
         // Barre de gauche, barre d'état, fermer la fenêtre, zoom avant, arrière, taille réelle,
         // réduire, zoom de la fenêtre, plein écran, tout ramener au premier plan, historique des
-        // espaces (2), nouvelle fenêtre, déplacer l'espace vers une nouvelle fenêtre.
+        // espaces (2), nouvelle fenêtre, déplacer l'espace vers une nouvelle fenêtre, déplacer
+        // l'onglet vers une nouvelle fenêtre, revenir à la fenêtre principale.
         let fenetres = list.iter().filter(|c| c.category == "Fenêtres").count();
-        assert_eq!(fenetres, 14);
+        assert_eq!(fenetres, 16);
         assert!(list.iter().all(|c| c.category != "Fenêtre"));
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {

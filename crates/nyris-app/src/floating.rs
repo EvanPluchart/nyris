@@ -18,7 +18,7 @@ use gpui_kit::component::{
 
 use crate::commands::{HistoryBack, HistoryForward, ToggleFloatingTerminal};
 use crate::shell::{STATUS_BAR_HEIGHT, pane_actions};
-use crate::space_doc::SpaceDoc;
+use crate::space_doc::{Scope, SpaceDoc};
 use crate::tab_area::TabArea;
 
 const DEFAULT_SIZE: (f32, f32) = (920., 560.);
@@ -67,7 +67,7 @@ impl Floating {
         let elsewhere = crate::daemon_link::Link::global(cx)
             .is_some_and(|link| link.read(cx).floating_in.is_some());
         let workspace = cx.new(|cx| {
-            let mut ws = TabArea::for_doc(doc, window, cx);
+            let mut ws = TabArea::for_doc(doc, Scope::Full, window, cx);
             if elsewhere {
                 ws.drop_views(cx);
             } else {
