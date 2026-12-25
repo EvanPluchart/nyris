@@ -422,6 +422,11 @@ impl Shell {
 
     /// Fenêtre d'onglets : `action` (une action d'espace) envoyée à la fenêtre complète de son
     /// espace, ouverte au besoin et mise au premier plan (C5) ; vrai. Ailleurs : faux, rien.
+    ///
+    /// Règle des actions transmises : leur gestionnaire lit sa cible (ligne choisie de la barre)
+    /// de façon synchrone. La ligne de la complète n'est prêtée à l'espace de la fenêtre d'onglets
+    /// que le temps de l'appel : lue après un `cx.defer` ou un `cx.spawn`, elle serait déjà rendue à
+    /// l'utilisateur, et l'action viserait son espace (une suppression viserait le mauvais).
     pub(crate) fn forward_to_full(
         &mut self,
         action: Box<dyn gpui::Action>,
@@ -465,14 +470,13 @@ impl Shell {
                             } else {
                                 format!("ws:{space}")
                             };
-                            let mine = Some(key.clone());
                             let before = sidebar.update(cx, |v, _| v.selected.replace(key));
                             // Synchrone : `Window::dispatch_action` différerait l'action après le
                             // retour de la ligne.
                             focused.dispatch_action(action.as_ref(), window, cx);
                             sidebar.update(cx, |v, cx| {
-                                // L'action a pu choisir une autre ligne (espace oublié) : gardée.
-                                if v.selected == mine {
+                                // Champ de renommage ouvert sur la ligne : elle reste choisie.
+                                if !v.is_editing() {
                                     v.selected = before;
                                 }
                                 cx.notify();

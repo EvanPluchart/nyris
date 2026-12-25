@@ -3445,6 +3445,22 @@ pub(crate) mod tests {
         assert_eq!(row.as_deref(), Some("ws:api"), "ligne de A gardée");
     }
 
+    /// Renommer depuis la fenêtre d'onglets : le champ s'ouvre sur `lab` dans la barre de A, et la
+    /// ligne choisie le suit (sinon l'anneau resterait sur `api`, le champ sur `lab`).
+    #[gpui::test]
+    fn forwarded_rename_selects_the_edited_row(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (_, b, sidebar) = row_on_api(cx, &fake);
+        in_win(cx, &b, |_, w, cx| {
+            w.dispatch_action(Box::new(crate::commands::RenameWorkspace), cx)
+        });
+        cx.run_until_parked();
+        let text = sidebar.read_with(cx, |v, cx| v.editing_text(cx));
+        assert_eq!(text.as_deref(), Some("lab"), "champ ouvert sur lab");
+        let row = sidebar.read_with(cx, |v, _| v.selected.clone());
+        assert_eq!(row.as_deref(), Some("ws:lab"), "ligne du champ");
+    }
+
     /// M2 : ⌘N depuis la fenêtre d'onglets (sur `lab`) crée dans le projet de `lab`, pas dans celui
     /// de la ligne `api` choisie dans la barre de A ; la ligne reste `api`.
     #[gpui::test]
@@ -4377,7 +4393,8 @@ pub(crate) mod tests {
                 if positions {
                     assert_eq!(got.origin, want.origin, "{}", w.0);
                 } else {
-                    // Spec §5.8 : sous Wayland, le compositeur place ; la CI le note.
+                    // Spec §5.8 : sous Wayland, le compositeur place. La plateforme de test n'est
+                    // jamais Wayland (`compositor_name` vide) : ce cas se vérifie à la main.
                     eprintln!("{} : position non restaurée (Wayland)", w.0);
                 }
                 let fullscreen = cx.update(|cx| w.1.update(cx, |_, w, _| w.is_fullscreen()));
@@ -4396,7 +4413,9 @@ pub(crate) mod tests {
                     .cloned()
             });
             assert_eq!(rec.unwrap().active_tab.as_deref(), Some(tab_b.as_str()));
-            // Une seule vue de B dans toute l'app : un seul attachement de son terminal.
+            // Une seule vue de B à la fin, dans toute l'app. Ce n'est pas la preuve d'un seul
+            // attachement (une vue montée puis lâchée ne compte plus) : celle-là est
+            // `restored_tab_window_never_attached_in_full`, sur un faux démon qui les compte.
             let views_of_b: usize = ws
                 .iter()
                 .map(|w| {
@@ -4418,6 +4437,13 @@ pub(crate) mod tests {
         // Horloge figée jusqu'à l'ouverture : `LAUNCH_WAIT` n'échoit pas, le document arrive à temps.
         cx.update(|cx| launch(cx, |_, _| {}));
         restored(cx, &link);
+        // `focused` = w-t : la fenêtre d'onglets revient au premier plan.
+        let front = wins(cx, &link)[2].1;
+        assert_eq!(
+            cx.update(|cx| cx.active_window()),
+            Some(front),
+            "w-t devant"
+        );
         written(cx, &link, &daemon);
         let before = stored(cx, &daemon);
         assert_eq!(before.focused.as_deref(), Some("w-t"));
@@ -4454,6 +4480,12 @@ pub(crate) mod tests {
         let link = cx.update(|cx| Link::install(daemon.paths.clone(), cx));
         cx.update(|cx| launch(cx, |_, _| {}));
         restored(cx, &link);
+        let front = wins(cx, &link)[2].1;
+        assert_eq!(
+            cx.update(|cx| cx.active_window()),
+            Some(front),
+            "w-t devant"
+        );
         assert_eq!(
             alive(cx, &daemon),
             expected_alive,

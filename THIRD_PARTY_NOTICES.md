@@ -456,7 +456,8 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
     puis les autres, parentes d'abord) et plein écran gardé seulement sur son écran, dans
     `crates/nyris-app/src/windows/mod.rs` (`launch`) et `crates/nyris-app/src/windows/place.rs` ;
   - `src/main/window/presentation/window-bounds-validation.ts:12-22` : fenêtre restaurée gardée si la moitié
-    de sa taille minimale reste visible, sinon recentrée, dans `crates/nyris-app/src/windows/place.rs` ;
+    de sa taille minimale reste visible (Orca reprend sinon ses bornes par défaut ; Nyris la recentre), dans
+    `crates/nyris-app/src/windows/place.rs` ;
   - `src/main/window/ownership/secondary-window-initial-bounds.ts:9-95` : fenêtre d'onglets de 1120 × 740,
     posée à `x − 560`, `y − 18` du point de lâcher, décalage de 28 px d'une fenêtre ouverte depuis une autre,
     dans `crates/nyris-app/src/windows/place.rs` et `crates/nyris-app/src/windows/mod.rs` ;

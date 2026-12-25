@@ -239,6 +239,11 @@ impl SidebarView {
             .unwrap_or_default();
     }
 
+    /// Un champ de renommage est ouvert.
+    pub(crate) fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
     /// Texte du champ de renommage ouvert.
     #[cfg(test)]
     pub(crate) fn editing_text(&self, cx: &App) -> Option<String> {
