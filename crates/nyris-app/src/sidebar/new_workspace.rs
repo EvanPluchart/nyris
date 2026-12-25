@@ -922,10 +922,13 @@ impl NewWorkspace {
             return false;
         };
         let (view, req, hash) = (cx.weak_entity(), req.clone(), setup.hash.clone());
+        // Script local et commandes d'onglet du dépôt (contenu fait des seuls onglets) : refuser les
+        // commandes laisse partir le script local, comme en J3c.
+        let local_only = setup.source == "both" && setup.script.starts_with("# defaultTabs[");
         let on = move |choice, window: &mut Window, cx: &mut App| {
             let mut req = req.clone();
             if choice == TrustChoice::Skip {
-                req.setup = "skip".into();
+                req.setup = if local_only { "run" } else { "skip" }.into();
             } else {
                 req.setup = "run".into();
                 req.approved_setup_hash = hash.clone();
@@ -1533,6 +1536,29 @@ pub(crate) mod tests {
             let root = shell.read_with(cx, |s, _| s.focus_handle.clone());
             assert!(cx.update(|window, cx| root.contains_focused(window, cx)));
         }
+    }
+
+    /// Script local et commandes d'onglet du dépôt : refuser les commandes laisse partir le script
+    /// local (`run`, sans empreinte), comme en J3c.
+    #[gpui::test]
+    fn skipping_repo_tabs_keeps_local_setup(cx: &mut TestAppContext) {
+        let (_shell, cx) = crate::shell::tests::setup(cx, "[]");
+        let mut tabs = untrusted_preview();
+        if let Some(s) = tabs.setup.as_mut() {
+            s.source = "both".into();
+            s.script = "# defaultTabs[1] Dev\nmake dev".into();
+        }
+        let (_view, sent) = opened(cx, tabs);
+        cx.simulate_keystrokes("h o m a r d");
+        click(cx, "new-workspace-create");
+        frame(cx);
+        click(cx, "trust-skip");
+        let sent = sent.borrow();
+        let req = &sent[0].0;
+        assert_eq!(
+            (req.setup.as_str(), req.approved_setup_hash.as_str()),
+            ("run", "")
+        );
     }
 
     /// Le démon répond `setup_decision_required` à une création partie sans setup connu : l'aperçu

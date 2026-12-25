@@ -469,6 +469,13 @@ pub(crate) async fn setup_run(
     let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
     let setup = Setup::load(Path::new(&ws.path), hooks).await?;
     let script = setup.approve(&ctx.projects.db(), &checkout.id, &req.approved_hash, false)?;
+    // Script local seul : `approve` passe sans les onglets ; « Revoir » doit les avoir approuvés.
+    if req.trust_only && setup.needs_trust() && !setup.trusted(&ctx.projects.db(), &checkout.id) {
+        return Err(err(
+            "setup_trust_mismatch",
+            "default tab commands are not approved",
+        ));
+    }
     // « Revoir » (`trust_only`), ou commandes d'onglet seules : la confiance est retenue, aucun setup
     // ne part.
     if !req.trust_only && !script.text().is_empty() {

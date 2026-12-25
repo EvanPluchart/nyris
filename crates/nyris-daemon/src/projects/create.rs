@@ -33,7 +33,7 @@ pub(crate) async fn preview(
 ) -> Result<v1::response::Result, v1::Error> {
     if !req.workspace_id.is_empty() {
         let (ws, checkout) = target(ctx, &req.workspace_id)?;
-        let setup = setup_info(ctx, &checkout, Path::new(&ws.path)).await?;
+        let (setup, _) = setup_info(ctx, &checkout, Path::new(&ws.path)).await?;
         return Ok(v1::response::Result::CreatePreview(v1::CreatePreview {
             setup: Some(setup),
             ..Default::default()
@@ -59,7 +59,7 @@ pub(crate) async fn preview(
             base => base.unwrap_or_default(),
         };
     }
-    let setup = main_setup(ctx, &checkout, folder).await?;
+    let (setup, _) = main_setup(ctx, &checkout, folder).await?;
     Ok(v1::response::Result::CreatePreview(v1::CreatePreview {
         name: p.display,
         branch,
@@ -69,18 +69,20 @@ pub(crate) async fn preview(
     }))
 }
 
-/// Setup du checkout principal. Projet dossier : aucun, un setup tourne dans un worktree git.
+/// Setup du checkout principal, et s'il est local seul (`Setup::local_only`). Projet dossier :
+/// aucun, un setup tourne dans un worktree git.
 async fn main_setup(
     ctx: &OpCtx,
     checkout: &CheckoutRow,
     folder: bool,
-) -> Result<v1::SetupInfo, v1::Error> {
+) -> Result<(v1::SetupInfo, bool), v1::Error> {
     if folder {
-        return Ok(v1::SetupInfo {
+        let info = v1::SetupInfo {
             trusted: true,
             policy: LocalHooks::from_json(&checkout.hook_settings_json).setup_run_policy,
             ..Default::default()
-        });
+        };
+        return Ok((info, false));
     }
     setup_info(ctx, checkout, Path::new(&checkout.path)).await
 }
@@ -90,11 +92,12 @@ async fn setup_info(
     ctx: &OpCtx,
     checkout: &CheckoutRow,
     root: &Path,
-) -> Result<v1::SetupInfo, v1::Error> {
+) -> Result<(v1::SetupInfo, bool), v1::Error> {
     let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
     let policy = hooks.setup_run_policy.clone();
     let setup = Setup::load(root, hooks).await?;
-    Ok(setup.info(&ctx.projects.db(), &checkout.id, policy))
+    let info = setup.info(&ctx.projects.db(), &checkout.id, policy);
+    Ok((info, setup.local_only()))
 }
 
 /// Nom, branche et chemin de l'espace demandé. Branche donnée (`branch`) : gardée telle quelle, à
@@ -250,7 +253,8 @@ pub(crate) async fn start(
         }
         (checkout, folder)
     };
-    if needs_decision(&req, &main_setup(ctx, &checkout, folder).await?) {
+    let (setup, local_only) = main_setup(ctx, &checkout, folder).await?;
+    if needs_decision(&req, &setup, local_only) {
         return Err(err(
             "setup_decision_required",
             "the setup script needs a decision first",
@@ -287,8 +291,9 @@ pub(crate) async fn start(
 }
 
 /// Script du dépôt pas encore approuvé, ou politique `ask`, sans que la demande ait tranché.
-fn needs_decision(req: &v1::WorkspaceCreate, setup: &v1::SetupInfo) -> bool {
-    let unapproved = !setup.trusted && setup.hash != req.approved_setup_hash;
+/// `local_only` : setup local seul, il part sans attendre les commandes d'onglet du dépôt.
+fn needs_decision(req: &v1::WorkspaceCreate, setup: &v1::SetupInfo, local_only: bool) -> bool {
+    let unapproved = !local_only && !setup.trusted && setup.hash != req.approved_setup_hash;
     match req.setup.as_str() {
         "run" => unapproved,
         "skip" => false,
@@ -1374,7 +1379,7 @@ pub(crate) mod tests {
                     approved_setup_hash: hash.into(),
                     ..Default::default()
                 };
-                needs_decision(&req, &info(policy, trusted, source))
+                needs_decision(&req, &info(policy, trusted, source), false)
             });
             assert_eq!(got, want, "{policy} {trusted} {source}");
         }

@@ -337,6 +337,10 @@ pub fn reconcile_doc(
         {
             continue;
         }
+        // Plafond : un terminal de plus (onglets par défaut d'un dépôt) reste hors du document.
+        if !doc.can_add_tab() {
+            break;
+        }
         let id = doc.free_id(&tab_id_for(&t.terminal_id));
         doc.insert_tab(
             new_tab(id, &t.terminal_id, Some(&t.tab_title), Some(&t.tab_color)),
@@ -913,6 +917,19 @@ mod tests {
         assert_eq!(ids(&after), ["t-x", "t-y"]);
         assert_eq!(after.active.as_deref(), Some("t-x"));
         assert_eq!(reconcile_doc(None, &[]), (None, vec![]));
+    }
+
+    /// Terminaux de l'espace au-delà de `MAX_TABS` (onglets par défaut d'un fichier du dépôt) : laissés
+    /// hors du document, jamais un onglet de trop.
+    #[test]
+    fn adoption_stops_at_max_tabs() {
+        let list: Vec<_> = (0..MAX_TABS - 1).map(|i| info(&format!("a{i}"))).collect();
+        let (full, _) = reconcile_doc(None, &list);
+        let extra = (0..5).map(|i| info(&format!("b{i}")));
+        let more: Vec<v1::TerminalInfo> = list.iter().cloned().chain(extra).collect();
+        let after = reconcile_doc(full, &more).0.unwrap();
+        assert_eq!(after.tabs.len(), MAX_TABS);
+        assert_eq!(after.tabs.last().unwrap().id, "t-b0");
     }
 
     #[test]

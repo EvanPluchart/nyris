@@ -114,14 +114,22 @@ pub(crate) fn prompt_setup(
 /// part à l'approbation.
 fn setup_labels(content: &str, trust_only: bool) -> (String, &'static str, &'static str) {
     const TABS: &str = "# defaultTabs[";
+    let mixed = !content.starts_with(TABS) && content.contains(&format!("\n{TABS}"));
     let what = if content.starts_with(TABS) {
         "les commandes des onglets par défaut"
-    } else if content.contains(&format!("\n{TABS}")) {
+    } else if mixed {
         "le script de setup et les commandes des onglets par défaut"
     } else {
         "le script de setup"
     };
     match trust_only {
+        // Les onglets déjà ouverts ne relancent pas leurs commandes : seul le setup est exécuté.
+        false if mixed => (
+            "Exécuter le script de setup et approuver les commandes des onglets par défaut ?"
+                .into(),
+            "Exécuter et faire confiance",
+            "Ne pas exécuter",
+        ),
         true => (
             format!("Approuver {what} ?"),
             "Faire confiance",
@@ -705,7 +713,7 @@ fn start(
         let done = run.await;
         let (partial, refused) = match trust_only {
             true => (
-                "Confiance retenue pour cet espace, pas pour le projet",
+                "Confiance retenue pour ce contenu, pas pour tout le projet",
                 "Confiance non enregistrée",
             ),
             false => ("Setup lancé, confiance non enregistrée", ""),
@@ -974,7 +982,7 @@ pub(crate) mod tests {
             (
                 both,
                 false,
-                "Exécuter le script de setup et les commandes des onglets par défaut ?",
+                "Exécuter le script de setup et approuver les commandes des onglets par défaut ?",
                 run,
             ),
             (

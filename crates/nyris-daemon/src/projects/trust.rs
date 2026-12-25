@@ -216,6 +216,12 @@ impl Setup {
         self.needs_trust() && is_trusted(db, checkout_id, &self.file, self.kind, &hash)
     }
 
+    /// Setup local seul, à côté de commandes d'onglet du dépôt : l'approbation ne couvre que ces
+    /// commandes, le script local n'en dépend pas.
+    pub(crate) fn local_only(&self) -> bool {
+        matches!(self.source, ScriptSource::Local(_))
+    }
+
     /// `defaultTabs` lus avec le contenu, fichier invalide : aucun.
     pub(crate) fn tabs(&self) -> &[Tab] {
         &self.tabs
@@ -227,7 +233,8 @@ impl Setup {
     }
 
     /// Le script à lancer, s'il est local, déjà approuvé, ou approuvé par `approved_hash` (alors
-    /// retenu) ; sinon `setup_trust_mismatch`, part locale comprise. Commandes d'onglet sans script :
+    /// retenu) ; sinon `setup_trust_mismatch`, part locale comprise, sauf script local seul (`local_only`).
+    /// Commandes d'onglet sans script :
     /// approuvées de même, script vide. Rien à approuver ni à lancer : `invalid_argument`. `always` : retient aussi « toujours pour ce projet », seulement si
     /// `approved_hash` est celle de ce contenu-ci. Écrit en base : l'appelant tient la barrière
     /// d'écriture.
@@ -263,6 +270,9 @@ impl Setup {
                 Ok(())
             })
             .map_err(db_err)?;
+        } else if self.local_only() {
+            // Le script local part comme en J3c ; les commandes d'onglet du dépôt attendent
+            // (`trusted`).
         } else if !is_trusted(db, checkout_id, &self.file, self.kind, &hash) {
             return Err(err(
                 "setup_trust_mismatch",
@@ -677,8 +687,10 @@ pub(crate) mod tests {
             (info("{}"), info(local)),
             (want("file", false), want("both", false))
         );
-        let blocked = read(dir.path(), local).approve(&db, "c", "", false);
-        assert_eq!(blocked.unwrap_err().code, "setup_trust_mismatch");
+        // Script local : il part comme en J3c, les commandes du dépôt attendent leur approbation.
+        let own = read(dir.path(), local);
+        assert_eq!(own.approve(&db, "c", "", false).unwrap().text(), "local");
+        assert!(!own.trusted(&db, "c"));
         let refused = setup.approve(&db, "c", "", false).unwrap_err();
         assert_eq!(refused.code, "setup_trust_mismatch");
         assert!(!setup.trusted(&db, "c"));

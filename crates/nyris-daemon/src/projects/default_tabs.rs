@@ -17,11 +17,16 @@ use crate::db::WorkspaceRow;
 
 /// Attente de l'invite avant d'écrire la commande quand même (shell sans intégration).
 pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Onglets par défaut ouverts au plus par worktree (Orca n'en fixe pas) : un fichier du dépôt, même
+/// non approuvé, ne remplit pas le plafond de terminaux du démon. Les suivants sont ignorés
+/// (`default_tabs_capped`) ; l'empreinte couvre toujours tout le fichier.
+pub(crate) const MAX_DEFAULT_TABS: usize = 10;
 
 /// Ouvre un terminal d'arrière-plan de l'espace par onglet, l'un après l'autre (ordre de la barre),
 /// titre et couleur en indices. `approved` : chaque commande part dans le sien, telle qu'approuvée,
-/// une fois le shell prêt ; sinon aucune. Rend les avertissements (`default_tab_failed`,
-/// `default_tabs_not_run`), chacun une fois.
+/// une fois le shell prêt ; sinon aucune. Au plus `MAX_DEFAULT_TABS` ; plafond de terminaux atteint
+/// ou pty-host injoignable : les suivants ne sont pas tentés. Rend les avertissements
+/// (`default_tab_failed`, `default_tabs_not_run`, `default_tabs_capped`), chacun une fois.
 pub(crate) async fn open(
     ctx: &OpCtx,
     ws: &WorkspaceRow,
@@ -29,7 +34,10 @@ pub(crate) async fn open(
     approved: bool,
 ) -> Vec<String> {
     let mut warnings: Vec<String> = Vec::new();
-    for tab in tabs {
+    if tabs.len() > MAX_DEFAULT_TABS {
+        warnings.push("default_tabs_capped".into());
+    }
+    for tab in tabs.iter().take(MAX_DEFAULT_TABS) {
         // Abonné avant la création : la première invite n'est pas perdue.
         let events = ctx.terminals.events();
         let create = v1::TerminalCreate {
@@ -45,6 +53,10 @@ pub(crate) async fn open(
             Err(e) => {
                 tracing::warn!(workspace = %ws.id, code = %e.code, "onglet par défaut : {}", e.message);
                 warnings.push("default_tab_failed".into());
+                // Les suivants échoueraient de même, chacun après la même attente.
+                if ["limit", "pty_host_unavailable"].contains(&e.code.as_str()) {
+                    break;
+                }
                 continue;
             }
         };
@@ -123,6 +135,44 @@ mod tests {
         assert_eq!(
             content,
             format!("# defaultTabs[1] Dev\n{}", sent.trim_end())
+        );
+    }
+
+    /// Pty-host injoignable : la première création échoue (`pty_host_unavailable`, au bout de son
+    /// attente) et la boucle s'arrête, au lieu d'attendre autant pour chaque onglet.
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_host_stops_the_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = crate::projects::create::tests::project(dir.path(), "git", dir.path());
+        let ws = WorkspaceRow {
+            id: "w".into(),
+            checkout_id: Some("c".into()),
+            path: dir.path().display().to_string(),
+            kind: "worktree".into(),
+            ..Default::default()
+        };
+        projects.db().workspace_upsert(&ws).unwrap();
+        let terminals =
+            crate::terminals::tests::persisted_in(projects.db.clone(), dir.path().join("t"));
+        let (terminals, _host) = terminals;
+        let ctx = OpCtx {
+            projects,
+            terminals: std::sync::Arc::new(terminals),
+            writes: Default::default(),
+            settings: dir.path().join("settings.json"),
+        };
+        let tab = Tab {
+            title: Some("A".into()),
+            ..Tab::default()
+        };
+        let start = Instant::now();
+        let warnings = open(&ctx, &ws, &[tab.clone(), tab.clone(), tab], false).await;
+        assert_eq!(warnings, ["default_tab_failed"]);
+        // Une attente du pty-host (5 s), pas trois.
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
         );
     }
 

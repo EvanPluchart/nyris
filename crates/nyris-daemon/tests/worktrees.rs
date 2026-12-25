@@ -1222,3 +1222,60 @@ async fn revoir_after_skip_runs_nothing() {
     let path = set_up(&f.conn, &ws).await;
     assert!(path.join("autre").exists());
 }
+
+/// 256 onglets à titre seul (rien à approuver) : 10 ouverts, pas un de plus, et un avertissement.
+#[tokio::test]
+async fn default_tabs_are_capped() {
+    let mut home = Home::new().await;
+    let yaml = format!("defaultTabs:\n{}", "  - title: X\n".repeat(256));
+    let f = home.with_worktree("wt", &yaml).await;
+    let req = v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: "a".into(),
+        ..Default::default()
+    };
+    let result = created(&f.conn, req).await;
+    assert_eq!(result.warnings, ["default_tabs_capped"], "{result:?}");
+    let tabs = tab_terminals(&f.conn, &result.workspace_id).await;
+    assert_eq!(tabs.len(), 10);
+}
+
+/// Script local et commandes d'onglet du dépôt non approuvées : le setup local part comme en J3c
+/// (création sans décision, « Relancer »), les commandes attendent ; approuvées, elles partent.
+#[tokio::test]
+async fn local_setup_runs_while_repo_tabs_wait() {
+    let mut home = Home::new().await;
+    let f = home.with_worktree("wt", TABS).await;
+    let settings = v1::ProjectSettingsSet {
+        project_id: f.project.clone(),
+        local_setup: Some("touch local-lance".into()),
+        ..Default::default()
+    };
+    f.conn.project_settings_set(settings).await.unwrap();
+    f.conn.setup_run(&f.ws, "").await.unwrap();
+    f.setup("succeeded").await;
+    assert!(f.path.join("local-lance").exists());
+
+    let req = |name: &str| v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: name.into(),
+        ..Default::default()
+    };
+    let result = created(&f.conn, req("a")).await;
+    assert_eq!(result.warnings, ["default_tabs_not_run"], "{result:?}");
+    assert_eq!(result.setup_skipped, "");
+    let path = set_up(&f.conn, &result.workspace_id).await;
+    assert!(path.join("local-lance").exists());
+
+    let ws = result.workspace_id;
+    let hash = hash_of(&f, &ws).await;
+    assert_eq!(
+        code(f.conn.setup_trust(&ws, "faux").await),
+        "setup_trust_mismatch"
+    );
+    f.conn.setup_trust(&ws, &hash).await.unwrap();
+    let result = created(&f.conn, req("b")).await;
+    assert!(result.warnings.is_empty(), "{result:?}");
+    let tabs = tab_terminals(&f.conn, &result.workspace_id).await;
+    showing(&f.conn, &tabs[0].terminal_id, "nyris-ok").await;
+}

@@ -219,6 +219,10 @@ pub fn warning_text(code: &str) -> String {
         }
         "setup_start_failed" => "Le setup n'a pas pu être lancé".into(),
         "default_tab_failed" => "Un onglet par défaut n'a pas pu être ouvert".into(),
+        "default_tabs_capped" => {
+            "Plus de 10 onglets par défaut dans le fichier du dépôt : les suivants sont ignorés"
+                .into()
+        }
         "default_tabs_not_run" => {
             "Commandes des onglets par défaut non lancées : contenu non approuvé".into()
         }
