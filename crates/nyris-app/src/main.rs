@@ -16,6 +16,7 @@ mod sidebar;
 mod space_doc;
 mod tab_area;
 mod tab_bar;
+mod tab_title;
 mod terminal;
 #[cfg(test)]
 mod test_support;

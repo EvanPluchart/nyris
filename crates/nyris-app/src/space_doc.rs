@@ -19,7 +19,7 @@
 //! Un document qu'on ne sait pas écrire (plus récent, illisible, v2 sur un démon sans la capacité)
 //! est en lecture seule : montré, jamais écrit, même au geste.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -35,6 +35,8 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::gpui_tokio::{JoinError, Tokio};
 use crate::menus::show_toast;
+use crate::tab_title::{TitleInput, titles};
+use crate::terminal::model::sanitize_title;
 
 /// Taille d'un terminal créé sans panneau actif pour la donner.
 pub(crate) const DEFAULT_SIZE: (u16, u16) = (80, 24);
@@ -133,6 +135,16 @@ struct Held {
     tab: Option<(String, Option<String>)>,
 }
 
+/// Ce que le démon dit d'un terminal du document, qu'il ait une vue ou non (onglet caché, espace
+/// quitté) : de quoi nommer son onglet.
+#[derive(Clone, Default)]
+pub(crate) struct Info {
+    /// Titre (OSC) du programme, nettoyé.
+    pub(crate) title: Option<String>,
+    /// Dossier courant ; vide : inconnu.
+    pub(crate) cwd: String,
+}
+
 pub(crate) enum DocEvent {
     /// Terminal créé et placé ; `focus` : son panneau prend le focus.
     Inserted { pane: String, focus: bool },
@@ -198,6 +210,10 @@ pub(crate) struct SpaceDoc {
     /// Terminaux du démon au dernier chargement : les vues y lisent sortie, relance, dossier et shell
     /// attendu.
     pub(crate) list: Vec<v1::TerminalInfo>,
+    /// Titre et dossier de chaque terminal du document, onglets cachés compris : relus à chaque
+    /// chargement, suivis aux événements `TerminalTitle` / `TerminalCwd` que la liaison passe à tous
+    /// les documents.
+    pub(crate) infos: HashMap<String, Info>,
     pub(crate) loaded: Loaded,
 }
 
@@ -241,6 +257,7 @@ impl SpaceDoc {
             parked: false,
             creating: 0,
             list: Vec::new(),
+            infos: HashMap::new(),
             loaded: Loaded::default(),
         }
     }
@@ -422,6 +439,16 @@ impl SpaceDoc {
                 }
                 None
             }
+            // Caché compris : la barre le nomme au réaffichage, le dialogue de fermeture dès maintenant.
+            Kind::TerminalTitle(t) => {
+                let title = t.title.as_deref().map(sanitize_title);
+                self.set_info(&t.terminal_id, |i| &mut i.title, title, cx);
+                None
+            }
+            Kind::TerminalCwd(c) => {
+                self.set_info(&c.terminal_id, |i| &mut i.cwd, c.cwd.clone(), cx);
+                None
+            }
             Kind::LayoutChanged(changed) => {
                 // Une autre disposition (vide : `main`, d'un ancien démon).
                 let name = if changed.name.is_empty() {
@@ -452,6 +479,64 @@ impl SpaceDoc {
             }
             _ => None,
         }
+    }
+
+    /// Champ `field` de l'`Info` du terminal `id` posé à `value`, s'il est de ce document (chaque
+    /// document reçoit les événements de tous les terminaux) ; les vues ne sont prévenues que s'il
+    /// change.
+    fn set_info<T: PartialEq>(
+        &mut self,
+        id: &str,
+        field: impl FnOnce(&mut Info) -> &mut T,
+        value: T,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.infos.contains_key(id) && self.tab_of(id).is_none() {
+            return;
+        }
+        let slot = field(self.infos.entry(id.to_owned()).or_default());
+        if *slot != value {
+            *slot = value;
+            cx.notify();
+        }
+    }
+
+    /// Titre du panneau `id` : choisi, sinon celui de son programme ; `None` sans l'un ni l'autre.
+    pub(crate) fn pane_name(&self, id: &str) -> Option<String> {
+        self.doc
+            .as_ref()
+            .and_then(|d| d.tab(d.tab_of(id)?))
+            .and_then(|t| t.tree.pane_title(id))
+            .or_else(|| self.infos.get(id)?.title.clone())
+            .filter(|t| !t.is_empty())
+    }
+
+    /// Titre montré de chaque onglet, dans l'ordre de la barre (`tab_title::titles`).
+    pub(crate) fn tab_titles(&self) -> Vec<String> {
+        let Some(doc) = &self.doc else {
+            return Vec::new();
+        };
+        let names: Vec<Option<String>> = doc
+            .tabs
+            .iter()
+            .map(|t| self.pane_name(t.tree.active()?))
+            .collect();
+        let inputs: Vec<TitleInput> = doc
+            .tabs
+            .iter()
+            .zip(&names)
+            .map(|(t, name)| TitleInput {
+                title: t.title.as_deref(),
+                label: t.label.as_deref(),
+                osc: name.as_deref(),
+                cwd: t
+                    .tree
+                    .active()
+                    .and_then(|p| self.infos.get(p))
+                    .map(|i| i.cwd.as_str()),
+            })
+            .collect();
+        titles(&inputs)
     }
 
     /// Onglet du panneau `terminal`.
@@ -675,6 +760,8 @@ impl SpaceDoc {
         // Flottant ou espace : jamais adopté par la principale d'un client J2.
         let background = self.name == layout::FLOATING || !workspace_id.is_empty();
         self.creating += 1;
+        // Son dossier, jusqu'au prochain chargement : le démon n'annonce que ses changements.
+        let asked = cwd.clone();
         let create = Tokio::spawn(cx, async move {
             conn.terminal_create(v1::TerminalCreate {
                 cwd,
@@ -691,6 +778,9 @@ impl SpaceDoc {
                 Ok(Ok(id)) => {
                     this.update(cx, |doc, cx| {
                         doc.creating -= 1;
+                        if !asked.is_empty() {
+                            doc.infos.entry(id.clone()).or_default().cwd = asked;
+                        }
                         doc.insert(id, placement, focus, cx)
                     })
                     .ok();
@@ -771,7 +861,7 @@ impl SpaceDoc {
     }
 
     /// Onglet `tab` déplacé à la place `to`, dans sa partition (épinglés ou non) ; écrit s'il a bougé.
-    /// Lecture seule : déplacé ici seulement, sans toast, comme ⌘] / ⌘[.
+    /// Lecture seule : refusé, avec le toast.
     pub(crate) fn move_tab(&mut self, tab: &str, to: usize, cx: &mut Context<Self>) {
         if self.refused(cx) {
             return;
@@ -950,6 +1040,16 @@ impl SpaceDoc {
         };
         self.doc = doc;
         self.list = list.to_vec();
+        self.infos = held
+            .iter()
+            .map(|t| {
+                let info = Info {
+                    title: t.title.as_deref().map(sanitize_title),
+                    cwd: t.cwd.clone(),
+                };
+                (t.terminal_id.clone(), info)
+            })
+            .collect();
         self.read_only = read_only;
         if let Some(kind) = read_only
             && !std::mem::replace(&mut self.warned, true)

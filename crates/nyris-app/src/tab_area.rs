@@ -343,32 +343,14 @@ impl TabArea {
         doc.format() == Format::V2 || doc.read_only() == Some(ReadOnly::OldDaemon)
     }
 
-    /// Titre montré de l'onglet `tab` : choisi, sinon fourni à la création, sinon celui de son
-    /// panneau actif, sinon « Terminal ».
-    pub(crate) fn tab_title(&self, tab: &Tab, cx: &App) -> String {
-        tab.title
-            .clone()
-            .or_else(|| tab.label.clone())
-            .or_else(|| self.pane_label(tab.tree.active()?, cx))
-            .unwrap_or_else(|| "Terminal".into())
-    }
-
-    /// Titre du panneau `id` : choisi, sinon celui du programme ; `None` sans l'un ni l'autre.
-    fn pane_label(&self, id: &str, cx: &App) -> Option<String> {
-        let title = match self.views.get(id) {
-            Some(view) => {
-                let view = view.read(cx);
-                view.pane_title.clone().or_else(|| view.model.title.clone())
-            }
-            None => self
-                .doc
-                .read(cx)
-                .doc
-                .as_ref()
-                .and_then(|d| d.tab(d.tab_of(id)?))
-                .and_then(|t| t.tree.pane_title(id)),
-        };
-        title.filter(|t| !t.is_empty())
+    /// Titre montré de l'onglet `tab` (`SpaceDoc::tab_titles`) ; vide s'il n'existe pas.
+    pub(crate) fn tab_title(&self, tab: &str, cx: &App) -> String {
+        let doc = self.doc.read(cx);
+        doc.doc
+            .as_ref()
+            .and_then(|d| d.tabs.iter().position(|t| t.id == tab))
+            .and_then(|at| doc.tab_titles().into_iter().nth(at))
+            .unwrap_or_default()
     }
 
     /// Onglet visé par une commande d'onglet : celui qui a le focus dans la barre, sinon l'actif.
@@ -523,7 +505,10 @@ impl TabArea {
                 }
                 let titles: Vec<String> = busy
                     .iter()
-                    .map(|id| area.pane_label(id, cx).unwrap_or_else(|| "Terminal".into()))
+                    .map(|id| {
+                        let doc = area.doc.read(cx);
+                        doc.pane_name(id).unwrap_or_else(|| "Terminal".into())
+                    })
                     .collect();
                 let (heading, description) = close_text(pinned, tabs.len(), &titles);
                 let this = cx.weak_entity();
@@ -567,7 +552,7 @@ impl TabArea {
             .doc
             .as_ref()
             .and_then(|d| d.tab(&tab))
-            .map(|t| (self.tab_title(t, cx), t.title.is_some()))
+            .map(|t| (self.tab_title(&t.id, cx), t.title.is_some()))
         else {
             return;
         };
@@ -1289,7 +1274,7 @@ impl Render for TabArea {
         let shown = doc.shown().map(|t| (t.id.clone(), t.tree.clone()));
         let title = doc
             .shown()
-            .map(|t| self.tab_title(t, cx))
+            .map(|t| self.tab_title(&t.id, cx))
             .unwrap_or_default();
         let content = match &shown {
             Some((tab, tree)) => render_node(
@@ -1571,6 +1556,21 @@ pub(crate) mod harness {
         pub(crate) fn type_in(&mut self, id: &str, bytes: &[u8]) {
             let view = self.view(id);
             view.update(self.cx, |v, cx| v.send(bytes.to_vec(), cx));
+        }
+
+        /// `bytes` au terminal `id` par la connexion du test : sans vue (onglet caché, espace
+        /// quitté).
+        pub(crate) fn send(&mut self, id: &str, bytes: &[u8]) {
+            let (conn, id, bytes) = (self.conn.clone(), id.to_owned(), bytes.to_vec());
+            self.block(async move { conn.terminal_input(&id, &bytes).await.unwrap() });
+        }
+
+        /// Panneau actif de l'onglet `tab` de l'espace visé.
+        pub(crate) fn pane_of(&mut self, tab: &str) -> String {
+            self.doc().read_with(self.cx, |doc, _| {
+                let tab = doc.doc.as_ref().and_then(|d| d.tab(tab)).expect("onglet");
+                tab.tree.active().expect("panneau actif").to_owned()
+            })
         }
 
         pub(crate) fn list(&mut self) -> Vec<v1::TerminalInfo> {
@@ -3203,6 +3203,57 @@ mod space_tests {
         wait(&mut h, "panneau de W", |h| h.panes() == [t.clone()]);
         wait(&mut h, "ws:W écrite", |h| h.settled());
         assert_eq!(ids(&mut h), known, "aucun terminal créé");
+    }
+
+    /// `W` quitté (document stationné, aucune vue) : la sonnerie de son onglet caché le marque non
+    /// lu (écrit), et son titre OSC nomme l'onglet ; rien n'attend une vue.
+    #[gpui::test]
+    fn left_space_tab_state_needs_no_view(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let (mut h, _) = open_shell(cx, daemon, conn);
+        let a = main_pane(&mut h);
+        let (_, w, _) = add_project(&mut h, &repo);
+        activate(&mut h, &w);
+        wait(&mut h, "un panneau dans W", |h| h.panes().len() == 1);
+        h.ws().update_in(h.cx, |ws, w, cx| ws.new_tab(w, cx));
+        let doc = h.doc();
+        let tabs = |h: &mut Harness| {
+            doc.read_with(h.cx, |d, _| {
+                d.doc.as_ref().map_or(Vec::new(), |d| {
+                    d.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>()
+                })
+            })
+        };
+        wait(&mut h, "deux onglets dans W", |h| tabs(h).len() == 2);
+        let (first, second) = (tabs(&mut h)[0].clone(), tabs(&mut h)[1].clone());
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.activate(first.clone(), w, cx));
+        h.cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
+        wait(&mut h, "ws:W écrite", |h| h.settled());
+        let pane = h.pane_of(&second);
+        let ws = h.ws();
+        activate(&mut h, "");
+        wait(&mut h, "panneau de main", |h| h.panes() == [a.clone()]);
+        assert!(
+            ws.read_with(h.cx, |ws, _| ws.views.is_empty()),
+            "aucune vue"
+        );
+        h.send(&pane, b"printf '\\033]0;build\\007\\007'\n");
+        let layout = layout::workspace_layout(&w);
+        wait(&mut h, "non lu écrit, titre suivi", |h| {
+            let unread = doc.read_with(h.cx, |d, _| {
+                d.doc.as_ref().unwrap().tab(&second).unwrap().unread
+            });
+            let title = ws.read_with(h.cx, |ws, cx| ws.tab_title(&second, cx));
+            unread
+                && title == "build"
+                && h.stored_doc(&layout).unwrap().tab(&second).unwrap().unread
+        });
     }
 
     /// `W` actif, la fenêtre fermée : une nouvelle coquille rouvre `W`, avec ses panneaux.
@@ -5021,6 +5072,143 @@ mod bar_tests {
         let target = h.cx.update(|w, cx| ws.read(cx).bar_target(w, cx));
         assert!(in_bar(&mut h), "focus resté dans la barre");
         assert_eq!(target, Some(ids[0].clone()), "sur l'onglet déplacé");
+    }
+
+    /// Titre montré de l'onglet `tab`.
+    fn shown_title(h: &mut Harness, tab: &str) -> String {
+        h.ws().read_with(h.cx, |ws, cx| ws.tab_title(tab, cx))
+    }
+
+    /// Le terminal de l'onglet caché `tab` reçoit le titre OSC `title` (sans vue : par le démon).
+    fn osc_title(h: &mut Harness, tab: &str, title: &str) {
+        let pane = h.pane_of(tab);
+        assert!(
+            h.ws()
+                .read_with(h.cx, |ws, _| !ws.views.contains_key(&pane)),
+            "onglet caché : sans vue"
+        );
+        h.send(&pane, format!("printf '\\033]0;{title}\\007'\n").as_bytes());
+        wait(h, "titre de l'onglet suivi", |h| {
+            shown_title(h, tab) == title
+        });
+    }
+
+    /// Sonnerie dans l'onglet caché : pastille, `unread` écrit ; activé, effacée dans l'écriture de
+    /// l'activation (une seule).
+    #[gpui::test]
+    fn bell_in_hidden_tab_shows_dot(cx: &mut TestAppContext) {
+        let Some(mut h) = with_tabs(cx, 2) else {
+            return;
+        };
+        let second = tabs(&mut h)[1].clone();
+        let pane = h.pane_of(&second);
+        assert!(h.cx.debug_bounds("tab-unread-1").is_none());
+        h.send(&pane, b"printf '\\007'\n");
+        wait(&mut h, "pastille, non lu écrit", |h| {
+            h.cx.debug_bounds("tab-unread-1").is_some()
+                && h.stored_doc(layout::MAIN)
+                    .unwrap()
+                    .tab(&second)
+                    .unwrap()
+                    .unread
+        });
+        assert!(h.cx.debug_bounds("tab-unread-0").is_none());
+        let before = version(&mut h);
+        click(&mut h, "tab-1");
+        h.cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
+        wait(&mut h, "effacée, écrit", |h| {
+            let doc = h.stored_doc(layout::MAIN).unwrap();
+            !doc.tab(&second).unwrap().unread && doc.active.as_ref() == Some(&second)
+        });
+        assert!(h.cx.debug_bounds("tab-unread-1").is_none());
+        assert_eq!(version(&mut h), before + 1, "une écriture");
+    }
+
+    /// Titre OSC du terminal d'un onglet sans vue : le titre de l'onglet suit. Sans titre : le nom
+    /// du dossier (« · 2 » pour le second du même dossier).
+    #[gpui::test]
+    fn osc_title_of_parked_tab_updates(cx: &mut TestAppContext) {
+        let Some(mut h) = with_tabs(cx, 2) else {
+            return;
+        };
+        let second = tabs(&mut h)[1].clone();
+        let pane = h.pane_of(&second);
+        let cwd = h
+            .list()
+            .into_iter()
+            .find(|t| t.terminal_id == pane)
+            .unwrap()
+            .cwd;
+        let folder = crate::tab_title::folder(&cwd).unwrap();
+        let first = tabs(&mut h)[0].clone();
+        assert_eq!(shown_title(&mut h, &first), folder, "le dossier");
+        assert_eq!(
+            shown_title(&mut h, &second),
+            format!("{folder} · 2"),
+            "même dossier, second dans la barre"
+        );
+        osc_title(&mut h, &second, "build");
+    }
+
+    /// Carte au survol : rien sur un titre entier, même après 600 ms ; sur un titre tronqué, la
+    /// carte, et « Commande en cours » si la sonde répond « occupé ».
+    #[gpui::test]
+    fn hover_card_only_when_truncated(cx: &mut TestAppContext) {
+        let Some(mut h) = with_tabs(cx, 2) else {
+            return;
+        };
+        let second = tabs(&mut h)[1].clone();
+        let long = "un titre bien trop long pour tenir dans un onglet de la barre";
+        h.doc().update(h.cx, |doc, cx| {
+            doc.update(cx, |d| {
+                d.set_title(&second, Some(long));
+                true
+            })
+        });
+        FAKE.with(|f| *f.borrow_mut() = Some(Some(v1::ProbeState::Busy)));
+        let hover = |h: &mut Harness, selector: &'static str| {
+            let at = center(h, selector);
+            h.cx.simulate_mouse_move(at, None, Modifiers::default());
+            h.cx.executor().advance_clock(tab_bar::TAB_CARD_DELAY);
+            frame(h.cx);
+        };
+        hover(&mut h, "tab-title-0");
+        assert!(
+            h.cx.debug_bounds("tab-hover-card").is_none(),
+            "titre entier : aucune carte"
+        );
+        hover(&mut h, "tab-title-1");
+        assert!(
+            h.cx.debug_bounds("tab-hover-card").is_some(),
+            "tronqué : la carte"
+        );
+        wait(&mut h, "commande en cours", |h| {
+            h.cx.debug_bounds("tab-hover-busy").is_some()
+        });
+        let width = h.cx.debug_bounds("tab-1").unwrap().size.width;
+        assert!(width <= px(220.), "l'onglet reste borné : {width:?}");
+    }
+
+    /// « Fermer les autres » : les panneaux occupés des onglets cachés (sans vue) sont nommés par
+    /// leur titre, pas « Terminal ».
+    #[gpui::test]
+    fn hidden_busy_panes_are_named(cx: &mut TestAppContext) {
+        let Some(mut h) = with_tabs(cx, 3) else {
+            return;
+        };
+        let ids = tabs(&mut h);
+        osc_title(&mut h, &ids[1], "build");
+        osc_title(&mut h, &ids[2], "serveur");
+        FAKE.with(|f| *f.borrow_mut() = Some(Some(v1::ProbeState::Busy)));
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.close_others(ids[0].clone(), w, cx));
+        wait(&mut h, "dialogue", |h| h.dialog());
+        let text = DESCRIBED.with(|a| a.borrow().clone()).unwrap();
+        assert!(
+            text.contains("« build »") && text.contains("« serveur »"),
+            "{text}"
+        );
     }
 
     /// « Renommer l'onglet… » depuis la palette : le champ s'ouvre et garde le focus.

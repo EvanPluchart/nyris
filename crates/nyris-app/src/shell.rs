@@ -1496,14 +1496,14 @@ pub(crate) mod tests {
         assert_eq!(tabs.len(), 2, "{tabs:?}");
         let selected: Vec<_> = tabs.iter().filter(|t| t["selected"] == true).collect();
         assert_eq!(selected.len(), 1, "{tabs:?}");
-        assert_eq!(selected[0]["label"], "Terminal, 2 panneaux");
+        assert_eq!(selected[0]["label"], "Terminal 2, 2 panneaux");
         assert!(
-            tabs.iter().any(|t| t["label"] == "Terminal, épinglé"),
+            tabs.iter().any(|t| t["label"] == "Terminal 1, épinglé"),
             "{tabs:?}"
         );
         let panels = role("TabPanel");
         assert_eq!(panels.len(), 1);
-        assert_eq!(panels[0]["label"], "Terminal");
+        assert_eq!(panels[0]["label"], "Terminal 2");
     }
 
     /// Zone principale avec des panneaux : F6 donne le focus au panneau actif, pas à la région ;

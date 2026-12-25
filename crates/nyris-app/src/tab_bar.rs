@@ -9,22 +9,27 @@
 use gpui::{
     Anchor, AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Hsla, InteractiveElement,
     IntoElement, KeyContext, KeyDownEvent, MouseButton, ParentElement, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, TextRun, Window, actions,
-    anchored, deferred, div, prelude::*, px, rems,
+    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled, Subscription, TextRun,
+    Window, actions, anchored, deferred, div, prelude::*, px, rems,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, ThemeStyled as _, h_flex, v_flex};
+use nyris_protocol::v1;
 use nyris_runtime::layout::Axis;
 
 use crate::commands::{NewTerminal, OpenQuickCommands};
 use crate::tab_area::TabArea;
+use crate::terminal::close_guard;
 
 actions!(tab_bar, [OpenMenu]);
 
+/// Survol d'un onglet au titre tronqué avant sa carte (Orca : `TabStripTooltipProvider.tsx:4`).
+pub(crate) const TAB_CARD_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
 /// Hauteur de la barre.
 pub(crate) const BAR_HEIGHT: f32 = 32.;
 /// Largeur d'un onglet : jamais moins (la barre défile au-delà), jamais plus.
@@ -71,6 +76,9 @@ pub(crate) struct BarState {
     /// Titre affiché proposé dans le champ quand l'onglet n'en a pas de choisi : rendu tel quel,
     /// rien n'est choisi.
     pub(crate) unchanged: String,
+    /// Onglet dont la carte est ouverte, et si une sonde y a trouvé une commande en cours : la
+    /// carte et le libellé lu le disent ensemble.
+    pub(crate) card: Option<(String, bool)>,
 }
 
 impl BarState {
@@ -81,6 +89,7 @@ impl BarState {
             scroll: ScrollHandle::new(),
             rename_events: None,
             unchanged: String::new(),
+            card: None,
         }
     }
 }
@@ -159,18 +168,25 @@ pub(crate) fn tab_widths(natural: &[f32], available: f32) -> Vec<f32> {
     widths.iter().map(|w| w.min(cap).max(MIN_WIDTH)).collect()
 }
 
-/// Libellé lu de l'onglet : « Serveur, épinglé, non lu, 2 panneaux » (le nombre de panneaux à
-/// partir de deux).
-pub(crate) fn bar_label(title: &str, pinned: bool, unread: bool, panes: usize) -> String {
-    let mut label = title.to_owned();
-    if pinned {
+/// Libellé lu de l'onglet : « Serveur, épinglé, non lu, 2 panneaux, dossier /code/api, commande en
+/// cours » (le nombre de panneaux à partir de deux). Tout ce que montre sa carte y est aussi (spec
+/// §5.14).
+fn bar_label(t: &Shown) -> String {
+    let mut label = t.title.clone();
+    if t.pinned {
         label.push_str(", épinglé");
     }
-    if unread {
+    if t.unread {
         label.push_str(", non lu");
     }
-    if panes >= 2 {
-        label.push_str(&format!(", {panes} panneaux"));
+    if t.panes >= 2 {
+        label.push_str(&format!(", {} panneaux", t.panes));
+    }
+    if let Some(folder) = &t.folder {
+        label.push_str(&format!(", dossier {folder}"));
+    }
+    if t.busy {
+        label.push_str(", commande en cours");
     }
     label
 }
@@ -246,6 +262,51 @@ impl TabArea {
             back,
         });
         cx.notify();
+    }
+
+    /// Carte de l'onglet `tab` ouverte (`open`) ou fermée. Ouverte : ses panneaux vivants sont sondés
+    /// (`close_guard`) ; un « occupé » y ajoute « Commande en cours ».
+    fn card_changed(&mut self, tab: String, open: bool, cx: &mut Context<Self>) {
+        if !open {
+            if self.bar.card.as_ref().is_some_and(|c| c.0 == tab) {
+                self.bar.card = None;
+                cx.notify();
+            }
+            return;
+        }
+        self.bar.card = Some((tab.clone(), false));
+        cx.notify();
+        let Some(conn) = self.connection(cx) else {
+            return;
+        };
+        let doc = self.doc.read(cx);
+        let exited = |id: &str| doc.list.iter().any(|t| t.terminal_id == id && t.exited);
+        let probes: Vec<_> = doc
+            .doc
+            .as_ref()
+            .and_then(|d| d.tab(&tab))
+            .map(|t| t.tree.panes())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !exited(p))
+            .map(|p| close_guard::probe(conn.clone(), p.to_owned(), cx))
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let mut busy = false;
+            for probe in probes {
+                busy |= probe.await == v1::ProbeState::Busy;
+            }
+            if busy {
+                this.update(cx, |area, cx| {
+                    if let Some(card) = area.bar.card.as_mut().filter(|c| c.0 == tab) {
+                        card.1 = true;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     /// Ferme le menu ; le focus revient où il était s'il était dans le menu (Échap, entrée choisie).
@@ -332,6 +393,12 @@ struct Shown {
     unread: bool,
     color: Option<&'static str>,
     panes: usize,
+    /// Dossier courant de son panneau actif.
+    folder: Option<String>,
+    /// Sa carte est ouverte et une sonde y a trouvé une commande en cours.
+    busy: bool,
+    /// Titre coupé : la carte au survol le montre en entier.
+    truncated: bool,
 }
 
 /// Largeur naturelle de chaque titre (texte mesuré, plus les marges et la pastille ✕).
@@ -374,13 +441,22 @@ pub(crate) fn render_bar(
     let tabs: Vec<Shown> = d
         .tabs
         .iter()
-        .map(|t| Shown {
+        .zip(doc.tab_titles())
+        .map(|(t, title)| Shown {
             id: t.id.clone(),
-            title: area.tab_title(t, cx),
+            title,
             pinned: t.pinned,
             unread: t.unread,
             color: t.color,
             panes: t.tree.panes().len(),
+            folder: t
+                .tree
+                .active()
+                .and_then(|p| doc.infos.get(p))
+                .map(|i| i.cwd.clone())
+                .filter(|c| !c.is_empty()),
+            busy: area.bar.card.as_ref() == Some(&(t.id.clone(), true)),
+            truncated: false,
         })
         .collect();
     let selected = tabs
@@ -400,7 +476,8 @@ pub(crate) fn render_bar(
     let ring = cx.theme().ring;
     let ids: Vec<String> = tabs.iter().map(|t| t.id.clone()).collect();
     let mut children = Vec::with_capacity(tabs.len());
-    for (ix, (t, w)) in tabs.into_iter().zip(widths).enumerate() {
+    for (ix, ((mut t, w), natural)) in tabs.into_iter().zip(widths).zip(natural).enumerate() {
+        t.truncated = natural > w + 0.5;
         children.push(tab(area, t, ix, ix == selected, w, ring, cx));
     }
     let bar = TabBar::new("tab-bar")
@@ -482,13 +559,20 @@ fn tab(
             }))
             .child(Input::new(input).xsmall().aria_label("Titre de l'onglet"))
             .into_any_element(),
-        _ => div()
-            .min_w_0()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .child(t.title.clone())
-            .into_any_element(),
+        _ => {
+            let text = div()
+                .debug_selector(move || format!("tab-title-{ix}"))
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(t.title.clone());
+            if t.truncated {
+                card(&t, text, cx)
+            } else {
+                text.into_any_element()
+            }
+        }
     };
     let stripe = t.color.and_then(|c| tone(c, cx)).map(|color| {
         div()
@@ -501,6 +585,7 @@ fn tab(
     });
     let unread = t.unread.then(|| {
         div()
+            .debug_selector(move || format!("tab-unread-{ix}"))
             .flex_shrink_0()
             .size(px(6.))
             .rounded_full()
@@ -536,7 +621,7 @@ fn tab(
         title: t.title.clone().into(),
     };
     Tab::new()
-        .aria_label(bar_label(&t.title, t.pinned, t.unread, t.panes))
+        .aria_label(bar_label(&t))
         .key_context(context)
         .group(group)
         .debug_selector(move || format!("tab-{ix}"))
@@ -586,6 +671,54 @@ fn tab(
         .on_drop(cx.listener(move |area, dragged: &Dragged, _, cx| {
             area.move_tab_to(&dragged.id, ix, cx);
         }))
+}
+
+/// Titre `text` de l'onglet `t` dans sa carte au survol (`TAB_CARD_DELAY`) : titre entier, dossier,
+/// « Commande en cours », nombre de panneaux à partir de deux ; rien qui ne soit aussi dans son
+/// libellé lu (`bar_label`).
+fn card(t: &Shown, text: gpui::Div, cx: &mut Context<TabArea>) -> AnyElement {
+    let weak = cx.entity().downgrade();
+    let id = t.id.clone();
+    let (title, folder, busy, panes) = (t.title.clone(), t.folder.clone(), t.busy, t.panes);
+    HoverCard::new(SharedString::from(format!("tab-card-{}", t.id)))
+        .open_delay(TAB_CARD_DELAY)
+        .trigger_style(StyleRefinement::default().min_w_0().overflow_hidden())
+        .trigger(text)
+        .on_open_change(move |open, _, cx| {
+            weak.update(cx, |area, cx| area.card_changed(id.clone(), *open, cx))
+                .ok();
+        })
+        .content(move |_, _, cx| {
+            let muted = cx.theme().muted_foreground;
+            v_flex()
+                .debug_selector(|| "tab-hover-card".into())
+                .max_w(px(360.))
+                .gap_0p5()
+                .text_sm()
+                .child(div().child(title.clone()))
+                .children(
+                    folder
+                        .clone()
+                        .map(|f| div().text_xs().text_color(muted).child(f)),
+                )
+                .when(busy, |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "tab-hover-busy".into())
+                            .text_xs()
+                            .child("Commande en cours"),
+                    )
+                })
+                .when(panes >= 2, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{panes} panneaux")),
+                    )
+                })
+        })
+        .into_any_element()
 }
 
 /// Le menu ouvert, sous son onglet (même forme que celui de la barre de gauche).
@@ -686,11 +819,26 @@ mod tests {
 
     #[test]
     fn bar_label_reads_state() {
+        let shown = |pinned, folder: Option<&str>, busy| Shown {
+            id: "t-a".into(),
+            title: "Serveur".into(),
+            pinned,
+            unread: pinned,
+            color: None,
+            panes: if pinned { 2 } else { 1 },
+            folder: folder.map(str::to_owned),
+            busy,
+            truncated: false,
+        };
         assert_eq!(
-            bar_label("Serveur", true, true, 2),
+            bar_label(&shown(true, None, false)),
             "Serveur, épinglé, non lu, 2 panneaux"
         );
-        assert_eq!(bar_label("Serveur", false, false, 1), "Serveur");
+        assert_eq!(bar_label(&shown(false, None, false)), "Serveur");
+        assert_eq!(
+            bar_label(&shown(false, Some("/code/api"), true)),
+            "Serveur, dossier /code/api, commande en cours"
+        );
     }
 
     /// Les neuf tons contre le fond de la barre, 3:1 au moins, thèmes clair et sombre.
