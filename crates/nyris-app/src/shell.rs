@@ -397,6 +397,8 @@ impl Shell {
             self.history.forward(&current, alive)
         };
         if let Some(id) = to {
+            // Ctrl-Tab ouvert : il listait les onglets de l'espace quitté.
+            tab_switcher::close(self, false, window, cx);
             self.show_space(&current, &id, true, window, cx);
         }
     }
@@ -1163,8 +1165,8 @@ impl Render for Shell {
             .when(status_visible, |root| {
                 root.child(crate::status_bar::render(self, window, cx))
             })
-            // Dernier enfant de la racine : peint par-dessus, et les actions qu'il ne prend pas
-            // remontent à la coquille.
+            // Peint par-dessus la zone principale (seule la surcouche de Ctrl-Tab vient après), et
+            // les actions qu'il ne prend pas remontent à la coquille.
             .when(floating, |root| root.child(self.floating.clone()))
             // Par-dessus tout, flottant compris.
             .children(tab_switcher::overlay(self, cx))
@@ -3496,6 +3498,45 @@ pub(crate) mod tests {
         assert!(cx.debug_bounds("status-resources").is_some());
     }
 
+    /// Onglet à deux panneaux dont `c` est agrandi : seul `c` est peint, « 1 affiché ».
+    #[gpui::test]
+    fn resources_count_only_zoomed_pane(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::{J4, status_fake};
+        use crate::status_bar::{resources, resources_label};
+        let (conn, _daemon, _asked) = status_fake(cx, &J4, false);
+        let (shell, cx) = setup(cx, "[]");
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        with_tabs(
+            &main,
+            &TWO_TABS.replace(
+                r#"{"terminal":"c"}]}}"#,
+                r#"{"terminal":"c"}]},"zoomed":"c"}"#,
+            ),
+            cx,
+        );
+        status_link(&conn, 3, cx);
+        let found = shell.read_with(cx, resources).expect("connecté");
+        assert_eq!(resources_label(&found), "3 terminaux · 1 affiché");
+    }
+
+    /// La barre d'onglets suit le zoom de l'interface : 32 px à 100 %, 64 px à 200 %.
+    #[gpui::test]
+    fn tab_bar_height_scales(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        with_tabs(&main, TWO_TABS, cx);
+        let bar = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("tab-bar-region")
+                .expect("barre d'onglets peinte")
+                .size
+                .height
+        };
+        assert_eq!(bar(cx), px(32.));
+        cx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        frame(cx);
+        assert_eq!(bar(cx), px(64.));
+    }
+
     /// L'en-tête d'un panneau (deux panneaux côte à côte) suit le zoom : 22 px à 200 % → 44 px.
     #[gpui::test]
     fn pane_header_height_scales(cx: &mut TestAppContext) {
@@ -4182,6 +4223,39 @@ pub(crate) mod tests {
         // Les récents ne rendent jamais un espace oublié.
         let recent = shell.read_with(cx, |s, cx| s.recent_spaces(cx));
         assert_eq!(recent, ["lab", ""]);
+    }
+
+    /// Ctrl-Tab ouvert sur les onglets de `w2`, pas d'historique : annulé dès le pas, rien
+    /// d'activé dans `w2`, même Ctrl relâché ensuite.
+    #[gpui::test]
+    fn history_step_cancels_switcher(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        activate(&shell, "api", cx);
+        activate(&shell, "w2", cx);
+        let w2 = shell.read_with(cx, |s, _| s.workspace.clone());
+        with_tabs(&w2, TWO_TABS, cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            let root = shell.read(cx).focus_handle.clone();
+            window.focus(&root, cx);
+        });
+        frame(cx);
+        cx.simulate_modifiers_change(gpui::Modifiers::control());
+        cx.simulate_keystrokes("ctrl-tab");
+        frame(cx);
+        assert!(cx.debug_bounds("tab-switcher").is_some(), "surcouche");
+        cx.dispatch_action(HistoryBack);
+        assert!(
+            shell.read_with(cx, |s, _| s.switcher.is_none()),
+            "annulée par le pas"
+        );
+        cx.simulate_modifiers_change(gpui::Modifiers::none());
+        frame(cx);
+        assert_eq!(space(&shell, cx), "api");
+        assert!(cx.debug_bounds("tab-switcher").is_none());
+        let active = w2.read_with(cx, |a, cx| a.doc.read(cx).doc.as_ref()?.active.clone());
+        assert_eq!(active.as_deref(), Some("t-b"), "rien d'activé dans w2");
     }
 
     /// A → B → C, le projet de B masqué entre-temps : précédent depuis C va à A, et B sort des
@@ -5251,6 +5325,34 @@ mod switcher_tests {
             .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
         f.frame();
         assert!(sets(&f).is_empty(), "{:?}", f.noted());
+    }
+
+    /// Surcouche ouverte, ⌘J : annulée tout de suite, rien d'activé, la palette ouverte ; Échap
+    /// ferme la palette et rend le focus au panneau `a`, pas à la surcouche disparue.
+    #[gpui::test]
+    fn jump_palette_cancels(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        assert!(shown(&mut f));
+        use gpui_kit::component::WindowExt as _;
+        f.cx.dispatch_action(crate::commands::OpenJumpPalette);
+        let shell = f.shell.clone();
+        assert!(
+            f.cx.read(|cx| shell.read(cx).switcher.is_none()),
+            "annulée par ⌘J"
+        );
+        f.cx.simulate_modifiers_change(Modifiers::none());
+        assert!(!shown(&mut f));
+        assert_eq!(f.doc().active.as_deref(), Some("A"), "rien d'activé");
+        assert!(
+            f.cx.update(|window, cx| window.has_active_dialog(cx)),
+            "palette"
+        );
+        f.cx.simulate_keystrokes("escape");
+        f.frame();
+        assert!(!f.cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(focused(&mut f, "a"), "focus rendu au panneau");
     }
 
     /// Sans Ctrl tenu (la palette) : « Onglet récent » active B, l'onglet d'avant, sans surcouche.

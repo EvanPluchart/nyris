@@ -750,6 +750,7 @@ pub(crate) fn render_bar(
         );
     div()
         .id("tab-bar-region")
+        .debug_selector(|| "tab-bar-region".into())
         .key_context("TabBar")
         .when_some(area.region.as_ref(), |d, region| d.track_focus(region))
         .relative()

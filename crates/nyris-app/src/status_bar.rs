@@ -23,7 +23,7 @@ use crate::menus::{AppSettings, save_settings, set_menus, show_toast};
 use crate::regions::Region;
 use crate::settings::Settings;
 use crate::shell::{STATUS_BAR_HEIGHT, Shell, region};
-use crate::tab_area::TabArea;
+use crate::tab_area::{TabArea, zoomed_leaf};
 
 actions!(status_bar, [OpenMenu]);
 
@@ -231,12 +231,15 @@ pub(crate) fn resources(shell: &Shell, cx: &App) -> Option<Resources> {
     {
         return None;
     }
+    // Un panneau agrandi est seul peint : 1 s'il est un terminal, 0 pour une vue.
     let panes = |area: &Entity<TabArea>| {
-        area.read(cx)
-            .doc
-            .read(cx)
-            .tree()
-            .map_or(0, |tree| tree.panes().len())
+        area.read(cx).doc.read(cx).shown().map_or(0, |tab| {
+            let panes = tab.tree.panes();
+            match zoomed_leaf(tab) {
+                Some(zoomed) => usize::from(panes.contains(&zoomed)),
+                None => panes.len(),
+            }
+        })
     };
     let mut shown = panes(&shell.workspace);
     let mut views: usize = shell.areas.values().map(|a| a.read(cx).views.len()).sum();

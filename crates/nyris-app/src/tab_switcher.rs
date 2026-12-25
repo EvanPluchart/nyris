@@ -189,7 +189,7 @@ fn step(shell: &mut Shell, forward: bool, cx: &mut Context<Shell>) {
 
 /// Surcouche fermée. `commit` : la sélection activée, focus à son panneau actif ; sinon le focus
 /// rendu, rien d'écrit.
-fn close(shell: &mut Shell, commit: bool, window: &mut Window, cx: &mut Context<Shell>) {
+pub(crate) fn close(shell: &mut Shell, commit: bool, window: &mut Window, cx: &mut Context<Shell>) {
     // Retirée d'abord : le focus qui la quitte ne l'annule pas une seconde fois.
     let Some(s) = shell.switcher.take() else {
         return;
