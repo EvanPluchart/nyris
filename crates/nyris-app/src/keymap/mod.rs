@@ -324,7 +324,8 @@ mod tests {
         assert!(!uses_key_equivalents(Os::Windows, "ctrl-1"));
         assert!(!uses_key_equivalents(Os::Linux, "cmd-}"));
         // Les défauts concernés : ⌘0 (police), ⌘1–9 (espaces), Ctrl-1–9 (onglets), ⌘{ ⌘} (onglet
-        // précédent, suivant), ⌘[ ⌘] (panneau), ⌘⌥[ ⌘⌥] (onglet de même sorte) ; aucun hors macOS.
+        // précédent, suivant), ⌘[ ⌘] (panneau, dans un terminal et dans une vue), ⌘⌥[ ⌘⌥] (onglet de
+        // même sorte) ; aucun hors macOS.
         let mapped = |os| {
             let mut keys: Vec<&str> = default_bindings(os)
                 .into_iter()
@@ -337,7 +338,17 @@ mod tests {
         let mut expected: Vec<String> = (0..10).map(|n| format!("cmd-{n}")).collect();
         expected.extend((1..10).map(|n| format!("ctrl-{n}")));
         expected.extend(
-            ["cmd-{", "cmd-}", "cmd-[", "cmd-]", "cmd-alt-[", "cmd-alt-]"].map(String::from),
+            [
+                "cmd-{",
+                "cmd-}",
+                "cmd-[",
+                "cmd-]",
+                "cmd-[",
+                "cmd-]",
+                "cmd-alt-[",
+                "cmd-alt-]",
+            ]
+            .map(String::from),
         );
         expected.sort();
         assert_eq!(mapped(Os::MacOs), expected);

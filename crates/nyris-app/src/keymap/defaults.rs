@@ -83,7 +83,8 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             None,
         ),
         // Onglets (spec J4 §5.10) : ⌘T ouvre un onglet ; ⌘W ferme l'onglet visé (sans onglet ou
-        // barre masquée, la fenêtre), le panneau dans un terminal (`ClosePane` plus bas).
+        // barre masquée, la fenêtre), le panneau dans un terminal ou une vue (`ClosePane`
+        // plus bas).
         (pick("cmd-t", "ctrl-shift-t"), Box::new(NewTerminal), None),
         (pick("cmd-w", "ctrl-shift-w"), Box::new(CloseTab), None),
         (
@@ -110,6 +111,23 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             pick("cmd-alt-up", "ctrl-alt-up"),
             Box::new(FocusPrevPane),
             Some("Terminal"),
+        ),
+        // Place d'une vue non terminal focalisée (J4b) : ⌘W ferme la vue, ⌘⌥↓/↑ changent de panneau
+        // comme dans un terminal (sans les touches du shell : Tab y mène à « Fermer »).
+        (
+            pick("cmd-w", "ctrl-shift-w"),
+            Box::new(ClosePane),
+            Some("ViewSlot"),
+        ),
+        (
+            pick("cmd-alt-down", "ctrl-alt-down"),
+            Box::new(FocusNextPane),
+            Some("ViewSlot"),
+        ),
+        (
+            pick("cmd-alt-up", "ctrl-alt-up"),
+            Box::new(FocusPrevPane),
+            Some("ViewSlot"),
         ),
         // Zoom du panneau actif (Orca `terminal.expandPane`), partout : le bandeau l'annonce.
         (
@@ -241,6 +259,8 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         bindings.push(("cmd-alt-[", Box::new(PrevTabSameKind), None));
         bindings.push(("cmd-]", Box::new(FocusNextPane), Some("Terminal")));
         bindings.push(("cmd-[", Box::new(FocusPrevPane), Some("Terminal")));
+        bindings.push(("cmd-]", Box::new(FocusNextPane), Some("ViewSlot")));
+        bindings.push(("cmd-[", Box::new(FocusPrevPane), Some("ViewSlot")));
         // Ctrl-R reste la recherche du shell : ⌘R sous macOS seulement.
         bindings.push(("cmd-r", Box::new(RenameTab), None));
         bindings.push(("backspace", Box::new(CloseTab), Some("TabBar")));
@@ -492,11 +512,35 @@ mod tests {
             None,
         ),
         // J4b : onglet de même sorte (⌘⌥] / ⌘⌥[), panneau suivant / précédent dans un terminal
-        // (⌘] / ⌘[, en plus de J2) ; macOS seulement.
+        // (⌘] / ⌘[, qui doublent ⌘⌥↓ / ⌘⌥↑ de J2) ; macOS seulement.
         ("cmd-alt-]", "", "", "nyris::NextTabSameKind", None),
         ("cmd-alt-[", "", "", "nyris::PrevTabSameKind", None),
         ("cmd-]", "", "", "nyris::FocusNextPane", Some("Terminal")),
         ("cmd-[", "", "", "nyris::FocusPrevPane", Some("Terminal")),
+        // J4b T8 : la place d'une vue non terminal focalisée a les touches de panneau d'un terminal.
+        (
+            "cmd-w",
+            "ctrl-shift-w",
+            "ctrl-shift-w",
+            "nyris::ClosePane",
+            Some("ViewSlot"),
+        ),
+        (
+            "cmd-alt-down",
+            "ctrl-alt-down",
+            "ctrl-alt-down",
+            "nyris::FocusNextPane",
+            Some("ViewSlot"),
+        ),
+        (
+            "cmd-alt-up",
+            "ctrl-alt-up",
+            "ctrl-alt-up",
+            "nyris::FocusPrevPane",
+            Some("ViewSlot"),
+        ),
+        ("cmd-]", "", "", "nyris::FocusNextPane", Some("ViewSlot")),
+        ("cmd-[", "", "", "nyris::FocusPrevPane", Some("ViewSlot")),
         // Barre d'onglets focalisée.
         ("f2", "f2", "f2", "nyris::RenameTab", Some("TabBar")),
         (
@@ -1205,8 +1249,8 @@ mod tests {
         });
     }
 
-    /// ⌘[ / ⌘] : panneau précédent, suivant dans un terminal seulement (macOS) ; jamais là où le
-    /// kit les lie (un champ, par exemple).
+    /// ⌘[ / ⌘] : panneau précédent, suivant dans un terminal ou une vue seulement (macOS) ; jamais
+    /// là où le kit les lie (un champ, par exemple).
     #[gpui::test]
     fn pane_brackets_only_in_terminal(cx: &mut gpui::TestAppContext) {
         for os in ALL {
@@ -1219,7 +1263,9 @@ mod tests {
             let expected: &[(&str, &str, Option<&str>)] = match os {
                 Os::MacOs => &[
                     ("cmd-[", "nyris::FocusPrevPane", Some("Terminal")),
+                    ("cmd-[", "nyris::FocusPrevPane", Some("ViewSlot")),
                     ("cmd-]", "nyris::FocusNextPane", Some("Terminal")),
+                    ("cmd-]", "nyris::FocusNextPane", Some("ViewSlot")),
                 ],
                 _ => &[],
             };
@@ -1240,7 +1286,11 @@ mod tests {
                 })
                 .map(|b| b.predicate().map(|p| p.to_string()).unwrap_or_default())
                 .collect();
-            assert!(kit.iter().all(|p| !p.contains("Terminal")), "{kit:?}");
+            assert!(
+                kit.iter()
+                    .all(|p| !p.contains("Terminal") && !p.contains("ViewSlot")),
+                "{kit:?}"
+            );
         });
     }
 }

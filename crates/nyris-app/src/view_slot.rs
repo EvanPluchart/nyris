@@ -2,14 +2,19 @@
 //! version plus récente : la zone la nomme et propose de la fermer, jamais un écran vide. Fermer
 //! retire la feuille du document ; aucun terminal n'est en jeu.
 
+use std::rc::Rc;
+
 use gpui::{
-    App, AppContext as _, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
+    App, AppContext as _, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Role, SharedString, StatefulInteractiveElement as _, Styled,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{h_flex, v_flex};
+use nyris_ui::split_handle::RING;
 
+use crate::commands::ClosePane;
 use crate::tab_drag::{DraggedPane, Pressed, Preview, press_pane};
 use crate::terminal::header::HEADER_HEIGHT;
 
@@ -41,17 +46,33 @@ pub(crate) fn slot_text(kind: &str) -> String {
     )
 }
 
-/// Place de la vue `id` : son texte et « Fermer », qui appelle `on_close`.
+/// Place de la vue `id` : un groupe nommé de son texte, avec « Fermer », qui appelle `on_close`.
+/// `focus` : la place focalisable (clic, ⌘], Tab), contexte `ViewSlot` ; ⌘W (`ClosePane`) y ferme
+/// cette vue, même si une autre feuille est devenue active entre-temps.
 pub(crate) fn render_view_slot(
     kind: &str,
     id: &str,
+    focus: Option<FocusHandle>,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
 ) -> impl IntoElement {
     let slot = format!("view-slot-{id}");
     let close = format!("view-slot-close-{id}");
+    let on_close = Rc::new(on_close);
+    let on_key = on_close.clone();
+    let ring = cx.theme().ring;
     v_flex()
+        .id(SharedString::from(slot.clone()))
         .debug_selector(move || slot)
+        .key_context("ViewSlot")
+        .when_some(focus, |el, focus| {
+            el.track_focus(&focus)
+                .tab_index(0)
+                .focus(move |s| s.border(px(RING)).border_color(ring))
+        })
+        .role(Role::Group)
+        .aria_label(slot_text(kind))
+        .on_action(move |_: &ClosePane, window, cx| on_key(window, cx))
         .size_full()
         .items_center()
         .justify_center()

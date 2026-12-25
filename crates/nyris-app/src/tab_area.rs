@@ -68,6 +68,9 @@ pub struct TabArea {
     /// Un état par scission et le focus de ses séparateurs ; vidés à chaque changement de structure
     /// (un chemin ne désigne plus le même nœud).
     splits: Splits,
+    /// Place de chaque vue non terminal montrée : son focus (contexte `ViewSlot`, où ⌘W ferme la
+    /// vue), qui rend la feuille active en entrant.
+    slots: HashMap<String, (FocusHandle, Subscription)>,
     /// Barre d'onglets : menu, renommage, défilement.
     pub(crate) bar: BarState,
     /// Région F6 « Onglets », posée par la coquille ; la barre la suit.
@@ -130,7 +133,7 @@ impl Splits {
 }
 
 /// Feuille agrandie de `tab` montrée seule : présente, dans un arbre d'au moins deux feuilles.
-fn zoomed_leaf(tab: &Tab) -> Option<&str> {
+pub(crate) fn zoomed_leaf(tab: &Tab) -> Option<&str> {
     let leaves = tab.tree.leaf_ids();
     tab.zoomed
         .as_deref()
@@ -176,6 +179,7 @@ impl TabArea {
             shown_tab: None,
             away: false,
             splits: Splits::default(),
+            slots: HashMap::new(),
             bar: BarState::new(),
             region: None,
             revealed: None,
@@ -202,6 +206,7 @@ impl TabArea {
         self.shown_tab = None;
         self.subscriptions.clear();
         self.splits.clear();
+        self.slots.clear();
         self.waiting.clear();
         self.shown.clear();
         self.doc.update(cx, |doc, _| doc.park());
@@ -320,12 +325,18 @@ impl TabArea {
         (!title.is_empty()).then_some(title)
     }
 
-    /// Focus au panneau actif ; faux s'il n'y en a pas.
+    /// Focus au panneau actif, terminal ou vue ; faux s'il n'y en a pas.
     pub fn focus_active(&self, window: &mut Window, cx: &mut App) -> bool {
-        let Some(view) = self.active_view(cx) else {
-            return false;
+        let handle = match self.active_view(cx) {
+            Some(view) => view.read(cx).focus_handle().clone(),
+            None => {
+                let leaf = self.tree(cx).and_then(Node::active_leaf);
+                match leaf.and_then(|id| self.slots.get(id)) {
+                    Some((handle, _)) => handle.clone(),
+                    None => return false,
+                }
+            }
         };
-        let handle = view.read(cx).focus_handle().clone();
         window.focus(&handle, cx);
         true
     }
@@ -549,17 +560,29 @@ impl TabArea {
         }
     }
 
-    /// Onglet suivant ou précédent de la sorte de l'actif (⌘⌥] ⌘⌥[), en boucle ; seul de sa sorte :
-    /// rien. Lecture seule : ici seulement. Sans barre, la touche remonte jusqu'au programme.
+    /// Onglet suivant ou précédent de la sorte du montré (⌘⌥] ⌘⌥[), compté depuis lui comme
+    /// `tab_at`, en boucle ; seul de sa sorte : rien. Lecture seule : ici seulement. Sans barre, la
+    /// touche remonte jusqu'au programme.
     pub fn step_same_kind(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.show_bar(cx) {
             return cx.propagate();
         }
-        let doc = self.doc.read(cx).doc.as_ref();
-        if let Some(tab) = doc
-            .and_then(|d| d.next_same_kind(forward))
-            .map(str::to_owned)
-        {
+        let space = self.doc.read(cx);
+        let tab = space
+            .shown()
+            .zip(space.doc.as_ref())
+            .and_then(|(shown, doc)| {
+                let same: Vec<&str> = doc
+                    .tabs
+                    .iter()
+                    .filter(|t| t.kind() == shown.kind())
+                    .map(|t| t.id.as_str())
+                    .collect();
+                let n = same.len();
+                let at = same.iter().position(|t| *t == shown.id)?;
+                (n > 1).then(|| same[(if forward { at + 1 } else { at + n - 1 }) % n].to_owned())
+            });
+        if let Some(tab) = tab {
             self.activate(tab, window, cx);
         }
     }
@@ -1235,7 +1258,8 @@ impl TabArea {
                     || self
                         .views
                         .values()
-                        .any(|v| v.read(cx).focus_handle().is_focused(window)));
+                        .any(|v| v.read(cx).focus_handle().is_focused(window))
+                    || self.slots.values().any(|(h, _)| h.is_focused(window)));
         }
         let conn = self.connection(cx);
         let same = match (&self.linked, &conn) {
@@ -1317,6 +1341,23 @@ impl TabArea {
                     let link = spawn_link(conn.clone(), id.clone(), cx);
                     view.update(cx, |v, cx| v.relink(Some(link), cx));
                 }
+            }
+        }
+        // Vues non terminal montrées : une place focalisable chacune ; focus dans une place retirée
+        // (vue fermée, déplacée) : au panneau actif.
+        self.slots.retain(|id, (handle, _)| {
+            let kept = leaves.contains(id) && !ids.contains(id);
+            refocus |= !kept && handle.contains_focused(window, cx);
+            kept
+        });
+        for id in leaves.iter().filter(|l| !ids.contains(l)) {
+            if !self.slots.contains_key(id) {
+                let handle = cx.focus_handle();
+                let leaf = id.clone();
+                let entered = cx.on_focus_in(&handle, window, move |ws, _, cx| {
+                    ws.doc.update(cx, |doc, cx| doc.activate_pane(&leaf, cx));
+                });
+                self.slots.insert(id.clone(), (handle, entered));
             }
         }
         if reload || leaves != self.shown {
@@ -1632,7 +1673,11 @@ impl Render for TabArea {
                     .map(|v| v.read(cx).focus_handle().clone())
                     .or_else(|| self.region.clone());
                 let keys = focus.and_then(|f| shortcut_text(&ToggleZoomPane, &f, window, cx));
+                let text = zoom_banner(keys.as_deref());
                 let banner = div()
+                    .id("zoom-banner")
+                    .role(Role::Status)
+                    .aria_label(text.clone())
                     .debug_selector(|| "zoom-banner".into())
                     .flex_shrink_0()
                     .h(px(HEADER_HEIGHT))
@@ -1643,7 +1688,7 @@ impl Render for TabArea {
                     .border_color(cx.theme().border)
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(zoom_banner(keys.as_deref()));
+                    .child(text);
                 let leaf = node.map(|node| {
                     render_node(
                         &node,
@@ -1651,6 +1696,7 @@ impl Render for TabArea {
                         tab,
                         (
                             &self.views,
+                            &self.slots,
                             offline,
                             hint.as_ref(),
                             Some(&self.drag.pressed),
@@ -1672,6 +1718,7 @@ impl Render for TabArea {
                 tab,
                 (
                     &self.views,
+                    &self.slots,
                     offline,
                     hint.as_ref(),
                     (tree.leaf_ids().len() >= 2).then_some(&self.drag.pressed),
@@ -1707,10 +1754,12 @@ impl Render for TabArea {
     }
 }
 
-/// Vues des terminaux, hors ligne, aperçu de dépôt (feuille, côté, taille), appui de la zone
-/// (deux feuilles au moins : une vue a sa ligne de titre, poignée de son glisser).
+/// Vues des terminaux, places des vues non terminal, hors ligne, aperçu de dépôt (feuille, côté,
+/// taille), appui de la zone (deux feuilles au moins : une vue a sa ligne de titre, poignée de son
+/// glisser).
 type Leaves<'a> = (
     &'a HashMap<String, Entity<TerminalView>>,
+    &'a HashMap<String, (FocusHandle, Subscription)>,
     bool,
     Option<&'a (String, Side, Size<Pixels>)>,
     Option<&'a Pressed>,
@@ -1728,7 +1777,7 @@ fn render_node(
     weak: &WeakEntity<TabArea>,
     cx: &mut Context<TabArea>,
 ) -> AnyElement {
-    let (panes, offline, hint, pressed) = views;
+    let (panes, slots, offline, hint, pressed) = views;
     let hint_on = |leaf: &str| {
         hint.filter(|h| h.0 == leaf)
             .map(|&(_, side, size)| (side, size))
@@ -1763,11 +1812,12 @@ fn render_node(
             let close = move |_: &mut Window, cx: &mut App| {
                 owner.update(cx, |area, cx| area.close_view(&leaf, cx)).ok();
             };
+            let focus = slots.get(id).map(|(handle, _)| handle.clone());
             let leaf = v_flex()
                 .size_full()
                 .when(!active, |d| d.opacity(INACTIVE_OPACITY))
                 .children(pressed.map(|p| view_header(view, id, p, cx)))
-                .child(render_view_slot(view, id, close, cx));
+                .child(render_view_slot(view, id, focus, close, cx));
             drop_target(leaf, id, hint_on(id), weak, cx).into_any_element()
         }
         Node::Split { axis, children, .. } => {
@@ -1812,7 +1862,7 @@ fn render_node(
                         child,
                         child_path,
                         tab,
-                        (panes, offline, hint, pressed),
+                        (panes, slots, offline, hint, pressed),
                         splits,
                         weak,
                         cx,
@@ -7828,6 +7878,331 @@ mod drag_tests {
         let a = &doc.tab("A").unwrap().tree;
         assert_eq!(a.leaf_ids().len(), 64);
         assert_eq!(a.active_leaf(), Some("a1"));
+    }
+
+    // ---- J4b T8 : accessibilité des onglets, des séparateurs et des glisser ----
+
+    /// Touches de `macos` sous macOS, de `other` ailleurs.
+    fn keys(macos: &'static str, other: &'static str) -> &'static str {
+        if cfg!(target_os = "macos") {
+            macos
+        } else {
+            other
+        }
+    }
+
+    /// Panneau suivant (⌘], Ctrl-Alt-↓ ailleurs).
+    fn next_pane_keys() -> &'static str {
+        keys("cmd-]", "ctrl-alt-down")
+    }
+
+    /// Le nœud `key` de `nodes` ou l'un de ses descendants satisfait `pred`.
+    fn has_descendant(
+        nodes: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+        pred: &dyn Fn(&serde_json::Value) -> bool,
+    ) -> bool {
+        let node = &nodes[key];
+        pred(&node["aria"])
+            || node["children"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.as_str())
+                .any(|c| has_descendant(nodes, c, pred))
+    }
+
+    /// Clé du nœud à l'`aria` qui satisfait `pred`.
+    fn node_key(
+        nodes: &serde_json::Map<String, serde_json::Value>,
+        pred: impl Fn(&serde_json::Value) -> bool,
+    ) -> Option<String> {
+        nodes
+            .iter()
+            .find(|(_, n)| pred(&n["aria"]))
+            .map(|(k, _)| k.clone())
+    }
+
+    /// A{a | v-1} (`a` actif), B{v-2}.
+    const AV2: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+            {"view":"editor","id":"v-1"}]}},
+        {"id":"B","tree":{"view":"chat","id":"v-2","active":true}}
+    ],"active":"A","mru":["B","A"]}"#;
+
+    /// Arbre AccessKit de A{a|v-1} : un séparateur (50 %, pas de 2, frontière verticale), la vue en
+    /// `Group` nommé avec son bouton « Fermer » ; `v-1` agrandi : un `Status` « Panneau agrandi… »
+    /// et l'onglet lu « …, panneau agrandi » ; Ctrl-Tab : une `ListBox`, une option choisie.
+    #[gpui::test]
+    fn j4b_accessibility_tree(cx: &mut TestAppContext) {
+        use crate::test_support::{a11y_role, a11y_tree};
+        let mut f = fake(cx, AV2, &["a"]);
+        f.wait("onglets et vue montrés", |f| {
+            f.cx.debug_bounds("tab-1").is_some() && f.cx.debug_bounds("view-slot-v-1").is_some()
+        });
+        f.cx.simulate_accessibility_activation();
+        f.frame();
+        f.frame();
+        let (nodes, _) = a11y_tree(f.cx);
+        let splitters = a11y_role(&nodes, "Splitter");
+        assert_eq!(splitters.len(), 1, "{splitters:?}");
+        let s = splitters[0];
+        assert_eq!(s["numeric_value"], 50.0, "{s}");
+        assert_eq!(s["numeric_value_step"], 2.0, "{s}");
+        assert_eq!(s["orientation"], "Vertical", "{s}");
+        let slot = crate::view_slot::slot_text("editor");
+        let group = node_key(&nodes, |a| {
+            a["role"] == "Group" && a["label"] == slot.as_str()
+        })
+        .unwrap_or_else(|| panic!("groupe « {slot} » absent : {nodes:?}"));
+        assert!(
+            has_descendant(&nodes, &group, &|a| a["role"] == "Button"
+                && a["label"] == "Fermer"),
+            "bouton « Fermer » dans le groupe"
+        );
+        assert!(a11y_role(&nodes, "Status").is_empty(), "pas de bandeau");
+        let tab_a = |nodes: &serde_json::Map<String, serde_json::Value>| {
+            a11y_role(nodes, "Tab")
+                .into_iter()
+                // B s'appelle « Chat ».
+                .find(|t| t["label"].as_str().is_some_and(|l| !l.starts_with("Chat")))
+                .map(|t| t["label"].as_str().unwrap().to_owned())
+                .expect("onglet A")
+        };
+        assert!(
+            !tab_a(&nodes).ends_with("panneau agrandi"),
+            "{}",
+            tab_a(&nodes)
+        );
+        // `v-1` actif, agrandi.
+        let area = f.area.clone();
+        area.update(f.cx, |a, cx| {
+            a.doc.update(cx, |d, cx| d.set_active_pane("v-1", cx))
+        });
+        area.update_in(f.cx, |a, window, cx| a.toggle_zoom(window, cx));
+        f.frame();
+        f.frame();
+        let (nodes, _) = a11y_tree(f.cx);
+        let status = a11y_role(&nodes, "Status");
+        assert_eq!(status.len(), 1, "{status:?}");
+        assert!(
+            status[0]["label"]
+                .as_str()
+                .is_some_and(|l| l.starts_with("Panneau agrandi")),
+            "{status:?}"
+        );
+        assert!(
+            tab_a(&nodes).ends_with(", panneau agrandi"),
+            "{}",
+            tab_a(&nodes)
+        );
+        assert!(
+            node_key(&nodes, |a| a["role"] == "Group"
+                && a["label"] == slot.as_str())
+            .is_some(),
+            "la vue agrandie reste nommée"
+        );
+        // Revenu : plus de bandeau, l'onglet ne le dit plus.
+        area.update_in(f.cx, |a, window, cx| a.toggle_zoom(window, cx));
+        f.frame();
+        let (nodes, _) = a11y_tree(f.cx);
+        assert!(a11y_role(&nodes, "Status").is_empty());
+        assert!(!tab_a(&nodes).ends_with("panneau agrandi"));
+        // Ctrl-Tab tenu : la liste, une option choisie.
+        focus_active(&mut f);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        f.frame();
+        let (nodes, _) = a11y_tree(f.cx);
+        assert_eq!(a11y_role(&nodes, "ListBox").len(), 1);
+        let options = a11y_role(&nodes, "ListBoxOption");
+        assert_eq!(options.len(), 2, "{options:?}");
+        assert_eq!(
+            options.iter().filter(|o| o["selected"] == true).count(),
+            1,
+            "{options:?}"
+        );
+    }
+
+    /// A{a | v-1} : ⌘] met le focus dans la vue (le `Group`), ⌘] encore revient à `a`, puis Tab
+    /// depuis la vue atteint « Fermer ». Focus dans la vue alors que `a` est redevenu actif : ⌘W
+    /// ferme la vue seule (une écriture, A{a}, aucun terminal tué), jamais l'onglet ni `a`.
+    #[gpui::test]
+    fn view_slot_keyboard_focus_and_close(cx: &mut TestAppContext) {
+        use crate::test_support::a11y_tree;
+        const AV: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"view":"editor","id":"v-1"}]}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_one(cx, AV, &["a"]);
+        f.cx.simulate_accessibility_activation();
+        focus_active(&mut f);
+        let slot = crate::view_slot::slot_text("editor");
+        let focused = |f: &mut Fake| {
+            f.frame();
+            let (nodes, focus) = a11y_tree(f.cx);
+            focus.map(|k| nodes[&k]["aria"].clone())
+        };
+        f.cx.simulate_keystrokes(next_pane_keys());
+        let aria = focused(&mut f).expect("un focus");
+        assert_eq!(
+            (&aria["role"], &aria["label"]),
+            (&"Group".into(), &slot.as_str().into())
+        );
+        f.cx.simulate_keystrokes(next_pane_keys());
+        f.frame();
+        assert_eq!(
+            f.doc().tab("A").unwrap().tree.active_leaf(),
+            Some("a"),
+            "⌘] depuis la vue"
+        );
+        f.cx.simulate_keystrokes(next_pane_keys());
+        f.cx.simulate_keystrokes("tab");
+        let aria = focused(&mut f).expect("un focus");
+        assert_eq!(
+            (&aria["role"], &aria["label"]),
+            (&"Button".into(), &"Fermer".into())
+        );
+        // `a` actif, le focus reste dans la vue.
+        f.area.update(f.cx, |a, cx| {
+            a.doc.update(cx, |d, cx| d.set_active_pane("a", cx))
+        });
+        settle(&mut f);
+        let before = sets(&f).len();
+        f.cx.simulate_keystrokes(keys("cmd-w", "ctrl-shift-w"));
+        f.wait("écrit", |f| sets(f).len() > before);
+        settle(&mut f);
+        assert_eq!(sets(&f).len(), before + 1, "une écriture");
+        let doc = last_doc(&f);
+        assert_eq!(doc.tabs.len(), 1, "l'onglet reste");
+        let a = &doc.tab("A").unwrap().tree;
+        assert_eq!((a.leaf_ids(), a.active_leaf()), (vec!["a"], Some("a")));
+        assert!(
+            f.noted().iter().all(|n| n.starts_with("set ")),
+            "{:?}",
+            f.noted()
+        );
+    }
+
+    /// Chaque glisser a son chemin au clavier, sans souris, une écriture chacun, les documents des
+    /// tests de glisser : redimensionner (→ sur le séparateur), panneau → onglet
+    /// (`MovePaneToNewTab`), fusion (`MoveTabToSplit`, niveaux du menu au clavier), réordonner
+    /// (Alt-→ dans la barre).
+    #[gpui::test]
+    fn every_drag_has_keyboard_path(cx: &mut TestAppContext) {
+        const ABC: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"terminal":"b"}]}},
+            {"id":"C","tree":{"terminal":"c","active":true}}
+        ],"active":"A","mru":["C","A"]}"#;
+        let mut f = setup(cx, ABC, &["a", "b", "c"]);
+        let area = f.area.clone();
+        let one_write = |f: &mut Fake, before: usize, what: &str| {
+            f.wait(what, |f| sets(f).len() > before);
+            settle(f);
+            assert_eq!(sets(f).len(), before + 1, "une écriture : {what}");
+            last_doc(f)
+        };
+        let ids =
+            |doc: &tabs::Doc| -> Vec<String> { doc.tabs.iter().map(|t| t.id.clone()).collect() };
+        let in_bar = |f: &mut Fake| {
+            f.cx.update(|window, cx| {
+                area.read(cx)
+                    .region
+                    .as_ref()
+                    .is_some_and(|r| r.contains_focused(window, cx))
+            })
+        };
+        let to_bar = |f: &mut Fake| {
+            f.cx.update(|window, cx| {
+                window.activate_window();
+                let region = area.read(cx).region.clone().expect("région Onglets");
+                window.focus(&region, cx);
+                window.focus_next(cx);
+            });
+            f.frame();
+        };
+        // Redimensionner : Tab depuis la barre jusqu'au séparateur, →.
+        to_bar(&mut f);
+        assert!(in_bar(&mut f), "barre focalisée");
+        for _ in 0..4 {
+            f.cx.simulate_keystrokes("tab");
+            f.frame();
+            if !in_bar(&mut f) {
+                break;
+            }
+        }
+        assert_eq!(focused_handle(&mut f), Some(("A".into(), Vec::new(), 0)));
+        let before = sets(&f).len();
+        f.cx.simulate_keystrokes("right");
+        let doc = one_write(&mut f, before, "redimensionné");
+        let sizes = doc.tab("A").unwrap().tree.valid_sizes().unwrap().to_vec();
+        let total = sizes[0] + sizes[1];
+        assert!((sizes[0] / total - 0.52).abs() < 0.01, "{sizes:?}");
+        // Panneau → onglet : ⌘] jusqu'à `b`, puis la commande.
+        focus_active(&mut f);
+        f.cx.simulate_keystrokes(next_pane_keys());
+        settle(&mut f);
+        assert_eq!(f.doc().tab("A").unwrap().tree.active_leaf(), Some("b"));
+        let before = sets(&f).len();
+        f.cx.dispatch_action(crate::commands::MovePaneToNewTab);
+        let doc = one_write(&mut f, before, "panneau → onglet");
+        assert!(ids(&doc).contains(&"t-b".to_owned()), "{:?}", ids(&doc));
+        assert_eq!(doc.active.as_deref(), Some("t-b"));
+        assert_eq!(doc.tab("A").unwrap().tree.leaf_ids(), ["a"]);
+        // Fusion : t-b à droite de `a`, au menu, Entrée à chaque niveau (A, puis « À droite »).
+        let before = sets(&f).len();
+        f.cx.dispatch_action(crate::commands::MoveTabToSplit);
+        f.frame();
+        assert!(
+            f.cx.debug_bounds("tab-split-A").is_some(),
+            "niveau des onglets"
+        );
+        f.cx.simulate_keystrokes("enter");
+        f.frame();
+        assert!(
+            f.cx.debug_bounds("tab-menu-À droite").is_some(),
+            "niveau des côtés"
+        );
+        f.cx.simulate_keystrokes("enter");
+        let doc = one_write(&mut f, before, "fusionné");
+        assert_eq!(ids(&doc), ["A", "C"]);
+        let a = &doc.tab("A").unwrap().tree;
+        assert_eq!((a.leaf_ids(), a.active_leaf()), (vec!["a", "b"], Some("b")));
+        assert_eq!(doc.active.as_deref(), Some("A"));
+        // Réordonner : Alt-→ sur l'onglet focalisé de la barre.
+        to_bar(&mut f);
+        let before = sets(&f).len();
+        f.cx.simulate_keystrokes("alt-right");
+        let doc = one_write(&mut f, before, "réordonné");
+        assert_eq!(ids(&doc), ["C", "A"]);
+        assert!(
+            f.noted().iter().all(|n| n.starts_with("set ")),
+            "ni création ni kill : {:?}",
+            f.noted()
+        );
+    }
+
+    /// Un champ tient l'onglet C montré alors que le démon a A actif : ⌘⌥] compte depuis C (A),
+    /// pas depuis A (C, déjà montré).
+    #[gpui::test]
+    fn same_kind_counts_from_shown(cx: &mut TestAppContext) {
+        const KINDS: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"terminal":"a","active":true}},
+            {"id":"B","tree":{"view":"editor","id":"v-1","active":true}},
+            {"id":"C","tree":{"terminal":"c","active":true}}
+        ],"active":"A","mru":["C","B","A"]}"#;
+        let mut f = setup(cx, KINDS, &["a", "c"]);
+        let area = f.area.clone();
+        // Sans image entre les deux : `sync` oublierait l'onglet local.
+        area.update_in(f.cx, |a, window, cx| {
+            a.doc.update(cx, |d, _| d.set_active_local("C", "c"));
+            assert_eq!(a.doc.read(cx).shown().map(|t| t.id.as_str()), Some("C"));
+            a.step_same_kind(true, window, cx);
+        });
+        assert_eq!(f.doc().active.as_deref(), Some("A"));
+        let shown = area.read_with(f.cx, |a, cx| a.doc.read(cx).shown().map(|t| t.id.clone()));
+        assert_eq!(shown.as_deref(), Some("A"));
     }
 }
 

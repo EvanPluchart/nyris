@@ -31,7 +31,7 @@ use nyris_runtime::layout::Axis;
 use nyris_runtime::tabs::Side;
 
 use crate::commands::{NewTerminal, OpenQuickCommands};
-use crate::tab_area::TabArea;
+use crate::tab_area::{TabArea, zoomed_leaf};
 use crate::tab_drag::{DraggedPane, DraggedTab, Preview, started};
 use crate::terminal::close_guard;
 use crate::terminal::model::sanitize_title;
@@ -214,8 +214,8 @@ pub(crate) fn tab_widths(natural: &[f32], available: f32) -> Vec<f32> {
 }
 
 /// Libellé lu de l'onglet : « Serveur, épinglé, non lu, 2 panneaux, dossier /code/api, commande en
-/// cours » (le nombre de panneaux à partir de deux). Tout ce que montre sa carte y est aussi (spec
-/// §5.14).
+/// cours, panneau agrandi » (le nombre de panneaux à partir de deux). Tout ce que montre sa carte y
+/// est aussi (spec §5.14).
 fn bar_label(t: &Shown) -> String {
     let mut label = t.title.clone();
     if t.pinned {
@@ -232,6 +232,9 @@ fn bar_label(t: &Shown) -> String {
     }
     if t.busy {
         label.push_str(", commande en cours");
+    }
+    if t.zoomed {
+        label.push_str(", panneau agrandi");
     }
     label
 }
@@ -590,6 +593,8 @@ struct Shown {
     folder: Option<String>,
     /// La dernière sonde y a trouvé une commande en cours.
     busy: bool,
+    /// Un panneau y est agrandi (et montré seul).
+    zoomed: bool,
     /// Titre coupé : la carte au survol le montre en entier.
     truncated: bool,
 }
@@ -666,6 +671,7 @@ pub(crate) fn render_bar(
                 .map(|i| sanitize_title(&i.cwd))
                 .filter(|c| !c.is_empty()),
             busy: area.bar.busy.contains(&t.id),
+            zoomed: zoomed_leaf(t).is_some(),
             truncated: false,
         })
         .collect();
@@ -1087,6 +1093,8 @@ mod tests {
             panes: if pinned { 2 } else { 1 },
             folder: folder.map(str::to_owned),
             busy,
+            // Agrandi avec la commande en cours : dit en dernier.
+            zoomed: busy,
             truncated: false,
         };
         assert_eq!(
@@ -1096,7 +1104,7 @@ mod tests {
         assert_eq!(bar_label(&shown(false, None, false)), "Serveur");
         assert_eq!(
             bar_label(&shown(false, Some("/code/api"), true)),
-            "Serveur, dossier /code/api, commande en cours"
+            "Serveur, dossier /code/api, commande en cours, panneau agrandi"
         );
     }
 

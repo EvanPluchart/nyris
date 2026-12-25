@@ -287,3 +287,32 @@ pub(crate) fn with_platform_text(bench: fn(&mut gpui::TestAppContext)) {
         None,
     );
 }
+
+/// Nœuds de l'arbre AccessKit de la dernière image (`simulate_accessibility_activation` d'abord),
+/// par clé : `aria` (rôle, libellé, valeurs), `element_id`, `children` (clés) ; et la clé du nœud
+/// focalisé (`gpui_focus`).
+pub(crate) fn a11y_tree(
+    cx: &mut gpui::VisualTestContext,
+) -> (serde_json::Map<String, serde_json::Value>, Option<String>) {
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("accessibilité activée");
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let focus = tree["gpui_focus"].as_str().map(str::to_owned);
+    (
+        tree["nodes"].as_object().cloned().unwrap_or_default(),
+        focus,
+    )
+}
+
+/// `aria` des nœuds de `nodes` au rôle `role` (`"Splitter"`, `"Tab"`…).
+pub(crate) fn a11y_role<'a>(
+    nodes: &'a serde_json::Map<String, serde_json::Value>,
+    role: &str,
+) -> Vec<&'a serde_json::Value> {
+    nodes
+        .values()
+        .map(|n| &n["aria"])
+        .filter(|a| a["role"] == role)
+        .collect()
+}
