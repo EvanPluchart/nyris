@@ -6882,6 +6882,28 @@ mod drag_tests {
         assert!(f.noted().iter().all(|n| n.starts_with("set ")));
     }
 
+    /// A{a|b}, B{x}, C{c} : l'en-tête de `b` lâché sur l'onglet C (avant 600 ms) ; un onglet `t-b`
+    /// neuf **avant** C, actif ; A{a}.
+    #[gpui::test]
+    fn drag_pane_onto_tab_inserts_before(cx: &mut TestAppContext) {
+        const DOC3: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"terminal":"b"}]}},
+            {"id":"B","tree":{"terminal":"x","active":true}},
+            {"id":"C","tree":{"terminal":"c","active":true}}
+        ],"active":"A","mru":["A","B","C"]}"#;
+        let mut f = setup(cx, DOC3, &["a", "b", "x", "c"]);
+        let on_c = bounds(&mut f, "tab-2").center();
+        drag_header(&mut f, "pane-header-b", on_c);
+        release(&mut f, on_c);
+        f.wait("écrit", |f| !sets(f).is_empty());
+        let doc = f.doc();
+        let ids: Vec<&str> = doc.tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["A", "B", "t-b", "C"]);
+        assert_eq!(doc.active.as_deref(), Some("t-b"));
+        assert_eq!(doc.tab("A").unwrap().tree.leaf_ids(), ["a"]);
+    }
+
     /// A{a | v-1} : la ligne de titre de la vue est sa poignée ; lâchée sur la barre, la vue devient
     /// un onglet `t-<UUIDv7>` actif (pré-vol C18), A{a}.
     #[gpui::test]
