@@ -4,6 +4,7 @@ mod appearance;
 mod assets;
 pub mod contrast;
 mod fonts;
+pub mod split_handle;
 mod tokens;
 
 use std::path::Path;

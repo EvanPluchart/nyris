@@ -83,7 +83,14 @@ pub fn shortcut_text(
     let keys: Vec<String> = binding
         .keystrokes()
         .iter()
-        .map(|k| key_label(k.display(os), k.key()))
+        .map(|k| {
+            let label = key_label(k.display(os), k.key());
+            // gpui n'a pas de glyphe pour Entrée : celui des menus de macOS.
+            match label.strip_suffix("enter") {
+                Some(head) if os == gpui::OperatingSystem::Mac => format!("{head}↩"),
+                _ => label,
+            }
+        })
         .collect();
     Some(keys.join(" "))
 }
@@ -238,6 +245,8 @@ mod tests {
         assert!(fires("ctrl-&", "ctrl-1", &fr));
         assert!(fires("cmd-^", "cmd-[", &fr));
         assert!(fires("cmd-$", "cmd-]", &fr));
+        // Entrée n'est pas un caractère : Maj reste, la touche ne dépend pas de la disposition.
+        assert!(fires("cmd-shift-enter", "cmd-shift-enter", &fr));
         assert!(!fires("cmd-*", "cmd-shift-]", &fr));
         let us = gpui::DummyKeyboardMapper;
         assert!(!fires("cmd-}", "cmd-shift-]", &us));

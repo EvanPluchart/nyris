@@ -749,7 +749,7 @@ impl SpaceDoc {
     }
 
     /// Panneau `id` rendu actif à la souris (son onglet aussi) : écrit après `ACTIVE_SAVE_DELAY` sans
-    /// autre changement.
+    /// autre changement ; le zoom d'un autre panneau tombe avec.
     pub(crate) fn activate_pane(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(tab) = self.tab_of(id) else {
             return;
@@ -765,17 +765,13 @@ impl SpaceDoc {
             self.activate(&tab, cx);
         }
         self.local_tab = None;
-        let Some(tree) = self
-            .doc
-            .as_mut()
-            .and_then(|d| d.tab_mut(&tab))
-            .map(|t| &mut t.tree)
-        else {
+        let Some(t) = self.doc.as_mut().and_then(|d| d.tab_mut(&tab)) else {
             return;
         };
-        if tree.active_leaf() == Some(id) || !tree.set_active(id) {
+        if t.tree.active_leaf() == Some(id) || !t.tree.set_active(id) {
             return;
         }
+        unzoom(t, id);
         let held = self.held.take().unwrap_or_default();
         self.hold(
             Held {
@@ -811,23 +807,20 @@ impl SpaceDoc {
         self.local_tab = (doc.active.as_deref() != Some(tab)).then(|| tab.to_owned());
     }
 
-    /// Panneau `id` de l'onglet montré rendu actif au clavier (⌘] / ⌘[), écrit aussitôt. Lecture
-    /// seule : local, sans toast, comme à la souris.
+    /// Panneau `id` de l'onglet montré rendu actif au clavier (⌘] / ⌘[), écrit aussitôt ; le zoom
+    /// d'un autre panneau tombe dans la même écriture. Lecture seule : local, sans toast, comme à la
+    /// souris.
     pub(crate) fn set_active_pane(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(tab) = self.shown().map(|t| t.id.clone()) else {
             return;
         };
-        let Some(tree) = self
-            .doc
-            .as_mut()
-            .and_then(|d| d.tab_mut(&tab))
-            .map(|t| &mut t.tree)
-        else {
+        let Some(t) = self.doc.as_mut().and_then(|d| d.tab_mut(&tab)) else {
             return;
         };
-        if tree.active_leaf() == Some(id) || !tree.set_active(id) {
+        if t.tree.active_leaf() == Some(id) || !t.tree.set_active(id) {
             return;
         }
+        unzoom(t, id);
         self.save();
         cx.notify();
     }
@@ -972,13 +965,45 @@ impl SpaceDoc {
         .detach();
     }
 
-    /// Tue le terminal `id` et retire son panneau, une écriture. Lecture seule : refusé.
+    /// Tue le terminal `id` et retire son panneau, une écriture ; actif, il passe la main au voisin
+    /// du bord libéré (`Node::close_successor`). Lecture seule : refusé.
     pub(crate) fn close_pane(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.refused(cx) {
             return;
         }
         self.kill(id, cx);
-        self.remove_pane(id, cx);
+        self.remove_leaf(id, true, cx);
+    }
+
+    /// « Fermer » d'une vue (bouton, ⌘W) : sa feuille retirée, une écriture, comme `close_pane` ;
+    /// aucun terminal en jeu. Lecture seule : refusé.
+    pub(crate) fn close_view(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.refused(cx) {
+            return;
+        }
+        self.remove_leaf(id, true, cx);
+    }
+
+    /// Zoom du panneau actif de l'onglet montré posé ou retiré (`Doc::toggle_zoom`) : une écriture.
+    /// Refusé : lecture seule (son toast). Rien dans un arbre nu (flottant, vieux démon) : `zoomed`
+    /// ne s'y écrit pas.
+    pub(crate) fn toggle_zoom(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.refused(cx) || self.format != Format::V2 {
+            return false;
+        }
+        let Some((tab, leaf)) = self
+            .shown()
+            .and_then(|t| Some((t.id.clone(), t.tree.active_leaf()?.to_owned())))
+        else {
+            return false;
+        };
+        self.update(cx, |d| d.toggle_zoom(&tab, &leaf))
+    }
+
+    /// Tailles de toutes les scissions de l'onglet montré retirées (`Node::equalize`) : une écriture
+    /// s'il en avait. Lecture seule : refusé.
+    pub(crate) fn equalize(&mut self, cx: &mut Context<Self>) -> bool {
+        self.update_shown(cx, Node::equalize)
     }
 
     /// Ferme les onglets `tabs` : leurs terminaux tués, une écriture. Lecture seule : refusé.
@@ -1070,7 +1095,17 @@ impl SpaceDoc {
         if self.refused(cx) {
             return false;
         }
-        if self.doc.as_ref().is_some_and(|d| !d.can_add_tab()) {
+        // Seule dans son onglet, ou d'un autre document : rien à sortir, pas de toast.
+        let Some(d) = &self.doc else {
+            return false;
+        };
+        if d.tab_of(leaf)
+            .and_then(|t| d.tab(t))
+            .is_none_or(|t| t.tree.leaf_ids().len() < 2)
+        {
+            return false;
+        }
+        if !d.can_add_tab() {
             full_toast(TABS_FULL, cx);
             return false;
         }
@@ -1276,6 +1311,7 @@ impl SpaceDoc {
                 && let Some(tab) = doc.tab_mut(&tab)
             {
                 tab.tree.set_active(pane);
+                unzoom(tab, pane);
             }
             if let Some((tab, before)) = &held.tab {
                 let foreign = doc.active.clone();
@@ -1462,6 +1498,14 @@ impl SpaceDoc {
 
     /// Retire le panneau `id` (rien s'il est absent) ; son onglet vidé disparaît.
     pub(crate) fn remove_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.remove_leaf(id, false, cx);
+    }
+
+    /// Retire la feuille `id` (rien si elle est absente) ; son onglet vidé disparaît, son zoom sur
+    /// elle tombe. `successor` (fermeture par l'utilisateur) : active, elle passe la main au voisin
+    /// du bord libéré, calculé avant le retrait (Orca) ; sinon au précédent (`Node::remove`, comme
+    /// la CLI et `reconcile`).
+    fn remove_leaf(&mut self, id: &str, successor: bool, cx: &mut Context<Self>) {
         // Fermé avant que sa scission ne soit accusée : une relecture ne la rejoue pas.
         self.placed.retain(|(p, ..)| p != id);
         self.born.retain(|(p, _)| p != id);
@@ -1471,11 +1515,15 @@ impl SpaceDoc {
         let Some(doc) = &mut self.doc else {
             return;
         };
-        let Some(t) = doc.tab_mut(&tab) else {
-            return;
-        };
-        if t.tree.remove(id) == Some(None) {
-            doc.remove_tab(&tab);
+        let next = doc
+            .tab(&tab)
+            .map(|t| &t.tree)
+            .filter(|tree| successor && tree.active_leaf() == Some(id))
+            .and_then(|tree| tree.close_successor(id))
+            .map(str::to_owned);
+        doc.take_leaf(id);
+        if let (Some(next), Some(t)) = (next, doc.tab_mut(&tab)) {
+            t.tree.set_active(&next);
         }
         let emptied = doc.tabs.is_empty();
         // Arbre nu vidé : rien d'écrit à sa place ; document v2 vidé : sa racine reste (clés
@@ -1680,10 +1728,19 @@ fn split_into(doc: &mut Doc, id: &str, placement: &Placement) {
     let Some(t) = doc.tab_mut(tab) else {
         return;
     };
+    // Le panneau neuf, actif, doit se voir : le zoom de l'onglet tombe.
+    t.zoomed = None;
     if t.tree.leaf_ids().contains(&target.as_str()) {
         t.tree.insert(target, id, *axis);
     } else {
         t.tree = layout::add_pane(Some(t.tree.clone()), id);
+    }
+}
+
+/// Feuille `leaf` rendue active dans `tab` : le zoom d'une autre feuille tombe (spec J4 §5.7).
+fn unzoom(tab: &mut Tab, leaf: &str) {
+    if tab.zoomed.as_deref().is_some_and(|z| z != leaf) {
+        tab.zoomed = None;
     }
 }
 

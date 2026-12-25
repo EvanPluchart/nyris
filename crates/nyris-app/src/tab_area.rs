@@ -25,8 +25,11 @@ use nyris_protocol::v1::event::Kind;
 use nyris_runtime::client::Connection;
 use nyris_runtime::layout::{self, Axis, Node};
 use nyris_runtime::tabs::{Side, Tab};
+use nyris_ui::split_handle::{MIN_PANE, SplitHandle};
 
+use crate::commands::ToggleZoomPane;
 use crate::gpui_tokio::Tokio;
+use crate::keymap::shortcut_text;
 use crate::menus::{AppSettings, save_settings, show_toast};
 use crate::settings::TerminalSettings;
 use crate::space_doc::{
@@ -36,6 +39,7 @@ use crate::tab_bar::{self, BarState};
 use crate::tab_drag::{DragState, DraggedPane, DropHint, Pressed, drop_target};
 use crate::terminal::clipboard::{ContextSource, context_text};
 use crate::terminal::close_guard;
+use crate::terminal::header::HEADER_HEIGHT;
 use crate::terminal::link::{Link, Started, spawn_link, started};
 use crate::terminal::model::sanitize_title;
 use crate::terminal::view::{TerminalEvent, TerminalView, offline_hint};
@@ -61,9 +65,9 @@ pub struct TabArea {
     shown_tab: Option<String>,
     /// Espace quitté (`leave`) : tous ses onglets sont cachés ; son document reste suivi.
     pub(crate) away: bool,
-    /// Un état par scission, par onglet et chemin de nœud ; vidé à chaque changement de structure
+    /// Un état par scission et le focus de ses séparateurs ; vidés à chaque changement de structure
     /// (un chemin ne désigne plus le même nœud).
-    splits: HashMap<(String, Vec<usize>), Entity<ResizableState>>,
+    splits: Splits,
     /// Barre d'onglets : menu, renommage, défilement.
     pub(crate) bar: BarState,
     /// Région F6 « Onglets », posée par la coquille ; la barre la suit.
@@ -104,6 +108,43 @@ pub struct SpaceGone;
 
 impl EventEmitter<SpaceGone> for TabArea {}
 
+/// États des scissions montrées, par onglet et chemin de nœud, et le focus de leurs séparateurs au
+/// clavier, par onglet, chemin et rang (`SplitHandle`) : jetés ensemble.
+#[derive(Default)]
+struct Splits {
+    states: HashMap<(String, Vec<usize>), Entity<ResizableState>>,
+    focus: HashMap<(String, Vec<usize>, usize), FocusHandle>,
+}
+
+impl Splits {
+    fn clear(&mut self) {
+        self.states.clear();
+        self.focus.clear();
+    }
+
+    /// Ceux de l'onglet `tab` seulement : ses scissions reprennent les tailles de l'arbre.
+    fn forget(&mut self, tab: &str) {
+        self.states.retain(|(t, _), _| t != tab);
+        self.focus.retain(|(t, ..), _| t != tab);
+    }
+}
+
+/// Feuille agrandie de `tab` montrée seule : présente, dans un arbre d'au moins deux feuilles.
+fn zoomed_leaf(tab: &Tab) -> Option<&str> {
+    let leaves = tab.tree.leaf_ids();
+    tab.zoomed
+        .as_deref()
+        .filter(|z| leaves.len() >= 2 && leaves.contains(z))
+}
+
+/// Texte du bandeau d'un panneau agrandi ; sans raccourci, son titre seul.
+fn zoom_banner(keys: Option<&str>) -> String {
+    match keys {
+        Some(keys) => format!("Panneau agrandi — {keys} pour revenir"),
+        None => "Panneau agrandi".into(),
+    }
+}
+
 impl TabArea {
     /// Vue de `doc`, qu'elle observe.
     pub fn for_doc(doc: Entity<SpaceDoc>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -134,7 +175,7 @@ impl TabArea {
             hidden: HashMap::new(),
             shown_tab: None,
             away: false,
-            splits: HashMap::new(),
+            splits: Splits::default(),
             bar: BarState::new(),
             region: None,
             revealed: None,
@@ -831,6 +872,14 @@ impl TabArea {
     /// confirmation.
     pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.active_id(cx) else {
+            // Vue active (⌘W) : sa feuille se ferme, rien à sonder.
+            let view = self
+                .tree(cx)
+                .and_then(|t| t.active_leaf())
+                .map(str::to_owned);
+            if let Some(view) = view {
+                self.close_view(&view, cx);
+            }
             return;
         };
         let Some(conn) = self.connection(cx) else {
@@ -892,8 +941,25 @@ impl TabArea {
 
     /// « Fermer » d'une vue : sa feuille retirée du document, une écriture ; aucun terminal en jeu.
     fn close_view(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.doc
-            .update(cx, |doc, cx| doc.update(cx, |d| d.take_leaf(id).is_some()));
+        self.doc.update(cx, |doc, cx| doc.close_view(id, cx));
+    }
+
+    /// ⌘⇧↩ : le panneau actif de l'onglet montré agrandi, ou revenu ; une écriture. Le focus reste
+    /// où il est (au panneau agrandi).
+    pub fn toggle_zoom(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, cx| doc.toggle_zoom(cx));
+    }
+
+    /// « Égaliser les panneaux » : tailles de l'onglet montré retirées, une écriture ; ses scissions
+    /// oublient les leurs (le kit répartit à parts égales).
+    pub fn equalize(&mut self, cx: &mut Context<Self>) {
+        let tab = self.doc.read(cx).shown().map(|t| t.id.clone());
+        if self.doc.update(cx, |doc, cx| doc.equalize(cx))
+            && let Some(tab) = tab
+        {
+            self.splits.forget(&tab);
+            cx.notify();
+        }
     }
 
     /// Tue le terminal `id` et retire son panneau. Sans démon, le terminal survivrait au panneau : rien
@@ -972,6 +1038,12 @@ impl TabArea {
         };
         let multi = tree.leaf_ids().len() >= 2;
         let tabbed = self.show_bar(cx);
+        let zoomed = self
+            .doc
+            .read(cx)
+            .shown()
+            .and_then(zoomed_leaf)
+            .map(str::to_owned);
         // Panneaux montrés seulement : une vue chaude d'un onglet caché garde son en-tête.
         let shown = tree.panes();
         for (id, view) in self
@@ -980,11 +1052,17 @@ impl TabArea {
             .filter(|(id, _)| shown.contains(&id.as_str()))
         {
             let title = tree.pane_title(id);
+            let zoom = zoomed.as_deref() == Some(id.as_str());
             view.update(cx, |v, cx| {
-                if v.pane_title != title || v.multi_pane != multi || v.tabbed != tabbed {
+                if v.pane_title != title
+                    || v.multi_pane != multi
+                    || v.tabbed != tabbed
+                    || v.zoomed != zoom
+                {
                     v.pane_title = title;
                     v.multi_pane = multi;
                     v.tabbed = tabbed;
+                    v.zoomed = zoom;
                     cx.notify();
                 }
             });
@@ -1503,6 +1581,7 @@ impl Render for TabArea {
         let doc = self.doc.read(cx);
         let offline = doc.conn.is_none();
         let shown = doc.shown().map(|t| (t.id.clone(), t.tree.clone()));
+        let zoomed = doc.shown().and_then(zoomed_leaf).map(str::to_owned);
         let title = doc
             .shown()
             .map(|t| self.tab_title(&t.id, cx))
@@ -1514,8 +1593,51 @@ impl Render for TabArea {
             .as_ref()
             .filter(|_| cx.has_active_drag())
             .map(|h| (h.leaf.clone(), h.side, self.drag.target.size));
-        let content = match &shown {
-            Some((tab, tree)) => render_node(
+        let content = match (&shown, zoomed) {
+            // Agrandi : sa feuille seule, sous le bandeau qui dit comment revenir.
+            (Some((tab, tree)), Some(leaf)) => {
+                let node = tree.find_leaf(&leaf).cloned();
+                let focus = self
+                    .views
+                    .get(&leaf)
+                    .map(|v| v.read(cx).focus_handle().clone())
+                    .or_else(|| self.region.clone());
+                let keys = focus.and_then(|f| shortcut_text(&ToggleZoomPane, &f, window, cx));
+                let banner = div()
+                    .debug_selector(|| "zoom-banner".into())
+                    .flex_shrink_0()
+                    .h(px(HEADER_HEIGHT))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(zoom_banner(keys.as_deref()));
+                let leaf = node.map(|node| {
+                    render_node(
+                        &node,
+                        Vec::new(),
+                        tab,
+                        (
+                            &self.views,
+                            offline,
+                            hint.as_ref(),
+                            Some(&self.drag.pressed),
+                        ),
+                        &mut self.splits,
+                        &weak,
+                        cx,
+                    )
+                });
+                v_flex()
+                    .size_full()
+                    .child(banner)
+                    .child(div().flex_1().min_h_0().w_full().children(leaf))
+                    .into_any_element()
+            }
+            (Some((tab, tree)), None) => render_node(
                 tree,
                 Vec::new(),
                 tab,
@@ -1529,7 +1651,7 @@ impl Render for TabArea {
                 &weak,
                 cx,
             ),
-            None => div().into_any_element(),
+            (None, _) => div().into_any_element(),
         };
         // Barre montrée : la zone est le panneau de l'onglet actif, nommée par son titre.
         let panel = match bar.is_some() {
@@ -1573,7 +1695,7 @@ fn render_node(
     path: Vec<usize>,
     tab: &str,
     views: Leaves,
-    splits: &mut HashMap<(String, Vec<usize>), Entity<ResizableState>>,
+    splits: &mut Splits,
     weak: &WeakEntity<TabArea>,
     cx: &mut Context<TabArea>,
 ) -> AnyElement {
@@ -1621,6 +1743,7 @@ fn render_node(
         }
         Node::Split { axis, children, .. } => {
             let state = splits
+                .states
                 .entry((tab.to_owned(), path.clone()))
                 .or_insert_with(|| cx.new(|_| ResizableState::default()))
                 .clone();
@@ -1645,26 +1768,86 @@ fn render_node(
                     })
                     .ok();
             });
+            let handle_axis = match axis {
+                Axis::H => gpui::Axis::Horizontal,
+                Axis::V => gpui::Axis::Vertical,
+            };
+            let last = children.len().saturating_sub(1);
             for (i, child) in children.iter().enumerate() {
                 let mut child_path = path.clone();
                 child_path.push(i);
-                let mut panel = resizable_panel().child(render_node(
-                    child,
-                    child_path,
-                    tab,
-                    (panes, offline, hint, pressed),
-                    splits,
-                    weak,
-                    cx,
-                ));
+                // Spec J4 §5.7 : 50 px au plus petit (le kit en prend 100 par défaut).
+                let mut panel = resizable_panel()
+                    .size_range(px(MIN_PANE)..Pixels::MAX)
+                    .child(render_node(
+                        child,
+                        child_path,
+                        tab,
+                        (panes, offline, hint, pressed),
+                        splits,
+                        weak,
+                        cx,
+                    ));
                 if let Some(sizes) = sizes {
                     panel = panel.size(px(sizes[i]));
+                }
+                if i < last {
+                    panel = panel.child(split_handle(
+                        &state,
+                        tab,
+                        &path,
+                        i,
+                        handle_axis,
+                        splits,
+                        weak,
+                        cx,
+                    ));
                 }
                 group = group.child(panel);
             }
             group.into_any_element()
         }
     }
+}
+
+/// Séparateur au clavier de la frontière qui suit le panneau `ix` de la scission `path` : posé
+/// après ce panneau, dans l'ordre de l'arbre (Tab), sous la poignée du kit (la souris lui reste).
+/// Un pas écrit les tailles comme un glissement ; en lecture seule, rien ne bouge et le toast
+/// revient.
+#[allow(clippy::too_many_arguments)]
+fn split_handle(
+    state: &Entity<ResizableState>,
+    tab: &str,
+    path: &[usize],
+    ix: usize,
+    axis: gpui::Axis,
+    splits: &mut Splits,
+    weak: &WeakEntity<TabArea>,
+    cx: &mut Context<TabArea>,
+) -> SplitHandle {
+    let focus = splits
+        .focus
+        .entry((tab.to_owned(), path.to_vec(), ix))
+        .or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(0))
+        .clone();
+    let id = SharedString::from(format!("split-handle-{path:?}-{ix}"));
+    let (refuse, resize) = (weak.clone(), weak.clone());
+    let (shown, at) = (tab.to_owned(), path.to_vec());
+    SplitHandle::new(id, state.clone(), ix, axis, focus)
+        .refuse(move |_, cx| {
+            refuse
+                .update(cx, |ws, cx| ws.doc.update(cx, |doc, cx| doc.refused(cx)))
+                .unwrap_or(true)
+        })
+        .on_resize(move |sizes, _, cx| {
+            let sizes = sizes.iter().map(|s| f32::from(*s)).collect();
+            resize
+                .update(cx, |ws, cx| {
+                    ws.doc
+                        .update(cx, |doc, cx| doc.resized(&shown, &at, sizes, cx))
+                })
+                .ok();
+        })
 }
 
 #[cfg(all(test, unix))]
@@ -7035,6 +7218,540 @@ mod drag_tests {
         f.cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1, "toast"));
         assert!(sets(&f).is_empty(), "{:?}", f.noted());
         assert_eq!(f.doc().tabs.len(), 2);
+    }
+
+    // ---- J4b T4 : séparateurs au clavier, zoom, égaliser, fermeture, refus en lecture seule ----
+
+    /// Séparateur focalisé (onglet, chemin, rang), s'il y en a un.
+    fn focused_handle(f: &mut Fake) -> Option<(String, Vec<usize>, usize)> {
+        let area = f.area.clone();
+        f.cx.update(|window, cx| {
+            area.read(cx)
+                .splits
+                .focus
+                .iter()
+                .find(|(_, h)| h.is_focused(window))
+                .map(|(k, _)| k.clone())
+        })
+    }
+
+    /// Tailles du kit pour la scission racine de A.
+    fn kit_sizes(f: &mut Fake) -> Vec<f32> {
+        f.frame();
+        let area = f.area.clone();
+        f.cx.update(|_, cx| {
+            let state = area.read(cx).splits.states[&("A".to_owned(), Vec::new())].clone();
+            state
+                .read(cx)
+                .sizes()
+                .iter()
+                .map(|s| f32::from(*s))
+                .collect()
+        })
+    }
+
+    /// Document de la dernière écriture.
+    fn last_doc(f: &Fake) -> tabs::Doc {
+        let set = sets(f).pop().expect("une écriture");
+        tabs::parse_doc(&set).unwrap().unwrap()
+    }
+
+    fn zoom_keys() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "cmd-shift-enter"
+        } else {
+            "ctrl-shift-enter"
+        }
+    }
+
+    /// Focus au panneau actif (fenêtre activée : les écouteurs de focus suivent).
+    fn focus_active(f: &mut Fake) {
+        let area = f.area.clone();
+        f.cx.update(|window, cx| {
+            window.activate_window();
+            area.update(cx, |a, cx| a.focus_active(window, cx));
+        });
+        f.frame();
+    }
+
+    fn notes(f: &mut Fake) -> usize {
+        f.cx.update(|window, cx| window.notifications(cx).len())
+    }
+
+    fn clear_notes(f: &mut Fake) {
+        f.cx.update(|window, cx| window.clear_notifications(cx));
+        f.frame();
+    }
+
+    /// A{a|b} large de 1000 px : Tab depuis la barre focalise le séparateur (rôle `Splitter`,
+    /// 50 %) ; → : une écriture, [520, 480] ; Fin : le second à 50 px.
+    #[gpui::test]
+    fn keyboard_handle_resizes_and_writes(cx: &mut TestAppContext) {
+        let mut f = setup_one(cx, AB, &["a", "b"]);
+        // Zone des panneaux portée à 1000 px de large.
+        let area = f.area.clone();
+        let container = f.cx.update(|_, cx| {
+            let state = area.read(cx).splits.states[&("A".to_owned(), Vec::new())].clone();
+            f32::from(state.read(cx).container_size())
+        });
+        let window = f.cx.update(|window, _| window.viewport_size());
+        f.cx.simulate_resize(gpui::size(
+            window.width + px(1000. - container),
+            window.height,
+        ));
+        f.frame();
+        f.frame();
+        let before = kit_sizes(&mut f);
+        assert!((before[0] + before[1] - 1000.).abs() < 1., "{before:?}");
+        assert!((before[0] - 500.).abs() < 1., "{before:?}");
+        f.cx.simulate_accessibility_activation();
+        f.cx.update(|window, cx| {
+            window.activate_window();
+            let region = area.read(cx).region.clone().expect("région Onglets");
+            window.focus(&region, cx);
+            window.focus_next(cx);
+        });
+        f.frame();
+        // Les arrêts de la barre (l'onglet actif, « + », ▾), puis le séparateur : le premier hors
+        // de la barre, avant tout terminal (Tab y reste au shell).
+        let in_bar = |f: &mut Fake| {
+            f.cx.update(|window, cx| {
+                area.read(cx)
+                    .region
+                    .as_ref()
+                    .is_some_and(|r| r.contains_focused(window, cx))
+            })
+        };
+        assert!(in_bar(&mut f), "barre focalisée");
+        for _ in 0..4 {
+            f.cx.simulate_keystrokes("tab");
+            f.frame();
+            if !in_bar(&mut f) {
+                break;
+            }
+        }
+        assert_eq!(focused_handle(&mut f), Some(("A".into(), Vec::new(), 0)));
+        let json =
+            f.cx.update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let aria = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|n| n["element_id"] == r#"Name("split-handle-[]-0")"#)
+            .map(|n| n["aria"].clone())
+            .unwrap_or_else(|| panic!("séparateur absent de {tree}"));
+        assert_eq!(aria["role"], "Splitter", "{aria}");
+        assert_eq!(aria["label"], "Redimensionner la scission", "{aria}");
+        assert_eq!(aria["value"], "50 %", "{aria}");
+        f.cx.simulate_keystrokes("right");
+        f.wait("écrit", |f| !sets(f).is_empty());
+        assert_eq!(sets(&f).len(), 1, "une écriture");
+        let doc = last_doc(&f);
+        let sizes = doc.tab("A").unwrap().tree.valid_sizes().unwrap().to_vec();
+        assert!(
+            (sizes[0] - 520.).abs() <= 1. && (sizes[1] - 480.).abs() <= 1.,
+            "{sizes:?}"
+        );
+        f.cx.simulate_keystrokes("end");
+        f.wait("écrit", |f| sets(f).len() == 2);
+        let doc = last_doc(&f);
+        let sizes = doc.tab("A").unwrap().tree.valid_sizes().unwrap().to_vec();
+        assert!((sizes[1] - 50.).abs() <= 1., "{sizes:?}");
+        assert!((sizes[0] + sizes[1] - 1000.).abs() <= 1., "{sizes:?}");
+        assert_eq!(focused_handle(&mut f), Some(("A".into(), Vec::new(), 0)));
+    }
+
+    /// ⌘⇧↩ dans `a` : une écriture `zoomed: "a"`, seul `a` peint sous le bandeau « Panneau agrandi —
+    /// ⌘⇧↩ pour revenir » ; ⌘⇧↩ encore : `zoomed` retiré, `b` repeint.
+    #[gpui::test]
+    fn zoom_toggles_and_banner(cx: &mut TestAppContext) {
+        let mut f = setup_one(cx, AB, &["a", "b"]);
+        focus_active(&mut f);
+        f.cx.simulate_keystrokes(zoom_keys());
+        f.wait("agrandi", |f| !sets(f).is_empty());
+        assert_eq!(sets(&f).len(), 1, "une écriture");
+        assert_eq!(last_doc(&f).tab("A").unwrap().zoomed.as_deref(), Some("a"));
+        f.frame();
+        assert!(f.cx.debug_bounds("terminal-a").is_some());
+        assert!(f.cx.debug_bounds("terminal-b").is_none(), "seul a peint");
+        assert!(f.cx.debug_bounds("zoom-banner").is_some(), "bandeau");
+        let area = f.area.clone();
+        let keys = f.cx.update(|window, cx| {
+            let focus = area.read(cx).views["a"].read(cx).focus_handle().clone();
+            shortcut_text(&ToggleZoomPane, &focus, window, cx)
+        });
+        if cfg!(target_os = "macos") {
+            assert_eq!(keys.as_deref(), Some("⌘⇧↩"));
+        }
+        assert_eq!(
+            zoom_banner(Some("⌘⇧↩")),
+            "Panneau agrandi — ⌘⇧↩ pour revenir"
+        );
+        assert_eq!(zoom_banner(None), "Panneau agrandi");
+        f.cx.simulate_keystrokes(zoom_keys());
+        f.wait("revenu", |f| sets(f).len() == 2);
+        assert_eq!(last_doc(&f).tab("A").unwrap().zoomed, None);
+        f.frame();
+        assert!(f.cx.debug_bounds("terminal-b").is_some());
+        assert!(f.cx.debug_bounds("zoom-banner").is_none());
+    }
+
+    /// Menu du clic droit de `b` : « Agrandir le panneau » agrandit `b`, puis « Revenir » ;
+    /// « Égaliser les panneaux » est là ; un panneau seul n'a aucune des deux.
+    #[gpui::test]
+    fn pane_menu_zoom_and_equalize(cx: &mut TestAppContext) {
+        let mut f = setup_one(cx, AB, &["a", "b"]);
+        let right_click = |f: &mut Fake, selector: &'static str| {
+            let at = bounds(f, selector).center();
+            f.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+            f.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+            f.frame();
+        };
+        let zoomed = |f: &mut Fake| f.doc().tab("A").unwrap().zoomed.clone();
+        right_click(&mut f, "terminal-b");
+        assert!(f.cx.debug_bounds("menu-equalize").is_some());
+        let item = bounds(&mut f, "menu-zoom");
+        f.cx.simulate_click(item.center(), Modifiers::default());
+        f.wait("agrandi", |f| zoomed(f).as_deref() == Some("b"));
+        assert!(f.area.read_with(f.cx, |a, cx| a.views["b"].read(cx).zoomed));
+        right_click(&mut f, "terminal-b");
+        let item = bounds(&mut f, "menu-zoom");
+        f.cx.simulate_click(item.center(), Modifiers::default());
+        f.wait("revenu", |f| zoomed(f).is_none());
+        settle(&mut f);
+        // Seul dans son onglet : ni zoom ni égaliser.
+        f.area.update(f.cx, |a, cx| a.close_pane("a", cx));
+        f.wait("a fermé", |f| f.cx.debug_bounds("terminal-a").is_none());
+        f.cx.simulate_keystrokes("escape");
+        right_click(&mut f, "terminal-b");
+        assert!(f.cx.debug_bounds("menu-copy").is_some(), "menu ouvert");
+        assert!(f.cx.debug_bounds("menu-zoom").is_none());
+        assert!(f.cx.debug_bounds("menu-equalize").is_none());
+    }
+
+    /// A{a|b} zoomé sur `a` : panneau suivant, `b` actif, `zoomed` retiré dans la même écriture.
+    #[gpui::test]
+    fn focus_change_unzooms(cx: &mut TestAppContext) {
+        const ZOOMED: &str = r#"{"v":2,"tabs":[
+            {"id":"A","zoomed":"a","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"terminal":"b"}]}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_one(cx, ZOOMED, &["a", "b"]);
+        assert!(sets(&f).is_empty(), "rien d'écrit au chargement");
+        assert!(
+            f.cx.debug_bounds("terminal-b").is_none(),
+            "agrandi au chargement"
+        );
+        focus_active(&mut f);
+        f.cx.dispatch_action(crate::commands::FocusNextPane);
+        f.wait("écrit", |f| !sets(f).is_empty());
+        settle(&mut f);
+        assert_eq!(sets(&f).len(), 1, "une écriture : {:?}", sets(&f));
+        let doc = last_doc(&f);
+        let a = doc.tab("A").unwrap();
+        assert_eq!(
+            (a.tree.active_leaf(), a.zoomed.as_deref()),
+            (Some("b"), None)
+        );
+        f.frame();
+        assert!(
+            f.cx.debug_bounds("terminal-a").is_some() && f.cx.debug_bounds("zoom-banner").is_none()
+        );
+    }
+
+    /// A{a|b} zoomé sur `a` : le panneau de l'onglet C posé à droite de `a` (geste de scission)
+    /// retire le zoom dans la même écriture ; `c`, actif, est peint.
+    #[gpui::test]
+    fn split_gesture_unzooms(cx: &mut TestAppContext) {
+        const ZOOMED: &str = r#"{"v":2,"tabs":[
+            {"id":"A","zoomed":"a","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"terminal":"b"}]}},
+            {"id":"C","tree":{"split":"h","children":[{"terminal":"c","active":true},
+                {"terminal":"d"}]}}
+        ],"active":"A","mru":["A","C"]}"#;
+        let mut f = setup(cx, ZOOMED, &["a", "b", "c", "d"]);
+        assert!(f.cx.debug_bounds("zoom-banner").is_some());
+        let moved = f.area.update(f.cx, |area, cx| {
+            area.doc
+                .update(cx, |d, cx| d.move_leaf("c", "A", "a", Side::Right, cx))
+        });
+        assert!(moved);
+        f.wait("écrit", |f| !sets(f).is_empty());
+        let doc = last_doc(&f);
+        let a = doc.tab("A").unwrap();
+        assert_eq!(
+            (a.zoomed.as_deref(), a.tree.active_leaf()),
+            (None, Some("c"))
+        );
+        f.frame();
+        assert!(f.cx.debug_bounds("terminal-c").is_some(), "c peint");
+        assert!(f.cx.debug_bounds("zoom-banner").is_none());
+    }
+
+    /// Tailles [700, 300] : « Égaliser » écrit l'arbre sans `sizes`, les deux panneaux peints à
+    /// la même largeur (± 1 px).
+    #[gpui::test]
+    fn equalize_writes_no_sizes(cx: &mut TestAppContext) {
+        const SIZED: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","sizes":[700,300],"children":[
+                {"terminal":"a","active":true},{"terminal":"b"}]}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_one(cx, SIZED, &["a", "b"]);
+        let width = |f: &mut Fake, s| bounds(f, s).size.width;
+        let (a, b) = (width(&mut f, "terminal-a"), width(&mut f, "terminal-b"));
+        assert!(a - b > px(10.), "inégaux au départ : {a:?} {b:?}");
+        focus_active(&mut f);
+        f.cx.dispatch_action(crate::commands::EqualizePanes);
+        f.wait("écrit", |f| !sets(f).is_empty());
+        assert_eq!(sets(&f).len(), 1);
+        assert_eq!(last_doc(&f).tab("A").unwrap().tree.valid_sizes(), None);
+        f.frame();
+        f.frame();
+        let (a, b) = (width(&mut f, "terminal-a"), width(&mut f, "terminal-b"));
+        assert!((a - b).abs() <= px(1.), "égaux : {a:?} {b:?}");
+    }
+
+    /// `[{v: a, b}, c]`, `c` actif fermé : `a` prend la main (voisin du bord libéré, Orca), pas `b`
+    /// (le précédent) ; une écriture.
+    #[gpui::test]
+    fn close_focuses_orca_successor(cx: &mut TestAppContext) {
+        const NESTED: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[
+                {"split":"v","children":[{"terminal":"a"},{"terminal":"b"}]},
+                {"terminal":"c","active":true}]}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_one(cx, NESTED, &["a", "b", "c"]);
+        f.area.update(f.cx, |a, cx| a.close_pane("c", cx));
+        f.wait("écrit", |f| !sets(f).is_empty());
+        settle(&mut f);
+        assert_eq!(sets(&f).len(), 1);
+        assert_eq!(last_doc(&f).tab("A").unwrap().tree.active_leaf(), Some("a"));
+        assert!(f.noted().contains(&"kill c".to_owned()));
+    }
+
+    /// Vue active, ⌘W (`ClosePane`) : sa feuille se ferme (T1), `a` reprend la main ; aucun kill.
+    #[gpui::test]
+    fn close_pane_on_active_view_closes_it(cx: &mut TestAppContext) {
+        const AV: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a"},
+                {"view":"editor","id":"v-1","active":true}]}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_one(cx, AV, &["a"]);
+        let area = f.area.clone();
+        f.cx.update(|window, cx| {
+            let region = area.read(cx).region.clone().expect("région Onglets");
+            window.focus(&region, cx);
+        });
+        f.cx.dispatch_action(crate::commands::ClosePane);
+        f.wait("écrit", |f| !sets(f).is_empty());
+        let doc = last_doc(&f);
+        let a = &doc.tab("A").unwrap().tree;
+        assert_eq!((a.leaf_ids(), a.active_leaf()), (vec!["a"], Some("a")));
+        assert!(f.noted().iter().all(|n| n.starts_with("set ")));
+    }
+
+    /// Document v2 sur un démon sans `layout.tabs.v1` (lecture seule) : glisser un onglet sur un
+    /// bord, « Déplacer vers un split », panneau → onglet, ⌘⇧↩, « Égaliser », → sur un séparateur ;
+    /// chaque geste montre « Démon trop ancien », aucune écriture, l'arbre ne change pas.
+    #[gpui::test]
+    fn read_only_refuses_split_gestures(cx: &mut TestAppContext) {
+        const RO: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"terminal":"b"}]}},
+            {"id":"C","tree":{"terminal":"c","active":true}}
+        ],"active":"A","mru":["A","C"]}"#;
+        let mut f =
+            crate::view_slot::daemon_tests::fake_with(cx, RO, &["a", "b", "c"], &["mux.v1"]);
+        f.wait("onglets montrés", |f| {
+            f.cx.debug_bounds("tab-1").is_some()
+                && f.area.read_with(f.cx, |a, _| a.views.len() == 2)
+        });
+        let read_only = f.area.read_with(f.cx, |a, cx| a.doc.read(cx).read_only());
+        assert_eq!(read_only, Some(crate::space_doc::ReadOnly::OldDaemon));
+        let before = f.doc();
+        let toasted = |f: &mut Fake, what: &str| {
+            settle(f);
+            f.cx.executor().advance_clock(Duration::from_millis(500));
+            f.frame();
+            assert_eq!(notes(f), 1, "toast : {what}");
+            // Le seul toast à porter « Redémarrer le démon » : « Démon trop ancien ».
+            assert!(
+                f.cx.debug_bounds("restart-daemon").is_some(),
+                "« Démon trop ancien » : {what}"
+            );
+            clear_notes(f);
+        };
+        clear_notes(&mut f);
+        // Onglet C glissé sur le bord droit de `a`.
+        let edge = right_edge(&mut f, "terminal-a");
+        drag_to(&mut f, "tab-1", edge);
+        release(&mut f, edge);
+        toasted(&mut f, "onglet sur un bord");
+        // Menu de C, « Déplacer vers un split › », A, « En bas ».
+        let click = |f: &mut Fake, selector: &'static str, button| {
+            let at = bounds(f, selector).center();
+            f.cx.simulate_mouse_down(at, button, Modifiers::default());
+            f.cx.simulate_mouse_up(at, button, Modifiers::default());
+            f.frame();
+        };
+        click(&mut f, "tab-1", MouseButton::Right);
+        click(
+            &mut f,
+            "tab-menu-Déplacer vers un split ›",
+            MouseButton::Left,
+        );
+        click(&mut f, "tab-split-A", MouseButton::Left);
+        click(&mut f, "tab-menu-En bas", MouseButton::Left);
+        toasted(&mut f, "menu");
+        // Panneau → onglet, zoom, égaliser : depuis `a`.
+        focus_active(&mut f);
+        f.cx.dispatch_action(crate::commands::MovePaneToNewTab);
+        toasted(&mut f, "panneau vers un onglet");
+        f.cx.simulate_keystrokes(zoom_keys());
+        toasted(&mut f, "zoom");
+        f.cx.dispatch_action(crate::commands::EqualizePanes);
+        toasted(&mut f, "égaliser");
+        // → sur le séparateur.
+        let area = f.area.clone();
+        f.cx.update(|window, cx| {
+            let handle = area.read(cx).splits.focus[&("A".to_owned(), Vec::new(), 0)].clone();
+            window.focus(&handle, cx);
+        });
+        f.frame();
+        let kit = kit_sizes(&mut f);
+        f.cx.simulate_keystrokes("right");
+        toasted(&mut f, "séparateur");
+        assert_eq!(kit_sizes(&mut f), kit, "rien n'a bougé");
+        assert!(sets(&f).is_empty(), "{:?}", f.noted());
+        assert!(f.doc() == before, "arbre montré inchangé");
+    }
+
+    /// Le panneau glissé n'est plus de ce document (le flottant au-dessus de la barre principale) :
+    /// survoler l'onglet C 600 ms ne le montre pas, lâché sur la barre rien n'est écrit.
+    #[gpui::test]
+    fn foreign_pane_over_bar_does_nothing(cx: &mut TestAppContext) {
+        const ABC: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"terminal":"b"}]}},
+            {"id":"C","tree":{"terminal":"c","active":true}}
+        ],"active":"A","mru":["A","C"]}"#;
+        let mut f = setup(cx, ABC, &["a", "b", "c"]);
+        let over = bounds(&mut f, "tab-1").center();
+        drag_header(&mut f, "pane-header-b", over);
+        assert!(dragging(&mut f));
+        // `b` quitte ce document pendant le glisser (sans écriture).
+        f.area.update(f.cx, |a, cx| {
+            a.doc.update(cx, |d, cx| {
+                d.doc.as_mut().unwrap().take_leaf("b");
+                cx.notify();
+            })
+        });
+        f.frame();
+        f.cx.simulate_mouse_move(
+            over + point(px(2.), px(0.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        f.frame();
+        f.cx.executor().advance_clock(HOVER_ACTIVATE);
+        f.frame();
+        assert_eq!(f.doc().active.as_deref(), Some("A"), "C pas montré");
+        clear_notes(&mut f);
+        release(&mut f, over);
+        settle(&mut f);
+        // L'appui sur l'en-tête a rendu `b` actif (écriture retenue) ; aucun onglet neuf.
+        for set in sets(&f) {
+            let doc = tabs::parse_doc(&set).unwrap().unwrap();
+            let ids: Vec<&str> = doc.tabs.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(ids, ["A", "C"], "{set}");
+            assert_eq!(doc.active.as_deref(), Some("A"), "{set}");
+        }
+        assert_eq!(notes(&mut f), 0);
+    }
+
+    /// 200 onglets (A{a|b} puis 199 seuls) : sortir un panneau seul ne dit rien ; sortir `b`
+    /// montre « 200 onglets au plus ». Rien d'écrit.
+    #[gpui::test]
+    fn tabs_full_toast_only_for_real_refusal(cx: &mut TestAppContext) {
+        let mut list = vec![
+            r#"{"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},{"terminal":"b"}]}}"#
+                .to_owned(),
+        ];
+        let mut terminals = vec!["a".to_owned(), "b".to_owned()];
+        for i in 1..tabs::MAX_TABS {
+            list.push(format!(
+                r#"{{"id":"T{i}","tree":{{"terminal":"t{i}","active":true}}}}"#
+            ));
+            terminals.push(format!("t{i}"));
+        }
+        let doc = format!(
+            r#"{{"v":2,"tabs":[{}],"active":"A","mru":["A"]}}"#,
+            list.join(",")
+        );
+        let terminals: Vec<&'static str> = terminals
+            .into_iter()
+            .map(|id| &*Box::leak(id.into_boxed_str()))
+            .collect();
+        let mut f = setup(cx, Box::leak(doc.into_boxed_str()), terminals.leak());
+        clear_notes(&mut f);
+        let lone = f.area.update(f.cx, |a, cx| {
+            a.doc.update(cx, |d, cx| d.leaf_to_tab("t5", None, cx))
+        });
+        assert!(!lone);
+        settle(&mut f);
+        assert_eq!(notes(&mut f), 0, "panneau seul : pas de toast");
+        let full = f.area.update(f.cx, |a, cx| {
+            a.doc.update(cx, |d, cx| d.leaf_to_tab("b", None, cx))
+        });
+        assert!(!full);
+        settle(&mut f);
+        assert_eq!(notes(&mut f), 1, "barre pleine : le toast");
+        assert!(sets(&f).is_empty());
+    }
+
+    /// A{64 panneaux}, B{b0|b1} : `b0` vers A refusé (toast, rien d'écrit) ; un panneau de A
+    /// déplacé dans A lui-même passe (64 feuilles, rien ne grandit) : une écriture.
+    #[gpui::test]
+    fn move_leaf_same_tab_exempt_from_64(cx: &mut TestAppContext) {
+        let a: Vec<String> = (0..64).map(|i| format!("a{i}")).collect();
+        let panes: Vec<String> = a
+            .iter()
+            .enumerate()
+            .map(|(i, id)| format!(r#"{{"terminal":"{id}","active":{}}}"#, i == 0))
+            .collect();
+        let doc = format!(
+            r#"{{"v":2,"tabs":[{{"id":"A","tree":{{"split":"h","children":[{}]}}}},{{"id":"B","tree":{{"split":"h","children":[{{"terminal":"b0","active":true}},{{"terminal":"b1"}}]}}}}],"active":"A","mru":["A","B"]}}"#,
+            panes.join(",")
+        );
+        let terminals: Vec<&'static str> = a
+            .into_iter()
+            .chain(["b0".to_owned(), "b1".to_owned()])
+            .map(|id| &*Box::leak(id.into_boxed_str()))
+            .collect();
+        let mut f = setup(cx, Box::leak(doc.into_boxed_str()), terminals.leak());
+        clear_notes(&mut f);
+        let moved = |f: &mut Fake, leaf: &'static str, target: &'static str| {
+            f.area.update(f.cx, |area, cx| {
+                area.doc
+                    .update(cx, |d, cx| d.move_leaf(leaf, "A", target, Side::Right, cx))
+            })
+        };
+        assert!(!moved(&mut f, "b0", "a0"), "A est plein");
+        settle(&mut f);
+        assert_eq!(notes(&mut f), 1, "« 64 panneaux au plus »");
+        assert!(sets(&f).is_empty());
+        clear_notes(&mut f);
+        assert!(moved(&mut f, "a1", "a5"), "dans A lui-même");
+        f.wait("écrit", |f| !sets(f).is_empty());
+        settle(&mut f);
+        assert_eq!(notes(&mut f), 0);
+        assert_eq!(sets(&f).len(), 1);
+        let doc = last_doc(&f);
+        let a = &doc.tab("A").unwrap().tree;
+        assert_eq!(a.leaf_ids().len(), 64);
+        assert_eq!(a.active_leaf(), Some("a1"));
     }
 }
 

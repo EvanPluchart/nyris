@@ -14,7 +14,10 @@ use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, v_flex};
 use super::hyperlink::LinkMenu;
 use super::quick_commands::{QuickCommand, Review, input_bytes, menu_commands};
 use super::view::TerminalView;
-use crate::commands::{ClearPaneTitle, MovePaneToNewTab, RenamePane, SplitDown, SplitRight};
+use crate::commands::{
+    ClearPaneTitle, EqualizePanes, MovePaneToNewTab, RenamePane, SplitDown, SplitRight,
+    ToggleZoomPane,
+};
 use crate::settings_window::open_settings_file;
 
 /// Entrées : sélecteur de test, libellé, action. Le menu se ferme et rend le focus à la vue avant
@@ -25,7 +28,7 @@ type Item = (
     fn(&mut TerminalView, &mut Window, &mut Context<TerminalView>),
 );
 
-const ITEMS: [Item; 10] = [
+const ITEMS: [Item; 12] = [
     ("menu-copy", "Copier", |v, _, cx| v.copy(cx)),
     ("menu-paste", "Coller", |v, _, cx| v.paste(cx)),
     ("menu-select-all", "Tout sélectionner", |v, _, cx| {
@@ -45,6 +48,13 @@ const ITEMS: [Item; 10] = [
         "Déplacer vers un nouvel onglet",
         |_, w, cx| w.dispatch_action(Box::new(MovePaneToNewTab), cx),
     ),
+    // À partir de deux panneaux ; agrandi, l'entrée devient « Revenir ». Zoom : zone à onglets.
+    ("menu-zoom", "Agrandir le panneau", |_, w, cx| {
+        w.dispatch_action(Box::new(ToggleZoomPane), cx)
+    }),
+    ("menu-equalize", "Égaliser les panneaux", |_, w, cx| {
+        w.dispatch_action(Box::new(EqualizePanes), cx)
+    }),
     // Différées aussi : l'espace de travail vise le panneau actif.
     ("menu-rename", "Renommer le panneau…", |_, w, cx| {
         w.dispatch_action(Box::new(RenamePane), cx)
@@ -74,12 +84,18 @@ impl TerminalView {
         let border = cx.theme().border;
         let titled = self.pane_title.is_some();
         let movable = self.multi_pane && self.tabbed;
+        let (multi, zoomed) = (self.multi_pane, self.zoomed);
         let items = ITEMS.into_iter().filter(move |(id, ..)| match *id {
             "menu-clear-title" => titled,
-            "menu-move-to-tab" => movable,
+            "menu-move-to-tab" | "menu-zoom" => movable,
+            "menu-equalize" => multi,
             _ => true,
         });
         let items = items.map(|(id, label, action)| {
+            let label = match id {
+                "menu-zoom" if zoomed => "Revenir",
+                _ => label,
+            };
             Button::new(id)
                 .debug_selector(move || id.into())
                 .label(label)

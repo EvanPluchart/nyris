@@ -81,14 +81,20 @@ impl Dropped for DraggedTab {
     }
 }
 
+impl DraggedPane {
+    /// Le panneau est de `doc` : un panneau du flottant, glissé sur la barre principale, n'y vise
+    /// rien (ni trait, ni survol, ni dépôt).
+    pub(crate) fn in_doc(&self, doc: &SpaceDoc) -> bool {
+        doc.doc
+            .as_ref()
+            .is_some_and(|d| d.tab_of(&self.leaf).is_some())
+    }
+}
+
 impl Dropped for DraggedPane {
     /// Sa propre feuille, ou un panneau d'un autre document.
     fn skip(&self, leaf: &str, doc: &SpaceDoc) -> bool {
-        leaf == self.leaf
-            || doc
-                .doc
-                .as_ref()
-                .is_none_or(|d| d.tab_of(&self.leaf).is_none())
+        leaf == self.leaf || !self.in_doc(doc)
     }
 
     fn drop_in(
@@ -301,7 +307,9 @@ impl TabArea {
         cx: &mut Context<Self>,
     ) {
         self.drag.hover = None;
-        if started(self.press_origin(), window.mouse_position()) {
+        if dragged.in_doc(self.doc.read(cx))
+            && started(self.press_origin(), window.mouse_position())
+        {
             self.pane_to_tab(&dragged.leaf, Some(at), window, cx);
         }
     }

@@ -170,17 +170,31 @@ pub(crate) mod daemon_tests {
         doc: &'static str,
         terminals: &'static [&'static str],
     ) -> Fake<'a> {
+        fake_with(
+            cx,
+            doc,
+            terminals,
+            &["mux.v1", nyris_protocol::CAP_LAYOUT_TABS],
+        )
+    }
+
+    /// `fake` sur un démon qui annonce `caps` (sans `layout.tabs.v1` : un vieux démon).
+    pub(crate) fn fake_with<'a>(
+        cx: &'a mut TestAppContext,
+        doc: &'static str,
+        terminals: &'static [&'static str],
+        caps: &[&str],
+    ) -> Fake<'a> {
         cx.update(crate::gpui_tokio::init);
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::from_home(dir.path().join("home")).unwrap();
         let noted = Noted::default();
         let log = noted.clone();
-        let caps = ["mux.v1", nyris_protocol::CAP_LAYOUT_TABS];
         let conn =
             cx.update(|cx| Tokio::handle(cx))
                 .block_on(crate::test_support::fake_daemon_answering(
                     paths,
-                    &caps,
+                    caps,
                     move |method| {
                         let layout = |json: &str, version| {
                             response::Result::Layout(v1::Layout {

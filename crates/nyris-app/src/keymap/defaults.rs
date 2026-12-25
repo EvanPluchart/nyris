@@ -11,7 +11,7 @@ use crate::commands::{
     NextWorkspace, OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevWorkspace, Quit,
     RenameTab, RenameWorkspace, SplitDown, SplitRight, TerminalCopy, TerminalFind,
     TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
-    ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar,
+    ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar, ToggleZoomPane,
 };
 use crate::sidebar::nav::{
     CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, MoveDown, MoveUp, OpenMenu,
@@ -106,6 +106,12 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             pick("cmd-alt-up", "ctrl-alt-up"),
             Box::new(FocusPrevPane),
             Some("Terminal"),
+        ),
+        // Zoom du panneau actif (Orca `terminal.expandPane`), partout : le bandeau l'annonce.
+        (
+            pick("cmd-shift-enter", "ctrl-shift-enter"),
+            Box::new(ToggleZoomPane),
+            None,
         ),
         // Terminal focalisé : ces touches vont au shell, pas au focus suivant de `Root` (Tab), au
         // menu contextuel de gpui-kit (Maj-F10) ni à la copie de `Root` (Ctrl-C hors macOS : SIGINT).
@@ -419,6 +425,13 @@ mod tests {
         ("ctrl-8", "alt-8", "alt-8", "nyris::GoToTab8", None),
         ("ctrl-9", "alt-9", "alt-9", "nyris::GoToTab9", None),
         ("cmd-r", "", "", "nyris::RenameTab", None),
+        (
+            "cmd-shift-enter",
+            "ctrl-shift-enter",
+            "ctrl-shift-enter",
+            "nyris::ToggleZoomPane",
+            None,
+        ),
         // Barre d'onglets focalisée.
         ("f2", "f2", "f2", "nyris::RenameTab", Some("TabBar")),
         (

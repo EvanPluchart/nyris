@@ -830,6 +830,7 @@ fn tab(
     let pressed = area.drag.pressed.clone();
     let dragged = DraggedTab { tab: t.id.clone() };
     let (line, pane_line) = (pressed.clone(), pressed.clone());
+    let doc = area.doc.clone();
     let title: SharedString = t.title.clone().into();
     let (press_id, hover_tab, hover_pane) = (t.id.clone(), t.id.clone(), t.id.clone());
     Tab::new()
@@ -898,9 +899,11 @@ fn tab(
                 area.move_tab_to(&dragged.tab, ix, cx);
             }
         }))
-        // Panneau lâché sur un onglet : un onglet neuf avant lui (trait ambre à sa gauche).
-        .drag_over::<DraggedPane>(move |style, _, window, _| {
-            match started(pane_line.get().1, window.mouse_position()) {
+        // Panneau lâché sur un onglet : un onglet neuf avant lui (trait ambre à sa gauche). Un
+        // panneau d'un autre document (le flottant) n'y vise rien.
+        .drag_over::<DraggedPane>(move |style, dragged, window, cx| {
+            let ours = dragged.in_doc(doc.read(cx));
+            match ours && started(pane_line.get().1, window.mouse_position()) {
                 true => style.border_l_2().border_color(ring),
                 false => style,
             }
@@ -921,7 +924,8 @@ fn tab(
         )
         .on_drag_move(
             cx.listener(move |area, e: &DragMoveEvent<DraggedPane>, window, cx| {
-                let over = started(area.press_origin(), e.event.position)
+                let over = e.drag(cx).in_doc(area.doc.read(cx))
+                    && started(area.press_origin(), e.event.position)
                     && e.bounds.contains(&e.event.position);
                 area.hover_tab(&hover_pane, over, window, cx);
             }),

@@ -683,7 +683,7 @@ pub fn add_tab(doc: Option<Doc>, terminal: &str, label: Option<&str>, color: Opt
 
 impl Node {
     /// Feuille `id` (terminal ou vue).
-    fn find_leaf(&self, id: &str) -> Option<&Node> {
+    pub fn find_leaf(&self, id: &str) -> Option<&Node> {
         match self {
             Node::Split { children, .. } => children.iter().find_map(|c| c.find_leaf(id)),
             leaf => (leaf.leaf_id() == Some(id)).then_some(leaf),

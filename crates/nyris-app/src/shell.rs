@@ -24,10 +24,10 @@ use nyris_runtime::layout::{self, Axis};
 use crate::commands::{
     AddProject, ChooseTabColor, ClearPaneTitle, ClearTabTitle, CloneRepository, CloseOtherTabs,
     ClosePane, CloseTab, CloseTabsToRight, CopyTerminalContext, CopyWorkspaceBranch,
-    CopyWorkspacePath, CreateRepository, DeleteWorkspace, FocusNextPane, FocusNextRegion,
-    FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset,
-    ForgetWorkspace, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7,
-    GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
+    CopyWorkspacePath, CreateRepository, DeleteWorkspace, EqualizePanes, FocusNextPane,
+    FocusNextRegion, FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease,
+    FontSizeReset, ForgetWorkspace, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6,
+    GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
     ImportFromOrca, ImportTerminalConfig, MovePaneToNewTab, MoveTabLeft, MoveTabRight,
     MoveTabToSplit, NewTerminal, NewWorkspace, NextTab, NextWorkspace, OpenPalette,
@@ -36,6 +36,7 @@ use crate::commands::{
     SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
     TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
     ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
+    ToggleZoomPane,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::{DaemonState, status_label};
@@ -1189,6 +1190,8 @@ pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -
     let el = on::<ClosePane, _>(el, ws, |ws, w, cx| ws.close_active(w, cx));
     let el = on::<FocusNextPane, _>(el, ws, |ws, w, cx| ws.focus_pane(true, w, cx));
     let el = on::<FocusPrevPane, _>(el, ws, |ws, w, cx| ws.focus_pane(false, w, cx));
+    let el = on::<ToggleZoomPane, _>(el, ws, |ws, w, cx| ws.toggle_zoom(w, cx));
+    let el = on::<EqualizePanes, _>(el, ws, |ws, _, cx| ws.equalize(cx));
     let el = on::<TerminalCopy, _>(el, ws, |ws, w, cx| ws.on_focused(w, cx, |v, cx| v.copy(cx)));
     let el = on::<TerminalPaste, _>(el, ws, |ws, w, cx| {
         ws.on_focused(w, cx, |v, cx| v.paste(cx))

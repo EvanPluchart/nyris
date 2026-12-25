@@ -85,6 +85,8 @@ pub struct TerminalView {
     pub multi_pane: bool,
     /// Sa zone a une barre d'onglets : le panneau peut en sortir en onglet (pas le flottant).
     pub tabbed: bool,
+    /// Panneau agrandi (zoom de son onglet) : son menu propose « Revenir ».
+    pub zoomed: bool,
     /// Appui partagé de sa zone (`DragState::pressed`) : l'en-tête y écrit l'origine de son
     /// glisser ; `None` hors d'une zone, sans glisser.
     pub(crate) drag_press: Option<crate::tab_drag::Pressed>,
@@ -275,6 +277,7 @@ impl TerminalView {
             pane_title: None,
             multi_pane: false,
             tabbed: false,
+            zoomed: false,
             drag_press: None,
             rename: None,
             bell: Bell::default(),
