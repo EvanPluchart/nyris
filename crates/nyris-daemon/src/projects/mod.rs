@@ -412,6 +412,34 @@ mod tests {
         );
     }
 
+    /// Sous Windows, la clé d'un dossier existant, ou d'un chemin dont seul le parent existe, n'a pas le
+    /// préfixe `\\?\`, écrit `\\?\` ou `C:\`.
+    #[cfg(windows)]
+    #[test]
+    fn path_key_has_no_verbatim_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let verbatim = std::fs::canonicalize(dir.path()).unwrap();
+        assert!(
+            verbatim.to_string_lossy().starts_with(r"\\?\"),
+            "{verbatim:?}"
+        );
+        let plain = dunce::simplified(&verbatim).to_path_buf();
+        for p in [&verbatim, &plain] {
+            for path in [p.clone(), p.join("absent")] {
+                let key = path_key(&path);
+                assert!(
+                    !key.starts_with(r"\\?\") && !key.starts_with("//?/"),
+                    "{key}"
+                );
+            }
+        }
+        assert_eq!(path_key(&verbatim), path_key(&plain));
+        assert_eq!(
+            path_key(&verbatim.join("absent")),
+            path_key(&plain.join("absent"))
+        );
+    }
+
     /// Brouillon d'agent disparu sous une racine atteinte par un lien (sous macOS, le dossier temporaire
     /// lui-même : `/var` → `/private/var`) : toujours un brouillon, pas un externe.
     #[cfg(unix)]
