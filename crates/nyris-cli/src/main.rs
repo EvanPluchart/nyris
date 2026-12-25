@@ -13,7 +13,7 @@ use nyris_runtime::Paths;
 use nyris_runtime::client::{ClientError, TerminalUpdate, connect, ensure_daemon};
 use nyris_runtime::layout::{self, Axis};
 use nyris_runtime::tabs;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::time::timeout;
 
 /// Délai accordé à une requête du démon (R22) ; la connexion est abandonnée
@@ -132,8 +132,12 @@ enum TermCommand {
         /// Dans l'onglet actif, à côté du panneau actif, au lieu d'un nouvel onglet
         #[arg(long, value_enum, value_name = "SENS", conflicts_with = "background")]
         split: Option<Split>,
-        /// Titre du nouvel onglet (sans effet avec --split ni face à un démon sans onglets)
-        #[arg(long, value_name = "TITRE")]
+        /// Titre du nouvel onglet (sans effet face à un démon sans onglets)
+        #[arg(
+            long,
+            value_name = "TITRE",
+            conflicts_with_all = ["split", "background"]
+        )]
         title: Option<String>,
         /// Sortie lisible par une machine (JSON)
         #[arg(long)]
@@ -782,12 +786,14 @@ where
 /// Document à écrire une fois le terminal `id` ajouté au document enregistré `stored`.
 ///
 /// Démon à onglets (`tabs`) : sans `split`, un onglet actif en fin de barre, titré `title` ; avec,
-/// le panneau à droite ou sous le panneau actif de l'onglet actif (sans onglet actif : un onglet). Un
-/// terminal déjà placé (autre client, essai relancé après `conflict`) est seulement activé. Tout le
-/// reste du document (onglets, épingles, clés d'une version future) est réécrit tel quel.
+/// le panneau à droite ou sous le panneau actif de l'onglet actif (sans onglet actif : un onglet). Tout
+/// le reste du document (onglets, épingles, clés d'une version future) est réécrit tel quel.
 ///
 /// Sans onglets : arbre nu comme en J2, scindé à droite (`split` : `down` pour dessous), jamais de
 /// document v2 ; un v2 déjà là est refusé. Illisible ou plus récent : refusé dans les deux cas.
+///
+/// Dans les deux cas, un terminal déjà placé (autre client, essai relancé après `conflict`) est
+/// seulement activé, jamais ajouté une seconde fois.
 fn next_doc(
     stored: &str,
     id: &str,
@@ -805,7 +811,12 @@ fn next_doc(
         return Ok(layout::to_json(&split_pane(tree, id, split)));
     }
     let mut doc = tabs::parse_doc(stored)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| match e {
+            layout::LayoutError::TooNew(v) => {
+                format!("disposition d'une version plus récente (v{v}) : mettre à jour nyris")
+            }
+            e => e.to_string(),
+        })?
         .unwrap_or_default();
     // Onglet actif, à défaut le premier (`active` absent ou périmé).
     let current = doc.active_tab().or(doc.tabs.first()).map(|t| t.id.clone());
@@ -822,20 +833,33 @@ fn next_doc(
 }
 
 /// `tree` avec `id`, actif, à droite (par défaut) ou sous le panneau actif ; sans panneau actif, à
-/// droite de tout ou, sous : sous le dernier panneau.
+/// droite ou sous toute la racine. `id` déjà dans l'arbre : seulement rendu actif.
 fn split_pane(tree: Option<layout::Node>, id: &str, split: Option<Split>) -> layout::Node {
-    match (split, tree) {
-        (Some(Split::Down), Some(mut root)) => {
-            let below = root
-                .active()
-                .or_else(|| root.panes().last().copied())
-                .map(str::to_owned);
-            if let Some(below) = below {
-                root.insert(&below, id, Axis::V);
-            }
+    let Some(mut root) = tree else {
+        return layout::add_pane(None, id);
+    };
+    if root.set_active(id) {
+        return root;
+    }
+    match (split, root.active().map(str::to_owned)) {
+        (Some(Split::Down), Some(active)) => {
+            root.insert(&active, id, Axis::V);
             root
         }
-        (_, tree) => layout::add_pane(tree, id),
+        (Some(Split::Down), None) => layout::Node::Split {
+            axis: Axis::V,
+            children: vec![
+                root,
+                layout::Node::Pane {
+                    terminal: id.into(),
+                    active: true,
+                    extra: Map::new(),
+                },
+            ],
+            sizes: None,
+            extra: Map::new(),
+        },
+        _ => layout::add_pane(Some(root), id),
     }
 }
 
@@ -1014,13 +1038,12 @@ mod tests {
         assert_eq!(doc.tab("B").unwrap().tree.active(), Some("c"));
         assert_eq!(doc.tab("A"), doc_of(&stored).tab("A"));
         // `--split down` : sous le panneau actif, axe vertical.
-        let out = next_doc(&stored, "c", Some(Split::Down), Some("ignoré"), true).unwrap();
+        let out = next_doc(&stored, "c", Some(Split::Down), None, true).unwrap();
         let doc = doc_of(&out);
         assert_eq!(
             tree_json(&doc, "B"),
             json!({"split": "v", "children": [{"terminal": "b"}, {"terminal": "c", "active": true}]})
         );
-        assert_eq!(doc.tab("B").unwrap().label, None);
         // Pas de document ni d'onglet actif : un premier onglet.
         let doc = doc_of(&next_doc("", "a", Some(Split::Down), None, true).unwrap());
         assert_eq!(tab_ids(&doc), ["t-a"]);
@@ -1037,6 +1060,58 @@ mod tests {
             assert_eq!(doc.tab("t-c").unwrap().tree.panes(), ["c"]);
             assert_eq!(doc.active.as_deref(), Some("t-c"));
         }
+    }
+
+    /// Même essai relancé sans onglets : arbre nu où `c` est déjà (adopté par une app J3) ; il devient
+    /// actif, il n'est pas ajouté une seconde fois.
+    #[test]
+    fn retry_does_not_duplicate_pane_without_tabs() {
+        let stored = json!({"split": "h", "children": [
+            {"terminal": "a", "active": true}, {"terminal": "c"},
+        ]})
+        .to_string();
+        for split in [None, Some(Split::Right), Some(Split::Down)] {
+            let out = next_doc(&stored, "c", split, None, false).unwrap();
+            assert_eq!(layout::doc_version(&out), 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(&out).unwrap(),
+                json!({"split": "h", "children": [
+                    {"terminal": "a"}, {"terminal": "c", "active": true},
+                ]})
+            );
+        }
+    }
+
+    /// Aucun panneau actif (document d'un autre client) : `down` enveloppe toute la racine, comme
+    /// `right`.
+    #[test]
+    fn split_without_active_pane_wraps_the_root() {
+        let root = json!({"split": "h", "children": [{"terminal": "a"}, {"terminal": "b"}]});
+        for (split, axis) in [(Split::Right, "h"), (Split::Down, "v")] {
+            let out = next_doc(&root.to_string(), "c", Some(split), None, false).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&out).unwrap(),
+                json!({"split": axis, "children": [root, {"terminal": "c", "active": true}]})
+            );
+        }
+    }
+
+    /// `--title` n'a de sens que pour l'onglet créé ; `--split` n'en crée pas, `--background` non plus.
+    #[test]
+    fn title_conflicts_with_split_and_background() {
+        for other in [
+            ["--split", "right"],
+            ["--split", "down"],
+            ["--background", ""],
+        ] {
+            let mut args = vec!["nyris", "term", "new", "--title", "Dev", other[0]];
+            args.extend(Some(other[1]).filter(|v| !v.is_empty()));
+            let err = Cli::try_parse_from(args).err().expect("refusé");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        assert!(Cli::try_parse_from(["nyris", "term", "new", "--title", "Dev"]).is_ok());
+        let both = ["nyris", "term", "new", "--split", "down", "--background"];
+        assert!(Cli::try_parse_from(both).is_err());
     }
 
     /// Ni onglet, ni épinglage, ni clé d'une version future ne se perd à la réécriture.
@@ -1111,7 +1186,8 @@ mod tests {
             assert!(err.contains("illisible"), "{err}");
         }
         let err = next_doc(r#"{"v": 3, "tabs": []}"#, "b", None, None, true).unwrap_err();
-        assert!(err.contains("plus récente"), "{err}");
+        assert!(err.contains("plus récente (v3)"), "{err}");
+        assert!(err.contains("mettre à jour"), "{err}");
     }
 
     #[test]
