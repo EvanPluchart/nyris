@@ -592,6 +592,9 @@ mod tests {
         assert_eq!(zoom, 2.0);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("ui.zoom"), "{warnings:?}");
+        let (zoom, warnings) = read(r#"{"ui":{"zoom":0.5}}"#);
+        assert_eq!(zoom, 0.7);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
         let (zoom, warnings) = read(r#"{"ui":{"zoom":"x"}}"#);
         assert_eq!(zoom, 1.0);
         assert_eq!(warnings.len(), 1, "{warnings:?}");

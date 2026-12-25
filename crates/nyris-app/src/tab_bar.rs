@@ -39,7 +39,8 @@ actions!(tab_bar, [OpenMenu]);
 pub(crate) const TAB_CARD_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
 /// Hauteur de la barre à 100 % (peinte au zoom de l'interface).
 pub(crate) const BAR_HEIGHT: f32 = 32.;
-/// Largeur d'un onglet : jamais moins (la barre défile au-delà), jamais plus.
+/// Largeur d'un onglet : jamais moins (la barre défile au-delà), jamais plus. Ces largeurs et
+/// `CHROME` valent à 100 % : multipliées par le zoom de l'interface, comme le titre qu'elles bordent.
 const MIN_WIDTH: f32 = 88.;
 const MAX_WIDTH: f32 = 220.;
 /// Autour du titre : marges intérieures, pastille ✕, écart.
@@ -163,18 +164,16 @@ impl Item {
     }
 }
 
-/// Largeurs des onglets dans `available` : chacun à sa largeur naturelle bornée à 88–220 px ; à
-/// l'étroit, les plus larges rétrécissent d'abord (parts égales plafonnées au contenu), jamais
-/// sous 88 px : la barre défile au-delà.
-pub(crate) fn tab_widths(natural: &[f32], available: f32) -> Vec<f32> {
-    let widths: Vec<f32> = natural
-        .iter()
-        .map(|w| w.clamp(MIN_WIDTH, MAX_WIDTH))
-        .collect();
+/// Largeurs des onglets dans `available` : chacun à sa largeur naturelle bornée à 88–220 px (au
+/// zoom `zoom`) ; à l'étroit, les plus larges rétrécissent d'abord (parts égales plafonnées au
+/// contenu), jamais sous 88 px : la barre défile au-delà.
+pub(crate) fn tab_widths(natural: &[f32], available: f32, zoom: f32) -> Vec<f32> {
+    let (min, max) = (MIN_WIDTH * zoom, MAX_WIDTH * zoom);
+    let widths: Vec<f32> = natural.iter().map(|w| w.clamp(min, max)).collect();
     let mut sorted = widths.clone();
     sorted.sort_by(f32::total_cmp);
     let mut rest = available;
-    let mut cap = MAX_WIDTH;
+    let mut cap = max;
     for (i, &w) in sorted.iter().enumerate() {
         let left = (sorted.len() - i) as f32;
         if w * left > rest {
@@ -183,7 +182,7 @@ pub(crate) fn tab_widths(natural: &[f32], available: f32) -> Vec<f32> {
         }
         rest -= w;
     }
-    widths.iter().map(|w| w.min(cap).max(MIN_WIDTH)).collect()
+    widths.iter().map(|w| w.min(cap).max(min)).collect()
 }
 
 /// Libellé lu de l'onglet : « Serveur, épinglé, non lu, 2 panneaux, dossier /code/api, commande en
@@ -453,8 +452,14 @@ struct Shown {
 }
 
 /// Largeur naturelle de chaque titre (texte mesuré, plus les marges et la pastille ✕). Mise en
-/// forme seulement pour un titre neuf, ou quand la police ou la taille change.
-fn natural_widths(titles: &[&str], cache: &RefCell<Widths>, window: &mut Window) -> Vec<f32> {
+/// forme seulement pour un titre neuf, ou quand la police ou la taille change (la taille suit le
+/// zoom de l'interface, `zoom`, qui multiplie aussi les marges).
+fn natural_widths(
+    titles: &[&str],
+    cache: &RefCell<Widths>,
+    zoom: f32,
+    window: &mut Window,
+) -> Vec<f32> {
     let font = window.text_style().font();
     let size = rems(0.875).to_pixels(window.rem_size());
     let mut cache = cache.borrow_mut();
@@ -488,7 +493,7 @@ fn natural_widths(titles: &[&str], cache: &RefCell<Widths>, window: &mut Window)
                 &[run],
                 None,
             );
-            let w = f32::from(line.width) + CHROME;
+            let w = f32::from(line.width) + CHROME * zoom;
             cache.by_title.insert(title.to_owned(), w);
             w
         })
@@ -533,14 +538,21 @@ pub(crate) fn render_bar(
         .unwrap_or(0);
     let titles: Vec<&str> = tabs.iter().map(|t| t.title.as_str()).collect();
     // Épingle et pastille non lu prennent aussi leur place.
-    let natural: Vec<f32> = natural_widths(&titles, &area.bar.widths, window)
+    let zoom = nyris_ui::zoom::ui_zoom(cx);
+    let natural: Vec<f32> = natural_widths(&titles, &area.bar.widths, zoom, window)
         .into_iter()
         .zip(&tabs)
-        .map(|(w, t)| w + if t.pinned { 16. } else { 0. } + if t.unread { 10. } else { 0. })
+        .map(|(w, t)| {
+            w + zoom * (if t.pinned { 16. } else { 0. } + if t.unread { 10. } else { 0. })
+        })
         .collect();
     // Viewport de la dernière image ; aucune encore : largeurs naturelles, bornées.
     let available = f32::from(area.bar.scroll.bounds().size.width);
-    let widths = tab_widths(&natural, if available > 0. { available } else { f32::MAX });
+    let widths = tab_widths(
+        &natural,
+        if available > 0. { available } else { f32::MAX },
+        zoom,
+    );
     let ring = cx.theme().ring;
     let ids: Vec<String> = tabs.iter().map(|t| t.id.clone()).collect();
     let mut children = Vec::with_capacity(tabs.len());
@@ -550,7 +562,7 @@ pub(crate) fn render_bar(
     }
     let bar = TabBar::new("tab-bar")
         .track_scroll(&area.bar.scroll)
-        .max_width(px(MAX_WIDTH))
+        .max_width(px(MAX_WIDTH * zoom))
         .selected_index(selected)
         .on_click(cx.listener(move |area, ix: &usize, window, cx| {
             if let Some(id) = ids.get(*ix) {
@@ -879,10 +891,12 @@ mod tests {
 
     #[test]
     fn widths_shrink_widest_first() {
-        assert_eq!(tab_widths(&[300., 100., 90.], 400.), [210., 100., 90.]);
-        assert_eq!(tab_widths(&[300., 300.], 100.), [88., 88.]);
+        assert_eq!(tab_widths(&[300., 100., 90.], 400., 1.), [210., 100., 90.]);
+        assert_eq!(tab_widths(&[300., 300.], 100., 1.), [88., 88.]);
         // De la place : largeurs naturelles, bornées.
-        assert_eq!(tab_widths(&[50., 100.], 1000.), [88., 100.]);
+        assert_eq!(tab_widths(&[50., 100.], 1000., 1.), [88., 100.]);
+        // Au zoom de 200 % : bornes 176–440 px.
+        assert_eq!(tab_widths(&[50., 600.], 10_000., 2.), [176., 440.]);
     }
 
     #[test]

@@ -250,6 +250,29 @@ mod tests {
         assert_eq!(cx.update(toast_window), Some(rooted.into()));
     }
 
+    /// ⌘= au maximum (200 %) : rien ne change, rien n'est écrit.
+    #[gpui::test]
+    fn zoom_at_limit_writes_nothing(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, r#"{"ui":{"zoom":2}}"#).unwrap();
+        init_with(cx, dir.path(), Some(file.clone()));
+        cx.update(|cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        std::fs::write(&file, r#"{"ui":{"zoom":2},"edite":1}"#).unwrap();
+        cx.update(|cx| zoom_ui(Some(1), cx));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| nyris_ui::zoom::ui_zoom(cx)), 2.0);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"ui":{"zoom":2},"edite":1}"#
+        );
+        // Un pas en arrière écrit, lui.
+        cx.update(|cx| zoom_ui(Some(-1), cx));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["ui"]["zoom"], 1.9);
+    }
+
     #[gpui::test]
     fn theme_change_is_saved(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();

@@ -3106,10 +3106,41 @@ pub(crate) mod tests {
                 .size
                 .height
         };
-        assert_eq!(region(cx), px(24. + 4.));
+        let borders = crate::floating::REGION_BORDERS;
+        assert_eq!(region(cx), px(24. + borders));
         cx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
         frame(cx);
-        assert_eq!(region(cx), px(48. + 4.));
+        assert_eq!(region(cx), px(48. + borders));
+    }
+
+    /// L'en-tête d'un panneau (deux panneaux côte à côte) suit le zoom : 22 px à 200 % → 44 px.
+    #[gpui::test]
+    fn pane_header_height_scales(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let tree = nyris_runtime::layout::parse(
+            r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let _ends = cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let ends = ws.show_offline(tree, window, cx);
+                ws.doc.update(cx, |doc, _| doc.launched = true);
+                ends
+            })
+        });
+        frame(cx);
+        let header = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("pane-header-a")
+                .expect("en-tête du panneau peint")
+                .size
+                .height
+        };
+        assert_eq!(header(cx), px(22.));
+        cx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        frame(cx);
+        assert_eq!(header(cx), px(44.));
     }
 
     /// Deux panneaux côte à côte, `b` focalisé : `a`, sans focus, envoie aussi sa taille, puis une

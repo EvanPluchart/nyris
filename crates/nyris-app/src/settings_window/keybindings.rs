@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, IntoElement, KeyBinding, Keystroke,
-    OperatingSystem, Pixels, Render, Role, Subscription, Task, Window, div, prelude::*, px, size,
+    OperatingSystem, Render, Role, Subscription, Task, Window, div, prelude::*, px, size,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -28,17 +28,20 @@ use crate::keymap::edit::{
 };
 use crate::keymap::{KeymapBase, KeymapPath, Os, key_label, reload_and_report};
 use crate::palette::fuzzy::score;
+use nyris_ui::zoom::scaled;
 
-const ROW_H: Pixels = px(36.);
+// Hauteurs et colonnes à 100 % : peintes au zoom de l'interface (`scaled`), le texte qu'elles
+// tiennent étant en rem.
+const ROW_H: f32 = 36.;
 /// Panneau de capture sous la ligne : état annoncé, puis les boutons.
-const CAPTURE_H: Pixels = px(72.);
+const CAPTURE_H: f32 = 72.;
 /// Colonnes fixes ; la commande prend le reste.
 const SHORTCUT_W: f32 = 110.;
 const CONTEXT_W: f32 = 72.;
 const SOURCE_W: f32 = 52.;
 const ACTIONS_W: f32 = 190.;
 /// Une ligne de conflit.
-const CONFLICT_H: Pixels = px(20.);
+const CONFLICT_H: f32 = 20.;
 /// Attente d'une seconde frappe, comme gpui pour un chord ; ensuite la frappe seule est finie.
 const CHORD_WAIT: Duration = Duration::from_secs(1);
 
@@ -420,28 +423,33 @@ impl KeybindingsEditor {
             .border_color(cx.theme().border)
             .child(
                 h_flex()
-                    .h(ROW_H - px(1.))
+                    .h(scaled(ROW_H, cx) - px(1.))
                     .gap_3()
                     .text_sm()
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .child(
                         div()
-                            .w(px(SHORTCUT_W))
+                            .w(scaled(SHORTCUT_W, cx))
                             .truncate()
                             .when(row.keys.is_empty(), |d| d.text_color(muted))
                             .child(shortcut),
                     )
                     .child(
                         div()
-                            .w(px(CONTEXT_W))
+                            .w(scaled(CONTEXT_W, cx))
                             .truncate()
                             .text_color(muted)
                             .child(row.context.clone().unwrap_or_else(|| "Partout".into())),
                     )
-                    .child(div().w(px(SOURCE_W)).text_color(muted).child(source))
+                    .child(
+                        div()
+                            .w(scaled(SOURCE_W, cx))
+                            .text_color(muted)
+                            .child(source),
+                    )
                     .child(
                         h_flex()
-                            .w(px(ACTIONS_W))
+                            .w(scaled(ACTIONS_W, cx))
                             .justify_end()
                             .gap_1()
                             .when(row.source == Some(Source::User), |actions| {
@@ -494,14 +502,14 @@ impl KeybindingsEditor {
         let status = capture_status(&typed, capture.recording, conflicts);
         let has_conflicts = !conflicts.is_empty();
         v_flex()
-            .h(CAPTURE_H + CONFLICT_H * conflicts.len() as f32)
+            .h(scaled(CAPTURE_H + CONFLICT_H * conflicts.len() as f32, cx))
             .pl_4()
             .gap_1()
             .text_sm()
             .child(
                 // Conflits compris : un lecteur d'écran les entend avant de confirmer.
                 LiveRegion::new("capture-status", status)
-                    .h(px(24.) + CONFLICT_H * conflicts.len() as f32)
+                    .h(scaled(24. + CONFLICT_H * conflicts.len() as f32, cx))
                     .flex()
                     .items_center()
                     .when(has_conflicts, |region| region.text_color(cx.theme().danger)),
@@ -574,9 +582,9 @@ impl Render for KeybindingsEditor {
                     let extra = if capturing {
                         CAPTURE_H + CONFLICT_H * conflicts.len() as f32
                     } else {
-                        px(0.)
+                        0.
                     };
-                    size(px(1.), ROW_H + extra)
+                    size(px(1.), scaled(ROW_H + extra, cx))
                 })
                 .collect(),
         );
@@ -633,17 +641,18 @@ impl Render for KeybindingsEditor {
             .child(
                 h_flex()
                     .px_4()
-                    .h(px(28.))
+                    .h(scaled(28., cx))
                     .gap_3()
                     .text_xs()
                     .text_color(muted)
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(div().px_4().flex_1().child("Commande"))
-                    .child(div().w(px(SHORTCUT_W)).child("Raccourci"))
-                    .child(div().w(px(CONTEXT_W)).child("Contexte"))
-                    .child(div().w(px(SOURCE_W)).child("Source"))
-                    .child(div().w(px(ACTIONS_W) + px(16.))),
+                    .child(div().w(scaled(SHORTCUT_W, cx)).child("Raccourci"))
+                    .child(div().w(scaled(CONTEXT_W, cx)).child("Contexte"))
+                    .child(div().w(scaled(SOURCE_W, cx)).child("Source"))
+                    // 16 px : la barre de défilement de la liste, fixe.
+                    .child(div().w(scaled(ACTIONS_W, cx) + px(16.))),
             )
             .child(
                 div()

@@ -28,7 +28,7 @@ const HEADER_HEIGHT: f32 = 28.;
 /// Coin de redimensionnement, en bas à droite.
 const GRIP: f32 = 12.;
 /// Bordure des régions F6 (`shell::region`), au-dessus et au-dessous de la barre d'état.
-const REGION_BORDERS: f32 = 4.;
+pub(crate) const REGION_BORDERS: f32 = 4.;
 
 pub struct Floating {
     pub(crate) workspace: Entity<TabArea>,
