@@ -97,8 +97,8 @@ pub struct TabArea {
     linked: Option<Arc<Connection>>,
     /// Dernier chargement du document accordé aux vues.
     seen_loads: u64,
-    /// Feuilles montrées (terminaux et vues), dans l'ordre de l'arbre : un autre ensemble jette les
-    /// états des scissions.
+    /// Forme montrée (`shape` : axes et feuilles, dans l'ordre de l'arbre) : une autre jette les états
+    /// des scissions, même à feuilles égales (panneau déplacé sous son voisin).
     shown: Vec<String>,
     /// Aperçu de dépôt d'un onglet glissé sur une feuille montrée (`tab_drag`).
     pub(crate) drop: Option<DropHint>,
@@ -136,6 +136,18 @@ impl Splits {
     fn forget(&mut self, tab: &str) {
         self.states.retain(|(t, _), _| t != tab);
         self.focus.retain(|(t, ..), _| t != tab);
+    }
+}
+
+/// Forme de `node` : axes et feuilles, sans tailles ni actif ; les états des scissions ne valent
+/// que pour elle.
+fn shape(node: &Node) -> Vec<String> {
+    match node {
+        Node::Split { axis, children, .. } => std::iter::once(format!("{axis:?}("))
+            .chain(children.iter().flat_map(shape))
+            .chain(std::iter::once(")".to_owned()))
+            .collect(),
+        _ => node.leaf_ids().into_iter().map(str::to_owned).collect(),
     }
 }
 
@@ -1406,9 +1418,13 @@ impl TabArea {
                 self.slots.insert(id.clone(), (handle, entered));
             }
         }
-        if reload || leaves != self.shown {
+        let shown = match self.away {
+            true => Vec::new(),
+            false => self.tree(cx).map(shape).unwrap_or_default(),
+        };
+        if reload || shown != self.shown {
             self.splits.clear();
-            self.shown = leaves;
+            self.shown = shown;
         }
         // Onglet actif changé : ramené en vue dans la barre.
         let active = self.doc.read(cx).doc.as_ref().and_then(|d| {
@@ -1642,7 +1658,7 @@ impl TabArea {
             self.add_view(id.to_owned(), link, window, cx);
             ends.insert(id.to_owned(), (out, inbound));
         }
-        self.shown = tree.leaf_ids().into_iter().map(str::to_owned).collect();
+        self.shown = shape(&tree);
         self.doc.update(cx, |doc, _| doc.set_tree(Some(tree)));
         self.sync_headers(cx);
         cx.notify();
@@ -1971,7 +1987,10 @@ fn split_handle(
     SplitHandle::new(id, state.clone(), ix, axis, focus)
         .refuse(move |_, cx| {
             refuse
-                .update(cx, |ws, cx| ws.doc.update(cx, |doc, cx| doc.refused(cx)))
+                .update(cx, |ws, cx| {
+                    ws.doc
+                        .update(cx, |doc, cx| doc.refused(cx) || doc.offline(cx))
+                })
                 .unwrap_or(true)
         })
         .on_resize(move |sizes, _, cx| {
@@ -7032,6 +7051,35 @@ mod drag_tests {
         assert_eq!(f.doc().active.as_deref(), Some("B"), "un clic sur B");
     }
 
+    /// Démon perdu : B glissé sur le bord de A n'est pas fusionné ; le toast hors ligne, rien d'écrit,
+    /// le document inchangé (la reconnexion ne déferait rien en silence). Zoom, égaliser et panneau →
+    /// onglet passent par la même garde.
+    #[gpui::test]
+    fn offline_gestures_refused(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC, &["a", "b", "c"]);
+        f.area
+            .update(f.cx, |a, cx| a.doc.update(cx, |d, cx| d.disconnected(cx)));
+        f.cx.update(|window, cx| window.clear_notifications(cx));
+        f.frame();
+        let edge = right_edge(&mut f, "terminal-a");
+        drag_to(&mut f, "tab-1", edge);
+        release(&mut f, edge);
+        settle(&mut f);
+        f.cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1, "toast"));
+        assert_eq!(f.doc().tabs.len(), 3, "rien fusionné");
+        let gestures = f.area.update(f.cx, |a, cx| {
+            a.doc.update(cx, |d, cx| {
+                [
+                    d.toggle_zoom(cx),
+                    d.equalize(cx),
+                    d.leaf_to_tab("a", None, cx),
+                ]
+            })
+        });
+        assert_eq!(gestures, [false; 3]);
+        assert!(sets(&f).is_empty(), "rien d'écrit");
+    }
+
     /// A{33 panneaux} (actif), B{32} : glisser B sur un bord de A dépasserait 64 panneaux ; un
     /// toast, rien d'écrit.
     #[gpui::test]
@@ -7311,18 +7359,51 @@ mod drag_tests {
         assert_eq!(shape(&f.doc().tab("A").unwrap().tree), "h(a,b)");
     }
 
+    /// A{a|b} → A{a/b} (`b` déplacé sous `a`) : mêmes feuilles dans le même ordre, mais l'état de la
+    /// scission racine est jeté ; il ne garde pas les proportions de l'ancien axe.
+    #[gpui::test]
+    fn restructure_drops_split_state(cx: &mut TestAppContext) {
+        let mut f = setup_one(cx, AB, &["a", "b"]);
+        let root = |f: &mut Fake| {
+            f.frame();
+            f.area.read_with(f.cx, |a, _| {
+                a.splits.states[&("A".to_owned(), Vec::new())].entity_id()
+            })
+        };
+        let before = root(&mut f);
+        let moved = f.area.update(f.cx, |a, cx| {
+            a.doc
+                .update(cx, |d, cx| d.move_leaf("b", "A", "a", Side::Bottom, cx))
+        });
+        assert!(moved);
+        assert_eq!(f.doc().tab("A").unwrap().tree.leaf_ids(), ["a", "b"]);
+        assert_ne!(root(&mut f), before, "état neuf pour le nouvel axe");
+    }
+
+    /// Clic droit sur le terminal `id` : son menu, même sous Windows, qui colle par défaut
+    /// (`right_click_paste`).
+    fn right_click(f: &mut Fake, id: &str) {
+        let view = f.area.read_with(f.cx, |a, _| a.views[id].clone());
+        f.cx.update(|window, cx| {
+            let settings = crate::settings::TerminalSettings {
+                right_click_paste: false,
+                ..Default::default()
+            };
+            view.update(cx, |v, cx| v.set_settings(settings, window, cx));
+        });
+        let selector: &'static str = Box::leak(format!("terminal-{id}").into_boxed_str());
+        let at = bounds(f, selector).center();
+        f.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+        f.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+        f.frame();
+    }
+
     /// A{a|b} (`a` actif) : menu du clic droit de `b`, « Déplacer vers un nouvel onglet » : `t-b`
     /// actif, A{a} ; une écriture. Un panneau seul n'a pas l'entrée.
     #[gpui::test]
     fn pane_menu_moves_to_new_tab(cx: &mut TestAppContext) {
         let mut f = setup_one(cx, AB, &["a", "b"]);
-        let right_click = |f: &mut Fake, selector: &'static str| {
-            let at = bounds(f, selector).center();
-            f.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
-            f.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
-            f.frame();
-        };
-        right_click(&mut f, "terminal-b");
+        right_click(&mut f, "b");
         let item = bounds(&mut f, "menu-move-to-tab");
         f.cx.simulate_click(item.center(), Modifiers::default());
         f.wait("écrit", |f| !sets(f).is_empty());
@@ -7337,7 +7418,7 @@ mod drag_tests {
         assert!(f.noted().iter().all(|n| n.starts_with("set ")));
         // Seul dans son onglet : pas d'entrée.
         f.cx.simulate_keystrokes("escape");
-        right_click(&mut f, "terminal-b");
+        right_click(&mut f, "b");
         assert!(f.cx.debug_bounds("menu-copy").is_some(), "menu ouvert");
         assert!(f.cx.debug_bounds("menu-move-to-tab").is_none());
     }
@@ -7553,20 +7634,14 @@ mod drag_tests {
     #[gpui::test]
     fn pane_menu_zoom_and_equalize(cx: &mut TestAppContext) {
         let mut f = setup_one(cx, AB, &["a", "b"]);
-        let right_click = |f: &mut Fake, selector: &'static str| {
-            let at = bounds(f, selector).center();
-            f.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
-            f.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
-            f.frame();
-        };
         let zoomed = |f: &mut Fake| f.doc().tab("A").unwrap().zoomed.clone();
-        right_click(&mut f, "terminal-b");
+        right_click(&mut f, "b");
         assert!(f.cx.debug_bounds("menu-equalize").is_some());
         let item = bounds(&mut f, "menu-zoom");
         f.cx.simulate_click(item.center(), Modifiers::default());
         f.wait("agrandi", |f| zoomed(f).as_deref() == Some("b"));
         assert!(f.area.read_with(f.cx, |a, cx| a.views["b"].read(cx).zoomed));
-        right_click(&mut f, "terminal-b");
+        right_click(&mut f, "b");
         let item = bounds(&mut f, "menu-zoom");
         f.cx.simulate_click(item.center(), Modifiers::default());
         f.wait("revenu", |f| zoomed(f).is_none());
@@ -7575,7 +7650,7 @@ mod drag_tests {
         f.area.update(f.cx, |a, cx| a.close_pane("a", cx));
         f.wait("a fermé", |f| f.cx.debug_bounds("terminal-a").is_none());
         f.cx.simulate_keystrokes("escape");
-        right_click(&mut f, "terminal-b");
+        right_click(&mut f, "b");
         assert!(f.cx.debug_bounds("menu-copy").is_some(), "menu ouvert");
         assert!(f.cx.debug_bounds("menu-zoom").is_none());
         assert!(f.cx.debug_bounds("menu-equalize").is_none());

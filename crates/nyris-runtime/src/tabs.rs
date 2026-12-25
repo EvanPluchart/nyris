@@ -338,6 +338,8 @@ pub fn reconcile_doc(
             continue;
         }
         // Plafond : un terminal de plus (onglets par défaut d'un dépôt) reste hors du document.
+        // ponytail: adopté en silence au rechargement qui suit la fermeture d'un onglet (vivant,
+        // compté par « Ressources ») ; un toast « 200 onglets au plus » si on le voit arriver.
         if !doc.can_add_tab() {
             break;
         }

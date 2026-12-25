@@ -785,6 +785,16 @@ impl SpaceDoc {
         self.doc = bare(tree);
     }
 
+    /// Hors ligne : rien ne s'écrirait et la reconnexion déferait le geste ; il n'est pas fait, le
+    /// toast hors ligne le dit (gestes de disposition, comme `close_pane` et `new_tab`).
+    pub(crate) fn offline(&self, cx: &mut App) -> bool {
+        let offline = self.conn.is_none();
+        if offline {
+            crate::terminal::view::offline_hint(cx);
+        }
+        offline
+    }
+
     /// Lecture seule : le geste est refusé et l'annonce revient.
     pub(crate) fn refused(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(kind) = self.read_only else {
@@ -1056,7 +1066,7 @@ impl SpaceDoc {
     /// « Fermer » d'une vue (bouton, ⌘W) : sa feuille retirée, une écriture, comme `close_pane` ;
     /// aucun terminal en jeu. Lecture seule : refusé.
     pub(crate) fn close_view(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.refused(cx) {
+        if self.refused(cx) || self.offline(cx) {
             return;
         }
         self.remove_leaf(id, true, cx);
@@ -1066,7 +1076,7 @@ impl SpaceDoc {
     /// Refusé : lecture seule (son toast). Rien dans un arbre nu (flottant, vieux démon) : `zoomed`
     /// ne s'y écrit pas.
     pub(crate) fn toggle_zoom(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.refused(cx) || self.format != Format::V2 {
+        if self.refused(cx) || self.format != Format::V2 || self.offline(cx) {
             return false;
         }
         let Some((tab, leaf)) = self
@@ -1081,6 +1091,9 @@ impl SpaceDoc {
     /// Tailles de toutes les scissions de l'onglet montré retirées (`Node::equalize`) : une écriture
     /// s'il en avait. Lecture seule : refusé.
     pub(crate) fn equalize(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.refused(cx) || self.offline(cx) {
+            return false;
+        }
         self.update_shown(cx, Node::equalize)
     }
 
@@ -1128,7 +1141,7 @@ impl SpaceDoc {
         side: tabs::Side,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.refused(cx) {
+        if self.refused(cx) || self.offline(cx) {
             return false;
         }
         if self.doc.as_ref().is_some_and(|d| !d.can_merge(from, into)) {
@@ -1148,7 +1161,7 @@ impl SpaceDoc {
         side: tabs::Side,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.refused(cx) {
+        if self.refused(cx) || self.offline(cx) {
             return false;
         }
         if let Some(d) = &self.doc
@@ -1170,7 +1183,7 @@ impl SpaceDoc {
         at: Option<usize>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.refused(cx) {
+        if self.refused(cx) || self.offline(cx) {
             return false;
         }
         // Seule dans son onglet, ou d'un autre document : rien à sortir, pas de toast.
@@ -1193,7 +1206,7 @@ impl SpaceDoc {
     /// Onglet `tab` déplacé à la place `to`, dans sa partition (épinglés ou non) ; écrit s'il a bougé.
     /// Lecture seule : refusé, avec le toast.
     pub(crate) fn move_tab(&mut self, tab: &str, to: usize, cx: &mut Context<Self>) {
-        if self.refused(cx) {
+        if self.refused(cx) || self.offline(cx) {
             return;
         }
         let Some(doc) = &mut self.doc else {
