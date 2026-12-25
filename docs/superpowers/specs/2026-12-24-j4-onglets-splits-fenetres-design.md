@@ -375,8 +375,9 @@ n'est perdue.
   pourquoi :
   ils dupliqueraient notre barre d'onglets et la commande « Fusionner toutes les fenêtres » mêlerait des espaces.
 - **Titre de la fenêtre** : `<indicateur><espace> — <onglet>` ; fenêtre d'onglets : `<onglet> — <espace>`.
-  Indicateur (Orca : `window-title-status-coordinator.ts`) : `● ` si un onglet de la fenêtre ou un espace vivant non
-  affiché est non lu ; `◌ ` (« travaille ») et l'attention des agents arrivent en J6 au même endroit.
+  Indicateur (Orca : `window-title-status-coordinator.ts`) : `● ` si un onglet de la fenêtre ou un espace vivant
+  qu'aucune fenêtre complète n'affiche est non lu ; `◌ ` (« travaille ») et l'attention des agents arrivent en J6
+  au même endroit.
 - **Zoom de l'interface** (Orca : 1,2^niveau, pas 0,5) : ⌘= / ⌘- / ⌘0 hors d'un terminal changent `rem_size` (pas de
   10 %, de 70 % à 200 %), réglage `ui.zoom` de `settings.json`, commun à toutes les fenêtres ; dans un terminal, les
   mêmes touches gardent la taille de police de J2 (Orca : même partage selon le focus). Un zoom par fenêtre
@@ -827,3 +828,8 @@ Chaque décision porte son coût si elle est fausse.
   vivant non affiché ». Un espace disparu, ou d'un projet masqué (`jump::model::live`), n'allume pas le « ● » :
   rien ne pourrait l'effacer. « Un onglet de la fenêtre » se lit dans sa portée : une fenêtre d'onglets ne compte
   que ses onglets, la complète que les siens (`SpaceDoc::tabs_in`).
+- **§5.8, titre de la fenêtre, fenêtres d'onglets (revue de la fusion J4c, I2)** : « non affiché » se lit « qu'aucune
+  fenêtre **complète** n'affiche ». Une fenêtre d'onglets ne montre que ses onglets, pas son espace : un espace non
+  lu tenu seulement par elle allume le « ● » des fenêtres complètes, comme la barre de gauche le signale. Coût
+  accepté : après une sonnerie dans un onglet que la fenêtre d'onglets montre, le « ● » reste jusqu'à ce que
+  l'espace soit activé dans une complète. Une fenêtre d'onglets ne porte jamais le « ● » d'un espace.

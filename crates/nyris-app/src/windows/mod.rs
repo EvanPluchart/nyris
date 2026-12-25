@@ -3206,8 +3206,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Une fenêtre d'onglets nomme l'onglet qu'elle montre (`WinRecord.active_tab`), pas l'actif de
-    /// la complète, et le suit.
+    /// Une fenêtre d'onglets nomme l'onglet qu'elle montre (`TabArea::shown_id`), pas l'actif de
+    /// la complète, et le suit. Jamais de « ● » d'espace (`w2`, non lu dans la fixture, n'est
+    /// montré nulle part) : seule la complète le porte.
     #[gpui::test]
     fn tab_window_title_names_its_shown_tab(cx: &mut TestAppContext) {
         let fake = tabs_fake(cx, "", None);
@@ -3215,6 +3216,7 @@ pub(crate) mod tests {
         let b = to_new_window(cx, &link, "t-l3");
         let want = tab_window_title(cx, &b, "t-l3");
         until(cx, "titre de B", |cx| title_of(cx, &b).ends_with(&want));
+        assert_eq!(title_of(cx, &b), want, "pas de « ● » d'espace");
         let to = b.0.clone();
         area_of(cx, &a)
             .unwrap()
@@ -3224,6 +3226,129 @@ pub(crate) mod tests {
         });
         let want = tab_window_title(cx, &b, "t-l2");
         until(cx, "titre suivi", |cx| title_of(cx, &b).ends_with(&want));
+        assert_eq!(title_of(cx, &b), want);
+    }
+
+    /// Instantané de la fixture où seul `unread` est non lu.
+    fn only_unread(cx: &mut TestAppContext, win: &Win, unread: &str) {
+        let projects = win.2.read_with(cx, |s, _| s.projects.clone());
+        let mut snap = crate::sidebar::plan::fixture();
+        for w in &mut snap.workspaces {
+            w.unread = w.id == unread;
+        }
+        projects.update(cx, |m, cx| m.set_snapshot(snap, cx));
+    }
+
+    /// I2 (fusion) : `lab` non lu, tenu seulement par la fenêtre d'onglets B (t-l3), la complète A
+    /// sur `api` : A porte le « ● » (B ne montre pas `lab`, seulement ses onglets) ; B, jamais.
+    #[gpui::test]
+    fn unread_space_held_by_tab_window_marks_full_title(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (link, a) = on_lab(cx, &fake);
+        let b = to_new_window(cx, &link, "t-l3");
+        show(cx, &a, "api");
+        only_unread(cx, &a, "lab");
+        until(cx, "« ● » de A", |cx| {
+            title_of(cx, &a).starts_with(title::ATTENTION)
+        });
+        assert!(
+            !title_of(cx, &b).starts_with(title::ATTENTION),
+            "B : {}",
+            title_of(cx, &b)
+        );
+    }
+
+    /// `MoveSpaceToNewWindow` lancée dans `win`, focus sur sa racine.
+    fn move_from(cx: &mut TestAppContext, win: &Win) {
+        frame(cx, win.1);
+        in_win(cx, win, |s, w, cx| {
+            w.focus(&s.focus_handle.clone(), cx);
+            w.dispatch_action(Box::new(crate::commands::MoveSpaceToNewWindow), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// La fenêtre complète ouverte en dernier, sa zone montée.
+    fn last_full(cx: &mut TestAppContext, link: &Entity<Link>, count: usize) -> Win {
+        until(cx, "fenêtre complète de plus", |cx| {
+            wins(cx, link).len() == count
+        });
+        let c = wins(cx, link).pop().unwrap();
+        assert_eq!(c.2.read_with(cx, |s, _| s.kind), WinKind::Full);
+        until(cx, "zone montée", |cx| area_of(cx, &c).is_some());
+        cx.run_until_parked();
+        c
+    }
+
+    /// I1 : depuis la fenêtre d'onglets B, aucune complète sur `lab` (A sur `api`) : une seule
+    /// complète neuve, sur `lab`, avec ses onglets ; A garde `api`.
+    #[gpui::test]
+    fn move_space_from_tab_window_without_full_opens_one(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (link, a) = on_lab(cx, &fake);
+        let b = to_new_window(cx, &link, "t-l3");
+        show(cx, &a, "api");
+        settled(cx, &link);
+        move_from(cx, &b);
+        let c = last_full(cx, &link, 3);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        settled(cx, &link);
+        assert_eq!(wins(cx, &link).len(), 3, "une seule fenêtre de plus");
+        assert_eq!(cx.windows().len(), 3);
+        assert_eq!(shown(cx, &c).as_deref(), Some("lab"));
+        assert_eq!(in_scope(cx, &c), ["t-l1", "t-l2"]);
+        assert_eq!(shown(cx, &a).as_deref(), Some("api"));
+        assert_eq!(in_scope(cx, &b), ["t-l3"]);
+    }
+
+    /// Depuis la fenêtre d'onglets B, la complète A sur `lab` avec sa barre focalisée sur `api` :
+    /// c'est `lab`, l'espace de B, qui part dans une nouvelle fenêtre, pas la ligne de A.
+    #[gpui::test]
+    fn move_space_from_tab_window_targets_its_space(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (link, a) = on_lab(cx, &fake);
+        let b = to_new_window(cx, &link, "t-l3");
+        let mut vcx = frame(cx, a.1);
+        let sidebar = a.2.read_with(&vcx, |s, _| s.sidebar.clone());
+        vcx.update(|window, cx| {
+            sidebar.update(cx, |v, cx| {
+                v.selected = Some("ws:api".into());
+                window.focus(v.focus_handle(), cx);
+            })
+        });
+        move_from(cx, &b);
+        let c = last_full(cx, &link, 3);
+        assert_eq!(shown(cx, &c).as_deref(), Some("lab"));
+        assert_ne!(shown(cx, &a).as_deref(), Some("lab"), "A a lâché lab");
+        assert_eq!(in_scope(cx, &b), ["t-l3"]);
+    }
+
+    /// Déplacer `lab` alors que t-l3 vit dans la fenêtre d'onglets B : la nouvelle complète C montre
+    /// t-l1 et t-l2, B garde t-l3, A revient sur `api` ; aucun terminal créé ni tué, chaque fenêtre
+    /// montre un onglet.
+    #[gpui::test]
+    fn move_space_with_tab_window_keeps_its_tabs(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (link, a) = on_lab(cx, &fake);
+        let b = to_new_window(cx, &link, "t-l3");
+        // A revient sur `api` (déjà lancé) après le déplacement.
+        show(cx, &a, "api");
+        until(cx, "vues de api", |cx| views(cx, &a, "ws:api") == Some(1));
+        show(cx, &a, "lab");
+        settled(cx, &link);
+        let (created, killed) = (fake.asked("TerminalCreate"), fake.asked("TerminalKill"));
+        move_by_command(cx, &a);
+        let c = last_full(cx, &link, 3);
+        settled(cx, &link);
+        assert_eq!(shown(cx, &c).as_deref(), Some("lab"));
+        assert_eq!(in_scope(cx, &c), ["t-l1", "t-l2"]);
+        assert!(shown_tab(cx, &c).is_some(), "C montre un onglet");
+        assert_eq!(in_scope(cx, &b), ["t-l3"]);
+        assert_eq!(shown_tab(cx, &b).as_deref(), Some("t-l3"));
+        assert_eq!(fake.asked("TerminalCreate"), created, "aucun terminal créé");
+        assert_eq!(fake.asked("TerminalKill"), killed, "aucun terminal tué");
+        assert_eq!(shown(cx, &a).as_deref(), Some("api"));
+        assert!(shown_tab(cx, &a).is_some(), "A montre un onglet");
     }
 
     /// Dernier onglet de la fenêtre d'onglets fermé : la fenêtre se ferme.

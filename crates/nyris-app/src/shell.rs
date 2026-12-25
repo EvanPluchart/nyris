@@ -539,9 +539,9 @@ impl Shell {
     }
 
     /// Titre de la fenêtre (`windows::title`) : nom de l'espace affiché et titre de l'onglet que
-    /// montre la portée (fenêtre d'onglets : celui recopié dans `WinRecord.active_tab`) ; `● ` si
-    /// un onglet de la portée est non lu ou, fenêtre complète, un espace qu'aucune fenêtre ne
-    /// montre (disparu ou de projet masqué exclus : rien ne l'effacerait).
+    /// montre la portée (`TabArea::shown_id`) ; `● ` si un onglet de la portée est non lu ou,
+    /// fenêtre complète, un espace qu'aucune fenêtre complète ne montre (disparu ou de projet
+    /// masqué exclus : rien ne l'effacerait).
     fn title(&self, cx: &App) -> String {
         use crate::windows::title::window_title;
         let area = self.workspace.as_ref().map(|ws| ws.read(cx));
@@ -562,7 +562,8 @@ impl Shell {
             area.is_some_and(|a| a.doc.read(cx).tabs_in(&a.scope).iter().any(|t| t.unread));
         let space_unread = self.kind == WinKind::Full
             && snap.is_some_and(|snap| {
-                let shown = self.link.read(cx).shown_spaces();
+                // Fenêtres complètes seules : une fenêtre d'onglets ne montre pas son espace.
+                let shown = self.link.read(cx).spaces_elsewhere(&self.window_id);
                 snap.workspaces.iter().any(|w| {
                     w.unread
                         && !shown.contains(&w.id)
@@ -697,6 +698,38 @@ impl Shell {
         };
         if let Some(space) = space {
             self.move_space_to_new_window(&space, window, cx);
+        }
+    }
+
+    /// Fenêtre d'onglets : « Déplacer l'espace vers une nouvelle fenêtre » vise son espace, jamais
+    /// la ligne sélectionnée dans la barre d'une complète. Montré par une complète : elle le
+    /// déplace ; sinon une seule complète neuve sur lui, à côté de cette fenêtre.
+    fn move_own_space(&mut self, cx: &mut Context<Self>) {
+        let space = self.current_space(cx);
+        let full = self
+            .link
+            .read(cx)
+            .window_showing(&space)
+            .and_then(|(id, handle)| {
+                let shells = self.link.read(cx).shells();
+                shells
+                    .into_iter()
+                    .find(|(w, ..)| *w == id)
+                    .map(|(.., s)| (handle, s))
+            });
+        match full {
+            // Différé : la complète, en lâchant l'espace, peut toucher cette coquille.
+            Some((handle, shell)) => cx.defer(move |cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        shell.update(cx, |s, cx| s.move_space_to_new_window(&space, window, cx))
+                    })
+                    .ok();
+            }),
+            None if !crate::windows::refuse_new_window(cx) => {
+                crate::windows::open_beside(&space, &self.window_id, cx)
+            }
+            None => {}
         }
     }
 
@@ -1518,8 +1551,10 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| crate::windows::new_window(cx)))
-            .on_action(cx.listener(|s, a: &MoveSpaceToNewWindow, w, cx| {
-                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+            .on_action(cx.listener(|s, _: &MoveSpaceToNewWindow, w, cx| {
+                if s.kind == WinKind::Tabs {
+                    s.move_own_space(cx);
+                } else {
                     s.move_target(w, cx);
                 }
             }))
