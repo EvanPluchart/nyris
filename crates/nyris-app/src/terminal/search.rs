@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Subscription, Task, Window, div, px,
+    SharedString, Styled as _, Subscription, Task, Window, div,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Copy, Escape, Input, InputEvent, InputState, Paste, SelectAll};
@@ -30,6 +30,7 @@ use crate::commands::{
 
 const TYPING_DEBOUNCE: Duration = Duration::from_millis(100);
 const OUTPUT_RERUN: Duration = Duration::from_millis(300);
+/// Largeur à 100 % (peinte au zoom de l'interface : champ et boutons sont en rem).
 const BAR_WIDTH: f32 = 340.;
 /// Couleurs d'Orca : correspondance, active (fond et bord).
 pub const MATCH_BG: Rgb = [0x5c, 0x4a, 0x00];
@@ -470,13 +471,16 @@ impl TerminalView {
                 .occlude()
                 .absolute()
                 // Sous l'en-tête du panneau, s'il est là.
-                .top(px(if self.header_shown() {
-                    HEADER_HEIGHT + 4.
-                } else {
-                    4.
-                }))
+                .top(nyris_ui::zoom::scaled(
+                    if self.header_shown() {
+                        HEADER_HEIGHT + 4.
+                    } else {
+                        4.
+                    },
+                    cx,
+                ))
                 .right_1()
-                .w(px(BAR_WIDTH))
+                .w(nyris_ui::zoom::scaled(BAR_WIDTH, cx))
                 .gap_1()
                 .p_1()
                 .rounded_md()

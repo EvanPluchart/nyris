@@ -806,3 +806,11 @@ Chaque décision porte son coût si elle est fausse.
   **≤ 28 Mio** pour un terminal de 5 000 lignes × 200 colonnes. Mesuré (`bench_daemon_memory_per_terminal`, coût
   marginal d'un second terminal) : + 26,2 Mio, soit 27,3 o par cellule ; la cellule d'alacritty fait 24 o
   (1,01 million de cellules ≈ 23,1 Mio). Un historique compact est inscrit à J14h Task 8.
+- **§5.10, table des raccourcis (C22, J4d T4)** : deux lignes s'ajoutent, sous macOS seulement : « Réduire la
+  fenêtre » `cmd-m` et « Plein écran » `ctrl-cmd-f` (conventions du menu « Fenêtre » de macOS). Rien sous Linux et
+  Windows : Ctrl-M est Entrée dans un terminal, F11 reste aux programmes. `defaults_cover_spec_table` les vérifie.
+- **§5.14, palette ⌘J et `aria_active_descendant` (J4d T1)** : gpui et gpui-kit ne peuvent pas l'exprimer, car gpui ne
+  l'honore que sous un ancêtre focalisé, et le champ focalisé du `Command` du kit est voisin de la liste, pas son
+  ancêtre. Chaque ligne expose son nom (« libellé, détail ») et son état sélectionné ; l'annonce de la ligne
+  surlignée est une vérification à la main sous VoiceOver, listée dans le coffre (« Nyris - J4 vérifications
+  manuelles »).

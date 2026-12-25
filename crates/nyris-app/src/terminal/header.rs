@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseMoveEvent,
     ParentElement as _, Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _,
-    px,
 };
 use gpui_kit::component::input::{Copy, Escape, Input, InputEvent, InputState, Paste, SelectAll};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
@@ -24,6 +23,7 @@ use super::model::sanitize_title;
 use super::view::{TerminalEvent, TerminalView};
 use crate::commands::{TerminalCopy, TerminalPaste, TerminalSelectAll};
 
+/// Hauteur de l'en-tête à 100 % (peint au zoom de l'interface).
 pub const HEADER_HEIGHT: f32 = 22.;
 /// Durée du flash du bord (Orca, `FOCUSED_PANE_FLASH_MS`).
 pub const BELL_FLASH: Duration = Duration::from_millis(1500);
@@ -174,12 +174,15 @@ impl TerminalView {
         Some(self.rename.as_ref()?.input.read(cx).value().to_string())
     }
 
-    /// En-tête de 22 px : au moins deux panneaux (dans la colonne), ou renommage d'un seul panneau
-    /// (par-dessus). Un long titre finit par une ellipse, l'en-tête ne grandit pas.
+    /// En-tête de 22 px (au zoom de l'interface) : au moins deux panneaux (dans la colonne), ou
+    /// renommage d'un seul panneau (par-dessus). Un long titre finit par une ellipse, l'en-tête ne
+    /// grandit pas.
     pub(super) fn header(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         if !self.header_shown() {
             return None;
         }
+        let zoom = |px_: f32| nyris_ui::zoom::scaled(px_, cx);
+        let (height, field) = (zoom(HEADER_HEIGHT), zoom(HEADER_HEIGHT - 4.));
         let theme = cx.theme();
         let id = self.terminal_id.clone();
         let content = match &self.rename {
@@ -192,7 +195,7 @@ impl TerminalView {
                     .child(
                         Input::new(&rename.input)
                             .xsmall()
-                            .h(px(HEADER_HEIGHT - 4.))
+                            .h(field)
                             .aria_label("Titre du panneau"),
                     )
             }
@@ -213,7 +216,7 @@ impl TerminalView {
                 .when(!self.multi_pane, |h| {
                     h.absolute().top_0().left_0().right_0().occlude()
                 })
-                .h(px(HEADER_HEIGHT))
+                .h(height)
                 .flex_shrink_0()
                 .px_2()
                 .text_xs()

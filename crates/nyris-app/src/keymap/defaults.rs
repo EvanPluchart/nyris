@@ -7,16 +7,19 @@ use crate::commands::{
     FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, GoToTab1,
     GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1,
     GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7,
-    GoToWorkspace8, GoToWorkspace9, MoveTabLeft, MoveTabRight, NewTerminal, NewWorkspace, NextTab,
-    NextWorkspace, OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevWorkspace, Quit,
-    RenameTab, RenameWorkspace, SplitDown, SplitRight, TerminalCopy, TerminalFind,
-    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
-    ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar,
+    GoToWorkspace8, GoToWorkspace9, MinimizeWindow, MoveTabLeft, MoveTabRight, NewTerminal,
+    NewWorkspace, NextTab, NextWorkspace, OpenJumpPalette, OpenKeybindings, OpenPalette,
+    OpenSettings, PrevTab, PrevWorkspace, Quit, RenameTab, RenameWorkspace, SplitDown, SplitRight,
+    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
+    ToggleFullScreen, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
+use crate::jump::{NextFilter, PrevFilter, SelectNext as JumpNext, SelectPrev as JumpPrev};
 use crate::sidebar::nav::{
     CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, MoveDown, MoveUp, OpenMenu,
     SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleCollapse,
 };
+use crate::status_bar::OpenMenu as OpenStatusMenu;
 use crate::tab_bar::OpenMenu as OpenTabMenu;
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
@@ -59,6 +62,11 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             None,
         ),
         (pick("cmd-k", "ctrl-shift-k"), Box::new(OpenPalette), None),
+        (
+            pick("cmd-j", "ctrl-shift-j"),
+            Box::new(OpenJumpPalette),
+            None,
+        ),
         (pick("cmd-,", "ctrl-,"), Box::new(OpenSettings), None),
         (
             pick("cmd-shift-,", "ctrl-shift-,"),
@@ -136,11 +144,32 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             Box::new(TerminalFind),
             Some("Terminal"),
         ),
-        // Taille de police, partout ; ⌘= (Ctrl+=) affiché plutôt que ⌘+.
-        (pick("cmd-+", "ctrl-+"), Box::new(FontSizeIncrease), None),
-        (pick("cmd-=", "ctrl-="), Box::new(FontSizeIncrease), None),
-        (pick("cmd--", "ctrl--"), Box::new(FontSizeDecrease), None),
-        (pick("cmd-0", "ctrl-0"), Box::new(FontSizeReset), None),
+        // Zoom de l'interface partout, taille de police dans un terminal (spec J4 §5.10) ; ⌘= (Ctrl+=)
+        // affiché plutôt que ⌘+.
+        (pick("cmd-+", "ctrl-+"), Box::new(ZoomIn), None),
+        (pick("cmd-=", "ctrl-="), Box::new(ZoomIn), None),
+        (pick("cmd--", "ctrl--"), Box::new(ZoomOut), None),
+        (pick("cmd-0", "ctrl-0"), Box::new(ZoomReset), None),
+        (
+            pick("cmd-+", "ctrl-+"),
+            Box::new(FontSizeIncrease),
+            Some("Terminal"),
+        ),
+        (
+            pick("cmd-=", "ctrl-="),
+            Box::new(FontSizeIncrease),
+            Some("Terminal"),
+        ),
+        (
+            pick("cmd--", "ctrl--"),
+            Box::new(FontSizeDecrease),
+            Some("Terminal"),
+        ),
+        (
+            pick("cmd-0", "ctrl-0"),
+            Box::new(FontSizeReset),
+            Some("Terminal"),
+        ),
         // Terminal flottant, partout, terminal compris (Orca, `floatingTerminal.toggle`, Mod+Alt+A).
         (
             pick("cmd-alt-a", "ctrl-alt-a"),
@@ -199,6 +228,10 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         Os::MacOs => {
             bindings.push(("cmd-shift-w", Box::new(CloseWindow), None));
             bindings.push(("cmd-q", Box::new(Quit), None));
+            // Menu « Fenêtre » (C22) ; ailleurs, Ctrl-M est Entrée dans un terminal et F11 reste aux
+            // programmes.
+            bindings.push(("cmd-m", Box::new(MinimizeWindow), None));
+            bindings.push(("ctrl-cmd-f", Box::new(ToggleFullScreen), None));
         }
         Os::Linux => bindings.push(("ctrl-shift-q", Box::new(Quit), None)),
         Os::Windows => bindings.push(("alt-f4", Box::new(CloseWindow), None)),
@@ -217,6 +250,11 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         bindings.push(("cmd-r", Box::new(RenameTab), None));
         bindings.push(("backspace", Box::new(CloseTab), Some("TabBar")));
     }
+    // Palette de saut (J4d) : mêmes frappes partout, hors terminal (son champ a le focus).
+    bindings.push(("ctrl-n", Box::new(JumpNext), Some("JumpPalette")));
+    bindings.push(("ctrl-p", Box::new(JumpPrev), Some("JumpPalette")));
+    bindings.push(("tab", Box::new(NextFilter), Some("JumpPalette")));
+    bindings.push(("shift-tab", Box::new(PrevFilter), Some("JumpPalette")));
     // Barre d'onglets focalisée (spec J4 §5.10).
     bindings.push(("f2", Box::new(RenameTab), Some("TabBar")));
     bindings.push(("alt-left", Box::new(MoveTabLeft), Some("TabBar")));
@@ -224,6 +262,9 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
     bindings.push(("delete", Box::new(CloseTab), Some("TabBar")));
     bindings.push(("shift-f10", Box::new(OpenTabMenu), Some("TabBar")));
     bindings.push(("menu", Box::new(OpenTabMenu), Some("TabBar")));
+    // Barre d'état focalisée (F6) : son menu à cocher (J4d).
+    bindings.push(("shift-f10", Box::new(OpenStatusMenu), Some("StatusBar")));
+    bindings.push(("menu", Box::new(OpenStatusMenu), Some("StatusBar")));
     // Champ de renommage, menu de l'onglet et menu ▾ « Nouveau… » (`PopupMenu` du kit), posés dans
     // la barre : ses touches n'y vont pas (M3) ; celles de l'`Input`, plus profond, l'emportent.
     for context in ["TabRename", "TabMenu", "TabBar > PopupMenu"] {
@@ -390,8 +431,42 @@ mod tests {
             "nyris::CloseTab",
             None,
         ),
+        // J4d : palette de saut ⌘J ; dans la palette, Ctrl-N / Ctrl-P et Tab / Maj-Tab (filtre).
+        (
+            "cmd-j",
+            "ctrl-shift-j",
+            "ctrl-shift-j",
+            "nyris::OpenJumpPalette",
+            None,
+        ),
+        (
+            "ctrl-n",
+            "ctrl-n",
+            "ctrl-n",
+            "jump::SelectNext",
+            Some("JumpPalette"),
+        ),
+        (
+            "ctrl-p",
+            "ctrl-p",
+            "ctrl-p",
+            "jump::SelectPrev",
+            Some("JumpPalette"),
+        ),
+        ("tab", "tab", "tab", "jump::NextFilter", Some("JumpPalette")),
+        (
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "jump::PrevFilter",
+            Some("JumpPalette"),
+        ),
         ("cmd-shift-w", "", "alt-f4", "nyris::CloseWindow", None),
         ("cmd-q", "ctrl-shift-q", "", "nyris::Quit", None),
+        // J4d (C22) : menu « Fenêtre » de macOS ; ailleurs Ctrl-M est Entrée pour un terminal et F11
+        // reste aux programmes.
+        ("cmd-m", "", "", "nyris::MinimizeWindow", None),
+        ("ctrl-cmd-f", "", "", "nyris::ToggleFullScreen", None),
         // Onglets (J4 §5.10) : `cmd-}` / `cmd-{`, ⌘⇧] / ⌘⇧[ tels que macOS les livre (C15).
         ("cmd-}", "", "", "nyris::NextTab", None),
         ("cmd-{", "", "", "nyris::PrevTab", None),
@@ -451,6 +526,20 @@ mod tests {
             Some("TabBar"),
         ),
         ("menu", "menu", "menu", "tab_bar::OpenMenu", Some("TabBar")),
+        (
+            "shift-f10",
+            "shift-f10",
+            "shift-f10",
+            "status_bar::OpenMenu",
+            Some("StatusBar"),
+        ),
+        (
+            "menu",
+            "menu",
+            "menu",
+            "status_bar::OpenMenu",
+            Some("StatusBar"),
+        ),
         // Champ de renommage et menu de l'onglet, posés dans la barre : ses touches n'y vont pas (M3).
         (
             "delete",
@@ -693,10 +782,38 @@ mod tests {
             "nyris::TerminalFindPrevious",
             Some("TerminalSearch"),
         ),
-        ("cmd-=", "ctrl-=", "ctrl-=", "nyris::FontSizeIncrease", None),
-        ("cmd-+", "ctrl-+", "ctrl-+", "nyris::FontSizeIncrease", None),
-        ("cmd--", "ctrl--", "ctrl--", "nyris::FontSizeDecrease", None),
-        ("cmd-0", "ctrl-0", "ctrl-0", "nyris::FontSizeReset", None),
+        ("cmd-=", "ctrl-=", "ctrl-=", "nyris::ZoomIn", None),
+        ("cmd-+", "ctrl-+", "ctrl-+", "nyris::ZoomIn", None),
+        ("cmd--", "ctrl--", "ctrl--", "nyris::ZoomOut", None),
+        ("cmd-0", "ctrl-0", "ctrl-0", "nyris::ZoomReset", None),
+        (
+            "cmd-=",
+            "ctrl-=",
+            "ctrl-=",
+            "nyris::FontSizeIncrease",
+            Some("Terminal"),
+        ),
+        (
+            "cmd-+",
+            "ctrl-+",
+            "ctrl-+",
+            "nyris::FontSizeIncrease",
+            Some("Terminal"),
+        ),
+        (
+            "cmd--",
+            "ctrl--",
+            "ctrl--",
+            "nyris::FontSizeDecrease",
+            Some("Terminal"),
+        ),
+        (
+            "cmd-0",
+            "ctrl-0",
+            "ctrl-0",
+            "nyris::FontSizeReset",
+            Some("Terminal"),
+        ),
         (
             "cmd-alt-a",
             "ctrl-alt-a",
@@ -1022,6 +1139,22 @@ mod tests {
                 .collect();
             actual.sort();
             assert_eq!(actual, expected, "{os:?}");
+        }
+    }
+
+    /// ⌘= / ⌘- / ⌘0 : la police dans un terminal, le zoom de l'interface partout ailleurs.
+    #[test]
+    fn font_bindings_only_in_terminal() {
+        for os in ALL {
+            for (keys, action, context) in default_bindings(os) {
+                let name = action.name();
+                if name.starts_with("nyris::FontSize") {
+                    assert_eq!(context, Some("Terminal"), "{os:?} : {keys} → {name}");
+                }
+                if ["nyris::ZoomIn", "nyris::ZoomOut", "nyris::ZoomReset"].contains(&name) {
+                    assert_eq!(context, None, "{os:?} : {keys} → {name}");
+                }
+            }
         }
     }
 
