@@ -172,6 +172,9 @@ fn refusal_text(e: &ClientError) -> String {
         "transport_not_allowed" => {
             "Protocole refusé : https, http, ssh, git ou file seulement".into()
         }
+        "protocol_blocked" => {
+            "Transport refusé par Nyris (seuls https, http, ssh, git et file sont permis)".into()
+        }
         "invalid_parent" => "Parent impossible (boucle, ou espace d'un autre projet)".into(),
         "io" => format!("Erreur d'entrée-sortie : {message}"),
         "db" => format!("Base du démon indisponible : {message}"),
