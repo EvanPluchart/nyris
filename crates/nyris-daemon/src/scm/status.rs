@@ -313,9 +313,9 @@ fn bounded(mut out: Vec<u8>) -> String {
 
 /// Modèle de message (`commit.template`), fichier ordinaire de `TEXT_MAX` octets au plus. Emplacement non
 /// approuvé : seule une valeur de confiance (`system`, `global`, `command`) compte — la valeur locale
-/// pourrait désigner n'importe quel fichier lisible, que le client recevrait.
-async fn template(ws: &Path, queue: Queue, neutral: &Neutral) -> String {
-    let approved = *neutral == Neutral::default();
+/// pourrait désigner n'importe quel fichier lisible, que le client recevrait. Une valeur relative reste dans
+/// l'arbre, liens résolus.
+async fn template(ws: &Path, queue: Queue, neutral: &Neutral, approved: bool) -> String {
     let args = [
         "config",
         "-z",
@@ -334,8 +334,17 @@ async fn template(ws: &Path, queue: Queue, neutral: &Neutral) -> String {
     let Some((_, value)) = scoped.iter().rfind(|(s, _)| approved || trusted(s)) else {
         return String::new();
     };
-    let path = ws.join(value);
-    let read = tokio::task::spawn_blocking(move || read_small(&path, TEXT_MAX + 1)).await;
+    let (ws, value) = (ws.to_path_buf(), PathBuf::from(value));
+    let read = tokio::task::spawn_blocking(move || {
+        let path = if value.is_absolute() {
+            value
+        } else {
+            let (path, tree) = (ws.join(value).canonicalize().ok()?, ws.canonicalize().ok()?);
+            path.starts_with(&tree).then_some(path)?
+        };
+        read_small(&path, TEXT_MAX + 1)
+    })
+    .await;
     match read.ok().flatten() {
         Some(bytes) if bytes.len() <= TEXT_MAX => String::from_utf8_lossy(&bytes).into_owned(),
         _ => String::new(),
@@ -434,7 +443,7 @@ pub(crate) async fn read_status(
                 let out = read(ws, queue, GIT_TIMEOUT, &neutral, &args).await;
                 status.head_message = out.map(bounded).unwrap_or_default();
             }
-            status.template = template(ws, queue, &neutral).await;
+            status.template = template(ws, queue, &neutral, unapproved.is_empty()).await;
         }
     }
     Ok(status)
@@ -443,6 +452,38 @@ pub(crate) async fn read_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::projects::git::set_env;
+    use crate::projects::test_git::{isolated_env, repo, sh_git};
+
+    /// Dépôt approuvé à `commit.template` local relatif (`modele`) : une relecture de fond le rend (m3).
+    #[tokio::test]
+    async fn background_read_keeps_approved_template() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        std::fs::write(repo.join("modele"), "Titre\n").unwrap();
+        sh_git(&repo, &["config", "commit.template", "modele"]);
+        let s = read_status(&repo, true, &Neutral::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(s.template, "Titre\n");
+    }
+
+    /// `commit.template` relatif qui sort de l'arbre par un lien du dépôt : rien n'est lu (m2).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_template_never_leaves_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        std::fs::write(dir.path().join("secret"), "SECRET\n").unwrap();
+        std::os::unix::fs::symlink("../secret", repo.join(".gitmessage")).unwrap();
+        sh_git(&repo, &["config", "commit.template", ".gitmessage"]);
+        let s = read_status(&repo, false, &Neutral::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(s.template, "");
+    }
 
     fn entry(path: &str, x: &str, y: &str) -> v1::GitEntry {
         v1::GitEntry {

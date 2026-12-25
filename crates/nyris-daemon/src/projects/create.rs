@@ -483,6 +483,15 @@ async fn create_worktree(
             );
             let again = op.or_cancelled(again).await??;
             env = if refreshed == Some(Refresh::MergeStillRunning) {
+                // Une inclusion, ou une clé que Nyris ne sait pas neutraliser, peut changer avec l'arbre :
+                // refus, avant tout dossier.
+                if let Some(e) = again.classified.unknown() {
+                    let message = format!(
+                        "base still updating and repository sets {}: try again once it finishes",
+                        e.key
+                    );
+                    return Err(err("git_config_unknown", message));
+                }
                 // L'arbre change peut-être encore : neutralisé, approuvé ou non.
                 let mut n = scm::config::neutralize(&again.classified);
                 n.config.extend(scm::config::hooks_off(&again.classified));
@@ -2447,6 +2456,48 @@ pub(crate) mod tests {
         assert!(started.exists(), "avance jamais lancée");
         assert_eq!(result.warnings, ["base_refresh_failed"]);
         assert!(!marker.exists(), "création non neutralisée");
+    }
+
+    /// Même avance trop longue, dans un dépôt approuvé à inclusion (`include.path` vers un fichier suivi que
+    /// le `merge` peut encore réécrire) : l'inclusion ne se neutralise pas, la création est refusée
+    /// (`git_config_unknown`) avant tout dossier, et aucun crochet ne tourne.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn merge_still_running_refuses_unknown_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        std::fs::write(origin.join("inclus.cfg"), "[x]\n\ty = 1\n").unwrap();
+        sh_git(&origin, &["add", "-A"]);
+        sh_git(&origin, &["commit", "-q", "--no-verify", "-m", "inclus"]);
+        sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
+        let clone = dir.path().join("clone");
+        sh_git(&clone, &["config", "include.path", "../inclus.cfg"]);
+        let (started, release) = (dir.path().join("parti"), dir.path().join("libre"));
+        let slow = format!(
+            "if [ -e '{0}' ]; then exec cat; fi; touch '{0}'; while [ ! -e '{1}' ]; do sleep 0.1; done; exec cat",
+            started.display(),
+            release.display()
+        );
+        sh_git(&clone, &["config", "filter.lent.smudge", &slow]);
+        let marker = dir.path().join("pc");
+        let hook = clone.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(origin.join(".gitattributes"), "lent filter=lent\n").unwrap();
+        std::fs::write(origin.join("lent"), "x\n").unwrap();
+        sh_git(&origin, &["add", "-A"]);
+        sh_git(&origin, &["commit", "-q", "--no-verify", "-m", "lent"]);
+        let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
+        workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
+        approve(&ctx, &clone).await;
+        let made = made(&ctx, request("a")).await;
+        std::fs::write(&release, "").unwrap();
+        assert!(started.exists(), "avance jamais lancée");
+        assert_eq!(made.unwrap_err().code, "git_config_unknown");
+        assert!(!marker.exists(), "crochet lancé");
+        assert!(!dir.path().join("wt/clone/a").exists(), "dossier créé");
     }
 
     /// `includeIf "gitdir:**/worktrees/**"` : inactif au relevé (fait dans le checkout principal), actif dans
