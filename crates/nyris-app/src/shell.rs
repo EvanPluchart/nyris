@@ -1417,6 +1417,60 @@ pub(crate) mod tests {
         });
     }
 
+    /// Document v2 sur un vieux démon : la barre se montre quand même (lecture seule). Changer
+    /// d'onglet reste local ; créer, fermer, déplacer sont refusés et le document ne bouge pas.
+    #[gpui::test]
+    fn old_daemon_v2_shows_bar_read_only(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let doc = area.read_with(cx, |a, _| a.doc.clone());
+        let list: Vec<v1::TerminalInfo> = ["a", "b", "c"]
+            .iter()
+            .map(|id| v1::TerminalInfo {
+                terminal_id: (*id).into(),
+                pid: 1,
+                ..Default::default()
+            })
+            .collect();
+        doc.update(cx, |doc, cx| {
+            doc.set_format(crate::space_doc::Format::Bare);
+            doc.launched = true;
+            doc.apply(TWO_TABS, &list, false, cx);
+        });
+        frame(cx);
+        frame(cx);
+        assert_eq!(
+            doc.read_with(cx, |d, _| d.read_only()),
+            Some(crate::space_doc::ReadOnly::OldDaemon)
+        );
+        assert!(
+            area.read_with(cx, |a, cx| a.show_bar(cx)),
+            "onglets montrés"
+        );
+        assert!(cx.debug_bounds("tab-new").is_some());
+        let order = |cx: &mut VisualTestContext| {
+            doc.read_with(cx, |d, _| {
+                let d = d.doc.as_ref().unwrap();
+                (
+                    d.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+                    d.active.clone(),
+                )
+            })
+        };
+        let tabs = vec!["t-a".to_owned(), "t-b".to_owned()];
+        area.update_in(cx, |a, w, cx| a.activate("t-a".into(), w, cx));
+        frame(cx);
+        assert_eq!(order(cx), (tabs.clone(), Some("t-a".into())), "activé ici");
+        cx.dispatch_action(crate::commands::MoveTabRight);
+        cx.dispatch_action(crate::commands::CloseTab);
+        cx.dispatch_action(crate::commands::NewTerminal);
+        frame(cx);
+        assert_eq!(order(cx), (tabs, Some("t-a".into())), "rien changé");
+        cx.update(|window, cx| {
+            assert_eq!(window.notifications(cx).len(), 1, "toast lecture seule")
+        });
+    }
+
     /// Arbre AccessKit de la barre : une liste d'onglets, un onglet par onglet dont l'actif
     /// sélectionné et nommé avec son état, et la zone, panneau de l'onglet nommé par son titre.
     #[gpui::test]

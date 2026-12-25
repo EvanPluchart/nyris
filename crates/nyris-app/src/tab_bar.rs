@@ -68,6 +68,9 @@ pub(crate) struct BarState {
     pub(crate) scroll: ScrollHandle,
     /// Entrée et perte de focus du champ de renommage.
     pub(crate) rename_events: Option<Subscription>,
+    /// Titre affiché proposé dans le champ quand l'onglet n'en a pas de choisi : rendu tel quel,
+    /// rien n'est choisi.
+    pub(crate) unchanged: String,
 }
 
 impl BarState {
@@ -77,6 +80,7 @@ impl BarState {
             renaming: None,
             scroll: ScrollHandle::new(),
             rename_events: None,
+            unchanged: String::new(),
         }
     }
 }
@@ -384,7 +388,12 @@ pub(crate) fn render_bar(
         .position(|t| d.active.as_ref() == Some(&t.id))
         .unwrap_or(0);
     let titles: Vec<&str> = tabs.iter().map(|t| t.title.as_str()).collect();
-    let natural = natural_widths(&titles, window);
+    // Épingle et pastille non lu prennent aussi leur place.
+    let natural: Vec<f32> = natural_widths(&titles, window)
+        .into_iter()
+        .zip(&tabs)
+        .map(|(w, t)| w + if t.pinned { 16. } else { 0. } + if t.unread { 10. } else { 0. })
+        .collect();
     // Viewport de la dernière image ; aucune encore : largeurs naturelles, bornées.
     let available = f32::from(area.bar.scroll.bounds().size.width);
     let widths = tab_widths(&natural, if available > 0. { available } else { f32::MAX });

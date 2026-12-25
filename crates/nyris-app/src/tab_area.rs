@@ -328,13 +328,19 @@ impl TabArea {
         });
     }
 
-    /// Documents à onglets (v2) : la barre se montre dès qu'il y a un onglet. Jamais pour le flottant
-    /// ni en arbre nu (vieux démon), où les gestes d'onglet ne font rien.
+    /// Documents à onglets : la barre se montre dès qu'il y a un onglet, en v2 comme sur un vieux
+    /// démon qui garde un document v2 (lecture seule : les onglets ne sont jamais cachés). Jamais
+    /// pour le flottant ni pour un arbre nu, où les gestes d'onglet ne font rien.
     pub fn show_bar(&self, cx: &App) -> bool {
         let doc = self.doc.read(cx);
         doc.name != layout::FLOATING
-            && doc.format() == Format::V2
+            && Self::tabbed(doc)
             && doc.doc.as_ref().is_some_and(|d| !d.tabs.is_empty())
+    }
+
+    /// Document à onglets : v2, ou v2 gardé par un vieux démon (lecture seule).
+    fn tabbed(doc: &SpaceDoc) -> bool {
+        doc.format() == Format::V2 || doc.read_only() == Some(ReadOnly::OldDaemon)
     }
 
     /// Titre montré de l'onglet `tab` : choisi, sinon fourni à la création, sinon celui de son
@@ -385,8 +391,11 @@ impl TabArea {
     /// « + », ⌘T : un onglet neuf en fin de barre, actif et focalisé, dans le dossier du panneau
     /// actif. Arbre nu (flottant, vieux démon) : un terminal à droite, comme en J3.
     pub fn new_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.doc.read(cx).format() == Format::Bare {
+        if !Self::tabbed(self.doc.read(cx)) {
             return self.new_terminal(Axis::H, cx);
+        }
+        if self.doc.update(cx, |doc, cx| doc.refused(cx)) {
+            return;
         }
         if self.connection(cx).is_none() {
             offline_hint(cx);
@@ -540,8 +549,10 @@ impl TabArea {
         .detach();
     }
 
-    /// Champ de renommage de l'onglet `tab`, prérempli et tout sélectionné ; Entrée écrit le titre
-    /// (128 caractères au plus, vide : retiré), Échap ou un clic ailleurs annule.
+    /// Champ de renommage de l'onglet `tab`, prérempli et tout sélectionné ; Entrée ou un clic
+    /// ailleurs écrit le titre (128 caractères au plus), Échap annule. Vide, ou inchangé (titre
+    /// affiché proposé), le titre choisi est retiré : l'onglet suit son programme (comme un panneau,
+    /// `TerminalView::finish_rename`, Orca).
     pub fn rename_tab(&mut self, tab: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.doc.update(cx, |doc, cx| doc.refused(cx)) {
             return;
@@ -550,16 +561,17 @@ impl TabArea {
             offline_hint(cx);
             return;
         }
-        let Some(title) = self
+        let Some((title, chosen)) = self
             .doc
             .read(cx)
             .doc
             .as_ref()
             .and_then(|d| d.tab(&tab))
-            .map(|t| self.tab_title(t, cx))
+            .map(|t| (self.tab_title(t, cx), t.title.is_some()))
         else {
             return;
         };
+        self.bar.unchanged = if chosen { String::new() } else { title.clone() };
         self.bar.menu = None;
         let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
         input.update(cx, |i, cx| {
@@ -571,7 +583,8 @@ impl TabArea {
             window,
             |area, _, e: &InputEvent, window, cx| match e {
                 InputEvent::PressEnter { .. } => area.end_rename(true, window, cx),
-                InputEvent::Blur => area.end_rename(false, window, cx),
+                // Clic ailleurs : enregistré (Orca, comme un panneau).
+                InputEvent::Blur => area.end_rename(true, window, cx),
                 _ => {}
             },
         );
@@ -590,9 +603,11 @@ impl TabArea {
         let focused = input.focus_handle(cx).contains_focused(window, cx);
         if commit {
             let text = input.read(cx).value().to_string();
+            let unchanged = std::mem::take(&mut self.bar.unchanged);
             self.doc.update(cx, |doc, cx| {
                 doc.update(cx, |d| {
-                    let title = layout::clean_title(&text);
+                    let title = layout::clean_title(&text)
+                        .filter(|t| t.trim() != unchanged.trim() || unchanged.is_empty());
                     match d.tab(&tab) {
                         Some(t) if t.title != title => {
                             d.set_title(&tab, title.as_deref());
@@ -671,6 +686,8 @@ impl TabArea {
         self.move_tab_to(&tab, from.saturating_add_signed(delta), cx);
         // Les onglets de la barre sont focalisés par rang (gpui_base) : le focus resterait au rang
         // quitté, sur le voisin. ←/→ le fait suivre l'onglet déplacé.
+        // ponytail: lié aux touches ←/→ de `gpui_base::Tabs` et au focus par rang ; à remplacer
+        // par un focus direct si gpui-base expose les poignées de ses onglets.
         let moved = at(self, cx).is_some_and(|to| to != from);
         let focused = window
             .context_stack()
@@ -3601,7 +3618,8 @@ pub(crate) mod close_tests {
         FAKE.with(|f| *f.borrow_mut() = Some(Some(v1::ProbeState::Busy)));
         s.close();
         assert!(s.dialog());
-        crate::sidebar::new_workspace::tests::press(s.cx, "tab");
+        // Le focus part sur « Fermer quand même » ; « Annuler » est juste avant.
+        crate::sidebar::new_workspace::tests::press(s.cx, "shift-tab");
         crate::sidebar::new_workspace::tests::press(s.cx, "enter");
         assert!(!s.dialog(), "annulé");
         assert_eq!(s.panes(), ["a", "b"]);
@@ -4565,7 +4583,6 @@ mod pane_tests {
 #[cfg(all(test, unix))]
 mod bar_tests {
     use gpui::{KeyBinding, Modifiers, MouseButton, TestAppContext};
-    use gpui_kit::component::WindowExt as _;
 
     use super::harness::{Harness, frame, init, open, wait};
     use super::*;
@@ -4735,11 +4752,21 @@ mod bar_tests {
             text.contains("« build »") && text.contains("« serveur »"),
             "{text}"
         );
-        h.cx.update(|window, cx| window.close_dialog(cx));
+        assert!(h.cx.debug_bounds("close-running-dont-ask").is_some());
+        h.cx.simulate_keystrokes("escape");
         frame(h.cx);
         assert!(!h.dialog());
-        assert_eq!(tabs(&mut h).len(), 2, "annulé : rien fermé");
+        assert_eq!(tabs(&mut h).len(), 2, "Échap : rien fermé");
         assert_eq!(version(&mut h), before);
+        // Entrée confirme : l'onglet part, une écriture.
+        h.cx.dispatch_action(CloseTab);
+        frame(h.cx);
+        assert!(h.dialog());
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "fermé, écrit", |h| {
+            tabs(h).len() == 1 && h.settled()
+        });
+        assert_eq!(version(&mut h), before + 1);
     }
 
     /// Onglet épinglé, au repos : « Fermer l'onglet épinglé ? » ; confirmé, fermé.
@@ -4760,11 +4787,64 @@ mod bar_tests {
             ASKED.with(|a| a.borrow().clone()).as_deref(),
             Some("Fermer l'onglet épinglé ?")
         );
-        // Sans case « Ne plus demander », le focus du dialogue est sur « Annuler » : Entrée annulerait.
-        click(&mut h, "close-running-confirm");
+        assert!(
+            h.cx.debug_bounds("close-running-dont-ask").is_none(),
+            "rien qui tourne : pas de case"
+        );
+        // Échap annule, Entrée confirme, sans la case aussi.
+        h.cx.simulate_keystrokes("escape");
+        frame(h.cx);
+        assert!(!h.dialog());
+        assert_eq!(tabs(&mut h).len(), 2, "Échap : rien fermé");
+        h.cx.dispatch_action(CloseTab);
+        frame(h.cx);
+        assert!(h.dialog());
+        h.cx.simulate_keystrokes("enter");
         wait(&mut h, "fermé, écrit", |h| {
             tabs(h) == [second.clone()] && h.settled()
         });
+    }
+
+    /// ⌘T (`NewTerminal`) en v2 : un onglet neuf, pas une scission.
+    #[gpui::test]
+    fn new_terminal_opens_tab(cx: &mut TestAppContext) {
+        let Some(mut h) = with_tabs(cx, 1) else {
+            return;
+        };
+        h.cx.dispatch_action(crate::commands::NewTerminal);
+        wait(&mut h, "deux onglets écrits", |h| {
+            tabs(h).len() == 2 && h.settled()
+        });
+        assert_eq!(h.panes().len(), 1, "un panneau dans le nouvel onglet");
+    }
+
+    /// Renommer sans rien changer (titre proposé rendu tel quel) ne choisit aucun titre : l'onglet
+    /// suit toujours son programme. Effacé, de même.
+    #[gpui::test]
+    fn unchanged_rename_keeps_auto_title(cx: &mut TestAppContext) {
+        let Some(mut h) = with_tabs(cx, 1) else {
+            return;
+        };
+        let tab = tabs(&mut h)[0].clone();
+        let title = |h: &mut Harness| {
+            h.doc().read_with(h.cx, |doc, _| {
+                doc.doc.as_ref().unwrap().tab(&tab).unwrap().title.clone()
+            })
+        };
+        let before = version(&mut h);
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.rename_tab(tab.clone(), w, cx));
+        frame(h.cx);
+        h.cx.simulate_keystrokes("enter");
+        frame(h.cx);
+        assert_eq!(title(&mut h), None, "inchangé : aucun titre");
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.rename_tab(tab.clone(), w, cx));
+        frame(h.cx);
+        h.cx.simulate_keystrokes("backspace enter");
+        frame(h.cx);
+        assert_eq!(title(&mut h), None, "vide : aucun titre");
+        assert_eq!(version(&mut h), before, "rien écrit");
     }
 
     /// « Fermer les autres » épargne les épinglés ; une écriture.
@@ -4840,6 +4920,15 @@ mod bar_tests {
         wait(&mut h, "réordonné, écrit", |h| {
             tabs(h) == [ids[0].clone(), ids[2].clone(), ids[1].clone()] && h.settled()
         });
+        // Une activation retenue se verrait après son délai.
+        h.cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
+        frame(h.cx);
+        assert_eq!(
+            active_tab(&mut h),
+            Some(ids[0].clone()),
+            "glisser n'active pas"
+        );
         assert_eq!(version(&mut h), before + 1, "une écriture");
     }
 

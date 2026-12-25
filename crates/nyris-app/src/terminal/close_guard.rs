@@ -107,8 +107,10 @@ pub(crate) fn confirm(
     );
 }
 
-/// [`confirm`] avec son texte (`description`) ; `dont_ask` : la case « Ne plus demander » (sans
-/// programme en cours, rien qu'elle puisse taire : absente).
+/// [`confirm`] avec son texte (`description`) ; `dont_ask_box` : un programme tourne, la case « Ne
+/// plus demander » et le bouton « Fermer quand même » (sinon : pas de case, « Fermer »). Le focus
+/// part sur ce bouton : Entrée confirme, Échap annule, quelle que soit la case (on a demandé à
+/// fermer ; le dialogue garde d'un clic égaré).
 pub(crate) fn confirm_with(
     heading: String,
     description: String,
@@ -135,7 +137,18 @@ pub(crate) fn confirm_with(
         })
     };
     let cancel = cx.focus_handle();
-    window.open_alert_dialog(cx, move |alert, _, _| {
+    let confirm = cx.focus_handle();
+    let initial = std::cell::Cell::new(true);
+    let label = if dont_ask_box {
+        "Fermer quand même"
+    } else {
+        "Fermer"
+    };
+    window.open_alert_dialog(cx, move |alert, window, cx| {
+        // Focus posé à l'ouverture : gpui-kit le garde au lieu de prendre le premier contrôle.
+        if initial.replace(false) {
+            window.focus(&confirm, cx);
+        }
         let (button, enter) = (close.clone(), close.clone());
         alert
             .title(heading.clone())
@@ -153,8 +166,9 @@ pub(crate) fn confirm_with(
                     )
                     .child(
                         Button::new("close-running-confirm")
-                            .label("Fermer quand même")
+                            .label(label)
                             .danger()
+                            .track_focus(&confirm)
                             .debug_selector(|| "close-running-confirm".into())
                             .on_click(move |_, window, cx| button(window, cx)),
                     ),

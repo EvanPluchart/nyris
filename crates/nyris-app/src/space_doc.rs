@@ -251,12 +251,12 @@ impl SpaceDoc {
         self
     }
 
-    #[cfg(test)]
+    /// Lecture seule, et pourquoi.
     pub(crate) fn read_only(&self) -> Option<ReadOnly> {
         self.read_only
     }
 
-    /// Forme écrite : la barre d'onglets ne se montre qu'en v2.
+    /// Forme écrite (v2, ou arbre nu : flottant, vieux démon).
     pub(crate) fn format(&self) -> Format {
         self.format
     }
@@ -773,6 +773,9 @@ impl SpaceDoc {
     /// Onglet `tab` déplacé à la place `to`, dans sa partition (épinglés ou non) ; écrit s'il a bougé.
     /// Lecture seule : déplacé ici seulement, sans toast, comme ⌘] / ⌘[.
     pub(crate) fn move_tab(&mut self, tab: &str, to: usize, cx: &mut Context<Self>) {
+        if self.refused(cx) {
+            return;
+        }
         let Some(doc) = &mut self.doc else {
             return;
         };
@@ -1794,7 +1797,7 @@ mod doc_tests {
         assert_eq!(doc.active.as_deref(), Some("t-a"));
     }
 
-    /// Lecture seule : fermer et épingler refusés (annoncés) ; activer et déplacer, ici seulement,
+    /// Lecture seule : fermer, épingler et déplacer refusés (annoncés) ; activer, ici seulement,
     /// sans annonce ; rien n'est jamais écrit.
     #[gpui::test]
     fn read_only_tab_gestures_write_nothing(cx: &mut TestAppContext) {
@@ -1811,11 +1814,11 @@ mod doc_tests {
         cx.executor().advance_clock(ACTIVE_SAVE_DELAY * 2);
         cx.run_until_parked();
         assert!(t.sent().is_empty(), "rien d'écrit");
-        assert_eq!(*t.read_only.borrow(), [ReadOnly::OldDaemon; 3]);
+        assert_eq!(*t.read_only.borrow(), [ReadOnly::OldDaemon; 4]);
         t.doc.read_with(cx, |doc, _| {
             let d = doc.doc.as_ref().unwrap();
             let ids: Vec<&str> = d.tabs.iter().map(|t| t.id.as_str()).collect();
-            assert_eq!(ids, ["t-d", "t-a", "t-b"], "déplacé ici");
+            assert_eq!(ids, ["t-a", "t-b", "t-d"], "pas déplacé");
             assert_eq!(d.active.as_deref(), Some("t-a"), "activé ici");
             assert!(!d.tab("t-a").unwrap().pinned);
         });
