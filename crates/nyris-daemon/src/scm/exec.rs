@@ -132,13 +132,15 @@ impl GitCmd {
         // Sous test, `command` et `lookup` lisent l'environnement de ce fil (runtime à un fil).
         let background = self.queue == Queue::Background;
         let env = match self.kind {
-            Kind::Net => net_env(&self.cwd, &self.env, background).await,
+            Kind::Net => net_env(&self.cwd, &self.env, background).await?,
             // Sans relevé : `BatchMode` posé cache aussi tout `core.sshCommand` (un clone partiel).
             _ => base_env(|var| lookup(&self.env, var), false, background),
         };
         let mut cmd = git::command(&self.cwd, &args, &operands, mode);
         cmd.envs(env);
         cmd.envs(self.env);
+        // Tout genre : une lecture d'un clone partiel peut récupérer un objet manquant chez son distant.
+        cmd.env("GIT_ALLOW_PROTOCOL", TRANSPORTS);
         let permit = super::admission()
             .admit(self.queue, self.kind == Kind::Net)
             .await?;
@@ -160,43 +162,82 @@ impl GitCmd {
 }
 
 /// Environnement de tout git réseau (`GitCmd` en `Net`, `git::git` en `Mode::Net`) : `base_env`, transports
-/// limités à `TRANSPORTS` (le `protocol.<x>.allow` d'une configuration n'y change rien), et `ssh` choisi hors
-/// de la configuration locale (`ssh_command`). Le relevé de la configuration (tâche 3) ajoutera ici ses
-/// neutralisations.
+/// limités à `TRANSPORTS` (le `protocol.<x>.allow` d'une configuration n'y change rien), et `GIT_SSH_COMMAND`
+/// toujours posé (`ssh_command`). Relevé impossible : refus, jamais une valeur par défaut. Reste à
+/// neutraliser (tâche 3) : `credential.helper`, crochets, `uploadpack`/`receivepack` et `gitProxy` locaux.
 pub(crate) async fn net_env(
     cwd: &Path,
     extra: &[(String, String)],
     background: bool,
-) -> Vec<(String, String)> {
-    let scoped = ssh_scopes(cwd).await;
+) -> Result<Vec<(String, String)>, v1::Error> {
+    let scoped = ssh_scopes(cwd).await?;
     let ssh = ssh_command(&scoped, |var| lookup(extra, var));
     // `ssh_command` a décidé de `GIT_SSH_COMMAND` : `base_env` n'y touche plus.
     let mut env = base_env(|var| lookup(extra, var), true, background);
     env.extend(ssh.map(|value| ("GIT_SSH_COMMAND".to_owned(), value)));
     env.push(("GIT_ALLOW_PROTOCOL".to_owned(), TRANSPORTS.to_owned()));
-    env
+    Ok(env)
 }
 
-/// Valeurs de `core.sshCommand` pour `cwd`, avec leur portée (`system`, `global`, `local`, `worktree`,
-/// `command`), dans l'ordre de git : la dernière l'emporte.
-async fn ssh_scopes(cwd: &Path) -> Vec<(String, String)> {
-    let args = ["config", "--show-scope", "--get-all", "core.sshCommand"];
+/// Valeurs de `core.sshCommand` pour `cwd`, avec leur portée, dans l'ordre de git (la dernière l'emporte).
+/// Code 1 sans sortie : aucune. Tout autre échec, ou une sortie mal formée : refus.
+async fn ssh_scopes(cwd: &Path) -> Result<Vec<(String, String)>, v1::Error> {
+    let args = [
+        "config",
+        "-z",
+        "--show-scope",
+        "--get-all",
+        "core.sshCommand",
+    ];
     // `git::run` et non `git::git` : `git::git` en `Net` appelle `net_env`.
     let cmd = git::command(cwd, &args, &[], Mode::Read);
-    let Ok(out) = git::run(cmd, GIT_TIMEOUT, None).await else {
-        return Vec::new();
+    let refused = |why: String| {
+        err(
+            "git_failed",
+            format!("Relevé de core.sshCommand impossible : {why}"),
+        )
     };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .map(|(scope, value)| (scope.to_owned(), value.to_owned()))
+    let out = git::run(cmd, GIT_TIMEOUT, None)
+        .await
+        .map_err(|e| refused(e.message))?;
+    match out.status.code() {
+        Some(0) => parse_scopes(&out.stdout).ok_or_else(|| refused("sortie illisible".into())),
+        Some(1) if out.stdout.is_empty() => Ok(Vec::new()),
+        _ => Err(refused(redact(&String::from_utf8_lossy(&out.stderr), None))),
+    }
+}
+
+/// `scope\0valeur\0`… de `git config -z --show-scope` ; `None` si la sortie n'a pas cette forme exacte. Une
+/// valeur peut contenir `\n` ou une tabulation : seul NUL sépare.
+fn parse_scopes(z: &[u8]) -> Option<Vec<(String, String)>> {
+    let body = z.strip_suffix(b"\0")?;
+    let fields: Vec<&[u8]> = body.split(|&b| b == 0).collect();
+    if !fields.len().is_multiple_of(2) {
+        return None;
+    }
+    fields
+        .chunks(2)
+        .map(|pair| {
+            let scope = std::str::from_utf8(pair[0]).ok()?;
+            matches!(
+                scope,
+                "system" | "global" | "local" | "worktree" | "command"
+            )
+            .then_some(())?;
+            Some((
+                scope.to_owned(),
+                String::from_utf8_lossy(pair[1]).into_owned(),
+            ))
+        })
         .collect()
 }
 
-/// `GIT_SSH_COMMAND` à poser (`None` : rien), pour qu'un `core.sshCommand` de portée `local` ou `worktree`
-/// (un dépôt non approuvé) ne soit jamais lancé ; git lit `GIT_SSH_COMMAND`, puis `core.sshCommand`, puis
-/// `GIT_SSH`. Valeur locale présente : la valeur système ou globale, sinon `GIT_SSH`, sinon `SSH_COMMAND`.
-/// Sans elle : la configuration de l'utilisateur, sinon `SSH_COMMAND`.
+/// `GIT_SSH_COMMAND` à poser, toujours (`None` : déjà dans l'environnement, qui passe avant toute
+/// configuration). Git lit `GIT_SSH_COMMAND`, puis `core.sshCommand` (local et sous-modules compris), puis
+/// `GIT_SSH` : sans lui, une valeur locale jamais relevée (celle d'un sous-module) l'emporterait. Dans l'ordre :
+/// la dernière valeur système, globale ou de ligne de commande, puis `GIT_SSH` cité (un `GIT_SSH_VARIANT`
+/// hérité reste posé, et git déduit sinon la variante du nom du programme, comme pour `GIT_SSH`), puis
+/// `SSH_COMMAND`.
 pub(crate) fn ssh_command(
     scoped: &[(String, String)],
     lookup: impl Fn(&str) -> Option<String>,
@@ -209,16 +250,12 @@ pub(crate) fn ssh_command(
         .iter()
         .rfind(|(scope, _)| matches!(scope.as_str(), "system" | "global" | "command"))
         .map(|(_, value)| value.clone());
-    let local = scoped
-        .iter()
-        .any(|(scope, _)| !matches!(scope.as_str(), "system" | "global" | "command"));
-    let ssh = set("GIT_SSH").map(|program| format!("'{}'", program.replace('\'', "'\\''")));
-    match (local, trusted, ssh) {
-        (true, Some(trusted), _) => Some(trusted),
-        (true, None, Some(ssh)) => Some(ssh),
-        (true, None, None) | (false, None, None) => Some(SSH_COMMAND.to_owned()),
-        (false, ..) => None,
-    }
+    let ssh = || set("GIT_SSH").map(|program| format!("'{}'", program.replace('\'', "'\\''")));
+    Some(
+        trusted
+            .or_else(ssh)
+            .unwrap_or_else(|| SSH_COMMAND.to_owned()),
+    )
 }
 
 /// Valeur de `var` pour `base_env` : celle de `extra` (posée par l'appelant), puis sous test celle de
@@ -240,7 +277,7 @@ mod tests {
 
     use super::*;
     use crate::projects::git::set_env;
-    use crate::projects::test_git::{isolated_env, repo};
+    use crate::projects::test_git::{isolated_env, repo, sh_git};
 
     #[test]
     fn env_from_orca() {
@@ -288,6 +325,22 @@ mod tests {
     }
 
     #[test]
+    fn scopes_parse_strictly() {
+        let ok = parse_scopes(b"global\0op ssh\0local\0x\nglobal\tevil\0").unwrap();
+        assert_eq!(ok[1], ("local".into(), "x\nglobal\tevil".into()));
+        assert_eq!(ok.len(), 2);
+        assert_eq!(parse_scopes(b"").map(|v| v.len()), None, "sans NUL final");
+        for bad in [
+            &b"global\0x"[..],
+            b"global\0",
+            b"autre\0x\0",
+            b"global\tx\n\0",
+        ] {
+            assert!(parse_scopes(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn ssh_command_ignores_local_scope() {
         let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
             list.iter()
@@ -297,7 +350,11 @@ mod tests {
         let none = |_: &str| None;
         let ours = Some(SSH_COMMAND.to_owned());
         assert_eq!(ssh_command(&[], none), ours);
-        assert_eq!(ssh_command(&pairs(&[("global", "op ssh")]), none), None);
+        // Toujours posée : un sous-module n'a jamais le dernier mot.
+        assert_eq!(
+            ssh_command(&pairs(&[("global", "op ssh")]), none).as_deref(),
+            Some("op ssh")
+        );
         // Locale : jamais elle.
         assert_eq!(ssh_command(&pairs(&[("local", "evil")]), none), ours);
         let both = pairs(&[("global", "op ssh"), ("local", "evil")]);
@@ -308,10 +365,106 @@ mod tests {
             ssh_command(&worktree, plink).as_deref(),
             Some("'/bin/plink'")
         );
-        assert_eq!(ssh_command(&[], plink), None);
+        assert_eq!(ssh_command(&[], plink).as_deref(), Some("'/bin/plink'"));
         // `GIT_SSH_COMMAND` de l'environnement passe avant toute configuration.
         let env = |v: &str| (v == "GIT_SSH_COMMAND").then(|| "ssh -i k".to_owned());
         assert_eq!(ssh_command(&pairs(&[("local", "evil")]), env), None);
+    }
+
+    /// `GitCmd` en `Net` : `ls-remote` sur un hôte qui n'existe pas, dans `cwd`.
+    async fn ls_remote(cwd: &Path) -> Result<Output, v1::Error> {
+        let args = ["ls-remote", "ssh://faux.invalid/x"];
+        GitCmd::new(cwd, Queue::Interactive, Kind::Net, &args)
+            .run(None, |_| {})
+            .await
+    }
+
+    /// Une valeur locale qui imite une ligne de portée globale (`\nglobal\t…`) n'est jamais prise pour elle.
+    #[tokio::test]
+    async fn forged_scope_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let marker = dir.path().join("lance");
+        let forged = format!("x\nglobal\ttouch '{}'; false", marker.display());
+        sh_git(&repo, &["config", "core.sshCommand", &forged]);
+        let _ = ls_remote(&repo).await;
+        assert!(!marker.exists(), "portée forgée prise pour globale");
+    }
+
+    /// Sous-module à `core.sshCommand` local, le parent n'en a pas : rien de local ne tourne, que
+    /// l'utilisateur ait une valeur globale ou `GIT_SSH`.
+    #[tokio::test]
+    async fn submodule_local_ssh_never_runs() {
+        for global in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = repo(dir.path());
+            let mut env = isolated_env(dir.path());
+            if global {
+                let config = dir.path().join("gitconfig");
+                let mut text = std::fs::read_to_string(&config).unwrap();
+                text.push_str("[core]\n\tsshCommand = false\n");
+                std::fs::write(&config, text).unwrap();
+            } else {
+                env.push(("GIT_SSH".into(), "/usr/bin/false".into()));
+            }
+            set_env(env);
+            let outer = dir.path().join("outer");
+            std::fs::create_dir(&outer).unwrap();
+            sh_git(&outer, &["init", "-q", "-b", "main"]);
+            let src = source.to_string_lossy().into_owned();
+            let add = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+            sh_git(&outer, &[&add[..], &[src.as_str(), "sub"]].concat());
+            sh_git(&outer, &["remote", "add", "origin", &src]);
+            sh_git(&outer, &["config", "fetch.recurseSubmodules", "yes"]);
+            let sub = outer.join("sub");
+            let marker = dir.path().join("lance");
+            let command = format!("touch '{}'; false", marker.display());
+            sh_git(&sub, &["config", "core.sshCommand", &command]);
+            sh_git(
+                &sub,
+                &["config", "remote.origin.url", "ssh://faux.invalid/x"],
+            );
+            let fetch = GitCmd::new(&outer, Queue::Interactive, Kind::Net, &["fetch", "origin"]);
+            let _ = fetch.run(None, |_| {}).await;
+            assert!(
+                !marker.exists(),
+                "sshCommand du sous-module lancé (global : {global})"
+            );
+        }
+    }
+
+    /// Relevé de `core.sshCommand` impossible (configuration illisible) : l'opération est refusée.
+    #[tokio::test]
+    async fn ssh_probe_failure_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let config = repo.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[core\n");
+        std::fs::write(&config, text).unwrap();
+        let e = ls_remote(&repo).await.unwrap_err();
+        assert!(e.message.contains("core.sshCommand"), "{}", e.message);
+    }
+
+    /// Tout genre de git (une récupération paresseuse d'un clone partiel) : `ext::` refusé, même permis
+    /// par la configuration locale.
+    #[tokio::test]
+    async fn every_kind_limits_protocols() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let marker = dir.path().join("lance");
+        sh_git(&repo, &["config", "protocol.ext.allow", "always"]);
+        let url = format!("ext::touch {}", marker.display());
+        sh_git(&repo, &["remote", "add", "loin", &url]);
+        for kind in [Kind::Read(GIT_TIMEOUT), Kind::Write, Kind::Long, Kind::Net] {
+            let cmd = GitCmd::new(&repo, Queue::Interactive, kind, &["ls-remote", "loin"]);
+            let e = cmd.run(None, |_| {}).await.unwrap_err();
+            assert_eq!(e.code, "protocol_blocked", "{kind:?} : {}", e.message);
+            assert!(!marker.exists(), "{kind:?} : ext:: lancé");
+        }
     }
 
     /// Git qui répète un jeton sur stderr : ni `on_line`, ni l'erreur ne le portent.

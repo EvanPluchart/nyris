@@ -298,6 +298,8 @@ pub(crate) async fn fetch_base(root: &Path, base: &Base) -> Result<(), String> {
     // Nom complet : une étiquette du distant porte peut-être le même nom.
     let branch = format!("refs/heads/{branch}");
     let operands = [OsStr::new(remote), OsStr::new(&branch)];
+    // ponytail: `credential.helper`, crochets (`reference-transaction`), `uploadpack` et `gitProxy` locaux
+    // tournent encore ici, comme en J3 : la tâche 3 les neutralise selon l'approbation de l'emplacement.
     git::git(root, &["fetch", "--quiet"], &operands, Mode::Net)
         .await
         .map(drop)

@@ -92,7 +92,7 @@ async fn exec(
         Mode::Net => {
             // Le même environnement que `GitCmd` en `Net` : transports limités, `ssh` hors de la configuration
             // locale, git qui sort seul d'un distant muet.
-            cmd.envs(crate::scm::exec::net_env(cwd, &[], false).await);
+            cmd.envs(crate::scm::exec::net_env(cwd, &[], false).await?);
             let permit = crate::scm::admission()
                 .admit(Queue::Interactive, true)
                 .await?;
@@ -494,10 +494,25 @@ static NET_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// écrit dans un fichier qu'il garde ouvert (sous Windows, l'effacement échoue alors, et attend le suivant).
 pub(crate) fn init_net_dir(data_dir: &Path) {
     let dir = data_dir.join("git").join("net");
-    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let _ = std::fs::remove_file(entry.path());
-    }
+    clear_net_logs(&dir);
     *NET_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+}
+
+/// Sorties laissées dans `dir` par un démon précédent : vidées par une poignée d'écriture, jamais effacées. Un
+/// git qui y écrit encore garde un fichier visible ; effacé, il remplirait sans fin un fichier invisible.
+// ponytail: borné une fois par démarrage, et un fichier vide reste par git réseau qui a survécu à un arrêt ;
+// suivre ces fichiers (PID dans le nom) jusqu'à la fin de leur git si ça se voit.
+fn clear_net_logs(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let emptied = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_len(0));
+        if let Err(e) = emptied {
+            tracing::warn!(path = %path.display(), error = %e, "sortie git réseau d'avant non vidée");
+        }
+    }
 }
 
 fn net_dir() -> PathBuf {
@@ -1293,6 +1308,21 @@ mod tests {
         ] {
             assert!(env.contains(var), "{var} absent");
         }
+    }
+
+    /// Au démarrage, une sortie restée d'un démon précédent est vidée, jamais effacée : un git qui y écrit
+    /// encore garde un fichier visible, borné une fois de plus.
+    #[test]
+    fn leftover_logs_truncated_not_unlinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reste.log");
+        let (mut git, _) = open_log(&path).unwrap();
+        let big = vec![b'x'; usize::try_from(NET_LOG_MAX).unwrap() + 1];
+        std::io::Write::write_all(&mut git, &big).unwrap();
+        clear_net_logs(dir.path());
+        assert_eq!(std::fs::metadata(&path).expect("effacé").len(), 0);
+        std::io::Write::write_all(&mut git, b"suite").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"suite", "même fichier");
     }
 
     /// Une sortie énorme ne passe jamais en entier par la mémoire du démon.
