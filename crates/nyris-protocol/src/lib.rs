@@ -59,6 +59,9 @@ pub const CAP_LAYOUT_TABS: &str = "layout.tabs.v1";
 /// Capacité du démon (`HelloAck`) : `SetupRun.trust_only` retient la confiance sans lancer le setup.
 pub const CAP_SETUP_TRUST_ONLY: &str = "project.setup_trust_only.v1";
 
+/// Capacité du démon (`HelloAck`) : contrôle de source (`GitWatch`, `GitStatusGet`…, `GitChanged`).
+pub const CAP_GIT: &str = "git.v1";
+
 /// Taille maximale d'une trame (corps protobuf, préfixe exclu), en octets.
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 

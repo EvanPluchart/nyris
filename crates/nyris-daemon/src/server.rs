@@ -670,7 +670,7 @@ async fn handle(
     permit.send(response(request.id, result));
 }
 
-/// Requête qui écrit la base ou le disque (projets, groupes, espaces, import d'Orca).
+/// Requête qui écrit la base ou le disque (projets, groupes, espaces, import d'Orca, git).
 fn mutates(method: Option<&Method>) -> bool {
     matches!(
         method,
@@ -693,6 +693,12 @@ fn mutates(method: Option<&Method>) -> bool {
                 | Method::HookTrust(_)
                 | Method::SetupRun(_)
                 | Method::RankUpdate(_)
+                | Method::GitStage(_)
+                | Method::GitDiscard(_)
+                | Method::GitCommit(_)
+                | Method::GitRemoteOp(_)
+                | Method::GitRefOp(_)
+                | Method::GitUndo(_)
         )
     )
 }
@@ -880,6 +886,20 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ScanFolder(r)) => scan::scan_folder(&state.op_ctx(), r)
             .await
             .map_or_else(Error, response::Result::FolderScan),
+        // `git.v1` : contrat posé, servi tâche par tâche.
+        Some(
+            Method::GitWatch(_)
+            | Method::GitStatusGet(_)
+            | Method::GitStage(_)
+            | Method::GitDiscard(_)
+            | Method::GitCommit(_)
+            | Method::GitRemoteOp(_)
+            | Method::GitRefOp(_)
+            | Method::GitUndo(_),
+        ) => response::Result::Error(v1::Error {
+            code: "unsupported".into(),
+            message: "not implemented yet".into(),
+        }),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1406,6 +1426,30 @@ mod tests {
         assert_eq!(rows[0].group_rank, None);
     }
 
+    /// Méthodes 47–54 de `git.v1` : routées, chacune `unsupported` tant que sa tâche ne la sert pas ;
+    /// celles qui écrivent passent par la barrière d'écriture, `GitWatch` et `GitStatusGet` non.
+    #[tokio::test]
+    async fn git_requests_routed_but_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let methods = [
+            (Method::GitWatch(Default::default()), false),
+            (Method::GitStatusGet(Default::default()), false),
+            (Method::GitStage(Default::default()), true),
+            (Method::GitDiscard(Default::default()), true),
+            (Method::GitCommit(Default::default()), true),
+            (Method::GitRemoteOp(Default::default()), true),
+            (Method::GitRefOp(Default::default()), true),
+            (Method::GitUndo(Default::default()), true),
+        ];
+        for (method, writes) in methods {
+            assert_eq!(mutates(Some(&method)), writes, "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            assert_eq!(error_code(reply(rx.recv().await.unwrap())), "unsupported");
+        }
+    }
+
     /// `ScanFolder` de `root`, en groupe.
     fn scan_method(root: &Path) -> Method {
         Method::ScanFolder(v1::ScanFolder {
@@ -1899,6 +1943,22 @@ mod tests {
             ack.capabilities
                 .iter()
                 .any(|c| c == nyris_protocol::CAP_LAYOUT_TABS),
+            "{:?}",
+            ack.capabilities
+        );
+    }
+
+    /// `git.v1` n'est annoncé qu'une fois le statut servi (tâche 4) : un client ne l'attend pas avant.
+    #[tokio::test]
+    async fn capabilities_unchanged_before_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (_client, ack, _phase) = accepted(&state, &[]).await;
+        assert_eq!(ack.capabilities.len(), 9, "{:?}", ack.capabilities);
+        assert!(
+            !ack.capabilities
+                .iter()
+                .any(|c| c == nyris_protocol::CAP_GIT),
             "{:?}",
             ack.capabilities
         );

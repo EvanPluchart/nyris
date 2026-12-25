@@ -1,0 +1,197 @@
+syntax = "proto3";
+package nyris.v1;
+
+// Contrôle de source d'un espace (capacité `git.v1`) : statut, indexation, validation, opérations
+// distantes et de références, annulation. Fichier feuille, sans import : `daemon.proto` et
+// `project.proto` l'importent tous deux. Chaînes vides : absent.
+// Codes d'erreur : `transport_not_allowed` (URL refusée par Nyris avant git) et `protocol_blocked`
+// (transport refusé par git, `GIT_ALLOW_PROTOCOL`) sont deux couches distinctes ; un espace de genre
+// dossier rend `not_a_git_repository` ; `unsupported` : pas encore servi par ce démon.
+
+// Requêtes.
+
+// Espaces suivis par la connexion (remplace l'ensemble précédent). `selected` : espace de la fenêtre
+// active ; `visible` : espaces montrés par une fenêtre ; ignorés par J5a, remplis par l'app et lus par
+// la cadence des hébergeurs à partir de J5d.
+message GitWatch {
+  repeated string workspace_ids = 1;
+  string selected = 2;
+  repeated string visible = 3;
+}
+message GitStatusGet { string workspace_id = 1; }
+
+enum ConflictSide {
+  CONFLICT_SIDE_NONE = 0;
+  CONFLICT_SIDE_CURRENT = 1;
+  CONFLICT_SIDE_INCOMING = 2;
+}
+
+// Un bloc d'un diff servi par J5b : blobs `--full-index` et en-tête `@@`. Le diff relu est déduit du
+// geste : indexer et abandonner → worktree contre index, `unstage` → index contre HEAD.
+message HunkRef {
+  string old_blob = 1;
+  string new_blob = 2;
+  uint32 old_start = 3;
+  uint32 old_lines = 4;
+  uint32 new_start = 5;
+  uint32 new_lines = 6;
+}
+message GitStage {
+  string workspace_id = 1;
+  repeated string paths = 2;
+  HunkRef hunk = 3;
+  bool unstage = 4;
+  ConflictSide take = 5;
+}
+message GitDiscard {
+  string workspace_id = 1;
+  repeated string paths = 2;
+  HunkRef hunk = 3;
+  bool allow_permanent = 4;
+}
+
+enum GitThen {
+  GIT_THEN_NONE = 0;
+  GIT_THEN_PUSH = 1;
+  GIT_THEN_SYNC = 2;
+}
+message GitCommit {
+  string workspace_id = 1;
+  string message = 2;
+  bool amend = 3;
+  GitThen then = 4;
+}
+
+enum GitRemoteKind {
+  GIT_REMOTE_KIND_UNSPECIFIED = 0;
+  GIT_REMOTE_KIND_FETCH = 1;
+  GIT_REMOTE_KIND_PULL = 2;
+  GIT_REMOTE_KIND_PUSH = 3;
+  GIT_REMOTE_KIND_PUBLISH = 4;
+  GIT_REMOTE_KIND_SYNC = 5;
+  GIT_REMOTE_KIND_FAST_FORWARD = 6;
+}
+message GitRemoteOp {
+  string workspace_id = 1;
+  GitRemoteKind kind = 2;
+  string remote = 3;
+  bool force = 4;
+  bool autostash = 5;
+}
+
+enum GitRefKind {
+  GIT_REF_KIND_UNSPECIFIED = 0;
+  GIT_REF_KIND_CHECKOUT = 1;
+  GIT_REF_KIND_BRANCH_CREATE = 2;
+  GIT_REF_KIND_BRANCH_RENAME = 3;
+  GIT_REF_KIND_BRANCH_DELETE = 4;
+  GIT_REF_KIND_TAG_CREATE = 5;
+  GIT_REF_KIND_TAG_DELETE = 6;
+  GIT_REF_KIND_STASH_PUSH = 7;
+  GIT_REF_KIND_STASH_APPLY = 8;
+  GIT_REF_KIND_STASH_POP = 9;
+  GIT_REF_KIND_STASH_DROP = 10;
+  GIT_REF_KIND_RESET_SOFT = 11;
+  GIT_REF_KIND_RESET_MIXED = 12;
+  GIT_REF_KIND_RESET_HARD = 13;
+  GIT_REF_KIND_RESET_KEEP = 14;
+  GIT_REF_KIND_MERGE = 15;
+  GIT_REF_KIND_REBASE = 16;
+  GIT_REF_KIND_CHERRY_PICK = 17;
+  GIT_REF_KIND_REVERT = 18;
+  GIT_REF_KIND_CONTINUE = 19;
+  GIT_REF_KIND_ABORT = 20;
+  GIT_REF_KIND_SKIP = 21;
+}
+message GitRefOp {
+  string workspace_id = 1;
+  GitRefKind kind = 2;
+  string name = 3;
+  string target = 4;
+  string new_name = 5;
+  bool force = 6;
+  bool checkout = 7;
+  string message = 8;
+}
+message GitUndo {
+  string workspace_id = 1;
+  bool dry_run = 2;
+}
+
+// Réponses.
+
+// `x`/`y` : lettre de porcelaine v2, `?` pour un non suivi ; `conflict` : `DD`, `AU`, `UD`, `UA`, `DU`,
+// `AA`, `UU` ou vide.
+message GitEntry {
+  string path = 1;
+  string old_path = 2;
+  string x = 3;
+  string y = 4;
+  string conflict = 5;
+  bool submodule = 6;
+}
+// `kind` : `merge`, `rebase`, `cherry_pick`, `revert`, `am`.
+message GitOperationState {
+  string kind = 1;
+  uint32 step = 2;
+  uint32 total = 3;
+  string current_label = 4;
+  string incoming_label = 5;
+}
+message GitStatus {
+  string workspace_id = 1;
+  string branch = 2;
+  string head = 3;
+  bool detached = 4;
+  bool unborn = 5;
+  string upstream = 6;
+  uint32 ahead = 7;
+  uint32 behind = 8;
+  GitOperationState operation = 9;
+  repeated GitEntry entries = 10;
+  bool truncated = 11;
+  uint32 total = 12;
+  uint64 revision = 13;
+  string head_message = 14;
+  bool head_pushed = 15;
+  string template = 16;
+  uint32 stashes = 17;
+  int64 fetched_at = 18;
+}
+message UndoPlan {
+  string label = 1;
+  repeated string steps = 2;
+  bool already_pushed = 3;
+  repeated string refused_paths = 4;
+  bool done = 5;
+}
+
+// Instantané et événement.
+
+// Résumé d'un espace (`Workspace.git`).
+message GitSummary {
+  string upstream = 1;
+  uint32 ahead = 2;
+  uint32 behind = 3;
+  bool dirty = 4;
+  bool conflicts = 5;
+  string operation = 6;
+}
+message GitTrustKey {
+  string key = 1;
+  string value = 2;
+  string origin = 3;
+}
+// Configuration exécutable d'un emplacement (`Checkout.git_trust`).
+message GitTrust {
+  repeated string hooks = 1;
+  repeated GitTrustKey keys = 2;
+  bool approved = 3;
+  string hash = 4;
+}
+// `kinds` : `status`, `refs` ; `review`, `checks` en J5d.
+message GitChanged {
+  string workspace_id = 1;
+  string checkout_id = 2;
+  repeated string kinds = 3;
+}

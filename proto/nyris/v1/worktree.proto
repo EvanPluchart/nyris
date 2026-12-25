@@ -10,7 +10,9 @@ package nyris.v1;
 message Error { string code = 1; string message = 2; }
 
 // Opération en cours ou finie en erreur (dans `ProjectSnapshot.operations`). `kind` : `create`,
-// `delete` ou `clone`. `retry` : la création à relancer telle quelle.
+// `delete`, `clone`, ou une opération git : `git-commit`, `git-fetch`, `git-pull`, `git-push`,
+// `git-publish`, `git-sync`, `git-fast-forward`, `git-ref`. `retry` : la création à relancer
+// telle quelle.
 message Operation {
   string op_id = 1;
   string kind = 2;

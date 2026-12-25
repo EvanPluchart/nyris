@@ -194,6 +194,7 @@ impl Projects {
                     live_terminals: live.get(&w.id).copied().unwrap_or(0),
                     setup_state: w.setup_state.clone(),
                     setup_terminal_id: w.setup_terminal_id.clone().unwrap_or_default(),
+                    git: None,
                 }
             })
             .collect();
@@ -227,6 +228,7 @@ impl Projects {
                         shown_external_paths: json_list(&c.shown_external_paths_json),
                         missing: !Path::new(&c.path).is_dir(),
                         always_trusted: c.always_trusted_at.is_some(),
+                        git_trust: None,
                     })
                     .collect(),
             })

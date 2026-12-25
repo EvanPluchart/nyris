@@ -1,6 +1,7 @@
 syntax = "proto3";
 package nyris.v1;
 
+import "nyris/v1/git.proto";
 import "nyris/v1/project.proto";
 import "nyris/v1/terminal.proto";
 import "nyris/v1/worktree.proto";
@@ -103,7 +104,16 @@ message Request {
     SetupRun setup_run = 44;
     ScanFolder scan_folder = 45;
     RankUpdate rank_update = 46;
+    GitWatch git_watch = 47;
+    GitStatusGet git_status_get = 48;
+    GitStage git_stage = 49;
+    GitDiscard git_discard = 50;
+    GitCommit git_commit = 51;
+    GitRemoteOp git_remote_op = 52;
+    GitRefOp git_ref_op = 53;
+    GitUndo git_undo = 54;
   }
+  reserved 55, 56, 57;
 }
 message GetStatus {}
 message Shutdown {}
@@ -151,6 +161,8 @@ message Response {
     ClonePlan clone_plan = 20;
     ProjectSettings project_settings = 21;
     FolderScan folder_scan = 22;
+    GitStatus git_status = 23;
+    UndoPlan undo_plan = 24;
   }
 }
 message Empty {}
@@ -182,6 +194,7 @@ message Event {
     ProjectsChanged projects_changed = 9;
     OperationProgress operation_progress = 10;
     OperationDone operation_done = 11;
+    GitChanged git_changed = 12;
   }
 }
 message ShuttingDown {}
