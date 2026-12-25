@@ -213,6 +213,8 @@ async fn status(paths: &Paths, json: bool) -> Result<(), Box<dyn Error>> {
                 "pid": status.pid,
                 "host_id": status.host_id,
                 "pty_host_alive": status.pty_host_alive,
+                "resident_bytes": status.resident_bytes,
+                "terminals_live": status.terminals_live,
             })
         );
     } else {
@@ -228,6 +230,12 @@ async fn status(paths: &Paths, json: bool) -> Result<(), Box<dyn Error>> {
             "indisponible"
         };
         println!("terminaux : {terminals}");
+        // Mo = octets / 1 048 576 arrondis, comme la barre d'état ; 0 : inconnue, ligne omise.
+        if status.resident_bytes > 0 {
+            let mo = (status.resident_bytes + (1 << 19)) >> 20;
+            println!("Mémoire du démon : {mo} Mo");
+        }
+        println!("Terminaux vivants : {}", status.terminals_live);
     }
     Ok(())
 }

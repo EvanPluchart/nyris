@@ -1028,6 +1028,16 @@ impl Terminals {
         true
     }
 
+    /// Terminaux non sortis (`Status.terminals_live`).
+    pub(crate) fn live_count(&self) -> u32 {
+        let live = self
+            .map()
+            .values()
+            .filter(|t| t.meta().exit.is_none())
+            .count();
+        u32::try_from(live).unwrap_or(u32::MAX)
+    }
+
     /// Une place sous le plafond, comptée et réservée sous le verrou de la carte : de créations
     /// simultanées, celles au-delà sont refusées (`limit`). Comptés : les terminaux non sortis et les
     /// créations en cours ; la restauration et la relance n'y passent jamais.

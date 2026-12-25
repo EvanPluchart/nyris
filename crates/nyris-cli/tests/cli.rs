@@ -61,6 +61,8 @@ fn status_json_has_fields() {
             "pid",
             "protocol_version",
             "pty_host_alive",
+            "resident_bytes",
+            "terminals_live",
         ]
     );
     assert_eq!(object["client_version"], env!("CARGO_PKG_VERSION"));
@@ -69,6 +71,8 @@ fn status_json_has_fields() {
     assert!(object["pid"].as_u64().unwrap() > 0);
     assert!(!object["host_id"].as_str().unwrap().is_empty());
     assert!(!object["daemon_version"].as_str().unwrap().is_empty());
+    assert!(object["resident_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(object["terminals_live"], 0);
 }
 
 #[test]
@@ -81,6 +85,12 @@ fn status_text_is_human() {
     assert!(stdout.contains("protocole 1"), "{stdout}");
     assert!(stdout.contains("pid"), "{stdout}");
     assert!(stdout.contains("terminaux : prêt"), "{stdout}");
+    assert!(stdout.contains("Terminaux vivants : 0\n"), "{stdout}");
+    let memory = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("Mémoire du démon : "))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(memory.ends_with(" Mo"), "{stdout}");
 }
 
 #[test]
