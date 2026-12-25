@@ -32,9 +32,9 @@ use crate::commands::{
     HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig, MoveTabLeft, MoveTabRight,
     NewTerminal, NewWorkspace, NextTab, NextWorkspace, OpenPalette, OpenQuickCommands,
     OpenSettings, PrevTab, PrevWorkspace, ProjectSettings, RemoveProject, RenamePane, RenameTab,
-    RenameWorkspace, RetryDaemon, RevealWorkspace, RunSetup, SplitDown, SplitRight, TerminalClear,
-    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
-    TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
+    RenameWorkspace, ResetLayout, RetryDaemon, RevealWorkspace, RunSetup, SplitDown, SplitRight,
+    TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
+    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
     ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
 };
 use crate::daemon_link::{Link, LinkEvent};
@@ -136,8 +136,9 @@ pub struct Shell {
     park_at: Option<Instant>,
     /// Sonde périodique de la barre en cours (lecteur d'écran branché, `probe_while_a11y`).
     a11y_probing: bool,
-    /// Une observation par zone d'onglets : ses onglets cachés changés, la minuterie suit.
-    _areas: Vec<Subscription>,
+    /// Une observation par zone d'onglets, par disposition : ses onglets cachés changés, la
+    /// minuterie suit.
+    _areas: HashMap<SharedString, Subscription>,
     /// Observateur « vide » et abonnement `SpaceGone` de l'espace affiché, refaits à chaque changement.
     _watch: [Subscription; 2],
     /// Flottant vidé ; instantané relu ; espace choisi dans la barre ; focus perdu ; état et
@@ -197,8 +198,9 @@ impl Shell {
             window,
             |shell, _, _: &Emptied, window, cx| shell.hide_floating(window, cx),
         );
-        // Instantané relu sans l'espace affiché (projet retiré, espace oublié) : retour à `main`.
-        // Largeur du document changée (chargée, glissée, venue d'ailleurs) : la barre la prend.
+        // Instantané relu sans l'espace affiché (projet retiré, espace oublié) : retour à `main` ;
+        // les zones d'onglets des espaces disparus sont lâchées. Largeur du document changée
+        // (chargée, glissée, venue d'ailleurs) : la barre la prend.
         let gone = cx.observe_in(&projects, window, |shell, projects, window, cx| {
             let width = projects.read(cx).state().width;
             if width != shell.sidebar_width {
@@ -208,13 +210,29 @@ impl Shell {
             }
             let current = shell.current_space(cx);
             let projects = projects.read(cx);
-            let gone = !current.is_empty()
-                && projects.status() == ProjectsStatus::Ready
-                && projects
-                    .snapshot()
-                    .is_some_and(|s| !s.workspaces.iter().any(|w| w.id == current));
+            let Some(snapshot) = projects
+                .snapshot()
+                .filter(|_| projects.status() == ProjectsStatus::Ready)
+            else {
+                return;
+            };
+            let deleted = |id: &str| !snapshot.workspaces.iter().any(|w| w.id == id);
+            let gone = !current.is_empty() && deleted(&current);
+            let dropped: Vec<SharedString> = shell
+                .areas
+                .keys()
+                .filter(|name| layout::layout_workspace_id(name).is_some_and(deleted))
+                .cloned()
+                .collect();
             if gone {
                 shell.activate_workspace("", false, window, cx);
+            }
+            if !dropped.is_empty() {
+                for name in &dropped {
+                    shell.areas.remove(name);
+                    shell._areas.remove(name);
+                }
+                shell.schedule_parking(cx);
             }
         });
         let sidebar = cx.new(|cx| SidebarView::new(projects.clone(), window, cx));
@@ -246,7 +264,7 @@ impl Shell {
             focus_handle,
             regions,
             sidebar_open: true,
-            areas: HashMap::from([(main_name, workspace.clone())]),
+            areas: HashMap::from([(main_name.clone(), workspace.clone())]),
             workspace,
             floating,
             projects,
@@ -263,7 +281,7 @@ impl Shell {
             park_timer: Task::ready(()),
             park_at: None,
             a11y_probing: false,
-            _areas: vec![observe_main],
+            _areas: HashMap::from([(main_name, observe_main)]),
             _watch: watch,
             _observe: [emptied, gone, activate, lost, state, events, bar],
         }
@@ -462,7 +480,7 @@ impl Shell {
             None => {
                 let area = Self::area(doc, &self.regions, window, cx);
                 let observe = cx.observe(&area, |shell, _, cx| shell.schedule_parking(cx));
-                self._areas.push(observe);
+                self._areas.insert(name.clone(), observe);
                 self.areas.insert(name, area.clone());
                 area
             }
@@ -1052,6 +1070,10 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|s, _: &HistoryBack, w, cx| s.history_step(true, w, cx)))
             .on_action(cx.listener(|s, _: &HistoryForward, w, cx| s.history_step(false, w, cx)))
+            // L'espace affiché, même sous le flottant (C13 : le bouton du toast vise son document).
+            .on_action(cx.listener(|s, _: &ResetLayout, w, cx| {
+                crate::tab_area::reset_layout(s.workspace.read(cx).doc.clone(), w, cx)
+            }))
             .on_action(cx.listener(|shell, _: &RetryDaemon, window, cx| shell.retry(window, cx)))
             .on_action(cx.listener(|_, _: &OpenPalette, window, cx| open_palette(window, cx)))
             .on_action(
@@ -1567,6 +1589,106 @@ pub(crate) mod tests {
                 );
             }
         });
+    }
+
+    /// Espaces supprimés (absents de l'instantané) : leurs zones d'onglets lâchées, l'affiché
+    /// compris (retour à `main`) ; `main` et les autres restent.
+    #[gpui::test]
+    fn deleted_spaces_drop_their_areas(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            m.set_snapshot(crate::sidebar::plan::fixture(), cx)
+        });
+        for id in ["w2", "w10", "api"] {
+            shell.update_in(cx, |s, window, cx| {
+                s.activate_workspace(id, false, window, cx)
+            });
+        }
+        frame(cx);
+        let areas = |cx: &mut VisualTestContext| {
+            let mut areas: Vec<String> =
+                shell.read_with(cx, |s, _| s.areas.keys().map(|k| k.to_string()).collect());
+            areas.sort();
+            areas
+        };
+        assert_eq!(areas(cx), [layout::MAIN, "ws:api", "ws:w10", "ws:w2"]);
+        let mut snapshot = crate::sidebar::plan::fixture();
+        snapshot
+            .workspaces
+            .retain(|w| w.id != "w2" && w.id != "api");
+        projects.update(cx, |m, cx| m.set_snapshot(snapshot, cx));
+        frame(cx);
+        assert_eq!(shell.read_with(cx, |s, cx| s.current_space(cx)), "");
+        assert_eq!(areas(cx), [layout::MAIN, "ws:w10"]);
+    }
+
+    /// Espace affiché illisible : son toast porte « Réinitialiser… » ; confirmé, la disposition est
+    /// réécrite (une écriture, aucun terminal tué) et la lecture seule levée. Sur un espace lisible,
+    /// `ResetLayout` est refusé par un toast, sans dialogue ni écriture.
+    #[gpui::test]
+    fn unreadable_toast_resets_after_confirm(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::{Fake, in_space};
+        use crate::space_doc::ReadOnly;
+        let z =
+            r#"{"v":2,"tabs":[{"id":"t-z","tree":{"terminal":"z","active":true}}],"active":"t-z"}"#;
+        let terminals = vec![
+            in_space("x", "w2"),
+            in_space("y", "w2"),
+            in_space("z", "w10"),
+        ];
+        let fake = Fake::new(cx, &[("ws:w2", "{"), ("ws:w10", z)], terminals);
+        let (shell, cx) = setup(cx, "[]");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            m.set_snapshot(crate::sidebar::plan::fixture(), cx)
+        });
+        fake.link(cx);
+        let show = |id: &str, cx: &mut VisualTestContext| {
+            shell.update_in(cx, |s, window, cx| {
+                s.activate_workspace(id, false, window, cx)
+            });
+            let doc = shell.read_with(cx, |s, cx| s.workspace.read(cx).doc.clone());
+            spaces::wait_for(cx, "espace chargé", |cx| {
+                doc.read_with(cx, |d, _| d.loaded.count) > 0
+            });
+            doc
+        };
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, gpui::Modifiers::none());
+            frame(cx);
+        };
+        let w2 = show("w2", cx);
+        assert_eq!(
+            w2.read_with(cx, |d, _| d.read_only()),
+            Some(ReadOnly::Unreadable)
+        );
+        // Toast entré (fin de sa transition) : le bouton est à sa place.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        frame(cx);
+        click("reset-layout", cx);
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "confirmation"
+        );
+        click("sidebar-confirm-ok", cx);
+        spaces::wait_for(cx, "réinitialisé", |cx| {
+            w2.read_with(cx, |d, _| d.read_only()).is_none()
+        });
+        assert_eq!(fake.asked("LayoutSet:ws:w2"), 1);
+        assert_eq!(fake.asked("TerminalKill"), 0);
+        // Lisible : refusé tout de suite.
+        show("w10", cx);
+        let toasts = spaces::toasts(cx);
+        cx.dispatch_action(ResetLayout);
+        frame(cx);
+        assert!(
+            !cx.update(|window, cx| window.has_active_dialog(cx)),
+            "sans dialogue"
+        );
+        assert_eq!(spaces::toasts(cx), toasts + 1, "refus annoncé");
+        assert_eq!(fake.asked("LayoutSet:ws:w10"), 0);
     }
 
     /// Deux onglets, `t-b` actif, sans démon : la barre se montre (forme v2 imposée).

@@ -16,6 +16,7 @@ use gpui::{
     IntoElement, ParentElement, Render, Role, SharedString, Styled, Subscription, WeakEntity,
     Window, div, prelude::*, px,
 };
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
@@ -97,6 +98,38 @@ pub struct SpaceGone;
 
 impl EventEmitter<SpaceGone> for TabArea {}
 
+/// « Réinitialiser… » (commande `ResetLayout`, toast d'une disposition illisible) : `doc`
+/// réinitialisé après confirmation ; refus ou échec dits par un toast. Sans dialogue quand le
+/// document n'est pas illisible : le refus vient tout de suite.
+pub(crate) fn reset_layout(doc: Entity<SpaceDoc>, window: &mut Window, cx: &mut App) {
+    let unreadable = doc.read(cx).read_only() == Some(ReadOnly::Unreadable);
+    let run = move |cx: &mut App| {
+        let reset = doc.update(cx, |doc, cx| doc.reset(cx));
+        cx.spawn(async move |cx| {
+            if let Err(error) = reset.await {
+                cx.update(|cx| show_toast(Notification::warning(error), cx));
+            }
+        })
+        .detach();
+    };
+    if !unreadable {
+        run(cx);
+        return;
+    }
+    crate::sidebar::menu::confirm(
+        window,
+        cx,
+        "Réinitialiser la disposition ?".into(),
+        Some(
+            "Les onglets de cet espace sont reconstruits, un par terminal vivant. Aucun terminal \
+             n'est fermé ; le document illisible est remplacé."
+                .into(),
+        ),
+        "Réinitialiser",
+        run,
+    );
+}
+
 impl TabArea {
     /// Vue de `doc`, qu'elle observe.
     pub fn for_doc(doc: Entity<SpaceDoc>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -113,10 +146,27 @@ impl TabArea {
             DocEvent::SpaceGone => cx.emit(SpaceGone),
             // Une fois par document et par connexion, puis à chaque geste refusé. Démon trop
             // ancien : celui de la liaison (« Redémarrer le démon »), qui remplace le sien.
+            // Illisible : « Réinitialiser… » vise ce document, flottant compris (C13).
             DocEvent::ReadOnly(ReadOnly::OldDaemon) => crate::daemon_link::old_daemon_toast(cx),
             DocEvent::ReadOnly(kind) => {
                 struct ReadOnlyToast;
-                show_toast(Notification::warning(kind.text()).id::<ReadOnlyToast>(), cx);
+                let toast = Notification::warning(kind.text()).id::<ReadOnlyToast>();
+                let toast = if *kind == ReadOnly::Unreadable {
+                    let doc = ws.doc.clone();
+                    toast.action(move |_, _, cx| {
+                        let (doc, note) = (doc.clone(), cx.entity().downgrade());
+                        Button::new("reset-layout")
+                            .label("Réinitialiser…")
+                            .debug_selector(|| "reset-layout".into())
+                            .on_click(move |_, window, cx| {
+                                note.update(cx, |n, cx| n.dismiss(window, cx)).ok();
+                                reset_layout(doc.clone(), window, cx);
+                            })
+                    })
+                } else {
+                    toast
+                };
+                show_toast(toast, cx);
             }
         });
         let layout = doc.read(cx).name.clone();

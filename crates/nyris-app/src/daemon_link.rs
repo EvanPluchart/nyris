@@ -28,6 +28,9 @@ use crate::menus::show_toast;
 use crate::sidebar::model::{self, ProjectsModel};
 use crate::space_doc::SpaceDoc;
 
+/// Attente des documents lus pour la palette ⌘J (`Link::load_docs`) avant de la montrer.
+#[expect(dead_code, reason = "lu par ⌘J (J4d tâche 1)")]
+pub(crate) const PALETTE_LOAD_WAIT: Duration = Duration::from_millis(300);
 /// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire. Aussi l'attente des
 /// projets à la connexion.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -231,6 +234,54 @@ impl Link {
             self.attach(&doc, &conn, focus, cx);
         }
         doc
+    }
+
+    /// Documents du registre, par disposition (palette ⌘J), en lecture seule.
+    #[cfg_attr(not(test), expect(dead_code, reason = "lu par ⌘J (J4d tâche 1)"))]
+    pub(crate) fn docs(&self) -> impl Iterator<Item = (&SharedString, &Entity<SpaceDoc>)> {
+        self.docs.iter()
+    }
+
+    /// Documents des espaces `spaces` (`(disposition, dossier)`) absents du registre, créés comme
+    /// par `doc` mais sans être montrés (`SpaceDoc::quiet` : ni terminal ouvert, ni toast) ; leurs
+    /// chargements lancés ensemble, la tâche finie quand tous ont fini. Déjà présents : rien (ni
+    /// réaffichés, ni relus). Hors ligne : finie tout de suite, la connexion les chargera. Ils restent
+    /// ensuite au registre et suivent le démon comme les autres.
+    #[cfg_attr(not(test), expect(dead_code, reason = "lu par ⌘J (J4d tâche 1)"))]
+    pub(crate) fn load_docs(
+        &mut self,
+        spaces: &[(String, String)],
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let conn = self.conn.clone();
+        let before = self.pending.len();
+        for (name, dir) in spaces {
+            let name = SharedString::from(name.clone());
+            if self.docs.contains_key(&name) {
+                continue;
+            }
+            let doc = cx.new(|_| SpaceDoc::new(name.clone(), dir.clone()).quiet());
+            self.docs.insert(name, doc.clone());
+            if let Some(conn) = &conn {
+                self.attach(&doc, conn, false, cx);
+            }
+        }
+        if self.pending.len() == before {
+            return Task::ready(());
+        }
+        // Attendus aussi par la boucle des événements (une seule tâche pour les deux) ; la tâche
+        // rendue suit leur fin, ou leur abandon à la fermeture.
+        let loads: Vec<_> = self.pending.drain(before..).collect();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        self.pending.push(cx.spawn(async move |_, _| {
+            for load in loads {
+                load.await;
+            }
+            drop(tx);
+        }));
+        cx.background_spawn(async move {
+            rx.await.ok();
+        })
     }
 
     /// `doc` sur `conn` : relu s'il y est déjà, connecté sinon ; disposition inconnue de ce démon :
@@ -587,7 +638,9 @@ async fn run_connection(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -603,7 +656,7 @@ mod tests {
     use crate::space_doc::ReadOnly;
 
     /// Attend `cond`, E/S réelles, sans avancer l'horloge.
-    fn until(
+    pub(crate) fn until(
         cx: &mut TestAppContext,
         what: &str,
         mut cond: impl FnMut(&mut TestAppContext) -> bool,
@@ -623,8 +676,22 @@ mod tests {
         a.as_ref().is_some_and(|a| Arc::ptr_eq(a, b))
     }
 
+    /// Résultat de `task`, attendu (E/S réelles).
+    pub(crate) fn wait<R: 'static>(cx: &mut TestAppContext, task: Task<R>) -> R {
+        let out = Rc::new(RefCell::new(None));
+        let slot = out.clone();
+        cx.update(|cx| {
+            cx.spawn(async move |_| {
+                *slot.borrow_mut() = Some(task.await);
+            })
+            .detach()
+        });
+        until(cx, "tâche finie", |_| out.borrow().is_some());
+        out.take().unwrap()
+    }
+
     /// Faux démon qui annonce `capabilities` et répond `answer` ; son dossier, à garder.
-    fn fake(
+    pub(crate) fn fake(
         cx: &mut TestAppContext,
         capabilities: &[&str],
         answer: impl Fn(Option<&Method>) -> response::Result + Send + 'static,
@@ -641,7 +708,7 @@ mod tests {
         (Arc::new(conn), dir)
     }
 
-    fn layout_reply(name: &str, json: &str) -> response::Result {
+    pub(crate) fn layout_reply(name: &str, json: &str) -> response::Result {
         response::Result::Layout(v1::Layout {
             tree_json: json.into(),
             version: 1,
@@ -878,6 +945,286 @@ mod tests {
         cx.run_until_parked();
         // D'autres toasts peuvent paraître (démon sans projets) : seul celui-ci compte.
         assert!(cx.debug_bounds("restart-daemon").is_some());
+    }
+
+    /// Capacités d'un démon J4.
+    pub(crate) const J4: [&str; 4] = [
+        nyris_protocol::CAP_PROJECT,
+        nyris_protocol::CAP_LAYOUT_NAMED,
+        nyris_protocol::CAP_LAYOUT_WORKSPACE,
+        nyris_protocol::CAP_LAYOUT_TABS,
+    ];
+
+    /// Faux démon J4 qui garde ses dispositions (version comprise, `conflict` sur une version
+    /// périmée) et ses terminaux, et note chaque requête : `LayoutGet:<nom>`, `LayoutSet:<nom>`, ou
+    /// le nom de la méthode. Instantané : `plan::fixture()`.
+    pub(crate) struct Fake {
+        pub(crate) conn: Arc<Connection>,
+        pub(crate) asked: Arc<Mutex<Vec<String>>>,
+        pub(crate) docs: Arc<Mutex<HashMap<String, (String, u64)>>>,
+        pub(crate) terminals: Arc<Mutex<Vec<v1::TerminalInfo>>>,
+        pub(crate) _dir: tempfile::TempDir,
+    }
+
+    impl Fake {
+        pub(crate) fn new(
+            cx: &mut TestAppContext,
+            docs: &[(&str, &str)],
+            terminals: Vec<v1::TerminalInfo>,
+        ) -> Self {
+            cx.executor().allow_parking();
+            cx.update(crate::gpui_tokio::init);
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let docs = Arc::new(Mutex::new(
+                docs.iter()
+                    .map(|(n, j)| ((*n).to_owned(), ((*j).to_owned(), 1)))
+                    .collect::<HashMap<_, _>>(),
+            ));
+            let terminals = Arc::new(Mutex::new(terminals));
+            let (log, stored, alive) = (asked.clone(), docs.clone(), terminals.clone());
+            let (conn, dir) = fake(cx, &J4, move |method| {
+                let Some(method) = method else {
+                    return response::Result::Ok(v1::Empty {});
+                };
+                let mut stored = stored.lock().unwrap();
+                let noted = match method {
+                    Method::LayoutGet(get) => format!("LayoutGet:{}", get.name),
+                    Method::LayoutSet(set) => format!("LayoutSet:{}", set.name),
+                    other => format!("{other:?}")
+                        .split('(')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                };
+                log.lock().unwrap().push(noted);
+                match method {
+                    Method::ProjectList(_) => {
+                        response::Result::ProjectSnapshot(crate::sidebar::plan::fixture())
+                    }
+                    Method::LayoutGet(get) => {
+                        let (json, version) = stored.get(&get.name).cloned().unwrap_or_default();
+                        response::Result::Layout(v1::Layout {
+                            tree_json: json,
+                            version,
+                            name: get.name.clone(),
+                        })
+                    }
+                    Method::LayoutSet(set) => {
+                        let entry = stored.entry(set.name.clone()).or_default();
+                        if set.expected_version.is_some_and(|v| v != entry.1) {
+                            return response::Result::Error(v1::Error {
+                                code: "conflict".into(),
+                                message: String::new(),
+                            });
+                        }
+                        *entry = (set.tree_json.clone(), entry.1 + 1);
+                        response::Result::Layout(v1::Layout {
+                            tree_json: set.tree_json.clone(),
+                            version: entry.1,
+                            name: set.name.clone(),
+                        })
+                    }
+                    Method::TerminalList(_) => response::Result::Terminals(v1::Terminals {
+                        items: alive.lock().unwrap().clone(),
+                    }),
+                    _ => response::Result::Ok(v1::Empty {}),
+                }
+            });
+            Fake {
+                conn,
+                asked,
+                docs,
+                terminals,
+                _dir: dir,
+            }
+        }
+
+        pub(crate) fn asked(&self, what: &str) -> usize {
+            self.asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|a| *a == what)
+                .count()
+        }
+
+        /// Liaison de l'app, branchée sur ce faux démon sans rien charger.
+        pub(crate) fn link(&self, cx: &mut TestAppContext) -> Entity<Link> {
+            let paths = Paths::from_home(self._dir.path().join("home")).unwrap();
+            let link = cx.update(|cx| match Link::global(cx) {
+                Some(link) => link,
+                None => Link::install(paths, cx),
+            });
+            link.update(cx, |l, _| l.set_connection(self.conn.clone()));
+            link
+        }
+    }
+
+    /// Terminal vivant de l'espace `space`.
+    pub(crate) fn in_space(id: &str, space: &str) -> v1::TerminalInfo {
+        v1::TerminalInfo {
+            terminal_id: id.into(),
+            workspace_id: space.into(),
+            background: true,
+            pid: 1,
+            ..Default::default()
+        }
+    }
+
+    /// `(nom, dossier)` des dispositions `names`.
+    pub(crate) fn spaces(names: &[&str]) -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|n| ((*n).to_owned(), format!("/r/{n}")))
+            .collect()
+    }
+
+    /// Document `name` du registre.
+    pub(crate) fn registered(
+        link: &Entity<Link>,
+        name: &str,
+        cx: &mut TestAppContext,
+    ) -> Entity<SpaceDoc> {
+        link.read_with(cx, |l, _| {
+            l.docs()
+                .find(|(n, _)| n.as_ref() == name)
+                .map(|(_, d)| d.clone())
+                .expect(name)
+        })
+    }
+
+    /// Un onglet, terminal `x` (espace `b`), sans orphelin.
+    pub(crate) const CLEAN_B: &str =
+        r#"{"v":2,"tabs":[{"id":"t-x","tree":{"terminal":"x","active":true}}],"active":"t-x"}"#;
+
+    /// `main` et `ws:a` déjà au registre : seuls `ws:b` et `ws:c` sont lus, une fois ; un second
+    /// appel ne demande rien. Espaces vides : aucun terminal ouvert.
+    #[gpui::test]
+    fn load_docs_reads_each_missing_doc_once(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let link = fake.link(cx);
+        link.update(cx, |l, cx| {
+            l.drop_connection();
+            l.doc(layout::MAIN, "", false, cx);
+            l.doc("ws:a", "/r/a", false, cx);
+            l.set_connection(fake.conn.clone());
+        });
+        let all = spaces(&[layout::MAIN, "ws:a", "ws:b", "ws:c"]);
+        let load = link.update(cx, |l, cx| l.load_docs(&all, cx));
+        wait(cx, load);
+        cx.run_until_parked();
+        let mut gets: Vec<String> = fake
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.starts_with("LayoutGet"))
+            .cloned()
+            .collect();
+        gets.sort();
+        assert_eq!(gets, ["LayoutGet:ws:b", "LayoutGet:ws:c"]);
+        assert_eq!(fake.asked("TerminalCreate"), 0, "aucun terminal ouvert");
+        let before = fake.asked.lock().unwrap().len();
+        let load = link.update(cx, |l, cx| l.load_docs(&all, cx));
+        wait(cx, load);
+        cx.run_until_parked();
+        assert_eq!(fake.asked.lock().unwrap().len(), before, "aucune requête");
+        let mut names: Vec<String> =
+            link.read_with(cx, |l, _| l.docs().map(|(n, _)| n.to_string()).collect());
+        names.sort();
+        assert_eq!(names, [layout::MAIN, "ws:a", "ws:b", "ws:c"]);
+    }
+
+    /// Deux documents lus sans orphelin (l'un vide) : rien d'écrit, aucun terminal ouvert.
+    #[gpui::test]
+    fn palette_load_writes_nothing_for_clean_docs(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[("ws:b", CLEAN_B)], vec![in_space("x", "b")]);
+        let link = fake.link(cx);
+        let load = link.update(cx, |l, cx| l.load_docs(&spaces(&["ws:b", "ws:c"]), cx));
+        wait(cx, load);
+        cx.run_until_parked();
+        assert_eq!(fake.asked("LayoutSet:ws:b"), 0);
+        assert_eq!(fake.asked("LayoutSet:ws:c"), 0);
+        assert_eq!(fake.asked("TerminalCreate"), 0);
+        let b = registered(&link, "ws:b", cx);
+        assert_eq!(
+            b.read_with(cx, |d, _| d.doc.as_ref().unwrap().tabs.len()),
+            1
+        );
+    }
+
+    /// Document plus récent lu pour la palette : aucun toast ; l'espace affiché, le toast « version
+    /// plus récente » paraît. Un espace vide lu pour la palette ouvre son terminal à l'affichage.
+    #[gpui::test]
+    fn palette_load_shows_no_read_only_toast(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[("ws:w2", r#"{"v":3,"tabs":[]}"#)], Vec::new());
+        let (shell, cx) = crate::shell::tests::setup(cx, "[]");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            m.set_snapshot(crate::sidebar::plan::fixture(), cx)
+        });
+        let link = fake.link(cx);
+        let load = link.update(cx, |l, cx| l.load_docs(&spaces(&["ws:w2", "ws:w10"]), cx));
+        wait(cx, load);
+        cx.run_until_parked();
+        let toasts = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.notifications(cx).len())
+        };
+        let w2 = registered(&link, "ws:w2", cx);
+        assert_eq!(
+            w2.read_with(cx, |d, _| d.read_only()),
+            Some(ReadOnly::TooNew)
+        );
+        assert_eq!(toasts(cx), 0, "lu sans être montré : aucun toast");
+        assert_eq!(fake.asked("TerminalCreate"), 0, "ni terminal");
+        let loads = w2.read_with(cx, |d, _| d.loaded.count);
+        shell.update_in(cx, |s, window, cx| {
+            s.activate_workspace("w2", false, window, cx)
+        });
+        until(cx, "w2 relu", |cx| {
+            w2.read_with(cx, |d, _| d.loaded.count) > loads
+        });
+        cx.run_until_parked();
+        assert_eq!(toasts(cx), 1, "montré : le toast");
+        assert!(ReadOnly::TooNew.text().contains("version plus récente"));
+        // Jamais d'écran vide : l'espace vide, montré, ouvre un terminal.
+        shell.update_in(cx, |s, window, cx| {
+            s.activate_workspace("w10", false, window, cx)
+        });
+        until(cx, "terminal demandé", |_| {
+            fake.asked("TerminalCreate") == 1
+        });
+    }
+
+    /// Document lu pour la palette : il suit `LayoutChanged` comme les autres.
+    #[gpui::test]
+    fn loaded_doc_follows_layout_changed(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[("ws:b", CLEAN_B)], vec![in_space("x", "b")]);
+        let link = fake.link(cx);
+        let load = link.update(cx, |l, cx| l.load_docs(&spaces(&["ws:b"]), cx));
+        wait(cx, load);
+        let b = registered(&link, "ws:b", cx);
+        let tabs = |cx: &mut TestAppContext| {
+            b.read_with(cx, |d, _| d.doc.as_ref().map_or(0, |d| d.tabs.len()))
+        };
+        assert_eq!(tabs(cx), 1);
+        fake.terminals.lock().unwrap().push(in_space("y", "b"));
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::LayoutChanged(v1::LayoutChanged {
+                name: "ws:b".into(),
+                tree_json: CLEAN_B.replace(
+                    r#"],"active""#,
+                    r#",{"id":"t-y","tree":{"terminal":"y","active":true}}],"active""#,
+                ),
+                version: 2,
+            })),
+        };
+        let conn = fake.conn.clone();
+        let loads = link.update(cx, |l, cx| l.pumped(Pumped::Event(changed), &conn, cx));
+        for load in loads {
+            wait(cx, load);
+        }
+        assert_eq!(tabs(cx), 2);
     }
 }
 

@@ -16,6 +16,7 @@ actions!(
         ThemeLight,
         ThemeDark,
         RetryDaemon,
+        ResetLayout,
         CloseWindow,
         ZoomIn,
         ZoomOut,
@@ -169,6 +170,12 @@ pub fn commands() -> Vec<CommandInfo> {
             "Réessayer la connexion au démon",
             "Général",
             &["reconnecter", "démon", "connexion"],
+        ),
+        command(
+            ResetLayout,
+            "Réinitialiser une disposition illisible…",
+            "Général",
+            &["disposition", "onglets", "réparer", "illisible"],
         ),
         command(
             Quit,
