@@ -135,6 +135,44 @@ struct Held {
     tab: Option<(String, Option<String>)>,
 }
 
+/// Changement d'un onglet par l'app (titre, épingle, couleur, non-lu), gardé jusqu'à l'accusé du
+/// démon : rejoué sur un document relu d'ici là (`conflict`, autre client), sinon perdu.
+#[derive(Clone, PartialEq)]
+enum TabEdit {
+    Title(Option<String>),
+    Pinned(bool),
+    Color(Option<&'static str>),
+    Unread,
+}
+
+impl TabEdit {
+    /// Titre, épingle et couleur de `tab`, tels qu'ils sont.
+    fn of(tab: &Tab) -> [TabEdit; 3] {
+        [
+            TabEdit::Title(tab.title.clone()),
+            TabEdit::Pinned(tab.pinned),
+            TabEdit::Color(tab.color),
+        ]
+    }
+
+    /// Posé sur l'onglet `id` de `doc` (absent : rien) ; vrai s'il change.
+    fn apply(&self, doc: &mut Doc, id: &str) -> bool {
+        let Some(tab) = doc.tab(id) else {
+            return false;
+        };
+        if TabEdit::of(tab).contains(self) {
+            return false;
+        }
+        match self {
+            TabEdit::Title(title) => doc.set_title(id, title.as_deref()),
+            TabEdit::Pinned(pinned) => doc.set_pinned(id, *pinned),
+            TabEdit::Color(color) => doc.set_color(id, *color),
+            TabEdit::Unread => return doc.set_unread(id),
+        }
+        true
+    }
+}
+
 /// Ce que le démon dit d'un terminal du document, qu'il ait une vue ou non (onglet caché, espace
 /// quitté) : de quoi nommer son onglet.
 #[derive(Clone, Default)]
@@ -196,6 +234,9 @@ pub(crate) struct SpaceDoc {
     /// rejouées sur un document relu (`conflict`, autre client), sinon le panneau, sans onglet,
     /// serait adopté comme onglet caché.
     placed: Vec<(String, Placement, Option<u64>)>,
+    /// Changements d'onglet de l'app (onglet, changement, dernière écriture qui le porte) pas encore
+    /// accusés : rejoués comme `placed`.
+    edits: Vec<(String, TabEdit, Option<u64>)>,
     /// Écritures envoyées à l'écrivain de cette connexion, et la dernière qu'il a réussie (son rang).
     sent: u64,
     acked: Arc<AtomicU64>,
@@ -264,6 +305,7 @@ impl SpaceDoc {
             held: None,
             held_timer: None,
             placed: Vec::new(),
+            edits: Vec::new(),
             sent: 0,
             acked: Arc::default(),
             local_tab: None,
@@ -343,9 +385,10 @@ impl SpaceDoc {
         self.hold_launch = false;
     }
 
-    /// Espace quitté : pas encore lancé, aucun terminal ne s'y ouvre avant son retour.
+    /// Espace quitté : pas encore lancé (ou relancé, `reshow`), aucun terminal ne s'y ouvre avant
+    /// son retour.
     pub(crate) fn hold_launch(&mut self) {
-        self.hold_launch = !self.launched;
+        self.hold_launch = !self.launched || self.relaunch;
     }
 
     /// Connexion (re)faite : format choisi, disposition et terminaux relus. `focus` : le panneau actif
@@ -375,6 +418,9 @@ impl SpaceDoc {
         self.acked = Arc::default();
         for placed in &mut self.placed {
             placed.2 = None;
+        }
+        for edit in &mut self.edits {
+            edit.2 = None;
         }
         if let Some(held) = &mut self.held {
             held.seq = None;
@@ -464,6 +510,7 @@ impl SpaceDoc {
                 // Onglet caché : non lu, écrit seulement en passant de faux à vrai.
                 let tab = self.tab_of(&bell.terminal_id)?;
                 if self.doc.as_mut()?.set_unread(&tab) {
+                    self.pend(tab, TabEdit::Unread);
                     self.save();
                     cx.notify();
                 }
@@ -588,12 +635,44 @@ impl SpaceDoc {
         let Some(doc) = &mut self.doc else {
             return false;
         };
+        let before: Vec<(String, [TabEdit; 3])> = doc
+            .tabs
+            .iter()
+            .map(|t| (t.id.clone(), TabEdit::of(t)))
+            .collect();
         if !f(doc) {
             return false;
+        }
+        // Titre, épingle, couleur changés : gardés jusqu'à l'accusé de cette écriture.
+        let changed: Vec<(String, TabEdit)> = doc
+            .tabs
+            .iter()
+            .filter_map(|t| Some((t, &before.iter().find(|(id, _)| *id == t.id)?.1)))
+            .flat_map(|(t, was)| {
+                TabEdit::of(t)
+                    .into_iter()
+                    .filter(|e| !was.contains(e))
+                    .map(|e| (t.id.clone(), e))
+            })
+            .collect();
+        for (tab, edit) in changed {
+            self.pend(tab, edit);
         }
         self.save();
         cx.notify();
         true
+    }
+
+    /// `edit` de l'onglet `tab`, fait et pas encore écrit : remplace un changement de même sorte.
+    /// Lecture seule : jamais écrit, rien à garder.
+    fn pend(&mut self, tab: String, edit: TabEdit) {
+        if self.read_only.is_some() {
+            return;
+        }
+        let kind = std::mem::discriminant(&edit);
+        self.edits
+            .retain(|(t, e, _)| *t != tab || std::mem::discriminant(e) != kind);
+        self.edits.push((tab, edit, None));
     }
 
     /// `f` sur l'arbre de l'onglet montré ; écrit s'il rend vrai.
@@ -634,6 +713,9 @@ impl SpaceDoc {
             return;
         }
         self.local_tab = None;
+        // Lu : son non-lu en attente n'est plus rejoué.
+        self.edits
+            .retain(|(t, e, _)| t != tab || *e != TabEdit::Unread);
         let held = self.held.take().unwrap_or_default();
         self.hold(
             Held {
@@ -948,9 +1030,25 @@ impl SpaceDoc {
                 })
                 .ok();
             }
-            Ok(Err(e)) => tracing::warn!("terminaux et disposition non relus : {e}"),
-            Err(e) => tracing::warn!("terminaux et disposition non relus : {e}"),
+            Ok(Err(e)) => {
+                tracing::warn!("terminaux et disposition non relus : {e}");
+                this.update(cx, |doc, cx| doc.load_failed(cx)).ok();
+            }
+            Err(e) => {
+                tracing::warn!("terminaux et disposition non relus : {e}");
+                this.update(cx, |doc, cx| doc.load_failed(cx)).ok();
+            }
         })
+    }
+
+    /// Premier chargement en échec : jamais d'écran vide, l'état vide se montre (ou le document
+    /// déjà là) ; le prochain chargement réussi lance encore l'espace (un terminal s'il est vide).
+    fn load_failed(&mut self, cx: &mut Context<Self>) {
+        if !self.launched && !self.parked {
+            self.launched = true;
+            self.relaunch = true;
+            cx.notify();
+        }
     }
 
     /// Document `json` lu : `Err` s'il est en lecture seule pour ce client.
@@ -1033,6 +1131,12 @@ impl SpaceDoc {
             let tree = base.and_then(|d| d.tabs.into_iter().next()).map(|t| t.tree);
             bare(layout::reconcile(tree, &held).0)
         };
+        // Changements d'onglet pas encore accusés : rejoués sur le document relu (onglets encore là).
+        if let (Format::V2, Ok(_), Some(doc)) = (self.format, &stored, &mut doc) {
+            for (tab, edit, _) in &self.edits {
+                edit.apply(doc, tab);
+            }
+        }
         // Activation retenue, pas encore écrite : rejouée sur le document relu (la structure d'un
         // autre client est gardée), écrite plus bas s'il diffère. L'actif d'un document étranger qui a
         // changé entre-temps (la CLI) passe ensuite : l'onglet de l'utilisateur juste avant lui dans
@@ -1318,6 +1422,11 @@ impl SpaceDoc {
         for placed in &mut self.placed {
             placed.2 = Some(self.sent);
         }
+        self.edits
+            .retain(|(t, ..)| doc.is_some_and(|d| d.tab(t).is_some()));
+        for edit in &mut self.edits {
+            edit.2 = Some(self.sent);
+        }
         if let Some(held) = &mut self.held {
             held.seq = Some(self.sent);
         }
@@ -1329,6 +1438,7 @@ impl SpaceDoc {
         let acked = self.acked.load(Ordering::SeqCst);
         let done = |seq: Option<u64>| seq.is_some_and(|s| s <= acked);
         self.placed.retain(|(.., seq)| !done(*seq));
+        self.edits.retain(|(.., seq)| !done(*seq));
         if self.held.as_ref().is_some_and(|h| done(h.seq)) {
             self.held = None;
         }
@@ -1791,6 +1901,90 @@ mod doc_tests {
         reload(&t, cx);
         assert!(t.sent().is_empty());
         assert_eq!(t.panes(cx), ["b", "c"]);
+    }
+
+    /// Relecture après un refus (`conflict`) : l'écrivain a jeté sa file ; `json` est le document
+    /// d'un autre client, écrit entre-temps.
+    fn reload_after_conflict(t: &Doc1, json: &str, cx: &mut TestAppContext) {
+        t.doc.update(cx, |doc, cx| {
+            lock(&doc.written).clear();
+            let list = doc.list.clone();
+            doc.apply(json, &list, false, cx)
+        })
+    }
+
+    /// Titre choisi écrit puis refusé (`conflict` : un autre client a écrit avant) : gardé, rejoué
+    /// sur le document relu et réécrit ; une fois accusé, plus rejoué.
+    #[gpui::test]
+    fn pending_rename_survives_conflict(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        t.doc.update(cx, |doc, cx| {
+            doc.update(cx, |d| {
+                d.set_title("t-a", Some("logs"));
+                true
+            })
+        });
+        assert_eq!(t.sent().len(), 1);
+        reload_after_conflict(&t, TABS, cx);
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1, "réécrit");
+        let title = |doc: &tabs::Doc| doc.tab("t-a").unwrap().title.clone();
+        assert_eq!(title(&parsed(&sent[0])).as_deref(), Some("logs"));
+        let shown = t
+            .doc
+            .read_with(cx, |doc, _| title(doc.doc.as_ref().unwrap()));
+        assert_eq!(shown.as_deref(), Some("logs"));
+        t.doc
+            .update(cx, |doc, _| doc.acked.store(doc.sent, Ordering::SeqCst));
+        reload_after_conflict(&t, TABS, cx);
+        assert!(t.sent().is_empty(), "accusé : plus rejoué");
+    }
+
+    /// Non-lu d'une sonnerie, écrit puis refusé (`conflict`) : gardé, rejoué et réécrit ; l'onglet
+    /// activé ensuite ne le voit plus revenir.
+    #[gpui::test]
+    fn pending_unread_survives_conflict(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        let bell = v1::Event {
+            kind: Some(Kind::TerminalBell(v1::TerminalBell {
+                terminal_id: "a".into(),
+            })),
+        };
+        t.doc.update(cx, |doc, cx| doc.on_event(&bell, cx));
+        assert_eq!(t.sent().len(), 1);
+        reload_after_conflict(&t, TABS, cx);
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1, "réécrit");
+        assert!(parsed(&sent[0]).tab("t-a").unwrap().unread);
+        let unread = |t: &Doc1, cx: &mut TestAppContext| {
+            t.doc.read_with(cx, |doc, _| {
+                doc.doc.as_ref().unwrap().tab("t-a").unwrap().unread
+            })
+        };
+        assert!(unread(&t, cx), "montré");
+        // Lu (activé), pas encore accusé : un document relu ne le remet pas.
+        t.doc.update(cx, |doc, cx| {
+            doc.activate("t-a", cx);
+            doc.activate("t-b", cx);
+        });
+        reload_after_conflict(&t, TABS, cx);
+        assert!(!unread(&t, cx), "lu : plus rejoué");
+    }
+
+    /// Espace réaffiché (`reshow`) puis quitté avant son chargement : ce chargement, arrivé pendant
+    /// l'absence, n'ouvre pas de terminal ; le retour le fera.
+    #[gpui::test]
+    fn stale_relaunch_opens_nothing_while_away(cx: &mut TestAppContext) {
+        let t = load(cx, Format::V2, "", &[]);
+        t.doc.update(cx, |doc, cx| {
+            doc.reshow();
+            doc.hold_launch();
+            doc.apply("", &[], false, cx);
+            assert!(!doc.loaded.created, "terminal ouvert dans un espace quitté");
+            doc.reshow();
+            doc.apply("", &[], false, cx);
+            assert!(doc.loaded.created, "le retour ouvre un terminal");
+        });
     }
 
     /// Terminal adopté seul dans un onglet par une relecture venue avant sa scission : remis dans

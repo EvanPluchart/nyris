@@ -2648,6 +2648,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// Branché, premier chargement en échec (le démon refuse la disposition) : la zone principale
+    /// n'est jamais vide, l'état vide et ses raccourcis s'y montrent (jamais d'écran vide).
+    #[gpui::test]
+    fn failed_load_never_leaves_main_blank(cx: &mut TestAppContext) {
+        cx.update(crate::gpui_tokio::init);
+        let (conn, _dir) = fake_answering(cx, &["mux.v1"], |method| match method {
+            Some(Method::LayoutGet(_)) => response::Result::Error(v1::Error {
+                code: "internal".into(),
+                message: String::new(),
+            }),
+            Some(Method::TerminalList(_)) => response::Result::Terminals(Default::default()),
+            _ => response::Result::Ok(v1::Empty {}),
+        });
+        let (shell, cx) = setup(cx, "[]");
+        connect_until(conn, cx, "état vide montré, branché", |cx| {
+            let connected =
+                shell.read_with(cx, |s, cx| s.workspace.read(cx).doc.read(cx).conn.is_some());
+            connected && cx.debug_bounds("main-hint-new-terminal").is_some()
+        });
+    }
+
     /// Reconnexion à un démon sans projets alors qu'un espace de projet est affiché : retour à
     /// `main`, chargée (l'ancien démon refuse les dispositions `ws:`, l'espace resterait vide).
     #[gpui::test]
