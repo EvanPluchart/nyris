@@ -772,3 +772,14 @@ Chaque décision porte son coût si elle est fausse.
 24. Décision : **fermer la dernière fenêtre complète quitte, et toutes les fenêtres, d'onglets comprises, reviennent
     au lancement** — pourquoi : règle J1 étendue, comportement d'Orca. *Coût* : fermer une fenêtre complète ne
     ferme pas seulement « la fenêtre » quand c'est la dernière.
+
+## Errata
+
+- **§5.10, onglet suivant / précédent (C15, J4a T11)** : sous macOS, les liaisons sont `cmd-}` / `cmd-{`, et
+  non `cmd-shift-]` / `cmd-shift-[`. macOS livre ⌘⇧] comme `cmd-}` (Maj retirée, caractère majuscule) :
+  `cmd-shift-]` ne correspondrait jamais. `defaults_cover_spec_table` vérifie la forme livrée.
+- **§5.10, AZERTY (C16, J4a T11)** : le test automatique `french_keystrokes_replay` rejoue des frappes
+  **dérivées** des règles de `parse_keystroke` de gpui (aucun enregistreur n'existe), pas enregistrées. Sous
+  AZERTY (`com.apple.keylayout.French`), ⌘⇧ sur $ et ^ donnent `cmd-*` et `cmd-¨`, que `uses_key_equivalents`
+  fait correspondre à `cmd-}` et `cmd-{` ; Ctrl sur & donne `ctrl-&`, qui correspond à `ctrl-1`. La
+  vérification à la main « ⌘⇧[ ] sous AZERTY » reste (§6).

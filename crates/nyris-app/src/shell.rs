@@ -26,15 +26,16 @@ use crate::commands::{
     ClosePane, CloseTab, CloseTabsToRight, CopyTerminalContext, CopyWorkspaceBranch,
     CopyWorkspacePath, CreateRepository, DeleteWorkspace, FocusNextPane, FocusNextRegion,
     FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset,
-    ForgetWorkspace, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
+    ForgetWorkspace, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7,
+    GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
     ImportFromOrca, ImportTerminalConfig, MoveTabLeft, MoveTabRight, NewTerminal, NewWorkspace,
-    NextWorkspace, OpenPalette, OpenQuickCommands, OpenSettings, PrevWorkspace, ProjectSettings,
-    RemoveProject, RenamePane, RenameTab, RenameWorkspace, RetryDaemon, RevealWorkspace, RunSetup,
-    SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext,
-    TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode,
-    ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar,
-    ToggleWorkspaceUnread,
+    NextTab, NextWorkspace, OpenPalette, OpenQuickCommands, OpenSettings, PrevTab, PrevWorkspace,
+    ProjectSettings, RemoveProject, RenamePane, RenameTab, RenameWorkspace, RetryDaemon,
+    RevealWorkspace, RunSetup, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind,
+    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll,
+    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab,
+    TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::{DaemonState, status_label};
@@ -1123,30 +1124,35 @@ fn jump_actions(el: Div, cx: &mut Context<Shell>) -> Div {
     on::<GoToWorkspace9>(el, 9, cx)
 }
 
-/// Actions des panneaux de terminal, vers `ws`. Posées sur la zone principale, sur la racine du
-/// terminal flottant, et sur celle de la coquille (vers l'espace visible) : le dispatch remonte depuis
-/// le focus, le premier espace rencontré est celui qui a le focus.
-pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -> E {
-    fn on<A: gpui::Action, E: InteractiveElement>(
-        el: E,
-        ws: &Entity<TabArea>,
-        f: impl Fn(&mut TabArea, &mut Window, &mut Context<TabArea>) + 'static,
-    ) -> E {
-        let ws = ws.clone();
-        el.on_action(move |_: &A, window, cx| ws.update(cx, |ws, cx| f(ws, window, cx)))
-    }
-    // Onglets : l'onglet focalisé dans la barre, sinon l'actif (`bar_target`).
-    fn on_tab<A: gpui::Action, E: InteractiveElement>(
-        el: E,
-        ws: &Entity<TabArea>,
-        f: impl Fn(&mut TabArea, String, &mut Window, &mut Context<TabArea>) + 'static,
-    ) -> E {
-        on::<A, E>(el, ws, move |ws, window, cx| {
-            if let Some(tab) = ws.bar_target(window, cx) {
-                f(ws, tab, window, cx);
-            }
-        })
-    }
+/// `f` sur `ws` à l'action `A`.
+fn on<A: gpui::Action, E: InteractiveElement>(
+    el: E,
+    ws: &Entity<TabArea>,
+    f: impl Fn(&mut TabArea, &mut Window, &mut Context<TabArea>) + 'static,
+) -> E {
+    let ws = ws.clone();
+    el.on_action(move |_: &A, window, cx| ws.update(cx, |ws, cx| f(ws, window, cx)))
+}
+
+/// `f` sur l'onglet visé (`bar_target` : celui focalisé dans la barre, sinon l'actif) ; sans
+/// barre, l'action remonte (`CloseTab` : la fenêtre, `menus::init`).
+fn on_tab<A: gpui::Action, E: InteractiveElement>(
+    el: E,
+    ws: &Entity<TabArea>,
+    f: impl Fn(&mut TabArea, String, &mut Window, &mut Context<TabArea>) + 'static,
+) -> E {
+    on::<A, E>(el, ws, move |ws, window, cx| {
+        match ws.bar_target(window, cx) {
+            Some(tab) => f(ws, tab, window, cx),
+            None => cx.propagate(),
+        }
+    })
+}
+
+/// Actions des onglets, vers `ws` (spec J4 §5.10). `CloseTab` sans onglet, ou barre masquée
+/// (flottant, démon sans `layout.tabs.v1`), remonte jusqu'à la fermeture de la fenêtre, comme ⌘W
+/// en J3 : jamais tous les terminaux d'un arbre nu fermés par ⌘W hors d'un terminal.
+pub(crate) fn tab_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -> E {
     let el = on::<NewTerminal, _>(el, ws, |ws, w, cx| ws.new_tab(w, cx));
     let el = on_tab::<CloseTab, _>(el, ws, |ws, t, w, cx| ws.close_tab(t, w, cx));
     let el = on_tab::<CloseOtherTabs, _>(el, ws, |ws, t, w, cx| ws.close_others(t, w, cx));
@@ -1158,6 +1164,24 @@ pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -
     let el = on_tab::<MoveTabLeft, _>(el, ws, |ws, t, w, cx| ws.move_tab(t, -1, w, cx));
     let el = on_tab::<MoveTabRight, _>(el, ws, |ws, t, w, cx| ws.move_tab(t, 1, w, cx));
     let el = on_tab::<OpenTabMenu, _>(el, ws, |ws, t, w, cx| ws.open_menu(t, false, w, cx));
+    let el = on::<NextTab, _>(el, ws, |ws, w, cx| ws.step_tab(true, w, cx));
+    let el = on::<PrevTab, _>(el, ws, |ws, w, cx| ws.step_tab(false, w, cx));
+    let el = on::<GoToTab1, _>(el, ws, |ws, w, cx| ws.go_to_tab(1, w, cx));
+    let el = on::<GoToTab2, _>(el, ws, |ws, w, cx| ws.go_to_tab(2, w, cx));
+    let el = on::<GoToTab3, _>(el, ws, |ws, w, cx| ws.go_to_tab(3, w, cx));
+    let el = on::<GoToTab4, _>(el, ws, |ws, w, cx| ws.go_to_tab(4, w, cx));
+    let el = on::<GoToTab5, _>(el, ws, |ws, w, cx| ws.go_to_tab(5, w, cx));
+    let el = on::<GoToTab6, _>(el, ws, |ws, w, cx| ws.go_to_tab(6, w, cx));
+    let el = on::<GoToTab7, _>(el, ws, |ws, w, cx| ws.go_to_tab(7, w, cx));
+    let el = on::<GoToTab8, _>(el, ws, |ws, w, cx| ws.go_to_tab(8, w, cx));
+    on::<GoToTab9, _>(el, ws, |ws, w, cx| ws.go_to_tab(9, w, cx))
+}
+
+/// Actions des onglets et des panneaux de terminal, vers `ws`. Posées sur la zone principale, sur
+/// la racine du terminal flottant, et sur celle de la coquille (vers l'espace visible) : le
+/// dispatch remonte depuis le focus, le premier espace rencontré est celui qui a le focus.
+pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -> E {
+    let el = tab_actions(el, ws);
     let el = on::<SplitRight, _>(el, ws, |ws, _, cx| ws.new_terminal(Axis::H, cx));
     let el = on::<SplitDown, _>(el, ws, |ws, _, cx| ws.new_terminal(Axis::V, cx));
     let el = on::<ClosePane, _>(el, ws, |ws, w, cx| ws.close_active(w, cx));
@@ -1270,7 +1294,7 @@ fn empty_main(hints: &Hints, cx: &mut Context<Shell>) -> impl IntoElement {
                 .text_sm()
                 .text_color(muted)
                 .when_some(hints.new_terminal.clone(), |col, keys| {
-                    col.child(hint("main-hint-new-terminal", keys, "Nouveau terminal"))
+                    col.child(hint("main-hint-new-terminal", keys, "Nouvel onglet"))
                 })
                 .when_some(hints.palette.clone(), |col, keys| {
                     col.child(hint("main-hint-palette", keys, "Palette de commandes"))
@@ -1834,11 +1858,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// ⌘W (Ctrl+Maj+W) dans un terminal vise le panneau, pas la fenêtre (le contexte `Terminal`
-    /// l'emporte sur la liaison globale de `CloseWindow`). Sans démon ici : le panneau reste et
-    /// l'avis « Démon déconnecté » prouve que `ClosePane` a été reçue.
+    /// Barre d'onglets masquée (arbre nu : démon sans `layout.tabs.v1`) : ⌘W (Ctrl+Maj+W) dans un
+    /// terminal vise le panneau (le contexte `Terminal` l'emporte sur `CloseTab`, global) ; hors
+    /// terminal, la fenêtre, comme en J3, sans qu'aucun terminal de l'arbre soit tué. Le panneau
+    /// reste ici (aucune écriture possible sans document à onglets accordé) : l'avis « Démon
+    /// déconnecté » prouve que `ClosePane` a été reçue.
     #[gpui::test]
-    fn close_pane_shortcut_beats_close_window(cx: &mut TestAppContext) {
+    fn cmd_w_bar_hidden_closes_pane_or_window(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
         let tree = nyris_runtime::layout::parse(
             r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
@@ -1864,7 +1890,25 @@ pub(crate) mod tests {
                 .active_view(cx)
                 .expect("panneau fermé sans démon");
             assert_eq!(active.read(cx).terminal_id, "b");
+            assert!(!ws.read(cx).show_bar(cx), "barre masquée");
         });
+        // Hors terminal, branché à un démon qui note les terminaux tués : la fenêtre, rien de tué.
+        let killed = crate::test_support::Killed::default();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        cx.update(|_, cx| crate::gpui_tokio::init(cx));
+        let conn = cx
+            .update(|_, cx| Tokio::handle(cx))
+            .block_on(crate::test_support::fake_daemon(paths, killed.clone()));
+        ws.update(cx, |ws, cx| ws.set_connection(Arc::new(conn), cx));
+        cx.update(|window, cx| {
+            let root = shell.read(cx).focus_handle.clone();
+            window.focus(&root, cx)
+        });
+        cx.simulate_keystrokes(&app_key("w"));
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty(), "fenêtre gardée");
+        assert!(killed.lock().unwrap().is_empty(), "{killed:?}");
     }
 
     /// Un panneau « a » sans démon, focalisé, qui affiche `lines` ; ses bouts de lien.
@@ -4056,5 +4100,154 @@ mod daemon_tests {
             h.cx.debug_bounds("sidebar-sort-back").is_none(),
             "toast fermé"
         );
+    }
+
+    /// Onglets de `main` et l'actif, lus dans l'app.
+    fn tab_state(h: &mut crate::test_support::Harness) -> (Vec<String>, Option<String>) {
+        h.doc().read_with(h.cx, |doc, _| {
+            let doc = doc.doc.as_ref();
+            let tabs = doc.map(|d| d.tabs.iter().map(|t| t.id.clone()).collect());
+            (tabs.unwrap_or_default(), doc.and_then(|d| d.active.clone()))
+        })
+    }
+
+    /// La coquille sur un vrai démon, `n` onglets ouverts par ⌘T, le premier actif et focalisé ;
+    /// les actions globales (`menus::init`) posées. `None` si les binaires manquent.
+    fn with_tabs(
+        cx: &mut TestAppContext,
+        n: usize,
+    ) -> Option<(crate::test_support::Harness<'_>, Entity<Shell>)> {
+        use crate::test_support::{init, open_shell, wait};
+        let (daemon, conn) = init(cx)?;
+        cx.update(crate::menus::init);
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        for i in 1..n {
+            h.cx.simulate_keystrokes(&crate::keymap::app_key("t"));
+            wait(&mut h, "onglet ouvert", |h| tab_state(h).0.len() == i + 1);
+        }
+        let first = tab_state(&mut h).0[0].clone();
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.activate(first.clone(), w, cx));
+        wait(&mut h, "premier onglet focalisé", |h| {
+            let pane = h.pane_of(&first);
+            h.focused(&pane)
+        });
+        Some((h, shell))
+    }
+
+    /// Onglet `n` : Ctrl-n sous macOS (⌘n reste aux espaces), Alt-n ailleurs (Ctrl-n aux espaces).
+    fn tab_key(n: usize) -> String {
+        match crate::keymap::Os::current() {
+            crate::keymap::Os::MacOs => format!("ctrl-{n}"),
+            _ => format!("alt-{n}"),
+        }
+    }
+
+    /// Ctrl-2 (Alt-2 hors macOS) : deuxième onglet, depuis le terminal ; ⌘2 (Ctrl-2) n'y touche
+    /// pas, il va aux espaces ; un rang sans onglet ne fait rien.
+    #[gpui::test]
+    fn ctrl_digits_go_to_tabs_cmd_digits_to_spaces(cx: &mut TestAppContext) {
+        use crate::test_support::wait;
+        let Some((mut h, _shell)) = with_tabs(cx, 3) else {
+            return;
+        };
+        let ids = tab_state(&mut h).0;
+        h.cx.simulate_keystrokes(&tab_key(2));
+        wait(&mut h, "deuxième onglet", |h| {
+            tab_state(h).1.as_ref() == Some(&ids[1])
+        });
+        let pane = h.pane_of(&ids[1]);
+        wait(&mut h, "son panneau focalisé", |h| h.focused(&pane));
+        h.cx.simulate_keystrokes(&tab_key(9));
+        crate::test_support::frame(h.cx);
+        assert_eq!(
+            tab_state(&mut h).1.as_ref(),
+            Some(&ids[1]),
+            "pas d'onglet 9"
+        );
+        let space = match crate::keymap::Os::current() {
+            crate::keymap::Os::MacOs => "cmd-3",
+            _ => "ctrl-3",
+        };
+        h.cx.simulate_keystrokes(space);
+        crate::test_support::frame(h.cx);
+        assert_eq!(
+            tab_state(&mut h).1.as_ref(),
+            Some(&ids[1]),
+            "{space} : un espace"
+        );
+        h.cx.simulate_keystrokes(&tab_key(3));
+        wait(&mut h, "troisième onglet", |h| {
+            tab_state(h).1.as_ref() == Some(&ids[2])
+        });
+    }
+
+    /// Ctrl-PgSuiv / PgPréc (et ⌘} / ⌘{ sous macOS) : onglet suivant, précédent, en boucle.
+    #[gpui::test]
+    fn next_prev_tab_wrap(cx: &mut TestAppContext) {
+        use crate::test_support::wait;
+        let Some((mut h, _shell)) = with_tabs(cx, 3) else {
+            return;
+        };
+        let ids = tab_state(&mut h).0;
+        let mut steps = vec![
+            ("ctrl-pagedown", 1),
+            ("ctrl-pagedown", 2),
+            ("ctrl-pagedown", 0),
+            ("ctrl-pageup", 2),
+            ("ctrl-pageup", 1),
+        ];
+        if crate::keymap::Os::current() == crate::keymap::Os::MacOs {
+            steps.extend([("cmd-}", 2), ("cmd-}", 0), ("cmd-{", 2)]);
+        }
+        for (keys, at) in steps {
+            h.cx.simulate_keystrokes(keys);
+            wait(&mut h, keys, |h| tab_state(h).1.as_ref() == Some(&ids[at]));
+        }
+    }
+
+    /// ⌘W (Ctrl+Maj+W) : dans un terminal à deux panneaux, le panneau ; puis l'onglet avec son
+    /// dernier ; hors terminal, l'onglet visé (la fenêtre reste) ; sans onglet, la fenêtre.
+    #[gpui::test]
+    fn cmd_w_closes_pane_then_tab_then_window(cx: &mut TestAppContext) {
+        use crate::test_support::wait;
+        let Some((mut h, shell)) = with_tabs(cx, 2) else {
+            return;
+        };
+        let w = crate::keymap::app_key("w");
+        let ids = tab_state(&mut h).0;
+        h.cx.dispatch_action(SplitRight);
+        wait(&mut h, "scindé", |h| h.panes().len() == 2);
+        for pane in h.panes() {
+            h.ready(&pane);
+        }
+        let second = h.active().unwrap();
+        wait(&mut h, "nouveau panneau focalisé", |h| h.focused(&second));
+        h.cx.simulate_keystrokes(&w);
+        wait(&mut h, "panneau fermé", |h| h.panes().len() == 1);
+        assert_eq!(tab_state(&mut h).0, ids, "l'onglet reste");
+        let last = h.active().unwrap();
+        wait(&mut h, "dernier panneau focalisé", |h| h.focused(&last));
+        h.cx.simulate_keystrokes(&w);
+        wait(&mut h, "onglet fermé avec son dernier panneau", |h| {
+            tab_state(h).0 == ids[1..]
+        });
+        // Hors terminal : l'onglet visé, la fenêtre reste.
+        let pane = h.pane_of(&ids[1]);
+        h.ready(&pane);
+        h.cx.update(|window, cx| {
+            let root = shell.read(cx).focus_handle.clone();
+            window.focus(&root, cx)
+        });
+        h.cx.simulate_keystrokes(&w);
+        wait(&mut h, "dernier onglet fermé", |h| {
+            tab_state(h).0.is_empty()
+        });
+        assert_eq!(h.cx.windows().len(), 1, "la fenêtre reste");
+        // Sans onglet : la fenêtre.
+        h.cx.simulate_keystrokes(&w);
+        h.cx.run_until_parked();
+        assert!(h.cx.windows().is_empty(), "fenêtre fermée");
     }
 }

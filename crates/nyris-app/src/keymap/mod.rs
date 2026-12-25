@@ -32,22 +32,24 @@ struct BaseSource {
 
 impl Global for BaseSource {}
 
-/// ⌘ + chiffre sous macOS, sans Maj : la touche suit la disposition, comme les menus d'Apple (en
-/// AZERTY, ⌘1 est ⌘ sur la touche &/1, que macOS rapporte `cmd-&`). Le reste garde sa touche
-/// écrite : French-PC déplacerait ⌘- sur `)` ; avec Maj, macOS rapporte déjà le chiffre (⌘⇧& =
-/// `cmd-1`). Vaut pour les défauts comme pour `keybindings.json`, qui doivent se comparer.
+/// Sous macOS, sans Maj écrite : chiffre avec ⌘ ou Ctrl, ou `[ ] { }` avec ⌘ (Alt permis). La
+/// touche suit alors la disposition, comme les menus d'Apple : en AZERTY, ⌘1 est ⌘ sur la touche
+/// &/1, que macOS rapporte `cmd-&` ; `cmd-}` (⌘⇧] tel que macOS le livre en US) est ⌘⇧ sur $,
+/// rapporté `cmd-*` (`french_keystrokes_replay`). Le reste garde sa touche écrite : French-PC
+/// déplacerait ⌘- sur `)` ; avec Maj, macOS rapporte déjà le chiffre (⌘⇧& = `cmd-1`). Vaut pour
+/// les défauts comme pour `keybindings.json`, qui doivent se comparer.
 pub fn uses_key_equivalents(os: Os, keys: &str) -> bool {
-    let digit = |stroke: &str| {
+    let mapped = |stroke: &str| {
         Keystroke::parse_with_os(stroke, gpui::OperatingSystem::Mac).is_ok_and(|k| {
-            k.modifiers.platform
-                && !k.modifiers.shift
-                && k.key.len() == 1
-                && k.key.as_bytes()[0].is_ascii_digit()
+            let m = k.modifiers;
+            let digit = k.key.len() == 1 && k.key.as_bytes()[0].is_ascii_digit();
+            let bracket = ["[", "]", "{", "}"].contains(&k.key.as_str());
+            !m.shift && ((digit && (m.platform || m.control)) || (bracket && m.platform))
         })
     };
     os == Os::MacOs
         && keys.split_whitespace().next().is_some()
-        && keys.split_whitespace().all(digit)
+        && keys.split_whitespace().all(mapped)
 }
 
 /// Chemin de `keybindings.json`, pour l'éditeur de raccourcis et `OpenKeybindingsFile`.
@@ -139,7 +141,8 @@ fn rebuild_base(cx: &mut App) {
 }
 
 /// La disposition du clavier change (FR ↔ US) : gpui change de table de touches mais garde les
-/// raccourcis déjà lus ; ⌘0–9 sont relus (`relayout`).
+/// raccourcis déjà lus ; ceux qui suivent la disposition (`uses_key_equivalents` : ⌘0–9, Ctrl-1–9,
+/// ⌘{ ⌘}) sont relus (`relayout`).
 pub fn watch_layout(cx: &mut App) {
     cx.on_keyboard_layout_change(relayout).detach();
 }
@@ -160,6 +163,87 @@ mod tests {
     use super::*;
     use crate::commands::OpenPalette;
 
+    /// `com.apple.keylayout.French`, entrées utiles : table de `gpui_platform_macos`
+    /// (`keyboard.rs:551-588`, Apache-2.0, Zed Industries) et son `map_key_equivalent`, reproduit.
+    struct FrenchMapper(gpui_util::collections::FxHashMap<char, char>);
+
+    impl FrenchMapper {
+        fn new() -> Self {
+            let table = [
+                ('[', '^'),
+                (']', '$'),
+                ('{', '¨'),
+                ('}', '*'),
+                ('1', '&'),
+                ('2', 'é'),
+                ('3', '"'),
+                ('4', '\''),
+                ('5', '('),
+                ('6', '§'),
+                ('7', 'è'),
+                ('8', '!'),
+                ('9', 'ç'),
+                ('0', 'à'),
+            ];
+            FrenchMapper(table.into_iter().collect())
+        }
+    }
+
+    impl gpui::PlatformKeyboardMapper for FrenchMapper {
+        fn map_key_equivalent(
+            &self,
+            mut keystroke: Keystroke,
+            use_key_equivalents: bool,
+        ) -> gpui::KeybindingKeystroke {
+            let mut chars = keystroke.key.chars();
+            if use_key_equivalents
+                && let (Some(c), None) = (chars.next(), chars.next())
+                && let Some(key) = self.0.get(&c)
+            {
+                keystroke.key = key.to_string();
+            }
+            gpui::KeybindingKeystroke::from_keystroke(keystroke)
+        }
+
+        fn get_key_equivalents(&self) -> Option<&gpui_util::collections::FxHashMap<char, char>> {
+            Some(&self.0)
+        }
+    }
+
+    /// La frappe `typed`, telle que macOS la livre, déclenche-t-elle la liaison `binding` (défauts
+    /// macOS, équivalents selon `uses_key_equivalents`) lue avec `mapper` ?
+    fn fires(
+        typed: &'static str,
+        binding: &'static str,
+        mapper: &dyn gpui::PlatformKeyboardMapper,
+    ) -> bool {
+        let target = gpui::KeybindingKeystroke::new_with_mapper(
+            Keystroke::parse(binding).unwrap(),
+            uses_key_equivalents(Os::MacOs, binding),
+            mapper,
+        );
+        Keystroke::parse(typed).unwrap().should_match(&target)
+    }
+
+    /// Frappes françaises dérivées des règles de `parse_keystroke` (`gpui_platform_macos`
+    /// `events.rs:440-487`), pas enregistrées (C16) : ⌘⇧ sur ^ → `cmd-¨`, ⌘⇧ sur $ → `cmd-*` (avec
+    /// Maj, macOS rapporte le caractère et retire Maj), ⌘ sur ^ → `cmd-^`, ⌘ sur $ → `cmd-$`, Ctrl
+    /// sur & → `ctrl-&` ; ⌘⇧] US → `cmd-}`. D'où l'écriture `cmd-}` / `cmd-{` (C15). « ⌘⇧[ ] sous
+    /// AZERTY » reste à la vérification manuelle.
+    #[test]
+    fn french_keystrokes_replay() {
+        let fr = FrenchMapper::new();
+        assert!(fires("cmd-*", "cmd-}", &fr));
+        assert!(fires("cmd-¨", "cmd-{", &fr));
+        assert!(fires("ctrl-&", "ctrl-1", &fr));
+        assert!(fires("cmd-^", "cmd-[", &fr));
+        assert!(fires("cmd-$", "cmd-]", &fr));
+        assert!(!fires("cmd-*", "cmd-shift-]", &fr));
+        let us = gpui::DummyKeyboardMapper;
+        assert!(!fires("cmd-}", "cmd-shift-]", &us));
+        assert!(fires("cmd-}", "cmd-}", &us));
+    }
+
     #[test]
     fn function_keys_display_uppercase() {
         assert_eq!(key_label("⇧f6", "f6"), "⇧F6");
@@ -168,10 +252,24 @@ mod tests {
         assert_eq!(key_label("⌘f", "f"), "⌘f");
     }
 
-    /// ⌘ + chiffre sous macOS seulement, sans Maj ; ni ⌘-, ni Ctrl+chiffre, ni un autre OS.
+    /// Sous macOS seulement, sans Maj écrite : chiffre avec ⌘ ou Ctrl, crochets et accolades avec ⌘
+    /// (Alt permis) ; ni ⌘-, ni Ctrl+crochet, ni un autre OS.
     #[test]
-    fn key_equivalents_only_for_cmd_digits_on_mac() {
-        for keys in ["cmd-1", "cmd-9", "cmd-0", "cmd-alt-1", "cmd-1 cmd-2"] {
+    fn key_equivalents_on_mac_only() {
+        for keys in [
+            "cmd-1",
+            "cmd-9",
+            "cmd-0",
+            "cmd-alt-1",
+            "cmd-1 cmd-2",
+            "ctrl-1",
+            "ctrl-9",
+            "cmd-[",
+            "cmd-]",
+            "cmd-{",
+            "cmd-}",
+            "cmd-alt-[",
+        ] {
             assert!(uses_key_equivalents(Os::MacOs, keys), "{keys}");
         }
         for keys in [
@@ -179,8 +277,11 @@ mod tests {
             "cmd-=",
             "cmd-k",
             "cmd-shift-1",
-            "ctrl-1",
+            "cmd-shift-]",
+            "ctrl-[",
+            "alt-1",
             "1",
+            "[",
             "cmd-f1",
             "cmd-k cmd-1",
             "",
@@ -190,19 +291,25 @@ mod tests {
         }
         assert!(!uses_key_equivalents(Os::Linux, "cmd-1"));
         assert!(!uses_key_equivalents(Os::Windows, "ctrl-1"));
-        // Les défauts macOS concernés : ⌘0 (police) et ⌘1–9 (espaces), rien d'autre.
-        let mapped: Vec<&str> = default_bindings(Os::MacOs)
-            .into_iter()
-            .map(|(keys, ..)| keys)
-            .filter(|keys| uses_key_equivalents(Os::MacOs, keys))
-            .collect();
-        assert_eq!(
-            mapped,
-            [
-                "cmd-0", "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8",
-                "cmd-9"
-            ]
-        );
+        assert!(!uses_key_equivalents(Os::Linux, "cmd-}"));
+        // Les défauts concernés : ⌘0 (police), ⌘1–9 (espaces), Ctrl-1–9 (onglets), ⌘{ ⌘} (onglet
+        // précédent, suivant) ; aucun hors macOS.
+        let mapped = |os| {
+            let mut keys: Vec<&str> = default_bindings(os)
+                .into_iter()
+                .map(|(keys, ..)| keys)
+                .filter(|keys| uses_key_equivalents(os, keys))
+                .collect();
+            keys.sort();
+            keys
+        };
+        let mut expected: Vec<String> = (0..10).map(|n| format!("cmd-{n}")).collect();
+        expected.extend((1..10).map(|n| format!("ctrl-{n}")));
+        expected.extend(["cmd-{".into(), "cmd-}".into()]);
+        expected.sort();
+        assert_eq!(mapped(Os::MacOs), expected);
+        assert_eq!(mapped(Os::Linux), Vec::<&str>::new());
+        assert_eq!(mapped(Os::Windows), Vec::<&str>::new());
     }
 
     #[gpui::test]

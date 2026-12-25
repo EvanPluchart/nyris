@@ -452,6 +452,45 @@ impl TabArea {
         self.focus_active(window, cx);
     }
 
+    /// Onglet suivant ou précédent de la barre, en boucle (⌘} ⌘{, Ctrl-PgSuiv / PgPréc). Lecture
+    /// seule : ici seulement, comme un clic.
+    pub fn step_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tab_at(cx, |n, at| {
+            let at = at?;
+            Some(if forward {
+                (at + 1) % n
+            } else {
+                (at + n - 1) % n
+            })
+        });
+        if let Some(tab) = tab {
+            self.activate(tab, window, cx);
+        }
+    }
+
+    /// Onglet de rang `n` (1–9) ; rien s'il n'existe pas, comme ⌘1–9 pour les espaces.
+    pub fn go_to_tab(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tab_at(cx, |_, _| n.checked_sub(1)) {
+            self.activate(tab, window, cx);
+        }
+    }
+
+    /// Onglet de la barre au rang `pick(nombre d'onglets, rang du montré)` ; sans barre : aucun.
+    fn tab_at(
+        &self,
+        cx: &App,
+        pick: impl FnOnce(usize, Option<usize>) -> Option<usize>,
+    ) -> Option<String> {
+        if !self.show_bar(cx) {
+            return None;
+        }
+        let doc = self.doc.read(cx);
+        let tabs = &doc.doc.as_ref()?.tabs;
+        let shown = doc.shown().map(|t| t.id.as_str());
+        let at = tabs.iter().position(|t| Some(t.id.as_str()) == shown);
+        tabs.get(pick(tabs.len(), at)?).map(|t| t.id.clone())
+    }
+
     /// Ferme l'onglet `tab` (voir `close_tabs`).
     pub fn close_tab(&mut self, tab: String, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tabs(vec![tab], window, cx);

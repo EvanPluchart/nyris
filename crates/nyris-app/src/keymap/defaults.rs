@@ -3,19 +3,21 @@
 use gpui::{Action, NoAction};
 
 use crate::commands::{
-    AddProject, ClosePane, CloseWindow, DeleteWorkspace, FocusNextPane, FocusNextRegion,
-    FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset,
-    GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6,
-    GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, NewTerminal, NewWorkspace, NextWorkspace,
-    OpenKeybindings, OpenPalette, OpenSettings, PrevWorkspace, Quit, RenameWorkspace, SplitDown,
-    SplitRight, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
-    TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
-    ToggleSidebar,
+    AddProject, ClosePane, CloseTab, CloseWindow, DeleteWorkspace, FocusNextPane, FocusNextRegion,
+    FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, GoToTab1,
+    GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1,
+    GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7,
+    GoToWorkspace8, GoToWorkspace9, MoveTabLeft, MoveTabRight, NewTerminal, NewWorkspace, NextTab,
+    NextWorkspace, OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevWorkspace, Quit,
+    RenameTab, RenameWorkspace, SplitDown, SplitRight, TerminalCopy, TerminalFind,
+    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
+    ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar,
 };
 use crate::sidebar::nav::{
     CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, MoveDown, MoveUp, OpenMenu,
     SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleCollapse,
 };
+use crate::tab_bar::OpenMenu as OpenTabMenu;
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
 /// se calculent sans `App`).
@@ -48,11 +50,6 @@ pub type Binding = (&'static str, Box<dyn Action>, Option<&'static str>);
 pub fn default_bindings(os: Os) -> Vec<Binding> {
     let mac = os == Os::MacOs;
     let pick = |mac_keys, other_keys| if mac { mac_keys } else { other_keys };
-    let quit = match os {
-        Os::MacOs => "cmd-q",
-        Os::Linux => "ctrl-shift-q",
-        Os::Windows => "alt-f4",
-    };
     let mut bindings: Vec<Binding> = vec![
         // L'ordre compte : le dernier lié a la priorité à l'affichage (palette, barre de titre).
         // ⌘K, le raccourci annoncé partout, doit donc venir après ⌘⇧P.
@@ -81,11 +78,10 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             Box::new(FocusPrevRegion),
             None,
         ),
-        (pick("cmd-w", "ctrl-shift-w"), Box::new(CloseWindow), None),
-        (quit, Box::new(Quit), None),
-        // Panneaux de terminal (habitudes Orca) ; ⌘W ferme le panneau dans un terminal, la
-        // fenêtre ailleurs.
+        // Onglets (spec J4 §5.10) : ⌘T ouvre un onglet ; ⌘W ferme l'onglet visé (sans onglet ou
+        // barre masquée, la fenêtre), le panneau dans un terminal (`ClosePane` plus bas).
         (pick("cmd-t", "ctrl-shift-t"), Box::new(NewTerminal), None),
+        (pick("cmd-w", "ctrl-shift-w"), Box::new(CloseTab), None),
         (
             pick("cmd-d", "ctrl-shift-d"),
             Box::new(SplitRight),
@@ -197,9 +193,42 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         ("alt-up", Box::new(MoveUp), Some("Sidebar")),
         ("alt-down", Box::new(MoveDown), Some("Sidebar")),
     ];
+    // Fermer la fenêtre : ⌘⇧W ; `alt-f4` sous Windows ; sous Linux, le gestionnaire de fenêtres.
+    // Quitter : ⌘Q, Ctrl+Maj+Q sous Linux ; sous Windows, la palette ou la dernière fenêtre fermée.
+    match os {
+        Os::MacOs => {
+            bindings.push(("cmd-shift-w", Box::new(CloseWindow), None));
+            bindings.push(("cmd-q", Box::new(Quit), None));
+        }
+        Os::Linux => bindings.push(("ctrl-shift-q", Box::new(Quit), None)),
+        Os::Windows => bindings.push(("alt-f4", Box::new(CloseWindow), None)),
+    }
     if mac {
         // La touche Suppr d'un clavier Mac ; fn-⌫ est `delete`.
         bindings.push(("backspace", Box::new(DeleteSelected), Some("Sidebar")));
+        // ⌘⇧] / ⌘⇧[ tels que macOS les livre (C15) ; équivalents de touche (AZERTY : ⌘⇧ sur $ / ^).
+        bindings.push(("cmd-}", Box::new(NextTab), None));
+        bindings.push(("cmd-{", Box::new(PrevTab), None));
+        // Ctrl-R reste la recherche du shell : ⌘R sous macOS seulement.
+        bindings.push(("cmd-r", Box::new(RenameTab), None));
+        bindings.push(("backspace", Box::new(CloseTab), Some("TabBar")));
+    }
+    // Onglet suivant, précédent : le chemin qui marche sur toute disposition.
+    bindings.push(("ctrl-pagedown", Box::new(NextTab), None));
+    bindings.push(("ctrl-pageup", Box::new(PrevTab), None));
+    // Barre d'onglets focalisée (spec J4 §5.10).
+    bindings.push(("f2", Box::new(RenameTab), Some("TabBar")));
+    bindings.push(("alt-left", Box::new(MoveTabLeft), Some("TabBar")));
+    bindings.push(("alt-right", Box::new(MoveTabRight), Some("TabBar")));
+    bindings.push(("delete", Box::new(CloseTab), Some("TabBar")));
+    bindings.push(("shift-f10", Box::new(OpenTabMenu), Some("TabBar")));
+    bindings.push(("menu", Box::new(OpenTabMenu), Some("TabBar")));
+    // Champ de renommage et menu de l'onglet, posés dans la barre : ses touches n'y vont pas (M3) ;
+    // celles de l'`Input`, plus profond, l'emportent toujours.
+    for context in ["TabRename", "TabMenu"] {
+        for keys in ["delete", "backspace", "alt-left", "alt-right", "f2"] {
+            bindings.push((keys, Box::new(NoAction), Some(context)));
+        }
     }
     // ⌘1–9 : Ctrl+chiffre hors macOS, que readline ne lie pas (spec J3 §5.10).
     let jumps: [(&str, &str, Box<dyn Action>); 9] = [
@@ -214,6 +243,27 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         ("cmd-9", "ctrl-9", Box::new(GoToWorkspace9)),
     ];
     for (mac_keys, other_keys, action) in jumps {
+        bindings.push((pick(mac_keys, other_keys), action, None));
+    }
+    // Onglet 1–9 : Ctrl+chiffre sous macOS (⌘ reste aux espaces), Alt+chiffre ailleurs (Orca).
+    let tabs: [Box<dyn Action>; 9] = [
+        Box::new(GoToTab1),
+        Box::new(GoToTab2),
+        Box::new(GoToTab3),
+        Box::new(GoToTab4),
+        Box::new(GoToTab5),
+        Box::new(GoToTab6),
+        Box::new(GoToTab7),
+        Box::new(GoToTab8),
+        Box::new(GoToTab9),
+    ];
+    let mac_tabs = [
+        "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9",
+    ];
+    let other_tabs = [
+        "alt-1", "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7", "alt-8", "alt-9",
+    ];
+    for ((mac_keys, other_keys), action) in mac_tabs.into_iter().zip(other_tabs).zip(tabs) {
         bindings.push((pick(mac_keys, other_keys), action, None));
     }
     // Champ de renommage et menu posés dans la barre : ses touches de liste n'y vont pas (C7) ; le
@@ -268,8 +318,8 @@ mod tests {
 
     const ALL: [Os; 3] = [Os::MacOs, Os::Linux, Os::Windows];
 
-    /// Table de la spec J1 §5.5 (mise à jour par la spec J2 §5.7 point 7) : (macOS, Linux, Windows,
-    /// action, contexte) ; `""` : pas de raccourci sur cet OS.
+    /// Table de la spec J1 §5.5 (mise à jour par la spec J2 §5.7 point 7, puis J4 §5.10) : (macOS,
+    /// Linux, Windows, action, contexte) ; `""` : pas de raccourci sur cet OS.
     const SPEC: &[(&str, &str, &str, &str, Option<&str>)] = &[
         (
             "cmd-shift-p",
@@ -322,14 +372,135 @@ mod tests {
             "nyris::FocusPrevRegion",
             None,
         ),
+        // J4 §5.10 : ⌘W ferme l'onglet (sans onglet, la fenêtre) ; Linux laisse la fermeture de la
+        // fenêtre au gestionnaire de fenêtres ; `alt-f4` passe de Quitter à Fermer la fenêtre.
         (
             "cmd-w",
             "ctrl-shift-w",
             "ctrl-shift-w",
-            "nyris::CloseWindow",
+            "nyris::CloseTab",
             None,
         ),
-        ("cmd-q", "ctrl-shift-q", "alt-f4", "nyris::Quit", None),
+        ("cmd-shift-w", "", "alt-f4", "nyris::CloseWindow", None),
+        ("cmd-q", "ctrl-shift-q", "", "nyris::Quit", None),
+        // Onglets (J4 §5.10) : `cmd-}` / `cmd-{`, ⌘⇧] / ⌘⇧[ tels que macOS les livre (C15).
+        ("cmd-}", "", "", "nyris::NextTab", None),
+        ("cmd-{", "", "", "nyris::PrevTab", None),
+        (
+            "ctrl-pagedown",
+            "ctrl-pagedown",
+            "ctrl-pagedown",
+            "nyris::NextTab",
+            None,
+        ),
+        (
+            "ctrl-pageup",
+            "ctrl-pageup",
+            "ctrl-pageup",
+            "nyris::PrevTab",
+            None,
+        ),
+        ("ctrl-1", "alt-1", "alt-1", "nyris::GoToTab1", None),
+        ("ctrl-2", "alt-2", "alt-2", "nyris::GoToTab2", None),
+        ("ctrl-3", "alt-3", "alt-3", "nyris::GoToTab3", None),
+        ("ctrl-4", "alt-4", "alt-4", "nyris::GoToTab4", None),
+        ("ctrl-5", "alt-5", "alt-5", "nyris::GoToTab5", None),
+        ("ctrl-6", "alt-6", "alt-6", "nyris::GoToTab6", None),
+        ("ctrl-7", "alt-7", "alt-7", "nyris::GoToTab7", None),
+        ("ctrl-8", "alt-8", "alt-8", "nyris::GoToTab8", None),
+        ("ctrl-9", "alt-9", "alt-9", "nyris::GoToTab9", None),
+        ("cmd-r", "", "", "nyris::RenameTab", None),
+        // Barre d'onglets focalisée.
+        ("f2", "f2", "f2", "nyris::RenameTab", Some("TabBar")),
+        (
+            "alt-left",
+            "alt-left",
+            "alt-left",
+            "nyris::MoveTabLeft",
+            Some("TabBar"),
+        ),
+        (
+            "alt-right",
+            "alt-right",
+            "alt-right",
+            "nyris::MoveTabRight",
+            Some("TabBar"),
+        ),
+        (
+            "delete",
+            "delete",
+            "delete",
+            "nyris::CloseTab",
+            Some("TabBar"),
+        ),
+        ("backspace", "", "", "nyris::CloseTab", Some("TabBar")),
+        (
+            "shift-f10",
+            "shift-f10",
+            "shift-f10",
+            "tab_bar::OpenMenu",
+            Some("TabBar"),
+        ),
+        ("menu", "menu", "menu", "tab_bar::OpenMenu", Some("TabBar")),
+        // Champ de renommage et menu de l'onglet, posés dans la barre : ses touches n'y vont pas (M3).
+        (
+            "delete",
+            "delete",
+            "delete",
+            "zed::NoAction",
+            Some("TabRename"),
+        ),
+        (
+            "backspace",
+            "backspace",
+            "backspace",
+            "zed::NoAction",
+            Some("TabRename"),
+        ),
+        (
+            "alt-left",
+            "alt-left",
+            "alt-left",
+            "zed::NoAction",
+            Some("TabRename"),
+        ),
+        (
+            "alt-right",
+            "alt-right",
+            "alt-right",
+            "zed::NoAction",
+            Some("TabRename"),
+        ),
+        ("f2", "f2", "f2", "zed::NoAction", Some("TabRename")),
+        (
+            "delete",
+            "delete",
+            "delete",
+            "zed::NoAction",
+            Some("TabMenu"),
+        ),
+        (
+            "backspace",
+            "backspace",
+            "backspace",
+            "zed::NoAction",
+            Some("TabMenu"),
+        ),
+        (
+            "alt-left",
+            "alt-left",
+            "alt-left",
+            "zed::NoAction",
+            Some("TabMenu"),
+        ),
+        (
+            "alt-right",
+            "alt-right",
+            "alt-right",
+            "zed::NoAction",
+            Some("TabMenu"),
+        ),
+        ("f2", "f2", "f2", "zed::NoAction", Some("TabMenu")),
         (
             "cmd-t",
             "ctrl-shift-t",
@@ -826,5 +997,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Alt-←/→ déplacent l'onglet dans la barre seulement : jamais là où l'`Input` du kit les lie
+    /// (mot précédent, suivant), ni hors de la barre ; inertes dans son champ et son menu.
+    #[gpui::test]
+    fn alt_arrows_only_in_tab_bar(cx: &mut gpui::TestAppContext) {
+        for os in ALL {
+            let mut found: Vec<(&str, &str, Option<&str>)> = default_bindings(os)
+                .iter()
+                .filter(|(keys, ..)| ["alt-left", "alt-right"].contains(keys))
+                .map(|(keys, action, context)| (*keys, action.name(), *context))
+                .collect();
+            found.sort();
+            assert_eq!(
+                found,
+                [
+                    ("alt-left", "nyris::MoveTabLeft", Some("TabBar")),
+                    ("alt-left", "zed::NoAction", Some("TabMenu")),
+                    ("alt-left", "zed::NoAction", Some("TabRename")),
+                    ("alt-right", "nyris::MoveTabRight", Some("TabBar")),
+                    ("alt-right", "zed::NoAction", Some("TabMenu")),
+                    ("alt-right", "zed::NoAction", Some("TabRename")),
+                ],
+                "{os:?}"
+            );
+        }
+        // Le kit les lie bien dans un champ (`Input`), un contexte que `TabBar` ne recoupe pas.
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let kit: Vec<String> = keymap
+                .bindings()
+                .filter(|b| {
+                    let keys: Vec<String> = b
+                        .keystrokes()
+                        .iter()
+                        .map(|k| k.inner().unparse(gpui::OperatingSystem::Linux))
+                        .collect();
+                    keys == ["alt-left"] || keys == ["alt-right"]
+                })
+                .filter_map(|b| b.predicate().map(|p| p.to_string()))
+                .collect();
+            assert!(!kit.is_empty(), "le kit ne lie plus Alt-←/→");
+            assert!(kit.iter().all(|p| !p.contains("TabBar")), "{kit:?}");
+        });
     }
 }
