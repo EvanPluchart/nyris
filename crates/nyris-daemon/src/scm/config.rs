@@ -11,7 +11,7 @@ use super::admission::Queue;
 use super::exec::{GitCmd, Kind, SSH_COMMAND};
 use crate::projects::err;
 use crate::projects::git::{self, GIT_TIMEOUT};
-use crate::projects::orca_import::sha256_hex;
+use sha2::{Digest, Sha256};
 
 /// Une ligne de `git config --list --show-origin --show-scope -z`. `scope` : `system`, `global`, `local`,
 /// `worktree`, `command`, ou `submodule` (configuration d'un sous-module, relevée à part). Section et nom
@@ -25,7 +25,9 @@ pub(crate) struct ConfigEntry {
 }
 
 /// `scope\0origin\0key\nvalue\0`… (une clé sans `=` n'a pas de `\n`). `None` : sortie qui n'a pas
-/// exactement cette forme ; le relevé est alors refusé, jamais lu à moitié.
+/// exactement cette forme, ou clé ou valeur hors UTF-8 ; le relevé est alors refusé, jamais lu à moitié ni
+/// réécrit (`hook."\xff".command` lu `lossy` échapperait à la neutralisation). `origin`, pour l'affichage
+/// seul, est lu `lossy`.
 pub(crate) fn parse_config_list(z: &[u8]) -> Option<Vec<ConfigEntry>> {
     if z.is_empty() {
         return Some(Vec::new());
@@ -34,7 +36,7 @@ pub(crate) fn parse_config_list(z: &[u8]) -> Option<Vec<ConfigEntry>> {
     if !fields.len().is_multiple_of(3) {
         return None;
     }
-    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let strict = |b: &[u8]| String::from_utf8(b.to_vec()).ok();
     fields
         .chunks(3)
         .map(|f| {
@@ -51,9 +53,9 @@ pub(crate) fn parse_config_list(z: &[u8]) -> Option<Vec<ConfigEntry>> {
             (!key.is_empty()).then_some(())?;
             Some(ConfigEntry {
                 scope: scope.to_owned(),
-                origin: text(f[1]),
-                key: text(key),
-                value: text(value),
+                origin: String::from_utf8_lossy(f[1]).into_owned(),
+                key: strict(key)?,
+                value: strict(value)?,
             })
         })
         .collect()
@@ -110,36 +112,81 @@ pub(crate) fn is_executable(key: &str, value: &str) -> bool {
         | ("gpg", Some(_), "defaultkeycommand")
         | ("sequence", None, "editor")
         | ("merge", Some(_), "driver")
-        | ("remote", Some(_), "uploadpack" | "receivepack") => true,
+        | ("remote", Some(_), "uploadpack" | "receivepack")
+        // Hors de la liste de la spec (revue de sécurité) : crochets par configuration (git 2.46 et plus),
+        // commande lue par `gc` et `repack`.
+        | ("hook", Some(_), "command")
+        | ("gc", None, "recentobjectshook") => true,
         ("submodule", Some(_), "update") => value.starts_with('!'),
         _ => false,
     }
 }
 
+/// Derniers mots d'un nom de clé qui lance probablement une commande.
+const COMMAND_SUFFIXES: [&str; 6] = ["command", "cmd", "hook", "program", "helper", "driver"];
+
+/// Clé locale qui a l'air de lancer une commande sans être dans `is_executable` ni connue sans danger :
+/// Nyris ne sait pas la neutraliser, et refuse tout git d'un emplacement non approuvé qui la porte.
+pub(crate) fn is_unknown_command(key: &str, value: &str) -> bool {
+    let (section, _, name) = parts(key);
+    // Lu seulement en configuration protégée (spec §5.2), jamais en portée locale.
+    let safe = section == "uploadpack" && name == "packobjectshook";
+    !safe && !is_executable(key, value) && COMMAND_SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
 /// Relevé d'un emplacement.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Classified {
-    /// Clés exécutables de portée `local`, `worktree` (inclusions comprises) ou `submodule`.
+    /// Clés exécutables (ou à commande inconnue, `is_unknown_command`) de portée `local`, `worktree`
+    /// (inclusions comprises) ou `submodule`.
     pub keys: Vec<ConfigEntry>,
     /// Crochets de `<common>/hooks` (et de chaque sous-module, `modules/<x>/hooks/<nom>`) hors `*.sample`,
-    /// puis `core.hooksPath=<v>` de portée locale, worktree ou sous-module.
+    /// puis `core.hooksPath=<v>` de portée locale, worktree ou sous-module : pour l'affichage.
     pub hooks: Vec<String>,
+    /// `(crochet, SHA-256 de son contenu)` de chaque fichier de ces dossiers, et de ceux des `core.hooksPath`
+    /// non de confiance résolus : un crochet ajouté ou changé redemande l'approbation.
+    pub hook_files: Vec<(String, String)>,
     /// Clés exécutables de confiance (`system`, `global`, et `command` : l'environnement du démon), dans
     /// l'ordre de git.
     pub global: Vec<ConfigEntry>,
 }
 
 impl Classified {
-    /// SHA-256 des couples `clé=valeur` de `keys`, triés, séparés par NUL (une valeur peut contenir
-    /// `\n`) ; ni les crochets, ni les clés de confiance.
+    /// SHA-256, en hexadécimal, de `keys` (couples triés), `hooks` et `hook_files` (triés), chaque champ
+    /// préfixé de sa longueur (u64 grand-boutiste) : aucun contenu ne se fait passer pour deux champs. Ni
+    /// l'ordre, ni les clés de confiance n'y entrent.
     pub(crate) fn hash(&self) -> String {
-        let mut pairs: Vec<String> = self
-            .keys
+        let mut keys: Vec<[&str; 2]> = self.keys.iter().map(|e| [&*e.key, &*e.value]).collect();
+        let mut hooks: Vec<[&str; 1]> = self.hooks.iter().map(|h| [&**h]).collect();
+        let mut files: Vec<[&str; 2]> = self.hook_files.iter().map(|(n, d)| [&**n, &**d]).collect();
+        keys.sort();
+        hooks.sort();
+        files.sort();
+        let mut buf = Vec::new();
+        let mut put = |b: &[u8]| {
+            buf.extend((b.len() as u64).to_be_bytes());
+            buf.extend(b);
+        };
+        let sections: [(&str, Vec<&[&str]>); 3] = [
+            ("keys", keys.iter().map(|k| &k[..]).collect()),
+            ("hooks", hooks.iter().map(|h| &h[..]).collect()),
+            ("hook_files", files.iter().map(|f| &f[..]).collect()),
+        ];
+        for (name, rows) in sections {
+            put(name.as_bytes());
+            put(rows.len().to_string().as_bytes());
+            for field in rows.into_iter().flatten() {
+                put(field.as_bytes());
+            }
+        }
+        hex(&Sha256::digest(&buf))
+    }
+
+    /// Première clé que Nyris ne sait pas neutraliser (`is_unknown_command`).
+    pub(crate) fn unknown(&self) -> Option<&ConfigEntry> {
+        self.keys
             .iter()
-            .map(|e| format!("{}={}", e.key, e.value))
-            .collect();
-        pairs.sort();
-        sha256_hex(&pairs.join("\0"))
+            .find(|e| is_unknown_command(&e.key, &e.value))
     }
 
     /// Rien à approuver : ni clé exécutable, ni crochet.
@@ -171,11 +218,10 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
     let mut entries = parse_config_list(&out).ok_or_else(|| unreadable(workspace))?;
     let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     let common = read(workspace, common.iter().map(OsString::from).collect()).await?;
-    let common = git::line(String::from_utf8_lossy(&common).into_owned())?;
-    let mut c = Classified {
-        hooks: hook_names(&common.join("hooks"), ""),
-        ..Default::default()
-    };
+    let common = String::from_utf8(common).map_err(|_| unreadable(workspace))?;
+    let common = git::line(common)?;
+    let mut c = Classified::default();
+    c.add_hooks(&common.join("hooks"), "");
     let mut modules = Vec::new();
     module_dirs(&common.join("modules"), &mut modules);
     for dir in modules {
@@ -195,18 +241,34 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
         for e in &mut sub {
             e.scope = "submodule".into();
         }
-        entries.extend(sub);
         let rel = dir.strip_prefix(&common).unwrap_or(&dir);
         let rel = rel.to_string_lossy().replace('\\', "/");
-        c.hooks
-            .extend(hook_names(&dir.join("hooks"), &format!("{rel}/hooks/")));
+        c.add_hooks(&dir.join("hooks"), &format!("{rel}/hooks/"));
+        // `core.hooksPath` relatif : depuis l'arbre du sous-module (`core.worktree`, relatif à son dossier git).
+        let tree = sub
+            .iter()
+            .rfind(|e| e.key.eq_ignore_ascii_case("core.worktree"));
+        let tree = tree.map_or_else(|| dir.clone(), |e| dir.join(&e.value));
+        for e in sub.iter().filter(|e| is_hooks_path(&e.key)) {
+            c.add_files(
+                &hooks_dir(&e.value, &tree),
+                &format!("{rel}:core.hooksPath={}/", e.value),
+            );
+        }
+        entries.extend(sub);
     }
     let mut hooks_paths = Vec::new();
     for e in entries {
         let untrusted = matches!(e.scope.as_str(), "local" | "worktree" | "submodule");
-        let (section, _, name) = parts(&e.key);
-        if untrusted && section == "core" && name == "hookspath" {
+        if untrusted && is_hooks_path(&e.key) {
+            if e.scope != "submodule" {
+                // Relatif : depuis l'arbre de travail, où git lance les crochets.
+                let dir = hooks_dir(&e.value, workspace);
+                c.add_files(&dir, &format!("core.hooksPath={}/", e.value));
+            }
             hooks_paths.push(format!("core.hooksPath={}", e.value));
+        } else if untrusted && is_unknown_command(&e.key, &e.value) {
+            c.keys.push(e);
         } else if is_executable(&e.key, &e.value) {
             if untrusted {
                 c.keys.push(e);
@@ -219,19 +281,54 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
     Ok(c)
 }
 
-/// Crochets de `dir` (fichiers hors `*.sample`), triés, préfixés par `prefix`.
-fn hook_names(dir: &Path, prefix: &str) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
+impl Classified {
+    /// Crochets de `dir` : noms (`hooks`) et contenus (`hook_files`).
+    fn add_hooks(&mut self, dir: &Path, prefix: &str) {
+        let files = hook_files(dir, prefix);
+        self.hooks.extend(files.iter().map(|(n, _)| n.clone()));
+        self.hook_files.extend(files);
+    }
+
+    /// Contenus seuls (`hook_files`) : le dossier d'un `core.hooksPath`, affiché par sa valeur.
+    fn add_files(&mut self, dir: &Path, prefix: &str) {
+        self.hook_files.extend(hook_files(dir, prefix));
+    }
+}
+
+fn is_hooks_path(key: &str) -> bool {
+    key.eq_ignore_ascii_case("core.hookspath")
+}
+
+/// Dossier d'un `core.hooksPath` : `~/` depuis `HOME`, relatif depuis `base`.
+fn hooks_dir(value: &str, base: &Path) -> PathBuf {
+    match (value.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => base.join(value),
+    }
+}
+
+/// `(préfixe + nom, SHA-256 du contenu)` des crochets de `dir` (fichiers hors `*.sample`, liens suivis pour
+/// le contenu), triés. Un fichier illisible a l'empreinte `unreadable`.
+fn hook_files(dir: &Path, prefix: &str) -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.ends_with(".sample"))
-        .map(|n| format!("{prefix}{n}"))
+        .filter(|e| !e.file_name().to_string_lossy().ends_with(".sample"))
+        .map(|e| {
+            let name = format!("{prefix}{}", e.file_name().to_string_lossy());
+            let sum = std::fs::read(e.path())
+                .map_or_else(|_| "unreadable".to_owned(), |b| hex(&Sha256::digest(&b)));
+            (name, sum)
+        })
         .collect();
-    names.sort();
-    names
+    files.sort();
+    files
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Dossiers git des sous-modules sous `dir` (`<common>/modules`) : un dossier qui a `HEAD` et `config` en
@@ -256,10 +353,11 @@ fn module_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Ce qu'un git d'un emplacement non approuvé reçoit en plus : `config` en `-c`, `env`, et `packs`.
+/// Ce qu'un git d'un emplacement non approuvé reçoit en plus : `config` (`GitCmd.config`, par
+/// `GIT_CONFIG_KEY_<n>`), `env`, et `packs`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Neutral {
-    pub config: Vec<String>,
+    pub config: Vec<(String, String)>,
     pub env: Vec<(String, String)>,
     /// `--upload-pack=git-upload-pack` (fetch, pull, ls-remote) et `--receive-pack=git-receive-pack`
     /// (push) : `-c remote.<n>.uploadpack=` ne passe pas devant la valeur locale (git garde la première).
@@ -287,7 +385,7 @@ impl Neutral {
 
 /// Neutralisation d'un emplacement non approuvé (pure), sans casser la configuration de confiance :
 /// - toujours : crochets coupés (`core.hooksPath` vers un dossier vide de Nyris), sous-modules jamais
-///   parcourus (leur `uploadpack` ne reçoit pas `--upload-pack`), et `packs` ;
+///   parcourus (leur `uploadpack` ne reçoit pas `--upload-pack`), ni `gc --auto` ni maintenance, et `packs` ;
 /// - `credential.helper`, `credential.<url>.helper` : un seul `credential.helper=` (il vide la liste pour
 ///   toute URL), puis chaque aide de confiance, générale ou par URL, dans son ordre. Un
 ///   `credential.<url>.helper=` vide aussi les aides générales : jamais après elles ;
@@ -296,13 +394,19 @@ impl Neutral {
 /// - `core.fsmonitor` commande : `core.fsmonitor=false` ;
 /// - filtre `x` : `clean`, `smudge`, `process` vides, `required=false` ;
 /// - `remote.<n>.uploadpack|receivepack` : par `packs` ;
-/// - les autres : `<clé>=`.
+/// - crochet `hook.<n>.command` : `hook.<n>.enabled=false`, commande vide ;
+/// - les autres : `<clé>=` (une clé `is_unknown_command` fait refuser l'emplacement, `scm::read_location`).
 pub(crate) fn neutralize(c: &Classified) -> Neutral {
+    let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
     let mut config = vec![
-        format!("core.hooksPath={}", git::no_hooks_dir().display()),
-        "submodule.recurse=false".to_owned(),
-        "fetch.recurseSubmodules=false".to_owned(),
-        "push.recurseSubmodules=no".to_owned(),
+        pair("core.hooksPath", &git::no_hooks_dir().to_string_lossy()),
+        pair("submodule.recurse", "false"),
+        pair("fetch.recurseSubmodules", "false"),
+        pair("push.recurseSubmodules", "no"),
+        // Un `gc --auto` ou une maintenance lancés par un fetch liraient la configuration locale
+        // (`gc.recentObjectsHook`, tâches de maintenance) hors de toute neutralisation.
+        pair("gc.auto", "0"),
+        pair("maintenance.auto", "false"),
     ];
     let mut env = Vec::new();
     let kind = |e: &ConfigEntry| {
@@ -310,13 +414,14 @@ pub(crate) fn neutralize(c: &Classified) -> Neutral {
         format!("{section}.{name}")
     };
     if c.keys.iter().any(|e| kind(e) == "credential.helper") {
-        config.push("credential.helper=".to_owned());
+        config.push(pair("credential.helper", ""));
         let trusted = c.global.iter().filter(|e| kind(e) == "credential.helper");
-        config.extend(trusted.map(|e| format!("{}={}", e.key, e.value)));
+        config.extend(trusted.map(|e| (e.key.clone(), e.value.clone())));
     }
-    let add = |config: &mut Vec<String>, pair: String| {
-        if !config.contains(&pair) {
-            config.push(pair);
+    let add = |config: &mut Vec<(String, String)>, key: String, value: &str| {
+        let entry = (key, value.to_owned());
+        if !config.contains(&entry) {
+            config.push(entry);
         }
     };
     let mut env_once = |var: &str, value: String| {
@@ -334,7 +439,7 @@ pub(crate) fn neutralize(c: &Classified) -> Neutral {
                 env_once("GIT_SSH_COMMAND", ssh);
             }
             ("core", None, "gitproxy") => env_once("GIT_PROXY_COMMAND", String::new()),
-            ("core", None, "fsmonitor") => add(&mut config, "core.fsmonitor=false".to_owned()),
+            ("core", None, "fsmonitor") => add(&mut config, "core.fsmonitor".into(), "false"),
             ("filter", Some(driver), _) => {
                 for (name, value) in [
                     ("clean", ""),
@@ -342,10 +447,15 @@ pub(crate) fn neutralize(c: &Classified) -> Neutral {
                     ("process", ""),
                     ("required", "false"),
                 ] {
-                    add(&mut config, format!("filter.{driver}.{name}={value}"));
+                    add(&mut config, format!("filter.{driver}.{name}"), value);
                 }
             }
-            _ => add(&mut config, format!("{}=", e.key)),
+            // `core.hooksPath` ne coupe pas un crochet par configuration (vérifié).
+            ("hook", Some(hook), _) => {
+                add(&mut config, format!("hook.{hook}.enabled"), "false");
+                add(&mut config, format!("hook.{hook}.command"), "");
+            }
+            _ => add(&mut config, e.key.clone(), ""),
         }
     }
     Neutral {
@@ -430,6 +540,26 @@ local\0file:.git/config\0y.flag\0";
         assert!(exec("diff.external", "x") && exec("diff.a.command", "x"));
         assert!(exec("gpg.ssh.program", "x") && exec("gpg.program", "x"));
         assert!(!exec("remote.o.url", "x") && !exec("diff.a.binary", "true"));
+        assert!(exec("hook.lint.command", "x") && exec("gc.recentObjectsHook", "x"));
+        assert!(!exec("hook.lint.event", "pre-commit"));
+        // Inconnues à commande : refusées non approuvées ; connues ou sans danger : non.
+        for key in [
+            "trailer.x.cmd",
+            "difftool.t.cmd",
+            "sendemail.tocmd",
+            "x.y.helper",
+            "a.driver",
+        ] {
+            assert!(is_unknown_command(key, "x"), "{key}");
+        }
+        for key in [
+            "hook.x.command",
+            "uploadpack.packObjectsHook",
+            "core.hooksPath",
+            "user.name",
+        ] {
+            assert!(!is_unknown_command(key, "x"), "{key}");
+        }
     }
 
     fn entry_at(scope: &str, origin: &str, key: &str, value: &str) -> ConfigEntry {
@@ -439,21 +569,26 @@ local\0file:.git/config\0y.flag\0";
         }
     }
 
+    /// `clé=valeur` de chaque surcharge, pour comparer.
+    fn flat(n: &Neutral) -> Vec<String> {
+        n.config.iter().map(|(k, v)| format!("{k}={v}")).collect()
+    }
+
     #[test]
     fn neutralize_keeps_global_helpers() {
         let c = Classified {
             keys: vec![entry("local", "credential.helper", "evil")],
             hooks: Vec::new(),
+            hook_files: Vec::new(),
             global: vec![
                 entry("system", "credential.helper", "manager"),
                 entry("global", "credential.helper", "osxkeychain"),
             ],
         };
         let helpers = |n: &Neutral| -> Vec<String> {
-            n.config
-                .iter()
+            flat(n)
+                .into_iter()
                 .filter(|p| p.starts_with("credential."))
-                .cloned()
                 .collect()
         };
         let n = neutralize(&c);
@@ -470,6 +605,7 @@ local\0file:.git/config\0y.flag\0";
         let c = Classified {
             keys: vec![entry("local", "credential.https://h.com.helper", "evil")],
             hooks: Vec::new(),
+            hook_files: Vec::new(),
             global: vec![
                 entry("global", "credential.helper", "osxkeychain"),
                 entry("global", "credential.https://github.com.helper", ""),
@@ -494,6 +630,7 @@ local\0file:.git/config\0y.flag\0";
             let c = Classified {
                 keys: vec![entry("local", "core.sshcommand", "evil")],
                 hooks: Vec::new(),
+                hook_files: Vec::new(),
                 global,
             };
             neutralize(&c).env
@@ -519,11 +656,15 @@ local\0file:.git/config\0y.flag\0";
                 entry("local", "diff.a.textconv", "cat"),
                 entry("local", "core.gitproxy", "p"),
                 entry("local", "remote.o.uploadpack", "x"),
+                entry("local", "hook.lint.command", "x"),
+                entry("local", "gc.recentobjectshook", "x"),
             ],
             hooks: vec!["pre-commit".into()],
+            hook_files: Vec::new(),
             global: Vec::new(),
         };
         let n = neutralize(&c);
+        let config = flat(&n);
         assert!(n.packs);
         assert_eq!(n.env, [("GIT_PROXY_COMMAND".to_owned(), String::new())]);
         for pair in [
@@ -533,23 +674,31 @@ local\0file:.git/config\0y.flag\0";
             "filter.Crypt.process=",
             "filter.Crypt.required=false",
             "fetch.recurseSubmodules=false",
+            "hook.lint.enabled=false",
+            "hook.lint.command=",
+            "gc.recentobjectshook=",
+            "gc.auto=0",
+            "maintenance.auto=false",
         ] {
-            assert!(
-                n.config.contains(&pair.to_owned()),
-                "{pair} : {:?}",
-                n.config
-            );
+            assert!(config.contains(&pair.to_owned()), "{pair} : {config:?}");
         }
         assert_eq!(
-            n.config.iter().filter(|p| *p == "diff.a.textconv=").count(),
+            config.iter().filter(|p| *p == "diff.a.textconv=").count(),
             1
         );
-        assert!(n.config[0].starts_with("core.hooksPath="));
+        assert!(config[0].starts_with("core.hooksPath="));
         assert!(
-            !n.config
+            !config
                 .iter()
                 .any(|p| p.contains("uploadpack") || p.contains("gitproxy"))
         );
+        // Une clé à `=` reste entière, valeur à part.
+        let eq = Classified {
+            keys: vec![entry("local", "filter.a=b.clean", "x")],
+            ..Default::default()
+        };
+        let pair = ("filter.a=b.clean".to_owned(), String::new());
+        assert!(neutralize(&eq).config.contains(&pair));
         assert!(ssh_configured(&Classified {
             global: vec![entry("global", "core.sshcommand", "x")],
             ..Default::default()
@@ -640,7 +789,7 @@ local\0file:.git/config\0y.flag\0";
     }
 
     #[test]
-    fn hash_ignores_hooks() {
+    fn hash_covers_hooks() {
         let keys = vec![
             entry("local", "diff.a.textconv", "cat"),
             entry("local", "core.editor", "vi"),
@@ -651,21 +800,26 @@ local\0file:.git/config\0y.flag\0";
         };
         let mut b = Classified {
             keys: keys.into_iter().rev().collect(),
-            hooks: vec!["pre-commit".into(), "core.hooksPath=.husky".into()],
             global: vec![entry("global", "credential.helper", "x")],
+            ..Default::default()
         };
-        assert_eq!(
-            a.hash(),
-            b.hash(),
-            "ni l'ordre, ni les crochets, ni le global"
-        );
+        assert_eq!(a.hash(), b.hash(), "ni l'ordre, ni le global");
         assert!(Classified::default().is_empty());
+        b.hooks = vec!["core.hooksPath=.husky".into()];
         assert!(!b.is_empty());
+        assert_ne!(a.hash(), b.hash(), "valeur de core.hooksPath");
+        let mut c = a.clone();
+        c.hook_files = vec![("pre-commit".into(), "1".into())];
+        assert_ne!(a.hash(), c.hash(), "crochet ajouté");
+        let mut d = c.clone();
+        d.hook_files[0].1 = "2".into();
+        assert_ne!(c.hash(), d.hash(), "contenu changé");
         b.keys[0].value = "vim".into();
+        b.hooks.clear();
         assert_ne!(a.hash(), b.hash());
-        // NUL sépare : une valeur à `\n` ne se fait pas passer pour deux couples.
+        // Longueurs en tête : ni une valeur à `\n` ou NUL, ni un nom à `=`, ne se font passer pour deux champs.
         let one = Classified {
-            keys: vec![entry("local", "core.editor", "a\ndiff.a.textconv=b")],
+            keys: vec![entry("local", "core.editor", "a\0diff.a.textconv=b")],
             ..Default::default()
         };
         let two = Classified {
@@ -675,6 +829,15 @@ local\0file:.git/config\0y.flag\0";
             ],
             ..Default::default()
         };
+        let three = Classified {
+            hook_files: vec![("a".into(), "bc".into())],
+            ..Default::default()
+        };
+        let four = Classified {
+            hook_files: vec![("ab".into(), "c".into())],
+            ..Default::default()
+        };
+        assert_ne!(three.hash(), four.hash());
         assert_ne!(one.hash(), two.hash());
     }
 }

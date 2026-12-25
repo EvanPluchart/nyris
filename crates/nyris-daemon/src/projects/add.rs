@@ -318,18 +318,15 @@ pub(crate) async fn create(
         };
         return Err(e);
     }
-    // `git init` de Nyris : emplacement approuvé dès sa déclaration (spec §5.2).
-    let classified = if as_folder {
-        None
-    } else {
-        let c = scm::config::classify(&target).await;
-        c.inspect_err(|e| tracing::warn!(code = %e.code, "new repo not approved: {}", e.message))
-            .ok()
-    };
     let found = inspect(&target, as_folder).await?;
     let written = declare(projects, &found, "provisioned")?;
-    if let (Some(checkout_id), Some(c)) = (&written.1, &classified) {
-        scm::approve_created(projects, checkout_id, c);
+    // `git init` de Nyris : emplacement approuvé dès sa déclaration (spec §5.2). Sans relevé : `ProjectCreate`
+    // tient la barrière d'écriture, et `init` puis un commit vide n'écrivent aucune clé exécutable (un
+    // `init.templateDir` global qui en sèmerait redemanderait une fois).
+    if let Some(checkout_id) = &written.1
+        && !as_folder
+    {
+        scm::approve_created(projects, checkout_id, &scm::config::Classified::default());
     }
     Ok(announce(projects, written).await)
 }

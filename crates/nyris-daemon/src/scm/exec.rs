@@ -71,11 +71,12 @@ pub(crate) enum Kind {
     Net,
 }
 
-/// Un git de J5 : `git -c core.quotePath=false [-c <config>]… <args> [-- <operands>]` dans `cwd`.
+/// Un git de J5 : `git -c core.quotePath=false <args> [-- <operands>]` dans `cwd`, `config` en plus.
 pub(crate) struct GitCmd {
     pub cwd: PathBuf,
-    /// `k=v`, chacun passé en `-c` avant la sous-commande.
-    pub config: Vec<String>,
+    /// `(clé, valeur)`, passées par `GIT_CONFIG_KEY_<n>` et `GIT_CONFIG_VALUE_<n>` à la suite de celles
+    /// héritées, jamais en `-c` : `-c k=v` coupe au premier `=`, et une clé peut en contenir (`filter.a=b.clean`).
+    pub config: Vec<(String, String)>,
     pub args: Vec<OsString>,
     /// Chemins ou URL venus de l'utilisateur, après `--` : jamais lus comme options.
     pub operands: Vec<OsString>,
@@ -124,9 +125,6 @@ impl GitCmd {
             Kind::Net => Mode::Net,
         };
         let mut args: Vec<OsString> = vec!["-c".into(), "core.quotePath=false".into()];
-        for pair in &self.config {
-            args.extend(["-c".into(), pair.into()]);
-        }
         args.extend(self.args);
         let operands: Vec<&OsStr> = self.operands.iter().map(OsString::as_os_str).collect();
         // Sous test, `command` et `lookup` lisent l'environnement de ce fil (runtime à un fil).
@@ -137,8 +135,11 @@ impl GitCmd {
             _ => base_env(|var| lookup(&self.env, var), false, background),
         };
         let mut cmd = git::command(&self.cwd, &args, &operands, mode);
+        let config = config_env(&self.env, &self.config);
         cmd.envs(env);
         cmd.envs(self.env);
+        // Après `env` de l'appelant : un `GIT_CONFIG_COUNT` posé là est compté, jamais écrasant.
+        cmd.envs(config);
         // Tout genre : une lecture d'un clone partiel peut récupérer un objet manquant chez son distant.
         cmd.env("GIT_ALLOW_PROTOCOL", TRANSPORTS);
         let permit = super::admission()
@@ -159,6 +160,26 @@ impl GitCmd {
         let stderr = redact(&stderr, None).into_bytes();
         Ok(Output { stderr, ..out })
     }
+}
+
+/// `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>` de `config`, numérotées après celles
+/// héritées (`lookup`) ; rien si `config` est vide. Un compte hérité illisible est remplacé.
+fn config_env(extra: &[(String, String)], config: &[(String, String)]) -> Vec<(String, String)> {
+    if config.is_empty() {
+        return Vec::new();
+    }
+    let inherited = lookup(extra, "GIT_CONFIG_COUNT").and_then(|n| n.trim().parse::<usize>().ok());
+    let first = inherited.unwrap_or(0);
+    let mut env = Vec::with_capacity(config.len() * 2 + 1);
+    for (i, (key, value)) in config.iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{}", first + i), key.clone()));
+        env.push((format!("GIT_CONFIG_VALUE_{}", first + i), value.clone()));
+    }
+    env.push((
+        "GIT_CONFIG_COUNT".to_owned(),
+        (first + config.len()).to_string(),
+    ));
+    env
 }
 
 /// Environnement de tout git réseau (`GitCmd` en `Net`, `git::git` en `Mode::Net`) : `base_env`, transports

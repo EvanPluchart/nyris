@@ -105,7 +105,15 @@ pub(crate) struct Reader {
 
 /// `Reader` de l'espace `workspace_id` : version de git, relevé, neutralisation. Jamais
 /// `git_trust_required` : une lecture neutralise au lieu de demander.
+// ponytail: sans appelant hors des tests jusqu'à la tâche 4 (lectures de statut).
+#[allow(dead_code)]
 pub(crate) async fn reader(ctx: &OpCtx, workspace_id: &str) -> Result<Reader, v1::Error> {
+    let (path, checkout_id) = workspace_location(ctx, workspace_id)?;
+    read_location(&ctx.projects, path, checkout_id).await
+}
+
+/// Dossier et checkout de l'espace `workspace_id`, git assez récent.
+fn workspace_location(ctx: &OpCtx, workspace_id: &str) -> Result<(PathBuf, String), v1::Error> {
     version::require_git(ctx.projects.scm.git_version())?;
     let (path, checkout_id) = {
         let db = ctx.projects.db();
@@ -127,12 +135,32 @@ pub(crate) async fn reader(ctx: &OpCtx, workspace_id: &str) -> Result<Reader, v1
         })?;
         (PathBuf::from(w.path), checkout_id)
     };
-    read_location(&ctx.projects, path, checkout_id).await
+    Ok((path, checkout_id))
 }
 
 /// `Reader` de `path`, espace du checkout `checkout_id` (sans contrôle de version : la création d'un
-/// espace, en J3, s'en sert aussi). Le relevé met à jour `Checkout.git_trust`.
+/// espace, en J3, s'en sert aussi). Le relevé met à jour `Checkout.git_trust`. Non approuvé avec une clé
+/// que Nyris ne sait pas neutraliser : `git_config_unknown`, aucun git ne doit tourner là.
 pub(crate) async fn read_location(
+    projects: &Projects,
+    path: PathBuf,
+    checkout_id: String,
+) -> Result<Reader, v1::Error> {
+    let r = located(projects, path, checkout_id).await?;
+    if let Some(e) = r.classified.unknown().filter(|_| !r.approved) {
+        return Err(err(
+            "git_config_unknown",
+            format!(
+                "unapproved repository sets {}, which Nyris cannot neutralize: approve it first",
+                e.key
+            ),
+        ));
+    }
+    Ok(r)
+}
+
+/// Relevé, approbation et neutralisation de `path`, sans refus.
+async fn located(
     projects: &Projects,
     path: PathBuf,
     checkout_id: String,
@@ -172,7 +200,9 @@ pub(crate) struct Gesture {
 /// `reader`, puis `git_trust_required` si l'emplacement lance des commandes sans être approuvé.
 #[allow(dead_code)]
 pub(crate) async fn gesture_guard(ctx: &OpCtx, workspace_id: &str) -> Result<Gesture, v1::Error> {
-    let r = reader(ctx, workspace_id).await?;
+    let (path, checkout_id) = workspace_location(ctx, workspace_id)?;
+    // Une clé inconnue est dans `keys` : le geste demande l'approbation, qui la couvre.
+    let r = located(&ctx.projects, path, checkout_id).await?;
     if !r.classified.is_empty() && !r.approved {
         return Err(err(
             "git_trust_required",
@@ -375,8 +405,11 @@ mod tests {
             &format!("credential.{url}.helper"),
             &format!("!{}", b.touch("U")),
         );
+        let push = ["push", url.as_str(), "HEAD:refs/heads/pousse"];
         for name in ["L", "U"] {
             b.neutralized(&["ls-remote", &url], name).await;
+            b.neutralized(&["fetch", &url], name).await;
+            b.neutralized(&push, name).await;
         }
         assert!(!b.ran(&b.clone, false, &["ls-remote", &url], "L").await);
         assert!(b.marker("G").exists(), "aide globale perdue");
@@ -427,6 +460,8 @@ mod tests {
         b.script(&proxy, "PX");
         b.config("core.gitProxy", proxy.to_str().unwrap());
         b.neutralized(&["fetch", "git://127.0.0.1:1/x"], "PX").await;
+        let push = ["push", "git://127.0.0.1:1/x", "HEAD:refs/heads/pousse"];
+        b.neutralized(&push, "PX").await;
     }
 
     #[tokio::test]
@@ -460,6 +495,174 @@ mod tests {
         let upload = format!("{}; git-upload-pack", b.touch("SUP"));
         sh_git(&sub, &["config", "remote.origin.uploadpack", &upload]);
         b.neutralized(&["fetch", "origin"], "SUP").await;
+    }
+
+    /// Crochet par configuration (`hook.<n>.command`, git 2.46 et plus) : `core.hooksPath` ne l'arrête
+    /// pas (vérifié), `hook.<n>.enabled=false` si.
+    #[tokio::test]
+    async fn config_hook_never_runs_unapproved() {
+        let b = bench();
+        b.config("hook.x.command", &b.touch("CH"));
+        b.config("hook.x.event", "reference-transaction");
+        b.neutralized(&["fetch", "origin"], "CH").await;
+    }
+
+    /// Clé locale à commande que Nyris ne sait pas neutraliser : refus tant que l'emplacement n'est pas
+    /// approuvé (le geste demande l'approbation), lue normalement une fois approuvé.
+    #[tokio::test]
+    async fn unknown_command_key_refuses_unapproved() {
+        let b = bench();
+        b.config("trailer.x.cmd", &b.touch("TR"));
+        let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+        let e = read().await.err().expect("refus attendu");
+        assert_eq!(e.code, "git_config_unknown");
+        assert!(e.message.contains("trailer.x.cmd"), "{}", e.message);
+        let hash = config::classify(&b.clone).await.unwrap().hash();
+        b.projects
+            .db()
+            .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
+            .unwrap();
+        assert!(read().await.unwrap().approved);
+    }
+
+    /// Filtre au nom à `=` (`filter.a=b.clean`) : la neutralisation garde la clé entière (un `-c k=v` la
+    /// couperait au premier `=` et laisserait le filtre tourner).
+    #[tokio::test]
+    async fn driver_named_with_equals_never_runs_unapproved() {
+        let b = bench();
+        std::fs::write(b.clone.join(".gitattributes"), "f filter=a=b\n").unwrap();
+        std::fs::write(b.clone.join("f"), "x\n").unwrap();
+        sh_git(&b.clone, &["add", "-A"]);
+        sh_git(&b.clone, &["commit", "-q", "--no-verify", "-m", "f"]);
+        let config = b.clone.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "[filter \"a=b\"]\n\tclean = {}; cat\n",
+            b.touch("EQ")
+        ));
+        std::fs::write(&config, text).unwrap();
+        for (approve, minute) in [(false, "01"), (true, "02")] {
+            // Date changée : `status` relit le fichier, par son filtre.
+            let stamp = format!("2020010100{minute}");
+            let touched = std::process::Command::new("touch")
+                .args(["-m", "-t", &stamp])
+                .arg(b.clone.join("f"))
+                .status();
+            assert!(touched.unwrap().success());
+            let _ = std::fs::remove_file(b.marker("EQ"));
+            let hash = config::classify(&b.clone).await.unwrap().hash();
+            if approve {
+                b.projects
+                    .db()
+                    .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
+                    .unwrap();
+            }
+            let r = read_location(&b.projects, b.clone.clone(), "c".into())
+                .await
+                .unwrap();
+            let read = Kind::Read(crate::projects::git::GIT_TIMEOUT);
+            let mut cmd = GitCmd::new(&b.clone, Queue::Interactive, read, &["status"]);
+            r.neutral.apply(&mut cmd);
+            let _ = cmd.run(None, |_| {}).await;
+            assert_eq!(b.marker("EQ").exists(), approve, "approuvé : {approve}");
+        }
+    }
+
+    /// Nom de crochet ou de filtre hors UTF-8 (`hook."\xff".command`, `filter."\xff".clean`) : jamais
+    /// réécrit (une lecture `lossy` le rendrait méconnaissable à la neutralisation) ; le relevé est refusé
+    /// et aucun git ne tourne là.
+    #[tokio::test]
+    async fn non_utf8_config_refuses_location() {
+        let b = bench();
+        let config = b.clone.join(".git").join("config");
+        std::fs::write(b.clone.join(".gitattributes"), b"f filter=\xff\n").unwrap();
+        std::fs::write(b.clone.join("f"), "x\n").unwrap();
+        sh_git(&b.clone, &["add", "-A"]);
+        sh_git(&b.clone, &["commit", "-q", "--no-verify", "-m", "f"]);
+        let mut text = std::fs::read(&config).unwrap();
+        text.extend(b"[hook \"\xff\"]\n\tevent = reference-transaction\n\tcommand = ");
+        text.extend(b.touch("XH").as_bytes());
+        text.extend(b"\n[filter \"\xff\"]\n\tclean = ");
+        text.extend(b.touch("XF").as_bytes());
+        text.extend(b"; cat\n");
+        std::fs::write(&config, text).unwrap();
+        sh_git(&b.src, &["commit", "-q", "--allow-empty", "-m", "amont"]);
+        let touched = std::process::Command::new("touch")
+            .args(["-m", "-t", "202001010000"])
+            .arg(b.clone.join("f"))
+            .status();
+        assert!(touched.unwrap().success());
+        let r = read_location(&b.projects, b.clone.clone(), "c".into()).await;
+        if let Ok(r) = &r {
+            for (args, kind) in [
+                (&["fetch", "origin"][..], Kind::Net),
+                (
+                    &["status"][..],
+                    Kind::Read(crate::projects::git::GIT_TIMEOUT),
+                ),
+            ] {
+                let mut cmd = GitCmd::new(&b.clone, Queue::Interactive, kind, args);
+                r.neutral.apply(&mut cmd);
+                let _ = cmd.run(None, |_| {}).await;
+            }
+        }
+        assert!(!b.marker("XH").exists(), "crochet hors UTF-8 lancé");
+        assert!(!b.marker("XF").exists(), "filtre hors UTF-8 lancé");
+        assert_eq!(r.err().expect("relevé refusé").code, "git_failed");
+    }
+
+    /// Un crochet changé après l'approbation redemande : l'empreinte couvre les noms et le contenu des
+    /// crochets, `.git/hooks` comme le dossier d'un `core.hooksPath` local (relatif à l'espace).
+    #[tokio::test]
+    async fn changed_hook_needs_approval_again() {
+        let b = bench();
+        let rt = |dir: &Path| dir.join("reference-transaction");
+        for dir in [
+            b.clone.join(".git").join("hooks"),
+            b.clone.join(".crochets"),
+        ] {
+            if dir.ends_with(".crochets") {
+                std::fs::remove_dir_all(b.clone.join(".git").join("hooks")).unwrap();
+                b.config("core.hooksPath", ".crochets");
+            }
+            b.script(&rt(&dir), "CA");
+            let hash = config::classify(&b.clone).await.unwrap().hash();
+            b.projects
+                .db()
+                .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
+                .unwrap();
+            let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+            assert!(read().await.unwrap().approved);
+            // Même nom, autre contenu.
+            b.script(&rt(&dir), "CB");
+            let r = read().await.unwrap();
+            assert!(
+                !r.approved,
+                "crochet changé encore approuvé ({})",
+                dir.display()
+            );
+            sh_git(&b.src, &["commit", "-q", "--allow-empty", "-m", "amont"]);
+            let mut cmd = GitCmd::new(
+                &b.clone,
+                Queue::Interactive,
+                Kind::Net,
+                &["fetch", "origin"],
+            );
+            r.neutral.apply(&mut cmd);
+            let _ = cmd.run(None, |_| {}).await;
+            assert!(!b.marker("CB").exists(), "crochet changé lancé");
+            // Un crochet de plus redemande aussi.
+            let hash = config::classify(&b.clone).await.unwrap().hash();
+            b.projects
+                .db()
+                .trust_add("c", "c", GIT_CHECKOUT, &hash, 1)
+                .unwrap();
+            b.script(&dir.join("pre-push"), "CC");
+            assert!(
+                !read().await.unwrap().approved,
+                "crochet ajouté encore approuvé"
+            );
+        }
     }
 
     /// Relevé, empreinte et approbation suivent l'emplacement : `Checkout.git_trust` reflète le dernier
