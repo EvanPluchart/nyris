@@ -218,10 +218,14 @@ launch.rs,browser/mod.rs,server.rs}` ; Test : `#[cfg(test)]` de `preview.rs`, `c
   `preview_scheme::{resolve, csp}` (tâche 4, une seule copie pour l'app et le démon).
 - Produces :
   - démon `preview.rs` : `pub(crate) struct PreviewEngine` : moteur du profil interne `preview` (absent de
-    `browser_profiles`), dossier `<NYRIS_HOME>/browser/preview-profile` vidé à chaque lancement, arguments de J12a plus
+    `browser_profiles`), lancé par une entrée interne de `Engines` qui prend un dossier explicite
+    (`Engines::get_at(id, dir, extra_args)`, le dossier ne dérive pas de `browser/profiles/<id>`) ; ses onglets vivent
+    **en mémoire seulement** (jamais écrits par `Db::tab_*` : `browser_tabs.profile_id` a une clé étrangère vers
+    `browser_profiles`) ; dossier `<NYRIS_HOME>/browser/preview-profile` vidé à chaque lancement, arguments de J12a plus
     `--host-resolver-rules="MAP * ~NOTFOUND"`, `--proxy-server=127.0.0.1:9`,
     `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` ; `open(root) -> tab_id` (cible neuve,
-    `Network.emulateNetworkConditions { offline: true }`, `Fetch.enable` sur `*` : seul
+    `Network.emulateNetworkConditions { offline: true }`, entrée `access_patterns = [{ urlPattern: "*" }]` de
+    `TabCdpState` (J12a T7) et répartiteur en mode « Aperçu » : seul
     `https://<jeton>.nyris-preview.invalid/` est servi par `Fetch.fulfillRequest` avec la CSP, tout le reste
     `Fetch.failRequest`) ; `close` ; bras `preview_open`, `preview_close` ; les onglets du moteur « Aperçu »
     n'apparaissent dans aucune `BrowserTabList` ;
@@ -253,8 +257,7 @@ Test : `#[cfg(test)]` de `html.rs`, `diff/`.
 ### Task 7 : Mermaid (fichiers et blocs Markdown)
 
 **Files :** Create `crates/nyris-app/src/preview/mermaid.rs`, `scripts/vendor-preview-assets.sh`,
-`crates/nyris-app/assets/preview/{package.json,package-lock.json,SHA256SUMS,mermaid.html}` ; Modify
-`crates/nyris-app/{build.rs,src/markdown/mod.rs}` ; Test : `#[cfg(test)]` de `mermaid.rs`, `build.rs`.
+`crates/nyris-app/assets/preview/{package.json,package-lock.json,SHA256SUMS,mermaid.html}` ; Create `crates/nyris-app/build.rs` ; Modify `crates/nyris-app/src/markdown/mod.rs` ; Test : `#[cfg(test)]` de `mermaid.rs`, `build.rs`.
 
 **Interfaces :**
 - Consumes : bloc ` ```mermaid ` de J9d (légende « Aperçu Mermaid : J12 »), jetons de thème de J1.

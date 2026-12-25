@@ -761,19 +761,29 @@ server.rs,db/browser.rs}`, le point de mise en veille de J3d (`projects/` : « M
   - règle d'espace : un `Agent` ne voit et n'atteint que les onglets de `workspace_id` (sa résolution de
     `NYRIS_WORKSPACE_ID` ou du dossier courant, `select::workspace` côté CLI) ; un autre espace exige `--workspace`
     explicite et la même règle de profil ; `all_workspaces` réservé à `Human` ;
-  - `BrowserTabsChanged` à chaque changement ; `Engines::tab_closed` au dernier onglet d'un profil.
+  - `BrowserTabsChanged` à chaque changement ; `Engines::tab_closed` au dernier onglet d'un profil ;
+  - **état CDP par onglet** : `pub(crate) struct TabCdpState { pub fetch: FetchInputs, pub metrics: MetricsInputs }`,
+    **seul** appelant de `Fetch.enable` et d'`Emulation.setDeviceMetricsOverride` (CDP remplace l'état à chaque appel, il
+    ne fusionne pas) ; `FetchInputs { access_patterns: Vec<Value> /* T8 */, handle_auth: bool /* J12b T7 */, intercepts:
+    Vec<Intercept> /* J12c T7 */ }` et `pub(crate) async fn apply_fetch(&self)` qui renvoie l'ensemble complet ;
+    `MetricsInputs { panel: Option<ViewSize> /* T10 */, zoom: f64 /* J12b T5 */, emulation: Option<DeviceEmulation> /*
+    J12b T10 */ }` et `apply_metrics(&self)` qui calcule une seule surcharge (émulation, sinon panneau ; puis zoom) ; un
+    seul répartiteur de `Fetch.requestPaused` et `Fetch.authRequired` : accès (T8), puis interceptions (J12c), puis
+    authentification (J12b). Un plan suivant **ajoute une entrée et rappelle `apply_*`**, jamais la méthode CDP.
 - [ ] **Step 1 : tests rouges** :
   - `tabs.rs` (faux Chrome) : `create_uses_new_window` (journal : `Target.createTarget` avec `newWindow: true`, puis
     `setFocusEmulationEnabled`) ; `expect_url_mismatch_refused` ; `history_back_forward` ; `restored_unloaded` (démon
     relancé → onglets `UNLOADED`, aucun moteur) ; `ensure_live_reopens_at_url` ; `memory_saver_unloads_after_4h`
-    (horloge simulée ; `hours = 0` → jamais) ; `sleep_unloads_workspace` ; `agent_sees_own_workspace_only` (agent de
+    (horloge simulée ; `hours = 0` → jamais) ; `sleep_unloads_workspace` ; `tab_state_resends_full_set` (une interception
+    ajoutée → le `Fetch.enable` envoyé porte aussi les motifs de blocage ; un zoom posé puis un panneau redimensionné →
+    une seule surcharge qui garde le zoom) ; `agent_sees_own_workspace_only` (agent de
     W1 : `list` → onglets de W1 ; `navigate` d'un onglet de W2 sans `--workspace` → `invalid_argument`).
   - `tests/browser.rs` sous `live-engines` : `two_tabs_stream` (Chrome réel, deux onglets du même profil, chacun
     `Page.startScreencast` par `Cdp::call` : chacun reçoit au moins 3 `Page.screencastFrame` en 5 s) ;
     `first_localhost_paint_budget` (moteur déjà lancé, page du test : `Page.loadEventFired` en ≤ 300 ms, médiane de 5,
     spec §5.27).
 - [ ] **Step 2 :** `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-daemon -- --test-threads=3
-  create_uses expect_url history_back restored_unloaded ensure_live memory_saver sleep_unloads agent_sees` → FAIL ;
+  create_uses expect_url history_back restored_unloaded ensure_live memory_saver sleep_unloads agent_sees tab_state` → FAIL ;
   `nice -n 10 cargo test -j 3 -p nyris-daemon --features live-engines -- --test-threads=1 two_tabs_stream
   first_localhost` → FAIL (CI ou à la main).
 - [ ] **Step 3 :** implémenter les bras 377–382.
@@ -805,8 +815,8 @@ browser/tabs.rs,server.rs}` ; Test : `#[cfg(test)]` de `access.rs`, `approval_ca
     - `pub(crate) fn blocked_patterns(granted_private: &[(String, u16)]) -> Vec<String>` (motifs `Fetch` sur tous les
       types : `*://169.254.*`, `*://[fe80:*`, `*://[fd00:ec2::254]*`, `*://metadata.google.internal*`, et les plages
       privées littérales non accordées) ;
-  - runtime (dans `tabs.rs` à la création de chaque onglet) : `Fetch.enable { patterns: [{ resourceType: Document }] +
-    blocked_patterns }` ; `Fetch.requestPaused` → `Document` : résolution par `tokio::net::lookup_host` (le démon), puis
+  - runtime (dans `tabs.rs` à la création de chaque onglet) : entrée `access_patterns` de `TabCdpState` (tâche 7) =
+    `[{ resourceType: Document }] + blocked_patterns`, puis `apply_fetch` ; `Fetch.requestPaused` → `Document` : résolution par `tokio::net::lookup_host` (le démon), puis
     `decide` ; colonne `Human` seulement pour une navigation d'une connexion `Desktop` effective dans les 2 s
     (`human_nav_until`, posé par J12b) ; `NeedsPort` → `PortService::rescan` puis nouvelle décision, sinon carte
     `browser_port` et `Fetch.failRequest { BlockedByClient }`, la commande d'agent sort en `port_approval_required` ;
@@ -910,7 +920,7 @@ server.rs,db/browser.rs}` ; Test : `#[cfg(test)]` de `downloads.rs`, `tests/brow
     - `pub(crate) fn source_size(view: &ViewSize, moving: bool) -> (u32, u32)` (pur : au repos `width × scale`,
       `height × scale` ; en mouvement la moitié, soit 1× sur un écran 2×) ;
     - `pub(crate) struct Screencast` : `subscribe(&self, tab_id, view: ViewSize) -> Result<FrameSub, v1::Error>` (premier
-      abonné → `Emulation.setDeviceMetricsOverride` à la taille du panneau, puis `Page.startScreencast { format: jpeg,
+      abonné → entrée `metrics.panel` de `TabCdpState` et `apply_metrics`, puis `Page.startScreencast { format: jpeg,
       quality: 80, maxWidth, maxHeight }`) ; `FrameSub::next(&mut self) -> Option<Frame>` ; `set_motion(&self, tab_id,
       moving: bool)` (relance `startScreencast` à la nouvelle taille ; mouvement = saisie, défilement ou animation
       depuis moins de 300 ms, posé par J12b) ; dernier abonné parti (onglet caché, stationnement de J4) →

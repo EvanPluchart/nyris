@@ -25,8 +25,8 @@ autorisations de site, liens routés, cartes d'accord et page « Mise en place �
 
 **Tech Stack :** gpui 0.3.0 (`surface()` et `objc2-core-video` 0.3.2 sous macOS, `Window::drop_image`), gpui-kit
 1.0.0, `zune-jpeg` 0.5.17 (déjà au lock, devient direct pour l'app), **crate neuf nommé par la spec §3** :
-`objc2-video-toolbox` 0.3.2 (macOS, app ; licence Zlib OR Apache-2.0 OR MIT ; `objc2-core-media` 0.3.2 qu'il tire
-devient direct pour ses types, même version). Aucun autre.
+`objc2-video-toolbox` 0.3.2 (macOS, app ; licence Zlib OR Apache-2.0 OR MIT ; il tire `objc2-core-media` 0.3.2,
+crate transitif neuf, absent du lock, pris en direct pour ses types et contrôlé avec lui). Aucun autre.
 
 **Spec :** `docs/superpowers/specs/2026-12-24-j12-navigateur-emulateur-computer-use-design.md` §5.1 (cartes), §5.3
 (bandeau), §5.4 (permissions de site, presse-papiers, téléchargements), §5.5 en entier, §5.6, §5.20, §5.21, §5.25,
@@ -307,8 +307,8 @@ server.rs}` ; Test : `#[cfg(test)]` des deux `input.rs`, `tests/browser.rs`.
     réseau local : rechargée à vide » ; menu ⋯ (profils, autorisations du site, outils, fenêtre détachée, ouvrir dans
     le navigateur du système, journal des agents posé par J12c) ;
   - démon `page.rs` : `browser_zoom_set` (CDP n'a pas de zoom de navigateur ; `setPageScaleFactor` est un pincement
-    sans nouvelle mise en page. Zoom `z` : `Emulation.setDeviceMetricsOverride` avec une largeur CSS de `largeur / z`
-    et `deviceScaleFactor = scale × z`, ce qui refait la mise en page comme le zoom de Chrome ; vérifié en live au
+    sans nouvelle mise en page. Zoom `z` : entrée `metrics.zoom` de `TabCdpState` (J12a T7), dont `apply_metrics` donne une largeur CSS de
+    `largeur / z` et `deviceScaleFactor = scale × z`, ce qui refait la mise en page comme le zoom de Chrome ; vérifié en live au
     Step 4 (`zoom_relayout_live`) ; valeur gardée dans `browser_site_zoom` par origine et profil, reprise à la
     navigation vers cette origine) ; `browser_find` (expression fixe `window.find(q, false,
     !forward, true)` et décompte par un `TreeWalker` sur le texte, écrite dans le code ; `stop` → sélection vidée) ;
@@ -359,8 +359,8 @@ server.rs}` ; Test : `#[cfg(test)]` des deux `input.rs`, `tests/browser.rs`.
   - démon `natives.rs` : à la création de chaque onglet (`tabs.rs`) : `Page.setInterceptFileChooserDialog { enabled:
     true }`, liaison `__nyrisSelect` (écouteur `mousedown` sur `select` qui empêche l'ouverture native et envoie les
     options) ; `Page.javascriptDialogOpening` → `BrowserDialog` dans le flux de la vue (sans vue : dialogue laissé en
-    attente, J12c `dialog accept|dismiss` y répond) ; `Fetch.authRequired` → `BrowserAuth` (`Fetch.enable {
-    handleAuthRequests: true }` s'ajoute aux motifs de J12a T8) ; réponses : `Page.handleJavaScriptDialog`, choix du
+    attente, J12c `dialog accept|dismiss` y répond) ; `Fetch.authRequired` → `BrowserAuth` (entrée `fetch.handle_auth = true` de
+    `TabCdpState`, J12a T7 ; jamais d'appel direct à `Fetch.enable`) ; réponses : `Page.handleJavaScriptDialog`, choix du
     `<select>` posé par une expression fixe qui règle `selectedIndex` et émet `input` puis `change`,
     `DOM.setFileInputFiles` avec les chemins de l'humain, `Fetch.continueWithAuth` (identifiants jamais gardés ni
     journalisés) ; `browser_hit_test` (`DOM.getNodeForLocation`, lien parent, éditable, sélection) ;
@@ -442,13 +442,14 @@ server.rs}`, `crates/nyris-app/src/browser/{bar.rs,leaf.rs}` ; Test : `#[cfg(tes
     `pub(crate) const PRESETS: &[Preset]` (iPhone, Pixel, iPad, bureau 1280, 1440, 1920, valeurs relevées dans le
     fichier d'Orca au Step 3, pas de mémoire) ; `pub(crate) fn fit(preset_w, preset_h, panel_w, panel_h) -> (f32, f32)`
     (pur : rapport gardé, centré) ; pastilles dans la barre ; taille libre ;
-  - démon `page.rs` : `browser_emulation_set` → `Emulation.setDeviceMetricsOverride`, `setTouchEmulationEnabled`,
-    `setUserAgentOverride` ; `clear` → taille du panneau ; tant qu'une émulation est posée, `browser_view_resize` ne
+  - démon `page.rs` : `browser_emulation_set` → entrée `metrics.emulation` de `TabCdpState` (J12a T7) et
+    `apply_metrics`, puis `setTouchEmulationEnabled`, `setUserAgentOverride` ; `clear` → taille du panneau ; tant qu'une émulation est posée, `browser_view_resize` ne
     change plus la taille de la page.
 - [ ] **Step 1 : tests rouges** : `presets_from_orca` (liste non vide, iPhone mobile et tactile) ; `fit_keeps_ratio` ;
-  `emulation_survives_resize` (démon, faux Chrome).
+  `emulation_survives_resize` (démon, faux Chrome) ; `resize_keeps_zoom_and_emulation` (zoom puis émulation puis
+  redimensionnement → la dernière surcharge envoyée garde les deux).
 - [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-app -p nyris-daemon -- --test-threads=3 presets_from fit_keeps
-  emulation_survives` → FAIL.
+  emulation_survives resize_keeps` → FAIL.
 - [ ] **Step 3 :** implémenter. **Step 4 :** → PASS. **Step 5 :** commit « navigateur : émulation d'appareil ».
 
 ### Task 11 : fenêtre détachée, carte de détachement, rattacher

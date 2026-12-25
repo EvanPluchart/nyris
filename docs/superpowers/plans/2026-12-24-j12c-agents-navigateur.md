@@ -263,7 +263,8 @@ capture.rs` (J12a T10), `crates/nyris-cli/src/browser.rs` ; Test : `#[cfg(test)]
 Test : `#[cfg(test)]` de `devtools.rs`.
 
 **Interfaces :**
-- Consumes : `Fetch` déjà activé par J12a T8 (motifs ajoutés, jamais retirés), `may_drive`.
+- Consumes : `TabCdpState` (J12a T7 : entrées `fetch.intercepts` et `metrics.emulation`, jamais d'appel direct à
+  `Fetch.enable` ni à `setDeviceMetricsOverride`), `may_drive`.
 - Produces :
   - `console [--follow] [--level <l>]`, `network [--filter <motif>] [--show-secrets]` (`pub(crate) fn mask_headers(h:
     &mut [(String, String)], show: bool)` : quatre en-têtes masqués `••••` ; `--show-secrets` seulement sur un profil
@@ -275,10 +276,12 @@ Test : `#[cfg(test)]` de `devtools.rs`.
     `addVirtualAuthenticator` (l. 709) ; identifiants HTTP de test : réponse à `Fetch.authRequired` de l'onglet, en
     mémoire, jamais journalisés ; `geolocation` → `Emulation.setGeolocationOverride` et permission `geolocation`
     accordée à l'origine pour l'onglet, profil `allow` seulement).
-- [ ] **Step 1 : tests rouges** : `network_headers_masked` ; `show_secrets_needs_allow` ; `intercept_never_redirects`
+- [ ] **Step 1 : tests rouges** : `intercept_keeps_blocked_patterns` (après `intercept enable`, le `Fetch.enable`
+  envoyé porte toujours les motifs de `169.254` et `metadata.google.internal`) ; `network_headers_masked` ;
+  `show_secrets_needs_allow` ; `intercept_never_redirects`
   (`--respond` → `fulfillRequest` ; aucune requête ne porte `url` différente) ; `set_credentials_not_logged` ;
   `geolocation_allow_only` ; `console_framed`.
-- [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-daemon -- --test-threads=3 network_headers show_secrets
+- [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-daemon -- --test-threads=3 intercept_keeps network_headers show_secrets
   intercept_never set_credentials geolocation_allow console_framed` → FAIL.
 - [ ] **Step 3 :** implémenter. **Step 4 :** → PASS. **Step 5 :** commit « agents navigateur : console, réseau,
   interception, émulation ».
