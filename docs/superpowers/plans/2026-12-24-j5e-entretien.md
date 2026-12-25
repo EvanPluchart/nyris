@@ -415,7 +415,8 @@ terminals/{mod.rs,session.rs},projects/mod.rs}` (aucun manifeste) ; Test : `#[cf
     - Passage quotidien : au démarrage, puis toutes les 24 h, pour chaque espace dont `scanned_at` a plus de 24 h.
   - `server.rs` :
     - bras 80 : `SpaceScan`, dans `mutates`. Il ouvre une opération J3c `kind: "space_scan"`, libellé « Mesure de
-      l'espace disque », progression « 3 / 12 », annulable entre deux espaces, et rend `OperationStarted` ;
+      l'espace disque », progression « 3 / 12 », annulable entre deux espaces, et rend `OperationStarted` (l'app ne
+      la montre pas en carte à gauche : tâche 7) ;
     - bras 81 : `SpaceReportGet` rend toutes les lignes de `workspace_space` des espaces encore connus, avec `total`.
   - `snapshot` : `Workspace.disk_bytes` = `bytes` de la ligne, absent sans ligne.
 - [ ] **Step 1 : tests rouges** :
@@ -785,8 +786,9 @@ sidebar/{card.rs,view.rs},jump/model.rs,commands.rs,keymap/defaults.rs,menus.rs,
 ### Task 7 : app — vue « Espace disque », barre d'état, dialogue de nettoyage, règles
 
 **Files :** Create `crates/nyris-app/src/space/{mod.rs,cleanup_dialog.rs,rules_dialog.rs}` ; Modify
-`crates/nyris-app/src/{view_slot.rs,status_bar.rs,daemon_link.rs,commands.rs,menus.rs,shell.rs,main.rs (mod)}` ;
-Test : `#[cfg(test)]` de `space/*`, `view_slot.rs`, `status_bar.rs`, `commands.rs`, `menus.rs`, `shell.rs`.
+`crates/nyris-app/src/{view_slot.rs,status_bar.rs,daemon_link.rs,commands.rs,menus.rs,shell.rs,main.rs (mod),
+sidebar/pending.rs}` ; Test : `#[cfg(test)]` de `space/*`, `view_slot.rs`, `status_bar.rs`, `commands.rs`, `menus.rs`,
+`shell.rs`, `sidebar/pending.rs`.
 
 **Interfaces :**
 - Consumes :
@@ -807,8 +809,10 @@ Test : `#[cfg(test)]` de `space/*`, `view_slot.rs`, `status_bar.rs`, `commands.r
       chiffre `incomplete`.
     - Cases de sélection. « Supprimer… » passe par le dialogue de suppression de J3c, un espace après l'autre, avec
       ses confirmations et son script d'archive. Le principal et les espaces dossier n'ont pas de case.
-    - Barre d'outils : « Mesurer » (`space_scan([])`, carte d'opération J3c), « Aperçu du nettoyage… » et
-      « Règles… ».
+    - Barre d'outils : « Mesurer » (`space_scan([])`), « Aperçu du nettoyage… » et « Règles… ». La progression de
+      l'opération `space_scan` (« 3 / 12 », « Annuler ») s'affiche dans cette vue, lue de `ProjectSnapshot.operations`.
+  - `sidebar/pending.rs` : `pending_rows` filtre aussi `kind == "space_scan"`, comme `delete` et `git-*` : aucune
+    carte en attente à gauche pour une mesure (décision du propriétaire).
     - `pub(crate) fn format_bytes(b: u64) -> String` (pure, unités françaises : « 812 Ko », « 12,4 Go ») ;
       `pub(crate) fn open_space(shell, window, cx)`.
   - `cleanup_dialog.rs` : `pub(crate) fn open_cleanup(plan: v1::CleanupPlan, window, cx)`. Titre : « Supprimer 3
@@ -845,7 +849,10 @@ Test : `#[cfg(test)]` de `space/*`, `view_slot.rs`, `status_bar.rs`, `commands.r
   - `space/mod.rs` : `format_bytes_fr` ; `sorted_by_size` ; `incomplete_shows_ge` ; `main_has_no_checkbox` ;
     `delete_goes_through_j3c_dialog` (faux démon : `WorkspaceDeleteCheck`, puis `WorkspaceDelete` avec la
     confirmation de J3c) ; `space_view_restores` (onglet fermé puis harnais relancé → vue `space` revenue) ;
-    `space_table_scales_with_zoom` (`set_ui_zoom(2.0)`).
+    `space_table_scales_with_zoom` (`set_ui_zoom(2.0)`) ; `scan_progress_in_view` (opération `space_scan` en cours
+    → « 3 / 12 » dans la vue).
+  - `sidebar/pending.rs` : `space_scan_has_no_pending_card` (opérations `space_scan`, `delete` et `create` →
+    seule `create` donne une ligne).
   - `cleanup_dialog.rs` : `title_counts` ; `unchecked_rows_dismissed` (`CleanupRun.dismiss` porte la ligne décochée
     et son empreinte) ; `later_sends_later` ; `escape_is_later` ; `pending_opens_once` (deux `UpkeepChanged` → un
     seul dialogue) ; `waits_for_other_dialog`.
