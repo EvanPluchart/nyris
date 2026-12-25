@@ -5,6 +5,7 @@ mod daemon_link;
 mod daemon_state;
 mod floating;
 mod gpui_tokio;
+mod history;
 mod keymap;
 mod menus;
 mod palette;

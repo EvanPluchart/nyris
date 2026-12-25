@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, Role, SharedString, Stateful, Subscription, Task,
-    Window, div, prelude::*, px, svg,
+    App, Context, Div, Entity, FocusHandle, MouseButton, MouseDownEvent, NavigationDirection, Role,
+    SharedString, Stateful, Subscription, Task, Window, div, prelude::*, px, svg,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
@@ -29,18 +29,19 @@ use crate::commands::{
     ForgetWorkspace, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7,
     GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
-    ImportFromOrca, ImportTerminalConfig, MoveTabLeft, MoveTabRight, NewTerminal, NewWorkspace,
-    NextTab, NextWorkspace, OpenPalette, OpenQuickCommands, OpenSettings, PrevTab, PrevWorkspace,
-    ProjectSettings, RemoveProject, RenamePane, RenameTab, RenameWorkspace, RetryDaemon,
-    RevealWorkspace, RunSetup, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind,
-    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll,
-    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab,
-    TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
+    HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig, MoveTabLeft, MoveTabRight,
+    NewTerminal, NewWorkspace, NextTab, NextWorkspace, OpenPalette, OpenQuickCommands,
+    OpenSettings, PrevTab, PrevWorkspace, ProjectSettings, RemoveProject, RenamePane, RenameTab,
+    RenameWorkspace, RetryDaemon, RevealWorkspace, RunSetup, SplitDown, SplitRight, TerminalClear,
+    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
+    ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::{DaemonState, status_label};
 use crate::floating::Floating;
 use crate::gpui_tokio::Tokio;
+use crate::history::History;
 use crate::keymap::shortcut_text;
 use crate::menus::{AppSettings, show_toast};
 use crate::palette::open_palette;
@@ -110,6 +111,8 @@ pub struct Shell {
     pub(crate) floating: Entity<Floating>,
     /// Projets du démon et document de la barre (ceux de `link`).
     pub(crate) projects: Entity<ProjectsModel>,
+    /// Espaces visités dans cette fenêtre : précédent et suivant, récents (⌘J).
+    pub(crate) history: History,
     /// Barre de projets, dans la région « Barre de gauche ».
     pub(crate) sidebar: Entity<SidebarView>,
     /// Ligne barre | zone principale et sa poignée ; refaite quand la largeur du document change
@@ -247,6 +250,7 @@ impl Shell {
             workspace,
             floating,
             projects,
+            history: History::default(),
             sidebar,
             resizable: cx.new(|_| ResizableState::default()),
             sidebar_width: DEFAULT_WIDTH,
@@ -340,8 +344,8 @@ impl Shell {
 
     /// Affiche l'espace `id` (`""` : `main`) ; inconnu de l'instantané : rien. Déjà affiché : le
     /// focus seulement. Sinon sa zone (gardée, ou neuve) remplace l'affichée, son document (gardé par
-    /// la liaison) est relu, et le démon retient l'espace comme dernier actif. `focus` : le panneau actif le prend, ou le flottant s'il est
-    /// montré.
+    /// la liaison) est relu, le démon retient l'espace comme dernier actif et l'historique de la
+    /// fenêtre le note. `focus` : le panneau actif le prend, ou le flottant s'il est montré.
     pub fn activate_workspace(
         &mut self,
         id: &str,
@@ -349,16 +353,54 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if id == self.current_space(cx) {
+        let from = self.current_space(cx);
+        if self.show_space(&from, id, focus, window, cx) {
+            self.history.visit(&from, id);
+        }
+    }
+
+    /// Précédent (`back`) ou suivant de l'historique : le premier espace encore là (« Hors projet »,
+    /// ou un espace de l'instantané qui n'a pas disparu), sans nouvelle visite. Rien : rien.
+    pub(crate) fn history_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.current_space(cx);
+        let snapshot = self.projects.read(cx).snapshot();
+        let alive = |id: &str| {
+            id.is_empty()
+                || snapshot.is_some_and(|s| {
+                    s.workspaces
+                        .iter()
+                        .any(|w| w.id == id && w.gone_at.is_none())
+                })
+        };
+        let to = if back {
+            self.history.back(&current, alive)
+        } else {
+            self.history.forward(&current, alive)
+        };
+        if let Some(id) = to {
+            self.show_space(&current, &id, true, window, cx);
+        }
+    }
+
+    /// `activate_workspace` sans l'historique ; vrai si l'espace affiché a changé.
+    fn show_space(
+        &mut self,
+        current: &str,
+        id: &str,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if id == current {
             if focus {
                 self.focus_main(window, cx);
             }
-            return;
+            return false;
         }
         // Jamais sous le flottant montré : c'est lui qui prend le focus.
         let shown = self.floating.read(cx).visible;
         if !self.mount(id, focus && !shown, window, cx) {
-            return;
+            return false;
         }
         if focus && shown {
             self.focus_main(window, cx);
@@ -367,6 +409,7 @@ impl Shell {
             self.tell_daemon(conn, id, cx);
         }
         self.projects.update(cx, |m, cx| m.set_active(id, cx));
+        true
     }
 
     /// Monte l'espace `id` à la place de l'affiché, dont les onglets deviennent cachés (leurs vues
@@ -991,6 +1034,20 @@ impl Render for Shell {
             .relative()
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
+            // Boutons précédent et suivant de la souris, en capture : un terminal ne les voit
+            // jamais ; les autres boutons passent.
+            .capture_any_mouse_down(cx.listener(|s, e: &MouseDownEvent, window, cx| {
+                let MouseButton::Navigate(dir) = e.button else {
+                    return;
+                };
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                s.history_step(dir == NavigationDirection::Back, window, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|s, _: &HistoryBack, w, cx| s.history_step(true, w, cx)))
+            .on_action(cx.listener(|s, _: &HistoryForward, w, cx| s.history_step(false, w, cx)))
             .on_action(cx.listener(|shell, _: &RetryDaemon, window, cx| shell.retry(window, cx)))
             .on_action(cx.listener(|_, _: &OpenPalette, window, cx| open_palette(window, cx)))
             .on_action(
@@ -3694,6 +3751,75 @@ pub(crate) mod tests {
         cx.dispatch_action(NextWorkspace);
         frame(cx);
         assert_eq!(space(&shell, cx), "");
+    }
+
+    /// Point de la zone principale, juste au-dessus de la barre d'état (le panneau unique, sans barre
+    /// d'onglets, l'occupe).
+    fn main_point(cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {
+        let sidebar = cx.debug_bounds("sidebar-panel").expect("barre de gauche");
+        let status = cx.debug_bounds("status-bar").expect("barre d'état");
+        gpui::point(sidebar.right() + px(60.), status.top() - px(20.))
+    }
+
+    /// Bouton précédent puis suivant de la souris au-dessus d'un panneau qui suit la souris
+    /// (`\e[?1000h`) : l'espace change, rien n'atteint le terminal ; un clic gauche, lui, l'atteint.
+    #[gpui::test]
+    fn navigate_over_pane_walks_history(cx: &mut TestAppContext) {
+        use gpui::NavigationDirection as Dir;
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        activate(&shell, "api", cx);
+        activate(&shell, "w2", cx);
+        let (view, mut ends) = offline_pane(&shell, &[], cx);
+        view.update(cx, |v, cx| {
+            v.model.modes = modes::MOUSE_REPORT_CLICK;
+            cx.notify();
+        });
+        frame(cx);
+        let at = main_point(cx);
+        let none = gpui::Modifiers::default();
+        cx.simulate_mouse_down(at, MouseButton::Left, none);
+        cx.simulate_mouse_up(at, MouseButton::Left, none);
+        frame(cx);
+        assert!(
+            !inputs(&mut ends).is_empty(),
+            "clic gauche rapporté : pointeur sur le panneau"
+        );
+        cx.simulate_mouse_down(at, MouseButton::Navigate(Dir::Back), none);
+        frame(cx);
+        assert_eq!(space(&shell, cx), "api");
+        assert!(inputs(&mut ends).is_empty(), "rien au terminal");
+        cx.simulate_mouse_down(at, MouseButton::Navigate(Dir::Forward), none);
+        frame(cx);
+        assert_eq!(space(&shell, cx), "w2");
+        assert!(inputs(&mut ends).is_empty(), "rien au terminal");
+    }
+
+    /// A → B → C, B oublié entre-temps : précédent depuis C va à A ; la palette fait de même.
+    #[gpui::test]
+    fn navigate_skips_forgotten_space(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        activate(&shell, "api", cx);
+        activate(&shell, "w2", cx);
+        activate(&shell, "lab", cx);
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            let mut snap = m.snapshot().unwrap().clone();
+            snap.workspaces.retain(|w| w.id != "w2");
+            m.set_snapshot(snap, cx);
+        });
+        frame(cx);
+        assert_eq!(space(&shell, cx), "lab");
+        cx.update(|window, cx| shell.update(cx, |s, cx| s.history_step(true, window, cx)));
+        frame(cx);
+        assert_eq!(space(&shell, cx), "api");
+        cx.dispatch_action(HistoryForward);
+        frame(cx);
+        assert_eq!(space(&shell, cx), "lab");
+        cx.dispatch_action(HistoryBack);
+        frame(cx);
+        assert_eq!(space(&shell, cx), "api");
     }
 
     /// Un en-tête de projet ou de groupe déplié : tout se replie (« Épinglés » non) ; sinon tout se

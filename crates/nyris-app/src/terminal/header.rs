@@ -174,8 +174,9 @@ impl TerminalView {
         Some(self.rename.as_ref()?.input.read(cx).value().to_string())
     }
 
-    /// En-tête de 22 px (au zoom de l'interface) : au moins deux panneaux (dans la colonne), ou renommage d'un seul panneau
-    /// (par-dessus). Un long titre finit par une ellipse, l'en-tête ne grandit pas.
+    /// En-tête de 22 px (au zoom de l'interface) : au moins deux panneaux (dans la colonne), ou
+    /// renommage d'un seul panneau (par-dessus). Un long titre finit par une ellipse, l'en-tête ne
+    /// grandit pas.
     pub(super) fn header(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         if !self.header_shown() {
             return None;

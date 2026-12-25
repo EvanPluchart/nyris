@@ -92,7 +92,8 @@ pub(crate) struct BarState {
     widths: RefCell<Widths>,
 }
 
-/// Cache des largeurs de titre : police et taille de la mesure, puis largeur par titre.
+/// Cache des largeurs de titre : police et taille de la mesure, puis largeur du texte seul par titre
+/// (les marges suivent le zoom, hors du cache).
 #[derive(Default)]
 struct Widths {
     font: Option<(gpui::Font, gpui::Pixels)>,
@@ -468,6 +469,8 @@ fn natural_widths(
         cache.font = measured;
         cache.by_title.clear();
     }
+    // Hors du cache : le zoom change les marges sans changer forcément la taille du texte.
+    let chrome = CHROME * zoom;
     // Titres disparus oubliés, sans tout parcourir à chaque image.
     if cache.by_title.len() > 2 * titles.len() + 16 {
         let shown: HashSet<&str> = titles.iter().copied().collect();
@@ -477,7 +480,7 @@ fn natural_widths(
         .iter()
         .map(|&title| {
             if let Some(&w) = cache.by_title.get(title) {
-                return w;
+                return w + chrome;
             }
             let run = TextRun {
                 len: title.len(),
@@ -493,9 +496,9 @@ fn natural_widths(
                 &[run],
                 None,
             );
-            let w = f32::from(line.width) + CHROME * zoom;
+            let w = f32::from(line.width);
             cache.by_title.insert(title.to_owned(), w);
-            w
+            w + chrome
         })
         .collect()
 }
@@ -897,6 +900,20 @@ mod tests {
         assert_eq!(tab_widths(&[50., 100.], 1000., 1.), [88., 100.]);
         // Au zoom de 200 % : bornes 176–440 px.
         assert_eq!(tab_widths(&[50., 600.], 10_000., 2.), [176., 440.]);
+    }
+
+    /// Même police et même taille, zoom changé : la largeur suit (le cache ne garde que le texte).
+    #[gpui::test]
+    fn width_cache_follows_zoom(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let cache = RefCell::new(Widths::default());
+        let (one, two) = cx.update(|window, _| {
+            (
+                natural_widths(&["Serveur"], &cache, 1., window)[0],
+                natural_widths(&["Serveur"], &cache, 2., window)[0],
+            )
+        });
+        assert!((two - one - CHROME).abs() < 1e-3, "{one} puis {two}");
     }
 
     #[test]

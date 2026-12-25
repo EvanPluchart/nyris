@@ -20,6 +20,8 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        HistoryBack,
+        HistoryForward,
         Quit,
         NewTerminal,
         CloseTab,
@@ -198,6 +200,19 @@ pub fn commands() -> Vec<CommandInfo> {
             "Taille réelle",
             "Fenêtres",
             &["interface", "100 %"],
+        ),
+        // Sans raccourci : ⌘⌥← / → est « région » (J1) ; boutons précédent et suivant de la souris.
+        command(
+            HistoryBack,
+            "Revenir à l'espace précédent",
+            "Fenêtres",
+            &["historique", "retour", "précédent"],
+        ),
+        command(
+            HistoryForward,
+            "Avancer dans l'historique des espaces",
+            "Fenêtres",
+            &["historique", "avancer", "suivant"],
         ),
         command(
             FocusNextRegion,
@@ -865,9 +880,10 @@ mod tests {
         // barre… » et « Effacer les filtres » (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
         assert_eq!(projets, 47);
-        // Barre de gauche, fermer la fenêtre, zoom avant, arrière, taille réelle.
+        // Barre de gauche, fermer la fenêtre, zoom avant, arrière, taille réelle, historique des
+        // espaces (2).
         let fenetres = list.iter().filter(|c| c.category == "Fenêtres").count();
-        assert_eq!(fenetres, 5);
+        assert_eq!(fenetres, 7);
         assert!(list.iter().all(|c| c.category != "Fenêtre"));
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
