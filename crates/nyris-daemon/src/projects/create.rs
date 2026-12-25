@@ -443,7 +443,11 @@ async fn create_worktree(
         if existing.is_none() && workspace_settings(&ctx.settings).refresh_base_on_create {
             // Dans sa propre tâche : annulée, l'opération finit, et git n'est coupé nulle part.
             let (root, base, env) = (repo.to_path_buf(), from.clone(), env.clone());
-            let refresh = tokio::spawn(async move { bases::refresh(&root, &base, &env).await });
+            let (projects, id) = (ctx.projects.clone(), checkout.id.clone());
+            let refresh =
+                tokio::spawn(
+                    async move { bases::refresh(&projects, &id, &root, &base, &env).await },
+                );
             let refreshed = op.or_cancelled(refresh).await?;
             warnings.extend(match refreshed.unwrap_or(Some(Refresh::SkippedError)) {
                 None | Some(Refresh::Updated) => None,

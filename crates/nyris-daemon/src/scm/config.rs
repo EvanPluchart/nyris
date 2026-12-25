@@ -340,8 +340,9 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
         if untrusted && is_hooks_path(&e.key) {
             hooks_paths.push(format!("core.hooksPath={}", e.value));
         } else if untrusted && is_include(&e.key) {
-            if let Some(target) = include_target(&e, workspace) {
-                includes.push((format!("include:{}={}", e.key, e.value), target));
+            if let Some(from) = e.origin.strip_prefix("file:") {
+                let label = format!("include:{}={}", e.key, e.value);
+                includes.push((label, workspace.join(from), e.value.clone()));
             }
             c.keys.push(e);
         } else if untrusted
@@ -359,7 +360,11 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
             }
         }
     }
-    hash_hooks(&mut c, dirs, includes).await?;
+    let mut targets = Vec::new();
+    for (label, from, value) in includes {
+        targets.push((label, include_target(workspace, &from, &value).await?));
+    }
+    hash_hooks(&mut c, dirs, targets).await?;
     c.hooks.extend(hooks_paths);
     Ok(c)
 }
@@ -375,18 +380,32 @@ fn is_core_worktree(key: &str) -> bool {
     key.eq_ignore_ascii_case("core.worktree")
 }
 
-/// Fichier que `e`, une inclusion, désigne, comme git le résout : `~/` depuis le `HOME` de git, relatif
-/// depuis le fichier qui l'inclut (`origin`, relatif à `workspace`). `None` : origine qui n'est pas un
-/// fichier.
-// ponytail: `~<utilisateur>/` et `%(prefix)/` lus comme relatifs (cible absente, empreinte `absent`) ;
-// l'inclusion reste refusée non approuvée, seule la détection d'un changement après approbation manque.
-fn include_target(e: &ConfigEntry, workspace: &Path) -> Option<PathBuf> {
-    let from = workspace.join(e.origin.strip_prefix("file:")?);
-    let home = super::exec::lookup(&[], "HOME").map(PathBuf::from);
-    Some(match (e.value.strip_prefix("~/"), home) {
-        (Some(rest), Some(home)) => home.join(rest),
-        _ => from.parent().unwrap_or(workspace).join(&e.value),
-    })
+/// Fichier qu'une inclusion de valeur `value`, lue dans le fichier `from`, désigne, comme git le résout :
+/// `~…` et `%(prefix)…` développés par git lui-même (`--type=path`, sur un fichier vide : une clé du dépôt
+/// ne passe pas devant `--default`) ; relatif, depuis le dossier de `from`. Échec de git : refus
+/// (`git_hooks_unreadable`), l'emplacement ne peut pas être approuvé.
+async fn include_target(workspace: &Path, from: &Path, value: &str) -> Result<PathBuf, v1::Error> {
+    if !value.starts_with('~') && !value.starts_with("%(") {
+        return Ok(from.parent().unwrap_or(workspace).join(value));
+    }
+    // ponytail: `NUL` sous Windows, non essayé (tests unix seulement).
+    let empty = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let args: Vec<OsString> = vec![
+        "config".into(),
+        "--file".into(),
+        empty.into(),
+        "--type=path".into(),
+        format!("--default={value}").into(),
+        "--get".into(),
+        "nyris.include".into(),
+    ];
+    let unresolved = |_| {
+        let message = format!("cannot resolve include path {value}");
+        err("git_hooks_unreadable", message)
+    };
+    let out = read(workspace, args).await.map_err(unresolved)?;
+    let out = String::from_utf8(out).map_err(|_| unreadable(workspace))?;
+    git::line(out)
 }
 
 /// Chemin d'une ligne rendue par `git <args>` dans `cwd`, refusé hors UTF-8.
@@ -626,6 +645,8 @@ pub(crate) fn neutralize(c: &Classified) -> Neutral {
         // (`gc.recentObjectsHook`, tâches de maintenance) hors de toute neutralisation.
         pair("gc.auto", "0"),
         pair("maintenance.auto", "false"),
+        // `status` parcourt un sous-module (un dépôt embarqué, jamais relevé) et lance sa configuration.
+        pair("diff.ignoreSubmodules", "all"),
     ];
     // Une récupération à la demande d'un clone partiel ne passe ni par `--upload-pack` ni par le relevé.
     let mut env = vec![("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned())];

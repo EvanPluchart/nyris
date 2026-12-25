@@ -821,6 +821,44 @@ mod tests {
         assert!(dir.join("FSM").exists(), "approuvé : fsmonitor attendu");
     }
 
+    /// Sous-module à dépôt embarqué (`.git` dans le dossier, jamais relevé) : `status` le parcourrait et
+    /// lancerait sa configuration. Non approuvé, ni son `fsmonitor` ni son filtre `clean` ne tournent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn embedded_submodule_stays_silent_unapproved() {
+        let f = fixture("x", "tester/x");
+        let dir = f._dir.path();
+        let inner = f.path.join("dedans");
+        sh_git(&f.path, &["init", "-q", "dedans"]);
+        std::fs::write(inner.join(".gitattributes"), "g filter=e\n").unwrap();
+        std::fs::write(inner.join("g"), "x\n").unwrap();
+        sh_git(&inner, &["add", "-A"]);
+        sh_git(&inner, &["commit", "-q", "--no-verify", "-m", "g"]);
+        sh_git(&f.path, &["add", "dedans"]);
+        sh_git(
+            &f.path,
+            &["commit", "-q", "--no-verify", "-m", "sous-module"],
+        );
+        let touch = |m: &str| format!("touch '{}'", dir.join(m).display());
+        sh_git(&inner, &["config", "core.fsmonitor", &touch("SFSM")]);
+        sh_git(
+            &inner,
+            &[
+                "config",
+                "filter.e.clean",
+                &format!("{}; cat", touch("SCLEAN")),
+            ],
+        );
+        let stamp = std::process::Command::new("touch")
+            .args(["-m", "-t", "202001010000"])
+            .arg(inner.join("g"))
+            .status();
+        assert!(stamp.unwrap().success());
+        checked(&f.ctx).await;
+        assert!(!dir.join("SFSM").exists(), "fsmonitor du sous-module lancé");
+        assert!(!dir.join("SCLEAN").exists(), "filtre du sous-module lancé");
+    }
+
     #[test]
     fn status_paths_skip_rename_sources() {
         let out = " M a.rs\0R  neuf.rs\0vieux.rs\0?? dossier/\0C  copie\0source\0A  b c\0";

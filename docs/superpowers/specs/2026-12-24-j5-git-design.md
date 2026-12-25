@@ -336,9 +336,11 @@ d'arrière-plan avec `-c core.fsmonitor=`, valeur vide) :
         `core.gitProxy` global).
       - **Toujours, pour un emplacement non approuvé :** `core.hooksPath=<dossier vide de Nyris>` ;
         `submodule.recurse=false`, `fetch.recurseSubmodules=false`, `push.recurseSubmodules=no` (`--upload-pack`
-        n'atteint pas un sous-module) ; `gc.auto=0`, `maintenance.auto=false` ; `GIT_NO_LAZY_FETCH=1` (une
+        n'atteint pas un sous-module) ; `gc.auto=0`, `maintenance.auto=false` ; `diff.ignoreSubmodules=all` (`status`
+        parcourt un dépôt embarqué, jamais relevé, et lance sa configuration) ; `GIT_NO_LAZY_FETCH=1` (une
         récupération à la demande d'un clone partiel lance l'`uploadpack` local). `GIT_ALLOW_PROTOCOL` est posé sur
-        tout git, approuvé ou non.
+        tout git, approuvé ou non ; une lecture de J3 n'a aucun transport (`GIT_ALLOW_PROTOCOL` vide et
+        `GIT_NO_LAZY_FETCH=1`, sur toute version de git).
       - **Aides d'identifiants.** `credential.<url>.helper=` vide toute la liste, aides générales de confiance
         comprises : donc une seule remise à zéro `credential.helper=` d'abord, puis chaque aide de confiance,
         générale ou par URL, dans son ordre.

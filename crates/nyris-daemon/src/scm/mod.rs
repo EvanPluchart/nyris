@@ -798,6 +798,38 @@ mod tests {
         );
     }
 
+    /// Inclusion `~/…` : cible résolue par git (`--type=path`, `HOME` de git, ici celui du test), hachée ; la
+    /// cible changée redemande l'approbation.
+    #[tokio::test]
+    async fn home_include_target_is_hashed() {
+        let b = bench();
+        let home = b.dir.path().join("maison");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut env = crate::projects::test_git::isolated_env(b.dir.path());
+        env.push(("HOME".into(), home.to_string_lossy().into_owned()));
+        crate::projects::git::set_env(env);
+        let target = home.join("x.cfg");
+        std::fs::write(&target, "[user]\n\tname = a\n").unwrap();
+        b.config("include.path", "~/x.cfg");
+        let c = config::classify(&b.clone).await.unwrap();
+        let sum = c.hook_files.iter().find(|(n, _)| n.starts_with("include:"));
+        assert_ne!(sum.unwrap().1, "absent", "cible non trouvée");
+        b.projects
+            .db()
+            .trust_add("c", "c", GIT_CHECKOUT, &c.hash(), 1)
+            .unwrap();
+        let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+        assert!(read().await.unwrap().approved);
+        std::fs::write(&target, "[user]\n\tname = b\n").unwrap();
+        assert!(
+            read()
+                .await
+                .err()
+                .is_some_and(|e| e.code == "git_config_unknown"),
+            "cible changée encore approuvée"
+        );
+    }
+
     /// `core.worktree` local : git écrirait l'arbre ailleurs que dans le dépôt ; refusé tant que
     /// l'emplacement n'est pas approuvé.
     #[tokio::test]

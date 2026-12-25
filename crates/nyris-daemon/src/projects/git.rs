@@ -54,6 +54,16 @@ pub(crate) async fn git(
     git_with(cwd, args, operands, mode, &[]).await
 }
 
+/// Lecture de J3 : aucun transport, aucune récupération à la demande d'un clone partiel (elle lancerait
+/// l'`uploadpack` local), sur toute version de git. Jamais dans `command` : une lecture de J5 approuvée
+/// (`GitCmd`) peut récupérer les objets d'un clone partiel.
+fn offline(cmd: &mut Command, mode: Mode) {
+    if mode == Mode::Read {
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "");
+    }
+}
+
 /// `git`, `env` en plus (`Neutral::env` d'un emplacement non approuvé).
 pub(crate) async fn git_with(
     cwd: &Path,
@@ -79,6 +89,7 @@ pub(crate) async fn git_locked(
     env: &[(String, String)],
 ) -> Result<String, v1::Error> {
     let mut cmd = command(cwd, args, operands, mode);
+    offline(&mut cmd, mode);
     cmd.envs(env.iter().cloned());
     exec(lock, cwd, cmd, mode, |_| {}).await
 }
@@ -216,7 +227,9 @@ pub(crate) async fn git_stdin(
             format!("{} is not a directory", cwd.display()),
         ));
     }
-    let mut child = command(cwd, args, &[], Mode::Read)
+    let mut cmd = command(cwd, args, &[], Mode::Read);
+    offline(&mut cmd, Mode::Read);
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1505,7 +1518,32 @@ mod tests {
                 &operand
             ]
         );
+        // Tout mode : la liste de protocoles ; une lecture de J3 (`offline`), aucun transport.
+        assert_eq!(
+            env(&read, "GIT_ALLOW_PROTOCOL"),
+            Some(Some(TRANSPORTS.into()))
+        );
+        let mut offline_read = command(Path::new("."), &["status"], &[], Mode::Read);
+        offline(&mut offline_read, Mode::Read);
+        assert_eq!(
+            env(&offline_read, "GIT_ALLOW_PROTOCOL"),
+            Some(Some("".into()))
+        );
+        assert_eq!(
+            env(&offline_read, "GIT_NO_LAZY_FETCH"),
+            Some(Some("1".into()))
+        );
         let write = command(Path::new("."), &["status"], &[], Mode::Write);
+        let mut online = command(Path::new("."), &["status"], &[], Mode::Long);
+        offline(&mut online, Mode::Long);
+        assert_eq!(
+            env(&online, "GIT_ALLOW_PROTOCOL"),
+            Some(Some(TRANSPORTS.into()))
+        );
+        assert_eq!(
+            env(&write, "GIT_ALLOW_PROTOCOL"),
+            Some(Some(TRANSPORTS.into()))
+        );
         assert_eq!(env(&write, "GIT_TERMINAL_PROMPT"), Some(Some("0".into())));
         assert_eq!(env(&write, "GIT_OPTIONAL_LOCKS"), None);
         assert_eq!(
