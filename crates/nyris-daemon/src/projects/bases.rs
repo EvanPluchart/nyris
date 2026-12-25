@@ -804,4 +804,22 @@ mod tests {
         fetch_base(&clone, &main).await.unwrap();
         assert_eq!(refresh(&clone, &main).await, None);
     }
+
+    /// Configuration locale qui permet `ext::` (dépôt non approuvé) : la récupération de la base le refuse,
+    /// aucune commande ne tourne.
+    #[tokio::test]
+    async fn fetch_base_refuses_ext_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let clone = clone(dir.path(), "clone");
+        let marker = dir.path().join("lance");
+        let url = format!("ext::touch {}", marker.display());
+        sh_git(&clone, &["config", "protocol.ext.allow", "always"]);
+        sh_git(&clone, &["config", "remote.origin.url", &url]);
+        let base = pin(&clone, "origin/main").await.unwrap();
+        let e = fetch_base(&clone, &base).await.unwrap_err();
+        assert!(e.contains("not allowed"), "{e}");
+        assert!(!marker.exists(), "commande ext:: lancée");
+    }
 }

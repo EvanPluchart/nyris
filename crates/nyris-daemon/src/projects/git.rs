@@ -90,10 +90,9 @@ async fn exec(
         Mode::Long => run_lines(cmd, lock, on_line).await?,
         // Seul appelant : la récupération de la base à la création d'un espace, un geste.
         Mode::Net => {
-            use crate::scm::exec::{base_env, lookup, ssh_configured};
-            // Le même environnement que `GitCmd` : git sort seul d'un distant muet (voir `base_env`).
-            let ssh = ssh_configured(cwd).await;
-            cmd.envs(base_env(|var| lookup(&[], var), ssh, false));
+            // Le même environnement que `GitCmd` en `Net` : transports limités, `ssh` hors de la configuration
+            // locale, git qui sort seul d'un distant muet.
+            cmd.envs(crate::scm::exec::net_env(cwd, &[], false).await);
             let permit = crate::scm::admission()
                 .admit(Queue::Interactive, true)
                 .await?;
@@ -527,23 +526,11 @@ pub(crate) async fn run_net(
     let path = dir.join(format!("{}.log", uuid::Uuid::now_v7()));
     let io = |e: std::io::Error| err("git_failed", format!("git output file: {e}"));
     std::fs::create_dir_all(&dir).map_err(io)?;
-    let mut options = std::fs::OpenOptions::new();
-    // En ajout : vidé par `bound_log`, le fichier repart de zéro au lieu d'un trou.
-    options.append(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = options.open(&path).map_err(io)?;
-    // Une seule description de fichier pour les deux sorties : une même position, rien d'écrasé.
-    let opened = (
-        file.try_clone(),
-        file.try_clone(),
-        std::fs::File::open(&path),
-    );
-    let opened = match opened {
-        (Ok(out), Ok(log), Ok(reader)) => Ok((out, log, reader)),
-        (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => Err(e),
-    };
-    let (out, log, mut reader) = match opened {
+    let opened = open_log(&path).and_then(|(out, log)| {
+        // Une seule description de fichier pour les deux sorties : une même position, rien d'écrasé.
+        Ok((out.try_clone()?, out, log, std::fs::File::open(&path)?))
+    });
+    let (stdout, out, log, mut reader) = match opened {
         Ok(opened) => opened,
         Err(e) => {
             let _ = std::fs::remove_file(&path);
@@ -551,8 +538,8 @@ pub(crate) async fn run_net(
         }
     };
     cmd.stdin(Stdio::null())
-        .stdout(out)
-        .stderr(file)
+        .stdout(stdout)
+        .stderr(out)
         .kill_on_drop(false);
     #[cfg(unix)]
     cmd.process_group(0);
@@ -622,14 +609,35 @@ fn drain(
     }
 }
 
+/// Crée `path` (0600) : la poignée de git, en ajout, et celle qui le vide (`bound_log`).
+fn open_log(path: &Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
+    let mut options = std::fs::OpenOptions::new();
+    // En ajout : vidé par `bound_log`, le fichier repart de zéro au lieu d'un trou.
+    options.append(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let out = options.open(path)?;
+    // À part, sans ajout : une poignée en ajout ne peut pas raccourcir le fichier sous Windows.
+    let log = std::fs::OpenOptions::new().write(true).open(path)?;
+    Ok((out, log))
+}
+
 /// Vide `log` s'il dépasse `NET_LOG_MAX` ; git, en ajout (`O_APPEND`), y écrit alors depuis le début. Vrai
 /// s'il l'a été.
 fn bound_log(log: &std::fs::File) -> bool {
-    let over = log.metadata().is_ok_and(|m| m.len() > NET_LOG_MAX);
-    if over {
-        tracing::warn!("sortie d'un git réseau au-delà de {NET_LOG_MAX} octets : vidée");
+    if !log.metadata().is_ok_and(|m| m.len() > NET_LOG_MAX) {
+        return false;
     }
-    over && log.set_len(0).is_ok()
+    match log.set_len(0) {
+        Ok(()) => {
+            tracing::warn!("sortie d'un git réseau au-delà de {NET_LOG_MAX} octets : vidée");
+            true
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "sortie d'un git réseau trop grosse, impossible à vider");
+            false
+        }
+    }
 }
 
 /// Git réseau en cours (`run_net`) ; lâché avant sa fin, il n'est jamais tué.
@@ -1298,6 +1306,51 @@ mod tests {
         drain(&mut reader, &mut all, &mut start, &mut |_| lines += 1);
         assert_eq!(lines, 2 * 1024 * 1024);
         assert!(all.capacity() < 1024 * 1024, "{}", all.capacity());
+    }
+
+    /// Un `core.sshCommand` local (dépôt non approuvé) ne tourne jamais pour un git réseau.
+    #[tokio::test]
+    async fn local_ssh_command_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let marker = dir.path().join("lance");
+        let command = format!("touch '{}'; false", marker.display());
+        sh_git(&repo, &["config", "core.sshCommand", &command]);
+        let _ = git(
+            &repo,
+            &["ls-remote", "ssh://faux.invalid/x"],
+            &[],
+            Mode::Net,
+        )
+        .await;
+        let mut cmd = crate::scm::exec::GitCmd::new(
+            &repo,
+            Queue::Interactive,
+            crate::scm::exec::Kind::Net,
+            &["ls-remote", "ssh://faux.invalid/x"],
+        );
+        cmd.env.clear();
+        let _ = cmd.run(None, |_| {}).await;
+        assert!(!marker.exists(), "core.sshCommand local lancé");
+    }
+
+    /// Les poignées de `open_log` : le fichier se vide par `bound_log` (sous Windows aussi, où une poignée
+    /// en ajout ne peut pas le raccourcir), et git y écrit ensuite depuis le début.
+    #[test]
+    fn net_log_handles_truncate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.log");
+        let (mut out, log) = open_log(&path).unwrap();
+        let big = vec![b'x'; usize::try_from(NET_LOG_MAX).unwrap() + 1];
+        std::io::Write::write_all(&mut out, &big).unwrap();
+        assert!(bound_log(&log), "vidé");
+        std::io::Write::write_all(&mut out, b"ok").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ok");
+        // Poignée qui ne peut pas raccourcir : refus dit, rien de marqué.
+        std::io::Write::write_all(&mut out, &big).unwrap();
+        let read_only = std::fs::File::open(&path).unwrap();
+        assert!(!bound_log(&read_only));
     }
 
     /// Plus de `NET_LOG_MAX` écrits : le fichier est vidé en route, et la sortie le dit.

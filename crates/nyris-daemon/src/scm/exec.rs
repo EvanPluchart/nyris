@@ -130,15 +130,15 @@ impl GitCmd {
         args.extend(self.args);
         let operands: Vec<&OsStr> = self.operands.iter().map(OsString::as_os_str).collect();
         // Sous test, `command` et `lookup` lisent l'environnement de ce fil (runtime à un fil).
-        // Relevé seulement pour qui peut lancer ssh ; ailleurs, `BatchMode` ne gêne aucune valeur globale.
-        let ssh = matches!(self.kind, Kind::Net | Kind::Long) && ssh_configured(&self.cwd).await;
-        let mut cmd = git::command(&self.cwd, &args, &operands, mode);
         let background = self.queue == Queue::Background;
-        cmd.envs(base_env(|var| lookup(&self.env, var), ssh, background));
+        let env = match self.kind {
+            Kind::Net => net_env(&self.cwd, &self.env, background).await,
+            // Sans relevé : `BatchMode` posé cache aussi tout `core.sshCommand` (un clone partiel).
+            _ => base_env(|var| lookup(&self.env, var), false, background),
+        };
+        let mut cmd = git::command(&self.cwd, &args, &operands, mode);
+        cmd.envs(env);
         cmd.envs(self.env);
-        if self.kind == Kind::Net {
-            cmd.env("GIT_ALLOW_PROTOCOL", TRANSPORTS);
-        }
         let permit = super::admission()
             .admit(self.queue, self.kind == Kind::Net)
             .await?;
@@ -159,19 +159,66 @@ impl GitCmd {
     }
 }
 
-/// `core.sshCommand` est réglé pour `cwd`, à n'importe quelle portée : `GIT_SSH_COMMAND` le cacherait.
-// ponytail: une valeur locale non approuvée n'est pas encore neutralisée ici (relevé de la configuration, T3).
-pub(crate) async fn ssh_configured(cwd: &Path) -> bool {
-    // `git::run` et non `git::git` : `git::git` en `Net` appelle cette fonction.
-    let cmd = git::command(
-        cwd,
-        &["config", "--get", "core.sshCommand"],
-        &[],
-        Mode::Read,
-    );
-    git::run(cmd, GIT_TIMEOUT, None)
-        .await
-        .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
+/// Environnement de tout git réseau (`GitCmd` en `Net`, `git::git` en `Mode::Net`) : `base_env`, transports
+/// limités à `TRANSPORTS` (le `protocol.<x>.allow` d'une configuration n'y change rien), et `ssh` choisi hors
+/// de la configuration locale (`ssh_command`). Le relevé de la configuration (tâche 3) ajoutera ici ses
+/// neutralisations.
+pub(crate) async fn net_env(
+    cwd: &Path,
+    extra: &[(String, String)],
+    background: bool,
+) -> Vec<(String, String)> {
+    let scoped = ssh_scopes(cwd).await;
+    let ssh = ssh_command(&scoped, |var| lookup(extra, var));
+    // `ssh_command` a décidé de `GIT_SSH_COMMAND` : `base_env` n'y touche plus.
+    let mut env = base_env(|var| lookup(extra, var), true, background);
+    env.extend(ssh.map(|value| ("GIT_SSH_COMMAND".to_owned(), value)));
+    env.push(("GIT_ALLOW_PROTOCOL".to_owned(), TRANSPORTS.to_owned()));
+    env
+}
+
+/// Valeurs de `core.sshCommand` pour `cwd`, avec leur portée (`system`, `global`, `local`, `worktree`,
+/// `command`), dans l'ordre de git : la dernière l'emporte.
+async fn ssh_scopes(cwd: &Path) -> Vec<(String, String)> {
+    let args = ["config", "--show-scope", "--get-all", "core.sshCommand"];
+    // `git::run` et non `git::git` : `git::git` en `Net` appelle `net_env`.
+    let cmd = git::command(cwd, &args, &[], Mode::Read);
+    let Ok(out) = git::run(cmd, GIT_TIMEOUT, None).await else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(scope, value)| (scope.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// `GIT_SSH_COMMAND` à poser (`None` : rien), pour qu'un `core.sshCommand` de portée `local` ou `worktree`
+/// (un dépôt non approuvé) ne soit jamais lancé ; git lit `GIT_SSH_COMMAND`, puis `core.sshCommand`, puis
+/// `GIT_SSH`. Valeur locale présente : la valeur système ou globale, sinon `GIT_SSH`, sinon `SSH_COMMAND`.
+/// Sans elle : la configuration de l'utilisateur, sinon `SSH_COMMAND`.
+pub(crate) fn ssh_command(
+    scoped: &[(String, String)],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let set = |var: &str| lookup(var).filter(|v| !v.is_empty());
+    if set("GIT_SSH_COMMAND").is_some() {
+        return None;
+    }
+    let trusted = scoped
+        .iter()
+        .rfind(|(scope, _)| matches!(scope.as_str(), "system" | "global" | "command"))
+        .map(|(_, value)| value.clone());
+    let local = scoped
+        .iter()
+        .any(|(scope, _)| !matches!(scope.as_str(), "system" | "global" | "command"));
+    let ssh = set("GIT_SSH").map(|program| format!("'{}'", program.replace('\'', "'\\''")));
+    match (local, trusted, ssh) {
+        (true, Some(trusted), _) => Some(trusted),
+        (true, None, Some(ssh)) => Some(ssh),
+        (true, None, None) | (false, None, None) => Some(SSH_COMMAND.to_owned()),
+        (false, ..) => None,
+    }
 }
 
 /// Valeur de `var` pour `base_env` : celle de `extra` (posée par l'appelant), puis sous test celle de
@@ -238,6 +285,33 @@ mod tests {
 
         assert!(!of(&[], true, false).contains_key("GIT_SSH_COMMAND"));
         assert_eq!(of(&[], false, true)["GIT_NO_LAZY_FETCH"], "1");
+    }
+
+    #[test]
+    fn ssh_command_ignores_local_scope() {
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
+        };
+        let none = |_: &str| None;
+        let ours = Some(SSH_COMMAND.to_owned());
+        assert_eq!(ssh_command(&[], none), ours);
+        assert_eq!(ssh_command(&pairs(&[("global", "op ssh")]), none), None);
+        // Locale : jamais elle.
+        assert_eq!(ssh_command(&pairs(&[("local", "evil")]), none), ours);
+        let both = pairs(&[("global", "op ssh"), ("local", "evil")]);
+        assert_eq!(ssh_command(&both, none).as_deref(), Some("op ssh"));
+        let worktree = pairs(&[("worktree", "evil")]);
+        let plink = |v: &str| (v == "GIT_SSH").then(|| "/bin/plink".to_owned());
+        assert_eq!(
+            ssh_command(&worktree, plink).as_deref(),
+            Some("'/bin/plink'")
+        );
+        assert_eq!(ssh_command(&[], plink), None);
+        // `GIT_SSH_COMMAND` de l'environnement passe avant toute configuration.
+        let env = |v: &str| (v == "GIT_SSH_COMMAND").then(|| "ssh -i k".to_owned());
+        assert_eq!(ssh_command(&pairs(&[("local", "evil")]), env), None);
     }
 
     /// Git qui répète un jeton sur stderr : ni `on_line`, ni l'erreur ne le portent.
