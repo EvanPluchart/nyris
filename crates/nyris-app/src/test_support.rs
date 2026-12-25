@@ -261,3 +261,29 @@ pub(crate) async fn fake_daemon_answering(
         .await
         .unwrap()
 }
+
+/// `bench` sur un contexte de test dont le texte est mis en forme par la plateforme (CoreText) au
+/// lieu du `NoopTextSystem` de `#[gpui::test]` : même montage et même démontage que la macro.
+#[cfg(target_os = "macos")]
+pub(crate) fn with_platform_text(bench: fn(&mut gpui::TestAppContext)) {
+    gpui::run_test(
+        1,
+        &[0],
+        0,
+        &mut |dispatcher, _| {
+            let text = std::sync::Arc::new(gpui_platform_apple::AppleTextSystem::new());
+            let mut cx =
+                gpui::TestAppContext::build_with_text_system(dispatcher.clone(), None, text);
+            bench(&mut cx);
+            cx.run_until_parked();
+            cx.update(|cx| {
+                cx.background_executor().forbid_parking();
+                cx.quit();
+            });
+            cx.run_until_parked();
+            drop(cx);
+            dispatcher.drain_tasks();
+        },
+        None,
+    );
+}

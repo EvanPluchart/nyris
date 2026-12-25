@@ -55,6 +55,9 @@ pub struct TabArea {
     /// Onglets cachés qui gardent des vues, et depuis quand (horloge de gpui) : la coquille les
     /// stationne selon `parking`.
     pub(crate) hidden: HashMap<String, Instant>,
+    /// Panneaux du document dont la vue a été lâchée (onglet stationné, espace quitté) : une vue
+    /// recréée hors chargement relit leur sortie (`exit_states`).
+    released: HashSet<String>,
     /// Onglet montré à la dernière synchronisation ; `None` si l'espace est quitté.
     shown_tab: Option<String>,
     /// Espace quitté (`leave`) : tous ses onglets sont cachés ; son document reste suivi.
@@ -125,6 +128,7 @@ impl TabArea {
             layout,
             views: HashMap::new(),
             hidden: HashMap::new(),
+            released: HashSet::new(),
             shown_tab: None,
             away: false,
             splits: HashMap::new(),
@@ -194,6 +198,7 @@ impl TabArea {
             .cloned()
             .collect();
         for id in &gone {
+            self.released.insert(id.clone());
             self.views.remove(id);
             self.subscriptions.remove(id);
             self.waiting.remove(id);
@@ -1124,14 +1129,24 @@ impl TabArea {
                 .collect()
         };
         let mut refocus = false;
-        let hidden = &self.hidden;
+        let (hidden, released) = (&self.hidden, &mut self.released);
         self.views.retain(|id, view| {
             let shown = ids.contains(id);
             if !shown {
                 refocus |= view.read(cx).focus_handle().is_focused(window);
             }
-            shown || tabs.get(id).is_some_and(|t| hidden.contains_key(t))
+            let keep = shown || tabs.get(id).is_some_and(|t| hidden.contains_key(t));
+            if !keep {
+                released.insert(id.clone());
+            }
+            keep
         });
+        // Panneaux fermés depuis : oubliés.
+        {
+            let doc = self.doc.read(cx).doc.as_ref();
+            self.released
+                .retain(|id| doc.is_some_and(|d| d.tab_of(id).is_some()));
+        }
         let views = &self.views;
         self.subscriptions.retain(|id, _| views.contains_key(id));
         let kept: HashSet<&String> = views.keys().filter_map(|id| tabs.get(id)).collect();
@@ -1142,7 +1157,9 @@ impl TabArea {
                 if !self.views.contains_key(id) {
                     let link = spawn_link(conn.clone(), id.clone(), cx);
                     self.add_view(id.clone(), link, window, cx);
-                    created.push(id.clone());
+                    if self.released.remove(id) {
+                        created.push(id.clone());
+                    }
                 }
             }
             // Montrées ou chaudes : toutes rattachées à la connexion neuve.
@@ -1217,16 +1234,19 @@ impl TabArea {
         }
     }
 
-    /// Vues recréées hors chargement (onglet stationné réaffiché, espace repris) : le flux rattaché
-    /// ne dit pas qu'un terminal est sorti en erreur pendant ce temps, la liste du démon si.
+    /// Vues lâchées puis recréées hors chargement (onglet stationné réaffiché, espace repris) : le
+    /// flux rattaché ne dit pas qu'un terminal est sorti en erreur pendant ce temps, la liste du
+    /// démon si. Jamais pour un terminal qui vient d'être créé (⌘T, scission).
     fn exit_states(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         let Some(conn) = self.connection(cx) else {
             return;
         };
         let list = Tokio::spawn(cx, async move { conn.terminal_list().await });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(list)) = list.await else {
-                return;
+            let list = match list.await {
+                Ok(Ok(list)) => list,
+                Ok(Err(e)) => return tracing::debug!("sorties non relues : {e}"),
+                Err(e) => return tracing::debug!("sorties non relues : {e}"),
             };
             this.update(cx, |ws, cx| {
                 for info in list.iter().filter(|t| ids.contains(&t.terminal_id)) {
@@ -3497,6 +3517,47 @@ mod space_tests {
         assert_eq!(ids(&mut h), known, "aucun terminal créé");
     }
 
+    /// `W` quitté, ses vues stationnées ; son shell sort avec 3 : `W` repris, le panneau montre son
+    /// bandeau de sortie (le flux rattaché ne le dit pas).
+    #[gpui::test]
+    fn left_space_exit_error_shows_banner_on_return(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let (mut h, _) = open_shell(cx, daemon, conn);
+        let a = main_pane(&mut h);
+        let (_, w, _) = add_project(&mut h, &repo);
+        activate(&mut h, &w);
+        wait(&mut h, "un panneau dans W", |h| h.panes().len() == 1);
+        let t = h.panes()[0].clone();
+        h.ready(&t);
+        wait(&mut h, "ws:W écrite", |h| h.settled());
+        let ws = h.ws();
+        activate(&mut h, "");
+        wait(&mut h, "panneau de main", |h| h.panes() == [a.clone()]);
+        h.cx.executor()
+            .advance_clock(Duration::from_secs(5 * 60 + 1));
+        wait(&mut h, "vues de W stationnées", |h| {
+            ws.read_with(h.cx, |ws, _| ws.views.is_empty())
+        });
+        h.send(&t, b"exit 3\r");
+        wait(&mut h, "sorti avec 3", |h| {
+            h.list()
+                .iter()
+                .any(|i| i.terminal_id == t && i.exited && i.exit_code == Some(3))
+        });
+        activate(&mut h, &w);
+        wait(&mut h, "bandeau de sortie", |h| {
+            ws.read_with(h.cx, |ws, cx| {
+                ws.views
+                    .get(&t)
+                    .is_some_and(|v| v.read(cx).model.exited == Some(Some(3)))
+            })
+        });
+    }
+
     /// `W` quitté, ses vues stationnées (au-delà des 5 min d'un onglet chaud) : la sonnerie de son
     /// onglet caché le marque non lu (écrit), et son titre OSC nomme l'onglet ; rien n'attend une
     /// vue.
@@ -5704,9 +5765,23 @@ mod bar_tests {
 
     /// Banc (spec J4 §5.12) : passage à un onglet chaud (vues gardées, écrans pleins), jusqu'à
     /// l'image dessinée ; budget 16 ms.
+    /// `#[gpui::test]` met le texte en forme avec le `NoopTextSystem` de gpui (rien n'est mis en
+    /// forme) : chiffres planchers ; la variante `_coretext` (macOS) passe par CoreText.
     #[gpui::test]
     #[ignore = "banc : chiffres au rapport, jamais en CI"]
     fn bench_warm_tab_switch(cx: &mut TestAppContext) {
+        warm_tab_switch(cx);
+    }
+
+    /// `bench_warm_tab_switch`, texte mis en forme par CoreText (système de texte de la plateforme macOS).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    fn bench_warm_tab_switch_coretext() {
+        crate::test_support::with_platform_text(warm_tab_switch);
+    }
+
+    fn warm_tab_switch(cx: &mut TestAppContext) {
         let Some(mut h) = with_tabs(cx, 2) else {
             return;
         };
@@ -5741,9 +5816,23 @@ mod bar_tests {
 
     /// Banc (spec J4 §5.12) : onglet stationné (120 × 40, 5 000 lignes d'historique) réaffiché,
     /// jusqu'à la première image qui montre son écran ; budget 100 ms.
+    /// `#[gpui::test]` met le texte en forme avec le `NoopTextSystem` de gpui (rien n'est mis en
+    /// forme) : chiffres planchers ; la variante `_coretext` (macOS) passe par CoreText.
     #[gpui::test]
     #[ignore = "banc : chiffres au rapport, jamais en CI"]
     fn bench_parked_tab_first_frame(cx: &mut TestAppContext) {
+        parked_tab_first_frame(cx);
+    }
+
+    /// `bench_parked_tab_first_frame`, texte mis en forme par CoreText (système de texte de la plateforme macOS).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    fn bench_parked_tab_first_frame_coretext() {
+        crate::test_support::with_platform_text(parked_tab_first_frame);
+    }
+
+    fn parked_tab_first_frame(cx: &mut TestAppContext) {
         let Some(mut h) = with_tabs(cx, 2) else {
             return;
         };
@@ -6157,9 +6246,23 @@ mod parking_tests {
 
     /// Banc (spec J4 §5.12) : fenêtre entière redessinée avec 1 puis 200 onglets (barre comprise,
     /// rien en cache) ; budget de la barre 4 ms. Médianes sur 21 images.
+    /// `#[gpui::test]` met le texte en forme avec le `NoopTextSystem` de gpui (rien n'est mis en
+    /// forme) : chiffres planchers ; la variante `_coretext` (macOS) passe par CoreText.
     #[gpui::test]
     #[ignore = "banc : chiffres au rapport, jamais en CI"]
     fn bench_paint_200_tabs(cx: &mut TestAppContext) {
+        paint_200_tabs(cx);
+    }
+
+    /// `bench_paint_200_tabs`, texte mis en forme par CoreText (système de texte de la plateforme macOS).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "banc : chiffres au rapport, jamais en CI"]
+    fn bench_paint_200_tabs_coretext() {
+        crate::test_support::with_platform_text(paint_200_tabs);
+    }
+
+    fn paint_200_tabs(cx: &mut TestAppContext) {
         let mut p = setup(cx, Policy::default());
         let median = |p: &mut Park, n: usize| {
             let ids: Vec<String> = (0..n).map(|i| format!("x{i}")).collect();

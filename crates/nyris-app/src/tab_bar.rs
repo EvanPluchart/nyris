@@ -9,7 +9,8 @@
 //! relâchement (`middle-button-default-guard.ts`). Valeurs et comportement seulement, code écrit
 //! pour Nyris.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
     Anchor, AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Hsla, InteractiveElement,
@@ -85,6 +86,16 @@ pub(crate) struct BarState {
     /// Onglets où la dernière sonde (carte ouverte, focus entré dans la barre) a trouvé une
     /// commande en cours : la carte et le libellé lu le disent, souris ou clavier.
     pub(crate) busy: HashSet<String>,
+    /// Largeur mise en forme de chaque titre, pour la police et la taille où elle l'a été : un titre
+    /// est mis en forme une fois, pas à chaque image (200 onglets).
+    widths: RefCell<Widths>,
+}
+
+/// Cache des largeurs de titre : police et taille de la mesure, puis largeur par titre.
+#[derive(Default)]
+struct Widths {
+    font: Option<(gpui::Font, gpui::Pixels)>,
+    by_title: HashMap<String, f32>,
 }
 
 impl BarState {
@@ -96,6 +107,7 @@ impl BarState {
             rename_events: None,
             unchanged: String::new(),
             busy: HashSet::new(),
+            widths: RefCell::default(),
         }
     }
 }
@@ -440,13 +452,28 @@ struct Shown {
     truncated: bool,
 }
 
-/// Largeur naturelle de chaque titre (texte mesuré, plus les marges et la pastille ✕).
-fn natural_widths(titles: &[&str], window: &mut Window) -> Vec<f32> {
+/// Largeur naturelle de chaque titre (texte mesuré, plus les marges et la pastille ✕). Mise en
+/// forme seulement pour un titre neuf, ou quand la police ou la taille change.
+fn natural_widths(titles: &[&str], cache: &RefCell<Widths>, window: &mut Window) -> Vec<f32> {
     let font = window.text_style().font();
     let size = rems(0.875).to_pixels(window.rem_size());
+    let mut cache = cache.borrow_mut();
+    let measured = Some((font.clone(), size));
+    if cache.font != measured {
+        cache.font = measured;
+        cache.by_title.clear();
+    }
+    // Titres disparus oubliés, sans tout parcourir à chaque image.
+    if cache.by_title.len() > 2 * titles.len() + 16 {
+        let shown: HashSet<&str> = titles.iter().copied().collect();
+        cache.by_title.retain(|t, _| shown.contains(t.as_str()));
+    }
     titles
         .iter()
-        .map(|title| {
+        .map(|&title| {
+            if let Some(&w) = cache.by_title.get(title) {
+                return w;
+            }
             let run = TextRun {
                 len: title.len(),
                 font: font.clone(),
@@ -461,7 +488,9 @@ fn natural_widths(titles: &[&str], window: &mut Window) -> Vec<f32> {
                 &[run],
                 None,
             );
-            f32::from(line.width) + CHROME
+            let w = f32::from(line.width) + CHROME;
+            cache.by_title.insert(title.to_owned(), w);
+            w
         })
         .collect()
 }
@@ -504,7 +533,7 @@ pub(crate) fn render_bar(
         .unwrap_or(0);
     let titles: Vec<&str> = tabs.iter().map(|t| t.title.as_str()).collect();
     // Épingle et pastille non lu prennent aussi leur place.
-    let natural: Vec<f32> = natural_widths(&titles, window)
+    let natural: Vec<f32> = natural_widths(&titles, &area.bar.widths, window)
         .into_iter()
         .zip(&tabs)
         .map(|(w, t)| w + if t.pinned { 16. } else { 0. } + if t.unread { 10. } else { 0. })

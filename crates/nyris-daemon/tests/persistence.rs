@@ -494,23 +494,29 @@ async fn tabs_survive_reboot() {
     }
 }
 
-/// Banc (spec J4 §5.12) : `Status.resident_bytes` du démon avant et après un terminal plein
-/// (200 colonnes, 5 000 lignes d'historique) ; budget 20 Mio.
+/// Banc (spec J4 §5.12) : coût marginal d'un terminal plein dans le démon. `Status.resident_bytes`
+/// relu une fois un premier terminal vide lancé (coûts fixes du premier terminal hors mesure), puis
+/// après un second, 200 × 50, rempli de 5 000 lignes de 200 caractères ; budget 20 Mio.
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "banc : chiffres au rapport, jamais en CI"]
 async fn bench_daemon_memory_per_terminal() {
     let home = Home::start().await;
     let conn = home.conn().await;
-    let before = conn.status().await.unwrap().resident_bytes;
     let dir = home.workdir("plein");
-    let mut full = create(shell(), &dir);
-    full.cols = 200;
-    full.rows = 50;
-    let id = conn.terminal_create(full).await.unwrap();
+    let wide = || {
+        let mut t = create(shell(), &dir);
+        t.cols = 200;
+        t.rows = 50;
+        t
+    };
+    let empty = conn.terminal_create(wide()).await.unwrap();
+    ready(&conn, &empty).await;
+    let before = settled_memory(&conn).await;
+    let id = conn.terminal_create(wide()).await.unwrap();
     ready(&conn, &id).await;
-    // Fin signalée par un fichier, puis mémoire relue jusqu'à ce qu'elle ne bouge plus : aucun
-    // instantané demandé pendant le remplissage (son encodage compterait dans la mesure).
+    // Fin signalée par un fichier : aucun instantané demandé pendant le remplissage (son encodage
+    // compterait dans la mesure).
     let fill = "i=0; while [ $i -lt 5000 ]; do printf '%0200d\\n' $i; i=$((i+1)); done; : > fini";
     conn.terminal_input(&id, &line(fill)).await.unwrap();
     let deadline = Instant::now() + WAIT;
@@ -518,21 +524,31 @@ async fn bench_daemon_memory_per_terminal() {
         assert!(Instant::now() < deadline, "jamais rempli");
         sleep(Duration::from_millis(100)).await;
     }
-    let mut after = conn.status().await.unwrap().resident_bytes;
+    let after = settled_memory(&conn).await;
+    let delta = after.saturating_sub(before);
+    let cells = (5000 + 50) * 200;
+    eprintln!(
+        "BANC mémoire du démon, second terminal : {before} → {after} octets, +{:.1} Mio, \
+         {:.1} o par cellule ({cells} cellules) (budget 20 Mio)",
+        delta as f64 / f64::from(1 << 20),
+        delta as f64 / f64::from(cells)
+    );
+    assert!(delta <= 20 << 20);
+}
+
+/// `Status.resident_bytes`, relu toutes les 500 ms jusqu'à ce qu'il ne bouge plus (30 s au plus).
+#[cfg(unix)]
+async fn settled_memory(conn: &Connection) -> u64 {
+    let deadline = Instant::now() + WAIT;
+    let mut last = conn.status().await.unwrap().resident_bytes;
     loop {
         sleep(Duration::from_millis(500)).await;
         let now = conn.status().await.unwrap().resident_bytes;
-        if now == after || Instant::now() >= deadline {
-            break;
+        if now == last || Instant::now() >= deadline {
+            return now;
         }
-        after = now;
+        last = now;
     }
-    let delta = after.saturating_sub(before);
-    eprintln!(
-        "BANC mémoire du démon : {before} → {after} octets, +{:.1} Mio (budget 20 Mio)",
-        delta as f64 / f64::from(1 << 20)
-    );
-    assert!(delta <= 20 << 20);
 }
 
 /// Redémarrage simulé : le shell relancé, aussitôt la réponse à `List` reçue, attend l'environnement de
