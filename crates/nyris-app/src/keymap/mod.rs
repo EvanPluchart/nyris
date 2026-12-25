@@ -241,6 +241,8 @@ mod tests {
         // ⌘J (J4d) : une lettre, même touche en AZERTY.
         assert!(fires("cmd-j", "cmd-j", &fr));
         assert!(fires("ctrl-n", "ctrl-n", &fr));
+        // Menu de la barre d'état (J4d) : touche de fonction, hors disposition.
+        assert!(fires("shift-f10", "shift-f10", &fr));
         assert!(!fires("cmd-*", "cmd-shift-]", &fr));
         let us = gpui::DummyKeyboardMapper;
         assert!(!fires("cmd-}", "cmd-shift-]", &us));

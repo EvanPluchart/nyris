@@ -307,13 +307,15 @@ fn number_value(n: f32) -> Value {
     }
 }
 
-/// Avertissements des réglages du terminal (valeur invalide, hors bornes) et des commandes rapides
+/// Avertissements des réglages du terminal (valeur invalide, hors bornes), du zoom, de la barre
+/// d'état et des commandes rapides
 /// ignorées dans un toast, à chaque lecture de `settings.json` (lancement ; rechargement s'il en
 /// vient un). Un seul toast, remplacé à chaque lecture, sans fermeture automatique : il reste
 /// jusqu'à ce qu'on l'ait lu.
 pub(crate) fn show_warnings(settings: &Settings, cx: &mut App) {
     let (_, mut warnings) = settings.terminal();
     warnings.extend(settings.ui_zoom().1);
+    warnings.extend(crate::status_bar::Prefs::read(settings).1);
     let quick = crate::terminal::quick_commands::quick_commands(settings).1;
     let ignored = quick.len();
     crate::terminal::quick_commands::warned(quick.clone(), cx);

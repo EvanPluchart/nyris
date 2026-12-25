@@ -11,6 +11,7 @@ actions!(
         OpenKeybindings,
         OpenKeybindingsFile,
         ToggleSidebar,
+        ToggleStatusBar,
         FocusNextRegion,
         FocusPrevRegion,
         ThemeSystem,
@@ -195,6 +196,12 @@ pub fn commands() -> Vec<CommandInfo> {
             "Afficher ou masquer la barre de gauche",
             "Fenêtres",
             &["panneau", "latérale", "sidebar"],
+        ),
+        command(
+            ToggleStatusBar,
+            "Afficher ou masquer la barre d'état",
+            "Fenêtres",
+            &["statut", "ressources", "démon", "status bar"],
         ),
         command(
             CloseWindow,
@@ -865,6 +872,17 @@ pub fn jump_commands() -> Vec<CommandInfo> {
     ]
 }
 
+/// Clavier de la barre d'état (`status_bar::`, contexte `StatusBar`) : rangé dans l'éditeur des
+/// raccourcis, jamais dans la palette.
+pub fn status_bar_commands() -> Vec<CommandInfo> {
+    vec![CommandInfo {
+        action: Box::new(crate::status_bar::OpenMenu),
+        label: "Menu de la barre d'état",
+        category: "Fenêtres",
+        keywords: &[],
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -912,10 +930,10 @@ mod tests {
         // barre… » et « Effacer les filtres » (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
         assert_eq!(projets, 47);
-        // Barre de gauche, fermer la fenêtre, zoom avant, arrière, taille réelle, historique des
-        // espaces (2).
+        // Barre de gauche, barre d'état, fermer la fenêtre, zoom avant, arrière, taille réelle,
+        // historique des espaces (2).
         let fenetres = list.iter().filter(|c| c.category == "Fenêtres").count();
-        assert_eq!(fenetres, 7);
+        assert_eq!(fenetres, 8);
         assert!(list.iter().all(|c| c.category != "Fenêtre"));
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {

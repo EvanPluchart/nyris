@@ -27,6 +27,7 @@ use crate::gpui_tokio::Tokio;
 use crate::menus::show_toast;
 use crate::sidebar::model::{self, ProjectsModel};
 use crate::space_doc::SpaceDoc;
+use crate::status_bar::{Item, STATUS_POLL, StatusPrefs};
 
 /// Attente des documents lus pour la palette ⌘J (`Link::load_docs`) avant de la montrer.
 pub(crate) const PALETTE_LOAD_WAIT: Duration = Duration::from_millis(300);
@@ -154,7 +155,12 @@ pub(crate) struct Link {
     pending: Vec<Task<()>>,
     /// Espace que rend le démon à la connexion ; `Err` : projets pas relus à temps.
     pub(crate) offered: Result<Option<String>, ()>,
+    /// Relevé des ressources (`GetStatus` toutes les 5 s), tant que connecté et « Ressources »
+    /// montré (`sync_status_poll`) ; le lâcher annule la requête en vol.
+    status_poll: Option<Task<()>>,
     _quit: Subscription,
+    /// Préférences de la barre d'état changées : le relevé suit.
+    _prefs: Subscription,
 }
 
 impl Link {
@@ -180,8 +186,10 @@ impl Link {
                 docs: HashMap::new(),
                 pending: Vec::new(),
                 offered: Ok(None),
+                status_poll: None,
                 // Sortie de l'app : les écritures retenues partent, attendues dans le délai de gpui.
                 _quit: cx.on_app_quit(Self::flush_all),
+                _prefs: cx.observe_global::<StatusPrefs>(Self::sync_status_poll),
             }
         });
         cx.set_global(LinkHandle(link.clone()));
@@ -207,6 +215,45 @@ impl Link {
     #[cfg(test)]
     pub(crate) fn drop_connection(&mut self) {
         self.conn = None;
+    }
+
+    /// Relevé des ressources : lancé si connecté et « Ressources » montré dans la barre (préférences
+    /// posées au lancement, absentes des tests qui ne les posent pas), lâché sinon ; déjà lancé, il
+    /// continue. Une requête, puis 5 s d'attente : jamais deux en vol. La réponse remplace le
+    /// `Status` de l'état connecté.
+    pub(crate) fn sync_status_poll(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.conn.is_some()
+            && cx
+                .try_global::<StatusPrefs>()
+                .is_some_and(|p| p.0.visible && p.0.shows(Item::Resources));
+        if !wanted {
+            self.status_poll = None;
+            return;
+        }
+        if self.status_poll.is_some() {
+            return;
+        }
+        self.status_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(Some(conn)) = this.update(cx, |link, _| link.conn.clone()) else {
+                    return;
+                };
+                match Tokio::spawn(cx, async move { conn.status().await }).await {
+                    Ok(Ok(status)) => {
+                        this.update(cx, |link, cx| {
+                            if let DaemonState::Connected(_) = link.daemon {
+                                link.daemon = DaemonState::Connected(status);
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }
+                    Ok(Err(e)) => tracing::warn!("relevé de l'état du démon : {e}"),
+                    Err(e) => tracing::warn!("relevé de l'état du démon : {e}"),
+                }
+                cx.background_executor().timer(STATUS_POLL).await;
+            }
+        }));
     }
 
     /// Document `name` à montrer (créé dans `dir`, puis gardé ; réaffiché s'il était caché) ;
@@ -439,6 +486,7 @@ impl Link {
     ) -> Vec<Task<()>> {
         self.conn = Some(conn.clone());
         self.restarting = false;
+        self.sync_status_poll(cx);
         if !conn.supports(nyris_protocol::CAP_LAYOUT_TABS) {
             old_daemon_toast(cx);
         }
@@ -551,6 +599,7 @@ impl Link {
     /// un arrêt annoncé (hors « Redémarrer le démon »).
     fn closed(&mut self, reconnect: bool, error: Option<String>, cx: &mut Context<Self>) {
         self.conn = None;
+        self.sync_status_poll(cx);
         self.pending.clear();
         for doc in self.docs.values() {
             doc.update(cx, |doc, cx| doc.disconnected(cx));
@@ -1088,6 +1137,148 @@ pub(crate) mod tests {
                 .map(|(_, d)| d.clone())
                 .expect(name)
         })
+    }
+
+    /// Faux démon J4 qui compte `GetStatus` : sa `n`-ième réponse dit `n` terminaux vivants ; sans
+    /// `reply`, il ne répond jamais. Projets et dispositions vides.
+    pub(crate) fn status_fake(
+        cx: &mut TestAppContext,
+        reply: bool,
+    ) -> (
+        Arc<Connection>,
+        tempfile::TempDir,
+        Arc<std::sync::atomic::AtomicU32>,
+    ) {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        cx.executor().allow_parking();
+        cx.update(crate::gpui_tokio::init);
+        let asked = Arc::new(AtomicU32::new(0));
+        let count = asked.clone();
+        let (conn, dir) = fake(cx, &J4, move |method| match method {
+            Some(Method::GetStatus(_)) => {
+                let n = count.fetch_add(1, SeqCst) + 1;
+                if !reply {
+                    return response::Result::Error(v1::Error {
+                        code: crate::test_support::NO_REPLY.into(),
+                        message: String::new(),
+                    });
+                }
+                response::Result::Status(v1::Status {
+                    pid: 1,
+                    pty_host_alive: true,
+                    terminals_live: n,
+                    ..Default::default()
+                })
+            }
+            Some(Method::ProjectList(_)) => response::Result::ProjectSnapshot(Default::default()),
+            Some(Method::LayoutGet(get)) if get.name == layout::SIDEBAR => {
+                layout_reply(&get.name, r#"{"version":1}"#)
+            }
+            Some(Method::LayoutGet(get)) => layout_reply(&get.name, ""),
+            Some(Method::TerminalList(_)) => response::Result::Terminals(Default::default()),
+            _ => response::Result::Ok(v1::Empty {}),
+        });
+        (conn, dir, asked)
+    }
+
+    /// Une requête de plus sur `conn`, sa réponse attendue : celles envoyées avant elle sont toutes
+    /// arrivées au faux démon (il les lit dans l'ordre).
+    pub(crate) fn barrier(cx: &mut TestAppContext, conn: &Arc<Connection>) {
+        let conn = conn.clone();
+        let task = cx.update(|cx| {
+            Tokio::spawn(cx, async move {
+                conn.request(Method::TerminalList(v1::TerminalList {}))
+                    .await
+            })
+        });
+        wait(cx, task).unwrap().unwrap();
+    }
+
+    /// Terminaux vivants du dernier `Status` relevé ; `None` hors connexion.
+    fn live(link: &Entity<Link>, cx: &mut TestAppContext) -> Option<u32> {
+        link.read_with(cx, |l, _| match &l.daemon {
+            DaemonState::Connected(s) => Some(s.terminals_live),
+            _ => None,
+        })
+    }
+
+    /// Liaison connectée à `conn`, préférences par défaut posées.
+    fn polled_link(
+        cx: &mut TestAppContext,
+        conn: &Arc<Connection>,
+        dir: &tempfile::TempDir,
+    ) -> Entity<Link> {
+        use crate::status_bar::{Prefs, StatusPrefs};
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let link = cx.update(|cx| Link::install(paths, cx));
+        cx.update(|cx| cx.set_global(StatusPrefs(Prefs::default())));
+        link.update(cx, |l, cx| {
+            l.daemon = DaemonState::Connected(v1::Status::default());
+            for load in l.connected(conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        link
+    }
+
+    /// Barre et « Ressources » montrées : un `GetStatus` tout de suite, puis toutes les 5 s, sa
+    /// réponse posée dans l'état du démon. Barre masquée, ou « Ressources » seul masqué : plus
+    /// aucun ; de nouveau montrée : reprise. (Un pas de 5 s à la fois : le minuteur suivant n'est
+    /// armé qu'à la réponse, venue par de vraies E/S.)
+    #[gpui::test]
+    fn status_polled_every_5s_while_visible(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        use crate::status_bar::{Prefs, STATUS_POLL, StatusPrefs};
+        let (conn, dir, asked) = status_fake(cx, true);
+        let link = polled_link(cx, &conn, &dir);
+        until(cx, "premier relevé posé", |cx| live(&link, cx) == Some(1));
+        for n in 2..=3 {
+            cx.executor().advance_clock(STATUS_POLL);
+            until(cx, "relevé suivant posé", |cx| live(&link, cx) == Some(n));
+        }
+        let set = |prefs: Prefs, cx: &mut TestAppContext| {
+            cx.update(|cx| cx.set_global(StatusPrefs(prefs)));
+            cx.run_until_parked();
+        };
+        let quiet = |cx: &mut TestAppContext| {
+            let before = asked.load(SeqCst);
+            cx.executor().advance_clock(Duration::from_secs(20));
+            cx.run_until_parked();
+            barrier(cx, &conn);
+            assert_eq!(asked.load(SeqCst), before, "aucun relevé");
+        };
+        set(
+            Prefs {
+                visible: false,
+                ..Prefs::default()
+            },
+            cx,
+        );
+        quiet(cx);
+        set(Prefs::default(), cx);
+        until(cx, "reprise", |cx| live(&link, cx) == Some(4));
+        set(
+            Prefs {
+                visible: true,
+                hidden: vec!["resources".into()],
+            },
+            cx,
+        );
+        quiet(cx);
+    }
+
+    /// `GetStatus` sans réponse : 12 s plus tard, toujours un seul en vol.
+    #[gpui::test]
+    fn slow_status_never_stacks(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (conn, dir, asked) = status_fake(cx, false);
+        let _link = polled_link(cx, &conn, &dir);
+        until(cx, "premier relevé demandé", |_| asked.load(SeqCst) == 1);
+        cx.executor().advance_clock(Duration::from_secs(12));
+        cx.run_until_parked();
+        barrier(cx, &conn);
+        assert_eq!(asked.load(SeqCst), 1);
     }
 
     /// Un onglet, terminal `x` (espace `b`), sans orphelin.

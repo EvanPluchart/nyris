@@ -19,6 +19,7 @@ use crate::sidebar::nav::{
     CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, MoveDown, MoveUp, OpenMenu,
     SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleCollapse,
 };
+use crate::status_bar::OpenMenu as OpenStatusMenu;
 use crate::tab_bar::OpenMenu as OpenTabMenu;
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
@@ -257,6 +258,9 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
     bindings.push(("delete", Box::new(CloseTab), Some("TabBar")));
     bindings.push(("shift-f10", Box::new(OpenTabMenu), Some("TabBar")));
     bindings.push(("menu", Box::new(OpenTabMenu), Some("TabBar")));
+    // Barre d'état focalisée (F6) : son menu à cocher (J4d).
+    bindings.push(("shift-f10", Box::new(OpenStatusMenu), Some("StatusBar")));
+    bindings.push(("menu", Box::new(OpenStatusMenu), Some("StatusBar")));
     // Champ de renommage, menu de l'onglet et menu ▾ « Nouveau… » (`PopupMenu` du kit), posés dans
     // la barre : ses touches n'y vont pas (M3) ; celles de l'`Input`, plus profond, l'emportent.
     for context in ["TabRename", "TabMenu", "TabBar > PopupMenu"] {
@@ -514,6 +518,20 @@ mod tests {
             Some("TabBar"),
         ),
         ("menu", "menu", "menu", "tab_bar::OpenMenu", Some("TabBar")),
+        (
+            "shift-f10",
+            "shift-f10",
+            "shift-f10",
+            "status_bar::OpenMenu",
+            Some("StatusBar"),
+        ),
+        (
+            "menu",
+            "menu",
+            "menu",
+            "status_bar::OpenMenu",
+            Some("StatusBar"),
+        ),
         // Champ de renommage et menu de l'onglet, posés dans la barre : ses touches n'y vont pas (M3).
         (
             "delete",

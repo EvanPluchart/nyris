@@ -9,7 +9,7 @@ use nyris_ui::ThemeChoice;
 
 use crate::commands::{
     CloseTab, CloseWindow, NewTerminal, OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit,
-    ThemeDark, ThemeLight, ThemeSystem, ZoomIn, ZoomOut, ZoomReset,
+    ThemeDark, ThemeLight, ThemeSystem, ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::settings::{self, Loaded, Settings};
 use crate::settings_window::{Section, open_keymap_file, open_settings};
@@ -43,6 +43,12 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ZoomIn, cx| zoom_ui(Some(1), cx));
     cx.on_action(|_: &ZoomOut, cx| zoom_ui(Some(-1), cx));
     cx.on_action(|_: &ZoomReset, cx| zoom_ui(None, cx));
+    // Barre d'état montrée ou masquée, enregistrée, dans toutes les fenêtres.
+    cx.on_action(|_: &ToggleStatusBar, cx| {
+        let mut prefs = crate::status_bar::prefs(cx);
+        prefs.visible = !prefs.visible;
+        crate::status_bar::set_prefs(prefs, cx);
+    });
 
     set_menus(cx);
 }

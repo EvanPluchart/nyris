@@ -9,14 +9,10 @@ use gpui::{
     App, Context, Div, Entity, FocusHandle, MouseButton, MouseDownEvent, NavigationDirection, Role,
     SharedString, Stateful, Subscription, Task, Window, div, prelude::*, px, svg,
 };
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
-use gpui_kit::component::status_bar::StatusBar;
-use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _, h_flex, v_flex};
 use nyris_runtime::Paths;
 use nyris_runtime::client::{ClientError, Connection};
 use nyris_runtime::layout::{self, Axis};
@@ -39,7 +35,7 @@ use crate::commands::{
     ToggleWorkspaceUnread,
 };
 use crate::daemon_link::{Link, LinkEvent};
-use crate::daemon_state::{DaemonState, status_label};
+use crate::daemon_state::DaemonState;
 use crate::floating::Floating;
 use crate::gpui_tokio::Tokio;
 use crate::history::History;
@@ -138,6 +134,8 @@ pub struct Shell {
     park_at: Option<Instant>,
     /// Sonde périodique de la barre en cours (lecteur d'écran branché, `probe_while_a11y`).
     a11y_probing: bool,
+    /// Menu de la barre d'état, s'il est ouvert.
+    pub(crate) status_menu: Option<crate::status_bar::Menu>,
     /// Une observation par zone d'onglets, par disposition : ses onglets cachés changés, la
     /// minuterie suit.
     _areas: HashMap<SharedString, Subscription>,
@@ -283,6 +281,7 @@ impl Shell {
             park_timer: Task::ready(()),
             park_at: None,
             a11y_probing: false,
+            status_menu: None,
             _areas: HashMap::from([(main_name, observe_main)]),
             _watch: watch,
             _observe: [emptied, gone, activate, lost, state, events, bar],
@@ -351,7 +350,7 @@ impl Shell {
     }
 
     /// État du démon (barre d'état).
-    fn daemon_state<'a>(&self, cx: &'a App) -> &'a DaemonState {
+    pub(crate) fn daemon_state<'a>(&self, cx: &'a App) -> &'a DaemonState {
         &self.link.read(cx).daemon
     }
 
@@ -684,12 +683,12 @@ impl Shell {
         }
     }
 
-    fn region(&self, region: Region) -> &FocusHandle {
+    pub(crate) fn region(&self, region: Region) -> &FocusHandle {
         &self.regions[region as usize]
     }
 
-    /// F6 / Maj-F6 : région suivante ou précédente, en sautant la barre de gauche et celle des
-    /// onglets masquées. Hors de toute région (focus sur la racine), on part du bout. Terminal
+    /// F6 / Maj-F6 : région suivante ou précédente, en sautant la barre de gauche, celle des onglets
+    /// et la barre d'état masquées. Hors de toute région (focus sur la racine), on part du bout. Terminal
     /// flottant montré : il tient lieu de zone principale, qu'il couvre (barre d'onglets comprise).
     /// Barre de gauche : sa liste, si elle montre des projets ; onglets : l'onglet actif.
     fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -708,7 +707,10 @@ impl Shell {
             None => Region::StatusBar,
         };
         let tabs = !self.floating.read(cx).visible && self.workspace.read(cx).show_bar(cx);
-        while (target == Region::Sidebar && !self.sidebar_open) || (target == Region::Tabs && !tabs)
+        let status = crate::status_bar::prefs(cx).visible;
+        while (target == Region::Sidebar && !self.sidebar_open)
+            || (target == Region::Tabs && !tabs)
+            || (target == Region::StatusBar && !status)
         {
             target = step(target);
         }
@@ -740,7 +742,7 @@ impl Shell {
 
     /// La zone principale, c'est le panneau actif s'il y en a un ; jamais sous le terminal flottant
     /// montré : c'est lui qui prend le focus.
-    fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.floating.read(cx).visible {
             self.floating.update(cx, |f, cx| f.focus(window, cx));
             return;
@@ -860,7 +862,7 @@ impl Shell {
     /// « Réessayer » (bouton ou action) : le bouton quitte l'arbre une fois cliqué, et le focus
     /// avec lui ; on le rend à la racine pour que les actions (palette…) restent accessibles, ou
     /// au terminal flottant montré. Essai tout de suite, délai remis à 500 ms.
-    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.floating.read(cx).visible {
             self.floating.update(cx, |f, cx| f.focus(window, cx));
         } else {
@@ -976,51 +978,6 @@ impl Shell {
         }
         self.projects.update(cx, |m, cx| m.set_active(&space, cx));
     }
-
-    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = nyris_ui::tokens(cx);
-        let daemon = self.daemon_state(cx).clone();
-        let dot = match daemon {
-            DaemonState::Connected(_) => tokens.daemon_ok,
-            DaemonState::Stopped | DaemonState::Failed(_) | DaemonState::Retrying { .. } => {
-                tokens.daemon_down
-            }
-            DaemonState::Connecting => cx.theme().muted_foreground,
-        };
-        let retry = matches!(
-            daemon,
-            DaemonState::Stopped | DaemonState::Failed(_) | DaemonState::Retrying { .. }
-        );
-        StatusBar::new()
-            .h(nyris_ui::zoom::scaled(STATUS_BAR_HEIGHT, cx))
-            .py_0()
-            .left(
-                h_flex()
-                    .gap_1p5()
-                    .min_w_0()
-                    .child(div().flex_shrink_0().size(px(7.)).rounded_full().bg(dot))
-                    .child(
-                        // Un long message d'échec se coupe au lieu de pousser « Réessayer » hors champ.
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(status_label(env!("CARGO_PKG_VERSION"), &daemon)),
-                    ),
-            )
-            .when(retry, |bar| {
-                bar.left(
-                    Button::new("retry-daemon")
-                        .label("Réessayer")
-                        .accessibility_label("Réessayer la connexion au démon")
-                        .ghost()
-                        .xsmall()
-                        .flex_shrink_0()
-                        .on_click(cx.listener(|shell, _, window, cx| shell.retry(window, cx))),
-                )
-            })
-    }
 }
 
 impl Render for Shell {
@@ -1041,6 +998,11 @@ impl Render for Shell {
         let loading = self.workspace.read(cx).is_loading(cx);
         let floating = self.floating.read(cx).visible;
         let projects = self.projects.clone();
+        // Barre masquée (commande, autre fenêtre) : son menu ne revient pas avec elle.
+        let status_visible = crate::status_bar::prefs(cx).visible;
+        if !status_visible {
+            self.status_menu = None;
+        }
         // Le dispatch ne suit que le chemin vers le focus : chaque espace pose les actions des
         // panneaux sur sa zone (la principale, la racine du flottant), qui les reçoit d'abord quand le
         // focus est chez lui. Celles de la racine, focus dans une région (barre de gauche, barre
@@ -1184,11 +1146,10 @@ impl Render for Shell {
                         ),
                 ),
             )
-            .child(
-                region(self.region(Region::StatusBar), "Barre d'état", window, cx)
-                    .debug_selector(|| "status-bar".into())
-                    .child(self.status_bar(cx)),
-            )
+            // Barre masquée : ni peinte ni atteinte par F6.
+            .when(status_visible, |root| {
+                root.child(crate::status_bar::render(self, window, cx))
+            })
             // Dernier enfant de la racine : peint par-dessus, et les actions qu'il ne prend pas
             // remontent à la coquille.
             .when(floating, |root| root.child(self.floating.clone()))
@@ -1320,7 +1281,7 @@ pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -
 
 /// Conteneur d'une région F6 : focusable, nommé, anneau de focus ambre (`ring`) au clavier et
 /// fenêtre active seulement. Bordure transparente au repos : l'anneau ne décale rien.
-fn region(
+pub(crate) fn region(
     handle: &FocusHandle,
     label: &'static str,
     window: &Window,
@@ -3306,6 +3267,167 @@ pub(crate) mod tests {
         cx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
         frame(cx);
         assert_eq!(region(cx), px(48. + borders));
+    }
+
+    /// Liaison de `shell` branchée sur `conn`, démon connecté (`live` terminaux vivants).
+    fn status_link(conn: &Arc<Connection>, live: u32, cx: &mut VisualTestContext) -> Entity<Link> {
+        let link = cx.update(|_, cx| Link::global(cx)).unwrap();
+        link.update(cx, |l, cx| {
+            l.daemon = DaemonState::Connected(v1::Status {
+                terminals_live: live,
+                ..Default::default()
+            });
+            l.set_connection(conn.clone());
+            l.sync_status_poll(cx);
+        });
+        frame(cx);
+        link
+    }
+
+    /// Menu de la barre (clic droit), « Ressources » décoché : `status_bar.hidden` vaut
+    /// `["resources"]` dans `settings.json` (ses autres clés gardées), l'élément disparaît et le
+    /// relevé s'arrête.
+    #[gpui::test]
+    fn hiding_item_writes_settings(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        use crate::daemon_link::tests::{barrier, status_fake};
+        let (conn, _daemon, asked) = status_fake(cx, true);
+        let (_shell, cx) = setup(cx, "[]");
+        let (_dir, path) = settings_file(r#"{"status_bar":{"autre":1}}"#, cx);
+        cx.update(|_, cx| crate::status_bar::install(cx));
+        status_link(&conn, 0, cx);
+        spaces::wait_for(cx, "ressources relevées", |cx| {
+            asked.load(SeqCst) >= 1 && cx.debug_bounds("status-resources").is_some()
+        });
+        let at = cx.debug_bounds("status-bar").unwrap().center();
+        cx.simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, gpui::Modifiers::none());
+        frame(cx);
+        let item = cx
+            .debug_bounds("status-menu-resources")
+            .expect("menu ouvert")
+            .center();
+        cx.simulate_click(item, gpui::Modifiers::none());
+        frame(cx);
+        let saved = saved_json(&path);
+        assert_eq!(
+            saved["status_bar"]["hidden"],
+            serde_json::json!(["resources"])
+        );
+        assert_eq!(saved["status_bar"]["autre"], 1);
+        assert!(cx.debug_bounds("status-resources").is_none());
+        assert!(
+            cx.debug_bounds("status-menu-resources").is_none(),
+            "menu fermé"
+        );
+        let before = asked.load(SeqCst);
+        cx.executor().advance_clock(Duration::from_secs(20));
+        cx.run_until_parked();
+        barrier(cx, &conn);
+        assert_eq!(asked.load(SeqCst), before, "relevé arrêté");
+    }
+
+    /// Clavier seul : F6 jusqu'à la barre d'état, Maj-F10, ↓, Entrée : « Ressources » basculé.
+    #[gpui::test]
+    fn status_menu_by_keyboard(cx: &mut TestAppContext) {
+        use crate::status_bar::{Item, prefs};
+        let (shell, cx) = setup(cx, "[]");
+        let (_dir, path) = settings_file("{}", cx);
+        cx.update(|_, cx| crate::status_bar::install(cx));
+        cx.update(|window, _| window.activate_window());
+        for _ in 0..4 {
+            if focused_region(&shell, cx) == Some(Region::StatusBar) {
+                break;
+            }
+            cx.simulate_keystrokes("f6");
+            frame(cx);
+        }
+        assert_eq!(focused_region(&shell, cx), Some(Region::StatusBar));
+        cx.simulate_keystrokes("shift-f10");
+        frame(cx);
+        assert!(cx.debug_bounds("status-menu").is_some(), "menu ouvert");
+        cx.simulate_keystrokes("down");
+        cx.simulate_keystrokes("enter");
+        frame(cx);
+        assert!(!cx.update(|_, cx| prefs(cx)).shows(Item::Resources));
+        assert!(cx.debug_bounds("status-menu").is_none(), "menu fermé");
+        assert_eq!(
+            saved_json(&path)["status_bar"]["hidden"],
+            serde_json::json!(["resources"])
+        );
+        // Le focus est revenu à la barre.
+        assert_eq!(focused_region(&shell, cx), Some(Region::StatusBar));
+    }
+
+    /// Barre masquée : non peinte, F6 et Maj-F6 la sautent.
+    #[gpui::test]
+    fn f6_skips_hidden_status_bar(cx: &mut TestAppContext) {
+        use crate::status_bar::{Prefs, set_prefs};
+        let (shell, cx) = setup(cx, "[]");
+        let (_dir, path) = settings_file("{}", cx);
+        cx.update(|_, cx| {
+            crate::status_bar::install(cx);
+            set_prefs(
+                Prefs {
+                    visible: false,
+                    ..Prefs::default()
+                },
+                cx,
+            );
+        });
+        frame(cx);
+        assert_eq!(saved_json(&path)["status_bar"]["visible"], false);
+        assert!(cx.debug_bounds("status-bar").is_none());
+        cx.simulate_keystrokes("shift-f6");
+        frame(cx);
+        assert_eq!(focused_region(&shell, cx), Some(Region::Main));
+        for _ in 0..4 {
+            cx.simulate_keystrokes("f6");
+            frame(cx);
+            assert_ne!(focused_region(&shell, cx), Some(Region::StatusBar));
+        }
+    }
+
+    /// Onglet affiché à deux panneaux, onglet caché encore chaud à un panneau : « 3 terminaux · 2
+    /// affichés », infobulle « Chauds : 1 ».
+    #[gpui::test]
+    fn resources_counts_shown_and_warm(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::status_fake;
+        use crate::status_bar::{resources, resources_detail, resources_label};
+        let (conn, _daemon, _asked) = status_fake(cx, false);
+        let (shell, cx) = setup(cx, "[]");
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let show = |json: &str, cx: &mut VisualTestContext| {
+            let tree = nyris_runtime::layout::parse(json).unwrap().unwrap();
+            cx.update(|window, cx| {
+                main.update(cx, |ws, cx| {
+                    ws.show_offline(tree, window, cx);
+                    ws.doc.update(cx, |doc, _| doc.launched = true);
+                })
+            });
+            frame(cx);
+        };
+        // `t-a` montré (sa vue `a`), puis `t-b` : `t-a` caché garde sa vue, chaude.
+        with_tabs(
+            &main,
+            &TWO_TABS.replace(r#""active":"t-b""#, r#""active":"t-a""#),
+            cx,
+        );
+        show(r#"{"terminal":"a","active":true}"#, cx);
+        with_tabs(&main, TWO_TABS, cx);
+        show(
+            r#"{"split":"h","children":[{"terminal":"b","active":true},{"terminal":"c"}]}"#,
+            cx,
+        );
+        status_link(&conn, 3, cx);
+        let found = shell.read_with(cx, resources).expect("connecté");
+        assert_eq!(resources_label(&found), "3 terminaux · 2 affichés");
+        assert!(
+            resources_detail(&found).starts_with("Chauds : 1 · "),
+            "{found:?}"
+        );
+        assert!(cx.debug_bounds("status-resources").is_some());
     }
 
     /// L'en-tête d'un panneau (deux panneaux côte à côte) suit le zoom : 22 px à 200 % → 44 px.

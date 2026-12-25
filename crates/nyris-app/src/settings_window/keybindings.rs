@@ -21,7 +21,9 @@ use gpui_kit::component::{
 use serde_json::Value;
 
 use super::open_keymap_file;
-use crate::commands::{commands, jump_commands, sidebar_commands, tab_bar_commands};
+use crate::commands::{
+    commands, jump_commands, sidebar_commands, status_bar_commands, tab_bar_commands,
+};
 use crate::keymap::conflicts::{BindingRef, Source, conflicts, normalize_keys};
 use crate::keymap::edit::{
     EditError, disable_binding, read_doc, remove_binding, set_binding, write_keymap,
@@ -752,6 +754,7 @@ fn rows(cx: &App) -> Vec<Row> {
         .chain(sidebar_commands())
         .chain(tab_bar_commands())
         .chain(jump_commands())
+        .chain(status_bar_commands())
     {
         let first = rows.len();
         for binding in keymap.bindings_for_action(command.action.as_ref()) {
@@ -1340,6 +1343,23 @@ mod tests {
         assert!(palette.iter().all(|name| !name.starts_with("tab_bar::")));
         assert_eq!(tab_bar_commands().len(), 1);
         assert!(palette.iter().all(|name| !name.starts_with("jump::")));
+        assert!(palette.iter().all(|name| !name.starts_with("status_bar::")));
+    }
+
+    /// `status_bar::OpenMenu` a ses lignes (Maj-F10, Menu), contexte `StatusBar`.
+    #[gpui::test]
+    fn status_menu_keys_have_rows(cx: &mut TestAppContext) {
+        let (_h, _, cx) = setup(cx, None, false);
+        cx.update(|_, cx| {
+            let all = rows(cx);
+            let found: Vec<_> = all
+                .iter()
+                .filter(|r| r.action == "status_bar::OpenMenu")
+                .map(|r| r.context.clone())
+                .collect();
+            assert_eq!(found.len(), 2, "{found:?}");
+            assert!(found.iter().all(|c| c.as_deref() == Some("StatusBar")));
+        });
     }
 
     /// Chaque action `jump::` a sa ligne, rangée sous « Palette de saut ».

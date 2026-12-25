@@ -17,6 +17,7 @@ mod settings_window;
 mod shell;
 mod sidebar;
 mod space_doc;
+mod status_bar;
 mod tab_area;
 mod tab_bar;
 mod tab_title;
@@ -90,6 +91,8 @@ fn main() -> ExitCode {
             // Après `watch_themes` : la palette « Externe » s'ajoute aux thèmes déjà posés.
             terminal::external_palette::watch_external(cx);
             cx.set_global(app_settings);
+            // Avant la liaison au démon, qui les observe (relevé des ressources).
+            status_bar::install(cx);
             // Raccourcis avant les menus : macOS y affiche ceux déjà liés.
             keymap::install_defaults(cx);
             cx.set_global(keymap::KeymapPath(keybindings_path.clone()));
