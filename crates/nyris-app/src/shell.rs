@@ -592,6 +592,19 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Fenêtre d'onglets : jamais d'autre espace chez elle (décision 28). La complète qui montre
+        // `id`, sinon une neuve sur lui, passe devant. Couvre ⌘J, la création d'espace, l'ajout de
+        // projet et tout autre appelant.
+        if self.kind == WinKind::Tabs {
+            let full = crate::windows::full_window_of(id, cx);
+            cx.spawn(async move |_, cx| {
+                if let Some(handle) = full.await {
+                    cx.update(|cx| crate::windows::activate(handle, cx));
+                }
+            })
+            .detach();
+            return;
+        }
         if let Some(other) = self.shown_elsewhere(id, cx) {
             crate::windows::activate(other, cx);
             return;
@@ -1516,9 +1529,11 @@ impl Render for Shell {
                     menu::toggle_pin(s, w, cx);
                 }
             }))
-            .on_action(
-                cx.listener(|s, _: &ToggleWorkspaceUnread, w, cx| menu::toggle_unread(s, w, cx)),
-            )
+            .on_action(cx.listener(|s, a: &ToggleWorkspaceUnread, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::toggle_unread(s, w, cx)
+                }
+            }))
             .on_action(cx.listener(|s, a: &CopyWorkspacePath, w, cx| {
                 if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
                     menu::copy_path(s, w, cx);
@@ -1564,9 +1579,11 @@ impl Render for Shell {
                     s.toggle_all_projects(cx);
                 }
             }))
-            .on_action(
-                cx.listener(|s, _: &NewWorkspace, w, cx| new_workspace::new_workspace(s, w, cx)),
-            )
+            .on_action(cx.listener(|s, a: &NewWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    new_workspace::new_workspace(s, w, cx)
+                }
+            }))
             .on_action(cx.listener(|s, a: &DeleteWorkspace, w, cx| {
                 if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
                     delete::delete_target(s, w, cx);

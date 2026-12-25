@@ -157,11 +157,13 @@ pub(crate) enum Placement {
     /// Nouvel onglet en fin de barre : actif, ou montré dans la fenêtre d'onglets `window` (clé posée
     /// dans la même écriture, `active` inchangé).
     Tab { window: Option<String> },
-    /// Après `target` de l'onglet `tab`, le long de `axis`.
+    /// Après `target` de l'onglet `tab`, le long de `axis`. `window` : la fenêtre d'onglets du
+    /// geste, pour l'onglet neuf qui remplace `tab` fermé entre-temps (jamais `active` touché).
     Split {
         tab: String,
         target: String,
         axis: Axis,
+        window: Option<String>,
     },
 }
 
@@ -1093,6 +1095,7 @@ impl SpaceDoc {
                 tab: tab.id.clone(),
                 target: target.to_owned(),
                 axis,
+                window: scope.window().map(str::to_owned),
             },
             _ => Placement::Tab {
                 window: scope.window().map(str::to_owned),
@@ -1780,7 +1783,8 @@ impl SpaceDoc {
                 // clé dans la même écriture, montré là-bas, l'actif de la complète inchangé.
                 _ => {
                     doc = tabs::add_tab(Some(doc), &id, None, None);
-                    if let Placement::Tab { window: Some(w) } = &placement
+                    let (Placement::Tab { window } | Placement::Split { window, .. }) = &placement;
+                    if let Some(w) = window
                         && live(w)
                         && let Some(tab) = doc.tab_of(&id).map(str::to_owned)
                         && let Some(t) = doc.tab_mut(&tab)
@@ -2049,7 +2053,10 @@ impl SpaceDoc {
 /// Terminal `id` placé dans `doc` selon la scission `placement` : après sa cible, sinon à droite de
 /// l'actif de l'onglet visé ; rien si l'onglet n'existe plus ou pour `Placement::Tab`.
 fn split_into(doc: &mut Doc, id: &str, placement: &Placement) {
-    let Placement::Split { tab, target, axis } = placement else {
+    let Placement::Split {
+        tab, target, axis, ..
+    } = placement
+    else {
         return;
     };
     let Some(t) = doc.tab_mut(tab) else {
@@ -2608,6 +2615,7 @@ mod doc_tests {
                 tab: "t-b".into(),
                 target: "b".into(),
                 axis: Axis::H,
+                window: None,
             };
             doc.insert("e".into(), placement, true, cx)
         });
@@ -2778,6 +2786,27 @@ mod doc_tests {
             .doc
             .read_with(cx, |doc, _| doc.shown(&w1()).map(|t| t.id.clone()));
         assert_eq!(shown, Some(new.id.clone()));
+    }
+
+    /// Scission depuis `w1` dont l'onglet visé a fermé avant l'insertion : l'onglet neuf reste dans
+    /// `w1`, `active` de la complète inchangé (M3).
+    #[gpui::test]
+    fn split_from_tab_window_on_closed_tab_keeps_active(cx: &mut TestAppContext) {
+        let mut t = load_win(cx);
+        t.doc.update(cx, |doc, cx| {
+            let placement = Placement::Split {
+                tab: "t-gone".into(),
+                target: "x".into(),
+                axis: Axis::H,
+                window: Some("w1".into()),
+            };
+            doc.insert("n".into(), placement, true, cx)
+        });
+        let sent = t.sent();
+        let d = parsed(sent.last().unwrap());
+        let new = d.tabs.iter().find(|t| t.tree.panes() == ["n"]).unwrap();
+        assert_eq!(new.window.as_deref(), Some("w1"));
+        assert_eq!(d.active.as_deref(), Some("t-b"));
     }
 
     /// Un champ focalisé par portée : effacer celui de la complète garde celui de `w1`.

@@ -897,7 +897,21 @@ pub(crate) fn open_tab_window(
         return Task::ready(None);
     }
     let open = open_window(rec, cx);
-    cx.spawn(async move |_| open.await.map(|_| id))
+    let tab = tab.to_owned();
+    cx.spawn(async move |cx| {
+        let opened = open.await;
+        if opened.is_none() {
+            // Ouverture en échec : la clé retirée, l'onglet rendu à la complète.
+            cx.update(|cx| {
+                doc.update(cx, |d, cx| {
+                    d.set_window(&tab, None, cx);
+                    d.detach_window(&id, cx);
+                })
+            });
+            return None;
+        }
+        Some(id)
+    })
 }
 
 /// Met au premier plan la fenêtre qui montre `tab` (sa fenêtre d'onglets), sinon la fenêtre
@@ -1148,13 +1162,14 @@ pub(crate) fn launch(cx: &mut App, opened: impl FnOnce(AnyWindowHandle, &mut App
                 cx.update(|cx| activate(*handle, cx));
             }
         }
-        if !late || load.await.is_none() {
+        let late_doc = if late { load.await } else { None };
+        let Some(late_doc) = late_doc else {
             // Arrivé à temps, ou rien de lisible : rien à reprendre.
             link.update(cx, |l, cx| l.windows_notice(cx));
             return;
-        }
+        };
         // ponytail: document arrivé tard, seule la fenêtre par défaut le reprend ; les autres
-        // enregistrements attendent le lancement suivant (gardés, jamais écrasés).
+        // complètes attendent le lancement suivant (gardées, jamais écrasées).
         let adopted = link.update(cx, |l, cx| l.adopt(&id, cx));
         if let Some((id, space)) = adopted {
             handle
@@ -1162,6 +1177,23 @@ pub(crate) fn launch(cx: &mut App, opened: impl FnOnce(AnyWindowHandle, &mut App
                     shell.update(cx, |s, cx| s.adopt(id, space, window, cx));
                 })
                 .ok();
+        }
+        // Les fenêtres d'onglets, elles, sont déjà vivantes pour leur document (`windows_read`) :
+        // ouvertes aussi, ou rendues à la complète si l'ouverture échoue. Leurs onglets sont
+        // toujours montrés quelque part.
+        for rec in late_doc
+            .windows
+            .into_iter()
+            .filter(|r| r.kind == WinKind::Tabs)
+        {
+            let (rec_id, space) = (rec.id.clone(), rec.space.clone());
+            if cx.update(|cx| open_window(rec, cx)).await.is_none() {
+                cx.update(|cx| {
+                    if let Some(doc) = space.and_then(|s| space_doc(&s, cx)) {
+                        doc.update(cx, |d, cx| d.detach_window(&rec_id, cx));
+                    }
+                });
+            }
         }
     })
     .detach();
@@ -2610,7 +2642,7 @@ pub(crate) mod tests {
         show(cx, &a, "lab");
         until(cx, "lab chargé", |cx| {
             area_of(cx, &a)
-                .is_some_and(|ar| ar.read_with(cx, |ar, cx| ar.tab_ids_in_scope(cx).len() == 3))
+                .is_some_and(|ar| ar.read_with(cx, |ar, cx| ar.tab_ids_in_scope(cx).len() >= 3))
         });
         settled(cx, &link);
         (link, a)
@@ -3073,10 +3105,171 @@ pub(crate) mod tests {
             lab_doc(cx, &link).read_with(cx, |d, _| d.loaded.count > 0)
         });
         let windows = cx.windows().len();
+        let toasts = |cx: &mut TestAppContext| {
+            cx.update(|cx| a.1.update(cx, |_, w, cx| w.notifications(cx).len()))
+                .unwrap()
+        };
+        // Les avis du chargement (dont le premier « lecture seule ») retirés, plus rien en route.
+        cx.run_until_parked();
+        cx.update(|cx| a.1.update(cx, |_, w, cx| w.clear_notifications(cx)))
+            .unwrap();
+        // Fermeture animée : finie.
+        for _ in 0..5 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            frame(cx, a.1);
+        }
+        assert_eq!(toasts(cx), 0);
         cx.update(|cx| open_tab_window("lab", "t-l2", None, None, cx))
             .detach();
         cx.run_until_parked();
+        assert_eq!(toasts(cx), 1, "toast lecture seule");
         assert_eq!(cx.windows().len(), windows);
         assert_eq!(fake.asked("LayoutSet:ws:lab"), 0);
+    }
+
+    // --- Tâche 4, correctifs (tour 1) ---
+
+    /// I1 : une fenêtre d'onglets ne change jamais d'espace. `activate_workspace` (fin de la création
+    /// d'espace, de l'ajout de projet, de ⌘J) y ouvre l'espace dans une complète.
+    #[gpui::test]
+    fn tab_window_never_changes_space(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (link, a) = on_lab(cx, &fake);
+        let b = to_new_window(cx, &link, "t-l2");
+        in_win(cx, &b, |s, w, cx| s.activate_workspace("api", true, w, cx));
+        until(cx, "api dans une complète", |cx| {
+            wins(cx, &link).iter().any(|w| {
+                w.2.read_with(cx, |s, cx| {
+                    s.kind == WinKind::Full && s.shown_space(cx).as_deref() == Some("api")
+                })
+            })
+        });
+        assert_eq!(in_scope(cx, &b), ["t-l2"]);
+        assert_eq!(space(cx, &b.2), "lab");
+        assert_eq!(shown(cx, &a).as_deref(), Some("lab"));
+        // « Nouvel espace » depuis la fenêtre d'onglets : transmis à la complète.
+        let forwarded = in_win(cx, &b, |s, w, cx| {
+            s.forward_to_full(Box::new(crate::commands::NewWorkspace), w, cx)
+        });
+        assert!(forwarded);
+    }
+
+    /// I2 : `ui.windows` arrivé après 300 ms avec une fenêtre d'onglets enregistrée : elle s'ouvre,
+    /// son onglet est montré.
+    #[gpui::test]
+    fn late_doc_opens_recorded_tab_window(cx: &mut TestAppContext) {
+        const DOC: &str = r#"{"windows":[{"id":"w-1","kind":"full","space":"lab",
+            "bounds":{"x":40,"y":60,"w":1000,"h":700},"state":"windowed"},
+            {"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l2",
+            "bounds":{"x":80,"y":90,"w":700,"h":500},"state":"windowed"}]}"#;
+        let fake = tabs_fake(cx, r#","window":"w-2""#, Some(DOC));
+        fake.windows_get.store(HOLD, SeqCst);
+        let link = launched(cx, &fake);
+        until(cx, "ui.windows demandé", |_| {
+            fake.asked("LayoutGet:ui.windows") == 1
+        });
+        cx.executor().advance_clock(LAUNCH_WAIT);
+        opened(cx, &link);
+        fake.windows_get.store(ANSWER, SeqCst);
+        until(cx, "fenêtre d'onglets ouverte", |cx| {
+            wins(cx, &link).iter().any(|w| w.0 == "w-2")
+        });
+        let b = wins(cx, &link).into_iter().find(|w| w.0 == "w-2").unwrap();
+        until(cx, "B montré", |cx| {
+            area_of(cx, &b).is_some() && shown_tab(cx, &b).as_deref() == Some("t-l2")
+        });
+    }
+
+    /// I3 : « Revenir à la fenêtre principale » quand la complète montre un autre espace : une
+    /// complète neuve s'ouvre sur `lab`, B y est l'onglet montré.
+    #[gpui::test]
+    fn return_to_main_without_full_window_opens_one(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (link, a) = on_lab(cx, &fake);
+        let b = to_new_window(cx, &link, "t-l2");
+        show(cx, &a, "api");
+        assert_eq!(shown(cx, &a).as_deref(), Some("api"));
+        let area = area_of(cx, &b).unwrap();
+        area.update(cx, |ar, cx| ar.return_to_main(cx));
+        until(cx, "complète neuve sur lab, B montré", |cx| {
+            wins(cx, &link).iter().any(|w| {
+                w.2.read_with(cx, |s, cx| {
+                    s.kind == WinKind::Full
+                        && s.shown_space(cx).as_deref() == Some("lab")
+                        && s.workspace
+                            .as_ref()
+                            .and_then(|ar| ar.read(cx).shown_id(cx))
+                            .as_deref()
+                            == Some("t-l2")
+                })
+            })
+        });
+        assert_eq!(active(cx, &link).as_deref(), Some("t-l2"));
+    }
+
+    /// Réserve 1 : un onglet passe d'une fenêtre d'onglets ouverte à une autre, puis revient. Sa vue
+    /// quitte l'une et naît dans l'autre ; un attachement et un détachement, aucun terminal créé ni
+    /// tué ; la fenêtre visée passe devant.
+    #[gpui::test]
+    fn tab_moves_between_open_tab_windows(cx: &mut TestAppContext) {
+        let lab = r#"{"v":2,"tabs":[{"id":"t-l1","tree":{"terminal":"l1","active":true}},
+            {"id":"t-l2","tree":{"terminal":"l2","active":true}},
+            {"id":"t-l3","tree":{"terminal":"l3","active":true}},
+            {"id":"t-l4","tree":{"terminal":"l4","active":true}},
+            {"id":"t-l5","tree":{"terminal":"l5","active":true}}],"active":"t-l1"}"#;
+        let fake = Fake::new(
+            cx,
+            &[("ws:lab", lab)],
+            ["l1", "l2", "l3", "l4", "l5"]
+                .into_iter()
+                .map(|t| in_space(t, "lab"))
+                .collect(),
+        );
+        let (link, _a) = on_lab(cx, &fake);
+        let w1 = to_new_window(cx, &link, "t-l4");
+        let w2 = to_new_window(cx, &link, "t-l5");
+        let doc = lab_doc(cx, &link);
+        let (id1, id2) = (w1.0.clone(), w2.0.clone());
+        doc.update(cx, |d, cx| d.set_window("t-l2", Some(&id1), cx));
+        doc.update(cx, |d, cx| d.set_window("t-l3", Some(&id2), cx));
+        cx.run_until_parked();
+        let has = |cx: &mut TestAppContext, w: &Win, pane: &str| {
+            let area = area_of(cx, w).unwrap();
+            area.read_with(cx, |ar, _| ar.views.contains_key(pane))
+        };
+        until(cx, "l2 dans w1", |cx| has(cx, &w1, "l2"));
+        let step = |cx: &mut TestAppContext, from: &Win, to: &Win, tab: &str, pane: &str| {
+            settled(cx, &link);
+            let counts = |f: &Fake| {
+                [
+                    f.asked("TerminalAttach"),
+                    f.asked("TerminalDetach"),
+                    f.asked("TerminalCreate"),
+                    f.asked("TerminalKill"),
+                ]
+            };
+            let before = counts(&fake);
+            let activated = ACTIVATED.with(|n| n.get());
+            let area = area_of(cx, from).unwrap();
+            let (tab, to_id) = (tab.to_owned(), to.0.clone());
+            area.update(cx, |ar, cx| ar.move_to_window(tab, to_id, cx));
+            until(cx, "vue passée", |cx| {
+                has(cx, to, pane) && !has(cx, from, pane)
+            });
+            until(cx, "flux échangés", |_| {
+                let now = counts(&fake);
+                now[0] == before[0] + 1 && now[1] == before[1] + 1
+            });
+            let now = counts(&fake);
+            assert_eq!(now[2..], before[2..], "ni terminal créé ni tué");
+            assert!(
+                ACTIVATED.with(|n| n.get()) > activated,
+                "fenêtre visée devant"
+            );
+        };
+        step(cx, &w1, &w2, "t-l2", "l2");
+        assert_eq!(in_scope(cx, &w2), ["t-l2", "t-l3", "t-l5"]);
+        step(cx, &w2, &w1, "t-l2", "l2");
+        assert_eq!(in_scope(cx, &w1), ["t-l2", "t-l4"]);
     }
 }

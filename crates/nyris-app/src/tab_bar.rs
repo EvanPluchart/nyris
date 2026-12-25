@@ -614,10 +614,7 @@ impl TabArea {
             }
             Item::MoveToNewWindow => self.move_to_new_window(tab, cx),
             Item::ToWindow(to, _) => self.move_to_window(tab, to, cx),
-            Item::ReturnToMain => {
-                self.doc
-                    .update(cx, |doc, cx| doc.set_window(&tab, None, cx));
-            }
+            Item::ReturnToMain => self.move_to_window(tab, String::new(), cx),
             Item::MoveToSplit | Item::ToTab(..) | Item::MoveToWindow => {}
             Item::CopyId => cx.write_to_clipboard(ClipboardItem::new_string(tab)),
         }
@@ -653,8 +650,9 @@ impl TabArea {
         self.move_to_window(tab, String::new(), cx);
     }
 
-    /// `tab` vers la fenêtre `to` (vide : la principale), mise au premier plan.
-    fn move_to_window(&mut self, tab: String, to: String, cx: &mut Context<Self>) {
+    /// `tab` vers la fenêtre `to` (vide : la principale), mise au premier plan. Vers la principale
+    /// sans complète sur l'espace : une neuve s'ouvre dessus, `tab` y est l'actif (décision 28).
+    pub(crate) fn move_to_window(&mut self, tab: String, to: String, cx: &mut Context<Self>) {
         let window = (!to.is_empty()).then_some(to.as_str());
         if self
             .doc
@@ -662,7 +660,16 @@ impl TabArea {
         {
             let space = self.space(cx);
             cx.defer(move |cx| {
-                crate::windows::reveal(&space, Some(&tab), cx);
+                if crate::windows::reveal(&space, Some(&tab), cx) || !to.is_empty() {
+                    return;
+                }
+                let full = crate::windows::full_window_of(&space, cx);
+                cx.spawn(async move |cx| {
+                    if let Some(handle) = full.await {
+                        cx.update(|cx| crate::windows::activate(handle, cx));
+                    }
+                })
+                .detach();
             });
         }
     }
