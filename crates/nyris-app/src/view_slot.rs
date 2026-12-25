@@ -244,6 +244,22 @@ mod daemon_tests {
         assert!(f.cx.debug_bounds("view-slot-v-1").is_none());
     }
 
+    /// Fermer l'onglet de vues seules B : une écriture sans lui, aucun terminal tué.
+    #[gpui::test]
+    fn closing_views_tab_writes_without_kill(cx: &mut TestAppContext) {
+        let mut f = setup(cx);
+        let area = f.area.clone();
+        area.update_in(f.cx, |a, window, cx| a.close_tab("B".into(), window, cx));
+        f.wait("disposition écrite", |f| !f.noted().is_empty());
+        let noted = f.noted();
+        assert_eq!(noted.len(), 1, "{noted:?}");
+        let written = tabs::parse_doc(noted[0].strip_prefix("set ").unwrap())
+            .unwrap()
+            .unwrap();
+        let ids: Vec<&str> = written.tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["A"]);
+    }
+
     /// Onglet mixte : en-tête du terminal montré (deux feuilles) ; ⌘] atteint la vue, l'onglet
     /// s'appelle alors « Éditeur ». Onglet de vues seules : montré, nommé, sans panique.
     #[gpui::test]

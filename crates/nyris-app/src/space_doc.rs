@@ -730,14 +730,20 @@ impl SpaceDoc {
         // Lu : son non-lu en attente n'est plus rejoué.
         self.edits
             .retain(|(t, e, _)| t != tab || *e != TabEdit::Unread);
+        let held = self.held_tab(tab.to_owned(), before);
+        self.hold(held, cx);
+    }
+
+    /// Activation retenue de l'onglet `tab`, `before` étant l'actif d'avant ce geste. Une activation
+    /// déjà retenue garde son `before` : c'est l'actif que le démon connaît, celui qu'un document
+    /// relu montre encore sans être pour autant un changement venu d'ailleurs.
+    fn held_tab(&mut self, tab: String, before: Option<String>) -> Held {
         let held = self.held.take().unwrap_or_default();
-        self.hold(
-            Held {
-                tab: Some((tab.to_owned(), before)),
-                ..held
-            },
-            cx,
-        );
+        let before = held.tab.clone().map_or(before, |(_, b)| b);
+        Held {
+            tab: Some((tab, before)),
+            ..held
+        }
     }
 
     /// Panneau `id` rendu actif à la souris (son onglet aussi) : écrit après `ACTIVE_SAVE_DELAY` sans
@@ -982,20 +988,16 @@ impl SpaceDoc {
         let Some(doc) = &mut self.doc else {
             return;
         };
-        let killed: Vec<String> = tabs
-            .iter()
-            .filter_map(|tab| doc.remove_tab(tab))
-            .flat_map(|t| {
-                t.tree
-                    .panes()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        if killed.is_empty() {
+        let removed: Vec<Tab> = tabs.iter().filter_map(|tab| doc.remove_tab(tab)).collect();
+        if removed.is_empty() {
             return;
         }
+        // Terminaux seuls : les vues n'ont rien à tuer.
+        let killed: Vec<String> = removed
+            .iter()
+            .flat_map(|t| t.tree.panes())
+            .map(str::to_owned)
+            .collect();
         let emptied = doc.tabs.is_empty();
         self.placed.retain(|(p, ..)| !killed.contains(p));
         self.born.retain(|(p, _)| !killed.contains(p));
@@ -1376,16 +1378,11 @@ impl SpaceDoc {
                 _ => doc = tabs::add_tab(Some(doc), &id, None, None),
             }
             // Onglet rendu actif (⌘T) : retenu comme une activation, rejoué sur un document relu
-            // jusqu'à l'accusé ; l'actif d'avant reste celui déjà retenu, s'il y en a un.
+            // jusqu'à l'accusé.
             if doc.active != before
                 && let Some(tab) = doc.active.clone()
             {
-                let held = self.held.take().unwrap_or_default();
-                let before = held.tab.clone().map_or(before, |(_, b)| b);
-                self.held = Some(Held {
-                    tab: Some((tab, before)),
-                    ..held
-                });
+                self.held = Some(self.held_tab(tab, before));
             }
             self.doc = Some(doc);
             if matches!(placement, Placement::Split { .. }) {
@@ -2334,6 +2331,69 @@ mod doc_tests {
             .update(cx, |doc, _| doc.acked.store(doc.sent, Ordering::SeqCst));
         reload(&t, cx);
         assert_eq!(t.panes(cx), ["b", "c"], "accusé : plus rejoué");
+    }
+
+    /// Deux clics rapides (t-a puis t-d) écrits puis refusés (`conflict`) : le document relu montre
+    /// encore t-b, l'actif connu du démon, pas un changement d'ailleurs ; t-d reste l'actif.
+    #[gpui::test]
+    fn two_quick_clicks_survive_conflict(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        t.doc.update(cx, |doc, cx| {
+            doc.activate("t-a", cx);
+            doc.activate("t-d", cx);
+        });
+        cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(t.sent().len(), 1);
+        reload_after_conflict(&t, TABS, cx);
+        assert_eq!(parsed(&t.sent()[0]).active.as_deref(), Some("t-d"));
+        assert_eq!(t.panes(cx), ["d"]);
+    }
+
+    /// ⌘T puis un clic avant l'accusé, refusés (`conflict`) : le clic reste l'actif.
+    #[gpui::test]
+    fn click_after_new_tab_survives_conflict(cx: &mut TestAppContext) {
+        let t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        t.doc.update(cx, |doc, cx| {
+            doc.insert("n".into(), Placement::Tab, true, cx);
+            doc.activate("t-a", cx);
+        });
+        let list: Vec<_> = ["a", "b", "c", "d", "n"]
+            .iter()
+            .map(|id| alive(id))
+            .collect();
+        t.doc.update(cx, |doc, cx| {
+            lock(&doc.written).clear();
+            doc.apply(TABS, &list, false, cx)
+        });
+        let active = t
+            .doc
+            .read_with(cx, |doc, _| doc.doc.as_ref().unwrap().active.clone());
+        assert_eq!(active.as_deref(), Some("t-a"));
+    }
+
+    /// Dernier onglet, de vues seules, fermé : écrit (sans lui), vide annoncé.
+    #[gpui::test]
+    fn closing_last_views_tab_writes_and_empties(cx: &mut TestAppContext) {
+        const VIEWS: &str = r#"{"v":2,"tabs":[{"id":"V","tree":{"view":"chat","id":"v","active":true}}],
+            "active":"V"}"#;
+        let mut t = load(cx, Format::V2, VIEWS, &[]);
+        assert!(t.sent().is_empty());
+        let emptied = Rc::new(RefCell::new(false));
+        let seen = emptied.clone();
+        let _events = cx.update(|cx| {
+            cx.subscribe(&t.doc, move |_, event, _| {
+                if let DocEvent::Emptied = event {
+                    *seen.borrow_mut() = true;
+                }
+            })
+        });
+        t.doc
+            .update(cx, |doc, cx| doc.close_tabs(&["V".into()], cx));
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(parsed(&sent[0]).tabs.is_empty());
+        assert!(*emptied.borrow(), "vide annoncé");
     }
 
     /// Un titre (OSC) reçu pendant un chargement, dont la liste a été lue avant lui : la liste,

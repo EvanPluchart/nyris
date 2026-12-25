@@ -467,9 +467,11 @@ impl Doc {
         true
     }
 
-    /// Feuille `leaf` sortie dans un onglet neuf `tab_id_for(leaf)` (suffixé s'il est pris), actif,
-    /// à la place `at` bornée à la partition des non-épinglés, sinon juste après son onglet ; rend
-    /// son identifiant. Refusé si la feuille est seule dans son onglet ou au-delà de `MAX_TABS`.
+    /// Feuille `leaf` sortie dans un onglet neuf, actif, à la place `at` bornée à la partition des
+    /// non-épinglés, sinon juste après son onglet ; rend son identifiant : `tab_id_for(leaf)` (suffixé
+    /// s'il est pris) pour un terminal, `t-` + un UUIDv7 neuf pour une vue (pré-vol C18 : une vue
+    /// sortie deux fois ne reprend jamais un identifiant). Refusé si la feuille est seule dans son
+    /// onglet ou au-delà de `MAX_TABS`.
     pub fn leaf_to_tab(&mut self, leaf: &str, at: Option<usize>) -> Option<String> {
         let source = self.tab_of(leaf)?.to_owned();
         if !self.can_add_tab() || self.tab(&source)?.tree.leaf_ids().len() < 2 {
@@ -477,7 +479,10 @@ impl Doc {
         }
         let mut node = self.take_leaf(leaf)?;
         node.mark_active(Some(leaf));
-        let id = self.free_id(&tab_id_for(leaf));
+        let id = match node {
+            Node::View { .. } => format!("t-{}", uuid::Uuid::now_v7()),
+            _ => self.free_id(&tab_id_for(leaf)),
+        };
         let after = self.position(&source).map_or(self.tabs.len(), |p| p + 1);
         let at = at
             .unwrap_or(after)
@@ -1237,9 +1242,67 @@ mod tests {
                 { "terminal": "a" }, { "view": "chat", "id": "v", "active": true },
             ]}},
         ]}));
-        assert_eq!(d.leaf_to_tab("v", Some(0)).as_deref(), Some("t-v"));
-        assert_eq!(ids(&d), ["P", "t-v", "A"]);
+        let v = d.leaf_to_tab("v", Some(0)).unwrap();
+        assert_eq!(ids(&d), ["P", v.as_str(), "A"]);
         assert_eq!(d.tab("A").unwrap().tree.active_leaf(), Some("a"));
+        sound(&d);
+    }
+
+    /// Vue sortie en onglet : `t-` + un UUIDv7 neuf (C18) ; sortie une seconde fois après être
+    /// revenue, jamais le même identifiant.
+    #[test]
+    fn view_to_tab_gets_fresh_uuid() {
+        let mut d = doc(
+            json!({ "tabs": [{ "id": "A", "tree": { "split": "h", "children": [
+                { "terminal": "a", "active": true }, { "view": "chat", "id": "v" },
+            ]}}]}),
+        );
+        let first = d.leaf_to_tab("v", None).unwrap();
+        let uuid = |id: &str| uuid::Uuid::parse_str(id.strip_prefix("t-").unwrap()).unwrap();
+        assert_eq!(uuid(&first).get_version_num(), 7);
+        assert!(d.move_leaf("v", "A", "a", Side::Right));
+        let second = d.leaf_to_tab("v", None).unwrap();
+        assert_eq!(uuid(&second).get_version_num(), 7);
+        assert_ne!(first, second);
+        sound(&d);
+    }
+
+    /// Bornes : pas d'onglet de plus au-delà de `MAX_TABS`, pas de feuille de plus au-delà de
+    /// `MAX_PANES` ; exactement `MAX_PANES` après une fusion, déplacer dans un même onglet plein.
+    #[test]
+    fn gestures_refused_at_bounds() {
+        let row = |prefix: &str, n: usize| {
+            let mut tree = None;
+            for i in 0..n {
+                tree = Some(layout::add_pane(tree, &format!("{prefix}{i}")));
+            }
+            tree.unwrap()
+        };
+        let mut full = Doc::default();
+        full.insert_tab(Tab::new("A", row("a", 2)), true);
+        for i in 1..MAX_TABS {
+            full.insert_tab(Tab::new(format!("T{i}"), row(&format!("t{i}-"), 1)), false);
+        }
+        let before = full.clone();
+        assert_eq!(full.leaf_to_tab("a0", None), None, "200 onglets");
+        assert_eq!(full, before);
+        let mut d = Doc::default();
+        d.insert_tab(Tab::new("A", row("a", MAX_PANES)), true);
+        d.insert_tab(Tab::new("B", row("b", 2)), false);
+        let before = d.clone();
+        assert!(!d.move_leaf("b0", "A", "a0", Side::Right), "A plein");
+        assert_eq!(d, before);
+        assert!(
+            d.move_leaf("a0", "A", "a5", Side::Bottom),
+            "même onglet plein"
+        );
+        assert_eq!(d.tab("A").unwrap().tree.leaf_ids().len(), MAX_PANES);
+        sound(&d);
+        let mut d = Doc::default();
+        d.insert_tab(Tab::new("A", row("a", 40)), true);
+        d.insert_tab(Tab::new("B", row("b", MAX_PANES - 40)), false);
+        assert!(d.merge_tab("B", "A", "a0", Side::Right), "exactement 64");
+        assert_eq!(d.tab("A").unwrap().tree.leaf_ids().len(), MAX_PANES);
         sound(&d);
     }
 
@@ -1299,6 +1362,15 @@ mod tests {
         ]}));
         assert_eq!(first.close_successor("a"), Some("b"));
         assert_eq!(first.close_successor("c"), Some("b"), "imbriquée");
+        // Deux niveaux : l'axe comparé est celui du parent de la feuille fermée.
+        let deep = t(json!({ "split": "h", "children": [
+            { "split": "v", "children": [
+                { "split": "h", "children": [{ "terminal": "a" }, { "terminal": "b" }] },
+                { "terminal": "c" },
+            ]},
+            { "terminal": "d" },
+        ]}));
+        assert_eq!(deep.close_successor("d"), Some("b"));
         assert_eq!(t(json!({ "terminal": "a" })).close_successor("a"), None);
     }
 
