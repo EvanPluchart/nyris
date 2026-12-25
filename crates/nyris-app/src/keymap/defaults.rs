@@ -8,10 +8,11 @@ use crate::commands::{
     GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1,
     GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7,
     GoToWorkspace8, GoToWorkspace9, MoveTabLeft, MoveTabRight, NewTerminal, NewWorkspace, NextTab,
-    NextWorkspace, OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevWorkspace, Quit,
-    RecentTab, RenameTab, RenameWorkspace, SplitDown, SplitRight, TerminalCopy, TerminalFind,
-    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
-    ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar, ToggleZoomPane,
+    NextTabSameKind, NextWorkspace, OpenKeybindings, OpenPalette, OpenSettings, PrevTab,
+    PrevTabSameKind, PrevWorkspace, Quit, RecentTab, RenameTab, RenameWorkspace, SplitDown,
+    SplitRight, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
+    ToggleSidebar, ToggleZoomPane,
 };
 use crate::sidebar::nav::{
     CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, MoveDown, MoveUp, OpenMenu,
@@ -234,6 +235,12 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         // ⌘⇧] / ⌘⇧[ tels que macOS les livre (C15) ; équivalents de touche (AZERTY : ⌘⇧ sur $ / ^).
         bindings.push(("cmd-}", Box::new(NextTab), None));
         bindings.push(("cmd-{", Box::new(PrevTab), None));
+        // J4b : onglet de même sorte (⌘⌥] ⌘⌥[, AZERTY : ⌘⌥ sur $ / ^) ; panneau suivant, précédent
+        // dans un terminal (⌘] ⌘[, Orca et iTerm), montrés plutôt que ⌘⌥↓ ⌘⌥↑ (liés après).
+        bindings.push(("cmd-alt-]", Box::new(NextTabSameKind), None));
+        bindings.push(("cmd-alt-[", Box::new(PrevTabSameKind), None));
+        bindings.push(("cmd-]", Box::new(FocusNextPane), Some("Terminal")));
+        bindings.push(("cmd-[", Box::new(FocusPrevPane), Some("Terminal")));
         // Ctrl-R reste la recherche du shell : ⌘R sous macOS seulement.
         bindings.push(("cmd-r", Box::new(RenameTab), None));
         bindings.push(("backspace", Box::new(CloseTab), Some("TabBar")));
@@ -484,6 +491,12 @@ mod tests {
             "nyris::ToggleZoomPane",
             None,
         ),
+        // J4b : onglet de même sorte (⌘⌥] / ⌘⌥[), panneau suivant / précédent dans un terminal
+        // (⌘] / ⌘[, en plus de J2) ; macOS seulement.
+        ("cmd-alt-]", "", "", "nyris::NextTabSameKind", None),
+        ("cmd-alt-[", "", "", "nyris::PrevTabSameKind", None),
+        ("cmd-]", "", "", "nyris::FocusNextPane", Some("Terminal")),
+        ("cmd-[", "", "", "nyris::FocusPrevPane", Some("Terminal")),
         // Barre d'onglets focalisée.
         ("f2", "f2", "f2", "nyris::RenameTab", Some("TabBar")),
         (
@@ -1189,6 +1202,45 @@ mod tests {
                 "liaisons Alt-←/→ du kit : {kit:?}"
             );
             assert!(kit.iter().all(|p| !p.contains("TabBar")), "{kit:?}");
+        });
+    }
+
+    /// ⌘[ / ⌘] : panneau précédent, suivant dans un terminal seulement (macOS) ; jamais là où le
+    /// kit les lie (un champ, par exemple).
+    #[gpui::test]
+    fn pane_brackets_only_in_terminal(cx: &mut gpui::TestAppContext) {
+        for os in ALL {
+            let mut found: Vec<(&str, &str, Option<&str>)> = default_bindings(os)
+                .iter()
+                .filter(|(keys, ..)| ["cmd-[", "cmd-]"].contains(keys))
+                .map(|(keys, action, context)| (*keys, action.name(), *context))
+                .collect();
+            found.sort();
+            let expected: &[(&str, &str, Option<&str>)] = match os {
+                Os::MacOs => &[
+                    ("cmd-[", "nyris::FocusPrevPane", Some("Terminal")),
+                    ("cmd-]", "nyris::FocusNextPane", Some("Terminal")),
+                ],
+                _ => &[],
+            };
+            assert_eq!(found, expected, "{os:?}");
+        }
+        // Liaisons du kit sur ⌘[ / ⌘] (`secondary-` compris, lu en macOS) : aucune dans `Terminal`.
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let kit: Vec<String> = keymap
+                .bindings()
+                .filter(|b| {
+                    b.keystrokes().first().is_some_and(|k| {
+                        let k = k.inner();
+                        k.modifiers.platform && ["[", "]"].contains(&k.key.as_str())
+                    })
+                })
+                .map(|b| b.predicate().map(|p| p.to_string()).unwrap_or_default())
+                .collect();
+            assert!(kit.iter().all(|p| !p.contains("Terminal")), "{kit:?}");
         });
     }
 }

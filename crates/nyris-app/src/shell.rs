@@ -30,13 +30,13 @@ use crate::commands::{
     GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
     ImportFromOrca, ImportTerminalConfig, MovePaneToNewTab, MoveTabLeft, MoveTabRight,
-    MoveTabToSplit, NewTerminal, NewWorkspace, NextTab, NextWorkspace, OpenPalette,
-    OpenQuickCommands, OpenSettings, PrevTab, PrevWorkspace, ProjectSettings, RecentTab,
-    RemoveProject, RenamePane, RenameTab, RenameWorkspace, RetryDaemon, RevealWorkspace, RunSetup,
-    SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext,
-    TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode,
-    ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar,
-    ToggleWorkspaceUnread, ToggleZoomPane,
+    MoveTabToSplit, NewTerminal, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace,
+    OpenPalette, OpenQuickCommands, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace,
+    ProjectSettings, RecentTab, RemoveProject, RenamePane, RenameTab, RenameWorkspace, RetryDaemon,
+    RevealWorkspace, RunSetup, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind,
+    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll,
+    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab,
+    TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread, ToggleZoomPane,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::{DaemonState, status_label};
@@ -1183,6 +1183,8 @@ pub(crate) fn tab_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) ->
     let el = on::<MovePaneToNewTab, _>(el, ws, |ws, w, cx| ws.active_pane_to_tab(w, cx));
     let el = on::<NextTab, _>(el, ws, |ws, w, cx| ws.step_tab(true, w, cx));
     let el = on::<PrevTab, _>(el, ws, |ws, w, cx| ws.step_tab(false, w, cx));
+    let el = on::<NextTabSameKind, _>(el, ws, |ws, w, cx| ws.step_same_kind(true, w, cx));
+    let el = on::<PrevTabSameKind, _>(el, ws, |ws, w, cx| ws.step_same_kind(false, w, cx));
     let el = on::<GoToTab1, _>(el, ws, |ws, w, cx| ws.go_to_tab(1, w, cx));
     let el = on::<GoToTab2, _>(el, ws, |ws, w, cx| ws.go_to_tab(2, w, cx));
     let el = on::<GoToTab3, _>(el, ws, |ws, w, cx| ws.go_to_tab(3, w, cx));
@@ -4691,5 +4693,65 @@ mod switcher_tests {
                 .any(|o| o["label"] == "Terminal 4, non lu, 2 panneaux"),
             "{options:?}"
         );
+    }
+
+    // ---- J4b T6 : onglet de même sorte (⌘⌥] ⌘⌥[), panneaux au crochet (⌘] ⌘[) ----
+
+    /// A terminal, B éditeur, C terminal ; A actif.
+    const KINDS: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"terminal":"a","active":true}},
+        {"id":"B","tree":{"view":"editor","id":"v-1","active":true}},
+        {"id":"C","tree":{"terminal":"c","active":true}}
+    ],"active":"A","mru":["C","B","A"]}"#;
+
+    /// `keys` sous macOS, où elles sont liées ; ailleurs l'action, sans raccourci.
+    fn press(f: &mut Fake, keys: &str, action: impl gpui::Action) {
+        if crate::keymap::Os::current() == crate::keymap::Os::MacOs {
+            f.cx.simulate_keystrokes(keys);
+        } else {
+            f.cx.dispatch_action(action);
+        }
+        f.frame();
+    }
+
+    /// ⌘⌥] depuis A saute l'éditeur : C ; puis A, en boucle ; ⌘⌥[ revient à C. Seul de sa sorte
+    /// (B), rien ne bouge.
+    #[gpui::test]
+    fn same_kind_skips_other_kinds(cx: &mut TestAppContext) {
+        use crate::commands::{NextTabSameKind, PrevTabSameKind};
+        let mut f = setup_with(cx, KINDS, &["a", "c"]);
+        for (keys, next, to) in [
+            ("cmd-alt-]", true, "C"),
+            ("cmd-alt-]", true, "A"),
+            ("cmd-alt-[", false, "C"),
+        ] {
+            match next {
+                true => press(&mut f, keys, NextTabSameKind),
+                false => press(&mut f, keys, PrevTabSameKind),
+            }
+            assert_eq!(f.doc().active.as_deref(), Some(to), "{keys}");
+        }
+        assert!(focused(&mut f, "c"), "focus au panneau de C");
+        let area = f.area.clone();
+        f.cx.update(|window, cx| area.update(cx, |a, cx| a.activate("B".into(), window, cx)));
+        f.frame();
+        press(&mut f, "cmd-alt-]", NextTabSameKind);
+        assert_eq!(f.doc().active.as_deref(), Some("B"), "seul éditeur");
+    }
+
+    /// Deux panneaux dans un terminal : ⌘] va au second, ⌘[ revient au premier.
+    #[gpui::test]
+    fn cmd_brackets_cycle_panes_in_terminal(cx: &mut TestAppContext) {
+        use crate::commands::{FocusNextPane, FocusPrevPane};
+        const SPLIT: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"terminal":"b"}]}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_with(cx, SPLIT, &["a", "b"]);
+        assert!(focused(&mut f, "a"));
+        press(&mut f, "cmd-]", FocusNextPane);
+        assert!(focused(&mut f, "b"), "⌘] : second panneau");
+        press(&mut f, "cmd-[", FocusPrevPane);
+        assert!(focused(&mut f, "a"), "⌘[ : premier panneau");
     }
 }

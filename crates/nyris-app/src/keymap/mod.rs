@@ -241,6 +241,9 @@ mod tests {
         assert!(fires("ctrl-&", "ctrl-1", &fr));
         assert!(fires("cmd-^", "cmd-[", &fr));
         assert!(fires("cmd-$", "cmd-]", &fr));
+        // ⌘⌥ : `parse_keystroke` prend la touche de la disposition ⌘ sans Alt (`events.rs:445-460`).
+        assert!(fires("cmd-alt-^", "cmd-alt-[", &fr));
+        assert!(fires("cmd-alt-$", "cmd-alt-]", &fr));
         // Entrée n'est pas un caractère : Maj reste, la touche ne dépend pas de la disposition.
         assert!(fires("cmd-shift-enter", "cmd-shift-enter", &fr));
         // Tab non plus (Ctrl-Tab, Ctrl-Maj-Tab : onglets récents).
@@ -250,6 +253,7 @@ mod tests {
         let us = gpui::DummyKeyboardMapper;
         assert!(!fires("cmd-}", "cmd-shift-]", &us));
         assert!(fires("cmd-}", "cmd-}", &us));
+        assert!(fires("cmd-alt-]", "cmd-alt-]", &us));
     }
 
     #[test]
@@ -295,6 +299,7 @@ mod tests {
             "cmd-{",
             "cmd-}",
             "cmd-alt-[",
+            "cmd-alt-]",
         ] {
             assert!(uses_key_equivalents(Os::MacOs, keys), "{keys}");
         }
@@ -319,7 +324,7 @@ mod tests {
         assert!(!uses_key_equivalents(Os::Windows, "ctrl-1"));
         assert!(!uses_key_equivalents(Os::Linux, "cmd-}"));
         // Les défauts concernés : ⌘0 (police), ⌘1–9 (espaces), Ctrl-1–9 (onglets), ⌘{ ⌘} (onglet
-        // précédent, suivant) ; aucun hors macOS.
+        // précédent, suivant), ⌘[ ⌘] (panneau), ⌘⌥[ ⌘⌥] (onglet de même sorte) ; aucun hors macOS.
         let mapped = |os| {
             let mut keys: Vec<&str> = default_bindings(os)
                 .into_iter()
@@ -331,7 +336,9 @@ mod tests {
         };
         let mut expected: Vec<String> = (0..10).map(|n| format!("cmd-{n}")).collect();
         expected.extend((1..10).map(|n| format!("ctrl-{n}")));
-        expected.extend(["cmd-{".into(), "cmd-}".into()]);
+        expected.extend(
+            ["cmd-{", "cmd-}", "cmd-[", "cmd-]", "cmd-alt-[", "cmd-alt-]"].map(String::from),
+        );
         expected.sort();
         assert_eq!(mapped(Os::MacOs), expected);
         assert_eq!(mapped(Os::Linux), Vec::<&str>::new());

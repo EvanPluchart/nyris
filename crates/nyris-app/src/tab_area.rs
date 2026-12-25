@@ -549,6 +549,21 @@ impl TabArea {
         }
     }
 
+    /// Onglet suivant ou précédent de la sorte de l'actif (⌘⌥] ⌘⌥[), en boucle ; seul de sa sorte :
+    /// rien. Lecture seule : ici seulement. Sans barre, la touche remonte jusqu'au programme.
+    pub fn step_same_kind(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_bar(cx) {
+            return cx.propagate();
+        }
+        let doc = self.doc.read(cx).doc.as_ref();
+        if let Some(tab) = doc
+            .and_then(|d| d.next_same_kind(forward))
+            .map(str::to_owned)
+        {
+            self.activate(tab, window, cx);
+        }
+    }
+
     /// Onglet de rang `n` (1–9). Sans lui (ni barre : flottant, ancien démon), la touche remonte
     /// jusqu'au programme, comme en J3 (Alt-chiffre est le `digit-argument` de readline).
     pub fn go_to_tab(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
