@@ -62,6 +62,7 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
 - Valeurs reprises : seuils de `split_placement_at` (35 % et 65 % de la largeur, puis de la hauteur), de
   `gpui-base` 1.0.0 (crates.io), `src/dock/drag.rs:269`, réécrits dans `drop_zone` de
   `crates/nyris-app/src/tab_drag.rs` (gpui-base ne les exporte pas) ; valeurs seulement.
+- Origine : <https://github.com/longbridge/gpui-kit> ; la crate publiée ne porte ni auteurs ni ligne de copyright.
 - Licence : Apache-2.0, texte complet dans `LICENSES/Apache-2.0.txt`
 
 ## Orca (`orca-terminal-host`, Lovecast Inc.)
