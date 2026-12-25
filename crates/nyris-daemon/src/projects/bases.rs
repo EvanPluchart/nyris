@@ -14,6 +14,7 @@ use super::config::checkout_kind;
 use super::git::{self, Mode};
 use super::operations::OpCtx;
 use super::{Projects, err, lock};
+use crate::scm;
 use crate::scm::admission::Queue;
 use crate::scm::config::Neutral;
 use crate::scm::exec::{GitCmd, Kind};
@@ -313,38 +314,40 @@ pub(crate) enum Refresh {
     SkippedDirtyWorktree,
     SkippedNotFastForward,
     SkippedError,
+    /// Emplacement non approuvé dont la configuration lance des commandes : rien n'est avancé.
+    SkippedUntrusted,
 }
 
 /// Avance la branche locale `<b>` jusqu'à la base `<distant>/<b>`, en avance rapide seulement ; `None` :
 /// rien à avancer (base locale, pas de branche `<b>`, déjà à jour). Extraite quelque part, elle avance
 /// avec son arbre, s'il n'a pas de fichier suivi modifié. Attend l'arbre `MERGE_WAIT` au plus ; ensuite, ou
-/// si ce futur est lâché, git finit seul (`git::detached`).
+/// si ce futur est lâché, git finit seul (`git::detached`). Écriture d'arrière-plan : crochets coupés
+/// (`config::hooks_off`), configuration de `root` neutralisée s'il n'est pas approuvé, et rien d'avancé
+/// (`SkippedUntrusted`) s'il lance des commandes sans l'être.
 pub(crate) async fn refresh(
     projects: &Projects,
     checkout_id: &str,
     root: &Path,
     base: &Base,
-    env: &[(String, String)],
 ) -> Option<Refresh> {
     let (_, branch) = base.remote.as_ref()?;
     let local = format!("refs/heads/{branch}");
-    let result = advance(projects, checkout_id, root, &local, &base.rev, env).await;
+    let result = advance(projects, checkout_id, root, &local, &base.rev).await;
     result.unwrap_or_else(|e| {
         tracing::warn!(branch, code = %e.code, "branche locale non avancée : {}", e.message);
         Some(Refresh::SkippedError)
     })
 }
 
-/// `env` : `Neutral::env` de `root` non approuvé (vide : approuvé), sur chaque git qui peut lancer un
-/// crochet, un filtre ou `fsmonitor`. Branche extraite dans un worktree lié : l'environnement de
-/// `scm::neutral_env` de `root` et de cet arbre, qui a sa configuration de portée `worktree`.
+/// Chaque git qui peut lancer un crochet, un filtre ou `fsmonitor` reçoit `Neutral::env` de `root` non
+/// approuvé. Branche extraite dans un worktree lié : celui de `scm::neutral_env` de `root` et de cet arbre,
+/// qui a sa configuration de portée `worktree`.
 async fn advance(
     projects: &Projects,
     checkout_id: &str,
     root: &Path,
     local: &str,
     to: &str,
-    env: &[(String, String)],
 ) -> Result<Option<Refresh>, v1::Error> {
     let Some(old) = commit(root, local).await? else {
         return Ok(None);
@@ -360,29 +363,42 @@ async fn advance(
         Err(e) if e.code == "git_failed" => return Ok(Some(Refresh::SkippedNotFastForward)),
         Err(e) => return Err(e),
     }
+    let location = scm::read_location(projects, root.to_path_buf(), checkout_id.into()).await?;
+    if !location.approved && !location.classified.is_empty() {
+        return Ok(Some(Refresh::SkippedUntrusted));
+    }
+    let neutral = (!location.approved).then_some(location.neutral);
+    // Écriture sans geste : crochets coupés, approuvé ou non.
+    let writing = |neutral: &Option<Neutral>| {
+        let mut n = neutral.clone().unwrap_or_default();
+        n.config
+            .extend(scm::config::hooks_off(&location.classified));
+        n.env()
+    };
     let list = git::worktrees(root).await?;
     let Some(owner) = list.iter().find(|w| w.branch.as_deref() == Some(local)) else {
         // `old` : une branche avancée entre-temps n'est pas écrasée.
         let args = ["update-ref", local, &new, &old];
-        git::git_with(root, &args, &[], Mode::Write, env).await?;
+        git::git_with(root, &args, &[], Mode::Write, &writing(&neutral)).await?;
         return Ok(Some(Refresh::Updated));
     };
     // Le premier de la liste est le checkout principal. Un worktree lié a sa configuration de portée
     // `worktree` : neutralisé tant que lui et le principal ne sont pas tous deux approuvés.
     let linked = list.first().is_some_and(|main| main.path != owner.path);
-    let env = match linked {
-        true => crate::scm::neutral_env(projects, &[root, &owner.path], checkout_id).await?,
-        false => env.to_vec(),
+    let neutral = match linked {
+        true => scm::neutral_of(projects, &[root, &owner.path], checkout_id).await?,
+        false => neutral,
     };
-    let env = env.as_slice();
-    let args = git::status_args(&["status", "--porcelain", "--untracked-files=no"], env);
-    let status = git::git_with(&owner.path, &args, &[], Mode::Read, env).await?;
+    let env = neutral.as_ref().map(Neutral::env).unwrap_or_default();
+    let args = git::status_args(&["status", "--porcelain", "--untracked-files=no"], &env);
+    let status = git::git_with(&owner.path, &args, &[], Mode::Read, &env).await?;
     if !status.is_empty() {
         return Ok(Some(Refresh::SkippedDirtyWorktree));
     }
     // Jamais tué : à mi-chemin, il laisserait l'arbre à moitié avancé.
     let args = ["merge", "--ff-only", "--quiet", &new];
-    let merge = git::detached(&owner.path, &args, env);
+    let write_env = writing(&neutral);
+    let merge = git::detached(&owner.path, &args, &write_env);
     let merged = tokio::time::timeout(MERGE_WAIT, merge).await;
     merged.unwrap_or_else(|_| Err(err("git_timeout", "git merge still running")))?;
     Ok(Some(Refresh::Updated))
@@ -808,7 +824,7 @@ mod tests {
                 .await
                 .unwrap();
             let base = pin(&clone, "origin/main").await.unwrap();
-            let got = refresh(&projects, "c", &clone, &base, &[]).await;
+            let got = refresh(&projects, "c", &clone, &base).await;
             assert_eq!(got, Some(Refresh::Updated), "approuvés : {both}");
             assert_eq!(marker.exists(), ran, "approuvés : {both}");
         }
@@ -882,7 +898,7 @@ mod tests {
             fetch_base(&clone, &base, &Neutral::default())
                 .await
                 .unwrap();
-            refresh(&projects, "c", &clone, &base, &[]).await
+            refresh(&projects, "c", &clone, &base).await
         };
         let at = async |rev: &str| commit(&clone, rev).await.unwrap().unwrap();
         assert_eq!(next().await, None);
@@ -931,7 +947,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            refresh(&projects, "c", &clone, &never, &[]).await,
+            refresh(&projects, "c", &clone, &never).await,
             Some(Refresh::SkippedError)
         );
         // Base locale : ni récupérée, ni avancée.
@@ -939,7 +955,20 @@ mod tests {
         fetch_base(&clone, &main, &Neutral::default())
             .await
             .unwrap();
-        assert_eq!(refresh(&projects, "c", &clone, &main, &[]).await, None);
+        assert_eq!(refresh(&projects, "c", &clone, &main).await, None);
+
+        // Non approuvé, configuration qui lance une commande (`filter.x.clean`) : rien n'avance.
+        sh_git(
+            &clone,
+            &["config", "remote.origin.url", origin.to_str().unwrap()],
+        );
+        sh_git(&clone, &["branch", "-f", "main", "origin/main"]);
+        sh_git(&clone, &["config", "filter.x.clean", "cat"]);
+        push("e");
+        let before = at("main").await;
+        assert_eq!(next().await, Some(Refresh::SkippedUntrusted));
+        assert_eq!(at("main").await, before);
+        assert_ne!(at("origin/main").await, before);
     }
 
     /// Configuration locale qui permet `ext::` (dépôt non approuvé) : la récupération de la base le refuse,

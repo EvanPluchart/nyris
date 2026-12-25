@@ -121,9 +121,10 @@ impl Projects {
         self.events.subscribe()
     }
 
-    /// La connexion `conn` est partie : elle n'a plus d'espace actif.
+    /// La connexion `conn` est partie : elle n'a plus d'espace actif, ni d'espaces montrés (`GitWatch`).
     pub(crate) fn disconnected(&self, conn: u64) {
         lock(&self.active).remove(&conn);
+        self.scm.unwatch(conn);
     }
 
     /// Instantané complet. `live` : terminaux vivants par espace.
@@ -198,7 +199,7 @@ impl Projects {
                     live_terminals: live.get(&w.id).copied().unwrap_or(0),
                     setup_state: w.setup_state.clone(),
                     setup_terminal_id: w.setup_terminal_id.clone().unwrap_or_default(),
-                    git: None,
+                    git: self.scm.summary(&w.id),
                 }
             })
             .collect();

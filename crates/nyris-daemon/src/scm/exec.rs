@@ -88,6 +88,8 @@ pub(crate) struct GitCmd {
     pub kind: Kind,
     /// Transport `file` refusé (`Neutral::apply` d'un push non approuvé) : `git_trust_required`.
     pub no_local_push: bool,
+    /// Clé de transport locale non approuvée (`Neutral::no_net`) : un `Net` est refusé avant de lancer git.
+    pub no_net: bool,
 }
 
 impl GitCmd {
@@ -102,6 +104,7 @@ impl GitCmd {
             queue,
             kind,
             no_local_push: false,
+            no_net: false,
         }
     }
 
@@ -120,6 +123,10 @@ impl GitCmd {
                 "not_found",
                 format!("{} is not a directory", self.cwd.display()),
             ));
+        }
+        if self.no_net && self.kind == Kind::Net {
+            let message = "this repository sets its own network transport: approve it first";
+            return Err(err("git_trust_required", message));
         }
         let mode = match self.kind {
             Kind::Read(_) => Mode::Read,
@@ -225,17 +232,12 @@ async fn ssh_scopes(cwd: &Path) -> Result<Vec<(String, String)>, v1::Error> {
     ];
     // `git::run` et non `git::git` : `git::git` en `Net` appelle `net_env`.
     let cmd = git::command(cwd, &args, &[], Mode::Read);
-    let refused = |why: String| {
-        err(
-            "git_failed",
-            format!("Relevé de core.sshCommand impossible : {why}"),
-        )
-    };
+    let refused = |why: String| err("git_failed", format!("cannot read core.sshCommand: {why}"));
     let out = git::run(cmd, GIT_TIMEOUT, None)
         .await
         .map_err(|e| refused(e.message))?;
     match out.status.code() {
-        Some(0) => parse_scopes(&out.stdout).ok_or_else(|| refused("sortie illisible".into())),
+        Some(0) => parse_scopes(&out.stdout).ok_or_else(|| refused("unreadable output".into())),
         Some(1) if out.stdout.is_empty() => Ok(Vec::new()),
         _ => Err(refused(redact(&String::from_utf8_lossy(&out.stderr), None))),
     }
@@ -243,7 +245,7 @@ async fn ssh_scopes(cwd: &Path) -> Result<Vec<(String, String)>, v1::Error> {
 
 /// `scope\0valeur\0`… de `git config -z --show-scope` ; `None` si la sortie n'a pas cette forme exacte. Une
 /// valeur peut contenir `\n` ou une tabulation : seul NUL sépare.
-fn parse_scopes(z: &[u8]) -> Option<Vec<(String, String)>> {
+pub(crate) fn parse_scopes(z: &[u8]) -> Option<Vec<(String, String)>> {
     let body = z.strip_suffix(b"\0")?;
     let fields: Vec<&[u8]> = body.split(|&b| b == 0).collect();
     if !fields.len().is_multiple_of(2) {

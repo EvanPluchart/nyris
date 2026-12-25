@@ -15,8 +15,6 @@ use crate::projects::err;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Queue {
     Interactive,
-    // ponytail: sans appelant avant les relectures de statut (tâche 4).
-    #[allow(dead_code)]
     Status,
     Background,
 }
@@ -143,10 +141,10 @@ impl Admission {
         tokio::time::timeout(ADMISSION_WAIT, self.acquire(queue, net))
             .await
             .map_err(|_| {
-                let what = if net { "git réseau" } else { "git" };
+                let what = if net { "network git" } else { "git" };
                 err(
                     "git_timeout",
-                    format!("Trop de {what} en cours : réessayez dans un moment"),
+                    format!("too many {what} processes running: try again in a moment"),
                 )
             })
     }
@@ -272,7 +270,7 @@ mod tests {
             .err()
             .expect("refus attendu");
         assert_eq!(e.code, "git_timeout");
-        assert!(e.message.contains("réessayez"), "{}", e.message);
+        assert!(e.message.contains("try again"), "{}", e.message);
         drop(held);
         assert!(a.admit(Queue::Interactive, true).await.is_ok());
     }

@@ -544,13 +544,17 @@ pub(crate) fn init_net_dir(data_dir: &Path) {
     *NET_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
 }
 
-/// Sorties laissées dans `dir` par un démon précédent : vidées par une poignée d'écriture, jamais effacées. Un
-/// git qui y écrit encore garde un fichier visible ; effacé, il remplirait sans fin un fichier invisible.
-// ponytail: borné une fois par démarrage, et un fichier vide reste par git réseau qui a survécu à un arrêt ;
-// suivre ces fichiers (PID dans le nom) jusqu'à la fin de leur git si ça se voit.
+/// Sorties laissées dans `dir` par un démon précédent (`<pid>-<uuid>.log`) : effacées si leur git est mort ;
+/// sinon vidées par une poignée d'écriture, jamais effacées (un git qui y écrit encore garde un fichier
+/// visible ; effacé, il remplirait sans fin un fichier invisible).
+// ponytail: un git encore vivant est borné une fois par démarrage, son fichier vide part au démarrage
+// suivant ; sous Windows, toujours vidé (pas de sonde du PID).
 fn clear_net_logs(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
+        if log_owner_dead(&path) && std::fs::remove_file(&path).is_ok() {
+            continue;
+        }
         let emptied = std::fs::OpenOptions::new()
             .write(true)
             .open(&path)
@@ -559,6 +563,24 @@ fn clear_net_logs(dir: &Path) {
             tracing::warn!(path = %path.display(), error = %e, "sortie git réseau d'avant non vidée");
         }
     }
+}
+
+/// Le git de la sortie `path` (`<pid>-<uuid>.log`) est mort : `kill(pid, 0)` rend `ESRCH`. Un PID réutilisé
+/// depuis garde seulement le fichier vidé.
+fn log_owner_dead(path: &Path) -> bool {
+    let pid = path
+        .file_name()
+        .and_then(|n| n.to_str()?.split_once('-')?.0.parse::<i32>().ok());
+    #[cfg(unix)]
+    let dead = |pid: i32| {
+        // SAFETY: `kill(2)` avec le signal 0 n'envoie rien et n'a pas de précondition mémoire.
+        pid > 0
+            && unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    };
+    #[cfg(not(unix))]
+    let dead = |_: i32| false;
+    pid.is_some_and(dead)
 }
 
 /// Dossier de crochets vide de Nyris (`<données>/git/nyris-no-hooks`, jamais créé : absent, git n'y trouve
@@ -577,7 +599,7 @@ fn net_dir() -> PathBuf {
 /// Git réseau (fetch, pull, push), **jamais tué** : ni `SIGTERM`, ni `SIGKILL`, ni `TerminateProcess`, ni
 /// job `KILL_ON_JOB_CLOSE`. Coupé au milieu d'un push, il laisserait un distant à moitié écrit. Groupe de
 /// processus à part sous Unix (le `Ctrl+C` d'un terminal ne l'atteint pas), entrée nulle, stdout et stderr
-/// dans un même fichier `<données>/git/net/<uuid>.log` (0600), relu toutes les `NET_POLL` pour `on_line` :
+/// dans un même fichier `<données>/git/net/<pid>-<uuid>.log` (0600), relu toutes les `NET_POLL` pour `on_line` :
 /// aucun tube, donc ni `SIGPIPE` quand plus personne ne lit, ni quand le démon s'arrête. Rendu : stdout vide,
 /// les deux sorties mêlées dans `stderr` (`KEEP_STDERR` derniers octets).
 ///
@@ -620,6 +642,22 @@ pub(crate) async fn run_net(
             let _ = std::fs::remove_file(&path);
             return Err(launch_error(e));
         }
+    };
+    // `<pid>-<uuid>.log` : le démarrage suivant efface la sortie d'un git mort (`clear_net_logs`). Les poignées
+    // ouvertes suivent le fichier renommé.
+    let path = match child.id() {
+        Some(pid) => {
+            let named = path.with_file_name(format!(
+                "{pid}-{}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            if std::fs::rename(&path, &named).is_ok() {
+                named
+            } else {
+                path
+            }
+        }
+        None => path,
     };
     let mut net = Net {
         child: Some(child),
@@ -1363,12 +1401,12 @@ mod tests {
         }
     }
 
-    /// Au démarrage, une sortie restée d'un démon précédent est vidée, jamais effacée : un git qui y écrit
-    /// encore garde un fichier visible, borné une fois de plus.
+    /// Au démarrage, une sortie restée d'un démon précédent dont le git vit encore est vidée, jamais effacée :
+    /// il garde un fichier visible, borné une fois de plus. Celle d'un git mort est effacée.
     #[test]
     fn leftover_logs_truncated_not_unlinked() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("reste.log");
+        let path = dir.path().join(format!("{}-reste.log", std::process::id()));
         let (mut git, _) = open_log(&path).unwrap();
         let big = vec![b'x'; usize::try_from(NET_LOG_MAX).unwrap() + 1];
         std::io::Write::write_all(&mut git, &big).unwrap();
@@ -1376,6 +1414,17 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).expect("effacé").len(), 0);
         std::io::Write::write_all(&mut git, b"suite").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"suite", "même fichier");
+        #[cfg(unix)]
+        {
+            let mut dead = std::process::Command::new("true").spawn().unwrap();
+            let pid = dead.id();
+            dead.wait().unwrap();
+            let gone = dir.path().join(format!("{pid}-fini.log"));
+            std::fs::write(&gone, "").unwrap();
+            clear_net_logs(dir.path());
+            assert!(!gone.exists(), "sortie d'un git mort gardée");
+            assert!(path.exists());
+        }
     }
 
     /// Une sortie énorme ne passe jamais en entier par la mémoire du démon.

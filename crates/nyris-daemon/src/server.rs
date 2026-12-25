@@ -50,6 +50,7 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_WORKTREE,
     nyris_protocol::CAP_LAYOUT_TABS,
     nyris_protocol::CAP_SETUP_TRUST_ONLY,
+    nyris_protocol::CAP_GIT,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -146,6 +147,12 @@ pub(crate) async fn run_with(
     projects.scm.git_version();
     // Veille git (relecture de tout au lancement) et activité des espaces, jusqu'à l'étape 4.
     let watch = discovery::spawn_watch(projects.clone());
+    // Statut git vivant : cadence, veille des arbres, récupération périodique.
+    let git_status = crate::scm::watch::spawn(
+        projects.clone(),
+        terminals.clone(),
+        terminals.settings_path().to_path_buf(),
+    );
     let activity = {
         let terminals = terminals.clone();
         tokio::spawn(activity::run(
@@ -218,7 +225,7 @@ pub(crate) async fn run_with(
     state.writes.close().await;
     operations::abandon_launches(&ctx).await;
     state.terminals.wait_restored().await;
-    for task in [supervisor, watch, activity, setups] {
+    for task in [supervisor, watch, git_status, activity, setups] {
         task.abort();
         let _ = task.await;
     }
@@ -275,6 +282,7 @@ pub(crate) struct ClientCaps {
     pub(crate) project: bool,
     pub(crate) worktree: bool,
     pub(crate) layout_tabs: bool,
+    pub(crate) git: bool,
 }
 
 impl ClientCaps {
@@ -286,6 +294,7 @@ impl ClientCaps {
             project: has(nyris_protocol::CAP_PROJECT),
             worktree: has(nyris_protocol::CAP_WORKTREE),
             layout_tabs: has(nyris_protocol::CAP_LAYOUT_TABS),
+            git: has(nyris_protocol::CAP_GIT),
         }
     }
 
@@ -303,6 +312,7 @@ impl ClientCaps {
             Some(v1::event::Kind::OperationProgress(_) | v1::event::Kind::OperationDone(_)) => {
                 self.worktree
             }
+            Some(v1::event::Kind::GitChanged(_)) => self.git,
             Some(v1::event::Kind::LayoutChanged(l)) => {
                 // ponytail: une lecture JSON par événement et par connexion, à mettre en cache par
                 // version si les dispositions grossissent.
@@ -890,11 +900,22 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::ScanFolder(r)) => scan::scan_folder(&state.op_ctx(), r)
             .await
             .map_or_else(Error, response::Result::FolderScan),
-        // `git.v1` : contrat posé, servi tâche par tâche ; git trop ancien, refusé d'abord.
+        // `git.v1` : servi tâche par tâche ; git trop ancien, refusé d'abord.
+        Some(Method::GitWatch(r)) => ok(crate::scm::version::require_git(
+            state.projects.scm.git_version(),
+        )
+        .map(|()| {
+            state.projects.scm.watch(conn.id, r.workspace_ids);
+        })),
+        Some(Method::GitStatusGet(r)) => {
+            let ctx = state.op_ctx();
+            match ctx.projects.scm.status(&ctx, &r.workspace_id).await {
+                Ok(s) => response::Result::GitStatus(s),
+                Err(e) => Error(e),
+            }
+        }
         Some(
-            Method::GitWatch(_)
-            | Method::GitStatusGet(_)
-            | Method::GitStage(_)
+            Method::GitStage(_)
             | Method::GitDiscard(_)
             | Method::GitCommit(_)
             | Method::GitRemoteOp(_)
@@ -1140,6 +1161,7 @@ mod tests {
             project: true,
             worktree: true,
             layout_tabs: true,
+            git: true,
         };
         let none = ClientCaps::default();
         for event in [
@@ -1433,15 +1455,60 @@ mod tests {
         assert_eq!(rows[0].group_rank, None);
     }
 
-    /// Méthodes 47–54 de `git.v1` : routées, chacune `unsupported` tant que sa tâche ne la sert pas ;
-    /// celles qui écrivent passent par la barrière d'écriture, `GitWatch` et `GitStatusGet` non.
+    /// `GitChanged` ne part qu'aux clients `git.v1`.
+    #[test]
+    fn git_changed_only_to_git_clients() {
+        let changed = v1::Event {
+            kind: Some(v1::event::Kind::GitChanged(v1::GitChanged::default())),
+        };
+        let git = ClientCaps {
+            git: true,
+            ..ClientCaps::default()
+        };
+        assert!(git.forwards(&changed));
+        let others = ClientCaps {
+            layout_named: true,
+            layout_workspace: true,
+            project: true,
+            worktree: true,
+            layout_tabs: true,
+            git: false,
+        };
+        assert!(!others.forwards(&changed));
+        assert!(ClientCaps::from_hello(&[nyris_protocol::CAP_GIT.into()]).git);
+    }
+
+    /// `GitWatch` et `GitStatusGet` sont servis, hors de la barrière d'écriture : un ensemble suivi
+    /// accepté, un espace inconnu refusé.
+    #[tokio::test]
+    async fn git_watch_and_status_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        for (method, code) in [
+            (Method::GitWatch(Default::default()), None),
+            (
+                Method::GitStatusGet(Default::default()),
+                Some("unknown_workspace"),
+            ),
+        ] {
+            assert!(!mutates(Some(&method)), "{method:?}");
+            let (request, mut rx) = request_of(&state, method).await;
+            request.await;
+            match (reply(rx.recv().await.unwrap()), code) {
+                (response::Result::Ok(_), None) => {}
+                (response::Result::Error(e), Some(code)) => assert_eq!(e.code, code),
+                (other, _) => panic!("{code:?} attendu : {other:?}"),
+            }
+        }
+    }
+
+    /// Méthodes 49–54 de `git.v1` : routées, chacune `unsupported` tant que sa tâche ne la sert pas ;
+    /// elles passent par la barrière d'écriture.
     #[tokio::test]
     async fn git_requests_routed_but_unsupported() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
         let methods = [
-            (Method::GitWatch(Default::default()), false),
-            (Method::GitStatusGet(Default::default()), false),
             (Method::GitStage(Default::default()), true),
             (Method::GitDiscard(Default::default()), true),
             (Method::GitCommit(Default::default()), true),
@@ -1955,14 +2022,14 @@ mod tests {
         );
     }
 
-    /// `git.v1` n'est annoncé qu'une fois le statut servi (tâche 4) : un client ne l'attend pas avant.
+    /// `git.v1` est annoncé, le statut étant servi (tâche 4).
     #[tokio::test]
-    async fn capabilities_unchanged_before_status() {
+    async fn hello_announces_git_cap() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
         let (_client, ack, _phase) = accepted(&state, &[]).await;
         assert!(
-            !ack.capabilities
+            ack.capabilities
                 .iter()
                 .any(|c| c == nyris_protocol::CAP_GIT),
             "{:?}",

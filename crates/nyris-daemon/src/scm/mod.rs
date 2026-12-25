@@ -7,9 +7,11 @@ pub(crate) mod config;
 // retirer alors.
 #[allow(dead_code)]
 pub(crate) mod exec;
+pub(crate) mod status;
 pub(crate) mod version;
+pub(crate) mod watch;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
@@ -20,7 +22,7 @@ use nyris_protocol::v1;
 use crate::db::now_ms;
 use crate::projects::discovery::db_err;
 use crate::projects::operations::OpCtx;
-use crate::projects::{Projects, err, trust};
+use crate::projects::{Projects, err, path_key, trust};
 
 /// Sorte de `HookTrust` d'une approbation d'emplacement : `file` = identifiant du checkout.
 pub(crate) const GIT_CHECKOUT: &str = "git-checkout";
@@ -31,17 +33,166 @@ pub(crate) fn admission() -> &'static Admission {
     &ADMISSION
 }
 
+/// Espaces suivis par une connexion (`GitWatch`) au plus.
+const WATCH_MAX: usize = 256;
+
 /// État git du démon (`Projects.scm`).
 #[derive(Default)]
 pub(crate) struct Scm {
-    /// Dernier relevé de chaque checkout : rempli par chaque relevé (`read_location`, création par Nyris),
-    /// jamais par la construction de l'instantané.
+    /// Dernier relevé de chaque checkout : rempli par chaque relevé du checkout principal
+    /// (`read_location`, création par Nyris), jamais par la construction de l'instantané.
     trust: Mutex<HashMap<String, v1::GitTrust>>,
     /// `git --version`, lu une fois.
     version: OnceLock<Option<(u32, u32, u32)>>,
+    live: Mutex<Live>,
+    /// Réveille la cadence (`watch::spawn`) : ensemble montré changé, événement, geste, résumé.
+    pub(crate) wake: tokio::sync::Notify,
+}
+
+/// Statut vivant des espaces.
+#[derive(Default)]
+struct Live {
+    spaces: HashMap<String, Space>,
+    /// Espaces montrés, par connexion (`GitWatch`).
+    shown: HashMap<u64, HashSet<String>>,
+    /// Espaces dont `.git` a changé, pas encore vus par la cadence.
+    pokes: HashSet<String>,
+    /// Espaces relus par un geste (`GitStatusGet`) : leur relecture automatique reprend.
+    resumed: HashSet<String>,
+    /// Un résumé a changé depuis la dernière republication.
+    summary_dirty: bool,
+}
+
+#[derive(Default)]
+struct Space {
+    status: Option<v1::GitStatus>,
+    summary: Option<v1::GitSummary>,
+}
+
+/// Résumé lent d'un statut (`Workspace.git`).
+fn summary_of(s: &v1::GitStatus) -> v1::GitSummary {
+    v1::GitSummary {
+        upstream: s.upstream.clone(),
+        ahead: s.ahead,
+        behind: s.behind,
+        dirty: s.total > 0,
+        conflicts: s.entries.iter().any(|e| !e.conflict.is_empty()),
+        operation: s
+            .operation
+            .as_ref()
+            .map(|o| o.kind.clone())
+            .unwrap_or_default(),
+    }
 }
 
 impl Scm {
+    fn live(&self) -> std::sync::MutexGuard<'_, Live> {
+        self.live.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Statut de l'espace `workspace_id`, toujours relu (`GitStatusGet`) : file `Interactive`, configuration
+    /// neutralisée par `reader`, jamais `gesture_guard`. Un geste : la relecture automatique reprend.
+    pub(crate) async fn status(
+        &self,
+        ctx: &OpCtx,
+        workspace_id: &str,
+    ) -> Result<v1::GitStatus, v1::Error> {
+        let r = reader(ctx, workspace_id).await?;
+        let prev = self.status_of(workspace_id);
+        let status = status::read_status(&r.path, false, &r.neutral, prev.as_ref()).await?;
+        self.live().resumed.insert(workspace_id.to_owned());
+        self.wake.notify_one();
+        Ok(self.record(&ctx.projects, workspace_id, &r.checkout_id, status))
+    }
+
+    /// Dernier statut lu de l'espace.
+    pub(crate) fn status_of(&self, workspace_id: &str) -> Option<v1::GitStatus> {
+        self.live().spaces.get(workspace_id)?.status.clone()
+    }
+
+    /// Résumé de l'espace pour l'instantané (`Workspace.git`) ; absent avant la première lecture.
+    pub(crate) fn summary(&self, workspace_id: &str) -> Option<v1::GitSummary> {
+        self.live().spaces.get(workspace_id)?.summary.clone()
+    }
+
+    /// Retient `status`, lu pour l'espace `workspace_id` : révision suivante et `GitChanged{status}` s'il a
+    /// changé ; résumé changé : republié par la cadence (au plus une fois par 2 s).
+    pub(crate) fn record(
+        &self,
+        projects: &Projects,
+        workspace_id: &str,
+        checkout_id: &str,
+        mut status: v1::GitStatus,
+    ) -> v1::GitStatus {
+        status.workspace_id = workspace_id.to_owned();
+        let changed = {
+            let mut live = self.live();
+            let space = live.spaces.entry(workspace_id.to_owned()).or_default();
+            let prev = space.status.as_ref();
+            let revision = prev.map_or(0, |p| p.revision);
+            status.revision = revision;
+            let changed = prev != Some(&status);
+            if changed {
+                status.revision = revision + 1;
+            }
+            space.status = Some(status.clone());
+            let summary = Some(summary_of(&status));
+            let summary_changed = space.summary != summary;
+            space.summary = summary;
+            live.summary_dirty |= summary_changed;
+            if summary_changed {
+                self.wake.notify_one();
+            }
+            changed
+        };
+        if changed {
+            publish_changed(projects, workspace_id, checkout_id, "status");
+        }
+        status
+    }
+
+    /// Remplace l'ensemble montré de la connexion `conn` (`WATCH_MAX` espaces au plus).
+    pub(crate) fn watch(&self, conn: u64, ids: Vec<String>) {
+        let ids: HashSet<String> = ids.into_iter().take(WATCH_MAX).collect();
+        self.live().shown.insert(conn, ids);
+        self.wake.notify_one();
+    }
+
+    /// La connexion `conn` est partie : son ensemble montré est libéré.
+    pub(crate) fn unwatch(&self, conn: u64) {
+        if self.live().shown.remove(&conn).is_some() {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Espaces montrés par au moins une connexion.
+    pub(crate) fn shown(&self) -> HashSet<String> {
+        self.live().shown.values().flatten().cloned().collect()
+    }
+
+    /// `.git` de l'espace a changé : la cadence le relit.
+    pub(crate) fn poke(&self, workspace_id: &str) {
+        self.live().pokes.insert(workspace_id.to_owned());
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn take_pokes(&self) -> HashSet<String> {
+        std::mem::take(&mut self.live().pokes)
+    }
+
+    pub(crate) fn take_resumed(&self) -> HashSet<String> {
+        std::mem::take(&mut self.live().resumed)
+    }
+
+    pub(crate) fn take_summary_dirty(&self) -> bool {
+        std::mem::take(&mut self.live().summary_dirty)
+    }
+
+    /// Oublie le statut des espaces hors de `keep` (oubliés, partis).
+    pub(crate) fn forget_except(&self, keep: &HashSet<String>) {
+        self.live().spaces.retain(|id, _| keep.contains(id));
+    }
+
     /// Relevé connu du checkout (`Checkout.git_trust`) ; absent tant qu'aucun relevé.
     pub(crate) fn trust_of(&self, checkout_id: &str) -> Option<v1::GitTrust> {
         self.lock().get(checkout_id).cloned()
@@ -85,6 +236,28 @@ impl Scm {
     }
 }
 
+/// `GitChanged { kinds: [kind] }` de l'espace `workspace_id` (vide : tout l'emplacement).
+fn publish_changed(projects: &Projects, workspace_id: &str, checkout_id: &str, kind: &str) {
+    projects.publish(v1::event::Kind::GitChanged(v1::GitChanged {
+        workspace_id: workspace_id.to_owned(),
+        checkout_id: checkout_id.to_owned(),
+        kinds: vec![kind.to_owned()],
+    }));
+}
+
+/// Les références de l'emplacement `checkout_id` ont changé (`refs/**`, `packed-refs`, `FETCH_HEAD`) :
+/// `GitChanged { refs }`, puis relecture du statut de chacun de ses espaces (avance, retard).
+pub(crate) fn refs_changed(projects: &Projects, checkout_id: &str) {
+    publish_changed(projects, "", checkout_id, "refs");
+    let workspaces = projects.db().workspaces().unwrap_or_default();
+    let ids = workspaces
+        .into_iter()
+        .filter(|w| w.gone_at.is_none() && w.checkout_id.as_deref() == Some(checkout_id));
+    for w in ids {
+        projects.scm.poke(&w.id);
+    }
+}
+
 /// Neutralisation des git d'un emplacement : approuvé, aucune ; sinon `neutralize`.
 pub(crate) fn background_args(c: &Classified, approved: bool) -> Neutral {
     if approved {
@@ -105,8 +278,6 @@ pub(crate) struct Reader {
 
 /// `Reader` de l'espace `workspace_id` : version de git, relevé, neutralisation. Jamais
 /// `git_trust_required` : une lecture neutralise au lieu de demander.
-// ponytail: sans appelant hors des tests jusqu'à la tâche 4 (lectures de statut).
-#[allow(dead_code)]
 pub(crate) async fn reader(ctx: &OpCtx, workspace_id: &str) -> Result<Reader, v1::Error> {
     let (path, checkout_id) = workspace_location(ctx, workspace_id)?;
     read_location(&ctx.projects, path, checkout_id).await
@@ -173,6 +344,16 @@ pub(crate) async fn neutral_env(
     paths: &[&Path],
     checkout_id: &str,
 ) -> Result<Vec<(String, String)>, v1::Error> {
+    let union = neutral_of(projects, paths, checkout_id).await?;
+    Ok(union.map(|n| n.env()).unwrap_or_default())
+}
+
+/// `Neutral` réuni de `neutral_env` ; `None` si tous sont approuvés.
+pub(crate) async fn neutral_of(
+    projects: &Projects,
+    paths: &[&Path],
+    checkout_id: &str,
+) -> Result<Option<Neutral>, v1::Error> {
     let mut union: Option<Neutral> = None;
     for path in paths {
         let r = read_location(projects, path.to_path_buf(), checkout_id.to_owned()).await?;
@@ -182,7 +363,7 @@ pub(crate) async fn neutral_env(
             n.env.extend(r.neutral.env);
         }
     }
-    Ok(union.map(|n| n.env()).unwrap_or_default())
+    Ok(union)
 }
 
 /// Relevé, approbation et neutralisation de `path`, sans refus.
@@ -193,14 +374,20 @@ async fn located(
 ) -> Result<Reader, v1::Error> {
     let classified = config::classify(&path).await?;
     let hash = classified.hash();
-    let approved = trust::is_trusted(
-        &projects.db(),
-        &checkout_id,
-        &checkout_id,
-        GIT_CHECKOUT,
-        &hash,
-    );
-    if projects.scm.remember(&checkout_id, &classified, approved) {
+    let (approved, main) = {
+        let db = projects.db();
+        let approved = trust::is_trusted(&db, &checkout_id, &checkout_id, GIT_CHECKOUT, &hash);
+        let checkouts = db.checkouts().map_err(db_err)?;
+        let main = checkouts
+            .iter()
+            .find(|c| c.id == checkout_id)
+            .map(|c| c.path.clone());
+        (approved, main)
+    };
+    // Seul le relevé du checkout principal est montré (`Checkout.git_trust`) : celui d'un worktree lié a sa
+    // configuration de portée `worktree`, et deux relevés alternés republieraient l'instantané sans fin.
+    let main = main.is_some_and(|m| path_key(Path::new(&m)) == path_key(&path));
+    if main && projects.scm.remember(&checkout_id, &classified, approved) {
         projects.changed();
     }
     let neutral = background_args(&classified, approved);
@@ -370,6 +557,52 @@ mod tests {
         }
     }
 
+    /// `Checkout.git_trust` montre le relevé du checkout principal, jamais celui d'un worktree lié (r3) : sa
+    /// configuration de portée `worktree` diffère, et deux relevés alternés republieraient l'instantané.
+    #[tokio::test]
+    async fn trust_of_shows_the_main_checkout_only() {
+        let b = bench();
+        let wt = b.dir.path().join("lie");
+        sh_git(&b.clone, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+        b.config("extensions.worktreeConfig", "true");
+        sh_git(
+            &wt,
+            &["config", "--worktree", "core.fsmonitor", &b.touch("F")],
+        );
+        read_location(&b.projects, b.clone.clone(), "c".into())
+            .await
+            .unwrap();
+        let main = b.projects.scm.trust_of("c").unwrap();
+        let linked = read_location(&b.projects, wt.clone(), "c".into())
+            .await
+            .unwrap();
+        assert!(!linked.classified.keys.is_empty());
+        assert_eq!(b.projects.scm.trust_of("c").unwrap(), main);
+    }
+
+    /// Un `GIT_SSH_COMMAND` hérité du démon vient de l'environnement de l'utilisateur, pas du dépôt : approuvé,
+    /// il sert ; non approuvé à `core.sshCommand` local, le `GIT_SSH_COMMAND` neutre le remplace (ni l'un ni
+    /// l'autre ne choisit le programme ssh d'un dépôt non approuvé).
+    #[tokio::test]
+    async fn inherited_ssh_command_replaced_unapproved() {
+        let b = bench();
+        let mut env = crate::projects::test_git::isolated_env(b.dir.path());
+        env.push(("no_proxy".into(), "127.0.0.1".into()));
+        env.push(("GIT_SSH_COMMAND".into(), format!("{}; false", b.touch("M"))));
+        set_env(env);
+        b.config("core.sshCommand", &format!("{}; false", b.touch("L")));
+        let args = ["ls-remote", "ssh://127.0.0.1:1/x"];
+        assert!(
+            !b.ran(&b.clone, false, &args, "M").await,
+            "hérité lancé, non approuvé"
+        );
+        assert!(!b.marker("L").exists(), "local lancé, non approuvé");
+        assert!(
+            b.ran(&b.clone, true, &args, "M").await,
+            "hérité pas lancé, approuvé"
+        );
+    }
+
     /// Serveur http qui répond 401 à tout (git demande alors ses aides d'identifiants), jusqu'à sa
     /// destruction ou 30 s.
     struct Unauthorized {
@@ -521,6 +754,158 @@ mod tests {
         let upload = format!("{}; git-upload-pack", b.touch("SUP"));
         sh_git(&sub, &["config", "remote.origin.uploadpack", &upload]);
         b.neutralized(&["fetch", "origin"], "SUP").await;
+    }
+
+    /// Récupération périodique d'un emplacement approuvé dont l'amont avance un sous-module peuplé : le
+    /// sous-module n'est pas récupéré (la garantie : un sous-module hors de `modules/` n'est pas relevé).
+    /// Ses crochets ne tournent pas ; ceux-là, relevés sous `modules/`, `hooks_off` les coupe déjà.
+    #[tokio::test]
+    async fn background_fetch_never_enters_submodules() {
+        let b = bench();
+        let root = b.dir.path();
+        sh_git(
+            root,
+            &["config", "--global", "protocol.file.allow", "always"],
+        );
+        sh_git(root, &["init", "-q", "-b", "main", "subsrc"]);
+        let subsrc = root.join("subsrc");
+        sh_git(&subsrc, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let add = ["submodule", "add", "-q", subsrc.to_str().unwrap(), "sub"];
+        sh_git(&b.src, &add);
+        sh_git(&b.src, &["commit", "-q", "-m", "sub"]);
+        sh_git(&b.clone, &["pull", "-q", "--no-rebase"]);
+        sh_git(&b.clone, &["submodule", "update", "-q", "--init"]);
+        let sub = b.clone.join("sub");
+        sh_git(&sub, &["config", "hook.s.command", &b.touch("SCH")]);
+        sh_git(&sub, &["config", "hook.s.event", "reference-transaction"]);
+        let hooks = b.clone.join(".git/modules/sub/hooks");
+        b.script(&hooks.join("reference-transaction"), "SRT");
+        // L'amont avance le lien du sous-module.
+        let bump = |m: &str| {
+            sh_git(&subsrc, &["commit", "-q", "--allow-empty", "-m", m]);
+            sh_git(&b.src.join("sub"), &["pull", "-q"]);
+            sh_git(&b.src, &["commit", "-q", "-am", m]);
+        };
+        // Témoin : un fetch ordinaire entre dans le sous-module et lance ses deux crochets.
+        bump("b");
+        sh_git(&b.clone, &["fetch", "-q"]);
+        assert!(
+            b.marker("SCH").exists() && b.marker("SRT").exists(),
+            "témoins muets"
+        );
+        std::fs::remove_file(b.marker("SCH")).unwrap();
+        std::fs::remove_file(b.marker("SRT")).unwrap();
+        bump("c");
+        let hash = config::classify(&b.clone).await.unwrap().hash();
+        let saved = b.projects.db().trust_add("c", "c", GIT_CHECKOUT, &hash, 1);
+        saved.unwrap();
+        super::watch::fetch(b.projects.clone(), "c".into(), b.clone.clone()).await;
+        let head = |at: &Path, rev: &str| {
+            let out = std::process::Command::new("git")
+                .args(["rev-parse", rev])
+                .current_dir(at)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(head(&b.clone, "origin/main"), head(&b.src, "HEAD"));
+        assert!(
+            !b.marker("SCH").exists(),
+            "crochet par configuration du sous-module"
+        );
+        assert!(!b.marker("SRT").exists(), "crochet du sous-module");
+        assert_ne!(head(&sub, "origin/main"), head(&subsrc, "HEAD"));
+    }
+
+    /// Clés de transport locales (`http.sslVerify=false` et un mandataire : un tiers lirait le jeton de l'aide
+    /// d'identifiants globale) : relevées, dans l'empreinte ; non approuvé, tout git réseau est refusé
+    /// (`git_trust_required`) et la récupération périodique ne tourne pas. Approuvé : le fetch passe.
+    #[tokio::test]
+    async fn transport_keys_refuse_network_unapproved() {
+        let b = bench();
+        b.config("http.sslVerify", "false");
+        b.config("http.proxy", "http://127.0.0.1:1");
+        b.config("http.https://exemple.invalid/.extraHeader", "X-A: b");
+        b.config("url.https://exemple.invalid/.insteadOf", "ailleurs:");
+        b.config("http.curloptResolve", "exemple.invalid:443:127.0.0.1");
+        sh_git(&b.src, &["commit", "-q", "--allow-empty", "-m", "amont"]);
+        let c = config::classify(&b.clone).await.unwrap();
+        for key in [
+            "http.sslverify",
+            "http.proxy",
+            "http.https://exemple.invalid/.extraheader",
+            "url.https://exemple.invalid/.insteadof",
+            "http.curloptresolve",
+        ] {
+            assert!(c.keys.iter().any(|e| e.key == key), "{key} : {:?}", c.keys);
+        }
+        let r = read_location(&b.projects, b.clone.clone(), "c".into())
+            .await
+            .unwrap();
+        assert!(!r.approved);
+        let mut cmd = GitCmd::new(
+            &b.clone,
+            Queue::Interactive,
+            Kind::Net,
+            &["fetch", "origin"],
+        );
+        r.neutral.apply(&mut cmd);
+        let e = cmd.run(None, |_| {}).await.unwrap_err();
+        assert_eq!(e.code, "git_trust_required", "{}", e.message);
+        let fetch_head = b.clone.join(".git/FETCH_HEAD");
+        let _ = std::fs::remove_file(&fetch_head);
+        super::watch::fetch(b.projects.clone(), "c".into(), b.clone.clone()).await;
+        assert!(
+            !fetch_head.exists(),
+            "récupération périodique non approuvée"
+        );
+        let saved = b
+            .projects
+            .db()
+            .trust_add("c", "c", GIT_CHECKOUT, &c.hash(), 1);
+        saved.unwrap();
+        let r = read_location(&b.projects, b.clone.clone(), "c".into())
+            .await
+            .unwrap();
+        assert!(r.approved);
+        let mut cmd = GitCmd::new(
+            &b.clone,
+            Queue::Interactive,
+            Kind::Net,
+            &["fetch", "origin"],
+        );
+        r.neutral.apply(&mut cmd);
+        cmd.run(None, |_| {}).await.unwrap();
+    }
+
+    /// `fetch.all=true` local : un `git fetch` sans distant les parcourt tous, et `--upload-pack` n'atteint pas
+    /// leurs sous-processus (vérifié). Non approuvé, `fetch.all=false` : l'`uploadpack` de l'autre distant
+    /// ne tourne pas.
+    #[tokio::test]
+    async fn fetch_all_never_reaches_other_remotes_unapproved() {
+        let b = bench();
+        b.config("fetch.all", "true");
+        sh_git(
+            &b.clone,
+            &["remote", "add", "deux", b.src.to_str().unwrap()],
+        );
+        let upload = format!("{}; git-upload-pack", b.touch("UPA"));
+        b.config("remote.deux.uploadpack", &upload);
+        b.neutralized(&["fetch"], "UPA").await;
+    }
+
+    /// Cible d'inclusion inactive que git ne sait pas lister (valeur non UTF-8) : refus
+    /// (`git_hooks_unreadable`), jamais sautée. Une cible absente reste hachée `absent`.
+    #[tokio::test]
+    async fn unreadable_include_target_refuses() {
+        let b = bench();
+        let target = b.clone.join(".git").join("t.cfg");
+        std::fs::write(&target, b"[x]\n\ty = \xff\xfe\n").unwrap();
+        b.config("includeIf.onbranch:autre.path", "t.cfg");
+        let e = config::classify(&b.clone).await.unwrap_err();
+        assert_eq!(e.code, "git_hooks_unreadable", "{}", e.message);
+        std::fs::remove_file(&target).unwrap();
+        config::classify(&b.clone).await.unwrap();
     }
 
     /// Crochet par configuration (`hook.<n>.command`, git 2.46 et plus) : `core.hooksPath` ne l'arrête
@@ -827,6 +1212,33 @@ mod tests {
                 .err()
                 .is_some_and(|e| e.code == "git_config_unknown"),
             "cible changée encore approuvée"
+        );
+    }
+
+    /// Inclusion imbriquée dans la cible d'une inclusion à condition inactive (r4) : git ne la liste pas,
+    /// mais elle compte dans l'empreinte ; changée, elle redemande l'approbation.
+    #[tokio::test]
+    async fn nested_include_target_is_hashed() {
+        let b = bench();
+        let git_dir = b.clone.join(".git");
+        std::fs::write(git_dir.join("t.cfg"), "[include]\n\tpath = n.cfg\n").unwrap();
+        let nested = git_dir.join("n.cfg");
+        std::fs::write(&nested, "[user]\n\tname = a\n").unwrap();
+        b.config("includeIf.onbranch:autre.path", "t.cfg");
+        let c = config::classify(&b.clone).await.unwrap();
+        b.projects
+            .db()
+            .trust_add("c", "c", GIT_CHECKOUT, &c.hash(), 1)
+            .unwrap();
+        let read = || read_location(&b.projects, b.clone.clone(), "c".into());
+        assert!(read().await.unwrap().approved);
+        std::fs::write(&nested, "[filter \"x\"]\n\tclean = ./evil\n").unwrap();
+        assert!(
+            read()
+                .await
+                .err()
+                .is_some_and(|e| e.code == "git_config_unknown"),
+            "cible imbriquée changée encore approuvée"
         );
     }
 

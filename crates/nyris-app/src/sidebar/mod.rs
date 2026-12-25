@@ -229,6 +229,9 @@ pub fn warning_text(code: &str) -> String {
             "Branche de base locale non avancée : elle a ses propres commits".into()
         }
         "base_refresh_failed" => "Branche de base locale non avancée : git a échoué".into(),
+        "base_refresh_untrusted" => {
+            "Branche de base locale non avancée : dépôt non approuvé".into()
+        }
         "checkout_hook_failed" => "Le hook post-checkout a échoué ; l'espace est complet".into(),
         "setup_file_invalid" => {
             "nyris.yaml ou orca.yaml illisible dans le nouvel espace : setup ignoré".into()

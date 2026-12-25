@@ -416,11 +416,14 @@ async fn create_worktree(
     // approuvé ; illisible, ou une clé que Nyris ne sait pas neutraliser : refus, aucun git ne tourne.
     let location = scm::read_location(&ctx.projects, repo.to_path_buf(), checkout.id.clone());
     let location = op.or_cancelled(location).await??;
-    let env = if location.approved {
-        Vec::new()
-    } else {
-        location.neutral.env()
+    let env_of = |l: &scm::Reader| {
+        if l.approved {
+            Vec::new()
+        } else {
+            l.neutral.env()
+        }
     };
+    let mut env = env_of(&location);
     let origin = op.or_cancelled(origin(repo, req, checkout)).await??;
     let (home, asked) = (home_dir(), asked(req));
     let first = plan(&ctx.projects, &ctx.settings, Path::new(&home), &asked);
@@ -435,26 +438,35 @@ async fn create_worktree(
 
     op.progress("Récupération de la base", None, "");
     if let Some(from) = &origin.from {
-        let fetched = op.or_cancelled(bases::fetch_base(repo, from, &location.neutral));
+        // Récupération sans geste : crochets coupés, approuvé ou non.
+        let mut neutral = location.neutral.clone();
+        neutral
+            .config
+            .extend(scm::config::hooks_off(&location.classified));
+        let fetched = op.or_cancelled(bases::fetch_base(repo, from, &neutral));
         if let Err(message) = fetched.await? {
             tracing::warn!(base = %from.name, "base non récupérée : {message}");
             warnings.push("base_fetch_failed".into());
         }
         if existing.is_none() && workspace_settings(&ctx.settings).refresh_base_on_create {
             // Dans sa propre tâche : annulée, l'opération finit, et git n'est coupé nulle part.
-            let (root, base, env) = (repo.to_path_buf(), from.clone(), env.clone());
+            let (root, base) = (repo.to_path_buf(), from.clone());
             let (projects, id) = (ctx.projects.clone(), checkout.id.clone());
             let refresh =
-                tokio::spawn(
-                    async move { bases::refresh(&projects, &id, &root, &base, &env).await },
-                );
+                tokio::spawn(async move { bases::refresh(&projects, &id, &root, &base).await });
             let refreshed = op.or_cancelled(refresh).await?;
             warnings.extend(match refreshed.unwrap_or(Some(Refresh::SkippedError)) {
                 None | Some(Refresh::Updated) => None,
                 Some(Refresh::SkippedDirtyWorktree) => Some("base_refresh_dirty".into()),
                 Some(Refresh::SkippedNotFastForward) => Some("base_refresh_diverged".into()),
                 Some(Refresh::SkippedError) => Some("base_refresh_failed".into()),
+                // L'espace part de la dernière base locale.
+                Some(Refresh::SkippedUntrusted) => Some("base_refresh_untrusted".into()),
             });
+            // L'avance a pu changer l'arbre (crochets suivis, cibles d'inclusion) : l'approbation prise
+            // avant ne vaut peut-être plus. Relue ; un refus arrête la création.
+            let again = scm::read_location(&ctx.projects, repo.to_path_buf(), checkout.id.clone());
+            env = env_of(&op.or_cancelled(again).await??);
         }
     }
 
@@ -2237,30 +2249,30 @@ pub(crate) mod tests {
         assert_eq!(shared_files::remembered(&ws.extra_json), ["node_modules"]);
     }
 
-    /// Crochet `post-merge` qui ne finit pas : l'annulation rend la main, git n'est pas coupé, et la
-    /// création suivante passe.
+    /// Filtre `smudge` qui ne finit pas (l'avance coupe les crochets, pas la configuration approuvée) :
+    /// l'annulation rend la main, git n'est pas coupé, et la création suivante passe.
     #[cfg(unix)]
     #[tokio::test]
     async fn cancel_during_refresh_lets_the_merge_finish() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let origin = repo(dir.path());
         git::set_env(isolated_env(dir.path()));
         sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
         let clone = dir.path().join("clone");
-        sh_git(&origin, &["commit", "-q", "--allow-empty", "-m", "deux"]);
-        let hook = clone.join(".git").join("hooks").join("post-merge");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(origin.join(".gitattributes"), "lent filter=lent\n").unwrap();
+        std::fs::write(origin.join("lent"), "x").unwrap();
+        sh_git(&origin, &["add", "."]);
+        sh_git(&origin, &["commit", "-q", "-m", "deux"]);
         let pid = dir.path().join("pid");
-        let text = format!(
-            "#!/bin/sh\necho $$ > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nexec sleep 60\n",
+        // Lent la première fois seulement : l'espace suivant extrait le même fichier.
+        let slow = format!(
+            "if [ -e '{0}' ]; then exec cat; fi; echo $$ > '{0}.tmp'; mv '{0}.tmp' '{0}'; exec sleep 60",
             pid.display()
         );
-        std::fs::write(&hook, text).unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        sh_git(&clone, &["config", "filter.lent.smudge", &slow]);
         let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
         workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
-        // Non approuvé, `post-merge` ne tournerait pas.
+        // Non approuvé, le filtre ne tournerait pas.
         approve(&ctx, &clone).await;
         let mut events = ctx.projects.events();
         let op = begin(&ctx, request("x")).await.unwrap();
@@ -2339,6 +2351,42 @@ pub(crate) mod tests {
         assert!(!dir.path().join("wt/repo/c").exists());
     }
 
+    /// L'avance de la base apporte un crochet (`core.hooksPath` vers un dossier suivi) : l'approbation, prise
+    /// avant, ne vaut plus. Relu après l'avance, l'emplacement n'est plus approuvé, et `worktree add` tourne
+    /// neutralisé : le nouveau `post-checkout` ne tourne pas.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_revalidates_approval() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        sh_git(dir.path(), &["clone", "-q", "repo", "clone"]);
+        let clone = dir.path().join("clone");
+        let hooks = clone.join(".githooks");
+        sh_git(
+            &clone,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        let ctx = ctx(&project(dir.path(), "git", &clone), dir.path());
+        workspaces(&ctx, dir.path(), r#"{"refresh_base_on_create":true}"#);
+        approve(&ctx, &clone).await;
+        let marker = dir.path().join("pc");
+        let hook = origin.join(".githooks").join("post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        sh_git(&origin, &["add", "-A"]);
+        sh_git(&origin, &["commit", "-q", "--no-verify", "-m", "crochet"]);
+        let (ws, _) = made(&ctx, request("a")).await.unwrap();
+        assert!(
+            clone.join(".githooks/post-checkout").exists(),
+            "base pas avancée"
+        );
+        assert!(Path::new(&ws.path).is_dir());
+        assert!(!marker.exists(), "crochet apporté par l'avance lancé");
+    }
+
     /// `includeIf "gitdir:**/worktrees/**"` : inactif au relevé (fait dans le checkout principal), actif dans
     /// le nouvel espace. Non approuvé : refusé avant tout git, et le relevé le montre.
     #[cfg(unix)]
@@ -2407,6 +2455,12 @@ pub(crate) mod tests {
                 !marker.exists(),
                 "{variant} : récupération paresseuse lancée"
             );
+            // Jumeau approuvé : la création récupère bien à la demande, par l'`uploadpack` local (r2).
+            if variant == "uploadpack" {
+                approve(&ctx, &clone).await;
+                made(&ctx, request("b")).await.unwrap();
+                assert!(marker.exists(), "approuvé : rien récupéré à la demande");
+            }
         }
     }
 

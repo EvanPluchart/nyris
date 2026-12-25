@@ -347,6 +347,7 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
             c.keys.push(e);
         } else if untrusted
             && (is_unknown_command(&e.key, &e.value)
+                || is_transport(&e.key)
                 || lfs_tainted && is_lfs_filter(&e.key)
                 // Un sous-module en règle un : seul un `core.worktree` local ou de worktree est refusé.
                 || e.scope != "submodule" && is_core_worktree(&e.key))
@@ -360,13 +361,90 @@ pub(crate) async fn classify(workspace: &Path) -> Result<Classified, v1::Error> 
             }
         }
     }
-    let mut targets = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
     for (label, from, value) in includes {
-        targets.push((label, include_target(workspace, &from, &value).await?));
+        queue.push_back((label, include_target(workspace, &from, &value).await?, 1));
     }
+    let targets = nested_includes(workspace, queue).await?;
     hash_hooks(&mut c, dirs, targets).await?;
     c.hooks.extend(hooks_paths);
     Ok(c)
+}
+
+/// Profondeur d'inclusion de git, et cibles hachées au plus.
+const INCLUDE_DEPTH: usize = 10;
+const INCLUDES_MAX: usize = 64;
+
+/// Cibles `queue` (`(étiquette, fichier, profondeur)`), puis, récursivement jusqu'à `INCLUDE_DEPTH`, celles de
+/// leurs propres inclusions : git ne liste pas celles d'une cible à condition inactive, qui s'active plus
+/// tard (nouvel espace, autre branche). Une cible absente ou pas un fichier ordinaire (`hash_hooks` la refuse)
+/// n'en a aucune, et son contenu haché change si elle le devient. Un fichier que git ne sait pas lister :
+/// `git_hooks_unreadable`.
+async fn nested_includes(
+    workspace: &Path,
+    mut queue: std::collections::VecDeque<(String, PathBuf, usize)>,
+) -> Result<Vec<(String, PathBuf)>, v1::Error> {
+    let mut targets: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    while let Some((label, path, depth)) = queue.pop_front() {
+        if targets.len() == INCLUDES_MAX {
+            let message = format!("more than {INCLUDES_MAX} config includes");
+            return Err(err("git_hooks_unreadable", message));
+        }
+        targets.push((label.clone(), path.clone()));
+        let regular = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
+        if depth >= INCLUDE_DEPTH || !regular || !seen.insert(path.clone()) {
+            continue;
+        }
+        let mut args: Vec<OsString> = vec!["config".into(), "--file".into(), (&path).into()];
+        let list = [
+            "--no-includes",
+            "--list",
+            "--show-origin",
+            "--show-scope",
+            "-z",
+        ];
+        args.extend(list.iter().map(OsString::from));
+        // Fichier ordinaire que git ne sait pas lister : refus, jamais sauté (ses inclusions resteraient
+        // hors de l'empreinte).
+        let refused = || {
+            let message = format!("unreadable config include {}", path.display());
+            err("git_hooks_unreadable", message)
+        };
+        let out = read(workspace, args).await.map_err(|_| refused())?;
+        let entries = parse_config_list(&out).ok_or_else(refused)?;
+        for e in entries.into_iter().filter(|e| is_include(&e.key)) {
+            let nested = format!("{label}>{}={}", e.key, e.value);
+            let target = include_target(workspace, &path, &e.value).await?;
+            queue.push_back((nested, target, depth + 1));
+        }
+    }
+    Ok(targets)
+}
+
+/// Clé de transport : où et comment git se connecte (mandataire, vérification TLS, en-têtes, cookies,
+/// réécriture d'URL). Locale et non approuvée, un tiers lirait le jeton d'une aide d'identifiants de
+/// confiance : aucun git réseau (`Neutral::no_net`).
+fn is_transport(key: &str) -> bool {
+    let (section, sub, name) = parts(key);
+    match section.as_str() {
+        "http" => matches!(
+            name.as_str(),
+            "proxy"
+                | "sslverify"
+                | "sslcainfo"
+                | "sslcapath"
+                | "sslcert"
+                | "sslkey"
+                | "cookiefile"
+                | "savecookies"
+                | "extraheader"
+                | "curloptresolve"
+        ),
+        "remote" => sub.is_some() && name == "proxy",
+        "url" => sub.is_some() && matches!(name.as_str(), "insteadof" | "pushinsteadof"),
+        _ => false,
+    }
 }
 
 /// `include.path`, `includeIf.<condition>.path`.
@@ -590,6 +668,8 @@ pub(crate) struct Neutral {
     /// `--upload-pack=git-upload-pack` (fetch, pull, ls-remote) et `--receive-pack=git-receive-pack`
     /// (push) : `-c remote.<n>.uploadpack=` ne passe pas devant la valeur locale (git garde la première).
     pub packs: bool,
+    /// Clé de transport locale (`is_transport`) : aucun git réseau, `git_trust_required`.
+    pub no_net: bool,
 }
 
 impl Neutral {
@@ -597,6 +677,7 @@ impl Neutral {
     // ponytail: options de `packs` posées pour fetch, pull, ls-remote et push seulement ; une autre
     // sous-commande réseau (`remote update`, `submodule update`) devra les recevoir à son tour.
     pub(crate) fn apply(&self, cmd: &mut GitCmd) {
+        cmd.no_net |= self.no_net;
         cmd.config.extend(self.config.iter().cloned());
         cmd.env.extend(self.env.iter().cloned());
         let option = match cmd.args.first().and_then(|a| a.to_str()) {
@@ -643,6 +724,8 @@ pub(crate) fn neutralize(c: &Classified) -> Neutral {
         pair("submodule.recurse", "false"),
         pair("fetch.recurseSubmodules", "false"),
         pair("push.recurseSubmodules", "no"),
+        // Un `fetch` sans distant les parcourrait tous, et `--upload-pack` n'atteint pas leurs sous-processus.
+        pair("fetch.all", "false"),
         // Un `gc --auto` ou une maintenance lancés par un fetch liraient la configuration locale
         // (`gc.recentObjectsHook`, tâches de maintenance) hors de toute neutralisation.
         pair("gc.auto", "0"),
@@ -672,15 +755,18 @@ pub(crate) fn neutralize(c: &Classified) -> Neutral {
             env.push((var.to_owned(), value));
         }
     };
+    let mut no_net = false;
     for e in &c.keys {
         let (section, sub, name) = parts(&e.key);
         match (section.as_str(), sub, name.as_str()) {
+            _ if is_transport(&e.key) => no_net = true,
             ("credential", _, "helper") | ("remote", Some(_), "uploadpack" | "receivepack") => {}
             // Refusées non approuvées (`Classified::unknown`) : jamais surchargées.
             ("include", None, "path")
             | ("includeif", Some(_), "path")
             | ("core", None, "worktree") => {}
             ("core", None, "sshcommand") => {
+                // Voulu : remplace aussi un `GIT_SSH`/`GIT_SSH_COMMAND` hérité du démon (non approuvé seulement).
                 let trusted = c.global.iter().rfind(|g| kind(g) == "core.sshcommand");
                 let ssh = trusted.map_or_else(|| SSH_COMMAND.to_owned(), |g| g.value.clone());
                 env_once("GIT_SSH_COMMAND", ssh);
@@ -709,17 +795,32 @@ pub(crate) fn neutralize(c: &Classified) -> Neutral {
         config,
         env,
         packs: true,
+        no_net,
     }
 }
 
-/// `core.sshCommand` est réglé, de confiance ou non (`base_env`).
-// ponytail: sans appelant hors des tests jusqu'à la tâche 4 (statut, récupération d'arrière-plan).
-#[allow(dead_code)]
-pub(crate) fn ssh_configured(c: &Classified) -> bool {
-    c.keys.iter().chain(&c.global).any(|e| {
-        let (section, _, name) = parts(&e.key);
-        section == "core" && name == "sshcommand"
-    })
+/// Crochets coupés d'un git d'arrière-plan qui écrit, emplacement approuvé ou non (récupération périodique,
+/// avance de la base) : `core.hooksPath` vers le dossier vide de Nyris, et `hook.<n>.enabled=false` pour
+/// chaque crochet par configuration relevé (`core.hooksPath` ne l'arrête pas), et aucun sous-module parcouru.
+pub(crate) fn hooks_off(c: &Classified) -> Vec<(String, String)> {
+    let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let mut off = vec![
+        pair("core.hooksPath", &git::no_hooks_dir().to_string_lossy()),
+        // Sous-modules jamais parcourus : leur configuration n'est pas relevée.
+        pair("submodule.recurse", "false"),
+        pair("fetch.recurseSubmodules", "false"),
+        pair("fetch.all", "false"),
+    ];
+    for e in c.keys.iter().chain(&c.global) {
+        let (section, sub, name) = parts(&e.key);
+        if let Some(hook) = sub.filter(|_| section == "hook" && name == "command") {
+            let entry = (format!("hook.{hook}.enabled"), "false".to_owned());
+            if !off.contains(&entry) {
+                off.push(entry);
+            }
+        }
+    }
+    off
 }
 
 #[cfg(test)]
@@ -955,11 +1056,6 @@ local\0file:.git/config\0y.flag\0";
         };
         let pair = ("filter.a=b.clean".to_owned(), String::new());
         assert!(neutralize(&eq).config.contains(&pair));
-        assert!(ssh_configured(&Classified {
-            global: vec![entry("global", "core.sshcommand", "x")],
-            ..Default::default()
-        }));
-        assert!(!ssh_configured(&c));
     }
 
     /// Sortie du vrai git : une inclusion relative (`../inclus`, dans le worktree) donne des entrées de
