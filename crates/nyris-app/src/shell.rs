@@ -475,8 +475,9 @@ impl Shell {
                             // retour de la ligne.
                             focused.dispatch_action(action.as_ref(), window, cx);
                             sidebar.update(cx, |v, cx| {
-                                // Champ de renommage ouvert sur la ligne : elle reste choisie.
-                                if !v.is_editing() {
+                                // Champ de renommage ouvert sur cet espace (l'action l'a ouvert) : la
+                                // ligne le suit. Ouvert ailleurs, ou aucun : la ligne revient.
+                                if v.editing_id() != Some(space.as_str()) {
                                     v.selected = before;
                                 }
                                 cx.notify();

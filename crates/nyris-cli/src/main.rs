@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use nyris_protocol::term::{logical_lines, modes::ALT_SCREEN};
 use nyris_protocol::v1::{self, ClientKind};
 use nyris_runtime::Paths;
-use nyris_runtime::client::{ClientError, TerminalUpdate, connect, ensure_daemon};
+use nyris_runtime::client::{ClientError, Connection, TerminalUpdate, connect, ensure_daemon};
 use nyris_runtime::layout::{self, Axis};
 use nyris_runtime::tabs;
 use serde_json::{Map, Value, json};
@@ -203,8 +203,30 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     }
 }
 
+/// Attente du démon après laquelle la CLI dit qu'il démarre : `ensure_daemon` l'attend jusqu'à 30 s
+/// tant qu'il vit (machine lente).
+const STARTING_NOTICE: Duration = Duration::from_secs(5);
+
+/// `ensure_daemon`, avec « Démarrage du démon… » sur stderr passé `STARTING_NOTICE`.
+async fn daemon(paths: &Paths) -> Result<Connection, ClientError> {
+    let ensure = ensure_daemon(paths, ClientKind::Cli);
+    noted_after(STARTING_NOTICE, ensure, || eprintln!("Démarrage du démon…")).await
+}
+
+/// `work`, et `note` une fois s'il dure plus de `after`.
+async fn noted_after<T>(after: Duration, work: impl Future<Output = T>, note: impl FnOnce()) -> T {
+    let mut work = std::pin::pin!(work);
+    match timeout(after, &mut work).await {
+        Ok(done) => done,
+        Err(_) => {
+            note();
+            work.await
+        }
+    }
+}
+
 async fn status(paths: &Paths, json: bool) -> Result<(), Box<dyn Error>> {
-    let conn = ensure_daemon(paths, ClientKind::Cli).await?;
+    let conn = daemon(paths).await?;
     // Abonné avant `status()` : aucun changement d'état du pty-host n'échappe.
     let mut events = conn.events();
     let mut status = within(REQUEST_TIMEOUT, conn.status()).await?;
@@ -285,7 +307,7 @@ async fn stop(paths: &Paths) -> Result<(), Box<dyn Error>> {
 }
 
 async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> {
-    let conn = ensure_daemon(paths, ClientKind::Cli).await?;
+    let conn = daemon(paths).await?;
     match action {
         TermCommand::New {
             dir,
@@ -439,7 +461,7 @@ fn existing_dir(dir: PathBuf) -> Result<String, Box<dyn Error>> {
 }
 
 async fn project(paths: &Paths, action: ProjectCommand) -> Result<(), Box<dyn Error>> {
-    let conn = ensure_daemon(paths, ClientKind::Cli).await?;
+    let conn = daemon(paths).await?;
     match action {
         ProjectCommand::List { json } => {
             let snapshot = within(REQUEST_TIMEOUT, conn.project_list()).await?;
@@ -912,6 +934,27 @@ mod tests {
             code: "busy".into(),
             ..Default::default()
         })
+    }
+
+    /// Une attente plus longue que le délai est notée une fois, sans être coupée ; une courte, jamais.
+    #[tokio::test]
+    async fn slow_wait_is_noted_once() {
+        let slow = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            7
+        };
+        let mut notes = 0;
+        assert_eq!(
+            noted_after(Duration::from_millis(20), slow, || notes += 1).await,
+            7
+        );
+        assert_eq!(notes, 1);
+        let mut notes = 0;
+        assert_eq!(
+            noted_after(Duration::from_secs(5), async { 8 }, || notes += 1).await,
+            8
+        );
+        assert_eq!(notes, 0);
     }
 
     #[tokio::test]

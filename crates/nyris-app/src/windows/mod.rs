@@ -3461,6 +3461,32 @@ pub(crate) mod tests {
         assert_eq!(row.as_deref(), Some("ws:lab"), "ligne du champ");
     }
 
+    /// Renommage ouvert sur `api` dans A, action transmise depuis B (`lab`) : la ligne de A revient
+    /// sur `api`, le champ y reste, et une suppression dans A vise `api`, pas `lab`.
+    #[gpui::test]
+    fn forwarded_action_with_rename_elsewhere_restores_row(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (a, b, sidebar) = row_on_api(cx, &fake);
+        let mut vcx = frame(cx, a.1);
+        vcx.dispatch_action(crate::commands::RenameWorkspace);
+        let text = sidebar.read_with(cx, |v, cx| v.editing_text(cx));
+        assert_eq!(text.as_deref(), Some("api"), "champ ouvert sur api");
+        in_win(cx, &b, |_, w, cx| {
+            w.dispatch_action(Box::new(crate::commands::CopyWorkspacePath), cx)
+        });
+        cx.run_until_parked();
+        let copied = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some("/r/lab"), "l'espace de B visé");
+        let row = sidebar.read_with(cx, |v, _| v.selected.clone());
+        assert_eq!(row.as_deref(), Some("ws:api"), "ligne de A rendue");
+        let text = sidebar.read_with(cx, |v, cx| v.editing_text(cx));
+        assert_eq!(text.as_deref(), Some("api"), "champ resté sur api");
+        let target = in_win(cx, &a, |s, w, cx| {
+            crate::sidebar::menu::space(s, w, cx).map(|ws| ws.id)
+        });
+        assert_eq!(target.as_deref(), Some("api"), "suppression dans A");
+    }
+
     /// M2 : ⌘N depuis la fenêtre d'onglets (sur `lab`) crée dans le projet de `lab`, pas dans celui
     /// de la ligne `api` choisie dans la barre de A ; la ligne reste `api`.
     #[gpui::test]

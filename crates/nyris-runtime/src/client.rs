@@ -873,8 +873,10 @@ pub async fn ensure_daemon_with(
             }
             Err(e) if not_ready(&e) => sleep(RETRY_EVERY).await,
             // Publié, pas encore à l'écoute (base qui s'ouvre) : on réessaie dans le délai, que le
-            // tour suivant vérifie.
-            Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::TimedOut => {}
+            // tour suivant vérifie. Pause : un `TimedOut` rendu aussitôt par le système ne boucle pas.
+            Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::TimedOut => {
+                sleep(RETRY_EVERY).await
+            }
             done => return done,
         }
     }
