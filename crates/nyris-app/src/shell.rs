@@ -345,7 +345,9 @@ impl Shell {
     /// Affiche l'espace `id` (`""` : `main`) ; inconnu de l'instantané : rien. Déjà affiché : le
     /// focus seulement. Sinon sa zone (gardée, ou neuve) remplace l'affichée, son document (gardé par
     /// la liaison) est relu, le démon retient l'espace comme dernier actif et l'historique de la
-    /// fenêtre le note. `focus` : le panneau actif le prend, ou le flottant s'il est montré.
+    /// fenêtre le note. `focus` : le panneau actif le prend, ou le flottant s'il est montré. Le repli
+    /// sur `main` d'un espace disparu passe aussi par ici : comme un navigateur qui ouvre une page,
+    /// il vide les espaces suivants de l'historique.
     pub fn activate_workspace(
         &mut self,
         id: &str,
@@ -363,15 +365,8 @@ impl Shell {
     /// ou un espace de l'instantané qui n'a pas disparu), sans nouvelle visite. Rien : rien.
     pub(crate) fn history_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.current_space(cx);
-        let snapshot = self.projects.read(cx).snapshot();
-        let alive = |id: &str| {
-            id.is_empty()
-                || snapshot.is_some_and(|s| {
-                    s.workspaces
-                        .iter()
-                        .any(|w| w.id == id && w.gone_at.is_none())
-                })
-        };
+        let projects = self.projects.read(cx);
+        let alive = |id: &str| space_alive(projects, id);
         let to = if back {
             self.history.back(&current, alive)
         } else {
@@ -380,6 +375,15 @@ impl Shell {
         if let Some(id) = to {
             self.show_space(&current, &id, true, window, cx);
         }
+    }
+
+    /// Espaces récents de la fenêtre (⌘J), par activation, sans l'affiché ni un espace oublié ou
+    /// disparu.
+    #[cfg_attr(not(test), expect(dead_code, reason = "lu par ⌘J (J4d tâche 1)"))]
+    pub(crate) fn recent_spaces(&self, cx: &App) -> Vec<String> {
+        let mut recent = self.history.recent(&self.current_space(cx));
+        recent.retain(|id| space_alive(self.projects.read(cx), id));
+        recent
     }
 
     /// `activate_workspace` sans l'historique ; vrai si l'espace affiché a changé.
@@ -1165,6 +1169,16 @@ impl Render for Shell {
             // remontent à la coquille.
             .when(floating, |root| root.child(self.floating.clone()))
     }
+}
+
+/// « Hors projet », ou un espace de l'instantané qui n'a pas disparu (`gone_at`).
+fn space_alive(projects: &ProjectsModel, id: &str) -> bool {
+    id.is_empty()
+        || projects.snapshot().is_some_and(|s| {
+            s.workspaces
+                .iter()
+                .any(|w| w.id == id && w.gone_at.is_none())
+        })
 }
 
 /// ⌘1–9 : `GoToWorkspace1`…`9` vers `Shell::go_to_workspace`.
@@ -3778,6 +3792,7 @@ pub(crate) mod tests {
         frame(cx);
         let at = main_point(cx);
         let none = gpui::Modifiers::default();
+        let downs = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.mouse_downs);
         cx.simulate_mouse_down(at, MouseButton::Left, none);
         cx.simulate_mouse_up(at, MouseButton::Left, none);
         frame(cx);
@@ -3785,14 +3800,46 @@ pub(crate) mod tests {
             !inputs(&mut ends).is_empty(),
             "clic gauche rapporté : pointeur sur le panneau"
         );
+        assert_eq!(downs(cx), 1);
         cx.simulate_mouse_down(at, MouseButton::Navigate(Dir::Back), none);
         frame(cx);
         assert_eq!(space(&shell, cx), "api");
-        assert!(inputs(&mut ends).is_empty(), "rien au terminal");
         cx.simulate_mouse_down(at, MouseButton::Navigate(Dir::Forward), none);
         frame(cx);
         assert_eq!(space(&shell, cx), "w2");
         assert!(inputs(&mut ends).is_empty(), "rien au terminal");
+        assert_eq!(
+            downs(cx),
+            1,
+            "le terminal ne voit pas les boutons (capture)"
+        );
+    }
+
+    /// Les mêmes boutons au-dessus du terminal flottant, qui couvre la racine : l'historique avance
+    /// et recule, son panneau ne les voit pas.
+    #[gpui::test]
+    fn navigate_over_floating_walks_history(cx: &mut TestAppContext) {
+        use gpui::NavigationDirection as Dir;
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        activate(&shell, "api", cx);
+        activate(&shell, "w2", cx);
+        let (ws, _ends) = offline_floating(&shell, r#"{"terminal":"f","active":true}"#, cx);
+        let view = pane_view(&ws, cx);
+        let at = cx.debug_bounds("floating-terminal").unwrap().center();
+        let none = gpui::Modifiers::default();
+        let downs = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.mouse_downs);
+        cx.simulate_mouse_down(at, MouseButton::Left, none);
+        cx.simulate_mouse_up(at, MouseButton::Left, none);
+        frame(cx);
+        assert_eq!(downs(cx), 1, "pointeur sur le panneau flottant");
+        cx.simulate_mouse_down(at, MouseButton::Navigate(Dir::Back), none);
+        frame(cx);
+        assert_eq!(space(&shell, cx), "api");
+        cx.simulate_mouse_down(at, MouseButton::Navigate(Dir::Forward), none);
+        frame(cx);
+        assert_eq!(space(&shell, cx), "w2");
+        assert_eq!(downs(cx), 1, "le panneau flottant ne voit pas les boutons");
     }
 
     /// A → B → C, B oublié entre-temps : précédent depuis C va à A ; la palette fait de même.
@@ -3820,6 +3867,9 @@ pub(crate) mod tests {
         cx.dispatch_action(HistoryBack);
         frame(cx);
         assert_eq!(space(&shell, cx), "api");
+        // Les récents ne rendent jamais un espace oublié.
+        let recent = shell.read_with(cx, |s, cx| s.recent_spaces(cx));
+        assert_eq!(recent, ["lab", ""]);
     }
 
     /// Un en-tête de projet ou de groupe déplié : tout se replie (« Épinglés » non) ; sinon tout se

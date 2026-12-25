@@ -172,6 +172,9 @@ pub struct TerminalView {
     /// Pointeur posé au dernier rendu.
     #[cfg(test)]
     pub painted_pointer: Option<gpui::CursorStyle>,
+    /// Appuis de souris reçus par la vue, tout bouton.
+    #[cfg(test)]
+    pub mouse_downs: usize,
     /// Marque peinte : ligne affichée, colonne, couleur.
     #[cfg(test)]
     pub painted_mark: Option<(usize, u16, gpui::Hsla)>,
@@ -323,6 +326,8 @@ impl TerminalView {
             a11y_rows_built: 0,
             #[cfg(test)]
             painted_pointer: None,
+            #[cfg(test)]
+            mouse_downs: 0,
             #[cfg(test)]
             painted_mark: None,
             #[cfg(test)]
@@ -1222,6 +1227,10 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        {
+            self.mouse_downs += 1;
+        }
         self.pending_link = None;
         // Tout appui sur la grille ferme le menu d'un lien (le double clic sélectionne le mot).
         if self.link_menu.take().is_some() {

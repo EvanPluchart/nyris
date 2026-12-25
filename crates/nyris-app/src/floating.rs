@@ -8,12 +8,15 @@
 
 use gpui::{
     App, Bounds, Context, CursorStyle, DragMoveEvent, Empty, Entity, FocusHandle, MouseButton,
-    MouseDownEvent, Pixels, Point, Render, Role, Size, Window, div, point, prelude::*, px, size,
+    MouseDownEvent, NavigationDirection, Pixels, Point, Render, Role, Size, Window, div, point,
+    prelude::*, px, size,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, TITLE_BAR_HEIGHT, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, TITLE_BAR_HEIGHT, WindowExt as _, h_flex, v_flex,
+};
 
-use crate::commands::ToggleFloatingTerminal;
+use crate::commands::{HistoryBack, HistoryForward, ToggleFloatingTerminal};
 use crate::shell::{STATUS_BAR_HEIGHT, pane_actions};
 use crate::space_doc::SpaceDoc;
 use crate::tab_area::TabArea;
@@ -295,6 +298,22 @@ impl Render for Floating {
             .track_focus(&self.focus_handle)
             // Rien ne passe aux panneaux de dessous (clic, survol qui donnerait le focus).
             .occlude()
+            // Il cache la racine de la coquille à la souris : ses boutons précédent et suivant
+            // remontent à l'historique par action, en capture (ses panneaux ne les voient pas).
+            .capture_any_mouse_down(|e, window, cx| {
+                let MouseButton::Navigate(dir) = e.button else {
+                    return;
+                };
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                if dir == NavigationDirection::Back {
+                    window.dispatch_action(Box::new(HistoryBack), cx);
+                } else {
+                    window.dispatch_action(Box::new(HistoryForward), cx);
+                }
+                cx.stop_propagation();
+            })
             .absolute()
             .left(bounds.origin.x)
             .top(bounds.origin.y)
