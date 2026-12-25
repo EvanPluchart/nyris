@@ -13,10 +13,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Hsla, InteractiveElement,
-    IntoElement, KeyContext, KeyDownEvent, MouseButton, ParentElement, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled, Subscription, TextRun,
-    Window, actions, anchored, deferred, div, prelude::*, px, rems,
+    Anchor, AnyElement, App, ClipboardItem, Context, DragMoveEvent, Entity, FocusHandle, Hsla,
+    InteractiveElement, IntoElement, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    StyleRefinement, Styled, Subscription, TextRun, Window, actions, anchored, deferred, div,
+    prelude::*, px, rems,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -30,6 +31,7 @@ use nyris_runtime::layout::Axis;
 
 use crate::commands::{NewTerminal, OpenQuickCommands};
 use crate::tab_area::TabArea;
+use crate::tab_drag::{DraggedPane, DraggedTab, Preview, started};
 use crate::terminal::close_guard;
 use crate::terminal::model::sanitize_title;
 
@@ -207,29 +209,6 @@ fn bar_label(t: &Shown) -> String {
         label.push_str(", commande en cours");
     }
     label
-}
-
-/// Onglet glissé dans la barre ; son aperçu suit la souris.
-#[derive(Clone)]
-pub(crate) struct Dragged {
-    id: String,
-    ix: usize,
-    title: SharedString,
-}
-
-impl Render for Dragged {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py_1()
-            .text_sm()
-            .rounded_md()
-            .bg(cx.theme().tab_active)
-            .text_color(cx.theme().tab_active_foreground)
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(self.title.clone())
-    }
 }
 
 impl TabArea {
@@ -683,11 +662,15 @@ fn tab(
     };
     let (menu_id, middle_id) = (t.id.clone(), t.id.clone());
     let pinned = t.pinned;
-    let dragged = Dragged {
-        id: t.id.clone(),
-        ix,
-        title: t.title.clone().into(),
+    // Onglet pressé : origine de son glisser ; son rang place le trait de dépôt des autres.
+    let press = area.drag.press.as_ref();
+    let dragged = DraggedTab {
+        tab: t.id.clone(),
+        origin: press.map_or_else(Default::default, |p| p.2),
     };
+    let from = press.map(|p| p.1);
+    let title: SharedString = t.title.clone().into();
+    let (press_id, hover_tab, hover_pane) = (t.id.clone(), t.id.clone(), t.id.clone());
     Tab::new()
         .aria_label(bar_label(&t))
         .key_context(context)
@@ -727,18 +710,51 @@ fn tab(
                 }
             }),
         )
-        .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-        .drag_over::<Dragged>(move |style, dragged, _, _| {
+        // Capture : le `Tab` de gpui-base arrête l'appui gauche à la remontée.
+        .capture_any_mouse_down(cx.listener(move |area, e: &MouseDownEvent, _, cx| {
+            if e.button == MouseButton::Left {
+                area.press_tab(press_id.clone(), ix, e.position, cx);
+            }
+        }))
+        .on_drag(dragged, move |dragged, _, _, cx| {
+            let (title, origin) = (title.clone(), dragged.origin);
+            cx.new(|_| Preview { title, origin })
+        })
+        .drag_over::<DraggedTab>(move |style, dragged, window, _| {
+            if !started(dragged.origin, window.mouse_position()) {
+                return style;
+            }
             // Trait de dépôt ambre, du côté où l'onglet glissé se placera.
-            if dragged.ix < ix {
+            if from.is_some_and(|from| from < ix) {
                 style.border_r_2().border_color(ring)
             } else {
                 style.border_l_2().border_color(ring)
             }
         })
-        .on_drop(cx.listener(move |area, dragged: &Dragged, _, cx| {
-            area.move_tab_to(&dragged.id, ix, cx);
+        .on_drop(cx.listener(move |area, dragged: &DraggedTab, window, cx| {
+            if started(dragged.origin, window.mouse_position()) {
+                area.move_tab_to(&dragged.tab, ix, cx);
+            }
         }))
+        // Survolé pendant un glisser d'onglet (pas le sien) ou de panneau : montré après
+        // `HOVER_ACTIVATE`.
+        .on_drag_move(
+            cx.listener(move |area, e: &DragMoveEvent<DraggedTab>, window, cx| {
+                let d = e.drag(cx);
+                let over = d.tab != hover_tab
+                    && started(d.origin, e.event.position)
+                    && e.bounds.contains(&e.event.position);
+                area.hover_tab(&hover_tab, over, window, cx);
+            }),
+        )
+        .on_drag_move(
+            cx.listener(move |area, e: &DragMoveEvent<DraggedPane>, window, cx| {
+                let d = e.drag(cx);
+                let over =
+                    started(d.origin, e.event.position) && e.bounds.contains(&e.event.position);
+                area.hover_tab(&hover_pane, over, window, cx);
+            }),
+        )
 }
 
 /// Titre `text` de l'onglet `t` dans sa carte au survol (`TAB_CARD_DELAY`) : titre entier, dossier,

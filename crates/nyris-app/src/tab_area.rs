@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
-    IntoElement, ParentElement, Render, Role, SharedString, Styled, Subscription, WeakEntity,
-    Window, div, prelude::*, px,
+    IntoElement, MouseButton, MouseUpEvent, ParentElement, Pixels, Render, Role, SharedString,
+    Size, Styled, Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
@@ -24,7 +24,7 @@ use nyris_protocol::v1;
 use nyris_protocol::v1::event::Kind;
 use nyris_runtime::client::Connection;
 use nyris_runtime::layout::{self, Axis, Node};
-use nyris_runtime::tabs::Tab;
+use nyris_runtime::tabs::{Side, Tab};
 
 use crate::gpui_tokio::Tokio;
 use crate::menus::{AppSettings, save_settings, show_toast};
@@ -33,6 +33,7 @@ use crate::space_doc::{
     DEFAULT_SIZE, DocEvent, Format, Placement, ReadOnly, SpaceDoc, exited_zero, unstarted,
 };
 use crate::tab_bar::{self, BarState};
+use crate::tab_drag::{DragState, DropHint, drop_target};
 use crate::terminal::clipboard::{ContextSource, context_text};
 use crate::terminal::close_guard;
 use crate::terminal::link::{Link, Started, spawn_link, started};
@@ -85,6 +86,10 @@ pub struct TabArea {
     /// Feuilles montrées (terminaux et vues), dans l'ordre de l'arbre : un autre ensemble jette les
     /// états des scissions.
     shown: Vec<String>,
+    /// Aperçu de dépôt d'un onglet glissé sur une feuille montrée (`tab_drag`).
+    pub(crate) drop: Option<DropHint>,
+    /// Le reste du glisser : appui, feuille visée, survol de la barre.
+    pub(crate) drag: DragState,
     _doc: [Subscription; 2],
 }
 
@@ -140,6 +145,8 @@ impl TabArea {
             linked: None,
             seen_loads: 0,
             shown: Vec::new(),
+            drop: None,
+            drag: DragState::default(),
             _doc: [observe, events],
         }
     }
@@ -1044,7 +1051,7 @@ impl TabArea {
     /// Accorde les vues au document : vues retirées lâchées, nouvelles créées et liées, gardées sans
     /// lien (reconnexion) rattachées. Après un chargement : panneau d'un champ gardé actif, focus
     /// qui suit le panneau actif, sorties, relances et shells attendus repris de la liste.
-    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.parked {
             return;
         }
@@ -1458,12 +1465,19 @@ impl Render for TabArea {
             .shown()
             .map(|t| self.tab_title(&t.id, cx))
             .unwrap_or_default();
+        // Aperçu de dépôt : seulement pendant un glisser (un relâché qu'aucune feuille n'a reçu ne
+        // le laisse pas affiché).
+        let hint = self
+            .drop
+            .as_ref()
+            .filter(|_| cx.has_active_drag())
+            .map(|h| (h.leaf.clone(), h.side, self.drag.target.size));
         let content = match &shown {
             Some((tab, tree)) => render_node(
                 tree,
                 Vec::new(),
                 tab,
-                (&self.views, offline),
+                (&self.views, offline, hint.as_ref()),
                 &mut self.splits,
                 &weak,
                 cx,
@@ -1477,24 +1491,48 @@ impl Render for TabArea {
         };
         v_flex()
             .size_full()
+            // Relâché d'un glisser, ici ou hors de la zone (fenêtre source) : `released`.
+            .capture_any_mouse_up(cx.listener(|area, e: &MouseUpEvent, window, cx| {
+                if e.button == MouseButton::Left {
+                    area.released(e.position, window, cx);
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|area, e: &MouseUpEvent, window, cx| {
+                    area.released(e.position, window, cx)
+                }),
+            )
             .when(offline, |d| d.opacity(DISCONNECTED_OPACITY))
             .children(bar)
             .child(panel.flex_1().min_h_0().w_full().child(content))
     }
 }
 
+/// Vues des terminaux, hors ligne, aperçu de dépôt (feuille, côté, taille).
+type Leaves<'a> = (
+    &'a HashMap<String, Entity<TerminalView>>,
+    bool,
+    Option<&'a (String, Side, Size<Pixels>)>,
+);
+
 /// `views` : les vues, et hors ligne : un panneau sans vue (onglet stationné, repris hors ligne) le
-/// dit au lieu de rester vide ; il revient à la reconnexion.
+/// dit au lieu de rester vide ; il revient à la reconnexion. Puis l'aperçu de dépôt : chaque feuille
+/// est cible de dépôt d'onglet.
 fn render_node(
     node: &Node,
     path: Vec<usize>,
     tab: &str,
-    views: (&HashMap<String, Entity<TerminalView>>, bool),
+    views: Leaves,
     splits: &mut HashMap<(String, Vec<usize>), Entity<ResizableState>>,
     weak: &WeakEntity<TabArea>,
     cx: &mut Context<TabArea>,
 ) -> AnyElement {
-    let (panes, offline) = views;
+    let (panes, offline, hint) = views;
+    let hint_on = |leaf: &str| {
+        hint.filter(|h| h.0 == leaf)
+            .map(|&(_, side, size)| (side, size))
+    };
     match node {
         Node::Pane {
             terminal, active, ..
@@ -1511,12 +1549,12 @@ fn render_node(
                     .text_color(cx.theme().muted_foreground)
                     .child("Hors ligne : ce terminal reviendra à la reconnexion")
             });
-            div()
+            let leaf = div()
                 .size_full()
                 .when(!active, |d| d.opacity(INACTIVE_OPACITY))
                 .children(view)
-                .children(missing)
-                .into_any_element()
+                .children(missing);
+            drop_target(leaf, terminal, hint_on(terminal), weak, cx).into_any_element()
         }
         Node::View {
             view, id, active, ..
@@ -1525,11 +1563,11 @@ fn render_node(
             let close = move |_: &mut Window, cx: &mut App| {
                 owner.update(cx, |area, cx| area.close_view(&leaf, cx)).ok();
             };
-            div()
+            let leaf = div()
                 .size_full()
                 .when(!active, |d| d.opacity(INACTIVE_OPACITY))
-                .child(render_view_slot(view, id, close, cx))
-                .into_any_element()
+                .child(render_view_slot(view, id, close, cx));
+            drop_target(leaf, id, hint_on(id), weak, cx).into_any_element()
         }
         Node::Split { axis, children, .. } => {
             let state = splits
@@ -1564,7 +1602,7 @@ fn render_node(
                     child,
                     child_path,
                     tab,
-                    (panes, offline),
+                    (panes, offline, hint),
                     splits,
                     weak,
                     cx,
@@ -6369,5 +6407,325 @@ mod parking_tests {
             std::mem::size_of::<v1::StyleRun>(),
         );
         assert!(bar <= Duration::from_millis(8));
+    }
+}
+
+/// Glisser un onglet sur un panneau (J4b T2), sur un faux démon qui note ses écritures.
+#[cfg(test)]
+mod drag_tests {
+    use std::time::Duration;
+
+    use gpui::{Bounds, Modifiers, MouseButton, Point, TestAppContext, point};
+    use gpui_kit::component::WindowExt as _;
+    use nyris_runtime::tabs;
+
+    use super::*;
+    use crate::tab_drag::{DropHint, HOVER_ACTIVATE};
+    use crate::view_slot::daemon_tests::{Fake, fake};
+
+    /// A{a} (actif), B{b}, C{c}.
+    const DOC: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"terminal":"a","active":true}},
+        {"id":"B","tree":{"terminal":"b","active":true}},
+        {"id":"C","tree":{"terminal":"c","active":true}}
+    ],"active":"A","mru":["A","B","C"]}"#;
+
+    fn setup<'a>(
+        cx: &'a mut TestAppContext,
+        doc: &'static str,
+        terminals: &'static [&'static str],
+    ) -> Fake<'a> {
+        let mut f = fake(cx, doc, terminals);
+        f.wait("onglets montrés", |f| {
+            f.cx.debug_bounds("tab-1").is_some()
+                && f.area.read_with(f.cx, |a, _| !a.views.is_empty())
+        });
+        f
+    }
+
+    fn bounds(f: &mut Fake, selector: &'static str) -> Bounds<Pixels> {
+        f.frame();
+        f.cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} absent"))
+    }
+
+    /// Au bord droit (80 % de la largeur) du terminal `selector`.
+    fn right_edge(f: &mut Fake, selector: &'static str) -> Point<Pixels> {
+        let b = bounds(f, selector);
+        point(b.left() + b.size.width * 0.8, b.center().y)
+    }
+
+    /// L'onglet `tab` pressé, glissé de 30 px (le glisser compte), puis jusqu'à `to` ; pas relâché.
+    fn drag_to(f: &mut Fake, tab: &'static str, to: Point<Pixels>) {
+        let from = bounds(f, tab).center();
+        f.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        f.frame();
+        let past = point(from.x + px(30.), from.y);
+        f.cx.simulate_mouse_move(past, MouseButton::Left, Modifiers::default());
+        f.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        f.frame();
+    }
+
+    fn release(f: &mut Fake, at: Point<Pixels>) {
+        f.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        f.frame();
+    }
+
+    /// Dispositions écrites au démon.
+    fn sets(f: &Fake) -> Vec<String> {
+        f.noted()
+            .into_iter()
+            .filter_map(|n| n.strip_prefix("set ").map(str::to_owned))
+            .collect()
+    }
+
+    fn hint(f: &mut Fake) -> Option<DropHint> {
+        f.area.read_with(f.cx, |a, _| a.drop.clone())
+    }
+
+    fn dragging(f: &mut Fake) -> bool {
+        f.cx.update(|_, cx| cx.has_active_drag())
+    }
+
+    /// Écritures retenues (activation) parties.
+    fn settle(f: &mut Fake) {
+        f.cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
+        f.frame();
+    }
+
+    /// B glissé de la barre au bord droit du panneau `a` : aperçu à droite ; relâché, **une**
+    /// écriture A{a|b}, `b` actif ; aucun terminal créé ni tué.
+    #[gpui::test]
+    fn drag_tab_onto_edge_merges_once(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC, &["a", "b", "c"]);
+        assert!(sets(&f).is_empty(), "rien d'écrit au chargement");
+        let to = right_edge(&mut f, "terminal-a");
+        drag_to(&mut f, "tab-1", to);
+        assert_eq!(
+            hint(&mut f),
+            Some(DropHint {
+                leaf: "a".into(),
+                side: Side::Right
+            })
+        );
+        let pane = bounds(&mut f, "terminal-a");
+        let shown = bounds(&mut f, "drop-hint-a");
+        assert!(shown.left() >= pane.center().x - px(1.), "moitié droite");
+        release(&mut f, to);
+        f.wait("écrit", |f| !sets(f).is_empty());
+        settle(&mut f);
+        let written = sets(&f);
+        assert_eq!(written.len(), 1, "une écriture : {written:?}");
+        let doc = tabs::parse_doc(&written[0]).unwrap().unwrap();
+        let ids: Vec<&str> = doc.tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["A", "C"]);
+        let a = &doc.tab("A").unwrap().tree;
+        assert_eq!((a.leaf_ids(), a.active_leaf()), (vec!["a", "b"], Some("b")));
+        assert_eq!(doc.active.as_deref(), Some("A"));
+        assert!(
+            f.noted().iter().all(|n| n.starts_with("set ")),
+            "ni création ni kill : {:?}",
+            f.noted()
+        );
+        assert_eq!(hint(&mut f), None);
+        assert!(f.cx.debug_bounds("drop-hint-a").is_none());
+    }
+
+    /// B glissé au-dessus de l'onglet C : C montré à 600 ms, pas avant.
+    #[gpui::test]
+    fn hover_tab_600ms_activates(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC, &["a", "b", "c"]);
+        let over = bounds(&mut f, "tab-2").center();
+        drag_to(&mut f, "tab-1", over);
+        f.cx.executor()
+            .advance_clock(HOVER_ACTIVATE - Duration::from_millis(1));
+        f.frame();
+        assert_eq!(f.doc().active.as_deref(), Some("A"), "à 599 ms");
+        f.cx.executor().advance_clock(Duration::from_millis(1));
+        f.frame();
+        assert_eq!(f.doc().active.as_deref(), Some("C"), "à 600 ms");
+        // Relâché au centre du panneau de C : aucune fusion.
+        let center = bounds(&mut f, "terminal-c").center();
+        f.cx.simulate_mouse_move(center, MouseButton::Left, Modifiers::default());
+        release(&mut f, center);
+        assert_eq!(f.doc().tabs.len(), 3);
+    }
+
+    /// Relâché au centre d'un panneau, hors de la fenêtre après en être sorti, ou l'onglet montré
+    /// sur ses propres panneaux : aucune écriture, aucun aperçu, plus de glisser.
+    #[gpui::test]
+    fn drop_outside_or_on_self_writes_nothing(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC, &["a", "b", "c"]);
+        let check = |f: &mut Fake, what: &str| {
+            assert_eq!(hint(f), None, "{what}");
+            assert!(!dragging(f), "{what}");
+        };
+        let center = bounds(&mut f, "terminal-a").center();
+        drag_to(&mut f, "tab-1", center);
+        assert_eq!(hint(&mut f), None, "centre : aucun aperçu");
+        release(&mut f, center);
+        check(&mut f, "centre");
+
+        let edge = right_edge(&mut f, "terminal-a");
+        drag_to(&mut f, "tab-1", edge);
+        assert!(hint(&mut f).is_some());
+        let outside = point(px(-40.), px(-40.));
+        f.cx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::default());
+        f.frame();
+        assert_eq!(hint(&mut f), None, "sorti : aperçu effacé");
+        release(&mut f, outside);
+        check(&mut f, "hors de la fenêtre");
+
+        drag_to(&mut f, "tab-0", edge);
+        assert_eq!(hint(&mut f), None, "sur soi : aucun aperçu");
+        release(&mut f, edge);
+        check(&mut f, "sur soi");
+
+        // Onglet d'un autre document (flottant sous la barre principale) : aucun aperçu.
+        let pane = bounds(&mut f, "terminal-a");
+        f.area.update(f.cx, |a, cx| {
+            let stranger = crate::tab_drag::DraggedTab {
+                tab: "Z".into(),
+                origin: pane.origin,
+            };
+            a.drag_over_leaf("a", pane, edge, &stranger, cx);
+            assert_eq!(a.drop, None, "onglet étranger");
+        });
+
+        settle(&mut f);
+        assert!(sets(&f).is_empty(), "{:?}", f.noted());
+        assert_eq!(f.doc().tabs.len(), 3);
+    }
+
+    /// B pressé, déplacé de 8 px, relâché : un clic, B actif ; aucune fusion.
+    #[gpui::test]
+    fn short_drag_is_a_click(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC, &["a", "b", "c"]);
+        let from = bounds(&mut f, "tab-1").center();
+        let to = point(from.x + px(8.), from.y);
+        f.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        f.frame();
+        f.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        assert!(dragging(&mut f), "gpui glisse dès 2 px");
+        release(&mut f, to);
+        assert!(!dragging(&mut f));
+        let doc = f.doc();
+        assert_eq!(doc.active.as_deref(), Some("B"), "un clic");
+        assert_eq!(doc.tabs.len(), 3, "aucune fusion");
+        assert_eq!(doc.tab("A").unwrap().tree.leaf_ids(), ["a"]);
+    }
+
+    /// Document d'une version plus récente : glisser un onglet sur un bord montre le toast, rien
+    /// n'est écrit.
+    #[gpui::test]
+    fn read_only_merge_refused(cx: &mut TestAppContext) {
+        let mut f = setup(cx, r#"{"v":3,"tabs":[]}"#, &["a", "b"]);
+        let (read_only, shown) = f.area.read_with(f.cx, |a, cx| {
+            let doc = a.doc.read(cx);
+            (
+                doc.read_only(),
+                doc.shown().map(|t| t.tree.leaf_ids()[0].to_owned()),
+            )
+        });
+        assert_eq!(read_only, Some(crate::space_doc::ReadOnly::TooNew));
+        let (other, pane) = match shown.as_deref() {
+            Some("a") => ("tab-1", "terminal-a"),
+            _ => ("tab-0", "terminal-b"),
+        };
+        f.cx.update(|window, cx| window.clear_notifications(cx));
+        f.frame();
+        let edge = right_edge(&mut f, pane);
+        drag_to(&mut f, other, edge);
+        release(&mut f, edge);
+        settle(&mut f);
+        f.cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1, "toast"));
+        assert!(sets(&f).is_empty(), "{:?}", f.noted());
+        assert_eq!(f.doc().tabs.len(), 2);
+    }
+}
+
+/// Glisser un onglet stationné sur un panneau, au démon réel.
+#[cfg(all(test, unix))]
+mod drag_daemon_tests {
+    use std::time::Duration;
+
+    use gpui::{Modifiers, MouseButton, TestAppContext, point};
+
+    use super::harness::{Harness, frame, init, open_shell, wait};
+    use super::*;
+
+    /// A actif, B (un panneau) stationné après 31 s, vues lâchées ; B glissé sur le bord droit du
+    /// panneau de A : le démon a A{a|b}, la vue de `b` est rattachée et montre son texte d'avant ;
+    /// aucun terminal créé ni tué.
+    #[gpui::test]
+    fn merging_parked_tab_reattaches(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        shell.update(h.cx, |s, _| s.park_policy.warm = 0);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        h.ws().update_in(h.cx, |ws, w, cx| ws.new_tab(w, cx));
+        let tabs = |h: &mut Harness| {
+            h.doc().read_with(h.cx, |d, _| {
+                let d = d.doc.as_ref().unwrap();
+                let ids: Vec<String> = d.tabs.iter().map(|t| t.id.clone()).collect();
+                (ids, d.active.clone())
+            })
+        };
+        wait(&mut h, "B montré", |h| {
+            let (ids, active) = tabs(h);
+            ids.len() == 2 && active.as_ref() == Some(&ids[1]) && h.panes().len() == 1
+        });
+        let (ids, _) = tabs(&mut h);
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        let (pa, pb) = (h.pane_of(&a), h.pane_of(&b));
+        h.ready(&pb);
+        h.type_in(&pb, b"echo MARQUE-$((6*7))\r");
+        wait(&mut h, "texte de B", |h| {
+            h.text(&pb).iter().any(|l| l.contains("MARQUE-42"))
+        });
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.activate(a.clone(), w, cx));
+        frame(h.cx);
+        h.cx.executor().advance_clock(Duration::from_secs(31));
+        frame(h.cx);
+        let ws = h.ws();
+        assert!(
+            !ws.read_with(h.cx, |ws, _| ws.views.contains_key(&pb)),
+            "B stationné"
+        );
+        let terminals = |h: &mut Harness| {
+            let mut ids: Vec<String> = h.list().into_iter().map(|t| t.terminal_id).collect();
+            ids.sort();
+            ids
+        };
+        let before = terminals(&mut h);
+
+        let tab = h.cx.debug_bounds("tab-1").expect("tab-1").center();
+        let pane: &'static str = Box::leak(format!("terminal-{pa}").into_boxed_str());
+        let target = h.cx.debug_bounds(pane).expect("panneau de A");
+        let to = point(target.left() + target.size.width * 0.8, target.center().y);
+        h.cx.simulate_mouse_down(tab, MouseButton::Left, Modifiers::default());
+        frame(h.cx);
+        let past = point(tab.x + px(30.), tab.y);
+        h.cx.simulate_mouse_move(past, MouseButton::Left, Modifiers::default());
+        h.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        frame(h.cx);
+        h.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        wait(&mut h, "A{a|b} écrit", |h| {
+            h.stored_doc(layout::MAIN).is_some_and(|d| {
+                d.tabs.len() == 1
+                    && d.tab(&a)
+                        .is_some_and(|t| t.tree.leaf_ids() == [pa.as_str(), &pb])
+            })
+        });
+        wait(&mut h, "vue de b rattachée, texte d'avant", |h| {
+            h.ws().read_with(h.cx, |ws, _| ws.views.contains_key(&pb))
+                && h.view(&pb).read_with(h.cx, |v, _| v.is_linked())
+                && h.text(&pb).iter().any(|l| l.contains("MARQUE-42"))
+        });
+        assert_eq!(terminals(&mut h), before, "aucun terminal créé ni tué");
     }
 }

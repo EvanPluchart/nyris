@@ -83,7 +83,7 @@ mod tests {
 /// La coquille sur un faux démon à onglets : la disposition qu'il rend, ses écritures et ses
 /// terminaux tués relevés.
 #[cfg(test)]
-mod daemon_tests {
+pub(crate) mod daemon_tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -106,17 +106,31 @@ mod daemon_tests {
         {"id":"B","tree":{"view":"chat","id":"v-2","active":true}}
     ],"active":"A","mru":["B","A"]}"#;
 
-    /// Requêtes notées : `set <json>` (disposition écrite), `kill <terminal>`.
+    /// Requêtes notées : `set <json>` (disposition écrite), `kill <terminal>`, `create`.
     type Noted = Arc<Mutex<Vec<String>>>;
 
-    struct Fake<'a> {
-        area: Entity<TabArea>,
+    pub(crate) struct Fake<'a> {
+        pub(crate) area: Entity<TabArea>,
         noted: Noted,
-        cx: &'a mut VisualTestContext,
+        pub(crate) cx: &'a mut VisualTestContext,
         _dir: tempfile::TempDir,
     }
 
     fn setup(cx: &mut TestAppContext) -> Fake<'_> {
+        let mut fake = fake(cx, DOC, &["a"]);
+        fake.wait("document chargé", |f| {
+            f.cx.debug_bounds("view-slot-v-1").is_some()
+        });
+        fake
+    }
+
+    /// La coquille sur un faux démon qui rend la disposition `doc` et les terminaux vivants
+    /// `terminals` ; le chargement est lancé, pas attendu.
+    pub(crate) fn fake<'a>(
+        cx: &'a mut TestAppContext,
+        doc: &'static str,
+        terminals: &'static [&'static str],
+    ) -> Fake<'a> {
         cx.update(crate::gpui_tokio::init);
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::from_home(dir.path().join("home")).unwrap();
@@ -137,7 +151,7 @@ mod daemon_tests {
                             })
                         };
                         match method {
-                            Some(Method::LayoutGet(_)) => layout(DOC, 1),
+                            Some(Method::LayoutGet(_)) => layout(doc, 1),
                             Some(Method::LayoutSet(set)) => {
                                 let mut log = log.lock().unwrap();
                                 log.push(format!("set {}", set.tree_json));
@@ -145,11 +159,14 @@ mod daemon_tests {
                             }
                             Some(Method::TerminalList(_)) => {
                                 response::Result::Terminals(v1::Terminals {
-                                    items: vec![v1::TerminalInfo {
-                                        terminal_id: "a".into(),
-                                        pid: 1,
-                                        ..Default::default()
-                                    }],
+                                    items: terminals
+                                        .iter()
+                                        .map(|id| v1::TerminalInfo {
+                                            terminal_id: (*id).into(),
+                                            pid: 1,
+                                            ..Default::default()
+                                        })
+                                        .collect(),
                                 })
                             }
                             Some(Method::TerminalAttach(a)) => {
@@ -159,6 +176,10 @@ mod daemon_tests {
                             }
                             Some(Method::TerminalKill(k)) => {
                                 log.lock().unwrap().push(format!("kill {}", k.terminal_id));
+                                response::Result::Ok(v1::Empty {})
+                            }
+                            Some(Method::TerminalCreate(_)) => {
+                                log.lock().unwrap().push("create".into());
                                 response::Result::Ok(v1::Empty {})
                             }
                             _ => response::Result::Ok(v1::Empty {}),
@@ -172,21 +193,17 @@ mod daemon_tests {
             a.set_connection(conn.clone(), cx);
             a.doc.update(cx, |doc, cx| doc.connected(conn, true, cx))
         });
-        let mut fake = Fake {
+        load.detach();
+        Fake {
             area,
             noted,
             cx,
             _dir: dir,
-        };
-        load.detach();
-        fake.wait("document chargé", |f| {
-            f.cx.debug_bounds("view-slot-v-1").is_some()
-        });
-        fake
+        }
     }
 
     impl Fake<'_> {
-        fn frame(&mut self) {
+        pub(crate) fn frame(&mut self) {
             self.cx.update(|window, cx| {
                 window.simulate_next_frame(cx);
                 window.refresh();
@@ -195,7 +212,7 @@ mod daemon_tests {
         }
 
         /// Attend `cond` (E/S réelles du faux démon), 10 s au plus.
-        fn wait(&mut self, what: &str, mut cond: impl FnMut(&mut Self) -> bool) {
+        pub(crate) fn wait(&mut self, what: &str, mut cond: impl FnMut(&mut Self) -> bool) {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 self.frame();
@@ -207,11 +224,11 @@ mod daemon_tests {
             }
         }
 
-        fn noted(&self) -> Vec<String> {
+        pub(crate) fn noted(&self) -> Vec<String> {
             self.noted.lock().unwrap().clone()
         }
 
-        fn doc(&mut self) -> Doc {
+        pub(crate) fn doc(&mut self) -> Doc {
             self.area
                 .read_with(self.cx, |a, cx| a.doc.read(cx).doc.clone().unwrap())
         }
