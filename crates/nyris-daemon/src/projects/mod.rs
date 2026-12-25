@@ -21,6 +21,7 @@ pub(crate) mod mutate;
 pub(crate) mod naming;
 pub(crate) mod operations;
 pub(crate) mod orca_import;
+pub(crate) mod redact;
 pub(crate) mod runner;
 pub(crate) mod scan;
 pub(crate) mod shared_files;

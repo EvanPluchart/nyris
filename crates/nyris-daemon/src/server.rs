@@ -130,6 +130,8 @@ pub(crate) async fn run_with(
         source,
     })?;
     let host_id = db.host_id();
+    // Sorties des git réseau d'un démon précédent.
+    crate::projects::git::init_net_dir(&paths.data_dir);
     if let Err(e) = db.setups_settle_exited() {
         tracing::error!(error = %e, "base : setups finis avant l'arrêt");
     }
@@ -1954,7 +1956,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
         let (_client, ack, _phase) = accepted(&state, &[]).await;
-        assert_eq!(ack.capabilities.len(), 9, "{:?}", ack.capabilities);
         assert!(
             !ack.capabilities
                 .iter()

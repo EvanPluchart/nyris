@@ -304,19 +304,21 @@ pub(crate) fn group_remove(projects: &Projects, group_id: &str) -> Result<Vec<St
 
 /// Champs donnés de l'espace ; `""` efface `display_name` (nom automatique), `status`, le parent et
 /// `base_ref` (retour à la base du projet). `base_ref` est rognée, jamais résolue ici (J5b la vérifie
-/// là où elle sert) ; refusée en `invalid_argument` si elle commence par `-` (option de git), contient
-/// un caractère de contrôle ou dépasse 256 octets.
+/// là où elle sert) ; refusée en `invalid_argument` si elle commence par `-` (option de git) ou `^`
+/// (refusé par `bases::commit`), contient un caractère de contrôle ou dépasse 256 octets.
 pub(crate) fn workspace_update(
     projects: &Projects,
     req: v1::WorkspaceUpdate,
 ) -> Result<(), v1::Error> {
     let base_ref = req.base_ref.as_deref().map(str::trim);
     if let Some(base) = base_ref
-        && (base.starts_with('-') || base.chars().any(char::is_control) || base.len() > 256)
+        && (base.starts_with(['-', '^']) || base.chars().any(char::is_control) || base.len() > 256)
     {
+        // Le début seulement : la valeur peut être longue.
+        let shown = &base[..base.floor_char_boundary(64)];
         return Err(err(
             "invalid_argument",
-            format!("invalid base ref {base:?}"),
+            format!("invalid base ref {shown:?}"),
         ));
     }
     write(projects, |db| {
@@ -991,9 +993,12 @@ mod tests {
         let snapshot = p.snapshot(&Default::default()).unwrap();
         let shown = snapshot.workspaces.iter().find(|w| w.id == id).unwrap();
         assert_eq!(shown.base_ref, "origin/dev");
-        for bad in ["-x", " -x", "a\nb", "a\u{7f}", &"r".repeat(257)] {
+        for bad in ["-x", " -x", "^main", "a\nb", "a\u{7f}", &"r".repeat(257)] {
             assert_eq!(code(set(bad)), "invalid_argument", "{bad:?}");
         }
+        // Une valeur trop longue n'est pas répétée en entier.
+        let long = set(&"é".repeat(5000)).unwrap_err();
+        assert!(long.message.len() < 200, "{}", long.message);
         assert_eq!(ws(&p, &id).unwrap().base_ref.as_deref(), Some("origin/dev"));
         set(&"r".repeat(256)).unwrap();
         set("").unwrap();

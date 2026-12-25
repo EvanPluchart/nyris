@@ -289,7 +289,7 @@ pub(crate) async fn pin(root: &Path, base: &str) -> Result<Base, v1::Error> {
 }
 
 /// Récupère la branche distante de `base` ; rien si elle n'en est pas une. Sans délai (spec §5.3) : lâcher
-/// le futur l'annule ; sans `write_lock` (`Mode::Fetch`). Échec : le message de git, `base` reste ce qu'elle
+/// le futur laisse git finir seul ; sans `write_lock` (`Mode::Net`). Échec : le message de git, `base` reste ce qu'elle
 /// était.
 pub(crate) async fn fetch_base(root: &Path, base: &Base) -> Result<(), String> {
     let Some((remote, branch)) = &base.remote else {
@@ -298,7 +298,7 @@ pub(crate) async fn fetch_base(root: &Path, base: &Base) -> Result<(), String> {
     // Nom complet : une étiquette du distant porte peut-être le même nom.
     let branch = format!("refs/heads/{branch}");
     let operands = [OsStr::new(remote), OsStr::new(&branch)];
-    git::git(root, &["fetch", "--quiet"], &operands, Mode::Fetch)
+    git::git(root, &["fetch", "--quiet"], &operands, Mode::Net)
         .await
         .map(drop)
         .map_err(|e| e.message)
