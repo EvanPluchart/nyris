@@ -3,17 +3,26 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Region {
     Sidebar,
+    /// Barre d'onglets de l'espace affiché ; sautée quand elle est masquée.
+    Tabs,
     Main,
     StatusBar,
 }
 
 impl Region {
-    pub const ALL: [Region; 3] = [Region::Sidebar, Region::Main, Region::StatusBar];
+    pub const ALL: [Region; 4] = [
+        Region::Sidebar,
+        Region::Tabs,
+        Region::Main,
+        Region::StatusBar,
+    ];
 
-    /// La suivante, en boucle : barre de gauche → zone principale → barre d'état → barre de gauche.
+    /// La suivante, en boucle : barre de gauche → onglets → zone principale → barre d'état → barre
+    /// de gauche.
     pub fn next(self) -> Region {
         match self {
-            Region::Sidebar => Region::Main,
+            Region::Sidebar => Region::Tabs,
+            Region::Tabs => Region::Main,
             Region::Main => Region::StatusBar,
             Region::StatusBar => Region::Sidebar,
         }
@@ -22,7 +31,8 @@ impl Region {
     pub fn prev(self) -> Region {
         match self {
             Region::Sidebar => Region::StatusBar,
-            Region::Main => Region::Sidebar,
+            Region::Tabs => Region::Sidebar,
+            Region::Main => Region::Tabs,
             Region::StatusBar => Region::Main,
         }
     }
@@ -36,7 +46,7 @@ mod tests {
     fn region_cycle() {
         let mut region = Region::Sidebar;
         let mut seen = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             seen.push(region);
             region = region.next();
         }
@@ -46,5 +56,6 @@ mod tests {
             assert_eq!(r.next().prev(), r);
         }
         assert_eq!(Region::Sidebar.prev(), Region::StatusBar);
+        assert_eq!(Region::Main.prev(), Region::Tabs);
     }
 }

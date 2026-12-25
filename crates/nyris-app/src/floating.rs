@@ -16,7 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, TITLE_BAR_HEIGHT, h_fl
 use crate::commands::ToggleFloatingTerminal;
 use crate::shell::{STATUS_BAR_HEIGHT, pane_actions};
 use crate::space_doc::SpaceDoc;
-use crate::workspace::Workspace;
+use crate::tab_area::TabArea;
 
 const DEFAULT_SIZE: (f32, f32) = (920., 560.);
 const MIN_SIZE: (f32, f32) = (420., 280.);
@@ -31,7 +31,7 @@ const GRIP: f32 = 12.;
 const REGION_BORDERS: f32 = 4.;
 
 pub struct Floating {
-    pub(crate) workspace: Entity<Workspace>,
+    pub(crate) workspace: Entity<TabArea>,
     /// Racine du panneau : focalisée dès qu'il paraît, avant que ses panneaux n'existent.
     focus_handle: FocusHandle,
     pub(crate) visible: bool,
@@ -61,7 +61,7 @@ impl Floating {
     /// rien tant qu'il n'est pas montré.
     pub fn new(doc: Entity<SpaceDoc>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace = cx.new(|cx| {
-            let mut ws = Workspace::for_doc(doc, window, cx);
+            let mut ws = TabArea::for_doc(doc, window, cx);
             ws.park(cx);
             ws
         });

@@ -1,6 +1,6 @@
 //! Document d'un espace (`main`, `ws:<id>`, `floating`) : la disposition enregistrée par le démon,
 //! onglets v2 (`nyris_runtime::tabs`) ou arbre nu (`nyris_runtime::layout`), dont il est le seul
-//! écrivain dans l'app. Sans fenêtre : les vues (`Workspace`) l'observent et montrent son onglet
+//! écrivain dans l'app. Sans fenêtre : les vues (`TabArea`) l'observent et montrent son onglet
 //! actif.
 //!
 //! Toute modification (insertion, retrait, panneau ou onglet actif, fin de glissement d'un
@@ -256,6 +256,17 @@ impl SpaceDoc {
         self.read_only
     }
 
+    /// Forme écrite : la barre d'onglets ne se montre qu'en v2.
+    pub(crate) fn format(&self) -> Format {
+        self.format
+    }
+
+    /// Forme imposée (tests sans démon : la barre se montre en v2).
+    #[cfg(test)]
+    pub(crate) fn set_format(&mut self, format: Format) {
+        self.format = format;
+    }
+
     /// Onglet montré : celui d'un champ qui a le focus, sinon l'actif.
     pub(crate) fn shown(&self) -> Option<&Tab> {
         let doc = self.doc.as_ref()?;
@@ -487,7 +498,7 @@ impl SpaceDoc {
     }
 
     /// Lecture seule : le geste est refusé et l'annonce revient.
-    fn refused(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn refused(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(kind) = self.read_only else {
             return false;
         };
@@ -720,6 +731,57 @@ impl SpaceDoc {
         }
         self.kill(id, cx);
         self.remove_pane(id, cx);
+    }
+
+    /// Ferme les onglets `tabs` : leurs terminaux tués, une écriture. Lecture seule : refusé.
+    pub(crate) fn close_tabs(&mut self, tabs: &[String], cx: &mut Context<Self>) {
+        if self.refused(cx) {
+            return;
+        }
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let killed: Vec<String> = tabs
+            .iter()
+            .filter_map(|tab| doc.remove_tab(tab))
+            .flat_map(|t| {
+                t.tree
+                    .panes()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if killed.is_empty() {
+            return;
+        }
+        let emptied = doc.tabs.is_empty();
+        self.placed.retain(|(p, ..)| !killed.contains(p));
+        if self.local_tab.as_ref().is_some_and(|t| tabs.contains(t)) {
+            self.local_tab = None;
+        }
+        for id in &killed {
+            self.kill(id, cx);
+        }
+        self.save();
+        cx.notify();
+        if emptied && self.creating == 0 {
+            cx.emit(DocEvent::Emptied);
+        }
+    }
+
+    /// Onglet `tab` déplacé à la place `to`, dans sa partition (épinglés ou non) ; écrit s'il a bougé.
+    /// Lecture seule : déplacé ici seulement, sans toast, comme ⌘] / ⌘[.
+    pub(crate) fn move_tab(&mut self, tab: &str, to: usize, cx: &mut Context<Self>) {
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let before: Vec<String> = doc.tabs.iter().map(|t| t.id.clone()).collect();
+        doc.move_tab(tab, to);
+        if doc.tabs.iter().map(|t| &t.id).ne(before.iter()) {
+            self.save();
+            cx.notify();
+        }
     }
 
     /// Relit les terminaux, et la disposition sauf si `layout` est donnée, puis accorde le document.
@@ -1714,5 +1776,48 @@ mod doc_tests {
         let mut t = load(cx, Format::V2, &sent[0], &[]);
         assert!(t.sent().is_empty());
         assert!(t.panes(cx).is_empty());
+    }
+
+    /// Fermer deux onglets : leurs panneaux quittent le document, une seule écriture, l'actif
+    /// retombe sur le plus récent qui reste.
+    #[gpui::test]
+    fn close_tabs_writes_once(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        t.doc.update(cx, |doc, cx| {
+            doc.close_tabs(&["t-b".into(), "t-d".into()], cx)
+        });
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1);
+        let doc = parsed(&sent[0]);
+        let ids: Vec<&str> = doc.tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["t-a"]);
+        assert_eq!(doc.active.as_deref(), Some("t-a"));
+    }
+
+    /// Lecture seule : fermer et épingler refusés (annoncés) ; activer et déplacer, ici seulement,
+    /// sans annonce ; rien n'est jamais écrit.
+    #[gpui::test]
+    fn read_only_tab_gestures_write_nothing(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::Bare, TABS, &["a", "b", "c", "d"]);
+        t.doc.update(cx, |doc, cx| {
+            doc.close_tabs(&["t-a".into()], cx);
+            doc.update(cx, |d| {
+                d.set_pinned("t-a", true);
+                true
+            });
+            doc.move_tab("t-d", 0, cx);
+            doc.activate("t-a", cx);
+        });
+        cx.executor().advance_clock(ACTIVE_SAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert!(t.sent().is_empty(), "rien d'écrit");
+        assert_eq!(*t.read_only.borrow(), [ReadOnly::OldDaemon; 3]);
+        t.doc.read_with(cx, |doc, _| {
+            let d = doc.doc.as_ref().unwrap();
+            let ids: Vec<&str> = d.tabs.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(ids, ["t-d", "t-a", "t-b"], "déplacé ici");
+            assert_eq!(d.active.as_deref(), Some("t-a"), "activé ici");
+            assert!(!d.tab("t-a").unwrap().pinned);
+        });
     }
 }

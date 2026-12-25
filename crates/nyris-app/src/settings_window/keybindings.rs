@@ -21,7 +21,7 @@ use gpui_kit::component::{
 use serde_json::Value;
 
 use super::open_keymap_file;
-use crate::commands::{commands, sidebar_commands};
+use crate::commands::{commands, sidebar_commands, tab_bar_commands};
 use crate::keymap::conflicts::{BindingRef, Source, conflicts, normalize_keys};
 use crate::keymap::edit::{
     EditError, disable_binding, read_doc, remove_binding, set_binding, write_keymap,
@@ -738,7 +738,11 @@ fn rows(cx: &App) -> Vec<Row> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
     let mut rows = Vec::new();
-    for command in commands().into_iter().chain(sidebar_commands()) {
+    for command in commands()
+        .into_iter()
+        .chain(sidebar_commands())
+        .chain(tab_bar_commands())
+    {
         let first = rows.len();
         for binding in keymap.bindings_for_action(command.action.as_ref()) {
             let sig = signature(binding, os);
@@ -1319,6 +1323,8 @@ mod tests {
         for c in &sidebar {
             assert!(!palette.contains(c.action.name()), "{}", c.action.name());
         }
+        assert!(palette.iter().all(|name| !name.starts_with("tab_bar::")));
+        assert_eq!(tab_bar_commands().len(), 1);
     }
 
     /// Le dernier objet de `keybindings.json` dont le contexte est `Sidebar`.

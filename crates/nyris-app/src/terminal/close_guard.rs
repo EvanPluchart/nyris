@@ -97,8 +97,31 @@ pub(crate) fn confirm(
     cx: &mut App,
     close: impl Fn(&mut Window, &mut App) + 'static,
 ) {
+    confirm_with(
+        heading,
+        "Le fermer l'arrêtera.".into(),
+        true,
+        window,
+        cx,
+        close,
+    );
+}
+
+/// [`confirm`] avec son texte (`description`) ; `dont_ask` : la case « Ne plus demander » (sans
+/// programme en cours, rien qu'elle puisse taire : absente).
+pub(crate) fn confirm_with(
+    heading: String,
+    description: String,
+    dont_ask_box: bool,
+    window: &mut Window,
+    cx: &mut App,
+    close: impl Fn(&mut Window, &mut App) + 'static,
+) {
     #[cfg(test)]
-    tests::ASKED.with(|a| *a.borrow_mut() = Some(heading.clone()));
+    {
+        tests::ASKED.with(|a| *a.borrow_mut() = Some(heading.clone()));
+        tests::DESCRIBED.with(|a| *a.borrow_mut() = Some(description.clone()));
+    }
     let dont_ask = cx.new(|_| DontAsk(false));
     let close = {
         let dont_ask = dont_ask.clone();
@@ -116,9 +139,9 @@ pub(crate) fn confirm(
         let (button, enter) = (close.clone(), close.clone());
         alert
             .title(heading.clone())
-            .description("Le fermer l'arrêtera.")
+            .description(description.clone())
             .keyboard(true)
-            .child(dont_ask.clone())
+            .when(dont_ask_box, |alert| alert.child(dont_ask.clone()))
             .footer(
                 DialogFooter::new()
                     .child(
@@ -193,6 +216,8 @@ pub(crate) mod tests {
         pub(crate) static PROBES: Cell<usize> = const { Cell::new(0) };
         /// Titre du dernier dialogue ouvert.
         pub(crate) static ASKED: RefCell<Option<String>> = const { RefCell::new(None) };
+        /// Texte du dernier dialogue ouvert.
+        pub(crate) static DESCRIBED: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
     /// Terminal déjà oublié du démon (`not_found`) : rien à arrêter, fermé sans demander ; toute

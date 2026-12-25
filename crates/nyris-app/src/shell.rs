@@ -21,17 +21,19 @@ use nyris_runtime::client::{ClientError, Connection};
 use nyris_runtime::layout::{self, Axis};
 
 use crate::commands::{
-    AddProject, ClearPaneTitle, CloneRepository, ClosePane, CopyTerminalContext,
-    CopyWorkspaceBranch, CopyWorkspacePath, CreateRepository, DeleteWorkspace, FocusNextPane,
-    FocusNextRegion, FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease,
-    FontSizeReset, ForgetWorkspace, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
+    AddProject, ChooseTabColor, ClearPaneTitle, ClearTabTitle, CloneRepository, CloseOtherTabs,
+    ClosePane, CloseTab, CloseTabsToRight, CopyTerminalContext, CopyWorkspaceBranch,
+    CopyWorkspacePath, CreateRepository, DeleteWorkspace, FocusNextPane, FocusNextRegion,
+    FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset,
+    ForgetWorkspace, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
-    ImportFromOrca, ImportTerminalConfig, NewTerminal, NewWorkspace, NextWorkspace, OpenPalette,
-    OpenQuickCommands, OpenSettings, PrevWorkspace, ProjectSettings, RemoveProject, RenamePane,
-    RenameWorkspace, RetryDaemon, RevealWorkspace, RunSetup, SplitDown, SplitRight, TerminalClear,
-    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
-    TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
-    ToggleFloatingTerminal, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
+    ImportFromOrca, ImportTerminalConfig, MoveTabLeft, MoveTabRight, NewTerminal, NewWorkspace,
+    NextWorkspace, OpenPalette, OpenQuickCommands, OpenSettings, PrevWorkspace, ProjectSettings,
+    RemoveProject, RenamePane, RenameTab, RenameWorkspace, RetryDaemon, RevealWorkspace, RunSetup,
+    SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext,
+    TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode,
+    ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar,
+    ToggleWorkspaceUnread,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::{DaemonState, status_label};
@@ -49,8 +51,10 @@ use crate::sidebar::{
     add, clone, delete, drag, import, menu, new_workspace, pending, project_settings, setup_invite,
     trust,
 };
+use crate::space_doc::SpaceDoc;
+use crate::tab_area::{Emptied, SpaceGone, TabArea};
+use crate::tab_bar::OpenMenu as OpenTabMenu;
 use crate::terminal::view::offline_hint;
-use crate::workspace::{Emptied, SpaceGone, Workspace};
 
 /// Hauteur de la barre d'état (le terminal flottant ne la couvre jamais).
 pub(crate) const STATUS_BAR_HEIGHT: f32 = 24.;
@@ -91,11 +95,11 @@ pub struct Shell {
     /// Racine (contexte `Workspace`), qui porte les actions de la fenêtre.
     pub(crate) focus_handle: FocusHandle,
     /// Une par région, dans l'ordre de `Region::ALL`.
-    regions: [FocusHandle; 3],
+    regions: [FocusHandle; 4],
     pub(crate) sidebar_open: bool,
     /// Espace affiché (`main` ou celui d'un projet) ; remplacé par une entité neuve à chaque
     /// changement d'espace.
-    pub(crate) workspace: Entity<Workspace>,
+    pub(crate) workspace: Entity<TabArea>,
     /// Terminal flottant, par-dessus la zone principale ; caché au lancement.
     pub(crate) floating: Entity<Floating>,
     /// Projets du démon et document de la barre (ceux de `link`).
@@ -160,7 +164,8 @@ impl Shell {
         });
         // Avec la fenêtre : un toast d'avertissement des statuts a où paraître.
         crate::sidebar::statuses::load(&projects, cx);
-        let workspace = cx.new(|cx| Workspace::for_doc(main, window, cx));
+        let regions: [FocusHandle; 4] = std::array::from_fn(|_| cx.focus_handle());
+        let workspace = Self::area(main, &regions, window, cx);
         let floating = cx.new(|cx| Floating::new(floating, window, cx));
         // État du démon : la barre d'état le montre.
         let state = cx.observe(&link, |_, _, cx| cx.notify());
@@ -212,7 +217,7 @@ impl Shell {
             paths,
             link,
             focus_handle,
-            regions: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            regions,
             sidebar_open: true,
             workspace,
             floating,
@@ -230,12 +235,27 @@ impl Shell {
         }
     }
 
+    /// Zone d'onglets de `doc`, sa barre dans la région « Onglets ».
+    fn area(
+        doc: Entity<SpaceDoc>,
+        regions: &[FocusHandle; 4],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TabArea> {
+        let region = regions[Region::Tabs as usize].clone();
+        cx.new(|cx| {
+            let mut area = TabArea::for_doc(doc, window, cx);
+            area.region = Some(region);
+            area
+        })
+    }
+
     /// Abonnements à l'espace affiché `ws`. Dernier panneau fermé : le focus, qui y était, va à la
     /// liste de la barre de gauche ouverte qui montre des projets (spec J3 §6), sinon à la racine
     /// (où vivent les raccourcis) ; rien s'il est ailleurs (barre de gauche, barre d'état, dialogue,
     /// terminal flottant). Espace disparu chez le démon : retour à `main`.
     fn watch(
-        ws: &Entity<Workspace>,
+        ws: &Entity<TabArea>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> [Subscription; 2] {
@@ -353,7 +373,7 @@ impl Shell {
         let doc = self
             .link
             .update(cx, |link, cx| link.doc(&name, &dir, focus, cx));
-        self.workspace = cx.new(|cx| Workspace::for_doc(doc, window, cx));
+        self.workspace = Self::area(doc, &self.regions, window, cx);
         self._watch = Self::watch(&self.workspace, window, cx);
         // L'entité neuve est vide jusqu'à son chargement : ce n'est pas « dernier panneau fermé ».
         self.was_empty = true;
@@ -382,7 +402,7 @@ impl Shell {
         });
     }
 
-    pub(crate) fn floating_ws(&self, cx: &App) -> Entity<Workspace> {
+    pub(crate) fn floating_ws(&self, cx: &App) -> Entity<TabArea> {
         self.floating.read(cx).workspace.clone()
     }
 
@@ -456,9 +476,10 @@ impl Shell {
         &self.regions[region as usize]
     }
 
-    /// F6 / Maj-F6 : région suivante ou précédente, en sautant la barre de gauche masquée. Hors
-    /// de toute région (focus sur la racine), on part du bout. Terminal flottant montré : il tient
-    /// lieu de zone principale, qu'il couvre. Barre de gauche : sa liste, si elle montre des projets.
+    /// F6 / Maj-F6 : région suivante ou précédente, en sautant la barre de gauche et celle des
+    /// onglets masquées. Hors de toute région (focus sur la racine), on part du bout. Terminal
+    /// flottant montré : il tient lieu de zone principale, qu'il couvre (barre d'onglets comprise).
+    /// Barre de gauche : sa liste, si elle montre des projets ; onglets : l'onglet actif.
     fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let step = |r: Region| if forward { r.next() } else { r.prev() };
         let floating = self.floating.read(cx);
@@ -474,12 +495,24 @@ impl Shell {
             None if forward => Region::Sidebar,
             None => Region::StatusBar,
         };
-        if target == Region::Sidebar && !self.sidebar_open {
+        let tabs = !self.floating.read(cx).visible && self.workspace.read(cx).show_bar(cx);
+        while (target == Region::Sidebar && !self.sidebar_open) || (target == Region::Tabs && !tabs)
+        {
             target = step(target);
         }
         match (target, self.sidebar_list(cx)) {
             (Region::Main, _) => self.focus_main(window, cx),
             (Region::Sidebar, Some(list)) => window.focus(&list, cx),
+            (Region::Tabs, _) => {
+                // Le seul arrêt de tabulation de la liste d'onglets est l'onglet actif, juste
+                // après la région dans l'ordre : ←/→ partent de lui.
+                let region = self.region(Region::Tabs).clone();
+                window.focus(&region, cx);
+                window.focus_next(cx);
+                if !region.contains_focused(window, cx) {
+                    window.focus(&region, cx);
+                }
+            }
             _ => window.focus(self.region(target), cx),
         }
         cx.notify();
@@ -945,17 +978,38 @@ fn jump_actions(el: Div, cx: &mut Context<Shell>) -> Div {
 /// Actions des panneaux de terminal, vers `ws`. Posées sur la zone principale, sur la racine du
 /// terminal flottant, et sur celle de la coquille (vers l'espace visible) : le dispatch remonte depuis
 /// le focus, le premier espace rencontré est celui qui a le focus.
-pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<Workspace>) -> E {
+pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -> E {
     fn on<A: gpui::Action, E: InteractiveElement>(
         el: E,
-        ws: &Entity<Workspace>,
-        f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+        ws: &Entity<TabArea>,
+        f: impl Fn(&mut TabArea, &mut Window, &mut Context<TabArea>) + 'static,
     ) -> E {
         let ws = ws.clone();
         el.on_action(move |_: &A, window, cx| ws.update(cx, |ws, cx| f(ws, window, cx)))
     }
-    // « Nouveau terminal » : à droite, comme « Scinder à droite ».
-    let el = on::<NewTerminal, _>(el, ws, |ws, _, cx| ws.new_terminal(Axis::H, cx));
+    // Onglets : l'onglet focalisé dans la barre, sinon l'actif (`bar_target`).
+    fn on_tab<A: gpui::Action, E: InteractiveElement>(
+        el: E,
+        ws: &Entity<TabArea>,
+        f: impl Fn(&mut TabArea, String, &mut Window, &mut Context<TabArea>) + 'static,
+    ) -> E {
+        on::<A, E>(el, ws, move |ws, window, cx| {
+            if let Some(tab) = ws.bar_target(window, cx) {
+                f(ws, tab, window, cx);
+            }
+        })
+    }
+    let el = on::<NewTerminal, _>(el, ws, |ws, w, cx| ws.new_tab(w, cx));
+    let el = on_tab::<CloseTab, _>(el, ws, |ws, t, w, cx| ws.close_tab(t, w, cx));
+    let el = on_tab::<CloseOtherTabs, _>(el, ws, |ws, t, w, cx| ws.close_others(t, w, cx));
+    let el = on_tab::<CloseTabsToRight, _>(el, ws, |ws, t, w, cx| ws.close_to_right(t, w, cx));
+    let el = on_tab::<RenameTab, _>(el, ws, |ws, t, w, cx| ws.rename_tab(t, w, cx));
+    let el = on_tab::<ClearTabTitle, _>(el, ws, |ws, t, _, cx| ws.clear_tab_title(t, cx));
+    let el = on_tab::<TogglePinTab, _>(el, ws, |ws, t, _, cx| ws.toggle_pin(t, cx));
+    let el = on_tab::<ChooseTabColor, _>(el, ws, |ws, t, w, cx| ws.open_menu(t, true, w, cx));
+    let el = on_tab::<MoveTabLeft, _>(el, ws, |ws, t, w, cx| ws.move_tab(t, -1, w, cx));
+    let el = on_tab::<MoveTabRight, _>(el, ws, |ws, t, w, cx| ws.move_tab(t, 1, w, cx));
+    let el = on_tab::<OpenTabMenu, _>(el, ws, |ws, t, w, cx| ws.open_menu(t, false, w, cx));
     let el = on::<SplitRight, _>(el, ws, |ws, _, cx| ws.new_terminal(Axis::H, cx));
     let el = on::<SplitDown, _>(el, ws, |ws, _, cx| ws.new_terminal(Axis::V, cx));
     let el = on::<ClosePane, _>(el, ws, |ws, w, cx| ws.close_active(w, cx));
@@ -1146,7 +1200,11 @@ pub(crate) mod tests {
     }
 
     fn frame(cx: &mut VisualTestContext) {
-        cx.update(|window, _| window.refresh());
+        // Rappels « image suivante » compris : la liste d'onglets y règle son arrêt de tabulation.
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.refresh();
+        });
         cx.run_until_parked();
     }
 
@@ -1254,7 +1312,10 @@ pub(crate) mod tests {
         let (shell, cx) = setup(cx, "[]");
         cx.update(|window, cx| {
             let focus = shell.read(cx).focus_handle.clone();
-            for command in commands() {
+            for command in commands()
+                .into_iter()
+                .chain(crate::commands::tab_bar_commands())
+            {
                 assert!(
                     window.is_action_available_in(command.action.as_ref(), &focus, cx),
                     "{} sans gestionnaire",
@@ -1264,25 +1325,131 @@ pub(crate) mod tests {
         });
     }
 
+    /// Deux onglets, `t-b` actif, sans démon : la barre se montre (forme v2 imposée).
+    const TWO_TABS: &str = r#"{"v":2,"tabs":[
+        {"id":"t-a","tree":{"terminal":"a","active":true},"pinned":true},
+        {"id":"t-b","tree":{"split":"h","children":[{"terminal":"b","active":true},{"terminal":"c"}]}}
+    ],"active":"t-b"}"#;
+
+    fn with_tabs(area: &Entity<TabArea>, json: &str, cx: &mut VisualTestContext) {
+        let doc = area.read_with(cx, |a, _| a.doc.clone());
+        doc.update(cx, |doc, cx| {
+            doc.set_format(crate::space_doc::Format::V2);
+            doc.doc = nyris_runtime::tabs::parse_doc(json).unwrap();
+            cx.notify();
+        });
+        frame(cx);
+        // La liste d'onglets règle son arrêt de tabulation à une image, le prend à la suivante.
+        frame(cx);
+    }
+
+    /// F6 parcourt barre de gauche → onglets → zone → barre d'état ; la barre d'onglets cachée
+    /// (arbre nu, aucun onglet) est sautée.
     #[gpui::test]
     fn f6_moves_focus_between_regions(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
         assert_eq!(focused_region(&shell, cx), None);
-        for (keys, expected) in [
-            ("f6", Region::Sidebar),
-            ("f6", Region::Main),
-            ("f6", Region::StatusBar),
-            ("f6", Region::Sidebar),
-            ("f6", Region::Main),
-            ("shift-f6", Region::Sidebar),
-            ("shift-f6", Region::StatusBar),
-            ("secondary-alt-left", Region::Main),
-            ("secondary-alt-right", Region::StatusBar),
-        ] {
-            cx.simulate_keystrokes(keys);
-            frame(cx);
-            assert_eq!(focused_region(&shell, cx), Some(expected), "après {keys}");
-        }
+        let cycle = |cx: &mut VisualTestContext, steps: &[(&str, Region)]| {
+            for (keys, expected) in steps {
+                cx.simulate_keystrokes(keys);
+                frame(cx);
+                assert_eq!(focused_region(&shell, cx), Some(*expected), "après {keys}");
+            }
+        };
+        // Arbre nu : pas de barre d'onglets.
+        cycle(
+            cx,
+            &[
+                ("f6", Region::Sidebar),
+                ("f6", Region::Main),
+                ("f6", Region::StatusBar),
+                ("shift-f6", Region::Main),
+                ("shift-f6", Region::Sidebar),
+            ],
+        );
+        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        with_tabs(&area, TWO_TABS, cx);
+        cycle(
+            cx,
+            &[
+                ("f6", Region::Tabs),
+                ("f6", Region::Main),
+                ("f6", Region::StatusBar),
+                ("f6", Region::Sidebar),
+                ("f6", Region::Tabs),
+                ("shift-f6", Region::Sidebar),
+                ("shift-f6", Region::StatusBar),
+                ("secondary-alt-left", Region::Main),
+                ("secondary-alt-left", Region::Tabs),
+                ("secondary-alt-right", Region::Main),
+            ],
+        );
+        // Dans la barre, c'est l'onglet actif qui a le focus : ←/→ partent de lui.
+        cx.simulate_keystrokes("shift-f6");
+        frame(cx);
+        cx.update(|window, cx| {
+            let area = area.read(cx);
+            assert_eq!(area.bar_target(window, cx).as_deref(), Some("t-b"));
+        });
+    }
+
+    /// Barre d'onglets : jamais en arbre nu ni pour le terminal flottant, même à onglets.
+    #[gpui::test]
+    fn bar_hidden_for_floating_and_bare(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let (main, floating) =
+            shell.read_with(cx, |s, cx| (s.workspace.clone(), s.floating_ws(cx)));
+        let tree = nyris_runtime::layout::parse(r#"{"terminal":"a","active":true}"#)
+            .unwrap()
+            .unwrap();
+        let main_doc = main.read_with(cx, |a, _| a.doc.clone());
+        main_doc.update(cx, |doc, _| doc.set_tree(Some(tree)));
+        frame(cx);
+        assert!(!main.read_with(cx, |a, cx| a.show_bar(cx)), "arbre nu");
+        assert!(cx.debug_bounds("tab-new").is_none());
+        with_tabs(&main, TWO_TABS, cx);
+        assert!(main.read_with(cx, |a, cx| a.show_bar(cx)));
+        assert!(cx.debug_bounds("tab-new").is_some(), "barre montrée");
+        with_tabs(&floating, TWO_TABS, cx);
+        assert!(!floating.read_with(cx, |a, cx| a.show_bar(cx)), "flottant");
+        cx.update(|window, cx| {
+            assert_eq!(floating.read(cx).bar_target(window, cx), None);
+        });
+    }
+
+    /// Arbre AccessKit de la barre : une liste d'onglets, un onglet par onglet dont l'actif
+    /// sélectionné et nommé avec son état, et la zone, panneau de l'onglet nommé par son titre.
+    #[gpui::test]
+    fn bar_roles(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        with_tabs(&area, TWO_TABS, cx);
+        cx.simulate_accessibility_activation();
+        frame(cx);
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let nodes: Vec<&serde_json::Value> = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|n| &n["aria"])
+            .collect();
+        let role = |r: &str| nodes.iter().filter(|n| n["role"] == r).collect::<Vec<_>>();
+        assert_eq!(role("TabList").len(), 1);
+        let tabs = role("Tab");
+        assert_eq!(tabs.len(), 2, "{tabs:?}");
+        let selected: Vec<_> = tabs.iter().filter(|t| t["selected"] == true).collect();
+        assert_eq!(selected.len(), 1, "{tabs:?}");
+        assert_eq!(selected[0]["label"], "Terminal, 2 panneaux");
+        assert!(
+            tabs.iter().any(|t| t["label"] == "Terminal, épinglé"),
+            "{tabs:?}"
+        );
+        let panels = role("TabPanel");
+        assert_eq!(panels.len(), 1);
+        assert_eq!(panels[0]["label"], "Terminal");
     }
 
     /// Zone principale avec des panneaux : F6 donne le focus au panneau actif, pas à la région ;
@@ -1408,7 +1575,7 @@ pub(crate) mod tests {
         shell: &Entity<Shell>,
         lines: &[&str],
         cx: &mut VisualTestContext,
-    ) -> (Entity<TerminalView>, crate::workspace::TestLinkEnds) {
+    ) -> (Entity<TerminalView>, crate::tab_area::TestLinkEnds) {
         let tree = nyris_runtime::layout::parse(r#"{"terminal":"a","active":true}"#)
             .unwrap()
             .unwrap();
@@ -1451,11 +1618,11 @@ pub(crate) mod tests {
         (view, ends.remove("a").unwrap())
     }
 
-    fn sent(ends: &mut crate::workspace::TestLinkEnds) -> Vec<Outbound> {
+    fn sent(ends: &mut crate::tab_area::TestLinkEnds) -> Vec<Outbound> {
         std::iter::from_fn(|| ends.0.try_recv().ok()).collect()
     }
 
-    fn inputs(ends: &mut crate::workspace::TestLinkEnds) -> Vec<Vec<u8>> {
+    fn inputs(ends: &mut crate::tab_area::TestLinkEnds) -> Vec<Vec<u8>> {
         sent(ends)
             .into_iter()
             .filter_map(|m| match m {
@@ -1797,8 +1964,8 @@ pub(crate) mod tests {
         json: &str,
         cx: &mut VisualTestContext,
     ) -> (
-        Entity<Workspace>,
-        std::collections::HashMap<String, crate::workspace::TestLinkEnds>,
+        Entity<TabArea>,
+        std::collections::HashMap<String, crate::tab_area::TestLinkEnds>,
     ) {
         let tree = nyris_runtime::layout::parse(json).unwrap().unwrap();
         let floating = shell.read_with(cx, |s, _| s.floating.clone());
@@ -1815,13 +1982,13 @@ pub(crate) mod tests {
         (ws, ends)
     }
 
-    fn active_id(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    fn active_id(ws: &Entity<TabArea>, cx: &mut VisualTestContext) -> String {
         ws.read_with(cx, |ws, cx| {
             ws.active_view(cx).unwrap().read(cx).terminal_id.clone()
         })
     }
 
-    fn pane_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<TerminalView> {
+    fn pane_view(ws: &Entity<TabArea>, cx: &mut VisualTestContext) -> Entity<TerminalView> {
         ws.read_with(cx, |ws, cx| ws.active_view(cx).unwrap())
     }
 

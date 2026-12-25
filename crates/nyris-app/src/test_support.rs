@@ -31,7 +31,7 @@ mod test_git;
 
 // La fenêtre réelle sur ce démon, et git isolé, pour les tests des autres modules.
 #[cfg(unix)]
-pub(crate) use crate::workspace::harness::{Harness, block, frame, init, open_shell, wait};
+pub(crate) use crate::tab_area::harness::{Harness, block, frame, init, open_shell, wait};
 #[cfg(unix)]
 pub(crate) use test_git::sh_git;
 

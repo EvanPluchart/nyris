@@ -14,10 +14,11 @@ mod settings_window;
 mod shell;
 mod sidebar;
 mod space_doc;
+mod tab_area;
+mod tab_bar;
 mod terminal;
 #[cfg(test)]
 mod test_support;
-mod workspace;
 
 use std::process::ExitCode;
 
