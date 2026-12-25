@@ -8190,8 +8190,8 @@ mod drag_tests {
         );
     }
 
-    /// Chaque glisser a son chemin au clavier, sans souris, une écriture chacun, les documents des
-    /// tests de glisser : redimensionner (→ sur le séparateur), panneau → onglet
+    /// Chaque glisser a son chemin au clavier, sans souris, avec les écritures et les documents des
+    /// tests de glisser (une écriture par geste, deux pour le chemin en deux gestes) : redimensionner (→ sur le séparateur), panneau → onglet
     /// (`MovePaneToNewTab`), fusion (`MoveTabToSplit`, niveaux du menu au clavier), panneau sur un
     /// panneau d'un autre onglet (les deux à la suite, deux écritures), réordonner (Alt-← dans la
     /// barre).

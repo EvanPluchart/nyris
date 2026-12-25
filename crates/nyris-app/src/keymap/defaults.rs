@@ -1385,7 +1385,7 @@ mod tests {
     /// ⌘[ / ⌘] : panneau précédent, suivant dans un terminal ou une vue seulement (macOS) ; jamais
     /// là où le kit les lie (un champ, par exemple).
     #[gpui::test]
-    fn pane_brackets_only_in_terminal(cx: &mut gpui::TestAppContext) {
+    fn pane_brackets_in_terminal_and_view_on_mac(cx: &mut gpui::TestAppContext) {
         for os in ALL {
             let mut found: Vec<(&str, &str, Option<&str>)> = default_bindings(os)
                 .iter()
