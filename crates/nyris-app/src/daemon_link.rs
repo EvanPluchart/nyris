@@ -201,6 +201,12 @@ impl Link {
         self.conn = Some(conn);
     }
 
+    /// Hors ligne sans rien fermer (tests).
+    #[cfg(test)]
+    pub(crate) fn drop_connection(&mut self) {
+        self.conn = None;
+    }
+
     /// Document `name` à montrer (créé dans `dir`, puis gardé ; réaffiché s'il était caché) ;
     /// connecté : relu (connecté d'abord s'il ne l'est pas encore), `focus` à son panneau actif une
     /// fois chargé.

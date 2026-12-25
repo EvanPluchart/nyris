@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
@@ -18,7 +19,7 @@ use gpui::{
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{ActiveTheme as _, v_flex};
 use nyris_protocol::v1;
 use nyris_protocol::v1::event::Kind;
 use nyris_runtime::client::Connection;
@@ -48,8 +49,16 @@ pub struct TabArea {
     pub(crate) doc: Entity<SpaceDoc>,
     /// Son nom (`layout::MAIN`, `layout::FLOATING`, `ws:<id>`), fixe.
     layout: SharedString,
-    /// Vues des terminaux de l'onglet montré.
+    /// Vues des terminaux de l'onglet montré et des onglets cachés encore chauds (spec J4 §5.5 :
+    /// leur flux suit, rien n'est peint).
     pub(crate) views: HashMap<String, Entity<TerminalView>>,
+    /// Onglets cachés qui gardent des vues, et depuis quand (horloge de gpui) : la coquille les
+    /// stationne selon `parking`.
+    pub(crate) hidden: HashMap<String, Instant>,
+    /// Onglet montré à la dernière synchronisation ; `None` si l'espace est quitté.
+    shown_tab: Option<String>,
+    /// Espace quitté (`leave`) : tous ses onglets sont cachés ; son document reste suivi.
+    pub(crate) away: bool,
     /// Un état par scission, par onglet et chemin de nœud ; vidé à chaque changement de structure
     /// (un chemin ne désigne plus le même nœud).
     splits: HashMap<(String, Vec<usize>), Entity<ResizableState>>,
@@ -67,7 +76,7 @@ pub struct TabArea {
     /// ignoré.
     probing: HashSet<String>,
     /// Caché (terminal flottant) : aucune vue ; le document reste.
-    parked: bool,
+    pub(crate) parked: bool,
     /// Connexion à laquelle les vues sont liées : une autre (ou aucune) les détache.
     linked: Option<Arc<Connection>>,
     /// Dernier chargement du document accordé aux vues.
@@ -115,6 +124,9 @@ impl TabArea {
             doc,
             layout,
             views: HashMap::new(),
+            hidden: HashMap::new(),
+            shown_tab: None,
+            away: false,
             splits: HashMap::new(),
             bar: BarState::new(),
             region: None,
@@ -136,6 +148,8 @@ impl TabArea {
     pub fn park(&mut self, cx: &mut Context<Self>) {
         self.parked = true;
         self.views.clear();
+        self.hidden.clear();
+        self.shown_tab = None;
         self.subscriptions.clear();
         self.splits.clear();
         self.waiting.clear();
@@ -149,6 +163,42 @@ impl TabArea {
     pub fn unpark(&mut self, cx: &mut Context<Self>) -> gpui::Task<()> {
         self.parked = false;
         self.doc.update(cx, |doc, cx| doc.unpark(cx))
+    }
+
+    /// Espace quitté : tous ses onglets deviennent cachés et suivent la règle de stationnement ;
+    /// son document reste suivi (sortie, sonnerie, disposition d'ailleurs, reconnexion).
+    pub(crate) fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.away = true;
+        self.sync(window, cx);
+    }
+
+    /// Espace repris : l'onglet montré reprend ses vues chaudes, ou en crée (`TerminalAttach` rend
+    /// l'instantané).
+    pub(crate) fn come_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.away = false;
+        self.sync(window, cx);
+    }
+
+    /// Onglets `tabs` stationnés : leurs vues lâchées (flux détachés) ; leurs terminaux tournent
+    /// dans le démon.
+    pub(crate) fn park_tabs(&mut self, tabs: &[String], cx: &mut Context<Self>) {
+        let doc = self.doc.read(cx).doc.as_ref();
+        let gone: Vec<String> = self
+            .views
+            .keys()
+            .filter(|id| {
+                doc.and_then(|d| d.tab_of(id))
+                    .is_some_and(|t| tabs.iter().any(|p| p == t))
+            })
+            .cloned()
+            .collect();
+        for id in &gone {
+            self.views.remove(id);
+            self.subscriptions.remove(id);
+            self.waiting.remove(id);
+        }
+        self.hidden.retain(|t, _| !tabs.contains(t));
+        cx.notify();
     }
 
     pub fn connection(&self, cx: &App) -> Option<Arc<Connection>> {
@@ -833,7 +883,13 @@ impl TabArea {
             return;
         };
         let multi = tree.panes().len() >= 2;
-        for (id, view) in &self.views {
+        // Panneaux montrés seulement : une vue chaude d'un onglet caché garde son en-tête.
+        let shown = tree.panes();
+        for (id, view) in self
+            .views
+            .iter()
+            .filter(|(id, _)| shown.contains(&id.as_str()))
+        {
             let title = tree.pane_title(id);
             view.update(cx, |v, cx| {
                 if v.pane_title != title || v.multi_pane != multi {
@@ -999,31 +1055,59 @@ impl TabArea {
             }
             self.linked = conn.clone();
         }
-        let ids: Vec<String> = self
-            .tree(cx)
-            .map(|t| t.panes().into_iter().map(str::to_owned).collect())
-            .unwrap_or_default();
+        // Panneaux montrés : ceux de l'onglet montré, aucun si l'espace est quitté.
+        let ids: Vec<String> = match self.away {
+            true => Vec::new(),
+            false => self
+                .tree(cx)
+                .map(|t| t.panes().into_iter().map(str::to_owned).collect())
+                .unwrap_or_default(),
+        };
+        // L'onglet qui cesse d'être montré devient caché, ses vues gardées (§5.5).
+        let shown_tab = match self.away {
+            true => None,
+            false => self.doc.read(cx).shown().map(|t| t.id.clone()),
+        };
+        if shown_tab != self.shown_tab
+            && let Some(old) = std::mem::replace(&mut self.shown_tab, shown_tab)
+        {
+            self.hidden.insert(old, cx.background_executor().now());
+        }
+        if let Some(tab) = &self.shown_tab {
+            self.hidden.remove(tab);
+        }
+        let tabs: HashMap<String, String> = {
+            let doc = self.doc.read(cx).doc.as_ref();
+            self.views
+                .keys()
+                .filter_map(|id| Some((id.clone(), doc?.tab_of(id)?.to_owned())))
+                .collect()
+        };
         let mut refocus = false;
+        let hidden = &self.hidden;
         self.views.retain(|id, view| {
-            let keep = ids.contains(id);
-            if !keep {
+            let shown = ids.contains(id);
+            if !shown {
                 refocus |= view.read(cx).focus_handle().is_focused(window);
             }
-            keep
+            shown || tabs.get(id).is_some_and(|t| hidden.contains_key(t))
         });
-        self.subscriptions.retain(|id, _| ids.contains(id));
+        let views = &self.views;
+        self.subscriptions.retain(|id, _| views.contains_key(id));
+        let kept: HashSet<&String> = views.keys().filter_map(|id| tabs.get(id)).collect();
+        self.hidden.retain(|t, _| kept.contains(t));
         if let Some(conn) = &conn {
             for id in &ids {
-                match self.views.get(id) {
-                    None => {
-                        let link = spawn_link(conn.clone(), id.clone(), cx);
-                        self.add_view(id.clone(), link, window, cx);
-                    }
-                    Some(view) if !view.read(cx).is_linked() => {
-                        let link = spawn_link(conn.clone(), id.clone(), cx);
-                        view.update(cx, |v, cx| v.relink(Some(link), cx));
-                    }
-                    Some(_) => {}
+                if !self.views.contains_key(id) {
+                    let link = spawn_link(conn.clone(), id.clone(), cx);
+                    self.add_view(id.clone(), link, window, cx);
+                }
+            }
+            // Montrées ou chaudes : toutes rattachées à la connexion neuve.
+            for (id, view) in &self.views {
+                if !view.read(cx).is_linked() {
+                    let link = spawn_link(conn.clone(), id.clone(), cx);
+                    view.update(cx, |v, cx| v.relink(Some(link), cx));
                 }
             }
         }
@@ -1046,7 +1130,8 @@ impl TabArea {
         if reload {
             self.reloaded(cx);
         }
-        if refocus || follow {
+        // Espace quitté : le focus n'y revient jamais (la coquille le tient).
+        if !self.away && (refocus || follow) {
             self.focus_active(window, cx);
         }
         cx.notify();
@@ -1281,7 +1366,7 @@ impl Render for TabArea {
                 tree,
                 Vec::new(),
                 tab,
-                &self.views,
+                (&self.views, offline),
                 &mut self.splits,
                 &weak,
                 cx,
@@ -1301,23 +1386,41 @@ impl Render for TabArea {
     }
 }
 
+/// `views` : les vues, et hors ligne : un panneau sans vue (onglet stationné, repris hors ligne) le
+/// dit au lieu de rester vide ; il revient à la reconnexion.
 fn render_node(
     node: &Node,
     path: Vec<usize>,
     tab: &str,
-    panes: &HashMap<String, Entity<TerminalView>>,
+    views: (&HashMap<String, Entity<TerminalView>>, bool),
     splits: &mut HashMap<(String, Vec<usize>), Entity<ResizableState>>,
     weak: &WeakEntity<TabArea>,
     cx: &mut Context<TabArea>,
 ) -> AnyElement {
+    let (panes, offline) = views;
     match node {
         Node::Pane {
             terminal, active, ..
-        } => div()
-            .size_full()
-            .when(!active, |d| d.opacity(INACTIVE_OPACITY))
-            .children(panes.get(terminal).cloned())
-            .into_any_element(),
+        } => {
+            let view = panes.get(terminal).cloned();
+            let missing = (view.is_none() && offline).then(|| {
+                div()
+                    .debug_selector(|| "pane-offline".into())
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Hors ligne : ce terminal reviendra à la reconnexion")
+            });
+            div()
+                .size_full()
+                .when(!active, |d| d.opacity(INACTIVE_OPACITY))
+                .children(view)
+                .children(missing)
+                .into_any_element()
+        }
         Node::Split { axis, children, .. } => {
             let state = splits
                 .entry((tab.to_owned(), path.clone()))
@@ -1347,8 +1450,15 @@ fn render_node(
             for (i, child) in children.iter().enumerate() {
                 let mut child_path = path.clone();
                 child_path.push(i);
-                let mut panel = resizable_panel()
-                    .child(render_node(child, child_path, tab, panes, splits, weak, cx));
+                let mut panel = resizable_panel().child(render_node(
+                    child,
+                    child_path,
+                    tab,
+                    (panes, offline),
+                    splits,
+                    weak,
+                    cx,
+                ));
                 if let Some(sizes) = sizes {
                     panel = panel.size(px(sizes[i]));
                 }
@@ -3082,6 +3192,58 @@ mod tests {
         assert_eq!(PROBES.with(|n| n.get()), 1, "sondé");
         wait(&mut h, "terminal oublié", |h| !h.known(&a));
     }
+
+    /// Onglets A (actif) et B (un panneau, caché puis stationné après 31 s, sans onglet chaud gardé) :
+    /// `exit 0` dans B, sans vue, retire l'onglet du document ; A reste actif, `mru` oublie B, le
+    /// démon oublie son terminal (spec J4 §5.5 : le `SpaceDoc` traite la sortie).
+    #[gpui::test]
+    fn exit_zero_in_parked_tab_removes_it(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        shell.update(h.cx, |s, _| s.park_policy.warm = 0);
+        wait(&mut h, "un panneau", |h| h.panes().len() == 1);
+        h.ws().update_in(h.cx, |ws, w, cx| ws.new_tab(w, cx));
+        let doc = h.doc();
+        let tabs = move |h: &mut Harness| {
+            doc.read_with(h.cx, |d, _| {
+                let d = d.doc.as_ref().unwrap();
+                let ids = d.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+                (ids, d.active.clone(), d.mru.clone())
+            })
+        };
+        wait(&mut h, "B montré", |h| {
+            let (ids, active, _) = tabs(h);
+            ids.len() == 2 && active.as_ref() == Some(&ids[1]) && h.panes().len() == 1
+        });
+        let (ids, ..) = tabs(&mut h);
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        let pane = h.pane_of(&b);
+        h.ready(&pane);
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.activate(a.clone(), w, cx));
+        frame(h.cx);
+        let ws = h.ws();
+        assert!(
+            ws.read_with(h.cx, |ws, _| ws.views.contains_key(&pane)),
+            "B chaud"
+        );
+        h.cx.executor().advance_clock(Duration::from_secs(31));
+        frame(h.cx);
+        assert!(
+            !ws.read_with(h.cx, |ws, _| ws.views.contains_key(&pane)),
+            "B stationné"
+        );
+        h.send(&pane, b"exit 0\r");
+        wait(&mut h, "B retiré, son terminal oublié", |h| {
+            let (ids, active, mru) = tabs(h);
+            ids == [a.clone()]
+                && active.as_ref() == Some(&a)
+                && !mru.contains(&b)
+                && !h.known(&pane)
+        });
+    }
 }
 
 /// Un espace par projet (`ws:<id>`), le dernier rouvert, et le retour à `main` : vraie coquille, vrai
@@ -3090,6 +3252,7 @@ mod tests {
 mod space_tests {
     use std::collections::HashSet;
     use std::path::Path;
+    use std::time::Duration;
 
     use gpui::TestAppContext;
 
@@ -3097,6 +3260,7 @@ mod space_tests {
     use super::*;
     use crate::shell::Shell;
     use crate::test_support::git_repo;
+    use nyris_runtime::tabs;
 
     /// Le dépôt `repo` ajouté par la connexion du test : son projet, son espace `main` et le dossier
     /// de celui-ci.
@@ -3205,8 +3369,9 @@ mod space_tests {
         assert_eq!(ids(&mut h), known, "aucun terminal créé");
     }
 
-    /// `W` quitté (document stationné, aucune vue) : la sonnerie de son onglet caché le marque non
-    /// lu (écrit), et son titre OSC nomme l'onglet ; rien n'attend une vue.
+    /// `W` quitté, ses vues stationnées (au-delà des 5 min d'un onglet chaud) : la sonnerie de son
+    /// onglet caché le marque non lu (écrit), et son titre OSC nomme l'onglet ; rien n'attend une
+    /// vue.
     #[gpui::test]
     fn left_space_tab_state_needs_no_view(cx: &mut TestAppContext) {
         let Some((daemon, conn)) = init(cx) else {
@@ -3239,10 +3404,11 @@ mod space_tests {
         let ws = h.ws();
         activate(&mut h, "");
         wait(&mut h, "panneau de main", |h| h.panes() == [a.clone()]);
-        assert!(
-            ws.read_with(h.cx, |ws, _| ws.views.is_empty()),
-            "aucune vue"
-        );
+        h.cx.executor()
+            .advance_clock(Duration::from_secs(5 * 60 + 1));
+        wait(&mut h, "vues de W stationnées", |h| {
+            ws.read_with(h.cx, |ws, _| ws.views.is_empty())
+        });
         h.send(&pane, b"printf '\\033]0;build\\007\\007'\n");
         let layout = layout::workspace_layout(&w);
         wait(&mut h, "non lu écrit, titre suivi", |h| {
@@ -3253,6 +3419,76 @@ mod space_tests {
             unread
                 && title == "build"
                 && h.stored_doc(&layout).unwrap().tab(&second).unwrap().unread
+        });
+        assert!(
+            ws.read_with(h.cx, |ws, _| ws.views.is_empty()),
+            "toujours aucune vue"
+        );
+    }
+
+    /// `W` quitté : une écriture d'ailleurs sur `ws:W`, la sonnerie d'un onglet caché, une autre
+    /// écriture d'ailleurs ; `W` repris, le non-lu est toujours écrit. Le document d'un espace
+    /// quitté suit les écritures d'ailleurs : la sienne n'est pas refusée puis perdue.
+    #[gpui::test]
+    fn left_space_unread_survives_foreign_write(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let (mut h, _) = open_shell(cx, daemon, conn);
+        let a = main_pane(&mut h);
+        let (_, w, _) = add_project(&mut h, &repo);
+        activate(&mut h, &w);
+        wait(&mut h, "un panneau dans W", |h| h.panes().len() == 1);
+        h.ws().update_in(h.cx, |ws, w, cx| ws.new_tab(w, cx));
+        let doc = h.doc();
+        wait(&mut h, "deux onglets dans W", |h| {
+            doc.read_with(h.cx, |d, _| {
+                d.doc.as_ref().is_some_and(|d| d.tabs.len() == 2)
+            })
+        });
+        let (first, second) = doc.read_with(h.cx, |d, _| {
+            let d = d.doc.as_ref().unwrap();
+            (d.tabs[0].id.clone(), d.tabs[1].id.clone())
+        });
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.activate(first.clone(), w, cx));
+        h.cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
+        wait(&mut h, "ws:W écrite", |h| h.settled());
+        let pane = h.pane_of(&second);
+        activate(&mut h, "");
+        wait(&mut h, "panneau de main", |h| h.panes() == [a.clone()]);
+        let layout = layout::workspace_layout(&w);
+        // Un autre client renomme le premier onglet, sur la version qu'il lit.
+        let foreign = |h: &mut Harness, title: &'static str| {
+            let (conn, layout, first) = (h.conn.clone(), layout.clone(), first.clone());
+            h.block(async move {
+                let seen = conn.layout_get_in(&layout).await.unwrap();
+                let mut doc = tabs::parse_doc(&seen.tree_json).unwrap().unwrap();
+                doc.tab_mut(&first).unwrap().title = Some(title.into());
+                let json = tabs::to_json_doc(&doc);
+                conn.layout_set_in(&layout, &json, Some(seen.version))
+                    .await
+                    .unwrap();
+            });
+        };
+        foreign(&mut h, "un");
+        h.send(&pane, b"printf '\\007'\n");
+        wait(&mut h, "non lu écrit", |h| {
+            h.stored_doc(&layout).unwrap().tab(&second).unwrap().unread
+        });
+        foreign(&mut h, "deux");
+        activate(&mut h, &w);
+        wait(&mut h, "W repris, non lu gardé", |h| {
+            let stored = h.stored_doc(&layout).unwrap();
+            let shown = doc.read_with(h.cx, |d, _| {
+                d.doc.as_ref().unwrap().tab(&second).unwrap().unread
+            });
+            shown
+                && stored.tab(&second).unwrap().unread
+                && stored.tab(&first).unwrap().title.as_deref() == Some("deux")
         });
     }
 
@@ -5079,9 +5315,13 @@ mod bar_tests {
         h.ws().read_with(h.cx, |ws, cx| ws.tab_title(tab, cx))
     }
 
-    /// Le terminal de l'onglet caché `tab` reçoit le titre OSC `title` (sans vue : par le démon).
+    /// Le terminal de l'onglet caché `tab`, stationné (au-delà des 5 min d'un onglet chaud), reçoit
+    /// le titre OSC `title` (sans vue : par le démon).
     fn osc_title(h: &mut Harness, tab: &str, title: &str) {
         let pane = h.pane_of(tab);
+        h.cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5 * 60 + 1));
+        frame(h.cx);
         assert!(
             h.ws()
                 .read_with(h.cx, |ws, _| !ws.views.contains_key(&pane)),
@@ -5244,5 +5484,319 @@ mod bar_tests {
             let doc = h.stored_doc(layout::MAIN).unwrap();
             doc.tab(&tab).and_then(|t| t.title.clone()).as_deref() == Some("api")
         });
+    }
+}
+
+/// Stationnement des onglets cachés (spec J4 §5.5) sur un faux démon qui note les flux ouverts et
+/// lâchés ; horloge du test.
+#[cfg(test)]
+mod parking_tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use gpui::{TestAppContext, VisualTestContext};
+    use nyris_protocol::v1::request::Method;
+    use nyris_protocol::v1::response;
+    use nyris_runtime::Paths;
+
+    use super::*;
+    use crate::parking::Policy;
+    use crate::shell::Shell;
+    use crate::space_doc::Format;
+
+    /// Flux demandés (`attach <terminal>`) et lâchés (`detach`), dans l'ordre.
+    type Asked = Arc<Mutex<Vec<String>>>;
+
+    struct Park<'a> {
+        shell: Entity<Shell>,
+        conn: Arc<Connection>,
+        asked: Asked,
+        cx: &'a mut VisualTestContext,
+        _dir: tempfile::TempDir,
+    }
+
+    /// La coquille sur un faux démon qui répond aux attaches ; `policy` imposée.
+    fn setup(cx: &mut TestAppContext, policy: Policy) -> Park<'_> {
+        cx.update(crate::gpui_tokio::init);
+        let asked = Asked::default();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let noted = asked.clone();
+        let conn =
+            cx.update(|cx| Tokio::handle(cx))
+                .block_on(crate::test_support::fake_daemon_answering(
+                    paths,
+                    &["mux.v1"],
+                    move |method| match method {
+                        Some(Method::TerminalAttach(a)) => {
+                            noted
+                                .lock()
+                                .unwrap()
+                                .push(format!("attach {}", a.terminal_id));
+                            response::Result::TerminalAttached(v1::TerminalAttached {
+                                stream_id: a.stream_id,
+                            })
+                        }
+                        Some(Method::TerminalDetach(_)) => {
+                            noted.lock().unwrap().push("detach".into());
+                            response::Result::Ok(v1::Empty {})
+                        }
+                        _ => response::Result::Ok(v1::Empty {}),
+                    },
+                ));
+        let (shell, cx) = crate::shell::tests::setup(cx, "[]");
+        shell.update(cx, |s, _| s.park_policy = policy);
+        Park {
+            shell,
+            conn: Arc::new(conn),
+            asked,
+            cx,
+            _dir: dir,
+        }
+    }
+
+    impl Park<'_> {
+        fn area(&mut self) -> Entity<TabArea> {
+            self.shell.read_with(self.cx, |s, _| s.workspace.clone())
+        }
+
+        /// Onglets `tabs` (un panneau chacun, `t-<id>` sur le terminal `<id>`), le premier actif,
+        /// chargés et liés au faux démon.
+        fn tabs(&mut self, tabs: &[&str]) {
+            let list: Vec<String> = tabs
+                .iter()
+                .map(|id| {
+                    format!(r#"{{"id":"t-{id}","tree":{{"terminal":"{id}","active":true}}}}"#)
+                })
+                .collect();
+            let json = format!(
+                r#"{{"v":2,"tabs":[{}],"active":"t-{}"}}"#,
+                list.join(","),
+                tabs[0]
+            );
+            let (area, conn) = (self.area(), self.conn.clone());
+            area.update(self.cx, |a, cx| {
+                a.set_connection(conn, cx);
+                a.doc.update(cx, |doc, cx| {
+                    doc.set_format(Format::V2);
+                    doc.launched = true;
+                    doc.doc = nyris_runtime::tabs::parse_doc(&json).unwrap();
+                    cx.notify();
+                });
+            });
+            self.frame();
+        }
+
+        fn frame(&mut self) {
+            self.cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.refresh();
+            });
+            self.cx.run_until_parked();
+        }
+
+        fn activate(&mut self, tab: &str) {
+            let (area, tab) = (self.area(), format!("t-{tab}"));
+            area.update_in(self.cx, |a, window, cx| a.activate(tab, window, cx));
+            self.frame();
+        }
+
+        fn advance(&mut self, secs: u64) {
+            self.cx.executor().advance_clock(Duration::from_secs(secs));
+            self.frame();
+        }
+
+        fn views(&mut self, area: &Entity<TabArea>) -> Vec<String> {
+            let mut ids: Vec<String> =
+                area.read_with(self.cx, |a, _| a.views.keys().cloned().collect());
+            ids.sort();
+            ids
+        }
+
+        fn view(&mut self, area: &Entity<TabArea>, id: &str) -> Entity<TerminalView> {
+            area.read_with(self.cx, |a, _| a.views[id].clone())
+        }
+
+        fn count(&self, what: &str) -> usize {
+            self.asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|a| *a == what)
+                .count()
+        }
+
+        /// Attend que le faux démon ait reçu `n` fois `what` (E/S réelles, 10 s au plus).
+        fn wait_asked(&mut self, what: &str, n: usize) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while self.count(what) < n {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "jamais {n} × {what} : {:?}",
+                    self.asked.lock().unwrap()
+                );
+                self.cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.frame();
+        }
+
+        fn focused(&mut self, area: &Entity<TabArea>, id: &str) -> bool {
+            let view = self.view(area, id);
+            self.cx
+                .update(|window, cx| view.read(cx).focus_handle().is_focused(window))
+        }
+
+        /// L'instantané connaît l'espace `w1`.
+        fn with_space(&mut self) {
+            let projects = self.shell.read_with(self.cx, |s, _| s.projects.clone());
+            let snapshot = v1::ProjectSnapshot {
+                workspaces: vec![v1::Workspace {
+                    id: "w1".into(),
+                    path: self._dir.path().to_str().unwrap().into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            projects.update(self.cx, |m, cx| m.set_snapshot(snapshot, cx));
+        }
+
+        /// L'espace `id` montré (`""` : `main`), focus au panneau.
+        fn go(&mut self, id: &str) {
+            let shell = self.shell.clone();
+            shell.update_in(self.cx, |s, window, cx| {
+                s.activate_workspace(id, true, window, cx)
+            });
+            self.frame();
+        }
+    }
+
+    /// Onglet caché (sans onglet chaud gardé) : ses vues restent à 29 s, sont lâchées (flux
+    /// détaché) après 31 s ; on y revient : flux rattaché (instantané), focus à son panneau.
+    #[gpui::test]
+    fn hidden_tab_parks_after_30s(cx: &mut TestAppContext) {
+        let policy = Policy {
+            warm: 0,
+            ..Policy::default()
+        };
+        let mut p = setup(cx, policy);
+        p.tabs(&["a", "b"]);
+        p.wait_asked("attach a", 1);
+        p.activate("b");
+        p.wait_asked("attach b", 1);
+        let area = p.area();
+        assert_eq!(p.views(&area), ["a", "b"], "a caché, gardé");
+        p.advance(29);
+        assert_eq!(p.views(&area), ["a", "b"], "à 29 s, gardé");
+        assert_eq!(p.count("detach"), 0);
+        p.advance(2);
+        assert_eq!(p.views(&area), ["b"], "à 31 s, stationné");
+        p.wait_asked("detach", 1);
+        p.activate("a");
+        p.wait_asked("attach a", 2);
+        assert!(p.focused(&area, "a"), "focus au panneau");
+    }
+
+    /// Cinq onglets cachés : le premier caché, au-delà des quatre plus récents, stationne à 30 s ;
+    /// les quatre autres restent chauds.
+    #[gpui::test]
+    fn fifth_hidden_tab_parks_first(cx: &mut TestAppContext) {
+        let mut p = setup(cx, Policy::default());
+        p.tabs(&["a", "b", "c", "d", "e", "f"]);
+        for tab in ["b", "c", "d", "e", "f"] {
+            p.activate(tab);
+            p.advance(1);
+        }
+        let area = p.area();
+        p.wait_asked("attach f", 1);
+        assert_eq!(p.views(&area), ["a", "b", "c", "d", "e", "f"]);
+        // `a` caché à 0, les autres à 1…4 ; on est à 5.
+        p.advance(24);
+        assert_eq!(p.views(&area).len(), 6, "à 29 s, rien");
+        p.advance(2);
+        assert_eq!(
+            p.views(&area),
+            ["b", "c", "d", "e", "f"],
+            "a stationné seul"
+        );
+        p.wait_asked("detach", 1);
+        assert_eq!(p.count("detach"), 1);
+    }
+
+    /// Espace quitté puis repris dans les 30 s : mêmes vues, aucun flux rattaché. Quitté plus
+    /// longtemps (au-delà des 5 min d'un onglet chaud), ses vues sont lâchées comme celles d'un
+    /// onglet caché, et le retour les rattache.
+    #[gpui::test]
+    fn left_space_follows_rule(cx: &mut TestAppContext) {
+        let mut p = setup(cx, Policy::default());
+        p.with_space();
+        p.tabs(&["a"]);
+        p.wait_asked("attach a", 1);
+        let main = p.area();
+        // Son identifiant seul : l'entité gardée ici garderait la vue (et son flux) en vie.
+        let view = p.view(&main, "a").entity_id();
+        p.go("w1");
+        assert_ne!(p.area(), main, "W montré");
+        p.advance(20);
+        p.go("");
+        assert_eq!(p.area(), main, "la même zone");
+        assert_eq!(p.view(&main, "a").entity_id(), view, "la même vue");
+        assert_eq!(p.count("attach a"), 1, "aucun flux rattaché");
+        assert!(p.focused(&main, "a"), "focus au panneau");
+        p.go("w1");
+        p.advance(5 * 60 + 1);
+        assert!(p.views(&main).is_empty(), "stationné après 5 min");
+        p.wait_asked("detach", 1);
+        p.go("");
+        p.wait_asked("attach a", 2);
+        assert!(p.focused(&main, "a"), "focus au panneau");
+    }
+
+    /// Jamais de panneau vide : un espace repris hors ligne, ses vues stationnées, dit « Hors
+    /// ligne » dans ses panneaux ; une zone dont le premier chargement n'est pas fait ne se montre
+    /// pas (ni vieille disposition, ni panneaux vides).
+    #[gpui::test]
+    fn reshown_space_never_shows_blank_panes(cx: &mut TestAppContext) {
+        let mut p = setup(cx, Policy::default());
+        p.with_space();
+        p.tabs(&["a"]);
+        let main = p.area();
+        p.go("w1");
+        p.advance(5 * 60 + 1);
+        assert!(p.views(&main).is_empty(), "stationné");
+        let doc = main.read_with(p.cx, |a, _| a.doc.clone());
+        doc.update(p.cx, |d, cx| d.disconnected(cx));
+        p.cx.update(|_, cx| {
+            let link = crate::daemon_link::Link::global(cx).unwrap();
+            link.update(cx, |l, _| l.drop_connection());
+        });
+        p.go("");
+        assert!(
+            p.cx.debug_bounds("pane-offline").is_some(),
+            "« Hors ligne »"
+        );
+        let conn = p.conn.clone();
+        main.update(p.cx, |a, cx| {
+            a.set_connection(conn, cx);
+            a.doc.update(cx, |d, cx| {
+                d.launched = false;
+                cx.notify();
+            });
+        });
+        p.frame();
+        assert_eq!(p.views(&main), ["a"]);
+        assert!(
+            p.cx.debug_bounds("terminal-a").is_none(),
+            "pas encore chargé"
+        );
+        doc.update(p.cx, |d, cx| {
+            d.launched = true;
+            cx.notify();
+        });
+        p.frame();
+        assert!(
+            p.cx.debug_bounds("terminal-a").is_some(),
+            "montré une fois chargé"
+        );
     }
 }

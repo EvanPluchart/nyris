@@ -203,7 +203,11 @@ pub(crate) struct SpaceDoc {
     /// jamais écrit.
     local_tab: Option<String>,
     /// Caché (terminal flottant) : rien de relu ; le document, la connexion et l'écrivain restent.
+    /// Un espace quitté n'est jamais caché : son document suit tout (spec J4 §5.5).
     parked: bool,
+    /// Espace réaffiché (`reshow`) : le chargement suivant le traite comme un lancement (plus de
+    /// terminal : un shell neuf), sans le cacher pendant ce chargement.
+    relaunch: bool,
     /// Terminaux demandés au démon, pas encore placés : un panneau arrive. Tant qu'il y en a, le
     /// lancement n'en demande pas un autre et l'arbre vidé n'annonce pas `Emptied`.
     pub(crate) creating: usize,
@@ -214,6 +218,12 @@ pub(crate) struct SpaceDoc {
     /// chargement, suivis aux événements `TerminalTitle` / `TerminalCwd` que la liaison passe à tous
     /// les documents.
     pub(crate) infos: HashMap<String, Info>,
+    /// Changements d'`infos` venus des événements, comptés ; et le rang du dernier changement de
+    /// chaque terminal : un chargement dont la liste est plus ancienne ne l'écrase pas.
+    info_clock: u64,
+    touched: HashMap<String, u64>,
+    /// Rang d'`info_clock` au départ du chargement que `apply` accorde (`load`).
+    infos_since: Option<u64>,
     pub(crate) loaded: Loaded,
 }
 
@@ -255,9 +265,13 @@ impl SpaceDoc {
             acked: Arc::default(),
             local_tab: None,
             parked: false,
+            relaunch: false,
             creating: 0,
             list: Vec::new(),
             infos: HashMap::new(),
+            info_clock: 0,
+            touched: HashMap::new(),
+            infos_since: None,
             loaded: Loaded::default(),
         }
     }
@@ -316,6 +330,12 @@ impl SpaceDoc {
     pub(crate) fn unhide(&mut self, focus: bool) {
         self.parked = false;
         self.launch_focus = focus;
+    }
+
+    /// Espace réaffiché : comme au lancement, un terminal neuf s'il n'en a plus (J2 §2), au chargement
+    /// suivant.
+    pub(crate) fn reshow(&mut self) {
+        self.relaunch = true;
     }
 
     /// Connexion (re)faite : format choisi, disposition et terminaux relus. `focus` : le panneau actif
@@ -497,6 +517,8 @@ impl SpaceDoc {
         let slot = field(self.infos.entry(id.to_owned()).or_default());
         if *slot != value {
             *slot = value;
+            self.info_clock += 1;
+            self.touched.insert(id.to_owned(), self.info_clock);
             cx.notify();
         }
     }
@@ -888,6 +910,7 @@ impl SpaceDoc {
             return Task::ready(());
         };
         let name = self.name.clone();
+        let since = self.info_clock;
         let fetch = Tokio::spawn(cx, async move {
             let layout = match layout {
                 Some(layout) => layout,
@@ -910,6 +933,7 @@ impl SpaceDoc {
                         doc.version.fetch_max(layout.version, Ordering::SeqCst);
                         layout.tree_json
                     };
+                    doc.infos_since = Some(since);
                     doc.apply(&json, &list, focus, cx)
                 })
                 .ok();
@@ -1028,7 +1052,7 @@ impl SpaceDoc {
         for id in &finished {
             self.forget_exited(id.clone(), cx).detach();
         }
-        let launching = !self.launched;
+        let launching = !self.launched || std::mem::take(&mut self.relaunch);
         self.launched = true;
         // Ce qui s'écrit : le document accordé ; un arbre nu lu n'est réécrit en v2 qu'à une vraie
         // modification (documents comparés, pas leur texte) ; l'actif d'un champ
@@ -1040,16 +1064,26 @@ impl SpaceDoc {
         };
         self.doc = doc;
         self.list = list.to_vec();
+        // Changé par un événement depuis le départ du chargement : plus récent que la liste, gardé.
+        let since = self.infos_since.take();
+        let mut old = std::mem::take(&mut self.infos);
         self.infos = held
             .iter()
             .map(|t| {
-                let info = Info {
-                    title: t.title.as_deref().map(sanitize_title),
-                    cwd: t.cwd.clone(),
+                let id = &t.terminal_id;
+                let newer = since.is_some_and(|s| self.touched.get(id).is_some_and(|&at| at > s));
+                let info = match old.remove(id).filter(|_| newer) {
+                    Some(info) => info,
+                    None => Info {
+                        title: t.title.as_deref().map(sanitize_title),
+                        cwd: t.cwd.clone(),
+                    },
                 };
-                (t.terminal_id.clone(), info)
+                (id.clone(), info)
             })
             .collect();
+        let infos = &self.infos;
+        self.touched.retain(|id, _| infos.contains_key(id));
         self.read_only = read_only;
         if let Some(kind) = read_only
             && !std::mem::replace(&mut self.warned, true)
@@ -1922,5 +1956,58 @@ mod doc_tests {
             assert_eq!(d.active.as_deref(), Some("t-a"), "activé ici");
             assert!(!d.tab("t-a").unwrap().pinned);
         });
+    }
+
+    /// Un titre (OSC) reçu pendant un chargement, dont la liste a été lue avant lui : la liste,
+    /// plus ancienne, ne l'écrase pas.
+    #[gpui::test]
+    fn title_during_load_survives_older_list(cx: &mut TestAppContext) {
+        use nyris_protocol::v1::request::Method;
+        use nyris_protocol::v1::response::Result as Reply;
+        cx.executor().allow_parking();
+        cx.update(crate::gpui_tokio::init);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = nyris_runtime::Paths::from_home(dir.path().join("home")).unwrap();
+        let tree = r#"{"terminal":"a","active":true}"#;
+        let conn =
+            cx.update(|cx| Tokio::handle(cx))
+                .block_on(crate::test_support::fake_daemon_answering(
+                    paths,
+                    &["mux.v1"],
+                    move |m| match m {
+                        Some(Method::LayoutGet(_)) => Reply::Layout(v1::Layout {
+                            tree_json: tree.into(),
+                            version: 1,
+                            name: String::new(),
+                        }),
+                        Some(Method::TerminalList(_)) => Reply::Terminals(v1::Terminals {
+                            items: vec![v1::TerminalInfo {
+                                title: Some("vieux".into()),
+                                ..alive("a")
+                            }],
+                        }),
+                        _ => Reply::Ok(v1::Empty {}),
+                    },
+                ));
+        let t = load(cx, Format::Bare, tree, &["a"]);
+        let title = v1::Event {
+            kind: Some(Kind::TerminalTitle(v1::TerminalTitle {
+                terminal_id: "a".into(),
+                title: Some("neuf".into()),
+            })),
+        };
+        t.doc.update(cx, |doc, cx| {
+            doc.conn = Some(Arc::new(conn));
+            doc.load(None, false, cx).detach();
+            doc.on_event(&title, cx);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while t.doc.read_with(cx, |d, _| d.loaded.count) < 2 {
+            assert!(std::time::Instant::now() < deadline, "jamais rechargé");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let shown = t.doc.read_with(cx, |d, _| d.infos["a"].title.clone());
+        assert_eq!(shown.as_deref(), Some("neuf"));
     }
 }

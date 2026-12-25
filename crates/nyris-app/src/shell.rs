@@ -1,12 +1,13 @@
 //! Vue racine de la fenêtre principale : barre de titre, barre de gauche, zone principale et
 //! barre d'état, avec l'état du démon en direct.
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, Role, Stateful, Subscription, Task, Window, div,
-    prelude::*, px, svg,
+    App, Context, Div, Entity, FocusHandle, Role, SharedString, Stateful, Subscription, Task,
+    Window, div, prelude::*, px, svg,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
@@ -40,8 +41,9 @@ use crate::daemon_state::{DaemonState, status_label};
 use crate::floating::Floating;
 use crate::gpui_tokio::Tokio;
 use crate::keymap::shortcut_text;
-use crate::menus::show_toast;
+use crate::menus::{AppSettings, show_toast};
 use crate::palette::open_palette;
+use crate::parking::{self, Policy, TabKey};
 use crate::regions::Region;
 use crate::sidebar::model::{self, ProjectsModel, ProjectsStatus};
 use crate::sidebar::plan::{Plan, Row};
@@ -97,9 +99,11 @@ pub struct Shell {
     /// Une par région, dans l'ordre de `Region::ALL`.
     regions: [FocusHandle; 4],
     pub(crate) sidebar_open: bool,
-    /// Espace affiché (`main` ou celui d'un projet) ; remplacé par une entité neuve à chaque
-    /// changement d'espace.
+    /// Espace affiché (`main` ou celui d'un projet), l'une des `areas`.
     pub(crate) workspace: Entity<TabArea>,
+    /// Zone d'onglets de chaque espace visité, par disposition : un espace quitté garde ses vues
+    /// selon la règle de stationnement (spec J4 §5.5).
+    pub(crate) areas: HashMap<SharedString, Entity<TabArea>>,
     /// Terminal flottant, par-dessus la zone principale ; caché au lancement.
     pub(crate) floating: Entity<Floating>,
     /// Projets du démon et document de la barre (ceux de `link`).
@@ -120,11 +124,18 @@ pub struct Shell {
     attached: bool,
     /// Dernière activation envoyée au démon ; la suivante l'attend (ordre gardé).
     activation: Task<()>,
+    /// Règle de stationnement des onglets cachés (`tabs.park_after_s`).
+    pub(crate) park_policy: Policy,
+    /// La minuterie de stationnement de l'app, posée à la prochaine échéance (`park_at`).
+    park_timer: Task<()>,
+    park_at: Option<Instant>,
+    /// Une observation par zone d'onglets : ses onglets cachés changés, la minuterie suit.
+    _areas: Vec<Subscription>,
     /// Observateur « vide » et abonnement `SpaceGone` de l'espace affiché, refaits à chaque changement.
     _watch: [Subscription; 2],
     /// Flottant vidé ; instantané relu ; espace choisi dans la barre ; focus perdu ; état et
-    /// événements de la liaison.
-    _observe: [Subscription; 6],
+    /// événements de la liaison ; focus entré dans la barre d'onglets.
+    _observe: [Subscription; 7],
 }
 
 /// Attente avant de rattraper un focus perdu : un dialogue qui se ferme le rend lui-même à la fin de
@@ -165,6 +176,7 @@ impl Shell {
         // Avec la fenêtre : un toast d'avertissement des statuts a où paraître.
         crate::sidebar::statuses::load(&projects, cx);
         let regions: [FocusHandle; 4] = std::array::from_fn(|_| cx.focus_handle());
+        let main_name = main.read(cx).name.clone();
         let workspace = Self::area(main, &regions, window, cx);
         let floating = cx.new(|cx| Floating::new(floating, window, cx));
         // État du démon : la barre d'état le montre.
@@ -212,13 +224,20 @@ impl Shell {
             },
         );
         let lost = cx.on_focus_lost(window, Self::focus_lost);
+        // Focus entré dans la barre d'onglets : ses onglets sondés, leur libellé lu dit s'ils ont une
+        // commande en cours (clavier et lecteur d'écran ont ce que la souris a au survol).
+        let bar = cx.on_focus_in(&regions[Region::Tabs as usize], window, |shell, _, cx| {
+            shell.workspace.update(cx, |ws, cx| ws.probe_bar(cx));
+        });
         let watch = Self::watch(&workspace, window, cx);
+        let observe_main = cx.observe(&workspace, |shell, _, cx| shell.schedule_parking(cx));
         Self {
             paths,
             link,
             focus_handle,
             regions,
             sidebar_open: true,
+            areas: HashMap::from([(main_name, workspace.clone())]),
             workspace,
             floating,
             projects,
@@ -230,8 +249,12 @@ impl Shell {
             window_title: String::new(),
             attached: false,
             activation: Task::ready(()),
+            park_policy: Self::policy(cx),
+            park_timer: Task::ready(()),
+            park_at: None,
+            _areas: vec![observe_main],
             _watch: watch,
-            _observe: [emptied, gone, activate, lost, state, events],
+            _observe: [emptied, gone, activate, lost, state, events, bar],
         }
     }
 
@@ -309,8 +332,8 @@ impl Shell {
     }
 
     /// Affiche l'espace `id` (`""` : `main`) ; inconnu de l'instantané : rien. Déjà affiché : le
-    /// focus seulement. Sinon sa vue remplace l'affichée, son document (gardé par la liaison) est
-    /// relu, et le démon retient l'espace comme dernier actif. `focus` : le panneau actif le prend, ou le flottant s'il est
+    /// focus seulement. Sinon sa zone (gardée, ou neuve) remplace l'affichée, son document (gardé par
+    /// la liaison) est relu, et le démon retient l'espace comme dernier actif. `focus` : le panneau actif le prend, ou le flottant s'il est
     /// montré.
     pub fn activate_workspace(
         &mut self,
@@ -339,10 +362,11 @@ impl Shell {
         self.projects.update(cx, |m, cx| m.set_active(id, cx));
     }
 
-    /// Monte l'espace `id` à la place de l'affiché, lâché avec ses vues ; son document, demandé à la
+    /// Monte l'espace `id` à la place de l'affiché, dont les onglets deviennent cachés (leurs vues
+    /// suivent la règle de stationnement) ; son document, demandé à la
     /// liaison, est relu s'il est connecté. Faux si l'instantané ne le connaît pas. Son chargement
-    /// prend le focus si `focus`, ou si le focus était dans l'espace quitté (il partirait avec ses
-    /// vues).
+    /// prend le focus si `focus`, ou si le focus était dans l'espace quitté (il ne reste pas dans
+    /// une vue cachée).
     fn mount(
         &mut self,
         id: &str,
@@ -365,15 +389,36 @@ impl Shell {
             (layout::workspace_layout(id), path)
         };
         let focus = focus || self.region(Region::Main).contains_focused(window, cx);
-        // ponytail: chaque changement d'espace relit la disposition et rattache les flux de ses
-        // terminaux ; des vues gardées par espace si ce coût se voit.
-        // L'espace quitté se cache, gardé par la liaison : réaffiché, il se relit comme au
-        // lancement (un shell neuf s'il n'a plus de terminal, J2 §2).
-        self.workspace.update(cx, |ws, cx| ws.park(cx));
+        // L'espace quitté garde ses vues selon la règle de stationnement (spec J4 §5.5), son
+        // document suivi par la liaison ; le focus ne reste pas dans une vue cachée.
+        self.workspace.update(cx, |ws, cx| ws.leave(window, cx));
+        if focus {
+            window.focus(self.region(Region::Main), cx);
+        }
         let doc = self
             .link
             .update(cx, |link, cx| link.doc(&name, &dir, focus, cx));
-        self.workspace = Self::area(doc, &self.regions, window, cx);
+        let name = SharedString::from(name);
+        self.workspace = match self.areas.get(&name) {
+            Some(area) => {
+                // Réaffiché comme au lancement : plus de terminal, un shell neuf (J2 §2).
+                doc.update(cx, |doc, _| doc.reshow());
+                area.clone()
+            }
+            None => {
+                let area = Self::area(doc, &self.regions, window, cx);
+                let observe = cx.observe(&area, |shell, _, cx| shell.schedule_parking(cx));
+                self._areas.push(observe);
+                self.areas.insert(name, area.clone());
+                area
+            }
+        };
+        self.workspace.update(cx, |ws, cx| {
+            ws.come_back(window, cx);
+            if focus {
+                ws.focus_active(window, cx);
+            }
+        });
         self._watch = Self::watch(&self.workspace, window, cx);
         // L'entité neuve est vide jusqu'à son chargement : ce n'est pas « dernier panneau fermé ».
         self.was_empty = true;
@@ -404,6 +449,70 @@ impl Shell {
 
     pub(crate) fn floating_ws(&self, cx: &App) -> Entity<TabArea> {
         self.floating.read(cx).workspace.clone()
+    }
+
+    /// Toutes les zones d'onglets : espaces visités et terminal flottant.
+    fn all_areas(&self, cx: &App) -> Vec<Entity<TabArea>> {
+        let mut all: Vec<_> = self.areas.values().cloned().collect();
+        all.push(self.floating_ws(cx));
+        all
+    }
+
+    /// Règle de stationnement des réglages de l'app.
+    fn policy(cx: &App) -> Policy {
+        cx.try_global::<AppSettings>()
+            .map(|s| Policy::from_settings(&s.settings))
+            .unwrap_or_default()
+    }
+
+    /// Onglets cachés de tous les espaces, et depuis quand.
+    fn hidden_tabs(&self, cx: &App) -> Vec<(TabKey, Instant)> {
+        self.areas
+            .iter()
+            .flat_map(|(name, area)| {
+                area.read(cx)
+                    .hidden
+                    .iter()
+                    .map(|(tab, at)| ((name.clone(), tab.clone()), *at))
+            })
+            .collect()
+    }
+
+    /// Une seule minuterie, posée à la prochaine échéance ; aucune s'il n'y a rien à stationner.
+    fn schedule_parking(&mut self, cx: &mut Context<Self>) {
+        let at = parking::next_deadline(&self.hidden_tabs(cx), &self.park_policy);
+        if at == self.park_at {
+            return;
+        }
+        self.park_at = at;
+        self.park_timer = match at {
+            None => Task::ready(()),
+            Some(at) => cx.spawn(async move |shell, cx| {
+                let executor = cx.background_executor().clone();
+                executor
+                    .timer(at.saturating_duration_since(executor.now()))
+                    .await;
+                shell.update(cx, |shell, cx| shell.park_due(cx)).ok();
+            }),
+        };
+    }
+
+    /// Échéance atteinte : les onglets dus lâchent leurs vues, puis la minuterie suivante.
+    fn park_due(&mut self, cx: &mut Context<Self>) {
+        self.park_at = None;
+        let now = cx.background_executor().now();
+        let due = parking::to_park(&self.hidden_tabs(cx), now, &self.park_policy);
+        for (name, area) in &self.areas {
+            let tabs: Vec<String> = due
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, t)| t.clone())
+                .collect();
+            if !tabs.is_empty() {
+                area.update(cx, |area, cx| area.park_tabs(&tabs, cx));
+            }
+        }
+        self.schedule_parking(cx);
     }
 
     /// ⌘⌥A : le terminal flottant paraît (relu, rattaché, focalisé) ou se cache.
@@ -454,9 +563,12 @@ impl Shell {
     /// Réglages changés (police, import) : les panneaux des deux espaces les reprennent, la barre
     /// relit ses statuts.
     pub(crate) fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for ws in [self.workspace.clone(), self.floating_ws(cx)] {
+        for ws in self.all_areas(cx) {
             ws.update(cx, |ws, cx| ws.reload_settings(window, cx));
         }
+        self.park_policy = Self::policy(cx);
+        self.park_at = None;
+        self.schedule_parking(cx);
         crate::sidebar::statuses::load(&self.projects, cx);
     }
 
@@ -693,8 +805,9 @@ impl Shell {
             LinkEvent::Connected { focus } => self.connected(*focus, window, cx),
             // Documents et projets déjà hors ligne ; la barre d'état suit l'état de la liaison.
             LinkEvent::Disconnected => cx.notify(),
+            // Vues des onglets cachés chaudes comprises : sortie, titre, dossier, sonnerie.
             LinkEvent::Event(event) => {
-                for ws in [self.workspace.clone(), self.floating_ws(cx)] {
+                for ws in self.all_areas(cx) {
                     ws.update(cx, |ws, cx| ws.daemon_event(event, cx));
                 }
             }
@@ -944,7 +1057,9 @@ impl Render for Shell {
                                 .h_full()
                                 .min_w_0()
                                 .when(empty && !loading, |main| main.child(empty_main(&hints, cx)))
-                                .when(!empty, |main| main.child(self.workspace.clone())),
+                                .when(!empty && !loading, |main| {
+                                    main.child(self.workspace.clone())
+                                }),
                             ),
                         ),
                 ),
@@ -1155,7 +1270,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::commands::commands;
     use crate::keymap::{app_key, install_defaults, load_keymap};
-    use crate::menus::AppSettings;
     use crate::settings::Settings;
     use crate::sidebar::new_workspace::tests as spaces;
     use crate::terminal::link::{Inbound, Outbound};
@@ -1506,6 +1620,56 @@ pub(crate) mod tests {
         assert_eq!(panels[0]["label"], "Terminal 2");
     }
 
+    /// Onglet où tourne une commande : au clavier (focus entré dans la barre), sans survol, son
+    /// libellé lu dit « commande en cours » (règle : clavier et lecteur d'écran ont la même
+    /// information que la souris).
+    #[gpui::test]
+    fn busy_tab_label_without_hover(cx: &mut TestAppContext) {
+        use crate::terminal::close_guard::tests::FAKE;
+        let (conn, _dir) = fake_conn(cx, &["mux.v1"]);
+        let (shell, cx) = setup(cx, "[]");
+        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        area.update(cx, |a, cx| {
+            a.set_connection(conn, cx);
+            a.doc.update(cx, |d, _| d.launched = true);
+        });
+        with_tabs(&area, TWO_TABS, cx);
+        // Un dossier aux caractères de contrôle et de sens : nettoyé dans le libellé.
+        area.update(cx, |a, cx| {
+            a.doc.update(cx, |d, cx| {
+                d.infos.entry("a".into()).or_default().cwd = "/code/a\u{202e}pi\u{7}".into();
+                cx.notify();
+            })
+        });
+        FAKE.with(|f| *f.borrow_mut() = Some(Some(v1::ProbeState::Busy)));
+        cx.simulate_accessibility_activation();
+        // Fenêtre active : gpui n'annonce le focus entré que dans celle-ci.
+        cx.update(|window, _| window.activate_window());
+        shell.update_in(cx, |s, window, cx| window.focus(s.region(Region::Tabs), cx));
+        frame(cx);
+        frame(cx);
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let labels: Vec<String> = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|n| n["aria"]["role"] == "Tab")
+            .map(|n| n["aria"]["label"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert!(
+            labels.iter().all(|l| l.ends_with(", commande en cours")),
+            "{labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains(", dossier /code/api,")),
+            "{labels:?}"
+        );
+    }
+
     /// Zone principale avec des panneaux : F6 donne le focus au panneau actif, pas à la région ;
     /// F6 suivant en repart vers la barre d'état.
     #[gpui::test]
@@ -1638,6 +1802,9 @@ pub(crate) mod tests {
             window.activate_window();
             ws.update(cx, |ws, cx| {
                 let ends = ws.show_offline(tree, window, cx);
+                // Montrée comme une disposition chargée : une connexion posée ensuite ne la cache
+                // pas.
+                ws.doc.update(cx, |doc, _| doc.launched = true);
                 ws.focus_active(window, cx);
                 ends
             })

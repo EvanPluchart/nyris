@@ -6,6 +6,8 @@
 //! 220 px, les plus larges rétrécissent d'abord), couleurs dans l'ordre de `TabColorPickerRow.tsx`.
 //! Valeurs et comportement seulement, code écrit pour Nyris.
 
+use std::collections::HashSet;
+
 use gpui::{
     Anchor, AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Hsla, InteractiveElement,
     IntoElement, KeyContext, KeyDownEvent, MouseButton, ParentElement, Render, Role, ScrollHandle,
@@ -25,6 +27,7 @@ use nyris_runtime::layout::Axis;
 use crate::commands::{NewTerminal, OpenQuickCommands};
 use crate::tab_area::TabArea;
 use crate::terminal::close_guard;
+use crate::terminal::model::sanitize_title;
 
 actions!(tab_bar, [OpenMenu]);
 
@@ -76,9 +79,9 @@ pub(crate) struct BarState {
     /// Titre affiché proposé dans le champ quand l'onglet n'en a pas de choisi : rendu tel quel,
     /// rien n'est choisi.
     pub(crate) unchanged: String,
-    /// Onglet dont la carte est ouverte, et si une sonde y a trouvé une commande en cours : la
-    /// carte et le libellé lu le disent ensemble.
-    pub(crate) card: Option<(String, bool)>,
+    /// Onglets où la dernière sonde (carte ouverte, focus entré dans la barre) a trouvé une
+    /// commande en cours : la carte et le libellé lu le disent, souris ou clavier.
+    pub(crate) busy: HashSet<String>,
 }
 
 impl BarState {
@@ -89,7 +92,7 @@ impl BarState {
             scroll: ScrollHandle::new(),
             rename_events: None,
             unchanged: String::new(),
-            card: None,
+            busy: HashSet::new(),
         }
     }
 }
@@ -264,47 +267,80 @@ impl TabArea {
         cx.notify();
     }
 
-    /// Carte de l'onglet `tab` ouverte (`open`) ou fermée. Ouverte : ses panneaux vivants sont sondés
-    /// (`close_guard`) ; un « occupé » y ajoute « Commande en cours ».
+    /// Carte de l'onglet `tab` ouverte : il est sondé (`probe_tabs`).
     fn card_changed(&mut self, tab: String, open: bool, cx: &mut Context<Self>) {
-        if !open {
-            if self.bar.card.as_ref().is_some_and(|c| c.0 == tab) {
-                self.bar.card = None;
-                cx.notify();
-            }
+        if open {
+            self.probe_tabs(vec![tab], cx);
+        }
+    }
+
+    /// Focus entré dans la barre (F6, clic) : tous les onglets de l'espace montré sont sondés, le
+    /// libellé lu de chacun dit s'il a une commande en cours.
+    pub(crate) fn probe_bar(&mut self, cx: &mut Context<Self>) {
+        if self.away || self.parked || !self.show_bar(cx) {
             return;
         }
-        self.bar.card = Some((tab.clone(), false));
-        cx.notify();
+        let tabs = self
+            .doc
+            .read(cx)
+            .doc
+            .as_ref()
+            .map(|d| d.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
+        self.probe_tabs(tabs.unwrap_or_default(), cx);
+    }
+
+    /// Panneaux vivants des onglets `tabs` sondés (`close_guard`) : un « occupé » les marque
+    /// `bar.busy` (« Commande en cours »), sinon la marque s'efface.
+    /// ponytail: la marque date de la dernière sonde (survol, focus entré dans la barre) ; un suivi
+    /// en continu demanderait un état « occupé » poussé par le démon.
+    fn probe_tabs(&mut self, tabs: Vec<String>, cx: &mut Context<Self>) {
         let Some(conn) = self.connection(cx) else {
             return;
         };
         let doc = self.doc.read(cx);
         let exited = |id: &str| doc.list.iter().any(|t| t.terminal_id == id && t.exited);
-        let probes: Vec<_> = doc
-            .doc
-            .as_ref()
-            .and_then(|d| d.tab(&tab))
-            .map(|t| t.tree.panes())
-            .unwrap_or_default()
+        let probes: Vec<(String, Vec<_>)> = tabs
             .into_iter()
-            .filter(|p| !exited(p))
-            .map(|p| close_guard::probe(conn.clone(), p.to_owned(), cx))
+            .map(|tab| {
+                let probes = doc
+                    .doc
+                    .as_ref()
+                    .and_then(|d| d.tab(&tab))
+                    .map(|t| t.tree.panes())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| !exited(p))
+                    .map(|p| close_guard::probe(conn.clone(), p.to_owned(), cx))
+                    .collect();
+                (tab, probes)
+            })
             .collect();
         cx.spawn(async move |this, cx| {
-            let mut busy = false;
-            for probe in probes {
-                busy |= probe.await == v1::ProbeState::Busy;
+            let mut found = Vec::new();
+            for (tab, probes) in probes {
+                let mut busy = false;
+                for probe in probes {
+                    busy |= probe.await == v1::ProbeState::Busy;
+                }
+                found.push((tab, busy));
             }
-            if busy {
-                this.update(cx, |area, cx| {
-                    if let Some(card) = area.bar.card.as_mut().filter(|c| c.0 == tab) {
-                        card.1 = true;
-                        cx.notify();
-                    }
-                })
-                .ok();
-            }
+            this.update(cx, |area, cx| {
+                let before = area.bar.busy.clone();
+                for (tab, busy) in found {
+                    match busy {
+                        true => area.bar.busy.insert(tab),
+                        false => area.bar.busy.remove(&tab),
+                    };
+                }
+                let doc = area.doc.read(cx).doc.as_ref();
+                area.bar
+                    .busy
+                    .retain(|t| doc.is_some_and(|d| d.tab(t).is_some()));
+                if area.bar.busy != before {
+                    cx.notify();
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -395,7 +431,7 @@ struct Shown {
     panes: usize,
     /// Dossier courant de son panneau actif.
     folder: Option<String>,
-    /// Sa carte est ouverte et une sonde y a trouvé une commande en cours.
+    /// La dernière sonde y a trouvé une commande en cours.
     busy: bool,
     /// Titre coupé : la carte au survol le montre en entier.
     truncated: bool,
@@ -453,9 +489,9 @@ pub(crate) fn render_bar(
                 .tree
                 .active()
                 .and_then(|p| doc.infos.get(p))
-                .map(|i| i.cwd.clone())
+                .map(|i| sanitize_title(&i.cwd))
                 .filter(|c| !c.is_empty()),
-            busy: area.bar.card.as_ref() == Some(&(t.id.clone(), true)),
+            busy: area.bar.busy.contains(&t.id),
             truncated: false,
         })
         .collect();

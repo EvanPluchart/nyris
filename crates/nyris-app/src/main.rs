@@ -8,6 +8,7 @@ mod gpui_tokio;
 mod keymap;
 mod menus;
 mod palette;
+mod parking;
 mod regions;
 mod settings;
 mod settings_window;
