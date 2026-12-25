@@ -51,6 +51,7 @@ use crate::sidebar::{
     add, clone, delete, drag, import, menu, new_workspace, pending, project_settings, setup_invite,
     trust,
 };
+use crate::space_doc::SpaceDoc;
 use crate::terminal::view::offline_hint;
 use crate::workspace::{Emptied, SpaceGone, Workspace};
 
@@ -204,8 +205,11 @@ impl Shell {
         let this = cx.entity_id();
         window.on_next_frame(move |_, cx| cx.notify(this));
         // Son premier panneau ne prend pas le focus lui-même : `watch` le lui donne s'il est libre.
-        let workspace = cx.new(|_| Workspace::new().launch_focus(false));
-        let floating = cx.new(Floating::new);
+        let workspace = cx.new(|cx| {
+            let doc = cx.new(|_| SpaceDoc::main().launch_focus(false));
+            Workspace::for_doc(doc, window, cx)
+        });
+        let floating = cx.new(|cx| Floating::new(window, cx));
         let projects = cx.new(|_| ProjectsModel::new());
         crate::sidebar::model::set_current(&projects, cx);
         crate::sidebar::statuses::load(&projects, cx);
@@ -289,7 +293,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> [Subscription; 2] {
         let observe = cx.observe_in(ws, window, |shell, ws, window, cx| {
-            let empty = ws.read(cx).is_empty();
+            let empty = ws.read(cx).is_empty(cx);
             let elsewhere = window.has_active_dialog(cx)
                 || shell.floating.read(cx).contains_focus(window, cx)
                 || [Region::Sidebar, Region::StatusBar]
@@ -322,7 +326,7 @@ impl Shell {
 
     /// Connexion au démon de l'espace affiché ; `None` hors ligne.
     pub(crate) fn connection(&self, cx: &App) -> Option<Arc<Connection>> {
-        self.workspace.read(cx).connection()
+        self.workspace.read(cx).connection(cx)
     }
 
     /// Espace affiché : `""` pour `main`, sinon l'identifiant de l'espace du projet.
@@ -351,7 +355,7 @@ impl Shell {
         }
         // Jamais sous le flottant montré : c'est lui qui prend le focus.
         let shown = self.floating.read(cx).visible;
-        let conn = self.workspace.read(cx).connection();
+        let conn = self.workspace.read(cx).connection(cx);
         if !self.mount(id, focus && !shown, window, cx) {
             return;
         }
@@ -360,9 +364,7 @@ impl Shell {
         }
         if let Some(conn) = conn {
             self.workspace
-                .update(cx, |ws, cx| {
-                    ws.connected(conn.clone(), focus && !shown, window, cx)
-                })
+                .update(cx, |ws, cx| ws.connected(conn.clone(), focus && !shown, cx))
                 .detach();
             self.tell_daemon(conn, id, cx);
         }
@@ -380,8 +382,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let ws = if id.is_empty() {
-            Workspace::new()
+        let doc = if id.is_empty() {
+            SpaceDoc::main()
         } else {
             let path = self
                 .projects
@@ -392,12 +394,13 @@ impl Shell {
             let Some(path) = path else {
                 return false;
             };
-            Workspace::for_space(layout::workspace_layout(id).into(), path)
+            SpaceDoc::new(layout::workspace_layout(id).into(), path)
         };
         let focus = focus || self.region(Region::Main).contains_focused(window, cx);
         // ponytail: chaque changement d'espace relit la disposition et rattache les flux de ses
         // terminaux ; un cache d'entités par espace si ce coût se voit.
-        self.workspace = cx.new(|_| ws.launch_focus(focus));
+        let doc = cx.new(|_| doc.launch_focus(focus));
+        self.workspace = cx.new(|cx| Workspace::for_doc(doc, window, cx));
         self._watch = Self::watch(&self.workspace, window, cx);
         // L'entité neuve est vide jusqu'à son chargement : ce n'est pas « dernier panneau fermé ».
         self.was_empty = true;
@@ -436,7 +439,7 @@ impl Shell {
             self.hide_floating(window, cx);
             return;
         }
-        let Some(conn) = self.workspace.read(cx).connection() else {
+        let Some(conn) = self.workspace.read(cx).connection(cx) else {
             offline_hint(cx);
             return;
         };
@@ -782,7 +785,6 @@ impl Shell {
         &mut self,
         pumped: Pumped,
         conn: &Arc<Connection>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Task<()>> {
         let spaces = [self.workspace.clone(), self.floating_ws(cx)];
@@ -798,7 +800,7 @@ impl Shell {
             Pumped::Event(event) => {
                 let mut loads: Vec<Task<()>> = spaces
                     .iter()
-                    .filter_map(|ws| ws.update(cx, |ws, cx| ws.on_event(event.clone(), window, cx)))
+                    .filter_map(|ws| ws.update(cx, |ws, cx| ws.on_event(&event, cx)))
                     .collect();
                 loads.extend(self.projects.update(cx, |m, cx| m.on_event(&event, cx)));
                 loads
@@ -806,7 +808,7 @@ impl Shell {
             Pumped::Resync => {
                 let mut loads: Vec<Task<()>> = spaces
                     .iter()
-                    .map(|ws| ws.update(cx, |ws, cx| ws.resync(window, cx)))
+                    .map(|ws| ws.update(cx, |ws, cx| ws.resync(cx)))
                     .collect();
                 loads.push(self.projects.update(cx, |m, cx| m.resync(cx)));
                 let conn = conn.clone();
@@ -846,9 +848,8 @@ impl Shell {
         let mut loads = Vec::new();
         let floating = self.floating_ws(cx);
         if conn.supports(nyris_protocol::CAP_LAYOUT_NAMED) {
-            loads.push(floating.update(cx, |ws, cx| {
-                ws.connected(conn.clone(), focus && shown, window, cx)
-            }));
+            loads
+                .push(floating.update(cx, |ws, cx| ws.connected(conn.clone(), focus && shown, cx)));
         } else {
             self.hide_floating(window, cx);
             floating.update(cx, |ws, cx| ws.disconnected(cx));
@@ -918,7 +919,7 @@ impl Shell {
         }
         let load = self
             .workspace
-            .update(cx, |ws, cx| ws.connected(conn.clone(), focus, window, cx));
+            .update(cx, |ws, cx| ws.connected(conn.clone(), focus, cx));
         if offered.is_ok() {
             self.tell_daemon(conn, &space, cx);
         }
@@ -1007,9 +1008,7 @@ async fn run_connection(
     }
     // Fin du relais (l'émetteur part avec la tâche Tokio) : la connexion est fermée.
     while let Some(pumped) = rx.recv().await {
-        let Ok(loads) = this.update_in(cx, |shell, window, cx| {
-            shell.pumped(pumped, &conn, window, cx)
-        }) else {
+        let Ok(loads) = this.update(cx, |shell, cx| shell.pumped(pumped, &conn, cx)) else {
             return;
         };
         for load in loads {
@@ -1060,9 +1059,9 @@ impl Render for Shell {
             window.set_window_title(&title);
             self.window_title = title.clone();
         }
-        let empty = self.workspace.read(cx).is_empty();
+        let empty = self.workspace.read(cx).is_empty(cx);
         // Espace neuf en cours de chargement : rien plutôt qu'un état vide qui clignote.
-        let loading = self.workspace.read(cx).is_loading();
+        let loading = self.workspace.read(cx).is_loading(cx);
         let floating = self.floating.read(cx).visible;
         let projects = self.projects.clone();
         // Le dispatch ne suit que le chemin vers le focus : chaque espace pose les actions des
@@ -1226,9 +1225,9 @@ pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<Workspace>)
         el.on_action(move |_: &A, window, cx| ws.update(cx, |ws, cx| f(ws, window, cx)))
     }
     // « Nouveau terminal » : à droite, comme « Scinder à droite ».
-    let el = on::<NewTerminal, _>(el, ws, |ws, w, cx| ws.new_terminal(Axis::H, w, cx));
-    let el = on::<SplitRight, _>(el, ws, |ws, w, cx| ws.new_terminal(Axis::H, w, cx));
-    let el = on::<SplitDown, _>(el, ws, |ws, w, cx| ws.new_terminal(Axis::V, w, cx));
+    let el = on::<NewTerminal, _>(el, ws, |ws, _, cx| ws.new_terminal(Axis::H, cx));
+    let el = on::<SplitRight, _>(el, ws, |ws, _, cx| ws.new_terminal(Axis::H, cx));
+    let el = on::<SplitDown, _>(el, ws, |ws, _, cx| ws.new_terminal(Axis::V, cx));
     let el = on::<ClosePane, _>(el, ws, |ws, w, cx| ws.close_active(w, cx));
     let el = on::<FocusNextPane, _>(el, ws, |ws, w, cx| ws.focus_pane(true, w, cx));
     let el = on::<FocusPrevPane, _>(el, ws, |ws, w, cx| ws.focus_pane(false, w, cx));
@@ -1569,7 +1568,7 @@ pub(crate) mod tests {
         frame(cx);
         assert_eq!(focused_region(&shell, cx), Some(Region::Main));
         cx.update(|window, cx| {
-            let active = ws.read(cx).active_view().unwrap();
+            let active = ws.read(cx).active_view(cx).unwrap();
             assert_eq!(active.read(cx).terminal_id, "b");
             assert!(
                 active.read(cx).focus_handle().is_focused(window),
@@ -1603,7 +1602,7 @@ pub(crate) mod tests {
             })
         });
         frame(cx);
-        let active = cx.update(|_, cx| ws.read(cx).active_view().unwrap());
+        let active = cx.update(|_, cx| ws.read(cx).active_view(cx).unwrap());
         cx.update(|window, cx| assert!(active.read(cx).focus_handle().is_focused(window)));
         cx.dispatch_action(OpenQuickCommands);
         frame(cx);
@@ -1659,7 +1658,10 @@ pub(crate) mod tests {
         assert_eq!(cx.windows().len(), 1, "fenêtre fermée");
         cx.update(|window, cx| {
             assert_eq!(window.notifications(cx).len(), 1, "ClosePane non reçue");
-            let active = ws.read(cx).active_view().expect("panneau fermé sans démon");
+            let active = ws
+                .read(cx)
+                .active_view(cx)
+                .expect("panneau fermé sans démon");
             assert_eq!(active.read(cx).terminal_id, "b");
         });
     }
@@ -1682,7 +1684,7 @@ pub(crate) mod tests {
                 ends
             })
         });
-        let view = ws.read_with(cx, |ws, _| ws.active_view().unwrap());
+        let view = ws.read_with(cx, |ws, cx| ws.active_view(cx).unwrap());
         let rows = lines
             .iter()
             .map(|text| v1::Row {
@@ -2023,7 +2025,7 @@ pub(crate) mod tests {
         });
         frame(cx);
         let active =
-            |cx: &mut VisualTestContext| ws.read_with(cx, |ws, _| ws.active_view().unwrap());
+            |cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| ws.active_view(cx).unwrap());
         let b = active(cx);
         cx.simulate_keystrokes(&app_key("f"));
         cx.simulate_input("ab");
@@ -2078,12 +2080,12 @@ pub(crate) mod tests {
 
     fn active_id(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
         ws.read_with(cx, |ws, cx| {
-            ws.active_view().unwrap().read(cx).terminal_id.clone()
+            ws.active_view(cx).unwrap().read(cx).terminal_id.clone()
         })
     }
 
     fn pane_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<TerminalView> {
-        ws.read_with(cx, |ws, _| ws.active_view().unwrap())
+        ws.read_with(cx, |ws, cx| ws.active_view(cx).unwrap())
     }
 
     /// Raccourci du terminal flottant sur cet OS.
@@ -2216,23 +2218,20 @@ pub(crate) mod tests {
         cx.update(crate::gpui_tokio::init);
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::from_home(dir.path().join("home")).unwrap();
-        let conn =
-            cx.update(|cx| Tokio::handle(cx))
-                .block_on(crate::workspace::close_tests::fake_daemon(
-                    paths,
-                    Default::default(),
-                ));
+        let conn = cx
+            .update(|cx| Tokio::handle(cx))
+            .block_on(crate::test_support::fake_daemon(paths, Default::default()));
         assert!(!conn.supports(nyris_protocol::CAP_LAYOUT_NAMED));
         let (shell, cx) = setup(cx, "[]");
         let (_, mut ends) = offline_pane(&shell, &[], cx);
         let main = shell.read_with(cx, |s, _| s.workspace.clone());
-        main.update(cx, |ws, _| ws.set_connection(Arc::new(conn)));
+        main.update(cx, |ws, cx| ws.set_connection(Arc::new(conn), cx));
         cx.simulate_keystrokes(floating_key());
         frame(cx);
         let floating = shell.read_with(cx, |s, _| s.floating.clone());
         assert!(!floating.read_with(cx, |f, _| f.visible), "panneau caché");
         let ws = floating.read_with(cx, |f, _| f.workspace.clone());
-        assert!(ws.read_with(cx, |ws, _| ws.is_empty()), "rien de créé");
+        assert!(ws.read_with(cx, |ws, cx| ws.is_empty(cx)), "rien de créé");
         assert!(cx.debug_bounds("floating-terminal").is_none());
         cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1, "un avis"));
         assert!(inputs(&mut ends).is_empty(), "rien au shell");
@@ -2246,13 +2245,13 @@ pub(crate) mod tests {
         cx.update(crate::gpui_tokio::init);
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::from_home(dir.path().join("home")).unwrap();
-        let conn = cx.update(|cx| Tokio::handle(cx)).block_on(
-            crate::workspace::close_tests::fake_daemon_with(
-                paths,
-                Default::default(),
-                capabilities,
-            ),
-        );
+        let conn =
+            cx.update(|cx| Tokio::handle(cx))
+                .block_on(crate::test_support::fake_daemon_with(
+                    paths,
+                    Default::default(),
+                    capabilities,
+                ));
         (Arc::new(conn), dir)
     }
 
@@ -2266,13 +2265,16 @@ pub(crate) mod tests {
         let (main_view, mut ends) = offline_pane(&shell, &[], cx);
         let main = shell.read_with(cx, |s, _| s.workspace.clone());
         let floating = shell.read_with(cx, |s, cx| s.floating_ws(cx));
-        main.update(cx, |ws, _| ws.set_connection(conn.clone()));
-        floating.update(cx, |ws, _| ws.set_connection(conn));
+        main.update(cx, |ws, cx| ws.set_connection(conn.clone(), cx));
+        floating.update(cx, |ws, cx| ws.set_connection(conn, cx));
         cx.simulate_keystrokes(floating_key());
         cx.simulate_keystrokes("l s enter");
         frame(cx);
         assert!(shell.read_with(cx, |s, cx| s.floating.read(cx).visible));
-        assert!(floating.read_with(cx, |ws, _| ws.is_empty()), "rien de lu");
+        assert!(
+            floating.read_with(cx, |ws, cx| ws.is_empty(cx)),
+            "rien de lu"
+        );
         cx.update(|window, cx| {
             assert!(!main_view.read(cx).focus_handle().is_focused(window));
             assert!(window.focused(cx).is_some(), "focus quelque part");
@@ -2306,7 +2308,7 @@ pub(crate) mod tests {
         let in_main = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| {
                 main.read(cx)
-                    .active_view()
+                    .active_view(cx)
                     .is_some_and(|v| v.read(cx).focus_handle().contains_focused(window, cx))
                     || shell.read(cx).region(Region::Main).is_focused(window)
             })
@@ -2349,7 +2351,7 @@ pub(crate) mod tests {
         });
         frame(cx);
         assert!(!shell.read_with(cx, |s, cx| s.floating.read(cx).visible));
-        assert!(floating.read_with(cx, |ws, _| ws.connection().is_none()));
+        assert!(floating.read_with(cx, |ws, cx| ws.connection(cx).is_none()));
         assert!(cx.debug_bounds("floating-terminal").is_none());
     }
 
@@ -2362,9 +2364,13 @@ pub(crate) mod tests {
     ) -> (Arc<Connection>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::from_home(dir.path().join("home")).unwrap();
-        let conn = cx.update(|cx| Tokio::handle(cx)).block_on(
-            crate::workspace::close_tests::fake_daemon_answering(paths, capabilities, answer),
-        );
+        let conn =
+            cx.update(|cx| Tokio::handle(cx))
+                .block_on(crate::test_support::fake_daemon_answering(
+                    paths,
+                    capabilities,
+                    answer,
+                ));
         (Arc::new(conn), dir)
     }
 
@@ -2453,7 +2459,7 @@ pub(crate) mod tests {
         connect_until(&shell, old, cx, "main chargée sur l'ancien démon", |cx| {
             shell.read_with(cx, |s, cx| {
                 let ws = s.workspace.read(cx);
-                s.current_space(cx).is_empty() && !ws.is_loading() && !ws.is_empty()
+                s.current_space(cx).is_empty() && !ws.is_loading(cx) && !ws.is_empty(cx)
             })
         });
     }
@@ -2750,7 +2756,7 @@ pub(crate) mod tests {
         let (conn, _dir) = fake_conn(cx, &["mux.v1"]);
         let (shell, cx) = setup(cx, "[]");
         let main = shell.read_with(cx, |s, _| s.workspace.clone());
-        main.update(cx, |ws, _| ws.set_connection(conn));
+        main.update(cx, |ws, cx| ws.set_connection(conn, cx));
         // Navigation (tâche 6) : l'avis aussi, rien d'écrit au document.
         cx.dispatch_action(NextWorkspace);
         cx.dispatch_action(GoToWorkspace1);
@@ -3095,7 +3101,7 @@ pub(crate) mod tests {
         let (shell, cx) = setup(cx, "[]");
         with_projects(&shell, cx);
         let main = shell.read_with(cx, |s, _| s.workspace.clone());
-        main.update(cx, |ws, _| ws.set_connection(conn));
+        main.update(cx, |ws, cx| ws.set_connection(conn, cx));
         let forget = |key: &str, cx: &mut VisualTestContext| {
             let sidebar = shell.read_with(cx, |s, _| s.sidebar.clone());
             cx.update(|window, cx| {
@@ -3468,7 +3474,7 @@ mod daemon_tests {
         let ws = shell.read_with(cx, |s, _| s.workspace.clone());
         // Premier terminal créé avant la coupure : sinon l'espace reste vide (état vide) à bon droit.
         until(cx, "premier panneau", |cx| {
-            !ws.read_with(cx, |ws, _| ws.is_empty())
+            !ws.read_with(cx, |ws, cx| ws.is_empty(cx))
         });
         daemon.stop_daemon();
         wait(&shell, cx, "nouvel essai dans 500 ms", retrying(500));
@@ -3490,7 +3496,7 @@ mod daemon_tests {
         wait(&shell, cx, "reconnecté", connected);
         until(cx, "panneau rattaché", |cx| {
             ws.read_with(cx, |ws, cx| {
-                !ws.is_empty() && ws.active_view().is_some_and(|v| v.read(cx).is_linked())
+                !ws.is_empty(cx) && ws.active_view(cx).is_some_and(|v| v.read(cx).is_linked())
             })
         });
     }

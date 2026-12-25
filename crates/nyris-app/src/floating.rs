@@ -15,6 +15,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, TITLE_BAR_HEIGHT, h_fl
 
 use crate::commands::ToggleFloatingTerminal;
 use crate::shell::{STATUS_BAR_HEIGHT, pane_actions};
+use crate::space_doc::SpaceDoc;
 use crate::workspace::Workspace;
 
 const DEFAULT_SIZE: (f32, f32) = (920., 560.);
@@ -57,9 +58,10 @@ impl Render for Grab {
 
 impl Floating {
     /// Caché : son espace de travail ne relit rien tant qu'il n'est pas montré.
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace = cx.new(|cx| {
-            let mut ws = Workspace::floating();
+            let doc = cx.new(|_| SpaceDoc::floating());
+            let mut ws = Workspace::for_doc(doc, window, cx);
             ws.park(cx);
             ws
         });
@@ -79,9 +81,7 @@ impl Floating {
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = true;
         window.focus(&self.focus_handle, cx);
-        self.workspace
-            .update(cx, |ws, cx| ws.unpark(window, cx))
-            .detach();
+        self.workspace.update(cx, |ws, cx| ws.unpark(cx)).detach();
         cx.notify();
     }
 

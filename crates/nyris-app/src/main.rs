@@ -12,8 +12,9 @@ mod settings;
 mod settings_window;
 mod shell;
 mod sidebar;
+mod space_doc;
 mod terminal;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod test_support;
 mod workspace;
 
