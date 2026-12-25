@@ -1722,6 +1722,10 @@ pub(crate) mod tests {
     use super::*;
 
     const WAIT: Duration = Duration::from_secs(5);
+    /// Échéance de garde d'`until` : jamais atteinte quand tout va bien, assez large pour un runner
+    /// chargé (12 Mio traités par `endless_sequence_is_cut_to_bound_the_journal` ont dépassé 5 s sous
+    /// Windows) ; on attend un signal réel, pas une durée.
+    const GUARD: Duration = Duration::from_secs(30);
 
     /// Terminaux sans pty-host (`supervise` non lancé) ; garder l'émetteur rendu.
     pub(crate) fn bare() -> (Terminals, watch::Sender<Host>) {
@@ -1786,13 +1790,13 @@ pub(crate) mod tests {
     }
 
     async fn until(what: &str, done: impl Fn() -> bool) {
-        timeout(WAIT, async {
+        timeout(GUARD, async {
             while !done() {
                 sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{what} : pas vu en {WAIT:?}"));
+        .unwrap_or_else(|_| panic!("{what} : pas vu en {GUARD:?}"));
     }
 
     /// Deux terminaux de l'espace `w`, dont un sorti, et un hors espace : seul le vivant de `w` compte.
