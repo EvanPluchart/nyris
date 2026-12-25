@@ -136,8 +136,6 @@ impl JumpPalette {
             let area = area.read(cx);
             Some(area.doc.read(cx).shown(&area.scope)?.id.clone())
         });
-        // Fenêtre d'onglets de chaque onglet, par espace.
-        let mut windows: HashMap<String, HashMap<String, String>> = HashMap::new();
         // Les documents des espaces supprimés restent à la liaison : `candidates` les écarte.
         let docs: Vec<_> = Link::global(cx)
             .map(|link| {
@@ -151,15 +149,6 @@ impl JumpPalette {
                         };
                         let doc = doc.read(cx);
                         let tabs = doc.doc.clone()?;
-                        let held: HashMap<String, String> = tabs
-                            .tabs
-                            .iter()
-                            .filter_map(|t| match doc.scope_of(&t.id) {
-                                crate::space_doc::Scope::Window(w) => Some((t.id.clone(), w)),
-                                crate::space_doc::Scope::Full => None,
-                            })
-                            .collect();
-                        windows.insert(space.clone(), held);
                         let dirs = tabs
                             .tabs
                             .iter()
@@ -177,9 +166,6 @@ impl JumpPalette {
             })
             .unwrap_or_default();
         let mut c = model::candidates(&snap, &docs, &history, &current);
-        for t in &mut c.tabs {
-            t.window = windows.get(&t.space).and_then(|w| w.get(&t.tab)).cloned();
-        }
         c.current_tab = shown_here.map(|t| (current.clone(), t));
         self.candidates = Some(c);
         cx.notify();

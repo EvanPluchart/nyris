@@ -897,9 +897,10 @@ complète » (§5.2), et une fenêtre d'onglets a le sien dans `ui.windows` (`ac
   - `sync` :
     - un onglet qui sort de la portée est **lâché tout de suite**, jamais gardé chaud dans `hidden` ;
     - `hidden` et la liste envoyée à `Link::hidden_changed` ne contiennent que des onglets de la portée ;
-    - vues accordées en **deux temps** : les sortantes lâchées dans l'observateur, les nouvelles créées dans
-      `cx.defer`. Deux `TabArea` observent le même `SpaceDoc`, dans un ordre que gpui ne garantit pas : tout
-      détachement précède ainsi tout rattachement.
+    - vues accordées par `sync` seul, dans l'observateur : il lâche déjà toute vue hors portée.
+      **Décision (revue T4) :** le « deux temps » (`drop_outside` puis `sync` différé) est retiré en T5. Il
+      n'imposait qu'un ordre détachement / rattachement, sans effet (décision T2) ; le garde est
+      `tab_moves_between_open_tab_windows`.
   - Portée `Window(w)` :
     - quand son onglet montré change, elle le recopie dans `WinRecord.active_tab` (`update_record`) ;
     - elle émet `Emptied` quand `tabs_in(scope)` devient vide **après** un chargement (`loaded.count > 0`) ; jamais

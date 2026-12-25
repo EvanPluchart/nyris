@@ -205,24 +205,23 @@ pub(crate) fn reset_layout(doc: Entity<SpaceDoc>, window: &mut Window, cx: &mut 
     );
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Textes des toasts « lecture seule » montrés (le message d'une `Notification` est privé).
+    pub(crate) static READ_ONLY_TOASTS: std::cell::RefCell<Vec<&'static str>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl TabArea {
-    /// Vue de la portée `scope` de `doc`, qu'elle observe. Avec des fenêtres d'onglets, les vues
-    /// s'accordent en deux temps : celles qui sortent de la portée lâchées tout de suite, le reste
-    /// différé ; deux vues du même document se réaccordent dans un ordre que gpui ne garantit pas,
-    /// tout détachement précède ainsi tout rattachement.
+    /// Vue de la portée `scope` de `doc`, qu'elle observe. `sync` lâche toute vue sortie de la
+    /// portée ; l'ordre détachement / rattachement entre deux zones n'importe pas (décision T2).
     pub fn for_doc(
         doc: Entity<SpaceDoc>,
         scope: Scope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe = cx.observe_in(&doc, window, |ws, doc, window, cx| {
-            if doc.read(cx).windows.is_empty() {
-                return ws.sync(window, cx);
-            }
-            ws.drop_outside(cx);
-            cx.defer_in(window, |ws, window, cx| ws.sync(window, cx));
-        });
+        let observe = cx.observe_in(&doc, window, |ws, _, window, cx| ws.sync(window, cx));
         let events = cx.subscribe_in(&doc, window, |ws, _, event, window, cx| match event {
             DocEvent::Inserted { pane, focus } => {
                 ws.sync(window, cx);
@@ -239,6 +238,8 @@ impl TabArea {
             DocEvent::ReadOnly(ReadOnly::OldDaemon) => crate::daemon_link::old_daemon_toast(cx),
             DocEvent::ReadOnly(kind) => {
                 struct ReadOnlyToast;
+                #[cfg(test)]
+                READ_ONLY_TOASTS.with(|t| t.borrow_mut().push(kind.text()));
                 let toast = Notification::warning(kind.text()).id::<ReadOnlyToast>();
                 let toast = if *kind == ReadOnly::Unreadable {
                     let doc = ws.doc.clone();
@@ -391,41 +392,6 @@ impl TabArea {
             .get(at)
             .and_then(|t| d.tabs.iter().position(|x| x.id == t.id))
             .unwrap_or(d.tabs.len())
-    }
-
-    /// Vues des onglets sortis de la portée lâchées tout de suite (leurs flux se détachent),
-    /// jamais gardées chaudes : une autre fenêtre les montre.
-    fn drop_outside(&mut self, cx: &mut Context<Self>) {
-        let doc = self.doc.read(cx);
-        let gone: Vec<String> = self
-            .views
-            .keys()
-            .filter(|id| {
-                doc.doc
-                    .as_ref()
-                    .and_then(|d| d.tab_of(id))
-                    .is_some_and(|t| doc.scope_of(t) != self.scope)
-            })
-            .cloned()
-            .collect();
-        let hidden: Vec<String> = self
-            .hidden
-            .keys()
-            .filter(|t| doc.scope_of(t) != self.scope)
-            .cloned()
-            .collect();
-        if gone.is_empty() && hidden.is_empty() {
-            return;
-        }
-        for id in &gone {
-            self.views.remove(id);
-            self.subscriptions.remove(id);
-            self.waiting.remove(id);
-        }
-        for tab in &hidden {
-            self.hidden.remove(tab);
-        }
-        cx.notify();
     }
 
     fn active_id(&self, cx: &App) -> Option<String> {
@@ -7111,10 +7077,11 @@ mod drag_tests {
         assert_eq!(f.doc().tabs.len(), 3);
     }
 
-    /// Relâché au centre d'un panneau, hors de la fenêtre après en être sorti, ou l'onglet montré
-    /// sur ses propres panneaux : aucune écriture, aucun aperçu, plus de glisser.
+    /// Relâché au centre d'un panneau, hors de la fenêtre dans sa marge (36 px : au-delà, c'est
+    /// l'arrachement de J4c), ou l'onglet montré sur ses propres panneaux : aucune écriture, aucun
+    /// aperçu, plus de glisser.
     #[gpui::test]
-    fn drop_outside_or_on_self_writes_nothing(cx: &mut TestAppContext) {
+    fn drop_in_margin_or_on_self_writes_nothing(cx: &mut TestAppContext) {
         let mut f = setup(cx, DOC, &["a", "b", "c"]);
         let check = |f: &mut Fake, what: &str| {
             assert_eq!(hint(f), None, "{what}");
@@ -7129,12 +7096,12 @@ mod drag_tests {
         let edge = right_edge(&mut f, "terminal-a");
         drag_to(&mut f, "tab-1", edge);
         assert!(hint(&mut f).is_some());
-        let outside = point(px(-40.), px(-40.));
+        let outside = point(px(-30.), px(-30.));
         f.cx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::default());
         f.frame();
         assert_eq!(hint(&mut f), None, "sorti : aperçu effacé");
         release(&mut f, outside);
-        check(&mut f, "hors de la fenêtre");
+        check(&mut f, "dans la marge");
 
         drag_to(&mut f, "tab-0", edge);
         assert_eq!(hint(&mut f), None, "sur soi : aucun aperçu");

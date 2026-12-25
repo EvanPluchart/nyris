@@ -29,8 +29,8 @@ use doc::{
     WinKind, WinRecord, WinState, WindowsDoc, new_window_id, parse_windows, to_json_windows,
 };
 use place::{
-    DEFAULT_SIZE, MIN_FULL, MIN_TABS, TAB_WINDOW_SIZE, displays, place, positions_supported,
-    window_bounds,
+    DEFAULT_SIZE, MIN_FULL, MIN_TABS, TAB_WINDOW_SIZE, TearTarget, WinGeom, displays, place,
+    positions_supported, tab_window_at, tear_target, window_bounds,
 };
 
 /// Écriture d'`ui.windows` après le dernier déplacement ou changement.
@@ -547,6 +547,23 @@ impl Link {
             .collect()
     }
 
+    /// Fenêtres ouvertes du registre (Réglages n'y est pas), bornes tenues par `record_bounds`.
+    pub(crate) fn geoms(&self) -> Vec<WinGeom> {
+        let ws = &self.windows;
+        ws.doc
+            .windows
+            .iter()
+            .filter(|r| ws.open.contains_key(&r.id))
+            .map(|r| WinGeom {
+                id: r.id.clone(),
+                display: r.display.clone(),
+                bounds: r.bounds,
+                kind: r.kind,
+                space: r.space.clone(),
+            })
+            .collect()
+    }
+
     /// Coquilles des fenêtres ouvertes, dans l'ordre du document.
     pub(crate) fn shells(&self) -> Vec<(String, AnyWindowHandle, Entity<Shell>)> {
         let ws = &self.windows;
@@ -867,12 +884,18 @@ pub(crate) fn open_tab_window(
     let screens = displays(cx);
     match at {
         Some(at) => {
-            let origin = gpui::point(at.x - gpui::px(560.), at.y - gpui::px(18.));
-            rec.bounds = Bounds::new(origin, TAB_WINDOW_SIZE);
-            rec.display = screens
+            let screen = screens
                 .iter()
                 .find(|d| Some(d.id) == display)
-                .and_then(|d| d.uuid.clone());
+                .or_else(|| screens.iter().find(|d| d.primary));
+            rec.bounds = match screen {
+                Some(screen) => tab_window_at(at, screen.visible),
+                None => Bounds::new(
+                    gpui::point(at.x - gpui::px(560.), at.y - gpui::px(18.)),
+                    TAB_WINDOW_SIZE,
+                ),
+            };
+            rec.display = screen.and_then(|d| d.uuid.clone());
         }
         None => {
             let from = Link::global(cx).and_then(|link| {
@@ -912,6 +935,52 @@ pub(crate) fn open_tab_window(
         }
         Some(id)
     })
+}
+
+/// Onglet `tab` de `space` lâché hors de sa fenêtre `from` (bornes `bounds`, écran `display`), au
+/// point `at` (espace de `Window::bounds()`) : `tear_target` décide. Une fenêtre du même espace :
+/// **une** écriture (sa clé, retirée pour la complète), puis elle passe devant et le montre ; une
+/// fenêtre d'onglets neuve, ramenée sur l'écran de la source ; dans la marge ou sur des fenêtres
+/// qui se recouvrent, rien. Aucun terminal ne bouge. Lecture seule : le toast, rien d'autre.
+pub(crate) fn tear_off(
+    space: &str,
+    tab: &str,
+    from: AnyWindowHandle,
+    bounds: Bounds<gpui::Pixels>,
+    at: gpui::Point<gpui::Pixels>,
+    display: Option<DisplayId>,
+    cx: &mut App,
+) {
+    let Some(link) = Link::global(cx) else {
+        return;
+    };
+    let (source, others): (Vec<WinGeom>, Vec<WinGeom>) = {
+        let l = link.read(cx);
+        let id = l.windows.open.iter().find(|(_, o)| o.handle == from);
+        let Some((id, _)) = id else {
+            return;
+        };
+        l.geoms().into_iter().partition(|g| g.id == *id)
+    };
+    let Some(mut source) = source.into_iter().next() else {
+        return;
+    };
+    // Bornes réelles : l'enregistrement d'une fenêtre agrandie garde ses bornes normales.
+    source.bounds = bounds;
+    match tear_target(at, &source, &others, space, positions_supported(cx)) {
+        TearTarget::Window(to) => {
+            let Some(doc) = space_doc(space, cx) else {
+                return;
+            };
+            let full = others.iter().any(|g| g.id == to && g.kind == WinKind::Full);
+            let to = (!full).then_some(to.as_str());
+            if doc.update(cx, |d, cx| d.set_window(tab, to, cx)) {
+                reveal(space, Some(tab), cx);
+            }
+        }
+        TearTarget::NewWindow(at) => open_tab_window(space, tab, at, display, cx).detach(),
+        TearTarget::Local | TearTarget::Cancel => {}
+    }
 }
 
 /// Met au premier plan la fenêtre qui montre `tab` (sa fenêtre d'onglets), sinon la fenêtre
@@ -3119,10 +3188,13 @@ pub(crate) mod tests {
             frame(cx, a.1);
         }
         assert_eq!(toasts(cx), 0);
+        crate::tab_area::READ_ONLY_TOASTS.with(|t| t.borrow_mut().clear());
         cx.update(|cx| open_tab_window("lab", "t-l2", None, None, cx))
             .detach();
         cx.run_until_parked();
         assert_eq!(toasts(cx), 1, "toast lecture seule");
+        let texts = crate::tab_area::READ_ONLY_TOASTS.with(|t| t.take());
+        assert_eq!(texts, [ReadOnly::TooNew.text()]);
         assert_eq!(cx.windows().len(), windows);
         assert_eq!(fake.asked("LayoutSet:ws:lab"), 0);
     }
@@ -3147,11 +3219,21 @@ pub(crate) mod tests {
         assert_eq!(in_scope(cx, &b), ["t-l2"]);
         assert_eq!(space(cx, &b.2), "lab");
         assert_eq!(shown(cx, &a).as_deref(), Some("lab"));
-        // « Nouvel espace » depuis la fenêtre d'onglets : transmis à la complète.
-        let forwarded = in_win(cx, &b, |s, w, cx| {
-            s.forward_to_full(Box::new(crate::commands::NewWorkspace), w, cx)
+        // « Nouvel espace » depuis la fenêtre d'onglets : transmis à la complète, qui passe devant
+        // (sans la transmission, la fenêtre d'onglets le traiterait elle-même, sans rien activer).
+        frame(cx, a.1);
+        frame(cx, b.1);
+        let activated = ACTIVATED.with(|n| n.get());
+        in_win(cx, &b, |s, w, cx| {
+            w.focus(&s.focus_handle.clone(), cx);
+            w.dispatch_action(Box::new(crate::commands::NewWorkspace), cx);
         });
-        assert!(forwarded);
+        cx.run_until_parked();
+        assert_eq!(
+            ACTIVATED.with(|n| n.get()),
+            activated + 1,
+            "complète devant"
+        );
     }
 
     /// I2 : `ui.windows` arrivé après 300 ms avec une fenêtre d'onglets enregistrée : elle s'ouvre,
@@ -3271,5 +3353,269 @@ pub(crate) mod tests {
         assert_eq!(in_scope(cx, &w2), ["t-l2", "t-l3", "t-l5"]);
         step(cx, &w2, &w1, "t-l2", "l2");
         assert_eq!(in_scope(cx, &w1), ["t-l2", "t-l4"]);
+    }
+
+    // --- Tâche 5 : arrachement d'un onglet au glisser ---
+
+    /// `ui.windows` : la complète `w-1` sur `lab` à (0,0,1200,760), puis `extra`.
+    fn tear_doc(extra: &str) -> String {
+        format!(
+            r#"{{"windows":[{{"id":"w-1","kind":"full","space":"lab",
+            "bounds":{{"x":0,"y":0,"w":1200,"h":760}},"state":"windowed"}}{extra}]}}"#
+        )
+    }
+
+    /// Fenêtres de `tear_doc` ouvertes (`n`), `lab` chargé, premières écritures faites. La
+    /// complète d'abord.
+    fn torn(cx: &mut TestAppContext, fake: &Fake, n: usize) -> (Entity<Link>, Vec<Win>) {
+        let link = launched(cx, fake);
+        cx.update(install);
+        first(cx, &link);
+        until(cx, "fenêtres ouvertes", |cx| {
+            let ws = wins(cx, &link);
+            ws.len() == n && ws.iter().all(|w| area_of(cx, w).is_some())
+        });
+        until(cx, "lab chargé", |cx| {
+            lab_doc(cx, &link).read_with(cx, |d, _| d.loaded.count > 0)
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        settled(cx, &link);
+        let ws = wins(cx, &link);
+        (link, ws)
+    }
+
+    /// L'onglet `tab` (sélecteur) de `win` pressé, glissé de 20 px puis jusqu'à `to` (relatif à la
+    /// fenêtre), relâché là.
+    fn drag_out(cx: &mut TestAppContext, win: &Win, tab: &'static str, to: gpui::Point<Pixels>) {
+        use gpui::{Modifiers, MouseButton};
+        let mut vcx = frame(cx, win.1);
+        let from = vcx
+            .debug_bounds(tab)
+            .unwrap_or_else(|| panic!("{tab} absent"))
+            .center();
+        vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        frame(cx, win.1);
+        let past = point(from.x + px(20.), from.y);
+        vcx.simulate_mouse_move(past, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        frame(cx, win.1);
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        frame(cx, win.1);
+    }
+
+    fn dragging(cx: &mut TestAppContext) -> bool {
+        cx.update(|cx| cx.has_active_drag())
+    }
+
+    /// [`LayoutSet` de `lab`, de `ui.windows`, `TerminalCreate`, `TerminalKill`].
+    fn tear_counts(fake: &Fake) -> [usize; 4] {
+        [
+            fake.asked("LayoutSet:ws:lab"),
+            fake.asked("LayoutSet:ui.windows"),
+            fake.asked("TerminalCreate"),
+            fake.asked("TerminalKill"),
+        ]
+    }
+
+    fn at(x: f32, y: f32) -> gpui::Point<Pixels> {
+        point(px(x), px(y))
+    }
+
+    /// B glissé de la complète (0,0,1200,760) et lâché à (1300,300) : une fenêtre d'onglets à
+    /// (740,282,1120,740) où B vit, B hors de la barre de la complète ; une écriture de `lab` et
+    /// une d'`ui.windows` (500 ms) ; aucun terminal créé ni tué ; plus de glisser.
+    #[gpui::test]
+    fn tear_off_outside_opens_tab_window(cx: &mut TestAppContext) {
+        let doc = tear_doc("");
+        let fake = tabs_fake(cx, "", Some(&doc));
+        let (link, ws) = torn(cx, &fake, 1);
+        let a = &ws[0];
+        assert_eq!(bounds_of(cx, a.1), b(0., 0., 1200., 760.));
+        let before = tear_counts(&fake);
+        drag_out(cx, a, "tab-1", at(1300., 300.));
+        until(cx, "fenêtre d'onglets", |cx| wins(cx, &link).len() == 2);
+        let t = wins(cx, &link).pop().unwrap();
+        until(cx, "B montré", |cx| {
+            area_of(cx, &t).is_some() && shown_tab(cx, &t).as_deref() == Some("t-l2")
+        });
+        assert_eq!(bounds_of(cx, t.1), b(740., 282., 1120., 740.));
+        assert_eq!(t.2.read_with(cx, |s, _| s.kind), WinKind::Tabs);
+        assert_eq!(in_scope(cx, &t), ["t-l2"]);
+        assert_eq!(in_scope(cx, a), ["t-l1", "t-l3"]);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        settled(cx, &link);
+        let now = tear_counts(&fake);
+        assert_eq!(now[0], before[0] + 1, "une écriture de lab");
+        assert_eq!(now[1], before[1] + 1, "une écriture d'ui.windows");
+        assert_eq!(now[2..], before[2..], "ni terminal créé ni tué");
+        assert!(!dragging(cx));
+    }
+
+    /// B lâché sur une fenêtre d'onglets de `lab` : il y passe (une écriture), elle passe devant ;
+    /// aucune fenêtre neuve.
+    #[gpui::test]
+    fn tear_off_onto_same_space_tab_window_moves_there(cx: &mut TestAppContext) {
+        let doc = tear_doc(
+            r#",{"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l2",
+            "bounds":{"x":1300,"y":100,"w":600,"h":500},"state":"windowed"}"#,
+        );
+        let fake = tabs_fake(cx, r#","window":"w-2""#, Some(&doc));
+        let (link, ws) = torn(cx, &fake, 2);
+        let (a, t) = (&ws[0], &ws[1]);
+        assert_eq!(in_scope(cx, a), ["t-l1", "t-l3"]);
+        let before = tear_counts(&fake);
+        let activated = ACTIVATED.with(|n| n.get());
+        drag_out(cx, a, "tab-1", at(1500., 300.));
+        until(cx, "C passé", |cx| in_scope(cx, t) == ["t-l2", "t-l3"]);
+        until(cx, "C montré", |cx| {
+            shown_tab(cx, t).as_deref() == Some("t-l3")
+        });
+        settled(cx, &link);
+        assert_eq!(in_scope(cx, a), ["t-l1"]);
+        assert_eq!(wins(cx, &link).len(), 2, "aucune fenêtre neuve");
+        assert!(ACTIVATED.with(|n| n.get()) > activated, "devant");
+        let now = tear_counts(&fake);
+        assert_eq!(now[0], before[0] + 1, "une écriture de lab");
+        assert_eq!(now[2..], before[2..], "ni terminal créé ni tué");
+    }
+
+    /// B lâché sur la complète d'`api` : une fenêtre d'onglets neuve sur `lab` (un onglet ne change
+    /// jamais d'espace), ramenée dans l'écran (800,282) ; `api` intact.
+    #[gpui::test]
+    fn tear_off_on_other_space_window_opens_new(cx: &mut TestAppContext) {
+        let doc = tear_doc(
+            r#",{"id":"w-3","kind":"full","space":"api",
+            "bounds":{"x":1300,"y":100,"w":600,"h":500},"state":"windowed"}"#,
+        );
+        let fake = tabs_fake(cx, "", Some(&doc));
+        let (link, ws) = torn(cx, &fake, 2);
+        let (a, other) = (&ws[0], &ws[1]);
+        assert_eq!(shown(cx, other).as_deref(), Some("api"));
+        drag_out(cx, a, "tab-1", at(1500., 300.));
+        until(cx, "fenêtre d'onglets", |cx| wins(cx, &link).len() == 3);
+        let t = wins(cx, &link).pop().unwrap();
+        until(cx, "B montré", |cx| {
+            area_of(cx, &t).is_some() && shown_tab(cx, &t).as_deref() == Some("t-l2")
+        });
+        assert_eq!(t.2.read_with(cx, |s, _| s.kind), WinKind::Tabs);
+        assert_eq!(space(cx, &t.2), "lab");
+        assert_eq!(bounds_of(cx, t.1), b(800., 282., 1120., 740.));
+        assert_eq!(in_scope(cx, other), ["t-a1"]);
+        assert_eq!(shown(cx, other).as_deref(), Some("api"));
+    }
+
+    /// Lâché à 30 px du bord droit (dans la marge de 36 px) : rien d'ouvert ni d'écrit.
+    #[gpui::test]
+    fn tear_off_in_margin_cancels(cx: &mut TestAppContext) {
+        let doc = tear_doc("");
+        let fake = tabs_fake(cx, "", Some(&doc));
+        let (link, ws) = torn(cx, &fake, 1);
+        let before = tear_counts(&fake);
+        drag_out(cx, &ws[0], "tab-1", at(1230., 300.));
+        cx.run_until_parked();
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        settled(cx, &link);
+        assert_eq!(wins(cx, &link).len(), 1);
+        assert_eq!(tear_counts(&fake), before);
+        assert_eq!(in_scope(cx, &ws[0]), ["t-l1", "t-l2", "t-l3"]);
+        assert!(!dragging(cx));
+    }
+
+    /// `lab` en version trop récente (`"v":3`) : aucune fenêtre, aucune écriture, le toast
+    /// « version plus récente » tel quel.
+    #[gpui::test]
+    fn tear_off_read_only_does_nothing(cx: &mut TestAppContext) {
+        let lab = r#"{"v":3,"tabs":[{"id":"t-l1","tree":{"terminal":"l1","active":true}},
+            {"id":"t-l2","tree":{"terminal":"l2","active":true}}],"active":"t-l1"}"#;
+        let doc = tear_doc("");
+        let fake = Fake::new(
+            cx,
+            &[("ws:lab", lab), ("ui.windows", &doc)],
+            vec![in_space("l1", "lab"), in_space("l2", "lab")],
+        );
+        let (link, ws) = torn(cx, &fake, 1);
+        let mut vcx = frame(cx, ws[0].1);
+        assert!(vcx.debug_bounds("tab-1").is_some(), "deux onglets montrés");
+        crate::tab_area::READ_ONLY_TOASTS.with(|t| t.borrow_mut().clear());
+        drag_out(cx, &ws[0], "tab-1", at(1300., 300.));
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(wins(cx, &link).len(), 1, "aucune fenêtre");
+        assert_eq!(fake.asked("LayoutSet:ws:lab"), 0);
+        let texts = crate::tab_area::READ_ONLY_TOASTS.with(|t| t.take());
+        assert_eq!(texts, [ReadOnly::TooNew.text()]);
+    }
+
+    /// Fenêtre d'onglets `w-2` (sans barre de gauche : son premier onglet touche le bord) tenant B
+    /// et C, C montré. B pressé à 2 px du bord, relâché 10 px plus loin, hors de la fenêtre : sous
+    /// `DRAG_START` depuis `press_origin`, un clic (B montré), rien d'ouvert ni d'écrit.
+    #[gpui::test]
+    fn short_drag_outside_is_not_a_tear(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton};
+        let lab = r#"{"v":2,"tabs":[{"id":"t-l1","tree":{"terminal":"l1","active":true}},
+            {"id":"t-l2","window":"w-2","tree":{"terminal":"l2","active":true}},
+            {"id":"t-l3","window":"w-2","tree":{"terminal":"l3","active":true}}],"active":"t-l1"}"#;
+        let doc = tear_doc(
+            r#",{"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l3",
+            "bounds":{"x":1300,"y":100,"w":600,"h":500},"state":"windowed"}"#,
+        );
+        let fake = Fake::new(
+            cx,
+            &[("ws:lab", lab), ("ui.windows", &doc)],
+            ["l1", "l2", "l3"]
+                .into_iter()
+                .map(|t| in_space(t, "lab"))
+                .collect(),
+        );
+        let (link, ws) = torn(cx, &fake, 2);
+        let t = &ws[1];
+        until(cx, "C montré", |cx| {
+            shown_tab(cx, t).as_deref() == Some("t-l3")
+        });
+        let before = tear_counts(&fake);
+        let mut vcx = frame(cx, t.1);
+        let tab = vcx.debug_bounds("tab-0").expect("B dans la barre");
+        let from = point(tab.left() + px(2.), tab.center().y);
+        let to = point(tab.left() - px(8.), tab.center().y);
+        assert!(to.x < px(0.), "hors de la fenêtre");
+        vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        frame(cx, t.1);
+        vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        assert!(dragging(cx), "gpui glisse dès 2 px");
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        frame(cx, t.1);
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert!(!dragging(cx));
+        assert_eq!(shown_tab(cx, t).as_deref(), Some("t-l2"), "un clic");
+        assert_eq!(wins(cx, &link).len(), 2, "rien d'ouvert");
+        assert_eq!(in_scope(cx, t), ["t-l2", "t-l3"]);
+        assert_eq!(tear_counts(&fake)[2..], before[2..]);
+    }
+
+    /// Dernier onglet de la complète (B tenu par `w-2`) lâché loin hors d'elle : il y reste,
+    /// jamais d'écran vide ; rien d'ouvert ni d'écrit.
+    #[gpui::test]
+    fn tear_off_last_full_tab_stays(cx: &mut TestAppContext) {
+        let doc = tear_doc(
+            r#",{"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l2",
+            "bounds":{"x":1300,"y":100,"w":600,"h":500},"state":"windowed"}"#,
+        );
+        let lab = r#"{"v":2,"tabs":[{"id":"t-l1","tree":{"terminal":"l1","active":true}},
+            {"id":"t-l2","window":"w-2","tree":{"terminal":"l2","active":true}}],"active":"t-l1"}"#;
+        let fake = Fake::new(
+            cx,
+            &[("ws:lab", lab), ("ui.windows", &doc)],
+            vec![in_space("l1", "lab"), in_space("l2", "lab")],
+        );
+        let (link, ws) = torn(cx, &fake, 2);
+        let before = tear_counts(&fake);
+        drag_out(cx, &ws[0], "tab-0", at(1250., 700.));
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(wins(cx, &link).len(), 2, "rien d'ouvert");
+        assert_eq!(in_scope(cx, &ws[0]), ["t-l1"]);
+        assert_eq!(tear_counts(&fake)[0], before[0], "rien d'écrit");
     }
 }

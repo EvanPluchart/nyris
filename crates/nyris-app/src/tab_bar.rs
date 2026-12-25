@@ -345,9 +345,7 @@ impl TabArea {
                 if tabs.len() > 1 {
                     items.push(Item::MoveToSplit);
                 }
-                // Le dernier onglet de la fenêtre complète y reste : jamais d'écran vide.
-                let full_last = self.scope == Scope::Full && tabs.len() < 2;
-                if !full_last {
+                if !self.full_last(cx) {
                     items.push(Item::MoveToNewWindow);
                     if !self.window_items(cx).is_empty() {
                         items.push(Item::MoveToWindow);
@@ -627,11 +625,17 @@ impl TabArea {
             .to_owned()
     }
 
+    /// Le dernier onglet de la fenêtre complète y reste (menu, commande, arrachement) : jamais
+    /// d'écran vide.
+    pub(crate) fn full_last(&self, cx: &App) -> bool {
+        self.scope == Scope::Full && self.doc.read(cx).tabs_in(&Scope::Full).len() < 2
+    }
+
     /// « Déplacer vers une nouvelle fenêtre » : `tab` dans une fenêtre d'onglets, à côté de
     /// celle-ci.
     /// Dernier onglet de la complète : rien (jamais d'écran vide).
     pub(crate) fn move_to_new_window(&mut self, tab: String, cx: &mut Context<Self>) {
-        if self.scope == Scope::Full && self.doc.read(cx).tabs_in(&Scope::Full).len() < 2 {
+        if self.full_last(cx) {
             return;
         }
         let space = self.space(cx);

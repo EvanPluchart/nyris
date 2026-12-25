@@ -349,9 +349,10 @@ impl TabArea {
     }
 
     /// Bouton gauche relâché à `position`, dans la zone ou hors d'elle (capture : avant tout
-    /// dépôt). Glisser d'onglet sous `DRAG_START` : un clic sur l'onglet pressé, rien de déposé.
-    /// Sinon la minuterie de survol s'arrête, et l'aperçu s'efface hors de sa feuille : seul le
-    /// dépôt sur elle l'emploie. Aucune écriture ici (J4c y branchera l'arrachement).
+    /// dépôt, `active_drag` encore là). Glisser d'onglet sous `DRAG_START` : un clic sur l'onglet
+    /// pressé, rien de déposé. Au-delà, hors de la fenêtre : l'arrachement (`windows::tear_off`,
+    /// différé), sauf le dernier onglet de la complète. Sinon la minuterie de survol s'arrête, et
+    /// l'aperçu s'efface hors de sa feuille : seul le dépôt sur elle l'emploie.
     pub(crate) fn released(
         &mut self,
         position: Point<Pixels>,
@@ -362,12 +363,23 @@ impl TabArea {
         self.drag.hover = None;
         if let Some(tab) = press
             && cx.has_active_drag()
-            && !started(self.press_origin(), position)
         {
-            cx.stop_active_drag(window);
-            self.drop = None;
-            self.activate(tab, window, cx);
-            return;
+            if !started(self.press_origin(), position) {
+                cx.stop_active_drag(window);
+                self.drop = None;
+                self.activate(tab, window, cx);
+                return;
+            }
+            let bounds = window.bounds();
+            let at = bounds.origin + position;
+            if !bounds.contains(&at) && !self.full_last(cx) {
+                let space = self.space(cx);
+                let from = window.window_handle();
+                let display = window.display(cx).map(|d| d.id());
+                cx.defer(move |cx| {
+                    crate::windows::tear_off(&space, &tab, from, bounds, at, display, cx)
+                });
+            }
         }
         if self.drop.is_some() && !self.drag.target.contains(&position) {
             self.drop = None;

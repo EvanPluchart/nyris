@@ -38,8 +38,6 @@ pub(crate) struct TabItem {
     pub(crate) title: String,
     pub(crate) dir: String,
     pub(crate) project_id: String,
-    /// Fenêtre d'onglets vivante qui le tient (`SpaceDoc::scope_of`), posée par `freeze`.
-    pub(crate) window: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -215,7 +213,6 @@ pub(crate) fn candidates(
                 title: titles.get(at).cloned().unwrap_or_default(),
                 dir: dirs.get(at).cloned().unwrap_or_default(),
                 project_id: item.project_id.clone(),
-                window: None,
             });
         }
     }
