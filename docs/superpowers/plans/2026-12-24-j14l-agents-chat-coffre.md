@@ -83,8 +83,11 @@ Toutes celles de J14a, et en plus :
   avec `env_literal_secret`, et l'interface propose « Mettre au coffre ». Si le coffre est `unavailable`, la phrase de
   J14i est montrée, et la valeur n'est **jamais** gardée ailleurs.
 - **Une valeur de secret n'entre jamais dans une transcription** : ni dans le chat, ni dans le journal, ni dans le
-  flux du terminal vers le téléphone. Les valeurs posées dans l'environnement d'un agent sont ajoutées au `Filter` de
-  J13a.
+  flux du terminal vers le téléphone. Les valeurs du coffre posées dans l'environnement d'un agent sont ajoutées au
+  `Filter` de J13a. **Exception dite** : une référence 1Password est résolue par `op run`, que Nyris ne voit jamais ; le
+  `Filter` ne peut donc pas la masquer. Le masquage propre d'`op run` est gardé si le Step 0 de T2 montre qu'il laisse
+  l'enfant sur un pseudo-terminal ; sinon la carte et la page disent « Référence 1Password : non masquée si l'agent
+  l'affiche ».
 - **Noms au coffre** : convention de J14i (amendée) : `agent/<agent>/<NOM>`, `chat/<id>/<NOM>`.
 - **Données d'un autre programme** (élément de trousseau de Claude Code, bases des magasins étrangers) :
   `SCOPE_LOCAL_ONLY` (règle de J14a), sur une copie instantanée pour les bases.
@@ -99,7 +102,8 @@ Toutes celles de J14a, et en plus :
 1. **Un secret écrit en clair.** Variable `OPENAI_API_KEY=sk-…` refusée ; avec le coffre indisponible, rien n'est
    écrit (ni base, ni réglage, ni journal). → T2 (`env_literal_secret_refused`, `env_vault_unavailable_no_store`).
 2. **Une valeur dans la transcription.** Carte de secret : l'agent reçoit le nom de la variable, jamais la valeur ; le
-   flux du terminal est masqué. → T4 (`secret_card_agent_sees_name_only`, `secret_value_masked_in_stream`).
+   flux du terminal masque les valeurs du coffre ; une référence 1Password porte l'avertissement dit plus haut. → T4
+   (`secret_card_agent_sees_name_only`, `secret_value_masked_in_stream`, `op_ref_warning_shown`).
 3. **Une référence `op://` résolue par Nyris.** Le lancement passe par `op run` ; aucun appel à `op read` ; le
    processus de Nyris n'a jamais la valeur. → T2 (`op_ref_launch_uses_op_run`).
 4. **Une règle d'état locale qui élargit.** Une règle locale qui retire un motif intégré ou change un état est refusée
@@ -162,7 +166,9 @@ création d'un chat), la page Agents et le panneau du chat dans l'app ; Test : `
   - ordre : environnement hérité, puis variables de l'agent, puis variables du chat ;
   - réglage d'agent `agents.<id>.env` et du chat (`ChatCreate.env`) ; l. 257 (binaire, commande, arguments : déjà J6a ;
     variables ici) ; l. 382.
-- [ ] **Step 0 :** options de `op run` dans sa documentation publique (lecture des références dans l'environnement) ;
+- [ ] **Step 0 :** options de `op run` dans sa documentation publique (lecture des références dans l'environnement ;
+  masquage de la sortie : l'enfant garde-t-il un pseudo-terminal, `isatty` vrai, pour qu'une TUI marche ? La réponse
+  décide entre masquage d'`op run` et avertissement, écrite en tête de `env.rs`) ;
   point de lancement d'un chat (J7a).
 - [ ] **Step 1 : tests rouges** : `looks_secret_cases` ; `env_literal_secret_refused` ;
   `env_vault_unavailable_no_store` ; `env_reserved_names_refused` ; `op_ref_launch_uses_op_run` (faux `op` qui
@@ -215,11 +221,12 @@ création d'un chat), la page Agents et le panneau du chat dans l'app ; Test : `
   - la CLI imprime seulement « <NOM> sera posée dans votre prochain processus » ; le prochain lancement du chat ou de
     l'agent pose la variable (T2) ;
   - la carte est rendue dans la transcription par son nom et son état, jamais avec la valeur ; la saisie est un champ
-    masqué.
+    masqué ; le choix « Référence 1Password » porte l'avertissement des Global Constraints si le masquage d'`op run`
+    n'est pas gardé.
 - [ ] **Step 0 :** comment J7 rend une carte d'outil (relevé), pour suivre le même modèle.
 - [ ] **Step 1 : tests rouges** : `secret_request_card_emitted` ; `secret_card_agent_sees_name_only` ;
   `secret_value_masked_in_stream` (la valeur, posée puis imprimée par un `echo` de l'agent, sort masquée par le
-  `Filter`) ; `secret_answer_needs_gesture` (agent → 3) ; `secret_request_expires`.
+  `Filter`) ; `secret_answer_needs_gesture` (agent → 3) ; `secret_request_expires` ; `op_ref_warning_shown`.
 - [ ] **Step 2 :** `nice -n 10 cargo build -j 3 -p nyris-pty-host -p nyris-daemon` puis
   `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-daemon -p nyris-cli -p nyris-app --
   --test-threads=3 secret_` → FAIL.

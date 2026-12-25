@@ -98,8 +98,9 @@ Ce qui en est repris : cadence et nouvel essai, délais 0 à 30 jours, `updater-
 
 Toutes celles de J14a, et en plus (amendement du 2026-12-25, profils de J14p) : l'état de mise à jour (`update/`,
 `pending.json`, `trust.json`, `bin/`) est **celui de la machine**, sous le `NYRIS_HOME` du profil par défaut, partagé par
-tous les profils nommés, puisque le paquet de l'app est unique ; chaque démon de profil compte sa santé dans ce même
-`pending.json` sous verrou de fichier ; la base, ses instantanés et `update_state` restent par profil. Puis, mot pour
+tous les profils nommés, puisque le paquet de l'app est unique ; seuls l'app et le démon du profil par défaut comptent la santé
+dans `pending.json` (`daemon_starts`, `app_launches`), pour que les démons des profils nommés n'atteignent pas le seuil
+à leur place ; la base, ses instantanés et `update_state` restent par profil. Puis, mot pour
 mot de la spec :
 - « une mise à jour posée sans que sa signature, sa somme et la signature du système aient été vérifiées ; une version
   plus ancienne posée sans geste humain ; une base migrée sans copie » : anti-objectifs.

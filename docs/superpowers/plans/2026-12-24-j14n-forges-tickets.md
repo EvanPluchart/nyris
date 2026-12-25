@@ -315,8 +315,8 @@ vues de Projects v2 de J10d ou J5d (relevées au Step 0) ; Test : `#[cfg(test)]`
 `crates/nyris-daemon/src/trackers/{linear.rs,jira.rs}` (J10e) ; Test : `#[cfg(test)]`, faux `curl`.
 
 **Interfaces :**
-- Consumes : J10e (clé d'API Linear, Jira par jeton, `Call`) ; coffre ; `open_with_system` (J9) pour ouvrir le
-  navigateur.
+- Consumes : J10e (clé d'API Linear, Jira par jeton, `Call`) ; coffre ; `config_quote` et `stdin_config` de J14i
+  (`curl_stdin.rs`) ; `open_with_system` (J9) pour ouvrir le navigateur.
 - Produces :
   - `oauth_loopback.rs` : `pub(crate) async fn one_shot(state: &str, timeout: Duration) -> Result<String /*code*/,
     v1::Error>` : `TcpListener::bind("127.0.0.1:0")`, une connexion, `httparse` sur la première requête, `GET
@@ -327,14 +327,18 @@ vues de Projects v2 de J10d ou J5d (relevées au Step 0) ; Test : `#[cfg(test)]`
     `…/refresh`) ; rafraîchissement par le démon avant expiration ; `LinearOauthDone` ;
   - Jira (l. 555) : compte `jira_basic` (nom et mot de passe au coffre, en-tête Basic par la config `-K -`) ; pièces
     jointes (722) : `POST /rest/api/<v>/issue/<clé>/attachments`, en-tête `X-Atlassian-Token: no-check`, ligne de
-    formulaire dans la config `-K -` : `form = "file=@<copie temporaire>;filename=\"<nom échappé>\""` ; taille au-delà
+    formulaire dans la config `-K -`, **deux couches d'échappement nommées** : (1) pour l'analyseur de `-F`, le nom est
+    mis entre guillemets avec `\` et `"` échappés (`filename="<nom>"`) ; (2) toute la valeur passe ensuite par
+    `config_quote` de J14i (`\`, `"`, `\n`, `\r`) : `form = <config_quote("file=@<copie temporaire>;filename=\"<nom
+    échappé pour -F>\"")>` ; taille au-delà
     de la limite du serveur → `attachment_too_large`.
 - [ ] **Step 0 :** documentation OAuth de Linear : client public avec PKCE accepté ? Redirection vers
   `http://127.0.0.1:<port>` admise ? Flux « copier le code » ? (Décision écrite en tête du fichier, et dite au
   rapport.) Échappement d'un `filename=` dans un `form` de config curl (manuel de curl, section `-F`).
 - [ ] **Step 1 : tests rouges** : `oauth_state_mismatch` ; `oauth_single_shot` ; `oauth_timeout` ;
   `oauth_loopback_only` (rien sur `0.0.0.0` ni `::`) ; `pkce_s256_vector` (vecteur de RFC 7636) ;
-  `linear_refresh_before_expiry` ; `jira_basic_not_in_argv` ; `jira_attachment_name_injection` ;
+  `linear_refresh_before_expiry` ; `jira_basic_not_in_argv` ; `jira_attachment_name_injection` (`a;type=text/html.png`, `x",file=@/etc/passwd`, et un nom avec `\noutput =
+  ~/.zshrc` : aucun fichier écrit, une seule pièce envoyée) ;
   `jira_attachment_needs_gesture`.
 - [ ] **Step 2 :** `nice -n 10 cargo build -j 3 -p nyris-pty-host -p nyris-daemon` puis
   `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-daemon -- --test-threads=3 oauth_ pkce_ linear_

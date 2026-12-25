@@ -26,7 +26,7 @@ J14k. Le second fusionné des deux garde les lignes des deux (liste de la table 
 - **Démon** :
   - `crates/nyris-daemon/src/wsl/{mod.rs,list.rs,transport.rs,paths.rs}` ;
   - `remote/transport.rs` : J11i gagne un transport `Wsl { distro }` à côté de `Ssh` ;
-  - `windows/{toast.rs,taskbar.rs,schtask.rs,elevate.rs}`.
+  - `windows/schtask.rs` (CLI) ; toasts, badge et lancement élevé vivent dans l'app.
 - **Crate neuve** : `crates/nyris-elevate` (binaire `nyris-elevate.exe`, Windows seulement), emballé par le script NSIS de
   J14a T5.
 - **pty-host** : chargement de `conpty\conpty.dll` (ConPTY livré).
@@ -66,15 +66,15 @@ Microsoft Windows Terminal (MIT) pour `conpty.dll` et `OpenConsole.exe`, déjà 
 
 | Message | Numéros pris | Réserve |
 |---|---|---|
-| `Request` | 686 `wsl_list` (READ), 687 `wsl_start` (CONTROL), 688 `wsl_install_server` (HUMAN_GESTURE), 689 `wsl_connect` (CONTROL), 690 `elevated_terminal_open` (LOCAL_ONLY + geste humain local), 691 `wsl_project_move` (CONTROL) | 692…693 |
-| `Response` | 327 `wsl_list`, 328 `wsl_server_status`, 329 `elevated_terminal` | 330 |
+| `Request` | 686 `wsl_list` (READ), 687 `wsl_start` (CONTROL), 688 `wsl_install_server` (HUMAN_GESTURE), 689 `wsl_connect` (CONTROL), 691 `wsl_project_move` (CONTROL) | 690, 692…693 |
+| `Response` | 327 `wsl_list`, 328 `wsl_server_status` | 329…330 |
 | `Event` | 131 `wsl_changed` | 132 |
 | `AppCommand` | aucun | — |
 | Champs ajoutés (J0–J13) | aucun | 490…499 |
 | Migration | `0023_wsl_hosts.sql` | — |
 
 Capacité : `wsl.v1` (`CAP_WSL`). Codes (sortie 1) : `wsl_unavailable`, `wsl_distro_unknown`, `wsl_version_1`,
-`wsl_stopped`, `elevate_refused`, `toast_unavailable`. Ils s'ajoutent à la liste de J14a (amendement porté par ce
+`wsl_stopped`, `toast_unavailable`. Ils s'ajoutent à la liste de J14a (amendement porté par ce
 commit de plan).
 
 ## Global Constraints
@@ -105,9 +105,10 @@ Toutes celles de J14a, et en plus :
 1. **Un nom de distribution qui devient une option ou une commande.** Distribution nommée `--exec`, `-u root`, `x; rm
    -rf ~` ou absente de `-l -v` : refusée avant tout `wsl.exe`. → T8 (`wsl_name_from_list_only`), T9
    (`wsl_argv_fixed_tokens`).
-2. **Une fenêtre élevée pilotable.** Aucun handle ni tube partagé avec le démon ; `ShellExecuteExW` avec `runas` et des
-   arguments validés (shell parmi une liste, dossier existant) ; refus depuis la CLI d'un agent et depuis le lien. →
-   T6 (`elevate_human_only`, `elevate_args_validated`, `elevate_no_inherited_handles`).
+2. **Une fenêtre élevée pilotable.** Le lancement vient de l'app seule, au clic : aucune requête du démon, donc aucun
+   chemin par la CLI ni par le lien. Aucun handle ni tube partagé ; `ShellExecuteExW` avec `runas` et des arguments
+   validés (shell parmi une liste, dossier existant). → T6 (`elevate_no_daemon_request`, `elevate_args_validated`,
+   `elevate_no_inherited_handles`).
 3. **Une installation WSL non vérifiée.** L'archive Linux est vérifiée contre le manifeste avant extraction. La bascule
    `current` ne se fait qu'après vérification, comme J11i. → T9 (`wsl_install_verified`).
 4. **Une reconstruction de `remote_hosts` qui perd des lignes.** Les colonnes de J11 et de J14i (`key_hw`, `key_ref`)
@@ -133,8 +134,6 @@ db.rs}`, `crates/nyris-cli/src/output.rs` ; Test : tests de `nyris-protocol`, `#
     - `WslStart { string name = 1; }`, `WslConnect { string name = 1; }` ;
     - `WslInstallServer { string name = 1; }` → `OperationStarted` (J5a), puis `WslServerStatus { string name = 1;
       string version = 2; bool running = 3; string error = 4; }` ;
-    - `ElevatedTerminalOpen { string shell = 1; string cwd = 2; }` → `ElevatedTerminal { bool launched = 1; string
-      reason = 2; }` ;
     - `WslProjectMove { string project_id = 1; string distro = 2; }` → réponse de `ProjectAdd` (J3) ;
     - `WslChanged { repeated WslDistro distros = 1; }` ;
   - `0023_wsl_hosts.sql` : reconstruction de `remote_hosts` (`PRAGMA foreign_keys=OFF` ; `CREATE TABLE remote_hosts_new`
@@ -144,11 +143,16 @@ db.rs}`, `crates/nyris-cli/src/output.rs` ; Test : tests de `nyris-protocol`, `#
   - `server.rs` : `CAP_WSL = "wsl.v1"` (annoncée sous Windows seulement) ; 686…691 → `capability_missing` jusqu'à leur
     tâche ;
   - `output.rs` : les six codes → 1.
-- [ ] **Step 0 :** numéros libres ; schéma réel de `remote_hosts` après `0022` (`sqlite3 :memory:` sur les migrations,
-  ou `PRAGMA table_info`) et ses index ; tables qui la référencent.
+- [ ] **Step 0 :** numéros libres ; schéma réel de `remote_hosts` après `0022` (`PRAGMA table_info`) et ses index ;
+  tables qui la référencent (`PRAGMA foreign_key_list` sur chaque table). **Le lanceur de migrations de `db.rs`
+  enveloppe-t-il chaque migration dans une transaction ?** SQLite ignore `PRAGMA foreign_keys=OFF` dans une
+  transaction, et `DROP TABLE remote_hosts` avec les clés étrangères actives fait un `DELETE` implicite qui cascade
+  dans les tables filles. Si oui, `0023` passe par un point d'accroche du lanceur (`foreign_keys=OFF` posé avant la
+  transaction, remis après, `foreign_key_check` vide exigé), ajouté dans cette tâche.
 - [ ] **Step 1 : tests rouges** : `sensitive_requests_classified` ; `every_request_has_explicit_scope` ;
-  `migration_0023_keeps_rows` (base semée de lignes `paired`, `ssh`, `environment` avec `key_ref` → toutes là, `wsl`
-  admis, `kind = 'x'` refusé, `foreign_key_check` vide).
+  `migration_0023_keeps_rows` (base semée de lignes `paired`, `ssh`, `environment` avec `key_ref`, **et de lignes dans
+  chaque table qui référence `remote_hosts`** → toutes là après la migration, `wsl` admis, `kind = 'x'` refusé,
+  `foreign_key_check` vide).
 - [ ] **Step 2 :** `nice -n 10 cargo build -j 3 -p nyris-pty-host -p nyris-daemon` puis
   `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-protocol -p nyris-daemon -- --test-threads=3 scope
   migration_0023` → FAIL.
@@ -264,19 +268,21 @@ Test : `#[cfg(test)]` (XML pur), `assert_cmd` sur Windows.
 
 ### Task 6 : fenêtre administrateur séparée (`nyris-elevate.exe`)
 
-**Files :** Create `crates/nyris-elevate/{Cargo.toml,src/main.rs}`, `crates/nyris-daemon/src/windows/elevate.rs` ;
+**Files :** Create `crates/nyris-elevate/{Cargo.toml,src/main.rs}`, `crates/nyris-app/src/windows/elevate.rs` ;
 Modify `Cargo.toml` racine (`members`), `crates/nyris-app/src/{commands.rs,menus.rs,palette/}`,
 `packaging/windows/` (NSIS de J14a T5 : `nyris-elevate.exe` emballé) ; Test : `#[cfg(test)]` de `elevate.rs`, CI
 Windows.
 
 **Interfaces :**
-- Consumes : ConPTY (pty-host, J2c2) et la vue de terminal de l'app (J2b) ; `confirm::human_gesture` ; identité de
-  signature (J14a : chemin A ou B).
+- Consumes : ConPTY (pty-host, J2c2) et la vue de terminal de l'app (J2b) ; identité de signature (J14a : chemin A ou
+  B).
 - Produces :
-  - `elevate.rs` (démon, bras 690) : connexion locale, genre effectif `Desktop` (J8a T4) et `human_gesture`, sinon
-    `elevate_refused` ; `shell` parmi `pwsh`, `powershell`, `cmd`, ou un shell de la liste de J14c ; `cwd` dossier
-    existant ; `ShellExecuteExW` (`lpVerb = "runas"`, `nyris-elevate.exe --shell <s> --cwd <d>`, `SEE_MASK_NOASYNC`,
-    aucun handle hérité) ; le démon n'attend rien et ne garde aucun handle ;
+  - `elevate.rs` (**app**, au clic de l'utilisateur ; spec : la fenêtre n'est jamais pilotée par le démon) :
+    `pub fn validate(shell: &str, cwd: &Path) -> Result<(), String>` (pur : `shell` parmi `pwsh`, `powershell`, `cmd`,
+    ou un shell de la liste de J14c ; `cwd` dossier existant) ; `ShellExecuteExW` (`lpVerb = "runas"`, `hwnd` = la
+    fenêtre de l'app, pour que l'invite UAC vienne au premier plan, `nyris-elevate.exe --shell <s> --cwd <d>`,
+    `SEE_MASK_NOASYNC`, aucun handle hérité) ; l'app n'attend rien et ne garde aucun handle ; refus de l'UAC → message
+    « Lancement annulé » ; le numéro 690 reste en réserve ;
   - `nyris-elevate.exe` : sa propre fenêtre ; un ConPTY local au processus ; le shell choisi ; bandeau rouge
     « Administrateur — ce mode n'est pas une frontière de sécurité contre un programme déjà lancé sous votre compte »
     (et « Lanceur non signé » au chemin B) ; aucune connexion au démon ;
@@ -289,14 +295,12 @@ Windows.
     » et le bandeau en tête sont écrits par le shell, et le rapport le signale au coordinateur ;
   - « Windows Terminal refuse de mêler onglets élevés et non élevés » (*à vérifier*, spec) : vérifier dans sa
     documentation et le citer en en-tête.
-- [ ] **Step 1 : tests rouges** : `elevate_human_only` (agent → 3, lien → `local_only`, CLI humaine dans un terminal
-  marqué → refus) ; `elevate_args_validated` (shell inconnu, `cwd` absent → refus) ; `elevate_no_inherited_handles`
-  (CI Windows : `bInheritHandles` faux, aucun tube nommé ouvert vers le démon dans le processus élevé).
-- [ ] **Step 2 :** `nice -n 10 cargo build -j 3 -p nyris-pty-host -p nyris-daemon` puis
-  `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-daemon -p nyris-elevate -- --test-threads=3
-  elevate_` → FAIL.
+- [ ] **Step 1 : tests rouges** : `elevate_no_daemon_request` (aucune variante de `Request` ne lance `nyris-elevate`)
+  ; `elevate_args_validated` (shell inconnu, `cwd` absent → refus) ; `elevate_no_inherited_handles` (CI Windows :
+  `bInheritHandles` faux, aucun tube nommé ouvert vers le démon dans le processus élevé).
+- [ ] **Step 2 :** `nice -n 10 cargo test -j 3 -p nyris-app -p nyris-elevate -- --test-threads=3 elevate_` → FAIL.
 - [ ] **Step 3 :** implémenter.
-- [ ] **Step 4 :** même commande → PASS ; clippy du workspace ; clippy Windows du démon et de `nyris-elevate`.
+- [ ] **Step 4 :** même commande → PASS ; clippy du workspace ; clippy Windows de `nyris-app` et de `nyris-elevate`.
 - [ ] **Step 5 :** commit « windows : terminal administrateur dans une fenêtre élevée séparée ».
 
 ### Task 7 : ConPTY livré

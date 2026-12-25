@@ -191,7 +191,8 @@ Toutes celles de J14a, et en plus :
 - [ ] **Step 0 :** l'endroit où `paths.rs` résout `NYRIS_HOME` ; où J14i construit le nom du service.
 - [ ] **Step 1 : tests rouges** : `profile_name_rules` ; `home_for_profiles` ; `profiles_vault_isolated` (magasin
   d'essai : même nom, deux services) ; `hello_profile_mismatch` ; `single_instance_per_profile` ;
-  `serve_profile_flag` ; `profile_delete_in_use_refused`.
+  `serve_profile_flag` ; `profile_delete_in_use_refused` ; `named_profile_daemon_not_counted` (un démon de profil
+  nommé ne touche pas `pending.json`).
 - [ ] **Step 2 :** `nice -n 10 cargo build -j 3 -p nyris-pty-host -p nyris-daemon` puis
   `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-runtime -p nyris-daemon -p nyris-cli --
   --test-threads=3 profile hello_profile single_instance_per serve_profile` → FAIL.
@@ -316,10 +317,11 @@ la page Mises à jour de J14b (`update.mode` forcé) ; Test : `#[cfg(test)]`, fi
 `#[cfg(test)]`, CI des trois OS.
 
 **Interfaces :**
-- Consumes : coffre (J14i) ; `Filter` (J13a) ; magasin de certificats du système.
+- Consumes : coffre (J14i) ; `config_quote` et `stdin_config` de J14i (`curl_stdin.rs` : échappement de `\\`, `"`,
+  `\n`, `\r`) ; `Filter` (J13a) ; magasin de certificats du système.
 - Produces :
-  - 750 : identifiants au coffre (`proxy/<hôte>`) ; `proxy-user = "<u>:<p>"` ajouté à la config `-K -` de chaque appel
-    ; jamais dans l'environnement ;
+  - 750 : identifiants au coffre (`proxy/<hôte>`) ; `proxy-user = <config_quote("<u>:<p>")>` ajouté à la config `-K -`
+    de chaque appel (un saut de ligne dans le mot de passe ne crée jamais une option) ; jamais dans l'environnement ;
   - `ca.rs` (751) : fichier PEM choisi, vérifié (au moins un certificat valide, sinon `ca_invalid`), fusionné avec le
     magasin du système dans `<NYRIS_HOME>/cache/ca-bundle.pem` (régénéré au démarrage) ; passé par `--cacert`, ou par
     `cacert = "…"` dans la config ;
@@ -329,7 +331,8 @@ la page Mises à jour de J14b (`update.mode` forcé) ; Test : `#[cfg(test)]`, fi
   export du magasin du système (macOS `security find-certificate -a -p` sur les trousseaux système, Windows
   `CertEnumCertificatesInStore`, Linux le paquet de la distribution).
 - [ ] **Step 1 : tests rouges** : `proxy_creds_not_in_argv` ; `proxy_creds_never_in_env` ; `proxy_creds_not_logged`
-  (`net_log` compris) ; `ca_merge_bundle` ; `ca_invalid_refused` ; `ca_needs_gesture`.
+  (`net_log` compris) ; `proxy_password_newline_not_option` (mot de passe `a\noutput = ~/.zshrc` : aucun fichier écrit,
+  la valeur reste une seule option) ; `ca_merge_bundle` ; `ca_invalid_refused` ; `ca_needs_gesture`.
 - [ ] **Step 2 :** `nice -n 10 cargo build -j 3 -p nyris-pty-host -p nyris-daemon` puis
   `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-daemon -- --test-threads=3 proxy_creds ca_` →
   FAIL.

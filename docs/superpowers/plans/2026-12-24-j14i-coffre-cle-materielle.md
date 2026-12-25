@@ -239,7 +239,7 @@ filter.rs` (J13a : valeurs du cache) ; Test : `#[cfg(test)]` de `store.rs` et `m
       **après** la poignée de main ; Linux sans Secret Service joignable sur le bus de session, ou démon géré lancé
       par SSH sans session graphique → `Unavailable { reason }` ;
     - `pub(crate) fn with_store(store) -> Vault` (tests) ;
-    - `pub(crate) async fn set(&self, name, value: Zeroizing<Vec<u8>>, kind, owner)` : nom `[A-Za-z0-9._/-]{1,128}`, sans `/` au
+    - `pub(crate) async fn set(&self, name, value: Zeroizing<Vec<u8>>, kind, owner)` : nom `[A-Za-z0-9._@:/-]{1,128}`, sans `/` au
       début ni à la fin, sans `//` ni segment `.` ou `..`, sinon `vault_name_invalid`. **Convention de nommage**
       (amendement du 2026-12-25, pour les plans de parité) : préfixes `projet/<id>/` (J14o), `forge/<genre>/<hôte>/<utilisateur>` (J14n),
       `agent/<agent>/` et `chat/<id>/` (J14l), `proxy/` (J14p), `navigateur/` (J14q) ; noms internes `nyris.link.*`
@@ -269,7 +269,7 @@ filter.rs` (J13a : valeurs du cache) ; Test : `#[cfg(test)]` de `store.rs` et `m
   - le démon géré de J11i, lancé par SSH, n'ouvre pas le trousseau de session : `unavailable` attendu, à vérifier en CI
     Linux par un démon lancé sans `DBUS_SESSION_BUS_ADDRESS` ;
   - crochet de mise en veille existant (`grep -rn "sleep\|NSWorkspaceWillSleep\|PrepareForSleep" crates/`).
-- [ ] **Step 1 : tests rouges** (magasin d'essai) : `vault_set_read_delete` ; `vault_name_rules` (préfixes admis, `a//b`, `/a`, `a/../b`, 129 signes refusés) ;
+- [ ] **Step 1 : tests rouges** (magasin d'essai) : `vault_set_read_delete` ; `vault_name_rules` (préfixes admis, `forge/jira/h:8080/user@x.com` admis, `a//b`, `/a`, `a/../b`, 129 signes refusés) ;
   `vault_service_per_profile` ;
   `vault_value_limit_windows` (règle pure, toutes plateformes) ; `vault_cache_expires` (horloge de `tokio`
   `test-util`) ; `vault_cache_wiped` ; `vault_unavailable_refuses_set` (magasin absent → `vault_unavailable` et la

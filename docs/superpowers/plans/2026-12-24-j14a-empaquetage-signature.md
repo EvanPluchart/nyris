@@ -177,8 +177,7 @@ des fichiers de J9.
 - J14g, J14h : aucun ;
 - J14i : `vault_unavailable`, `vault_locked`, `vault_app_only`, `vault_not_found`, `vault_name_invalid`,
   `vault_value_too_large`, `vault_test_unsupported`, `hw_key_unavailable`, `acl_repair_failed`, `key_rotate_refused` ;
-- J14j : `wsl_unavailable`, `wsl_distro_unknown`, `wsl_version_1`, `wsl_stopped`, `elevate_refused`,
-  `toast_unavailable` ;
+- J14j : `wsl_unavailable`, `wsl_distro_unknown`, `wsl_version_1`, `wsl_stopped`, `toast_unavailable` ;
 - J14k : `usage_source_invalid`, `usage_source_refused`, `foreign_store_busy`, `handoff_target_missing`,
   `endpoint_shape_changed` ;
 - J14l : `env_literal_secret`, `env_name_invalid`, `secret_request_expired`, `op_missing`, `claude_keychain_denied`,
