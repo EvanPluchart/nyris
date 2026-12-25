@@ -175,6 +175,16 @@ fn refusal_text(e: &ClientError) -> String {
         "protocol_blocked" => {
             "Transport refusé par Nyris (seuls https, http, ssh, git et file sont permis)".into()
         }
+        // J5a : le démon dit « Git 2.38 or newer required (found: <v>) ».
+        "git_too_old" => {
+            let found = message.rsplit_once("found: ").map_or("?", |(_, v)| v);
+            format!("Git 2.38 ou plus récent requis (trouvé : {})", found.trim_end_matches(')'))
+        }
+        "git_trust_required" => "Ce dépôt lance des commandes : approuvez-le d'abord".into(),
+        "git_config_unknown" => {
+            "Ce dépôt règle une commande que Nyris ne sait pas neutraliser : approuvez-le d'abord"
+                .into()
+        }
         "invalid_parent" => "Parent impossible (boucle, ou espace d'un autre projet)".into(),
         "io" => format!("Erreur d'entrée-sortie : {message}"),
         "db" => format!("Base du démon indisponible : {message}"),
@@ -477,6 +487,13 @@ mod tests {
         assert_eq!(
             error_text(&refused("git_identity_missing", "user.name unset")),
             "Identité git absente : renseignez user.name et user.email"
+        );
+        assert_eq!(
+            error_text(&refused(
+                "git_too_old",
+                "Git 2.38 or newer required (found: 2.37.1)"
+            )),
+            "Git 2.38 ou plus récent requis (trouvé : 2.37.1)"
         );
         assert_eq!(
             error_text(&refused("orca_not_found", "no profile")),
