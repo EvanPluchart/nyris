@@ -103,6 +103,9 @@ fn main() -> ExitCode {
                 }
             })
             .detach();
+            // Écritures retenues des documents partis avec leur fenêtre (celles des documents
+            // encore là partent par leur propre crochet) : attendues dans le délai de gpui.
+            cx.on_app_quit(space_doc::await_flushes).detach();
 
             let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
             let options = WindowOptions {

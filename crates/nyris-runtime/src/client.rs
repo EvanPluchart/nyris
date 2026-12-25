@@ -922,6 +922,7 @@ async fn handshake(
             nyris_protocol::CAP_PROJECT.into(),
             nyris_protocol::CAP_LAYOUT_WORKSPACE.into(),
             nyris_protocol::CAP_WORKTREE.into(),
+            nyris_protocol::CAP_LAYOUT_TABS.into(),
         ],
         auth: Some(Auth::LocalToken(token.to_vec())),
     });

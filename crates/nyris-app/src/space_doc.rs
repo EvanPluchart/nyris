@@ -1,29 +1,37 @@
-//! Document d'un espace (`main`, `ws:<id>`, `floating`) : la disposition enregistrée par le démon
-//! (`nyris_runtime::layout`), dont il est le seul écrivain dans l'app. Sans fenêtre : les vues
-//! (`Workspace`) l'observent et s'accordent à son arbre.
+//! Document d'un espace (`main`, `ws:<id>`, `floating`) : la disposition enregistrée par le démon,
+//! onglets v2 (`nyris_runtime::tabs`) ou arbre nu (`nyris_runtime::layout`), dont il est le seul
+//! écrivain dans l'app. Sans fenêtre : les vues (`Workspace`) l'observent et montrent son onglet
+//! actif.
 //!
-//! Toute modification (insertion, retrait, panneau actif, fin de glissement d'un séparateur) est
-//! écrite au démon, une écriture à la fois et dans l'ordre. Le démon renvoie chaque écriture à
-//! toutes les connexions (`LayoutChanged`) : les nôtres, reconnues dans la file `written`, sont
-//! ignorées ; les autres (`nyris term new`, une autre fenêtre) sont accordées à la liste des
+//! Toute modification (insertion, retrait, panneau ou onglet actif, fin de glissement d'un
+//! séparateur) est écrite au démon, une écriture à la fois et dans l'ordre. Le démon renvoie chaque
+//! écriture à toutes les connexions (`LayoutChanged`) : les nôtres, reconnues dans la file `written`,
+//! sont ignorées ; les autres (`nyris term new`, une autre fenêtre) sont accordées à la liste des
 //! terminaux.
 //!
-//! Chaque écriture porte la version de la disposition sur laquelle elle se fonde ; l'écrivain enchaîne
-//! la suivante sur la version rendue. Une écriture d'ailleurs passée entre-temps la fait refuser
-//! (`conflict`) : nos écritures en file, périmées, sont jetées, la disposition relue et accordée aux
-//! terminaux (le panneau ajouté ailleurs, vivant, revient), puis réécrite.
+//! Chaque écriture porte la version du document sur laquelle elle se fonde ; l'écrivain enchaîne la
+//! suivante sur la version rendue. Une écriture d'ailleurs passée entre-temps la fait refuser
+//! (`conflict`) : nos écritures en file, périmées, sont jetées, le document relu et accordé aux
+//! terminaux (le panneau ajouté ailleurs, vivant, revient), puis réécrit.
+//!
+//! Format (spec J4 §5.2, §5.3) : onglets v2 si le démon annonce `layout.tabs.v1` (un arbre nu lu
+//! n'est réécrit en v2 qu'à une vraie modification) ; sinon, et toujours pour le flottant, arbre nu.
+//! Un document qu'on ne sait pas écrire (plus récent, illisible, v2 sur un démon sans la capacité)
+//! est en lecture seule : montré, jamais écrit, même au geste.
 
 use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use gpui::{Context, EventEmitter, SharedString, Task};
+use gpui::{App, AppContext, Context, EventEmitter, Global, SharedString, Subscription, Task};
 use gpui_kit::component::notification::Notification;
 use nyris_protocol::v1;
 use nyris_protocol::v1::event::Kind;
 use nyris_runtime::client::{ClientError, Connection};
-use nyris_runtime::layout::{self, Axis, Node};
+use nyris_runtime::layout::{self, Axis, LayoutError, Node};
+use nyris_runtime::tabs::{self, Doc, Tab};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::gpui_tokio::{JoinError, Tokio};
@@ -31,8 +39,8 @@ use crate::menus::show_toast;
 
 /// Taille d'un terminal créé sans panneau actif pour la donner.
 pub(crate) const DEFAULT_SIZE: (u16, u16) = (80, 24);
-/// Panneau actif changé à la souris (clic, survol) : écrit au démon après ce délai sans autre
-/// changement ; un balayage de la souris sur les panneaux n'écrit qu'une fois.
+/// Panneau ou onglet rendu actif (clic, survol, changement d'onglet) : écrit au démon après ce délai
+/// sans autre changement ; un balayage de la souris sur les panneaux n'écrit qu'une fois.
 pub(crate) const ACTIVE_SAVE_DELAY: Duration = Duration::from_millis(300);
 
 /// Canal de l'écrivain des dispositions, sa tâche Tokio et celle qui relit la disposition après un
@@ -56,6 +64,51 @@ pub(crate) fn lock(written: &Written) -> MutexGuard<'_, VecDeque<Pending>> {
     written.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Forme écrite.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Format {
+    /// Arbre nu (J2/J3) : flottant, ou démon sans `layout.tabs.v1`.
+    Bare,
+    /// Onglets v2.
+    V2,
+}
+
+/// Pourquoi un document n'est jamais écrit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ReadOnly {
+    /// Version plus récente que celle que ce client sait écrire.
+    TooNew,
+    /// JSON abîmé ou de forme inconnue (nu compris, changement de J2a qui l'écrasait au geste).
+    Unreadable,
+    /// Onglets v2 sur un démon sans `layout.tabs.v1` : il n'a pas la garde des vieux clients.
+    OldDaemon,
+}
+
+impl ReadOnly {
+    /// Texte du toast.
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            ReadOnly::TooNew => "Ces onglets viennent d'une version plus récente de Nyris",
+            ReadOnly::Unreadable => {
+                "Disposition illisible : laissée telle quelle, rien n'est enregistré"
+            }
+            ReadOnly::OldDaemon => "Démon trop ancien : onglets et fenêtres indisponibles",
+        }
+    }
+}
+
+/// Où placer un terminal neuf.
+pub(crate) enum Placement {
+    /// Nouvel onglet en fin de barre, actif.
+    Tab,
+    /// Après `target` de l'onglet `tab`, le long de `axis`.
+    Split {
+        tab: String,
+        target: String,
+        axis: Axis,
+    },
+}
+
 /// Dernier chargement accordé, lu par les vues : un rechargement (focus, champ) se distingue d'une
 /// autre modification.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -68,6 +121,16 @@ pub(crate) struct Loaded {
     pub(crate) created: bool,
 }
 
+/// Activation pas encore écrite, rejouée sur un document relu.
+#[derive(Default)]
+struct Held {
+    /// Panneau rendu actif dans son onglet.
+    pane: Option<String>,
+    /// Onglet rendu actif, et l'actif d'avant : un document relu dont l'actif a changé entre-temps
+    /// (la CLI) garde le sien, juste après celui-ci dans `mru`.
+    tab: Option<(String, Option<String>)>,
+}
+
 pub(crate) enum DocEvent {
     /// Terminal créé et placé ; `focus` : son panneau prend le focus.
     Inserted { pane: String, focus: bool },
@@ -76,6 +139,8 @@ pub(crate) enum DocEvent {
     /// L'espace tenu n'existe plus chez le démon (`unknown_workspace` à la création d'un terminal) :
     /// la coquille revient à la principale.
     SpaceGone,
+    /// Document en lecture seule : au chargement (une fois par connexion), puis à chaque geste refusé.
+    ReadOnly(ReadOnly),
 }
 
 impl EventEmitter<DocEvent> for SpaceDoc {}
@@ -87,7 +152,13 @@ pub(crate) struct SpaceDoc {
     /// Dossier de l'espace (`ws:<id>`) : celui d'un terminal créé sans panneau actif ; vide pour la
     /// principale et le flottant.
     dir: String,
-    pub(crate) tree: Option<Node>,
+    /// Onglets ; en `Bare`, un seul, qui porte l'arbre. Sans onglet mais présent : la racine lue,
+    /// clés inconnues gardées.
+    pub(crate) doc: Option<Doc>,
+    format: Format,
+    read_only: Option<ReadOnly>,
+    /// Lecture seule déjà annoncée sur cette connexion.
+    warned: bool,
     pub(crate) conn: Option<Arc<Connection>>,
     /// Nos dispositions écrites, dans l'ordre, dont l'écho n'est pas encore revenu : deux écritures
     /// rapides X puis Y ne font pas prendre l'écho de X pour un changement venu d'ailleurs.
@@ -103,10 +174,13 @@ pub(crate) struct SpaceDoc {
     /// Le premier chargement donne le focus au panneau actif (lancement de l'app) ; faux pour un
     /// espace monté sans focus (retour à `main` quand l'espace affiché disparaît).
     launch_focus: bool,
-    /// Panneau rendu actif à la souris et son écriture différée (`ACTIVE_SAVE_DELAY`) ; seule une
-    /// écriture envoyée de l'arbre l'efface.
-    active_save: Option<(String, Task<()>)>,
-    /// Caché (terminal flottant) : rien de relu ; l'arbre, la connexion et l'écrivain restent.
+    /// Activation retenue et son écriture différée (`ACTIVE_SAVE_DELAY`) ; seule une écriture
+    /// envoyée du document l'efface.
+    active_save: Option<(Held, Task<()>)>,
+    /// Onglet d'un champ qui a le focus (`set_active_local`) : montré ici à la place de l'actif,
+    /// jamais écrit.
+    local_tab: Option<String>,
+    /// Caché (terminal flottant) : rien de relu ; le document, la connexion et l'écrivain restent.
     parked: bool,
     /// Terminaux demandés au démon, pas encore placés : un panneau arrive. Tant qu'il y en a, le
     /// lancement n'en demande pas un autre et l'arbre vidé n'annonce pas `Emptied`.
@@ -115,6 +189,9 @@ pub(crate) struct SpaceDoc {
     /// attendu.
     pub(crate) list: Vec<v1::TerminalInfo>,
     pub(crate) loaded: Loaded,
+    /// Vidage à la sortie de l'app et à la libération (fenêtre fermée), posés à la première
+    /// connexion.
+    hooks: Vec<Subscription>,
 }
 
 impl SpaceDoc {
@@ -123,9 +200,9 @@ impl SpaceDoc {
         Self::new(layout::MAIN.into(), String::new())
     }
 
-    /// Terminal flottant : ses terminaux sont créés `background` (la principale ne les adopte pas) et
-    /// il n'adopte aucun terminal. À n'ouvrir que si le démon annonce `CAP_LAYOUT_NAMED` : un ancien
-    /// démon écrirait sa disposition sur la principale.
+    /// Terminal flottant : arbre nu toujours ; ses terminaux sont créés `background` (la principale
+    /// ne les adopte pas) et il n'adopte aucun terminal. À n'ouvrir que si le démon annonce
+    /// `CAP_LAYOUT_NAMED` : un ancien démon écrirait sa disposition sur la principale.
     pub(crate) fn floating() -> Self {
         Self::new(layout::FLOATING.into(), String::new())
     }
@@ -136,7 +213,10 @@ impl SpaceDoc {
         Self {
             name,
             dir,
-            tree: None,
+            doc: None,
+            format: Format::Bare,
+            read_only: None,
+            warned: false,
             conn: None,
             written: Written::default(),
             version: Arc::default(),
@@ -144,10 +224,12 @@ impl SpaceDoc {
             launched: false,
             launch_focus: true,
             active_save: None,
+            local_tab: None,
             parked: false,
             creating: 0,
             list: Vec::new(),
             loaded: Loaded::default(),
+            hooks: Vec::new(),
         }
     }
 
@@ -155,6 +237,20 @@ impl SpaceDoc {
     pub(crate) fn launch_focus(mut self, focus: bool) -> Self {
         self.launch_focus = focus;
         self
+    }
+
+    /// Onglet montré : celui d'un champ qui a le focus, sinon l'actif.
+    pub(crate) fn shown(&self) -> Option<&Tab> {
+        let doc = self.doc.as_ref()?;
+        self.local_tab
+            .as_deref()
+            .and_then(|t| doc.tab(t))
+            .or_else(|| doc.active_tab())
+    }
+
+    /// Arbre de l'onglet montré.
+    pub(crate) fn tree(&self) -> Option<&Node> {
+        self.shown().map(|t| &t.tree)
     }
 
     /// Caché : rien n'est relu ; réaffiché comme au lancement (disposition vide, ou ne gardant que des
@@ -170,8 +266,8 @@ impl SpaceDoc {
         self.load(None, true, cx)
     }
 
-    /// Connexion (re)faite : disposition et terminaux relus. `focus` : le panneau actif prend le
-    /// focus une fois chargé. La tâche rendue finit une fois tout accordé.
+    /// Connexion (re)faite : format choisi, disposition et terminaux relus. `focus` : le panneau actif
+    /// prend le focus une fois chargé. La tâche rendue finit une fois tout accordé.
     pub(crate) fn connected(
         &mut self,
         conn: Arc<Connection>,
@@ -179,6 +275,27 @@ impl SpaceDoc {
         cx: &mut Context<Self>,
     ) -> Task<()> {
         self.disconnected(cx);
+        if self.hooks.is_empty() {
+            // Sortie de l'app : l'écriture retenue part, attendue dans le délai de gpui. Fenêtre
+            // fermée (le document part avec elle, son écrivain aussi) : elle part de même, attendue
+            // par le crochet de sortie de `main` (`await_flushes`).
+            self.hooks = vec![
+                cx.on_app_quit(|doc, cx| doc.flush(cx)),
+                cx.on_release(|doc, cx| {
+                    if doc.active_save.is_some() {
+                        let flush = doc.flush(cx);
+                        cx.default_global::<Flushing>().0.push(flush);
+                    }
+                }),
+            ];
+        }
+        self.format =
+            if self.name != layout::FLOATING && conn.supports(nyris_protocol::CAP_LAYOUT_TABS) {
+                Format::V2
+            } else {
+                Format::Bare
+            };
+        self.warned = false;
         let (tx, mut rx) = unbounded_channel::<String>();
         let (reload_tx, mut reload_rx) = unbounded_channel::<()>();
         let writer = conn.clone();
@@ -252,14 +369,19 @@ impl SpaceDoc {
     ) -> Option<Task<()>> {
         match event.kind.as_ref()? {
             Kind::TerminalExited(exit) if exit.code == Some(0) => {
-                // Sorti proprement : le démon l'oublie, puis le panneau se ferme. Caché : relu au
-                // réaffichage.
-                let known = !self.parked
-                    && self
-                        .tree
-                        .as_ref()
-                        .is_some_and(|t| t.panes().contains(&exit.terminal_id.as_str()));
+                // Sorti proprement, dans n'importe quel onglet : le démon l'oublie, puis le panneau se
+                // ferme. Caché : relu au réaffichage.
+                let known = !self.parked && self.tab_of(&exit.terminal_id).is_some();
                 known.then(|| self.forget_exited(exit.terminal_id.clone(), cx))
+            }
+            Kind::TerminalBell(bell) => {
+                // Onglet caché : non lu, écrit seulement en passant de faux à vrai.
+                let tab = self.tab_of(&bell.terminal_id)?;
+                if self.doc.as_mut()?.set_unread(&tab) {
+                    self.save();
+                    cx.notify();
+                }
+                None
             }
             Kind::LayoutChanged(changed) => {
                 // Une autre disposition (vide : `main`, d'un ancien démon).
@@ -274,14 +396,14 @@ impl SpaceDoc {
                 if own_echo(&mut lock(&self.written), &changed.tree_json)
                     || changed.tree_json == self.json()
                 {
-                    // Notre écho, ou notre arbre : sa version est la nôtre, même avant la réponse
+                    // Notre écho, ou notre document : sa version est la nôtre, même avant la réponse
                     // de l'écrivain.
                     self.version.fetch_max(changed.version, Ordering::SeqCst);
                     return None;
                 }
-                // Venue d'ailleurs : sa version n'est adoptée qu'avec l'arbre, par `load` juste
+                // Venue d'ailleurs : sa version n'est adoptée qu'avec le document, par `load` juste
                 // avant `apply` ; d'ici là, une écriture de l'app se fonde sur l'ancienne et est
-                // refusée au lieu d'écraser cet arbre.
+                // refusée au lieu d'écraser ce document.
                 let layout = v1::Layout {
                     tree_json: changed.tree_json.clone(),
                     version: changed.version,
@@ -293,25 +415,202 @@ impl SpaceDoc {
         }
     }
 
-    /// Nouveau terminal après le panneau actif, le long de `axis`, dans `cwd` (vide : le dossier de
-    /// l'espace, sinon celui que choisit le démon, le dossier personnel pour la principale), à la
-    /// taille `size`. `focus` : le panneau neuf prend le focus.
+    /// Onglet du panneau `terminal`.
+    fn tab_of(&self, terminal: &str) -> Option<String> {
+        Some(self.doc.as_ref()?.tab_of(terminal)?.to_owned())
+    }
+
+    /// `f` sur le document ; écrit s'il rend vrai. Lecture seule : refusé, annoncé.
+    pub(crate) fn update(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Doc) -> bool,
+    ) -> bool {
+        if self.refused(cx) {
+            return false;
+        }
+        let Some(doc) = &mut self.doc else {
+            return false;
+        };
+        if !f(doc) {
+            return false;
+        }
+        self.save();
+        cx.notify();
+        true
+    }
+
+    /// `f` sur l'arbre de l'onglet montré ; écrit s'il rend vrai.
+    pub(crate) fn update_shown(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Node) -> bool,
+    ) -> bool {
+        let Some(tab) = self.shown().map(|t| t.id.clone()) else {
+            return false;
+        };
+        self.update(cx, |doc| doc.tab_mut(&tab).is_some_and(|t| f(&mut t.tree)))
+    }
+
+    /// Arbre posé tel quel, en un onglet (tests).
+    #[cfg(test)]
+    pub(crate) fn set_tree(&mut self, tree: Option<Node>) {
+        self.doc = bare(tree);
+    }
+
+    /// Lecture seule : le geste est refusé et l'annonce revient.
+    fn refused(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(kind) = self.read_only else {
+            return false;
+        };
+        cx.emit(DocEvent::ReadOnly(kind));
+        true
+    }
+
+    /// Onglet `tab` rendu actif (non lu effacé) ; écrit après `ACTIVE_SAVE_DELAY` sans autre
+    /// changement, rejoué sur un document relu d'ici là.
+    pub(crate) fn activate(&mut self, tab: &str, cx: &mut Context<Self>) {
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let before = doc.active.clone();
+        if before.as_deref() == Some(tab) || !doc.activate(tab) {
+            return;
+        }
+        self.local_tab = None;
+        let held = self
+            .active_save
+            .take()
+            .map(|(held, _)| held)
+            .unwrap_or_default();
+        self.hold(
+            Held {
+                tab: Some((tab.to_owned(), before)),
+                ..held
+            },
+            cx,
+        );
+    }
+
+    /// Panneau `id` rendu actif à la souris (son onglet aussi) : écrit après `ACTIVE_SAVE_DELAY` sans
+    /// autre changement.
+    pub(crate) fn activate_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab_of(id) else {
+            return;
+        };
+        if self
+            .doc
+            .as_ref()
+            .and_then(Doc::active_tab)
+            .map(|t| t.id.as_str())
+            != Some(&tab)
+        {
+            // Panneau d'un onglet tenu par un champ : l'onglet redevient l'actif.
+            self.activate(&tab, cx);
+        }
+        self.local_tab = None;
+        let Some(tree) = self
+            .doc
+            .as_mut()
+            .and_then(|d| d.tab_mut(&tab))
+            .map(|t| &mut t.tree)
+        else {
+            return;
+        };
+        if tree.active() == Some(id) || !tree.set_active(id) {
+            return;
+        }
+        let held = self
+            .active_save
+            .take()
+            .map(|(held, _)| held)
+            .unwrap_or_default();
+        self.hold(
+            Held {
+                pane: Some(id.to_owned()),
+                ..held
+            },
+            cx,
+        );
+    }
+
+    /// Activation `held` retenue : écrite après `ACTIVE_SAVE_DELAY`. Lecture seule : locale.
+    fn hold(&mut self, held: Held, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ACTIVE_SAVE_DELAY).await;
+            this.update(cx, |doc, _| doc.save()).ok();
+        });
+        self.active_save = Some((held, task));
+        cx.notify();
+    }
+
+    /// Panneau `pane` de l'onglet `tab`, où un champ a le focus (recherche, renommage, menu) : montré
+    /// et actif ici, jamais écrit pour lui-même ; sinon ⌘W, la recherche et le titre viseraient un
+    /// autre panneau que celui du champ, et le focus serait pris au champ (règle J2c1).
+    pub(crate) fn set_active_local(&mut self, tab: &str, pane: &str) {
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let Some(shown) = doc.tab_mut(tab) else {
+            return;
+        };
+        shown.tree.set_active(pane);
+        self.local_tab = (doc.active.as_deref() != Some(tab)).then(|| tab.to_owned());
+    }
+
+    /// Plus de champ focalisé : l'onglet actif est de nouveau montré.
+    pub(crate) fn clear_local(&mut self) {
+        self.local_tab = None;
+    }
+
+    /// Après le panneau actif de l'onglet montré, le long de `axis` ; sans panneau, un onglet neuf.
+    pub(crate) fn after_active(&self, axis: Axis) -> Placement {
+        match (self.shown(), self.tree().and_then(Node::active)) {
+            (Some(tab), Some(target)) => Placement::Split {
+                tab: tab.id.clone(),
+                target: target.to_owned(),
+                axis,
+            },
+            _ => Placement::Tab,
+        }
+    }
+
+    /// Nouveau terminal placé selon `placement`, dans `cwd` (vide : le dossier de l'espace, sinon
+    /// celui que choisit le démon, le dossier personnel pour la principale), à la taille `size`.
+    /// `focus` : le panneau neuf prend le focus. Refusé en lecture seule (aucun terminal créé : il
+    /// serait adopté plus tard sans que l'utilisateur le voie) et au-delà des bornes.
     pub(crate) fn create(
         &mut self,
-        axis: Axis,
+        placement: Placement,
         focus: bool,
-        cwd: String,
+        cwd: Option<String>,
         (cols, rows): (u16, u16),
         cx: &mut Context<Self>,
     ) {
+        if self.refused(cx) {
+            return;
+        }
         let Some(conn) = self.conn.clone() else {
             return;
         };
-        let cwd = if cwd.is_empty() {
-            self.dir.clone()
-        } else {
-            cwd
+        let full = match (&placement, &self.doc) {
+            (Placement::Tab, Some(doc)) => {
+                (self.format == Format::V2 && !doc.can_add_tab()).then_some("200 onglets au plus")
+            }
+            (Placement::Split { tab, .. }, Some(doc)) => doc
+                .tab(tab)
+                .is_some_and(|t| !t.can_split())
+                .then_some("64 panneaux au plus"),
+            _ => None,
         };
+        if let Some(full) = full {
+            struct Full;
+            show_toast(Notification::warning(full).id::<Full>(), cx);
+            return;
+        }
+        let cwd = cwd
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| self.dir.clone());
         let (cols, rows) = if cols == 0 || rows == 0 {
             DEFAULT_SIZE
         } else {
@@ -339,7 +638,7 @@ impl SpaceDoc {
                 Ok(Ok(id)) => {
                     this.update(cx, |doc, cx| {
                         doc.creating -= 1;
-                        doc.insert(id, axis, focus, cx)
+                        doc.insert(id, placement, focus, cx)
                     })
                     .ok();
                     return;
@@ -355,7 +654,7 @@ impl SpaceDoc {
             this.update(cx, |doc, cx| {
                 doc.creating -= 1;
                 // Plus rien à attendre et plus aucun panneau : vide.
-                if doc.tree.is_none() && doc.creating == 0 {
+                if doc.tree().is_none() && doc.creating == 0 {
                     cx.emit(DocEvent::Emptied);
                 }
                 if gone {
@@ -372,54 +671,16 @@ impl SpaceDoc {
         .detach();
     }
 
-    /// Tue le terminal `id` et retire son panneau, une écriture.
+    /// Tue le terminal `id` et retire son panneau, une écriture. Lecture seule : refusé.
     pub(crate) fn close_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.refused(cx) {
+            return;
+        }
         self.kill(id, cx);
         self.remove_pane(id, cx);
     }
 
-    /// `f` sur l'arbre ; écrit s'il rend vrai.
-    pub(crate) fn update(
-        &mut self,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut Node) -> bool,
-    ) -> bool {
-        let Some(tree) = &mut self.tree else {
-            return false;
-        };
-        if !f(tree) {
-            return false;
-        }
-        self.save();
-        cx.notify();
-        true
-    }
-
-    /// Panneau `id` rendu actif à la souris : écrit après `ACTIVE_SAVE_DELAY` sans autre changement.
-    pub(crate) fn activate_pane(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(tree) = &mut self.tree else {
-            return;
-        };
-        if tree.active() == Some(id) || !tree.set_active(id) {
-            return;
-        }
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(ACTIVE_SAVE_DELAY).await;
-            this.update(cx, |doc, _| doc.save()).ok();
-        });
-        self.active_save = Some((id.to_owned(), task));
-        cx.notify();
-    }
-
-    /// Panneau d'un champ qui a le focus (recherche, renommage, menu) : actif ici, jamais écrit pour
-    /// lui-même ; sinon ⌘W, la recherche et le titre viseraient un autre panneau que celui du champ.
-    pub(crate) fn set_active_local(&mut self, pane: &str) {
-        if let Some(tree) = &mut self.tree {
-            tree.set_active(pane);
-        }
-    }
-
-    /// Relit les terminaux, et la disposition sauf si `layout` est donnée, puis accorde l'arbre.
+    /// Relit les terminaux, et la disposition sauf si `layout` est donnée, puis accorde le document.
     pub(crate) fn load(
         &mut self,
         layout: Option<v1::Layout>,
@@ -445,7 +706,7 @@ impl SpaceDoc {
                         return;
                     }
                     // Plus ancienne que la version connue (relue avant une écriture, ou événement
-                    // dépassé) : son arbre n'est pas repris ; le nôtre est accordé à la liste.
+                    // dépassé) : son document n'est pas repris ; le nôtre est accordé à la liste.
                     let json = if layout.version < doc.version.load(Ordering::SeqCst) {
                         doc.json()
                     } else {
@@ -461,7 +722,29 @@ impl SpaceDoc {
         })
     }
 
-    /// Accorde la disposition `json` à la liste des terminaux du démon.
+    /// Document `json` lu : `Err` s'il est en lecture seule pour ce client.
+    fn read(&self, json: &str) -> Result<Option<Doc>, ReadOnly> {
+        let version = layout::doc_version(json);
+        if version > tabs::DOC_VERSION {
+            return Err(ReadOnly::TooNew);
+        }
+        let unreadable = |e: LayoutError| {
+            tracing::warn!("{e}");
+            match e {
+                LayoutError::TooNew(_) => ReadOnly::TooNew,
+                LayoutError::Unreadable(_) => ReadOnly::Unreadable,
+            }
+        };
+        match self.format {
+            Format::V2 => tabs::parse_doc(json).map_err(unreadable),
+            // Flottant v2 : écrit par une version qui sait lui donner des onglets.
+            Format::Bare if version >= 2 && self.name == layout::FLOATING => Err(ReadOnly::TooNew),
+            Format::Bare if version >= 2 => Err(ReadOnly::OldDaemon),
+            Format::Bare => layout::parse(json).map(bare).map_err(unreadable),
+        }
+    }
+
+    /// Accorde le document `json` à la liste des terminaux du démon ; l'écrit s'il en diffère.
     pub(crate) fn apply(
         &mut self,
         json: &str,
@@ -469,17 +752,18 @@ impl SpaceDoc {
         focus: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut unreadable = false;
-        // Lue pendant que nos écritures sont en route (venue d'ailleurs, ou relue) : elles passeront
-        // après elle chez le démon, c'est notre arbre qui reste (complété des terminaux ajoutés).
-        let base = if !lock(&self.written).is_empty() {
-            self.tree.clone()
-        } else {
-            layout::parse(json).unwrap_or_else(|e| {
-                tracing::warn!("{e}");
-                unreadable = true;
-                None
-            })
+        let stored = self.read(json);
+        let read_only = stored.as_ref().err().copied();
+        let tabbed = self.format == Format::V2 || read_only == Some(ReadOnly::OldDaemon);
+        let base = match &stored {
+            // Lu pendant que nos écritures sont en route (venu d'ailleurs, ou relu) : elles passeront
+            // après lui chez le démon, c'est notre document qui reste (complété des terminaux
+            // ajoutés).
+            Ok(_) if !lock(&self.written).is_empty() => self.doc.clone(),
+            Ok(doc) => doc.clone(),
+            // Montré sans être jamais écrit : ses onglets s'il se lit, sinon les terminaux.
+            Err(ReadOnly::OldDaemon) => tabs::parse_doc(json).ok().flatten(),
+            Err(_) => None,
         };
         // Sortis avec 0 : leur panneau reste (à sa place, même vue) jusqu'à la réponse du démon, qui
         // l'oublie (le panneau se ferme alors) ou répond qu'un autre client l'a relancé. Code masqué
@@ -493,19 +777,42 @@ impl SpaceDoc {
                 t
             })
             .collect();
-        let (mut tree, _) = layout::reconcile(base, &held);
-        // Panneau rendu actif à la souris, pas encore écrit : il le reste dans l'arbre relu (la
-        // structure d'un autre client est gardée), écrit plus bas s'il diffère.
-        if let (Some(tree), Some((id, _))) = (&mut tree, &self.active_save) {
-            tree.set_active(id);
+        let mut doc = if tabbed {
+            // Plus aucun onglet : la racine lue reste, clés inconnues gardées.
+            let empty = base.clone().map(|mut d| {
+                d.tabs.clear();
+                d.active = None;
+                d.mru.clear();
+                d
+            });
+            tabs::reconcile_doc(base, &held).0.or(empty)
+        } else {
+            let tree = base.and_then(|d| d.tabs.into_iter().next()).map(|t| t.tree);
+            bare(layout::reconcile(tree, &held).0)
+        };
+        // Activation retenue, pas encore écrite : rejouée sur le document relu (la structure d'un
+        // autre client est gardée), écrite plus bas s'il diffère. L'actif d'un document étranger qui a
+        // changé entre-temps (la CLI) passe ensuite : l'onglet de l'utilisateur juste avant lui dans
+        // `mru`.
+        if let (Some(doc), Some((held, _))) = (&mut doc, &self.active_save) {
+            if let Some(pane) = &held.pane
+                && let Some(tab) = doc.tab_of(pane).map(str::to_owned)
+                && let Some(tab) = doc.tab_mut(&tab)
+            {
+                tab.tree.set_active(pane);
+            }
+            if let Some((tab, before)) = &held.tab {
+                let foreign = doc.active.clone();
+                doc.activate(tab);
+                if let Some(foreign) = foreign.filter(|f| Some(f) != before.as_ref()) {
+                    doc.activate(&foreign);
+                }
+            }
         }
-        // Ce qui s'écrit : l'arbre rapproché ; l'actif d'un champ (`set_active_local`) n'y est pas.
-        let to_write = tree.as_ref().map(layout::to_json).unwrap_or_default();
-        let finished: Vec<String> = tree
-            .as_ref()
-            .map(|t| t.panes())
-            .unwrap_or_default()
-            .into_iter()
+        let finished: Vec<String> = doc
+            .iter()
+            .flat_map(|d| &d.tabs)
+            .flat_map(|t| t.tree.panes())
             .filter(|id| list.iter().any(|t| t.terminal_id == *id && exited_zero(t)))
             .map(str::to_owned)
             .collect();
@@ -514,20 +821,35 @@ impl SpaceDoc {
         }
         let launching = !self.launched;
         self.launched = true;
-        self.tree = tree;
+        // Ce qui s'écrit : le document accordé ; un arbre nu lu n'est réécrit en v2 qu'à une vraie
+        // modification (documents comparés, pas leur texte) ; l'actif d'un champ
+        // (`set_active_local`) n'y est pas.
+        let changed = match (&stored, self.format) {
+            (Ok(_), Format::Bare) => bare_json(&doc) != json,
+            (Ok(stored), Format::V2) => doc != *stored,
+            (Err(_), _) => false,
+        };
+        self.doc = doc;
         self.list = list.to_vec();
-        // Une disposition illisible n'est jamais écrasée d'office : la prochaine modification
-        // l'écrira.
-        if !unreadable && to_write != json {
-            self.save_json(to_write);
+        self.read_only = read_only;
+        if let Some(kind) = read_only
+            && !std::mem::replace(&mut self.warned, true)
+        {
+            cx.emit(DocEvent::ReadOnly(kind));
         }
-        let only_finished = self
-            .tree
-            .as_ref()
-            .is_none_or(|t| t.panes().iter().all(|p| finished.iter().any(|f| f == p)));
+        if changed {
+            self.save();
+        }
+        let only_finished = self.doc.iter().flat_map(|d| &d.tabs).all(|t| {
+            t.tree
+                .panes()
+                .iter()
+                .all(|p| finished.iter().any(|f| f == p))
+        });
         let focus = focus || (launching && self.launch_focus);
         // Un terminal déjà demandé (montré, caché, remontré avant sa création) : c'est lui qui arrive.
-        let create = launching && only_finished && self.creating == 0;
+        // Lecture seule : aucun.
+        let create = launching && only_finished && self.creating == 0 && read_only.is_none();
         self.loaded = Loaded {
             count: self.loaded.count + 1,
             focus,
@@ -537,50 +859,106 @@ impl SpaceDoc {
             // Au lancement, jamais d'écran vide : un terminal (spec §2, objectif 3), même si les
             // seuls panneaux, sortis avec 0, vont se fermer ; dans le dossier du panneau actif.
             let cwd = self
-                .tree
-                .as_ref()
+                .tree()
                 .and_then(Node::active)
                 .and_then(|a| list.iter().find(|t| t.terminal_id == a))
-                .map(|t| t.cwd.clone())
-                .unwrap_or_default();
-            self.create(Axis::H, focus, cwd, DEFAULT_SIZE, cx);
+                .map(|t| t.cwd.clone());
+            self.create(Placement::Tab, focus, cwd, DEFAULT_SIZE, cx);
         }
         cx.notify();
     }
 
-    /// Terminal créé par `create` : placé après le panneau actif, focalisé si `focus`.
-    pub(crate) fn insert(&mut self, id: String, axis: Axis, focus: bool, cx: &mut Context<Self>) {
-        let tree = match self.tree.clone() {
-            // Déjà ajouté par une resynchronisation venue entre-temps : il devient actif.
-            Some(mut tree) if tree.panes().contains(&id.as_str()) => {
-                tree.set_active(&id);
-                tree
-            }
-            Some(mut tree) => match tree.active().map(str::to_owned) {
-                Some(active) => {
-                    tree.insert(&active, &id, axis);
+    /// Terminal `id` créé par `create` : placé selon `placement`, focalisé si `focus`.
+    pub(crate) fn insert(
+        &mut self,
+        id: String,
+        placement: Placement,
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.format == Format::Bare {
+            let tree = self.doc.take().and_then(|d| d.tabs.into_iter().next());
+            let tree = match tree.map(|t| t.tree) {
+                // Déjà ajouté par une resynchronisation venue entre-temps : il devient actif.
+                Some(mut tree) if tree.panes().contains(&id.as_str()) => {
+                    tree.set_active(&id);
                     tree
                 }
-                None => layout::add_pane(Some(tree), &id),
-            },
-            None => layout::add_pane(None, &id),
-        };
-        self.tree = Some(tree);
+                Some(mut tree) => {
+                    let (target, axis) = match &placement {
+                        Placement::Split { target, axis, .. }
+                            if tree.panes().contains(&target.as_str()) =>
+                        {
+                            (Some(target.clone()), *axis)
+                        }
+                        _ => (tree.active().map(str::to_owned), Axis::H),
+                    };
+                    match target {
+                        Some(target) => {
+                            tree.insert(&target, &id, axis);
+                            tree
+                        }
+                        None => layout::add_pane(Some(tree), &id),
+                    }
+                }
+                None => layout::add_pane(None, &id),
+            };
+            self.doc = bare(Some(tree));
+        } else {
+            let mut doc = self.doc.take().unwrap_or_default();
+            match placement {
+                // Déjà placé (resynchronisation venue entre-temps) : son onglet devient l'actif.
+                _ if doc.tab_of(&id).is_some() => {
+                    let tab = doc.tab_of(&id).unwrap_or_default().to_owned();
+                    if let Some(t) = doc.tab_mut(&tab) {
+                        t.tree.set_active(&id);
+                    }
+                    doc.activate(&tab);
+                }
+                Placement::Split { tab, target, axis } if doc.tab(&tab).is_some() => {
+                    if let Some(t) = doc.tab_mut(&tab) {
+                        if t.tree.panes().contains(&target.as_str()) {
+                            t.tree.insert(&target, &id, axis);
+                        } else {
+                            t.tree = layout::add_pane(Some(t.tree.clone()), &id);
+                            t.tree.set_active(&id);
+                        }
+                    }
+                    doc.activate(&tab);
+                }
+                // Onglet neuf, ou onglet visé fermé entre-temps.
+                _ => doc = tabs::add_tab(Some(doc), &id, None, None),
+            }
+            self.doc = Some(doc);
+        }
+        if focus {
+            self.local_tab = None;
+        }
         self.save();
         cx.notify();
         cx.emit(DocEvent::Inserted { pane: id, focus });
     }
 
-    /// Retire le panneau `id` (rien s'il est absent).
+    /// Retire le panneau `id` (rien s'il est absent) ; son onglet vidé disparaît.
     pub(crate) fn remove_pane(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(mut tree) = self.tree.clone() else {
+        let Some(tab) = self.tab_of(id) else {
             return;
         };
-        let Some(active) = tree.remove(id) else {
+        let Some(doc) = &mut self.doc else {
             return;
         };
-        let emptied = active.is_none();
-        self.tree = active.map(|_| tree);
+        let Some(t) = doc.tab_mut(&tab) else {
+            return;
+        };
+        if t.tree.remove(id) == Some(None) {
+            doc.remove_tab(&tab);
+        }
+        let emptied = doc.tabs.is_empty();
+        // Arbre nu vidé : rien d'écrit à sa place ; document v2 vidé : sa racine reste (clés
+        // inconnues gardées).
+        if emptied && self.format == Format::Bare {
+            self.doc = None;
+        }
         self.save();
         cx.notify();
         // Un terminal en route va remplir l'arbre (lancement qui oublie les terminaux sortis) : pas vide.
@@ -589,38 +967,56 @@ impl SpaceDoc {
         }
     }
 
-    /// Fin de glissement d'un séparateur : tailles de la scission `path` enregistrées.
-    pub(crate) fn resized(&mut self, path: &[usize], sizes: Vec<f32>, cx: &mut Context<Self>) {
-        self.update(cx, |tree| {
-            let Some(Node::Split {
-                children,
-                sizes: saved,
-                ..
-            }) = node_at(tree, path)
-            else {
-                return false;
-            };
-            if sizes.len() != children.len() || saved.as_ref() == Some(&sizes) {
-                return false;
-            }
+    /// Fin de glissement d'un séparateur de l'onglet `tab` : tailles de la scission `path`
+    /// enregistrées.
+    pub(crate) fn resized(
+        &mut self,
+        tab: &str,
+        path: &[usize],
+        sizes: Vec<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Node::Split {
+            children,
+            sizes: saved,
+            ..
+        }) = self
+            .doc
+            .as_mut()
+            .and_then(|d| d.tab_mut(tab))
+            .and_then(|t| node_at(&mut t.tree, path))
+        else {
+            return;
+        };
+        if sizes.len() != children.len() || saved.as_ref() == Some(&sizes) {
+            return;
+        }
+        // Lecture seule : la scission garde ses tailles à l'écran, sans toast à chaque glissement.
+        if self.read_only.is_none() {
             *saved = Some(sizes);
-            true
-        });
+            self.save();
+            cx.notify();
+        }
     }
 
+    /// Texte écrit du document.
     pub(crate) fn json(&self) -> String {
-        self.tree.as_ref().map(layout::to_json).unwrap_or_default()
+        match self.format {
+            Format::Bare => bare_json(&self.doc),
+            Format::V2 => self.doc.as_ref().map(tabs::to_json_doc).unwrap_or_default(),
+        }
     }
 
-    /// Écrit l'arbre au démon (après les écritures précédentes) et attend son écho.
+    /// Écrit le document au démon (après les écritures précédentes) et attend son écho.
     fn save(&mut self) {
         let json = self.json();
         self.save_json(json);
     }
 
-    /// Écrit `json` au démon (après les écritures précédentes) et attend son écho.
+    /// Écrit `json` au démon (après les écritures précédentes) et attend son écho. Lecture seule :
+    /// jamais.
     fn save_json(&mut self, json: String) {
-        let Some((tx, ..)) = &self.writer else {
+        let Some((tx, ..)) = self.writer.as_ref().filter(|_| self.read_only.is_none()) else {
             return;
         };
         // Inscrite avant l'envoi : l'écrivain la trouve toujours.
@@ -634,9 +1030,47 @@ impl SpaceDoc {
             return;
         }
         drop(written);
-        // Tout l'arbre est parti : l'écriture différée du panneau actif n'a plus lieu d'être. Sans
-        // écrivain (coupure), elle attend la reconnexion, dont `apply` la reprend.
+        // Tout le document est parti : l'écriture retenue n'a plus lieu d'être. Sans écrivain
+        // (coupure), elle attend la reconnexion, dont `apply` la reprend.
         self.active_save = None;
+    }
+
+    /// Écriture retenue envoyée tout de suite, sans relecture (sortie de l'app, fermeture de la
+    /// fenêtre) ; la tâche finit à la réponse du démon. Envoyée à part de l'écrivain, qu'une fermeture
+    /// arrête : partie sur Tokio dès l'appel, elle aboutit même si la tâche rendue n'est plus attendue.
+    // ponytail: une écriture encore en route dans l'écrivain fait refuser celle-ci (`conflict`) ;
+    // passer par l'écrivain avec un accusé si ce cas se voit.
+    pub(crate) fn flush(&mut self, cx: &App) -> Task<()> {
+        if self.active_save.take().is_none() {
+            return Task::ready(());
+        }
+        let Some(conn) = self.conn.clone().filter(|_| self.read_only.is_none()) else {
+            return Task::ready(());
+        };
+        let json = self.json();
+        lock(&self.written).push_back(Pending {
+            json: json.clone(),
+            done: false,
+        });
+        let (name, version, written) = (
+            self.name.clone(),
+            self.version.clone(),
+            self.written.clone(),
+        );
+        let write = Tokio::spawn(cx, async move {
+            let expected = version.load(Ordering::SeqCst);
+            let result = conn.layout_set_in(&name, &json, Some(expected)).await;
+            if let Err(e) = &result {
+                tracing::warn!("disposition non enregistrée à la sortie : {e}");
+            }
+            if let Ok(v) = &result {
+                version.fetch_max(*v, Ordering::SeqCst);
+            }
+            settle(&written, &json, result.is_ok());
+        });
+        cx.background_spawn(async move {
+            write.await.ok();
+        })
     }
 
     /// Tue (ou fait oublier, s'il est sorti) le terminal `id`, sans attendre.
@@ -689,6 +1123,40 @@ impl SpaceDoc {
             }
         })
     }
+}
+
+/// Écritures retenues envoyées à la libération d'un document (fenêtre fermée), que la sortie de l'app
+/// attend (`await_flushes`) : le document, parti avec sa fenêtre, ne le peut plus.
+#[derive(Default)]
+struct Flushing(Vec<Task<()>>);
+
+impl Global for Flushing {}
+
+/// Crochet de sortie (`on_app_quit`) : les écritures des documents libérés avec leur fenêtre,
+/// attendues dans le délai de gpui (`SHUTDOWN_TIMEOUT`, 200 ms).
+pub(crate) fn await_flushes(cx: &mut App) -> impl Future<Output = ()> + use<> {
+    let flushes = std::mem::take(&mut cx.default_global::<Flushing>().0);
+    async move {
+        for flush in flushes {
+            flush.await;
+        }
+    }
+}
+
+/// Document `Bare` : un onglet qui porte l'arbre.
+fn bare(tree: Option<Node>) -> Option<Doc> {
+    let tree = tree?;
+    let mut doc = Doc::default();
+    doc.insert_tab(Tab::new(tabs::tab_id_for(tree.panes()[0]), tree), true);
+    Some(doc)
+}
+
+/// Texte d'un document `Bare` : l'arbre de son onglet ; vide sans onglet.
+fn bare_json(doc: &Option<Doc>) -> String {
+    doc.as_ref()
+        .and_then(|d| d.tabs.first())
+        .map(|t| layout::to_json(&t.tree))
+        .unwrap_or_default()
 }
 
 /// `json` est l'écho d'une de nos écritures : retirée, avec celles d'avant (écrites avant elle,
@@ -812,5 +1280,266 @@ mod echo_tests {
         assert_eq!(unstarted(&list, &waiting), ["a"]);
         waiting.insert("a".to_owned());
         assert!(unstarted(&list, &waiting).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod doc_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::{Entity, TestAppContext};
+    use serde_json::Value;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+
+    const BARE: &str =
+        r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#;
+    /// Trois onglets, `t-b` actif.
+    const TABS: &str = r#"{"v":2,"tabs":[
+        {"id":"t-a","tree":{"terminal":"a","active":true}},
+        {"id":"t-b","tree":{"split":"h","children":[{"terminal":"b","active":true},{"terminal":"c"}]}},
+        {"id":"t-d","tree":{"terminal":"d","active":true}}
+    ],"active":"t-b","mru":["t-a","t-b"]}"#;
+
+    struct Doc1 {
+        doc: Entity<SpaceDoc>,
+        /// Ce que l'écrivain a reçu.
+        sent: UnboundedReceiver<String>,
+        read_only: Rc<RefCell<Vec<ReadOnly>>>,
+        _events: Subscription,
+    }
+
+    impl Doc1 {
+        fn sent(&mut self) -> Vec<String> {
+            let mut sent = Vec::new();
+            while let Ok(json) = self.sent.try_recv() {
+                sent.push(json);
+            }
+            sent
+        }
+
+        fn panes(&self, cx: &mut TestAppContext) -> Vec<String> {
+            self.doc.read_with(cx, |doc, _| {
+                doc.tree()
+                    .map(|t| t.panes().into_iter().map(str::to_owned).collect())
+                    .unwrap_or_default()
+            })
+        }
+    }
+
+    fn alive(id: &str) -> v1::TerminalInfo {
+        v1::TerminalInfo {
+            terminal_id: id.into(),
+            pid: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Document `main` en `format`, chargé de `json` avec les terminaux vivants `ids` ; l'écrivain
+    /// est un canal relevé par `sent`.
+    fn load(cx: &mut TestAppContext, format: Format, json: &str, ids: &[&str]) -> Doc1 {
+        let doc = cx.new(|_| SpaceDoc::main());
+        let (tx, sent) = unbounded_channel();
+        let read_only = Rc::new(RefCell::new(Vec::new()));
+        let seen = read_only.clone();
+        let events = cx.update(|cx| {
+            cx.subscribe(&doc, move |_, event, _| {
+                if let DocEvent::ReadOnly(kind) = event {
+                    seen.borrow_mut().push(*kind);
+                }
+            })
+        });
+        let list: Vec<v1::TerminalInfo> = ids.iter().map(|id| alive(id)).collect();
+        doc.update(cx, |doc, cx| {
+            doc.format = format;
+            doc.writer = Some((tx, Task::ready(Ok(())), Task::ready(())));
+            // Pas de terminal ouvert au lancement : aucun démon pour le créer.
+            doc.launched = true;
+            doc.apply(json, &list, false, cx);
+        });
+        cx.run_until_parked();
+        Doc1 {
+            doc,
+            sent,
+            read_only,
+            _events: events,
+        }
+    }
+
+    fn split(t: &Doc1, id: &str, cx: &mut TestAppContext) {
+        t.doc.update(cx, |doc, cx| {
+            let placement = doc.after_active(Axis::H);
+            doc.insert(id.into(), placement, true, cx)
+        });
+    }
+
+    fn parsed(json: &str) -> tabs::Doc {
+        tabs::parse_doc(json).unwrap().unwrap()
+    }
+
+    /// Démon à onglets, arbre nu lu et accordé tel quel : rien d'écrit, pas même en v2.
+    #[gpui::test]
+    fn bare_doc_not_rewritten_on_read(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, BARE, &["a", "b"]);
+        assert_eq!(t.sent(), Vec::<String>::new());
+        assert_eq!(t.panes(cx), ["a", "b"]);
+    }
+
+    /// Première vraie modification d'un arbre nu lu : écrite en v2.
+    #[gpui::test]
+    fn first_gesture_writes_v2(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, BARE, &["a", "b"]);
+        split(&t, "c", cx);
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(layout::doc_version(&sent[0]), 2);
+        let doc = parsed(&sent[0]);
+        assert_eq!(doc.active_tab().unwrap().tree.panes(), ["a", "b", "c"]);
+    }
+
+    /// Démon sans `layout.tabs.v1`, document v2 : montré (onglet actif), jamais écrit ; annoncé au
+    /// chargement, puis à chaque geste refusé.
+    #[gpui::test]
+    fn old_daemon_v2_doc_is_read_only(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::Bare, TABS, &["a", "b", "c", "d"]);
+        assert_eq!(
+            *t.read_only.borrow(),
+            [ReadOnly::OldDaemon],
+            "un toast au chargement"
+        );
+        assert_eq!(t.panes(cx), ["b", "c"]);
+        t.doc.update(cx, |doc, cx| {
+            let placement = doc.after_active(Axis::H);
+            doc.create(placement, true, None, DEFAULT_SIZE, cx);
+            doc.close_pane("c", cx);
+            // Sortie 0 : le panneau se ferme, sans écriture.
+            doc.remove_pane("b", cx);
+            doc.activate_pane("d", cx);
+        });
+        cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(t.sent(), Vec::<String>::new(), "rien d'écrit");
+        assert_eq!(t.read_only.borrow().len(), 3, "un toast par geste refusé");
+        // Un rechargement sur la même connexion ne l'annonce pas une seconde fois.
+        t.doc.update(cx, |doc, cx| {
+            let list = doc.list.clone();
+            doc.apply(TABS, &list, false, cx)
+        });
+        assert_eq!(t.read_only.borrow().len(), 3);
+    }
+
+    /// Démon sans `layout.tabs.v1`, arbre nu : écrit nu, comme avant.
+    #[gpui::test]
+    fn old_daemon_bare_doc_stays_bare(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::Bare, BARE, &["a", "b"]);
+        split(&t, "c", cx);
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(layout::doc_version(&sent[0]), 1);
+        let tree = layout::parse(&sent[0]).unwrap().unwrap();
+        assert_eq!(tree.panes(), ["a", "b", "c"]);
+    }
+
+    /// Document d'une version plus récente, ou illisible (nu compris) : terminaux montrés, rien
+    /// d'écrit, même au geste.
+    #[gpui::test]
+    fn too_new_and_unreadable_are_read_only(cx: &mut TestAppContext) {
+        for (format, json, kind) in [
+            (Format::V2, r#"{"v":3,"tabs":[]}"#, ReadOnly::TooNew),
+            (Format::V2, "{", ReadOnly::Unreadable),
+            (Format::Bare, "{", ReadOnly::Unreadable),
+        ] {
+            let mut t = load(cx, format, json, &["a"]);
+            assert_eq!(*t.read_only.borrow(), [kind], "{json}");
+            assert_eq!(t.panes(cx), ["a"]);
+            t.doc.update(cx, |doc, cx| {
+                let placement = doc.after_active(Axis::H);
+                doc.create(placement, true, None, DEFAULT_SIZE, cx);
+                doc.update(cx, |_| true);
+            });
+            assert_eq!(t.sent(), Vec::<String>::new(), "{json}");
+            assert_eq!(t.read_only.borrow().len(), 3, "{json}");
+            let text = kind.text();
+            assert!(
+                text.contains("version plus récente") || text.contains("Disposition illisible"),
+                "{text}"
+            );
+        }
+    }
+
+    /// Sonnerie dans un onglet caché : non lu, écrit une fois ; l'onglet activé l'efface.
+    #[gpui::test]
+    fn bell_in_hidden_tab_marks_unread_once(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        let bell = |id: &str| v1::Event {
+            kind: Some(Kind::TerminalBell(v1::TerminalBell {
+                terminal_id: id.into(),
+            })),
+        };
+        t.doc.update(cx, |doc, cx| {
+            assert!(doc.on_event(&bell("a"), cx).is_none());
+            doc.on_event(&bell("a"), cx);
+            // Onglet actif : rien.
+            doc.on_event(&bell("c"), cx);
+        });
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1, "écrit une fois");
+        assert!(parsed(&sent[0]).tab("t-a").unwrap().unread);
+        t.doc.update(cx, |doc, cx| doc.activate("t-a", cx));
+        assert!(t.sent().is_empty(), "activation retenue");
+        cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        cx.run_until_parked();
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1);
+        let doc = parsed(&sent[0]);
+        assert_eq!(doc.active.as_deref(), Some("t-a"));
+        assert!(!doc.tab("t-a").unwrap().unread);
+    }
+
+    /// Deux activations rapprochées : une seule écriture, après le délai, avec la seconde.
+    #[gpui::test]
+    fn held_active_written_after_300ms(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d"]);
+        t.doc.update(cx, |doc, cx| doc.activate("t-a", cx));
+        cx.executor().advance_clock(Duration::from_millis(100));
+        t.doc.update(cx, |doc, cx| doc.activate("t-d", cx));
+        cx.run_until_parked();
+        assert!(t.sent().is_empty());
+        assert_eq!(t.panes(cx), ["d"], "montré tout de suite");
+        cx.executor().advance_clock(ACTIVE_SAVE_DELAY);
+        cx.run_until_parked();
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1);
+        let doc = parsed(&sent[0]);
+        assert_eq!(doc.active.as_deref(), Some("t-d"));
+        assert_eq!(doc.mru, ["t-b", "t-a", "t-d"]);
+    }
+
+    /// Document v2 aux clés de racine inconnues : son dernier onglet parti (fermé, ou ses terminaux
+    /// disparus), la racine reste, clés comprises ; `"tabs": []` lu n'est pas réécrit.
+    #[gpui::test]
+    fn last_tab_gone_keeps_root(cx: &mut TestAppContext) {
+        const ONE: &str = r#"{"v":2,"tabs":[{"id":"t-a","tree":{"terminal":"a","active":true}}],
+            "active":"t-a","futur":1}"#;
+        let root = |json: &str| {
+            let value: Value = serde_json::from_str(json).unwrap();
+            (value["tabs"].clone(), value["futur"].clone())
+        };
+        let mut t = load(cx, Format::V2, ONE, &["a"]);
+        t.doc.update(cx, |doc, cx| doc.remove_pane("a", cx));
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(root(&sent[0]), (Value::Array(vec![]), Value::from(1)));
+        // Terminaux disparus pendant l'absence de l'app.
+        let mut t = load(cx, Format::V2, ONE, &[]);
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(root(&sent[0]), (Value::Array(vec![]), Value::from(1)));
+        // Déjà vide : rien d'écrit.
+        let mut t = load(cx, Format::V2, &sent[0], &[]);
+        assert!(t.sent().is_empty());
+        assert!(t.panes(cx).is_empty());
     }
 }
