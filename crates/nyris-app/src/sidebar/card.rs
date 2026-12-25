@@ -10,6 +10,7 @@ use gpui_kit::assets::IconName;
 use nyris_protocol::v1;
 use serde_json::Value;
 
+// Hauteurs à 100 % : peintes au zoom de l'interface (`nyris_ui::zoom::scaled`, `view.rs`).
 pub const HEADER_HEIGHT: f32 = 26.;
 pub const CARD_HEIGHT: f32 = 44.;
 pub const COMPACT_HEIGHT: f32 = 28.;

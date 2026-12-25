@@ -59,7 +59,8 @@ use crate::tab_area::{Emptied, SpaceGone, TabArea};
 use crate::tab_bar::OpenMenu as OpenTabMenu;
 use crate::terminal::view::offline_hint;
 
-/// Hauteur de la barre d'état (le terminal flottant ne la couvre jamais).
+/// Hauteur de la barre d'état à 100 % (le terminal flottant ne la couvre jamais) ; peinte au zoom
+/// de l'interface (`nyris_ui::zoom::scaled`).
 pub(crate) const STATUS_BAR_HEIGHT: f32 = 24.;
 
 /// Espace branché à la connexion : au premier branchement de la fenêtre, celui que rend le démon
@@ -925,7 +926,7 @@ impl Shell {
             DaemonState::Stopped | DaemonState::Failed(_) | DaemonState::Retrying { .. }
         );
         StatusBar::new()
-            .h(px(STATUS_BAR_HEIGHT))
+            .h(nyris_ui::zoom::scaled(STATUS_BAR_HEIGHT, cx))
             .py_0()
             .left(
                 h_flex()
@@ -1100,6 +1101,7 @@ impl Render for Shell {
             )
             .child(
                 region(self.region(Region::StatusBar), "Barre d'état", window, cx)
+                    .debug_selector(|| "status-bar".into())
                     .child(self.status_bar(cx)),
             )
             // Dernier enfant de la racine : peint par-dessus, et les actions qu'il ne prend pas
@@ -2982,6 +2984,8 @@ pub(crate) mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             serde_json::from_str::<serde_json::Value>(&text).unwrap()["terminal"][key].clone()
         };
+        // ⌘= / ⌘0 font la police seulement focus dans un terminal (contexte `Terminal`).
+        assert_eq!(focused_region(&shell, cx), Some(Region::Main));
         let at_14 = resize(cx).expect("taille du panneau focalisé");
         // Déjà à la taille par défaut : ⌘0 ne réécrit pas le fichier.
         let untouched = std::fs::read_to_string(&path).unwrap();
@@ -3011,6 +3015,101 @@ pub(crate) mod tests {
         let size = cx.update(|_, cx| cx.global::<AppSettings>().settings.terminal().0.font_size);
         assert_eq!(size, 15.0);
         assert_eq!(resize(cx), Some(at_15));
+    }
+
+    /// Réglages lus depuis `json`, enregistrés dans un `settings.json` neuf.
+    fn settings_file(
+        json: &str,
+        cx: &mut VisualTestContext,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, json).unwrap();
+        let crate::settings::Loaded::Ok(settings) = crate::settings::load(&path) else {
+            panic!("réglages valides attendus")
+        };
+        cx.update(|_, cx| {
+            cx.set_global(AppSettings {
+                settings,
+                path: Some(path.clone()),
+            })
+        });
+        (dir, path)
+    }
+
+    fn saved_json(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// Focus dans la liste de la barre de gauche : ⌘= zoome l'interface, enregistre `ui.zoom`, ne
+    /// touche ni `terminal.font_size` ni les cellules du panneau.
+    #[gpui::test]
+    fn cmd_eq_outside_terminal_zooms_ui(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let (_dir, path) = settings_file("{}", cx);
+        let (_, mut ends) = offline_pane(&shell, &[], cx);
+        frame(cx);
+        let cells = |ends: &mut crate::tab_area::TestLinkEnds| -> Vec<(u32, u32)> {
+            sent(ends)
+                .into_iter()
+                .filter_map(|m| match m {
+                    Outbound::ClientInfo(i) => Some((i.cell_width, i.cell_height)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let before = *cells(&mut ends)
+            .last()
+            .expect("cellules du panneau focalisé");
+        with_projects(&shell, cx);
+        cx.simulate_keystrokes("shift-f6");
+        frame(cx);
+        assert_eq!(focused_region(&shell, cx), Some(Region::Sidebar));
+        assert!(list_focused(&shell, cx));
+        cx.simulate_keystrokes("secondary-=");
+        frame(cx);
+        assert_eq!(cx.update(|_, cx| nyris_ui::zoom::ui_zoom(cx)), 1.1);
+        let saved = saved_json(&path);
+        assert_eq!(saved["ui"]["zoom"], 1.1);
+        assert_eq!(saved["terminal"]["font_size"], serde_json::Value::Null);
+        let font = cx.update(|_, cx| cx.global::<AppSettings>().settings.terminal().0.font_size);
+        assert_eq!(font, 14.0);
+        // Un `Resize` peut suivre (la zone a rétréci), jamais d'autres cellules.
+        assert!(cells(&mut ends).iter().all(|c| *c == before));
+    }
+
+    /// Hors terminal, ⌘0 ramène le zoom à 100 % et retire `ui.zoom`.
+    #[gpui::test]
+    fn secondary_0_resets_zoom_and_removes_key(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let (_dir, path) = settings_file(r#"{"ui":{"zoom":1.2}}"#, cx);
+        cx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(1.2, cx));
+        with_projects(&shell, cx);
+        cx.simulate_keystrokes("f6");
+        frame(cx);
+        assert_eq!(focused_region(&shell, cx), Some(Region::Sidebar));
+        cx.simulate_keystrokes("secondary-0");
+        frame(cx);
+        assert_eq!(cx.update(|_, cx| nyris_ui::zoom::ui_zoom(cx)), 1.0);
+        let saved = saved_json(&path);
+        assert!(saved["ui"].get("zoom").is_none(), "{saved}");
+    }
+
+    /// La barre d'état suit le zoom : 24 px à 200 % → 48 px, dans sa région (bordure de 2 px en
+    /// haut et en bas, fixe).
+    #[gpui::test]
+    fn status_bar_height_scales(cx: &mut TestAppContext) {
+        let (_shell, cx) = setup(cx, "[]");
+        let region = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("status-bar")
+                .expect("barre d'état peinte")
+                .size
+                .height
+        };
+        assert_eq!(region(cx), px(24. + 4.));
+        cx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        frame(cx);
+        assert_eq!(region(cx), px(48. + 4.));
     }
 
     /// Deux panneaux côte à côte, `b` focalisé : `a`, sans focus, envoie aussi sa taille, puis une

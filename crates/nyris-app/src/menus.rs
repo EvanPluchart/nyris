@@ -9,7 +9,7 @@ use nyris_ui::ThemeChoice;
 
 use crate::commands::{
     CloseTab, CloseWindow, NewTerminal, OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit,
-    ThemeDark, ThemeLight, ThemeSystem,
+    ThemeDark, ThemeLight, ThemeSystem, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::settings::{self, Loaded, Settings};
 use crate::settings_window::{Section, open_keymap_file, open_settings};
@@ -40,6 +40,9 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ThemeSystem, cx| choose_theme(ThemeChoice::System, cx));
     cx.on_action(|_: &ThemeLight, cx| choose_theme(ThemeChoice::Light, cx));
     cx.on_action(|_: &ThemeDark, cx| choose_theme(ThemeChoice::Dark, cx));
+    cx.on_action(|_: &ZoomIn, cx| zoom_ui(Some(1), cx));
+    cx.on_action(|_: &ZoomOut, cx| zoom_ui(Some(-1), cx));
+    cx.on_action(|_: &ZoomReset, cx| zoom_ui(None, cx));
 
     set_menus(cx);
 }
@@ -124,6 +127,32 @@ pub(crate) fn choose_theme(choice: ThemeChoice, cx: &mut App) {
         tracing::error!("{message}");
         show_toast(
             Notification::error(message).title("Thème non enregistré"),
+            cx,
+        );
+    }
+}
+
+/// Zoom de l'interface d'un pas (`None` : 100 %), toutes les fenêtres, enregistré dans `ui.zoom`
+/// (retiré à 100 %). Rien d'écrit si la valeur ne change pas.
+fn zoom_ui(delta: Option<i32>, cx: &mut App) {
+    let current = nyris_ui::zoom::ui_zoom(cx);
+    let zoom = nyris_ui::zoom::step(current, delta);
+    if zoom == current {
+        return;
+    }
+    nyris_ui::zoom::set_ui_zoom(zoom, cx);
+    cx.refresh_windows();
+    let saved = (zoom != 1.0).then_some(zoom);
+    let state = cx.global_mut::<AppSettings>();
+    state.settings.set_ui_zoom(saved);
+    let failed = state
+        .path
+        .clone()
+        .and_then(|path| save_settings(&path, |s| s.set_ui_zoom(saved)).err());
+    if let Some(message) = failed {
+        tracing::error!("{message}");
+        show_toast(
+            Notification::error(message).title("Zoom non enregistré"),
             cx,
         );
     }

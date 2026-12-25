@@ -82,6 +82,8 @@ fn main() -> ExitCode {
             gpui_tokio::init(cx);
             // Thème appliqué avant la fenêtre : pas de première image dans le mauvais mode.
             nyris_ui::init(cx, app_settings.settings.theme, &paths.themes_dir());
+            // Zoom de l'interface avant la fenêtre : pas de première image à 100 %.
+            nyris_ui::zoom::set_ui_zoom(app_settings.settings.ui_zoom().0, cx);
             terminal::theme::watch_themes(paths.terminal_themes_dir(), cx);
             // Après `watch_themes` : la palette « Externe » s'ajoute aux thèmes déjà posés.
             terminal::external_palette::watch_external(cx);

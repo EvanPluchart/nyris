@@ -11,7 +11,7 @@ use crate::commands::{
     NextWorkspace, OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevWorkspace, Quit,
     RenameTab, RenameWorkspace, SplitDown, SplitRight, TerminalCopy, TerminalFind,
     TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
-    ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar,
+    ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::sidebar::nav::{
     CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, MoveDown, MoveUp, OpenMenu,
@@ -136,11 +136,32 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             Box::new(TerminalFind),
             Some("Terminal"),
         ),
-        // Taille de police, partout ; ⌘= (Ctrl+=) affiché plutôt que ⌘+.
-        (pick("cmd-+", "ctrl-+"), Box::new(FontSizeIncrease), None),
-        (pick("cmd-=", "ctrl-="), Box::new(FontSizeIncrease), None),
-        (pick("cmd--", "ctrl--"), Box::new(FontSizeDecrease), None),
-        (pick("cmd-0", "ctrl-0"), Box::new(FontSizeReset), None),
+        // Zoom de l'interface partout, taille de police dans un terminal (spec J4 §5.10) ; ⌘= (Ctrl+=)
+        // affiché plutôt que ⌘+.
+        (pick("cmd-+", "ctrl-+"), Box::new(ZoomIn), None),
+        (pick("cmd-=", "ctrl-="), Box::new(ZoomIn), None),
+        (pick("cmd--", "ctrl--"), Box::new(ZoomOut), None),
+        (pick("cmd-0", "ctrl-0"), Box::new(ZoomReset), None),
+        (
+            pick("cmd-+", "ctrl-+"),
+            Box::new(FontSizeIncrease),
+            Some("Terminal"),
+        ),
+        (
+            pick("cmd-=", "ctrl-="),
+            Box::new(FontSizeIncrease),
+            Some("Terminal"),
+        ),
+        (
+            pick("cmd--", "ctrl--"),
+            Box::new(FontSizeDecrease),
+            Some("Terminal"),
+        ),
+        (
+            pick("cmd-0", "ctrl-0"),
+            Box::new(FontSizeReset),
+            Some("Terminal"),
+        ),
         // Terminal flottant, partout, terminal compris (Orca, `floatingTerminal.toggle`, Mod+Alt+A).
         (
             pick("cmd-alt-a", "ctrl-alt-a"),
@@ -693,10 +714,38 @@ mod tests {
             "nyris::TerminalFindPrevious",
             Some("TerminalSearch"),
         ),
-        ("cmd-=", "ctrl-=", "ctrl-=", "nyris::FontSizeIncrease", None),
-        ("cmd-+", "ctrl-+", "ctrl-+", "nyris::FontSizeIncrease", None),
-        ("cmd--", "ctrl--", "ctrl--", "nyris::FontSizeDecrease", None),
-        ("cmd-0", "ctrl-0", "ctrl-0", "nyris::FontSizeReset", None),
+        ("cmd-=", "ctrl-=", "ctrl-=", "nyris::ZoomIn", None),
+        ("cmd-+", "ctrl-+", "ctrl-+", "nyris::ZoomIn", None),
+        ("cmd--", "ctrl--", "ctrl--", "nyris::ZoomOut", None),
+        ("cmd-0", "ctrl-0", "ctrl-0", "nyris::ZoomReset", None),
+        (
+            "cmd-=",
+            "ctrl-=",
+            "ctrl-=",
+            "nyris::FontSizeIncrease",
+            Some("Terminal"),
+        ),
+        (
+            "cmd-+",
+            "ctrl-+",
+            "ctrl-+",
+            "nyris::FontSizeIncrease",
+            Some("Terminal"),
+        ),
+        (
+            "cmd--",
+            "ctrl--",
+            "ctrl--",
+            "nyris::FontSizeDecrease",
+            Some("Terminal"),
+        ),
+        (
+            "cmd-0",
+            "ctrl-0",
+            "ctrl-0",
+            "nyris::FontSizeReset",
+            Some("Terminal"),
+        ),
         (
             "cmd-alt-a",
             "ctrl-alt-a",
@@ -1022,6 +1071,22 @@ mod tests {
                 .collect();
             actual.sort();
             assert_eq!(actual, expected, "{os:?}");
+        }
+    }
+
+    /// ⌘= / ⌘- / ⌘0 : la police dans un terminal, le zoom de l'interface partout ailleurs.
+    #[test]
+    fn font_bindings_only_in_terminal() {
+        for os in ALL {
+            for (keys, action, context) in default_bindings(os) {
+                let name = action.name();
+                if name.starts_with("nyris::FontSize") {
+                    assert_eq!(context, Some("Terminal"), "{os:?} : {keys} → {name}");
+                }
+                if ["nyris::ZoomIn", "nyris::ZoomOut", "nyris::ZoomReset"].contains(&name) {
+                    assert_eq!(context, None, "{os:?} : {keys} → {name}");
+                }
+            }
         }
     }
 

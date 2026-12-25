@@ -37,7 +37,7 @@ actions!(tab_bar, [OpenMenu]);
 
 /// Survol d'un onglet au titre tronqué avant sa carte (Orca : `TabStripTooltipProvider.tsx:4`).
 pub(crate) const TAB_CARD_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
-/// Hauteur de la barre.
+/// Hauteur de la barre à 100 % (peinte au zoom de l'interface).
 pub(crate) const BAR_HEIGHT: f32 = 32.;
 /// Largeur d'un onglet : jamais moins (la barre défile au-delà), jamais plus.
 const MIN_WIDTH: f32 = 88.;
@@ -592,8 +592,8 @@ pub(crate) fn render_bar(
         .relative()
         .flex_shrink_0()
         .w_full()
-        .h(px(BAR_HEIGHT))
-        .child(bar.h(px(BAR_HEIGHT)))
+        .h(nyris_ui::zoom::scaled(BAR_HEIGHT, cx))
+        .child(bar.h(nyris_ui::zoom::scaled(BAR_HEIGHT, cx)))
         .children(menu_el(area, cx))
         .into_any_element()
 }

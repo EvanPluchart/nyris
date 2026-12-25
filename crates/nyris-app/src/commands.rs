@@ -17,6 +17,9 @@ actions!(
         ThemeDark,
         RetryDaemon,
         CloseWindow,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         Quit,
         NewTerminal,
         CloseTab,
@@ -174,14 +177,27 @@ pub fn commands() -> Vec<CommandInfo> {
         command(
             ToggleSidebar,
             "Afficher ou masquer la barre de gauche",
-            "Fenêtre",
+            "Fenêtres",
             &["panneau", "latérale", "sidebar"],
         ),
         command(
             CloseWindow,
             "Fermer la fenêtre",
-            "Fenêtre",
+            "Fenêtres",
             &["quitter", "close"],
+        ),
+        command(ZoomIn, "Zoom avant", "Fenêtres", &["interface", "agrandir"]),
+        command(
+            ZoomOut,
+            "Zoom arrière",
+            "Fenêtres",
+            &["interface", "réduire"],
+        ),
+        command(
+            ZoomReset,
+            "Taille réelle",
+            "Fenêtres",
+            &["interface", "100 %"],
         ),
         command(
             FocusNextRegion,
@@ -849,6 +865,10 @@ mod tests {
         // barre… » et « Effacer les filtres » (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
         assert_eq!(projets, 47);
+        // Barre de gauche, fermer la fenêtre, zoom avant, arrière, taille réelle.
+        let fenetres = list.iter().filter(|c| c.category == "Fenêtres").count();
+        assert_eq!(fenetres, 5);
+        assert!(list.iter().all(|c| c.category != "Fenêtre"));
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

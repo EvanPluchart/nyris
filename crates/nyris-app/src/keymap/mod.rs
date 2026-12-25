@@ -292,7 +292,7 @@ mod tests {
         assert!(!uses_key_equivalents(Os::Linux, "cmd-1"));
         assert!(!uses_key_equivalents(Os::Windows, "ctrl-1"));
         assert!(!uses_key_equivalents(Os::Linux, "cmd-}"));
-        // Les défauts concernés : ⌘0 (police), ⌘1–9 (espaces), Ctrl-1–9 (onglets), ⌘{ ⌘} (onglet
+        // Les défauts concernés : ⌘0 (zoom, police), ⌘1–9 (espaces), Ctrl-1–9 (onglets), ⌘{ ⌘} (onglet
         // précédent, suivant) ; aucun hors macOS.
         let mapped = |os| {
             let mut keys: Vec<&str> = default_bindings(os)
@@ -304,6 +304,8 @@ mod tests {
             keys
         };
         let mut expected: Vec<String> = (0..10).map(|n| format!("cmd-{n}")).collect();
+        // ⌘0 deux fois : `ZoomReset` partout, `FontSizeReset` dans un terminal.
+        expected.push("cmd-0".into());
         expected.extend((1..10).map(|n| format!("ctrl-{n}")));
         expected.extend(["cmd-{".into(), "cmd-}".into()]);
         expected.sort();

@@ -250,16 +250,60 @@ impl Settings {
                 table.shift_remove("font_size");
             }
             Some(size) => {
-                // Par le texte : 13.1_f32 s'écrirait 13.100000381469727 ; un entier s'écrit sans `.0`.
-                let size = size.clamp(6.0, 72.0);
-                let value = if size.fract() == 0.0 {
-                    Value::from(size as i64)
-                } else {
-                    Value::from(size.to_string().parse::<f64>().unwrap_or(f64::from(size)))
-                };
-                table.insert("font_size".into(), value);
+                table.insert("font_size".into(), number_value(size.clamp(6.0, 72.0)));
             }
         }
+    }
+
+    /// Zoom de l'interface, clé `ui.zoom` (1,0 absent). Hors de 0,7–2 : ramené, avec un
+    /// avertissement ; pas un nombre : 1,0, avec un avertissement.
+    pub fn ui_zoom(&self) -> (f32, Vec<String>) {
+        use nyris_ui::zoom::{MAX, MIN};
+        let Some(value) = self.rest.get("ui").and_then(|ui| ui.get("zoom")) else {
+            return (1.0, Vec::new());
+        };
+        match value.as_f64().map(|n| n as f32) {
+            Some(n) if (MIN..=MAX).contains(&n) => (n, Vec::new()),
+            Some(n) => {
+                let used = n.clamp(MIN, MAX);
+                (used, vec![format!("ui.zoom : {value} ramené à {used}")])
+            }
+            None => (
+                1.0,
+                vec![format!("ui.zoom : valeur invalide ({value}), défaut gardé")],
+            ),
+        }
+    }
+
+    /// Écrit `ui.zoom` au dixième, ou la retire avec `None` ; les autres sous-clés de `ui` restent.
+    pub fn set_ui_zoom(&mut self, zoom: Option<f32>) {
+        let ui = self
+            .rest
+            .entry("ui")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !ui.is_object() {
+            *ui = Value::Object(Map::new());
+        }
+        let Value::Object(table) = ui else {
+            unreachable!("objet posé juste au-dessus");
+        };
+        match zoom {
+            None => {
+                table.shift_remove("zoom");
+            }
+            Some(zoom) => {
+                table.insert("zoom".into(), number_value((zoom * 10.).round() / 10.));
+            }
+        }
+    }
+}
+
+/// Nombre écrit par le texte : 13.1_f32 s'écrirait 13.100000381469727 ; un entier s'écrit sans `.0`.
+fn number_value(n: f32) -> Value {
+    if n.fract() == 0.0 {
+        Value::from(n as i64)
+    } else {
+        Value::from(n.to_string().parse::<f64>().unwrap_or(f64::from(n)))
     }
 }
 
@@ -269,6 +313,7 @@ impl Settings {
 /// jusqu'à ce qu'on l'ait lu.
 pub(crate) fn show_warnings(settings: &Settings, cx: &mut App) {
     let (_, mut warnings) = settings.terminal();
+    warnings.extend(settings.ui_zoom().1);
     let quick = crate::terminal::quick_commands::quick_commands(settings).1;
     let ignored = quick.len();
     crate::terminal::quick_commands::warned(quick.clone(), cx);
@@ -531,6 +576,44 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         let (_, warnings) = terminal_of(r#"{"terminal":5}"#);
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn ui_zoom_read_and_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |json: &str| {
+            let Loaded::Ok(s) = load(&write(dir.path(), json)) else {
+                panic!("réglages valides attendus")
+            };
+            s.ui_zoom()
+        };
+        assert_eq!(read("{}"), (1.0, Vec::<String>::new()));
+        let (zoom, warnings) = read(r#"{"ui":{"zoom":5}}"#);
+        assert_eq!(zoom, 2.0);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("ui.zoom"), "{warnings:?}");
+        let (zoom, warnings) = read(r#"{"ui":{"zoom":"x"}}"#);
+        assert_eq!(zoom, 1.0);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(read(r#"{"ui":{"zoom":1.3}}"#), (1.3, Vec::<String>::new()));
+    }
+
+    #[test]
+    fn ui_zoom_write_keeps_ui_subkeys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), r#"{"ui":{"autre":1}}"#);
+        let Loaded::Ok(mut settings) = load(&path) else {
+            panic!("réglages valides attendus")
+        };
+        let saved = |settings: &Settings| {
+            save(settings, &path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            serde_json::from_str::<Value>(&text).unwrap()["ui"].clone()
+        };
+        settings.set_ui_zoom(Some(1.2));
+        assert_eq!(saved(&settings), serde_json::json!({"autre":1,"zoom":1.2}));
+        settings.set_ui_zoom(None);
+        assert_eq!(saved(&settings), serde_json::json!({"autre":1}));
     }
 
     #[test]

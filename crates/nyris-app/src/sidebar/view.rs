@@ -1105,7 +1105,7 @@ impl SidebarView {
             .when(selected, |row| row.aria_active_descendant())
             .debug_selector(move || format!("sidebar-row-{key}"))
             .flex_shrink_0()
-            .h(px(height))
+            .h(nyris_ui::zoom::scaled(height, cx))
             .w_full()
             .pl(px(card::indent(depth)))
             .pr_2()
@@ -1504,7 +1504,7 @@ impl SidebarView {
             .border_t_1()
             .border_color(theme.sidebar_border)
             .child(
-                section("AGENTS", theme)
+                section("AGENTS", cx)
                     .id("sidebar-agents")
                     .cursor_pointer()
                     .gap_1p5()
@@ -1596,7 +1596,7 @@ impl Render for SidebarView {
             .bg(theme.sidebar)
             .text_color(theme.sidebar_foreground)
             .child(
-                section("PROJETS", theme).justify_between().child(
+                section("PROJETS", cx).justify_between().child(
                     h_flex()
                         .child(new_button)
                         .child(
@@ -1726,10 +1726,11 @@ impl Render for SidebarView {
 }
 
 /// Titre de section (« PROJETS », « AGENTS »).
-fn section(title: &'static str, theme: &Theme) -> Div {
+fn section(title: &'static str, cx: &App) -> Div {
+    let theme = cx.theme();
     div()
         .flex_shrink_0()
-        .h(px(HEADER_HEIGHT))
+        .h(nyris_ui::zoom::scaled(HEADER_HEIGHT, cx))
         .px(px(card::indent(0)))
         .flex()
         .items_center()

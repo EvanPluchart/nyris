@@ -5,6 +5,7 @@ mod assets;
 pub mod contrast;
 mod fonts;
 mod tokens;
+pub mod zoom;
 
 use std::path::Path;
 
@@ -59,6 +60,8 @@ pub fn init(cx: &mut App, choice: ThemeChoice, themes_dir: &Path) {
     cx.set_global(NyrisTokens::from_theme(Theme::global(cx)));
     cx.observe_global::<Theme>(|cx| cx.set_global(NyrisTokens::from_theme(Theme::global(cx))))
         .detach();
+    // Un thème réappliqué réécrit sa police : le zoom de l'interface s'y réapplique.
+    cx.observe_global::<Theme>(zoom::follow_theme).detach();
 }
 
 /// Noms des thèmes par défaut de gpui-kit, notés avant le chargement de `themes_dir`.
