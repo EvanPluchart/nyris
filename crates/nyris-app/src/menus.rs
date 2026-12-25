@@ -29,20 +29,11 @@ pub struct AppSettings {
 
 impl Global for AppSettings {}
 
-/// La fenêtre principale : la fermer quitte l'app ; les toasts s'y replient.
-pub struct MainWindow(pub AnyWindowHandle);
-
-impl Global for MainWindow {}
-
 /// Actions globales, puis menus (qui lisent les raccourcis déjà liés par `keymap::install_defaults`).
 pub fn init(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| {
-        // Avant `quit` : les fenêtres gardent leur enregistrement, seule la dernière écriture part.
-        if let Some(link) = crate::daemon_link::Link::global(cx) {
-            link.update(cx, |l, _| l.begin_quit());
-        }
-        cx.quit();
-    });
+    // `begin_quit` avant `quit` : les fenêtres gardent leur enregistrement, seule la dernière
+    // écriture part.
+    cx.on_action(|_: &Quit, cx| crate::windows::quit(cx));
     cx.on_action(|_: &CloseWindow, cx| on_active_window(cx, |w| w.remove_window()));
     // ⌘W sans onglet visé (aucun, barre masquée, fenêtre sans onglets : réglages) : la fenêtre,
     // comme en J3 (`shell::tab_actions` laisse remonter l'action).
@@ -89,12 +80,16 @@ fn on_active_window(cx: &mut App, f: impl FnOnce(&mut Window) + 'static) {
     })
 }
 
-/// Fenêtres à `Root` dans l'ordre où les ramener devant : l'active en dernier, pour qu'elle le
-/// reste.
+/// Fenêtres à `Root` dans l'ordre où les ramener devant : de l'arrière vers l'avant (`window_stack`,
+/// macOS et X11), sinon dans l'ordre de création ; l'active en dernier, pour qu'elle le reste.
 fn front_order(cx: &mut App) -> Vec<AnyWindowHandle> {
     let active = cx.active_window();
-    let mut windows: Vec<AnyWindowHandle> = cx
-        .windows()
+    let stack = cx.window_stack().map(|mut front| {
+        front.reverse();
+        front
+    });
+    let mut windows: Vec<AnyWindowHandle> = stack
+        .unwrap_or_else(|| cx.windows())
         .into_iter()
         .filter(|w| Some(*w) != active)
         .chain(active)
@@ -154,13 +149,13 @@ pub(crate) fn has_root(window: AnyWindowHandle, cx: &mut App) -> bool {
         .unwrap_or(false)
 }
 
-/// Fenêtre d'un toast : l'active, sinon la principale, sinon la première, parmi celles qui ont
-/// une `Root`. `None` si aucune.
+/// Fenêtre d'un toast : l'active, sinon la première fenêtre complète du registre, sinon la
+/// première, parmi celles qui ont une `Root`. `None` si aucune.
 pub fn toast_window(cx: &mut App) -> Option<AnyWindowHandle> {
-    let main = cx.try_global::<MainWindow>().map(|main| main.0);
+    let full = crate::daemon_link::Link::global(cx).and_then(|link| link.read(cx).first_full());
     cx.active_window()
         .into_iter()
-        .chain(main)
+        .chain(full)
         .chain(cx.windows())
         .find(|window| has_root(*window, cx))
 }
@@ -297,13 +292,12 @@ mod tests {
         assert_eq!(saved["theme"], "dark");
     }
 
-    /// Sans `Root` un toast panique : ni l'active, ni la principale, ni la première ne comptent
-    /// si elles n'en ont pas ; aucune fenêtre ne convient, pas de toast.
+    /// Sans `Root` un toast panique : ni l'active, ni la première ne comptent si elles n'en ont
+    /// pas ; aucune fenêtre ne convient, pas de toast.
     #[gpui::test]
     fn toast_window_skips_windows_without_root(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let plain = cx.add_window(|_, _| EmptyView);
-        cx.update(|cx| cx.set_global(MainWindow(plain.into())));
         assert_eq!(cx.update(toast_window), None);
 
         let rooted = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));

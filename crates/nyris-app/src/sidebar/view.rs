@@ -117,6 +117,11 @@ pub struct SidebarView {
     images: icon::Images,
     /// Normalisations en cours.
     normalizing: std::collections::HashSet<(String, String)>,
+    /// Espace affiché par la fenêtre de cette barre (`""` : « Hors projet ») ; `None` : l'état vide.
+    /// Posé par la coquille à chaque montage (`set_active`).
+    pub(crate) active: Option<String>,
+    /// Identifiant de sa fenêtre dans `ui.windows` (les espaces des autres fenêtres sont marqués).
+    pub(crate) window_id: String,
     _observe: Subscription,
 }
 
@@ -128,6 +133,8 @@ struct Paint<'a> {
     state: &'a SidebarState,
     /// Clé de la ligne de l'espace affiché.
     active: String,
+    /// Espaces montrés par les autres fenêtres complètes : « Dans une autre fenêtre ».
+    elsewhere: std::collections::HashSet<String>,
     /// Clé de la ligne sélectionnée, liste focalisée seulement.
     ring: Option<&'a str>,
     light: bool,
@@ -187,6 +194,8 @@ impl SidebarView {
             marks: HashMap::new(),
             images: icon::Images::new(),
             normalizing: Default::default(),
+            active: Some(String::new()),
+            window_id: String::new(),
             _observe: observe,
         };
         view.last = view.plan(cx);
@@ -249,6 +258,14 @@ impl SidebarView {
             && m.snapshot().is_some_and(|s| !s.projects.is_empty())
     }
 
+    /// Espace affiché par la fenêtre (`None` : l'état vide).
+    pub(crate) fn set_active(&mut self, active: Option<String>, cx: &mut Context<Self>) {
+        if self.active != active {
+            self.active = active;
+            cx.notify();
+        }
+    }
+
     /// Lignes de l'instantané (vide s'il n'y en a pas encore), de l'état, de l'espace affiché.
     pub fn plan(&self, cx: &App) -> Plan {
         let m = self.model.read(cx);
@@ -256,7 +273,8 @@ impl SidebarView {
         plan(&PlanInput {
             snapshot: m.snapshot().unwrap_or(&none),
             state: &m.state(),
-            active: m.active(),
+            // État vide : aucune ligne n'est l'affichée (« Hors projet » non plus).
+            active: self.active.as_deref().unwrap_or(crate::history::NO_SPACE),
             main_terminals: m.main_terminals(),
         })
     }
@@ -475,7 +493,10 @@ impl SidebarView {
             (Some(id), Some(snap)) => match snap.workspaces.iter().find(|w| w.id == id) {
                 Some(ws) => {
                     let mut items = menu::workspace_items(ws, snap);
-                    items.extend(as_menu(org::workspace_items(ws, snap, m.active())));
+                    let shown = crate::daemon_link::Link::global(cx)
+                        .map(|link| link.read(cx).shown_spaces())
+                        .unwrap_or_default();
+                    items.extend(as_menu(org::workspace_items(ws, snap, &shown)));
                     items.extend(pending::menu_items(&key, Some(snap)));
                     items
                 }
@@ -1452,8 +1473,17 @@ impl SidebarView {
         let id = ws.id.clone();
         let key = format!("ws:{}", ws.id);
         let is_editing = editing.is_some();
-        let height = if compact { COMPACT_HEIGHT } else { CARD_HEIGHT };
-        let read = card_label(ws, p.snap);
+        let elsewhere = p.elsewhere.contains(&ws.id);
+        let height = if compact { COMPACT_HEIGHT } else { CARD_HEIGHT }
+            + if elsewhere {
+                card::ELSEWHERE_HEIGHT
+            } else {
+                0.
+            };
+        let mut read = card_label(ws, p.snap);
+        if elsewhere {
+            read.push_str(", dans une autre fenêtre");
+        }
         self.base(format!("ws:{}", ws.id), read, height, depth, p, cx)
             // Lignée : 18 px par niveau au lieu du pas des en-têtes.
             .pl(px(
@@ -1468,7 +1498,18 @@ impl SidebarView {
                     .min_w_0()
                     .gap_0p5()
                     .child(line1)
-                    .children(line2),
+                    .children(line2)
+                    .when(elsewhere, |col| {
+                        let key = format!("card-elsewhere-ws:{}", ws.id);
+                        col.child(
+                            div()
+                                .debug_selector(move || key)
+                                .text_xs()
+                                .text_color(muted)
+                                .line_height(nyris_ui::zoom::scaled(card::ELSEWHERE_HEIGHT, cx))
+                                .child("Dans une autre fenêtre"),
+                        )
+                    }),
             )
             .children(
                 deletion
@@ -1538,10 +1579,14 @@ impl Render for SidebarView {
         let status = m.status();
         let snap = m.snapshot().cloned();
         let state = m.state();
-        let active = match m.active() {
-            "" => "out".to_owned(),
-            id => format!("ws:{id}"),
+        let active = match self.active.as_deref() {
+            None => String::new(),
+            Some("") => "out".to_owned(),
+            Some(id) => format!("ws:{id}"),
         };
+        let elsewhere = crate::daemon_link::Link::global(cx)
+            .map(|link| link.read(cx).spaces_elsewhere(&self.window_id))
+            .unwrap_or_default();
         let plan = self.plan(cx);
         let focused = self.focus_handle.is_focused(window);
         let ring = self.selected.as_deref().filter(|_| focused);
@@ -1555,6 +1600,7 @@ impl Render for SidebarView {
                     snap,
                     state: &state,
                     active,
+                    elsewhere,
                     ring,
                     light,
                     offline: status == ProjectsStatus::Offline,
@@ -3460,7 +3506,9 @@ mod tests {
         let zeta = snap.workspaces.iter_mut().find(|w| w.id == "Zeta").unwrap();
         zeta.detached = true;
         s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
-        s.model.update(s.cx, |m, cx| m.set_active("w10", cx));
+        // L'espace affiché est celui de la fenêtre (J4c) : la barre le tient.
+        s.view
+            .update(s.cx, |v, cx| v.set_active(Some("w10".into()), cx));
         s.frame();
         assert!(s.bounds("ws:Zeta").is_some());
         open_filters(&mut s);

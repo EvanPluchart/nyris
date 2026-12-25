@@ -168,7 +168,7 @@ fn tab_row_activates_tab_in_other_space(cx: &mut TestAppContext) {
     assert_eq!(space(&shell, cx), "w10");
     spaces::wait_for(cx, "panneau de « journal » focalisé", |cx| {
         cx.update(|window, cx| {
-            let ws = shell.read(cx).workspace.clone();
+            let ws = shell.read(cx).workspace.clone().unwrap();
             let ws = ws.read(cx);
             let active = ws.doc.read(cx).doc.as_ref().and_then(|d| d.active.clone());
             active.as_deref() == Some("t-y")

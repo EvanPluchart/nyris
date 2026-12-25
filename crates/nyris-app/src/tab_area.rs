@@ -268,6 +268,13 @@ impl TabArea {
     /// dans le démon. Le document reste : un terminal en cours de création y arrive, et l'affichage
     /// suivant relit tout. Stationnement des terminaux cachés (J2).
     pub fn park(&mut self, cx: &mut Context<Self>) {
+        self.drop_views(cx);
+        self.doc.update(cx, |doc, _| doc.park());
+    }
+
+    /// La moitié « vues » de `park` : vues lâchées tout de suite (flux détachés), plus aucune
+    /// recréée (`parked`) ; le document, partagé avec une autre fenêtre, n'est pas stationné.
+    pub(crate) fn drop_views(&mut self, cx: &mut Context<Self>) {
         self.parked = true;
         self.views.clear();
         self.hidden.clear();
@@ -277,7 +284,6 @@ impl TabArea {
         self.slots.clear();
         self.waiting.clear();
         self.shown.clear();
-        self.doc.update(cx, |doc, _| doc.park());
         cx.notify();
     }
 
@@ -2149,7 +2155,7 @@ pub(crate) mod harness {
                 return ws.clone();
             }
             let shell = self.shell.clone().expect("coquille ou espace visé");
-            shell.read_with(self.cx, |s, _| s.workspace.clone())
+            shell.read_with(self.cx, |s, _| s.workspace.clone().unwrap())
         }
 
         pub(crate) fn block<R>(&mut self, f: impl Future<Output = R>) -> R {
@@ -2278,7 +2284,7 @@ pub(crate) mod harness {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use gpui::TestAppContext;
@@ -3470,7 +3476,7 @@ mod tests {
     /// Document `main` de la liaison, connecté sans fenêtre, à deux onglets, le premier activé
     /// (écriture retenue) ; rend aussi la poignée Tokio et l'identifiant du premier onglet. Sans fenêtre : la sortie d'un
     /// contexte de test qui en a une plante dans gpui (SIGSEGV), crochets de Nyris ôtés ou non.
-    fn held_first_tab(
+    pub(crate) fn held_first_tab(
         cx: &mut TestAppContext,
         paths: &nyris_runtime::Paths,
         conn: &Arc<Connection>,
@@ -3505,7 +3511,7 @@ mod tests {
     }
 
     /// Attend que `tab` soit l'onglet actif écrit au démon.
-    fn stored_active(rt: &tokio::runtime::Handle, conn: &Connection, tab: &str) {
+    pub(crate) fn stored_active(rt: &tokio::runtime::Handle, conn: &Connection, tab: &str) {
         let deadline = Instant::now() + WAIT;
         loop {
             let stored = rt.block_on(conn.layout_get_in(layout::MAIN)).unwrap();
@@ -3739,7 +3745,9 @@ mod tests {
             return;
         };
         let (mut h, shell) = open_shell(cx, daemon, conn);
-        shell.update(h.cx, |s, _| s.park_policy.warm = 0);
+        shell.update(h.cx, |s, cx| {
+            s.link.update(cx, |l, _| l.park_policy.warm = 0)
+        });
         wait(&mut h, "un panneau", |h| h.panes().len() == 1);
         h.ws().update_in(h.cx, |ws, w, cx| ws.new_tab(w, cx));
         let doc = h.doc();
@@ -3790,7 +3798,9 @@ mod tests {
             return;
         };
         let (mut h, shell) = open_shell(cx, daemon, conn);
-        shell.update(h.cx, |s, _| s.park_policy.warm = 0);
+        shell.update(h.cx, |s, cx| {
+            s.link.update(cx, |l, _| l.park_policy.warm = 0)
+        });
         wait(&mut h, "un panneau", |h| h.panes().len() == 1);
         h.ws().update_in(h.cx, |ws, w, cx| ws.new_tab(w, cx));
         let doc = h.doc();
@@ -6352,7 +6362,9 @@ mod bar_tests {
             return;
         };
         let shell = h.shell.clone().unwrap();
-        shell.update(h.cx, |s, _| s.park_policy.warm = 0);
+        shell.update(h.cx, |s, cx| {
+            s.link.update(cx, |l, _| l.park_policy.warm = 0)
+        });
         let ids = tabs(&mut h);
         let (a, b) = (ids[0].clone(), ids[1].clone());
         h.ws()
@@ -6479,7 +6491,7 @@ mod parking_tests {
                     },
                 ));
         let (shell, cx) = crate::shell::tests::setup(cx, "[]");
-        shell.update(cx, |s, _| s.park_policy = policy);
+        shell.update(cx, |s, cx| s.link.update(cx, |l, _| l.park_policy = policy));
         Park {
             shell,
             conn: Arc::new(conn),
@@ -6491,7 +6503,8 @@ mod parking_tests {
 
     impl Park<'_> {
         fn area(&mut self) -> Entity<TabArea> {
-            self.shell.read_with(self.cx, |s, _| s.workspace.clone())
+            self.shell
+                .read_with(self.cx, |s, _| s.workspace.clone().unwrap())
         }
 
         /// Onglets `tabs` (un panneau chacun, `t-<id>` sur le terminal `<id>`), le premier actif,
@@ -8438,7 +8451,9 @@ mod drag_daemon_tests {
             return;
         };
         let (mut h, shell) = open_shell(cx, daemon, conn);
-        shell.update(h.cx, |s, _| s.park_policy.warm = 0);
+        shell.update(h.cx, |s, cx| {
+            s.link.update(cx, |l, _| l.park_policy.warm = 0)
+        });
         wait(&mut h, "un panneau", |h| h.panes().len() == 1);
         h.ws().update_in(h.cx, |ws, w, cx| ws.new_tab(w, cx));
         let tabs = |h: &mut Harness| {

@@ -1932,7 +1932,7 @@ pub(crate) mod tests {
         shell.update_in(cx, |s, window, cx| {
             s.activate_workspace(space, false, window, cx)
         });
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         main.update(cx, |ws, cx| ws.set_connection(conn, cx));
         frame(cx);
         (shell, cx)

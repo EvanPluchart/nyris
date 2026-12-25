@@ -36,7 +36,7 @@ use gpui::{App, QuitMode};
 use nyris_runtime::Paths;
 use nyris_ui::NyrisAssets;
 
-use crate::menus::{AppSettings, MainWindow};
+use crate::menus::AppSettings;
 use crate::settings::{Loaded, Settings};
 
 fn main() -> ExitCode {
@@ -114,20 +114,9 @@ fn main() -> ExitCode {
                 tracing::warn!("garde de la touche morte du menu non posée");
             }
             menus::init(cx);
-            // Fermer la fenêtre principale quitte l'app (et ferme Réglages) ; fermer Réglages, non.
-            // Le démon, détaché, continue.
-            cx.on_window_closed(|cx, closed| {
-                let main_closed = cx
-                    .try_global::<MainWindow>()
-                    .is_some_and(|main| main.0.window_id() == closed);
-                if main_closed || cx.windows().is_empty() {
-                    if let Some(link) = daemon_link::Link::global(cx) {
-                        link.update(cx, |l, _| l.begin_quit());
-                    }
-                    cx.quit();
-                }
-            })
-            .detach();
+            // Fermer la dernière fenêtre complète quitte l'app (et ferme Réglages) ; fermer
+            // Réglages, non. Le démon, détaché, continue.
+            windows::install(cx);
             // Liaison au démon, sans fenêtre : ses documents vivent avec l'app, et sa sortie vide
             // leurs écritures retenues.
             daemon_link::Link::install(paths.clone(), cx);

@@ -129,11 +129,11 @@ pub(crate) fn project_items(project: &v1::Project, _snap: &v1::ProjectSnapshot) 
 }
 
 /// Entrées ajoutées au menu d'un espace ; « Retirer du parent » s'il en a un ; « Mettre en
-/// veille… » si `can_sleep` l'accepte, `shown` étant l'espace affiché.
+/// veille… » si `can_sleep` l'accepte, `shown` étant les espaces affichés par une fenêtre quelconque.
 pub(crate) fn workspace_items(
     ws: &v1::Workspace,
     _snap: &v1::ProjectSnapshot,
-    shown: &str,
+    shown: &std::collections::HashSet<String>,
 ) -> Vec<Item> {
     let parented = !ws.parent_id.is_empty();
     [
@@ -901,7 +901,7 @@ mod tests {
         crate::sidebar::plan::link(&mut snap, &[("w10", "w2")]);
         let items = |id: &str| {
             let ws = snap.workspaces.iter().find(|w| w.id == id).unwrap();
-            workspace_items(ws, &snap, "w2")
+            workspace_items(ws, &snap, &std::collections::HashSet::from(["w2".into()]))
         };
         use Item::*;
         assert_eq!(items("w2"), [Status, Details, SetParent]);

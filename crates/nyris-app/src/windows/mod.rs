@@ -4,23 +4,24 @@
 pub(crate) mod doc;
 pub(crate) mod place;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, Entity, FutureExt as _,
-    Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
+    Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowId, WindowOptions,
 };
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::notification::Notification;
 use nyris_runtime::client::{ClientError, Connection};
 use nyris_runtime::layout::{self, LayoutError};
 
-use crate::daemon_link::Link;
+use crate::daemon_link::{Link, old_daemon_toast};
 use crate::gpui_tokio::Tokio;
-use crate::menus::{MainWindow, show_toast};
+use crate::menus::show_toast;
+use crate::parking::{self, TabKey};
 use crate::shell::{Shell, StartSpace, WindowInit};
 use crate::space_doc::ReadOnly;
 use doc::{
@@ -42,7 +43,6 @@ struct Open {
     handle: AnyWindowHandle,
     /// Déplacée, redimensionnée ou passée en plein écran depuis son ouverture.
     moved: bool,
-    #[allow(dead_code)] // J4c T2 (fermeture, activation d'une autre fenêtre).
     shell: WeakEntity<Shell>,
     _observe: [Subscription; 2],
 }
@@ -130,10 +130,25 @@ fn record_bounds(window: &Window, cx: &App, rec: &mut WinRecord) {
     if rec.state == WinState::Windowed {
         rec.bounds = window.bounds();
     }
-    rec.display = window
+    rec.display = display_of(window, cx);
+}
+
+/// UUID de l'écran de `window`.
+fn display_of(window: &Window, cx: &App) -> Option<String> {
+    window
         .display(cx)
         .and_then(|d| d.uuid().ok())
-        .map(|u| u.to_string());
+        .map(|u| u.to_string())
+}
+
+/// Ce que la fermeture d'une fenêtre demande (`Link::window_closed`).
+pub(crate) enum Closed {
+    /// Hors du registre (Réglages).
+    Untracked,
+    /// Retirée ; d'autres fenêtres complètes restent.
+    Other,
+    /// La dernière fenêtre complète : son enregistrement est gardé, l'app quitte.
+    LastFull,
 }
 
 impl Link {
@@ -210,6 +225,7 @@ impl Link {
                 tracing::warn!("ui.windows en version {v} : lu seulement");
                 ws.read_only = Some(ReadOnly::TooNew);
                 ws.notice = Some(TOO_NEW);
+                self.notice_if_open(cx);
                 return None;
             }
             // Pas une disposition (ni terminal ni contenu) : remplacé à la première écriture.
@@ -232,7 +248,16 @@ impl Link {
         if !ws.open.is_empty() {
             self.schedule_save(cx);
         }
+        self.notice_if_open(cx);
         parsed
+    }
+
+    /// Relu alors qu'une fenêtre est ouverte (reconnexion, document arrivé tard) : son toast tout de
+    /// suite ; au lancement, `launch` le montre après la première ouverture.
+    fn notice_if_open(&mut self, cx: &mut App) {
+        if !self.windows.open.is_empty() {
+            self.windows_notice(cx);
+        }
     }
 
     /// Document arrivé après l'échéance : la fenêtre par défaut `id` prend l'identifiant du premier
@@ -312,6 +337,12 @@ impl Link {
                 link.schedule_save(cx);
             }
         });
+        let mut rec = rec;
+        // Écran noté dès l'ouverture : le premier rappel des bornes ne le prend pas pour un
+        // déplacement (R1).
+        if rec.display.is_none() {
+            rec.display = display_of(window, cx);
+        }
         let id = rec.id.clone();
         let docs = &mut self.windows.doc.windows;
         match docs.iter_mut().find(|r| r.id == id) {
@@ -361,6 +392,8 @@ impl Link {
         f(rec);
         if *rec != before {
             self.schedule_save(cx);
+            // Les autres fenêtres repeignent « Dans une autre fenêtre ».
+            cx.notify();
         }
     }
 
@@ -441,26 +474,298 @@ impl Link {
     }
 }
 
-/// Fenêtre à ouvrir : son départ, son enregistrement (bornes placées), ses bornes et son écran.
+impl Link {
+    /// Fenêtres complètes ouvertes et leur espace, dans l'ordre du document.
+    fn full_open(&self) -> impl Iterator<Item = (&WinRecord, &Open)> {
+        let ws = &self.windows;
+        ws.doc
+            .windows
+            .iter()
+            .filter(|r| r.kind == WinKind::Full)
+            .filter_map(|r| Some((r, ws.open.get(&r.id)?)))
+    }
+
+    /// La fenêtre complète qui montre `space` (`""` : « Hors projet »), et son handle.
+    pub(crate) fn window_showing(&self, space: &str) -> Option<(String, AnyWindowHandle)> {
+        self.full_open()
+            .find(|(r, _)| r.space.as_deref() == Some(space))
+            .map(|(r, open)| (r.id.clone(), open.handle))
+    }
+
+    /// Espaces montrés par les fenêtres complètes autres que `window`.
+    pub(crate) fn spaces_elsewhere(&self, window: &str) -> HashSet<String> {
+        self.full_open()
+            .filter(|(r, _)| r.id != window)
+            .filter_map(|(r, _)| r.space.clone())
+            .collect()
+    }
+
+    /// La première fenêtre complète ouverte, dans l'ordre du document.
+    pub(crate) fn first_full(&self) -> Option<AnyWindowHandle> {
+        self.full_open().next().map(|(_, open)| open.handle)
+    }
+
+    /// Fenêtres complètes ouvertes (Réglages n'en est pas).
+    pub(crate) fn full_windows(&self) -> usize {
+        self.full_open().count()
+    }
+
+    /// Espaces montrés par une fenêtre ouverte, complète ou d'onglets (veille, C2).
+    pub(crate) fn shown_spaces(&self) -> HashSet<String> {
+        let ws = &self.windows;
+        ws.doc
+            .windows
+            .iter()
+            .filter(|r| ws.open.contains_key(&r.id))
+            .filter_map(|r| r.space.clone())
+            .collect()
+    }
+
+    /// Coquilles des fenêtres ouvertes, dans l'ordre du document.
+    pub(crate) fn shells(&self) -> Vec<(String, AnyWindowHandle, Entity<Shell>)> {
+        let ws = &self.windows;
+        ws.doc
+            .windows
+            .iter()
+            .filter_map(|r| {
+                let open = ws.open.get(&r.id)?;
+                Some((r.id.clone(), open.handle, open.shell.upgrade()?))
+            })
+            .collect()
+    }
+
+    /// Onglets cachés de la fenêtre `window` (coquille `shell`) changés : la minuterie de l'app suit.
+    pub(crate) fn hidden_changed(
+        &mut self,
+        window: &str,
+        shell: WeakEntity<Shell>,
+        hidden: Vec<(TabKey, Instant)>,
+        cx: &mut Context<Self>,
+    ) {
+        if hidden.is_empty() {
+            self.hidden.remove(window);
+        } else {
+            self.hidden.insert(window.to_owned(), (shell, hidden));
+        }
+        self.schedule_parking(cx);
+    }
+
+    /// Onglets cachés de toutes les fenêtres.
+    fn all_hidden(&self) -> Vec<(TabKey, Instant)> {
+        self.hidden
+            .values()
+            .flat_map(|(_, tabs)| tabs)
+            .cloned()
+            .collect()
+    }
+
+    /// Une seule minuterie pour l'app, posée à la prochaine échéance ; aucune s'il n'y a rien à
+    /// stationner. À l'échéance, `park_due` (différé : les coquilles sont mises à jour une à une).
+    pub(crate) fn schedule_parking(&mut self, cx: &mut Context<Self>) {
+        let at = parking::next_deadline(&self.all_hidden(), &self.park_policy);
+        if at == self.park_at {
+            return;
+        }
+        self.park_at = at;
+        self.park_timer = match at {
+            None => Task::ready(()),
+            Some(at) => cx.spawn(async move |link, cx| {
+                let executor = cx.background_executor().clone();
+                executor
+                    .timer(at.saturating_duration_since(executor.now()))
+                    .await;
+                link.update(cx, |link, cx| {
+                    link.park_at = None;
+                    cx.defer(park_due);
+                })
+                .ok();
+            }),
+        };
+    }
+
+    /// La fenêtre `closed` s'est fermée : elle quitte le registre ; son enregistrement est retiré,
+    /// sauf pendant la sortie ou si c'était la dernière fenêtre complète (l'app quitte alors).
+    pub(crate) fn window_closed(&mut self, closed: WindowId, cx: &mut Context<Self>) -> Closed {
+        let ws = &mut self.windows;
+        let Some(id) = ws
+            .open
+            .iter()
+            .find(|(_, open)| open.handle.window_id() == closed)
+            .map(|(id, _)| id.clone())
+        else {
+            return Closed::Untracked;
+        };
+        ws.open.remove(&id);
+        self.hidden.remove(&id);
+        self.schedule_parking(cx);
+        if self.floating_in.as_deref() == Some(&id) {
+            self.floating_in = None;
+            let floating = self.doc_entry(layout::FLOATING, "", false, cx);
+            floating.update(cx, |doc, _| doc.park());
+        }
+        cx.notify();
+        let ws = &mut self.windows;
+        if ws.quitting {
+            return Closed::Other;
+        }
+        let full = ws
+            .doc
+            .windows
+            .iter()
+            .any(|r| r.id == id && r.kind == WinKind::Full);
+        if full && self.full_windows() == 0 {
+            return Closed::LastFull;
+        }
+        let ws = &mut self.windows;
+        ws.doc.windows.retain(|r| r.id != id);
+        if ws.doc.focused.as_deref() == Some(&id) {
+            ws.doc.focused = None;
+        }
+        self.schedule_save(cx);
+        Closed::Other
+    }
+}
+
+/// Échéance de stationnement : chaque coquille stationne ses onglets dus ; la minuterie suivante
+/// suit leurs changements (et se repose ici si rien n'a changé).
+pub(crate) fn park_due(cx: &mut App) {
+    let Some(link) = Link::global(cx) else {
+        return;
+    };
+    let now = cx.background_executor().now();
+    let (due, shells) = {
+        let l = link.read(cx);
+        let due = parking::to_park(&l.all_hidden(), now, &l.park_policy);
+        let shells: Vec<_> = l.hidden.values().map(|(shell, _)| shell.clone()).collect();
+        (due, shells)
+    };
+    if !due.is_empty() {
+        for shell in shells {
+            shell.update(cx, |s, cx| s.park_tabs(&due, cx)).ok();
+        }
+    }
+    link.update(cx, |l, cx| l.schedule_parking(cx));
+}
+
+/// Avant que `by` monte `space` : toute autre fenêtre le lâche, affiché ou gardé chaud (vues
+/// lâchées, flux détachés avant le rattachement de `by`). `by` est sautée : c'est elle qu'on met à
+/// jour, l'appelant lâche lui-même ses vues.
+pub(crate) fn claim_space(space: &str, by: &str, cx: &mut App) {
+    let Some(link) = Link::global(cx) else {
+        return;
+    };
+    let name = Shell::layout_of(space);
+    for (id, handle, shell) in link.read(cx).shells() {
+        if id == by || !shell.read(cx).areas.contains_key(name.as_str()) {
+            continue;
+        }
+        handle
+            .update(cx, |_, window, cx| {
+                shell.update(cx, |s, cx| s.release_space(space, window, cx))
+            })
+            .ok();
+    }
+}
+
+/// ⌘⌥A dans `by` alors qu'une autre fenêtre montre le flottant : elle le lâche (vues seulement,
+/// document laissé montré).
+pub(crate) fn claim_floating(by: &str, cx: &mut App) {
+    let Some(link) = Link::global(cx) else {
+        return;
+    };
+    let Some(owner) = link.read(cx).floating_in.clone().filter(|w| w != by) else {
+        return;
+    };
+    for (id, handle, shell) in link.read(cx).shells() {
+        if id == owner {
+            handle
+                .update(cx, |_, window, cx| {
+                    shell.update(cx, |s, cx| s.release_floating(window, cx))
+                })
+                .ok();
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `activate_window` et `cx.quit()` demandés (la plateforme de test ne fait ni l'un ni l'autre
+    /// d'elle-même).
+    pub(crate) static ACTIVATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static QUITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Ramène la fenêtre `handle` au premier plan.
+pub(crate) fn activate(handle: AnyWindowHandle, cx: &mut App) {
+    #[cfg(test)]
+    ACTIVATED.with(|n| n.set(n.get() + 1));
+    handle
+        .update(cx, |_, window, _| window.activate_window())
+        .ok();
+}
+
+/// Sortie de l'app : enregistrements gardés (`begin_quit`), puis `cx.quit()` (`on_app_quit` vide
+/// les écritures retenues).
+pub(crate) fn quit(cx: &mut App) {
+    if let Some(link) = Link::global(cx) {
+        link.update(cx, |l, _| l.begin_quit());
+    }
+    #[cfg(test)]
+    QUITS.with(|n| n.set(n.get() + 1));
+    cx.quit();
+}
+
+/// Fermeture des fenêtres (avant le test « dernière fenêtre » de gpui, que `QuitMode::Explicit`
+/// désactive) : Réglages, rien ; une fenêtre complète parmi d'autres, son enregistrement retiré ;
+/// la dernière, l'app quitte (fenêtres d'onglets et Réglages fermées par l'arrêt). Plus aucune
+/// fenêtre : l'app quitte. Le démon, détaché, continue.
+pub(crate) fn install(cx: &mut App) {
+    cx.on_window_closed(|cx, closed| {
+        let outcome = match Link::global(cx) {
+            Some(link) => link.update(cx, |l, cx| l.window_closed(closed, cx)),
+            None => Closed::Untracked,
+        };
+        match outcome {
+            Closed::LastFull => quit(cx),
+            Closed::Untracked | Closed::Other if cx.windows().is_empty() => quit(cx),
+            Closed::Untracked | Closed::Other => {}
+        }
+    })
+    .detach();
+}
+
+/// « Nouvelle fenêtre » : une fenêtre complète vide, placée par gpui (cascade). Démon sans
+/// `layout.tabs.v1` : refusée, le toast « Démon trop ancien » (spec §5.3).
+pub(crate) fn new_window(cx: &mut App) {
+    let Some(link) = Link::global(cx) else {
+        return;
+    };
+    let old = link
+        .read(cx)
+        .connection()
+        .is_some_and(|c| !c.supports(nyris_protocol::CAP_LAYOUT_TABS));
+    if old {
+        old_daemon_toast(cx);
+        return;
+    }
+    let rec = WinRecord::new(new_window_id(), WinKind::Full, Bounds::default());
+    open_window(rec, cx).detach();
+}
+
+/// Fenêtre à ouvrir au lancement : son départ, son enregistrement (bornes placées), ses bornes et
+/// son écran. Sans enregistrement complet : une fenêtre par défaut, sur l'espace que rend le démon.
 fn first_window(
     doc: Option<&WindowsDoc>,
     cx: &App,
-) -> (WindowInit, WinRecord, WindowBounds, Option<DisplayId>) {
+) -> (
+    WindowInit,
+    WinRecord,
+    Option<WindowBounds>,
+    Option<DisplayId>,
+) {
     let restored = doc.and_then(|d| d.windows.iter().find(|r| r.kind == WinKind::Full));
     if let Some(rec) = restored {
-        let p = place(rec, &displays(cx), MIN_FULL, positions_supported(cx));
-        let init = WindowInit {
-            id: rec.id.clone(),
-            kind: WinKind::Full,
-            space: match &rec.space {
-                Some(space) => StartSpace::Space(space.clone()),
-                None => StartSpace::Empty,
-            },
-        };
-        let mut rec = rec.clone();
-        rec.bounds = p.bounds;
-        rec.state = p.state;
-        return (init, rec, window_bounds(&p), p.display);
+        return placed(rec.clone(), cx);
     }
     let bounds = Bounds::centered(None, DEFAULT_SIZE, cx);
     let init = WindowInit {
@@ -469,19 +774,66 @@ fn first_window(
         space: StartSpace::LastActive,
     };
     let rec = WinRecord::new(init.id.clone(), WinKind::Full, bounds);
-    (init, rec, WindowBounds::Windowed(bounds), None)
+    (init, rec, Some(WindowBounds::Windowed(bounds)), None)
+}
+
+/// `rec` placé (`place`) ; bornes vides (`Bounds::default()`) : `None`, gpui place la fenêtre
+/// (cascade). Départ : l'espace de l'enregistrement, ou aucun.
+fn placed(
+    mut rec: WinRecord,
+    cx: &App,
+) -> (
+    WindowInit,
+    WinRecord,
+    Option<WindowBounds>,
+    Option<DisplayId>,
+) {
+    let init = WindowInit {
+        id: rec.id.clone(),
+        kind: rec.kind,
+        space: match &rec.space {
+            Some(space) => StartSpace::Space(space.clone()),
+            None => StartSpace::Empty,
+        },
+    };
+    if rec.bounds.size.width <= gpui::px(0.) {
+        return (init, rec, None, None);
+    }
+    let min = match rec.kind {
+        WinKind::Full => MIN_FULL,
+        WinKind::Tabs => MIN_TABS,
+    };
+    let p = place(&rec, &displays(cx), min, positions_supported(cx));
+    rec.bounds = p.bounds;
+    rec.state = p.state;
+    (init, rec, Some(window_bounds(&p)), p.display)
+}
+
+/// Ouvre la fenêtre de l'enregistrement `rec` (placé, ou en cascade si ses bornes sont vides), sur
+/// son espace ou vide. Le seul chemin d'ouverture d'une fenêtre de l'app avec `launch`.
+pub(crate) fn open_window(rec: WinRecord, cx: &mut App) -> Task<Option<AnyWindowHandle>> {
+    let (init, rec, bounds, display) = placed(rec, cx);
+    let open = open_shell(init, rec, bounds, display, cx);
+    cx.spawn(async move |_| match open.await {
+        Ok((handle, _)) => Some(handle),
+        Err(e) => {
+            tracing::error!("ouverture d'une fenêtre : {e:#}");
+            None
+        }
+    })
 }
 
 /// Chemin d'ouverture commun : options de la fenêtre, apparence du système, coquille, suivi.
-fn open_window(
+fn open_shell(
     init: WindowInit,
-    rec: WinRecord,
-    bounds: WindowBounds,
+    mut rec: WinRecord,
+    bounds: Option<WindowBounds>,
     display: Option<DisplayId>,
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<Shell>)>> {
+    let cascade = bounds.is_none();
     let options = WindowOptions {
-        window_bounds: Some(bounds),
+        window_bounds: bounds,
         display_id: display,
         window_min_size: Some(match init.kind {
             WinKind::Full => MIN_FULL,
@@ -495,7 +847,10 @@ fn open_window(
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
         nyris_ui::follow_system_appearance(window, cx);
-        cx.set_global(MainWindow(window.window_handle()));
+        // Placée par gpui : ses bornes réelles enregistrées (le rappel ne vient qu'au changement).
+        if cascade {
+            record_bounds(window, cx, &mut rec);
+        }
         let shell = cx.new(|cx| Shell::build(&init, window, cx));
         // Suivie avant le lancement : le premier branchement note son espace.
         if let Some(link) = Link::global(cx) {
@@ -509,9 +864,10 @@ fn open_window(
     })
 }
 
-/// Lancement : connexion au démon (une seule), `ui.windows` attendu `LAUNCH_WAIT` au plus, puis la
-/// première fenêtre complète (ou une par défaut). `opened` : ce qui suit la première ouverture
-/// (toasts du keymap et des réglages). Aucune fenêtre : l'app quitte.
+/// Lancement : connexion au démon (une seule), `ui.windows` attendu `LAUNCH_WAIT` au plus, puis les
+/// fenêtres complètes du document, dans son ordre (ou une par défaut) ; deux sur le même espace : la
+/// seconde s'ouvre vide. La fenêtre au premier plan enregistrée est ramenée devant. `opened` : ce qui
+/// suit la première ouverture (toasts du keymap et des réglages). Aucune fenêtre : l'app quitte.
 pub(crate) fn launch(cx: &mut App, opened: impl FnOnce(AnyWindowHandle, &mut App) + 'static) {
     let link = Link::global(cx).expect("liaison installée avant la première fenêtre");
     link.update(cx, |l, cx| l.connect(true, cx));
@@ -524,17 +880,14 @@ pub(crate) fn launch(cx: &mut App, opened: impl FnOnce(AnyWindowHandle, &mut App
         let open = cx.update(|cx| {
             let (init, rec, bounds, display) = first_window(doc.as_ref(), cx);
             let id = init.id.clone();
-            (id, open_window(init, rec, bounds, display, cx))
+            (id, open_shell(init, rec, bounds, display, cx))
         });
         let (id, open) = open;
         let (handle, shell) = match open.await {
             Ok(opened) => opened,
             Err(e) => {
                 tracing::error!("ouverture de la fenêtre : {e:#}");
-                cx.update(|cx| {
-                    link.update(cx, |l, _| l.begin_quit());
-                    cx.quit();
-                });
+                cx.update(quit);
                 return;
             }
         };
@@ -543,11 +896,36 @@ pub(crate) fn launch(cx: &mut App, opened: impl FnOnce(AnyWindowHandle, &mut App
             link.update(cx, |l, cx| l.windows_notice(cx));
             cx.activate(true);
         });
+        if let Some(doc) = &doc {
+            // Les autres fenêtres complètes, dans l'ordre ; un espace déjà montré par une précédente
+            // la laisse vide (`Shell::attach`).
+            let mut handles = vec![(id.clone(), handle)];
+            for rec in doc
+                .windows
+                .iter()
+                .filter(|r| r.kind == WinKind::Full && r.id != id)
+            {
+                let rec = rec.clone();
+                let rec_id = rec.id.clone();
+                if let Some(handle) = cx.update(|cx| open_window(rec, cx)).await {
+                    handles.push((rec_id, handle));
+                }
+            }
+            let focused = doc
+                .focused
+                .as_ref()
+                .and_then(|f| handles.iter().find(|(id, _)| id == f));
+            if let Some((_, handle)) = focused {
+                cx.update(|cx| activate(*handle, cx));
+            }
+        }
         if !late || load.await.is_none() {
             // Arrivé à temps, ou rien de lisible : rien à reprendre.
             link.update(cx, |l, cx| l.windows_notice(cx));
             return;
         }
+        // ponytail: document arrivé tard, seule la fenêtre par défaut le reprend ; les autres
+        // enregistrements attendent le lancement suivant (gardés, jamais écrasés).
         let adopted = link.update(cx, |l, cx| l.adopt(&id, cx));
         if let Some((id, space)) = adopted {
             handle
@@ -832,17 +1210,22 @@ pub(crate) mod tests {
             fake.asked("LayoutGet:ui.windows") == 1
         });
         cx.executor().advance_clock(LAUNCH_WAIT);
-        let (_, shell) = opened(cx, &link);
+        let (handle, shell) = opened(cx, &link);
+        // Rappel des bornes à l'ouverture, sans déplacement (R1 : l'écran noté n'en fait pas un).
+        cx.simulate_window_resize(handle, DEFAULT_SIZE);
+        cx.run_until_parked();
         fake.windows_get.store(ANSWER, SeqCst);
         until(cx, "fenêtre reprise sur lab", |cx| {
             shell.read_with(cx, |s, _| s.window_id == "w-1") && space(cx, &shell) == "lab"
         });
         cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
-        cx.run_until_parked();
+        until(cx, "écrit", |_| sets(&fake) >= 1);
         settled(cx, &link);
         let mine = link.read_with(cx, |l, _| l.windows.doc.clone());
         assert_eq!(mine.windows.len(), 1);
         assert_eq!(mine.windows[0].bounds, b(40., 60., 1000., 700.));
+        // R3 : une écriture a bien eu lieu, c'est elle qui garde la place.
+        assert_eq!(sets(&fake), 1);
         assert_eq!(stored(&fake).windows[0].bounds, b(40., 60., 1000., 700.));
     }
 
@@ -1026,5 +1409,650 @@ pub(crate) mod tests {
         settled(cx, &link);
         assert_eq!(connected.get(), 0, "aucun autre Connected");
         assert_eq!(fake.asked("GetStatus"), 1, "une seule connexion");
+    }
+
+    // ---- Plusieurs fenêtres (J4c T2) ----
+
+    use crate::daemon_link::tests::in_space;
+    use gpui::VisualTestContext;
+    use gpui_kit::component::WindowExt as _;
+
+    /// Disposition v2 d'un onglet par terminal de `terminals`, le premier actif.
+    fn tabs_json(terminals: &[&str]) -> String {
+        let tabs: Vec<String> = terminals
+            .iter()
+            .map(|t| format!(r#"{{"id":"t-{t}","tree":{{"terminal":"{t}","active":true}}}}"#))
+            .collect();
+        format!(
+            r#"{{"v":2,"tabs":[{}],"active":"t-{}"}}"#,
+            tabs.join(","),
+            terminals[0]
+        )
+    }
+
+    /// Faux démon : `lab` (terminal `l1`) et `api` (`a1`), le flottant sur `f1`.
+    fn spaces_fake(cx: &mut TestAppContext) -> Fake {
+        let lab = tabs_json(&["l1"]);
+        let api = tabs_json(&["a1"]);
+        Fake::new(
+            cx,
+            &[
+                ("ws:lab", &lab),
+                ("ws:api", &api),
+                ("floating", r#"{"terminal":"f1","active":true}"#),
+            ],
+            vec![
+                in_space("l1", "lab"),
+                in_space("a1", "api"),
+                in_space("f1", ""),
+            ],
+        )
+    }
+
+    type Win = (String, AnyWindowHandle, Entity<Shell>);
+
+    fn wins(cx: &mut TestAppContext, link: &Entity<Link>) -> Vec<Win> {
+        link.read_with(cx, |l, _| l.shells())
+    }
+
+    /// La fenêtre de lancement, branchée (son espace monté).
+    fn first(cx: &mut TestAppContext, link: &Entity<Link>) -> Win {
+        opened(cx, link);
+        until(cx, "branchée", |cx| {
+            link.read_with(cx, |l, _| l.ready())
+                && wins(cx, link)[0]
+                    .2
+                    .read_with(cx, |s, _| s.workspace.is_some())
+        });
+        wins(cx, link).remove(0)
+    }
+
+    /// « Nouvelle fenêtre », attendue.
+    fn new_win(cx: &mut TestAppContext, link: &Entity<Link>) -> Win {
+        let before = wins(cx, link).len();
+        cx.update(new_window);
+        until(cx, "nouvelle fenêtre", |cx| {
+            wins(cx, link).len() == before + 1
+        });
+        wins(cx, link).pop().unwrap()
+    }
+
+    fn in_win<R>(
+        cx: &mut TestAppContext,
+        win: &Win,
+        f: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) -> R,
+    ) -> R {
+        let (_, handle, shell) = win;
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    shell.update(cx, |s, cx| f(s, window, cx))
+                })
+                .unwrap()
+        })
+    }
+
+    fn show(cx: &mut TestAppContext, win: &Win, id: &str) {
+        let id = id.to_owned();
+        in_win(cx, win, move |s, w, cx| {
+            s.activate_workspace(&id, true, w, cx)
+        });
+        cx.run_until_parked();
+    }
+
+    fn shown(cx: &mut TestAppContext, win: &Win) -> Option<String> {
+        win.2.read_with(cx, |s, cx| s.shown_space(cx))
+    }
+
+    /// Vues de la zone `name` de la fenêtre (`None` : pas de zone).
+    fn views(cx: &mut TestAppContext, win: &Win, name: &str) -> Option<usize> {
+        win.2.read_with(cx, |s, cx| {
+            s.areas.get(name).map(|a| a.read(cx).views.len())
+        })
+    }
+
+    fn frame(cx: &mut TestAppContext, handle: AnyWindowHandle) -> VisualTestContext {
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.refresh();
+        });
+        vcx.run_until_parked();
+        vcx
+    }
+
+    /// `NewWindow` : une fenêtre de plus, à l'état vide ; `ui.windows` en a deux, la seconde sans
+    /// espace (`null`, jamais « Hors projet »).
+    #[gpui::test]
+    fn new_window_opens_empty_state(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        until(cx, "première écriture", |_| sets(&fake) >= 1);
+        let before = cx.windows().len();
+        let b = new_win(cx, &link);
+        assert_eq!(cx.windows().len(), before + 1);
+        assert_eq!(shown(cx, &b), None);
+        let mut vcx = frame(cx, b.1);
+        assert!(
+            vcx.debug_bounds("choose-space").is_some(),
+            "Choisir un espace"
+        );
+        let written = sets(&fake);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        until(cx, "écrite", |_| sets(&fake) > written);
+        settled(cx, &link);
+        let doc = stored(&fake);
+        assert_eq!(doc.windows.len(), 2, "{doc:?}");
+        assert_eq!(doc.windows[0].id, a.0);
+        assert_eq!(doc.windows[1].space, None);
+        let json = &fake.docs.lock().unwrap()["ui.windows"].0;
+        assert!(json.contains(r#""space":null"#), "{json}");
+    }
+
+    /// C4 : le flottant montré dans A ; une nouvelle fenêtre ne relit ni `main` ni `floating`, et
+    /// A le montre toujours, avec ses vues.
+    #[gpui::test]
+    fn second_window_does_not_reload_shared_docs(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        in_win(cx, &a, |s, w, cx| s.toggle_floating(w, cx));
+        let floating = a.2.read_with(cx, |s, cx| s.floating_ws(cx));
+        until(cx, "flottant montré dans A", |cx| {
+            floating.read_with(cx, |f, _| f.views.len() == 1)
+        });
+        settled(cx, &link);
+        let (main, float) = (
+            fake.asked("LayoutGet:main"),
+            fake.asked("LayoutGet:floating"),
+        );
+        new_win(cx, &link);
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(fake.asked("LayoutGet:main"), main, "main relue");
+        assert_eq!(fake.asked("LayoutGet:floating"), float, "flottant relu");
+        assert!(a.2.read_with(cx, |s, cx| s.floating.read(cx).visible));
+        assert_eq!(floating.read_with(cx, |f, _| f.views.len()), 1);
+    }
+
+    /// A sur `lab`, B sur `api` : activer `lab` dans B ramène A devant, et rien d'autre.
+    #[gpui::test]
+    fn activating_space_shown_elsewhere_focuses_it(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let b = new_win(cx, &link);
+        show(cx, &b, "api");
+        until(cx, "vues de api", |cx| views(cx, &b, "ws:api") == Some(1));
+        settled(cx, &link);
+        let attached = fake.asked("TerminalAttach");
+        let activated = ACTIVATED.with(|n| n.get());
+        show(cx, &b, "lab");
+        settled(cx, &link);
+        assert_eq!(shown(cx, &b).as_deref(), Some("api"));
+        assert_eq!(shown(cx, &a).as_deref(), Some("lab"));
+        assert_eq!(fake.asked("TerminalAttach"), attached, "aucun rattachement");
+        assert_eq!(
+            ACTIVATED.with(|n| n.get()),
+            activated + 1,
+            "un activate_window"
+        );
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(a.1));
+    }
+
+    /// A a quitté `lab` (vues chaudes) pour `api` ; B prend `lab` : A lâche ses vues et sa zone
+    /// avant que B ne monte la sienne, et son flux est détaché. L'ordre `TerminalDetach` puis
+    /// `TerminalAttach` sur le fil n'est pas garanti : le flux tombe dans sa tâche Tokio, annulée.
+    #[gpui::test]
+    fn claim_drops_warm_views_first(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        until(cx, "vues de lab", |cx| views(cx, &a, "ws:lab") == Some(1));
+        show(cx, &a, "api");
+        until(cx, "vues de api", |cx| views(cx, &a, "ws:api") == Some(1));
+        assert_eq!(views(cx, &a, "ws:lab"), Some(1), "lab gardé chaud");
+        let b = new_win(cx, &link);
+        settled(cx, &link);
+        let detached = fake.asked("TerminalDetach");
+        let (id, a_shell) = ("lab".to_owned(), a.2.clone());
+        let a_views = in_win(cx, &b, move |s, w, cx| {
+            s.activate_workspace(&id, true, w, cx);
+            // Dans la même mise à jour que le montage de B : A a déjà tout lâché.
+            a_shell
+                .read(cx)
+                .areas
+                .get("ws:lab")
+                .map(|a| a.read(cx).views.len())
+        });
+        assert_eq!(a_views, None, "zone partie de A avant le montage de B");
+        until(cx, "vues de lab dans B", |cx| {
+            views(cx, &b, "ws:lab") == Some(1)
+        });
+        until(cx, "détaché", |_| fake.asked("TerminalDetach") > detached);
+        assert_eq!(shown(cx, &a).as_deref(), Some("api"));
+    }
+
+    /// Deux enregistrements complets sur `lab` : la seconde fenêtre s'ouvre vide.
+    #[gpui::test]
+    fn duplicate_space_records_restore_once(cx: &mut TestAppContext) {
+        const TWO: &str = r#"{"windows":[
+            {"id":"w-1","kind":"full","space":"lab","bounds":{"x":40,"y":60,"w":1000,"h":700},
+             "state":"windowed"},
+            {"id":"w-2","kind":"full","space":"lab","bounds":{"x":500,"y":300,"w":800,"h":500},
+             "state":"windowed"}]}"#;
+        let fake = Fake::new(cx, &[("ui.windows", TWO)], Vec::new());
+        let link = launched(cx, &fake);
+        until(cx, "deux fenêtres branchées", |cx| {
+            let w = wins(cx, &link);
+            w.len() == 2 && w[0].2.read_with(cx, |s, _| s.workspace.is_some())
+        });
+        let w = wins(cx, &link);
+        assert_eq!(shown(cx, &w[0]).as_deref(), Some("lab"));
+        assert_eq!(shown(cx, &w[1]), None, "la seconde vide");
+        let rec = link.read_with(cx, |l, _| l.windows.doc.windows[1].clone());
+        assert_eq!((rec.id.as_str(), rec.space), ("w-2", None));
+    }
+
+    /// Chaque barre surligne l'espace de sa fenêtre ; la carte de l'autre dit « Dans une autre
+    /// fenêtre », à l'écran et à l'accessibilité.
+    #[gpui::test]
+    fn sidebar_marks_space_in_other_window(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let b = new_win(cx, &link);
+        show(cx, &b, "api");
+        let active = |cx: &mut TestAppContext, w: &Win| {
+            w.2.read_with(cx, |s, cx| s.sidebar.read(cx).active.clone())
+        };
+        assert_eq!(active(cx, &a).as_deref(), Some("lab"));
+        assert_eq!(active(cx, &b).as_deref(), Some("api"));
+        assert_eq!(
+            link.read_with(cx, |l, _| l.shown_spaces()),
+            HashSet::from(["lab".to_owned(), "api".to_owned()])
+        );
+        let mut va = frame(cx, a.1);
+        assert!(va.debug_bounds("card-elsewhere-ws:api").is_some());
+        assert!(va.debug_bounds("card-elsewhere-ws:lab").is_none());
+        let mut vb = frame(cx, b.1);
+        assert!(vb.debug_bounds("card-elsewhere-ws:lab").is_some());
+        vb.simulate_accessibility_activation();
+        let mut vb = frame(cx, b.1);
+        let (nodes, _) = crate::test_support::a11y_tree(&mut vb);
+        let labels: Vec<String> = crate::test_support::a11y_role(&nodes, "TreeItem")
+            .iter()
+            .filter_map(|n| n["label"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.starts_with("lab") && l.ends_with(", dans une autre fenêtre")),
+            "{labels:?}"
+        );
+        assert!(
+            !labels
+                .iter()
+                .any(|l| l.starts_with("api") && l.contains("autre fenêtre"))
+        );
+    }
+
+    /// B fermée : `ui.windows` sans elle après 500 ms, l'app vit.
+    #[gpui::test]
+    fn closing_non_last_full_window_drops_record(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        cx.update(install);
+        let a = first(cx, &link);
+        let b = new_win(cx, &link);
+        let quits = QUITS.with(|n| n.get());
+        cx.update(|cx| b.1.update(cx, |_, window, _| window.remove_window()))
+            .unwrap();
+        cx.run_until_parked();
+        let written = sets(&fake);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        until(cx, "écrit", |_| sets(&fake) > written);
+        settled(cx, &link);
+        let doc = stored(&fake);
+        assert_eq!(doc.windows.len(), 1, "{doc:?}");
+        assert_eq!(doc.windows[0].id, a.0);
+        assert_eq!(QUITS.with(|n| n.get()), quits, "l'app vit");
+        assert!(!link.read_with(cx, |l, _| l.windows.quitting));
+    }
+
+    /// La dernière fenêtre complète (déplacée 100 ms avant) fermée : `begin_quit` puis `quit` ;
+    /// l'arrêt ferme la fenêtre d'onglets ; `ui.windows` garde les deux, la complète à ses bornes
+    /// nouvelles.
+    #[gpui::test]
+    fn closing_last_full_window_quits_and_keeps_records(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        cx.update(install);
+        let a = first(cx, &link);
+        let mut tabs = WinRecord::new(new_window_id(), WinKind::Tabs, b(300., 200., 700., 500.));
+        tabs.space = Some("api".into());
+        let tabs_id = tabs.id.clone();
+        cx.update(|cx| open_window(tabs, cx)).detach();
+        until(cx, "fenêtre d'onglets", |cx| wins(cx, &link).len() == 2);
+        cx.simulate_window_resize(a.1, size(px(900.), px(600.)));
+        cx.executor().advance_clock(Duration::from_millis(100));
+        let quits = QUITS.with(|n| n.get());
+        cx.update(|cx| a.1.update(cx, |_, window, _| window.remove_window()))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(link.read_with(cx, |l, _| l.windows.quitting), "begin_quit");
+        assert_eq!(QUITS.with(|n| n.get()), quits + 1, "quit demandé");
+        settled(cx, &link);
+        cx.quit();
+        assert!(cx.windows().is_empty(), "fermée par l'arrêt");
+        let doc = stored(&fake);
+        let ids: Vec<&str> = doc.windows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, [a.0.as_str(), tabs_id.as_str()]);
+        assert_eq!(doc.windows[0].bounds.size, size(px(900.), px(600.)));
+    }
+
+    /// Une fenêtre hors du registre (Réglages) fermée : ni sortie ni écriture.
+    #[gpui::test]
+    fn closing_settings_does_nothing(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        cx.update(install);
+        first(cx, &link);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        until(cx, "première écriture", |_| sets(&fake) >= 1);
+        settled(cx, &link);
+        let (written, quits) = (sets(&fake), QUITS.with(|n| n.get()));
+        let settings = cx.add_window(|window, cx| {
+            gpui_kit::component::Root::new(cx.new(|_| gpui::EmptyView), window, cx)
+        });
+        cx.update(|cx| settings.update(cx, |_, window, _| window.remove_window()))
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(sets(&fake), written, "aucune écriture");
+        assert_eq!(QUITS.with(|n| n.get()), quits, "aucune sortie");
+    }
+
+    /// Le flottant montré dans A ; ⌘⌥A dans B : caché dans A (vues lâchées, document non
+    /// stationné), montré dans B, une seule vue par terminal.
+    #[gpui::test]
+    fn floating_moves_between_windows(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        in_win(cx, &a, |s, w, cx| s.toggle_floating(w, cx));
+        let fa = a.2.read_with(cx, |s, cx| s.floating_ws(cx));
+        until(cx, "montré dans A", |cx| {
+            fa.read_with(cx, |f, _| f.views.len() == 1)
+        });
+        let b = new_win(cx, &link);
+        in_win(cx, &b, |s, w, cx| s.toggle_floating(w, cx));
+        let fb = b.2.read_with(cx, |s, cx| s.floating_ws(cx));
+        until(cx, "montré dans B", |cx| {
+            fb.read_with(cx, |f, _| f.views.len() == 1)
+        });
+        assert!(!a.2.read_with(cx, |s, cx| s.floating.read(cx).visible));
+        assert_eq!(
+            fa.read_with(cx, |f, _| f.views.len()),
+            0,
+            "vues de A lâchées"
+        );
+        let doc = fa.read_with(cx, |f, _| f.doc.clone());
+        // `park` le remettrait « pas lancé » : son affichage dans B relirait tout.
+        assert!(
+            doc.read_with(cx, |d, _| d.launched),
+            "document non stationné"
+        );
+        assert!(b.2.read_with(cx, |s, cx| s.floating.read(cx).visible));
+        assert_eq!(
+            link.read_with(cx, |l, _| l.floating_in.clone()),
+            Some(b.0.clone())
+        );
+    }
+
+    /// A va de `w2` (son espace de lancement) à `api` ; `w2` est montré par B : précédent dans A,
+    /// rien. B fermée : précédent dans A, `w2`.
+    #[gpui::test]
+    fn history_step_skips_space_shown_elsewhere(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        cx.update(install);
+        let a = first(cx, &link);
+        assert_eq!(shown(cx, &a).as_deref(), Some("w2"));
+        show(cx, &a, "api");
+        let b = new_win(cx, &link);
+        show(cx, &b, "w2");
+        assert_eq!(shown(cx, &b).as_deref(), Some("w2"));
+        in_win(cx, &a, |s, w, cx| s.history_step(true, w, cx));
+        cx.run_until_parked();
+        assert_eq!(shown(cx, &a).as_deref(), Some("api"), "w2 sauté");
+        cx.update(|cx| b.1.update(cx, |_, window, _| window.remove_window()))
+            .unwrap();
+        cx.run_until_parked();
+        in_win(cx, &a, |s, w, cx| s.history_step(true, w, cx));
+        cx.run_until_parked();
+        assert_eq!(shown(cx, &a).as_deref(), Some("w2"), "gardé, pas jeté");
+    }
+
+    /// Rang des 4 onglets chauds compté sur toute l'app : A cache `lab`, puis B cache quatre
+    /// espaces ; 31 s plus tard, seul `lab` (le plus ancien) est stationné.
+    #[gpui::test]
+    fn warm_limit_is_per_app(cx: &mut TestAppContext) {
+        const B: [&str; 5] = ["feat-b", "Zeta", "w10", "api-y", "notes"];
+        let docs: Vec<(String, String)> = ["lab", "api"]
+            .iter()
+            .chain(&B)
+            .map(|id| (format!("ws:{id}"), tabs_json(&[&format!("t-{id}")])))
+            .collect();
+        let docs: Vec<(&str, &str)> = docs.iter().map(|(n, j)| (n.as_str(), j.as_str())).collect();
+        let terminals = ["lab", "api"]
+            .iter()
+            .chain(&B)
+            .map(|id| in_space(&format!("t-{id}"), id))
+            .collect();
+        let fake = Fake::new(cx, &docs, terminals);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        show(cx, &a, "api");
+        let b = new_win(cx, &link);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        for id in B {
+            show(cx, &b, id);
+            until(cx, "vue", |cx| {
+                views(cx, &b, &format!("ws:{id}")) == Some(1)
+            });
+        }
+        assert_eq!(views(cx, &a, "ws:lab"), Some(1), "lab chaud");
+        cx.executor().advance_clock(Duration::from_secs(31));
+        cx.run_until_parked();
+        assert_eq!(
+            views(cx, &a, "ws:lab"),
+            Some(0),
+            "lab stationné : 5e caché de l'app"
+        );
+        for id in &B[..4] {
+            assert_eq!(views(cx, &b, &format!("ws:{id}")), Some(1), "{id} chaud");
+        }
+    }
+
+    /// Démon réel : activation d'onglet retenue et déplacement retenu, puis sortie dans les 300 ms.
+    /// Relus après la sortie : `active` et bornes à jour, `main` écrite avant `ui.windows`. Sans
+    /// fenêtre, comme `quit_flushes_held_active` : la sortie d'un contexte de test qui en a une
+    /// plante dans gpui.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn quit_flushes_docs_then_windows(cx: &mut TestAppContext) {
+        use crate::tab_area::tests::{held_first_tab, stored_active};
+        let Some((daemon, conn)) = crate::tab_area::harness::init(cx) else {
+            return;
+        };
+        let (rt, _doc, first) = held_first_tab(cx, &daemon.paths, &conn);
+        let link = cx.update(|cx| Link::global(cx).unwrap());
+        let mut events = conn.events();
+        let moved = b(120., 80., 900., 600.);
+        link.update(cx, |l, cx| {
+            l.set_connection(conn.clone());
+            l.windows.loaded = true;
+            l.windows.doc.windows = vec![WinRecord::new("w-1".into(), WinKind::Full, moved)];
+            l.schedule_save(cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.quit();
+        stored_active(&rt, &conn, &first);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut order: Vec<String> = Vec::new();
+        while !order.iter().any(|n| n == layout::WINDOWS) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ui.windows jamais écrit : {order:?}"
+            );
+            let next = rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(100), events.recv()).await
+            });
+            if let Ok(Ok(event)) = next
+                && let Some(v1::event::Kind::LayoutChanged(c)) = event.kind
+            {
+                order.push(if c.name.is_empty() {
+                    layout::MAIN.into()
+                } else {
+                    c.name
+                });
+            }
+        }
+        let stored = rt.block_on(conn.layout_get_in(layout::WINDOWS)).unwrap();
+        let stored = parse_windows(&stored.tree_json).unwrap();
+        assert_eq!(stored.windows[0].bounds, moved);
+        let main = order.iter().rposition(|n| n == layout::MAIN);
+        let windows = order.iter().rposition(|n| n == layout::WINDOWS);
+        assert!(main.is_some() && main < windows, "{order:?}");
+    }
+
+    /// Démon sans `layout.tabs.v1` : « Nouvelle fenêtre » refusée.
+    #[gpui::test]
+    fn old_daemon_refuses_new_window(cx: &mut TestAppContext) {
+        let caps = [
+            nyris_protocol::CAP_PROJECT,
+            nyris_protocol::CAP_LAYOUT_NAMED,
+            nyris_protocol::CAP_LAYOUT_WORKSPACE,
+        ];
+        let fake = Fake::with(cx, &caps, &[], Vec::new());
+        let link = launched(cx, &fake);
+        first(cx, &link);
+        let before = cx.windows().len();
+        cx.update(new_window);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), before);
+        assert_eq!(wins(cx, &link).len(), 1);
+    }
+
+    /// Deux fenêtres, deux et trois vues : la « Ressources » de chacune en compte cinq.
+    #[gpui::test]
+    fn resources_sum_all_windows(cx: &mut TestAppContext) {
+        let lab = r#"{"v":2,"tabs":[{"id":"t-l","tree":{"split":"h","children":[
+            {"terminal":"l1","active":true},{"terminal":"l2"}]}}],"active":"t-l"}"#;
+        let api = r#"{"v":2,"tabs":[{"id":"t-a","tree":{"split":"h","children":[
+            {"terminal":"a1","active":true},{"terminal":"a2"},{"terminal":"a3"}]}}],
+            "active":"t-a"}"#;
+        let fake = Fake::new(
+            cx,
+            &[("ws:lab", lab), ("ws:api", api)],
+            ["l1", "l2"]
+                .map(|t| in_space(t, "lab"))
+                .into_iter()
+                .chain(["a1", "a2", "a3"].map(|t| in_space(t, "api")))
+                .collect(),
+        );
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let b = new_win(cx, &link);
+        show(cx, &b, "api");
+        until(cx, "vues", |cx| {
+            views(cx, &a, "ws:lab") == Some(2) && views(cx, &b, "ws:api") == Some(3)
+        });
+        for (win, shown) in [(&a, 2), (&b, 3)] {
+            let r = win
+                .2
+                .read_with(cx, crate::status_bar::resources)
+                .expect("connecté");
+            assert_eq!((r.shown, r.shown + r.warm), (shown, 5));
+        }
+    }
+
+    /// Le dernier espace activé est celui qu'une fenêtre « dernier actif » ouverte ensuite prend,
+    /// pas celui de la connexion.
+    #[gpui::test]
+    fn last_active_follows_activation(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        show(cx, &a, "api");
+        assert_eq!(
+            link.read_with(cx, |l, _| l.offered.clone()),
+            Ok(Some("api".into()))
+        );
+    }
+
+    /// Lancement fini ; un autre client écrit `ui.windows` en version plus récente ; relu à la
+    /// reconnexion : son toast paraît dans la fenêtre ouverte.
+    #[gpui::test]
+    fn reconnect_reread_too_new_shows_toast(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[("ui.windows", ONE)], Vec::new());
+        let (link, handle) = default_written(cx, &fake);
+        let toasts = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, cx| window.notifications(cx).len())
+                    .unwrap()
+            })
+        };
+        let before = toasts(cx);
+        fake.docs.lock().unwrap().get_mut("ui.windows").unwrap().0 =
+            r#"{"v":2,"windows":[]}"#.into();
+        link.update(cx, |l, _| l.windows.loaded = false);
+        link.update(cx, |l, cx| {
+            for load in l.connected(fake.conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        until(cx, "lecture seule", |cx| {
+            link.read_with(cx, |l, _| l.windows.read_only == Some(ReadOnly::TooNew))
+        });
+        cx.run_until_parked();
+        assert_eq!(toasts(cx), before + 1, "toast de la version plus récente");
+    }
+
+    /// `OldDaemon` levé à la reconnexion (démon redémarré) : relu, puis écrit de nouveau.
+    #[gpui::test]
+    fn reconnect_clears_old_daemon(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[("ui.windows", ONE)], Vec::new());
+        let (link, handle) = default_written(cx, &fake);
+        link.update(cx, |l, _| {
+            l.windows.read_only = Some(ReadOnly::OldDaemon);
+            l.windows.loaded = false;
+        });
+        let (got, written) = (fake.asked("LayoutGet:ui.windows"), sets(&fake));
+        link.update(cx, |l, cx| {
+            for load in l.connected(fake.conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        until(cx, "relu", |cx| link.read_with(cx, |l, _| l.windows.loaded));
+        assert_eq!(fake.asked("LayoutGet:ui.windows"), got + 1);
+        cx.simulate_window_resize(handle, size(px(900.), px(600.)));
+        until(cx, "écrit", |cx| {
+            cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+            sets(&fake) > written
+        });
+        assert_eq!(link.read_with(cx, |l, _| l.windows.read_only), None);
     }
 }

@@ -332,10 +332,19 @@ fn activate_tab(
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
-    if space == shell.current_space(cx) {
-        shell
-            .workspace
-            .update(cx, |ws, cx| ws.activate(tab, window, cx));
+    if shell.shown_space(cx).as_deref() == Some(space)
+        && let Some(ws) = &shell.workspace
+    {
+        ws.update(cx, |ws, cx| ws.activate(tab, window, cx));
+        return;
+    }
+    // Montré par une autre fenêtre : elle passe devant, son onglet actif ne change pas (un espace
+    // par fenêtre).
+    if let Some((window_id, other)) =
+        Link::global(cx).and_then(|l| l.read(cx).window_showing(space))
+        && window_id != shell.window_id
+    {
+        crate::windows::activate(other, cx);
         return;
     }
     let name = if space.is_empty() {

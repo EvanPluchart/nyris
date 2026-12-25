@@ -3,6 +3,7 @@
 //! réveille comme tout espace sans terminal vivant : un shell neuf (comme Orca). Côté app seulement :
 //! le démon n'a rien de neuf.
 
+use std::collections::HashSet;
 use std::io;
 use std::time::Duration;
 
@@ -21,15 +22,13 @@ use crate::shell::Shell;
 /// Attente d'un kill : le démon n'en borne pas la requête (seul le retrait d'un espace le fait).
 const KILL_WAIT: Duration = Duration::from_secs(10);
 
-/// L'espace `ws` peut-il être mis en veille, `shown` étant l'espace affiché ? Le refus est le texte
-/// du toast.
-pub(crate) fn can_sleep(ws: &v1::Workspace, shown: &str) -> Result<(), &'static str> {
+/// L'espace `ws` peut-il être mis en veille, `shown` étant les espaces affichés par une fenêtre
+/// quelconque (`Link::shown_spaces`) ? Le refus est le texte du toast.
+pub(crate) fn can_sleep(ws: &v1::Workspace, shown: &HashSet<String>) -> Result<(), &'static str> {
     if ws.live_terminals == 0 {
         return Err("Aucun terminal ouvert dans cet espace");
     }
-    // Seul test de « affiché » : une fenêtre aujourd'hui. Avec plusieurs fenêtres (J4c, C2), il
-    // devient « affiché dans une fenêtre quelconque ».
-    if ws.id == shown {
+    if shown.contains(&ws.id) {
         return Err("L'espace affiché ne se met pas en veille");
     }
     Ok(())
@@ -38,6 +37,9 @@ pub(crate) fn can_sleep(ws: &v1::Workspace, shown: &str) -> Result<(), &'static 
 /// `can_sleep` sur l'espace `id` lu à l'instant ; refusé : le toast. Espace parti : refusé sans
 /// toast.
 fn allowed(model: &Entity<ProjectsModel>, id: &str, cx: &mut App) -> bool {
+    let shown = crate::daemon_link::Link::global(cx)
+        .map(|link| link.read(cx).shown_spaces())
+        .unwrap_or_default();
     let m = model.read(cx);
     let Some(ws) = m
         .snapshot()
@@ -45,7 +47,7 @@ fn allowed(model: &Entity<ProjectsModel>, id: &str, cx: &mut App) -> bool {
     else {
         return false;
     };
-    match can_sleep(ws, m.active()) {
+    match can_sleep(ws, &shown) {
         Ok(()) => true,
         Err(text) => {
             struct Refused;
@@ -158,6 +160,10 @@ mod tests {
         snap.workspaces.iter().find(|w| w.id == id).unwrap().clone()
     }
 
+    fn shown(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
     /// `a` ne finit qu'une fois `b` tué : en série, jamais ; en même temps, tout de suite. Le refus de
     /// `b` est rendu.
     #[tokio::test]
@@ -214,10 +220,10 @@ mod tests {
         let snap = fixture();
         let w2 = space(&snap, "w2");
         assert_eq!(
-            can_sleep(&w2, "w2"),
+            can_sleep(&w2, &shown(&["w2"])),
             Err("L'espace affiché ne se met pas en veille")
         );
-        assert_eq!(can_sleep(&w2, "feat-a"), Ok(()));
+        assert_eq!(can_sleep(&w2, &shown(&["feat-a"])), Ok(()));
     }
 
     #[test]
@@ -225,21 +231,37 @@ mod tests {
         let snap = fixture();
         let zeta = space(&snap, "Zeta");
         let text = Err("Aucun terminal ouvert dans cet espace");
-        assert_eq!(can_sleep(&zeta, "w2"), text);
+        assert_eq!(can_sleep(&zeta, &shown(&["w2"])), text);
         // Sans terminal et affiché : c'est l'absence de terminal qui est dite.
-        assert_eq!(can_sleep(&zeta, "Zeta"), text);
+        assert_eq!(can_sleep(&zeta, &shown(&["Zeta"])), text);
     }
 
     /// `feat-a` (1 terminal) quand `w2` est affiché : oui ; `w2` (affiché) et `Zeta` (0) : non.
     #[test]
     fn menu_offers_sleep_only_when_allowed() {
         let snap = fixture();
-        let offers =
-            |id: &str| workspace_items(&space(&snap, id), &snap, "w2").contains(&Item::Sleep);
+        let offers = |id: &str| {
+            workspace_items(&space(&snap, id), &snap, &shown(&["w2"])).contains(&Item::Sleep)
+        };
         assert!(offers("feat-a"));
         assert!(!offers("w2"));
         assert!(!offers("Zeta"));
         assert_eq!(Item::Sleep.label(), "Mettre en veille…");
+    }
+
+    /// C2 : deux fenêtres montrent `feat-a` et `w2` : ni l'un ni l'autre ne se met en veille, quelle
+    /// que soit la fenêtre qui le demande (l'ensemble est celui de l'app).
+    #[test]
+    fn sleep_refused_for_space_shown_by_any_window() {
+        let snap = fixture();
+        let both = shown(&["feat-a", "w2"]);
+        for id in ["feat-a", "w2"] {
+            assert_eq!(
+                can_sleep(&space(&snap, id), &both),
+                Err("L'espace affiché ne se met pas en veille")
+            );
+            assert!(!workspace_items(&space(&snap, id), &snap, &both).contains(&Item::Sleep));
+        }
     }
 }
 

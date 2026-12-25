@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FutureExt as _, Global,
@@ -25,6 +25,7 @@ use tokio::time::timeout;
 use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive};
 use crate::gpui_tokio::Tokio;
 use crate::menus::show_toast;
+use crate::parking::{Policy, TabKey};
 use crate::sidebar::model::{self, ProjectsModel};
 use crate::space_doc::SpaceDoc;
 use crate::status_bar::{Item, STATUS_POLL, StatusPrefs};
@@ -112,6 +113,9 @@ pub(crate) fn old_daemon_toast(cx: &mut App) {
     show_toast(toast, cx);
 }
 
+/// Coquille d'une fenêtre et ses onglets cachés, depuis quand.
+pub(crate) type HiddenTabs = (WeakEntity<crate::shell::Shell>, Vec<(TabKey, Instant)>);
+
 /// `Link` de l'app.
 pub(crate) struct LinkHandle(Entity<Link>);
 
@@ -161,6 +165,16 @@ pub(crate) struct Link {
     ready: bool,
     /// Fenêtres de l'app, document `ui.windows`.
     pub(crate) windows: WindowSet,
+    /// Fenêtre qui montre le terminal flottant (un seul document `floating`, une seule fenêtre).
+    pub(crate) floating_in: Option<String>,
+    /// Règle de stationnement des onglets cachés de l'app (`tabs.park_after_s`, spec J4 §5.5).
+    pub(crate) park_policy: Policy,
+    /// La minuterie de stationnement de l'app, posée à la prochaine échéance (`park_at`).
+    pub(crate) park_timer: Task<()>,
+    pub(crate) park_at: Option<Instant>,
+    /// Onglets cachés de chaque fenêtre, et depuis quand (`Shell::hidden_tabs`), avec sa coquille
+    /// (suivie ou non : toute coquille stationne).
+    pub(crate) hidden: HashMap<String, HiddenTabs>,
     /// Relevé des ressources (`GetStatus` toutes les 5 s), tant que connecté et « Ressources »
     /// montré (`sync_status_poll`) ; le lâcher annule la requête en vol.
     status_poll: Option<Task<()>>,
@@ -194,6 +208,14 @@ impl Link {
                 offered: Ok(None),
                 ready: false,
                 windows: WindowSet::default(),
+                floating_in: None,
+                park_policy: cx
+                    .try_global::<crate::menus::AppSettings>()
+                    .map(|s| Policy::from_settings(&s.settings))
+                    .unwrap_or_default(),
+                park_timer: Task::ready(()),
+                park_at: None,
+                hidden: HashMap::new(),
                 status_poll: None,
                 // Sortie de l'app : les écritures retenues partent, attendues dans le délai de gpui.
                 _quit: cx.on_app_quit(Self::flush_all),
@@ -936,7 +958,9 @@ pub(crate) mod tests {
                 load.detach();
             }
         });
-        let main = shell.read_with(cx, |s, cx| s.workspace.read(cx).doc.clone());
+        let main = shell.read_with(cx, |s, cx| {
+            s.workspace.as_ref().unwrap().read(cx).doc.clone()
+        });
         let read_only = |doc: &Entity<SpaceDoc>, cx: &mut gpui::VisualTestContext| {
             doc.read_with(cx, |d, _| d.read_only())
         };
@@ -984,7 +1008,7 @@ pub(crate) mod tests {
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(toasts(cx), 0);
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         ws.update(cx, |ws, cx| ws.new_terminal(layout::Axis::H, cx));
         cx.run_until_parked();
         assert_eq!(toasts(cx), 1, "geste refusé");
@@ -1022,7 +1046,9 @@ pub(crate) mod tests {
                 load.detach();
             }
         });
-        let main = shell.read_with(cx, |s, cx| s.workspace.read(cx).doc.clone());
+        let main = shell.read_with(cx, |s, cx| {
+            s.workspace.as_ref().unwrap().read(cx).doc.clone()
+        });
         let deadline = Instant::now() + Duration::from_secs(20);
         while main.read_with(cx, |d, _| d.loaded.count) == 0 {
             assert!(Instant::now() < deadline, "jamais : main chargée");
@@ -1153,6 +1179,12 @@ pub(crate) mod tests {
                     Method::TerminalList(_) => response::Result::Terminals(v1::Terminals {
                         items: alive.lock().unwrap().clone(),
                     }),
+                    // Flux ouvert (vide) : sa vue le lâche par `TerminalDetach`.
+                    Method::TerminalAttach(a) => {
+                        response::Result::TerminalAttached(v1::TerminalAttached {
+                            stream_id: a.stream_id,
+                        })
+                    }
                     _ => response::Result::Ok(v1::Empty {}),
                 }
             });

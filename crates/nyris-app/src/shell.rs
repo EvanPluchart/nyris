@@ -9,6 +9,7 @@ use gpui::{
     App, Context, Div, Entity, FocusHandle, MouseButton, MouseDownEvent, NavigationDirection, Role,
     SharedString, Stateful, Subscription, Task, Window, div, prelude::*, px, svg,
 };
+use gpui_kit::component::button::Button;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
@@ -25,9 +26,9 @@ use crate::commands::{
     GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
     HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig, MovePaneToNewTab,
-    MoveTabLeft, MoveTabRight, MoveTabToSplit, NewTerminal, NewWorkspace, NextTab, NextTabSameKind,
-    NextWorkspace, OpenJumpPalette, OpenPalette, OpenQuickCommands, OpenSettings, PrevTab,
-    PrevTabSameKind, PrevWorkspace, ProjectSettings, RecentTab, RemoveProject, RenamePane,
+    MoveTabLeft, MoveTabRight, MoveTabToSplit, NewTerminal, NewWindow, NewWorkspace, NextTab,
+    NextTabSameKind, NextWorkspace, OpenJumpPalette, OpenPalette, OpenQuickCommands, OpenSettings,
+    PrevTab, PrevTabSameKind, PrevWorkspace, ProjectSettings, RecentTab, RemoveProject, RenamePane,
     RenameTab, RenameWorkspace, ResetLayout, RetryDaemon, RevealWorkspace, RunSetup, SplitDown,
     SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
     TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
@@ -38,12 +39,12 @@ use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::DaemonState;
 use crate::floating::Floating;
 use crate::gpui_tokio::Tokio;
-use crate::history::History;
+use crate::history::{History, NO_SPACE};
 use crate::jump::open_jump_palette;
 use crate::keymap::shortcut_text;
 use crate::menus::{AppSettings, show_toast};
 use crate::palette::open_palette;
-use crate::parking::{self, Policy, TabKey};
+use crate::parking::{Policy, TabKey};
 use crate::regions::Region;
 use crate::sidebar::model::{self, ProjectsModel, ProjectsStatus};
 use crate::sidebar::plan::{Plan, Row};
@@ -98,8 +99,7 @@ struct Hints {
 pub(crate) enum StartSpace {
     /// Celui que rend le démon (J3).
     LastActive,
-    /// Aucun (J4c T2 : nouvelle fenêtre).
-    #[allow(dead_code)] // J4c T2 (état vide).
+    /// Aucun : l'état vide « Choisir un espace » (nouvelle fenêtre, espace déjà montré ailleurs).
     Empty,
     /// Celui-ci (`""` : hors projet), fenêtre restaurée.
     Space(String),
@@ -129,18 +129,19 @@ pub struct Shell {
     /// Identifiant de la fenêtre dans `ui.windows`.
     pub(crate) window_id: String,
     #[allow(dead_code)] // J4c T4 (fenêtres d'onglets).
-    kind: WinKind,
+    pub(crate) kind: WinKind,
     /// Espace du premier branchement, pris par lui.
     start: Option<StartSpace>,
     /// Liaison au démon de l'app : connexion, état, projets, documents des espaces.
-    link: Entity<Link>,
+    pub(crate) link: Entity<Link>,
     /// Racine (contexte `Workspace`), qui porte les actions de la fenêtre.
     pub(crate) focus_handle: FocusHandle,
     /// Une par région, dans l'ordre de `Region::ALL`.
     regions: [FocusHandle; 4],
     pub(crate) sidebar_open: bool,
-    /// Espace affiché (`main` ou celui d'un projet), l'une des `areas`.
-    pub(crate) workspace: Entity<TabArea>,
+    /// Espace affiché (`main` ou celui d'un projet), l'une des `areas` ; `None` : l'état vide
+    /// « Choisir un espace ».
+    pub(crate) workspace: Option<Entity<TabArea>>,
     /// Zone d'onglets de chaque espace visité, par disposition : un espace quitté garde ses vues
     /// selon la règle de stationnement (spec J4 §5.5).
     pub(crate) areas: HashMap<SharedString, Entity<TabArea>>,
@@ -166,11 +167,6 @@ pub struct Shell {
     attached: bool,
     /// Dernière activation envoyée au démon ; la suivante l'attend (ordre gardé).
     activation: Task<()>,
-    /// Règle de stationnement des onglets cachés (`tabs.park_after_s`).
-    pub(crate) park_policy: Policy,
-    /// La minuterie de stationnement de l'app, posée à la prochaine échéance (`park_at`).
-    park_timer: Task<()>,
-    park_at: Option<Instant>,
     /// Surcouche de Ctrl-Tab ouverte (`tab_switcher`).
     pub(crate) switcher: Option<TabSwitcher>,
     /// Sonde périodique de la barre en cours (lecteur d'écran branché, `probe_while_a11y`).
@@ -181,7 +177,7 @@ pub struct Shell {
     /// minuterie suit.
     _areas: HashMap<SharedString, Subscription>,
     /// Observateur « vide » et abonnement `SpaceGone` de l'espace affiché, refaits à chaque changement.
-    _watch: [Subscription; 2],
+    _watch: Option<[Subscription; 2]>,
     /// Flottant vidé ; instantané relu ; espace choisi dans la barre ; focus perdu ; état et
     /// événements de la liaison ; focus entré dans la barre d'onglets.
     _observe: [Subscription; 7],
@@ -225,25 +221,31 @@ impl Shell {
         let this = cx.entity_id();
         window.on_next_frame(move |_, cx| cx.notify(this));
         // Son premier panneau ne prend pas le focus lui-même : `watch` le lui donne s'il est libre.
-        // Liaison prête : le branchement, tout de suite, monte et lit l'espace de départ ; `main`
-        // n'est lue que si c'est lui.
+        // Liaison prête : le branchement, tout de suite, monte et lit l'espace de départ, rien
+        // n'est monté d'avance. Sinon (lancement), `main` en attendant la connexion, comme en J3.
+        // Le flottant est partagé : branché par la première fenêtre, jamais relu par les suivantes
+        // (C4).
         let ready = link.read(cx).ready();
+        let empty = init.space == StartSpace::Empty;
         let (main, floating, projects) = link.update(cx, |link, cx| {
+            let floating = if link.docs().any(|(name, _)| name == layout::FLOATING) {
+                link.doc_entry(layout::FLOATING, "", false, cx)
+            } else {
+                link.doc(layout::FLOATING, "", false, cx)
+            };
             (
-                if ready {
-                    link.doc_entry(layout::MAIN, "", false, cx)
-                } else {
-                    link.doc(layout::MAIN, "", false, cx)
-                },
-                link.doc(layout::FLOATING, "", false, cx),
+                (!ready && !empty).then(|| link.doc(layout::MAIN, "", false, cx)),
+                floating,
                 link.projects.clone(),
             )
         });
         // Avec la fenêtre : un toast d'avertissement des statuts a où paraître.
         crate::sidebar::statuses::load(&projects, cx);
         let regions: [FocusHandle; 4] = std::array::from_fn(|_| cx.focus_handle());
-        let main_name = main.read(cx).name.clone();
-        let workspace = Self::area(main, &regions, window, cx);
+        let workspace = main.map(|main| {
+            let name = main.read(cx).name.clone();
+            (name, Self::area(main, &regions, window, cx))
+        });
         let floating = cx.new(|cx| Floating::new(floating, window, cx));
         // État du démon : la barre d'état le montre.
         let state = cx.observe(&link, |_, _, cx| cx.notify());
@@ -264,7 +266,7 @@ impl Shell {
                 shell.resizable = cx.new(|_| ResizableState::default());
                 cx.notify();
             }
-            let current = shell.current_space(cx);
+            let current = shell.shown_space(cx).unwrap_or_default();
             let projects = projects.read(cx);
             let Some(snapshot) = projects
                 .snapshot()
@@ -281,7 +283,7 @@ impl Shell {
                 .cloned()
                 .collect();
             if gone {
-                shell.activate_workspace("", false, window, cx);
+                shell.fall_back(window, cx);
             }
             if !dropped.is_empty() {
                 for name in &dropped {
@@ -291,7 +293,14 @@ impl Shell {
                 shell.schedule_parking(cx);
             }
         });
-        let sidebar = cx.new(|cx| SidebarView::new(projects.clone(), window, cx));
+        let shown = workspace.as_ref().map(|_| String::new());
+        let window_id = init.id.clone();
+        let sidebar = cx.new(|cx| {
+            let mut view = SidebarView::new(projects.clone(), window, cx);
+            view.window_id = window_id;
+            view.active = shown;
+            view
+        });
         let activate = cx.subscribe_in(
             &sidebar,
             window,
@@ -310,10 +319,17 @@ impl Shell {
         // Focus entré dans la barre d'onglets : ses onglets sondés, leur libellé lu dit s'ils ont une
         // commande en cours (clavier et lecteur d'écran ont ce que la souris a au survol).
         let bar = cx.on_focus_in(&regions[Region::Tabs as usize], window, |shell, _, cx| {
-            shell.workspace.update(cx, |ws, cx| ws.probe_bar(cx));
+            if let Some(ws) = &shell.workspace {
+                ws.update(cx, |ws, cx| ws.probe_bar(cx));
+            }
         });
-        let watch = Self::watch(&workspace, window, cx);
-        let observe_main = cx.observe(&workspace, |shell, _, cx| shell.schedule_parking(cx));
+        let watch = workspace
+            .as_ref()
+            .map(|(_, ws)| Self::watch(ws, window, cx));
+        let observe = workspace.as_ref().map(|(name, ws)| {
+            let observe = cx.observe(ws, |shell, _, cx| shell.schedule_parking(cx));
+            (name.clone(), observe)
+        });
         Self {
             window_id: init.id.clone(),
             kind: init.kind,
@@ -322,8 +338,8 @@ impl Shell {
             focus_handle,
             regions,
             sidebar_open: true,
-            areas: HashMap::from([(main_name.clone(), workspace.clone())]),
-            workspace,
+            areas: workspace.iter().cloned().collect(),
+            workspace: workspace.map(|(_, ws)| ws),
             floating,
             projects,
             history: History::default(),
@@ -335,13 +351,10 @@ impl Shell {
             window_title: String::new(),
             attached: false,
             activation: Task::ready(()),
-            park_policy: Self::policy(cx),
-            park_timer: Task::ready(()),
-            park_at: None,
             a11y_probing: false,
             switcher: None,
             status_menu: None,
-            _areas: HashMap::from([(main_name, observe_main)]),
+            _areas: observe.into_iter().collect(),
             _watch: watch,
             _observe: [emptied, gone, activate, lost, state, events, bar],
         }
@@ -398,7 +411,7 @@ impl Shell {
             cx.notify();
         });
         let gone = cx.subscribe_in(ws, window, |shell, _, _: &SpaceGone, window, cx| {
-            shell.activate_workspace("", false, window, cx)
+            shell.fall_back(window, cx)
         });
         [observe, gone]
     }
@@ -413,11 +426,50 @@ impl Shell {
         &self.link.read(cx).daemon
     }
 
-    /// Espace affiché : `""` pour `main`, sinon l'identifiant de l'espace du projet.
+    /// Espace affiché : `""` pour `main`, sinon l'identifiant de l'espace du projet ; `None` :
+    /// l'état vide.
+    pub(crate) fn shown_space(&self, cx: &App) -> Option<String> {
+        let ws = self.workspace.as_ref()?;
+        Some(
+            layout::layout_workspace_id(ws.read(cx).layout())
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    }
+
+    /// `shown_space`, l'état vide lu comme « Hors projet » (projet ou dossier par défaut).
     pub(crate) fn current_space(&self, cx: &App) -> String {
-        layout::layout_workspace_id(self.workspace.read(cx).layout())
-            .unwrap_or_default()
-            .to_owned()
+        self.shown_space(cx).unwrap_or_default()
+    }
+
+    /// Disposition de l'espace `id` (`""` : `main`).
+    pub(crate) fn layout_of(id: &str) -> String {
+        if id.is_empty() {
+            layout::MAIN.to_owned()
+        } else {
+            layout::workspace_layout(id)
+        }
+    }
+
+    /// L'autre fenêtre complète qui montre `id`, s'il y en a une.
+    fn shown_elsewhere(&self, id: &str, cx: &App) -> Option<gpui::AnyWindowHandle> {
+        self.link
+            .read(cx)
+            .window_showing(id)
+            .filter(|(w, _)| *w != self.window_id)
+            .map(|(_, handle)| handle)
+    }
+
+    /// Repli de l'espace affiché disparu : « Hors projet », ou l'état vide s'il est montré ailleurs
+    /// (jamais le focus volé par l'autre fenêtre).
+    fn fall_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown_elsewhere("", cx).is_some() {
+            if let Some(shown) = self.shown_space(cx) {
+                self.release_space(&shown, window, cx);
+            }
+        } else {
+            self.activate_workspace("", false, window, cx);
+        }
     }
 
     /// Affiche l'espace `id` (`""` : `main`) ; inconnu de l'instantané : rien. Déjà affiché : le
@@ -425,7 +477,8 @@ impl Shell {
     /// la liaison) est relu, le démon retient l'espace comme dernier actif et l'historique de la
     /// fenêtre le note. `focus` : le panneau actif le prend, ou le flottant s'il est montré. Le repli
     /// sur `main` d'un espace disparu passe aussi par ici : comme un navigateur qui ouvre une page,
-    /// il vide les espaces suivants de l'historique.
+    /// il vide les espaces suivants de l'historique. Montré par une autre fenêtre complète : elle
+    /// passe au premier plan, rien d'autre (un espace par fenêtre).
     pub fn activate_workspace(
         &mut self,
         id: &str,
@@ -433,46 +486,56 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let from = self.current_space(cx);
-        if self.show_space(&from, id, focus, window, cx) {
-            self.history.visit(&from, id);
+        if let Some(other) = self.shown_elsewhere(id, cx) {
+            crate::windows::activate(other, cx);
+            return;
+        }
+        let from = self.shown_space(cx);
+        if self.show_space(from.as_deref(), id, focus, window, cx) {
+            self.history.visit(from.as_deref().unwrap_or(NO_SPACE), id);
         }
     }
 
-    /// Précédent (`back`) ou suivant de l'historique : le premier espace encore là (`space_alive`),
-    /// sans nouvelle visite. Rien : rien.
+    /// Précédent (`back`) ou suivant de l'historique : le premier espace encore là (`space_alive`)
+    /// et pas montré par une autre fenêtre (sauté, gardé), sans nouvelle visite. Rien : rien.
     pub(crate) fn history_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.current_space(cx);
+        let current = self.shown_space(cx);
+        let from = current.as_deref().unwrap_or(NO_SPACE);
         let projects = self.projects.read(cx);
         let alive = |id: &str| space_alive(projects, id);
+        let link = self.link.read(cx);
+        let me = self.window_id.as_str();
+        let skip = |id: &str| link.window_showing(id).is_some_and(|(w, _)| w != me);
         let to = if back {
-            self.history.back(&current, alive)
+            self.history.back(from, alive, skip)
         } else {
-            self.history.forward(&current, alive)
+            self.history.forward(from, alive, skip)
         };
         if let Some(id) = to {
-            self.show_space(&current, &id, true, window, cx);
+            self.show_space(current.as_deref(), &id, true, window, cx);
         }
     }
 
     /// Espaces récents de la fenêtre (⌘J), par activation, sans l'affiché ni un espace oublié ou
     /// disparu.
     pub(crate) fn recent_spaces(&self, cx: &App) -> Vec<String> {
-        let mut recent = self.history.recent(&self.current_space(cx));
+        let current = self.shown_space(cx);
+        let mut recent = self.history.recent(current.as_deref().unwrap_or(NO_SPACE));
         recent.retain(|id| space_alive(self.projects.read(cx), id));
         recent
     }
 
-    /// `activate_workspace` sans l'historique ; vrai si l'espace affiché a changé.
+    /// `activate_workspace` sans l'historique ; vrai si l'espace affiché a changé. `current` :
+    /// `None` dans l'état vide (« Hors projet » s'y ouvre).
     fn show_space(
         &mut self,
-        current: &str,
+        current: Option<&str>,
         id: &str,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if id == current {
+        if current == Some(id) {
             if focus {
                 self.focus_main(window, cx);
             }
@@ -494,16 +557,49 @@ impl Shell {
             self.tell_daemon(conn, id, cx);
         }
         self.projects.update(cx, |m, cx| m.set_active(id, cx));
-        self.record_space(id, cx);
+        self.record_space(Some(id), cx);
         true
     }
 
-    /// `ui.windows` note l'espace de la fenêtre.
-    fn record_space(&self, id: &str, cx: &mut Context<Self>) {
+    /// `ui.windows` note l'espace de la fenêtre (`None` : l'état vide) ; la barre de gauche le
+    /// surligne.
+    fn record_space(&self, id: Option<&str>, cx: &mut Context<Self>) {
         let window = self.window_id.clone();
+        let space = id.map(str::to_owned);
+        self.sidebar
+            .update(cx, |v, cx| v.set_active(space.clone(), cx));
         self.link.update(cx, |link, cx| {
-            link.update_record(&window, cx, |r| r.space = Some(id.to_owned()))
+            link.update_record(&window, cx, |r| r.space = space)
         });
+    }
+
+    /// Une autre fenêtre prend `space` : sa zone, affichée ou gardée chaude, lâche ses vues tout
+    /// de suite (flux détachés avant le rattachement de l'autre) et part ; affichée, la fenêtre
+    /// passe à l'état vide. Le focus qui y était revient à la racine.
+    pub(crate) fn release_space(
+        &mut self,
+        space: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = SharedString::from(Self::layout_of(space));
+        let shown = self.shown_space(cx).as_deref() == Some(space);
+        let focused = shown && self.region(Region::Main).contains_focused(window, cx);
+        if let Some(area) = self.areas.remove(&name) {
+            area.update(cx, |area, cx| area.drop_views(cx));
+        }
+        self._areas.remove(&name);
+        if shown {
+            tab_switcher::close(self, false, window, cx);
+            self.workspace = None;
+            self._watch = None;
+            self.record_space(None, cx);
+            if focused {
+                window.focus(self.region(Region::Main), cx);
+            }
+        }
+        self.schedule_parking(cx);
+        cx.notify();
     }
 
     /// Document `ui.windows` arrivé après l'ouverture : la fenêtre par défaut devient l'enregistrement
@@ -515,10 +611,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.window_id = id;
+        self.window_id = id.clone();
+        self.sidebar.update(cx, |v, _| v.window_id = id);
         match space {
             Some(space) => self.activate_workspace(&space, false, window, cx),
-            None => self.record_space(&self.current_space(cx), cx),
+            None => self.record_space(self.shown_space(cx).as_deref(), cx),
         }
     }
 
@@ -527,7 +624,7 @@ impl Shell {
     /// liaison, est relu s'il est connecté. Faux si l'instantané ne le connaît pas. Son chargement
     /// prend le focus si `focus`, ou si le focus était dans l'espace quitté (il ne reste pas dans
     /// une vue cachée).
-    fn mount(
+    pub(crate) fn mount(
         &mut self,
         id: &str,
         focus: bool,
@@ -548,10 +645,15 @@ impl Shell {
             };
             (layout::workspace_layout(id), path)
         };
+        // Un espace par fenêtre : les autres lâchent le leur (gardé chaud compris) avant tout
+        // rattachement ici.
+        crate::windows::claim_space(id, &self.window_id, cx);
         let focus = focus || self.region(Region::Main).contains_focused(window, cx);
         // L'espace quitté garde ses vues selon la règle de stationnement (spec J4 §5.5), son
         // document suivi par la liaison ; le focus ne reste pas dans une vue cachée.
-        self.workspace.update(cx, |ws, cx| ws.leave(window, cx));
+        if let Some(ws) = &self.workspace {
+            ws.update(cx, |ws, cx| ws.leave(window, cx));
+        }
         if focus {
             window.focus(self.region(Region::Main), cx);
         }
@@ -559,7 +661,7 @@ impl Shell {
             .link
             .update(cx, |link, cx| link.doc(&name, &dir, focus, cx));
         let name = SharedString::from(name);
-        self.workspace = match self.areas.get(&name) {
+        let area = match self.areas.get(&name) {
             Some(area) => {
                 // Réaffiché comme au lancement : plus de terminal, un shell neuf (J2 §2).
                 doc.update(cx, |doc, _| doc.reshow());
@@ -573,13 +675,14 @@ impl Shell {
                 area
             }
         };
-        self.workspace.update(cx, |ws, cx| {
+        area.update(cx, |ws, cx| {
             ws.come_back(window, cx);
             if focus {
                 ws.focus_active(window, cx);
             }
         });
-        self._watch = Self::watch(&self.workspace, window, cx);
+        self._watch = Some(Self::watch(&area, window, cx));
+        self.workspace = Some(area);
         // L'entité neuve est vide jusqu'à son chargement : ce n'est pas « dernier panneau fermé ».
         self.was_empty = true;
         cx.notify();
@@ -592,6 +695,13 @@ impl Shell {
         if !conn.supports(nyris_protocol::CAP_PROJECT) {
             return;
         }
+        // Une fenêtre ouverte ensuite sur « le dernier espace actif » prend celui-ci, pas celui de
+        // la connexion.
+        self.link.update(cx, |link, _| {
+            if link.offered.is_ok() {
+                link.offered = Ok(Some(id.to_owned()));
+            }
+        });
         let previous = std::mem::replace(&mut self.activation, Task::ready(()));
         let id = id.to_owned();
         self.activation = cx.spawn(async move |_, cx| {
@@ -619,7 +729,7 @@ impl Shell {
     }
 
     /// Règle de stationnement des réglages de l'app.
-    fn policy(cx: &App) -> Policy {
+    pub(crate) fn policy(cx: &App) -> Policy {
         cx.try_global::<AppSettings>()
             .map(|s| Policy::from_settings(&s.settings))
             .unwrap_or_default()
@@ -638,23 +748,14 @@ impl Shell {
             .collect()
     }
 
-    /// Une seule minuterie, posée à la prochaine échéance ; aucune s'il n'y a rien à stationner.
+    /// Onglets cachés de la fenêtre changés : la minuterie de l'app (`Link`) suit.
     fn schedule_parking(&mut self, cx: &mut Context<Self>) {
-        let at = parking::next_deadline(&self.hidden_tabs(cx), &self.park_policy);
-        if at == self.park_at {
-            return;
-        }
-        self.park_at = at;
-        self.park_timer = match at {
-            None => Task::ready(()),
-            Some(at) => cx.spawn(async move |shell, cx| {
-                let executor = cx.background_executor().clone();
-                executor
-                    .timer(at.saturating_duration_since(executor.now()))
-                    .await;
-                shell.update(cx, |shell, cx| shell.park_due(cx)).ok();
-            }),
-        };
+        let hidden = self.hidden_tabs(cx);
+        let window = self.window_id.clone();
+        let shell = cx.weak_entity();
+        self.link.update(cx, |link, cx| {
+            link.hidden_changed(&window, shell, hidden, cx)
+        });
     }
 
     /// Lecteur d'écran branché (gpui redessine à son arrivée) : les onglets de la barre montrée sont
@@ -672,7 +773,9 @@ impl Shell {
                         shell.a11y_probing = false;
                         return false;
                     }
-                    shell.workspace.update(cx, |ws, cx| ws.probe_bar(cx));
+                    if let Some(ws) = &shell.workspace {
+                        ws.update(cx, |ws, cx| ws.probe_bar(cx));
+                    }
                     true
                 });
                 if !matches!(probed, Ok(true)) {
@@ -684,11 +787,9 @@ impl Shell {
         .detach();
     }
 
-    /// Échéance atteinte : les onglets dus lâchent leurs vues, puis la minuterie suivante.
-    fn park_due(&mut self, cx: &mut Context<Self>) {
-        self.park_at = None;
-        let now = cx.background_executor().now();
-        let due = parking::to_park(&self.hidden_tabs(cx), now, &self.park_policy);
+    /// Échéance de l'app atteinte (`windows::park_due`) : les onglets dus de cette fenêtre lâchent
+    /// leurs vues.
+    pub(crate) fn park_tabs(&mut self, due: &[TabKey], cx: &mut Context<Self>) {
         for (name, area) in &self.areas {
             let tabs: Vec<String> = due
                 .iter()
@@ -699,16 +800,15 @@ impl Shell {
                 area.update(cx, |area, cx| area.park_tabs(&tabs, cx));
             }
         }
-        self.schedule_parking(cx);
     }
 
     /// ⌘⌥A : le terminal flottant paraît (relu, rattaché, focalisé) ou se cache.
-    fn toggle_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.floating.read(cx).visible {
             self.hide_floating(window, cx);
             return;
         }
-        let Some(conn) = self.workspace.read(cx).connection(cx) else {
+        let Some(conn) = self.floating_ws(cx).read(cx).connection(cx) else {
             offline_hint(cx);
             return;
         };
@@ -722,7 +822,12 @@ impl Shell {
             );
             return;
         }
+        // Montré par une autre fenêtre : elle le lâche d'abord (un seul affichage, une vue par
+        // terminal).
+        crate::windows::claim_floating(&self.window_id, cx);
         self.floating.update(cx, |f, cx| f.show(window, cx));
+        let id = self.window_id.clone();
+        self.link.update(cx, |link, _| link.floating_in = Some(id));
         cx.notify();
     }
 
@@ -736,15 +841,37 @@ impl Shell {
             || Region::ALL
                 .into_iter()
                 .any(|r| self.region(r).contains_focused(window, cx));
-        if !elsewhere
-            && !self
-                .workspace
-                .update(cx, |ws, cx| ws.focus_active(window, cx))
-        {
+        if !elsewhere && !self.focus_area(window, cx) {
             window.focus(&self.focus_handle, cx);
         }
         self.floating.update(cx, |f, cx| f.hide(cx));
+        let id = self.window_id.clone();
+        self.link.update(cx, |link, _| {
+            if link.floating_in.as_ref() == Some(&id) {
+                link.floating_in = None;
+            }
+        });
         cx.notify();
+    }
+
+    /// Une autre fenêtre montre le flottant (`windows::claim_floating`) : caché ici, vues lâchées,
+    /// le document laissé montré ; le focus qui y était revient à la zone principale.
+    pub(crate) fn release_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.floating.read(cx).visible {
+            return;
+        }
+        if self.floating.read(cx).contains_focus(window, cx) && !self.focus_area(window, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.floating.update(cx, |f, cx| f.release(cx));
+        cx.notify();
+    }
+
+    /// Focus au panneau actif de l'espace affiché ; faux sans espace ni panneau.
+    fn focus_area(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.workspace
+            .clone()
+            .is_some_and(|ws| ws.update(cx, |ws, cx| ws.focus_active(window, cx)))
     }
 
     /// Réglages changés (police, import) : les panneaux des deux espaces les reprennent, la barre
@@ -753,9 +880,12 @@ impl Shell {
         for ws in self.all_areas(cx) {
             ws.update(cx, |ws, cx| ws.reload_settings(window, cx));
         }
-        self.park_policy = Self::policy(cx);
-        self.park_at = None;
-        self.schedule_parking(cx);
+        let policy = Self::policy(cx);
+        self.link.update(cx, |link, cx| {
+            link.park_policy = policy;
+            link.park_at = None;
+            link.schedule_parking(cx);
+        });
         crate::sidebar::statuses::load(&self.projects, cx);
     }
 
@@ -794,7 +924,11 @@ impl Shell {
             None if forward => Region::Sidebar,
             None => Region::StatusBar,
         };
-        let tabs = !self.floating.read(cx).visible && self.workspace.read(cx).show_bar(cx);
+        let tabs = !self.floating.read(cx).visible
+            && self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.read(cx).show_bar(cx));
         let status = crate::status_bar::prefs(cx).visible;
         while (target == Region::Sidebar && !self.sidebar_open)
             || (target == Region::Tabs && !tabs)
@@ -831,14 +965,12 @@ impl Shell {
     /// La zone principale, c'est le panneau actif s'il y en a un ; jamais sous le terminal flottant
     /// montré : c'est lui qui prend le focus.
     pub(crate) fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // État vide : la région principale, qui tient le bouton « Palette de saut ».
         if self.floating.read(cx).visible {
             self.floating.update(cx, |f, cx| f.focus(window, cx));
             return;
         }
-        if !self
-            .workspace
-            .update(cx, |ws, cx| ws.focus_active(window, cx))
-        {
+        if !self.focus_area(window, cx) {
             window.focus(self.region(Region::Main), cx);
         }
     }
@@ -961,8 +1093,9 @@ impl Shell {
 
     /// Taille de police (enregistrée par la principale), reprise par les panneaux des deux espaces.
     fn font_size(&mut self, step: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace
-            .update(cx, |ws, cx| ws.change_font_size(step, window, cx));
+        if let Some(ws) = &self.workspace {
+            ws.update(cx, |ws, cx| ws.change_font_size(step, window, cx));
+        }
         self.floating_ws(cx)
             .update(cx, |ws, cx| ws.reload_settings(window, cx));
     }
@@ -1036,13 +1169,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let first = !std::mem::replace(&mut self.attached, true);
-        // Premier branchement : l'espace de départ de la fenêtre (restaurée : le sien).
-        let wanted = match self.start.take() {
-            Some(StartSpace::Space(id)) => Some(id),
-            Some(StartSpace::Empty) => Some(String::new()),
-            Some(StartSpace::LastActive) | None => offered.clone().ok().flatten(),
-        };
-        let current = self.current_space(cx);
+        let current = self.shown_space(cx);
         // Démon sans projets (rétrogradé) : l'instantané gardé ne compte plus, il refuserait les
         // dispositions `ws:` ; retour à `main`, comme en J2.
         let snapshot = self
@@ -1051,14 +1178,38 @@ impl Shell {
             .snapshot()
             .filter(|_| model::supported(&conn));
         let exists = |id: &str| snapshot.is_some_and(|s| s.workspaces.iter().any(|w| w.id == id));
-        let space = space_on_connect(first, &current, wanted.as_deref(), exists);
+        // Premier branchement : l'espace de départ de la fenêtre (restaurée : le sien ; nouvelle :
+        // aucun). Ensuite l'affiché ; l'état vide le reste.
+        let space = match (first, self.start.take()) {
+            (true, Some(StartSpace::Empty)) => None,
+            (true, Some(StartSpace::Space(id))) => {
+                Some(space_on_connect(true, "", Some(&id), exists))
+            }
+            (true, _) => {
+                let offered = offered.clone().ok().flatten();
+                Some(space_on_connect(true, "", offered.as_deref(), exists))
+            }
+            (false, _) => current
+                .as_deref()
+                .map(|current| space_on_connect(false, current, None, exists)),
+        };
+        // Un espace par fenêtre : déjà montré par une autre, celle-ci reste vide (jamais prise à
+        // la connexion, où toutes se branchent ensemble).
+        let space = space.filter(|id| self.shown_elsewhere(id, cx).is_none());
         // Premier branchement : c'est le lancement, dont le premier panneau prend le focus par
         // `watch`, s'il est encore libre.
         let focus = focus && !first;
-        if space != current {
+        let Some(space) = space else {
+            if let Some(current) = current {
+                self.release_space(&current, window, cx);
+            }
+            self.record_space(None, cx);
+            return;
+        };
+        if current.as_deref() != Some(space.as_str()) {
             self.mount(&space, focus, window, cx);
-        } else {
-            let name = self.workspace.read(cx).layout().clone();
+        } else if let Some(ws) = &self.workspace {
+            let name = ws.read(cx).layout().clone();
             self.link
                 .update(cx, |link, cx| link.doc(&name, "", focus, cx));
         }
@@ -1066,7 +1217,7 @@ impl Shell {
             self.tell_daemon(conn, &space, cx);
         }
         self.projects.update(cx, |m, cx| m.set_active(&space, cx));
-        self.record_space(&space, cx);
+        self.record_space(Some(&space), cx);
     }
 }
 
@@ -1076,16 +1227,17 @@ impl Render for Shell {
         let hints = self.hints(window, cx);
         let title = self
             .workspace
-            .read(cx)
-            .active_title(cx)
+            .as_ref()
+            .and_then(|ws| ws.read(cx).active_title(cx))
             .unwrap_or_else(|| "Nyris".into());
         if title != self.window_title {
             window.set_window_title(&title);
             self.window_title = title.clone();
         }
-        let empty = self.workspace.read(cx).is_empty(cx);
+        let area = self.workspace.clone();
+        let empty = area.as_ref().is_some_and(|ws| ws.read(cx).is_empty(cx));
         // Espace neuf en cours de chargement : rien plutôt qu'un état vide qui clignote.
-        let loading = self.workspace.read(cx).is_loading(cx);
+        let loading = area.as_ref().is_some_and(|ws| ws.read(cx).is_loading(cx));
         let floating = self.floating.read(cx).visible;
         let projects = self.projects.clone();
         // Barre masquée (commande, autre fenêtre) : son menu ne revient pas avec elle.
@@ -1099,12 +1251,16 @@ impl Render for Shell {
         // d'état), visent l'espace visible : le flottant montré couvre la principale, ⌘T ne crée
         // jamais sous lui.
         let target = if floating {
-            self.floating_ws(cx)
+            Some(self.floating_ws(cx))
         } else {
-            self.workspace.clone()
+            area.clone()
         };
-        let root =
-            crate::sidebar::org::actions(jump_actions(pane_actions(v_flex(), &target), cx), cx);
+        let root = match &target {
+            Some(target) => pane_actions(v_flex(), target),
+            // État vide : ⌘T et ⌘W n'y font rien (⌘W ne ferme pas la fenêtre).
+            None => v_flex().on_action(|_: &CloseTab, _, _| {}),
+        };
+        let root = crate::sidebar::org::actions(jump_actions(root, cx), cx);
         root.size_full()
             .relative()
             .key_context("Workspace")
@@ -1125,8 +1281,11 @@ impl Render for Shell {
             .on_action(cx.listener(|s, _: &HistoryForward, w, cx| s.history_step(false, w, cx)))
             // L'espace affiché, même sous le flottant (C13 : le bouton du toast vise son document).
             .on_action(cx.listener(|s, _: &ResetLayout, w, cx| {
-                crate::tab_area::reset_layout(s.workspace.read(cx).doc.clone(), w, cx)
+                if let Some(ws) = &s.workspace {
+                    crate::tab_area::reset_layout(ws.read(cx).doc.clone(), w, cx)
+                }
             }))
+            .on_action(cx.listener(|_, _: &NewWindow, _, cx| crate::windows::new_window(cx)))
             .on_action(cx.listener(|shell, _: &RetryDaemon, window, cx| shell.retry(window, cx)))
             .on_action(cx.listener(|_, _: &OpenPalette, window, cx| open_palette(window, cx)))
             .on_action(cx.listener(|s, _: &OpenJumpPalette, w, cx| open_jump_palette(s, w, cx)))
@@ -1222,26 +1381,24 @@ impl Render for Shell {
                                     .child(self.sidebar.clone()),
                                 ),
                         )
-                        .child(
-                            resizable_panel().child(
-                                pane_actions(
-                                    region(
-                                        self.region(Region::Main),
-                                        "Zone principale",
-                                        window,
-                                        cx,
-                                    ),
-                                    &self.workspace,
-                                )
-                                .flex_1()
+                        .child(resizable_panel().child({
+                            let main =
+                                region(self.region(Region::Main), "Zone principale", window, cx);
+                            let main = match &area {
+                                Some(area) => pane_actions(main, area),
+                                None => main,
+                            };
+                            main.flex_1()
                                 .h_full()
                                 .min_w_0()
+                                .when(area.is_none(), |main| {
+                                    main.child(choose_space(&self.focus_handle, window, cx))
+                                })
                                 .when(empty && !loading, |main| main.child(empty_main(&hints, cx)))
-                                .when(!empty && !loading, |main| {
-                                    main.child(self.workspace.clone())
-                                }),
-                            ),
-                        ),
+                                .when_some(area.filter(|_| !empty && !loading), |main, area| {
+                                    main.child(area)
+                                })
+                        })),
                 ),
             )
             // Barre masquée : ni peinte ni atteinte par F6.
@@ -1466,6 +1623,41 @@ fn empty_main(hints: &Hints, cx: &mut Context<Shell>) -> impl IntoElement {
                 })
                 .when_some(hints.settings.clone(), |col, keys| {
                     col.child(hint("main-hint-settings", keys, "Réglages"))
+                }),
+        )
+}
+
+/// État vide de la fenêtre (nouvelle, ou son espace parti ailleurs) : « Choisir un espace » et le
+/// bouton « Palette de saut », jamais un écran vide.
+fn choose_space(focus: &FocusHandle, window: &Window, cx: &mut Context<Shell>) -> impl IntoElement {
+    let muted = cx.theme().muted_foreground;
+    let keys = shortcut_text(&OpenJumpPalette, focus, window, cx);
+    v_flex()
+        .debug_selector(|| "choose-space".into())
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap(nyris_ui::zoom::scaled(16., cx))
+        .child(
+            svg()
+                .path(nyris_ui::MARK_PATH)
+                .size(nyris_ui::zoom::scaled(64., cx))
+                .text_color(muted),
+        )
+        .child("Choisir un espace")
+        .child(
+            h_flex()
+                .gap(nyris_ui::zoom::scaled(8., cx))
+                .child(
+                    Button::new("choose-space-jump")
+                        .label("Palette de saut")
+                        .min_w(nyris_ui::zoom::scaled(160., cx))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(OpenJumpPalette), cx)
+                        }),
+                )
+                .when_some(keys, |row, keys| {
+                    row.child(div().text_sm().text_color(muted).child(Kbd::label(keys)))
                 }),
         )
 }
@@ -1761,7 +1953,9 @@ pub(crate) mod tests {
             shell.update_in(cx, |s, window, cx| {
                 s.activate_workspace(id, false, window, cx)
             });
-            let doc = shell.read_with(cx, |s, cx| s.workspace.read(cx).doc.clone());
+            let doc = shell.read_with(cx, |s, cx| {
+                s.workspace.as_ref().unwrap().read(cx).doc.clone()
+            });
             spaces::wait_for(cx, "espace chargé", |cx| {
                 doc.read_with(cx, |d, _| d.loaded.count) > 0
             });
@@ -1828,7 +2022,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn bar_keys_stay_out_of_new_menu(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         area.update(cx, |a, cx| a.doc.update(cx, |d, _| d.launched = true));
         with_tabs(&area, TWO_TABS, cx);
         cx.update(|window, _| window.activate_window());
@@ -1895,7 +2089,7 @@ pub(crate) mod tests {
                 ("shift-f6", Region::Sidebar),
             ],
         );
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(&area, TWO_TABS, cx);
         cycle(
             cx,
@@ -1925,8 +2119,9 @@ pub(crate) mod tests {
     #[gpui::test]
     fn bar_hidden_for_floating_and_bare(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let (main, floating) =
-            shell.read_with(cx, |s, cx| (s.workspace.clone(), s.floating_ws(cx)));
+        let (main, floating) = shell.read_with(cx, |s, cx| {
+            (s.workspace.clone().unwrap(), s.floating_ws(cx))
+        });
         let tree = nyris_runtime::layout::parse(r#"{"terminal":"a","active":true}"#)
             .unwrap()
             .unwrap();
@@ -1950,7 +2145,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn old_daemon_v2_shows_bar_read_only(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let doc = area.read_with(cx, |a, _| a.doc.clone());
         let list: Vec<v1::TerminalInfo> = ["a", "b", "c"]
             .iter()
@@ -2004,7 +2199,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn bar_roles(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(&area, TWO_TABS, cx);
         cx.simulate_accessibility_activation();
         frame(cx);
@@ -2042,7 +2237,7 @@ pub(crate) mod tests {
         use crate::terminal::close_guard::tests::FAKE;
         let (conn, _dir) = fake_conn(cx, &["mux.v1"]);
         let (shell, cx) = setup(cx, "[]");
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         area.update(cx, |a, cx| {
             a.set_connection(conn, cx);
             a.doc.update(cx, |d, _| d.launched = true);
@@ -2093,7 +2288,7 @@ pub(crate) mod tests {
         use crate::terminal::close_guard::tests::{FAKE, PROBES};
         let (conn, _dir) = fake_conn(cx, &["mux.v1"]);
         let (shell, cx) = setup(cx, "[]");
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         area.update(cx, |a, cx| {
             a.set_connection(conn, cx);
             a.doc.update(cx, |d, _| d.launched = true);
@@ -2140,7 +2335,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         cx.update(|window, cx| {
             window.activate_window();
             ws.update(cx, |ws, cx| ws.show_offline(tree, window, cx));
@@ -2174,7 +2369,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let mut ends = cx.update(|window, cx| {
             window.activate_window();
             ws.update(cx, |ws, cx| {
@@ -2228,7 +2423,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         cx.update(|window, cx| {
             window.activate_window();
             ws.update(cx, |ws, cx| {
@@ -2277,7 +2472,7 @@ pub(crate) mod tests {
         let tree = nyris_runtime::layout::parse(r#"{"terminal":"a","active":true}"#)
             .unwrap()
             .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let mut ends = cx.update(|window, cx| {
             window.activate_window();
             ws.update(cx, |ws, cx| {
@@ -2620,7 +2815,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         cx.update(|window, cx| {
             window.activate_window();
             ws.update(cx, |ws, cx| {
@@ -2707,7 +2902,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn commands_target_focused_workspace(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let two = nyris_runtime::layout::parse(
             r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
         )
@@ -2770,7 +2965,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn region_commands_target_visible_floating(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let two = nyris_runtime::layout::parse(
             r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
         )
@@ -2829,7 +3024,7 @@ pub(crate) mod tests {
         assert!(!conn.supports(nyris_protocol::CAP_LAYOUT_NAMED));
         let (shell, cx) = setup(cx, "[]");
         let (_, mut ends) = offline_pane(&shell, &[], cx);
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         main.update(cx, |ws, cx| ws.set_connection(Arc::new(conn), cx));
         cx.simulate_keystrokes(floating_key());
         frame(cx);
@@ -2861,7 +3056,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn tab_keys_reach_floating_program(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         main.update(cx, |a, cx| a.doc.update(cx, |d, _| d.launched = true));
         with_tabs(&main, TWO_TABS, cx);
         let (floating, mut ends) =
@@ -2897,7 +3092,7 @@ pub(crate) mod tests {
         assert!(!conn.supports(nyris_protocol::CAP_LAYOUT_TABS));
         let (shell, cx) = setup(cx, "[]");
         let (_, mut ends) = offline_pane(&shell, &[], cx);
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         main.update(cx, |ws, cx| ws.set_connection(Arc::new(conn), cx));
         assert!(!main.read_with(cx, |a, cx| a.show_bar(cx)), "pas de barre");
         for (keys, bytes) in TAB_KEYS {
@@ -2933,7 +3128,7 @@ pub(crate) mod tests {
         let (conn, _dir) = fake_conn(cx, &["mux.v1", nyris_protocol::CAP_LAYOUT_NAMED]);
         let (shell, cx) = setup(cx, "[]");
         let (main_view, mut ends) = offline_pane(&shell, &[], cx);
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let floating = shell.read_with(cx, |s, cx| s.floating_ws(cx));
         main.update(cx, |ws, cx| ws.set_connection(conn.clone(), cx));
         floating.update(cx, |ws, cx| ws.set_connection(conn, cx));
@@ -2958,7 +3153,7 @@ pub(crate) mod tests {
     fn f6_and_retry_reach_floating(cx: &mut TestAppContext) {
         cx.update(crate::gpui_tokio::init);
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let two = nyris_runtime::layout::parse(
             r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
         )
@@ -3085,8 +3280,16 @@ pub(crate) mod tests {
         });
         let (shell, cx) = setup(cx, "[]");
         connect_until(conn, cx, "état vide montré, branché", |cx| {
-            let connected =
-                shell.read_with(cx, |s, cx| s.workspace.read(cx).doc.read(cx).conn.is_some());
+            let connected = shell.read_with(cx, |s, cx| {
+                s.workspace
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .doc
+                    .read(cx)
+                    .conn
+                    .is_some()
+            });
             connected && cx.debug_bounds("main-hint-new-terminal").is_some()
         });
     }
@@ -3148,7 +3351,7 @@ pub(crate) mod tests {
         assert_eq!(space(&shell, cx), "w2");
         connect_until(old, cx, "main chargée sur l'ancien démon", |cx| {
             shell.read_with(cx, |s, cx| {
-                let ws = s.workspace.read(cx);
+                let ws = s.workspace.as_ref().unwrap().read(cx);
                 s.current_space(cx).is_empty() && !ws.is_loading(cx) && !ws.is_empty(cx)
             })
         });
@@ -3591,7 +3794,7 @@ pub(crate) mod tests {
         use crate::status_bar::{resources, resources_detail, resources_label};
         let (conn, _daemon, _asked) = status_fake(cx, &J4, false);
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let show = |json: &str, cx: &mut VisualTestContext| {
             let tree = nyris_runtime::layout::parse(json).unwrap().unwrap();
             cx.update(|window, cx| {
@@ -3632,7 +3835,7 @@ pub(crate) mod tests {
         use crate::status_bar::{resources, resources_label};
         let (conn, _daemon, _asked) = status_fake(cx, &J4, false);
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(
             &main,
             &TWO_TABS.replace(
@@ -3660,7 +3863,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn tab_bar_height_scales(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(&main, TWO_TABS, cx);
         let bar = |cx: &mut VisualTestContext| {
             cx.debug_bounds("tab-bar-region")
@@ -3683,7 +3886,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let _ends = cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 let ends = ws.show_offline(tree, window, cx);
@@ -3714,7 +3917,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let mut ends = cx.update(|window, cx| {
             window.activate_window();
             ws.update(cx, |ws, cx| {
@@ -3811,7 +4014,7 @@ pub(crate) mod tests {
     fn project_commands_on_old_daemon(cx: &mut TestAppContext) {
         let (conn, _dir) = fake_conn(cx, &["mux.v1"]);
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         main.update(cx, |ws, cx| ws.set_connection(conn, cx));
         // Navigation (tâche 6) : l'avis aussi, rien d'écrit au document.
         cx.dispatch_action(NextWorkspace);
@@ -4156,7 +4359,7 @@ pub(crate) mod tests {
         );
         let (shell, cx) = setup(cx, "[]");
         with_projects(&shell, cx);
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         main.update(cx, |ws, cx| ws.set_connection(conn, cx));
         let forget = |key: &str, cx: &mut VisualTestContext| {
             let sidebar = shell.read_with(cx, |s, _| s.sidebar.clone());
@@ -4370,7 +4573,7 @@ pub(crate) mod tests {
         with_projects(&shell, cx);
         activate(&shell, "api", cx);
         activate(&shell, "w2", cx);
-        let w2 = shell.read_with(cx, |s, _| s.workspace.clone());
+        let w2 = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(&w2, TWO_TABS, cx);
         cx.update(|window, cx| {
             window.activate_window();
@@ -4403,7 +4606,7 @@ pub(crate) mod tests {
         let (shell, cx) = setup(cx, "[]");
         with_projects(&shell, cx);
         activate(&shell, "w2", cx);
-        let w2 = shell.read_with(cx, |s, _| s.workspace.clone());
+        let w2 = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(&w2, TWO_TABS, cx);
         cx.update(|window, cx| {
             window.activate_window();
@@ -4716,7 +4919,7 @@ mod daemon_tests {
             return;
         };
         wait(&shell, cx, "connecté", connected);
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         // Premier terminal créé avant la coupure : sinon l'espace reste vide (état vide) à bon droit.
         until(cx, "premier panneau", |cx| {
             !ws.read_with(cx, |ws, cx| ws.is_empty(cx))

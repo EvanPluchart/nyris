@@ -121,7 +121,11 @@ pub(crate) fn recent_tab(
     let area = if shell.floating.read(cx).contains_focus(window, cx) {
         shell.floating_ws(cx)
     } else {
-        shell.workspace.clone()
+        // État vide : Ctrl-Tab n'y fait rien.
+        let Some(area) = shell.workspace.clone() else {
+            return;
+        };
+        area
     };
     if !area.read(cx).show_bar(cx) {
         cx.propagate();

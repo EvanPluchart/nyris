@@ -27,6 +27,7 @@ actions!(
         ZoomWindow,
         ToggleFullScreen,
         BringAllToFront,
+        NewWindow,
         HistoryBack,
         HistoryForward,
         Quit,
@@ -251,6 +252,12 @@ pub fn commands() -> Vec<CommandInfo> {
             "Plein écran",
             "Fenêtres",
             &["fullscreen", "écran"],
+        ),
+        command(
+            NewWindow,
+            "Nouvelle fenêtre",
+            "Fenêtres",
+            &["fenêtre", "ouvrir", "new window"],
         ),
         command(
             BringAllToFront,
@@ -1011,9 +1018,9 @@ mod tests {
         assert_eq!(projets, 47);
         // Barre de gauche, barre d'état, fermer la fenêtre, zoom avant, arrière, taille réelle,
         // réduire, zoom de la fenêtre, plein écran, tout ramener au premier plan, historique des
-        // espaces (2).
+        // espaces (2), nouvelle fenêtre.
         let fenetres = list.iter().filter(|c| c.category == "Fenêtres").count();
-        assert_eq!(fenetres, 12);
+        assert_eq!(fenetres, 13);
         assert!(list.iter().all(|c| c.category != "Fenêtre"));
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {

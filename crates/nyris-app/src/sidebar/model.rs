@@ -214,6 +214,7 @@ impl ProjectsModel {
         self.orca_profile
     }
 
+    #[cfg(test)]
     pub fn active(&self) -> &str {
         &self.active
     }
