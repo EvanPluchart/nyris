@@ -1,15 +1,22 @@
 //! Barre de menus, actions globales (valables dans toutes les fenêtres), réglages en mémoire.
+//!
+//! D'après Orca (MIT, commit `aa011193`), ordre et règles seulement, code écrit pour Nyris :
+//! `src/main/menu/app-menu-window.ts` (« Fenêtre » : Réduire, Zoom, puis « Tout ramener au premier
+//! plan » en dernier ; ⌘M sous macOS seulement, Ctrl-M reste au terminal) et
+//! `src/main/menu/register-app-menu.ts` (« Afficher la barre d'état » cochée et « Plein écran » dans
+//! l'affichage).
 
 use std::path::{Path, PathBuf};
 
-use gpui::{AnyWindowHandle, App, Global, Menu, MenuItem};
+use gpui::{AnyWindowHandle, App, Global, Menu, MenuItem, Window};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Root, WindowExt as _};
 use nyris_ui::ThemeChoice;
 
 use crate::commands::{
-    CloseTab, CloseWindow, NewTerminal, OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit,
-    ThemeDark, ThemeLight, ThemeSystem, ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset,
+    BringAllToFront, CloseTab, CloseWindow, MinimizeWindow, NewTerminal, OpenJumpPalette,
+    OpenKeybindings, OpenKeybindingsFile, OpenSettings, Quit, ThemeDark, ThemeLight, ThemeSystem,
+    ToggleFullScreen, ToggleStatusBar, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
 };
 use crate::settings::{self, Loaded, Settings};
 use crate::settings_window::{Section, open_keymap_file, open_settings};
@@ -30,10 +37,23 @@ impl Global for MainWindow {}
 /// Actions globales, puis menus (qui lisent les raccourcis déjà liés par `keymap::install_defaults`).
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(|_: &CloseWindow, cx| close_active_window(cx));
+    cx.on_action(|_: &CloseWindow, cx| on_active_window(cx, |w| w.remove_window()));
     // ⌘W sans onglet visé (aucun, barre masquée, fenêtre sans onglets : réglages) : la fenêtre,
     // comme en J3 (`shell::tab_actions` laisse remonter l'action).
-    cx.on_action(|_: &CloseTab, cx| close_active_window(cx));
+    cx.on_action(|_: &CloseTab, cx| on_active_window(cx, |w| w.remove_window()));
+    cx.on_action(|_: &MinimizeWindow, cx| on_active_window(cx, |w| w.minimize_window()));
+    cx.on_action(|_: &ZoomWindow, cx| on_active_window(cx, |w| w.zoom_window()));
+    cx.on_action(|_: &ToggleFullScreen, cx| on_active_window(cx, |w| w.toggle_fullscreen()));
+    cx.on_action(|_: &BringAllToFront, cx| {
+        cx.defer(|cx| {
+            cx.activate(true);
+            for window in front_order(cx) {
+                window
+                    .update(cx, |_, window, _| window.activate_window())
+                    .ok();
+            }
+        })
+    });
     cx.on_action(|_: &OpenSettings, cx| open_settings(Section::Appearance, cx));
     cx.on_action(|_: &OpenKeybindings, cx| open_settings(Section::Keybindings, cx));
     cx.on_action(|_: &OpenKeybindingsFile, cx| open_keymap_file(cx));
@@ -53,22 +73,35 @@ pub fn init(cx: &mut App) {
     set_menus(cx);
 }
 
-/// Ferme la fenêtre active. Différé : l'action arrive pendant la mise à jour de la fenêtre
+/// `f` sur la fenêtre active. Différé : l'action arrive pendant la mise à jour de la fenêtre
 /// (frappe, palette), qui ne peut pas être reprise avant la fin de celle-ci.
-fn close_active_window(cx: &mut App) {
-    cx.defer(|cx| {
+fn on_active_window(cx: &mut App, f: impl FnOnce(&mut Window) + 'static) {
+    cx.defer(move |cx| {
         if let Some(window) = cx.active_window() {
-            window
-                .update(cx, |_, window, _| window.remove_window())
-                .ok();
+            window.update(cx, |_, window, _| f(window)).ok();
         }
     })
+}
+
+/// Fenêtres à `Root` dans l'ordre où les ramener devant : l'active en dernier, pour qu'elle le
+/// reste.
+fn front_order(cx: &mut App) -> Vec<AnyWindowHandle> {
+    let active = cx.active_window();
+    let mut windows: Vec<AnyWindowHandle> = cx
+        .windows()
+        .into_iter()
+        .filter(|w| Some(*w) != active)
+        .chain(active)
+        .collect();
+    windows.retain(|w| has_root(*w, cx));
+    windows
 }
 
 /// (Re)pose la barre de menus. macOS y fige le raccourci affiché, et actif, de chaque entrée au
 /// moment de la pose : à refaire après tout changement du keymap (rechargement de `keybindings.json`).
 pub(crate) fn set_menus(cx: &mut App) {
     let choice = cx.global::<AppSettings>().settings.theme;
+    let bar = crate::status_bar::prefs(cx).visible;
     cx.set_menus([
         Menu::new("Nyris").items([
             MenuItem::action("Réglages…", OpenSettings),
@@ -76,17 +109,35 @@ pub(crate) fn set_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Quitter", Quit),
         ]),
-        // Le reste des menus de la spec J4 §5.10 vient en J4d.
+        // J4c insère « Nouvelle fenêtre » après « Nouvel onglet ».
         Menu::new("Fichier").items([
             MenuItem::action("Nouvel onglet", NewTerminal),
             MenuItem::action("Fermer l'onglet", CloseTab),
             MenuItem::action("Fermer la fenêtre", CloseWindow),
         ]),
-        Menu::new("Affichage").items([MenuItem::submenu(Menu::new("Thème").items([
-            MenuItem::action("Système", ThemeSystem).checked(choice == ThemeChoice::System),
-            MenuItem::action("Clair", ThemeLight).checked(choice == ThemeChoice::Light),
-            MenuItem::action("Sombre", ThemeDark).checked(choice == ThemeChoice::Dark),
-        ]))]),
+        Menu::new("Affichage").items([
+            MenuItem::action("Zoom avant", ZoomIn),
+            MenuItem::action("Zoom arrière", ZoomOut),
+            MenuItem::action("Taille réelle", ZoomReset),
+            MenuItem::separator(),
+            MenuItem::action("Plein écran", ToggleFullScreen),
+            MenuItem::action("Afficher la barre d'état", ToggleStatusBar).checked(bar),
+            MenuItem::action("Palette de saut", OpenJumpPalette),
+            MenuItem::separator(),
+            MenuItem::submenu(Menu::new("Thème").items([
+                MenuItem::action("Système", ThemeSystem).checked(choice == ThemeChoice::System),
+                MenuItem::action("Clair", ThemeLight).checked(choice == ThemeChoice::Light),
+                MenuItem::action("Sombre", ThemeDark).checked(choice == ThemeChoice::Dark),
+            ])),
+        ]),
+        // J4c insère ses entrées et la liste des fenêtres entre le séparateur et « Tout ramener au
+        // premier plan ».
+        Menu::new("Fenêtre").items([
+            MenuItem::action("Réduire", MinimizeWindow),
+            MenuItem::action("Zoom", ZoomWindow),
+            MenuItem::separator(),
+            MenuItem::action("Tout ramener au premier plan", BringAllToFront),
+        ]),
     ]);
 }
 
@@ -277,6 +328,144 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(saved["ui"]["zoom"], 1.9);
+    }
+
+    /// Menus posés par `init`, préférences de la barre d'état par défaut (montrée).
+    fn init_menus(cx: &mut TestAppContext) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        init_with(cx, dir.path(), None);
+        cx.update(|cx| {
+            cx.set_global(crate::status_bar::StatusPrefs(Default::default()));
+            init(cx);
+        });
+        dir
+    }
+
+    /// Barre de menus en texte : chaque menu, ses entrées (`—` séparateur, `✓ ` cochée, `Nom ›`
+    /// sous-menu).
+    fn menu_tree(cx: &mut TestAppContext) -> Vec<(String, Vec<String>)> {
+        use gpui::OwnedMenuItem;
+        let menus = cx.update(|cx| cx.get_menus()).expect("barre de menus");
+        menus
+            .into_iter()
+            .map(|menu| {
+                let items = menu
+                    .items
+                    .iter()
+                    .map(|item| match item {
+                        OwnedMenuItem::Separator => "—".to_owned(),
+                        OwnedMenuItem::Submenu(sub) => format!("{} ›", sub.name),
+                        OwnedMenuItem::SystemMenu(sys) => sys.name.to_string(),
+                        OwnedMenuItem::Action { name, checked, .. } if *checked => {
+                            format!("✓ {name}")
+                        }
+                        OwnedMenuItem::Action { name, .. } => name.clone(),
+                    })
+                    .collect();
+                (menu.name.to_string(), items)
+            })
+            .collect()
+    }
+
+    /// Spec J4 §5.10 : Nyris, Fichier, Affichage, Fenêtre ; « Afficher la barre d'état » cochée,
+    /// décochée après `ToggleStatusBar`.
+    #[gpui::test]
+    fn menu_tree_matches_spec(cx: &mut TestAppContext) {
+        let _dir = init_menus(cx);
+        let expected = |bar: &str| {
+            let owned = |items: &[&str]| items.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+            vec![
+                (
+                    "Nyris".to_owned(),
+                    owned(&["Réglages…", "Raccourcis clavier…", "—", "Quitter"]),
+                ),
+                (
+                    "Fichier".to_owned(),
+                    owned(&["Nouvel onglet", "Fermer l'onglet", "Fermer la fenêtre"]),
+                ),
+                (
+                    "Affichage".to_owned(),
+                    owned(&[
+                        "Zoom avant",
+                        "Zoom arrière",
+                        "Taille réelle",
+                        "—",
+                        "Plein écran",
+                        bar,
+                        "Palette de saut",
+                        "—",
+                        "Thème ›",
+                    ]),
+                ),
+                (
+                    "Fenêtre".to_owned(),
+                    owned(&["Réduire", "Zoom", "—", "Tout ramener au premier plan"]),
+                ),
+            ]
+        };
+        assert_eq!(menu_tree(cx), expected("✓ Afficher la barre d'état"));
+        cx.update(|cx| cx.dispatch_action(&ToggleStatusBar));
+        cx.run_until_parked();
+        assert_eq!(menu_tree(cx), expected("Afficher la barre d'état"));
+    }
+
+    /// Fenêtre à `Root`, au premier plan.
+    fn rooted(cx: &mut TestAppContext) -> gpui::WindowHandle<Root> {
+        let window = cx.add_window(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        window
+    }
+
+    /// `ToggleFullScreen` bascule la fenêtre active en plein écran, puis l'en sort.
+    #[gpui::test]
+    fn fullscreen_toggles(cx: &mut TestAppContext) {
+        let _dir = init_menus(cx);
+        let window = rooted(cx);
+        let full = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, _| window.is_fullscreen())
+                .unwrap()
+        };
+        cx.update(|cx| cx.dispatch_action(&ToggleFullScreen));
+        cx.run_until_parked();
+        assert!(full(cx));
+        cx.update(|cx| cx.dispatch_action(&ToggleFullScreen));
+        cx.run_until_parked();
+        assert!(!full(cx));
+    }
+
+    /// « Tout ramener au premier plan » : chaque fenêtre à `Root` passe devant (une sans `Root` est
+    /// sautée), l'active en dernier, qui le reste ; qu'elle soit la dernière ouverte ou la première.
+    #[gpui::test]
+    fn bring_all_to_front_activates_active_last(cx: &mut TestAppContext) {
+        let _dir = init_menus(cx);
+        let first = rooted(cx);
+        let second = rooted(cx);
+        let _plain = cx.add_window(|_, _| EmptyView);
+        second
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        let active = |cx: &mut TestAppContext| cx.update(|cx| cx.active_window());
+        assert_eq!(active(cx), Some(second.into()));
+        assert_eq!(
+            cx.update(front_order),
+            [AnyWindowHandle::from(first), second.into()]
+        );
+        cx.update(|cx| cx.dispatch_action(&BringAllToFront));
+        cx.run_until_parked();
+        assert_eq!(active(cx), Some(second.into()));
+        first
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        assert_eq!(
+            cx.update(front_order),
+            [AnyWindowHandle::from(second), first.into()]
+        );
+        cx.update(|cx| cx.dispatch_action(&BringAllToFront));
+        cx.run_until_parked();
+        assert_eq!(active(cx), Some(first.into()));
     }
 
     #[gpui::test]

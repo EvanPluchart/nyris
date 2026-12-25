@@ -3291,8 +3291,8 @@ pub(crate) mod tests {
     fn hiding_item_writes_settings(cx: &mut TestAppContext) {
         use std::sync::atomic::Ordering::SeqCst;
 
-        use crate::daemon_link::tests::{barrier, status_fake};
-        let (conn, _daemon, asked) = status_fake(cx, true);
+        use crate::daemon_link::tests::{J4, barrier, status_fake};
+        let (conn, _daemon, asked) = status_fake(cx, &J4, true);
         let (_shell, cx) = setup(cx, "[]");
         let (_dir, path) = settings_file(r#"{"status_bar":{"autre":1}}"#, cx);
         cx.update(|_, cx| crate::status_bar::install(cx));
@@ -3328,25 +3328,33 @@ pub(crate) mod tests {
         assert_eq!(asked.load(SeqCst), before, "relevé arrêté");
     }
 
-    /// Clavier seul : F6 jusqu'à la barre d'état, Maj-F10, ↓, Entrée : « Ressources » basculé.
-    #[gpui::test]
-    fn status_menu_by_keyboard(cx: &mut TestAppContext) {
-        use crate::status_bar::{Item, prefs};
-        let (shell, cx) = setup(cx, "[]");
-        let (_dir, path) = settings_file("{}", cx);
-        cx.update(|_, cx| crate::status_bar::install(cx));
+    /// F6 jusqu'à la barre d'état, puis Maj-F10 : le menu de la barre ouvert.
+    fn open_status_menu_by_keyboard(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
         cx.update(|window, _| window.activate_window());
         for _ in 0..4 {
-            if focused_region(&shell, cx) == Some(Region::StatusBar) {
+            if focused_region(shell, cx) == Some(Region::StatusBar) {
                 break;
             }
             cx.simulate_keystrokes("f6");
             frame(cx);
         }
-        assert_eq!(focused_region(&shell, cx), Some(Region::StatusBar));
+        assert_eq!(focused_region(shell, cx), Some(Region::StatusBar));
         cx.simulate_keystrokes("shift-f10");
         frame(cx);
         assert!(cx.debug_bounds("status-menu").is_some(), "menu ouvert");
+    }
+
+    /// Clavier seul : F6 jusqu'à la barre d'état, Maj-F10, ↓, Entrée : « Ressources » basculé.
+    #[gpui::test]
+    fn status_menu_by_keyboard(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::{J4, status_fake};
+        use crate::status_bar::{Item, prefs};
+        let (conn, _daemon, _asked) = status_fake(cx, &J4, false);
+        let (shell, cx) = setup(cx, "[]");
+        let (_dir, path) = settings_file("{}", cx);
+        cx.update(|_, cx| crate::status_bar::install(cx));
+        status_link(&conn, 0, cx);
+        open_status_menu_by_keyboard(&shell, cx);
         cx.simulate_keystrokes("down");
         cx.simulate_keystrokes("enter");
         frame(cx);
@@ -3358,6 +3366,40 @@ pub(crate) mod tests {
         );
         // Le focus est revenu à la barre.
         assert_eq!(focused_region(&shell, cx), Some(Region::StatusBar));
+    }
+
+    /// Hors ligne, « Ressources » n'est pas montré : son entrée n'est pas cochée et ne fait rien
+    /// (elle masquerait l'élément pour son retour, sans rien changer à l'écran).
+    #[gpui::test]
+    fn resources_entry_inert_while_unavailable(cx: &mut TestAppContext) {
+        use crate::status_bar::{Item, prefs};
+        let (shell, cx) = setup(cx, "[]");
+        let (_dir, path) = settings_file("{}", cx);
+        cx.update(|_, cx| crate::status_bar::install(cx));
+        cx.simulate_accessibility_activation();
+        open_status_menu_by_keyboard(&shell, cx);
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let entry: Vec<&serde_json::Value> = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|n| &n["aria"])
+            .filter(|n| {
+                n["label"]
+                    .as_str()
+                    .is_some_and(|l| l.starts_with("Ressources"))
+            })
+            .collect();
+        assert_eq!(entry.len(), 1, "{entry:?}");
+        assert_ne!(entry[0]["toggled"], "True", "pas coché : {entry:?}");
+        cx.simulate_keystrokes("down");
+        cx.simulate_keystrokes("enter");
+        frame(cx);
+        assert!(cx.update(|_, cx| prefs(cx)).shows(Item::Resources));
+        assert!(saved_json(&path).get("status_bar").is_none());
     }
 
     /// Barre masquée : non peinte, F6 et Maj-F6 la sautent.
@@ -3393,9 +3435,9 @@ pub(crate) mod tests {
     /// affichés », infobulle « Chauds : 1 ».
     #[gpui::test]
     fn resources_counts_shown_and_warm(cx: &mut TestAppContext) {
-        use crate::daemon_link::tests::status_fake;
+        use crate::daemon_link::tests::{J4, status_fake};
         use crate::status_bar::{resources, resources_detail, resources_label};
-        let (conn, _daemon, _asked) = status_fake(cx, false);
+        let (conn, _daemon, _asked) = status_fake(cx, &J4, false);
         let (shell, cx) = setup(cx, "[]");
         let main = shell.read_with(cx, |s, _| s.workspace.clone());
         let show = |json: &str, cx: &mut VisualTestContext| {

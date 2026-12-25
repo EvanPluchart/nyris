@@ -217,12 +217,16 @@ impl Link {
         self.conn = None;
     }
 
-    /// Relevé des ressources : lancé si connecté et « Ressources » montré dans la barre (préférences
-    /// posées au lancement, absentes des tests qui ne les posent pas), lâché sinon ; déjà lancé, il
-    /// continue. Une requête, puis 5 s d'attente : jamais deux en vol. La réponse remplace le
-    /// `Status` de l'état connecté.
+    /// Relevé des ressources : lancé si connecté à un démon `layout.tabs.v1` (un plus ancien ne compte
+    /// pas ses terminaux : « Ressources » n'y est jamais montré) et « Ressources » montré dans la
+    /// barre (préférences posées au lancement, absentes des tests qui ne les posent pas), lâché
+    /// sinon ; déjà lancé, il continue. Une requête (abandonnée après `REQUEST_TIMEOUT`), puis 5 s
+    /// d'attente : jamais deux en vol. La réponse remplace le `Status` de l'état connecté.
     pub(crate) fn sync_status_poll(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.conn.is_some()
+        let wanted = self
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.supports(nyris_protocol::CAP_LAYOUT_TABS))
             && cx
                 .try_global::<StatusPrefs>()
                 .is_some_and(|p| p.0.visible && p.0.shows(Item::Resources));
@@ -233,13 +237,23 @@ impl Link {
         if self.status_poll.is_some() {
             return;
         }
+        let executor = cx.background_executor().clone();
         self.status_poll = Some(cx.spawn(async move |this, cx| {
             loop {
                 let Ok(Some(conn)) = this.update(cx, |link, _| link.conn.clone()) else {
                     return;
                 };
-                match Tokio::spawn(cx, async move { conn.status().await }).await {
-                    Ok(Ok(status)) => {
+                // Sans réponse à temps, la requête est lâchée (son `Task` abandonné) et le tour
+                // suivant la refait : les chiffres ne restent pas figés.
+                let reply = Tokio::spawn(cx, async move { conn.status().await })
+                    .with_timeout(REQUEST_TIMEOUT, &executor)
+                    .await;
+                match reply {
+                    Err(_) => tracing::warn!(
+                        "relevé de l'état du démon : sans réponse après {} s",
+                        REQUEST_TIMEOUT.as_secs()
+                    ),
+                    Ok(Ok(Ok(status))) => {
                         this.update(cx, |link, cx| {
                             if let DaemonState::Connected(_) = link.daemon {
                                 link.daemon = DaemonState::Connected(status);
@@ -248,8 +262,8 @@ impl Link {
                         })
                         .ok();
                     }
+                    Ok(Ok(Err(e))) => tracing::warn!("relevé de l'état du démon : {e}"),
                     Ok(Err(e)) => tracing::warn!("relevé de l'état du démon : {e}"),
-                    Err(e) => tracing::warn!("relevé de l'état du démon : {e}"),
                 }
                 cx.background_executor().timer(STATUS_POLL).await;
             }
@@ -1139,10 +1153,12 @@ pub(crate) mod tests {
         })
     }
 
-    /// Faux démon J4 qui compte `GetStatus` : sa `n`-ième réponse dit `n` terminaux vivants ; sans
-    /// `reply`, il ne répond jamais. Projets et dispositions vides.
+    /// Faux démon qui compte `GetStatus` : sa `n`-ième réponse dit `n` terminaux vivants ; sans
+    /// `reply`, il ne répond jamais. Capacités `caps` (`J4` d'ordinaire). Projets et dispositions
+    /// vides.
     pub(crate) fn status_fake(
         cx: &mut TestAppContext,
+        caps: &[&str],
         reply: bool,
     ) -> (
         Arc<Connection>,
@@ -1154,7 +1170,7 @@ pub(crate) mod tests {
         cx.update(crate::gpui_tokio::init);
         let asked = Arc::new(AtomicU32::new(0));
         let count = asked.clone();
-        let (conn, dir) = fake(cx, &J4, move |method| match method {
+        let (conn, dir) = fake(cx, caps, move |method| match method {
             Some(Method::GetStatus(_)) => {
                 let n = count.fetch_add(1, SeqCst) + 1;
                 if !reply {
@@ -1230,7 +1246,7 @@ pub(crate) mod tests {
         use std::sync::atomic::Ordering::SeqCst;
 
         use crate::status_bar::{Prefs, STATUS_POLL, StatusPrefs};
-        let (conn, dir, asked) = status_fake(cx, true);
+        let (conn, dir, asked) = status_fake(cx, &J4, true);
         let link = polled_link(cx, &conn, &dir);
         until(cx, "premier relevé posé", |cx| live(&link, cx) == Some(1));
         for n in 2..=3 {
@@ -1268,17 +1284,44 @@ pub(crate) mod tests {
         quiet(cx);
     }
 
-    /// `GetStatus` sans réponse : 12 s plus tard, toujours un seul en vol.
+    /// `GetStatus` sans réponse : abandonné après `REQUEST_TIMEOUT` (les chiffres ne restent pas
+    /// figés jusqu'à la déconnexion), le suivant part au tour d'après ; jamais deux en vol.
     #[gpui::test]
-    fn slow_status_never_stacks(cx: &mut TestAppContext) {
+    fn slow_status_times_out_then_polls_again(cx: &mut TestAppContext) {
         use std::sync::atomic::Ordering::SeqCst;
-        let (conn, dir, asked) = status_fake(cx, false);
+
+        use crate::status_bar::STATUS_POLL;
+        let (conn, dir, asked) = status_fake(cx, &J4, false);
         let _link = polled_link(cx, &conn, &dir);
         until(cx, "premier relevé demandé", |_| asked.load(SeqCst) == 1);
-        cx.executor().advance_clock(Duration::from_secs(12));
-        cx.run_until_parked();
-        barrier(cx, &conn);
+        let settle = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            barrier(cx, &conn);
+        };
+        // Délai écoulé : abandon, puis l'attente du tour suivant ; rien de plus en vol.
+        cx.executor().advance_clock(REQUEST_TIMEOUT);
+        settle(cx);
         assert_eq!(asked.load(SeqCst), 1);
+        cx.executor().advance_clock(STATUS_POLL);
+        until(cx, "relevé suivant demandé", |_| asked.load(SeqCst) == 2);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        settle(cx);
+        assert_eq!(asked.load(SeqCst), 2);
+    }
+
+    /// Démon sans `layout.tabs.v1` : « Ressources » n'est jamais montré, donc jamais relevé.
+    #[gpui::test]
+    fn old_daemon_not_polled(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (conn, dir, asked) = status_fake(cx, &J4[..3], true);
+        let _link = polled_link(cx, &conn, &dir);
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.executor().advance_clock(crate::status_bar::STATUS_POLL);
+            cx.run_until_parked();
+        }
+        barrier(cx, &conn);
+        assert_eq!(asked.load(SeqCst), 0);
     }
 
     /// Un onglet, terminal `x` (espace `b`), sans orphelin.

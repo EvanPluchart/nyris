@@ -23,6 +23,10 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullScreen,
+        BringAllToFront,
         HistoryBack,
         HistoryForward,
         Quit,
@@ -221,6 +225,31 @@ pub fn commands() -> Vec<CommandInfo> {
             "Taille réelle",
             "Fenêtres",
             &["interface", "100 %"],
+        ),
+        // Fenêtre système (menu « Fenêtre » de macOS) : ⌘M et ⌃⌘F sous macOS seulement.
+        command(
+            MinimizeWindow,
+            "Réduire la fenêtre",
+            "Fenêtres",
+            &["minimiser", "dock", "minimize"],
+        ),
+        command(
+            ZoomWindow,
+            "Zoom de la fenêtre",
+            "Fenêtres",
+            &["agrandir", "maximiser", "zoom"],
+        ),
+        command(
+            ToggleFullScreen,
+            "Plein écran",
+            "Fenêtres",
+            &["fullscreen", "écran"],
+        ),
+        command(
+            BringAllToFront,
+            "Tout ramener au premier plan",
+            "Fenêtres",
+            &["fenêtres", "devant", "front"],
         ),
         // Sans raccourci : ⌘⌥← / → est « région » (J1) ; boutons précédent et suivant de la souris.
         command(
@@ -931,9 +960,10 @@ mod tests {
         let projets = list.iter().filter(|c| c.category == "Projets").count();
         assert_eq!(projets, 47);
         // Barre de gauche, barre d'état, fermer la fenêtre, zoom avant, arrière, taille réelle,
-        // historique des espaces (2).
+        // réduire, zoom de la fenêtre, plein écran, tout ramener au premier plan, historique des
+        // espaces (2).
         let fenetres = list.iter().filter(|c| c.category == "Fenêtres").count();
-        assert_eq!(fenetres, 8);
+        assert_eq!(fenetres, 12);
         assert!(list.iter().all(|c| c.category != "Fenêtre"));
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {

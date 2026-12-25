@@ -13,7 +13,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, ThemeStyled as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, ThemeStyled as _, h_flex, v_flex,
+};
 use serde_json::{Map, Value};
 
 use crate::daemon_state::{DaemonState, status_label};
@@ -294,6 +296,13 @@ impl Entry {
     }
 }
 
+/// « Ressources » ne se bascule pas tant qu'il ne peut pas être montré (hors ligne, démon sans
+/// `layout.tabs.v1`) : coché, l'entrée mentirait ; décochée d'un clic, l'élément resterait masqué à
+/// son retour.
+fn available(entry: Entry, shell: &Shell, cx: &App) -> bool {
+    entry != Entry::Toggle(Item::Resources) || resources(shell, cx).is_some()
+}
+
 /// Menu ouvert : un focus par entrée, le focus d'avant (rendu à la fermeture), et le point du clic
 /// droit (`None` : clavier, ancré au coin de la barre).
 pub(crate) struct Menu {
@@ -415,14 +424,21 @@ fn menu_el(shell: &Shell, cx: &mut Context<Shell>) -> Option<AnyElement> {
             body = body.child(div().my_0p5().h(px(1.)).bg(cx.theme().border));
         }
         let selector = entry.selector();
+        let available = available(entry, shell, cx);
         let checked = match entry {
-            Entry::Toggle(item) => Some(prefs.shows(item)),
+            Entry::Toggle(item) => Some(available && prefs.shows(item)),
             Entry::Hide => None,
+        };
+        let label = if available {
+            SharedString::from(entry.label())
+        } else {
+            format!("{} (indisponible)", entry.label()).into()
         };
         body = body.child(
             Button::new(SharedString::from(selector.clone()))
                 .debug_selector(move || selector)
-                .accessibility_label(entry.label())
+                .accessibility_label(label.clone())
+                .disabled(!available)
                 .when_some(checked, |b, checked| b.toggled(checked))
                 .ghost()
                 .xsmall()
@@ -436,7 +452,7 @@ fn menu_el(shell: &Shell, cx: &mut Context<Shell>) -> Option<AnyElement> {
                             Some(true) => "✓",
                             _ => "",
                         }))
-                        .child(entry.label()),
+                        .child(label),
                 )
                 .on_click(cx.listener(move |s, _, w, cx| s.run_status_entry(i, w, cx))),
         );
@@ -494,7 +510,7 @@ impl Shell {
     /// Entrée `i` : un élément montré ou masqué, ou la barre masquée (le focus va alors à la zone
     /// principale : la région quitte l'écran).
     fn run_status_entry(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = entries().nth(i) else {
+        let Some(entry) = entries().nth(i).filter(|e| available(*e, self, cx)) else {
             return;
         };
         self.close_status_menu(window, cx);

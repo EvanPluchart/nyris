@@ -148,17 +148,20 @@ impl Floating {
     }
 }
 
-/// Hauteur de la barre d'état au zoom de l'interface.
+/// Hauteur réservée en bas à la barre d'état : la barre au zoom de l'interface et les bordures de sa
+/// région ; rien quand elle est masquée.
 fn status_bar(cx: &App) -> f32 {
-    f32::from(nyris_ui::zoom::scaled(STATUS_BAR_HEIGHT, cx))
+    if !crate::status_bar::prefs(cx).visible {
+        return 0.;
+    }
+    f32::from(nyris_ui::zoom::scaled(STATUS_BAR_HEIGHT, cx)) + REGION_BORDERS
 }
 
 /// Zone de contenu d'une fenêtre de taille `window` : sous la barre de titre (boutons de la fenêtre,
-/// zone de glissement, hauteur fixe), au-dessus de la barre d'état (état du démon, « Réessayer »)
-/// haute de `status_bar`.
+/// zone de glissement, hauteur fixe), au-dessus des `status_bar` px réservés à la barre d'état.
 fn content_area(window: Size<Pixels>, status_bar: f32) -> Bounds<Pixels> {
     let top = f32::from(TITLE_BAR_HEIGHT);
-    let bottom = f32::from(window.height) - status_bar - REGION_BORDERS;
+    let bottom = f32::from(window.height) - status_bar;
     Bounds::new(
         point(px(0.), px(top)),
         size(window.width, px((bottom - top).max(0.))),
@@ -342,71 +345,67 @@ mod tests {
 
     #[test]
     fn floating_bounds_clamped_to_min_and_window() {
+        // Réservé à la barre d'état montrée : la barre et les bordures de sa région.
+        const BAR: f32 = STATUS_BAR_HEIGHT + REGION_BORDERS;
         // Zone de contenu : sous la barre de titre (34 px), au-dessus de la barre d'état (28 px).
         let window = size(px(1200.), px(800.));
         // Défaut : 920 × 560, centré, bas à 36 px du haut de la barre d'état.
         assert_eq!(
-            panel_bounds(window, STATUS_BAR_HEIGHT, None, false),
+            panel_bounds(window, BAR, None, false),
             rect(140., 176., 920., 560.)
         );
         // Trop petit : le minimum ; trop haut : sous la barre de titre.
         assert_eq!(
-            panel_bounds(
-                window,
-                STATUS_BAR_HEIGHT,
-                Some(rect(10., 10., 100., 50.)),
-                false
-            ),
+            panel_bounds(window, BAR, Some(rect(10., 10., 100., 50.)), false),
             rect(10., 34., 420., 280.)
         );
         // Sorti à droite et en bas, ou à gauche et en haut : ramené dans la zone de contenu.
         assert_eq!(
-            panel_bounds(
-                window,
-                STATUS_BAR_HEIGHT,
-                Some(rect(1000., 700., 500., 300.)),
-                false
-            ),
+            panel_bounds(window, BAR, Some(rect(1000., 700., 500., 300.)), false),
             rect(700., 472., 500., 300.)
         );
         assert_eq!(
-            panel_bounds(
-                window,
-                STATUS_BAR_HEIGHT,
-                Some(rect(-50., -20., 500., 300.)),
-                false
-            ),
+            panel_bounds(window, BAR, Some(rect(-50., -20., 500., 300.)), false),
             rect(0., 34., 500., 300.)
         );
         // Plus grand que la zone : la zone, barres de titre et d'état découvertes.
         assert_eq!(
-            panel_bounds(
-                window,
-                STATUS_BAR_HEIGHT,
-                Some(rect(0., 0., 3000., 2000.)),
-                false
-            ),
+            panel_bounds(window, BAR, Some(rect(0., 0., 3000., 2000.)), false),
             rect(0., 34., 1200., 738.)
         );
         // Agrandi : 12 px de marge dans la zone, quelle que soit la position choisie.
         assert_eq!(
-            panel_bounds(
-                window,
-                STATUS_BAR_HEIGHT,
-                Some(rect(10., 10., 500., 300.)),
-                true
-            ),
+            panel_bounds(window, BAR, Some(rect(10., 10., 500., 300.)), true),
             rect(12., 46., 1176., 714.)
         );
         // Petite fenêtre : le défaut s'y loge, collé sous la barre de titre.
         assert_eq!(
-            panel_bounds(size(px(700.), px(500.)), STATUS_BAR_HEIGHT, None, false),
+            panel_bounds(size(px(700.), px(500.)), BAR, None, false),
             rect(0., 34., 700., 438.)
         );
         // Zone plus petite que le minimum : elle l'emporte.
         assert_eq!(
-            panel_bounds(size(px(300.), px(200.)), STATUS_BAR_HEIGHT, None, false),
+            panel_bounds(size(px(300.), px(200.)), BAR, None, false),
             rect(0., 34., 300., 138.)
         );
+    }
+
+    /// Barre d'état masquée : rien de réservé en bas ; agrandi, la marge du bas vaut celle du haut.
+    #[gpui::test]
+    fn hidden_status_bar_reserves_nothing(cx: &mut gpui::TestAppContext) {
+        use crate::status_bar::{Prefs, StatusPrefs};
+        let window = size(px(1200.), px(800.));
+        let maximized = |visible, cx: &mut gpui::TestAppContext| {
+            let reserved = cx.update(|cx| {
+                cx.set_global(StatusPrefs(Prefs {
+                    visible,
+                    ..Prefs::default()
+                }));
+                status_bar(cx)
+            });
+            panel_bounds(window, reserved, None, true)
+        };
+        assert_eq!(maximized(true, cx), rect(12., 46., 1176., 714.));
+        assert_eq!(maximized(false, cx), rect(12., 46., 1176., 742.));
     }
 }

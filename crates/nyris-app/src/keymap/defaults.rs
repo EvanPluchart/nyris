@@ -7,12 +7,12 @@ use crate::commands::{
     FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset, GoToTab1,
     GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1,
     GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7,
-    GoToWorkspace8, GoToWorkspace9, MoveTabLeft, MoveTabRight, NewTerminal, NewWorkspace, NextTab,
-    NextWorkspace, OpenJumpPalette, OpenKeybindings, OpenPalette, OpenSettings, PrevTab,
-    PrevWorkspace, Quit, RenameTab, RenameWorkspace, SplitDown, SplitRight, TerminalCopy,
-    TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll,
-    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar, ZoomIn, ZoomOut,
-    ZoomReset,
+    GoToWorkspace8, GoToWorkspace9, MinimizeWindow, MoveTabLeft, MoveTabRight, NewTerminal,
+    NewWorkspace, NextTab, NextWorkspace, OpenJumpPalette, OpenKeybindings, OpenPalette,
+    OpenSettings, PrevTab, PrevWorkspace, Quit, RenameTab, RenameWorkspace, SplitDown, SplitRight,
+    TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious, TerminalPaste,
+    TerminalSelectAll, TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal,
+    ToggleFullScreen, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::jump::{NextFilter, PrevFilter, SelectNext as JumpNext, SelectPrev as JumpPrev};
 use crate::sidebar::nav::{
@@ -228,6 +228,10 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         Os::MacOs => {
             bindings.push(("cmd-shift-w", Box::new(CloseWindow), None));
             bindings.push(("cmd-q", Box::new(Quit), None));
+            // Menu « Fenêtre » (C22) ; ailleurs, Ctrl-M est Entrée dans un terminal et F11 reste aux
+            // programmes.
+            bindings.push(("cmd-m", Box::new(MinimizeWindow), None));
+            bindings.push(("ctrl-cmd-f", Box::new(ToggleFullScreen), None));
         }
         Os::Linux => bindings.push(("ctrl-shift-q", Box::new(Quit), None)),
         Os::Windows => bindings.push(("alt-f4", Box::new(CloseWindow), None)),
@@ -459,6 +463,10 @@ mod tests {
         ),
         ("cmd-shift-w", "", "alt-f4", "nyris::CloseWindow", None),
         ("cmd-q", "ctrl-shift-q", "", "nyris::Quit", None),
+        // J4d (C22) : menu « Fenêtre » de macOS ; ailleurs Ctrl-M est Entrée pour un terminal et F11
+        // reste aux programmes.
+        ("cmd-m", "", "", "nyris::MinimizeWindow", None),
+        ("ctrl-cmd-f", "", "", "nyris::ToggleFullScreen", None),
         // Onglets (J4 §5.10) : `cmd-}` / `cmd-{`, ⌘⇧] / ⌘⇧[ tels que macOS les livre (C15).
         ("cmd-}", "", "", "nyris::NextTab", None),
         ("cmd-{", "", "", "nyris::PrevTab", None),
