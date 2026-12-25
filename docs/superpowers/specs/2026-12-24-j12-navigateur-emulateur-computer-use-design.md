@@ -876,6 +876,7 @@ Chaque visionneuse est une feuille d'onglet (sorte `preview`) ouverte depuis l'e
   - redirections suivies par le démon, 3 au plus, chacune revérifiée ;
   - `GET` seulement, `--max-filesize` par usage, `--max-time 10`, type de contenu vérifié ; cache disque dans
     `<NYRIS_HOME>/cache/net/` (24 h, 64 Mio, plus ancien d'abord) ;
+    **Erratum (pré-vol J12)** : `GET`, et `POST` pour les serveurs MCP seulement (J12h, écart accepté par le coordinateur) ;
   - journal des appels (hôte, usage, statut, taille ; jamais d'URL complète avec sa requête) dans la page
     Réglages > Réseau.
 - **Icônes de projet** (l. 155) : avatar du propriétaire du dépôt GitHub (`https://github.com/<propriétaire>.png`,
@@ -1241,6 +1242,8 @@ l'utilisateur l'ait voulu.
   `system_shortcut_blocked`, `element_stale`, `wait_timeout` (124), `emulator_unavailable`, `idb_missing`,
   `rotation_unavailable`, `device_leased`, `device_approval_required` (3), `net_address_refused`, `net_too_large`,
   `browser_too_large`, `remote_control_not_granted`. Erreurs JSON de J8a.
+  **Erratum (pré-vol J12)** : la liste gagne `browser_profile_refused` (J12a), `net_failed`, `net_redirect_refused` (J12h),
+  `plugin_caller_refused`, `plugin_hook_refused` (J12g), sortie 1 pour les cinq (acceptés par le coordinateur).
 - `agent-context` (J8a) les porte, avec `needs_app: false` pour tout `browser`, `computer` et `emulator` (ils marchent
   sans l'app).
 - Skills livrées (J8c) : guide `nyris-cli` étendu (référence `browser.md`), `nyris-computer-use` (Orca :
@@ -1255,7 +1258,8 @@ Tables : `browser_profiles` (`id`, `name`, `agent_access`, `user_agent`, `create
 `browser_downloads` (`id`, `profile_id`, `file`, `name`, `size`, `state`, `created_at_ms`), `browser_annotations`,
 `browser_recordings`, `browser_agent_log`, `computer_grants` (`app_key`, `platform`, `scope`, `foreground`,
 `granted_at_ms`), `computer_audit`, `emulator_leases` (`device_key`, `workspace_id`, `group`, `leased_at_ms`),
-`plugin_worker_state`, `net_log`. Aucun cookie, mot de passe, corps de réponse ni texte saisi dans la base : les
+`plugin_worker_state`, `net_log` ; **Erratum (pré-vol J12)** : plus `browser_site_zoom` (J12b), `emulator_device_grants` (J12k) et
+`plugin_settings` (J12g), tous dans la migration de J12a. Aucun cookie, mot de passe, corps de réponse ni texte saisi dans la base : les
 cookies vivent dans le dossier du profil (Chrome), le reste n'est pas gardé.
 
 ### 5.24 Protocole

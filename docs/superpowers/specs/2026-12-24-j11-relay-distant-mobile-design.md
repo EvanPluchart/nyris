@@ -765,7 +765,7 @@ réseau : un agent d'une autre machine (CLI distante, travailleur fédéré) est
 - **Nom de machine** (l. 596) : réglage `machine.name` (défaut : nom d'hôte du système), montré aux téléphones et aux
   autres machines ; le changer met à jour les appareils à leur prochaine connexion.
 - **Pression** (l. 356, l. 677) : chaque démon mesure charge moyenne rapportée au nombre de cœurs, mémoire et swap
-  (sonde de J4d), toutes les 5 s tant qu'un client s'y abonne (`HostPressure`) ; pastille dans la section de la machine
+  (sonde de J4d ; *Erratum (pré-vol J11) : le plan J4d n'en pose aucune, J11f l'écrit, `hosts/pressure.rs`*), toutes les 5 s tant qu'un client s'y abonne (`HostPressure`) ; pastille dans la section de la machine
   et sur le téléphone : « chargée » au-delà de 1,5 de charge par cœur ou 90 % de mémoire.
 - **Répartition** (l. 605) : « Exécuter sur : automatique » (et `--on auto`) choisit, parmi les hôtes connectés où le
   projet a un emplacement, celui de plus faible pression ; à égalité, la machine locale.
@@ -800,7 +800,8 @@ réseau : un agent d'une autre machine (CLI distante, travailleur fédéré) est
 
 Décision : **la liste globale des commandes rapides passe de `settings.json` de l'app (J2c1) au démon
 (`quick_commands`) ; à la première connexion avec la capacité `hosts.v1`, l'app l'importe une fois dans le démon local
-et marque la clé `terminal.quickCommands` « importée » ; les commandes par projet (J3c) restent dans le projet** —
+et marque la clé `terminal.quickCommands` (*Erratum (pré-vol J11) : clé racine `quick_commands` de `settings.json`, lue par
+`crates/nyris-app/src/terminal/quick_commands.rs`*) « importée » ; les commandes par projet (J3c) restent dans le projet** —
 pourquoi : architecture §4 (le démon possède l'état) ; une synchronisation à deux sens entre un fichier de l'app et un
 téléphone est la seule autre voie, et elle fusionnerait des conflits. Chaque machine a sa liste ; le menu montre celle de
 l'hôte du terminal courant. Modifier depuis le téléphone ou le bureau écrit dans le démon (`QuickCommandSet`,
@@ -1198,7 +1199,8 @@ décision 23).
 | `managed_servers` | `host_id`, `version`, `previous_version?`, `state`, `platform`, `installed_at`, `last_error?` |
 | `quick_commands` | `id`, `project_id?`, `kind` (`terminal`, `agent`), `title`, `body`, `agent?`, `submit`, `sort`, `updated_at` |
 | `environments` | `id`, `workspace_id`, `project_id`, `recipe`, `recipe_hash`, `state`, `connect` (JSON), `host_id?`, `last_error?`, `created_at`, `suspended_at?` |
-| `client_ops` | `op_id`, `device_id`, `result` (JSON), `created_at` (purge à 24 h) |
+| `client_ops` | `op_id`, `device_id`, `result` (JSON), `created_at` (purge à 24 h) ; *Erratum (pré-vol J11) : clé `(device_id, op_id)` (J11a1) ; `device_id = 'local'` pour l'app locale* |
+| *Erratum (pré-vol J11)* | colonnes posées par `0016` en plus : `devices.notify_detailed` (J11c), `managed_servers.joined_existing` (J11i), `remote_hosts.snapshot_at_ms` (J11f) |
 | `orch_dispatches` (J10) | `+ host_id?` (travailleur distant), `coordinator_host?` |
 | `activity_events` (J10) | `+ snoozed_until?`, `settled_at?` |
 
@@ -1218,7 +1220,7 @@ Noms indicatifs ; numéros **à la suite de J10**, arrêtés par plan.
 | J11c (`notify.v1`) | `NotifyRegister`, `NotifyUnregister`, `NotifyTest`, `NotifySettingsSet`, `PresenceReport` (app locale), `AttentionSet { client_op_id }` | `NotifyRegistration { key?, topic? }` | `ActivityChanged` élargi (`snoozed_until`, `settled_at`) |
 | J11f (`hosts.v1`) | `HostPressureSubscribe`, `MachineNameSet` (local), `ProjectSetupCreate`, `ProjectSetupList`, `ProjectSetupUpdate`, `ProjectSetupDelete`, `QuickCommandList`, `QuickCommandSet`, `QuickCommandDelete`, `QuickCommandImport`, `TerminalTakeBack`, `AppControlSet` (local, humain) | `HostPressure`, `ProjectSetups`, `QuickCommands` | `HostPressureChanged`, `QuickCommandsChanged`, `TerminalPilot { label, client_kind }`, `AppControlBanner` |
 | J11i (`ssh.v1`) | `SshTargetList`, `SshTargetAdd`, `SshTargetImport`, `SshTargetUpdate`, `SshTargetRemove`, `SshTargetRestore`, `SshTargetTest`, `SshConnect` (opération longue), `SshPromptAnswer`, `ManagedServerAction { update|rollback|recover|stop|forget }` (humain), `PortForwardOpen`, `PortForwardClose`, `PortForwardList`, `HostTransfer` (opération longue) | `SshTargets`, `SshTestResult`, `ManagedServer`, `PortForwards` | `SshPrompt`, `SshStatus`, `ManagedServerChanged` |
-| J11j (`federation.v1`) | `WorkerStart.on`, `OrchSend` vers `…@<host>`, `SkillInstall.host`, `SkillCopy` | `Worker.host_id` | courrier inter-hôtes relevé à la reconnexion (`OrchMailboxSync`) |
+| J11j (`federation.v1`) | `WorkerStart.on`, `OrchSend` vers `…@<host>`, `SkillInstall.host` (*Erratum (pré-vol J11) : non ajouté, `--host` et la session de l'hôte atteignent son démon, J11j*), `SkillCopy` | `Worker.host_id` | courrier inter-hôtes relevé à la reconnexion (`OrchMailboxSync`) |
 | J11k (`load.v1`) | `LoadSettingsSet` (local), `Doctor` | `DoctorReport` | `TerminalParked`, `AgentHibernated`, `AgentWoken` |
 | J11l (`environments.v1`) | `EnvironmentList`, `EnvironmentCreate` (opération longue), `EnvironmentSuspend`, `EnvironmentResume`, `EnvironmentDestroy` (destructive), `EnvironmentRecover`, `RecipeDoctor`, `EnvironmentDoctor` | `Environments`, `DoctorReport` | `EnvironmentChanged` |
 
@@ -1666,6 +1668,8 @@ Ici, « J11a » désigne J11a1 et J11a2 ensemble (§7).
 - l. 671 tickets (éditer, assignés, étiquettes, vues, commentaires) → J11g, J11h.
 - l. 672 chronologie d'exécution de flux et approbations d'étapes → **J13** (avec les automatisations ; *à vérifier au
   plan* : si ce sont les exécutions de GitHub Actions, la vue de lecture va en J11g, J11h).
+  *Erratum (pré-vol J11) : vérifié, ce sont les flux d'automatisation de T3Code ; la spec J13 les prend (§5.29, §8 : J13h, J13i,
+  J13j).*
 - l. 673 éditeur de tâches planifiées → **J13**.
 - l. 674 graphiques d'usage, alertes du composer → J11g, J11h.
 - l. 675 file hors ligne, classer et reporter hors ligne → J11c (démon), J11d, J11e.
