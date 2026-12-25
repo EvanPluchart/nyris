@@ -68,6 +68,20 @@ pub(crate) struct Candidates {
     pub(crate) current_space: String,
 }
 
+/// Espace proposé : « Hors projet », ou présent dans `snap`, ni disparu, ni d'un projet masqué.
+pub(crate) fn live(snap: &v1::ProjectSnapshot, space: &str) -> bool {
+    let hidden = |id: &str| {
+        snap.projects
+            .iter()
+            .any(|p| p.id == id && p.hidden_at.is_some())
+    };
+    space.is_empty()
+        || snap
+            .workspaces
+            .iter()
+            .any(|w| w.id == space && w.gone_at.is_none() && !hidden(&w.project_id))
+}
+
 /// Candidats de l'instantané `snap` et des documents `docs` (`(espace, document, titres,
 /// dossiers)`, titres et dossiers dans l'ordre de la barre) ; `history` : espaces récents par
 /// activation.
@@ -77,11 +91,6 @@ pub(crate) fn candidates(
     history: &[String],
     current_space: &str,
 ) -> Candidates {
-    let hidden = |id: &str| {
-        snap.projects
-            .iter()
-            .any(|p| p.id == id && p.hidden_at.is_some())
-    };
     let project_name = |id: &str| {
         snap.projects
             .iter()
@@ -102,7 +111,7 @@ pub(crate) fn candidates(
         keywords: Vec::new(),
     }];
     for w in &snap.workspaces {
-        if w.gone_at.is_some() || hidden(&w.project_id) {
+        if !live(snap, &w.id) {
             continue;
         }
         // Un dossier n'a pas de projet : son groupe en tient lieu.

@@ -12,11 +12,13 @@ use gpui::{
 };
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex};
 use nyris_runtime::layout;
 
 use crate::commands::{NewTerminal, NewWorkspace};
 use crate::daemon_link::{Link, PALETTE_LOAD_WAIT};
+use crate::menus::show_toast;
 use crate::shell::Shell;
 use crate::sidebar::{delete, model as projects, new_workspace, project_conn};
 use crate::tab_title::folder;
@@ -174,6 +176,26 @@ impl JumpPalette {
         let Some(shell) = self.shell.upgrade() else {
             return;
         };
+        // Liste figée : l'espace a pu être supprimé, disparaître ou être masqué depuis (CLI, démon).
+        // Rien d'autre qu'un toast, pas même l'écriture de son document resté à la liaison.
+        let space = match &target {
+            Target::Space(id) | Target::Tab { space: id, .. } => Some(id.as_str()),
+            _ => None,
+        };
+        if let Some(space) = space {
+            let projects = shell.read(cx).projects.read(cx);
+            let live = projects
+                .snapshot()
+                .map_or(space.is_empty(), |snap| model::live(snap, space));
+            if !live {
+                window.close_dialog(cx);
+                show_toast(
+                    Notification::warning("Cet espace a été supprimé ou masqué"),
+                    cx,
+                );
+                return;
+            }
+        }
         match target {
             Target::Space(id) => {
                 window.close_dialog(cx);

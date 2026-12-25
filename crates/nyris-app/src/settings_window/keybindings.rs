@@ -21,7 +21,7 @@ use gpui_kit::component::{
 use serde_json::Value;
 
 use super::open_keymap_file;
-use crate::commands::{commands, sidebar_commands, tab_bar_commands};
+use crate::commands::{commands, jump_commands, sidebar_commands, tab_bar_commands};
 use crate::keymap::conflicts::{BindingRef, Source, conflicts, normalize_keys};
 use crate::keymap::edit::{
     EditError, disable_binding, read_doc, remove_binding, set_binding, write_keymap,
@@ -751,6 +751,7 @@ fn rows(cx: &App) -> Vec<Row> {
         .into_iter()
         .chain(sidebar_commands())
         .chain(tab_bar_commands())
+        .chain(jump_commands())
     {
         let first = rows.len();
         for binding in keymap.bindings_for_action(command.action.as_ref()) {
@@ -1338,6 +1339,29 @@ mod tests {
         }
         assert!(palette.iter().all(|name| !name.starts_with("tab_bar::")));
         assert_eq!(tab_bar_commands().len(), 1);
+        assert!(palette.iter().all(|name| !name.starts_with("jump::")));
+    }
+
+    /// Chaque action `jump::` a sa ligne, rangée sous « Palette de saut ».
+    #[gpui::test]
+    fn every_jump_action_has_a_row(cx: &mut TestAppContext) {
+        let (_h, _, cx) = setup(cx, None, false);
+        cx.update(|_, cx| {
+            let all = rows(cx);
+            let registered: Vec<_> = gpui::generate_list_of_all_registered_actions()
+                .filter(|a| a.name.starts_with("jump::"))
+                .map(|a| a.name)
+                .collect();
+            assert_eq!(registered.len(), 4, "{registered:?}");
+            for name in registered {
+                let row = all.iter().find(|r| r.action == name);
+                assert_eq!(
+                    row.map(|r| r.category),
+                    Some("Palette de saut"),
+                    "{name} sans ligne"
+                );
+            }
+        });
     }
 
     /// Le dernier objet de `keybindings.json` dont le contexte est `Sidebar`.

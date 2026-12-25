@@ -179,6 +179,43 @@ fn tab_row_activates_tab_in_other_space(cx: &mut TestAppContext) {
     });
 }
 
+/// `w10` supprimé après l'ouverture : son onglet, encore listé, ne fait qu'un toast ; ni espace
+/// affiché, ni document écrit.
+#[gpui::test]
+fn stale_row_only_toasts(cx: &mut TestAppContext) {
+    let terminals = vec![in_space("x", "w10"), in_space("y", "w10")];
+    let (shell, asked, _dir, cx) = shell_on(cx, "w2", &[("ws:w10", W10)], terminals);
+    let view = open_loaded(cx);
+    cx.simulate_input("journal");
+    frame(cx);
+    cx.simulate_keystrokes("ctrl-n");
+    frame(cx);
+    assert!(matches!(target(&view, cx), Target::Tab { .. }));
+    let projects = shell.read_with(cx, |s, _| s.projects.clone());
+    projects.update(cx, |m, cx| {
+        let mut snap = m.snapshot().cloned().unwrap();
+        snap.workspaces.retain(|w| w.id != "w10");
+        m.set_snapshot(snap, cx);
+    });
+    let written = || {
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| matches!(m, Method::LayoutSet(set) if set.name == "ws:w10"))
+            .count()
+    };
+    let before = written();
+    let toasts = spaces::toasts(cx);
+    cx.simulate_keystrokes("enter");
+    frame(cx);
+    cx.run_until_parked();
+    assert!(!spaces::dialog_open(cx));
+    assert_eq!(space(&shell, cx), "w2");
+    assert_eq!(spaces::toasts(cx), toasts + 1);
+    assert_eq!(written(), before, "document de w10 non écrit");
+}
+
 /// Ctrl-N / Ctrl-P bougent la ligne surlignée (en boucle) ; Tab et Maj-Tab changent le filtre sans
 /// quitter le champ.
 #[gpui::test]

@@ -847,6 +847,24 @@ pub fn tab_bar_commands() -> Vec<CommandInfo> {
     }]
 }
 
+/// Clavier de la palette de saut (`jump::`, contexte `JumpPalette`) : rangé dans l'éditeur des
+/// raccourcis, jamais dans la palette.
+pub fn jump_commands() -> Vec<CommandInfo> {
+    use crate::jump::{NextFilter, PrevFilter, SelectNext, SelectPrev};
+    let command = |action: Box<dyn Action>, label| CommandInfo {
+        action,
+        label,
+        category: "Palette de saut",
+        keywords: &[],
+    };
+    vec![
+        command(Box::new(SelectNext), "Ligne suivante"),
+        command(Box::new(SelectPrev), "Ligne précédente"),
+        command(Box::new(NextFilter), "Filtre suivant"),
+        command(Box::new(PrevFilter), "Filtre précédent"),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
