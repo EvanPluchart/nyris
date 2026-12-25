@@ -40,9 +40,13 @@ impl Default for Policy {
     }
 }
 
+/// Plafond de `tabs.park_after_s` : un jour. Au-delà d'environ 9,2e9 s, la minuterie de gpui
+/// (`dispatch_after`, convertie en i64) part tout de suite et se réarme sans fin.
+const MAX_PARK_AFTER_S: u64 = 24 * 3600;
+
 impl Policy {
-    /// `tabs.park_after_s` de `settings.json` (secondes, défaut 30, 0 = jamais) ; une valeur
-    /// invalide garde le défaut.
+    /// `tabs.park_after_s` de `settings.json` (secondes, défaut 30, 0 = jamais, plafonné à un
+    /// jour) ; une valeur invalide garde le défaut.
     pub(crate) fn from_settings(settings: &Settings) -> Self {
         let after = settings
             .root_value("tabs")
@@ -50,7 +54,7 @@ impl Policy {
             .and_then(Value::as_u64);
         let mut policy = Self::default();
         if let Some(after) = after {
-            policy.after = Duration::from_secs(after);
+            policy.after = Duration::from_secs(after.min(MAX_PARK_AFTER_S));
         }
         policy
     }
@@ -156,6 +160,16 @@ mod tests {
         let five = hidden(now, &[("a", 0), ("b", 0), ("c", 0), ("d", 0), ("e", 0)]);
         assert!(to_park(&five, now, &huge).is_empty());
         assert_eq!(next_deadline(&five, &huge), None);
+        // Lu des réglages : plafonné à un jour, la minuterie reste dans la portée de gpui.
+        let mut settings = Settings::default();
+        let json = serde_json::json!({ "park_after_s": u64::MAX });
+        settings.set_root_value("tabs", json);
+        let read = Policy::from_settings(&settings);
+        assert_eq!(read.after, Duration::from_secs(24 * 3600));
+        assert_eq!(
+            next_deadline(&five, &read),
+            Some(now + Duration::from_secs(24 * 3600))
+        );
     }
 
     #[test]

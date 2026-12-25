@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Découpage :** J4 compte quatre plans, **J4a → (J4b ∥ J4d) → J4c** (spec §7). **J4c** (ce plan, 8 tâches) part de
+**Découpage :** J4 compte quatre plans, **J4a → (J4b ∥ J4d) → J4c** (spec §7). **J4c** (ce plan, 9 tâches) part de
 `j3-projets` **après la fusion de J4a, J4b et J4d** : document `ui.windows` lu au lancement et écrit en différé,
 plusieurs fenêtres complètes (un espace par fenêtre), espace déplacé vers une nouvelle fenêtre, fenêtres d'onglets
 (clé `window`, puces, retour), arrachement d'un onglet au glisser, titre de fenêtre avec indicateur, entrées de
@@ -615,7 +615,10 @@ trois fichiers.
 **Interfaces :** aucune API nouvelle. `dunce` est déjà une dépendance du démon (`projects/scan.rs`, J3d) : aucun crate
 nouveau dans `Cargo.lock`.
 
-- [ ] **Step 1 : tests rouges**, `#[cfg(windows)]` (la CI Windows les lance) :
+- [ ] **Step 1 : tests**, `#[cfg(windows)]` (la CI Windows les lance). Amendement (relecture finale J4a) : seul le test de
+  `discovery.rs` (l. 344) peut être rouge avant l'étape 2 : `path_key` retire déjà `\\?\` (`fold`, `mod.rs`), et
+  `resolved` de `shared_files.rs` canonicalise les deux opérandes de la même façon. Les deux autres tests verrouillent
+  ce comportement (verts dès l'écriture, à dire au rapport) :
   - `mod.rs` `path_key_has_no_verbatim_prefix` : `path_key` d'un dossier temporaire existant et d'un chemin dont seul
     le parent existe → ni l'un ni l'autre ne commence par `\\?\` ; égal à la clé du même dossier écrit `C:\…`.
   - `discovery.rs` `common_dir_is_not_verbatim` : dépôt git temporaire, le dossier commun gardé dans `commons` ne
@@ -759,4 +762,4 @@ rapport.
   open_tab_window, update_record, claim_space, window_showing, spaces_elsewhere, flush_windows, begin_quit}`
   consommés sous ces noms.
 - **Review Focus** : chaque ligne a son test dans la tâche qui possède le code (T2, T1/T8, T2, T5, T4).
-- **Proportion** : huit tâches, aucun corps de fonction ; tableaux limités aux fichiers et aux comptes.
+- **Proportion** : neuf tâches, aucun corps de fonction ; tableaux limités aux fichiers et aux comptes.

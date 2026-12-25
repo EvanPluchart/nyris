@@ -271,6 +271,12 @@ pub(crate) struct SpaceDoc {
     touched: HashMap<String, u64>,
     /// Rang d'`info_clock` au départ du chargement que `apply` accorde (`load`).
     infos_since: Option<u64>,
+    /// Chargements lancés ; le rang de celui dont la liste arrive à `apply` (`list_from`).
+    loads: u64,
+    list_from: Option<u64>,
+    /// Terminaux placés par `insert`, avec le nombre de chargements lancés à ce moment : une liste
+    /// demandée avant eux ne les a pas, ils n'en sont pas retirés (deux chargements croisés).
+    born: Vec<(String, u64)>,
     pub(crate) loaded: Loaded,
 }
 
@@ -322,6 +328,9 @@ impl SpaceDoc {
             info_clock: 0,
             touched: HashMap::new(),
             infos_since: None,
+            loads: 0,
+            list_from: None,
+            born: Vec::new(),
             loaded: Loaded::default(),
         }
     }
@@ -988,6 +997,7 @@ impl SpaceDoc {
         }
         let emptied = doc.tabs.is_empty();
         self.placed.retain(|(p, ..)| !killed.contains(p));
+        self.born.retain(|(p, _)| !killed.contains(p));
         if self.local_tab.as_ref().is_some_and(|t| tabs.contains(t)) {
             self.local_tab = None;
         }
@@ -1030,6 +1040,8 @@ impl SpaceDoc {
         };
         let name = self.name.clone();
         let since = self.info_clock;
+        self.loads += 1;
+        let from = self.loads;
         let fetch = Tokio::spawn(cx, async move {
             let layout = match layout {
                 Some(layout) => layout,
@@ -1053,6 +1065,7 @@ impl SpaceDoc {
                         layout.tree_json
                     };
                     doc.infos_since = Some(since);
+                    doc.list_from = Some(from);
                     doc.apply(&json, &list, focus, cx)
                 })
                 .ok();
@@ -1109,6 +1122,29 @@ impl SpaceDoc {
         cx: &mut Context<Self>,
     ) {
         self.prune();
+        // Placés ici après le départ de ce chargement : sa liste, plus ancienne, ne les a pas encore ;
+        // vivants pour elle. Ceux d'avant, elle les a vus (ou ils sont partis) : oubliés.
+        let mut list = list.to_vec();
+        if let Some(from) = self.list_from.take() {
+            self.born.retain(|(_, at)| *at >= from);
+            let workspace_id = layout::layout_workspace_id(&self.name).unwrap_or_default();
+            for (id, _) in &self.born {
+                if !list.iter().any(|t| t.terminal_id == *id) {
+                    list.push(v1::TerminalInfo {
+                        terminal_id: id.clone(),
+                        workspace_id: workspace_id.to_owned(),
+                        background: self.name == layout::FLOATING || !workspace_id.is_empty(),
+                        cwd: self
+                            .infos
+                            .get(id)
+                            .map(|i| i.cwd.clone())
+                            .unwrap_or_default(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        let list = &list[..];
         let stored = self.read(json);
         let read_only = stored.as_ref().err().copied();
         let tabbed = self.format == Format::V2 || read_only == Some(ReadOnly::OldDaemon);
@@ -1275,6 +1311,7 @@ impl SpaceDoc {
         cx: &mut Context<Self>,
     ) {
         self.fresh.insert(id.clone());
+        self.born.push((id.clone(), self.loads));
         if self.format == Format::Bare {
             let tree = self.doc.take().and_then(|d| d.tabs.into_iter().next());
             let tree = match tree.map(|t| t.tree) {
@@ -1350,6 +1387,7 @@ impl SpaceDoc {
     pub(crate) fn remove_pane(&mut self, id: &str, cx: &mut Context<Self>) {
         // Fermé avant que sa scission ne soit accusée : une relecture ne la rejoue pas.
         self.placed.retain(|(p, ..)| p != id);
+        self.born.retain(|(p, _)| p != id);
         let Some(tab) = self.tab_of(id) else {
             return;
         };
@@ -1860,6 +1898,49 @@ mod doc_tests {
             doc.apply(TABS, &list, false, cx)
         });
         assert_eq!(t.read_only.borrow().len(), 3);
+    }
+
+    /// Deux chargements croisés (lancement, puis `LayoutChanged`) : la liste du second, demandée
+    /// avant la création du terminal, arrive après son `insert` ; le panneau reste. Une liste
+    /// demandée après fait foi.
+    #[gpui::test]
+    fn stale_list_keeps_pane_placed_after_it(cx: &mut TestAppContext) {
+        let cases: [(Format, &str, &[&str]); 2] = [
+            (Format::Bare, BARE, &["a", "b"]),
+            (Format::V2, TABS, &["a", "b", "c", "d"]),
+        ];
+        for (format, json, ids) in cases {
+            let t = load(cx, format, json, ids);
+            let stale: Vec<v1::TerminalInfo> = ids.iter().map(|id| alive(id)).collect();
+            let all = |t: &Doc1, cx: &mut TestAppContext| {
+                t.doc.read_with(cx, |doc, _| {
+                    let doc = doc.doc.as_ref().unwrap();
+                    let mut panes: Vec<String> = doc
+                        .tabs
+                        .iter()
+                        .flat_map(|t| t.tree.panes())
+                        .map(str::to_owned)
+                        .collect();
+                    panes.sort();
+                    panes
+                })
+            };
+            t.doc.update(cx, |doc, cx| {
+                // Chargement lancé (sa liste ne verra pas « n »), puis le terminal placé.
+                doc.loads += 1;
+                let from = doc.loads;
+                doc.insert("n".into(), Placement::Tab, true, cx);
+                doc.list_from = Some(from);
+                doc.apply(json, &stale, false, cx);
+            });
+            assert!(all(&t, cx).contains(&"n".to_owned()), "{format:?} : gardé");
+            t.doc.update(cx, |doc, cx| {
+                doc.loads += 1;
+                doc.list_from = Some(doc.loads);
+                doc.apply(json, &stale, false, cx);
+            });
+            assert!(!all(&t, cx).contains(&"n".to_owned()), "{format:?} : parti");
+        }
     }
 
     /// Démon sans `layout.tabs.v1`, arbre nu : écrit nu, comme avant.

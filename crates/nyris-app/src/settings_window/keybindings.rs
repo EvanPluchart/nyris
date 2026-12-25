@@ -856,7 +856,7 @@ mod tests {
     use nyris_ui::ThemeChoice;
 
     use super::*;
-    use crate::commands::{OpenSettings, Quit};
+    use crate::commands::{CloseWindow, OpenSettings, Quit};
     use crate::keymap::{app_key, install_defaults, load_keymap, watch_keymap};
     use crate::menus::AppSettings;
     use crate::settings::Settings;
@@ -993,6 +993,8 @@ mod tests {
         })
     }
 
+    /// Touche de sortie de l'OS : Quitter, ou Fermer la fenêtre sous Windows, qui n'a pas de touche
+    /// Quitter (`alt-f4`, spec J4 §5.10).
     fn quit_key() -> &'static str {
         match Os::current() {
             Os::MacOs => "cmd-q",
@@ -1001,15 +1003,17 @@ mod tests {
         }
     }
 
-    /// En capture, la touche Quitter et Entrée sont des frappes comme les autres : rien ne quitte
-    /// ni ne valide. Échap annule la capture et n'est jamais capturé.
+    /// En capture, la touche de sortie et Entrée sont des frappes comme les autres : rien ne quitte,
+    /// ne ferme ni ne valide. Échap annule la capture et n'est jamais capturé.
     #[gpui::test]
     fn capture_swallows_quit(cx: &mut TestAppContext) {
         let (h, _, cx) = setup(cx, None, false);
         let quits = Rc::new(Cell::new(0));
         let counter = quits.clone();
         cx.update(|_, cx| {
+            let other = counter.clone();
             cx.on_action(move |_: &Quit, _| counter.set(counter.get() + 1));
+            cx.on_action(move |_: &CloseWindow, _| other.set(other.get() + 1));
         });
         // Hors capture, la touche quitte (ici : compte).
         cx.simulate_keystrokes(quit_key());
