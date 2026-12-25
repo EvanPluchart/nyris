@@ -688,7 +688,6 @@ mod tests {
         assert!(label("orca").contains(&REVEAL));
     }
 
-    /// Chemin vide venu du démon : comparé sans panique.
     #[test]
     fn window_menu_items() {
         let snap = fixture();
@@ -711,6 +710,7 @@ mod tests {
         assert_eq!(ShowWindow.command().name(), gpui::NoAction.name());
     }
 
+    /// Chemin vide venu du démon : comparé sans panique.
     #[test]
     fn empty_path_compares() {
         assert!(same_path("", ""));

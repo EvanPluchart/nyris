@@ -3,6 +3,7 @@
 
 pub(crate) mod doc;
 pub(crate) mod place;
+pub(crate) mod title;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -1003,7 +1004,7 @@ pub(crate) mod tests {
     }
 
     /// `windows::launch` sur `fake`.
-    fn launched(cx: &mut TestAppContext, fake: &Fake) -> Entity<Link> {
+    pub(crate) fn launched(cx: &mut TestAppContext, fake: &Fake) -> Entity<Link> {
         let link = app(cx, fake.paths());
         cx.update(|cx| launch(cx, |_, _| {}));
         link
@@ -1465,7 +1466,7 @@ pub(crate) mod tests {
     }
 
     /// Faux démon : `lab` (terminal `l1`) et `api` (`a1`), le flottant sur `f1`.
-    fn spaces_fake(cx: &mut TestAppContext) -> Fake {
+    pub(crate) fn spaces_fake(cx: &mut TestAppContext) -> Fake {
         let lab = tabs_json(&["l1"]);
         let api = tabs_json(&["a1"]);
         Fake::new(
@@ -1483,14 +1484,14 @@ pub(crate) mod tests {
         )
     }
 
-    type Win = (String, AnyWindowHandle, Entity<Shell>);
+    pub(crate) type Win = (String, AnyWindowHandle, Entity<Shell>);
 
     fn wins(cx: &mut TestAppContext, link: &Entity<Link>) -> Vec<Win> {
         link.read_with(cx, |l, _| l.shells())
     }
 
     /// La fenêtre de lancement, branchée (son espace monté).
-    fn first(cx: &mut TestAppContext, link: &Entity<Link>) -> Win {
+    pub(crate) fn first(cx: &mut TestAppContext, link: &Entity<Link>) -> Win {
         opened(cx, link);
         until(cx, "branchée", |cx| {
             link.read_with(cx, |l, _| l.ready())
@@ -1502,7 +1503,7 @@ pub(crate) mod tests {
     }
 
     /// « Nouvelle fenêtre », attendue.
-    fn new_win(cx: &mut TestAppContext, link: &Entity<Link>) -> Win {
+    pub(crate) fn new_win(cx: &mut TestAppContext, link: &Entity<Link>) -> Win {
         let before = wins(cx, link).len();
         cx.update(new_window);
         until(cx, "nouvelle fenêtre", |cx| {
@@ -1511,7 +1512,7 @@ pub(crate) mod tests {
         wins(cx, link).pop().unwrap()
     }
 
-    fn in_win<R>(
+    pub(crate) fn in_win<R>(
         cx: &mut TestAppContext,
         win: &Win,
         f: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) -> R,
@@ -1526,7 +1527,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn show(cx: &mut TestAppContext, win: &Win, id: &str) {
+    pub(crate) fn show(cx: &mut TestAppContext, win: &Win, id: &str) {
         let id = id.to_owned();
         in_win(cx, win, move |s, w, cx| {
             s.activate_workspace(&id, true, w, cx)
@@ -1545,7 +1546,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn frame(cx: &mut TestAppContext, handle: AnyWindowHandle) -> VisualTestContext {
+    pub(crate) fn frame(cx: &mut TestAppContext, handle: AnyWindowHandle) -> VisualTestContext {
         let mut vcx = VisualTestContext::from_window(handle, cx);
         vcx.update(|window, cx| {
             window.simulate_next_frame(cx);
@@ -2287,6 +2288,54 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_eq!(shown(cx, &b).as_deref(), Some(""));
         assert_eq!(shown(cx, &a).as_deref(), Some("lab"));
+    }
+
+    /// Barre focalisée sur la carte d'un espace disparu : la commande ne fait rien, comme le menu
+    /// qui cache l'entrée (`window_items`).
+    #[gpui::test]
+    fn move_selected_gone_space_does_nothing(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let mut vcx = frame(cx, a.1);
+        let sidebar = a.2.read_with(&vcx, |s, _| s.sidebar.clone());
+        vcx.update(|window, cx| {
+            sidebar.update(cx, |v, cx| {
+                v.selected = Some("ws:gone".into());
+                window.focus(v.focus_handle(), cx);
+            })
+        });
+        vcx.dispatch_action(crate::commands::MoveSpaceToNewWindow);
+        cx.run_until_parked();
+        assert_eq!(wins(cx, &link).len(), 1);
+        assert_eq!(shown(cx, &a).as_deref(), Some("lab"));
+    }
+
+    /// A montre `lab` et garde `api` chaud ; « Ouvrir dans une nouvelle fenêtre » sur `api` : A lâche
+    /// sa zone dans la même mise à jour (pas seulement quand B la réclame), garde `lab`, et B est
+    /// seule à montrer `a1`.
+    #[gpui::test]
+    fn move_warm_space_not_shown(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "api");
+        until(cx, "vues de api", |cx| views(cx, &a, "ws:api") == Some(1));
+        show(cx, &a, "lab");
+        assert_eq!(views(cx, &a, "ws:api"), Some(1), "api gardé chaud");
+        let gone = in_win(cx, &a, |s, w, cx| {
+            s.move_space_to_new_window("api", w, cx);
+            !s.areas.contains_key("ws:api")
+        });
+        assert!(gone, "zone de api lâchée par le déplacement");
+        let b = moved_win(cx, &link);
+        until(cx, "vues de api dans B", |cx| {
+            views(cx, &b, "ws:api") == Some(1)
+        });
+        assert_eq!(views(cx, &a, "ws:api"), None, "A n'a plus api");
+        assert_eq!(shown(cx, &a).as_deref(), Some("lab"));
+        assert_eq!(shown(cx, &b).as_deref(), Some("api"));
     }
 
     /// « Afficher la fenêtre » choisie au clavier dans le menu de `api` (montré par B) : B passe
