@@ -15,7 +15,8 @@ use std::path::Path;
 
 use nyris_protocol::v1;
 
-use super::state::{GroupBy, ProjectOrder, SidebarState, SortBy, default_statuses};
+use super::filters;
+use super::state::{Filters, GroupBy, ProjectOrder, SidebarState, SortBy, default_statuses};
 use super::text_order::compare_text;
 
 pub struct PlanInput<'a> {
@@ -60,11 +61,26 @@ pub enum Row {
     /// Opération en cours ou en échec (J3c, `pending.rs`).
     Pending {
         op_id: String,
+        /// Sorte de l'opération (`"clone"`, `"create"`…) : le texte de son erreur en dépend.
+        kind: String,
         project_id: String,
         label: String,
         phase: String,
         percent: Option<u32>,
         error: Option<v1::Error>,
+        depth: usize,
+    },
+    /// « N worktrees masqués » en fin de section d'un projet (`external.rs`), à la profondeur de
+    /// ses cartes ; `open` : ses worktrees posés dessous.
+    HiddenWorktrees {
+        project_id: String,
+        count: usize,
+        open: bool,
+        depth: usize,
+    },
+    /// Un worktree externe masqué, sous sa ligne.
+    HiddenWorktree {
+        id: String,
         depth: usize,
     },
 }
@@ -94,6 +110,8 @@ impl Row {
             Row::HiddenProjects { .. } => "hidden".into(),
             Row::HiddenProject { id } => format!("hidden:{id}"),
             Row::Pending { op_id, .. } => format!("op:{op_id}"),
+            Row::HiddenWorktrees { project_id, .. } => super::external::key(project_id),
+            Row::HiddenWorktree { id, .. } => format!("ext:{id}"),
         }
     }
 
@@ -102,7 +120,9 @@ impl Row {
             Row::Header { depth, .. } | Row::Workspace { depth, .. } => *depth,
             Row::HiddenProject { .. } => 1,
             Row::OutOfProject | Row::HiddenProjects { .. } => 0,
-            Row::Pending { depth, .. } => *depth,
+            Row::Pending { depth, .. }
+            | Row::HiddenWorktrees { depth, .. }
+            | Row::HiddenWorktree { depth, .. } => *depth,
         }
     }
 }
@@ -128,7 +148,7 @@ impl Plan {
             .flatten()
     }
 
-    /// En-tête qui englobe la ligne `index`.
+    /// Ligne qui englobe la ligne `index` : un en-tête, ou la carte du parent d'un enfant.
     pub fn parent(&self, index: usize) -> Option<usize> {
         let depth = self.rows.get(index)?.depth();
         self.rows[..index].iter().rposition(|r| r.depth() < depth)
@@ -163,6 +183,16 @@ impl Plan {
                 }
                 Row::HiddenProject { id } => write!(out, "PROJECT {id}"),
                 Row::Pending { .. } => write!(out, "{}", super::pending::dump(row)),
+                Row::HiddenWorktrees {
+                    project_id,
+                    count,
+                    open,
+                    ..
+                } => {
+                    let open = if *open { " open" } else { "" };
+                    write!(out, "EXTERNAL {project_id} {count}{open}")
+                }
+                Row::HiddenWorktree { id, .. } => write!(out, "EXTWS {id}"),
             };
             out.push('\n');
         }
@@ -238,6 +268,8 @@ enum Item<'a> {
 struct Planner<'a> {
     snap: &'a v1::ProjectSnapshot,
     state: &'a SidebarState,
+    /// Filtres en vigueur (`filters::effective`).
+    filters: Filters,
     rows: Vec<Row>,
     /// Espaces montrés hors épinglés, par projet et par groupe (espaces de groupe).
     by_project: HashMap<&'a str, Vec<&'a v1::Workspace>>,
@@ -270,12 +302,15 @@ impl<'a> Planner<'a> {
 
     fn workspaces(&mut self, mut list: Vec<&'a v1::Workspace>, depth: usize) {
         list.sort_by(|a, b| compare_workspaces(self.snap, self.state.sort_by, a, b));
-        self.rows.extend(list.into_iter().map(|w| Row::Workspace {
-            id: w.id.clone(),
-            depth,
-        }));
+        let nested = super::lineage::nest(list, self.snap, &self.state.collapsed);
+        self.rows
+            .extend(nested.into_iter().map(|(w, level)| Row::Workspace {
+                id: w.id.clone(),
+                depth: depth + level,
+            }));
     }
 
+    /// Pose la section ; vrai si elle est dépliée.
     fn section(
         &mut self,
         key: String,
@@ -283,14 +318,16 @@ impl<'a> Planner<'a> {
         kind: HeaderKind,
         depth: usize,
         list: Vec<&'a v1::Workspace>,
-    ) {
-        if self.header(key, label, list.len(), depth, kind) {
+    ) -> bool {
+        let open = self.header(key, label, list.len(), depth, kind);
+        if open {
             self.workspaces(list, depth + 1);
         }
+        open
     }
 
     fn filtering_projects(&self) -> bool {
-        !self.state.filters.projects.is_empty()
+        !self.filters.projects.is_empty()
     }
 
     /// Contenu montré d'un groupe (`None` : racine) : ses espaces de groupe, puis ses sous-groupes
@@ -318,7 +355,7 @@ impl<'a> Planner<'a> {
                     .filter(|(_, p)| p.hidden_at.is_none() && inside(&p.group_id))
                     .filter(|(_, p)| {
                         !self.filtering_projects()
-                            || self.state.filters.projects.contains(&p.id)
+                            || self.filters.projects.contains(&p.id)
                             || self.activity.contains_key(p.id.as_str())
                     })
                     .map(|(i, p)| Item::Project(i, p)),
@@ -379,13 +416,12 @@ impl<'a> Planner<'a> {
                 Item::Project(_, p) => {
                     let list = self.by_project.get(p.id.as_str()).cloned();
                     let key = format!("project:{}", p.id);
-                    self.section(
-                        key,
-                        &p.name,
-                        HeaderKind::Project,
-                        depth,
-                        list.unwrap_or_default(),
-                    );
+                    let list = list.unwrap_or_default();
+                    if self.section(key, &p.name, HeaderKind::Project, depth, list) {
+                        let snap = self.snap;
+                        let rows = super::external::rows(snap, &p.id, self.state, depth + 1);
+                        self.rows.extend(rows);
+                    }
                 }
             }
         }
@@ -399,7 +435,7 @@ pub fn plan(input: &PlanInput) -> Plan {
         active,
         main_terminals,
     } = input;
-    let f = &state.filters;
+    let f = &filters::effective(&state.filters, snap);
     let group_known = |id: &str| snap.groups.iter().any(|g| g.id == id);
     let shown: Vec<&v1::Workspace> = snap
         .workspaces
@@ -427,6 +463,7 @@ pub fn plan(input: &PlanInput) -> Plan {
     let mut p = Planner {
         snap,
         state,
+        filters: f.clone(),
         rows: Vec::new(),
         by_project: HashMap::new(),
         by_group: HashMap::new(),
@@ -462,7 +499,9 @@ pub fn plan(input: &PlanInput) -> Plan {
     }
     match state.group_by {
         GroupBy::Project => p.tree(None, 0),
-        GroupBy::None => p.section("all".into(), "Espaces", HeaderKind::All, 0, rest),
+        GroupBy::None => {
+            p.section("all".into(), "Espaces", HeaderKind::All, 0, rest);
+        }
         GroupBy::Status => {
             let statuses = if state.statuses.is_empty() {
                 default_statuses()
@@ -512,8 +551,7 @@ pub fn plan(input: &PlanInput) -> Plan {
         .workspaces
         .iter()
         .any(|w| w.project_id.is_empty() && group_known(&w.group_id));
-    let filtering =
-        !f.projects.is_empty() || f.hide_sleeping || f.hide_default_branch || f.hide_detached;
+    let filtering = filters::active_count(f) > 0;
     let empty = if snap.projects.is_empty() && !group_spaces {
         Some(Empty::NoProjects)
     } else if !group_spaces && snap.projects.iter().all(|p| p.hidden_at.is_some()) {
@@ -671,16 +709,29 @@ pub(crate) fn fixture() -> v1::ProjectSnapshot {
     }
 }
 
+/// Chaque espace d'instance `i-<id>`, puis `(enfant, parent)` liés (lignée, tâche 5).
+#[cfg(test)]
+pub(crate) fn link(snap: &mut v1::ProjectSnapshot, links: &[(&str, &str)]) {
+    for w in &mut snap.workspaces {
+        w.instance_id = format!("i-{}", w.id);
+    }
+    for (child, parent) in links {
+        let w = snap.workspaces.iter_mut().find(|w| w.id == *child).unwrap();
+        w.parent_id = (*parent).into();
+        w.parent_instance_id = format!("i-{parent}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::sidebar::state::{GroupBy, ProjectOrder, SidebarDoc, SortBy};
+    use crate::sidebar::state::{GroupBy, ProjectOrder, SidebarDoc, SortBy, Status};
 
     /// Scénario → ligne `jump` attendue (le plan de la tâche 2 la donne ; un golden régénéré ne
     /// peut pas la changer en silence).
-    const SCENARIOS: [(&str, &str); 17] = [
+    const SCENARIOS: &[(&str, &str)] = &[
         (
             "group-by-project",
             "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
@@ -733,6 +784,38 @@ mod tests {
         (
             "name-order",
             "1=angstrom 2=ångström 3=Eclair 4=eclair 5=éclair 6=W2 7=w2 8=w10 9=zebra",
+        ),
+        (
+            "status-override",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=w2 6=w10 7=api 8=api-y 9=ext",
+        ),
+        (
+            "lineage",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
+        ),
+        (
+            "lineage-collapsed",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
+        ),
+        (
+            "lineage-pinned",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
+        ),
+        (
+            "lineage-status",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=w10 6=api 7=ext 8=gone 9=lab",
+        ),
+        (
+            "external",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
+        ),
+        (
+            "external-open",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
+        ),
+        (
+            "external-kept",
+            "1=- 2=feat-a 3=feat-b 4=gitlab-mr 5=notes 6=review 7=api 8=api-y 9=lab",
         ),
     ];
 
@@ -823,6 +906,29 @@ mod tests {
                 active = "angstrom";
                 main_terminals = 0;
             }
+            "status-override" => {
+                s.group_by = GroupBy::Status;
+                s.statuses = [("doing", "Doing"), ("done", "Done")]
+                    .map(|(id, label)| Status {
+                        id: id.into(),
+                        label: label.into(),
+                        color: "#8a9099".into(),
+                    })
+                    .into();
+            }
+            "lineage" => link(&mut snapshot, &[("w10", "w2"), ("Zeta", "w10")]),
+            "lineage-collapsed" => {
+                link(&mut snapshot, &[("w10", "w2"), ("Zeta", "w10")]);
+                s.collapsed = ["children:w2".to_owned()].into();
+            }
+            "lineage-pinned" => link(&mut snapshot, &[("feat-b", "feat-a"), ("w10", "feat-a")]),
+            "lineage-status" => {
+                link(&mut snapshot, &[("w10", "w2")]);
+                s.group_by = GroupBy::Status;
+            }
+            "external" => {}
+            "external-open" => s.expanded = ["external:p-orca".to_owned()].into(),
+            "external-kept" => s.kept_hidden = ["/r/ext-hidden".to_owned()].into(),
             _ => unreachable!("{name}"),
         }
         plan(&PlanInput {
@@ -884,6 +990,158 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// Statut retiré du réglage (`w2` en revue, `api-y` en cours) : l'espace va sous le premier ;
+    /// pas d'en-tête pour le statut disparu.
+    #[test]
+    fn removed_status_counts_as_first() {
+        let p = scenario("status-override");
+        let doing = under(&p, "status:doing");
+        assert!(doing.iter().any(|w| w == "w2"), "{doing:?}");
+        assert!(doing.iter().any(|w| w == "api-y"), "{doing:?}");
+        let headers: Vec<String> = p
+            .rows
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Row::Header {
+                        kind: HeaderKind::Status,
+                        ..
+                    }
+                )
+            })
+            .map(|r| r.key())
+            .collect();
+        assert_eq!(headers, ["status:doing", "status:done"]);
+    }
+
+    /// Lignes consécutives `block` dans le dump du scénario `name`.
+    fn has_block(name: &str, block: &[&str]) {
+        let dump = scenario(name).dump();
+        let lines: Vec<&str> = dump.lines().collect();
+        assert!(
+            lines.windows(block.len()).any(|w| w == block),
+            "{name} : {block:#?}\n{dump}"
+        );
+    }
+
+    /// Lignée par section : enfant sous son parent, repli, épinglés, statuts (tâche 5).
+    #[test]
+    fn lineage_blocks() {
+        has_block(
+            "lineage",
+            &[
+                r#"  HEADER project:p-orca "orca" 5"#,
+                "    WS w2",
+                "      WS w10",
+                "        WS Zeta",
+                "    WS gone gone",
+                "    WS orca",
+            ],
+        );
+        has_block(
+            "lineage-collapsed",
+            &[
+                r#"  HEADER project:p-orca "orca" 5"#,
+                "    WS w2",
+                "    WS gone gone",
+                "    WS orca",
+            ],
+        );
+        has_block(
+            "lineage-pinned",
+            &[
+                r#"HEADER pinned "Épinglés" 3"#,
+                "  WS feat-a",
+                "    WS feat-b",
+                "  WS gitlab-mr",
+            ],
+        );
+        has_block(
+            "lineage-pinned",
+            &[
+                r#"  HEADER project:p-orca "orca" 5"#,
+                "    WS w2",
+                "    WS w10",
+            ],
+        );
+        assert_eq!(
+            scenario("lineage-status").dump(),
+            scenario("group-by-status").dump()
+        );
+    }
+
+    /// Ligne « N worktrees masqués » en fin de section de `p-orca` (tâche 6) : fermée par défaut,
+    /// ouverte par `expanded`, absente si son seul worktree est gardé masqué.
+    #[test]
+    fn external_blocks() {
+        has_block("external", &["    WS Zeta", "    EXTERNAL p-orca 1"]);
+        has_block(
+            "external-open",
+            &[
+                "    WS Zeta",
+                "    EXTERNAL p-orca 1 open",
+                "      EXTWS ext-hidden",
+                r#"HEADER project:p-ext "ext" 1"#,
+            ],
+        );
+        let reference = scenario("group-by-project").dump();
+        assert_eq!(scenario("external").dump(), reference);
+        let without: String = reference
+            .lines()
+            .filter(|l| l.trim() != "EXTERNAL p-orca 1")
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_ne!(without, reference);
+        assert_eq!(scenario("external-kept").dump(), without);
+        // Hors de `workspaces()` : ⌘n et le compte de l'en-tête ne changent pas.
+        let open = scenario("external-open");
+        assert!(!open.workspaces().contains(&"ext-hidden"));
+        let at = |key: &str| open.rows.iter().position(|r| r.key() == key).unwrap();
+        let line = open.parent(at("ext:ext-hidden")).unwrap();
+        assert_eq!(open.rows[line].key(), "external:p-orca");
+        assert_eq!(
+            open.rows[open.parent(line).unwrap()].key(),
+            "project:p-orca"
+        );
+    }
+
+    /// Regroupé par statut ou sans regroupement : aucune ligne `EXTERNAL`.
+    #[test]
+    fn external_line_only_by_project() {
+        for name in ["group-by-status", "group-by-none"] {
+            let dump = scenario(name).dump();
+            assert!(!dump.contains("EXTERNAL"), "{name}\n{dump}");
+        }
+    }
+
+    #[test]
+    fn external_hidden_when_project_collapsed() {
+        let mut s = state();
+        s.expanded = ["external:p-orca".to_owned()].into();
+        s.collapsed = ["project:p-orca".to_owned()].into();
+        let dump = plan_with(&s, "w2", 1).dump();
+        assert!(
+            !dump.contains("EXTERNAL") && !dump.contains("EXTWS"),
+            "{dump}"
+        );
+    }
+
+    /// Une carte n'a jamais plus de niveaux de lignée que de profondeur (`view.rs` retire
+    /// `depth - level` pas des en-têtes), quelles que soient les lignes posées autour d'elle.
+    #[test]
+    fn lineage_level_within_depth() {
+        for (name, _) in SCENARIOS {
+            let p = scenario(name);
+            for (i, row) in p.rows.iter().enumerate() {
+                if let Row::Workspace { id, depth } = row {
+                    let level = crate::sidebar::lineage::level(&p, i);
+                    assert!(level <= *depth, "{name} : {id} niveau {level} > {depth}");
+                }
+            }
+        }
+    }
+
     /// Faits du plan que la ligne `jump` ne couvre pas.
     #[test]
     fn golden_facts() {
@@ -906,6 +1164,8 @@ mod tests {
         has("no-projects", "EMPTY no-projects");
         has("all-hidden", "HIDDEN 1");
         has("all-hidden", "EMPTY all-hidden");
+        has("status-override", r#"HEADER status:doing "Doing" 12"#);
+        has("status-override", r#"HEADER status:done "Done" 0"#);
 
         let status = scenario("group-by-status");
         assert_eq!(under(&status, "status:in-progress"), ["api-y"]);
@@ -968,6 +1228,57 @@ mod tests {
         let p = plan_with(&s, "Zeta", 1);
         assert!(p.dump().lines().any(|l| l.trim() == "WS Zeta"));
         assert!(!plan_with(&s, "w2", 1).workspaces().contains(&"Zeta"));
+    }
+
+    /// P38 : le parent masqué par un filtre (en veille), son enfant remonte en racine, au niveau
+    /// de ses frères.
+    #[test]
+    fn filtered_parent_leaves_child_as_root() {
+        let mut snap = fixture();
+        link(&mut snap, &[("w2", "Zeta")]);
+        let mut s = state();
+        let depth = |p: &Plan, id: &str| {
+            p.rows.iter().find_map(|r| match r {
+                Row::Workspace { id: w, depth } if w == id => Some(*depth),
+                _ => None,
+            })
+        };
+        let at = |s: &SidebarState| {
+            plan(&PlanInput {
+                snapshot: &snap,
+                state: s,
+                active: "feat-a",
+                main_terminals: 1,
+            })
+        };
+        let p = at(&s);
+        assert_eq!(depth(&p, "w2"), depth(&p, "Zeta").map(|d| d + 1));
+        s.filters.hide_sleeping = true;
+        let p = at(&s);
+        assert_eq!(depth(&p, "Zeta"), None);
+        assert!(depth(&p, "w2").is_some());
+        assert_eq!(depth(&p, "w2"), depth(&p, "orca"));
+    }
+
+    /// Filtre de projets fait seulement d'identifiants partis : aucun filtre, tout est montré, pas
+    /// d'état vide « filtré ».
+    #[test]
+    fn stale_only_project_filter_shows_everything() {
+        let snap = fixture();
+        let at = |s: &SidebarState| {
+            plan(&PlanInput {
+                snapshot: &snap,
+                state: s,
+                active: "feat-a",
+                main_terminals: 1,
+            })
+        };
+        let mut s = state();
+        let all = at(&s);
+        s.filters.projects = vec!["p-gone".into()];
+        let stale = at(&s);
+        assert_eq!(stale.rows, all.rows);
+        assert_eq!(stale.empty, None);
     }
 
     /// Des espaces filtrés existent sous des en-têtes repliés : pas d'état vide « filtré ».

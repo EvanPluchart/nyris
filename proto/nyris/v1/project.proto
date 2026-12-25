@@ -41,6 +41,9 @@ message Project {
   string agent_trust = 10;
   string orca_id = 11;
   repeated Checkout checkouts = 12;
+  // Date de création, comme celle d'un espace : le projet le plus ancien garde ses lettres (J3d). 0 : démon
+  // plus ancien.
+  int64 created_at = 13;
 }
 message Checkout {
   string id = 1;
@@ -170,6 +173,29 @@ message OrcaImportReport {
   repeated OrcaImportItem items = 3;
   repeated string warnings = 4;
 }
+
+// Parcours d'un dossier (J3d) : dépôts git sous `path` (absolu), 4 niveaux au plus, 100 au plus
+// (`truncated`). `dry_run` : `repos` seulement. Sinon chaque dépôt nouveau est ajouté (`added`, ses
+// chemins) ; un refus va dans `warnings` (« <chemin relatif>\t<code> »). `as_group` : projets ajoutés
+// rangés dans le groupe de la racine adossé à `path` (`group_id`), repris ou créé, avec l'espace dossier
+// de la racine. `group_id` (« Réanalyser le dossier ») : ce groupe-là, `as_group` implicite. Le parcours
+// s'arrête à 10 s (`timed_out`). Un ajout commencé va au bout même si le client part.
+message ScanFolder { string path = 1; bool dry_run = 2; bool as_group = 3; string group_id = 4; }
+message FolderScan {
+  repeated string repos = 1;
+  bool truncated = 2;
+  string group_id = 3;
+  repeated string added = 4;
+  repeated string warnings = 5;
+  bool timed_out = 6;
+}
+
+// Rangs posés d'un coup (J3d, glisser-déposer et Alt-↑/↓) : `kind` `workspace` (`manual_order`), `project`
+// (`group_rank`) ou `group` (`rank`). Une transaction : un genre inconnu, une valeur non finie ou un même
+// `(kind, id)` deux fois (`invalid_argument`), un identifiant absent (`unknown_workspace`, `unknown_project`, `unknown_group`) et
+// rien n'est écrit. Réponse `Ok`.
+message Rank { string kind = 1; string id = 2; double value = 3; }
+message RankUpdate { repeated Rank ranks = 1; }
 
 message Created { string id = 1; bool already_known = 2; }
 // Diffusé à chaque changement des projets (aux connexions `project.v1`) : relire `ProjectList`.

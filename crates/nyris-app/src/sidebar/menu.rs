@@ -52,6 +52,12 @@ pub enum MenuItem {
     RunSetup,
     DeleteWorkspace,
     ProjectSettings,
+    /// Organisation (J3d).
+    Org(super::org::Item),
+    /// « Afficher » et « Garder masqué » d'un worktree externe masqué (J3d), faits par la barre
+    /// et non par une commande.
+    ShowWorktree,
+    KeepHidden,
 }
 
 impl MenuItem {
@@ -72,6 +78,9 @@ impl MenuItem {
             MenuItem::RunSetup => "Relancer le setup",
             MenuItem::DeleteWorkspace => "Supprimer l'espace…",
             MenuItem::ProjectSettings => "Réglages du projet…",
+            MenuItem::Org(item) => item.label(),
+            MenuItem::ShowWorktree => "Afficher",
+            MenuItem::KeepHidden => "Garder masqué",
         }
     }
 
@@ -92,6 +101,8 @@ impl MenuItem {
             MenuItem::RunSetup => Box::new(cmd::RunSetup),
             MenuItem::DeleteWorkspace => Box::new(cmd::DeleteWorkspace),
             MenuItem::ProjectSettings => Box::new(cmd::ProjectSettings),
+            MenuItem::Org(item) => item.command(),
+            MenuItem::ShowWorktree | MenuItem::KeepHidden => Box::new(gpui::NoAction),
         }
     }
 }
@@ -177,8 +188,9 @@ pub(crate) enum Target {
     Project(Box<v1::Project>),
 }
 
-/// La ligne sélectionnée si le focus est dans la barre (espace, en-tête ou ligne masquée d'un
-/// projet), sinon l'espace affiché ; hors projet, ou ligne sans cible : rien.
+/// La ligne sélectionnée si le focus est dans la barre (espace, en-tête, ligne masquée ou ligne
+/// « N worktrees masqués » d'un projet), sinon l'espace affiché ; hors projet, ou ligne sans
+/// cible : rien.
 pub(crate) fn target(shell: &Shell, window: &Window, cx: &App) -> Option<Target> {
     let snap = shell.projects.read(cx).snapshot()?;
     let sidebar = shell.sidebar.read(cx);
@@ -193,7 +205,8 @@ pub(crate) fn target(shell: &Shell, window: &Window, cx: &App) -> Option<Target>
     }
     let id = key
         .strip_prefix("project:")
-        .or_else(|| key.strip_prefix("hidden:"))?;
+        .or_else(|| key.strip_prefix("hidden:"))
+        .or_else(|| key.strip_prefix("external:"))?;
     let project = snap.projects.iter().find(|p| p.id == id)?;
     Some(Target::Project(Box::new(project.clone())))
 }
@@ -266,7 +279,8 @@ pub(crate) fn request<R: Send + 'static>(
     .detach();
 }
 
-fn update_space(shell: &Shell, cx: &mut App, update: v1::WorkspaceUpdate) {
+/// `update` envoyé au démon ; un refus : un toast.
+pub(crate) fn update_space(shell: &Shell, cx: &mut App, update: v1::WorkspaceUpdate) {
     let Some(conn) = project_conn(shell, cx) else {
         return;
     };
@@ -362,10 +376,15 @@ pub fn hide_project(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>)
         return;
     };
     let (req, id) = (conn.clone(), p.id.clone());
+    let model = shell.projects.clone();
     request(
         cx,
         async move { req.project_update(hidden(id, true)).await },
         move |cx| {
+            // Masqué, il quitte le filtre : remontré plus tard, il ne le réduit pas en silence.
+            model.update(cx, |m, cx| {
+                m.update_doc(cx, |d| super::filters::forget(d, &p.id))
+            });
             struct Hidden;
             let toast =
                 Notification::info("Projet masqué")

@@ -23,6 +23,8 @@ actions!(
         ToggleCollapse,
         OpenMenu,
         DeleteSelected,
+        MoveUp,
+        MoveDown,
     ]
 );
 
@@ -79,12 +81,13 @@ pub enum Side {
     Nothing,
 }
 
-/// ← : un en-tête déplié se replie ; toute autre ligne sélectionne son parent.
-pub fn left(plan: &Plan, key: &str) -> Side {
+/// ← : un en-tête ou une carte (`card` : `lineage::folded`) déplié se replie ; toute autre ligne
+/// sélectionne son parent. `Collapse` et `Expand` portent la clé de la ligne.
+pub fn left(plan: &Plan, key: &str, card: Option<bool>) -> Side {
     let Some(i) = index(plan, key) else {
         return Side::Nothing;
     };
-    match folded(&plan.rows[i]) {
+    match folded(&plan.rows[i]).or(card) {
         Some(false) => Side::Collapse(key.to_owned()),
         _ => plan
             .parent(i)
@@ -92,22 +95,23 @@ pub fn left(plan: &Plan, key: &str) -> Side {
     }
 }
 
-/// → : un en-tête replié se déplie ; déplié, son premier enfant est sélectionné.
-pub fn right(plan: &Plan, key: &str) -> Side {
+/// → : un en-tête ou une carte replié se déplie ; déplié, son premier enfant est sélectionné.
+pub fn right(plan: &Plan, key: &str, card: Option<bool>) -> Side {
     let Some(i) = index(plan, key) else {
         return Side::Nothing;
     };
-    match folded(&plan.rows[i]) {
+    match folded(&plan.rows[i]).or(card) {
         Some(true) => Side::Expand(key.to_owned()),
         Some(false) if plan.parent(i + 1) == Some(i) => Side::Select(plan.rows[i + 1].key()),
         _ => Side::Nothing,
     }
 }
 
-/// En-tête repliable : `Some(replié)` ; autre ligne : `None`.
+/// En-tête repliable, ou ligne « N worktrees masqués » : `Some(replié)` ; autre ligne : `None`.
 pub fn folded(row: &Row) -> Option<bool> {
     match row {
         Row::Header { collapsed, .. } | Row::HiddenProjects { collapsed, .. } => Some(*collapsed),
+        Row::HiddenWorktrees { open, .. } => Some(!open),
         _ => None,
     }
 }
@@ -166,28 +170,38 @@ mod tests {
     #[test]
     fn left_right_tree() {
         let p = reference();
-        assert_eq!(left(&p, "ws:lab"), Side::Select("project:p-lab".into()));
         assert_eq!(
-            left(&p, "project:p-lab"),
+            left(&p, "ws:lab", None),
+            Side::Select("project:p-lab".into())
+        );
+        assert_eq!(
+            left(&p, "project:p-lab", None),
             Side::Collapse("project:p-lab".into())
         );
-        assert_eq!(left(&p, "out"), Side::Nothing);
-        assert_eq!(left(&p, "hidden:p-old"), Side::Select("hidden".into()));
+        assert_eq!(left(&p, "out", None), Side::Nothing);
         assert_eq!(
-            right(&p, "group:g-work"),
+            left(&p, "hidden:p-old", None),
+            Side::Select("hidden".into())
+        );
+        assert_eq!(
+            right(&p, "group:g-work", None),
             Side::Select("group:g-nested".into())
         );
-        assert_eq!(right(&p, "project:p-empty"), Side::Nothing, "sans enfant");
-        assert_eq!(right(&p, "ws:lab"), Side::Nothing);
+        assert_eq!(
+            right(&p, "project:p-empty", None),
+            Side::Nothing,
+            "sans enfant"
+        );
+        assert_eq!(right(&p, "ws:lab", None), Side::Nothing);
         let mut state = SidebarDoc::default().resolve();
         state.collapsed = ["project:p-api".to_owned()].into();
         let folded = plan_of(&fixture(), &state);
         assert_eq!(
-            right(&folded, "project:p-api"),
+            right(&folded, "project:p-api", None),
             Side::Expand("project:p-api".into())
         );
         assert_eq!(
-            left(&folded, "project:p-api"),
+            left(&folded, "project:p-api", None),
             Side::Nothing,
             "replié, à la racine"
         );

@@ -5,36 +5,41 @@
 //! Lovecast Inc. ») :
 //! `src/renderer/src/components/sidebar/hidden-projects/HiddenProjectsSectionSurface.tsx`.
 
+use std::collections::HashMap;
 use std::path::{MAIN_SEPARATOR, Path};
 
 use gpui::{
-    Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, Role, ScrollHandle, SharedString, Stateful, Subscription, Window,
-    anchored, deferred, div, prelude::*, px,
+    Anchor, AnyElement, App, Context, Div, DragMoveEvent, Entity, EventEmitter, FocusHandle,
+    FontWeight, KeyDownEvent, MouseButton, Pixels, Point, Role, ScrollHandle, SharedString,
+    Stateful, Subscription, Window, anchored, deferred, div, img, point, prelude::*, px, svg,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, Theme, ThemeStyled as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeStyled as _, h_flex, v_flex,
 };
 use nyris_protocol::v1;
-use nyris_ui::contrast::parse_hex;
 
 use super::card::{self, CARD_HEIGHT, COMPACT_HEIGHT, Dot, HEADER_HEIGHT, Mark};
+use super::drag::{self, Dragged, DropEffect, Ghost, Zone};
 use super::empty::empty_state;
+use super::icon;
+use super::lineage::{self, fold_key};
 use super::menu::{self, MenuItem};
 use super::model::{ProjectsModel, ProjectsStatus};
 use super::nav::{
-    self, CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, Move, OpenMenu, SelectFirst,
-    SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, Side, ToggleCollapse,
+    self, CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, Move, MoveDown, MoveUp,
+    OpenMenu, SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, Side,
+    ToggleCollapse,
 };
 use super::options::{self, Opt};
 use super::pending::{self, PendingAction};
 use super::plan::{HeaderKind, Plan, PlanInput, Row, label, plan};
 use super::state::{CardStyle, SidebarState, status_color};
-use crate::commands::{AddProject, CloneRepository, CreateRepository};
+use super::{external, filters, hex, org};
+use crate::commands::{AddFolder, AddProject, CloneRepository, CreateRepository};
 use crate::keymap::shortcut_text;
 
 pub enum SidebarEvent {
@@ -54,6 +59,8 @@ pub enum SidebarEvent {
     IgnoreSetup(String),
     /// Suppr (⌫ sous macOS) sur la carte de l'espace : un dialogue suit toujours (C11).
     Delete(String),
+    /// Ligne lâchée sur une autre, ou Alt-↑/↓ (J3d) : l'effet à envoyer au démon.
+    Drop(DropEffect),
 }
 
 /// Menu contextuel ouvert sur la ligne `key` : ses entrées, un focus par entrée.
@@ -67,6 +74,12 @@ struct Menu {
 /// peut en montrer ou en cacher sans que le focus se perde).
 struct OptionsMenu {
     focus: Vec<FocusHandle>,
+}
+
+/// Popover de filtres ouvert : un focus par entrée (`filters::Entry::id`), ajouté quand un projet
+/// apparaît.
+struct FiltersMenu {
+    focus: HashMap<String, FocusHandle>,
 }
 
 /// Renommage en place de l'espace `id` : la ligne 1 de sa carte devient ce champ.
@@ -85,12 +98,25 @@ pub struct SidebarView {
     last: Plan,
     /// Défilement de la liste, une ligne du plan par enfant.
     scroll: ScrollHandle,
+    /// Ligne (`Row::key`) et zone visées par le glisser en cours, quand le dépôt y ferait quelque
+    /// chose ; la clé survit à une relecture du plan qui décale les lignes.
+    drop_hint: Option<(String, Zone)>,
     agents_open: bool,
     menu: Option<Menu>,
     editing: Option<Editing>,
     options: Option<OptionsMenu>,
     /// Bouton ⋯, qui reprend le focus quand le popover se ferme au clavier.
     options_button: FocusHandle,
+    filters: Option<FiltersMenu>,
+    /// Bouton de filtre, qui reprend le focus quand son popover se ferme au clavier.
+    filter_button: FocusHandle,
+    /// Marque de chaque projet (`icon::marks`), relue quand le modèle change.
+    marks: HashMap<String, Mark>,
+    /// Images d'icône normalisées une fois par `(id, icon_json)`, hors du fil de l'interface ;
+    /// oubliées avec leur projet ou leur icône.
+    images: icon::Images,
+    /// Normalisations en cours.
+    normalizing: std::collections::HashSet<(String, String)>,
     _observe: Subscription,
 }
 
@@ -107,6 +133,9 @@ struct Paint<'a> {
     light: bool,
     /// Démon injoignable : lignes estompées.
     offline: bool,
+    marks: &'a HashMap<String, Mark>,
+    /// Ligne visée par le glisser en cours (clé) et sa zone.
+    hint: Option<(String, Zone)>,
 }
 
 impl SidebarView {
@@ -122,6 +151,7 @@ impl SidebarView {
             }
             // Ligne du menu ou du champ partie (espace oublié, projet retiré) : fermés. Le menu d'une
             // opération aussi quand ses boutons changent (elle échoue).
+            v.refresh_marks(cx);
             let snap = v.model.read(cx).snapshot();
             if v.menu.as_ref().is_some_and(|m| {
                 let buttons = m.items.iter().filter(|i| matches!(i, MenuItem::Pending(_)));
@@ -136,6 +166,7 @@ impl SidebarView {
             {
                 v.editing = None;
             }
+            v.prune_filters(window, cx);
             v.last = new;
             cx.notify();
         });
@@ -145,15 +176,58 @@ impl SidebarView {
             selected: None,
             last: Plan::default(),
             scroll: ScrollHandle::new(),
+            drop_hint: None,
             agents_open: false,
             menu: None,
             editing: None,
             options: None,
             options_button: cx.focus_handle(),
+            filters: None,
+            filter_button: cx.focus_handle(),
+            marks: HashMap::new(),
+            images: icon::Images::new(),
+            normalizing: Default::default(),
             _observe: observe,
         };
         view.last = view.plan(cx);
+        view.refresh_marks(cx);
         view
+    }
+
+    /// Marques relues. Une image d'icône pas encore vue est normalisée une fois, sur l'exécuteur
+    /// d'arrière-plan ; la marque d'avant en attendant (`icon::marks`).
+    fn refresh_marks(&mut self, cx: &mut Context<Self>) {
+        let wanted: std::collections::HashSet<(String, String)> = self
+            .model
+            .read(cx)
+            .snapshot()
+            .map(|s| s.projects.iter().filter_map(icon::image_key).collect())
+            .unwrap_or_default();
+        self.images.retain(|k, _| wanted.contains(k));
+        for key in wanted {
+            if self.images.contains_key(&key) || !self.normalizing.insert(key.clone()) {
+                continue;
+            }
+            let json = key.1.clone();
+            let image = cx
+                .background_executor()
+                .spawn(async move { icon::stored_image(&json) });
+            cx.spawn(async move |this, cx| {
+                let image = image.await;
+                this.update(cx, |v, cx| {
+                    v.normalizing.remove(&key);
+                    v.images.insert(key, image);
+                    v.refresh_marks(cx);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        let snap = self.model.read(cx).snapshot();
+        self.marks = snap
+            .map(|s| icon::marks(s, &self.images, &self.marks))
+            .unwrap_or_default();
     }
 
     /// Texte du champ de renommage ouvert.
@@ -229,6 +303,7 @@ impl SidebarView {
             Some(Row::OutOfProject) => cx.emit(SidebarEvent::Activate(String::new())),
             Some(Row::Workspace { id, .. }) => cx.emit(SidebarEvent::Activate(id.clone())),
             Some(Row::HiddenProject { id }) => cx.emit(SidebarEvent::ShowProject(id.clone())),
+            Some(Row::HiddenWorktree { id, .. }) => external::show_space(&self.model, id, cx),
             Some(row) if nav::folded(row).is_some() => self.toggle(&key, cx),
             _ => {}
         }
@@ -243,19 +318,21 @@ impl SidebarView {
         let Some(key) = self.selected.as_deref() else {
             return;
         };
+        let card = self.card_folded(&plan, key, cx);
         let side = if right {
-            nav::right(&plan, key)
+            nav::right(&plan, key, card)
         } else {
-            nav::left(&plan, key)
+            nav::left(&plan, key, card)
         };
         match side {
-            Side::Collapse(k) | Side::Expand(k) => self.toggle(&k, cx),
+            Side::Collapse(k) | Side::Expand(k) => self.toggle(&toggle_key(&k), cx),
             Side::Select(k) => self.select(Some(k), &plan, cx),
             Side::Nothing => {}
         }
     }
 
-    /// Espace : replie ou déplie l'en-tête sélectionné ; rien sur une autre ligne.
+    /// Espace : replie ou déplie l'en-tête sélectionné, ou les enfants de la carte sélectionnée ;
+    /// rien sur une autre ligne.
     fn toggle_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.mine(window, cx) {
             return;
@@ -264,36 +341,171 @@ impl SidebarView {
         let Some(key) = self.selected.clone() else {
             return;
         };
-        if nav::index(&plan, &key).is_some_and(|i| nav::folded(&plan.rows[i]).is_some()) {
-            self.toggle(&key, cx);
+        let header = nav::index(&plan, &key).is_some_and(|i| nav::folded(&plan.rows[i]).is_some());
+        if header || self.card_folded(&plan, &key, cx).is_some() {
+            self.toggle(&toggle_key(&key), cx);
         }
     }
 
-    /// Replie ou déplie l'en-tête `key` ; part des replis lus (ceux d'Orca compris).
+    /// Carte `key` repliable : `lineage::folded`.
+    fn card_folded(&self, plan: &Plan, key: &str, cx: &App) -> Option<bool> {
+        let m = self.model.read(cx);
+        let i = nav::index(plan, key)?;
+        lineage::folded(plan, i, m.snapshot()?, &m.state().collapsed)
+    }
+
+    /// Replie ou déplie l'en-tête `key` ; part des replis lus (ceux d'Orca compris). Une ligne
+    /// « N worktrees masqués », fermée par défaut, s'ouvre dans `expanded`.
     fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| {
-            let mut collapsed = m.state().collapsed;
-            if !collapsed.remove(key) {
-                collapsed.insert(key.to_owned());
+            let state = m.state();
+            let (field, mut set) = if key.starts_with("external:") {
+                ("expanded", state.expanded)
+            } else {
+                ("collapsed", state.collapsed)
+            };
+            if !set.remove(key) {
+                set.insert(key.to_owned());
             }
-            m.update_doc(cx, |d| d.set("collapsed", Some(collapsed)));
+            m.update_doc(cx, |d| d.set(field, Some(set)));
         });
     }
 
-    /// Ouvre le menu de la ligne `key` (carte, en-tête de projet ou ligne en attente ; rien sur une
-    /// autre), ancré sous elle, focus sur sa première entrée.
+    /// Effet de `dragged` lâché sur la ligne `row` de `plan` dans `zone` (`drag::resolve`).
+    fn resolve(
+        &self,
+        plan: &Plan,
+        dragged: &Dragged,
+        (row, zone): (usize, Zone),
+        cx: &App,
+    ) -> Option<DropEffect> {
+        let m = self.model.read(cx);
+        let snap = m.snapshot()?;
+        drag::resolve(plan, snap, &m.state(), dragged, row, zone, drag::now())
+    }
+
+    /// Alt-↑/↓ : la ligne sélectionnée monte ou descend d'un rang parmi ses frères.
+    fn shift(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mine(window, cx) {
+            return;
+        }
+        let plan = self.plan(cx);
+        let m = self.model.read(cx);
+        let effect = self
+            .selected
+            .as_deref()
+            .and_then(|k| nav::index(&plan, k))
+            .zip(m.snapshot())
+            .and_then(|(i, snap)| drag::step(&plan, snap, &m.state(), i, delta, drag::now()));
+        if let Some(effect) = effect {
+            cx.emit(SidebarEvent::Drop(effect));
+        }
+    }
+
+    /// Ligne sous `pos` (bornes de la liste, défilement compris) et sa zone.
+    fn under(&self, pos: Point<Pixels>, rows: usize) -> Option<(usize, Zone)> {
+        let offset = self.scroll.offset();
+        (0..rows).find_map(|i| {
+            let mut b = self.scroll.bounds_for_item(i)?;
+            b.origin += offset;
+            let y = (pos.y - b.top()).as_f32();
+            b.contains(&pos)
+                .then(|| (i, drag::zone(y, b.size.height.as_f32())))
+        })
+    }
+
+    /// La ligne `i` est peinte en entier dans la partie visible de la liste.
+    fn shown(&self, i: usize) -> bool {
+        let list = self.scroll.bounds();
+        self.scroll.bounds_for_item(i).is_some_and(|mut b| {
+            b.origin += self.scroll.offset();
+            b.top() >= list.top() && b.bottom() <= list.bottom()
+        })
+    }
+
+    /// Glisser au-dessus de la liste : défilement près des bords, indice posé sur la ligne visée
+    /// si le dépôt y ferait quelque chose.
+    fn drag_move(&mut self, e: &DragMoveEvent<Dragged>, cx: &mut Context<Self>) {
+        let (pos, list) = (e.event.position, e.bounds);
+        let mut hint = None;
+        if list.contains(&pos) {
+            // Visée d'après les lignes peintes, avant de faire défiler.
+            let (dragged, plan) = (e.drag(cx).clone(), self.plan(cx));
+            // Épingler ou changer de statut n'a pas de place : le contour, jamais une ligne.
+            hint = self
+                .under(pos, plan.rows.len())
+                .and_then(|at| Some((at, self.resolve(&plan, &dragged, at, cx)?)))
+                .map(|((i, z), e)| {
+                    let place = !matches!(e, DropEffect::Pin(_) | DropEffect::Status { .. });
+                    (plan.rows[i].key(), if place { z } else { Zone::Nest })
+                });
+            let dy = drag::autoscroll((pos.y - list.top()).as_f32(), list.size.height.as_f32());
+            let (o, max) = (self.scroll.offset(), self.scroll.max_offset());
+            let y = (o.y - px(dy)).clamp(-max.y, px(0.));
+            if y != o.y {
+                self.scroll.set_offset(point(o.x, y));
+                cx.notify();
+            }
+        }
+        if hint != self.drop_hint {
+            self.drop_hint = hint;
+            cx.notify();
+        }
+    }
+
+    /// Dépôt : l'effet de la ligne visée, cherchée par sa clé dans le plan du moment ; partie entre
+    /// le dernier mouvement et le lâcher, rien.
+    fn drop(&mut self, dragged: &Dragged, cx: &mut Context<Self>) {
+        let plan = self.plan(cx);
+        if let Some((key, z)) = self.drop_hint.take()
+            && let Some(i) = nav::index(&plan, &key)
+            && let Some(effect) = self.resolve(&plan, dragged, (i, z), cx)
+        {
+            cx.emit(SidebarEvent::Drop(effect));
+        }
+        cx.notify();
+    }
+
+    /// Ouvre le menu de la ligne `key` (carte, en-tête de projet ou de groupe, ligne en attente,
+    /// worktree masqué ; rien sur une autre), ancré sous elle, focus sur sa première entrée.
     fn open_menu(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
+        let as_menu = |items: Vec<org::Item>| items.into_iter().map(MenuItem::Org);
         let items = match (key.strip_prefix("ws:"), m.snapshot()) {
             (Some(id), Some(snap)) => match snap.workspaces.iter().find(|w| w.id == id) {
                 Some(ws) => {
                     let mut items = menu::workspace_items(ws, snap);
+                    items.extend(as_menu(org::workspace_items(ws, snap, m.active())));
                     items.extend(pending::menu_items(&key, Some(snap)));
                     items
                 }
                 None => return,
             },
-            _ if key.starts_with("project:") => menu::project_items(),
+            (_, Some(snap)) if key.starts_with("ext:") => {
+                let id = key.strip_prefix("ext:").unwrap_or_default();
+                if !snap.workspaces.iter().any(|w| w.id == id) {
+                    return;
+                }
+                vec![MenuItem::ShowWorktree, MenuItem::KeepHidden]
+            }
+            (_, Some(snap)) if key.starts_with("group:") => {
+                let id = key.strip_prefix("group:").unwrap_or_default();
+                match snap.groups.iter().find(|g| g.id == id) {
+                    Some(g) => as_menu(org::group_items(g, snap)).collect(),
+                    None => return,
+                }
+            }
+            (_, snap) if key.starts_with("project:") => {
+                let mut items = menu::project_items();
+                let project = snap.and_then(|s| {
+                    let id = key.strip_prefix("project:")?;
+                    Some((s.projects.iter().find(|p| p.id == id)?, s))
+                });
+                if let Some((p, snap)) = project {
+                    items.extend(as_menu(org::project_items(p, snap)));
+                }
+                items
+            }
             (_, snap) => pending::menu_items(&key, snap),
         };
         if items.is_empty() {
@@ -301,12 +513,21 @@ impl SidebarView {
         }
         self.editing = None;
         self.options = None;
+        self.filters = None;
         let plan = self.plan(cx);
         self.select(Some(key.clone()), &plan, cx);
         let focus: Vec<FocusHandle> = items.iter().map(|_| cx.focus_handle()).collect();
         window.focus(&focus[0], cx);
         self.menu = Some(Menu { key, items, focus });
         cx.notify();
+    }
+
+    /// Clic droit sur la ligne `key` : son menu, qui garde le focus. Sans `prevent_default`, la
+    /// liste (focalisable, parente de la ligne) le reprendrait sur le même clic, et Échap ou ↑/↓
+    /// n'atteindraient pas le menu.
+    fn menu_on_right_click(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        window.prevent_default();
+        self.open_menu(key, window, cx);
     }
 
     /// Ferme le menu ; la liste reprend le focus s'il était dans le menu (Échap, entrée choisie),
@@ -335,6 +556,12 @@ impl SidebarView {
         if let MenuItem::Pending(button) = item {
             let action = pending::menu_action(&key, button, self.model.read(cx).snapshot());
             return cx.emit(SidebarEvent::Pending(action));
+        }
+        if let Some(id) = key.strip_prefix("ext:") {
+            return match item {
+                MenuItem::ShowWorktree => external::show_space(&self.model, id, cx),
+                _ => external::keep_space(&self.model, id, cx),
+            };
         }
         window.dispatch_action(item.command(), cx);
     }
@@ -383,6 +610,7 @@ impl SidebarView {
         }
         self.menu = None;
         self.options = None;
+        self.filters = None;
         self.select(Some(key), &plan, cx);
         if self.editing.as_ref().is_some_and(|e| e.id == ws.id) {
             return true;
@@ -440,6 +668,7 @@ impl SidebarView {
     fn open_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.editing = None;
+        self.filters = None;
         let focus: Vec<FocusHandle> = options::all().map(|_| cx.focus_handle()).collect();
         window.focus(&focus[0], cx);
         self.options = Some(OptionsMenu { focus });
@@ -566,6 +795,240 @@ impl SidebarView {
         )
     }
 
+    /// Ouvre le popover de filtres, focus sur sa première entrée (bouton de la barre, commande
+    /// « Filtrer la barre… »).
+    pub(crate) fn open_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.editing = None;
+        self.options = None;
+        self.filters = Some(FiltersMenu {
+            focus: HashMap::new(),
+        });
+        if let Some((_, first)) = self.filter_entries(cx).into_iter().next() {
+            window.focus(&first, cx);
+        }
+        cx.notify();
+    }
+
+    /// Ferme le popover ; le bouton reprend le focus s'il était dedans (Échap), pas après un clic
+    /// ailleurs.
+    fn close_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.filters.take()
+            && menu.focus.values().any(|f| f.is_focused(window))
+        {
+            window.focus(&self.filter_button, cx);
+        }
+        cx.notify();
+    }
+
+    /// Entrées du popover ouvert et leur focus, créé pour un projet apparu depuis l'ouverture.
+    fn filter_entries(&mut self, cx: &mut Context<Self>) -> Vec<(filters::Entry, FocusHandle)> {
+        let entries = filters::entries(self.model.read(cx).snapshot());
+        let Some(menu) = self.filters.as_mut() else {
+            return Vec::new();
+        };
+        entries
+            .into_iter()
+            .map(|e| {
+                let focus = menu
+                    .focus
+                    .entry(e.id())
+                    .or_insert_with(|| cx.focus_handle());
+                let focus = focus.clone();
+                (e, focus)
+            })
+            .collect()
+    }
+
+    /// Popover ouvert : la poignée d'une case partie (projet masqué, retiré) est oubliée ; si elle
+    /// avait le focus, la première entrée le prend (le clavier reste au popover).
+    fn prune_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Popover fermé (le cas courant, à chaque notification du modèle) : rien à trier.
+        if self.filters.is_none() {
+            return;
+        }
+        let ids: std::collections::HashSet<String> =
+            filters::entries(self.model.read(cx).snapshot())
+                .iter()
+                .map(filters::Entry::id)
+                .collect();
+        let Some(menu) = self.filters.as_mut() else {
+            return;
+        };
+        let lost = menu
+            .focus
+            .iter()
+            .any(|(id, f)| !ids.contains(id) && f.is_focused(window));
+        menu.focus.retain(|id, _| ids.contains(id));
+        if lost && let Some((_, first)) = self.filter_entries(cx).into_iter().next() {
+            window.focus(&first, cx);
+        }
+    }
+
+    /// Case cliquée : `filters` réécrit (sauf case grisée) ; le popover reste ouvert.
+    fn pick_filter(&mut self, entry: &filters::Entry, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| {
+            let f = m.state().filters;
+            if !entry.disabled(&f) {
+                m.update_doc(cx, |d| d.set("filters", entry.apply(&f)));
+            }
+        });
+    }
+
+    /// Clavier du popover : comme celui des options, la case grisée sautée.
+    fn filters_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let f = self.model.read(cx).state().filters;
+        let shown: Vec<FocusHandle> = self
+            .filter_entries(cx)
+            .into_iter()
+            .filter(|(e, _)| !e.disabled(&f))
+            .map(|(_, focus)| focus)
+            .collect();
+        let len = shown.len();
+        let at = shown.iter().position(|f| f.is_focused(window));
+        let shift = e.keystroke.modifiers.shift;
+        let to = match e.keystroke.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                return self.close_filters(window, cx);
+            }
+            _ if len == 0 => return,
+            "down" | "tab" if !shift => at.map_or(0, |i| (i + 1) % len),
+            "up" | "tab" => at.map_or(len - 1, |i| (i + len - 1) % len),
+            "home" | "pageup" => 0,
+            "end" | "pagedown" => len - 1,
+            _ => return,
+        };
+        cx.stop_propagation();
+        window.focus(&shown[to], cx);
+        cx.notify();
+    }
+
+    /// Le popover de filtres ouvert, sous son bouton (même forme que celui des options) : les
+    /// projets visibles, puis veille, branche par défaut, HEAD détachée, « Effacer les filtres ».
+    fn filters_el(
+        &mut self,
+        state: &SidebarState,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        self.filters.as_ref()?;
+        let entries = self.filter_entries(cx);
+        let f = &state.filters;
+        let theme = cx.theme();
+        let (muted, border) = (theme.muted_foreground, theme.border);
+        let mut body = v_flex()
+            .id("sidebar-filter-popover")
+            .role(Role::Menu)
+            .aria_label("Filtres")
+            .debug_selector(|| "sidebar-filter-popover".into())
+            // Contexte du menu (C14) : ses touches de liste y sont liées à `NoAction`.
+            .key_context("SidebarMenu")
+            .occlude()
+            .on_key_down(
+                cx.listener(|v, e: &KeyDownEvent, window, cx| v.filters_key(e, window, cx)),
+            )
+            .on_mouse_down_out(cx.listener(|v, _, window, cx| v.close_filters(window, cx)))
+            .popover_style(cx)
+            .p_1()
+            .gap_0p5()
+            .min_w(px(220.))
+            .child(
+                div()
+                    .px_2()
+                    .pt_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child("Projets"),
+            );
+        for (entry, focus) in entries {
+            use filters::Entry;
+            if matches!(entry, Entry::HideSleeping | Entry::Clear) {
+                body = body.child(div().my_0p5().h(px(1.)).bg(border));
+            }
+            let checked = entry.checked(f);
+            let selector = format!("sidebar-filter-{}", entry.id());
+            let label = SharedString::from(entry.label().to_owned());
+            let tick = div().w(px(10.)).child(if checked { "✓" } else { "" });
+            let clear = entry == Entry::Clear;
+            let indent = entry == Entry::ExceptDefault;
+            body = body.child(
+                Button::new(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
+                    .accessibility_label(label.clone())
+                    .when(!clear, |b| b.toggled(checked))
+                    .disabled(entry.disabled(f))
+                    .ghost()
+                    .xsmall()
+                    .w_full()
+                    .justify_start()
+                    .track_focus(&focus)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .when(indent, |r| r.pl_4())
+                            .when(!clear, |r| r.child(tick))
+                            .child(label),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| v.pick_filter(&entry, cx))),
+            );
+        }
+        let place = anchored()
+            .snap_to_window_with_margin(px(8.))
+            .anchor(Anchor::TopRight);
+        Some(
+            div()
+                .absolute()
+                .top_full()
+                .right_0()
+                .child(deferred(place.child(body))),
+        )
+    }
+
+    /// Bouton de filtre de l'en-tête : « Filtres », ou « Filtres (N) » et la pastille du nombre de
+    /// filtres actifs ; son popover dessous.
+    fn filter_button_el(
+        &mut self,
+        state: &SidebarState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let popover = self.filters_el(state, cx);
+        let count = match self.model.read(cx).snapshot() {
+            Some(snap) => filters::active_count(&filters::effective(&state.filters, snap)),
+            None => filters::active_count(&state.filters),
+        };
+        let name: SharedString = match count {
+            0 => "Filtres".into(),
+            n => format!("Filtres ({n})").into(),
+        };
+        let theme = cx.theme();
+        let badge = (count > 0).then(|| {
+            div()
+                .debug_selector(|| "sidebar-filter-count".into())
+                .px_1()
+                .rounded_full()
+                // Neutre : l'ambre (`primary`) est réservé au focus, au non-lu, au setup et au glisser.
+                .bg(theme.secondary)
+                .text_color(theme.secondary_foreground)
+                .text_xs()
+                .child(count.to_string())
+        });
+        div()
+            .relative()
+            .child(
+                Button::new("sidebar-filter")
+                    .debug_selector(|| "sidebar-filter".into())
+                    .ghost()
+                    .xsmall()
+                    .tooltip(name.clone())
+                    .accessibility_label(name)
+                    .track_focus(&self.filter_button)
+                    .child(h_flex().gap_0p5().child("▽").children(badge))
+                    .on_click(cx.listener(|v, _, window, cx| v.open_filters(window, cx))),
+            )
+            .children(popover)
+    }
+
     /// Le menu ouvert, sous sa ligne (même forme que celui du terminal).
     fn menu_el(&self, plan: &Plan, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let menu = self.menu.as_ref()?;
@@ -631,6 +1094,7 @@ impl SidebarView {
         let ring = p.ring == Some(key.as_str());
         let active = p.active == key;
         let selected = self.selected.as_deref() == Some(key.as_str());
+        let hint = p.hint.as_ref().filter(|(k, _)| *k == key).map(|(_, z)| *z);
         div()
             .id(SharedString::from(key.clone()))
             .role(Role::TreeItem)
@@ -650,12 +1114,25 @@ impl SidebarView {
             .gap_1p5()
             .text_sm()
             .border_1()
-            .border_color(if ring { theme.ring } else { theme.transparent })
+            .border_color(if ring || hint == Some(Zone::Nest) {
+                theme.ring
+            } else {
+                theme.transparent
+            })
             .when(active, |row| row.bg(theme.sidebar_accent))
             .when(p.offline, |row| row.opacity(0.5))
+            // Ligne d'insertion de 2 px au-dessus ou au-dessous.
+            .when_some(hint.filter(|z| *z != Zone::Nest), |row, z| {
+                let line = div().absolute().left_0().right_0().h(px(2.)).bg(theme.ring);
+                row.relative().child(match z {
+                    Zone::Before => line.top_0(),
+                    _ => line.bottom_0(),
+                })
+            })
     }
 
-    fn row(&self, row: &Row, p: &Paint, cx: &Context<Self>) -> Option<AnyElement> {
+    fn row(&self, plan: &Plan, i: usize, p: &Paint, cx: &Context<Self>) -> Option<AnyElement> {
+        let row = &plan.rows[i];
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let main_terminals = self.model.read(cx).main_terminals();
@@ -690,7 +1167,7 @@ impl SidebarView {
                     HeaderKind::Project => key
                         .strip_prefix("project:")
                         .and_then(|id| p.snap.projects.iter().find(|pr| pr.id == id))
-                        .map(|pr| mark_el(pr, p.light)),
+                        .map(|pr| mark_el(pr, p)),
                     HeaderKind::Status => key
                         .strip_prefix("status:")
                         .and_then(|id| p.state.statuses.iter().find(|s| s.id == id))
@@ -704,7 +1181,13 @@ impl SidebarView {
                     HeaderKind::Pinned | HeaderKind::All => None,
                 };
                 let (target, menu_key) = (key.clone(), key.clone());
+                let ghost = label.clone();
                 self.base(key.clone(), read, HEADER_HEIGHT, *depth, p, cx)
+                    .when_some(Dragged::of(row), |h, dragged| {
+                        h.on_drag(dragged, move |_, _, _, cx| {
+                            cx.new(|_| Ghost(ghost.clone().into()))
+                        })
+                    })
                     .aria_expanded(!collapsed)
                     .cursor_pointer()
                     .child(chevron(*collapsed, theme))
@@ -712,18 +1195,23 @@ impl SidebarView {
                     .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                     .child(div().text_xs().text_color(muted).child(count.to_string()))
                     .on_click(cx.listener(move |v, _, _, cx| v.toggle(&target, cx)))
-                    .when(*kind == HeaderKind::Project, |h| {
-                        h.on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |v, _, window, cx| {
-                                v.open_menu(menu_key.clone(), window, cx)
-                            }),
-                        )
-                    })
+                    .when(
+                        matches!(kind, HeaderKind::Project | HeaderKind::Group),
+                        |h| {
+                            h.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |v, _, window, cx| {
+                                    v.menu_on_right_click(menu_key.clone(), window, cx)
+                                }),
+                            )
+                        },
+                    )
             }
             Row::Workspace { id, depth } => {
                 let ws = p.snap.workspaces.iter().find(|w| w.id == *id)?;
-                return Some(self.card(ws, *depth, p, cx));
+                let level = lineage::level(plan, i);
+                let folded = lineage::folded(plan, i, p.snap, &p.state.collapsed);
+                return Some(self.card(ws, (*depth, level), folded, p, cx));
             }
             Row::Pending { depth, .. } => {
                 let base = self.base(row.key(), read, CARD_HEIGHT, *depth, p, cx);
@@ -747,7 +1235,7 @@ impl SidebarView {
                 let (selector, show) = (format!("sidebar-show-{id}"), id.clone());
                 self.base(row.key(), read, HEADER_HEIGHT, 1, p, cx)
                     .text_color(muted)
-                    .child(mark_el(project, p.light))
+                    .child(mark_el(project, p))
                     .child(
                         div()
                             .flex_1()
@@ -769,12 +1257,94 @@ impl SidebarView {
                             })),
                     )
             }
+            Row::HiddenWorktrees { .. } | Row::HiddenWorktree { .. } => {
+                self.external_row(row, read, p, cx)?
+            }
         };
         Some(el.into_any_element())
     }
 
-    /// Carte v2 (deux lignes) ou compacte (une ligne, détails en infobulle).
-    fn card(&self, ws: &v1::Workspace, depth: usize, p: &Paint, cx: &Context<Self>) -> AnyElement {
+    /// Ligne « N worktrees masqués » (clic : ouvre ou ferme) ou worktree masqué, avec « Afficher »
+    /// et « Garder masqué ».
+    fn external_row(
+        &self,
+        row: &Row,
+        read: String,
+        p: &Paint,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let el = match row {
+            Row::HiddenWorktrees { open, depth, .. } => {
+                let key = row.key();
+                self.base(key.clone(), read.clone(), HEADER_HEIGHT, *depth, p, cx)
+                    .aria_expanded(*open)
+                    .cursor_pointer()
+                    .text_color(muted)
+                    .child(chevron(!open, theme))
+                    .child(div().flex_1().min_w_0().truncate().child(read))
+                    .on_click(cx.listener(move |v, _, _, cx| v.toggle(&key, cx)))
+            }
+            Row::HiddenWorktree { id, depth } => {
+                let ws = p.snap.workspaces.iter().find(|w| w.id == *id)?;
+                let name = external::name(ws);
+                let button = |kind: &str, text: &'static str, read: String| {
+                    let selector = format!("sidebar-{kind}-{id}");
+                    Button::new(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector)
+                        .label(text)
+                        .accessibility_label(read)
+                        .ghost()
+                        .xsmall()
+                        // Au clavier : Entrée (« Afficher ») ou Maj-F10 sur la ligne.
+                        .tab_stop(false)
+                };
+                let (show, keep, menu_key) = (id.clone(), id.clone(), row.key());
+                let show = button(
+                    "showext",
+                    "Afficher",
+                    format!("Afficher le worktree {name}"),
+                )
+                .on_click(
+                    cx.listener(move |v, _, _, cx| external::show_space(&v.model, &show, cx)),
+                );
+                let keep = button(
+                    "keephidden",
+                    "Garder masqué",
+                    format!("Garder masqué le worktree {name}"),
+                )
+                .on_click(
+                    cx.listener(move |v, _, _, cx| external::keep_space(&v.model, &keep, cx)),
+                );
+                self.base(row.key(), read, HEADER_HEIGHT, *depth, p, cx)
+                    .text_color(muted)
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(show)
+                    .child(keep)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |v, _, window, cx| {
+                            v.menu_on_right_click(menu_key.clone(), window, cx)
+                        }),
+                    )
+            }
+            _ => return None,
+        };
+        Some(el)
+    }
+
+    /// Carte v2 (deux lignes) ou compacte (une ligne, détails en infobulle) ; `(depth, level)` :
+    /// profondeur dans le plan, dont `level` niveaux de lignée (18 px chacun) ; `folded` :
+    /// `lineage::folded`.
+    fn card(
+        &self,
+        ws: &v1::Workspace,
+        (depth, level): (usize, usize),
+        folded: Option<bool>,
+        p: &Paint,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let dot = card::dot(ws);
@@ -831,15 +1401,43 @@ impl SidebarView {
             match deletion {
                 Some(op) => line.child(pending::state_line(
                     &op.op_id,
+                    &op.kind,
                     &op.phase,
                     op.error.as_ref(),
                     cx,
                 )),
                 None => line
-                    .truncate()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
                     .text_xs()
                     .text_color(muted)
-                    .child(line2(ws, p.snap, p.state)),
+                    .child(div().min_w_0().truncate().child(line2(ws, p.state)))
+                    .children(chip(ws, p.snap, p.state).map(|text| {
+                        let (sel, fold) = (format!("card-chip-ws:{}", ws.id), fold_key(&ws.id));
+                        let action = if folded == Some(true) {
+                            "déplier"
+                        } else {
+                            "replier"
+                        };
+                        div()
+                            .id(SharedString::from(sel.clone()))
+                            .debug_selector(move || sel)
+                            .role(Role::Button)
+                            .aria_label(format!("{text}, {action}"))
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .child(text)
+                            // La carte ne s'active pas.
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                cx.stop_propagation();
+                                v.toggle(&fold, cx);
+                            }))
+                    })),
             }
         });
         let compact_tip: Option<SharedString> = compact
@@ -857,6 +1455,11 @@ impl SidebarView {
         let height = if compact { COMPACT_HEIGHT } else { CARD_HEIGHT };
         let read = card_label(ws, p.snap);
         self.base(format!("ws:{}", ws.id), read, height, depth, p, cx)
+            // Lignée : 18 px par niveau au lieu du pas des en-têtes.
+            .pl(px(
+                card::indent(depth.saturating_sub(level)) + lineage::INDENT * level as f32
+            ))
+            .when_some(folded, |c, folded| c.aria_expanded(!folded))
             .cursor_pointer()
             .when(ws.gone_at.is_some(), |c| c.opacity(0.5))
             .child(
@@ -875,15 +1478,19 @@ impl SidebarView {
             .when_some(compact_tip, |c, tip| {
                 c.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
-            // En édition, un clic dans le champ ne doit pas activer l'espace.
+            // En édition, un clic dans le champ ne doit pas activer l'espace, ni la carte glisser.
             .when(!is_editing, |c| {
+                let (dragged, ghost) = (Dragged::Workspace(ws.id.clone()), label(ws));
                 c.on_click(
                     cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Activate(id.clone()))),
                 )
+                .on_drag(dragged, move |_, _, _, cx| {
+                    cx.new(|_| Ghost(ghost.clone().into()))
+                })
             })
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |v, _, window, cx| v.open_menu(key.clone(), window, cx)),
+                cx.listener(move |v, _, window, cx| v.menu_on_right_click(key.clone(), window, cx)),
             )
             .into_any_element()
     }
@@ -951,11 +1558,15 @@ impl Render for SidebarView {
                     ring,
                     light,
                     offline: status == ProjectsStatus::Offline,
+                    marks: &self.marks,
+                    // Indice d'un glisser lâché hors de la liste : plus rien à montrer.
+                    hint: (self.drop_hint.clone())
+                        .filter(|_| cx.has_active_drag())
+                        .map(|h| drag::painted(&plan, h, |i| self.shown(i))),
                 };
-                plan.rows
-                    .iter()
-                    .map(|row| {
-                        self.row(row, &p, cx)
+                (0..plan.rows.len())
+                    .map(|i| {
+                        self.row(&plan, i, &p, cx)
                             .unwrap_or_else(|| div().into_any_element())
                     })
                     .collect()
@@ -976,6 +1587,7 @@ impl Render for SidebarView {
             focused && window.is_window_active() && window.last_input_was_keyboard();
         let menu = self.menu_el(&plan, cx);
         let options = self.options_el(&state, cx);
+        let filter = self.filter_button_el(&state, cx);
         let invite = super::setup_invite::card(self.model.read(cx), cx);
         let theme = cx.theme();
         // Largeur : celle du panneau de la coquille, que sa poignée règle.
@@ -999,9 +1611,11 @@ impl Render for SidebarView {
                                         menu.menu("Ajouter un projet…", Box::new(AddProject))
                                             .menu("Créer un dépôt…", Box::new(CreateRepository))
                                             .menu("Cloner un dépôt…", Box::new(CloneRepository))
+                                            .menu("Ajouter un dossier…", Box::new(AddFolder))
                                     }),
                             ),
                         )
+                        .child(filter)
                         .child(
                             div()
                                 .relative()
@@ -1092,6 +1706,12 @@ impl Render for SidebarView {
                                     cx.emit(SidebarEvent::Delete(id.to_owned()))
                                 }
                             }))
+                            .on_action(cx.listener(|v, _: &MoveUp, w, cx| v.shift(-1, w, cx)))
+                            .on_action(cx.listener(|v, _: &MoveDown, w, cx| v.shift(1, w, cx)))
+                            .on_drag_move(cx.listener(|v, e: &DragMoveEvent<Dragged>, _, cx| {
+                                v.drag_move(e, cx)
+                            }))
+                            .on_drop(cx.listener(|v, d: &Dragged, _, cx| v.drop(d, cx)))
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
@@ -1142,43 +1762,59 @@ fn dot_el(dot: Dot, theme: &Theme) -> impl IntoElement {
         .child(dot.glyph())
 }
 
-/// Marque du projet : son emoji, ou ses lettres sur sa couleur.
-fn mark_el(project: &v1::Project, light: bool) -> AnyElement {
-    match card::mark(project) {
-        Mark::Emoji(emoji) => div()
-            .w(px(16.))
-            .flex_shrink_0()
-            .text_sm()
-            .child(emoji)
-            .into_any_element(),
-        Mark::Letters(letters) => {
-            let fill = if light {
-                card::badge_color_light(&project.badge_color)
-            } else {
-                card::badge_color(&project.badge_color)
-            };
-            div()
+/// Marque du projet : son emoji, son icône dans sa couleur, son image, ou ses lettres sur sa
+/// couleur.
+fn mark_el(project: &v1::Project, p: &Paint) -> AnyElement {
+    let fill = hex(if p.light {
+        card::badge_color_light(&project.badge_color)
+    } else {
+        card::badge_color(&project.badge_color)
+    });
+    let letters = match p.marks.get(&project.id) {
+        Some(Mark::Emoji(emoji)) => {
+            return div()
+                .w(px(16.))
+                .flex_shrink_0()
+                // Texte long tapé dans « Emoji » : coupé à la marque.
+                .overflow_hidden()
+                .text_sm()
+                .child(emoji.clone())
+                .into_any_element();
+        }
+        Some(Mark::Icon(icon)) => {
+            return svg()
+                .path(icon.path())
+                .size(px(16.))
+                .flex_shrink_0()
+                .text_color(fill)
+                .into_any_element();
+        }
+        Some(Mark::Image(image)) => {
+            let id = project.id.clone();
+            return img(image.clone())
+                .debug_selector(move || format!("sidebar-mark-image-{id}"))
                 .size(px(16.))
                 .flex_shrink_0()
                 .rounded_sm()
-                .bg(hex(fill))
-                .text_color(hex(card::badge_letters(light)))
-                .text_size(px(9.))
-                .font_weight(FontWeight::BOLD)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(letters)
-                .into_any_element()
+                .into_any_element();
         }
-    }
-}
-
-/// Couleur d'une constante `#rrggbb` du code.
-fn hex(s: &str) -> Hsla {
-    parse_hex(s).map_or(gpui::black(), |[r, g, b]| {
-        gpui::rgb(u32::from_be_bytes([0, r, g, b])).into()
-    })
+        Some(Mark::Letters(letters)) => letters.clone(),
+        // Image en attente, sans marque d'avant : la pastille seule.
+        None => String::new(),
+    };
+    div()
+        .size(px(16.))
+        .flex_shrink_0()
+        .rounded_sm()
+        .bg(fill)
+        .text_color(hex(card::badge_letters(p.light)))
+        .text_size(px(9.))
+        .font_weight(FontWeight::BOLD)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(letters)
+        .into_any_element()
 }
 
 /// Branche, « HEAD détachée », ou chemin d'un espace dossier (dossier personnel abrégé en `~`).
@@ -1261,6 +1897,13 @@ fn row_label(row: &Row, snap: &v1::ProjectSnapshot, main_terminals: usize) -> St
             .map(|p| format!("{}, masqué", p.name))
             .unwrap_or_default(),
         Row::Pending { .. } => pending::read(row),
+        Row::HiddenWorktrees { count: n, .. } => count(*n, "worktree masqué", "worktrees masqués"),
+        Row::HiddenWorktree { id, .. } => snap
+            .workspaces
+            .iter()
+            .find(|w| w.id == *id)
+            .map(|ws| format!("{}, worktree masqué", external::name(ws)))
+            .unwrap_or_default(),
     }
 }
 
@@ -1314,29 +1957,34 @@ fn card_label(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> String {
     .join(", ")
 }
 
-/// Ligne 2 d'une carte v2 : lieu, note, statut, enfants (chacun masquable).
-fn line2(ws: &v1::Workspace, snap: &v1::ProjectSnapshot, state: &SidebarState) -> String {
+/// Ligne 2 d'une carte v2 : lieu, note, statut (chacun masquable) ; les enfants : `chip`.
+fn line2(ws: &v1::Workspace, state: &SidebarState) -> String {
     if ws.gone_at.is_some() {
         return "Dossier introuvable".into();
     }
     let show = &state.card;
-    let children = snap
-        .workspaces
-        .iter()
-        // Lien valide seulement si l'instance du parent correspond (Orca : lignée résolue).
-        .filter(|c| c.parent_id == ws.id && c.parent_instance_id == ws.instance_id)
-        .count();
     [
         show.branch.then(|| place(ws)),
         (show.note && !ws.comment.trim().is_empty()).then(|| "✎".into()),
         show.status.then(|| status_label(ws, state)).flatten(),
-        (show.children && children > 0).then(|| format!("{children} ↳")),
     ]
     .into_iter()
     .flatten()
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join(" · ")
+}
+
+/// Clé repliée pour la ligne `key` : les enfants d'une carte, sinon la ligne elle-même.
+fn toggle_key(key: &str) -> String {
+    key.strip_prefix("ws:")
+        .map_or_else(|| key.to_owned(), fold_key)
+}
+
+/// Puce de la ligne 2 : « 1 enfant », « N enfants » (`lineage::children`), masquable.
+fn chip(ws: &v1::Workspace, snap: &v1::ProjectSnapshot, state: &SidebarState) -> Option<String> {
+    let n = lineage::children(ws, snap);
+    (state.card.children && n > 0).then(|| count(n, "enfant", "enfants"))
 }
 
 #[cfg(test)]
@@ -1350,7 +1998,7 @@ mod tests {
     use super::*;
     use crate::sidebar::empty::empty_text;
     use crate::sidebar::options;
-    use crate::sidebar::plan::{Empty, fixture};
+    use crate::sidebar::plan::{Empty, fixture, link};
     use crate::sidebar::state::{CardStyle, Filters, GroupBy, ProjectOrder, SidebarDoc};
 
     /// Setup en cours ou en échec (◐, ✕) : lu aussi, juste après l'état des terminaux.
@@ -1380,6 +2028,8 @@ mod tests {
         cx: &'a mut VisualTestContext,
         /// `Activate` reçus.
         activated: Rc<RefCell<Vec<String>>>,
+        /// `Drop` reçus.
+        dropped: Rc<RefCell<Vec<DropEffect>>>,
     }
 
     impl S<'_> {
@@ -1451,6 +2101,24 @@ mod tests {
         fn collapsed(&mut self) -> std::collections::BTreeSet<String> {
             self.model.read_with(self.cx, |m, _| m.state().collapsed)
         }
+
+        /// Glisser à la souris du centre de la ligne `from` jusqu'à `to`, bouton gauche tenu : un
+        /// premier mouvement passe le seuil (le glisser part), le second vise, puis on lâche.
+        fn drag(&mut self, from: &str, to: Point<Pixels>) {
+            let start = self
+                .bounds(from)
+                .unwrap_or_else(|| panic!("{from} absent"))
+                .center();
+            let none = Modifiers::none();
+            self.cx.simulate_mouse_down(start, MouseButton::Left, none);
+            let past = start + point(px(0.), px(4.));
+            self.cx.simulate_mouse_move(past, MouseButton::Left, none);
+            self.frame();
+            self.cx.simulate_mouse_move(to, MouseButton::Left, none);
+            self.frame();
+            self.cx.simulate_mouse_up(to, MouseButton::Left, none);
+            self.frame();
+        }
     }
 
     /// Barre seule dans une fenêtre, sans démon ; instantané de la tâche 2.
@@ -1465,12 +2133,13 @@ mod tests {
         let m = model.clone();
         let (view, cx) = cx.add_window_view(|window, cx| SidebarView::new(m, window, cx));
         let activated = Rc::new(RefCell::new(Vec::new()));
-        let seen = activated.clone();
+        let dropped = Rc::new(RefCell::new(Vec::new()));
+        let (seen, drops) = (activated.clone(), dropped.clone());
         cx.update(|_, cx| {
-            cx.subscribe(&view, move |_, e: &SidebarEvent, _| {
-                if let SidebarEvent::Activate(id) = e {
-                    seen.borrow_mut().push(id.clone());
-                }
+            cx.subscribe(&view, move |_, e: &SidebarEvent, _| match e {
+                SidebarEvent::Activate(id) => seen.borrow_mut().push(id.clone()),
+                SidebarEvent::Drop(effect) => drops.borrow_mut().push(effect.clone()),
+                _ => {}
             })
             .detach()
         });
@@ -1479,10 +2148,247 @@ mod tests {
             model,
             cx,
             activated,
+            dropped,
         };
         s.model.update(s.cx, |m, cx| m.set_snapshot(fixture(), cx));
         s.frame();
         s
+    }
+
+    /// Carte `w10` lâchée 3 px sous le haut de `w2` : `w10` passe avant `w2` (rang au-dessus du
+    /// sien), sans activer d'espace.
+    #[gpui::test]
+    fn drag_card_between_cards_emits_ranks(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        s.frame();
+        let w2 = s.bounds("ws:w2").unwrap();
+        s.drag("ws:w10", point(w2.center().x, w2.top() + px(3.)));
+        let dropped = s.dropped.borrow().clone();
+        let [DropEffect::Ranks { ranks, switch }] = &dropped[..] else {
+            panic!("un dépôt attendu : {dropped:?}");
+        };
+        assert_eq!(*switch, None, "tri déjà manuel");
+        assert_eq!(ranks.len(), 1, "{ranks:?}");
+        assert_eq!(
+            (ranks[0].kind.as_str(), ranks[0].id.as_str()),
+            ("workspace", "w10")
+        );
+        assert!(ranks[0].value > 1000., "au-dessus de w2 (1000)");
+        assert!(s.activated.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn drag_card_onto_pinned_header_emits_pin(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        s.frame();
+        let pinned = s.bounds("pinned").unwrap().center();
+        s.drag("ws:w2", pinned);
+        assert_eq!(*s.dropped.borrow(), [DropEffect::Pin("w2".into())]);
+    }
+
+    /// Review Important 1 : l'instantané change entre le dernier mouvement et le lâcher. Une ligne
+    /// insérée au-dessus décale les index : le dépôt va quand même sur la carte visée ; la carte
+    /// visée partie : aucun dépôt.
+    #[gpui::test]
+    fn drop_after_refresh_follows_the_aimed_key(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        s.frame();
+        let none = Modifiers::none();
+        let aim_then = |s: &mut S, change: &dyn Fn(&mut v1::ProjectSnapshot)| {
+            let start = s.bounds("ws:w10").unwrap().center();
+            s.cx.simulate_mouse_down(start, MouseButton::Left, none);
+            s.cx.simulate_mouse_move(start + point(px(0.), px(4.)), MouseButton::Left, none);
+            s.frame();
+            let w2 = s.bounds("ws:w2").unwrap();
+            let aim = point(w2.center().x, w2.top() + px(3.));
+            s.cx.simulate_mouse_move(aim, MouseButton::Left, none);
+            s.frame();
+            let mut snap = fixture();
+            change(&mut snap);
+            s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
+            s.cx.simulate_mouse_up(aim, MouseButton::Left, none);
+            s.frame();
+        };
+        // Un espace épinglé de plus : une ligne de plus au-dessus de w2.
+        aim_then(&mut s, &|snap| {
+            let mut extra = snap
+                .workspaces
+                .iter()
+                .find(|w| w.id == "feat-a")
+                .unwrap()
+                .clone();
+            extra.id = "new".into();
+            extra.pinned = true;
+            snap.workspaces.push(extra);
+        });
+        let dropped = s.dropped.borrow().clone();
+        let [DropEffect::Ranks { ranks, .. }] = &dropped[..] else {
+            panic!("un dépôt attendu : {dropped:?}");
+        };
+        assert_eq!(ranks[0].id, "w10");
+        assert!(ranks[0].value > 1000., "au-dessus de w2 : {ranks:?}");
+        s.dropped.borrow_mut().clear();
+        s.model.update(s.cx, |m, cx| m.set_snapshot(fixture(), cx));
+        s.frame();
+        // w2 partie avant le lâcher : rien.
+        aim_then(&mut s, &|snap| snap.workspaces.retain(|w| w.id != "w2"));
+        assert!(s.dropped.borrow().is_empty(), "{:?}", s.dropped.borrow());
+    }
+
+    /// Final I1 : une carte au bord bas de « Épinglés » ou d'un en-tête de statut : le contour, pas
+    /// de ligne d'insertion (ni l'épinglage ni le statut n'ont de place) ; le dépôt épingle ou pose
+    /// le statut.
+    #[gpui::test]
+    fn drag_on_pinned_or_status_header_edge_shows_outline(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        // Assez haute pour que les en-têtes visés soient loin de la bande de défilement du bas.
+        s.cx.simulate_resize(gpui::size(px(320.), px(1400.)));
+        s.frame();
+        let aim = |s: &mut S, header: &str| {
+            let start = s.bounds("ws:w10").unwrap().center();
+            let b = s.bounds(header).unwrap();
+            let aim = point(b.center().x, b.bottom() - px(1.));
+            let none = Modifiers::none();
+            s.cx.simulate_mouse_down(start, MouseButton::Left, none);
+            s.cx.simulate_mouse_move(start + point(px(0.), px(4.)), MouseButton::Left, none);
+            s.frame();
+            s.cx.simulate_mouse_move(aim, MouseButton::Left, none);
+            s.frame();
+            let hint = s.view.read_with(s.cx, |v, _| v.drop_hint.clone());
+            s.cx.simulate_mouse_up(aim, MouseButton::Left, none);
+            s.frame();
+            hint
+        };
+        assert_eq!(aim(&mut s, "pinned"), Some(("pinned".into(), Zone::Nest)));
+        assert_eq!(*s.dropped.borrow(), [DropEffect::Pin("w10".into())]);
+        s.dropped.borrow_mut().clear();
+        s.model.update(s.cx, |m, cx| {
+            m.update_doc(cx, |d| d.set("groupBy", Some("status")))
+        });
+        s.frame();
+        let header = "status:in-review";
+        assert_eq!(aim(&mut s, header), Some((header.into(), Zone::Nest)));
+        let status = DropEffect::Status {
+            workspace_id: "w10".into(),
+            status: "in-review".into(),
+        };
+        assert_eq!(*s.dropped.borrow(), [status]);
+    }
+
+    /// Lâchée sur elle-même : ni dépôt, ni activation, ni indice resté peint.
+    #[gpui::test]
+    fn drag_onto_self_emits_nothing(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        s.frame();
+        let w2 = s.bounds("ws:w2").unwrap();
+        s.drag("ws:w2", point(w2.center().x, w2.top() + px(2.)));
+        assert!(s.dropped.borrow().is_empty());
+        assert!(s.activated.borrow().is_empty());
+        assert_eq!(s.view.read_with(s.cx, |v, _| v.drop_hint.clone()), None);
+    }
+
+    /// Fenêtre plus courte que la liste (C20) : un glisser au bas de la liste la fait défiler.
+    #[gpui::test]
+    fn drag_near_bottom_scrolls(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_resize(gpui::size(px(320.), px(400.)));
+        s.frame();
+        let list = s.cx.debug_bounds("sidebar-list").unwrap();
+        let offset = |s: &mut S| s.view.read_with(s.cx, |v, _| v.scroll.offset().y);
+        assert_eq!(offset(&mut s), px(0.));
+        // Une carte peinte dans la partie visible (C20).
+        let start = s.bounds("ws:feat-a").unwrap().center();
+        assert!(start.y < list.bottom());
+        let none = Modifiers::none();
+        s.cx.simulate_mouse_down(start, MouseButton::Left, none);
+        s.cx.simulate_mouse_move(start + point(px(0.), px(4.)), MouseButton::Left, none);
+        s.frame();
+        let bottom = point(list.center().x, list.bottom() - px(2.));
+        s.cx.simulate_mouse_move(bottom, MouseButton::Left, none);
+        s.frame();
+        assert!(offset(&mut s) < px(0.), "défilé vers le bas");
+        for _ in 0..3 {
+            s.cx.simulate_mouse_move(bottom, MouseButton::Left, none);
+            s.frame();
+        }
+        // Défilée, la ligne visée est celle peinte sous la souris.
+        let target = s.bounds("ws:gitlab-mr").unwrap();
+        let aim = point(target.center().x, target.top() + px(3.));
+        s.cx.simulate_mouse_move(aim, MouseButton::Left, none);
+        s.frame();
+        assert!(offset(&mut s) < px(-30.));
+        assert_eq!(
+            s.view.read_with(s.cx, |v, _| v.drop_hint.clone()),
+            Some(("ws:gitlab-mr".into(), Zone::Before))
+        );
+        s.cx.simulate_mouse_up(aim, MouseButton::Left, none);
+        s.frame();
+    }
+
+    /// Alt-↓ sur `w2` sélectionnée : un dépôt de rangs (elle passe sous `w10`).
+    #[gpui::test]
+    fn alt_down_emits_ranks(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.focus_list();
+        s.view
+            .update(s.cx, |v, _| v.selected = Some("ws:w2".into()));
+        s.keys("alt-down");
+        let dropped = s.dropped.borrow().clone();
+        let [DropEffect::Ranks { ranks, .. }] = &dropped[..] else {
+            panic!("un dépôt attendu : {dropped:?}");
+        };
+        let ids: Vec<&str> = ranks.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["w10", "w2", "gone", "orca", "Zeta"]);
+        // Premier de ses frères : Alt-↑ ne fait rien ; sur `w10`, il la remonte.
+        s.keys("alt-up");
+        assert_eq!(s.dropped.borrow().len(), 1, "au bord");
+        s.view
+            .update(s.cx, |v, _| v.selected = Some("ws:w10".into()));
+        s.keys("alt-up");
+        assert_eq!(s.dropped.borrow().len(), 2, "Alt-↑");
+    }
+
+    /// Review Focus 5 (C14) : Alt-↑/↓ dans le champ de renommage et dans le menu ne font rien ;
+    /// le champ garde son texte et sa sélection (tout), le menu reste ouvert.
+    #[gpui::test]
+    fn alt_arrows_inert_in_rename_and_menu(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.focus_list();
+        let ws = fixture()
+            .workspaces
+            .into_iter()
+            .find(|w| w.id == "w2")
+            .unwrap();
+        s.view.update_in(s.cx, |v, window, cx| {
+            assert!(v.start_rename(&ws, window, cx))
+        });
+        s.frame();
+        s.keys("alt-up alt-down");
+        assert!(s.dropped.borrow().is_empty());
+        let text = |s: &mut S| s.view.read_with(s.cx, |v, cx| v.editing_text(cx));
+        assert_eq!(
+            text(&mut s).as_deref(),
+            Some("w2"),
+            "champ ouvert, texte gardé"
+        );
+        s.cx.simulate_input("z");
+        s.frame();
+        assert_eq!(
+            text(&mut s).as_deref(),
+            Some("z"),
+            "tout encore sélectionné"
+        );
+        s.keys("escape");
+        assert_eq!(s.selected().as_deref(), Some("ws:w2"));
+        s.keys("shift-f10");
+        assert!(s.cx.debug_bounds("sidebar-menu").is_some());
+        s.keys("alt-down alt-up");
+        assert!(s.dropped.borrow().is_empty());
+        assert!(s.cx.debug_bounds("sidebar-menu").is_some(), "menu ouvert");
     }
 
     /// Lecteur d'écran : arbre « Projets », cartes et en-têtes nommés, niveaux, état replié, ligne
@@ -1585,15 +2491,16 @@ mod tests {
         let snap = fixture();
         let state = SidebarDoc::default().resolve();
         let ws = |id: &str| snap.workspaces.iter().find(|w| w.id == id).unwrap();
-        assert_eq!(line2(ws("gone"), &snap, &state), "Dossier introuvable");
-        assert_eq!(line2(ws("w2"), &snap, &state), "w2 · En revue");
-        assert_eq!(line2(ws("w10"), &snap, &state), "HEAD détachée");
+        assert_eq!(line2(ws("gone"), &state), "Dossier introuvable");
+        assert_eq!(line2(ws("w2"), &state), "w2 · En revue");
+        assert_eq!(line2(ws("w10"), &state), "HEAD détachée");
         assert_eq!(compact_tip(ws("gone"), &state), "Dossier introuvable\ngone");
         assert_eq!(compact_tip(ws("w2"), &state), "w2\nEn revue");
     }
 
-    /// `N ↳` : enfants dont le lien vise l'instance courante du parent ; un lien périmé (parent
-    /// recréé, autre `instance_id`) ne compte pas.
+    /// Puce « N enfants » : enfants dont le lien vise l'instance courante du parent ; un lien
+    /// périmé (parent recréé, autre `instance_id`) ou deux instances vides ne comptent pas. La
+    /// ligne 2 n'en dit plus rien.
     #[test]
     fn children_need_matching_instance() {
         let mut snap = fixture();
@@ -1609,11 +2516,125 @@ mod tests {
                     w.parent_id = "api".into();
                     w.parent_instance_id = "i-old".into();
                 }
+                // Deux instances vides.
+                "w10" => w.parent_id = "Zeta".into(),
                 _ => {}
             }
         }
-        let api = snap.workspaces.iter().find(|w| w.id == "api").unwrap();
-        assert_eq!(line2(api, &snap, &state), "api · 1 ↳");
+        let ws = |id: &str| snap.workspaces.iter().find(|w| w.id == id).unwrap();
+        assert_eq!(line2(ws("api"), &state), "api");
+        assert_eq!(chip(ws("api"), &snap, &state).as_deref(), Some("1 enfant"));
+        assert_eq!(chip(ws("Zeta"), &snap, &state), None);
+        link(
+            &mut snap,
+            &[("api-y", "api"), ("w10", "w2"), ("Zeta", "w2")],
+        );
+        let ws = |id: &str| snap.workspaces.iter().find(|w| w.id == id).unwrap();
+        assert_eq!(chip(ws("w2"), &snap, &state).as_deref(), Some("2 enfants"));
+        let mut hidden = state.clone();
+        hidden.card.children = false;
+        assert_eq!(chip(ws("w2"), &snap, &hidden), None, "masquée par l'option");
+    }
+
+    /// Instantané lié : `w10` enfant de `w2`, `Zeta` enfant de `w10`.
+    fn lineage_setup(cx: &mut TestAppContext) -> S<'_> {
+        let mut s = setup(cx);
+        let mut snap = fixture();
+        link(&mut snap, &[("w10", "w2"), ("Zeta", "w10")]);
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
+        s.frame();
+        s
+    }
+
+    fn select_key(s: &mut S, key: &str) {
+        s.focus_list();
+        let key = key.to_owned();
+        s.view.update(s.cx, |v, _| v.selected = Some(key));
+        s.frame();
+    }
+
+    /// Retrait de la carte : 18 px par niveau de lignée (Orca, `SIDEBAR_TREE_INDENT`). Les lignes
+    /// prennent toute la largeur (`pl`) : l'écart se lit sur leur contenu.
+    #[gpui::test]
+    fn child_indent_is_18px_per_level(cx: &mut TestAppContext) {
+        let mut s = lineage_setup(cx);
+        let x = |s: &mut S, id: &str| {
+            s.cx.debug_bounds(format!("card-line2-ws:{id}").leak())
+                .unwrap_or_else(|| panic!("{id} absent"))
+                .origin
+                .x
+        };
+        assert_eq!(x(&mut s, "Zeta") - x(&mut s, "w2"), px(36.));
+        assert_eq!(x(&mut s, "w10") - x(&mut s, "w2"), px(18.));
+        assert_eq!(x(&mut s, "gone"), x(&mut s, "w2"));
+    }
+
+    #[gpui::test]
+    fn chip_counts_children(cx: &mut TestAppContext) {
+        let mut s = lineage_setup(cx);
+        let (snap, state) = s
+            .model
+            .read_with(s.cx, |m, _| (m.snapshot().cloned().unwrap(), m.state()));
+        let ws = |id: &str| snap.workspaces.iter().find(|w| w.id == id).unwrap();
+        assert_eq!(chip(ws("w2"), &snap, &state).as_deref(), Some("1 enfant"));
+        assert!(s.cx.debug_bounds("card-chip-ws:w2").is_some());
+        assert!(s.cx.debug_bounds("card-chip-ws:Zeta").is_none());
+        s.update_doc(|d| d.set("cardStyle", Some(CardStyle::Compact)));
+        assert!(
+            s.cx.debug_bounds("card-chip-ws:w2").is_none(),
+            "compacte : pas de puce"
+        );
+    }
+
+    /// Clic sur la puce : `children:w2` replié dans `ui.sidebar`, descendants ôtés, sans activer
+    /// l'espace ; second clic : dépliés.
+    #[gpui::test]
+    fn chip_click_collapses_children(cx: &mut TestAppContext) {
+        let mut s = lineage_setup(cx);
+        let click = |s: &mut S| {
+            let b = s.cx.debug_bounds("card-chip-ws:w2").expect("puce");
+            s.cx.simulate_click(b.center(), Modifiers::none());
+            s.frame();
+        };
+        click(&mut s);
+        assert!(s.collapsed().contains("children:w2"));
+        assert!(s.bounds("ws:w10").is_none() && s.bounds("ws:Zeta").is_none());
+        assert!(s.activated.borrow().is_empty(), "la carte ne s'active pas");
+        click(&mut s);
+        assert!(s.collapsed().is_empty());
+        assert!(s.bounds("ws:Zeta").is_some());
+    }
+
+    #[gpui::test]
+    fn left_on_child_selects_parent(cx: &mut TestAppContext) {
+        let mut s = lineage_setup(cx);
+        select_key(&mut s, "ws:Zeta");
+        s.keys("left");
+        assert_eq!(s.selected().as_deref(), Some("ws:w10"));
+    }
+
+    /// C15 : ← replie une carte aux enfants posés, puis va au parent ; → déplie, puis va au
+    /// premier enfant ; Espace bascule.
+    #[gpui::test]
+    fn left_folds_then_goes_to_parent(cx: &mut TestAppContext) {
+        let mut s = lineage_setup(cx);
+        select_key(&mut s, "ws:w10");
+        s.keys("left");
+        assert!(s.collapsed().contains("children:w10"), "← replie");
+        assert!(s.bounds("ws:Zeta").is_none());
+        assert_eq!(s.selected().as_deref(), Some("ws:w10"));
+        s.keys("left");
+        assert_eq!(s.selected().as_deref(), Some("ws:w2"), "← parent");
+        s.keys("down right");
+        assert!(s.collapsed().is_empty(), "→ déplie");
+        s.keys("right");
+        assert_eq!(s.selected().as_deref(), Some("ws:Zeta"), "→ premier enfant");
+        s.keys("left space");
+        assert_eq!(s.selected().as_deref(), Some("ws:w10"));
+        assert!(s.collapsed().contains("children:w10"), "Espace replie");
+        s.keys("space");
+        assert!(s.collapsed().is_empty(), "Espace déplie");
+        assert!(s.activated.borrow().is_empty());
     }
 
     #[gpui::test]
@@ -1799,19 +2820,20 @@ mod tests {
         assert_eq!(*sent.borrow(), ["add", "orca"]);
     }
 
-    /// ⊕ : un menu qui ajoute, crée ou clone.
+    /// ⊕ : un menu qui ajoute, crée, clone ou parcourt un dossier.
     #[gpui::test]
     fn add_button_opens_menu(cx: &mut TestAppContext) {
         let mut s = setup(cx);
         let sent = Rc::new(RefCell::new(Vec::new()));
         let seen = sent.clone();
         s.cx.update(|_, cx| {
-            let (add, create) = (seen.clone(), seen.clone());
+            let (add, create, clone) = (seen.clone(), seen.clone(), seen.clone());
             cx.on_action(move |_: &AddProject, _| add.borrow_mut().push("add"));
             cx.on_action(move |_: &CreateRepository, _| create.borrow_mut().push("create"));
-            cx.on_action(move |_: &CloneRepository, _| seen.borrow_mut().push("clone"));
+            cx.on_action(move |_: &CloneRepository, _| clone.borrow_mut().push("clone"));
+            cx.on_action(move |_: &AddFolder, _| seen.borrow_mut().push("folder"));
         });
-        for (n, name) in ["add", "create", "clone"].into_iter().enumerate() {
+        for (n, name) in ["add", "create", "clone", "folder"].into_iter().enumerate() {
             let b = s.cx.debug_bounds("sidebar-add").unwrap();
             s.cx.simulate_click(b.center(), Modifiers::none());
             s.frame();
@@ -1871,6 +2893,41 @@ mod tests {
     fn list_focused(s: &mut S) -> bool {
         let view = s.view.clone();
         s.cx.update(|window, cx| view.read(cx).focus_handle().is_focused(window))
+    }
+
+    /// « 1 worktree masqué » fermé ; Entrée l'ouvre (`expanded`), → va au worktree, Maj-F10 y
+    /// ouvre « Afficher » et « Garder masqué », ← revient à la ligne, ← la ferme.
+    #[gpui::test]
+    fn external_line_keyboard(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_accessibility_activation();
+        s.frame();
+        let line = "external:p-orca";
+        assert!(s.bounds(line).is_some());
+        assert_eq!(s.aria(line)["expanded"], false);
+        assert!(s.a11y().to_string().contains("1 worktree masqué"));
+        assert!(s.bounds("ext:ext-hidden").is_none(), "fermée par défaut");
+        select_key(&mut s, line);
+        s.keys("enter");
+        let expanded = |s: &mut S| s.model.read_with(s.cx, |m, _| m.state().expanded);
+        assert!(expanded(&mut s).contains(line));
+        assert!(s.bounds("ext:ext-hidden").is_some());
+        s.keys("right");
+        assert_eq!(s.selected().as_deref(), Some("ext:ext-hidden"));
+        s.keys("shift-f10");
+        let labels = s.view.read_with(s.cx, |v, _| {
+            v.menu
+                .as_ref()
+                .map(|m| m.items.iter().map(|i| i.label()).collect::<Vec<_>>())
+        });
+        assert_eq!(labels.unwrap(), ["Afficher", "Garder masqué"]);
+        s.keys("escape");
+        s.keys("left");
+        assert_eq!(s.selected().as_deref(), Some(line), "← parent");
+        s.keys("left");
+        assert!(expanded(&mut s).is_empty(), "← ferme");
+        assert!(s.collapsed().is_empty(), "jamais dans `collapsed`");
+        assert!(s.activated.borrow().is_empty());
     }
 
     /// Maj-F10 (ou la touche menu) sur la ligne sélectionnée : le menu s'ouvre sous elle, focus
@@ -1991,6 +3048,49 @@ mod tests {
         s.frame();
     }
 
+    /// Projet à icône `data:` PNG : son image est peinte dans son en-tête, à la taille de la marque.
+    #[gpui::test]
+    fn image_mark_painted(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        assert!(s.cx.debug_bounds("sidebar-mark-image-p-orca").is_none());
+        let mut snap = fixture();
+        let orca = snap.projects.iter_mut().find(|p| p.id == "p-orca").unwrap();
+        orca.icon_json = icon::image_icon(&icon::tests::PNG).unwrap();
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
+        s.frame();
+        let row = s.bounds("project:p-orca").expect("en-tête peint");
+        let mark =
+            s.cx.debug_bounds("sidebar-mark-image-p-orca")
+                .expect("image peinte");
+        assert!(row.contains(&mark.center()), "{mark:?} hors de {row:?}");
+        assert_eq!(mark.size, gpui::size(px(16.), px(16.)));
+        // Normalisée une fois : une autre notification du modèle reprend la même image.
+        let image = |s: &mut S| {
+            s.view.read_with(s.cx, |v, _| {
+                assert!(v.normalizing.is_empty());
+                assert_eq!(v.images.len(), 1);
+                v.images.values().next().cloned().flatten().expect("image")
+            })
+        };
+        let first = image(&mut s);
+        let again = s
+            .model
+            .read_with(s.cx, |m, _| m.snapshot().cloned().unwrap());
+        s.model.update(s.cx, |m, cx| m.set_snapshot(again, cx));
+        s.frame();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &image(&mut s)),
+            "cache par (id, icon_json)"
+        );
+        assert!(s.cx.debug_bounds("sidebar-mark-image-p-orca").is_some());
+        // Icône retirée : l'image est oubliée.
+        let mut plain = fixture();
+        plain.projects.retain(|p| p.id != "p-orca");
+        s.model.update(s.cx, |m, cx| m.set_snapshot(plain, cx));
+        s.frame();
+        assert!(s.view.read_with(s.cx, |v, _| v.images.is_empty()));
+    }
+
     /// Clic droit sur un en-tête de projet ou une carte : le menu de la ligne, sélectionnée.
     #[gpui::test]
     fn right_click_opens_menu(cx: &mut TestAppContext) {
@@ -2000,15 +3100,96 @@ mod tests {
                 .read_with(s.cx, |v, _| v.menu.as_ref().map(|m| m.items.clone()))
         };
         right_click(&mut s, "project:p-orca");
-        assert_eq!(items(&mut s), Some(menu::project_items()));
+        let mut project = menu::project_items();
+        project.extend([
+            MenuItem::Org(org::Item::MoveToGroup),
+            MenuItem::Org(org::Item::NewGroupFromProject),
+            MenuItem::Org(org::Item::RemoveFromGroup),
+            MenuItem::Org(org::Item::ToggleExternal { shown: false }),
+            MenuItem::Org(org::Item::Icon),
+        ]);
+        assert_eq!(items(&mut s), Some(project));
         assert_eq!(s.selected().as_deref(), Some("project:p-orca"));
         s.keys("escape");
         right_click(&mut s, "ws:gone");
         assert!(items(&mut s).unwrap().contains(&MenuItem::Forget));
         assert_eq!(s.selected().as_deref(), Some("ws:gone"));
-        s.keys("escape");
+    }
+
+    /// Clic droit (carte, en-tête de projet, de groupe) : le menu prend le focus, Échap et ↑/↓ y
+    /// vont ; fermé par Échap ou par une entrée, le focus revient à la liste, sur la ligne.
+    #[gpui::test]
+    fn right_click_menu_takes_and_returns_focus(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.update(|window, _| window.activate_window());
+        for key in ["ws:feat-a", "project:p-orca", "group:g-work"] {
+            right_click(&mut s, key);
+            assert_eq!(menu_at(&mut s), Some(0), "{key} : menu focalisé");
+            s.keys("down");
+            assert_eq!(menu_at(&mut s), Some(1), "{key} : ↓ au menu");
+            s.keys("escape");
+            assert!(s.cx.debug_bounds("sidebar-menu").is_none(), "{key} : fermé");
+            assert!(list_focused(&mut s), "{key} : focus rendu");
+            assert_eq!(s.selected().as_deref(), Some(key));
+        }
+        let sent = Rc::new(RefCell::new(0));
+        let seen = sent.clone();
+        s.cx.update(|_, cx| {
+            cx.on_action(move |_: &crate::commands::TogglePinWorkspace, _| *seen.borrow_mut() += 1);
+        });
+        right_click(&mut s, "ws:feat-a");
+        s.keys("down enter");
+        assert_eq!(*sent.borrow(), 1, "entrée lancée");
+        assert!(s.cx.debug_bounds("sidebar-menu").is_none());
+        assert!(list_focused(&mut s), "focus rendu après l'entrée");
+        assert_eq!(s.selected().as_deref(), Some("ws:feat-a"));
+    }
+
+    /// Clic droit sur un en-tête de groupe peint : le menu du groupe, entrées dans l'ordre ;
+    /// Maj-F10 sur la ligne sélectionnée aussi.
+    #[gpui::test]
+    fn right_click_group_header_opens_group_menu(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.focus_list();
+        assert!(s.bounds("group:g-work").is_some(), "en-tête peint");
         right_click(&mut s, "group:g-work");
-        assert_eq!(items(&mut s), None, "pas de menu de groupe");
+        let labels = |s: &mut S| {
+            s.view.read_with(s.cx, |v, _| {
+                v.menu
+                    .as_ref()
+                    .map(|m| m.items.iter().map(|i| i.label()).collect::<Vec<_>>())
+            })
+        };
+        let expected = vec![
+            "Nouveau groupe…",
+            "Renommer le groupe…",
+            "Déplacer vers le groupe…",
+            "Supprimer le groupe…",
+        ];
+        assert_eq!(labels(&mut s), Some(expected.clone()));
+        assert_eq!(s.selected().as_deref(), Some("group:g-work"));
+        // Le clic droit laisse le focus à la liste (J3b) : Maj-F10 rouvre le menu, focalisé.
+        s.keys("shift-f10");
+        assert_eq!(labels(&mut s), Some(expected));
+        assert_eq!(menu_at(&mut s), Some(0));
+        s.keys("escape");
+        assert_eq!(labels(&mut s), None);
+    }
+
+    /// Replier un groupe n'écrit que `collapsed` de `ui.sidebar` (vert dès l'écriture, C4).
+    #[gpui::test]
+    fn toggle_collapse_on_group_writes_ui_sidebar_only(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.focus_list();
+        s.view
+            .update(s.cx, |v, _| v.selected = Some("group:g-work".into()));
+        s.keys("space");
+        assert!(
+            s.collapsed().contains("group:g-work"),
+            "{:?}",
+            s.collapsed()
+        );
+        // `GroupRow.collapsed` intact : vérifié au vrai démon (`create_nest_and_remove_group`).
     }
 
     fn option(s: &mut S, id: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
@@ -2100,7 +3281,7 @@ mod tests {
             s.model.read_with(s.cx, |m, _| {
                 let snap = m.snapshot().unwrap();
                 let ws = snap.workspaces.iter().find(|w| w.id == "w2").unwrap();
-                line2(ws, snap, &m.state())
+                line2(ws, &m.state())
             })
         };
         assert_eq!(line(&mut s), "w2 · En revue");
@@ -2165,6 +3346,192 @@ mod tests {
         assert_eq!(s.selected().as_deref(), Some("out"), "liste immobile");
         assert!(s.activated.borrow().is_empty());
         assert!(s.collapsed().is_empty());
+    }
+
+    fn open_filters(s: &mut S) {
+        let b =
+            s.cx.debug_bounds("sidebar-filter")
+                .expect("bouton de filtre");
+        s.cx.simulate_click(b.center(), Modifiers::none());
+        s.frame();
+        assert!(s.cx.debug_bounds("sidebar-filter-popover").is_some());
+    }
+
+    fn filter(s: &mut S, id: &str) {
+        let b = s.cx.debug_bounds(format!("sidebar-filter-{id}").leak());
+        let b = b.unwrap_or_else(|| panic!("{id} absente"));
+        s.cx.simulate_click(b.center(), Modifiers::none());
+        s.frame();
+    }
+
+    fn filters_of(s: &mut S) -> Filters {
+        s.model.read_with(s.cx, |m, _| m.state().filters)
+    }
+
+    /// Entrée focalisée du popover de filtres.
+    fn filter_at(s: &mut S) -> Option<String> {
+        let view = s.view.clone();
+        s.cx.update(|window, cx| {
+            let menu = view.read(cx).filters.as_ref()?;
+            let (id, _) = menu.focus.iter().find(|(_, f)| f.is_focused(window))?;
+            Some(id.clone())
+        })
+    }
+
+    /// Projets (un) et HEAD détachée : « Filtres (2) » et sa pastille ; sans filtre, « Filtres ».
+    #[gpui::test]
+    fn filter_button_shows_count(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.cx.simulate_accessibility_activation();
+        s.frame();
+        assert_eq!(s.aria("sidebar-filter")["label"], "Filtres");
+        assert!(s.cx.debug_bounds("sidebar-filter-count").is_none());
+        s.update_doc(|d| {
+            let f = serde_json::json!({"projects": ["p-api", "p-orca"], "hideDetached": true});
+            d.set("filters", Some(f))
+        });
+        assert_eq!(s.aria("sidebar-filter")["label"], "Filtres (2)");
+        assert!(s.cx.debug_bounds("sidebar-filter-count").is_some());
+    }
+
+    /// Case `p-api` : `filters.projects == ["p-api"]`, le popover reste ouvert ; une case par projet
+    /// visible (`p-old` masqué n'en a pas).
+    #[gpui::test]
+    fn project_checkbox_writes_doc(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        open_filters(&mut s);
+        assert!(s.cx.debug_bounds("sidebar-filter-project-p-orca").is_some());
+        assert!(s.cx.debug_bounds("sidebar-filter-project-p-old").is_none());
+        filter(&mut s, "project-p-api");
+        assert_eq!(filters_of(&mut s).projects, vec!["p-api".to_owned()]);
+        assert!(s.cx.debug_bounds("sidebar-filter-popover").is_some());
+        assert!(s.bounds("ws:api").is_some());
+        assert!(s.bounds("ws:lab").is_none(), "projet filtré");
+    }
+
+    /// « Sauf la branche par défaut » grisée tant que la veille n'est pas masquée : un clic n'y
+    /// change rien ; après « Masquer les espaces en veille », il la décoche.
+    #[gpui::test]
+    fn except_default_disabled_without_sleeping(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        open_filters(&mut s);
+        filter(&mut s, "except-default");
+        assert!(filters_of(&mut s).except_default_branch);
+        assert!(
+            !s.model
+                .read_with(s.cx, |m, _| m.doc().raw.contains_key("filters"))
+        );
+        filter(&mut s, "hide-sleeping");
+        assert!(filters_of(&mut s).hide_sleeping);
+        assert!(s.bounds("ws:lab").is_some(), "branche par défaut gardée");
+        assert!(s.bounds("ws:Zeta").is_none(), "en veille");
+        filter(&mut s, "except-default");
+        assert!(!filters_of(&mut s).except_default_branch);
+        assert!(s.bounds("ws:lab").is_none(), "branche par défaut en veille");
+    }
+
+    /// « Effacer les filtres » : la clé retirée, tous à leur défaut, compte à zéro.
+    #[gpui::test]
+    fn clear_filters_resets_all(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        open_filters(&mut s);
+        for id in ["project-p-api", "hide-sleeping", "except-default"] {
+            filter(&mut s, id);
+        }
+        filter(&mut s, "hide-default");
+        filter(&mut s, "hide-detached");
+        assert_eq!(filters::active_count(&filters_of(&mut s)), 4);
+        filter(&mut s, "clear");
+        assert_eq!(filters_of(&mut s), Filters::default());
+        assert!(
+            !s.model
+                .read_with(s.cx, |m, _| m.doc().raw.contains_key("filters"))
+        );
+        assert!(s.cx.debug_bounds("sidebar-filter-count").is_none());
+    }
+
+    /// Vert dès l'écriture (C4, règle de J3b) : sous « Masquer les HEAD détachées », l'espace
+    /// affiché (`w10`, détaché) reste peint, l'autre HEAD détachée (`Zeta`) part.
+    #[gpui::test]
+    fn active_space_survives_new_filters(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let mut snap = fixture();
+        let zeta = snap.workspaces.iter_mut().find(|w| w.id == "Zeta").unwrap();
+        zeta.detached = true;
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
+        s.model.update(s.cx, |m, cx| m.set_active("w10", cx));
+        s.frame();
+        assert!(s.bounds("ws:Zeta").is_some());
+        open_filters(&mut s);
+        filter(&mut s, "hide-detached");
+        assert!(filters_of(&mut s).hide_detached);
+        assert!(s.bounds("ws:w10").is_some(), "espace affiché gardé");
+        assert!(s.bounds("ws:Zeta").is_none(), "autre HEAD détachée masquée");
+    }
+
+    /// Au clavier : Entrée sur le bouton ouvre, focus sur la première case ; ↓/↑ sautent la case
+    /// grisée ; Espace coche une fois ; Échap ferme et rend le focus au bouton.
+    #[gpui::test]
+    fn filters_keyboard(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let view = s.view.clone();
+        s.cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&view.read(cx).filter_button.clone(), cx)
+        });
+        s.frame();
+        press(&mut s, "enter");
+        assert_eq!(filter_at(&mut s).as_deref(), Some("project-p-api"));
+        s.keys("end");
+        assert_eq!(filter_at(&mut s).as_deref(), Some("clear"));
+        s.keys("up up up");
+        assert_eq!(
+            filter_at(&mut s).as_deref(),
+            Some("hide-sleeping"),
+            "grisée sautée"
+        );
+        press(&mut s, "space");
+        assert!(filters_of(&mut s).hide_sleeping, "Espace coche une fois");
+        s.keys("down");
+        assert_eq!(filter_at(&mut s).as_deref(), Some("except-default"));
+        s.keys("escape");
+        assert!(s.cx.debug_bounds("sidebar-filter-popover").is_none());
+        s.cx.update(|window, cx| {
+            assert!(
+                view.read(cx).filter_button.is_focused(window),
+                "focus rendu"
+            );
+        });
+    }
+
+    /// La case focalisée disparaît (projet retiré) popover ouvert : la première entrée reprend le
+    /// focus, le clavier y marche encore ; la poignée de la case partie est oubliée.
+    #[gpui::test]
+    fn filter_focus_survives_vanished_project(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        let view = s.view.clone();
+        s.cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&view.read(cx).filter_button.clone(), cx)
+        });
+        s.frame();
+        press(&mut s, "enter");
+        assert_eq!(filter_at(&mut s).as_deref(), Some("project-p-api"));
+        let mut snap = fixture();
+        snap.projects.retain(|p| p.id != "p-api");
+        s.model.update(s.cx, |m, cx| m.set_snapshot(snap, cx));
+        s.frame();
+        let first = filter_at(&mut s).expect("focus perdu");
+        assert_ne!(first, "project-p-api");
+        assert!(s.view.read_with(s.cx, |v, _| {
+            !v.filters
+                .as_ref()
+                .unwrap()
+                .focus
+                .contains_key("project-p-api")
+        }));
+        s.keys("down");
+        assert_ne!(filter_at(&mut s), Some(first), "le clavier suit");
     }
 
     /// Projet masqué : ses espaces partent, même l'espace affiché.
@@ -2471,21 +3838,82 @@ mod tests {
         s.frame();
         assert!(s.cx.debug_bounds("pending-error-tip").is_some());
     }
+
+    /// Statuts de `settings.json` relus à l'ouverture du sélecteur : fichier réécrit après le
+    /// montage, le sélecteur montre les nouveaux libellés.
+    #[gpui::test]
+    fn picker_rereads_settings(cx: &mut TestAppContext) {
+        use gpui::EmptyView;
+        use gpui_kit::component::Root;
+
+        use crate::sidebar::statuses;
+
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| nyris_ui::init(cx, ThemeChoice::System, &dir.path().join("themes")));
+        let path = dir.path().join("settings.json");
+        let write = |label: &str| {
+            let statuses = serde_json::json!([{"id": "x", "label": label, "color": "#112233"}]);
+            let json = serde_json::json!({"workspaces": {"statuses": statuses}});
+            std::fs::write(&path, json.to_string()).unwrap();
+        };
+        write("Avant");
+        let model = cx.new(|_| ProjectsModel::new());
+        cx.update(|cx| {
+            cx.set_global(crate::settings::SettingsPath(path.clone()));
+            statuses::load(&model, cx);
+        });
+        let labels = |cx: &mut TestAppContext| -> Vec<String> {
+            model.read_with(cx, |m, _| {
+                m.state().statuses.into_iter().map(|s| s.label).collect()
+            })
+        };
+        assert_eq!(labels(cx), ["Avant"], "lu au montage");
+
+        write("Après");
+        let ws = fixture()
+            .workspaces
+            .into_iter()
+            .find(|w| w.id == "w2")
+            .unwrap();
+        let (_, vcx) =
+            cx.add_window_view(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        vcx.update(|window, cx| statuses::open(&model, &ws, window, cx));
+        vcx.simulate_accessibility_activation();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("sidebar-picker").is_some(),
+            "sélecteur ouvert"
+        );
+        let tree = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        assert!(
+            tree.contains("Après") && !tree.contains("Avant"),
+            "nouveaux libellés : {tree}"
+        );
+        assert_eq!(labels(cx), ["Après"]);
+    }
 }
 
 /// Renommer, masquer, retirer, sur un vrai démon, par la coquille.
 #[cfg(all(test, unix))]
-mod daemon_tests {
+pub(super) mod daemon_tests {
     use std::path::Path;
 
     use gpui::{Modifiers, TestAppContext};
     use gpui_kit::component::WindowExt as _;
 
     use super::*;
-    use crate::commands::{HideProject, RemoveProject};
+    use crate::commands::{
+        HideProject, MoveToGroup, NewGroup, NewGroupFromProject, OpenPalette, RemoveFromGroup,
+        RemoveGroup, RemoveProject, RemoveWorkspaceParent, SetWorkspaceParent, SetWorkspaceStatus,
+        ShowHiddenWorktrees,
+    };
     use crate::shell::Shell;
     use crate::sidebar::root_workspace;
-    use crate::test_support::{Harness, frame, git_repo, init, open_shell, wait};
+    use crate::test_support::{Harness, frame, git_repo, init, open_shell, sh_git, wait};
 
     /// Espace `id` de l'instantané de la barre.
     fn ws(h: &mut Harness, shell: &Entity<Shell>, id: &str) -> Option<v1::Workspace> {
@@ -2515,7 +3943,7 @@ mod daemon_tests {
 
     /// Coquille au démon du test, dépôt `<dir>/repo` déclaré ; la liste focalisée sélectionne la
     /// carte de sa racine. Rend aussi le projet et sa racine.
-    fn with_repo<'a>(
+    pub(crate) fn with_repo<'a>(
         cx: &'a mut TestAppContext,
         dir: &Path,
     ) -> Option<(Harness<'a>, Entity<Shell>, String, String)> {
@@ -2714,13 +4142,30 @@ mod daemon_tests {
         });
     }
 
-    /// « Masquer le projet » : `hidden_at` posé ; « Annuler » du toast : effacé.
+    /// « Masquer le projet » : `hidden_at` posé, le projet retiré du filtre (remontré, il ne le
+    /// réduit plus) ; « Annuler » du toast : effacé.
     #[gpui::test]
     fn hide_then_undo(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let Some((mut h, shell, id, _)) = with_repo(cx, dir.path()) else {
             return;
         };
+        let model = shell.read_with(h.cx, |s, _| s.projects.clone());
+        let filtered =
+            |h: &mut Harness| model.read_with(h.cx, |m, _| m.doc().resolve().filters.projects);
+        let only = vec![id.clone()];
+        h.cx.update(|_, cx| {
+            model.update(cx, |m, cx| {
+                m.update_doc(cx, |d| {
+                    let f = crate::sidebar::state::Filters {
+                        projects: only.clone(),
+                        ..Default::default()
+                    };
+                    d.set("filters", Some(f));
+                })
+            })
+        });
+        assert_eq!(filtered(&mut h), only);
         h.cx.dispatch_action(HideProject);
         wait(&mut h, "projet masqué", |h| {
             project(h, &shell, &id).is_some_and(|p| p.hidden_at.is_some())
@@ -2740,6 +4185,7 @@ mod daemon_tests {
         wait(&mut h, "projet remontré", |h| {
             project(h, &shell, &id).is_some_and(|p| p.hidden_at.is_none())
         });
+        assert!(filtered(&mut h).is_empty(), "filtre ravivé");
     }
 
     /// « Retirer le projet… », confirmé : projet absent, terminal de sa racine fermé, dossier
@@ -2838,6 +4284,530 @@ mod daemon_tests {
         wait(&mut h, "remontré par Entrée", |h| {
             project(h, &shell, &id).is_some_and(|p| p.hidden_at.is_none())
         });
+    }
+
+    fn group_named(h: &mut Harness, shell: &Entity<Shell>, name: &str) -> Option<v1::ProjectGroup> {
+        shell.read_with(h.cx, |s, cx| {
+            let snap = s.projects.read(cx).snapshot()?;
+            snap.groups.iter().find(|g| g.name == name).cloned()
+        })
+    }
+
+    /// Liste focalisée, `key` sélectionnée.
+    fn select(h: &mut Harness, shell: &Entity<Shell>, key: &str) {
+        let sidebar = shell.read_with(h.cx, |s, _| s.sidebar.clone());
+        let key = key.to_owned();
+        h.cx.update(|window, cx| {
+            window.focus(&sidebar.read(cx).focus_handle().clone(), cx);
+            sidebar.update(cx, |v, _| v.selected = Some(key));
+        });
+        wait(h, "liste focalisée", |h| list_focused(h, shell));
+    }
+
+    /// « Nouveau groupe… » nommé `name` (Entrée dans le champ).
+    fn new_group(h: &mut Harness, shell: &Entity<Shell>, name: &str) -> v1::ProjectGroup {
+        h.cx.dispatch_action(NewGroup);
+        wait(h, "dialogue « Nouveau groupe »", |h| {
+            h.cx.debug_bounds("group-name-submit").is_some()
+        });
+        h.cx.simulate_input(name);
+        h.cx.simulate_keystrokes("enter");
+        wait(h, "groupe créé", |h| {
+            group_named(h, shell, name).is_some()
+        });
+        group_named(h, shell, name).unwrap()
+    }
+
+    /// « Nouveau groupe… » A, puis B sous A, le projet rangé dans B par le sélecteur ; A
+    /// supprimé : B remonte à la racine avec son projet. Replier B n'écrit que `ui.sidebar`.
+    #[gpui::test]
+    fn create_nest_and_remove_group(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, id, _)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let a = new_group(&mut h, &shell, "A");
+        assert!(a.parent_group_id.is_empty(), "A à la racine : {a:?}");
+        select(&mut h, &shell, &format!("group:{}", a.id));
+        let b = new_group(&mut h, &shell, "B");
+        assert_eq!(b.parent_group_id, a.id, "B sous A");
+
+        select(&mut h, &shell, &format!("project:{id}"));
+        let open_picker = |h: &mut Harness| {
+            h.cx.dispatch_action(MoveToGroup);
+            wait(h, "sélecteur", |h| {
+                h.cx.debug_bounds("sidebar-picker").is_some()
+            });
+        };
+        // Échap ferme le sélecteur et rend le focus à la liste.
+        open_picker(&mut h);
+        h.cx.simulate_keystrokes("escape");
+        wait(&mut h, "sélecteur fermé, liste focalisée", |h| {
+            h.cx.debug_bounds("sidebar-picker").is_none() && list_focused(h, &shell)
+        });
+        open_picker(&mut h);
+        h.cx.simulate_input("b");
+        frame(h.cx);
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "projet dans B", |h| {
+            project(h, &shell, &id).is_some_and(|p| p.group_id == b.id)
+        });
+
+        select(&mut h, &shell, &format!("group:{}", a.id));
+        h.cx.dispatch_action(RemoveGroup);
+        wait(&mut h, "confirmation", |h| {
+            h.cx.debug_bounds("sidebar-confirm-ok").is_some()
+        });
+        let ok = h.cx.debug_bounds("sidebar-confirm-ok").unwrap();
+        h.cx.simulate_click(ok.center(), Modifiers::none());
+        wait(&mut h, "A supprimé, B à la racine", |h| {
+            group_named(h, &shell, "A").is_none()
+                && group_named(h, &shell, "B").is_some_and(|g| g.parent_group_id.is_empty())
+        });
+        assert_eq!(project(&mut h, &shell, &id).unwrap().group_id, b.id);
+
+        let key = format!("group:{}", b.id);
+        wait(&mut h, "en-tête de B peint", |h| painted(h, &key));
+        let header =
+            h.cx.debug_bounds(format!("sidebar-row-{key}").leak())
+                .unwrap();
+        h.cx.simulate_click(header.center(), Modifiers::none());
+        let projects = shell.read_with(h.cx, |s, _| s.projects.clone());
+        wait(&mut h, "B replié dans ui.sidebar", |h| {
+            projects.read_with(h.cx, |m, _| m.state().collapsed.contains(&key))
+        });
+        let conn = h.conn.clone();
+        let snap = h.block(async move { conn.project_list().await }).unwrap();
+        let stored = snap.groups.iter().find(|g| g.id == b.id).unwrap();
+        assert!(!stored.collapsed, "GroupRow.collapsed intact : {stored:?}");
+    }
+
+    /// Groupe créé par le démon, à la racine ou sous `parent`.
+    fn make_group(h: &mut Harness, name: &str, parent: &str) -> String {
+        let conn = h.conn.clone();
+        let update = v1::GroupUpdate {
+            name: Some(name.into()),
+            parent_group_id: Some(parent.into()),
+            ..Default::default()
+        };
+        h.block(async move { conn.group_update(update).await })
+            .unwrap()
+            .id
+    }
+
+    /// Toasts ouverts.
+    fn toasts(h: &mut Harness) -> usize {
+        h.cx.update(|window, cx| window.notifications(cx).len())
+    }
+
+    /// Depuis la palette, focus dans la barre sur un en-tête de groupe : « Renommer le groupe… »
+    /// vise ce groupe. Nom vidé : « Nom requis », rien d'envoyé ; « Neuf » : renommé.
+    #[gpui::test]
+    fn rename_group_from_palette(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, _, _)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let id = make_group(&mut h, "A", "");
+        let key = format!("group:{id}");
+        wait(&mut h, "en-tête de A peint", |h| painted(h, &key));
+        select(&mut h, &shell, &key);
+        h.cx.dispatch_action(OpenPalette);
+        frame(h.cx);
+        h.cx.simulate_input("renommer le groupe");
+        frame(h.cx);
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "dialogue « Renommer le groupe »", |h| {
+            h.cx.debug_bounds("group-name-submit").is_some()
+        });
+        h.cx.simulate_keystrokes("end backspace enter");
+        wait(&mut h, "« Nom requis »", |h| {
+            h.cx.debug_bounds("group-name-error").is_some()
+        });
+        assert_eq!(
+            group_named(&mut h, &shell, "A").map(|g| g.id),
+            Some(id.clone())
+        );
+        h.cx.simulate_input("Neuf");
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "groupe renommé", |h| {
+            group_named(h, &shell, "Neuf").is_some_and(|g| g.id == id)
+        });
+    }
+
+    /// « Nouveau groupe depuis le projet… » : un groupe « repo » où était le projet (sous G), le
+    /// projet dedans. « Sortir du groupe » le remonte sous G, puis à la racine ; une fois à la
+    /// racine, un toast et rien d'envoyé.
+    #[gpui::test]
+    fn group_from_project_then_leave(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, id, _)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let g = make_group(&mut h, "G", "");
+        let conn = h.conn.clone();
+        let into_g = v1::ProjectUpdate {
+            project_id: id.clone(),
+            group_id: Some(g.clone()),
+            ..Default::default()
+        };
+        h.block(async move { conn.project_update(into_g).await })
+            .unwrap();
+        let key = format!("project:{id}");
+        // L'instantané relu, pas l'en-tête (déjà peint à la racine).
+        wait(&mut h, "projet sous G", |h| {
+            project(h, &shell, &id).is_some_and(|p| p.group_id == g)
+        });
+        select(&mut h, &shell, &key);
+        h.cx.dispatch_action(NewGroupFromProject);
+        wait(&mut h, "groupe « repo » sous G, projet dedans", |h| {
+            let made = group_named(h, &shell, "repo");
+            made.as_ref().is_some_and(|m| m.parent_group_id == g)
+                && project(h, &shell, &id).map(|p| p.group_id) == made.map(|m| m.id)
+        });
+        h.cx.dispatch_action(RemoveFromGroup);
+        wait(&mut h, "projet remonté sous G", |h| {
+            project(h, &shell, &id).is_some_and(|p| p.group_id == g)
+        });
+        select(&mut h, &shell, &key);
+        h.cx.dispatch_action(RemoveFromGroup);
+        wait(&mut h, "projet à la racine", |h| {
+            project(h, &shell, &id).is_some_and(|p| p.group_id.is_empty())
+        });
+        select(&mut h, &shell, &key);
+        let before = toasts(&mut h);
+        h.cx.dispatch_action(RemoveFromGroup);
+        wait(&mut h, "toast « dans aucun groupe »", |h| {
+            toasts(h) == before + 1
+        });
+    }
+
+    /// Projet à la racine, aucun groupe : « Déplacer vers le groupe… » le dit par un toast, sans
+    /// sélecteur vide. Depuis la palette, avec un groupe : le sélecteur s'ouvre, Échap rend le focus
+    /// à la liste.
+    #[gpui::test]
+    fn move_without_groups_explains(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, id, _)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        let key = format!("project:{id}");
+        select(&mut h, &shell, &key);
+        let before = toasts(&mut h);
+        h.cx.dispatch_action(MoveToGroup);
+        wait(&mut h, "toast « aucun groupe »", |h| {
+            toasts(h) == before + 1
+        });
+        assert!(h.cx.debug_bounds("sidebar-picker").is_none());
+
+        // Groupe seul à la racine : sa seule destination, « Racine », est là où il est.
+        let g = make_group(&mut h, "G", "");
+        let group_key = format!("group:{g}");
+        wait(&mut h, "G peint", |h| painted(h, &group_key));
+        select(&mut h, &shell, &group_key);
+        // Même identifiant que le toast précédent : un nouveau le remplace.
+        let shown = |h: &mut Harness| {
+            h.cx.update(|window, cx| {
+                let notes = window.notifications(cx);
+                notes.iter().map(|n| n.entity_id()).collect::<Vec<_>>()
+            })
+        };
+        let old = shown(&mut h);
+        h.cx.dispatch_action(MoveToGroup);
+        wait(&mut h, "toast pour G", |h| {
+            shown(h).iter().any(|n| !old.contains(n))
+        });
+        assert!(h.cx.debug_bounds("sidebar-picker").is_none());
+
+        select(&mut h, &shell, &key);
+        h.cx.dispatch_action(OpenPalette);
+        frame(h.cx);
+        h.cx.simulate_input("deplacer vers le groupe");
+        frame(h.cx);
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "sélecteur", |h| {
+            h.cx.debug_bounds("sidebar-picker").is_some()
+        });
+        h.cx.simulate_keystrokes("escape");
+        wait(&mut h, "sélecteur fermé, liste focalisée", |h| {
+            h.cx.debug_bounds("sidebar-picker").is_none() && list_focused(h, &shell)
+        });
+    }
+
+    /// « Changer le statut de l'espace… » sur la carte sélectionnée : « En revue » choisi dans le
+    /// sélecteur, relu du démon.
+    #[gpui::test]
+    fn status_picker_sets_status(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, _, root)) = with_repo(cx, dir.path()) else {
+            return;
+        };
+        h.cx.dispatch_action(SetWorkspaceStatus);
+        wait(&mut h, "sélecteur", |h| {
+            h.cx.debug_bounds("sidebar-picker").is_some()
+        });
+        h.cx.simulate_input("revue");
+        frame(h.cx);
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "statut posé", |h| {
+            ws(h, &shell, &root).is_some_and(|w| w.status == "in-review")
+        });
+        let conn = h.conn.clone();
+        let snap = h.block(async move { conn.project_list().await }).unwrap();
+        let stored = snap.workspaces.iter().find(|w| w.id == root).unwrap();
+        assert_eq!(stored.status, "in-review");
+        assert!(list_focused(&mut h, &shell), "focus rendu à la liste");
+    }
+
+    /// Deux worktrees liés du même dépôt : « Définir le parent… » sur `enfant`, `parent` choisi
+    /// dans le sélecteur ; relu du démon, le lien porte l'instance du parent. « Retirer du
+    /// parent » : vide.
+    #[gpui::test]
+    fn set_and_remove_parent(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        for name in ["parent", "enfant"] {
+            let path = dir.path().join(name).display().to_string();
+            sh_git(&repo, &["worktree", "add", "-q", "-b", name, &path]);
+        }
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        let conn = h.conn.clone();
+        let path = repo.display().to_string();
+        // Worktrees externes montrés : leurs cartes dans la barre, sélectionnables.
+        let created = h
+            .block(async move {
+                let created = conn.project_add(&path, false).await?;
+                let show = v1::ProjectUpdate {
+                    project_id: created.id.clone(),
+                    external_visibility: Some("show".into()),
+                    ..Default::default()
+                };
+                conn.project_update(show).await?;
+                Ok::<_, nyris_runtime::client::ClientError>(created)
+            })
+            .unwrap();
+        let named = |h: &mut Harness, name: &str| {
+            shell.read_with(h.cx, |s, cx| {
+                let snap = s.projects.read(cx).snapshot()?;
+                snap.workspaces
+                    .iter()
+                    .find(|w| w.project_id == created.id && w.path.ends_with(name))
+                    .cloned()
+            })
+        };
+        let shown = |w: Option<v1::Workspace>| {
+            w.is_some_and(|w| w.visibility() == v1::WorkspaceVisibility::Visible)
+        };
+        wait(&mut h, "deux worktrees montrés", |h| {
+            shown(named(h, "parent")) && shown(named(h, "enfant"))
+        });
+        let (parent, child) = (
+            named(&mut h, "parent").unwrap(),
+            named(&mut h, "enfant").unwrap(),
+        );
+        assert!(!parent.instance_id.is_empty());
+        select(&mut h, &shell, &format!("ws:{}", child.id));
+        h.cx.dispatch_action(SetWorkspaceParent);
+        wait(&mut h, "sélecteur", |h| {
+            h.cx.debug_bounds("sidebar-picker").is_some()
+        });
+        h.cx.simulate_input("parent");
+        frame(h.cx);
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "parent posé", |h| {
+            ws(h, &shell, &child.id).is_some_and(|w| w.parent_id == parent.id)
+        });
+        let stored = |h: &mut Harness| {
+            let conn = h.conn.clone();
+            let snap = h.block(async move { conn.project_list().await }).unwrap();
+            snap.workspaces
+                .into_iter()
+                .find(|w| w.id == child.id)
+                .unwrap()
+        };
+        let linked = stored(&mut h);
+        assert_eq!(linked.parent_instance_id, parent.instance_id);
+        wait(&mut h, "liste focalisée", |h| list_focused(h, &shell));
+        h.cx.dispatch_action(RemoveWorkspaceParent);
+        wait(&mut h, "parent retiré", |h| {
+            ws(h, &shell, &child.id).is_some_and(|w| w.parent_id.is_empty())
+        });
+        let freed = stored(&mut h);
+        assert_eq!(
+            (freed.parent_id, freed.parent_instance_id),
+            (String::new(), String::new())
+        );
+    }
+
+    /// Dépôt et worktree `dehors` ajouté par git hors de Nyris : déclaré, le projet le masque
+    /// (`hide`) ; rend la ligne du projet et l'espace masqué.
+    fn with_external<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &Path,
+    ) -> Option<(Harness<'a>, Entity<Shell>, String, v1::Workspace)> {
+        let repo = git_repo(dir);
+        let outside = dir.join("dehors").display().to_string();
+        sh_git(&repo, &["worktree", "add", "-q", "-b", "dehors", &outside]);
+        let (daemon, conn) = init(cx)?;
+        let (mut h, shell) = open_shell(cx, daemon, conn);
+        let conn = h.conn.clone();
+        let path = repo.display().to_string();
+        let created = h
+            .block(async move { conn.project_add(&path, false).await })
+            .unwrap();
+        let hidden = |h: &mut Harness| {
+            shell.read_with(h.cx, |s, cx| {
+                let snap = s.projects.read(cx).snapshot()?;
+                snap.workspaces
+                    .iter()
+                    .find(|w| {
+                        w.project_id == created.id
+                            && w.visibility() == v1::WorkspaceVisibility::HiddenExternal
+                    })
+                    .cloned()
+            })
+        };
+        wait(&mut h, "worktree externe masqué", |h| hidden(h).is_some());
+        let ws = hidden(&mut h).unwrap();
+        Some((h, shell, external::key(&created.id), ws))
+    }
+
+    fn a11y_has(h: &mut Harness, text: &str) -> bool {
+        h.cx.update(|window, _| window.debug_a11y_tree_json())
+            .is_some_and(|t| t.contains(text))
+    }
+
+    fn click_selector(h: &mut Harness, selector: String) {
+        let b = h.cx.debug_bounds(selector.leak()).unwrap();
+        h.cx.simulate_click(b.center(), Modifiers::none());
+    }
+
+    /// « 1 worktree masqué » peint ; ouverte d'un clic, « Afficher » sur le worktree : sa carte
+    /// arrive, la ligne part, son chemin est dans `shown_external_paths`.
+    #[gpui::test]
+    fn show_external_worktree(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, line, ws)) = with_external(cx, dir.path()) else {
+            return;
+        };
+        h.cx.simulate_accessibility_activation();
+        let row = format!("ext:{}", ws.id);
+        wait(&mut h, "« 1 worktree masqué » peint", |h| {
+            painted(h, &line) && a11y_has(h, "1 worktree masqué")
+        });
+        assert!(!painted(&mut h, &row), "fermée par défaut");
+        click_selector(&mut h, format!("sidebar-row-{line}"));
+        wait(&mut h, "worktree sous la ligne", |h| painted(h, &row));
+        click_selector(&mut h, format!("sidebar-showext-{}", ws.id));
+        wait(&mut h, "carte montrée, ligne partie", |h| {
+            painted(h, &format!("ws:{}", ws.id)) && !painted(h, &line) && !painted(h, &row)
+        });
+        let p = project(&mut h, &shell, &ws.project_id).unwrap();
+        assert_eq!(p.external_visibility, "hide");
+        assert_eq!(
+            p.checkouts[0].shown_external_paths,
+            std::slice::from_ref(&ws.path)
+        );
+    }
+
+    /// « Garder masqué » : chemin dans `keptHidden`, ligne partie, worktree toujours masqué et
+    /// toujours proposé par « Afficher les worktrees masqués… ».
+    #[gpui::test]
+    fn keep_hidden_removes_line(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut h, shell, line, ws)) = with_external(cx, dir.path()) else {
+            return;
+        };
+        h.cx.simulate_accessibility_activation();
+        let row = format!("ext:{}", ws.id);
+        wait(&mut h, "ligne peinte", |h| painted(h, &line));
+        click_selector(&mut h, format!("sidebar-row-{line}"));
+        wait(&mut h, "worktree sous la ligne", |h| painted(h, &row));
+        click_selector(&mut h, format!("sidebar-keephidden-{}", ws.id));
+        let kept = |h: &mut Harness| {
+            shell.read_with(h.cx, |s, cx| s.projects.read(cx).state().kept_hidden)
+        };
+        wait(&mut h, "ligne partie", |h| {
+            kept(h).contains(&ws.path) && !painted(h, &line)
+        });
+        // Relu du démon : la clé est écrite dans `ui.sidebar`.
+        let conn = h.conn.clone();
+        let stored = move |h: &mut Harness| {
+            let conn = conn.clone();
+            let json = h.block(async move {
+                conn.layout_get_in(nyris_runtime::layout::SIDEBAR)
+                    .await
+                    .unwrap()
+                    .tree_json
+            });
+            serde_json::from_str::<serde_json::Value>(&json).ok()?["keptHidden"]
+                .as_array()
+                .cloned()
+        };
+        wait(&mut h, "keptHidden écrit au démon", |h| {
+            stored(h).is_some_and(|k| k == [serde_json::json!(ws.path)])
+        });
+        assert!(
+            !painted(&mut h, &format!("ws:{}", ws.id)),
+            "toujours masqué"
+        );
+        let root = shell.read_with(h.cx, |s, cx| {
+            let snap = s.projects.read(cx).snapshot()?;
+            root_workspace(snap, &ws.project_id).map(|w| w.id.clone())
+        });
+        select(&mut h, &shell, &format!("ws:{}", root.unwrap()));
+        h.cx.dispatch_action(ShowHiddenWorktrees);
+        wait(&mut h, "sélecteur", |h| {
+            h.cx.debug_bounds("sidebar-picker").is_some()
+        });
+        wait(&mut h, "worktree au sélecteur", |h| {
+            a11y_has(h, "repo › dehors")
+        });
+    }
+
+    /// A sous B alors que B est sous A : refusé `invalid_parent`, dit en français.
+    #[gpui::test]
+    fn nesting_into_descendant_is_refused(cx: &mut TestAppContext) {
+        let Some((daemon, conn)) = init(cx) else {
+            return;
+        };
+        let (mut h, _shell) = open_shell(cx, daemon, conn);
+        let conn = h.conn.clone();
+        let refused = h.block(async move {
+            let named = |name: &str, parent: &str| v1::GroupUpdate {
+                name: Some(name.into()),
+                parent_group_id: Some(parent.into()),
+                ..Default::default()
+            };
+            let a = conn.group_update(named("A", "")).await.unwrap();
+            conn.group_update(named("B", &a.id)).await.unwrap();
+            let list = conn.project_list().await.unwrap();
+            let b = list
+                .groups
+                .iter()
+                .find(|g| g.name == "B")
+                .unwrap()
+                .id
+                .clone();
+            conn.group_update(v1::GroupUpdate {
+                group_id: a.id,
+                parent_group_id: Some(b),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+        });
+        let nyris_runtime::client::ClientError::Daemon(e) = &refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(e.code, "invalid_parent");
+        assert_eq!(
+            crate::sidebar::error_text(&refused),
+            "Parent impossible (boucle, ou espace d'un autre projet)"
+        );
     }
 
     /// Bord de la barre glissé à 320 px : `width` 320 dans le document du démon.

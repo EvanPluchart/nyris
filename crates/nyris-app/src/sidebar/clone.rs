@@ -242,7 +242,7 @@ impl FormView for CloneRepo {
         let clone = {
             let conn = conn.clone();
             async move {
-                match conn.project_clone(req).await? {
+                match conn.project_clone(req).await.map_err(clone_refusal)? {
                     CloneReply::Started(op_id) => Ok(op_id),
                     CloneReply::Plan(_) => Err(ClientError::Protocol("ClonePlan".into()).into()),
                 }
@@ -260,6 +260,14 @@ impl FormView for CloneRepo {
                 .ok();
         };
         form::send(self, "Dépôt non cloné", clone, started, window, cx);
+    }
+}
+
+/// Refus du démon, dit comme celui d'un clonage (`op_error_text`).
+fn clone_refusal(e: ClientError) -> form::Refusal {
+    form::Refusal {
+        text: super::op_error_text("clone", &e),
+        elsewhere: None,
     }
 }
 
@@ -684,6 +692,19 @@ mod tests {
         frame(cx);
         assert!(!dialog_open(cx));
         assert_eq!(toasts(cx), 1);
+    }
+
+    /// `invalid_parent` du clonage parle du dossier parent, pas de la boucle des groupes (J3d).
+    #[test]
+    fn invalid_parent_names_the_folder() {
+        let e = ClientError::Daemon(v1::Error {
+            code: "invalid_parent".into(),
+            message: "/r/x: not a directory".into(),
+        });
+        assert_eq!(
+            clone_refusal(e).text,
+            "Dossier parent invalide ou impossible à créer"
+        );
     }
 
     #[test]

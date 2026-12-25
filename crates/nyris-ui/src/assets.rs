@@ -17,7 +17,18 @@ gpui_kit::assets::icon_assets!(
         Keyboard,
         RefreshCw,
         CircleAlert,
-        PanelLeft
+        PanelLeft,
+        // Jeu d'icônes des projets (J3d), hors sélection par défaut de gpui-kit.
+        CodeXml,
+        Package,
+        Database,
+        Server,
+        Layers,
+        Braces,
+        Rocket,
+        Wrench,
+        Briefcase,
+        Sparkles
     ]
 );
 

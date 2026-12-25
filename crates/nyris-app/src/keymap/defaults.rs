@@ -13,8 +13,8 @@ use crate::commands::{
     ToggleSidebar,
 };
 use crate::sidebar::nav::{
-    CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, OpenMenu, SelectFirst, SelectLast,
-    SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleCollapse,
+    CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, MoveDown, MoveUp, OpenMenu,
+    SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleCollapse,
 };
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
@@ -193,6 +193,9 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
         ("menu", Box::new(OpenMenu), Some("Sidebar")),
         // Suppression de la ligne sélectionnée : une action à part, un dialogue la suit toujours.
         ("delete", Box::new(DeleteSelected), Some("Sidebar")),
+        // J3d : déplacer la carte ou l'en-tête sélectionné d'un rang (spec J3 §5.10).
+        ("alt-up", Box::new(MoveUp), Some("Sidebar")),
+        ("alt-down", Box::new(MoveDown), Some("Sidebar")),
     ];
     if mac {
         // La touche Suppr d'un clavier Mac ; fn-⌫ est `delete`.
@@ -229,6 +232,8 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
             "space",
             "delete",
             "backspace",
+            "alt-up",
+            "alt-down",
         ] {
             bindings.push((keys, Box::new(NoAction), Some(context)));
         }
@@ -707,6 +712,49 @@ mod tests {
             "backspace",
             "backspace",
             "backspace",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        // J3d : Alt-↑/↓ déplacent la ligne sélectionnée ; inertes dans le champ et le menu (C14).
+        (
+            "alt-up",
+            "alt-up",
+            "alt-up",
+            "sidebar::MoveUp",
+            Some("Sidebar"),
+        ),
+        (
+            "alt-down",
+            "alt-down",
+            "alt-down",
+            "sidebar::MoveDown",
+            Some("Sidebar"),
+        ),
+        (
+            "alt-up",
+            "alt-up",
+            "alt-up",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "alt-down",
+            "alt-down",
+            "alt-down",
+            "zed::NoAction",
+            Some("SidebarEdit"),
+        ),
+        (
+            "alt-up",
+            "alt-up",
+            "alt-up",
+            "zed::NoAction",
+            Some("SidebarMenu"),
+        ),
+        (
+            "alt-down",
+            "alt-down",
+            "alt-down",
             "zed::NoAction",
             Some("SidebarMenu"),
         ),

@@ -9,6 +9,7 @@ HEADER group:g-work "Work" 1
     WS gone gone
     WS orca
     WS Zeta
+    EXTERNAL p-orca 1
 HIDDEN 1
   PROJECT p-old
 jump: 1=- 2=feat-a 3=feat-b 4=w2 5=w10 6=gone 7=orca 8=Zeta

@@ -17,7 +17,7 @@ use nyris_protocol::v1::event::Kind;
 use nyris_runtime::client::{ClientError, Connection};
 use nyris_runtime::layout::{self, MAIN, SIDEBAR};
 
-use super::state::{SidebarDoc, SidebarState};
+use super::state::{SidebarDoc, SidebarState, Status};
 use crate::gpui_tokio::Tokio;
 use crate::menus::show_toast;
 
@@ -70,6 +70,10 @@ pub struct ProjectsModel {
     /// Relecture demandée par un menu de terminal, à part : elle ne coupe pas celle de l'espace
     /// affiché.
     menu_read: Task<()>,
+    /// Statuts de `settings.json` (`statuses::load`) ; `None` : ceux du document.
+    statuses: Option<Vec<Status>>,
+    /// Derniers avertissements de statuts montrés (C16).
+    status_warned: Vec<String>,
 }
 
 /// Modèle de la coquille, pour qui n'a pas de chemin vers elle : le menu d'un terminal (commandes
@@ -161,6 +165,8 @@ impl ProjectsModel {
             settings: HashMap::new(),
             settings_read: Task::ready(()),
             menu_read: Task::ready(()),
+            statuses: None,
+            status_warned: Vec::new(),
         }
     }
 
@@ -172,8 +178,30 @@ impl ProjectsModel {
         self.status
     }
 
+    /// État du document ; les statuts de `settings.json` passent avant les siens.
     pub fn state(&self) -> SidebarState {
-        self.doc.resolve()
+        let mut state = self.doc.resolve();
+        if let Some(statuses) = &self.statuses {
+            state.statuses = statuses.clone();
+        }
+        state
+    }
+
+    /// Statuts de `settings.json` ; `None` : ceux du document (`ui.sidebar`, Orca, défauts).
+    pub fn set_statuses(&mut self, statuses: Option<Vec<Status>>, cx: &mut Context<Self>) {
+        if self.statuses != statuses {
+            self.statuses = statuses;
+            cx.notify();
+        }
+    }
+
+    /// Avertissements de statuts à montrer : seulement s'ils diffèrent des derniers montrés.
+    pub(crate) fn status_warnings(&mut self, warnings: Vec<String>) -> Option<Vec<String>> {
+        if self.status_warned == warnings {
+            return None;
+        }
+        self.status_warned = warnings.clone();
+        (!warnings.is_empty()).then_some(warnings)
     }
 
     pub fn main_terminals(&self) -> usize {
@@ -774,6 +802,41 @@ mod tests {
                 (0, None, "")
             );
         });
+    }
+
+    /// `settings.json` d'abord, puis `statuses` du document, puis ceux d'Orca ; réglage retiré :
+    /// le document.
+    #[gpui::test]
+    fn settings_statuses_win_over_ui_sidebar_and_orca(cx: &mut TestAppContext) {
+        let status = |id: &str, label: &str| Status {
+            id: id.into(),
+            label: label.into(),
+            color: "#112233".into(),
+        };
+        let model = cx.new(|_| ProjectsModel::new());
+        let labels = |cx: &mut TestAppContext| -> Vec<String> {
+            model.read_with(cx, |m, _| {
+                m.state().statuses.into_iter().map(|s| s.label).collect()
+            })
+        };
+        model.update(cx, |m, cx| {
+            m.update_doc(cx, |d| {
+                d.set("statuses", Some(vec![status("doc", "Document")]));
+                d.set(
+                    "orca",
+                    Some(serde_json::json!({"workspaceStatuses": [
+                        {"id": "o", "label": "Orca", "color": "#445566"}
+                    ]})),
+                );
+            });
+        });
+        assert_eq!(labels(cx), ["Document"]);
+        model.update(cx, |m, cx| {
+            m.set_statuses(Some(vec![status("s", "Réglage")]), cx)
+        });
+        assert_eq!(labels(cx), ["Réglage"]);
+        model.update(cx, |m, cx| m.set_statuses(None, cx));
+        assert_eq!(labels(cx), ["Document"]);
     }
 
     #[test]

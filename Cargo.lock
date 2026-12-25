@@ -4894,10 +4894,12 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "gpui",
  "gpui-kit",
  "gpui_platform",
  "gpui_util",
+ "image",
  "notify",
  "nyris-protocol",
  "nyris-runtime",
@@ -4933,8 +4935,10 @@ dependencies = [
 name = "nyris-daemon"
 version = "0.0.1"
 dependencies = [
+ "dunce",
  "getrandom 0.4.4",
  "icu_normalizer",
+ "ignore",
  "jiff 0.2.46",
  "libc",
  "notify",

@@ -64,7 +64,7 @@ pub fn add_project(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) 
 
 /// Déclare `path` (`as_folder` : comme simple dossier). Pas un dépôt git : on propose de l'ajouter
 /// comme dossier ; autre refus : un toast.
-async fn add_path(
+pub(super) async fn add_path(
     shell: WeakEntity<Shell>,
     conn: Arc<Connection>,
     path: PathBuf,

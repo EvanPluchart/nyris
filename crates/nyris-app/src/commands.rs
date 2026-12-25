@@ -70,7 +70,25 @@ actions!(
         DeleteWorkspace,
         RunSetup,
         CloneRepository,
-        ProjectSettings
+        ProjectSettings,
+        NewGroup,
+        RenameGroup,
+        RemoveGroup,
+        MoveToGroup,
+        NewGroupFromProject,
+        RemoveFromGroup,
+        AddFolder,
+        RescanFolder,
+        SetWorkspaceStatus,
+        EditWorkspaceDetails,
+        SetWorkspaceParent,
+        RemoveWorkspaceParent,
+        ShowHiddenWorktrees,
+        ToggleExternalWorktrees,
+        SleepWorkspace,
+        ChangeProjectIcon,
+        EditFilters,
+        ClearFilters
     ]
 );
 
@@ -96,7 +114,7 @@ pub fn commands() -> Vec<CommandInfo> {
             keywords,
         }
     }
-    vec![
+    let mut v = vec![
         command(
             OpenPalette,
             "Ouvrir la palette de commandes",
@@ -489,6 +507,146 @@ pub fn commands() -> Vec<CommandInfo> {
             "Projets",
             &["setup", "archive", "base", "scripts", "confiance"],
         ),
+    ];
+    v.extend(organisation_commands());
+    v
+}
+
+/// Organisation de la barre (J3d) : sans raccourci ; la ligne sélectionnée si le focus est dans
+/// la barre, sinon le projet de l'espace affiché.
+fn organisation_commands() -> Vec<CommandInfo> {
+    let command = |action: Box<dyn Action>, label, keywords: &'static [&'static str]| CommandInfo {
+        action,
+        label,
+        category: "Projets",
+        keywords,
+    };
+    vec![
+        command(
+            Box::new(NewGroup),
+            "Nouveau groupe…",
+            &["groupe", "dossier", "créer"],
+        ),
+        command(
+            Box::new(RenameGroup),
+            "Renommer le groupe…",
+            &["groupe", "nom", "rename"],
+        ),
+        command(
+            Box::new(RemoveGroup),
+            "Supprimer le groupe…",
+            &["groupe", "effacer", "remove"],
+        ),
+        command(
+            Box::new(MoveToGroup),
+            "Déplacer vers le groupe…",
+            &["groupe", "ranger", "imbriquer"],
+        ),
+        command(
+            Box::new(NewGroupFromProject),
+            "Nouveau groupe depuis le projet…",
+            &["groupe", "projet", "créer"],
+        ),
+        command(
+            Box::new(RemoveFromGroup),
+            "Sortir du groupe",
+            &["groupe", "remonter", "racine"],
+        ),
+        command(
+            Box::new(AddFolder),
+            "Ajouter un dossier…",
+            &["dossier", "dépôts", "parcourir", "scan"],
+        ),
+        command(
+            Box::new(RescanFolder),
+            "Réanalyser le dossier",
+            &["groupe", "dossier", "dépôts", "scan"],
+        ),
+        command(
+            Box::new(SetWorkspaceStatus),
+            "Changer le statut de l'espace…",
+            &["statut", "état", "status", "espace"],
+        ),
+        command(
+            Box::new(EditWorkspaceDetails),
+            "Détails de l'espace…",
+            &["nom", "note", "liens", "emoji", "espace"],
+        ),
+        command(
+            Box::new(SetWorkspaceParent),
+            "Définir le parent de l'espace…",
+            &["lignée", "enfant", "parent", "espace"],
+        ),
+        command(
+            Box::new(RemoveWorkspaceParent),
+            "Retirer l'espace de son parent",
+            &["lignée", "enfant", "parent", "racine"],
+        ),
+        command(
+            Box::new(ShowHiddenWorktrees),
+            "Afficher les worktrees masqués…",
+            &["worktree", "externe", "masqué", "montrer"],
+        ),
+        command(
+            Box::new(ToggleExternalWorktrees),
+            "Afficher ou masquer les worktrees externes du projet",
+            &["worktree", "externe", "masqué", "projet"],
+        ),
+        command(
+            Box::new(SleepWorkspace),
+            "Mettre l'espace en veille…",
+            &["veille", "dormir", "terminaux", "fermer", "espace"],
+        ),
+        command(
+            Box::new(ChangeProjectIcon),
+            "Changer l'icône du projet…",
+            &["icône", "couleur", "emoji", "lettres", "image", "projet"],
+        ),
+        command(
+            Box::new(EditFilters),
+            "Filtrer la barre…",
+            &["filtre", "projets", "veille", "branche", "détachée"],
+        ),
+        command(
+            Box::new(ClearFilters),
+            "Effacer les filtres",
+            &["filtre", "réinitialiser", "tout montrer"],
+        ),
+    ]
+}
+
+/// Clavier de la liste de la barre (`sidebar::`, contexte `Sidebar`) : rangé dans l'éditeur des
+/// raccourcis, jamais dans la palette (une ligne de liste n'a de sens que la liste focalisée).
+pub fn sidebar_commands() -> Vec<CommandInfo> {
+    use crate::sidebar::nav::{
+        CollapseOrParent, Confirm, DeleteSelected, ExpandOrChild, MoveDown, MoveUp, OpenMenu,
+        SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev,
+        ToggleCollapse,
+    };
+    let command = |action: Box<dyn Action>, label| CommandInfo {
+        action,
+        label,
+        category: "Barre de gauche",
+        keywords: &[],
+    };
+    vec![
+        command(Box::new(SelectPrev), "Ligne précédente"),
+        command(Box::new(SelectNext), "Ligne suivante"),
+        command(Box::new(SelectFirst), "Première ligne"),
+        command(Box::new(SelectLast), "Dernière ligne"),
+        command(Box::new(SelectPageUp), "Page précédente"),
+        command(Box::new(SelectPageDown), "Page suivante"),
+        command(Box::new(Confirm), "Ouvrir la ligne"),
+        command(Box::new(CollapseOrParent), "Replier ou aller au parent"),
+        command(
+            Box::new(ExpandOrChild),
+            "Déplier ou aller au premier enfant",
+        ),
+        command(Box::new(ToggleCollapse), "Replier ou déplier"),
+        command(Box::new(OpenMenu), "Menu de la ligne"),
+        command(Box::new(DeleteSelected), "Supprimer l'espace sélectionné"),
+        command(Box::new(MoveUp), "Monter l'élément"),
+        command(Box::new(MoveDown), "Descendre l'élément"),
     ]
 }
 
@@ -526,9 +684,14 @@ mod tests {
         // Ajouter un projet, créer un dépôt, importer depuis Orca (3), les neuf des menus de la
         // barre (9), la navigation : suivant, précédent, aller à 1 à 9, tout replier (12), et
         // « Nouvel espace », « Supprimer l'espace », « Relancer le setup »,
-        // « Cloner un dépôt », « Réglages du projet » (J3c, 5).
+        // « Cloner un dépôt », « Réglages du projet » (J3c, 5), les six des groupes, « Ajouter un
+        // dossier… », « Réanalyser le dossier », « Changer le statut de l'espace… », « Détails de
+        // l'espace… », « Définir le parent de l'espace… », « Retirer l'espace de son parent »,
+        // « Afficher les worktrees masqués… », « Afficher ou masquer les worktrees externes du
+        // projet », « Mettre l'espace en veille… », « Changer l'icône du projet… », « Filtrer la
+        // barre… » et « Effacer les filtres » (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
-        assert_eq!(projets, 29);
+        assert_eq!(projets, 47);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

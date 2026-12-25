@@ -98,6 +98,8 @@ message Request {
     ProjectSettingsSet project_settings_set = 42;
     HookTrust hook_trust = 43;
     SetupRun setup_run = 44;
+    ScanFolder scan_folder = 45;
+    RankUpdate rank_update = 46;
   }
 }
 message GetStatus {}
@@ -143,6 +145,7 @@ message Response {
     DeleteCheck delete_check = 19;
     ClonePlan clone_plan = 20;
     ProjectSettings project_settings = 21;
+    FolderScan folder_scan = 22;
   }
 }
 message Empty {}

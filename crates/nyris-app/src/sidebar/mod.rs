@@ -12,20 +12,31 @@ pub mod add;
 pub mod card;
 pub mod clone;
 pub mod delete;
+pub mod details;
+pub mod drag;
 pub mod empty;
+pub mod external;
+pub mod filters;
+pub mod folder;
 pub mod form;
+pub mod icon;
 pub mod import;
+pub mod lineage;
 pub mod menu;
 pub mod model;
 pub mod nav;
 pub mod new_workspace;
 pub mod operations;
 pub mod options;
+pub mod org;
 pub mod pending;
+pub mod picker;
 pub mod plan;
 pub mod project_settings;
 pub mod setup_invite;
+pub mod sleep;
 pub mod state;
+pub mod statuses;
 pub mod text_order;
 pub mod trust;
 pub mod view;
@@ -94,6 +105,27 @@ pub fn error_text(e: &ClientError) -> String {
     mask(&refusal_text(e))
 }
 
+/// Refus d'une opération `kind` (`"clone"`, `"create"`, `"scan"`…) : `error_text`, sauf
+/// `invalid_parent` d'un clonage, qui vise son dossier parent et non un groupe ni un espace, et un
+/// parcours de dossier (J3d) : chemin refusé, et les codes des avertissements (`<chemin>\t<code>`, sans
+/// message), dits ici sans lui.
+pub(crate) fn op_error_text(kind: &str, e: &ClientError) -> String {
+    match e {
+        ClientError::Daemon(d) if kind == "clone" && d.code == "invalid_parent" => {
+            "Dossier parent invalide ou impossible à créer".into()
+        }
+        ClientError::Daemon(d) if kind == "scan" => match d.code.as_str() {
+            "invalid_argument" => "Chemin de dossier invalide".into(),
+            "dubious_ownership" => "Git refuse ce dépôt (propriétaire différent)".into(),
+            "git_failed" => "git a échoué".into(),
+            "io" => "Erreur d'entrée-sortie".into(),
+            "db" => "Base du démon indisponible".into(),
+            _ => error_text(e),
+        },
+        _ => error_text(e),
+    }
+}
+
 fn refusal_text(e: &ClientError) -> String {
     let ClientError::Daemon(e) = e else {
         return e.to_string();
@@ -139,10 +171,10 @@ fn refusal_text(e: &ClientError) -> String {
         "transport_not_allowed" => {
             "Protocole refusé : https, http, ssh, git ou file seulement".into()
         }
-        "invalid_parent" => "Dossier parent invalide ou impossible à créer".into(),
+        "invalid_parent" => "Parent impossible (boucle, ou espace d'un autre projet)".into(),
         "io" => format!("Erreur d'entrée-sortie : {message}"),
         "db" => format!("Base du démon indisponible : {message}"),
-        "group_too_deep" => "Groupes trop imbriqués".into(),
+        "group_too_deep" => "Six niveaux de groupes au plus".into(),
         // Terminaux.
         "bad_request" => "Requête refusée par le démon".into(),
         "too_large" => "Réponse du démon trop grosse".into(),
@@ -197,6 +229,13 @@ pub fn warning_text(code: &str) -> String {
         }
         _ => mask(code),
     }
+}
+
+/// Couleur d'un `#rrggbb` (constante du code, statut validé) ; illisible : noir.
+pub(crate) fn hex(s: &str) -> gpui::Hsla {
+    nyris_ui::contrast::parse_hex(s).map_or(gpui::black(), |[r, g, b]| {
+        gpui::rgb(u32::from_be_bytes([0, r, g, b])).into()
+    })
 }
 
 /// Connexion pour une commande « Projets » : hors ligne, ou démon sans projets (le toast de la
@@ -464,6 +503,15 @@ mod tests {
         assert_eq!(
             error_text(&refused("archive_hook_failed", "exit 1")),
             "Le script d'archive a échoué : exit 1"
+        );
+        // J3d : boucle de groupes ou de lignée, profondeur.
+        assert_eq!(
+            error_text(&refused("invalid_parent", "group a is b or under it")),
+            "Parent impossible (boucle, ou espace d'un autre projet)"
+        );
+        assert_eq!(
+            error_text(&refused("group_too_deep", "6 levels")),
+            "Six niveaux de groupes au plus"
         );
         assert_eq!(
             error_text(&refused("db_new", "shutting down")),

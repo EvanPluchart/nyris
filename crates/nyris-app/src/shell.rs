@@ -48,7 +48,8 @@ use crate::sidebar::plan::{Plan, Row};
 use crate::sidebar::state::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, clamp_width};
 use crate::sidebar::view::{SidebarEvent, SidebarView};
 use crate::sidebar::{
-    add, clone, delete, import, menu, new_workspace, pending, project_settings, setup_invite, trust,
+    add, clone, delete, drag, import, menu, new_workspace, pending, project_settings, setup_invite,
+    trust,
 };
 use crate::terminal::view::offline_hint;
 use crate::workspace::{Emptied, SpaceGone, Workspace};
@@ -207,6 +208,7 @@ impl Shell {
         let floating = cx.new(Floating::new);
         let projects = cx.new(|_| ProjectsModel::new());
         crate::sidebar::model::set_current(&projects, cx);
+        crate::sidebar::statuses::load(&projects, cx);
         // Dernier panneau du flottant fermé : il se cache.
         let emptied = cx.subscribe_in(
             &floating.read(cx).workspace.clone(),
@@ -245,6 +247,7 @@ impl Shell {
                 SidebarEvent::ReviewSetup(id) => setup_invite::review(shell, id, window, cx),
                 SidebarEvent::IgnoreSetup(id) => setup_invite::ignore(shell, id, cx),
                 SidebarEvent::Delete(id) => delete::delete_workspace(shell, id, true, window, cx),
+                SidebarEvent::Drop(e) => drag::apply(shell, e, cx),
             },
         );
         let lost = cx.on_focus_lost(window, Self::focus_lost);
@@ -472,11 +475,13 @@ impl Shell {
         cx.notify();
     }
 
-    /// Réglages du terminal changés (police, import) : les panneaux des deux espaces les reprennent.
+    /// Réglages changés (police, import) : les panneaux des deux espaces les reprennent, la barre
+    /// relit ses statuts.
     pub(crate) fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for ws in [self.workspace.clone(), self.floating_ws(cx)] {
             ws.update(cx, |ws, cx| ws.reload_settings(window, cx));
         }
+        crate::sidebar::statuses::load(&self.projects, cx);
     }
 
     /// Raccourcis prioritaires vus depuis la racine (contexte `Workspace`), recalculés à chaque
@@ -1070,7 +1075,8 @@ impl Render for Shell {
         } else {
             self.workspace.clone()
         };
-        let root = jump_actions(pane_actions(v_flex(), &target), cx);
+        let root =
+            crate::sidebar::org::actions(jump_actions(pane_actions(v_flex(), &target), cx), cx);
         root.size_full()
             .relative()
             .key_context("Workspace")
@@ -2488,6 +2494,39 @@ pub(crate) mod tests {
         assert!(at_20.0 < at_15.0, "{at_20:?} après {at_15:?}");
     }
 
+    /// Réglages relus (`reload_settings`) : les statuts de `settings.json` aussi, et les en-têtes de
+    /// la barre regroupée par statut suivent.
+    #[gpui::test]
+    fn settings_reload_updates_status_headers(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        cx.update(|_, cx| cx.set_global(crate::settings::SettingsPath(path.clone())));
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        cx.update(|_, cx| {
+            projects.update(cx, |m, cx| {
+                m.set_snapshot(crate::sidebar::plan::fixture(), cx);
+                m.update_doc(cx, |d| {
+                    d.set("groupBy", Some(crate::sidebar::state::GroupBy::Status))
+                });
+            })
+        });
+        frame(cx);
+        let painted = |cx: &mut VisualTestContext, key: &str| {
+            cx.debug_bounds(format!("sidebar-row-status:{key}").leak())
+                .is_some()
+        };
+        assert!(painted(cx, "todo"), "défauts d'abord");
+        let statuses = r##"{"workspaces": {"statuses": [
+            {"id": "doing", "label": "Doing", "color": "#112233"}
+        ]}}"##;
+        std::fs::write(&path, statuses).unwrap();
+        cx.update(|window, cx| shell.update(cx, |s, cx| s.reload_settings(window, cx)));
+        frame(cx);
+        assert!(painted(cx, "doing"), "statut réglé peint");
+        assert!(!painted(cx, "todo"), "défauts remplacés");
+    }
+
     /// Effacer et réinitialiser partent à leur place parmi les frappes ; sans démon, un avis et
     /// rien d'envoyé.
     #[gpui::test]
@@ -3177,6 +3216,29 @@ pub(crate) mod tests {
         assert!(collapsed(cx).is_empty());
     }
 
+    /// Tout replier puis tout déplier ne touche pas aux replis de lignée `children:` (C9 ; vert dès
+    /// l'écriture, C4).
+    #[gpui::test]
+    fn toggle_all_keeps_children_keys(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            m.update_doc(cx, |d| d.set("collapsed", Some(["children:w2"])))
+        });
+        frame(cx);
+        let collapsed =
+            |cx: &mut VisualTestContext| projects.read_with(cx, |m, _| m.state().collapsed);
+        cx.dispatch_action(ToggleAllProjects);
+        frame(cx);
+        assert!(collapsed(cx).contains("project:p-orca"));
+        assert!(collapsed(cx).contains("children:w2"), "repli");
+        cx.dispatch_action(ToggleAllProjects);
+        frame(cx);
+        let keys: Vec<String> = collapsed(cx).into_iter().collect();
+        assert_eq!(keys, ["children:w2"], "dépli");
+    }
+
     /// Barre de gauche masquée : F6 la saute ; la masquer quand elle a le focus le rend à la zone
     /// principale.
     #[gpui::test]
@@ -3194,6 +3256,77 @@ pub(crate) mod tests {
         cx.simulate_keystrokes(&format!("{} f6 f6", app_key("b")));
         frame(cx);
         assert_eq!(focused_region(&shell, cx), Some(Region::Sidebar));
+    }
+
+    /// « Tri passé en manuel » : clé posée, toast présent à 7,9 s, fermé à 8,1 s (C13 ; compté
+    /// parti à la fin de sa sortie animée).
+    #[gpui::test]
+    fn manual_sort_toast_lasts_eight_seconds(cx: &mut TestAppContext) {
+        use crate::sidebar::drag::{self, Switch};
+        use crate::sidebar::state::SortBy;
+        let (shell, cx) = setup(cx, "[]");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        cx.update(|_, cx| drag::to_manual(&projects, Switch::Sort(SortBy::Name), cx));
+        frame(cx);
+        let sort = |cx: &mut VisualTestContext| projects.read_with(cx, |m, _| m.state().sort_by);
+        assert_eq!(sort(cx), SortBy::Manual);
+        let count =
+            |cx: &mut VisualTestContext| cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(count(cx), 1);
+        cx.executor().advance_clock(Duration::from_millis(7900));
+        frame(cx);
+        assert_eq!(count(cx), 1, "à 7,9 s");
+        assert!(cx.debug_bounds("sidebar-sort-back").is_some());
+        // 8,1 s, puis la sortie animée de gpui-kit (200 ms).
+        cx.executor()
+            .advance_clock(Duration::from_millis(200 + 250));
+        frame(cx);
+        assert_eq!(count(cx), 0, "à 8,1 s");
+        // Un second toast n'est pas retiré par le minuteur du premier.
+        cx.update(|_, cx| drag::to_manual(&projects, Switch::Sort(SortBy::Name), cx));
+        frame(cx);
+        cx.executor().advance_clock(Duration::from_millis(4000));
+        cx.update(|_, cx| drag::to_manual(&projects, Switch::Sort(SortBy::Name), cx));
+        frame(cx);
+        cx.executor()
+            .advance_clock(Duration::from_millis(4100 + 250));
+        frame(cx);
+        assert_eq!(count(cx), 1, "le second reste");
+        let back = cx.debug_bounds("sidebar-sort-back").unwrap().center();
+        cx.simulate_click(back, gpui::Modifiers::none());
+        frame(cx);
+        assert_eq!(sort(cx), SortBy::Name, "Revenir à Nom");
+    }
+
+    /// Review Important 3 : une autre fenêtre devient active pendant les 8 s ; le minuteur retire
+    /// quand même le toast de la fenêtre qui l'a reçu.
+    #[gpui::test]
+    fn manual_toast_expires_in_its_own_window(cx: &mut TestAppContext) {
+        use crate::sidebar::drag::{self, Switch};
+        use crate::sidebar::state::SortBy;
+        let (shell, cx) = setup(cx, "[]");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        cx.update(|_, cx| drag::to_manual(&projects, Switch::Sort(SortBy::Name), cx));
+        frame(cx);
+        let count =
+            |cx: &mut VisualTestContext| cx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(count(cx), 1);
+        let other = cx.add_window(|window, cx| {
+            gpui_kit::component::Root::new(cx.new(|_| gpui::EmptyView), window, cx)
+        });
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| crate::menus::toast_window(cx)),
+            Some(other.into()),
+            "l'autre fenêtre est active"
+        );
+        cx.executor()
+            .advance_clock(Duration::from_millis(8000 + 450));
+        frame(cx);
+        assert_eq!(count(cx), 0, "retiré de la fenêtre d'origine");
     }
 }
 
@@ -3678,5 +3811,67 @@ mod daemon_tests {
     #[gpui::test]
     fn launch_pane_leaves_focus_to_sidebar(cx: &mut TestAppContext) {
         launch_race(cx, true);
+    }
+
+    /// Démon réel, tri « Récent » : un dépôt pose ses rangs et passe le tri en manuel ; « Revenir à
+    /// Récent » remet seulement la clé, les rangs restent.
+    #[gpui::test]
+    fn drop_switches_sort_and_offers_undo(cx: &mut TestAppContext) {
+        use crate::sidebar::drag::{self, DropEffect, Switch};
+        use crate::sidebar::state::SortBy;
+        use crate::test_support::{git_repo, wait};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git_repo(dir.path());
+        let Some((mut h, shell, project)) = with_project(cx, dir.path(), &repo, false) else {
+            return;
+        };
+        let projects = shell.read_with(h.cx, |s, _| s.projects.clone());
+        projects.update(h.cx, |m, cx| {
+            m.update_doc(cx, |d| d.set("sortBy", Some(SortBy::Recent)))
+        });
+        let id = snapshot(&mut h, &shell)
+            .unwrap()
+            .workspaces
+            .iter()
+            .find(|w| w.project_id == project)
+            .unwrap()
+            .id
+            .clone();
+        let effect = DropEffect::Ranks {
+            ranks: vec![v1::Rank {
+                kind: "workspace".into(),
+                id: id.clone(),
+                value: 5000.,
+            }],
+            switch: Some(Switch::Sort(SortBy::Recent)),
+        };
+        shell.update(h.cx, |s, cx| drag::apply(s, &effect, cx));
+        let rank = |h: &mut crate::test_support::Harness| {
+            snapshot(h, &shell)
+                .and_then(|s| s.workspaces.into_iter().find(|w| w.id == id))
+                .and_then(|w| w.manual_order)
+        };
+        let sort = |h: &mut crate::test_support::Harness| {
+            projects.read_with(h.cx, |m, _| m.state().sort_by)
+        };
+        wait(&mut h, "rang posé, tri manuel", |h| {
+            rank(h) == Some(5000.) && sort(h) == SortBy::Manual
+        });
+        wait(&mut h, "« Revenir à Récent »", |h| {
+            h.cx.debug_bounds("sidebar-sort-back").is_some()
+        });
+        // Entrée animée du toast finie (400 ms d'horloge de test).
+        h.cx.executor().advance_clock(Duration::from_millis(500));
+        crate::test_support::frame(h.cx);
+        let back = h.cx.debug_bounds("sidebar-sort-back").unwrap().center();
+        h.cx.simulate_click(back, gpui::Modifiers::none());
+        wait(&mut h, "tri remis", |h| sort(h) == SortBy::Recent);
+        assert_eq!(rank(&mut h), Some(5000.), "rangs gardés");
+        h.cx.executor().advance_clock(Duration::from_millis(250));
+        crate::test_support::frame(h.cx);
+        assert!(
+            h.cx.debug_bounds("sidebar-sort-back").is_none(),
+            "toast fermé"
+        );
     }
 }

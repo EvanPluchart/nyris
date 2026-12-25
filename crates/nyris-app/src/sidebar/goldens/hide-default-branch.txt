@@ -16,6 +16,7 @@ HEADER group:g-work "Work" 2
     WS w10
     WS gone gone
     WS Zeta
+    EXTERNAL p-orca 1
 HEADER project:p-ext "ext" 0
 HEADER project:p-shared "shared" 0
 HEADER project:p-empty "empty" 0
