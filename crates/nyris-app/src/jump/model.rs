@@ -286,6 +286,8 @@ pub(crate) fn filters(c: &Candidates) -> Vec<Filter> {
 pub(crate) enum QuickAction {
     NewTab,
     NewSpace,
+    /// Passe la palette en `Mode::NewWindow`.
+    OpenInNewWindow,
     /// Toujours l'espace affiché ; jamais « Hors projet ».
     DeleteSpace {
         id: String,
@@ -298,9 +300,19 @@ impl QuickAction {
         match self {
             Self::NewTab => "Nouvel onglet de terminal".into(),
             Self::NewSpace => "Nouvel espace…".into(),
+            Self::OpenInNewWindow => "Ouvrir dans une nouvelle fenêtre…".into(),
             Self::DeleteSpace { name, .. } => format!("Supprimer l'espace « {name} »…"),
         }
     }
+}
+
+/// Ce que la palette fait d'un espace choisi : l'afficher (`Jump`), ou l'ouvrir dans une nouvelle
+/// fenêtre (`NewWindow`, espaces seulement).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    #[default]
+    Jump,
+    NewWindow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -364,13 +376,16 @@ pub(crate) struct Section {
 pub(crate) struct TooLong;
 
 /// Sections montrées pour `query` sous `filter` ; chacune coupée à `shown[kind]` (défaut
-/// `SECTION_CAP`), suivie de « Voir plus (N) » s'il en reste N.
+/// `SECTION_CAP`), suivie de « Voir plus (N) » s'il en reste N. `Mode::NewWindow` : « Espaces
+/// récents » (champ vide) ou « Espaces » seulement, sans création ni actions.
 pub(crate) fn sections(
     c: &Candidates,
     query: &str,
     filter: &Filter,
     shown: &HashMap<Kind, usize>,
+    mode: Mode,
 ) -> Result<Vec<Section>, TooLong> {
+    let jump = mode == Mode::Jump;
     if query.len() > MAX_QUERY {
         return Err(TooLong);
     }
@@ -391,7 +406,9 @@ pub(crate) fn sections(
             .take(RECENT_TABS)
             .map(tab_row)
             .collect();
-        push(Kind::RecentTabs, tabs);
+        if jump {
+            push(Kind::RecentTabs, tabs);
+        }
         let spaces = c
             .recent_spaces
             .iter()
@@ -410,7 +427,7 @@ pub(crate) fn sections(
         |s| s.label.clone(),
         |s| s.keywords.clone(),
     );
-    if ranked.is_empty() {
+    if ranked.is_empty() && jump {
         let project = match filter {
             Filter::Project(id) => Some(id.clone()),
             _ => c
@@ -452,6 +469,9 @@ pub(crate) fn sections(
             shown,
         ),
     );
+    if !jump {
+        return Ok(out);
+    }
     if *filter == Filter::All {
         let projects = rank_by(
             query,
@@ -488,7 +508,11 @@ pub(crate) fn sections(
         .map(|t| tab_row(t))
         .collect();
     push(Kind::Tabs, cap(Kind::Tabs, tabs, shown));
-    let mut actions = vec![QuickAction::NewTab, QuickAction::NewSpace];
+    let mut actions = vec![
+        QuickAction::NewTab,
+        QuickAction::NewSpace,
+        QuickAction::OpenInNewWindow,
+    ];
     if let Some(s) = c
         .spaces
         .iter()
@@ -615,7 +639,7 @@ pub(crate) mod tests {
     #[test]
     fn empty_query_shows_recents() {
         let c = three_spaces();
-        let s = sections(&c, "", &Filter::All, &none()).unwrap();
+        let s = sections(&c, "", &Filter::All, &none(), Mode::Jump).unwrap();
         assert_eq!(kinds(&s), [Kind::RecentTabs, Kind::RecentSpaces]);
         // L'espace courant par `mru` (a1, courant, omis ; a3), ses autres dans l'ordre de la barre,
         // puis les récents (feat-a : b2, b1), puis les autres (main) : 6 au plus.
@@ -647,7 +671,7 @@ pub(crate) mod tests {
     fn typed_query_section_order() {
         let mut c = three_spaces();
         c.tabs[0].title = "outil".into();
-        let s = sections(&c, "o", &Filter::All, &none()).unwrap();
+        let s = sections(&c, "o", &Filter::All, &none(), Mode::Jump).unwrap();
         assert_eq!(
             kinds(&s),
             [
@@ -670,13 +694,35 @@ pub(crate) mod tests {
         assert!(groups.rows.iter().all(|r| r.detail == "Groupe"));
         let actions = section(&s, Kind::Actions);
         assert!(actions.rows.iter().all(|r| r.detail == "Action"));
+        assert!(
+            labels(actions).contains(&"Ouvrir dans une nouvelle fenêtre…"),
+            "{actions:#?}"
+        );
         assert_eq!(section(&s, Kind::Tabs).rows[0].label, "outil");
+    }
+
+    /// `Mode::NewWindow` : « api » → la seule section « Espaces » ; une saisie sans espace ne
+    /// propose pas de le créer ; champ vide → « Espaces récents » seulement.
+    #[test]
+    fn new_window_mode_lists_spaces_only() {
+        let c = three_spaces();
+        let s = sections(&c, "api", &Filter::All, &none(), Mode::NewWindow).unwrap();
+        assert_eq!(kinds(&s), [Kind::Spaces]);
+        assert!(
+            s[0].rows
+                .iter()
+                .all(|r| matches!(r.target, Target::Space(_)))
+        );
+        let s = sections(&c, "zzz", &Filter::All, &none(), Mode::NewWindow).unwrap();
+        assert!(s.is_empty(), "{s:#?}");
+        let s = sections(&c, "", &Filter::All, &none(), Mode::NewWindow).unwrap();
+        assert_eq!(kinds(&s), [Kind::RecentSpaces]);
     }
 
     #[test]
     fn spaces_grouped_by_project() {
         let c = three_spaces();
-        let s = sections(&c, "a", &Filter::All, &none()).unwrap();
+        let s = sections(&c, "a", &Filter::All, &none(), Mode::Jump).unwrap();
         let spaces = section(&s, Kind::Spaces);
         let projects: Vec<&str> = spaces.rows.iter().map(|r| r.detail.as_str()).collect();
         // Chaque projet d'un seul tenant.
@@ -706,7 +752,7 @@ pub(crate) mod tests {
         c.tabs[0].title = "serveur".into();
         c.tabs[0].dir = "api".into();
         c.tabs[1].title = "api".into();
-        let s = sections(&c, "api", &Filter::All, &none()).unwrap();
+        let s = sections(&c, "api", &Filter::All, &none(), Mode::Jump).unwrap();
         let tabs = section(&s, Kind::Tabs);
         assert_eq!(labels(tabs)[..2], ["api", "serveur"]);
         assert_eq!(tabs.rows[1].detail, "w2 · api");
@@ -715,7 +761,7 @@ pub(crate) mod tests {
     #[test]
     fn create_row_only_when_no_space_matches() {
         let c = three_spaces();
-        let s = sections(&c, "zzz", &Filter::All, &none()).unwrap();
+        let s = sections(&c, "zzz", &Filter::All, &none(), Mode::Jump).unwrap();
         assert_eq!(s[0].kind, Kind::Create);
         assert_eq!(
             s[0].rows,
@@ -730,9 +776,9 @@ pub(crate) mod tests {
         );
         // Sous un filtre de projet : ce projet.
         let lab = Filter::Project("p-lab".into());
-        let s = sections(&c, "zzz", &lab, &none()).unwrap();
+        let s = sections(&c, "zzz", &lab, &none(), Mode::Jump).unwrap();
         assert_eq!(s[0].rows[0].detail, "lab");
-        let s = sections(&c, "api", &Filter::All, &none()).unwrap();
+        let s = sections(&c, "api", &Filter::All, &none(), Mode::Jump).unwrap();
         assert!(!kinds(&s).contains(&Kind::Create));
     }
 
@@ -755,14 +801,14 @@ pub(crate) mod tests {
             });
         }
         let c = candidates(&snap, &[], &[], "");
-        let s = sections(&c, "wk", &Filter::All, &none()).unwrap();
+        let s = sections(&c, "wk", &Filter::All, &none(), Mode::Jump).unwrap();
         let spaces = section(&s, Kind::Spaces);
         assert_eq!(spaces.rows.len(), 51);
         let more = spaces.rows.last().unwrap();
         assert_eq!(more.label, "Voir plus (10)");
         assert_eq!(more.target, Target::More(Kind::Spaces));
         let shown = HashMap::from([(Kind::Spaces, SECTION_CAP + MORE_STEP)]);
-        let s = sections(&c, "wk", &Filter::All, &shown).unwrap();
+        let s = sections(&c, "wk", &Filter::All, &shown, Mode::Jump).unwrap();
         let spaces = section(&s, Kind::Spaces);
         assert_eq!(spaces.rows.len(), 60);
         assert!(
@@ -776,9 +822,9 @@ pub(crate) mod tests {
     #[test]
     fn query_over_2_kib_is_refused() {
         let c = three_spaces();
-        assert!(sections(&c, &"a".repeat(2048), &Filter::All, &none()).is_ok());
+        assert!(sections(&c, &"a".repeat(2048), &Filter::All, &none(), Mode::Jump).is_ok());
         assert_eq!(
-            sections(&c, &"a".repeat(2049), &Filter::All, &none()),
+            sections(&c, &"a".repeat(2049), &Filter::All, &none(), Mode::Jump),
             Err(TooLong)
         );
     }
@@ -788,7 +834,7 @@ pub(crate) mod tests {
         let c = three_spaces();
         // Groupe parent : ses projets (orca) et ceux de son sous-groupe (lab).
         let work = Filter::Group("g-work".into());
-        let s = sections(&c, "a", &work, &none()).unwrap();
+        let s = sections(&c, "a", &work, &none(), Mode::Jump).unwrap();
         assert!(!kinds(&s).contains(&Kind::Projects));
         assert!(!kinds(&s).contains(&Kind::Groups));
         let spaces = section(&s, Kind::Spaces);
@@ -803,10 +849,10 @@ pub(crate) mod tests {
         );
         // Projet : ses espaces seulement, récents compris.
         let lab = Filter::Project("p-lab".into());
-        let s = sections(&c, "", &lab, &none()).unwrap();
+        let s = sections(&c, "", &lab, &none(), Mode::Jump).unwrap();
         assert_eq!(kinds(&s), [Kind::RecentSpaces]);
         assert_eq!(labels(&s[0]), ["gitlab-mr", "lab"]);
-        let s = sections(&c, "a", &lab, &none()).unwrap();
+        let s = sections(&c, "a", &lab, &none(), Mode::Jump).unwrap();
         let spaces = section(&s, Kind::Spaces);
         assert!(spaces.rows.iter().all(|r| r.detail == "lab"));
     }

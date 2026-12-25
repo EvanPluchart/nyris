@@ -163,8 +163,9 @@ pub struct Shell {
     /// Lancement (`new`) : le premier panneau prendra le focus s'il est encore à la racine
     /// (`watch`).
     launch_focus: bool,
-    /// Titre posé sur la fenêtre, pour ne le reposer qu'à un changement.
-    window_title: String,
+    /// Titre posé sur la fenêtre, pour ne le reposer qu'à un changement ; nomme aussi son entrée du
+    /// menu « Fenêtre ».
+    pub(crate) window_title: String,
     /// La fenêtre s'est déjà branchée au démon : une reconnexion garde l'espace courant.
     attached: bool,
     /// Dernière activation envoyée au démon ; la suivante l'attend (ordre gardé).
@@ -451,6 +452,22 @@ impl Shell {
                         {
                             window.focus(&shell.read(cx).focus_handle.clone(), cx);
                         }
+                        // Barre focalisée : les actions de carte viseraient sa ligne sélectionnée ;
+                        // elle passe sur l'espace de la fenêtre d'onglets (N4).
+                        if let Some((.., shell)) = &shell {
+                            let sidebar = shell.read(cx).sidebar.clone();
+                            if sidebar.read(cx).focus_handle().contains_focused(window, cx) {
+                                let key = if space.is_empty() {
+                                    crate::sidebar::plan::OUT_OF_PROJECT.to_owned()
+                                } else {
+                                    format!("ws:{space}")
+                                };
+                                sidebar.update(cx, |v, cx| {
+                                    v.selected = Some(key);
+                                    cx.notify();
+                                });
+                            }
+                        }
                         window.dispatch_action(action, cx)
                     })
                     .ok();
@@ -705,7 +722,10 @@ impl Shell {
     /// la ligne sélectionnée dans la barre d'une complète. Montré par une complète : elle le
     /// déplace ; sinon une seule complète neuve sur lui, à côté de cette fenêtre.
     fn move_own_space(&mut self, cx: &mut Context<Self>) {
-        let space = self.current_space(cx);
+        // Sans zone (jamais attendu), `current_space` rendrait `""`, « Hors projet » : rien.
+        let Some(space) = self.shown_space(cx) else {
+            return;
+        };
         let full = self
             .link
             .read(cx)
@@ -745,6 +765,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Fenêtre d'onglets et son propre espace : elle ne lâche jamais sa zone (écran vide), c'est
+        // la complète de l'espace qui part, ou une neuve qui s'ouvre.
+        if self.kind == WinKind::Tabs && self.shown_space(cx).as_deref() == Some(space) {
+            self.move_own_space(cx);
+            return;
+        }
         if let Some(other) = self.shown_elsewhere(space, cx) {
             crate::windows::activate(other, cx);
             return;
@@ -1490,6 +1516,8 @@ impl Render for Shell {
         if title != self.window_title {
             window.set_window_title(&title);
             self.window_title = title.clone();
+            // La liste des fenêtres du menu « Fenêtre » suit, après ce rendu (`set_menus` diffère).
+            crate::menus::set_menus(cx);
         }
         let area = self.workspace.clone();
         let empty = area.as_ref().is_some_and(|ws| ws.read(cx).is_empty(cx));

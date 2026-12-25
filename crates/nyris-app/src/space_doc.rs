@@ -194,14 +194,17 @@ struct Held {
     touch: Option<String>,
 }
 
-/// Changement d'un onglet par l'app (titre, épingle, couleur, non-lu), gardé jusqu'à l'accusé du
-/// démon : rejoué sur un document relu d'ici là (`conflict`, autre client), sinon perdu.
+/// Changement d'un onglet par l'app (titre, épingle, couleur, non-lu, clé `window`), gardé jusqu'à
+/// l'accusé du démon : rejoué sur un document relu d'ici là (`conflict`, autre client), sinon perdu.
 #[derive(Clone, PartialEq)]
 enum TabEdit {
     Title(Option<String>),
     Pinned(bool),
     Color(Option<&'static str>),
     Unread,
+    /// `set_window`, ou la clé de ⌘T d'une fenêtre d'onglets ; vers une fenêtre fermée entre-temps,
+    /// pas rejouée.
+    Window(Option<String>),
 }
 
 impl TabEdit {
@@ -214,8 +217,9 @@ impl TabEdit {
         ]
     }
 
-    /// Posé sur l'onglet `id` de `doc` (absent : rien) ; vrai s'il change.
-    fn apply(&self, doc: &mut Doc, id: &str) -> bool {
+    /// Posé sur l'onglet `id` de `doc` (absent : rien) ; vrai s'il change. `live` : fenêtres
+    /// d'onglets vivantes.
+    fn apply(&self, doc: &mut Doc, id: &str, live: &dyn Fn(&str) -> bool) -> bool {
         let Some(tab) = doc.tab(id) else {
             return false;
         };
@@ -227,6 +231,9 @@ impl TabEdit {
             TabEdit::Pinned(pinned) => doc.set_pinned(id, *pinned),
             TabEdit::Color(color) => doc.set_color(id, *color),
             TabEdit::Unread => return doc.set_unread(id),
+            TabEdit::Window(w) => {
+                return w.as_deref().is_none_or(live) && doc.set_window(id, w.as_deref(), live);
+            }
         }
         true
     }
@@ -506,6 +513,7 @@ impl SpaceDoc {
     ) -> bool {
         let live = self.live();
         let live = |w: &str| live.contains(w);
+        let sent = self.sent;
         let moved = self.update(cx, |d| {
             let moved = d.set_window(tab, window, &live);
             if moved && window.is_some() {
@@ -515,6 +523,12 @@ impl SpaceDoc {
         });
         if !moved {
             return false;
+        }
+        // Gardée jusqu'à l'accusé de cette écriture (déjà partie : son rang), rejouée sur un
+        // `conflict` d'ici là.
+        self.pend(tab.to_owned(), TabEdit::Window(window.map(str::to_owned)));
+        if let Some(edit) = self.edits.last_mut().filter(|_| self.sent > sent) {
+            edit.2 = Some(self.sent);
         }
         if let Some(w) = window {
             self.windows.insert(w.to_owned(), Some(tab.to_owned()));
@@ -922,6 +936,12 @@ impl SpaceDoc {
             return false;
         };
         self.update(cx, |doc| doc.tab_mut(&tab).is_some_and(|t| f(&mut t.tree)))
+    }
+
+    /// Lecture seule posée telle quelle (tests).
+    #[cfg(test)]
+    pub(crate) fn set_read_only(&mut self, read_only: Option<ReadOnly>) {
+        self.read_only = read_only;
     }
 
     /// Arbre posé tel quel, en un onglet (tests).
@@ -1592,13 +1612,15 @@ impl SpaceDoc {
         };
         // Changements d'onglet pas encore accusés : rejoués sur le document relu (onglets encore là).
         if let (Format::V2, Ok(_), Some(doc)) = (self.format, &stored, &mut doc) {
+            let live = self.live();
+            let live = |w: &str| live.contains(w);
             for (tab, edit, _) in &self.edits {
                 // Non-lu d'un onglet montré par une portée : pas rejoué.
                 if *edit == TabEdit::Unread && shown_anywhere(doc, tab, &self.windows, &self.local)
                 {
                     continue;
                 }
-                edit.apply(doc, tab);
+                edit.apply(doc, tab, &live);
             }
         }
         // Activation retenue, pas encore écrite : rejouée sur le document relu (la structure d'un
@@ -1799,6 +1821,8 @@ impl SpaceDoc {
                     {
                         t.window = Some(w.clone());
                         doc.active = before.clone();
+                        // Rejouée sur un `conflict` (le relu adopte le terminal sans clé).
+                        self.pend(tab, TabEdit::Window(Some(w.clone())));
                     }
                 }
             }
@@ -2794,6 +2818,55 @@ mod doc_tests {
             .doc
             .read_with(cx, |doc, _| doc.shown(&w1()).map(|t| t.id.clone()));
         assert_eq!(shown, Some(new.id.clone()));
+    }
+
+    /// Clé `window` posée (« Déplacer vers… ») puis l'écriture refusée (`conflict`) : rejouée sur le
+    /// document relu et réécrite ; une fois accusée, plus rejouée (T5 M2/M4).
+    #[gpui::test]
+    fn window_key_survives_conflict(cx: &mut TestAppContext) {
+        let mut t = load_win(cx);
+        t.doc
+            .update(cx, |doc, cx| assert!(doc.set_window("t-a", Some("w1"), cx)));
+        assert_eq!(t.sent().len(), 1);
+        reload_after_conflict(&t, WIN, cx);
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1, "réécrit");
+        let d = parsed(&sent[0]);
+        assert_eq!(d.tab("t-a").unwrap().window.as_deref(), Some("w1"));
+        t.doc
+            .update(cx, |doc, _| doc.acked.store(doc.sent, Ordering::SeqCst));
+        reload_after_conflict(&t, WIN, cx);
+        let key = t.doc.read_with(cx, |doc, _| {
+            doc.doc.as_ref().unwrap().tab("t-a").unwrap().window.clone()
+        });
+        assert_eq!(key, None, "accusée : plus rejouée");
+    }
+
+    /// ⌘T dans `w1`, l'écriture refusée (`conflict`) : le relu adopte le terminal, sa clé rejouée ;
+    /// il reste dans `w1` (T5 M2/M4).
+    #[gpui::test]
+    fn cmd_t_window_key_survives_conflict(cx: &mut TestAppContext) {
+        let mut t = load_win(cx);
+        t.doc.update(cx, |doc, cx| {
+            let placement = Placement::Tab {
+                window: Some("w1".into()),
+            };
+            doc.insert("n".into(), placement, true, cx)
+        });
+        assert_eq!(t.sent().len(), 1);
+        let list: Vec<_> = ["a", "b", "d", "e", "n"]
+            .iter()
+            .map(|id| alive(id))
+            .collect();
+        t.doc.update(cx, |doc, cx| {
+            lock(&doc.written).clear();
+            doc.apply(WIN, &list, false, cx)
+        });
+        let sent = t.sent();
+        assert_eq!(sent.len(), 1, "réécrit");
+        let d = parsed(&sent[0]);
+        assert_eq!(d.tab("t-n").unwrap().window.as_deref(), Some("w1"));
+        assert_eq!(d.active.as_deref(), Some("t-b"));
     }
 
     /// Scission depuis `w1` dont l'onglet visé a fermé avant l'insertion : l'onglet neuf reste dans

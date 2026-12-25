@@ -320,6 +320,8 @@ impl Link {
             self.floating_in = Some(adopted.0.clone());
         }
         self.schedule_save(cx);
+        // L'entrée de la fenêtre nomme son nouvel identifiant.
+        crate::menus::set_menus(cx);
         Some(adopted)
     }
 
@@ -358,6 +360,8 @@ impl Link {
             if !window.is_window_active() {
                 return;
             }
+            // La coche de la liste des fenêtres suit l'active.
+            crate::menus::set_menus(cx);
             let id = link.window_of(window);
             if id.is_some() && link.windows.doc.focused != id {
                 link.windows.doc.focused = id;
@@ -392,6 +396,7 @@ impl Link {
                 _observe: [moved, activated],
             },
         );
+        crate::menus::set_menus(cx);
     }
 
     /// Identifiant de la fenêtre suivie `window`.
@@ -640,6 +645,7 @@ impl Link {
             return Closed::Untracked;
         };
         ws.open.remove(&id);
+        crate::menus::set_menus(cx);
         let tabs_of = ws
             .doc
             .windows
@@ -761,6 +767,24 @@ thread_local! {
     /// d'elle-même).
     pub(crate) static ACTIVATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static QUITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Entrée de la liste des fenêtres du menu « Fenêtre » : la fenêtre `id` du registre passe au
+/// premier plan. Hors de l'espace `nyris` : `no_json` la laisse au registre de gpui, où
+/// `every_command_has_label_and_category` exige que tout `nyris::*` soit une commande ; ni commande
+/// ni raccourci.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = windows, no_json)]
+pub(crate) struct FocusWindow {
+    pub id: String,
+}
+
+/// `FocusWindow` : la fenêtre `id` devant ; fermée entre-temps, rien.
+pub(crate) fn focus_window(id: &str, cx: &mut App) {
+    let handle = Link::global(cx).and_then(|l| l.read(cx).windows.open.get(id).map(|o| o.handle));
+    if let Some(handle) = handle {
+        activate(handle, cx);
+    }
 }
 
 /// Ramène la fenêtre `handle` au premier plan.
@@ -3323,6 +3347,49 @@ pub(crate) mod tests {
         assert_eq!(in_scope(cx, &b), ["t-l3"]);
     }
 
+    /// `move_space_to_new_window` appelé dans la fenêtre d'onglets B sur son propre espace (palette
+    /// « Ouvrir dans une nouvelle fenêtre… ») : B garde sa zone et t-l3 (jamais d'écran vide), c'est
+    /// la complète A qui lâche `lab`, une complète neuve le montre.
+    #[gpui::test]
+    fn move_own_space_by_call_keeps_tab_window(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (link, a) = on_lab(cx, &fake);
+        let b = to_new_window(cx, &link, "t-l3");
+        frame(cx, b.1);
+        in_win(cx, &b, |s, w, cx| s.move_space_to_new_window("lab", w, cx));
+        cx.run_until_parked();
+        let c = last_full(cx, &link, 3);
+        assert_eq!(shown(cx, &c).as_deref(), Some("lab"));
+        assert_ne!(shown(cx, &a).as_deref(), Some("lab"), "A a lâché lab");
+        assert!(area_of(cx, &b).is_some(), "B garde sa zone");
+        assert_eq!(in_scope(cx, &b), ["t-l3"]);
+    }
+
+    /// N4 : « Copier le chemin » depuis la fenêtre d'onglets B, la complète A sur `lab` avec sa barre
+    /// focalisée sur `api` : le chemin de `lab`, l'espace de B, pas celui de la ligne de A.
+    #[gpui::test]
+    fn card_action_from_tab_window_targets_its_space(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (link, a) = on_lab(cx, &fake);
+        let b = to_new_window(cx, &link, "t-l3");
+        let mut vcx = frame(cx, a.1);
+        let sidebar = a.2.read_with(&vcx, |s, _| s.sidebar.clone());
+        vcx.update(|window, cx| {
+            sidebar.update(cx, |v, cx| {
+                v.selected = Some("ws:api".into());
+                window.focus(v.focus_handle(), cx);
+            })
+        });
+        frame(cx, b.1);
+        in_win(cx, &b, |s, w, cx| {
+            w.focus(&s.focus_handle.clone(), cx);
+            w.dispatch_action(Box::new(crate::commands::CopyWorkspacePath), cx);
+        });
+        cx.run_until_parked();
+        let copied = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some("/r/lab"));
+    }
+
     /// Déplacer `lab` alors que t-l3 vit dans la fenêtre d'onglets B : la nouvelle complète C montre
     /// t-l1 et t-l2, B garde t-l3, A revient sur `api` ; aucun terminal créé ni tué, chaque fenêtre
     /// montre un onglet.
@@ -3342,6 +3409,16 @@ pub(crate) mod tests {
         settled(cx, &link);
         assert_eq!(shown(cx, &c).as_deref(), Some("lab"));
         assert_eq!(in_scope(cx, &c), ["t-l1", "t-l2"]);
+        // t-l3 n'est monté qu'une fois : dans B, pas aussi dans C.
+        let mounts = |cx: &mut TestAppContext, w: &Win| {
+            w.2.read_with(cx, |s, cx| {
+                s.areas
+                    .get("ws:lab")
+                    .is_some_and(|a| a.read(cx).views.contains_key("l3"))
+            })
+        };
+        assert!(!mounts(cx, &c), "t-l3 monté dans C");
+        assert!(mounts(cx, &b), "t-l3 monté dans B");
         assert!(shown_tab(cx, &c).is_some(), "C montre un onglet");
         assert_eq!(in_scope(cx, &b), ["t-l3"]);
         assert_eq!(shown_tab(cx, &b).as_deref(), Some("t-l3"));
@@ -3929,6 +4006,41 @@ pub(crate) mod tests {
         assert_eq!(fake.asked("LayoutSet:ws:lab"), 0);
         let texts = crate::tab_area::READ_ONLY_TOASTS.with(|t| t.take());
         assert_eq!(texts, [ReadOnly::TooNew.text()]);
+    }
+
+    /// C lâché sur la fenêtre d'onglets `w-2` de `lab`, le document passé en lecture seule (version
+    /// plus récente) : rien d'écrit, aucune fenêtre devant, le toast « version plus récente » tel
+    /// quel (T5 M3). Un document lu trop récent n'a pas de clé `window` (la fenêtre d'onglets se
+    /// viderait) : la lecture seule est posée après l'ouverture.
+    #[gpui::test]
+    fn tear_off_onto_window_read_only_does_nothing(cx: &mut TestAppContext) {
+        let doc = tear_doc(
+            r#",{"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l2",
+            "bounds":{"x":1300,"y":100,"w":600,"h":500},"state":"windowed"}"#,
+        );
+        let fake = tabs_fake(cx, r#","window":"w-2""#, Some(&doc));
+        let (link, ws) = torn(cx, &fake, 2);
+        let (a, t) = (&ws[0], &ws[1]);
+        assert_eq!(in_scope(cx, a), ["t-l1", "t-l3"]);
+        lab_doc(cx, &link).update(cx, |d, _| d.set_read_only(Some(ReadOnly::TooNew)));
+        crate::tab_area::READ_ONLY_TOASTS.with(|t| t.borrow_mut().clear());
+        let before = tear_counts(&fake);
+        let activated = ACTIVATED.with(|n| n.get());
+        drag_out(cx, a, "tab-1", at(1500., 300.));
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(in_scope(cx, a), ["t-l1", "t-l3"]);
+        assert_eq!(in_scope(cx, t), ["t-l2"]);
+        assert_eq!(wins(cx, &link).len(), 2, "aucune fenêtre");
+        assert_eq!(ACTIVATED.with(|n| n.get()), activated, "aucune devant");
+        assert_eq!(tear_counts(&fake), before, "rien d'écrit");
+        // Un avis par zone du document (A et `w-2`) : le doublon est noté au rapport T7.
+        let texts = crate::tab_area::READ_ONLY_TOASTS.with(|t| t.take());
+        assert!(!texts.is_empty(), "toast lecture seule");
+        assert!(
+            texts.iter().all(|t| *t == ReadOnly::TooNew.text()),
+            "{texts:?}"
+        );
     }
 
     /// Fenêtre d'onglets `w-2` (sans barre de gauche : son premier onglet touche le bord) tenant B

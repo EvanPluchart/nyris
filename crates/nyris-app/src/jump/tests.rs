@@ -431,7 +431,7 @@ fn rows_are_labelled(cx: &mut TestAppContext) {
     frame(cx);
     let expected: Vec<String> = view.read_with(cx, |v, _| {
         let c = v.candidates.as_ref().unwrap();
-        model::sections(c, "", &Filter::All, &HashMap::new())
+        model::sections(c, "", &Filter::All, &HashMap::new(), model::Mode::Jump)
             .unwrap()
             .iter()
             .flat_map(|s| s.rows.iter())
@@ -466,4 +466,169 @@ fn rows_are_labelled(cx: &mut TestAppContext) {
     // Une seule ligne sélectionnée, la première : aucun nœud en double.
     assert_eq!(chosen.len(), 1, "{chosen:#?}");
     assert_eq!(chosen[0]["label"], expected[0].as_str());
+}
+
+// --- J4c, tâche 7 : « Ouvrir dans une nouvelle fenêtre… » ---
+
+mod new_window {
+    use gpui::TestAppContext;
+
+    use super::super::model::{Mode, QuickAction, Target};
+    use super::super::{JumpPalette, open_jump_palette};
+    use super::OPEN;
+    use crate::daemon_link::PALETTE_LOAD_WAIT;
+    use crate::windows::tests::{Win, first, frame, in_win, launched, new_win, show, spaces_fake};
+    use gpui::Entity;
+    use gpui_kit::component::IndexPath;
+
+    fn shown(cx: &mut TestAppContext, win: &Win) -> Option<String> {
+        win.2.read_with(cx, |s, cx| s.shown_space(cx))
+    }
+
+    fn count(cx: &mut TestAppContext, link: &Entity<crate::daemon_link::Link>) -> usize {
+        link.read_with(cx, |l, _| l.shells().len())
+    }
+
+    /// ⌘J dans `win`, liste figée.
+    fn palette_in(cx: &mut TestAppContext, win: &Win) -> Entity<JumpPalette> {
+        OPEN.with(|c| c.borrow_mut().take());
+        in_win(cx, win, open_jump_palette);
+        frame(cx, win.1);
+        cx.executor().advance_clock(PALETTE_LOAD_WAIT);
+        cx.run_until_parked();
+        let view = OPEN.with(|c| c.borrow().clone()).expect("palette ouverte");
+        assert!(view.read_with(cx, |v, _| v.candidates.is_some()), "figée");
+        view
+    }
+
+    /// Dans `win` : « Ouvrir dans une nouvelle fenêtre… » validée, puis `space` tapé, sa ligne
+    /// surlignée et Entrée.
+    fn open_in_new_window(cx: &mut TestAppContext, win: &Win, space: &str) {
+        let view = palette_in(cx, win);
+        cx.update(|cx| {
+            win.1
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| {
+                        v.confirm(Target::Action(QuickAction::OpenInNewWindow), window, cx)
+                    })
+                })
+                .unwrap()
+        });
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.mode, Mode::NewWindow);
+            assert_eq!(v.state.read(cx).query(cx), "");
+        });
+        let mut vcx = frame(cx, win.1);
+        vcx.simulate_input(space);
+        vcx.run_until_parked();
+        let row = Target::Space(space.to_owned());
+        let at = view.read_with(&vcx, |v, _| {
+            v.rows.iter().enumerate().find_map(|(s, rows)| {
+                Some(IndexPath::new(rows.iter().position(|t| *t == row)?).section(s))
+            })
+        });
+        assert!(at.is_some(), "ligne de {space}");
+        vcx.update(|window, cx| {
+            let state = view.read(cx).state.clone();
+            state.update(cx, |s, cx| s.set_selected_index(at, window, cx));
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+    }
+
+    /// A sur `lab` ; l'action, puis « api », Entrée : une fenêtre neuve sur `api`, A inchangée.
+    #[gpui::test]
+    fn palette_opens_space_in_new_window(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        open_in_new_window(cx, &a, "api");
+        crate::daemon_link::tests::until(cx, "fenêtre neuve sur api", |cx| {
+            count(cx, &link) == 2
+                && link
+                    .read_with(cx, |l, _| l.shells())
+                    .last()
+                    .is_some_and(|c| {
+                        c.2.read_with(cx, |s, cx| s.shown_space(cx)).as_deref() == Some("api")
+                    })
+        });
+        assert_eq!(shown(cx, &a).as_deref(), Some("lab"));
+    }
+
+    /// A passée par `api`, sur `lab` ; `lab` choisi : il part dans une fenêtre neuve, A revient à
+    /// `api`.
+    #[gpui::test]
+    fn palette_new_window_on_current_space_moves_it(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "api");
+        show(cx, &a, "lab");
+        open_in_new_window(cx, &a, "lab");
+        crate::daemon_link::tests::until(cx, "lab dans une fenêtre neuve", |cx| {
+            count(cx, &link) == 2
+                && link
+                    .read_with(cx, |l, _| l.shells())
+                    .last()
+                    .is_some_and(|c| {
+                        c.2.read_with(cx, |s, cx| s.shown_space(cx)).as_deref() == Some("lab")
+                    })
+        });
+        assert_eq!(shown(cx, &a).as_deref(), Some("api"));
+    }
+
+    /// `api` montré par B ; choisi depuis A : B passe devant, aucune fenêtre de plus.
+    #[gpui::test]
+    fn palette_new_window_on_space_elsewhere_focuses(cx: &mut TestAppContext) {
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let b = new_win(cx, &link);
+        show(cx, &b, "api");
+        let before = crate::windows::ACTIVATED.with(|n| n.get());
+        open_in_new_window(cx, &a, "api");
+        cx.run_until_parked();
+        assert_eq!(count(cx, &link), 2, "aucune fenêtre de plus");
+        assert!(
+            crate::windows::ACTIVATED.with(|n| n.get()) > before,
+            "B devant"
+        );
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(b.1));
+        assert_eq!(shown(cx, &a).as_deref(), Some("lab"));
+        assert_eq!(shown(cx, &b).as_deref(), Some("api"));
+    }
+}
+
+/// L'action, puis Échap, puis ⌘J : champ vide, mode `Jump`, ses sections (« Onglets récents »
+/// d'abord).
+#[gpui::test]
+fn escape_resets_new_window_mode(cx: &mut TestAppContext) {
+    let terminals = vec![in_space("x", "w10"), in_space("y", "w10")];
+    let (_shell, _asked, _dir, cx) = shell_on(cx, "w2", &[("ws:w10", W10)], terminals);
+    let view = open_loaded(cx);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.confirm(Target::Action(QuickAction::OpenInNewWindow), window, cx)
+        })
+    });
+    frame(cx);
+    assert!(spaces::dialog_open(cx));
+    assert_eq!(view.read_with(cx, |v, _| v.mode), model::Mode::NewWindow);
+    cx.simulate_keystrokes("escape");
+    frame(cx);
+    assert!(!spaces::dialog_open(cx));
+    let view = open_loaded(cx);
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.mode, model::Mode::Jump);
+        assert_eq!(v.state.read(cx).query(cx), "");
+        let c = v.candidates.as_ref().unwrap();
+        let kinds: Vec<Kind> = model::sections(c, &v.query, &v.filter, &v.shown, v.mode)
+            .unwrap()
+            .iter()
+            .map(|s| s.kind)
+            .collect();
+        assert_eq!(kinds.first(), Some(&Kind::RecentTabs), "{kinds:?}");
+    });
 }

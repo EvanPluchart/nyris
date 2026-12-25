@@ -944,7 +944,7 @@ complète » (§5.2), et une fenêtre d'onglets a le sien dans `ui.windows` (`ac
       - `GoToWorkspace1`–`9` (`go_to_workspace`) et `NextWorkspace`/`PrevWorkspace` (`step_workspace`), avant
         `nav_plan`, que la fenêtre d'onglets n'a pas ;
       - `HistoryBack`/`HistoryForward` ;
-      - `NewWorkspace` et `MoveSpaceToNewWindow` ;
+      - `NewWorkspace` (`MoveSpaceToNewWindow`, lui, n'est pas transmise : `move_own_space` vise l'espace de la fenêtre d'onglets, revue de fusion A/B) ;
       - les actions d'espace du menu de carte (`cmd::*` de `sidebar/menu.rs`), dont la cible serait sinon l'espace
         de la fenêtre d'onglets.
     - Palette ⌘J dans une fenêtre d'onglets : une ligne d'espace (`Target::Space`) appelle
