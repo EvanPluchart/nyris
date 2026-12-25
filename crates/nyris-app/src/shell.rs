@@ -538,6 +538,46 @@ impl Shell {
         )
     }
 
+    /// Titre de la fenêtre (`windows::title`) : nom de l'espace affiché et titre de son onglet
+    /// actif ; `● ` si un onglet de l'espace est non lu ou, fenêtre complète, un espace qu'aucune
+    /// fenêtre ne montre (disparu ou de projet masqué exclus : rien ne l'effacerait).
+    fn title(&self, cx: &App) -> String {
+        use crate::windows::title::window_title;
+        let area = self.workspace.as_ref().map(|ws| ws.read(cx));
+        let doc = area.and_then(|a| a.doc.read(cx).doc.as_ref());
+        let tab = area
+            .zip(doc.and_then(|d| d.active.as_deref()))
+            .map(|(a, tab)| a.tab_title(tab, cx))
+            .filter(|t| !t.is_empty());
+        let snap = self.projects.read(cx).snapshot();
+        let space = self.shown_space(cx);
+        let name = space.as_deref().and_then(|id| match id {
+            "" => Some("Hors projet".to_owned()),
+            id => snap?
+                .workspaces
+                .iter()
+                .find(|w| w.id == id)
+                .map(crate::sidebar::plan::label),
+        });
+        let tab_unread = doc.is_some_and(|d| d.tabs.iter().any(|t| t.unread));
+        let space_unread = self.kind == WinKind::Full
+            && snap.is_some_and(|snap| {
+                let shown = self.link.read(cx).shown_spaces();
+                snap.workspaces.iter().any(|w| {
+                    w.unread
+                        && !shown.contains(&w.id)
+                        && space.as_deref() != Some(w.id.as_str())
+                        && crate::jump::model::live(snap, &w.id)
+                })
+            });
+        window_title(
+            self.kind,
+            name.as_deref(),
+            tab.as_deref(),
+            tab_unread || space_unread,
+        )
+    }
+
     /// `shown_space`, l'état vide lu comme « Hors projet » (projet ou dossier par défaut).
     pub(crate) fn current_space(&self, cx: &App) -> String {
         self.shown_space(cx).unwrap_or_default()
@@ -646,10 +686,11 @@ impl Shell {
         use crate::sidebar::menu::{Target, target};
         let sidebar = self.sidebar.read(cx);
         let in_bar = sidebar.focus_handle().contains_focused(window, cx);
-        let out_row = sidebar.selected.as_deref() == Some("out");
-        // « Hors projet » n'est pas dans l'instantané : `target` ne le rend jamais.
+        let out_row = sidebar.selected.as_deref() == Some(crate::sidebar::plan::OUT_OF_PROJECT);
+        // « Hors projet » n'est pas dans l'instantané : `target` ne le rend jamais. Un espace
+        // disparu : rien, comme son menu (`menu::window_items`).
         let space = match target(self, window, cx) {
-            Some(Target::Space(ws)) => Some(ws.id),
+            Some(Target::Space(ws)) => ws.gone_at.is_none().then_some(ws.id),
             Some(Target::Project(_)) => None,
             None if in_bar => out_row.then(String::new),
             None => self.shown_space(cx),
@@ -1411,11 +1452,8 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.probe_while_a11y(window, cx);
         let hints = self.hints(window, cx);
-        let title = self
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.read(cx).active_title(cx))
-            .unwrap_or_else(|| "Nyris".into());
+        // Une seule chaîne : titre système (VoiceOver, menu « Fenêtre ») et barre intérieure.
+        let title = self.title(cx);
         if title != self.window_title {
             window.set_window_title(&title);
             self.window_title = title.clone();
@@ -1843,7 +1881,10 @@ fn title_bar(hints: &Hints, title: &str, cx: &mut Context<Shell>) -> impl IntoEl
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(title.to_owned()),
+                    .child(gpui::Text::new(
+                        "window-title".into(),
+                        title.to_owned().into(),
+                    )),
             )
             .when_some(hints.palette.clone(), |bar, keys| {
                 bar.child(
@@ -6122,5 +6163,136 @@ mod switcher_tests {
         assert!(focused(&mut f, "b"), "⌘] : second panneau");
         press(&mut f, "cmd-[", FocusPrevPane);
         assert!(focused(&mut f, "a"), "⌘[ : premier panneau");
+    }
+}
+
+/// Titre de la fenêtre et indicateur (J4c T6), sur le faux démon des fenêtres.
+#[cfg(test)]
+mod title_tests {
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use nyris_protocol::v1;
+
+    use super::Shell;
+
+    /// Titre système de la fenêtre, lu sans la forcer à se repeindre.
+    fn system_title(cx: &mut TestAppContext, win: &crate::windows::tests::Win) -> String {
+        cx.run_until_parked();
+        VisualTestContext::from_window(win.1, cx)
+            .window_title()
+            .unwrap_or_default()
+    }
+
+    /// Instantané du faux démon sans espace non lu (`w2` l'est dans `plan::fixture`).
+    fn all_read(cx: &mut TestAppContext, shell: &Entity<Shell>) {
+        let mut snap = crate::sidebar::plan::fixture();
+        for w in &mut snap.workspaces {
+            w.unread = false;
+        }
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| m.set_snapshot(snap, cx));
+    }
+
+    /// Sonnerie dans l'onglet caché de `api` : « ● api — Serveur » ; l'onglet activé, plus de « ● ».
+    #[gpui::test]
+    fn unread_hidden_tab_marks_title(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::{Fake, in_space, registered, until};
+        use crate::windows::tests::{first, in_win, launched, show};
+        const API: &str = r#"{"v":2,"tabs":[
+            {"id":"t-a1","title":"Serveur","tree":{"terminal":"a1","active":true}},
+            {"id":"t-a2","tree":{"terminal":"a2","active":true}}],"active":"t-a1"}"#;
+        let fake = Fake::new(
+            cx,
+            &[("ws:api", API)],
+            vec![in_space("a1", "api"), in_space("a2", "api")],
+        );
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "api");
+        all_read(cx, &a.2);
+        until(cx, "titre de api", |cx| {
+            system_title(cx, &a) == "api — Serveur"
+        });
+        let bell = v1::Event {
+            kind: Some(v1::event::Kind::TerminalBell(v1::TerminalBell {
+                terminal_id: "a2".into(),
+            })),
+        };
+        let doc = registered(&link, "ws:api", cx);
+        doc.update(cx, |d, cx| {
+            d.on_event(&bell, cx);
+        });
+        until(cx, "indicateur", |cx| {
+            system_title(cx, &a) == "● api — Serveur"
+        });
+        in_win(cx, &a, |s, w, cx| {
+            let area = s.workspace.clone().unwrap();
+            area.update(cx, |area, cx| area.activate("t-a2".into(), w, cx));
+        });
+        until(cx, "lu", |cx| !system_title(cx, &a).starts_with('●'));
+        assert!(system_title(cx, &a).starts_with("api — "));
+    }
+
+    /// `w2` non lu, montré par aucune fenêtre : « ● » dans A ; montré par B, plus de « ● ».
+    #[gpui::test]
+    fn unread_space_marks_title_unless_shown(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::until;
+        use crate::windows::tests::{first, launched, new_win, show, spaces_fake};
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        until(cx, "indicateur", |cx| {
+            system_title(cx, &a).starts_with("● lab")
+        });
+        let b = new_win(cx, &link);
+        show(cx, &b, "w2");
+        until(cx, "montré par B", |cx| {
+            system_title(cx, &a).starts_with("lab")
+        });
+        assert!(!system_title(cx, &b).starts_with('●'), "son propre espace");
+    }
+
+    /// Espace non lu disparu (`gone`) ou d'un projet masqué (`old`) : pas de « ● », rien ne
+    /// l'effacerait.
+    #[gpui::test]
+    fn unread_dead_space_never_marks_title(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::until;
+        use crate::windows::tests::{first, launched, show, spaces_fake};
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let mut snap = crate::sidebar::plan::fixture();
+        for w in &mut snap.workspaces {
+            w.unread = matches!(w.id.as_str(), "gone" | "old");
+        }
+        let projects = a.2.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| m.set_snapshot(snap, cx));
+        until(cx, "titre", |cx| system_title(cx, &a).starts_with("lab"));
+    }
+
+    /// La barre de titre intérieure dit la même chaîne que le titre système (accessibilité comprise).
+    #[gpui::test]
+    fn inner_title_bar_matches_window_title(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::until;
+        use crate::windows::tests::{first, frame, launched, show, spaces_fake};
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        until(cx, "titre", |cx| system_title(cx, &a).contains("lab"));
+        let title = system_title(cx, &a);
+        let mut vcx = frame(cx, a.1);
+        vcx.simulate_accessibility_activation();
+        let mut vcx = frame(cx, a.1);
+        let (nodes, _) = crate::test_support::a11y_tree(&mut vcx);
+        let labels: Vec<&str> = crate::test_support::a11y_role(&nodes, "Label")
+            .iter()
+            .filter_map(|n| n["value"].as_str())
+            .collect();
+        assert!(
+            labels.contains(&title.as_str()),
+            "{title:?} dans {labels:?}"
+        );
     }
 }

@@ -440,7 +440,9 @@ impl TabArea {
         self.views.get(self.tree(cx)?.active()?).cloned()
     }
 
-    /// Titre du panneau actif (fenêtre, barre de titre) : choisi, sinon celui du programme.
+    /// Titre du panneau actif : choisi, sinon celui du programme (le titre de la fenêtre passe
+    /// par `tab_title`, qui le reprend).
+    #[cfg(test)]
     pub fn active_title(&self, cx: &App) -> Option<String> {
         let view = self.active_view(cx)?.read(cx);
         let title = view
