@@ -306,13 +306,19 @@ pub(crate) fn finish(
             // Échec : la ligne en attente le montre, avec Réessayer et Fermer.
             return;
         };
-        operations::warnings_toast("Espace créé, avec des avertissements", &result.warnings, cx);
+        // Commandes d'onglet non lancées : leur propre toast, avec « Revoir », ou celui du setup sauté.
+        let (tabs_not_run, warnings): (Vec<String>, Vec<String>) =
+            (result.warnings.iter().cloned()).partition(|w| w == "default_tabs_not_run");
+        operations::warnings_toast("Espace créé, avec des avertissements", &warnings, cx);
         // Connexion actuelle : celle du lancement est morte après une reconnexion.
         let live = shell.upgrade().and_then(|s| s.read(cx).connection(cx));
         let conn = live.unwrap_or(conn);
+        let id = result.workspace_id.clone();
         if result.setup_skipped == "setup_trust_mismatch" {
-            let id = result.workspace_id.clone();
             trust::changed_toast(shell.clone(), conn.clone(), id, approved, cx);
+        } else if !tabs_not_run.is_empty() && result.setup_skipped.is_empty() {
+            let text = "Commandes des onglets par défaut non lancées";
+            trust::review_toast(text, shell.clone(), conn.clone(), id, approved, cx);
         }
         if !activate || result.workspace_id.is_empty() {
             return;
@@ -1600,6 +1606,48 @@ pub(crate) mod tests {
         frame(cx);
         assert_eq!(toasts(cx), 1);
         assert!(cx.debug_bounds("trust-review").is_some());
+    }
+
+    /// `OperationDone` d'une création dont les commandes d'onglet ne sont pas parties : un seul toast,
+    /// avec « Revoir », jamais le code dans celui des avertissements.
+    fn tabs_not_run(cx: &mut TestAppContext, skipped: &str) {
+        let (conn, _dir) = fake(cx, &WORKTREE);
+        let (shell, cx) = shell_on(cx, conn.clone(), "w2");
+        let done = v1::OperationDone {
+            op_id: "op".into(),
+            outcome: Some(Outcome::Result(v1::OperationResult {
+                workspace_id: "api".into(),
+                warnings: vec!["default_tabs_not_run".into()],
+                setup_skipped: skipped.into(),
+                ..Default::default()
+            })),
+        };
+        cx.update(|window, cx| {
+            let handle = window.window_handle();
+            finish(
+                shell.downgrade(),
+                conn,
+                handle,
+                "w2".into(),
+                false,
+                String::new(),
+            )(done, cx)
+        });
+        frame(cx);
+        assert_eq!(toasts(cx), 1);
+        assert!(cx.debug_bounds("trust-review").is_some());
+    }
+
+    /// Commandes des onglets par défaut non lancées : leur toast, avec « Revoir ».
+    #[gpui::test]
+    fn default_tabs_not_run_toast(cx: &mut TestAppContext) {
+        tabs_not_run(cx, "");
+    }
+
+    /// Setup sauté en plus : le toast du setup suffit.
+    #[gpui::test]
+    fn default_tabs_not_run_with_skipped_setup(cx: &mut TestAppContext) {
+        tabs_not_run(cx, "setup_trust_mismatch");
     }
 
     /// Autre projet : la case du setup reprend sa politique (ici `skip-by-default`).

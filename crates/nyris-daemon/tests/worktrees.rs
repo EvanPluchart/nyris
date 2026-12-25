@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use nyris_protocol::v1::{self, ClientKind, request::Method, response};
 use nyris_runtime::Paths;
-use nyris_runtime::client::{ClientError, CloneReply, Connection, connect};
+use nyris_runtime::client::{ClientError, CloneReply, Connection, TerminalUpdate, connect};
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -922,4 +922,236 @@ async fn archive_commit_on_detached_head_saved() {
     common::git(&f.repo, &["merge-base", "--is-ancestor", &sha, saved]);
     common::git(&f.repo, &["rev-parse", "--verify", "-q", "refs/heads/lie"]);
     assert!(!f.path.exists());
+}
+
+/// Onglets par défaut : la commande de « Dev » affiche `nyris-ok` ; « Tests » n'en a pas.
+const TABS: &str = "defaultTabs:\n  - title: Dev\n    command: \"printf 'nyris-%s\\\\n' ok\"\n    \
+                    color: \"#22c55e\"\n  - title: Tests\n";
+
+/// Terminaux d'onglet par défaut de l'espace `ws` (titrés), dans l'ordre de création.
+async fn tab_terminals(conn: &Connection, ws: &str) -> Vec<v1::TerminalInfo> {
+    let list = conn.terminal_list().await.unwrap();
+    let ours = |t: &v1::TerminalInfo| t.workspace_id == ws && !t.tab_title.is_empty();
+    list.into_iter().filter(ours).collect()
+}
+
+/// Historique et écran du terminal `id`, d'un instantané.
+async fn screen(conn: &Connection, id: &str) -> String {
+    let mut stream = conn.terminal_attach(id, 0, 0).await.unwrap();
+    let Some(TerminalUpdate::Snapshot(s)) = timeout(WAIT, stream.next()).await.unwrap() else {
+        panic!("instantané attendu");
+    };
+    let grid = s.primary.unwrap_or_default();
+    let rows = grid.scrollback.iter().rev().chain(&grid.rows);
+    let text = |r: &v1::Row| r.runs.iter().map(|r| r.text.as_str()).collect::<String>();
+    rows.map(text).collect::<Vec<_>>().join("\n")
+}
+
+/// Relu à chaque événement (repères OSC 133 compris) jusqu'à ce que `ok` le dise.
+async fn until<T>(conn: &Connection, what: &str, read: impl AsyncFn() -> Option<T>) -> T {
+    let mut events = conn.events();
+    let found = timeout(WAIT, async {
+        loop {
+            if let Some(found) = read().await {
+                return found;
+            }
+            // `Lagged` réveille aussi.
+            let _ = events.recv().await;
+        }
+    });
+    found
+        .await
+        .unwrap_or_else(|_| panic!("{what} : pas vu en {WAIT:?}"))
+}
+
+/// Écran du terminal `id` une fois qu'il montre `text`.
+async fn showing(conn: &Connection, id: &str, text: &str) -> String {
+    let read = async || Some(screen(conn, id).await).filter(|s| s.contains(text));
+    until(conn, text, read).await
+}
+
+/// Une fois le shell de `id` prêt, un repère tapé par le test s'affiche ; rend l'écran d'alors.
+async fn typed_marker(conn: &Connection, id: &str) -> String {
+    let ready = async || {
+        let list = conn.terminal_list().await.unwrap();
+        list.iter()
+            .any(|t| t.terminal_id == id && t.shell_ready)
+            .then_some(())
+    };
+    until(conn, "shell prêt", ready).await;
+    conn.terminal_input(id, b"printf 'fin-%s\\n' test\r")
+        .await
+        .unwrap();
+    showing(conn, id, "fin-test").await
+}
+
+/// Setup approuvé : « Dev » puis « Tests », titre et couleur en indices, le terminal « Setup » à part ;
+/// la commande de « Dev » part une fois, à la première invite.
+#[tokio::test]
+async fn default_tabs_open_in_order_with_hints() {
+    let mut home = Home::new().await;
+    let f = home
+        .with_worktree("wt", &format!("{}{TABS}", yaml("true")))
+        .await;
+    let req = v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: "a".into(),
+        setup: "run".into(),
+        approved_setup_hash: f.hash().await,
+        ..Default::default()
+    };
+    let result = created(&f.conn, req).await;
+    assert!(result.warnings.is_empty(), "{result:?}");
+    let tabs = tab_terminals(&f.conn, &result.workspace_id).await;
+    let hints: Vec<_> = tabs
+        .iter()
+        .map(|t| (t.tab_title.as_str(), t.tab_color.as_str(), t.background))
+        .collect();
+    assert_eq!(hints, [("Dev", "green", true), ("Tests", "", true)]);
+    set_up(&f.conn, &result.workspace_id).await;
+    let dev = &tabs[0].terminal_id;
+    showing(&f.conn, dev, "nyris-ok").await;
+    let screen = typed_marker(&f.conn, dev).await;
+    assert_eq!(screen.matches("nyris-ok").count(), 1, "{screen}");
+}
+
+/// Rien d'approuvé, setup sauté : les onglets s'ouvrent, sans leur commande.
+#[tokio::test]
+async fn untrusted_default_tabs_open_without_command() {
+    let mut home = Home::new().await;
+    let f = home
+        .with_worktree("wt", &format!("{}{TABS}", yaml("true")))
+        .await;
+    let req = v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: "a".into(),
+        setup: "skip".into(),
+        ..Default::default()
+    };
+    let result = created(&f.conn, req).await;
+    assert_eq!(result.warnings, ["default_tabs_not_run"], "{result:?}");
+    assert_eq!(result.setup_skipped, "");
+    let tabs = tab_terminals(&f.conn, &result.workspace_id).await;
+    assert_eq!(tabs.len(), 2, "{tabs:?}");
+    let screen = typed_marker(&f.conn, &tabs[0].terminal_id).await;
+    assert!(!screen.contains("nyris-ok"), "{screen}");
+}
+
+/// Commande approuvée sur la branche principale, changée dans la branche : pas lancée.
+#[tokio::test]
+async fn changed_default_tabs_in_branch_not_run() {
+    let mut home = Home::new().await;
+    let f = home.with_worktree("wt", TABS).await;
+    let trust = v1::HookTrust {
+        project_id: f.project.clone(),
+        file: "orca.yaml".into(),
+        kind: "setup".into(),
+        hash: f.hash().await,
+        always: false,
+    };
+    f.conn.hook_trust(trust).await.unwrap();
+    common::git(&f.path, &["checkout", "-q", "-b", "autre"]);
+    let changed = TABS.replace(" ok\"", " ok; true\"");
+    std::fs::write(f.path.join("orca.yaml"), changed).unwrap();
+    common::git(&f.path, &["commit", "-q", "-a", "-m", "autre"]);
+    common::git(&f.path, &["checkout", "-q", "lie"]);
+    let req = v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: "a".into(),
+        branch: "autre".into(),
+        existing_branch: true,
+        ..Default::default()
+    };
+    let result = created(&f.conn, req).await;
+    assert_eq!(result.warnings, ["default_tabs_not_run"], "{result:?}");
+    assert_eq!(result.setup_skipped, "setup_trust_mismatch");
+    let tabs = tab_terminals(&f.conn, &result.workspace_id).await;
+    assert_eq!(tabs.len(), 2, "{tabs:?}");
+    let screen = typed_marker(&f.conn, &tabs[0].terminal_id).await;
+    assert!(!screen.contains("nyris-ok"), "{screen}");
+}
+
+/// Fichier aux seules commandes d'onglet : une décision demandée comme pour un setup ; approuvé, la
+/// commande part, sans terminal ni état de setup.
+#[tokio::test]
+async fn tabs_only_file_needs_decision() {
+    let mut home = Home::new().await;
+    let f = home.with_worktree("wt", TABS).await;
+    let req = v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: "a".into(),
+        ..Default::default()
+    };
+    let refused = f.conn.workspace_create(req.clone()).await.map(drop);
+    assert_eq!(code(refused), "setup_decision_required");
+    let preview = v1::WorkspaceCreatePreview {
+        project_id: f.project.clone(),
+        name: "a".into(),
+        ..Default::default()
+    };
+    let setup = f.conn.workspace_create_preview(preview).await.unwrap();
+    let setup = setup.setup.unwrap();
+    let content = "# defaultTabs[1] Dev\nprintf 'nyris-%s\\n' ok";
+    assert_eq!(
+        (
+            setup.source.as_str(),
+            setup.file.as_str(),
+            setup.script.as_str()
+        ),
+        ("file", "orca.yaml", content)
+    );
+    assert_eq!(setup.hash.len(), 64);
+    let approved = v1::WorkspaceCreate {
+        setup: "run".into(),
+        approved_setup_hash: setup.hash,
+        ..req
+    };
+    let result = created(&f.conn, approved).await;
+    assert!(
+        result.warnings.is_empty() && result.setup_skipped.is_empty(),
+        "{result:?}"
+    );
+    let tabs = tab_terminals(&f.conn, &result.workspace_id).await;
+    showing(&f.conn, &tabs[0].terminal_id, "nyris-ok").await;
+    let list = f.conn.terminal_list().await.unwrap();
+    let all = list
+        .iter()
+        .filter(|t| t.workspace_id == result.workspace_id);
+    assert_eq!(all.count(), 2, "aucun terminal « Setup »");
+    let s = snapshot(&f.conn).await;
+    let ws = s.workspaces.iter().find(|w| w.id == result.workspace_id);
+    assert_eq!(ws.unwrap().setup_state, "");
+}
+
+/// Contenu approuvé une première fois ; second espace en `skip` : les commandes partent, pas le setup.
+#[tokio::test]
+async fn skip_with_trusted_tabs_runs_commands() {
+    let mut home = Home::new().await;
+    let f = home
+        .with_worktree("wt", &format!("{}{TABS}", yaml("touch setup-lance")))
+        .await;
+    let req = |name: &str| v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: name.into(),
+        ..Default::default()
+    };
+    let first = v1::WorkspaceCreate {
+        setup: "run".into(),
+        approved_setup_hash: f.hash().await,
+        ..req("a")
+    };
+    created(&f.conn, first).await;
+    let skipped = v1::WorkspaceCreate {
+        setup: "skip".into(),
+        ..req("b")
+    };
+    let result = created(&f.conn, skipped).await;
+    assert!(result.warnings.is_empty(), "{result:?}");
+    let tabs = tab_terminals(&f.conn, &result.workspace_id).await;
+    showing(&f.conn, &tabs[0].terminal_id, "nyris-ok").await;
+    let s = snapshot(&f.conn).await;
+    let ws = s.workspaces.iter().find(|w| w.id == result.workspace_id);
+    let ws = ws.unwrap();
+    assert_eq!(ws.setup_state, "");
+    assert!(!Path::new(&ws.path).join("setup-lance").exists());
 }

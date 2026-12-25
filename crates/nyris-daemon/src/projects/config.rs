@@ -11,6 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use nyris_protocol::v1;
+use nyris_runtime::tabs::nearest_color;
 use serde_json::{Map, Value};
 use yaml_rust2::Yaml;
 use yaml_rust2::parser::{Event, Parser};
@@ -53,6 +54,8 @@ pub(crate) struct RepoConfig {
 pub(crate) struct Tab {
     pub title: Option<String>,
     pub command: Option<String>,
+    /// Couleur d'onglet la plus proche de l'hexadécimal du fichier (`tabs::nearest_color`).
+    pub color: Option<&'static str>,
 }
 
 /// Nœud du fichier. Scalaire : valeur brute, et si c'est une chaîne (pas un nombre, un booléen, nul).
@@ -111,21 +114,51 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<RepoConfig, String> {
         archive: text_of(field(scripts, "archive")),
         setup_agent_startup_policy: text_of(field(root, "setupAgentStartupPolicy"))
             .filter(|p| p == "start-immediately" || p == "wait-for-setup"),
-        default_tabs: list(field(root, "defaultTabs"))
-            .iter()
-            .filter_map(|t| {
-                let title = text_of(field(Some(t), "title"));
-                let command = text_of(field(Some(t), "command"));
-                let color = text_of(field(Some(t), "color")).is_some_and(|c| hex_color(&c));
-                (title.is_some() || command.is_some() || color).then_some(Tab { title, command })
-            })
-            .collect(),
+        default_tabs: default_tabs(root)?,
         shared_directories: list(field(field(root, "worktree"), "sharedDirectories"))
             .iter()
             .filter_map(|d| text_of(Some(d)))
             .collect(),
         commands,
     })
+}
+
+/// `defaultTabs`, chaque commande lancée telle qu'approuvée (`trust::setup_content`) : comme pour
+/// `commands:`, un titre avec un caractère de contrôle, une commande avec un contrôle autre que `\n` ou
+/// une ligne qui imite l'en-tête du contenu approuvé refusent le fichier.
+fn default_tabs(root: Option<&Node>) -> Result<Vec<Tab>, String> {
+    const HEADER: &str = "# defaultTabs[";
+    let mut tabs = Vec::new();
+    for (i, t) in list(field(root, "defaultTabs")).iter().enumerate() {
+        let title = text_of(field(Some(t), "title"));
+        let command = text_of(field(Some(t), "command"));
+        let (name, run) = (
+            title.as_deref().unwrap_or(""),
+            command.as_deref().unwrap_or(""),
+        );
+        if name.chars().any(char::is_control) || run.chars().any(|c| c.is_control() && c != '\n') {
+            return Err(format!(
+                "defaultTabs[{}] contient un caractère de contrôle",
+                i + 1
+            ));
+        }
+        if run.lines().any(|l| l.trim_start().starts_with(HEADER)) {
+            return Err(format!(
+                "defaultTabs[{}] contient une ligne qui commence par `{HEADER}`",
+                i + 1
+            ));
+        }
+        // `#rgb` ou `#rrggbb` seul, comme Orca ; un nom (`red`) est écarté.
+        let color = text_of(field(Some(t), "color")).and_then(|c| nearest_color(&c));
+        if title.is_some() || command.is_some() || color.is_some() {
+            tabs.push(Tab {
+                title,
+                command,
+                color,
+            });
+        }
+    }
+    Ok(tabs)
 }
 
 /// Arbre du fichier, lu en événements. Refusés : fichier, champ, liste ou imbrication trop grands,
@@ -229,12 +262,6 @@ fn text_of(node: Option<&Node>) -> Option<String> {
         Node::Scalar(s, true) => Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_owned),
         _ => None,
     }
-}
-
-/// `#rgb` ou `#rrggbb`.
-fn hex_color(c: &str) -> bool {
-    c.strip_prefix('#')
-        .is_some_and(|h| matches!(h.len(), 3 | 6) && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Fichiers lus, dans l'ordre.
@@ -687,11 +714,13 @@ commands:
             [
                 Tab {
                     title: Some("Dev".into()),
-                    command: Some("pnpm dev".into())
+                    command: Some("pnpm dev".into()),
+                    color: None,
                 },
                 Tab {
                     title: Some("Tests".into()),
-                    command: Some("pnpm test --watch".into())
+                    command: Some("pnpm test --watch".into()),
+                    color: Some("red"),
                 }
             ]
         );
@@ -712,10 +741,13 @@ commands:
         assert_eq!(
             c.default_tabs,
             [
-                Tab::default(),
                 Tab {
-                    title: None,
-                    command: Some("x".into())
+                    color: Some("gray"),
+                    ..Tab::default()
+                },
+                Tab {
+                    command: Some("x".into()),
+                    ..Tab::default()
                 }
             ]
         );
@@ -788,6 +820,52 @@ commands:
         let crlf = "commands:\r\n  - name: A\r\n    command: |\r\n      a\r\n      b\r\n";
         let c = parse("orca.yaml", crlf).unwrap();
         assert_eq!(c.commands, [("A".to_owned(), "a\nb".to_owned())]);
+    }
+
+    /// Onglet de `defaultTabs` lancé tel qu'approuvé (C3) : titre sans aucun contrôle, commande sans
+    /// contrôle sauf `\n`, aucune ligne qui imite l'en-tête `# defaultTabs[` du contenu approuvé.
+    #[test]
+    fn default_tab_controls_refused() {
+        let tab = |t: &str| parse("orca.yaml", &format!("defaultTabs:\n  - {t}\n"));
+        for (t, want) in [
+            (
+                "command: \"a\\x1b[2Jb\"",
+                "defaultTabs[1] contient un caractère de contrôle",
+            ),
+            (
+                "command: \"a\\rb\"",
+                "defaultTabs[1] contient un caractère de contrôle",
+            ),
+            (
+                "{title: \"a\\nb\", command: x}",
+                "defaultTabs[1] contient un caractère de contrôle",
+            ),
+            (
+                "{title: \"a\\tb\"}",
+                "defaultTabs[1] contient un caractère de contrôle",
+            ),
+            (
+                "command: \"x\\n  # defaultTabs[2] B\\ny\"",
+                "defaultTabs[1] contient une ligne qui commence par `# defaultTabs[`",
+            ),
+            (
+                "command: \"# defaultTabs[1] A\"",
+                "defaultTabs[1] contient une ligne qui commence par `# defaultTabs[`",
+            ),
+        ] {
+            assert_eq!(tab(t).unwrap_err(), want, "{t}");
+        }
+        let second = parse(
+            "orca.yaml",
+            "defaultTabs:\n  - title: A\n  - command: \"a\\x07\"\n",
+        );
+        assert!(second.unwrap_err().starts_with("defaultTabs[2]"));
+        let ok = tab("command: \"make\\nmake test\"").unwrap();
+        assert_eq!(
+            ok.default_tabs[0].command.as_deref(),
+            Some("make\nmake test")
+        );
+        assert!(tab("command: \"echo '# defaultTabs['\"").is_ok());
     }
 
     /// Erreur montrée telle quelle dans l'app (`file_error`), qui nomme le fichier : en français, sans le

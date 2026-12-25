@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use nyris_protocol::v1;
 
 use super::bases::{self, Base, ExistingBranch, Refresh};
-use super::config::{LocalHooks, checkout_kind};
+use super::config::{LocalHooks, Tab, checkout_kind};
 use super::discovery::{db_err, refresh_lock};
 use super::git::{self, Mode, WorktreeEntry};
 use super::mutate::{forget_rows, forgotten, workspace_parent};
@@ -21,9 +21,9 @@ use super::naming::{
 };
 use super::operations::{self, OpCtx, OpHandle};
 use super::runner::{start_setup, target};
-use super::shared_files;
 use super::trust::Setup;
 use super::{GitFacts, Projects, err, lock, path_key};
+use super::{default_tabs, shared_files};
 use crate::db::{CheckoutRow, Db, WorkspaceRow, now_ms};
 use crate::terminals::home_dir;
 
@@ -494,12 +494,17 @@ async fn create_worktree(
     };
 
     op.progress("Setup", None, "");
-    let setup_skipped = run_setup(ctx, op, req, checkout, &ws, &mut warnings).await?;
+    let setup = run_setup(ctx, op, req, checkout, &ws, &mut warnings).await?;
+    // Sans attendre la fin du setup ; créés avant la fin de l'opération, l'espace activé les montre.
+    if op.check().is_ok() {
+        let tabs = default_tabs::open(ctx, &ws, &setup.tabs, setup.approved).await;
+        warnings.extend(tabs);
+    }
     Ok(v1::OperationResult {
         project_id: req.project_id.clone(),
         workspace_id: ws.id,
         warnings,
-        setup_skipped,
+        setup_skipped: setup.skipped,
         ..Default::default()
     })
 }
@@ -721,9 +726,21 @@ pub(crate) fn write_metadata(db: &Db, mut row: WorkspaceRow) -> rusqlite::Result
     Ok(row.id)
 }
 
-/// Lance le setup du nouveau worktree s'il est voulu et approuvé. Rend la raison d'un setup sauté
-/// (`setup_trust_mismatch`), sinon vide. Seule erreur : l'annulation ou l'arrêt, avant le lancement ; ensuite,
-/// l'espace existe et reste, un échec n'est qu'un avertissement.
+/// Ce que `run_setup` laisse aux onglets par défaut.
+#[derive(Debug, Default)]
+pub(crate) struct SetupOutcome {
+    /// Raison d'un setup sauté (`setup_trust_mismatch`), sinon vide.
+    pub skipped: String,
+    /// Le contenu du fichier du worktree (setup et commandes d'onglet) approuvé à l'instant ou déjà
+    /// connu : les commandes d'onglet partent.
+    pub approved: bool,
+    /// `defaultTabs` de la lecture approuvée, jamais relus.
+    pub tabs: Vec<Tab>,
+}
+
+/// Lance le setup du nouveau worktree s'il est voulu et approuvé, et dit si les commandes d'onglet
+/// peuvent partir (`setup: "skip"` compris). Seule erreur : l'annulation ou l'arrêt, avant le
+/// lancement ; ensuite, l'espace existe et reste, un échec n'est qu'un avertissement.
 async fn run_setup(
     ctx: &OpCtx,
     op: &OpHandle,
@@ -731,33 +748,58 @@ async fn run_setup(
     checkout: &CheckoutRow,
     ws: &WorkspaceRow,
     warnings: &mut Vec<String>,
-) -> Result<String, v1::Error> {
+) -> Result<SetupOutcome, v1::Error> {
     let hooks = LocalHooks::from_json(&checkout.hook_settings_json);
-    let ask = match (req.setup.as_str(), hooks.setup_run_policy.as_str()) {
-        ("skip", _) | ("", "skip-by-default") => return Ok(String::new()),
-        ("", "ask") => true,
-        _ => false,
+    let (skip, ask) = match (req.setup.as_str(), hooks.setup_run_policy.as_str()) {
+        ("skip", _) | ("", "skip-by-default") => (true, false),
+        ("", "ask") => (false, true),
+        _ => (false, false),
     };
-    let mismatch = || Ok("setup_trust_mismatch".to_owned());
+    let setup = match Setup::load(Path::new(&ws.path), hooks).await {
+        Ok(setup) => setup,
+        Err(e) if skip => {
+            tracing::warn!(workspace = %ws.id, code = %e.code, "onglets par défaut : {}", e.message);
+            return Ok(SetupOutcome::default());
+        }
+        Err(e) => {
+            tracing::warn!(workspace = %ws.id, code = %e.code, "setup non lancé : {}", e.message);
+            warnings.push("setup_start_failed".into());
+            return Ok(SetupOutcome::default());
+        }
+    };
+    if setup.file_invalid() && !skip {
+        warnings.push("setup_file_invalid".into());
+    }
+    let skipped = if skip || (setup.is_empty() && !setup.needs_trust()) {
+        String::new()
+    } else if ask {
+        // Le checkout principal n'a pas de setup, la branche si : la question n'a pas été posée.
+        "setup_trust_mismatch".to_owned()
+    } else {
+        approve_and_start(ctx, op, req, checkout, ws, &setup, warnings).await?
+    };
+    Ok(SetupOutcome {
+        skipped,
+        approved: setup.trusted(&ctx.projects.db(), &checkout.id),
+        tabs: setup.tabs().to_vec(),
+    })
+}
+
+/// Approuve le contenu de `setup` et lance son script s'il en a un ; rend la raison d'un setup sauté.
+async fn approve_and_start(
+    ctx: &OpCtx,
+    op: &OpHandle,
+    req: &v1::WorkspaceCreate,
+    checkout: &CheckoutRow,
+    ws: &WorkspaceRow,
+    setup: &Setup,
+    warnings: &mut Vec<String>,
+) -> Result<String, v1::Error> {
     let failed = |e: v1::Error, warnings: &mut Vec<String>| {
         tracing::warn!(workspace = %ws.id, code = %e.code, "setup non lancé : {}", e.message);
         warnings.push("setup_start_failed".into());
         Ok(String::new())
     };
-    let setup = match Setup::load(Path::new(&ws.path), hooks).await {
-        Ok(setup) => setup,
-        Err(e) => return failed(e, warnings),
-    };
-    if setup.file_invalid() {
-        warnings.push("setup_file_invalid".into());
-    }
-    if setup.is_empty() {
-        return Ok(String::new());
-    }
-    if ask {
-        // Le checkout principal n'a pas de setup, la branche si : la question n'a pas été posée.
-        return mismatch();
-    }
     // Tenue jusqu'à ce que `running` soit écrit (voir `OpCtx`), jamais pendant le script.
     let _gate = ctx.writes.enter().await?;
     // Dernière occasion d'annuler : `start_setup` va ensuite à son terme, sinon personne ne suivrait le
@@ -771,9 +813,13 @@ async fn run_setup(
     );
     let script = match approved {
         Ok(script) => script,
-        Err(e) if e.code == "setup_trust_mismatch" => return mismatch(),
+        Err(e) if e.code == "setup_trust_mismatch" => return Ok(e.code),
         Err(e) => return failed(e, warnings),
     };
+    // Commandes d'onglet seules : rien à lancer, la confiance est retenue.
+    if script.text().is_empty() {
+        return Ok(String::new());
+    }
     match start_setup(ctx, ws, &script).await {
         Ok(_) => Ok(String::new()),
         Err(e) => failed(e, warnings),

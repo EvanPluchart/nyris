@@ -493,8 +493,22 @@ pub(crate) fn changed_toast(
     approved: String,
     cx: &mut App,
 ) {
+    let text = "Setup sauté : le script a changé dans la branche";
+    review_toast(text, shell, conn, workspace_id, approved, cx);
+}
+
+/// Toast `text` d'un contenu du dépôt non lancé à la création (setup, commandes des onglets par
+/// défaut), avec « Revoir » : le contenu de l'espace, puis `setup_run`, qui retient la confiance.
+pub(crate) fn review_toast(
+    text: &'static str,
+    shell: WeakEntity<Shell>,
+    conn: Arc<Connection>,
+    workspace_id: String,
+    approved: String,
+    cx: &mut App,
+) {
     struct Changed;
-    let toast = Notification::warning("Setup sauté : le script a changé dans la branche")
+    let toast = Notification::warning(text)
         .id1::<Changed>(SharedString::from(workspace_id.clone()))
         .action(move |_, _, cx| {
             let (shell, conn) = (shell.clone(), conn.clone());

@@ -106,8 +106,11 @@ pub(crate) struct Setup {
     /// Fichier dont le script tourne, ou fichier refusé (`file_error`) ; sinon vide.
     file: String,
     file_error: String,
-    /// Ce que l'utilisateur approuve : la part du fichier. Vide : rien à approuver.
+    /// Ce que l'utilisateur approuve : la part du fichier (setup, commandes d'onglet). Vide : rien à
+    /// approuver.
     content: String,
+    /// `defaultTabs` de la même lecture que `content` (setup seulement).
+    tabs: Vec<Tab>,
 }
 
 impl Setup {
@@ -132,19 +135,29 @@ impl Setup {
             true => effective_archive(hooks, config.as_ref()),
             false => effective_setup(hooks, config.as_ref()),
         };
-        let (file, content) = match (&source, config) {
-            (ScriptSource::File(_) | ScriptSource::Both { .. }, Some(c)) => {
-                let content = match archive {
-                    true => archive_content(c.archive.as_deref().unwrap_or_default()),
-                    false => setup_content(c.setup.as_deref(), &c.default_tabs),
+        let from_file = matches!(source, ScriptSource::File(_) | ScriptSource::Both { .. });
+        let (file, content, tabs) = match config {
+            Some(c) if archive && from_file => {
+                let content = archive_content(c.archive.as_deref().unwrap_or_default());
+                (c.file, content, Vec::new())
+            }
+            Some(_) if archive => Default::default(),
+            // Les commandes d'onglet s'approuvent avec le setup du fichier, ou seules.
+            Some(c) => {
+                let setup = c.setup.as_deref().filter(|_| from_file);
+                let content = setup_content(setup, &c.default_tabs);
+                let file = if content.is_empty() {
+                    String::new()
+                } else {
+                    c.file
                 };
-                (c.file, content)
+                (file, content, c.default_tabs)
             }
-            _ if invalid.is_some() => {
+            None if invalid.is_some() => {
                 let file = config::config_file(root).map(|(f, _)| f.to_owned());
-                (file.unwrap_or_default(), String::new())
+                (file.unwrap_or_default(), String::new(), Vec::new())
             }
-            _ => Default::default(),
+            None => Default::default(),
         };
         Setup {
             kind,
@@ -152,6 +165,7 @@ impl Setup {
             file,
             file_error: invalid.unwrap_or_default(),
             content,
+            tabs,
         }
     }
 
@@ -186,8 +200,25 @@ impl Setup {
             .map_err(|e| err("db", format!("lecture interrompue : {e}")))
     }
 
+    /// Aucun script de setup (ou d'archive) ; des commandes d'onglet peuvent rester à approuver.
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self.source, ScriptSource::None)
+    }
+
+    /// Un contenu du fichier à approuver : script, ou commande d'onglet.
+    pub(crate) fn needs_trust(&self) -> bool {
+        !self.content.is_empty()
+    }
+
+    /// Ce contenu-ci approuvé (ou « toujours pour ce projet ») ; rien à approuver : faux.
+    pub(crate) fn trusted(&self, db: &Db, checkout_id: &str) -> bool {
+        let hash = hash(&self.content);
+        self.needs_trust() && is_trusted(db, checkout_id, &self.file, self.kind, &hash)
+    }
+
+    /// `defaultTabs` lus avec le contenu, fichier invalide : aucun.
+    pub(crate) fn tabs(&self) -> &[Tab] {
+        &self.tabs
     }
 
     /// Fichier illisible, donc ignoré en entier.
@@ -196,25 +227,29 @@ impl Setup {
     }
 
     /// Le script à lancer, s'il est local, déjà approuvé, ou approuvé par `approved_hash` (alors
-    /// retenu) ; sinon `setup_trust_mismatch`, part locale comprise. Rien à lancer :
-    /// `invalid_argument`. `always` : retient aussi « toujours pour ce projet », seulement si
+    /// retenu) ; sinon `setup_trust_mismatch`, part locale comprise. Commandes d'onglet sans script :
+    /// approuvées de même, script vide. Rien à approuver ni à lancer : `invalid_argument`. `always` : retient aussi « toujours pour ce projet », seulement si
     /// `approved_hash` est celle de ce contenu-ci. Écrit en base : l'appelant tient la barrière
     /// d'écriture.
     pub(crate) fn approve(
-        self,
+        &self,
         db: &Db,
         checkout_id: &str,
         approved_hash: &str,
         always: bool,
     ) -> Result<Approved, v1::Error> {
-        let (file, local) = match self.source {
-            ScriptSource::None => {
+        let (file, local) = match &self.source {
+            ScriptSource::Local(local) if !self.needs_trust() => {
+                return Ok(Approved(local.clone()));
+            }
+            _ if !self.needs_trust() => {
                 let message = format!("no {} script", self.kind);
                 return Err(err("invalid_argument", message));
             }
-            ScriptSource::Local(local) => return Ok(Approved(local)),
-            ScriptSource::File(file) => (file, None),
-            ScriptSource::Both { file, local } => (file, Some(local)),
+            ScriptSource::None => (None, None),
+            ScriptSource::Local(local) => (None, Some(local)),
+            ScriptSource::File(file) => (Some(file), None),
+            ScriptSource::Both { file, local } => (Some(file), Some(local)),
         };
         let hash = hash(&self.content);
         if approved_hash == hash {
@@ -234,20 +269,25 @@ impl Setup {
                 format!("{} script of {} is not approved", self.kind, self.file),
             ));
         }
-        Ok(Approved(match local {
-            Some(local) => format!("{file}\n{local}"),
-            None => file,
-        }))
+        let script: Vec<&str> = [file, local]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        Ok(Approved(script.join("\n")))
     }
 
     /// Ce que l'app montre avant une création. `trusted` et `hash` ne parlent que de la part du
     /// fichier, dont `script` est alors le contenu exact à approuver.
     pub(crate) fn info(&self, db: &Db, checkout_id: &str, policy: String) -> v1::SetupInfo {
+        // Commandes d'onglet seules : `file`, à côté d'un script local : `both` (la part du fichier
+        // bloque tout).
+        let content = self.content.as_str();
         let (source, script) = match &self.source {
-            ScriptSource::None => ("", ""),
-            ScriptSource::Local(local) => ("local", local.as_str()),
-            ScriptSource::File(_) => ("file", self.content.as_str()),
-            ScriptSource::Both { .. } => ("both", self.content.as_str()),
+            ScriptSource::Local(local) if content.is_empty() => ("local", local.as_str()),
+            _ if content.is_empty() => ("", ""),
+            ScriptSource::None | ScriptSource::File(_) => ("file", content),
+            ScriptSource::Local(_) | ScriptSource::Both { .. } => ("both", content),
         };
         let hash = match self.content.as_str() {
             "" => String::new(),
@@ -406,6 +446,7 @@ pub(crate) mod tests {
         Tab {
             title: title.map(str::to_owned),
             command: command.map(str::to_owned),
+            color: None,
         }
     }
 
@@ -593,6 +634,68 @@ pub(crate) mod tests {
             (info(local), info(both)),
             (bad("local", "local"), bad("local", "local"))
         );
+    }
+
+    /// Commandes d'onglet sans setup : un contenu à approuver comme un setup (`needs_trust`), sans
+    /// script à lancer. Avec un script local, la part du fichier bloque tout, comme `run-both`.
+    /// Onglets sans commande : rien à approuver.
+    #[test]
+    fn tab_commands_need_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = project(dir.path(), "git", dir.path());
+        let db = projects.db();
+        let file = dir.path().join("orca.yaml");
+        std::fs::write(&file, "defaultTabs:\n  - title: Vide\n").unwrap();
+        let titles = read(dir.path(), "{}");
+        assert!(titles.is_empty() && !titles.needs_trust() && !titles.trusted(&db, "c"));
+        assert_eq!(titles.tabs().len(), 1);
+        let none = titles.approve(&db, "c", "", false).unwrap_err();
+        assert_eq!(none.code, "invalid_argument");
+
+        let yaml = "defaultTabs:\n  - title: Vide\n  - title: Dev\n    command: make dev\n";
+        std::fs::write(&file, yaml).unwrap();
+        let content = "# defaultTabs[2] Dev\nmake dev";
+        let setup = read(dir.path(), "{}");
+        assert!(setup.is_empty() && setup.needs_trust());
+        assert_eq!(setup.tabs().len(), 2);
+        let info = |hooks: &str| {
+            let i = read(dir.path(), hooks).info(&db, "c", "ask".into());
+            (i.source, i.file, i.script, i.hash, i.trusted)
+        };
+        let want = |source: &str, trusted| {
+            let h = hash(content);
+            (
+                source.into(),
+                "orca.yaml".into(),
+                content.into(),
+                h,
+                trusted,
+            )
+        };
+        let local = r#"{"scripts":{"setup":"local"}}"#;
+        assert_eq!(
+            (info("{}"), info(local)),
+            (want("file", false), want("both", false))
+        );
+        let blocked = read(dir.path(), local).approve(&db, "c", "", false);
+        assert_eq!(blocked.unwrap_err().code, "setup_trust_mismatch");
+        let refused = setup.approve(&db, "c", "", false).unwrap_err();
+        assert_eq!(refused.code, "setup_trust_mismatch");
+        assert!(!setup.trusted(&db, "c"));
+        assert_eq!(
+            setup
+                .approve(&db, "c", &hash(content), false)
+                .unwrap()
+                .text(),
+            ""
+        );
+        assert!(setup.trusted(&db, "c"));
+        assert_eq!(
+            (info("{}"), info(local)),
+            (want("file", true), want("both", true))
+        );
+        let ran = read(dir.path(), local).approve(&db, "c", "", false);
+        assert_eq!(ran.unwrap().text(), "local");
     }
 
     /// `run-both` : la part du fichier n'est pas approuvée, rien ne part ; approuvée, elle passe devant.
