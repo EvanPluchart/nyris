@@ -268,6 +268,13 @@ fedora.sh,clipboard.sh}`, `crates/nyris-app/examples/clipboard_probe.rs` ; Modif
 > **Amendement (pré-vol J14, C17)** : la ligne 392 ne reste jamais ouverte. Sous 3 s : T9 la passe à `[x]` « recherche
 > plein texte sans index : médiane <m> s sur 1 Gio ». À 3 s ou plus : le coordinateur écrit la tâche d'index dans J14l
 > avant que J14l parte (amendement de plan, pas décision du propriétaire), et J14l coche la ligne.
+>
+> **Amendement (contrôleur, J4a T12)** : la même tâche rejoue aussi les bancs d'onglets de J4a (`#[ignore]`,
+> `nice -n 10`, une fois chacun) : `bench_paint_200_tabs` (≤ 8 ms, variante CoreText comprise) et
+> `bench_daemon_memory_per_terminal` (≤ 28 Mio pour 5 000 × 200, coût marginal). Les deux budgets viennent des
+> errata J4a T12 de la spec J4 (cellule alacritty de 24 o ; mise en page gpui ≈ 27 µs par onglet, sans fenêtrage,
+> §5.6). Décision écrite dans `docs/ux-pass.md` : dans le budget, rien à faire ; au-delà, le coordinateur écrit la
+> tâche (historique compact du démon, ou allègement des éléments de la barre) dans J14l avant que J14l parte.
 
 **Files :** Modify `docs/ux-pass.md` (section « Recherche des sessions »), `docs/features.md` (seulement au-delà de
 3 s) ; Test : `benches/chat_search.rs` (J7f), lancé tel quel.
