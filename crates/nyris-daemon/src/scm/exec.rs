@@ -3,7 +3,7 @@
 //! `src/shared/git/commands/git-credential-prompt-env.ts`), code écrit pour Nyris.
 
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
@@ -17,6 +17,10 @@ use crate::projects::redact::redact;
 
 /// Délai de `status` (et du diff) : un gros dépôt dépasse `GIT_TIMEOUT`.
 pub(crate) const STATUS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `ssh` sans question, qui abandonne un hôte muet.
+const SSH_COMMAND: &str =
+    "ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4";
 
 /// Environnement ajouté à tout git de J5, d'après `lookup` (environnement du démon, et de test) : aucune
 /// fenêtre d'identifiants, aucune question de `ssh`. `ssh_configured` : `core.sshCommand` est réglé, et
@@ -34,12 +38,21 @@ pub(crate) fn base_env(
             env.push((var.to_owned(), String::new()));
         }
     }
+    // ponytail: un git réseau n'est jamais tué (spec, décision maintenue pour les fetch) ; un distant muet
+    // garde donc son créneau jusqu'à ce que git sorte seul : http sous 1 o/s pendant 60 s, ssh sans connexion
+    // en 30 s ou sans réponse à 4 sondes de 15 s. Plafond : un distant qui envoie un octet par seconde, ou un
+    // ssh choisi par l'utilisateur, le garde plus longtemps ; les suivants échouent après `ADMISSION_WAIT`.
     let set = |var: &str| lookup(var).is_some_and(|v| !v.is_empty());
     if !ssh_configured && !set("GIT_SSH") && !set("GIT_SSH_COMMAND") {
-        env.push((
-            "GIT_SSH_COMMAND".to_owned(),
-            "ssh -o BatchMode=yes".to_owned(),
-        ));
+        env.push(("GIT_SSH_COMMAND".to_owned(), SSH_COMMAND.to_owned()));
+    }
+    for (var, value) in [
+        ("GIT_HTTP_LOW_SPEED_LIMIT", "1"),
+        ("GIT_HTTP_LOW_SPEED_TIME", "60"),
+    ] {
+        if lookup(var).is_none() {
+            env.push((var.to_owned(), value.to_owned()));
+        }
     }
     if background {
         env.push(("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned()));
@@ -116,19 +129,19 @@ impl GitCmd {
         }
         args.extend(self.args);
         let operands: Vec<&OsStr> = self.operands.iter().map(OsString::as_os_str).collect();
-        // Avant tout `await` : sous test, `command` et `lookup` lisent l'environnement de ce fil.
+        // Sous test, `command` et `lookup` lisent l'environnement de ce fil (runtime à un fil).
+        // Relevé seulement pour qui peut lancer ssh ; ailleurs, `BatchMode` ne gêne aucune valeur globale.
+        let ssh = matches!(self.kind, Kind::Net | Kind::Long) && ssh_configured(&self.cwd).await;
         let mut cmd = git::command(&self.cwd, &args, &operands, mode);
-        // ponytail: `core.sshCommand` n'est pas encore relevé (le relevé de la configuration le dira) :
-        // `false` pose `BatchMode` par-dessus une valeur globale.
         let background = self.queue == Queue::Background;
-        cmd.envs(base_env(|var| lookup(&self.env, var), false, background));
+        cmd.envs(base_env(|var| lookup(&self.env, var), ssh, background));
         cmd.envs(self.env);
         if self.kind == Kind::Net {
             cmd.env("GIT_ALLOW_PROTOCOL", TRANSPORTS);
         }
         let permit = super::admission()
-            .acquire(self.queue, self.kind == Kind::Net)
-            .await;
+            .admit(self.queue, self.kind == Kind::Net)
+            .await?;
         let masked = |line: &str| on_line(&redact(line, None));
         let out = match self.kind {
             // `lock` et le créneau tenus jusqu'à la fin.
@@ -146,9 +159,24 @@ impl GitCmd {
     }
 }
 
+/// `core.sshCommand` est réglé pour `cwd`, à n'importe quelle portée : `GIT_SSH_COMMAND` le cacherait.
+// ponytail: une valeur locale non approuvée n'est pas encore neutralisée ici (relevé de la configuration, T3).
+pub(crate) async fn ssh_configured(cwd: &Path) -> bool {
+    // `git::run` et non `git::git` : `git::git` en `Net` appelle cette fonction.
+    let cmd = git::command(
+        cwd,
+        &["config", "--get", "core.sshCommand"],
+        &[],
+        Mode::Read,
+    );
+    git::run(cmd, GIT_TIMEOUT, None)
+        .await
+        .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
+}
+
 /// Valeur de `var` pour `base_env` : celle de `extra` (posée par l'appelant), puis sous test celle de
 /// `git::set_env`, puis celle du démon.
-fn lookup(extra: &[(String, String)], var: &str) -> Option<String> {
+pub(crate) fn lookup(extra: &[(String, String)], var: &str) -> Option<String> {
     if let Some((_, value)) = extra.iter().rev().find(|(k, _)| k == var) {
         return Some(value.clone());
     }
@@ -181,8 +209,19 @@ mod tests {
         assert_eq!(bare["GCM_INTERACTIVE"], "never");
         assert_eq!(bare["GIT_ASKPASS"], "");
         assert_eq!(bare["SSH_ASKPASS"], "");
-        assert_eq!(bare["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes");
+        // Un distant muet ne garde pas son créneau réseau pour toujours.
+        assert_eq!(
+            bare["GIT_SSH_COMMAND"],
+            "ssh -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+        );
+        assert_eq!(bare["GIT_HTTP_LOW_SPEED_LIMIT"], "1");
+        assert_eq!(bare["GIT_HTTP_LOW_SPEED_TIME"], "60");
         assert!(!bare.contains_key("GIT_NO_LAZY_FETCH"));
+        let own = of(&[("GIT_HTTP_LOW_SPEED_TIME", "600")], false, false);
+        assert!(
+            !own.contains_key("GIT_HTTP_LOW_SPEED_TIME"),
+            "choix de l'utilisateur gardé"
+        );
 
         // Posés par l'utilisateur : gardés.
         let inherited = of(

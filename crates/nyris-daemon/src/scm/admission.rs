@@ -5,8 +5,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nyris_protocol::v1;
 use tokio::sync::Notify;
 use tokio::time::Instant;
+
+use crate::projects::err;
 
 /// File d'une demande : un geste de l'utilisateur ne doit jamais attendre une relecture d'arrière-plan.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,6 +27,8 @@ const CAPS: [usize; 3] = [4, 2, 2];
 const NET_CAP: usize = 3;
 /// Une attente aussi longue monte d'une file.
 const AGING: Duration = Duration::from_secs(15);
+/// Attente d'un créneau au plus (`admit`).
+pub(crate) const ADMISSION_WAIT: Duration = Duration::from_secs(60);
 
 /// Admission des processus git ; un seul pour le démon (`scm::admission()`).
 #[derive(Default)]
@@ -130,6 +135,20 @@ impl Admission {
                 () = tokio::time::sleep_until(promote.unwrap_or(now)), if promote.is_some() => {}
             }
         }
+    }
+
+    /// `acquire`, au plus `ADMISSION_WAIT`.
+    /// Un réseau plein de distants muets ne bloque pas les gestes suivants : ils échouent, réessayables.
+    pub(crate) async fn admit(&self, queue: Queue, net: bool) -> Result<Permit, v1::Error> {
+        tokio::time::timeout(ADMISSION_WAIT, self.acquire(queue, net))
+            .await
+            .map_err(|_| {
+                let what = if net { "git réseau" } else { "git" };
+                err(
+                    "git_timeout",
+                    format!("Trop de {what} en cours : réessayez dans un moment"),
+                )
+            })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -239,5 +258,30 @@ mod tests {
         settle().await;
         assert_eq!(served(&net), 3, "réseau : 3");
         assert_eq!(b.net_free(), 0);
+    }
+
+    /// Réseau plein (un distant muet) : la demande suivante échoue après `ADMISSION_WAIT`, sans bloquer.
+    #[tokio::test(start_paused = true)]
+    async fn admission_wait_is_bounded() {
+        let a = Admission::default();
+        let held: Vec<_> = futures_held(&a).await;
+        let waited =
+            tokio::time::timeout(ADMISSION_WAIT * 2, a.admit(Queue::Interactive, true)).await;
+        let e = waited
+            .expect("attente sans fin")
+            .err()
+            .expect("refus attendu");
+        assert_eq!(e.code, "git_timeout");
+        assert!(e.message.contains("réessayez"), "{}", e.message);
+        drop(held);
+        assert!(a.admit(Queue::Interactive, true).await.is_ok());
+    }
+
+    async fn futures_held(a: &Admission) -> Vec<Permit> {
+        let mut held = Vec::new();
+        for _ in 0..NET_CAP {
+            held.push(a.acquire(Queue::Background, true).await);
+        }
+        held
     }
 }
