@@ -318,7 +318,7 @@ complète, la CI de publication de J14a.
 
 | Ligne | Contenu | Tâche | Après J14h |
 |---|---|---|---|
-| 787 | Passe UX complète, puis passe accessibilité | T1–T6 | `[x]` (« tableau dans `docs/ux-pass.md` ; lecteurs d'écran : liste du propriétaire ») |
+| 787 | Passe UX complète, puis passe accessibilité | T1–T6 | `[x]` si le Step 0 de T5 trouve les rôles AccessKit atteignables (« tableau dans `docs/ux-pass.md` ; lecteurs d'écran : liste du propriétaire ») ; sinon `[~]` « rôles et noms : décision du propriétaire » |
 
 Reports annotés (spec §8.2) : architecture §17, essais en machines virtuelles → « J14h T7 » ; J12 l. 731,
 presse-papiers Linux → « J14h T7 » ; J7f l. 392, index de recherche des sessions → « J14h T8 : <décision et

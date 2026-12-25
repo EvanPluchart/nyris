@@ -187,7 +187,8 @@ Réutilisés : `confirmation_required` (3, J8a), `human_required` (J11a1), `capa
 - gestes qui posent, défont ou retirent quelque chose sur la machine (installer, revenir en arrière, importer, changer
   de canal) → `SCOPE_HUMAN_GESTURE` ;
 - **désinstaller et écrire un secret** → `SCOPE_LOCAL_ONLY`, et le bras exige en plus le geste humain **local**
-  (`confirm::human_gesture` sur une connexion locale ; `VaultSet` exige l'app locale, `CLIENT_KIND_DESKTOP`).
+  (`confirm::human_gesture` sur une connexion locale ; `VaultSet` exige aussi l'app locale, par le genre effectif
+  `Desktop` de J8a T4, jamais par le seul `Hello`).
   `human_gesture` de J11a1 est vrai pour une machine de bureau liée, qui ne doit ni désinstaller Nyris ni écrire dans
   le coffre d'une autre machine (amendement de J14f et J14i, 2026-12-25) ;
 - réglages de sécurité et lecture des données d'un autre logiciel de la machine (Orca, Conductor) →

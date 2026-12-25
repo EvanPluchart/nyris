@@ -73,7 +73,7 @@ pour l'API. Aucun code GPL n'est lu.
 
 | Message | Numéros pris | Réserve |
 |---|---|---|
-| `Request` | 678 `vault_set` (LOCAL_ONLY + app locale), 679 `vault_delete` (LOCAL_ONLY + geste humain local), 680 `vault_list` (READ), 681 `vault_test` (LOCAL_ONLY), 682 `vault_prompt` (LOCAL_ONLY), 683 `hw_key_status` (READ), 684 `install_acl` (LOCAL_ONLY ; `repair` + geste humain local), 685 `device_key_rotate` (CONTROL, appareil lui-même) | — |
+| `Request` | 678 `vault_set` (LOCAL_ONLY + app locale, genre effectif de J8a + geste humain local), 679 `vault_delete` (LOCAL_ONLY + geste humain local), 680 `vault_list` (READ), 681 `vault_test` (LOCAL_ONLY), 682 `vault_prompt` (LOCAL_ONLY), 683 `hw_key_status` (READ), 684 `install_acl` (LOCAL_ONLY ; `repair` + geste humain local), 685 `device_key_rotate` (READ ; bras : sa propre ligne et deux signatures) | — |
 | `Response` | 323 `vault_list`, 324 `vault_test`, 325 `hw_key_status`, 326 `install_acl` | — |
 | `Event` | 130 `vault_changed` | — |
 | `AppCommand` | 39 `app_vault_prompt` | — |
@@ -102,8 +102,13 @@ Et en plus :
     `value: <secret>`.
   - Après l'écriture, la valeur est effacée (`zeroize`), et le tampon de la trame aussi.
 - **Une valeur ne traverse jamais le lien de J11.**
-  - `VaultSet` est `SCOPE_LOCAL_ONLY`. Son bras exige en plus une connexion locale de genre `CLIENT_KIND_DESKTOP` (l'app)
-    ; sinon `vault_app_only`. La CLI n'écrit jamais de secret : `nyris vault set` ouvre la saisie dans l'app.
+  - `VaultSet` est `SCOPE_LOCAL_ONLY`. Son bras exige en plus :
+    - le **genre effectif** `Desktop` calculé par J8a T4 (pid au socket, ascendance, `classify`), jamais le seul
+      `Hello`. Un `Hello` de bureau venu d'un terminal hébergé ou d'un descendant d'agent est rabaissé à `Cli`
+      (`desktop_hello_from_pty_is_cli`) ;
+    - et `confirm::human_gesture` sur la connexion locale ;
+    - sinon `vault_app_only`.
+  - La CLI n'écrit jamais de secret : `nyris vault set` ouvre la saisie dans l'app.
   - Limite dite sur la page : un code local du même utilisateur peut se présenter comme l'app. La promesse du §5.8 ne
     couvre pas un code local.
 - **Le trousseau bloque et peut ouvrir une invite.** Il le fait au chemin B après une mise à jour, ou quand le Secret
@@ -134,8 +139,8 @@ Et en plus :
 2. **Une valeur qui passe par l'environnement ou l'argv d'un `curl`.** Faux `curl` qui écrit son argv, son
    environnement et son stdin : la valeur n'est que dans le stdin, avec ou sans corps ; un corps binaire passe par un
    fichier 0600 supprimé ensuite. → T3 (`vault_curl_stdin`, `vault_curl_body_and_secret`), T8 (relecture adverse).
-3. **Un `VaultSet` venu d'ailleurs que l'app locale.** Lien (machine de bureau liée), CLI d'un agent, CLI d'un humain :
-   refusés (`local_only`, `vault_app_only`). → T1 (`vault_set_scope`), T4 (`vault_set_cli_opens_app`).
+3. **Un `VaultSet` venu d'ailleurs que l'app locale.** Lien (machine de bureau liée), CLI d'un agent, CLI d'un humain,
+   `Hello` de bureau envoyé depuis un terminal marqué : refusés (`local_only`, `vault_app_only`). → T1 (`vault_set_scope`), T4 (`vault_set_cli_opens_app`).
 4. **Une rotation de clé de machine qui ouvre une porte.** `DeviceKeyRotate` sur une autre ligne que la sienne, sans la
    signature de l'ancienne clé, ou rejoué : refusé ; un hôte injoignable garde l'ancienne clé jusqu'à sa rotation. → T7
    (`key_rotate_own_row_only`, `key_rotate_needs_both_signatures`, `old_key_kept_until_all_rotated`).
@@ -203,7 +208,7 @@ main), `crates/nyris-daemon/src/{server.rs,db.rs}`, `crates/nyris-cli/src/output
   - **journalisation des requêtes** : `grep -n '{:?}\|?req\|?request' crates/nyris-daemon/src/server.rs` ; tout site
     qui imprime une requête entière passe par le `Debug` écrit à la main.
 - [ ] **Step 1 : tests rouges** :
-  - `sensitive_requests_classified` (678, 679, 681, 682, 684 → LOCAL_ONLY ; 680, 683 → READ ; 685 → CONTROL) ;
+  - `sensitive_requests_classified` (678, 679, 681, 682, 684 → LOCAL_ONLY ; 680, 683 → READ ; 685 → READ) ;
   - `every_request_has_explicit_scope` ;
   - `vault_set_debug_redacted` (`format!("{:?}", VaultSet { value: b"hunter2…" })` ne contient pas la valeur) ;
   - `migration_0022_applies` (base de J14a ou plus récente → tables et colonnes ; `vault_entries.kind = 'x'` refusé) ;
@@ -245,7 +250,8 @@ filter.rs` (J13a : valeurs du cache) ; Test : `#[cfg(test)]` de `store.rs` et `m
     - `pub(crate) fn cached_values(&self) -> Vec<Zeroizing<String>>` (pour `Filter` et `ScrubCtx`, sans lecture du
       trousseau) ; `pub(crate) fn wipe_cache(&self)` (mise en veille, arrêt) ;
     - chaque appel au magasin : `spawn_blocking` et 10 s au plus, sinon `vault_locked` ;
-  - `mod.rs` : `VaultSet` (local, `CLIENT_KIND_DESKTOP`, sinon `vault_app_only` ; état `UNAVAILABLE` →
+  - `mod.rs` : `VaultSet` (connexion locale, genre effectif `Desktop` de J8a T4 et `human_gesture`, sinon
+    `vault_app_only` ; état `UNAVAILABLE` →
     `vault_unavailable` avec « Aucun trousseau sur cette machine : posez la variable dans le profil de votre shell »),
     `VaultDelete` (geste humain local, sinon `confirmation_required`), `VaultList` servis ; jamais de fichier en clair
     en repli.
@@ -263,7 +269,8 @@ filter.rs` (J13a : valeurs du cache) ; Test : `#[cfg(test)]` de `store.rs` et `m
   `vault_value_limit_windows` (règle pure, toutes plateformes) ; `vault_cache_expires` (horloge de `tokio`
   `test-util`) ; `vault_cache_wiped` ; `vault_unavailable_refuses_set` (magasin absent → `vault_unavailable` et la
   phrase) ; `vault_locked_timeout` (magasin d'essai qui bloque 11 s → `vault_locked`) ; `vault_app_only` (connexion
-  locale `CLIENT_KIND_CLI` → refus) ; `vault_delete_needs_human` ; `vault_values_feed_filter` ; essais réels
+  locale `CLIENT_KIND_CLI` → refus ; `Hello` `CLIENT_KIND_DESKTOP` envoyé depuis le pid d'un terminal marqué → refus)
+  ; `vault_delete_needs_human` ; `vault_values_feed_filter` ; essais réels
   `#[ignore]` : `vault_real_roundtrip` (CI seulement, `NYRIS_VAULT_REAL_TESTS=1`).
 - [ ] **Step 2 :** `nice -n 10 cargo build -j 3 -p nyris-pty-host -p nyris-daemon` puis
   `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-daemon -- --test-threads=3 vault_` → FAIL.
@@ -303,9 +310,12 @@ J11 et de J13f relevés au Step 0, `crates/nyris-runtime/src/mcp.rs` (référenc
       erreur ;
     - `SecretRef::Env` garde le chemin de J10e tel quel ;
   - sources de tickets (J10e) : `vault_ref` non vide → `SecretRef::Vault` ;
-  - MCP (J8d) : une valeur `vault:<nom>` dans la définition neutre reste une **référence** dans les fichiers des agents
-    (jamais la valeur écrite) ; l'essai de `check` la résout pour le seul enfant lancé, par son environnement ;
-    `nyris mcp exec` de J14p fera de même (report) ;
+  - MCP (J8d) : la définition neutre de Nyris accepte `vault:<nom>` pour une variable. Claude et Codex lancent
+    eux-mêmes leurs serveurs MCP : leurs fichiers gardent donc la forme de J8d, `${NOM}` ou `env_vars = ["NOM"]`.
+    Jamais `vault:x` littéral, qui casserait le serveur, et jamais la valeur.
+    - La valeur n'atteint le serveur que par l'environnement de l'agent (J14l, variables par agent) ou par
+      `nyris mcp exec` (J14p).
+    - L'essai de `check` (J8d) la résout pour son seul enfant, par son environnement ;
   - J11 et J13f : chaque variable de secret relevée au Step 0 accepte `vault:<nom>` ;
   - les autres enfants ne reçoivent jamais la valeur. `strip_token_envs` et `secret_env_names` gagnent les noms des
     variables résolues depuis le coffre.
@@ -322,7 +332,8 @@ J11 et de J13f relevés au Step 0, `crates/nyris-runtime/src/mcp.rs` (référenc
     `data-binary`) ;
   - `vault_curl_binary_body_tempfile` (fichier 0600 créé puis supprimé, aussi en erreur) ;
   - `vault_curl_roundtrip_real` (vrai `curl` contre `nyris-fake-tracker` : en-tête et corps reçus) ;
-  - `env_ref_unchanged` (une source en variable passe comme en J10e) ; `mcp_vault_ref_written_as_ref` ;
+  - `env_ref_unchanged` (une source en variable passe comme en J10e) ; `mcp_vault_ref_written_as_ref` (le fichier de Claude de test contient `${NOM}`, ni `vault:`
+    ni la valeur ; l'enfant de `check` reçoit la valeur) ;
   - `vault_value_not_in_other_children` (terminal lancé après une résolution : sa variable d'environnement absente).
 - [ ] **Step 2 :** `nice -n 10 cargo build -j 3 -p nyris-pty-host -p nyris-daemon` puis
   `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-daemon -p nyris-runtime -- --test-threads=3
@@ -485,8 +496,14 @@ J11 et de J13f relevés au Step 0, `crates/nyris-runtime/src/mcp.rs` (référenc
   - bras `DeviceKeyRotate` (côté hôte) : session du lien d'un appareil de genre machine ; n'agit que sur **sa** ligne
     `devices` ; vérifie `sig_old` par la clé enregistrée et `sig_new` par la clé neuve ; `issued_at_ms` à 5 min près,
     sans rejeu (dernier `issued_at_ms` gardé) ; met à jour la clé publique et `key_hw` ; sinon `key_rotate_refused` ;
-  - **délégations** : les tunnels de J11a2 et J11f prennent `HwKey` comme `Signer`, à la place de `MachineKey`. Les
-    délégations de J11 §5.11 sont alors signées par la clé matérielle.
+  - **signataire par hôte** : `pub(crate) fn signer_for(host: &RemoteHost) -> &dyn Signer`.
+    - Tant que `remote_hosts.key_ref` vaut l'ancienne clé, la session vers cet hôte est ouverte avec l'ancienne
+      PKCS#8 (`nyris.link.client-key-previous`), la seule que l'hôte connaît. C'est dans cette session que part
+      `DeviceKeyRotate`.
+    - L'hôte confirme, puis `key_ref` passe à la clé courante et les sessions suivantes signent avec `HwKey`.
+    - Un hôte appairé après la migration ne connaît que `HwKey`.
+  - **délégations** : les tunnels de J11a2 et J11f prennent le signataire de `signer_for`. Une fois la rotation faite,
+    les délégations de J11 §5.11 sont signées par la clé matérielle.
 - [ ] **Step 0 :** `grep -rn "private::open\|0o600" crates/nyris-daemon/src` (autres fichiers de clés : les ajouter à
   l'inventaire, ou dire pourquoi ils restent) ; sites qui construisent le `Signer` des tunnels.
 - [ ] **Step 1 : tests rouges** :
@@ -497,6 +514,8 @@ J11 et de J13f relevés au Step 0, `crates/nyris-runtime/src/mcp.rs` (référenc
   - `key_rotate_own_row_only` ; `key_rotate_needs_both_signatures` ; `key_rotate_replay_refused` ;
   - `old_key_kept_until_all_rotated` (deux hôtes, un injoignable → l'ancienne reste ; il revient → rotation, l'ancienne
     part) ;
+  - `first_session_after_migration_uses_old_key` (hôte de test qui ne connaît que l'ancienne clé : la session s'ouvre,
+    la rotation passe, la session suivante signe avec `HwKey`) ;
   - `tunnel_signed_by_hwkey` (`HwKey::File` en test : la preuve de la session est vérifiée par l'hôte).
 - [ ] **Step 2 :** `nice -n 10 cargo build -j 3 -p nyris-pty-host -p nyris-daemon` puis
   `NYRIS_REQUIRE_DAEMON_TESTS=1 nice -n 10 cargo test -j 3 -p nyris-daemon -- --test-threads=3 migration_ host_key_enc

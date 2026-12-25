@@ -126,7 +126,11 @@ des modules.
   - liste des fonctions de `nyris-ui` et de gpui-kit 1.0.0 qui prennent un libellé
     (`grep -rn "impl Into<SharedString>" crates/nyris-ui/src ~/.cargo/registry/src/*/gpui-kit-1.0.0/src | head -50`) ;
   - forme de `rust-i18n` 4.2.4 : `i18n!("locales", fallback = "en")` par crate, fichiers YAML de version 2 ;
-  - `sys-locale` dans le lock et sa licence.
+  - `sys-locale` dans le lock et sa licence ;
+  - `t!` de `rust-i18n` lit le catalogue de la crate qui l'appelle : une macro `tn!` définie dans `nyris-runtime`
+    risque de lire le catalogue vide du runtime. Le vérifier. Si c'est le cas, le runtime n'exporte qu'une fonction
+    `pub fn pick(locale, n, one: &str, other: &str) -> String`, et chaque crate d'interface définit son `tn!`, qui
+    appelle `t!` sur ses deux formes puis `pick`.
 - [ ] **Step 1 : tests rouges** : `locale_choice` (réglage, `fr-CA`, `de-DE` → `en`, liste vide) ; `plural_fr_en` (0, 1,
   2 en français et en anglais) ; `format_number_date` ; `catalog_keys_match` ; `catalog_placeholders_match` ;
   `catalog_plural_forms` ; `i18n_lint_cases` (sources d'exemple dans `tests/fixtures/i18n/` : quatre cas signalés, deux
@@ -308,7 +312,7 @@ fichier, tests réels par OS en CI.
 
 | Ligne | Contenu | Tâche | Après J14g |
 |---|---|---|---|
-| 434 | Contributions des plugins (dont `languagePacks`) | T5 | partiel : `languagePacks` ici ; les autres contributions restent à leurs plans (note) |
+| 434 | Contributions des plugins (dont `languagePacks`) | T5 | déjà `[x]` par J12g (spec §8.2 J8) ; J14g ajoute « `languagePacks` : J14g T5 » à sa note |
 | 520 | Paquets de langue et correcteur (SCOWL) | T5, T6 | partiel : composer et commit ici ; éditeur par **J14m**, qui coche ; « SCOWL non livré, correcteurs du système » |
 | 788 | Traductions (français et anglais au moins) | T1–T4 | `[x]` |
 | 794 | Langues de l'interface (onze langues d'Orca) | T1–T5 | partiel : français et anglais ici ; les neuf autres par **J14y**, qui coche |
