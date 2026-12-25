@@ -33,13 +33,13 @@ use crate::space_doc::{
     DEFAULT_SIZE, DocEvent, Format, Placement, ReadOnly, SpaceDoc, exited_zero, unstarted,
 };
 use crate::tab_bar::{self, BarState};
-use crate::tab_drag::{DragState, DropHint, drop_target};
+use crate::tab_drag::{DragState, DraggedPane, DropHint, Pressed, drop_target};
 use crate::terminal::clipboard::{ContextSource, context_text};
 use crate::terminal::close_guard;
 use crate::terminal::link::{Link, Started, spawn_link, started};
 use crate::terminal::model::sanitize_title;
 use crate::terminal::view::{TerminalEvent, TerminalView, offline_hint};
-use crate::view_slot::render_view_slot;
+use crate::view_slot::{render_view_slot, view_header};
 
 /// Panneau qui n'a pas le focus (habitude Orca).
 const INACTIVE_OPACITY: f32 = 0.9;
@@ -450,6 +450,36 @@ impl TabArea {
         self.doc.update(cx, |doc, cx| {
             doc.create(Placement::Tab, true, cwd, size, cx)
         });
+    }
+
+    /// Feuille `leaf` sortie dans un onglet neuf à la place `at` (`None` : après le sien), actif et
+    /// focalisé ; une écriture, aucun terminal tué ni créé. Sans barre (flottant, arbre nu) ou
+    /// feuille seule : rien.
+    pub fn pane_to_tab(
+        &mut self,
+        leaf: &str,
+        at: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.show_bar(cx) {
+            return;
+        }
+        if self.doc.update(cx, |doc, cx| doc.leaf_to_tab(leaf, at, cx)) {
+            self.sync(window, cx);
+            self.focus_active(window, cx);
+        }
+    }
+
+    /// « Déplacer le panneau vers un nouvel onglet » : la feuille active (terminal ou vue).
+    pub fn active_pane_to_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let leaf = self
+            .tree(cx)
+            .and_then(|t| t.active_leaf())
+            .map(str::to_owned);
+        if let Some(leaf) = leaf {
+            self.pane_to_tab(&leaf, None, window, cx);
+        }
     }
 
     /// Onglet `tab` rendu actif (clic, Entrée), son panneau actif focalisé. Lecture seule : ici
@@ -941,6 +971,7 @@ impl TabArea {
             return;
         };
         let multi = tree.leaf_ids().len() >= 2;
+        let tabbed = self.show_bar(cx);
         // Panneaux montrés seulement : une vue chaude d'un onglet caché garde son en-tête.
         let shown = tree.panes();
         for (id, view) in self
@@ -950,9 +981,10 @@ impl TabArea {
         {
             let title = tree.pane_title(id);
             view.update(cx, |v, cx| {
-                if v.pane_title != title || v.multi_pane != multi {
+                if v.pane_title != title || v.multi_pane != multi || v.tabbed != tabbed {
                     v.pane_title = title;
                     v.multi_pane = multi;
+                    v.tabbed = tabbed;
                     cx.notify();
                 }
             });
@@ -1284,9 +1316,11 @@ impl TabArea {
             .unwrap_or_default();
         let workspace_id = layout::layout_workspace_id(&self.layout).unwrap_or_default();
         let workspace_id = workspace_id.to_owned();
+        let pressed = self.drag.pressed.clone();
         let view = cx.new(|cx| {
             let mut view = TerminalView::new(id.clone(), link, &settings, window, cx);
             view.workspace_id = workspace_id;
+            view.drag_press = Some(pressed);
             view
         });
         let pane = id.clone();
@@ -1455,9 +1489,17 @@ fn close_text(pinned: bool, count: usize, busy: &[String]) -> (String, String) {
 impl Render for TabArea {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
-        let bar = self
-            .show_bar(cx)
-            .then(|| tab_bar::render_bar(self, window, cx));
+        // Panneau lâché sur la barre hors d'un onglet (espace vide, « + ») : un onglet en fin ; sur
+        // un onglet, le sien le reçoit avant (gpui : le plus profond d'abord).
+        let bar = self.show_bar(cx).then(|| {
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .child(tab_bar::render_bar(self, window, cx))
+                .on_drop(cx.listener(|area, dragged: &DraggedPane, window, cx| {
+                    area.drop_pane_on_bar(dragged, usize::MAX, window, cx)
+                }))
+        });
         let doc = self.doc.read(cx);
         let offline = doc.conn.is_none();
         let shown = doc.shown().map(|t| (t.id.clone(), t.tree.clone()));
@@ -1477,7 +1519,12 @@ impl Render for TabArea {
                 tree,
                 Vec::new(),
                 tab,
-                (&self.views, offline, hint.as_ref()),
+                (
+                    &self.views,
+                    offline,
+                    hint.as_ref(),
+                    (tree.leaf_ids().len() >= 2).then_some(&self.drag.pressed),
+                ),
                 &mut self.splits,
                 &weak,
                 cx,
@@ -1509,11 +1556,13 @@ impl Render for TabArea {
     }
 }
 
-/// Vues des terminaux, hors ligne, aperçu de dépôt (feuille, côté, taille).
+/// Vues des terminaux, hors ligne, aperçu de dépôt (feuille, côté, taille), appui de la zone
+/// (deux feuilles au moins : une vue a sa ligne de titre, poignée de son glisser).
 type Leaves<'a> = (
     &'a HashMap<String, Entity<TerminalView>>,
     bool,
     Option<&'a (String, Side, Size<Pixels>)>,
+    Option<&'a Pressed>,
 );
 
 /// `views` : les vues, et hors ligne : un panneau sans vue (onglet stationné, repris hors ligne) le
@@ -1528,7 +1577,7 @@ fn render_node(
     weak: &WeakEntity<TabArea>,
     cx: &mut Context<TabArea>,
 ) -> AnyElement {
-    let (panes, offline, hint) = views;
+    let (panes, offline, hint, pressed) = views;
     let hint_on = |leaf: &str| {
         hint.filter(|h| h.0 == leaf)
             .map(|&(_, side, size)| (side, size))
@@ -1563,9 +1612,10 @@ fn render_node(
             let close = move |_: &mut Window, cx: &mut App| {
                 owner.update(cx, |area, cx| area.close_view(&leaf, cx)).ok();
             };
-            let leaf = div()
+            let leaf = v_flex()
                 .size_full()
                 .when(!active, |d| d.opacity(INACTIVE_OPACITY))
+                .children(pressed.map(|p| view_header(view, id, p, cx)))
                 .child(render_view_slot(view, id, close, cx));
             drop_target(leaf, id, hint_on(id), weak, cx).into_any_element()
         }
@@ -1602,7 +1652,7 @@ fn render_node(
                     child,
                     child_path,
                     tab,
-                    (panes, offline, hint),
+                    (panes, offline, hint, pressed),
                     splits,
                     weak,
                     cx,
@@ -6420,7 +6470,7 @@ mod drag_tests {
     use nyris_runtime::tabs;
 
     use super::*;
-    use crate::tab_drag::{DropHint, HOVER_ACTIVATE};
+    use crate::tab_drag::{DropHint, HOVER_ACTIVATE, drop_zone};
     use crate::view_slot::daemon_tests::{Fake, fake};
 
     /// A{a} (actif), B{b}, C{c}.
@@ -6685,6 +6735,256 @@ mod drag_tests {
         f.cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1, "toast"));
         assert!(sets(&f).is_empty(), "rien d'écrit");
         assert_eq!(f.doc().tabs.len(), 2);
+    }
+
+    /// Arbre en abrégé : `h(b,v(c,a))`.
+    fn shape(node: &Node) -> String {
+        match node {
+            Node::Pane { terminal, .. } => terminal.clone(),
+            Node::View { id, .. } => id.clone(),
+            Node::Split { axis, children, .. } => {
+                let inner: Vec<String> = children.iter().map(shape).collect();
+                let axis = if *axis == Axis::H { "h" } else { "v" };
+                format!("{axis}({})", inner.join(","))
+            }
+        }
+    }
+
+    /// Un document à un seul onglet : la barre (un onglet) et ses vues montrées.
+    fn setup_one<'a>(
+        cx: &'a mut TestAppContext,
+        doc: &'static str,
+        terminals: &'static [&'static str],
+    ) -> Fake<'a> {
+        let mut f = fake(cx, doc, terminals);
+        f.wait("onglet montré", |f| {
+            f.cx.debug_bounds("tab-0").is_some()
+                && f.area
+                    .read_with(f.cx, |a, _| a.views.len() == terminals.len())
+        });
+        f
+    }
+
+    /// L'en-tête du panneau `pane` pressé, glissé de 30 px (le glisser compte), puis jusqu'à `to`.
+    fn drag_header(f: &mut Fake, header: &'static str, to: Point<Pixels>) {
+        let from = bounds(f, header).center();
+        f.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        f.frame();
+        let past = point(from.x, from.y + px(30.));
+        f.cx.simulate_mouse_move(past, MouseButton::Left, Modifiers::default());
+        f.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        f.frame();
+    }
+
+    /// A{a|b} (`a` actif).
+    const AB: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+            {"terminal":"b"}]}}
+    ],"active":"A","mru":["A"]}"#;
+
+    /// A{a|b|c} : l'en-tête de `a` lâché sur le bas de `c` ; **une** écriture A{b | {v: c, a}},
+    /// `a` actif ; aucun terminal tué ni créé.
+    #[gpui::test]
+    fn drag_pane_to_other_edge_moves(cx: &mut TestAppContext) {
+        const ABC: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"terminal":"b"},{"terminal":"c"}]}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_one(cx, ABC, &["a", "b", "c"]);
+        let c = bounds(&mut f, "terminal-c");
+        let bottom = point(c.center().x, c.top() + c.size.height * 0.9);
+        drag_header(&mut f, "pane-header-a", bottom);
+        assert_eq!(
+            hint(&mut f),
+            Some(DropHint {
+                leaf: "c".into(),
+                side: Side::Bottom
+            })
+        );
+        release(&mut f, bottom);
+        f.wait("écrit", |f| !sets(f).is_empty());
+        settle(&mut f);
+        let written = sets(&f);
+        assert_eq!(written.len(), 1, "une écriture : {written:?}");
+        let doc = tabs::parse_doc(&written[0]).unwrap().unwrap();
+        let a = &doc.tab("A").unwrap().tree;
+        assert_eq!(shape(a), "h(b,v(c,a))");
+        assert_eq!(a.active_leaf(), Some("a"));
+        assert!(
+            f.noted().iter().all(|n| n.starts_with("set ")),
+            "ni création ni kill : {:?}",
+            f.noted()
+        );
+    }
+
+    /// A{a|b} : l'en-tête de `b` lâché sur la barre après A ; deux onglets, le nouveau `t-b` actif,
+    /// A{a} ; une écriture, aucun terminal tué ni créé.
+    #[gpui::test]
+    fn drag_pane_to_bar_makes_tab(cx: &mut TestAppContext) {
+        let mut f = setup_one(cx, AB, &["a", "b"]);
+        let tab = bounds(&mut f, "tab-0");
+        let after = point(tab.right() + px(40.), tab.center().y);
+        drag_header(&mut f, "pane-header-b", after);
+        release(&mut f, after);
+        f.wait("écrit", |f| !sets(f).is_empty());
+        settle(&mut f);
+        let written = sets(&f);
+        assert_eq!(written.len(), 1, "une écriture : {written:?}");
+        let doc = tabs::parse_doc(&written[0]).unwrap().unwrap();
+        let ids: Vec<&str> = doc.tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["A", "t-b"]);
+        assert_eq!(doc.active.as_deref(), Some("t-b"));
+        assert_eq!(doc.tab("A").unwrap().tree.leaf_ids(), ["a"]);
+        assert!(
+            f.noted().iter().all(|n| n.starts_with("set ")),
+            "ni création ni kill : {:?}",
+            f.noted()
+        );
+        assert!(!dragging(&mut f));
+    }
+
+    /// A{a|b}, C{c} : `b` survole l'onglet C 600 ms, C montré ; lâché à gauche de `c` : C{b|c},
+    /// A{a}.
+    #[gpui::test]
+    fn drag_pane_to_other_tab_via_hover(cx: &mut TestAppContext) {
+        const ABC: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"terminal":"b"}]}},
+            {"id":"C","tree":{"terminal":"c","active":true}}
+        ],"active":"A","mru":["A","C"]}"#;
+        let mut f = setup(cx, ABC, &["a", "b", "c"]);
+        let over = bounds(&mut f, "tab-1").center();
+        drag_header(&mut f, "pane-header-b", over);
+        f.cx.executor().advance_clock(HOVER_ACTIVATE);
+        f.frame();
+        assert_eq!(f.doc().active.as_deref(), Some("C"), "C montré");
+        assert!(dragging(&mut f), "le glisser survit à son en-tête");
+        let c = bounds(&mut f, "terminal-c");
+        let left = point(c.left() + c.size.width * 0.1, c.center().y);
+        f.cx.simulate_mouse_move(left, MouseButton::Left, Modifiers::default());
+        f.frame();
+        assert_eq!(
+            hint(&mut f),
+            Some(DropHint {
+                leaf: "c".into(),
+                side: Side::Left
+            })
+        );
+        release(&mut f, left);
+        f.wait("déplacé", |f| {
+            f.doc()
+                .tab("C")
+                .is_some_and(|t| t.tree.leaf_ids().len() == 2)
+        });
+        let doc = f.doc();
+        assert_eq!(shape(&doc.tab("C").unwrap().tree), "h(b,c)");
+        assert_eq!(doc.tab("A").unwrap().tree.leaf_ids(), ["a"]);
+        assert!(f.noted().iter().all(|n| n.starts_with("set ")));
+    }
+
+    /// A{a | v-1} : la ligne de titre de la vue est sa poignée ; lâchée sur la barre, la vue devient
+    /// un onglet `t-<UUIDv7>` actif (pré-vol C18), A{a}.
+    #[gpui::test]
+    fn drag_view_line_to_bar_makes_tab(cx: &mut TestAppContext) {
+        const AV: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"view":"editor","id":"v-1"}]}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_one(cx, AV, &["a"]);
+        let tab = bounds(&mut f, "tab-0");
+        let after = point(tab.right() + px(40.), tab.center().y);
+        drag_header(&mut f, "pane-header-v-1", after);
+        release(&mut f, after);
+        f.wait("écrit", |f| !sets(f).is_empty());
+        let doc = f.doc();
+        assert_eq!(doc.tabs.len(), 2);
+        let new = &doc.tabs[1];
+        assert!(new.id.starts_with("t-") && new.id != "t-v-1", "{}", new.id);
+        assert_eq!(new.tree.leaf_ids(), ["v-1"]);
+        assert_eq!(doc.active.as_deref(), Some(new.id.as_str()));
+        assert_eq!(doc.tab("A").unwrap().tree.leaf_ids(), ["a"]);
+    }
+
+    /// Un seul panneau : aucun en-tête, rien à glisser ; une vue seule n'a pas de ligne de titre.
+    #[gpui::test]
+    fn single_pane_has_no_drag_handle(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC, &["a", "b", "c"]);
+        f.frame();
+        assert!(f.cx.debug_bounds("terminal-a").is_some());
+        assert_eq!(f.cx.debug_bounds("pane-header-a"), None);
+    }
+
+    /// Le seuil de 12 px d'un glisser de panneau part de l'appui réel : `b` pressé à 7 px de son
+    /// bord gauche, glissé de 10 px dans le bord droit de `a` avant l'image suivante (la charge du
+    /// glisser figée au rendu n'a pas cet appui) ; aucun aperçu, rien de déplacé.
+    #[gpui::test]
+    fn pane_drag_measures_from_real_press(cx: &mut TestAppContext) {
+        use gpui::{InputEvent as _, MouseDownEvent, MouseMoveEvent};
+        let mut f = setup_one(cx, AB, &["a", "b"]);
+        let header = bounds(&mut f, "pane-header-b");
+        // À 7 px du bord : hors de la poignée du séparateur (5 px de son côté).
+        let from = point(header.left() + px(7.), header.center().y);
+        let to = point(from.x - px(10.), from.y);
+        let a = bounds(&mut f, "terminal-a");
+        assert_eq!(drop_zone(a, to), Some(Side::Right), "bord droit de a");
+        f.cx.update(|window, cx| {
+            let down = MouseDownEvent {
+                button: MouseButton::Left,
+                position: from,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            let moved = MouseMoveEvent {
+                position: to,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            };
+            window.dispatch_event(down.to_platform_input(), cx);
+            window.dispatch_event(moved.clone().to_platform_input(), cx);
+            window.dispatch_event(moved.to_platform_input(), cx);
+        });
+        assert!(dragging(&mut f), "gpui glisse dès 2 px");
+        assert_eq!(hint(&mut f), None, "sous 12 px de l'appui réel");
+        release(&mut f, to);
+        settle(&mut f);
+        // L'appui active `b` (son écriture) ; rien n'a bougé.
+        for set in sets(&f) {
+            let doc = tabs::parse_doc(&set).unwrap().unwrap();
+            assert_eq!(shape(&doc.tab("A").unwrap().tree), "h(a,b)", "{set}");
+        }
+        assert_eq!(shape(&f.doc().tab("A").unwrap().tree), "h(a,b)");
+    }
+
+    /// A{a|b} (`a` actif) : menu du clic droit de `b`, « Déplacer vers un nouvel onglet » : `t-b`
+    /// actif, A{a} ; une écriture. Un panneau seul n'a pas l'entrée.
+    #[gpui::test]
+    fn pane_menu_moves_to_new_tab(cx: &mut TestAppContext) {
+        let mut f = setup_one(cx, AB, &["a", "b"]);
+        let right_click = |f: &mut Fake, selector: &'static str| {
+            let at = bounds(f, selector).center();
+            f.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+            f.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+            f.frame();
+        };
+        right_click(&mut f, "terminal-b");
+        let item = bounds(&mut f, "menu-move-to-tab");
+        f.cx.simulate_click(item.center(), Modifiers::default());
+        f.wait("écrit", |f| !sets(f).is_empty());
+        settle(&mut f);
+        let written = sets(&f);
+        assert_eq!(written.len(), 1, "une écriture : {written:?}");
+        let doc = tabs::parse_doc(&written[0]).unwrap().unwrap();
+        let ids: Vec<&str> = doc.tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["A", "t-b"]);
+        assert_eq!(doc.active.as_deref(), Some("t-b"));
+        assert_eq!(doc.tab("A").unwrap().tree.leaf_ids(), ["a"]);
+        assert!(f.noted().iter().all(|n| n.starts_with("set ")));
+        // Seul dans son onglet : pas d'entrée.
+        f.cx.simulate_keystrokes("escape");
+        right_click(&mut f, "terminal-b");
+        assert!(f.cx.debug_bounds("menu-copy").is_some(), "menu ouvert");
+        assert!(f.cx.debug_bounds("menu-move-to-tab").is_none());
     }
 
     /// Document d'une version plus récente : glisser un onglet sur un bord montre le toast, rien

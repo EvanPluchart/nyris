@@ -29,13 +29,13 @@ use crate::commands::{
     ForgetWorkspace, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7,
     GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
-    ImportFromOrca, ImportTerminalConfig, MoveTabLeft, MoveTabRight, NewTerminal, NewWorkspace,
-    NextTab, NextWorkspace, OpenPalette, OpenQuickCommands, OpenSettings, PrevTab, PrevWorkspace,
-    ProjectSettings, RemoveProject, RenamePane, RenameTab, RenameWorkspace, RetryDaemon,
-    RevealWorkspace, RunSetup, SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind,
-    TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll,
-    TerminalSelectMode, ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab,
-    TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
+    ImportFromOrca, ImportTerminalConfig, MovePaneToNewTab, MoveTabLeft, MoveTabRight,
+    MoveTabToSplit, NewTerminal, NewWorkspace, NextTab, NextWorkspace, OpenPalette,
+    OpenQuickCommands, OpenSettings, PrevTab, PrevWorkspace, ProjectSettings, RemoveProject,
+    RenamePane, RenameTab, RenameWorkspace, RetryDaemon, RevealWorkspace, RunSetup, SplitDown,
+    SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
+    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
+    ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::{DaemonState, status_label};
@@ -1164,6 +1164,8 @@ pub(crate) fn tab_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) ->
     let el = on_tab::<MoveTabLeft, _>(el, ws, |ws, t, w, cx| ws.move_tab(t, -1, w, cx));
     let el = on_tab::<MoveTabRight, _>(el, ws, |ws, t, w, cx| ws.move_tab(t, 1, w, cx));
     let el = on_tab::<OpenTabMenu, _>(el, ws, |ws, t, w, cx| ws.open_menu(t, false, w, cx));
+    let el = on_tab::<MoveTabToSplit, _>(el, ws, |ws, t, w, cx| ws.open_split_menu(t, w, cx));
+    let el = on::<MovePaneToNewTab, _>(el, ws, |ws, w, cx| ws.active_pane_to_tab(w, cx));
     let el = on::<NextTab, _>(el, ws, |ws, w, cx| ws.step_tab(true, w, cx));
     let el = on::<PrevTab, _>(el, ws, |ws, w, cx| ws.step_tab(false, w, cx));
     let el = on::<GoToTab1, _>(el, ws, |ws, w, cx| ws.go_to_tab(1, w, cx));

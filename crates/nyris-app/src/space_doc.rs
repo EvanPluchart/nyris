@@ -869,7 +869,7 @@ impl SpaceDoc {
         };
         let full = match (&placement, &self.doc) {
             (Placement::Tab, Some(doc)) => {
-                (self.format == Format::V2 && !doc.can_add_tab()).then_some("200 onglets au plus")
+                (self.format == Format::V2 && !doc.can_add_tab()).then_some(TABS_FULL)
             }
             (Placement::Split { tab, .. }, Some(doc)) => doc
                 .tab(tab)
@@ -1033,6 +1033,48 @@ impl SpaceDoc {
             return false;
         }
         self.update(cx, |d| d.merge_tab(from, into, target, side))
+    }
+
+    /// Feuille `leaf` déplacée au côté `side` de la feuille `target` de `into` (`Doc::move_leaf`) :
+    /// une écriture. Refusé : lecture seule (son toast), `into` plein (« 64 panneaux au plus »).
+    pub(crate) fn move_leaf(
+        &mut self,
+        leaf: &str,
+        into: &str,
+        target: &str,
+        side: tabs::Side,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.refused(cx) {
+            return false;
+        }
+        if let Some(d) = &self.doc
+            && d.tab_of(leaf) != Some(into)
+            && d.tab(into).is_some_and(|t| !t.can_split())
+        {
+            full_toast(PANES_FULL, cx);
+            return false;
+        }
+        self.update(cx, |d| d.move_leaf(leaf, into, target, side))
+    }
+
+    /// Feuille `leaf` sortie dans un onglet neuf, actif, à la place `at` (`Doc::leaf_to_tab`) : une
+    /// écriture ; rien si elle est seule. Refusé : lecture seule, barre pleine (« 200 onglets au
+    /// plus »).
+    pub(crate) fn leaf_to_tab(
+        &mut self,
+        leaf: &str,
+        at: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.refused(cx) {
+            return false;
+        }
+        if self.doc.as_ref().is_some_and(|d| !d.can_add_tab()) {
+            full_toast(TABS_FULL, cx);
+            return false;
+        }
+        self.update(cx, |d| d.leaf_to_tab(leaf, at).is_some())
     }
 
     /// Onglet `tab` déplacé à la place `to`, dans sa partition (épinglés ou non) ; écrit s'il a bougé.
@@ -1689,6 +1731,8 @@ fn settle(written: &Written, json: &str, ok: bool) {
 
 /// Texte du refus d'un 65e panneau dans un onglet.
 const PANES_FULL: &str = "64 panneaux au plus";
+/// Texte du refus d'un 201e onglet.
+const TABS_FULL: &str = "200 onglets au plus";
 
 /// Toast d'un onglet ou d'une barre pleins (`PANES_FULL`, 200 onglets) : un seul à la fois.
 fn full_toast(text: &'static str, cx: &mut App) {

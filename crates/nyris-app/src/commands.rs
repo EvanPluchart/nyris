@@ -28,6 +28,8 @@ actions!(
         ChooseTabColor,
         MoveTabLeft,
         MoveTabRight,
+        MoveTabToSplit,
+        MovePaneToNewTab,
         NextTab,
         PrevTab,
         GoToTab1,
@@ -263,6 +265,18 @@ pub fn commands() -> Vec<CommandInfo> {
             "Déplacer l'onglet à droite",
             "Onglets",
             &["déplacer", "ordre", "droite"],
+        ),
+        command(
+            MoveTabToSplit,
+            "Déplacer l'onglet vers un split…",
+            "Onglets",
+            &["scinder", "fusionner", "panneau"],
+        ),
+        command(
+            MovePaneToNewTab,
+            "Déplacer le panneau vers un nouvel onglet",
+            "Onglets",
+            &["panneau", "sortir", "onglet"],
         ),
         command(
             NextTab,
@@ -835,9 +849,9 @@ mod tests {
         let terminal = list.iter().filter(|c| c.category == "Terminal").count();
         assert_eq!(terminal, 23);
         // Nouvel onglet, fermer (3), renommer, effacer le titre, épingler, couleur, déplacer (2),
-        // suivant, précédent, aller à 1 à 9.
+        // suivant, précédent, aller à 1 à 9 ; onglet vers un split, panneau vers un onglet (J4b).
         let onglets = list.iter().filter(|c| c.category == "Onglets").count();
-        assert_eq!(onglets, 21);
+        assert_eq!(onglets, 23);
         // Ajouter un projet, créer un dépôt, importer depuis Orca (3), les neuf des menus de la
         // barre (9), la navigation : suivant, précédent, aller à 1 à 9, tout replier (12), et
         // « Nouvel espace », « Supprimer l'espace », « Relancer le setup »,

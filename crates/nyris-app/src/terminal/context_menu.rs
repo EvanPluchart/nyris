@@ -14,7 +14,7 @@ use gpui_kit::component::{ActiveTheme, Disableable as _, Sizable as _, v_flex};
 use super::hyperlink::LinkMenu;
 use super::quick_commands::{QuickCommand, Review, input_bytes, menu_commands};
 use super::view::TerminalView;
-use crate::commands::{ClearPaneTitle, RenamePane, SplitDown, SplitRight};
+use crate::commands::{ClearPaneTitle, MovePaneToNewTab, RenamePane, SplitDown, SplitRight};
 use crate::settings_window::open_settings_file;
 
 /// Entrées : sélecteur de test, libellé, action. Le menu se ferme et rend le focus à la vue avant
@@ -25,7 +25,7 @@ type Item = (
     fn(&mut TerminalView, &mut Window, &mut Context<TerminalView>),
 );
 
-const ITEMS: [Item; 9] = [
+const ITEMS: [Item; 10] = [
     ("menu-copy", "Copier", |v, _, cx| v.copy(cx)),
     ("menu-paste", "Coller", |v, _, cx| v.paste(cx)),
     ("menu-select-all", "Tout sélectionner", |v, _, cx| {
@@ -39,6 +39,12 @@ const ITEMS: [Item; 9] = [
     ("menu-split-down", "Scinder vers le bas", |_, w, cx| {
         w.dispatch_action(Box::new(SplitDown), cx)
     }),
+    // Montrée à partir de deux panneaux, dans une zone à onglets (pas le flottant).
+    (
+        "menu-move-to-tab",
+        "Déplacer vers un nouvel onglet",
+        |_, w, cx| w.dispatch_action(Box::new(MovePaneToNewTab), cx),
+    ),
     // Différées aussi : l'espace de travail vise le panneau actif.
     ("menu-rename", "Renommer le panneau…", |_, w, cx| {
         w.dispatch_action(Box::new(RenamePane), cx)
@@ -67,9 +73,12 @@ impl TerminalView {
             .is_some();
         let border = cx.theme().border;
         let titled = self.pane_title.is_some();
-        let items = ITEMS
-            .into_iter()
-            .filter(move |(id, ..)| titled || *id != "menu-clear-title");
+        let movable = self.multi_pane && self.tabbed;
+        let items = ITEMS.into_iter().filter(move |(id, ..)| match *id {
+            "menu-clear-title" => titled,
+            "menu-move-to-tab" => movable,
+            _ => true,
+        });
         let items = items.map(|(id, label, action)| {
             Button::new(id)
                 .debug_selector(move || id.into())

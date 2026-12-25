@@ -3,11 +3,15 @@
 //! retire la feuille du document ; aucun terminal n'est en jeu.
 
 use gpui::{
-    App, InteractiveElement as _, IntoElement, ParentElement, SharedString, Styled, Window, div,
+    App, AppContext as _, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{h_flex, v_flex};
+
+use crate::tab_drag::{DraggedPane, Pressed, Preview, press_pane};
+use crate::terminal::header::HEADER_HEIGHT;
 
 /// Nom montré de la sorte `kind` ; inconnue : la sorte, première lettre capitale.
 pub(crate) fn kind_label(kind: &str) -> String {
@@ -60,6 +64,41 @@ pub(crate) fn render_view_slot(
                 .label("Fermer")
                 .debug_selector(move || close)
                 .on_click(move |_, window, cx| on_close(window, cx)),
+        )
+}
+
+/// Ligne de titre de la vue `id` (deux feuilles au moins), comme l'en-tête d'un panneau : son nom,
+/// et la poignée de son glisser ; l'appui est noté dans `pressed`, l'appui partagé de sa zone.
+pub(crate) fn view_header(kind: &str, id: &str, pressed: &Pressed, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let title: SharedString = kind_label(kind).into();
+    let selector = format!("pane-header-{id}");
+    let (at_press, pressed) = (pressed.clone(), pressed.clone());
+    h_flex()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
+        .h(px(HEADER_HEIGHT))
+        .flex_shrink_0()
+        .px_2()
+        .text_xs()
+        .bg(theme.title_bar)
+        .border_b_1()
+        .border_color(theme.border)
+        .text_color(theme.muted_foreground)
+        .child(title.clone())
+        .capture_any_mouse_down(move |e: &MouseDownEvent, _, _| {
+            if e.button == MouseButton::Left {
+                press_pane(&at_press, e.position);
+            }
+        })
+        .on_drag(
+            DraggedPane {
+                leaf: id.to_owned(),
+            },
+            move |_, _, _, cx| {
+                let (title, pressed) = (title.clone(), pressed.clone());
+                cx.new(|_| Preview { title, pressed })
+            },
         )
 }
 

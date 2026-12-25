@@ -18,6 +18,7 @@ use gpui_kit::base::dock::DropPlaceholderBounds;
 use gpui_kit::component::ActiveTheme as _;
 use nyris_runtime::tabs::Side;
 
+use crate::space_doc::SpaceDoc;
 use crate::tab_area::TabArea;
 
 /// Distance avant qu'un glisser compte : en deçà, un relâché vaut un clic (gpui démarre à 2 px).
@@ -32,12 +33,73 @@ pub(crate) struct DraggedTab {
     pub tab: String,
 }
 
-/// Panneau glissé (en-tête) ; posé par Task 3.
-#[allow(dead_code)]
+/// Panneau glissé (son en-tête, ou la ligne de titre d'une vue). Sans origine, comme
+/// `DraggedTab` : l'en-tête l'écrit dans `DragState::pressed` de sa zone à l'appui.
 #[derive(Clone)]
 pub(crate) struct DraggedPane {
     pub leaf: String,
-    pub origin: Point<Pixels>,
+}
+
+/// Rang (onglet) et point du dernier appui d'une zone (`DragState::pressed`).
+pub(crate) type Pressed = Rc<Cell<(usize, Point<Pixels>)>>;
+
+/// Appui sur un en-tête de panneau à `at` : l'origine de son glisser. Aucun rang d'onglet.
+pub(crate) fn press_pane(pressed: &Pressed, at: Point<Pixels>) {
+    pressed.set((usize::MAX, at));
+}
+
+/// Ce qu'un glisser dépose sur une feuille : un onglet (fondu) ou un panneau (déplacé).
+pub(crate) trait Dropped: Clone + 'static {
+    /// Rien à déposer sur la feuille `leaf` de `doc`.
+    fn skip(&self, leaf: &str, doc: &SpaceDoc) -> bool;
+    /// Déposé au côté `hint` de l'onglet montré `into` : une écriture, ou un refus (toast).
+    fn drop_in(
+        &self,
+        into: &str,
+        hint: &DropHint,
+        doc: &mut SpaceDoc,
+        cx: &mut Context<SpaceDoc>,
+    ) -> bool;
+}
+
+impl Dropped for DraggedTab {
+    /// L'onglet montré lui-même, ou un onglet d'un autre document (le flottant sous la barre
+    /// principale).
+    fn skip(&self, _: &str, doc: &SpaceDoc) -> bool {
+        doc.shown().is_some_and(|t| t.id == self.tab)
+            || doc.doc.as_ref().is_none_or(|d| d.tab(&self.tab).is_none())
+    }
+
+    fn drop_in(
+        &self,
+        into: &str,
+        hint: &DropHint,
+        doc: &mut SpaceDoc,
+        cx: &mut Context<SpaceDoc>,
+    ) -> bool {
+        doc.merge_tab(&self.tab, into, &hint.leaf, hint.side, cx)
+    }
+}
+
+impl Dropped for DraggedPane {
+    /// Sa propre feuille, ou un panneau d'un autre document.
+    fn skip(&self, leaf: &str, doc: &SpaceDoc) -> bool {
+        leaf == self.leaf
+            || doc
+                .doc
+                .as_ref()
+                .is_none_or(|d| d.tab_of(&self.leaf).is_none())
+    }
+
+    fn drop_in(
+        &self,
+        into: &str,
+        hint: &DropHint,
+        doc: &mut SpaceDoc,
+        cx: &mut Context<SpaceDoc>,
+    ) -> bool {
+        doc.move_leaf(&self.leaf, into, &hint.leaf, hint.side, cx)
+    }
 }
 
 /// Aperçu de dépôt : la feuille visée, et le côté où l'onglet glissé se placera.
@@ -55,7 +117,7 @@ pub(crate) struct DragState {
     /// Rang et point du dernier appui sur un onglet, partagés avec ce que le rendu a construit
     /// (aperçu, trait de dépôt) : gpui fige la charge du glisser au rendu, et un glisser peut partir
     /// avant l'image qui suit l'appui. Toute mesure de `DRAG_START` part de ce point.
-    pub(crate) pressed: Rc<Cell<(usize, Point<Pixels>)>>,
+    pub(crate) pressed: Pressed,
     /// Bornes de la feuille visée par `TabArea::drop` : taille de l'aperçu, dépôt sur elle.
     pub(crate) target: Bounds<Pixels>,
     /// Onglet survolé pendant un glisser, et sa minuterie (`HOVER_ACTIVATE`) ; la lâcher l'annule.
@@ -94,8 +156,8 @@ pub(crate) fn placement(side: Side) -> Placement {
     }
 }
 
-/// La feuille `leaf` (`el`) en cible de dépôt d'onglet ; `hint` : son aperçu (côté, taille de la
-/// feuille), un demi-rectangle par-dessus elle.
+/// La feuille `leaf` (`el`) en cible de dépôt d'onglet et de panneau ; `hint` : son aperçu (côté,
+/// taille de la feuille), un demi-rectangle par-dessus elle.
 pub(crate) fn drop_target(
     el: Div,
     leaf: &str,
@@ -118,21 +180,25 @@ pub(crate) fn drop_target(
             .h(at.size().height)
             .bg(cx.theme().drop_target)
     });
+    let el = accepts::<DraggedTab>(el.relative(), leaf, owner);
+    accepts::<DraggedPane>(el, leaf, owner).children(preview)
+}
+
+/// `el`, feuille `leaf`, reçoit les glisser `D` : aperçu au survol, dépôt.
+fn accepts<D: Dropped>(el: Div, leaf: &str, owner: &WeakEntity<TabArea>) -> Div {
     let (over, on) = (owner.clone(), owner.clone());
     let (a, b) = (leaf.to_owned(), leaf.to_owned());
-    el.relative()
-        .on_drag_move::<DraggedTab>(move |e, _, cx| {
-            let dragged = e.drag(cx).clone();
-            over.update(cx, |area, cx| {
-                area.drag_over_leaf(&a, e.bounds, e.event.position, &dragged, cx)
-            })
+    el.on_drag_move::<D>(move |e, _, cx| {
+        let dragged = e.drag(cx).clone();
+        over.update(cx, |area, cx| {
+            area.drag_over_leaf(&a, e.bounds, e.event.position, &dragged, cx)
+        })
+        .ok();
+    })
+    .on_drop::<D>(move |dragged, window, cx| {
+        on.update(cx, |area, cx| area.drop_on_leaf(&b, dragged, window, cx))
             .ok();
-        })
-        .on_drop::<DraggedTab>(move |dragged, window, cx| {
-            on.update(cx, |area, cx| area.drop_on_leaf(&b, dragged, window, cx))
-                .ok();
-        })
-        .children(preview)
+    })
 }
 
 impl TabArea {
@@ -156,24 +222,18 @@ impl TabArea {
         self.drag.pressed.get().1
     }
 
-    /// Onglet `dragged` glissé à `position` : aperçu au bord de la feuille `leaf` (bornes
-    /// `bounds`) s'il est dedans ; rien avant `DRAG_START`, au centre, pour l'onglet montré
-    /// lui-même, ni pour un onglet d'un autre document (le flottant sous la barre principale).
-    /// Hors d'elle, son aperçu s'efface.
-    pub(crate) fn drag_over_leaf(
+    /// Onglet ou panneau `dragged` glissé à `position` : aperçu au bord de la feuille `leaf`
+    /// (bornes `bounds`) s'il est dedans ; rien avant `DRAG_START`, au centre, ni là où
+    /// `Dropped::skip` le dit. Hors d'elle, son aperçu s'efface.
+    pub(crate) fn drag_over_leaf<D: Dropped>(
         &mut self,
         leaf: &str,
         bounds: Bounds<Pixels>,
         position: Point<Pixels>,
-        dragged: &DraggedTab,
+        dragged: &D,
         cx: &mut Context<Self>,
     ) {
-        let doc = self.doc.read(cx);
-        let skip = doc.shown().is_some_and(|t| t.id == dragged.tab)
-            || doc
-                .doc
-                .as_ref()
-                .is_none_or(|d| d.tab(&dragged.tab).is_none());
+        let skip = dragged.skip(leaf, self.doc.read(cx));
         let side = (!skip && bounds.contains(&position) && started(self.press_origin(), position))
             .then(|| drop_zone(bounds, position))
             .flatten();
@@ -197,13 +257,14 @@ impl TabArea {
         }
     }
 
-    /// Onglet `dragged` lâché sur la feuille `leaf` : avec un aperçu sur elle, l'onglet est fondu à
-    /// son côté dans l'onglet montré, **une** écriture, et son panneau actif prend le focus.
-    /// Refusé (lecture seule, plus de 64 feuilles) : le toast, rien d'autre (`SpaceDoc::merge_tab`).
-    pub(crate) fn drop_on_leaf(
+    /// Onglet ou panneau `dragged` lâché sur la feuille `leaf` : avec un aperçu sur elle, l'onglet
+    /// est fondu (ou le panneau déplacé) à son côté dans l'onglet montré, **une** écriture, et le
+    /// panneau actif prend le focus. Refusé (lecture seule, plus de 64 feuilles) : le toast, rien
+    /// d'autre (`SpaceDoc::merge_tab`, `SpaceDoc::move_leaf`).
+    pub(crate) fn drop_on_leaf<D: Dropped>(
         &mut self,
         leaf: &str,
-        dragged: &DraggedTab,
+        dragged: &D,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -221,12 +282,27 @@ impl TabArea {
         let Some(into) = self.doc.read(cx).shown().map(|t| t.id.clone()) else {
             return;
         };
-        let merged = self.doc.update(cx, |doc, cx| {
-            doc.merge_tab(&dragged.tab, &into, &hint.leaf, hint.side, cx)
-        });
+        let merged = self
+            .doc
+            .update(cx, |doc, cx| dragged.drop_in(&into, &hint, doc, cx));
         if merged {
             self.sync(window, cx);
             self.focus_active(window, cx);
+        }
+    }
+
+    /// Panneau `dragged` lâché sur la barre, avant l'onglet de rang `at` (au-delà du dernier : en
+    /// fin) : il devient un onglet, actif, une écriture.
+    pub(crate) fn drop_pane_on_bar(
+        &mut self,
+        dragged: &DraggedPane,
+        at: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag.hover = None;
+        if started(self.press_origin(), window.mouse_position()) {
+            self.pane_to_tab(&dragged.leaf, Some(at), window, cx);
         }
     }
 
@@ -293,7 +369,7 @@ impl TabArea {
 pub(crate) struct Preview {
     pub(crate) title: SharedString,
     /// `DragState::pressed` de sa zone.
-    pub(crate) pressed: Rc<Cell<(usize, Point<Pixels>)>>,
+    pub(crate) pressed: Pressed,
 }
 
 impl Render for Preview {

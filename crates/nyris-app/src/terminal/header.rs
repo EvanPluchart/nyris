@@ -13,9 +13,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseMoveEvent,
-    ParentElement as _, Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _,
-    px,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::input::{Copy, Escape, Input, InputEvent, InputState, Paste, SelectAll};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
@@ -23,6 +24,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
 use super::model::sanitize_title;
 use super::view::{TerminalEvent, TerminalView};
 use crate::commands::{TerminalCopy, TerminalPaste, TerminalSelectAll};
+use crate::tab_drag::{DraggedPane, Preview, press_pane};
 
 pub const HEADER_HEIGHT: f32 = 22.;
 /// Durée du flash du bord (Orca, `FOCUSED_PANE_FLASH_MS`).
@@ -204,8 +206,16 @@ impl TerminalView {
                 .text_ellipsis()
                 .child(self.header_title()),
         };
+        // Poignée du glisser de panneau : à partir de deux panneaux, hors renommage (le champ garde
+        // la souris). L'appui est noté à la capture : gpui fige la charge au rendu.
+        let drag = self
+            .drag_press
+            .clone()
+            .filter(|_| self.multi_pane && self.rename.is_none())
+            .map(|pressed| (pressed, SharedString::from(self.header_title()), id.clone()));
         Some(
             h_flex()
+                .id(format!("pane-header-{id}"))
                 .debug_selector(move || format!("pane-header-{id}"))
                 // Seul panneau, le temps d'un renommage : par-dessus l'écran (peint après la grille par la
                 // vue), la grille ne change pas (pas de SIGWINCH au programme) ; la souris s'arrête à
@@ -239,6 +249,18 @@ impl TerminalView {
                 })
                 .on_action(|_: &TerminalSelectAll, window, cx| {
                     window.dispatch_action(Box::new(SelectAll), cx)
+                })
+                .when_some(drag, |h, (pressed, title, leaf)| {
+                    let at_press = pressed.clone();
+                    h.capture_any_mouse_down(move |e: &MouseDownEvent, _, _| {
+                        if e.button == MouseButton::Left {
+                            press_pane(&at_press, e.position);
+                        }
+                    })
+                    .on_drag(DraggedPane { leaf }, move |_, _, _, cx| {
+                        let (title, pressed) = (title.clone(), pressed.clone());
+                        cx.new(|_| Preview { title, pressed })
+                    })
                 })
                 .child(content),
         )
