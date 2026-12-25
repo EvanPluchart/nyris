@@ -1516,8 +1516,8 @@ impl Render for Shell {
         if title != self.window_title {
             window.set_window_title(&title);
             self.window_title = title.clone();
-            // La liste des fenêtres du menu « Fenêtre » suit, après ce rendu (`set_menus` diffère).
-            crate::menus::set_menus(cx);
+            // La liste des fenêtres du menu « Fenêtre » suit, plus tard (jamais pendant le rendu).
+            crate::menus::title_changed(cx);
         }
         let area = self.workspace.clone();
         let empty = area.as_ref().is_some_and(|ws| ws.read(cx).is_empty(cx));

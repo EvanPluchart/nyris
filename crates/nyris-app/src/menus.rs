@@ -7,6 +7,7 @@
 //! l'affichage).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui::{AnyWindowHandle, App, Global, Menu, MenuItem, Window};
 use gpui_kit::component::notification::Notification;
@@ -110,6 +111,34 @@ fn front_order(cx: &mut App) -> Vec<AnyWindowHandle> {
 /// liaison et les coquilles, que l'appelant met peut-être à jour.
 pub(crate) fn set_menus(cx: &mut App) {
     cx.defer(build_menus);
+}
+
+/// Délai de la repose des menus après un changement de titre d'une fenêtre.
+// ponytail: un titre animé (spinner OSC, invite qui titre chaque commande) ne reconstruit la barre
+// qu'une fois par délai ; un menu ouvert peut encore être remplacé une fois par délai.
+pub(crate) const TITLE_MENUS_DELAY: Duration = Duration::from_millis(400);
+
+/// Repose des menus déjà prévue après un changement de titre.
+#[derive(Default)]
+struct TitleRepost(bool);
+
+impl Global for TitleRepost {}
+
+/// Titre d'une fenêtre changé (`Shell::render`) : la liste des fenêtres suit, une fois par
+/// `TITLE_MENUS_DELAY` au plus, jamais pendant le rendu.
+pub(crate) fn title_changed(cx: &mut App) {
+    if cx.try_global::<TitleRepost>().is_some_and(|p| p.0) {
+        return;
+    }
+    cx.set_global(TitleRepost(true));
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(TITLE_MENUS_DELAY).await;
+        cx.update(|cx| {
+            cx.set_global(TitleRepost(false));
+            build_menus(cx);
+        });
+    })
+    .detach();
 }
 
 /// Les fenêtres du registre, dans l'ordre du document (stable, quel que soit l'empilement) : leur
@@ -443,12 +472,13 @@ mod tests {
         (fake, link, a)
     }
 
-    /// `win` au premier plan et dessinée, menus reposés.
+    /// `win` au premier plan et dessinée, menus reposés (titre compris).
     fn drawn(cx: &mut TestAppContext, win: &crate::windows::tests::Win) {
         win.1
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();
         crate::windows::tests::frame(cx, win.1);
+        cx.executor().advance_clock(TITLE_MENUS_DELAY);
         cx.run_until_parked();
     }
 
@@ -568,6 +598,24 @@ mod tests {
         let entries = window_entries(cx);
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert!(entries[0].ends_with(&ta), "{entries:?}");
+    }
+
+    /// Titre changé (autre espace) : l'entrée garde l'ancien jusqu'à `TITLE_MENUS_DELAY`, puis le
+    /// nouveau ; jamais une pose par rendu.
+    #[gpui::test]
+    fn title_change_reposts_menus_after_delay(cx: &mut TestAppContext) {
+        let (_fake, _link, a) = one_window(cx);
+        let before = title(cx, &a);
+        let target = if before.contains("lab") { "api" } else { "lab" };
+        crate::windows::tests::show(cx, &a, target);
+        crate::windows::tests::frame(cx, a.1);
+        cx.run_until_parked();
+        let after = title(cx, &a);
+        assert_ne!(after, before);
+        assert_eq!(window_entries(cx), [format!("✓ {before}")]);
+        cx.executor().advance_clock(TITLE_MENUS_DELAY);
+        cx.run_until_parked();
+        assert_eq!(window_entries(cx), [format!("✓ {after}")]);
     }
 
     /// L'entrée de la fenêtre inactive (`FocusWindow { id }`) la ramène au premier plan.
