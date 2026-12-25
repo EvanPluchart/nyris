@@ -22,7 +22,7 @@ use nyris_runtime::layout::{self, Axis, Node};
 use crate::gpui_tokio::Tokio;
 use crate::menus::{AppSettings, save_settings, show_toast};
 use crate::settings::TerminalSettings;
-use crate::space_doc::{DEFAULT_SIZE, DocEvent, SpaceDoc, exited_zero, unstarted};
+use crate::space_doc::{DEFAULT_SIZE, DocEvent, ReadOnly, SpaceDoc, exited_zero, unstarted};
 use crate::terminal::clipboard::{ContextSource, context_text};
 use crate::terminal::close_guard;
 use crate::terminal::link::{Link, Started, spawn_link, started};
@@ -85,8 +85,9 @@ impl Workspace {
             }
             DocEvent::Emptied => cx.emit(Emptied),
             DocEvent::SpaceGone => cx.emit(SpaceGone),
-            // Une fois par document et par connexion, puis à chaque geste refusé (la tâche 6 le
-            // remplace par celui de `Link`, avec « Redémarrer le démon »).
+            // Une fois par document et par connexion, puis à chaque geste refusé. Démon trop
+            // ancien : celui de la liaison (« Redémarrer le démon »), qui remplace le sien.
+            DocEvent::ReadOnly(ReadOnly::OldDaemon) => crate::daemon_link::old_daemon_toast(cx),
             DocEvent::ReadOnly(kind) => {
                 struct ReadOnlyToast;
                 show_toast(Notification::warning(kind.text()).id::<ReadOnlyToast>(), cx);
@@ -212,6 +213,7 @@ impl Workspace {
     /// rattachées. `focus` : focus au panneau actif (lancement, « Réessayer ») ; sinon (reconnexion
     /// automatique) il ne suit le panneau actif que s'il était dans un terminal, jamais pris à un
     /// champ ou un dialogue. La tâche rendue finit une fois tout accordé.
+    #[cfg(test)]
     pub fn connected(
         &mut self,
         conn: Arc<Connection>,
@@ -223,24 +225,37 @@ impl Workspace {
     }
 
     /// Connexion perdue : liens lâchés, écrans gardés et atténués jusqu'à la reconnexion.
+    #[cfg(test)]
     pub fn disconnected(&mut self, cx: &mut Context<Self>) {
         self.doc.update(cx, |doc, cx| doc.disconnected(cx));
     }
 
     /// Événements perdus : terminaux et disposition relus.
+    #[cfg(test)]
     pub fn resync(&mut self, cx: &mut Context<Self>) -> gpui::Task<()> {
         self.doc.update(cx, |doc, cx| doc.resync(cx))
     }
 
-    /// Un événement du démon : au document (rend le chargement qu'il lance, que la boucle des
-    /// événements attend), puis aux vues.
+    /// Un événement du démon : au document (rend le chargement qu'il lance), puis aux vues. Hors
+    /// tests, la liaison le passe elle-même au document.
+    #[cfg(test)]
     pub fn on_event(
         &mut self,
         event: &v1::Event,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Task<()>> {
         let load = self.doc.update(cx, |doc, cx| doc.on_event(event, cx));
-        match event.kind.as_ref()? {
+        self.daemon_event(event, cx);
+        load
+    }
+
+    /// La part des vues d'un événement du démon (le document l'a reçu de la liaison) : sortie en
+    /// erreur, titre, dossier, sonnerie.
+    pub(crate) fn daemon_event(&mut self, event: &v1::Event, cx: &mut Context<Self>) {
+        let Some(kind) = event.kind.as_ref() else {
+            return;
+        };
+        match kind {
             Kind::TerminalExited(exit) if exit.code != Some(0) => {
                 if let Some(view) = self.panes.get(&exit.terminal_id) {
                     view.update(cx, |v, cx| v.set_exited(exit.code, cx));
@@ -270,7 +285,6 @@ impl Workspace {
             }
             _ => {}
         }
-        load
     }
 
     /// Nouveau terminal après le panneau actif, le long de `axis` : dossier et taille du panneau
@@ -778,9 +792,12 @@ impl Workspace {
         .detach();
     }
 
-    /// Connexion posée sans chargement (tests : faux démon).
+    /// Connexion posée sans chargement (tests : faux démon), à la liaison aussi s'il y en a une.
     #[cfg(test)]
     pub(crate) fn set_connection(&mut self, conn: Arc<Connection>, cx: &mut Context<Self>) {
+        if let Some(link) = crate::daemon_link::Link::global(cx) {
+            link.update(cx, |link, _| link.set_connection(conn.clone()));
+        }
         self.linked = Some(conn.clone());
         self.doc.update(cx, |doc, _| doc.conn = Some(conn));
     }
@@ -2351,16 +2368,18 @@ mod tests {
         })
     }
 
-    /// Document `main` connecté sans fenêtre, à deux onglets, le premier activé (écriture retenue) ;
-    /// rend aussi la poignée Tokio et l'identifiant du premier onglet. Sans fenêtre : la sortie d'un
+    /// Document `main` de la liaison, connecté sans fenêtre, à deux onglets, le premier activé
+    /// (écriture retenue) ; rend aussi la poignée Tokio et l'identifiant du premier onglet. Sans fenêtre : la sortie d'un
     /// contexte de test qui en a une plante dans gpui (SIGSEGV), crochets de Nyris ôtés ou non.
     fn held_first_tab(
         cx: &mut TestAppContext,
+        paths: &nyris_runtime::Paths,
         conn: &Arc<Connection>,
     ) -> (tokio::runtime::Handle, Entity<SpaceDoc>, String) {
         // Pris avant la sortie : l'app n'est plus lue après.
         let rt = cx.update(|cx| Tokio::handle(cx));
-        let doc = cx.new(|_| SpaceDoc::main());
+        let link = cx.update(|cx| crate::daemon_link::Link::install(paths.clone(), cx));
+        let doc = link.update(cx, |l, cx| l.doc(layout::MAIN, "", false, cx));
         doc.update(cx, |doc, cx| doc.connected(conn.clone(), false, cx))
             .detach();
         crate::test_support::until(cx, "un terminal au lancement, écrit", |cx| {
@@ -2401,28 +2420,13 @@ mod tests {
     }
 
     /// Sortie de l'app dans les 300 ms d'une activation : l'écriture retenue part quand même, par le
-    /// crochet de sortie que pose la connexion du document.
+    /// crochet de sortie de la liaison, qui garde les documents.
     #[gpui::test]
     fn quit_flushes_held_active(cx: &mut TestAppContext) {
-        let Some((_daemon, conn)) = init(cx) else {
+        let Some((daemon, conn)) = init(cx) else {
             return;
         };
-        let (rt, _doc, first) = held_first_tab(cx, &conn);
-        cx.quit();
-        stored_active(&rt, &conn, &first);
-    }
-
-    /// Document libéré avec sa fenêtre dans les 300 ms d'une activation : l'écriture retenue part,
-    /// gardée pour le crochet de sortie de `main`.
-    #[gpui::test]
-    fn released_doc_flushes_held_active(cx: &mut TestAppContext) {
-        let Some((_daemon, conn)) = init(cx) else {
-            return;
-        };
-        cx.update(|cx| cx.on_app_quit(crate::space_doc::await_flushes).detach());
-        let (rt, doc, first) = held_first_tab(cx, &conn);
-        drop(doc);
-        cx.run_until_parked();
+        let (rt, _doc, first) = held_first_tab(cx, &daemon.paths, &conn);
         cx.quit();
         stored_active(&rt, &conn, &first);
     }

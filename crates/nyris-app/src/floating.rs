@@ -57,10 +57,10 @@ impl Render for Grab {
 }
 
 impl Floating {
-    /// Caché : son espace de travail ne relit rien tant qu'il n'est pas montré.
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Caché : son espace de travail (sur `doc`, la disposition `floating` de la liaison) ne relit
+    /// rien tant qu'il n'est pas montré.
+    pub fn new(doc: Entity<SpaceDoc>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace = cx.new(|cx| {
-            let doc = cx.new(|_| SpaceDoc::floating());
             let mut ws = Workspace::for_doc(doc, window, cx);
             ws.park(cx);
             ws

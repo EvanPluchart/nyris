@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AsyncWindowContext, Context, Div, Entity, FocusHandle, FutureExt as _, Role, Stateful,
-    Subscription, Task, WeakEntity, Window, div, prelude::*, px, svg,
+    App, Context, Div, Entity, FocusHandle, Role, Stateful, Subscription, Task, Window, div,
+    prelude::*, px, svg,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
@@ -16,12 +16,9 @@ use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
-use nyris_protocol::v1;
 use nyris_runtime::Paths;
-use nyris_runtime::client::{ClientError, ClosedReason, Connection};
+use nyris_runtime::client::{ClientError, Connection};
 use nyris_runtime::layout::{self, Axis};
-use tokio::sync::broadcast;
-use tokio::time::timeout;
 
 use crate::commands::{
     AddProject, ClearPaneTitle, CloneRepository, ClosePane, CopyTerminalContext,
@@ -36,7 +33,8 @@ use crate::commands::{
     TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
     ToggleFloatingTerminal, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
 };
-use crate::daemon_state::{DaemonState, reconnects_after, set_pty_host_alive, status_label};
+use crate::daemon_link::{Link, LinkEvent};
+use crate::daemon_state::{DaemonState, status_label};
 use crate::floating::Floating;
 use crate::gpui_tokio::Tokio;
 use crate::keymap::shortcut_text;
@@ -51,22 +49,11 @@ use crate::sidebar::{
     add, clone, delete, drag, import, menu, new_workspace, pending, project_settings, setup_invite,
     trust,
 };
-use crate::space_doc::SpaceDoc;
 use crate::terminal::view::offline_hint;
 use crate::workspace::{Emptied, SpaceGone, Workspace};
 
 /// Hauteur de la barre d'état (le terminal flottant ne la couvre jamais).
 pub(crate) const STATUS_BAR_HEIGHT: f32 = 24.;
-
-/// Délai accordé à `status()` (R22) ; la connexion est abandonnée s'il expire.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// Reconnexion automatique : premier essai après 500 ms, délai doublé jusqu'à 10 s (valeurs du
-/// démon envers le pty-host).
-const RECONNECT_EVERY: Duration = Duration::from_millis(500);
-const RECONNECT_MAX: Duration = Duration::from_secs(10);
-/// Connexion restée ouverte ce temps : le délai repart de 500 ms. Un démon qui tombe juste après la
-/// poignée de main ne fait pas boucler les essais toutes les 500 ms.
-const RECONNECT_STABLE: Duration = Duration::from_secs(10);
 
 /// Espace branché à la connexion : au premier branchement de la fenêtre, celui que rend le démon
 /// (`offered`), aux suivants l'espace courant ; `main` (`""`) s'il n'existe pas (plus).
@@ -88,11 +75,6 @@ fn space_on_connect(
     }
 }
 
-/// Délai avant le prochain essai de reconnexion, `prev` étant celui du précédent.
-fn next_delay(prev: Option<Duration>) -> Duration {
-    prev.map_or(RECONNECT_EVERY, |d| (d * 2).min(RECONNECT_MAX))
-}
-
 /// Raccourcis annoncés par la coquille (barre de titre, état vide), lus dans le keymap : `None`
 /// quand la commande n'a plus de raccourci (désactivé par `null` dans `keybindings.json`).
 #[derive(Debug, PartialEq)]
@@ -102,48 +84,10 @@ struct Hints {
     new_terminal: Option<String>,
 }
 
-/// Ce que la boucle de la connexion relaie à la fenêtre.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Pumped {
-    Event(v1::Event),
-    /// Événements perdus (abonné en retard) : état, terminaux et disposition relus.
-    Resync,
-}
-
-/// `None` : connexion fermée.
-pub(crate) async fn next_event(rx: &mut broadcast::Receiver<v1::Event>) -> Option<Pumped> {
-    Some(match rx.recv().await {
-        Ok(event) => Pumped::Event(event),
-        Err(broadcast::error::RecvError::Lagged(n)) => {
-            tracing::warn!("{n} événements du démon perdus : resynchronisation");
-            Pumped::Resync
-        }
-        Err(broadcast::error::RecvError::Closed) => return None,
-    })
-}
-
-/// Connexion au démon. L'app le lance au besoin ; les tests, jamais (`test_support` lance le sien,
-/// aucun démon détaché ne doit leur survivre).
-async fn open_connection(paths: &Paths) -> Result<Connection, ClientError> {
-    #[cfg(not(test))]
-    return nyris_runtime::client::ensure_daemon(paths, v1::ClientKind::Desktop).await;
-    #[cfg(test)]
-    return nyris_runtime::client::connect(paths, v1::ClientKind::Desktop).await;
-}
-
 pub struct Shell {
     paths: Paths,
-    daemon: DaemonState,
-    /// Connexion en cours, gardée jusqu'à sa fermeture ; la remplacer annule la précédente.
-    connecting: Task<()>,
-    /// Prochain essai de reconnexion (minuteur) ; le remplacer l'annule.
-    reconnect: Task<()>,
-    /// Connexion perdue sans arrêt annoncé : chaque essai en échec en programme un autre.
-    reconnecting: bool,
-    /// Délai du dernier essai programmé ; `None` après 10 s de connexion ou « Réessayer ».
-    delay: Option<Duration>,
-    /// Remet `delay` à zéro après 10 s de connexion ; annulé à la fermeture.
-    stable: Task<()>,
+    /// Liaison au démon de l'app : connexion, état, projets, documents des espaces.
+    link: Entity<Link>,
     /// Racine (contexte `Workspace`), qui porte les actions de la fenêtre.
     pub(crate) focus_handle: FocusHandle,
     /// Une par région, dans l'ordre de `Region::ALL`.
@@ -154,7 +98,7 @@ pub struct Shell {
     pub(crate) workspace: Entity<Workspace>,
     /// Terminal flottant, par-dessus la zone principale ; caché au lancement.
     pub(crate) floating: Entity<Floating>,
-    /// Projets du démon et document de la barre.
+    /// Projets du démon et document de la barre (ceux de `link`).
     pub(crate) projects: Entity<ProjectsModel>,
     /// Barre de projets, dans la région « Barre de gauche ».
     pub(crate) sidebar: Entity<SidebarView>,
@@ -174,8 +118,9 @@ pub struct Shell {
     activation: Task<()>,
     /// Observateur « vide » et abonnement `SpaceGone` de l'espace affiché, refaits à chaque changement.
     _watch: [Subscription; 2],
-    /// Flottant vidé ; instantané relu ; espace choisi dans la barre ; focus perdu.
-    _observe: [Subscription; 4],
+    /// Flottant vidé ; instantané relu ; espace choisi dans la barre ; focus perdu ; état et
+    /// événements de la liaison.
+    _observe: [Subscription; 6],
 }
 
 /// Attente avant de rattraper un focus perdu : un dialogue qui se ferme le rend lui-même à la fin de
@@ -185,19 +130,20 @@ const FOCUS_LOST: Duration = Duration::from_millis(300);
 impl Shell {
     pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut shell = Self::build(paths, window, cx);
-        shell.launch(window, cx);
+        shell.launch(cx);
         shell
     }
 
     /// Lancement : connexion au démon ; le premier panneau prendra le focus s'il est encore libre.
-    fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn launch(&mut self, cx: &mut Context<Self>) {
         self.launch_focus = true;
-        self.connect(true, window, cx);
+        self.link.update(cx, |link, cx| link.connect(true, cx));
     }
 
     /// La coquille sans connexion au démon (les tests s'arrêtent là). Focus sur la racine : aucune
     /// région n'a d'anneau tant que F6 n'en a pas choisi une.
     fn build(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let link = Link::install(paths.clone(), cx);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         // Les indications de raccourcis se lisent dans l'arbre de la dernière image, vide à la
@@ -205,14 +151,20 @@ impl Shell {
         let this = cx.entity_id();
         window.on_next_frame(move |_, cx| cx.notify(this));
         // Son premier panneau ne prend pas le focus lui-même : `watch` le lui donne s'il est libre.
-        let workspace = cx.new(|cx| {
-            let doc = cx.new(|_| SpaceDoc::main().launch_focus(false));
-            Workspace::for_doc(doc, window, cx)
+        let (main, floating, projects) = link.update(cx, |link, cx| {
+            (
+                link.doc(layout::MAIN, "", false, cx),
+                link.doc(layout::FLOATING, "", false, cx),
+                link.projects.clone(),
+            )
         });
-        let floating = cx.new(|cx| Floating::new(window, cx));
-        let projects = cx.new(|_| ProjectsModel::new());
-        crate::sidebar::model::set_current(&projects, cx);
+        // Avec la fenêtre : un toast d'avertissement des statuts a où paraître.
         crate::sidebar::statuses::load(&projects, cx);
+        let workspace = cx.new(|cx| Workspace::for_doc(main, window, cx));
+        let floating = cx.new(|cx| Floating::new(floating, window, cx));
+        // État du démon : la barre d'état le montre.
+        let state = cx.observe(&link, |_, _, cx| cx.notify());
+        let events = cx.subscribe_in(&link, window, Self::link_event);
         // Dernier panneau du flottant fermé : il se cache.
         let emptied = cx.subscribe_in(
             &floating.read(cx).workspace.clone(),
@@ -258,12 +210,7 @@ impl Shell {
         let watch = Self::watch(&workspace, window, cx);
         Self {
             paths,
-            daemon: DaemonState::Connecting,
-            connecting: Task::ready(()),
-            reconnect: Task::ready(()),
-            reconnecting: false,
-            delay: None,
-            stable: Task::ready(()),
+            link,
             focus_handle,
             regions: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             sidebar_open: true,
@@ -279,7 +226,7 @@ impl Shell {
             attached: false,
             activation: Task::ready(()),
             _watch: watch,
-            _observe: [emptied, gone, activate, lost],
+            _observe: [emptied, gone, activate, lost, state, events],
         }
     }
 
@@ -324,9 +271,14 @@ impl Shell {
         [observe, gone]
     }
 
-    /// Connexion au démon de l'espace affiché ; `None` hors ligne.
+    /// Connexion au démon de l'app ; `None` hors ligne.
     pub(crate) fn connection(&self, cx: &App) -> Option<Arc<Connection>> {
-        self.workspace.read(cx).connection(cx)
+        self.link.read(cx).connection()
+    }
+
+    /// État du démon (barre d'état).
+    fn daemon_state<'a>(&self, cx: &'a App) -> &'a DaemonState {
+        &self.link.read(cx).daemon
     }
 
     /// Espace affiché : `""` pour `main`, sinon l'identifiant de l'espace du projet.
@@ -337,8 +289,8 @@ impl Shell {
     }
 
     /// Affiche l'espace `id` (`""` : `main`) ; inconnu de l'instantané : rien. Déjà affiché : le
-    /// focus seulement. Sinon une entité neuve remplace l'affichée, se connecte, et le démon retient
-    /// l'espace comme dernier actif. `focus` : le panneau actif le prend, ou le flottant s'il est
+    /// focus seulement. Sinon sa vue remplace l'affichée, son document (gardé par la liaison) est
+    /// relu, et le démon retient l'espace comme dernier actif. `focus` : le panneau actif le prend, ou le flottant s'il est
     /// montré.
     pub fn activate_workspace(
         &mut self,
@@ -355,24 +307,20 @@ impl Shell {
         }
         // Jamais sous le flottant montré : c'est lui qui prend le focus.
         let shown = self.floating.read(cx).visible;
-        let conn = self.workspace.read(cx).connection(cx);
         if !self.mount(id, focus && !shown, window, cx) {
             return;
         }
         if focus && shown {
             self.focus_main(window, cx);
         }
-        if let Some(conn) = conn {
-            self.workspace
-                .update(cx, |ws, cx| ws.connected(conn.clone(), focus && !shown, cx))
-                .detach();
+        if let Some(conn) = self.connection(cx) {
             self.tell_daemon(conn, id, cx);
         }
         self.projects.update(cx, |m, cx| m.set_active(id, cx));
     }
 
-    /// Monte l'espace `id` (pas encore connecté) à la place de l'affiché, lâché avec ses vues, son
-    /// écrivain et ses chargements ; faux si l'instantané ne le connaît pas. Son premier chargement
+    /// Monte l'espace `id` à la place de l'affiché, lâché avec ses vues ; son document, demandé à la
+    /// liaison, est relu s'il est connecté. Faux si l'instantané ne le connaît pas. Son chargement
     /// prend le focus si `focus`, ou si le focus était dans l'espace quitté (il partirait avec ses
     /// vues).
     fn mount(
@@ -382,8 +330,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let doc = if id.is_empty() {
-            SpaceDoc::main()
+        let (name, dir) = if id.is_empty() {
+            (layout::MAIN.to_owned(), String::new())
         } else {
             let path = self
                 .projects
@@ -394,12 +342,17 @@ impl Shell {
             let Some(path) = path else {
                 return false;
             };
-            SpaceDoc::new(layout::workspace_layout(id).into(), path)
+            (layout::workspace_layout(id), path)
         };
         let focus = focus || self.region(Region::Main).contains_focused(window, cx);
         // ponytail: chaque changement d'espace relit la disposition et rattache les flux de ses
-        // terminaux ; un cache d'entités par espace si ce coût se voit.
-        let doc = cx.new(|_| doc.launch_focus(focus));
+        // terminaux ; des vues gardées par espace si ce coût se voit.
+        // L'espace quitté se cache, gardé par la liaison : réaffiché, il se relit comme au
+        // lancement (un shell neuf s'il n'a plus de terminal, J2 §2).
+        self.workspace.update(cx, |ws, cx| ws.park(cx));
+        let doc = self
+            .link
+            .update(cx, |link, cx| link.doc(&name, &dir, focus, cx));
         self.workspace = cx.new(|cx| Workspace::for_doc(doc, window, cx));
         self._watch = Self::watch(&self.workspace, window, cx);
         // L'entité neuve est vide jusqu'à son chargement : ce n'est pas « dernier panneau fermé ».
@@ -668,91 +621,7 @@ impl Shell {
         } else {
             window.focus(&self.focus_handle, cx);
         }
-        self.reconnect = Task::ready(());
-        self.delay = None;
-        self.connect(true, window, cx);
-    }
-
-    /// Prochain essai dans un délai doublé à chaque échec (minuteur GPUI) ; `error` : la cause,
-    /// affichée.
-    fn schedule_reconnect(
-        &mut self,
-        error: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let delay = next_delay(self.delay);
-        self.delay = Some(delay);
-        self.daemon = DaemonState::Retrying { delay, error };
-        cx.notify();
-        self.reconnect = cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            this.update_in(cx, |shell, window, cx| shell.connect(false, window, cx))
-                .ok();
-        });
-    }
-
-    /// Essai en échec : un autre est programmé pendant une reconnexion ; au lancement, ou après un
-    /// arrêt annoncé, l'échec reste affiché avec « Réessayer ».
-    fn failed(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reconnecting {
-            self.schedule_reconnect(Some(error), window, cx);
-        } else {
-            self.daemon = DaemonState::Failed(error);
-            cx.notify();
-        }
-    }
-
-    /// Démarre le démon au besoin, lit son état, ouvre l'espace de travail, puis garde la connexion
-    /// jusqu'à sa fermeture en relayant les événements du démon. `focus` : le panneau actif prend
-    /// le focus une fois connecté (lancement, « Réessayer »), pas sur une reconnexion automatique.
-    fn connect(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.daemon = DaemonState::Connecting;
-        cx.notify();
-        let paths = self.paths.clone();
-        let open = Tokio::spawn(cx, async move {
-            let conn = open_connection(&paths).await.map_err(|e| e.to_string())?;
-            // Abonné avant `status()` : aucun événement n'échappe (pty-host, disposition…).
-            let events = conn.events();
-            match timeout(REQUEST_TIMEOUT, conn.status()).await {
-                Ok(status) => status
-                    .map(|s| (s, Arc::new(conn), events))
-                    .map_err(|e| e.to_string()),
-                Err(_) => Err(format!(
-                    "le démon ne répond pas après {} s",
-                    REQUEST_TIMEOUT.as_secs()
-                )),
-            }
-        });
-        self.connecting = cx.spawn_in(window, async move |this, cx| {
-            let error = match open.await {
-                Ok(Ok((status, conn, events))) => {
-                    tracing::info!(pid = status.pid, "connecté au démon");
-                    this.update(cx, |shell, cx| {
-                        shell.reconnecting = false;
-                        shell.daemon = DaemonState::Connected(status);
-                        shell.stable = cx.spawn(async move |this, cx| {
-                            cx.background_executor().timer(RECONNECT_STABLE).await;
-                            this.update(cx, |shell, _| shell.delay = None).ok();
-                        });
-                        cx.notify();
-                    })
-                    .ok();
-                    run_connection(this, conn, events, focus, cx).await;
-                    return;
-                }
-                Ok(Err(e)) => {
-                    tracing::error!("connexion au démon : {e}");
-                    e
-                }
-                Err(e) => {
-                    tracing::error!("tâche de connexion : {e}");
-                    e.to_string()
-                }
-            };
-            this.update_in(cx, |shell, window, cx| shell.failed(error, window, cx))
-                .ok();
-        });
+        self.link.update(cx, |link, cx| link.retry(cx));
     }
 
     /// Taille de police (enregistrée par la principale), reprise par les panneaux des deux espaces.
@@ -779,114 +648,49 @@ impl Shell {
         );
     }
 
-    /// Un événement relayé, aux deux espaces de travail ; rend les chargements qu'il lance, que la
-    /// boucle attend.
-    fn pumped(
+    /// Événement de la liaison au démon.
+    fn link_event(
         &mut self,
-        pumped: Pumped,
-        conn: &Arc<Connection>,
+        _: &Entity<Link>,
+        event: &LinkEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<Task<()>> {
-        let spaces = [self.workspace.clone(), self.floating_ws(cx)];
-        match pumped {
-            Pumped::Event(v1::Event {
-                kind: Some(v1::event::Kind::PtyHostState(state)),
-            }) => {
-                if set_pty_host_alive(&mut self.daemon, state.alive) {
-                    cx.notify();
+    ) {
+        match event {
+            LinkEvent::Connected { focus } => self.connected(*focus, window, cx),
+            // Documents et projets déjà hors ligne ; la barre d'état suit l'état de la liaison.
+            LinkEvent::Disconnected => cx.notify(),
+            LinkEvent::Event(event) => {
+                for ws in [self.workspace.clone(), self.floating_ws(cx)] {
+                    ws.update(cx, |ws, cx| ws.daemon_event(event, cx));
                 }
-                Vec::new()
-            }
-            Pumped::Event(event) => {
-                let mut loads: Vec<Task<()>> = spaces
-                    .iter()
-                    .filter_map(|ws| ws.update(cx, |ws, cx| ws.on_event(&event, cx)))
-                    .collect();
-                loads.extend(self.projects.update(cx, |m, cx| m.on_event(&event, cx)));
-                loads
-            }
-            Pumped::Resync => {
-                let mut loads: Vec<Task<()>> = spaces
-                    .iter()
-                    .map(|ws| ws.update(cx, |ws, cx| ws.resync(cx)))
-                    .collect();
-                loads.push(self.projects.update(cx, |m, cx| m.resync(cx)));
-                let conn = conn.clone();
-                let status = Tokio::spawn(cx, async move { conn.status().await });
-                vec![cx.spawn(async move |this, cx| {
-                    match status.await {
-                        Ok(Ok(status)) => {
-                            this.update(cx, |shell, cx| {
-                                shell.daemon = DaemonState::Connected(status);
-                                cx.notify();
-                            })
-                            .ok();
-                        }
-                        Ok(Err(e)) => tracing::warn!("état du démon : {e}"),
-                        Err(e) => tracing::warn!("état du démon : {e}"),
-                    }
-                    for load in loads {
-                        load.await;
-                    }
-                })]
             }
         }
     }
 
-    /// Connexion faite : la principale et le flottant s'y rattachent ; le flottant seulement si le
-    /// démon connaît les dispositions nommées, sinon il se cache (un ancien démon écrirait la
-    /// principale à sa place). `focus` va au flottant s'il est montré, jamais à la principale qu'il
-    /// couvre. Les projets se relisent avec eux.
-    fn connected(
-        &mut self,
-        conn: Arc<Connection>,
-        focus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<Task<()>> {
+    /// Connexion faite, projets relus : l'espace à montrer s'y branche. Le flottant se cache si le
+    /// démon ne connaît pas les dispositions nommées (un ancien démon écrirait la principale à sa
+    /// place ; la liaison ne lui donne pas la connexion). `focus` va au flottant s'il est montré,
+    /// jamais à la principale qu'il couvre.
+    fn connected(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let link = self.link.read(cx);
+        let (Some(conn), offered) = (link.connection(), link.offered.clone()) else {
+            return;
+        };
         let shown = self.floating.read(cx).visible;
-        let mut loads = Vec::new();
-        let floating = self.floating_ws(cx);
-        if conn.supports(nyris_protocol::CAP_LAYOUT_NAMED) {
-            loads
-                .push(floating.update(cx, |ws, cx| ws.connected(conn.clone(), focus && shown, cx)));
-        } else {
+        if !conn.supports(nyris_protocol::CAP_LAYOUT_NAMED) {
             self.hide_floating(window, cx);
-            floating.update(cx, |ws, cx| ws.disconnected(cx));
+        } else if focus && shown {
+            self.link
+                .update(cx, |link, cx| link.doc(layout::FLOATING, "", true, cx));
         }
-        // Projets relus d'abord (5 s au plus), pour savoir quel espace brancher. Leur relecture
-        // continue au-delà : seule l'attente s'arrête.
-        let projects = self
-            .projects
-            .update(cx, |m, cx| m.connected(conn.clone(), cx));
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        cx.spawn(async move |_, _| {
-            let _ = tx.send(projects.await);
-        })
-        .detach();
-        let executor = cx.background_executor().clone();
-        loads.push(cx.spawn_in(window, async move |this, cx| {
-            // `Err` : projets pas relus à temps.
-            let offered = match rx.with_timeout(REQUEST_TIMEOUT, &executor).await {
-                Ok(offered) => Ok(offered.ok().flatten()),
-                Err(_) => {
-                    tracing::warn!("projets non relus après {} s", REQUEST_TIMEOUT.as_secs());
-                    Err(())
-                }
-            };
-            let Ok(load) = this.update_in(cx, |shell, window, cx| {
-                shell.attach(conn, offered, focus && !shown, window, cx)
-            }) else {
-                return;
-            };
-            load.await;
-        }));
-        loads
+        self.attach(conn, offered, focus && !shown, window, cx);
     }
 
     /// Branche l'espace choisi par `space_on_connect` (monté s'il change) sur `conn` ; le démon le
     /// retient comme dernier actif, sauf si les projets n'ont pas été relus à temps (`offered` en
-    /// erreur) : son dernier espace n'est pas écrasé par ce repli. Rend son chargement.
+    /// erreur) : son dernier espace n'est pas écrasé par ce repli. Son chargement est attendu par la
+    /// liaison avant l'événement suivant.
     fn attach(
         &mut self,
         conn: Arc<Connection>,
@@ -894,7 +698,7 @@ impl Shell {
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Task<()> {
+    ) {
         let first = !std::mem::replace(&mut self.attached, true);
         let current = self.current_space(cx);
         // Démon sans projets (rétrogradé) : l'instantané gardé ne compte plus, il refuserait les
@@ -916,20 +720,21 @@ impl Shell {
         let focus = focus && !first;
         if space != current {
             self.mount(&space, focus, window, cx);
+        } else {
+            let name = self.workspace.read(cx).layout().clone();
+            self.link
+                .update(cx, |link, cx| link.doc(&name, "", focus, cx));
         }
-        let load = self
-            .workspace
-            .update(cx, |ws, cx| ws.connected(conn.clone(), focus, cx));
         if offered.is_ok() {
             self.tell_daemon(conn, &space, cx);
         }
         self.projects.update(cx, |m, cx| m.set_active(&space, cx));
-        load
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = nyris_ui::tokens(cx);
-        let dot = match self.daemon {
+        let daemon = self.daemon_state(cx).clone();
+        let dot = match daemon {
             DaemonState::Connected(_) => tokens.daemon_ok,
             DaemonState::Stopped | DaemonState::Failed(_) | DaemonState::Retrying { .. } => {
                 tokens.daemon_down
@@ -937,7 +742,7 @@ impl Shell {
             DaemonState::Connecting => cx.theme().muted_foreground,
         };
         let retry = matches!(
-            self.daemon,
+            daemon,
             DaemonState::Stopped | DaemonState::Failed(_) | DaemonState::Retrying { .. }
         );
         StatusBar::new()
@@ -955,7 +760,7 @@ impl Shell {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(status_label(env!("CARGO_PKG_VERSION"), &self.daemon)),
+                            .child(status_label(env!("CARGO_PKG_VERSION"), &daemon)),
                     ),
             )
             .when(retry, |bar| {
@@ -970,81 +775,6 @@ impl Shell {
                 )
             })
     }
-}
-
-/// Ouvre l'espace de travail sur `conn`, puis relaie les événements jusqu'à la fermeture. Chaque
-/// chargement (ouverture, resynchronisation, disposition venue d'ailleurs) finit avant que
-/// l'événement suivant ne s'applique ; ceux qui arrivent entre-temps attendent dans le canal.
-async fn run_connection(
-    this: WeakEntity<Shell>,
-    conn: Arc<Connection>,
-    mut events: broadcast::Receiver<v1::Event>,
-    focus: bool,
-    cx: &mut AsyncWindowContext,
-) {
-    // Une tâche Tokio relaie les événements jusqu'à la fermeture ; annuler cette tâche-ci
-    // l'abandonne. La connexion se ferme avec sa dernière référence (liens et écrivain de
-    // l'espace de travail, lâchés à la connexion suivante).
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let watched = conn.clone();
-    let watch = Tokio::spawn(cx, async move {
-        loop {
-            tokio::select! {
-                reason = watched.closed() => return reason,
-                pumped = next_event(&mut events) => match pumped {
-                    None => return watched.closed().await,
-                    Some(pumped) => {
-                        let _ = tx.send(pumped);
-                    }
-                },
-            }
-        }
-    });
-    let loads = this.update_in(cx, |shell, window, cx| {
-        shell.connected(conn.clone(), focus, window, cx)
-    });
-    for load in loads.unwrap_or_default() {
-        load.await;
-    }
-    // Fin du relais (l'émetteur part avec la tâche Tokio) : la connexion est fermée.
-    while let Some(pumped) = rx.recv().await {
-        let Ok(loads) = this.update(cx, |shell, cx| shell.pumped(pumped, &conn, cx)) else {
-            return;
-        };
-        for load in loads {
-            load.await;
-        }
-    }
-    let (reconnect, error) = match watch.await {
-        Ok(reason) => {
-            tracing::info!("connexion au démon fermée ({reason:?})");
-            let reconnect = reconnects_after(&reason);
-            let error = match reason {
-                ClosedReason::Error(e) => Some(e),
-                _ => None,
-            };
-            (reconnect, error)
-        }
-        Err(e) => {
-            tracing::error!("tâche de surveillance de la connexion : {e}");
-            (true, Some(e.to_string()))
-        }
-    };
-    this.update_in(cx, |shell, window, cx| {
-        for ws in [shell.workspace.clone(), shell.floating_ws(cx)] {
-            ws.update(cx, |ws, cx| ws.disconnected(cx));
-        }
-        shell.projects.update(cx, |m, cx| m.disconnected(cx));
-        shell.stable = Task::ready(());
-        shell.reconnecting = reconnect;
-        if reconnect {
-            shell.schedule_reconnect(error, window, cx);
-        } else {
-            shell.daemon = DaemonState::Stopped;
-            cx.notify();
-        }
-    })
-    .ok();
 }
 
 impl Render for Shell {
@@ -1365,6 +1095,7 @@ pub(crate) mod tests {
     use nyris_ui::ThemeChoice;
 
     use nyris_protocol::term::modes;
+    use nyris_protocol::v1;
     use nyris_protocol::v1::{request::Method, response};
 
     use super::*;
@@ -1398,6 +1129,12 @@ pub(crate) mod tests {
             crate::menus::init(cx);
         });
         let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        // Une liaison neuve par coquille : un test qui en ouvre plusieurs ne les fait pas partager.
+        cx.update(|cx| {
+            if cx.has_global::<crate::daemon_link::LinkHandle>() {
+                cx.remove_global::<crate::daemon_link::LinkHandle>();
+            }
+        });
         let mut shell = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| Shell::build(paths, window, cx));
@@ -2344,15 +2081,21 @@ pub(crate) mod tests {
         let (conn, _dir) = fake_conn(cx, &["mux.v1"]);
         let (shell, cx) = setup(cx, "[]");
         let (floating, _ends) = offline_floating(&shell, r#"{"terminal":"f","active":true}"#, cx);
-        cx.update(|window, cx| {
-            shell.update(cx, |s, cx| {
-                s.connected(conn, false, window, cx);
-            })
-        });
+        link_connected(conn, cx);
         frame(cx);
         assert!(!shell.read_with(cx, |s, cx| s.floating.read(cx).visible));
         assert!(floating.read_with(cx, |ws, cx| ws.connection(cx).is_none()));
         assert!(cx.debug_bounds("floating-terminal").is_none());
+    }
+
+    /// La liaison de la coquille branchée sur `conn`, comme par sa boucle (chargements détachés).
+    fn link_connected(conn: Arc<Connection>, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            let link = Link::global(cx).unwrap();
+            for load in link.update(cx, |l, cx| l.connected(conn, false, cx)) {
+                load.detach();
+            }
+        });
     }
 
     /// Faux démon qui répond `answer(méthode)` et annonce `capabilities` (et son dossier, à garder).
@@ -2377,19 +2120,12 @@ pub(crate) mod tests {
     /// Branche la coquille sur `conn` (tâches de chargement détachées) puis attend `cond`, E/S
     /// réelles du faux démon (10 s au plus).
     fn connect_until(
-        shell: &Entity<Shell>,
         conn: Arc<Connection>,
         cx: &mut VisualTestContext,
         what: &str,
         cond: impl Fn(&mut VisualTestContext) -> bool,
     ) {
-        cx.update(|window, cx| {
-            shell.update(cx, |s, cx| {
-                for load in s.connected(conn, false, window, cx) {
-                    load.detach();
-                }
-            })
-        });
+        link_connected(conn, cx);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             frame(cx);
@@ -2449,14 +2185,14 @@ pub(crate) mod tests {
             }),
         });
         let (shell, cx) = setup(cx, "[]");
-        connect_until(&shell, new, cx, "branchée au démon à projets", |cx| {
+        connect_until(new, cx, "branchée au démon à projets", |cx| {
             shell.read_with(cx, |s, cx| {
                 s.attached && s.projects.read(cx).status() == ProjectsStatus::Ready
             })
         });
         activate(&shell, "w2", cx);
         assert_eq!(space(&shell, cx), "w2");
-        connect_until(&shell, old, cx, "main chargée sur l'ancien démon", |cx| {
+        connect_until(old, cx, "main chargée sur l'ancien démon", |cx| {
             shell.read_with(cx, |s, cx| {
                 let ws = s.workspace.read(cx);
                 s.current_space(cx).is_empty() && !ws.is_loading(cx) && !ws.is_empty(cx)
@@ -2670,21 +2406,6 @@ pub(crate) mod tests {
         cx.dispatch_action(FontSizeIncrease);
         let at_15 = resize(cx).expect("un Resize suit le changement de police");
         assert!(at_15.0 < at_14.0, "{at_15:?} après {at_14:?}");
-    }
-
-    /// Un abonné en retard (file du `broadcast` débordée) : resynchronisation, puis la suite.
-    #[tokio::test]
-    async fn lagged_becomes_resync() {
-        let (tx, mut rx) = broadcast::channel(1);
-        let event = |alive| v1::Event {
-            kind: Some(v1::event::Kind::PtyHostState(v1::PtyHostState { alive })),
-        };
-        tx.send(event(false)).unwrap();
-        tx.send(event(true)).unwrap();
-        assert_eq!(next_event(&mut rx).await, Some(Pumped::Resync));
-        assert_eq!(next_event(&mut rx).await, Some(Pumped::Event(event(true))));
-        drop(tx);
-        assert_eq!(next_event(&mut rx).await, None);
     }
 
     /// Clic sur une carte de la barre : la coquille affiche cet espace.
@@ -3352,24 +3073,12 @@ mod reconnect_tests {
         assert_eq!(space_on_connect(false, "", Some("v"), exists), "");
         assert_eq!(space_on_connect(false, "x", Some("w"), exists), "");
     }
-
-    #[test]
-    fn reconnect_delay_doubles_to_ten_seconds() {
-        let mut delay = None;
-        let seen: Vec<u64> = (0..7)
-            .map(|_| {
-                let d = next_delay(delay);
-                delay = Some(d);
-                d.as_millis() as u64
-            })
-            .collect();
-        assert_eq!(seen, [500, 1000, 2000, 4000, 8000, 10_000, 10_000]);
-    }
 }
 
 /// Reconnexion sur un vrai démon : tué puis relancé, ou arrêté proprement.
 #[cfg(all(test, unix))]
 mod daemon_tests {
+    use nyris_protocol::v1;
     use std::time::Instant;
 
     use gpui::{Entity, TestAppContext, VisualTestContext};
@@ -3411,7 +3120,7 @@ mod daemon_tests {
     }
 
     fn state(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> DaemonState {
-        shell.read_with(cx, |s, _| s.daemon.clone())
+        shell.read_with(cx, |s, cx| s.link.read(cx).daemon.clone())
     }
 
     /// Attend `cond` sur l'état du démon, en laissant tourner la fenêtre (E/S réelles), sans
@@ -3520,10 +3229,11 @@ mod daemon_tests {
         rt.block_on(daemon.start_daemon());
         cx.executor().advance_clock(Duration::from_secs(1));
         wait(&shell, cx, "reconnecté", connected);
-        cx.executor().advance_clock(RECONNECT_STABLE);
+        cx.executor()
+            .advance_clock(crate::daemon_link::RECONNECT_STABLE);
         cx.run_until_parked();
         assert_eq!(
-            shell.read_with(cx, |s, _| s.delay),
+            shell.read_with(cx, |s, cx| s.link.read(cx).delay),
             None,
             "10 s de connexion"
         );
@@ -3598,7 +3308,7 @@ mod daemon_tests {
             }
         });
         frame(h.cx);
-        h.cx.update(|window, cx| shell.update(cx, |s, cx| s.launch(window, cx)));
+        h.cx.update(|_, cx| shell.update(cx, |s, cx| s.launch(cx)));
         wait_for(&mut h, "premier panneau", |h| h.panes().len() == 1);
         let first = h.panes()[0].clone();
         // Quelques images de plus : un focus en retard aurait le temps d'arriver.

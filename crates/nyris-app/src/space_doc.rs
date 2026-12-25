@@ -20,12 +20,11 @@
 //! est en lecture seule : montré, jamais écrit, même au geste.
 
 use std::collections::{HashSet, VecDeque};
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use gpui::{App, Context, EventEmitter, Global, SharedString, Subscription, Task};
+use gpui::{App, Context, EventEmitter, SharedString, Task};
 use gpui_kit::component::notification::Notification;
 use nyris_protocol::v1;
 use nyris_protocol::v1::event::Kind;
@@ -200,13 +199,11 @@ pub(crate) struct SpaceDoc {
     /// attendu.
     pub(crate) list: Vec<v1::TerminalInfo>,
     pub(crate) loaded: Loaded,
-    /// Vidage à la sortie de l'app et à la libération (fenêtre fermée), posés à la première
-    /// connexion.
-    hooks: Vec<Subscription>,
 }
 
 impl SpaceDoc {
     /// Disposition principale.
+    #[cfg(test)]
     pub(crate) fn main() -> Self {
         Self::new(layout::MAIN.into(), String::new())
     }
@@ -214,6 +211,7 @@ impl SpaceDoc {
     /// Terminal flottant : arbre nu toujours ; ses terminaux sont créés `background` (la principale
     /// ne les adopte pas) et il n'adopte aucun terminal. À n'ouvrir que si le démon annonce
     /// `CAP_LAYOUT_NAMED` : un ancien démon écrirait sa disposition sur la principale.
+    #[cfg(test)]
     pub(crate) fn floating() -> Self {
         Self::new(layout::FLOATING.into(), String::new())
     }
@@ -244,7 +242,6 @@ impl SpaceDoc {
             creating: 0,
             list: Vec::new(),
             loaded: Loaded::default(),
-            hooks: Vec::new(),
         }
     }
 
@@ -252,6 +249,11 @@ impl SpaceDoc {
     pub(crate) fn launch_focus(mut self, focus: bool) -> Self {
         self.launch_focus = focus;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_only(&self) -> Option<ReadOnly> {
+        self.read_only
     }
 
     /// Onglet montré : celui d'un champ qui a le focus, sinon l'actif.
@@ -277,8 +279,15 @@ impl SpaceDoc {
 
     /// Réaffiché : terminaux et disposition relus ; disposition vide : un terminal neuf.
     pub(crate) fn unpark(&mut self, cx: &mut Context<Self>) -> Task<()> {
-        self.parked = false;
+        self.unhide(true);
         self.load(None, true, cx)
+    }
+
+    /// Réaffiché sans relire (la liaison s'en charge) : relu comme au lancement s'il était caché, son
+    /// premier panneau focalisé selon `focus` (celui de cet affichage, pas du premier).
+    pub(crate) fn unhide(&mut self, focus: bool) {
+        self.parked = false;
+        self.launch_focus = focus;
     }
 
     /// Connexion (re)faite : format choisi, disposition et terminaux relus. `focus` : le panneau actif
@@ -290,28 +299,6 @@ impl SpaceDoc {
         cx: &mut Context<Self>,
     ) -> Task<()> {
         self.disconnected(cx);
-        if self.hooks.is_empty() {
-            // Sortie de l'app : l'écriture retenue part, attendue dans le délai de gpui. Fenêtre
-            // fermée (le document part avec elle, son écrivain aussi) : elle part de même, attendue
-            // par le crochet de sortie de `main` (`await_flushes`).
-            self.hooks = vec![
-                cx.on_app_quit(|doc, cx| {
-                    let write = doc.flush(cx);
-                    async move {
-                        if let Some(write) = write {
-                            write.await.ok();
-                        }
-                    }
-                }),
-                cx.on_release(|doc, cx| {
-                    if let Some(write) = doc.flush(cx) {
-                        let flushing = &mut cx.default_global::<Flushing>().0;
-                        flushing.retain(|w| !w.is_finished());
-                        flushing.push(write);
-                    }
-                }),
-            ];
-        }
         self.format =
             if self.name != layout::FLOATING && conn.supports(nyris_protocol::CAP_LAYOUT_TABS) {
                 Format::V2
@@ -1016,6 +1003,8 @@ impl SpaceDoc {
 
     /// Retire le panneau `id` (rien s'il est absent) ; son onglet vidé disparaît.
     pub(crate) fn remove_pane(&mut self, id: &str, cx: &mut Context<Self>) {
+        // Fermé avant que sa scission ne soit accusée : une relecture ne la rejoue pas.
+        self.placed.retain(|(p, ..)| p != id);
         let Some(tab) = self.tab_of(id) else {
             return;
         };
@@ -1109,6 +1098,10 @@ impl SpaceDoc {
         // les intentions restent jusqu'à l'accusé de celle-ci (ou d'une suivante). Sans écrivain
         // (coupure), elles attendent la reconnexion, dont `apply` les reprend.
         self.sent += 1;
+        // Scissions dont le panneau a quitté le document (relu sans lui) : plus rien à rejouer.
+        let doc = self.doc.as_ref();
+        self.placed
+            .retain(|(p, ..)| doc.is_some_and(|d| d.tab_of(p).is_some()));
         for placed in &mut self.placed {
             placed.2 = Some(self.sent);
         }
@@ -1209,24 +1202,6 @@ impl SpaceDoc {
                 load.await;
             }
         })
-    }
-}
-
-/// Écritures retenues envoyées à la libération d'un document (fenêtre fermée), que la sortie de l'app
-/// attend (`await_flushes`) : le document, parti avec sa fenêtre, ne le peut plus.
-#[derive(Default)]
-struct Flushing(Vec<tokio::task::JoinHandle<()>>);
-
-impl Global for Flushing {}
-
-/// Crochet de sortie (`on_app_quit`) : les écritures des documents libérés avec leur fenêtre,
-/// attendues dans le délai de gpui (`SHUTDOWN_TIMEOUT`, 200 ms).
-pub(crate) fn await_flushes(cx: &mut App) -> impl Future<Output = ()> + use<> {
-    let flushes = std::mem::take(&mut cx.default_global::<Flushing>().0);
-    async move {
-        for flush in flushes {
-            flush.await.ok();
-        }
     }
 }
 
@@ -1391,7 +1366,7 @@ mod doc_tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use gpui::{AppContext as _, Entity, TestAppContext};
+    use gpui::{AppContext as _, Entity, Subscription, TestAppContext};
     use serde_json::Value;
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -1629,6 +1604,42 @@ mod doc_tests {
         assert_eq!(tabs_of(&t, cx), ["t-a", "t-b", "t-d"]);
         assert_eq!(t.panes(cx), ["b", "e", "c"]);
         assert_eq!(t.sent().len(), 1);
+    }
+
+    /// Scission fermée avant d'être accusée (coupure : rien d'écrit), panneau encore vivant : la
+    /// relecture suivante ne la rejoue pas.
+    #[gpui::test]
+    fn closed_split_not_replayed(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d", "e"]);
+        split(&t, "e", cx);
+        assert!(t.panes(cx).contains(&"e".to_owned()));
+        t.sent();
+        t.doc.update(cx, |doc, cx| {
+            doc.writer = None;
+            doc.remove_pane("e", cx);
+        });
+        t.doc.update(cx, |doc, cx| {
+            let list = doc.list.clone();
+            doc.apply(TABS, &list, false, cx)
+        });
+        assert_eq!(t.panes(cx), ["b", "c"]);
+    }
+
+    /// Scission dont le panneau a quitté le document (relu sans lui, mort) : oubliée à l'écriture
+    /// suivante.
+    #[gpui::test]
+    fn save_drops_placed_gone_panes(cx: &mut TestAppContext) {
+        let mut t = load(cx, Format::V2, TABS, &["a", "b", "c", "d", "e"]);
+        split(&t, "e", cx);
+        t.sent();
+        let list: Vec<_> = ["a", "b", "c", "d"].iter().map(|id| alive(id)).collect();
+        t.doc.update(cx, |doc, cx| {
+            lock(&doc.written).clear();
+            doc.apply(TABS, &list, false, cx);
+            doc.update(cx, |_| true);
+        });
+        assert!(!t.sent().is_empty());
+        assert!(t.doc.read_with(cx, |doc, _| doc.placed.is_empty()));
     }
 
     /// Sonnerie dans un onglet caché : non lu, écrit une fois ; l'onglet activé l'efface.

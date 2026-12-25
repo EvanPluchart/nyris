@@ -1,6 +1,7 @@
 //! `nyris-app` : fenêtre de bureau de Nyris, connectée au démon.
 
 mod commands;
+mod daemon_link;
 mod daemon_state;
 mod floating;
 mod gpui_tokio;
@@ -103,9 +104,9 @@ fn main() -> ExitCode {
                 }
             })
             .detach();
-            // Écritures retenues des documents partis avec leur fenêtre (celles des documents
-            // encore là partent par leur propre crochet) : attendues dans le délai de gpui.
-            cx.on_app_quit(space_doc::await_flushes).detach();
+            // Liaison au démon, sans fenêtre : ses documents vivent avec l'app, et sa sortie vide
+            // leurs écritures retenues.
+            daemon_link::Link::install(paths.clone(), cx);
 
             let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
             let options = WindowOptions {
