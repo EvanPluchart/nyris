@@ -325,6 +325,16 @@ d'arrière-plan avec `-c core.fsmonitor=`, valeur vide) :
       le statut des gros dépôts en dépend (Orca vide la clé partout, mais Orca ne classe pas la configuration) ;
     - filtres : `-c filter.<n>.clean= -c filter.<n>.smudge= -c filter.<n>.process= -c filter.<n>.required=false` ;
     - les autres clés : `-c <clé>=`.
+    - **Erratum (J5a, tâche 3, vérifié sur git 2.54) : `-c` ne passe pas toujours devant la valeur locale.** Pour
+      `remote.<n>.uploadpack`, `remote.<n>.receivepack` et `core.gitProxy`, git garde la **première** valeur lue, et
+      la configuration locale est lue avant la ligne de commande. Mécanismes retenus pour tout emplacement non
+      approuvé : `--upload-pack=git-upload-pack` (fetch, pull, ls-remote) et `--receive-pack=git-receive-pack`
+      (push) sur la ligne de commande ; `GIT_PROXY_COMMAND=` vide dès qu'un `core.gitProxy` local est vu (il coupe
+      aussi un `core.gitProxy` global) ; `-c submodule.recurse=false -c fetch.recurseSubmodules=false
+      -c push.recurseSubmodules=no`, car `--upload-pack` n'atteint pas un sous-module ; les crochets, toujours, par
+      `-c core.hooksPath=<dossier vide de Nyris>`. Aides d'identifiants : un `-c credential.<url>.helper=` vide toute
+      la liste, aides générales de confiance comprises ; donc un seul `-c credential.helper=` d'abord, puis chaque
+      aide `system` ou `global`, générale ou par URL, dans son ordre.
   - **Aperçu de fusion** (`merge-tree`, §5.11) : il lance `merge.<n>.driver` et les filtres. Décision : traité comme
     `core.fsmonitor` — pourquoi : c'est une lecture sans geste d'écriture. Avec un pilote ou un filtre non approuvé,
     l'aperçu dit « Aperçu indisponible : configuration locale non approuvée » au lieu de le neutraliser (un pilote
