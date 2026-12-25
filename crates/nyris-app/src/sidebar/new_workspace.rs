@@ -40,6 +40,12 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 /// Références montrées par « Partir de » et l'onglet « Branche ».
 const REFS: usize = 25;
 
+/// Script local à côté des seules commandes d'onglet du dépôt : le contenu à approuver n'a aucun
+/// script du fichier (le démon refuse un setup qui imite l'en-tête).
+fn local_with_tabs(s: &v1::SetupInfo) -> bool {
+    s.source == "both" && s.script.starts_with("# defaultTabs[")
+}
+
 /// Lance la création : `activate` si l'espace doit s'afficher à la fin. Rend l'issue de la
 /// requête (l'opération lancée, ou le refus du démon).
 pub(crate) type Launch =
@@ -658,14 +664,12 @@ impl NewWorkspace {
     }
 
     /// Script de setup du fichier du dépôt pas encore approuvé. Un script local n'a pas à l'être
-    /// (§5.8), même à côté d'un fichier (ignoré ou invalide).
+    /// (§5.8), même à côté d'un fichier (ignoré ou invalide) ou des commandes d'onglet du dépôt.
     pub(crate) fn untrusted(&self) -> bool {
         self.decision_required
-            || self
-                .preview
-                .setup
-                .as_ref()
-                .is_some_and(|s| matches!(s.source.as_str(), "file" | "both") && !s.trusted)
+            || self.preview.setup.as_ref().is_some_and(|s| {
+                matches!(s.source.as_str(), "file" | "both") && !s.trusted && !local_with_tabs(s)
+            })
     }
 
     fn input(&self, field: Field) -> &Entity<InputState> {
@@ -922,19 +926,25 @@ impl NewWorkspace {
             return false;
         };
         let (view, req, hash) = (cx.weak_entity(), req.clone(), setup.hash.clone());
-        // Script local et commandes d'onglet du dépôt (contenu fait des seuls onglets) : refuser les
-        // commandes laisse partir le script local, comme en J3c.
-        let local_only = setup.source == "both" && setup.script.starts_with("# defaultTabs[");
+        let local_only = local_with_tabs(&setup);
         let on = move |choice, window: &mut Window, cx: &mut App| {
             let mut req = req.clone();
-            if choice == TrustChoice::Skip {
-                req.setup = if local_only { "run" } else { "skip" }.into();
-            } else {
-                req.setup = "run".into();
+            if choice != TrustChoice::Skip {
                 req.approved_setup_hash = hash.clone();
                 req.always_trust = choice == TrustChoice::Always;
             }
-            view.update(cx, |v, cx| v.send(req, window, cx)).ok();
+            view.update(cx, |v, cx| {
+                // Script local à côté des commandes d'onglet : la case décide du setup, l'invite
+                // des seules commandes (J3c).
+                req.setup = match (local_only, choice) {
+                    (true, _) if v.run_setup => "run",
+                    (true, _) | (false, TrustChoice::Skip) => "skip",
+                    (false, _) => "run",
+                }
+                .into();
+                v.send(req, window, cx)
+            })
+            .ok();
         };
         trust::prompt_setup(&setup, false, on, window, cx);
         true
@@ -1538,26 +1548,71 @@ pub(crate) mod tests {
         }
     }
 
-    /// Script local et commandes d'onglet du dépôt : refuser les commandes laisse partir le script
-    /// local (`run`, sans empreinte), comme en J3c.
-    #[gpui::test]
-    fn skipping_repo_tabs_keeps_local_setup(cx: &mut TestAppContext) {
-        let (_shell, cx) = crate::shell::tests::setup(cx, "[]");
-        let mut tabs = untrusted_preview();
-        if let Some(s) = tabs.setup.as_mut() {
+    /// Script local à côté des seules commandes d'onglet du dépôt, politique `policy`.
+    fn local_tabs_preview(policy: &str) -> v1::CreatePreview {
+        let mut p = untrusted_preview();
+        if let Some(s) = p.setup.as_mut() {
             s.source = "both".into();
             s.script = "# defaultTabs[1] Dev\nmake dev".into();
+            s.policy = policy.into();
         }
-        let (_view, sent) = opened(cx, tabs);
-        cx.simulate_keystrokes("h o m a r d");
-        click(cx, "new-workspace-create");
-        frame(cx);
-        click(cx, "trust-skip");
-        let sent = sent.borrow();
-        let req = &sent[0].0;
+        p
+    }
+
+    /// Requêtes envoyées par chaque bouton de l'invite des onglets, la case « Lancer le setup »
+    /// réglée à `run` (`None` : laissée à la politique).
+    fn local_tabs_sent(
+        cx: &mut TestAppContext,
+        policy: &str,
+        run: Option<bool>,
+    ) -> Vec<(String, String)> {
+        let (_shell, cx) = crate::shell::tests::setup(cx, "[]");
+        let mut out = Vec::new();
+        for button in ["trust-skip", "trust-run"] {
+            let (view, sent) = opened(cx, local_tabs_preview(policy));
+            assert!(cx.debug_bounds("new-workspace-untrusted").is_none());
+            if let Some(run) = run {
+                view.update(cx, |v, _| v.run_setup = run);
+            }
+            cx.simulate_keystrokes("h o m a r d");
+            click(cx, "new-workspace-create");
+            frame(cx);
+            click(cx, button);
+            let sent = sent.borrow();
+            let req = &sent[0].0;
+            out.push((req.setup.clone(), req.approved_setup_hash.clone()));
+        }
+        out
+    }
+
+    /// Script local et commandes d'onglet du dépôt : la case « Lancer le setup » reste, et décide du
+    /// setup local quel que soit le choix sur les commandes (J3c).
+    #[gpui::test]
+    fn skipping_repo_tabs_keeps_local_setup(cx: &mut TestAppContext) {
+        let hash = trust::tests::HASH.to_owned();
         assert_eq!(
-            (req.setup.as_str(), req.approved_setup_hash.as_str()),
-            ("run", "")
+            local_tabs_sent(cx, "run-by-default", None),
+            [("run".into(), String::new()), ("run".into(), hash)]
+        );
+    }
+
+    /// Case décochée : le script local ne part pas, les commandes s'approuvent quand même.
+    #[gpui::test]
+    fn unchecked_local_setup_not_run(cx: &mut TestAppContext) {
+        let hash = trust::tests::HASH.to_owned();
+        assert_eq!(
+            local_tabs_sent(cx, "run-by-default", Some(false)),
+            [("skip".into(), String::new()), ("skip".into(), hash)]
+        );
+    }
+
+    /// `skip-by-default` : la case part décochée, le script local ne part pas.
+    #[gpui::test]
+    fn local_setup_skip_by_default_respected(cx: &mut TestAppContext) {
+        let hash = trust::tests::HASH.to_owned();
+        assert_eq!(
+            local_tabs_sent(cx, "skip-by-default", None),
+            [("skip".into(), String::new()), ("skip".into(), hash)]
         );
     }
 

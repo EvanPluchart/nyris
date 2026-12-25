@@ -1279,3 +1279,36 @@ async fn local_setup_runs_while_repo_tabs_wait() {
     let tabs = tab_terminals(&f.conn, &result.workspace_id).await;
     showing(&f.conn, &tabs[0].terminal_id, "nyris-ok").await;
 }
+
+/// Script local décoché (`skip`), onglets du dépôt approuvés à la création : la confiance est
+/// retenue et les commandes partent, le script local non (J3c).
+#[tokio::test]
+async fn approved_tabs_with_local_setup_skipped() {
+    let mut home = Home::new().await;
+    let f = home.with_worktree("wt", TABS).await;
+    let settings = v1::ProjectSettingsSet {
+        project_id: f.project.clone(),
+        local_setup: Some("touch local-lance".into()),
+        ..Default::default()
+    };
+    f.conn.project_settings_set(settings).await.unwrap();
+    let req = v1::WorkspaceCreate {
+        project_id: f.project.clone(),
+        name: "a".into(),
+        setup: "skip".into(),
+        approved_setup_hash: hash_of(&f, &f.ws).await,
+        ..Default::default()
+    };
+    let result = created(&f.conn, req).await;
+    assert!(
+        result.warnings.is_empty() && result.setup_skipped.is_empty(),
+        "{result:?}"
+    );
+    let tabs = tab_terminals(&f.conn, &result.workspace_id).await;
+    showing(&f.conn, &tabs[0].terminal_id, "nyris-ok").await;
+    let s = snapshot(&f.conn).await;
+    let ws = s.workspaces.iter().find(|w| w.id == result.workspace_id);
+    let ws = ws.unwrap();
+    assert_eq!(ws.setup_state, "");
+    assert!(!Path::new(&ws.path).join("local-lance").exists());
+}

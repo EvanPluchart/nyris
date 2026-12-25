@@ -775,7 +775,19 @@ async fn run_setup(
     if setup.file_invalid() && !skip {
         warnings.push("setup_file_invalid".into());
     }
-    let skipped = if skip || (setup.is_empty() && !setup.needs_trust()) {
+    let skipped = if skip {
+        // Setup local décoché, commandes d'onglet approuvées dans la même invite : la confiance est
+        // retenue (empreinte exacte), aucun script ne part.
+        if setup.needs_trust() && !req.approved_setup_hash.is_empty() {
+            let _gate = ctx.writes.enter().await?;
+            let db = ctx.projects.db();
+            let hash = &req.approved_setup_hash;
+            if let Err(e) = setup.approve(&db, &checkout.id, hash, req.always_trust) {
+                tracing::warn!(workspace = %ws.id, code = %e.code, "confiance non retenue : {}", e.message);
+            }
+        }
+        String::new()
+    } else if setup.is_empty() && !setup.needs_trust() {
         String::new()
     } else if ask && !setup.is_empty() {
         // Le checkout principal n'a pas de setup, la branche si : la question n'a pas été posée.
