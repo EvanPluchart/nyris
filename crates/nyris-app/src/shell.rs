@@ -538,16 +538,15 @@ impl Shell {
         )
     }
 
-    /// Titre de la fenêtre (`windows::title`) : nom de l'espace affiché et titre de son onglet
-    /// actif ; `● ` si un onglet de l'espace est non lu ou, fenêtre complète, un espace qu'aucune
-    /// fenêtre ne montre (disparu ou de projet masqué exclus : rien ne l'effacerait).
+    /// Titre de la fenêtre (`windows::title`) : nom de l'espace affiché et titre de l'onglet que
+    /// montre la portée (fenêtre d'onglets : celui recopié dans `WinRecord.active_tab`) ; `● ` si
+    /// un onglet de la portée est non lu ou, fenêtre complète, un espace qu'aucune fenêtre ne
+    /// montre (disparu ou de projet masqué exclus : rien ne l'effacerait).
     fn title(&self, cx: &App) -> String {
         use crate::windows::title::window_title;
         let area = self.workspace.as_ref().map(|ws| ws.read(cx));
-        let doc = area.and_then(|a| a.doc.read(cx).doc.as_ref());
         let tab = area
-            .zip(doc.and_then(|d| d.active.as_deref()))
-            .map(|(a, tab)| a.tab_title(tab, cx))
+            .and_then(|a| a.shown_id(cx).map(|tab| a.tab_title(&tab, cx)))
             .filter(|t| !t.is_empty());
         let snap = self.projects.read(cx).snapshot();
         let space = self.shown_space(cx);
@@ -559,7 +558,8 @@ impl Shell {
                 .find(|w| w.id == id)
                 .map(crate::sidebar::plan::label),
         });
-        let tab_unread = doc.is_some_and(|d| d.tabs.iter().any(|t| t.unread));
+        let tab_unread =
+            area.is_some_and(|a| a.doc.read(cx).tabs_in(&a.scope).iter().any(|t| t.unread));
         let space_unread = self.kind == WinKind::Full
             && snap.is_some_and(|snap| {
                 let shown = self.link.read(cx).shown_spaces();

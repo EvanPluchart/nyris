@@ -3120,6 +3120,112 @@ pub(crate) mod tests {
         );
     }
 
+    // --- Fusion des voies A et B : titre d'une fenêtre d'onglets ---
+
+    /// Titre système de `win`, sans la forcer à se repeindre.
+    fn title_of(cx: &mut TestAppContext, win: &Win) -> String {
+        cx.run_until_parked();
+        VisualTestContext::from_window(win.1, cx)
+            .window_title()
+            .unwrap_or_default()
+    }
+
+    /// Titre attendu de la fenêtre d'onglets `win` sur `lab`, qui montre `tab`.
+    fn tab_window_title(cx: &mut TestAppContext, win: &Win, tab: &str) -> String {
+        let area = area_of(cx, win).unwrap();
+        let tab = area.read_with(cx, |a, cx| a.tab_title(tab, cx));
+        let space = win.2.read_with(cx, |s, cx| {
+            let snap = s.projects.read(cx).snapshot().unwrap();
+            let lab = snap.workspaces.iter().find(|w| w.id == "lab").unwrap();
+            crate::sidebar::plan::label(lab)
+        });
+        title::window_title(WinKind::Tabs, Some(&space), Some(&tab), false)
+    }
+
+    /// Sonnerie sur le terminal `id`.
+    fn bell(cx: &mut TestAppContext, link: &Entity<Link>, id: &str) {
+        let bell = nyris_protocol::v1::Event {
+            kind: Some(nyris_protocol::v1::event::Kind::TerminalBell(
+                nyris_protocol::v1::TerminalBell {
+                    terminal_id: id.into(),
+                },
+            )),
+        };
+        lab_doc(cx, link).update(cx, |d, cx| {
+            d.on_event(&bell, cx);
+        });
+    }
+
+    /// Le « ● » d'un onglet non lu ne marque que la fenêtre qui le tient (`SpaceDoc::tabs_in`) :
+    /// onglet caché de la complète, puis onglet caché de la fenêtre d'onglets.
+    #[gpui::test]
+    fn unread_tab_marks_only_its_window_title(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (link, a) = on_lab(cx, &fake);
+        // Aucun espace non lu (`w2` l'est dans la fixture) : seul l'onglet allume le « ● ».
+        let projects = a.2.read_with(cx, |s, _| s.projects.clone());
+        let mut snap = crate::sidebar::plan::fixture();
+        for w in &mut snap.workspaces {
+            w.unread = false;
+        }
+        projects.update(cx, |m, cx| m.set_snapshot(snap, cx));
+        let b = to_new_window(cx, &link, "t-l3");
+        // t-l2, caché dans la complète.
+        bell(cx, &link, "l2");
+        until(cx, "« ● » de la complète", |cx| {
+            title_of(cx, &a).starts_with(title::ATTENTION)
+        });
+        assert!(
+            !title_of(cx, &b).starts_with(title::ATTENTION),
+            "B : {}",
+            title_of(cx, &b)
+        );
+        in_win(cx, &a, |s, w, cx| {
+            let area = s.workspace.clone().unwrap();
+            area.update(cx, |area, cx| area.activate("t-l2".into(), w, cx));
+        });
+        until(cx, "complète lue", |cx| {
+            !title_of(cx, &a).starts_with(title::ATTENTION)
+        });
+        // t-l1 passe dans B, qui le montre : t-l3 y est caché.
+        let to = b.0.clone();
+        area_of(cx, &a)
+            .unwrap()
+            .update(cx, |ar, cx| ar.move_to_window("t-l1".into(), to, cx));
+        until(cx, "t-l1 dans B", |cx| {
+            shown_tab(cx, &b).as_deref() == Some("t-l1")
+        });
+        bell(cx, &link, "l3");
+        until(cx, "« ● » de B", |cx| {
+            title_of(cx, &b).starts_with(title::ATTENTION)
+        });
+        assert!(
+            !title_of(cx, &a).starts_with(title::ATTENTION),
+            "A : {}",
+            title_of(cx, &a)
+        );
+    }
+
+    /// Une fenêtre d'onglets nomme l'onglet qu'elle montre (`WinRecord.active_tab`), pas l'actif de
+    /// la complète, et le suit.
+    #[gpui::test]
+    fn tab_window_title_names_its_shown_tab(cx: &mut TestAppContext) {
+        let fake = tabs_fake(cx, "", None);
+        let (link, a) = on_lab(cx, &fake);
+        let b = to_new_window(cx, &link, "t-l3");
+        let want = tab_window_title(cx, &b, "t-l3");
+        until(cx, "titre de B", |cx| title_of(cx, &b).ends_with(&want));
+        let to = b.0.clone();
+        area_of(cx, &a)
+            .unwrap()
+            .update(cx, |ar, cx| ar.move_to_window("t-l2".into(), to, cx));
+        until(cx, "t-l2 dans B", |cx| {
+            shown_tab(cx, &b).as_deref() == Some("t-l2")
+        });
+        let want = tab_window_title(cx, &b, "t-l2");
+        until(cx, "titre suivi", |cx| title_of(cx, &b).ends_with(&want));
+    }
+
     /// Dernier onglet de la fenêtre d'onglets fermé : la fenêtre se ferme.
     #[gpui::test]
     fn last_tab_leaving_closes_tab_window(cx: &mut TestAppContext) {

@@ -1607,7 +1607,7 @@ impl Render for SidebarView {
         let state = m.state();
         let active = match self.active.as_deref() {
             None => String::new(),
-            Some("") => "out".to_owned(),
+            Some("") => super::plan::OUT_OF_PROJECT.to_owned(),
             Some(id) => format!("ws:{id}"),
         };
         let elsewhere = crate::daemon_link::Link::global(cx)
