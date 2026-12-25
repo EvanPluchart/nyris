@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 pub mod projects;
+pub mod scm;
 pub use projects::{CheckoutRow, GroupRow, ProjectRow, WorkspaceRow};
+pub use scm::{PathSnap, RefMove, UndoRow};
 
 /// Migrations dans l'ordre ; une version appliquée ne change plus jamais.
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -18,6 +20,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (6, include_str!("../migrations/0006_projects.sql")),
     (7, include_str!("../migrations/0007_worktrees.sql")),
     (8, include_str!("../migrations/0008_tab_hints.sql")),
+    (9, include_str!("../migrations/0009_git.sql")),
 ];
 
 pub struct Db {

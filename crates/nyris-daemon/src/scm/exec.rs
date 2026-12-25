@@ -90,6 +90,8 @@ pub(crate) struct GitCmd {
     pub no_local_push: bool,
     /// Clé de transport locale non approuvée (`Neutral::no_net`) : un `Net` est refusé avant de lancer git.
     pub no_net: bool,
+    /// Fichiers créés par git privés (Unix : `umask 077`) : objets d'un instantané qui peut garder un `.env`.
+    pub private: bool,
 }
 
 impl GitCmd {
@@ -105,6 +107,7 @@ impl GitCmd {
             kind,
             no_local_push: false,
             no_net: false,
+            private: false,
         }
     }
 
@@ -145,6 +148,16 @@ impl GitCmd {
             _ => base_env(|var| lookup(&self.env, var), false, background),
         };
         let mut cmd = git::command(&self.cwd, &args, &operands, mode);
+        #[cfg(unix)]
+        if self.private {
+            // SAFETY: `umask(2)` est sûr entre `fork` et `exec` (async-signal-safe), sans allocation.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::umask(0o077);
+                    Ok(())
+                });
+            }
+        }
         let config = config_env(&self.env, &self.config);
         cmd.envs(env);
         cmd.envs(self.env);

@@ -2,12 +2,16 @@
 //! version exigée (spec J5 §5.2).
 
 pub(crate) mod admission;
+pub(crate) mod catfile;
 pub(crate) mod config;
 // ponytail: en partie sans appelant hors des tests jusqu'aux tâches 4 à 7 de J5a, qui le consomment ;
 // retirer alors.
 #[allow(dead_code)]
 pub(crate) mod exec;
+pub(crate) mod journal;
+pub(crate) mod snapshot;
 pub(crate) mod status;
+pub(crate) mod undo;
 pub(crate) mod version;
 pub(crate) mod watch;
 
@@ -407,18 +411,30 @@ async fn located(
     })
 }
 
-/// Espace d'un geste (commit, push, pull…) : ses crochets et sa configuration tournent.
-// ponytail: sans appelant hors des tests jusqu'aux gestes de J5a (tâches 6 et 7).
-#[allow(dead_code)]
+/// Espace d'un geste (commit, push, pull, annuler…) : ses crochets et sa configuration tournent.
 #[derive(Debug)]
 pub(crate) struct Gesture {
     pub path: PathBuf,
     pub checkout_id: String,
     pub classified: Classified,
+    pub approved: bool,
+    /// `background_args` : vide si approuvé.
+    pub neutral: Neutral,
+}
+
+impl Gesture {
+    /// Neutralisation d'un git qui écrit pour ce geste : approuvé, aucune ; sinon `neutral` plus `hooks_off`.
+    pub(crate) fn writes(&self) -> Neutral {
+        if self.approved {
+            return Neutral::default();
+        }
+        let mut n = self.neutral.clone();
+        n.config.extend(config::hooks_off(&self.classified));
+        n
+    }
 }
 
 /// `reader`, puis `git_trust_required` si l'emplacement lance des commandes sans être approuvé.
-#[allow(dead_code)]
 pub(crate) async fn gesture_guard(ctx: &OpCtx, workspace_id: &str) -> Result<Gesture, v1::Error> {
     let (path, checkout_id) = workspace_location(ctx, workspace_id)?;
     // Une clé inconnue est dans `keys` : le geste demande l'approbation, qui la couvre.
@@ -433,6 +449,8 @@ pub(crate) async fn gesture_guard(ctx: &OpCtx, workspace_id: &str) -> Result<Ges
         path: r.path,
         checkout_id: r.checkout_id,
         classified: r.classified,
+        approved: r.approved,
+        neutral: r.neutral,
     })
 }
 

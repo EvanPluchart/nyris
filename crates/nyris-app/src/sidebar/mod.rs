@@ -188,6 +188,17 @@ fn refusal_text(e: &ClientError) -> String {
             "Ce dépôt règle une commande que Nyris ne sait pas neutraliser : approuvez-le d'abord"
                 .into()
         }
+        // J5a : annuler.
+        "nothing_to_undo" => "Rien à annuler".into(),
+        "undo_stale" if message.contains("pruned") => {
+            "Instantané effacé par git gc : cette annulation n'est plus possible".into()
+        }
+        "undo_stale" => "L'historique a bougé depuis : commit fait dans le terminal ?".into(),
+        "undo_unsupported" => "Cette annulation ne peut pas être annulée".into(),
+        "conflicts" => "Abandonnez d'abord l'opération en cours".into(),
+        "snapshot_too_large" => {
+            "Fichiers trop gros ou trop nombreux pour être gardés en vue d'une annulation".into()
+        }
         "invalid_parent" => "Parent impossible (boucle, ou espace d'un autre projet)".into(),
         "io" => format!("Erreur d'entrée-sortie : {message}"),
         "db" => format!("Base du démon indisponible : {message}"),

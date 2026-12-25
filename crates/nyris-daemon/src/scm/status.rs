@@ -251,7 +251,7 @@ fn operation(git_dir: &Path, branch: &str) -> Option<v1::GitOperationState> {
 }
 
 /// Dossier git de l'espace `ws` : `.git` (dossier), ou celui que nomme le fichier `.git` d'un worktree lié.
-fn git_dir(ws: &Path) -> Option<PathBuf> {
+pub(crate) fn git_dir(ws: &Path) -> Option<PathBuf> {
     let dot = ws.join(".git");
     if dot.is_dir() {
         return Some(dot);
@@ -313,8 +313,8 @@ fn bounded(mut out: Vec<u8>) -> String {
 
 /// Modèle de message (`commit.template`), fichier ordinaire de `TEXT_MAX` octets au plus. Emplacement non
 /// approuvé : seule une valeur de confiance (`system`, `global`, `command`) compte — la valeur locale
-/// pourrait désigner n'importe quel fichier lisible, que le client recevrait. Une valeur relative reste dans
-/// l'arbre, liens résolus.
+/// pourrait désigner n'importe quel fichier lisible, que le client recevrait. Une valeur du dépôt (`local`,
+/// `worktree`), même approuvée, et toute valeur relative restent dans l'arbre, liens résolus.
 async fn template(ws: &Path, queue: Queue, neutral: &Neutral, approved: bool) -> String {
     let args = [
         "config",
@@ -331,12 +331,14 @@ async fn template(ws: &Path, queue: Queue, neutral: &Neutral, approved: bool) ->
         return String::new();
     };
     let trusted = |s: &str| matches!(s, "system" | "global" | "command");
-    let Some((_, value)) = scoped.iter().rfind(|(s, _)| approved || trusted(s)) else {
+    let Some((scope, value)) = scoped.iter().rfind(|(s, _)| approved || trusted(s)) else {
         return String::new();
     };
+    // Valeur du dépôt (`local`, `worktree`), absolue ou relative : dans l'arbre seulement.
+    let anywhere = trusted(scope);
     let (ws, value) = (ws.to_path_buf(), PathBuf::from(value));
     let read = tokio::task::spawn_blocking(move || {
-        let path = if value.is_absolute() {
+        let path = if anywhere && value.is_absolute() {
             value
         } else {
             let (path, tree) = (ws.join(value).canonicalize().ok()?, ws.canonicalize().ok()?);
@@ -483,6 +485,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(s.template, "");
+    }
+
+    /// `commit.template` absolu hors de l'arbre : local (même approuvé), rien n'est lu ; global, lu.
+    #[tokio::test]
+    async fn absolute_template_kept_to_its_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let outside = dir.path().join("secret");
+        std::fs::write(&outside, "SECRET\n").unwrap();
+        let outside = outside.to_str().unwrap();
+        sh_git(&repo, &["config", "commit.template", outside]);
+        let s = read_status(&repo, false, &Neutral::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(s.template, "");
+        sh_git(&repo, &["config", "--unset", "commit.template"]);
+        sh_git(&repo, &["config", "--global", "commit.template", outside]);
+        let s = read_status(&repo, false, &Neutral::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(s.template, "SECRET\n");
     }
 
     fn entry(path: &str, x: &str, y: &str) -> v1::GitEntry {

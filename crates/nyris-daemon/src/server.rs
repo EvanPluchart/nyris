@@ -914,13 +914,19 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
                 Err(e) => Error(e),
             }
         }
+        Some(Method::GitUndo(r)) => {
+            let ran = match crate::scm::version::require_git(state.projects.scm.git_version()) {
+                Ok(()) => crate::scm::undo::undo(&state.op_ctx(), r).await,
+                Err(e) => Err(e),
+            };
+            ran.map_or_else(Error, response::Result::UndoPlan)
+        }
         Some(
             Method::GitStage(_)
             | Method::GitDiscard(_)
             | Method::GitCommit(_)
             | Method::GitRemoteOp(_)
-            | Method::GitRefOp(_)
-            | Method::GitUndo(_),
+            | Method::GitRefOp(_),
         ) => match crate::scm::version::require_git(state.projects.scm.git_version()) {
             Err(e) => Error(e),
             Ok(()) => Error(v1::Error {
@@ -1502,7 +1508,22 @@ mod tests {
         }
     }
 
-    /// Méthodes 49–54 de `git.v1` : routées, chacune `unsupported` tant que sa tâche ne la sert pas ;
+    /// `GitUndo` est servi sous la barrière d'écriture : journal vide, `nothing_to_undo`.
+    #[tokio::test]
+    async fn git_undo_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let method = Method::GitUndo(Default::default());
+        assert!(mutates(Some(&method)));
+        let (request, mut rx) = request_of(&state, method).await;
+        request.await;
+        assert_eq!(
+            error_code(reply(rx.recv().await.unwrap())),
+            "nothing_to_undo"
+        );
+    }
+
+    /// Méthodes 49–53 de `git.v1` : routées, chacune `unsupported` tant que sa tâche ne la sert pas ;
     /// elles passent par la barrière d'écriture.
     #[tokio::test]
     async fn git_requests_routed_but_unsupported() {
@@ -1514,7 +1535,6 @@ mod tests {
             (Method::GitCommit(Default::default()), true),
             (Method::GitRemoteOp(Default::default()), true),
             (Method::GitRefOp(Default::default()), true),
-            (Method::GitUndo(Default::default()), true),
         ];
         for (method, writes) in methods {
             assert_eq!(mutates(Some(&method)), writes, "{method:?}");
