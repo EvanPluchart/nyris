@@ -397,8 +397,6 @@ impl Shell {
             self.history.forward(&current, alive)
         };
         if let Some(id) = to {
-            // Ctrl-Tab ouvert : il listait les onglets de l'espace quitté.
-            tab_switcher::close(self, false, window, cx);
             self.show_space(&current, &id, true, window, cx);
         }
     }
@@ -426,6 +424,10 @@ impl Shell {
             }
             return false;
         }
+        // Ctrl-Tab ouvert : il listait les onglets de l'espace quitté. Fermé avant le montage, qui
+        // voit alors le focus rendu à la zone et le passe au nouvel espace, même sans `focus`
+        // (espace supprimé, Ctrl tenu).
+        tab_switcher::close(self, false, window, cx);
         // Jamais sous le flottant montré : c'est lui qui prend le focus.
         let shown = self.floating.read(cx).visible;
         if !self.mount(id, focus && !shown, window, cx) {
@@ -3498,7 +3500,8 @@ pub(crate) mod tests {
         assert!(cx.debug_bounds("status-resources").is_some());
     }
 
-    /// Onglet à deux panneaux dont `c` est agrandi : seul `c` est peint, « 1 affiché ».
+    /// Onglet à deux panneaux dont `c` est agrandi : seul `c` est peint, « 1 affiché » ; une vue
+    /// agrandie : aucun terminal peint.
     #[gpui::test]
     fn resources_count_only_zoomed_pane(cx: &mut TestAppContext) {
         use crate::daemon_link::tests::{J4, status_fake};
@@ -3517,6 +3520,16 @@ pub(crate) mod tests {
         status_link(&conn, 3, cx);
         let found = shell.read_with(cx, resources).expect("connecté");
         assert_eq!(resources_label(&found), "3 terminaux · 1 affiché");
+        // Une vue agrandie : aucun terminal peint.
+        with_tabs(
+            &main,
+            r#"{"v":2,"tabs":[{"id":"t-b","tree":{"split":"h","children":[
+                {"terminal":"b"},{"view":"editor","id":"v-1","active":true}]},"zoomed":"v-1"}
+            ],"active":"t-b"}"#,
+            cx,
+        );
+        let found = shell.read_with(cx, resources).expect("connecté");
+        assert_eq!(found.shown, 0, "vue agrandie");
     }
 
     /// La barre d'onglets suit le zoom de l'interface : 32 px à 100 %, 64 px à 200 %.
@@ -4254,6 +4267,44 @@ pub(crate) mod tests {
         frame(cx);
         assert_eq!(space(&shell, cx), "api");
         assert!(cx.debug_bounds("tab-switcher").is_none());
+        let active = w2.read_with(cx, |a, cx| a.doc.read(cx).doc.as_ref()?.active.clone());
+        assert_eq!(active.as_deref(), Some("t-b"), "rien d'activé dans w2");
+    }
+
+    /// Ctrl-Tab ouvert sur les onglets de `w2`, Ctrl tenu, `w2` supprimé : la coquille revient sur
+    /// `main` sans déplacer le focus, et la surcouche se ferme quand même ; rien d'activé dans `w2`
+    /// au relâché.
+    #[gpui::test]
+    fn deleting_shown_space_cancels_switcher(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        activate(&shell, "w2", cx);
+        let w2 = shell.read_with(cx, |s, _| s.workspace.clone());
+        with_tabs(&w2, TWO_TABS, cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            let root = shell.read(cx).focus_handle.clone();
+            window.focus(&root, cx);
+        });
+        frame(cx);
+        cx.simulate_modifiers_change(gpui::Modifiers::control());
+        cx.simulate_keystrokes("ctrl-tab");
+        frame(cx);
+        assert!(cx.debug_bounds("tab-switcher").is_some(), "surcouche");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            let mut snap = m.snapshot().unwrap().clone();
+            snap.workspaces.retain(|w| w.id != "w2");
+            m.set_snapshot(snap, cx);
+        });
+        frame(cx);
+        assert_eq!(space(&shell, cx), "");
+        assert!(
+            shell.read_with(cx, |s, _| s.switcher.is_none()),
+            "annulée avec l'espace"
+        );
+        cx.simulate_modifiers_change(gpui::Modifiers::none());
+        frame(cx);
         let active = w2.read_with(cx, |a, cx| a.doc.read(cx).doc.as_ref()?.active.clone());
         assert_eq!(active.as_deref(), Some("t-b"), "rien d'activé dans w2");
     }
