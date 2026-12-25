@@ -284,7 +284,7 @@ impl TabArea {
     /// rattachées. `focus` : focus au panneau actif (lancement, « Réessayer ») ; sinon (reconnexion
     /// automatique) il ne suit le panneau actif que s'il était dans un terminal, jamais pris à un
     /// champ ou un dialogue. La tâche rendue finit une fois tout accordé.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn connected(
         &mut self,
         conn: Arc<Connection>,
@@ -302,7 +302,7 @@ impl TabArea {
     }
 
     /// Événements perdus : terminaux et disposition relus.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn resync(&mut self, cx: &mut Context<Self>) -> gpui::Task<()> {
         self.doc.update(cx, |doc, cx| doc.resync(cx))
     }
@@ -453,7 +453,7 @@ impl TabArea {
     }
 
     /// Onglet suivant ou précédent de la barre, en boucle (⌘} ⌘{, Ctrl-PgSuiv / PgPréc). Lecture
-    /// seule : ici seulement, comme un clic.
+    /// seule : ici seulement, comme un clic. Sans barre, la touche remonte jusqu'au programme.
     pub fn step_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.tab_at(cx, |n, at| {
             let at = at?;
@@ -463,15 +463,18 @@ impl TabArea {
                 (at + n - 1) % n
             })
         });
-        if let Some(tab) = tab {
-            self.activate(tab, window, cx);
+        match tab {
+            Some(tab) => self.activate(tab, window, cx),
+            None => cx.propagate(),
         }
     }
 
-    /// Onglet de rang `n` (1–9) ; rien s'il n'existe pas, comme ⌘1–9 pour les espaces.
+    /// Onglet de rang `n` (1–9). Sans lui (ni barre : flottant, ancien démon), la touche remonte
+    /// jusqu'au programme, comme en J3 (Alt-chiffre est le `digit-argument` de readline).
     pub fn go_to_tab(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tab_at(cx, |_, _| n.checked_sub(1)) {
-            self.activate(tab, window, cx);
+        match self.tab_at(cx, |_, _| n.checked_sub(1)) {
+            Some(tab) => self.activate(tab, window, cx),
+            None => cx.propagate(),
         }
     }
 
@@ -5607,7 +5610,13 @@ mod bar_tests {
             .cwd;
         let folder = crate::tab_title::folder(&cwd).unwrap();
         let first = tabs(&mut h)[0].clone();
-        assert_eq!(shown_title(&mut h, &first), folder, "le dossier");
+        // Créé sans dossier demandé, le premier terminal prend celui du démon, qui n'annonce que
+        // ses changements : l'app le lit au prochain chargement (sous macOS, une inspection qui
+        // résout `/var` en `/private/var` l'annonce plus tôt).
+        h.ws().update(h.cx, |ws, cx| ws.resync(cx)).detach();
+        wait(&mut h, "dossiers relus", |h| {
+            shown_title(h, &first) == folder
+        });
         assert_eq!(
             shown_title(&mut h, &second),
             format!("{folder} · 2"),

@@ -284,7 +284,7 @@ impl SpaceDoc {
     /// Terminal flottant : arbre nu toujours ; ses terminaux sont créés `background` (la principale
     /// ne les adopte pas) et il n'adopte aucun terminal. À n'ouvrir que si le démon annonce
     /// `CAP_LAYOUT_NAMED` : un ancien démon écrirait sa disposition sur la principale.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn floating() -> Self {
         Self::new(layout::FLOATING.into(), String::new())
     }

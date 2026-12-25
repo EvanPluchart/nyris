@@ -224,6 +224,7 @@ async fn status(paths: &Paths, json: bool) -> Result<(), Box<dyn Error>> {
         status.pty_host_alive = attached.await.unwrap_or(false);
     }
     let client_version = env!("CARGO_PKG_VERSION");
+    let live = terminals_live(&status, conn.supports(nyris_protocol::CAP_LAYOUT_TABS));
     if json {
         println!(
             "{}",
@@ -235,7 +236,7 @@ async fn status(paths: &Paths, json: bool) -> Result<(), Box<dyn Error>> {
                 "host_id": status.host_id,
                 "pty_host_alive": status.pty_host_alive,
                 "resident_bytes": status.resident_bytes,
-                "terminals_live": status.terminals_live,
+                "terminals_live": live,
             })
         );
     } else {
@@ -256,9 +257,19 @@ async fn status(paths: &Paths, json: bool) -> Result<(), Box<dyn Error>> {
             let mo = (status.resident_bytes + (1 << 19)) >> 20;
             println!("Mémoire du démon : {mo} Mo");
         }
-        println!("Terminaux vivants : {}", status.terminals_live);
+        println!("Terminaux vivants : {}", live_text(live));
     }
     Ok(())
+}
+
+/// Terminaux vivants, connus d'un démon `layout.tabs.v1` (`Status` 8 livré avec lui) ; d'un plus
+/// ancien, inconnus (`None`, `null` en JSON) : son 0 ne compte rien.
+fn terminals_live(status: &v1::Status, known: bool) -> Option<u32> {
+    known.then_some(status.terminals_live)
+}
+
+fn live_text(live: Option<u32>) -> String {
+    live.map_or_else(|| "inconnu".into(), |n| n.to_string())
 }
 
 async fn stop(paths: &Paths) -> Result<(), Box<dyn Error>> {
@@ -881,6 +892,17 @@ async fn within<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_count_unknown_on_old_daemon() {
+        let status = v1::Status::default();
+        let old = terminals_live(&status, false);
+        assert_eq!(live_text(old), "inconnu");
+        assert!(serde_json::json!(old).is_null());
+        let none = terminals_live(&status, true);
+        assert_eq!(live_text(none), "0", "démon récent sans terminal");
+        assert_eq!(serde_json::json!(none), 0);
+    }
 
     fn busy() -> ClientError {
         ClientError::Daemon(v1::Error {

@@ -1514,8 +1514,8 @@ pub(crate) mod tests {
         frame(cx);
     }
 
-    /// Menu ▾ « Nouveau… » ouvert, posé dans la barre d'onglets : Suppr, ⌫, F2 et Alt-←/→ n'y
-    /// atteignent pas les gestes de la barre (M3) ; sans démon ici, `CloseTab` reçue laisserait
+    /// Menu ▾ « Nouveau… » ouvert, posé dans la barre d'onglets : Suppr, ⌫, F2, Alt-←/→, Maj-F10 et
+    /// Menu n'y atteignent pas les gestes de la barre (M3) ; sans démon ici, `CloseTab` reçue laisserait
     /// l'avis « Démon déconnecté ».
     #[gpui::test]
     fn bar_keys_stay_out_of_new_menu(cx: &mut TestAppContext) {
@@ -1536,9 +1536,18 @@ pub(crate) mod tests {
             })
         };
         assert!(in_menu(cx), "menu ▾ ouvert et focalisé");
-        for keys in ["delete", "backspace", "f2", "alt-left", "alt-right"] {
+        for keys in [
+            "delete",
+            "backspace",
+            "f2",
+            "alt-left",
+            "alt-right",
+            "shift-f10",
+            "menu",
+        ] {
             cx.simulate_keystrokes(keys);
             frame(cx);
+            assert!(area.read_with(cx, |a, _| a.bar.menu.is_none()), "{keys}");
             cx.update(|window, cx| {
                 assert_eq!(
                     window.notifications(cx).len(),
@@ -2523,6 +2532,69 @@ pub(crate) mod tests {
         assert!(cx.debug_bounds("floating-terminal").is_none());
         cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1, "un avis"));
         assert!(inputs(&mut ends).is_empty(), "rien au shell");
+    }
+
+    /// Touches d'onglet sans barre et leurs octets au programme : Ctrl-PgSuiv / PgPréc, puis
+    /// l'onglet 2 (Ctrl-2 sous macOS, `^@` ; Alt-2 ailleurs, `digit-argument` de readline).
+    const TAB_KEYS: [(&str, &[u8]); 3] = [
+        ("ctrl-pagedown", b"\x1b[6;5~"),
+        ("ctrl-pageup", b"\x1b[5;5~"),
+        if cfg!(target_os = "macos") {
+            ("ctrl-2", b"\x00")
+        } else {
+            ("alt-2", b"\x1b2")
+        },
+    ];
+
+    /// Terminal flottant (arbre nu, jamais de barre) : les touches d'onglet vont au programme, comme
+    /// en J3 ; la principale, à onglets dessous, ne change pas d'onglet.
+    #[gpui::test]
+    fn tab_keys_reach_floating_program(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        main.update(cx, |a, cx| a.doc.update(cx, |d, _| d.launched = true));
+        with_tabs(&main, TWO_TABS, cx);
+        let (floating, mut ends) =
+            offline_floating(&shell, r#"{"terminal":"f","active":true}"#, cx);
+        cx.update(|window, cx| floating.update(cx, |ws, cx| ws.focus_active(window, cx)));
+        frame(cx);
+        let ends = ends.get_mut("f").unwrap();
+        for (keys, bytes) in TAB_KEYS {
+            cx.simulate_keystrokes(keys);
+            frame(cx);
+            assert_eq!(inputs(ends), [bytes.to_vec()], "{keys}");
+        }
+        let active = main.read_with(cx, |a, cx| {
+            a.doc.read(cx).doc.as_ref().unwrap().active.clone()
+        });
+        assert_eq!(
+            active.as_deref(),
+            Some("t-b"),
+            "la principale garde son onglet"
+        );
+    }
+
+    /// Ancien démon (sans `layout.tabs.v1`), arbre nu sans barre : les touches d'onglet vont au
+    /// programme, comme en J3.
+    #[gpui::test]
+    fn tab_keys_reach_program_on_old_daemon(cx: &mut TestAppContext) {
+        cx.update(crate::gpui_tokio::init);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path().join("home")).unwrap();
+        let conn = cx
+            .update(|cx| Tokio::handle(cx))
+            .block_on(crate::test_support::fake_daemon(paths, Default::default()));
+        assert!(!conn.supports(nyris_protocol::CAP_LAYOUT_TABS));
+        let (shell, cx) = setup(cx, "[]");
+        let (_, mut ends) = offline_pane(&shell, &[], cx);
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        main.update(cx, |ws, cx| ws.set_connection(Arc::new(conn), cx));
+        assert!(!main.read_with(cx, |a, cx| a.show_bar(cx)), "pas de barre");
+        for (keys, bytes) in TAB_KEYS {
+            cx.simulate_keystrokes(keys);
+            frame(cx);
+            assert_eq!(inputs(&mut ends), [bytes.to_vec()], "{keys}");
+        }
     }
 
     /// Connexion à un faux démon qui annonce `capabilities` (et son dossier, à garder).
@@ -4206,7 +4278,7 @@ mod daemon_tests {
     }
 
     /// Ctrl-2 (Alt-2 hors macOS) : deuxième onglet, depuis le terminal ; ⌘2 (Ctrl-2) n'y touche
-    /// pas, il va aux espaces ; un rang sans onglet ne fait rien.
+    /// pas, il va aux espaces ; un rang sans onglet ne change rien (la touche va au programme).
     #[gpui::test]
     fn ctrl_digits_go_to_tabs_cmd_digits_to_spaces(cx: &mut TestAppContext) {
         use crate::test_support::wait;
@@ -4241,6 +4313,46 @@ mod daemon_tests {
         h.cx.simulate_keystrokes(&tab_key(3));
         wait(&mut h, "troisième onglet", |h| {
             tab_state(h).1.as_ref() == Some(&ids[2])
+        });
+    }
+
+    /// Champ de renommage ouvert : Maj-F10 et la touche Menu n'ouvrent pas le menu de l'onglet ; le
+    /// titre tapé reste, Entrée l'écrit.
+    #[gpui::test]
+    fn menu_keys_keep_rename_field(cx: &mut TestAppContext) {
+        use crate::test_support::{frame, wait};
+        let Some((mut h, _shell)) = with_tabs(cx, 2) else {
+            return;
+        };
+        let first = tab_state(&mut h).0[0].clone();
+        h.ws()
+            .update_in(h.cx, |ws, w, cx| ws.rename_tab(first.clone(), w, cx));
+        frame(h.cx);
+        h.cx.simulate_input("logs");
+        for keys in ["shift-f10", "menu"] {
+            // Frappe sans texte, comme la livre la plateforme : celle du test taperait « menu ».
+            let keystroke = gpui::Keystroke::parse(keys).unwrap();
+            h.cx.update(|window, cx| {
+                let down = gpui::KeyDownEvent {
+                    keystroke,
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                window.dispatch_event(gpui::PlatformInput::KeyDown(down), cx);
+            });
+            frame(h.cx);
+            let (text, menu) = h.ws().read_with(h.cx, |ws, cx| {
+                let text = ws.bar.renaming.as_ref();
+                let text = text.map(|r| r.1.read(cx).value().to_string());
+                (text, ws.bar.menu.is_some())
+            });
+            assert_eq!(text.as_deref(), Some("logs"), "{keys} : champ gardé");
+            assert!(!menu, "{keys} : aucun menu");
+        }
+        h.cx.simulate_keystrokes("enter");
+        wait(&mut h, "titre écrit", |h| {
+            let doc = h.stored_doc(layout::MAIN).unwrap();
+            doc.tab(&first).and_then(|t| t.title.clone()).as_deref() == Some("logs")
         });
     }
 

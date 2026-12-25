@@ -227,7 +227,15 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
     // Champ de renommage, menu de l'onglet et menu ▾ « Nouveau… » (`PopupMenu` du kit), posés dans
     // la barre : ses touches n'y vont pas (M3) ; celles de l'`Input`, plus profond, l'emportent.
     for context in ["TabRename", "TabMenu", "TabBar > PopupMenu"] {
-        for keys in ["delete", "backspace", "alt-left", "alt-right", "f2"] {
+        for keys in [
+            "delete",
+            "backspace",
+            "alt-left",
+            "alt-right",
+            "f2",
+            "shift-f10",
+            "menu",
+        ] {
             bindings.push((keys, Box::new(NoAction), Some(context)));
         }
     }
@@ -474,6 +482,14 @@ mod tests {
         ),
         ("f2", "f2", "f2", "zed::NoAction", Some("TabRename")),
         (
+            "shift-f10",
+            "shift-f10",
+            "shift-f10",
+            "zed::NoAction",
+            Some("TabRename"),
+        ),
+        ("menu", "menu", "menu", "zed::NoAction", Some("TabRename")),
+        (
             "delete",
             "delete",
             "delete",
@@ -502,6 +518,14 @@ mod tests {
             Some("TabMenu"),
         ),
         ("f2", "f2", "f2", "zed::NoAction", Some("TabMenu")),
+        (
+            "shift-f10",
+            "shift-f10",
+            "shift-f10",
+            "zed::NoAction",
+            Some("TabMenu"),
+        ),
+        ("menu", "menu", "menu", "zed::NoAction", Some("TabMenu")),
         // Menu ▾ « Nouveau… » (`PopupMenu` du kit), posé dans la barre : de même.
         (
             "delete",
@@ -535,6 +559,20 @@ mod tests {
             "f2",
             "f2",
             "f2",
+            "zed::NoAction",
+            Some("TabBar > PopupMenu"),
+        ),
+        (
+            "shift-f10",
+            "shift-f10",
+            "shift-f10",
+            "zed::NoAction",
+            Some("TabBar > PopupMenu"),
+        ),
+        (
+            "menu",
+            "menu",
+            "menu",
             "zed::NoAction",
             Some("TabBar > PopupMenu"),
         ),
@@ -1062,7 +1100,7 @@ mod tests {
                 "{os:?}"
             );
         }
-        // Le kit les lie bien dans un champ (`Input`), un contexte que `TabBar` ne recoupe pas.
+        // Le kit les lie dans un champ (`Input`), un contexte que `TabBar` ne recoupe pas.
         cx.update(|cx| {
             gpui_kit::init(cx);
             let keymap = cx.key_bindings();
@@ -1079,7 +1117,12 @@ mod tests {
                 })
                 .filter_map(|b| b.predicate().map(|p| p.to_string()))
                 .collect();
-            assert!(!kit.is_empty(), "le kit ne lie plus Alt-←/→");
+            // Le kit ne les lie que sous macOS (mot précédent, suivant) ; Ctrl-←/→ ailleurs.
+            assert_eq!(
+                !kit.is_empty(),
+                cfg!(target_os = "macos"),
+                "liaisons Alt-←/→ du kit : {kit:?}"
+            );
             assert!(kit.iter().all(|p| !p.contains("TabBar")), "{kit:?}");
         });
     }

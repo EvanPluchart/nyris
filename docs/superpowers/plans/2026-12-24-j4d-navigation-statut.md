@@ -253,7 +253,10 @@ commands.rs}` ; Test : `#[cfg(test)]` de `history.rs`, `shell.rs`, `commands.rs`
 de `daemon_link.rs`, `space_doc.rs`.
 
 **Interfaces :**
-- Consumes (J4a) : `Link::{doc, connection}`, registre `Link.docs`, `SpaceDoc::{connected, doc, format, read_only}`,
+- Consumes (J4a) : `Link::{doc, connection}`, registre `Link.docs` (Amendement (relecture finale J4a) : champ privé ; cette
+  tâche ajoute `pub(crate) fn docs(&self) -> impl Iterator<Item = (&SharedString, &Entity<SpaceDoc>)>`, en lecture
+  seule, que la palette de la tâche 1 lit ; `load_docs`, dans `daemon_link.rs`, lit le champ directement et
+  n'appelle pas `Link::doc`, qui réaffiche le document et le rattache), `SpaceDoc::{connected, doc, format, read_only}`,
   `ReadOnly::{TooNew, Unreadable, OldDaemon}`, `Format::{Bare, V2}`, `DocEvent::ReadOnly`, `tabs::{reconcile_doc,
   to_json_doc}`, `layout::{reconcile, to_json, workspace_layout}`, `Connection::{terminal_list, layout_set_in}`,
   `menus::show_toast`, `test_support::fake_daemon_answering`.

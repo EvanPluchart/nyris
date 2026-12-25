@@ -165,7 +165,7 @@ message Status {
   bool pty_host_alive = 6;
   // Mémoire résidente actuelle du démon, en octets ; 0 : inconnue.
   uint64 resident_bytes = 7;
-  // Terminaux vivants ; 0 : inconnu.
+  // Terminaux vivants. Un démon sans `layout.tabs.v1` ne le remplit pas : son 0 est inconnu.
   uint32 terminals_live = 8;
 }
 

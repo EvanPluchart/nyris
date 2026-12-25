@@ -67,13 +67,14 @@ impl Policy {
             .into_iter()
             .enumerate()
             .filter(move |_| !after.is_zero())
-            .map(move |(rank, (key, since))| {
+            .filter_map(move |(rank, (key, since))| {
                 let limit = if rank < warm {
                     warm_for.max(after)
                 } else {
                     after
                 };
-                (key, *since + limit)
+                // Délai hors de portée d'un `Instant` (réglage immense) : jamais stationné.
+                Some((key, since.checked_add(limit)?))
             })
     }
 }
@@ -142,6 +143,19 @@ mod tests {
         assert!(to_park(&five, now, &never).is_empty());
         assert_eq!(next_deadline(&five, &never), None);
         assert_eq!(next_deadline(&[], &policy), None);
+    }
+
+    /// `tabs.park_after_s` immense (« jamais » écrit en nombre) : aucune échéance, aucune panique.
+    #[test]
+    fn huge_delay_never_parks() {
+        let now = Instant::now();
+        let huge = Policy {
+            after: Duration::from_secs(u64::MAX),
+            ..Policy::default()
+        };
+        let five = hidden(now, &[("a", 0), ("b", 0), ("c", 0), ("d", 0), ("e", 0)]);
+        assert!(to_park(&five, now, &huge).is_empty());
+        assert_eq!(next_deadline(&five, &huge), None);
     }
 
     #[test]
