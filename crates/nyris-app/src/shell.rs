@@ -31,12 +31,12 @@ use crate::commands::{
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
     ImportFromOrca, ImportTerminalConfig, MovePaneToNewTab, MoveTabLeft, MoveTabRight,
     MoveTabToSplit, NewTerminal, NewWorkspace, NextTab, NextWorkspace, OpenPalette,
-    OpenQuickCommands, OpenSettings, PrevTab, PrevWorkspace, ProjectSettings, RemoveProject,
-    RenamePane, RenameTab, RenameWorkspace, RetryDaemon, RevealWorkspace, RunSetup, SplitDown,
-    SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
-    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
-    ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
-    ToggleZoomPane,
+    OpenQuickCommands, OpenSettings, PrevTab, PrevWorkspace, ProjectSettings, RecentTab,
+    RemoveProject, RenamePane, RenameTab, RenameWorkspace, RetryDaemon, RevealWorkspace, RunSetup,
+    SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext,
+    TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode,
+    ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar,
+    ToggleWorkspaceUnread, ToggleZoomPane,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::{DaemonState, status_label};
@@ -58,6 +58,7 @@ use crate::sidebar::{
 use crate::space_doc::SpaceDoc;
 use crate::tab_area::{Emptied, SpaceGone, TabArea};
 use crate::tab_bar::OpenMenu as OpenTabMenu;
+use crate::tab_switcher::{self, RecentTabBack, TabSwitcher};
 use crate::terminal::view::offline_hint;
 
 /// Hauteur de la barre d'état (le terminal flottant ne la couvre jamais).
@@ -131,6 +132,8 @@ pub struct Shell {
     /// La minuterie de stationnement de l'app, posée à la prochaine échéance (`park_at`).
     park_timer: Task<()>,
     park_at: Option<Instant>,
+    /// Surcouche de Ctrl-Tab ouverte (`tab_switcher`).
+    pub(crate) switcher: Option<TabSwitcher>,
     /// Sonde périodique de la barre en cours (lecteur d'écran branché, `probe_while_a11y`).
     a11y_probing: bool,
     /// Une observation par zone d'onglets : ses onglets cachés changés, la minuterie suit.
@@ -259,6 +262,7 @@ impl Shell {
             park_timer: Task::ready(()),
             park_at: None,
             a11y_probing: false,
+            switcher: None,
             _areas: vec![observe_main],
             _watch: watch,
             _observe: [emptied, gone, activate, lost, state, events, bar],
@@ -1009,6 +1013,14 @@ impl Render for Shell {
             .on_action(cx.listener(|s, _: &FontSizeReset, w, cx| s.font_size(None, w, cx)))
             .on_action(cx.listener(|s, _: &ImportTerminalConfig, w, cx| s.import_config(w, cx)))
             .on_action(cx.listener(|s, _: &ToggleFloatingTerminal, w, cx| s.toggle_floating(w, cx)))
+            .on_action(
+                cx.listener(|s, _: &RecentTab, w, cx| tab_switcher::recent_tab(s, true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &RecentTabBack, w, cx| {
+                    tab_switcher::recent_tab(s, false, w, cx)
+                }),
+            )
             .on_action(cx.listener(|s, _: &AddProject, w, cx| add::add_project(s, w, cx)))
             .on_action(
                 cx.listener(|s, _: &CreateRepository, w, cx| add::create_repository(s, w, cx)),
@@ -1106,6 +1118,8 @@ impl Render for Shell {
             // Dernier enfant de la racine : peint par-dessus, et les actions qu'il ne prend pas
             // remontent à la coquille.
             .when(floating, |root| root.child(self.floating.clone()))
+            // Par-dessus tout, flottant compris.
+            .children(tab_switcher::overlay(self, cx))
     }
 }
 
@@ -1191,7 +1205,7 @@ pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -
     let el = on::<FocusNextPane, _>(el, ws, |ws, w, cx| ws.focus_pane(true, w, cx));
     let el = on::<FocusPrevPane, _>(el, ws, |ws, w, cx| ws.focus_pane(false, w, cx));
     let el = on::<ToggleZoomPane, _>(el, ws, |ws, w, cx| ws.toggle_zoom(w, cx));
-    let el = on::<EqualizePanes, _>(el, ws, |ws, _, cx| ws.equalize(cx));
+    let el = on::<EqualizePanes, _>(el, ws, |ws, w, cx| ws.equalize(w, cx));
     let el = on::<TerminalCopy, _>(el, ws, |ws, w, cx| ws.on_focused(w, cx, |v, cx| v.copy(cx)));
     let el = on::<TerminalPaste, _>(el, ws, |ws, w, cx| {
         ws.on_focused(w, cx, |v, cx| v.paste(cx))
@@ -1419,7 +1433,7 @@ pub(crate) mod tests {
         cx.update(|_, cx| {
             let os = cx.platform_info().os;
             let stroke = gpui::Keystroke::parse_with_os(keys, os).unwrap();
-            crate::keymap::key_label(stroke.display(os), &stroke.key)
+            crate::keymap::key_label(stroke.display(os), &stroke.key, os)
         })
     }
 
@@ -2539,11 +2553,13 @@ pub(crate) mod tests {
         assert!(inputs(&mut ends).is_empty(), "rien au shell");
     }
 
-    /// Touches d'onglet sans barre et leurs octets au programme : Ctrl-PgSuiv / PgPréc, puis
+    /// Touches d'onglet sans barre et leurs octets au programme : Ctrl-PgSuiv / PgPréc, Ctrl-Tab, puis
     /// l'onglet 2 (Ctrl-2 sous macOS, `^@` ; Alt-2 ailleurs, `digit-argument` de readline).
-    const TAB_KEYS: [(&str, &[u8]); 3] = [
+    const TAB_KEYS: [(&str, &[u8]); 4] = [
         ("ctrl-pagedown", b"\x1b[6;5~"),
         ("ctrl-pageup", b"\x1b[5;5~"),
+        // Ctrl-Tab (J4b) : sans barre, la tabulation du programme.
+        ("ctrl-tab", b"\t"),
         if cfg!(target_os = "macos") {
             ("ctrl-2", b"\x00")
         } else {
@@ -4427,5 +4443,213 @@ mod daemon_tests {
         h.cx.simulate_keystrokes(&w);
         h.cx.run_until_parked();
         assert!(h.cx.windows().is_empty(), "fenêtre fermée");
+    }
+}
+
+/// Ctrl-Tab et la surcouche des onglets récents (J4b), sur un faux démon à onglets.
+#[cfg(test)]
+mod switcher_tests {
+    use gpui::{Modifiers, TestAppContext};
+    use nyris_runtime::tabs;
+
+    use crate::commands::RecentTab;
+    use crate::view_slot::daemon_tests::{Fake, fake};
+
+    /// A..D, A actif ; ordre de Ctrl-Tab (MRU) : A, B, D, C.
+    const DOC: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"terminal":"a","active":true}},
+        {"id":"B","tree":{"terminal":"b","active":true}},
+        {"id":"C","tree":{"terminal":"c","active":true}},
+        {"id":"D","tree":{"split":"h","children":[{"terminal":"d","active":true},{"terminal":"e"}]},
+            "unread":true}
+    ],"active":"A","mru":["C","D","B","A"]}"#;
+
+    /// Le document chargé, ses terminaux `terminals` vivants, le panneau `a` focalisé (fenêtre
+    /// active).
+    fn setup_with<'a>(
+        cx: &'a mut TestAppContext,
+        doc: &'static str,
+        terminals: &'static [&'static str],
+    ) -> Fake<'a> {
+        let mut f = fake(cx, doc, terminals);
+        f.wait("onglets montrés", |f| {
+            f.cx.debug_bounds("tab-0").is_some()
+                && f.area.read_with(f.cx, |a, _| a.views.contains_key("a"))
+        });
+        let area = f.area.clone();
+        f.cx.update(|window, cx| {
+            window.activate_window();
+            area.update(cx, |a, cx| a.focus_active(window, cx));
+        });
+        f.frame();
+        f
+    }
+
+    fn setup<'a>(cx: &'a mut TestAppContext, doc: &'static str) -> Fake<'a> {
+        setup_with(cx, doc, &["a", "b", "c", "d", "e"])
+    }
+
+    fn sets(f: &Fake) -> Vec<String> {
+        f.noted()
+            .into_iter()
+            .filter_map(|n| n.strip_prefix("set ").map(str::to_owned))
+            .collect()
+    }
+
+    fn shown(f: &mut Fake) -> bool {
+        f.frame();
+        f.cx.debug_bounds("tab-switcher").is_some()
+    }
+
+    /// Le panneau `id` a le focus.
+    fn focused(f: &mut Fake, id: &str) -> bool {
+        let area = f.area.clone();
+        f.cx.update(|window, cx| {
+            area.read(cx)
+                .views
+                .get(id)
+                .is_some_and(|v| v.read(cx).focus_handle().is_focused(window))
+        })
+    }
+
+    /// Ctrl tenu, Ctrl-Tab deux fois depuis le terminal `a` : la surcouche, rien d'activé ni
+    /// d'envoyé au programme ; Ctrl relâché : D (troisième de l'ordre) actif, focus à son panneau,
+    /// une écriture retenue partie après 300 ms.
+    #[gpui::test]
+    fn ctrl_tab_release_commits(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        assert!(focused(&mut f, "a"));
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab ctrl-tab");
+        assert!(shown(&mut f), "surcouche");
+        assert_eq!(f.doc().active.as_deref(), Some("A"), "rien d'activé");
+        f.cx.simulate_modifiers_change(Modifiers::none());
+        assert!(!shown(&mut f), "fermée");
+        assert_eq!(f.doc().active.as_deref(), Some("D"));
+        f.frame();
+        assert!(focused(&mut f, "d"), "focus au panneau actif de D");
+        assert!(sets(&f).is_empty(), "retenue");
+        f.cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
+        f.wait("écrit", |f| !sets(f).is_empty());
+        let written = sets(&f);
+        assert_eq!(written.len(), 1, "{written:?}");
+        let doc = tabs::parse_doc(&written[0]).unwrap().unwrap();
+        assert_eq!(doc.active.as_deref(), Some("D"));
+        // Témoin : une frappe du terminal arrive bien au démon ; Ctrl-Tab n'y était pas allé.
+        f.cx.simulate_keystrokes("x");
+        f.wait("x tapé", |f| !f.inputs().is_empty());
+        assert_eq!(f.inputs(), ["x"]);
+    }
+
+    /// Ctrl-Maj-Tab : la sélection part de la fin (C) ; Ctrl-Échap (Ctrl tenu) annule : A reste
+    /// actif, rien d'écrit, focus rendu à `a`. Rouverte, Ctrl-Entrée prend la sélection.
+    #[gpui::test]
+    fn escape_cancels(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-shift-tab");
+        assert!(shown(&mut f));
+        f.cx.simulate_keystrokes("ctrl-escape");
+        assert!(!shown(&mut f), "annulée");
+        assert_eq!(f.doc().active.as_deref(), Some("A"));
+        assert!(focused(&mut f, "a"), "focus rendu");
+        f.cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
+        f.frame();
+        assert!(sets(&f).is_empty(), "aucune écriture : {:?}", f.noted());
+        f.cx.simulate_keystrokes("ctrl-shift-tab");
+        assert!(shown(&mut f));
+        f.cx.simulate_keystrokes("ctrl-enter");
+        assert!(!shown(&mut f));
+        assert_eq!(f.doc().active.as_deref(), Some("C"));
+        assert!(
+            f.inputs().is_empty(),
+            "rien au programme : {:?}",
+            f.inputs()
+        );
+    }
+
+    /// Surcouche ouverte, le focus va ailleurs (la racine) : annulée, rien d'activé ni d'écrit.
+    #[gpui::test]
+    fn focus_loss_cancels(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        assert!(shown(&mut f));
+        let shell = f.shell.clone();
+        f.cx.update(|window, cx| {
+            let root = shell.read(cx).focus_handle.clone();
+            window.focus(&root, cx);
+        });
+        assert!(!shown(&mut f), "annulée");
+        f.cx.simulate_modifiers_change(Modifiers::none());
+        f.frame();
+        assert_eq!(f.doc().active.as_deref(), Some("A"));
+        f.cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
+        f.frame();
+        assert!(sets(&f).is_empty(), "{:?}", f.noted());
+    }
+
+    /// Sans Ctrl tenu (la palette) : « Onglet récent » active B, l'onglet d'avant, sans surcouche.
+    #[gpui::test]
+    fn palette_recent_tab_switches_directly(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.dispatch_action(RecentTab);
+        assert!(!shown(&mut f), "aucune surcouche");
+        assert_eq!(f.doc().active.as_deref(), Some("B"));
+        assert!(focused(&mut f, "b"));
+    }
+
+    /// Un seul onglet : Ctrl-Tab ne fait rien, ni surcouche ni octet au programme.
+    #[gpui::test]
+    fn single_tab_no_overlay(cx: &mut TestAppContext) {
+        const ONE: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"terminal":"a","active":true}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_with(cx, ONE, &["a"]);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        assert!(!shown(&mut f));
+        f.cx.simulate_keystrokes("x");
+        f.wait("x tapé", |f| !f.inputs().is_empty());
+        assert_eq!(f.inputs(), ["x"], "Ctrl-Tab gardé");
+    }
+
+    /// Arbre AccessKit : une liste « Onglets récents », une option par onglet, une sélectionnée
+    /// (B), le titre sélectionné dans le libellé de la liste ; D dit non lu et ses deux panneaux.
+    #[gpui::test]
+    fn switcher_roles(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.simulate_accessibility_activation();
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        assert!(shown(&mut f));
+        let json =
+            f.cx.update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let nodes: Vec<&serde_json::Value> = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|n| &n["aria"])
+            .collect();
+        let role = |r: &str| nodes.iter().filter(|n| n["role"] == r).collect::<Vec<_>>();
+        let lists = role("ListBox");
+        assert_eq!(lists.len(), 1, "{lists:?}");
+        assert_eq!(lists[0]["label"], "Onglets récents : Terminal 2");
+        let options = role("ListBoxOption");
+        assert_eq!(options.len(), 4, "{options:?}");
+        let selected: Vec<_> = options.iter().filter(|o| o["selected"] == true).collect();
+        assert_eq!(selected.len(), 1, "{options:?}");
+        assert_eq!(selected[0]["label"], "Terminal 2, 1 panneau");
+        assert!(
+            options
+                .iter()
+                .any(|o| o["label"] == "Terminal 4, non lu, 2 panneaux"),
+            "{options:?}"
+        );
     }
 }

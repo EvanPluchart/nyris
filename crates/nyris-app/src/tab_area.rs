@@ -945,21 +945,35 @@ impl TabArea {
     }
 
     /// ⌘⇧↩ : le panneau actif de l'onglet montré agrandi, ou revenu ; une écriture. Le focus reste
-    /// où il est (au panneau agrandi).
-    pub fn toggle_zoom(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.doc.update(cx, |doc, cx| doc.toggle_zoom(cx));
+    /// où il est (au panneau agrandi), sauf sur un séparateur, que le zoom ne peint plus : il va au
+    /// panneau actif.
+    pub fn toggle_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let divider = self.divider_focused(window);
+        if self.doc.update(cx, |doc, cx| doc.toggle_zoom(cx)) && divider {
+            self.focus_active(window, cx);
+        }
     }
 
     /// « Égaliser les panneaux » : tailles de l'onglet montré retirées, une écriture ; ses scissions
-    /// oublient les leurs (le kit répartit à parts égales).
-    pub fn equalize(&mut self, cx: &mut Context<Self>) {
+    /// oublient les leurs (le kit répartit à parts égales), focus de séparateur compris : il va au
+    /// panneau actif.
+    pub fn equalize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.doc.read(cx).shown().map(|t| t.id.clone());
+        let divider = self.divider_focused(window);
         if self.doc.update(cx, |doc, cx| doc.equalize(cx))
             && let Some(tab) = tab
         {
             self.splits.forget(&tab);
+            if divider {
+                self.focus_active(window, cx);
+            }
             cx.notify();
         }
+    }
+
+    /// Un séparateur de scission a le focus (clavier).
+    fn divider_focused(&self, window: &Window) -> bool {
+        self.splits.focus.values().any(|h| h.is_focused(window))
     }
 
     /// Tue le terminal `id` et retire son panneau. Sans démon, le terminal survivrait au panneau : rien
@@ -7511,6 +7525,53 @@ mod drag_tests {
         f.frame();
         let (a, b) = (width(&mut f, "terminal-a"), width(&mut f, "terminal-b"));
         assert!((a - b).abs() <= px(1.), "égaux : {a:?} {b:?}");
+    }
+
+    /// Séparateur focalisé au clavier : ⌘⇧↩ (qui le retire de l'image), puis « Égaliser les
+    /// panneaux » depuis la palette (qui lui rend d'abord le focus), laissent le focus au panneau
+    /// actif `a`, jamais à un séparateur qui n'est plus peint.
+    #[gpui::test]
+    fn divider_focus_moves_to_pane(cx: &mut TestAppContext) {
+        const SIZED: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","sizes":[700,300],"children":[
+                {"terminal":"a","active":true},{"terminal":"b"}]}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_one(cx, SIZED, &["a", "b"]);
+        let area = f.area.clone();
+        let focus_divider = |f: &mut Fake| {
+            f.cx.update(|window, cx| {
+                window.activate_window();
+                let handle = area.read(cx).splits.focus.values().next().cloned();
+                window.focus(&handle.expect("séparateur"), cx);
+            });
+            f.frame();
+            assert!(focused_handle(f).is_some(), "séparateur focalisé");
+        };
+        let pane_focused = |f: &mut Fake| {
+            f.cx.update(|window, cx| {
+                area.read(cx).views["a"]
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window)
+            })
+        };
+        focus_divider(&mut f);
+        f.cx.simulate_keystrokes(zoom_keys());
+        f.wait("agrandi", |f| !sets(f).is_empty());
+        assert!(pane_focused(&mut f), "zoom : focus au panneau");
+        f.cx.simulate_keystrokes(zoom_keys());
+        f.wait("revenu", |f| sets(f).len() == 2);
+        f.frame();
+        focus_divider(&mut f);
+        f.cx.simulate_keystrokes(&crate::keymap::app_key("k"));
+        f.frame();
+        f.cx.simulate_input("Égaliser les panneaux");
+        f.frame();
+        f.cx.simulate_keystrokes("enter");
+        f.wait("égalisé", |f| sets(f).len() == 3);
+        f.frame();
+        assert!(pane_focused(&mut f), "égaliser : focus au panneau");
+        assert_eq!(focused_handle(&mut f), None);
     }
 
     /// `[{v: a, b}, c]`, `c` actif fermé : `a` prend la main (voisin du bord libéré, Orca), pas `b`

@@ -18,6 +18,7 @@ mod space_doc;
 mod tab_area;
 mod tab_bar;
 mod tab_drag;
+mod tab_switcher;
 mod tab_title;
 mod terminal;
 #[cfg(test)]

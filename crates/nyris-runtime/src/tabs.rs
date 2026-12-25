@@ -313,8 +313,8 @@ fn keep(object: &mut Map<String, Value>, extra: &Map<String, Value>) {
 /// avec 0, un onglet vidé disparaît (les vues restent toujours : un onglet de vues n'est jamais
 /// vidé) ; (2) un terminal vivant absent de tous les onglets devient un onglet en fin de barre, avec
 /// ses titre et couleur de création, dans l'ordre de la liste ; (3) une feuille active par onglet,
-/// `zoomed` d'une feuille absente effacé, `active` retombé sur le plus récent de `mru` (sinon le
-/// premier), `mru` purgé. `None` sans onglet. Rend aussi les terminaux sortis avec 0 retirés, comme
+/// `zoomed` d'une feuille absente (ou d'un onglet d'une feuille) effacé, `active` retombé sur le
+/// plus récent de `mru` (sinon le premier), `mru` purgé. `None` sans onglet. Rend aussi les terminaux sortis avec 0 retirés, comme
 /// `reconcile`.
 pub fn reconcile_doc(
     doc: Option<Doc>,
@@ -349,10 +349,11 @@ pub fn reconcile_doc(
     }
     for tab in &mut doc.tabs {
         tab.tree.ensure_active();
+        let leaves = tab.tree.leaf_ids();
         if tab
             .zoomed
             .as_deref()
-            .is_some_and(|z| !tab.tree.leaf_ids().contains(&z))
+            .is_some_and(|z| leaves.len() < 2 || !leaves.contains(&z))
         {
             tab.zoomed = None;
         }
@@ -396,7 +397,9 @@ impl Doc {
         let id = self.tab_of(leaf)?.to_owned();
         let tab = self.tab_mut(&id)?;
         let node = tab.tree.find_leaf(leaf)?.clone();
-        if tab.zoomed.as_deref() == Some(leaf) {
+        // Le zoom tombe avec sa feuille, et sous deux feuilles : un arbre qui repousse ne cache
+        // jamais le panneau neuf (invariant de `toggle_zoom`).
+        if tab.zoomed.as_deref() == Some(leaf) || tab.tree.leaf_ids().len() <= 2 {
             tab.zoomed = None;
         }
         if tab.tree.remove(leaf) == Some(None) {
@@ -1104,8 +1107,30 @@ mod tests {
         );
         let (after, _) = reconcile_doc(Some(before.clone()), &[info("a"), info("b")]);
         assert_eq!(after.unwrap().tabs[0].zoomed.as_deref(), Some("a"));
-        let (after, _) = reconcile_doc(Some(before), &[info("b")]);
+        let (after, _) = reconcile_doc(Some(before.clone()), &[info("b")]);
         assert_eq!(after.unwrap().tabs[0].zoomed, None);
+        // `b` sorti : `a`, seul, n'est plus agrandi ; un arbre qui repousse ne le cache pas.
+        let (after, _) = reconcile_doc(Some(before), &[info("a")]);
+        assert_eq!(after.unwrap().tabs[0].zoomed, None);
+    }
+
+    /// A{a|b|c} agrandi sur `a` : `c` retiré, le zoom reste (deux feuilles) ; `b` retiré, il tombe
+    /// (une feuille) ; `move_leaf` qui vide la source aussi.
+    #[test]
+    fn take_leaf_drops_zoom_below_two() {
+        let mut d = doc(json!({ "tabs": [
+            { "id": "A", "zoomed": "a", "tree": { "split": "h", "children": [
+                { "terminal": "a", "active": true }, { "terminal": "b" }, { "terminal": "c" }] } },
+            { "id": "B", "zoomed": "d", "tree": { "split": "h", "children": [
+                { "terminal": "d", "active": true }, { "terminal": "e" }] } },
+        ], "active": "A" }));
+        d.take_leaf("c");
+        assert_eq!(d.tab("A").unwrap().zoomed.as_deref(), Some("a"));
+        d.take_leaf("b");
+        assert_eq!(d.tab("A").unwrap().zoomed, None);
+        assert!(d.move_leaf("e", "A", "a", Side::Right));
+        assert_eq!(d.tab("B").unwrap().zoomed, None);
+        sound(&d);
     }
 
     /// A{a}, B{h: b, c} (`c` actif), B actif.

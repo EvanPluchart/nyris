@@ -9,7 +9,7 @@ use crate::commands::{
     GoToWorkspace2, GoToWorkspace3, GoToWorkspace4, GoToWorkspace5, GoToWorkspace6, GoToWorkspace7,
     GoToWorkspace8, GoToWorkspace9, MoveTabLeft, MoveTabRight, NewTerminal, NewWorkspace, NextTab,
     NextWorkspace, OpenKeybindings, OpenPalette, OpenSettings, PrevTab, PrevWorkspace, Quit,
-    RenameTab, RenameWorkspace, SplitDown, SplitRight, TerminalCopy, TerminalFind,
+    RecentTab, RenameTab, RenameWorkspace, SplitDown, SplitRight, TerminalCopy, TerminalFind,
     TerminalFindNext, TerminalFindPrevious, TerminalPaste, TerminalSelectAll, TerminalSelectMode,
     ToggleAllProjects, ToggleFloatingTerminal, ToggleSidebar, ToggleZoomPane,
 };
@@ -18,6 +18,9 @@ use crate::sidebar::nav::{
     SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrev, ToggleCollapse,
 };
 use crate::tab_bar::OpenMenu as OpenTabMenu;
+use crate::tab_switcher::{
+    RecentTabBack, SwitcherCancel, SwitcherConfirm, SwitcherNext, SwitcherPrev,
+};
 
 /// Système d'exploitation, au sens des raccourcis (pas de `gpui::OperatingSystem` : les défauts
 /// se calculent sans `App`).
@@ -213,6 +216,18 @@ pub fn default_bindings(os: Os) -> Vec<Binding> {
     // sous macOS, la palette et les menus montrent ceux-là (le dernier lié l'emporte).
     bindings.push(("ctrl-pagedown", Box::new(NextTab), None));
     bindings.push(("ctrl-pageup", Box::new(PrevTab), None));
+    // Ctrl-Tab : onglets récents, Ctrl sur les trois OS (aucun terminal n'en attend autre chose
+    // qu'une tabulation). La surcouche ouverte, focalisée, prend les siennes.
+    bindings.push(("ctrl-tab", Box::new(RecentTab), None));
+    bindings.push(("ctrl-shift-tab", Box::new(RecentTabBack), None));
+    bindings.push(("ctrl-tab", Box::new(SwitcherNext), Some("TabSwitcher")));
+    bindings.push((
+        "ctrl-shift-tab",
+        Box::new(SwitcherPrev),
+        Some("TabSwitcher"),
+    ));
+    bindings.push(("enter", Box::new(SwitcherConfirm), Some("TabSwitcher")));
+    bindings.push(("escape", Box::new(SwitcherCancel), Some("TabSwitcher")));
     if mac {
         // La touche Suppr d'un clavier Mac ; fn-⌫ est `delete`.
         bindings.push(("backspace", Box::new(DeleteSelected), Some("Sidebar")));
@@ -414,6 +429,43 @@ mod tests {
             "ctrl-pageup",
             "nyris::PrevTab",
             None,
+        ),
+        // Ctrl-Tab (J4b) : onglets récents, Ctrl sur les trois OS ; la surcouche ouverte a les siennes.
+        ("ctrl-tab", "ctrl-tab", "ctrl-tab", "nyris::RecentTab", None),
+        (
+            "ctrl-shift-tab",
+            "ctrl-shift-tab",
+            "ctrl-shift-tab",
+            "tab_switcher::RecentTabBack",
+            None,
+        ),
+        (
+            "ctrl-tab",
+            "ctrl-tab",
+            "ctrl-tab",
+            "tab_switcher::SwitcherNext",
+            Some("TabSwitcher"),
+        ),
+        (
+            "ctrl-shift-tab",
+            "ctrl-shift-tab",
+            "ctrl-shift-tab",
+            "tab_switcher::SwitcherPrev",
+            Some("TabSwitcher"),
+        ),
+        (
+            "enter",
+            "enter",
+            "enter",
+            "tab_switcher::SwitcherConfirm",
+            Some("TabSwitcher"),
+        ),
+        (
+            "escape",
+            "escape",
+            "escape",
+            "tab_switcher::SwitcherCancel",
+            Some("TabSwitcher"),
         ),
         ("ctrl-1", "alt-1", "alt-1", "nyris::GoToTab1", None),
         ("ctrl-2", "alt-2", "alt-2", "nyris::GoToTab2", None),

@@ -34,6 +34,7 @@ actions!(
         EqualizePanes,
         NextTab,
         PrevTab,
+        RecentTab,
         GoToTab1,
         GoToTab2,
         GoToTab3,
@@ -303,6 +304,12 @@ pub fn commands() -> Vec<CommandInfo> {
             "Onglet précédent",
             "Onglets",
             &["aller", "précédent", "previous"],
+        ),
+        command(
+            RecentTab,
+            "Onglet récent",
+            "Onglets",
+            &["ctrl-tab", "dernier", "basculer", "récents"],
         ),
         command(
             GoToTab1,
@@ -864,9 +871,9 @@ mod tests {
         assert_eq!(terminal, 23);
         // Nouvel onglet, fermer (3), renommer, effacer le titre, épingler, couleur, déplacer (2),
         // suivant, précédent, aller à 1 à 9 ; onglet vers un split, panneau vers un onglet, zoom du
-        // panneau, égaliser (J4b).
+        // panneau, égaliser, onglet récent (J4b).
         let onglets = list.iter().filter(|c| c.category == "Onglets").count();
-        assert_eq!(onglets, 25);
+        assert_eq!(onglets, 26);
         // Ajouter un projet, créer un dépôt, importer depuis Orca (3), les neuf des menus de la
         // barre (9), la navigation : suivant, précédent, aller à 1 à 9, tout replier (12), et
         // « Nouvel espace », « Supprimer l'espace », « Relancer le setup »,

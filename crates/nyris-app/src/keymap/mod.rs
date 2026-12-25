@@ -57,14 +57,17 @@ pub struct KeymapPath(pub PathBuf);
 
 impl Global for KeymapPath {}
 
-/// Texte d'une frappe pour l'œil : l'affichage de gpui (`display`), touches de fonction en
-/// majuscules (« ⇧F6 », pas « ⇧f6 »). `key` : la touche seule, comme gpui la nomme.
-pub fn key_label(display: impl std::fmt::Display, key: &str) -> String {
+/// Texte d'une frappe pour l'œil : l'affichage de gpui (`display`, pour `os`), touches de fonction
+/// en majuscules (« ⇧F6 », pas « ⇧f6 »), Entrée en ↩ sous macOS. `key` : la touche seule, comme gpui
+/// la nomme.
+pub fn key_label(display: impl std::fmt::Display, key: &str, os: gpui::OperatingSystem) -> String {
     let text = display.to_string();
     let function =
         key.len() > 1 && key.starts_with('f') && key[1..].bytes().all(|b| b.is_ascii_digit());
     match text.strip_suffix(key) {
         Some(head) if function => format!("{head}{}", key.to_uppercase()),
+        // gpui n'a pas de glyphe pour Entrée : celui des menus de macOS.
+        Some(head) if key == "enter" && os == gpui::OperatingSystem::Mac => format!("{head}↩"),
         _ => text,
     }
 }
@@ -83,14 +86,7 @@ pub fn shortcut_text(
     let keys: Vec<String> = binding
         .keystrokes()
         .iter()
-        .map(|k| {
-            let label = key_label(k.display(os), k.key());
-            // gpui n'a pas de glyphe pour Entrée : celui des menus de macOS.
-            match label.strip_suffix("enter") {
-                Some(head) if os == gpui::OperatingSystem::Mac => format!("{head}↩"),
-                _ => label,
-            }
-        })
+        .map(|k| key_label(k.display(os), k.key(), os))
         .collect();
     Some(keys.join(" "))
 }
@@ -255,10 +251,28 @@ mod tests {
 
     #[test]
     fn function_keys_display_uppercase() {
-        assert_eq!(key_label("⇧f6", "f6"), "⇧F6");
-        assert_eq!(key_label("f12", "f12"), "F12");
-        assert_eq!(key_label("⌘K", "k"), "⌘K");
-        assert_eq!(key_label("⌘f", "f"), "⌘f");
+        let mac = gpui::OperatingSystem::Mac;
+        assert_eq!(key_label("⇧f6", "f6", mac), "⇧F6");
+        assert_eq!(key_label("f12", "f12", mac), "F12");
+        assert_eq!(key_label("⌘K", "k", mac), "⌘K");
+        assert_eq!(key_label("⌘f", "f", mac), "⌘f");
+    }
+
+    /// Entrée : le glyphe des menus de macOS (éditeur de raccourcis compris, qui passe par
+    /// `key_label`) ; ailleurs, le nom de gpui.
+    #[test]
+    fn enter_shows_return_glyph_on_mac() {
+        let stroke = Keystroke::parse("cmd-shift-enter").unwrap();
+        let mac = gpui::OperatingSystem::Mac;
+        assert_eq!(key_label(stroke.display(mac), &stroke.key, mac), "⌘⇧↩");
+        let stroke = Keystroke::parse("enter").unwrap();
+        assert_eq!(key_label(stroke.display(mac), &stroke.key, mac), "↩");
+        let linux = gpui::OperatingSystem::Linux;
+        let stroke = Keystroke::parse("ctrl-shift-enter").unwrap();
+        assert_eq!(
+            key_label(stroke.display(linux), &stroke.key, linux),
+            "ctrl-shift-enter"
+        );
     }
 
     /// Sous macOS seulement, sans Maj écrite : chiffre avec ⌘ ou Ctrl, crochets et accolades avec ⌘

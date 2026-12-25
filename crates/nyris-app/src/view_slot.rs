@@ -149,8 +149,11 @@ pub(crate) mod daemon_tests {
     type Noted = Arc<Mutex<Vec<String>>>;
 
     pub(crate) struct Fake<'a> {
+        pub(crate) shell: Entity<Shell>,
         pub(crate) area: Entity<TabArea>,
         noted: Noted,
+        /// Octets reçus par les terminaux (`TerminalInput`), à part : `noted` reste aux dispositions.
+        inputs: Noted,
         pub(crate) cx: &'a mut VisualTestContext,
         _dir: tempfile::TempDir,
     }
@@ -190,6 +193,8 @@ pub(crate) mod daemon_tests {
         let paths = Paths::from_home(dir.path().join("home")).unwrap();
         let noted = Noted::default();
         let log = noted.clone();
+        let inputs = Noted::default();
+        let typed = inputs.clone();
         let conn =
             cx.update(|cx| Tokio::handle(cx))
                 .block_on(crate::test_support::fake_daemon_answering(
@@ -231,6 +236,11 @@ pub(crate) mod daemon_tests {
                                 log.lock().unwrap().push(format!("kill {}", k.terminal_id));
                                 response::Result::Ok(v1::Empty {})
                             }
+                            Some(Method::TerminalInput(i)) => {
+                                let bytes = String::from_utf8_lossy(&i.data).into_owned();
+                                typed.lock().unwrap().push(bytes);
+                                response::Result::Ok(v1::Empty {})
+                            }
                             Some(Method::TerminalCreate(_)) => {
                                 log.lock().unwrap().push("create".into());
                                 response::Result::Ok(v1::Empty {})
@@ -248,8 +258,10 @@ pub(crate) mod daemon_tests {
         });
         load.detach();
         Fake {
+            shell,
             area,
             noted,
+            inputs,
             cx,
             _dir: dir,
         }
@@ -279,6 +291,11 @@ pub(crate) mod daemon_tests {
 
         pub(crate) fn noted(&self) -> Vec<String> {
             self.noted.lock().unwrap().clone()
+        }
+
+        /// Octets reçus par les terminaux, une entrée par envoi.
+        pub(crate) fn inputs(&self) -> Vec<String> {
+            self.inputs.lock().unwrap().clone()
         }
 
         pub(crate) fn doc(&mut self) -> Doc {
