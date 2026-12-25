@@ -243,6 +243,9 @@ mod tests {
         assert!(fires("cmd-$", "cmd-]", &fr));
         // Entrée n'est pas un caractère : Maj reste, la touche ne dépend pas de la disposition.
         assert!(fires("cmd-shift-enter", "cmd-shift-enter", &fr));
+        // Tab non plus (Ctrl-Tab, Ctrl-Maj-Tab : onglets récents).
+        assert!(fires("ctrl-tab", "ctrl-tab", &fr));
+        assert!(fires("ctrl-shift-tab", "ctrl-shift-tab", &fr));
         assert!(!fires("cmd-*", "cmd-shift-]", &fr));
         let us = gpui::DummyKeyboardMapper;
         assert!(!fires("cmd-}", "cmd-shift-]", &us));

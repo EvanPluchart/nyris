@@ -105,8 +105,9 @@ pub(crate) struct TabSwitcher {
     /// Zone dont les onglets sont listés.
     area: Entity<TabArea>,
     scroll: ScrollHandle,
-    /// Focus sorti de la surcouche : annulée. Jeté avec elle.
-    _out: Subscription,
+    /// Focus sorti de la surcouche, ou fenêtre désactivée (⌘Tab, Ctrl tenu : son relâchement
+    /// n'arrivera pas) : annulée. Jetés avec elle.
+    _out: [Subscription; 2],
 }
 
 /// Ctrl-Tab (`forward`) ou Ctrl-Maj-Tab, depuis la coquille. Sans barre (flottant, arbre nu), la
@@ -155,6 +156,11 @@ pub(crate) fn recent_tab(
     let out = cx.on_focus_out(&focus, window, |shell, _, window, cx| {
         close(shell, false, window, cx)
     });
+    let away = cx.observe_window_activation(window, |shell, window, cx| {
+        if !window.is_window_active() {
+            close(shell, false, window, cx);
+        }
+    });
     let scroll = ScrollHandle::new();
     scroll.scroll_to_item(selected);
     shell.switcher = Some(TabSwitcher {
@@ -164,7 +170,7 @@ pub(crate) fn recent_tab(
         restore,
         area,
         scroll,
-        _out: out,
+        _out: [out, away],
     });
     window.focus(&focus, cx);
     cx.notify();
@@ -196,7 +202,8 @@ fn close(shell: &mut Shell, commit: bool, window: &mut Window, cx: &mut Context<
         if s.focus.is_focused(window) {
             window.focus(&shell.focus_handle, cx);
         }
-    } else {
+    } else if s.focus.is_focused(window) {
+        // Focus parti ailleurs (clic) : il y reste.
         window.focus(s.restore.as_ref().unwrap_or(&shell.focus_handle), cx);
     }
 }
@@ -213,9 +220,29 @@ fn panes_text(n: usize) -> String {
 /// La surcouche, par-dessus la zone principale et le flottant ; `None` fermée.
 pub(crate) fn overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<impl IntoElement> {
     let s = shell.switcher.as_ref()?;
-    let space = s.area.read(cx).doc.read(cx);
-    let titles = space.tab_titles();
-    let doc = space.doc.as_ref();
+    // Titre, panneaux, non lu de chaque ligne (un onglet fermé entre-temps : vide).
+    let (info, selected): (Vec<(String, usize, bool)>, String) = {
+        let space = s.area.read(cx).doc.read(cx);
+        let titles = space.tab_titles();
+        let doc = space.doc.as_ref();
+        let info: Vec<_> = s
+            .tabs
+            .iter()
+            .map(|id| {
+                let at = doc.and_then(|d| d.tabs.iter().position(|t| t.id == *id));
+                let tab = at.and_then(|at| doc?.tabs.get(at));
+                let title = at.and_then(|at| titles.get(at)).cloned();
+                (
+                    title.unwrap_or_default(),
+                    tab.map_or(0, |t| t.tree.leaf_ids().len()),
+                    tab.is_some_and(|t| t.unread),
+                )
+            })
+            .collect();
+        // Le libellé de la liste suit la sélection : le lecteur d'écran l'annonce à chaque Tab.
+        let selected = info[s.selected].0.clone();
+        (info, selected)
+    };
     let theme = cx.theme();
     let (active_bg, active_border, muted, dot) = (
         theme.list_active,
@@ -223,19 +250,10 @@ pub(crate) fn overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<impl Int
         theme.muted_foreground,
         theme.primary,
     );
-    let rows: Vec<_> = s
-        .tabs
-        .iter()
+    let rows: Vec<_> = info
+        .into_iter()
         .enumerate()
-        .map(|(ix, id)| {
-            let at = doc.and_then(|d| d.tabs.iter().position(|t| t.id == *id));
-            let tab = at.and_then(|at| doc?.tabs.get(at));
-            let title = at
-                .and_then(|at| titles.get(at))
-                .cloned()
-                .unwrap_or_default();
-            let panes = tab.map_or(0, |t| t.tree.leaf_ids().len());
-            let unread = tab.is_some_and(|t| t.unread);
+        .map(|(ix, (title, panes, unread))| {
             let selected = ix == s.selected;
             let mut label = title.clone();
             if unread {
@@ -244,6 +262,13 @@ pub(crate) fn overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<impl Int
             label.push_str(&format!(", {}", panes_text(panes)));
             h_flex()
                 .id(ix)
+                // Clic sur une ligne : comme Ctrl relâché sur elle.
+                .on_click(cx.listener(move |shell, _, window, cx| {
+                    if let Some(s) = &mut shell.switcher {
+                        s.selected = ix;
+                    }
+                    close(shell, true, window, cx);
+                }))
                 .role(Role::ListBoxOption)
                 .aria_label(label)
                 .aria_selected(selected)
@@ -278,12 +303,6 @@ pub(crate) fn overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<impl Int
                 )
         })
         .collect();
-    // Le libellé de la liste suit la sélection : le lecteur d'écran l'annonce à chaque Tab.
-    let selected = doc
-        .and_then(|d| d.tabs.iter().position(|t| t.id == s.tabs[s.selected]))
-        .and_then(|at| titles.get(at))
-        .cloned()
-        .unwrap_or_default();
     let list = v_flex()
         .id("tab-switcher")
         .debug_selector(|| "tab-switcher".into())
@@ -309,7 +328,8 @@ pub(crate) fn overlay(shell: &Shell, cx: &mut Context<Shell>) -> Option<impl Int
             }
         }))
         // Ctrl tenu, Échap et Entrée arrivent en Ctrl-Échap et Ctrl-Entrée, que `escape` et `enter`
-        // ne lient pas.
+        // ne lient pas (ces liaisons de la spec ne servent guère : Ctrl relâché, la surcouche est
+        // déjà fermée).
         .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
             let commit = match e.keystroke.key.as_str() {
                 "escape" => false,

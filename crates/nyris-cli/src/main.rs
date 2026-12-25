@@ -835,6 +835,8 @@ fn next_doc(
         (Some(split), Some(current)) if doc.tab_of(id).is_none() => {
             if let Some(tab) = doc.tab_mut(&current) {
                 tab.tree = split_pane(Some(tab.tree.clone()), id, Some(split));
+                // Le panneau neuf, actif, n'est jamais caché derrière un zoom.
+                tab.zoomed = None;
             }
             doc.activate(&current);
         }
@@ -1070,6 +1072,17 @@ mod tests {
         // Pas de document ni d'onglet actif : un premier onglet.
         let doc = doc_of(&next_doc("", "a", Some(Split::Down), None, true).unwrap());
         assert_eq!(tab_ids(&doc), ["t-a"]);
+        // Onglet agrandi : le zoom tombe, `c` se voit.
+        let mut zoomed = doc_of(&next_doc(&stored, "d", Some(Split::Right), None, true).unwrap());
+        zoomed.tab_mut("B").unwrap().zoomed = Some("b".into());
+        let out = next_doc(
+            &tabs::to_json_doc(&zoomed),
+            "c",
+            Some(Split::Right),
+            None,
+            true,
+        );
+        assert_eq!(doc_of(&out.unwrap()).tab("B").unwrap().zoomed, None);
     }
 
     /// Un essai relancé après `conflict`, l'app ayant adopté `c` entre-temps : pas de second panneau.

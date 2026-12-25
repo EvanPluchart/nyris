@@ -4563,11 +4563,48 @@ mod switcher_tests {
         f.cx.simulate_keystrokes("ctrl-enter");
         assert!(!shown(&mut f));
         assert_eq!(f.doc().active.as_deref(), Some("C"));
-        assert!(
-            f.inputs().is_empty(),
-            "rien au programme : {:?}",
-            f.inputs()
+        // Témoin : seul `x` arrive au programme, ni Échap ni Entrée.
+        f.cx.simulate_modifiers_change(Modifiers::none());
+        f.cx.simulate_keystrokes("x");
+        f.wait("x tapé", |f| !f.inputs().is_empty());
+        assert_eq!(f.inputs(), ["x"]);
+    }
+
+    /// Ctrl tenu, ⌘Tab vers une autre app : la fenêtre désactivée annule la surcouche (le
+    /// relâchement de Ctrl n'arrivera pas) ; de retour, la frappe suivante va au programme.
+    #[gpui::test]
+    fn deactivation_cancels(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        assert!(shown(&mut f));
+        f.cx.deactivate_window();
+        assert!(!shown(&mut f), "annulée");
+        assert_eq!(f.doc().active.as_deref(), Some("A"));
+        f.cx.update(|window, _| window.activate_window());
+        f.cx.simulate_modifiers_change(Modifiers::none());
+        f.frame();
+        assert_eq!(
+            f.doc().active.as_deref(),
+            Some("A"),
+            "rien de validé au retour"
         );
+        f.cx.simulate_keystrokes("x");
+        f.wait("x tapé", |f| !f.inputs().is_empty());
+        assert_eq!(f.inputs(), ["x"]);
+    }
+
+    /// Clic sur une ligne : son onglet actif, comme Ctrl relâché sur elle.
+    #[gpui::test]
+    fn row_click_activates(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        assert!(shown(&mut f));
+        let row = f.cx.debug_bounds("tab-switcher-row-3").unwrap();
+        f.cx.simulate_click(row.center(), Modifiers::control());
+        assert!(!shown(&mut f));
+        assert_eq!(f.doc().active.as_deref(), Some("C"));
     }
 
     /// Surcouche ouverte, le focus va ailleurs (la racine) : annulée, rien d'activé ni d'écrit.
@@ -4583,6 +4620,9 @@ mod switcher_tests {
             window.focus(&root, cx);
         });
         assert!(!shown(&mut f), "annulée");
+        let root_focused =
+            f.cx.update(|window, cx| shell.read(cx).focus_handle.is_focused(window));
+        assert!(root_focused, "le focus reste où il est allé");
         f.cx.simulate_modifiers_change(Modifiers::none());
         f.frame();
         assert_eq!(f.doc().active.as_deref(), Some("A"));
