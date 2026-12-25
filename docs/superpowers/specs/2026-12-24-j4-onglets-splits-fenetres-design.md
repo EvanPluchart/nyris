@@ -806,6 +806,15 @@ Chaque décision porte son coût si elle est fausse.
   **≤ 28 Mio** pour un terminal de 5 000 lignes × 200 colonnes. Mesuré (`bench_daemon_memory_per_terminal`, coût
   marginal d'un second terminal) : + 26,2 Mio, soit 27,3 o par cellule ; la cellule d'alacritty fait 24 o
   (1,01 million de cellules ≈ 23,1 Mio). Un historique compact est inscrit à J14h Task 8.
+- **§5.10 « Fermer l'onglet » et « Panneau suivant / précédent », §6 « Clavier » (J4b T8, T9)** : ⌘W
+  (`ClosePane`), ⌘] ⌘[ et ⌘⌥↓ ⌘⌥↑ (`FocusNextPane`, `FocusPrevPane`) marchent aussi dans la place focalisée
+  d'une vue non terminal (contexte `ViewSlot`), pas dans `Terminal` seulement. Sous Linux et Windows : Ctrl-Maj-W
+  (`ctrl-shift-w`) ferme, Ctrl-Alt-↓ / Ctrl-Alt-↑ (`ctrl-alt-down` / `ctrl-alt-up`) changent de panneau, comme
+  dans un terminal ; ⌘] ⌘[ n'y ont pas d'équivalent (macOS seulement, §5.10). La touche de fermeture ferme la vue
+  sans confirmation, même dans un onglet épinglé : c'est l'épingle qui ne demande rien, comme pour le dernier
+  panneau d'un terminal ; un terminal occupé, lui, demande toujours (`close_guard`), une vue n'a rien à
+  demander. La place ne contient aucun `Input`, la raison du contexte `Terminal` (Outdent / Indent du kit sur
+  ⌘[ ⌘]) ne s'y applique pas.
 - **§5.10, table des raccourcis (C22, J4d T4)** : deux lignes s'ajoutent, sous macOS seulement : « Réduire la
   fenêtre » `cmd-m` et « Plein écran » `ctrl-cmd-f` (conventions du menu « Fenêtre » de macOS). Rien sous Linux et
   Windows : Ctrl-M est Entrée dans un terminal, F11 reste aux programmes. `defaults_cover_spec_table` les vérifie.

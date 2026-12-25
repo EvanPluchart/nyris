@@ -91,7 +91,7 @@
         "switch.background": "#2c3036",
         "switch.thumb.background": "#f0f1f3",
         "drag.border": "#e0a458",
-        "drop_target.background": "#e0a45826"
+        "drop_target.background": "#f0f1f31a"
       }
     },
     {
@@ -184,7 +184,7 @@
         "switch.background": "#cbc6bb",
         "switch.thumb.background": "#fffdf8",
         "drag.border": "#8e5917",
-        "drop_target.background": "#8e59171f"
+        "drop_target.background": "#1213161a"
       }
     }
   ]

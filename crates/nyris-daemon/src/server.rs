@@ -49,6 +49,7 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_LAYOUT_WORKSPACE,
     nyris_protocol::CAP_WORKTREE,
     nyris_protocol::CAP_LAYOUT_TABS,
+    nyris_protocol::CAP_SETUP_TRUST_ONLY,
 ];
 
 #[derive(Debug, thiserror::Error)]

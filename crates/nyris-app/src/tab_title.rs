@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::terminal::model::sanitize_title;
+use crate::view_slot::kind_label;
 
 /// Les sources du titre d'un onglet.
 pub(crate) struct TitleInput<'a> {
@@ -14,6 +15,8 @@ pub(crate) struct TitleInput<'a> {
     pub(crate) title: Option<&'a str>,
     /// Fourni à la création (`nyris term new --title`, onglet par défaut).
     pub(crate) label: Option<&'a str>,
+    /// Sorte de la feuille active, si c'est une vue (`editor`, `chat`…).
+    pub(crate) view: Option<&'a str>,
     /// Titre (OSC) du panneau actif.
     pub(crate) osc: Option<&'a str>,
     /// Dossier courant du panneau actif.
@@ -28,20 +31,27 @@ pub(crate) fn folder(cwd: &str) -> Option<String> {
     Some(sanitize_title(&name)).filter(|n| !n.is_empty())
 }
 
-/// Titre montré de chaque onglet, dans l'ordre de la barre : `title`, sinon `label`, sinon le titre
-/// OSC du panneau actif, sinon le nom de son dossier (deux « api » : « api », « api · 2 »), sinon
-/// « Terminal N » (N : sa place dans la barre, à partir de 1).
+/// Titre montré de chaque onglet, dans l'ordre de la barre : `title`, sinon `label`, sinon le nom de
+/// la sorte de sa vue active (« Éditeur »), sinon le titre OSC du panneau actif, sinon le nom de son
+/// dossier (deux « api » : « api », « api · 2 »), sinon « Terminal N » (N : sa place dans la barre, à
+/// partir de 1).
 pub(crate) fn titles(tabs: &[TitleInput]) -> Vec<String> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     tabs.iter()
         .enumerate()
         .map(|(ix, t)| {
-            if let Some(named) = [t.title, t.label, t.osc]
-                .into_iter()
-                .flatten()
-                .find(|s| !s.trim().is_empty())
+            let named = |sources: [Option<&str>; 2]| {
+                sources
+                    .into_iter()
+                    .flatten()
+                    .find(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            };
+            if let Some(named) = named([t.title, t.label])
+                .or_else(|| t.view.map(kind_label))
+                .or_else(|| named([t.osc, None]))
             {
-                return named.to_owned();
+                return named;
             }
             match t.cwd.and_then(folder) {
                 Some(name) => {
@@ -72,6 +82,7 @@ mod tests {
         TitleInput {
             title,
             label,
+            view: None,
             osc,
             cwd,
         }

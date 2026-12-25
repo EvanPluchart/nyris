@@ -21,10 +21,13 @@ mod space_doc;
 mod status_bar;
 mod tab_area;
 mod tab_bar;
+mod tab_drag;
+mod tab_switcher;
 mod tab_title;
 mod terminal;
 #[cfg(test)]
 mod test_support;
+mod view_slot;
 
 use std::process::ExitCode;
 

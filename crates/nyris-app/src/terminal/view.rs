@@ -83,6 +83,13 @@ pub struct TerminalView {
     pub pane_title: Option<String>,
     /// L'arbre a au moins deux panneaux : l'en-tête se montre.
     pub multi_pane: bool,
+    /// Sa zone a une barre d'onglets : le panneau peut en sortir en onglet (pas le flottant).
+    pub tabbed: bool,
+    /// Panneau agrandi (zoom de son onglet) : son menu propose « Revenir ».
+    pub zoomed: bool,
+    /// Appui partagé de sa zone (`DragState::pressed`) : l'en-tête y écrit l'origine de son
+    /// glisser ; `None` hors d'une zone, sans glisser.
+    pub(crate) drag_press: Option<crate::tab_drag::Pressed>,
     pub(super) rename: Option<Rename>,
     pub(super) bell: Bell,
     /// `None` : connexion perdue, l'écran reste affiché jusqu'à la réattache.
@@ -272,6 +279,9 @@ impl TerminalView {
             cwd: None,
             pane_title: None,
             multi_pane: false,
+            tabbed: false,
+            zoomed: false,
+            drag_press: None,
             rename: None,
             bell: Bell::default(),
             link: Some(link),

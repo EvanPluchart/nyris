@@ -20,19 +20,20 @@ use nyris_runtime::layout::{self, Axis};
 use crate::commands::{
     AddProject, ChooseTabColor, ClearPaneTitle, ClearTabTitle, CloneRepository, CloseOtherTabs,
     ClosePane, CloseTab, CloseTabsToRight, CopyTerminalContext, CopyWorkspaceBranch,
-    CopyWorkspacePath, CreateRepository, DeleteWorkspace, FocusNextPane, FocusNextRegion,
-    FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease, FontSizeReset,
-    ForgetWorkspace, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7,
-    GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
+    CopyWorkspacePath, CreateRepository, DeleteWorkspace, EqualizePanes, FocusNextPane,
+    FocusNextRegion, FocusPrevPane, FocusPrevRegion, FontSizeDecrease, FontSizeIncrease,
+    FontSizeReset, ForgetWorkspace, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6,
+    GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
-    HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig, MoveTabLeft, MoveTabRight,
-    NewTerminal, NewWorkspace, NextTab, NextWorkspace, OpenJumpPalette, OpenPalette,
-    OpenQuickCommands, OpenSettings, PrevTab, PrevWorkspace, ProjectSettings, RemoveProject,
-    RenamePane, RenameTab, RenameWorkspace, ResetLayout, RetryDaemon, RevealWorkspace, RunSetup,
-    SplitDown, SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext,
-    TerminalFindPrevious, TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode,
-    ToggleAllProjects, ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar,
-    ToggleWorkspaceUnread,
+    HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig, MovePaneToNewTab,
+    MoveTabLeft, MoveTabRight, MoveTabToSplit, NewTerminal, NewWorkspace, NextTab, NextTabSameKind,
+    NextWorkspace, OpenJumpPalette, OpenPalette, OpenQuickCommands, OpenSettings, PrevTab,
+    PrevTabSameKind, PrevWorkspace, ProjectSettings, RecentTab, RemoveProject, RenamePane,
+    RenameTab, RenameWorkspace, ResetLayout, RetryDaemon, RevealWorkspace, RunSetup, SplitDown,
+    SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
+    TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
+    ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
+    ToggleZoomPane,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::DaemonState;
@@ -56,6 +57,7 @@ use crate::sidebar::{
 use crate::space_doc::SpaceDoc;
 use crate::tab_area::{Emptied, SpaceGone, TabArea};
 use crate::tab_bar::OpenMenu as OpenTabMenu;
+use crate::tab_switcher::{self, RecentTabBack, TabSwitcher};
 use crate::terminal::view::offline_hint;
 
 /// Hauteur de la barre d'état à 100 % (le terminal flottant ne la couvre jamais) ; peinte au zoom
@@ -132,6 +134,8 @@ pub struct Shell {
     /// La minuterie de stationnement de l'app, posée à la prochaine échéance (`park_at`).
     park_timer: Task<()>,
     park_at: Option<Instant>,
+    /// Surcouche de Ctrl-Tab ouverte (`tab_switcher`).
+    pub(crate) switcher: Option<TabSwitcher>,
     /// Sonde périodique de la barre en cours (lecteur d'écran branché, `probe_while_a11y`).
     a11y_probing: bool,
     /// Menu de la barre d'état, s'il est ouvert.
@@ -281,6 +285,7 @@ impl Shell {
             park_timer: Task::ready(()),
             park_at: None,
             a11y_probing: false,
+            switcher: None,
             status_menu: None,
             _areas: HashMap::from([(main_name, observe_main)]),
             _watch: watch,
@@ -419,6 +424,10 @@ impl Shell {
             }
             return false;
         }
+        // Ctrl-Tab ouvert : il listait les onglets de l'espace quitté. Fermé avant le montage, qui
+        // voit alors le focus rendu à la zone et le passe au nouvel espace, même sans `focus`
+        // (espace supprimé, Ctrl tenu).
+        tab_switcher::close(self, false, window, cx);
         // Jamais sous le flottant montré : c'est lui qui prend le focus.
         let shown = self.floating.read(cx).visible;
         if !self.mount(id, focus && !shown, window, cx) {
@@ -1056,6 +1065,14 @@ impl Render for Shell {
             .on_action(cx.listener(|s, _: &FontSizeReset, w, cx| s.font_size(None, w, cx)))
             .on_action(cx.listener(|s, _: &ImportTerminalConfig, w, cx| s.import_config(w, cx)))
             .on_action(cx.listener(|s, _: &ToggleFloatingTerminal, w, cx| s.toggle_floating(w, cx)))
+            .on_action(
+                cx.listener(|s, _: &RecentTab, w, cx| tab_switcher::recent_tab(s, true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &RecentTabBack, w, cx| {
+                    tab_switcher::recent_tab(s, false, w, cx)
+                }),
+            )
             .on_action(cx.listener(|s, _: &AddProject, w, cx| add::add_project(s, w, cx)))
             .on_action(
                 cx.listener(|s, _: &CreateRepository, w, cx| add::create_repository(s, w, cx)),
@@ -1150,9 +1167,11 @@ impl Render for Shell {
             .when(status_visible, |root| {
                 root.child(crate::status_bar::render(self, window, cx))
             })
-            // Dernier enfant de la racine : peint par-dessus, et les actions qu'il ne prend pas
-            // remontent à la coquille.
+            // Peint par-dessus la zone principale (seule la surcouche de Ctrl-Tab vient après), et
+            // les actions qu'il ne prend pas remontent à la coquille.
             .when(floating, |root| root.child(self.floating.clone()))
+            // Par-dessus tout, flottant compris.
+            .children(tab_switcher::overlay(self, cx))
     }
 }
 
@@ -1221,8 +1240,12 @@ pub(crate) fn tab_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) ->
     let el = on_tab::<MoveTabLeft, _>(el, ws, |ws, t, w, cx| ws.move_tab(t, -1, w, cx));
     let el = on_tab::<MoveTabRight, _>(el, ws, |ws, t, w, cx| ws.move_tab(t, 1, w, cx));
     let el = on_tab::<OpenTabMenu, _>(el, ws, |ws, t, w, cx| ws.open_menu(t, false, w, cx));
+    let el = on_tab::<MoveTabToSplit, _>(el, ws, |ws, t, w, cx| ws.open_split_menu(t, w, cx));
+    let el = on::<MovePaneToNewTab, _>(el, ws, |ws, w, cx| ws.active_pane_to_tab(w, cx));
     let el = on::<NextTab, _>(el, ws, |ws, w, cx| ws.step_tab(true, w, cx));
     let el = on::<PrevTab, _>(el, ws, |ws, w, cx| ws.step_tab(false, w, cx));
+    let el = on::<NextTabSameKind, _>(el, ws, |ws, w, cx| ws.step_same_kind(true, w, cx));
+    let el = on::<PrevTabSameKind, _>(el, ws, |ws, w, cx| ws.step_same_kind(false, w, cx));
     let el = on::<GoToTab1, _>(el, ws, |ws, w, cx| ws.go_to_tab(1, w, cx));
     let el = on::<GoToTab2, _>(el, ws, |ws, w, cx| ws.go_to_tab(2, w, cx));
     let el = on::<GoToTab3, _>(el, ws, |ws, w, cx| ws.go_to_tab(3, w, cx));
@@ -1244,6 +1267,8 @@ pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -
     let el = on::<ClosePane, _>(el, ws, |ws, w, cx| ws.close_active(w, cx));
     let el = on::<FocusNextPane, _>(el, ws, |ws, w, cx| ws.focus_pane(true, w, cx));
     let el = on::<FocusPrevPane, _>(el, ws, |ws, w, cx| ws.focus_pane(false, w, cx));
+    let el = on::<ToggleZoomPane, _>(el, ws, |ws, w, cx| ws.toggle_zoom(w, cx));
+    let el = on::<EqualizePanes, _>(el, ws, |ws, w, cx| ws.equalize(w, cx));
     let el = on::<TerminalCopy, _>(el, ws, |ws, w, cx| ws.on_focused(w, cx, |v, cx| v.copy(cx)));
     let el = on::<TerminalPaste, _>(el, ws, |ws, w, cx| {
         ws.on_focused(w, cx, |v, cx| v.paste(cx))
@@ -1473,7 +1498,7 @@ pub(crate) mod tests {
         cx.update(|_, cx| {
             let os = cx.platform_info().os;
             let stroke = gpui::Keystroke::parse_with_os(keys, os).unwrap();
-            crate::keymap::key_label(stroke.display(os), &stroke.key)
+            crate::keymap::key_label(stroke.display(os), &stroke.key, os)
         })
     }
 
@@ -2693,11 +2718,13 @@ pub(crate) mod tests {
         assert!(inputs(&mut ends).is_empty(), "rien au shell");
     }
 
-    /// Touches d'onglet sans barre et leurs octets au programme : Ctrl-PgSuiv / PgPréc, puis
+    /// Touches d'onglet sans barre et leurs octets au programme : Ctrl-PgSuiv / PgPréc, Ctrl-Tab, puis
     /// l'onglet 2 (Ctrl-2 sous macOS, `^@` ; Alt-2 ailleurs, `digit-argument` de readline).
-    const TAB_KEYS: [(&str, &[u8]); 3] = [
+    const TAB_KEYS: [(&str, &[u8]); 4] = [
         ("ctrl-pagedown", b"\x1b[6;5~"),
         ("ctrl-pageup", b"\x1b[5;5~"),
+        // Ctrl-Tab (J4b) : sans barre, la tabulation du programme.
+        ("ctrl-tab", b"\t"),
         if cfg!(target_os = "macos") {
             ("ctrl-2", b"\x00")
         } else {
@@ -3473,6 +3500,56 @@ pub(crate) mod tests {
         assert!(cx.debug_bounds("status-resources").is_some());
     }
 
+    /// Onglet à deux panneaux dont `c` est agrandi : seul `c` est peint, « 1 affiché » ; une vue
+    /// agrandie : aucun terminal peint.
+    #[gpui::test]
+    fn resources_count_only_zoomed_pane(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::{J4, status_fake};
+        use crate::status_bar::{resources, resources_label};
+        let (conn, _daemon, _asked) = status_fake(cx, &J4, false);
+        let (shell, cx) = setup(cx, "[]");
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        with_tabs(
+            &main,
+            &TWO_TABS.replace(
+                r#"{"terminal":"c"}]}}"#,
+                r#"{"terminal":"c"}]},"zoomed":"c"}"#,
+            ),
+            cx,
+        );
+        status_link(&conn, 3, cx);
+        let found = shell.read_with(cx, resources).expect("connecté");
+        assert_eq!(resources_label(&found), "3 terminaux · 1 affiché");
+        // Une vue agrandie : aucun terminal peint.
+        with_tabs(
+            &main,
+            r#"{"v":2,"tabs":[{"id":"t-b","tree":{"split":"h","children":[
+                {"terminal":"b"},{"view":"editor","id":"v-1","active":true}]},"zoomed":"v-1"}
+            ],"active":"t-b"}"#,
+            cx,
+        );
+        let found = shell.read_with(cx, resources).expect("connecté");
+        assert_eq!(found.shown, 0, "vue agrandie");
+    }
+
+    /// La barre d'onglets suit le zoom de l'interface : 32 px à 100 %, 64 px à 200 %.
+    #[gpui::test]
+    fn tab_bar_height_scales(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        with_tabs(&main, TWO_TABS, cx);
+        let bar = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("tab-bar-region")
+                .expect("barre d'onglets peinte")
+                .size
+                .height
+        };
+        assert_eq!(bar(cx), px(32.));
+        cx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        frame(cx);
+        assert_eq!(bar(cx), px(64.));
+    }
+
     /// L'en-tête d'un panneau (deux panneaux côte à côte) suit le zoom : 22 px à 200 % → 44 px.
     #[gpui::test]
     fn pane_header_height_scales(cx: &mut TestAppContext) {
@@ -4159,6 +4236,77 @@ pub(crate) mod tests {
         // Les récents ne rendent jamais un espace oublié.
         let recent = shell.read_with(cx, |s, cx| s.recent_spaces(cx));
         assert_eq!(recent, ["lab", ""]);
+    }
+
+    /// Ctrl-Tab ouvert sur les onglets de `w2`, pas d'historique : annulé dès le pas, rien
+    /// d'activé dans `w2`, même Ctrl relâché ensuite.
+    #[gpui::test]
+    fn history_step_cancels_switcher(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        activate(&shell, "api", cx);
+        activate(&shell, "w2", cx);
+        let w2 = shell.read_with(cx, |s, _| s.workspace.clone());
+        with_tabs(&w2, TWO_TABS, cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            let root = shell.read(cx).focus_handle.clone();
+            window.focus(&root, cx);
+        });
+        frame(cx);
+        cx.simulate_modifiers_change(gpui::Modifiers::control());
+        cx.simulate_keystrokes("ctrl-tab");
+        frame(cx);
+        assert!(cx.debug_bounds("tab-switcher").is_some(), "surcouche");
+        cx.dispatch_action(HistoryBack);
+        assert!(
+            shell.read_with(cx, |s, _| s.switcher.is_none()),
+            "annulée par le pas"
+        );
+        cx.simulate_modifiers_change(gpui::Modifiers::none());
+        frame(cx);
+        assert_eq!(space(&shell, cx), "api");
+        assert!(cx.debug_bounds("tab-switcher").is_none());
+        let active = w2.read_with(cx, |a, cx| a.doc.read(cx).doc.as_ref()?.active.clone());
+        assert_eq!(active.as_deref(), Some("t-b"), "rien d'activé dans w2");
+    }
+
+    /// Ctrl-Tab ouvert sur les onglets de `w2`, Ctrl tenu, `w2` supprimé : la coquille revient sur
+    /// `main` sans déplacer le focus, et la surcouche se ferme quand même ; rien d'activé dans `w2`
+    /// au relâché.
+    #[gpui::test]
+    fn deleting_shown_space_cancels_switcher(cx: &mut TestAppContext) {
+        let (shell, cx) = setup(cx, "[]");
+        with_projects(&shell, cx);
+        activate(&shell, "w2", cx);
+        let w2 = shell.read_with(cx, |s, _| s.workspace.clone());
+        with_tabs(&w2, TWO_TABS, cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            let root = shell.read(cx).focus_handle.clone();
+            window.focus(&root, cx);
+        });
+        frame(cx);
+        cx.simulate_modifiers_change(gpui::Modifiers::control());
+        cx.simulate_keystrokes("ctrl-tab");
+        frame(cx);
+        assert!(cx.debug_bounds("tab-switcher").is_some(), "surcouche");
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| {
+            let mut snap = m.snapshot().unwrap().clone();
+            snap.workspaces.retain(|w| w.id != "w2");
+            m.set_snapshot(snap, cx);
+        });
+        frame(cx);
+        assert_eq!(space(&shell, cx), "");
+        assert!(
+            shell.read_with(cx, |s, _| s.switcher.is_none()),
+            "annulée avec l'espace"
+        );
+        cx.simulate_modifiers_change(gpui::Modifiers::none());
+        frame(cx);
+        let active = w2.read_with(cx, |a, cx| a.doc.read(cx).doc.as_ref()?.active.clone());
+        assert_eq!(active.as_deref(), Some("t-b"), "rien d'activé dans w2");
     }
 
     /// A → B → C, le projet de B masqué entre-temps : précédent depuis C va à A, et B sort des
@@ -5041,5 +5189,341 @@ mod daemon_tests {
         h.cx.simulate_keystrokes(&w);
         h.cx.run_until_parked();
         assert!(h.cx.windows().is_empty(), "fenêtre fermée");
+    }
+}
+
+/// Ctrl-Tab et la surcouche des onglets récents (J4b), sur un faux démon à onglets.
+#[cfg(test)]
+mod switcher_tests {
+    use gpui::{Modifiers, TestAppContext};
+    use nyris_runtime::tabs;
+
+    use crate::commands::RecentTab;
+    use crate::view_slot::daemon_tests::{Fake, fake};
+
+    /// A..D, A actif ; ordre de Ctrl-Tab (MRU) : A, B, D, C.
+    const DOC: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"terminal":"a","active":true}},
+        {"id":"B","tree":{"terminal":"b","active":true}},
+        {"id":"C","tree":{"terminal":"c","active":true}},
+        {"id":"D","tree":{"split":"h","children":[{"terminal":"d","active":true},{"terminal":"e"}]},
+            "unread":true}
+    ],"active":"A","mru":["C","D","B","A"]}"#;
+
+    /// Le document chargé, ses terminaux `terminals` vivants, le panneau `a` focalisé (fenêtre
+    /// active).
+    fn setup_with<'a>(
+        cx: &'a mut TestAppContext,
+        doc: &'static str,
+        terminals: &'static [&'static str],
+    ) -> Fake<'a> {
+        let mut f = fake(cx, doc, terminals);
+        f.wait("onglets montrés", |f| {
+            f.cx.debug_bounds("tab-0").is_some()
+                && f.area.read_with(f.cx, |a, _| a.views.contains_key("a"))
+        });
+        let area = f.area.clone();
+        f.cx.update(|window, cx| {
+            window.activate_window();
+            area.update(cx, |a, cx| a.focus_active(window, cx));
+        });
+        f.frame();
+        f
+    }
+
+    fn setup<'a>(cx: &'a mut TestAppContext, doc: &'static str) -> Fake<'a> {
+        setup_with(cx, doc, &["a", "b", "c", "d", "e"])
+    }
+
+    fn sets(f: &Fake) -> Vec<String> {
+        f.noted()
+            .into_iter()
+            .filter_map(|n| n.strip_prefix("set ").map(str::to_owned))
+            .collect()
+    }
+
+    fn shown(f: &mut Fake) -> bool {
+        f.frame();
+        f.cx.debug_bounds("tab-switcher").is_some()
+    }
+
+    /// Le panneau `id` a le focus.
+    fn focused(f: &mut Fake, id: &str) -> bool {
+        let area = f.area.clone();
+        f.cx.update(|window, cx| {
+            area.read(cx)
+                .views
+                .get(id)
+                .is_some_and(|v| v.read(cx).focus_handle().is_focused(window))
+        })
+    }
+
+    /// Ctrl tenu, Ctrl-Tab deux fois depuis le terminal `a` : la surcouche, rien d'activé ni
+    /// d'envoyé au programme ; Ctrl relâché : D (troisième de l'ordre) actif, focus à son panneau,
+    /// une écriture retenue partie après 300 ms.
+    #[gpui::test]
+    fn ctrl_tab_release_commits(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        assert!(focused(&mut f, "a"));
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab ctrl-tab");
+        assert!(shown(&mut f), "surcouche");
+        assert_eq!(f.doc().active.as_deref(), Some("A"), "rien d'activé");
+        f.cx.simulate_modifiers_change(Modifiers::none());
+        assert!(!shown(&mut f), "fermée");
+        assert_eq!(f.doc().active.as_deref(), Some("D"));
+        f.frame();
+        assert!(focused(&mut f, "d"), "focus au panneau actif de D");
+        assert!(sets(&f).is_empty(), "retenue");
+        f.cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
+        f.wait("écrit", |f| !sets(f).is_empty());
+        let written = sets(&f);
+        assert_eq!(written.len(), 1, "{written:?}");
+        let doc = tabs::parse_doc(&written[0]).unwrap().unwrap();
+        assert_eq!(doc.active.as_deref(), Some("D"));
+        // Témoin : une frappe du terminal arrive bien au démon ; Ctrl-Tab n'y était pas allé.
+        f.cx.simulate_keystrokes("x");
+        f.wait("x tapé", |f| !f.inputs().is_empty());
+        assert_eq!(f.inputs(), ["x"]);
+    }
+
+    /// Ctrl-Maj-Tab : la sélection part de la fin (C) ; Ctrl-Échap (Ctrl tenu) annule : A reste
+    /// actif, rien d'écrit, focus rendu à `a`. Rouverte, Ctrl-Entrée prend la sélection.
+    #[gpui::test]
+    fn escape_cancels(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-shift-tab");
+        assert!(shown(&mut f));
+        f.cx.simulate_keystrokes("ctrl-escape");
+        assert!(!shown(&mut f), "annulée");
+        assert_eq!(f.doc().active.as_deref(), Some("A"));
+        assert!(focused(&mut f, "a"), "focus rendu");
+        f.cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
+        f.frame();
+        assert!(sets(&f).is_empty(), "aucune écriture : {:?}", f.noted());
+        f.cx.simulate_keystrokes("ctrl-shift-tab");
+        assert!(shown(&mut f));
+        f.cx.simulate_keystrokes("ctrl-enter");
+        assert!(!shown(&mut f));
+        assert_eq!(f.doc().active.as_deref(), Some("C"));
+        // Témoin : seul `x` arrive au programme, ni Échap ni Entrée.
+        f.cx.simulate_modifiers_change(Modifiers::none());
+        f.cx.simulate_keystrokes("x");
+        f.wait("x tapé", |f| !f.inputs().is_empty());
+        assert_eq!(f.inputs(), ["x"]);
+    }
+
+    /// Ctrl tenu, ⌘Tab vers une autre app : la fenêtre désactivée annule la surcouche (le
+    /// relâchement de Ctrl n'arrivera pas) ; de retour, la frappe suivante va au programme.
+    #[gpui::test]
+    fn deactivation_cancels(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        assert!(shown(&mut f));
+        f.cx.deactivate_window();
+        assert!(!shown(&mut f), "annulée");
+        assert_eq!(f.doc().active.as_deref(), Some("A"));
+        f.cx.update(|window, _| window.activate_window());
+        f.cx.simulate_modifiers_change(Modifiers::none());
+        f.frame();
+        assert_eq!(
+            f.doc().active.as_deref(),
+            Some("A"),
+            "rien de validé au retour"
+        );
+        f.cx.simulate_keystrokes("x");
+        f.wait("x tapé", |f| !f.inputs().is_empty());
+        assert_eq!(f.inputs(), ["x"]);
+    }
+
+    /// Clic sur une ligne : son onglet actif, comme Ctrl relâché sur elle.
+    #[gpui::test]
+    fn row_click_activates(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        assert!(shown(&mut f));
+        let row = f.cx.debug_bounds("tab-switcher-row-3").unwrap();
+        f.cx.simulate_click(row.center(), Modifiers::control());
+        assert!(!shown(&mut f));
+        assert_eq!(f.doc().active.as_deref(), Some("C"));
+    }
+
+    /// Surcouche ouverte, le focus va ailleurs (la racine) : annulée, rien d'activé ni d'écrit.
+    #[gpui::test]
+    fn focus_loss_cancels(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        assert!(shown(&mut f));
+        let shell = f.shell.clone();
+        f.cx.update(|window, cx| {
+            let root = shell.read(cx).focus_handle.clone();
+            window.focus(&root, cx);
+        });
+        assert!(!shown(&mut f), "annulée");
+        let root_focused =
+            f.cx.update(|window, cx| shell.read(cx).focus_handle.is_focused(window));
+        assert!(root_focused, "le focus reste où il est allé");
+        f.cx.simulate_modifiers_change(Modifiers::none());
+        f.frame();
+        assert_eq!(f.doc().active.as_deref(), Some("A"));
+        f.cx.executor()
+            .advance_clock(crate::space_doc::ACTIVE_SAVE_DELAY);
+        f.frame();
+        assert!(sets(&f).is_empty(), "{:?}", f.noted());
+    }
+
+    /// Surcouche ouverte, ⌘J : annulée tout de suite, rien d'activé, la palette ouverte ; Échap
+    /// ferme la palette et rend le focus au panneau `a`, pas à la surcouche disparue.
+    #[gpui::test]
+    fn jump_palette_cancels(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        assert!(shown(&mut f));
+        use gpui_kit::component::WindowExt as _;
+        f.cx.dispatch_action(crate::commands::OpenJumpPalette);
+        let shell = f.shell.clone();
+        assert!(
+            f.cx.read(|cx| shell.read(cx).switcher.is_none()),
+            "annulée par ⌘J"
+        );
+        f.cx.simulate_modifiers_change(Modifiers::none());
+        assert!(!shown(&mut f));
+        assert_eq!(f.doc().active.as_deref(), Some("A"), "rien d'activé");
+        assert!(
+            f.cx.update(|window, cx| window.has_active_dialog(cx)),
+            "palette"
+        );
+        f.cx.simulate_keystrokes("escape");
+        f.frame();
+        assert!(!f.cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(focused(&mut f, "a"), "focus rendu au panneau");
+    }
+
+    /// Sans Ctrl tenu (la palette) : « Onglet récent » active B, l'onglet d'avant, sans surcouche.
+    #[gpui::test]
+    fn palette_recent_tab_switches_directly(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.dispatch_action(RecentTab);
+        assert!(!shown(&mut f), "aucune surcouche");
+        assert_eq!(f.doc().active.as_deref(), Some("B"));
+        assert!(focused(&mut f, "b"));
+    }
+
+    /// Un seul onglet : Ctrl-Tab ne fait rien, ni surcouche ni octet au programme.
+    #[gpui::test]
+    fn single_tab_no_overlay(cx: &mut TestAppContext) {
+        const ONE: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"terminal":"a","active":true}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_with(cx, ONE, &["a"]);
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        assert!(!shown(&mut f));
+        f.cx.simulate_keystrokes("x");
+        f.wait("x tapé", |f| !f.inputs().is_empty());
+        assert_eq!(f.inputs(), ["x"], "Ctrl-Tab gardé");
+    }
+
+    /// Arbre AccessKit : une liste « Onglets récents », une option par onglet, une sélectionnée
+    /// (B), le titre sélectionné dans le libellé de la liste ; D dit non lu et ses deux panneaux.
+    #[gpui::test]
+    fn switcher_roles(cx: &mut TestAppContext) {
+        let mut f = setup(cx, DOC);
+        f.cx.simulate_accessibility_activation();
+        f.cx.simulate_modifiers_change(Modifiers::control());
+        f.cx.simulate_keystrokes("ctrl-tab");
+        assert!(shown(&mut f));
+        let json =
+            f.cx.update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let nodes: Vec<&serde_json::Value> = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|n| &n["aria"])
+            .collect();
+        let role = |r: &str| nodes.iter().filter(|n| n["role"] == r).collect::<Vec<_>>();
+        let lists = role("ListBox");
+        assert_eq!(lists.len(), 1, "{lists:?}");
+        assert_eq!(lists[0]["label"], "Onglets récents : Terminal 2");
+        let options = role("ListBoxOption");
+        assert_eq!(options.len(), 4, "{options:?}");
+        let selected: Vec<_> = options.iter().filter(|o| o["selected"] == true).collect();
+        assert_eq!(selected.len(), 1, "{options:?}");
+        assert_eq!(selected[0]["label"], "Terminal 2, 1 panneau");
+        assert!(
+            options
+                .iter()
+                .any(|o| o["label"] == "Terminal 4, non lu, 2 panneaux"),
+            "{options:?}"
+        );
+    }
+
+    // ---- J4b T6 : onglet de même sorte (⌘⌥] ⌘⌥[), panneaux au crochet (⌘] ⌘[) ----
+
+    /// A terminal, B éditeur, C terminal ; A actif.
+    const KINDS: &str = r#"{"v":2,"tabs":[
+        {"id":"A","tree":{"terminal":"a","active":true}},
+        {"id":"B","tree":{"view":"editor","id":"v-1","active":true}},
+        {"id":"C","tree":{"terminal":"c","active":true}}
+    ],"active":"A","mru":["C","B","A"]}"#;
+
+    /// `keys` sous macOS, où elles sont liées ; ailleurs l'action, sans raccourci.
+    fn press(f: &mut Fake, keys: &str, action: impl gpui::Action) {
+        if crate::keymap::Os::current() == crate::keymap::Os::MacOs {
+            f.cx.simulate_keystrokes(keys);
+        } else {
+            f.cx.dispatch_action(action);
+        }
+        f.frame();
+    }
+
+    /// ⌘⌥] depuis A saute l'éditeur : C ; puis A, en boucle ; ⌘⌥[ revient à C. Seul de sa sorte
+    /// (B), rien ne bouge.
+    #[gpui::test]
+    fn same_kind_skips_other_kinds(cx: &mut TestAppContext) {
+        use crate::commands::{NextTabSameKind, PrevTabSameKind};
+        let mut f = setup_with(cx, KINDS, &["a", "c"]);
+        for (keys, next, to) in [
+            ("cmd-alt-]", true, "C"),
+            ("cmd-alt-]", true, "A"),
+            ("cmd-alt-[", false, "C"),
+        ] {
+            match next {
+                true => press(&mut f, keys, NextTabSameKind),
+                false => press(&mut f, keys, PrevTabSameKind),
+            }
+            assert_eq!(f.doc().active.as_deref(), Some(to), "{keys}");
+        }
+        assert!(focused(&mut f, "c"), "focus au panneau de C");
+        let area = f.area.clone();
+        f.cx.update(|window, cx| area.update(cx, |a, cx| a.activate("B".into(), window, cx)));
+        f.frame();
+        press(&mut f, "cmd-alt-]", NextTabSameKind);
+        assert_eq!(f.doc().active.as_deref(), Some("B"), "seul éditeur");
+    }
+
+    /// Deux panneaux dans un terminal : ⌘] va au second, ⌘[ revient au premier.
+    #[gpui::test]
+    fn cmd_brackets_cycle_panes_in_terminal(cx: &mut TestAppContext) {
+        use crate::commands::{FocusNextPane, FocusPrevPane};
+        const SPLIT: &str = r#"{"v":2,"tabs":[
+            {"id":"A","tree":{"split":"h","children":[{"terminal":"a","active":true},
+                {"terminal":"b"}]}}
+        ],"active":"A","mru":["A"]}"#;
+        let mut f = setup_with(cx, SPLIT, &["a", "b"]);
+        assert!(focused(&mut f, "a"));
+        press(&mut f, "cmd-]", FocusNextPane);
+        assert!(focused(&mut f, "b"), "⌘] : second panneau");
+        press(&mut f, "cmd-[", FocusPrevPane);
+        assert!(focused(&mut f, "a"), "⌘[ : premier panneau");
     }
 }

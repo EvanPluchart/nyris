@@ -499,7 +499,7 @@ impl KeybindingsEditor {
         let typed: Vec<String> = capture
             .keystrokes
             .iter()
-            .map(|k| key_label(k.display(os), &k.key))
+            .map(|k| key_label(k.display(os), &k.key, os))
             .collect();
         let status = capture_status(&typed, capture.recording, conflicts);
         let has_conflicts = !conflicts.is_empty();
@@ -780,7 +780,7 @@ fn rows(cx: &App) -> Vec<Row> {
                 display: binding
                     .keystrokes()
                     .iter()
-                    .map(|k| key_label(k.display(os), k.key()))
+                    .map(|k| key_label(k.display(os), k.key(), os))
                     .collect(),
                 keys,
                 context,

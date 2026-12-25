@@ -57,14 +57,17 @@ pub struct KeymapPath(pub PathBuf);
 
 impl Global for KeymapPath {}
 
-/// Texte d'une frappe pour l'œil : l'affichage de gpui (`display`), touches de fonction en
-/// majuscules (« ⇧F6 », pas « ⇧f6 »). `key` : la touche seule, comme gpui la nomme.
-pub fn key_label(display: impl std::fmt::Display, key: &str) -> String {
+/// Texte d'une frappe pour l'œil : l'affichage de gpui (`display`, pour `os`), touches de fonction
+/// en majuscules (« ⇧F6 », pas « ⇧f6 »), Entrée en ↩ sous macOS. `key` : la touche seule, comme gpui
+/// la nomme.
+pub fn key_label(display: impl std::fmt::Display, key: &str, os: gpui::OperatingSystem) -> String {
     let text = display.to_string();
     let function =
         key.len() > 1 && key.starts_with('f') && key[1..].bytes().all(|b| b.is_ascii_digit());
     match text.strip_suffix(key) {
         Some(head) if function => format!("{head}{}", key.to_uppercase()),
+        // gpui n'a pas de glyphe pour Entrée : celui des menus de macOS.
+        Some(head) if key == "enter" && os == gpui::OperatingSystem::Mac => format!("{head}↩"),
         _ => text,
     }
 }
@@ -83,7 +86,7 @@ pub fn shortcut_text(
     let keys: Vec<String> = binding
         .keystrokes()
         .iter()
-        .map(|k| key_label(k.display(os), k.key()))
+        .map(|k| key_label(k.display(os), k.key(), os))
         .collect();
     Some(keys.join(" "))
 }
@@ -238,6 +241,14 @@ mod tests {
         assert!(fires("ctrl-&", "ctrl-1", &fr));
         assert!(fires("cmd-^", "cmd-[", &fr));
         assert!(fires("cmd-$", "cmd-]", &fr));
+        // ⌘⌥ : `parse_keystroke` prend la touche de la disposition ⌘ sans Alt (`events.rs:445-460`).
+        assert!(fires("cmd-alt-^", "cmd-alt-[", &fr));
+        assert!(fires("cmd-alt-$", "cmd-alt-]", &fr));
+        // Entrée n'est pas un caractère : Maj reste, la touche ne dépend pas de la disposition.
+        assert!(fires("cmd-shift-enter", "cmd-shift-enter", &fr));
+        // Tab non plus (Ctrl-Tab, Ctrl-Maj-Tab : onglets récents).
+        assert!(fires("ctrl-tab", "ctrl-tab", &fr));
+        assert!(fires("ctrl-shift-tab", "ctrl-shift-tab", &fr));
         // ⌘J (J4d) : une lettre, même touche en AZERTY.
         assert!(fires("cmd-j", "cmd-j", &fr));
         assert!(fires("ctrl-n", "ctrl-n", &fr));
@@ -255,14 +266,33 @@ mod tests {
         let us = gpui::DummyKeyboardMapper;
         assert!(!fires("cmd-}", "cmd-shift-]", &us));
         assert!(fires("cmd-}", "cmd-}", &us));
+        assert!(fires("cmd-alt-]", "cmd-alt-]", &us));
     }
 
     #[test]
     fn function_keys_display_uppercase() {
-        assert_eq!(key_label("⇧f6", "f6"), "⇧F6");
-        assert_eq!(key_label("f12", "f12"), "F12");
-        assert_eq!(key_label("⌘K", "k"), "⌘K");
-        assert_eq!(key_label("⌘f", "f"), "⌘f");
+        let mac = gpui::OperatingSystem::Mac;
+        assert_eq!(key_label("⇧f6", "f6", mac), "⇧F6");
+        assert_eq!(key_label("f12", "f12", mac), "F12");
+        assert_eq!(key_label("⌘K", "k", mac), "⌘K");
+        assert_eq!(key_label("⌘f", "f", mac), "⌘f");
+    }
+
+    /// Entrée : le glyphe des menus de macOS (éditeur de raccourcis compris, qui passe par
+    /// `key_label`) ; ailleurs, le nom de gpui.
+    #[test]
+    fn enter_shows_return_glyph_on_mac() {
+        let stroke = Keystroke::parse("cmd-shift-enter").unwrap();
+        let mac = gpui::OperatingSystem::Mac;
+        assert_eq!(key_label(stroke.display(mac), &stroke.key, mac), "⌘⇧↩");
+        let stroke = Keystroke::parse("enter").unwrap();
+        assert_eq!(key_label(stroke.display(mac), &stroke.key, mac), "↩");
+        let linux = gpui::OperatingSystem::Linux;
+        let stroke = Keystroke::parse("ctrl-shift-enter").unwrap();
+        assert_eq!(
+            key_label(stroke.display(linux), &stroke.key, linux),
+            "ctrl-shift-enter"
+        );
     }
 
     /// Sous macOS seulement, sans Maj écrite : chiffre avec ⌘ ou Ctrl, crochets et accolades avec ⌘
@@ -282,6 +312,7 @@ mod tests {
             "cmd-{",
             "cmd-}",
             "cmd-alt-[",
+            "cmd-alt-]",
         ] {
             assert!(uses_key_equivalents(Os::MacOs, keys), "{keys}");
         }
@@ -306,7 +337,8 @@ mod tests {
         assert!(!uses_key_equivalents(Os::Windows, "ctrl-1"));
         assert!(!uses_key_equivalents(Os::Linux, "cmd-}"));
         // Les défauts concernés : ⌘0 (zoom, police), ⌘1–9 (espaces), Ctrl-1–9 (onglets), ⌘{ ⌘} (onglet
-        // précédent, suivant) ; aucun hors macOS.
+        // précédent, suivant), ⌘[ ⌘] (panneau, dans un terminal et dans une vue), ⌘⌥[ ⌘⌥] (onglet de
+        // même sorte) ; aucun hors macOS.
         let mapped = |os| {
             let mut keys: Vec<&str> = default_bindings(os)
                 .into_iter()
@@ -320,7 +352,19 @@ mod tests {
         // ⌘0 deux fois : `ZoomReset` partout, `FontSizeReset` dans un terminal.
         expected.push("cmd-0".into());
         expected.extend((1..10).map(|n| format!("ctrl-{n}")));
-        expected.extend(["cmd-{".into(), "cmd-}".into()]);
+        expected.extend(
+            [
+                "cmd-{",
+                "cmd-}",
+                "cmd-[",
+                "cmd-]",
+                "cmd-[",
+                "cmd-]",
+                "cmd-alt-[",
+                "cmd-alt-]",
+            ]
+            .map(String::from),
+        );
         expected.sort();
         assert_eq!(mapped(Os::MacOs), expected);
         assert_eq!(mapped(Os::Linux), Vec::<&str>::new());

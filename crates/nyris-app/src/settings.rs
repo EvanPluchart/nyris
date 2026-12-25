@@ -93,7 +93,11 @@ impl Default for TerminalSettings {
 }
 
 impl Settings {
-    /// Valeur d'une clé racine non reconnue (`quick_commands`…), telle que lue.
+    /// Valeur d'une clé racine non reconnue (`quick_commands`…), telle que lue. Clés `tabs` lues
+    /// ainsi : `park_after_s`, délai avant qu'un onglet caché soit stationné (secondes, défaut 30,
+    /// 0 = jamais, plafonné à un jour, `parking::Policy`) ; `ctrl_tab_order`, ordre de Ctrl-Tab
+    /// (`"mru"` par défaut, du plus récent au plus ancien, ou `"sequential"`, l'ordre de la barre,
+    /// `tab_switcher::CtrlTabOrder`).
     pub fn root_value(&self, key: &str) -> Option<&Value> {
         self.rest.get(key)
     }

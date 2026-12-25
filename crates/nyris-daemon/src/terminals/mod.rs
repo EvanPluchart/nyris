@@ -1038,6 +1038,26 @@ impl Terminals {
         u32::try_from(live).unwrap_or(u32::MAX)
     }
 
+    /// `bytes` au PTY sans connexion ni pilote (commande d'un onglet par défaut), sur le modèle de
+    /// `mark`. Refusés si le terminal est sorti (`exited`) ou renaît (`busy`).
+    pub(crate) fn write_startup(&self, id: &str, bytes: &[u8]) -> Result<(), v1::Error> {
+        let term = self.get(id).ok_or_else(|| not_found(id))?;
+        let (exited, reborning) = {
+            let meta = term.meta();
+            (meta.exit.is_some(), meta.reborning)
+        };
+        if exited {
+            return Err(error("exited", format!("terminal {id} sorti")));
+        }
+        if reborning {
+            return Err(error("busy", format!("terminal {id} en cours de relance")));
+        }
+        for permit in term.reserve(1, bytes.len())? {
+            permit.send(Op::Write(bytes.to_vec()));
+        }
+        Ok(())
+    }
+
     /// Une place sous le plafond, comptée et réservée sous le verrou de la carte : de créations
     /// simultanées, celles au-delà sont refusées (`limit`). Comptés : les terminaux non sortis et les
     /// créations en cours ; la restauration et la relance n'y passent jamais.

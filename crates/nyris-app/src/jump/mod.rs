@@ -34,6 +34,8 @@ pub(crate) fn open_jump_palette(shell: &mut Shell, window: &mut Window, cx: &mut
     if window.has_active_dialog(cx) {
         return;
     }
+    // Ctrl-Tab ouvert : annulé d'abord, le focus qu'il rend est celui que la palette rendra.
+    crate::tab_switcher::close(shell, false, window, cx);
     let app_focus = window
         .focused(cx)
         .unwrap_or_else(|| shell.focus_handle.clone());
