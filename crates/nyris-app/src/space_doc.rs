@@ -208,6 +208,9 @@ pub(crate) struct SpaceDoc {
     /// Espace réaffiché (`reshow`) : le chargement suivant le traite comme un lancement (plus de
     /// terminal : un shell neuf), sans le cacher pendant ce chargement.
     relaunch: bool,
+    /// Espace quitté avant son premier chargement : celui-ci, arrivé pendant l'absence, n'ouvre pas
+    /// de terminal ; le retour (`reshow`) le fera.
+    hold_launch: bool,
     /// Terminaux demandés au démon, pas encore placés : un panneau arrive. Tant qu'il y en a, le
     /// lancement n'en demande pas un autre et l'arbre vidé n'annonce pas `Emptied`.
     pub(crate) creating: usize,
@@ -266,6 +269,7 @@ impl SpaceDoc {
             local_tab: None,
             parked: false,
             relaunch: false,
+            hold_launch: false,
             creating: 0,
             list: Vec::new(),
             infos: HashMap::new(),
@@ -336,6 +340,12 @@ impl SpaceDoc {
     /// suivant.
     pub(crate) fn reshow(&mut self) {
         self.relaunch = true;
+        self.hold_launch = false;
+    }
+
+    /// Espace quitté : pas encore lancé, aucun terminal ne s'y ouvre avant son retour.
+    pub(crate) fn hold_launch(&mut self) {
+        self.hold_launch = !self.launched;
     }
 
     /// Connexion (re)faite : format choisi, disposition et terminaux relus. `focus` : le panneau actif
@@ -1102,7 +1112,11 @@ impl SpaceDoc {
         let focus = focus || (launching && self.launch_focus);
         // Un terminal déjà demandé (montré, caché, remontré avant sa création) : c'est lui qui arrive.
         // Lecture seule : aucun.
-        let create = launching && only_finished && self.creating == 0 && read_only.is_none();
+        let create = launching
+            && only_finished
+            && self.creating == 0
+            && read_only.is_none()
+            && !self.hold_launch;
         self.loaded = Loaded {
             count: self.loaded.count + 1,
             focus,

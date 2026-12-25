@@ -169,6 +169,7 @@ impl TabArea {
     /// son document reste suivi (sortie, sonnerie, disposition d'ailleurs, reconnexion).
     pub(crate) fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.away = true;
+        self.doc.update(cx, |doc, _| doc.hold_launch());
         self.sync(window, cx);
     }
 
@@ -5750,6 +5751,31 @@ mod parking_tests {
         p.go("");
         p.wait_asked("attach a", 2);
         assert!(p.focused(&main, "a"), "focus au panneau");
+    }
+
+    /// Espace quitté avant son premier chargement : ce chargement, arrivé pendant l'absence, n'y
+    /// ouvre aucun terminal ; le retour, si (jamais d'écran vide).
+    #[gpui::test]
+    fn left_space_never_launches_while_away(cx: &mut TestAppContext) {
+        let mut p = setup(cx, Policy::default());
+        p.with_space();
+        p.tabs(&["a"]);
+        p.go("w1");
+        let w = p.area();
+        p.go("");
+        let (doc, conn) = (w.read_with(p.cx, |a, _| a.doc.clone()), p.conn.clone());
+        // Chargement accordé : un terminal demandé ?
+        let load = |p: &mut Park| {
+            doc.update(p.cx, |d, cx| {
+                d.conn = Some(conn.clone());
+                let json = d.json();
+                d.apply(&json, &[], false, cx);
+                d.loaded.created
+            })
+        };
+        assert!(!load(&mut p), "rien pendant l'absence");
+        p.go("w1");
+        assert!(load(&mut p), "un shell au retour");
     }
 
     /// Jamais de panneau vide : un espace repris hors ligne, ses vues stationnées, dit « Hors
