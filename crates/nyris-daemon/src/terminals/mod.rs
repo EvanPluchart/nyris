@@ -1781,6 +1781,7 @@ pub(crate) mod tests {
             tx: tx.clone(),
             id: 1,
             kind: v1::ClientKind::Desktop,
+            caps: crate::server::ClientCaps::default(),
         };
         for (id, accepted) in [("fini", false), ("t", true), ("hors", true)] {
             let req = v1::TerminalInput {
@@ -2232,6 +2233,7 @@ pub(crate) mod tests {
             tx,
             id: 1,
             kind: v1::ClientKind::Desktop,
+            caps: crate::server::ClientCaps::default(),
         };
         let home = tempfile::tempdir().unwrap();
         let db = crate::db::open(&home.path().join("nyris.db")).unwrap();
@@ -2301,6 +2303,7 @@ pub(crate) mod tests {
                 tx,
                 id: 1,
                 kind: v1::ClientKind::Desktop,
+                caps: crate::server::ClientCaps::default(),
             };
             let caps = crate::server::ClientCaps {
                 project,
@@ -2995,6 +2998,7 @@ pub(crate) mod tests {
             tx: mpsc::channel(4).0,
             id: 1,
             kind: v1::ClientKind::Desktop,
+            caps: crate::server::ClientCaps::default(),
         };
         let absent = || "absent".to_string();
         let mut ready = Vec::new();
@@ -3319,6 +3323,7 @@ pub(crate) mod tests {
             tx,
             id: 1,
             kind: ClientKind::Desktop,
+            caps: crate::server::ClientCaps::default(),
         };
         for stream_id in 1..=10 {
             if stream_id > 1 {
@@ -3359,7 +3364,15 @@ pub(crate) mod tests {
     /// Connexion de test `id`, de type `kind`, et ce que le démon lui envoie.
     fn test_conn(id: u64, kind: ClientKind) -> (ConnHandle, mpsc::Receiver<Envelope>) {
         let (tx, rx) = mpsc::channel(256);
-        (ConnHandle { tx, id, kind }, rx)
+        (
+            ConnHandle {
+                tx,
+                id,
+                kind,
+                caps: crate::server::ClientCaps::default(),
+            },
+            rx,
+        )
     }
 
     async fn attach_to(terminals: &Terminals, conn: &ConnHandle, id: &str) {

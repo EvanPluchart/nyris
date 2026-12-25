@@ -12,7 +12,7 @@ use nyris_protocol::v1::{
     response,
 };
 use nyris_protocol::{FrameError, MAX_FRAME_LEN, PROTOCOL_VERSION, read_frame, write_frame};
-use nyris_runtime::layout::{self, FLOATING, MAIN, SIDEBAR};
+use nyris_runtime::layout::{self, FLOATING, MAIN, SIDEBAR, WINDOWS};
 use nyris_runtime::{Paths, PathsError, token};
 use prost::Message;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -48,6 +48,7 @@ const CAPABILITIES: &[&str] = &[
     nyris_protocol::CAP_PROJECT,
     nyris_protocol::CAP_LAYOUT_WORKSPACE,
     nyris_protocol::CAP_WORKTREE,
+    nyris_protocol::CAP_LAYOUT_TABS,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -268,6 +269,7 @@ pub(crate) struct ClientCaps {
     pub(crate) layout_workspace: bool,
     pub(crate) project: bool,
     pub(crate) worktree: bool,
+    pub(crate) layout_tabs: bool,
 }
 
 impl ClientCaps {
@@ -278,11 +280,18 @@ impl ClientCaps {
             layout_workspace: has(nyris_protocol::CAP_LAYOUT_WORKSPACE),
             project: has(nyris_protocol::CAP_PROJECT),
             worktree: has(nyris_protocol::CAP_WORKTREE),
+            layout_tabs: has(nyris_protocol::CAP_LAYOUT_TABS),
         }
     }
 
+    /// Version de document que ce client sait écrire : 2 avec `layout.tabs.v1`, sinon 1.
+    pub(crate) fn layout_level(&self) -> u32 {
+        if self.layout_tabs { 2 } else { 1 }
+    }
+
     /// `event` part vers ce client : il ne reçoit que ce qu'il sait lire. Un client sans
-    /// `layout.named.v1` prendrait une autre disposition pour la principale.
+    /// `layout.named.v1` prendrait une autre disposition pour la principale ; un document d'une version
+    /// au-delà de son niveau, il le lirait illisible et l'effacerait.
     pub(crate) fn forwards(&self, event: &v1::Event) -> bool {
         match &event.kind {
             Some(v1::event::Kind::ProjectsChanged(_)) => self.project,
@@ -290,7 +299,13 @@ impl ClientCaps {
                 self.worktree
             }
             Some(v1::event::Kind::LayoutChanged(l)) => {
-                if l.name == SIDEBAR || layout::layout_workspace_id(&l.name).is_some() {
+                // ponytail: une lecture JSON par événement et par connexion, à mettre en cache par
+                // version si les dispositions grossissent.
+                if layout::doc_version(&l.tree_json) > self.layout_level() {
+                    false
+                } else if l.name == WINDOWS {
+                    self.layout_tabs
+                } else if l.name == SIDEBAR || layout::layout_workspace_id(&l.name).is_some() {
                     self.layout_workspace
                 } else {
                     l.name == MAIN || self.layout_named
@@ -355,6 +370,8 @@ pub(crate) struct ConnHandle {
     pub(crate) tx: mpsc::Sender<Envelope>,
     pub(crate) id: u64,
     pub(crate) kind: ClientKind,
+    /// Capacités annoncées dans `Hello` : `dispatch` y lit le niveau de disposition du client.
+    pub(crate) caps: ClientCaps,
 }
 
 /// Un client accepté : une lectrice (ici), une tâche par requête, un écrivain
@@ -372,6 +389,7 @@ async fn serve(
         tx,
         id: state.next_conn_id.fetch_add(1, Ordering::Relaxed),
         kind,
+        caps,
     };
     tokio::spawn(push_pty_host_state(
         conn.clone(),
@@ -600,8 +618,8 @@ fn lock_db(db: &Mutex<db::Db>) -> std::sync::MutexGuard<'_, db::Db> {
 }
 
 /// Nom canonique d'une disposition : vide (ancien client) = `main` ; `main`, `floating`, `ui.sidebar`,
-/// et `ws:<id>` si l'espace `id` existe (disparu compris), sinon `unknown_workspace`. Un autre nom est
-/// refusé (`invalid_name`) au lieu d'ajouter une ligne.
+/// `ui.windows`, et `ws:<id>` si l'espace `id` existe (disparu compris), sinon `unknown_workspace`.
+/// Un autre nom est refusé (`invalid_name`) au lieu d'ajouter une ligne.
 fn layout_name(name: String, db: &db::Db) -> Result<String, v1::Error> {
     if let Some(id) = layout::layout_workspace_id(&name) {
         return match db.workspace(id) {
@@ -615,7 +633,7 @@ fn layout_name(name: String, db: &db::Db) -> Result<String, v1::Error> {
     }
     match name.as_str() {
         "" => Ok(MAIN.into()),
-        MAIN | FLOATING | SIDEBAR => Ok(name),
+        MAIN | FLOATING | SIDEBAR | WINDOWS => Ok(name),
         _ => Err(projects::err(
             "invalid_name",
             format!("disposition inconnue : {name}"),
@@ -754,32 +772,50 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             }
         }
         Some(Method::LayoutSet(set)) => {
-            // Verrou gardé jusqu'à la diffusion : nom et version vérifiés et écrits d'un tenant, et les
-            // `LayoutChanged` partent dans l'ordre des écritures.
+            // Verrou gardé jusqu'à la diffusion : nom, version et niveau vérifiés et écrits d'un tenant, et
+            // les `LayoutChanged` partent dans l'ordre des écritures.
             let db = lock_db(&state.db);
-            match layout_name(set.name, &db) {
-                Err(e) => Error(e),
-                Ok(name) => match db.layout_set(&name, &set.tree_json, set.expected_version) {
-                    Ok(Ok(version)) => {
-                        let changed = v1::LayoutChanged {
-                            tree_json: set.tree_json,
-                            version,
-                            name: name.clone(),
-                        };
-                        terminals.publish(v1::event::Kind::LayoutChanged(changed));
-                        // Arbre déjà connu de l'écrivain : la version seule.
-                        response::Result::Layout(v1::Layout {
-                            tree_json: String::new(),
-                            version,
-                            name,
-                        })
-                    }
-                    Ok(Err(_)) => Error(v1::Error {
-                        code: "conflict".into(),
-                        message: "disposition modifiée entre-temps".into(),
-                    }),
-                    Err(e) => Error(db_error(e)),
-                },
+            let conflict = || {
+                Error(v1::Error {
+                    code: "conflict".into(),
+                    message: "disposition modifiée entre-temps".into(),
+                })
+            };
+            let name = match layout_name(set.name, &db) {
+                Ok(name) => name,
+                Err(e) => return Error(e),
+            };
+            let (stored, current) = match db.layout_get(&name) {
+                Ok(row) => row,
+                Err(e) => return Error(db_error(e)),
+            };
+            // `conflict` d'abord : un vieux client relit une fois, puis s'arrête sur `layout_too_new`.
+            if set.expected_version.is_some_and(|e| e != current) {
+                return conflict();
+            }
+            if layout::doc_version(&stored) > conn.caps.layout_level() {
+                return Error(v1::Error {
+                    code: "layout_too_new".into(),
+                    message: "disposition d'une version plus récente : mettez Nyris à jour".into(),
+                });
+            }
+            match db.layout_set(&name, &set.tree_json, Some(current)) {
+                Ok(Ok(version)) => {
+                    let changed = v1::LayoutChanged {
+                        tree_json: set.tree_json,
+                        version,
+                        name: name.clone(),
+                    };
+                    terminals.publish(v1::event::Kind::LayoutChanged(changed));
+                    // Arbre déjà connu de l'écrivain : la version seule.
+                    response::Result::Layout(v1::Layout {
+                        tree_json: String::new(),
+                        version,
+                        name,
+                    })
+                }
+                Ok(Err(_)) => conflict(),
+                Err(e) => Error(db_error(e)),
             }
         }
         Some(Method::TerminalRelaunch(r)) => ok(terminals.relaunch(&r.terminal_id)),
@@ -1075,6 +1111,7 @@ mod tests {
             layout_workspace: true,
             project: true,
             worktree: true,
+            layout_tabs: true,
         };
         let none = ClientCaps::default();
         for event in [
@@ -1108,6 +1145,26 @@ mod tests {
             kind: Some(v1::event::Kind::TerminalTitle(v1::TerminalTitle::default())),
         };
         assert!(none.forwards(&title));
+        // `ui.windows` : `layout.tabs.v1` seulement ; un document au-delà du niveau : jamais.
+        let tree = |name: &str, tree_json: &str| v1::Event {
+            kind: Some(v1::event::Kind::LayoutChanged(v1::LayoutChanged {
+                name: name.into(),
+                tree_json: tree_json.into(),
+                ..Default::default()
+            })),
+        };
+        let j3 = ClientCaps {
+            layout_tabs: false,
+            ..all
+        };
+        assert!(all.forwards(&layout("ui.windows")) && !j3.forwards(&layout("ui.windows")));
+        let v2 = r#"{"tabs":[]}"#;
+        for name in ["main", "ws:x"] {
+            assert!(all.forwards(&tree(name, v2)) && !j3.forwards(&tree(name, v2)));
+            assert!(j3.forwards(&tree(name, r#"{"terminal":"a"}"#)));
+            assert!(!all.forwards(&tree(name, r#"{"v":3,"tabs":[]}"#)));
+        }
+        assert_eq!((all.layout_level(), j3.layout_level()), (2, 1));
     }
 
     /// Une mutation en cours retient l'arrêt ; une entrée qui arrive pendant l'attente, ou après, est
@@ -1172,6 +1229,7 @@ mod tests {
             tx,
             id: 1,
             kind: ClientKind::Cli,
+            caps: ClientCaps::default(),
         };
         let permit = conn.tx.clone().reserve_owned().await.unwrap();
         let request = v1::Request {
@@ -1356,6 +1414,7 @@ mod tests {
             tx,
             id: 1,
             kind: ClientKind::Cli,
+            caps: ClientCaps::default(),
         };
         let permit = conn.tx.clone().reserve_owned().await.unwrap();
         let request = v1::Request {
@@ -1528,45 +1587,49 @@ mod tests {
         }
     }
 
+    /// Projet `p`, checkout `c` et espace `w` dans `path`.
+    fn add_workspace(state: &State, path: &Path) {
+        let db = state.projects.db();
+        db.project_upsert(&db::ProjectRow {
+            id: "p".into(),
+            name: "p".into(),
+            kind: "folder".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.checkout_upsert(&db::CheckoutRow {
+            id: "c".into(),
+            project_id: "p".into(),
+            host_id: "local".into(),
+            path: path.display().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.workspace_upsert(&db::WorkspaceRow {
+            id: "w".into(),
+            checkout_id: Some("c".into()),
+            path: path.display().to_string(),
+            kind: "folder".into(),
+            instance_id: "i".into(),
+            origin: "nyris".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
     /// `WorkspaceActivate` achevé après le départ de son client : la connexion n'est pas inscrite
     /// active (elle ne le serait plus jamais retirée, et l'espace ne deviendrait plus non lu).
     #[tokio::test]
     async fn activate_after_disconnect_leaves_no_active_entry() {
         let dir = tempfile::tempdir().unwrap();
         let state = bare_state(dir.path());
-        {
-            let db = state.projects.db();
-            db.project_upsert(&db::ProjectRow {
-                id: "p".into(),
-                name: "p".into(),
-                kind: "folder".into(),
-                ..Default::default()
-            })
-            .unwrap();
-            db.checkout_upsert(&db::CheckoutRow {
-                id: "c".into(),
-                project_id: "p".into(),
-                host_id: "local".into(),
-                path: dir.path().display().to_string(),
-                ..Default::default()
-            })
-            .unwrap();
-            db.workspace_upsert(&db::WorkspaceRow {
-                id: "w".into(),
-                checkout_id: Some("c".into()),
-                path: dir.path().display().to_string(),
-                kind: "folder".into(),
-                instance_id: "i".into(),
-                origin: "nyris".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        }
+        add_workspace(&state, dir.path());
         let (tx, rx) = mpsc::channel(4);
         let conn = ConnHandle {
             tx,
             id: 5,
             kind: ClientKind::Cli,
+            caps: ClientCaps::default(),
         };
         let permit = conn.tx.clone().reserve_owned().await.unwrap();
         // Client parti : l'écrivain a fermé sa file, puis `disconnected` est passé.
@@ -1730,6 +1793,197 @@ mod tests {
             }
             assert_eq!(seen, want);
         }
+    }
+
+    /// Envoie `LayoutSet` et rend sa réponse ; les `LayoutChanged` lus en chemin vont dans `seen`.
+    async fn layout_set(
+        client: &mut tokio::io::DuplexStream,
+        id: u64,
+        set: v1::LayoutSet,
+        seen: &mut Vec<v1::LayoutChanged>,
+    ) -> response::Result {
+        let request = Kind::Request(v1::Request {
+            id,
+            method: Some(Method::LayoutSet(set)),
+        });
+        write_frame(
+            client,
+            &Envelope {
+                kind: Some(request),
+            },
+        )
+        .await
+        .unwrap();
+        loop {
+            match read_frame::<_, Envelope>(client).await.unwrap() {
+                Some(Envelope {
+                    kind:
+                        Some(Kind::Response(v1::Response {
+                            id: got,
+                            result: Some(r),
+                        })),
+                }) if got == id => return r,
+                Some(Envelope {
+                    kind: Some(Kind::Event(event)),
+                }) => {
+                    if let Some(v1::event::Kind::LayoutChanged(l)) = event.kind {
+                        seen.push(l);
+                    }
+                }
+                other => panic!("réponse {id} attendue : {other:?}"),
+            }
+        }
+    }
+
+    /// Lit les événements jusqu'au `LayoutChanged` de `name` (déjà dans `seen` ou à venir).
+    async fn until_changed(
+        client: &mut tokio::io::DuplexStream,
+        name: &str,
+        seen: &mut Vec<v1::LayoutChanged>,
+    ) {
+        while !seen.iter().any(|l| l.name == name) {
+            if let Some(Envelope {
+                kind: Some(Kind::Event(event)),
+            }) = read_frame::<_, Envelope>(client).await.unwrap()
+                && let Some(v1::event::Kind::LayoutChanged(l)) = event.kind
+            {
+                seen.push(l);
+            }
+        }
+    }
+
+    fn set(name: &str, tree: &str, expected: Option<u64>) -> v1::LayoutSet {
+        v1::LayoutSet {
+            tree_json: tree.into(),
+            expected_version: expected,
+            name: name.into(),
+        }
+    }
+
+    fn error_code(result: response::Result) -> String {
+        match result {
+            response::Result::Error(e) => e.code,
+            other => panic!("erreur attendue : {other:?}"),
+        }
+    }
+
+    /// Capacités d'une app J3 : tout sauf `layout.tabs.v1`.
+    const J3_CAPS: &[&str] = &[
+        nyris_protocol::CAP_LAYOUT_NAMED,
+        nyris_protocol::CAP_PROJECT,
+        nyris_protocol::CAP_LAYOUT_WORKSPACE,
+        nyris_protocol::CAP_WORKTREE,
+    ];
+
+    #[tokio::test]
+    async fn hello_announces_tabs_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (_client, ack, _phase) = accepted(&state, &[]).await;
+        assert!(
+            ack.capabilities
+                .iter()
+                .any(|c| c == nyris_protocol::CAP_LAYOUT_TABS),
+            "{:?}",
+            ack.capabilities
+        );
+    }
+
+    /// Un client sans `layout.tabs.v1` n'écrase pas un document d'onglets (`conflict` d'abord), n'en
+    /// reçoit pas le `LayoutChanged`, et écrit toujours un arbre nu.
+    #[tokio::test]
+    async fn level_one_client_cannot_overwrite_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        add_workspace(&state, dir.path());
+        let mut tabs_caps = J3_CAPS.to_vec();
+        tabs_caps.push(nyris_protocol::CAP_LAYOUT_TABS);
+        let (mut new, _, _new_phase) = accepted(&state, &tabs_caps).await;
+        let (mut old, _, _old_phase) = accepted(&state, J3_CAPS).await;
+        let v2 = r#"{"v":2,"tabs":[{"id":"t-1","tree":{"terminal":"a"}}],"active":"t-1"}"#;
+        let bare = r#"{"terminal":"a"}"#;
+        let (mut new_seen, mut old_seen) = (Vec::new(), Vec::new());
+        let v = match layout_set(&mut new, 1, set("main", v2, None), &mut new_seen).await {
+            response::Result::Layout(l) => l.version,
+            other => panic!("écriture attendue : {other:?}"),
+        };
+        let stale = layout_set(&mut old, 1, set("", bare, Some(v - 1)), &mut old_seen).await;
+        assert_eq!(error_code(stale), "conflict");
+        for (id, expected) in [(2, Some(v)), (3, None)] {
+            let refused = layout_set(&mut old, id, set("", bare, expected), &mut old_seen).await;
+            assert_eq!(
+                error_code(refused),
+                "layout_too_new",
+                "expected {expected:?}"
+            );
+        }
+        assert_eq!(
+            state.projects.db().layout_get(MAIN).unwrap(),
+            (v2.to_string(), v)
+        );
+        match layout_set(&mut old, 4, set("ws:w", bare, None), &mut old_seen).await {
+            response::Result::Layout(l) => assert_eq!(l.name, "ws:w"),
+            other => panic!("arbre nu accepté attendu : {other:?}"),
+        }
+        // Événements dans l'ordre des écritures : celui de `ws:w` suit celui du v2.
+        until_changed(&mut old, "ws:w", &mut old_seen).await;
+        assert!(old_seen.iter().all(|l| l.name != MAIN), "{old_seen:?}");
+    }
+
+    /// Un client de niveau 2 n'écrase pas un document v3.
+    #[tokio::test]
+    async fn level_two_refuses_v3() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let v3 = r#"{"v":3,"tabs":[]}"#;
+        let v = state
+            .projects
+            .db()
+            .layout_set(MAIN, v3, None)
+            .unwrap()
+            .unwrap();
+        let (mut client, _, _phase) = accepted(&state, &[nyris_protocol::CAP_LAYOUT_TABS]).await;
+        let refused = layout_set(&mut client, 1, set("main", "{}", Some(v)), &mut Vec::new()).await;
+        assert_eq!(error_code(refused), "layout_too_new");
+        assert_eq!(
+            state.projects.db().layout_get(MAIN).unwrap(),
+            (v3.to_string(), v)
+        );
+    }
+
+    /// `ui.windows` est un nom accepté, et son `LayoutChanged` ne part qu'aux clients `layout.tabs.v1`.
+    #[tokio::test]
+    async fn windows_layout_accepted_and_filtered() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        let (mut tabs, _, _tabs_phase) = accepted(
+            &state,
+            &[
+                nyris_protocol::CAP_LAYOUT_WORKSPACE,
+                nyris_protocol::CAP_LAYOUT_TABS,
+            ],
+        )
+        .await;
+        let (mut ws, _, _ws_phase) =
+            accepted(&state, &[nyris_protocol::CAP_LAYOUT_WORKSPACE]).await;
+        let (mut tabs_seen, mut ws_seen) = (Vec::new(), Vec::new());
+        let doc = r#"{"windows":[]}"#;
+        match layout_set(&mut tabs, 1, set("ui.windows", doc, None), &mut tabs_seen).await {
+            response::Result::Layout(l) => assert_eq!(l.name, "ui.windows"),
+            other => panic!("écriture attendue : {other:?}"),
+        }
+        until_changed(&mut tabs, "ui.windows", &mut tabs_seen).await;
+        // Repère : `ui.sidebar`, poussé aux deux, suit `ui.windows`.
+        let sidebar = layout_set(&mut tabs, 2, set("ui.sidebar", "{}", None), &mut tabs_seen).await;
+        assert!(
+            matches!(sidebar, response::Result::Layout(_)),
+            "{sidebar:?}"
+        );
+        until_changed(&mut ws, "ui.sidebar", &mut ws_seen).await;
+        assert!(
+            ws_seen.iter().all(|l| l.name != "ui.windows"),
+            "{ws_seen:?}"
+        );
     }
 
     #[test]
