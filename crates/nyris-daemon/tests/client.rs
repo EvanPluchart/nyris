@@ -110,6 +110,26 @@ async fn concurrent_ensure_single_daemon() {
     first.shutdown().await.unwrap();
 }
 
+/// Fin d'un test : un démon qui tient son verrou de vie sans répondre encore (base qui s'ouvre sur
+/// une machine lente, test déjà en échec) est attendu jusqu'à ce qu'il le rende, au lieu de
+/// survivre au test (parent 1, `NYRIS_HOME` effacé). Le verrou est tenu ici 1,5 s à sa place.
+#[test]
+fn stop_daemons_waits_for_a_daemon_holding_its_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::from_home(dir.path().to_path_buf()).unwrap();
+    std::fs::create_dir_all(paths.lock_path().parent().unwrap()).unwrap();
+    let held = nyris_runtime::endpoint::lock(&paths.lock_path()).unwrap();
+    let hold = Duration::from_millis(1500);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(hold);
+        drop(held);
+    });
+    let started = Instant::now();
+    common::stop_daemons(&paths);
+    assert!(started.elapsed() >= hold, "{:?}", started.elapsed());
+    release.join().unwrap();
+}
+
 /// `daemon_bin` remplacé par un script `sh` exécutable qui lance `body`.
 #[cfg(unix)]
 fn script(home: &Home, body: &str) -> std::path::PathBuf {
