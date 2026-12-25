@@ -5841,6 +5841,8 @@ mod bar_tests {
                 })
             });
         }
+        // Titres écrits avant la version de départ : sinon leur écriture peut la suivre.
+        wait(&mut h, "titres écrits", |h| h.settled());
         FAKE.with(|f| *f.borrow_mut() = Some(Some(v1::ProbeState::Busy)));
         let before = version(&mut h);
         h.cx.dispatch_action(CloseTab);
