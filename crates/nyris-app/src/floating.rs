@@ -8,12 +8,15 @@
 
 use gpui::{
     App, Bounds, Context, CursorStyle, DragMoveEvent, Empty, Entity, FocusHandle, MouseButton,
-    MouseDownEvent, Pixels, Point, Render, Role, Size, Window, div, point, prelude::*, px, size,
+    MouseDownEvent, NavigationDirection, Pixels, Point, Render, Role, Size, Window, div, point,
+    prelude::*, px, size,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, TITLE_BAR_HEIGHT, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, TITLE_BAR_HEIGHT, WindowExt as _, h_flex, v_flex,
+};
 
-use crate::commands::ToggleFloatingTerminal;
+use crate::commands::{HistoryBack, HistoryForward, ToggleFloatingTerminal};
 use crate::shell::{STATUS_BAR_HEIGHT, pane_actions};
 use crate::space_doc::SpaceDoc;
 use crate::tab_area::TabArea;
@@ -28,7 +31,7 @@ const HEADER_HEIGHT: f32 = 28.;
 /// Coin de redimensionnement, en bas à droite.
 const GRIP: f32 = 12.;
 /// Bordure des régions F6 (`shell::region`), au-dessus et au-dessous de la barre d'état.
-const REGION_BORDERS: f32 = 4.;
+pub(crate) const REGION_BORDERS: f32 = 4.;
 
 pub struct Floating {
     pub(crate) workspace: Entity<TabArea>,
@@ -106,8 +109,13 @@ impl Floating {
         self.focus_handle.contains_focused(window, cx)
     }
 
-    fn grabbed(&mut self, event: &MouseDownEvent, window: &mut Window, _: &mut Context<Self>) {
-        let bounds = panel_bounds(window.viewport_size(), self.placed, self.maximized);
+    fn grabbed(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = panel_bounds(
+            window.viewport_size(),
+            status_bar(cx),
+            self.placed,
+            self.maximized,
+        );
         self.grab = Some((event.position, bounds));
     }
 
@@ -121,7 +129,7 @@ impl Floating {
             return;
         };
         let viewport = window.viewport_size();
-        let bottom = content_area(viewport).bottom();
+        let bottom = content_area(viewport, status_bar(cx)).bottom();
         let delta = event.event.position - from;
         let bounds = match event.drag(cx) {
             Grab::Move => Bounds::new(start.origin + delta, start.size),
@@ -134,17 +142,26 @@ impl Floating {
                 ),
             ),
         };
-        self.placed = Some(panel_bounds(viewport, Some(bounds), false));
+        self.placed = Some(panel_bounds(viewport, status_bar(cx), Some(bounds), false));
         self.maximized = false;
         cx.notify();
     }
 }
 
+/// Hauteur réservée en bas à la barre d'état : la barre au zoom de l'interface et les bordures de sa
+/// région ; rien quand elle est masquée.
+fn status_bar(cx: &App) -> f32 {
+    if !crate::status_bar::prefs(cx).visible {
+        return 0.;
+    }
+    f32::from(nyris_ui::zoom::scaled(STATUS_BAR_HEIGHT, cx)) + REGION_BORDERS
+}
+
 /// Zone de contenu d'une fenêtre de taille `window` : sous la barre de titre (boutons de la fenêtre,
-/// zone de glissement), au-dessus de la barre d'état (état du démon, « Réessayer »).
-fn content_area(window: Size<Pixels>) -> Bounds<Pixels> {
+/// zone de glissement, hauteur fixe), au-dessus des `status_bar` px réservés à la barre d'état.
+fn content_area(window: Size<Pixels>, status_bar: f32) -> Bounds<Pixels> {
     let top = f32::from(TITLE_BAR_HEIGHT);
-    let bottom = f32::from(window.height) - STATUS_BAR_HEIGHT - REGION_BORDERS;
+    let bottom = f32::from(window.height) - status_bar;
     Bounds::new(
         point(px(0.), px(top)),
         size(window.width, px((bottom - top).max(0.))),
@@ -157,10 +174,11 @@ fn content_area(window: Size<Pixels>) -> Bounds<Pixels> {
 /// minimum).
 pub(crate) fn panel_bounds(
     window: Size<Pixels>,
+    status_bar: f32,
     placed: Option<Bounds<Pixels>>,
     maximized: bool,
 ) -> Bounds<Pixels> {
-    let area = content_area(window);
+    let area = content_area(window, status_bar);
     let (top, ww, wh) = (
         f32::from(area.origin.y),
         f32::from(area.size.width),
@@ -193,7 +211,12 @@ pub(crate) fn panel_bounds(
 
 impl Render for Floating {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bounds = panel_bounds(window.viewport_size(), self.placed, self.maximized);
+        let bounds = panel_bounds(
+            window.viewport_size(),
+            status_bar(cx),
+            self.placed,
+            self.maximized,
+        );
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
         // Focus chez lui : bordure ambre, comme l'anneau des régions.
@@ -211,7 +234,7 @@ impl Render for Floating {
             .id("floating-header")
             .debug_selector(|| "floating-header".into())
             .flex_shrink_0()
-            .h(px(HEADER_HEIGHT))
+            .h(nyris_ui::zoom::scaled(HEADER_HEIGHT, cx))
             .pl_2()
             .pr_1()
             .gap_1()
@@ -278,6 +301,22 @@ impl Render for Floating {
             .track_focus(&self.focus_handle)
             // Rien ne passe aux panneaux de dessous (clic, survol qui donnerait le focus).
             .occlude()
+            // Il cache la racine de la coquille à la souris : ses boutons précédent et suivant
+            // remontent à l'historique par action, en capture (ses panneaux ne les voient pas).
+            .capture_any_mouse_down(|e, window, cx| {
+                let MouseButton::Navigate(dir) = e.button else {
+                    return;
+                };
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                if dir == NavigationDirection::Back {
+                    window.dispatch_action(Box::new(HistoryBack), cx);
+                } else {
+                    window.dispatch_action(Box::new(HistoryForward), cx);
+                }
+                cx.stop_propagation();
+            })
             .absolute()
             .left(bounds.origin.x)
             .top(bounds.origin.y)
@@ -306,46 +345,67 @@ mod tests {
 
     #[test]
     fn floating_bounds_clamped_to_min_and_window() {
+        // Réservé à la barre d'état montrée : la barre et les bordures de sa région.
+        const BAR: f32 = STATUS_BAR_HEIGHT + REGION_BORDERS;
         // Zone de contenu : sous la barre de titre (34 px), au-dessus de la barre d'état (28 px).
         let window = size(px(1200.), px(800.));
         // Défaut : 920 × 560, centré, bas à 36 px du haut de la barre d'état.
         assert_eq!(
-            panel_bounds(window, None, false),
+            panel_bounds(window, BAR, None, false),
             rect(140., 176., 920., 560.)
         );
         // Trop petit : le minimum ; trop haut : sous la barre de titre.
         assert_eq!(
-            panel_bounds(window, Some(rect(10., 10., 100., 50.)), false),
+            panel_bounds(window, BAR, Some(rect(10., 10., 100., 50.)), false),
             rect(10., 34., 420., 280.)
         );
         // Sorti à droite et en bas, ou à gauche et en haut : ramené dans la zone de contenu.
         assert_eq!(
-            panel_bounds(window, Some(rect(1000., 700., 500., 300.)), false),
+            panel_bounds(window, BAR, Some(rect(1000., 700., 500., 300.)), false),
             rect(700., 472., 500., 300.)
         );
         assert_eq!(
-            panel_bounds(window, Some(rect(-50., -20., 500., 300.)), false),
+            panel_bounds(window, BAR, Some(rect(-50., -20., 500., 300.)), false),
             rect(0., 34., 500., 300.)
         );
         // Plus grand que la zone : la zone, barres de titre et d'état découvertes.
         assert_eq!(
-            panel_bounds(window, Some(rect(0., 0., 3000., 2000.)), false),
+            panel_bounds(window, BAR, Some(rect(0., 0., 3000., 2000.)), false),
             rect(0., 34., 1200., 738.)
         );
         // Agrandi : 12 px de marge dans la zone, quelle que soit la position choisie.
         assert_eq!(
-            panel_bounds(window, Some(rect(10., 10., 500., 300.)), true),
+            panel_bounds(window, BAR, Some(rect(10., 10., 500., 300.)), true),
             rect(12., 46., 1176., 714.)
         );
         // Petite fenêtre : le défaut s'y loge, collé sous la barre de titre.
         assert_eq!(
-            panel_bounds(size(px(700.), px(500.)), None, false),
+            panel_bounds(size(px(700.), px(500.)), BAR, None, false),
             rect(0., 34., 700., 438.)
         );
         // Zone plus petite que le minimum : elle l'emporte.
         assert_eq!(
-            panel_bounds(size(px(300.), px(200.)), None, false),
+            panel_bounds(size(px(300.), px(200.)), BAR, None, false),
             rect(0., 34., 300., 138.)
         );
+    }
+
+    /// Barre d'état masquée : rien de réservé en bas ; agrandi, la marge du bas vaut celle du haut.
+    #[gpui::test]
+    fn hidden_status_bar_reserves_nothing(cx: &mut gpui::TestAppContext) {
+        use crate::status_bar::{Prefs, StatusPrefs};
+        let window = size(px(1200.), px(800.));
+        let maximized = |visible, cx: &mut gpui::TestAppContext| {
+            let reserved = cx.update(|cx| {
+                cx.set_global(StatusPrefs(Prefs {
+                    visible,
+                    ..Prefs::default()
+                }));
+                status_bar(cx)
+            });
+            panel_bounds(window, reserved, None, true)
+        };
+        assert_eq!(maximized(true, cx), rect(12., 46., 1176., 714.));
+        assert_eq!(maximized(false, cx), rect(12., 46., 1176., 742.));
     }
 }

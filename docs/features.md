@@ -177,16 +177,16 @@ Posé avant les écrans pour ne pas repeindre l'app deux fois.
 - [ ] Workspace "space" window (pop a workspace into its own window) — orca:src/renderer/space.html
 - [~] Session restore on relaunch: worktrees, splits, scrollback, focused tab — orca:src/main/persistence — J4a : une fenêtre (onglets, splits, onglet et panneau actifs, historique des terminaux), après un arrêt du démon comme après un redémarrage de la machine ; plusieurs fenêtres → J4c
 - [ ] Quick Open (Cmd-P) files — orca:src/renderer/src/components/editor
-- [ ] Worktree Jump Palette (Cmd-J) across all repos and hosts, filters, quick actions, create-worktree row — orca:src/renderer/src/components/cmd-j
+- [~] Worktree Jump Palette (Cmd-J) across all repos and hosts, filters, quick actions, create-worktree row — orca:src/renderer/src/components/cmd-j — J4d : espaces, projets, groupes, onglets, création, actions locales ; hôtes → J11, PR et git → J5, « needs you » → J6, fichiers → J9
 - [ ] New-tab omnibox (tabs, history, URLs, search engine) — orca:src/renderer/src/components/browser-pane
 - [ ] App rail (left icon rail) with customize, overflow, auto-hide — orca:src/renderer/src/components/app-rail
 - [ ] Right sidebar: file explorer, source control, checks, hosted review, ports, AI vault (session history), plugin panels — orca:src/renderer/src/components/right-sidebar
-- [ ] Status bar: accounts/usage roster, git blame, caffeinate, host connections, resources, workspace storage, updates, plugins — orca:src/renderer/src/components/status-bar
+- [~] Status bar: accounts/usage roster, git blame, caffeinate, host connections, resources, workspace storage, updates, plugins — orca:src/renderer/src/components/status-bar — J4d : cadre à éléments et Ressources ; comptes et usage → J6, git blame → J9, caffeinate → J6, connexions d'hôtes → J11, espace disque → J5, mises à jour → J14, plugins → J8
 - [~] Ctrl-Tab recent-tab order, next/prev tab across all types / same type — orca:src/main/keybindings — J4a : onglet suivant / précédent (⌘⇧] ⌘⇧[ sous macOS, Ctrl-PgSuiv / PgPréc partout) ; Ctrl-Tab et même sorte → J4b
-- [ ] Application menu (macOS dead-key handling, reload/devtools items, GPU acceleration about panel) — orca:src/main/menu
-- [ ] macOS two-finger history swipe — orca:native/macos-history-swipe [platform]
+- [~] Application menu (macOS dead-key handling, reload/devtools items, GPU acceleration about panel) — orca:src/main/menu — J4d : Fichier / Affichage / Fenêtre ; entrées de fenêtres → J4c ; touche morte : garde sur `NSMenu` posée sans condition de version (la sonde plante sans elle sous macOS 27.0.1), ^ puis e dans l'app à vérifier à la main ; Recharger / DevTools et panneau GPU écartés
+- [~] macOS two-finger history swipe — orca:native/macos-history-swipe [platform] — J4d : historique des espaces sur `MouseButton::Navigate` ; geste à deux doigts → J14
 - [ ] Per-window title status (needs-you indicator in window title) — orca:src/main/window
-- [ ] Secondary/companion window zoom, UI zoom — orca:src/main/window
+- [x] Secondary/companion window zoom, UI zoom — orca:src/main/window — J4d : zoom de l'interface ; zoom propre à une fenêtre compagne écarté
 
 ## J5 — Git, git graph et hébergeurs
 
@@ -726,7 +726,7 @@ Remote control of a desktop/server Orca; the desktop owns every agent. Routes in
 
 - [ ] Computer-use providers: macOS (Swift), Windows (PowerShell runtime), Linux (Python AT-SPI) — orca:native/computer-use-macos [platform]
 - [ ] Rust PTY host and Rust file-watcher sidecar — orca:native/orca-terminal-host
-- [ ] macOS: menu-bar app, notification status, keyboard layout, process footprint, socket owner, history swipe, dead-key menu fix, ShipIt scheduling — orca:native/menu-bar-macos [platform]
+- [~] macOS: menu-bar app, notification status, keyboard layout, process footprint, socket owner, history swipe, dead-key menu fix, ShipIt scheduling — orca:native/menu-bar-macos [platform] — J4d : dead-key menu fix (`crates/nyris-app/src/dead_key.rs`)
 - [ ] Windows: agent hook binary, CLI launcher, notifications, registry, security (DPAPI/ACL) — orca:native/windows-cli-launcher [platform]
 - [ ] Linux: launcher badge, Wayland/X11 clipboard — orca:native/linux-launcher-badge [platform]
 - [ ] Journal file lock, provider-exec (C exec shim) — orca:native/provider-exec

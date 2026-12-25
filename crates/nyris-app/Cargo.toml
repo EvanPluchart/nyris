@@ -36,6 +36,11 @@ tracing-subscriber.workspace = true
 url = "2.5.9"
 uuid.workspace = true
 
+# Garde de la touche morte du menu (`dead_key.rs`, sonde `tests/menu_dead_key.rs`) ; version déjà dans
+# l'arbre (Cargo.lock), MIT.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 # `test-util` : horloge suspendue (`start_paused`) pour les échéances du lien.
@@ -45,3 +50,7 @@ tokio = { workspace = true, features = ["test-util"] }
 # par `gpui_platform`.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui_platform_apple = { version = "=0.3.0", features = ["font-kit"] }
+
+[[test]]
+name = "menu_dead_key"
+harness = false

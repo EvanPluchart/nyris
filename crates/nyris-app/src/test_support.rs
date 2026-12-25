@@ -214,6 +214,9 @@ pub(crate) async fn fake_daemon_with(
     .await
 }
 
+/// Code d'erreur qu'une réponse de `fake_daemon_answering` porte pour n'être jamais envoyée.
+pub(crate) const NO_REPLY: &str = "test:no-reply";
+
 /// Faux démon qui annonce `capabilities`, puis répond `answer(méthode)` à chaque requête.
 pub(crate) async fn fake_daemon_answering(
     paths: Paths,
@@ -245,9 +248,14 @@ pub(crate) async fn fake_daemon_answering(
             kind: Some(Frame::Request(req)),
         })) = read_frame::<_, Envelope>(&mut s).await
         {
+            let result = answer(req.method.as_ref());
+            // Requête laissée sans réponse (un document qui tarde).
+            if matches!(&result, v1::response::Result::Error(e) if e.code == NO_REPLY) {
+                continue;
+            }
             let reply = Frame::Response(v1::Response {
                 id: req.id,
-                result: Some(answer(req.method.as_ref())),
+                result: Some(result),
             });
             if write_frame(&mut s, &Envelope { kind: Some(reply) })
                 .await

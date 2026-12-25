@@ -101,6 +101,8 @@ pub(crate) struct Init {
     pub project_id: String,
     pub spaces: Vec<(String, Choice)>,
     pub preview: Result<v1::CreatePreview, String>,
+    /// Texte du champ « Nom » à l'ouverture.
+    pub name: String,
 }
 
 impl Init {
@@ -136,6 +138,7 @@ impl Init {
             project_id: project_id.into(),
             spaces,
             preview,
+            name: String::new(),
         }
     }
 }
@@ -171,15 +174,23 @@ pub fn new_workspace(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>
         return;
     };
     let project = menu::project(shell, window, cx).map(|p| p.id);
-    open(shell, project, model::worktree_supported(&conn), window, cx);
+    open(
+        shell,
+        project,
+        None,
+        model::worktree_supported(&conn),
+        window,
+        cx,
+    );
 }
 
 /// Ouvre le dialogue sur `project_id` (`None`, ou projet sans emplacement : celui de l'espace
-/// affiché), aperçu lu d'abord ; refusé, le dialogue le dit. `supported` : l'appelant a vu `CAP_WORKTREE` (C13) ; sinon un
-/// toast, aucun dialogue.
+/// affiché), aperçu lu d'abord ; refusé, le dialogue le dit. `name` remplit « Nom » (palette ⌘J).
+/// `supported` : l'appelant a vu `CAP_WORKTREE` (C13) ; sinon un toast, aucun dialogue.
 pub fn open(
     shell: &Shell,
     project_id: Option<String>,
+    name: Option<String>,
     supported: bool,
     window: &mut Window,
     cx: &mut Context<Shell>,
@@ -214,8 +225,10 @@ pub fn open(
         return;
     };
     let launch = launcher(cx.weak_entity(), conn.clone());
+    let name = name.unwrap_or_default();
     let req = v1::WorkspaceCreatePreview {
         project_id: project.clone(),
+        name: name.clone(),
         ..Default::default()
     };
     cx.spawn_in(window, async move |_, cx| {
@@ -226,7 +239,8 @@ pub fn open(
         cx.update(|window, cx| {
             // Un autre dialogue ouvert pendant la lecture : il garde la place.
             if !window.has_active_dialog(cx) {
-                let init = Init::new(&snap, &project, preview.map_err(|e| error_text(&e)));
+                let mut init = Init::new(&snap, &project, preview.map_err(|e| error_text(&e)));
+                init.name = name;
                 show(init, Some(conn), launch, window, cx);
             }
         })
@@ -580,6 +594,11 @@ impl NewWorkspace {
             search: Task::ready(()),
             _subs: subs,
         };
+        if !init.name.is_empty() {
+            view.form.name.clone_from(&init.name);
+            view.name
+                .update(cx, |i, cx| i.set_value(init.name, window, cx));
+        }
         match init.preview {
             Ok(preview) => view.set_preview(preview, window, cx),
             Err(e) => view.preview_error = Some(e),
@@ -1808,13 +1827,33 @@ pub(crate) mod tests {
         );
     }
 
+    /// Ouvert avec un nom (⌘J, « Créer l'espace ») : le champ « Nom » le porte (texte, pas
+    /// indication), le premier aperçu le demande, « Créer » l'envoie.
+    #[gpui::test]
+    fn open_prefills_name(cx: &mut TestAppContext) {
+        let (conn, _dir, asked) = fake_with(cx, &WORKTREE, |_| None);
+        let (shell, cx) = shell_on(cx, conn, "w2");
+        OPEN.with(|c| c.borrow_mut().take());
+        shell.update_in(cx, |s, window, cx| {
+            open(s, None, Some("feature-x".into()), true, window, cx)
+        });
+        wait_for(cx, "dialogue ouvert", dialog_open);
+        let view = OPEN.with(|c| c.borrow().clone()).expect("dialogue");
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.name.read(cx).value(), "feature-x");
+            assert_eq!(v.request().name, "feature-x");
+            assert_eq!(v.project_id, "p-orca");
+        });
+        assert_eq!(previews(&asked)[0].name, "feature-x");
+    }
+
     /// L'opener appelé avec `supported = false` (C13) : un toast, aucun dialogue, aucune requête.
     #[gpui::test]
     fn no_capability_shows_toast(cx: &mut TestAppContext) {
         let (conn, _dir) = fake(cx, &WORKTREE);
         let (shell, cx) = shell_on(cx, conn, "w2");
         shell.update_in(cx, |s, window, cx| {
-            open(s, Some("p-orca".into()), false, window, cx)
+            open(s, Some("p-orca".into()), None, false, window, cx)
         });
         frame(cx);
         assert!(!dialog_open(cx));

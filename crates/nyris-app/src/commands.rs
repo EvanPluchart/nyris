@@ -6,17 +6,29 @@ actions!(
     nyris,
     [
         OpenPalette,
+        OpenJumpPalette,
         OpenSettings,
         OpenKeybindings,
         OpenKeybindingsFile,
         ToggleSidebar,
+        ToggleStatusBar,
         FocusNextRegion,
         FocusPrevRegion,
         ThemeSystem,
         ThemeLight,
         ThemeDark,
         RetryDaemon,
+        ResetLayout,
         CloseWindow,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullScreen,
+        BringAllToFront,
+        HistoryBack,
+        HistoryForward,
         Quit,
         NewTerminal,
         CloseTab,
@@ -167,10 +179,22 @@ pub fn commands() -> Vec<CommandInfo> {
             &["raccourcis", "json", "éditer"],
         ),
         command(
+            OpenJumpPalette,
+            "Palette de saut",
+            "Général",
+            &["espace", "onglet", "aller", "worktree"],
+        ),
+        command(
             RetryDaemon,
             "Réessayer la connexion au démon",
             "Général",
             &["reconnecter", "démon", "connexion"],
+        ),
+        command(
+            ResetLayout,
+            "Réinitialiser une disposition illisible…",
+            "Général",
+            &["disposition", "onglets", "réparer", "illisible"],
         ),
         command(
             Quit,
@@ -181,14 +205,71 @@ pub fn commands() -> Vec<CommandInfo> {
         command(
             ToggleSidebar,
             "Afficher ou masquer la barre de gauche",
-            "Fenêtre",
+            "Fenêtres",
             &["panneau", "latérale", "sidebar"],
+        ),
+        command(
+            ToggleStatusBar,
+            "Afficher ou masquer la barre d'état",
+            "Fenêtres",
+            &["statut", "ressources", "démon", "status bar"],
         ),
         command(
             CloseWindow,
             "Fermer la fenêtre",
-            "Fenêtre",
+            "Fenêtres",
             &["quitter", "close"],
+        ),
+        command(ZoomIn, "Zoom avant", "Fenêtres", &["interface", "agrandir"]),
+        command(
+            ZoomOut,
+            "Zoom arrière",
+            "Fenêtres",
+            &["interface", "réduire"],
+        ),
+        command(
+            ZoomReset,
+            "Taille réelle",
+            "Fenêtres",
+            &["interface", "100 %"],
+        ),
+        // Fenêtre système (menu « Fenêtre » de macOS) : ⌘M et ⌃⌘F sous macOS seulement.
+        command(
+            MinimizeWindow,
+            "Réduire la fenêtre",
+            "Fenêtres",
+            &["minimiser", "dock", "minimize"],
+        ),
+        command(
+            ZoomWindow,
+            "Zoom de la fenêtre",
+            "Fenêtres",
+            &["agrandir", "maximiser", "zoom"],
+        ),
+        command(
+            ToggleFullScreen,
+            "Plein écran",
+            "Fenêtres",
+            &["fullscreen", "écran"],
+        ),
+        command(
+            BringAllToFront,
+            "Tout ramener au premier plan",
+            "Fenêtres",
+            &["fenêtres", "devant", "front"],
+        ),
+        // Sans raccourci : ⌘⌥← / → est « région » (J1) ; boutons précédent et suivant de la souris.
+        command(
+            HistoryBack,
+            "Revenir à l'espace précédent",
+            "Fenêtres",
+            &["historique", "retour", "précédent"],
+        ),
+        command(
+            HistoryForward,
+            "Avancer dans l'historique des espaces",
+            "Fenêtres",
+            &["historique", "avancer", "suivant"],
         ),
         command(
             FocusNextRegion,
@@ -851,6 +932,35 @@ pub fn tab_bar_commands() -> Vec<CommandInfo> {
     }]
 }
 
+/// Clavier de la palette de saut (`jump::`, contexte `JumpPalette`) : rangé dans l'éditeur des
+/// raccourcis, jamais dans la palette.
+pub fn jump_commands() -> Vec<CommandInfo> {
+    use crate::jump::{NextFilter, PrevFilter, SelectNext, SelectPrev};
+    let command = |action: Box<dyn Action>, label| CommandInfo {
+        action,
+        label,
+        category: "Palette de saut",
+        keywords: &[],
+    };
+    vec![
+        command(Box::new(SelectNext), "Ligne suivante"),
+        command(Box::new(SelectPrev), "Ligne précédente"),
+        command(Box::new(NextFilter), "Filtre suivant"),
+        command(Box::new(PrevFilter), "Filtre précédent"),
+    ]
+}
+
+/// Clavier de la barre d'état (`status_bar::`, contexte `StatusBar`) : rangé dans l'éditeur des
+/// raccourcis, jamais dans la palette.
+pub fn status_bar_commands() -> Vec<CommandInfo> {
+    vec![CommandInfo {
+        action: Box::new(crate::status_bar::OpenMenu),
+        label: "Menu de la barre d'état",
+        category: "Fenêtres",
+        keywords: &[],
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -899,6 +1009,12 @@ mod tests {
         // barre… » et « Effacer les filtres » (J3d).
         let projets = list.iter().filter(|c| c.category == "Projets").count();
         assert_eq!(projets, 47);
+        // Barre de gauche, barre d'état, fermer la fenêtre, zoom avant, arrière, taille réelle,
+        // réduire, zoom de la fenêtre, plein écran, tout ramener au premier plan, historique des
+        // espaces (2).
+        let fenetres = list.iter().filter(|c| c.category == "Fenêtres").count();
+        assert_eq!(fenetres, 12);
+        assert!(list.iter().all(|c| c.category != "Fenêtre"));
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

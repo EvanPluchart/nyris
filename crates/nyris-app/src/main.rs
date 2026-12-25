@@ -3,8 +3,11 @@
 mod commands;
 mod daemon_link;
 mod daemon_state;
+mod dead_key;
 mod floating;
 mod gpui_tokio;
+mod history;
+mod jump;
 mod keymap;
 mod menus;
 mod palette;
@@ -15,6 +18,7 @@ mod settings_window;
 mod shell;
 mod sidebar;
 mod space_doc;
+mod status_bar;
 mod tab_area;
 mod tab_bar;
 mod tab_drag;
@@ -85,10 +89,14 @@ fn main() -> ExitCode {
             gpui_tokio::init(cx);
             // Thème appliqué avant la fenêtre : pas de première image dans le mauvais mode.
             nyris_ui::init(cx, app_settings.settings.theme, &paths.themes_dir());
+            // Zoom de l'interface avant la fenêtre : pas de première image à 100 %.
+            nyris_ui::zoom::set_ui_zoom(app_settings.settings.ui_zoom().0, cx);
             terminal::theme::watch_themes(paths.terminal_themes_dir(), cx);
             // Après `watch_themes` : la palette « Externe » s'ajoute aux thèmes déjà posés.
             terminal::external_palette::watch_external(cx);
             cx.set_global(app_settings);
+            // Avant la liaison au démon, qui les observe (relevé des ressources).
+            status_bar::install(cx);
             // Raccourcis avant les menus : macOS y affiche ceux déjà liés.
             keymap::install_defaults(cx);
             cx.set_global(keymap::KeymapPath(keybindings_path.clone()));
@@ -98,6 +106,11 @@ fn main() -> ExitCode {
             // fenêtre pour s'afficher en toast.
             let keymap_errors = keymap::load_keymap(&keybindings_path, cx);
             keymap::watch_layout(cx);
+            // Avant les menus : une frappe morte ne doit pas faire planter `NSMenu` (macOS 27).
+            #[cfg(target_os = "macos")]
+            if !dead_key::install() {
+                tracing::warn!("garde de la touche morte du menu non posée");
+            }
             menus::init(cx);
             // Fermer la fenêtre principale quitte l'app (et ferme Réglages) ; fermer Réglages, non.
             // Le démon, détaché, continue.

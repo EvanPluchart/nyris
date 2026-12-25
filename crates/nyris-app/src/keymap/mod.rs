@@ -249,6 +249,19 @@ mod tests {
         // Tab non plus (Ctrl-Tab, Ctrl-Maj-Tab : onglets récents).
         assert!(fires("ctrl-tab", "ctrl-tab", &fr));
         assert!(fires("ctrl-shift-tab", "ctrl-shift-tab", &fr));
+        // ⌘J (J4d) : une lettre, même touche en AZERTY.
+        assert!(fires("cmd-j", "cmd-j", &fr));
+        assert!(fires("ctrl-n", "ctrl-n", &fr));
+        // Menu de la barre d'état (J4d) : touche de fonction, hors disposition.
+        assert!(fires("shift-f10", "shift-f10", &fr));
+        assert!(fires("menu", "menu", &fr));
+        // Zoom de l'interface (J4d) : ⌘0 par la rangée des chiffres (à), ⌘= et ⌘- sur leurs touches.
+        assert!(fires("cmd-à", "cmd-0", &fr));
+        assert!(fires("cmd-=", "cmd-=", &fr));
+        assert!(fires("cmd--", "cmd--", &fr));
+        // Menu « Fenêtre » (J4d) : des lettres, mêmes touches en AZERTY.
+        assert!(fires("cmd-m", "cmd-m", &fr));
+        assert!(fires("ctrl-cmd-f", "ctrl-cmd-f", &fr));
         assert!(!fires("cmd-*", "cmd-shift-]", &fr));
         let us = gpui::DummyKeyboardMapper;
         assert!(!fires("cmd-}", "cmd-shift-]", &us));
@@ -323,7 +336,7 @@ mod tests {
         assert!(!uses_key_equivalents(Os::Linux, "cmd-1"));
         assert!(!uses_key_equivalents(Os::Windows, "ctrl-1"));
         assert!(!uses_key_equivalents(Os::Linux, "cmd-}"));
-        // Les défauts concernés : ⌘0 (police), ⌘1–9 (espaces), Ctrl-1–9 (onglets), ⌘{ ⌘} (onglet
+        // Les défauts concernés : ⌘0 (zoom, police), ⌘1–9 (espaces), Ctrl-1–9 (onglets), ⌘{ ⌘} (onglet
         // précédent, suivant), ⌘[ ⌘] (panneau, dans un terminal et dans une vue), ⌘⌥[ ⌘⌥] (onglet de
         // même sorte) ; aucun hors macOS.
         let mapped = |os| {
@@ -336,6 +349,8 @@ mod tests {
             keys
         };
         let mut expected: Vec<String> = (0..10).map(|n| format!("cmd-{n}")).collect();
+        // ⌘0 deux fois : `ZoomReset` partout, `FontSizeReset` dans un terminal.
+        expected.push("cmd-0".into());
         expected.extend((1..10).map(|n| format!("ctrl-{n}")));
         expected.extend(
             [

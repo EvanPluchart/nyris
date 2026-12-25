@@ -811,3 +811,11 @@ Chaque décision porte son coût si elle est fausse.
   terminal (contexte `ViewSlot`), pas dans `Terminal` seulement : ⌘W y ferme cette vue, sans confirmation même
   dans un onglet épinglé, comme le dernier panneau d'un terminal. La place ne contient aucun `Input`, la raison
   du contexte `Terminal` (Outdent / Indent du kit sur ⌘[ ⌘]) ne s'y applique pas.
+- **§5.10, table des raccourcis (C22, J4d T4)** : deux lignes s'ajoutent, sous macOS seulement : « Réduire la
+  fenêtre » `cmd-m` et « Plein écran » `ctrl-cmd-f` (conventions du menu « Fenêtre » de macOS). Rien sous Linux et
+  Windows : Ctrl-M est Entrée dans un terminal, F11 reste aux programmes. `defaults_cover_spec_table` les vérifie.
+- **§5.14, palette ⌘J et `aria_active_descendant` (J4d T1)** : gpui et gpui-kit ne peuvent pas l'exprimer, car gpui ne
+  l'honore que sous un ancêtre focalisé, et le champ focalisé du `Command` du kit est voisin de la liste, pas son
+  ancêtre. Chaque ligne expose son nom (« libellé, détail ») et son état sélectionné ; l'annonce de la ligne
+  surlignée est une vérification à la main sous VoiceOver, listée dans le coffre (« Nyris - J4 vérifications
+  manuelles »).
