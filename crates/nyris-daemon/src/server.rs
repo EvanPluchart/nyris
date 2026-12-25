@@ -1062,8 +1062,8 @@ fn status(state: &State) -> v1::Status {
         host_id: state.host_id.clone(),
         started_at_ms: state.started_at_ms,
         pty_host_alive: *state.pty_host_alive.borrow(),
-        // Ressources : pas encore lues (0 = inconnu).
-        ..Default::default()
+        resident_bytes: crate::memory::resident_bytes(),
+        terminals_live: state.terminals.live_count(),
     }
 }
 
@@ -1195,6 +1195,20 @@ mod tests {
         close.await.unwrap();
         assert_eq!(late.await.unwrap().unwrap_err().code, "db");
         assert_eq!(gate.run(async {}).await.unwrap_err().code, "db");
+    }
+
+    /// Deux terminaux, un sorti : un seul vivant dans `Status`, et la mémoire du démon lue.
+    #[tokio::test]
+    async fn status_counts_live_terminals() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = bare_state(dir.path());
+        for id in ["a", "b"] {
+            crate::terminals::tests::add_live(&state.terminals, id);
+        }
+        crate::terminals::tests::set_exit(&state.terminals, "b", 0);
+        let status = status(&state);
+        assert_eq!(status.terminals_live, 1);
+        assert!(status.resident_bytes > 0);
     }
 
     /// État du démon sans pty-host ni écoute, base sous `dir`.
