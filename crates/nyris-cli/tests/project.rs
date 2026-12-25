@@ -20,7 +20,7 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use nyris_protocol::v1::ClientKind;
 use nyris_runtime::client::connect;
 use nyris_runtime::endpoint::{Liveness, probe};
-use nyris_runtime::{Paths, layout, token};
+use nyris_runtime::{Paths, layout, tabs, token};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -226,9 +226,11 @@ fn term_new_in_workspace() {
     assert_eq!(term["workspace_id"], json!(ws));
     assert_eq!(term["background"], json!(true));
 
-    let (_, tree) = home.layout(&layout::workspace_layout(&ws));
-    let tree = layout::parse(&tree).unwrap().unwrap();
-    assert_eq!(tree.panes(), [id]);
+    // Un onglet, de ce seul terminal.
+    let (_, doc) = home.layout(&layout::workspace_layout(&ws));
+    let doc = tabs::parse_doc(&doc).unwrap().unwrap();
+    assert_eq!(doc.tabs.len(), 1, "{doc:?}");
+    assert_eq!(doc.active_tab().unwrap().tree.panes(), [id]);
     assert_eq!(home.layout(layout::MAIN), main, "principale modifiée");
 
     // `--background` n'a pas de sens dans un espace.

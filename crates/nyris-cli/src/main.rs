@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use nyris_protocol::term::{logical_lines, modes::ALT_SCREEN};
 use nyris_protocol::v1::{self, ClientKind};
 use nyris_runtime::Paths;
 use nyris_runtime::client::{ClientError, TerminalUpdate, connect, ensure_daemon};
-use nyris_runtime::layout;
+use nyris_runtime::layout::{self, Axis};
+use nyris_runtime::tabs;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -106,9 +107,19 @@ enum ProjectCommand {
     },
 }
 
+/// Sens d'une scission, `nyris term new --split`.
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+enum Split {
+    /// À droite du panneau actif
+    Right,
+    /// Sous le panneau actif
+    Down,
+}
+
 #[derive(Subcommand)]
 enum TermCommand {
-    /// Ouvre un shell dans DOSSIER (dossier courant par défaut) et affiche son identifiant
+    /// Ouvre un shell dans DOSSIER (dossier courant par défaut), en nouvel onglet, et affiche son
+    /// identifiant
     New {
         #[arg(value_name = "DOSSIER")]
         dir: Option<PathBuf>,
@@ -118,6 +129,12 @@ enum TermCommand {
         /// Dans l'espace de travail ID (dossier de l'espace par défaut), ajouté à sa disposition
         #[arg(long, value_name = "ID", conflicts_with = "background")]
         workspace: Option<String>,
+        /// Dans l'onglet actif, à côté du panneau actif, au lieu d'un nouvel onglet
+        #[arg(long, value_enum, value_name = "SENS", conflicts_with = "background")]
+        split: Option<Split>,
+        /// Titre du nouvel onglet (sans effet avec --split ni face à un démon sans onglets)
+        #[arg(long, value_name = "TITRE")]
+        title: Option<String>,
         /// Sortie lisible par une machine (JSON)
         #[arg(long)]
         json: bool,
@@ -259,6 +276,8 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
             dir,
             background,
             workspace,
+            split,
+            title,
             json,
         } => {
             if workspace.is_some() && !conn.supports(nyris_protocol::CAP_LAYOUT_WORKSPACE) {
@@ -282,19 +301,22 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
             let name = workspace
                 .as_deref()
                 .map_or_else(String::new, layout::workspace_layout);
-            // Lue avant la création : une disposition illisible n'est jamais écrasée (ni un espace
-            // inconnu doté d'un terminal orphelin).
+            let tabs = conn.supports(nyris_protocol::CAP_LAYOUT_TABS);
+            // Lue et essayée avant la création : une disposition illisible, trop récente ou v2 face à
+            // un démon sans onglets n'est jamais écrasée (ni un espace inconnu doté d'un terminal
+            // orphelin).
             let layout = if background {
                 None
             } else {
                 let layout = within(REQUEST_TIMEOUT, conn.layout_get_in(&name)).await?;
-                layout::parse(&layout.tree_json)?;
+                next_doc(&layout.tree_json, "probe", split, title.as_deref(), tabs)?;
                 Some(layout)
             };
             let create = v1::TerminalCreate {
                 cwd,
                 background,
                 workspace_id: workspace.unwrap_or_default(),
+                tab_title: title.clone().unwrap_or_default(),
                 ..Default::default()
             };
             let id = within(CREATE_TIMEOUT, conn.terminal_create(create)).await?;
@@ -308,7 +330,9 @@ async fn term(paths: &Paths, action: TermCommand) -> Result<(), Box<dyn Error>> 
                     )
                     .await
                 };
-                if let Err(e) = add_to_layout(&id, layout, get, set).await {
+                if let Err(e) =
+                    add_to_layout(&id, split, title.as_deref(), tabs, layout, get, set).await
+                {
                     // Le terminal existe : son identifiant permet de le retrouver (ou de le tuer).
                     let id = printable(&id);
                     return Err(
@@ -727,10 +751,13 @@ async fn retry_busy<F: Future<Output = Result<(), ClientError>>>(
     }
 }
 
-/// `id` ajouté à la disposition `layout` et écrit à sa version ; refusé (`conflict` : un autre client
-/// l'a changée entre-temps), relue et réessayé, `LAYOUT_TRIES` fois en tout.
+/// `id` ajouté à la disposition `layout` (voir `next_doc`) et écrit à sa version ; refusé (`conflict` :
+/// un autre client l'a changée entre-temps), relue et réessayé, `LAYOUT_TRIES` fois en tout.
 async fn add_to_layout<G, S>(
     id: &str,
+    split: Option<Split>,
+    title: Option<&str>,
+    tabs: bool,
     mut layout: v1::Layout,
     mut get: impl FnMut() -> G,
     mut set: impl FnMut(String, u64) -> S,
@@ -741,14 +768,74 @@ where
 {
     let mut tries = 1;
     loop {
-        let tree = layout::to_json(&layout::add_pane(layout::parse(&layout.tree_json)?, id));
-        match set(tree, layout.version).await {
+        let doc = next_doc(&layout.tree_json, id, split, title, tabs)?;
+        match set(doc, layout.version).await {
             Err(e) if tries < LAYOUT_TRIES && is_conflict(e.as_ref()) => {
                 tries += 1;
                 layout = get().await?;
             }
             r => return r.map(drop),
         }
+    }
+}
+
+/// Document à écrire une fois le terminal `id` ajouté au document enregistré `stored`.
+///
+/// Démon à onglets (`tabs`) : sans `split`, un onglet actif en fin de barre, titré `title` ; avec,
+/// le panneau à droite ou sous le panneau actif de l'onglet actif (sans onglet actif : un onglet). Un
+/// terminal déjà placé (autre client, essai relancé après `conflict`) est seulement activé. Tout le
+/// reste du document (onglets, épingles, clés d'une version future) est réécrit tel quel.
+///
+/// Sans onglets : arbre nu comme en J2, scindé à droite (`split` : `down` pour dessous), jamais de
+/// document v2 ; un v2 déjà là est refusé. Illisible ou plus récent : refusé dans les deux cas.
+fn next_doc(
+    stored: &str,
+    id: &str,
+    split: Option<Split>,
+    title: Option<&str>,
+    tabs: bool,
+) -> Result<String, String> {
+    if !tabs {
+        if layout::doc_version(stored) >= 2 {
+            return Err("démon trop ancien : onglets et fenêtres indisponibles. \
+                        Redémarrer le démon : nyris daemon stop"
+                .into());
+        }
+        let tree = layout::parse(stored).map_err(|e| e.to_string())?;
+        return Ok(layout::to_json(&split_pane(tree, id, split)));
+    }
+    let mut doc = tabs::parse_doc(stored)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    // Onglet actif, à défaut le premier (`active` absent ou périmé).
+    let current = doc.active_tab().or(doc.tabs.first()).map(|t| t.id.clone());
+    match (split, current) {
+        (Some(split), Some(current)) if doc.tab_of(id).is_none() => {
+            if let Some(tab) = doc.tab_mut(&current) {
+                tab.tree = split_pane(Some(tab.tree.clone()), id, Some(split));
+            }
+            doc.activate(&current);
+        }
+        _ => doc = tabs::add_tab(Some(doc), id, title, None),
+    }
+    Ok(tabs::to_json_doc(&doc))
+}
+
+/// `tree` avec `id`, actif, à droite (par défaut) ou sous le panneau actif ; sans panneau actif, à
+/// droite de tout ou, sous : sous le dernier panneau.
+fn split_pane(tree: Option<layout::Node>, id: &str, split: Option<Split>) -> layout::Node {
+    match (split, tree) {
+        (Some(Split::Down), Some(mut root)) => {
+            let below = root
+                .active()
+                .or_else(|| root.panes().last().copied())
+                .map(str::to_owned);
+            if let Some(below) = below {
+                root.insert(&below, id, Axis::V);
+            }
+            root
+        }
+        (_, tree) => layout::add_pane(tree, id),
     }
 }
 
@@ -811,7 +898,7 @@ mod tests {
 
     /// Une autre écriture (`x` ajouté par l'app) entre la lecture et l'écriture : refusée, relue,
     /// réécrite à la nouvelle version ; les deux panneaux finissent dans l'arbre. Toujours refusée :
-    /// 3 essais, puis l'erreur.
+    /// 3 essais, puis l'erreur. Démon sans onglets : arbre nu, comme en J2.
     #[tokio::test]
     async fn term_new_retries_on_conflict() {
         let first = stored(json!({"terminal": "a", "active": true}), 1);
@@ -829,7 +916,9 @@ mod tests {
             let r = if version == 1 { Err(conflict()) } else { Ok(3) };
             async move { r }
         };
-        add_to_layout("n", first.clone(), get, set).await.unwrap();
+        add_to_layout("n", None, None, false, first.clone(), get, set)
+            .await
+            .unwrap();
         assert_eq!(sets.len(), 2);
         assert_eq!(sets[1].1, 2);
         let tree = layout::parse(&sets[1].0).unwrap().unwrap();
@@ -845,11 +934,184 @@ mod tests {
             calls += 1;
             async { Err::<u64, _>(conflict()) }
         };
-        let err = add_to_layout("n", first.clone(), get, set)
+        let err = add_to_layout("n", None, None, false, first.clone(), get, set)
             .await
             .unwrap_err();
         assert!(is_conflict(err.as_ref()), "{err}");
         assert_eq!(calls, LAYOUT_TRIES);
+    }
+
+    /// Avec onglets : l'onglet `x` d'une autre écriture survit à la relecture, `n` s'y ajoute.
+    #[tokio::test]
+    async fn term_new_retry_keeps_other_tabs() {
+        let first = stored(tabbed(&[("A", "a")], "A"), 1);
+        let moved = stored(tabbed(&[("A", "a"), ("t-x", "x")], "t-x"), 2);
+        let mut sets = Vec::new();
+        let get = || {
+            let moved = moved.clone();
+            async move { Ok(moved) }
+        };
+        let set = |tree: String, version| {
+            sets.push((tree, version));
+            let r = if version == 1 { Err(conflict()) } else { Ok(3) };
+            async move { r }
+        };
+        add_to_layout("n", None, None, true, first, get, set)
+            .await
+            .unwrap();
+        let doc = doc_of(&sets[1].0);
+        assert_eq!(tab_ids(&doc), ["A", "t-x", "t-n"]);
+        assert_eq!(doc.active.as_deref(), Some("t-n"));
+    }
+
+    /// Document v2 : les onglets `tabs` (identifiant, terminal), l'actif `active`.
+    fn tabbed(tabs: &[(&str, &str)], active: &str) -> Value {
+        let tabs: Vec<_> = tabs
+            .iter()
+            .map(|(id, t)| json!({"id": id, "tree": {"terminal": t, "active": true}}))
+            .collect();
+        json!({"v": 2, "tabs": tabs, "active": active})
+    }
+
+    fn doc_of(json: &str) -> tabs::Doc {
+        tabs::parse_doc(json).unwrap().unwrap()
+    }
+
+    fn tab_ids(doc: &tabs::Doc) -> Vec<&str> {
+        doc.tabs.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    fn tree_json(doc: &tabs::Doc, tab: &str) -> Value {
+        serde_json::from_str(&layout::to_json(&doc.tab(tab).unwrap().tree)).unwrap()
+    }
+
+    #[test]
+    fn new_opens_tab_with_cap() {
+        // Arbre nu d'un démon J3 : un seul onglet, puis le nouveau, actif.
+        let stored = json!({"terminal": "a", "active": true}).to_string();
+        let out = next_doc(&stored, "b", None, None, true).unwrap();
+        assert_eq!(layout::doc_version(&out), 2);
+        let doc = doc_of(&out);
+        assert_eq!(tab_ids(&doc), ["t-a", "t-b"]);
+        assert_eq!(doc.active.as_deref(), Some("t-b"));
+        assert_eq!(doc.tabs[1].label, None);
+        // Disposition encore vide : premier onglet.
+        let doc = doc_of(&next_doc("", "a", None, None, true).unwrap());
+        assert_eq!(tab_ids(&doc), ["t-a"]);
+        // `--title` : titre de création de l'onglet.
+        let doc = doc_of(&next_doc(&stored, "b", None, Some("Dev"), true).unwrap());
+        assert_eq!(doc.tabs[1].label.as_deref(), Some("Dev"));
+    }
+
+    #[test]
+    fn split_right_stays_in_active_tab() {
+        let stored = tabbed(&[("A", "a"), ("B", "b")], "B").to_string();
+        let out = next_doc(&stored, "c", Some(Split::Right), None, true).unwrap();
+        let doc = doc_of(&out);
+        assert_eq!(tab_ids(&doc), ["A", "B"]);
+        assert_eq!(doc.active.as_deref(), Some("B"));
+        assert_eq!(doc.tab("B").unwrap().tree.panes(), ["b", "c"]);
+        assert_eq!(doc.tab("B").unwrap().tree.active(), Some("c"));
+        assert_eq!(doc.tab("A"), doc_of(&stored).tab("A"));
+        // `--split down` : sous le panneau actif, axe vertical.
+        let out = next_doc(&stored, "c", Some(Split::Down), Some("ignoré"), true).unwrap();
+        let doc = doc_of(&out);
+        assert_eq!(
+            tree_json(&doc, "B"),
+            json!({"split": "v", "children": [{"terminal": "b"}, {"terminal": "c", "active": true}]})
+        );
+        assert_eq!(doc.tab("B").unwrap().label, None);
+        // Pas de document ni d'onglet actif : un premier onglet.
+        let doc = doc_of(&next_doc("", "a", Some(Split::Down), None, true).unwrap());
+        assert_eq!(tab_ids(&doc), ["t-a"]);
+    }
+
+    /// Un essai relancé après `conflict`, l'app ayant adopté `c` entre-temps : pas de second panneau.
+    #[test]
+    fn retry_does_not_duplicate_pane() {
+        let stored = tabbed(&[("A", "a"), ("t-c", "c")], "A").to_string();
+        for split in [None, Some(Split::Right), Some(Split::Down)] {
+            let doc = doc_of(&next_doc(&stored, "c", split, None, true).unwrap());
+            assert_eq!(tab_ids(&doc), ["A", "t-c"]);
+            assert_eq!(doc.tab("A").unwrap().tree.panes(), ["a"]);
+            assert_eq!(doc.tab("t-c").unwrap().tree.panes(), ["c"]);
+            assert_eq!(doc.active.as_deref(), Some("t-c"));
+        }
+    }
+
+    /// Ni onglet, ni épinglage, ni clé d'une version future ne se perd à la réécriture.
+    #[test]
+    fn next_doc_keeps_everything_else() {
+        let stored = json!({
+            "v": 2, "future": {"k": 1}, "active": "A", "mru": ["B", "A"],
+            "tabs": [
+                {"id": "A", "tree": {"terminal": "a", "active": true}, "pinned": true,
+                 "title": "Ma", "color": "chartreuse", "window": "w1", "extra": [1]},
+                {"id": "B", "tree": {"terminal": "b", "active": true}, "unread": true},
+            ],
+        })
+        .to_string();
+        for split in [None, Some(Split::Right)] {
+            let out: Value =
+                serde_json::from_str(&next_doc(&stored, "c", split, None, true).unwrap()).unwrap();
+            assert_eq!(out["future"], json!({"k": 1}));
+            let tabs = out["tabs"].as_array().unwrap();
+            assert_eq!(tabs[0]["pinned"], json!(true));
+            assert_eq!(tabs[0]["title"], json!("Ma"));
+            assert_eq!(tabs[0]["color"], json!("chartreuse"));
+            assert_eq!(tabs[0]["window"], json!("w1"));
+            assert_eq!(tabs[0]["extra"], json!([1]));
+            assert_eq!(tabs[1]["unread"], json!(true));
+        }
+    }
+
+    #[test]
+    fn old_daemon_falls_back_to_split() {
+        let stored = json!({"terminal": "a", "active": true}).to_string();
+        let out = next_doc(&stored, "b", None, Some("Dev"), false).unwrap();
+        assert_eq!(layout::doc_version(&out), 1);
+        let tree = layout::parse(&out).unwrap().unwrap();
+        assert_eq!(tree.panes(), ["a", "b"]);
+        assert_eq!(tree.active(), Some("b"));
+        // Comme `--split right`.
+        let right = next_doc(&stored, "b", Some(Split::Right), None, false).unwrap();
+        assert_eq!(right, out);
+        // `--split down` : axe vertical, toujours un arbre nu.
+        let down = next_doc(&stored, "b", Some(Split::Down), None, false).unwrap();
+        assert_eq!(layout::doc_version(&down), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&down).unwrap(),
+            json!({"split": "v", "children": [{"terminal": "a"}, {"terminal": "b", "active": true}]})
+        );
+        // Disposition vide : le terminal en devient la racine.
+        let empty = next_doc("", "a", None, None, false).unwrap();
+        assert_eq!(layout::parse(&empty).unwrap().unwrap().panes(), ["a"]);
+    }
+
+    #[test]
+    fn old_daemon_refuses_v2() {
+        for stored in [
+            tabbed(&[("A", "a")], "A").to_string(),
+            json!({"v": 3, "tabs": []}).to_string(),
+        ] {
+            let err = next_doc(&stored, "b", None, None, false).unwrap_err();
+            assert_eq!(
+                err,
+                "démon trop ancien : onglets et fenêtres indisponibles. \
+                 Redémarrer le démon : nyris daemon stop"
+            );
+        }
+    }
+
+    /// Illisible ou plus récent : refusé, avec ou sans onglets, avant toute création.
+    #[test]
+    fn next_doc_refuses_unreadable_and_too_new() {
+        for tabs in [true, false] {
+            let err = next_doc("{pas du json", "b", None, None, tabs).unwrap_err();
+            assert!(err.contains("illisible"), "{err}");
+        }
+        let err = next_doc(r#"{"v": 3, "tabs": []}"#, "b", None, None, true).unwrap_err();
+        assert!(err.contains("plus récente"), "{err}");
     }
 
     #[test]
