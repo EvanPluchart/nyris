@@ -129,7 +129,11 @@ where
         match done {
             Ok(Ok(())) => {}
             Ok(Err(e)) => _ = refused.get_or_insert(e),
-            Err(join) => _ = refused.get_or_insert(io::Error::from(join).into()),
+            Err(_) => {
+                // Le texte de tokio (« task panicked ») est en anglais.
+                let text = "arrêt du terminal interrompu";
+                _ = refused.get_or_insert(io::Error::other(text).into());
+            }
         }
     }
     refused
@@ -187,7 +191,8 @@ mod tests {
             Ok::<(), io::Error>(())
         };
         let refused = kill_all(vec!["a".into(), "p".into()], kill).await;
-        assert!(refused.is_some(), "panique tue");
+        let text = refused.expect("panique tue").to_string();
+        assert_eq!(text, "arrêt du terminal interrompu");
     }
 
     /// Terminal parti entre la liste et le kill (`not_found`) : la veille voulait ça, pas d'erreur

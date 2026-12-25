@@ -153,8 +153,8 @@ fn under(c: &v1::Workspace, ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> b
 }
 
 /// Parents possibles de `ws` : espaces du même projet, ni lui, ni ses descendants, ni disparus, ni
-/// worktrees externes masqués (absents de la section, le lien ne se verrait pas) ; le parent
-/// actuel coché.
+/// worktrees externes ou brouillons masqués (absents de la section, le lien ne se verrait pas) ;
+/// le parent actuel coché.
 pub(crate) fn candidates(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> Vec<PickItem> {
     if ws.project_id.is_empty() {
         return Vec::new();
@@ -164,7 +164,10 @@ pub(crate) fn candidates(ws: &v1::Workspace, snap: &v1::ProjectSnapshot) -> Vec<
         .workspaces
         .iter()
         .filter(|c| c.project_id == ws.project_id && c.gone_at.is_none() && !under(c, ws, snap))
-        .filter(|c| c.visibility() != v1::WorkspaceVisibility::HiddenExternal)
+        .filter(|c| {
+            use v1::WorkspaceVisibility::{HiddenExternal, HiddenScratch};
+            !matches!(c.visibility(), HiddenExternal | HiddenScratch)
+        })
         .map(|c| PickItem {
             id: c.id.clone(),
             label: label(c),
@@ -246,7 +249,7 @@ mod tests {
     }
 
     /// Ni lui, ni ses descendants (chaîne brute), ni disparus, ni d'un autre projet, ni worktree
-    /// externe masqué ; parent coché.
+    /// externe ou brouillon masqué ; parent coché.
     #[test]
     fn candidates_skip_self_descendants_and_gone() {
         let snap = linked(&[("w10", "w2"), ("Zeta", "w10")]);
@@ -259,12 +262,7 @@ mod tests {
         let s = |id: &str, c| (id.to_owned(), c);
         assert_eq!(
             ids("w2"),
-            [
-                s("feat-a", false),
-                s("feat-b", false),
-                s("orca", false),
-                s("scratch", false)
-            ]
+            [s("feat-a", false), s("feat-b", false), s("orca", false)]
         );
         assert_eq!(
             ids("Zeta"),
@@ -272,7 +270,6 @@ mod tests {
                 s("feat-a", false),
                 s("feat-b", false),
                 s("orca", false),
-                s("scratch", false),
                 s("w2", false),
                 s("w10", true)
             ]

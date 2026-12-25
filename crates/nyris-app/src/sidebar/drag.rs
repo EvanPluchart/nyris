@@ -252,19 +252,34 @@ fn merge(known: Vec<String>, visible: &[String]) -> Vec<String> {
 }
 
 /// Cartes montrées ici mais rangées ailleurs dans l'ordre connu (enfant dont un filtre cache le
-/// parent, montré en racine, P38) insérées à leur place visible : juste après la carte montrée
-/// qui les précède, ou en tête. Vrai s'il y en a.
-fn promote(mut order: Vec<String>, visible: &[String]) -> (Vec<String>, bool) {
-    let mut promoted = false;
+/// parent, montré en racine, P38) insérées à leur place visible. Tri manuel et carte rangée : par
+/// son rang (les deux plans trient par rang, c'est la même place), le milieu reste possible et son
+/// rang n'est pas réécrit (C12). Sinon juste après la carte montrée qui la précède, ou en tête.
+fn promote(
+    snap: &v1::ProjectSnapshot,
+    mut order: Vec<String>,
+    visible: &[String],
+    manual: bool,
+) -> Vec<String> {
     for (i, k) in visible.iter().enumerate() {
-        if !order.contains(k) {
-            let prev = i.checked_sub(1).map(|p| &visible[p]);
-            let at = prev.and_then(|p| order.iter().position(|o| o == p));
-            order.insert(at.map_or(0, |a| a + 1), k.clone());
-            promoted = true;
+        if order.contains(k) {
+            continue;
         }
+        let at = match value(snap, k).filter(|_| manual) {
+            // Rangs décroissants, les cartes sans rang en dernier.
+            Some(v) => order
+                .iter()
+                .position(|o| value(snap, o).is_none_or(|w| w < v))
+                .unwrap_or(order.len()),
+            None => {
+                let prev = i.checked_sub(1).map(|p| &visible[p]);
+                let at = prev.and_then(|p| order.iter().position(|o| o == p));
+                at.map_or(0, |a| a + 1)
+            }
+        };
+        order.insert(at, k.clone());
     }
-    (order, promoted)
+    order
 }
 
 /// Dernière ligne de la section de la ligne `i` (elle-même et tout ce qui est peint sous elle).
@@ -508,12 +523,14 @@ fn effect(
                 None => None,
             };
             let visible = children(plan, plan.parent(row), Class::Card);
-            let (order, promoted) = promote(children(&all, container, Class::Card), &visible);
+            let order = promote(
+                snap,
+                children(&all, container, Class::Card),
+                &visible,
+                manual,
+            );
             let anchor = Some((target.key(), after));
             let anchor = anchor.as_ref().map(|(k, a)| (k.as_str(), *a));
-            // Un enfant promu garde le rang de sa lignée, sans rapport avec ses voisins montrés : un
-            // milieu entre deux voisins ne dit rien de sa place, tous les frères sont réécrits.
-            let manual = manual && !promoted;
             let ranks = place(snap, (order, &visible), &key, anchor, manual, now, true)?;
             Some(DropEffect::Ranks { ranks, switch })
         }
@@ -1318,10 +1335,57 @@ mod tests {
         assert_eq!(shown, ["ws:w10", "ws:w2", "ws:orca"]);
         let orca = row(&p, "ws:orca");
         let effect = resolve(&p, &snap, &st, &ws("w10"), orca, Zone::Before, NOW);
+        // Seule `w10` est rangée, au milieu de `w2` et `orca` ; `w2` garde son rang.
+        assert_eq!(ranks_of(effect.clone()), [r("workspace", "w10", 3100.)]);
         assert_eq!(
             roots_after(snap, st, effect),
             ["ws:w2", "ws:w10", "ws:orca"]
         );
+    }
+
+    /// Re-relecture, Important 1 : tri manuel, `P` (`Zeta`) cachée avec ses enfants `C2` (`w10`,
+    /// cachée, 3300) et `C` (`w2`, montrée en racine, 3200). Une racine sans rapport glissée : seule
+    /// elle est rangée ; le filtre levé, `P` garde `[C2, C]` (C12).
+    #[test]
+    fn promoted_child_rank_untouched_under_manual() {
+        let mut snap = fixture();
+        link(&mut snap, &[("w2", "Zeta"), ("w10", "Zeta")]);
+        for (id, v) in [
+            ("Zeta", 4000.),
+            ("w10", 3300.),
+            ("w2", 3200.),
+            ("orca", 3000.),
+        ] {
+            let w = snap.workspaces.iter_mut().find(|w| w.id == id).unwrap();
+            w.manual_order = Some(v);
+        }
+        let b = snap
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == "feat-b")
+            .unwrap();
+        (b.pinned, b.live_terminals, b.manual_order) = (false, 1, Some(2000.));
+        let mut st = state();
+        st.sort_by = SortBy::Manual;
+        st.filters.hide_sleeping = true;
+        let p = plan_of(&snap, &st);
+        let shown = children(&p, Some(row(&p, "project:p-orca")), Class::Card);
+        assert_eq!(shown, ["ws:w2", "ws:orca", "ws:feat-b"]);
+        let orca = row(&p, "ws:orca");
+        let effect = resolve(&p, &snap, &st, &ws("feat-b"), orca, Zone::Before, NOW);
+        assert_eq!(ranks_of(effect.clone()), [r("workspace", "feat-b", 3100.)]);
+        assert_eq!(
+            roots_after(snap.clone(), st.clone(), effect.clone()),
+            ["ws:w2", "ws:feat-b", "ws:orca"]
+        );
+        for (_, id, v) in ranks_of(effect) {
+            let w = snap.workspaces.iter_mut().find(|w| w.id == id).unwrap();
+            w.manual_order = Some(v);
+        }
+        st.filters = Filters::default();
+        let p = plan_of(&snap, &st);
+        let kids = children(&p, Some(row(&p, "ws:Zeta")), Class::Card);
+        assert_eq!(kids, ["ws:w10", "ws:w2"]);
     }
 
     /// Final I3, hors tri manuel : le tri passe en manuel, `C` (jamais touchée) garde sa place ;
