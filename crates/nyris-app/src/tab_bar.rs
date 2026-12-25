@@ -1161,6 +1161,27 @@ mod tests {
             "mêmes noms, même ordre"
         );
     }
+
+    /// Les neuf tons sur l'onglet actif et sur l'onglet survolé (fond translucide composé sur
+    /// `background`), 3:1 au moins, thèmes clair et sombre.
+    #[test]
+    fn tab_colors_contrast_on_states() {
+        use nyris_ui::contrast::{blend, parse_hex, parse_hex_alpha, ratio};
+        let set: serde_json::Value = serde_json::from_str(nyris_ui::ATELIER_THEMES).unwrap();
+        for theme in set["themes"].as_array().unwrap() {
+            let dark = theme["mode"] == "dark";
+            let color = |key: &str| theme["colors"][key].as_str().unwrap();
+            let base = parse_hex(color("background")).unwrap();
+            for state in ["tab.active.background", "list.hover.background"] {
+                let bg = blend(parse_hex_alpha(color(state)).unwrap(), base);
+                for (name, _, on_dark, on_light) in COLORS {
+                    let tone = parse_hex(if dark { on_dark } else { on_light }).unwrap();
+                    let r = ratio(tone, bg);
+                    assert!(r >= 3.0, "{name} sur {state} de {} : {r:.2}", theme["name"]);
+                }
+            }
+        }
+    }
 }
 
 /// Menu de l'onglet, « Déplacer vers un split › », sur un faux démon.

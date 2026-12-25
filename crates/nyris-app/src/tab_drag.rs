@@ -184,7 +184,10 @@ pub(crate) fn drop_target(
             .top(at.origin().y)
             .w(at.size().width)
             .h(at.size().height)
+            // Lavis neutre et contour atténué : l'ambre reste au focus et au non-lu (§5.9).
             .bg(cx.theme().drop_target)
+            .border(nyris_ui::zoom::scaled(2., cx))
+            .border_color(cx.theme().muted_foreground)
     });
     let el = accepts::<DraggedTab>(el.relative(), leaf, owner);
     accepts::<DraggedPane>(el, leaf, owner).children(preview)

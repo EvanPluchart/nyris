@@ -12,9 +12,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
-    IntoElement, MouseButton, MouseUpEvent, ParentElement, Pixels, Render, Role, SharedString,
-    Size, Styled, Subscription, WeakEntity, Window, div, prelude::*, px,
+    AnimationExt as _, AnyElement, App, ClipboardItem, Context, Div, Entity, EventEmitter,
+    FocusHandle, Focusable as _, IntoElement, MouseButton, MouseUpEvent, ParentElement, Pixels,
+    Render, Role, SharedString, Size, SpringAnimation, SpringConfig, Styled, Subscription,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -48,6 +49,11 @@ use crate::view_slot::{render_view_slot, view_header};
 
 /// Panneau qui n'a pas le focus (habitude Orca).
 const INACTIVE_OPACITY: f32 = 0.9;
+/// Passage d'un panneau à l'opacité active ou inactive en 140 ms (Orca
+/// `terminalPaneOpacityTransitionMs`) : ressort amorti critique (masse 1, raideur ω², amortissement
+/// 2ω), ω ≈ 47,4 rad/s, posé en 140 ms selon `SpringConfig::settle_time` (écart et vitesse sous la
+/// précision par défaut de gpui, `fade_settles_in_140_ms`).
+const FADE: SpringConfig = SpringConfig::new(2250., 94.87, 1.);
 /// Tous les panneaux, connexion perdue : l'écran reste, il ne vit plus.
 const DISCONNECTED_OPACITY: f32 = 0.5;
 
@@ -1805,6 +1811,19 @@ type Leaves<'a> = (
     Option<&'a Pressed>,
 );
 
+/// La feuille `leaf` (`el`) à l'opacité active ou inactive. Un ressort de clé stable (la feuille)
+/// la suit d'un état à l'autre sans changer l'identité de ses enfants ; monté, il part de sa cible :
+/// aucune transition à l'affichage.
+fn fade(el: Div, leaf: &str, active: bool) -> AnyElement {
+    let to = if active { 1. } else { INACTIVE_OPACITY };
+    el.with_spring(
+        SharedString::from(format!("fade-{leaf}")),
+        SpringAnimation::new(FADE).to(to),
+        |d, opacity| d.opacity(opacity),
+    )
+    .into_any_element()
+}
+
 /// `views` : les vues, et hors ligne : un panneau sans vue (onglet stationné, repris hors ligne) le
 /// dit au lieu de rester vide ; il revient à la reconnexion. Puis l'aperçu de dépôt : chaque feuille
 /// est cible de dépôt d'onglet.
@@ -1838,12 +1857,9 @@ fn render_node(
                     .text_color(cx.theme().muted_foreground)
                     .child("Hors ligne : ce terminal reviendra à la reconnexion")
             });
-            let leaf = div()
-                .size_full()
-                .when(!active, |d| d.opacity(INACTIVE_OPACITY))
-                .children(view)
-                .children(missing);
-            drop_target(leaf, terminal, hint_on(terminal), weak, cx).into_any_element()
+            let leaf = div().size_full().children(view).children(missing);
+            let leaf = drop_target(leaf, terminal, hint_on(terminal), weak, cx);
+            fade(leaf, terminal, *active)
         }
         Node::View {
             view, id, active, ..
@@ -1855,10 +1871,10 @@ fn render_node(
             let focus = slots.get(id).map(|(handle, _)| handle.clone());
             let leaf = v_flex()
                 .size_full()
-                .when(!active, |d| d.opacity(INACTIVE_OPACITY))
                 .children(pressed.map(|p| view_header(view, id, p, cx)))
                 .child(render_view_slot(view, id, focus, close, cx));
-            drop_target(leaf, id, hint_on(id), weak, cx).into_any_element()
+            let leaf = drop_target(leaf, id, hint_on(id), weak, cx);
+            fade(leaf, id, *active)
         }
         Node::Split { axis, children, .. } => {
             let state = splits
@@ -4723,6 +4739,21 @@ mod pane_tests {
     use crate::space_doc::{ACTIVE_SAVE_DELAY, lock};
     use crate::terminal::header::{BELL_EVERY, BELL_FLASH};
     use crate::terminal::link::Outbound;
+
+    /// Le ressort de `fade` passe de 100 % à `INACTIVE_OPACITY` en 140 ms environ (Orca), à la
+    /// précision par défaut de gpui (0,001).
+    #[test]
+    fn fade_settles_in_140_ms() {
+        let from = gpui::SpringState {
+            position: 1.,
+            velocity: 0.,
+        };
+        let t = FADE.settle_time(from, INACTIVE_OPACITY, 0.001);
+        assert!(
+            (Duration::from_millis(130)..=Duration::from_millis(150)).contains(&t),
+            "{t:?}"
+        );
+    }
 
     /// Sélecteur de test d'un élément de la vue `id`.
     fn selector(what: &str, id: &str) -> &'static str {

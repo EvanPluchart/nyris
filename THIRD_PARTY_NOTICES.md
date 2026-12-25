@@ -52,8 +52,16 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
 - Valeurs reprises dans un test : entrées de la disposition `com.apple.keylayout.French` (crochets,
   accolades, chiffres) de la table d'équivalents de touches de `gpui_platform_macos` 0.3.0 (crates.io),
   `src/keyboard.rs:551-588`, et la règle de son `map_key_equivalent`, reproduites dans le test
-  `FrenchMapper` de `crates/nyris-app/src/keymap/mod.rs` (`french_keystrokes_replay`).
+  `FrenchMapper` de `crates/nyris-app/src/keymap/mod.rs` (`french_keystrokes_replay`). J4b y rejoue aussi
+  ⌘⌥[ ⌘⌥] (touches ^ et $), sur les mêmes entrées de la table.
 - Copyright 2022 - 2025 Zed Industries, Inc.
+- Licence : Apache-2.0, texte complet dans `LICENSES/Apache-2.0.txt`
+
+## gpui-base (gpui-kit)
+
+- Valeurs reprises : seuils de `split_placement_at` (35 % et 65 % de la largeur, puis de la hauteur), de
+  `gpui-base` 1.0.0 (crates.io), `src/dock/drag.rs:269`, réécrits dans `drop_zone` de
+  `crates/nyris-app/src/tab_drag.rs` (gpui-base ne les exporte pas) ; valeurs seulement.
 - Licence : Apache-2.0, texte complet dans `LICENSES/Apache-2.0.txt`
 
 ## Orca (`orca-terminal-host`, Lovecast Inc.)
@@ -114,9 +122,10 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
   avec Alt, 1 quand le programme reçoit la molette, d'après `terminalScrollSensitivity`,
   `terminalFastScrollSensitivity` et `terminalTuiScrollSensitivity` de
   `src/shared/settings/default-global-settings.ts` (même commit) ; valeurs seulement.
-- Opacité 0,9 du panneau de terminal inactif, dans `crates/nyris-app/src/workspace.rs` (`INACTIVE_OPACITY`) :
+- Opacité 0,9 du panneau de terminal inactif, dans `crates/nyris-app/src/tab_area.rs` (`INACTIVE_OPACITY`) :
   valeur de `src/shared/terminal/appearance/terminal-pane-opacity.ts`, ligne 1 (même commit ; Copyright (c)
-  2026 Lovecast Inc., MIT) ; valeur seulement.
+  2026 Lovecast Inc., MIT) ; transition de 140 ms (`FADE`, J4b), valeur de `terminalPaneOpacityTransitionMs`
+  dans `src/shared/settings/default-global-settings.ts:114` ; valeurs seulement.
 - Recherche dans le terminal, dans `crates/nyris-app/src/terminal/search.rs` : couleurs des
   correspondances (fond `#5c4a00`, active fond `#c4580e` et bord `#ffcf6b`) d'après
   `terminal-search-options.ts` ; état « 3/17 », « Aucun résultat », « 1000+ », bascules « Aa » et
@@ -418,6 +427,27 @@ exemple). Aucune dépendance GPL, LGPL ou AGPL. `yaml-rust2` 0.13.2, lecteur de
     condition de version) ;
   - `native/macos-menu-dead-key/probe-menu-dead-key.m` : sonde en sous-processus, ⌘C et ⌘1 du pavé, dans
     `crates/nyris-app/tests/menu_dead_key.rs`.
+- Splits et Ctrl-Tab (J4b), même commit ; valeurs et règles seulement, code écrit pour Nyris :
+  - `src/renderer/src/components/tab-bar/recent-switcher/` (`RecentTabSwitcher.tsx`,
+    `RecentTabSwitcherOverlay.tsx`, `recent-tab-switching.ts`) : surcouche Ctrl-Tab des onglets récents,
+    validée au relâché de Ctrl, annulée par Échap, dans `crates/nyris-app/src/tab_switcher.rs` ;
+  - `src/renderer/src/lib/pane-manager/pane-layout/pane-close-focus-successor.ts:5-28` : panneau qui prend le
+    focus quand l'actif se ferme (voisin du bord libéré), dans `crates/nyris-runtime/src/tabs.rs`
+    (`Node::close_successor`) ;
+  - `src/renderer/src/components/pane-resize/PaneSplitResizeHandle.tsx:24-25,377-430` : pas et bornes du
+    séparateur au clavier, rôle et valeur annoncés, dans `crates/nyris-ui/src/split_handle.rs` ;
+  - `src/renderer/src/components/terminal-pane/layout/expand/expanded-pane-layout.ts` : zoom d'un panneau
+    (les autres cachés, la disposition gardée), dans `crates/nyris-runtime/src/tabs.rs` (`Doc::toggle_zoom`)
+    et `crates/nyris-app/src/tab_area.rs` ;
+  - `src/renderer/src/components/tab-group/drag/useTabDragSplit.ts:33` : glisser d'onglet lancé à 12 px,
+    dans `crates/nyris-app/src/tab_drag.rs` ;
+  - `src/renderer/src/store/slices/tabs/tabs-drop-actions.ts` : onglet déposé sur le bord d'un panneau,
+    fusionné à côté de la feuille visée, dans `crates/nyris-runtime/src/tabs.rs` (`Doc::merge_tab`) ;
+  - `src/renderer/src/lib/workspace/tabs/tab-type-cycle.ts:112` : onglet suivant de même sorte, en boucle,
+    dans `crates/nyris-runtime/src/tabs.rs` (`Doc::next_same_kind`) ;
+  - `src/renderer/src/components/tab-bar/terminal-tabs/TabColorPickerRow.tsx:25-79` : hexadécimaux des neuf
+    couleurs, auxquels `nearest_color` ramène la couleur d'un onglet de `defaultTabs`, dans
+    `crates/nyris-runtime/src/tabs.rs`.
 - Mention en tête de chaque fichier repris.
 
 ## Icônes Lucide (`gpui-kit-assets`)
