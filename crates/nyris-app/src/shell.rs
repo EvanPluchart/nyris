@@ -129,6 +129,8 @@ pub struct Shell {
     /// La minuterie de stationnement de l'app, posée à la prochaine échéance (`park_at`).
     park_timer: Task<()>,
     park_at: Option<Instant>,
+    /// Sonde périodique de la barre en cours (lecteur d'écran branché, `probe_while_a11y`).
+    a11y_probing: bool,
     /// Une observation par zone d'onglets : ses onglets cachés changés, la minuterie suit.
     _areas: Vec<Subscription>,
     /// Observateur « vide » et abonnement `SpaceGone` de l'espace affiché, refaits à chaque changement.
@@ -141,6 +143,8 @@ pub struct Shell {
 /// Attente avant de rattraper un focus perdu : un dialogue qui se ferme le rend lui-même à la fin de
 /// sa transition (250 ms).
 const FOCUS_LOST: Duration = Duration::from_millis(300);
+/// Sonde de la barre pendant qu'un lecteur d'écran est branché.
+const A11Y_PROBE_EVERY: Duration = Duration::from_secs(2);
 
 impl Shell {
     pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -252,6 +256,7 @@ impl Shell {
             park_policy: Self::policy(cx),
             park_timer: Task::ready(()),
             park_at: None,
+            a11y_probing: false,
             _areas: vec![observe_main],
             _watch: watch,
             _observe: [emptied, gone, activate, lost, state, events, bar],
@@ -495,6 +500,33 @@ impl Shell {
                 shell.update(cx, |shell, cx| shell.park_due(cx)).ok();
             }),
         };
+    }
+
+    /// Lecteur d'écran branché (gpui redessine à son arrivée) : les onglets de la barre montrée sont
+    /// sondés tout de suite puis toutes les 2 s, leur libellé lu dit « commande en cours » sans focus
+    /// ni survol. Débranché : la boucle s'arrête à son tour suivant ; sans lui, aucune sonde.
+    fn probe_while_a11y(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.a11y_probing || !window.is_a11y_active() {
+            return;
+        }
+        self.a11y_probing = true;
+        cx.spawn_in(window, async move |shell, cx| {
+            loop {
+                let probed = shell.update_in(cx, |shell, window, cx| {
+                    if !window.is_a11y_active() {
+                        shell.a11y_probing = false;
+                        return false;
+                    }
+                    shell.workspace.update(cx, |ws, cx| ws.probe_bar(cx));
+                    true
+                });
+                if !matches!(probed, Ok(true)) {
+                    return;
+                }
+                cx.background_executor().timer(A11Y_PROBE_EVERY).await;
+            }
+        })
+        .detach();
     }
 
     /// Échéance atteinte : les onglets dus lâchent leurs vues, puis la minuterie suivante.
@@ -925,6 +957,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.probe_while_a11y(window, cx);
         let hints = self.hints(window, cx);
         let title = self
             .workspace
@@ -1668,6 +1701,52 @@ pub(crate) mod tests {
             labels.iter().any(|l| l.contains(", dossier /code/api,")),
             "{labels:?}"
         );
+    }
+
+    /// Lecteur d'écran branché : les onglets de la barre montrée sont sondés tout de suite puis
+    /// toutes les 2 s, leur libellé lu dit s'ils ont une commande en cours sans focus ni survol.
+    /// Sans lecteur d'écran : aucune sonde. (La plateforme de test ne sait pas débrancher le
+    /// lecteur d'écran : l'arrêt n'est pas testé.)
+    #[gpui::test]
+    fn a11y_probes_bar_every_2s(cx: &mut TestAppContext) {
+        use crate::terminal::close_guard::tests::{FAKE, PROBES};
+        let (conn, _dir) = fake_conn(cx, &["mux.v1"]);
+        let (shell, cx) = setup(cx, "[]");
+        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        area.update(cx, |a, cx| {
+            a.set_connection(conn, cx);
+            a.doc.update(cx, |d, _| d.launched = true);
+        });
+        with_tabs(&area, TWO_TABS, cx);
+        FAKE.with(|f| *f.borrow_mut() = Some(Some(v1::ProbeState::Busy)));
+        let probes = || PROBES.with(|n| n.get());
+        let idle = probes();
+        cx.executor().advance_clock(Duration::from_secs(6));
+        frame(cx);
+        assert_eq!(probes(), idle, "sans lecteur d'écran : aucune sonde");
+        cx.simulate_accessibility_activation();
+        frame(cx);
+        let first = probes();
+        assert_eq!(first, idle + 3, "tout de suite : les trois panneaux");
+        cx.executor().advance_clock(Duration::from_secs(2));
+        frame(cx);
+        assert_eq!(probes(), first + 3, "2 s plus tard, de nouveau");
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let busy = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|n| n["aria"]["role"] == "Tab")
+            .filter(|n| {
+                n["aria"]["label"]
+                    .as_str()
+                    .is_some_and(|l| l.ends_with(", commande en cours"))
+            })
+            .count();
+        assert_eq!(busy, 2, "sans focus ni survol");
     }
 
     /// Zone principale avec des panneaux : F6 donne le focus au panneau actif, pas à la région ;
