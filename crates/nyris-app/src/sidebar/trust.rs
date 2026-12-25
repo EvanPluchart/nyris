@@ -178,6 +178,8 @@ fn open(
     let short: String = hash.chars().take(12).collect();
     let summary = format!("{file} · {} · empreinte {short}", lines(content));
     let known = !content.trim().is_empty() && !hash.is_empty();
+    #[cfg(test)]
+    tests::RUN_LABEL.with(|c| c.set(Some(run)));
     let script = Script::view(Some(summary), content, cx);
     let on = Rc::new(on);
     window.open_dialog(cx, move |dialog, _, _| {
@@ -614,6 +616,9 @@ fn review(
     window: &mut Window,
     cx: &mut App,
 ) {
+    // Résolu une fois, pour l'invite et pour l'action : un ancien démon (sans `trust_only`) lance le
+    // setup, son invite le dit. Jamais « approuver seulement » suivi d'un lancement.
+    let trust_only = trust_only && conn.supports(nyris_protocol::CAP_SETUP_TRUST_ONLY);
     let dismiss = move |window: &mut Window, cx: &mut App| {
         if let Some(note) = note {
             note.update(cx, |n, cx| n.dismiss(window, cx)).ok();
@@ -675,8 +680,8 @@ fn review(
 /// Lance le setup de l'espace `id` avec l'empreinte approuvée ; `always` : étend ensuite la confiance
 /// au projet. Jamais avant : elle ferait accepter le script de la branche sans comparer
 /// l'empreinte, alors que celui montré peut en être un autre (voir `review`).
-/// `trust_only` : seulement la confiance, si le démon le sait (`CAP_SETUP_TRUST_ONLY`) ; un ancien
-/// démon lance le setup comme avant.
+/// `trust_only` : seulement la confiance (`setup_trust`), déjà accordé à la capacité du démon par
+/// `review`, comme l'invite qui l'a promis.
 fn start(
     conn: Arc<Connection>,
     id: &str,
@@ -686,7 +691,6 @@ fn start(
     cx: &mut App,
 ) {
     let (id, hash) = (id.to_owned(), trust.hash.clone());
-    let trust_only = trust_only && conn.supports(nyris_protocol::CAP_SETUP_TRUST_ONLY);
     let run = call(cx, async move {
         match trust_only {
             true => conn.setup_trust(&id, &hash).await?,
@@ -735,6 +739,8 @@ pub(crate) mod tests {
     thread_local! {
         /// Dernier script montré.
         pub(crate) static OPEN: RefCell<Option<Entity<Script>>> = const { RefCell::new(None) };
+        /// Bouton d'approbation de la dernière invite.
+        pub(crate) static RUN_LABEL: Cell<Option<&'static str>> = const { Cell::new(None) };
     }
 
     pub(crate) const HASH: &str = "0123456789abcdef0123456789abcdef";
@@ -988,7 +994,7 @@ pub(crate) mod tests {
 
     /// « Revoir » des commandes d'onglet : démon qui sait (`CAP_SETUP_TRUST_ONLY`), la confiance seule
     /// (`trust_only`) ; ancien démon, `setup_run` comme avant.
-    fn tabs_reviewed(cx: &mut TestAppContext, caps: &[&str]) -> Vec<bool> {
+    fn tabs_reviewed(cx: &mut TestAppContext, caps: &[&str]) -> (Option<&'static str>, Vec<bool>) {
         let tabs = v1::SetupInfo {
             script: "# defaultTabs[1] Dev\nmake dev".into(),
             ..branch_setup()
@@ -1005,6 +1011,7 @@ pub(crate) mod tests {
         click_toast(cx, "trust-review");
         wait_for(cx, "invite", dialog_open);
         frame(cx);
+        let label = RUN_LABEL.with(Cell::take);
         click(cx, "trust-run");
         wait_for(cx, "confiance demandée", |_| {
             !setup_runs(&asked).is_empty()
@@ -1014,19 +1021,22 @@ pub(crate) mod tests {
             Method::SetupRun(r) => Some(r.trust_only),
             _ => None,
         };
-        asked.iter().filter_map(only).collect()
+        (label, asked.iter().filter_map(only).collect())
     }
 
     #[gpui::test]
     fn tabs_review_trusts_only(cx: &mut TestAppContext) {
         let mut caps = WORKTREE.to_vec();
         caps.push(nyris_protocol::CAP_SETUP_TRUST_ONLY);
-        assert_eq!(tabs_reviewed(cx, &caps), [true]);
+        let sent = tabs_reviewed(cx, &caps);
+        assert_eq!(sent, (Some("Faire confiance"), vec![true]));
     }
 
+    /// Ancien démon : l'invite annonce le lancement qui suivra, jamais « approuver seulement ».
     #[gpui::test]
     fn tabs_review_on_old_daemon_runs_setup(cx: &mut TestAppContext) {
-        assert_eq!(tabs_reviewed(cx, &WORKTREE), [false]);
+        let sent = tabs_reviewed(cx, &WORKTREE);
+        assert_eq!(sent, (Some("Exécuter et faire confiance"), vec![false]));
     }
 
     /// « Toujours » sur un script que le démon refuse pour cet espace (celui de la branche est un
