@@ -141,13 +141,21 @@ impl GitCmd {
         lock: &mut Option<OwnedMutexGuard<()>>,
         on_line: impl FnMut(&str),
     ) -> Result<Output, v1::Error> {
-        Ok(self.launch(lock, on_line, usize::MAX).await?.0)
+        Ok(self.launch(lock, on_line, usize::MAX, &mut |_| {}).await?.0)
     }
 
     /// `run` d'un `Read` dont stdout n'est gardé que jusqu'à `max` octets ; le reste est lu et compté
     /// (`Tally`, tout stdout) : un diff géant ne tient jamais en mémoire.
     pub(crate) async fn run_capped(self, max: usize) -> Result<(Output, Tally), v1::Error> {
-        self.launch(&mut None, |_| {}, max).await
+        self.launch(&mut None, |_| {}, max, &mut |_| {}).await
+    }
+
+    /// `run` d'un `Read` dont stdout n'est jamais gardé : chaque morceau lu passe à `on_chunk`.
+    pub(crate) async fn run_streamed(
+        self,
+        mut on_chunk: impl FnMut(&[u8]) + Send,
+    ) -> Result<Output, v1::Error> {
+        Ok(self.launch(&mut None, |_| {}, 0, &mut on_chunk).await?.0)
     }
 
     async fn launch(
@@ -155,6 +163,7 @@ impl GitCmd {
         lock: &mut Option<OwnedMutexGuard<()>>,
         mut on_line: impl FnMut(&str),
         max: usize,
+        on_chunk: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<(Output, Tally), v1::Error> {
         let (kind, no_local, stdin) = (self.kind, self.no_local_push, self.stdin.take());
         let (cmd, slot) = self.prepare(false).await?;
@@ -165,7 +174,7 @@ impl GitCmd {
         let mut tally = Tally::default();
         let out = match kind {
             // `lock` et le créneau tenus jusqu'à la fin.
-            Kind::Read(limit) => git::run_capped(cmd, limit, stdin, max)
+            Kind::Read(limit) => git::run_capped(cmd, limit, stdin, max, on_chunk)
                 .await
                 .map(|(out, t)| {
                     tally = t;

@@ -113,61 +113,165 @@ pub(crate) fn source_args(
 
 /// Liste de `diff --raw --numstat -z -M --full-index --no-abbrev` : `limit` fichiers au plus, et leur nombre
 /// total. Un chemin en conflit (`U`) n'est listé qu'une fois.
-pub(crate) fn parse_raw_numstat_z(z: &[u8], limit: usize) -> (Vec<v1::DiffFileEntry>, u32) {
-    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-    let blob = |s: &str| match s.bytes().all(|b| b == b'0') {
-        true => String::new(),
-        false => s.to_owned(),
+#[cfg(test)]
+fn parse_raw_numstat_z(z: &[u8], limit: usize) -> (Vec<v1::DiffFileEntry>, u32) {
+    let mut p = RawNumstat::new(limit);
+    p.feed(z);
+    p.finish()
+}
+
+/// Champ au plus gardé en cours de lecture ; au-delà, coupé (un nom de git n'a pas de longueur maximale).
+const FIELD_MAX: usize = 64 << 10;
+
+/// Appelle `f` pour chaque champ fini par NUL de `chunk` ; le dernier, inachevé, attend dans `partial`.
+fn nul_fields(partial: &mut Vec<u8>, chunk: &[u8], mut f: impl FnMut(&[u8])) {
+    let keep = |partial: &mut Vec<u8>, bytes: &[u8]| {
+        let room = FIELD_MAX.saturating_sub(partial.len()).min(bytes.len());
+        partial.extend_from_slice(&bytes[..room]);
     };
-    let mut fields = z.split(|&b| b == 0).peekable();
-    let mut all = Vec::new();
-    // `:<mode> <mode> <sha> <sha> <lettre>[score]\0<chemin>\0[<nouveau chemin>\0]`.
-    while let Some(meta) = fields.next_if(|f| f.starts_with(b":")) {
-        let meta = text(&meta[1..]);
-        let m: Vec<&str> = meta.split(' ').collect();
-        let [old_mode, new_mode, old_sha, new_sha, status] = m[..] else {
-            break;
-        };
-        let letter = &status[..status.len().min(1)];
-        let first = text(fields.next().unwrap_or_default());
-        let (old_path, path) = match letter {
-            "R" | "C" => (first, text(fields.next().unwrap_or_default())),
-            _ => (String::new(), first),
-        };
-        all.push(v1::DiffFileEntry {
-            path,
-            old_path,
-            status: letter.to_owned(),
-            submodule: old_mode == "160000" || new_mode == "160000",
-            old_blob: blob(old_sha),
-            new_blob: blob(new_sha),
-            ..Default::default()
-        });
+    let mut rest = chunk;
+    while let Some(at) = rest.iter().position(|&b| b == 0) {
+        keep(partial, &rest[..at]);
+        f(partial);
+        partial.clear();
+        rest = &rest[at + 1..];
     }
-    // `<ajouts>\t<retraits>\t<chemin>\0`, ou `…\t\0<ancien>\0<nouveau>\0` ; `-\t-` : binaire. Même ordre.
-    for e in &mut all {
-        let Some(stat) = fields.next() else { break };
-        let stat = text(stat);
-        let mut parts = stat.splitn(3, '\t');
-        let (adds, dels) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        if parts.next().is_some_and(str::is_empty) {
-            fields.next();
-            fields.next();
+    keep(partial, rest);
+}
+
+/// Où en est la lecture : `--raw` (méta, puis un ou deux chemins), puis `--numstat`.
+#[derive(Default)]
+enum Step {
+    #[default]
+    Meta,
+    Path(v1::DiffFileEntry, bool),
+    NewPath(v1::DiffFileEntry, String),
+    /// Champs de chemins d'un `--numstat` de renommage, sautés.
+    Skip(u8),
+}
+
+/// Lecture en flux de `diff --raw --numstat -z` : `limit` fichiers gardés au plus, le reste seulement
+/// compté (une sortie géante ne tient jamais en mémoire). Les deux sections sont dans le même ordre ; un
+/// chemin en conflit sort deux fois de suite (`U`, puis sa modification) : compté une fois, `U` gardé.
+pub(crate) struct RawNumstat {
+    limit: usize,
+    partial: Vec<u8>,
+    /// Fichiers gardés et le rang de leur enregistrement `--raw`, où se rapporte le `--numstat` de même rang.
+    files: Vec<(usize, v1::DiffFileEntry)>,
+    total: u32,
+    raws: usize,
+    stats: usize,
+    /// Chemin du dernier enregistrement `--raw` et s'il est `U`.
+    last: Option<(String, bool)>,
+    step: Step,
+}
+
+impl RawNumstat {
+    pub(crate) fn new(limit: usize) -> Self {
+        RawNumstat {
+            limit,
+            partial: Vec::new(),
+            files: Vec::new(),
+            total: 0,
+            raws: 0,
+            stats: 0,
+            last: None,
+            step: Step::Meta,
         }
-        e.binary = adds == "-" && dels == "-";
-        e.additions = adds.parse().unwrap_or(0);
-        e.deletions = dels.parse().unwrap_or(0);
     }
-    // Un chemin en conflit sort deux fois (`U`, puis sa modification) : seul `U` reste.
-    let unmerged: std::collections::HashSet<String> = all
-        .iter()
-        .filter(|e| e.status == "U")
-        .map(|e| e.path.clone())
-        .collect();
-    all.retain(|e| e.status == "U" || !unmerged.contains(&e.path));
-    let total = all.len() as u32;
-    all.truncate(limit);
-    (all, total)
+
+    pub(crate) fn feed(&mut self, chunk: &[u8]) {
+        let mut partial = std::mem::take(&mut self.partial);
+        nul_fields(&mut partial, chunk, |f| self.field(f));
+        self.partial = partial;
+    }
+
+    #[cfg(test)]
+    fn kept(&self) -> usize {
+        self.files.len()
+    }
+
+    pub(crate) fn finish(self) -> (Vec<v1::DiffFileEntry>, u32) {
+        (self.files.into_iter().map(|(_, e)| e).collect(), self.total)
+    }
+
+    fn field(&mut self, f: &[u8]) {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let blob = |s: &str| match s.bytes().all(|b| b == b'0') {
+            true => String::new(),
+            false => s.to_owned(),
+        };
+        match std::mem::take(&mut self.step) {
+            // `:<mode> <mode> <sha> <sha> <lettre>[score]`.
+            Step::Meta if f.starts_with(b":") => {
+                let meta = text(&f[1..]);
+                let m: Vec<&str> = meta.split(' ').collect();
+                let [old_mode, new_mode, old_sha, new_sha, status] = m[..] else {
+                    return;
+                };
+                let letter = &status[..status.len().min(1)];
+                let e = v1::DiffFileEntry {
+                    status: letter.to_owned(),
+                    submodule: old_mode == "160000" || new_mode == "160000",
+                    old_blob: blob(old_sha),
+                    new_blob: blob(new_sha),
+                    ..Default::default()
+                };
+                self.step = Step::Path(e, matches!(letter, "R" | "C"));
+            }
+            Step::Path(e, true) => self.step = Step::NewPath(e, text(f)),
+            Step::Path(e, false) => self.record(v1::DiffFileEntry { path: text(f), ..e }),
+            Step::NewPath(e, old_path) => self.record(v1::DiffFileEntry {
+                path: text(f),
+                old_path,
+                ..e
+            }),
+            Step::Skip(n) => {
+                if n > 1 {
+                    self.step = Step::Skip(n - 1);
+                }
+            }
+            // `<ajouts>\t<retraits>\t<chemin>`, ou `…\t` puis `<ancien>`, `<nouveau>` ; `-\t-` : binaire.
+            Step::Meta => {
+                let stat = text(f);
+                let mut parts = stat.splitn(3, '\t');
+                let (adds, dels) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                if parts.next().is_some_and(str::is_empty) {
+                    self.step = Step::Skip(2);
+                }
+                let rank = self.stats;
+                self.stats += 1;
+                if let Ok(i) = self.files.binary_search_by_key(&rank, |(r, _)| *r) {
+                    let e = &mut self.files[i].1;
+                    e.binary = adds == "-" && dels == "-";
+                    e.additions = adds.parse().unwrap_or(0);
+                    e.deletions = dels.parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+
+    fn record(&mut self, e: v1::DiffFileEntry) {
+        let rank = self.raws;
+        self.raws += 1;
+        let unmerged = e.status == "U";
+        let twice = self
+            .last
+            .as_ref()
+            .is_some_and(|(p, u)| *p == e.path && (*u || unmerged));
+        if twice {
+            // Seul `U` reste : il remplace la modification gardée juste avant lui.
+            if unmerged && let Some(kept) = self.files.last_mut().filter(|(r, _)| *r + 1 == rank) {
+                *kept = (rank, e);
+            }
+            return;
+        }
+        self.total += 1;
+        self.last = Some((e.path.clone(), unmerged));
+        if self.files.len() < self.limit {
+            self.files.push((rank, e));
+        }
+    }
 }
 
 /// Patch d'un fichier découpé : blobs de la ligne `index`, binaire, blocs (`@@` et plage d'octets), en-tête.
@@ -318,8 +422,8 @@ pub(crate) fn is_image(path: &str) -> bool {
     ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"].contains(&ext.as_str())
 }
 
-/// Commande à copier (« Copier la commande git diff ») : `git diff <arguments de la source> -- <chemin>`.
-pub(crate) fn diff_command(sa: &SourceArgs, path: &str) -> String {
+/// Commande à copier (« Copier la commande git diff ») : `git diff <arguments de la source> -- <chemins>`.
+pub(crate) fn diff_command(sa: &SourceArgs, paths: &[&str]) -> String {
     let quoted = |s: &str| match !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._/-^~:@+=,".contains(&b))
@@ -332,8 +436,11 @@ pub(crate) fn diff_command(sa: &SourceArgs, path: &str) -> String {
         c.push(' ');
         c.push_str(&quoted(&a.to_string_lossy()));
     }
-    c.push_str(" -- ");
-    c.push_str(&quoted(path));
+    c.push_str(" --");
+    for p in paths {
+        c.push(' ');
+        c.push_str(&quoted(p));
+    }
     c
 }
 
@@ -613,26 +720,27 @@ pub(crate) async fn list(ctx: &OpCtx, src: v1::DiffSource) -> Result<v1::DiffSum
         "--no-abbrev",
         "--ignore-submodules=dirty",
     ];
-    let out = read_cmd(&r, diff_args(&r, &opts, &sa))
-        .run(None, |_| {})
-        .await?
-        .stdout;
-    let (mut files, mut total) = parse_raw_numstat_z(&out, LIST_MAX);
+    // En flux : `LIST_MAX` fichiers gardés au plus, le reste compté.
+    let mut parsed = RawNumstat::new(LIST_MAX);
+    read_cmd(&r, diff_args(&r, &opts, &sa))
+        .run_streamed(|chunk| parsed.feed(chunk))
+        .await?;
+    let (mut files, mut total) = parsed.finish();
     let mut untracked = Vec::new();
     if worktree_side(src.kind()) {
-        let out = read(
-            &r,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-            None,
-        )
-        .await?;
-        let names = out.split(|&b| b == 0).filter(|n| !n.is_empty());
-        let names: Vec<String> = names
-            .map(|n| String::from_utf8_lossy(n).into_owned())
-            .collect();
-        total += names.len() as u32;
-        untracked = names;
-        untracked.truncate(LIST_MAX.saturating_sub(files.len()));
+        let args = ["ls-files", "--others", "--exclude-standard", "-z"];
+        let room = LIST_MAX.saturating_sub(files.len());
+        let mut partial = Vec::new();
+        read_cmd(&r, args.iter().map(OsString::from).collect())
+            .run_streamed(|chunk| {
+                nul_fields(&mut partial, chunk, |name| {
+                    total += 1;
+                    if untracked.len() < room {
+                        untracked.push(String::from_utf8_lossy(name).into_owned());
+                    }
+                });
+            })
+            .await?;
     }
     let shas: Vec<&str> = files
         .iter()
@@ -705,7 +813,7 @@ fn untracked_command(path: &str) -> String {
         old_rev: String::new(),
         new_rev: String::new(),
     };
-    diff_command(&sa, path).replace(" -- ", " -- /dev/null ")
+    diff_command(&sa, &["/dev/null", path])
 }
 
 /// `GitDiffFile`.
@@ -754,7 +862,7 @@ pub(crate) async fn file(ctx: &OpCtx, req: v1::GitDiffFile) -> Result<v1::DiffPa
     }
     let command = match &untracked {
         Some(_) => untracked_command(&req.path),
-        None => diff_command(&sa, &req.path),
+        None => diff_command(&sa, &[&req.path]),
     };
     let mut patch = v1::DiffPatch {
         path: req.path.clone(),
@@ -949,6 +1057,30 @@ mod tests {
         assert_eq!(parse_raw_numstat_z(b"", 10), (vec![], 0));
     }
 
+    /// Sortie de 30 000 chemins lue par morceaux de 64 Kio : jamais plus de `LIST_MAX` fichiers gardés, le
+    /// reste compté ; chaque `--numstat` rapporté à son `--raw`.
+    #[test]
+    fn raw_numstat_streams_bounded() {
+        const N: usize = 30_000;
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let mut z = Vec::new();
+        for i in 0..N {
+            z.extend_from_slice(format!(":100644 100644 {a} {b} M\0d/f{i}\0").as_bytes());
+        }
+        for i in 0..N {
+            z.extend_from_slice(format!("{}\t1\td/f{i}\0", i % 7).as_bytes());
+        }
+        let mut p = RawNumstat::new(LIST_MAX);
+        for chunk in z.chunks(64 << 10) {
+            p.feed(chunk);
+            assert!(p.kept() <= LIST_MAX, "{} gardés", p.kept());
+        }
+        let (files, total) = p.finish();
+        assert_eq!((files.len(), total), (LIST_MAX, N as u32));
+        assert_eq!(files[4999].path, "d/f4999");
+        assert_eq!(files[4999].additions, 4999 % 7);
+    }
+
     const PATCH: &[u8] = b"diff --git a/f b/f\n\
 index 1111111111111111111111111111111111111111..2222222222222222222222222222222222222222 100644\n\
 --- a/f\n\
@@ -1089,7 +1221,7 @@ index 1111111111111111111111111111111111111111..22222222222222222222222222222222
             new_rev: String::new(),
         };
         assert_eq!(
-            diff_command(&sa, "src/app.rs"),
+            diff_command(&sa, &["src/app.rs"]),
             "git diff --cached -- src/app.rs"
         );
         let sa = SourceArgs {
@@ -1098,8 +1230,12 @@ index 1111111111111111111111111111111111111111..22222222222222222222222222222222
             new_rev: String::new(),
         };
         assert_eq!(
-            diff_command(&sa, "it's x"),
+            diff_command(&sa, &["it's x"]),
             "git diff a^1 a -- 'it'\\''s x'"
+        );
+        assert_eq!(
+            untracked_command("a -- b"),
+            "git diff --no-index -- /dev/null 'a -- b'"
         );
     }
 }

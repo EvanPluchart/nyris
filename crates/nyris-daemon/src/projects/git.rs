@@ -298,7 +298,9 @@ pub(crate) async fn run(
     limit: Duration,
     input: Option<Vec<u8>>,
 ) -> Result<Output, v1::Error> {
-    Ok(run_capped(cmd, limit, input, usize::MAX).await?.0)
+    Ok(run_capped(cmd, limit, input, usize::MAX, &mut |_| {})
+        .await?
+        .0)
 }
 
 /// Octets et `\n` d'une sortie, comptés en entier.
@@ -309,12 +311,13 @@ pub(crate) struct Tally {
 }
 
 /// `run`, mais stdout gardé jusqu'à `max` octets, le reste lu (git ne bloque jamais sur un tube plein) et
-/// seulement compté (`Tally`, tout stdout).
+/// seulement compté (`Tally`, tout stdout). `on_chunk` voit chaque morceau de stdout lu (lecture en flux).
 pub(crate) async fn run_capped(
     cmd: Command,
     limit: Duration,
     input: Option<Vec<u8>>,
     max: usize,
+    on_chunk: &mut (dyn FnMut(&[u8]) + Send),
 ) -> Result<(Output, Tally), v1::Error> {
     let stdin = match input {
         Some(_) => Stdio::piped(),
@@ -336,7 +339,7 @@ pub(crate) async fn run_capped(
         let ((), status, tally, _) = tokio::try_join!(
             feed,
             child.wait(),
-            read_capped(&mut stdout, &mut out, max),
+            read_capped(&mut stdout, &mut out, max, on_chunk),
             stderr.read_to_end(&mut errs),
         )?;
         let out = Output {
@@ -356,11 +359,12 @@ pub(crate) async fn run_capped(
     }
 }
 
-/// Lit `r` jusqu'au bout : `max` octets au plus gardés dans `out`, tout compté.
+/// Lit `r` jusqu'au bout : `max` octets au plus gardés dans `out`, tout compté et passé à `on_chunk`.
 async fn read_capped(
     r: &mut (impl AsyncRead + Unpin),
     out: &mut Vec<u8>,
     max: usize,
+    on_chunk: &mut (dyn FnMut(&[u8]) + Send),
 ) -> std::io::Result<Tally> {
     let mut buf = vec![0; 64 << 10];
     let mut tally = Tally::default();
@@ -370,6 +374,7 @@ async fn read_capped(
             return Ok(tally);
         }
         let chunk = &buf[..n];
+        on_chunk(chunk);
         tally.bytes += n as u64;
         tally.lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
         let room = max.saturating_sub(out.len()).min(n);
