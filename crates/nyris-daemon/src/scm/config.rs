@@ -2294,6 +2294,45 @@ local\0file:.git/config\0y.flag\0";
         }
     }
 
+    /// Un `core.hooksPath` sous le dossier git d'un sous-module au nom inhabituel (`gitstore`, sans
+    /// composant `.git`), relevé par le relevé des sous-modules, n'est pas l'arbre : contenu haché.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn survey_git_dir_hooks_path_hashed() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let r = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let store = r.join("gitstore");
+        let sep = format!("--separate-git-dir={}", store.display());
+        sh_git(&r, &["init", "-q", &sep, "sub"]);
+        let sub = r.join("sub");
+        sh_git(
+            &sub,
+            &["commit", "-q", "--allow-empty", "--no-verify", "-m", "s"],
+        );
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&sub)
+            .output()
+            .unwrap();
+        let head = String::from_utf8(head.stdout).unwrap();
+        let info = format!("160000,{},sub", head.trim());
+        sh_git(&r, &["update-index", "--add", "--cacheinfo", &info]);
+        // `gitstore/x`, pas `gitstore/hooks` : ce dernier est déjà haché comme crochets nommés du module.
+        std::fs::create_dir_all(store.join("x")).unwrap();
+        std::fs::write(store.join("x/pre-commit"), "a\n").unwrap();
+        sh_git(&r, &["config", "core.hooksPath", "gitstore/x"]);
+        let before = classify(&r, Queue::Status).await.unwrap().hash();
+        std::fs::write(store.join("x/pre-commit"), "b\n").unwrap();
+        let after = classify(&r, Queue::Status).await.unwrap().hash();
+        assert_ne!(
+            after, before,
+            "crochet sous gitstore changé : non redemandé"
+        );
+    }
+
     /// Une entrée liée d'un `core.hooksPath` dans l'arbre est hachée par contenu, quelle que soit sa cible
     /// (sous `.git`, dans le `.git` d'un dépôt imbriqué, hors de l'arbre, ou dans l'arbre) : git lance la
     /// cible, qu'un diff ne montre pas. Un fichier ordinaire reste haché par chemin seulement.
