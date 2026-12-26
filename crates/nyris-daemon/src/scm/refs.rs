@@ -147,7 +147,9 @@ pub(crate) fn ref_args(
                 _ => "drop",
             };
             // Restauration par sha (`target`) : le rang vient du démon (`stash_of`), n'importe lequel.
-            if rank != 0 && verb != "apply" && req.target.is_empty() {
+            // Une suppression reste à `stash@{0}` : ailleurs, `refs/stash` ne bouge pas, aucune ligne.
+            let by_sha = kind == K::StashPop && !req.target.is_empty();
+            if rank != 0 && verb != "apply" && !by_sha {
                 return Err(bad(
                     "only the latest stash (stash@{0}) can be popped or dropped",
                 ));
@@ -1084,6 +1086,8 @@ mod tests {
             req(K::StashApply, "stash@{x}", ""),
             req(K::StashPop, "stash@{1}", ""),
             req(K::StashDrop, "stash@{1}", ""),
+            // Seule une restauration par sha passe outre le rang (`stash_of`) ; jamais une suppression.
+            req(K::StashDrop, "stash@{1}", &"5".repeat(40)),
             req(K::ResetHard, "", "-p"),
             req(K::ResetHard, "", "a\nb"),
             req(K::Merge, "", ""),
