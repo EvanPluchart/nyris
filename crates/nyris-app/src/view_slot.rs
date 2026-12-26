@@ -273,7 +273,7 @@ pub(crate) mod daemon_tests {
                 ));
         let conn = Arc::new(conn);
         let (shell, cx): (Entity<Shell>, _) = crate::shell::tests::setup(cx, "[]");
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let load = area.update(cx, |a, cx| {
             a.set_connection(conn.clone(), cx);
             a.doc.update(cx, |doc, cx| doc.connected(conn, true, cx))

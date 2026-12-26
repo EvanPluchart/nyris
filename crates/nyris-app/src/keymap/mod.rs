@@ -262,6 +262,10 @@ mod tests {
         // Menu « Fenêtre » (J4d) : des lettres, mêmes touches en AZERTY.
         assert!(fires("cmd-m", "cmd-m", &fr));
         assert!(fires("ctrl-cmd-f", "ctrl-cmd-f", &fr));
+        // J5a : barre de droite, Modifications, annulation git ; des lettres, mêmes touches en AZERTY.
+        assert!(fires("cmd-l", "cmd-l", &fr));
+        assert!(fires("cmd-shift-g", "cmd-shift-g", &fr));
+        assert!(fires("cmd-z", "cmd-z", &fr));
         assert!(!fires("cmd-*", "cmd-shift-]", &fr));
         let us = gpui::DummyKeyboardMapper;
         assert!(!fires("cmd-}", "cmd-shift-]", &us));

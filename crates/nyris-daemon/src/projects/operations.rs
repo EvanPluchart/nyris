@@ -56,6 +56,10 @@ pub(crate) struct Operations {
     pub(super) launches: Mutex<JoinSet<()>>,
     /// Arrêt commencé (`shutdown`) : un parcours de dossier s'arrête au plus tôt (`scan`).
     pub(super) stopping: AtomicBool,
+    /// Tests : une création attend ce signal juste avant sa dernière occasion d'annuler
+    /// (`create::approve_and_start`).
+    #[cfg(test)]
+    pub(crate) before_setup: Mutex<Option<Arc<Notify>>>,
 }
 
 #[derive(Default)]

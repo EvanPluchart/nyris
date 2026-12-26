@@ -119,6 +119,12 @@ impl Tab {
         }
     }
 
+    /// Fenêtre d'onglets qui le tient : sa clé `window` si `live` la dit vivante ; sinon `None`, la
+    /// fenêtre complète.
+    pub fn scope(&self, live: &dyn Fn(&str) -> bool) -> Option<&str> {
+        self.window.as_deref().filter(|w| live(w))
+    }
+
     pub fn can_split(&self) -> bool {
         self.tree.leaf_ids().len() < MAX_PANES
     }
@@ -424,7 +430,14 @@ impl Doc {
     /// feuille active devient celle de `into`, qui devient l'actif ; `from` purgé de `mru`, `zoomed`
     /// de `into` effacé. Faux (rien ne change) si `from == into`, si l'un manque, si `target` n'est
     /// pas dans `into` ou si le total dépasse `MAX_PANES`.
-    pub fn merge_tab(&mut self, from: &str, into: &str, target: &str, side: Side) -> bool {
+    pub fn merge_tab(
+        &mut self,
+        from: &str,
+        into: &str,
+        target: &str,
+        side: Side,
+        live: &dyn Fn(&str) -> bool,
+    ) -> bool {
         let Some(dest) = self.tab(into) else {
             return false;
         };
@@ -444,14 +457,21 @@ impl Doc {
             dest.tree.mark_active(Some(&active));
         }
         dest.zoomed = None;
-        self.activate(into);
+        self.show(into, live);
         true
     }
 
     /// Feuille `leaf` déplacée à côté de `target` (onglet `into`), active, `into` actif ; son onglet
     /// vidé disparaît. Faux (rien ne change) si `leaf == target`, si l'une manque, si `target` n'est
     /// pas dans `into` ou si `into` dépasserait `MAX_PANES`.
-    pub fn move_leaf(&mut self, leaf: &str, into: &str, target: &str, side: Side) -> bool {
+    pub fn move_leaf(
+        &mut self,
+        leaf: &str,
+        into: &str,
+        target: &str,
+        side: Side,
+        live: &dyn Fn(&str) -> bool,
+    ) -> bool {
         let Some(dest) = self.tab(into) else {
             return false;
         };
@@ -475,7 +495,7 @@ impl Doc {
         dest.tree.insert_at(target, node, axis, before);
         dest.tree.mark_active(Some(leaf));
         dest.zoomed = None;
-        self.activate(into);
+        self.show(into, live);
         true
     }
 
@@ -484,11 +504,17 @@ impl Doc {
     /// s'il est pris) pour un terminal, `t-` + un UUIDv7 neuf pour une vue (pré-vol C18 : une vue
     /// sortie deux fois ne reprend jamais un identifiant). Refusé si la feuille est seule dans son
     /// onglet ou au-delà de `MAX_TABS`.
-    pub fn leaf_to_tab(&mut self, leaf: &str, at: Option<usize>) -> Option<String> {
+    pub fn leaf_to_tab(
+        &mut self,
+        leaf: &str,
+        at: Option<usize>,
+        live: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
         let source = self.tab_of(leaf)?.to_owned();
         if !self.can_add_tab() || self.tab(&source)?.tree.leaf_ids().len() < 2 {
             return None;
         }
+        let window = self.tab(&source)?.window.clone();
         let mut node = self.take_leaf(leaf)?;
         node.mark_active(Some(leaf));
         let id = match node {
@@ -499,8 +525,10 @@ impl Doc {
         let at = at
             .unwrap_or(after)
             .clamp(self.pinned_end(), self.tabs.len());
-        self.tabs.insert(at, Tab::new(id.clone(), node));
-        self.activate(&id);
+        let mut tab = Tab::new(id.clone(), node);
+        tab.window = window;
+        self.tabs.insert(at, tab);
+        self.show(&id, live);
         Some(id)
     }
 
@@ -522,11 +550,16 @@ impl Doc {
 
     /// Onglet suivant (ou précédent) de la sorte de l'onglet `from` (le montré), dans l'ordre de la
     /// barre, en boucle ; `None` s'il est seul de sa sorte ou absent (Orca `tab-type-cycle.ts:112`).
-    pub fn next_same_kind(&self, from: &str, forward: bool) -> Option<&str> {
+    pub fn next_same_kind(
+        &self,
+        from: &str,
+        forward: bool,
+        live: &dyn Fn(&str) -> bool,
+    ) -> Option<&str> {
         let active = self.tab(from)?;
         let same: Vec<&Tab> = self
-            .tabs
-            .iter()
+            .tabs_in(active.scope(live), live)
+            .into_iter()
             .filter(|t| t.kind() == active.kind())
             .collect();
         let n = same.len();
@@ -591,6 +624,72 @@ impl Doc {
         self.mru.push(id.to_owned());
         let over = self.mru.len().saturating_sub(MRU_LEN);
         self.mru.drain(..over);
+        true
+    }
+
+    /// Onglets de la fenêtre `window` (`None` : la complète), dans l'ordre de la barre.
+    pub fn tabs_in(&self, window: Option<&str>, live: &dyn Fn(&str) -> bool) -> Vec<&Tab> {
+        self.tabs
+            .iter()
+            .filter(|t| t.scope(live) == window)
+            .collect()
+    }
+
+    /// Onglet montré par la fenêtre `window`.
+    pub fn shown_in(
+        &self,
+        window: Option<&str>,
+        preferred: Option<&str>,
+        live: &dyn Fn(&str) -> bool,
+    ) -> Option<&Tab> {
+        let tabs = self.tabs_in(window, live);
+        let find = |id: &str| tabs.iter().find(|t| t.id == id).copied();
+        preferred
+            .and_then(find)
+            .or_else(|| self.mru.iter().rev().find_map(|id| find(id)))
+            .or_else(|| tabs.first().copied())
+    }
+
+    /// `mru` et non-lu comme `activate`, `active` inchangé.
+    pub fn touch(&mut self, id: &str) -> bool {
+        let active = self.active.clone();
+        let found = self.activate(id);
+        self.active = active;
+        found
+    }
+
+    /// `activate` si l'onglet est de la complète, sinon `touch`.
+    pub fn show(&mut self, id: &str, live: &dyn Fn(&str) -> bool) -> bool {
+        match self.tab(id).map(|t| t.scope(live).is_none()) {
+            Some(true) => self.activate(id),
+            Some(false) => self.touch(id),
+            None => false,
+        }
+    }
+
+    /// Pose ou retire la clé `window`.
+    pub fn set_window(
+        &mut self,
+        tab: &str,
+        window: Option<&str>,
+        live: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        let Some(t) = self.tab_mut(tab) else {
+            return false;
+        };
+        if t.window.as_deref() == window {
+            return false;
+        }
+        t.window = window.map(str::to_owned);
+        match window {
+            None => {
+                self.activate(tab);
+            }
+            Some(_) if self.active.as_deref() == Some(tab) => {
+                self.active = self.shown_in(None, None, live).map(|t| t.id.clone());
+            }
+            Some(_) => {}
+        }
         true
     }
 
@@ -661,16 +760,22 @@ impl Doc {
         }
     }
 
-    /// `mru` purgé des onglets disparus ; `active` absent ou disparu : le plus récent de `mru` encore
-    /// là, sinon le premier onglet.
+    /// `mru` purgé des onglets disparus ; `active` absent ou disparu : le plus récent de `mru` sans
+    /// clé `window`, sinon le premier sans clé, sinon le plus récent de `mru`, sinon le premier.
+    /// Approximation sans les fenêtres vivantes : la portée exacte se lit par `shown_in`.
     fn settle(&mut self) {
         let tabs = &self.tabs;
         self.mru.retain(|id| tabs.iter().any(|t| &t.id == id));
         if self.active.as_deref().and_then(|a| self.tab(a)).is_none() {
+            let bare = |id: &str| tabs.iter().any(|t| t.id == id && t.window.is_none());
             self.active = self
                 .mru
-                .last()
-                .or(self.tabs.first().map(|t| &t.id))
+                .iter()
+                .rev()
+                .find(|id| bare(id))
+                .or(tabs.iter().find(|t| t.window.is_none()).map(|t| &t.id))
+                .or(self.mru.last())
+                .or(tabs.first().map(|t| &t.id))
                 .cloned();
         }
     }
@@ -1147,7 +1252,7 @@ mod tests {
         assert_eq!(d.tab("A").unwrap().zoomed.as_deref(), Some("a"));
         d.take_leaf("b");
         assert_eq!(d.tab("A").unwrap().zoomed, None);
-        assert!(d.move_leaf("e", "A", "a", Side::Right));
+        assert!(d.move_leaf("e", "A", "a", Side::Right, &|_| false));
         assert_eq!(d.tab("B").unwrap().zoomed, None);
         sound(&d);
     }
@@ -1165,7 +1270,7 @@ mod tests {
     #[test]
     fn merge_tab_inserts_subtree() {
         let mut d = two_tabs();
-        assert!(d.merge_tab("B", "A", "a", Side::Right));
+        assert!(d.merge_tab("B", "A", "a", Side::Right, &|_| false));
         assert_eq!(ids(&d), ["A"]);
         assert_eq!(
             tree_of(&d, "A"),
@@ -1187,7 +1292,7 @@ mod tests {
                 { "terminal": "b" }, { "terminal": "c", "active": true },
             ]}},
         ]}));
-        assert!(d.merge_tab("B", "A", "a", Side::Right));
+        assert!(d.merge_tab("B", "A", "a", Side::Right, &|_| false));
         assert_eq!(
             tree_of(&d, "A"),
             json!({ "split": "h", "children": [
@@ -1203,7 +1308,7 @@ mod tests {
     fn merge_tab_sides() {
         let merged = |side: Side| {
             let mut d = two_tabs();
-            assert!(d.merge_tab("B", "A", "a", side));
+            assert!(d.merge_tab("B", "A", "a", side, &|_| false));
             sound(&d);
             let tree = tree_of(&d, "A");
             let first = tree["children"][0].get("terminal").cloned();
@@ -1220,10 +1325,13 @@ mod tests {
     fn merge_refusals() {
         let base = two_tabs();
         let mut d = base.clone();
-        assert!(!d.merge_tab("B", "B", "b", Side::Right));
-        assert!(!d.merge_tab("B", "A", "zz", Side::Right));
-        assert!(!d.merge_tab("B", "A", "b", Side::Right), "cible hors de A");
-        assert!(!d.merge_tab("Z", "A", "a", Side::Right));
+        assert!(!d.merge_tab("B", "B", "b", Side::Right, &|_| false));
+        assert!(!d.merge_tab("B", "A", "zz", Side::Right, &|_| false));
+        assert!(
+            !d.merge_tab("B", "A", "b", Side::Right, &|_| false),
+            "cible hors de A"
+        );
+        assert!(!d.merge_tab("Z", "A", "a", Side::Right, &|_| false));
         assert_eq!(d, base);
         // 40 + 30 feuilles : au-delà de MAX_PANES.
         let mut big = Doc::default();
@@ -1235,7 +1343,7 @@ mod tests {
             big.insert_tab(Tab::new(tab, tree.unwrap()), false);
         }
         let before = big.clone();
-        assert!(!big.merge_tab("B", "A", "A0", Side::Right));
+        assert!(!big.merge_tab("B", "A", "A0", Side::Right, &|_| false));
         assert_eq!(big, before);
     }
 
@@ -1248,10 +1356,13 @@ mod tests {
             tab("C", "c"),
         ], "active": "A" }));
         let before = d.clone();
-        assert!(!d.move_leaf("c", "C", "c", Side::Bottom), "sur elle-même");
-        assert!(!d.move_leaf("b", "C", "zz", Side::Bottom));
+        assert!(
+            !d.move_leaf("c", "C", "c", Side::Bottom, &|_| false),
+            "sur elle-même"
+        );
+        assert!(!d.move_leaf("b", "C", "zz", Side::Bottom, &|_| false));
         assert_eq!(d, before);
-        assert!(d.move_leaf("b", "C", "c", Side::Bottom));
+        assert!(d.move_leaf("b", "C", "c", Side::Bottom, &|_| false));
         assert_eq!(tree_of(&d, "A"), json!({ "terminal": "a", "active": true }));
         assert_eq!(
             tree_of(&d, "C"),
@@ -1261,7 +1372,7 @@ mod tests {
         );
         assert_eq!(d.active.as_deref(), Some("C"));
         sound(&d);
-        assert!(d.move_leaf("a", "C", "c", Side::Left));
+        assert!(d.move_leaf("a", "C", "c", Side::Left, &|_| false));
         assert_eq!(ids(&d), ["C"], "A vidé : retiré");
         assert_eq!(d.tab("C").unwrap().tree.leaf_ids(), ["a", "c", "b"]);
         sound(&d);
@@ -1275,13 +1386,20 @@ mod tests {
             ]}},
             tab("Z", "z"),
         ], "active": "Z" }));
-        assert_eq!(d.leaf_to_tab("a", None).as_deref(), Some("t-a-2"));
+        assert_eq!(
+            d.leaf_to_tab("a", None, &|_| false).as_deref(),
+            Some("t-a-2")
+        );
         assert_eq!(ids(&d), ["t-a", "t-a-2", "Z"]);
         assert_eq!(d.active.as_deref(), Some("t-a-2"));
         assert_eq!(d.tab("t-a").unwrap().tree.leaf_ids(), ["b"]);
         sound(&d);
-        assert_eq!(d.leaf_to_tab("b", None), None, "seule dans son onglet");
-        assert_eq!(d.leaf_to_tab("zz", None), None);
+        assert_eq!(
+            d.leaf_to_tab("b", None, &|_| false),
+            None,
+            "seule dans son onglet"
+        );
+        assert_eq!(d.leaf_to_tab("zz", None, &|_| false), None);
         // Un épinglé en tête : la place 0 devient 1.
         let mut d = doc(json!({ "tabs": [
             { "id": "P", "pinned": true, "tree": { "terminal": "p", "active": true } },
@@ -1289,7 +1407,7 @@ mod tests {
                 { "terminal": "a" }, { "view": "chat", "id": "v", "active": true },
             ]}},
         ]}));
-        let v = d.leaf_to_tab("v", Some(0)).unwrap();
+        let v = d.leaf_to_tab("v", Some(0), &|_| false).unwrap();
         assert_eq!(ids(&d), ["P", v.as_str(), "A"]);
         assert_eq!(d.tab("A").unwrap().tree.active_leaf(), Some("a"));
         sound(&d);
@@ -1304,11 +1422,11 @@ mod tests {
                 { "terminal": "a", "active": true }, { "view": "chat", "id": "v" },
             ]}}]}),
         );
-        let first = d.leaf_to_tab("v", None).unwrap();
+        let first = d.leaf_to_tab("v", None, &|_| false).unwrap();
         let uuid = |id: &str| uuid::Uuid::parse_str(id.strip_prefix("t-").unwrap()).unwrap();
         assert_eq!(uuid(&first).get_version_num(), 7);
-        assert!(d.move_leaf("v", "A", "a", Side::Right));
-        let second = d.leaf_to_tab("v", None).unwrap();
+        assert!(d.move_leaf("v", "A", "a", Side::Right, &|_| false));
+        let second = d.leaf_to_tab("v", None, &|_| false).unwrap();
         assert_eq!(uuid(&second).get_version_num(), 7);
         assert_ne!(first, second);
         sound(&d);
@@ -1331,16 +1449,23 @@ mod tests {
             full.insert_tab(Tab::new(format!("T{i}"), row(&format!("t{i}-"), 1)), false);
         }
         let before = full.clone();
-        assert_eq!(full.leaf_to_tab("a0", None), None, "200 onglets");
+        assert_eq!(
+            full.leaf_to_tab("a0", None, &|_| false),
+            None,
+            "200 onglets"
+        );
         assert_eq!(full, before);
         let mut d = Doc::default();
         d.insert_tab(Tab::new("A", row("a", MAX_PANES)), true);
         d.insert_tab(Tab::new("B", row("b", 2)), false);
         let before = d.clone();
-        assert!(!d.move_leaf("b0", "A", "a0", Side::Right), "A plein");
+        assert!(
+            !d.move_leaf("b0", "A", "a0", Side::Right, &|_| false),
+            "A plein"
+        );
         assert_eq!(d, before);
         assert!(
-            d.move_leaf("a0", "A", "a5", Side::Bottom),
+            d.move_leaf("a0", "A", "a5", Side::Bottom, &|_| false),
             "même onglet plein"
         );
         assert_eq!(d.tab("A").unwrap().tree.leaf_ids().len(), MAX_PANES);
@@ -1348,7 +1473,10 @@ mod tests {
         let mut d = Doc::default();
         d.insert_tab(Tab::new("A", row("a", 40)), true);
         d.insert_tab(Tab::new("B", row("b", MAX_PANES - 40)), false);
-        assert!(d.merge_tab("B", "A", "a0", Side::Right), "exactement 64");
+        assert!(
+            d.merge_tab("B", "A", "a0", Side::Right, &|_| false),
+            "exactement 64"
+        );
         assert_eq!(d.tab("A").unwrap().tree.leaf_ids().len(), MAX_PANES);
         sound(&d);
     }
@@ -1429,11 +1557,27 @@ mod tests {
         ], "active": "E" }));
         assert_eq!(d.tab("E").unwrap().kind(), "editor");
         assert_eq!(d.tab("A").unwrap().kind(), "terminal");
-        assert_eq!(d.next_same_kind("E", true), None, "seul éditeur");
-        assert_eq!(d.next_same_kind("C", true), Some("A"), "en boucle");
-        assert_eq!(d.next_same_kind("A", true), Some("B"), "éditeur sauté");
-        assert_eq!(d.next_same_kind("A", false), Some("C"));
-        assert_eq!(d.next_same_kind("Z", true), None, "onglet absent");
+        assert_eq!(
+            d.next_same_kind("E", true, &|_| false),
+            None,
+            "seul éditeur"
+        );
+        assert_eq!(
+            d.next_same_kind("C", true, &|_| false),
+            Some("A"),
+            "en boucle"
+        );
+        assert_eq!(
+            d.next_same_kind("A", true, &|_| false),
+            Some("B"),
+            "éditeur sauté"
+        );
+        assert_eq!(d.next_same_kind("A", false, &|_| false), Some("C"));
+        assert_eq!(
+            d.next_same_kind("Z", true, &|_| false),
+            None,
+            "onglet absent"
+        );
     }
 
     #[test]
@@ -1478,5 +1622,125 @@ mod tests {
         assert!(d.remove_tab("t-b").is_none());
         d.remove_tab("t-a");
         assert_eq!((d.active.as_deref(), d.mru.len()), (None, 0));
+    }
+
+    /// Onglet `id` du seul panneau `terminal`, dans la fenêtre d'onglets `window`.
+    fn tab_in(id: &str, terminal: &str, window: &str) -> Value {
+        json!({ "id": id, "tree": { "terminal": terminal, "active": true }, "window": window })
+    }
+
+    fn w1(w: &str) -> bool {
+        w == "w1"
+    }
+
+    #[test]
+    fn set_window_moves_active_away() {
+        let mut d = doc(
+            json!({ "tabs": [tab("A", "a"), tab("B", "b"), tab("C", "c")],
+            "active": "A", "mru": ["C", "A"] }),
+        );
+        assert!(d.set_window("A", Some("w1"), &w1));
+        assert_eq!(d.active.as_deref(), Some("C"));
+        assert_eq!(d.tab("A").unwrap().window.as_deref(), Some("w1"));
+        assert!(!d.set_window("A", Some("w1"), &w1), "inchangé");
+    }
+
+    #[test]
+    fn set_window_none_activates() {
+        let mut d = doc(json!({ "tabs": [tab("A", "a"), tab_in("B", "b", "w1")],
+            "active": "A", "mru": ["A"] }));
+        assert!(d.set_window("B", None, &w1));
+        assert_eq!(d.tab("B").unwrap().window, None);
+        assert_eq!(d.active.as_deref(), Some("B"));
+        assert_eq!(d.mru.last().map(String::as_str), Some("B"));
+    }
+
+    #[test]
+    fn tabs_in_ignores_dead_windows() {
+        let d =
+            doc(json!({ "tabs": [tab("A", "a"), tab_in("B", "b", "w9"), tab_in("C", "c", "w1")] }));
+        let ids = |t: Vec<&Tab>| t.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(d.tabs_in(None, &w1)), ["A", "B"]);
+        assert_eq!(ids(d.tabs_in(Some("w1"), &w1)), ["C"]);
+        assert_eq!(d.tab("B").unwrap().scope(&w1), None);
+        assert_eq!(d.tab("C").unwrap().scope(&w1), Some("w1"));
+    }
+
+    #[test]
+    fn shown_in_falls_back_in_scope() {
+        let d = doc(
+            json!({ "tabs": [tab("A", "a"), tab_in("B", "b", "w1"), tab("C", "c")],
+            "active": "B", "mru": ["C", "A", "B"] }),
+        );
+        let id = |t: Option<&Tab>| t.map(|t| t.id.clone());
+        assert_eq!(id(d.shown_in(None, Some("B"), &w1)).as_deref(), Some("A"));
+        assert_eq!(id(d.shown_in(Some("w1"), None, &w1)).as_deref(), Some("B"));
+        assert_eq!(id(d.shown_in(None, Some("C"), &w1)).as_deref(), Some("C"));
+        let fresh = doc(json!({ "tabs": [tab_in("B", "b", "w1"), tab("C", "c")] }));
+        assert_eq!(
+            id(fresh.shown_in(None, None, &w1)).as_deref(),
+            Some("C"),
+            "le premier"
+        );
+        assert_eq!(id(fresh.shown_in(Some("w2"), None, &w1)), None);
+    }
+
+    #[test]
+    fn touch_keeps_active() {
+        let mut d = doc(json!({ "tabs": [tab("A", "a"), { "id": "B",
+            "tree": { "terminal": "b", "active": true }, "unread": true }],
+            "active": "A", "mru": ["B", "A"] }));
+        assert!(d.touch("B"));
+        assert_eq!(d.active.as_deref(), Some("A"));
+        assert_eq!(d.mru, ["A", "B"]);
+        assert!(!d.tab("B").unwrap().unread);
+        assert!(!d.touch("Z"));
+    }
+
+    #[test]
+    fn leaf_to_tab_inherits_window() {
+        let mut d = doc(json!({ "tabs": [tab("A", "a"), { "id": "B", "window": "w1",
+            "tree": { "split": "h", "children": [
+                { "terminal": "b", "active": true }, { "terminal": "c" }] } }],
+            "active": "A", "mru": ["A"] }));
+        let id = d.leaf_to_tab("c", None, &w1).unwrap();
+        assert_eq!(d.tab(&id).unwrap().window.as_deref(), Some("w1"));
+        assert_eq!(d.active.as_deref(), Some("A"));
+        assert_eq!(d.mru.last(), Some(&id));
+    }
+
+    #[test]
+    fn merge_in_window_keeps_active() {
+        let mut d = doc(json!({ "tabs": [tab("A", "a"), tab_in("B", "b", "w1"),
+            tab_in("C", "c", "w1")], "active": "A", "mru": ["A"] }));
+        assert!(d.merge_tab("C", "B", "b", Side::Right, &w1));
+        assert_eq!(d.active.as_deref(), Some("A"));
+        assert_eq!(d.mru.last().map(String::as_str), Some("B"));
+    }
+
+    #[test]
+    fn next_same_kind_stays_in_scope() {
+        let d = doc(
+            json!({ "tabs": [tab("A", "a"), tab_in("B", "b", "w1"), tab("C", "c"),
+            tab_in("D", "d", "w1")] }),
+        );
+        assert_eq!(d.next_same_kind("B", true, &w1), Some("D"));
+        assert_eq!(d.next_same_kind("A", true, &w1), Some("C"));
+    }
+
+    #[test]
+    fn settle_prefers_unwindowed() {
+        let mut d = doc(
+            json!({ "tabs": [tab("A", "a"), tab("B", "b"), tab_in("C", "c", "w1"),
+            tab("D", "d")], "active": "D", "mru": ["A", "B", "C", "D"] }),
+        );
+        d.remove_tab("D");
+        assert_eq!(d.active.as_deref(), Some("B"));
+        let mut d = doc(
+            json!({ "tabs": [tab_in("C", "c", "w1"), tab("A", "a"), tab("D", "d")],
+            "active": "D", "mru": ["C", "D"] }),
+        );
+        d.remove_tab("D");
+        assert_eq!(d.active.as_deref(), Some("A"), "le premier sans clé");
     }
 }

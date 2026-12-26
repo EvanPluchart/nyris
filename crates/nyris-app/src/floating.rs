@@ -18,7 +18,7 @@ use gpui_kit::component::{
 
 use crate::commands::{HistoryBack, HistoryForward, ToggleFloatingTerminal};
 use crate::shell::{STATUS_BAR_HEIGHT, pane_actions};
-use crate::space_doc::SpaceDoc;
+use crate::space_doc::{Scope, SpaceDoc};
 use crate::tab_area::TabArea;
 
 const DEFAULT_SIZE: (f32, f32) = (920., 560.);
@@ -61,11 +61,18 @@ impl Render for Grab {
 
 impl Floating {
     /// Caché : son espace de travail (sur `doc`, la disposition `floating` de la liaison) ne relit
-    /// rien tant qu'il n'est pas montré.
+    /// rien tant qu'il n'est pas montré. Montré par une autre fenêtre (`Link::floating_in`) : le
+    /// document partagé n'est pas stationné, seules ses vues ici sont lâchées.
     pub fn new(doc: Entity<SpaceDoc>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let elsewhere = crate::daemon_link::Link::global(cx)
+            .is_some_and(|link| link.read(cx).floating_in.is_some());
         let workspace = cx.new(|cx| {
-            let mut ws = TabArea::for_doc(doc, window, cx);
-            ws.park(cx);
+            let mut ws = TabArea::for_doc(doc, Scope::Full, window, cx);
+            if elsewhere {
+                ws.drop_views(cx);
+            } else {
+                ws.park(cx);
+            }
             ws
         });
         Self {
@@ -93,6 +100,14 @@ impl Floating {
         self.visible = false;
         self.grab = None;
         self.workspace.update(cx, |ws, cx| ws.park(cx));
+        cx.notify();
+    }
+
+    /// Pris par une autre fenêtre : caché ici, vues lâchées, document laissé montré (il l'est là-bas).
+    pub(crate) fn release(&mut self, cx: &mut Context<Self>) {
+        self.visible = false;
+        self.grab = None;
+        self.workspace.update(cx, |ws, cx| ws.drop_views(cx));
         cx.notify();
     }
 

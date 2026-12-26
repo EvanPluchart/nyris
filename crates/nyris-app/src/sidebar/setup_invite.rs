@@ -40,17 +40,18 @@ fn source(code: &str) -> &str {
     }
 }
 
-/// La carte, pour le projet de l'espace affiché. Hors de la liste et de son contexte de touches : ⌫
-/// sur un de ses boutons ne supprime rien (C12).
+/// La carte, pour le projet de l'espace `space` affiché par la fenêtre. Hors de la liste et de son
+/// contexte de touches : ⌫ sur un de ses boutons ne supprime rien (C12).
 pub(crate) fn card(
     model: &ProjectsModel,
+    space: &str,
     cx: &Context<SidebarView>,
 ) -> Option<impl IntoElement + use<>> {
     if model.status() != ProjectsStatus::Ready {
         return None;
     }
     // Projet dossier : pas de worktree, un setup n'y tournerait jamais.
-    let project = model.active_project().filter(|p| p.kind != "folder")?;
+    let project = model.project_of(space).filter(|p| p.kind != "folder")?;
     let settings = model.settings(&project.id).filter(|s| offered(s))?;
     let from = source(&settings.detected_setup_source);
     let (script, _) = trust::visible(settings.detected_setup.trim());
@@ -368,6 +369,27 @@ mod tests {
         });
         frame(cx);
         assert!(!shown(cx), "projet dossier");
+    }
+
+    /// Deux fenêtres, deux projets : la carte suit l'espace de sa fenêtre, pas le dernier activé de
+    /// l'app (modèle partagé). L'autre fenêtre est figurée par le modèle (son activation) puis par
+    /// l'espace de la barre.
+    #[gpui::test]
+    fn invite_follows_window_space(cx: &mut TestAppContext) {
+        let (shell, _conn, _asked, _dir, cx) = with(cx, detected());
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        // B active `api` (autre projet, sans setup détecté).
+        projects.update(cx, |m, cx| {
+            m.set_active("api", cx);
+            let id = m.project_of("api").unwrap().id.clone();
+            m.set_settings(&id, v1::ProjectSettings::default(), cx);
+        });
+        frame(cx);
+        assert!(shown(cx), "A sur w2 garde l'invite de son projet");
+        let sidebar = shell.read_with(cx, |s, _| s.sidebar.clone());
+        sidebar.update(cx, |v, cx| v.set_active(Some("api".into()), cx));
+        frame(cx);
+        assert!(!shown(cx), "une fenêtre sur api n'a pas l'invite de w2");
     }
 
     /// « Revoir » : le script entier, modifiable ; « Enregistrer le setup local » n'envoie que lui.

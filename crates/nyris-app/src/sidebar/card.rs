@@ -14,6 +14,8 @@ use serde_json::Value;
 pub const HEADER_HEIGHT: f32 = 26.;
 pub const CARD_HEIGHT: f32 = 44.;
 pub const COMPACT_HEIGHT: f32 = 28.;
+/// Ligne « Dans une autre fenêtre » ajoutée à la carte d'un espace montré ailleurs (J4c).
+pub const ELSEWHERE_HEIGHT: f32 = 14.;
 
 /// Retrait à gauche d'une ligne de profondeur `depth`, en px.
 pub fn indent(depth: usize) -> f32 {

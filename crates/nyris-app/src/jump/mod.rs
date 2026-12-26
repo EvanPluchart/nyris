@@ -22,7 +22,8 @@ use crate::menus::show_toast;
 use crate::shell::Shell;
 use crate::sidebar::{delete, model as projects, new_workspace, project_conn};
 use crate::tab_title::folder;
-use model::{Candidates, Filter, Kind, MORE_STEP, QuickAction, SECTION_CAP, Target};
+use crate::windows::doc::WinKind;
+use model::{Candidates, Filter, Kind, MORE_STEP, Mode, QuickAction, SECTION_CAP, Target};
 
 // Hors registre (comme `sidebar::`) : clavier de la palette, contexte `JumpPalette`.
 actions!(jump, [SelectNext, SelectPrev, NextFilter, PrevFilter]);
@@ -72,6 +73,7 @@ pub(crate) fn open_jump_palette(shell: &mut Shell, window: &mut Window, cx: &mut
             candidates: None,
             query: String::new(),
             filter: Filter::All,
+            mode: Mode::Jump,
             shown: HashMap::new(),
             rows: Vec::new(),
             _load: [
@@ -106,6 +108,9 @@ pub(crate) struct JumpPalette {
     candidates: Option<Candidates>,
     query: String,
     filter: Filter,
+    /// « Ouvrir dans une nouvelle fenêtre… » choisie : la ligne d'espace validée l'y ouvre. Palette
+    /// neuve à chaque ouverture : revient à `Jump` à la fermeture et à Échap, comme `filter`.
+    mode: Mode,
     shown: HashMap<Kind, usize>,
     /// Cibles des lignes montrées, par section.
     rows: Vec<Vec<Target>>,
@@ -130,6 +135,11 @@ impl JumpPalette {
             .unwrap_or_default();
         let current = shell.current_space(cx);
         let history = shell.recent_spaces(cx);
+        // Onglet montré par cette fenêtre (sa portée), omis des « Onglets récents ».
+        let shown_here = shell.workspace.as_ref().and_then(|area| {
+            let area = area.read(cx);
+            Some(area.doc.read(cx).shown(&area.scope)?.id.clone())
+        });
         // Les documents des espaces supprimés restent à la liaison : `candidates` les écarte.
         let docs: Vec<_> = Link::global(cx)
             .map(|link| {
@@ -159,7 +169,9 @@ impl JumpPalette {
                     .collect()
             })
             .unwrap_or_default();
-        self.candidates = Some(model::candidates(&snap, &docs, &history, &current));
+        let mut c = model::candidates(&snap, &docs, &history, &current);
+        c.current_tab = shown_here.map(|t| (current.clone(), t));
+        self.candidates = Some(c);
         cx.notify();
     }
 
@@ -167,7 +179,10 @@ impl JumpPalette {
     fn empty_text(&self) -> &'static str {
         match &self.candidates {
             None => "Chargement…",
-            Some(c) if model::sections(c, &self.query, &self.filter, &self.shown).is_err() => {
+            Some(c)
+                if model::sections(c, &self.query, &self.filter, &self.shown, self.mode)
+                    .is_err() =>
+            {
                 "Requête trop longue (2 Kio au plus)"
             }
             Some(_) => "Aucun résultat",
@@ -199,9 +214,33 @@ impl JumpPalette {
             }
         }
         match target {
+            // Montré ici, ailleurs ou nulle part : `move_space_to_new_window` tranche (décision 8).
+            Target::Space(id) if self.mode == Mode::NewWindow => {
+                window.close_dialog(cx);
+                window.defer(cx, move |window, cx| {
+                    shell.update(cx, |s, cx| s.move_space_to_new_window(&id, window, cx))
+                });
+            }
             Target::Space(id) => {
                 window.close_dialog(cx);
-                shell.update(cx, |s, cx| s.activate_workspace(&id, true, window, cx));
+                shell.update(cx, |s, cx| {
+                    // Fenêtre d'onglets : la complète de son espace change d'espace, elle non (C5).
+                    if s.kind == WinKind::Tabs {
+                        let full = crate::windows::full_window_of(&s.current_space(cx), cx);
+                        cx.spawn(async move |_, cx| {
+                            let Some(handle) = full.await else {
+                                return;
+                            };
+                            cx.update(|cx| {
+                                crate::windows::activate(handle, cx);
+                                crate::windows::show_space(handle, &id, cx);
+                            });
+                        })
+                        .detach();
+                    } else {
+                        s.activate_workspace(&id, true, window, cx)
+                    }
+                });
             }
             Target::Tab { space, tab } => {
                 window.close_dialog(cx);
@@ -209,6 +248,13 @@ impl JumpPalette {
             }
             Target::Narrow(filter) => {
                 self.filter = filter;
+                self.query.clear();
+                self.state.update(cx, |s, cx| s.set_query("", window, cx));
+                cx.notify();
+            }
+            // Comme `Narrow` : la palette reste ouverte, saisie vidée, espaces seulement.
+            Target::Action(QuickAction::OpenInNewWindow) => {
+                self.mode = Mode::NewWindow;
                 self.query.clear();
                 self.state.update(cx, |s, cx| s.set_query("", window, cx));
                 cx.notify();
@@ -241,6 +287,8 @@ impl JumpPalette {
                     QuickAction::DeleteSpace { id, .. } => shell.update(cx, |s, cx| {
                         delete::delete_workspace(s, &id, true, window, cx)
                     }),
+                    // Traitée plus haut, palette ouverte.
+                    QuickAction::OpenInNewWindow => {}
                 });
             }
         }
@@ -325,17 +373,52 @@ impl JumpPalette {
 
 /// Onglet `tab` de l'espace `space` : dans l'affiché, activé ; ailleurs, retenu actif dans son
 /// document puis l'espace affiché.
-fn activate_tab(
+pub(crate) fn activate_tab(
     shell: &mut Shell,
     space: &str,
     tab: String,
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
-    if space == shell.current_space(cx) {
-        shell
-            .workspace
-            .update(cx, |ws, cx| ws.activate(tab, window, cx));
+    // Dans la portée de cette fenêtre : activé ici. Tenu par une autre (fenêtre d'onglets, ou la
+    // complète vue d'une fenêtre d'onglets) : elle passe devant et le montre.
+    if shell.shown_space(cx).as_deref() == Some(space)
+        && let Some(ws) = shell.workspace.clone()
+    {
+        let mine = {
+            let ws = ws.read(cx);
+            ws.doc.read(cx).scope_of(&tab) == ws.scope
+        };
+        if mine {
+            ws.update(cx, |ws, cx| ws.activate(tab, window, cx));
+            return;
+        }
+    }
+    if crate::windows::reveal(space, Some(&tab), cx) {
+        return;
+    }
+    // Fenêtre d'onglets : jamais d'autre espace chez elle ; la complète de l'espace s'ouvre sur
+    // l'onglet.
+    if shell.kind == WinKind::Tabs {
+        if let Some(doc) = crate::windows::space_doc(space, cx) {
+            doc.update(cx, |d, cx| d.activate(&tab, cx));
+        }
+        let full = crate::windows::full_window_of(space, cx);
+        cx.spawn(async move |_, cx| {
+            if let Some(handle) = full.await {
+                cx.update(|cx| crate::windows::activate(handle, cx));
+            }
+        })
+        .detach();
+        return;
+    }
+    // Montré par une autre fenêtre : elle passe devant, son onglet actif ne change pas (un espace
+    // par fenêtre).
+    if let Some((window_id, other)) =
+        Link::global(cx).and_then(|l| l.read(cx).window_showing(space))
+        && window_id != shell.window_id
+    {
+        crate::windows::activate(other, cx);
         return;
     }
     let name = if space.is_empty() {
@@ -360,7 +443,9 @@ impl Render for JumpPalette {
         let sections = self
             .candidates
             .as_ref()
-            .and_then(|c| model::sections(c, &self.query, &self.filter, &self.shown).ok())
+            .and_then(|c| {
+                model::sections(c, &self.query, &self.filter, &self.shown, self.mode).ok()
+            })
             .unwrap_or_default();
         self.rows = sections
             .iter()
@@ -374,7 +459,10 @@ impl Render for JumpPalette {
         let this = cx.weak_entity();
         let mut command = Command::new(&self.state)
             .filterable(false)
-            .placeholder("Aller à un espace, un onglet, un projet…")
+            .placeholder(match self.mode {
+                Mode::Jump => "Aller à un espace, un onglet, un projet…",
+                Mode::NewWindow => "Espace à ouvrir dans une nouvelle fenêtre…",
+            })
             .aria_label("Palette de saut")
             .bordered(false)
             .empty(move |_, _, _| div().p_3().text_color(muted).child(empty));

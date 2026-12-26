@@ -1,5 +1,21 @@
 # J5e — Entretien des espaces : ports, espace disque, nettoyage automatique : plan d'implémentation
 
+> **Amendement (dérive J4/J5a, 2026-12-25)** : plan recalé sur le code de `main` (`30e9210`), sur `j4c-fenetres`, sur le
+> plan J5a amendé (`docs-j5a-derive`, `6a9fc15`) et sur les plans J5b, J5c et J5d amendés, d'après
+> `.superpowers/sdd/2026-12-24-j5e-entretien/drift.md` (8 dérives), les reports C7, C8, C10, C11, C14 de la pré-vol et
+> les décisions du propriétaire de `progress.md`. Changements : base = `main` après la fusion de J4c, J5a, J5b et J5c,
+> rebase final sur `main` (`j3-projets` y est fusionnée, PR #9) ; **aucun manifeste touché** (`windows-sys` porte déjà
+> `Win32_System_Threading`) ; `Db::space_forget` appelée dans `mutate::forget_rows`, le seul point par où passent les
+> cinq chemins qui retirent un espace (tâche 3) ; preuves git par `reader(ctx, workspace_id)` de J5a, sans
+> `Scm::trust_of` ; `setting_get` / `setting_put` de J5a (tâche 4) ; **`CleanupRun` hors de `mutates()`** :
+> réévaluation et `delete::start` hors de la barrière, `git branch -D` sous un `write_lock` attendu contre
+> `WriteGate::closing()`, refus `conflict` de `delete::start` = cible sautée (cause `busy`), journal par
+> `journal::begin` et `OP_BRANCH_DELETE` (tâche 5) ; vue `space` par la fabrique de J5b T5 et `kind_label` (tâche 7) ;
+> menus figés par `menu_tree_matches_spec`, décomptes « Git » 31 puis 32, « Espaces » 2 puis 3 ; rafraîchissement des
+> revues par `Forge::refresh_project` de J5d, sans attente (tâche 8) ; toute taille par `zoom::scaled`. Le compte
+> « Fenêtres » n'est pas asserté en J5. Les numéros de ligne cités sont ceux de `30e9210` ou de `j4c-fenetres` :
+> chercher par nom.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Numéros (à lire d'abord).** J5e part de la fin des plages données en tête du plan J5d
@@ -22,9 +38,9 @@ Nouveau fichier `proto/nyris/v1/upkeep.proto` (feuille sans import), importé pa
 sont scalaires : `project.proto` ne l'importe pas.
 
 **Découpage :** J5 compte cinq plans, **J5a → (J5b ∥ J5c) → (J5d ∥ J5e)** (spec §7). **J5e** (ce plan, 8 tâches)
-démarre **après la fusion de J5b et J5c**. Il tourne **à côté de J5d** avec un seul agent lourd, donc ses tâches se
-suivent une à une. Il **fusionne après J5d**, et sa dernière tâche commence par se rebaser sur `j3-projets` avec J5d
-fusionné.
+démarre **depuis `main` après la fusion de J4c, J5a (plan amendé), J5b et J5c**. Il tourne **à côté de J5d** avec un
+seul agent lourd, donc ses tâches se suivent une à une. Il **fusionne après J5d**, et sa dernière tâche commence par se
+rebaser sur `main` avec J5d fusionné.
 
 **Goal :**
 - Le panneau Ports (⌘⇧I) liste, par espace, les serveurs à l'écoute. On les ouvre dans le navigateur, on copie leur
@@ -54,8 +70,8 @@ fusionné.
 
 **Tech Stack :** Rust 1.100.1, tokio 1.54, prost / protox, rusqlite 0.44, `libc` (Unix), `windows-sys` 0.61
 (Windows), gpui `=0.3.0` (`uniform_list`), gpui-kit `1.0.0` (`Dialog`, `Checkbox`, `Switch`, `NumberInput`,
-`Popover`). **Aucun crate nouveau.** Un seul changement de manifeste : `nyris-daemon/Cargo.toml` ajoute la feature
-`Win32_System_Threading` à `windows-sys` (`OpenProcess`, `GetProcessTimes`, `QueryFullProcessImageNameW`,
+`Popover`). **Aucun crate nouveau, aucun manifeste touché** : `nyris-daemon/Cargo.toml:41` donne déjà à `windows-sys`
+la feature `Win32_System_Threading` (`OpenProcess`, `GetProcessTimes`, `QueryFullProcessImageNameW`,
 `TerminateProcess`). Les commandes système sont appelées par chemin absolu :
 - `/usr/sbin/lsof` et `/bin/ps` sous macOS ;
 - `%SystemRoot%\System32\netstat.exe` sous Windows.
@@ -95,7 +111,7 @@ Ordre strict : **1 → 2 → 3 → 4 → 5 → 6 → 7 → 8**. Un seul agent lo
 | Tâches | Côté | Fichiers touchés |
 |---|---|---|
 | 1 | contrat, seule | `proto/nyris/v1/{upkeep.proto,daemon.proto,project.proto}`, `nyris-protocol/{build.rs,src/lib.rs}`, `nyris-runtime/src/client.rs`, `nyris-daemon/src/projects/mod.rs` |
-| 2–5 | démon | `nyris-daemon/{Cargo.toml,src/upkeep/*,src/lib.rs,src/server.rs,src/terminals/{mod.rs,session.rs},src/projects/{mod.rs,delete.rs},src/scm/graph/preview.rs,src/db/upkeep.rs,src/db.rs,tests/upkeep.rs}` |
+| 2–5 | démon | `nyris-daemon/{src/upkeep/*,src/lib.rs,src/server.rs,src/terminals/{mod.rs,session.rs},src/projects/{mod.rs,mutate.rs,delete.rs},src/scm/graph/preview.rs,src/db/upkeep.rs,src/db.rs,tests/upkeep.rs}` |
 | 6–7 | app | `nyris-app/src/{ports_panel.rs,space/*,right_bar.rs,status_bar.rs,view_slot.rs,sidebar/{card.rs,view.rs},jump/model.rs,daemon_link.rs,commands.rs,keymap/defaults.rs,menus.rs,shell.rs,main.rs}` |
 | 8 | fin, après rebase sur J5d | `nyris-daemon/src/upkeep/cleanup/evidence.rs`, tests de bout en bout, bancs, `docs/features.md`, `THIRD_PARTY_NOTICES.md` |
 
@@ -161,9 +177,18 @@ S'y ajoutent les valeurs de la spec pour J5e :
     12 h compte comme dû.
   - **Confirmation** : rien n'est détruit sans `CleanupRun` envoyé par un client. Seule l'action « mettre en veille »
     tourne sans question.
-- **Preuves git** : chaque appel passe par `GitCmd` de J5a, en file `Background`, avec `background_args` (configuration
-  locale neutralisée). La preuve d'un squash passe par la quarantaine de J5c, et `blocking_keys` doit être vide : sinon
-  il n'y a pas de preuve, seulement l'ascendance.
+- **Preuves git** : chaque appel passe par `GitCmd` de J5a, en file `Background`, avec le `Reader.neutral` de
+  `reader(ctx, workspace_id)` (J5a T3 : version, `classify`, `background_args` ; configuration locale neutralisée),
+  lu une fois par espace évalué. La preuve d'un squash passe par la quarantaine de J5c, et `blocking_keys(&r.classified,
+  r.approved)` doit être vide : sinon il n'y a pas de preuve, seulement l'ascendance.
+- **Arrêt jamais retenu** (décision du propriétaire, comme `ScanFolder` et `ProjectClone`, `server.rs:1311-1353`) :
+  aucun gestionnaire ne tient la `WriteGate` ni n'attend un `write_lock` sans `select!` contre
+  `WriteGate::closing()` (J5a T6) ; une suite d'appels git ou de suppressions court hors de `mutates()`, et seules
+  les écritures locales prennent `ctx.writes.enter()`.
+- **Capacité absente** : le client rend `unknown_method` (`client.rs:416`) ; l'app masque Ports et Espace disque.
+- **Interface à l'échelle** : toute taille de l'interface neuve passe par `nyris_ui::zoom::scaled`, avec un test à
+  `set_ui_zoom(2.0)` par tâche app ; un menu ajouté à la barre met `menu_tree_matches_spec` (`menus.rs:373`) à jour au
+  même commit ; le compte « Fenêtres » n'est pas asserté.
 - **Budgets** (§5.21, tâche 8) : un scan de ports en **≤ 500 ms** sous macOS avec 200 processus à l'écoute (banc
   `#[ignore]`).
 
@@ -251,8 +276,8 @@ S'y ajoutent les valeurs de la spec pour J5e :
 ### Task 2 : ports — scanner sur 3 OS, attribution, identité, service, `PortsList`, `PortKill`
 
 **Files :** Create `crates/nyris-daemon/src/upkeep/{mod.rs,ports/mod.rs,ports/scan.rs,ports/attribute.rs,
-ports/identity.rs}`, `crates/nyris-daemon/tests/upkeep.rs` ; Modify `crates/nyris-daemon/{Cargo.toml,src/lib.rs,
-src/server.rs,src/terminals/{mod.rs,session.rs},src/projects/mod.rs}` ; Test : `#[cfg(test)]` de `scan.rs`,
+ports/identity.rs}`, `crates/nyris-daemon/tests/upkeep.rs` ; Modify `crates/nyris-daemon/src/{lib.rs,server.rs,
+terminals/{mod.rs,session.rs},projects/mod.rs}` (aucun manifeste) ; Test : `#[cfg(test)]` de `scan.rs`,
 `attribute.rs`, `identity.rs`, `ports/mod.rs`, `server.rs`, et `tests/upkeep.rs`.
 
 **Interfaces :**
@@ -319,8 +344,8 @@ src/server.rs,src/terminals/{mod.rs,session.rs},src/projects/mod.rs}` ; Test : `
   - `server.rs` :
     - `CAPABILITIES` gagne `CAP_UPKEEP`, et `ClientCaps.upkeep` est lu du `Hello` ;
     - `ClientCaps::forwards` n'envoie `UpkeepChanged` qu'aux clients `workspace.upkeep.v1` ;
-    - bras 78 (`PortsList`) et 79 (`PortKill`, dans `mutates`, la `WriteGate` refuse quand le démon s'arrête).
-  - `Cargo.toml` : feature `Win32_System_Threading` ajoutée à `windows-sys`.
+    - bras 78 (`PortsList`) et 79 (`PortKill`, dans `mutates`, la `WriteGate` refuse quand le démon s'arrête ; un
+      signal et une lecture d'identité, jamais d'attente longue).
 - [ ] **Step 1 : tests rouges** :
   - `scan.rs` (entrées enregistrées) : `lsof_records` (deux processus, IPv4 et IPv6 du même port fusionnés, `*:5173`
     → `0.0.0.0`) ; `proc_net_rows` (lignes `0A` gardées, `01` sautées, uid étranger sauté, IPv6 `::1`) ;
@@ -352,8 +377,8 @@ src/server.rs,src/terminals/{mod.rs,session.rs},src/projects/mod.rs}` ; Test : `
 ### Task 3 : espace disque — parcours, `SpaceScan`, `SpaceReportGet`, `Workspace.disk_bytes`
 
 **Files :** Create `crates/nyris-daemon/src/upkeep/space.rs`, `crates/nyris-daemon/src/db/upkeep.rs` ; Modify
-`crates/nyris-daemon/src/{upkeep/mod.rs,db.rs,server.rs,projects/{mod.rs,delete.rs}}` ; Test : `#[cfg(test)]` de `space.rs`,
-`db/upkeep.rs`, `tests/upkeep.rs`.
+`crates/nyris-daemon/src/{upkeep/mod.rs,db.rs,server.rs,projects/{mod.rs,mutate.rs}}` ; Test : `#[cfg(test)]` de `space.rs`,
+`db/upkeep.rs`, `mutate.rs`, `tests/upkeep.rs`.
 
 **Interfaces :**
 - Consumes : `Admission`, `Queue::Background` (J5a), `operations::start` (J3c), `git::worktrees` (J3), la table
@@ -377,7 +402,10 @@ src/server.rs,src/terminals/{mod.rs,session.rs},src/projects/mod.rs}` ; Test : `
   - `db/upkeep.rs` :
     - `Db::space_put(&self, ws: &str, m: &Measure, at: i64)` ;
     - `Db::space_all(&self) -> Vec<(String, u64, u64, i64)>` ;
-    - `Db::space_forget(&self, ws)`, appelée par l'oubli d'un espace (J3c `forget`).
+    - `Db::space_forget(&self, ids: &[String])`, appelée **une fois** dans `mutate::forget_rows(db: &Db, ids:
+      &[String])` (`mutate.rs:512`), par où passent les cinq chemins qui retirent une ligne d'espace (`add.rs`,
+      `create.rs`, `delete.rs`, deux dans `mutate.rs`) : `workspace_space.workspace_id` n'a pas de clé étrangère.
+      Même point que `notes_forget` de J5b T8.
 
     `incomplete` n'est pas gardé en base, puisque `0009` n'a pas la colonne : un résultat incomplet est rangé tel quel
     et marqué dans `SpaceReport` jusqu'à la mesure suivante (mémoire du démon).
@@ -387,7 +415,8 @@ src/server.rs,src/terminals/{mod.rs,session.rs},src/projects/mod.rs}` ; Test : `
     - Passage quotidien : au démarrage, puis toutes les 24 h, pour chaque espace dont `scanned_at` a plus de 24 h.
   - `server.rs` :
     - bras 80 : `SpaceScan`, dans `mutates`. Il ouvre une opération J3c `kind: "space_scan"`, libellé « Mesure de
-      l'espace disque », progression « 3 / 12 », annulable entre deux espaces, et rend `OperationStarted` ;
+      l'espace disque », progression « 3 / 12 », annulable entre deux espaces, et rend `OperationStarted` (l'app ne
+      la montre pas en carte à gauche : tâche 7) ;
     - bras 81 : `SpaceReportGet` rend toutes les lignes de `workspace_space` des espaces encore connus, avec `total`.
   - `snapshot` : `Workspace.disk_bytes` = `bytes` de la ligne, absent sans ligne.
 - [ ] **Step 1 : tests rouges** :
@@ -401,6 +430,8 @@ src/server.rs,src/terminals/{mod.rs,session.rs},src/projects/mod.rs}` ; Test : `
     - `linked_cap_marks_incomplete` (plafond abaissé par un paramètre de test).
   - `space.rs` (Windows) : `windows_sizes_by_length`.
   - `db/upkeep.rs` : `space_round_trip`, `forget_drops_row`.
+  - `mutate.rs` : `workspace_removal_drops_space_row` (ligne `workspace_space` posée, espace retiré par `forget_rows`
+    → ligne partie).
   - `tests/upkeep.rs` : `space_scan_reports_and_snapshots` (`SpaceScan` → opération finie, `SpaceReportGet` contient
     l'espace, l'instantané porte `disk_bytes`, et `UpkeepChanged{space}` reçu).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
@@ -414,7 +445,11 @@ terminals/mod.rs}` ; Test : `#[cfg(test)]` de `policy.rs`, `rules.rs`, `at_risk.
 
 **Interfaces :**
 - Consumes :
-  - J5a : `GitCmd`, `Queue::Background`, `background_args`, `Scm::trust_of`, `read_status(ws, true, &neutral)` ;
+  - J5a : `GitCmd`, `Queue::Background`, `reader(ctx, workspace_id) -> Result<Reader, v1::Error>` et `Reader { path,
+    checkout_id, classified, approved, neutral }` (T3 ; appelé une fois par espace évalué : un dépôt jamais relevé a
+    ainsi son `Classified` et son état d'approbation, ce que `Scm::trust_of`, cache rempli par `classify` seul, ne
+    donne pas), `read_status(ws, true, &reader.neutral)`, `Db::setting_get` / `setting_put` (T5, `db/scm.rs`, report
+    C7) ;
   - J5c : `preview::blocking_keys` ;
   - J3 et J3c : `bases::{detect, pin}` (même résolution que `delete::merged` ; lectures de références seulement, qui
     ne lisent pas l'index et ne lancent aucune commande configurée), la logique de mode de `delete::target`,
@@ -433,8 +468,8 @@ terminals/mod.rs}` ; Test : `#[cfg(test)]` de `policy.rs`, `rules.rs`, `at_risk.
       invalide prend sa valeur par défaut, et N est arrondi puis borné ;
     - `Rules::{to_proto, from_proto}` ;
     - `pub(crate) fn has_enabled(&self) -> bool`, `has_enabled_general(&self) -> bool` ;
-    - lecture et écriture de `daemon_settings` clé `cleanup` par `Db::setting_get` et `Db::setting_put` (ajoutées à
-      `db/upkeep.rs` si J5a ne les a pas).
+    - lecture et écriture de `daemon_settings` clé `cleanup` par `Db::setting_get` et `Db::setting_put` de J5a
+      (`db/scm.rs`).
   - `rules.rs` (en-tête : Orca `workspace-cleanup.ts`, `workspace-cleanup-evaluation.ts`), entièrement pur :
     - `pub(crate) const CLASSIFIER_VERSION: u32 = 2; GRACE: Duration = 1 h;` ;
     - `pub(crate) enum Blocker` avec les 20 valeurs d'Orca :
@@ -448,7 +483,9 @@ terminals/mod.rs}` ; Test : `#[cfg(test)]` de `policy.rs`, `rules.rs`, `at_risk.
       construite hors test ferait échouer clippy (`-D warnings`).
     - `pub(crate) enum KeepCause` ne garde que les causes que Nyris produit : `not-removable`, `rules-off`, `pinned`,
       `no-rule-matched`, `waiting`, `recently-active`, les causes de `PROTECTIONS`, `git-unknown`,
-      `uncommitted-changes`, `archive-script` (tâche 5). Les causes d'Orca liées au réglage par projet, à l'archivage
+      `uncommitted-changes`, `archive-script` et `busy` (tâche 5 ; `busy` est propre à Nyris : une opération vit sur
+      l'espace au moment de `CleanupRun`, jamais un bloquant de l'aperçu ni une entrée de `PROTECTIONS`). Les causes
+      d'Orca liées au réglage par projet, à l'archivage
       et aux espaces dossier multi-dépôts n'y sont pas.
     - `pub(crate) const PROTECTIONS: [(Blocker, KeepCause); 15]`, dans l'ordre exact d'Orca :
       1. `active-workspace` ;
@@ -517,7 +554,8 @@ terminals/mod.rs}` ; Test : `#[cfg(test)]` de `policy.rs`, `rules.rs`, `at_risk.
       - `terminal-liveness-unknown`, si l'un d'eux est `Unknown` ;
       - puis, seulement quand une règle active peut viser l'espace (Orca `shouldReadWorkspaceCleanupGitEvidence`),
         les preuves git ci-dessous.
-    - Preuves git, toutes en `Background` avec `background_args` :
+    - Preuves git, toutes en `Background` avec le `Reader.neutral` de l'espace (`reader(ctx, &ws.id)` ; un refus de
+      `reader` donne `git-status-error`) :
       - **statut** : `read_status` ; un échec donne `git-status-error` ;
       - **base** : `base_ref` de l'espace, sinon la base du projet, sinon la branche par défaut ; introuvable → pas
         de `MergeEvidence` ;
@@ -532,14 +570,15 @@ terminals/mod.rs}` ; Test : `#[cfg(test)]` de `policy.rs`, `rules.rs`, `at_risk.
         4. sinon `rev-list --count HEAD --not --remotes` : `> 0` donne `unpushed-commits` ; un échec, une échéance
            ou un HEAD illisible donnent `unknown-base` (Orca `readWorkspaceCleanupUnpushedCommitCount`) ;
       - `dirty-files` si le statut n'est pas propre ;
-      - `ignored-files` si `has_risk(at_risk::read(ws, main))`.
+      - `ignored-files` si `has_risk(at_risk::read(ws, main, &reader.neutral))`.
     - `last_activity` = `max(last_activity_at, created_at)`.
-    - Toute commande git écrite par J5e passe par `GitCmd` avec `background_args` ; les commandes qui lisent l'index ou
+    - Toute commande git écrite par J5e passe par `GitCmd` avec `Reader.neutral` ; les commandes qui lisent l'index ou
       fusionnent (`status`, `ls-files`, `merge-tree`) n'ont pas d'autre chemin.
   - `scm/graph/preview.rs` (J5c) : la quarantaine sort de `merge_preview` sous le nom `pub(crate) async fn
     in_quarantine(checkout: &Path, args: &[&str], limit: Duration) -> Result<Output, v1::Error>`. `merge_preview`
     l'appelle, et son comportement ne change pas.
-  - `terminals/mod.rs` : `pub(crate) fn live_in(&self, ws: &str) -> Vec<String>` (terminaux non sortis de l'espace).
+  - `terminals/mod.rs` : `pub(crate) fn live_in(&self, ws: &str) -> Vec<String>` (créée ici : J3 n'a que
+    `live_by_workspace() -> HashMap<String, u32>` et `live_count` ; terminaux non sortis de l'espace).
   - `cleanup/mod.rs` :
     - `pub(crate) async fn preview(ctx, refresh: bool) -> v1::CleanupPlan` :
       - `refresh: false` rend le dernier plan gardé en mémoire, **sans lancer git** ; après un redémarrage, il est vide
@@ -595,11 +634,13 @@ terminals/mod.rs}` ; Test : `#[cfg(test)]` de `policy.rs`, `rules.rs`, `at_risk.
 
 **Files :** Create `crates/nyris-daemon/src/upkeep/cleanup/plan.rs` ; Modify
 `crates/nyris-daemon/src/{upkeep/{mod.rs,cleanup/mod.rs},db/upkeep.rs,server.rs}` ; Test :
-`#[cfg(test)]` de `plan.rs`, `tests/upkeep.rs`.
+`#[cfg(test)]` de `plan.rs`, `server.rs`, `tests/upkeep.rs`.
 
 **Interfaces :**
-- Consumes : `cleanup::{preview, collect, evaluate}` (tâche 4), `delete::{start, check}` (J3c), `Db::undo_push`
-  et `RefMove` (J5a), `Terminals::{live_in, probe, kill}` (J3), `can_sleep` (règle de J3d, recopiée côté démon).
+- Consumes : `cleanup::{preview, collect, evaluate}` (tâche 4), `delete::{start, check}` (J3c), J5a T5 :
+  `journal::{begin, OP_BRANCH_DELETE, label}`, `Pending::finish` et `RefMove` (report C14), `Terminals::live_in`
+  (tâche 4), `Terminals::{probe, kill}` (J3 ; `kill(&self, req: v1::TerminalKill)`), `can_sleep` (règle de J3d,
+  recopiée côté démon), `WriteGate::{enter, closing}` (J5a T6), `write_lock` (J5a).
 - Produces :
   - `plan.rs` :
     - `pub(crate) const FIRST_RUN: Duration = 2 min; EVERY: Duration = 1 h; MAX_GAP: Duration = 12 h;` ;
@@ -607,13 +648,14 @@ terminals/mod.rs}` ; Test : `#[cfg(test)]` de `policy.rs`, `rules.rs`, `at_risk.
       est le SHA-256 des paires (espace, empreinte) et des branches triées (`orca_import::sha256_hex`).
     - Passage planifié : il dresse le plan (`preview`), puis :
       1. il exécute les verdicts `Sleep` tout de suite : chaque terminal vivant et `Idle` de l'espace est fermé par
-         `Terminals::kill`, et jamais l'espace montré (règle de J3d) ;
+         `Terminals::kill(v1::TerminalKill { terminal_id, .. })`, et jamais l'espace montré (règle de J3d) ;
       2. il garde les verdicts `Delete` non écartés et les branches gardées dans `Pending` ;
       3. si `Pending` n'est pas vide **et** si son `hash` diffère du report rangé, il le marque en attente et pousse
          `UpkeepChanged{cleanup}`. Tant qu'aucune règle générale n'est active, le passage ne demande rien pour des
          branches seules : elles restent dans l'aperçu manuel.
 
-      Le passage ne supprime jamais rien. `last_run_at` est rangé dans `daemon_settings` clé `cleanup.state`.
+      Le passage ne supprime jamais rien. `last_run_at` est rangé dans `daemon_settings` clé `cleanup.state`, sous
+      `ctx.writes.enter()` (refus `db` à l'arrêt : le passage s'arrête là).
     - `CleanupPlan.pending` vaut vrai tant qu'un plan attend.
   - Branches gardées (spec, J3 décision 13). Une branche entre dans l'aperçu si :
     - elle est locale (`refs/heads/*`) et sans espace ;
@@ -624,13 +666,15 @@ terminals/mod.rs}` ; Test : `#[cfg(test)]` de `policy.rs`, `rules.rs`, `at_risk.
     - La preuve d'ascendance est écrite dans `plan.rs` (`merge-base --is-ancestor` par `GitCmd`, base par
       `bases::{detect, pin}`) : `delete::merged` prend un `&WorkspaceRow`, qu'une branche sans espace n'a pas, et
       reste inchangée.
-  - `CleanupRun` (bras 84, dans `mutates`) :
+  - `CleanupRun` (bras 84, **hors de `mutates()`**, comme `ProjectClone`) : `ctx.writes.enter()` d'abord, lâché aussitôt
+    (arrêt commencé → `db`) ; la réponse `Empty ok` part dès la prise en compte, et le lot court dans une tâche
+    détachée. Chaque écriture locale (réglages, journal) prend `ctx.writes.enter()` ; un refus `db` arrête le lot :
     - `later` : `hash` du plan en attente rangé comme report (`cleanup.state.snoozed`), plus d'attente ; le même plan
       n'est plus reproposé, un plan qui change l'est au passage suivant ;
     - `dismiss` : chaque (espace, empreinte) est rangé dans `daemon_settings` clé `cleanup.dismissed`, avec
       `CLASSIFIER_VERSION` ; un espace oublié en est retiré ;
     - `delete` :
-      - chaque cible est réévaluée avec des preuves fraîches (`collect` puis `evaluate`) ;
+      - chaque cible est réévaluée avec des preuves fraîches (`collect` puis `evaluate`), hors de la barrière ;
       - elle n'est supprimée que si le verdict est encore `Delete` **et** si l'empreinte est égale ; sinon elle est
         sautée, avec un `tracing::info!` ;
       - `delete::check` est appelé ici seulement, après la confirmation de l'utilisateur, comme pour une suppression
@@ -638,17 +682,22 @@ terminals/mod.rs}` ; Test : `#[cfg(test)]` de `policy.rs`, `rules.rs`, `at_risk.
         supprime alors que par la vue `space` et le dialogue de J3c ;
       - la suppression passe par `delete::start(ctx, WorkspaceDelete { workspace_id, force: false,
         ignore_archive_failure: false, approved_archive_hash: <celui de check, s'il est approuvé> })`. Chaque
-        suppression a donc sa carte d'opération J3c, ses refus (`dirty_worktree`) et son script d'archive ;
-      - chaque cible sautée (empreinte changée, script d'archive) garde sa cause dans le dernier plan en mémoire,
-        visible dans l'aperçu jusqu'au passage suivant ;
+        suppression a donc sa carte d'opération J3c, ses refus et son script d'archive. Refus de `delete::start` :
+        `conflict` (une opération vit sur l'espace, `git-*` abandonnée comprise : J5a la garde « en cours » jusqu'à
+        la vraie fin de git) → cible **sautée, cause `busy`**, jamais une erreur de lot ; `invalid_argument` (principal
+        ou dossier) et `dirty_worktree` → sautée avec la cause du refus ;
+      - chaque cible sautée (empreinte changée, script d'archive, `busy`) garde sa cause dans le dernier plan en
+        mémoire, visible dans l'aperçu jusqu'au passage suivant ;
     - `branches` :
       - chaque branche est relue (même sha, toujours sans espace, preuve toujours vraie) ;
-      - elle est supprimée par `git branch -D` sous `write_lock`, à la façon de `delete::branch_delete` ;
-      - la suppression est inscrite au journal de J5a sous l'espace principal de son emplacement : `UndoRow { op:
-        "branch_delete", label: "Supprimer la branche x", refs: [RefMove { name: "refs/heads/x", before: Some(sha),
-        after: None }] }` ; ⌘Z la rend ;
-    - la réponse est `Empty ok`, une fois les suppressions lancées. Plus rien n'attend, et `UpkeepChanged{cleanup}`
-      part.
+      - elle est supprimée par `git branch -D` sous `write_lock`, à la façon de `delete::branch_delete` : `enter()`,
+        puis l'attente du `write_lock` en `select!` contre `ctx.writes.closing()` (l'arrêt gagne → le lot s'arrête,
+        `db`) ;
+      - la suppression est inscrite au journal de J5a sous l'espace principal de son emplacement :
+        `journal::begin(main_path, main_id, journal::OP_BRANCH_DELETE, journal::label(journal::OP_BRANCH_DELETE, "x"),
+        &["refs/heads/x"])` avant, `Pending::finish(ctx)` après (`RefMove { before: Some(sha), after: None }` → `SetRef`
+        de `undo::plan`) ; ⌘Z la rend ;
+    - à la fin du lot, `UpkeepChanged{cleanup}` part.
   - `upkeep/mod.rs` : la tâche du calendrier tourne sur l'horloge tokio (pausable en test). Au démarrage, si
     `last_run_at` a plus de 12 h, le passage part à 2 min, comme d'habitude (décision 11).
   - `delete.rs` : `check` et `start` sont réutilisés tels quels.
@@ -662,14 +711,25 @@ terminals/mod.rs}` ; Test : `#[cfg(test)]` de `policy.rs`, `rules.rs`, `at_risk.
       l'espace montré n'est jamais touché) ;
     - `dismissed_leaves_pending`.
   - `tests/upkeep.rs` (vrai git, démon de test par `Home::desktop_git()`) :
+    - `CleanupRun` répond avant le lot : chaque test ci-dessous attend d'abord le `UpkeepChanged{cleanup}` de fin de
+      lot, puis vérifie ;
     - `run_deletes_confirmed` : espace « inchangé » depuis 2 jours, règle active, horloge avancée ; `CleanupPreview`,
       puis `CleanupRun{delete}` ; l'opération J3c finit, l'espace et son dossier sont partis ;
-    - `run_skips_changed_fingerprint` : un commit fait entre l'aperçu et `CleanupRun` → rien n'est supprimé ;
-    - `untrusted_archive_skipped` : un script d'archive non approuvé → cible sautée, cause `archive-script` dans
-      l'aperçu suivant ;
+    - `run_skips_changed_fingerprint` : un commit fait entre l'aperçu et `CleanupRun` → fin de lot, rien n'est
+      supprimé ;
+    - `untrusted_archive_skipped` : un script d'archive non approuvé → fin de lot, cible sautée, cause
+      `archive-script` dans l'aperçu suivant ;
     - `kept_branch_deleted_and_undone` : branche fusionnée sans espace → listée, supprimée, puis `GitUndo` la rend au
       même sha ;
-    - `unmerged_branch_never_listed`.
+    - `unmerged_branch_never_listed` ;
+    - `busy_workspace_skipped` (une `GitRemoteOp` abandonnée vit sur l'espace : `CleanupRun{delete}`, fin de lot →
+      espace gardé, cause `busy` dans l'aperçu suivant, les autres cibles supprimées) ;
+    - **`shutdown_during_cleanup_run_returns_within_budget`** (lot de deux cibles, `write_lock` d'un emplacement tenu
+      par une poussée abandonnée vers un faux `ssh` qui dort, `CleanupRun{branches}` en cours, `Shutdown` → le démon
+      sort dans le `harness::wait` de 4 s sous `SHUTDOWN_WAIT`, comme `shutdown_not_blocked_by_abandoned_push` de J5a) ;
+    - `server.rs` `cleanup_run_does_not_hold_the_gate` (calqué sur `clone_request_does_not_hold_the_gate` :
+      `assert!(!mutates(Some(&run)))`, puis, lot en cours sur une réévaluation qui attend, `state.writes.hold()`
+      s'obtient sous 1 s).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « démon : nettoyage planifié, toujours confirmé, branches gardées ».
 
@@ -677,7 +737,7 @@ terminals/mod.rs}` ; Test : `#[cfg(test)]` de `policy.rs`, `rules.rs`, `at_risk.
 
 **Files :** Create `crates/nyris-app/src/ports_panel.rs` ; Modify `crates/nyris-app/src/{right_bar.rs,daemon_link.rs,
 sidebar/{card.rs,view.rs},jump/model.rs,commands.rs,keymap/defaults.rs,menus.rs,shell.rs,main.rs (mod)}` ; Test :
-`#[cfg(test)]` de `ports_panel.rs`, `card.rs`, `jump/model.rs`, `commands.rs`, `shell.rs`.
+`#[cfg(test)]` de `ports_panel.rs`, `card.rs`, `jump/model.rs`, `commands.rs`, `menus.rs`, `shell.rs`.
 
 **Interfaces :**
 - Consumes : `RightBar`, `Panel` (J5a) et le menu de réordonnancement de la bande (J5d tâche 8),
@@ -706,42 +766,53 @@ sidebar/{card.rs,view.rs},jump/model.rs,commands.rs,keymap/defaults.rs,menus.rs,
   - `commands.rs` : « Git » +1, `TogglePortsPanel` « Ouvrir Ports » (spec §5.19 : la catégorie « Git » ouvre
     Modifications, Revue et Ports).
   - `keymap/defaults.rs` : `cmd-shift-i` / `ctrl-shift-i`, global → `TogglePortsPanel` ; une ligne `SPEC`.
-  - `menus.rs` : Affichage gagne « Ports ».
+  - `menus.rs` : Affichage gagne « Ports » ; `menu_tree_matches_spec` mis à jour au même commit.
+  - Tailles du panneau et du compteur par `zoom::scaled`.
 - [ ] **Step 1 : tests rouges** :
   - `ports_panel.rs` : `url_is_localhost` ; `grouped_current_first` (faux démon, deux espaces) ;
+    `ports_panel_scales_with_zoom` (`set_ui_zoom(2.0)`) ;
     `kill_asks_then_sends_identity` (confirmation, puis `PortKill { pid, start }` reçu par le faux démon) ;
     `kill_refused_toast` ; `refreshes_on_upkeep_changed`.
   - `card.rs` : `ports_label_forms`.
   - `jump/model.rs` : `port_finds_space` (« 5173 » → l'espace qui l'écoute en tête).
   - `shell.rs` : `cmd_shift_i_opens_ports` ; `old_daemon_has_no_ports_icon` ; `every_command_is_wired` ;
     `defaults_cover_spec_table` (ligne Ports).
-  - `commands.rs` : le décompte « Git » augmente de 1 (voir Merge notes pour la somme).
+  - `commands.rs` : « Git » == **31** (30 après J5b et J5c, + 1) ; J5e T8, second à fusionner, réécrit en 32
+    (report C11) ; aucun autre décompte, « Fenêtres » compris.
+  - `menus.rs` : `menu_tree_matches_spec` (Affichage avec « Ports »).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « app : panneau Ports, compteur des cartes, ports dans ⌘J ».
 
 ### Task 7 : app — vue « Espace disque », barre d'état, dialogue de nettoyage, règles
 
 **Files :** Create `crates/nyris-app/src/space/{mod.rs,cleanup_dialog.rs,rules_dialog.rs}` ; Modify
-`crates/nyris-app/src/{view_slot.rs,status_bar.rs,daemon_link.rs,commands.rs,menus.rs,shell.rs,main.rs (mod)}` ;
-Test : `#[cfg(test)]` de `space/*`, `status_bar.rs`, `commands.rs`, `shell.rs`.
+`crates/nyris-app/src/{view_slot.rs,status_bar.rs,daemon_link.rs,commands.rs,menus.rs,shell.rs,main.rs (mod),
+sidebar/pending.rs}` ; Test : `#[cfg(test)]` de `space/*`, `view_slot.rs`, `status_bar.rs`, `commands.rs`, `menus.rs`,
+`shell.rs`, `sidebar/pending.rs`.
 
 **Interfaces :**
 - Consumes :
-  - la fabrique de `view_slot` (J5b, J5c) et `Doc::{insert_tab, activate}` ;
+  - la fabrique de J5b T5 **telle qu'écrite là** (report C2) : `view_slot::make_view(kind, id, extra: &Map<String,
+    Value>, doc: &Entity<SpaceDoc>, window, cx: &mut Context<TabArea>) -> Option<AnyView>`, `kind_label`, et
+    `Doc::{insert_tab, activate}` ; `nyris_ui::zoom::scaled` ;
   - `Connection::{space_scan, space_report_get, cleanup_preview, cleanup_policy_set, cleanup_run}` ;
   - `UpkeepChanged`, `Workspace.{disk_bytes, last_activity_at, branch}`, `Workspace.review` (J5d, pour la colonne
     PR) ;
   - le dialogue de suppression de J3c (`sidebar/delete.rs`), `status_bar::{Item, Prefs}` (J4d), `Dialog`,
     `Checkbox`, `Switch`, `NumberInput` (gpui-kit).
 - Produces :
+  - `view_slot.rs` : bras `"space"` de `make_view` (→ `SpaceView`) et `kind_label` gagne `"space" => "Espace
+    disque"` (titre d'onglet ; sans lui, le repli donnerait « Space »).
   - `space/mod.rs` : vue `space` (titre d'onglet « Espace disque »), restaurée comme toute feuille `view`.
     - Une table virtualisée (`uniform_list`), triée par taille décroissante. Colonnes : espace, projet, branche, PR
       (`#412` si J5d est là, vide sinon), dernière activité (« il y a 3 j »), taille, récupérable. « ≥ » précède un
       chiffre `incomplete`.
     - Cases de sélection. « Supprimer… » passe par le dialogue de suppression de J3c, un espace après l'autre, avec
       ses confirmations et son script d'archive. Le principal et les espaces dossier n'ont pas de case.
-    - Barre d'outils : « Mesurer » (`space_scan([])`, carte d'opération J3c), « Aperçu du nettoyage… » et
-      « Règles… ».
+    - Barre d'outils : « Mesurer » (`space_scan([])`), « Aperçu du nettoyage… » et « Règles… ». La progression de
+      l'opération `space_scan` (« 3 / 12 », « Annuler ») s'affiche dans cette vue, lue de `ProjectSnapshot.operations`.
+  - `sidebar/pending.rs` : `pending_rows` filtre aussi `kind == "space_scan"`, comme `delete` et `git-*` : aucune
+    carte en attente à gauche pour une mesure (décision du propriétaire).
     - `pub(crate) fn format_bytes(b: u64) -> String` (pure, unités françaises : « 812 Ko », « 12,4 Go ») ;
       `pub(crate) fn open_space(shell, window, cx)`.
   - `cleanup_dialog.rs` : `pub(crate) fn open_cleanup(plan: v1::CleanupPlan, window, cx)`. Titre : « Supprimer 3
@@ -770,17 +841,25 @@ Test : `#[cfg(test)]` de `space/*`, `status_bar.rs`, `commands.rs`, `shell.rs`.
     cocher de J4d.
   - `commands.rs` : catégorie « Espaces » +2 : `OpenDiskSpace` « Espace disque » et `OpenCleanupPreview` « Aperçu du
     nettoyage » (dialogue ouvert depuis `cleanup_preview(true)`, même sans plan en attente). Aucun raccourci.
-  - `menus.rs` : Affichage gagne « Espace disque ».
+  - `menus.rs` : Affichage gagne « Espace disque » ; `menu_tree_matches_spec` mis à jour au même commit.
+  - Tailles de la table, du dialogue et de l'élément de barre par `zoom::scaled`.
 - [ ] **Step 1 : tests rouges** :
+  - `view_slot.rs` : `space_tab_titled` (`kind_label("space")` → « Espace disque » ; `make_view("space", ..)` →
+    `Some`).
   - `space/mod.rs` : `format_bytes_fr` ; `sorted_by_size` ; `incomplete_shows_ge` ; `main_has_no_checkbox` ;
     `delete_goes_through_j3c_dialog` (faux démon : `WorkspaceDeleteCheck`, puis `WorkspaceDelete` avec la
-    confirmation de J3c) ; `space_view_restores` (onglet fermé puis harnais relancé → vue `space` revenue).
+    confirmation de J3c) ; `space_view_restores` (onglet fermé puis harnais relancé → vue `space` revenue) ;
+    `space_table_scales_with_zoom` (`set_ui_zoom(2.0)`) ; `scan_progress_in_view` (opération `space_scan` en cours
+    → « 3 / 12 » dans la vue).
+  - `sidebar/pending.rs` : `space_scan_has_no_pending_card` (opérations `space_scan`, `delete` et `create` →
+    seule `create` donne une ligne).
   - `cleanup_dialog.rs` : `title_counts` ; `unchecked_rows_dismissed` (`CleanupRun.dismiss` porte la ligne décochée
     et son empreinte) ; `later_sends_later` ; `escape_is_later` ; `pending_opens_once` (deux `UpkeepChanged` → un
     seul dialogue) ; `waits_for_other_dialog`.
   - `rules_dialog.rs` : `bounds_1_to_3650` ; `round_trip_policy` ; `bots_on_by_default`.
   - `status_bar.rs` : `disk_item_sums_and_hides`.
-  - `shell.rs` : `every_command_is_wired` ; décomptes (voir Merge notes).
+  - `shell.rs` : `every_command_is_wired`. `commands.rs` : « Espaces » == **2** (J5e seul ; J5e T8 réécrit en 3,
+    report C10). `menus.rs` : `menu_tree_matches_spec` (Affichage avec « Espace disque »).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « app : espace disque, dialogue de nettoyage, règles ».
 
@@ -792,10 +871,11 @@ Test : `#[cfg(test)]` de `space/*`, `status_bar.rs`, `commands.rs`, `shell.rs`.
 
 **Interfaces :**
 - Consumes (J5d, fusionné avant cette tâche) : `Workspace.review` (`ReviewSummary`), `Project.forge` (`ForgeRef`),
-  `Db::cache_get(provider, host, repo, number)` (`CacheRow.head_sha`), l'appel interne de `ForgeRefresh` (J5d T4) et
+  `Db::cache_get(provider, host, repo, number)` (`CacheRow.head_sha`), `Forge::refresh_project(&self, project_id)`
+  (J5d T4, sans attente, report C8) et
   `GitWatch.visible` gardé par `Scm::watch` (J5d T4).
 - Produces :
-  - **Rebase** de la branche J5e sur `j3-projets` avec J5d fusionné ; les conflits sont réglés selon les Merge notes.
+  - **Rebase** de la branche J5e sur `main` avec J5d fusionné ; les conflits sont réglés selon les Merge notes.
   - `evidence.rs` : `pub(crate) struct ReviewFacts { state: String, number: u32, head_sha: Option<String>, fresh:
     bool }` et `pub(crate) fn review_facts(ctx, ws: &v1::Workspace) -> Option<ReviewFacts>` :
     - `state` et `number` viennent de `Workspace.review` ;
@@ -804,7 +884,7 @@ Test : `#[cfg(test)]` de `space/*`, `status_bar.rs`, `commands.rs`, `shell.rs`.
     - `collect` pousse `open-pr` pour `open` ou `draft` (même vieilli : un état ouvert connu garde l'espace) ;
     - `merged_review` = `(number, head_sha == HEAD)` pour `merged` frais. Un état qui n'est pas frais est inconnu,
       jamais « fusionné » ;
-    - le passage planifié et `CleanupPreview { refresh: true }` demandent à J5d un rafraîchissement **par projet**
+    - le passage planifié et `CleanupPreview { refresh: true }` appellent `Forge::refresh_project` **par projet**
       (un seul par projet qui a un candidat au résumé vieilli), sans l'attendre : l'état frais sert au passage
       suivant (décision 19).
   - Branches gardées : `proof: review` pour une PR fusionnée dont `head_sha` est la pointe de la branche.
@@ -827,15 +907,20 @@ Test : `#[cfg(test)]` de `space/*`, `status_bar.rs`, `commands.rs`, `shell.rs`.
     - `visible_window_drives_port_cadence` (`GitWatch.visible` non vide → scan toutes les 30 s ; vide et aucun
       espace actif → aucun scan) ;
     - `ports_after_merge_end_to_end` (la tâche 2, rejouée sur la branche fusionnée).
-  - `shell.rs` : décomptes finaux (Merge notes) ; `every_command_is_wired`.
+  - `commands.rs` : décomptes finaux « Git » == **32**, « Espaces » == **3**, « Hébergeurs » == 7 (reports C10,
+    C11) ; `shell.rs` : `every_command_is_wired` ; `menus.rs` : `menu_tree_matches_spec` (Affichage avec « Revue »,
+    « Ports », « Espace disque » ; Git avec « Créer la PR »).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes ; CI verte sur macOS, Linux et
   Windows.
 - [ ] **Step 5 :** commit « entretien : fusion avec les hébergeurs, bout en bout, notices ».
 
 ## Merge notes
 
-J5e démarre après la fusion de J5b et J5c, tourne à côté de J5d et fusionne après lui. Chaque implémenteur relit le
-fichier avant d'y toucher et vise des fonctions nommées, jamais des numéros de ligne.
+J5e démarre depuis `main` après la fusion de J4c, J5a (plan amendé, `docs-j5a-derive`, `6a9fc15`), J5b et J5c, tourne
+à côté de J5d et fusionne après lui, rebasé sur `main`. Chaque implémenteur relit le fichier avant d'y toucher et vise
+des fonctions nommées, jamais des numéros de ligne. Relire en particulier `scm/mod.rs` (`reader`), `journal.rs`
+(`OP_*`, `begin`), `operations.rs` (`is_git`, abandon), `projects/mutate.rs` (`forget_rows`), `view_slot.rs` et
+`tab_area.rs` (fabrique de J5b T5), `menus.rs` (`menu_tree_matches_spec`) et `windows/` (J4c).
 
 - **Numéros** : la table d'en-tête. J5d prend 70–77, 35–40 et `Workspace` 35–38, ce qui laisse le bloc de J5e
   disjoint. Si J5d a pris l'un de ces numéros entre-temps, J5e, qui fusionne en second, renumérote à la valeur libre
@@ -846,24 +931,29 @@ fichier avant d'y toucher et vise des fonctions nommées, jamais des numéros de
   en troisième. Si J5e arrive au panneau avant la fusion de J5d, il ajoute sa variante à la bande de J5a, et la fusion
   la range dans le menu de J5d.
 - **`status_bar.rs`** : `Item::Forge` (J5d) et `Item::Disk` (J5e), à la fin de `ALL`, dans cet ordre.
-- **`view_slot.rs`** : la fabrique de J5b et J5c gagne `review` (J5d) et `space` (J5e).
-- **Décomptes de `commands.rs`** : la catégorie « Espaces » n'existe pas avant J5d et J5e, qui la créent tous deux.
-  Totaux après les deux fusions :
+- **`view_slot.rs`** : la fabrique de J5b T5 (forme écrite là) gagne `review` (J5d) et `space` (J5e) ; `kind_label`
+  gagne `"space" => "Espace disque"` ; on additionne les bras.
+- **`menus.rs`** : Affichage gagne « Revue » (J5d), « Ports » et « Espace disque » (J5e) ; « Git » (macOS) gagne
+  « Créer la PR » (J5d). `menu_tree_matches_spec` porte les deux ajouts après la fusion.
+- **Décomptes de `commands.rs`** (reports C10, C11) : la catégorie « Espaces » n'existe pas avant J5d et J5e, qui la
+  créent tous deux. Totaux après les deux fusions :
   - « Espaces » = 1 (J5d) + 2 (J5e) = **3** ;
-  - « Git » = base + 1 (J5d) + 1 (J5e) ;
+  - « Git » = 30 (J5a 17, J5b 11, J5c 2) + 1 (J5d) + 1 (J5e) = **32** ;
   - « Hébergeurs » = 7 (J5d).
 
-  Le second à fusionner additionne.
+  Le second à fusionner (J5e T8) additionne. Aucun autre décompte n'est asserté, « Fenêtres » compris.
 - **`sidebar/card.rs`, `sidebar/view.rs`** : la pastille de PR (J5d) puis le compteur de ports (J5e), chacun ajouté en
   fin de bloc.
 - **`jump/model.rs`** : J5d ajoute `#412` aux mots-clés, J5e les ports ; on additionne.
 - **`scm/graph/preview.rs` (J5c)** : J5e en extrait `in_quarantine`, et `merge_preview` l'appelle sans changer de
   comportement. Un appel de J5d à la quarantaine (s'il en a) passe par la même fonction.
 - **`Scm::watch`** : J5d y garde `selected` et `visible` ; J5e les lit en tâche 8 sans y toucher avant.
-- **`projects/delete.rs` (J3c)** : J5e en sort `mode_of` (appelée par `target`) et appelle `Db::space_forget` dans
-  `forget`.
-- **`daemon_settings`** : J5d y range `forge.orca_links_copied`. Si J5d a déjà posé un accès générique (lecture et
-  écriture d'une clé), J5e s'en sert et retire `Db::setting_get` et `setting_put` de `db/upkeep.rs` à la fusion.
+- **`projects/delete.rs` (J3c)** : J5e en sort `mode_of` (appelée par `target`). **`projects/mutate.rs`** :
+  `forget_rows` appelle `Db::space_forget` (J5e), à côté de `notes_forget` (J5b T8) ; on additionne.
+- **`daemon_settings`** : J5a T5 en pose l'accès (`Db::setting_get` / `setting_put`, `db/scm.rs`) ; J5d y range
+  `forge.orca_links_copied` et `forge.refresh`, J5e `cleanup`, `cleanup.state`, `cleanup.dismissed`. Clés disjointes.
+- **`server.rs` (`mutates`)** : ni `ReviewAction` (J5d) ni `CleanupRun` (J5e) n'y sont ; à la fusion, vérifier que
+  ni l'un ni l'autre n'y est revenu.
 
 ## Reports : où ils vont
 
@@ -926,7 +1016,8 @@ fichier avant d'y toucher et vise des fonctions nommées, jamais des numéros de
 12. **« Plus tard » range le `hash` du plan en attente.** Le même ensemble (espace, empreinte) n'est plus reproposé,
     et un plan qui change l'est au passage suivant. Une ligne décochée au moment de « Supprimer définitivement » est
     écartée avec son empreinte (`dismiss`), comme le « Ignorer » d'Orca.
-13. **`CleanupRun` réévalue chaque cible avec des preuves fraîches** et saute toute empreinte changée. Il supprime par
+13. **`CleanupRun` réévalue chaque cible avec des preuves fraîches** et saute toute empreinte changée, ainsi que tout
+    espace où vit une opération (`conflict` de `delete::start` → cause `busy`, amendement). Il supprime par
     `delete::start` de J3c, ce qui garde le script d'archive et son empreinte approuvée. `delete::check` n'est appelé
     qu'ici, après confirmation : dans l'aperçu horaire, il lancerait `git status` et lirait le script par le lanceur
     de J3, hors neutralisation. Un script non approuvé garde l'espace (cause `archive-script` d'Orca) : il ne se
@@ -954,6 +1045,15 @@ fichier avant d'y toucher et vise des fonctions nommées, jamais des numéros de
 21. **Le signal d'URL locale ne passe pas par `Activity`**, mais par un `Notify` limité à un signal par terminal toutes
     les 5 s : un serveur qui écrit son URL à chaque requête ferait perdre des `Started` et des `Typed`, donc fausserait
     `last_activity_at`, l'entrée de la règle « Inactif ».
+22. **`CleanupRun` hors de `mutates()`** (amendement, décision du propriétaire) : un lot enchaîne réévaluations (jusqu'à
+    8 s par espace), `delete::start` et `git branch -D` sous `write_lock` ; dans `WriteGate::run`, l'arrêt du démon
+    attendrait tout le lot, voire une poussée abandonnée qui tient le verrou. Le lot court dans une tâche, seules les
+    écritures locales prennent la barrière, et l'attente du verrou se fait contre `WriteGate::closing()`.
+23. **`busy` = cause de saut, pas un bloquant** (amendement) : une opération en cours se lit au moment de `CleanupRun`.
+    En faire un bloquant de l'aperçu ajouterait une entrée hors du tableau `PROTECTIONS` d'Orca, que
+    `protections_follow_orca` fige valeur pour valeur.
+24. **Oubli d'un espace par `mutate::forget_rows`** (amendement) : c'est le seul point par où passent les cinq chemins
+    qui retirent un espace, et `workspace_space` n'a pas de clé étrangère.
 
 ## Vérification manuelle : non vérifiée, à faire par le propriétaire
 

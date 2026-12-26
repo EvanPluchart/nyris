@@ -886,6 +886,13 @@ async fn approve_and_start(
         warnings.push("setup_start_failed".into());
         Ok(String::new())
     };
+    #[cfg(test)]
+    {
+        let pause = lock(&ctx.projects.operations.before_setup).clone();
+        if let Some(pause) = pause {
+            pause.notified().await;
+        }
+    }
     // Tenue jusqu'à ce que `running` soit écrit (voir `OpCtx`), jamais pendant le script.
     let _gate = ctx.writes.enter().await?;
     // Dernière occasion d'annuler : `start_setup` va ensuite à son terme, sinon personne ne suivrait le
@@ -1325,6 +1332,14 @@ pub(crate) mod tests {
             assert_eq!(p.display, want);
             assert_eq!((p.branch.as_str(), p.path.as_path()), ("", dir.path()));
         }
+    }
+
+    /// Une création s'arrête avant sa dernière occasion d'annuler jusqu'à `notify_one` : annulée après
+    /// la phase « Setup », elle l'est toujours avant le lancement, quel que soit l'ordre des tâches.
+    fn pause_before_setup(ctx: &OpCtx) -> Arc<tokio::sync::Notify> {
+        let pause = Arc::new(tokio::sync::Notify::new());
+        *lock(&ctx.projects.operations.before_setup) = Some(pause.clone());
+        pause
     }
 
     /// Dépôt `<dir>/repo` déclaré, préfixe `tester`, espaces sous `<dir>/wt/repo`.
@@ -2193,6 +2208,7 @@ pub(crate) mod tests {
         sh_git(&repo, &["commit", "-q", "-m", "A"]);
         sh_git(&repo, &["branch", "mienne"]);
         let before = traces(&ctx, &repo, dir.path()).await;
+        let pause = pause_before_setup(&ctx);
         for branch in ["", "mienne"] {
             let req = v1::WorkspaceCreate {
                 branch: branch.into(),
@@ -2212,6 +2228,7 @@ pub(crate) mod tests {
             }
             assert_eq!(ctx.projects.db().workspaces().unwrap().len(), 1);
             operations::cancel(&ctx.projects, &op).unwrap();
+            pause.notify_one();
             let e = ended(&mut events).await.1.unwrap_err();
             assert_eq!(e.code, "cancelled", "{branch:?}");
             let after = traces(&ctx, &repo, dir.path()).await;
@@ -2237,6 +2254,7 @@ pub(crate) mod tests {
         std::fs::write(repo.join("node_modules/pkg/index.js"), "x").unwrap();
         std::fs::write(repo.join(".env"), "SECRET=1").unwrap();
         let before = traces(&ctx, &repo, dir.path()).await;
+        let pause = pause_before_setup(&ctx);
         let req = v1::WorkspaceCreate {
             setup: "run".into(),
             approved_setup_hash: crate::projects::trust::hash("echo A"),
@@ -2259,6 +2277,7 @@ pub(crate) mod tests {
             "SECRET=1"
         );
         operations::cancel(&ctx.projects, &op).unwrap();
+        pause.notify_one();
         assert_eq!(ended(&mut events).await.1.unwrap_err().code, "cancelled");
         assert_eq!(traces(&ctx, &repo, dir.path()).await, before);
         let kept = std::fs::read_to_string(repo.join("node_modules/pkg/index.js"));

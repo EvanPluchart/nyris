@@ -1,4 +1,5 @@
-//! Barre d'état à éléments (spec J4 §5.9) : « État du démon » à gauche, « Ressources » à droite.
+//! Barre d'état à éléments (spec J4 §5.9) : « État du démon » puis « Branche » (J5) à gauche,
+//! « Ressources » à droite.
 //! Clic droit, Maj-F10 ou la touche menu : un menu à cocher choisit les éléments montrés, ou masque
 //! la barre (Orca `StatusBarVisibilityMenu.tsx`). Préférences dans `settings.json` (`status_bar`).
 
@@ -18,6 +19,7 @@ use gpui_kit::component::{
 };
 use serde_json::{Map, Value};
 
+use crate::daemon_link::Link;
 use crate::daemon_state::{DaemonState, status_label};
 use crate::menus::{AppSettings, save_settings, set_menus, show_toast};
 use crate::regions::Region;
@@ -36,16 +38,20 @@ pub(crate) const STATUS_POLL: Duration = Duration::from_secs(5);
 pub(crate) enum Item {
     Daemon,
     Resources,
+    Branch,
 }
 
 impl Item {
-    pub(crate) const ALL: [Item; 2] = [Item::Daemon, Item::Resources];
+    /// Ordre du menu ; la place dans la barre vient de `render` (J5d et J5e ajoutent `Forge` puis
+    /// `Disk` derrière).
+    pub(crate) const ALL: [Item; 3] = [Item::Daemon, Item::Resources, Item::Branch];
 
     /// Identifiant écrit dans `status_bar.hidden`.
     pub(crate) fn id(self) -> &'static str {
         match self {
             Item::Daemon => "daemon",
             Item::Resources => "resources",
+            Item::Branch => "branch",
         }
     }
 
@@ -53,6 +59,7 @@ impl Item {
         match self {
             Item::Daemon => "État du démon",
             Item::Resources => "Ressources",
+            Item::Branch => "Branche",
         }
     }
 }
@@ -233,7 +240,8 @@ pub(crate) fn resources(shell: &Shell, cx: &App) -> Option<Resources> {
     }
     // Un panneau agrandi est seul peint : 1 s'il est un terminal, 0 pour une vue.
     let panes = |area: &Entity<TabArea>| {
-        area.read(cx).doc.read(cx).shown().map_or(0, |tab| {
+        let area = area.read(cx);
+        area.doc.read(cx).shown(&area.scope).map_or(0, |tab| {
             let panes = tab.tree.panes();
             match zoomed_leaf(tab) {
                 Some(zoomed) => usize::from(panes.contains(&zoomed)),
@@ -241,13 +249,36 @@ pub(crate) fn resources(shell: &Shell, cx: &App) -> Option<Resources> {
             }
         })
     };
-    let mut shown = panes(&shell.workspace);
-    let mut views: usize = shell.areas.values().map(|a| a.read(cx).views.len()).sum();
-    // Le flottant n'est pas l'une des `areas` ; caché, il n'a aucune vue.
+    let mut shown = shell.workspace.as_ref().map_or(0, panes);
+    // Vues de cette fenêtre et des autres (la sienne, en cours de rendu, est lue par `shell`) ;
+    // `shown` reste celui de la fenêtre.
+    let others = Link::global(cx)
+        .map(|l| l.read(cx).shells())
+        .unwrap_or_default();
+    let others = others
+        .iter()
+        .filter(|(id, ..)| *id != shell.window_id)
+        .map(|(.., other)| other.read(cx));
+    let views: usize = std::iter::once(shell)
+        .chain(others)
+        .map(|s| {
+            let floating = s.floating.read(cx);
+            // Le flottant n'est pas l'une des `areas` ; caché, il n'a aucune vue.
+            let floating = if floating.visible {
+                floating.workspace.read(cx).views.len()
+            } else {
+                0
+            };
+            s.areas
+                .values()
+                .map(|a| a.read(cx).views.len())
+                .sum::<usize>()
+                + floating
+        })
+        .sum();
     let floating = shell.floating.read(cx);
     if floating.visible {
         shown += panes(&floating.workspace);
-        views += floating.workspace.read(cx).views.len();
     }
     // Même lecture que le démon : nombre tronqué, borné à 1–4096.
     let cap = cx
@@ -265,6 +296,66 @@ pub(crate) fn resources(shell: &Shell, cx: &App) -> Option<Resources> {
         resident: status.resident_bytes,
         cap,
     })
+}
+
+/// « Branche » de l'espace d'un `Workspace` : (libellé, libellé AccessKit) ; `status`, le statut lu
+/// par un panneau ouvert, donne l'étape d'une opération. `None` sans `Workspace.git`.
+pub(crate) fn branch_text(
+    ws: &nyris_protocol::v1::Workspace,
+    status: Option<&nyris_protocol::v1::GitStatus>,
+) -> Option<(String, String)> {
+    use crate::terminal::hyperlink::display;
+    let git = ws.git.as_ref()?;
+    if !git.operation.is_empty() {
+        let name = match git.operation.as_str() {
+            "merge" => "Fusion",
+            "rebase" => "Rebase",
+            "cherry_pick" => "Cherry-pick",
+            "revert" => "Revert",
+            "am" => "Patchs",
+            _ => "Opération",
+        };
+        // L'étape vient du statut d'un panneau ouvert sur l'espace ; le résumé n'en a pas.
+        let step = status
+            .and_then(|s| s.operation.as_ref())
+            .filter(|o| o.kind == git.operation && o.total > 0);
+        return Some(match step {
+            Some(o) => (
+                format!("{name} {}/{}", o.step, o.total),
+                format!("{name} en cours, étape {} sur {}", o.step, o.total),
+            ),
+            None => (name.to_owned(), format!("{name} en cours")),
+        });
+    }
+    let name = if ws.branch.is_empty() {
+        crate::source_control::header::short(&ws.head)
+    } else {
+        display(&ws.branch)
+    };
+    let (mut label, mut aria) = (name.clone(), format!("Branche {name}"));
+    if git.ahead > 0 {
+        label.push_str(&format!(" ↑{}", git.ahead));
+        aria.push_str(&format!(", {} en avance", git.ahead));
+    }
+    if git.behind > 0 {
+        label.push_str(&format!(" ↓{}", git.behind));
+        aria.push_str(&format!(", {} en retard", git.behind));
+    }
+    Some((label, aria))
+}
+
+/// « Branche » de l'espace de la fenêtre de `shell` (une barre par fenêtre).
+pub(crate) fn branch(shell: &Shell, cx: &App) -> Option<(String, String)> {
+    let space = shell.current_space(cx);
+    let link = Link::global(cx)?;
+    let projects = link.read(cx).projects.read(cx);
+    let ws = projects
+        .snapshot()?
+        .workspaces
+        .iter()
+        .find(|w| w.id == space)?;
+    let model = crate::source_control::model_of(&space, cx);
+    branch_text(ws, model.as_ref().and_then(|m| m.read(cx).status.as_ref()))
 }
 
 /// Une entrée du menu.
@@ -302,8 +393,13 @@ impl Entry {
 /// « Ressources » ne se bascule pas tant qu'il ne peut pas être montré (hors ligne, démon sans
 /// `layout.tabs.v1`) : coché, l'entrée mentirait ; décochée d'un clic, l'élément resterait masqué à
 /// son retour.
+/// « Branche » de même, sans `Workspace.git` (espace dossier, git inconnu).
 fn available(entry: Entry, shell: &Shell, cx: &App) -> bool {
-    entry != Entry::Toggle(Item::Resources) || resources(shell, cx).is_some()
+    match entry {
+        Entry::Toggle(Item::Resources) => resources(shell, cx).is_some(),
+        Entry::Toggle(Item::Branch) => branch(shell, cx).is_some(),
+        _ => true,
+    }
 }
 
 /// Menu ouvert : un focus par entrée, le focus d'avant (rendu à la fermeture), et le point du clic
@@ -328,6 +424,26 @@ pub(crate) fn render(
         .py_0();
     if prefs.shows(Item::Daemon) {
         bar = daemon_item(shell, bar, cx);
+    }
+    if prefs.shows(Item::Branch)
+        && let Some((label, aria)) = branch(shell, cx)
+    {
+        bar = bar.left(
+            Button::new("status-branch")
+                .label(label)
+                .accessibility_label(aria)
+                .ghost()
+                .xsmall()
+                .flex_shrink_0()
+                .debug_selector(|| "status-branch".into())
+                .on_click(cx.listener(|shell, _, window, cx| {
+                    if let Some(bar) = shell.right_bar.clone() {
+                        bar.update(cx, |b, cx| {
+                            b.show(crate::right_bar::Panel::Changes, window, cx)
+                        });
+                    }
+                })),
+        );
     }
     if prefs.shows(Item::Resources)
         && let Some(r) = resources(shell, cx)
@@ -657,5 +773,172 @@ mod tests {
             ..r
         };
         assert!(resources_detail(&behind).contains("Stationnés : 0"));
+    }
+
+    use gpui::{Modifiers, TestAppContext};
+    use nyris_protocol::v1;
+
+    use crate::daemon_link::tests::{Fake, until};
+    use crate::source_control::tests::{git_fake, set_snapshot};
+    use crate::windows::tests::{Win, first, frame, launched, new_win, show};
+
+    /// `lab` sur `main` (↑2 ↓1, amont `origin/main`), `api` sur `develop` (↓3).
+    fn branches(fake: &Fake) {
+        set_snapshot(fake, |snap| {
+            for w in &mut snap.workspaces {
+                let (branch, ahead, behind) = match w.id.as_str() {
+                    "lab" => ("main", 2, 1),
+                    "api" => ("develop", 0, 3),
+                    _ => continue,
+                };
+                w.branch = branch.into();
+                w.git = Some(v1::GitSummary {
+                    upstream: format!("origin/{branch}"),
+                    ahead,
+                    behind,
+                    ..Default::default()
+                });
+            }
+        });
+    }
+
+    fn label(cx: &mut TestAppContext, win: &Win) -> Option<String> {
+        win.2.read_with(cx, |s, cx| branch(s, cx).map(|(l, _)| l))
+    }
+
+    /// `main ↑2 ↓1`, dit « Branche main, 2 en avance, 1 en retard » ; une opération en cours : sa
+    /// pastille ; un clic ouvre « Modifications » de la fenêtre.
+    #[gpui::test]
+    fn branch_item_label_and_click(cx: &mut TestAppContext) {
+        let ws = v1::Workspace {
+            branch: "main".into(),
+            git: Some(v1::GitSummary {
+                ahead: 2,
+                behind: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            branch_text(&ws, None),
+            Some((
+                "main ↑2 ↓1".to_owned(),
+                "Branche main, 2 en avance, 1 en retard".to_owned()
+            ))
+        );
+        let rebase = v1::Workspace {
+            git: Some(v1::GitSummary {
+                operation: "rebase".into(),
+                ..Default::default()
+            }),
+            ..ws.clone()
+        };
+        let status = v1::GitStatus {
+            operation: Some(v1::GitOperationState {
+                kind: "rebase".into(),
+                step: 3,
+                total: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            branch_text(&rebase, Some(&status))
+                .map(|(l, _)| l)
+                .as_deref(),
+            Some("Rebase 3/7")
+        );
+        assert_eq!(
+            branch_text(&rebase, None).map(|(l, _)| l).as_deref(),
+            Some("Rebase")
+        );
+        let detached = v1::Workspace {
+            branch: String::new(),
+            detached: true,
+            head: "a1b2c3d4e5".into(),
+            ..ws.clone()
+        };
+        assert_eq!(
+            branch_text(&detached, None).map(|(l, _)| l).as_deref(),
+            Some("a1b2c3d ↑2 ↓1")
+        );
+        assert_eq!(branch_text(&v1::Workspace::default(), None), None);
+
+        let fake = git_fake(cx);
+        branches(&fake);
+        let link = launched(cx, &fake);
+        let win = first(cx, &link);
+        show(cx, &win, "lab");
+        let mut vcx = frame(cx, win.1);
+        assert_eq!(label(cx, &win).as_deref(), Some("main ↑2 ↓1"));
+        let b = vcx.debug_bounds("status-branch").expect("élément peint");
+        vcx.simulate_click(b.center(), Modifiers::none());
+        vcx.run_until_parked();
+        let open = win.2.read_with(cx, |s, cx| {
+            s.right_bar.as_ref().map(|b| {
+                let b = b.read(cx);
+                (b.open, b.panel)
+            })
+        });
+        assert_eq!(open, Some((true, crate::right_bar::Panel::Changes)));
+    }
+
+    /// Menu de la barre : « Branche » décoché, l'élément disparaît.
+    #[gpui::test]
+    fn branch_item_hideable(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        branches(&fake);
+        let link = launched(cx, &fake);
+        let win = first(cx, &link);
+        show(cx, &win, "lab");
+        let mut vcx = frame(cx, win.1);
+        assert!(vcx.debug_bounds("status-branch").is_some());
+        let at = vcx.debug_bounds("status-bar").unwrap().center();
+        vcx.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::none());
+        vcx.simulate_mouse_up(at, gpui::MouseButton::Right, Modifiers::none());
+        let mut vcx = frame(cx, win.1);
+        let item = vcx
+            .debug_bounds("status-menu-branch")
+            .expect("entrée « Branche »")
+            .center();
+        vcx.simulate_click(item, Modifiers::none());
+        let mut vcx = frame(cx, win.1);
+        assert!(!cx.update(|cx| prefs(cx)).shows(Item::Branch));
+        assert!(vcx.debug_bounds("status-branch").is_none());
+    }
+
+    /// Espace sans `Workspace.git` (dossier, git inconnu) : entrée indisponible, rien de peint.
+    #[gpui::test]
+    fn branch_item_unavailable_without_git(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        branches(&fake);
+        set_snapshot(&fake, |snap| {
+            let api = snap.workspaces.iter_mut().find(|w| w.id == "api").unwrap();
+            api.git = None;
+        });
+        let link = launched(cx, &fake);
+        let win = first(cx, &link);
+        let entry = Entry::Toggle(Item::Branch);
+        show(cx, &win, "lab");
+        assert!(win.2.read_with(cx, |s, cx| available(entry, s, cx)));
+        show(cx, &win, "api");
+        let mut vcx = frame(cx, win.1);
+        assert!(!win.2.read_with(cx, |s, cx| available(entry, s, cx)));
+        assert!(vcx.debug_bounds("status-branch").is_none());
+    }
+
+    /// Deux fenêtres sur deux espaces : chacune sa branche.
+    #[gpui::test]
+    fn branch_item_per_window(cx: &mut TestAppContext) {
+        let fake = git_fake(cx);
+        branches(&fake);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let b = new_win(cx, &link);
+        show(cx, &b, "api");
+        until(cx, "branches", |cx| label(cx, &b).is_some());
+        assert_eq!(label(cx, &a).as_deref(), Some("main ↑2 ↓1"));
+        assert_eq!(label(cx, &b).as_deref(), Some("develop ↓3"));
     }
 }

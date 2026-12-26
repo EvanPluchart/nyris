@@ -540,6 +540,7 @@ mod tests {
         for code in [
             "base_fetch_failed",
             "base_refresh_dirty",
+            "base_refresh_untrusted",
             "include_copy_failed",
             "include_not_ignored",
         ] {
@@ -631,6 +632,11 @@ mod tests {
             error_text(&refused("db_new", "shutting down")),
             "shutting down",
             "code inconnu : le message tel quel"
+        );
+        // Report C1 (J5a, tâche 4).
+        assert_eq!(
+            warning_text("base_refresh_untrusted"),
+            "Branche de base locale non avancée : dépôt non approuvé"
         );
     }
 }

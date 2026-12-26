@@ -3,7 +3,8 @@
 //!
 //! Masquer un projet, avec « Annuler » dans le toast, et le remontrer : règles reprises d'Orca (MIT,
 //! « Copyright (c) 2026 Lovecast Inc. »),
-//! `src/renderer/src/components/sidebar/hidden-projects/set-project-hidden.ts`.
+//! `src/renderer/src/components/sidebar/hidden-projects/set-project-hidden.ts`. Entrées « Fenêtres »
+//! du menu d'un espace : d'après `WorktreeWindowMenuItems.tsx` (Orca, même licence).
 
 use std::future::Future;
 use std::path::Path;
@@ -58,6 +59,9 @@ pub enum MenuItem {
     /// et non par une commande.
     ShowWorktree,
     KeepHidden,
+    /// Fenêtres (J4c) : l'espace dans une nouvelle fenêtre, ou la fenêtre qui le montre déjà.
+    MoveToNewWindow,
+    ShowWindow,
 }
 
 impl MenuItem {
@@ -81,6 +85,8 @@ impl MenuItem {
             MenuItem::Org(item) => item.label(),
             MenuItem::ShowWorktree => "Afficher",
             MenuItem::KeepHidden => "Garder masqué",
+            MenuItem::MoveToNewWindow => "Ouvrir dans une nouvelle fenêtre",
+            MenuItem::ShowWindow => "Afficher la fenêtre",
         }
     }
 
@@ -102,7 +108,10 @@ impl MenuItem {
             MenuItem::DeleteWorkspace => Box::new(cmd::DeleteWorkspace),
             MenuItem::ProjectSettings => Box::new(cmd::ProjectSettings),
             MenuItem::Org(item) => item.command(),
-            MenuItem::ShowWorktree | MenuItem::KeepHidden => Box::new(gpui::NoAction),
+            MenuItem::MoveToNewWindow => Box::new(cmd::MoveSpaceToNewWindow),
+            MenuItem::ShowWorktree | MenuItem::KeepHidden | MenuItem::ShowWindow => {
+                Box::new(gpui::NoAction)
+            }
         }
     }
 }
@@ -168,6 +177,19 @@ pub fn workspace_items(ws: &v1::Workspace, snapshot: &v1::ProjectSnapshot) -> Ve
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// Entrées « Fenêtres » du menu d'un espace (après `workspace_items`) : montré par une autre
+/// fenêtre, « Afficher la fenêtre » ; sinon (montré ici ou nulle part), « Ouvrir dans une nouvelle
+/// fenêtre » (Orca, `WorktreeWindowMenuItems.tsx`). Disparu : rien.
+pub fn window_items(ws: &v1::Workspace, here: bool, elsewhere: bool) -> Vec<MenuItem> {
+    if ws.gone_at.is_some() {
+        vec![]
+    } else if elsewhere && !here {
+        vec![MenuItem::ShowWindow]
+    } else {
+        vec![MenuItem::MoveToNewWindow]
+    }
 }
 
 /// Entrées du menu d'un en-tête de projet.
@@ -665,6 +687,28 @@ mod tests {
         assert!(label("orca").contains(&"Retirer le projet…"));
         assert!(label("gone").contains(&"Oublier…"));
         assert!(label("orca").contains(&REVEAL));
+    }
+
+    #[test]
+    fn window_menu_items() {
+        let snap = fixture();
+        let ws = snap.workspaces.iter().find(|w| w.id == "orca").unwrap();
+        assert_eq!(window_items(ws, true, false), [MoveToNewWindow]);
+        assert_eq!(window_items(ws, false, true), [ShowWindow]);
+        assert_eq!(window_items(ws, false, false), [MoveToNewWindow]);
+        let gone = v1::Workspace {
+            gone_at: Some(1),
+            ..ws.clone()
+        };
+        assert_eq!(window_items(&gone, false, true), []);
+        assert_eq!(window_items(&gone, true, false), []);
+        assert_eq!(MoveToNewWindow.label(), "Ouvrir dans une nouvelle fenêtre");
+        assert_eq!(ShowWindow.label(), "Afficher la fenêtre");
+        assert_eq!(
+            MoveToNewWindow.command().name(),
+            "nyris::MoveSpaceToNewWindow"
+        );
+        assert_eq!(ShowWindow.command().name(), gpui::NoAction.name());
     }
 
     /// Chemin vide venu du démon : comparé sans panique.

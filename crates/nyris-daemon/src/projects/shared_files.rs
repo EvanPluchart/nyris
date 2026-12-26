@@ -227,7 +227,7 @@ pub(crate) fn our_link(primary: &Path, worktree: &Path, rel: &str) -> Option<boo
     }
     // Même cible écrite autrement (`\\?\` de Windows, casse) : les deux chemins résolus.
     let to = std::fs::read_link(&target);
-    let resolved = |p: &Path| std::fs::canonicalize(p).ok();
+    let resolved = |p: &Path| dunce::canonicalize(p).ok();
     Some(to.is_ok_and(|to| {
         to == source || resolved(&to).is_some_and(|to| Some(to) == resolved(&source))
     }))
@@ -760,6 +760,33 @@ mod tests {
         unlink_shared(&repo, &wt, &["node_modules".into()]);
         assert!(!links_left(&wt, &["node_modules".into()]));
         assert_eq!(read(&repo.join("node_modules/a")), "A");
+    }
+
+    /// Lien dont la cible est écrite sans `\\?\` et checkout principal passé avec, puis l'inverse : le
+    /// nôtre dans les deux cas.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn our_link_matches_plain_and_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, wt) = bench(dir.path(), "node_modules/\n");
+        write(&repo.join("node_modules/a"), "A");
+        let verbatim = std::fs::canonicalize(&repo).unwrap();
+        assert!(
+            verbatim.to_string_lossy().starts_with(r"\\?\"),
+            "{verbatim:?}"
+        );
+        let plain = dunce::simplified(&verbatim).to_path_buf();
+        let link = wt.join("node_modules");
+        for (written, passed) in [(&plain, &verbatim), (&verbatim, &plain)] {
+            link_dir(&written.join("node_modules"), &link).unwrap();
+            assert_eq!(read(&link.join("a")), "A");
+            assert_eq!(
+                our_link(passed, &wt, "node_modules"),
+                Some(true),
+                "{written:?}"
+            );
+            std::fs::remove_dir(&link).unwrap();
+        }
     }
 
     #[test]

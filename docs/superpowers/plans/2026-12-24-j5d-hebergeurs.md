@@ -1,5 +1,21 @@
 # J5d — Hébergeurs : GitHub et GitLab par `gh` et `glab` : plan d'implémentation
 
+> **Amendement (dérive J4/J5a, 2026-12-25)** : plan recalé sur le code de `main` (`30e9210`), sur `j4c-fenetres`, sur le
+> plan J5a amendé (`docs-j5a-derive`, `6a9fc15`) et sur les plans J5b et J5c amendés, d'après
+> `.superpowers/sdd/2026-12-24-j5d-hebergeurs/drift.md` (6 dérives), les reports C4, C7 à C11 de la pré-vol et les
+> décisions du propriétaire de `progress.md`. Changements : base = `main` après la fusion de J4c, J5a, J5b et J5c ;
+> **`ReviewAction` hors de `mutates()`** : l'appel `gh` / `glab` court hors de la barrière, en `select!` contre
+> `WriteGate::closing()`, et la barrière n'est prise que pour l'écriture du cache (tâche 5, test « arrêt pendant une
+> action ») ; **création de PR = sorte `git-forge-create`** (famille git de J5a : ignore les autres `git-*`, pas de carte
+> en attente, poussée dans la même opération, jamais par `operations::start`, tâche 10) ; `run_detached` garde `on_line`
+> et rend la forme de `run_net`, qui devient son mince appelant (tâche 2) ; `Terminals::login_path` publié pour
+> `locate` (tâche 2) ; `setting_get` / `setting_put` de J5a (tâches 1 et 4) ; `after_push` dans `scm/remote.rs` et
+> rafraîchissement par projet sans attente pour J5e (tâche 4) ; `GitWatch.selected` / `.visible` depuis les fenêtres
+> de J4c (tâche 8) ; vue `review` par la fabrique de J5b T5 (tâche 9) ; `labels` à 4 paramètres, menus figés par
+> `menu_tree_matches_spec`, décomptes « Git » 31, « Espaces » 1 (tâche 12) ; toute taille par `zoom::scaled`. Le compte
+> « Fenêtres » n'est pas asserté en J5. Les numéros de ligne cités sont ceux de `30e9210` ou de `j4c-fenetres` :
+> chercher par nom.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Numéros de J5d (à lire en premier ; J5e part de la fin de ces plages) :** le bloc que la spec §5.5 donne à J5d, libre
@@ -30,9 +46,10 @@ Messages : `ForgeRef`, `ForgeHost`, `ReviewSummary`, `IssueSummary`, `ForgeStatu
 **Découpage :** J5 compte cinq plans, **J5a → (J5b ∥ J5c) → (J5d ∥ J5e)** (spec §7). **J5d** (ce plan, 13 tâches)
 relie Nyris à GitHub et GitLab par leurs CLI : détection des hôtes, exécuteur qui ne tue jamais, cadence par dépôt sous
 budget, pastilles et panneau Revue, page de PR (Conversation, Vérifications, Fichiers), journaux de CI envoyés au
-terminal, création de PR empilée, espace depuis une PR ou une issue, `issueCommand`, ⌘J `#123`. Il démarre **après la
-fusion de J5b et J5c** et tourne **à côté de J5e** : un seul agent lourd à la fois, tâches en série. Écrit contre les
-plans J5a (`39b21f9`), J5b et J5c tels que prévus ; chaque implémenteur relit les fichiers partagés (« Merge notes »).
+terminal, création de PR empilée, espace depuis une PR ou une issue, `issueCommand`, ⌘J `#123`. Il démarre **depuis
+`main` après la fusion de J4c, J5a, J5b et J5c** et tourne **à côté de J5e** : un seul agent lourd à la fois, tâches en
+série. Écrit contre le plan J5a amendé (`docs-j5a-derive`, `6a9fc15`) et les plans J5b et J5c amendés ; chaque
+implémenteur relit les fichiers partagés (« Merge notes »).
 
 **Goal :** un espace dont la branche a une PR montre `#412` et ses vérifications sur sa carte, dans le panneau Revue et
 dans ⌘J ; « Ouvrir la page » donne la PR en onglet, où l'on commente, répond, résout, approuve, fusionne ; « Envoyer
@@ -81,10 +98,10 @@ Ordre : **1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12
 
 | Phase | Voie | Tâches | Fichiers touchés |
 |---|---|---|---|
-| 1 | seule | 1 | `proto/nyris/v1/{forge.proto,daemon.proto,project.proto,worktree.proto}`, `nyris-protocol/{build.rs,src/lib.rs}`, `nyris-runtime/src/client.rs`, `nyris-daemon/src/{server.rs,db.rs,db/forge.rs,projects/{mutate.rs,orca_import.rs}}`, `migrations/0010_forge.sql` |
-| 2 | démon | 2–7 | `nyris-daemon/src/{detached.rs,forge/*,projects/{git.rs,create.rs,config.rs,trust.rs},scm/diff.rs,terminals/shell.rs}`, `crates/nyris-fake-forge/`, `nyris-daemon/tests/forge.rs` |
-| 3 | app | 8–9, 12 | `nyris-app/src/{review/*,sidebar/card.rs,status_bar.rs,right_bar.rs,view_slot.rs,diff/{mod.rs,notes.rs,send.rs},graph/labels.rs,commands.rs,menus.rs,shell.rs}`, `nyris-runtime/src/review.rs` |
-| 4 | mixte | 10–11 | `forge/{create.rs,items.rs}`, `projects/{create.rs,config.rs,default_tabs.rs}`, `nyris-app/src/{review/create.rs,sidebar/{new_workspace.rs,details.rs},jump/*}` |
+| 1 | seule | 1 | `proto/nyris/v1/{forge.proto,daemon.proto,project.proto,worktree.proto}`, `nyris-protocol/{build.rs,src/lib.rs}`, `nyris-runtime/src/client.rs`, `nyris-daemon/src/{server.rs,db.rs,db/forge.rs,projects/{mutate.rs,orca_import.rs}}`, `migrations/0010_forge.sql` (lus : `db/scm.rs` de J5a) |
+| 2 | démon | 2–7 | `nyris-daemon/src/{detached.rs,forge/*,projects/{git.rs,create.rs,config.rs,trust.rs},scm/{diff.rs,remote.rs},terminals/{mod.rs,shell.rs}}`, `crates/nyris-fake-forge/`, `nyris-daemon/tests/forge.rs` |
+| 3 | app | 8–9, 12 | `nyris-app/src/{review/*,sidebar/card.rs,status_bar.rs,right_bar.rs,daemon_link.rs,view_slot.rs,diff/{mod.rs,notes.rs,send.rs},graph/labels.rs,commands.rs,menus.rs,shell.rs}`, `nyris-runtime/src/review.rs` |
+| 4 | mixte | 10–11 | `forge/{create.rs,items.rs}`, `scm/remote.rs`, `projects/{create.rs,config.rs,default_tabs.rs}`, `nyris-app/src/{review/create.rs,sidebar/{new_workspace.rs,details.rs},jump/*}` |
 | 5 | seule | 13 | tests de bout en bout, `docs/features.md`, `THIRD_PARTY_NOTICES.md` |
 
 - **Plafond machine** : J5e tourne à côté ; J5d n'a donc qu'un agent lourd à la fois, dans son worktree et son
@@ -135,6 +152,17 @@ Règles du dépôt et de la machine (identiques à J5a) :
 - `gpui`, `gpui_platform`, `gpui_util` `=0.3.0` ; `gpui-kit = "1.0.0"`, jamais la feature `gpui-fast`.
 - **Démon vérité** : l'app n'écrit que par `Connection` ; écritures par `WriteGate` (`mutates()`), une opération longue
   n'entre dans la barrière que dans sa tâche. Jamais `projects.db()` tenu pendant un appel externe.
+- **Arrêt jamais retenu** (décision du propriétaire, comme `ScanFolder` et `ProjectClone`, `server.rs:1311-1353`) :
+  aucun gestionnaire ne tient la `WriteGate` ni n'attend un `write_lock` sans `select!` contre
+  `WriteGate::closing()` (J5a T6) ; **aucun appel `gh` / `glab` ne court dans `mutates()`** ; une opération (`OpHandle`)
+  qui attend un appel le court contre `OpHandle::cancelled()` et s'abandonne (`handle.abandon()`, J5a T7) comme
+  `remote_op`. Chaque tâche qui possède un tel appel a son test « arrêt pendant <op> : retour dans le budget »
+  (`harness::wait` de 4 s sous `SHUTDOWN_WAIT`, comme `shutdown_not_blocked_by_abandoned_push` de J5a).
+- **Capacité absente** : le client rend `unknown_method` (`client.rs:416`), jamais `unsupported` ; l'app montre le
+  toast `OldDaemon` par `old_daemon_toast(text, cx)` de J5a.
+- **Interface à l'échelle** : toute taille de l'interface neuve passe par `nyris_ui::zoom::scaled` ; chaque tâche app
+  a un test à `set_ui_zoom(2.0)`. Un menu ajouté à la barre met `menu_tree_matches_spec` (`menus.rs:373`) à jour au
+  même commit ; le compte « Fenêtres » n'est pas asserté.
 - **Tout texte venu d'un processus externe passe par `redact`** avant `tracing`, `OperationProgress`, une erreur ou le
   presse-papiers.
 - **Tests** : faux `gh` et `glab` par `nyris-fake-forge` (tâche 2) ; dépôts par `test_git` ; démon par
@@ -176,10 +204,13 @@ Règles du dépôt et de la machine (identiques à J5a) :
 **Files :** Create `proto/nyris/v1/forge.proto`, `crates/nyris-daemon/migrations/0010_forge.sql`,
 `crates/nyris-daemon/src/db/forge.rs` ; Modify `proto/nyris/v1/{daemon.proto,project.proto,worktree.proto}`,
 `crates/nyris-protocol/{build.rs,src/lib.rs}`, `crates/nyris-runtime/src/client.rs`,
-`crates/nyris-daemon/src/{server.rs,db.rs,projects/{mutate.rs,orca_import.rs,mod.rs}}` ; Test : `#[cfg(test)]` de
-`client.rs`, `server.rs`, `db/forge.rs`, `mutate.rs`, `orca_import.rs`, `tests/db.rs`.
+`crates/nyris-daemon/src/{server.rs,db.rs,projects/{mutate.rs,orca_import.rs,mod.rs}}` ; lu, sans changement :
+`crates/nyris-daemon/src/db/scm.rs` (J5a) ; Test : `#[cfg(test)]` de `client.rs`, `server.rs`, `db/forge.rs`,
+`mutate.rs`, `orca_import.rs`, `tests/db.rs`.
 
 **Interfaces :**
+- Consumes : `Db::setting_get(&self, key: &str)` / `Db::setting_put(&self, key: &str, value: &str)` sur
+  `daemon_settings` (J5a T5, `db/scm.rs`, report C7).
 - Produces :
   - `forge.proto` (en-tête : capacité `forge.v1`, chaînes vides = absent) :
     - `ForgeRef { string provider = 1; string host = 2; string repo = 3; string remote = 4; string state = 5; string
@@ -237,7 +268,7 @@ Règles du dépôt et de la machine (identiques à J5a) :
   - `db/forge.rs` : `CacheRow` ; `Db::cache_put`, `cache_get(provider, host, repo, number)`, `cache_by_branch(provider,
     host, repo, branch)`, `cache_open(provider, host, repo)` ; `workspace_links(id)`, `set_links(id, review, issue)`.
   - `orca_import.rs` : `pub(crate) fn copy_orca_links(db: &Db) -> rusqlite::Result<usize>` : une seule fois (marqueur
-    `daemon_settings` clé `forge.orca_links_copied`), `extra_json` de chaque espace (`linkedPR` → `github:<n>`,
+    `daemon_settings` clé `forge.orca_links_copied`, lu et posé par `setting_get` / `setting_put` de J5a), `extra_json` de chaque espace (`linkedPR` → `github:<n>`,
     `linkedIssue` → `github:<n>`, `linkedGitLabIssue` → `gitlab:<n>` ; numéro entier positif, sinon ignoré) vers les
     colonnes ; appelée au démarrage du démon.
   - `mutate::workspace_update` : `linked_review` posé → validé par `^(github|gitlab):[1-9][0-9]{0,9}$` ;
@@ -245,11 +276,13 @@ Règles du dépôt et de la machine (identiques à J5a) :
     `^((github|gitlab):[1-9][0-9]{0,9}|(linear|jira):[a-z0-9][a-z0-9.-]{0,252}/[A-Z][A-Z0-9_]{0,31}-[1-9][0-9]{0,9})$`
     (formes `linear:<espace>/<CLÉ-n>` et `jira:<site>/<CLÉ-n>`, posées et lues par J10d et J10e, spec J10 §5.14) ; vide = délier,
     sinon `invalid_argument`. Instantané : `Workspace.linked_review` / `.linked_issue` lus de la base.
-  - `server.rs` : bras 70–77 → `unsupported` ; `mutates()` gagne `ReviewAction`, `ReviewCreate` ; `CAPABILITIES`
+  - `server.rs` : bras 70–77 → `unsupported` ; `mutates()` gagne **`ReviewCreate` seul** (`ReviewAction` reste dehors :
+    il attend `gh` jusqu'à 30 s, tâche 5) ; `CAPABILITIES`
     inchangé (la tâche 3 annonce `CAP_FORGE`) ; `WorkspaceCreate.from_review` / `from_issue` non vides →
     `unsupported` jusqu'à la tâche 11.
-- [ ] **Step 1 : tests rouges** : `client.rs` `forge_methods_need_forge_cap` ; `server.rs`
-  `forge_requests_routed_but_unsupported` ; `db/forge.rs` `cache_round_trip`, `cache_by_branch` ; `tests/db.rs`
+- [ ] **Step 1 : tests rouges** : `client.rs` `forge_methods_need_forge_cap` (sans `forge.v1` → `unknown_method`) ;
+  `server.rs` `forge_requests_routed_but_unsupported` (et `mutates(ReviewCreate)` vrai, `mutates(ReviewAction)`
+  faux) ; `db/forge.rs` `cache_round_trip`, `cache_by_branch` ; `tests/db.rs`
   `migration_0010_on_0009` ; `mutate.rs` `links_set_cleared_and_validated` (`github:412` ; `""` → délié ; `gh:1`,
   `github:0`, `github:-1` → `invalid_argument` ; `linked_issue` `linear:acme/ABC-12` et `jira:acme.atlassian.net/PROJ-7` acceptés,
   `linear:ABC-12`, `jira:acme.atlassian.net/abc-1` → `invalid_argument` ; `linked_review` `linear:acme/ABC-12` →
@@ -262,24 +295,35 @@ Règles du dépôt et de la machine (identiques à J5a) :
 
 **Files :** Create `crates/nyris-daemon/src/{detached.rs,forge/{mod.rs,exec.rs,budget.rs}}`,
 `crates/nyris-fake-forge/{Cargo.toml,src/main.rs}`, `crates/nyris-daemon/tests/forge.rs` ; Modify
-`crates/nyris-daemon/src/{lib.rs,projects/git.rs,terminals/shell.rs}`, `.github/workflows/ci.yml` ; Test : `#[cfg(test)]` de `detached.rs`,
-`exec.rs`, `budget.rs`, `tests/forge.rs`.
+`crates/nyris-daemon/src/{lib.rs,projects/git.rs,terminals/{mod.rs,shell.rs}}`, `.github/workflows/ci.yml` ; Test :
+`#[cfg(test)]` de `detached.rs`, `exec.rs`, `budget.rs`, `terminals/mod.rs`, `tests/forge.rs`.
 
 **Interfaces :**
-- Consumes (J5a) : la voie `Mode::Net` / `Kind::Net` de `projects/git.rs` (sortie dans un fichier, jamais de signal,
-  permis détaché — décision 23 de J5a), `redact`, `terminals::login_env` (environnement de connexion résolu),
-  `shell::find_executable`.
+- Consumes (J5a) : la voie `Mode::Net` / `Kind::Net` de `projects/git.rs` et `run_net(cmd: Command, lock:
+  Option<OwnedMutexGuard<()>>, permit: Permit, on_line) -> Result<Output, v1::Error>` (J5a T2 : sortie dans un fichier,
+  jamais de signal, permis et verrou rendus à la vraie fin — décision 23 de J5a), `redact` ; J3 :
+  `shell::find_executable` (privée, `terminals/shell.rs:293`), le champ privé `Terminals.login_env:
+  watch::Receiver<LoginEnv>` et `LOGIN_ENV_TIMEOUT` (privée, 5 s) de `terminals/mod.rs`, attendus comme le fait
+  `Terminals::command()`.
 - Produces :
-  - `detached.rs` (cœur extrait de J5a, une seule implémentation) : `pub(crate) struct Detached` ; `pub(crate) async fn
-    run_detached(cmd: std::process::Command, stdin: Option<Vec<u8>>, wait: Duration, hold: impl Send + 'static) ->
-    Result<Finished, Abandoned>` : stdout et stderr dans des fichiers temporaires (jamais un tube), relus toutes les
-    100 ms tant que le processus vit ; à l'échéance, rend `Abandoned` et laisse une tâche attendre la vraie fin en
-    gardant `hold` (créneau, verrou) ; **aucun signal, jamais**. La voie réseau de `git.rs` l'appelle (son test
-    `abandoned_net_is_never_signalled` reste vert, inchangé).
+  - `detached.rs` (cœur extrait de `run_net` de J5a, une seule implémentation) : `pub(crate) struct Abandoned;` ;
+    `pub(crate) async fn run_detached<H: Send + 'static>(cmd: Command, stdin: Option<Vec<u8>>, deadline:
+    Option<Duration>, hold: H, on_line: impl FnMut(&str) + Send) -> Result<std::process::Output, Abandoned>` (même
+    `Command` que `run_net`) : stdin écrit puis fermé, stdout et stderr dans un fichier (jamais un tube), relus toutes
+    les 100 ms tant que le processus vit et passés ligne à ligne à `on_line` ; à l'échéance (`Some`), rend
+    `Abandoned` ; échéance atteinte **ou futur lâché** → une tâche détachée attend la vraie fin en gardant `hold`, puis
+    efface le fichier ; **aucun signal, jamais**.
+  - `projects/git.rs` : `run_net` devient un mince appelant, `run_detached(cmd, None, None, (lock, permit), on_line)`,
+    et garde sa signature et sa progression (`on_line`, `abandoning`) ; les tests de J5a
+    `abandoned_net_is_never_signalled`, `net_is_never_signalled`, `net_holds_lock_until_exit` et
+    `net_output_goes_to_file` restent verts sans changement.
+  - `terminals/mod.rs` : `pub(crate) async fn Terminals::login_path(&self) -> Option<String>` : `PATH` de
+    l'environnement de connexion, attendu au plus `LOGIN_ENV_TIMEOUT` comme dans `command()` ; `None` si
+    `NYRIS_LOGIN_ENV=0` ou délai dépassé. `shell::find_executable` devient `pub(crate)`.
   - `forge/exec.rs` :
-    - `pub(crate) enum Cli { Gh, Glab }` ; `pub(crate) fn locate(cli: Cli) -> Option<PathBuf>` : `find_executable`
-      (devient `pub(crate)`) sur le `PATH` de l'environnement de connexion (attendu au plus `LOGIN_ENV_TIMEOUT`), sinon
-      celui du démon ; Homebrew hors du `PATH` de launchd est ainsi trouvé ; tests : le `PATH` du démon de test porte le
+    - `pub(crate) enum Cli { Gh, Glab }` ; `pub(crate) async fn locate(cli: Cli, terminals: &Terminals) ->
+      Option<PathBuf>` (appelée avec `ctx.terminals`) : `find_executable` sur `terminals.login_path().await`, sinon
+      sur le `PATH` du démon ; Homebrew hors du `PATH` de launchd est ainsi trouvé ; tests : le `PATH` du démon de test porte le
       dossier des faux.
     - `pub(crate) struct ForgeCall { cli: Cli, host: String, args: Vec<OsString>, stdin: Option<Vec<u8>>, gesture:
       bool, bucket: Bucket }` ; `pub(crate) async fn run(call: ForgeCall) -> Result<CliOutput, v1::Error>` :
@@ -288,7 +332,8 @@ Règles du dépôt et de la machine (identiques à J5a) :
       <hôte>/<dépôt>` (`gh`) ou `-R https://<hôte>/<chemin>` (`glab`) à toute autre sous-commande ; environnement :
       `GH_PROMPT_DISABLED=1`, `GH_NO_UPDATE_NOTIFIER=1`, `GH_NO_EXTENSION_UPDATE_NOTIFIER=1`, `GH_SPINNER_DISABLED=1`,
       `GH_TELEMETRY=0`, `NO_COLOR=1`, `GLAB_NO_PROMPT=1`, `GLAB_CHECK_UPDATE=false`, et **retirés** `GH_HOST`,
-      `GH_REPO`, `BROWSER`, `GH_BROWSER` ; corps par stdin (`--input -`, `-F body=@-`) ; 30 s puis `Abandoned` →
+      `GH_REPO`, `BROWSER`, `GH_BROWSER` ; corps par stdin (`--input -`, `-F body=@-`) ; `run_detached(…,
+      Some(30 s), permit, |_| ())` ; `Abandoned` →
       `forge_offline` « gave up after 30 s » (le créneau reste pris) ; stderr et stdout d'erreur passés par `redact`.
     - `pub(crate) fn classify(code: i32, stderr: &str) -> Option<v1::Error>` (pure) : `forge_cli_missing` (lancement
       impossible), `forge_unauthenticated` (`gh auth login`, `401`, « not logged »), `forge_offline` (résolution DNS,
@@ -316,7 +361,9 @@ Règles du dépôt et de la machine (identiques à J5a) :
     (`cargo build -p nyris-fake-forge`) avant `cargo test` ; l'étape d'artefacts ne le liste pas.
 - [ ] **Step 1 : tests rouges** :
   - `detached.rs` : `abandon_returns_and_holds` (processus qui dort : `Abandoned` à l'échéance, `hold` relâché à sa vraie
-    fin, aucun signal — témoin écrit par l'enfant à sa fin normale).
+    fin, aucun signal — témoin écrit par l'enfant à sa fin normale) ; `lines_reach_on_line` (trois lignes écrites →
+    trois appels d'`on_line`, dans l'ordre).
+  - `terminals/mod.rs` : `login_path_bounded` (`NYRIS_LOGIN_ENV=0` → `None` sans attendre).
   - `exec.rs` : `classify_cases` ; `parse_include_cases` (200 avec ETag, 304, en-têtes GitLab) ; `not_modified_exit_1_is_success` (faux `gh` : code 1,
     stdout `HTTP/2.0 304 Not Modified`, stderr « HTTP 304 » → succès, corps du cache) ; `env_scrubbed` (argv
     et variables du faux : `GH_PROMPT_DISABLED=1`, ni `GH_REPO` ni `GH_HOST`) ; `body_via_stdin_never_argv`.
@@ -366,12 +413,13 @@ server.rs,projects/{mod.rs,git.rs}}`, `tests/forge.rs` ; Test : `#[cfg(test)]` d
 ### Task 4 : cadence par dépôt, `Workspace.review` / `.issue`, `review_cache`, hors ligne, `ForgeRefresh`
 
 **Files :** Create `crates/nyris-daemon/src/forge/{poll.rs,github.rs,gitlab.rs}` (lectures de liste seulement) ;
-Modify `crates/nyris-daemon/src/{forge/mod.rs,server.rs,projects/mod.rs,scm/mod.rs}`, `tests/forge.rs` ; Test :
+Modify `crates/nyris-daemon/src/{forge/mod.rs,server.rs,projects/mod.rs,scm/{mod.rs,remote.rs}}`, `tests/forge.rs` ; Test :
 `#[cfg(test)]` de `poll.rs`, `github.rs`, `gitlab.rs`, `tests/forge.rs`.
 
 **Interfaces :**
 - Consumes : `exec::run`, `Budget`, `Etags`, `db/forge.rs`, `GitWatch.selected` et `.visible` (champs 2 et 3 du contrat de J5a, remplis par l'app en tâche 8 — décision 5),
-  terminaux vivants (J3), `daemon_settings` (`forge.refresh`), `GitChanged`, liens `linked_review`.
+  terminaux vivants (J3), `daemon_settings` (`forge.refresh`, par `Db::setting_get` de J5a), `GitChanged`, liens
+  `linked_review`.
 - Produces :
   - `poll.rs` (pur, horloge passée ; en-tête : Orca `review-refresh-policy.ts`, `pr-refresh-pacing.ts`,
     `pr-refresh-coordinator.ts:50`) : `pub(crate) enum Priority { Selected, Shown, Live, Other }` ; `pub(crate) fn
@@ -396,13 +444,19 @@ Modify `crates/nyris-daemon/src/{forge/mod.rs,server.rs,projects/mod.rs,scm/mod.
     résumés gardés avec `stale: true` ; reprise au premier succès.
   - `Scm::watch` (J5a) garde aussi `selected` et `visible` par connexion (J5a les ignorait) ; `poll` en tire les
     priorités 1 et 2, la 3 vient des terminaux vivants.
-  - `ForgeRefresh` (bras 77) : passe outre la cadence (jamais le disjoncteur) pour l'espace ou le projet.
-  - Push réussi (J5a `GitRemoteOp`) → `after_push` du dépôt.
+  - `ForgeRefresh` (bras 77) : passe outre la cadence (jamais le disjoncteur) pour l'espace ou le projet ; rend aussitôt
+    (`Empty`), la lecture se fait dans la tâche de cadence, hors de `mutates()`.
+  - `pub(crate) fn Forge::refresh_project(&self, project_id: &str)` : la même demande, **sans attente** (pose la
+    priorité et réveille la cadence, rend tout de suite) ; c'est le point d'entrée interne de J5e T8 (report C8 : le
+    nettoyage ne l'attend jamais ; un état inconnu ou `stale` n'est jamais « fusionné »).
+  - `scm/remote.rs` (report C9) : sur le chemin de succès d'une poussée de `remote_op` (push, publish, sync), un seul
+    appel `ctx.forge.after_push(&repo, now)` du dépôt de l'espace.
 - [ ] **Step 1 : tests rouges** :
   - `poll.rs` : `interval_table` (chaque case du §5.13, `reduced` ×5, `off`) ; **`cadence_by_priority`** (12 dépôts sur
     un hôte : jamais plus de 20 lectures comptées en 5 min ; priorité 1 jamais repoussée) ; `three_oh_four_not_counted`.
   - `tests/forge.rs` : `selected_polled_every_60s` (`GitWatch { workspace_ids: [], selected }` : liste relue toutes les
-    60 s sur l'horloge du test).
+    60 s sur l'horloge du test) ; `push_triggers_review_read` (`GitRemoteOp PUSH` réussi → lecture de la liste 2,5 s
+    après) ; `refresh_project_returns_at_once` (faux `gh` qui dort : `refresh_project` rend sans attendre).
   - `github.rs` / `gitlab.rs` : `link_by_branch_and_head_repo` ; **`fork_same_branch_ignored`** ; `linked_review_wins` ;
     `graphql_only_when_changed_or_pending`.
   - `tests/forge.rs` : **`quiet_round_costs_nothing`** (le faux rend 304 au second tour : aucun GraphQL, budget local
@@ -415,11 +469,12 @@ Modify `crates/nyris-daemon/src/{forge/mod.rs,server.rs,projects/mod.rs,scm/mod.
 ### Task 5 : page de PR côté démon — GitHub (`ReviewGet`, `ReviewAction`, références `refs/nyris/…`)
 
 **Files :** Modify `crates/nyris-daemon/src/{forge/{github.rs,mod.rs},server.rs}`, `tests/forge.rs` ; Test :
-`#[cfg(test)]` de `github.rs`, `tests/forge.rs`.
+`#[cfg(test)]` de `github.rs`, `server.rs`, `tests/forge.rs`.
 
 **Interfaces :**
-- Consumes : `exec::run`, `GitCmd` / `Kind::Net` de J5a (récupération des références, jamais tuée), `background_args`,
-  `-c core.hooksPath=<vide>`, `redact`.
+- Consumes : `exec::run`, `GitCmd` / `Kind::Net` de J5a (récupération des références, jamais tuée), `reader(ctx,
+  workspace_id)` de J5a T3 (`Reader.neutral` : crochets coupés, `background_args`), `redact`, `WriteGate::{enter,
+  closing}` (J5a T6).
 - Produces :
   - `ReviewGet` (bras 71) : `workspace_id` → sa PR (`Workspace.review`) ; sinon `project_id` + `number`. REST
     `repos/o/r/pulls/N` ; GraphQL `reviewThreads` paginé (100 par page : chemin, ligne, côté, `isOutdated`,
@@ -428,7 +483,13 @@ Modify `crates/nyris-daemon/src/{forge/mod.rs,server.rs,projects/mod.rs,scm/mod.
     tête et base dans l'emplacement : `fetch <distant> +refs/pull/<n>/head:refs/nyris/pull/<distant>/<n>/head
     +refs/heads/<base>:refs/nyris/pull/<distant>/<n>/base` (lecture : `background_args`, crochets coupés, jamais
     `git_trust_required` ; décision 3) ; `head_ref` / `base_ref` rendus.
-  - `ReviewAction` (bras 72, geste : plancher 0, `mutates`) — chaque corps par stdin :
+  - `ReviewAction` (bras 72, geste : plancher 0, **hors de `mutates()`**, comme `ProjectClone`) :
+    - `ctx.writes.enter()` d'abord, lâché aussitôt : arrêt commencé → `db` « daemon shutting down », rien lancé ;
+    - l'appel `exec::run` (et ses réessais) court en `select!` contre `ctx.writes.closing()` ; l'arrêt gagne → `db`
+      « daemon shutting down » rendu tout de suite, le processus `gh` / `glab` finit seul et garde son créneau ;
+    - l'écriture locale qui suit (upsert de `review_cache`, liens) se fait sous `ctx.writes.enter()`, et seulement
+      elle ;
+    - chaque corps par stdin :
     - `COMMENT` (`issues/N/comments`), `REPLY` (GraphQL `addPullRequestReviewThreadReply`), `RESOLVE_THREAD` /
       `UNRESOLVE_THREAD` (GraphQL), `EDIT` (`PATCH pulls/N` titre et corps), `REVIEWERS` (`gh pr edit --add-reviewer
       a,b --remove-reviewer c -R`), `READY` (`gh pr ready`), `APPROVE` / `REQUEST_CHANGES` (`gh pr review --approve` /
@@ -439,7 +500,12 @@ Modify `crates/nyris-daemon/src/{forge/mod.rs,server.rs,projects/mod.rs,scm/mod.
     - Après chaque action : relecture de la PR (hors cadence) et `GitChanged{review}`.
   - `merge_methods` vide → « Fusionner » masqué ; `expected_head` ≠ tête actuelle → `invalid_argument` « head moved ».
 - [ ] **Step 1 : tests rouges** : `github.rs` `review_from_recorded` (réponses enregistrées → `Review` : fils
-  périmés gardés avec `outdated: true` et `line` 0) ; `tests/forge.rs` `review_refs_fetched_under_nyris_ns` (dépôt nu
+  périmés gardés avec `outdated: true` et `line` 0) ; `tests/forge.rs`
+  **`shutdown_during_review_action_returns_within_budget`** (faux `gh` qui dort 60 s, `ReviewAction COMMENT` en vol,
+  `Shutdown` → le démon sort dans le `harness::wait` de 4 s ; la réponse de l'action est `db` ; le faux finit seul,
+  témoin de fin écrit) ; `server.rs` `review_action_does_not_hold_the_gate` (calqué sur
+  `clone_request_does_not_hold_the_gate` : `assert!(!mutates(Some(&action)))`, puis, l'appel au faux en vol,
+  `state.writes.hold()` s'obtient sous 1 s : le côté écriture n'attend pas l'appel) ; `tests/forge.rs` `review_refs_fetched_under_nyris_ns` (dépôt nu
   `file://` avec `refs/pull/7/head` : références sous `refs/nyris/pull/origin/7/`, aucune branche de l'utilisateur
   touchée) ; `actions_argv_and_stdin` (chaque sorte : argv du faux sans corps, corps reçu sur stdin) ;
   **`github_auto_merge_expected_head`** ; `merge_refused_when_head_moved`.
@@ -500,12 +566,15 @@ server.rs}`, `crates/nyris-runtime/src/review.rs`, `tests/forge.rs` ; Test : `#[
 
 **Files :** Create `crates/nyris-app/src/review/{mod.rs,panel.rs,hosts.rs}` ; Modify `crates/nyris-app/src/{sidebar/
 card.rs,status_bar.rs,right_bar.rs,diff/send.rs,daemon_link.rs,main.rs}` ; Test : `#[cfg(test)]` de `review/panel.rs`,
-`review/hosts.rs`, `sidebar/card.rs`, `status_bar.rs`, `diff/send.rs`.
+`review/hosts.rs`, `sidebar/card.rs`, `status_bar.rs`, `diff/send.rs`, `daemon_link.rs`.
 
 **Interfaces :**
 - Consumes : `Workspace.review` / `.issue`, `Project.forge`, méthodes `forge_*` du client, `RightBar` (J5a, bande
-  d'icônes), `status_bar::{Item, Prefs}` (J4d), `send_text` (J5b), `format_failures`, `wrap_untrusted`, onglet de
-  terminal neuf (J4a) pour `gh auth login`.
+  d'icônes), `status_bar::{Item, Prefs}` (J4d) et `status_bar::resources(shell, cx)` (par fenêtre, J4c), `send_text`
+  (J5b), `format_failures`, `wrap_untrusted`, onglet de terminal neuf (J4a) pour `gh auth login` ; J4c :
+  `Link::shells()`, `Link::shown_spaces() -> HashSet<String>` (`windows/mod.rs`), `Shell::current_space`, le focus de
+  fenêtre de `WindowSet` ; J5a T10 : l'union `GitWatch` calculée dans `Link` et envoyée à chaque changement et à chaque
+  connexion ; `old_daemon_toast(text: &str, cx)` (J5a T9) ; `nyris_ui::zoom::scaled`.
 - Produces :
   - `sidebar/card.rs` : pastille `#412` (GitHub) ou `!45` (GitLab) avec une icône par état (brouillon ◌, ouverte ○,
     fusionnée ✓, fermée ✕) et un point de vérifications (● en cours, ✓, ✕) ; `stale` → grisée ; infobulle « Ajoute la
@@ -521,19 +590,26 @@ card.rs,status_bar.rs,right_bar.rs,diff/send.rs,daemon_link.rs,main.rs}` ; Test 
   - Envoi des échecs : 5 premières vérifications en échec (`failure`, `cancelled`, `timed_out`), `CheckLogGet` chacune,
     `format_failures` ; **PR de fork** (`summary.fork`) → dialogue d'aperçu « Texte exact envoyé au terminal » avec le
     texte entier et « Envoyer » / « Annuler » ; puis `send_text`.
-  - `status_bar.rs` : `Item::Forge` (`id` `"forge"`, libellé « GitHub » ou « GitLab » du projet actif), masqué quand
+  - `status_bar.rs` : `Item::Forge` (`id` `"forge"`, libellé « GitHub » ou « GitLab » du projet de l'espace de **cette
+    fenêtre**, `shell.current_space(cx)`, calculé par fenêtre comme `resources`), masqué quand
     l'état est `ok` et le budget `ok` ; ambre si `low`, rouge si `critical` ou `offline` (seuils d'Orca
     `github-rate-limit-display.tsx`) ; texte « GitHub : hors ligne », « GitHub : 8 % du budget » ; clic → panneau des
     hébergeurs.
   - `review/hosts.rs` : dialogue « Hébergeurs » (`ForgeStatus`) : `gh` et `glab` (présent ou non, version, hôtes
     connectés, compte, budget et remise) ; boutons « Se connecter à GitHub » / « Se connecter à GitLab » → nouvel
     onglet de terminal qui lance `gh auth login` / `glab auth login`.
-  - Toast « Démon trop ancien » quand `forge.v1` manque (comme J5a) ; tout se masque.
-  - `daemon_link.rs` : `GitWatch` porte `selected` (espace de la fenêtre active) et `visible` (espaces montrés par une
-    fenêtre), renvoyé à chaque changement de focus de fenêtre ou d'espace, que la barre de droite soit ouverte ou non.
+  - `forge.v1` absent (`unknown_method`) → `old_daemon_toast("Démon trop ancien : hébergeurs indisponibles", cx)`
+    (même id `OldDaemon` que J5a) ; tout se masque.
+  - `daemon_link.rs` : le `GitWatch` de J5a porte en plus `visible` = `Link::shown_spaces()` (espaces montrés par une
+    fenêtre, toutes fenêtres ; « montré » ≠ « panneau ouvert ») et `selected` = espace de la fenêtre **focalisée**
+    (relu à chaque changement de focus du `WindowSet`), dans le même message que `workspace_ids` ; renvoyé à chaque
+    changement de focus de fenêtre ou d'espace, que la barre de droite soit ouverte ou non.
+  - Tailles (pastille, panneau, dialogue, élément de barre) par `zoom::scaled`.
 - [ ] **Step 1 : tests rouges** : `card.rs` `badge_states_and_a11y` (dont `stale` grisé) ; `daemon_link.rs` `watch_sends_selected_without_panel`
-  (barre de droite fermée, changement d'espace → `GitWatch { selected }`) ; `status_bar.rs`
-  `forge_item_hidden_when_ok`, `forge_item_levels` ; `panel.rs` (faux démon) `panel_lists_checks_and_threads`,
+  (barre de droite fermée, changement d'espace → `GitWatch { selected }`) ; `watch_selected_follows_focused_window`
+  (deux fenêtres sur deux espaces : le focus passe de l'une à l'autre → `selected` suit, `visible` porte les deux) ;
+  `status_bar.rs` `forge_item_hidden_when_ok`, `forge_item_levels`, `forge_item_per_window` (deux fenêtres, deux
+  projets → deux libellés) ; `panel.rs` `review_panel_scales_with_zoom` (`set_ui_zoom(2.0)`) ; `panel.rs` (faux démon) `panel_lists_checks_and_threads`,
   `log_popover_tail`, `no_forge_empty_state` ; `diff/send.rs` **`failures_wrapped_untrusted`** (collage reçu commence
   par `\e[200~Contenu non fiable (hébergeur)` et finit par `Fin du contenu non fiable.\e[201~`) ;
   **`fork_send_needs_preview`** (PR de fork : aucune `TerminalInput` avant « Envoyer » de l'aperçu) ; `hosts.rs`
@@ -544,16 +620,24 @@ card.rs,status_bar.rs,right_bar.rs,diff/send.rs,daemon_link.rs,main.rs}` ; Test 
 ### Task 9 : app — page de PR, vue `review` (Conversation, Vérifications, Fichiers)
 
 **Files :** Create `crates/nyris-app/src/review/{page.rs,conversation.rs,mentions.rs}` ; Modify
-`crates/nyris-app/src/{view_slot.rs,tab_title.rs,diff/{mod.rs,notes.rs}}` ; Test : `#[cfg(test)]` de `review/page.rs`,
-`review/conversation.rs`, `review/mentions.rs`, `diff/notes.rs`.
+`crates/nyris-app/src/{view_slot.rs,diff/{mod.rs,notes.rs}}` ; Test : `#[cfg(test)]` de `review/page.rs`,
+`review/conversation.rs`, `review/mentions.rs`, `diff/notes.rs`, `view_slot.rs`.
 
 **Interfaces :**
 - Consumes : `review_get`, `review_action`, `checks_get`, `check_log_get`, `DiffTab` et `open_diff` (J5b),
-  `DiffAnnotation`, vue Markdown de gpui-component (`text`), `Input`, `Popover`.
+  `DiffAnnotation`, vue Markdown de gpui-component (`text`), `Input`, `Popover` ; la fabrique de J5b T5 **telle
+  qu'écrite là** (report C2) : `view_slot::make_view(kind, id, extra: &Map<String, Value>, doc: &Entity<SpaceDoc>,
+  window, cx: &mut Context<TabArea>) -> Option<AnyView>` et `view_slot::view_title(kind: &str, extra: &Map<String,
+  Value>) -> Option<String>`, `TitleInput.view_title` ; `nyris_ui::zoom::scaled`.
 - Produces :
-  - Feuille `{"view":"review","project","provider","host","repo","number"}` (`project` : deux clones peuvent
-    partager un dépôt ; `ReviewGet` et `ReviewAction` le prennent) ; titre « #412 Titre » (« !45 Titre ») ; trois
-    onglets internes « Conversation », « Vérifications », « Fichiers ».
+  - Feuille `{"view":"review","project","provider","host","repo","number","pr_title"}` (`project` : deux clones
+    peuvent partager un dépôt ; `ReviewGet` et `ReviewAction` le prennent ; `pr_title` écrit dans la feuille par la
+    page quand `ReviewGet` le rend ou qu'il change, comme `files` du `DiffTab` ; jamais `title`, qui est le titre posé
+    par l'utilisateur, `layout.rs`, et passe avant tout) ; trois onglets internes « Conversation », « Vérifications »,
+    « Fichiers ».
+  - `view_slot.rs` : bras `"review"` de `make_view` (→ `ReviewPage`) ; `view_title("review", extra)` → « #412 Titre »
+    (« !45 Titre » pour `gitlab`), « #412 » sans `pr_title` ; aucun changement de `tab_title.rs` (le titre passe par
+    `TitleInput.view_title` de J5b).
   - `conversation.rs` : description en Markdown (**images jamais chargées : texte alternatif**, décision 8),
     « Modifier » (`Input` multiligne → `EDIT`) ; commentaires et fils (périmés marqués « Périmé »), « Répondre »,
     « Résoudre » / « Rouvrir » ; champ « Commenter » ; relecteurs (ajout et retrait) ; « Prête pour la revue »,
@@ -571,7 +655,9 @@ card.rs,status_bar.rs,right_bar.rs,diff/send.rs,daemon_link.rs,main.rs}` ; Test 
     fils en annotations (ligne et côté ; périmés en annotation de fichier, jamais perdus) ; dans ce diff, la saisie de
     note (J5b) a deux boutons : « Note locale » et « Commenter sur la PR » (`LINE_COMMENT`).
   - Ouverture : « Ouvrir la page » du panneau, ⌘J (tâche 11), étiquette du graphe (tâche 12).
-- [ ] **Step 1 : tests rouges** : `page.rs` (faux démon) `review_view_restored` (titre « #412 … », trois onglets) ;
+- [ ] **Step 1 : tests rouges** : `view_slot.rs` `review_titled_from_leaf` (`github` 412 avec `pr_title` → « #412
+  Titre » ; `gitlab` 45 sans `pr_title` → « !45 » ; un `title` posé par l'utilisateur passe avant) ; `page.rs` (faux démon) `review_view_restored` (titre « #412 … », trois
+  onglets) ; `review_page_scales_with_zoom` (`set_ui_zoom(2.0)`) ;
   `files_tab_uses_nyris_refs` ; `outdated_threads_at_file_level` ; `line_comment_from_diff` ; `conversation.rs`
   `merge_sends_expected_head`, `merge_methods_follow_repo`, `markdown_images_not_fetched` (alt texte, aucune requête) ;
   `mentions.rs` `mention_options_order`.
@@ -581,12 +667,17 @@ card.rs,status_bar.rs,right_bar.rs,diff/send.rs,daemon_link.rs,main.rs}` ; Test 
 ### Task 10 : créer la PR ou la MR (`ReviewCreate`)
 
 **Files :** Create `crates/nyris-daemon/src/forge/create.rs`, `crates/nyris-app/src/review/create.rs` ; Modify
-`crates/nyris-daemon/src/{forge/mod.rs,server.rs}`, `crates/nyris-app/src/review/panel.rs`, `tests/forge.rs` ; Test :
+`crates/nyris-daemon/src/{forge/mod.rs,server.rs,scm/remote.rs}`, `crates/nyris-app/src/review/panel.rs`,
+`tests/forge.rs` ; Test :
 `#[cfg(test)]` de `create.rs` (démon et app), `tests/forge.rs`.
 
 **Interfaces :**
-- Consumes : J5a `GitRemoteOp PUBLISH` (pousser sans amont), lignée de l'espace (J3d `parent_id`), base de l'espace
-  (J5a `base_ref`), `operations::start`, `exec::run`.
+- Consumes : la poussée de `scm/remote.rs` (J5a T7) **dans une opération déjà ouverte**, comme `commit.rs` l'enchaîne
+  pour `then = PUSH` (publication avec `--set-upstream` quand il n'y a pas d'amont) ; lignée de l'espace (J3d
+  `parent_id`), base de l'espace (J5a `base_ref`), `operations::start` et la règle `is_git` de J5a T6 (une sorte
+  `git-*` ignore les autres `git-*`, entre en conflit avec création, clone et suppression ; `pending_rows` filtre
+  `git-*` ; un `git-*` en échec n'est pas gardé mais `OperationDone` part), `OpHandle::{cancelled, abandon}`,
+  `exec::run`.
 - Produces :
   - `create.rs` (démon ; en-tête : Orca `pull-request-template.ts:5-20`) : `pub(crate) fn find_template(root: &Path) ->
     Option<(PathBuf, String)>` (ordre : `.gitlab/merge_request_templates/Default.md`, `default.md`,
@@ -596,17 +687,31 @@ card.rs,status_bar.rs,right_bar.rs,diff/send.rs,daemon_link.rs,main.rs}` ; Test 
     empilée sur la branche du parent, sinon base de l'espace, sinon défaut).
   - `ReviewCreate` (bras 73) : `dry_run` → `ReviewDraft` (titre : sujet du seul commit, sinon nom de branche ; corps :
     modèle sinon liste des commits `log --format=- %s <base>..HEAD` ; `closes` = `Closes #N` / `Closes !…` si issue
-    liée ; `needs_push` si pas d'amont) ; sinon `OperationStarted` (kind `forge-create`) : push d'abord si besoin
-    (J5a, jamais tué), puis GitHub `POST repos/o/r/pulls` (`head`, `base`, `title`, `body`, `draft` par stdin JSON),
-    GitLab `POST projects/:id/merge_requests` ; succès → lien de l'espace, relecture, `GitChanged{review}`.
+    liée ; `needs_push` si pas d'amont) ; sinon `OperationStarted` (kind **`git-forge-create`**, famille git de J5a :
+    pas de carte en attente, pas de conflit avec un `git-*` en cours) : push d'abord si besoin **dans le même
+    `OpHandle`** (fonction de poussée de `scm/remote.rs`, jamais par `GitRemoteOp` ni `operations::start`, jamais
+    tuée), puis GitHub `POST repos/o/r/pulls` (`head`, `base`, `title`, `body`, `draft` par stdin JSON), GitLab `POST
+    projects/:id/merge_requests` ; l'appel court en `select!` contre `OpHandle::cancelled()` et s'abandonne
+    (`handle.abandon()`) comme `remote_op` ; succès → lien de l'espace (sous `ctx.writes.enter()`), relecture,
+    `GitChanged{review}`.
+  - `scm/remote.rs` : si la poussée n'est pas déjà appelable avec un `OpHandle` reçu (forme de `commit.rs`), la sortir
+    en `pub(crate) async fn push_in(ctx: &Ctx, op: &OpHandle, workspace_id: &str, publish: bool) -> Result<(),
+    v1::Error>`, que `remote_op` appelle aussi ; aucun autre changement.
 - `review/create.rs` (app) : dialogue « Créer la PR » / « Créer la MR » : titre, corps (prérempli), base (liste des
   branches du distant, `ref_search` de J3c), « Brouillon » ; ⌘↩ crée ; note « La branche sera poussée d'abord » ;
-  aucun texte rédigé par agent (J6).
+  aucun texte rédigé par agent (J6). Un `git-*` en échec n'est ni gardé ni montré en carte (J5a) : le dialogue suit
+  l'`OperationDone` de son `op_id` et, en erreur, montre un toast par `error_text` (`forge_unauthenticated` → bouton
+  « Se connecter à GitHub » / « GitLab » de la tâche 8 ; `forge_cli_missing` → « gh introuvable »).
 - [ ] **Step 1 : tests rouges** : `create.rs` (démon) `template_order_and_symlink_ignored`, `stacked_base` ;
   `tests/forge.rs` `create_pushes_then_creates` (dépôt nu `file://` : branche poussée puis appel du faux avec le JSON
   sur stdin) ; **`create_review_neutral`** (dépôt d'archive approuvé pour git, branche déjà poussée, `core.fsmonitor` et
   `credential.helper` locaux témoins : l'appel au faux part de `<données>/forge/cwd`, aucun témoin écrit par le faux
-  ni par git) ; `create.rs` (app) `dialog_prefills`.
+  ni par git) ; **`create_does_not_conflict_with_its_own_push`** (branche sans amont : une seule opération
+  `git-forge-create`, aucun `conflict`, aucune carte dans `pending_rows`, échec du faux → `OperationDone` en erreur et
+  rien de gardé) ; **`shutdown_during_forge_create_returns_within_budget`** (faux `gh` qui dort 60 s après la
+  poussée : `Shutdown` → sortie dans le `harness::wait` de 4 s) ; `create.rs` (app) `dialog_prefills`,
+  `create_dialog_scales_with_zoom`, **`create_failure_toasts`** (faux démon : `OperationDone` en erreur
+  `forge_unauthenticated` → toast avec « Se connecter »).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « créer la PR ou la MR : modèle, base empilée, publication ».
 
@@ -627,7 +732,9 @@ config.rs,trust.rs,default_tabs.rs},server.rs}`, `crates/nyris-runtime/src/{lib.
     de PR / MR / issue de l'hébergeur du projet → `Direct`, sinon `Text`) ; GitHub `search/issues?q=repo:o/r+<texte>`
     (seau `search`) ou `pulls/N` / `issues/N` direct ; GitLab `merge_requests?search=` et `issues?search=` ; 12
     résultats.
-  - `create.rs` (J3c) : `from_review` → PR lue ; même dépôt : `fetch <distant> <tête>` puis espace sur la branche de
+  - `create.rs` (J3c) : `from_review` → PR lue **dans la tâche de l'opération** (jamais dans le gestionnaire, que
+    `mutates()` tient sous la barrière), en `select!` contre `OpHandle::cancelled()` comme la poussée de J5a ; la
+    barrière n'est prise qu'aux écritures, comme le reste de `create.rs` ; même dépôt : `fetch <distant> <tête>` puis espace sur la branche de
     tête avec amont `<distant>/<tête>` ; **fork** : `fetch +refs/pull/<n>/head:refs/nyris/pull/<distant>/<n>/head`,
     branche locale `pr-<n>` (suffixée si prise), **sans amont**, note de l'espace « PR d'un fork : pousser demande les
     droits du fork » ; `from_issue` → nom et branche tirés du titre par les règles de J3c. Liens posés.
@@ -653,18 +760,20 @@ config.rs,trust.rs,default_tabs.rs},server.rs}`, `crates/nyris-runtime/src/{lib.
   pousser met à jour la PR) ; **`workspace_from_fork_review`** (`pr-7`, aucun amont, note) ; `workspace_from_issue`
   (nom tiré du titre, lien) ; `issue_command_quoted_at_prompt` (URL avec `'` refusée ; numéro cité ; commande écrite
   après OSC 133 A) ; `new_workspace.rs` `smart_mode_debounces_200ms` ; `jump/model.rs` `hints_from_cache_no_calls`,
-  `create_from_hash_line`.
+  `create_from_hash_line` ; `new_workspace.rs` `item_modes_scale_with_zoom` (`set_ui_zoom(2.0)` : lignes de résultat
+  et champs de lien de `details.rs` à l'échelle) ; `tests/forge.rs` `shutdown_during_review_workspace_returns_within_budget`
+  (faux `gh` qui dort 60 s sur la lecture de la PR : `Shutdown` → sortie dans le `harness::wait` de 4 s).
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « espaces depuis une PR ou une issue, issueCommand, ⌘J ».
 
 ### Task 12 : PR sur le graphe, commandes « Hébergeurs », menus
 
 **Files :** Modify `crates/nyris-app/src/{graph/labels.rs,commands.rs,shell.rs,menus.rs}` ; Test : `#[cfg(test)]` de
-`graph/labels.rs`, `commands.rs`, `shell.rs`.
+`graph/labels.rs`, `commands.rs`, `shell.rs`, `menus.rs`.
 
 **Interfaces :**
-- Consumes : `labels(refs, table, max)` (J5c), `ForgeState.open_reviews` (lu une fois à l'ouverture du graphe et sur
-  `GitChanged{review}`).
+- Consumes : `labels(refs: &[u32], table: &[v1::GraphRef], here: &str, max: usize)` (J5c T5, report C4),
+  `ForgeState.open_reviews` (lu une fois à l'ouverture du graphe et sur `GitChanged{review}`).
 - Produces :
   - `graph/labels.rs` : une étiquette de branche dont une PR ouverte a la branche de tête reçoit `#412` (ou `!45`) ;
     menu de l'étiquette « Ouvrir la PR » (vue `review`).
@@ -674,9 +783,12 @@ config.rs,trust.rs,default_tabs.rs},server.rs}`, `crates/nyris-runtime/src/{lib.
     terminal », `ShowForgeStatus` « État des hébergeurs » ; « Git » **+1** : `ShowReview` « Ouvrir Revue » ;
     « Espaces » **+1** : `NewWorkspaceFromItem` « Créer un espace depuis une PR ou une issue ». Aucun raccourci (spec
     §5.19 : panneau Revue sans touche).
-  - `menus.rs` : Affichage gagne « Revue » ; menu « Git » (macOS) gagne « Créer la PR ».
-- [ ] **Step 1 : tests rouges** : `labels.rs` `pr_badge_on_head_branch` ; `commands.rs` décomptes (« Hébergeurs » 7,
-  « Git » et « Espaces » +1 chacun par rapport à la base fusionnée) ; `shell.rs` `every_command_is_wired`.
+  - `menus.rs` : Affichage gagne « Revue » ; menu « Git » (macOS seulement) gagne « Créer la PR » ;
+    `menu_tree_matches_spec` mis à jour au même commit.
+- [ ] **Step 1 : tests rouges** : `labels.rs` `pr_badge_on_head_branch` (badge mis à l'échelle par `zoom::scaled`) ;
+  `commands.rs` décomptes « Hébergeurs » == 7, « Git » == **31** (17 J5a + 11 J5b + 2 J5c + 1), « Espaces » == **1**
+  (J5e T8, second à fusionner, réécrit en 32 et 3 ; reports C10, C11) ; aucun autre décompte, « Fenêtres » compris ;
+  `menus.rs` `menu_tree_matches_spec` ; `shell.rs` `every_command_is_wired`.
 - [ ] **Step 2 :** rouge ; **Step 3 :** implémenter ; **Step 4 :** verts, portes.
 - [ ] **Step 5 :** commit « hébergeurs : graphe, commandes, menus ».
 
@@ -706,16 +818,21 @@ config.rs,trust.rs,default_tabs.rs},server.rs}`, `crates/nyris-runtime/src/{lib.
 
 ## Merge notes
 
-- **Base** : J5a, J5b, J5c fusionnés. Relire avant de toucher : `projects/git.rs` (voie réseau, extraite en tâche 2),
-  `scm/diff.rs` (J5b), `diff/{mod.rs,notes.rs,send.rs}` (J5b), `graph/labels.rs` (J5c), `right_bar.rs` et
-  `status_bar.rs` (J5a, J4d), `sidebar/new_workspace.rs` (J3c, `base` de J5c), `jump/` (J4d).
+- **Base** : `main` après la fusion de J4c, J5a (plan amendé, `docs-j5a-derive`, `6a9fc15`), J5b et J5c. Relire avant
+  de toucher : `projects/git.rs` (`run_net`, extraite en tâche 2), `scm/remote.rs` (poussée, tâches 4 et 10),
+  `operations.rs` (`is_git`), `terminals/mod.rs` (`login_env`), `scm/diff.rs` (J5b), `diff/{mod.rs,notes.rs,send.rs}`
+  (J5b), `view_slot.rs` et `tab_area.rs` (fabrique de J5b T5), `graph/labels.rs` (J5c), `right_bar.rs`,
+  `status_bar.rs` et `daemon_link.rs` (J5a, J4c, J4d), `windows/` (J4c : `Link::shells()`, `shown_spaces()`),
+  `menus.rs` (`menu_tree_matches_spec`), `sidebar/new_workspace.rs` (J3c, `base` de J5c), `jump/` (J4d).
 - **J5d ∥ J5e** : numéros disjoints (table en tête ; J5e part de `Request` 78, `Response` 41, `Event` 13, `Workspace`
   39). Points de fusion : `status_bar::Item` (J5d `Forge`, J5e `Disk`), bande de droite (J5d pose le menu de
   réordonnancement, J5e y ajoute Ports), décomptes de commandes (**deltas J5d** : « Hébergeurs » +7 (nouvelle),
   « Git » +1, « Espaces » +1), `CAPABILITIES`, `ClientCaps`. Le second à fusionner additionne.
 - **J5e lit `Workspace.review`** (figé en tâche 1) pour « PR fusionnée » ; absent = inconnu, jamais « fusionnée ». La
   priorité « autre » de la cadence ne relit jamais un espace inactif : J5e traite un `fetched_at` plus vieux que son
-  seuil comme inconnu, et `CleanupPreview` envoie `ForgeRefresh` pour ses candidats avant de conclure.
+  seuil comme inconnu, et `CleanupPreview` appelle `Forge::refresh_project` (tâche 4) pour les projets de ses candidats
+  **sans l'attendre** (décision 19 de J5e, report C8 : cette note remplace « avant de conclure ») ; une PR fusionnée
+  n'est alors proposée qu'au passage suivant.
 - **J5b** : `DIFF_SOURCE_REVIEW` reste `unsupported` (décision 3) ; `wrap_untrusted` arrive ici, comme J5b l'annonçait.
 
 ## Reports : où ils vont
@@ -734,9 +851,10 @@ config.rs,trust.rs,default_tabs.rs},server.rs}`, `crates/nyris-runtime/src/{lib.
 
 1. **13 tâches au lieu de 12** : l'exécuteur (tâche 2) passe avant la détection, qui en a besoin ; commandes et menus
    (12) séparés du bout en bout (13), comme J5a et J5b.
-2. **Un seul cœur « jamais tué »** (`detached.rs`) extrait de la voie réseau de J5a : sortie dans un fichier (SIGPIPE,
-   décision 23 de J5a), permis gardé jusqu'à la vraie fin, aucun signal ; git et les hébergeurs ont chacun leur
-   plafond (3 et 4).
+2. **Un seul cœur « jamais tué »** (`detached.rs`) extrait de `run_net` de J5a : sortie dans un fichier (SIGPIPE,
+   décision 23 de J5a), `hold` (verrou et permis pour git, créneau pour les hébergeurs) gardé jusqu'à la vraie fin,
+   aucun signal ; il porte `on_line` pour que la progression de J5a reste, et `run_net` garde sa signature ; git et
+   les hébergeurs ont chacun leur plafond (3 et 4).
 3. **Références `refs/nyris/pull/<distant>/<n>/head` et `/base`** (la spec écrit `refs/nyris/pull/<distant>/<n>` : une
    référence ne peut être à la fois feuille et dossier) ; l'onglet Fichiers est un diff `RANGE` symétrique sur ces
    deux références, donc **`DIFF_SOURCE_REVIEW` reste inutilisé** ; la récupération est une lecture neutralisée qui
@@ -747,7 +865,9 @@ config.rs,trust.rs,default_tabs.rs},server.rs}`, `crates/nyris-runtime/src/{lib.
    approve|merge` gardent leur sous-commande.
 5. **« Sélectionné » et « montré » viennent de `GitWatch.selected` / `.visible`**, champs posés au contrat de J5a (que
    J5a ignore) : `ui.windows` est opaque au démon, et l'ensemble de `GitWatch` ne contient que les espaces dont un
-   panneau est ouvert. L'app les envoie à chaque changement de focus ou d'espace, panneau ouvert ou non.
+   panneau est ouvert. Avec J4c (une connexion, plusieurs fenêtres), `visible` = `Link::shown_spaces()` et `selected`
+   = l'espace de la fenêtre focalisée. L'app les envoie à chaque changement de focus ou d'espace, panneau ouvert ou
+   non.
 6. **État d'hôte sans événement** : `Project.forge.state` et `.budget` (niveau seulement) dans l'instantané, republiés
    au changement, au plus toutes les 2 s ; les chiffres par `ForgeStatus`.
 7. **GitLab : écritures par `glab api` avec le JSON sur stdin**, sauf `approve` et `merge` (`--sha` porte la garde de
@@ -755,8 +875,8 @@ config.rs,trust.rs,default_tabs.rs},server.rs}`, `crates/nyris-runtime/src/{lib.
 8. **Images Markdown jamais chargées** (aucun client HTTP, spec décision 21) : texte alternatif.
 9. **Pas de notes `source: "forge"`** : un fil s'envoie au terminal directement, encadré ; la validation de J5b
    (`source = user`) ne change pas.
-10. **CLI trouvées par l'environnement de connexion** (`login_env`, `find_executable`) : sous macOS, Homebrew n'est pas
-    dans le `PATH` de launchd.
+10. **CLI trouvées par l'environnement de connexion** (`Terminals::login_path`, `find_executable`) : sous macOS,
+    Homebrew n'est pas dans le `PATH` de launchd. `login_env` reste privé à `terminals/` ; seul le `PATH` en sort.
 11. **Faux CLI = crate interne `nyris-fake-forge`** (un binaire, rôle choisi par `argv[0]`), parce que
     `CARGO_BIN_EXE_*` n'est visible que des tests du même paquet et qu'un binaire de test du démon serait livré.
 12. **`.orca/issue-command` dans l'empreinte de confiance**, comme `orca.yaml`.
@@ -771,6 +891,14 @@ config.rs,trust.rs,default_tabs.rs},server.rs}`, `crates/nyris-runtime/src/{lib.
     mr merge --auto-merge=false --sha` ; `gh api --include` sort en code non nul sur un 304 (comportement repris
     d'Orca, rejoué par le faux) ; variables `GH_PROMPT_DISABLED`, `GH_NO_UPDATE_NOTIFIER`, `GLAB_NO_PROMPT`,
     `GLAB_CHECK_UPDATE`.
+17. **`ReviewAction` hors de `mutates()`** (amendement, décision du propriétaire) : il attend `gh` jusqu'à 30 s et ses
+    réessais ; dans `WriteGate::run`, l'arrêt du démon attendrait autant. Comme `ScanFolder` et `ProjectClone`,
+    l'appel court hors de la barrière, contre `WriteGate::closing()`, et seule l'écriture du cache entre dans la
+    barrière. `ReviewCreate` reste dans `mutates()` : il rend un `op_id` (ou un brouillon court) tout de suite.
+18. **Création de PR = sorte `git-forge-create`** (amendement, décision du propriétaire : la création appartient à la
+    famille git) : le préfixe `git-` la range sous la règle `is_git` de J5a sans toucher J5a ; sa poussée interne
+    reste dans la même opération. Une sorte `forge-create` hors famille aurait été refusée par sa propre poussée,
+    aurait bloqué Valider et Pousser, et serait restée en carte d'échec à gauche.
 
 ## Vérification manuelle : non vérifiée, à faire par le propriétaire
 

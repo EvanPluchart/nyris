@@ -27,6 +27,10 @@ actions!(
         ZoomWindow,
         ToggleFullScreen,
         BringAllToFront,
+        NewWindow,
+        MoveSpaceToNewWindow,
+        MoveTabToNewWindow,
+        ReturnTabToMainWindow,
         HistoryBack,
         HistoryForward,
         Quit,
@@ -127,7 +131,24 @@ actions!(
         SleepWorkspace,
         ChangeProjectIcon,
         EditFilters,
-        ClearFilters
+        ClearFilters,
+        ToggleRightSidebar,
+        ShowSourceControl,
+        GitFetch,
+        GitPull,
+        GitPush,
+        GitForcePush,
+        GitSync,
+        GitPublish,
+        GitCommit,
+        GitCommitAndPush,
+        GitAmend,
+        GitStash,
+        GitStashPop,
+        GitUndo,
+        GitContinue,
+        GitAbort,
+        GitSkip
     ]
 );
 
@@ -251,6 +272,32 @@ pub fn commands() -> Vec<CommandInfo> {
             "Plein écran",
             "Fenêtres",
             &["fullscreen", "écran"],
+        ),
+        command(
+            NewWindow,
+            "Nouvelle fenêtre",
+            "Fenêtres",
+            &["fenêtre", "ouvrir", "new window"],
+        ),
+        // Sans raccourci : la carte de l'espace (menu) et la palette.
+        command(
+            MoveSpaceToNewWindow,
+            "Déplacer l'espace vers une nouvelle fenêtre",
+            "Fenêtres",
+            &["fenêtre", "espace", "détacher", "move to new window"],
+        ),
+        // Sans raccourci : le menu de l'onglet et la palette.
+        command(
+            MoveTabToNewWindow,
+            "Déplacer l'onglet vers une nouvelle fenêtre",
+            "Fenêtres",
+            &["fenêtre", "onglet", "détacher", "move tab to new window"],
+        ),
+        command(
+            ReturnTabToMainWindow,
+            "Revenir à la fenêtre principale",
+            "Fenêtres",
+            &["fenêtre", "onglet", "principale", "return to main window"],
         ),
         command(
             BringAllToFront,
@@ -780,7 +827,94 @@ pub fn commands() -> Vec<CommandInfo> {
         ),
     ];
     v.extend(organisation_commands());
+    v.extend(git_commands());
     v
+}
+
+/// Git (J5a, spec J5 §5.19) : sur l'espace de la fenêtre ; sans espace git, le panneau
+/// Modifications s'ouvre sur son état vide.
+fn git_commands() -> Vec<CommandInfo> {
+    let command = |action: Box<dyn Action>, label, keywords: &'static [&'static str]| CommandInfo {
+        action,
+        label,
+        category: "Git",
+        keywords,
+    };
+    vec![
+        command(
+            Box::new(ToggleRightSidebar),
+            "Afficher ou masquer la barre de droite",
+            &["barre", "droite", "panneau", "modifications"],
+        ),
+        command(
+            Box::new(ShowSourceControl),
+            "Ouvrir Modifications",
+            &["git", "changements", "index", "panneau", "scm"],
+        ),
+        command(
+            Box::new(GitFetch),
+            "Récupérer",
+            &["git", "fetch", "distant"],
+        ),
+        command(Box::new(GitPull), "Tirer", &["git", "pull", "distant"]),
+        command(Box::new(GitPush), "Pousser", &["git", "push", "distant"]),
+        command(
+            Box::new(GitForcePush),
+            "Forcer la poussée",
+            &["git", "push", "force", "lease"],
+        ),
+        command(
+            Box::new(GitSync),
+            "Synchroniser",
+            &["git", "sync", "tirer", "pousser"],
+        ),
+        command(
+            Box::new(GitPublish),
+            "Publier la branche",
+            &["git", "publish", "amont", "upstream"],
+        ),
+        command(
+            Box::new(GitCommit),
+            "Valider",
+            &["git", "commit", "message"],
+        ),
+        command(
+            Box::new(GitCommitAndPush),
+            "Valider et pousser",
+            &["git", "commit", "push"],
+        ),
+        command(
+            Box::new(GitAmend),
+            "Modifier le dernier commit",
+            &["git", "amend", "commit"],
+        ),
+        command(Box::new(GitStash), "Remiser", &["git", "stash"]),
+        command(
+            Box::new(GitStashPop),
+            "Restaurer le dernier stash",
+            &["git", "stash", "pop"],
+        ),
+        command(
+            Box::new(GitUndo),
+            "Annuler la dernière opération git",
+            &["git", "undo", "annuler"],
+        ),
+        command(
+            Box::new(GitContinue),
+            "Continuer l'opération",
+            &["git", "fusion", "rebase", "continue"],
+        ),
+        command(
+            Box::new(GitAbort),
+            "Abandonner l'opération",
+            &["git", "fusion", "rebase", "abort"],
+        ),
+        command(
+            Box::new(GitSkip),
+            "Passer le commit",
+            &["git", "rebase", "cherry-pick", "skip"],
+        ),
+    ]
 }
 
 /// Organisation de la barre (J3d) : sans raccourci ; la ligne sélectionnée si le focus est dans
@@ -1011,10 +1145,16 @@ mod tests {
         assert_eq!(projets, 47);
         // Barre de gauche, barre d'état, fermer la fenêtre, zoom avant, arrière, taille réelle,
         // réduire, zoom de la fenêtre, plein écran, tout ramener au premier plan, historique des
-        // espaces (2).
+        // espaces (2), nouvelle fenêtre, déplacer l'espace vers une nouvelle fenêtre, déplacer
+        // l'onglet vers une nouvelle fenêtre, revenir à la fenêtre principale.
         let fenetres = list.iter().filter(|c| c.category == "Fenêtres").count();
-        assert_eq!(fenetres, 12);
+        assert_eq!(fenetres, 16);
         assert!(list.iter().all(|c| c.category != "Fenêtre"));
+        // J5a : barre de droite, Modifications, récupérer, tirer, pousser, forcer, synchroniser,
+        // publier, valider, valider et pousser, modifier, remiser, restaurer, annuler, continuer,
+        // abandonner, passer.
+        let git = list.iter().filter(|c| c.category == "Git").count();
+        assert_eq!(git, 17);
         // Une action déclarée sans commande n'apparaîtrait jamais dans la palette.
         for registered in gpui::generate_list_of_all_registered_actions() {
             if registered.name.starts_with("nyris::") {

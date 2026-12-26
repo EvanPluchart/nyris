@@ -1,5 +1,5 @@
-//! Vue racine de la fenêtre principale : barre de titre, barre de gauche, zone principale et
-//! barre d'état, avec l'état du démon en direct.
+//! Vue racine de la fenêtre principale : barre de titre, barre de gauche, zone principale, barre de
+//! droite et barre d'état, avec l'état du démon en direct.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,13 +9,14 @@ use gpui::{
     App, Context, Div, Entity, FocusHandle, MouseButton, MouseDownEvent, NavigationDirection, Role,
     SharedString, Stateful, Subscription, Task, Window, div, prelude::*, px, svg,
 };
+use gpui_kit::component::button::Button;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _, h_flex, v_flex};
-use nyris_runtime::Paths;
 use nyris_runtime::client::{ClientError, Connection};
 use nyris_runtime::layout::{self, Axis};
+use nyris_ui::zoom::scaled;
 
 use crate::commands::{
     AddProject, ChooseTabColor, ClearPaneTitle, ClearTabTitle, CloneRepository, CloseOtherTabs,
@@ -26,26 +27,33 @@ use crate::commands::{
     GoToTab7, GoToTab8, GoToTab9, GoToWorkspace1, GoToWorkspace2, GoToWorkspace3, GoToWorkspace4,
     GoToWorkspace5, GoToWorkspace6, GoToWorkspace7, GoToWorkspace8, GoToWorkspace9, HideProject,
     HistoryBack, HistoryForward, ImportFromOrca, ImportTerminalConfig, MovePaneToNewTab,
-    MoveTabLeft, MoveTabRight, MoveTabToSplit, NewTerminal, NewWorkspace, NextTab, NextTabSameKind,
-    NextWorkspace, OpenJumpPalette, OpenPalette, OpenQuickCommands, OpenSettings, PrevTab,
-    PrevTabSameKind, PrevWorkspace, ProjectSettings, RecentTab, RemoveProject, RenamePane,
-    RenameTab, RenameWorkspace, ResetLayout, RetryDaemon, RevealWorkspace, RunSetup, SplitDown,
-    SplitRight, TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
+    MoveSpaceToNewWindow, MoveTabLeft, MoveTabRight, MoveTabToNewWindow, MoveTabToSplit,
+    NewTerminal, NewWindow, NewWorkspace, NextTab, NextTabSameKind, NextWorkspace, OpenJumpPalette,
+    OpenPalette, OpenQuickCommands, OpenSettings, PrevTab, PrevTabSameKind, PrevWorkspace,
+    ProjectSettings, RecentTab, RemoveProject, RenamePane, RenameTab, RenameWorkspace, ResetLayout,
+    RetryDaemon, ReturnTabToMainWindow, RevealWorkspace, RunSetup, SplitDown, SplitRight,
+    TerminalClear, TerminalCopy, TerminalFind, TerminalFindNext, TerminalFindPrevious,
     TerminalPaste, TerminalReset, TerminalSelectAll, TerminalSelectMode, ToggleAllProjects,
     ToggleFloatingTerminal, TogglePinTab, TogglePinWorkspace, ToggleSidebar, ToggleWorkspaceUnread,
     ToggleZoomPane,
+};
+use crate::commands::{
+    GitAbort, GitAmend, GitCommit, GitCommitAndPush, GitContinue, GitFetch, GitForcePush,
+    GitPublish, GitPull, GitPush, GitSkip, GitStash, GitStashPop, GitSync, GitUndo,
+    ShowSourceControl, ToggleRightSidebar,
 };
 use crate::daemon_link::{Link, LinkEvent};
 use crate::daemon_state::DaemonState;
 use crate::floating::Floating;
 use crate::gpui_tokio::Tokio;
-use crate::history::History;
+use crate::history::{History, NO_SPACE};
 use crate::jump::open_jump_palette;
 use crate::keymap::shortcut_text;
 use crate::menus::{AppSettings, show_toast};
 use crate::palette::open_palette;
-use crate::parking::{self, Policy, TabKey};
+use crate::parking::{Policy, TabKey};
 use crate::regions::Region;
+use crate::right_bar::{self, RightBar};
 use crate::sidebar::model::{self, ProjectsModel, ProjectsStatus};
 use crate::sidebar::plan::{Plan, Row};
 use crate::sidebar::state::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, clamp_width};
@@ -54,11 +62,12 @@ use crate::sidebar::{
     add, clone, delete, drag, import, menu, new_workspace, pending, project_settings, setup_invite,
     trust,
 };
-use crate::space_doc::SpaceDoc;
+use crate::space_doc::{Scope, SpaceDoc};
 use crate::tab_area::{Emptied, SpaceGone, TabArea};
 use crate::tab_bar::OpenMenu as OpenTabMenu;
 use crate::tab_switcher::{self, RecentTabBack, TabSwitcher};
 use crate::terminal::view::offline_hint;
+use crate::windows::doc::WinKind;
 
 /// Hauteur de la barre d'état à 100 % (le terminal flottant ne la couvre jamais) ; peinte au zoom
 /// de l'interface (`nyris_ui::zoom::scaled`).
@@ -93,17 +102,55 @@ struct Hints {
     new_terminal: Option<String>,
 }
 
+/// Espace qu'une fenêtre montre à son premier branchement.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum StartSpace {
+    /// Celui que rend le démon (J3).
+    LastActive,
+    /// Aucun : l'état vide « Choisir un espace » (nouvelle fenêtre, espace déjà montré ailleurs).
+    Empty,
+    /// Celui-ci (`""` : hors projet), fenêtre restaurée.
+    Space(String),
+}
+
+/// Ce qu'une fenêtre reçoit à son ouverture.
+pub(crate) struct WindowInit {
+    /// Identifiant de son enregistrement dans `ui.windows`.
+    pub id: String,
+    pub kind: WinKind,
+    pub space: StartSpace,
+}
+
+#[cfg(test)]
+impl WindowInit {
+    /// La première fenêtre d'un test, sur l'espace que rend le démon.
+    pub(crate) fn first() -> Self {
+        WindowInit {
+            id: "w-test".into(),
+            kind: WinKind::Full,
+            space: StartSpace::LastActive,
+        }
+    }
+}
+
 pub struct Shell {
-    paths: Paths,
+    /// Identifiant de la fenêtre dans `ui.windows`.
+    pub(crate) window_id: String,
+    /// Complète, ou fenêtre d'onglets : sans barre de gauche, sa zone ne montre que ses onglets
+    /// (`Scope::Window`), les actions d'espace vont à la fenêtre complète de l'espace (C5).
+    pub(crate) kind: WinKind,
+    /// Espace du premier branchement, pris par lui.
+    start: Option<StartSpace>,
     /// Liaison au démon de l'app : connexion, état, projets, documents des espaces.
-    link: Entity<Link>,
+    pub(crate) link: Entity<Link>,
     /// Racine (contexte `Workspace`), qui porte les actions de la fenêtre.
     pub(crate) focus_handle: FocusHandle,
     /// Une par région, dans l'ordre de `Region::ALL`.
-    regions: [FocusHandle; 4],
+    regions: [FocusHandle; 5],
     pub(crate) sidebar_open: bool,
-    /// Espace affiché (`main` ou celui d'un projet), l'une des `areas`.
-    pub(crate) workspace: Entity<TabArea>,
+    /// Espace affiché (`main` ou celui d'un projet), l'une des `areas` ; `None` : l'état vide
+    /// « Choisir un espace ».
+    pub(crate) workspace: Option<Entity<TabArea>>,
     /// Zone d'onglets de chaque espace visité, par disposition : un espace quitté garde ses vues
     /// selon la règle de stationnement (spec J4 §5.5).
     pub(crate) areas: HashMap<SharedString, Entity<TabArea>>,
@@ -115,25 +162,25 @@ pub struct Shell {
     pub(crate) history: History,
     /// Barre de projets, dans la région « Barre de gauche ».
     pub(crate) sidebar: Entity<SidebarView>,
-    /// Ligne barre | zone principale et sa poignée ; refaite quand la largeur du document change
-    /// (`sidebar_width`) : le panneau ne relit sa taille qu'à sa première image.
+    /// Barre de droite : fenêtre complète seulement ; peinte si le démon annonce `git.v1`.
+    pub(crate) right_bar: Option<Entity<RightBar>>,
+    /// Ligne barre de gauche | zone principale | barre de droite et ses poignées ; refaite quand
+    /// `painted` change (zoom, largeurs, ouverture de la barre de droite) : un panneau ne relit sa
+    /// taille qu'à sa première image.
     resizable: Entity<ResizableState>,
+    painted: (f32, f32, bool, f32),
     sidebar_width: f32,
     was_empty: bool,
     /// Lancement (`new`) : le premier panneau prendra le focus s'il est encore à la racine
     /// (`watch`).
     launch_focus: bool,
-    /// Titre posé sur la fenêtre, pour ne le reposer qu'à un changement.
-    window_title: String,
+    /// Titre posé sur la fenêtre, pour ne le reposer qu'à un changement ; nomme aussi son entrée du
+    /// menu « Fenêtre ».
+    pub(crate) window_title: String,
     /// La fenêtre s'est déjà branchée au démon : une reconnexion garde l'espace courant.
     attached: bool,
     /// Dernière activation envoyée au démon ; la suivante l'attend (ordre gardé).
     activation: Task<()>,
-    /// Règle de stationnement des onglets cachés (`tabs.park_after_s`).
-    pub(crate) park_policy: Policy,
-    /// La minuterie de stationnement de l'app, posée à la prochaine échéance (`park_at`).
-    park_timer: Task<()>,
-    park_at: Option<Instant>,
     /// Surcouche de Ctrl-Tab ouverte (`tab_switcher`).
     pub(crate) switcher: Option<TabSwitcher>,
     /// Sonde périodique de la barre en cours (lecteur d'écran branché, `probe_while_a11y`).
@@ -144,7 +191,11 @@ pub struct Shell {
     /// minuterie suit.
     _areas: HashMap<SharedString, Subscription>,
     /// Observateur « vide » et abonnement `SpaceGone` de l'espace affiché, refaits à chaque changement.
-    _watch: [Subscription; 2],
+    _watch: Option<[Subscription; 2]>,
+    /// Fenêtre d'onglets : sa zone vidée (`Emptied`), la fenêtre se ferme.
+    _emptied: Option<Subscription>,
+    /// Barre de droite changée : la ligne suit.
+    _right: Option<Subscription>,
     /// Flottant vidé ; instantané relu ; espace choisi dans la barre ; focus perdu ; état et
     /// événements de la liaison ; focus entré dans la barre d'onglets.
     _observe: [Subscription; 7],
@@ -157,22 +208,30 @@ const FOCUS_LOST: Duration = Duration::from_millis(300);
 const A11Y_PROBE_EVERY: Duration = Duration::from_secs(2);
 
 impl Shell {
-    pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut shell = Self::build(paths, window, cx);
-        shell.launch(cx);
+    /// `build` puis `launch`. L'ouverture des fenêtres de l'app suit sa fenêtre entre les deux
+    /// (`windows::open_window`).
+    #[cfg(test)]
+    pub fn new(init: WindowInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut shell = Self::build(&init, window, cx);
+        shell.launch(window, cx);
         shell
     }
 
-    /// Lancement : connexion au démon ; le premier panneau prendra le focus s'il est encore libre.
-    fn launch(&mut self, cx: &mut Context<Self>) {
+    /// Lancement : le premier panneau prendra le focus s'il est encore libre. La liaison déjà prête
+    /// (son `Connected` passé) : la fenêtre se branche tout de suite ; sinon à l'événement. Jamais
+    /// de connexion ici : `windows::launch` la fait, une fois.
+    pub(crate) fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.launch_focus = true;
-        self.link.update(cx, |link, cx| link.connect(true, cx));
+        if self.link.read(cx).ready() {
+            self.connected(true, window, cx);
+        }
     }
 
     /// La coquille sans connexion au démon (les tests s'arrêtent là). Focus sur la racine : aucune
-    /// région n'a d'anneau tant que F6 n'en a pas choisi une.
-    fn build(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let link = Link::install(paths.clone(), cx);
+    /// région n'a d'anneau tant que F6 n'en a pas choisi une. La liaison de l'app doit exister
+    /// (`main.rs` l'installe avant toute fenêtre).
+    pub(crate) fn build(init: &WindowInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let link = Link::global(cx).expect("liaison installée avant la fenêtre");
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         // Les indications de raccourcis se lisent dans l'arbre de la dernière image, vide à la
@@ -180,18 +239,32 @@ impl Shell {
         let this = cx.entity_id();
         window.on_next_frame(move |_, cx| cx.notify(this));
         // Son premier panneau ne prend pas le focus lui-même : `watch` le lui donne s'il est libre.
+        // Liaison prête : le branchement, tout de suite, monte et lit l'espace de départ, rien
+        // n'est monté d'avance. Sinon (lancement), `main` en attendant la connexion, comme en J3.
+        // Le flottant est partagé : branché par la première fenêtre, jamais relu par les suivantes
+        // (C4).
+        let ready = link.read(cx).ready();
+        // Fenêtre d'onglets : jamais `main` en attendant, sa zone est montée plus bas.
+        let empty = init.space == StartSpace::Empty || init.kind == WinKind::Tabs;
         let (main, floating, projects) = link.update(cx, |link, cx| {
+            let floating = if link.docs().any(|(name, _)| name == layout::FLOATING) {
+                link.doc_entry(layout::FLOATING, "", false, cx)
+            } else {
+                link.doc(layout::FLOATING, "", false, cx)
+            };
             (
-                link.doc(layout::MAIN, "", false, cx),
-                link.doc(layout::FLOATING, "", false, cx),
+                (!ready && !empty).then(|| link.doc(layout::MAIN, "", false, cx)),
+                floating,
                 link.projects.clone(),
             )
         });
         // Avec la fenêtre : un toast d'avertissement des statuts a où paraître.
         crate::sidebar::statuses::load(&projects, cx);
-        let regions: [FocusHandle; 4] = std::array::from_fn(|_| cx.focus_handle());
-        let main_name = main.read(cx).name.clone();
-        let workspace = Self::area(main, &regions, window, cx);
+        let regions: [FocusHandle; 5] = std::array::from_fn(|_| cx.focus_handle());
+        let workspace = main.map(|main| {
+            let name = main.read(cx).name.clone();
+            (name, Self::area(main, &regions, Scope::Full, window, cx))
+        });
         let floating = cx.new(|cx| Floating::new(floating, window, cx));
         // État du démon : la barre d'état le montre.
         let state = cx.observe(&link, |_, _, cx| cx.notify());
@@ -209,10 +282,9 @@ impl Shell {
             let width = projects.read(cx).state().width;
             if width != shell.sidebar_width {
                 shell.sidebar_width = width;
-                shell.resizable = cx.new(|_| ResizableState::default());
                 cx.notify();
             }
-            let current = shell.current_space(cx);
+            let current = shell.shown_space(cx).unwrap_or_default();
             let projects = projects.read(cx);
             let Some(snapshot) = projects
                 .snapshot()
@@ -229,7 +301,10 @@ impl Shell {
                 .cloned()
                 .collect();
             if gone {
-                shell.activate_workspace("", false, window, cx);
+                shell.fall_back(window, cx);
+                if shell.kind == WinKind::Tabs {
+                    return;
+                }
             }
             if !dropped.is_empty() {
                 for name in &dropped {
@@ -239,7 +314,14 @@ impl Shell {
                 shell.schedule_parking(cx);
             }
         });
-        let sidebar = cx.new(|cx| SidebarView::new(projects.clone(), window, cx));
+        let shown = workspace.as_ref().map(|_| String::new());
+        let window_id = init.id.clone();
+        let sidebar = cx.new(|cx| {
+            let mut view = SidebarView::new(projects.clone(), window, cx);
+            view.window_id = window_id;
+            view.active = shown;
+            view
+        });
         let activate = cx.subscribe_in(
             &sidebar,
             window,
@@ -258,51 +340,200 @@ impl Shell {
         // Focus entré dans la barre d'onglets : ses onglets sondés, leur libellé lu dit s'ils ont une
         // commande en cours (clavier et lecteur d'écran ont ce que la souris a au survol).
         let bar = cx.on_focus_in(&regions[Region::Tabs as usize], window, |shell, _, cx| {
-            shell.workspace.update(cx, |ws, cx| ws.probe_bar(cx));
+            if let Some(ws) = &shell.workspace {
+                ws.update(cx, |ws, cx| ws.probe_bar(cx));
+            }
         });
-        let watch = Self::watch(&workspace, window, cx);
-        let observe_main = cx.observe(&workspace, |shell, _, cx| shell.schedule_parking(cx));
-        Self {
-            paths,
+        let watch = workspace
+            .as_ref()
+            .map(|(_, ws)| Self::watch(ws, window, cx));
+        let observe = workspace.as_ref().map(|(name, ws)| {
+            let observe = cx.observe(ws, |shell, _, cx| shell.schedule_parking(cx));
+            (name.clone(), observe)
+        });
+        // État relu de l'enregistrement de la fenêtre, s'il existe déjà (fenêtre restaurée).
+        let right_bar = (init.kind == WinKind::Full).then(|| {
+            let state = link.read(cx).record(&init.id).and_then(|r| r.right.clone());
+            let focus = regions[Region::RightBar as usize].clone();
+            let me = cx.weak_entity();
+            let changes = cx.new(|cx| crate::source_control::ScPanel::new(me, &focus, window, cx));
+            cx.new(|_| RightBar::new(init.id.clone(), focus, state.as_ref(), changes))
+        });
+        let right = right_bar
+            .as_ref()
+            .map(|bar| cx.observe(bar, |_, _, cx| cx.notify()));
+        let mut shell = Self {
+            window_id: init.id.clone(),
+            kind: init.kind,
+            start: Some(init.space.clone()),
             link,
             focus_handle,
             regions,
-            sidebar_open: true,
-            areas: HashMap::from([(main_name.clone(), workspace.clone())]),
-            workspace,
+            sidebar_open: init.kind == WinKind::Full,
+            areas: workspace.iter().cloned().collect(),
+            workspace: workspace.map(|(_, ws)| ws),
             floating,
             projects,
             history: History::default(),
             sidebar,
+            right_bar,
             resizable: cx.new(|_| ResizableState::default()),
+            painted: (0., 0., false, 0.),
             sidebar_width: DEFAULT_WIDTH,
             was_empty: true,
             launch_focus: false,
             window_title: String::new(),
             attached: false,
             activation: Task::ready(()),
-            park_policy: Self::policy(cx),
-            park_timer: Task::ready(()),
-            park_at: None,
             a11y_probing: false,
             switcher: None,
             status_menu: None,
-            _areas: HashMap::from([(main_name, observe_main)]),
+            _areas: observe.into_iter().collect(),
             _watch: watch,
+            _emptied: None,
+            _right: right,
             _observe: [emptied, gone, activate, lost, state, events, bar],
+        };
+        if let (WinKind::Tabs, StartSpace::Space(space)) = (init.kind, &init.space) {
+            shell.mount_tabs(space, window, cx);
         }
+        shell
     }
 
-    /// Zone d'onglets de `doc`, sa barre dans la région « Onglets ».
+    /// Fenêtre d'onglets : la zone de ses onglets dans le document de `space` (celui de la liaison).
+    /// Relu seulement si aucune fenêtre complète ne montre l'espace et qu'il n'a jamais été chargé :
+    /// sinon une relecture chevaucherait l'écriture de la clé ou un chargement en cours.
+    fn mount_tabs(&mut self, space: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let name = Self::layout_of(space);
+        let dir = self
+            .projects
+            .read(cx)
+            .snapshot()
+            .and_then(|s| s.workspaces.iter().find(|w| w.id == space))
+            .map(|w| w.path.clone())
+            .unwrap_or_default();
+        let shown = self.link.read(cx).window_showing(space).is_some();
+        let doc = self.link.update(cx, |link, cx| {
+            let doc = link.doc_entry(&name, &dir, false, cx);
+            if !shown && doc.read(cx).loaded.count == 0 {
+                // Lu sans lancer l'espace : un terminal neuf (« jamais d'écran vide ») irait dans la
+                // complète, qu'aucune fenêtre ne montre ; la première complète qui le montre le fera.
+                let doc = link.doc(&name, &dir, false, cx);
+                doc.update(cx, |d, _| d.hold_launch());
+                doc
+            } else {
+                doc
+            }
+        });
+        // Ouverte hors de `load_windows` et d'`open_tab_window` (enregistrement posé à la main) :
+        // vivante pour son document dès maintenant. Sans écriture.
+        let id = self.window_id.clone();
+        if !doc.read(cx).windows.contains_key(&id) {
+            doc.update(cx, |d, cx| d.attach_window(id, None, cx));
+        }
+        let scope = Scope::Window(self.window_id.clone());
+        let area = Self::area(doc, &self.regions, scope, window, cx);
+        let name = SharedString::from(name);
+        let observe = cx.observe(&area, |shell, _, cx| shell.schedule_parking(cx));
+        self._areas.insert(name.clone(), observe);
+        self.areas.insert(name, area.clone());
+        self._watch = Some(Self::watch(&area, window, cx));
+        self._emptied = Some(
+            cx.subscribe_in(&area, window, |_, _, _: &Emptied, window, _| {
+                window.remove_window()
+            }),
+        );
+        // Document déjà chargé (montré par la complète, restauré) : ses vues tout de suite.
+        area.update(cx, |a, cx| a.sync(window, cx));
+        self.workspace = Some(area);
+        self.sidebar
+            .update(cx, |v, _| v.active = Some(space.to_owned()));
+    }
+
+    /// Fenêtre d'onglets : `action` (une action d'espace) envoyée à la fenêtre complète de son
+    /// espace, ouverte au besoin et mise au premier plan (C5) ; vrai. Ailleurs : faux, rien.
+    ///
+    /// Règle des actions transmises : leur gestionnaire lit sa cible (ligne choisie de la barre)
+    /// de façon synchrone. La ligne de la complète n'est prêtée à l'espace de la fenêtre d'onglets
+    /// que le temps de l'appel : lue après un `cx.defer` ou un `cx.spawn`, elle serait déjà rendue à
+    /// l'utilisateur, et l'action viserait son espace (une suppression viserait le mauvais).
+    pub(crate) fn forward_to_full(
+        &mut self,
+        action: Box<dyn gpui::Action>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.kind != WinKind::Tabs {
+            return false;
+        }
+        let space = self.current_space(cx);
+        let full = crate::windows::full_window_of(&space, cx);
+        cx.spawn(async move |_, cx| {
+            let Some(handle) = full.await else {
+                return;
+            };
+            cx.update(|cx| {
+                crate::windows::activate(handle, cx);
+                let shell = Link::global(cx).and_then(|l| {
+                    let l = l.read(cx);
+                    l.shells().into_iter().find(|(_, h, _)| *h == handle)
+                });
+                handle
+                    .update(cx, |_, window, cx| {
+                        // Sans focus (fenêtre neuve), l'action partirait de la racine de gpui,
+                        // au-dessus des écouteurs de la coquille.
+                        if window.focused(cx).is_none()
+                            && let Some((.., shell)) = &shell
+                        {
+                            window.focus(&shell.read(cx).focus_handle.clone(), cx);
+                        }
+                        // Barre focalisée : les actions de carte viseraient sa ligne sélectionnée.
+                        // Le temps de l'action, elle passe sur l'espace de la fenêtre d'onglets (N4),
+                        // puis revient : la ligne de l'utilisateur ne bouge pas derrière lui (M2).
+                        let sidebar = shell.as_ref().map(|(.., s)| s.read(cx).sidebar.clone());
+                        let focused = window.focused(cx);
+                        if let (Some(sidebar), Some(focused)) = (sidebar, focused)
+                            && sidebar.read(cx).focus_handle().contains_focused(window, cx)
+                        {
+                            let key = if space.is_empty() {
+                                crate::sidebar::plan::OUT_OF_PROJECT.to_owned()
+                            } else {
+                                format!("ws:{space}")
+                            };
+                            let before = sidebar.update(cx, |v, _| v.selected.replace(key));
+                            // Synchrone : `Window::dispatch_action` différerait l'action après le
+                            // retour de la ligne.
+                            focused.dispatch_action(action.as_ref(), window, cx);
+                            sidebar.update(cx, |v, cx| {
+                                // Champ de renommage ouvert sur cet espace (l'action l'a ouvert) : la
+                                // ligne le suit. Ouvert ailleurs, ou aucun : la ligne revient.
+                                if v.editing_id() != Some(space.as_str()) {
+                                    v.selected = before;
+                                }
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        window.dispatch_action(action, cx)
+                    })
+                    .ok();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// Zone d'onglets de la portée `scope` de `doc`, sa barre dans la région « Onglets ».
     fn area(
         doc: Entity<SpaceDoc>,
-        regions: &[FocusHandle; 4],
+        regions: &[FocusHandle; 5],
+        scope: Scope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TabArea> {
         let region = regions[Region::Tabs as usize].clone();
         cx.new(|cx| {
-            let mut area = TabArea::for_doc(doc, window, cx);
+            let mut area = TabArea::for_doc(doc, scope, window, cx);
             area.region = Some(region);
             area
         })
@@ -321,7 +552,7 @@ impl Shell {
             let empty = ws.read(cx).is_empty(cx);
             let elsewhere = window.has_active_dialog(cx)
                 || shell.floating.read(cx).contains_focus(window, cx)
-                || [Region::Sidebar, Region::StatusBar]
+                || [Region::Sidebar, Region::RightBar, Region::StatusBar]
                     .into_iter()
                     .any(|r| shell.region(r).contains_focused(window, cx));
             if empty && !shell.was_empty && !elsewhere {
@@ -344,7 +575,7 @@ impl Shell {
             cx.notify();
         });
         let gone = cx.subscribe_in(ws, window, |shell, _, _: &SpaceGone, window, cx| {
-            shell.activate_workspace("", false, window, cx)
+            shell.fall_back(window, cx)
         });
         [observe, gone]
     }
@@ -359,11 +590,96 @@ impl Shell {
         &self.link.read(cx).daemon
     }
 
-    /// Espace affiché : `""` pour `main`, sinon l'identifiant de l'espace du projet.
+    /// Espace affiché : `""` pour `main`, sinon l'identifiant de l'espace du projet ; `None` :
+    /// l'état vide.
+    pub(crate) fn shown_space(&self, cx: &App) -> Option<String> {
+        let ws = self.workspace.as_ref()?;
+        Some(
+            layout::layout_workspace_id(ws.read(cx).layout())
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    }
+
+    /// Titre de la fenêtre (`windows::title`) : nom de l'espace affiché et titre de l'onglet que
+    /// montre la portée (`TabArea::shown_id`) ; `● ` si un onglet de la portée est non lu ou,
+    /// fenêtre complète, un espace qu'aucune fenêtre complète ne montre (disparu ou de projet
+    /// masqué exclus : rien ne l'effacerait).
+    fn title(&self, cx: &App) -> String {
+        use crate::windows::title::window_title;
+        let area = self.workspace.as_ref().map(|ws| ws.read(cx));
+        let tab = area
+            .and_then(|a| a.shown_id(cx).map(|tab| a.tab_title(&tab, cx)))
+            .filter(|t| !t.is_empty());
+        let snap = self.projects.read(cx).snapshot();
+        let space = self.shown_space(cx);
+        let name = space.as_deref().and_then(|id| match id {
+            "" => Some("Hors projet".to_owned()),
+            id => snap?
+                .workspaces
+                .iter()
+                .find(|w| w.id == id)
+                .map(crate::sidebar::plan::label),
+        });
+        let tab_unread =
+            area.is_some_and(|a| a.doc.read(cx).tabs_in(&a.scope).iter().any(|t| t.unread));
+        let space_unread = self.kind == WinKind::Full
+            && snap.is_some_and(|snap| {
+                // Fenêtres complètes seules : une fenêtre d'onglets ne montre pas son espace.
+                let shown = self.link.read(cx).spaces_elsewhere(&self.window_id);
+                snap.workspaces.iter().any(|w| {
+                    w.unread
+                        && !shown.contains(&w.id)
+                        && space.as_deref() != Some(w.id.as_str())
+                        && crate::jump::model::live(snap, &w.id)
+                })
+            });
+        window_title(
+            self.kind,
+            name.as_deref(),
+            tab.as_deref(),
+            tab_unread || space_unread,
+        )
+    }
+
+    /// `shown_space`, l'état vide lu comme « Hors projet » (projet ou dossier par défaut).
     pub(crate) fn current_space(&self, cx: &App) -> String {
-        layout::layout_workspace_id(self.workspace.read(cx).layout())
-            .unwrap_or_default()
-            .to_owned()
+        self.shown_space(cx).unwrap_or_default()
+    }
+
+    /// Disposition de l'espace `id` (`""` : `main`).
+    pub(crate) fn layout_of(id: &str) -> String {
+        if id.is_empty() {
+            layout::MAIN.to_owned()
+        } else {
+            layout::workspace_layout(id)
+        }
+    }
+
+    /// L'autre fenêtre complète qui montre `id`, s'il y en a une.
+    fn shown_elsewhere(&self, id: &str, cx: &App) -> Option<gpui::AnyWindowHandle> {
+        self.link
+            .read(cx)
+            .window_showing(id)
+            .filter(|(w, _)| *w != self.window_id)
+            .map(|(_, handle)| handle)
+    }
+
+    /// Repli de l'espace affiché disparu : « Hors projet », ou l'état vide s'il est montré ailleurs
+    /// (jamais le focus volé par l'autre fenêtre).
+    fn fall_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Fenêtre d'onglets : son espace parti, elle se ferme.
+        if self.kind == WinKind::Tabs {
+            window.remove_window();
+            return;
+        }
+        if self.shown_elsewhere("", cx).is_some() {
+            if let Some(shown) = self.shown_space(cx) {
+                self.release_space(&shown, window, cx);
+            }
+        } else {
+            self.activate_workspace("", false, window, cx);
+        }
     }
 
     /// Affiche l'espace `id` (`""` : `main`) ; inconnu de l'instantané : rien. Déjà affiché : le
@@ -371,7 +687,8 @@ impl Shell {
     /// la liaison) est relu, le démon retient l'espace comme dernier actif et l'historique de la
     /// fenêtre le note. `focus` : le panneau actif le prend, ou le flottant s'il est montré. Le repli
     /// sur `main` d'un espace disparu passe aussi par ici : comme un navigateur qui ouvre une page,
-    /// il vide les espaces suivants de l'historique.
+    /// il vide les espaces suivants de l'historique. Montré par une autre fenêtre complète : elle
+    /// passe au premier plan, rien d'autre (un espace par fenêtre).
     pub fn activate_workspace(
         &mut self,
         id: &str,
@@ -379,46 +696,167 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let from = self.current_space(cx);
-        if self.show_space(&from, id, focus, window, cx) {
-            self.history.visit(&from, id);
+        // Fenêtre d'onglets : jamais d'autre espace chez elle (décision 28). La complète qui montre
+        // `id`, sinon une neuve sur lui, passe devant. Couvre ⌘J, la création d'espace, l'ajout de
+        // projet et tout autre appelant.
+        if self.kind == WinKind::Tabs {
+            let full = crate::windows::full_window_of(id, cx);
+            cx.spawn(async move |_, cx| {
+                if let Some(handle) = full.await {
+                    cx.update(|cx| crate::windows::activate(handle, cx));
+                }
+            })
+            .detach();
+            return;
+        }
+        if let Some(other) = self.shown_elsewhere(id, cx) {
+            crate::windows::activate(other, cx);
+            return;
+        }
+        let from = self.shown_space(cx);
+        if self.show_space(from.as_deref(), id, focus, window, cx) {
+            self.history.visit(from.as_deref().unwrap_or(NO_SPACE), id);
         }
     }
 
-    /// Précédent (`back`) ou suivant de l'historique : le premier espace encore là (`space_alive`),
-    /// sans nouvelle visite. Rien : rien.
+    /// Précédent (`back`) ou suivant de l'historique : le premier espace encore là (`space_alive`)
+    /// et pas montré par une autre fenêtre (sauté, gardé), sans nouvelle visite. Rien : rien.
     pub(crate) fn history_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.current_space(cx);
+        let current = self.shown_space(cx);
+        if let Some(id) = self.history_target(back, current.as_deref(), cx) {
+            self.show_space(current.as_deref(), &id, true, window, cx);
+        }
+    }
+
+    /// Le pas d'historique depuis `current` (`None` : l'état vide), sans rien monter.
+    fn history_target(&mut self, back: bool, current: Option<&str>, cx: &App) -> Option<String> {
+        let from = current.unwrap_or(NO_SPACE);
         let projects = self.projects.read(cx);
         let alive = |id: &str| space_alive(projects, id);
-        let to = if back {
-            self.history.back(&current, alive)
+        let link = self.link.read(cx);
+        let me = self.window_id.as_str();
+        let skip = |id: &str| link.window_showing(id).is_some_and(|(w, _)| w != me);
+        if back {
+            self.history.back(from, alive, skip)
         } else {
-            self.history.forward(&current, alive)
-        };
-        if let Some(id) = to {
-            self.show_space(&current, &id, true, window, cx);
+            self.history.forward(from, alive, skip)
         }
+    }
+
+    /// « Déplacer l'espace vers une nouvelle fenêtre » : la ligne d'espace sélectionnée si le focus
+    /// est dans la barre, sinon l'espace affiché (« Hors projet » compris) ; un projet, ou l'état
+    /// vide : rien.
+    fn move_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::sidebar::menu::{Target, target};
+        let sidebar = self.sidebar.read(cx);
+        let in_bar = sidebar.focus_handle().contains_focused(window, cx);
+        let out_row = sidebar.selected.as_deref() == Some(crate::sidebar::plan::OUT_OF_PROJECT);
+        // « Hors projet » n'est pas dans l'instantané : `target` ne le rend jamais. Un espace
+        // disparu : rien, comme son menu (`menu::window_items`).
+        let space = match target(self, window, cx) {
+            Some(Target::Space(ws)) => ws.gone_at.is_none().then_some(ws.id),
+            Some(Target::Project(_)) => None,
+            None if in_bar => out_row.then(String::new),
+            None => self.shown_space(cx),
+        };
+        if let Some(space) = space {
+            self.move_space_to_new_window(&space, window, cx);
+        }
+    }
+
+    /// Fenêtre d'onglets : « Déplacer l'espace vers une nouvelle fenêtre » vise son espace, jamais
+    /// la ligne sélectionnée dans la barre d'une complète. Montré par une complète : elle le
+    /// déplace ; sinon une seule complète neuve sur lui, à côté de cette fenêtre.
+    fn move_own_space(&mut self, cx: &mut Context<Self>) {
+        // Sans zone (jamais attendu), `current_space` rendrait `""`, « Hors projet » : rien.
+        let Some(space) = self.shown_space(cx) else {
+            return;
+        };
+        let full = self
+            .link
+            .read(cx)
+            .window_showing(&space)
+            .and_then(|(id, handle)| {
+                let shells = self.link.read(cx).shells();
+                shells
+                    .into_iter()
+                    .find(|(w, ..)| *w == id)
+                    .map(|(.., s)| (handle, s))
+            });
+        match full {
+            // Différé : la complète, en lâchant l'espace, peut toucher cette coquille.
+            Some((handle, shell)) => cx.defer(move |cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        shell.update(cx, |s, cx| s.move_space_to_new_window(&space, window, cx))
+                    })
+                    .ok();
+            }),
+            None if !crate::windows::refuse_new_window(cx) => {
+                crate::windows::open_beside(&space, &self.window_id, cx)
+            }
+            None => {}
+        }
+    }
+
+    /// L'espace `space` dans une nouvelle fenêtre complète (spec J4 §5.8, voie A). Montré ici : la
+    /// fenêtre lâche ses vues (directement : elle est en cours de mise à jour, `claim_space` la
+    /// saute), revient à l'espace précédent de son historique (`space` passe sur « suivant », sauté
+    /// tant qu'une autre fenêtre le montre), sinon à l'état vide ; la nouvelle s'ouvre à ses bornes
+    /// décalées de (28, 28). Montré par une autre fenêtre : elle passe devant. Aucun terminal tué ni
+    /// relancé : les vues se rattachent. Démon trop ancien : refusé.
+    pub(crate) fn move_space_to_new_window(
+        &mut self,
+        space: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Fenêtre d'onglets et son propre espace : elle ne lâche jamais sa zone (écran vide), c'est
+        // la complète de l'espace qui part, ou une neuve qui s'ouvre.
+        if self.kind == WinKind::Tabs && self.shown_space(cx).as_deref() == Some(space) {
+            self.move_own_space(cx);
+            return;
+        }
+        if let Some(other) = self.shown_elsewhere(space, cx) {
+            crate::windows::activate(other, cx);
+            return;
+        }
+        if crate::windows::refuse_new_window(cx) {
+            return;
+        }
+        let back = if self.shown_space(cx).as_deref() == Some(space) {
+            self.history_target(true, Some(space), cx)
+        } else {
+            None
+        };
+        // Gardé chaud ici sans être affiché : lâché aussi (un espace par fenêtre).
+        self.release_space(space, window, cx);
+        if let Some(back) = back {
+            self.show_space(None, &back, true, window, cx);
+        }
+        crate::windows::open_beside(space, &self.window_id, cx);
     }
 
     /// Espaces récents de la fenêtre (⌘J), par activation, sans l'affiché ni un espace oublié ou
     /// disparu.
     pub(crate) fn recent_spaces(&self, cx: &App) -> Vec<String> {
-        let mut recent = self.history.recent(&self.current_space(cx));
+        let current = self.shown_space(cx);
+        let mut recent = self.history.recent(current.as_deref().unwrap_or(NO_SPACE));
         recent.retain(|id| space_alive(self.projects.read(cx), id));
         recent
     }
 
-    /// `activate_workspace` sans l'historique ; vrai si l'espace affiché a changé.
+    /// `activate_workspace` sans l'historique ; vrai si l'espace affiché a changé. `current` :
+    /// `None` dans l'état vide (« Hors projet » s'y ouvre).
     fn show_space(
         &mut self,
-        current: &str,
+        current: Option<&str>,
         id: &str,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if id == current {
+        if current == Some(id) {
             if focus {
                 self.focus_main(window, cx);
             }
@@ -440,7 +878,75 @@ impl Shell {
             self.tell_daemon(conn, id, cx);
         }
         self.projects.update(cx, |m, cx| m.set_active(id, cx));
+        self.record_space(Some(id), cx);
         true
+    }
+
+    /// `ui.windows` note l'espace de la fenêtre (`None` : l'état vide) ; la barre de gauche le
+    /// surligne.
+    fn record_space(&self, id: Option<&str>, cx: &mut Context<Self>) {
+        let window = self.window_id.clone();
+        let space = id.map(str::to_owned);
+        self.sidebar
+            .update(cx, |v, cx| v.set_active(space.clone(), cx));
+        self.link.update(cx, |link, cx| {
+            link.update_record(&window, cx, |r| r.space = space)
+        });
+    }
+
+    /// Une autre fenêtre prend `space` : sa zone, affichée ou gardée chaude, lâche ses vues tout
+    /// de suite et part (ses flux se détachent ensuite, dans leurs tâches ; l'ordre avec le
+    /// rattachement de l'autre est sans effet : flux distincts) ; affichée, la fenêtre passe à
+    /// l'état vide. Le focus qui y était revient à la racine.
+    pub(crate) fn release_space(
+        &mut self,
+        space: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = SharedString::from(Self::layout_of(space));
+        let shown = self.shown_space(cx).as_deref() == Some(space);
+        let focused = shown && self.region(Region::Main).contains_focused(window, cx);
+        if let Some(area) = self.areas.remove(&name) {
+            area.update(cx, |area, cx| area.drop_views(cx));
+        }
+        self._areas.remove(&name);
+        if shown {
+            tab_switcher::close(self, false, window, cx);
+            self.workspace = None;
+            self._watch = None;
+            self.record_space(None, cx);
+            if focused {
+                window.focus(self.region(Region::Main), cx);
+            }
+        }
+        self.schedule_parking(cx);
+        cx.notify();
+    }
+
+    /// Document `ui.windows` arrivé après l'ouverture : la fenêtre par défaut devient l'enregistrement
+    /// `id` et monte son espace (`None` : aucun, rien à monter).
+    pub(crate) fn adopt(
+        &mut self,
+        id: String,
+        space: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.window_id = id.clone();
+        self.sidebar.update(cx, |v, _| v.window_id = id.clone());
+        if let Some(bar) = &self.right_bar {
+            let state = self.link.read(cx).record(&id).and_then(|r| r.right.clone());
+            bar.update(cx, |b, cx| {
+                b.window_id = id;
+                b.restore(state.as_ref());
+                cx.notify();
+            });
+        }
+        match space {
+            Some(space) => self.activate_workspace(&space, false, window, cx),
+            None => self.record_space(self.shown_space(cx).as_deref(), cx),
+        }
     }
 
     /// Monte l'espace `id` à la place de l'affiché, dont les onglets deviennent cachés (leurs vues
@@ -448,7 +954,7 @@ impl Shell {
     /// liaison, est relu s'il est connecté. Faux si l'instantané ne le connaît pas. Son chargement
     /// prend le focus si `focus`, ou si le focus était dans l'espace quitté (il ne reste pas dans
     /// une vue cachée).
-    fn mount(
+    pub(crate) fn mount(
         &mut self,
         id: &str,
         focus: bool,
@@ -469,10 +975,15 @@ impl Shell {
             };
             (layout::workspace_layout(id), path)
         };
+        // Un espace par fenêtre : les autres lâchent leurs vues (gardé chaud compris) avant le
+        // montage ici.
+        crate::windows::claim_space(id, &self.window_id, cx);
         let focus = focus || self.region(Region::Main).contains_focused(window, cx);
         // L'espace quitté garde ses vues selon la règle de stationnement (spec J4 §5.5), son
         // document suivi par la liaison ; le focus ne reste pas dans une vue cachée.
-        self.workspace.update(cx, |ws, cx| ws.leave(window, cx));
+        if let Some(ws) = &self.workspace {
+            ws.update(cx, |ws, cx| ws.leave(window, cx));
+        }
         if focus {
             window.focus(self.region(Region::Main), cx);
         }
@@ -480,27 +991,28 @@ impl Shell {
             .link
             .update(cx, |link, cx| link.doc(&name, &dir, focus, cx));
         let name = SharedString::from(name);
-        self.workspace = match self.areas.get(&name) {
+        let area = match self.areas.get(&name) {
             Some(area) => {
                 // Réaffiché comme au lancement : plus de terminal, un shell neuf (J2 §2).
                 doc.update(cx, |doc, _| doc.reshow());
                 area.clone()
             }
             None => {
-                let area = Self::area(doc, &self.regions, window, cx);
+                let area = Self::area(doc, &self.regions, Scope::Full, window, cx);
                 let observe = cx.observe(&area, |shell, _, cx| shell.schedule_parking(cx));
                 self._areas.insert(name.clone(), observe);
                 self.areas.insert(name, area.clone());
                 area
             }
         };
-        self.workspace.update(cx, |ws, cx| {
+        area.update(cx, |ws, cx| {
             ws.come_back(window, cx);
             if focus {
                 ws.focus_active(window, cx);
             }
         });
-        self._watch = Self::watch(&self.workspace, window, cx);
+        self._watch = Some(Self::watch(&area, window, cx));
+        self.workspace = Some(area);
         // L'entité neuve est vide jusqu'à son chargement : ce n'est pas « dernier panneau fermé ».
         self.was_empty = true;
         cx.notify();
@@ -513,6 +1025,13 @@ impl Shell {
         if !conn.supports(nyris_protocol::CAP_PROJECT) {
             return;
         }
+        // Une fenêtre ouverte ensuite sur « le dernier espace actif » prend celui-ci, pas celui de
+        // la connexion.
+        self.link.update(cx, |link, _| {
+            if link.offered.is_ok() {
+                link.offered = Ok(Some(id.to_owned()));
+            }
+        });
         let previous = std::mem::replace(&mut self.activation, Task::ready(()));
         let id = id.to_owned();
         self.activation = cx.spawn(async move |_, cx| {
@@ -540,7 +1059,7 @@ impl Shell {
     }
 
     /// Règle de stationnement des réglages de l'app.
-    fn policy(cx: &App) -> Policy {
+    pub(crate) fn policy(cx: &App) -> Policy {
         cx.try_global::<AppSettings>()
             .map(|s| Policy::from_settings(&s.settings))
             .unwrap_or_default()
@@ -559,23 +1078,14 @@ impl Shell {
             .collect()
     }
 
-    /// Une seule minuterie, posée à la prochaine échéance ; aucune s'il n'y a rien à stationner.
+    /// Onglets cachés de la fenêtre changés : la minuterie de l'app (`Link`) suit.
     fn schedule_parking(&mut self, cx: &mut Context<Self>) {
-        let at = parking::next_deadline(&self.hidden_tabs(cx), &self.park_policy);
-        if at == self.park_at {
-            return;
-        }
-        self.park_at = at;
-        self.park_timer = match at {
-            None => Task::ready(()),
-            Some(at) => cx.spawn(async move |shell, cx| {
-                let executor = cx.background_executor().clone();
-                executor
-                    .timer(at.saturating_duration_since(executor.now()))
-                    .await;
-                shell.update(cx, |shell, cx| shell.park_due(cx)).ok();
-            }),
-        };
+        let hidden = self.hidden_tabs(cx);
+        let window = self.window_id.clone();
+        let shell = cx.weak_entity();
+        self.link.update(cx, |link, cx| {
+            link.hidden_changed(&window, shell, hidden, cx)
+        });
     }
 
     /// Lecteur d'écran branché (gpui redessine à son arrivée) : les onglets de la barre montrée sont
@@ -593,7 +1103,9 @@ impl Shell {
                         shell.a11y_probing = false;
                         return false;
                     }
-                    shell.workspace.update(cx, |ws, cx| ws.probe_bar(cx));
+                    if let Some(ws) = &shell.workspace {
+                        ws.update(cx, |ws, cx| ws.probe_bar(cx));
+                    }
                     true
                 });
                 if !matches!(probed, Ok(true)) {
@@ -605,11 +1117,9 @@ impl Shell {
         .detach();
     }
 
-    /// Échéance atteinte : les onglets dus lâchent leurs vues, puis la minuterie suivante.
-    fn park_due(&mut self, cx: &mut Context<Self>) {
-        self.park_at = None;
-        let now = cx.background_executor().now();
-        let due = parking::to_park(&self.hidden_tabs(cx), now, &self.park_policy);
+    /// Échéance de l'app atteinte (`windows::park_due`) : les onglets dus de cette fenêtre lâchent
+    /// leurs vues.
+    pub(crate) fn park_tabs(&mut self, due: &[TabKey], cx: &mut Context<Self>) {
         for (name, area) in &self.areas {
             let tabs: Vec<String> = due
                 .iter()
@@ -620,16 +1130,15 @@ impl Shell {
                 area.update(cx, |area, cx| area.park_tabs(&tabs, cx));
             }
         }
-        self.schedule_parking(cx);
     }
 
     /// ⌘⌥A : le terminal flottant paraît (relu, rattaché, focalisé) ou se cache.
-    fn toggle_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.floating.read(cx).visible {
             self.hide_floating(window, cx);
             return;
         }
-        let Some(conn) = self.workspace.read(cx).connection(cx) else {
+        let Some(conn) = self.floating_ws(cx).read(cx).connection(cx) else {
             offline_hint(cx);
             return;
         };
@@ -643,7 +1152,12 @@ impl Shell {
             );
             return;
         }
+        // Montré par une autre fenêtre : elle le lâche d'abord (un seul affichage, une vue par
+        // terminal).
+        crate::windows::claim_floating(&self.window_id, cx);
         self.floating.update(cx, |f, cx| f.show(window, cx));
+        let id = self.window_id.clone();
+        self.link.update(cx, |link, _| link.floating_in = Some(id));
         cx.notify();
     }
 
@@ -657,15 +1171,37 @@ impl Shell {
             || Region::ALL
                 .into_iter()
                 .any(|r| self.region(r).contains_focused(window, cx));
-        if !elsewhere
-            && !self
-                .workspace
-                .update(cx, |ws, cx| ws.focus_active(window, cx))
-        {
+        if !elsewhere && !self.focus_area(window, cx) {
             window.focus(&self.focus_handle, cx);
         }
         self.floating.update(cx, |f, cx| f.hide(cx));
+        let id = self.window_id.clone();
+        self.link.update(cx, |link, _| {
+            if link.floating_in.as_ref() == Some(&id) {
+                link.floating_in = None;
+            }
+        });
         cx.notify();
+    }
+
+    /// Une autre fenêtre montre le flottant (`windows::claim_floating`) : caché ici, vues lâchées,
+    /// le document laissé montré ; le focus qui y était revient à la zone principale.
+    pub(crate) fn release_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.floating.read(cx).visible {
+            return;
+        }
+        if self.floating.read(cx).contains_focus(window, cx) && !self.focus_area(window, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.floating.update(cx, |f, cx| f.release(cx));
+        cx.notify();
+    }
+
+    /// Focus au panneau actif de l'espace affiché ; faux sans espace ni panneau.
+    fn focus_area(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.workspace
+            .clone()
+            .is_some_and(|ws| ws.update(cx, |ws, cx| ws.focus_active(window, cx)))
     }
 
     /// Réglages changés (police, import) : les panneaux des deux espaces les reprennent, la barre
@@ -674,9 +1210,12 @@ impl Shell {
         for ws in self.all_areas(cx) {
             ws.update(cx, |ws, cx| ws.reload_settings(window, cx));
         }
-        self.park_policy = Self::policy(cx);
-        self.park_at = None;
-        self.schedule_parking(cx);
+        let policy = Self::policy(cx);
+        self.link.update(cx, |link, cx| {
+            link.park_policy = policy;
+            link.park_at = None;
+            link.schedule_parking(cx);
+        });
         crate::sidebar::statuses::load(&self.projects, cx);
     }
 
@@ -696,10 +1235,11 @@ impl Shell {
         &self.regions[region as usize]
     }
 
-    /// F6 / Maj-F6 : région suivante ou précédente, en sautant la barre de gauche, celle des onglets
-    /// et la barre d'état masquées. Hors de toute région (focus sur la racine), on part du bout. Terminal
-    /// flottant montré : il tient lieu de zone principale, qu'il couvre (barre d'onglets comprise).
-    /// Barre de gauche : sa liste, si elle montre des projets ; onglets : l'onglet actif.
+    /// F6 / Maj-F6 : région suivante ou précédente, en sautant la barre de gauche, celle des onglets,
+    /// la barre de droite et la barre d'état masquées (barre de droite fermée ou absente). Hors de
+    /// toute région (focus sur la racine), on part du bout. Terminal flottant montré : il tient lieu
+    /// de zone principale, qu'il couvre (barre d'onglets comprise). Barre de gauche : sa liste, si
+    /// elle montre des projets ; onglets : l'onglet actif.
     fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let step = |r: Region| if forward { r.next() } else { r.prev() };
         let floating = self.floating.read(cx);
@@ -715,10 +1255,15 @@ impl Shell {
             None if forward => Region::Sidebar,
             None => Region::StatusBar,
         };
-        let tabs = !self.floating.read(cx).visible && self.workspace.read(cx).show_bar(cx);
+        let tabs = !self.floating.read(cx).visible
+            && self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.read(cx).show_bar(cx));
         let status = crate::status_bar::prefs(cx).visible;
         while (target == Region::Sidebar && !self.sidebar_open)
             || (target == Region::Tabs && !tabs)
+            || (target == Region::RightBar && self.right_open(cx).is_none())
             || (target == Region::StatusBar && !status)
         {
             target = step(target);
@@ -741,6 +1286,70 @@ impl Shell {
         cx.notify();
     }
 
+    /// ⌘L : la barre de droite fermée s'ouvre sur son panneau, qui prend le focus ; ouverte, elle se
+    /// ferme, et le focus qu'elle avait revient à la zone principale. Sans barre peinte : rien.
+    fn toggle_right_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = self.right_shown(cx).cloned() else {
+            return;
+        };
+        if bar.read(cx).open {
+            let inside = self.region(Region::RightBar).contains_focused(window, cx);
+            bar.update(cx, |b, cx| b.toggle(cx));
+            if inside {
+                self.focus_main(window, cx);
+            }
+        } else {
+            let panel = bar.read(cx).panel;
+            bar.update(cx, |b, cx| b.show(panel, window, cx));
+        }
+    }
+
+    /// La barre de droite, si elle est peinte : fenêtre complète, démon `git.v1`.
+    pub(crate) fn right_shown(&self, cx: &App) -> Option<&Entity<RightBar>> {
+        let git = self
+            .link
+            .read(cx)
+            .connection()
+            .is_some_and(|c| c.supports(nyris_protocol::CAP_GIT));
+        self.right_bar.as_ref().filter(|_| git)
+    }
+
+    /// La barre de droite, si elle est peinte et ouverte.
+    fn right_open(&self, cx: &App) -> Option<&Entity<RightBar>> {
+        self.right_shown(cx).filter(|bar| bar.read(cx).open)
+    }
+
+    /// Ce que la fenêtre a d'autre à côté de la barre de droite, à 100 % : la barre de gauche
+    /// ouverte, la bande.
+    fn beside_right(&self) -> f32 {
+        let left = if self.sidebar_open {
+            self.sidebar_width
+        } else {
+            0.
+        };
+        left + right_bar::BAND
+    }
+
+    /// Fin d'un glissement d'une poignée de la ligne : la largeur de chaque barre ouverte, ramenée à
+    /// 100 % et bornée, écrite si elle change (document de la barre, `ui.windows`).
+    fn resized(&mut self, sizes: &[gpui::Pixels], window: &Window, cx: &mut Context<Self>) {
+        let zoom = nyris_ui::zoom::ui_zoom(cx);
+        if let Some(w) = sizes.first().filter(|_| self.sidebar_open) {
+            let w = clamp_width((w.as_f32() / zoom).round());
+            self.projects.update(cx, |m, cx| {
+                if m.state().width != w {
+                    m.update_doc(cx, |d| d.set("width", Some(w)));
+                }
+            });
+        }
+        if let (Some(bar), Some(w)) = (self.right_open(cx).cloned(), sizes.get(2)) {
+            let window_w = window.viewport_size().width.as_f32() / zoom;
+            let w =
+                right_bar::clamp_width((w.as_f32() / zoom).round(), window_w, self.beside_right());
+            bar.update(cx, |b, cx| b.set_width(w, cx));
+        }
+    }
+
     /// La liste de la barre de gauche, si elle montre des projets (sinon la région en tient lieu).
     fn sidebar_list(&self, cx: &App) -> Option<FocusHandle> {
         let sidebar = self.sidebar.read(cx);
@@ -752,14 +1361,12 @@ impl Shell {
     /// La zone principale, c'est le panneau actif s'il y en a un ; jamais sous le terminal flottant
     /// montré : c'est lui qui prend le focus.
     pub(crate) fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // État vide : la région principale, qui tient le bouton « Palette de saut ».
         if self.floating.read(cx).visible {
             self.floating.update(cx, |f, cx| f.focus(window, cx));
             return;
         }
-        if !self
-            .workspace
-            .update(cx, |ws, cx| ws.focus_active(window, cx))
-        {
+        if !self.focus_area(window, cx) {
             window.focus(self.region(Region::Main), cx);
         }
     }
@@ -861,6 +1468,10 @@ impl Shell {
 
     /// Masquer la barre de gauche qui a le focus le rend à la zone principale.
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Fenêtre d'onglets : pas de barre de gauche.
+        if self.kind == WinKind::Tabs {
+            return;
+        }
         if self.sidebar_open && self.region(Region::Sidebar).contains_focused(window, cx) {
             self.focus_main(window, cx);
         }
@@ -882,8 +1493,9 @@ impl Shell {
 
     /// Taille de police (enregistrée par la principale), reprise par les panneaux des deux espaces.
     fn font_size(&mut self, step: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace
-            .update(cx, |ws, cx| ws.change_font_size(step, window, cx));
+        if let Some(ws) = &self.workspace {
+            ws.update(cx, |ws, cx| ws.change_font_size(step, window, cx));
+        }
         self.floating_ws(cx)
             .update(cx, |ws, cx| ws.reload_settings(window, cx));
     }
@@ -893,7 +1505,7 @@ impl Shell {
     fn import_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.weak_entity();
         crate::terminal::import::preview::open(
-            self.paths.terminal_themes_dir(),
+            self.link.read(cx).paths().terminal_themes_dir(),
             move |window, cx| {
                 shell
                     .update(cx, |shell, cx| shell.reload_settings(window, cx))
@@ -941,6 +1553,12 @@ impl Shell {
             self.link
                 .update(cx, |link, cx| link.doc(layout::FLOATING, "", true, cx));
         }
+        // Fenêtre d'onglets : son espace est fixe, sa zone montée à l'ouverture ; la liaison relit
+        // les documents à la connexion.
+        if self.kind == WinKind::Tabs {
+            self.attached = true;
+            return;
+        }
         self.attach(conn, offered, focus && !shown, window, cx);
     }
 
@@ -957,7 +1575,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let first = !std::mem::replace(&mut self.attached, true);
-        let current = self.current_space(cx);
+        let current = self.shown_space(cx);
         // Démon sans projets (rétrogradé) : l'instantané gardé ne compte plus, il refuserait les
         // dispositions `ws:` ; retour à `main`, comme en J2.
         let snapshot = self
@@ -966,19 +1584,38 @@ impl Shell {
             .snapshot()
             .filter(|_| model::supported(&conn));
         let exists = |id: &str| snapshot.is_some_and(|s| s.workspaces.iter().any(|w| w.id == id));
-        let space = space_on_connect(
-            first,
-            &current,
-            offered.as_ref().ok().and_then(Option::as_deref),
-            exists,
-        );
+        // Premier branchement : l'espace de départ de la fenêtre (restaurée : le sien ; nouvelle :
+        // aucun). Ensuite l'affiché ; l'état vide le reste.
+        let space = match (first, self.start.take()) {
+            (true, Some(StartSpace::Empty)) => None,
+            (true, Some(StartSpace::Space(id))) => {
+                Some(space_on_connect(true, "", Some(&id), exists))
+            }
+            (true, _) => {
+                let offered = offered.clone().ok().flatten();
+                Some(space_on_connect(true, "", offered.as_deref(), exists))
+            }
+            (false, _) => current
+                .as_deref()
+                .map(|current| space_on_connect(false, current, None, exists)),
+        };
+        // Un espace par fenêtre : déjà montré par une autre, celle-ci reste vide (jamais prise à
+        // la connexion, où toutes se branchent ensemble).
+        let space = space.filter(|id| self.shown_elsewhere(id, cx).is_none());
         // Premier branchement : c'est le lancement, dont le premier panneau prend le focus par
         // `watch`, s'il est encore libre.
         let focus = focus && !first;
-        if space != current {
+        let Some(space) = space else {
+            if let Some(current) = current {
+                self.release_space(&current, window, cx);
+            }
+            self.record_space(None, cx);
+            return;
+        };
+        if current.as_deref() != Some(space.as_str()) {
             self.mount(&space, focus, window, cx);
-        } else {
-            let name = self.workspace.read(cx).layout().clone();
+        } else if let Some(ws) = &self.workspace {
+            let name = ws.read(cx).layout().clone();
             self.link
                 .update(cx, |link, cx| link.doc(&name, "", focus, cx));
         }
@@ -986,6 +1623,7 @@ impl Shell {
             self.tell_daemon(conn, &space, cx);
         }
         self.projects.update(cx, |m, cx| m.set_active(&space, cx));
+        self.record_space(Some(&space), cx);
     }
 }
 
@@ -993,20 +1631,35 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.probe_while_a11y(window, cx);
         let hints = self.hints(window, cx);
-        let title = self
-            .workspace
-            .read(cx)
-            .active_title(cx)
-            .unwrap_or_else(|| "Nyris".into());
+        // Une seule chaîne : titre système (VoiceOver, menu « Fenêtre ») et barre intérieure.
+        let title = self.title(cx);
         if title != self.window_title {
             window.set_window_title(&title);
             self.window_title = title.clone();
+            // La liste des fenêtres du menu « Fenêtre » suit, plus tard (jamais pendant le rendu).
+            crate::menus::title_changed(cx);
         }
-        let empty = self.workspace.read(cx).is_empty(cx);
+        let area = self.workspace.clone();
+        // Ligne refaite quand une taille peinte change : ses panneaux relisent leur taille.
+        let zoom = nyris_ui::zoom::ui_zoom(cx);
+        let right = self.right_shown(cx).cloned();
+        let right_open = self.right_open(cx).is_some();
+        let right_width = right.as_ref().map_or(0., |bar| bar.read(cx).width);
+        let painted = (zoom, self.sidebar_width, right_open, right_width);
+        if painted != self.painted {
+            self.painted = painted;
+            self.resizable = cx.new(|_| ResizableState::default());
+        }
+        let right_max = right_bar::clamp_width(
+            f32::MAX,
+            window.viewport_size().width.as_f32() / zoom,
+            self.beside_right(),
+        );
+        let empty = area.as_ref().is_some_and(|ws| ws.read(cx).is_empty(cx));
         // Espace neuf en cours de chargement : rien plutôt qu'un état vide qui clignote.
-        let loading = self.workspace.read(cx).is_loading(cx);
+        let loading = area.as_ref().is_some_and(|ws| ws.read(cx).is_loading(cx));
         let floating = self.floating.read(cx).visible;
-        let projects = self.projects.clone();
+        let shell = cx.entity().downgrade();
         // Barre masquée (commande, autre fenêtre) : son menu ne revient pas avec elle.
         let status_visible = crate::status_bar::prefs(cx).visible;
         if !status_visible {
@@ -1018,12 +1671,16 @@ impl Render for Shell {
         // d'état), visent l'espace visible : le flottant montré couvre la principale, ⌘T ne crée
         // jamais sous lui.
         let target = if floating {
-            self.floating_ws(cx)
+            Some(self.floating_ws(cx))
         } else {
-            self.workspace.clone()
+            area.clone()
         };
-        let root =
-            crate::sidebar::org::actions(jump_actions(pane_actions(v_flex(), &target), cx), cx);
+        let root = match &target {
+            Some(target) => pane_actions(v_flex(), target),
+            // État vide : ⌘T et ⌘W n'y font rien (⌘W ne ferme pas la fenêtre).
+            None => v_flex().on_action(|_: &CloseTab, _, _| {}),
+        };
+        let root = crate::sidebar::org::actions(jump_actions(root, cx), cx);
         root.size_full()
             .relative()
             .key_context("Workspace")
@@ -1040,11 +1697,29 @@ impl Render for Shell {
                 s.history_step(dir == NavigationDirection::Back, window, cx);
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|s, _: &HistoryBack, w, cx| s.history_step(true, w, cx)))
-            .on_action(cx.listener(|s, _: &HistoryForward, w, cx| s.history_step(false, w, cx)))
+            .on_action(cx.listener(|s, a: &HistoryBack, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    s.history_step(true, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &HistoryForward, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    s.history_step(false, w, cx);
+                }
+            }))
             // L'espace affiché, même sous le flottant (C13 : le bouton du toast vise son document).
             .on_action(cx.listener(|s, _: &ResetLayout, w, cx| {
-                crate::tab_area::reset_layout(s.workspace.read(cx).doc.clone(), w, cx)
+                if let Some(ws) = &s.workspace {
+                    crate::tab_area::reset_layout(ws.read(cx).doc.clone(), w, cx)
+                }
+            }))
+            .on_action(cx.listener(|_, _: &NewWindow, _, cx| crate::windows::new_window(cx)))
+            .on_action(cx.listener(|s, _: &MoveSpaceToNewWindow, w, cx| {
+                if s.kind == WinKind::Tabs {
+                    s.move_own_space(cx);
+                } else {
+                    s.move_target(w, cx);
+                }
             }))
             .on_action(cx.listener(|shell, _: &RetryDaemon, window, cx| shell.retry(window, cx)))
             .on_action(cx.listener(|_, _: &OpenPalette, window, cx| open_palette(window, cx)))
@@ -1057,6 +1732,13 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &FocusNextRegion, window, cx| {
                 shell.cycle_region(true, window, cx)
             }))
+            .on_action(cx.listener(|s, _: &ToggleRightSidebar, w, cx| s.toggle_right_bar(w, cx)))
+            .on_action(cx.listener(|s, _: &ShowSourceControl, w, cx| {
+                if let Some(bar) = s.right_shown(cx).cloned() {
+                    bar.update(cx, |b, cx| b.show(right_bar::Panel::Changes, w, cx));
+                }
+            }))
+            .map(|root| git_actions(root, cx))
             .on_action(cx.listener(|shell, _: &FocusPrevRegion, window, cx| {
                 shell.cycle_region(false, window, cx)
             }))
@@ -1080,88 +1762,176 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|s, _: &ImportFromOrca, w, cx| import::import_from_orca(s, w, cx)),
             )
-            .on_action(cx.listener(|s, _: &RenameWorkspace, w, cx| menu::rename(s, w, cx)))
-            .on_action(cx.listener(|s, _: &TogglePinWorkspace, w, cx| menu::toggle_pin(s, w, cx)))
-            .on_action(
-                cx.listener(|s, _: &ToggleWorkspaceUnread, w, cx| menu::toggle_unread(s, w, cx)),
-            )
-            .on_action(cx.listener(|s, _: &CopyWorkspacePath, w, cx| menu::copy_path(s, w, cx)))
-            .on_action(cx.listener(|s, _: &CopyWorkspaceBranch, w, cx| menu::copy_branch(s, w, cx)))
-            .on_action(cx.listener(|s, _: &RevealWorkspace, w, cx| menu::reveal(s, w, cx)))
-            .on_action(cx.listener(|s, _: &HideProject, w, cx| menu::hide_project(s, w, cx)))
-            .on_action(cx.listener(|s, _: &RemoveProject, w, cx| menu::remove_project(s, w, cx)))
-            .on_action(cx.listener(|s, _: &ForgetWorkspace, w, cx| menu::forget(s, w, cx)))
-            .on_action(cx.listener(|s, _: &NextWorkspace, w, cx| s.step_workspace(true, w, cx)))
-            .on_action(cx.listener(|s, _: &PrevWorkspace, w, cx| s.step_workspace(false, w, cx)))
-            .on_action(cx.listener(|s, _: &ToggleAllProjects, _, cx| s.toggle_all_projects(cx)))
-            .on_action(
-                cx.listener(|s, _: &NewWorkspace, w, cx| new_workspace::new_workspace(s, w, cx)),
-            )
-            .on_action(cx.listener(|s, _: &DeleteWorkspace, w, cx| delete::delete_target(s, w, cx)))
-            .on_action(cx.listener(|s, _: &RunSetup, w, cx| trust::run_setup(s, w, cx)))
+            .on_action(cx.listener(|s, a: &RenameWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::rename(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &TogglePinWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::toggle_pin(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &ToggleWorkspaceUnread, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::toggle_unread(s, w, cx)
+                }
+            }))
+            .on_action(cx.listener(|s, a: &CopyWorkspacePath, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::copy_path(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &CopyWorkspaceBranch, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::copy_branch(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &RevealWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::reveal(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &HideProject, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::hide_project(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &RemoveProject, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::remove_project(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &ForgetWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    menu::forget(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &NextWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    s.step_workspace(true, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &PrevWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    s.step_workspace(false, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &ToggleAllProjects, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    s.toggle_all_projects(cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &NewWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    new_workspace::new_workspace(s, w, cx)
+                }
+            }))
+            .on_action(cx.listener(|s, a: &DeleteWorkspace, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    delete::delete_target(s, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, a: &RunSetup, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    trust::run_setup(s, w, cx);
+                }
+            }))
             .on_action(
                 cx.listener(|s, _: &CloneRepository, w, cx| clone::clone_repository(s, w, cx)),
             )
-            .on_action(cx.listener(|s, _: &ProjectSettings, w, cx| {
-                project_settings::project_settings(s, w, cx)
+            .on_action(cx.listener(|s, a: &ProjectSettings, w, cx| {
+                if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                    project_settings::project_settings(s, w, cx);
+                }
             }))
             .child(title_bar(&hints, &title, cx))
             .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("shell-row")
-                        .with_state(&self.resizable)
-                        // Fin de glissement : largeur bornée, écrite au document.
-                        .on_resize(move |state, _, cx| {
-                            let Some(&w) = state.read(cx).sizes().first() else {
-                                return;
-                            };
-                            let w = clamp_width(w.as_f32().round());
-                            projects.update(cx, |m, cx| {
-                                if m.state().width != w {
-                                    m.update_doc(cx, |d| d.set("width", Some(w)));
-                                }
-                            });
-                        })
-                        .child(
-                            resizable_panel()
-                                .size(px(self.sidebar_width))
-                                .size_range(px(MIN_WIDTH)..px(MAX_WIDTH))
-                                .fixed()
-                                // ⌘B : panneau caché, sa largeur gardée pour son retour.
-                                .visible(self.sidebar_open)
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div().flex_1().min_w_0().h_full().child(
+                            h_resizable("shell-row")
+                                .with_state(&self.resizable)
+                                // Fin de glissement : largeurs bornées, écrites.
+                                .on_resize(move |state, window, cx| {
+                                    let sizes = state.read(cx).sizes().clone();
+                                    shell.update(cx, |s, cx| s.resized(&sizes, window, cx)).ok();
+                                })
                                 .child(
-                                    region(
-                                        self.region(Region::Sidebar),
-                                        "Barre de gauche",
-                                        window,
-                                        cx,
-                                    )
-                                    .debug_selector(|| "sidebar-panel".into())
-                                    .size_full()
-                                    .child(self.sidebar.clone()),
-                                ),
-                        )
-                        .child(
-                            resizable_panel().child(
-                                pane_actions(
-                                    region(
+                                    resizable_panel()
+                                        .size(scaled(self.sidebar_width, cx))
+                                        .size_range(scaled(MIN_WIDTH, cx)..scaled(MAX_WIDTH, cx))
+                                        .fixed()
+                                        // ⌘B : panneau caché, sa largeur gardée pour son retour.
+                                        .visible(self.sidebar_open)
+                                        .child(
+                                            region(
+                                                self.region(Region::Sidebar),
+                                                "Barre de gauche",
+                                                window,
+                                                cx,
+                                            )
+                                            .debug_selector(|| "sidebar-panel".into())
+                                            .size_full()
+                                            .child(self.sidebar.clone()),
+                                        ),
+                                )
+                                .child(resizable_panel().child({
+                                    let main = region(
                                         self.region(Region::Main),
                                         "Zone principale",
                                         window,
                                         cx,
-                                    ),
-                                    &self.workspace,
-                                )
-                                .flex_1()
-                                .h_full()
-                                .min_w_0()
-                                .when(empty && !loading, |main| main.child(empty_main(&hints, cx)))
-                                .when(!empty && !loading, |main| {
-                                    main.child(self.workspace.clone())
-                                }),
-                            ),
+                                    );
+                                    let main = match &area {
+                                        Some(area) => pane_actions(main, area),
+                                        None => main,
+                                    };
+                                    main.flex_1()
+                                        .h_full()
+                                        .min_w_0()
+                                        .when(area.is_none(), |main| {
+                                            main.child(choose_space(&self.focus_handle, window, cx))
+                                        })
+                                        .when(empty && !loading, |main| {
+                                            main.child(empty_main(&hints, cx))
+                                        })
+                                        .when_some(
+                                            area.filter(|_| !empty && !loading),
+                                            |main, area| main.child(area),
+                                        )
+                                }))
+                                // Barre de droite : son panneau, la bande à côté de la ligne.
+                                .child(
+                                    resizable_panel()
+                                        .size(scaled(right_width.max(right_bar::MIN_WIDTH), cx))
+                                        .size_range(
+                                            scaled(right_bar::MIN_WIDTH, cx)..scaled(right_max, cx),
+                                        )
+                                        .fixed()
+                                        .visible(right_open)
+                                        .child(
+                                            region(
+                                                self.region(Region::RightBar),
+                                                "Barre de droite",
+                                                window,
+                                                cx,
+                                            )
+                                            .debug_selector(|| "right-bar".into())
+                                            .size_full()
+                                            .children(
+                                                right
+                                                    .as_ref()
+                                                    .filter(|_| right_open)
+                                                    .map(|bar| right_bar::panel(bar, cx)),
+                                            ),
+                                        ),
+                                ),
                         ),
-                ),
+                    )
+                    .children(right.as_ref().map(|bar| right_bar::band(bar, cx))),
             )
             // Barre masquée : ni peinte ni atteinte par F6.
             .when(status_visible, |root| {
@@ -1187,7 +1957,11 @@ fn space_alive(projects: &ProjectsModel, id: &str) -> bool {
 /// ⌘1–9 : `GoToWorkspace1`…`9` vers `Shell::go_to_workspace`.
 fn jump_actions(el: Div, cx: &mut Context<Shell>) -> Div {
     fn on<A: gpui::Action>(el: Div, n: usize, cx: &mut Context<Shell>) -> Div {
-        el.on_action(cx.listener(move |s, _: &A, w, cx| s.go_to_workspace(n, w, cx)))
+        el.on_action(cx.listener(move |s, a: &A, w, cx| {
+            if !s.forward_to_full(gpui::Action::boxed_clone(a), w, cx) {
+                s.go_to_workspace(n, w, cx)
+            }
+        }))
     }
     let el = on::<GoToWorkspace1>(el, 1, cx);
     let el = on::<GoToWorkspace2>(el, 2, cx);
@@ -1241,6 +2015,8 @@ pub(crate) fn tab_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) ->
     let el = on_tab::<MoveTabRight, _>(el, ws, |ws, t, w, cx| ws.move_tab(t, 1, w, cx));
     let el = on_tab::<OpenTabMenu, _>(el, ws, |ws, t, w, cx| ws.open_menu(t, false, w, cx));
     let el = on_tab::<MoveTabToSplit, _>(el, ws, |ws, t, w, cx| ws.open_split_menu(t, w, cx));
+    let el = on_tab::<MoveTabToNewWindow, _>(el, ws, |ws, t, _, cx| ws.move_to_new_window(t, cx));
+    let el = on::<ReturnTabToMainWindow, _>(el, ws, |ws, _, cx| ws.return_to_main(cx));
     let el = on::<MovePaneToNewTab, _>(el, ws, |ws, w, cx| ws.active_pane_to_tab(w, cx));
     let el = on::<NextTab, _>(el, ws, |ws, w, cx| ws.step_tab(true, w, cx));
     let el = on::<PrevTab, _>(el, ws, |ws, w, cx| ws.step_tab(false, w, cx));
@@ -1303,6 +2079,33 @@ pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -
     })
 }
 
+/// Les commandes « Git » sur la racine (spec J5 §5.19) : l'espace de la fenêtre
+/// (`source_control::run`).
+fn git_actions(root: Div, cx: &mut Context<Shell>) -> Div {
+    use crate::source_control::Command as C;
+    fn on<A: gpui::Action>(root: Div, command: C, cx: &mut Context<Shell>) -> Div {
+        root.on_action(
+            cx.listener(move |s, _: &A, w, cx| crate::source_control::run(s, command, w, cx)),
+        )
+    }
+    let root = on::<GitFetch>(root, C::Fetch, cx);
+    let root = on::<GitPull>(root, C::Pull, cx);
+    let root = on::<GitPush>(root, C::Push, cx);
+    let root = on::<GitForcePush>(root, C::ForcePush, cx);
+    let root = on::<GitSync>(root, C::Sync, cx);
+    let root = on::<GitPublish>(root, C::Publish, cx);
+    let root = on::<GitCommit>(root, C::Commit, cx);
+    let root = on::<GitCommitAndPush>(root, C::CommitAndPush, cx);
+    let root = on::<GitAmend>(root, C::Amend, cx);
+    let root = on::<GitStash>(root, C::Stash, cx);
+    let root = on::<GitStashPop>(root, C::StashPop, cx);
+    let root = on::<GitUndo>(root, C::Undo, cx);
+    let root = on::<crate::source_control::UndoFromMenu>(root, C::Undo, cx);
+    let root = on::<GitContinue>(root, C::Continue, cx);
+    let root = on::<GitAbort>(root, C::Abort, cx);
+    on::<GitSkip>(root, C::Skip, cx)
+}
+
 /// Conteneur d'une région F6 : focusable, nommé, anneau de focus ambre (`ring`) au clavier et
 /// fenêtre active seulement. Bordure transparente au repos : l'anneau ne décale rien.
 pub(crate) fn region(
@@ -1342,7 +2145,10 @@ fn title_bar(hints: &Hints, title: &str, cx: &mut Context<Shell>) -> impl IntoEl
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(title.to_owned()),
+                    .child(gpui::Text::new(
+                        "window-title".into(),
+                        title.to_owned().into(),
+                    )),
             )
             .when_some(hints.palette.clone(), |bar, keys| {
                 bar.child(
@@ -1389,6 +2195,41 @@ fn empty_main(hints: &Hints, cx: &mut Context<Shell>) -> impl IntoElement {
         )
 }
 
+/// État vide de la fenêtre (nouvelle, ou son espace parti ailleurs) : « Choisir un espace » et le
+/// bouton « Palette de saut », jamais un écran vide.
+fn choose_space(focus: &FocusHandle, window: &Window, cx: &mut Context<Shell>) -> impl IntoElement {
+    let muted = cx.theme().muted_foreground;
+    let keys = shortcut_text(&OpenJumpPalette, focus, window, cx);
+    v_flex()
+        .debug_selector(|| "choose-space".into())
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap(nyris_ui::zoom::scaled(16., cx))
+        .child(
+            svg()
+                .path(nyris_ui::MARK_PATH)
+                .size(nyris_ui::zoom::scaled(64., cx))
+                .text_color(muted),
+        )
+        .child("Choisir un espace")
+        .child(
+            h_flex()
+                .gap(nyris_ui::zoom::scaled(8., cx))
+                .child(
+                    Button::new("choose-space-jump")
+                        .label("Palette de saut")
+                        .min_w(nyris_ui::zoom::scaled(160., cx))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(OpenJumpPalette), cx)
+                        }),
+                )
+                .when_some(keys, |row, keys| {
+                    row.child(div().text_sm().text_color(muted).child(Kbd::label(keys)))
+                }),
+        )
+}
+
 /// Indication « raccourci, libellé » ; `id` ne sert qu'aux tests.
 fn hint(id: &'static str, keys: String, label: &'static str) -> impl IntoElement {
     h_flex()
@@ -1407,6 +2248,8 @@ pub(crate) mod tests {
     use nyris_protocol::term::modes;
     use nyris_protocol::v1;
     use nyris_protocol::v1::{request::Method, response};
+
+    use nyris_runtime::Paths;
 
     use super::*;
     use crate::commands::commands;
@@ -1443,15 +2286,56 @@ pub(crate) mod tests {
             if cx.has_global::<crate::daemon_link::LinkHandle>() {
                 cx.remove_global::<crate::daemon_link::LinkHandle>();
             }
+            Link::install(paths, cx);
         });
         let mut shell = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Shell::build(paths, window, cx));
+            let view = cx.new(|cx| Shell::build(&WindowInit::first(), window, cx));
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
         frame(cx);
         (shell.unwrap(), cx)
+    }
+
+    /// Liaison déjà prête (son `Connected` passé), puis une coquille sur l'espace `lab` : montré
+    /// tout de suite, sans nouvel événement de la liaison ; `main` jamais lue.
+    #[gpui::test]
+    fn shell_built_after_ready_attaches_at_once(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::{Fake, barrier, until};
+        let fake = Fake::new(cx, &[], Vec::new());
+        crate::windows::tests::app(cx, fake.paths());
+        let link = fake.link(cx);
+        link.update(cx, |l, cx| {
+            for load in l.connected(fake.conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        until(cx, "prête", |cx| link.read_with(cx, |l, _| l.ready()));
+        let events = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&link, move |_, _, _| seen.set(seen.get() + 1))
+                .detach()
+        });
+        let mut shell = None;
+        cx.add_window(|window, cx| {
+            let init = WindowInit {
+                id: "w-a".into(),
+                kind: WinKind::Full,
+                space: StartSpace::Space("lab".into()),
+            };
+            let view = cx.new(|cx| Shell::new(init, window, cx));
+            shell = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let shell = shell.unwrap();
+        assert_eq!(shell.read_with(cx, |s, cx| s.current_space(cx)), "lab");
+        cx.run_until_parked();
+        barrier(cx, &fake.conn);
+        assert_eq!(events.get(), 0, "aucun événement de la liaison");
+        assert_eq!(fake.asked("LayoutGet:main"), 0, "main jamais lue");
+        assert_eq!(fake.asked("LayoutGet:ws:lab"), 1);
     }
 
     pub(crate) fn frame(cx: &mut VisualTestContext) {
@@ -1637,7 +2521,9 @@ pub(crate) mod tests {
             shell.update_in(cx, |s, window, cx| {
                 s.activate_workspace(id, false, window, cx)
             });
-            let doc = shell.read_with(cx, |s, cx| s.workspace.read(cx).doc.clone());
+            let doc = shell.read_with(cx, |s, cx| {
+                s.workspace.as_ref().unwrap().read(cx).doc.clone()
+            });
             spaces::wait_for(cx, "espace chargé", |cx| {
                 doc.read_with(cx, |d, _| d.loaded.count) > 0
             });
@@ -1704,7 +2590,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn bar_keys_stay_out_of_new_menu(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         area.update(cx, |a, cx| a.doc.update(cx, |d, _| d.launched = true));
         with_tabs(&area, TWO_TABS, cx);
         cx.update(|window, _| window.activate_window());
@@ -1771,7 +2657,7 @@ pub(crate) mod tests {
                 ("shift-f6", Region::Sidebar),
             ],
         );
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(&area, TWO_TABS, cx);
         cycle(
             cx,
@@ -1801,8 +2687,9 @@ pub(crate) mod tests {
     #[gpui::test]
     fn bar_hidden_for_floating_and_bare(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let (main, floating) =
-            shell.read_with(cx, |s, cx| (s.workspace.clone(), s.floating_ws(cx)));
+        let (main, floating) = shell.read_with(cx, |s, cx| {
+            (s.workspace.clone().unwrap(), s.floating_ws(cx))
+        });
         let tree = nyris_runtime::layout::parse(r#"{"terminal":"a","active":true}"#)
             .unwrap()
             .unwrap();
@@ -1826,7 +2713,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn old_daemon_v2_shows_bar_read_only(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let doc = area.read_with(cx, |a, _| a.doc.clone());
         let list: Vec<v1::TerminalInfo> = ["a", "b", "c"]
             .iter()
@@ -1880,7 +2767,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn bar_roles(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(&area, TWO_TABS, cx);
         cx.simulate_accessibility_activation();
         frame(cx);
@@ -1918,7 +2805,7 @@ pub(crate) mod tests {
         use crate::terminal::close_guard::tests::FAKE;
         let (conn, _dir) = fake_conn(cx, &["mux.v1"]);
         let (shell, cx) = setup(cx, "[]");
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         area.update(cx, |a, cx| {
             a.set_connection(conn, cx);
             a.doc.update(cx, |d, _| d.launched = true);
@@ -1969,7 +2856,7 @@ pub(crate) mod tests {
         use crate::terminal::close_guard::tests::{FAKE, PROBES};
         let (conn, _dir) = fake_conn(cx, &["mux.v1"]);
         let (shell, cx) = setup(cx, "[]");
-        let area = shell.read_with(cx, |s, _| s.workspace.clone());
+        let area = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         area.update(cx, |a, cx| {
             a.set_connection(conn, cx);
             a.doc.update(cx, |d, _| d.launched = true);
@@ -2016,7 +2903,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         cx.update(|window, cx| {
             window.activate_window();
             ws.update(cx, |ws, cx| ws.show_offline(tree, window, cx));
@@ -2050,7 +2937,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let mut ends = cx.update(|window, cx| {
             window.activate_window();
             ws.update(cx, |ws, cx| {
@@ -2104,7 +2991,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         cx.update(|window, cx| {
             window.activate_window();
             ws.update(cx, |ws, cx| {
@@ -2153,7 +3040,7 @@ pub(crate) mod tests {
         let tree = nyris_runtime::layout::parse(r#"{"terminal":"a","active":true}"#)
             .unwrap()
             .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let mut ends = cx.update(|window, cx| {
             window.activate_window();
             ws.update(cx, |ws, cx| {
@@ -2496,7 +3383,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         cx.update(|window, cx| {
             window.activate_window();
             ws.update(cx, |ws, cx| {
@@ -2583,7 +3470,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn commands_target_focused_workspace(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let two = nyris_runtime::layout::parse(
             r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
         )
@@ -2646,7 +3533,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn region_commands_target_visible_floating(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let two = nyris_runtime::layout::parse(
             r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
         )
@@ -2705,7 +3592,7 @@ pub(crate) mod tests {
         assert!(!conn.supports(nyris_protocol::CAP_LAYOUT_NAMED));
         let (shell, cx) = setup(cx, "[]");
         let (_, mut ends) = offline_pane(&shell, &[], cx);
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         main.update(cx, |ws, cx| ws.set_connection(Arc::new(conn), cx));
         cx.simulate_keystrokes(floating_key());
         frame(cx);
@@ -2737,7 +3624,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn tab_keys_reach_floating_program(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         main.update(cx, |a, cx| a.doc.update(cx, |d, _| d.launched = true));
         with_tabs(&main, TWO_TABS, cx);
         let (floating, mut ends) =
@@ -2773,7 +3660,7 @@ pub(crate) mod tests {
         assert!(!conn.supports(nyris_protocol::CAP_LAYOUT_TABS));
         let (shell, cx) = setup(cx, "[]");
         let (_, mut ends) = offline_pane(&shell, &[], cx);
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         main.update(cx, |ws, cx| ws.set_connection(Arc::new(conn), cx));
         assert!(!main.read_with(cx, |a, cx| a.show_bar(cx)), "pas de barre");
         for (keys, bytes) in TAB_KEYS {
@@ -2809,7 +3696,7 @@ pub(crate) mod tests {
         let (conn, _dir) = fake_conn(cx, &["mux.v1", nyris_protocol::CAP_LAYOUT_NAMED]);
         let (shell, cx) = setup(cx, "[]");
         let (main_view, mut ends) = offline_pane(&shell, &[], cx);
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let floating = shell.read_with(cx, |s, cx| s.floating_ws(cx));
         main.update(cx, |ws, cx| ws.set_connection(conn.clone(), cx));
         floating.update(cx, |ws, cx| ws.set_connection(conn, cx));
@@ -2834,7 +3721,7 @@ pub(crate) mod tests {
     fn f6_and_retry_reach_floating(cx: &mut TestAppContext) {
         cx.update(crate::gpui_tokio::init);
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let two = nyris_runtime::layout::parse(
             r#"{"split":"h","children":[{"terminal":"a"},{"terminal":"b","active":true}]}"#,
         )
@@ -2961,8 +3848,16 @@ pub(crate) mod tests {
         });
         let (shell, cx) = setup(cx, "[]");
         connect_until(conn, cx, "état vide montré, branché", |cx| {
-            let connected =
-                shell.read_with(cx, |s, cx| s.workspace.read(cx).doc.read(cx).conn.is_some());
+            let connected = shell.read_with(cx, |s, cx| {
+                s.workspace
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .doc
+                    .read(cx)
+                    .conn
+                    .is_some()
+            });
             connected && cx.debug_bounds("main-hint-new-terminal").is_some()
         });
     }
@@ -3024,7 +3919,7 @@ pub(crate) mod tests {
         assert_eq!(space(&shell, cx), "w2");
         connect_until(old, cx, "main chargée sur l'ancien démon", |cx| {
             shell.read_with(cx, |s, cx| {
-                let ws = s.workspace.read(cx);
+                let ws = s.workspace.as_ref().unwrap().read(cx);
                 s.current_space(cx).is_empty() && !ws.is_loading(cx) && !ws.is_empty(cx)
             })
         });
@@ -3319,8 +4214,8 @@ pub(crate) mod tests {
     fn hiding_item_writes_settings(cx: &mut TestAppContext) {
         use std::sync::atomic::Ordering::SeqCst;
 
-        use crate::daemon_link::tests::{J4, barrier, status_fake};
-        let (conn, _daemon, asked) = status_fake(cx, &J4, true);
+        use crate::daemon_link::tests::{J5, barrier, status_fake};
+        let (conn, _daemon, asked) = status_fake(cx, &J5, true);
         let (_shell, cx) = setup(cx, "[]");
         let (_dir, path) = settings_file(r#"{"status_bar":{"autre":1}}"#, cx);
         cx.update(|_, cx| crate::status_bar::install(cx));
@@ -3359,7 +4254,7 @@ pub(crate) mod tests {
     /// F6 jusqu'à la barre d'état, puis Maj-F10 : le menu de la barre ouvert.
     fn open_status_menu_by_keyboard(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
         cx.update(|window, _| window.activate_window());
-        for _ in 0..4 {
+        for _ in 0..Region::ALL.len() {
             if focused_region(shell, cx) == Some(Region::StatusBar) {
                 break;
             }
@@ -3375,9 +4270,9 @@ pub(crate) mod tests {
     /// Clavier seul : F6 jusqu'à la barre d'état, Maj-F10, ↓, Entrée : « Ressources » basculé.
     #[gpui::test]
     fn status_menu_by_keyboard(cx: &mut TestAppContext) {
-        use crate::daemon_link::tests::{J4, status_fake};
+        use crate::daemon_link::tests::{J5, status_fake};
         use crate::status_bar::{Item, prefs};
-        let (conn, _daemon, _asked) = status_fake(cx, &J4, false);
+        let (conn, _daemon, _asked) = status_fake(cx, &J5, false);
         let (shell, cx) = setup(cx, "[]");
         let (_dir, path) = settings_file("{}", cx);
         cx.update(|_, cx| crate::status_bar::install(cx));
@@ -3452,7 +4347,7 @@ pub(crate) mod tests {
         cx.simulate_keystrokes("shift-f6");
         frame(cx);
         assert_eq!(focused_region(&shell, cx), Some(Region::Main));
-        for _ in 0..4 {
+        for _ in 0..Region::ALL.len() {
             cx.simulate_keystrokes("f6");
             frame(cx);
             assert_ne!(focused_region(&shell, cx), Some(Region::StatusBar));
@@ -3463,11 +4358,11 @@ pub(crate) mod tests {
     /// affichés », infobulle « Chauds : 1 ».
     #[gpui::test]
     fn resources_counts_shown_and_warm(cx: &mut TestAppContext) {
-        use crate::daemon_link::tests::{J4, status_fake};
+        use crate::daemon_link::tests::{J5, status_fake};
         use crate::status_bar::{resources, resources_detail, resources_label};
-        let (conn, _daemon, _asked) = status_fake(cx, &J4, false);
+        let (conn, _daemon, _asked) = status_fake(cx, &J5, false);
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let show = |json: &str, cx: &mut VisualTestContext| {
             let tree = nyris_runtime::layout::parse(json).unwrap().unwrap();
             cx.update(|window, cx| {
@@ -3504,11 +4399,11 @@ pub(crate) mod tests {
     /// agrandie : aucun terminal peint.
     #[gpui::test]
     fn resources_count_only_zoomed_pane(cx: &mut TestAppContext) {
-        use crate::daemon_link::tests::{J4, status_fake};
+        use crate::daemon_link::tests::{J5, status_fake};
         use crate::status_bar::{resources, resources_label};
-        let (conn, _daemon, _asked) = status_fake(cx, &J4, false);
+        let (conn, _daemon, _asked) = status_fake(cx, &J5, false);
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(
             &main,
             &TWO_TABS.replace(
@@ -3536,7 +4431,7 @@ pub(crate) mod tests {
     #[gpui::test]
     fn tab_bar_height_scales(cx: &mut TestAppContext) {
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(&main, TWO_TABS, cx);
         let bar = |cx: &mut VisualTestContext| {
             cx.debug_bounds("tab-bar-region")
@@ -3559,7 +4454,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let _ends = cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 let ends = ws.show_offline(tree, window, cx);
@@ -3590,7 +4485,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         let mut ends = cx.update(|window, cx| {
             window.activate_window();
             ws.update(cx, |ws, cx| {
@@ -3687,7 +4582,7 @@ pub(crate) mod tests {
     fn project_commands_on_old_daemon(cx: &mut TestAppContext) {
         let (conn, _dir) = fake_conn(cx, &["mux.v1"]);
         let (shell, cx) = setup(cx, "[]");
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         main.update(cx, |ws, cx| ws.set_connection(conn, cx));
         // Navigation (tâche 6) : l'avis aussi, rien d'écrit au document.
         cx.dispatch_action(NextWorkspace);
@@ -4032,7 +4927,7 @@ pub(crate) mod tests {
         );
         let (shell, cx) = setup(cx, "[]");
         with_projects(&shell, cx);
-        let main = shell.read_with(cx, |s, _| s.workspace.clone());
+        let main = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         main.update(cx, |ws, cx| ws.set_connection(conn, cx));
         let forget = |key: &str, cx: &mut VisualTestContext| {
             let sidebar = shell.read_with(cx, |s, _| s.sidebar.clone());
@@ -4246,7 +5141,7 @@ pub(crate) mod tests {
         with_projects(&shell, cx);
         activate(&shell, "api", cx);
         activate(&shell, "w2", cx);
-        let w2 = shell.read_with(cx, |s, _| s.workspace.clone());
+        let w2 = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(&w2, TWO_TABS, cx);
         cx.update(|window, cx| {
             window.activate_window();
@@ -4279,7 +5174,7 @@ pub(crate) mod tests {
         let (shell, cx) = setup(cx, "[]");
         with_projects(&shell, cx);
         activate(&shell, "w2", cx);
-        let w2 = shell.read_with(cx, |s, _| s.workspace.clone());
+        let w2 = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         with_tabs(&w2, TWO_TABS, cx);
         cx.update(|window, cx| {
             window.activate_window();
@@ -4520,13 +5415,14 @@ mod daemon_tests {
         let daemon = cx
             .update(|cx| Tokio::handle(cx))
             .block_on(Daemon::start())?;
-        let paths = daemon.paths.clone();
+        let link = cx.update(|cx| Link::install(daemon.paths.clone(), cx));
         let mut shell = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Shell::new(paths, window, cx));
+            let view = cx.new(|cx| Shell::new(WindowInit::first(), window, cx));
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
+        link.update(cx, |l, cx| l.connect(true, cx));
         Some((daemon, shell.unwrap(), cx))
     }
 
@@ -4591,7 +5487,7 @@ mod daemon_tests {
             return;
         };
         wait(&shell, cx, "connecté", connected);
-        let ws = shell.read_with(cx, |s, _| s.workspace.clone());
+        let ws = shell.read_with(cx, |s, _| s.workspace.clone().unwrap());
         // Premier terminal créé avant la coupure : sinon l'espace reste vide (état vide) à bon droit.
         until(cx, "premier panneau", |cx| {
             !ws.read_with(cx, |ws, cx| ws.is_empty(cx))
@@ -4691,10 +5587,15 @@ mod daemon_tests {
         let Some((daemon, conn)) = init(cx) else {
             return;
         };
-        let paths = daemon.paths.clone();
+        let link = cx.update(|cx| {
+            if cx.has_global::<crate::daemon_link::LinkHandle>() {
+                cx.remove_global::<crate::daemon_link::LinkHandle>();
+            }
+            Link::install(daemon.paths.clone(), cx)
+        });
         let mut shell = None;
         let (_, vcx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Shell::build(paths, window, cx));
+            let view = cx.new(|cx| Shell::build(&WindowInit::first(), window, cx));
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -4719,7 +5620,8 @@ mod daemon_tests {
             }
         });
         frame(h.cx);
-        h.cx.update(|_, cx| shell.update(cx, |s, cx| s.launch(cx)));
+        h.cx.update(|window, cx| shell.update(cx, |s, cx| s.launch(window, cx)));
+        link.update(h.cx, |l, cx| l.connect(true, cx));
         wait_for(&mut h, "premier panneau", |h| h.panes().len() == 1);
         let first = h.panes()[0].clone();
         // Quelques images de plus : un focus en retard aurait le temps d'arriver.
@@ -5525,5 +6427,556 @@ mod switcher_tests {
         assert!(focused(&mut f, "b"), "⌘] : second panneau");
         press(&mut f, "cmd-[", FocusPrevPane);
         assert!(focused(&mut f, "a"), "⌘[ : premier panneau");
+    }
+}
+
+/// Titre de la fenêtre et indicateur (J4c T6), sur le faux démon des fenêtres.
+#[cfg(test)]
+mod title_tests {
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use nyris_protocol::v1;
+
+    use super::Shell;
+
+    /// Titre système de la fenêtre, lu sans la forcer à se repeindre.
+    fn system_title(cx: &mut TestAppContext, win: &crate::windows::tests::Win) -> String {
+        cx.run_until_parked();
+        VisualTestContext::from_window(win.1, cx)
+            .window_title()
+            .unwrap_or_default()
+    }
+
+    /// Instantané du faux démon sans espace non lu (`w2` l'est dans `plan::fixture`).
+    fn all_read(cx: &mut TestAppContext, shell: &Entity<Shell>) {
+        let mut snap = crate::sidebar::plan::fixture();
+        for w in &mut snap.workspaces {
+            w.unread = false;
+        }
+        let projects = shell.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| m.set_snapshot(snap, cx));
+    }
+
+    /// Sonnerie dans l'onglet caché de `api` : « ● api — Serveur » ; l'onglet activé, plus de « ● ».
+    #[gpui::test]
+    fn unread_hidden_tab_marks_title(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::{Fake, in_space, registered, until};
+        use crate::windows::tests::{first, in_win, launched, show};
+        const API: &str = r#"{"v":2,"tabs":[
+            {"id":"t-a1","title":"Serveur","tree":{"terminal":"a1","active":true}},
+            {"id":"t-a2","tree":{"terminal":"a2","active":true}}],"active":"t-a1"}"#;
+        let fake = Fake::new(
+            cx,
+            &[("ws:api", API)],
+            vec![in_space("a1", "api"), in_space("a2", "api")],
+        );
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "api");
+        all_read(cx, &a.2);
+        until(cx, "titre de api", |cx| {
+            system_title(cx, &a) == "api — Serveur"
+        });
+        let bell = v1::Event {
+            kind: Some(v1::event::Kind::TerminalBell(v1::TerminalBell {
+                terminal_id: "a2".into(),
+            })),
+        };
+        let doc = registered(&link, "ws:api", cx);
+        doc.update(cx, |d, cx| {
+            d.on_event(&bell, cx);
+        });
+        until(cx, "indicateur", |cx| {
+            system_title(cx, &a) == "● api — Serveur"
+        });
+        in_win(cx, &a, |s, w, cx| {
+            let area = s.workspace.clone().unwrap();
+            area.update(cx, |area, cx| area.activate("t-a2".into(), w, cx));
+        });
+        until(cx, "lu", |cx| !system_title(cx, &a).starts_with('●'));
+        assert!(system_title(cx, &a).starts_with("api — "));
+    }
+
+    /// `w2` non lu, montré par aucune fenêtre : « ● » dans A ; montré par B, plus de « ● ».
+    #[gpui::test]
+    fn unread_space_marks_title_unless_shown(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::until;
+        use crate::windows::tests::{first, launched, new_win, show, spaces_fake};
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        until(cx, "indicateur", |cx| {
+            system_title(cx, &a).starts_with("● lab")
+        });
+        let b = new_win(cx, &link);
+        show(cx, &b, "w2");
+        until(cx, "montré par B", |cx| {
+            system_title(cx, &a).starts_with("lab")
+        });
+        assert!(!system_title(cx, &b).starts_with('●'), "son propre espace");
+    }
+
+    /// Espace non lu disparu (`gone`) ou d'un projet masqué (`old`) : pas de « ● », rien ne
+    /// l'effacerait.
+    #[gpui::test]
+    fn unread_dead_space_never_marks_title(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::until;
+        use crate::windows::tests::{first, launched, show, spaces_fake};
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        let mut snap = crate::sidebar::plan::fixture();
+        for w in &mut snap.workspaces {
+            w.unread = matches!(w.id.as_str(), "gone" | "old");
+        }
+        let projects = a.2.read_with(cx, |s, _| s.projects.clone());
+        projects.update(cx, |m, cx| m.set_snapshot(snap, cx));
+        until(cx, "titre", |cx| system_title(cx, &a).starts_with("lab"));
+    }
+
+    /// La barre de titre intérieure dit la même chaîne que le titre système (accessibilité comprise).
+    #[gpui::test]
+    fn inner_title_bar_matches_window_title(cx: &mut TestAppContext) {
+        use crate::daemon_link::tests::until;
+        use crate::windows::tests::{first, frame, launched, show, spaces_fake};
+        let fake = spaces_fake(cx);
+        let link = launched(cx, &fake);
+        let a = first(cx, &link);
+        show(cx, &a, "lab");
+        until(cx, "titre", |cx| system_title(cx, &a).contains("lab"));
+        let title = system_title(cx, &a);
+        let mut vcx = frame(cx, a.1);
+        vcx.simulate_accessibility_activation();
+        let mut vcx = frame(cx, a.1);
+        let (nodes, _) = crate::test_support::a11y_tree(&mut vcx);
+        let labels: Vec<&str> = crate::test_support::a11y_role(&nodes, "Label")
+            .iter()
+            .filter_map(|n| n["value"].as_str())
+            .collect();
+        assert!(
+            labels.contains(&title.as_str()),
+            "{title:?} dans {labels:?}"
+        );
+    }
+}
+
+/// Barre de droite (J5a, tâche 9) : fenêtres lancées sur un faux démon, `ui.windows` compris.
+#[cfg(test)]
+mod right_bar_tests {
+    use std::time::Duration;
+
+    use gpui::{Entity, Pixels, TestAppContext, VisualTestContext, px, size};
+
+    use super::*;
+    use crate::daemon_link::LinkHandle;
+    use crate::daemon_link::tests::{Fake, J4, barrier, in_space, until, wait};
+    use crate::right_bar::Panel;
+    use crate::windows::WINDOWS_SAVE_DELAY;
+    use crate::windows::doc::{RightState, parse_windows};
+    use crate::windows::tests::{Win, first, frame, launched};
+
+    fn sets(fake: &Fake) -> usize {
+        fake.asked("LayoutSet:ui.windows")
+    }
+
+    /// `right` de l'enregistrement `id` tel que le démon le tient.
+    fn stored_right(fake: &Fake, id: &str) -> Option<RightState> {
+        let json = fake.docs.lock().unwrap().get("ui.windows")?.0.clone();
+        parse_windows(&json)
+            .unwrap()
+            .windows
+            .into_iter()
+            .find(|r| r.id == id)?
+            .right
+    }
+
+    /// Barre de droite au clavier : ⌘L, Ctrl+Maj+L hors macOS.
+    const TOGGLE_RIGHT: &str = if cfg!(target_os = "macos") {
+        "cmd-l"
+    } else {
+        "ctrl-shift-l"
+    };
+
+    fn bar(cx: &mut TestAppContext, win: &Win) -> Entity<RightBar> {
+        win.2
+            .read_with(cx, |s, _| s.right_bar.clone())
+            .expect("barre de droite")
+    }
+
+    fn settled(cx: &mut TestAppContext, link: &Entity<Link>) {
+        let conn = link.read_with(cx, |l, _| l.connection()).unwrap();
+        barrier(cx, &conn);
+    }
+
+    /// Fenêtre lancée et branchée, sa première écriture d'`ui.windows` faite.
+    fn launched_win(cx: &mut TestAppContext, fake: &Fake) -> (Entity<Link>, Win) {
+        let link = launched(cx, fake);
+        let win = first(cx, &link);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        until(cx, "première écriture", |_| sets(fake) >= 1);
+        settled(cx, &link);
+        (link, win)
+    }
+
+    fn width(vcx: &mut VisualTestContext, selector: &'static str) -> Pixels {
+        vcx.debug_bounds(selector).expect(selector).size.width
+    }
+
+    fn focused(shell: &Entity<Shell>, vcx: &mut VisualTestContext) -> Option<Region> {
+        vcx.update(|window, cx| {
+            let shell = shell.read(cx);
+            Region::ALL
+                .into_iter()
+                .find(|r| shell.region(*r).contains_focused(window, cx))
+        })
+    }
+
+    /// Fermée par défaut : la bande peinte, le panneau non ; rien d'écrit pour elle.
+    #[gpui::test]
+    fn right_bar_closed_by_default(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (_link, win) = launched_win(cx, &fake);
+        assert!(!bar(cx, &win).read_with(cx, |b, _| b.open));
+        let mut vcx = frame(cx, win.1);
+        assert!(vcx.debug_bounds("right-bar-band").is_some(), "bande peinte");
+        assert!(vcx.debug_bounds("right-bar").is_none(), "panneau fermé");
+        assert_eq!(stored_right(&fake, &win.0), None);
+    }
+
+    /// Ouverte, largeur 300 : `ui.windows` porte `right` 500 ms après, pas avant ; après une
+    /// relance, la barre revient ouverte, à 300 px.
+    #[gpui::test]
+    fn toggle_persists_in_windows_doc(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (link, win) = launched_win(cx, &fake);
+        let before = sets(&fake);
+        bar(cx, &win).update(cx, |b, cx| {
+            b.toggle(cx);
+            b.set_width(300., cx);
+        });
+        cx.executor()
+            .advance_clock(WINDOWS_SAVE_DELAY - Duration::from_millis(1));
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(sets(&fake), before, "rien avant 500 ms");
+        cx.executor().advance_clock(Duration::from_millis(1));
+        until(cx, "écrit", |_| sets(&fake) == before + 1);
+        let want = RightState {
+            open: true,
+            panel: "changes".into(),
+            width: 300.,
+        };
+        assert_eq!(stored_right(&fake, &win.0), Some(want));
+
+        // Relance : sortie, fenêtres fermées, liaison neuve, `launch` sur le même démon.
+        link.update(cx, |l, _| l.begin_quit());
+        let flush = link.update(cx, |l, cx| l.flush_all(cx));
+        let flush = cx.update(|cx| cx.foreground_executor().spawn(flush));
+        wait(cx, flush);
+        for (_, handle, _) in link.read_with(cx, |l, _| l.shells()) {
+            cx.update(|cx| handle.update(cx, |_, w, _| w.remove_window()))
+                .unwrap();
+        }
+        cx.run_until_parked();
+        drop(link);
+        cx.update(|cx| drop(cx.remove_global::<LinkHandle>()));
+        let link = cx.update(|cx| Link::install(fake.paths(), cx));
+        cx.update(|cx| crate::windows::launch(cx, |_, _| {}));
+        let again = first(cx, &link);
+        assert_eq!(again.0, win.0);
+        let state = bar(cx, &again).read_with(cx, |b, _| (b.open, b.panel, b.width));
+        assert_eq!(state, (true, Panel::Changes, 300.));
+        let mut vcx = frame(cx, again.1);
+        assert_eq!(width(&mut vcx, "right-bar"), px(300.));
+    }
+
+    /// F6 depuis la zone principale : barre fermée, la barre d'état ; ouverte, la barre de droite,
+    /// puis Maj-F6 rend la zone principale.
+    #[gpui::test]
+    fn f6_reaches_right_bar_when_open(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (_link, win) = launched_win(cx, &fake);
+        let shell = win.2.clone();
+        let mut vcx = frame(cx, win.1);
+        vcx.update(|window, _| window.activate_window());
+        let from_main = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| {
+                let main = shell.read(cx).region(Region::Main).clone();
+                window.focus(&main, cx);
+            });
+            vcx.run_until_parked();
+            vcx.simulate_keystrokes("f6");
+            vcx.run_until_parked();
+            focused(&shell, vcx)
+        };
+        assert_eq!(
+            from_main(&mut vcx),
+            Some(Region::StatusBar),
+            "fermée : sautée"
+        );
+        let right = bar(cx, &win);
+        let mut vcx = frame(cx, win.1);
+        right.update(&mut vcx, |b, cx| b.toggle(cx));
+        vcx.run_until_parked();
+        assert_eq!(from_main(&mut vcx), Some(Region::RightBar));
+        vcx.simulate_keystrokes("shift-f6");
+        vcx.run_until_parked();
+        assert_eq!(focused(&shell, &mut vcx), Some(Region::Main));
+    }
+
+    /// Fenêtre d'onglets restaurée (J4c, tâche 4) : aucune barre de droite, rien de peint ; la
+    /// complète en a une.
+    #[gpui::test]
+    fn no_right_bar_in_tab_window(cx: &mut TestAppContext) {
+        const LAB: &str = r#"{"v":2,"tabs":[{"id":"t-l1","tree":{"terminal":"l1","active":true}},
+            {"id":"t-l2","window":"w-2","tree":{"terminal":"l2","active":true}}],"active":"t-l1"}"#;
+        const DOC: &str = r#"{"windows":[{"id":"w-1","kind":"full","space":"lab",
+            "bounds":{"x":40,"y":60,"w":1000,"h":700},"state":"windowed"},
+            {"id":"w-2","kind":"tabs","space":"lab","active_tab":"t-l2",
+            "bounds":{"x":80,"y":90,"w":700,"h":500},"state":"windowed"}]}"#;
+        let fake = Fake::new(
+            cx,
+            &[("ws:lab", LAB), ("ui.windows", DOC)],
+            vec![in_space("l1", "lab"), in_space("l2", "lab")],
+        );
+        let link = launched(cx, &fake);
+        until(cx, "deux fenêtres", |cx| {
+            link.read_with(cx, |l, _| l.shells().len() == 2)
+        });
+        let wins = link.read_with(cx, |l, _| l.shells());
+        let (full, tabs) = (&wins[0], &wins[1]);
+        assert_eq!(tabs.2.read_with(cx, |s, _| s.kind), WinKind::Tabs);
+        assert!(full.2.read_with(cx, |s, _| s.right_bar.is_some()));
+        assert!(tabs.2.read_with(cx, |s, _| s.right_bar.is_none()));
+        let mut vcx = frame(cx, tabs.1);
+        assert!(vcx.debug_bounds("right-bar-band").is_none());
+        // ⌘L (tâche 12) n'y fait rien.
+        vcx.simulate_keystrokes(TOGGLE_RIGHT);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("right-bar").is_none());
+        assert!(tabs.2.read_with(cx, |s, _| s.right_bar.is_none()));
+    }
+
+    /// ⌘L (Ctrl+Maj+L hors macOS) : la barre de droite s'ouvre et prend le focus ; encore, elle se
+    /// ferme et le focus revient à la zone principale.
+    #[gpui::test]
+    fn cmd_l_toggles_right_bar(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (_link, win) = launched_win(cx, &fake);
+        let shell = win.2.clone();
+        let mut vcx = frame(cx, win.1);
+        vcx.update(|window, cx| {
+            let main = shell.read(cx).region(Region::Main).clone();
+            window.focus(&main, cx);
+        });
+        vcx.simulate_keystrokes(TOGGLE_RIGHT);
+        vcx.run_until_parked();
+        assert!(bar(cx, &win).read_with(cx, |b, _| b.open), "ouverte");
+        let mut vcx = frame(cx, win.1);
+        assert!(vcx.debug_bounds("right-bar").is_some());
+        assert_eq!(focused(&shell, &mut vcx), Some(Region::RightBar));
+        vcx.simulate_keystrokes(TOGGLE_RIGHT);
+        vcx.run_until_parked();
+        assert!(!bar(cx, &win).read_with(cx, |b, _| b.open), "fermée");
+        let mut vcx = frame(cx, win.1);
+        assert_eq!(focused(&shell, &mut vcx), Some(Region::Main));
+    }
+
+    /// La bande au clavier : son onglet « Modifications » est un arrêt de tabulation ; Entrée
+    /// (appui puis relâche) ouvre la barre.
+    #[gpui::test]
+    fn band_reachable_by_keyboard(cx: &mut TestAppContext) {
+        use crate::test_support::a11y_tree;
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (_link, win) = launched_win(cx, &fake);
+        let mut vcx = frame(cx, win.1);
+        vcx.update(|window, _| window.activate_window());
+        vcx.simulate_accessibility_activation();
+        let mut reached = false;
+        for _ in 0..80 {
+            vcx.simulate_keystrokes("tab");
+            let mut f = frame(cx, win.1);
+            let (nodes, focus) = a11y_tree(&mut f);
+            let node = focus.and_then(|k| nodes.get(&k).cloned());
+            let tab = node.is_some_and(|n| {
+                n["aria"]["label"].as_str() == Some(Panel::Changes.label())
+                    && n["aria"]["role"] == "Tab"
+            });
+            if tab {
+                reached = true;
+                let enter = gpui::Keystroke::parse("enter").unwrap();
+                f.simulate_event(gpui::KeyDownEvent {
+                    keystroke: enter.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                });
+                f.simulate_event(gpui::KeyUpEvent { keystroke: enter });
+                f.run_until_parked();
+                break;
+            }
+        }
+        assert!(reached, "l'onglet de la bande, atteint par Tab");
+        assert!(bar(cx, &win).read_with(cx, |b, _| b.open), "Entrée l'ouvre");
+    }
+
+    /// ⌘Z (Ctrl-Z hors macOS) dans la liste du panneau : `GitUndo { dry_run }` ; dans le message,
+    /// l'annulation du texte, aucune requête.
+    #[gpui::test]
+    fn cmd_z_undoes_in_panel_but_not_in_message(cx: &mut TestAppContext) {
+        use crate::source_control::tests::{git_fake, opened, painted, select, set_status};
+        use nyris_protocol::v1::request::Method;
+        let undo = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        let fake = git_fake(cx);
+        set_status(&fake, Vec::new());
+        let o = opened(cx, &fake);
+        let dry_runs = |fake: &Fake| {
+            fake.sent(|m| match m {
+                Method::GitUndo(u) => Some(u.dry_run),
+                _ => None,
+            })
+        };
+        let mut vcx = painted(cx, &o);
+        let message = o.panel.read_with(&vcx, |p, _| p.message.clone());
+        vcx.update(|window, cx| message.update(cx, |s, cx| s.focus(window, cx)));
+        vcx.run_until_parked();
+        vcx.simulate_input("ab");
+        vcx.simulate_keystrokes(undo);
+        vcx.run_until_parked();
+        let text = message.read_with(&vcx, |s, _| s.value().to_string());
+        assert_ne!(text, "ab", "le texte est annulé");
+        barrier(cx, &fake.conn);
+        assert!(
+            dry_runs(&fake).is_empty(),
+            "aucune requête depuis le message"
+        );
+        let mut vcx = painted(cx, &o);
+        select(&mut vcx, &o, "staged");
+        vcx.simulate_keystrokes(undo);
+        until(cx, "annulation demandée", |_| dry_runs(&fake) == [true]);
+    }
+
+    /// À 200 % : bande peinte 80 px, largeur enregistrée 320 peinte 640, barre de gauche 280
+    /// peinte 560 ; `ui.windows` non réécrit par le zoom.
+    #[gpui::test]
+    fn right_bar_scales_with_zoom(cx: &mut TestAppContext) {
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (link, win) = launched_win(cx, &fake);
+        cx.simulate_window_resize(win.1, size(px(2000.), px(1000.)));
+        bar(cx, &win).update(cx, |b, cx| b.toggle(cx));
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        let written = sets(&fake);
+        let mut vcx = frame(cx, win.1);
+        assert_eq!(width(&mut vcx, "right-bar-band"), px(40.));
+        assert_eq!(width(&mut vcx, "right-bar"), px(320.));
+        assert_eq!(width(&mut vcx, "sidebar-panel"), px(280.));
+        vcx.update(|_, cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        let mut vcx = frame(cx, win.1);
+        assert_eq!(width(&mut vcx, "right-bar-band"), px(80.));
+        assert_eq!(width(&mut vcx, "right-bar"), px(640.));
+        assert_eq!(width(&mut vcx, "sidebar-panel"), px(560.));
+        assert_eq!(bar(cx, &win).read_with(cx, |b, _| b.width), 320.);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY * 2);
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(sets(&fake), written, "ui.windows non réécrit");
+    }
+
+    /// Poignée de la barre de droite glissée de 200 px à 200 %, barre de gauche fermée : la largeur
+    /// relâchée enregistrée à 100 % ((640 + 200) / 2 = 420), une seule écriture d'`ui.windows` ; la
+    /// largeur de la barre de gauche, fermée, reste la sienne.
+    #[gpui::test]
+    fn right_handle_release_writes_width_at_100(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point};
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (link, win) = launched_win(cx, &fake);
+        cx.simulate_window_resize(win.1, size(px(2000.), px(1000.)));
+        bar(cx, &win).update(cx, |b, cx| b.toggle(cx));
+        crate::windows::tests::in_win(cx, &win, |s, w, cx| s.toggle_sidebar(w, cx));
+        cx.update(|cx| nyris_ui::zoom::set_ui_zoom(2.0, cx));
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        let written = sets(&fake);
+        let projects = win.2.read_with(cx, |s, _| s.projects.clone());
+        let left = projects.read_with(cx, |m, _| m.state().width);
+        let mut vcx = frame(cx, win.1);
+        assert_eq!(width(&mut vcx, "right-bar"), px(640.));
+        let edge = vcx.debug_bounds("right-bar").unwrap().left();
+        let (y, none) = (px(400.), Modifiers::default());
+        vcx.simulate_mouse_down(point(edge - px(2.), y), MouseButton::Left, none);
+        vcx.simulate_mouse_move(point(edge - px(10.), y), Some(MouseButton::Left), none);
+        vcx.simulate_mouse_move(point(edge - px(200.), y), Some(MouseButton::Left), none);
+        vcx.simulate_mouse_up(point(edge - px(200.), y), MouseButton::Left, none);
+        vcx.run_until_parked();
+        assert_eq!(bar(cx, &win).read_with(cx, |b, _| b.width), 420.);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        until(cx, "écrit", |_| sets(&fake) > written);
+        settled(cx, &link);
+        assert_eq!(sets(&fake), written + 1, "une écriture");
+        assert_eq!(stored_right(&fake, &win.0).map(|r| r.width), Some(420.));
+        assert_eq!(projects.read_with(cx, |m, _| m.state().width), left);
+    }
+
+    /// Fenêtre de 1000 px à 100 %, barre de gauche ouverte (280) : la poignée tirée tout à gauche
+    /// s'arrête au maximum, 1000 − 320 − 280 − bande de 40 = 360, enregistré tel quel.
+    #[gpui::test]
+    fn right_width_max_counts_the_band(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point};
+        let fake = Fake::new(cx, &[], Vec::new());
+        let (link, win) = launched_win(cx, &fake);
+        cx.simulate_window_resize(win.1, size(px(1000.), px(700.)));
+        bar(cx, &win).update(cx, |b, cx| b.toggle(cx));
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        let mut vcx = frame(cx, win.1);
+        assert_eq!(width(&mut vcx, "sidebar-panel"), px(280.));
+        let edge = vcx.debug_bounds("right-bar").unwrap().left();
+        let (y, none) = (px(400.), Modifiers::default());
+        let far = px(300.);
+        vcx.simulate_mouse_down(point(edge - px(2.), y), MouseButton::Left, none);
+        vcx.simulate_mouse_move(point(edge - px(10.), y), Some(MouseButton::Left), none);
+        vcx.simulate_mouse_move(point(far, y), Some(MouseButton::Left), none);
+        vcx.simulate_mouse_up(point(far, y), MouseButton::Left, none);
+        vcx.run_until_parked();
+        assert_eq!(bar(cx, &win).read_with(cx, |b, _| b.width), 360.);
+        cx.executor().advance_clock(WINDOWS_SAVE_DELAY);
+        cx.run_until_parked();
+        settled(cx, &link);
+        assert_eq!(stored_right(&fake, &win.0).map(|r| r.width), Some(360.));
+    }
+
+    /// Démon J4 (`layout.tabs.v1` sans `git.v1`) : barre absente, même ouverte ; un toast « Démon
+    /// trop ancien : git indisponible » avec « Redémarrer le démon ».
+    #[gpui::test]
+    fn old_daemon_hides_right_bar(cx: &mut TestAppContext) {
+        let fake = Fake::with(cx, &J4, &[], Vec::new());
+        let (shell, cx) = super::tests::setup(cx, "[]");
+        let link = cx.update(|_, cx| Link::global(cx)).unwrap();
+        link.update(cx, |l, cx| {
+            for load in l.connected(fake.conn.clone(), false, cx) {
+                load.detach();
+            }
+        });
+        until(cx, "prête", |cx| link.read_with(cx, |l, _| l.ready()));
+        super::tests::frame(cx);
+        assert!(cx.debug_bounds("right-bar-band").is_none());
+        crate::daemon_link::OLD_DAEMON_TOASTS.with(|t| {
+            assert_eq!(*t.borrow(), [crate::daemon_link::NO_GIT]);
+        });
+        // D'autres toasts peuvent paraître (harnais sans réglages) : seul celui-ci compte.
+        assert!(cx.debug_bounds("restart-daemon").is_some());
+        let right = shell.read_with(cx, |s, _| s.right_bar.clone()).unwrap();
+        right.update(cx, |b, cx| b.toggle(cx));
+        super::tests::frame(cx);
+        assert!(cx.debug_bounds("right-bar").is_none());
+        assert!(cx.debug_bounds("right-bar-band").is_none());
     }
 }

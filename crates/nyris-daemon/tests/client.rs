@@ -110,10 +110,78 @@ async fn concurrent_ensure_single_daemon() {
     first.shutdown().await.unwrap();
 }
 
+/// Fin d'un test : un démon qui tient son verrou de vie sans répondre encore (base qui s'ouvre sur
+/// une machine lente, test déjà en échec) est attendu jusqu'à ce qu'il le rende, au lieu de
+/// survivre au test (parent 1, `NYRIS_HOME` effacé). Le verrou est tenu ici 1,5 s à sa place.
+#[test]
+fn stop_daemons_waits_for_a_daemon_holding_its_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::from_home(dir.path().to_path_buf()).unwrap();
+    std::fs::create_dir_all(paths.lock_path().parent().unwrap()).unwrap();
+    let held = nyris_runtime::endpoint::lock(&paths.lock_path()).unwrap();
+    let hold = Duration::from_millis(1500);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(hold);
+        drop(held);
+    });
+    let started = Instant::now();
+    common::stop_daemons(&paths);
+    assert!(started.elapsed() >= hold, "{:?}", started.elapsed());
+    release.join().unwrap();
+}
+
+/// `daemon_bin` remplacé par un script `sh` exécutable qui lance `body`.
+#[cfg(unix)]
+fn script(home: &Home, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = home.paths.data_dir.join("demon.sh");
+    std::fs::create_dir_all(&home.paths.data_dir).unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// Démon lent à démarrer (machine chargée, CI Windows) : 6 s avant le vrai binaire, plus que les 5 s
+/// accordées à un démon dont rien ne dit qu'il démarre. Les deux clients l'attendent tant qu'il vit, y
+/// compris celui dont le démon s'efface devant l'autre (« déjà lancé ») ; un seul démon.
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_daemon_start_is_awaited_while_it_lives() {
+    let home = Home::new().await;
+    let slow = script(
+        &home,
+        &format!("sleep 6\nexec '{}' \"$@\"", daemon_bin().display()),
+    );
+    let ensure = || ensure_daemon_with(&home.paths, ClientKind::Cli, &slow);
+    let (a, b) = tokio::join!(ensure(), ensure());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let pid = a.status().await.unwrap().pid;
+    assert_eq!(b.status().await.unwrap().pid, pid);
+    a.shutdown().await.unwrap();
+}
+
+/// Démon sorti en échec : pas d'attente prolongée, l'erreur vient après les 5 s ordinaires.
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_daemon_start_is_not_awaited() {
+    let home = Home::new().await;
+    let failing = script(&home, "exit 1");
+    let started = Instant::now();
+    let got = ensure_daemon_with(&home.paths, ClientKind::Cli, &failing).await;
+    assert!(
+        matches!(got, Err(ClientError::StartTimeout { .. })),
+        "{got:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 /// Un démon qui s'arrête : le premier essai entre dans la file d'attente du
 /// socket puis voit l'EOF ; les suivants sont refusés. `ensure` doit alors
-/// lancer un démon, qui finit par répondre. Son délai de 5 s peut expirer sous
-/// charge avant la réponse : toléré, on attend alors le socket du démon lancé.
+/// lancer un démon, qui finit par répondre.
 #[cfg(unix)]
 #[tokio::test]
 async fn ensure_starts_daemon_after_attempt_on_stopping_one() {
@@ -130,28 +198,10 @@ async fn ensure_starts_daemon_after_attempt_on_stopping_one() {
         drop(stream);
     });
 
-    // Sous charge, le démon lancé peut répondre après les 5 s d'`ensure` : on attend alors le signal
-    // réel (le socket répond), 30 s au plus. Sans démon lancé par `ensure`, rien ne répondrait.
-    let conn = match ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin()).await {
-        Ok(conn) => conn,
-        Err(ClientError::StartTimeout { .. }) => {
-            // Un démon qui répond aussitôt : `ensure` a abandonné alors qu'il était là.
-            let first = connect(&home.paths, ClientKind::Cli).await;
-            assert!(
-                first.is_err(),
-                "`ensure` a abandonné un démon qui répondait"
-            );
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                if let Ok(conn) = connect(&home.paths, ClientKind::Cli).await {
-                    break conn;
-                }
-                assert!(Instant::now() < deadline, "aucun démon lancé par `ensure`");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-        Err(e) => panic!("{e:?}"),
-    };
+    // Le démon lancé par `ensure` est attendu tant qu'il démarre, même sous charge.
+    let conn = ensure_daemon_with(&home.paths, ClientKind::Cli, daemon_bin())
+        .await
+        .unwrap();
     stopping.join().unwrap();
     assert_ne!(conn.status().await.unwrap().pid, std::process::id());
     conn.shutdown().await.unwrap();
