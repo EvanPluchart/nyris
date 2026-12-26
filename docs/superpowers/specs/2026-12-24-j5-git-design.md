@@ -882,7 +882,11 @@ contenu ; les opérations longues rendent `OperationStarted` (réponse 16).
   cherry-pick, revert, stash (remiser, appliquer, restaurer, supprimer), tag créé ou supprimé, abandon, tirer (sa
   partie locale).
 - **Annuler** (⌘Z dans Modifications et le graphe, bouton « Annuler : <libellé> » dans un toast de 8 s après chaque
-  opération, commande de palette). `GitUndo { dry_run }` montre d'abord ce qui sera fait :
+  opération, commande de palette). **Erratum J5a final** : en J5a, le toast suit un commit, une modification du
+  dernier commit ou un abandon ; les autres opérations s'annulent par ⌘Z, le menu « Git » ou la palette, et leur
+  toast vient en J5c. Pourquoi : un tirer déjà à jour ou un remisage sans rien à remiser n'écrit aucune ligne au
+  journal, et le toast lit la dernière ligne : il proposerait d'annuler le commit d'avant.
+  `GitUndo { dry_run }` montre d'abord ce qui sera fait :
 
   | Opération | Annulation |
   |---|---|

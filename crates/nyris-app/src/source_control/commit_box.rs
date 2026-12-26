@@ -5,7 +5,7 @@
 
 use gpui::{App, Context, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -116,9 +116,9 @@ impl ScPanel {
                 h_flex()
                     .gap(scaled(2., cx))
                     .child(
+                        // Sans `.primary()` : l'ambre reste au focus (Atelier).
                         Button::new("scm-commit")
                             .label("Valider")
-                            .primary()
                             .small()
                             .flex_1()
                             .disabled(blocked)

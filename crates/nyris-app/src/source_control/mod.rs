@@ -905,7 +905,10 @@ pub(crate) fn undo_toast(space: &str, cx: &mut App) {
             };
             struct UndoToast;
             let shown = UNDO_SHOWN.fetch_add(1, Ordering::SeqCst) + 1;
-            let text = format!("Annuler : {}", plan.label);
+            let text = format!(
+                "Annuler : {}",
+                crate::terminal::hyperlink::display(&plan.label)
+            );
             let note =
                 Notification::info(text.clone())
                     .id::<UndoToast>()
@@ -956,13 +959,16 @@ pub(crate) fn undo(space: &str, window: &mut Window, cx: &mut App) {
             let got = task.await;
             cx.update(|window, cx| match got {
                 Ok(plan) => {
-                    let mut text = plan.steps.join("\n");
+                    // Noms de référence et sujet viennent du dépôt : sans caractère caché.
+                    let display = crate::terminal::hyperlink::display;
+                    let steps: Vec<String> = plan.steps.iter().map(|s| display(s)).collect();
+                    let mut text = steps.join("\n");
                     if plan.already_pushed {
                         text.push_str(
                             "\nCe commit est déjà poussé : l'annuler demandera de forcer",
                         );
                     }
-                    let title = format!("Annuler : {}", plan.label);
+                    let title = format!("Annuler : {}", display(&plan.label));
                     confirm(window, cx, title, text, "Annuler l'action", move |_, cx| {
                         undo_run(&ws, cx)
                     });

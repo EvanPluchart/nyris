@@ -475,8 +475,8 @@ fn undo_confirms_with_plan(cx: &mut TestAppContext) {
     fake.reply(
         "GitUndo",
         response::Result::UndoPlan(v1::UndoPlan {
-            label: "Commit « x »".into(),
-            steps: vec!["HEAD remis sur abc123".into(), "Index rendu".into()],
+            label: "Commit « x\u{202e} »".into(),
+            steps: vec!["HEAD remis sur abc123".into(), "Index\u{200b} rendu".into()],
             already_pushed: true,
             ..Default::default()
         }),
@@ -493,8 +493,9 @@ fn undo_confirms_with_plan(cx: &mut TestAppContext) {
     vcx.update(|window, cx| undo("lab", window, cx));
     until(&mut vcx, "confirmation", |_| !confirms().is_empty());
     let (title, text) = confirms().remove(0);
-    assert_eq!(title, "Annuler : Commit « x »");
-    assert!(text.contains("HEAD remis sur abc123") && text.contains("Index rendu"));
+    // Noms de référence et sujet montrés sans caractère caché.
+    assert_eq!(title, "Annuler : Commit « x\\u{202e} »");
+    assert!(text.contains("HEAD remis sur abc123") && text.contains("Index\\u{200b} rendu"));
     assert!(text.contains("déjà poussé"), "{text}");
     let mut vcx = frame(cx, o.win.1);
     click(&mut vcx, "scm-confirm-ok");
@@ -1102,7 +1103,7 @@ fn commit_ok_then_push_rejected(cx: &mut TestAppContext) {
     fake.reply(
         "GitUndo",
         response::Result::UndoPlan(v1::UndoPlan {
-            label: "Commit « Corrige x »".into(),
+            label: "Commit « Corrige x\u{200b} »".into(),
             ..Default::default()
         }),
     );
@@ -1115,7 +1116,7 @@ fn commit_ok_then_push_rejected(cx: &mut TestAppContext) {
         toasts().iter().any(|t| t.ends_with("[Tirer puis pousser]"))
     });
     until(cx, "annuler", |_| {
-        toasts().contains(&"Annuler : Commit « Corrige x »".to_owned())
+        toasts().contains(&"Annuler : Commit « Corrige x\\u{200b} »".to_owned())
     });
     let m = cx.update(|cx| model_of("lab", cx)).unwrap();
     let (committing, committed, error) =

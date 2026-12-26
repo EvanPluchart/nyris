@@ -301,11 +301,12 @@ impl ScPanel {
         let list = uniform_list(
             "scm-list",
             count,
-            cx.processor(move |panel, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |panel, range: std::ops::Range<usize>, window, cx| {
+                let focused = panel.list_focus.is_focused(window);
                 range
                     .map(|ix| {
                         let line = &lines[ix];
-                        panel.render_line(line, ix, &all, &space, &sides, cx)
+                        panel.render_line(line, ix, &all, &space, &sides, focused, cx)
                     })
                     .collect::<Vec<_>>()
             }),
@@ -382,6 +383,7 @@ impl ScPanel {
             .context_menu(entry_menu_of(cx.entity().downgrade()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_line(
         &self,
         line: &Line,
@@ -389,9 +391,15 @@ impl ScPanel {
         all: &Sections,
         space: &str,
         sides: &(String, String),
+        focused: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let (focused_bg, hover_bg) = (cx.theme().list_active, cx.theme().secondary_hover);
+        // Ambre seulement au focus (Atelier) : liste sans focus, la ligne choisie reste graphite.
+        let selected_bg = match focused {
+            true => cx.theme().list_active,
+            false => cx.theme().secondary,
+        };
+        let hover_bg = cx.theme().secondary_hover;
         let key = line.key();
         let is_selected = self.selected.as_deref() == Some(key.as_str());
         let group: gpui::SharedString = format!("scm-line-{ix}").into();
@@ -423,7 +431,7 @@ impl ScPanel {
             .pr(scaled(4., cx))
             .gap(scaled(6., cx))
             .text_sm()
-            .when(is_selected, |el| el.bg(focused_bg))
+            .when(is_selected, |el| el.bg(selected_bg))
             .hover(move |el| el.bg(hover_bg))
             .on_click({
                 let key = select_key.clone();
