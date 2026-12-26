@@ -110,8 +110,26 @@ fn ensure_atelier_registered(cx: &mut App) {
         return;
     }
     ThemeRegistry::global_mut(cx)
-        .load_themes_from_str(ATELIER_THEMES)
+        .load_themes_from_str(&with_syntax_palettes(ATELIER_THEMES))
         .expect("atelier.json est valide (testé dans contrast.rs)");
+}
+
+/// `atelier.json` sans bloc `highlight` : sans lui, `apply_config` garde la palette installée avant
+/// (« Default Light » de `gpui_kit::init`), peinte alors sur le graphite. Chaque thème reçoit la
+/// palette du kit de son mode, que `apply_config` installe à chaque changement de mode.
+fn with_syntax_palettes(themes: &str) -> String {
+    use gpui_kit::component::highlighter::HighlightTheme;
+    let mut set: serde_json::Value =
+        serde_json::from_str(themes).expect("atelier.json est du JSON");
+    for theme in set["themes"].as_array_mut().into_iter().flatten() {
+        let palette = match theme["mode"].as_str() {
+            Some("dark") => HighlightTheme::default_dark(),
+            _ => HighlightTheme::default_light(),
+        };
+        let style = serde_json::to_value(&palette.style).expect("palette du kit");
+        theme["highlight"] = style;
+    }
+    set.to_string()
 }
 
 #[cfg(test)]
@@ -147,6 +165,43 @@ mod tests {
         cx.executor().allow_parking();
         cx.update(|cx| init(cx, choice, themes_dir));
         cx.run_until_parked();
+    }
+
+    /// Couleurs de la palette syntaxique du thème courant (chaque `color` du style), en octets RGBA.
+    fn syntax_colors(cx: &App) -> Vec<(String, [u8; 4])> {
+        let style = serde_json::to_value(&cx.theme().highlight_theme.style.syntax).unwrap();
+        let serde_json::Value::Object(tokens) = style else {
+            panic!("palette : {style}");
+        };
+        tokens
+            .into_iter()
+            .filter_map(|(name, v)| {
+                let color: gpui_kit::Hsla = serde_json::from_value(v.get("color")?.clone()).ok()?;
+                Some((name, rgb_u8(color)))
+            })
+            .collect()
+    }
+
+    /// Atelier Sombre (spec §5.20) : chaque couleur de la coloration syntaxique tient 4,5:1 sur le
+    /// fond `#0e0f11`, y compris après un aller-retour par le mode clair.
+    #[gpui::test]
+    fn dark_syntax_palette_contrast(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        init_and_settle(cx, ThemeChoice::Dark, dir.path());
+        cx.update(|cx| {
+            set_theme_choice(ThemeChoice::Light, None, cx);
+            set_theme_choice(ThemeChoice::Dark, None, cx);
+        });
+        cx.update(|cx| {
+            let colors = syntax_colors(cx);
+            assert!(colors.len() > 20, "{colors:?}");
+            let bg = [0x0e, 0x0f, 0x11];
+            let low: Vec<_> = colors
+                .iter()
+                .filter(|(_, [r, g, b, _])| crate::contrast::ratio([*r, *g, *b], bg) < 4.5)
+                .collect();
+            assert!(low.is_empty(), "sous 4,5:1 sur #0e0f11 : {low:?}");
+        });
     }
 
     #[gpui::test]
