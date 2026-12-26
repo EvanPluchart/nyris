@@ -80,6 +80,13 @@ pub(crate) fn make_view(
     }
 }
 
+/// Focus d'une vue à l'ouverture ou à l'activation de son onglet : sa liste, pas sa place (sinon ↓
+/// n'y arrive pas) ; `None` : la place.
+pub(crate) fn view_focus(view: &AnyView, cx: &App) -> Option<FocusHandle> {
+    let diff = view.clone().downcast::<DiffTab>().ok()?;
+    Some(diff.read(cx).focus_target(cx))
+}
+
 /// Titre propre d'une vue, tiré de sa seule feuille ; `None` : repli sur `kind_label`.
 pub(crate) fn view_title(kind: &str, extra: &Map<String, Value>) -> Option<String> {
     match kind {

@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Task, Window, div, prelude::*,
+    App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, IntoElement,
+    ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div, prelude::*,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
@@ -166,6 +166,9 @@ pub(crate) struct DiffTab {
     _debounce: Task<()>,
     _state: Vec<Subscription>,
     _link: Option<Subscription>,
+    /// Focus de la vue tant que la liste n'existe pas (lecture en cours) ; passé à la liste dès qu'elle
+    /// est là (`focus_target`).
+    focus: gpui::FocusHandle,
     _load: Task<()>,
     _doc: Subscription,
 }
@@ -294,6 +297,7 @@ impl DiffTab {
             _debounce: Task::ready(()),
             _state: Vec::new(),
             _link: link,
+            focus: cx.focus_handle(),
             _load: Task::ready(()),
             _doc: observe,
         };
@@ -1248,6 +1252,15 @@ impl DiffTab {
 
     /// Saisie d'une note ouverte ou fermée (tâche 8) ; fermée (« Annuler », envoi) : le lot et la
     /// relecture qui attendaient passent.
+    /// Ce qui prend le focus quand l'onglet s'ouvre ou redevient actif : la liste du diff, sinon la
+    /// vue (qui le lui passe dès qu'elle existe).
+    pub(crate) fn focus_target(&self, cx: &App) -> gpui::FocusHandle {
+        match &self.state {
+            Some(state) => state.read(cx).focus_handle(cx),
+            None => self.focus.clone(),
+        }
+    }
+
     // La saisie d'une note arrive en tâche 8 ; d'ici là, seuls les tests l'ouvrent.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_note_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -2083,8 +2096,15 @@ impl Render for DiffTab {
                 .text_xs()
                 .text_color(muted)
         });
+        // Focus donné à la vue avant que la liste n'existe : il passe à la liste (↓, Pg.suiv).
+        if let Some(state) = &self.state
+            && self.focus.is_focused(window)
+        {
+            state.read(cx).focus_handle(cx).focus(window, cx);
+        }
         v_flex()
             .key_context("Diff")
+            .track_focus(&self.focus)
             .size_full()
             .bg(cx.theme().background)
             .on_action(cx.listener(|t, _: &DiffNextHunk, _, cx| t.step_hunk(true, cx)))
@@ -2908,6 +2928,39 @@ pub(crate) mod tests {
                 })
             })
         });
+    }
+
+    /// Onglet de diff ouvert, puis redevenu actif : ↓ atteint la liste (le focus est sur elle, pas
+    /// seulement sur sa place).
+    #[gpui::test]
+    fn arrow_keys_reach_list(cx: &mut TestAppContext) {
+        // 100 lignes ajoutées : rien à replier, la liste défile.
+        let mut text = String::from(
+            "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -0,0 +1,100 @@\n",
+        );
+        (1..=100).for_each(|i| text.push_str(&format!("+line {i}\n")));
+        let patch = response::Result::DiffPatch(v1::DiffPatch {
+            path: "src/app.rs".into(),
+            body: Some(v1::diff_patch::Body::Text(text)),
+            ..Default::default()
+        });
+        let d = diff_fake(cx, LEAF, vec![patch]);
+        let t = tab(cx, &d);
+        until(cx, "lu", |cx| t.read_with(cx, |t, _| t.state.is_some()));
+        let area = d.win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        let down = |cx: &mut TestAppContext| {
+            let before = top(cx, &d, &t).map(|p| p.line());
+            let mut vcx = painted(cx, &d);
+            vcx.simulate_keystrokes("down down down down");
+            painted(cx, &d);
+            let after = top(cx, &d, &t).map(|p| p.line());
+            assert!(after > before, "{before:?} → {after:?}");
+        };
+        down(cx);
+        let mut vcx = painted(cx, &d);
+        vcx.update(|window, cx| area.update(cx, |a, cx| a.activate("t-l1".into(), window, cx)));
+        vcx.update(|window, cx| area.update(cx, |a, cx| a.activate("t-v-1".into(), window, cx)));
+        down(cx);
     }
 
     /// 30 fichiers : 6 lus à l'ouverture ; la liste mène au fichier 10, ceux jusqu'au 15 sont lus.

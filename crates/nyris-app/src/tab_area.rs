@@ -467,9 +467,13 @@ impl TabArea {
             Some(view) => view.read(cx).focus_handle().clone(),
             None => {
                 let leaf = self.tree(cx).and_then(Node::active_leaf);
-                match leaf.and_then(|id| self.slots.get(id)) {
-                    Some((handle, _)) => handle.clone(),
-                    None => return false,
+                let inner = leaf
+                    .and_then(|id| self.leaf_views.get(id))
+                    .and_then(|view| crate::view_slot::view_focus(view, cx));
+                match (inner, leaf.and_then(|id| self.slots.get(id))) {
+                    (Some(handle), Some(_)) => handle,
+                    (_, Some((handle, _))) => handle.clone(),
+                    (_, None) => return false,
                 }
             }
         };
