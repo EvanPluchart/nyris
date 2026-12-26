@@ -2,9 +2,9 @@
 //! `worktree-history-file-path.ts`, `terminal-history-id.ts`, commit aa011193), Copyright (c) 2026 Lovecast
 //! Inc., MIT (voir `THIRD_PARTY_NOTICES.md`). L'identifiant d'espace (UUID) sert de clé tel quel, sans hachage.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::db::Db;
+use crate::db::WorkspaceRow;
 
 /// `terminal.history_scope` de `settings.json` : `workspace` (défaut) ou `global`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,8 +30,12 @@ pub(crate) const DIR: &str = "history";
 /// Ménage des historiques : au démarrage du démon, puis à cet intervalle.
 pub(crate) const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
-/// Dossier d'espace effacé 30 jours après `gone_at` (spec §5.16).
+/// Dossier d'espace effacé 30 jours après `gone_at` ou la suppression (spec §5.16).
 const KEEP_GONE_MS: i64 = 30 * 24 * 3600 * 1000;
+/// Dans le dossier d'un espace : date (ms) où le ménage l'a vu absent de la base la première fois.
+const GONE: &str = "gone";
+/// Dans le dossier d'un espace : dossier de données de fish du terminal, où est sa session.
+const FISH: &str = "fish";
 /// Préfixe des sessions fish de Nyris (Orca : `orca_`).
 const FISH_PREFIX: &str = "nyris_";
 
@@ -62,7 +66,8 @@ fn is_uuid(id: &str) -> bool {
 /// `NYRIS_HISTFILE`, le `HISTFILE` qui lui est égal, un `fish_history` en `nyris_`. Puis, pour un espace
 /// (`workspace_id`) et `Scope::Workspace`, sans `HISTFILE` (ou `fish_history`) laissé par l'utilisateur :
 /// zsh et bash écrivent dans `<root>/<workspace_id>/<shell>_history` (dossier créé en 0700 ; en échec,
-/// rien), fish dans sa session `nyris_<id sans tirets>`. Autres shells : rien.
+/// rien), fish dans sa session `nyris_<id sans tirets>` (son dossier de données, d'après `XDG_DATA_HOME` ou
+/// `HOME` du terminal comme fish, noté dans `<root>/<workspace_id>/fish` pour le ménage). Autres shells : rien.
 pub(crate) fn apply(
     env: &mut Vec<String>,
     shell: &str,
@@ -87,6 +92,23 @@ pub(crate) fn apply(
         .find(|k| shell.starts_with(k));
     match kind {
         Some("fish") if last(env, "fish_history").is_none() => {
+            if let Some(data) = fish_dir(env) {
+                let dir = root.join(id);
+                let noted = crate::private::dir(&dir).and_then(|()| {
+                    let mut file = crate::private::open(
+                        &dir.join(FISH),
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true),
+                    )?;
+                    std::io::Write::write_all(&mut file, data.as_os_str().as_encoded_bytes())
+                });
+                if let Err(e) = noted {
+                    tracing::warn!(dir = %dir.display(), error = %e, "fish history not recorded");
+                    return;
+                }
+            }
             env.push(format!("fish_history={FISH_PREFIX}{}", id.replace('-', "")));
         }
         Some(kind @ ("zsh" | "bash")) if last(env, "HISTFILE").is_none() => {
@@ -104,10 +126,25 @@ pub(crate) fn apply(
     }
 }
 
-/// Efface sous `root` le dossier d'un espace absent de `db`, ou disparu (`gone_at`) depuis plus de 30
-/// jours (`now`, en ms). Seuls les dossiers nommés d'un UUID sont touchés ; base illisible : rien. Les
-/// dossiers sont listés avant la lecture de la base : un espace créé entre-temps y figure déjà.
-pub(crate) fn prune(root: &Path, db: &Db, now: i64) {
+/// Dossier de données de fish d'après l'environnement du terminal (Orca, `resolveFishHistoryDir`) :
+/// `$XDG_DATA_HOME/fish` s'il est absolu, sinon `$HOME/.local/share/fish`.
+fn fish_dir(env: &[String]) -> Option<PathBuf> {
+    let xdg = last(env, "XDG_DATA_HOME").map(str::trim).map(Path::new);
+    match xdg.filter(|x| x.is_absolute()) {
+        Some(xdg) => Some(xdg.join("fish")),
+        None => {
+            let home = last(env, "HOME").map(str::trim).filter(|h| !h.is_empty())?;
+            Some(Path::new(home).join(".local/share/fish"))
+        }
+    }
+}
+
+/// Efface sous `root` le dossier d'un espace (et sa session fish) 30 jours après son `gone_at`, ou après sa
+/// suppression : un espace absent de `workspaces` reçoit au premier passage une marque datée de `now`
+/// (`GONE`, ms), le délai court d'elle ; revenu dans la base, la marque est retirée. Seuls les dossiers
+/// nommés d'un UUID sont touchés. Un espace créé après la lecture de la base n'est que marqué : retiré
+/// au passage suivant.
+pub(crate) fn prune(root: &Path, workspaces: &[WorkspaceRow], now: i64) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -115,22 +152,52 @@ pub(crate) fn prune(root: &Path, db: &Db, now: i64) {
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter(|n| is_uuid(n))
         .collect();
-    let workspaces = match db.workspaces() {
-        Ok(w) => w,
-        Err(e) => {
-            tracing::warn!(error = %e, "history cleanup skipped: database unreadable");
-            return;
-        }
-    };
     for name in names {
-        let keep = workspaces
-            .iter()
-            .find(|w| w.id == name)
-            .is_some_and(|w| w.gone_at.is_none_or(|gone| now - gone <= KEEP_GONE_MS));
-        if keep {
+        let dir = root.join(&name);
+        let marker = dir.join(GONE);
+        let since = match workspaces.iter().find(|w| w.id == name) {
+            Some(w) => {
+                if let Err(e) = std::fs::remove_file(&marker)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(dir = %dir.display(), error = %e, "history marker not removed");
+                }
+                w.gone_at
+            }
+            None => {
+                let marked = std::fs::read_to_string(&marker).ok();
+                let marked = marked.and_then(|t| t.trim().parse::<i64>().ok());
+                if marked.is_none() {
+                    let written = crate::private::open(
+                        &marker,
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true),
+                    )
+                    .and_then(|mut f| {
+                        std::io::Write::write_all(&mut f, now.to_string().as_bytes())
+                    });
+                    if let Err(e) = written {
+                        tracing::warn!(dir = %dir.display(), error = %e, "history marker not written");
+                    }
+                }
+                marked
+            }
+        };
+        if since.is_none_or(|since| now - since < KEEP_GONE_MS) {
             continue;
         }
-        let dir = root.join(&name);
+        // Session fish notée par `apply` : le fichier exact, ordinaire, jamais un lien ni un dossier.
+        if let Ok(data) = std::fs::read_to_string(dir.join(FISH)) {
+            let file =
+                Path::new(&data).join(format!("{FISH_PREFIX}{}_history", name.replace('-', "")));
+            if std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file())
+                && let Err(e) = std::fs::remove_file(&file)
+            {
+                tracing::warn!(file = %file.display(), error = %e, "fish history not removed");
+            }
+        }
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => tracing::info!(workspace_id = name, "shell history removed"),
             Err(e) => tracing::warn!(dir = %dir.display(), error = %e, "shell history not removed"),
@@ -267,68 +334,111 @@ mod tests {
         assert_eq!(Scope::read(&settings), Scope::Workspace, "valeur invalide");
     }
 
+    const DAY: i64 = 24 * 3600 * 1000;
+
+    fn row(id: &str, gone_at: Option<i64>) -> WorkspaceRow {
+        WorkspaceRow {
+            id: id.into(),
+            gone_at,
+            ..Default::default()
+        }
+    }
+
+    fn seed(root: &Path, name: &str) {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join("zsh_history"), "ls\n").unwrap();
+    }
+
+    /// Espace vivant gardé ; disparu (`gone_at`) effacé à 30 jours ; dossier qui n'est pas un UUID jamais
+    /// touché ; dossier des historiques absent : rien.
     #[test]
     fn prune_after_30_days() {
-        use crate::db::{CheckoutRow, ProjectRow, WorkspaceRow};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("history");
-        let db = crate::db::open(&dir.path().join("nyris.db")).unwrap();
-        let project = ProjectRow {
-            id: "p".into(),
-            name: "P".into(),
-            kind: "git".into(),
-            ..Default::default()
-        };
-        db.project_upsert(&project).unwrap();
-        let checkout = CheckoutRow {
-            id: "c".into(),
-            project_id: "p".into(),
-            host_id: "local".into(),
-            path: "/r".into(),
-            ..Default::default()
-        };
-        db.checkout_upsert(&checkout).unwrap();
-        let day: i64 = 24 * 3600 * 1000;
-        let now = 100 * day;
-        let ids = [
-            ("0190a2b3-0000-7000-8000-000000000001", None),
-            ("0190a2b3-0000-7000-8000-000000000002", Some(now - 29 * day)),
-            ("0190a2b3-0000-7000-8000-000000000003", Some(now - 31 * day)),
+        let now = 100 * DAY;
+        let (live, gone29, gone30) = (WS, OTHER, "0190a2b3-0000-7000-8000-000000000003");
+        let rows = [
+            row(live, None),
+            row(gone29, Some(now - 29 * DAY)),
+            row(gone30, Some(now - 30 * DAY)),
         ];
-        for (id, gone_at) in ids {
-            let w = WorkspaceRow {
-                id: id.into(),
-                checkout_id: Some("c".into()),
-                path: format!("/r/{id}"),
-                kind: "worktree".into(),
-                instance_id: id.into(),
-                origin: "nyris".into(),
-                gone_at,
-                ..Default::default()
-            };
-            db.workspace_upsert(&w).unwrap();
+        for name in [live, gone29, gone30, "pas-un-espace"] {
+            seed(&root, name);
         }
-        let absent = "0190a2b3-0000-7000-8000-000000000004";
-        for name in ids
-            .iter()
-            .map(|(id, _)| *id)
-            .chain([absent, "pas-un-espace"])
-        {
-            std::fs::create_dir_all(root.join(name)).unwrap();
-            std::fs::write(root.join(name).join("zsh_history"), "ls\n").unwrap();
-        }
-        prune(&root, &db, now);
+        prune(&root, &rows, now);
         let kept = |name: &str| root.join(name).join("zsh_history").exists();
         assert!(
-            kept(ids[0].0) && kept(ids[1].0),
+            kept(live) && kept(gone29),
             "vivant, disparu depuis 29 jours"
         );
-        assert!(
-            !kept(ids[2].0) && !root.join(ids[2].0).exists(),
-            "disparu depuis 31 jours"
-        );
-        assert!(!root.join(absent).exists(), "absent de la base");
+        assert!(!root.join(gone30).exists(), "disparu depuis 30 jours");
         assert!(kept("pas-un-espace"), "rien d'autre n'est effacé");
-        prune(&dir.path().join("absent"), &db, now);
+        prune(&dir.path().join("absent"), &rows, now);
+    }
+
+    /// Espace supprimé (absent de la base) : gardé le jour où le ménage le voit absent (marque posée),
+    /// encore à 29 jours, effacé à 30. Revenu entre-temps : marque retirée, le délai repart de zéro.
+    #[test]
+    fn prune_deleted_after_30_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("history");
+        let t0 = 100 * DAY;
+        seed(&root, WS);
+        prune(&root, &[], t0);
+        assert!(root.join(WS).join("zsh_history").exists(), "jour 0");
+        prune(&root, &[], t0 + 29 * DAY);
+        assert!(root.join(WS).exists(), "jour 29");
+        prune(&root, &[], t0 + 30 * DAY);
+        assert!(!root.join(WS).exists(), "jour 30");
+
+        seed(&root, WS);
+        prune(&root, &[], t0);
+        prune(&root, &[row(WS, None)], t0 + 10 * DAY);
+        prune(&root, &[], t0 + 35 * DAY);
+        assert!(root.join(WS).exists(), "revenu : délai reparti de zéro");
+        prune(&root, &[], t0 + 64 * DAY);
+        assert!(root.join(WS).exists(), "29 jours après la nouvelle absence");
+        prune(&root, &[], t0 + 65 * DAY);
+        assert!(
+            !root.join(WS).exists(),
+            "30 jours après la nouvelle absence"
+        );
+    }
+
+    /// L'historique fish (`nyris_<id sans tirets>_history`, dans le dossier de données de fish du
+    /// terminal, `HOME` synthétique) suit la même règle : gardé à 29 jours, effacé à 30 (supprimé ou
+    /// disparu). Celui d'un autre espace n'est pas touché.
+    #[test]
+    fn prune_fish_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("history");
+        let home = dir.path().join("home");
+        let data = home.join(".local/share/fish");
+        std::fs::create_dir_all(&data).unwrap();
+        let file = |id: &str| data.join(format!("nyris_{}_history", id.replace('-', "")));
+        let home_env = format!("HOME={}", home.display());
+        for id in [WS, OTHER] {
+            let env = applied(&[&home_env], "fish", Some(id), &root, Scope::Workspace);
+            assert!(get(&env, "fish_history").is_some());
+            std::fs::write(file(id), "- cmd: ls\n").unwrap();
+        }
+        let t0 = 100 * DAY;
+        let gone = [row(OTHER, Some(t0))];
+        prune(&root, &gone, t0);
+        prune(&root, &gone, t0 + 29 * DAY);
+        assert!(file(WS).exists() && file(OTHER).exists(), "jour 29");
+        prune(&root, &gone, t0 + 30 * DAY);
+        assert!(!file(WS).exists(), "supprimé : effacé à 30 jours");
+        assert!(!file(OTHER).exists(), "disparu : effacé à 30 jours");
+        assert!(!root.join(WS).exists() && !root.join(OTHER).exists());
+        // `XDG_DATA_HOME` absolu : le dossier de fish est dessous.
+        let xdg = dir.path().join("xdg");
+        let env = [
+            home_env.as_str(),
+            &format!("XDG_DATA_HOME={}", xdg.display()),
+        ];
+        applied(&env, "fish", Some(WS), &root, Scope::Workspace);
+        let record = std::fs::read_to_string(root.join(WS).join("fish")).unwrap();
+        assert_eq!(Path::new(&record), xdg.join("fish"));
     }
 }

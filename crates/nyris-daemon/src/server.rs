@@ -163,7 +163,12 @@ pub(crate) async fn run_with(
                 every.tick().await;
                 let (db, root) = (db.clone(), root.clone());
                 let _ = tokio::task::spawn_blocking(move || {
-                    terminals::history::prune(&root, &lock_db(&db), crate::db::now_ms());
+                    // Base verrouillée le temps de la lecture seulement, pas des effacements.
+                    let rows = lock_db(&db).workspaces();
+                    match rows {
+                        Ok(rows) => terminals::history::prune(&root, &rows, crate::db::now_ms()),
+                        Err(e) => tracing::warn!(error = %e, "history cleanup skipped: database unreadable"),
+                    }
                 })
                 .await;
             }

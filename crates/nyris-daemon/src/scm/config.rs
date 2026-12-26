@@ -311,6 +311,24 @@ pub(crate) async fn classify(workspace: &Path, queue: Queue) -> Result<Classifie
             d.in_tree = None;
         }
     }
+    // Dans un dossier git que rien n'a relevé (dépôt nu de fixtures, dossier git séparé d'un dépôt
+    // imbriqué) : git le dit. Gardent le chemin seul : `false`, ou aucun dépôt au-dessus (arbre d'un
+    // `core.worktree` sans `.git`) ; toute autre erreur de git (propriété douteuse,
+    // `safe.bareRepository`) fait hacher le contenu. Dossier absent : rien à lancer ni à lire.
+    for d in dirs
+        .iter_mut()
+        .filter(|d| d.in_tree.is_some() && d.dir.is_dir())
+    {
+        let args = os_args(&["rev-parse", "--is-inside-git-dir"]);
+        let ran = offline(&d.dir, queue, args, false).run(None, |_| {}).await;
+        let tree = match ran {
+            Ok(out) => out.stdout.trim_ascii() == b"false",
+            Err(e) => e.code == "not_a_git_repository",
+        };
+        if !tree {
+            d.in_tree = None;
+        }
+    }
     let mut c = Classified::default();
     let mut includes = Vec::new();
     let untrusted =
@@ -2331,6 +2349,31 @@ local\0file:.git/config\0y.flag\0";
             after, before,
             "crochet sous gitstore changé : non redemandé"
         );
+    }
+
+    /// Un `core.hooksPath` dans un dossier git que rien ne relève (dépôt imbriqué au dossier git séparé,
+    /// dépôt nu de fixtures) : git le dit dans un dossier git (`--is-inside-git-dir`), contenu haché.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsurveyed_git_dir_hooks_path_hashed() {
+        use crate::projects::git::set_env;
+        use crate::projects::test_git::{isolated_env, repo, sh_git};
+        let dir = tempfile::tempdir().unwrap();
+        let r = repo(dir.path());
+        set_env(isolated_env(dir.path()));
+        let sep = format!("--separate-git-dir={}", r.join("store2").display());
+        sh_git(&r, &["init", "-q", &sep, "nested"]);
+        sh_git(&r, &["init", "-q", "--bare", "fixtures/remote.git"]);
+        for path in ["store2/x", "fixtures/remote.git/x"] {
+            std::fs::create_dir_all(r.join(path)).unwrap();
+            let hook = r.join(path).join("pre-commit");
+            std::fs::write(&hook, "a\n").unwrap();
+            sh_git(&r, &["config", "core.hooksPath", path]);
+            let before = classify(&r, Queue::Status).await.unwrap().hash();
+            std::fs::write(&hook, "b\n").unwrap();
+            let after = classify(&r, Queue::Status).await.unwrap().hash();
+            assert_ne!(after, before, "{path} : crochet changé, non redemandé");
+        }
     }
 
     /// Une entrée liée d'un `core.hooksPath` dans l'arbre est hachée par contenu, quelle que soit sa cible
