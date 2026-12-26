@@ -4,6 +4,7 @@
 pub(crate) mod detail;
 pub(crate) mod lanes;
 mod parse;
+pub(crate) mod preview;
 mod scope;
 mod search;
 mod store;
@@ -20,12 +21,13 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
+use super::Reader;
 use super::admission::Queue;
 use super::config::Neutral;
 use super::exec::{GitCmd, Kind};
 use crate::projects::discovery::db_err;
-use crate::projects::git::GIT_TIMEOUT;
-use crate::projects::operations::OpCtx;
+use crate::projects::git::{self, GIT_TIMEOUT};
+use crate::projects::operations::{self, OpCtx, OpHandle};
 use crate::projects::{Projects, err};
 use lanes::Lanes;
 use parse::{Decoration, Parsed, parse_record, sha_bytes, short_text};
@@ -87,7 +89,9 @@ struct Graph {
     object_format: String,
     remote_refs: u32,
     tags: u32,
-    commit_graph: bool,
+    /// `objects/info` du dossier commun : `commit_graph` y est relu à chaque `info` (« Accélérer le graphe »
+    /// ne change aucune référence, donc aucune empreinte).
+    objects_info: PathBuf,
     current: Mutex<Arc<Gen>>,
     access: Mutex<Instant>,
     /// Tâches du graphe (flux, bail), arrêtées à sa libération.
@@ -408,7 +412,7 @@ impl Graph {
             complete: live.complete,
             remote_refs: self.remote_refs,
             tags: self.tags,
-            commit_graph: self.commit_graph,
+            commit_graph: has_commit_graph(&self.objects_info),
             slow: tips > SLOW_TIPS,
             flat: live.lanes.flat(),
             lanes: u32::from(live.lanes.width()),
@@ -465,12 +469,7 @@ impl Registry {
         let (remote_refs, tags) = counts(&checkout, &n).await?;
         let (tips, side, fingerprint) =
             read_scope(projects, &checkout, &checkout_id, &filter, &n, hash_len).await?;
-        let info = common.join("objects").join("info");
-        let commit_graph = info.join("commit-graph").is_file()
-            || info
-                .join("commit-graphs")
-                .join("commit-graph-chain")
-                .is_file();
+        let objects_info = common.join("objects").join("info");
         let first = scope::scope(&filter, &tips);
         let era = Gen::new(1, Live::of(hash_len, &filter, side), first.clone());
         let graph = Arc::new(Graph {
@@ -483,7 +482,7 @@ impl Registry {
             object_format,
             remote_refs,
             tags,
-            commit_graph,
+            objects_info,
             current: Mutex::new(era.clone()),
             access: Mutex::new(Instant::now()),
             tasks: Mutex::default(),
@@ -884,6 +883,91 @@ async fn records(
     tokio::time::timeout(GIT_TIMEOUT, read)
         .await
         .map_err(timed_out)?
+}
+
+/// Un commit-graph (fichier seul ou chaîne) sous `objects/info`.
+fn has_commit_graph(objects_info: &Path) -> bool {
+    objects_info.join("commit-graph").is_file()
+        || objects_info
+            .join("commit-graphs")
+            .join("commit-graph-chain")
+            .is_file()
+}
+
+/// Sorte d'opération et libellé de « Accélérer le graphe ».
+pub(crate) const GIT_COMMIT_GRAPH: &str = "git-commit-graph";
+const ACCELERATE: &str = "Accélérer le graphe";
+
+/// `GIT_REF_KIND_COMMIT_GRAPH_WRITE` (Ruling B1), hors du chemin des gestes : entretien sans crochet ni
+/// filtre, donc ni approbation (`gesture_guard`) ni barrière de l'arbre ni journal ; toujours neutralisé
+/// par le relevé de l'espace (`background_args`), aucun transport. `git commit-graph write --reachable
+/// --changed-paths` sous le seul `write_lock` de l'espace, attendu jusqu'à l'arrêt ou l'annulation ; puis
+/// `GitChanged{graph}` (le drapeau `commit_graph` est relu par `info`) avant `OperationDone`.
+pub(crate) async fn accelerate(
+    ctx: &OpCtx,
+    req: v1::GitRefOp,
+) -> Result<v1::response::Result, v1::Error> {
+    let ws_id = req.workspace_id;
+    let (path, checkout_id) = super::workspace_location(ctx, &ws_id)?;
+    let (_, project_id) = super::undo::checkout_of(ctx, &checkout_id)?;
+    let r = super::read_location(&ctx.projects, path, checkout_id, Queue::Interactive).await?;
+    let op = operations::start(
+        &ctx.projects,
+        v1::Operation {
+            kind: GIT_COMMIT_GRAPH.into(),
+            project_id: project_id.clone(),
+            workspace_id: ws_id.clone(),
+            label: ACCELERATE.into(),
+            ..Default::default()
+        },
+    )?;
+    let started = v1::OperationStarted {
+        op_id: op.op_id.clone(),
+    };
+    let ctx = ctx.clone();
+    // Hors de la requête, qui tient la barrière d'écriture.
+    tokio::spawn(async move {
+        let outcome = write_commit_graph(&ctx, &op, &r).await;
+        match &outcome {
+            Ok(()) => super::publish_changed(&ctx.projects, "", &r.checkout_id, "graph"),
+            Err(e) => {
+                tracing::warn!(op = %op.op_id, code = %e.code, "git-commit-graph : {}", e.message)
+            }
+        }
+        op.done(outcome.map(|()| v1::OperationResult {
+            project_id,
+            workspace_id: ws_id,
+            journaled: Some(false),
+            ..Default::default()
+        }));
+    });
+    Ok(v1::response::Result::OperationStarted(started))
+}
+
+async fn write_commit_graph(ctx: &OpCtx, op: &OpHandle, r: &Reader) -> Result<(), v1::Error> {
+    let wait = async {
+        tokio::select! {
+            biased;
+            () = ctx.writes.closing() => Err(err("db", "daemon shutting down")),
+            lock = git::write_lock(&r.path) => Ok(lock),
+        }
+    };
+    let _lock = op.or_cancelled(wait).await??;
+    let args = ["commit-graph", "write", "--reachable", "--changed-paths"];
+    let mut cmd = GitCmd::new(&r.path, Queue::Interactive, Kind::Long, &args);
+    r.neutral.apply(&mut cmd);
+    // `--changed-paths` lit les arbres : jamais récupérés d'un clone partiel.
+    cmd.no_net = true;
+    cmd.env.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
+    op.check()?;
+    op.progress(ACCELERATE, None, "");
+    let run = cmd.run(None, |line| op.progress(ACCELERATE, None, line));
+    // Annulé (arrêt compris) : git tué (`Kind::Long`).
+    tokio::select! {
+        biased;
+        out = run => out.map(drop),
+        () = op.cancelled() => Err(err("cancelled", "cancelled")),
+    }
 }
 
 /// Lecture neutralisée par `n` dans `at` : file d'arrière-plan, aucun transport ; sa sortie.

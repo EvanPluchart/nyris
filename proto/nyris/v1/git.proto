@@ -110,7 +110,8 @@ enum GitRefKind {
   GIT_REF_KIND_ABORT = 20;
   GIT_REF_KIND_SKIP = 21;
   // J5c : `git commit-graph write --reachable --changed-paths` (« Accélérer le graphe »), lancé par
-  // l'utilisateur seulement ; `unsupported` jusqu'à la tâche 4.
+  // l'utilisateur seulement : opération `git-commit-graph`, sans approbation (aucun crochet ni filtre ne
+  // tourne), non journalisée ; `GitChanged{graph}` à la fin. Les autres champs sont ignorés.
   GIT_REF_KIND_COMMIT_GRAPH_WRITE = 22;
 }
 // `target` d'une restauration (`GIT_REF_KIND_STASH_POP`) : sha du stash attendu (celui que rend le
@@ -252,6 +253,8 @@ message GitCommitGet {
   string workspace_id = 1;
   string sha = 2;
 }
+// `ours`, `theirs` : sha hexadécimal ou nom complet `refs/…`. Objets écrits en quarantaine, jamais dans le
+// dépôt. Non approuvé avec un pilote de fusion ou un filtre local : `merge_preview_unavailable`.
 message GitMergePreview {
   string workspace_id = 1;
   string ours = 2;

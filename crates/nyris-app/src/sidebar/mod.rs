@@ -231,6 +231,13 @@ fn refusal_text(e: &ClientError) -> String {
         }
         "use_terminal" => "Opération commencée hors de Nyris avec des commandes à exécuter : continuez depuis un terminal".into(),
         "remote_only_branch" => "Cette branche n'existe que sur le distant".into(),
+        // J5c : « Preview unavailable: timed out » ou « …: local configuration not approved ».
+        "merge_preview_unavailable" if message.ends_with("timed out") => {
+            "Aperçu de fusion indisponible : trop long".into()
+        }
+        "merge_preview_unavailable" => {
+            "Aperçu de fusion indisponible : configuration locale non approuvée".into()
+        }
         "upstream_name_differs" => {
             "La branche suivie porte un autre nom ; publiez sous le même nom".into()
         }

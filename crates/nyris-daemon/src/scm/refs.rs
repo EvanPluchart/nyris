@@ -198,10 +198,71 @@ pub(crate) fn ref_args(
             }
         }
         K::Unspecified => return Err(bad("unknown ref operation")),
-        // Son propre chemin, sans geste ni journal (Ruling B1) : tâche 4.
-        K::CommitGraphWrite => return Err(err("unsupported", "commit-graph write not served yet")),
+        // Son propre chemin, sans geste ni journal (Ruling B1) : `graph::accelerate`.
+        K::CommitGraphWrite => return Err(bad("commit-graph write is not a ref operation")),
     };
     Ok(args.into_iter().map(OsString::from).collect())
+}
+
+/// `refs/heads/<b>` → `<b>` ; tout autre nom (`refs/heads/` vide compris) : `invalid_argument`.
+pub(crate) fn short_branch(full: &str) -> Result<&str, v1::Error> {
+    match full.strip_prefix("refs/heads/") {
+        Some(b) if journal::ref_ok(full) => Ok(b),
+        _ => Err(err("invalid_argument", format!("invalid branch {full:?}"))),
+    }
+}
+
+/// Noms complets du client (décision 8) ramenés aux noms courts que J5a sert, une fois, avant `ref_args`,
+/// le libellé et le journal (sinon `refs/heads/refs/heads/x`) :
+/// - extraire `refs/heads/b` : `b` ; `refs/tags/t` ou un sha : détachée sur cette cible ;
+///   `refs/remotes/…` : `remote_only_branch` (le panneau crée une branche qui la suit, `BRANCH_CREATE`) ;
+/// - renommer, supprimer une branche : `short_branch` ; supprimer un tag : `refs/tags/` retiré ;
+/// - les cibles (fusion, rebase, réinitialisation…) restent telles quelles : git lit les noms complets.
+///
+/// Un nom court passe comme en J5a.
+fn normalized(mut req: v1::GitRefOp) -> Result<v1::GitRefOp, v1::Error> {
+    use v1::GitRefKind as K;
+    let full = |n: &str| n.starts_with("refs/");
+    let invalid = |n: &str| err("invalid_argument", format!("invalid ref name {n:?}"));
+    match req.kind() {
+        K::Checkout if full(&req.name) || super::catfile::is_sha(&req.name) => {
+            if req.name.starts_with("refs/heads/") {
+                req.name = short_branch(&req.name)?.to_owned();
+            } else if let Some(r) = req.name.strip_prefix("refs/remotes/") {
+                if !journal::ref_ok(&req.name) {
+                    return Err(invalid(&req.name));
+                }
+                let message = format!("{r} exists only on the remote");
+                return Err(err("remote_only_branch", message));
+            } else if !req.target.is_empty() {
+                return Err(bad("name and target are exclusive"));
+            } else if req.name.starts_with("refs/tags/") && journal::ref_ok(&req.name)
+                || !full(&req.name)
+            {
+                // Une étiquette ou un sha : détachée dessus, comme `git switch --detach`.
+                req.target = std::mem::take(&mut req.name);
+            } else {
+                return Err(invalid(&req.name));
+            }
+        }
+        K::BranchDelete | K::BranchRename => {
+            if full(&req.name) {
+                req.name = short_branch(&req.name)?.to_owned();
+            }
+            if full(&req.new_name) {
+                req.new_name = short_branch(&req.new_name)?.to_owned();
+            }
+        }
+        K::TagDelete if full(&req.name) => {
+            let tag = req.name.strip_prefix("refs/tags/");
+            match tag.filter(|_| journal::ref_ok(&req.name)) {
+                Some(t) => req.name = t.to_owned(),
+                None => return Err(invalid(&req.name)),
+            }
+        }
+        _ => {}
+    }
+    Ok(req)
 }
 
 /// Sorte du journal de `kind` ; continuer, abandonner, passer : aucune.
@@ -682,6 +743,10 @@ pub(crate) async fn ref_op(
     req: v1::GitRefOp,
 ) -> Result<v1::response::Result, v1::Error> {
     use v1::GitRefKind as K;
+    if req.kind() == K::CommitGraphWrite {
+        return super::graph::accelerate(ctx, req).await;
+    }
+    let req = normalized(req)?;
     match req.kind() {
         K::Unspecified => return Err(bad("unknown ref operation")),
         K::Continue | K::Abort | K::Skip => {}
@@ -797,10 +862,10 @@ async fn locked(
             "an operation is in progress: continue or abort it first",
         ));
     }
-    // Restaurer un stash par son sha : son rang lu sous le verrou commun, qui garde `refs/stash`.
+    // Restaurer ou appliquer un stash par son sha : son rang lu sous le verrou commun, qui garde `refs/stash`.
     let resolved;
     let req = match kind {
-        K::StashPop if !req.target.is_empty() => {
+        K::StashPop | K::StashApply if !req.target.is_empty() => {
             resolved = v1::GitRefOp {
                 name: stash_of(ws, &req.target, &n).await?,
                 ..req.clone()
@@ -895,6 +960,89 @@ mod tests {
     fn refused(req: &v1::GitRefOp, operation: Option<&str>) {
         let e = ref_args(req, operation).unwrap_err();
         assert_eq!(e.code, "invalid_argument", "{req:?} : {e:?}");
+    }
+
+    /// Noms complets ramenés avant `ref_args` et le journal (`refs_of`) ; `refs/heads/` vide, un nom complet
+    /// d'une autre sorte : refusés ; une branche distante n'est jamais extraite (`remote_only_branch`).
+    #[test]
+    fn full_ref_names_normalized() {
+        let with = |mut r: v1::GitRefOp, new: &str| {
+            r.new_name = new.into();
+            r
+        };
+        let sha = "a".repeat(40);
+        let detached = ["switch", "--no-overwrite-ignore", "--detach", "--", &sha];
+        let cases: Vec<(v1::GitRefOp, &[&str], &[&str])> = vec![
+            (
+                req(K::Checkout, "refs/heads/x", ""),
+                &["switch", "--no-overwrite-ignore", "--no-guess", "--", "x"],
+                &["HEAD"],
+            ),
+            (
+                req(K::Checkout, "refs/tags/v1", ""),
+                &[
+                    "switch",
+                    "--no-overwrite-ignore",
+                    "--detach",
+                    "--",
+                    "refs/tags/v1",
+                ],
+                &["HEAD"],
+            ),
+            (req(K::Checkout, &sha, ""), &detached, &["HEAD"]),
+            (
+                req(K::BranchDelete, "refs/heads/x", ""),
+                &["branch", "-d", "--", "x"],
+                &["refs/heads/x"],
+            ),
+            (
+                with(req(K::BranchRename, "refs/heads/a", ""), "refs/heads/b"),
+                &["branch", "-m", "--", "a", "b"],
+                &["refs/heads/a", "refs/heads/b"],
+            ),
+            (
+                req(K::TagDelete, "refs/tags/v1", ""),
+                &["tag", "-d", "--", "v1"],
+                &["refs/tags/v1"],
+            ),
+            // Noms courts : comme en J5a ; cibles : telles quelles.
+            (
+                req(K::BranchDelete, "x", ""),
+                &["branch", "-d", "--", "x"],
+                &["refs/heads/x"],
+            ),
+            (
+                req(K::Merge, "", "refs/remotes/origin/x"),
+                &[
+                    "merge",
+                    "--no-edit",
+                    "--no-overwrite-ignore",
+                    "--",
+                    "refs/remotes/origin/x",
+                ],
+                &["HEAD"],
+            ),
+        ];
+        for (r, want, refs) in &cases {
+            let n = normalized(r.clone()).unwrap_or_else(|e| panic!("{r:?} : {e:?}"));
+            assert_eq!(argv(&n, None), *want, "{r:?}");
+            assert_eq!(refs_of(&n, None), *refs, "{r:?}");
+        }
+        let e = normalized(req(K::Checkout, "refs/remotes/origin/x", "")).unwrap_err();
+        assert_eq!(e.code, "remote_only_branch");
+        for r in [
+            req(K::Checkout, "refs/heads/", ""),
+            req(K::BranchDelete, "refs/heads/", ""),
+            req(K::BranchDelete, "refs/tags/x", ""),
+            with(req(K::BranchRename, "a", ""), "refs/heads/"),
+            req(K::TagDelete, "refs/heads/x", ""),
+            req(K::Checkout, "refs/stash", ""),
+            req(K::Checkout, "refs/tags/v1", "main"),
+        ] {
+            let e = normalized(r.clone()).unwrap_err();
+            assert_eq!(e.code, "invalid_argument", "{r:?}");
+        }
+        assert_eq!(short_branch("refs/heads/a/b").unwrap(), "a/b");
     }
 
     /// Un argv par sorte ; noms après `--` (cible de `reset` avant un `--` final : après, ce serait un

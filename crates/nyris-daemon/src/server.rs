@@ -133,6 +133,8 @@ pub(crate) async fn run_with(
     let host_id = db.host_id();
     // Sorties des git réseau d'un démon précédent.
     crate::projects::git::init_net_dir(&paths.data_dir);
+    // Quarantaines d'aperçus de fusion d'un démon précédent (sous le dossier posé juste avant).
+    crate::scm::graph::preview::clear_orphans();
     if let Err(e) = db.setups_settle_exited() {
         tracing::error!(error = %e, "base : setups finis avant l'arrêt");
     }
@@ -988,11 +990,13 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
             };
             got.map_or_else(Error, response::Result::CommitDetail)
         }
-        // Aperçu de fusion : tâche 4.
-        Some(Method::GitMergePreview(_)) => Error(match git_ready(&state) {
-            Ok(()) => crate::projects::err("unsupported", "not served yet"),
-            Err(e) => e,
-        }),
+        Some(Method::GitMergePreview(r)) => {
+            let previewed = match git_ready(&state) {
+                Ok(()) => crate::scm::graph::preview::merge_preview(&state.op_ctx(), r).await,
+                Err(e) => Err(e),
+            };
+            previewed.map_or_else(Error, response::Result::MergePreview)
+        }
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1612,7 +1616,8 @@ mod tests {
 
     /// Méthodes 65 à 69 (J5c) : hors de la barrière d'écriture ; ouvrir pour un espace inconnu est refusé
     /// (`unknown_workspace`), un graphe inconnu a expiré (`not_found`, chercher aussi), un détail sans sha
-    /// hexadécimal est refusé avant toute lecture (`invalid_argument`), 69 pas encore (`unsupported`).
+    /// hexadécimal est refusé avant toute lecture (`invalid_argument`), un aperçu sans `ours` ni `theirs`
+    /// aussi.
     #[tokio::test]
     async fn graph_requests_routed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1625,7 +1630,10 @@ mod tests {
             (Method::GitGraphRows(Default::default()), "not_found"),
             (Method::GitGraphSearch(Default::default()), "not_found"),
             (Method::GitCommitGet(Default::default()), "invalid_argument"),
-            (Method::GitMergePreview(Default::default()), "unsupported"),
+            (
+                Method::GitMergePreview(Default::default()),
+                "invalid_argument",
+            ),
         ];
         for (method, code) in methods {
             assert!(!mutates(Some(&method)), "{method:?}");

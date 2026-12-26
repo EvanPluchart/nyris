@@ -218,6 +218,7 @@ impl GitCmd {
             stderr: Some(stderr),
             _permit: permit,
             done: false,
+            code: None,
         })
     }
 
@@ -327,6 +328,8 @@ pub(crate) struct GitStream {
     stderr: Option<JoinHandle<Vec<u8>>>,
     _permit: Slot,
     done: bool,
+    /// Code de sortie de git, une fois sorti (`code`).
+    code: Option<i32>,
 }
 
 impl GitStream {
@@ -405,6 +408,7 @@ impl GitStream {
             .await
             .map_err(|e| err("git_failed", format!("git: {e}")))?;
         self.child = None;
+        self.code = status.code();
         let stderr = match self.stderr.take() {
             Some(task) => task.await.unwrap_or_default(),
             None => Vec::new(),
@@ -414,6 +418,11 @@ impl GitStream {
         }
         let said = String::from_utf8_lossy(&stderr);
         Err(err(git::failure_code(&said), redact(&said, None)))
+    }
+
+    /// Code de sortie de git, une fois le flux lu jusqu'au bout (`merge-tree` : 1 = conflits).
+    pub(crate) fn code(&self) -> Option<i32> {
+        self.code
     }
 
     #[cfg(all(test, unix))]

@@ -1327,3 +1327,349 @@ async fn code_search_times_out() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+// Tâche 4 : aperçu de fusion, « Accélérer le graphe », noms complets.
+
+/// Issue de l'opération `op`.
+async fn outcome(
+    events: &mut broadcast::Receiver<v1::Event>,
+    op: &str,
+) -> Result<v1::OperationResult, v1::Error> {
+    let done = timeout(WAIT, async {
+        loop {
+            if let Some(v1::event::Kind::OperationDone(d)) = events.recv().await.unwrap().kind
+                && d.op_id == op
+            {
+                return d.outcome;
+            }
+        }
+    });
+    match done.await.expect("opération jamais finie") {
+        Some(v1::operation_done::Outcome::Result(r)) => Ok(r),
+        Some(v1::operation_done::Outcome::Error(e)) => Err(e),
+        None => panic!("issue vide"),
+    }
+}
+
+fn ref_req(ws: &str, kind: v1::GitRefKind, name: &str, target: &str) -> v1::GitRefOp {
+    v1::GitRefOp {
+        workspace_id: ws.into(),
+        kind: kind.into(),
+        name: name.into(),
+        target: target.into(),
+        ..Default::default()
+    }
+}
+
+/// Opération de références lancée et finie ; un refus immédiat rendu tel quel.
+async fn ref_op(
+    conn: &Connection,
+    events: &mut broadcast::Receiver<v1::Event>,
+    req: v1::GitRefOp,
+) -> Result<v1::OperationResult, v1::Error> {
+    match conn.git_ref_op(req).await {
+        Ok(op) => outcome(events, &op).await,
+        Err(nyris_runtime::client::ClientError::Daemon(e)) => Err(e),
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+fn daemon_code<T: std::fmt::Debug>(r: Result<T, nyris_runtime::client::ClientError>) -> String {
+    match r {
+        Err(nyris_runtime::client::ClientError::Daemon(e)) => e.code,
+        other => panic!("refus attendu : {other:?}"),
+    }
+}
+
+/// `f` vaut `text` dans un nouveau commit de `repo`.
+fn commit_file(repo: &Path, name: &str, text: &str, message: &str) {
+    std::fs::write(repo.join(name), text).unwrap();
+    common::git(repo, &["add", name]);
+    common::git(repo, &["commit", "-q", "--no-verify", "-m", message]);
+}
+
+/// Base `f = un`, puis `main` : `f = deux` ; `x` : `f = trois` ; `propre` : un autre fichier. HEAD sur `main`.
+fn diverged(repo: &Path) {
+    commit_file(repo, "f", "un\n", "base");
+    common::git(repo, &["branch", "x"]);
+    common::git(repo, &["branch", "propre"]);
+    commit_file(repo, "f", "deux\n", "main");
+    common::git(repo, &["switch", "-q", "x"]);
+    commit_file(repo, "f", "trois\n", "x");
+    common::git(repo, &["switch", "-q", "propre"]);
+    commit_file(repo, "g", "autre\n", "propre");
+    common::git(repo, &["switch", "-q", "main"]);
+}
+
+fn preview_req(ws: &str, ours: &str, theirs: &str) -> v1::GitMergePreview {
+    v1::GitMergePreview {
+        workspace_id: ws.into(),
+        ours: ours.into(),
+        theirs: theirs.into(),
+    }
+}
+
+/// Sans conflit : `clean` ; même fichier changé des deux côtés : `conflicted == ["f"]` ; noms courts refusés.
+#[tokio::test]
+async fn merge_preview_clean_and_conflicts() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    diverged(&repo);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let p = conn
+        .git_merge_preview(preview_req(&a.ws, "refs/heads/main", "refs/heads/propre"))
+        .await
+        .unwrap();
+    assert!(p.clean && p.conflicted.is_empty(), "{p:?}");
+    let x = out(&repo, &["rev-parse", "x"]);
+    let p = conn
+        .git_merge_preview(preview_req(&a.ws, "refs/heads/main", &x))
+        .await
+        .unwrap();
+    assert!(!p.clean);
+    assert_eq!(p.conflicted, ["f"]);
+    for (ours, theirs) in [("main", "refs/heads/x"), ("refs/heads/main", "--output=z")] {
+        let r = conn
+            .git_merge_preview(preview_req(&a.ws, ours, theirs))
+            .await;
+        assert_eq!(daemon_code(r), "invalid_argument", "{ours} {theirs}");
+    }
+}
+
+/// L'aperçu n'écrit aucun objet dans le dépôt (`count-objects -v` identique) et ne laisse aucune quarantaine.
+#[tokio::test]
+async fn quarantine_leaves_no_object() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    diverged(&repo);
+    let before = out(&repo, &["count-objects", "-v"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let p = conn
+        .git_merge_preview(preview_req(&a.ws, "refs/heads/main", "refs/heads/x"))
+        .await
+        .unwrap();
+    assert_eq!(p.conflicted, ["f"]);
+    assert_eq!(out(&repo, &["count-objects", "-v"]), before);
+    let quarantine = home.paths.data_dir.join("git").join("quarantine");
+    let left: Vec<_> = std::fs::read_dir(&quarantine)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Pilote de fusion local non approuvé (`merge.x.driver`, `.gitattributes` `f merge=x`) sur un vrai conflit :
+/// `merge_preview_unavailable`, le pilote ne tourne pas ; le même `merge-tree` au terminal le lance.
+#[tokio::test]
+async fn unapproved_driver_makes_preview_unavailable() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    commit_file(&repo, ".gitattributes", "f merge=x\n", "attributs");
+    diverged(&repo);
+    let witness = root.join("témoin");
+    let driver = root.join("drv");
+    script(&driver, &witness, "exit 1");
+    let value = format!("{} %O %A %B", driver.display());
+    common::git(&repo, &["config", "merge.x.driver", &value]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let r = conn
+        .git_merge_preview(preview_req(&a.ws, "refs/heads/main", "refs/heads/x"))
+        .await;
+    assert_eq!(daemon_code(r), "merge_preview_unavailable");
+    assert!(!witness.exists(), "pilote du dépôt lancé, non approuvé");
+    // Banc : sans le refus, ce conflit lance bien le pilote.
+    let config = root.join("gitconfig");
+    Command::new("git")
+        .args(["merge-tree", "--write-tree", "main", "x"])
+        .current_dir(&repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .output()
+        .unwrap();
+    assert!(witness.exists(), "banc : le pilote ne tourne pas");
+}
+
+/// Noms complets sur un vrai git : extraire `refs/heads/x` ; une branche distante n'est jamais extraite
+/// (`remote_only_branch`), le panneau crée une branche qui la suit ; supprimer `refs/heads/x`, puis
+/// `GitUndo` la recrée.
+#[tokio::test]
+async fn checkout_full_names_on_real_git() {
+    use v1::GitRefKind as K;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    common::git(&repo, &["branch", "x"]);
+    let nowhere = root.join("nulle-part");
+    common::git(
+        &repo,
+        &["remote", "add", "origin", nowhere.to_str().unwrap()],
+    );
+    common::git(&repo, &["update-ref", "refs/remotes/origin/y", "HEAD"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    ref_op(
+        &conn,
+        &mut events,
+        ref_req(&a.ws, K::Checkout, "refs/heads/x", ""),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/x");
+    let e = ref_op(
+        &conn,
+        &mut events,
+        ref_req(&a.ws, K::Checkout, "refs/remotes/origin/y", ""),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "remote_only_branch");
+    let track = v1::GitRefOp {
+        checkout: true,
+        ..ref_req(&a.ws, K::BranchCreate, "y", "refs/remotes/origin/y")
+    };
+    ref_op(&conn, &mut events, track).await.unwrap();
+    assert_eq!(out(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/y");
+    assert_eq!(
+        out(&repo, &["rev-parse", "--abbrev-ref", "y@{upstream}"]),
+        "origin/y"
+    );
+    ref_op(
+        &conn,
+        &mut events,
+        ref_req(&a.ws, K::Checkout, "refs/heads/main", ""),
+    )
+    .await
+    .unwrap();
+    let sha = out(&repo, &["rev-parse", "refs/heads/x"]);
+    let deleted = ref_op(
+        &conn,
+        &mut events,
+        ref_req(&a.ws, K::BranchDelete, "refs/heads/x", ""),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted.journaled, Some(true));
+    assert_eq!(out(&repo, &["branch", "--list", "x"]), "");
+    let undo = v1::GitUndo {
+        workspace_id: a.ws.clone(),
+        dry_run: false,
+    };
+    conn.git_undo(undo).await.unwrap();
+    assert_eq!(out(&repo, &["rev-parse", "refs/heads/x"]), sha);
+}
+
+/// « Appliquer » un stash par son sha (`target`) : celui-là, même s'il n'est pas en tête.
+#[tokio::test]
+async fn stash_apply_by_sha() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    commit_file(&repo, "f", "un\n", "f");
+    std::fs::write(repo.join("f"), "ancien\n").unwrap();
+    common::git(&repo, &["stash", "push", "-q"]);
+    let old = out(&repo, &["rev-parse", "refs/stash"]);
+    std::fs::write(repo.join("f"), "récent\n").unwrap();
+    common::git(&repo, &["stash", "push", "-q"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    let apply = ref_req(&a.ws, v1::GitRefKind::StashApply, "", &old);
+    ref_op(&conn, &mut events, apply).await.unwrap();
+    assert_eq!(std::fs::read_to_string(repo.join("f")).unwrap(), "ancien\n");
+}
+
+/// Dépôt sans commit-graph : `commit_graph == false` ; « Accélérer le graphe » sans approbation sur un
+/// dépôt à crochet réussit (aucun crochet ne tourne : pas de `git_trust_required`), non journalisé ;
+/// `GitChanged{graph}`, puis `commit_graph == true`.
+#[tokio::test]
+async fn commit_graph_write_flips_flag() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    commit(&repo, "deux");
+    let witness = root.join("témoin");
+    script(&repo.join(".git/hooks/pre-commit"), &witness, "exit 1");
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let info = conn
+        .git_graph_open(open_req(&a.ws, Default::default()))
+        .await
+        .unwrap();
+    complete(&conn, &info.graph_id).await;
+    assert!(!info.commit_graph);
+    let mut events = conn.events();
+    let write = ref_req(&a.ws, v1::GitRefKind::CommitGraphWrite, "", "");
+    let op = conn
+        .git_ref_op(write)
+        .await
+        .expect("pas d'approbation demandée");
+    git_changed(&mut events, "graph", &a.checkout).await;
+    let done = outcome(&mut events, &op).await.unwrap();
+    assert_eq!(done.journaled, Some(false));
+    let info = conn
+        .git_graph_open(open_req(&a.ws, Default::default()))
+        .await
+        .unwrap();
+    assert!(info.commit_graph);
+    assert!(!witness.exists());
+}
+
+/// Arrêt pendant « Accélérer le graphe » (faux git qui dort sur `commit-graph`) et une seconde qui attend le
+/// verrou de l'espace : le démon sort dans le budget, git tué.
+#[tokio::test]
+async fn shutdown_during_commit_graph_write() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let pids = root.join("pids");
+    let body = format!(
+        "case \" $* \" in *\" commit-graph \"*) echo $$ >> '{}'; exec sleep 30;; esac",
+        pids.display()
+    );
+    let path = fake_git(&root, &body);
+    let conn = home.desktop_git_with(&[("PATH", path.as_os_str())]).await;
+    let a = added(&conn, &repo).await;
+    let write = || ref_req(&a.ws, v1::GitRefKind::CommitGraphWrite, "", "");
+    conn.git_ref_op(write()).await.unwrap();
+    let deadline = Instant::now() + WAIT;
+    while !pids.exists() {
+        assert!(Instant::now() < deadline, "commit-graph jamais lancé");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    conn.git_ref_op(write()).await.unwrap();
+    let pid: i32 = std::fs::read_to_string(&pids)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let at = Instant::now();
+    conn.shutdown().await.unwrap();
+    let daemon = home.daemon.as_mut().unwrap();
+    while daemon.0.try_wait().unwrap().is_none() {
+        assert!(
+            at.elapsed() < Duration::from_secs(4),
+            "démon retenu par commit-graph"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&pids).unwrap().lines().count(),
+        1,
+        "le second a lancé git sans le verrou"
+    );
+    // SAFETY: `kill(2)` sans signal ne fait que tester l'existence du processus.
+    let alive = || unsafe { libc::kill(pid, 0) } == 0;
+    let deadline = Instant::now() + WAIT;
+    while alive() {
+        assert!(Instant::now() < deadline, "commit-graph vit après l'arrêt");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
