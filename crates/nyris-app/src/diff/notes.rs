@@ -2,7 +2,7 @@
 //! l'ouverture, à la connexion et sur `GitChanged{notes}`, partagées par les onglets de diff de
 //! l'espace. Dans l'onglet : la saisie (⌘⇧A sur la sélection ou la ligne courante, le « + » de la
 //! gouttière), les notes ouvertes et envoyées en annotations sous leur ligne, avec un marqueur de
-//! gouttière, et l'étagère (« 4 notes ouvertes », « Copier », « Tout résoudre »).
+//! gouttière, et l'étagère (« 4 notes ouvertes », « Tout envoyer », « Copier », « Tout résoudre »).
 //!
 //! Chemins : le diff montre les chemins échappés (`escape_hidden`), le démon garde le chemin du dépôt ;
 //! le passage de l'un à l'autre se fait par le rang du fichier (`file_ix`, `patch_of`).
@@ -531,8 +531,8 @@ impl DiffTab {
         }
     }
 
-    /// Étagère en tête du diff : « 4 notes ouvertes », « Copier », « Tout résoudre » ; rien sans note
-    /// ouverte.
+    /// Étagère en tête du diff : « 4 notes ouvertes », « Tout envoyer » (au terminal, `send`),
+    /// « Copier », « Tout résoudre » ; rien sans note ouverte.
     pub(crate) fn shelf(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let text = self.shelf_text(cx)?;
         let shown: Vec<String> = self.notes.read(cx).shown().map(|n| n.id.clone()).collect();
@@ -558,6 +558,13 @@ impl DiffTab {
                 .border_color(cx.theme().border)
                 .text_xs()
                 .child(text)
+                .child(
+                    button(self, "notes-send", "Tout envoyer").on_click(cx.listener(
+                        |t, _, window, cx| {
+                            super::send::send_notes(t.spec.workspace.clone(), window, cx)
+                        },
+                    )),
+                )
                 .child(
                     button(self, "notes-copy", "Copier")
                         .on_click(cx.listener(|t, _, _, cx| t.copy_notes(cx))),

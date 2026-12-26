@@ -13,6 +13,7 @@ pub(crate) mod image;
 pub(crate) mod load;
 pub(crate) mod model;
 pub(crate) mod notes;
+pub(crate) mod send;
 mod syntax;
 
 use std::collections::{HashMap, HashSet};
@@ -2329,23 +2330,28 @@ pub(crate) mod tests {
         leaf: &str,
         setup: impl FnOnce(&Fake),
     ) -> D {
+        let lab = format!(
+            r#"{{"v":2,"tabs":[{{"id":"t-l1","tree":{{"terminal":"l1","active":true}}}},
+            {{"id":"t-v-1","tree":{leaf}}}],"active":"t-v-1"}}"#
+        );
+        diff_fake_doc(cx, &lab, &["l1"], setup)
+    }
+
+    /// `diff_fake_setup` sur le document `lab` (terminaux `terminals` de `lab`).
+    pub(crate) fn diff_fake_doc(
+        cx: &mut TestAppContext,
+        lab: &str,
+        terminals: &[&str],
+        setup: impl FnOnce(&Fake),
+    ) -> D {
         crate::source_control::TOASTS.with(|t| t.borrow_mut().clear());
         crate::source_control::CONFIRMS.with(|c| c.borrow_mut().clear());
         crate::daemon_link::OLD_DAEMON_TOASTS.with(|t| t.borrow_mut().clear());
-        let lab: &'static str = Box::leak(
-            format!(
-                r#"{{"v":2,"tabs":[{{"id":"t-l1","tree":{{"terminal":"l1","active":true}}}},
-                {{"id":"t-v-1","tree":{leaf}}}],"active":"t-v-1"}}"#
-            )
-            .into_boxed_str(),
-        );
+        let lab: &'static str = Box::leak(lab.to_owned().into_boxed_str());
         let api: &'static str = Box::leak(tabs_json(&["a1"]).into_boxed_str());
-        let fake = Fake::with(
-            cx,
-            &CAPS,
-            &[("ws:lab", lab), ("ws:api", api)],
-            vec![in_space("l1", "lab"), in_space("a1", "api")],
-        );
+        let mut alive: Vec<_> = terminals.iter().map(|t| in_space(t, "lab")).collect();
+        alive.push(in_space("a1", "api"));
+        let fake = Fake::with(cx, &CAPS, &[("ws:lab", lab), ("ws:api", api)], alive);
         trusted_lab(&fake, false);
         setup(&fake);
         let link = launched(cx, &fake);

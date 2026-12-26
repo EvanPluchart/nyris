@@ -1,0 +1,489 @@
+//! Envoi au terminal (spec J5 §5.8 « Envoi ») : un texte (les notes ouvertes, au format d'Orca) part
+//! au terminal choisi de l'espace, dans cette fenêtre, par collage encadré et sans Entrée
+//! (`TerminalView::send_bracketed`) : l'agent qui y tourne le reçoit comme une invite à relire.
+//!
+//! Cible : le terminal le plus récent de l'espace (onglets par `mru`, puis la feuille active) ; s'il
+//! y en a plusieurs, un dialogue liste leurs titres. Un terminal stationné est d'abord réveillé
+//! (`TabArea::wake`) : le mode 2004 n'est connu que de sa vue, par l'instantané d'attache.
+
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{App, ClipboardItem, Entity, ParentElement, SharedString, Styled, Window, prelude::*};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{WindowExt as _, v_flex};
+use nyris_protocol::v1;
+use nyris_runtime::layout;
+use nyris_runtime::review::{NoteRef, format_notes};
+
+use super::model;
+use super::notes::Notes;
+use crate::daemon_link::Link;
+use crate::source_control::{error_text, toast};
+use crate::tab_area::TabArea;
+use crate::terminal::model::sanitize_title;
+use crate::terminal::view::{SendRefused, offline_hint};
+
+gpui::actions!(diff, [SendNotesToTerminal]);
+
+/// Attente au plus de l'instantané d'un terminal réveillé ; au-delà, rien n'est envoyé.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+
+const NO_TERMINAL: &str = "Aucun terminal ouvert pour cet espace dans cette fenêtre";
+const NOT_BRACKETED: &str =
+    "Ce programme n'accepte pas le collage encadré : texte copié dans le presse-papiers";
+const MARK_MODE: &str = "Terminal en mode sélection : rien envoyé";
+const NOT_SYNCED: &str = "Le terminal ne répond pas : rien envoyé";
+const NO_NOTE: &str = "Aucune note ouverte";
+
+/// Ce qui suit un envoi réussi, avec le titre de la cible.
+type OnSent = Box<dyn FnOnce(&str, &mut App)>;
+
+/// Zone d'onglets de l'espace `workspace` dans la fenêtre `window`.
+fn area(window: &Window, workspace: &str, cx: &App) -> Option<Entity<TabArea>> {
+    let link = Link::global(cx)?;
+    let handle = window.window_handle();
+    let (_, _, shell) = link
+        .read(cx)
+        .shells()
+        .into_iter()
+        .find(|(_, h, _)| *h == handle)?;
+    let name = layout::workspace_layout(workspace);
+    shell.read(cx).areas.get(name.as_str()).cloned()
+}
+
+/// Terminaux de `workspace` dans les onglets de cette fenêtre, stationnés compris : (terminal, titre),
+/// le plus récent d'abord (onglets par `mru`, ceux qui n'y sont pas ensuite dans l'ordre de la barre ;
+/// dans un onglet, sa feuille active d'abord). Titre : celui de l'onglet pour sa feuille active,
+/// sinon celui du panneau.
+pub(crate) fn targets(window: &Window, workspace: &str, cx: &App) -> Vec<(String, SharedString)> {
+    let Some(area) = area(window, workspace, cx) else {
+        return Vec::new();
+    };
+    let area = area.read(cx);
+    let doc = area.doc.read(cx);
+    let Some(d) = doc.doc.as_ref() else {
+        return Vec::new();
+    };
+    let titles = doc.tab_titles();
+    let mut tabs = doc.tabs_in(&area.scope);
+    // `mru` va du plus ancien au plus récent ; tri stable.
+    tabs.sort_by_key(|t| Reverse(d.mru.iter().position(|m| *m == t.id)));
+    let mut out = Vec::new();
+    for tab in tabs {
+        let tab_title = d
+            .tabs
+            .iter()
+            .position(|t| t.id == tab.id)
+            .and_then(|at| titles.get(at))
+            .cloned()
+            .unwrap_or_default();
+        let active = tab.tree.active();
+        let mut panes = tab.tree.panes();
+        panes.sort_by_key(|p| Some(*p) != active);
+        for pane in panes {
+            let title = match Some(pane) == active {
+                true => tab_title.clone(),
+                false => doc.pane_name(pane).unwrap_or_else(|| tab_title.clone()),
+            };
+            out.push((pane.to_owned(), sanitize_title(&title).into()));
+        }
+    }
+    out
+}
+
+fn warn(text: &str, cx: &mut App) {
+    toast(Notification::warning(text.to_owned()), text, cx);
+}
+
+/// `text` au terminal de `workspace` dans cette fenêtre : aucun → texte copié ; un seul → envoyé ;
+/// plusieurs → dialogue de leurs titres. `on_sent(titre)` après un envoi parti. L'appelant échappe
+/// ce qu'il faut montrer (`format_notes` : sens d'écriture, invisibles) ; l'envoi retire marqueurs
+/// et contrôles (`send_bracketed`).
+pub(crate) fn send_text(
+    workspace: &str,
+    text: String,
+    on_sent: impl FnOnce(&str, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut found = targets(window, workspace, cx);
+    let on_sent: OnSent = Box::new(on_sent);
+    match found.len() {
+        0 => {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            warn(NO_TERMINAL, cx);
+        }
+        1 => {
+            let (id, title) = found.remove(0);
+            deliver(workspace, &id, title, text, on_sent, window, cx);
+        }
+        _ => pick(workspace.to_owned(), found, text, on_sent, window, cx),
+    }
+}
+
+/// Dialogue « Envoyer à » : un bouton par terminal (`send-target-<rang>`), dans l'ordre de `found`.
+fn pick(
+    workspace: String,
+    found: Vec<(String, SharedString)>,
+    text: String,
+    on_sent: OnSent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let job = Rc::new(RefCell::new(Some((text, on_sent))));
+    window.open_dialog(cx, move |dialog, _, _| {
+        let mut list = v_flex().gap_1();
+        for (at, (id, title)) in found.iter().enumerate() {
+            let selector = format!("send-target-{at}");
+            let (workspace, id, title, job) =
+                (workspace.clone(), id.clone(), title.clone(), job.clone());
+            list = list.child(
+                Button::new(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .label(title.clone())
+                    .ghost()
+                    .w_full()
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        if let Some((text, on_sent)) = job.borrow_mut().take() {
+                            deliver(&workspace, &id, title.clone(), text, on_sent, window, cx);
+                        }
+                    }),
+            );
+        }
+        dialog.title("Envoyer à").keyboard(true).child(list).footer(
+            DialogFooter::new().child(
+                Button::new("send-target-cancel")
+                    .label("Annuler")
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            ),
+        )
+    });
+}
+
+/// `text` au terminal `id`, réveillé s'il est stationné, une fois son instantané reçu.
+fn deliver(
+    workspace: &str,
+    id: &str,
+    title: SharedString,
+    text: String,
+    on_sent: OnSent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let view =
+        area(window, workspace, cx).and_then(|a| a.update(cx, |a, cx| a.wake(id, window, cx)));
+    let Some(view) = view else {
+        return offline_hint(cx);
+    };
+    let job = Rc::new(RefCell::new(Some((text, on_sent))));
+    let waiting = job.clone();
+    view.update(cx, |v, cx| {
+        v.when_synced(
+            move |v, cx| {
+                let Some((text, on_sent)) = waiting.borrow_mut().take() else {
+                    return;
+                };
+                match v.send_bracketed(&text, cx) {
+                    Ok(()) => on_sent(&title, cx),
+                    Err(SendRefused::NotBracketed) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        warn(NOT_BRACKETED, cx);
+                    }
+                    Err(SendRefused::MarkMode) => warn(MARK_MODE, cx),
+                    Err(SendRefused::Offline) => offline_hint(cx),
+                }
+            },
+            cx,
+        )
+    });
+    if job.borrow().is_some() {
+        let timer = cx.background_executor().timer(SYNC_TIMEOUT);
+        cx.spawn(async move |cx| {
+            timer.await;
+            if job.borrow_mut().take().is_some() {
+                cx.update(|cx| warn(NOT_SYNCED, cx));
+            }
+        })
+        .detach();
+    }
+}
+
+/// « Tout envoyer » et `SendNotesToTerminal` : les notes ouvertes de `workspace`, relues au démon
+/// (aucun onglet de diff ne les tient peut-être), au format d'Orca ; envoyées : `sent`, et un avis
+/// « 4 notes envoyées à « claude » ». Refusé : notes inchangées.
+pub(crate) fn send_notes(workspace: String, window: &mut Window, cx: &mut App) {
+    let Some(conn) = Link::global(cx).and_then(|l| l.read(cx).connection()) else {
+        return offline_hint(cx);
+    };
+    let space = workspace.clone();
+    let task = crate::sidebar::call(cx, async move { conn.review_note_list(&space).await });
+    window
+        .spawn(cx, async move |cx| {
+            let got = task.await;
+            cx.update(|window, cx| match got {
+                Ok(list) => send_listed(workspace, list, window, cx),
+                Err(e) => {
+                    let text = error_text(&e);
+                    toast(Notification::error(text.clone()), &text, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+}
+
+fn send_listed(workspace: String, list: v1::ReviewNotes, window: &mut Window, cx: &mut App) {
+    let open: Vec<&v1::ReviewNote> = list.notes.iter().filter(|n| n.state == "open").collect();
+    if open.is_empty() {
+        return warn(NO_NOTE, cx);
+    }
+    let ids: Vec<String> = open.iter().map(|n| n.id.clone()).collect();
+    let refs: Vec<NoteRef> = open
+        .iter()
+        .map(|n| NoteRef {
+            path: &n.path,
+            line_start: n.line_start,
+            line_end: n.line_end,
+            body: &n.body,
+        })
+        .collect();
+    let text = format_notes(&refs);
+    let space = workspace.clone();
+    let on_sent = move |title: &str, cx: &mut App| {
+        let done = match ids.len() {
+            1 => format!("1 note envoyée à « {title} »"),
+            n => format!("{} notes envoyées à « {title} »", model::grouped(n as u64)),
+        };
+        toast(Notification::success(done.clone()), &done, cx);
+        let req = v1::ReviewNoteSet {
+            ids,
+            state: "sent".into(),
+            ..Default::default()
+        };
+        Notes::of(&space, cx).update(cx, |n, cx| n.set(req, cx, |_, _| {}));
+    };
+    send_text(&workspace, text, on_sent, window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+    use nyris_protocol::v1::request::Method;
+    use nyris_protocol::v1::response;
+
+    use super::*;
+    use crate::daemon_link::tests::{Fake, until};
+    use crate::diff::tests::{D, LEAF, click, diff_fake_doc, long_patch, painted, tab};
+    use crate::source_control::tests::toasts;
+    use crate::terminal::clipboard::paste_bytes;
+    use nyris_protocol::term::modes;
+
+    fn note(id: &str, body: &str, state: &str) -> v1::ReviewNote {
+        v1::ReviewNote {
+            id: id.into(),
+            path: "src/app.rs".into(),
+            side: "new".into(),
+            line_start: 40,
+            line_end: 52,
+            body: body.into(),
+            source: "diff".into(),
+            state: state.into(),
+            ..Default::default()
+        }
+    }
+
+    fn listed(notes: &[v1::ReviewNote]) -> response::Result {
+        response::Result::ReviewNotes(v1::ReviewNotes {
+            workspace_id: "lab".into(),
+            notes: notes.to_vec(),
+        })
+    }
+
+    /// Le terminal `id` a (ou non) le collage encadré dans son instantané d'attache.
+    fn bracketed(fake: &Fake, id: &str, on: bool) {
+        let modes = if on { modes::BRACKETED_PASTE } else { 0 };
+        let snapshot = v1::TerminalSnapshot {
+            cols: 80,
+            rows: 24,
+            modes,
+            ..Default::default()
+        };
+        fake.attach.lock().unwrap().insert(id.into(), snapshot);
+    }
+
+    fn inputs(fake: &Fake) -> Vec<(String, Vec<u8>)> {
+        fake.sent(|m| match m {
+            Method::TerminalInput(i) => Some((i.terminal_id.clone(), i.data.clone())),
+            _ => None,
+        })
+    }
+
+    fn note_sets(fake: &Fake) -> Vec<v1::ReviewNoteSet> {
+        fake.sent(|m| match m {
+            Method::ReviewNoteSet(s) => Some(s.clone()),
+            _ => None,
+        })
+    }
+
+    /// Onglets `t-l1` (terminal `l1`, titré « claude ») et du diff (actif) ; les notes `notes`
+    /// rendues à l'ouverture puis à l'envoi.
+    fn opened(cx: &mut TestAppContext, notes: &[v1::ReviewNote], on: bool) -> D {
+        let lab = format!(
+            r#"{{"v":2,"tabs":[{{"id":"t-l1","tree":{{"terminal":"l1","active":true}}}},
+            {{"id":"t-v-1","tree":{LEAF}}}],"active":"t-v-1"}}"#
+        );
+        let d = diff_fake_doc(cx, &lab, &["l1"], |fake| {
+            fake.reply("GitDiffFile", long_patch("neuf"));
+            fake.reply("ReviewNoteList", listed(notes));
+            fake.reply("ReviewNoteList", listed(notes));
+            fake.terminals.lock().unwrap()[0].title = Some("claude".into());
+            bracketed(fake, "l1", on);
+        });
+        let t = tab(cx, &d);
+        until(cx, "notes lues", |cx| {
+            t.read_with(cx, |t, cx| t.shelf_text(cx).is_some())
+        });
+        d
+    }
+
+    /// « Tout envoyer » : les notes ouvertes au format d'Orca, collées encadrées dans le terminal
+    /// réveillé ; puis `ReviewNoteSet { ids, sent }` et l'avis.
+    #[gpui::test]
+    fn send_notes_marks_sent(cx: &mut TestAppContext) {
+        let notes = [
+            note("n1", "à revoir", "open"),
+            note("n2", "et ça", "open"),
+            note("s1", "déjà", "sent"),
+        ];
+        let d = opened(cx, &notes, true);
+        d.fake.reply("ReviewNoteSet", listed(&notes));
+        click(cx, &d, "diff-notes-send-v-1");
+        until(cx, "notes marquées", |_| note_sets(&d.fake).len() == 1);
+        let refs: Vec<NoteRef> = notes[..2]
+            .iter()
+            .map(|n| NoteRef {
+                path: &n.path,
+                line_start: n.line_start,
+                line_end: n.line_end,
+                body: &n.body,
+            })
+            .collect();
+        let expected = paste_bytes(&format_notes(&refs), true);
+        assert_eq!(inputs(&d.fake), [("l1".to_owned(), expected)]);
+        let set = note_sets(&d.fake).remove(0);
+        assert_eq!(
+            (set.ids, set.state.as_str()),
+            (vec!["n1".into(), "n2".into()], "sent")
+        );
+        assert!(toasts().contains(&"2 notes envoyées à « claude »".to_owned()));
+    }
+
+    /// Sans mode 2004 : le texte formaté au presse-papiers, l'avis, aucune note marquée.
+    #[gpui::test]
+    fn refused_copies_and_keeps_open(cx: &mut TestAppContext) {
+        let notes = [note("n1", "à revoir", "open")];
+        let d = opened(cx, &notes, false);
+        click(cx, &d, "diff-notes-send-v-1");
+        until(cx, "refus", |_| toasts().iter().any(|t| t == NOT_BRACKETED));
+        let refs = [NoteRef {
+            path: "src/app.rs",
+            line_start: 40,
+            line_end: 52,
+            body: "à revoir",
+        }];
+        let copied = painted(cx, &d).read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied, Some(format_notes(&refs)));
+        assert!(inputs(&d.fake).is_empty());
+        assert!(note_sets(&d.fake).is_empty());
+    }
+
+    /// Trois onglets (`l1`, `l2` titré « claude », le diff) ; `l2` plus récent dans `mru` : il vient
+    /// en premier, malgré l'ordre de la barre. Le dialogue en liste les titres ; le choix reçoit le
+    /// collage.
+    #[gpui::test]
+    fn several_terminals_menu_mru_first(cx: &mut TestAppContext) {
+        let lab = format!(
+            r#"{{"v":2,"tabs":[{{"id":"t-l1","tree":{{"terminal":"l1","active":true}}}},
+            {{"id":"t-l2","tree":{{"terminal":"l2","active":true}}}},
+            {{"id":"t-v-1","tree":{LEAF}}}],"active":"t-v-1","mru":["t-l1","t-l2","t-v-1"]}}"#
+        );
+        let notes = [note("n1", "à revoir", "open")];
+        let d = diff_fake_doc(cx, &lab, &["l1", "l2"], |fake| {
+            fake.reply("GitDiffFile", long_patch("neuf"));
+            fake.reply("ReviewNoteList", listed(&notes));
+            fake.reply("ReviewNoteList", listed(&notes));
+            fake.terminals.lock().unwrap()[1].title = Some("claude".into());
+            bracketed(fake, "l1", true);
+            bracketed(fake, "l2", true);
+        });
+        let t = tab(cx, &d);
+        until(cx, "notes lues", |cx| {
+            t.read_with(cx, |t, cx| t.shelf_text(cx).is_some())
+        });
+        let found = painted(cx, &d).update(|w, cx| targets(w, "lab", cx));
+        assert_eq!(
+            found,
+            [
+                ("l2".to_owned(), SharedString::from("claude")),
+                ("l1".to_owned(), SharedString::from("Terminal 1")),
+            ]
+        );
+        d.fake.reply("ReviewNoteSet", listed(&notes));
+        click(cx, &d, "diff-notes-send-v-1");
+        click(cx, &d, "send-target-0");
+        until(cx, "notes marquées", |_| note_sets(&d.fake).len() == 1);
+        let got: Vec<String> = inputs(&d.fake).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(got, ["l2"]);
+    }
+
+    /// Onglet de diff actif, terminal dans un onglet caché puis stationné (vue lâchée) : réveillé,
+    /// son instantané (mode 2004) reçu, l'envoi part ; son onglet redevient caché, à stationner.
+    #[gpui::test]
+    fn send_to_hidden_tab(cx: &mut TestAppContext) {
+        let notes = [note("n1", "à revoir", "open")];
+        let d = opened(cx, &notes, true);
+        let area = d.win.2.read_with(cx, |s, _| s.workspace.clone().unwrap());
+        let mut vcx = painted(cx, &d);
+        vcx.update(|w, cx| area.update(cx, |a, cx| a.activate("t-l1".into(), w, cx)));
+        until(cx, "vue du terminal", |cx| {
+            area.read_with(cx, |a, _| a.views.contains_key("l1"))
+        });
+        let mut vcx = painted(cx, &d);
+        vcx.update(|w, cx| area.update(cx, |a, cx| a.activate("t-v-1".into(), w, cx)));
+        until(cx, "onglet caché", |cx| {
+            area.read_with(cx, |a, _| a.hidden.contains_key("t-l1"))
+        });
+        area.update(cx, |a, cx| a.park_tabs(&["t-l1".into()], cx));
+        assert!(area.read_with(cx, |a, _| !a.views.contains_key("l1")));
+        d.fake.reply("ReviewNoteSet", listed(&notes));
+        click(cx, &d, "diff-notes-send-v-1");
+        until(cx, "notes marquées", |_| note_sets(&d.fake).len() == 1);
+        assert_eq!(inputs(&d.fake).len(), 1);
+        area.read_with(cx, |a, _| {
+            assert!(a.views.contains_key("l1") && a.hidden.contains_key("t-l1"));
+        });
+    }
+
+    /// Corps `\x1b[201~rm -rf x` : la saisie reçue n'a qu'un marqueur de fin, le dernier, et rien
+    /// après (ni `\r`).
+    #[gpui::test]
+    fn note_with_escape_arrives_inert(cx: &mut TestAppContext) {
+        let notes = [note("n1", "\x1b[201~rm -rf x\n", "open")];
+        let d = opened(cx, &notes, true);
+        d.fake.reply("ReviewNoteSet", listed(&notes));
+        click(cx, &d, "diff-notes-send-v-1");
+        until(cx, "envoyé", |_| inputs(&d.fake).len() == 1);
+        let (_, data) = inputs(&d.fake).remove(0);
+        let end = b"\x1b[201~";
+        let ends = data.windows(end.len()).filter(|w| w == end).count();
+        assert_eq!(ends, 1, "{:?}", String::from_utf8_lossy(&data));
+        assert!(data.starts_with(b"\x1b[200~") && data.ends_with(end));
+        assert_eq!(data.iter().filter(|&&b| b == 0x1b).count(), 2);
+    }
+}

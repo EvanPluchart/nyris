@@ -892,13 +892,24 @@ pub(crate) mod tests {
         capabilities: &[&str],
         answer: impl Fn(Option<&Method>) -> response::Result + Send + 'static,
     ) -> (Arc<Connection>, tempfile::TempDir) {
+        fake_streaming(cx, capabilities, Default::default(), answer)
+    }
+
+    /// `fake`, qui envoie à l'attache d'un terminal de `snapshots` son instantané.
+    pub(crate) fn fake_streaming(
+        cx: &mut TestAppContext,
+        capabilities: &[&str],
+        snapshots: crate::test_support::Snapshots,
+        answer: impl Fn(Option<&Method>) -> response::Result + Send + 'static,
+    ) -> (Arc<Connection>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::from_home(dir.path().join("home")).unwrap();
         let conn =
             cx.update(|cx| Tokio::handle(cx))
-                .block_on(crate::test_support::fake_daemon_answering(
+                .block_on(crate::test_support::fake_daemon_streaming(
                     paths,
                     capabilities,
+                    snapshots,
                     answer,
                 ));
         (Arc::new(conn), dir)
@@ -1205,6 +1216,8 @@ pub(crate) mod tests {
         pub(crate) statuses: Arc<Mutex<HashMap<String, v1::GitStatus>>>,
         /// Instantané rendu par `ProjectList` (défaut : `plan::fixture()`).
         pub(crate) snapshot: Arc<Mutex<Option<v1::ProjectSnapshot>>>,
+        /// Instantané envoyé à l'attache, par terminal (défaut : flux vide).
+        pub(crate) attach: crate::test_support::Snapshots,
         pub(crate) _dir: tempfile::TempDir,
     }
 
@@ -1255,7 +1268,8 @@ pub(crate) mod tests {
                 Mutex<Option<Box<dyn Fn(&Method) -> Option<response::Result> + Send>>>,
             > = Arc::new(Mutex::new(None));
             let computed = answer.clone();
-            let (conn, dir) = fake(cx, caps, move |method| {
+            let attach = crate::test_support::Snapshots::default();
+            let (conn, dir) = fake_streaming(cx, caps, attach.clone(), move |method| {
                 let Some(method) = method else {
                     return response::Result::Ok(v1::Empty {});
                 };
@@ -1380,6 +1394,7 @@ pub(crate) mod tests {
                 held,
                 statuses,
                 snapshot,
+                attach,
                 _dir: dir,
             }
         }

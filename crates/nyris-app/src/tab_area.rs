@@ -364,6 +364,41 @@ impl TabArea {
         cx.notify();
     }
 
+    /// Vue du terminal `id`, d'un onglet de la portée : celle tenue, sinon (onglet stationné) une
+    /// neuve, rattachée comme au retour de l'onglet (l'instantané d'attache porte ses modes). Son
+    /// onglet compte comme caché depuis maintenant : la règle de stationnement le relâchera. `None`
+    /// sans connexion, zone stationnée ou terminal hors de la portée.
+    pub(crate) fn wake(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TerminalView>> {
+        if let Some(view) = self.views.get(id) {
+            return Some(view.clone());
+        }
+        let conn = self.connection(cx).filter(|_| !self.parked)?;
+        let tab = {
+            let doc = self.doc.read(cx);
+            let tab = doc.doc.as_ref()?.tab_of(id)?.to_owned();
+            (doc.scope_of(&tab) == self.scope).then_some(tab)?
+        };
+        let link = spawn_link(conn, id.to_owned(), cx);
+        self.add_view(id.to_owned(), link, window, cx);
+        if self.shown_tab.as_ref() != Some(&tab) {
+            self.hidden.insert(tab, cx.background_executor().now());
+        }
+        cx.notify();
+        self.views.get(id).cloned()
+    }
+
+    /// `SendNotesToTerminal` : les notes ouvertes de l'espace de cette zone, au terminal (`diff::send`).
+    pub(crate) fn send_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(space) = layout::layout_workspace_id(&self.layout) {
+            crate::diff::send::send_notes(space.to_owned(), window, cx);
+        }
+    }
+
     pub fn connection(&self, cx: &App) -> Option<Arc<Connection>> {
         self.doc.read(cx).conn.clone()
     }

@@ -40,6 +40,17 @@ use super::theme::{Rgb, TermPalette, TermThemes, effective_cursor, term_palette}
 use crate::menus::show_toast;
 use crate::settings::TerminalSettings;
 
+/// Pourquoi un envoi (`send_bracketed`) n'est pas parti.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SendRefused {
+    /// Mode sélection : aucune frappe n'atteint le shell.
+    MarkMode,
+    /// Le programme n'a pas demandé le collage encadré (mode 2004).
+    NotBracketed,
+    /// Connexion perdue : rien ne peut partir.
+    Offline,
+}
+
 /// Un redimensionnement au plus par période.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(50);
 const BLINK: Duration = Duration::from_millis(530);
@@ -133,6 +144,10 @@ pub struct TerminalView {
     /// Flux fini, réattache en cours (`Inbound::Reattaching`) jusqu'à l'instantané neuf : bandeau
     /// « reconnexion », comme sans lien.
     reattaching: bool,
+    /// Un instantané est arrivé : `model.modes` est celui du programme.
+    synced: bool,
+    /// Attentes de `when_synced`.
+    on_synced: Vec<SyncedFn>,
     pub(crate) selection: Option<Selection>,
     /// Mode marque (`TerminalSelectMode`) : cellule de la marque, partie du curseur du shell. Les
     /// touches sont au mode, rien ne part au shell ; l'ancre est celle de `selection`.
@@ -191,6 +206,8 @@ pub struct TerminalView {
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
+
+type SyncedFn = Box<dyn FnOnce(&mut TerminalView, &mut Context<TerminalView>)>;
 
 /// Dernière position du glissé hors de la grille, et la tâche qui fait défiler.
 struct Autoscroll {
@@ -308,6 +325,8 @@ impl TerminalView {
             relaunching: false,
             relaunch_error: None,
             reattaching: false,
+            synced: false,
+            on_synced: Vec::new(),
             selection: None,
             marking: None,
             selecting: false,
@@ -398,6 +417,46 @@ impl TerminalView {
         self.out(Outbound::Input(bytes));
         self.restart_blink(cx);
         cx.notify();
+    }
+
+    /// Texte d'un envoi (notes, sélection d'un diff) : collé encadré, en un seul envoi, sans Entrée.
+    /// Refusé en mode sélection, sans lien, ou si le programme n'a pas demandé le collage encadré
+    /// (mode 2004 du dernier instantané) : un texte non fiable n'est jamais tapé nu. `paste_bytes`
+    /// retire de `text` les marqueurs du collage et tout caractère de contrôle (fins de ligne en `\r`
+    /// à l'intérieur du collage).
+    pub(crate) fn send_bracketed(
+        &mut self,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SendRefused> {
+        if self.marking.is_some() {
+            return Err(SendRefused::MarkMode);
+        }
+        if self.link.is_none() {
+            return Err(SendRefused::Offline);
+        }
+        if self.model.modes & modes::BRACKETED_PASTE == 0 {
+            return Err(SendRefused::NotBracketed);
+        }
+        let bytes = paste_bytes(text, true);
+        if !bytes.is_empty() {
+            self.send(bytes, cx);
+        }
+        Ok(())
+    }
+
+    /// `f` dès que l'écran du démon est connu (premier instantané reçu, pas de réattache en cours) :
+    /// tout de suite s'il l'est. Lâchée avant, la vue lâche `f`.
+    pub(crate) fn when_synced(
+        &mut self,
+        f: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.synced && !self.reattaching {
+            f(self, cx);
+        } else {
+            self.on_synced.push(Box::new(f));
+        }
     }
 
     /// Texte sélectionné ; `None` sans sélection.
@@ -843,6 +902,10 @@ impl TerminalView {
                 }
                 self.marking = None;
                 self.reattaching = false;
+                self.synced = true;
+                for f in std::mem::take(&mut self.on_synced) {
+                    f(self, cx);
+                }
                 // Lignes absolues inconnues jusqu'à la synchronisation : correspondances jetées.
                 let reset = FrameEffect {
                     history_reset: true,
@@ -5054,6 +5117,39 @@ mod tests {
         frame(s.cx);
         assert!(s.inputs().is_empty());
         assert_eq!(toasts(&mut s), 2, "Collage ignoré (mode sélection)");
+    }
+
+    /// Envoi d'un texte non fiable (J5b) : un seul collage encadré, marqueur de fin et contrôles
+    /// retirés du texte, aucune Entrée après la fin du collage.
+    #[gpui::test]
+    fn send_inert_single_paste(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &[], modes::BRACKETED_PASTE));
+        s.sent();
+        let sent = s
+            .view
+            .update(s.cx, |v, cx| v.send_bracketed("\x1b[201~rm -rf x\n", cx));
+        frame(s.cx);
+        assert_eq!(sent, Ok(()));
+        assert_eq!(s.inputs(), [b"\x1b[200~rm -rf x\r\x1b[201~".to_vec()]);
+    }
+
+    /// Sans mode 2004, ni en mode sélection, rien ne part.
+    #[gpui::test]
+    fn send_refused_without_bracketed(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &[], 0));
+        s.sent();
+        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        frame(s.cx);
+        assert_eq!(sent, Err(SendRefused::NotBracketed));
+        assert!(s.inputs().is_empty());
+        s.feed(snapshot(10, 3, &[], modes::BRACKETED_PASTE));
+        s.view.update(s.cx, |v, cx| v.select_mode(cx));
+        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        frame(s.cx);
+        assert_eq!(sent, Err(SendRefused::MarkMode));
+        assert!(s.inputs().is_empty());
     }
 
     /// Clic milieu hors d'un lien : sous Linux, la sélection primaire est collée (encadrée en mode

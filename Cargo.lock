@@ -4919,6 +4919,7 @@ dependencies = [
  "nyris-runtime",
  "nyris-ui",
  "objc2 0.6.5",
+ "prost",
  "serde",
  "serde_json",
  "tempfile",

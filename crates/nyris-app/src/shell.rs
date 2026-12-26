@@ -2049,6 +2049,8 @@ pub(crate) fn pane_actions<E: InteractiveElement>(el: E, ws: &Entity<TabArea>) -
     let el = on::<FocusPrevPane, _>(el, ws, |ws, w, cx| ws.focus_pane(false, w, cx));
     let el = on::<ToggleZoomPane, _>(el, ws, |ws, w, cx| ws.toggle_zoom(w, cx));
     let el = on::<EqualizePanes, _>(el, ws, |ws, w, cx| ws.equalize(w, cx));
+    let el =
+        on::<crate::diff::send::SendNotesToTerminal, _>(el, ws, |ws, w, cx| ws.send_notes(w, cx));
     let el = on::<TerminalCopy, _>(el, ws, |ws, w, cx| ws.on_focused(w, cx, |v, cx| v.copy(cx)));
     let el = on::<TerminalPaste, _>(el, ws, |ws, w, cx| {
         ws.on_focused(w, cx, |v, cx| v.paste(cx))
