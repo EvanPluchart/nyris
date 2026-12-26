@@ -611,6 +611,10 @@ mod tests {
     #[test]
     fn error_texts_are_french() {
         assert_eq!(
+            error_text(&refused("invalid_argument", "too many notes")),
+            "200 notes au plus par espace : résolvez-en ou supprimez-en"
+        );
+        assert_eq!(
             error_text(&refused("not_a_git_repository", "not a git repository")),
             "Ce dossier n'est pas un dépôt git"
         );

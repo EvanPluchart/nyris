@@ -503,8 +503,12 @@ impl DiffTab {
     /// Actions de bloc permises : source `unstaged` d'un fichier suivi (le non suivi n'a pas d'ancien
     /// blob) ou `staged` ; jamais avec « Ignorer les espaces » ni « Afficher tout le fichier » (le démon
     /// relit en `-U3`, l'en-tête d'un bloc élargi ne correspondrait jamais), ni sur un patch lu ainsi
-    /// (relecture pas encore rendue), dans la vue d'un fichier comme dans le diff combiné.
+    /// (relecture pas encore rendue), dans la vue d'un fichier comme dans le diff combiné ; ni tant
+    /// qu'un lot attend (`dirty` : le patch lu n'est pas celui que montre le kit).
     fn actions(&self) -> Option<Actions> {
+        if self.dirty {
+            return None;
+        }
         let read_wide = match &self.combined {
             Some(c) => c.wide.get(self.current_file).copied().unwrap_or(true),
             None => self.read_ws || self.read_whole,
@@ -3427,6 +3431,28 @@ pub(crate) mod tests {
         loaded(cx, &t, 3);
         until(cx, "posé", |cx| t.read_with(cx, |t, _| !t.dirty));
         assert_eq!(state.read_with(cx, |s, _| s.selected_lines()), Some(range));
+    }
+
+    /// Lecture arrivée pendant une note ouverte : le lot attend, le kit montre encore l'ancienne ;
+    /// aucune action de bloc sur un patch que la vue ne montre pas, rendues une fois le lot posé.
+    #[gpui::test]
+    fn no_actions_while_batch_held(cx: &mut TestAppContext) {
+        let d = diff_fake(cx, LEAF, vec![long_patch("a")]);
+        let t = tab(cx, &d);
+        loaded(cx, &t, 1);
+        assert!(shown(cx, &d, "diff-stage-v-1"));
+        t.update(cx, |t, cx| {
+            t.set_note_open(true, cx);
+            let response::Result::DiffPatch(p) = long_patch("b") else {
+                unreachable!()
+            };
+            t.loaded(Ok(p), cx);
+        });
+        assert!(t.read_with(cx, |t, _| t.dirty));
+        assert!(!shown(cx, &d, "diff-stage-v-1") && !shown(cx, &d, "diff-discard-v-1"));
+        t.update(cx, |t, cx| t.set_note_open(false, cx));
+        until(cx, "posé", |cx| t.read_with(cx, |t, _| !t.dirty));
+        assert!(shown(cx, &d, "diff-stage-v-1"));
     }
 
     /// Source `commit` : jamais relue sur `GitChanged`.
