@@ -926,10 +926,6 @@ impl TerminalView {
                 self.search_after_frame(&reset, cx);
             }
             Inbound::Update(TerminalUpdate::Frame(f)) => {
-                // Relancé : chaque image porte les modes entiers du nouveau programme.
-                if !self.synced && !self.relaunching && !self.reattaching {
-                    self.mark_synced(cx);
-                }
                 // OSC 52 : le démon ne l'envoie qu'au client pilote, selon `terminal.allow_osc52`.
                 if let Some(text) = &f.clipboard {
                     self.program_copy(text.clone(), cx);
@@ -972,6 +968,11 @@ impl TerminalView {
                     self.copy_more(cx);
                 }
                 self.search_after_frame(&effect, cx);
+                // Relancé : chaque image porte les modes entiers du nouveau programme, appliqués
+                // ci-dessus avant que les envois attendus ne partent.
+                if !self.synced && !self.relaunching && !self.reattaching {
+                    self.mark_synced(cx);
+                }
             }
             Inbound::Rows { ticket, rows } => {
                 // ponytail: une réponse en avance sur nos images se redemande aussitôt ; la rafale
@@ -1024,6 +1025,8 @@ impl TerminalView {
         }
         self.relaunching = true;
         self.synced = false;
+        // Le collage encadré de l'ancien programme ne vaut pas pour le suivant.
+        self.model.modes &= !modes::BRACKETED_PASTE;
         self.out(Outbound::Relaunch);
     }
 
@@ -5222,6 +5225,30 @@ mod tests {
         let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
         frame(s.cx);
         assert_eq!(sent, Err(SendRefused::NotBracketed));
+        assert!(s.inputs().is_empty());
+    }
+
+    /// Envoi attendu pendant une relance : il part sur les modes de la première image du nouveau
+    /// programme (sans 2004 : refusé), jamais sur ceux de l'ancien.
+    #[gpui::test]
+    fn queued_send_uses_new_frame_modes(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &[], modes::BRACKETED_PASTE));
+        s.view.update(s.cx, |v, cx| v.relaunch(cx));
+        s.feed(Inbound::Relaunched);
+        s.sent();
+        let got = std::rc::Rc::new(std::cell::Cell::new(None));
+        let g = got.clone();
+        s.view.update(s.cx, |v, cx| {
+            v.when_synced(move |v, cx| g.set(Some(v.send_bracketed("ls", cx))), cx)
+        });
+        assert_eq!(got.get(), None);
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            ..Default::default()
+        })));
+        assert_eq!(got.get(), Some(Err(SendRefused::NotBracketed)));
         assert!(s.inputs().is_empty());
     }
 
