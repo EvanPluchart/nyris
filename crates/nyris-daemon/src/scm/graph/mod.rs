@@ -1,9 +1,11 @@
 //! Graphe des commits : un flux `git log` par emplacement et par filtre, disposé en couloirs au fil de
 //! l'eau, servi par pages, libéré `LEASE` après le dernier accès, relu quand sa portée change.
 
+pub(crate) mod detail;
 pub(crate) mod lanes;
 mod parse;
 mod scope;
+mod search;
 mod store;
 
 use std::collections::{HashMap, HashSet};
@@ -14,7 +16,7 @@ use std::time::Duration;
 use nyris_protocol::v1;
 use prost::Message;
 use sha2::{Digest, Sha256};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
@@ -26,8 +28,9 @@ use crate::projects::git::GIT_TIMEOUT;
 use crate::projects::operations::OpCtx;
 use crate::projects::{Projects, err};
 use lanes::Lanes;
-use parse::{Decoration, Parsed, parse_record};
+use parse::{Decoration, Parsed, parse_record, sha_bytes, short_text};
 use scope::{Scope, Tips};
+use search::MATCHES_MAX;
 use store::Store;
 
 /// Format d'un enregistrement (`parse_record`), avec `-z` et `--decorate=full`. Champs séparés par NUL et
@@ -50,6 +53,11 @@ const LEASE: Duration = Duration::from_secs(5 * 60);
 /// Lot de travail du flux ; les infos sont republiées à la fin du premier, puis tous les `REPUBLISH`.
 const BATCH: u32 = 2000;
 const REPUBLISH: u32 = 10_000;
+/// `git stash list` : champs séparés par NUL (un sujet peut contenir `\x1f`), cinq par stash ; le nom vient
+/// du rang dans la liste (`stash@{n}`). Au plus `STASHES_MAX` lus.
+const STASH_FORMAT: &str = "--format=%H%x00%P%x00%aN%x00%at%x00%s";
+const STASH_FIELDS: usize = 5;
+const STASHES_MAX: usize = 1000;
 /// Au-delà de tant de pointes distantes et de tags cochés : `GraphInfo.slow`.
 const SLOW_TIPS: u32 = 2000;
 
@@ -85,6 +93,8 @@ struct Graph {
     /// Tâches du graphe (flux, bail), arrêtées à sa libération.
     tasks: Mutex<Vec<AbortHandle>>,
     fresh: Mutex<Fresh>,
+    /// Recherche `CODE` en cours : la suivante l'annule.
+    code: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 /// Fraîcheur : empreinte de la portée lue par le dernier flux ; au plus une relance à la fois.
@@ -94,11 +104,36 @@ struct Fresh {
     again: bool,
 }
 
-/// Une génération du graphe : ses lignes, et `(prêtes, finie)` pour qui attend.
+/// Une génération du graphe : ses lignes, `(prêtes, finie)` pour qui attend, et la portée de son flux
+/// (reprise par `log -S`).
 struct Gen {
     generation: u64,
     live: Mutex<Live>,
     progress: watch::Sender<(u32, bool)>,
+    scope: Scope,
+}
+
+/// Un stash à montrer au-dessus de sa base.
+#[derive(Debug, Clone, PartialEq)]
+struct Stash {
+    sha: Vec<u8>,
+    name: String,
+    author: String,
+    at: i64,
+    subject: String,
+}
+
+/// Ce que le flux ajoute aux lignes de `git log` : stashes, badges d'espace, branches extraites, amonts.
+#[derive(Default)]
+struct Side {
+    /// Base (sha en octets) → ses stashes, dans l'ordre de la liste.
+    stashes: HashMap<Vec<u8>, Vec<Stash>>,
+    /// HEAD (sha en octets) → `(espace, libellé)` de chaque espace qui y est.
+    heads: HashMap<Vec<u8>, Vec<(String, String)>>,
+    /// Branche extraite (nom complet) → son espace.
+    checked_out: HashMap<String, String>,
+    /// Branche locale → son amont (noms complets).
+    upstream: HashMap<String, String>,
 }
 
 /// Lignes d'une génération et ce qu'il faut pour en ajouter.
@@ -126,6 +161,10 @@ struct Live {
     refs_budget: usize,
     /// `refs_budget` atteint : des références manquent (`truncated`).
     refs_full: bool,
+    side: Side,
+    /// Distantes déjà dans la table → indice ; branches locales qui attendent la leur → leurs indices.
+    remotes: HashMap<String, u32>,
+    awaiting: HashMap<String, Vec<u32>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -150,7 +189,22 @@ impl Live {
             refs_bytes: 0,
             refs_budget: REFS_BYTES,
             refs_full: false,
+            side: Side::default(),
+            remotes: HashMap::new(),
+            awaiting: HashMap::new(),
         }
+    }
+
+    /// `Live` d'un flux de `filter` : filtre d'auteurs = liste plate dès la première ligne (`--author` ne
+    /// réécrit pas les parents : des couloirs attendraient des commits absents), sans stash.
+    fn of(hash_len: usize, filter: &v1::GraphFilter, mut side: Side) -> Self {
+        let mut live = Live::new(hash_len, filter.first_parent);
+        if !filter.authors.is_empty() {
+            live.lanes = Lanes::plain();
+            side.stashes.clear();
+        }
+        live.side = side;
+        live
     }
 
     /// Mémoire tenue par la génération : lignes, clés des couloirs, table des références.
@@ -181,6 +235,13 @@ impl Live {
             self.truncated = true;
             return false;
         }
+        // Déjà là : un stash injecté que la portée lit aussi (`branches: [refs/stash]`).
+        if self.store.index_of(&p.sha).is_some() {
+            return true;
+        }
+        if let Some(stashes) = self.side.stashes.remove(&p.sha) {
+            self.stashes_above(&p.sha, stashes);
+        }
         let sha = self.key(&p.sha);
         let take = if self.first_parent { 1 } else { usize::MAX };
         let mut parents: Vec<u32> = Vec::new();
@@ -192,13 +253,50 @@ impl Live {
             }
         }
         let layout = self.lanes.push(sha, &parents);
-        let refs = p
+        let mut refs: Vec<u32> = p
             .decorations
             .iter()
             .filter_map(|d| self.ref_of(d))
             .collect();
+        for (ws, label) in self.side.heads.remove(&p.sha).unwrap_or_default() {
+            refs.extend(self.push_ref(v1::GraphRef {
+                kind: v1::GraphRefKind::Workspace.into(),
+                label,
+                workspace_id: ws,
+                ..Default::default()
+            }));
+        }
         self.store.push(p, layout, refs);
         true
+    }
+
+    /// Lignes des `stashes` de la base `base`, juste au-dessus d'elle, chacune reliée à elle seule.
+    fn stashes_above(&mut self, base: &[u8], stashes: Vec<Stash>) {
+        let parent = self.key(base);
+        for st in stashes {
+            if self.store.index_of(&st.sha).is_some() {
+                continue;
+            }
+            let key = self.key(&st.sha);
+            let layout = self.lanes.push(key, &[parent]);
+            let r = self.push_ref(v1::GraphRef {
+                kind: v1::GraphRefKind::Stash.into(),
+                label: format!("{}: {}", st.name, st.subject),
+                name: st.name,
+                ..Default::default()
+            });
+            let p = Parsed {
+                sha: st.sha,
+                parents: vec![base.to_vec()],
+                author: st.author,
+                email: String::new(),
+                at: st.at,
+                ct: st.at,
+                decorations: Vec::new(),
+                subject: st.subject,
+            };
+            self.store.push(&p, layout, r.into_iter().collect());
+        }
     }
 
     fn key(&mut self, sha: &[u8]) -> u32 {
@@ -217,12 +315,34 @@ impl Live {
             .iter()
             .find_map(|p| d.name.strip_prefix(p))
             .unwrap_or(&d.name);
-        self.push_ref(v1::GraphRef {
+        let mut r = v1::GraphRef {
             name: d.name.clone(),
             kind: d.kind.into(),
             label: label.to_owned(),
             ..Default::default()
-        })
+        };
+        let upstream = match d.kind {
+            v1::GraphRefKind::Local => {
+                r.workspace_id = (self.side.checked_out.get(&d.name).cloned()).unwrap_or_default();
+                self.side.upstream.get(&d.name).cloned()
+            }
+            _ => None,
+        };
+        let i = self.push_ref(r)?;
+        // Amont relié s'il est déjà dans la table, sinon quand il y entre (indices inchangés).
+        if let Some(up) = upstream {
+            match self.remotes.get(&up) {
+                Some(&j) => self.refs[i as usize].upstream = j + 1,
+                None => self.awaiting.entry(up).or_default().push(i),
+            }
+        }
+        if d.kind == v1::GraphRefKind::Remote {
+            self.remotes.insert(d.name.clone(), i);
+            for l in self.awaiting.remove(&d.name).unwrap_or_default() {
+                self.refs[l as usize].upstream = i + 1;
+            }
+        }
+        Some(i)
     }
 
     /// `r` ajoutée à la fin de la table, son indice ; aucune une fois `refs_budget` atteint.
@@ -254,11 +374,12 @@ impl Live {
 }
 
 impl Gen {
-    fn new(generation: u64, hash_len: usize, first_parent: bool) -> Arc<Gen> {
+    fn new(generation: u64, live: Live, scope: Scope) -> Arc<Gen> {
         Arc::new(Gen {
             generation,
-            live: Mutex::new(Live::new(hash_len, first_parent)),
+            live: Mutex::new(live),
             progress: watch::Sender::new((0, false)),
+            scope,
         })
     }
 }
@@ -342,15 +463,16 @@ impl Registry {
         let (object_format, common) = rev_parse(&checkout, &n).await?;
         let hash_len = if object_format == "sha256" { 32 } else { 20 };
         let (remote_refs, tags) = counts(&checkout, &n).await?;
-        let tips = scope::tips(&checkout, &workspaces_of(projects, &checkout_id)?, &n).await?;
-        let fingerprint = fingerprint(&checkout, &filter, &tips, &n).await?;
+        let (tips, side, fingerprint) =
+            read_scope(projects, &checkout, &checkout_id, &filter, &n, hash_len).await?;
         let info = common.join("objects").join("info");
         let commit_graph = info.join("commit-graph").is_file()
             || info
                 .join("commit-graphs")
                 .join("commit-graph-chain")
                 .is_file();
-        let era = Gen::new(1, hash_len, filter.first_parent);
+        let first = scope::scope(&filter, &tips);
+        let era = Gen::new(1, Live::of(hash_len, &filter, side), first.clone());
         let graph = Arc::new(Graph {
             id: uuid::Uuid::now_v7().to_string(),
             key: key.clone(),
@@ -370,6 +492,7 @@ impl Registry {
                 running: true,
                 again: false,
             }),
+            code: Mutex::default(),
         });
         {
             // Ouvert entre-temps par un autre onglet : le sien.
@@ -383,7 +506,6 @@ impl Registry {
             inner.keys.insert(key, graph.id.clone());
             inner.graphs.insert(graph.id.clone(), graph.clone());
         }
-        let first = scope::scope(&graph.filter, &tips);
         let driven = drive(
             graph.clone(),
             projects.clone(),
@@ -433,17 +555,115 @@ impl Registry {
         }
     }
 
+    /// `GitGraphSearch` sur la génération servie : texte, sha et auteurs sur les lignes chargées ; `CODE`
+    /// par `log -S` (`code_search`). Graphe inconnu ou expiré : `not_found`.
+    pub(crate) async fn search(
+        &self,
+        projects: &Projects,
+        req: v1::GitGraphSearch,
+    ) -> Result<v1::GraphMatches, v1::Error> {
+        use v1::GraphSearchKind as K;
+        let g = lock(&self.inner).graphs.get(&req.graph_id).cloned();
+        let g = g.ok_or_else(|| err("not_found", "graph expired"))?;
+        g.touch();
+        let era = g.current();
+        let mut m = v1::GraphMatches {
+            graph_id: g.id.clone(),
+            generation: era.generation,
+            ..Default::default()
+        };
+        if req.kind() == K::Code {
+            (m.rows, m.truncated) = code_search(&g, projects, &era, &req.query).await?;
+            return Ok(m);
+        }
+        let live = lock(&era.live);
+        match req.kind() {
+            K::Sha => m.rows.extend(search::search_sha(&live.store, &req.query)),
+            K::Authors => m.authors = search::search_authors(&live.store, &req.query),
+            _ => (m.rows, m.truncated) = search::search_text(&live.store, &req.query, MATCHES_MAX),
+        }
+        Ok(m)
+    }
+
     fn by_key(&self, key: &Key) -> Option<Arc<Graph>> {
         let inner = lock(&self.inner);
         inner.keys.get(key).map(|id| inner.graphs[id].clone())
     }
 }
 
+/// Recherche `CODE` : `log -S<q>` sur la portée et les filtres de la génération `era`, dans l'emplacement,
+/// neutralisé par son relevé ; indices des sha trouvés dans `era` (les autres ignorés), triés,
+/// `MATCHES_MAX` au plus. Une recherche `CODE` suivante sur le même graphe, ou une à `q` vide, annule
+/// celle-ci : son git est tué (lecture locale), elle rend `cancelled`. `q` vide : rien.
+async fn code_search(
+    g: &Graph,
+    projects: &Projects,
+    era: &Gen,
+    q: &str,
+) -> Result<(Vec<u32>, bool), v1::Error> {
+    if q.contains('\0') {
+        return Err(err("invalid_argument", "search query contains NUL"));
+    }
+    let (tx, cancelled) = oneshot::channel();
+    let previous = match q.is_empty() {
+        true => lock(&g.code).take(),
+        false => lock(&g.code).replace(tx),
+    };
+    if let Some(previous) = previous {
+        let _ = previous.send(());
+    }
+    if q.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let run = async {
+        let location = (g.checkout.clone(), g.checkout_id.clone());
+        let r = super::read_location(projects, location.0, location.1, Queue::Interactive).await?;
+        let fixed = [
+            "log",
+            "-z",
+            "--no-color",
+            "--no-show-signature",
+            "--no-textconv",
+            "--no-ext-diff",
+            "--format=%H",
+        ];
+        let mut cmd = GitCmd::new(&g.checkout, Queue::Interactive, Kind::Long, &fixed);
+        cmd.args.push(format!("-S{q}").into());
+        cmd.args.extend(era.scope.args.iter().cloned());
+        cmd.stdin = (!era.scope.stdin.is_empty()).then(|| era.scope.stdin.clone());
+        r.neutral.apply(&mut cmd);
+        let mut stream = cmd.stream().await?;
+        let (mut rows, mut truncated) = (Vec::new(), false);
+        while let Some(rec) = stream.next_record_capped(0, 2 * g.hash_len + 1).await {
+            let Some(sha) = sha_bytes(&rec?, g.hash_len) else {
+                continue;
+            };
+            let Some(i) = lock(&era.live).store.index_of(&sha) else {
+                continue;
+            };
+            if rows.len() == MATCHES_MAX {
+                truncated = true;
+                break;
+            }
+            rows.push(i);
+        }
+        rows.sort_unstable();
+        Ok((rows, truncated))
+    };
+    tokio::select! {
+        found = run => found,
+        Ok(()) = cancelled => Err(err("cancelled", "cancelled by a newer code search")),
+    }
+}
+
 /// Filtre de la clé : listes triées sans doublon ; un nom de branche qui n'est pas une référence complète
-/// sûre (`journal::ref_ok`) est refusé.
+/// sûre (`journal::ref_ok`), ou un auteur avec NUL (argument impossible), est refusé.
 fn normalized(mut f: v1::GraphFilter) -> Result<v1::GraphFilter, v1::Error> {
     if let Some(bad) = f.branches.iter().find(|b| !super::journal::ref_ok(b)) {
         return Err(err("invalid_argument", format!("invalid ref name {bad:?}")));
+    }
+    if f.authors.iter().any(|a| a.contains('\0')) {
+        return Err(err("invalid_argument", "author name contains NUL"));
     }
     for list in [&mut f.branches, &mut f.authors] {
         list.sort();
@@ -505,14 +725,21 @@ async fn restream(g: &Arc<Graph>, projects: &Arc<Projects>) -> Result<(), v1::Er
     let location = (g.checkout.clone(), g.checkout_id.clone());
     let r = super::read_location(projects, location.0, location.1, Queue::Background).await?;
     let n = r.neutral;
-    let tips = scope::tips(&g.checkout, &workspaces_of(projects, &g.checkout_id)?, &n).await?;
-    let fingerprint = fingerprint(&g.checkout, &g.filter, &tips, &n).await?;
+    let (tips, side, fingerprint) = read_scope(
+        projects,
+        &g.checkout,
+        &g.checkout_id,
+        &g.filter,
+        &n,
+        g.hash_len,
+    )
+    .await?;
     if lock(&g.fresh).fingerprint == fingerprint {
         return Ok(());
     }
     let next = g.current().generation + 1;
-    let era = Gen::new(next, g.hash_len, g.filter.first_parent);
     let scope = scope::scope(&g.filter, &tips);
+    let era = Gen::new(next, Live::of(g.hash_len, &g.filter, side), scope.clone());
     stream_into(g, projects, &era, scope, &n, false).await;
     if let Some(e) = lock(&era.live).error.clone() {
         return Err(e);
@@ -665,12 +892,106 @@ async fn counts(checkout: &Path, n: &Neutral) -> Result<(u32, u32), v1::Error> {
     Ok((remotes, tags))
 }
 
+/// Pointes, ajouts (stashes, badges) et empreinte de la portée de `f` dans l'emplacement `checkout`.
+async fn read_scope(
+    projects: &Projects,
+    checkout: &Path,
+    checkout_id: &str,
+    f: &v1::GraphFilter,
+    n: &Neutral,
+    hash_len: usize,
+) -> Result<(Tips, Side, [u8; 32]), v1::Error> {
+    let workspaces = workspaces_of(projects, checkout_id)?;
+    let tips = scope::tips(checkout, &workspaces, n).await?;
+    let args = [
+        "stash",
+        "list",
+        "-z",
+        "--no-color",
+        "--no-show-signature",
+        "--encoding=UTF-8",
+        STASH_FORMAT,
+    ];
+    let mut args = args.to_vec();
+    let max = format!("--max-count={STASHES_MAX}");
+    args.push(&max);
+    let listed = read(checkout, &args, n, None).await?;
+    let labels = labels(projects, checkout_id)?;
+    let mut side = Side {
+        checked_out: tips
+            .branches
+            .iter()
+            .map(|(w, b)| (b.clone(), w.clone()))
+            .collect(),
+        upstream: tips.upstream_of.iter().cloned().collect(),
+        ..Default::default()
+    };
+    for (ws, head) in &tips.heads {
+        let (Some(sha), Some(label)) = (sha_bytes(head, hash_len), labels.get(ws)) else {
+            continue;
+        };
+        let badge = (ws.clone(), format!("espace {label}"));
+        side.heads.entry(sha).or_default().push(badge);
+    }
+    for (base, stash) in parse_stashes(&listed, hash_len) {
+        side.stashes.entry(base).or_default().push(stash);
+    }
+    let fingerprint = fingerprint(checkout, f, &tips, &listed, n).await?;
+    Ok((tips, side, fingerprint))
+}
+
+/// Sortie de `stash list -z` au format `STASH_FORMAT` : `(base, stash)` dans l'ordre de la liste ; un stash
+/// au sha ou à la base illisible est sauté (son rang compte quand même).
+fn parse_stashes(out: &[u8], hash_len: usize) -> Vec<(Vec<u8>, Stash)> {
+    let mut fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
+    if fields.len() % STASH_FIELDS == 1 && fields.last() == Some(&&b""[..]) {
+        fields.pop(); // NUL final de `-z`
+    }
+    let mut stashes = Vec::new();
+    for (n, [sha, parents, author, at, subject]) in
+        fields.as_chunks::<STASH_FIELDS>().0.iter().enumerate()
+    {
+        let base = parents.split(|&b| b == b' ').next().unwrap_or_default();
+        let (Some(sha), Some(base)) = (sha_bytes(sha, hash_len), sha_bytes(base, hash_len)) else {
+            continue;
+        };
+        let stash = Stash {
+            sha,
+            name: format!("stash@{{{n}}}"),
+            author: short_text(author),
+            at: parse::time(at),
+            subject: short_text(subject),
+        };
+        stashes.push((base, stash));
+    }
+    stashes
+}
+
+/// Libellé de chaque espace vivant de l'emplacement : nom affiché, sinon nom du dossier.
+fn labels(projects: &Projects, checkout_id: &str) -> Result<HashMap<String, String>, v1::Error> {
+    let rows = projects.db().workspaces().map_err(db_err)?;
+    let live = rows
+        .into_iter()
+        .filter(|w| w.gone_at.is_none() && w.checkout_id.as_deref() == Some(checkout_id));
+    Ok(live
+        .map(|w| {
+            let folder = Path::new(&w.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            let name = w.display_name.filter(|n| !n.is_empty()).or(folder);
+            (w.id, name.unwrap_or_default())
+        })
+        .collect())
+}
+
 /// Empreinte de la portée : SHA-256 des références de ses espaces de noms (`refs/heads`, `refs/stash`,
-/// plus `refs/remotes` et `refs/tags` s'ils sont cochés) et des pointes de `tips`.
+/// plus `refs/remotes` et `refs/tags` s'ils sont cochés), des pointes de `tips` avec leurs espaces, des
+/// branches extraites et de la liste des stashes `stashes` (retirer `stash@{1}` ne bouge pas `refs/stash`).
 async fn fingerprint(
     checkout: &Path,
     f: &v1::GraphFilter,
     tips: &Tips,
+    stashes: &[u8],
     n: &Neutral,
 ) -> Result<[u8; 32], v1::Error> {
     let mut args = vec![
@@ -687,13 +1008,25 @@ async fn fingerprint(
     }
     let mut h = Sha256::new();
     h.update(read(checkout, &args, n, None).await?);
-    let heads = tips.heads.iter().map(|(_, sha)| (b'h', sha));
-    let upstreams = tips.upstreams.iter().map(|sha| (b'u', sha));
-    let bases = tips.bases.iter().map(|sha| (b'b', sha));
-    for (tag, sha) in heads.chain(upstreams).chain(bases) {
-        h.update([tag]);
-        h.update(sha);
+    let heads = tips
+        .heads
+        .iter()
+        .map(|(ws, sha)| (b'h', ws.as_bytes(), sha.as_slice()));
+    let upstreams = tips
+        .upstreams
+        .iter()
+        .map(|sha| (b'u', &b""[..], sha.as_slice()));
+    let bases = tips
+        .bases
+        .iter()
+        .map(|sha| (b'b', &b""[..], sha.as_slice()));
+    let branches = (tips.branches.iter()).map(|(ws, b)| (b'x', ws.as_bytes(), b.as_bytes()));
+    for (tag, ws, value) in heads.chain(upstreams).chain(bases).chain(branches) {
+        for part in [&[tag][..], ws, &[0], value, &[0]] {
+            h.update(part);
+        }
     }
+    h.update(stashes);
     Ok(h.finalize().into())
 }
 

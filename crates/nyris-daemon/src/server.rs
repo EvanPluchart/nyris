@@ -974,13 +974,25 @@ async fn dispatch(method: Option<Method>, state: Arc<State>, conn: ConnHandle) -
         Some(Method::GitGraphRows(r)) => git_ready(&state)
             .and_then(|()| (state.projects.scm.graphs).rows(&r.graph_id, r.from, r.count))
             .map_or_else(Error, response::Result::GraphRows),
-        // Recherche, détail et aperçu de fusion : tâches 3 et 4.
-        Some(Method::GitGraphSearch(_) | Method::GitCommitGet(_) | Method::GitMergePreview(_)) => {
-            Error(match git_ready(&state) {
-                Ok(()) => crate::projects::err("unsupported", "not served yet"),
-                Err(e) => e,
-            })
+        Some(Method::GitGraphSearch(r)) => {
+            let searched = match git_ready(&state) {
+                Ok(()) => (state.projects.scm.graphs).search(&state.projects, r).await,
+                Err(e) => Err(e),
+            };
+            searched.map_or_else(Error, response::Result::GraphMatches)
         }
+        Some(Method::GitCommitGet(r)) => {
+            let got = match git_ready(&state) {
+                Ok(()) => crate::scm::graph::detail::commit_get(&state.op_ctx(), r).await,
+                Err(e) => Err(e),
+            };
+            got.map_or_else(Error, response::Result::CommitDetail)
+        }
+        // Aperçu de fusion : tâche 4.
+        Some(Method::GitMergePreview(_)) => Error(match git_ready(&state) {
+            Ok(()) => crate::projects::err("unsupported", "not served yet"),
+            Err(e) => e,
+        }),
         // Traités par `serve` avant d'arriver ici.
         Some(Method::Shutdown(_) | Method::TerminalInput(_) | Method::TerminalResize(_)) | None => {
             response::Result::Error(v1::Error {
@@ -1599,7 +1611,8 @@ mod tests {
     }
 
     /// Méthodes 65 à 69 (J5c) : hors de la barrière d'écriture ; ouvrir pour un espace inconnu est refusé
-    /// (`unknown_workspace`), un graphe inconnu a expiré (`not_found`), 67 à 69 pas encore (`unsupported`).
+    /// (`unknown_workspace`), un graphe inconnu a expiré (`not_found`, chercher aussi), un détail sans sha
+    /// hexadécimal est refusé avant toute lecture (`invalid_argument`), 69 pas encore (`unsupported`).
     #[tokio::test]
     async fn graph_requests_routed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1610,8 +1623,8 @@ mod tests {
                 "unknown_workspace",
             ),
             (Method::GitGraphRows(Default::default()), "not_found"),
-            (Method::GitGraphSearch(Default::default()), "unsupported"),
-            (Method::GitCommitGet(Default::default()), "unsupported"),
+            (Method::GitGraphSearch(Default::default()), "not_found"),
+            (Method::GitCommitGet(Default::default()), "invalid_argument"),
             (Method::GitMergePreview(Default::default()), "unsupported"),
         ];
         for (method, code) in methods {

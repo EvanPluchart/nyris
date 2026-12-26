@@ -26,6 +26,10 @@ pub(crate) struct Tips {
     pub heads: Vec<(String, Vec<u8>)>,
     pub upstreams: Vec<Vec<u8>>,
     pub bases: Vec<Vec<u8>>,
+    /// Branche extraite de chaque espace (nom complet) : `(espace, branche)`.
+    pub branches: Vec<(String, String)>,
+    /// Amont de chaque branche locale qui en a un : `(branche, amont)`, noms complets.
+    pub upstream_of: Vec<(String, String)>,
 }
 
 /// Portée de `f` (pure). Défaut : `--branches` et les pointes de `tips` sur l'entrée ; `branches` non vide :
@@ -60,10 +64,33 @@ pub(crate) fn scope(f: &v1::GraphFilter, tips: &Tips) -> Scope {
     if f.first_parent {
         args.push("--first-parent".into());
     }
+    // Nom exact de l'auteur (`Nom <courriel>`), en expression basique quel que soit `grep.patternType`.
+    if !f.authors.is_empty() {
+        args.push("--basic-regexp".into());
+        for a in &f.authors {
+            args.push(format!("--author=^{} <", escape_bre(a)).into());
+        }
+    }
     if !stdin.is_empty() {
         args.push("--stdin".into());
     }
     Scope { args, stdin }
+}
+
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+/// `s` littéral dans une expression régulière basique (`\ . [ ] * ^ $` échappés).
+pub(crate) fn escape_bre(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '.' | '[' | ']' | '*' | '^' | '$') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Pointes de l'emplacement `checkout` pour `workspaces` (identifiant, dossier, `base_ref`), en trois git
@@ -97,6 +124,9 @@ pub(crate) async fn tips(
         if is_sha(&e.head) && e.head.bytes().any(|b| b != b'0') {
             tips.heads.push((id.clone(), e.head.clone().into_bytes()));
         }
+        if let Some(b) = &e.branch {
+            tips.branches.push((id.clone(), b.clone()));
+        }
         branches.extend(e.branch.clone());
     }
     let refs = read(
@@ -117,6 +147,10 @@ pub(crate) async fn tips(
             Some((&l[..at], &l[at + 1..])).filter(|(_, u)| !u.is_empty())
         })
         .collect();
+    tips.upstream_of = (upstream.iter())
+        .map(|(b, u)| (lossy(b), lossy(u)))
+        .collect();
+    tips.upstream_of.sort();
     let mut names: Vec<Vec<u8>> = branches
         .iter()
         .filter_map(|b| upstream.get(b.as_bytes()).map(|u| u.to_vec()))
@@ -165,11 +199,33 @@ mod tests {
     }
 
     #[test]
+    fn author_filter_escaped() {
+        assert_eq!(escape_bre("a.b [x]"), r"a\.b \[x\]");
+        assert_eq!(escape_bre(r"\.[]*^$é"), r"\\\.\[\]\*\^\$é");
+        let f = v1::GraphFilter {
+            authors: vec!["a.b [x]".into(), "Zoé".into()],
+            ..Default::default()
+        };
+        let s = scope(&f, &Tips::default());
+        assert_eq!(
+            args(&s),
+            [
+                "--branches",
+                "--topo-order",
+                "--basic-regexp",
+                r"--author=^a\.b \[x\] <",
+                "--author=^Zoé <"
+            ]
+        );
+    }
+
+    #[test]
     fn default_scope_args() {
         let tips = Tips {
             heads: vec![("w1".into(), b"aa".to_vec()), ("w2".into(), b"bb".to_vec())],
             upstreams: vec![b"cc".to_vec()],
             bases: vec![b"dd".to_vec()],
+            ..Default::default()
         };
         let none = v1::GraphFilter::default();
         let s = scope(&none, &tips);

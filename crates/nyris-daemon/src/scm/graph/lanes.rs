@@ -131,6 +131,14 @@ impl Lanes {
         }
     }
 
+    /// Couloirs plats dès la première ligne (filtre d'auteurs).
+    pub(crate) fn plain() -> Self {
+        Lanes {
+            flat: true,
+            ..Lanes::new()
+        }
+    }
+
     /// Mode plat jusqu'à la fin du flux.
     fn go_flat(&mut self) -> RowLayout {
         self.flat = true;

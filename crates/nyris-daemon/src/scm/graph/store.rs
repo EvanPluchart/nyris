@@ -134,6 +134,33 @@ impl Store {
         }
     }
 
+    /// Sha de la ligne `i` (`i < len()`).
+    pub(crate) fn sha(&self, i: u32) -> &[u8] {
+        let h = self.hash_len;
+        &self.shas[i as usize * h..][..h]
+    }
+
+    /// Sujet de la ligne `i`.
+    pub(crate) fn subject(&self, i: u32) -> &str {
+        let i = i as usize;
+        let start = if i == 0 {
+            0
+        } else {
+            self.subject_ends[i - 1] as usize
+        };
+        &self.subjects[start..self.subject_ends[i] as usize]
+    }
+
+    /// Auteur de la ligne `i`, indice dans `authors()`.
+    pub(crate) fn author_id(&self, i: u32) -> u32 {
+        self.author[i as usize]
+    }
+
+    /// Auteurs distincts, dans l'ordre de leur première ligne.
+    pub(crate) fn authors(&self) -> &[String] {
+        &self.authors
+    }
+
     pub(crate) fn index_of(&self, sha: &[u8]) -> Option<u32> {
         self.rows.get(sha).copied()
     }

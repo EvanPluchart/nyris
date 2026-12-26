@@ -61,30 +61,8 @@ pub(crate) fn parse_record(rec: &[u8], hash_len: usize) -> Result<Parsed, String
         return Err(format!("{} fields", fields.len()));
     };
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-    let short = |b: &[u8]| {
-        let mut s = text(&b[..b.len().min(TEXT_MAX)]);
-        if b.len() > TEXT_MAX && s.ends_with('\u{FFFD}') {
-            s.pop(); // caractère coupé par la limite
-        }
-        s
-    };
-    let hash = |h: &[u8]| -> Result<Vec<u8>, String> {
-        let h = std::str::from_utf8(h).map_err(|_| "sha not ASCII".to_owned())?;
-        if !is_sha(h) || h.len() != hash_len * 2 {
-            return Err(format!("bad sha {h:?}"));
-        }
-        (0..h.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).map_err(|e| e.to_string()))
-            .collect()
-    };
-    // Une date illisible ne cache pas le commit : 0.
-    let time = |t: &[u8]| -> i64 {
-        std::str::from_utf8(t)
-            .ok()
-            .and_then(|t| t.parse().ok())
-            .unwrap_or(0)
-    };
+    let short = short_text;
+    let hash = |h: &[u8]| sha_bytes(h, hash_len).ok_or_else(|| format!("bad sha {:?}", text(h)));
     let parents = match parents {
         [] => Vec::new(),
         p => p
@@ -103,6 +81,35 @@ pub(crate) fn parse_record(rec: &[u8], hash_len: usize) -> Result<Parsed, String
         decorations: parse_decorations(&text(whole(decorations))),
         subject: short(subject),
     })
+}
+
+/// Sha hexadécimal de `2 × hash_len` chiffres, en octets ; `None` sinon.
+pub(crate) fn sha_bytes(h: &[u8], hash_len: usize) -> Option<Vec<u8>> {
+    let h = std::str::from_utf8(h).ok()?;
+    if !is_sha(h) || h.len() != hash_len * 2 {
+        return None;
+    }
+    (0..h.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// Texte d'un dépôt (UTF-8 invalide remplacé), coupé à `TEXT_MAX` octets sans caractère tronqué.
+pub(crate) fn short_text(b: &[u8]) -> String {
+    let mut s = String::from_utf8_lossy(&b[..b.len().min(TEXT_MAX)]).into_owned();
+    if b.len() > TEXT_MAX && s.ends_with('\u{FFFD}') {
+        s.pop(); // caractère coupé par la limite
+    }
+    s
+}
+
+/// Date en secondes ; illisible : 0 (elle ne cache pas le commit).
+pub(crate) fn time(t: &[u8]) -> i64 {
+    std::str::from_utf8(t)
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0)
 }
 
 /// `%D` coupé à la lecture (plus de `DECORATIONS_BYTES`) : jusqu'à la dernière référence entière.

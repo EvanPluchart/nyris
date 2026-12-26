@@ -761,3 +761,381 @@ async fn failed_first_stream_reopens() {
     assert!(info.error.is_none(), "échec gardé : {:?}", info.error);
     assert_eq!(shas.len(), 1);
 }
+
+/// Sha de chaque ligne de `ws` pour `filter` ; les infos d'une réouverture une fois fini (table complète).
+async fn rows_of(
+    conn: &Connection,
+    ws: &str,
+    filter: v1::GraphFilter,
+) -> (v1::GraphInfo, Vec<v1::GraphRow>) {
+    let (_, shas) = read_all(conn, ws, filter.clone()).await;
+    let info = conn.git_graph_open(open_req(ws, filter)).await.unwrap();
+    let mut rows = Vec::new();
+    while rows.len() < shas.len() {
+        let page = conn
+            .git_graph_rows(&info.graph_id, rows.len() as u32, 300)
+            .await
+            .unwrap();
+        rows.extend(page.rows);
+    }
+    (info, rows)
+}
+
+/// `main` : c0, m1, puis la fusion de `f` (f1, f2 de Zoé) ; chaque filtre est un flux à part.
+#[tokio::test]
+async fn filters_open_new_streams() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let c0 = out(&repo, &["rev-parse", "HEAD"]);
+    common::git(&repo, &["switch", "-q", "-c", "f"]);
+    let mut theirs = Vec::new();
+    for m in ["f1", "f2"] {
+        let args = [
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--no-verify",
+            "--author",
+            "Zoé [x] <z@x>",
+            "-m",
+            m,
+        ];
+        common::git(&repo, &args);
+        theirs.push(out(&repo, &["rev-parse", "HEAD"]));
+    }
+    common::git(&repo, &["switch", "-q", "main"]);
+    let m1 = commit(&repo, "m1");
+    common::git(&repo, &["merge", "-q", "--no-ff", "-m", "fusion", "f"]);
+    let merge = out(&repo, &["rev-parse", "HEAD"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let f = v1::GraphFilter {
+        branches: vec!["refs/heads/f".into()],
+        ..Default::default()
+    };
+    let (_, shas) = read_all(&conn, &a.ws, f).await;
+    assert_eq!(shas, [theirs[1].clone(), theirs[0].clone(), c0.clone()]);
+    // `f` fusionnée puis supprimée : seule la fusion la rattache encore.
+    common::git(&repo, &["branch", "-q", "-d", "f"]);
+    let first = v1::GraphFilter {
+        first_parent: true,
+        ..Default::default()
+    };
+    let (info, shas) = read_all(&conn, &a.ws, first).await;
+    assert!(!info.flat);
+    assert_eq!(shas, [merge.clone(), m1, c0], "premier parent");
+    let (_, shas) = read_all(&conn, &a.ws, Default::default()).await;
+    assert_eq!(shas.len(), 5, "sans filtre : la branche fusionnée aussi");
+    let zoe = v1::GraphFilter {
+        authors: vec!["Zoé [x]".into()],
+        ..Default::default()
+    };
+    let (info, rows) = rows_of(&conn, &a.ws, zoe).await;
+    let shas: Vec<String> = rows.iter().map(|r| hex(&r.sha)).collect();
+    assert_eq!(shas, [theirs[1].clone(), theirs[0].clone()], "auteur");
+    assert!(info.flat, "filtre d'auteurs : liste plate");
+    assert!(rows.iter().all(|r| r.segments.is_empty() && r.lane == 0));
+    let nul = v1::GraphFilter {
+        authors: vec!["a\0b".into()],
+        ..Default::default()
+    };
+    let r = conn.git_graph_open(open_req(&a.ws, nul)).await;
+    assert!(
+        matches!(r, Err(nyris_runtime::client::ClientError::Daemon(e)) if e.code == "invalid_argument")
+    );
+}
+
+/// Deux stashes sur la base B, puis un commit : deux lignes juste au-dessus de B, `stash@{0}` en premier,
+/// chacune avec sa référence `STASH` ; un stash dont la base est hors du flux n'est pas montré.
+#[tokio::test]
+async fn stash_row_above_base() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    std::fs::write(repo.join("f"), "un\n").unwrap();
+    common::git(&repo, &["add", "f"]);
+    let base = commit(&repo, "base");
+    let mut stashes = Vec::new();
+    for m in ["un", "deux"] {
+        std::fs::write(repo.join("f"), format!("{m}\n{m}\n")).unwrap();
+        common::git(&repo, &["stash", "push", "-q", "-m", m]);
+        stashes.push(out(&repo, &["rev-parse", "refs/stash"]));
+    }
+    let after = commit(&repo, "après");
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let (info, rows) = rows_of(&conn, &a.ws, Default::default()).await;
+    let shas: Vec<String> = rows.iter().map(|r| hex(&r.sha)).collect();
+    assert_eq!(
+        shas[..4],
+        [after, stashes[1].clone(), stashes[0].clone(), base]
+    );
+    for (row, (n, m)) in rows[1..3].iter().zip([(0, "deux"), (1, "un")]) {
+        assert_eq!(row.parents, [3], "relié à sa base seule");
+        let r = &info.refs[row.refs[0] as usize];
+        assert_eq!(r.kind(), v1::GraphRefKind::Stash);
+        assert_eq!(r.name, format!("stash@{{{n}}}"));
+        assert_eq!(r.label, format!("stash@{{{n}}}: On main: {m}"));
+    }
+    // Branche `f` seule, sans B : aucun stash.
+    common::git(&repo, &["branch", "seule", "HEAD~2"]);
+    let alone = v1::GraphFilter {
+        branches: vec!["refs/heads/seule".into()],
+        ..Default::default()
+    };
+    let (_, shas) = read_all(&conn, &a.ws, alone).await;
+    assert!(
+        stashes.iter().all(|s| !shas.contains(s)),
+        "base hors du flux"
+    );
+}
+
+/// Deux espaces : un badge `WORKSPACE` sur chaque HEAD ; chaque branche extraite porte son espace ; la
+/// branche suivie est reliée à sa distante.
+#[tokio::test]
+async fn workspace_badges() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    common::git(
+        &root,
+        &["init", "-q", "--bare", "-b", "main", "distant.git"],
+    );
+    let url = format!("file://{}", root.join("distant.git").display());
+    common::git(&repo, &["remote", "add", "origin", &url]);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let linked = root.join("lie");
+    common::git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "x", linked.to_str().unwrap()],
+    );
+    let x = commit(&linked, "sur x");
+    let main = out(&repo, &["rev-parse", "HEAD"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let lie = ws_at(&conn, &linked).await;
+    let (info, rows) = rows_of(&conn, &a.ws, Default::default()).await;
+    let row_of = |sha: &str| rows.iter().find(|r| hex(&r.sha) == sha).unwrap();
+    let refs_of = |sha: &str| -> Vec<&v1::GraphRef> {
+        row_of(sha)
+            .refs
+            .iter()
+            .map(|&i| &info.refs[i as usize])
+            .collect()
+    };
+    for (sha, ws) in [(&main, &a.ws), (&x, &lie)] {
+        let refs = refs_of(sha);
+        let badge = refs
+            .iter()
+            .find(|r| r.kind() == v1::GraphRefKind::Workspace)
+            .unwrap_or_else(|| panic!("aucun badge sur {sha} : {refs:?}"));
+        assert_eq!(&badge.workspace_id, ws);
+        assert!(badge.label.starts_with("espace "), "{}", badge.label);
+    }
+    assert!(refs_of(&x).iter().any(|r| r.label == "espace lie"));
+    let local = |name: &str| info.refs.iter().position(|r| r.name == name).unwrap();
+    assert_eq!(info.refs[local("refs/heads/x")].workspace_id, lie);
+    assert_eq!(info.refs[local("refs/heads/main")].workspace_id, a.ws);
+    let remote = local("refs/remotes/origin/main");
+    assert_eq!(
+        info.refs[local("refs/heads/main")].upstream,
+        remote as u32 + 1
+    );
+    assert_eq!(info.refs[local("refs/heads/x")].upstream, 0);
+}
+
+/// Recherche dans le code : `-S` trouve le commit qui ajoute « aiguille », et lui seul.
+#[tokio::test]
+async fn code_search_finds_and_cancels() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    std::fs::write(repo.join("f"), "foin\naiguille\n").unwrap();
+    common::git(&repo, &["add", "f"]);
+    let found = commit(&repo, "ajoute");
+    commit(&repo, "autre");
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let (info, rows) = rows_of(&conn, &a.ws, Default::default()).await;
+    let search = |query: &str, kind| v1::GitGraphSearch {
+        graph_id: info.graph_id.clone(),
+        query: query.into(),
+        kind: kind as i32,
+    };
+    let code = v1::GraphSearchKind::Code;
+    let m = conn
+        .git_graph_search(search("aiguille", code))
+        .await
+        .unwrap();
+    let at = rows.iter().position(|r| hex(&r.sha) == found).unwrap() as u32;
+    assert_eq!((m.rows, m.truncated), (vec![at], false));
+    let m = conn.git_graph_search(search("", code)).await.unwrap();
+    assert!(m.rows.is_empty());
+    // Texte, sha, auteurs : sur les lignes chargées.
+    let text = v1::GraphSearchKind::Text;
+    let m = conn.git_graph_search(search("AJOUTE", text)).await.unwrap();
+    assert_eq!(m.rows, [at]);
+    let m = conn
+        .git_graph_search(search(&found[..7], v1::GraphSearchKind::Sha))
+        .await
+        .unwrap();
+    assert_eq!(m.rows, [at]);
+    let m = conn
+        .git_graph_search(search("nyris", v1::GraphSearchKind::Authors))
+        .await
+        .unwrap();
+    assert_eq!(m.authors, ["Nyris Test"]);
+    let gone = v1::GitGraphSearch {
+        graph_id: "nul".into(),
+        ..Default::default()
+    };
+    let r = conn.git_graph_search(gone).await;
+    assert!(
+        matches!(r, Err(nyris_runtime::client::ClientError::Daemon(e)) if e.code == "not_found")
+    );
+}
+
+/// Une recherche `CODE` bloquée (faux git qui dort sur `-S`) : la suivante la fait répondre `cancelled`,
+/// et son processus est tué.
+#[tokio::test]
+async fn code_search_cancelled_by_next() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let (started, pid) = (root.join("bloqué"), root.join("pid"));
+    let body = format!(
+        "case \" $* \" in *\" -Saiguille \"*) echo $$ > '{p}'; touch '{s}'; exec sleep 30;; esac",
+        p = pid.display(),
+        s = started.display()
+    );
+    let path = fake_git(&root, &body);
+    let conn = home.desktop_git_with(&[("PATH", path.as_os_str())]).await;
+    let a = added(&conn, &repo).await;
+    let (info, _) = read_all(&conn, &a.ws, Default::default()).await;
+    let search = |query: &str| v1::GitGraphSearch {
+        graph_id: info.graph_id.clone(),
+        query: query.into(),
+        kind: v1::GraphSearchKind::Code as i32,
+    };
+    let blocked = conn.git_graph_search(search("aiguille"));
+    let next = async {
+        let deadline = Instant::now() + WAIT;
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "recherche jamais lancée");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        conn.git_graph_search(search("autre")).await
+    };
+    let (blocked, next) = timeout(WAIT, async { tokio::join!(blocked, next) })
+        .await
+        .expect("recherche bloquée jamais annulée");
+    assert!(next.unwrap().rows.is_empty());
+    assert!(
+        matches!(blocked, Err(nyris_runtime::client::ClientError::Daemon(e)) if e.code == "cancelled")
+    );
+    let pid: i32 = std::fs::read_to_string(&pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: `kill(2)` sans signal ne fait que tester l'existence du processus.
+    let alive = || unsafe { libc::kill(pid, 0) } == 0;
+    let deadline = Instant::now() + WAIT;
+    while alive() {
+        assert!(Instant::now() < deadline, "git -S vit après l'annulation");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// 2 100 branches distantes, « Distants » coché : `slow`, et l'ouverture répond quand même.
+#[tokio::test]
+async fn slow_flag_over_2000_tips() {
+    use std::io::Write;
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let head = out(&repo, &["rev-parse", "HEAD"]);
+    let input: String = (0..2100)
+        .map(|i| format!("create refs/remotes/origin/b{i} {head}\n"))
+        .collect();
+    let config = root.join("gitconfig");
+    let mut child = Command::new("git")
+        .args(["update-ref", "--stdin"])
+        .current_dir(&repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", &root)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let remotes = v1::GraphFilter {
+        remotes: true,
+        ..Default::default()
+    };
+    let info = timeout(WAIT, conn.git_graph_open(open_req(&a.ws, remotes)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.remote_refs, 2100);
+    assert!(info.slow);
+    let (info, _) = read_all(&conn, &a.ws, Default::default()).await;
+    assert!(!info.slow, "« Distants » décoché");
+}
+
+/// Commit signé, `gpg.program` local (non approuvé) qui écrit un témoin : `GitCommitGet` répond (`%G?`
+/// sans vérification locale), aucun témoin.
+#[tokio::test]
+async fn commit_get_never_runs_local_gpg() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let witness = root.join("témoin");
+    let signer = root.join("signe");
+    let sign = "case \"$*\" in *--verify*) exit 1;; esac\ncat >/dev/null\n\
+        echo '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 X' >&2\n\
+        printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'";
+    script(&signer, &root.join("signé"), sign);
+    common::git(&repo, &["config", "gpg.program", signer.to_str().unwrap()]);
+    std::fs::write(repo.join("f"), "un\n").unwrap();
+    common::git(&repo, &["add", "f"]);
+    common::git(&repo, &["commit", "-q", "-S", "-m", "signé\n\ncorps"]);
+    let sha = out(&repo, &["rev-parse", "HEAD"]);
+    script(&repo.join("gpg"), &witness, "exit 1");
+    common::git(&repo, &["config", "gpg.program", "./gpg"]);
+    let conn = home.desktop_git().await;
+    let a = added(&conn, &repo).await;
+    let req = v1::GitCommitGet {
+        workspace_id: a.ws.clone(),
+        sha: sha.clone(),
+    };
+    let d = conn.git_commit_get(req.clone()).await.unwrap();
+    assert!(!witness.exists(), "gpg du dépôt lancé, non approuvé");
+    assert_eq!(d.sha, sha);
+    assert_eq!(d.message, "signé\n\ncorps");
+    assert_eq!(d.parents.len(), 1);
+    let files: Vec<(&str, &str, u32)> = d
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.status.as_str(), f.added))
+        .collect();
+    assert_eq!(files, [("f", "A", 1)]);
+    let bad = v1::GitCommitGet {
+        sha: "HEAD".into(),
+        ..req
+    };
+    let r = conn.git_commit_get(bad).await;
+    assert!(
+        matches!(r, Err(nyris_runtime::client::ClientError::Daemon(e)) if e.code == "invalid_argument")
+    );
+}
