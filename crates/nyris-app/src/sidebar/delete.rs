@@ -1061,6 +1061,7 @@ pub(crate) mod tests {
             kind: Some(v1::event::Kind::OperationDone(v1::OperationDone {
                 op_id: op_id.into(),
                 outcome: Some(outcome),
+                ..Default::default()
             })),
         };
         let projects = shell.read_with(cx, |s, _| s.projects.clone());

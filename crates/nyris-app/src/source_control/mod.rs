@@ -363,8 +363,6 @@ fn discard_sent(
 /// Valide le message de `space` (`amend` : modifie le dernier commit ; `then` : pousse ou
 /// synchronise ensuite). L'issue arrive par `OperationDone`, réclamée par `ProjectsModel::claim`.
 pub(crate) fn commit(space: &str, message: String, amend: bool, then: v1::GitThen, cx: &mut App) {
-    // HEAD à l'envoi : bougé à l'échec d'une poussée enchaînée, le commit est fait (`commit_failed`).
-    let head = model_of(space, cx).and_then(|m| m.read(cx).status.as_ref().map(|s| s.head.clone()));
     if let Some(m) = model_of(space, cx) {
         m.update(cx, |m, cx| {
             m.committing = true;
@@ -402,24 +400,18 @@ pub(crate) fn commit(space: &str, message: String, amend: bool, then: v1::GitThe
                     });
                 }
                 let id = op_id.clone();
-                claim(&op_id, cx, move |outcome, cx| match outcome {
-                    Ok(()) => {
-                        commit_done(&ws, &id, true, cx);
-                        reread(&ws, cx);
-                        undo_toast(&ws, cx);
+                claim_done(&op_id, cx, move |done, cx| {
+                    // Le démon pousse ou synchronise dans la même opération : il dit si le commit est
+                    // fait (`committed`), et c'est alors la suite qui a échoué.
+                    let committed = done.committed;
+                    match outcome_of(done) {
+                        Ok(_) => {
+                            commit_done(&ws, &id, true, cx);
+                            reread(&ws, cx);
+                            undo_toast(&ws, cx);
+                        }
+                        Err(e) => commit_failed(&ws, &id, &e, committed, then, retry, cx),
                     }
-                    // Le démon pousse ou synchronise dans la même opération : HEAD relu, bougé, le
-                    // commit est fait et c'est la suite qui a échoué.
-                    Err(e) if then != v1::GitThen::None => send(
-                        &ws.clone(),
-                        cx,
-                        |conn, workspace_id| async move { conn.git_status_get(&workspace_id).await },
-                        move |got, cx| {
-                            let moved = matches!((&got, &head), (Ok(s), Some(h)) if s.head != *h);
-                            commit_failed(&ws, &id, &e, moved, then, retry, cx)
-                        },
-                    ),
-                    Err(e) => commit_failed(&ws, &id, &e, false, then, retry, cx),
                 })
             }
             Err(e) => refused(&ws, &e, Some(retry), cx),
@@ -427,7 +419,7 @@ pub(crate) fn commit(space: &str, message: String, amend: bool, then: v1::GitThe
     );
 }
 
-/// Échec `e` de la validation `op_id` sur `space`. `committed` (HEAD a bougé) : le commit est fait,
+/// Échec `e` de la validation `op_id` sur `space`. `committed` (dit par le démon) : le commit est fait,
 /// seule la suite `then` a échoué ; traité comme un commit réussi suivi d'un refus distant
 /// (`remote_failed`, qui propose « Tirer puis pousser »).
 fn commit_failed(
@@ -501,18 +493,25 @@ fn claim_result(
     cx: &mut App,
     then: impl FnOnce(Result<v1::OperationResult, ClientError>, &mut App) + 'static,
 ) {
+    claim_done(op_id, cx, move |done, cx| then(outcome_of(done), cx))
+}
+
+/// Issue de `done` : son résultat, ou son erreur.
+fn outcome_of(done: v1::OperationDone) -> Result<v1::OperationResult, ClientError> {
+    match done.outcome {
+        Some(v1::operation_done::Outcome::Error(e)) => Err(ClientError::Daemon(e)),
+        Some(v1::operation_done::Outcome::Result(r)) => Ok(r),
+        None => Ok(v1::OperationResult::default()),
+    }
+}
+
+/// `claim`, avec l'`OperationDone` entier.
+fn claim_done(op_id: &str, cx: &mut App, then: impl FnOnce(v1::OperationDone, &mut App) + 'static) {
     let Some(link) = Link::global(cx) else {
         return;
     };
     let projects = link.read(cx).projects.clone();
-    let then = Box::new(move |done: v1::OperationDone, cx: &mut App| {
-        let outcome = match done.outcome {
-            Some(v1::operation_done::Outcome::Error(e)) => Err(ClientError::Daemon(e)),
-            Some(v1::operation_done::Outcome::Result(r)) => Ok(r),
-            None => Ok(v1::OperationResult::default()),
-        };
-        then(outcome, cx)
-    });
+    let then = Box::new(then);
     projects.update(cx, |m, cx| m.claim(op_id, then, cx));
 }
 

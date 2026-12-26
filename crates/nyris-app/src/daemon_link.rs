@@ -51,6 +51,8 @@ pub(crate) fn next_delay(prev: Option<Duration>) -> Duration {
 }
 
 /// Ce que la boucle de la connexion relaie.
+// Un à la fois, aussitôt consommé : une boîte ajouterait une allocation par événement pour rien.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq)]
 pub(crate) enum Pumped {
     Event(v1::Event),
@@ -135,6 +137,8 @@ pub(crate) struct LinkHandle(Entity<Link>);
 impl Global for LinkHandle {}
 
 /// Ce que la liaison annonce aux vues.
+// Comme `Pumped` : émis un à la fois, jamais gardé.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LinkEvent {
     /// Connexion faite, projets relus (ou leur délai passé) : la coquille branche l'espace à montrer
     /// (`Link::offered`), puis les autres documents se connectent. `focus` : son panneau actif prend

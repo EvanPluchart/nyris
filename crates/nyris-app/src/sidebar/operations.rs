@@ -217,6 +217,7 @@ mod tests {
                 workspace_id: format!("ws-{id}"),
                 ..Default::default()
             })),
+            ..Default::default()
         }
     }
 

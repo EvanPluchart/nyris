@@ -70,7 +70,11 @@ pub(crate) async fn commit(
     let ctx = ctx.clone();
     // Hors de la requête, qui tient la barrière d'écriture.
     tokio::spawn(async move {
+        let mut op = op;
         let mut outcome = committed(&ctx, &op, &req, first).await;
+        if outcome.is_ok() {
+            op.committed();
+        }
         let then = match req.then() {
             v1::GitThen::None => None,
             v1::GitThen::Push => Some(v1::GitRemoteKind::Push),

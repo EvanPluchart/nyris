@@ -165,6 +165,21 @@ pub(crate) fn done(
     done_with(cx, link, op_id, outcome);
 }
 
+/// `OperationDone` d'un `git-commit` dont le commit est fait et la suite refusée (`error`).
+pub(crate) fn committed_then_failed(
+    cx: &mut TestAppContext,
+    link: &Entity<Link>,
+    op_id: &str,
+    error: v1::Error,
+) {
+    let done = v1::OperationDone {
+        op_id: op_id.into(),
+        outcome: Some(v1::operation_done::Outcome::Error(error)),
+        committed: true,
+    };
+    pumped(cx, link, done);
+}
+
 /// `done`, issue `outcome` telle quelle.
 pub(crate) fn done_with(
     cx: &mut TestAppContext,
@@ -172,11 +187,18 @@ pub(crate) fn done_with(
     op_id: &str,
     outcome: v1::operation_done::Outcome,
 ) {
+    let done = v1::OperationDone {
+        op_id: op_id.into(),
+        outcome: Some(outcome),
+        ..Default::default()
+    };
+    pumped(cx, link, done);
+}
+
+/// `done` passé aux projets de la liaison (comme `Link::pumped`).
+fn pumped(cx: &mut TestAppContext, link: &Entity<Link>, done: v1::OperationDone) {
     let event = v1::Event {
-        kind: Some(v1::event::Kind::OperationDone(v1::OperationDone {
-            op_id: op_id.into(),
-            outcome: Some(outcome),
-        })),
+        kind: Some(v1::event::Kind::OperationDone(done)),
     };
     let projects = link.read_with(cx, |l, _| l.projects.clone());
     projects.update(cx, |m, cx| {
@@ -1111,7 +1133,7 @@ fn commit_ok_then_push_rejected(cx: &mut TestAppContext) {
         code: "rejected_non_fast_forward".into(),
         message: "fetch first".into(),
     };
-    done(cx, &o.link, "op-1", Some(rejected));
+    committed_then_failed(cx, &o.link, "op-1", rejected);
     until(cx, "tirer puis pousser", |_| {
         toasts().iter().any(|t| t.ends_with("[Tirer puis pousser]"))
     });
@@ -1126,13 +1148,17 @@ fn commit_ok_then_push_rejected(cx: &mut TestAppContext) {
     assert_eq!(error, None, "pas un échec du commit");
 }
 
-/// Un crochet refuse le commit sans que HEAD bouge : un échec du commit, toujours.
+/// Un crochet refuse le commit : un échec du commit, message gardé, même si HEAD a bougé entre-temps
+/// (commit du terminal pas encore vu par le panneau) : seul le démon dit si le commit est fait.
 #[gpui::test]
 fn commit_and_push_refused_by_hook_stays_a_commit_failure(cx: &mut TestAppContext) {
     let fake = git_fake(cx);
     let mut status = set_status(&fake, vec![entry("a.rs", "M", ".")]);
     status.head = "a".repeat(40);
-    fake.statuses.lock().unwrap().insert("lab".into(), status);
+    fake.statuses
+        .lock()
+        .unwrap()
+        .insert("lab".into(), status.clone());
     let o = opened(cx, &fake);
     let mut vcx = painted(cx, &o);
     let message = o.panel.read_with(&vcx, |p, _| p.message.clone());
@@ -1140,6 +1166,9 @@ fn commit_and_push_refused_by_hook_stays_a_commit_failure(cx: &mut TestAppContex
     let panel = o.panel.clone();
     vcx.update(|window, cx| panel.update(cx, |p, cx| p.commit(v1::GitThen::Push, window, cx)));
     until(cx, "validation envoyée", |_| fake.asked("GitCommit") == 1);
+    // Un commit fait au terminal pendant ce temps.
+    status.head = "c".repeat(40);
+    fake.statuses.lock().unwrap().insert("lab".into(), status);
     let hook = v1::Error {
         code: "hook_failed".into(),
         message: "lint".into(),
@@ -1147,6 +1176,12 @@ fn commit_and_push_refused_by_hook_stays_a_commit_failure(cx: &mut TestAppContex
     done(cx, &o.link, "op-1", Some(hook));
     let m = cx.update(|cx| model_of("lab", cx)).unwrap();
     until(cx, "erreur", |cx| m.read_with(cx, |m, _| m.error.is_some()));
-    assert_eq!(m.read_with(cx, |m, _| m.committed), 0);
+    crate::daemon_link::tests::barrier(cx, &fake.conn);
+    assert_eq!(m.read_with(cx, |m, _| m.committed), 0, "message gardé");
+    assert!(
+        m.read_with(cx, |m, _| m.error.clone())
+            .unwrap()
+            .contains("crochet")
+    );
     assert!(!toasts().iter().any(|t| t.starts_with("Annuler :")));
 }

@@ -89,6 +89,8 @@ pub(crate) struct OpHandle {
     projects: Arc<Projects>,
     cancel: watch::Receiver<bool>,
     open: bool,
+    /// `OperationDone.committed` (`committed`).
+    committed: bool,
 }
 
 /// Opération git d'un espace (`git-commit`, `git-push`…) : les `git-*` d'un même espace se laissent passer
@@ -142,6 +144,7 @@ pub(crate) fn start(projects: &Arc<Projects>, op: v1::Operation) -> Result<OpHan
         projects: projects.clone(),
         cancel: cancelled,
         open: true,
+        committed: false,
     })
 }
 
@@ -237,6 +240,11 @@ impl OpHandle {
         self.finish(outcome);
     }
 
+    /// Le commit d'un `git-commit` est fait : dit par `OperationDone.committed`, même si la suite échoue.
+    pub(crate) fn committed(&mut self) {
+        self.committed = true;
+    }
+
     fn finish(&mut self, outcome: Result<v1::OperationResult, v1::Error>) {
         self.open = false;
         let operations = &self.projects.operations;
@@ -263,6 +271,7 @@ impl OpHandle {
         let done = v1::OperationDone {
             op_id: self.op_id.clone(),
             outcome: Some(outcome),
+            committed: self.committed,
         };
         self.projects.publish(v1::event::Kind::OperationDone(done));
         self.projects.changed();

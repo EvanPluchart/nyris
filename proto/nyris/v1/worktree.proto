@@ -46,6 +46,8 @@ message OperationDone {
     OperationResult result = 2;
     Error error = 3;
   }
+  // `git-commit` : le commit est fait, même si la suite (pousser, synchroniser) a échoué.
+  bool committed = 4;
 }
 message OperationCancel { string op_id = 1; }
 
