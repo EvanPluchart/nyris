@@ -197,6 +197,7 @@ fn deliver(
                     }
                     Err(SendRefused::MarkMode) => warn(MARK_MODE, cx),
                     Err(SendRefused::Offline) => offline_hint(cx),
+                    Err(SendRefused::NotReady) => warn(NOT_SYNCED, cx),
                 }
             },
             cx,
@@ -484,6 +485,10 @@ mod tests {
         let ends = data.windows(end.len()).filter(|w| w == end).count();
         assert_eq!(ends, 1, "{:?}", String::from_utf8_lossy(&data));
         assert!(data.starts_with(b"\x1b[200~") && data.ends_with(end));
+        assert!(
+            !data[..data.len() - end.len()].ends_with(b"\r"),
+            "aucun \\r final"
+        );
         assert_eq!(data.iter().filter(|&&b| b == 0x1b).count(), 2);
     }
 }

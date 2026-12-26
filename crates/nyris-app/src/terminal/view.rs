@@ -49,6 +49,8 @@ pub(crate) enum SendRefused {
     NotBracketed,
     /// Connexion perdue : rien ne peut partir.
     Offline,
+    /// Écran du programme pas encore connu (relié, relancé, sorti) : son mode 2004 non plus.
+    NotReady,
 }
 
 /// Un redimensionnement au plus par période.
@@ -378,6 +380,8 @@ impl TerminalView {
         self.relaunching = false;
         // Sans lien, le bandeau « reconnexion » vient de l'absence de lien ; avec, il part.
         self.reattaching = false;
+        // Écran à relire : le mode 2004 de l'ancien lien ne vaut plus.
+        self.synced = false;
         if attached {
             self.sent = None;
             self.schedule_resize(cx);
@@ -420,7 +424,7 @@ impl TerminalView {
     }
 
     /// Texte d'un envoi (notes, sélection d'un diff) : collé encadré, en un seul envoi, sans Entrée.
-    /// Refusé en mode sélection, sans lien, ou si le programme n'a pas demandé le collage encadré
+    /// Refusé en mode sélection, sans lien, écran pas encore relu (relié, relancé, sorti), ou si le programme n'a pas demandé le collage encadré
     /// (mode 2004 du dernier instantané) : un texte non fiable n'est jamais tapé nu. `paste_bytes`
     /// retire de `text` les marqueurs du collage et tout caractère de contrôle (fins de ligne en `\r`
     /// à l'intérieur du collage).
@@ -435,6 +439,9 @@ impl TerminalView {
         if self.link.is_none() {
             return Err(SendRefused::Offline);
         }
+        if !self.synced || self.reattaching || self.relaunching || self.model.exited.is_some() {
+            return Err(SendRefused::NotReady);
+        }
         if self.model.modes & modes::BRACKETED_PASTE == 0 {
             return Err(SendRefused::NotBracketed);
         }
@@ -443,6 +450,14 @@ impl TerminalView {
             self.send(bytes, cx);
         }
         Ok(())
+    }
+
+    /// Écran connu : `model.modes` est celui du programme ; les attentes de `when_synced` partent.
+    fn mark_synced(&mut self, cx: &mut Context<Self>) {
+        self.synced = true;
+        for f in std::mem::take(&mut self.on_synced) {
+            f(self, cx);
+        }
     }
 
     /// `f` dès que l'écran du démon est connu (premier instantané reçu, pas de réattache en cours) :
@@ -902,10 +917,7 @@ impl TerminalView {
                 }
                 self.marking = None;
                 self.reattaching = false;
-                self.synced = true;
-                for f in std::mem::take(&mut self.on_synced) {
-                    f(self, cx);
-                }
+                self.mark_synced(cx);
                 // Lignes absolues inconnues jusqu'à la synchronisation : correspondances jetées.
                 let reset = FrameEffect {
                     history_reset: true,
@@ -914,6 +926,10 @@ impl TerminalView {
                 self.search_after_frame(&reset, cx);
             }
             Inbound::Update(TerminalUpdate::Frame(f)) => {
+                // Relancé : chaque image porte les modes entiers du nouveau programme.
+                if !self.synced && !self.relaunching && !self.reattaching {
+                    self.mark_synced(cx);
+                }
                 // OSC 52 : le démon ne l'envoie qu'au client pilote, selon `terminal.allow_osc52`.
                 if let Some(text) = &f.clipboard {
                     self.program_copy(text.clone(), cx);
@@ -1007,6 +1023,7 @@ impl TerminalView {
             return;
         }
         self.relaunching = true;
+        self.synced = false;
         self.out(Outbound::Relaunch);
     }
 
@@ -5149,6 +5166,62 @@ mod tests {
         let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
         frame(s.cx);
         assert_eq!(sent, Err(SendRefused::MarkMode));
+        assert!(s.inputs().is_empty());
+    }
+
+    /// Relié à un nouveau lien (reconnexion, autre programme) : le mode 2004 de l'ancien écran ne
+    /// vaut plus ; rien ne part avant l'instantané neuf, l'attente de `when_synced` part après.
+    #[gpui::test]
+    fn send_waits_for_snapshot_after_relink(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &[], modes::BRACKETED_PASTE));
+        let (link, mut out, inbound) = test_link();
+        s.view.update(s.cx, |v, cx| v.relink(Some(link), cx));
+        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let r = ran.clone();
+        s.view
+            .update(s.cx, |v, cx| v.when_synced(move |_, _| r.set(true), cx));
+        frame(s.cx);
+        assert_eq!(sent, Err(SendRefused::NotReady));
+        assert!(!ran.get());
+        let input = |out: &mut UnboundedReceiver<Outbound>| {
+            std::iter::from_fn(|| out.try_recv().ok())
+                .filter(|m| matches!(m, Outbound::Input(_)))
+                .count()
+        };
+        assert_eq!(input(&mut out), 0);
+        inbound
+            .try_send(snapshot(10, 3, &[], modes::BRACKETED_PASTE))
+            .unwrap();
+        frame(s.cx);
+        assert!(ran.get());
+        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        frame(s.cx);
+        assert_eq!((sent, input(&mut out)), (Ok(()), 1));
+    }
+
+    /// Relance : rien ne part tant qu'elle court ; la première image du nouveau programme porte
+    /// ses modes (ici sans 2004 : refusé, jamais tapé nu).
+    #[gpui::test]
+    fn send_waits_for_new_program_after_relaunch(cx: &mut TestAppContext) {
+        let mut s = setup(cx);
+        s.feed(snapshot(10, 3, &[], modes::BRACKETED_PASTE));
+        s.view.update(s.cx, |v, cx| v.relaunch(cx));
+        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        assert_eq!(sent, Err(SendRefused::NotReady));
+        s.feed(Inbound::Relaunched);
+        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        assert_eq!(sent, Err(SendRefused::NotReady));
+        s.feed(Inbound::Update(TerminalUpdate::Frame(v1::Frame {
+            cols: 10,
+            lines: 3,
+            ..Default::default()
+        })));
+        s.sent();
+        let sent = s.view.update(s.cx, |v, cx| v.send_bracketed("ls", cx));
+        frame(s.cx);
+        assert_eq!(sent, Err(SendRefused::NotBracketed));
         assert!(s.inputs().is_empty());
     }
 
