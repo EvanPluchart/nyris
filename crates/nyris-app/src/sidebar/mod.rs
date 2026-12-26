@@ -256,7 +256,19 @@ fn refusal_text(e: &ClientError) -> String {
         "group_too_deep" => "Six niveaux de groupes au plus".into(),
         // Terminaux.
         "bad_request" => "Requête refusée par le démon".into(),
+        "too_large" if message.starts_with("forge output over") => {
+            "Réponse de l'hébergeur trop grosse".into()
+        }
         "too_large" => "Réponse du démon trop grosse".into(),
+        // J5d : gh et glab.
+        "forge_cli_missing" => "gh ou glab est introuvable : installez-le".into(),
+        "forge_unauthenticated" => {
+            "Non connecté à l'hébergeur : lancez gh auth login ou glab auth login dans un terminal"
+                .into()
+        }
+        "forge_offline" => "Hébergeur injoignable : réessayez dans un instant".into(),
+        "forge_rate_limited" => "Quota de l'hébergeur épuisé : réessayez plus tard".into(),
+        "forge_failed" => format!("gh ou glab a échoué : {message}"),
         "busy" => "Terminal occupé : réessayez".into(),
         "starting" => "Terminal en cours de lancement".into(),
         "exited" => "Ce terminal est sorti".into(),
@@ -392,6 +404,10 @@ mod tests {
         assert!(text("conflicts", "git am in progress").contains("git am"));
         assert!(text("too_large", "104857600 bytes of untracked files").contains("100 Mo"));
         assert_eq!(text("too_large", "frame"), "Réponse du démon trop grosse");
+        assert_eq!(
+            text("too_large", "forge output over 8388608 bytes"),
+            "Réponse de l'hébergeur trop grosse"
+        );
         assert!(
             text(
                 "invalid_argument",

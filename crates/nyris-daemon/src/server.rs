@@ -133,6 +133,8 @@ pub(crate) async fn run_with(
     let host_id = db.host_id();
     // Sorties des git réseau d'un démon précédent.
     crate::projects::git::init_net_dir(&paths.data_dir);
+    // Sorties de `gh` / `glab` d'un démon précédent (données de dépôts privés).
+    crate::forge::exec::init(&paths.data_dir);
     // Quarantaines d'aperçus de fusion d'un démon précédent (sous le dossier posé juste avant).
     crate::scm::graph::preview::clear_orphans();
     if let Err(e) = db.setups_settle_exited() {
