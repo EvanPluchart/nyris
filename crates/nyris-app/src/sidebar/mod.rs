@@ -222,6 +222,9 @@ fn refusal_text(e: &ClientError) -> String {
         "rejected_non_fast_forward" => {
             "Le distant a des commits absents d'ici : tirez d'abord".into()
         }
+        "upstream_name_differs" => {
+            "La branche suivie porte un autre nom ; publiez sous le même nom".into()
+        }
         "signing_failed" => format!("Signature du commit impossible : {message}"),
         "snapshot_too_large" => {
             "Fichiers trop gros ou trop nombreux pour être gardés en vue d'une annulation".into()

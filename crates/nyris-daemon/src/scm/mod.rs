@@ -742,6 +742,26 @@ mod tests {
     /// Une récupération en file `Background` sur un emplacement non approuvé, neutralisée : l'aide
     /// d'identifiants globale témoin est appelée, la locale jamais. (La cadence elle-même ne récupère que les
     /// emplacements approuvés, `watch::fetch` ; un geste, lui, passe par cette neutralisation.)
+    /// La relecture de fond attend le `write_lock` avant de relever l'emplacement : un geste en cours (un
+    /// tirer) finit et relève d'abord. Un dossier hors git : l'ancien ordre échouait aussitôt, sans attendre.
+    #[tokio::test]
+    async fn background_reread_waits_for_the_lock_first() {
+        let b = bench();
+        let plain = b.dir.path().join("hors-git");
+        std::fs::create_dir_all(&plain).unwrap();
+        let lock = crate::projects::git::write_lock(&plain).await;
+        let read = watch::reread(b.projects.clone(), "w".into(), plain, "c".into());
+        let task = tokio::spawn(read);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !task.is_finished(),
+            "emplacement relevé sous le verrou d'un geste"
+        );
+        drop(lock);
+        let wait = std::time::Duration::from_secs(15);
+        tokio::time::timeout(wait, task).await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn background_https_fetch_keeps_global_helper() {
         let b = bench();

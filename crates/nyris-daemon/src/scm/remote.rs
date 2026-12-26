@@ -30,8 +30,6 @@ pub(crate) enum RemoteError {
     NonFastForward,
     /// Bail périmé (`--force-with-lease`), ou référence distante jamais intégrée (`--force-if-includes`).
     StaleLease,
-    /// Transport refusé (`GIT_ALLOW_PROTOCOL`).
-    Protocol,
     Other,
 }
 
@@ -55,15 +53,13 @@ pub(crate) fn classify_remote_error(stderr: &str) -> RemoteError {
         || stderr.contains("Not possible to fast-forward")
     {
         RemoteError::NonFastForward
-    } else if stderr.contains("transport '") && stderr.contains("' not allowed") {
-        RemoteError::Protocol
     } else {
         RemoteError::Other
     }
 }
 
 /// Code stable d'un échec : seul `git_failed` est reclassé, tout autre code (`git_trust_required`,
-/// `protocol_blocked`, `dubious_ownership`…) reste.
+/// `protocol_blocked` de `git::failure_code`, `dubious_ownership`…) reste.
 fn mapped(e: v1::Error) -> v1::Error {
     if e.code != "git_failed" {
         return e;
@@ -73,7 +69,6 @@ fn mapped(e: v1::Error) -> v1::Error {
         RemoteError::NonFastForward | RemoteError::StaleLease => {
             err("rejected_non_fast_forward", e.message)
         }
-        RemoteError::Protocol => err("protocol_blocked", e.message),
         RemoteError::Divergent | RemoteError::Other => e,
     }
 }
@@ -150,6 +145,9 @@ pub(crate) async fn ran(
         K::FastForward => pull(ctx, op, ws_id, &first, req, true).await.map(drop),
         K::Push | K::Publish => push(ctx, op, ws_id, &first, req).await,
         K::Sync => {
+            // Avant de tirer : un amont d'un autre nom refuserait l'envoi après un tirer fait.
+            let t = target(&first.path, &first.writes(), &req.remote).await?;
+            same_name(&t, branch_of(&t)?)?;
             let g = pull(ctx, op, ws_id, &first, req, false).await?;
             let push_req = v1::GitRemoteOp {
                 kind: K::Push.into(),
@@ -184,7 +182,9 @@ impl Target {
 /// `wanted`, sinon le distant de l'amont de la branche, sinon `origin`, sinon le seul distant. Toujours un
 /// distant déclaré (`git remote`), jamais une URL venue du client ; et quelle que soit sa source (le nom
 /// vient de la configuration du dépôt), ni vide, ni commençant par `-`, ni à caractère de contrôle : `pull`
-/// passe son distant au `fetch` qu'il lance sans `--`, où `--upload-pack=…` deviendrait une option.
+/// passe son distant au `fetch` qu'il lance sans `--`, où `--upload-pack=…` deviendrait une option. Ni un
+/// groupe (`remotes.<nom>`, toute portée) : `git fetch` le lit avant le distant du même nom et lance un
+/// `git fetch` par membre, sans `--`.
 async fn target(ws: &Path, n: &Neutral, wanted: &str) -> Result<Target, v1::Error> {
     let branch = read(ws, &["symbolic-ref", "--short", "-q", "HEAD"], n)
         .await
@@ -215,6 +215,19 @@ async fn target(ws: &Path, n: &Neutral, wanted: &str) -> Result<Target, v1::Erro
             format!("invalid remote name {remote:?}"),
         ));
     }
+    // Toutes les clés, sortie 0 même sans groupe (`--get-all` sort en 1 : un échec de lecture passerait pour
+    // « aucun groupe »). Nom de variable insensible à la casse ; une sous-section l'est moins : refus large.
+    let group = format!("remotes.{remote}");
+    let keys = read(ws, &["config", "-z", "--list", "--name-only"], n).await?;
+    if keys
+        .split('\0')
+        .any(|k| k.trim().eq_ignore_ascii_case(&group))
+    {
+        return Err(err(
+            "invalid_argument",
+            format!("remote {remote} is a remote group"),
+        ));
+    }
     Ok(Target {
         remote,
         branch,
@@ -231,6 +244,19 @@ fn branch_of(t: &Target) -> Result<&str, v1::Error> {
     }
 }
 
+/// Branche `branch` de `t` suivie sous un autre nom sur ce distant (`branch.<b>.merge` ≠ `refs/heads/<b>`) :
+/// refus. `--force-if-includes` lirait le reflog de la branche locale du nom de la destination, pas de
+/// `branch` ; et pousser écrirait une branche d'un autre nom.
+fn same_name(t: &Target, branch: &str) -> Result<(), v1::Error> {
+    match t.merge_here() {
+        Some(merge) if merge != format!("refs/heads/{branch}") => Err(err(
+            "upstream_name_differs",
+            format!("{branch} tracks {merge}: publish it under its own name"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// `fetch --prune` du distant, sans `write_lock` (seules les références distantes bougent).
 async fn fetch(op: &OpHandle, g: &Gesture, wanted: &str) -> Result<(), v1::Error> {
     let n = g.writes();
@@ -239,27 +265,24 @@ async fn fetch(op: &OpHandle, g: &Gesture, wanted: &str) -> Result<(), v1::Error
     let mut cmd = GitCmd::new(&g.path, Queue::Interactive, Kind::Net, &args);
     cmd.operands = vec![t.remote.into()];
     n.apply(&mut cmd);
-    net(op, cmd, None, "Récupération").await.map(drop)
-}
-
-/// Le dossier de crochets que git résout pour `ws` est dans son arbre (`core.hooksPath=.githooks` suivi) :
-/// un tirer y apporterait des crochets jamais approuvés.
-async fn hooks_in_tree(ws: &Path, n: &Neutral) -> Result<bool, v1::Error> {
-    let args = ["rev-parse", "--path-format=absolute", "--git-path", "hooks"];
-    let dir = std::path::PathBuf::from(read(ws, &args, n).await?);
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let (tree, real_tree) = (ws.to_path_buf(), real(ws));
-    Ok([dir.clone(), real(&dir)]
-        .iter()
-        .any(|d| d.starts_with(&tree) || d.starts_with(&real_tree)))
+    net(op, cmd, None, "Récupération")
+        .await
+        .map(drop)
+        .map_err(mapped)
 }
 
 /// `pull` (`ff_only` : `--ff-only`) sous le `write_lock`, journalisé (`OP_PULL`) s'il a bougé HEAD. Honore
 /// `pull.rebase` et `branch.<b>.rebase` ; divergent sans réglage : relancé une fois avec `--no-rebase`.
-/// `--autostash` seulement demandé, sinon `--no-autostash` (un `rebase.autoStash` réglé ne remise rien en
-/// silence). Crochets dans l'arbre : coupés (`hooks_off`), puis l'emplacement relevé à nouveau (un crochet
-/// apporté change l'empreinte : à approuver de nouveau, montré par `Checkout.git_trust`). Rend le geste
-/// relu sous le verrou.
+/// Un tirer apporte des fichiers suivis (crochets, inclusions de configuration) jamais approuvés, donc :
+/// - toujours `--no-autostash`, `rebase.autoStash` et `merge.autoStash` à `false` (`req.autostash` ignoré) :
+///   le `git stash apply` lancé après la mise à jour de l'arbre relirait la configuration apportée ; un arbre
+///   sale qui bloque rend `dirty_worktree` ;
+/// - crochets coupés (`hooks_off`), `gc.auto=0`, `maintenance.auto=false`, `core.fsmonitor=false` ;
+/// - quelle que soit l'issue, l'emplacement relevé à nouveau **avant** de rendre le verrou : une empreinte
+///   changée le rend à approuver (`Checkout.git_trust`), et aucune relecture de fond ne lit la nouvelle
+///   configuration sous l'ancien relevé.
+///
+/// Rend le geste relu sous le verrou.
 async fn pull(
     ctx: &OpCtx,
     op: &OpHandle,
@@ -270,12 +293,15 @@ async fn pull(
 ) -> Result<Gesture, v1::Error> {
     let mut no_rebase = false;
     loop {
+        // Seul le `write_lock` de l'espace, même pour un worktree lié qui écrit dans le dossier commun
+        // (`refs/remotes/*`, la branche tirée) : limite admise, le verrou commun tenu pendant le réseau
+        // bloquerait toute annulation des autres worktrees. Les verrous de référence de git gardent chaque
+        // écriture atomique, et annuler compare au sha attendu.
         let (g, lock) = super::lock_gesture(ctx, ws_id, first, Some(op)).await?;
         let mut n = g.writes();
         let t = target(&g.path, &n, &req.remote).await?;
         let branch = branch_of(&t)?.to_owned();
         let full = format!("refs/heads/{branch}");
-        let in_tree = hooks_in_tree(&g.path, &n).await?;
         let pending = journal::begin(
             &g.path,
             ws_id,
@@ -285,11 +311,7 @@ async fn pull(
             &n,
         )
         .await?;
-        let mut args = vec!["pull", "--no-recurse-submodules"];
-        args.push(match req.autostash {
-            true => "--autostash",
-            false => "--no-autostash",
-        });
+        let mut args = vec!["pull", "--no-recurse-submodules", "--no-autostash"];
         if ff_only {
             args.push("--ff-only");
         }
@@ -302,17 +324,24 @@ async fn pull(
         if t.merge_here().is_none() {
             cmd.operands.push(full.clone().into());
         }
-        if in_tree {
-            n.config.extend(super::config::hooks_off(&g.classified));
-        }
+        n.config.extend(super::config::hooks_off(&g.classified));
         n.apply(&mut cmd);
-        // Décision 8 : conflits à trois versions.
+        let set = [
+            // Décision 8 : conflits à trois versions.
+            ("merge.conflictStyle", "diff3"),
+            ("rebase.autoStash", "false"),
+            ("merge.autoStash", "false"),
+            ("gc.auto", "0"),
+            ("maintenance.auto", "false"),
+            ("core.fsmonitor", "false"),
+        ];
         cmd.config
-            .push(("merge.conflictStyle".into(), "diff3".into()));
-        let pulled = net(op, cmd, Some(lock), "Tirage").await;
-        if in_tree {
-            reclassify(ctx, &g).await;
-        }
+            .extend(set.map(|(k, v)| (k.to_owned(), v.to_owned())));
+        // Verrou gardé ici, pas rendu à la fin de git : la tâche n'est jamais lâchée avant (`net` attend
+        // git même annulé).
+        let pulled = net(op, cmd, None, "Tirage").await;
+        reclassify(ctx, &g).await;
+        drop(lock);
         match pulled {
             Ok(_) => {}
             Err(e)
@@ -340,7 +369,9 @@ async fn pull(
 /// republie l'instantané s'il change).
 async fn reclassify(ctx: &OpCtx, g: &Gesture) {
     let mut paths = vec![g.path.clone()];
-    if let Ok((main, _)) = super::undo::checkout_of(ctx, &g.checkout_id) {
+    if let Ok((main, _)) = super::undo::checkout_of(ctx, &g.checkout_id)
+        && main != g.path
+    {
         paths.push(main);
     }
     for path in paths {
@@ -356,11 +387,12 @@ async fn reclassify(ctx: &OpCtx, g: &Gesture) {
     }
 }
 
-/// `push` sous le `write_lock`, toujours avec une spécification explicite (`refs/heads/<b>:<merge>` vers
-/// l'amont sur ce distant, sinon `refs/heads/<b>`) : ni `push.default`, ni `remote.<n>.push`, ni
-/// `remote.<n>.mirror` du dépôt ne choisissent ce qui part. Sans amont du tout, ou publier :
-/// `--set-upstream`. Forcer : `--force-with-lease --force-if-includes`, jamais `--force` (la récupération
-/// d'arrière-plan rend le bail seul dangereux, décision 9).
+/// `push` sous le `write_lock`, toujours `refs/heads/<b>` vers le même nom, `--no-follow-tags` : ni
+/// `push.default`, ni `remote.<n>.push`, ni `remote.<n>.mirror`, ni `push.followTags` du dépôt ne
+/// choisissent ce qui part. Amont d'un autre nom sur ce distant : refus (`same_name`), sauf publier, qui
+/// pousse sous le même nom. Sans amont du tout, ou publier : `--set-upstream`. Forcer :
+/// `--force-with-lease --force-if-includes`, jamais `--force` (la récupération d'arrière-plan rend le bail
+/// seul dangereux, décision 9).
 async fn push(
     ctx: &OpCtx,
     op: &OpHandle,
@@ -371,22 +403,18 @@ async fn push(
     let (g, lock) = super::lock_gesture(ctx, ws_id, first, Some(op)).await?;
     let n = g.writes();
     let t = target(&g.path, &n, &req.remote).await?;
-    let full = format!("refs/heads/{}", branch_of(&t)?);
-    let refspec = match t.merge_here() {
-        Some(merge) if journal::ref_ok(merge) => format!("{full}:{merge}"),
-        Some(merge) => {
-            return Err(err(
-                "invalid_argument",
-                format!("invalid upstream {merge:?}"),
-            ));
-        }
-        None => full,
-    };
-    let mut args = vec!["push", "--no-recurse-submodules"];
+    let branch = branch_of(&t)?;
+    let publish = req.kind() == v1::GitRemoteKind::Publish;
+    if !publish {
+        same_name(&t, branch)?;
+    }
+    let full = format!("refs/heads/{branch}");
+    let refspec = format!("{full}:{full}");
+    let mut args = vec!["push", "--no-recurse-submodules", "--no-follow-tags"];
     if req.force {
         args.extend(["--force-with-lease", "--force-if-includes"]);
     }
-    if req.kind() == v1::GitRemoteKind::Publish || t.upstream.is_none() {
+    if publish || t.upstream.is_none() {
         args.push("--set-upstream");
     }
     let mut cmd = GitCmd::new(&g.path, Queue::Interactive, Kind::Net, &args);
@@ -396,6 +424,7 @@ async fn push(
     cmd.config.extend([
         (format!("remote.{}.mirror", t.remote), "false".to_owned()),
         ("push.default".to_owned(), "nothing".to_owned()),
+        ("push.followTags".to_owned(), "false".to_owned()),
     ]);
     net(op, cmd, Some(lock), "Envoi")
         .await
@@ -487,10 +516,6 @@ mod tests {
                     "{to} ! [rejected]        main -> main (remote ref updated since checkout)\n{fail}"
                 ),
                 R::StaleLease,
-            ),
-            (
-                "fatal: transport 'ext' not allowed\n".to_owned(),
-                R::Protocol,
             ),
             (
                 "fatal: Could not read from remote repository.\n".to_owned(),

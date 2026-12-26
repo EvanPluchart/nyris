@@ -15,7 +15,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::admission::Queue;
 use super::exec::{GitCmd, Kind};
 use super::status::read_status;
-use crate::projects::Projects;
+use crate::projects::git::{self, GIT_TIMEOUT};
+use crate::projects::{Projects, err};
 use crate::terminals::Terminals;
 
 /// Anti-rebond des événements de l'arbre : la première relecture part 125 ms après le premier.
@@ -257,10 +258,19 @@ pub(super) enum Done {
     Fetch(String),
 }
 
-/// Relecture de fond de l'espace `id` : relevé de l'emplacement, puis statut neutralisé.
-async fn reread(projects: Arc<Projects>, id: String, path: PathBuf, checkout_id: String) -> Done {
+/// Relecture de fond de l'espace `id` : relevé de l'emplacement, puis statut neutralisé. Le `write_lock`
+/// attendu (et lâché) avant le relevé : un geste en cours (un tirer qui apporte de la configuration) finit
+/// et relève l'emplacement d'abord, et `git status` ne tourne pas sous un relevé d'avant lui.
+pub(super) async fn reread(
+    projects: Arc<Projects>,
+    id: String,
+    path: PathBuf,
+    checkout_id: String,
+) -> Done {
     let start = Instant::now();
     let read = async {
+        let lock = tokio::time::timeout(GIT_TIMEOUT, git::write_lock(&path)).await;
+        drop(lock.map_err(|_| err("git_timeout", "workspace being written: status deferred"))?);
         let r = super::read_location(&projects, path.clone(), checkout_id.clone(), Queue::Status)
             .await?;
         let prev = projects.scm.status_of(&id);

@@ -399,7 +399,7 @@ async fn nested_includes(
     Ok(targets)
 }
 
-/// Clé de transport : toute `http.*` (et `http.<url>.*`), `remote.<n>.proxy*` et `url.*`. Fermée par
+/// Clé de transport : toute `http.*` (et `http.<url>.*`), `remote.<n>.proxy*`, `url.*` et `remotes.*`. Fermée par
 /// défaut : git ajoute des clés `http.*` avec le temps. Locale et non approuvée, un tiers lirait le jeton
 /// d'une aide d'identifiants de confiance : aucun git réseau (`Neutral::no_net`).
 fn is_transport(key: &str) -> bool {
@@ -408,6 +408,10 @@ fn is_transport(key: &str) -> bool {
         "http" => true,
         "remote" => sub.is_some() && name.starts_with("proxy"),
         "url" => sub.is_some(),
+        // Groupe de distants : `git fetch <groupe>` lance un `git fetch` par membre, sans `--` (un membre
+        // `--upload-pack=…` y devient une option). Une valeur vide ne retire rien (git ajoute chaque valeur) :
+        // jamais surchargé, toujours à approuver.
+        "remotes" => true,
         _ => false,
     }
 }
