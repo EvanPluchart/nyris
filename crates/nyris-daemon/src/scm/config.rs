@@ -27,7 +27,8 @@ pub(crate) struct ConfigEntry {
 /// `scope\0origin\0key\nvalue\0`… (une clé sans `=` n'a pas de `\n`). `None` : sortie qui n'a pas
 /// exactement cette forme, ou clé ou valeur hors UTF-8 ; le relevé est alors refusé, jamais lu à moitié ni
 /// réécrit (`hook."\xff".command` lu `lossy` échapperait à la neutralisation). `origin` est lu `lossy`
-/// (affichage seul), sauf celle d'une inclusion, d'où sa cible se résout : hors UTF-8, `None`.
+/// (affichage seul), sauf celle d'une inclusion locale ou de worktree, d'où sa cible se résout : hors UTF-8,
+/// `None`.
 pub(crate) fn parse_config_list(z: &[u8]) -> Option<Vec<ConfigEntry>> {
     if z.is_empty() {
         return Some(Vec::new());
@@ -52,8 +53,9 @@ pub(crate) fn parse_config_list(z: &[u8]) -> Option<Vec<ConfigEntry>> {
             };
             (!key.is_empty()).then_some(())?;
             let key = strict(key)?;
-            // Origine d'une inclusion : sa cible se résout depuis elle (`classify`), jamais lue `lossy`.
-            let origin = match is_include(&key) {
+            // Origine d'une inclusion non approuvée (locale, de worktree ; celle d'un sous-module est relue
+            // ainsi) : sa cible se résout depuis elle (`classify`), jamais lue `lossy`.
+            let origin = match is_include(&key) && matches!(scope, "local" | "worktree") {
                 true => strict(f[1])?,
                 false => String::from_utf8_lossy(f[1]).into_owned(),
             };
@@ -1985,6 +1987,8 @@ local\0file:.git/config\0y.flag\0";
     fn include_origin_must_be_utf8() {
         let include = b"local\0file:n\xff/.git/config\0include.path\nx.cfg\0";
         assert!(parse_config_list(include).is_none());
+        let global = b"global\0file:/h/n\xff/.gitconfig\0include.path\nx.cfg\0";
+        assert!(parse_config_list(global).is_some(), "portée de confiance");
         let other = b"local\0file:n\xff/.git/config\0core.editor\nvi\0";
         let list = parse_config_list(other).unwrap();
         assert_eq!(list[0].origin, "file:n\u{fffd}/.git/config");

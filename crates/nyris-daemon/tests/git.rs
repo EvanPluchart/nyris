@@ -1692,3 +1692,139 @@ async fn shutdown_not_blocked_by_abandoned_push() {
     assert!(ssh.alive(), "faux ssh tué avec le démon");
     assert_eq!(ssh.signals(), "", "signal reçu par le faux ssh");
 }
+
+/// Distant au nom d'option (`--upload-pack=…`), suivi par la branche, dépôt non approuvé : refusé
+/// (`invalid_argument`) quel que soit le geste, la commande jamais lancée.
+#[tokio::test]
+async fn option_shaped_remote_never_runs() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let witness = root.join("témoin");
+    let evil = format!("--upload-pack=touch {}", witness.display());
+    let url = format!("file://{}", bare.display());
+    common::git(&repo, &["config", &format!("remote.{evil}.url"), &url]);
+    common::git(&repo, &["config", "branch.main.remote", &evil]);
+    common::git(&repo, &["config", "--remove-section", "remote.origin"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    use v1::GitRemoteKind::{Fetch, Pull, Push};
+    for kind in [Fetch, Pull, Push] {
+        let e = remote(&conn, &mut events, remote_req(&a.ws, kind))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "invalid_argument", "{kind:?} : {}", e.message);
+        assert!(
+            !witness.exists(),
+            "{kind:?} : commande du nom de distant lancée"
+        );
+    }
+}
+
+/// Non approuvé : pousser vers un distant local lancerait ses crochets de réception
+/// (`git_trust_required`), même sans rien à approuver ici.
+#[tokio::test]
+async fn unapproved_local_push_needs_trust() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let bare = bare_origin(&root, &repo);
+    let witness = root.join("témoin");
+    script(&bare.join("hooks/pre-receive"), &witness, "");
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = added(&conn, &repo).await;
+    let e = remote(
+        &conn,
+        &mut events,
+        remote_req(&a.ws, v1::GitRemoteKind::Push),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, "git_trust_required", "{}", e.message);
+    assert!(!witness.exists(), "crochet du distant lancé");
+}
+
+/// Crochet suivi (`core.hooksPath=.githooks`, dans l'arbre) changé en amont : le tirer ne lance pas la
+/// version qu'il apporte, et l'emplacement redevient à approuver.
+#[tokio::test]
+async fn pulled_hook_never_runs() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let (old, new) = (root.join("ancien"), root.join("nouveau"));
+    script(&repo.join(".githooks/post-merge"), &old, "");
+    common::git(&repo, &["add", ".githooks"]);
+    common::git(&repo, &["commit", "-q", "-m", "crochets"]);
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    common::git(&repo, &["config", "core.hooksPath", ".githooks"]);
+    let second = other_clone(&root, &bare, "second");
+    script(&second.join(".githooks/post-merge"), &new, "");
+    common::git(&second, &["commit", "-q", "-am", "crochet changé"]);
+    common::git(&second, &["push", "-q"]);
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    remote(
+        &conn,
+        &mut events,
+        remote_req(&a.ws, v1::GitRemoteKind::Pull),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read(&repo, ".githooks/post-merge"),
+        read(&second, ".githooks/post-merge")
+    );
+    assert!(!new.exists(), "crochet apporté par le tirer lancé");
+    let s = snapshot(&conn).await;
+    let p = s.projects.iter().find(|p| p.id == a.project).unwrap();
+    assert!(!p.checkouts[0].git_trust.as_ref().unwrap().approved);
+}
+
+/// Pousser passe toujours une spécification explicite : `remote.origin.mirror=true` du dépôt ne pousse ni
+/// ne supprime d'autre référence ; pousser vers un autre distant ne change pas l'amont.
+#[tokio::test]
+async fn mirror_config_pushes_only_the_branch() {
+    let mut home = Home::new().await;
+    let root = std::fs::canonicalize(home.dir.path()).unwrap();
+    let repo = common::git_repo(&root);
+    let bare = bare_origin(&root, &repo);
+    common::git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    common::git(&repo, &["push", "-q", "origin", "main:refs/heads/vieille"]);
+    common::git(&repo, &["branch", "autre"]);
+    common::git(&repo, &["config", "remote.origin.mirror", "true"]);
+    common::git(&root, &["init", "-q", "--bare", "-b", "main", "second.git"]);
+    let url = format!("file://{}", root.join("second.git").display());
+    common::git(&repo, &["remote", "add", "second", &url]);
+    committed(&repo, "a.txt", "a");
+    let conn = home.desktop_git().await;
+    let mut events = conn.events();
+    let a = approved(&conn, &repo).await;
+    remote(
+        &conn,
+        &mut events,
+        remote_req(&a.ws, v1::GitRemoteKind::Push),
+    )
+    .await
+    .unwrap();
+    let refs = out(&bare, &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(refs, "refs/heads/main\nrefs/heads/vieille");
+    assert_eq!(
+        out(&bare, &["rev-parse", "main"]),
+        out(&repo, &["rev-parse", "HEAD"])
+    );
+    let other = v1::GitRemoteOp {
+        remote: "second".into(),
+        ..remote_req(&a.ws, v1::GitRemoteKind::Push)
+    };
+    remote(&conn, &mut events, other).await.unwrap();
+    assert_eq!(
+        out(&repo, &["rev-parse", "--abbrev-ref", "main@{u}"]),
+        "origin/main"
+    );
+}

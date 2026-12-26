@@ -991,6 +991,30 @@ mod tests {
         assert_ne!(at("origin/main").await, before);
     }
 
+    /// Avancer une base extraite nulle part écrit une branche que tous les worktrees partagent : le verrou
+    /// du dossier git commun est attendu (ordre worktree, dépôt, dossier commun).
+    #[tokio::test]
+    async fn advance_waits_for_the_common_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = repo(dir.path());
+        git::set_env(isolated_env(dir.path()));
+        let clone = clone(dir.path(), "clone");
+        let projects = project(dir.path(), "git", &clone);
+        let base = pin(&clone, "origin/main").await.unwrap();
+        sh_git(&clone, &["checkout", "-q", "-b", "autre"]);
+        sh_git(&origin, &["commit", "-q", "--allow-empty", "-m", "amont"]);
+        fetch_base(&clone, &base, &Neutral::default())
+            .await
+            .unwrap();
+        let common = git::common_dir(&clone).await.unwrap();
+        let held = git::write_lock(&common).await;
+        let task = tokio::spawn(async move { refresh(&projects, "c", &clone, &base).await });
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!task.is_finished(), "branche avancée sans le verrou commun");
+        drop(held);
+        assert_eq!(task.await.unwrap(), Some(Refresh::Updated));
+    }
+
     /// Configuration locale qui permet `ext::` (dépôt non approuvé) : la récupération de la base le refuse,
     /// aucune commande ne tourne.
     /// La récupération de la base d'un emplacement non approuvé ne lance ni crochet, ni `uploadpack`, ni

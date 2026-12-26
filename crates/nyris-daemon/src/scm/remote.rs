@@ -169,12 +169,22 @@ struct Target {
     remote: String,
     /// Branche extraite (`None` : HEAD détaché).
     branch: Option<String>,
-    /// La branche suit une branche de `remote` (`branch.<b>.remote` et `.merge`).
-    upstream: bool,
+    /// Amont de la branche (`branch.<b>.remote`, `branch.<b>.merge`), sur n'importe quel distant.
+    upstream: Option<(String, String)>,
+}
+
+impl Target {
+    /// Référence suivie sur `remote` (`branch.<b>.merge`), si l'amont est sur ce distant.
+    fn merge_here(&self) -> Option<&str> {
+        let (remote, merge) = self.upstream.as_ref()?;
+        (*remote == self.remote).then_some(merge.as_str())
+    }
 }
 
 /// `wanted`, sinon le distant de l'amont de la branche, sinon `origin`, sinon le seul distant. Toujours un
-/// distant déclaré (`git remote`) : jamais une URL ni une option venue du client.
+/// distant déclaré (`git remote`), jamais une URL venue du client ; et quelle que soit sa source (le nom
+/// vient de la configuration du dépôt), ni vide, ni commençant par `-`, ni à caractère de contrôle : `pull`
+/// passe son distant au `fetch` qu'il lance sans `--`, où `--upload-pack=…` deviendrait une option.
 async fn target(ws: &Path, n: &Neutral, wanted: &str) -> Result<Target, v1::Error> {
     let branch = read(ws, &["symbolic-ref", "--short", "-q", "HEAD"], n)
         .await
@@ -199,11 +209,16 @@ async fn target(ws: &Path, n: &Neutral, wanted: &str) -> Result<Target, v1::Erro
         w => remotes.contains(&w).then(|| w.to_owned()),
     };
     let remote = remote.ok_or_else(|| err("invalid_argument", "no such remote"))?;
-    let upstream = tracked.as_deref() == Some(remote.as_str()) && merge.is_some();
+    if remote.starts_with('-') || remote.chars().any(char::is_control) {
+        return Err(err(
+            "invalid_argument",
+            format!("invalid remote name {remote:?}"),
+        ));
+    }
     Ok(Target {
         remote,
         branch,
-        upstream,
+        upstream: tracked.zip(merge),
     })
 }
 
@@ -220,16 +235,31 @@ fn branch_of(t: &Target) -> Result<&str, v1::Error> {
 async fn fetch(op: &OpHandle, g: &Gesture, wanted: &str) -> Result<(), v1::Error> {
     let n = g.writes();
     let t = target(&g.path, &n, wanted).await?;
-    let args = ["fetch", "--prune", "--no-recurse-submodules", &t.remote];
+    let args = ["fetch", "--prune", "--no-recurse-submodules"];
     let mut cmd = GitCmd::new(&g.path, Queue::Interactive, Kind::Net, &args);
+    cmd.operands = vec![t.remote.into()];
     n.apply(&mut cmd);
     net(op, cmd, None, "Récupération").await.map(drop)
+}
+
+/// Le dossier de crochets que git résout pour `ws` est dans son arbre (`core.hooksPath=.githooks` suivi) :
+/// un tirer y apporterait des crochets jamais approuvés.
+async fn hooks_in_tree(ws: &Path, n: &Neutral) -> Result<bool, v1::Error> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-path", "hooks"];
+    let dir = std::path::PathBuf::from(read(ws, &args, n).await?);
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let (tree, real_tree) = (ws.to_path_buf(), real(ws));
+    Ok([dir.clone(), real(&dir)]
+        .iter()
+        .any(|d| d.starts_with(&tree) || d.starts_with(&real_tree)))
 }
 
 /// `pull` (`ff_only` : `--ff-only`) sous le `write_lock`, journalisé (`OP_PULL`) s'il a bougé HEAD. Honore
 /// `pull.rebase` et `branch.<b>.rebase` ; divergent sans réglage : relancé une fois avec `--no-rebase`.
 /// `--autostash` seulement demandé, sinon `--no-autostash` (un `rebase.autoStash` réglé ne remise rien en
-/// silence). Rend le geste relu sous le verrou.
+/// silence). Crochets dans l'arbre : coupés (`hooks_off`), puis l'emplacement relevé à nouveau (un crochet
+/// apporté change l'empreinte : à approuver de nouveau, montré par `Checkout.git_trust`). Rend le geste
+/// relu sous le verrou.
 async fn pull(
     ctx: &OpCtx,
     op: &OpHandle,
@@ -241,10 +271,11 @@ async fn pull(
     let mut no_rebase = false;
     loop {
         let (g, lock) = super::lock_gesture(ctx, ws_id, first, Some(op)).await?;
-        let n = g.writes();
+        let mut n = g.writes();
         let t = target(&g.path, &n, &req.remote).await?;
         let branch = branch_of(&t)?.to_owned();
         let full = format!("refs/heads/{branch}");
+        let in_tree = hooks_in_tree(&g.path, &n).await?;
         let pending = journal::begin(
             &g.path,
             ws_id,
@@ -265,17 +296,24 @@ async fn pull(
         if no_rebase {
             args.push("--no-rebase");
         }
-        args.push(&t.remote);
-        // Sans amont sur ce distant : sa branche du même nom.
-        if !t.upstream {
-            args.push(&full);
-        }
         let mut cmd = GitCmd::new(&g.path, Queue::Interactive, Kind::Net, &args);
+        cmd.operands = vec![t.remote.clone().into()];
+        // Sans amont sur ce distant : sa branche du même nom.
+        if t.merge_here().is_none() {
+            cmd.operands.push(full.clone().into());
+        }
+        if in_tree {
+            n.config.extend(super::config::hooks_off(&g.classified));
+        }
         n.apply(&mut cmd);
         // Décision 8 : conflits à trois versions.
         cmd.config
             .push(("merge.conflictStyle".into(), "diff3".into()));
-        match net(op, cmd, Some(lock), "Tirage").await {
+        let pulled = net(op, cmd, Some(lock), "Tirage").await;
+        if in_tree {
+            reclassify(ctx, &g).await;
+        }
+        match pulled {
             Ok(_) => {}
             Err(e)
                 if !ff_only
@@ -298,8 +336,30 @@ async fn pull(
     }
 }
 
-/// `push` sous le `write_lock`. Sans amont sur le distant, ou publier : `--set-upstream <distant>
-/// <branche>`. Forcer : `--force-with-lease --force-if-includes`, jamais `--force` (la récupération
+/// Relève de nouveau l'espace de `g` et son checkout principal (`read_location` retient le relevé et
+/// republie l'instantané s'il change).
+async fn reclassify(ctx: &OpCtx, g: &Gesture) {
+    let mut paths = vec![g.path.clone()];
+    if let Ok((main, _)) = super::undo::checkout_of(ctx, &g.checkout_id) {
+        paths.push(main);
+    }
+    for path in paths {
+        let read = super::read_location(
+            &ctx.projects,
+            path,
+            g.checkout_id.clone(),
+            Queue::Interactive,
+        );
+        if let Err(e) = read.await {
+            tracing::debug!(code = %e.code, "relevé après un tirer : {}", e.message);
+        }
+    }
+}
+
+/// `push` sous le `write_lock`, toujours avec une spécification explicite (`refs/heads/<b>:<merge>` vers
+/// l'amont sur ce distant, sinon `refs/heads/<b>`) : ni `push.default`, ni `remote.<n>.push`, ni
+/// `remote.<n>.mirror` du dépôt ne choisissent ce qui part. Sans amont du tout, ou publier :
+/// `--set-upstream`. Forcer : `--force-with-lease --force-if-includes`, jamais `--force` (la récupération
 /// d'arrière-plan rend le bail seul dangereux, décision 9).
 async fn push(
     ctx: &OpCtx,
@@ -312,20 +372,31 @@ async fn push(
     let n = g.writes();
     let t = target(&g.path, &n, &req.remote).await?;
     let full = format!("refs/heads/{}", branch_of(&t)?);
+    let refspec = match t.merge_here() {
+        Some(merge) if journal::ref_ok(merge) => format!("{full}:{merge}"),
+        Some(merge) => {
+            return Err(err(
+                "invalid_argument",
+                format!("invalid upstream {merge:?}"),
+            ));
+        }
+        None => full,
+    };
     let mut args = vec!["push", "--no-recurse-submodules"];
     if req.force {
         args.extend(["--force-with-lease", "--force-if-includes"]);
     }
-    let publish = req.kind() == v1::GitRemoteKind::Publish || !t.upstream;
-    if publish {
+    if req.kind() == v1::GitRemoteKind::Publish || t.upstream.is_none() {
         args.push("--set-upstream");
     }
-    args.push(&t.remote);
-    if publish {
-        args.push(&full);
-    }
     let mut cmd = GitCmd::new(&g.path, Queue::Interactive, Kind::Net, &args);
+    cmd.operands = vec![t.remote.clone().into(), refspec.into()];
     n.apply(&mut cmd);
+    // Après la neutralisation : la configuration du dépôt ne pousse jamais plus que la branche.
+    cmd.config.extend([
+        (format!("remote.{}.mirror", t.remote), "false".to_owned()),
+        ("push.default".to_owned(), "nothing".to_owned()),
+    ]);
     net(op, cmd, Some(lock), "Envoi")
         .await
         .map(drop)
