@@ -34,6 +34,9 @@ pub(crate) struct Listener {
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) command: Option<String>,
     pub(crate) image: Option<PathBuf>,
+    /// Instant de départ lu **avant** les preuves (nom, dossier courant, commande, image), relu après
+    /// par `attributed` : différent ou absent, l'écouteur est écarté (PID réattribué pendant le scan).
+    pub(crate) start: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +105,10 @@ pub(crate) fn parse_lsof(out: &str) -> Vec<Listener> {
     let mut found = Vec::new();
     let (mut pid, mut process) = (None, String::new());
     for line in out.lines() {
-        let (tag, value) = line.split_at(line.len().min(1));
+        // Ligne vide ou qui ne commence pas par un caractère ASCII : sautée.
+        let Some((tag, value)) = line.split_at_checked(1) else {
+            continue;
+        };
         match tag {
             "p" => {
                 pid = value.parse::<u32>().ok();
@@ -269,6 +275,9 @@ async fn macos() -> Result<Vec<Listener>, ScanError> {
     if found.is_empty() {
         return Ok(found);
     }
+    for l in &mut found {
+        l.start = super::identity::start_of(l.pid);
+    }
     let mut pids: Vec<u32> = found.iter().map(|l| l.pid).collect();
     pids.sort_unstable();
     pids.dedup();
@@ -299,13 +308,14 @@ async fn windows() -> Result<Vec<Listener>, ScanError> {
     let netstat = PathBuf::from(root).join(r"System32\netstat.exe");
     let rows = parse_netstat(&run(&netstat, &["-ano"]).await?);
     let images = tokio::task::spawn_blocking(move || {
-        let mut images: HashMap<u32, Option<PathBuf>> = HashMap::new();
+        let mut images: HashMap<u32, (Option<PathBuf>, Option<u64>)> = HashMap::new();
         let found: Vec<Listener> = rows
             .into_iter()
             .map(|(port, address, pid)| {
-                let image = images
+                // Image et départ sur une même poignée.
+                let (image, start) = images
                     .entry(pid)
-                    .or_insert_with(|| super::identity::image_of(pid))
+                    .or_insert_with(|| super::identity::image_and_start(pid))
                     .clone();
                 let process = image
                     .as_ref()
@@ -318,6 +328,7 @@ async fn windows() -> Result<Vec<Listener>, ScanError> {
                     address,
                     process,
                     image,
+                    start,
                     ..Listener::default()
                 }
             })
@@ -337,6 +348,8 @@ async fn linux() -> Result<Vec<Listener>, ScanError> {
     let uid = unsafe { libc::getuid() };
     let deadline = std::time::Instant::now() + LIMIT;
     // Un fil bloquant ne se tue pas : il regarde l'échéance lui-même, l'attente la borne aussi.
+    // ponytail: une lecture de `/proc` bloquée (état D) garde son fil au-delà de l'échéance ; un par
+    // essai, bornés par le recul. Un fil dédié réutilisé si cela compte.
     let work = tokio::task::spawn_blocking(move || linux_blocking(uid, deadline));
     tokio::time::timeout(LIMIT, work)
         .await
@@ -407,15 +420,19 @@ fn linux_blocking(uid: u32, deadline: std::time::Instant) -> Result<Vec<Listener
             }
         }
     }
-    let mut meta: HashMap<u32, (String, Option<String>, Option<PathBuf>)> = HashMap::new();
+    /// Départ, nom, commande, dossier courant.
+    type Meta = (Option<u64>, String, Option<String>, Option<PathBuf>);
+    let mut meta: HashMap<u32, Meta> = HashMap::new();
     let mut found = Vec::new();
     for (port, address, inode) in sockets {
         let Some(&pid) = owner.get(&inode) else {
             continue;
         };
-        let (process, command, cwd) = meta
+        let (start, process, command, cwd) = meta
             .entry(pid)
             .or_insert_with(|| {
+                // Départ avant les preuves, relu après (`attributed`).
+                let start = super::identity::start_of(pid);
                 let dir = PathBuf::from(format!("/proc/{pid}"));
                 let comm = read_head(&dir.join("comm"), PROCESS_MAX)
                     .map(|c| String::from_utf8_lossy(&c).trim().to_owned())
@@ -423,7 +440,12 @@ fn linux_blocking(uid: u32, deadline: std::time::Instant) -> Result<Vec<Listener
                 let command = read_head(&dir.join("cmdline"), CMDLINE_MAX)
                     .map(|c| String::from_utf8_lossy(&c).replace('\0', " "))
                     .filter(|c| !c.trim().is_empty());
-                (comm, command, std::fs::read_link(dir.join("cwd")).ok())
+                (
+                    start,
+                    comm,
+                    command,
+                    std::fs::read_link(dir.join("cwd")).ok(),
+                )
             })
             .clone();
         found.push(Listener {
@@ -434,6 +456,7 @@ fn linux_blocking(uid: u32, deadline: std::time::Instant) -> Result<Vec<Listener
             cwd,
             command,
             image: None,
+            start,
         });
     }
     Ok(merge(found))
@@ -514,6 +537,39 @@ mod tests {
                 (77, PathBuf::from("/tmp"))
             ])
         );
+    }
+
+    /// Lignes hostiles (non ASCII en tête, vides, tronquées, très longues) : sautées, jamais de panique,
+    /// dans chaque parseur.
+    #[test]
+    fn hostile_lines_never_panic() {
+        let long = "é".repeat(100_000);
+        let lines = [
+            "élan".to_owned(),
+            "é".to_owned(),
+            String::new(),
+            "p".to_owned(),
+            "n".to_owned(),
+            "p42\nn".to_owned(),
+            "\u{202e}p1".to_owned(),
+            format!("c{long}"),
+            long.clone(),
+            "  TCP".to_owned(),
+            "TCP é:é é:0 X é".to_owned(),
+            "0: é:é é 0A".to_owned(),
+            "0: 0100007:1F40 0 0A 0 0 0 1000 0 é".to_owned(),
+        ];
+        for line in &lines {
+            let out = format!("p42\ncnode\n{line}\nn*:80\n{line}\n");
+            let got = parse_lsof(&out);
+            assert!(got.iter().all(|l| l.pid == 42), "{line:?}");
+            let _ = parse_lsof_cwd(&out);
+            let _ = parse_ps(&out);
+            let _ = parse_netstat(&out);
+            let _ = parse_proc_net(&format!("en-tête\n{line}\n"), 1000);
+            let _ = parse_address(line);
+        }
+        assert_eq!(parse_lsof("p42\nélan\nn*:80\n").len(), 1);
     }
 
     /// Textes écrits par le processus plafonnés (frontière UTF-8) ; `/proc/<pid>/cmdline` lu sur 64 Kio.

@@ -106,7 +106,7 @@ impl PortService {
             Ok(found) => {
                 turn.0.success();
                 turn.1 = None;
-                let ports = attributed(projects, found);
+                let ports = attributed(projects, found, identity::start_of);
                 self.store(projects, ports);
             }
             Err(e) => {
@@ -221,14 +221,20 @@ fn spaces(projects: &Projects) -> Vec<(String, PathBuf)> {
 }
 
 /// Les écouteurs attribués à un espace, avec l'identité de leur processus ; `PORTS_MAX` au plus.
-fn attributed(projects: &Projects, found: Vec<Listener>) -> v1::Ports {
+/// `start_of` relit le départ après les preuves.
+fn attributed(
+    projects: &Projects,
+    found: Vec<Listener>,
+    start_of: impl Fn(u32) -> Option<u64>,
+) -> v1::Ports {
     let spaces = spaces(projects);
     let mut items: Vec<v1::Port> = found
         .into_iter()
         .filter_map(|l| {
             let (workspace_id, matched_by) = attribute::attribute(&l, &spaces)?;
-            // Parti entre-temps : rien à montrer ni à arrêter.
-            let start = identity::start_of(l.pid)?;
+            // Parti entre-temps, ou PID réattribué pendant le scan (départ changé depuis la lecture
+            // d'avant les preuves) : rien à montrer ni à arrêter.
+            let start = start_of(l.pid).filter(|&s| l.start == Some(s))?;
             Some(v1::Port {
                 workspace_id,
                 port: u32::from(l.port),
@@ -394,6 +400,7 @@ mod tests {
             address: "127.0.0.1".into(),
             process: "test".into(),
             cwd: Some(space.join("src")),
+            start: identity::start_of(std::process::id()),
             ..Listener::default()
         };
         let mut events = projects.events();
@@ -432,6 +439,49 @@ mod tests {
             [r#"upkeep ["ports"] ["w"]"#, "projects"]
         );
         assert!(service.ports_of("w").is_empty());
+    }
+
+    /// PID réattribué entre les deux lectures du départ (avant et après les preuves), ou parti : écarté,
+    /// donc jamais arrêtable. Même départ : gardé.
+    #[test]
+    fn reassigned_pid_during_scan_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = projects_in(dir.path());
+        let space = dir.path().join("space");
+        std::fs::create_dir(&space).unwrap();
+        {
+            let db = projects.db();
+            db.group_upsert(&crate::db::GroupRow {
+                id: "g".into(),
+                name: "G".into(),
+                created_from: "manual".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.workspace_upsert(&crate::db::WorkspaceRow {
+                id: "w".into(),
+                group_id: Some("g".into()),
+                path: space.display().to_string(),
+                kind: "folder".into(),
+                instance_id: "i".into(),
+                origin: "nyris".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let listener = |start| Listener {
+            pid: 4242,
+            port: 3000,
+            cwd: Some(space.clone()),
+            start,
+            ..Listener::default()
+        };
+        let kept =
+            |l: Listener, now: Option<u64>| attributed(&projects, vec![l], |_| now).items.len();
+        assert_eq!(kept(listener(Some(5)), Some(5)), 1);
+        assert_eq!(kept(listener(Some(5)), Some(6)), 0, "PID réattribué");
+        assert_eq!(kept(listener(Some(5)), None), 0, "parti");
+        assert_eq!(kept(listener(None), Some(5)), 0, "départ jamais lu");
     }
 
     /// Recul : pas de scan avant l'échéance, `backoff_until` posé ; le résultat d'avant reste.

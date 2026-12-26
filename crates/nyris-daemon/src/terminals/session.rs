@@ -763,10 +763,11 @@ impl Session {
     /// noté l'émulateur nourri jusqu'à lui (curseur à sa place). Métadonnées à jour aussitôt, publication
     /// et base au plus à leur rythme.
     fn feed(&mut self, data: &[u8], end: u64) {
-        if mentions_local_port(data)
-            && self
-                .local_url_at
-                .is_none_or(|at| at.elapsed() >= LOCAL_URL_EVERY)
+        // Le délai d'abord : pendant le silence, aucune tranche n'est balayée.
+        if self
+            .local_url_at
+            .is_none_or(|at| at.elapsed() >= LOCAL_URL_EVERY)
+            && mentions_local_port(data)
         {
             self.local_url_at = Some(Instant::now());
             self.local_url.notify_one();

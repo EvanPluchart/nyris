@@ -6,6 +6,11 @@
 //! `THIRD_PARTY_NOTICES.md` et `LICENSES/Orca-MIT.txt`) : `native/orca-terminal-host/src/
 //! process_inspect.rs` (`process_start_identity`).
 //!
+//! Sous Linux, `starttime` compte en tops d'horloge (10 ms) : deux processus du même PID lancés dans le
+//! même top seraient confondus (quasi impossible, PID alloués en séquence). Sous Windows, le refus d'un
+//! processus d'un autre utilisateur tient au noyau (`PROCESS_TERMINATE` refusé) : un démon lancé en
+//! administrateur ne l'aurait pas.
+//!
 //! Jamais un PID ≤ 1 ni le démon. Le pty-host n'écoute jamais en TCP (socket Unix, tube nommé) : il
 //! n'est jamais dans la table des ports attribués, seule porte de `PortKill` (`PortService::kill`).
 
@@ -201,11 +206,15 @@ fn info(pid: u32) -> Option<Info> {
     Some(Info { start, uid: 0 })
 }
 
-/// Chemin de l'exécutable de `pid` (`QueryFullProcessImageNameW`).
+/// Chemin de l'exécutable de `pid` (`QueryFullProcessImageNameW`) et son départ, lus sur une même
+/// poignée : un PID réattribué entre les deux est impossible.
 #[cfg(windows)]
-pub(crate) fn image_of(pid: u32) -> Option<std::path::PathBuf> {
+pub(crate) fn image_and_start(pid: u32) -> (Option<std::path::PathBuf>, Option<u64>) {
     use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
-    win::Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?.image()
+    match win::Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+        Some(p) => (p.image(), p.start()),
+        None => (None, None),
+    }
 }
 
 /// Une seule poignée pour la relecture et l'arrêt : elle épingle le processus, aucun PID réattribué
